@@ -83,8 +83,8 @@ inline std::vector<Edge> UniqueContourEdges(const std::vector<Edge>& input,const
     }if(checkpoint)checkpoint();return result;
 }
 
-inline std::vector<Edge> PrepareContour(const RoiPrimitive& primitive,const Domain& domain,const std::function<void()>& checkpoint={},const std::function<bool(const Point&)>& containsPoint={}){
-    const auto boundary=BuildContourBoundary(primitive,checkpoint);RoiPrimitive normalized;normalized.shape=primitive.shape;normalized.localToSource=primitive.localToSource;normalized.depth=primitive.depth;normalized.sourceToView=primitive.sourceToView;normalized.viewToClip=primitive.viewToClip;
+inline std::vector<Edge> PrepareContour(const RoiPrimitive& primitive,const Domain& domain,const std::function<void()>& checkpoint={},const std::function<bool(const Point&)>& containsPoint={},const ContourBoundary* preparedBoundary=nullptr){
+    const auto created=preparedBoundary?ContourBoundary{}:BuildContourBoundary(primitive,checkpoint);const auto& boundary=preparedBoundary?*preparedBoundary:created;RoiPrimitive normalized;normalized.shape=primitive.shape;normalized.localToSource=primitive.localToSource;normalized.depth=primitive.depth;normalized.sourceToView=primitive.sourceToView;normalized.viewToClip=primitive.viewToClip;
     std::size_t copied=0;for(const auto& ring:boundary.loops){if(checkpoint)checkpoint();normalized.contours.emplace_back();for(const auto& point:ring){if(checkpoint && (++copied&4095)==0)checkpoint();normalized.contours.back().push_back(point);}}bool clipped=false;
     auto result=ClipEdges(normalized,domain,&clipped,checkpoint,containsPoint,true);if(!clipped)result=ContourEdges(normalized,boundary,checkpoint);
     // Even, coincident contours with empty regions on both sides are still

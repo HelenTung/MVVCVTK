@@ -10,6 +10,7 @@
 #include "RoiSparseGeometry.h"
 #include "RoiSparseClipping.h"
 #include "RoiSparseContour.h"
+#include "RoiSparseProjectionView.h"
 
 #include <vtkActor.h>
 #include <vtkCamera.h>
@@ -72,6 +73,7 @@ struct RegionProduct final {
     bool isEmpty=false;
     bool has3D=false;
     bool isComplete=false;
+    RoiSparseProjection::GeometrySnapshot projection;
 };
 using RegionMesh=std::shared_ptr<const RegionProduct>;
 bool GetMatrixValid(const std::array<double,16>& m)
@@ -142,15 +144,17 @@ public:
         if(axis<0)AttachProp(m_regionActor);
         m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetColor(1,.9,.3);m_handleActor->GetProperty()->SetPointSize(7);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();AttachProp(m_handleActor);
         if(axis<0){
+            AttachProp(m_projection.GetOwnedProp());
             m_frontMapper->SetInputData(m_frontLines);m_backMapper->SetInputData(m_backLines);
             m_frontActor->SetMapper(m_frontMapper);m_backActor->SetMapper(m_backMapper);
             for(auto* actor:{m_frontActor.GetPointer(),m_backActor.GetPointer()}){actor->PickableOff();actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(2);actor->GetProperty()->SetPointSize(5);actor->SetVisibility(false);AttachProp(actor);}
         }
     }
-    ~RoiOverlay() override {RemoveCameraObserver();if(m_renderer)FeatureOverlayBase::DetachRenderer(m_renderer.GetPointer());}
+    ~RoiOverlay() override {m_projection.SetNotifier({});m_projection.Unbind();RemoveCameraObserver();if(m_renderer)FeatureOverlayBase::DetachRenderer(m_renderer.GetPointer());}
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {
         RemoveCameraObserver();FeatureOverlayBase::AttachRenderer(renderer);m_renderer=renderer;
         if(renderer && !GetIsSlice()){
+            m_projection.Bind(renderer);
             m_cameraCallback->SetClientData(this);m_cameraCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{
                 // owner-thread render callback: no Render, worker waits or ROI queries.
                 auto* self=static_cast<RoiOverlay*>(client);try{self->UpdateSparse();}catch(RoiError error){self->FailSparse(error);}catch(...){self->FailSparse(RoiError::Unavailable);}});
@@ -158,14 +162,14 @@ public:
         }
     }
     void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {
-        if(m_renderer.GetPointer()==renderer.GetPointer()){RemoveCameraObserver();m_renderer=nullptr;}
+        if(m_renderer.GetPointer()==renderer.GetPointer()){m_projection.Unbind();RemoveCameraObserver();m_renderer=nullptr;}
         FeatureOverlayBase::DetachRenderer(renderer);
     }
     void SetSource(const DataSnapshot& source){
         m_domain=GetSparseDomain(source);const auto* image=source?dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()):nullptr;
         m_hasValidity=image && bool(image->GetValidityMask());m_sparseDirty=true;
     }
-    void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);}
+    void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);m_projection.SetNotifier(m_errorNotifier);}
     void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
     void SetOverlayState(const FeatureOverlayState& state) override
     {
@@ -177,6 +181,7 @@ public:
     RoiPlane GetSlicePlane() const {RoiPlane p;std::copy_n(m_plane->GetOrigin(),3,p.origin.begin());std::copy_n(m_plane->GetNormal(),3,p.normal.begin());return p;}
     void SetPrimitive(const RoiPrimitive& primitive,bool isVisible,bool isDraft=true,const RoiReadSnapshot& read={})
     {
+        m_projection.SetInput({},m_modelToWorld,m_colour.value_or(std::array<double,3>{1,.7,.15}),false);
         if(!GetIsSlice() && !m_hasValidity){
             if(!m_sparsePrimitive || !SameDefinition(RoiDefinition{{},{{RoiNodeKind::Primitive,*m_sparsePrimitive}}},RoiDefinition{{},{{RoiNodeKind::Primitive,primitive}}})){
                 const auto contains=[&](const RoiSparse::Point& point){if(!read)throw RoiError::Unavailable;const auto query=read->GetQuery();if(query.error!=RoiError::None)throw query.error;if(!query.query)throw RoiError::Unavailable;return query.query->GetContains(point);};
@@ -218,7 +223,7 @@ public:
     void SetRegion(const RegionMesh& regions,const RoiReadSnapshot& read,bool isVisible,bool isDraft,const std::string& viewId){
         m_actor->SetVisibility(false);
         const bool slice=m_role==HostRenderViewRole::TopDownSlice || m_role==HostRenderViewRole::FrontBackSlice || m_role==HostRenderViewRole::LeftRightSlice;
-        if(!slice && read){const auto bounds=read->GetBounds();if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){m_regionData->Initialize();m_regionBlocks.reset();m_regions.reset();m_blockCount=0;std::vector<RoiSparse::Edge>().swap(m_sparseEdges);std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparsePrimitive.reset();m_sparseDirty=true;SetRegionVisible(false);return;}}
+        if(!slice && read){const auto bounds=read->GetBounds();if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){m_projection.SetInput({},m_modelToWorld,{1,.7,.15},false);m_regionData->Initialize();m_regionBlocks.reset();m_regions.reset();m_blockCount=0;std::vector<RoiSparse::Edge>().swap(m_sparseEdges);std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparsePrimitive.reset();m_sparseDirty=true;SetRegionVisible(false);return;}}
         if(!slice && read && !m_hasValidity){const auto& nodes=read->GetDefinition().nodes;
             if(nodes.size()==1 && nodes[0].kind==RoiNodeKind::Primitive){const auto shape=nodes[0].primitive.shape;
                 if(shape!=RoiShape::Brush && shape!=RoiShape::MaskReference && shape!=RoiShape::VoxelSet && shape!=RoiShape::Contour && shape!=RoiShape::ProjectedContour){SetPrimitive(nodes[0].primitive,isVisible,isDraft,read);return;}}}
@@ -231,6 +236,14 @@ public:
             m_actor->SetVisibility(isVisible && !m_sliceDirty);const auto colour=m_colour.value_or(std::array<double,3>{isDraft?1.:.1,isDraft?.7:.95,isDraft?.15:1.});m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);return;
         }
         const auto blocks=regions?regions->blocks:nullptr;
+        if(regions && regions->projection && regions->projection->surface && regions->projection->surface->GetNumberOfPolys()){
+            // Final immutable face cache replaces the local-normal rendering;
+            // retain the existing published edge blocks as business/test cache.
+            if(m_regionBlocks!=blocks){m_regionData->Initialize();if(blocks)for(std::size_t i=0;i<blocks->size();++i){if(i>=std::numeric_limits<unsigned>::max())throw RoiError::TooLarge;m_regionData->SetBlock(unsigned(i),(*blocks)[i]);}}
+            m_regionBlocks=blocks;m_blockCount=blocks?blocks->size():0;m_regions=regions;m_sparsePrimitive.reset();m_sparseVisible=isVisible;m_regionActor->SetVisibility(false);
+            SetColour(m_colour.value_or(std::array<double,3>{isDraft?1.:.1,isDraft?.7:.95,isDraft?.15:1.}));UpdateSparse();return;
+        }
+        m_projection.SetInput({},m_modelToWorld,m_colour.value_or(std::array<double,3>{1,.7,.15}),false);
         const bool prefix=m_regionBlocks && blocks && m_blockCount<=blocks->size() && m_blockCount<=m_regionBlocks->size()
             && std::equal(m_regionBlocks->begin(),m_regionBlocks->begin()+m_blockCount,blocks->begin());
         m_appendFrom=prefix && !m_sparseDirty && !m_sparsePrimitive?std::optional<std::size_t>(m_sparseEdges.size()):std::nullopt;
@@ -247,7 +260,7 @@ public:
         m_regions=regions;const auto colour=m_colour.value_or(std::array<double,3>{isDraft?1.:.1,isDraft?.7:.95,isDraft?.15:1.});
         m_sparsePrimitive.reset();std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparseVisible=isVisible;SetColour(colour);m_regionActor->SetVisibility(false);UpdateSparse();
     }
-    void SetRegionVisible(bool visible){if(!GetIsSlice()){m_sparseVisible=visible;m_frontActor->SetVisibility(visible);m_backActor->SetVisibility(visible);return;}m_actor->SetVisibility(visible && (!m_regionRead || !m_sliceDirty));m_regionActor->SetVisibility(visible && m_blockCount>0);}
+    void SetRegionVisible(bool visible){if(!GetIsSlice()){m_sparseVisible=visible;if(m_projection.GetHasInput()){UpdateSparse();return;}m_frontActor->SetVisibility(visible);m_backActor->SetVisibility(visible);return;}m_actor->SetVisibility(visible && (!m_regionRead || !m_sliceDirty));m_regionActor->SetVisibility(visible && m_blockCount>0);}
     bool GetSliceDirty()const noexcept{return m_sliceDirty;}
     bool GetIsSlice()const noexcept{return m_role==HostRenderViewRole::TopDownSlice || m_role==HostRenderViewRole::FrontBackSlice || m_role==HostRenderViewRole::LeftRightSlice;}
     bool GetNeedsRegion3D(const RoiReadSnapshot& read)const noexcept{
@@ -257,7 +270,9 @@ public:
     }
     bool GetHasValidity()const noexcept{return m_hasValidity;}
     bool GetReadEmpty(const RoiReadSnapshot& read)const{if(!read)return false;if(m_domain.extent[0]==m_domain.extent[1] && m_domain.extent[2]==m_domain.extent[3] && m_domain.extent[4]==m_domain.extent[5]){const auto query=read->GetQuery();if(query.error!=RoiError::None)throw query.error;if(!query.query)throw RoiError::Unavailable;return !query.query->GetContains(RoiSparse::Map(m_domain.indexToSource,{m_domain.extent[0],m_domain.extent[2],m_domain.extent[4]}));}const auto& nodes=read->GetDefinition().nodes;return nodes.size()==1 && nodes[0].kind==RoiNodeKind::Primitive && nodes[0].primitive.shape==RoiShape::HalfSpace && RoiSparse::HalfSpaceEmpty(nodes[0].primitive,m_domain);}
-    RoiError GetSparseError()const noexcept{return m_sparseError;}
+    RoiError GetSparseError()const noexcept{return m_projection.GetError()!=RoiError::None?m_projection.GetError():m_sparseError;}
+    bool GetProjectionPending()const noexcept{return m_projection.GetPending();}
+    bool GetProjectionNeedsRender()const noexcept{return m_projection.GetNeedsRender();}
     static vtkSmartPointer<vtkPolyData> BuildSlice(const RoiReadSnapshot& read,const DataSnapshot& source,const RoiPlane& slicePlane,const std::shared_ptr<std::atomic<bool>>& cancel){
         const auto image=source?std::dynamic_pointer_cast<const ImageGrid3DPayload>(source->payload):nullptr;if(!image)throw RoiError::UnsupportedRoi;
         const auto prepared=read->GetQuery();if(prepared.error!=RoiError::None || !prepared.query)throw prepared.error;const auto& query=prepared.query;const auto& grid=image->GetGeometry();
@@ -289,10 +304,15 @@ public:
     }
 private:
     void FailSparse(RoiError error)noexcept{const bool notify=m_sparseError!=error;m_sparseError=error;m_sparseDirty=true;m_appendFrom.reset();
-        try{m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);if(notify && m_errorNotifier)m_errorNotifier();}catch(...) {}}
+        try{m_projection.SetInput({},m_modelToWorld,{1,.7,.15},false);m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);if(notify && m_errorNotifier)m_errorNotifier();}catch(...) {}}
     void RemoveCameraObserver()noexcept{if(m_renderer && m_cameraObserver)m_renderer->RemoveObserver(m_cameraObserver);m_cameraObserver=0;}
     void UpdateSparse(){
         if(GetIsSlice() || !m_renderer)return;
+        if(m_regions && m_regions->projection && m_regions->projection->surface && m_regions->projection->surface->GetNumberOfPolys()){
+            if(!GetMatrixValid(m_modelToWorld))throw RoiError::InvalidGeometry;
+            m_projection.SetInput(m_regions->projection,m_modelToWorld,m_colour.value_or(std::array<double,3>{1,.7,.15}),m_sparseVisible);
+            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();return;
+        }
         auto* camera=m_renderer->GetActiveCamera();if(!camera)return;
         if(!m_sparseDirty && m_camera.GetPointer()==camera && m_cameraTime==camera->GetMTime()){m_frontActor->SetVisibility(m_sparseVisible);m_backActor->SetVisibility(m_sparseVisible);return;}
         if(!GetMatrixValid(m_modelToWorld) || !std::all_of(camera->GetPosition(),camera->GetPosition()+3,[](double value){return std::isfinite(value);})
@@ -316,6 +336,7 @@ private:
         const bool recovered=m_sparseError!=RoiError::None;m_camera=camera;m_cameraTime=camera->GetMTime();m_sparseDirty=false;m_appendFrom.reset();m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();
     }
     RoiSparse::Domain m_domain;
+    RoiSparseProjection::Layer m_projection;
     std::optional<RoiPrimitive> m_sparsePrimitive;
     std::vector<RoiSparse::Edge> m_sparseEdges;
     std::vector<RoiSparse::Edge> m_clippedEdges;
@@ -446,7 +467,8 @@ public:
         return m_state.isAttached && !m_isPublishing ? RoiError::None:RoiError::Unavailable;
     }
     static bool BuildRegion(const RoiReadSnapshot& read,const DataSnapshot& source,const std::shared_ptr<std::atomic<bool>>& cancel,
-        const std::function<void(vtkSmartPointer<vtkPolyData>)>& publish,const std::function<void()>& onBlockComplete)
+        const std::function<void(vtkSmartPointer<vtkPolyData>)>& publish,const std::function<void()>& onBlockComplete,
+        const std::function<void(RoiSparseProjection::GeometrySnapshot)>& publishProjection={},std::shared_ptr<const void> readers={})
     {
         if (!read)throw RoiError::Unavailable;
         const auto* image=source ? dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()):nullptr;
@@ -455,19 +477,24 @@ public:
             && (definition.nodes[0].primitive.shape==RoiShape::Contour || definition.nodes[0].primitive.shape==RoiShape::ProjectedContour)){
             const auto checkpoint=[&]{if(cancel->load())throw RoiError::Cancelled;onBlockComplete();};
             const auto contains=[&](const RoiSparse::Point& point){const auto query=read->GetQuery();if(query.error!=RoiError::None)throw query.error;if(!query.query)throw RoiError::Unavailable;return query.query->GetContains(point);};
-            const auto edges=RoiSparse::PrepareContour(definition.nodes[0].primitive,GetSparseDomain(source),checkpoint,contains);
+            const auto boundary=RoiSparse::BuildContourBoundary(definition.nodes[0].primitive,checkpoint);
+            const auto edges=RoiSparse::PrepareContour(definition.nodes[0].primitive,GetSparseDomain(source),checkpoint,contains,&boundary);
             for(std::size_t first=0;first<edges.size();first+=4096){checkpoint();vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> lines;vtkNew<vtkDoubleArray> normals;normals->SetName("RoiSparseNormals");normals->SetNumberOfComponents(14);
                 for(std::size_t i=first;i<std::min(first+4096,edges.size());++i){const auto& edge=edges[i];vtkIdType ids[]{points->InsertNextPoint(edge.a.data()),points->InsertNextPoint(edge.b.data())};lines->InsertNextCell(2,ids);double tuple[14]{};tuple[0]=edge.count;tuple[13]=edge.crease?1:0;for(unsigned n=0;n<edge.count;++n)std::copy_n(edge.normals[n].data(),3,tuple+1+n*3);normals->InsertNextTuple(tuple);}
                 auto mesh=vtkSmartPointer<vtkPolyData>::New();mesh->SetPoints(points);mesh->SetLines(lines);mesh->GetCellData()->AddArray(normals);publish(mesh);}
+            if(publishProjection)publishProjection(RoiSparseProjection::BuildContourGeometry(definition.nodes[0].primitive,GetSparseDomain(source),read,source,std::move(readers),checkpoint,&boundary));
             return edges.empty();
         }
         if (!image)throw RoiError::UnsupportedRoi;
         const auto& grid=image->GetGeometry();
+        const auto checkpoint=[&]{if(cancel->load())throw RoiError::Cancelled;onBlockComplete();};
+        std::unique_ptr<RoiSparseProjection::GeometryBuilder> faceBuilder;if(publishProjection)faceBuilder=std::make_unique<RoiSparseProjection::GeometryBuilder>(read,source,std::move(readers),checkpoint);
         const auto point=[&](const std::array<double,3>& index) {auto p=grid.origin;for (int r=0;r<3;++r) for (int a=0;a<3;++a) p[r]+=grid.direction[r*3+a]*grid.spacing[a]*index[a];return p;};
         bool isEmpty=true;
         const auto prepared=read->GetQuery();if(prepared.error!=RoiError::None)throw prepared.error;if(!prepared.query)throw RoiError::InvalidRequest;
         const auto bounds=read->GetBounds();auto extent=grid.extent;
         vtkNew<vtkMatrix4x4> inverse;for(int r=0;r<3;++r){for(int a=0;a<3;++a)inverse->SetElement(r,a,grid.direction[r*3+a]*grid.spacing[a]);inverse->SetElement(r,3,grid.origin[r]);}inverse->Invert();
+        const bool reflectedGrid=inverse->Determinant()<0;
         std::array<double,6> indexed{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
         for(int a=0;a<3;++a)if(bounds[a*2]>bounds[a*2+1])return true;
         for(unsigned k=0;k<8;++k){const auto p=MapPoint(inverse,{bounds[(k&1)?1:0],bounds[(k&2)?3:2],bounds[(k&4)?5:4]});for(int a=0;a<3;++a){indexed[a*2]=std::min(indexed[a*2],p[a]);indexed[a*2+1]=std::max(indexed[a*2+1],p[a]);}}
@@ -490,6 +517,7 @@ public:
                 for (int corner=0;corner<4;++corner) {auto vertex=index;vertex[axis]+=side ? .5:-.5;vertex[a]+=(corner==1 || corner==2) ? .5:-.5;vertex[b]+=corner>=2 ? .5:-.5;
                     for(int a=0;a<3;++a)vertex[a]=std::clamp(vertex[a],double(grid.extent[a*2]),double(grid.extent[a*2+1]));
                     for(int n=0;n<3;++n)vertices[corner][n]=static_cast<std::int64_t>(vertex[n]*2);}
+                if(faceBuilder){std::array<RoiSparse::Point,4> quad;for(int k=0;k<4;++k){RoiSparse::Point index{};for(int d=0;d<3;++d)index[d]=vertices[k][d]*.5;quad[k]=point(index);}if((side==0)!=reflectedGrid)std::swap(quad[1],quad[3]);faceBuilder->AddQuad(quad);}
                 for(int k=0;k<4;++k){auto first=vertices[k],last=vertices[(k+1)%4];if(first==last)continue;if(last<first)std::swap(first,last);const Key key{first,last};auto& mask=edges[key];mask^=1u<<(axis*2+side);if(!mask)edges.erase(key);}
                 isEmpty=false;
             }
@@ -509,6 +537,7 @@ public:
             std::array<double,3> a{},b{};for(int k=0;k<3;++k){a[k]=run.first[k]*.5;b[k]=run.last[k]*.5;}a=point(a);b=point(b);vtkIdType ids[]{points->InsertNextPoint(a.data()),points->InsertNextPoint(b.data())};lines->InsertNextCell(2,ids);
             double tuple[14]{};for(int bit=0;bit<6;++bit)if(run.mask&(1u<<bit)){const auto count=static_cast<unsigned>(tuple[0]++);if(count>=4)throw RoiError::InvalidGeometry;std::copy_n(faceNormals[bit].data(),3,tuple+1+count*3);}normals->InsertNextTuple(tuple);if(lines->GetNumberOfCells()==4096){flush();onBlockComplete();}}
         flush();
+        if(faceBuilder)publishProjection(faceBuilder->Finish(isEmpty));
         return isEmpty;
     }
     RoiError SetDefinition(RoiDefinition definition)
@@ -652,7 +681,7 @@ public:
     }
     struct DisplayWork {RoiReadSnapshot read;DataSnapshot source;std::shared_ptr<const FeatureInternal::InputReads> readers;std::optional<DataRevisionRef> ref;std::uint64_t previewRevision=0;RegionMesh reuse;std::map<std::string,RoiPlane> planes;bool needs3D=false,isKnownEmpty=false;};
     struct DisplayResult {RoiError error=RoiError::None;bool isEmpty=false;bool has3D=false;};
-    struct DisplayBatch {std::string viewId;RoiPlane plane;vtkSmartPointer<vtkPolyData> mesh;};
+    struct DisplayBatch {std::string viewId;RoiPlane plane;vtkSmartPointer<vtkPolyData> mesh;RoiSparseProjection::GeometrySnapshot projection;};
     struct DisplayChannel {
         std::mutex mutex;std::condition_variable changed;std::deque<DisplayBatch> batches;
         std::map<std::string,RoiPlane> pendingPlanes;
@@ -721,7 +750,7 @@ public:
                 for(const auto& plane:work.planes)publish({plane.first,plane.second,RoiOverlay::BuildSlice(work.read,work.source,plane.second,cancel)});
                 if(work.needs3D){
                     if(work.reuse && work.reuse->has3D)return DisplayResult{RoiError::None,work.reuse->isEmpty,true};
-                    const bool empty=BuildRegion(work.read,work.source,cancel,[&](auto mesh){publish({{},{},std::move(mesh)});},updateSlices);
+                    const bool empty=BuildRegion(work.read,work.source,cancel,[&](auto mesh){publish({{},{},std::move(mesh)});},updateSlices,[&](auto geometry){DisplayBatch batch;batch.projection=std::move(geometry);publish(std::move(batch));},work.readers);
                     updateSlices();
                     return DisplayResult{RoiError::None,empty,true};
                 }
@@ -764,7 +793,8 @@ public:
             m_displayChannel->changed.notify_one();
             if(!current())continue;
             mutableCandidate();
-            if(batch.viewId.empty())m_displayProduct->blocks->push_back(std::move(batch.mesh));
+            if(batch.projection)m_displayProduct->projection=std::move(batch.projection);
+            else if(batch.viewId.empty())m_displayProduct->blocks->push_back(std::move(batch.mesh));
             else m_displayProduct->slices[batch.viewId]={batch.plane,std::move(batch.mesh)};
             changed=true;
         }
@@ -1356,10 +1386,13 @@ bool RoiEditingHostFeature::OnHostTick()
 {
     auto& state=*m_impl;
     if (state.GetAccessError()!=RoiError::None) return false;
+    RoiSparseProjection::Layer::PollFrames();
     if(state.m_isDetaching)return state.StopWork();
     if(!state.GetDraftCurrent()){state.m_state.error=RoiError::SourceMismatch;if(!state.ClearDraft())return false;}
     state.PollOperation();
     state.SetCommittedCurrent();state.PollDisplay();state.QueueSliceUpdates();state.StartDisplay();
+    for(const auto& binding:state.m_bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
+    for(const auto& shown:state.m_shown)for(const auto& binding:shown.second.bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
     if (!state.m_state.hasDraft) return true;
     const auto stamp=state.m_reference->GetRenderInputStamp();
     const auto lease=state.m_lease.lock();
@@ -1490,7 +1523,7 @@ RoiEditingState RoiEditingHostFeature::GetState() const
         && m_impl->m_request.definition.nodes[m_impl->m_toolNodeIndex].kind==RoiNodeKind::Primitive
         && m_impl->m_request.definition.nodes[m_impl->m_toolNodeIndex].primitive.shape==m_impl->m_tool.shape)state.tool=m_impl->m_tool;
     state.displayFailures.clear();state.visibleRois.clear();
-    if(state.hasDraft && state.displayStatus!=RoiDisplayStatus::Empty && state.displayStatus!=RoiDisplayStatus::Failed && std::any_of(m_impl->m_bindings.begin(),m_impl->m_bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty();}))state.displayStatus=RoiDisplayStatus::Updating;
+    if(state.hasDraft && state.displayStatus!=RoiDisplayStatus::Empty && state.displayStatus!=RoiDisplayStatus::Failed && std::any_of(m_impl->m_bindings.begin(),m_impl->m_bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty() || binding.overlay->GetProjectionPending();}))state.displayStatus=RoiDisplayStatus::Updating;
     if(state.hasDraft)for(const auto& binding:m_impl->m_bindings)if(binding.overlay->GetSparseError()!=RoiError::None){state.displayError=binding.overlay->GetSparseError();state.displayStatus=RoiDisplayStatus::Failed;}
     bool updating=false,nonEmpty=false;RoiError displayError=RoiError::None;
     for(const auto& item:m_impl->m_shown){
@@ -1500,7 +1533,7 @@ RoiEditingState RoiEditingHostFeature::GetState() const
         if(!shown.isVisible || shown.bindings.empty() || !m_impl->GetSourceVisible(shown.source))continue;
         state.visibleRois.push_back(item.first);
         if(error!=RoiError::None)displayError=error;
-        updating=updating || (shown.mesh && !shown.mesh->isComplete) || std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty();});
+        updating=updating || (shown.mesh && !shown.mesh->isComplete) || std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty() || binding.overlay->GetProjectionPending();});
         nonEmpty=nonEmpty || !shown.mesh || !shown.mesh->isEmpty;
     }
     // 正式区域的异步显示有自己的生命周期，不能沿用已清除草稿的 Updating 状态。

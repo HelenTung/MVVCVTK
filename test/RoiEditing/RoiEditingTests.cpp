@@ -4,6 +4,7 @@
 #include "Host/VtkAppHostSession.h"
 #include "TestDataPort.h"
 #include "RoiSparseGeometryTests.h"
+#include "RoiSparseProjectionTests.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseClipping.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
@@ -52,10 +53,12 @@ bool DetachEditor(RoiEditingHostFeature& editor)
     }while(std::chrono::steady_clock::now()<deadline);
     return false;
 }
+void PumpTestViews();
+bool TickEditor(RoiEditingHostFeature& editor){const bool result=editor.OnHostTick();PumpTestViews();return result;}
 void PumpEditor(RoiEditingHostFeature& editor,const std::function<bool()>& done)
 {
     const auto deadline=std::chrono::steady_clock::now()+TaskInterleaving::synchronizationTimeout;
-    while(!done() && std::chrono::steady_clock::now()<deadline){(void)editor.OnHostTick();std::this_thread::yield();}
+    while(!done() && std::chrono::steady_clock::now()<deadline){(void)TickEditor(editor);std::this_thread::yield();}
     Require(done(),"editor work did not converge on owner ticks");
 }
 DataRevisionRef SetScopedImage(TestDataPort& data,vtkImageData* image,const DataEntityId& scope)
@@ -72,21 +75,27 @@ bool GetReaderHeld(const TestDataPort& data,const DataEntityId& scope,const char
     const auto lifetime=data.GetDataLifetime(scope);
     return std::any_of(lifetime.blockers.begin(),lifetime.blockers.end(),[&](const auto& blocker){return blocker.owner==owner;});
 }
+void TestProjectionFrameResources(){
+    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(4,4,4);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),64,1.f);
+    const auto scope=data->CreateDataEntityId();const auto revision=SetScopedImage(*data,image,scope);const auto source=data->GetData(data->GetDataGraph(),revision);
+    const auto lifetime=source->lifetime.lock();Require(bool(lifetime),"projection resource test source lifetime missing");auto reader=lifetime->StartResourceUse(revision,"roi-projection-frame-test");Require(bool(reader),"projection resource reader was rejected");
+    TestSparseProjectionFrames(source,std::move(reader),[&]{return GetReaderHeld(*data,scope,"roi-projection-frame-test");});
+}
 class View final : public FeatureViewService, public OverlayService {
 public:
     View(std::string name,HostRenderViewRole role):view{std::move(name),role}
     {
         window->SetOffScreenRendering(1); window->SetSize(128,128); window->AddRenderer(renderer);
-        interactor->SetRenderWindow(window);
+        window->SetShowWindow(false);interactor->SetRenderWindow(window);live.push_back(this);
     }
-    ~View() override {ClearOverlays();}
+    ~View() override {live.erase(std::remove(live.begin(),live.end(),this),live.end());ClearOverlays();window->Finalize();}
     bool SetInteracting(const InteractionSource&,bool value) override {isInteracting=value; return true;}
     std::optional<std::array<double,16>> GetModelToWorld() const override {return matrix;}
     std::optional<std::array<double,3>> GetWorldPosition(const std::array<double,3>& p) const override {return p;}
     std::optional<RenderInputStamp> GetRenderInputStamp() const override {return RenderInputStamp{source};}
     bool AttachRenderEffect(std::shared_ptr<RenderEffect>) override {return false;}
     bool DetachRenderEffect(const RenderEffect*) override {return false;}
-    bool SetRenderNeeded() override {++renders;return true;}
+    bool SetRenderNeeded() override {++renders;dirty=true;return true;}
     bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override
     {
         overlay->AttachRenderer(renderer); overlays.push_back(overlay);
@@ -103,13 +112,19 @@ public:
     std::array<double,16> matrix=roiIdentityMatrix;
     std::array<double,3> cursor{};
     bool isRejected=false,isInteracting=false;
-    int renders=0;
+    int renders=0;bool dirty=false;inline static std::vector<View*> live;
     std::vector<std::shared_ptr<FeatureOverlay>> overlays;
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
     vtkSmartPointer<vtkRenderWindow> window=vtkSmartPointer<vtkRenderWindow>::New();
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
     std::shared_ptr<FeatureViewLease> lease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
 };
+void PumpTestViews(){
+    // Render after the owner tick, never recursively from SetRenderNeeded.
+    // This mock now observes the same actual-frame completion contract as Host.
+    for(auto* view:View::live)if(view->dirty){view->dirty=false;view->window->Render();}
+    RoiSparseProjection::Layer::PollFrames();
+}
 class Views final : public FeatureViewDirectory {
 public:
     std::map<std::string,std::shared_ptr<View>> views;
@@ -149,9 +164,9 @@ void TestSparseClippingAndObservers()
     replacement->InvokeEvent(vtkCommand::StartEvent);const auto first=stats();Require(first>0,"sparse update did not expose bounded selection statistics");
     replacement->InvokeEvent(vtkCommand::StartEvent);Require(stats()==first,"static frame rebuilt sparse geometry");replacement->GetActiveCamera()->Azimuth(45);replacement->InvokeEvent(vtkCommand::StartEvent);Require(stats()==first+1,"camera update did not rebuild its own contour exactly once");
     const auto position=std::array<double,3>{replacement->GetActiveCamera()->GetPosition()[0],replacement->GetActiveCamera()->GetPosition()[1],replacement->GetActiveCamera()->GetPosition()[2]};
-    const auto notifications=host->notifications;replacement->GetActiveCamera()->SetPosition(std::numeric_limits<double>::quiet_NaN(),4,6);replacement->InvokeEvent(vtkCommand::StartEvent);Require(host->notifications==notifications+1,"observer failure did not notify owner before state polling");Require(editor.OnHostTick(),"owner did not consume sparse error work");
+    const auto notifications=host->notifications;replacement->GetActiveCamera()->SetPosition(std::numeric_limits<double>::quiet_NaN(),4,6);replacement->InvokeEvent(vtkCommand::StartEvent);Require(host->notifications==notifications+1,"observer failure did not notify owner before state polling");Require(TickEditor(editor),"owner did not consume sparse error work");
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Failed && editor.GetState().displayError==RoiError::InvalidGeometry,"observer failure escaped VTK or pretended an old contour was current");
-    Require(host->notifications==notifications+1,"GetState caused a hidden notification/state mutation");replacement->GetActiveCamera()->SetPosition(position.data());replacement->InvokeEvent(vtkCommand::StartEvent);Require(host->notifications==notifications+2 && editor.OnHostTick(),"sparse recovery did not notify/advance owner");Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && editor.GetState().displayError==RoiError::None,"valid camera did not recover sparse display status");
+    Require(host->notifications==notifications+1,"GetState caused a hidden notification/state mutation");replacement->GetActiveCamera()->SetPosition(position.data());replacement->InvokeEvent(vtkCommand::StartEvent);Require(host->notifications==notifications+2 && TickEditor(editor),"sparse recovery did not notify/advance owner");Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && editor.GetState().displayError==RoiError::None,"valid camera did not recover sparse display status");
     overlay->AttachRenderer(replacement);replacement->InvokeEvent(vtkCommand::StartEvent);const auto repeated=stats();replacement->GetActiveCamera()->Azimuth(15);replacement->InvokeEvent(vtkCommand::StartEvent);Require(stats()==repeated+1,"repeated attach duplicated observer work");
     overlay->DetachRenderer(replacement);Require(!replacement->HasObserver(vtkCommand::StartEvent) && replacement->GetActors()->GetNumberOfItems()==0,"sparse detach retained observer or props");Require(DetachEditor(editor),"sparse editor detach failed");
 }
@@ -201,10 +216,11 @@ void TestSparseDegenerateMeshAndCrossingContours()
         Require(DetachEditor(editor),"degenerate mesh detach failed");
     }
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetExtent(-4,4,-4,4,-4,4);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),729,1);const auto source=data->SetPrimaryImage(image)->data->self;
-    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"crossing contour attach failed");RoiPrimitive p;p.shape=RoiShape::Contour;p.depth={-1,1};p.contours={{{0,0},{2,0},{2,2},{0,2}},{{1,-1},{3,-1},{3,1},{1,1}}};RoiRequest draft;draft.metadata.name="crossing-contour";draft.definition={source,{{RoiNodeKind::Primitive,p}}};Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"crossing contour Begin failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"crossing contour worker did not publish correct geometry");
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};main->renderer->GetActiveCamera()->SetPosition(8,-10,8);main->renderer->GetActiveCamera()->SetFocalPoint(1,1,0);main->renderer->GetActiveCamera()->SetParallelProjection(true);main->renderer->GetActiveCamera()->SetParallelScale(4);main->renderer->GetActiveCamera()->SetClippingRange(.1,100);RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"crossing contour attach failed");RoiPrimitive p;p.shape=RoiShape::Contour;p.depth={-1,1};p.contours={{{0,0},{2,0},{2,2},{0,2}},{{1,-1},{3,-1},{3,1},{1,1}}};RoiRequest draft;draft.metadata.name="crossing-contour";draft.definition={source,{{RoiNodeKind::Primitive,p}}};Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"crossing contour Begin failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"crossing contour worker did not publish correct geometry");
     auto query=editor.GetState().preview->GetQuery();Require(query.query && query.query->GetContains({.5,.1,0}) && !query.query->GetContains({1.5,.1,0}) && query.query->GetContains({1.5,-.1,0}),"crossing contour XOR membership changed");bool left=false,right=false;auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetMapper()){auto* composite=vtkMultiBlockDataSet::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));if(!composite)continue;for(unsigned block=0;block<composite->GetNumberOfBlocks();++block){auto* poly=vtkPolyData::SafeDownCast(composite->GetBlock(block));auto* normals=poly->GetCellData()->GetArray("RoiSparseNormals");auto* lines=poly->GetLines();lines->InitTraversal();vtkIdType n=0,cell=0;const vtkIdType* ids=nullptr;while(lines->GetNextCell(n,ids)){double a[3],b[3];poly->GetPoint(ids[0],a);poly->GetPoint(ids[1],b);if(a[1]==0 && b[1]==0 && a[2]==-1 && b[2]==-1 && a[0]!=b[0])for(int k=0;k<normals->GetComponent(cell,0);++k){const auto y=normals->GetComponent(cell,2+k*3);if(std::abs(y)>.9){if((a[0]+b[0])*.5<1){left=true;Require(y<0,"worker x<1 outward sign incorrect");}else{right=true;Require(y>0,"worker x>1 outward sign incorrect");}}}++cell;}}}Require(left && right,"worker cache did not preserve both parity pieces");
     for(bool coincident:{true,false}){p.contours={{{0,0},{2,0},{2,2},{0,2}},coincident?std::vector<std::array<double,2>>{{0,0},{2,0},{2,2},{0,2}}:std::vector<std::array<double,2>>{{1,0},{3,0},{3,2},{1,2}}};RoiEditingRequest change;change.action=RoiEditingAction::SetDraft;change.primitive=p;Require(editor.SendRequest(change).error==RoiError::None,"coincident/collinear public SetDraft failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});const auto read=editor.GetState().preview;Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && read->GetContains({1.5,0,0}) && !read->GetContains({1.5,.5,0}) && read->GetContains({.5,.5,0})==!coincident,"coincident/collinear public Query boundary-inclusive parity changed");
-        if(coincident){std::size_t count=0;auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetVisibility() && actor->GetMapper())if(auto* poly=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))count+=poly->GetNumberOfLines();Require(count==12,"public coincident boundary sheets have duplicate physical edges");}}
+        if(coincident){std::size_t count=0;auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetMapper())if(auto* blocks=vtkMultiBlockDataSet::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))for(unsigned i=0;i<blocks->GetNumberOfBlocks();++i)count+=vtkPolyData::SafeDownCast(blocks->GetBlock(i))->GetNumberOfLines();Require(count==12,"public coincident immutable boundary cache has duplicate physical edges");
+            bool projected=false;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* image=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(auto* stats=image->GetFieldData()->GetArray("RoiSparseProjectionStats"))projected=stats->GetComponent(0,2)>0;Require(projected,"coincident boundary sheets have no current projected stroke");}}
     Require(DetachEditor(editor),"crossing contour detach failed");
 }
 
@@ -233,10 +249,10 @@ void TestEditor()
     Require(main->overlays.size()==1 && slice->overlays.size()==1 && data->GetDataGraph().commitId==before,"draft committed or overlays absent");
     const auto geometry=editor.GetState().draft->nodes[0].primitive.localToSource;
     main->matrix[3]=7;
-    Require(editor.OnHostTick() && editor.GetState().draft->nodes[0].primitive.localToSource==geometry
+    Require(TickEditor(editor) && editor.GetState().draft->nodes[0].primitive.localToSource==geometry
         && data->GetDataGraph().commitId==before,"display transform changed source geometry");
     const auto renders=main->renders;
-    Require(editor.OnHostTick() && main->renders==renders,"idle editor creates an infinite redraw loop");
+    Require(TickEditor(editor) && main->renders==renders,"idle editor creates an infinite redraw loop");
     RoiEditingRequest hidden; hidden.action=RoiEditingAction::SetVisible; hidden.isVisible=false;
     Require(editor.SendRequest(hidden).error==RoiError::None && data->GetDataGraph().commitId==before,"visibility changed formal geometry");
     RoiError wrongThread=RoiError::None;
@@ -265,10 +281,10 @@ void TestEditor()
         && data->GetDataGraph().commitId==committedData,"cancel did not restore the committed projection without a data write");
     auto otherSource=source; ++otherSource.generation;
     slice->source=otherSource;
-    Require(editor.OnHostTick() && main->overlays.size()==1 && slice->overlays.empty()
+    Require(TickEditor(editor) && main->overlays.size()==1 && slice->overlays.empty()
         && data->GetData(data->GetDataGraph(),saved.roi->revision),
         "ROI projection was attached to a wrong source view or deleted formal ROI");
-    slice->source=source;Require(editor.OnHostTick() && main->overlays.size()==1 && slice->overlays.size()==1,"ROI projection did not return when its source view returned");
+    slice->source=source;Require(TickEditor(editor) && main->overlays.size()==1 && slice->overlays.size()==1,"ROI projection did not return when its source view returned");
     Require(DetachEditor(editor) && editor.DetachHost() && main->overlays.empty() && slice->overlays.empty()
         && data->GetData(data->GetDataGraph(),saved.roi->revision),"detach deleted formal ROI or left a projection");
     Require(editor.AttachHost(context),"reattach failed");
@@ -277,7 +293,7 @@ void TestEditor()
     Require(editor.SendRequest({RoiEditingAction::Begin,edit}).error==RoiError::None,"existing ROI draft failed");
     data->SetPrimaryImage(image);
     Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::RevisionConflict,"changed source binding accepted");
-    Require(editor.OnHostTick() && !editor.GetState().hasDraft,"stale draft not retired on owner tick");
+    Require(TickEditor(editor) && !editor.GetState().hasDraft,"stale draft not retired on owner tick");
     Require(DetachEditor(editor),"final detach failed");
 }
 void TestCurves()
@@ -523,8 +539,8 @@ void TestContourWorkerCancelAndReplacement(){
         auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"contour cancellation attach failed");TaskInterleaving::ReleaseOnExit release(gate);
         RoiPrimitive p;p.shape=RoiShape::Contour;p.depth={-1,1};p.contours={{{-1,-1},{1,-1},{1,1},{-1,1}}};RoiRequest draft;draft.metadata.name="contour-cancel";draft.definition={source,{{RoiNodeKind::Primitive,p}}};Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"contour baseline Begin failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});vtkSmartPointer<vtkPolyData> old;auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetMapper())if(auto* blocks=vtkMultiBlockDataSet::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))if(blocks->GetNumberOfBlocks())old=vtkPolyData::SafeDownCast(blocks->GetBlock(0));Require(old && old->GetNumberOfLines()==1,"contour immutable baseline cache absent");const auto time=old->GetMTime();const auto revision=editor.GetState().previewRevision;
         gate->Arm();p.contours={{{-2,-2},{2,-2},{2,2},{-2,2}},{{1,-3},{3,-3},{3,-1},{1,-1}}};RoiEditingRequest change;change.action=RoiEditingAction::SetDraft;change.primitive=p;Require(editor.SendRequest(change).error==RoiError::None && gate->WaitEntered(),"real contour worker did not reach Query inside prepared domain clipping");
-        const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{if(replacement){change.primitive->contours={{{-3,-3},{3,-3},{3,3},{-3,3}}};Require(editor.SendRequest(change).error==RoiError::None,"new contour preview replacement failed");}else Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"contour preparation Cancel failed");Require(GetReaderHeld(*data,scope,"roi-display-reader"),"in-flight contour reader retired before worker exit");});Require(observation.returnedWhileHeld,"owner waited for contour preparation");
-        if(replacement){const auto expected=editor.GetState().previewRevision;Require(expected==revision+2,"replacement did not advance exact preview version");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && editor.GetState().previewRevision==expected && editor.GetState().preview->GetDefinition().nodes[0].primitive.contours==change.primitive->contours,"late contour result replaced newer preview");}else PumpEditor(editor,[&]{return !GetReaderHeld(*data,scope,"roi-display-reader");});
+        const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{if(replacement){change.primitive->contours={{{2,2},{4,2},{4,4},{2,4}}};Require(editor.SendRequest(change).error==RoiError::None,"new contour preview replacement failed");}else Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"contour preparation Cancel failed");Require(GetReaderHeld(*data,scope,"roi-display-reader"),"in-flight contour reader retired before worker exit");});Require(observation.returnedWhileHeld,"owner waited for contour preparation");
+        if(replacement){const auto expected=editor.GetState().previewRevision;Require(expected==revision+2,"replacement did not advance exact preview version");PumpEditor(editor,[&]{return !GetReaderHeld(*data,scope,"roi-display-reader");});Require(editor.GetState().displayStatus==RoiDisplayStatus::Empty && !editor.GetState().preview->GetContains({0,0,0}) && editor.GetState().previewRevision==expected && editor.GetState().preview->GetDefinition().nodes[0].primitive.contours==change.primitive->contours,"late contour result replaced newer distinguishable empty preview");auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetVisibility() && actor->GetMapper())if(auto* poly=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))if(poly->GetFieldData()->GetArray("RoiSparseStats"))Require(poly->GetNumberOfCells()==0,"late prepared point was displayed after the current region excluded that source point");}else PumpEditor(editor,[&]{return !GetReaderHeld(*data,scope,"roi-display-reader");});
         Require(old->GetMTime()==time && old->GetNumberOfLines()==1,"later preparation mutated retained old cache");Require(DetachEditor(editor) && !GetReaderHeld(*data,scope,"roi-display-reader") && !GetReaderHeld(*data,scope,"roi-draft-reader"),"contour preparation retained source leases after detach");std::cout<<"contour-worker replacement="<<replacement<<" owner_ms="<<observation.elapsedMs<<" returned_while_held="<<observation.returnedWhileHeld<<'\n';
     }
 }
@@ -683,7 +699,7 @@ void TestDrawingAndLatestOperation()
 
 void WaitOperation(RoiEditingHostFeature& editor){
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-    while(editor.GetState().isComputing && std::chrono::steady_clock::now()<deadline){Require(editor.OnHostTick(),"operation tick failed");std::this_thread::yield();}
+    while(editor.GetState().isComputing && std::chrono::steady_clock::now()<deadline){Require(TickEditor(editor),"operation tick failed");std::this_thread::yield();}
     Require(!editor.GetState().isComputing,"operation did not finish");
 }
 void TestOutputIdentityAndDisplay(){
@@ -727,18 +743,18 @@ void TestOutputIdentityAndDisplay(){
     const auto formal=data->GetData(data->GetDataGraph(),edited.roi->revision);Require(formal && formal->provenance && formal->provenance->operationId=="morphology" && std::any_of(formal->inputs.begin(),formal->inputs.end(),[&](const auto& input){return input.source==original.revision;}),"accepted operation provenance was dropped by editing");
     edit(make());main->matrix[15]=0;RoiEditingRequest change;change.action=RoiEditingAction::SetDraft;change.primitive=original.definition.nodes.front().primitive;change.primitive->radius=.3;
     Require(editor.SendRequest(change).error==RoiError::None && editor.GetState().displayStatus==RoiDisplayStatus::Failed && editor.GetState().preview->GetContains({2,2,2}),"display failure invalidated a valid draft");
-    Require(editor.OnHostTick() && editor.GetState().hasDraft && editor.GetState().displayStatus==RoiDisplayStatus::Failed,"host tick discarded a draft after projection failure");
+    Require(TickEditor(editor) && editor.GetState().hasDraft && editor.GetState().displayStatus==RoiDisplayStatus::Failed,"host tick discarded a draft after projection failure");
     const auto saved=editor.SendRequest({RoiEditingAction::Commit});Require(saved.error==RoiError::None && saved.roi && saved.roi->definition.nodes.front().primitive.radius==.3,"display projection failure blocked valid saving");main->matrix=roiIdentityMatrix;
-    edit(make());main->matrix[15]=0;Require(editor.OnHostTick() && editor.GetState().hasDraft && editor.GetState().displayStatus==RoiDisplayStatus::Failed,"late projection failure retained a misleading display status");
-    main->matrix=roiIdentityMatrix;Require(editor.OnHostTick() && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"valid projection did not restore the current display");Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"projection recovery cancel failed");
+    edit(make());main->matrix[15]=0;Require(TickEditor(editor) && editor.GetState().hasDraft && editor.GetState().displayStatus==RoiDisplayStatus::Failed,"late projection failure retained a misleading display status");
+    main->matrix=roiIdentityMatrix;Require(TickEditor(editor) && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"valid projection did not restore the current display");Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"projection recovery cancel failed");
     RoiRequest tiny;tiny.metadata.name="subvoxel analytic region";RoiPrimitive small;small.shape=RoiShape::Sphere;small.origin={1.25,1.25,1.25};small.radius=.05;
     tiny.definition={source,{{RoiNodeKind::Primitive,small},{RoiNodeKind::Primitive,small},{RoiNodeKind::Union,{},0,1}}};
     Require(editor.SendRequest({RoiEditingAction::Begin,tiny}).error==RoiError::None,"subvoxel analytic draft failed");const auto tinyDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-    while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<tinyDeadline){editor.OnHostTick();std::this_thread::yield();}
+    while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<tinyDeadline){TickEditor(editor);std::this_thread::yield();}
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Failed && editor.GetState().preview->GetContains(small.origin),"unsampled analytic geometry was reported as a true empty region");
     Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::None,"unsampled analytic display prevented valid saving");
     RoiRequest empty;empty.metadata.name="empty";empty.definition={source,{{RoiNodeKind::Empty}}};Require(editor.SendRequest({RoiEditingAction::Begin,empty}).error==RoiError::None,"empty draft failed");
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<deadline){editor.OnHostTick();std::this_thread::yield();}
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<deadline){TickEditor(editor);std::this_thread::yield();}
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Empty && editor.GetState().displayError==RoiError::None,"real empty region was confused with a display failure");Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"empty draft cancel failed");
     for(const auto shape:{RoiShape::HalfSpace,RoiShape::Brush}){
         RoiRequest draft;draft.metadata.name="参数同步";RoiPrimitive primitive;primitive.shape=shape;
@@ -778,7 +794,7 @@ void TestChunkedDisplay(bool throwOnWork=false){
     std::vector<RoiVoxel> voxels;for(int x=1;x<=32;++x)for(int y=1;y<=2;++y)for(int z=1;z<=2;++z)voxels.push_back({{x,y,z},1});
     RoiRequest draft;draft.metadata.name="块边界";RoiPrimitive primitive;primitive.shape=RoiShape::VoxelSet;primitive.voxels=MakeRoiVoxelFixture(voxels);draft.definition={source,{{RoiNodeKind::Primitive,primitive}}};
     Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"block display begin failed");FeatureOverlayState state;state.cursor={0,0,1};for(const auto& overlay:slice->overlays)overlay->SetOverlayState(state);
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<deadline){editor.OnHostTick();std::this_thread::yield();}
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<deadline){TickEditor(editor);std::this_thread::yield();}
     // 仅读取本 fixture 的私有稀疏候选缓存；它不以面网格参与绘制。
     const auto blocks=[&]{std::vector<vtkPolyData*> meshes;auto* collection=main->renderer->GetActors();collection->InitTraversal();while(auto* actor=collection->GetNextActor())if(vtkCompositePolyDataMapper::SafeDownCast(actor->GetMapper())){
         auto* data=vtkMultiBlockDataSet::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));if(data)for(unsigned index=0;index<data->GetNumberOfBlocks();++index)meshes.push_back(vtkPolyData::SafeDownCast(data->GetBlock(index)));}return meshes;};
@@ -791,9 +807,9 @@ void TestChunkedDisplay(bool throwOnWork=false){
     auto* contour=sliceLines();Require(contour,"direct slice contour did not finish");double length=0;vtkIdType count=0;const vtkIdType* ids=nullptr;auto* lines=contour->GetLines();lines->InitTraversal();while(lines->GetNextCell(count,ids)){Require(count==2,"slice emitted a non-segment");double a[3],b[3];contour->GetPoint(ids[0],a);contour->GetPoint(ids[1],b);Require(a[2]==1 && b[2]==1,"slice contour belongs to an old plane");length+=std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);}
     Require(std::abs(length-2*(32+2))<1e-12,"slice contour perimeter differs from its voxel rectangle");
     state.cursor={0,0,3};for(const auto& overlay:slice->overlays)overlay->SetOverlayState(state);
-    bool completed=false;const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(std::chrono::steady_clock::now()<until){editor.OnHostTick();if(editor.GetState().displayStatus!=RoiDisplayStatus::Updating && !sliceLines()){completed=true;break;}std::this_thread::yield();}
+    bool completed=false;const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(std::chrono::steady_clock::now()<until){TickEditor(editor);if(editor.GetState().displayStatus!=RoiDisplayStatus::Updating && !sliceLines()){completed=true;break;}std::this_thread::yield();}
     Require(completed && blocks()==initial && editor.GetState().preview->GetContains({10,1,1}),"slice movement rebuilt three-dimensional actors or changed formal membership");
-    main->lease->StopLease();Require(editor.OnHostTick() && !editor.GetState().hasDraft && data->GetDataGraph().view->GetData(source),"stopped view lease accepted a late display or deleted source data");
+    main->lease->StopLease();Require(TickEditor(editor) && !editor.GetState().hasDraft && data->GetDataGraph().view->GetData(source),"stopped view lease accepted a late display or deleted source data");
     Require(DetachEditor(editor) && main->overlays.empty() && slice->overlays.empty(),"block display resources leaked");
 }
 
@@ -838,7 +854,7 @@ void TestSliceOnlyDisplay(){
     RoiEditingHostFeature editor({{"slice"},{{"slice"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"slice-only attach failed");
     RoiRequest draft;draft.metadata.name="仅切片";draft.definition={source,{{RoiNodeKind::SourceDomain}}};
     Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"slice-only begin failed");FeatureOverlayState plane;plane.cursor={8,8,32};for(const auto& overlay:slice->overlays)overlay->SetOverlayState(plane);
-    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<until){editor.OnHostTick();std::this_thread::yield();}
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<until){TickEditor(editor);std::this_thread::yield();}
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && data->queries->total>0 && data->queries->outside==0,"slice-only display scanned unrelated three-dimensional voxel layers");
     Require(DetachEditor(editor) && slice->overlays.empty(),"slice-only resources leaked");
 }
@@ -863,7 +879,7 @@ void TestProgressiveDisplay(){
     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<until){
         const auto current=signals->load();if(current==consumed){std::this_thread::yield();continue;}consumed=current;
-        editor.OnHostTick();const auto count=blockCount();Require(count>=previous && count-previous<=4,"one tick consumed an unbounded set of display blocks");previous=count;
+        TickEditor(editor);const auto count=blockCount();Require(count>=previous && count-previous<=4,"one tick consumed an unbounded set of display blocks");previous=count;
         if(sliceMesh(top) && sliceMesh(front) && sliceMesh(side) && editor.GetState().displayStatus==RoiDisplayStatus::Updating){slicesEarly=true;
             if(!requestedMove){FeatureOverlayState plane;plane.cursor={128,8,14};for(const auto& overlay:top->overlays)overlay->SetOverlayState(plane);requestedMove=true;}}
         if(requestedMove && sliceMesh(top)){double point[3];sliceMesh(top)->GetPoint(0,point);if(point[2]==14 && editor.GetState().displayStatus==RoiDisplayStatus::Updating)movedEarly=true;}
@@ -872,7 +888,7 @@ void TestProgressiveDisplay(){
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && slicesEarly && movedEarly && previous==(islands.size()*12+4095)/4096,"slice updates waited for complete construction or dropped sparse boundary batches");
     Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"progressive cancel failed");begin();
     bool partial=false;const auto cancelUntil=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-    while(std::chrono::steady_clock::now()<cancelUntil){editor.OnHostTick();if(blockCount()>0 && editor.GetState().displayStatus==RoiDisplayStatus::Updating){partial=true;break;}std::this_thread::yield();}
+    while(std::chrono::steady_clock::now()<cancelUntil){TickEditor(editor);if(blockCount()>0 && editor.GetState().displayStatus==RoiDisplayStatus::Updating){partial=true;break;}std::this_thread::yield();}
     Require(partial,"progressive cancellation fixture did not reach a partial display");
     vtkWeakPointer<vtkPolyData> stale;
     auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(vtkCompositePolyDataMapper::SafeDownCast(actor->GetMapper()))
@@ -881,13 +897,13 @@ void TestProgressiveDisplay(){
     RoiEditingRequest replacement;replacement.action=RoiEditingAction::SetDraft;replacement.selection=RoiSelectionMode::Replace;RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={10,8,8};sphere.radius=.1;replacement.primitive=sphere;
     Require(editor.SendRequest(replacement).error==RoiError::None,"replacement during partial display failed");
     const auto releaseUntil=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-    while(stale && std::chrono::steady_clock::now()<releaseUntil){editor.OnHostTick();std::this_thread::yield();}
+    while(stale && std::chrono::steady_clock::now()<releaseUntil){TickEditor(editor);std::this_thread::yield();}
     Require(!stale && blockCount()==0 && editor.GetState().preview->GetContains(sphere.origin) && !editor.GetState().preview->GetContains({100,8,8}),"old display batches survived a new draft or retained hidden mesh storage");
     Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"replacement cancel failed");begin();
     partial=false;const auto sourceUntil=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-    while(std::chrono::steady_clock::now()<sourceUntil){editor.OnHostTick();if(blockCount()>0 && editor.GetState().displayStatus==RoiDisplayStatus::Updating){partial=true;break;}std::this_thread::yield();}
+    while(std::chrono::steady_clock::now()<sourceUntil){TickEditor(editor);if(blockCount()>0 && editor.GetState().displayStatus==RoiDisplayStatus::Updating){partial=true;break;}std::this_thread::yield();}
     Require(partial,"source expiry fixture did not reach a partial display");main->lease->StopLease();
-    Require(editor.OnHostTick() && !editor.GetState().hasDraft && blockCount()==0,"source lease expiry accepted queued display batches");
+    Require(TickEditor(editor) && !editor.GetState().hasDraft && blockCount()==0,"source lease expiry accepted queued display batches");
     Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None && DetachEditor(editor),"cancel/Detach blocked a bounded display producer");
     for(const auto& view:{main,top,front,side})Require(view->overlays.empty(),"cancelled progressive display retained an overlay");
     Require(weakHost.expired(),"detach retained the display notification port");
@@ -909,7 +925,7 @@ void TestCommittedComplexDisplayStatus()
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Updating,"complex draft did not schedule display");
     Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::None,"formal display commit failed");
     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-    while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<until){editor.OnHostTick();std::this_thread::yield();}
+    while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<until){TickEditor(editor);std::this_thread::yield();}
     Require(!editor.GetState().hasDraft && editor.GetState().displayStatus==RoiDisplayStatus::Displayed
         && editor.GetState().displayError==RoiError::None && editor.GetState().visibleRois.size()==1,
         "formal display retained the discarded draft status after rendering completed");
@@ -1021,6 +1037,9 @@ int main(int argc,char** argv)
     _CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
 #endif
     try {
+        if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
+        if(argc==2&&std::string(argv[1])=="projection-render"){TestProjectionFrameResources();return 0;}
+        if(argc==2&&std::string(argv[1])=="projection-views"){TestSparseProjectionViews();return 0;}
         if(argc==2&&std::string(argv[1])=="sparse-geometry"){TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();return 0;}
         if(argc==3&&std::string(argv[1])=="real-ct"){TestHostEditing(argv[2]);return 0;}
         if(argc==2&&std::string(argv[1])=="host-detach-retry"){TestHostEditing(nullptr);return 0;}
@@ -1033,7 +1052,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="worker-destruction"){TestWorkerDestruction(false);return 0;}
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
-        TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
