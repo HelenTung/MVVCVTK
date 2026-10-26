@@ -73,6 +73,10 @@ struct PlaneCut final {
 // geometric edge keys share crossing points across any number of incident faces.
 PlaneCut CutSurfacePlane(const Geometry&,const RoiSparse::Point& origin,
     const RoiSparse::Point& normal,const std::function<void()>& checkpoint={});
+// Closed membership of the very same stored triangular surface. Sheets have
+// boundary membership only. Uncertified ray/rounding cases are Unavailable.
+bool GetSurfaceContains(const Geometry&,const RoiSparse::Point&,
+    const std::function<void()>& checkpoint={});
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive&,const RoiSparse::Domain&,
     const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,const std::function<void()>&,const RoiSparse::ContourBoundary* prepared=nullptr);
 } // namespace RoiSparseProjection
