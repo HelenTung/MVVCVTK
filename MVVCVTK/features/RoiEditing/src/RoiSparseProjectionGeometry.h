@@ -11,10 +11,34 @@
 class vtkPolyData;
 namespace RoiSparse {struct ContourBoundary;}
 namespace RoiSparseProjection {
+// Source-space face hierarchy prepared once on the existing display worker.
+// Its leaves reference the exact immutable surface connectivity, not a new
+// sampled solid. Cap intersection/membership is a separate preparation step.
+struct SurfaceFace final {std::array<double,6> bounds;vtkIdType offset=0,count=0,id=0;};
+struct SurfaceNode final {std::array<double,6> bounds;std::size_t first=0,count=0,left=SIZE_MAX,right=SIZE_MAX;};
+struct SurfaceIndex final {
+    std::vector<SurfaceFace> faces;std::vector<SurfaceNode> nodes;
+    std::shared_ptr<BufferReservation> buffers;std::size_t cpuBytes=0;
+};
+std::shared_ptr<const SurfaceIndex> BuildSurfaceIndex(vtkPolyData*,const std::function<void()>& checkpoint={});
+struct PlaneCandidates final {std::vector<vtkIdType> faces;std::shared_ptr<BufferReservation> buffers;};
+PlaneCandidates GetPlaneCandidates(const SurfaceIndex&,const RoiSparse::Point& origin,
+    const RoiSparse::Point& normal,const std::function<void()>& checkpoint={});
+// Closed union of the exact selected, source-truncated voxel cells used by
+// the external-face builder. No continuous Query is called for membership.
+struct VoxelSolid final {
+    struct Run final {int first=0,last=0;};
+    GridGeometry3D grid;std::array<int,6> extent{};RoiSparse::Matrix sourceToIndex{};
+    std::vector<std::vector<Run>> rows;std::shared_ptr<BufferReservation> buffers;
+    std::size_t runBytes=0,cpuBytes=0;
+    bool GetContains(const RoiSparse::Point&)const;
+};
 // Published once, then never mutated. A renderer may outlive the Feature's
 // current preview; explicit readers and snapshots remain held by frame uses.
 struct Geometry final {
     vtkSmartPointer<vtkPolyData> surface;
+    std::shared_ptr<const SurfaceIndex> surfaceIndex;
+    std::shared_ptr<const VoxelSolid> voxelSolid;
     RoiReadSnapshot read;
     DataSnapshot source;
     std::shared_ptr<const void> readers;
@@ -31,10 +55,21 @@ public:
     void AddFace(const std::vector<RoiSparse::Point>& points);
     void AddQuad(const std::array<RoiSparse::Point,4>& points);
     void AddSurface(vtkPolyData*);
+    void BeginVoxelSolid(const GridGeometry3D&,const std::array<int,6>&);
+    void AddSelectedVoxel(const std::array<int,3>&);
     GeometrySnapshot Finish(bool empty,bool sheet=false);
 private:
     class Impl;std::unique_ptr<Impl> m_impl;
 };
+struct PlaneCut final {
+    RoiSparse::Point origin{},normal{},u{},v{};
+    std::vector<std::pair<std::array<double,2>,std::array<double,2>>> segments;
+    std::shared_ptr<BufferReservation> buffers;std::size_t candidateFaces=0,coplanarFaces=0;
+};
+// Complete source-plane intersections before viewport clipping. Canonical
+// geometric edge keys share crossing points across any number of incident faces.
+PlaneCut CutSurfacePlane(const Geometry&,const RoiSparse::Point& origin,
+    const RoiSparse::Point& normal,const std::function<void()>& checkpoint={});
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive&,const RoiSparse::Domain&,
     const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,const std::function<void()>&,const RoiSparse::ContourBoundary* prepared=nullptr);
 } // namespace RoiSparseProjection

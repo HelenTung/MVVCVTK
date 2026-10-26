@@ -574,6 +574,7 @@ public:
         const auto& nodes=read->GetDefinition().nodes;
         const bool discrete=std::none_of(nodes.begin(),nodes.end(),[](const auto& node){return node.kind==RoiNodeKind::Primitive && node.primitive.shape!=RoiShape::MaskReference && node.primitive.shape!=RoiShape::VoxelSet;});
         for(int a=0;a<3;++a){const auto low=std::max(double(extent[a*2]),std::ceil(indexed[a*2])),high=std::min(double(extent[a*2+1]),std::floor(indexed[a*2+1]));if(low>high){if(!discrete)throw RoiError::UnsupportedRoi;return true;}extent[a*2]=int(low);extent[a*2+1]=int(high);}
+        if(faceBuilder)faceBuilder->BeginVoxelSolid(grid,extent);
         // 全局整数边键消除共面内部边及跨块缝。四个有向法向位保留
         // 共边非流形的全部邻接；不假设每条边恰好关联两个面。
         using Vertex=std::array<std::int64_t,3>;using Key=std::pair<Vertex,Vertex>;
@@ -584,6 +585,7 @@ public:
             const std::array<double,3> index{static_cast<double>(x),static_cast<double>(y),static_cast<double>(z)};
             const auto p=point(index);bool candidate=true;for (int a=0;a<3;++a) if (p[a]<bounds[a*2] || p[a]>bounds[a*2+1]) candidate=false;
             if (!candidate || !prepared.query->GetContains(p)) continue;
+            if(faceBuilder)faceBuilder->AddSelectedVoxel({int(x),int(y),int(z)});
             for (int axis=0;axis<3;++axis) for (int side=0;side<2;++side) {
                 auto neighbour=index;neighbour[axis]+=side ? 1:-1;if (prepared.query->GetContains(point(neighbour))) continue;
                 std::array<Vertex,4> vertices{};const int a=(axis+1)%3,b=(axis+2)%3;

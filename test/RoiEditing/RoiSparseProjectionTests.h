@@ -21,7 +21,46 @@
 #include <iostream>
 #include <stdexcept>
 
+inline void TestSparseVoxelSolid(){
+    using namespace RoiSparseProjection;const auto require=[](bool value,const char* text){if(!value)throw std::runtime_error(text);};
+    GridGeometry3D grid;grid.extent={-2,2,4,8,-1,3};grid.dimensions={5,5,5};grid.origin={10,-7,20};grid.spacing={.7,1.2,.5};grid.direction={-1,.3,0,0,1,.2,0,0,1};auto matrix=roiIdentityMatrix;for(int r=0;r<3;++r){matrix[r*4+3]=grid.origin[r];for(int a=0;a<3;++a)matrix[r*4+a]=grid.direction[r*3+a]*grid.spacing[a];}
+    const auto selected=[](int x,int y,int z){return x>=-2 && x<=2 && y>=4 && y<=8 && z>=-1 && z<=3 && !(x==0 && y==6 && z==1);};
+    GeometryBuilder builder({},{},{},{});builder.BeginVoxelSolid(grid,grid.extent);
+    for(int z=-1;z<=3;++z)for(int y=4;y<=8;++y)for(int x=-2;x<=2;++x)if(selected(x,y,z)){builder.AddSelectedVoxel({x,y,z});for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side){std::array<int,3> next{x,y,z};next[axis]+=side?1:-1;if(selected(next[0],next[1],next[2]))continue;std::array<RoiSparse::Point,4> quad;for(int k=0;k<4;++k){RoiSparse::Point p{double(x),double(y),double(z)};p[axis]+=side?.5:-.5;p[(axis+1)%3]+=(k==1 || k==2)?.5:-.5;p[(axis+2)%3]+=k>=2?.5:-.5;for(int a=0;a<3;++a)p[a]=std::clamp(p[a],double(grid.extent[a*2]),double(grid.extent[a*2+1]));quad[k]=RoiSparse::Map(matrix,p);}builder.AddQuad(quad);}}
+    const auto geometry=builder.Finish(false);require(geometry->voxelSolid && !geometry->isSheet,"selected-cell membership did not publish as the same 3D entity");const auto& solid=*geometry->voxelSolid;unsigned samples=0;
+    for(int z=-6;z<=14;z+=2)for(int y=14;y<=34;y+=2)for(int x=-10;x<=10;x+=2){const RoiSparse::Point index{x*.25,y*.25,z*.25};bool expected=false;for(int cz=-1;cz<=3;++cz)for(int cy=4;cy<=8;++cy)for(int cx=-2;cx<=2;++cx)if(selected(cx,cy,cz)){const std::array<int,3> c{cx,cy,cz};bool inside=true;for(int a=0;a<3;++a)inside=inside && index[a]>=std::max(double(grid.extent[a*2]),c[a]-.5) && index[a]<=std::min(double(grid.extent[a*2+1]),c[a]+.5);expected=expected || inside;}require(solid.GetContains(RoiSparse::Map(matrix,index))==expected,"cached entity membership differs from independent union of source-truncated closed cells");++samples;}
+    require(!solid.GetContains(RoiSparse::Map(matrix,{0,6,1})) && solid.GetContains(RoiSparse::Map(matrix,{.5,6,1})) && !solid.GetContains(RoiSparse::Map(matrix,{-2.25,4,-1})),"cavity, closed contact or source truncation membership changed");
+    bool rejected=false;try{builder.AddSelectedVoxel({0,6,1});}catch(RoiError error){rejected=error==RoiError::InvalidRequest;}require(rejected,"published voxel membership was mutable through its builder");
+    std::cout<<"projection-voxel-solid: samples="<<samples<<" independent closed cells, cavity/contact/source clipping, reflected shear and immutable row cache passed\n";
+}
+inline void TestSparsePlaneCuts(){
+    using namespace RoiSparseProjection;const auto require=[](bool value,const char* text){if(!value)throw std::runtime_error(text);};GeometryBuilder builder({},{},{},{});for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side){std::array<RoiSparse::Point,4> quad;for(int k=0;k<4;++k){quad[k][axis]=side?2:0;quad[k][(axis+1)%3]=(k==1 || k==2)?2:0;quad[k][(axis+2)%3]=k>=2?2:0;}builder.AddQuad(quad);}const auto cube=builder.Finish(false);
+    const auto source=[](const PlaneCut& cut,const std::array<double,2>& p){return RoiSparse::Add(cut.origin,RoiSparse::Add(RoiSparse::Scale(cut.u,p[0]),RoiSparse::Scale(cut.v,p[1])));};
+    for(int axis=0;axis<3;++axis)for(double coordinate:{0.,1.,2.,3.}){RoiSparse::Point origin{},normal{};origin[axis]=coordinate;normal[axis]=1;const auto cut=CutSurfacePlane(*cube,origin,normal);std::set<std::pair<RoiSparse::Point,RoiSparse::Point>> unique;
+        for(const auto& segment:cut.segments){auto a=source(cut,segment.first),b=source(cut,segment.second);require(a[axis]==coordinate && b[axis]==coordinate,"face cut left the declared source plane");for(int k=0;k<3;++k){require(a[k]>=0 && a[k]<=2 && b[k]>=0 && b[k]<=2,"closed cube cut escaped its true surface");if(k!=axis)require((a[k]==0 || a[k]==2) && (b[k]==0 || b[k]==2),"coplanar cube cut invented a diagonal endpoint");}if(b<a)std::swap(a,b);unique.insert({a,b});}
+        require(unique.size()==(coordinate==3?0:4),"source boundary coplanar/crossing/outside plane omitted an edge or added a diagonal");if(coordinate==0 || coordinate==2)require(cut.coplanarFaces==1,"source-boundary coplanar face was not retained for arrangement");}
+    const auto tangent=CutSurfacePlane(*cube,{2,2,2},{1,1,1});require(tangent.segments.empty(),"corner-only contact became a filled cap segment");const auto shared=CutSurfacePlane(*cube,{2,2,0},{1,1,0});require(shared.segments.size()==2,"two incident edge-contact faces lost their shared canonical cut");
+    GeometryBuilder collinear({},{},{},{});collinear.AddFace({{0,-1,0},{1,-1,0},{1,1,0},{-1,1,0},{-1,-1,0}});const auto face=collinear.Finish(false,true);const auto cut=CutSurfacePlane(*face,{0,-1,0},{0,1,0});require(cut.segments.size()==1,"collinear face contact did not produce one segment");auto a=source(cut,cut.segments[0].first),b=source(cut,cut.segments[0].second);if(b<a)std::swap(a,b);require(a==RoiSparse::Point{-1,-1,0} && b==RoiSparse::Point{1,-1,0},"middle-first collinear contact lost its other extreme endpoint");
+    std::cout<<"projection-plane-cut: all source faces/coplanar upper endpoints, corner/edge contact and middle-first collinear extrema passed (raw arrangement input, not filled cap)\n";
+}
+inline void TestSparseSurfaceIndex(){
+    using namespace RoiSparseProjection;const auto require=[](bool value,const char* text){if(!value)throw std::runtime_error(text);};
+    GeometryBuilder builder({},{},{},{});for(int y=0;y<64;++y)for(int x=0;x<64;++x){const double z=(x+y)%7;std::array<RoiSparse::Point,4> quad{{{double(x),double(y),z},{x+1.,double(y),z},{x+1.,y+1.,z},{double(x),y+1.,z}}};for(auto& p:quad)p={20-2*p[0]+.3*p[1],1.5*p[1]+.2*p[2],.5*p[2]+3};builder.AddQuad(quad);}const auto geometry=builder.Finish(false,true);require(geometry->surfaceIndex && geometry->surfaceIndex->faces.size()==4096 && geometry->surfaceIndex->cpuBytes>0,"worker face hierarchy did not index the exact immutable surface");
+    const auto time=geometry->surface->GetMTime();const auto version=geometry->version;
+    for(const auto& plane:std::vector<std::pair<RoiSparse::Point,RoiSparse::Point>>{{{0,0,3},{0,0,1}},{{-12,30,4},{1,0,0}},{{3,7,4},{1,2,-.5}},{{1000,0,0},{1,0,0}}}){
+        const auto candidates=GetPlaneCandidates(*geometry->surfaceIndex,plane.first,plane.second);std::set<vtkIdType> actual(candidates.faces.begin(),candidates.faces.end());require(actual.size()==candidates.faces.size(),"face hierarchy duplicated a leaf candidate");
+        auto* cells=geometry->surface->GetPolys();cells->InitTraversal();vtkIdType count,id=0;const vtkIdType* ids;
+        while(cells->GetNextCell(count,ids)){long double low=INFINITY,high=-INFINITY;for(vtkIdType i=0;i<count;++i){double point[3];geometry->surface->GetPoint(ids[i],point);long double value=0;for(int a=0;a<3;++a)value+=(static_cast<long double>(point[a])-plane.first[a])*plane.second[a];low=std::min(low,value);high=std::max(high,value);}if(low<=0 && high>=0)require(actual.count(id)!=0,"hierarchy omitted a true face-plane crossing or coplanar face");++id;}
+        if(plane.first[0]==1000)require(actual.empty(),"outside plane returned a false visible face set");
+    }
+    auto* publishedCells=geometry->surface->GetPolys();publishedCells->InitTraversal();vtkIdType number;const vtkIdType* vertexIds;publishedCells->GetNextCell(number,vertexIds);const auto traversal=publishedCells->GetTraversalCellId();
+    unsigned checks=0;auto prepared=BuildSurfaceIndex(geometry->surface,[&]{++checks;});require(checks>8,"large hierarchy did not expose bounded preparation checkpoints");const unsigned total=checks;prepared.reset();
+    for(const auto stop:{1u,2u,3u,total/2,total-1,total}){checks=0;bool cancelled=false;try{(void)BuildSurfaceIndex(geometry->surface,[&]{if(++checks==stop)throw RoiError::Cancelled;});}catch(RoiError error){cancelled=error==RoiError::Cancelled;}require(cancelled && checks==stop,"surface index ignored a preparation cancellation point");}
+    require(geometry->surface->GetMTime()==time && geometry->version==version && geometry->surfaceIndex->faces.size()==4096 && publishedCells->GetTraversalCellId()==traversal,"cancelled face-index preparation mutated the published geometry or shared cell traversal");
+    std::cout<<"projection-face-index: 4096 exact faces, reflected/sheared coordinates, crossing/coplanar/outside planes and bounded preparation cancellation passed\n";
+}
 inline void TestSparseProjectionMask(){
+    TestSparseSurfaceIndex();TestSparseVoxelSolid();TestSparsePlaneCuts();
     using namespace RoiSparseProjection;
     const auto require=[](bool value,const char* text){if(!value)throw std::runtime_error(text);};
     {BufferReservation active,candidate;active.Resize(BufferReservation::cpuLimit-64,0);bool denied=false;try{candidate.Resize(128,0);}catch(RoiError error){denied=error==RoiError::TooLarge;}require(denied,"simultaneous display candidates bypassed task buffer limit");active.Resize(0,0);candidate.Resize(128,0);}
