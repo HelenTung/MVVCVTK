@@ -68,6 +68,7 @@ struct PlaneCut final {
     RoiSparse::Point origin{},normal{},u{},v{};
     std::vector<std::pair<std::array<double,2>,std::array<double,2>>> segments;
     std::shared_ptr<BufferReservation> buffers;std::size_t candidateFaces=0,coplanarFaces=0;
+    std::uint64_t geometryVersion=0;
 };
 // Complete source-plane intersections before viewport clipping. Canonical
 // geometric edge keys share crossing points across any number of incident faces.
@@ -83,6 +84,27 @@ struct TriangulatedSurface final {vtkSmartPointer<vtkPolyData> surface;std::shar
 // Input and bounded numeric output arrays coexist under this temporary lease.
 // Native VTK object/allocator/internal scratch overhead is not a process limit.
 TriangulatedSurface TriangulateStoredSurface(vtkPolyData*,const std::function<void()>& checkpoint={},TriangulationStats* stats=nullptr,std::size_t retainedInputBytes=0);
+struct PlaneArrangement final {
+    std::shared_ptr<BufferReservation> buffers;
+    std::vector<std::array<double,2>> vertices;
+    std::vector<std::array<std::size_t,2>> edges;
+    std::size_t candidatePairs=0,workUnits=0,peakArrayBytes=0;
+};
+// Atomic undirected segment graph only; member-side classification, stitching
+// and cap filling are subsequent steps. No topology is inferred from 2 faces.
+PlaneArrangement NodePlaneSegments(const PlaneCut&,const std::function<void()>& checkpoint={},const std::function<void(const char*)>& onStage={});
+struct PlaneCap final {
+    RoiSparse::Point origin{},normal{},u{},v{};
+    std::shared_ptr<BufferReservation> buffers;
+    vtkSmartPointer<vtkPolyData> triangles; // plane-local (u,v,0), not source XYZ
+    std::uint64_t geometryVersion=0;
+    std::size_t atomicEdges=0,boundaryEdges=0,loops=0,memberTests=0;
+    std::size_t positiveLoops=0,negativeLoops=0,unknownLoopOrientations=0;
+    std::size_t slabs=0,bandCandidates=0,selectedBands=0,outputTriangles=0;
+    std::size_t workUnits=0,peakArrayBytes=0,inputSegments=0,inputVertices=0;
+};
+PlaneCap PreparePlaneCap(const Geometry&,const PlaneCut&,
+    const std::function<void()>& checkpoint={},const std::function<void(const char*)>& onStage={});
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive&,const RoiSparse::Domain&,
     const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,const std::function<void()>&,const RoiSparse::ContourBoundary* prepared=nullptr);
 } // namespace RoiSparseProjection

@@ -178,7 +178,7 @@ bool GetSurfaceContains(const Geometry& geometry,const RoiSparse::Point& point,c
 }
 PlaneCut CutSurfacePlane(const Geometry& geometry,const RoiSparse::Point& origin,const RoiSparse::Point& normal,const std::function<void()>& checkpoint){
     if(!geometry.surface || !geometry.surfaceIndex)throw RoiError::InvalidGeometry;const auto check=[&]{if(checkpoint)checkpoint();};std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};check();
-    auto candidates=GetPlaneCandidates(*geometry.surfaceIndex,origin,normal,checkpoint);PlaneCut result;result.origin=origin;const double maximum=std::max({std::abs(normal[0]),std::abs(normal[1]),std::abs(normal[2])});result.normal={normal[0]/maximum,normal[1]/maximum,normal[2]/maximum};const double length=std::hypot(result.normal[0],result.normal[1],result.normal[2]);for(auto& value:result.normal)value/=length;RoiSparse::Basis(result.normal,result.u,result.v);result.candidateFaces=candidates.faces.size();
+    auto candidates=GetPlaneCandidates(*geometry.surfaceIndex,origin,normal,checkpoint);PlaneCut result;result.geometryVersion=geometry.version;result.origin=origin;const double maximum=std::max({std::abs(normal[0]),std::abs(normal[1]),std::abs(normal[2])});result.normal={normal[0]/maximum,normal[1]/maximum,normal[2]/maximum};const double length=std::hypot(result.normal[0],result.normal[1],result.normal[2]);for(auto& value:result.normal)value/=length;RoiSparse::Basis(result.normal,result.u,result.v);result.candidateFaces=candidates.faces.size();
     vtkSmartPointer<vtkCellArrayIterator> iterator;iterator.TakeReference(geometry.surface->GetPolys()->NewIterator());std::size_t edges=0;vtkIdType count=0;const vtkIdType* ids=nullptr;
     for(const auto id:candidates.faces){tick();iterator->GetCellAtId(id,count,ids);edges=Sum(edges,std::size_t(count));}
     struct Edge final {RoiSparse::Point a,b,point{};std::size_t face=0,order=0;bool aOn=false,bOn=false,crossing=false;};
@@ -202,6 +202,113 @@ PlaneCut CutSurfacePlane(const Geometry& geometry,const RoiSparse::Point& origin
             if(have && a!=b)result.segments.push_back({flat(a),flat(b)});
         }first=last;
     }check();return result;
+}
+namespace {
+// All dynamically growing working vectors share an admission lease, including
+// old/new capacity during growth. The returned graph owns a separate lease.
+struct ArrangementStorage final {
+    BufferReservation buffers;std::size_t bytes=0,peakBytes=0;
+    template<class T> void Reserve(std::vector<T>& values,std::size_t count){if(count<=values.capacity())return;const auto old=values.capacity();const auto request=Sum(bytes,Product(Product(count-old,sizeof(T)),3));buffers.Resize(request,0);peakBytes=std::max(peakBytes,request);values.reserve(count);bytes=Sum(bytes,Product(values.capacity()-old,sizeof(T)));buffers.Resize(bytes,0);}
+    template<class T> void Push(std::vector<T>& values,const T& value){if(values.size()==values.capacity())Reserve(values,values.capacity()?Product(values.capacity(),2):16);values.push_back(value);}
+};
+using P2=std::array<double,2>;
+struct ExactExpansion final {
+    std::array<double,32> values{};std::size_t size=0;
+    void Add(double value){double carry=value;std::size_t output=0;for(std::size_t i=0;i<size;++i){const auto sum=RoundedSum(carry,values[i]);if(sum.second!=0)values[output++]=sum.second;carry=sum.first;}if(carry!=0){if(output==values.size())throw RoiError::Unavailable;values[output++]=carry;}size=output;}
+    int Sign()const{return size?(values[size-1]>0?1:-1):0;}
+};
+std::pair<double,double> ExactDifference(double a,double b){(void)I(a);(void)I(b);return RoundedSum(a,-b);}
+int Orientation2(const P2& a,const P2& b,const P2& c){
+    const auto x=ExactDifference(b[0],a[0]),y=ExactDifference(b[1],a[1]),u=ExactDifference(c[0],a[0]),v=ExactDifference(c[1],a[1]);ExactExpansion sum;
+    const auto product=[&](double a,double b,bool negative){if(a==0 || b==0)return;if(std::ilogb(a)+std::ilogb(b)<-916)throw RoiError::Unavailable;const double value=a*b;if(!std::isfinite(value))throw RoiError::Unavailable;const double error=std::fma(a,b,-value);sum.Add(negative?-error:error);sum.Add(negative?-value:value);};
+    for(double a:{x.first,x.second})for(double b:{v.first,v.second})product(a,b,false);for(double a:{y.first,y.second})for(double b:{u.first,u.second})product(a,b,true);return sum.Sign();
+}
+}
+PlaneArrangement NodePlaneSegments(const PlaneCut& cut,const std::function<void()>& checkpoint,const std::function<void(const char*)>& onStage){
+    (void)NumericalMode();const auto check=[&]{if(checkpoint)checkpoint();};std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};check();ArrangementStorage storage;const auto stage=[&](const char* name){if(onStage)onStage(name);check();};stage("input");
+    struct Segment {P2 a,b;std::array<double,4> bounds;};struct Split {std::size_t segment;double t;P2 point;};struct Node {std::array<double,4> bounds;std::size_t first=0,count=0,left=SIZE_MAX,right=SIZE_MAX;};
+    std::vector<Segment> segments;std::vector<Split> splits;std::vector<Node> nodes;std::vector<std::size_t> order;
+    storage.Reserve(segments,cut.segments.size());storage.Reserve(splits,Product(cut.segments.size(),2));
+    for(const auto& input:cut.segments){tick();for(double v:input.first)(void)I(v);for(double v:input.second)(void)I(v);if(input.first==input.second)continue;Segment segment{input.first,input.second,{}};for(int k=0;k<2;++k){segment.bounds[k*2]=std::min(segment.a[k],segment.b[k]);segment.bounds[k*2+1]=std::max(segment.a[k],segment.b[k]);}const auto id=segments.size();segments.push_back(segment);splits.push_back({id,0,segment.a});splits.push_back({id,1,segment.b});}
+    stage("index");storage.Reserve(order,segments.size());for(std::size_t i=0;i<segments.size();++i){tick();order.push_back(i);}storage.Reserve(nodes,Product(segments.size(),2));
+    const auto build=[&](const auto& self,std::size_t first,std::size_t count)->std::size_t{tick();const auto id=nodes.size();nodes.push_back({{INFINITY,-INFINITY,INFINITY,-INFINITY},first,count});for(std::size_t i=0;i<count;++i){tick();const auto& b=segments[order[first+i]].bounds;for(int k=0;k<2;++k){nodes[id].bounds[k*2]=std::min(nodes[id].bounds[k*2],b[k*2]);nodes[id].bounds[k*2+1]=std::max(nodes[id].bounds[k*2+1],b[k*2+1]);}}if(count>8){const auto bounds=nodes[id].bounds;const int axis=bounds[3]-bounds[2]>bounds[1]-bounds[0]?1:0;const auto middle=first+count/2;std::nth_element(order.begin()+first,order.begin()+middle,order.begin()+first+count,[&](std::size_t a,std::size_t b){tick();const auto& x=segments[a].bounds;const auto& y=segments[b].bounds;const double cx=x[axis*2]*.5+x[axis*2+1]*.5,cy=y[axis*2]*.5+y[axis*2+1]*.5;return cx<cy || (cx==cy && a<b);});nodes[id].left=self(self,first,count/2);nodes[id].right=self(self,middle,count-count/2);nodes[id].count=0;}return id;};if(!segments.empty())build(build,0,segments.size());
+    const auto contains=[](const Segment& segment,const P2& point){return point[0]>=segment.bounds[0] && point[0]<=segment.bounds[1] && point[1]>=segment.bounds[2] && point[1]<=segment.bounds[3];};
+    const auto append=[&](std::size_t id,const P2& point){const auto& segment=segments[id];const auto delta=RoiSparse::Sub2(segment.b,segment.a);const int axis=std::abs(delta[0])>=std::abs(delta[1])?0:1;const double t=point==segment.a?0:point==segment.b?1:(point[axis]-segment.a[axis])/delta[axis];if(!std::isfinite(t) || t<0 || t>1)throw RoiError::Unavailable;storage.Push(splits,Split{id,t,point});};
+    PlaneArrangement result;
+    const auto pair=[&](std::size_t i,std::size_t j){tick();++result.candidatePairs;const auto& a=segments[i];const auto& b=segments[j];const int ab0=Orientation2(a.a,a.b,b.a),ab1=Orientation2(a.a,a.b,b.b),ba0=Orientation2(b.a,b.b,a.a),ba1=Orientation2(b.a,b.b,a.b);
+        if(ab0==0 && contains(a,b.a))append(i,b.a);if(ab1==0 && contains(a,b.b))append(i,b.b);if(ba0==0 && contains(b,a.a))append(j,a.a);if(ba1==0 && contains(b,a.b))append(j,a.b);
+        if(ab0*ab1<0 && ba0*ba1<0){const auto d=RoiSparse::Sub2(a.b,a.a),e=RoiSparse::Sub2(b.b,b.a),offset=RoiSparse::Sub2(b.a,a.a);const double denominator=RoiSparse::Cross2(d,e),numerator=RoiSparse::Cross2(offset,e);if(denominator==0 || !std::isfinite(denominator) || !std::isfinite(numerator))throw RoiError::Unavailable;const double t=numerator/denominator;if(!(t>0 && t<1))throw RoiError::Unavailable;const P2 point{a.a[0]+t*d[0],a.a[1]+t*d[1]};append(i,point);append(j,point);}
+    };
+    stage("pairs");for(std::size_t i=0;i<segments.size();++i){tick();std::array<std::size_t,sizeof(std::size_t)*8+1> stack{};std::size_t size=0;if(!nodes.empty())stack[size++]=0;while(size){tick();const auto& node=nodes[stack[--size]];bool overlaps=true;for(int k=0;k<2;++k)overlaps=overlaps && segments[i].bounds[k*2]<=node.bounds[k*2+1] && node.bounds[k*2]<=segments[i].bounds[k*2+1];if(!overlaps)continue;if(node.left==SIZE_MAX){for(std::size_t k=0;k<node.count;++k){tick();const auto j=order[node.first+k];if(j<=i)continue;bool hit=true;for(int a=0;a<2;++a)hit=hit && segments[i].bounds[a*2]<=segments[j].bounds[a*2+1] && segments[j].bounds[a*2]<=segments[i].bounds[a*2+1];if(hit)pair(i,j);}}else{if(size+2>stack.size())throw RoiError::Unavailable;stack[size++]=node.left;stack[size++]=node.right;}}}
+    stage("vertices");result.buffers=std::make_shared<BufferReservation>();result.buffers->Resize(Product(Sum(Product(splits.size(),sizeof(P2)),Product(splits.size(),sizeof(std::array<std::size_t,2>))),3),0);result.peakArrayBytes=std::max(storage.peakBytes,Sum(storage.bytes,result.buffers->GetCpu()));result.vertices.reserve(splits.size());result.edges.reserve(splits.size());
+    for(const auto& split:splits){tick();result.vertices.push_back(split.point);}std::sort(result.vertices.begin(),result.vertices.end(),[&](const auto& a,const auto& b){tick();return a<b;});std::size_t unique=0;for(const auto& point:result.vertices){tick();if(!unique || point!=result.vertices[unique-1])result.vertices[unique++]=point;}result.vertices.resize(unique);
+    stage("atomic");std::sort(splits.begin(),splits.end(),[&](const Split& a,const Split& b){tick();return a.segment<b.segment || (a.segment==b.segment && (a.t<b.t || (a.t==b.t && a.point<b.point)));});
+    for(std::size_t i=1;i<splits.size();++i){tick();if(splits[i-1].segment!=splits[i].segment || splits[i-1].point==splits[i].point)continue;auto a=std::size_t(std::lower_bound(result.vertices.begin(),result.vertices.end(),splits[i-1].point)-result.vertices.begin()),b=std::size_t(std::lower_bound(result.vertices.begin(),result.vertices.end(),splits[i].point)-result.vertices.begin());if(a>b)std::swap(a,b);result.edges.push_back({a,b});}
+    std::sort(result.edges.begin(),result.edges.end(),[&](const auto& a,const auto& b){tick();return a<b;});unique=0;for(const auto& edge:result.edges){tick();if(!unique || edge!=result.edges[unique-1])result.edges[unique++]=edge;}result.edges.resize(unique);result.buffers->Resize(Sum(Product(result.vertices.capacity(),sizeof(P2)),Product(result.edges.capacity(),sizeof(std::array<std::size_t,2>))),0);result.workUnits=work;check();return result;
+}
+PlaneCap PreparePlaneCap(const Geometry& geometry,const PlaneCut& cut,const std::function<void()>& checkpoint,const std::function<void(const char*)>& onStage){
+    if(!geometry.version || cut.geometryVersion!=geometry.version)throw RoiError::InvalidRequest;
+    const auto check=[&]{if(checkpoint)checkpoint();};std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};const auto stage=[&](const char* name){if(onStage)onStage(name);check();};stage("noding");const auto graph=NodePlaneSegments(cut,checkpoint);ArrangementStorage storage;PlaneCap result;result.origin=cut.origin;result.normal=cut.normal;result.u=cut.u;result.v=cut.v;result.geometryVersion=geometry.version;result.atomicEdges=graph.edges.size();result.inputSegments=cut.segments.size();result.inputVertices=graph.vertices.size();result.peakArrayBytes=graph.peakArrayBytes;result.triangles=vtkSmartPointer<vtkPolyData>::New();result.buffers=std::make_shared<BufferReservation>();
+    const auto finishEmpty=[&]{result.workUnits=Sum(work,graph.workUnits);result.peakArrayBytes=std::max(result.peakArrayBytes,Sum(graph.buffers->GetCpu(),storage.peakBytes));check();return result;};
+    if(graph.edges.empty())return finishEmpty();
+    const auto cross=[](const std::array<Interval,2>& a,const std::array<Interval,2>& b){return Subtract(ProductI(a[0],b[1]),ProductI(a[1],b[0]));};
+    const auto delta=[](const P2& a,const P2& b){return std::array<Interval,2>{Subtract(I(a[0]),I(b[0])),Subtract(I(a[1]),I(b[1]))};};
+    const auto absolute=[](Interval value){if(value.lo>=0)return value;if(value.hi<=0)return Neg(value);return Interval{0,std::max(-value.lo,value.hi)};};
+    const auto source=[&](const P2& point){return RoiSparse::Add(cut.origin,RoiSparse::Add(RoiSparse::Scale(cut.u,point[0]),RoiSparse::Scale(cut.v,point[1])));};
+    const auto contains=[&](const P2& point){tick();++result.memberTests;const auto p=source(point);return geometry.voxelSolid?geometry.voxelSolid->GetContains(p,checkpoint):GetSurfaceContains(geometry,p,checkpoint);};
+    std::vector<std::array<std::size_t,2>> boundary;storage.Reserve(boundary,graph.edges.size());
+    stage("classify");for(std::size_t edge=0;edge<graph.edges.size();++edge){tick();const auto ids=graph.edges[edge];const auto a=graph.vertices[ids[0]],b=graph.vertices[ids[1]];const P2 middle{a[0]*.5+b[0]*.5,a[1]*.5+b[1]*.5},direction=RoiSparse::Sub2(b,a);const double length=std::max(std::abs(direction[0]),std::abs(direction[1]));if(!(length>0) || !std::isfinite(length))throw RoiError::Unavailable;double clearance=length;
+        // A conservative positive distance to every other *bounded* segment.
+        // Supporting-line distance is used only when its box contains middle.
+        // No epsilon displacement, nearest-component deletion or Query scan.
+        for(std::size_t other=0;other<graph.edges.size();++other){tick();if(other==edge)continue;const auto c=graph.vertices[graph.edges[other][0]],d=graph.vertices[graph.edges[other][1]];double boxDistance=0;
+            for(int axis=0;axis<2;++axis){const double low=std::min(c[axis],d[axis]),high=std::max(c[axis],d[axis]);if(middle[axis]<low)boxDistance=std::max(boxDistance,Subtract(I(low),I(middle[axis])).lo);else if(middle[axis]>high)boxDistance=std::max(boxDistance,Subtract(I(middle[axis]),I(high)).lo);}
+            if(boxDistance>0){clearance=std::min(clearance,boxDistance);continue;}const auto e=delta(d,c);const auto determinant=absolute(cross(e,delta(middle,c)));const auto norm=Add(absolute(e[0]),absolute(e[1]));if(!(determinant.lo>0) || !(norm.hi>0))throw RoiError::Unavailable;const auto distance=DivideI({determinant.lo,determinant.lo},norm.hi);if(!(distance.lo>0))throw RoiError::Unavailable;clearance=std::min(clearance,distance.lo);
+        }
+        const double step=clearance*.125;if(!(step>0))throw RoiError::Unavailable;const P2 offset{direction[1]/length*step,-direction[0]/length*step},right{middle[0]+offset[0],middle[1]+offset[1]},left{middle[0]-offset[0],middle[1]-offset[1]};
+        if(Orientation2(a,b,right)>=0 || Orientation2(a,b,left)<=0 || source(right)==source(middle) || source(left)==source(middle))throw RoiError::Unavailable;
+        const bool r=contains(right),l=contains(left);if(r!=l)boundary.push_back(r?std::array<std::size_t,2>{ids[1],ids[0]}:ids);
+    }
+    result.boundaryEdges=boundary.size();if(boundary.empty())return finishEmpty();
+    stage("stitch");std::vector<std::size_t> heads,next,incoming;std::vector<std::uint8_t> visited;storage.Reserve(heads,graph.vertices.size());storage.Reserve(incoming,graph.vertices.size());storage.Reserve(next,boundary.size());storage.Reserve(visited,boundary.size());
+    for(std::size_t i=0;i<graph.vertices.size();++i){tick();heads.push_back(SIZE_MAX);incoming.push_back(0);}for(std::size_t i=0;i<boundary.size();++i){tick();next.push_back(heads[boundary[i][0]]);heads[boundary[i][0]]=i;++incoming[boundary[i][1]];visited.push_back(0);}
+    for(std::size_t vertex=0;vertex<heads.size();++vertex){tick();std::size_t outgoing=0;for(auto edge=heads[vertex];edge!=SIZE_MAX;edge=next[edge]){tick();++outgoing;}if(outgoing!=incoming[vertex])throw RoiError::Unavailable;}
+    // Stitch only certified boundary edges, retaining arbitrary-degree contact
+    // vertices. This is an area cap, never a new interpretation of thin sheets.
+    for(std::size_t seed=0;seed<boundary.size();++seed){tick();if(visited[seed])continue;++result.loops;auto edge=seed;std::size_t steps=0;Interval loopArea;const auto loopOrigin=graph.vertices[boundary[seed][0]];
+        do{tick();if(visited[edge] || ++steps>boundary.size())throw RoiError::Unavailable;visited[edge]=1;const auto current=boundary[edge];loopArea=Add(loopArea,cross(delta(graph.vertices[current[0]],loopOrigin),delta(graph.vertices[current[1]],loopOrigin)));const auto d=RoiSparse::Sub2(graph.vertices[current[1]],graph.vertices[current[0]]);std::size_t chosen=SIZE_MAX;double best=-INFINITY;
+            for(auto candidate=heads[current[1]];candidate!=SIZE_MAX;candidate=next[candidate]){tick();if(visited[candidate] && candidate!=seed)continue;const auto e=RoiSparse::Sub2(graph.vertices[boundary[candidate][1]],graph.vertices[current[1]]);const double angle=std::atan2(RoiSparse::Cross2(d,e),d[0]*e[0]+d[1]*e[1]);if(angle>best || (angle==best && candidate<chosen)){best=angle;chosen=candidate;}}if(chosen==SIZE_MAX)throw RoiError::Unavailable;edge=chosen;
+        }while(edge!=seed);if(steps<3)throw RoiError::Unavailable;const int orientation=Sign(loopArea);result.positiveLoops+=orientation==1;result.negativeLoops+=orientation==-1;result.unknownLoopOrientations+=orientation==0 || orientation==2;
+    }
+    stage("fill");std::vector<double> positions;storage.Reserve(positions,Product(boundary.size(),2));for(const auto& edge:boundary){tick();positions.push_back(graph.vertices[edge[0]][0]);positions.push_back(graph.vertices[edge[1]][0]);}std::sort(positions.begin(),positions.end(),[&](double a,double b){tick();return a<b;});std::size_t unique=0;for(double x:positions){tick();if(!unique || x!=positions[unique-1])positions[unique++]=x;}positions.resize(unique);result.slabs=unique?unique-1:0;
+    struct Crossing {std::size_t edge;double y,left,right;};std::vector<Crossing> crossings;storage.Reserve(crossings,boundary.size());std::vector<double> leftEvents,rightEvents;storage.Reserve(leftEvents,Product(boundary.size(),2));storage.Reserve(rightEvents,Product(boundary.size(),2));
+    const auto sortEvents=[&](std::vector<double>& events){std::sort(events.begin(),events.end(),[&](double a,double b){tick();return a<b;});std::size_t size=0;for(double y:events){tick();if(!size || y!=events[size-1])events[size++]=y;}events.resize(size);};
+    vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> polygons;result.triangles->SetPoints(points);result.triangles->SetPolys(polygons);
+    const auto emit=[&](P2 a,P2 b,P2 c){tick();const int sign=Orientation2(a,b,c);if(!sign)return;if(sign<0)std::swap(b,c);if(points->GetNumberOfPoints()>std::numeric_limits<vtkIdType>::max()-3)throw RoiError::TooLarge;
+        const auto pointCount=Sum(std::size_t(points->GetNumberOfPoints()),3),triangleCount=Sum(std::size_t(polygons->GetNumberOfCells()),1);const auto dataBytes=Sum(Product(pointCount,3*sizeof(double)),Product(Sum(Product(triangleCount,4),1),sizeof(vtkIdType)));result.buffers->Resize(Sum(Product(dataBytes,3),4096),0);result.peakArrayBytes=std::max(result.peakArrayBytes,Sum(graph.buffers->GetCpu(),Sum(storage.peakBytes,result.buffers->GetCpu())));const vtkIdType ids[]{points->InsertNextPoint(a[0],a[1],0),points->InsertNextPoint(b[0],b[1],0),points->InsertNextPoint(c[0],c[1],0)};polygons->InsertNextCell(3,ids);
+    };
+    // All topology-changing X coordinates occur at noded vertices. Within an
+    // open slab, certified boundary segments have fixed vertical order. Fill
+    // only member-certified finite bands, preserving holes and touching islands
+    // without a polygon-hole bridge or a guessed triangulator orientation.
+    for(std::size_t slab=1;slab<positions.size();++slab){tick();const double left=positions[slab-1],right=positions[slab],middle=left*.5+right*.5;if(!(middle>left && middle<right))throw RoiError::Unavailable;crossings.clear();leftEvents.clear();rightEvents.clear();
+        for(std::size_t edge=0;edge<boundary.size();++edge){tick();const auto a=graph.vertices[boundary[edge][0]],b=graph.vertices[boundary[edge][1]];const auto height=[&](double x){if(x==a[0])return a[1];if(x==b[0])return b[1];const double t=(x-a[0])/(b[0]-a[0]),y=a[1]+t*(b[1]-a[1]);if(!std::isfinite(t) || !std::isfinite(y) || !(t>0 && t<1))throw RoiError::Unavailable;return y;};
+            const auto side=[&](double x,std::vector<double>& events){if(a[0]==b[0]){if(x==a[0]){events.push_back(a[1]);events.push_back(b[1]);}}else if(x>=std::min(a[0],b[0]) && x<=std::max(a[0],b[0]))events.push_back(height(x));};side(left,leftEvents);side(right,rightEvents);
+            if(!(middle>std::min(a[0],b[0]) && middle<std::max(a[0],b[0])))continue;if(left<std::min(a[0],b[0]) || right>std::max(a[0],b[0]))throw RoiError::Unavailable;crossings.push_back({edge,height(middle),height(left),height(right)});
+        }
+        sortEvents(leftEvents);sortEvents(rightEvents);std::sort(crossings.begin(),crossings.end(),[&](const Crossing& a,const Crossing& b){tick();return a.y<b.y || (a.y==b.y && a.edge<b.edge);});if(crossings.size()%2)throw RoiError::Unavailable;
+        for(std::size_t band=1;band<crossings.size();++band){tick();++result.bandCandidates;const auto& low=crossings[band-1];const auto& high=crossings[band];if(!(low.y<high.y) || low.left>high.left || low.right>high.right)throw RoiError::Unavailable;const double y=low.y*.5+high.y*.5;if(!(y>low.y && y<high.y))throw RoiError::Unavailable;if(!contains({middle,y}))continue;++result.selectedBands;
+            // Common side events on both adjacent slabs prevent T-junctions
+            // when a hole/island starts or ends at this X coordinate. A fan
+            // from the certified band interior preserves every collinear side
+            // subdivision; no side is removed for triangulation convenience.
+            const P2 centre{middle,y},a{left,low.left},b{right,low.right},c{right,high.right},d{left,high.left};P2 previous=a;const auto connect=[&](const P2& next){emit(centre,previous,next);previous=next;};connect(b);
+            for(auto event=std::upper_bound(rightEvents.begin(),rightEvents.end(),low.right);event!=rightEvents.end() && *event<high.right;++event){tick();connect({right,*event});}connect(c);connect(d);
+            auto event=std::lower_bound(leftEvents.begin(),leftEvents.end(),high.left);while(event!=leftEvents.begin()){--event;tick();if(*event<=low.left)break;connect({left,*event});}connect(a);
+        }
+    }
+    if(!polygons->GetNumberOfCells())throw RoiError::Unavailable;stage("validate");vtkSmartPointer<vtkCellArrayIterator> iterator;iterator.TakeReference(polygons->NewIterator());for(iterator->GoToFirstCell();!iterator->IsDoneWithTraversal();iterator->GoToNextCell()){tick();vtkIdType count=0;const vtkIdType* ids=nullptr;iterator->GetCurrentCell(count,ids);if(count!=3)throw RoiError::Unavailable;P2 middle{};for(int i=0;i<3;++i){double p[3];points->GetPoint(ids[i],p);middle[0]+=p[0]/3;middle[1]+=p[1]/3;}if(!contains(middle))throw RoiError::Unavailable;}
+    result.outputTriangles=std::size_t(polygons->GetNumberOfCells());result.workUnits=Sum(work,graph.workUnits);result.buffers->Resize(Product(std::size_t(result.triangles->GetActualMemorySize()),1024),0);check();return result;
 }
 class GeometryBuilder::Impl final {
 public:
