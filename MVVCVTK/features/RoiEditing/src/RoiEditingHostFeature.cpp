@@ -562,7 +562,7 @@ public:
         const auto& grid=image->GetGeometry();
         const auto checkpoint=[&]{if(cancel->load())throw RoiError::Cancelled;onBlockComplete();};
         std::unique_ptr<RoiSparseProjection::GeometryBuilder> faceBuilder;if(publishProjection)faceBuilder=std::make_unique<RoiSparseProjection::GeometryBuilder>(read,source,std::move(readers),checkpoint);
-        const auto point=[&](const std::array<double,3>& index) {auto p=grid.origin;for (int r=0;r<3;++r) for (int a=0;a<3;++a) p[r]+=grid.direction[r*3+a]*grid.spacing[a]*index[a];return p;};
+        const auto point=[&](const std::array<double,3>& index) {return RoiSparseProjection::GetStoredVoxelPoint(grid,index);};
         bool isEmpty=true;
         const auto prepared=read->GetQuery();if(prepared.error!=RoiError::None)throw prepared.error;if(!prepared.query)throw RoiError::InvalidRequest;
         const auto bounds=read->GetBounds();auto extent=grid.extent;

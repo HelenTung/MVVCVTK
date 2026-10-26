@@ -14,24 +14,27 @@ namespace RoiSparseProjection {
 // Source-space face hierarchy prepared once on the existing display worker.
 // Its leaves reference the exact immutable surface connectivity, not a new
 // sampled solid. Cap intersection/membership is a separate preparation step.
-struct SurfaceFace final {std::array<double,6> bounds;vtkIdType offset=0,count=0,id=0;};
+struct SurfaceFace final {std::array<double,6> bounds;vtkIdType offset=0,count=0,id=0;bool isSheet=false;};
 struct SurfaceNode final {std::array<double,6> bounds;std::size_t first=0,count=0,left=SIZE_MAX,right=SIZE_MAX;};
 struct SurfaceIndex final {
     std::vector<SurfaceFace> faces;std::vector<SurfaceNode> nodes;
     std::shared_ptr<BufferReservation> buffers;std::size_t cpuBytes=0;
 };
-std::shared_ptr<const SurfaceIndex> BuildSurfaceIndex(vtkPolyData*,const std::function<void()>& checkpoint={});
+std::shared_ptr<const SurfaceIndex> BuildSurfaceIndex(vtkPolyData*,const std::function<void()>& checkpoint={},const std::vector<std::uint8_t>* sheetFaces=nullptr);
 struct PlaneCandidates final {std::vector<vtkIdType> faces;std::shared_ptr<BufferReservation> buffers;};
 PlaneCandidates GetPlaneCandidates(const SurfaceIndex&,const RoiSparse::Point& origin,
     const RoiSparse::Point& normal,const std::function<void()>& checkpoint={});
 // Closed union of the exact selected, source-truncated voxel cells used by
 // the external-face builder. No continuous Query is called for membership.
+RoiSparse::Point GetStoredVoxelPoint(const GridGeometry3D&,const RoiSparse::Point&);
 struct VoxelSolid final {
     struct Run final {int first=0,last=0;};
     GridGeometry3D grid;std::array<int,6> extent{};RoiSparse::Matrix sourceToIndex{};
     std::vector<std::vector<Run>> rows;std::shared_ptr<BufferReservation> buffers;
     std::size_t runBytes=0,cpuBytes=0;
-    bool GetContains(const RoiSparse::Point&)const;
+    std::uint32_t floatingMode=0;
+    bool axisAligned=false;std::array<int,3> worldAxisForIndex{-1,-1,-1};
+    bool GetContains(const RoiSparse::Point&,const std::function<void()>& checkpoint={})const;
 };
 // Published once, then never mutated. A renderer may outlive the Feature's
 // current preview; explicit readers and snapshots remain held by frame uses.
@@ -43,7 +46,7 @@ struct Geometry final {
     DataSnapshot source;
     std::shared_ptr<const void> readers;
     std::uint64_t version=0;
-    bool isEmpty=false,isSheet=false;
+    bool isEmpty=false,isSheet=false,hasSheets=false;
     std::size_t cpuBytes=0;
     std::shared_ptr<BufferReservation> buffers;
 };
@@ -52,8 +55,8 @@ class GeometryBuilder final {
 public:
     GeometryBuilder(const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,std::function<void()>);
     ~GeometryBuilder();
-    void AddFace(const std::vector<RoiSparse::Point>& points);
-    void AddQuad(const std::array<RoiSparse::Point,4>& points);
+    void AddFace(const std::vector<RoiSparse::Point>& points,bool sheet=false);
+    void AddQuad(const std::array<RoiSparse::Point,4>& points,bool sheet=false);
     void AddSurface(vtkPolyData*);
     void BeginVoxelSolid(const GridGeometry3D&,const std::array<int,6>&);
     void AddSelectedVoxel(const std::array<int,3>&);
