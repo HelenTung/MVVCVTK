@@ -11,6 +11,13 @@
 #include <vtkCamera.h>
 #include <vtkActor.h>
 #include <vtkProperty.h>
+#include <vtkOpenGLPolyDataMapper.h>
+#include <vtkOpenGLRenderWindow.h>
+#include <vtkObjectFactory.h>
+#ifndef GLAD_API_CALL_EXPORT
+#define GLAD_API_CALL_EXPORT
+#endif
+#include <vtk_glad.h>
 #include <vtkActorCollection.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
@@ -143,6 +150,19 @@ public:
         const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor,v.lease};
     }
 };
+class SectionStateProbe final:public vtkProp {
+public:
+    static SectionStateProbe* New();vtkTypeMacro(SectionStateProbe,vtkProp);
+    std::array<GLboolean,2> depth{};bool seen=false;
+    int RenderOverlay(vtkViewport*)override{glGetBooleanv(GL_DEPTH_WRITEMASK,&depth[0]);depth[1]=glIsEnabled(GL_DEPTH_TEST);seen=true;return 0;}
+};
+vtkStandardNewMacro(SectionStateProbe);
+class SectionFailureMapper final:public vtkOpenGLPolyDataMapper {
+public:
+    static SectionFailureMapper* New();vtkTypeMacro(SectionFailureMapper,vtkOpenGLPolyDataMapper);
+    void RenderPiece(vtkRenderer*,vtkActor*)override{throw std::runtime_error("injected section draw failure");}
+};
+vtkStandardNewMacro(SectionFailureMapper);
 void TestSelectedSurfaceLayerSections(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(13,13,13);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),13*13*13,1.f);
     const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,image,scope);
@@ -172,6 +192,21 @@ void TestSelectedSurfaceLayerSections(){
         Require(std::abs(perimeter-40)<1e-10,"Layer inner plus outer independent perimeter mismatch");
     }
     for(const auto& view:{main,other}){const auto actual=sections(view);Require(actual.size()==3,"selected Layer must have exactly three true auxiliary sections in each 3D view");for(auto* actor:actual){Require(actor->GetProperty()->GetOpacity()==1,"Layer auxiliary introduced transparent fill");auto* line=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));Require(std::find(retained.begin(),retained.end(),line)!=retained.end(),"3D auxiliary does not share the actual 2D true section");}}
+    // Actual framebuffer evidence, not actor counts: annotation on/off under
+    // the same camera must change pixels only near projected true segments,
+    // and must leave the main depth buffer and installed projection untouched.
+    vtkNew<SectionStateProbe> stateBefore,stateAfter;const auto placeStateProbes=[&]{stateBefore->seen=stateAfter->seen=false;const auto actors=sections(main);main->renderer->AddViewProp(stateBefore);for(auto* actor:actors){main->renderer->RemoveViewProp(actor);main->renderer->AddViewProp(actor);}main->renderer->AddViewProp(stateAfter);};const auto checkStateProbes=[&]{Require(stateBefore->seen && stateAfter->seen && stateBefore->depth==stateAfter->depth,"section draw leaked depth state into the following prop");main->renderer->RemoveViewProp(stateBefore);main->renderer->RemoveViewProp(stateAfter);};
+    placeStateProbes();main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();checkStateProbes();
+    const int width=main->window->GetSize()[0],height=main->window->GetSize()[1];const auto pixels=std::size_t(width)*height;
+    const auto rgba=[&]{return std::unique_ptr<unsigned char[]>(main->window->GetRGBACharPixelData(0,0,width-1,height-1,0));};
+    const auto depth=[&]{return std::unique_ptr<float[]>(main->window->GetZbufferData(0,0,width-1,height-1));};
+    auto on=rgba();auto onDepth=depth();const auto helpers=sections(main);std::vector<std::vector<std::array<double,4>>> projected;
+    for(auto* actor:helpers){auto* line=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));std::vector<std::array<double,4>> segments;auto* cells=line->GetLines();cells->InitTraversal();vtkIdType n;const vtkIdType* ids;while(cells->GetNextCell(n,ids)){std::array<double,4> segment;for(int k=0;k<2;++k){double p[3];line->GetPoint(ids[k],p);double h[4]{p[0],p[1],p[2],1},world[4];actor->GetMatrix()->MultiplyPoint(h,world);main->renderer->SetWorldPoint(world);main->renderer->WorldToDisplay();segment[k*2]=main->renderer->GetDisplayPoint()[0];segment[k*2+1]=main->renderer->GetDisplayPoint()[1];}segments.push_back(segment);}projected.push_back(std::move(segments));actor->SetVisibility(false);}
+    main->window->Render();main->window->WaitForCompletion();auto off=rgba();auto offDepth=depth();Require(on && off && onDepth && offDepth,"selected framebuffer capture failed");Require(std::equal(onDepth.get(),onDepth.get()+pixels,offDepth.get()),"selected overlay wrote the main depth buffer");
+    std::vector<unsigned> witnesses(helpers.size());unsigned changed=0;
+    const auto near=[](double x,double y,const std::array<double,4>& edge){const double dx=edge[2]-edge[0],dy=edge[3]-edge[1],length=dx*dx+dy*dy,t=length?std::clamp(((x-edge[0])*dx+(y-edge[1])*dy)/length,0.,1.):0;return std::hypot(x-edge[0]-t*dx,y-edge[1]-t*dy)<=2.5;};
+    for(int y=0;y<height;++y)for(int x=0;x<width;++x){const auto offset=(std::size_t(y)*width+x)*4;bool different=false;for(int c=0;c<4;++c)different=different || on[offset+c]!=off[offset+c];if(!different)continue;++changed;bool supported=false;for(std::size_t a=0;a<projected.size();++a)if(std::any_of(projected[a].begin(),projected[a].end(),[&](const auto& edge){return near(x+.5,y+.5,edge);})){supported=true;++witnesses[a];}Require(supported,"selected annotation changed pixels away from projected true lines");}
+    Require(changed>0 && std::all_of(witnesses.begin(),witnesses.end(),[](unsigned n){return n>0;}),"actual selected annotation did not draw each true source plane");for(auto* actor:helpers)actor->SetVisibility(true);main->window->Render();main->window->WaitForCompletion();auto restored=rgba();Require(std::equal(on.get(),on.get()+pixels*4,restored.get()),"selected helper toggle changed unrelated main projection or colour");
     const auto beforeCommit=data->GetDataGraph().commitId;for(int i=0;i<3;++i)(void)TickEditor(editor);Require(data->GetDataGraph().commitId==beforeCommit,"selected display changed data truth");for(int axis=0;axis<3;++axis)Require(retained[axis]->GetMTime()==times[axis],"static selected display mutated a published section");
     // A plane change immediately hides only the expired section; unchanged
     // planes retain their exact arrays until the new true slice arrives.
@@ -188,8 +223,13 @@ void TestSelectedSurfaceLayerSections(){
     RoiEditingRequest hide;hide.action=RoiEditingAction::ShowRoi;hide.roi=saved.roi->revision;hide.isVisible=false;Require(editor.SendRequest(hide).error==RoiError::None,"Layer formal Hide during Edit failed");
     struct CancelAtEnd {RoiEditingHostFeature* editor;TestDataPort* data;DataEntityId scope;bool called=false,ok=false,held=false;} cancel{&editor,data.get(),scope};
     vtkNew<vtkCallbackCommand> callback;callback->SetClientData(&cancel);callback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& c=*static_cast<CancelAtEnd*>(client);try{c.ok=c.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None;c.held=GetReaderHeld(*c.data,c.scope,"roi-display-reader");c.called=true;}catch(...){}});const auto tag=main->window->AddObserver(vtkCommand::EndEvent,callback,1);main->window->Render();main->window->RemoveObserver(tag);
-    Require(cancel.called && cancel.ok && cancel.held,"selected actual frame Cancel prematurely released its display reader");Require(sections(main).empty() && sections(other).empty(),"Layer Cancel left selected helper visible");PumpEditor(editor,[&]{return !GetReaderHeld(*data,scope,"roi-display-reader");});Require(DetachEditor(editor),"Layer selected Detach failed");
-    std::cout<<"selected-surface-layer sections=3 views=2 independent_perimeters=40/40/40 current_plane_replaced=1 immutable=1 commit_edit_cancel=1\n";
+    Require(cancel.called && cancel.ok && cancel.held,"selected actual frame Cancel prematurely released its display reader");Require(sections(main).empty() && sections(other).empty(),"Layer Cancel left selected helper visible");PumpEditor(editor,[&]{return !GetReaderHeld(*data,scope,"roi-display-reader");});Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"Layer failure Edit reopen failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});
+    // A real mapper exception must restore scoped GL depth state and remain
+    // Failed after the already-queued main bitmap callback completes.
+    auto selected=sections(main);Require(!selected.empty(),"selected failure fixture lacks an actual helper");auto* actor=selected.front();vtkSmartPointer<vtkMapper> originalMapper=actor->GetMapper();vtkNew<SectionFailureMapper> failing;failing->SetInputData(vtkPolyData::SafeDownCast(originalMapper->GetInputDataObject(0,0)));actor->SetMapper(failing);
+    auto* glWindow=vtkOpenGLRenderWindow::SafeDownCast(main->window);glWindow->MakeCurrent();GLboolean maskBefore=0,maskAfter=0;glGetBooleanv(GL_DEPTH_WRITEMASK,&maskBefore);const auto testBefore=glIsEnabled(GL_DEPTH_TEST);placeStateProbes();main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();checkStateProbes();glGetBooleanv(GL_DEPTH_WRITEMASK,&maskAfter);Require(maskBefore==maskAfter && testBefore==glIsEnabled(GL_DEPTH_TEST),"selected draw exception leaked GL depth state");Require(editor.GetState().displayStatus==RoiDisplayStatus::Failed && editor.GetState().displayError!=RoiError::None,"main bitmap completion cleared an auxiliary draw failure");actor->SetMapper(originalMapper);
+    Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"Layer failed draw Cancel failed");Require(DetachEditor(editor),"Layer selected Detach failed");
+    std::cout<<"selected-surface-layer sections=3 views=2 independent_perimeters=40/40/40 current_plane_replaced=1 immutable=1 commit_edit_cancel=1 draw_difference_pixels="<<changed<<" depth_exact=1 following_prop_state_normal_exception=1 auxiliary_failure_persists=1\n";
 }
 void TestFormalProjectionRetirement(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);

@@ -14,6 +14,13 @@
 
 #include <vtkActor.h>
 #include <vtkObjectFactory.h>
+#include <vtkOpenGLRenderWindow.h>
+#include <vtkOpenGLActor.h>
+#include <vtkOpenGLState.h>
+#ifndef GLAD_API_CALL_EXPORT
+#define GLAD_API_CALL_EXPORT
+#endif
+#include <vtk_glad.h>
 #include <vtkCamera.h>
 #include <vtkRenderer.h>
 #include <vtkCellPicker.h>
@@ -123,17 +130,27 @@ RoiSparse::Domain GetSparseDomain(const DataSnapshot& source){
 struct RoiSectionPlane final {std::string viewId;RoiPlane plane;std::weak_ptr<const RoiPlane> current;};
 // Weak ownership prevents a renderer traversal cache from retaining a hidden
 // preview/read lease. A submitted frame alone receives the strong snapshot.
-class RoiSectionActor final:public vtkActor {
+class RoiSectionActor final:public vtkOpenGLActor {
 public:
-    static RoiSectionActor* New();vtkTypeMacro(RoiSectionActor,vtkActor);
+    static RoiSectionActor* New();vtkTypeMacro(RoiSectionActor,vtkOpenGLActor);
     std::weak_ptr<const void> snapshot;
     std::weak_ptr<const RoiPlane> currentPlane;RoiPlane expectedPlane;
     std::function<bool(std::shared_ptr<const void>)> pin;
-    int RenderOpaqueGeometry(vtkViewport* viewport)override{
+    // vtkOpenGLActor supplies stock matrices/property integration. Its default
+    // opaque Render forces depth writes on, so this annotation delegates only
+    // the stock mapper draw under our scoped depth-test/write policy.
+    void Render(vtkRenderer* renderer,vtkMapper* mapper)override{mapper->Render(renderer,this);}
+    int RenderOpaqueGeometry(vtkViewport*)override{return 0;}
+    int RenderOverlay(vtkViewport* viewport)override{
         try{const auto plane=currentPlane.lock();if(!plane || plane->origin!=expectedPlane.origin || plane->normal!=expectedPlane.normal)return 0;
             const auto current=snapshot.lock();if(!current || !pin)return 0;
             struct Use{std::shared_ptr<const void> snapshot;vtkSmartPointer<vtkActor> actor;vtkSmartPointer<vtkMapper> mapper;};
             if(!pin(std::make_shared<Use>(Use{current,this,this->GetMapper()})))return 0;
+            auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)throw RoiError::Unavailable;
+            auto* gl=window->GetState();vtkOpenGLState::ScopedglDepthMask depth(gl);vtkOpenGLState::ScopedglEnableDisable test(gl,GL_DEPTH_TEST);
+            // Selected true sections are annotation lines after CT composite,
+            // not opaque surfaces whose colour the volume can paint over.
+            gl->vtkglDepthMask(GL_FALSE);gl->vtkglDisable(GL_DEPTH_TEST);
             return this->Superclass::RenderOpaqueGeometry(viewport);
         }catch(...){try{if(pin)(void)pin({});}catch(...){}return 0;}
     }
