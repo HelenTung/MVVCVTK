@@ -213,3 +213,15 @@ inline void TestSparseGeometryFunctions() {
     }
 
 }
+
+
+inline void TestSparseContourStageCancellation(){
+    using namespace RoiSparse;RoiPrimitive p;p.shape=RoiShape::Contour;p.contours.emplace_back();for(int i=0;i<5000;++i){const double angle=i*6.2831853071795864769/5000;p.contours.back().push_back({std::cos(angle),std::sin(angle)});}
+    for(const std::string target:{"segments","intersections","endpoints","split","classify","outgoing","stitch","normal-gap"}){
+        auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);std::atomic<bool> cancel=false;std::string current;unsigned checks=0;
+        auto worker=std::async(std::launch::async,[&]{try{const auto stage=[&](const char* value){current=value;checks=0;};const auto check=[&]{if(current==target && ++checks==(target=="stitch"?3u:2u))gate->Hold();if(cancel.load())throw RoiError::Cancelled;};
+            if(target=="normal-gap"){Edge edge;edge.a={0,0,0};edge.b={0,0,1};edge.normals[0]={1,0,0};edge.count=1;UniqueContourEdges(std::vector<Edge>(5000,edge),check,stage);}else BuildContourBoundary(p,check,stage);return false;}catch(RoiError error){return error==RoiError::Cancelled;}});
+        if(!gate->WaitEntered())throw std::runtime_error("contour cancellation stage did not reach an internal checkpoint: "+target);cancel.store(true);gate->Release();
+        if(worker.wait_for(TaskInterleaving::synchronizationTimeout)!=std::future_status::ready || !worker.get())throw std::runtime_error("contour worker failed to leave cancelled preparation stage: "+target);
+    }
+}

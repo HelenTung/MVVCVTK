@@ -14,11 +14,12 @@ struct ContourBoundary final {std::vector<std::vector<Point2>> loops;std::vector
 // The arrangement is prepared once on the display worker. A ray starting just
 // beside each atomic segment determines the selected side, including crossings,
 // coincident boundaries and the boundary-inclusive semantics of GetContourContains.
-inline ContourBoundary BuildContourBoundary(const RoiPrimitive& primitive,const std::function<void()>& checkpoint={}){
+inline ContourBoundary BuildContourBoundary(const RoiPrimitive& primitive,const std::function<void()>& checkpoint={},const std::function<void(const char*)>& onStage={}){
     const auto check=[&]{if(checkpoint)checkpoint();};check();
     struct Split{double t;Point2 point;};struct Segment2{Point2 a,b;std::vector<Split> splits;};std::vector<Segment2> segments;double scale=1;
-    for(const auto& ring:primitive.contours)for(std::size_t i=0;i<ring.size();++i){const auto a=ring[i],b=ring[(i+1)%ring.size()];for(double value:a)scale=std::max(scale,std::abs(value));if(a!=b)segments.push_back({a,b,{{0,a},{1,b}}});}
-    std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};
+    std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};const auto stage=[&](const char* name){if(onStage)onStage(name);check();};stage("segments");
+    for(const auto& ring:primitive.contours)for(std::size_t i=0;i<ring.size();++i){tick();const auto a=ring[i],b=ring[(i+1)%ring.size()];for(double value:a)scale=std::max(scale,std::abs(value));if(a!=b)segments.push_back({a,b,{{0,a},{1,b}}});}
+    stage("intersections");
     for(std::size_t i=0;i<segments.size();++i)for(std::size_t j=i+1;j<segments.size();++j){tick();auto& a=segments[i];auto& b=segments[j];bool overlap=true;for(int k=0;k<2;++k)overlap&=std::max(a.a[k],a.b[k])>=std::min(b.a[k],b.b[k]) && std::max(b.a[k],b.b[k])>=std::min(a.a[k],a.b[k]);if(!overlap)continue;
         const auto d=Sub2(a.b,a.a),e=Sub2(b.b,b.a),offset=Sub2(b.a,a.a);const double denominator=Cross2(d,e);if(!std::isfinite(denominator))throw RoiError::InvalidGeometry;
         if(denominator!=0){const double t=Cross2(offset,e)/denominator,u=Cross2(offset,d)/denominator;if(t>=0 && t<=1 && u>=0 && u<=1){const Point2 point{a.a[0]+t*d[0],a.a[1]+t*d[1]};a.splits.push_back({t,point});b.splits.push_back({u,point});}}
@@ -29,24 +30,24 @@ inline ContourBoundary BuildContourBoundary(const RoiPrimitive& primitive,const 
     const double tolerance=64*std::numeric_limits<double>::epsilon()*scale;
     std::vector<Point2> points;std::map<Point2,std::size_t> exact;std::map<std::array<long long,2>,std::vector<std::size_t>> buckets;
     const auto insert=[&](const Point2& point){const auto id=points.size();points.push_back(point);exact.emplace(point,id);buckets[{std::llround(point[0]/tolerance),std::llround(point[1]/tolerance)}].push_back(id);return id;};
-    for(const auto& segment:segments)for(const auto& point:{segment.a,segment.b})if(!exact.count(point))insert(point);
+    stage("endpoints");for(const auto& segment:segments)for(const auto& point:{segment.a,segment.b}){tick();if(!exact.count(point))insert(point);}
     const auto vertex=[&](const Point2& point){const std::array<long long,2> key{std::llround(point[0]/tolerance),std::llround(point[1]/tolerance)};
         const auto original=exact.find(point);if(original!=exact.end())return original->second;
-        for(int x=-1;x<=1;++x)for(int y=-1;y<=1;++y){const auto found=buckets.find({key[0]+x,key[1]+y});if(found!=buckets.end())for(auto id:found->second)if(std::abs(points[id][0]-point[0])<=tolerance && std::abs(points[id][1]-point[1])<=tolerance)return id;}
+        for(int x=-1;x<=1;++x)for(int y=-1;y<=1;++y){const auto found=buckets.find({key[0]+x,key[1]+y});if(found!=buckets.end())for(auto id:found->second){tick();if(std::abs(points[id][0]-point[0])<=tolerance && std::abs(points[id][1]-point[1])<=tolerance)return id;}}
         return insert(point);};
     std::map<std::pair<std::size_t,std::size_t>,unsigned> multiplicities;
-    for(auto& segment:segments){check();std::sort(segment.splits.begin(),segment.splits.end(),[&](const auto& a,const auto& b){tick();return a.t<b.t;});for(std::size_t i=1;i<segment.splits.size();++i){tick();const auto a=vertex(segment.splits[i-1].point),b=vertex(segment.splits[i].point);if(a!=b)++multiplicities[std::minmax(a,b)];}}
+    stage("split");for(auto& segment:segments){check();std::sort(segment.splits.begin(),segment.splits.end(),[&](const auto& a,const auto& b){tick();return a.t<b.t;});for(std::size_t i=1;i<segment.splits.size();++i){tick();const auto a=vertex(segment.splits[i-1].point),b=vertex(segment.splits[i].point);if(a!=b)++multiplicities[std::minmax(a,b)];}}
     struct Directed{std::size_t a,b;};std::vector<Directed> boundary;ContourBoundary result;
-    for(const auto& entry:multiplicities){tick();const auto a=points[entry.first.first],b=points[entry.first.second];const Point2 middle{(a[0]+b[0])*.5,(a[1]+b[1])*.5},direction=Sub2(b,a),right{direction[1],-direction[0]};bool rightInside=false;
+    stage("classify");for(const auto& entry:multiplicities){tick();const auto a=points[entry.first.first],b=points[entry.first.second];const Point2 middle{(a[0]+b[0])*.5,(a[1]+b[1])*.5},direction=Sub2(b,a),right{direction[1],-direction[0]};bool rightInside=false;
         for(const auto& segment:segments){tick();const auto d=Sub2(segment.b,segment.a);if(Cross2(direction,d)==0 && std::abs(Cross2(direction,Sub2(segment.a,middle)))<=tolerance*std::hypot(direction[0],direction[1]))continue;
             const auto first=Sub2(segment.a,middle),last=Sub2(segment.b,middle);const double y=Cross2(right,first),z=Cross2(right,last);if((y>0)!=(z>0)){const double x=first[0]*right[0]+first[1]*right[1],w=last[0]*right[0]+last[1]*right[1];if(x+(w-x)*y/(y-z)>0)rightInside=!rightInside;}}
         if(entry.second%2)boundary.push_back(rightInside?Directed{entry.first.second,entry.first.first}:Directed{entry.first.first,entry.first.second});
         else if(!rightInside)result.sheets.push_back({a,b});
     }
-    std::map<std::size_t,std::vector<std::size_t>> outgoing;for(std::size_t i=0;i<boundary.size();++i)outgoing[boundary[i].a].push_back(i);std::vector<bool> visited(boundary.size());
-    for(std::size_t seed=0;seed<boundary.size();++seed){if(visited[seed])continue;check();std::vector<Point2> loop;auto edge=seed;
+    stage("outgoing");std::map<std::size_t,std::vector<std::size_t>> outgoing;for(std::size_t i=0;i<boundary.size();++i){tick();outgoing[boundary[i].a].push_back(i);}std::vector<unsigned char> visited;while(visited.size()<boundary.size()){check();visited.resize(std::min(visited.size()+4096,boundary.size()),0);}
+    stage("stitch");for(std::size_t seed=0;seed<boundary.size();++seed){tick();if(visited[seed])continue;check();std::vector<Point2> loop;auto edge=seed;
         for(std::size_t count=0;count<=boundary.size();++count){tick();if(visited[edge]){if(edge!=seed)throw RoiError::InvalidGeometry;break;}visited[edge]=true;const auto current=boundary[edge];loop.push_back(points[current.a]);const auto incoming=Sub2(points[current.b],points[current.a]);double best=-INFINITY;std::size_t next=SIZE_MAX;
-            for(auto candidate:outgoing[current.b]){if(visited[candidate] && candidate!=seed)continue;const auto direction=Sub2(points[boundary[candidate].b],points[current.b]);const double angle=std::atan2(Cross2(incoming,direction),incoming[0]*direction[0]+incoming[1]*direction[1]);if(angle>best){best=angle;next=candidate;}}
+            for(auto candidate:outgoing[current.b]){tick();if(visited[candidate] && candidate!=seed)continue;const auto direction=Sub2(points[boundary[candidate].b],points[current.b]);const double angle=std::atan2(Cross2(incoming,direction),incoming[0]*direction[0]+incoming[1]*direction[1]);if(angle>best){best=angle;next=candidate;}}
             if(next==SIZE_MAX)throw RoiError::InvalidGeometry;edge=next;if(edge==seed)break;if(count==boundary.size())throw RoiError::InvalidGeometry;}
         if(loop.size()>=3)result.loops.push_back(std::move(loop));
     }
@@ -67,23 +68,24 @@ inline std::vector<Edge> ContourEdges(const RoiPrimitive& primitive,const Contou
 // the plane perpendicular to the segment. Keep the two cone extremes, or an
 // opposite pair when the cone spans that plane: this preserves any-front and
 // mixed-side classification for every perspective/parallel eye direction.
-inline std::vector<Edge> UniqueContourEdges(const std::vector<Edge>& input,const std::function<void()>& checkpoint={}){
+inline std::vector<Edge> UniqueContourEdges(const std::vector<Edge>& input,const std::function<void()>& checkpoint={},const std::function<void(const char*)>& onStage={}){
     struct Group{bool crease=false;std::vector<Point> normals;};std::map<std::pair<Point,Point>,Group> groups;std::size_t work=0;
     const auto tick=[&]{if(checkpoint && (++work&4095)==0)checkpoint();};
-    for(const auto& edge:input){tick();auto& group=groups[std::minmax(edge.a,edge.b)];group.crease|=edge.crease;for(unsigned k=0;k<edge.count;++k)group.normals.push_back(edge.normals[k]);}
+    for(const auto& edge:input){tick();auto& group=groups[std::minmax(edge.a,edge.b)];group.crease|=edge.crease;for(unsigned k=0;k<edge.count;++k){tick();group.normals.push_back(edge.normals[k]);}}
     std::vector<Edge> result;result.reserve(groups.size());
     for(auto& item:groups){tick();Edge edge;edge.a=item.first.first;edge.b=item.first.second;edge.crease=item.second.crease;auto& normals=item.second.normals;
         if(edge.a==edge.b || normals.size()==1){edge.normals[0]=normals.empty()?Point{0,0,1}:normals[0];edge.count=1;}
         else{Point u{},v{};Basis(Sub(edge.b,edge.a),u,v);std::vector<std::pair<double,Point>> angles;for(const auto& normal:normals){tick();angles.push_back({std::atan2(Dot(normal,v),Dot(normal,u)),normal});}
             std::sort(angles.begin(),angles.end(),[&](const auto& a,const auto& b){tick();return a.first<b.first;});double gap=-1;std::size_t first=0;constexpr double tau=6.2831853071795864769;
-            for(std::size_t i=0;i<angles.size();++i){const double next=angles[(i+1)%angles.size()].first+(i+1==angles.size()?tau:0),distance=next-angles[i].first;if(distance>gap){gap=distance;first=i;}}
+            if(onStage)onStage("normal-gap");if(checkpoint)checkpoint();for(std::size_t i=0;i<angles.size();++i){tick();const double next=angles[(i+1)%angles.size()].first+(i+1==angles.size()?tau:0),distance=next-angles[i].first;if(distance>gap){gap=distance;first=i;}}
             edge.count=2;if(gap<=tau*.5){edge.normals[0]=u;edge.normals[1]=Scale(u,-1);}else{edge.normals[0]=angles[first].second;edge.normals[1]=angles[(first+1)%angles.size()].second;}}
         result.push_back(edge);
     }if(checkpoint)checkpoint();return result;
 }
 
 inline std::vector<Edge> PrepareContour(const RoiPrimitive& primitive,const Domain& domain,const std::function<void()>& checkpoint={},const std::function<bool(const Point&)>& containsPoint={}){
-    const auto boundary=BuildContourBoundary(primitive,checkpoint);auto normalized=primitive;normalized.contours=boundary.loops;bool clipped=false;
+    const auto boundary=BuildContourBoundary(primitive,checkpoint);RoiPrimitive normalized;normalized.shape=primitive.shape;normalized.localToSource=primitive.localToSource;normalized.depth=primitive.depth;normalized.sourceToView=primitive.sourceToView;normalized.viewToClip=primitive.viewToClip;
+    std::size_t copied=0;for(const auto& ring:boundary.loops){if(checkpoint)checkpoint();normalized.contours.emplace_back();for(const auto& point:ring){if(checkpoint && (++copied&4095)==0)checkpoint();normalized.contours.back().push_back(point);}}bool clipped=false;
     auto result=ClipEdges(normalized,domain,&clipped,checkpoint,containsPoint,true);if(!clipped)result=ContourEdges(normalized,boundary,checkpoint);
     // Even, coincident contours with empty regions on both sides are still
     // selected boundary sheets under the existing boundary-inclusive Query.
