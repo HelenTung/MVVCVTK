@@ -53,7 +53,7 @@ PlaneCandidates GetPlaneCandidates(const SurfaceIndex& index,const RoiSparse::Po
     BufferReservation temporary;temporary.Resize(Product(index.nodes.size(),sizeof(std::size_t)),0);
     PlaneCandidates result;result.buffers=std::make_shared<BufferReservation>();result.buffers->Resize(Product(index.faces.size(),sizeof(vtkIdType)),0);result.faces.reserve(index.faces.size());std::vector<std::size_t> stack;stack.reserve(index.nodes.size());if(!index.nodes.empty())stack.push_back(0);
     while(!stack.empty()){tick();const auto current=stack.back();stack.pop_back();const auto& node=index.nodes.at(current);if(!intersects(node.bounds))continue;
-        if(node.left==SIZE_MAX){for(std::size_t i=node.first;i<node.first+node.count;++i){tick();if(intersects(index.faces.at(i).bounds))result.faces.push_back(index.faces[i].id);}}
+        if(node.GetIsLeaf()){for(std::size_t i=node.first;i<node.first+node.count;++i){tick();if(intersects(index.faces.at(i).bounds))result.faces.push_back(index.faces[i].id);}}
         else{stack.push_back(node.right);stack.push_back(node.left);}
     }check();return result;
 }
@@ -149,7 +149,8 @@ RayHit TriangleRay(const RoiSparse::Point& a,const RoiSparse::Point& b,const Roi
     return u.lo>0 && v.lo>0 && remaining.lo>0 && t.lo>0?RayHit::Crossing:RayHit::Unknown;
 }
 }
-bool GetSurfaceContains(const Geometry& geometry,const RoiSparse::Point& point,const std::function<void()>& checkpoint){
+bool GetSurfaceContains(const Geometry& geometry,const RoiSparse::Point& point,const std::function<void()>& checkpoint,MembershipVisits* visits){
+    if(visits)*visits={};
     (void)NumericalMode();for(double value:point)(void)I(value);if(!geometry.surface || !geometry.surfaceIndex)throw RoiError::InvalidGeometry;if(geometry.voxelSolid)throw RoiError::InvalidRequest;
     const auto check=[&]{if(checkpoint)checkpoint();};std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};check();const auto& index=*geometry.surfaceIndex;
     if(geometry.isEmpty)return false;if(index.nodes.empty())throw RoiError::Unavailable;
@@ -158,20 +159,20 @@ bool GetSurfaceContains(const Geometry& geometry,const RoiSparse::Point& point,c
     // stack proportional to the surface or unaccounted large candidate array.
     const auto visit=[&](const auto& accepts,const auto& face){
         std::array<std::size_t,sizeof(std::size_t)*8+1> stack{};std::size_t size=0;if(!index.nodes.empty())stack[size++]=0;
-        while(size){tick();const auto& node=index.nodes.at(stack[--size]);if(!accepts(node.bounds))continue;
-            if(node.count){for(std::size_t i=0;i<node.count;++i){tick();const auto& entry=index.faces.at(node.first+i);if(accepts(entry.bounds))face(entry);}}
+        while(size){tick();if(visits){++visits->nodes;visits->maxStack=std::max(visits->maxStack,size);}const auto& node=index.nodes.at(stack[--size]);if(!accepts(node.bounds))continue;
+            if(node.GetIsLeaf()){if(visits)++visits->leaves;for(std::size_t i=0;i<node.count;++i){tick();if(visits)++visits->faceBounds;const auto& entry=index.faces.at(node.first+i);if(accepts(entry.bounds))face(entry);}}
             else{if(size+2>stack.size())throw RoiError::Unavailable;stack[size++]=node.left;stack[size++]=node.right;}
         }
     };
     const auto pointBounds=[&](const auto& box){for(int axis=0;axis<3;++axis)if(point[axis]<box[axis*2] || point[axis]>box[axis*2+1])return false;return true;};
     bool boundary=false,sheetUnknown=false;
-    visit(pointBounds,[&](const SurfaceFace& face){vtkIdType count=0;const vtkIdType* ids=nullptr;iterator->GetCellAtId(face.id,count,ids);if(count!=3)throw RoiError::Unavailable;RoiSparse::Point a,b,c;geometry.surface->GetPoint(ids[0],a.data());geometry.surface->GetPoint(ids[1],b.data());geometry.surface->GetPoint(ids[2],c.data());const auto status=TriangleContains(a,b,c,point);boundary=boundary || status==Cert::Inside;sheetUnknown=sheetUnknown || (face.isSheet && status==Cert::Unknown);});
+    visit(pointBounds,[&](const SurfaceFace& face){vtkIdType count=0;const vtkIdType* ids=nullptr;iterator->GetCellAtId(face.id,count,ids);if(count!=3)throw RoiError::Unavailable;RoiSparse::Point a,b,c;geometry.surface->GetPoint(ids[0],a.data());geometry.surface->GetPoint(ids[1],b.data());geometry.surface->GetPoint(ids[2],c.data());if(visits)++visits->triangles;const auto status=TriangleContains(a,b,c,point);boundary=boundary || status==Cert::Inside;sheetUnknown=sheetUnknown || (face.isSheet && status==Cert::Unknown);});
     if(boundary){check();return true;}if(geometry.isSheet){check();if(sheetUnknown)throw RoiError::Unavailable;return false;}
     // Fixed finite retry set. A failure to find a certified ray remains unknown,
     // rather than a guessed parity, jittered point or changed solid.
     constexpr std::array<RoiSparse::Point,7> directions{{{1,.375,.125},{.125,1,.625},{.625,.125,1},{-1,.25,.875},{.875,-1,.25},{.25,.875,-1},{1,-.625,.375}}};
-    for(const auto& direction:directions){check();bool unknown=false,inside=false;
-        visit([&](const auto& box){return RayBounds(box,point,direction);},[&](const SurfaceFace& face){if(face.isSheet)return;vtkIdType count=0;const vtkIdType* ids=nullptr;iterator->GetCellAtId(face.id,count,ids);if(count!=3)throw RoiError::Unavailable;RoiSparse::Point a,b,c;geometry.surface->GetPoint(ids[0],a.data());geometry.surface->GetPoint(ids[1],b.data());geometry.surface->GetPoint(ids[2],c.data());const auto hit=TriangleRay(a,b,c,point,direction);inside=inside != (hit==RayHit::Crossing);unknown=unknown || hit==RayHit::Unknown;});
+    for(const auto& direction:directions){check();if(visits)++visits->rays;bool unknown=false,inside=false;
+        visit([&](const auto& box){return RayBounds(box,point,direction);},[&](const SurfaceFace& face){if(face.isSheet)return;vtkIdType count=0;const vtkIdType* ids=nullptr;iterator->GetCellAtId(face.id,count,ids);if(count!=3)throw RoiError::Unavailable;RoiSparse::Point a,b,c;geometry.surface->GetPoint(ids[0],a.data());geometry.surface->GetPoint(ids[1],b.data());geometry.surface->GetPoint(ids[2],c.data());if(visits)++visits->triangles;const auto hit=TriangleRay(a,b,c,point,direction);inside=inside != (hit==RayHit::Crossing);unknown=unknown || hit==RayHit::Unknown;});
         if(!unknown){check();if(!inside && sheetUnknown)throw RoiError::Unavailable;return inside;}
     }check();throw RoiError::Unavailable;
 }
@@ -259,18 +260,45 @@ GeometrySnapshot GeometryBuilder::Finish(bool empty,bool sheet){
     s.result->surfaceIndex=BuildSurfaceIndex(s.result->surface,s.checkpoint,&s.sheetFaces);std::vector<std::uint8_t>().swap(s.sheetFaces);s.sheetBuffers.Resize(0,0);s.result->cpuBytes=Sum(s.result->cpuBytes,s.result->surfaceIndex->cpuBytes);if(s.voxelSolid)s.result->cpuBytes=Sum(s.result->cpuBytes,s.voxelSolid->cpuBytes);
     s.result->version=NextVersion();s.points=nullptr;s.cells=nullptr;s.voxelSolid.reset();return std::move(s.result);
 }
+TriangulatedSurface TriangulateStoredSurface(vtkPolyData* input,const std::function<void()>& checkpoint,TriangulationStats* stats,std::size_t retainedInputBytes){
+    if(stats)*stats={};if(!input || !input->GetPoints() || !input->GetPolys())throw RoiError::InvalidGeometry;const auto check=[&]{if(checkpoint)checkpoint();};check();std::size_t work=0,triangles=0,maximumFace=0;
+    vtkSmartPointer<vtkCellArrayIterator> iterator;iterator.TakeReference(input->GetPolys()->NewIterator());
+    for(iterator->GoToFirstCell();!iterator->IsDoneWithTraversal();iterator->GoToNextCell()){if((++work&4095)==0)check();vtkIdType count=0;const vtkIdType* ids=nullptr;iterator->GetCurrentCell(count,ids);if(count<0)throw RoiError::InvalidGeometry;maximumFace=std::max(maximumFace,std::size_t(count));if(count>=3)triangles=Sum(triangles,std::size_t(count-2));}
+    if(triangles>std::size_t(std::numeric_limits<vtkIdType>::max())/3)throw RoiError::TooLarge;
+    const auto pointBytes=Product(std::size_t(input->GetNumberOfPoints()),3*sizeof(double));
+    const auto outputBytes=Sum(pointBytes,Product(Sum(Product(triangles,3),Sum(triangles,1)),sizeof(vtkIdType)));
+    const auto inputBytes=Product(std::size_t(input->GetActualMemorySize()),1024);
+    // Numeric polygon triangulation arrays (up to n-2 triangles), existing
+    // input and output coexist. Threefold array growth plus face ID/point work
+    // is admitted before constructing/updating the filter. Native VTK object,
+    // allocator and undocumented scratch allocations are outside this ledger.
+    const auto faceWork=Product(maximumFace,Sum(6*sizeof(vtkIdType),3*sizeof(double)));
+    const auto requested=Sum(retainedInputBytes,Sum(inputBytes,Sum(Product(outputBytes,3),Sum(faceWork,4096))));
+    if(stats)stats->requestedBytes=requested;TriangulatedSurface result;result.buffers=std::make_shared<BufferReservation>();result.buffers->Resize(requested,0);
+    // Strip attributes: GeometryBuilder already consumes only positions/cells.
+    // This keeps copied tuple storage from escaping the numeric array bound.
+    vtkNew<vtkPolyData> geometry;geometry->SetPoints(input->GetPoints());geometry->SetPolys(input->GetPolys());vtkNew<vtkTriangleFilter> filter;filter->SetInputData(geometry);filter->PassVertsOff();filter->PassLinesOff();if(stats)stats->started=true;RoiSparse::UpdateGeometry(filter,checkpoint);
+    result.surface=vtkSmartPointer<vtkPolyData>::New();result.surface->ShallowCopy(filter->GetOutput());
+    if(std::size_t(result.surface->GetNumberOfPolys())>triangles || Product(std::size_t(result.surface->GetActualMemorySize()),1024)>requested)throw RoiError::Unavailable;
+    check();return result;
+}
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive& primitive,const RoiSparse::Domain& domain,const RoiReadSnapshot& read,const DataSnapshot& source,std::shared_ptr<const void> readers,const std::function<void()>& checkpoint,const RoiSparse::ContourBoundary* prepared){
     const auto created=prepared?RoiSparse::ContourBoundary{}:RoiSparse::BuildContourBoundary(primitive,checkpoint);const auto& boundary=prepared?*prepared:created;RoiPrimitive normalized;normalized.shape=primitive.shape;normalized.localToSource=primitive.localToSource;normalized.depth=primitive.depth;normalized.sourceToView=primitive.sourceToView;normalized.viewToClip=primitive.viewToClip;
-    std::size_t copied=0;for(const auto& loop:boundary.loops){if(checkpoint)checkpoint();normalized.contours.emplace_back();for(const auto& p:loop){if(checkpoint && (++copied&4095)==0)checkpoint();normalized.contours.back().push_back(p);}}
+    std::size_t copied=0;for(const auto& loop:boundary.loops){if(checkpoint)checkpoint();normalized.contours.emplace_back();for(const auto& p:loop){if((++copied&4095)==0 && checkpoint)checkpoint();normalized.contours.back().push_back(p);}}
     GeometryBuilder builder(read,source,std::move(readers),checkpoint);
     if(!boundary.loops.empty()){
+        // Existing continuous source generation: two depth layers, <=8V
+        // triangles including both caps/hole bridges and side splits, plus
+        // flat contour/line arrays. Admit these known numeric arrays before
+        // Surface creates them; this is not a bound on VTK's native internals.
+        BufferReservation sourceWork;const auto sourceArrays=Sum(Product(copied,2*3*sizeof(double)),Sum(Product(Product(copied,8),4*sizeof(vtkIdType)),Product(copied,3*sizeof(double)+3*sizeof(vtkIdType))));sourceWork.Resize(Sum(Product(sourceArrays,3),4096),0);
         auto surface=RoiSparse::Surface(normalized,checkpoint,true);vtkNew<vtkPlaneCollection> planes;
         for(const auto& p:RoiSparse::ClippingPlanes(normalized,domain,false)){if(checkpoint)checkpoint();vtkNew<vtkPlane> plane;plane->SetOrigin(p.first.data());plane->SetNormal(p.second.data());planes->AddItem(plane);}
-        vtkNew<vtkClipClosedSurface> clip;clip->SetInputData(surface);clip->SetClippingPlanes(planes);clip->GenerateFacesOn();clip->GenerateOutlineOff();clip->SetTolerance(1e-9);RoiSparse::UpdateGeometry(clip,checkpoint);vtkNew<vtkTriangleFilter> triangles;triangles->SetInputConnection(clip->GetOutputPort());RoiSparse::UpdateGeometry(triangles,checkpoint);builder.AddSurface(triangles->GetOutput());
+        vtkNew<vtkClipClosedSurface> clip;clip->SetInputData(surface);clip->SetClippingPlanes(planes);clip->GenerateFacesOn();clip->GenerateOutlineOff();clip->SetTolerance(1e-9);RoiSparse::UpdateGeometry(clip,checkpoint);const auto triangles=TriangulateStoredSurface(clip->GetOutput(),checkpoint,nullptr,Product(std::size_t(surface->GetActualMemorySize()),1024));builder.AddSurface(triangles.surface);
     }
     for(const auto& sheet:boundary.sheets){if(checkpoint)checkpoint();std::vector<RoiSparse::Point> polygon{RoiSparse::ContourPoint(primitive,sheet.first,primitive.depth[0]),RoiSparse::ContourPoint(primitive,sheet.second,primitive.depth[0]),RoiSparse::ContourPoint(primitive,sheet.second,primitive.depth[1]),RoiSparse::ContourPoint(primitive,sheet.first,primitive.depth[1])};
         for(const auto& plane:RoiSparse::ClippingPlanes(primitive,domain,false)){std::vector<RoiSparse::Point> next;for(std::size_t i=0;i<polygon.size();++i){const auto a=polygon[i],b=polygon[(i+1)%polygon.size()];const double da=RoiSparse::Dot(plane.second,RoiSparse::Sub(a,plane.first)),db=RoiSparse::Dot(plane.second,RoiSparse::Sub(b,plane.first));if(da>=0)next.push_back(a);if((da<0 && db>0)||(da>0 && db<0))next.push_back(RoiSparse::Add(a,RoiSparse::Scale(RoiSparse::Sub(b,a),da/(da-db))));}polygon=std::move(next);if(polygon.empty())break;}
-        if(polygon.size()>=3){vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> cells;std::vector<vtkIdType> ids;for(const auto& point:polygon){if(checkpoint)checkpoint();ids.push_back(points->InsertNextPoint(point.data()));}cells->InsertNextCell(vtkIdType(ids.size()),ids.data());vtkNew<vtkPolyData> patch;patch->SetPoints(points);patch->SetPolys(cells);vtkNew<vtkTriangleFilter> triangles;triangles->SetInputData(patch);RoiSparse::UpdateGeometry(triangles,checkpoint);vtkSmartPointer<vtkCellArrayIterator> iterator;iterator.TakeReference(triangles->GetOutput()->GetPolys()->NewIterator());for(iterator->GoToFirstCell();!iterator->IsDoneWithTraversal();iterator->GoToNextCell()){if(checkpoint)checkpoint();vtkIdType count=0;const vtkIdType* connectivity=nullptr;iterator->GetCurrentCell(count,connectivity);std::vector<RoiSparse::Point> face;for(vtkIdType i=0;i<count;++i){RoiSparse::Point point;triangles->GetOutput()->GetPoint(connectivity[i],point.data());face.push_back(point);}builder.AddFace(face,true);}}
+        if(polygon.size()>=3){vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> cells;std::vector<vtkIdType> ids;for(const auto& point:polygon){if(checkpoint)checkpoint();ids.push_back(points->InsertNextPoint(point.data()));}cells->InsertNextCell(vtkIdType(ids.size()),ids.data());vtkNew<vtkPolyData> patch;patch->SetPoints(points);patch->SetPolys(cells);const auto triangles=TriangulateStoredSurface(patch,checkpoint);vtkSmartPointer<vtkCellArrayIterator> iterator;iterator.TakeReference(triangles.surface->GetPolys()->NewIterator());for(iterator->GoToFirstCell();!iterator->IsDoneWithTraversal();iterator->GoToNextCell()){if(checkpoint)checkpoint();vtkIdType count=0;const vtkIdType* connectivity=nullptr;iterator->GetCurrentCell(count,connectivity);std::vector<RoiSparse::Point> face;for(vtkIdType i=0;i<count;++i){RoiSparse::Point point;triangles.surface->GetPoint(connectivity[i],point.data());face.push_back(point);}builder.AddFace(face,true);}}
 
     }
     return builder.Finish(false);

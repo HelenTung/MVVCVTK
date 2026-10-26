@@ -15,7 +15,7 @@ namespace RoiSparseProjection {
 // Its leaves reference the exact immutable surface connectivity, not a new
 // sampled solid. Cap intersection/membership is a separate preparation step.
 struct SurfaceFace final {std::array<double,6> bounds;vtkIdType offset=0,count=0,id=0;bool isSheet=false;};
-struct SurfaceNode final {std::array<double,6> bounds;std::size_t first=0,count=0,left=SIZE_MAX,right=SIZE_MAX;};
+struct SurfaceNode final {std::array<double,6> bounds;std::size_t first=0,count=0,left=SIZE_MAX,right=SIZE_MAX;bool GetIsLeaf()const noexcept{return left==SIZE_MAX;}};
 struct SurfaceIndex final {
     std::vector<SurfaceFace> faces;std::vector<SurfaceNode> nodes;
     std::shared_ptr<BufferReservation> buffers;std::size_t cpuBytes=0;
@@ -75,8 +75,14 @@ PlaneCut CutSurfacePlane(const Geometry&,const RoiSparse::Point& origin,
     const RoiSparse::Point& normal,const std::function<void()>& checkpoint={});
 // Closed membership of the very same stored triangular surface. Sheets have
 // boundary membership only. Uncertified ray/rounding cases are Unavailable.
+struct MembershipVisits final {std::size_t nodes=0,leaves=0,faceBounds=0,triangles=0,rays=0,maxStack=0;};
 bool GetSurfaceContains(const Geometry&,const RoiSparse::Point&,
-    const std::function<void()>& checkpoint={});
+    const std::function<void()>& checkpoint={},MembershipVisits* visits=nullptr);
+struct TriangulationStats final {std::size_t requestedBytes=0;bool started=false;};
+struct TriangulatedSurface final {vtkSmartPointer<vtkPolyData> surface;std::shared_ptr<BufferReservation> buffers;};
+// Input and bounded numeric output arrays coexist under this temporary lease.
+// Native VTK object/allocator/internal scratch overhead is not a process limit.
+TriangulatedSurface TriangulateStoredSurface(vtkPolyData*,const std::function<void()>& checkpoint={},TriangulationStats* stats=nullptr,std::size_t retainedInputBytes=0);
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive&,const RoiSparse::Domain&,
     const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,const std::function<void()>&,const RoiSparse::ContourBoundary* prepared=nullptr);
 } // namespace RoiSparseProjection
