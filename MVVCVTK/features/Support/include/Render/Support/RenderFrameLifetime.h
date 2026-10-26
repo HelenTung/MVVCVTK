@@ -6,8 +6,9 @@
 class vtkRenderer;
 class vtkRenderWindow;
 
-// Owner-thread, private Host implementation. One tracker per renderer records
-// actual arrays used by a frame; fences outlive strategies and failed stages.
+// Owner-thread, repository-internal shared support. The single implementation
+// is compiled by Host; FeatureSupport exposes this header only in the build
+// tree. One tracker per renderer, not a separate registry per consumer.
 class RenderFrameLifetime final {
 public:
     static std::shared_ptr<RenderFrameLifetime> Create(vtkRenderer* renderer);
