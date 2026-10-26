@@ -13,6 +13,7 @@
 #include "RoiSparseProjectionView.h"
 
 #include <vtkActor.h>
+#include <vtkObjectFactory.h>
 #include <vtkCamera.h>
 #include <vtkRenderer.h>
 #include <vtkCellPicker.h>
@@ -119,6 +120,25 @@ RoiSparse::Domain GetSparseDomain(const DataSnapshot& source){
         domain.sourceToIndex=RoiSparse::Inverse(domain.indexToSource);domain.valid=true;return domain;
     }
 
+struct RoiSectionPlane final {std::string viewId;RoiPlane plane;std::weak_ptr<const RoiPlane> current;};
+// Weak ownership prevents a renderer traversal cache from retaining a hidden
+// preview/read lease. A submitted frame alone receives the strong snapshot.
+class RoiSectionActor final:public vtkActor {
+public:
+    static RoiSectionActor* New();vtkTypeMacro(RoiSectionActor,vtkActor);
+    std::weak_ptr<const void> snapshot;
+    std::weak_ptr<const RoiPlane> currentPlane;RoiPlane expectedPlane;
+    std::function<bool(std::shared_ptr<const void>)> pin;
+    int RenderOpaqueGeometry(vtkViewport* viewport)override{
+        try{const auto plane=currentPlane.lock();if(!plane || plane->origin!=expectedPlane.origin || plane->normal!=expectedPlane.normal)return 0;
+            const auto current=snapshot.lock();if(!current || !pin)return 0;
+            struct Use{std::shared_ptr<const void> snapshot;vtkSmartPointer<vtkActor> actor;vtkSmartPointer<vtkMapper> mapper;};
+            if(!pin(std::make_shared<Use>(Use{current,this,this->GetMapper()})))return 0;
+            return this->Superclass::RenderOpaqueGeometry(viewport);
+        }catch(...){try{if(pin)(void)pin({});}catch(...){}return 0;}
+    }
+};
+vtkStandardNewMacro(RoiSectionActor);
 class RoiOverlay final : public FeatureOverlayBase {
 public:
     explicit RoiOverlay(HostRenderViewRole role)
@@ -145,6 +165,13 @@ public:
         m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetColor(1,.9,.3);m_handleActor->GetProperty()->SetPointSize(7);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();AttachProp(m_handleActor);
         if(axis<0){
             AttachProp(m_projection.GetOwnedProp());
+            for(std::size_t i=0;i<m_sectionActors.size();++i){
+                auto actor=vtkSmartPointer<RoiSectionActor>::New();actor->pin=m_projection.GetAuxiliaryFramePin();
+                m_sectionMappers[i]=vtkSmartPointer<vtkPolyDataMapper>::New();m_sectionMappers[i]->ScalarVisibilityOff();
+                actor->SetMapper(m_sectionMappers[i]);actor->PickableOff();actor->SetVisibility(false);
+                actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(1.4f);
+                actor->GetProperty()->SetColor(.65,.46,.10);AttachProp(actor);m_sectionActors[i]=actor;
+            }
             m_frontMapper->SetInputData(m_frontLines);m_backMapper->SetInputData(m_backLines);
             m_frontActor->SetMapper(m_frontMapper);m_backActor->SetMapper(m_backMapper);
             for(auto* actor:{m_frontActor.GetPointer(),m_backActor.GetPointer()}){actor->PickableOff();actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(2);actor->GetProperty()->SetPointSize(5);actor->SetVisibility(false);AttachProp(actor);}
@@ -174,6 +201,7 @@ public:
     void SetOverlayState(const FeatureOverlayState& state) override
     {
         (void)SliceContourPlane::SetPlane(*m_plane,state.cursor,m_normal,state.modelToWorld);
+        *m_currentSlicePlane=GetSlicePlane();
         Set3DPropsTransform(state.modelToWorld);
         if(m_modelToWorld!=state.modelToWorld){m_modelToWorld=state.modelToWorld;m_sparseDirty=true;m_appendFrom.reset();}
         if(m_regionRead){const auto plane=GetSlicePlane();if(plane.origin!=m_slicePlane.origin || plane.normal!=m_slicePlane.normal){m_sliceDirty=true;m_actor->SetVisibility(false);}}
@@ -261,6 +289,25 @@ public:
         m_sparsePrimitive.reset();std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparseVisible=isVisible;SetColour(colour);m_regionActor->SetVisibility(false);UpdateSparse();
     }
     void SetRegionVisible(bool visible){if(!GetIsSlice()){m_sparseVisible=visible;if(m_projection.GetHasInput()){UpdateSparse();return;}m_frontActor->SetVisibility(visible);m_backActor->SetVisibility(visible);return;}m_actor->SetVisibility(visible && (!m_regionRead || !m_sliceDirty));m_regionActor->SetVisibility(visible && m_blockCount>0);}
+    // Source-coordinate true slice meshes are shared with the 2D views. The
+    // existing overlay transform applies the destination 3D matrix once.
+    bool SetSelectedSections(const RegionMesh& regions,const RoiReadSnapshot& read,
+        const std::array<std::optional<RoiSectionPlane>,3>& planes,bool visible){
+        if(GetIsSlice())return false;bool changed=false;
+        const bool current=visible && regions && regions==m_regions && regions->projection && regions->projection->read==read && GetSparseError()==RoiError::None;
+        for(std::size_t i=0;i<m_sectionActors.size();++i){
+            vtkPolyData* mesh=nullptr;
+            if(current && planes[i]){const auto found=regions->slices.find(planes[i]->viewId);
+                if(found!=regions->slices.end() && found->second.first.origin==planes[i]->plane.origin && found->second.first.normal==planes[i]->plane.normal && found->second.second->GetNumberOfLines())mesh=found->second.second;}
+            auto& actor=m_sectionActors[i];const bool show=mesh!=nullptr;
+            if(m_sectionMappers[i]->GetInput()!=mesh){m_sectionMappers[i]->SetInputData(mesh);changed=true;}
+            if(bool(actor->GetVisibility())!=show){actor->SetVisibility(show);changed=true;}
+            actor->snapshot=show?std::weak_ptr<const void>(regions):std::weak_ptr<const void>{};
+            actor->currentPlane=show?planes[i]->current:std::weak_ptr<const RoiPlane>{};if(show)actor->expectedPlane=planes[i]->plane;
+        }return changed;
+    }
+    std::weak_ptr<const RoiPlane> GetSlicePlaneVersion()const{return m_currentSlicePlane;}
+    int GetSliceSlot()const noexcept{return m_role==HostRenderViewRole::TopDownSlice?2:m_role==HostRenderViewRole::FrontBackSlice?1:m_role==HostRenderViewRole::LeftRightSlice?0:-1;}
     bool GetSliceDirty()const noexcept{return m_sliceDirty;}
     bool GetIsSlice()const noexcept{return m_role==HostRenderViewRole::TopDownSlice || m_role==HostRenderViewRole::FrontBackSlice || m_role==HostRenderViewRole::LeftRightSlice;}
     bool GetNeedsRegion3D(const RoiReadSnapshot& read)const noexcept{
@@ -337,6 +384,8 @@ private:
     }
     RoiSparse::Domain m_domain;
     RoiSparseProjection::Layer m_projection;
+    std::array<vtkSmartPointer<RoiSectionActor>,3> m_sectionActors;
+    std::array<vtkSmartPointer<vtkPolyDataMapper>,3> m_sectionMappers;
     std::optional<RoiPrimitive> m_sparsePrimitive;
     std::vector<RoiSparse::Edge> m_sparseEdges;
     std::vector<RoiSparse::Edge> m_clippedEdges;
@@ -359,6 +408,7 @@ private:
     vtkSmartPointer<vtkCompositePolyDataMapper> m_regionMapper=vtkSmartPointer<vtkCompositePolyDataMapper>::New();
     vtkSmartPointer<vtkActor> m_regionActor=vtkSmartPointer<vtkActor>::New();
     RoiReadSnapshot m_regionRead;RoiPlane m_slicePlane;bool m_sliceDirty=false;
+    std::shared_ptr<RoiPlane> m_currentSlicePlane=std::make_shared<RoiPlane>();
     vtkSmartPointer<vtkPolyData> m_handles=vtkSmartPointer<vtkPolyData>::New();
     vtkSmartPointer<vtkPolyDataMapper> m_handleMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
     vtkSmartPointer<vtkActor> m_handleActor=vtkSmartPointer<vtkActor>::New();
@@ -958,6 +1008,12 @@ public:
         if(m_displayRunning && m_displayRunning->ref && !GetSourceVisible(m_displayRunning->read->GetSource()))CancelDisplay();
         for(const auto& ref:restore)(void)ShowRoi(ref,true);
     }
+    void RefreshSelectedSections(){
+        std::array<std::optional<RoiSectionPlane>,3> planes;
+        for(const auto& binding:m_bindings){const int slot=binding.overlay->GetSliceSlot();if(slot>=0 && !planes[slot])planes[slot]=RoiSectionPlane{binding.viewId,binding.overlay->GetSlicePlane(),binding.overlay->GetSlicePlaneVersion()};}
+        for(const auto& binding:m_bindings)if(binding.overlay->SetSelectedSections(m_draftMesh,m_state.preview,planes,m_state.hasDraft && m_state.isVisible))
+            (void)binding.view->SetRenderNeeded();
+    }
     bool SetProjection()
     {
         if (!m_state.hasDraft || !m_reference) return false;
@@ -990,18 +1046,19 @@ public:
             const auto bounds=m_state.preview->GetBounds();const bool emptyBounds=bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5] || std::any_of(m_bindings.begin(),m_bindings.end(),[&](const auto& binding){return binding.overlay->GetReadEmpty(m_state.preview);});
             if(emptyBounds){m_draftMesh=std::make_shared<const RegionProduct>(RegionProduct{{},{},true});m_state.displayStatus=RoiDisplayStatus::Empty;}
             else if (!(m_request.definition.nodes.size()==1 && m_request.definition.nodes[0].kind==RoiNodeKind::Primitive
-                && (m_tool.shape==RoiShape::Box || m_tool.shape==RoiShape::Sphere || m_tool.shape==RoiShape::Cylinder || m_tool.shape==RoiShape::Ellipsoid)
+                && (m_request.definition.nodes[0].primitive.shape==RoiShape::Box || m_request.definition.nodes[0].primitive.shape==RoiShape::Sphere || m_request.definition.nodes[0].primitive.shape==RoiShape::Cylinder || m_request.definition.nodes[0].primitive.shape==RoiShape::Ellipsoid)
                 && std::none_of(m_bindings.begin(),m_bindings.end(),[](const auto& b){return b.overlay->GetHasValidity();}))) {
                 m_state.displayStatus=RoiDisplayStatus::Updating;QueueDisplay(m_state.preview);
             }else m_state.displayStatus=RoiDisplayStatus::Displayed;m_geometryDirty=false;
         }
         for (auto& binding:m_bindings) {
-            binding.overlay->SetHandles(m_tool,m_state.isVisible,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
+            binding.overlay->SetHandles(m_tool,m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
             if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
             else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
             else binding.overlay->SetRegionVisible(false);
             (void)binding.view->SetRenderNeeded();
         }
+        RefreshSelectedSections();
         return true;
     }
     void SetWidgetBindings() {
@@ -1396,7 +1453,7 @@ bool RoiEditingHostFeature::OnHostTick()
     if(state.m_isDetaching)return state.StopWork();
     if(!state.GetDraftCurrent()){state.m_state.error=RoiError::SourceMismatch;if(!state.ClearDraft())return false;}
     state.PollOperation();
-    state.SetCommittedCurrent();state.PollDisplay();state.QueueSliceUpdates();state.StartDisplay();
+    state.SetCommittedCurrent();state.PollDisplay();state.QueueSliceUpdates();state.StartDisplay();state.RefreshSelectedSections();
     for(const auto& binding:state.m_bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
     for(const auto& shown:state.m_shown)for(const auto& binding:shown.second.bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
     if (!state.m_state.hasDraft) return true;

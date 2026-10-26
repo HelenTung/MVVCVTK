@@ -53,6 +53,7 @@ struct FrameUse final {
     // completes, including removal/rebinding before the window EndEvent.
     std::shared_ptr<void> resource;
     std::shared_ptr<BufferReservation> buffers;
+    std::shared_ptr<const void> auxiliary;
 };
 class ViewResource;
 struct State final {
@@ -228,6 +229,23 @@ void Layer::SetInput(GeometrySnapshot geometry,const std::array<double,16>& mode
     if(!s.visible){s.actor->SetVisibility(false);s.pending=false;}
 }
 void Layer::SetNotifier(std::function<void()> notify){m_impl->state->notify=std::move(notify);}
+std::function<bool(std::shared_ptr<const void>)> Layer::GetAuxiliaryFramePin()const{
+    return [weak=std::weak_ptr<State>(m_impl->state)](std::shared_ptr<const void> snapshot)noexcept{
+        const auto s=weak.lock();if(!s || !s->bound || !s->visible || !s->geometry || s->error!=RoiError::None)return false;
+        if(!snapshot){s->Fail(RoiError::Unavailable);return false;}
+        try{
+            if(s->owner!=std::this_thread::get_id())throw RoiError::WrongThread;
+            const auto generation=s->generation;
+            auto use=std::make_shared<FrameUse>(FrameUse{s->geometry,s->image,s->texture,s->mapper,s->resource,s->imageBuffers,std::move(snapshot)});
+            if(!s->frames || !s->frames->QueueCompletion([weak,generation,use](RenderFrameOutcome outcome){
+                const auto current=weak.lock();if(!current || !current->bound || current->generation!=generation)return;
+                // This auxiliary completion cannot make the main bitmap ready.
+                if(!outcome.isSucceeded || !outcome.frameId)current->Fail(RoiError::Unavailable);
+            }))throw RoiError::Unavailable;
+            return true;
+        }catch(RoiError error){s->Fail(error);}catch(const std::bad_alloc&){s->Fail(RoiError::TooLarge);}catch(...){s->Fail(RoiError::Unavailable);}return false;
+    };
+}
 RoiError Layer::GetError()const noexcept{return m_impl->state->error;}
 bool Layer::GetPending()const noexcept{return m_impl->state->pending;}
 bool Layer::GetHasInput()const noexcept{return bool(m_impl->state->geometry);}

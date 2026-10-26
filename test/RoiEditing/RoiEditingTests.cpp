@@ -10,6 +10,7 @@
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
 #include <vtkActor.h>
+#include <vtkProperty.h>
 #include <vtkActorCollection.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
@@ -142,6 +143,54 @@ public:
         const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor,v.lease};
     }
 };
+void TestSelectedSurfaceLayerSections(){
+    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(13,13,13);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),13*13*13,1.f);
+    const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,image,scope);
+    std::vector<double> points;for(int z=0;z<2;++z)for(int y=0;y<2;++y)for(int x=0;x<2;++x){points.push_back(x?8.5:3.5);points.push_back(y?8.5:3.5);points.push_back(z?8.5:3.5);}
+    const std::vector<std::uint64_t> triangles{0,2,3,0,3,1,4,5,7,4,7,6,0,1,5,0,5,4,2,6,7,2,7,3,0,4,6,0,6,2,1,3,7,1,7,5};
+    const DataRevisionRef mesh{data->CreateDataEntityId(),1};DataTransaction transaction;transaction.outputs.push_back({mesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)});Require(data->SetDataCommit(transaction).status==DataCommitStatus::Succeeded,"Layer closed mesh publication failed");
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D),other=std::make_shared<View>("other",HostRenderViewRole::Composite3D);
+    std::array<std::shared_ptr<View>,3> slices{std::make_shared<View>("x",HostRenderViewRole::LeftRightSlice),std::make_shared<View>("y",HostRenderViewRole::FrontBackSlice),std::make_shared<View>("z",HostRenderViewRole::TopDownSlice)};
+    views->views={{"main",main},{"other",other}};for(const auto& view:slices)views->views[view->view.id]=view;
+    for(const auto& pair:views->views){auto& view=*pair.second;view.source=source;view.cursor={6,6,6};view.renderer->GetActiveCamera()->SetPosition(22,-19,24);view.renderer->GetActiveCamera()->SetFocalPoint(6,6,6);view.renderer->GetActiveCamera()->SetClippingRange(.1,100);}
+    other->renderer->GetActiveCamera()->SetPosition(-18,25,20);
+    RoiEditingHostFeature editor({{"main"},{{"main","other","x","y","z"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"Layer selected attach failed");
+    RoiRequest draft;draft.metadata.name="selected-layer";draft.definition={source,{{RoiNodeKind::SourceDomain}}};Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"Layer initial Begin failed");
+    RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;operation.operation=RoiOperationRequest{};RoiMeshParams params;params.mesh=mesh;params.mode=RoiMeshMode::Layer;params.inward=params.outward=1;params.hasOrientation=true;operation.operation->params=params;operation.operation->output=RoiOutputMode::CreateNew;
+    Require(editor.SendRequest(operation).error==RoiError::Pending,"Layer operation was not admitted");
+    PumpEditor(editor,[&]{const auto state=editor.GetState();return !state.isComputing && state.displayStatus!=RoiDisplayStatus::Updating;});
+    Require(editor.GetState().operation.error==RoiError::None && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"Layer operation/display failed");
+    const auto preview=editor.GetState().preview;Require(preview && !preview->GetContains({6,6,6}) && preview->GetContains({4,6,6}) && !preview->GetContains({2,6,6}),"Layer independent inner/outside membership failed");
+    const auto sections=[](const std::shared_ptr<View>& view){std::vector<vtkActor*> result;auto* actors=view->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(std::string(actor->GetClassName())=="RoiSectionActor" && actor->GetVisibility())result.push_back(actor);return result;};
+    const auto sliceMesh=[](const std::shared_ptr<View>& view){vtkPolyData* result=nullptr;auto* actors=view->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetVisibility() && actor->GetMapper()){auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));if(mesh && mesh->GetNumberOfLines())result=mesh;}return result;};
+    std::array<vtkSmartPointer<vtkPolyData>,3> retained;std::array<vtkMTimeType,3> times{};
+    for(int axis=0;axis<3;++axis){auto* line=sliceMesh(slices[axis]);if(!line){auto* actors=slices[axis]->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor()){auto* poly=actor->GetMapper()?vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)):nullptr;std::cerr<<"selected-diagnostic axis="<<axis<<" actor="<<actor->GetClassName()<<" visible="<<actor->GetVisibility()<<" points="<<(poly?poly->GetNumberOfPoints():-1)<<" lines="<<(poly?poly->GetNumberOfLines():-1)<<'\n';}}Require(line && line->GetNumberOfLines()>0 && line->GetNumberOfPolys()==0,"Layer true 2D section missing");retained[axis]=line;times[axis]=line->GetMTime();double perimeter=0;std::set<std::array<int,4>> actualEdges,expectedEdges;
+        const int u=(axis+1)%3,v=(axis+2)%3;const auto edgeKey=[](int a,int b,int c,int d){if(std::tie(a,b)>std::tie(c,d)){std::swap(a,c);std::swap(b,d);}return std::array<int,4>{a,b,c,d};};
+        for(const auto bounds:{std::pair<int,int>{5,19},std::pair<int,int>{9,15}})for(int k=bounds.first;k<bounds.second;k+=2){expectedEdges.insert(edgeKey(k,bounds.first,k+2,bounds.first));expectedEdges.insert(edgeKey(k,bounds.second,k+2,bounds.second));expectedEdges.insert(edgeKey(bounds.first,k,bounds.first,k+2));expectedEdges.insert(edgeKey(bounds.second,k,bounds.second,k+2));}auto* cells=line->GetLines();cells->InitTraversal();vtkIdType size;const vtkIdType* ids;
+        while(cells->GetNextCell(size,ids)){Require(size==2,"Layer section is not a segment");double a[3],b[3];line->GetPoint(ids[0],a);line->GetPoint(ids[1],b);Require(std::abs(a[axis]-6)<1e-10 && std::abs(b[axis]-6)<1e-10,"Layer section left the actual source plane");perimeter+=std::sqrt(vtkMath::Distance2BetweenPoints(a,b));for(int k:{u,v})Require(std::abs(a[k]*2-std::round(a[k]*2))<1e-10 && std::abs(b[k]*2-std::round(b[k]*2))<1e-10,"Layer section missed independent half-voxel boundary");const auto key=edgeKey(int(std::lround(a[u]*2)),int(std::lround(a[v]*2)),int(std::lround(b[u]*2)),int(std::lround(b[v]*2)));Require(actualEdges.insert(key).second,"Layer section duplicated a true segment");}
+        Require(actualEdges==expectedEdges,"Layer section lost, added or cross-connected independent inner/outer edges");
+        Require(std::abs(perimeter-40)<1e-10,"Layer inner plus outer independent perimeter mismatch");
+    }
+    for(const auto& view:{main,other}){const auto actual=sections(view);Require(actual.size()==3,"selected Layer must have exactly three true auxiliary sections in each 3D view");for(auto* actor:actual){Require(actor->GetProperty()->GetOpacity()==1,"Layer auxiliary introduced transparent fill");auto* line=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));Require(std::find(retained.begin(),retained.end(),line)!=retained.end(),"3D auxiliary does not share the actual 2D true section");}}
+    const auto beforeCommit=data->GetDataGraph().commitId;for(int i=0;i<3;++i)(void)TickEditor(editor);Require(data->GetDataGraph().commitId==beforeCommit,"selected display changed data truth");for(int axis=0;axis<3;++axis)Require(retained[axis]->GetMTime()==times[axis],"static selected display mutated a published section");
+    // A plane change immediately hides only the expired section; unchanged
+    // planes retain their exact arrays until the new true slice arrives.
+    slices[0]->cursor={7,6,6};FeatureOverlayState cursorState;cursorState.cursor=slices[0]->cursor;cursorState.modelToWorld=slices[0]->matrix;for(const auto& overlay:slices[0]->overlays)overlay->SetOverlayState(cursorState);
+    Require(editor.OnHostTick(),"selected cursor tick failed");Require(sections(main).size()==2,"old source plane remained visible as current");PumpTestViews();
+    PumpEditor(editor,[&]{auto* current=sliceMesh(slices[0]);return current && current!=retained[0] && sections(main).size()==3;});
+    // Nonuniform reflected/sheared destination transform is applied once; the
+    // shared source-coordinate input and its published MTime remain unchanged.
+    main->matrix={-2,.3,0,7,0,1.5,.2,-3,0,0,.5,2,0,0,0,1};FeatureOverlayState transformed;transformed.modelToWorld=main->matrix;transformed.cursor={6,6,6};for(const auto& overlay:main->overlays)overlay->SetOverlayState(transformed);(void)TickEditor(editor);
+    for(auto* actor:sections(main)){auto* line=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));double sourcePoint[3];line->GetPoint(0,sourcePoint);double input[4]{sourcePoint[0],sourcePoint[1],sourcePoint[2],1},actual[4];actor->GetMatrix()->MultiplyPoint(input,actual);for(int r=0;r<3;++r){double expected=main->matrix[r*4+3];for(int a=0;a<3;++a)expected+=main->matrix[r*4+a]*sourcePoint[a];Require(std::abs(actual[r]-expected)<1e-10,"selected section display was transformed twice or with the slice-view matrix");}}
+    Require(retained[1]->GetMTime()==times[1] && retained[2]->GetMTime()==times[2] && preview->GetContains({4,6,6}),"display transform modified true Layer data");
+    const auto saved=editor.SendRequest({RoiEditingAction::Commit});Require(saved.error==RoiError::None && saved.roi,"selected Layer Commit failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(sections(main).empty() && sections(other).empty(),"formal unselected Layer retained auxiliary sections");
+    draft.action=RoiAction::SetGeometry;draft.expectedRoi=saved.roi->revision;draft.definition=preview->GetDefinition();Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"public Layer Edit reopen failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(sections(main).size()==3,"public Layer Edit did not restore current true sections");
+    RoiEditingRequest hide;hide.action=RoiEditingAction::ShowRoi;hide.roi=saved.roi->revision;hide.isVisible=false;Require(editor.SendRequest(hide).error==RoiError::None,"Layer formal Hide during Edit failed");
+    struct CancelAtEnd {RoiEditingHostFeature* editor;TestDataPort* data;DataEntityId scope;bool called=false,ok=false,held=false;} cancel{&editor,data.get(),scope};
+    vtkNew<vtkCallbackCommand> callback;callback->SetClientData(&cancel);callback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& c=*static_cast<CancelAtEnd*>(client);try{c.ok=c.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None;c.held=GetReaderHeld(*c.data,c.scope,"roi-display-reader");c.called=true;}catch(...){}});const auto tag=main->window->AddObserver(vtkCommand::EndEvent,callback,1);main->window->Render();main->window->RemoveObserver(tag);
+    Require(cancel.called && cancel.ok && cancel.held,"selected actual frame Cancel prematurely released its display reader");Require(sections(main).empty() && sections(other).empty(),"Layer Cancel left selected helper visible");PumpEditor(editor,[&]{return !GetReaderHeld(*data,scope,"roi-display-reader");});Require(DetachEditor(editor),"Layer selected Detach failed");
+    std::cout<<"selected-surface-layer sections=3 views=2 independent_perimeters=40/40/40 current_plane_replaced=1 immutable=1 commit_edit_cancel=1\n";
+}
 void TestFormalProjectionRetirement(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
     const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,image,scope);auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;main->renderer->GetActiveCamera()->SetPosition(9,-8,10);main->renderer->GetActiveCamera()->SetFocalPoint(2,2,2);main->renderer->GetActiveCamera()->SetClippingRange(.1,100);views->views={{"main",main}};
@@ -1076,6 +1125,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render"){TestProjectionFrameResources();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-views"){TestSparseProjectionViews();return 0;}
+        if(argc==2&&std::string(argv[1])=="selected-layer"){TestSelectedSurfaceLayerSections();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-fast-toggle"){TestFormalHideShowWhilePreparing();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-regression"){TestSparseProjectionViewport();TestFormalProjectionRetirement();return 0;}
         if(argc==2&&std::string(argv[1])=="sparse-geometry"){TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();return 0;}
@@ -1090,7 +1140,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="worker-destruction"){TestWorkerDestruction(false);return 0;}
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
-        TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
