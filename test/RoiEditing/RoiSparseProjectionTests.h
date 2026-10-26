@@ -112,3 +112,25 @@ inline void TestSparseProjectionViews(){
     require(totals.cpu==initialCpu && totals.textures==initialTextures,"display task buffers did not retire after twenty view/ROI/context cycles");
     std::cout<<"projection-views: 20 multi-ROI/view, resize, hide, context-replacement cycles; tracked CPU/texture reservations retired; peaks="<<totals.cpuPeak<<","<<totals.texturePeak<<" bytes\n";
 }
+
+inline void TestSparseProjectionViewport(){
+    using namespace RoiSparseProjection;const auto require=[](bool value,const char* text){if(!value)throw std::runtime_error(text);};
+    vtkNew<vtkRenderWindow> window;window->SetOffScreenRendering(1);window->SetShowWindow(false);window->SetMultiSamples(0);window->SetSize(160,120);
+    vtkNew<vtkRenderer> left,right;left->SetViewport(0,.5,.5,1);right->SetViewport(.5,.25,1,.75);window->AddRenderer(left);window->AddRenderer(right);
+    for(auto* renderer:{left.GetPointer(),right.GetPointer()}){renderer->SetBackground(0,0,0);auto* camera=renderer->GetActiveCamera();camera->SetPosition(0,0,8);camera->SetFocalPoint(0,0,0);camera->SetParallelProjection(true);camera->SetParallelScale(2);camera->SetClippingRange(.1,100);}
+    right->GetActiveCamera()->Azimuth(20);
+    GeometryBuilder builder({},{},{},{});builder.AddQuad({{{-1,-1,0},{1,-1,0},{1,1,0},{-1,1,0}}});const auto geometry=builder.Finish(false,true);
+    Layer a,b;left->AddViewProp(a.GetOwnedProp());right->AddViewProp(b.GetOwnedProp());a.Bind(left);b.Bind(right);a.SetInput(geometry,roiIdentityMatrix,{1,0,0},true);b.SetInput(geometry,roiIdentityMatrix,{0,1,0},true);
+    for(int resize=0;resize<2;++resize){
+        if(resize)window->SetSize(248,136);window->Render();window->WaitForCompletion();Layer::PollFrames();require(!a.GetPending() && !b.GetPending() && a.GetError()==RoiError::None && b.GetError()==RoiError::None,"subviewport did not complete its actual frame");
+        std::unique_ptr<unsigned char[]> actual(window->GetRGBACharPixelData(0,0,window->GetSize()[0]-1,window->GetSize()[1]-1,0));require(bool(actual),"subviewport RGBA readback failed");
+        for(const auto& entry:{std::make_pair(left.GetPointer(),&a),std::make_pair(right.GetPointer(),&b)}){
+            int width=0,height=0,x=0,y=0;entry.first->GetTiledSizeAndOrigin(&width,&height,&x,&y);auto* actor=vtkTexturedActor2D::SafeDownCast(entry.second->GetOwnedProp());auto* image=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));require(image && image->GetDimensions()[0]==width && image->GetDimensions()[1]==height,"subviewport bitmap dimensions incorrect");
+            auto* rgba=static_cast<unsigned char*>(image->GetScalarPointer());unsigned ink=0;int maximum=0;
+            for(int py=0;py<height;++py)for(int px=0;px<width;++px){const auto i=(std::size_t(py)*width+px)*4,j=(std::size_t(y+py)*window->GetSize()[0]+x+px)*4;ink+=rgba[i+3]!=0;for(int c=0;c<3;++c){const auto expected=(unsigned(rgba[i+c])*rgba[i+3]+127)/255;maximum=std::max(maximum,std::abs(int(actual[j+c])-int(expected)));}}
+            require(ink>0 && maximum<=1,"actual subviewport overlay shifted, crossed view ownership or changed stock alpha");
+        }
+    }
+    for(auto* layer:{&a,&b}){left->RemoveViewProp(layer->GetOwnedProp());right->RemoveViewProp(layer->GetOwnedProp());layer->SetInput({},roiIdentityMatrix,{1,1,1},false);layer->Unbind();}window->Finalize();Layer::PollFrames();
+    std::cout<<"projection-viewport: two nonzero-origin subviewports, independent cameras, resize and actual RGBA alignment passed\n";
+}

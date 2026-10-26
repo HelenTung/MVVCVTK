@@ -178,7 +178,10 @@ public:
         vtkNew<vtkPoints> points;points->InsertNextPoint(0,0,0);points->InsertNextPoint(key.width,0,0);points->InsertNextPoint(key.width,key.height,0);points->InsertNextPoint(0,key.height,0);
         vtkNew<vtkCellArray> triangles;vtkIdType a[]{0,1,2},b[]{0,2,3};triangles->InsertNextCell(3,a);triangles->InsertNextCell(3,b);vtkNew<vtkFloatArray> uv;uv->SetNumberOfComponents(2);const float coordinates[][2]{{0,0},{1,0},{1,1},{0,1}};for(const auto& value:coordinates)uv->InsertNextTypedTuple(value);
         vtkNew<vtkPolyData> quad;quad->SetPoints(points);quad->SetPolys(triangles);quad->GetPointData()->SetTCoords(uv);
-        state->mapper->SetInputData(quad);state->texture->SetInputData(image);state->image=image;state->imageBuffers=std::move(installed);state->key=key;state->hasKey=true;state->error=RoiError::None;++state->generation;state->actor->SetVisibility(true);
+        state->mapper->SetInputData(quad);state->texture->SetInputData(image);state->image=image;state->imageBuffers=std::move(installed);state->key=key;state->hasKey=true;state->error=RoiError::None;++state->generation;
+        // Quad coordinates are viewport-local; vtkActor2D's Display position
+        // is window-absolute and must compensate the viewport origin once.
+        state->actor->SetPosition(key.x,key.y);state->actor->SetVisibility(true);
     }
     void Start(){
         if(rendering || owner!=std::this_thread::get_id())return;rendering=true;

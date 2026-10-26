@@ -443,7 +443,13 @@ public:
             }
             if(needsDisplay && !shown.bindings.empty())QueueDisplay(shown.read,ref);
         }
-        if (!visible) {for (auto& b:shown.bindings) {b.service->RemoveOverlay(b.overlay);(void)b.view->SetRenderNeeded();}shown.bindings.clear();}
+        if (!visible) {for (auto& b:shown.bindings) {b.service->RemoveOverlay(b.overlay);(void)b.view->SetRenderNeeded();}shown.bindings.clear();
+            // Hidden results have no live display use. Retire the CPU display
+            // cache/read lease; submitted frames retain their own FrameUse.
+            shown.mesh.reset();shown.read.reset();
+            m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[&](const auto& work){return work.ref==ref;}),m_displayQueue.end());
+            if(m_displayRunning && m_displayRunning->ref==ref)CancelDisplay();
+        }
         return RoiError::None;
     }
     void SetMetadata(const RoiMetadata& metadata)
@@ -731,7 +737,7 @@ public:
         const auto work=*m_displayRunning;
         m_displayChannel=std::make_shared<DisplayChannel>();const auto channel=m_displayChannel;
         m_displayProduct=std::make_shared<RegionProduct>();
-        if(work.reuse && work.reuse->has3D){if(work.reuse->blocks)m_displayProduct->blocks=work.reuse->blocks;m_displayProduct->has3D=true;m_displayProduct->isEmpty=work.reuse->isEmpty;}
+        if(work.reuse && work.reuse->has3D){if(work.reuse->blocks)m_displayProduct->blocks=work.reuse->blocks;m_displayProduct->projection=work.reuse->projection;m_displayProduct->has3D=true;m_displayProduct->isEmpty=work.reuse->isEmpty;}
         std::packaged_task<DisplayResult()> task([work,cancel,channel,host]{
             const auto publish=[&](DisplayBatch batch){
                 {std::unique_lock<std::mutex> lock(channel->mutex);
@@ -942,7 +948,7 @@ public:
         for(auto it=m_shown.begin();it!=m_shown.end();){
             auto& item=it->second;const bool exists=catalog && std::any_of(catalog->GetEntries().begin(),catalog->GetEntries().end(),[&](const auto& e){return e.geometry.entityId==it->first.entityId;});
             const bool sourceVisible=GetSourceVisible(item.source);bool current=exists && sourceVisible;for(const auto& b:item.bindings){const auto stamp=b.view->GetRenderInputStamp();if(!stamp || stamp->dataRevision!=item.source)current=false;}
-            if(!current){for(auto& b:item.bindings){b.service->RemoveOverlay(b.overlay);(void)b.view->SetRenderNeeded();}item.bindings.clear();}
+            if(!current){for(auto& b:item.bindings){b.service->RemoveOverlay(b.overlay);(void)b.view->SetRenderNeeded();}item.bindings.clear();item.mesh.reset();}
             if(!exists){it=m_shown.erase(it);continue;}
             if(item.isVisible && sourceVisible && item.displayError==RoiError::None)for(const auto& view:m_views->GetViews(m_config.targetViews)){const auto port=m_views->GetFeaturePort(view.id);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;if(stamp && stamp->dataRevision==item.source && std::none_of(item.bindings.begin(),item.bindings.end(),[&](const auto& b){return b.view==port;})){restore.push_back(it->first);break;}}
             if(!sourceVisible)item.read.reset();
