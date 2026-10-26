@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <vector>
+#include <map>
 
 namespace RoiSparse {
 using Point = std::array<double,3>;
@@ -33,10 +34,11 @@ struct Domain final {
         const auto delta=Sub(b,a);b=Add(a,Scale(delta,hi));a=Add(a,Scale(delta,lo));return Dot(Sub(b,a),Sub(b,a))>1e-24;
     }
 };
-struct Segment final {Point a{},b{};bool rear=false;};
+struct Segment final {Point a{},b{};bool rear=false,point=false;};
 struct Edge final {Point a{},b{};std::array<Point,4> normals{};unsigned count=0;bool crease=false;};
 struct Camera final {Point eye{},direction{0,0,-1};bool parallel=false;};
-inline bool HalfSpaceEmpty(const RoiPrimitive& primitive,const Domain& domain){if(!domain.valid)return false;double maximum=-INFINITY;for(unsigned mask=0;mask<8;++mask){Point p{};for(int k=0;k<3;++k)p[k]=domain.extent[k*2+((mask>>k)&1)];maximum=std::max(maximum,Dot(primitive.normal,Sub(Map(domain.indexToSource,p),primitive.origin)));}return maximum<0;}
+inline Point HalfSpaceNormal(const RoiPrimitive& primitive){return Scale(primitive.normal,1/std::hypot(primitive.normal[0],primitive.normal[1],primitive.normal[2]));}
+inline bool HalfSpaceEmpty(const RoiPrimitive& primitive,const Domain& domain){if(!domain.valid)return false;const auto normal=HalfSpaceNormal(primitive);double maximum=-INFINITY;for(unsigned mask=0;mask<8;++mask){Point p{};for(int k=0;k<3;++k)p[k]=domain.extent[k*2+((mask>>k)&1)];maximum=std::max(maximum,Dot(normal,Sub(Map(domain.indexToSource,p),primitive.origin)));}return primitive.boundaryPolicy==RoiBoundaryPolicy::CropV1?maximum<=0:maximum<0;}
 inline Point ToEye(const Camera& camera,const Point& p){return camera.parallel?Scale(camera.direction,-1):Sub(camera.eye,p);}
 inline void Append(std::vector<Segment>& out,const Domain& domain,Point a,Point b,bool rear=false){if(domain.Clip(a,b))out.push_back({a,b,rear});}
 inline void Basis(Point normal,Point& u,Point& v){normal=Unit(normal);u=Unit(Cross(normal,std::abs(normal[2])<.9?Point{0,0,1}:Point{0,1,0}));v=Cross(normal,u);}
@@ -51,7 +53,7 @@ inline std::vector<Segment> SelectEdges(const std::vector<Edge>& edges,const Cam
     std::vector<Segment> result;result.reserve((edges.size()-first)/4);
     for(std::size_t index=first;index<edges.size();++index){const auto& edge=edges[index];bool front=false,back=false;const auto direction=ToEye(camera,Scale(Add(edge.a,edge.b),.5));
         for(unsigned k=0;k<edge.count;++k){const double d=Dot(edge.normals[k],direction);front|=d>=0;back|=d<=0;}
-        if(edge.count==1 || (front && back) || edge.crease)result.push_back({edge.a,edge.b,edge.crease && !front});}
+        if(edge.count==1 || (front && back) || edge.crease)result.push_back({edge.a,edge.b,edge.crease && !front,edge.a==edge.b});}
     return result;
 }
 inline std::vector<Segment> Primitive(const RoiPrimitive& p,const Domain& domain,const Camera& camera){
@@ -68,18 +70,21 @@ inline std::vector<Segment> Primitive(const RoiPrimitive& p,const Domain& domain
     };
     if(p.shape==RoiShape::HalfSpace){
         if(!domain.valid)return result;
-        std::vector<Point> polygon;const auto normal=Unit(p.normal);
-        double minimum=INFINITY,maximum=-INFINITY;for(unsigned mask=0;mask<8;++mask){Point vertex{};for(int k=0;k<3;++k)vertex[k]=domain.extent[k*2+((mask>>k)&1)];const double d=Dot(normal,Sub(Map(domain.indexToSource,vertex),p.origin));minimum=std::min(minimum,d);maximum=std::max(maximum,d);}if(maximum<0)return result;
+        std::vector<Point> polygon;const auto normal=HalfSpaceNormal(p);
+        double minimum=INFINITY,maximum=-INFINITY;for(unsigned mask=0;mask<8;++mask){Point vertex{};for(int k=0;k<3;++k)vertex[k]=domain.extent[k*2+((mask>>k)&1)];const double d=Dot(normal,Sub(Map(domain.indexToSource,vertex),p.origin));minimum=std::min(minimum,d);maximum=std::max(maximum,d);}if(p.boundaryPolicy==RoiBoundaryPolicy::CropV1?maximum<=0:maximum<0)return result;
         for(int axis=0;axis<3;++axis)for(int s=0;s<4;++s){Point a{},b{};const int u=(axis+1)%3,v=(axis+2)%3;
             a[axis]=domain.extent[axis*2];b[axis]=domain.extent[axis*2+1];a[u]=b[u]=domain.extent[u*2+((s&1)?1:0)];a[v]=b[v]=domain.extent[v*2+((s&2)?1:0)];a=Map(domain.indexToSource,a);b=Map(domain.indexToSource,b);
             const double da=Dot(normal,Sub(a,p.origin)),db=Dot(normal,Sub(b,p.origin));
-            if(da==0)polygon.push_back(a);if((da<0 && db>0)||(da>0 && db<0))polygon.push_back(Add(a,Scale(Sub(b,a),da/(da-db))));
-            if(da>=0 || db>=0){auto first=a,last=b;if(da<0)first=Add(a,Scale(Sub(b,a),da/(da-db)));if(db<0)last=Add(a,Scale(Sub(b,a),da/(da-db)));
+            if(da==0)polygon.push_back(a);if(db==0)polygon.push_back(b);if((da<0 && db>0)||(da>0 && db<0))polygon.push_back(Add(a,Scale(Sub(b,a),da/(da-db))));
+            if((da>=0 || db>=0) && !(minimum<0 && da==0 && db==0)){auto first=a,last=b;if(da<0)first=Add(a,Scale(Sub(b,a),da/(da-db)));if(db<0)last=Add(a,Scale(Sub(b,a),da/(da-db)));
                 Point nu{},nv{};nu[u]=(s&1)?1:-1;nv[v]=(s&2)?1:-1;nu=Normal(domain.sourceToIndex,nu);nv=Normal(domain.sourceToIndex,nv);const auto eye=ToEye(camera,Scale(Add(first,last),.5));Append(result,domain,first,last,minimum<0 || (Dot(nu,eye)<0 && Dot(nv,eye)<0));}
         }
-        if(polygon.size()>=3){Point center{};for(const auto& x:polygon)center=Add(center,x);center=Scale(center,1./polygon.size());Point u{},v{};Basis(normal,u,v);
+        std::sort(polygon.begin(),polygon.end());polygon.erase(std::unique(polygon.begin(),polygon.end()),polygon.end());
+        if(polygon.size()==1)result.push_back({polygon.front(),polygon.front(),false,true});
+        else if(polygon.size()==2)Append(result,domain,polygon[0],polygon[1]);
+        else if(polygon.size()>=3){Point center{};for(const auto& x:polygon)center=Add(center,x);center=Scale(center,1./polygon.size());Point u{},v{};Basis(normal,u,v);
             std::sort(polygon.begin(),polygon.end(),[&](const auto& a,const auto& b){const auto x=Sub(a,center),y=Sub(b,center);return std::atan2(Dot(x,v),Dot(x,u))<std::atan2(Dot(y,v),Dot(y,u));});
-            for(std::size_t i=0;i<polygon.size();++i)Append(result,domain,polygon[i],polygon[(i+1)%polygon.size()]);
+            if(minimum<0)for(std::size_t i=0;i<polygon.size();++i)Append(result,domain,polygon[i],polygon[(i+1)%polygon.size()]);
             const double length=std::sqrt(Dot(Sub(polygon.front(),center),Sub(polygon.front(),center)))*.35;const auto end=Add(center,Scale(normal,length));
             Append(result,domain,center,end);Append(result,domain,end,Add(Add(center,Scale(normal,length*.75)),Scale(u,length*.12)));Append(result,domain,end,Add(Add(center,Scale(normal,length*.75)),Scale(u,-length*.12)));
         }
@@ -99,26 +104,9 @@ inline std::vector<Segment> Primitive(const RoiPrimitive& p,const Domain& domain
         ring({0,0,low},{1,0,0},{0,1,0},false);ring({0,0,high},{1,0,0},{0,1,0},false);
         const auto eye=ToEye(local,{0,0,(low+high)*.5});const double distance=std::hypot(eye[0],eye[1]);
         if(distance>1e-12 && (local.parallel || distance>1)){const double angle=std::atan2(eye[1],eye[0]),offset=local.parallel?tau*.25:std::acos(1/distance);for(double sign:{-1.,1.}){const double a=angle+sign*offset;append({std::cos(a),std::sin(a),low},{std::cos(a),std::sin(a),high});}}
-    }else if(p.shape==RoiShape::Contour || p.shape==RoiShape::ProjectedContour){
-        const auto iv=Inverse(p.sourceToView),ic=Inverse(p.viewToClip);
-        const double depthScale=p.shape==RoiShape::ProjectedContour?std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]):1;
-        const auto point=[&](const std::array<double,2>& xy,double depth){if(p.shape==RoiShape::Contour)return Map(matrix,{xy[0],xy[1],depth});
-            const auto a=Map(ic,{xy[0],xy[1],-1}),b=Map(ic,{xy[0],xy[1],1});const double t=(-depth*depthScale-a[2])/(b[2]-a[2]);return Map(iv,Add(a,Scale(Sub(b,a),t)));};
-        const auto line=[&](Point a,Point b,bool rear){if(p.shape==RoiShape::ProjectedContour){
-                const auto clip=[&](const Point& source){const auto view=Map(p.sourceToView,source);std::array<double,4> out{};for(int r=0;r<4;++r)out[r]=p.viewToClip[r*4]*view[0]+p.viewToClip[r*4+1]*view[1]+p.viewToClip[r*4+2]*view[2]+p.viewToClip[r*4+3];return out;};
-                const auto x=clip(a),y=clip(b);double lo=0,hi=1;for(int axis=0;axis<3;++axis)for(double sign:{-1.,1.}){const double first=x[3]+sign*x[axis],last=y[3]+sign*y[axis];if(first<0 && last<0)return;if(first<0)lo=std::max(lo,first/(first-last));if(last<0)hi=std::min(hi,first/(first-last));}if(lo>hi)return;const auto delta=Sub(b,a);b=Add(a,Scale(delta,hi));a=Add(a,Scale(delta,lo));}
-            Append(result,domain,a,b,rear);};
-        const auto contains=[](const auto& ring,const auto& xy){bool value=false;for(std::size_t i=0,j=ring.size()-1;i<ring.size();j=i++)if((ring[i][1]>xy[1])!=(ring[j][1]>xy[1]) && xy[0]<(ring[j][0]-ring[i][0])*(xy[1]-ring[i][1])/(ring[j][1]-ring[i][1])+ring[i][0])value=!value;return value;};
-        Matrix sourceToClip{};for(int r=0;r<4;++r)for(int c=0;c<4;++c)for(int k=0;k<4;++k)sourceToClip[r*4+c]+=p.viewToClip[r*4+k]*p.sourceToView[k*4+c];
-        for(std::size_t ringIndex=0;ringIndex<p.contours.size();++ringIndex){const auto& contour=p.contours[ringIndex];if(contour.size()<3)continue;double area=0;for(std::size_t i=0;i<contour.size();++i){const auto& a=contour[i];const auto& b=contour[(i+1)%contour.size()];area+=a[0]*b[1]-b[0]*a[1];}unsigned depth=0;for(std::size_t i=0;i<p.contours.size();++i)if(i!=ringIndex && p.contours[i].size()>=3 && contains(p.contours[i],contour[0]))++depth;const double sign=((area>0)==(depth%2==0))?1:-1;
-            for(std::size_t i=0;i<contour.size();++i){const auto a=point(contour[i],p.depth[0]),b=point(contour[(i+1)%contour.size()],p.depth[0]),c=point(contour[i],p.depth[1]),d=point(contour[(i+1)%contour.size()],p.depth[1]);
-            const auto& first=contour[i];const auto& last=contour[(i+1)%contour.size()];const double dx=last[0]-first[0],dy=last[1]-first[1];Point n{},depthNormal{};
-            if(p.shape==RoiShape::Contour){n=Normal(inverse,{sign*dy,-sign*dx,0});depthNormal=Normal(inverse,{0,0,1});}
-            else{const double constant=-dy*first[0]+dx*first[1];for(int k=0;k<3;++k)n[k]=sign*(dy*sourceToClip[k]-dx*sourceToClip[4+k]+constant*sourceToClip[12+k]);n=Unit(n);depthNormal=Unit(Point{-p.sourceToView[8],-p.sourceToView[9],-p.sourceToView[10]});}
-            const bool rear=Dot(n,ToEye(camera,Scale(Add(a,c),.5)))<0;
-            line(a,b,rear && Dot(Scale(depthNormal,-1),ToEye(camera,a))<0);line(c,d,rear && Dot(depthNormal,ToEye(camera,c))<0);
-            if(i==0 || i*4/contour.size()!=(i-1)*4/contour.size())line(a,c,rear);}}
+
     }
+    if(p.shape==RoiShape::HalfSpace){std::map<std::pair<Point,Point>,Segment> unique;for(const auto& segment:result){const auto key=std::minmax(segment.a,segment.b);const auto found=unique.find(key);if(found==unique.end())unique.emplace(key,segment);else found->second.rear=found->second.rear && segment.rear;}result.clear();for(const auto& item:unique)result.push_back(item.second);}
     return result;
 }
 } // namespace RoiSparse

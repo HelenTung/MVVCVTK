@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../MVVCVTK/features/RoiEditing/src/RoiSparseGeometry.h"
+#include "../../MVVCVTK/features/RoiEditing/src/RoiSparseContour.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -174,10 +174,42 @@ inline void TestSparseGeometryFunctions() {
         contour.localToSource={-2,0,1,10,0,3,.5,20,0,0,1,30,0,0,0,1};
         contour.contours={{{-2,-2},{2,-2},{2,2},{-2,2}},{{-.5,-.5},{.5,-.5},{.5,.5},{-.5,.5}}};
         Camera camera;camera.parallel=true;camera.direction={1,1,-.1};
-        const auto edges=Primitive(contour,unrestricted,camera);
+        const auto topology=PrepareContour(contour,unrestricted);const auto edges=SelectEdges(topology,camera);
         require(edges.size()==24,"contour sparse rings/depth edges changed unexpectedly");
-        require(!edges[0].rear && edges[12].rear,"same-winding hole uses parity-correct inverse-transpose outward side normal");
-        for(std::size_t i=1;i<edges.size();i+=3)require(!edges[i].rear,"sheared contour cap uses its plane normal rather than its extrusion direction");
-        require(pointNear(edges[0].a,{13,13.5,29}),"reflected/sheared contour endpoint differs from explicit affine reference");
+        bool outer=false,hole=false;for(const auto& edge:topology){const auto mid=Map(Inverse(contour.localToSource),Scale(Add(edge.a,edge.b),.5));if(near(mid[1],-2) && near(mid[2],-1)){outer=true;require(!SelectEdges({edge},camera)[0].rear,"affine outer side misclassified");}if(near(mid[1],-.5) && near(mid[2],-1)){hole=true;require(SelectEdges({edge},camera)[0].rear,"same-winding hole outward normal is not parity-correct");}
+            if(near(mid[2],1))require(!SelectEdges({edge},camera)[0].rear,"sheared cap used extrusion direction rather than inverse transpose");}
+        require(outer && hole,"affine ring references absent");
+        const auto vertex=Map(contour.localToSource,{-2,-2,-1});require(pointNear(vertex,{13,13.5,29}),"reflected/sheared endpoint differs from explicit affine reference");
     }
+    {
+        Domain domain;domain.valid=true;domain.extent={0,2,0,2,0,2};
+        for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side)for(double sign:{-1.,1.}){
+            RoiPrimitive half;half.shape=RoiShape::HalfSpace;half.origin[axis]=side*2;half.normal={0,0,0};half.normal[axis]=sign;
+            const bool contact=(side==1 && sign>0)||(side==0 && sign<0);
+            const auto lines=Primitive(half,domain,Camera{});
+            require(lines.size()==(contact?4:15),"coincident source face lost a terminal corner or duplicated its boundary");
+            if(contact){double length=0;for(const auto& line:lines){int varying=0;for(int k=0;k<3;++k)varying+=!near(line.a[k],line.b[k]);require(varying==1 && near(line.a[axis],side*2) && near(line.b[axis],side*2),"coincident half-space emitted a face diagonal");length+=std::sqrt(Dot(Sub(line.a,line.b),Sub(line.a,line.b)));}require(near(length,8),"coincident source face perimeter is incomplete");}
+            half.boundaryPolicy=RoiBoundaryPolicy::CropV1;require(HalfSpaceEmpty(half,domain)==contact,"strict positive-side emptiness differs from its exact boundary policy");if(contact)require(Primitive(half,domain,Camera{}).empty(),"strict contact-only half-space displayed a selected boundary");
+        }
+        RoiPrimitive half;half.shape=RoiShape::HalfSpace;half.origin={2,2,0};half.normal={1,1,0};auto line=Primitive(half,domain,Camera{});require(line.size()==1 && !line[0].point && pointNear(line[0].a,{2,2,0}) && pointNear(line[0].b,{2,2,2}),"closed half-space through a source edge lost its one-dimensional boundary");
+        half.origin={2,2,2};half.normal={1,1,1};line=Primitive(half,domain,Camera{});require(line.size()==1 && line[0].point && pointNear(line[0].a,{2,2,2}) && !HalfSpaceEmpty(half,domain),"closed corner contact was silently classified empty");
+    }
+    {
+        RoiPrimitive p;p.shape=RoiShape::Contour;p.depth={-1,1};p.contours={{{0,0},{2,0},{2,2},{0,2}},{{1,-1},{3,-1},{3,1},{1,1}}};
+        const auto boundary=BuildContourBoundary(p);require(boundary.loops.size()==2,"crossing XOR contours did not form two selected components");
+        const auto topology=PrepareContour(p,unrestricted);bool left=false,right=false;
+        for(const auto& edge:topology){const auto middle=Scale(Add(edge.a,edge.b),.5);if(!near(middle[1],0) || !near(middle[2],-1) || near(edge.a[0],edge.b[0]))continue;
+            for(unsigned n=0;n<edge.count;++n)if(std::abs(edge.normals[n][1])>.9){if(middle[0]<1){left=true;require(edge.normals[n][1]<0,"x<1 bottom-edge outward must be -Y");}else{right=true;require(edge.normals[n][1]>0,"x>1 bottom-edge outward must be +Y");}}}
+        require(left && right,"crossing point did not split both parity pieces");
+        Domain cut;cut.valid=true;cut.extent={0,3,0,2,-1,1};const auto clipped=PrepareContour(p,cut);require(!clipped.empty(),"clipped intersecting contours produced no boundary");
+        for(const auto& edge:clipped){for(const auto& point:{edge.a,edge.b})require(point[0]>=-1e-8 && point[0]<=3+1e-8 && point[1]>=-1e-8 && point[1]<=2+1e-8 && std::abs(point[2])<=1+1e-8,"clipped XOR contour escaped its source domain");}
+        p.contours={{{0,0},{2,0},{2,2},{0,2}},{{0,0},{2,0},{2,2},{0,2}}};const auto coincident=BuildContourBoundary(p);require(coincident.loops.empty() && coincident.sheets.size()==4,"coincident even rings must retain only selected boundary sheets");require(PrepareContour(p,unrestricted).size()==12,"coincident sheets duplicated physical edges");
+        p.contours={{{0,0},{2,0},{2,2},{0,2}},{{1,0},{3,0},{3,2},{1,2}}};const auto overlap=BuildContourBoundary(p);require(overlap.loops.size()==2 && overlap.sheets.size()==2,"collinear overlapping rings lost boundary-inclusive sheets");
+        bool cancelled=false;unsigned checks=0;try{PrepareContour(p,unrestricted,[&]{if(++checks==3)throw RoiError::Cancelled;});}catch(RoiError error){cancelled=error==RoiError::Cancelled;}require(cancelled,"contour arrangement ignored worker cancellation checkpoints");
+    }
+
+    {
+        Domain domain;domain.valid=true;domain.extent={-2,2,-2,2,0,0};RoiPrimitive half;half.shape=RoiShape::HalfSpace;half.origin={-3,0,0};half.normal={1,0,0};const auto plane=Primitive(half,domain,Camera{});require(plane.size()==4,"planar source HalfSpace duplicated physical edges");domain.extent={-2,2,0,0,0,0};const auto line=Primitive(half,domain,Camera{});require(line.size()==1,"line source HalfSpace duplicated physical edges");
+    }
+
 }
