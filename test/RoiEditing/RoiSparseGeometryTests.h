@@ -1,0 +1,183 @@
+#pragma once
+
+#include "../../MVVCVTK/features/RoiEditing/src/RoiSparseGeometry.h"
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+inline void TestSparseGeometryFunctions() {
+    using namespace RoiSparse;
+    const auto require = [](bool condition, const char* message) {
+        if (!condition) throw std::runtime_error(message);
+    };
+    const auto near = [](double actual, double expected, double tolerance = 1e-8) {
+        return std::abs(actual - expected) <= tolerance;
+    };
+    const auto pointNear = [&](const Point& actual, const Point& expected, double tolerance = 1e-8) {
+        return near(actual[0], expected[0], tolerance) && near(actual[1], expected[1], tolerance) && near(actual[2], expected[2], tolerance);
+    };
+    const auto identity = [] {
+        return Matrix{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    };
+    const auto sphere = [] {
+        RoiPrimitive p{};
+        p.shape = RoiShape::Sphere;
+        p.radius = 1;
+        return p;
+    };
+    const Domain unrestricted{};
+
+    // 1. Perspective tangent cone and parallel silhouette of a unit sphere.
+    {
+        Camera camera{};
+        camera.eye = {0,0,5};
+        auto lines = Primitive(sphere(), unrestricted, camera);
+        require(lines.size() >= 128, "perspective sphere is missing its silhouette");
+        for (int i = 0; i < 128; ++i) {
+            const auto& segment = lines[static_cast<std::size_t>(i)];
+            for (const auto& p : {segment.a, segment.b}) {
+                require(near(p[2], .2), "perspective sphere silhouette z must be 0.2");
+                require(near(p[0]*p[0] + p[1]*p[1], .96), "perspective sphere silhouette radius must be sqrt(0.96)");
+                require(near(Dot(p,p), 1), "perspective sphere silhouette point must lie on unit sphere");
+            }
+        }
+        camera.parallel = true;
+        camera.direction = {0,0,-1};
+        lines = Primitive(sphere(), unrestricted, camera);
+        require(lines.size() >= 128, "parallel sphere is missing its silhouette");
+        for (int i = 0; i < 128; ++i) {
+            const auto& segment = lines[static_cast<std::size_t>(i)];
+            for (const auto& p : {segment.a, segment.b}) {
+                require(near(p[2], 0), "parallel sphere silhouette z must be zero");
+                require(near(p[0]*p[0] + p[1]*p[1], 1), "parallel sphere silhouette radius must be one");
+            }
+        }
+    }
+
+    // 2. Affine ellipsoid with reflection, shear, nonuniform scale, and translation.
+    // Its local point is checked against the explicitly derived inverse of this matrix.
+    {
+        RoiPrimitive p{};
+        p.shape = RoiShape::Ellipsoid;
+        // x=-2u+v+3, y=2v-1, z=0.5w+2.
+        p.localToSource = {-2,1,0,3, 0,2,0,-1, 0,0,.5,2, 0,0,0,1};
+        Camera camera{};
+        camera.eye = {3,-1,7};
+        const auto lines = Primitive(p, unrestricted, camera);
+        require(lines.size() >= 128, "ellipsoid is missing its silhouette");
+        // Explicit inverse: u=-(x-3)/2+(y+1)/4, v=(y+1)/2, w=2(z-2).
+        const Point localEye{0, 0, 10};
+        for (int i = 0; i < 128; ++i) {
+            for (const auto& world : {lines[static_cast<std::size_t>(i)].a, lines[static_cast<std::size_t>(i)].b}) {
+                const Point local{
+                    -(world[0]-3)/2 + (world[1]+1)/4,
+                    (world[1]+1)/2,
+                    2*(world[2]-2)
+                };
+                require(near(Dot(local,local), 1), "ellipsoid silhouette inverse-mapped point must lie on unit sphere");
+                require(near(Dot(local,localEye), 1), "ellipsoid silhouette must satisfy tangent-plane equation");
+            }
+        }
+    }
+
+    // 3. Cylinder side tangencies from the side, and no side lines from its axis.
+    {
+        RoiPrimitive p{};
+        p.shape = RoiShape::Cylinder;
+        p.radius = 1;
+        p.height = 4;
+        Camera camera{};
+        camera.eye = {5,0,0};
+        const auto lines = Primitive(p, unrestricted, camera);
+        require(lines.size() >= 2, "side-view cylinder is missing tangent side lines");
+        for (std::size_t i = lines.size()-2; i < lines.size(); ++i) {
+            const auto& line = lines[i];
+            require(near(line.a[0], .2) && near(line.b[0], .2), "cylinder tangent x must be 0.2");
+            require(near(std::abs(line.a[1]), std::sqrt(.96)) && near(std::abs(line.b[1]), std::sqrt(.96)), "cylinder tangent y must be sqrt(0.96)");
+            require(near(line.a[1], line.b[1]), "cylinder side line must keep a fixed tangent y");
+            require(near(line.a[2], -2) && near(line.b[2], 2), "cylinder side line must span z=-2 to z=2");
+        }
+        camera.eye = {0,0,5};
+        const auto axial = Primitive(p, unrestricted, camera);
+        require(axial.size() == 256, "axial cylinder camera must produce only the two 128-segment rims");
+    }
+
+    // 4. Domain clipping in index coordinates, including transformed domains.
+    {
+        Domain d{};
+        d.valid = true;
+        d.extent = {0,2,0,2,0,2};
+        d.indexToSource = identity();
+        d.sourceToIndex = identity();
+        Point a{-1,1,1}, b{3,1,1};
+        require(d.Clip(a,b), "crossing line must clip into domain");
+        require(pointNear(a,{0,1,1}) && pointNear(b,{2,1,1}), "clipped line endpoints must match domain boundary");
+        a = {-3,1,1}; b = {-1,1,1};
+        require(!d.Clip(a,b), "fully external line must be rejected");
+        a = {0,0,1}; b = {0,2,1};
+        require(d.Clip(a,b) && pointNear(a,{0,0,1}) && pointNear(b,{0,2,1}), "boundary line must remain unchanged");
+
+        // Source = A * index + t, with reflection, rotation, and shear.
+        d.indexToSource = {-1,1,0,10, 0,1,0,20, 0,0,1,30, 0,0,0,1};
+        // Explicit inverse: ix=-(sx-10)+(sy-20), iy=sy-20, iz=sz-30.
+        d.sourceToIndex = {-1,1,0,-10, 0,1,0,-20, 0,0,1,-30, 0,0,0,1};
+        a = {12,21,31}; b = {8,21,31};
+        require(d.Clip(a,b), "transformed-domain crossing line must clip");
+        require(pointNear(a,{11,21,31}) && pointNear(b,{9,21,31}), "transformed clipping must preserve explicit reflected/sheared coordinates");
+        a = {10,20,30}; b = {10,21,31};
+        require(d.Clip(a,b) && pointNear(a,{10,20,30}) && pointNear(b,{10,21,31}), "transformed boundary segment must remain unchanged");
+    }
+
+    // 5. A box emits only its twelve unique edges.
+    {
+        RoiPrimitive p{};
+        p.shape = RoiShape::Box;
+        p.localToSource = identity();
+        const auto lines = Primitive(p, unrestricted, Camera{});
+        require(lines.size() == 12, "box must emit exactly twelve edges");
+        for (const auto& line : lines) {
+            int differing = 0;
+            for (int k = 0; k < 3; ++k) {
+                require(near(line.a[k], -1) || near(line.a[k], 1), "box edge endpoint must be a corner coordinate");
+                require(near(line.b[k], -1) || near(line.b[k], 1), "box edge endpoint must be a corner coordinate");
+                if (!near(line.a[k], line.b[k])) ++differing;
+            }
+            require(differing == 1, "box output must contain no face diagonal or interior line");
+        }
+    }
+
+    // 6. Edge selection counts for nonmanifold and normal configurations.
+    {
+        const auto edge = [](std::array<Point,4> normals, unsigned count) {
+            Edge e{};
+            e.a = {-1,0,0}; e.b = {1,0,0}; e.normals = normals; e.count = count;
+            return e;
+        };
+        Camera camera{};
+        camera.parallel = true;
+        camera.direction = {0,0,-1};
+        const std::vector<Edge> cases{
+            edge({Point{0,0,1}, Point{0,0,1}, Point{0,0,-1}, Point{0,0,-1}}, 4),
+            edge({Point{0,0,1}, Point{0,0,1}, Point{0,0,1}, Point{0,0,1}}, 4),
+            edge({Point{0,0,1}, Point{0,0,-1}, Point{}, Point{}}, 2)
+        };
+        const auto selected = SelectEdges(cases, camera);
+        require(selected.size() == 2, "four-normal mixed edge and two-sided edge are selected, same-side four-normal edge is not");
+    }
+    {
+        Camera inside{};inside.eye={0,0,0};
+        const auto lines=Primitive(sphere(),unrestricted,inside);
+        require(lines.size()==256 && std::all_of(lines.begin(),lines.end(),[](const auto& line){return line.rear;}),"camera inside sphere must not invent an exterior tangent circle");
+        RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.depth={-1,1};
+        contour.localToSource={-2,0,1,10,0,3,.5,20,0,0,1,30,0,0,0,1};
+        contour.contours={{{-2,-2},{2,-2},{2,2},{-2,2}},{{-.5,-.5},{.5,-.5},{.5,.5},{-.5,.5}}};
+        Camera camera;camera.parallel=true;camera.direction={1,1,-.1};
+        const auto edges=Primitive(contour,unrestricted,camera);
+        require(edges.size()==24,"contour sparse rings/depth edges changed unexpectedly");
+        require(!edges[0].rear && edges[12].rear,"same-winding hole uses parity-correct inverse-transpose outward side normal");
+        for(std::size_t i=1;i<edges.size();i+=3)require(!edges[i].rear,"sheared contour cap uses its plane normal rather than its extrusion direction");
+        require(pointNear(edges[0].a,{13,13.5,29}),"reflected/sheared contour endpoint differs from explicit affine reference");
+    }
+}

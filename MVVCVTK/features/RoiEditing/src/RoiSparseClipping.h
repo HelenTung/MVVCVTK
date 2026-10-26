@@ -1,0 +1,92 @@
+#pragma once
+
+#include "RoiSparseGeometry.h"
+#include <vtkCellArray.h>
+#include <vtkCleanPolyData.h>
+#include <vtkClipClosedSurface.h>
+#include <vtkContourTriangulator.h>
+#include <vtkCubeSource.h>
+#include <vtkCylinderSource.h>
+#include <vtkPlane.h>
+#include <vtkPlaneCollection.h>
+#include <vtkPolyData.h>
+#include <vtkReverseSense.h>
+#include <vtkSphereSource.h>
+#include <vtkTransform.h>
+#include <vtkTransformPolyDataFilter.h>
+#include <vtkTriangleFilter.h>
+#include <map>
+
+namespace RoiSparse {
+inline Point ContourPoint(const RoiPrimitive& p,const std::array<double,2>& xy,double depth){
+    if(p.shape==RoiShape::Contour)return Map(p.localToSource,{xy[0],xy[1],depth});
+    const auto ic=Inverse(p.viewToClip),iv=Inverse(p.sourceToView);const double scale=std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]);
+    const auto a=Map(ic,{xy[0],xy[1],-1}),b=Map(ic,{xy[0],xy[1],1});return Map(iv,Add(a,Scale(Sub(b,a),(-depth*scale-a[2])/(b[2]-a[2]))));
+}
+inline vtkSmartPointer<vtkPolyData> Surface(const RoiPrimitive& p){
+    auto data=vtkSmartPointer<vtkPolyData>::New();auto matrix=PrimitiveMatrix(p);
+    if(p.shape==RoiShape::Box){vtkNew<vtkCubeSource> source;source->SetBounds(-1,1,-1,1,-1,1);source->Update();data->ShallowCopy(source->GetOutput());}
+    else if(p.shape==RoiShape::Sphere || p.shape==RoiShape::Ellipsoid){vtkNew<vtkSphereSource> source;source->SetRadius(1);source->SetThetaResolution(48);source->SetPhiResolution(32);source->SetOutputPointsPrecision(vtkAlgorithm::DOUBLE_PRECISION);source->Update();data->ShallowCopy(source->GetOutput());}
+    else if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::EllipticCylinder){const double low=p.shape==RoiShape::Cylinder?-p.height*.5:p.depth[0],high=p.shape==RoiShape::Cylinder?p.height*.5:p.depth[1];
+        vtkNew<vtkCylinderSource> source;source->SetRadius(1);source->SetHeight(high-low);source->SetCenter(0,(high+low)*.5,0);source->SetResolution(128);source->CappingOn();source->SetOutputPointsPrecision(vtkAlgorithm::DOUBLE_PRECISION);source->Update();data->ShallowCopy(source->GetOutput());
+        auto rotated=matrix;for(int r=0;r<3;++r){rotated[r*4+1]=matrix[r*4+2];rotated[r*4+2]=-matrix[r*4+1];}matrix=rotated;
+    }else if(p.shape==RoiShape::Contour || p.shape==RoiShape::ProjectedContour){
+        // 在局部平面三角化奇偶孔环；两端与侧面共享同一组顶点。
+        vtkNew<vtkPoints> flat;flat->SetDataTypeToDouble();vtkNew<vtkCellArray> loops;std::vector<std::vector<vtkIdType>> rings;
+        const auto inside=[](const auto& ring,const auto& point){bool value=false;for(std::size_t i=0,j=ring.size()-1;i<ring.size();j=i++)if((ring[i][1]>point[1])!=(ring[j][1]>point[1]) && point[0]<(ring[j][0]-ring[i][0])*(point[1]-ring[i][1])/(ring[j][1]-ring[i][1])+ring[i][0])value=!value;return value;};
+        for(std::size_t index=0;index<p.contours.size();++index){auto ring=p.contours[index];if(ring.size()<3)continue;double area=0;for(std::size_t i=0;i<ring.size();++i){const auto& a=ring[i];const auto& b=ring[(i+1)%ring.size()];area+=a[0]*b[1]-b[0]*a[1];}
+            unsigned depth=0;for(std::size_t j=0;j<p.contours.size();++j)if(j!=index && p.contours[j].size()>=3 && inside(p.contours[j],ring[0]))++depth;if((area>0)!=(depth%2==0))std::reverse(ring.begin(),ring.end());
+            std::vector<vtkIdType> ids;for(const auto& xy:ring)ids.push_back(flat->InsertNextPoint(xy[0],xy[1],0));for(std::size_t i=0;i<ids.size();++i){vtkIdType pair[]{ids[i],ids[(i+1)%ids.size()]};loops->InsertNextCell(2,pair);}rings.push_back(std::move(ids));}
+        vtkNew<vtkPolyData> plane;plane->SetPoints(flat);plane->SetLines(loops);vtkNew<vtkContourTriangulator> triangulate;triangulate->SetInputData(plane);triangulate->Update();
+        vtkNew<vtkPoints> points;points->SetDataTypeToDouble();const auto count=flat->GetNumberOfPoints();for(double depth:p.depth)for(vtkIdType i=0;i<count;++i){double xy[3];flat->GetPoint(i,xy);const auto point=ContourPoint(p,{xy[0],xy[1]},depth);points->InsertNextPoint(point.data());}
+        vtkNew<vtkCellArray> faces;vtkIdType n=0;const vtkIdType* ids=nullptr;auto triangles=triangulate->GetOutput()->GetPolys();triangles->InitTraversal();while(triangles->GetNextCell(n,ids)){std::vector<vtkIdType> low(ids,ids+n),high;std::reverse(low.begin(),low.end());faces->InsertNextCell(n,low.data());for(vtkIdType i=0;i<n;++i)high.push_back(ids[i]+count);faces->InsertNextCell(n,high.data());}
+        for(const auto& ring:rings)for(std::size_t i=0;i<ring.size();++i){vtkIdType face[]{ring[i],ring[(i+1)%ring.size()],ring[(i+1)%ring.size()]+count,ring[i]+count};faces->InsertNextCell(4,face);}
+        data->SetPoints(points);data->SetPolys(faces);matrix=roiIdentityMatrix;
+    }else return data;
+    vtkNew<vtkMatrix4x4> transformMatrix;transformMatrix->DeepCopy(matrix.data());vtkNew<vtkTransform> transform;transform->SetMatrix(transformMatrix);vtkNew<vtkTransformPolyDataFilter> transformed;transformed->SetInputData(data);transformed->SetTransform(transform);transformed->Update();
+    vtkNew<vtkCleanPolyData> clean;clean->SetInputConnection(transformed->GetOutputPort());clean->SetTolerance(0);clean->Update();
+    vtkNew<vtkTriangleFilter> triangles;triangles->SetInputConnection(clean->GetOutputPort());triangles->Update();data->ShallowCopy(triangles->GetOutput());
+    double volume=0;Point origin{};if(data->GetNumberOfPoints())data->GetPoint(0,origin.data());vtkIdType n=0;const vtkIdType* ids=nullptr;auto polys=data->GetPolys();polys->InitTraversal();while(polys->GetNextCell(n,ids)){if(n!=3)continue;Point a,b,c;data->GetPoint(ids[0],a.data());data->GetPoint(ids[1],b.data());data->GetPoint(ids[2],c.data());volume+=Dot(Sub(a,origin),Cross(Sub(b,origin),Sub(c,origin)));}
+    if(volume<0){vtkNew<vtkReverseSense> reverse;reverse->SetInputData(data);reverse->ReverseCellsOn();reverse->ReverseNormalsOff();reverse->Update();data->ShallowCopy(reverse->GetOutput());}
+    return data;
+}
+inline std::vector<Edge> ClipEdges(const RoiPrimitive& primitive,const Domain& domain){
+    if(!domain.valid || primitive.shape==RoiShape::HalfSpace)return {};
+    if(primitive.shape==RoiShape::Contour || primitive.shape==RoiShape::ProjectedContour){bool inside=true;for(const auto& ring:primitive.contours)for(const auto& xy:ring)for(double depth:primitive.depth){const auto p=ContourPoint(primitive,xy,depth),index=Map(domain.sourceToIndex,p);for(int k=0;k<3;++k)inside&=index[k]>=domain.extent[k*2] && index[k]<=domain.extent[k*2+1];
+            if(primitive.shape==RoiShape::ProjectedContour){const auto view=Map(primitive.sourceToView,p);std::array<double,4> clip{};for(int r=0;r<4;++r)clip[r]=primitive.viewToClip[r*4]*view[0]+primitive.viewToClip[r*4+1]*view[1]+primitive.viewToClip[r*4+2]*view[2]+primitive.viewToClip[r*4+3];inside&=clip[3]>0;for(int k=0;k<3;++k)inside&=std::abs(clip[k])<=clip[3];}}
+        if(inside)return {};}
+    if(primitive.shape==RoiShape::Sphere || primitive.shape==RoiShape::Ellipsoid || primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::EllipticCylinder || primitive.shape==RoiShape::Box){
+        const auto matrix=PrimitiveMatrix(primitive);Matrix indexed{};for(int r=0;r<4;++r)for(int c=0;c<4;++c)for(int k=0;k<4;++k)indexed[r*4+c]+=domain.sourceToIndex[r*4+k]*matrix[k*4+c];bool inside=true;
+        for(int axis=0;axis<3;++axis){const int row=axis*4;double low=indexed[row+3],high=low;double radius=0;
+            if(primitive.shape==RoiShape::Sphere || primitive.shape==RoiShape::Ellipsoid)radius=std::hypot(indexed[row],indexed[row+1],indexed[row+2]);
+            else if(primitive.shape==RoiShape::Box)radius=std::abs(indexed[row])+std::abs(indexed[row+1])+std::abs(indexed[row+2]);
+            else{radius=std::hypot(indexed[row],indexed[row+1]);const double a=primitive.shape==RoiShape::Cylinder?-primitive.height*.5:primitive.depth[0],b=primitive.shape==RoiShape::Cylinder?primitive.height*.5:primitive.depth[1];low+=std::min(a*indexed[row+2],b*indexed[row+2]);high+=std::max(a*indexed[row+2],b*indexed[row+2]);}
+            inside&=low-radius>=domain.extent[axis*2] && high+radius<=domain.extent[axis*2+1];}if(inside)return {};
+    }
+    auto surface=Surface(primitive);if(!surface->GetNumberOfPoints())return {};
+    bool outside=primitive.shape==RoiShape::ProjectedContour;for(vtkIdType i=0;i<surface->GetNumberOfPoints();++i){Point p;surface->GetPoint(i,p.data());p=Map(domain.sourceToIndex,p);for(int a=0;a<3;++a)outside|=p[a]<domain.extent[2*a]-1e-10 || p[a]>domain.extent[2*a+1]+1e-10;}if(!outside)return {};
+    vtkNew<vtkPlaneCollection> planes;
+    for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side){Point p{},n{};p[axis]=domain.extent[axis*2+side];n[axis]=side?-1:1;p=Map(domain.indexToSource,p);n=Normal(domain.sourceToIndex,n);vtkNew<vtkPlane> plane;plane->SetOrigin(p.data());plane->SetNormal(n.data());planes->AddItem(plane);}
+    if(primitive.shape==RoiShape::ProjectedContour){Matrix clipMatrix{};for(int r=0;r<4;++r)for(int c=0;c<4;++c)for(int k=0;k<4;++k)clipMatrix[r*4+c]+=primitive.viewToClip[r*4+k]*primitive.sourceToView[k*4+c];
+        for(int axis=0;axis<3;++axis)for(double sign:{-1.,1.}){Point normal{};for(int k=0;k<3;++k)normal[k]=clipMatrix[12+k]+sign*clipMatrix[axis*4+k];const double length=Dot(normal,normal);if(length==0)continue;auto origin=Scale(normal,-(clipMatrix[15]+sign*clipMatrix[axis*4+3])/length);vtkNew<vtkPlane> plane;plane->SetNormal(normal.data());plane->SetOrigin(origin.data());planes->AddItem(plane);}}
+    vtkNew<vtkClipClosedSurface> clip;clip->SetInputData(surface);clip->SetClippingPlanes(planes);clip->GenerateFacesOn();clip->GenerateOutlineOff();clip->SetTolerance(1e-9);clip->Update();
+    auto output=clip->GetOutput();std::map<std::pair<vtkIdType,vtkIdType>,Edge> adjacency;auto polygons=output->GetPolys();vtkIdType n=0;const vtkIdType* ids=nullptr;polygons->InitTraversal();
+    while(polygons->GetNextCell(n,ids)){if(n<3)continue;Point a,b,c;output->GetPoint(ids[0],a.data());output->GetPoint(ids[1],b.data());output->GetPoint(ids[2],c.data());const auto normal=Unit(Cross(Sub(b,a),Sub(c,a)));
+        for(vtkIdType i=0;i<n;++i){auto first=ids[i],last=ids[(i+1)%n];if(last<first)std::swap(first,last);auto& edge=adjacency[{first,last}];if(!edge.count){output->GetPoint(first,edge.a.data());output->GetPoint(last,edge.b.data());}if(edge.count<4)edge.normals[edge.count++]=normal;}}
+    std::vector<Edge> result;for(auto& entry:adjacency){auto& edge=entry.second;if(edge.count==2 && Dot(edge.normals[0],edge.normals[1])>1-1e-8)continue;
+        // Preserve the rim where a source-domain cap meets the original shape.
+        if(edge.count>=2){for(unsigned i=0;i<edge.count;++i)for(int axis=0;axis<3;++axis){Point n{};n[axis]=1;const auto normal=Normal(domain.sourceToIndex,n);if(std::abs(Dot(normal,edge.normals[i]))>1-1e-8)edge.crease=true;}}
+        if(primitive.shape==RoiShape::Box || primitive.shape==RoiShape::Contour || primitive.shape==RoiShape::ProjectedContour)edge.crease=true;
+        if(primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::EllipticCylinder){const auto cap=Normal(Inverse(PrimitiveMatrix(primitive)),{0,0,1});for(unsigned i=0;i<edge.count;++i)if(std::abs(Dot(cap,edge.normals[i]))>1-1e-8)edge.crease=true;}
+        result.push_back(edge);}
+    // Clipping a triangulated shell can subdivide a straight source-box edge.
+    // Merge only intervals on the same two exact domain planes, never a curved rim.
+    std::map<std::array<int,3>,std::vector<Edge>> groups;std::vector<Edge> merged;
+    for(const auto& edge:result){const auto a=Map(domain.sourceToIndex,edge.a),b=Map(domain.sourceToIndex,edge.b);int axis=0;for(int k=1;k<3;++k)if(std::abs(a[k]-b[k])>std::abs(a[axis]-b[axis]))axis=k;
+        const int u=(axis+1)%3,v=(axis+2)%3;std::array<int,3> key{axis,-1,-1};for(int side=0;side<2;++side){if(std::abs(a[u]-domain.extent[u*2+side])<1e-7 && std::abs(b[u]-domain.extent[u*2+side])<1e-7)key[1]=side;if(std::abs(a[v]-domain.extent[v*2+side])<1e-7 && std::abs(b[v]-domain.extent[v*2+side])<1e-7)key[2]=side;}
+        if(key[1]<0 || key[2]<0){merged.push_back(edge);continue;}auto ordered=edge;if(a[axis]>b[axis])std::swap(ordered.a,ordered.b);groups[key].push_back(ordered);}
+    for(auto& group:groups){const int axis=group.first[0];auto& intervals=group.second;std::sort(intervals.begin(),intervals.end(),[&](const auto& a,const auto& b){return Map(domain.sourceToIndex,a.a)[axis]<Map(domain.sourceToIndex,b.a)[axis];});
+        for(std::size_t i=0;i<intervals.size();){auto edge=intervals[i++];while(i<intervals.size() && std::abs(Map(domain.sourceToIndex,edge.b)[axis]-Map(domain.sourceToIndex,intervals[i].a)[axis])<1e-7)edge.b=intervals[i++].b;merged.push_back(edge);}}
+    return merged;
+}
+} // namespace RoiSparse
