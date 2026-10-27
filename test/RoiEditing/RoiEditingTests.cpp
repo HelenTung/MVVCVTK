@@ -6,10 +6,14 @@
 #include "RoiSparseGeometryTests.h"
 #include "RoiSparseProjectionTests.h"
 #include "RoiSparseProjectionCapsTests.h"
+#include "RoiSliceCoverageReference.h"
+#include "../../MVVCVTK/features/Support/include/Render/Support/RenderFrameLifetime.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseClipping.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
+#include <vtkCutter.h>
+#include <vtkMatrix3x3.h>
 #include <vtkActor.h>
 #include <vtkProperty.h>
 #include <vtkOpenGLPolyDataMapper.h>
@@ -653,8 +657,20 @@ void TestPublicProjectionCapWorker(){
     // A second held real cap is removed while in flight. Logical Hide returns
     // first; its immutable geometry/read remains live until the worker exits.
     auto retire=std::make_shared<TaskInterleaving::Gate>();retire->Arm();cleanup.gate=retire;
+    auto completedFrame=std::make_shared<std::atomic<unsigned>>(0);auto frameSucceeded=std::make_shared<std::atomic<bool>>(false);
+    struct FrameProbe{std::shared_ptr<RenderFrameLifetime> tracker;std::shared_ptr<std::atomic<unsigned>> completed;std::shared_ptr<std::atomic<bool>> succeeded;bool queued=false;};FrameProbe frameProbe{RenderFrameLifetime::Create(main->renderer),completedFrame,frameSucceeded};
+    vtkNew<vtkCallbackCommand> frameCallback;frameCallback->SetClientData(&frameProbe);frameCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& probe=*static_cast<FrameProbe*>(client);if(!probe.queued)probe.queued=probe.tracker->QueueCompletion([completed=probe.completed,succeeded=probe.succeeded](RenderFrameOutcome outcome){*succeeded=outcome.isSucceeded;++*completed;});});
+    struct RemoveFrameObserver{vtkRenderer* renderer;unsigned long tag;~RemoveFrameObserver(){renderer->RemoveObserver(tag);}}removeFrameObserver{main->renderer,main->renderer->AddObserver(vtkCommand::EndEvent,frameCallback,-1)};
     RoiSparseProjection::SetCapPreparationObserverForTesting([retire](auto,auto){retire->Hold();});camera->SetClippingRange(5.95,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && retire->WaitEntered(),"retirement cap worker gate missing");
-    bool detached=true;const auto retirement=TaskInterleaving::ObserveOwnerCall(retire,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"cap in-flight Hide failed");detached=editor.DetachHost();Require(!detached && GetReaderHeld(*data,scope,"roi-display-reader"),"cap in-flight Detach completed or released blocked borrowed inputs");});Require(retirement.returnedWhileHeld && !detached,"cap in-flight owner waited instead of returning retry");Require(DetachEditor(editor) && !GetReaderHeld(*data,scope,"roi-display-reader"),"cap worker/geometry lease did not retire after retry");
+    bool detached=true;const auto retirement=TaskInterleaving::ObserveOwnerCall(retire,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"cap in-flight Hide failed");detached=editor.DetachHost();Require(!detached && GetReaderHeld(*data,scope,"roi-display-reader"),"cap in-flight Detach completed or released blocked borrowed inputs");});Require(retirement.returnedWhileHeld && !detached,"cap in-flight owner waited instead of returning retry");const bool finalDetached=DetachEditor(editor);const bool heldBefore=GetReaderHeld(*data,scope,"roi-display-reader");const bool framePending=RenderFrameLifetime::GetHasPending(main->window);
+    // Detach completed the CPU worker and removed overlays. Submitted draws
+    // keep their independent read pin until the actual GL fence is consumed.
+    Require(finalDetached && !editor.GetState().isAttached && !retire->GetIsHeld() && frameProbe.queued,"cap CPU worker/Detach or actual submitted-frame observation did not complete after gate release");
+    if(heldBefore)Require(framePending,"cap reader remained without any submitted frame after CPU Detach");
+    main->window->MakeCurrent();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();
+    Require(!RenderFrameLifetime::GetHasPending(main->window) && completedFrame->load()==1 && frameSucceeded->load()
+        && !GetReaderHeld(*data,scope,"roi-display-reader"),"cap actual GPU frame/worker read lease did not retire after synchronization and Poll");
+    std::cout<<"cap-retire-boundary cpu_detached=1 worker_gate_released=1 reader_before_sync="<<heldBefore<<" frame_pending_before_sync="<<framePending<<" actual_frame_completions="<<completedFrame->load()<<" frame_pending_after_sync=0 reader_after_sync=0\n";
     std::cout<<"projection-public-cap: real worker owner-returned="<<observation.returnedWhileHeld<<" FIFO calls="<<order.size()<<" two current bitmap generations=3 query_delta="<<data->queries.load()-queriesBefore<<" Hide/Detach blocked-reader/retry passed\n";
 }
 
@@ -695,6 +711,55 @@ void TestFormalHideShowWhilePreparing(){
     std::shared_ptr<std::atomic<unsigned>> replacementRead;const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"held formal Hide failed");show.isVisible=true;Require(editor.SendRequest(show).error==RoiError::None,"immediate formal Show failed");replacementRead=data->reads.back();Require(replacementRead!=oldRead && gate->GetIsHeld() && GetReaderHeld(*data,scope,"roi-display-reader"),"fast toggle waited/released held reader or reused cancelled read identity");Require(editor.GetState().displayStatus==RoiDisplayStatus::Updating,"held replacement falsely displayed an old result");});Require(observation.returnedWhileHeld,"formal Hide/Show waited for cancelled preparation");
     PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && editor.GetState().visibleRois.size()==2 && oldRead->load()==1 && replacementRead->load()>0 && otherRead->load()>0,"cancelled preparation was accepted or fast-toggle/other-ROI replacement was lost");
     unsigned installed=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* bitmap=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(auto* stats=bitmap->GetFieldData()->GetArray("RoiSparseProjectionStats"))installed+=stats->GetComponent(0,2)>0;Require(installed==2,"fast toggle failed to install both independently prepared current images");Require(DetachEditor(editor) && !GetReaderHeld(*data,scope,"roi-display-reader"),"fast-toggle worker/cache readers did not retire");std::cout<<"projection-fast-toggle: held old reads="<<oldRead->load()<<" replacement="<<replacementRead->load()<<" other="<<otherRead->load()<<" owner_returned_while_held="<<observation.returnedWhileHeld<<" two current images passed\n";
+}
+
+void TestSimpleSliceSourceIntersection()
+{
+    using Point=RealSliceCoverage::Point;using Line=RealSliceCoverage::Line;
+    for(bool transformed:{false,true}){
+        auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(13,13,13);
+        if(transformed){image->SetOrigin(30,-20,10);image->SetSpacing(.5,1.25,2);double direction[]{0,-1,0,1,0,0,0,0,-1};image->SetDirectionMatrix(direction);}
+        image->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),13*13*13,1);const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,image,scope);
+        vtkNew<vtkMatrix4x4> grid;const auto* spacing=image->GetSpacing();const auto* origin=image->GetOrigin();const auto* direction=image->GetDirectionMatrix();for(int r=0;r<3;++r){for(int a=0;a<3;++a)grid->SetElement(r,a,direction->GetElement(r,a)*spacing[a]);grid->SetElement(r,3,origin[r]);}
+        vtkNew<vtkMatrix4x4> inverse;vtkMatrix4x4::Invert(grid,inverse);vtkNew<vtkMatrix4x4> world;
+        const Point worldScale=transformed?Point{-1.5,.75,2}:Point{1,1,1};for(int r=0;r<3;++r)for(int a=0;a<4;++a)world->SetElement(r,a,worldScale[r]*inverse->GetElement(r,a));
+        const auto map=[&](vtkMatrix4x4* m,Point p){double a[]{p[0],p[1],p[2],1},b[4];m->MultiplyPoint(a,b);return Point{b[0]/b[3],b[1]/b[3],b[2]/b[3]};};
+        auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);std::array<std::shared_ptr<View>,3> slices{std::make_shared<View>("top",HostRenderViewRole::TopDownSlice),std::make_shared<View>("front",HostRenderViewRole::FrontBackSlice),std::make_shared<View>("side",HostRenderViewRole::LeftRightSlice)};
+        views->views={{"main",main},{"top",slices[0]},{"front",slices[1]},{"side",slices[2]}};for(const auto& item:views->views){item.second->source=source;std::copy_n(world->GetData(),16,item.second->matrix.begin());}
+        RoiEditingHostFeature editor({{"main"},{{"main","top","front","side"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"source-intersection attach failed");
+        vtkSmartPointer<vtkPolyData> frozenClosed;vtkMTimeType frozenTime=0;std::vector<Point> frozenPoints;std::vector<vtkIdType> frozenCells;
+        const auto check=[&](Point center,Point half,const char* label,Point planeIndex=Point{NAN,NAN,NAN}){
+            if(!std::isfinite(planeIndex[0]))planeIndex=center;const bool planeOnly=std::string(label)=="plane-only-reuse";
+            const auto cursor=Point{worldScale[0]*planeIndex[0],worldScale[1]*planeIndex[1],worldScale[2]*planeIndex[2]};for(const auto& item:views->views){item.second->cursor=cursor;FeatureOverlayState state;state.cursor=cursor;state.modelToWorld=item.second->matrix;for(const auto& overlay:item.second->overlays)overlay->SetOverlayState(state);item.second->SetRenderNeeded();}
+            RoiPrimitive box;box.shape=RoiShape::Box;for(int r=0;r<3;++r){box.localToSource[r*4+3]=origin[r];for(int a=0;a<3;++a){box.localToSource[r*4+a]=grid->GetElement(r,a)*half[a];box.localToSource[r*4+3]+=grid->GetElement(r,a)*center[a];}}
+            if(planeOnly){}else if(!editor.GetState().hasDraft){RoiRequest draft;draft.metadata.name=label;draft.definition={source,{{RoiNodeKind::Primitive,box}}};Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"source-intersection Begin failed");}
+            else{RoiEditingRequest request;request.action=RoiEditingAction::SetDraft;request.primitive=box;request.selection=RoiSelectionMode::Replace;Require(editor.SendRequest(request).error==RoiError::None,"source-intersection SetDraft failed");}
+            PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(TickEditor(editor),"source-intersection actual frame failed");
+            Point low{},high{};bool empty=false;for(int a=0;a<3;++a){low[a]=std::max(0.,center[a]-half[a]);high[a]=std::min(12.,center[a]+half[a]);empty|=low[a]>high[a];}
+            for(int slot=0;slot<3;++slot){const int axis=2-slot,u=(axis+1)%3,v=(axis+2)%3;std::vector<Line> expected,actual;double tolerance=128*std::numeric_limits<double>::epsilon()*64;
+                if(!empty && planeIndex[axis]>=low[axis] && planeIndex[axis]<=high[axis]){std::array<Point,4> p;for(int i=0;i<4;++i){p[i]=center;p[i][axis]=planeIndex[axis];p[i][u]=(i==1 || i==2)?high[u]:low[u];p[i][v]=i>=2?high[v]:low[v];}for(int i=0;i<4;++i)expected.push_back({p[i],p[(i+1)%4]});}
+                auto* actors=slices[slot]->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetVisibility() && actor->GetMapper())if(auto* poly=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))if(poly->GetNumberOfLines()){
+                    if(slot==0 && std::string(label)=="cross-source-face"){auto* cutter=vtkCutter::SafeDownCast(actor->GetMapper()->GetInputAlgorithm());Require(cutter!=nullptr,"source-intersection mapper lost its cutter");frozenClosed=vtkPolyData::SafeDownCast(cutter->GetInputDataObject(0,0));Require(frozenClosed!=nullptr,"source-intersection closed input absent");frozenTime=frozenClosed->GetMTime();for(vtkIdType i=0;i<frozenClosed->GetNumberOfPoints();++i){Point p;frozenClosed->GetPoint(i,p.data());frozenPoints.push_back(p);}vtkIdType n=0;const vtkIdType* ids=nullptr;frozenClosed->GetPolys()->InitTraversal();while(frozenClosed->GetPolys()->GetNextCell(n,ids)){frozenCells.push_back(n);frozenCells.insert(frozenCells.end(),ids,ids+n);}}
+                    if(slot==0 && planeOnly){auto* cutter=vtkCutter::SafeDownCast(actor->GetMapper()->GetInputAlgorithm());Require(cutter && cutter->GetInputDataObject(0,0)==frozenClosed.GetPointer(),"plane-only update rebuilt its closed source surface");}
+                    // These synthetic views contain only the ROI (no CT axes).
+                    for(int r=0;r<4;++r)for(int a=0;a<4;++a)Require(actor->GetMatrix()->GetElement(r,a)==world->GetElement(r,a),"slice actor applied source/model transform more than once");
+                    double inverseNorm=0,sourceMagnitude=1;for(int r=0;r<3;++r){double row=0;for(int a=0;a<3;++a)row+=std::abs(inverse->GetElement(r,a));inverseNorm=std::max(inverseNorm,row);}
+                    for(vtkIdType i=0;i<poly->GetNumberOfPoints();++i){Point p;poly->GetPoint(i,p.data());double cell=0;for(double value:p){sourceMagnitude=std::max(sourceMagnitude,std::abs(value));const double ulp=poly->GetPoints()->GetDataType()==VTK_FLOAT?double(std::nextafter(float(value),INFINITY)-float(value)):std::nextafter(value,INFINITY)-value;cell+=.5*std::abs(ulp);}tolerance=std::max(tolerance,inverseNorm*(cell+128*std::numeric_limits<double>::epsilon()*sourceMagnitude));}
+                    vtkIdType n=0;const vtkIdType* ids=nullptr;poly->GetLines()->InitTraversal();while(poly->GetLines()->GetNextCell(n,ids))for(vtkIdType i=1;i<n;++i){Point a,b;poly->GetPoint(ids[i-1],a.data());poly->GetPoint(ids[i],b.data());a=map(inverse,a);b=map(inverse,b);if(a!=b)actual.push_back({a,b});}
+                }
+                const bool equal=expected.empty()?actual.empty():RealSliceCoverage::Equivalent(actual,expected,tolerance);if(!equal)std::cerr<<"source-intersection label="<<label<<" transformed="<<transformed<<" axis="<<axis<<" actual="<<actual.size()<<" expected="<<expected.size()<<" tolerance_index="<<tolerance<<"\n";
+                Require(equal,"simple slice differs from complete independent Box/source intersection boundary");
+                if(!expected.empty()){auto missing=expected;missing.pop_back();Require(!RealSliceCoverage::Equivalent(actual,missing,tolerance),"source-intersection reference failed to detect a missing closing boundary");}
+            }
+            const auto sourcePoint=map(grid,center);Require(editor.GetState().preview->GetContains(sourcePoint)==!empty,"source-intersection public Contains disagrees with independent domain reference");
+        };
+        check({11.5,6,6},{2,2,2},"cross-source-face");check({11.5,6,6},{2,2,2},"plane-only-reuse",{11,5.5,6.5});check({6,6,6},{2,2,2},"fully-inside");check({15,6,6},{1,1,1},"fully-outside");check({11.5,6,6},{2,2,2},"empty-to-clipped");
+        RoiPrimitive brush;brush.shape=RoiShape::Brush;brush.radius=.5;brush.path={map(grid,{6,6,6})};RoiEditingRequest complex;complex.action=RoiEditingAction::SetDraft;complex.primitive=brush;complex.selection=RoiSelectionMode::Replace;Require(editor.SendRequest(complex).error==RoiError::None,"simple/complex transition setup failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});check({11.5,6,6},{2,2,2},"complex-to-simple");
+        Require(frozenClosed && frozenClosed->GetMTime()==frozenTime && frozenClosed->GetNumberOfPoints()==vtkIdType(frozenPoints.size()),"cached closed source snapshot changed after plane/primitive replacement");for(vtkIdType i=0;i<frozenClosed->GetNumberOfPoints();++i){Point p;frozenClosed->GetPoint(i,p.data());Require(p==frozenPoints[std::size_t(i)],"old closed source point storage mutated");}std::vector<vtkIdType> afterCells;vtkIdType n=0;const vtkIdType* ids=nullptr;frozenClosed->GetPolys()->InitTraversal();while(frozenClosed->GetPolys()->GetNextCell(n,ids)){afterCells.push_back(n);afterCells.insert(afterCells.end(),ids,ids+n);}Require(afterCells==frozenCells,"old closed source connectivity mutated");
+        std::cout<<"source-slice-case transformed="<<transformed<<" source_origin="<<origin[0]<<","<<origin[1]<<","<<origin[2]<<" spacing="<<spacing[0]<<","<<spacing[1]<<","<<spacing[2]<<" world_scale="<<worldScale[0]<<","<<worldScale[1]<<","<<worldScale[2]<<" closed_input_points="<<frozenPoints.size()<<" frozen_surface_unchanged=1 plane_only_reused=1\n";
+        Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None && DetachEditor(editor),"source-intersection cleanup failed");Require(!GetReaderHeld(*data,scope,"roi-display-reader") && !GetReaderHeld(*data,scope,"roi-draft-reader"),"source-intersection retained reader");
+    }
+    std::cout<<"simple-slice-source-intersection: independent closed Box/source boundaries, inside/outside, affine domain/reflected model, Empty/complex reconnect and reader retirement passed\n";
 }
 
 // Hold a real Contour preparation read while the owner replaces its public draft.
@@ -1270,6 +1335,7 @@ int main(int argc,char** argv)
 #endif
     try {
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
+        if(argc==2&&std::string(argv[1])=="simple-slice-source-intersection"){TestSimpleSliceSourceIntersection();return 0;}
         if(argc==2&&std::string(argv[1])=="contour-draft-replacement"){TestContourDraftReplacement();return 0;}
         if((argc==2 || argc==3)&&std::string(argv[1])=="projection-cap"){TestSparseProjectionCapFrames(argc==3?argv[2]:nullptr);TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-cap-retirement"){TestSparseProjectionCapRetirement();return 0;}
@@ -1290,7 +1356,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="worker-destruction"){TestWorkerDestruction(false);return 0;}
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
-        TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

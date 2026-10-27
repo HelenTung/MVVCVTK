@@ -1,5 +1,6 @@
 #pragma once
 #include "RoiSparseProjectionTests.h"
+#include "../../MVVCVTK/features/Support/include/Render/Support/RenderFrameLifetime.h"
 #include <deque>
 #include <vtkPNGWriter.h>
 #include <filesystem>
@@ -88,7 +89,15 @@ inline void TestSparseProjectionCapRetirement(){
         std::deque<CapWork> jobs;const auto schedule=[&](CapWork work){const auto i=std::find_if(jobs.begin(),jobs.end(),[&](const auto& old){return old.lifetime==work.lifetime;});if(i==jobs.end())jobs.push_back(std::move(work));else *i=std::move(work);};
         Layer left,right,other;for(auto* layer:{&left,&right,&other})layer->SetCapScheduler(schedule);for(auto* layer:{&left,&right}){a->AddViewProp(layer->GetOwnedProp());layer->Bind(a);}b->AddViewProp(other.GetOwnedProp());other.Bind(b);auto shifted=roiIdentityMatrix;shifted[3]=1;
         left.SetInput(geometry,roiIdentityMatrix,{1,0,0},true);right.SetInput(geometry,shifted,{0,1,0},true);other.SetInput(geometry,roiIdentityMatrix,{0,0,1},true);
-        const auto render=[&]{first->Render();second->Render();first->WaitForCompletion();second->WaitForCompletion();Layer::PollFrames();require(vtkOpenGLRenderWindow::SafeDownCast(second)->IsCurrent(),"multi-view cap failed to restore the second actual context");};
+        const auto render=[&]{
+            first->Render();require(vtkOpenGLRenderWindow::SafeDownCast(first)->IsCurrent(),"multi-view cap failed to restore the first actual context on Render return");
+            second->Render();require(vtkOpenGLRenderWindow::SafeDownCast(second)->IsCurrent(),"multi-view cap failed to restore the second actual context on Render return");
+            // Global frame collection may activate another owned context.
+            // Test private mask-render restoration at its own return boundary;
+            // synchronize each window separately before testing retirement.
+            first->MakeCurrent();first->WaitForCompletion();second->MakeCurrent();second->WaitForCompletion();Layer::PollFrames();
+            require(!RenderFrameLifetime::GetHasPending(first) && !RenderFrameLifetime::GetHasPending(second),"multi-view submitted frames remained pending after actual GPU completion/Poll");
+        };
         const auto prepare=[&]{while(!jobs.empty()){auto work=std::move(jobs.front());jobs.pop_front();if(work.lifetime->load())continue;try{auto result=work.prepare([&]{if(work.lifetime->load())throw RoiError::Cancelled;});work.publish(std::move(result),RoiError::None);}catch(RoiError e){work.publish({},e);}}};
         const auto finish=[&]{require(!left.GetPending() && !right.GetPending() && !other.GetPending() && left.GetError()==RoiError::None && right.GetError()==RoiError::None && other.GetError()==RoiError::None,"multi-ROI/multi-camera cap image did not complete");};
         render();require(jobs.size()==3,"multi-ROI/view cap requests were lost or merged across bindings");prepare();render();finish();

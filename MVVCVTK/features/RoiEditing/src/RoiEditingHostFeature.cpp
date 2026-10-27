@@ -242,6 +242,11 @@ public:
     void SetSource(const DataSnapshot& source){
         m_domain=GetSparseDomain(source);const auto* image=source?dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()):nullptr;
         m_hasValidity=image && bool(image->GetValidityMask());m_sparseDirty=true;
+        // Source identity/affine domain changes invalidate the immutable slice
+        // surface, even when the primitive itself has not changed.
+        m_sliceClipPrimitive.reset();m_sliceClipSurface=nullptr;
+        m_clipSimpleSlice=image && !m_hasValidity;
+        for(int axis=0;axis<3;++axis)m_clipSimpleSlice=m_clipSimpleSlice && m_domain.extent[axis*2]<m_domain.extent[axis*2+1];
     }
     void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);m_projection.SetNotifier([this]{
         // Published true edge geometry is weak Updating feedback while the
@@ -294,7 +299,26 @@ public:
             m_cylinder->SetResolution(64);m_cylinder->CappingOn();
             m_transformFilter->SetInputConnection(m_cylinder->GetOutputPort());
         }
-        m_transform->SetMatrix(matrix); m_actor->SetVisibility(isVisible);
+        m_transform->SetMatrix(matrix);
+        if(GetIsSlice()){
+            // SetRegion/Empty may have disconnected this mapper from its
+            // cutter. Restore the pipeline before returning to a simple ROI.
+            m_mapper->SetInputConnection(m_cutter->GetOutputPort());
+            if(m_clipSimpleSlice){
+                if(!m_sliceClipPrimitive || !SameDefinition(RoiDefinition{{},{{RoiNodeKind::Primitive,*m_sliceClipPrimitive}}},RoiDefinition{{},{{RoiNodeKind::Primitive,primitive}}})){
+                    bool clipped=false;vtkSmartPointer<vtkPolyData> surface;
+                    // Reuse the same six affine source planes and closed cap
+                    // construction as 3D. A cutter of this closed intersection
+                    // retains the new domain edge as well as the original rim.
+                    // Match the existing simple cylinder's 64-face resolution.
+                    (void)RoiSparse::ClipEdges(primitive,m_domain,&clipped,{}, {},false,&surface,64);
+                    m_sliceClipSurface=clipped?surface:nullptr;m_sliceClipPrimitive=primitive;
+                }
+                if(m_sliceClipSurface)m_cutter->SetInputData(m_sliceClipSurface);
+                else m_cutter->SetInputConnection(m_transformFilter->GetOutputPort());
+            }else m_cutter->SetInputConnection(m_transformFilter->GetOutputPort());
+        }
+        m_actor->SetVisibility(isVisible);
         m_actor->GetProperty()->SetColor(isDraft ? 1.0 : 0.1, isDraft ? 0.7 : 0.95, isDraft ? 0.15 : 1.0);
     }
     void SetHandles(const RoiPrimitive& primitive,bool visible,std::size_t active=SIZE_MAX){const auto controls=GetControlPoints(primitive);vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> cells;vtkNew<vtkUnsignedCharArray> colours;colours->SetNumberOfComponents(3);
@@ -473,6 +497,9 @@ private:
     vtkSmartPointer<vtkPlane> m_plane=vtkSmartPointer<vtkPlane>::New();
     std::array<double,3> m_normal{0,0,1};
     vtkSmartPointer<vtkCutter> m_cutter=vtkSmartPointer<vtkCutter>::New();
+    bool m_clipSimpleSlice=false;
+    std::optional<RoiPrimitive> m_sliceClipPrimitive;
+    vtkSmartPointer<vtkPolyData> m_sliceClipSurface;
     vtkSmartPointer<vtkPolyDataMapper> m_mapper=vtkSmartPointer<vtkPolyDataMapper>::New();
     vtkSmartPointer<vtkActor> m_actor=vtkSmartPointer<vtkActor>::New();
 };
