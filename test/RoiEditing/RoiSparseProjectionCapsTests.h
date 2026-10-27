@@ -4,10 +4,24 @@
 #include <vtkPNGWriter.h>
 #include <filesystem>
 #include <cstdlib>
+#pragma push_macro("small")
+#pragma push_macro("near")
+#pragma push_macro("far")
+#include <Windows.h>
+#include <Psapi.h>
+#pragma pop_macro("far")
+#pragma pop_macro("near")
+#pragma pop_macro("small")
 
 inline void TestSparseProjectionCapFrames(const char* captureDirectory=nullptr){
     using namespace RoiSparseProjection;
     const auto require=[](bool value,const char* message){if(!value)throw std::runtime_error(message);};
+    const auto zero=GetCapProjectionLayout(0),one=GetCapProjectionLayout(1);
+    require(zero.offsets==1 && zero.bytes==sizeof(vtkIdType) && one.points==16 && one.connections==48 && one.offsets==17 && one.bytes==16*3*sizeof(double)+65*sizeof(vtkIdType),"projected cap admission omitted its AllocateEstimate offset sentinel");
+    for(auto count:{SIZE_MAX,std::size_t(VTK_ID_MAX)/48+1}){bool rejected=false;try{(void)GetCapProjectionLayout(count);}catch(RoiError e){rejected=e==RoiError::TooLarge;}require(rejected,"projected cap formula accepted size/vtkIdType overflow");}
+    {auto& totals=DisplayBuffers();std::size_t originalCpu=0,originalTexture=0;{const std::lock_guard<std::mutex> lock(totals.mutex);originalCpu=totals.cpu;originalTexture=totals.textures;}
+        {const auto large=GetCapProjectionLayout((3ull*1024*1024*1024)/(one.bytes-zero.bytes)+1);BufferReservation accounted;accounted.Resize(large.bytes,0);require(accounted.GetCpu()==large.bytes,"projected cap accounting kept a former hard byte threshold");}
+        {const std::lock_guard<std::mutex> guard(totals.mutex);require(totals.cpu==originalCpu && totals.textures==originalTexture,"projected cap accounting did not retire");}}
     const auto build=[](bool hole){
         GeometryBuilder builder({},{},{},{});GridGeometry3D grid;grid.extent={-3,3,-3,3,-3,3};grid.dimensions={7,7,7};grid.spacing={1,1,1};builder.BeginVoxelSolid(grid,grid.extent);
         const auto selected=[&](int x,int y,int z){return z==0 && x>=-1 && x<=1 && y>=-1 && y<=1 && (!hole || x || y);};
@@ -59,4 +73,37 @@ inline void TestSparseProjectionCapFrames(const char* captureDirectory=nullptr){
     GeometryBuilder emptyBuilder({},{},{},{});auto empty=emptyBuilder.Finish(true);layer.SetInput(empty,roiIdentityMatrix,{1,.7,.15},true);render();require(!layer.GetPending() && layer.GetError()==RoiError::None && image()->GetFieldData()->GetArray("RoiSparseCapStats")->GetComponent(0,6)==2,"entity Empty was confused with OutOfView or unresolved sampling");
     require(ring->surface->GetMTime()==oldTime,"cap camera work mutated published source faces");layer.SetInput({},roiIdentityMatrix,{1,1,1},false);renderer->RemoveViewProp(layer.GetOwnedProp());layer.Unbind();window->Finalize();Layer::PollFrames();
     std::cout<<"projection-cap-frames: actual annular near cap exact RGBA, static reuse, stale camera/coalesced successor, inside near/far/full viewport without false border and OutOfView passed\n";
+}
+
+inline void TestSparseProjectionCapRetirement(){
+    using namespace RoiSparseProjection;const auto require=[](bool value,const char* message){if(!value)throw std::runtime_error(message);};
+    const auto totals=[](){auto& t=DisplayBuffers();const std::lock_guard<std::mutex> lock(t.mutex);return std::array<std::size_t,2>{t.cpu,t.textures};};const auto initial=totals();
+    std::vector<std::array<std::size_t,2>> memory;
+    for(int cycle=0;cycle<20;++cycle){
+      {
+        GeometryBuilder builder({},{},{},{});GridGeometry3D grid;grid.extent={-2,2,-2,2,-2,2};grid.dimensions={5,5,5};grid.spacing={1,1,1};builder.BeginVoxelSolid(grid,grid.extent);builder.AddSelectedVoxel({0,0,0});
+        for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side){std::array<RoiSparse::Point,4> q{};for(int i=0;i<4;++i){q[i][axis]=side?.5:-.5;q[i][(axis+1)%3]=(i==1 || i==2)?.5:-.5;q[i][(axis+2)%3]=i>=2?.5:-.5;}if(!side)std::swap(q[1],q[3]);builder.AddQuad(q);}auto geometry=builder.Finish(false);std::weak_ptr<const Geometry> weak=geometry;
+        vtkNew<vtkRenderer> a,b;vtkNew<vtkRenderWindow> first,second;for(auto* window:{first.GetPointer(),second.GetPointer()}){window->SetOffScreenRendering(1);window->SetShowWindow(false);window->SetMultiSamples(0);window->SetSize(64,64);}first->AddRenderer(a);second->AddRenderer(b);
+        for(auto* renderer:{a.GetPointer(),b.GetPointer()}){auto* c=renderer->GetActiveCamera();c->SetPosition(0,0,3);c->SetFocalPoint(0,0,0);c->SetViewUp(0,1,0);c->SetParallelProjection(true);c->SetParallelScale(2);c->SetClippingRange(3,10);}b->GetActiveCamera()->SetPosition(3,0,0);
+        std::deque<CapWork> jobs;const auto schedule=[&](CapWork work){const auto i=std::find_if(jobs.begin(),jobs.end(),[&](const auto& old){return old.lifetime==work.lifetime;});if(i==jobs.end())jobs.push_back(std::move(work));else *i=std::move(work);};
+        Layer left,right,other;for(auto* layer:{&left,&right,&other})layer->SetCapScheduler(schedule);for(auto* layer:{&left,&right}){a->AddViewProp(layer->GetOwnedProp());layer->Bind(a);}b->AddViewProp(other.GetOwnedProp());other.Bind(b);auto shifted=roiIdentityMatrix;shifted[3]=1;
+        left.SetInput(geometry,roiIdentityMatrix,{1,0,0},true);right.SetInput(geometry,shifted,{0,1,0},true);other.SetInput(geometry,roiIdentityMatrix,{0,0,1},true);
+        const auto render=[&]{first->Render();second->Render();first->WaitForCompletion();second->WaitForCompletion();Layer::PollFrames();require(vtkOpenGLRenderWindow::SafeDownCast(second)->IsCurrent(),"multi-view cap failed to restore the second actual context");};
+        const auto prepare=[&]{while(!jobs.empty()){auto work=std::move(jobs.front());jobs.pop_front();if(work.lifetime->load())continue;try{auto result=work.prepare([&]{if(work.lifetime->load())throw RoiError::Cancelled;});work.publish(std::move(result),RoiError::None);}catch(RoiError e){work.publish({},e);}}};
+        const auto finish=[&]{require(!left.GetPending() && !right.GetPending() && !other.GetPending() && left.GetError()==RoiError::None && right.GetError()==RoiError::None && other.GetError()==RoiError::None,"multi-ROI/multi-camera cap image did not complete");};
+        render();require(jobs.size()==3,"multi-ROI/view cap requests were lost or merged across bindings");prepare();render();finish();
+        const auto image=[](Layer& layer){auto* actor=vtkTexturedActor2D::SafeDownCast(layer.GetOwnedProp());return vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));};
+        vtkSmartPointer<vtkImageData> oldLeft=image(left),oldRight=image(right),oldOther=image(other);const auto leftTime=oldLeft->GetMTime(),rightTime=oldRight->GetMTime(),otherTime=oldOther->GetMTime();
+        require(oldLeft!=oldRight && oldLeft!=oldOther && std::memcmp(oldLeft->GetScalarPointer(),oldRight->GetScalarPointer(),64*64*4)!=0 && std::memcmp(oldLeft->GetScalarPointer(),oldOther->GetScalarPointer(),64*64*4)!=0,"shared cap target aliased different ROI/view results");
+        first->SetSize(80,48);render();require(jobs.size()==2,"one viewport resize invalidated the wrong number of independent cap results");prepare();render();finish();require(image(other)==oldOther && oldOther->GetMTime()==otherTime && oldLeft->GetMTime()==leftTime && oldRight->GetMTime()==rightTime,"cap resize mutated an old image or the other view result");
+        a->RemoveViewProp(right.GetOwnedProp());right.Unbind();b->AddViewProp(right.GetOwnedProp());right.Bind(b);right.SetInput(geometry,roiIdentityMatrix,{0,1,0},true);render();prepare();render();finish();require(image(right)!=oldRight && oldRight->GetMTime()==rightTime,"cap renderer/context replacement reused or mutated a retired result");
+        // A queued request owns no source/read cache after all bindings leave.
+        b->GetActiveCamera()->SetClippingRange(2.9,10);render();require(!jobs.empty(),"queued retirement witness absent");
+        for(auto* layer:{&left,&right,&other}){a->RemoveViewProp(layer->GetOwnedProp());b->RemoveViewProp(layer->GetOwnedProp());layer->SetInput({},roiIdentityMatrix,{1,1,1},false);layer->Unbind();}geometry.reset();first->Finalize();second->Finalize();Layer::PollFrames();require(weak.expired(),"unstarted cancelled cap queue retained hidden source geometry");jobs.clear();
+      }
+      Layer::PollFrames();require(totals()==initial,"known cap working/texture reservations failed to retire between cycles");PROCESS_MEMORY_COUNTERS_EX counters{};counters.cb=sizeof(counters);if(K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),sizeof(counters)))memory.push_back({counters.WorkingSetSize,counters.PrivateUsage});
+    }
+    require(memory.size()==20,"twenty cap cycles did not all record process memory");
+    for(std::size_t i=0;i<memory.size();++i)std::cout<<"cap-retire-memory cycle="<<i<<" working_set="<<memory[i][0]<<" private_bytes="<<memory[i][1]<<"\n";
+    std::cout<<"projection-cap-retirement: 20 multi-ROI/two-camera cap/resize/context-rebind/queued-cancel cycles; old snapshots unchanged, tracked arrays/textures returned to starting totals (not complete device memory release)\n";
 }

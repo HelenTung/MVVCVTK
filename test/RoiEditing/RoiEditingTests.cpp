@@ -658,6 +658,29 @@ void TestPublicProjectionCapWorker(){
     std::cout<<"projection-public-cap: real worker owner-returned="<<observation.returnedWhileHeld<<" FIFO calls="<<order.size()<<" two current bitmap generations=3 query_delta="<<data->queries.load()-queriesBefore<<" Hide/Detach blocked-reader/retry passed\n";
 }
 
+void TestCapFeedbackFrameRetirement(){
+    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> input;input->SetDimensions(5,5,5);input->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(input->GetScalarPointer()),125,1);const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,input,scope);
+    RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{2,2,2},1}});RoiRequest request;request.metadata.name="cap-feedback-frame";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"feedback frame fixture failed");
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;auto* camera=main->renderer->GetActiveCamera();camera->SetPosition(2,2,8);camera->SetFocalPoint(2,2,2);camera->SetViewUp(0,1,0);camera->SetParallelProjection(true);camera->SetParallelScale(2);camera->SetClippingRange(.1,100);views->views={{"main",main}};
+    auto controller=std::make_shared<Controller>();RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;context.host=controller;Require(editor.AttachHost(context),"feedback frame attach failed");RoiEditingRequest visibility;visibility.action=RoiEditingAction::ShowRoi;visibility.roi=saved.roi->revision;Require(editor.SendRequest(visibility).error==RoiError::None,"feedback fixture Show failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"feedback initial image missing");
+    auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);controller->workGate=gate;
+    camera->SetClippingRange(5.75,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && gate->WaitEntered(),"completed cap did not reach bounded worker completion-notify gate");
+    vtkActor* feedback=nullptr;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(prop->IsA("RoiFeedbackActor")){Require(!feedback,"multiple feedback actors in single-ROI fixture");feedback=vtkActor::SafeDownCast(prop);}Require(feedback!=nullptr,"actual feedback backend actor absent");
+    const auto pixels=[&]{return std::unique_ptr<unsigned char[]>(main->window->GetRGBACharPixelData(0,0,127,127,0));};main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto on=pixels();Require(bool(on),"feedback RGBA readback failed");
+    vtkNew<vtkCallbackCommand> disable;disable->SetClientData(feedback);disable->SetCallback([](vtkObject*,unsigned long,void* value,void*)noexcept{static_cast<vtkActor*>(value)->SetVisibility(false);});const auto disableTag=main->renderer->AddObserver(vtkCommand::StartEvent,disable,-.2f);main->window->Render();main->renderer->RemoveObserver(disableTag);main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto off=pixels();feedback->SetVisibility(true);Require(bool(off),"feedback off-control readback failed");unsigned changed=0,unsupported=0;
+    // Independent parallel projection of the actual unit cell [1.5,2.5]^3:
+    // viewport128, scale2, focus(2,2) gives its four edges at x/y48 and80.
+    for(int y=0;y<128;++y)for(int x=0;x<128;++x){const auto k=(y*128+x)*4;bool different=false;for(int c=0;c<3;++c)different=different || on[k+c]!=off[k+c];if(different){++changed;const double px=x+.5,py=y+.5;const bool supported=(std::min(std::abs(px-48),std::abs(px-80))<=3 && py>=45 && py<=83)||(std::min(std::abs(py-48),std::abs(py-80))<=3 && px>=45 && px<=83);unsupported+=!supported;}}
+    Require(changed>=80 && !unsupported,"feedback backend did not draw the true cell boundary at the independent projected position");
+    // Cap prepare returned and its local geometry pin has gone. Do not tick
+    // the owner to consume/publish the result: a normal render still draws the
+    // Updating feedback, whose own frame must now retain the read lease.
+    struct Hide{RoiEditingHostFeature* editor;RoiEditingRequest* request;TestDataPort* data;DataEntityId scope;bool called=false,hidden=false,held=false;} hide{&editor,&visibility,data.get(),scope};visibility.isVisible=false;
+    vtkNew<vtkCallbackCommand> callback;callback->SetClientData(&hide);callback->SetCallback([](vtkObject*,unsigned long,void* value,void*)noexcept{auto& h=*static_cast<Hide*>(value);try{h.hidden=h.editor->SendRequest(*h.request).error==RoiError::None;h.held=GetReaderHeld(*h.data,h.scope,"roi-display-reader");h.called=true;}catch(...){}});const auto tag=main->window->AddObserver(vtkCommand::EndEvent,callback,1);main->window->Render();main->window->RemoveObserver(tag);
+    Require(hide.called && hide.hidden && hide.held && gate->GetIsHeld(),"actual Updating feedback draw lost reader before its frame completed");main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();Require(!GetReaderHeld(*data,scope,"roi-display-reader") && gate->GetIsHeld(),"feedback read was retained by hidden cache/finished CPU work instead of retiring with the actual frame");gate->Release();Require(DetachEditor(editor),"feedback completion retry did not detach");
+    std::cout<<"projection-feedback-frame: CPU completed/notify held; actual opaque feedback EndEvent Hide reader=1; GPU completion reader=0 before worker notify release; supported_pixels="<<changed<<" passed\n";
+}
+
 void TestFormalHideShowWhilePreparing(){
     class Port final:public TestDataPort {
     public:
@@ -1193,7 +1216,8 @@ int main(int argc,char** argv)
 #endif
     try {
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
-        if((argc==2 || argc==3)&&std::string(argv[1])=="projection-cap"){TestSparseProjectionCapFrames(argc==3?argv[2]:nullptr);TestPublicProjectionCapWorker();return 0;}
+        if((argc==2 || argc==3)&&std::string(argv[1])=="projection-cap"){TestSparseProjectionCapFrames(argc==3?argv[2]:nullptr);TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();return 0;}
+        if(argc==2&&std::string(argv[1])=="projection-cap-retirement"){TestSparseProjectionCapRetirement();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render"){TestProjectionFrameResources();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-views"){TestSparseProjectionViews();return 0;}
         if(argc==2&&std::string(argv[1])=="selected-layer"){TestSelectedSurfaceLayerSections();return 0;}
@@ -1211,7 +1235,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="worker-destruction"){TestWorkerDestruction(false);return 0;}
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
-        TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

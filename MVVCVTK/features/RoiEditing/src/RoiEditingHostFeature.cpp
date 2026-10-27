@@ -156,6 +156,23 @@ public:
     }
 };
 vtkStandardNewMacro(RoiSectionActor);
+// Updating feedback is a normal opaque wire actor, not a selected annotation.
+// Its actual draw needs the same explicit reader/array pin as a 2D bitmap;
+// the cap worker may have finished before Hide occurs in this frame's EndEvent.
+class RoiFeedbackActor final:public vtkOpenGLActor {
+public:
+    static RoiFeedbackActor* New();vtkTypeMacro(RoiFeedbackActor,vtkOpenGLActor);
+    std::weak_ptr<const void> snapshot;
+    std::function<bool(std::shared_ptr<const void>)> pin;
+    int RenderOpaqueGeometry(vtkViewport* viewport)override{
+        try{const auto current=snapshot.lock();if(!current || !pin)return 0;
+            struct Use{std::shared_ptr<const void> snapshot;vtkSmartPointer<vtkActor> actor;vtkSmartPointer<vtkMapper> mapper;};
+            if(!pin(std::make_shared<Use>(Use{current,this,this->GetMapper()})))return 0;
+            return this->Superclass::RenderOpaqueGeometry(viewport);
+        }catch(...){try{if(pin)(void)pin({});}catch(...){}return 0;}
+    }
+};
+vtkStandardNewMacro(RoiFeedbackActor);
 struct CapMailbox final {
     std::deque<RoiSparseProjection::CapWork> pending;
     std::weak_ptr<FeatureHostControl> host;
@@ -191,7 +208,7 @@ public:
         m_regionMapper->SetInputDataObject(m_regionData);m_regionMapper->ScalarVisibilityOff();m_regionActor->SetMapper(m_regionMapper);
         m_regionActor->PickableOff();m_regionActor->SetVisibility(false);m_regionActor->GetProperty()->SetRepresentationToWireframe();
         m_regionActor->GetProperty()->SetLighting(false);m_regionActor->GetProperty()->SetLineWidth(2);
-        if(axis<0)AttachProp(m_regionActor);
+        if(axis<0){m_regionActor->pin=m_projection.GetAuxiliaryFramePin();AttachProp(m_regionActor);}
         m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetColor(1,.9,.3);m_handleActor->GetProperty()->SetPointSize(7);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();AttachProp(m_handleActor);
         if(axis<0){
             AttachProp(m_projection.GetOwnedProp());
@@ -304,7 +321,7 @@ public:
             // Final immutable face cache replaces the local-normal rendering;
             // retain the existing published edge blocks as business/test cache.
             if(m_regionBlocks!=blocks){m_regionData->Initialize();if(blocks)for(std::size_t i=0;i<blocks->size();++i){if(i>=std::numeric_limits<unsigned>::max())throw RoiError::TooLarge;m_regionData->SetBlock(unsigned(i),(*blocks)[i]);}}
-            m_regionBlocks=blocks;m_blockCount=blocks?blocks->size():0;m_regions=regions;m_sparsePrimitive.reset();m_sparseVisible=isVisible;m_regionActor->SetVisibility(false);
+            m_regionBlocks=blocks;m_blockCount=blocks?blocks->size():0;m_regions=regions;m_regionActor->snapshot=regions;m_sparsePrimitive.reset();m_sparseVisible=isVisible;m_regionActor->SetVisibility(false);
             SetColour(m_colour.value_or(std::array<double,3>{isDraft?1.:.1,isDraft?.7:.95,isDraft?.15:1.}));UpdateSparse();return;
         }
         m_projection.SetInput({},m_modelToWorld,m_colour.value_or(std::array<double,3>{1,.7,.15}),false);
@@ -442,7 +459,7 @@ private:
     std::size_t m_blockCount=0;
     vtkSmartPointer<vtkMultiBlockDataSet> m_regionData=vtkSmartPointer<vtkMultiBlockDataSet>::New();
     vtkSmartPointer<vtkCompositePolyDataMapper> m_regionMapper=vtkSmartPointer<vtkCompositePolyDataMapper>::New();
-    vtkSmartPointer<vtkActor> m_regionActor=vtkSmartPointer<vtkActor>::New();
+    vtkSmartPointer<RoiFeedbackActor> m_regionActor=vtkSmartPointer<RoiFeedbackActor>::New();
     RoiReadSnapshot m_regionRead;RoiPlane m_slicePlane;bool m_sliceDirty=false;
     std::shared_ptr<RoiPlane> m_currentSlicePlane=std::make_shared<RoiPlane>();
     vtkSmartPointer<vtkPolyData> m_handles=vtkSmartPointer<vtkPolyData>::New();

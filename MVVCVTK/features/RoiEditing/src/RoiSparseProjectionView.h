@@ -27,6 +27,10 @@ struct CapWork final {
 // when a request is made; an empty observer adds no worker callback or state.
 // No installed header, Feature/public API or production scheduler dependency.
 void SetCapPreparationObserverForTesting(std::function<void(std::uint64_t,std::uint64_t)>);
+struct CapProjectionLayout final {std::size_t points=0,cells=0,connections=0,offsets=0,bytes=0;};
+// Actual AllocateEstimate array upper bounds, including its one offset
+// sentinel even for zero cells. Calculation performs no native allocation.
+CapProjectionLayout GetCapProjectionLayout(std::size_t inputTriangles);
 // One layer per ROI/view; the rendering target is shared by all layers bound to
 // the same renderer on its owner thread. No public SDK or Host extension.
 class Layer final {

@@ -146,10 +146,9 @@ CapPixels ProjectCaps(const PreparedCaps& caps,const RoiSparse::Matrix& matrix,i
     CapPixels result;result.buffers=std::make_shared<BufferReservation>();
     // Five homogeneous clipping planes add at most five vertices per source
     // triangle. Sixteen is a checked conservative storage bound, not growth.
-    result.bytes=Product(triangles,16*(sizeof(double)*3+sizeof(vtkIdType)*4));result.buffers->Resize(result.bytes,0);
-    if(Product(triangles,16)>std::size_t(VTK_ID_MAX))throw RoiError::TooLarge;
-    vtkNew<vtkPoints> points;points->SetDataTypeToDouble();points->Allocate(vtkIdType(Product(triangles,16)));
-    vtkNew<vtkCellArray> cells;cells->AllocateEstimate(vtkIdType(Product(triangles,16)),3);
+    const auto layout=GetCapProjectionLayout(triangles);result.bytes=layout.bytes;result.buffers->Resize(result.bytes,0);
+    vtkNew<vtkPoints> points;points->SetDataTypeToDouble();points->Allocate(vtkIdType(layout.points));
+    vtkNew<vtkCellArray> cells;cells->AllocateEstimate(vtkIdType(layout.cells),3);
     using H=std::array<double,4>;
     for(int depth=0;depth<2;++depth)if(const auto& cap=caps.planes[depth]){
         auto* mesh=cap->triangles.GetPointer();vtkIdType n=0;const vtkIdType* ids=nullptr;vtkSmartPointer<vtkCellArrayIterator> iterator;iterator.TakeReference(mesh->GetPolys()->NewIterator());
@@ -242,9 +241,8 @@ public:
     }
     void EnsureTarget(int width,int height){
         const auto count=Product(Sum(Product(std::size_t(width),2),8),Sum(Product(std::size_t(height),2),8));
-        // Includes readback, binary/sample images and current final RGBA. Exact
-        // requested buffers, not a heuristic quota on loaded source data.
-        if(Product(count,10)>1024ull*1024*1024)throw RoiError::TooLarge;
+        // Estimate known overlapping arrays without imposing a byte quota.
+        (void)Product(count,10);
         // Two single-sample RGBA/depth framebuffers, plus equal resize staging
         // allowance. Driver-owned overhead is not claimed as measured VRAM.
         // Resize keeps both old and requested capacities admitted until Render.
@@ -333,6 +331,11 @@ std::shared_ptr<ViewResource> Acquire(vtkRenderer* renderer){
     auto next=std::make_shared<ViewResource>(renderer);weak=next;return next;
 }
 } // namespace
+CapProjectionLayout GetCapProjectionLayout(std::size_t triangles){
+    CapProjectionLayout result;result.points=result.cells=Product(triangles,16);result.connections=Product(result.cells,3);result.offsets=Sum(result.cells,1);
+    for(auto count:{result.points,result.cells,result.connections,result.offsets})if(count>std::size_t(VTK_ID_MAX))throw RoiError::TooLarge;
+    result.bytes=Sum(Product(result.points,3*sizeof(double)),Product(Sum(result.connections,result.offsets),sizeof(vtkIdType)));return result;
+}
 void SetCapPreparationObserverForTesting(std::function<void(std::uint64_t,std::uint64_t)> observer){capPreparationObserver=std::move(observer);}
 class Layer::Impl final {public:std::shared_ptr<State> state=std::make_shared<State>();};
 Layer::Layer():m_impl(std::make_shared<Impl>()){

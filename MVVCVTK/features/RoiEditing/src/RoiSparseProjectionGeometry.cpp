@@ -433,7 +433,7 @@ TriangulatedSurface TriangulateStoredSurface(vtkPolyData* input,const std::funct
     const auto inputBytes=Product(std::size_t(input->GetActualMemorySize()),1024);
     // Numeric polygon triangulation arrays (up to n-2 triangles), existing
     // input and output coexist. Threefold array growth plus face ID/point work
-    // is admitted before constructing/updating the filter. Native VTK object,
+    // is accounted before constructing/updating the filter. Native VTK object,
     // allocator and undocumented scratch allocations are outside this ledger.
     const auto faceWork=Product(maximumFace,Sum(6*sizeof(vtkIdType),3*sizeof(double)));
     const auto requested=Sum(retainedInputBytes,Sum(inputBytes,Sum(Product(outputBytes,3),Sum(faceWork,4096))));
@@ -442,7 +442,10 @@ TriangulatedSurface TriangulateStoredSurface(vtkPolyData* input,const std::funct
     // This keeps copied tuple storage from escaping the numeric array bound.
     vtkNew<vtkPolyData> geometry;geometry->SetPoints(input->GetPoints());geometry->SetPolys(input->GetPolys());vtkNew<vtkTriangleFilter> filter;filter->SetInputData(geometry);filter->PassVertsOff();filter->PassLinesOff();if(stats)stats->started=true;RoiSparse::UpdateGeometry(filter,checkpoint);
     result.surface=vtkSmartPointer<vtkPolyData>::New();result.surface->ShallowCopy(filter->GetOutput());
-    if(std::size_t(result.surface->GetNumberOfPolys())>triangles || Product(std::size_t(result.surface->GetActualMemorySize()),1024)>requested)throw RoiError::Unavailable;
+    if(std::size_t(result.surface->GetNumberOfPolys())>triangles)throw RoiError::Unavailable;
+    // Native storage can exceed an estimate; account the observed known data
+    // instead of refusing a valid result because it crossed a memory budget.
+    result.buffers->Resize(std::max(requested,Sum(retainedInputBytes,Sum(inputBytes,Product(std::size_t(result.surface->GetActualMemorySize()),1024)))),0);
     check();return result;
 }
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive& primitive,const RoiSparse::Domain& domain,const RoiReadSnapshot& read,const DataSnapshot& source,std::shared_ptr<const void> readers,const std::function<void()>& checkpoint,const RoiSparse::ContourBoundary* prepared){

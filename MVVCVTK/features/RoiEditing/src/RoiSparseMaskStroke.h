@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <atomic>
 #include <vector>
 
 namespace RoiSparseProjection {
@@ -14,24 +15,32 @@ inline std::size_t Product(std::size_t a,std::size_t b){if(b && a>SIZE_MAX/b)thr
 inline std::size_t Sum(std::size_t a,std::size_t b){if(a>SIZE_MAX-b)throw RoiError::TooLarge;return a+b;}
 struct BufferTotals final {
     std::mutex mutex;std::size_t cpu=0,textures=0,cpuPeak=0,texturePeak=0;
+    std::atomic<bool> isConsistent{true};
 };
 inline BufferTotals& DisplayBuffers(){static BufferTotals totals;return totals;}
-// Explicit task working-buffer limits, shared across all ROI/view owners and
-// worker candidates. These count requested display arrays/texture storage, not
-// source volumes, driver overhead or available device memory. They never gate
-// Data publication. A rejected display remains independently saveable.
+inline std::array<std::size_t,2> GetBufferTotalsAfterResize(std::size_t cpu,std::size_t textures,
+    std::size_t ownedCpu,std::size_t ownedTextures,std::size_t nextCpu,std::size_t nextTextures){
+    if(cpu<ownedCpu || textures<ownedTextures)throw RoiError::Unavailable;
+    return {Sum(cpu-ownedCpu,nextCpu),Sum(textures-ownedTextures,nextTextures)};
+}
+// Shared accounting only. No byte/ROI/pixel quota gates display or Data.
+// Estimates describe overlapping known arrays; they are not physical capacity.
 class BufferReservation final {
 public:
-    static constexpr std::size_t cpuLimit=2ull*1024*1024*1024;
-    static constexpr std::size_t textureLimit=1024ull*1024*1024;
     BufferReservation()=default;
     BufferReservation(const BufferReservation&)=delete;
     BufferReservation& operator=(const BufferReservation&)=delete;
-    ~BufferReservation(){Resize(0,0);}
+    ~BufferReservation()noexcept{
+        auto& total=DisplayBuffers();try{const std::lock_guard<std::mutex> guard(total.mutex);
+            if(total.cpu<m_cpu || total.textures<m_textures){total.isConsistent=false;return;}
+            total.cpu-=m_cpu;total.textures-=m_textures;
+        }catch(...){total.isConsistent=false;}
+    }
     void Resize(std::size_t cpu,std::size_t textures){
         auto& total=DisplayBuffers();const std::lock_guard<std::mutex> guard(total.mutex);
-        if(cpu>cpuLimit || textures>textureLimit || total.cpu-m_cpu>cpuLimit-cpu || total.textures-m_textures>textureLimit-textures)throw RoiError::TooLarge;
-        total.cpu=total.cpu-m_cpu+cpu;total.textures=total.textures-m_textures+textures;m_cpu=cpu;m_textures=textures;
+        if(!total.isConsistent || total.cpu<m_cpu || total.textures<m_textures){total.isConsistent=false;throw RoiError::Unavailable;}
+        const auto next=GetBufferTotalsAfterResize(total.cpu,total.textures,m_cpu,m_textures,cpu,textures);
+        total.cpu=next[0];total.textures=next[1];m_cpu=cpu;m_textures=textures;
         total.cpuPeak=std::max(total.cpuPeak,total.cpu);total.texturePeak=std::max(total.texturePeak,total.textures);
     }
     std::size_t GetCpu()const noexcept{return m_cpu;}
@@ -56,8 +65,8 @@ inline Stroke MakeStroke(const Mask& mask,const std::array<double,3>& colour,
     if(!std::all_of(colour.begin(),colour.end(),[](double value){return std::isfinite(value);}) || mask.width<=0 || mask.height<=0 || mask.width%2 || mask.height%2
         || mask.values.size()!=Product(mask.width,mask.height))throw RoiError::InvalidGeometry;
     const auto pixels=mask.values.size(),finalPixels=pixels/4;
-    // Verified, explicit display working-buffer limit, not a source-data quota.
-    if(Sum(pixels,Product(finalPixels,4))>1024ull*1024*1024)throw RoiError::TooLarge;
+    // Check representability, with no artificial allocation-size ceiling.
+    (void)Sum(pixels,Product(finalPixels,4));
     std::size_t work=0;const auto tick=[&]{if(checkpoint && (++work&4095)==0)checkpoint();};if(checkpoint)checkpoint();
     std::vector<std::uint8_t> samples(pixels,0);Stroke result;
     const auto unit=[&](int x,int y,int direction){

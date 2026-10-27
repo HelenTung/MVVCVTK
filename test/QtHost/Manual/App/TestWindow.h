@@ -29,6 +29,7 @@ public:
     TestRecordWriter& GetRecords() { return m_records; }
     TestWorkflow& GetWorkflow() { return m_workflow; }
     std::shared_ptr<VtkAppHostSession> GetSession() const { return m_runtime.GetSession(); }
+    std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const { return m_runtime.GetTestFeature(id); }
     bool GetIsReady() const { return m_isReady; }
     QString GetFailure() const { return m_failure; }
     QString GetLogPath() const { return m_log.fileName(); }
