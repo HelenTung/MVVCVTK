@@ -609,11 +609,11 @@ void TestOwnerOperationWait(bool detach)
 
 class GatedQueryRead final : public RoiReadView {
 public:
-    GatedQueryRead(RoiReadSnapshot read,std::shared_ptr<TaskInterleaving::Gate> gate,std::thread::id owner,std::function<void()> onQuery={},bool countOwner=false)
-        :m_read(std::move(read)),m_gate(std::move(gate)),m_owner(owner),m_onQuery(std::move(onQuery)),m_countOwner(countOwner){}
+    GatedQueryRead(RoiReadSnapshot read,std::shared_ptr<TaskInterleaving::Gate> gate,std::thread::id owner,std::function<void()> onQuery={},bool countOwner=false,bool gateDefinition=false)
+        :m_read(std::move(read)),m_gate(std::move(gate)),m_owner(owner),m_onQuery(std::move(onQuery)),m_countOwner(countOwner),m_gateDefinition(gateDefinition){}
     DataRevisionRef GetRevision()const noexcept override{return m_read->GetRevision();}
     DataRevisionRef GetSource()const noexcept override{return m_read->GetSource();}
-    const RoiDefinition& GetDefinition()const noexcept override{return m_read->GetDefinition();}
+    const RoiDefinition& GetDefinition()const noexcept override{if(m_gateDefinition && std::this_thread::get_id()!=m_owner)m_gate->Hold();return m_read->GetDefinition();}
     const std::vector<DataRevisionRef>& GetDependencies()const noexcept override{return m_read->GetDependencies();}
     std::array<double,6> GetBounds()const noexcept override{return m_read->GetBounds();}
     RoiQueryResult GetQuery()const override{const bool worker=std::this_thread::get_id()!=m_owner;if(m_onQuery && (worker || m_countOwner))m_onQuery();if(worker)m_gate->Hold();return m_read->GetQuery();}
@@ -626,7 +626,7 @@ public:
     double GetBoundaryDistance(const std::array<double,3>& p)const noexcept override{return m_read->GetBoundaryDistance(p);}
     RoiMaskResult GetMaskChunk(const RoiMaskRequest& request)const override{return m_read->GetMaskChunk(request);}
 private:
-    RoiReadSnapshot m_read;std::shared_ptr<TaskInterleaving::Gate> m_gate;std::thread::id m_owner;std::function<void()> m_onQuery;bool m_countOwner=false;
+    RoiReadSnapshot m_read;std::shared_ptr<TaskInterleaving::Gate> m_gate;std::thread::id m_owner;std::function<void()> m_onQuery;bool m_countOwner=false,m_gateDefinition=false;
 };
 
 void TestPublicProjectionCapWorker(){
@@ -695,6 +695,71 @@ void TestFormalHideShowWhilePreparing(){
     std::shared_ptr<std::atomic<unsigned>> replacementRead;const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"held formal Hide failed");show.isVisible=true;Require(editor.SendRequest(show).error==RoiError::None,"immediate formal Show failed");replacementRead=data->reads.back();Require(replacementRead!=oldRead && gate->GetIsHeld() && GetReaderHeld(*data,scope,"roi-display-reader"),"fast toggle waited/released held reader or reused cancelled read identity");Require(editor.GetState().displayStatus==RoiDisplayStatus::Updating,"held replacement falsely displayed an old result");});Require(observation.returnedWhileHeld,"formal Hide/Show waited for cancelled preparation");
     PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && editor.GetState().visibleRois.size()==2 && oldRead->load()==1 && replacementRead->load()>0 && otherRead->load()>0,"cancelled preparation was accepted or fast-toggle/other-ROI replacement was lost");
     unsigned installed=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* bitmap=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(auto* stats=bitmap->GetFieldData()->GetArray("RoiSparseProjectionStats"))installed+=stats->GetComponent(0,2)>0;Require(installed==2,"fast toggle failed to install both independently prepared current images");Require(DetachEditor(editor) && !GetReaderHeld(*data,scope,"roi-display-reader"),"fast-toggle worker/cache readers did not retire");std::cout<<"projection-fast-toggle: held old reads="<<oldRead->load()<<" replacement="<<replacementRead->load()<<" other="<<otherRead->load()<<" owner_returned_while_held="<<observation.returnedWhileHeld<<" two current images passed\n";
+}
+
+// Hold a real Contour preparation read while the owner replaces its public draft.
+// The replacement is a spatially disjoint box, so stale geometry is observable.
+void TestContourDraftReplacement()
+{
+    for(bool queuedOldGeometry:{false,true}){
+    class Port final : public TestDataPort {
+    public:
+        std::shared_ptr<TaskInterleaving::Gate> gate=std::make_shared<TaskInterleaving::Gate>();
+        std::thread::id owner=std::this_thread::get_id();
+        bool holdDefinition=true;mutable std::weak_ptr<const RoiReadView> oldRead;
+        RoiReadResult GetRoiPreview(const DataGraphSnapshot& graph,const RoiDefinition& definition)const override {
+            auto result=TestDataPort::GetRoiPreview(graph,definition);
+            if(result.roi && definition.nodes.size()==1 && definition.nodes[0].primitive.shape==RoiShape::Contour){
+                result.roi=std::make_shared<const GatedQueryRead>(result.roi,gate,owner,std::function<void()>{},false,holdDefinition);oldRead=result.roi;
+            }
+            return result;
+        }
+    };
+    auto data=std::make_shared<Port>();data->holdDefinition=!queuedOldGeometry;data->gate->Arm();
+    vtkNew<vtkImageData> image;image->SetDimensions(13,13,13);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),13*13*13,1);
+    const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,image,scope);
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    main->source=source;views->views={{"main",main}};
+    auto* camera=main->renderer->GetActiveCamera();camera->SetPosition(18,-12,18);camera->SetFocalPoint(6,6,6);camera->SetClippingRange(.1,100);
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});
+    TaskInterleaving::ReleaseOnExit release(data->gate);
+    auto host=std::make_shared<Controller>();if(queuedOldGeometry)host->workGate=data->gate;
+    HostFeatureContext context;context.data=data;context.views=views;context.host=host;Require(editor.AttachHost(context),"Contour replacement attach failed");
+    RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.localToSource[11]=6;contour.depth={-2,2};
+    contour.contours={{{-2,-2},{2,-2},{2,2},{-2,2}}};
+    RoiRequest draft;draft.definition={source,{{RoiNodeKind::Primitive,contour}}};
+    Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"Contour replacement Begin failed");
+    Require(data->gate->WaitEntered(),"real Contour worker did not reach the selected definition/batch-publication gate");
+    if(queuedOldGeometry)Require(host->workerSignals>0,"old Contour did not publish a real geometry batch before replacement");
+    const auto oldRevision=editor.GetState().previewRevision;
+    RoiPrimitive box;box.shape=RoiShape::Box;box.localToSource={1,0,0,8,0,1,0,8,0,0,1,8,0,0,0,1};
+    RoiEditingRequest change;change.action=RoiEditingAction::SetDraft;change.primitive=box;change.selection=RoiSelectionMode::Replace;
+    RoiReadSnapshot replacement;std::uint64_t revision=0;
+    const auto observation=TaskInterleaving::ObserveOwnerCall(data->gate,[&]{
+        Require(editor.SendRequest(change).error==RoiError::None,"public SetDraft rejected replacement while old Contour was preparing");
+        replacement=editor.GetState().preview;revision=editor.GetState().previewRevision;
+        Require(data->gate->GetIsHeld() && !data->oldRead.expired() && GetReaderHeld(*data,scope,"roi-display-reader"),"old Contour input retired before its blocked read returned");
+        Require(replacement && revision>oldRevision && replacement->GetDefinition().nodes[0].primitive.shape==RoiShape::Box
+            && replacement->GetContains({8,8,8}) && !replacement->GetContains({1,1,6}),"SetDraft did not publish the distinct current box definition/preview");
+    });
+    Require(observation.returnedWhileHeld,"SetDraft waited for the blocked Contour worker");
+    PumpEditor(editor,[&]{return data->oldRead.expired() && editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});
+    for(int i=0;i<4;++i)Require(TickEditor(editor),"replacement stabilization tick failed");
+    Require(editor.GetState().preview==replacement && editor.GetState().previewRevision==revision
+        && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"late Contour result replaced the current preview or display status");
+    unsigned points=0;auto* actors=main->renderer->GetActors();actors->InitTraversal();
+    while(auto* actor=actors->GetNextActor())if(actor->GetVisibility() && actor->GetMapper())
+        if(auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))
+            for(vtkIdType i=0;i<mesh->GetNumberOfPoints();++i){double p[3];mesh->GetPoint(i,p);++points;
+                for(int axis=0;axis<3;++axis)Require(p[axis]>=7-1e-10 && p[axis]<=9+1e-10,"late Contour geometry survived in the disjoint replacement display");}
+    Require(points>=8,"replacement box did not install actual visible geometry");
+    replacement.reset();Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"replacement Cancel failed");
+    Require(DetachEditor(editor) && data->oldRead.expired() && !GetReaderHeld(*data,scope,"roi-display-reader")
+        && !GetReaderHeld(*data,scope,"roi-draft-reader") && main->overlays.empty(),"Contour replacement final readers/overlay did not retire");
+    std::cout<<"contour-draft-replacement: owner_returned_while_held="<<observation.returnedWhileHeld
+        <<" queued_old_geometry="<<queuedOldGeometry<<" old_revision="<<oldRevision<<" current_revision="<<revision<<" box_points="<<points<<" old_read_expired=1 final_readers=0 passed\n";
+    }
 }
 
 class GatedDisplayPort final : public TestDataPort {
@@ -1205,6 +1270,7 @@ int main(int argc,char** argv)
 #endif
     try {
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
+        if(argc==2&&std::string(argv[1])=="contour-draft-replacement"){TestContourDraftReplacement();return 0;}
         if((argc==2 || argc==3)&&std::string(argv[1])=="projection-cap"){TestSparseProjectionCapFrames(argc==3?argv[2]:nullptr);TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-cap-retirement"){TestSparseProjectionCapRetirement();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render"){TestProjectionFrameResources();return 0;}
@@ -1224,7 +1290,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="worker-destruction"){TestWorkerDestruction(false);return 0;}
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
-        TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
