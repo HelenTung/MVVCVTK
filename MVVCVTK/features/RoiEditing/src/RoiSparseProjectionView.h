@@ -4,9 +4,29 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <atomic>
 
 class vtkProp;class vtkRenderer;
 namespace RoiSparseProjection {
+struct PreparedCaps final {
+    std::array<std::shared_ptr<const PlaneCap>,2> planes;
+    std::shared_ptr<BufferReservation> projectedBuffers;
+    vtkSmartPointer<vtkPolyData> projectedTriangles;
+    std::size_t projectedBytes=0;
+    bool frustumChecked=false,frustumExcluded=false;
+};
+struct CapWork final {
+    // One lifetime per binding/geometry, not per camera. Camera changes only
+    // replace this owner's queued work; they never cancel its running work.
+    std::shared_ptr<std::atomic<bool>> lifetime;
+    std::uint64_t serial=0;
+    std::function<std::shared_ptr<const PreparedCaps>(const std::function<void()>&)> prepare;
+    std::function<void(std::shared_ptr<const PreparedCaps>,RoiError)> publish;
+};
+// Private deterministic worker evidence. Captured on the calling owner thread
+// when a request is made; an empty observer adds no worker callback or state.
+// No installed header, Feature/public API or production scheduler dependency.
+void SetCapPreparationObserverForTesting(std::function<void(std::uint64_t,std::uint64_t)>);
 // One layer per ROI/view; the rendering target is shared by all layers bound to
 // the same renderer on its owner thread. No public SDK or Host extension.
 class Layer final {
@@ -18,6 +38,7 @@ public:
     void SetInput(GeometrySnapshot,const std::array<double,16>& modelToWorld,
         const std::array<double,3>& colour,bool visible);
     void SetNotifier(std::function<void()>);
+    void SetCapScheduler(std::function<void(CapWork)>);
     // Registers an auxiliary draw only in the current open frame. The returned
     // closure owns no Layer/overlay; its snapshot pins the real slice arrays.
     std::function<bool(std::shared_ptr<const void>)> GetAuxiliaryFramePin()const;
@@ -25,6 +46,7 @@ public:
     bool GetPending()const noexcept;
     bool GetHasInput()const noexcept;
     bool GetNeedsRender()const noexcept;
+    bool GetCapWaiting()const noexcept;
     static void PollFrames();
 private:
     class Impl;std::shared_ptr<Impl> m_impl;

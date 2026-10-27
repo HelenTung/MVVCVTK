@@ -346,6 +346,26 @@ PlaneCap PreparePlaneCap(const Geometry& geometry,const PlaneCut& cut,const std:
     if(!polygons->GetNumberOfCells())throw RoiError::Unavailable;stage("validate");vtkSmartPointer<vtkCellArrayIterator> iterator;iterator.TakeReference(polygons->NewIterator());for(iterator->GoToFirstCell();!iterator->IsDoneWithTraversal();iterator->GoToNextCell()){tick();vtkIdType count=0;const vtkIdType* ids=nullptr;iterator->GetCurrentCell(count,ids);if(count!=3)throw RoiError::Unavailable;P2 middle{};for(int i=0;i<3;++i){double p[3];points->GetPoint(ids[i],p);middle[0]+=p[0]/3;middle[1]+=p[1]/3;}if(!contains(middle))throw RoiError::Unavailable;}
     result.outputTriangles=std::size_t(polygons->GetNumberOfCells());result.workUnits=Sum(work,graph.workUnits);result.buffers->Resize(Product(std::size_t(result.triangles->GetActualMemorySize()),1024),0);check();return result;
 }
+namespace {
+using ClipPlanes=std::array<std::array<double,4>,6>;
+ClipPlanes SourceClipPlanes(const RoiSparse::Matrix& matrix){ClipPlanes planes;for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side)for(int k=0;k<4;++k){const double value=matrix[12+k]+(side?-matrix[axis*4+k]:matrix[axis*4+k]);(void)I(value);planes[axis*2+side][k]=value;}return planes;}
+Interval PlaneBounds(const std::array<double,4>& plane,const std::array<double,6>& bounds){Interval value=I(plane[3]);for(int axis=0;axis<3;++axis)value=Add(value,ProductI(I(plane[axis]),{bounds[axis*2],bounds[axis*2+1]}));return value;}
+}
+DepthClipPlan GetDepthClipPlan(const Geometry& geometry,const RoiSparse::Matrix& matrix){
+    (void)NumericalMode();DepthClipPlan result;if(geometry.isEmpty){result.entityEmpty=true;return result;}if(!geometry.surfaceIndex || geometry.surfaceIndex->nodes.empty())throw RoiError::Unavailable;const auto& bounds=geometry.surfaceIndex->nodes[0].bounds;const auto planes=SourceClipPlanes(matrix);
+    for(const auto& plane:planes)if(PlaneBounds(plane,bounds).hi<0){result.outside=true;return result;}
+    for(int depth=0;depth<2;++depth){const auto& plane=planes[4+depth];if(PlaneBounds(plane,bounds).lo>0)continue;const double maximum=std::max({std::abs(plane[0]),std::abs(plane[1]),std::abs(plane[2])});if(!(maximum>0))throw RoiError::InvalidGeometry;RoiSparse::Point n{plane[0]/maximum,plane[1]/maximum,plane[2]/maximum};const double length=std::hypot(n[0],n[1],n[2]);for(auto& value:n)value/=length;
+        RoiSparse::Point origin;for(int axis=0;axis<3;++axis)origin[axis]=bounds[axis*2]*.5+bounds[axis*2+1]*.5;int pivot=0;for(int axis=1;axis<3;++axis)if(std::abs(plane[axis])>std::abs(plane[pivot]))pivot=axis;double constant=plane[3];for(int axis=0;axis<3;++axis)if(axis!=pivot)constant=std::fma(plane[axis],origin[axis],constant);origin[pivot]=-constant/plane[pivot];for(double value:origin)if(!std::isfinite(value))throw RoiError::Unavailable;result.origins[depth]=origin;result.normals[depth]=n;result.needed[depth]=true;
+    }return result;
+}
+bool GetFrustumExcluded(const Geometry& geometry,const RoiSparse::Matrix& matrix,const std::array<std::shared_ptr<const PlaneCap>,2>& caps,const std::function<void()>& checkpoint){
+    (void)NumericalMode();const auto check=[&]{if(checkpoint)checkpoint();};std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};check();if(geometry.isEmpty)return true;if(!geometry.surfaceIndex || geometry.surfaceIndex->nodes.empty())throw RoiError::Unavailable;const auto planes=SourceClipPlanes(matrix);
+    const auto excluded=[&](const auto& bounds,int omitted){for(int plane=0;plane<6;++plane){tick();if(plane!=omitted && PlaneBounds(planes[plane],bounds).hi<0)return true;}return false;};
+    const auto& index=*geometry.surfaceIndex;std::array<std::size_t,sizeof(std::size_t)*8+1> stack{};std::size_t size=0;stack[size++]=0;
+    while(size){tick();const auto& node=index.nodes.at(stack[--size]);if(excluded(node.bounds,-1))continue;if(node.GetIsLeaf()){for(std::size_t i=0;i<node.count;++i){tick();if(!excluded(index.faces.at(node.first+i).bounds,-1))return false;}}else{if(size+2>stack.size())throw RoiError::Unavailable;stack[size++]=node.left;stack[size++]=node.right;}}
+    for(int depth=0;depth<2;++depth){const auto& cap=caps[depth];if(!cap || !cap->triangles)continue;vtkSmartPointer<vtkCellArrayIterator> cells;cells.TakeReference(cap->triangles->GetPolys()->NewIterator());for(cells->GoToFirstCell();!cells->IsDoneWithTraversal();cells->GoToNextCell()){tick();vtkIdType count;const vtkIdType* ids;cells->GetCurrentCell(count,ids);std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};for(vtkIdType i=0;i<count;++i){tick();double p[3];cap->triangles->GetPoint(ids[i],p);const auto source=RoiSparse::Add(cap->origin,RoiSparse::Add(RoiSparse::Scale(cap->u,p[0]),RoiSparse::Scale(cap->v,p[1])));for(int axis=0;axis<3;++axis){bounds[axis*2]=std::min(bounds[axis*2],source[axis]);bounds[axis*2+1]=std::max(bounds[axis*2+1],source[axis]);}}if(!excluded(bounds,4+depth))return false;}}
+    check();return true;
+}
 class GeometryBuilder::Impl final {
 public:
     std::shared_ptr<Geometry> result=std::make_shared<Geometry>();

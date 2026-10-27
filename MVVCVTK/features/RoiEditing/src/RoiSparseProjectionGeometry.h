@@ -105,6 +105,18 @@ struct PlaneCap final {
 };
 PlaneCap PreparePlaneCap(const Geometry&,const PlaneCut&,
     const std::function<void()>& checkpoint={},const std::function<void(const char*)>& onStage={});
+struct DepthClipPlan final {
+    std::array<RoiSparse::Point,2> origins{},normals{};
+    std::array<bool,2> needed{};
+    bool outside=false,entityEmpty=false;
+};
+// OpenGL source-to-clip convention (-w..w), cached bounds only on owner.
+DepthClipPlan GetDepthClipPlan(const Geometry&,const RoiSparse::Matrix& sourceToClip);
+// Conservative empty-frustum certificate on the CPU worker. false means
+// potential geometry, never a guess that zero raster samples means Data Empty.
+bool GetFrustumExcluded(const Geometry&,const RoiSparse::Matrix& sourceToClip,
+    const std::array<std::shared_ptr<const PlaneCap>,2>&,
+    const std::function<void()>& checkpoint={});
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive&,const RoiSparse::Domain&,
     const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,const std::function<void()>&,const RoiSparse::ContourBoundary* prepared=nullptr);
 } // namespace RoiSparseProjection

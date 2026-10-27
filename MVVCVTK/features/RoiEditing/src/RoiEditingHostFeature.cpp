@@ -156,6 +156,19 @@ public:
     }
 };
 vtkStandardNewMacro(RoiSectionActor);
+struct CapMailbox final {
+    std::deque<RoiSparseProjection::CapWork> pending;
+    std::weak_ptr<FeatureHostControl> host;
+    std::thread::id owner=std::this_thread::get_id();bool active=true;
+    void Prune(){pending.erase(std::remove_if(pending.begin(),pending.end(),[](const auto& work){return !work.lifetime || work.lifetime->load();}),pending.end());}
+    void Push(RoiSparseProjection::CapWork work){
+        if(owner!=std::this_thread::get_id())throw RoiError::WrongThread;
+        if(!active || !work.lifetime || work.lifetime->load())return;Prune();
+        const auto existing=std::find_if(pending.begin(),pending.end(),[&](const auto& old){return old.lifetime==work.lifetime;});
+        if(existing==pending.end())pending.push_back(std::move(work));else if(work.serial>=existing->serial)*existing=std::move(work);
+        try{if(const auto target=host.lock())(void)target->SendWorkAvailable();}catch(...){}
+    }
+};
 class RoiOverlay final : public FeatureOverlayBase {
 public:
     explicit RoiOverlay(HostRenderViewRole role)
@@ -213,7 +226,13 @@ public:
         m_domain=GetSparseDomain(source);const auto* image=source?dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()):nullptr;
         m_hasValidity=image && bool(image->GetValidityMask());m_sparseDirty=true;
     }
-    void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);m_projection.SetNotifier(m_errorNotifier);}
+    void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);m_projection.SetNotifier([this]{
+        // Published true edge geometry is weak Updating feedback while the
+        // new camera cap is prepared; an obsolete bitmap is never shown.
+        m_regionActor->SetVisibility(m_sparseVisible && m_projection.GetHasInput() && m_projection.GetCapWaiting() && m_blockCount>0);
+        if(m_projection.GetCapWaiting()){const auto colour=m_colour.value_or(std::array<double,3>{1,.7,.15});m_regionActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);}
+        if(m_errorNotifier)m_errorNotifier();});}
+    void SetCapScheduler(std::function<void(RoiSparseProjection::CapWork)> scheduler){m_projection.SetCapScheduler(std::move(scheduler));}
     void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
     void SetOverlayState(const FeatureOverlayState& state) override
     {
@@ -375,7 +394,7 @@ private:
         if(m_regions && m_regions->projection && m_regions->projection->surface && m_regions->projection->surface->GetNumberOfPolys()){
             if(!GetMatrixValid(m_modelToWorld))throw RoiError::InvalidGeometry;
             m_projection.SetInput(m_regions->projection,m_modelToWorld,m_colour.value_or(std::array<double,3>{1,.7,.15}),m_sparseVisible);
-            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();return;
+            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);m_regionActor->SetVisibility(m_sparseVisible && m_projection.GetCapWaiting() && m_blockCount>0);const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();return;
         }
         auto* camera=m_renderer->GetActiveCamera();if(!camera)return;
         if(!m_sparseDirty && m_camera.GetPointer()==camera && m_cameraTime==camera->GetMTime()){m_frontActor->SetVisibility(m_sparseVisible);m_backActor->SetVisibility(m_sparseVisible);return;}
@@ -449,7 +468,7 @@ public:
     {
         // 析构的最后防线不依赖 owner 线程；先唤醒生产者，再等待其退出。
         // widget/overlay 的正常解绑仍必须由 owner 线程 DetachHost 完成。
-        ++m_serial;
+        ++m_serial;m_capMailbox->active=false;m_capMailbox->pending.clear();
         if (m_cancel) m_cancel->store(true);
         CancelDisplay();
         if (m_future.valid()) m_future.wait();
@@ -500,7 +519,7 @@ public:
                 auto overlay=std::make_shared<RoiOverlay>(view.role);
                 overlay->SetSource(m_data->GetData(graph,shown.source));
                 if(overlay->GetReadEmpty(shown.read)){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;shown.mesh=std::move(empty);}
-                overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
+                overlay->SetCapScheduler(GetCapScheduler());overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
                 if (simple) overlay->SetPrimitive(p,true,false,shown.read);
                 else if (shown.mesh) overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);
                 else {shown.displayError=RoiError::TooLarge;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
@@ -705,6 +724,10 @@ public:
         if(m_displayFuture.valid())CancelDisplay();
         StartPendingOperation();return m_state.isComputing?RoiError::Pending:m_state.error;
     }
+    std::function<void(RoiSparseProjection::CapWork)> GetCapScheduler(){
+        m_capMailbox->host=m_host;
+        return [weak=std::weak_ptr<CapMailbox>(m_capMailbox)](RoiSparseProjection::CapWork work){if(const auto mailbox=weak.lock())mailbox->Push(std::move(work));};
+    }
     void StartPendingOperation()
     {
         if (m_isDetaching || m_future.valid() || m_displayFuture.valid() || !m_pending) return;
@@ -754,8 +777,8 @@ public:
             StartPendingOperation();StartDisplay();
         }
     }
-    struct DisplayWork {RoiReadSnapshot read;DataSnapshot source;std::shared_ptr<const FeatureInternal::InputReads> readers;std::optional<DataRevisionRef> ref;std::uint64_t previewRevision=0;RegionMesh reuse;std::map<std::string,RoiPlane> planes;bool needs3D=false,isKnownEmpty=false;};
-    struct DisplayResult {RoiError error=RoiError::None;bool isEmpty=false;bool has3D=false;};
+    struct DisplayWork {RoiReadSnapshot read;DataSnapshot source;std::shared_ptr<const FeatureInternal::InputReads> readers;std::optional<DataRevisionRef> ref;std::uint64_t previewRevision=0;RegionMesh reuse;std::map<std::string,RoiPlane> planes;bool needs3D=false,isKnownEmpty=false;std::optional<RoiSparseProjection::CapWork> cap;};
+    struct DisplayResult {RoiError error=RoiError::None;bool isEmpty=false;bool has3D=false;std::shared_ptr<const RoiSparseProjection::PreparedCaps> caps;};
     struct DisplayBatch {std::string viewId;RoiPlane plane;vtkSmartPointer<vtkPolyData> mesh;RoiSparseProjection::GeometrySnapshot projection;};
     struct DisplayChannel {
         std::mutex mutex;std::condition_variable changed;std::deque<DisplayBatch> batches;
@@ -800,8 +823,10 @@ public:
     }
     void StartDisplay()
     {
-        if(m_isDetaching || m_future.valid() || m_pending || m_displayFuture.valid() || m_displayQueue.empty())return;
-        m_displayRunning=std::move(m_displayQueue.front());m_displayQueue.erase(m_displayQueue.begin());
+        if(m_isDetaching || m_future.valid() || m_pending || m_displayFuture.valid())return;
+        m_capMailbox->Prune();if(m_displayQueue.empty() && m_capMailbox->pending.empty())return;
+        if(!m_displayQueue.empty()){m_displayRunning=std::move(m_displayQueue.front());m_displayQueue.erase(m_displayQueue.begin());}
+        else{m_displayRunning=DisplayWork{};m_displayRunning->cap=std::move(m_capMailbox->pending.front());m_capMailbox->pending.pop_front();}
         m_displayCancel=std::make_shared<std::atomic<bool>>(false);const auto cancel=m_displayCancel;const std::weak_ptr<FeatureHostControl> host=m_host;
         const auto work=*m_displayRunning;
         m_displayChannel=std::make_shared<DisplayChannel>();const auto channel=m_displayChannel;
@@ -820,6 +845,7 @@ public:
                 for(const auto& plane:planes)publish({plane.first,plane.second,RoiOverlay::BuildSlice(work.read,work.source,plane.second,cancel)});
             };
             try{
+                if(work.cap){const auto check=[&]{if(cancel->load() || !work.cap->lifetime || work.cap->lifetime->load())throw RoiError::Cancelled;};check();const auto result=work.cap->prepare(check);check();return DisplayResult{RoiError::None,false,false,result};}
                 const auto bounds=work.read->GetBounds();if(work.isKnownEmpty || bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5])return DisplayResult{RoiError::None,true,work.needs3D};
                 // 切片分别交付；没有三维视图时不扫描/构建三维边界。
                 for(const auto& plane:work.planes)publish({plane.first,plane.second,RoiOverlay::BuildSlice(work.read,work.source,plane.second,cancel)});
@@ -843,6 +869,7 @@ public:
             });
         }
         catch(...){const auto ref=m_displayRunning->ref;m_displayFuture={};m_displayRunning.reset();
+            if(work.cap){try{work.cap->publish({},RoiError::Unavailable);}catch(...){}return;}
             if(ref)m_shown.at(*ref).displayError=RoiError::Unavailable;
             if(!ref || !m_state.hasDraft){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}}
     }
@@ -850,6 +877,15 @@ public:
     {
       try {
         if(!m_displayFuture.valid() || !m_displayRunning)return;
+        if(m_displayRunning->cap){
+            if(!PollWorker())return;auto cap=std::move(*m_displayRunning->cap);DisplayResult result;try{result=m_displayFuture.get();}catch(const std::bad_alloc&){result.error=RoiError::TooLarge;}catch(...){result.error=RoiError::Unavailable;}
+            if(m_worker.joinable())m_worker.join();m_workerFinishing.reset();m_displayRunning.reset();m_displayChannel.reset();m_displayProduct.reset();
+            if(cap.lifetime && !cap.lifetime->load()){
+                if(result.error==RoiError::Cancelled){const auto newer=std::find_if(m_capMailbox->pending.begin(),m_capMailbox->pending.end(),[&](const auto& queued){return queued.lifetime==cap.lifetime;});if(newer==m_capMailbox->pending.end())try{m_capMailbox->Push(cap);}catch(const std::bad_alloc&){cap.publish({},RoiError::TooLarge);}catch(...){cap.publish({},RoiError::Unavailable);}}
+                else try{cap.publish(std::move(result.caps),result.error);}catch(...){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}
+            }
+            StartPendingOperation();StartDisplay();return;
+        }
         const auto work=*m_displayRunning;
         const auto current=[&]{
             if(m_displayCancel->load())return false;
@@ -906,6 +942,7 @@ public:
     }
     void FailDisplay(RoiError error){
         CancelDisplay();if(!m_displayRunning)return;const auto& work=*m_displayRunning;
+        if(work.cap){try{work.cap->publish({},error);}catch(...){}return;}
         if(work.ref){const auto found=m_shown.find(*work.ref);if(found!=m_shown.end()){
             found->second.displayError=error;for(const auto& binding:found->second.bindings)if(!binding.overlay->GetIsSlice()){binding.overlay->SetRegionVisible(false);(void)binding.view->SetRenderNeeded();}}}
         else if(m_state.hasDraft && work.previewRevision==m_state.previewRevision){m_state.displayError=error;m_state.displayStatus=RoiDisplayStatus::Failed;
@@ -964,7 +1001,7 @@ public:
     bool StopWork()
     {
         if(m_cancel)m_cancel->store(true);
-        CancelDisplay();
+        CancelDisplay();m_capMailbox->pending.clear();
         if(!PollWorker())return false;
         if(m_future.valid())try{(void)m_future.get();}catch(...){}
         if(m_displayFuture.valid())try{(void)m_displayFuture.get();}catch(...){}
@@ -1281,7 +1318,7 @@ public:
             if (!port || !overlays) return RoiError::Unavailable;
             prepared.push_back({overlays,port,std::make_shared<RoiOverlay>(view.role),view.id});
             prepared.back().overlay->SetSource(m_data->GetData(graph,request.definition.source));
-            prepared.back().overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
+            prepared.back().overlay->SetCapScheduler(GetCapScheduler());prepared.back().overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
         }
         if (!ids.count(input->view.id)) return RoiError::InvalidRequest;
         m_bindings.reserve(prepared.size());
@@ -1343,6 +1380,7 @@ public:
     RoiSelectionMode m_selection=RoiSelectionMode::Replace;
     RegionMesh m_draftMesh;
     bool m_geometryDirty=false,m_geometryChanged=false;
+    std::shared_ptr<CapMailbox> m_capMailbox=std::make_shared<CapMailbox>();
     std::future<DisplayResult> m_displayFuture;
     std::optional<DisplayWork> m_displayRunning;std::vector<DisplayWork> m_displayQueue;
     std::shared_ptr<std::atomic<bool>> m_displayCancel;
@@ -1447,6 +1485,7 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
         };
         if(!context.host->AttachInput(std::move(binding))){m_impl->m_host.reset();m_impl->m_data.reset();m_impl->m_views.reset();return false;}
     }
+    m_impl->m_capMailbox->active=true;m_impl->m_capMailbox->owner=std::this_thread::get_id();m_impl->m_capMailbox->host=m_impl->m_host;
     m_impl->m_state.isAttached=true; return true;
 }
 bool RoiEditingHostFeature::DetachHost()
@@ -1454,7 +1493,7 @@ bool RoiEditingHostFeature::DetachHost()
     auto& state=*m_impl;
     if (!state.m_state.isAttached) return true;
     if (state.GetAccessError()!=RoiError::None) return false;
-    state.m_isDetaching=true;
+    state.m_isDetaching=true;state.m_capMailbox->active=false;state.m_capMailbox->pending.clear();
     if(!state.ClearDraft())return false;
     state.m_displayQueue.clear();
     // false 表示仍挂载且停止接纳请求；保留端口供后续 tick/Detach/Stop 重试。

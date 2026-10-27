@@ -5,6 +5,7 @@
 #include "TestDataPort.h"
 #include "RoiSparseGeometryTests.h"
 #include "RoiSparseProjectionTests.h"
+#include "RoiSparseProjectionCapsTests.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseClipping.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
@@ -608,14 +609,14 @@ void TestOwnerOperationWait(bool detach)
 
 class GatedQueryRead final : public RoiReadView {
 public:
-    GatedQueryRead(RoiReadSnapshot read,std::shared_ptr<TaskInterleaving::Gate> gate,std::thread::id owner,std::function<void()> onQuery={})
-        :m_read(std::move(read)),m_gate(std::move(gate)),m_owner(owner),m_onQuery(std::move(onQuery)){}
+    GatedQueryRead(RoiReadSnapshot read,std::shared_ptr<TaskInterleaving::Gate> gate,std::thread::id owner,std::function<void()> onQuery={},bool countOwner=false)
+        :m_read(std::move(read)),m_gate(std::move(gate)),m_owner(owner),m_onQuery(std::move(onQuery)),m_countOwner(countOwner){}
     DataRevisionRef GetRevision()const noexcept override{return m_read->GetRevision();}
     DataRevisionRef GetSource()const noexcept override{return m_read->GetSource();}
     const RoiDefinition& GetDefinition()const noexcept override{return m_read->GetDefinition();}
     const std::vector<DataRevisionRef>& GetDependencies()const noexcept override{return m_read->GetDependencies();}
     std::array<double,6> GetBounds()const noexcept override{return m_read->GetBounds();}
-    RoiQueryResult GetQuery()const override{if(std::this_thread::get_id()!=m_owner){if(m_onQuery)m_onQuery();m_gate->Hold();}return m_read->GetQuery();}
+    RoiQueryResult GetQuery()const override{const bool worker=std::this_thread::get_id()!=m_owner;if(m_onQuery && (worker || m_countOwner))m_onQuery();if(worker)m_gate->Hold();return m_read->GetQuery();}
     bool GetContains(const std::array<double,3>& p)const override{return m_read->GetContains(p);}
     RoiPointsResult GetPoints(const std::vector<std::array<double,3>>& p)const override{return m_read->GetPoints(p);}
     RoiPlanesResult GetClipPlanes()const override{return m_read->GetClipPlanes();}
@@ -625,8 +626,37 @@ public:
     double GetBoundaryDistance(const std::array<double,3>& p)const noexcept override{return m_read->GetBoundaryDistance(p);}
     RoiMaskResult GetMaskChunk(const RoiMaskRequest& request)const override{return m_read->GetMaskChunk(request);}
 private:
-    RoiReadSnapshot m_read;std::shared_ptr<TaskInterleaving::Gate> m_gate;std::thread::id m_owner;std::function<void()> m_onQuery;
+    RoiReadSnapshot m_read;std::shared_ptr<TaskInterleaving::Gate> m_gate;std::thread::id m_owner;std::function<void()> m_onQuery;bool m_countOwner=false;
 };
+
+void TestPublicProjectionCapWorker(){
+    class Port final:public TestDataPort {
+    public:
+        std::shared_ptr<TaskInterleaving::Gate> readsGate=std::make_shared<TaskInterleaving::Gate>();std::thread::id owner=std::this_thread::get_id();mutable std::atomic<unsigned> queries{0};
+        RoiReadResult GetRoi(const DataGraphSnapshot& graph,const DataRevisionRef& ref,const DataRevisionRef& source)const override{auto result=TestDataPort::GetRoi(graph,ref,source);if(result.roi)result.roi=std::make_shared<const GatedQueryRead>(result.roi,readsGate,owner,[this]{++queries;},true);return result;}
+    };
+    auto data=std::make_shared<Port>();vtkNew<vtkImageData> input;input->SetDimensions(5,5,5);input->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(input->GetScalarPointer()),125,1);const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,input,scope);
+    std::array<DataRevisionRef,2> refs;for(int i=0;i<2;++i){RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{i?3:1,2,2},1}});RoiRequest request;request.metadata.name=i?"cap-fair-other":"cap-moving";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"cap public fixtures failed");refs[i]=saved.roi->revision;}
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;auto* camera=main->renderer->GetActiveCamera();camera->SetPosition(2,2,8);camera->SetFocalPoint(2,2,2);camera->SetViewUp(0,1,0);camera->SetParallelProjection(true);camera->SetParallelScale(3);camera->SetClippingRange(.1,100);views->views={{"main",main}};
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"cap public attach failed");RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;for(const auto& ref:refs){show.roi=ref;Require(editor.SendRequest(show).error==RoiError::None,"cap initial public Show failed");}PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"cap initial public images failed");const auto queriesBefore=data->queries.load();
+    struct Probe{std::shared_ptr<TaskInterleaving::Gate> gate=std::make_shared<TaskInterleaving::Gate>();std::mutex mutex;std::vector<std::pair<std::uint64_t,std::uint64_t>> calls;};auto probe=std::make_shared<Probe>();probe->gate->Arm();
+    struct Cleanup{std::shared_ptr<TaskInterleaving::Gate> gate;~Cleanup(){gate->Release();RoiSparseProjection::SetCapPreparationObserverForTesting({});}}cleanup{probe->gate};
+    RoiSparseProjection::SetCapPreparationObserverForTesting([probe](auto version,auto serial){{const std::lock_guard<std::mutex> lock(probe->mutex);probe->calls.push_back({version,serial});}probe->gate->Hold();});
+    camera->SetClippingRange(5.75,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && probe->gate->WaitEntered(),"cap did not enter the existing real display worker");
+    const auto observation=TaskInterleaving::ObserveOwnerCall(probe->gate,[&]{
+        for(double nearValue:{5.8,5.9}){camera->SetClippingRange(nearValue,10);main->dirty=true;Require(TickEditor(editor),"held camera owner tick failed");}
+        Require(editor.GetState().displayStatus==RoiDisplayStatus::Updating && GetReaderHeld(*data,scope,"roi-display-reader"),"held cap lost reader or falsely displayed stale bitmap");
+    });Require(observation.returnedWhileHeld,"camera owner waited for blocked cap worker");
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && data->queries.load()==queriesBefore,"cap camera work queried the volume or failed latest frame");
+    std::vector<std::pair<std::uint64_t,std::uint64_t>> order;{const std::lock_guard<std::mutex> lock(probe->mutex);order=probe->calls;}Require(order.size()==3 && order[0].first!=order[1].first && order[0].first==order[2].first && order[1].second==3 && order[2].second==3,"same-camera coalescing cancelled/starved running work or lost the other ROI FIFO position");
+    unsigned installed=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* bitmap=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(auto* stats=bitmap->GetFieldData()->GetArray("RoiSparseCapStats")){Require(stats->GetComponent(0,1)==3 && stats->GetComponent(0,2)>0,"public image accepted wrong camera generation or omitted real near cap");++installed;}Require(installed==2,"cap public chain did not display both current ROI images");
+    // A second held real cap is removed while in flight. Logical Hide returns
+    // first; its immutable geometry/read remains live until the worker exits.
+    auto retire=std::make_shared<TaskInterleaving::Gate>();retire->Arm();cleanup.gate=retire;
+    RoiSparseProjection::SetCapPreparationObserverForTesting([retire](auto,auto){retire->Hold();});camera->SetClippingRange(5.95,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && retire->WaitEntered(),"retirement cap worker gate missing");
+    bool detached=true;const auto retirement=TaskInterleaving::ObserveOwnerCall(retire,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"cap in-flight Hide failed");detached=editor.DetachHost();Require(!detached && GetReaderHeld(*data,scope,"roi-display-reader"),"cap in-flight Detach completed or released blocked borrowed inputs");});Require(retirement.returnedWhileHeld && !detached,"cap in-flight owner waited instead of returning retry");Require(DetachEditor(editor) && !GetReaderHeld(*data,scope,"roi-display-reader"),"cap worker/geometry lease did not retire after retry");
+    std::cout<<"projection-public-cap: real worker owner-returned="<<observation.returnedWhileHeld<<" FIFO calls="<<order.size()<<" two current bitmap generations=3 query_delta="<<data->queries.load()-queriesBefore<<" Hide/Detach blocked-reader/retry passed\n";
+}
 
 void TestFormalHideShowWhilePreparing(){
     class Port final:public TestDataPort {
@@ -1163,6 +1193,7 @@ int main(int argc,char** argv)
 #endif
     try {
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
+        if((argc==2 || argc==3)&&std::string(argv[1])=="projection-cap"){TestSparseProjectionCapFrames(argc==3?argv[2]:nullptr);TestPublicProjectionCapWorker();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render"){TestProjectionFrameResources();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-views"){TestSparseProjectionViews();return 0;}
         if(argc==2&&std::string(argv[1])=="selected-layer"){TestSelectedSurfaceLayerSections();return 0;}
@@ -1180,7 +1211,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="worker-destruction"){TestWorkerDestruction(false);return 0;}
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
-        TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestContourWorkerCancelAndReplacement();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
