@@ -192,7 +192,7 @@ VgBoundary独立真值：9×3×3灰度条x2..6，初始x2..4的27体素精修至
 
 协调者要求的空载3次在与首跑21/21 SHA相同的代码上均24/25：36.81/36.07/36.05s，out/batch5-idle-common25-{1,2,3}.*。有.25s CPU采样/最终已观测进程CPU，32逻辑核，系统均值6.41/6.42/6.14%；无本任务编译并发，不声称背景进程绝对静止。原首跑无CPU采样，不能事后还原其实际负载。
 
-b7f独立树首次空载25/25、47.62s；补空载3次25/25、50.92/49.32/49.22s；两版本selected-layer CLI各3次均过。b7f带载第1次24/25、40.70s，同一断言；第2次在停止要求到达前完成并25/25；第3次已停止排除。负载同四目标Debug/parallel4、独立roi-parity-load binaryDir，CPU/线程/起止全留baseline out/，不冒充与历史未知CPU完全一致。b7f无4个新项，记N/A，不写29/29对照。
+b7f独立树首次空载25/25、47.62s；补空载3次25/25、50.92/49.32/49.22s；两版本selected-layer CLI各3次均过。b7f带载第1次24/25、40.70s，同一断言；第2次在停止要求到达前完成并25/25；第3次测试已先完成并失败（41.28s），其负载构建稍后被停止；带载实际2败1过。负载同四目标Debug/parallel4、独立roi-parity-load binaryDir，CPU/线程/起止全留baseline out/，不冒充与历史未知CPU完全一致。b7f无4个新项，记N/A，不写29/29对照。
 
 曾按早期裁决试加3处默认no-op/dirty优化A；A构建已自行成功但未测试，随后仅撤回本人3处，out/batch5-default-compat-A-withdrawn.patch与batch5-restored-snapshot.tsv验证21/21 SHA等于原29首跑。A记“未测试已撤回”，不是修复，没有进程被终止；后来的负载控制器第3轮确实按要求终止，见baseline-loaded-controls-stopped.txt，二者不能混淆。
 
@@ -250,3 +250,16 @@ RoiOperations.cpp为A1局部窗口标尺；RoiOperationsTests.cpp及DataGraph/CM
 批3a-2最终候选验证：Debug完整31/31、69.13s，Release31/31、43.28s，out/batch3a2-debug-tests.*与batch3a2-release-tests.*。本轮All通过仅参照，不宣布F1/F4修复，不覆盖批5原始/空载失败。out/batch3a2-test-set-audit.json确认原29全在、仅新增RoiVgAdaptiveScale/RoiImplicitBegin。双配置六目标已在各build/observer-build日志完成；最终代码稳定后Debug实际UI11.12s通过，Release完整31包含同一UI用例。CMake仅测试注册，configure/发现/构建/运行按既有例外；无新target/依赖。最终diff预定out/batch3a2-final.diff，提交后同一31项再次以batch3a2-{debug,release}-committed-tests.*记录被验HEAD与逐文件SHA/运行后未变。
 
 迭代参数的原始回执索引out/batch3a2-ui-parameter-evidence.json：合法回执admission.isAccepted=true；参数错误未调用SetAdmission(true)，字段缺失如实记为缺失而非伪造false，已接纳计算计数按true计1、其余0；各非法输入同时实测draft_count/live_computations为0。fixture前提错误、旧27来源和0的几何推导、负方向错误撤回、早期等待超时均保留，未静默替换。
+
+
+## 最终收口（代码与文档提交分离）
+
+代码被验HEAD固定为4fd4337ec3e74eff91ac1ccff8d0d820874f62ee。提交后Debug31/31、68.42s，Release31/31、41.24s；out/batch3a2-debug-committed-tests.log/.run.txt、batch3a2-release-committed-tests.log/.run.txt均保存该HEAD、原始git status/diffstat空输出、10项逐文件SHA及10条snapshot_unchanged=1。两项新增与原29集合审计见out/batch3a2-test-set-audit.json；不是用新增项稀释旧项。本轮All通过不结案F1/F4，原始28/29、批5空载3/3失败不覆盖。
+
+第三轮测试实际上已在15:16:08.064447Z完成并24/25失败，早于15:16:49.6698674Z停止；停止的是尚未结束的负载构建。此前“第三轮测试中断/排除”的说法已撤回，实际带载测试为2败1过。
+
+本次后续提交仅收口TASK_LOOP与交付说明，代码未改变，不把文档HEAD冒称代码提测HEAD。文档提交用“本次纯文档收口提交”指称，精确hash在out/final-git-state.txt与最终回执；文件不能在同一Git提交内写死自身hash，否则内容改变又会改变hash。以git diff --name-only 4fd4337e HEAD逐文件核对只出现这两份md；不是重新运行了代码的声明。
+
+最终功能开发恢复点包含批1增长、批2形状/形态核、批3自适应/裂纹、批4精修/平滑、批3a更正、批5显示与帧安全、批3a-2灰度标尺/隐式Begin。1/2/4/8bit按决定未做；V05材料表面生长依赖缺口未扩Surface模块。无真实CT/VG精度、安装态SDK或性能验收。F1/F4共同判据缺陷、原始三次失败未逐例证明合法、破坏性ABI需所有边界一致重编、旧链接因果未独立复算均保留。工作树/对照树和原始失败证据全部保留；不push/tag/PR，不改主干/F生产树/原SDK。
+
+本执行者代码与文档任务收口；后续独立复核、统一测试判据设计、Surface屏障接口和正式SDK/主干准出由协调者组织。本轮不再新增功能、不改两条断言。
