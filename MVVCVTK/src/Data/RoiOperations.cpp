@@ -692,7 +692,9 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
 }
 // Exact order of squared binary64 norms. Input squares range from 2^-2148
 // to <2^2048; three terms sum to <2^2050. In units of 2^-2148 this
-// needs <4198 bits. 66x64=4224 stack bits include carry headroom.
+// needs at most 4198 bits. 66x64=4224 stack bits leave 26 bits of headroom.
+// TooLarge guards precede access and are unreachable for finite binary64 inputs;
+// this is a code-path guarantee, not a branch exercised by a legal input.
 int CompareRefinementGradientMagnitude(const Point& first,const Point& second){
     static_assert(sizeof(double)==sizeof(std::uint64_t) && std::numeric_limits<double>::is_iec559
         && std::numeric_limits<double>::digits==53 && std::numeric_limits<double>::max_exponent==1024,"Refinement order requires IEEE binary64.");
