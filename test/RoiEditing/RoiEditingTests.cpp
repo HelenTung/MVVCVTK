@@ -1291,6 +1291,25 @@ void TestHostEditing(const char* sample)
         return selected;
     };
     const auto initialSelected=checkMask(false);
+    // 通过实际Host worker、候选和预览链验证新参数，而非直接调用数据算法。
+    RoiThresholdParams grayGrow;grayGrow.mode=RoiThresholdMode::SeedGrow;grayGrow.grow=RoiGrowParams{};
+    grayGrow.grow->tolerancePercent=100;grayGrow.grow->slice=RoiGrowSlice{2,geometry.extent[4]+dimension/2};
+    std::array<double,3> seed=geometry.origin;
+    for(int r=0;r<3;++r)for(int a=0;a<3;++a)seed[r]+=geometry.direction[r*3+a]*geometry.spacing[a]*(geometry.extent[a*2]+dimension/2);
+    grayGrow.seeds={seed};RoiEditingRequest growing;growing.action=RoiEditingAction::BeginOperation;growing.operation=RoiOperationRequest{};
+    growing.operation->params=grayGrow;
+    Require(editor->SendRequest(growing).error==RoiError::Pending,"Host VG grow request not admitted");
+    pump([&]{return !editor->GetState().isComputing;});
+    const auto growState=editor->GetState();Require(growState.operation.error==RoiError::None && growState.preview,"Host VG grow candidate failed");
+    RoiMaskRequest growMaskRequest;growMaskRequest.region.size={std::size_t(dimension),std::size_t(dimension),std::size_t(dimension)};
+    const auto growMask=growState.preview->GetMaskChunk(growMaskRequest);
+    Require(growMask.error==RoiError::None && growMask.isComplete,"Host VG grow mask incomplete");
+    for(std::size_t i=0;i<growMask.values.size();++i){
+        const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
+        const bool expected=x>=dimension/4 && x<3*dimension/4 && y>=dimension/4 && y<3*dimension/4 && z==dimension/2;
+        Require(bool(growMask.values[i])==expected,"Host VG grow lost input ROI or source slice restriction");
+    }
+    Require(editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None && checkMask(false)==initialSelected,"Host grow cancel did not restore the original preview");
     RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;operation.operation=RoiOperationRequest{};operation.operation->params=RoiInvertParams{};
     Require(editor->SendRequest(operation).error==RoiError::Pending,"actual Host operation not admitted");
     pump([&]{return !editor->GetState().isComputing;});

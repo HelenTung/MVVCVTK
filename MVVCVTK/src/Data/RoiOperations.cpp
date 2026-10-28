@@ -401,6 +401,99 @@ std::function<bool(const Index&)> GrayRange(const ImageGrid3DPayload& image,cons
     default:return [&image,range](const Index& index){const auto value=GetGray(image,index);return value>=range[0] && value<=range[1];};
     }
 }
+template<class T> std::function<long double(const Index&)> GetIntegerOffsets(const ImageGrid3DPayload& image,const Index& origin) {
+    using U=std::make_unsigned_t<T>;
+    const auto rank=[](T value){U result=static_cast<U>(value);if constexpr(std::is_signed_v<T>)result^=U(1)<<(std::numeric_limits<U>::digits-1);return result;};
+    const auto first=rank(ReadInteger<T>(image.GetValues()->data()+GetOffset(image.GetGeometry(),origin)*sizeof(T)));
+    return [&image,rank,first](const Index& i){const auto value=rank(ReadInteger<T>(image.GetValues()->data()+GetOffset(image.GetGeometry(),i)*sizeof(T)));
+        return value>=first?static_cast<long double>(value-first):-static_cast<long double>(first-value);};
+}
+std::function<long double(const Index&)> GetGrayOffsets(const ImageGrid3DPayload& image,const Index& origin) {
+    // 先在整数域作差，再转浮点；MSVC的long double也是64位，不能先舍入uint64灰度。
+    switch(image.GetValueType()){
+    case ImageValueType::Int8:return GetIntegerOffsets<std::int8_t>(image,origin);case ImageValueType::UInt8:return GetIntegerOffsets<std::uint8_t>(image,origin);
+    case ImageValueType::Int16:return GetIntegerOffsets<std::int16_t>(image,origin);case ImageValueType::UInt16:return GetIntegerOffsets<std::uint16_t>(image,origin);
+    case ImageValueType::Int32:return GetIntegerOffsets<std::int32_t>(image,origin);case ImageValueType::UInt32:return GetIntegerOffsets<std::uint32_t>(image,origin);
+    case ImageValueType::Int64:return GetIntegerOffsets<std::int64_t>(image,origin);case ImageValueType::UInt64:return GetIntegerOffsets<std::uint64_t>(image,origin);
+    default:{const auto first=GetGray(image,origin);return [&image,first](const Index& i){return static_cast<long double>(GetGray(image,i))-first;};}
+    }
+}
+std::vector<DataRevisionRef> GetGrowInputs(const RoiThresholdParams& params) {
+    std::vector<DataRevisionRef> refs;
+    if(params.grow){if(params.grow->domain)refs.push_back(*params.grow->domain);
+        refs.insert(refs.end(),params.grow->excludedRois.begin(),params.grow->excludedRois.end());}
+    return refs;
+}
+Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,
+    const RoiReadSnapshot& target,const RoiThresholdParams& params,const RoiOperationRequest& request)
+{
+    const auto& p=*params.grow;const auto& grid=image.GetGeometry();
+    Require(p.mode==RoiGrowMode::Static || p.mode==RoiGrowMode::Dynamic || p.mode==RoiGrowMode::Adaptive,RoiError::InvalidRequest,"Invalid ROI grow mode.");
+    Require(std::isfinite(p.tolerancePercent) && p.tolerancePercent>=0 && p.tolerancePercent<=100,RoiError::InvalidRequest,"ROI grow tolerance must be a percentage in [0,100].");
+    Require(!p.maximumRadiusMm || (std::isfinite(*p.maximumRadiusMm) && *p.maximumRadiusMm>=0),RoiError::InvalidRequest,"ROI grow radius must be finite and nonnegative.");
+    Require(!p.slice || (p.slice->axis<3 && p.slice->index>=grid.extent[p.slice->axis*2] && p.slice->index<=grid.extent[p.slice->axis*2+1]),RoiError::InvalidRequest,"ROI grow slice is outside the source grid.");
+    Require(p.mode!=RoiGrowMode::Adaptive || (p.localRadiusVoxels>0 && p.localRadiusVoxels<=unsigned(INT_MAX)),RoiError::InvalidRequest,"Adaptive grow needs a positive local radius.");
+    const auto query=[&](const RoiReadSnapshot& read){if(!read)return std::shared_ptr<const RoiQuery>{};auto result=read->GetQuery();Require(result.error==RoiError::None && bool(result.query),result.error==RoiError::None?RoiError::Unavailable:result.error,"ROI grow query is unavailable.");return std::shared_ptr<const RoiQuery>(std::move(result.query));};
+    const auto input=query(target);
+    const auto domain=p.domain?query(GetRead(graph,*p.domain,request.source)):std::shared_ptr<const RoiQuery>{};
+    std::vector<std::shared_ptr<const RoiQuery>> excluded;
+    for(const auto& ref:p.excludedRois){CheckCancel(request);excluded.push_back(query(GetRead(graph,ref,request.source)));}
+    long double minimum=INFINITY,maximum=-INFINITY;std::function<long double(const Index&)> dataOffsets;
+    // 百分比基于整个有效数据集，不随允许ROI或本次选中成员改变。
+    ForCells(image,request,[&](const Index& i){if(!dataOffsets)dataOffsets=GetGrayOffsets(image,i);const auto value=dataOffsets(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"ROI grow data set has undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
+    Require(std::isfinite(minimum) && std::isfinite(maximum),RoiError::InvalidGeometry,"ROI grow data set is empty.");
+    const long double tolerance=maximum*(p.tolerancePercent/100.)-minimum*(p.tolerancePercent/100.);
+    Require(std::isfinite(tolerance),RoiError::InvalidGeometry,"ROI grow tolerance overflows.");
+    Matrix matrix=roiIdentityMatrix;for(int r=0;r<3;++r){for(int a=0;a<3;++a)matrix[r*4+a]=grid.direction[r*3+a]*grid.spacing[a];matrix[r*4+3]=grid.origin[r];}
+    const auto inverse=Invert(matrix);const auto neighbours=GetNeighbours(params.connectivity);Cells result;
+    for(const auto& seed:params.seeds){
+        CheckCancel(request);const auto position=Transform(inverse,seed);Index start{};
+        for(int a=0;a<3;++a){const auto value=std::floor(position[a]+.5);Require(std::isfinite(value) && value>=INT_MIN && value<=INT_MAX,RoiError::InvalidGeometry,"ROI seed is invalid.");start[a]=static_cast<std::int64_t>(value);}
+        const auto allowed=[&](const Index& i){
+            if(!GetValidCell(image,i) || (p.slice && i[p.slice->axis]!=p.slice->index))return false;
+            const auto point=GetPoint(grid,i);
+            if(p.maximumRadiusMm && std::hypot(point[0]-seed[0],point[1]-seed[1],point[2]-seed[2])>*p.maximumRadiusMm)return false;
+            if((input && !input->GetContains(point)) || (domain && !domain->GetContains(point)))return false;
+            for(const auto& other:excluded)if(other->GetContains(point))return false;
+            return true;
+        };
+        Require(allowed(start),RoiError::InvalidRequest,"ROI seed is outside the grow domain.");
+        Cells grown;grown.insert(start);std::deque<Index> queue{start};std::set<Index> pending;
+        const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;long double mean=seedGray;std::size_t count=1,visited=0,considered=0;
+        const auto consider=[&](const Index& candidate){
+            if(!(considered++%1024))CheckCancel(request);
+            if(grown.count(candidate) || !allowed(candidate))return false;
+            long double reference=p.mode==RoiGrowMode::Static?seedGray:mean;
+            if(p.mode==RoiGrowMode::Adaptive){
+                reference=0;std::size_t localCount=0,localVisited=0;const auto radius=std::int64_t(p.localRadiusVoxels);
+                for(auto z=std::max<std::int64_t>(grid.extent[4],candidate[2]-radius);z<=std::min<std::int64_t>(grid.extent[5],candidate[2]+radius);++z)
+                for(auto y=std::max<std::int64_t>(grid.extent[2],candidate[1]-radius);y<=std::min<std::int64_t>(grid.extent[3],candidate[1]+radius);++y)
+                for(auto x=std::max<std::int64_t>(grid.extent[0],candidate[0]-radius);x<=std::min<std::int64_t>(grid.extent[1],candidate[0]+radius);++x){
+                    if(!(localVisited++%1024))CheckCancel(request);Index near{x,y,z};
+                    if(grown.count(near)){++localCount;reference+=(grayOffset(near)-reference)/localCount;}
+                }
+                if(!localCount)return false;
+            }
+            const auto gray=grayOffset(candidate);
+            if(std::abs(gray-reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pending.insert(candidate);return false;}
+            pending.erase(candidate);grown.insert(candidate);queue.push_back(candidate);++count;mean+=(gray-mean)/count;return true;
+        };
+        for(;;){
+            while(!queue.empty()){
+                if(!(visited++%1024))CheckCancel(request);const auto current=queue.front();queue.pop_front();
+                for(const auto& offset:neighbours)(void)consider(Add(current,offset));
+            }
+            // 均值/局部参考变化后重试尚未接纳的连通边界，不能把早期拒绝永久锁定。
+            bool changed=false;
+            for(auto it=pending.begin();it!=pending.end();){const auto candidate=*it++;changed=consider(candidate) || changed;}
+            if(!changed)break;
+        }
+        std::size_t merged=0;
+        for(const auto& row:grown.GetRows())for(const auto& run:row.second){
+            if(!(merged++%1024))CheckCancel(request);result.InsertRun({run.first,row.first[0],row.first[1]},run.second);}
+    }
+    return result;
+}
 Point Subtract(Point a,const Point& b) {for (int i=0;i<3;++i) a[i]-=b[i];return a;}
 double Dot(const Point& a,const Point& b) {return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 Point Cross(const Point& a,const Point& b) {return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};}
@@ -496,7 +589,11 @@ DataProvenance GetOperationProvenance(const RoiOperationRequest& request)
         if constexpr(std::is_same_v<T,RoiBooleanParams>){operation="boolean";text<<int(p.operation);for(const auto& operand:p.operands)text<<';'<<RevisionText(operand);}
         else if constexpr(std::is_same_v<T,RoiMorphologyParams>){operation="morphology";text<<int(p.operation)<<';'<<p.radius<<';'<<int(p.unit);}
         else if constexpr(std::is_same_v<T,RoiComponentParams>){operation="components";text<<int(p.operation)<<';'<<int(p.connectivity)<<';'<<p.minimumVolume<<';'<<p.maximumHoleVolume<<';'<<p.keepInput<<';';values(p.labels);}
-        else if constexpr(std::is_same_v<T,RoiThresholdParams>){operation=p.mode==RoiThresholdMode::SeedGrow?"seed-grow":"threshold";values(p.range);text<<';'<<int(p.connectivity)<<';';for(const auto& seed:p.seeds){values(seed);text<<';';}}
+        else if constexpr(std::is_same_v<T,RoiThresholdParams>){operation=p.mode==RoiThresholdMode::SeedGrow?"seed-grow":"threshold";values(p.range);text<<';'<<int(p.connectivity)<<';';for(const auto& seed:p.seeds){values(seed);text<<';';}
+            if(p.grow){const auto& g=*p.grow;text<<"grow;"<<int(g.mode)<<';'<<g.tolerancePercent<<';'<<g.localRadiusVoxels<<';';
+                if(g.maximumRadiusMm)text<<"radius="<<*g.maximumRadiusMm;else text<<"unlimited";text<<';';
+                if(g.slice)text<<"slice="<<g.slice->axis<<','<<g.slice->index;else text<<"3d";text<<';';
+                for(const auto& ref:GetGrowInputs(p))text<<RevisionText(ref)<<';';text<<"domain="<<(g.domain?RevisionText(*g.domain):"none")<<';';}}
         else if constexpr(std::is_same_v<T,RoiInvertParams>){operation="invert";text<<(p.domain?RevisionText(*p.domain):"source-domain");}
         else if constexpr(std::is_same_v<T,RoiClearParams>)operation="clear";
         else if constexpr(std::is_same_v<T,RoiTransformParams>){operation=p.rasterize?"transform-resample":"transform-analytic";values(p.sourceToTarget);text<<';'<<(p.targetSource?RevisionText(*p.targetSource):"same-source");}
@@ -621,6 +718,8 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     }
                 } else if constexpr (std::is_same_v<T,RoiThresholdParams>) {
                     Require((params.mode==RoiThresholdMode::Threshold && params.seeds.empty()) || (params.mode==RoiThresholdMode::SeedGrow && !params.seeds.empty()),RoiError::InvalidRequest,"Seed grow needs at least one explicit seed; threshold has no seeds.");
+                    Require(!params.grow || params.mode==RoiThresholdMode::SeedGrow,RoiError::InvalidRequest,"Grow options require SeedGrow mode.");
+                    if(params.grow){Require(image->GetComponentCount()==1,RoiError::InvalidRequest,"ROI grow requires scalar data.");add(GetVoxelDefinition(request.source,GetGrayGrowth(graph,*image,target,params,request)));return;}
                     Require(image->GetComponentCount()==1 && std::isfinite(params.range[0]) && std::isfinite(params.range[1]) && params.range[0]<=params.range[1],RoiError::InvalidRequest,"Invalid ROI gray range.");
                     const auto inRange=GrayRange(*image,params.range);
                     const bool floating=image->GetValueType()==ImageValueType::Float32 || image->GetValueType()==ImageValueType::Float64;
@@ -702,6 +801,8 @@ RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& req
             Require(selected!=entries.end(),RoiError::MissingInput,"ROI target is no longer in the catalog.");
             Require(selected->geometry==*request.target,RoiError::RevisionConflict,"ROI target changed during the operation.");
         }
+        if(const auto* gray=std::get_if<RoiThresholdParams>(&request.params))
+            for(const auto& ref:GetGrowInputs(*gray))(void)GetRead(graph,ref,request.source);
         DataTransaction tx;
         if (request.expectedSourceBinding) {
             const auto& b=*request.expectedSourceBinding;Require(b.target==request.source,RoiError::InvalidRequest,"ROI source binding does not match the operation.");
@@ -719,6 +820,7 @@ RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& req
             auto inputs=RoiEvaluator::GetInputs(roi.definition);
             if (request.target) inputs.push_back({"operation-input-0",*request.target});
             if (const auto* boolean=std::get_if<RoiBooleanParams>(&request.params)) for (std::size_t i=0;i<boolean->operands.size();++i) inputs.push_back({"operation-input-"+std::to_string(i+1),boolean->operands[i]});
+            if (const auto* gray=std::get_if<RoiThresholdParams>(&request.params)) {std::size_t i=0;for(const auto& ref:GetGrowInputs(*gray))inputs.push_back({"operation-input-grow-"+std::to_string(i++),ref});}
             if (const auto* mesh=std::get_if<RoiMeshParams>(&request.params)) inputs.push_back({"operation-mesh",mesh->mesh});
             if (const auto* invert=std::get_if<RoiInvertParams>(&request.params);invert && invert->domain)inputs.push_back({"operation-input-domain",*invert->domain});
             tx.outputs.push_back({ref.entityId,ref.generation-1,DataTypes::roiGeometry,std::move(inputs),std::make_shared<const RoiGeometryPayload>(roi.definition),GetOperationProvenance(request)});

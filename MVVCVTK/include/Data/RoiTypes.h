@@ -184,11 +184,28 @@ struct RoiComponentParams final {
     bool keepInput = true;
 };
 enum class RoiThresholdMode : std::uint8_t { Threshold, SeedGrow };
+enum class RoiGrowMode : std::uint8_t { Static, Dynamic, Adaptive };
+struct RoiGrowSlice final {
+    unsigned axis = 2; // 源网格索引轴，不是世界坐标轴。
+    int index = 0;
+};
+struct RoiGrowParams final {
+    RoiGrowMode mode = RoiGrowMode::Static;
+    double tolerancePercent = 25; // 有效数据集灰度最大值减最小值的百分比，[0,100]。
+    std::optional<double> maximumRadiusMm; // 每个种子球的物理半径；缺省不限。
+    std::optional<RoiGrowSlice> slice; // 缺省3D；启用后种子必须在指定索引切片。
+    std::optional<DataRevisionRef> domain; // Stay in ROI；与请求自身input/target求交。
+    std::vector<DataRevisionRef> excludedRois; // Host冻结的可见ROI修订；不隐式读取可见性。
+    unsigned localRadiusVoxels = 1; // Adaptive在已生长区域中的局部立方邻域。
+};
 struct RoiThresholdParams final {
     RoiThresholdMode mode=RoiThresholdMode::Threshold;
     std::array<double,2> range{};
     std::vector<std::array<double,3>> seeds; // 连通生长的源物理坐标种子；阈值模式必须为空
     RoiConnectivity connectivity = RoiConnectivity::Faces;
+    // 缺省保留旧SeedGrow的绝对range行为；启用后range不参与生长。
+    // 多种子按给定顺序独立生长后求并，参考统计不跨种子混合。
+    std::optional<RoiGrowParams> grow;
 };
 struct RoiInvertParams final { std::optional<DataRevisionRef> domain; };
 struct RoiClearParams final {};

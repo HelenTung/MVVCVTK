@@ -196,6 +196,8 @@ QString GetParameterText(const QString& key)
         {"evaluationRoi","评价范围"},{"detectionRoi","检测候选范围"},{"parentResult","完整检测父结果"},{"parentGeneration","完整测量父结果"},{"roiPolicy","缺陷选取方式"},{"meshToRoi","网格到区域坐标变换"},{"inputRoi","已有区域"},{"roi","区域对象"},{"group","区域分组"}};
     if(regionLabels.contains(key))return regionLabels.value(key);
     static const QHash<QString,QString> operationLabels{{"selectionMode","区域作用方式"},{"planeToSource","轮廓平面到源坐标变换"},{"sourceToView","冻结源到视图变换"},{"viewToClip","冻结投影变换"},{"depthMM","有限深度（毫米）"},{"contours","轮廓环与孔"},{"pathMM","画笔路径（源坐标毫米）"},{"isSliceBrush","限制到切片厚度"},{"outputMode","输出区域方式"},{"operands","操作数区域"},{"radiusUnit","半径单位"},{"connectivity","邻接方式"},{"minimumVolumeMM3","最小分量体积（立方毫米）"},{"maximumHoleVolumeMM3","最大填孔体积（零表示全部）"},{"componentLabels","保留的分量标签"},{"keepInput","保留原区域"},{"grayRange","闭区间灰度范围"},{"seedsMM","生长种子（源坐标毫米）"},{"domainRoi","反选允许域"},{"rasterize","显式按目标网格重采样"},{"sourceToTarget","源到目标坐标变换"},{"targetSource","目标源修订"},{"meshToSource","网格到源坐标变换"},{"inwardMM","向内厚度（毫米）"},{"outwardMM","向外厚度（毫米）"},{"hasOrientation","按内外侧分别取薄层"}};
+    static const QHash<QString,QString> growLabels{{"useVgGrowth","启用参考灰度生长"},{"growMode","参考灰度模式"},{"tolerancePercent","数据集灰度范围容差（%）"},{"limitGrowRadius","限制种子球半径"},{"maximumRadiusMM","最大球半径（毫米）"},{"isGrow2D","仅指定索引切片"},{"growSlice","源索引切片 [轴,索引]"},{"localRadiusVoxels","自适应局部半径（体素）"},{"stayRoi","限制在已有区域"},{"excludedRois","排除区域"},{"avoidVisibleRois","避开其他可见区域"}};
+    if(growLabels.contains(key))return growLabels.value(key);
     if(operationLabels.contains(key))return operationLabels.value(key);
     if(key=="generation")return "正式表面结果修订（留空使用当前结果）";
     if(key=="objectIndex")return "表面对象编号";
@@ -358,7 +360,7 @@ QString GetParameterHelp(const QString& key)
 ParameterChoices GetParameterChoices(const QString& module, const QString& key)
 {
     if (key.endsWith("Roi")) return {{"", key == "protectionRoi" ? "不附加保护区域" : "全部有效数据"}};
-    if (module == "Roi" && (key == "roi" || key=="operands" || key=="domainRoi")) return {{"", key=="domainRoi"?"源有效域":"请选择正式区域"}};
+    if (module == "Roi" && (key == "roi" || key=="operands" || key=="domainRoi" || key=="stayRoi" || key=="excludedRois")) return {{"", key=="domainRoi"?"源有效域":"请选择正式区域"}};
     if (module == "Alignment") {
         if (key == "computeBackend") return {{"Cpu", "CPU"}, {"Cuda", "CUDA（显式）"}};
         if (key == "metric") return {{"UnsignedDistance", "无符号最近距离"}, {"NominalNormalProjection", "名义面法向投影"}};
@@ -403,6 +405,7 @@ ParameterChoices GetParameterChoices(const QString& module, const QString& key)
     if (module=="Roi" && key=="selectionMode") return {{"Replace","替换目标全部范围"},{"Add","添加本次选区"},{"Subtract","扣除本次选区"},{"Intersect","与本次选区求交"}};
     if (module=="Roi" && key=="outputMode") return {{"UpdateTarget","更新原区域"},{"CreateNew","建立新区域"}};
     if (module=="Roi" && key=="radiusUnit") return {{"Millimetres","毫米"},{"Voxels","索引体素"}};
+    if (module=="Roi" && key=="growMode")return {{"Static","种子灰度"},{"Dynamic","当前区域均值"},{"Adaptive","局部区域均值"}};
     if (module=="Roi" && key=="connectivity") return {{"Faces","6 邻接"},{"Full","26 邻接"}};
     if (module == "Crop" && key == "shape") return {{"Box", "盒裁剪"}, {"Plane", "平面裁剪"}, {"Sphere", "球裁剪"}, {"Cylinder", "圆柱裁剪"}};
     if (key == "viewId") return {{"primary-3d", "三维视窗"}, {"slice-top-down", "上下切片"},

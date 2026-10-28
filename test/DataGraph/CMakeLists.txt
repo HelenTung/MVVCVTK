@@ -114,3 +114,4 @@ add_test(NAME DataGraph.RoiIndexEndpoints COMMAND mvvcvtk_roi_operation_tests en
 add_test(NAME DataGraph.RoiComponentSuccessors COMMAND mvvcvtk_roi_operation_tests successors)
 add_test(NAME DataGraph.RoiFinalClipping COMMAND mvvcvtk_roi_operation_tests clipping)
 add_test(NAME DataGraph.RoiIntegerRanges COMMAND mvvcvtk_roi_operation_tests integer-range)
+add_test(NAME DataGraph.RoiVgGrowth COMMAND mvvcvtk_roi_operation_tests vg-growth)

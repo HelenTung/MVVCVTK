@@ -422,5 +422,76 @@ void IndexEndpoints() {
         Require(countOperation(f.Create(std::move(shell)),fill)==26,"endpoint fill did not distinguish cavity from exterior");
     }
 }
+void VgGrowth() {
+    GridGeometry3D grid;grid.extent={0,8,0,0,0,0};grid.dimensions={9,1,1};grid.spacing={1,1,1};
+    Fixture f(grid,{0,10,20,30,40,50,60,70,100});
+    RoiThresholdParams params;params.mode=RoiThresholdMode::SeedGrow;params.seeds={{0,0,0}};params.grow=RoiGrowParams{};
+    RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;
+    unsigned growCase=0;const auto run=[&](const RoiThresholdParams& p){++growCase;request.params=p;const auto result=f.service.SetOperation(request);
+        if(result.error!=RoiError::None || result.rois.size()!=1)throw std::runtime_error("VG gray grow case "+std::to_string(growCase)+" failed: "+std::to_string(int(result.error))+" "+result.message);return result.rois.front();};
+    // 独立一维序列：全局范围100，25%容差=25。Static停在20，均值模式停在40，局部模式停在70。
+    Require(f.Count(run(params))==3,"static reference must use seed gray and 25 percent data range");
+    params.grow->mode=RoiGrowMode::Dynamic;Require(f.Count(run(params))==5,"dynamic reference must use current region mean");
+    params.grow->mode=RoiGrowMode::Adaptive;Require(f.Count(run(params))==8,"adaptive reference must use local grown neighbours");
+    params.grow->mode=RoiGrowMode::Static;params.seeds.push_back({8,0,0});
+    Require(f.Count(run(params))==4,"multiple seeds must keep independent references");
+    params.seeds.resize(1);params.grow->maximumRadiusMm=1;
+    Require(f.Count(run(params))==2,"maximum physical radius must include the sphere boundary");
+    params.grow->maximumRadiusMm.reset();params.grow->tolerancePercent=0;
+    Require(f.Count(run(params))==1,"zero tolerance must not include a different gray value");
+
+    params.grow->tolerancePercent=100;const auto domain=f.Create({{{0,0,0},1},{{1,0,0},1},{{2,0,0},1}});
+    params.grow->domain=domain.revision;Require(f.Count(run(params))==3,"Stay in ROI must restrict growth");
+    const auto barrier=f.Create({{{1,0,0},1}});params.grow->excludedRois={barrier.revision};
+    const auto selected=run(params);Require(f.Count(selected)==1,"excluded ROI must stop connected growth");
+    const auto graph=f.store.GetDataGraph();const auto stored=graph.view->GetData(selected.revision);
+    Require(stored && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& i){return i.source==domain.revision;})
+        && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& i){return i.source==barrier.revision;}),"grow ROI dependencies were not preserved");
+    request.params=params;auto candidate=RoiService::GetOperation(graph,request);const auto before=graph.commitId;
+    params.grow->tolerancePercent=50;request.params=params;
+    Require(f.service.SetOperationCommit(request,candidate).error==RoiError::InvalidRequest && f.store.GetDataGraph().commitId==before,"prepared grow candidate accepted different parameters");
+
+    params.grow.reset();params.range={0,15};Require(f.Count(run(params))==2,"legacy absolute range grow changed by default");
+    params.grow=RoiGrowParams{};params.grow->tolerancePercent=-1;request.params=params;
+    Require(RoiService::GetOperation(f.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"invalid percentage was accepted");
+    params.grow->tolerancePercent=25;params.grow->maximumRadiusMm=NAN;request.params=params;
+    Require(RoiService::GetOperation(f.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"undefined radius was accepted");
+    params.grow->maximumRadiusMm.reset();params.mode=RoiThresholdMode::Threshold;params.seeds.clear();request.params=params;
+    Require(RoiService::GetOperation(f.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"grow options accepted outside SeedGrow");
+
+    // 高位uint64相邻灰度不能在计算差值前舍入成相同double。
+    const DataRevisionRef wide{f.store.CreateDataEntityId(),1};auto bytes=std::make_shared<std::vector<std::uint8_t>>(9*sizeof(std::uint64_t));
+    for(std::uint64_t i=0;i<9;++i){const auto value=(std::uint64_t(1)<<63)+i;std::memcpy(bytes->data()+i*sizeof(value),&value,sizeof(value));}
+    DataTransaction tx;tx.outputs={{wide.entityId,0,DataTypes::imageGrid3D,{},std::make_shared<const ImageGrid3DPayload>(grid,ImageValueType::UInt64,1,bytes)}};
+    Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"wide gray source failed");
+    params={};params.mode=RoiThresholdMode::SeedGrow;params.seeds={{0,0,0}};params.grow=RoiGrowParams{};request.source=wide;
+    request.params=params;auto wideResult=f.service.SetOperation(request);
+    Require(wideResult.error==RoiError::None && f.Count(wideResult.rois.front())==3,"percentage grow lost uint64 gray range precision");
+    params.grow->tolerancePercent=0;request.params=params;wideResult=f.service.SetOperation(request);
+    Require(wideResult.error==RoiError::None && f.Count(wideResult.rois.front())==1,"zero grow tolerance merged distinct uint64 values");
+
+    // 初次拒绝的右端30，在左支把区域均值抬到22.5后必须重新考虑。
+    GridGeometry3D branchGrid;branchGrid.extent={0,5,0,0,0,0};branchGrid.dimensions={6,1,1};branchGrid.spacing={1,1,1};
+    Fixture branch(branchGrid,{40,30,20,0,30,100});
+    const auto branchDomain=branch.Create({{{0,0,0},1},{{1,0,0},1},{{2,0,0},1},{{3,0,0},1},{{4,0,0},1}});
+    params={};params.mode=RoiThresholdMode::SeedGrow;params.seeds={{3,0,0}};params.grow=RoiGrowParams{};
+    params.grow->mode=RoiGrowMode::Dynamic;params.grow->domain=branchDomain.revision;request.source=branch.source;request.params=params;
+    const auto reconsidered=branch.service.SetOperation(request);
+    Require(reconsidered.error==RoiError::None && branch.Count(reconsidered.rois.front())==5,"dynamic grow permanently rejected a now-valid connected boundary");
+
+    grid.extent={-1,1,4,6,10,12};grid.dimensions={3,3,3};grid.spacing={1,2,3};
+    grid.origin={10,20,30};grid.direction={0,-1,0,1,0,0,0,0,1};Fixture rotated(grid,std::vector<std::uint8_t>(27,10));
+    params={};params.mode=RoiThresholdMode::SeedGrow;params.seeds={{0,20,63}};params.grow=RoiGrowParams{};
+    params.grow->slice=RoiGrowSlice{2,11};request.source=rotated.source;request.params=params;
+    auto result=rotated.service.SetOperation(request);
+    Require(result.error==RoiError::None && rotated.Count(result.rois.front())==9,"2D must use source index slice for a rotated nonzero grid");
+    params.grow->maximumRadiusMm=2;request.params=params;result=rotated.service.SetOperation(request);
+    Require(result.error==RoiError::None && rotated.Count(result.rois.front())==5,"physical sphere used voxel radius or ignored anisotropic spacing");
+    params.grow->slice=RoiGrowSlice{2,10};request.params=params;
+    Require(RoiService::GetOperation(rotated.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"off-slice seed was accepted");
+    params.grow->slice.reset();params.grow->maximumRadiusMm.reset();request.params=params;request.getCancelled=[]{return true;};
+    Require(RoiService::GetOperation(rotated.store.GetDataGraph(),request).error==RoiError::Cancelled,"grow cancellation was ignored");
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+
+}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

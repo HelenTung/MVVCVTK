@@ -386,7 +386,12 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         if(key=="maximumHoleVolumeMM3")return action=="FillHoles";
         if(key=="componentLabels")return action=="KeepSelected";
         if(key=="keepInput")return action=="Split";
-        if(key=="grayRange")return action=="Threshold" || action=="Grow";
+        const auto enabled=[&](const QString& field){const auto found=m_fields.find(field);return found!=m_fields.end() && found->second->GetValue().toBool();};
+        if(key=="useVgGrowth")return action=="Grow";
+        if(QStringList{"growMode","tolerancePercent","limitGrowRadius","isGrow2D","stayRoi","excludedRois","avoidVisibleRois","localRadiusVoxels"}.contains(key))return action=="Grow" && enabled("useVgGrowth");
+        if(key=="maximumRadiusMM")return action=="Grow" && enabled("useVgGrowth") && enabled("limitGrowRadius");
+        if(key=="growSlice")return action=="Grow" && enabled("useVgGrowth") && enabled("isGrow2D");
+        if(key=="grayRange")return action=="Threshold" || (action=="Grow" && !enabled("useVgGrowth"));
         if(key=="seedsMM")return action=="Grow";
         if(key=="domainRoi")return action=="Invert";
         if(key=="sourceToTarget" || key=="rasterize" || key=="targetSource")return action=="Transform";
