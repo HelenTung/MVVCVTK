@@ -557,5 +557,70 @@ void VgShapes() {
     rounded.roundedRectangle=RoiRoundedRectangleParams{{1,1},1.1};Require(RoiEvaluator::GetDefinitionError({f.source,{{RoiNodeKind::Primitive,rounded}}})==RoiError::InvalidGeometry,"invalid corner radius accepted");
 }
 
+void VgAdaptive() {
+    GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};
+    std::vector<std::uint8_t> values(729,0);
+    for(int z=3;z<=5;++z)for(int y=3;y<=5;++y)for(int x=3;x<=5;++x)values[std::size_t(x+9*(y+9*z))]=100;
+    Fixture f(grid,values);RoiPrimitive box;box.localToSource={3,0,0,4,0,3,0,4,0,0,3,4,0,0,0,1};
+    RoiThresholdParams params;params.mode=RoiThresholdMode::AdaptiveRectangle;params.adaptive=RoiAdaptiveParams{};params.adaptive->initialPrimitive=box;params.adaptive->isoValue=50;
+    RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;
+    const auto run=[&](Fixture& fixture,const RoiThresholdParams& p){request.source=fixture.source;request.params=p;const auto result=fixture.service.SetOperation(request);
+        if(result.error!=RoiError::None || result.rois.size()!=1)throw std::runtime_error("adaptive operation failed: "+std::to_string(int(result.error))+" "+result.message);return result.rois.front();};
+    params.adaptive->iterations=0;Require(f.Count(run(f,params))==343,"zero adaptive depth must retain the initial 7-cube");
+    params.adaptive->iterations=1;Require(f.Count(run(f,params))==125,"one boundary iteration must leave a 5-cube");
+    params.adaptive->iterations=16;const auto core=run(f,params);Require(f.Count(core)==27,"adaptive iso boundary did not converge to the material cube");
+    const auto read=f.Read(core);for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x)
+        Require(read->GetContains({double(x),double(y),double(z)})==(x>=3 && x<=5 && y>=3 && y<=5 && z>=3 && z<=5),"adaptive rectangle differs from the independent cube truth");
+
+    // 等值面仍按原生整数比较，不将2^63-1先舍入为2^63。
+    const DataRevisionRef wide{f.store.CreateDataEntityId(),1};auto raw=std::make_shared<std::vector<std::uint8_t>>(729*sizeof(std::uint64_t));
+    for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){const std::uint64_t value=(std::uint64_t(1)<<63)-(x>=3 && x<=5 && y>=3 && y<=5 && z>=3 && z<=5?0:1);std::memcpy(raw->data()+std::size_t(x+9*(y+9*z))*sizeof(value),&value,sizeof(value));}
+    DataTransaction wideTx;wideTx.outputs={{wide.entityId,0,DataTypes::imageGrid3D,{},std::make_shared<const ImageGrid3DPayload>(grid,ImageValueType::UInt64,1,raw)}};
+    Require(f.store.SetDataCommit(wideTx).status==DataCommitStatus::Succeeded,"adaptive wide source failed");
+    const auto savedIso=params.adaptive->isoValue;params.adaptive->isoValue=std::ldexp(1.,63);request.source=wide;request.params=params;
+    const auto wideResult=f.service.SetOperation(request);Require(wideResult.error==RoiError::None && f.Count(wideResult.rois.front())==27,"adaptive iso lost a uint64 threshold boundary");params.adaptive->isoValue=savedIso;
+
+    std::vector<std::uint8_t> shell(729,0);
+    for(int z=2;z<=6;++z)for(int y=2;y<=6;++y)for(int x=2;x<=6;++x)if(x==2 || x==6 || y==2 || y==6 || z==2 || z==6)shell[std::size_t(x+9*(y+9*z))]=100;
+    shell[2+9*(4+9*4)]=0;Fixture opening(grid,shell);box.localToSource={4,0,0,4,0,4,0,4,0,0,4,4,0,0,0,1};params.adaptive->initialPrimitive=box;
+    Require(opening.Count(run(opening,params))==97,"zero void control did not penetrate the shell opening");
+    params.adaptive->voidSizeVoxels=1;Require(opening.Count(run(opening,params))==125,"void control failed to bridge the one-voxel opening");
+
+    std::vector<std::uint8_t> edge(729,0);for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=4;x<9;++x)edge[std::size_t(x+9*(y+9*z))]=100;
+    Fixture step(grid,edge);RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.localToSource[11]=4;contour.contours={{{2.5,2},{6,2},{6,6},{2.5,6}}};
+    params={};params.mode=RoiThresholdMode::AdaptivePolygon;params.adaptive=RoiAdaptiveParams{};params.adaptive->initialPrimitive=contour;
+    const auto snapped=run(step,params);const auto polygon=step.Read(snapped);
+    Require(!polygon->GetContains({2.75,4,4}) && polygon->GetContains({3.25,4,4}) && step.Count(snapped)==20,"polygon did not snap its left boundary to the local gradient peak");
+    params.adaptive->smoothing=1;Require(step.Read(run(step,params))->GetContains({2.75,4,4}),"high stiffness did not preserve the initial control line");
+    std::vector<std::uint8_t> adjacent(729,0);for(int y=0;y<9;++y)for(int x=4;x<9;++x)adjacent[std::size_t(x+9*(y+9*5))]=100;
+    Fixture otherSlice(grid,adjacent);params.adaptive->smoothing=0;params.adaptive->searchDistanceMm=2;
+    Require(otherSlice.Read(run(otherSlice,params))->GetContains({2.75,4,4}),"2D adaptive curve incorrectly snapped to an edge in a neighbouring slice");
+    params.adaptive->searchDistanceMm=1;
+    params.mode=RoiThresholdMode::AdaptiveLine;params.adaptive->smoothing=0;params.adaptive->lineRadiusMm=.6;contour.contours={{{2.5,2},{2.5,6}}};params.adaptive->initialPrimitive=contour;
+    const auto line=run(step,params);Require(step.Count(line)==5,"adaptive line selected the wrong snapped stroke width");
+    const auto lineRead=step.Read(line);for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x)
+        Require(lineRead->GetContains({double(x),double(y),double(z)})==(x==3 && y>=2 && y<=6 && z==4),"adaptive line differs from the independent one-column stroke");
+    params.adaptive->edgeThreshold=1000;Require(step.Count(run(step,params))==10,"edge threshold failed to reject weak edge snapping");
+
+    std::vector<std::uint8_t> plane(729,100);for(int z=0;z<9;++z)for(int y=0;y<9;++y)plane[4+9*(y+9*z)]=0;
+    Fixture planar(grid,plane);params={};params.mode=RoiThresholdMode::Crack;params.seeds={{4,4,4}};params.crack=RoiCrackParams{};params.crack->qualityThreshold=.25;
+    params.crack->type=RoiCrackType::Planar;Require(planar.Count(run(planar,params))==81,"planar criterion failed on a dark plane");
+    params.crack->type=RoiCrackType::Linear;Require(planar.Count(run(planar,params))==1,"linear criterion incorrectly accepted a planar gradient tensor");
+    params.crack->type=RoiCrackType::Free;Require(planar.Count(run(planar,params))==81,"free crack criterion lost the connected dark plane");
+    std::vector<std::uint8_t> tube(729,100);for(int z=0;z<9;++z)tube[4+9*(4+9*z)]=0;Fixture linear(grid,tube);
+    params.crack->type=RoiCrackType::Linear;Require(linear.Count(run(linear,params))==9,"linear criterion failed on a dark channel");
+    params.crack->type=RoiCrackType::Planar;Require(linear.Count(run(linear,params))==1,"planar criterion incorrectly accepted a line tensor");
+    params.crack->type=RoiCrackType::Linear;params.crack->indexBounds=std::array<int,6>{4,4,4,4,2,6};
+    const auto seed=linear.Create({{{4,4,4},1}});params.crack->seedRoi=seed.revision;params.seeds.clear();const auto limited=run(linear,params);
+    Require(linear.Count(limited)==5,"crack limiting box did not use inclusive source indices");
+    const auto stored=linear.store.GetDataGraph().view->GetData(limited.revision);
+    Require(stored && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& input){return input.source==seed.revision;}),"crack seed ROI was not retained as an input");
+    request.source=linear.source;request.params=params;const auto before=linear.store.GetDataGraph().commitId;auto prepared=RoiService::GetOperation(linear.store.GetDataGraph(),request);
+    params.crack->qualityThreshold=.5;request.params=params;
+    Require(linear.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest && linear.store.GetDataGraph().commitId==before,"crack candidate accepted altered quality controls");
+    unsigned checkpoints=0;request.getCancelled=[&]{return ++checkpoints>3;};
+    Require(RoiService::GetOperation(linear.store.GetDataGraph(),request).error==RoiError::Cancelled && checkpoints>3,"crack did not cancel during bounded work");
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+
+}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

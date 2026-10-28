@@ -383,7 +383,7 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         if(key=="roi" || key=="outputMode")return true;
         if(key=="operands")return QStringList{"Union","Intersection","Difference","Merge"}.contains(action);
         if(key=="radius" || key=="radiusUnit" || key=="kernelShape")return QStringList{"Dilate","Erode","Open","Close"}.contains(action);
-        if(key=="connectivity")return QStringList{"RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Grow"}.contains(action);
+        if(key=="connectivity")return QStringList{"RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Grow","Crack"}.contains(action);
         if(key=="minimumVolumeMM3")return action=="RemoveSmall";
         if(key=="maximumHoleVolumeMM3")return action=="FillHoles";
         if(key=="componentLabels")return action=="KeepSelected";
@@ -394,7 +394,12 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         if(key=="maximumRadiusMM")return action=="Grow" && enabled("useVgGrowth") && enabled("limitGrowRadius");
         if(key=="growSlice")return action=="Grow" && enabled("useVgGrowth") && enabled("isGrow2D");
         if(key=="grayRange")return action=="Threshold" || (action=="Grow" && !enabled("useVgGrowth"));
-        if(key=="seedsMM")return action=="Grow";
+        if(key=="seedsMM")return action=="Grow" || action=="Crack";
+        if(key=="adaptiveIso" || key=="adaptiveIterations" || key=="voidSizeVoxels")return action=="AdaptiveRectangle";
+        if(key=="searchDistanceMM" || key=="edgeThreshold" || key=="edgeSmoothing")return action=="AdaptivePolygon" || action=="AdaptiveLine";
+        if(key=="lineRadiusMM")return action=="AdaptiveLine";
+        if(key=="crackType" || key=="crackQuality" || key=="limitCrackBox" || key=="seedRoi")return action=="Crack";
+        if(key=="crackBounds")return action=="Crack" && enabled("limitCrackBox");
         if(key=="domainRoi")return action=="Invert";
         if(key=="sourceToTarget" || key=="rasterize" || key=="targetSource")return action=="Transform";
         if(key=="mesh" || key=="meshToSource")return action=="SurfaceInterior" || action=="SurfaceLayer";

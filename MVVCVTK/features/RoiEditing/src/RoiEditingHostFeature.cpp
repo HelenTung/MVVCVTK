@@ -749,6 +749,7 @@ public:
         if(const auto* p=std::get_if<RoiMeshParams>(&m_operation->params))add(p->mesh,"operation-mesh-");
         if(const auto* p=std::get_if<RoiThresholdParams>(&m_operation->params);p && p->grow){
             if(p->grow->domain)add(*p->grow->domain,"operation-input-grow-");for(const auto& ref:p->grow->excludedRois)add(ref,"operation-input-grow-");}
+        if(const auto* p=std::get_if<RoiThresholdParams>(&m_operation->params);p && p->crack && p->crack->seedRoi)add(*p->crack->seedRoi,"operation-input-crack-");
         m_request.provenance=m_state.operation.provenance;
     }
     void SetHistory(){
@@ -791,6 +792,7 @@ public:
         if(const auto* p=std::get_if<RoiThresholdParams>(&request.params);p && p->grow){
             const auto add=[&](const DataRevisionRef& ref){refs.push_back(ref);addRead(m_data->GetRoi(graph,ref,request.source).roi);};
             if(p->grow->domain)add(*p->grow->domain);for(const auto& ref:p->grow->excludedRois)add(ref);}
+        if(const auto* p=std::get_if<RoiThresholdParams>(&request.params);p && p->crack && p->crack->seedRoi){refs.push_back(*p->crack->seedRoi);addRead(m_data->GetRoi(graph,*p->crack->seedRoi,request.source).roi);}
         if(const auto* p=std::get_if<RoiTransformParams>(&request.params);p && p->targetSource)refs.push_back(*p->targetSource);
         auto started=FeatureInternal::StartInputReads(graph,refs,"roi-operation-reader");if(!started){m_state.isComputing=false;m_state.operation.error=m_state.error=RoiError::Unavailable;return;}
         const auto readers=std::make_shared<const FeatureInternal::InputReads>(std::move(*started));

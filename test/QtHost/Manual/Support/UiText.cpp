@@ -94,7 +94,7 @@ QString GetActionText(const QString& module, const QString& action)
     if(action=="PrepareRoi")return "选用已有区域";
     if(action=="OpenCrop")return "进入裁剪";
     if(module=="Roi"){
-        static const QHash<QString,QString> names{{"Union","并集"},{"Intersection","交集"},{"Difference","差集"},{"Merge","合并为新区域"},{"Dilate","膨胀"},{"Erode","腐蚀"},{"Open","开运算"},{"Close","闭运算"},{"RemoveSmall","删除小分量"},{"KeepLargest","保留最大分量"},{"KeepSelected","保留指定分量"},{"Split","拆分区域"},{"FillHoles","填孔"},{"Threshold","灰度选区"},{"Grow","连通生长"},{"Invert","反选"},{"Transform","变换或跨源复制"},{"SurfaceInterior","闭合表面内部"},{"SurfaceLayer","表面薄层"},{"ApplySelection","应用当前选区"},{"ApplyOperation","应用当前运算"},{"CancelOperation","取消当前运算"},{"Undo","撤销"},{"Redo","重做"},{"DrawRectangle2D","切片矩形"},{"DrawCircle2D","切片圆形"},{"DrawEllipse2D","切片椭圆"},{"DrawContour2D","切片绘制轮廓"},{"DrawBrush2D","切片画笔"},{"DrawContour3D","三维体积圈选"},{"DrawBrush3D","三维可见表面画笔"},{"PickSeed","点击添加种子"},{"EditControlPoint","拖动区域控制点"},{"EndDrawing","结束绘制"},{"Remove","删除区域"}};
+        static const QHash<QString,QString> names{{"Union","并集"},{"Intersection","交集"},{"Difference","差集"},{"Merge","合并为新区域"},{"Dilate","膨胀"},{"Erode","腐蚀"},{"Open","开运算"},{"Close","闭运算"},{"RemoveSmall","删除小分量"},{"KeepLargest","保留最大分量"},{"KeepSelected","保留指定分量"},{"Split","拆分区域"},{"FillHoles","填孔"},{"Threshold","灰度选区"},{"Grow","连通生长"},{"AdaptiveRectangle","自适应矩形"},{"AdaptivePolygon","自适应多边形"},{"AdaptiveLine","自适应线"},{"Crack","暗裂纹分割"},{"Invert","反选"},{"Transform","变换或跨源复制"},{"SurfaceInterior","闭合表面内部"},{"SurfaceLayer","表面薄层"},{"ApplySelection","应用当前选区"},{"ApplyOperation","应用当前运算"},{"CancelOperation","取消当前运算"},{"Undo","撤销"},{"Redo","重做"},{"DrawRectangle2D","切片矩形"},{"DrawCircle2D","切片圆形"},{"DrawEllipse2D","切片椭圆"},{"DrawContour2D","切片绘制轮廓"},{"DrawBrush2D","切片画笔"},{"DrawContour3D","三维体积圈选"},{"DrawBrush3D","三维可见表面画笔"},{"PickSeed","点击添加种子"},{"EditControlPoint","拖动区域控制点"},{"EndDrawing","结束绘制"},{"Remove","删除区域"}};
         const auto found=names.find(action);if(found!=names.end())return found.value();
     }
     if(action=="OpenGap")return "进入孔隙分析";
@@ -200,6 +200,8 @@ QString GetParameterText(const QString& key)
     if(key=="kernelShape")return "结构元形状";
     if(key=="cornerRadiusMM")return "圆角半径（局部毫米）";
     if(key=="roundedSizeMM")return "矩形尺寸（局部毫米）";
+    static const QHash<QString,QString> adaptiveLabels{{"adaptiveIso","等值面灰度"},{"adaptiveIterations","边界搜索迭代次数"},{"voidSizeVoxels","跨越空隙尺度（体素）"},{"searchDistanceMM","边缘搜索距离（毫米）"},{"edgeThreshold","物理灰度梯度阈值"},{"edgeSmoothing","控制折线刚度（0至1）"},{"lineRadiusMM","线半宽（毫米）"},{"crackType","裂纹梯度准则"},{"crackQuality","质量代价上限（项目归一化）"},{"limitCrackBox","限制裂纹索引框"},{"crackBounds","索引框[minX,maxX,minY,maxY,minZ,maxZ]"},{"seedRoi","裂纹种子区域"}};
+    if(adaptiveLabels.contains(key))return adaptiveLabels.value(key);
     if(growLabels.contains(key))return growLabels.value(key);
     if(operationLabels.contains(key))return operationLabels.value(key);
     if(key=="generation")return "正式表面结果修订（留空使用当前结果）";
@@ -362,6 +364,7 @@ QString GetParameterHelp(const QString& key)
 }
 ParameterChoices GetParameterChoices(const QString& module, const QString& key)
 {
+    if(module=="Roi" && key=="seedRoi")return {{"","使用当前草稿或显式种子"}};
     if (key.endsWith("Roi")) return {{"", key == "protectionRoi" ? "不附加保护区域" : "全部有效数据"}};
     if (module == "Roi" && (key == "roi" || key=="operands" || key=="domainRoi" || key=="stayRoi" || key=="excludedRois")) return {{"", key=="domainRoi"?"源有效域":"请选择正式区域"}};
     if (module == "Alignment") {
@@ -408,6 +411,7 @@ ParameterChoices GetParameterChoices(const QString& module, const QString& key)
     if (module=="Roi" && key=="selectionMode") return {{"Replace","替换目标全部范围"},{"Add","添加本次选区"},{"Subtract","扣除本次选区"},{"Intersect","与本次选区求交"}};
     if (module=="Roi" && key=="outputMode") return {{"UpdateTarget","更新原区域"},{"CreateNew","建立新区域"}};
     if (module=="Roi" && key=="radiusUnit") return {{"Millimetres","毫米"},{"Voxels","索引体素"}};
+    if (module=="Roi" && key=="crackType")return {{"Free","无方向限制"},{"Planar","面状裂纹"},{"Linear","线状裂纹"}};
     if (module=="Roi" && key=="kernelShape")return {{"Sphere","球 / 物理椭球核"},{"Box","立方体核"}};
     if (module=="Roi" && key=="growMode")return {{"Static","种子灰度"},{"Dynamic","当前区域均值"},{"Adaptive","局部区域均值"}};
     if (module=="Roi" && key=="connectivity") return {{"Faces","6 邻接"},{"Full","26 邻接"}};

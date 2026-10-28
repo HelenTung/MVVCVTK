@@ -193,7 +193,7 @@ struct RoiComponentParams final {
     std::vector<std::uint32_t> labels;
     bool keepInput = true;
 };
-enum class RoiThresholdMode : std::uint8_t { Threshold, SeedGrow };
+enum class RoiThresholdMode : std::uint8_t { Threshold, SeedGrow, AdaptiveRectangle, AdaptivePolygon, AdaptiveLine, Crack };
 enum class RoiGrowMode : std::uint8_t { Static, Dynamic, Adaptive };
 struct RoiGrowSlice final {
     unsigned axis = 2; // 源网格索引轴，不是世界坐标轴。
@@ -208,14 +208,33 @@ struct RoiGrowParams final {
     std::vector<DataRevisionRef> excludedRois; // Host冻结的可见ROI修订；不隐式读取可见性。
     unsigned localRadiusVoxels = 1; // Adaptive在已生长区域中的局部立方邻域。
 };
+struct RoiAdaptiveParams final {
+    std::optional<RoiPrimitive> initialPrimitive; // 缺省读取请求input/target的单一绘制图元。
+    double isoValue = 0;
+    unsigned iterations = 16; // Rectangle边界剥离次数；0保留初始区域。
+    double voidSizeVoxels = 0; // Rectangle在搜索前闭合不超过该尺度的窄开口。
+    double searchDistanceMm = 1;
+    double edgeThreshold = 0; // 源物理坐标中的灰度梯度幅值。
+    double smoothing = 0; // [0,1]；1保持原控制折线，0完全采用梯度吸附。
+    double lineRadiusMm = .5;
+};
+enum class RoiCrackType : std::uint8_t { Planar, Linear, Free };
+struct RoiCrackParams final {
+    RoiCrackType type = RoiCrackType::Free;
+    double qualityThreshold = .5; // 项目归一化代价上限[0,1]，不是灰度或VG默认值。
+    std::optional<std::array<int,6>> indexBounds; // 源索引含端点限制框；缺省完整源域。
+    std::optional<DataRevisionRef> seedRoi; // 额外种子ROI；也可用请求种子或已有input/target。
+};
 struct RoiThresholdParams final {
     RoiThresholdMode mode=RoiThresholdMode::Threshold;
     std::array<double,2> range{};
-    std::vector<std::array<double,3>> seeds; // 连通生长的源物理坐标种子；阈值模式必须为空
+    std::vector<std::array<double,3>> seeds; // 连通生长的源物理坐标种子；Crack也可使用；Threshold/Adaptive模式必须为空
     RoiConnectivity connectivity = RoiConnectivity::Faces;
     // 缺省保留旧SeedGrow的绝对range行为；启用后range不参与生长。
     // 多种子按给定顺序独立生长后求并，参考统计不跨种子混合。
     std::optional<RoiGrowParams> grow;
+    std::optional<RoiAdaptiveParams> adaptive;
+    std::optional<RoiCrackParams> crack;
 };
 struct RoiInvertParams final { std::optional<DataRevisionRef> domain; };
 struct RoiClearParams final {};

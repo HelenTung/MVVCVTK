@@ -1345,6 +1345,34 @@ void TestHostEditing(const char* sample)
         Require(bool(growMask.values[i])==expected,"Host VG grow lost input ROI or source slice restriction");
     }
     Require(editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None && checkMask(false)==initialSelected,"Host grow cancel did not restore the original preview");
+    RoiThresholdParams adaptive;adaptive.mode=RoiThresholdMode::AdaptiveRectangle;adaptive.adaptive=RoiAdaptiveParams{};
+    adaptive.adaptive->isoValue=std::numeric_limits<double>::max();adaptive.adaptive->iterations=1;
+    RoiEditingRequest adapt;adapt.action=RoiEditingAction::BeginOperation;adapt.operation=RoiOperationRequest{};adapt.operation->params=adaptive;
+    Require(editor->SendRequest(adapt).error==RoiError::Pending,"Host adaptive rectangle was not admitted");
+    pump([&]{return !editor->GetState().isComputing;});
+    const auto adaptiveState=editor->GetState();Require(adaptiveState.operation.error==RoiError::None && adaptiveState.preview,"Host adaptive candidate failed");
+    const auto adaptiveMask=adaptiveState.preview->GetMaskChunk(growMaskRequest);
+    Require(adaptiveMask.error==RoiError::None && adaptiveMask.isComplete,"Host adaptive mask incomplete");
+    for(std::size_t i=0;i<adaptiveMask.values.size();++i){const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
+        const bool expected=x>=dimension/4+1 && x<3*dimension/4-1 && y>=dimension/4+1 && y<3*dimension/4-1 && z>=dimension/4+1 && z<3*dimension/4-1;
+        Require(bool(adaptiveMask.values[i])==expected,"Host adaptive depth differs from one independently removed boundary layer");}
+    Require(editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None && checkMask(false)==initialSelected,"Host adaptive cancel failed");
+
+    RoiRequest seedArea;seedArea.definition.source=geometry.dataRevision;seedArea.metadata.name="裂纹种子";
+    RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin=seed;sphere.radius=std::min({geometry.spacing[0],geometry.spacing[1],geometry.spacing[2]})*.1;
+    seedArea.definition.nodes={{RoiNodeKind::Primitive,sphere}};const auto seedResult=session.SetRoi(seedArea);Require(seedResult.error==RoiError::None && seedResult.roi,"Host crack seed ROI failed");
+    RoiThresholdParams crack;crack.mode=RoiThresholdMode::Crack;crack.crack=RoiCrackParams{};crack.crack->seedRoi=seedResult.roi->revision;crack.crack->qualityThreshold=1;
+    std::array<int,6> limits{};for(int a=0;a<3;++a){limits[a*2]=geometry.extent[a*2]+dimension/4-1;limits[a*2+1]=geometry.extent[a*2]+3*dimension/4;}crack.crack->indexBounds=limits;
+    RoiEditingRequest segment;segment.action=RoiEditingAction::BeginOperation;segment.operation=RoiOperationRequest{};segment.operation->params=crack;
+    Require(editor->SendRequest(segment).error==RoiError::Pending,"Host crack operation not admitted");
+    pump([&]{return !editor->GetState().isComputing;});
+    const auto crackState=editor->GetState();Require(crackState.operation.error==RoiError::None && crackState.preview,"Host crack candidate failed");
+    const auto crackMask=crackState.preview->GetMaskChunk(growMaskRequest);Require(crackMask.error==RoiError::None && crackMask.isComplete,"Host crack mask incomplete");
+    for(std::size_t i=0;i<crackMask.values.size();++i){const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
+        const bool expected=x>=dimension/4-1 && x<=3*dimension/4 && y>=dimension/4-1 && y<=3*dimension/4 && z>=dimension/4-1 && z<=3*dimension/4;
+        Require(bool(crackMask.values[i])==expected,"Host crack incorrectly restricted growth to the seed draft instead of the explicit limit box");}
+    Require(editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None && checkMask(false)==initialSelected,"Host crack cancel failed");
+
     RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;operation.operation=RoiOperationRequest{};operation.operation->params=RoiInvertParams{};
     Require(editor->SendRequest(operation).error==RoiError::Pending,"actual Host operation not admitted");
     pump([&]{return !editor->GetState().isComputing;});

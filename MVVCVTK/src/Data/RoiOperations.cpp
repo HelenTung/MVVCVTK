@@ -433,10 +433,11 @@ std::function<long double(const Index&)> GetGrayOffsets(const ImageGrid3DPayload
     default:{const auto first=GetGray(image,origin);return [&image,first](const Index& i){return static_cast<long double>(GetGray(image,i))-first;};}
     }
 }
-std::vector<DataRevisionRef> GetGrowInputs(const RoiThresholdParams& params) {
+std::vector<DataRevisionRef> GetThresholdInputs(const RoiThresholdParams& params) {
     std::vector<DataRevisionRef> refs;
     if(params.grow){if(params.grow->domain)refs.push_back(*params.grow->domain);
         refs.insert(refs.end(),params.grow->excludedRois.begin(),params.grow->excludedRois.end());}
+    if(params.crack && params.crack->seedRoi)refs.push_back(*params.crack->seedRoi);
     return refs;
 }
 Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,
@@ -512,6 +513,153 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
 Point Subtract(Point a,const Point& b) {for (int i=0;i<3;++i) a[i]-=b[i];return a;}
 double Dot(const Point& a,const Point& b) {return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 Point Cross(const Point& a,const Point& b) {return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};}
+Matrix GetSourceMatrix(const GridGeometry3D& grid){
+    Matrix matrix=roiIdentityMatrix;for(int r=0;r<3;++r){for(int a=0;a<3;++a)matrix[r*4+a]=grid.direction[r*3+a]*grid.spacing[a];matrix[r*4+3]=grid.origin[r];}return matrix;
+}
+Point GetGrayGradient(const ImageGrid3DPayload& image,const Matrix& sourceToIndex,const Index& i){
+    const auto gray=GetGrayOffsets(image,i);Point derivatives{},gradient{};
+    for(int axis=0;axis<3;++axis){Index first=i,last=i;--first[axis];++last[axis];const bool low=GetValidCell(image,first),high=GetValidCell(image,last);
+        derivatives[axis]=static_cast<double>(low && high?(gray(last)-gray(first))*.5:high?gray(last):low?-gray(first):0);
+        Require(std::isfinite(derivatives[axis]),RoiError::InvalidGeometry,"Gradient has undefined gray values.");}
+    for(int r=0;r<3;++r)for(int a=0;a<3;++a)gradient[r]+=sourceToIndex[a*4+r]*derivatives[a];
+    Require(std::all_of(gradient.begin(),gradient.end(),[](double value){return std::isfinite(value);}),RoiError::InvalidGeometry,"Physical gradient overflows.");return gradient;
+}
+RoiPrimitive GetAdaptiveInitial(const RoiReadSnapshot& input,const RoiAdaptiveParams& params){
+    if(params.initialPrimitive)return *params.initialPrimitive;
+    Require(input && input->GetDefinition().nodes.size()==1 && input->GetDefinition().nodes.front().kind==RoiNodeKind::Primitive,RoiError::MissingInput,"Adaptive tools need one explicit initial primitive.");
+    return input->GetDefinition().nodes.front().primitive;
+}
+Cells GetAdaptiveRectangle(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const RoiAdaptiveParams& params,const RoiOperationRequest& request){
+    Require(std::isfinite(params.isoValue) && std::isfinite(params.voidSizeVoxels) && params.voidSizeVoxels>=0,RoiError::InvalidRequest,"Invalid adaptive rectangle parameters.");
+    const auto primitive=GetAdaptiveInitial(input,params);Require(primitive.shape==RoiShape::Box,RoiError::UnsupportedRoi,"Adaptive rectangle needs a Box.");
+    const auto preview=RoiEvaluator::GetPreview(graph,{request.source,{{RoiNodeKind::Primitive,primitive}}});
+    Require(preview.error==RoiError::None && preview.roi,preview.error==RoiError::None?RoiError::InvalidGeometry:preview.error,"Initial rectangle is invalid.");
+    const auto inverse=Invert(GetSourceMatrix(image.GetGeometry()));std::array<bool,3> used{};
+    for(int c=0;c<3;++c){Point column{};for(int r=0;r<3;++r)for(int k=0;k<3;++k)column[r]+=inverse[r*4+k]*primitive.localToSource[k*4+c];
+        const auto axis=std::size_t(std::max_element(column.begin(),column.end(),[](double a,double b){return std::abs(a)<std::abs(b);})-column.begin());
+        const double scale=std::abs(column[axis]);Require(scale>0 && !used[axis],RoiError::UnsupportedRoi,"Rectangle must be parallel to the source grid.");used[axis]=true;
+        for(int r=0;r<3;++r)if(std::size_t(r)!=axis)Require(std::abs(column[r])<=scale*1e-10,RoiError::UnsupportedRoi,"Rectangle must be parallel to the source grid.");}
+    auto cells=GetCells(image,preview.roi,request);Cells protectedCells;std::size_t visited=0;
+    const auto foreground=GrayRange(image,{params.isoValue,std::numeric_limits<double>::max()});
+    for(const auto& i:cells){if(!(visited++%1024))CheckCancel(request);const auto gray=GetGray(image,i);Require(std::isfinite(gray),RoiError::InvalidGeometry,"Adaptive domain has undefined gray values.");if(foreground(i))protectedCells.insert(i);}
+    if(params.voidSizeVoxels>0){RoiMorphologyParams close;close.radius=std::ceil(params.voidSizeVoxels*.5);close.unit=RoiRadiusUnit::Voxels;close.kernel=RoiMorphologyKernel::Box;
+        const auto kernel=GetKernel(image.GetGeometry(),close,request);protectedCells=Morph(Morph(protectedCells,kernel,true,request),kernel,false,request);}
+    const auto neighbours=GetNeighbours(RoiConnectivity::Faces);
+    for(unsigned step=0;step<params.iterations;++step){CheckCancel(request);std::vector<Index> removed;
+        for(const auto& i:cells){if(!(visited++%1024))CheckCancel(request);if(protectedCells.count(i))continue;
+            if(std::any_of(neighbours.begin(),neighbours.end(),[&](const Index& d){return !cells.count(Add(i,d));}))removed.push_back(i);}
+        if(removed.empty())break;for(const auto& i:removed){if(!(visited++%1024))CheckCancel(request);cells.erase(i);}}
+    return cells;
+}
+RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const RoiAdaptiveParams& params,bool line,const RoiOperationRequest& request){
+    Require(std::isfinite(params.searchDistanceMm) && params.searchDistanceMm>=0 && std::isfinite(params.edgeThreshold) && params.edgeThreshold>=0
+        && std::isfinite(params.smoothing) && params.smoothing>=0 && params.smoothing<=1,RoiError::InvalidRequest,"Invalid adaptive edge controls.");
+    if(line)Require(std::isfinite(params.lineRadiusMm) && params.lineRadiusMm>0,RoiError::InvalidRequest,"Adaptive line radius must be positive.");
+    auto primitive=GetAdaptiveInitial(input,params);const auto matrix=primitive.localToSource,localInverse=Invert(matrix);
+    Require(primitive.shape==RoiShape::Contour || (line && primitive.shape==RoiShape::Brush),RoiError::UnsupportedRoi,"Adaptive edges need a planar contour or slice brush path.");
+    Require(std::isfinite(primitive.depth[0]) && std::isfinite(primitive.depth[1]) && primitive.depth[0]<primitive.depth[1],RoiError::InvalidGeometry,"Adaptive depth must be finite and nonempty.");
+    const double middle=(primitive.depth[0]+primitive.depth[1])*.5;std::vector<std::vector<std::array<double,2>>> controls=primitive.contours;
+    if(primitive.shape==RoiShape::Brush){controls={{}};for(const auto& point:primitive.path){const auto local=Transform(localInverse,point);controls.front().push_back({local[0],local[1]});}}
+    Require(!controls.empty() && (!line || controls.size()==1),RoiError::InvalidRequest,"Adaptive line needs one open control path.");
+    const auto& grid=image.GetGeometry();const auto sourceInverse=Invert(GetSourceMatrix(grid));double sampleStep=INFINITY;
+    for(int a=0;a<3;++a)sampleStep=std::min(sampleStep,grid.spacing[a]*std::hypot(grid.direction[a],grid.direction[3+a],grid.direction[6+a])*.5);
+    Require(std::isfinite(sampleStep) && sampleStep>0,RoiError::InvalidGeometry,"Invalid adaptive sampling step.");
+    Point normal{localInverse[8],localInverse[9],localInverse[10]};const auto normalLength=std::hypot(normal[0],normal[1],normal[2]);Require(std::isfinite(normalLength) && normalLength>0,RoiError::InvalidGeometry,"Adaptive plane normal is unavailable.");for(auto& value:normal)value/=normalLength;
+    const auto sourceMatrix=GetSourceMatrix(grid);double planeHalf=0;
+    for(int a=0;a<3;++a){double projection=0;for(int r=0;r<3;++r)projection+=normal[r]*sourceMatrix[r*4+a];planeHalf+=std::abs(projection)*.5;}
+    const auto snap=[&](const std::array<double,2>& local){
+        CheckCancel(request);if(params.searchDistanceMm==0 || params.smoothing==1)return local;const auto original=Transform(matrix,{local[0],local[1],middle}),index=Transform(sourceInverse,original);
+        std::array<std::int64_t,3> low{},high{};
+        for(int a=0;a<3;++a){const auto span=params.searchDistanceMm*std::hypot(sourceInverse[a*4],sourceInverse[a*4+1],sourceInverse[a*4+2]);
+            const double first=std::max(double(grid.extent[a*2]),std::ceil(index[a]-span)),last=std::min(double(grid.extent[a*2+1]),std::floor(index[a]+span));
+            if(first>last)return local;low[a]=static_cast<std::int64_t>(first);high[a]=static_cast<std::int64_t>(last);}
+        double best=-1,bestDistance=INFINITY;Point selected=original;std::size_t visited=0;
+        for(auto z=low[2];z<=high[2];++z)for(auto y=low[1];y<=high[1];++y)for(auto x=low[0];x<=high[0];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};if(!GetValidCell(image,i))continue;
+            const auto point=GetPoint(grid,i);const auto delta=Subtract(point,original);const double distance=std::hypot(delta[0],delta[1],delta[2]);if(distance>params.searchDistanceMm || std::abs(Dot(delta,normal))>planeHalf)continue;
+            auto gradient=GetGrayGradient(image,sourceInverse,i);const auto out=Dot(gradient,normal);for(int a=0;a<3;++a)gradient[a]-=out*normal[a];
+            const double magnitude=std::hypot(gradient[0],gradient[1],gradient[2]);if(!(magnitude>0) || magnitude<params.edgeThreshold)continue;
+            if(magnitude<best || (magnitude==best && distance>=bestDistance))continue;
+            best=magnitude;bestDistance=distance;const auto displacement=Dot(delta,gradient)/(magnitude*magnitude);
+            for(int a=0;a<3;++a)selected[a]=original[a]+(1-params.smoothing)*displacement*gradient[a];}
+        if(best<0)return local;const auto transformed=Transform(localInverse,selected);return std::array<double,2>{transformed[0],transformed[1]};
+    };
+    std::vector<std::vector<std::array<double,2>>> snapped;
+    for(const auto& ring:controls){Require(ring.size()>=(line?2u:3u),RoiError::InvalidGeometry,"Adaptive path has too few control points.");std::vector<std::array<double,2>> output;
+        for(const auto& point:ring)Require(std::isfinite(point[0]) && std::isfinite(point[1]),RoiError::InvalidGeometry,"Adaptive controls are undefined.");
+        const auto segments=line?ring.size()-1:ring.size();
+        for(std::size_t k=0;k<segments;++k){const auto& first=ring[k];const auto& last=ring[(k+1)%ring.size()];
+            const auto a=Transform(matrix,{first[0],first[1],middle}),b=Transform(matrix,{last[0],last[1],middle});
+            Require(std::all_of(a.begin(),a.end(),[](double v){return std::isfinite(v);}) && std::all_of(b.begin(),b.end(),[](double v){return std::isfinite(v);}),RoiError::InvalidGeometry,"Adaptive controls overflow source coordinates.");
+            const double distance=std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]),planned=std::max(1.,std::ceil(distance/sampleStep));
+            Require(std::isfinite(planned) && planned<double(std::numeric_limits<std::size_t>::max()),RoiError::TooLarge,"Adaptive path sampling overflows.");
+            const auto steps=static_cast<std::size_t>(planned);
+            for(std::size_t j=0;j<steps;++j){const double t=double(j)/double(steps);const auto point=snap({first[0]+t*(last[0]-first[0]),first[1]+t*(last[1]-first[1])});
+                if(output.empty() || point!=output.back())output.push_back(point);}}
+        if(line){const auto point=snap(ring.back());if(output.empty() || point!=output.back())output.push_back(point);}
+        else if(output.size()>1 && output.front()==output.back())output.pop_back();
+        snapped.push_back(std::move(output));
+    }
+    if(!line){primitive.contours=std::move(snapped);primitive.shape=RoiShape::Contour;primitive.path.clear();primitive.radius=primitive.height=0;
+        RoiDefinition definition{request.source,{{RoiNodeKind::Primitive,std::move(primitive)}}};const auto error=RoiEvaluator::GetDefinitionError(definition);
+        Require(error==RoiError::None,error,"Snapped polygon is not a valid contour.");return definition;}
+    RoiPrimitive brush;brush.shape=RoiShape::Brush;brush.radius=params.lineRadiusMm;brush.height=1;brush.localToSource=matrix;brush.depth=primitive.depth;
+    for(const auto& point:snapped.front())brush.path.push_back(Transform(matrix,{point[0],point[1],middle}));
+    RoiDefinition definition{request.source,{{RoiNodeKind::Primitive,brush}}};const auto preview=RoiEvaluator::GetPreview(graph,definition);
+    Require(preview.error==RoiError::None && preview.roi,preview.error==RoiError::None?RoiError::InvalidGeometry:preview.error,"Adaptive line needs an orthonormal plane.");
+    const auto query=preview.roi->GetQuery();Require(query.error==RoiError::None && query.query,RoiError::Unavailable,"Adaptive line query failed.");
+    std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
+    for(const auto& point:snapped.front())for(unsigned k=0;k<8;++k){const auto p=Transform(matrix,{point[0]+((k&1)?brush.radius:-brush.radius),point[1]+((k&2)?brush.radius:-brush.radius),brush.depth[(k&4)?1:0]});
+        for(int a=0;a<3;++a){bounds[a*2]=std::min(bounds[a*2],p[a]);bounds[a*2+1]=std::max(bounds[a*2+1],p[a]);}}
+    Cells cells;ForCells(image,request,[&](const Index& i){if(query.query->GetContains(GetPoint(grid,i)))cells.insert(i);},bounds);
+    return GetVoxelDefinition(request.source,cells);
+}
+std::array<double,3> GetTensorValues(std::array<double,9> matrix){
+    // 对称3x3 Jacobi；不为数据核心引入VTK/OpenCV依赖。
+    for(unsigned step=0;step<32;++step){int p=0,q=1;
+        for(int a=0;a<3;++a)for(int b=a+1;b<3;++b)if(std::abs(matrix[a*3+b])>std::abs(matrix[p*3+q])){p=a;q=b;}
+        if(matrix[p*3+q]==0)break;const double angle=.5*std::atan2(2*matrix[p*3+q],matrix[q*3+q]-matrix[p*3+p]),c=std::cos(angle),s=std::sin(angle);
+        auto left=matrix;for(int r=0;r<3;++r){left[r*3+p]=c*matrix[r*3+p]-s*matrix[r*3+q];left[r*3+q]=s*matrix[r*3+p]+c*matrix[r*3+q];}
+        matrix=left;for(int k=0;k<3;++k){matrix[p*3+k]=c*left[p*3+k]-s*left[q*3+k];matrix[q*3+k]=s*left[p*3+k]+c*left[q*3+k];}}
+    std::array<double,3> values{std::max(0.,matrix[0]),std::max(0.,matrix[4]),std::max(0.,matrix[8])};std::sort(values.begin(),values.end());return values;
+}
+Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const RoiThresholdParams& params,const RoiOperationRequest& request){
+    const auto& p=*params.crack;const auto& grid=image.GetGeometry();
+    Require(p.type==RoiCrackType::Free || p.type==RoiCrackType::Planar || p.type==RoiCrackType::Linear,RoiError::InvalidRequest,"Invalid crack type.");
+    Require(std::isfinite(p.qualityThreshold) && p.qualityThreshold>=0 && p.qualityThreshold<=1,RoiError::InvalidRequest,"Crack quality must be in [0,1].");
+    const auto extent=p.indexBounds.value_or(grid.extent);
+    for(int a=0;a<3;++a)Require(extent[a*2]<=extent[a*2+1] && extent[a*2]>=grid.extent[a*2] && extent[a*2+1]<=grid.extent[a*2+1],RoiError::InvalidRequest,"Crack bounds exceed the source.");
+    const auto allowed=[&](const Index& i){for(int a=0;a<3;++a)if(i[a]<extent[a*2] || i[a]>extent[a*2+1])return false;return GetValidCell(image,i);};
+    const auto inverse=Invert(GetSourceMatrix(grid));Cells grown;
+    auto seedRead=p.seedRoi?GetRead(graph,*p.seedRoi,request.source):input;
+    const bool automaticDomain=seedRead && !request.target && !p.seedRoi && seedRead->GetDefinition().nodes.size()==1 && seedRead->GetDefinition().nodes.front().kind==RoiNodeKind::SourceDomain;
+    if(seedRead && !automaticDomain){const auto seeds=GetCells(image,seedRead,request);std::size_t visited=0;for(const auto& i:seeds){if(!(visited++%1024))CheckCancel(request);if(allowed(i))grown.insert(i);}}
+    for(const auto& seed:params.seeds){const auto point=Transform(inverse,seed);Index i{};
+        for(int a=0;a<3;++a){const auto value=std::floor(point[a]+.5);Require(std::isfinite(value) && value>=INT_MIN && value<=INT_MAX,RoiError::InvalidGeometry,"Invalid crack seed.");i[a]=static_cast<std::int64_t>(value);}
+        Require(allowed(i),RoiError::InvalidRequest,"Crack seed is outside the limiting box.");grown.insert(i);}
+    Require(!grown.empty(),RoiError::MissingInput,"Crack segmentation needs an explicit seed area or point.");
+    std::function<long double(const Index&)> gray;long double minimum=INFINITY,maximum=-INFINITY;
+    ForCells(image,request,[&](const Index& i){if(!gray)gray=GetGrayOffsets(image,i);const auto value=gray(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"Crack data have undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
+    const long double range=maximum-minimum;Require(std::isfinite(range),RoiError::InvalidGeometry,"Crack gray range overflows.");
+    long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;queue.push_back(i);}
+    const auto coherence=[&](const Index& i){
+        if(p.type==RoiCrackType::Free)return 1.;
+        std::array<double,9> tensor{};
+        for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){const auto near=Add(i,{x,y,z});if(!GetValidCell(image,near))continue;
+            const auto gradient=GetGrayGradient(image,inverse,near);for(int a=0;a<3;++a)for(int b=0;b<3;++b)tensor[a*3+b]+=gradient[a]*gradient[b];}
+        Require(std::all_of(tensor.begin(),tensor.end(),[](double v){return std::isfinite(v);}),RoiError::InvalidGeometry,"Crack structure tensor overflows.");
+        const auto values=GetTensorValues(tensor);if(values[2]==0)return 1.;
+        return std::clamp(p.type==RoiCrackType::Planar?(values[2]-values[1])/values[2]:(values[1]-values[0])/values[2],0.,1.);
+    };
+    const auto neighbours=GetNeighbours(params.connectivity);Cells rejected;std::size_t visited=0;
+    while(!queue.empty()){if(!(visited++%128))CheckCancel(request);const auto current=queue.front();queue.pop_front();
+        for(const auto& offset:neighbours){const auto i=Add(current,offset);if(!allowed(i) || grown.count(i) || rejected.count(i))continue;
+            const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coherence(i));
+            if(cost<=p.qualityThreshold){grown.insert(i);queue.push_back(i);}else rejected.insert(i);}}
+    return grown;
+}
 double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Point& c) {
     // 最近点保留在原三角形内，退化面片按三条边处理。
     const auto ab=Subtract(b,a),ac=Subtract(c,a),ap=Subtract(p,a);const auto normal=Cross(ab,ac);
@@ -595,6 +743,7 @@ private:
 
 namespace {
 std::string RevisionText(const DataRevisionRef& ref){std::ostringstream text;text<<std::hex<<std::setfill('0');for(auto byte:ref.entityId.bytes)text<<std::setw(2)<<unsigned(byte);text<<':'<<std::dec<<ref.generation;return text.str();}
+std::uint64_t HashDefinition(const RoiDefinition&);
 DataProvenance GetOperationProvenance(const RoiOperationRequest& request)
 {
     std::ostringstream text;text.imbue(std::locale::classic());text<<std::setprecision(17);
@@ -604,11 +753,13 @@ DataProvenance GetOperationProvenance(const RoiOperationRequest& request)
         if constexpr(std::is_same_v<T,RoiBooleanParams>){operation="boolean";text<<int(p.operation);for(const auto& operand:p.operands)text<<';'<<RevisionText(operand);}
         else if constexpr(std::is_same_v<T,RoiMorphologyParams>){operation="morphology";text<<int(p.operation)<<';'<<p.radius<<';'<<int(p.unit);if(p.kernel)text<<";kernel="<<int(*p.kernel);}
         else if constexpr(std::is_same_v<T,RoiComponentParams>){operation="components";text<<int(p.operation)<<';'<<int(p.connectivity)<<';'<<p.minimumVolume<<';'<<p.maximumHoleVolume<<';'<<p.keepInput<<';';values(p.labels);}
-        else if constexpr(std::is_same_v<T,RoiThresholdParams>){operation=p.mode==RoiThresholdMode::SeedGrow?"seed-grow":"threshold";values(p.range);text<<';'<<int(p.connectivity)<<';';for(const auto& seed:p.seeds){values(seed);text<<';';}
+        else if constexpr(std::is_same_v<T,RoiThresholdParams>){operation=p.mode==RoiThresholdMode::SeedGrow?"seed-grow":p.mode==RoiThresholdMode::Threshold?"threshold":p.mode==RoiThresholdMode::AdaptiveRectangle?"adaptive-rectangle":p.mode==RoiThresholdMode::AdaptivePolygon?"adaptive-polygon":p.mode==RoiThresholdMode::AdaptiveLine?"adaptive-line":p.mode==RoiThresholdMode::Crack?"crack":"invalid-gray-"+std::to_string(int(p.mode));values(p.range);text<<';'<<int(p.connectivity)<<';';for(const auto& seed:p.seeds){values(seed);text<<';';}
             if(p.grow){const auto& g=*p.grow;text<<"grow;"<<int(g.mode)<<';'<<g.tolerancePercent<<';'<<g.localRadiusVoxels<<';';
                 if(g.maximumRadiusMm)text<<"radius="<<*g.maximumRadiusMm;else text<<"unlimited";text<<';';
                 if(g.slice)text<<"slice="<<g.slice->axis<<','<<g.slice->index;else text<<"3d";text<<';';
-                for(const auto& ref:GetGrowInputs(p))text<<RevisionText(ref)<<';';text<<"domain="<<(g.domain?RevisionText(*g.domain):"none")<<';';}}
+                for(const auto& ref:GetThresholdInputs(p))text<<RevisionText(ref)<<';';text<<"domain="<<(g.domain?RevisionText(*g.domain):"none")<<';';}
+            if(p.adaptive){const auto& a=*p.adaptive;text<<"adaptive;"<<a.isoValue<<';'<<a.iterations<<';'<<a.voidSizeVoxels<<';'<<a.searchDistanceMm<<';'<<a.edgeThreshold<<';'<<a.smoothing<<';'<<a.lineRadiusMm<<';';if(a.initialPrimitive)text<<HashDefinition({request.source,{{RoiNodeKind::Primitive,*a.initialPrimitive}}});}
+            if(p.crack){const auto& c=*p.crack;text<<"crack;"<<int(c.type)<<';'<<c.qualityThreshold<<';';if(c.indexBounds)values(*c.indexBounds);text<<';'<<(c.seedRoi?RevisionText(*c.seedRoi):"input");}}
         else if constexpr(std::is_same_v<T,RoiInvertParams>){operation="invert";text<<(p.domain?RevisionText(*p.domain):"source-domain");}
         else if constexpr(std::is_same_v<T,RoiClearParams>)operation="clear";
         else if constexpr(std::is_same_v<T,RoiTransformParams>){operation=p.rasterize?"transform-resample":"transform-analytic";values(p.sourceToTarget);text<<';'<<(p.targetSource?RevisionText(*p.targetSource):"same-source");}
@@ -732,6 +883,12 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         else add(GetVoxelDefinition(request.source,std::move(shared)));
                     }
                 } else if constexpr (std::is_same_v<T,RoiThresholdParams>) {
+                    const bool adaptive=params.mode==RoiThresholdMode::AdaptiveRectangle || params.mode==RoiThresholdMode::AdaptivePolygon || params.mode==RoiThresholdMode::AdaptiveLine;
+                    if(adaptive){Require(params.adaptive && !params.grow && !params.crack && params.seeds.empty() && image->GetComponentCount()==1,RoiError::InvalidRequest,"Adaptive options require scalar data and no grow/crack options.");
+                        if(params.mode==RoiThresholdMode::AdaptiveRectangle)add(GetVoxelDefinition(request.source,GetAdaptiveRectangle(graph,*image,target,*params.adaptive,request)));
+                        else add(GetAdaptiveCurve(graph,*image,target,*params.adaptive,params.mode==RoiThresholdMode::AdaptiveLine,request));return;}
+                    if(params.mode==RoiThresholdMode::Crack){Require(params.crack && !params.grow && !params.adaptive && image->GetComponentCount()==1,RoiError::InvalidRequest,"Crack options require scalar data and no other algorithm options.");add(GetVoxelDefinition(request.source,GetCrackGrowth(graph,*image,target,params,request)));return;}
+                    Require(!params.adaptive && !params.crack,RoiError::InvalidRequest,"Adaptive/crack options require their explicit mode.");
                     Require((params.mode==RoiThresholdMode::Threshold && params.seeds.empty()) || (params.mode==RoiThresholdMode::SeedGrow && !params.seeds.empty()),RoiError::InvalidRequest,"Seed grow needs at least one explicit seed; threshold has no seeds.");
                     Require(!params.grow || params.mode==RoiThresholdMode::SeedGrow,RoiError::InvalidRequest,"Grow options require SeedGrow mode.");
                     if(params.grow){Require(image->GetComponentCount()==1,RoiError::InvalidRequest,"ROI grow requires scalar data.");add(GetVoxelDefinition(request.source,GetGrayGrowth(graph,*image,target,params,request)));return;}
@@ -817,7 +974,7 @@ RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& req
             Require(selected->geometry==*request.target,RoiError::RevisionConflict,"ROI target changed during the operation.");
         }
         if(const auto* gray=std::get_if<RoiThresholdParams>(&request.params))
-            for(const auto& ref:GetGrowInputs(*gray))(void)GetRead(graph,ref,request.source);
+            for(const auto& ref:GetThresholdInputs(*gray))(void)GetRead(graph,ref,request.source);
         DataTransaction tx;
         if (request.expectedSourceBinding) {
             const auto& b=*request.expectedSourceBinding;Require(b.target==request.source,RoiError::InvalidRequest,"ROI source binding does not match the operation.");
@@ -835,7 +992,7 @@ RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& req
             auto inputs=RoiEvaluator::GetInputs(roi.definition);
             if (request.target) inputs.push_back({"operation-input-0",*request.target});
             if (const auto* boolean=std::get_if<RoiBooleanParams>(&request.params)) for (std::size_t i=0;i<boolean->operands.size();++i) inputs.push_back({"operation-input-"+std::to_string(i+1),boolean->operands[i]});
-            if (const auto* gray=std::get_if<RoiThresholdParams>(&request.params)) {std::size_t i=0;for(const auto& ref:GetGrowInputs(*gray))inputs.push_back({"operation-input-grow-"+std::to_string(i++),ref});}
+            if (const auto* gray=std::get_if<RoiThresholdParams>(&request.params)) {std::size_t i=0;for(const auto& ref:GetThresholdInputs(*gray))inputs.push_back({"operation-input-grow-"+std::to_string(i++),ref});}
             if (const auto* mesh=std::get_if<RoiMeshParams>(&request.params)) inputs.push_back({"operation-mesh",mesh->mesh});
             if (const auto* invert=std::get_if<RoiInvertParams>(&request.params);invert && invert->domain)inputs.push_back({"operation-input-domain",*invert->domain});
             tx.outputs.push_back({ref.entityId,ref.generation-1,DataTypes::roiGeometry,std::move(inputs),std::make_shared<const RoiGeometryPayload>(roi.definition),GetOperationProvenance(request)});

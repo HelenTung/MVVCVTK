@@ -4,7 +4,7 @@
 
 ## 范围与基线
 
-唯一可写工作树E:/ROI/temp/roi-dev，分支experiment/roi-vg-parity-20261028-01，devStartCommit=a9dbad24741eb6089374000a6dcef40706b24bd9。当前HEAD=6ff5dd10a2240da75d4d22b12f297c8093565728（批1：增强ROI灰度生长并保留旧参数行为），仅提交在本分支。F树、原资料/ZIP、research/task-loop只读；不改master/deps/vcpkg/SDK交付，不push/tag/PR/删除。复制的16份规范只读。
+唯一可写工作树E:/ROI/temp/roi-dev，分支experiment/roi-vg-parity-20261028-01，devStartCommit=a9dbad24741eb6089374000a6dcef40706b24bd9。当前HEAD=8f7645077548ff735e056ad9bb32026cc4278004（批2：补齐ROI立方结构元圆角矩形和圆锥），仅提交在本分支。F树、原资料/ZIP、research/task-loop只读；不改master/deps/vcpkg/SDK交付，不push/tag/PR/删除。复制的16份规范只读。
 
 用户授权顺序：1灰度生长；2形态学/圆角矩形/cone；3自适应/裂纹；4精修/平滑；5独立体渲染设置/边界显示。位深排除。公开头只加可选字段/枚举，旧默认行为保留；原型显示路径继续使用a9已有RoiSparse*与overlay。
 
@@ -94,8 +94,34 @@
 最终同正则'^(DataGraph\.Roi|RoiEditing\.)'：Debug23/23通过42.57s（out/batch2-debug-final-tests.log），Release23/23通过24.22s（out/batch2-release-final-tests.log）。独立实际帧运行out/batch2-final-render.log：Cone434像素，Round539像素，四象限位掩码15，不支持位置像素0。参数组有6×12矩形/1.5局部圆角半径123体素独立真值，非单位方形单纯拉伸的111体素与Cone21体素另有完整逐体素对照。
 
 故障证据保留：
-- 旧Debug增量链接EXE稳定0xC0000005，out/failed-incremental/roi-operations.exe/.pdb。该快照同源码新ASAN隔离构建通过，且不改源码不重编obj，只完整重链接后原Debug测试恢复；失败/重链EXE哈希分别5DFB6EE54700BA62CFDB583934395CC0F5B9C831839965CA65944EB0E4AC3174、7CEF1D9B5EDD5A79E07B2C8BCC50F2628D119F2115388244CB6E8D3B38885605。结论限增量产物异常，不武断认定编译器根因。后续显式完整链接。ASAN用现有VS工具链，全部out隔离，无新增依赖；不称最终参数组做过全量ASAN。
+- 旧Debug增量链接EXE稳定0xC0000005，out/failed-incremental/roi-operations.exe/.pdb。历史报告称同源码新ASAN隔离构建及完整重链接后运行恢复，但旧运行日志/控制变量证据不完整；失败/重链EXE哈希分别5DFB6EE54700BA62CFDB583934395CC0F5B9C831839965CA65944EB0E4AC3174、7CEF1D9B5EDD5A79E07B2C8BCC50F2628D119F2115388244CB6E8D3B38885605。已观察：旧增量产物稳定崩溃、同源码完整重链接后同一用例通过；未独立复算因果。后续显式完整链接，不能据此排除源码/布局混用等原因。ASAN用现有VS工具链，全部out隔离，无新增依赖；不称最终参数组做过全量ASAN。
 - 初始新帧changed=0来自测试残留同心已提交球/圆柱遮挡Cone。隔离其他ROI后断言未放宽，位置检查通过，符合原型默认深度测试语义。
 - 初始Box int64转long double警告已显式转换纠正；最终正常双配置构建没有新warning。
 
 没有真实CT、VG像素等价、安装态SDK或性能验收。公开头为已授权可选扩展；私有显示适配应由协调者安排R3独立执行者复核，当前只宣告实现与本地测试完成。所有构建/测试进程已退出（再次结束前核对）。
+
+批2已提交8f7645077548ff735e056ad9bb32026cc4278004并回报协调者；批3开始（自适应矩形/多边形/线与裂纹），批4/5未实现，5边界仍待协调者。
+
+## 协调者裁决与独立复核处理（批3继续）
+
+已读out/review-batch1-2.md。固定8f复核不是当前dirty树复核；批1/2仅是开发恢复点及局部测试证据，不是R3整体准出基线。
+
+F2：明确这是破坏性ABI变更。独立MSVC x64探针固定a9→8f：RoiPrimitive600→632、RoiThresholdParams56→176、RoiNode616→648 bytes；RoiMorphologyParams24不变但新optional占padding，不能混用。所有边界消费者（旧SDK、旧二进制、外部调用方、Host/Feature/测试/库）必须与新版头一致重编，不得混用。只加可选字段保留的是已查旧源码调用与缺省语义，不是二进制兼容。批3后布局未按这些固定数字重新测量；不改代码规避布局变化。已新增本目录交付说明.md记录强制重编要求。
+
+F1：已确认的既有测试判据缺陷、原失败原因待证。Hide→Unbind→最后tracker析构→End→Poll fence，在GPU已完成时reader合法为0；断言没有frame完成事实却要求held。此路径可解释间歇性，但不能当当次根因；本轮不修断言，不以复跑结案，相关生命周期验收仍受阻。
+
+链接表述：已观察旧增量产物稳定崩溃、同源码完整重链接后同一用例通过；未独立复算因果。旧ASAN/core-relinked运行日志为空，不能作为独立运行证明；完整命令与obj哈希控制变量不足，不宣称仅增量异常或源码已排除。失败EXE/PDB、原日志路径保留。后续out/run-command.py输出*.run.txt，记录完整argv/命令、cwd、Git原始输出、PID、退出码和EXE摘要。
+
+工作树状态从本批起仅附git rev-parse HEAD及git status --porcelain原始输出，不以干净概括；当前有本人未提交批3代码、表单及记录改动。批5裁决已明确：复用现有Host RenderEffect，单effect占用时明确拒绝，不改其架构、不另造第二套体渲染；后续照此实施。
+
+## 批3实现与本地验证完成（整体R3准出仍受F1阻塞）
+
+已加AdaptiveRectangle/AdaptivePolygon/AdaptiveLine/Crack显式模式及可选参数组；旧Threshold/SeedGrow枚举和值/缺省路径保留。矩形网格对齐、iso迭代/窄开口保护，平面梯度峰吸附/刚度，有限深度线成员栅格化，3D暗结构种子/Planar/Linear/Free/索引限制框已实现。判据是项目实现，不宣称VG内部算法或VG默认参数等价。新seedRoi依赖、准备签名、worker读者、派生输入已接原链；Qt新增动作与适用参数，初次换源将裂纹框设为完整源extent，后续不覆盖用户编辑。
+
+新增独立真值：343→125→27逐层矩形；97体素有开口壳与Void闭合125；uint64等值面阈值2^63；平面内梯度吸附及邻切片干扰拒绝；线5/未吸附10；Planar暗平面81/Linear拒绝1，Linear暗通道9/Planar拒绝1，限制框5；seedROI输入保留、签名篡改拒绝、计算中取消。现有HostDetachRetry加入实际Host自适应边界一层剥离、裂纹从单seedROI扩展至限制框而非困在旧草稿、取消恢复的逐体素断言。
+
+后续runner已为全部新构建/测试生成完整*.run.txt，原始Git状态以这些文件为准。当前HEAD=8f7645077548ff735e056ad9bb32026cc4278004，有本人批3未提交改动及新增交付说明；不继承批1/2的整体R3准出。最新最终平面约束构建日志out/batch3-debug-plane-build.log/run.txt与batch3-release-plane-build.log/run.txt均成功、无新warning，Debug还编译Qt手工目标。最终平面约束快照Debug24/24通过44.22s，Release24/24通过24.39s；out/batch3-debug-plane-tests.log/.run.txt、batch3-release-plane-tests.log/.run.txt保存完整命令、原始Git状态、PID和退出码。此前快照证据不扩大覆盖。
+
+批3逐文件：RoiTypes.h追加模式与可选adaptive/crack组；RoiOperations.cpp新增平面/结构张量算法、依赖/指纹与整数iso边界；编辑Feature追加seedRoi原worker读者/派生输入；DataGraph测试与1条注册、编辑Host实际流程、Qt RoiTest/ModulePanel/ParameterEditor/UiText；TASK_LOOP及交付说明。共12文件。没有新target/第三方依赖；CMake只有现有target测试注册。新操作结果沿用原Contour/VoxelSet、既有overlay/phase；没有位深、真实CT/VG精度/性能或安装态验收。
+
+公开布局继续变化，所有边界消费者必须一致重编，禁止混用；本批本地通过不解除F1、ABI迁移或独立复核的整体准出阻塞。后续批4精修/平滑，批5按协调者既定single-effect裁决。
