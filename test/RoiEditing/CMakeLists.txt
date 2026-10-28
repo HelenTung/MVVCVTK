@@ -42,3 +42,9 @@ if(MVVCVTK_ROI_REAL_SAMPLE)
     SetTestRuntime(RoiEditing.RealCt mvvcvtk_roi_editing_tests)
     set_tests_properties(RoiEditing.RealCt PROPERTIES TIMEOUT 120 LABELS "RealData")
 endif()
+
+add_test(NAME RoiEditing.VolumePresentation COMMAND mvvcvtk_roi_editing_tests vg-volume)
+SetTestRuntime(RoiEditing.VolumePresentation mvvcvtk_roi_editing_tests)
+
+add_test(NAME RoiEditing.BoundaryPresentation COMMAND mvvcvtk_roi_editing_tests vg-boundary-display)
+SetTestRuntime(RoiEditing.BoundaryPresentation mvvcvtk_roi_editing_tests)

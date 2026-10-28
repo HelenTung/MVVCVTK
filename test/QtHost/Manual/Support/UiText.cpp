@@ -18,6 +18,7 @@ QString GetActionDescription(const QString& module, const QString& action)
     if((module=="Surface"||module=="Gap")&&action=="IsolateObject")return "只显示所选对象并高亮；对象编号、正式几何及统计不变。";
     if((module=="Surface"||module=="Gap")&&action=="ClearObjectSelection")return "清除当前对象高亮与隔离，恢复完整结果的按需显示。";
     if(module=="Roi") {
+        if(action=="SetPresentation")return "在当前CT体渲染中设置区域颜色和不透明度，边界显示独立控制。当前视图被其他效果占用时请先停用该效果。";
         if(action=="EndDrawing")return "完成当前轮廓绘制并形成选择；与形态学闭运算不同。";
         if(action=="Close")return "按给定半径先膨胀再腐蚀；不是结束轮廓绘制。";
         if(action=="Clear")return "清空范围并保留 ROI 对象；保存后生成新的范围修订。";
@@ -90,6 +91,7 @@ QString GetActionText(const QString& module, const QString& action)
         if(action=="ObjectPicking")return "对象拾取模式";
     }
     if(action=="SetVolumeVisible")return "设置当前三维体数据显隐";
+    if(module=="Roi" && action=="SetPresentation")return "区域体渲染与边界显示";
     if(module=="Roi" && action=="EndDrawing")return "完成轮廓";
     if(module=="Roi" && action=="Clear")return "清空范围";
     if(action=="PrepareRoi")return "选用已有区域";
@@ -191,6 +193,10 @@ QString GetParameterSectionText(const QString& module, const QString& action)
 }
 QString GetParameterText(const QString& key)
 {
+    if(key=="volumeEnabled")return "启用独立区域体渲染";
+    if(key=="roiColour")return "区域体渲染颜色RGB（0–1）";
+    if(key=="roiOpacity")return "区域采样不透明度倍率（0–1）";
+    if(key=="boundaryDisplay")return "区域边界显示";
     if(key=="description")return "说明";
     static const QHash<QString,QString> regionLabels{{"analysisRoi","分析范围"},{"processingRoi","处理范围"},
         {"protectionRoi","保护范围"},{"qualityRoi","质量统计范围"},{"editRoi","编辑范围"},
@@ -366,6 +372,7 @@ QString GetParameterHelp(const QString& key)
 }
 ParameterChoices GetParameterChoices(const QString& module, const QString& key)
 {
+    if(module=="Roi" && key=="boundaryDisplay")return {{"Default","原型默认"},{"AllOnTop","边界始终置顶"},{"Off","关闭边界"}};
     if(module=="Roi" && key=="seedRoi")return {{"","使用当前草稿或显式种子"}};
     if (key.endsWith("Roi")) return {{"", key == "protectionRoi" ? "不附加保护区域" : "全部有效数据"}};
     if (module == "Roi" && (key == "roi" || key=="operands" || key=="domainRoi" || key=="stayRoi" || key=="excludedRois")) return {{"", key=="domainRoi"?"源有效域":"请选择正式区域"}};

@@ -11,6 +11,7 @@
 #include "RoiSparseClipping.h"
 #include "RoiSparseContour.h"
 #include "RoiSparseProjectionView.h"
+#include "RoiVolumeEffect.h"
 
 #include <vtkActor.h>
 #include <vtkObjectFactory.h>
@@ -186,6 +187,19 @@ struct CapMailbox final {
         try{if(const auto target=host.lock())(void)target->SendWorkAvailable();}catch(...){}
     }
 };
+// Same overlay actors; AllOnTop changes the draw phase/depth policy only.
+class RoiBoundaryActor final:public vtkOpenGLActor {
+public:
+    static RoiBoundaryActor* New();vtkTypeMacro(RoiBoundaryActor,vtkOpenGLActor);
+    bool allOnTop=false;
+    int RenderOpaqueGeometry(vtkViewport* viewport)override{return allOnTop?0:this->Superclass::RenderOpaqueGeometry(viewport);}
+    int RenderOverlay(vtkViewport* viewport)override{
+        if(!allOnTop)return 0;auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)return 0;
+        auto* gl=window->GetState();vtkOpenGLState::ScopedglDepthMask depth(gl);vtkOpenGLState::ScopedglEnableDisable test(gl,GL_DEPTH_TEST);
+        gl->vtkglDepthMask(GL_FALSE);gl->vtkglDisable(GL_DEPTH_TEST);return this->Superclass::RenderOpaqueGeometry(viewport);
+    }
+};
+vtkStandardNewMacro(RoiBoundaryActor);
 class RoiOverlay final : public FeatureOverlayBase {
 public:
     explicit RoiOverlay(HostRenderViewRole role)
@@ -255,6 +269,12 @@ public:
         if(m_projection.GetCapWaiting()){const auto colour=m_colour.value_or(std::array<double,3>{1,.7,.15});m_regionActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);}
         if(m_errorNotifier)m_errorNotifier();});}
     void SetCapScheduler(std::function<void(RoiSparseProjection::CapWork)> scheduler){m_projection.SetCapScheduler(std::move(scheduler));}
+    void SetBoundaryMode(RoiBoundaryDisplay mode){
+        m_boundaryMode=mode;const bool top=mode==RoiBoundaryDisplay::AllOnTop;
+        m_actor->allOnTop=top;m_frontActor->allOnTop=top;m_backActor->allOnTop=top;
+        SetRegionVisible(true);if(mode==RoiBoundaryDisplay::Off)for(auto& actor:m_sectionActors)if(actor)actor->SetVisibility(false);
+        if(m_renderer)m_renderer->Modified();
+    }
     void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
     void SetOverlayState(const FeatureOverlayState& state) override
     {
@@ -267,6 +287,7 @@ public:
     RoiPlane GetSlicePlane() const {RoiPlane p;std::copy_n(m_plane->GetOrigin(),3,p.origin.begin());std::copy_n(m_plane->GetNormal(),3,p.normal.begin());return p;}
     void SetPrimitive(const RoiPrimitive& primitive,bool isVisible,bool isDraft=true,const RoiReadSnapshot& read={})
     {
+        m_requestedVisible=isVisible;isVisible=isVisible && m_boundaryMode!=RoiBoundaryDisplay::Off;
         m_projection.SetInput({},m_modelToWorld,m_colour.value_or(std::array<double,3>{1,.7,.15}),false);
         if(!GetIsSlice() && !m_hasValidity){
             if(!m_sparsePrimitive || !SameDefinition(RoiDefinition{{},{{RoiNodeKind::Primitive,*m_sparsePrimitive}}},RoiDefinition{{},{{RoiNodeKind::Primitive,primitive}}})){
@@ -329,6 +350,7 @@ public:
         m_handles->SetPoints(points);m_handles->SetVerts(cells);m_handles->GetPointData()->SetScalars(colours);m_handleActor->SetVisibility(visible && !controls.empty());}
     void SetColour(const std::array<double,3>& colour){m_colour=colour;m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_backActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);}
     void SetRegion(const RegionMesh& regions,const RoiReadSnapshot& read,bool isVisible,bool isDraft,const std::string& viewId){
+        m_requestedVisible=isVisible;isVisible=isVisible && m_boundaryMode!=RoiBoundaryDisplay::Off;
         m_actor->SetVisibility(false);
         const bool slice=m_role==HostRenderViewRole::TopDownSlice || m_role==HostRenderViewRole::FrontBackSlice || m_role==HostRenderViewRole::LeftRightSlice;
         if(!slice && read){const auto bounds=read->GetBounds();if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){m_projection.SetInput({},m_modelToWorld,{1,.7,.15},false);m_regionData->Initialize();m_regionBlocks.reset();m_regions.reset();m_blockCount=0;std::vector<RoiSparse::Edge>().swap(m_sparseEdges);std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparsePrimitive.reset();m_sparseDirty=true;SetRegionVisible(false);return;}}
@@ -368,13 +390,13 @@ public:
         m_regions=regions;const auto colour=m_colour.value_or(std::array<double,3>{isDraft?1.:.1,isDraft?.7:.95,isDraft?.15:1.});
         m_sparsePrimitive.reset();std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparseVisible=isVisible;SetColour(colour);m_regionActor->SetVisibility(false);UpdateSparse();
     }
-    void SetRegionVisible(bool visible){if(!GetIsSlice()){m_sparseVisible=visible;if(m_projection.GetHasInput()){UpdateSparse();return;}m_frontActor->SetVisibility(visible);m_backActor->SetVisibility(visible);return;}m_actor->SetVisibility(visible && (!m_regionRead || !m_sliceDirty));m_regionActor->SetVisibility(visible && m_blockCount>0);}
+    void SetRegionVisible(bool visible){m_requestedVisible=visible;visible=visible && m_boundaryMode!=RoiBoundaryDisplay::Off;if(!GetIsSlice()){m_sparseVisible=visible;if(m_projection.GetHasInput()){UpdateSparse();return;}m_frontActor->SetVisibility(visible);m_backActor->SetVisibility(visible);return;}m_actor->SetVisibility(visible && (!m_regionRead || !m_sliceDirty));m_regionActor->SetVisibility(visible && m_blockCount>0);}
     // Source-coordinate true slice meshes are shared with the 2D views. The
     // existing overlay transform applies the destination 3D matrix once.
     bool SetSelectedSections(const RegionMesh& regions,const RoiReadSnapshot& read,
         const std::array<std::optional<RoiSectionPlane>,3>& planes,bool visible){
         if(GetIsSlice())return false;bool changed=false;
-        const bool current=visible && regions && regions==m_regions && regions->projection && regions->projection->read==read && GetSparseError()==RoiError::None;
+        const bool current=visible && m_boundaryMode!=RoiBoundaryDisplay::Off && regions && regions==m_regions && regions->projection && regions->projection->read==read && GetSparseError()==RoiError::None;
         for(std::size_t i=0;i<m_sectionActors.size();++i){
             vtkPolyData* mesh=nullptr;
             if(current && planes[i]){const auto found=regions->slices.find(planes[i]->viewId);
@@ -473,13 +495,14 @@ private:
     std::array<double,16> m_modelToWorld=roiIdentityMatrix;
     vtkWeakPointer<vtkRenderer> m_renderer;vtkWeakPointer<vtkCamera> m_camera;
     vtkMTimeType m_cameraTime=0;unsigned long m_cameraObserver=0;std::uint64_t m_sparseBuilds=0;
+    RoiBoundaryDisplay m_boundaryMode=RoiBoundaryDisplay::Default;bool m_requestedVisible=false;
     bool m_sparseDirty=true,m_sparseVisible=false,m_hasValidity=false,m_primitiveClipped=false;RoiError m_sparseError=RoiError::None;
     std::function<void()> m_errorNotifier;
     std::optional<std::size_t> m_appendFrom;
     vtkSmartPointer<vtkCallbackCommand> m_cameraCallback=vtkSmartPointer<vtkCallbackCommand>::New();
     vtkSmartPointer<vtkPolyData> m_frontLines=vtkSmartPointer<vtkPolyData>::New(),m_backLines=vtkSmartPointer<vtkPolyData>::New();
     vtkSmartPointer<vtkPolyDataMapper> m_frontMapper=vtkSmartPointer<vtkPolyDataMapper>::New(),m_backMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
-    vtkSmartPointer<vtkActor> m_frontActor=vtkSmartPointer<vtkActor>::New(),m_backActor=vtkSmartPointer<vtkActor>::New();
+    vtkSmartPointer<RoiBoundaryActor> m_frontActor=vtkSmartPointer<RoiBoundaryActor>::New(),m_backActor=vtkSmartPointer<RoiBoundaryActor>::New();
     HostRenderViewRole m_role=HostRenderViewRole::Primary3D;
     std::optional<std::array<double,3>> m_colour;
     RegionMesh m_regions;
@@ -505,7 +528,7 @@ private:
     std::optional<RoiPrimitive> m_sliceClipPrimitive;
     vtkSmartPointer<vtkPolyData> m_sliceClipSurface;
     vtkSmartPointer<vtkPolyDataMapper> m_mapper=vtkSmartPointer<vtkPolyDataMapper>::New();
-    vtkSmartPointer<vtkActor> m_actor=vtkSmartPointer<vtkActor>::New();
+    vtkSmartPointer<RoiBoundaryActor> m_actor=vtkSmartPointer<RoiBoundaryActor>::New();
 };
 }
 
@@ -539,7 +562,7 @@ public:
         std::shared_ptr<RoiOverlay> overlay;
         std::string viewId;
     };
-    struct Shown final {DataRevisionRef source;RoiReadSnapshot read;std::vector<Binding> bindings;RegionMesh mesh;bool isVisible=true;RoiError displayError=RoiError::None;};
+    struct Shown final {DataRevisionRef source;RoiReadSnapshot read;std::vector<Binding> bindings;RegionMesh mesh;RoiPresentationSettings presentation;bool isVisible=true;RoiError displayError=RoiError::None;};
     RoiError ShowRoi(const DataRevisionRef& ref,bool visible)
     {
         const auto graph=m_data->GetDataGraph();const auto data=m_data->GetData(graph,ref);
@@ -550,6 +573,8 @@ public:
             if (it->first.entityId==ref.entityId && it->first!=ref) {for (auto& b:it->second.bindings) b.service->RemoveOverlay(b.overlay);it=m_shown.erase(it);}else ++it;
         }
         auto& shown=m_shown[ref];shown.read=resolved.roi;shown.source=resolved.roi->GetSource();shown.isVisible=visible;
+        if(const auto descriptor=GetDraftDescriptor(graph,ref))shown.presentation=descriptor->metadata.presentation.value_or(RoiPresentationSettings{});
+        m_volumeDirty=true;
         if (visible && GetSourceVisible(shown.source)) {
             const auto& definition=shown.read->GetDefinition();const auto& p=definition.nodes.front().primitive;
             const auto source=m_data->GetData(graph,shown.source);const auto* image=source?dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()):nullptr;
@@ -563,7 +588,7 @@ public:
                 auto port=m_views->GetFeaturePort(view.id);auto overlays=m_views->GetOverlayPort(view.id);
                 const auto stamp=port ? port->GetRenderInputStamp():std::nullopt;if (!overlays || !stamp || stamp->dataRevision!=shown.read->GetSource()) continue;
                 const auto existing=std::find_if(shown.bindings.begin(),shown.bindings.end(),[&](const auto& b){return b.view==port;});
-                if(existing!=shown.bindings.end()){if(!simple && shown.mesh){existing->overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);(void)port->SetRenderNeeded();}continue;}
+                if(existing!=shown.bindings.end()){existing->overlay->SetBoundaryMode(shown.presentation.boundary);(void)port->SetRenderNeeded();if(!simple && shown.mesh){existing->overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);(void)port->SetRenderNeeded();}continue;}
                 auto overlay=std::make_shared<RoiOverlay>(view.role);
                 overlay->SetSource(m_data->GetData(graph,shown.source));
                 if(overlay->GetReadEmpty(shown.read)){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;shown.mesh=std::move(empty);}
@@ -571,6 +596,7 @@ public:
                 if (simple) overlay->SetPrimitive(p,true,false,shown.read);
                 else if (shown.mesh) overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);
                 else {shown.displayError=RoiError::TooLarge;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
+                overlay->SetBoundaryMode(shown.presentation.boundary);
                 std::uint64_t hash=1469598103934665603ULL;for(auto byte:ref.entityId.bytes){hash^=byte;hash*=1099511628211ULL;}const double angle=double(hash%1048576)/1048576*6.283185307179586;overlay->SetColour({.55+.4*std::cos(angle),.55+.4*std::cos(angle+2.094395102393195),.55+.4*std::cos(angle+4.188790204786391)});
                 shown.bindings.push_back({overlays,port,overlay,view.id});if (!overlays->AttachOverlay(overlay)) {overlays->RemoveOverlay(overlay);shown.bindings.pop_back();shown.displayError=RoiError::Unavailable;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
                 (void)port->SetRenderNeeded();
@@ -689,8 +715,8 @@ public:
         m_request.definition=std::move(definition);m_state.draft=m_request.definition;m_state.preview=preview.roi;
         m_geometryChanged=m_history.empty() || !SameDefinition(m_request.definition,m_history.front().request.definition);
         ++m_state.previewRevision;m_geometryDirty=true;
-        if(m_displayRunning && !m_displayRunning->ref)CancelDisplay();
-        m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& work){return !work.ref;}),m_displayQueue.end());
+        if(m_displayRunning && !m_displayRunning->ref && !m_displayRunning->volume)CancelDisplay();
+        m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& work){return !work.ref && !work.volume;}),m_displayQueue.end());
         try{if(!SetProjection()){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}}catch(...){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}
         return RoiError::None;
     }
@@ -832,13 +858,69 @@ public:
             StartPendingOperation();StartDisplay();
         }
     }
-    struct DisplayWork {RoiReadSnapshot read;DataSnapshot source;std::shared_ptr<const FeatureInternal::InputReads> readers;std::optional<DataRevisionRef> ref;std::uint64_t previewRevision=0;RegionMesh reuse;std::map<std::string,RoiPlane> planes;bool needs3D=false,isKnownEmpty=false;std::optional<RoiSparseProjection::CapWork> cap;};
-    struct DisplayResult {RoiError error=RoiError::None;bool isEmpty=false;bool has3D=false;std::shared_ptr<const RoiSparseProjection::PreparedCaps> caps;};
+    struct VolumeWork {std::vector<RoiVolume::Input> inputs;std::uint64_t version=0;};
+    struct DisplayWork {RoiReadSnapshot read;DataSnapshot source;std::shared_ptr<const FeatureInternal::InputReads> readers;std::optional<DataRevisionRef> ref;std::uint64_t previewRevision=0;RegionMesh reuse;std::map<std::string,RoiPlane> planes;bool needs3D=false,isKnownEmpty=false;std::optional<RoiSparseProjection::CapWork> cap;std::optional<VolumeWork> volume;};
+    struct DisplayResult {RoiError error=RoiError::None;bool isEmpty=false;bool has3D=false;std::shared_ptr<const RoiSparseProjection::PreparedCaps> caps;std::shared_ptr<const RoiVolume::Product> volume;};
     struct DisplayBatch {std::string viewId;RoiPlane plane;vtkSmartPointer<vtkPolyData> mesh;RoiSparseProjection::GeometrySnapshot projection;};
     struct DisplayChannel {
         std::mutex mutex;std::condition_variable changed;std::deque<DisplayBatch> batches;
         std::map<std::string,RoiPlane> pendingPlanes;
     };
+    struct VolumeBinding {std::shared_ptr<FeatureViewService> view;std::shared_ptr<RoiVolume::Effect> effect;DataRevisionRef source;};
+    bool EnsureVolumeBindings(const DataRevisionRef& source){
+        const auto views=m_views->GetViews(m_config.targetViews);
+        std::vector<std::map<std::string,VolumeBinding>::iterator> attached;attached.reserve(views.size());bool found=false;
+        const auto rollback=[&]()noexcept{for(auto it:attached){try{it->second.view->DetachRenderEffect(it->second.effect.get());}catch(...){}m_volumeBindings.erase(it);}attached.clear();};
+        try{for(const auto& view:views){
+            if(view.role!=HostRenderViewRole::Primary3D && view.role!=HostRenderViewRole::Composite3D)continue;
+            auto port=m_views->GetFeaturePort(view.id);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;if(!stamp || stamp->dataRevision!=source)continue;found=true;
+            const auto existing=m_volumeBindings.find(view.id);if(existing!=m_volumeBindings.end() && existing->second.view==port && existing->second.source==source)continue;
+            if(existing!=m_volumeBindings.end()){existing->second.view->DetachRenderEffect(existing->second.effect.get());m_volumeBindings.erase(existing);}
+            auto effect=std::make_shared<RoiVolume::Effect>();
+            auto inserted=m_volumeBindings.emplace(view.id,VolumeBinding{port,effect,source}).first;attached.push_back(inserted);
+            if(!port->AttachRenderEffect(effect)){rollback();return false;}
+        }}catch(...){rollback();throw;}
+        return found;
+    }
+    void RefreshVolumes(){
+        if(!m_volumeDirty)return;m_volumeDirty=false;++m_volumeVersion;
+        if(m_displayRunning && m_displayRunning->volume)CancelDisplay();
+        m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& work){return bool(work.volume);}),m_displayQueue.end());
+        const auto graph=m_data->GetDataGraph();std::map<DataRevisionRef,std::vector<RoiVolume::Input>> groups;
+        for(const auto& item:m_shown)if(item.second.isVisible && item.second.read && item.second.presentation.volumeEnabled && GetSourceVisible(item.second.source))groups[item.second.source].push_back({item.second.read,item.second.presentation});
+        for(auto it=m_volumeBindings.begin();it!=m_volumeBindings.end();){const auto stamp=it->second.view->GetRenderInputStamp();
+            if(!stamp || stamp->dataRevision!=it->second.source || !groups.count(it->second.source)){it->second.view->DetachRenderEffect(it->second.effect.get());it->second.view->SetRenderNeeded();it=m_volumeBindings.erase(it);}else{it->second.effect->SetProduct({});it->second.view->SetRenderNeeded();++it;}}
+        m_state.volumeDisplay.reset();
+        for(const auto& group:groups){
+            if(!EnsureVolumeBindings(group.first)){RenderEffectState failure;failure.status=RenderEffectStatus::Failed;failure.failureReason=RenderEffectFailure::Unsupported;failure.message="ROI volume effect slot is occupied or unavailable.";m_state.volumeDisplay=failure;continue;}
+            DisplayWork work;work.source=m_data->GetData(graph,group.first);work.volume=VolumeWork{group.second,m_volumeVersion};std::vector<DataRevisionRef> refs{group.first};
+            for(const auto& input:group.second){const auto deps=input.read->GetDependencies();refs.insert(refs.end(),deps.begin(),deps.end());}
+            // The exact ROI revisions are retained as well as their underlying source dependencies.
+            for(const auto& item:m_shown)if(item.second.source==group.first && item.second.isVisible && item.second.presentation.volumeEnabled)refs.push_back(item.first);
+            auto started=FeatureInternal::StartInputReads(graph,refs,"roi-volume-display-reader");
+            if(!started){RenderEffectState failure;failure.status=RenderEffectStatus::Failed;failure.failureReason=RenderEffectFailure::InputMismatch;failure.message="ROI volume input reader is unavailable.";m_state.volumeDisplay=failure;continue;}
+            work.readers=std::make_shared<const FeatureInternal::InputReads>(std::move(*started));m_displayQueue.push_back(std::move(work));
+            RenderEffectState pending;pending.status=RenderEffectStatus::Staged;pending.stagedRevision=m_volumeVersion;pending.isRenderPending=true;m_state.volumeDisplay=pending;
+        }
+    }
+    RoiResult SetPresentation(const DataRevisionRef& ref,const RoiPresentationSettings& settings){
+        RoiResult result;const auto graph=m_data->GetDataGraph();const auto descriptor=GetDraftDescriptor(graph,ref);
+        if(!descriptor || descriptor->currentRevision!=ref){result.error=RoiError::RevisionConflict;return result;}
+        if(!(settings.opacityScale>=0 && settings.opacityScale<=1) || std::any_of(settings.colour.begin(),settings.colour.end(),[](double v){return !(v>=0 && v<=1);})
+            || (settings.boundary!=RoiBoundaryDisplay::Default && settings.boundary!=RoiBoundaryDisplay::AllOnTop && settings.boundary!=RoiBoundaryDisplay::Off)){result.error=RoiError::InvalidRequest;result.message="Invalid ROI presentation settings.";return result;}
+        const auto data=m_data->GetData(graph,ref);const auto* geometry=data?dynamic_cast<const RoiGeometryPayload*>(data->payload.get()):nullptr;
+        if(!geometry){result.error=RoiError::MissingInput;return result;}
+        const auto source=geometry->GetDefinition().source;
+        const auto sourceData=m_data->GetData(graph,source);const auto* image=sourceData?dynamic_cast<const ImageGrid3DPayload*>(sourceData->payload.get()):nullptr;
+        if(settings.volumeEnabled && (!image || !image->GetValid() || image->GetComponentCount()!=1)){result.error=RoiError::UnsupportedRoi;result.message="ROI volume settings require a scalar image volume.";return result;}
+        if(settings.volumeEnabled && !EnsureVolumeBindings(source)){result.error=RoiError::Unavailable;result.message="ROI volume effect slot is occupied or unavailable; disable the current effect first.";return result;}
+        RoiRequest request;request.action=RoiAction::SetMetadata;request.expectedRoi=ref;request.expectedCatalogRevision=descriptor->catalogRevision;request.metadata=descriptor->metadata;request.metadata.presentation=settings;
+        m_isPublishing=true;
+        try{result=m_data->SetRoi(request);}catch(...){m_isPublishing=false;throw;}
+        m_isPublishing=false;
+        if(result.error!=RoiError::None){m_volumeDirty=true;RefreshVolumes();return result;}
+        result.error=ShowRoi(ref,true);RefreshVolumes();StartDisplay();return result;
+    }
     void CancelDisplay(){
         if(m_displayCancel)m_displayCancel->store(true);
         if(m_displayChannel)m_displayChannel->changed.notify_all();
@@ -865,7 +947,7 @@ public:
             }return;
         }
         if(!ref && std::any_of(m_displayQueue.begin(),m_displayQueue.end(),matches))return;
-        if(!ref){m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& w){return !w.ref;}),m_displayQueue.end());if(m_displayRunning && !m_displayRunning->ref)CancelDisplay();}
+        if(!ref){m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& w){return !w.ref && !w.volume;}),m_displayQueue.end());if(m_displayRunning && !m_displayRunning->ref && !m_displayRunning->volume)CancelDisplay();}
         else if((m_displayRunning && m_displayRunning->ref==ref && !m_displayCancel->load()) || std::any_of(m_displayQueue.begin(),m_displayQueue.end(),[&](const auto& w){return w.ref==ref;}))return;
         const auto graph=m_data->GetDataGraph();auto refs=read->GetDependencies();refs.push_back(read->GetSource());
         auto readers=FeatureInternal::StartInputReads(graph,refs,"roi-display-reader");if(!readers){if(ref)m_shown.at(*ref).displayError=RoiError::Unavailable;else{m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}return;}
@@ -900,6 +982,7 @@ public:
                 for(const auto& plane:planes)publish({plane.first,plane.second,RoiOverlay::BuildSlice(work.read,work.source,plane.second,cancel)});
             };
             try{
+                if(work.volume){DisplayResult result;result.volume=RoiVolume::Prepare(work.source,work.volume->inputs,work.readers,work.volume->version,[&]{if(cancel->load())throw RoiError::Cancelled;});return result;}
                 if(work.cap){const auto check=[&]{if(cancel->load() || !work.cap->lifetime || work.cap->lifetime->load())throw RoiError::Cancelled;};check();const auto result=work.cap->prepare(check);check();return DisplayResult{RoiError::None,false,false,result};}
                 const auto bounds=work.read->GetBounds();if(work.isKnownEmpty || bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5])return DisplayResult{RoiError::None,true,work.needs3D};
                 // 切片分别交付；没有三维视图时不扫描/构建三维边界。
@@ -932,6 +1015,15 @@ public:
     {
       try {
         if(!m_displayFuture.valid() || !m_displayRunning)return;
+        if(m_displayRunning->volume){
+            if(!PollWorker())return;const auto work=*m_displayRunning;DisplayResult result;try{result=m_displayFuture.get();}catch(...){result.error=RoiError::Unavailable;}
+            if(m_worker.joinable())m_worker.join();m_workerFinishing.reset();m_displayRunning.reset();m_displayChannel.reset();m_displayProduct.reset();
+            if(work.volume->version==m_volumeVersion){
+                if(result.error==RoiError::None && result.volume){for(auto& item:m_volumeBindings)if(item.second.source==result.volume->source){item.second.effect->SetProduct(result.volume);item.second.view->SetRenderNeeded();}}
+                else if(result.error!=RoiError::Cancelled){RenderEffectState failure;failure.status=RenderEffectStatus::Failed;failure.failureReason=result.error==RoiError::TooLarge?RenderEffectFailure::ResourceLimit:RenderEffectFailure::InputMismatch;failure.message=result.error==RoiError::UnsupportedRoi?"ROI source coordinates cannot meet the float texture precision requirement.":"ROI volume mask preparation failed ("+std::to_string(int(result.error))+").";if(result.error==RoiError::UnsupportedRoi)failure.failureReason=RenderEffectFailure::PrecisionNotMet;m_state.volumeDisplay=failure;}
+            }
+            StartPendingOperation();StartDisplay();return;
+        }
         if(m_displayRunning->cap){
             if(!PollWorker())return;auto cap=std::move(*m_displayRunning->cap);DisplayResult result;try{result=m_displayFuture.get();}catch(const std::bad_alloc&){result.error=RoiError::TooLarge;}catch(...){result.error=RoiError::Unavailable;}
             if(m_worker.joinable())m_worker.join();m_workerFinishing.reset();m_displayRunning.reset();m_displayChannel.reset();m_displayProduct.reset();
@@ -1069,9 +1161,10 @@ public:
         if (m_owner!=std::thread::id{} && m_owner!=std::this_thread::get_id()) return false;
         CancelDrawing(false);m_drawing.reset();
         ++m_serial;if (m_cancel) m_cancel->store(true);
+        if(m_displayRunning && m_displayRunning->volume)m_volumeDirty=true;
         CancelDisplay();
         // 先失效逻辑草稿；在途结果及读取租约留到 tick 或 Detach 重试确认线程退出后回收。
-        m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& w){return !w.ref;}),m_displayQueue.end());
+        m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& w){return !w.ref && !w.volume;}),m_displayQueue.end());
         m_pending.reset();m_operation.reset();m_operationApplied=false;m_saveSerial.reset();m_state.operation={};m_state.isComputing=false;m_state.isSaving=false;
         if (m_widget) {
             m_widget->RemoveAllObservers(); m_widget->Off(); m_widget->SetInteractor(nullptr);
@@ -1092,6 +1185,7 @@ public:
     {
         for (auto& item:m_shown) for (auto& binding:item.second.bindings) {binding.service->RemoveOverlay(binding.overlay);try {(void)binding.view->SetRenderNeeded();}catch (...) {}}
         m_shown.clear();
+        for(auto& item:m_volumeBindings){item.second.view->DetachRenderEffect(item.second.effect.get());item.second.view->SetRenderNeeded();}m_volumeBindings.clear();m_state.volumeDisplay.reset();
         m_displayQueue.clear();
     }
     bool GetSourceVisible(const DataRevisionRef& ref) const
@@ -1110,7 +1204,11 @@ public:
             auto& item=it->second;const bool exists=catalog && std::any_of(catalog->GetEntries().begin(),catalog->GetEntries().end(),[&](const auto& e){return e.geometry.entityId==it->first.entityId;});
             const bool sourceVisible=GetSourceVisible(item.source);bool current=exists && sourceVisible;for(const auto& b:item.bindings){const auto stamp=b.view->GetRenderInputStamp();if(!stamp || stamp->dataRevision!=item.source)current=false;}
             if(!current){for(auto& b:item.bindings){b.service->RemoveOverlay(b.overlay);(void)b.view->SetRenderNeeded();}item.bindings.clear();item.mesh.reset();}
-            if(!exists){it=m_shown.erase(it);continue;}
+            if(!exists){m_volumeDirty=true;it=m_shown.erase(it);continue;}
+            const auto entry=std::find_if(catalog->GetEntries().begin(),catalog->GetEntries().end(),[&](const auto& e){return e.geometry.entityId==it->first.entityId;});
+            const auto settings=entry->metadata.presentation.value_or(RoiPresentationSettings{});
+            if(settings.volumeEnabled!=item.presentation.volumeEnabled || settings.colour!=item.presentation.colour || settings.opacityScale!=item.presentation.opacityScale || settings.boundary!=item.presentation.boundary){item.presentation=settings;m_volumeDirty=true;for(auto& b:item.bindings)b.overlay->SetBoundaryMode(settings.boundary);}
+            if(!current && item.presentation.volumeEnabled)m_volumeDirty=true;
             if(item.isVisible && sourceVisible && item.displayError==RoiError::None)for(const auto& view:m_views->GetViews(m_config.targetViews)){const auto port=m_views->GetFeaturePort(view.id);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;if(stamp && stamp->dataRevision==item.source && std::none_of(item.bindings.begin(),item.bindings.end(),[&](const auto& b){return b.view==port;})){restore.push_back(it->first);break;}}
             if(!sourceVisible)item.read.reset();
             ++it;
@@ -1436,6 +1534,7 @@ public:
     RegionMesh m_draftMesh;
     bool m_geometryDirty=false,m_geometryChanged=false;
     std::shared_ptr<CapMailbox> m_capMailbox=std::make_shared<CapMailbox>();
+    std::map<std::string,VolumeBinding> m_volumeBindings;std::uint64_t m_volumeVersion=0;bool m_volumeDirty=false;
     std::future<DisplayResult> m_displayFuture;
     std::optional<DisplayWork> m_displayRunning;std::vector<DisplayWork> m_displayQueue;
     std::shared_ptr<std::atomic<bool>> m_displayCancel;
@@ -1563,10 +1662,11 @@ bool RoiEditingHostFeature::OnHostTick()
     auto& state=*m_impl;
     if (state.GetAccessError()!=RoiError::None) return false;
     RoiSparseProjection::Layer::PollFrames();
+    for(const auto& item:state.m_volumeBindings){const auto display=item.second.effect->GetState();if(display.status!=RenderEffectStatus::Idle && display.stagedRevision==state.m_volumeVersion)state.m_state.volumeDisplay=display;}
     if(state.m_isDetaching)return state.StopWork();
     if(!state.GetDraftCurrent()){state.m_state.error=RoiError::SourceMismatch;if(!state.ClearDraft())return false;}
     state.PollOperation();
-    state.SetCommittedCurrent();state.PollDisplay();state.QueueSliceUpdates();state.StartDisplay();state.RefreshSelectedSections();
+    state.SetCommittedCurrent();state.RefreshVolumes();state.PollDisplay();state.QueueSliceUpdates();state.StartDisplay();state.RefreshSelectedSections();
     for(const auto& binding:state.m_bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
     for(const auto& shown:state.m_shown)for(const auto& binding:shown.second.bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
     if (!state.m_state.hasDraft) return true;
@@ -1601,6 +1701,8 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
         || (request.selection && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit)
         || (request.action==RoiEditingAction::Commit && request.selection && !request.primitive)
         || (request.output && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit && request.action!=RoiEditingAction::SetMetadata)
+        || ((request.action==RoiEditingAction::SetPresentation)!=request.presentation.has_value())
+        || (request.action==RoiEditingAction::SetPresentation && !request.roi)
         || (request.action==RoiEditingAction::SetVisible && !request.isVisible)) {result.error=RoiError::InvalidRequest; return result;}
     try {
         switch (request.action) {
@@ -1641,6 +1743,7 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             if (!state.m_state.hasDraft || !request.draft || request.draft->metadata.name.empty() || request.draft->metadata.name.size()>256 || request.draft->metadata.group.size()>256 || request.draft->metadata.description.size()>4096) {result.error=RoiError::InvalidRequest;break;}
             if(request.output){result.error=state.SetOutput(*request.output);if(result.error!=RoiError::None)break;}
             state.SetMetadata(request.draft->metadata);result.error=RoiError::None;break;
+        case RoiEditingAction::SetPresentation:result=state.SetPresentation(*request.roi,*request.presentation);break;
         case RoiEditingAction::ShowRoi:
             result.error=request.roi ? state.ShowRoi(*request.roi,request.isVisible.value_or(true)):RoiError::InvalidRequest;break;
         case RoiEditingAction::ApplySelection:

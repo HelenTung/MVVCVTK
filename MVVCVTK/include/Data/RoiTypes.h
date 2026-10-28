@@ -121,11 +121,20 @@ struct RoiDefinition final {
     std::vector<RoiNode> nodes;
 };
 
+enum class RoiBoundaryDisplay : std::uint8_t { Default, AllOnTop, Off };
+struct RoiPresentationSettings final {
+    bool volumeEnabled = false;
+    std::array<double,3> colour = {1.,.7,.15};
+    // 乘当前CT传递函数的采样不透明度，范围[0,1]；不是第二个体渲染器。
+    double opacityScale = 1;
+    RoiBoundaryDisplay boundary = RoiBoundaryDisplay::Default;
+};
 struct RoiMetadata final {
     std::string name;
     std::string group;
     std::string description;
     bool isArchived = false;
+    std::optional<RoiPresentationSettings> presentation;
 };
 
 struct RoiDescriptor final {

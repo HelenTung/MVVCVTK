@@ -118,3 +118,6 @@ add_test(NAME DataGraph.RoiVgGrowth COMMAND mvvcvtk_roi_operation_tests vg-growt
 add_test(NAME DataGraph.RoiVgShapes COMMAND mvvcvtk_roi_operation_tests vg-shapes)
 add_test(NAME DataGraph.RoiVgAdaptive COMMAND mvvcvtk_roi_operation_tests vg-adaptive)
 add_test(NAME DataGraph.RoiVgBoundary COMMAND mvvcvtk_roi_operation_tests vg-boundary)
+
+add_test(NAME DataGraph.RoiVgPresentation COMMAND mvvcvtk_roi_operation_tests vg-presentation)
+SetTestRuntime(DataGraph.RoiVgPresentation mvvcvtk_roi_operation_tests)

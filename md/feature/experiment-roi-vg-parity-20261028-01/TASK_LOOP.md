@@ -153,3 +153,61 @@ VgBoundary独立真值：9×3×3灰度条x2..6，初始x2..4的27体素精修至
 逐文件：RoiOperations.cpp为A1/A2；RoiOperationsTests.cpp为A1/A2/T2；RoiEditingTests.cpp为T1；RoiTest.cpp为E1静态动作约束/后端原因；UiText.h/.cpp为错误映射；Automation/main.cpp及CMakeLists.txt为既有target新增文本测试入口/注册；本记录与交付说明。没有公开ABI新改动、线程/发布协议改动、新依赖或SDK交付物改动；不改F1断言，不重开ABI/链接结论。
 
 候选构建out/batch3a-debug-build.*（roi-parity Debug六目标含Qt手工/自动化）与batch3a-release-build.*（vs2026-x64 Release五目标含Qt自动化）全部完整链接成功，无新compiler warning。候选测试out/batch3a-debug-tests.*为26/26、43.56s，batch3a-release-tests.*为26/26、24.69s。原始Git状态、命令/cwd/PID/退出码、逐文件sha256及运行后未变检查在各run.txt。提交后同一26项复跑证据预定out/batch3a-debug-committed-tests.*及batch3a-release-committed-tests.*，以实际退出码为准。最终diff out/batch3a-final.diff供协调者复核。无真实CT、VG对照/性能、安装态及R3整体准出。
+
+## 批5实现、F4诊断及交付参照（本节为最新恢复信息）
+
+本批提交前HEAD=4deadf0252108955bf8021ac2d24f45c590038e0，改动均为本人所有；本节与代码一并提交，提交后实际被验HEAD/status/diffstat/逐文件SHA256以out/batch5-debug-committed-tests.run.txt、batch5-release-committed-tests.run.txt为准。工作树始终E:/ROI/temp/roi-dev，分支experiment/roi-vg-parity-20261028-01；b7f对照树E:/ROI/temp/roi-dev-b7f已获协调者批准，只读源码、独立out，保留不删除。后续批3a-2必须独立在批5之后，A1局部搜索窗灰度跨度及E1正式目标隐式Begin，尚未实施。
+
+### 功能与逐文件变化
+
+可选RoiMetadata.presentation含独立volume开关、RGB[0,1]、采样不透明度倍率[0,1]、边界Default/AllOnTop/Off；缺省None不启用volume。颜色/倍率作用在现有CT scalar composite/TF1D中，不创建第二个volume/mapper。复杂ROI在原display worker准备局部源索引bbox RGBA，重叠按显式ref/catalog稳定顺序首个ROI优先。CPU/GPU已知数组约各4×候选体素数bytes；有GPU最大3D纹理extent与浮点坐标误差拒绝，未做1536³性能/VRAM验收。非scalar/非composite/TF2D显式不支持。UI以SetPresentation操作正式ROI，显示准备/实际帧状态分开；单effect槽被占用时拒绝且目录commitId不变。
+
+| 文件（相对本工作树） | 归属与变化 |
+|---|---|
+| MVVCVTK/include/Data/RoiTypes.h | 追加边界枚举/显示参数组，metadata尾部optional |
+| MVVCVTK/include/Data/DataPayloads.h | 验证新可选显示字段，旧None条件不变 |
+| MVVCVTK/src/Data/RoiService.cpp | 验证/保存可选显示设置，旧metadata写入未携带新组时保留已有新组 |
+| MVVCVTK/src/Data/RoiArchive.cpp | 恢复前验证新元信息，非法值原子拒绝 |
+| MVVCVTK/features/RoiEditing/include/Host/RoiEditingHostFeature.h | 追加SetPresentation和optional请求/状态 |
+| MVVCVTK/features/RoiEditing/src/RoiEditingHostFeature.cpp | 复用RoiOverlay/Queue-Start-PollDisplay，单worker体素准备、条件发布、单槽接纳/回滚、原actor边界phase；新写入沿用发布重入guard |
+| MVVCVTK/features/RoiEditing/src/RoiVolumeEffect.h/.cpp | 私有现有RenderEffect扩展，Product/Texture和采样前FrameUse；无新增volume actor/mapper |
+| MVVCVTK/features/RoiEditing/CMakeLists.txt | 既有roi_editing target追加私有源 |
+| test/DataGraph/RoiOperationsTests.cpp及CMakeLists.txt | metadata/归档/旧调用保留/NaN/非法归档真值及注册 |
+| test/RoiEditing/RoiEditingTests.cpp及CMakeLists.txt | 实际volume/边界RGBA、单槽拒绝、frame use拒绝/默认无登记、实际Host开启/关闭及受阻体素准备Detach；新增2注册 |
+| test/QtHost/Manual/Modules/RoiTest.cpp | SetPresentation面板与显示状态 |
+| test/QtHost/Manual/Support/UiText.cpp | 显示参数/选项中文及业务说明 |
+| 本TASK_LOOP及交付说明 | 证据、失败、ABI/生命周期限制与恢复信息 |
+
+### 工程、构建与画面判据
+
+私有源列表触发ENGINEERING 11.1。E树重新configure roi-parity（继承vs2026-x64，关不相关Feature）与完整vs2026-x64，out/batch5-{lean,full}-configure.*及展开trace。以实际cache/CMake条件展开的add target/FOLDER逐项核对Select-Xml //Project[@Path]：33/33和87/87，缺失/多余/组差异均0，均含4个CMake辅助项目；out/batch5-*-solution-audit.tsv、batch5-*-select-xml.txt、batch5-solution-audit.txt。子代理曾给34/79的错误估数，已撤回，不采用。configure有既有CMake4.3 CMP0200开发者warning，不修改依赖/策略来消警。
+
+最终新采样前持有版本：Debug六目标完整链接out/batch5-presample-final-debug-build.*，Release六目标out/batch5-presample-final-release-build.*（ROI操作/基础/编辑/header probe/Qt手工/Qt自动化）；成功且无新C++ warning。out/batch5-presample-debug-tests.*定向4/4通过。后续提交后29项参照按日志实际结果报告，不能预写通过。
+
+画面验证是合成真实OpenGL/Host路径，不是VG像素等价或真实工件：128×128全帧RGBA；changed按RGB任一字节不同，红色R>G+8且R>B+8，各须>500。实际观察changed=red=2636。Disable与原CT全帧RGBA逐字节相等（0容差）；异源candidate不套旧ROI。边界同128²全帧RGB changed口径，前景遮挡下Default与只画遮挡物逐字节相同；AllOnTop须>80，实际252；Off与基准RGBA逐字节相同。采样前登记被拒时OnRenderStart=false、Failed和原因可见、队列无入项、CT像素精确；未启用volume不登记新的VolumeFrameUse（既有projection/section FrameUse仍保留）。最终快照以Debug定向1次及提交后Debug/Release各1次为逐配置观测；早期探索不并入最终快照次数。
+
+### F4：原始失败、对照与诊断（不改产品去迎合断言）
+
+原始候选Debug整套29首跑28/29，总37.64s，All22.87s，out/batch5-debug-tests.log:179是TestSelectedSurfaceLayerSections中原297行Require(cancel.called&&cancel.ok&&cancel.held)。Release首跑29/29、30.35s只作参照，不能抵消Debug。原共有25预跑24/25、36.26s，与b7f CPU构建并发。原29与25的All调用顺序相同，4个新增注册不是All内的前置状态。
+
+协调者要求的空载3次在与首跑21/21 SHA相同的代码上均24/25：36.81/36.07/36.05s，out/batch5-idle-common25-{1,2,3}.*。有.25s CPU采样/最终已观测进程CPU，32逻辑核，系统均值6.41/6.42/6.14%；无本任务编译并发，不声称背景进程绝对静止。原首跑无CPU采样，不能事后还原其实际负载。
+
+b7f独立树首次空载25/25、47.62s；补空载3次25/25、50.92/49.32/49.22s；两版本selected-layer CLI各3次均过。b7f带载第1次24/25、40.70s，同一断言；第2次在停止要求到达前完成并25/25；第3次已停止排除。负载同四目标Debug/parallel4、独立roi-parity-load binaryDir，CPU/线程/起止全留baseline out/，不冒充与历史未知CPU完全一致。b7f无4个新项，记N/A，不写29/29对照。
+
+曾按早期裁决试加3处默认no-op/dirty优化A；A构建已自行成功但未测试，随后仅撤回本人3处，out/batch5-default-compat-A-withdrawn.patch与batch5-restored-snapshot.tsv验证21/21 SHA等于原29首跑。A记“未测试已撤回”，不是修复，没有进程被终止；后来的负载控制器第3轮确实按要求终止，见baseline-loaded-controls-stopped.txt，二者不能混淆。
+
+F4定性：called/ok只证回调与Cancel返回成功，不蕴含GPU仍在飞；held是owner字符串的读者阻塞者，缺少未完成frame前提。Layer::Unbind→最后tracker析构End→同调用Poll，GPU完成时reader==0合法。out/batch5-selected-layer-attribution.md及batch5-selected-layer-assertion-semantics.md有未改文件SHA、触点行号与语义论证。
+
+独立Probe只在out/sequence-probe；受控Reader/Fence及原断言未动。匹配CTest cwd/PATH的out/batch5-sequence-ctest-env.log:46–48实际捕获called=1/ok=1/held=0、reader1→0、frame481 glClientWaitSync=0x911A GL_ALREADY_SIGNALED、open/pending/callback all/window全0、DROPPED=0。反向样本held1、0x911B TIMEOUT、pending1/callback4，说明有分辨力。Probe会改时序；**未证明原始3次失败各自均为合法释放，只证明该类失败存在合法实例且断言语义不成立**。不把原始失败写成通过。
+
+前缀/分组仅线索：0/5/9及单8 held1，6/7/8/10及单6 held0，非单调；在已测诊断中最小非空集合是{TestSparseProjectionCapRetirement}，单用例接SelectedLayer即可触发。见out/batch5-sequence-diagnosis.md和每次run.txt，不据此认定该前置有产品缺陷或批5因果。
+
+F1/F4是同一类判据设计问题的两个实例（均在没有GPU仍未完成前提时要求reader必须held），不是两处互不相关的产品bug。本轮不改两条断言，不以复跑结案。协调者已接受F4诊断并允许批5在静态安全论证后作为开发提交，整体R3仍受既有F1及后续独立复核限制。
+
+### 静态安全与剩余边界
+
+out/batch5-frame-reader-safety.md逐路径说明：已绘制projection/section先QueueCompletion强持FrameUse再draw；取消/解绑只清CPU/cache和弱观察，不能清帧回调捕获；TIMEOUT保留，GPU完成或强制finish后才释放。新Volume曾发现OnRenderStop事后登记的自有缺口，已独立修到OnRenderStart采样前登记Product+Texture+reader；拒绝禁用并Failed、默认不新增体FrameUse、OnStop只解绑、完成队列继续持有。该修正与F4默认路径无关，不修改Core Reader/Fence。上下文失效为显式失败/资源销毁边界，不冒充成功或已做驱动故障验收。
+
+V05材料表面生长未冒充实现：SurfaceDeterminationHostTypes.h:79–100的GenerationSnapshot给点/三角形/有效性/可选isoEstimate，注释仅保证已检查的三角形条件；HostFeature.h:35–44提供snapshot，无通用已确定表面体素侧/闭合屏障查询契约。现有SurfaceInterior/Layer不等于材料界面种子生长。需要标定表面侧分类/闭合与部分ROI边界定义，由协调者决定后续，不自行扩Surface模块。1/2/4/8bit按用户决定未做。无真实CT/VG精度、安装态SDK或性能/1536³验收。
+
+公开字段继续是破坏性ABI扩展，所有边界消费者一致重编，禁止混用；原8f尺寸数字不当作当前布局实测。旧链接结论仍是“已观察：旧增量产物稳定崩溃、同源码完整重链接后同一用例通过；未独立复算因果”，保留旧失败EXE/PDB与日志，不重开或弱化。

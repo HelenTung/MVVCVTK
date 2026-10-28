@@ -286,6 +286,12 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto result=panel->GetSession()->SetRoi(request);
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});
     });
+    panel->AttachAction("SetPresentation",{{"roi",""},{"volumeEnabled",false},{"roiColour",QJsonArray{1.,.7,.15}},{"roiOpacity",1.},{"boundaryDisplay","Default"}},[panel,feature](auto id,const auto& p){
+        RoiEditingRequest request;request.action=RoiEditingAction::SetPresentation;request.roi=GetRef(p["roi"]);RoiPresentationSettings settings;
+        settings.volumeEnabled=GetBool(p,"volumeEnabled");settings.colour=GetArray<double,3>(p["roiColour"]);settings.opacityScale=GetNumber(p,"roiOpacity");
+        settings.boundary=GetEnum<RoiBoundaryDisplay>(p,"boundaryDisplay",{{"Default",RoiBoundaryDisplay::Default},{"AllOnTop",RoiBoundaryDisplay::AllOnTop},{"Off",RoiBoundaryDisplay::Off}});request.presentation=settings;
+        const auto result=feature->SendRequest(request);panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)},{"message",QString::fromStdString(result.message)},{"renderStatus",settings.volumeEnabled?"等待体素准备与实际帧":"已禁用独立体渲染"}});
+    });
     panel->AttachAction("Copy",{{"roi",""},{"name","区域副本"}},[panel](auto id,const auto& p) {
         const auto roi=panel->GetSession()->GetRoiDescriptor(GetRef(p["roi"]));
         if(!roi)throw std::invalid_argument("所选区域不可用");
@@ -421,7 +427,8 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             {"group",QString::fromStdString(item.metadata.group)},{"isArchived",item.metadata.isArchived},
             {"description",QString::fromStdString(item.metadata.description)},{"source",GetRefText(item.definition.source)}});
         QJsonArray displayFailures;for(const auto& failure:state.displayFailures)displayFailures.append(QJsonObject{{"roi",GetRefText(failure.first)},{"error",int(failure.second)}});
-        panel->SetState({{"isInputReady",inputReady},{"disabled",disabled},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
+        const auto volume=state.volumeDisplay.value_or(RenderEffectState{});
+        panel->SetState({{"volumeStatus",int(volume.status)},{"volumeFailure",QString::fromStdString(volume.message)},{"volumeRenderedRevision",QString::number(volume.renderedRevision)},{"volumePending",volume.isRenderPending},{"isInputReady",inputReady},{"disabled",disabled},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
             {"referenceBindingRevision",reference?QString::number(reference->bindingRevision):QString()},
             {"displayFailures",displayFailures},{"regions",regions},{"hasDraft",state.hasDraft},{"isVisible",state.isVisible},{"isDragging",state.isDragging},
             {"isComputing",state.isComputing},{"isSaving",state.isSaving},{"undoCount",int(state.undoCount)},{"redoCount",int(state.redoCount)},{"displayError",int(state.displayError)},{"displayStatus",int(state.displayStatus)},{"previewAccuracy","复杂区域为源体素边界近似预览"},

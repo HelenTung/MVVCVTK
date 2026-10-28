@@ -1020,6 +1020,9 @@ public:
             if (!GetDataRevisionRefValid(entry.geometry)
                 || entry.metadata.name.empty() || entry.metadata.name.size() > 256
                 || entry.metadata.group.size() > 256 || entry.metadata.description.size() > 4096
+                || (entry.metadata.presentation && (!(entry.metadata.presentation->opacityScale>=0 && entry.metadata.presentation->opacityScale<=1)
+                    || (entry.metadata.presentation->boundary!=RoiBoundaryDisplay::Default && entry.metadata.presentation->boundary!=RoiBoundaryDisplay::AllOnTop && entry.metadata.presentation->boundary!=RoiBoundaryDisplay::Off)
+                    || std::any_of(entry.metadata.presentation->colour.begin(),entry.metadata.presentation->colour.end(),[](double value){return !(value>=0 && value<=1); })))
                 || (i && !(m_entries[i - 1].geometry.entityId < entry.geometry.entityId))) return false;
         }
         return true;

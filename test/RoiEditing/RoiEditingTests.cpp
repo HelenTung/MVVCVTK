@@ -9,6 +9,12 @@
 #include "RoiSliceCoverageReference.h"
 #include "../../MVVCVTK/features/Support/include/Render/Support/RenderFrameLifetime.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseClipping.h"
+#include "../../MVVCVTK/features/RoiEditing/src/RoiVolumeEffect.h"
+#include <vtkOpenGLGPUVolumeRayCastMapper.h>
+#include <vtkVolume.h>
+#include <vtkVolumeProperty.h>
+#include <vtkColorTransferFunction.h>
+#include <vtkPiecewiseFunction.h>
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
@@ -155,6 +161,74 @@ public:
         const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor,v.lease};
     }
 };
+void TestVolumePresentation(){
+    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(17,17,17);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),17*17*17,1.f);
+    const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,image,scope);const auto graph=data->GetDataGraph();const auto sourceData=data->GetData(graph,source);
+    RoiRequest request;request.definition.source=source;request.metadata.name="volume";RoiPrimitive box;box.localToSource={4,0,0,8,0,4,0,8,0,0,4,8,0,0,0,1};request.definition.nodes={{RoiNodeKind::Primitive,box}};
+    const auto created=data->SetRoi(request);Require(created.error==RoiError::None && created.roi,"volume ROI creation failed");
+    const auto read=data->GetRoi(data->GetDataGraph(),created.roi->revision,source).roi;Require(bool(read),"volume ROI read failed");
+    auto lifetime=sourceData->lifetime.lock();auto reader=lifetime->StartResourceUse(source,"roi-volume-frame-test");Require(bool(reader),"volume reader rejected");
+    auto readers=std::make_shared<std::vector<std::shared_ptr<const DataResourceLease>>>();readers->push_back(std::move(reader));
+    RoiPresentationSettings settings;settings.volumeEnabled=true;settings.colour={1,0,0};
+    auto product=RoiVolume::Prepare(sourceData,{{read,settings}},readers,1,[]{});readers.reset();
+    Require(product->size==std::array<int,3>{9,9,9},"volume texture must use the ROI candidate box");
+    for(std::size_t i=0;i<product->rgba.size();i+=4)Require(product->rgba[i]==255 && product->rgba[i+1]==0 && product->rgba[i+2]==0 && product->rgba[i+3]==255,"volume RGBA membership differs from the independent closed cube");
+    vtkNew<vtkRenderer> renderer;vtkNew<vtkRenderWindow> window;window->SetOffScreenRendering(1);window->SetShowWindow(false);window->SetMultiSamples(0);window->SetSize(128,128);window->AddRenderer(renderer);
+    vtkNew<vtkOpenGLGPUVolumeRayCastMapper> mapper;mapper->SetInputData(image);mapper->SetAutoAdjustSampleDistances(0);mapper->SetSampleDistance(.5);
+    vtkNew<vtkVolume> volume;volume->SetMapper(mapper);volume->GetProperty()->ShadeOff();volume->GetProperty()->SetInterpolationTypeToNearest();
+    volume->GetProperty()->GetRGBTransferFunction()->AddRGBPoint(0,1,1,1);volume->GetProperty()->GetRGBTransferFunction()->AddRGBPoint(1,1,1,1);
+    volume->GetProperty()->GetScalarOpacity()->AddPoint(0,.04);volume->GetProperty()->GetScalarOpacity()->AddPoint(1,.04);renderer->AddVolume(volume);
+    auto* camera=renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(8,8,60);camera->SetFocalPoint(8,8,8);camera->SetViewUp(0,1,0);camera->SetParallelScale(12);camera->SetClippingRange(.1,100);
+    window->Render();window->WaitForCompletion(); // Host invokes effect hooks only inside an initialized context.
+    std::vector<std::function<void(RenderFrameOutcome)>> completions;RenderEffectTarget target;target.targetKind=RenderTargetKind::Volume;target.mapper=mapper;target.shaderProperty=volume->GetShaderProperty();target.inputStamp={source};
+    unsigned registrations=0;bool rejectFrameUse=false;
+    target.queueFrameCompletion=[&](auto callback){++registrations;if(rejectFrameUse)return false;completions.push_back(std::move(callback));return true;};
+    auto effect=std::make_shared<RoiVolume::Effect>();auto binding=effect->BuildEffectBinding(target,RenderBindingUse::Current);Require(bool(binding),"volume effect binding unavailable");
+    const auto frame=[&]{Require(binding->OnRenderStart(renderer),"volume effect start failed");window->Render();Require(binding->OnRenderStop(),"volume effect stop failed");window->WaitForCompletion();
+        auto pending=std::move(completions);completions.clear();for(auto& callback:pending)callback({1,true,true});
+        std::unique_ptr<unsigned char[]> pixels(window->GetRGBACharPixelData(0,0,127,127,0));Require(bool(pixels),"volume frame readback failed");return std::vector<unsigned char>(pixels.get(),pixels.get()+128*128*4);};
+    const auto plain=frame();Require(registrations==0 && completions.empty(),"disabled volume registered a frame use");effect->SetProduct(product);const auto coloured=frame();
+    Require(effect->GetState().status==RenderEffectStatus::Ready && effect->GetState().renderedRevision==1,"volume readiness lacks a completed actual frame");
+    unsigned changed=0,red=0;for(std::size_t i=0;i<plain.size();i+=4){changed+=plain[i]!=coloured[i] || plain[i+1]!=coloured[i+1] || plain[i+2]!=coloured[i+2];red+=int(coloured[i])>int(coloured[i+1])+8 && int(coloured[i])>int(coloured[i+2])+8;}
+    Require(changed>500 && red>500,"ROI volume settings did not colour actual CT samples");
+    // Disable restores the same volume mapper/TF output exactly; no boundary actor participates.
+    const DataRevisionRef unrelated{data->CreateDataEntityId(),1};Require(binding->SetRenderInput({unrelated}) && frame()==plain,"an unrelated candidate input received the previous source ROI effect");
+    Require(binding->SetRenderInput({source}),"volume source restore failed");
+    effect->SetProduct({});const auto admittedBeforeDisable=registrations;Require(frame()==plain && registrations==admittedBeforeDisable,"disabling ROI volume changed CT pixels or registered a frame use");
+    effect->SetProduct(product);rejectFrameUse=true;const auto beforeReject=registrations;
+    Require(!binding->OnRenderStart(renderer) && effect->GetState().status==RenderEffectStatus::Failed && effect->GetState().message.find("before sampling")!=std::string::npos,"frame-use refusal was not visible before GPU sampling");
+    window->Render();Require(binding->OnRenderStop(),"rejected frame stop failed");window->WaitForCompletion();
+    std::unique_ptr<unsigned char[]> rejectedPixels(window->GetRGBACharPixelData(0,0,127,127,0));
+    Require(rejectedPixels && std::equal(plain.begin(),plain.end(),rejectedPixels.get()) && completions.empty() && registrations==beforeReject+1,"rejected frame use still drew ROI samples or queued a use");
+    rejectFrameUse=false;
+
+    effect->SetProduct(product);Require(binding->OnRenderStart(renderer),"volume retirement start failed");window->Render();Require(binding->OnRenderStop(),"volume retirement stop failed");window->WaitForCompletion();
+    std::weak_ptr<const RoiVolume::Product> retained=product;effect->SetProduct({});binding->ResetEffect();product.reset();
+    Require(!retained.expired() && GetReaderHeld(*data,scope,"roi-volume-frame-test"),"submitted volume frame lost its mask/reader before completion");
+    for(auto& callback:completions)callback({2,true,true});completions.clear();
+    Require(retained.expired() && !GetReaderHeld(*data,scope,"roi-volume-frame-test"),"completed volume frame retained its mask/reader");
+    binding.reset();effect.reset();renderer->RemoveVolume(volume);window->Finalize();
+    std::cout<<"ROI volume actual frame changed="<<changed<<" red="<<red<<" disabled=exact; mask/reader retirement passed\n";
+}
+void TestBoundaryPresentation(){
+    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),125,1.f);const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"boundary settings attach failed");
+    RoiRequest request;request.metadata.name="boundary";RoiPrimitive box;box.localToSource={1,0,0,2,0,1,0,2,0,0,1,2,0,0,0,1};request.definition={source,{{RoiNodeKind::Primitive,box}}};const auto made=data->SetRoi(request);Require(made.error==RoiError::None && made.roi,"boundary ROI creation failed");
+    auto* camera=main->renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(2,2,12);camera->SetFocalPoint(2,2,2);camera->SetViewUp(0,1,0);camera->SetParallelScale(4);camera->SetClippingRange(.1,30);
+    vtkNew<vtkCubeSource> obstacle;obstacle->SetBounds(-20,20,-20,20,5,6);vtkNew<vtkPolyDataMapper> mapper;mapper->SetInputConnection(obstacle->GetOutputPort());vtkNew<vtkActor> actor;actor->SetMapper(mapper);actor->GetProperty()->SetColor(.2,.2,.2);actor->GetProperty()->LightingOff();main->renderer->AddActor(actor);
+    RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=made.roi->revision;presentation.presentation=RoiPresentationSettings{};
+    const auto pixels=[&]{main->window->Render();main->window->WaitForCompletion();std::unique_ptr<unsigned char[]> rgba(main->window->GetRGBACharPixelData(0,0,127,127,0));Require(bool(rgba),"boundary frame read failed");return std::vector<unsigned char>(rgba.get(),rgba.get()+128*128*4);};
+    const auto obstacleOnly=pixels();Require(editor.SendRequest(presentation).error==RoiError::None,"default boundary setting failed");const auto normal=pixels();
+    Require(normal==obstacleOnly,"Default boundary unexpectedly ignored the foreground occluder");
+    presentation.presentation->boundary=RoiBoundaryDisplay::AllOnTop;Require(editor.SendRequest(presentation).error==RoiError::None,"AllOnTop boundary setting failed");const auto top=pixels();unsigned changed=0;for(std::size_t i=0;i<top.size();i+=4)changed+=top[i]!=normal[i] || top[i+1]!=normal[i+1] || top[i+2]!=normal[i+2];Require(changed>80,"AllOnTop did not draw occluded ROI boundary pixels");
+    presentation.presentation->boundary=RoiBoundaryDisplay::Off;Require(editor.SendRequest(presentation).error==RoiError::None && pixels()==obstacleOnly,"Off did not hide all boundary pixels");
+    const auto stable=data->GetDataGraph().commitId;presentation.presentation->volumeEnabled=true;const auto rejected=editor.SendRequest(presentation);
+    Require(rejected.error==RoiError::Unavailable && rejected.message.find("occupied")!=std::string::npos && data->GetDataGraph().commitId==stable,"occupied single effect slot modified metadata or lacked its reason");
+    presentation.presentation->volumeEnabled=false;presentation.presentation->opacityScale=std::numeric_limits<double>::quiet_NaN();Require(editor.SendRequest(presentation).error==RoiError::InvalidRequest && data->GetDataGraph().commitId==stable,"invalid display parameters changed the catalogue");
+    Require(editor.DetachHost(),"boundary settings detach failed");main->renderer->RemoveActor(actor);
+    std::cout<<"ROI boundary occluded Default=exact AllOnTop changed="<<changed<<" Off=exact; busy=reject/no commit\n";
+}
 class SectionStateProbe final:public vtkProp {
 public:
     static SectionStateProbe* New();vtkTypeMacro(SectionStateProbe,vtkProp);
@@ -1410,6 +1484,30 @@ void TestHostEditing(const char* sample)
     Require(saved.error==RoiError::None && saved.roi && !editor->GetState().hasDraft,"actual Host ROI commit failed");
     const auto committed=session.GetRoiDescriptor(saved.roi->revision);
     Require(committed && committed->definition.source==geometry.dataRevision && committed->metadata.name==draft.metadata.name,"actual Host committed ROI lost source or metadata");
+    if(!sample){
+        RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=saved.roi->revision;presentation.presentation=RoiPresentationSettings{};presentation.presentation->volumeEnabled=true;presentation.presentation->boundary=RoiBoundaryDisplay::Off;
+        const auto admitted=editor->SendRequest(presentation);Require(admitted.error==RoiError::None,"actual Host volume settings not admitted");
+        pump([&]{const auto state=editor->GetState();if(state.volumeDisplay && state.volumeDisplay->status==RenderEffectStatus::Failed)throw std::runtime_error("actual Host volume failed: "+state.volumeDisplay->message);
+            if(state.volumeDisplay && state.volumeDisplay->status==RenderEffectStatus::Ready && state.volumeDisplay->renderedRevision)return true;
+            (void)session.SendRender({{"main"}});return false;});
+        const auto shown=session.GetRoiDescriptor(saved.roi->revision);Require(shown && shown->metadata.presentation && shown->metadata.presentation->volumeEnabled,"actual Host volume metadata missing");
+        presentation.presentation->volumeEnabled=false;presentation.presentation->boundary=RoiBoundaryDisplay::Default;Require(editor->SendRequest(presentation).error==RoiError::None,"actual Host volume disable failed");
+        (void)session.SendUpdates();Require(!editor->GetState().volumeDisplay,"actual Host disabled volume still holds its effect slot");
+    }
+    if(!sample){
+        auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);
+        struct ResetObserver {~ResetObserver(){RoiVolume::SetPreparationObserverForTesting({});}} reset;
+        RoiVolume::SetPreparationObserverForTesting([gate]{gate->Hold();});
+        RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=saved.roi->revision;presentation.presentation=RoiPresentationSettings{};presentation.presentation->volumeEnabled=true;
+        Require(editor->SendRequest(presentation).error==RoiError::None,"blocked Host volume not admitted");pump([&]{return gate->GetIsHeld();});
+        const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{Require(!session.DetachFeature(*editor) && editor->GetState().isAttached,"Host detached with volume preparation still held");});
+        Require(observation.returnedWhileHeld,"Host detach waited for volume preparation");
+        const auto deadline=std::chrono::steady_clock::now()+TaskInterleaving::synchronizationTimeout;bool stopped=false;while(!stopped && std::chrono::steady_clock::now()<deadline){stopped=session.DetachFeature(*editor);std::this_thread::yield();}
+        Require(stopped && !editor->GetState().isAttached,"Host volume detach retry did not finish");RoiVolume::SetPreparationObserverForTesting({});
+        Require(session.AttachFeature(editor),"Host volume detach prevented reattach");
+        presentation.presentation->volumeEnabled=false;Require(editor->SendRequest(presentation).error==RoiError::None,"Host volume detach recovery disable failed");
+        std::cout<<"host-volume-detach-retry returned_while_held="<<observation.returnedWhileHeld<<'\n';
+    }
     for(bool stopSession:{false,true}){
         auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);
         Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"Host retry draft failed");
@@ -1443,7 +1541,7 @@ int main(int argc,char** argv)
     _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);
     _CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
 #endif
-    try {
+    try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
         if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
         if(argc==2&&std::string(argv[1])=="simple-slice-source-intersection"){TestSimpleSliceSourceIntersection();return 0;}

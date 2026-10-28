@@ -244,7 +244,7 @@ RoiArchiveRestoreResult RoiService::LoadArchiveReader(const RoiArchiveReader& re
         std::set<DataRevisionRef> originalIds;
         for(const auto& item:bundle.rois){
             if(item.schemaVersion!=bundle.schemaVersion || !GetDataRevisionRefValid(item.originalRevision) || !originalIds.insert(item.originalRevision).second
-                || item.metadata.name.empty() || item.metadata.name.size()>256 || item.metadata.group.size()>256 || item.metadata.description.size()>4096){result.error=RoiError::InvalidRequest;return result;}
+                || !RoiCatalogPayload({{item.originalRevision,item.metadata}}).GetValid()){result.error=RoiError::InvalidRequest;return result;}
             if(item.nodes.empty() || item.nodes.size()>roiNodeLimit || (item.source.image && (GetDataRevisionRefValid(item.source.image->dataRevision) || item.source.image->bindingRevision!=0 || !item.source.image->metadata.attributes.empty() || !item.source.image->metadata.source.uri.empty()))){result.error=RoiError::InvalidRequest;return result;}
             const auto mapped=sources.find(item.sourceKey);if(mapped==sources.end()){result.error=RoiError::SourceUnresolved;return result;}
             const auto source=graph.view->GetData(mapped->second);if(!source){result.error=RoiError::SourceUnresolved;return result;}
