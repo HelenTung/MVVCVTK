@@ -43,11 +43,20 @@ inline Point ToEye(const Camera& camera,const Point& p){return camera.parallel?S
 inline void Append(std::vector<Segment>& out,const Domain& domain,Point a,Point b,bool rear=false){if(domain.Clip(a,b))out.push_back({a,b,rear});}
 inline void Basis(Point normal,Point& u,Point& v){normal=Unit(normal);u=Unit(Cross(normal,std::abs(normal[2])<.9?Point{0,0,1}:Point{0,1,0}));v=Cross(normal,u);}
 inline Matrix PrimitiveMatrix(const RoiPrimitive& p){
-    if(p.shape==RoiShape::Box || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour)return p.localToSource;
+    if(p.shape==RoiShape::Box || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour)return p.localToSource;
     if(p.shape==RoiShape::HalfSpace || p.shape==RoiShape::ProjectedContour)return roiIdentityMatrix;
     Matrix matrix=roiIdentityMatrix;Point u{1,0,0},v{0,1,0},axis{0,0,1};
-    if(p.shape==RoiShape::Cylinder){axis=Unit(p.normal);Basis(axis,u,v);}
+    if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone){axis=Unit(p.normal);Basis(axis,u,v);}
     for(int r=0;r<3;++r){matrix[r*4]=u[r]*p.radius;matrix[r*4+1]=v[r]*p.radius;matrix[r*4+2]=axis[r]*(p.shape==RoiShape::Sphere?p.radius:1);matrix[r*4+3]=p.origin[r];}return matrix;
+}
+inline RoiPrimitive GetRoundedContour(const RoiPrimitive& primitive){
+    RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.localToSource=primitive.localToSource;contour.depth=primitive.depth;
+    const auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});const double radius=rounded.radius,hx=rounded.halfSize[0],hy=rounded.halfSize[1];std::vector<std::array<double,2>> ring;
+    if(radius==0)ring={{{hx,hy}},{{-hx,hy}},{{-hx,-hy}},{{hx,-hy}}};
+    else{constexpr double tau=6.2831853071795864769;
+        for(int corner=0;corner<4;++corner){const double x=(corner==0 || corner==3)?hx-radius:radius-hx,y=corner<2?hy-radius:radius-hy;
+            for(int i=0;i<32;++i){const double angle=tau*(corner*32+i)/128.;ring.push_back({x+radius*std::cos(angle),y+radius*std::sin(angle)});}}}
+    contour.contours.push_back(std::move(ring));return contour;
 }
 inline std::vector<Segment> SelectEdges(const std::vector<Edge>& edges,const Camera& camera,std::size_t first=0){
     std::vector<Segment> result;result.reserve((edges.size()-first)/4);

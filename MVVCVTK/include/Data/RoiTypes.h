@@ -28,7 +28,7 @@ inline constexpr std::string_view roiCatalogBinding = "session.roi.catalog";
 
 enum class RoiShape : std::uint8_t {
     Box, HalfSpace, MaskReference, Sphere, Cylinder, Ellipsoid,
-    Contour, ProjectedContour, Brush, VoxelSet, EllipticCylinder
+    Contour, ProjectedContour, Brush, VoxelSet, EllipticCylinder, RoundedRectangle, Cone
 };
 
 struct RoiVoxel final {
@@ -75,6 +75,11 @@ enum class RoiNodeKind : std::uint8_t {
     Empty, SourceDomain, Primitive, Union, Intersection, Difference
 };
 
+struct RoiRoundedRectangleParams final {
+    std::array<double,2> halfSize = {1,1}; // 局部XY半尺寸；localToSource可继续作仿射变换。
+    double radius = 0; // 局部圆角半径，0为矩形；不得超过较小半尺寸。
+};
+
 struct RoiPrimitive final {
     RoiShape shape = RoiShape::Box;
     // sourcePoint = localToSource * localPoint；Box 局部域为 [-1,1]^3。
@@ -85,7 +90,7 @@ struct RoiPrimitive final {
     // 同源同网格的精确掩码修订，非零为前景；不接受额外空间变换。
     std::optional<DataRevisionRef> mask;
     RoiBoundaryPolicy boundaryPolicy = RoiBoundaryPolicy::Closed;
-    // 曲面使用 origin 为中心、normal 为柱轴；球体 height 必须为 0。
+    // 曲面使用origin为中心、normal为轴；Cone底面在-height/2，顶点在+height/2，radius为底面半径。
     double radius = 0;
     double height = 0;
     // 轮廓局部 XY 平面，多环奇偶填充；深度沿局部 Z，包含端面。
@@ -99,6 +104,8 @@ struct RoiPrimitive final {
     std::shared_ptr<const RoiVoxelSet> voxels;
     // 空集合表示全部非零标签，非空时只选择这些固定标签。
     std::vector<std::uint64_t> labels;
+    // 缺省为局部[-1,1]^2的直角矩形；Z使用depth。非正方形可保持真正圆弧角。
+    std::optional<RoiRoundedRectangleParams> roundedRectangle;
 };
 
 struct RoiNode final {
@@ -163,6 +170,7 @@ enum class RoiSelectionMode : std::uint8_t { Replace, Add, Subtract, Intersect }
 enum class RoiOutputMode : std::uint8_t { UpdateTarget, CreateNew };
 enum class RoiBooleanOperation : std::uint8_t { Union, Intersection, Difference };
 enum class RoiMorphologyOperation : std::uint8_t { Dilate, Erode, Open, Close };
+enum class RoiMorphologyKernel : std::uint8_t { Sphere, Box };
 enum class RoiRadiusUnit : std::uint8_t { Millimetres, Voxels };
 enum class RoiConnectivity : std::uint8_t { Faces, Full };
 enum class RoiComponentOperation : std::uint8_t { RemoveSmall, KeepLargest, KeepSelected, Split, FillHoles };
@@ -174,6 +182,8 @@ struct RoiMorphologyParams final {
     RoiMorphologyOperation operation = RoiMorphologyOperation::Dilate;
     double radius = 0;
     RoiRadiusUnit unit = RoiRadiusUnit::Millimetres;
+    // 缺省保留球核；Box以Voxels表示索引轴立方体，以Millimetres表示源物理轴立方体。
+    std::optional<RoiMorphologyKernel> kernel;
 };
 struct RoiComponentParams final {
     RoiComponentOperation operation = RoiComponentOperation::RemoveSmall;

@@ -97,7 +97,7 @@ bool SameDefinition(const RoiDefinition& a,const RoiDefinition& b)
 {
     if(a.source!=b.source || a.nodes.size()!=b.nodes.size())return false;
     for(std::size_t i=0;i<a.nodes.size();++i){const auto& x=a.nodes[i];const auto& y=b.nodes[i];const auto& p=x.primitive;const auto& q=y.primitive;
-        if(x.kind!=y.kind || x.left!=y.left || x.right!=y.right || p.shape!=q.shape || p.localToSource!=q.localToSource || p.origin!=q.origin || p.normal!=q.normal || p.mask!=q.mask || p.boundaryPolicy!=q.boundaryPolicy || p.radius!=q.radius || p.height!=q.height || p.contours!=q.contours || p.depth!=q.depth || p.sourceToView!=q.sourceToView || p.viewToClip!=q.viewToClip || p.path!=q.path || p.voxels!=q.voxels || p.labels!=q.labels)return false;
+        if(x.kind!=y.kind || x.left!=y.left || x.right!=y.right || p.shape!=q.shape || p.localToSource!=q.localToSource || p.origin!=q.origin || p.normal!=q.normal || p.mask!=q.mask || p.boundaryPolicy!=q.boundaryPolicy || p.radius!=q.radius || p.height!=q.height || p.contours!=q.contours || p.depth!=q.depth || p.sourceToView!=q.sourceToView || p.viewToClip!=q.viewToClip || p.path!=q.path || p.voxels!=q.voxels || p.labels!=q.labels || p.roundedRectangle.has_value()!=q.roundedRectangle.has_value() || (p.roundedRectangle && (p.roundedRectangle->halfSize!=q.roundedRectangle->halfSize || p.roundedRectangle->radius!=q.roundedRectangle->radius)))return false;
     }return true;
 }
 std::array<double,3> MapRoiPoint(vtkMatrix4x4* matrix,const std::array<double,3>& p)
@@ -287,6 +287,9 @@ public:
             m_sphere->SetCenter(primitive.origin.data());m_sphere->SetRadius(primitive.radius);
             m_sphere->SetThetaResolution(48);m_sphere->SetPhiResolution(32);
             m_transformFilter->SetInputConnection(m_sphere->GetOutputPort());
+        } else if(primitive.shape==RoiShape::Cone || primitive.shape==RoiShape::RoundedRectangle){
+            // 仍用原型的封闭surface/cutter与稀疏边缓存；不借圆柱假代新增形状。
+            m_transformFilter->SetInputData(RoiSparse::Surface(primitive));matrix->Identity();
         } else {
             auto axis=primitive.normal;vtkMath::Normalize(axis.data());
             std::array<double,3> u{},v{};vtkMath::Perpendiculars(axis.data(),u.data(),v.data(),0);
@@ -446,7 +449,8 @@ private:
         view.eye=RoiSparse::Map(inverse,{camera->GetPosition()[0],camera->GetPosition()[1],camera->GetPosition()[2]});
         view.direction=RoiSparse::Map(inverse,{camera->GetDirectionOfProjection()[0],camera->GetDirectionOfProjection()[1],camera->GetDirectionOfProjection()[2]},0);view.parallel=camera->GetParallelProjection()!=0;
         const bool append=m_appendFrom && !m_sparsePrimitive && m_camera.GetPointer()==camera && m_cameraTime==camera->GetMTime() && m_frontLines->GetPoints() && m_backLines->GetPoints();
-        auto lines=m_sparsePrimitive && !m_primitiveClipped?RoiSparse::Primitive(*m_sparsePrimitive,m_domain,view):RoiSparse::SelectEdges(m_sparsePrimitive?m_clippedEdges:m_sparseEdges,view,append?*m_appendFrom:0);
+        const bool primitiveAnalytic=m_sparsePrimitive && !m_primitiveClipped && m_sparsePrimitive->shape!=RoiShape::Cone && m_sparsePrimitive->shape!=RoiShape::RoundedRectangle;
+        auto lines=primitiveAnalytic?RoiSparse::Primitive(*m_sparsePrimitive,m_domain,view):RoiSparse::SelectEdges(m_sparsePrimitive?m_clippedEdges:m_sparseEdges,view,append?*m_appendFrom:0);
         vtkSmartPointer<vtkPoints> front=append?vtkSmartPointer<vtkPoints>(m_frontLines->GetPoints()):vtkSmartPointer<vtkPoints>::New(),back=append?vtkSmartPointer<vtkPoints>(m_backLines->GetPoints()):vtkSmartPointer<vtkPoints>::New();front->SetDataTypeToDouble();back->SetDataTypeToDouble();
         vtkSmartPointer<vtkCellArray> fc=append?vtkSmartPointer<vtkCellArray>(m_frontLines->GetLines()):vtkSmartPointer<vtkCellArray>::New(),bc=append?vtkSmartPointer<vtkCellArray>(m_backLines->GetLines()):vtkSmartPointer<vtkCellArray>::New();
         vtkNew<vtkCellArray> vertices;
@@ -455,7 +459,7 @@ private:
         m_frontLines->SetPoints(front);m_frontLines->SetLines(fc);m_backLines->SetPoints(back);m_backLines->SetLines(bc);
         m_frontLines->SetVerts(vertices);
         vtkNew<vtkDoubleArray> stats;stats->SetName("RoiSparseStats");stats->SetNumberOfComponents(4);
-        const double tuple[]{double(m_sparsePrimitive?(!m_primitiveClipped?lines.size():m_clippedEdges.size()):m_sparseEdges.size()),double(fc->GetNumberOfCells()+bc->GetNumberOfCells()+vertices->GetNumberOfCells()),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),double(++m_sparseBuilds)};stats->InsertNextTuple(tuple);m_frontLines->GetFieldData()->AddArray(stats);
+        const double tuple[]{double(m_sparsePrimitive?(primitiveAnalytic?lines.size():m_clippedEdges.size()):m_sparseEdges.size()),double(fc->GetNumberOfCells()+bc->GetNumberOfCells()+vertices->GetNumberOfCells()),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),double(++m_sparseBuilds)};stats->InsertNextTuple(tuple);m_frontLines->GetFieldData()->AddArray(stats);
         m_frontActor->SetVisibility(m_sparseVisible);m_backActor->SetVisibility(m_sparseVisible);
         const bool recovered=m_sparseError!=RoiError::None;m_camera=camera;m_cameraTime=camera->GetMTime();m_sparseDirty=false;m_appendFrom.reset();m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();
     }
@@ -551,7 +555,7 @@ public:
             const auto source=m_data->GetData(graph,shown.source);const auto* image=source?dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()):nullptr;
             const auto bounds=shown.read->GetBounds();if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;shown.mesh=std::move(empty);}
             const bool simple=definition.nodes.size()==1 && definition.nodes.front().kind==RoiNodeKind::Primitive
-                && (p.shape==RoiShape::Box || p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder || p.shape==RoiShape::Ellipsoid)
+                && (p.shape==RoiShape::Box || p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::Cone || p.shape==RoiShape::RoundedRectangle)
                 && (!image || !image->GetValidityMask());
             const bool needsDisplay=!simple && (!shown.mesh || !shown.mesh->isComplete);
             if(!simple && !shown.mesh)shown.mesh=std::make_shared<const RegionProduct>();
@@ -1151,7 +1155,7 @@ public:
             const auto bounds=m_state.preview->GetBounds();const bool emptyBounds=bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5] || std::any_of(m_bindings.begin(),m_bindings.end(),[&](const auto& binding){return binding.overlay->GetReadEmpty(m_state.preview);});
             if(emptyBounds){m_draftMesh=std::make_shared<const RegionProduct>(RegionProduct{{},{},true});m_state.displayStatus=RoiDisplayStatus::Empty;}
             else if (!(m_request.definition.nodes.size()==1 && m_request.definition.nodes[0].kind==RoiNodeKind::Primitive
-                && (m_request.definition.nodes[0].primitive.shape==RoiShape::Box || m_request.definition.nodes[0].primitive.shape==RoiShape::Sphere || m_request.definition.nodes[0].primitive.shape==RoiShape::Cylinder || m_request.definition.nodes[0].primitive.shape==RoiShape::Ellipsoid)
+                && (m_request.definition.nodes[0].primitive.shape==RoiShape::Box || m_request.definition.nodes[0].primitive.shape==RoiShape::Sphere || m_request.definition.nodes[0].primitive.shape==RoiShape::Cylinder || m_request.definition.nodes[0].primitive.shape==RoiShape::Ellipsoid || m_request.definition.nodes[0].primitive.shape==RoiShape::Cone || m_request.definition.nodes[0].primitive.shape==RoiShape::RoundedRectangle)
                 && std::none_of(m_bindings.begin(),m_bindings.end(),[](const auto& b){return b.overlay->GetHasValidity();}))) {
                 m_state.displayStatus=RoiDisplayStatus::Updating;QueueDisplay(m_state.preview);
             }else m_state.displayStatus=RoiDisplayStatus::Displayed;m_geometryDirty=false;

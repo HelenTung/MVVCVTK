@@ -117,7 +117,7 @@ bool GetPrimitiveDefault(const RoiPrimitive& p) noexcept
     return p.shape==RoiShape::Box && p.localToSource==roiIdentityMatrix
         && p.origin==Point{0,0,0} && p.normal==Point{0,0,1} && !p.mask
         && p.boundaryPolicy==RoiBoundaryPolicy::Closed && p.radius==0 && p.height==0
-        && p.contours.empty() && p.path.empty() && !p.voxels && p.labels.empty()
+        && p.contours.empty() && p.path.empty() && !p.voxels && p.labels.empty() && !p.roundedRectangle
         && p.depth==std::array<double,2>{-0.5,0.5}
         && p.sourceToView==roiIdentityMatrix && p.viewToClip==roiIdentityMatrix;
 }
@@ -227,8 +227,8 @@ public:
                     prepared.normal={p.normal[0]/length,p.normal[1]/length,p.normal[2]/length};
                     m_planes.planes.push_back({p.origin,prepared.normal});
                     if (p.boundaryPolicy==RoiBoundaryPolicy::CropV1) m_planes.error=RoiError::UnsupportedRoi;
-                } else if (p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder) {
-                    if (p.shape==RoiShape::Cylinder) {
+                } else if (p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone) {
+                    if (p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone) {
                         const auto length=std::hypot(p.normal[0],p.normal[1],p.normal[2]);
                         prepared.normal={p.normal[0]/length,p.normal[1]/length,p.normal[2]/length};
                     }
@@ -247,7 +247,7 @@ public:
                         const auto& ring=p.contours.front();const double sign=orientation>0?1:-1;for(std::size_t j=0;j<ring.size();++j){const auto& a=ring[j];const auto& b=ring[(j+1)%ring.size()];if(a==b)continue;add({a[0],a[1],0},{-sign*(b[1]-a[1]),sign*(b[0]-a[0]),0});}add({0,0,p.depth[0]},{0,0,1});add({0,0,p.depth[1]},{0,0,-1});
                     }
                 } else {
-                    if ((p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour || p.shape==RoiShape::Brush)
+                    if ((p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour || p.shape==RoiShape::Brush)
                         && !Invert(p.localToSource,prepared.inverse)) throw std::runtime_error("Invalid ROI matrix.");
                     m_planes.error=RoiError::UnsupportedRoi;
                 }
@@ -272,7 +272,7 @@ public:
                 box=GetGridBounds(node.primitive.localToSource,{-1,1,-1,1,-1,1});
             if (node.kind==RoiNodeKind::Primitive && node.primitive.shape==RoiShape::Sphere)
                 for (int a=0;a<3;++a) {box[a*2]=node.primitive.origin[a]-node.primitive.radius;box[a*2+1]=node.primitive.origin[a]+node.primitive.radius;}
-            if (node.kind==RoiNodeKind::Primitive && node.primitive.shape==RoiShape::Cylinder)
+            if (node.kind==RoiNodeKind::Primitive && (node.primitive.shape==RoiShape::Cylinder || node.primitive.shape==RoiShape::Cone))
                 for (int a=0;a<3;++a) {
                     const auto axis=m_prepared[i].normal[a];
                     const double span=std::abs(axis)*node.primitive.height*0.5+node.primitive.radius*std::sqrt(std::max(0.0,1-axis*axis));
@@ -283,8 +283,9 @@ public:
                 if(GetFinite(ext))for(unsigned corner=0;corner<8;++corner){const auto p=Transform(m_indexMatrix,{ext[(corner&1)?1:0],ext[(corner&2)?3:2],ext[(corner&4)?5:4]});for(int a=0;a<3;++a){box[a*2]=std::min(box[a*2],p[a]);box[a*2+1]=std::max(box[a*2+1],p[a]);}}
                 else box={1,0,1,0,1,0};
             }
-            if(node.kind==RoiNodeKind::Primitive && node.primitive.shape==RoiShape::EllipticCylinder){
-                const std::array<double,6> ext{-1,1,-1,1,node.primitive.depth[0],node.primitive.depth[1]};box={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
+            if(node.kind==RoiNodeKind::Primitive && (node.primitive.shape==RoiShape::EllipticCylinder || node.primitive.shape==RoiShape::RoundedRectangle)){
+                const auto half=node.primitive.shape==RoiShape::RoundedRectangle?node.primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{}).halfSize:std::array<double,2>{1,1};
+                const std::array<double,6> ext{-half[0],half[0],-half[1],half[1],node.primitive.depth[0],node.primitive.depth[1]};box={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
                 for(unsigned k=0;k<8;++k){const auto p=Transform(node.primitive.localToSource,{ext[(k&1)?1:0],ext[(k&2)?3:2],ext[(k&4)?5:4]});for(int a=0;a<3;++a){box[a*2]=std::min(box[a*2],p[a]);box[a*2+1]=std::max(box[a*2+1],p[a]);}}
             }
             if(node.kind==RoiNodeKind::Primitive && node.primitive.shape==RoiShape::Contour){
@@ -350,10 +351,11 @@ public:
         for (const auto& node:m_definition.nodes) if (node.kind==RoiNodeKind::Primitive) {
             const auto& p=node.primitive;
             if (p.shape!=RoiShape::MaskReference && p.shape!=RoiShape::VoxelSet) analytic=true;
-            if (p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder || p.shape==RoiShape::Brush) scale=std::min(scale,p.radius/4);
+            if (p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone || p.shape==RoiShape::Brush) scale=std::min(scale,p.radius/4);
             if(p.shape==RoiShape::Box || p.shape==RoiShape::Ellipsoid){Matrix inverse;if(Invert(p.localToSource,inverse)){double norm=0;for(int r=0;r<3;++r)for(int c=0;c<3;++c)norm+=inverse[r*4+c]*inverse[r*4+c];scale=std::min(scale,.25/std::sqrt(norm));}}
-            if(p.shape==RoiShape::EllipticCylinder){Matrix inverse;if(Invert(p.localToSource,inverse))for(int r=0;r<3;++r){const double length=std::hypot(inverse[r*4],inverse[r*4+1],inverse[r*4+2]);scale=std::min(scale,(r==2?p.depth[1]-p.depth[0]:1)*.25/length);}}
+            if(p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::RoundedRectangle){Matrix inverse;if(Invert(p.localToSource,inverse))for(int r=0;r<3;++r){const double length=std::hypot(inverse[r*4],inverse[r*4+1],inverse[r*4+2]);scale=std::min(scale,(r==2?p.depth[1]-p.depth[0]:(p.shape==RoiShape::RoundedRectangle?p.roundedRectangle.value_or(RoiRoundedRectangleParams{}).halfSize[r]:1))*.25/length);}}
             if(p.shape==RoiShape::Contour){std::array<double,4> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY};for(const auto& ring:p.contours)for(const auto& point:ring)for(int a=0;a<2;++a){bounds[a*2]=std::min(bounds[a*2],point[a]);bounds[a*2+1]=std::max(bounds[a*2+1],point[a]);}for(int a=0;a<2;++a)if(bounds[a*2+1]>bounds[a*2])scale=std::min(scale,(bounds[a*2+1]-bounds[a*2])/16);if(p.depth[1]>p.depth[0])scale=std::min(scale,(p.depth[1]-p.depth[0])/4);}
+            if(p.shape==RoiShape::Cone)scale=std::min(scale,p.height/4);
             if(p.shape==RoiShape::Brush && p.height>0)scale=std::min(scale,(p.depth[1]-p.depth[0])/4);
         }
         GridGeometry3D virtualGrid;Matrix indexMatrix=m_indexMatrix,sourceToIndex=m_sourceToIndex;
@@ -510,17 +512,22 @@ public:
                 } else if (primitive.shape==RoiShape::HalfSpace) {
                     const double distance=Dot(m_prepared[i].normal,{p[0]-primitive.origin[0],p[1]-primitive.origin[1],p[2]-primitive.origin[2]});
                     contains=primitive.boundaryPolicy==RoiBoundaryPolicy::CropV1 ? distance>0:distance>=0;
-                } else if (primitive.shape==RoiShape::Sphere || primitive.shape==RoiShape::Cylinder) {
+                } else if (primitive.shape==RoiShape::Sphere || primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::Cone) {
                     const Point offset{p[0]-primitive.origin[0],p[1]-primitive.origin[1],p[2]-primitive.origin[2]};
                     if (primitive.shape==RoiShape::Sphere) contains=std::hypot(offset[0],offset[1],offset[2])<=primitive.radius;
                     else {
                         const auto& axis=m_prepared[i].normal; const double axial=Dot(offset,axis);
+                        const double radius=primitive.shape==RoiShape::Cone?primitive.radius*(.5-axial/primitive.height):primitive.radius;
                         contains=std::abs(axial)<=primitive.height*0.5
-                            && std::hypot(offset[0]-axial*axis[0],offset[1]-axial*axis[1],offset[2]-axial*axis[2])<=primitive.radius;
+                            && std::hypot(offset[0]-axial*axis[0],offset[1]-axial*axis[1],offset[2]-axial*axis[2])<=radius;
                     }
                 } else if (primitive.shape==RoiShape::Ellipsoid) {
                     const auto local=Transform(m_prepared[i].inverse,p);
                     contains=Dot(local,local)<=1;
+                } else if(primitive.shape==RoiShape::RoundedRectangle){
+                    const auto local=Transform(m_prepared[i].inverse,p);const auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
+                    const double x=std::max(0.,std::abs(local[0])-(rounded.halfSize[0]-rounded.radius)),y=std::max(0.,std::abs(local[1])-(rounded.halfSize[1]-rounded.radius));
+                    contains=std::abs(local[0])<=rounded.halfSize[0] && std::abs(local[1])<=rounded.halfSize[1] && std::hypot(x,y)<=rounded.radius && local[2]>=primitive.depth[0] && local[2]<=primitive.depth[1];
                 } else if(primitive.shape==RoiShape::EllipticCylinder){
                     const auto local=Transform(m_prepared[i].inverse,p);contains=local[0]*local[0]+local[1]*local[1]<=1 && local[2]>=primitive.depth[0] && local[2]<=primitive.depth[1];
                 } else if (primitive.shape==RoiShape::Contour) {
@@ -692,18 +699,20 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
             if (n.kind==RoiNodeKind::Primitive) {
                 if (!GetFinite(p.localToSource) || !GetFinite(p.origin) || !GetFinite(p.normal)
                     || !std::isfinite(p.radius) || !std::isfinite(p.height)) return RoiError::InvalidGeometry;
+                if(p.roundedRectangle){const auto& rounded=*p.roundedRectangle;
+                    if(p.shape!=RoiShape::RoundedRectangle || !GetFinite(rounded.halfSize) || !(rounded.halfSize[0]>0) || !(rounded.halfSize[1]>0) || !std::isfinite(rounded.radius) || rounded.radius<0 || rounded.radius>std::min(rounded.halfSize[0],rounded.halfSize[1]))return RoiError::InvalidGeometry;}
                 if (p.boundaryPolicy!=RoiBoundaryPolicy::Closed && p.boundaryPolicy!=RoiBoundaryPolicy::CropV1) return RoiError::UnsupportedRoi;
-                if (p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder && p.shape!=RoiShape::Brush && (p.radius!=0 || p.height!=0)) return RoiError::InvalidGeometry;
+                if (p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder && p.shape!=RoiShape::Cone && p.shape!=RoiShape::Brush && (p.radius!=0 || p.height!=0)) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::Contour && p.shape!=RoiShape::ProjectedContour && !p.contours.empty()) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::Brush && !p.path.empty()) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::VoxelSet && p.voxels) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::VoxelSet && p.shape!=RoiShape::MaskReference && !p.labels.empty()) return RoiError::InvalidGeometry;
                 if (std::any_of(p.labels.begin(),p.labels.end(),[](auto label){return label==0;})) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::ProjectedContour && (p.sourceToView!=roiIdentityMatrix || p.viewToClip!=roiIdentityMatrix)) return RoiError::InvalidGeometry;
-                if (p.shape!=RoiShape::Contour && p.shape!=RoiShape::ProjectedContour && p.shape!=RoiShape::Brush && p.shape!=RoiShape::EllipticCylinder && p.depth!=std::array<double,2>{-0.5,0.5}) return RoiError::InvalidGeometry;
-                if (p.shape!=RoiShape::HalfSpace && p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder
+                if (p.shape!=RoiShape::Contour && p.shape!=RoiShape::ProjectedContour && p.shape!=RoiShape::Brush && p.shape!=RoiShape::RoundedRectangle && p.shape!=RoiShape::EllipticCylinder && p.depth!=std::array<double,2>{-0.5,0.5}) return RoiError::InvalidGeometry;
+                if (p.shape!=RoiShape::HalfSpace && p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder && p.shape!=RoiShape::Cone
                     && (p.origin!=Point{0,0,0} || p.normal!=Point{0,0,1})) return RoiError::InvalidGeometry;
-                if (p.shape!=RoiShape::Box && p.shape!=RoiShape::HalfSpace && p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder
+                if (p.shape!=RoiShape::Box && p.shape!=RoiShape::HalfSpace && p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder && p.shape!=RoiShape::Cone
                     && p.boundaryPolicy!=RoiBoundaryPolicy::Closed) return RoiError::InvalidGeometry;
                 if (p.shape==RoiShape::Box) {
                     Matrix inverse;
@@ -711,7 +720,7 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
                 } else if (p.shape==RoiShape::HalfSpace) {
                     const double length=std::hypot(p.normal[0],p.normal[1],p.normal[2]);
                     if (!(length>0) || !std::isfinite(length) || p.mask || p.localToSource!=roiIdentityMatrix) return RoiError::InvalidGeometry;
-                } else if (p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder) {
+                } else if (p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone) {
                     const double length=std::hypot(p.normal[0],p.normal[1],p.normal[2]);
                     if (p.mask || p.localToSource!=roiIdentityMatrix || !(p.radius>0)) return RoiError::InvalidGeometry;
                     if (p.shape==RoiShape::Sphere ? (p.height!=0 || p.normal!=Point{0,0,1})
@@ -719,10 +728,10 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
                 } else if (p.shape==RoiShape::MaskReference) {
                     if (p.boundaryPolicy!=RoiBoundaryPolicy::Closed || !p.mask || !GetDataRevisionRefValid(*p.mask) || p.localToSource!=roiIdentityMatrix
                         || p.origin!=Point{0,0,0} || p.normal!=Point{0,0,1}) return RoiError::InvalidGeometry;
-                } else if (p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour || p.shape==RoiShape::Brush) {
+                } else if (p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour || p.shape==RoiShape::Brush) {
                     Matrix inverse;
                     if (!Invert(p.localToSource,inverse) || p.mask || !GetFinite(p.depth) || p.depth[0]>p.depth[1]
-                        || ((p.shape==RoiShape::Contour || p.shape==RoiShape::EllipticCylinder || (p.shape==RoiShape::Brush && p.height>0)) && p.depth[0]==p.depth[1])) return RoiError::InvalidGeometry;
+                        || ((p.shape==RoiShape::Contour || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || (p.shape==RoiShape::Brush && p.height>0)) && p.depth[0]==p.depth[1])) return RoiError::InvalidGeometry;
                     if (p.shape==RoiShape::Brush) {
                         if(p.height>0)for(int a=0;a<3;++a)for(int b=0;b<3;++b){double dot=0;for(int r=0;r<3;++r)dot+=p.localToSource[r*4+a]*p.localToSource[r*4+b];if(std::abs(dot-(a==b?1.:0.))>1e-9)return RoiError::InvalidGeometry;}
                         if (!(p.radius>0) || p.height<0 || p.path.empty()) return RoiError::InvalidGeometry;

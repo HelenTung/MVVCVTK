@@ -417,12 +417,38 @@ void TestCurves()
     main->source=source;views->views={{"main",main}};
     RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;
     Require(editor.AttachHost(context),"curve editor attach failed");
+    const auto verifyFrame=[&](bool rounded,double radius){
+        // 隔离此前提交的同心球/圆柱；默认深度测试会让它们遮住当前圆锥。
+        for(const auto& ref:editor.GetState().visibleRois){RoiEditingRequest hide;hide.action=RoiEditingAction::SetVisible;hide.roi=ref;hide.isVisible=false;Require(editor.SendRequest(hide).error==RoiError::None,"shape frame could not isolate the current draft");}
+        auto* camera=main->renderer->GetActiveCamera();camera->SetPosition(2,2,8);camera->SetFocalPoint(2,2,2);camera->SetViewUp(0,1,0);
+        camera->SetParallelProjection(true);camera->SetParallelScale(2);camera->SetClippingRange(.1,100);
+        Require(main->window->GetSize()[0]==128 && main->window->GetSize()[1]==128,"shape frame fixture viewport changed");
+        main->window->Render();main->window->WaitForCompletion();
+        std::unique_ptr<unsigned char[]> on(main->window->GetRGBACharPixelData(0,0,127,127,0));
+        RoiEditingRequest visible;visible.action=RoiEditingAction::SetVisible;visible.isVisible=false;
+        Require(editor.SendRequest(visible).error==RoiError::None,"shape Hide failed");
+        main->window->Render();main->window->WaitForCompletion();
+        std::unique_ptr<unsigned char[]> off(main->window->GetRGBACharPixelData(0,0,127,127,0));
+        Require(on && off,"shape frame readback failed");unsigned changed=0,unsupported=0,quadrants=0;
+        for(int y=0;y<128;++y)for(int x=0;x<128;++x){const auto i=(y*128+x)*4;bool different=false;for(int c=0;c<3;++c)different|=on[i+c]!=off[i+c];
+            if(!different)continue;++changed;quadrants|=1u<<((x>=64?1:0)+(y>=64?2:0));
+            const double u=x+.5-64,v=y+.5-64;
+            double distance;
+            if(rounded){const double qx=std::abs(u)-16,qy=std::abs(v)-16;distance=std::hypot(std::max(0.,qx),std::max(0.,qy))+std::min(std::max(qx,qy),0.)-16;}
+            else distance=std::hypot(u,v)-radius*32;
+            unsupported+=std::abs(distance)>4;
+        }
+        std::cout<<"vg-shape-observed rounded="<<rounded<<" changed="<<changed<<" quadrants="<<quadrants<<" unsupported="<<unsupported<<std::endl;
+        Require(changed>=40 && quadrants==15 && unsupported==0,"new shape draw does not match its independent projected boundary");
+        visible.isVisible=true;Require(editor.SendRequest(visible).error==RoiError::None,"shape Show failed");
+        std::cout<<"vg-shape-frame rounded="<<rounded<<" supported_pixels="<<changed<<" quadrants="<<quadrants<<" unsupported="<<unsupported<<'\n';
+    };
     DataBindingRevision catalogRevision=0;
-    for(auto shape:{RoiShape::Sphere,RoiShape::Cylinder}) {
+    for(auto shape:{RoiShape::Sphere,RoiShape::Cylinder,RoiShape::Cone}) {
         RoiRequest draft;draft.definition.source=source;draft.metadata.name="曲面区域";
         draft.expectedCatalogRevision=catalogRevision;
         RoiNode node;node.primitive.shape=shape;node.primitive.origin={2,2,2};node.primitive.radius=1;
-        node.primitive.height=shape==RoiShape::Cylinder?2:0;draft.definition.nodes={node};
+        node.primitive.height=(shape==RoiShape::Cylinder || shape==RoiShape::Cone)?2:0;draft.definition.nodes={node};
         Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"curve draft rejected");
         const auto commit=data->GetDataGraph().commitId;
         RoiEditingRequest change;change.action=RoiEditingAction::SetDraft;change.primitive=node.primitive;
@@ -432,6 +458,7 @@ void TestCurves()
         change.primitive->radius=.75;
         Require(editor.SendRequest(change).error==RoiError::None && data->GetDataGraph().commitId==commit,
             "curve adjustment published data");
+        if(shape==RoiShape::Cone)verifyFrame(false,.75);
         const auto saved=editor.SendRequest({RoiEditingAction::Commit});
         Require(saved.error==RoiError::None && saved.roi,"curve commit failed");
         catalogRevision=saved.roi->catalogRevision;
@@ -440,6 +467,14 @@ void TestCurves()
             && !read.roi->GetContains({3,2,2}) && read.roi->GetDefinition().nodes.front().primitive.radius==.75,
             "saved curve selection differs from its analytic radius");
     }
+    RoiRequest rounded;rounded.metadata.name="圆角矩形";rounded.definition.source=source;rounded.expectedCatalogRevision=catalogRevision;
+    RoiPrimitive primitive;primitive.shape=RoiShape::RoundedRectangle;primitive.localToSource={1,0,0,2,0,1,0,2,0,0,1,2,0,0,0,1};primitive.depth={-1,1};primitive.roundedRectangle=RoiRoundedRectangleParams{{1,1},0};
+    rounded.definition.nodes={{RoiNodeKind::Primitive,primitive}};
+    Require(editor.SendRequest({RoiEditingAction::Begin,rounded}).error==RoiError::None && editor.GetState().preview->GetContains({3,3,2}),"initial square-corner preview failed");
+    RoiEditingRequest change;change.action=RoiEditingAction::SetDraft;change.primitive=primitive;change.primitive->roundedRectangle=RoiRoundedRectangleParams{{1,1},.5};
+    Require(editor.SendRequest(change).error==RoiError::None && !editor.GetState().preview->GetContains({3,3,2}),"rounded edit retained the old square geometry");
+    verifyFrame(true,1);
+    const auto savedRound=editor.SendRequest({RoiEditingAction::Commit});Require(savedRound.error==RoiError::None && savedRound.roi,"rounded editor commit failed");
     Require(DetachEditor(editor) && main->overlays.empty(),"curve projection leaked on detach");
 }
 class Controller final:public FeatureHostControl {
@@ -1353,6 +1388,7 @@ int main(int argc,char** argv)
     _CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
 #endif
     try {
+        if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
         if(argc==2&&std::string(argv[1])=="simple-slice-source-intersection"){TestSimpleSliceSourceIntersection();return 0;}
         if(argc==2&&std::string(argv[1])=="contour-draft-replacement"){TestContourDraftReplacement();return 0;}

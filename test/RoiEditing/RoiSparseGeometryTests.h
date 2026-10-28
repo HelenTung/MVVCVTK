@@ -28,6 +28,31 @@ inline void TestSparseGeometryFunctions() {
         return p;
     };
     const Domain unrestricted{};
+    // 新形状仍从既有Surface/ClipEdges得到闭合面与稀疏边；内部曲面不伪报源域裁剪。
+    {
+        Domain source;source.valid=true;source.extent={-10,10,-10,10,-10,10};
+        RoiPrimitive cone;cone.shape=RoiShape::Cone;cone.radius=2;cone.height=4;
+        RoiPrimitive rounded;rounded.shape=RoiShape::RoundedRectangle;rounded.depth={-1,1};rounded.roundedRectangle=RoiRoundedRectangleParams{{1,1},.5};
+        for(const auto& shape:{cone,rounded}){
+            bool clipped=true;vtkSmartPointer<vtkPolyData> closed;
+            const auto edges=ClipEdges(shape,source,&clipped,{}, {},false,&closed);
+            require(!clipped && closed && closed->GetNumberOfPolys()>0 && !edges.empty(),"new sparse primitive lacks its actual closed surface/edges");
+            const auto segments=SelectEdges(edges,Camera{{4,3,6},{0,0,-1},false});
+            require(!segments.empty(),"new primitive has no sparse visible boundary");
+            for(const auto& edge:edges)for(const auto& point:{edge.a,edge.b}){
+                if(shape.shape==RoiShape::Cone){
+                    const double radius=std::hypot(point[0],point[1]);
+                    require(point[2]>=-2-1e-8 && point[2]<=2+1e-8 && radius<=1-point[2]*.5+1e-8,"cone sparse edge was generated as a cylinder");
+                }else{const double x=std::max(0.,std::abs(point[0])-.5),y=std::max(0.,std::abs(point[1])-.5);
+                    require(std::abs(point[2])<=1+1e-8 && std::hypot(x,y)<=.5+1e-8,"rounded sparse edge escaped its actual rounded domain");}
+            }
+            auto cropped=source;cropped.extent={-.4,.4,-10,10,-10,10};
+            const auto cut=ClipEdges(shape,cropped,&clipped,{}, {},false,&closed);
+            require(clipped && !cut.empty(),"new primitive source-domain clipping produced no sparse boundary");
+            for(const auto& edge:cut)for(const auto& point:{edge.a,edge.b})require(point[0]>=-.4-1e-8 && point[0]<=.4+1e-8,"new primitive clipping crossed the source plane");
+        }
+    }
+
 
     // 1. Perspective tangent cone and parallel silhouette of a unit sphere.
     {

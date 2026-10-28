@@ -493,5 +493,69 @@ void VgGrowth() {
     Require(RoiService::GetOperation(rotated.store.GetDataGraph(),request).error==RoiError::Cancelled,"grow cancellation was ignored");
 }
 
+void VgShapes() {
+    Fixture f;const auto point=f.Create({{{4,4,4},1}});
+    RoiMorphologyParams box;box.radius=1;box.unit=RoiRadiusUnit::Voxels;box.kernel=RoiMorphologyKernel::Box;
+    auto request=f.Operation(point,box);request.output=RoiOutputMode::CreateNew;
+    auto result=f.service.SetOperation(request);Require(result.error==RoiError::None && f.Count(result.rois.front())==27,"index Box kernel is not a 3-cube");
+    box.kernel.reset();request.params=box;result=f.service.SetOperation(request);
+    Require(result.error==RoiError::None && f.Count(result.rois.front())==7,"absent kernel changed the default sphere");
+    box.kernel=RoiMorphologyKernel::Box;box.radius=2;box.unit=RoiRadiusUnit::Millimetres;request.params=box;result=f.service.SetOperation(request);
+    Require(result.error==RoiError::None && f.Count(result.rois.front())==15,"physical Box ignored spacing");
+    auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),request);box.kernel=RoiMorphologyKernel::Sphere;request.params=box;
+    Require(f.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest,"prepared kernel shape was not bound to its candidate");
+    box.kernel=static_cast<RoiMorphologyKernel>(255);request.params=box;
+    Require(RoiService::GetOperation(f.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"invalid kernel accepted");
+
+    Fixture shear({1,.2,0,0,1,.3,0,0,1});const auto center=shear.Create({{{4,4,4},1}});
+    box.kernel=RoiMorphologyKernel::Box;box.radius=3;request=shear.Operation(center,box);request.output=RoiOutputMode::CreateNew;result=shear.service.SetOperation(request);
+    Require(result.error==RoiError::None,"sheared physical Box failed");const auto query=shear.Read(result.rois.front())->GetQuery();
+    for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){
+        const double dx=x-4,dy=y-4,dz=z-4;
+        const bool expected=std::abs(dx+.4*dy)<=3 && std::abs(2*dy+.9*dz)<=3 && std::abs(3*dz)<=3;
+        Require(query.query->GetContains({x+.4*y,2*y+.9*z,3.*z})==expected,"Box kernel differs from independent source-axis inequalities");
+    }
+
+    const auto make=[&](RoiPrimitive p,const char* name){RoiRequest req;req.metadata.name=name;req.definition={f.source,{{RoiNodeKind::Primitive,std::move(p)}}};
+        const auto created=f.service.SetRoi(req);Require(created.error==RoiError::None && created.roi,"new shape creation failed");return *created.roi;};
+    RoiPrimitive rounded;rounded.shape=RoiShape::RoundedRectangle;rounded.localToSource={3,0,0,4,0,6,0,8,0,0,3,12,0,0,0,1};rounded.depth={-1,1};rounded.roundedRectangle=RoiRoundedRectangleParams{{1,1},.5};
+    const auto rectangle=make(rounded,"round");auto read=f.Read(rectangle);
+    Require(read->GetContains({7,8,12}) && read->GetContains({4,8,15}) && !read->GetContains({7,14,12}),"rounded edges/corner or depth changed");
+    const auto bounds=read->GetBounds();Require(bounds==std::array<double,6>{1,7,2,14,9,15},"rounded affine bounds are not conservative");
+    for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){
+        const double a=std::abs(x-4),b=std::abs(y-4);
+        const bool xy=a<=3 && b<=3 && (a<=1.5 || b<=1.5 || (a-1.5)*(a-1.5)+(b-1.5)*(b-1.5)<=2.25);
+        Require(read->GetContains({double(x),2.*y,3.*z})==(xy && z>=3 && z<=5),"rounded membership differs from independent quarter-circle truth");
+    }
+    Require(f.Count(rectangle)==111,"rounded reference selected count is not 111");
+
+    RoiPrimitive cone;cone.shape=RoiShape::Cone;cone.origin={4,8,12};cone.normal={0,0,2};cone.radius=3;cone.height=6;
+    const auto conical=make(cone,"cone");read=f.Read(conical);
+    Require(read->GetContains({7,8,9}) && read->GetContains({4,8,15}) && !read->GetContains({6,8,12}) && !read->GetContains({4,8,15.01}),"cone base/tip or radius profile is wrong");
+    for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){
+        const int dx=x-4,dy=2*y-8,t=15-3*z;const bool expected=z>=3 && z<=5 && 4*(dx*dx+dy*dy)<=t*t;
+        Require(read->GetContains({double(x),2.*y,3.*z})==expected,"cone membership differs from independent squared profile");
+    }
+    Require(f.Count(conical)==21,"cone reference selected count is not 21");
+    RoiTransformParams transform;transform.sourceToTarget={-1,0,0,8,0,1,0,0,0,0,1,0,0,0,0,1};
+    for(const auto& input:{rectangle,conical}){request=f.Operation(input,transform);request.output=RoiOutputMode::CreateNew;result=f.service.SetOperation(request);
+        Require(result.error==RoiError::None && f.Count(result.rois.front())==f.Count(input),"new shape reflection lost analytic membership");}
+    transform.sourceToTarget[0]=2;request=f.Operation(conical,transform);request.output=RoiOutputMode::CreateNew;
+    Require(RoiService::GetOperation(f.store.GetDataGraph(),request).error==RoiError::UnsupportedRoi,"nonuniform cone must require explicit resampling");
+    const auto archive=RoiService::GetArchiveReader(f.store.GetDataGraph(),{{rectangle.revision,"ct"},{conical.revision,"ct"}});
+    Fixture other;Require(archive.error==RoiError::None && archive.reader,"new shape archive unavailable");
+    const auto restored=other.service.LoadArchiveReader(*archive.reader,{{"ct",other.source}});
+    Require(restored.error==RoiError::None && restored.rois.size()==2,"new shape archive restore failed");
+    for(const auto& roi:restored.rois){const auto& p=roi.definition.nodes.front().primitive;
+        Require(other.Count(roi)==(p.shape==RoiShape::Cone?21:111),"new shape archive changed membership");
+        if(p.shape==RoiShape::RoundedRectangle)Require(p.roundedRectangle && p.roundedRectangle->halfSize==std::array<double,2>{1,1} && p.roundedRectangle->radius==.5,"archive lost the corner radius");}
+    // 非正方形的圆角应能保留物理圆弧，不只能对单位方形作非均匀拉伸。
+    RoiPrimitive physical=rounded;physical.localToSource=roiIdentityMatrix;physical.localToSource[3]=4;physical.localToSource[7]=8;physical.localToSource[11]=12;
+    physical.depth={-3,3};physical.roundedRectangle=RoiRoundedRectangleParams{{3,6},1.5};
+    const auto circular=make(physical,"physical round");
+    Require(f.Read(circular)->GetContains({6.5,13.5,12}) && !f.Read(circular)->GetContains({7,14,12}) && f.Count(circular)==123,"non-square rounded rectangle lost its circular corner radius");
+    rounded.roundedRectangle=RoiRoundedRectangleParams{{1,1},1.1};Require(RoiEvaluator::GetDefinitionError({f.source,{{RoiNodeKind::Primitive,rounded}}})==RoiError::InvalidGeometry,"invalid corner radius accepted");
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+
+}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

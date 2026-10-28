@@ -358,12 +358,14 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         const auto selected=shape==m_fields.end()?QString("Box"):shape->second->GetValue().toString();
         const bool affine=selected=="Box" || selected=="Ellipsoid";
         if(key=="boxToSource" || key=="sizeMM" || key=="direction3D")return affine;
-        if(key=="radius")return selected=="Sphere" || selected=="Cylinder" || selected=="Brush";
-        if(key=="axis")return selected=="Cylinder" || selected=="HalfSpace";
-        if(key=="height")return selected=="Cylinder";
+        if(key=="radius")return selected=="Sphere" || selected=="Cylinder" || selected=="Cone" || selected=="Brush";
+        if(key=="axis")return selected=="Cylinder" || selected=="Cone" || selected=="HalfSpace";
+        if(key=="height")return selected=="Cylinder" || selected=="Cone";
+        if(key=="roundedSizeMM" || key=="cornerRadiusMM")return selected=="RoundedRectangle";
+        if(key=="centerMM")return selected!="RoundedRectangle";
         if(key=="contours")return selected=="Contour" || selected=="ProjectedContour";
-        if(key=="planeToSource")return selected=="Contour" || selected=="Brush" || selected=="EllipticCylinder";
-        if(key=="depthMM")return selected=="Contour" || selected=="ProjectedContour" || selected=="Brush" || selected=="EllipticCylinder";
+        if(key=="planeToSource")return selected=="Contour" || selected=="RoundedRectangle" || selected=="Brush" || selected=="EllipticCylinder";
+        if(key=="depthMM")return selected=="Contour" || selected=="RoundedRectangle" || selected=="ProjectedContour" || selected=="Brush" || selected=="EllipticCylinder";
         if(key=="sourceToView" || key=="viewToClip")return selected=="ProjectedContour";
         if(key=="pathMM" || key=="isSliceBrush")return selected=="Brush";
         if(key=="mask" || key=="labels")return selected=="MaskReference";
@@ -380,7 +382,7 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         const auto action=m_action;
         if(key=="roi" || key=="outputMode")return true;
         if(key=="operands")return QStringList{"Union","Intersection","Difference","Merge"}.contains(action);
-        if(key=="radius" || key=="radiusUnit")return QStringList{"Dilate","Erode","Open","Close"}.contains(action);
+        if(key=="radius" || key=="radiusUnit" || key=="kernelShape")return QStringList{"Dilate","Erode","Open","Close"}.contains(action);
         if(key=="connectivity")return QStringList{"RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Grow"}.contains(action);
         if(key=="minimumVolumeMM3")return action=="RemoveSmall";
         if(key=="maximumHoleVolumeMM3")return action=="FillHoles";

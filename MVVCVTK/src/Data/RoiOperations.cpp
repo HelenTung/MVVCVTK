@@ -142,11 +142,11 @@ RoiDefinition TransformAnalytic(const RoiDefinition& definition,const ImageGrid3
     for(auto& node:transformed.nodes)if(node.kind==RoiNodeKind::Primitive){auto& p=node.primitive;
         Require(p.shape!=RoiShape::MaskReference && p.shape!=RoiShape::VoxelSet,RoiError::UnsupportedRoi,"Voxel ROI transforms require explicit resampling.");
         if(p.shape==RoiShape::Sphere){Matrix sphere=roiIdentityMatrix;for(int a=0;a<3;++a){sphere[a*4+a]=p.radius;sphere[a*4+3]=p.origin[a];}p={};p.shape=RoiShape::Ellipsoid;p.localToSource=Multiply(matrix,sphere);}
-        else if(p.shape==RoiShape::Box || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour)p.localToSource=Multiply(matrix,p.localToSource);
+        else if(p.shape==RoiShape::Box || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour)p.localToSource=Multiply(matrix,p.localToSource);
         else if(p.shape==RoiShape::HalfSpace){const auto normal=p.normal;p.origin=Transform(matrix,p.origin);for(int r=0;r<3;++r)p.normal[r]=inverse[r]*normal[0]+inverse[4+r]*normal[1]+inverse[8+r]*normal[2];}
         else if(p.shape==RoiShape::ProjectedContour){const double before=std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]);p.sourceToView=Multiply(p.sourceToView,inverse);const double after=std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]);p.depth[0]*=before/after;p.depth[1]*=before/after;}
-        else if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::Brush){Require(uniform,RoiError::UnsupportedRoi,"Non-uniform cylinder/brush transforms require explicit resampling.");
-            p.radius*=scale;if(p.shape==RoiShape::Cylinder){p.height*=scale;p.origin=Transform(matrix,p.origin);const auto normal=p.normal;for(int r=0;r<3;++r)p.normal[r]=matrix[r*4]*normal[0]+matrix[r*4+1]*normal[1]+matrix[r*4+2]*normal[2];}
+        else if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone || p.shape==RoiShape::Brush){Require(uniform,RoiError::UnsupportedRoi,"Non-uniform cylinder/brush transforms require explicit resampling.");
+            p.radius*=scale;if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone){p.height*=scale;p.origin=Transform(matrix,p.origin);const auto normal=p.normal;for(int r=0;r<3;++r)p.normal[r]=matrix[r*4]*normal[0]+matrix[r*4+1]*normal[1]+matrix[r*4+2]*normal[2];}
             else{for(auto& point:p.path)point=Transform(matrix,point);if(p.height>0){p.localToSource=Multiply(matrix,p.localToSource);for(int r=0;r<3;++r)for(int a=0;a<3;++a)p.localToSource[r*4+a]/=scale;p.depth[0]*=scale;p.depth[1]*=scale;}}
         }
     }
@@ -229,14 +229,29 @@ Index Add(const Index& a,const Index& b) {
 std::vector<Cells::Span> GetKernel(const GridGeometry3D& grid,const RoiMorphologyParams& params,const RoiOperationRequest& request) {
     Require(std::isfinite(params.radius) && params.radius>=0,RoiError::InvalidRequest,"ROI radius must be nonnegative.");
     Require(params.unit==RoiRadiusUnit::Millimetres || params.unit==RoiRadiusUnit::Voxels,RoiError::InvalidRequest,"Invalid ROI radius unit.");
+    const auto shape=params.kernel.value_or(RoiMorphologyKernel::Sphere);
+    Require(shape==RoiMorphologyKernel::Sphere || shape==RoiMorphologyKernel::Box,RoiError::InvalidRequest,"Invalid ROI kernel shape.");
     Matrix j=roiIdentityMatrix;for (int r=0;r<3;++r) for (int c=0;c<3;++c) j[r*4+c]=params.unit==RoiRadiusUnit::Voxels ? (r==c ? 1.0:0.0):grid.direction[r*3+c]*grid.spacing[c];
     const auto inverse=Invert(j);Index halo{};
-    for (int a=0;a<3;++a) {const double size=std::ceil(params.radius*std::hypot(inverse[a*4],inverse[a*4+1],inverse[a*4+2]));Require(std::isfinite(size) && size<INT_MAX,RoiError::TooLarge,"ROI neighbourhood exceeds index range.");halo[a]=static_cast<int>(size);}
+    for (int a=0;a<3;++a) {const double size=std::ceil(params.radius*(shape==RoiMorphologyKernel::Box?std::abs(inverse[a*4])+std::abs(inverse[a*4+1])+std::abs(inverse[a*4+2]):std::hypot(inverse[a*4],inverse[a*4+1],inverse[a*4+2])));Require(std::isfinite(size) && size<INT_MAX,RoiError::TooLarge,"ROI neighbourhood exceeds index range.");halo[a]=static_cast<int>(size);}
     std::vector<Cells::Span> kernel;
     // 固定 Y/Z 后，物理球沿 X 的交集是一个区间；在离散最小值两侧二分，完全沿用 hypot 包含规则。
     const long double a=j[0]*j[0]+j[4]*j[4]+j[8]*j[8];
     for(std::int64_t z=-halo[2];z<=halo[2];++z)for(std::int64_t y=-halo[1];y<=halo[1];++y) {
         CheckCancel(request);const auto p=Transform(j,{0.,double(y),double(z)});
+        if(shape==RoiMorphologyKernel::Box){
+            // 三个线性闭区间求交，一行仍只输出一个X run，不展开立方核。
+            long double first=-static_cast<long double>(halo[0]),last=static_cast<long double>(halo[0]);bool possible=true;
+            for(int axis=0;axis<3;++axis){const long double coefficient=j[axis*4],offset=p[axis];
+                if(coefficient==0){if(std::abs(offset)>params.radius)possible=false;continue;}
+                auto low=(-static_cast<long double>(params.radius)-offset)/coefficient,high=(static_cast<long double>(params.radius)-offset)/coefficient;
+                if(low>high)std::swap(low,high);first=std::max(first,low);last=std::min(last,high);}
+            if(!possible || first>last)continue;
+            auto low=std::max<std::int64_t>(-halo[0],static_cast<std::int64_t>(std::ceil(first))-1),high=std::min<std::int64_t>(halo[0],static_cast<std::int64_t>(std::floor(last))+1);
+            const auto inside=[&](std::int64_t x){const auto q=Transform(j,{double(x),double(y),double(z)});return std::max({std::abs(q[0]),std::abs(q[1]),std::abs(q[2])})<=params.radius;};
+            std::size_t probes=0;while(low<=high && !inside(low)){if(!(probes++%1024))CheckCancel(request);++low;}while(low<=high && !inside(high)){if(!(probes++%1024))CheckCancel(request);--high;}
+            if(low<=high)kernel.push_back({{low,y,z},high});continue;
+        }
         const long double b=j[0]*p[0]+j[4]*p[1]+j[8]*p[2];
         const auto inside=[&](std::int64_t x){const auto q=Transform(j,{double(x),double(y),double(z)});return std::hypot(q[0],q[1],q[2])<=params.radius;};
         const double center=static_cast<double>(-b/a);
@@ -587,7 +602,7 @@ DataProvenance GetOperationProvenance(const RoiOperationRequest& request)
     std::string operation;const auto values=[&](const auto& list){for(const auto& value:list)text<<value<<',';};
     std::visit([&](const auto& p){using T=std::decay_t<decltype(p)>;
         if constexpr(std::is_same_v<T,RoiBooleanParams>){operation="boolean";text<<int(p.operation);for(const auto& operand:p.operands)text<<';'<<RevisionText(operand);}
-        else if constexpr(std::is_same_v<T,RoiMorphologyParams>){operation="morphology";text<<int(p.operation)<<';'<<p.radius<<';'<<int(p.unit);}
+        else if constexpr(std::is_same_v<T,RoiMorphologyParams>){operation="morphology";text<<int(p.operation)<<';'<<p.radius<<';'<<int(p.unit);if(p.kernel)text<<";kernel="<<int(*p.kernel);}
         else if constexpr(std::is_same_v<T,RoiComponentParams>){operation="components";text<<int(p.operation)<<';'<<int(p.connectivity)<<';'<<p.minimumVolume<<';'<<p.maximumHoleVolume<<';'<<p.keepInput<<';';values(p.labels);}
         else if constexpr(std::is_same_v<T,RoiThresholdParams>){operation=p.mode==RoiThresholdMode::SeedGrow?"seed-grow":"threshold";values(p.range);text<<';'<<int(p.connectivity)<<';';for(const auto& seed:p.seeds){values(seed);text<<';';}
             if(p.grow){const auto& g=*p.grow;text<<"grow;"<<int(g.mode)<<';'<<g.tolerancePercent<<';'<<g.localRadiusVoxels<<';';
@@ -606,7 +621,7 @@ std::uint64_t HashDefinition(const RoiDefinition& d){
     const auto hash=[&](const auto& value){const auto* bytes=reinterpret_cast<const unsigned char*>(&value);for(std::size_t i=0;i<sizeof(value);++i){h^=bytes[i];h*=1099511628211ULL;}};
     for(auto byte:d.source.entityId.bytes)hash(byte);hash(d.source.generation);
     for(const auto& n:d.nodes){hash(n.kind);hash(n.left);hash(n.right);const auto& p=n.primitive;hash(p.shape);hash(p.boundaryPolicy);hash(p.radius);hash(p.height);hash(p.depth);hash(p.origin);hash(p.normal);hash(p.localToSource);hash(p.sourceToView);hash(p.viewToClip);
-        if(p.mask){for(auto byte:p.mask->entityId.bytes)hash(byte);hash(p.mask->generation);}hash(p.labels.size());for(auto label:p.labels)hash(label);
+        if(p.mask){for(auto byte:p.mask->entityId.bytes)hash(byte);hash(p.mask->generation);}hash(p.labels.size());for(auto label:p.labels)hash(label);if(p.roundedRectangle){hash(std::uint64_t(0x726f756e64));hash(p.roundedRectangle->halfSize);hash(p.roundedRectangle->radius);}
         hash(p.contours.size());for(const auto& ring:p.contours){hash(ring.size());for(const auto& point:ring)hash(point);}hash(p.path.size());for(const auto& point:p.path)hash(point);
         const auto identity=reinterpret_cast<std::uintptr_t>(p.voxels.get());hash(identity);
     }return h;

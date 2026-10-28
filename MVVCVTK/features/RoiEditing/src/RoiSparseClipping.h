@@ -7,6 +7,7 @@
 #include <vtkContourTriangulator.h>
 #include <vtkCubeSource.h>
 #include <vtkCylinderSource.h>
+#include <vtkConeSource.h>
 #include <vtkPlane.h>
 #include <vtkPlaneCollection.h>
 #include <vtkPolyData.h>
@@ -35,9 +36,11 @@ inline Point ContourPoint(const RoiPrimitive& p,const std::array<double,2>& xy,d
     const auto a=Map(ic,{xy[0],xy[1],-1}),b=Map(ic,{xy[0],xy[1],1});return Map(iv,Add(a,Scale(Sub(b,a),(-depth*scale-a[2])/(b[2]-a[2]))));
 }
 inline vtkSmartPointer<vtkPolyData> Surface(const RoiPrimitive& p,const std::function<void()>& checkpoint={},bool orientedContours=false,int cylinderResolution=128){
+    if(p.shape==RoiShape::RoundedRectangle)return Surface(GetRoundedContour(p),checkpoint,orientedContours,cylinderResolution);
     auto data=vtkSmartPointer<vtkPolyData>::New();auto matrix=PrimitiveMatrix(p);std::size_t steps=0;const auto tick=[&]{if(checkpoint && (++steps&4095)==0)checkpoint();};
     if(p.shape==RoiShape::Box){vtkNew<vtkCubeSource> source;source->SetBounds(-1,1,-1,1,-1,1);source->SetOutputPointsPrecision(vtkAlgorithm::DOUBLE_PRECISION);UpdateGeometry(source,checkpoint);data->ShallowCopy(source->GetOutput());}
     else if(p.shape==RoiShape::Sphere || p.shape==RoiShape::Ellipsoid){vtkNew<vtkSphereSource> source;source->SetRadius(1);source->SetThetaResolution(48);source->SetPhiResolution(32);source->SetOutputPointsPrecision(vtkAlgorithm::DOUBLE_PRECISION);UpdateGeometry(source,checkpoint);data->ShallowCopy(source->GetOutput());}
+    else if(p.shape==RoiShape::Cone){vtkNew<vtkConeSource> source;source->SetDirection(0,0,1);source->SetRadius(1);source->SetHeight(p.height);source->SetCenter(0,0,0);source->SetResolution(cylinderResolution);source->CappingOn();source->SetOutputPointsPrecision(vtkAlgorithm::DOUBLE_PRECISION);UpdateGeometry(source,checkpoint);data->ShallowCopy(source->GetOutput());}
     else if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::EllipticCylinder){const double low=p.shape==RoiShape::Cylinder?-p.height*.5:p.depth[0],high=p.shape==RoiShape::Cylinder?p.height*.5:p.depth[1];
         vtkNew<vtkCylinderSource> source;source->SetRadius(1);source->SetHeight(high-low);source->SetCenter(0,(high+low)*.5,0);source->SetResolution(cylinderResolution);source->CappingOn();source->SetOutputPointsPrecision(vtkAlgorithm::DOUBLE_PRECISION);UpdateGeometry(source,checkpoint);data->ShallowCopy(source->GetOutput());
         auto rotated=matrix;for(int r=0;r<3;++r){rotated[r*4+1]=matrix[r*4+2];rotated[r*4+2]=-matrix[r*4+1];}matrix=rotated;
@@ -86,8 +89,8 @@ inline std::vector<Edge> ClipEdges(const RoiPrimitive& primitive,const Domain& d
             inside&=low-radius>=domain.extent[axis*2] && high+radius<=domain.extent[axis*2+1];}if(inside)return {};
     }
     auto surface=Surface(primitive,checkpoint,orientedContours,cylinderResolution);if(!surface->GetNumberOfPoints())return {};
-    bool outside=primitive.shape==RoiShape::ProjectedContour;for(vtkIdType i=0;i<surface->GetNumberOfPoints();++i){tick();Point p;surface->GetPoint(i,p.data());p=Map(domain.sourceToIndex,p);for(int a=0;a<3;++a)outside|=p[a]<domain.extent[2*a]-1e-10 || p[a]>domain.extent[2*a+1]+1e-10;}if(!outside)return {};
-    if(wasClipped)*wasClipped=true;vtkNew<vtkPlaneCollection> planes;for(const auto& definition:ClippingPlanes(primitive,domain)){vtkNew<vtkPlane> plane;plane->SetOrigin(definition.first[0],definition.first[1],definition.first[2]);plane->SetNormal(definition.second[0],definition.second[1],definition.second[2]);planes->AddItem(plane);}
+    bool outside=primitive.shape==RoiShape::ProjectedContour;for(vtkIdType i=0;i<surface->GetNumberOfPoints();++i){tick();Point p;surface->GetPoint(i,p.data());p=Map(domain.sourceToIndex,p);for(int a=0;a<3;++a)outside|=p[a]<domain.extent[2*a]-1e-10 || p[a]>domain.extent[2*a+1]+1e-10;}if(!outside && primitive.shape!=RoiShape::Cone && primitive.shape!=RoiShape::RoundedRectangle)return {};
+    if(wasClipped)*wasClipped=outside;vtkNew<vtkPlaneCollection> planes;for(const auto& definition:ClippingPlanes(primitive,domain)){vtkNew<vtkPlane> plane;plane->SetOrigin(definition.first[0],definition.first[1],definition.first[2]);plane->SetNormal(definition.second[0],definition.second[1],definition.second[2]);planes->AddItem(plane);}
     vtkNew<vtkClipClosedSurface> clip;clip->SetInputData(surface);clip->SetClippingPlanes(planes);clip->GenerateFacesOn();clip->GenerateOutlineOff();clip->SetTolerance(1e-9);UpdateGeometry(clip,checkpoint);
     auto output=clip->GetOutput();if(closedSurface){*closedSurface=vtkSmartPointer<vtkPolyData>::New();(*closedSurface)->ShallowCopy(output);}
     std::map<std::pair<vtkIdType,vtkIdType>,Edge> adjacency;auto polygons=output->GetPolys();vtkIdType n=0;const vtkIdType* ids=nullptr;polygons->InitTraversal();
@@ -98,7 +101,7 @@ inline std::vector<Edge> ClipEdges(const RoiPrimitive& primitive,const Domain& d
         // Preserve the rim where a source-domain cap meets the original shape.
         if(edge.count>=2){for(unsigned i=0;i<edge.count;++i)for(int axis=0;axis<3;++axis){Point n{};n[axis]=1;const auto normal=Normal(domain.sourceToIndex,n);if(std::abs(Dot(normal,edge.normals[i]))>1-1e-8)edge.crease=true;}}
         if(primitive.shape==RoiShape::Box || primitive.shape==RoiShape::Contour || primitive.shape==RoiShape::ProjectedContour)edge.crease=true;
-        if(primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::EllipticCylinder){const auto cap=Normal(Inverse(PrimitiveMatrix(primitive)),{0,0,1});for(unsigned i=0;i<edge.count;++i)if(std::abs(Dot(cap,edge.normals[i]))>1-1e-8)edge.crease=true;}
+        if(primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::EllipticCylinder || primitive.shape==RoiShape::Cone || primitive.shape==RoiShape::RoundedRectangle){const auto cap=Normal(Inverse(PrimitiveMatrix(primitive)),{0,0,1});for(unsigned i=0;i<edge.count;++i)if(std::abs(Dot(cap,edge.normals[i]))>1-1e-8)edge.crease=true;}
         result.push_back(edge);}
     // Only merge subdivisions on the same intersection of two known flat
     // boundary planes. Curved rims remain discretized exactly as the surface.

@@ -26,7 +26,9 @@ std::array<double,16> GetRoiBox(const QJsonObject& p,const ImageDescriptor& sour
 }
 QJsonObject RoiGeometryParameters(const RoiPrimitive& primitive)
 {
-    const auto shape=[&]() -> QString {switch(primitive.shape){case RoiShape::Sphere:return "Sphere";case RoiShape::Cylinder:return "Cylinder";case RoiShape::Ellipsoid:return "Ellipsoid";case RoiShape::EllipticCylinder:return "EllipticCylinder";case RoiShape::HalfSpace:return "HalfSpace";case RoiShape::Contour:return "Contour";case RoiShape::ProjectedContour:return "ProjectedContour";case RoiShape::Brush:return "Brush";case RoiShape::MaskReference:return "MaskReference";default:return "Box";}}();
+    const auto shape=[&]() -> QString {switch(primitive.shape){case RoiShape::Sphere:return "Sphere";case RoiShape::Cylinder:return "Cylinder";case RoiShape::Cone:return "Cone";case RoiShape::RoundedRectangle:return "RoundedRectangle";case RoiShape::Ellipsoid:return "Ellipsoid";case RoiShape::EllipticCylinder:return "EllipticCylinder";case RoiShape::HalfSpace:return "HalfSpace";case RoiShape::Contour:return "Contour";case RoiShape::ProjectedContour:return "ProjectedContour";case RoiShape::Brush:return "Brush";case RoiShape::MaskReference:return "MaskReference";default:return "Box";}}();
+    if(primitive.shape==RoiShape::RoundedRectangle){const auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
+        return {{"shape",shape},{"planeToSource",GetValues(primitive.localToSource)},{"roundedSizeMM",QJsonArray{rounded.halfSize[0]*2,rounded.halfSize[1]*2}},{"cornerRadiusMM",rounded.radius},{"depthMM",GetValues(primitive.depth)}};}
     if(primitive.shape!=RoiShape::Box && primitive.shape!=RoiShape::Ellipsoid) {
         QJsonArray rings,path,labels;for(const auto& ring:primitive.contours){QJsonArray points;for(const auto& point:ring)points.append(GetValues(point));rings.append(points);}for(const auto& point:primitive.path)path.append(GetValues(point));for(auto label:primitive.labels)labels.append(QString::number(label));
         return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"axis",GetValues(primitive.normal)},
@@ -44,17 +46,22 @@ RoiPrimitive GetRoiPrimitive(const QJsonObject& p,const ImageDescriptor& source,
     std::optional<RoiPrimitive> existing={})
 {
     auto primitive=existing ? std::move(*existing):RoiPrimitive{};
-    const auto shape=p.contains("shape") ? GetEnum<RoiShape>(p,"shape",{{"Box",RoiShape::Box},{"Sphere",RoiShape::Sphere},{"Cylinder",RoiShape::Cylinder},{"Ellipsoid",RoiShape::Ellipsoid},{"EllipticCylinder",RoiShape::EllipticCylinder},{"HalfSpace",RoiShape::HalfSpace},{"Contour",RoiShape::Contour},{"ProjectedContour",RoiShape::ProjectedContour},{"Brush",RoiShape::Brush},{"MaskReference",RoiShape::MaskReference}}):primitive.shape;
+    const auto shape=p.contains("shape") ? GetEnum<RoiShape>(p,"shape",{{"Box",RoiShape::Box},{"RoundedRectangle",RoiShape::RoundedRectangle},{"Cone",RoiShape::Cone},{"Sphere",RoiShape::Sphere},{"Cylinder",RoiShape::Cylinder},{"Ellipsoid",RoiShape::Ellipsoid},{"EllipticCylinder",RoiShape::EllipticCylinder},{"HalfSpace",RoiShape::HalfSpace},{"Contour",RoiShape::Contour},{"ProjectedContour",RoiShape::ProjectedContour},{"Brush",RoiShape::Brush},{"MaskReference",RoiShape::MaskReference}}):primitive.shape;
     const bool reuseGeometry=existing && shape==primitive.shape;
     if (shape!=primitive.shape) {primitive={};primitive.shape=shape;}
     if(primitive.shape==RoiShape::Box || primitive.shape==RoiShape::Ellipsoid)
         primitive.localToSource=GetRoiBox(p,source,reuseGeometry
             ? std::optional<std::array<double,16>>{primitive.localToSource}:std::nullopt);
-    else if (shape==RoiShape::Sphere || shape==RoiShape::Cylinder || shape==RoiShape::HalfSpace) {
+    else if (shape==RoiShape::Sphere || shape==RoiShape::Cylinder || shape==RoiShape::Cone || shape==RoiShape::HalfSpace) {
         if(p.contains("centerMM") && !p["centerMM"].isNull())primitive.origin=GetArray<double,3>(p["centerMM"]);
         if (shape!=RoiShape::HalfSpace) primitive.radius=GetNumber(p,"radius");
         else primitive.normal=GetArray<double,3>(p["axis"]);
-        if(primitive.shape==RoiShape::Cylinder){primitive.normal=GetArray<double,3>(p["axis"]);primitive.height=GetNumber(p,"height");}
+        if(primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::Cone){primitive.normal=GetArray<double,3>(p["axis"]);primitive.height=GetNumber(p,"height");}
+    } else if(shape==RoiShape::RoundedRectangle){
+        const auto size=GetArray<double,2>(p["roundedSizeMM"]);primitive.roundedRectangle=RoiRoundedRectangleParams{{size[0]*.5,size[1]*.5},GetNumber(p,"cornerRadiusMM")};
+        primitive.localToSource=GetAffineMatrix(p["planeToSource"]);primitive.depth=GetArray<double,2>(p["depthMM"]);
+        if(!reuseGeometry && primitive.localToSource==roiIdentityMatrix){const auto box=GetRoiBox({},source);
+            for(int row=0;row<3;++row){primitive.localToSource[row*4+3]=box[row*4+3];for(int axis=0;axis<3;++axis)primitive.localToSource[row*4+axis]=source.direction[row*3+axis];}}
     } else if (shape==RoiShape::Contour || shape==RoiShape::ProjectedContour) {
         primitive.contours.clear();for (const auto& ring:p["contours"].toArray()) {std::vector<std::array<double,2>> points;for (const auto& point:ring.toArray()) points.push_back(GetArray<double,2>(point));primitive.contours.push_back(std::move(points));}
         primitive.depth=GetArray<double,2>(p["depthMM"]);
@@ -75,7 +82,7 @@ bool SameRoiPrimitive(const RoiPrimitive& a,const RoiPrimitive& b)
     return a.shape==b.shape && a.localToSource==b.localToSource && a.origin==b.origin && a.normal==b.normal
         && a.boundaryPolicy==b.boundaryPolicy && a.radius==b.radius && a.height==b.height
         && a.contours==b.contours && a.path==b.path && a.depth==b.depth && a.labels==b.labels
-        && a.mask==b.mask && a.voxels==b.voxels && a.sourceToView==b.sourceToView && a.viewToClip==b.viewToClip;
+        && a.mask==b.mask && a.voxels==b.voxels && a.roundedRectangle.has_value()==b.roundedRectangle.has_value() && (!a.roundedRectangle || (a.roundedRectangle->halfSize==b.roundedRectangle->halfSize && a.roundedRectangle->radius==b.roundedRectangle->radius)) && a.sourceToView==b.sourceToView && a.viewToClip==b.viewToClip;
 }
 QJsonObject RoiMetadataParameters(const QJsonObject& p){return {{"name",GetText(p,"name")},{"group",GetText(p,"group")},{"description",GetText(p,"description")}};}
 QJsonObject RoiToolParameters(QJsonObject parameters)
@@ -88,10 +95,11 @@ void SetRoiFields(ParameterEditor& form)
     const auto* field=form.GetField("shape");const auto shape=field?field->GetValue().toString():QString("Box");
     const bool affine=shape=="Box" || shape=="Ellipsoid";
     form.SetFieldApplicability({{"boxToSource",affine},{"sizeMM",affine},{"direction3D",affine},
-        {"radius",shape=="Sphere" || shape=="Cylinder" || shape=="Brush"},
-        {"axis",shape=="Cylinder" || shape=="HalfSpace"},{"height",shape=="Cylinder"},
-        {"contours",shape=="Contour" || shape=="ProjectedContour"},{"planeToSource",shape=="Contour" || shape=="Brush" || shape=="EllipticCylinder"},
-        {"depthMM",shape=="EllipticCylinder" || shape=="Contour" || shape=="ProjectedContour" || shape=="Brush"},
+        {"radius",shape=="Sphere" || shape=="Cylinder" || shape=="Cone" || shape=="Brush"},
+        {"axis",shape=="Cylinder" || shape=="Cone" || shape=="HalfSpace"},{"height",shape=="Cylinder" || shape=="Cone"},
+        {"centerMM",shape!="RoundedRectangle"},{"roundedSizeMM",shape=="RoundedRectangle"},{"cornerRadiusMM",shape=="RoundedRectangle"},
+        {"contours",shape=="Contour" || shape=="ProjectedContour"},{"planeToSource",shape=="Contour" || shape=="Brush" || shape=="RoundedRectangle" || shape=="EllipticCylinder"},
+        {"depthMM",shape=="EllipticCylinder" || shape=="RoundedRectangle" || shape=="Contour" || shape=="ProjectedContour" || shape=="Brush"},
         {"sourceToView",shape=="ProjectedContour"},{"viewToClip",shape=="ProjectedContour"},
         {"pathMM",shape=="Brush"},{"isSliceBrush",shape=="Brush"},{"mask",shape=="MaskReference"},{"labels",shape=="MaskReference"}});
 }
@@ -107,7 +115,7 @@ RoiOperationRequest GetOperationRequest(const QString& action,const QJsonObject&
         if(action=="Merge")request.output=RoiOutputMode::CreateNew;
     } else if(QStringList{"Dilate","Erode","Open","Close"}.contains(action)) {
         RoiMorphologyParams params;params.operation=action=="Erode"?RoiMorphologyOperation::Erode:action=="Open"?RoiMorphologyOperation::Open:action=="Close"?RoiMorphologyOperation::Close:RoiMorphologyOperation::Dilate;
-        params.radius=GetNumber(p,"radius");params.unit=GetEnum<RoiRadiusUnit>(p,"radiusUnit",{{"Millimetres",RoiRadiusUnit::Millimetres},{"Voxels",RoiRadiusUnit::Voxels}});request.params=params;
+        params.radius=GetNumber(p,"radius");params.unit=GetEnum<RoiRadiusUnit>(p,"radiusUnit",{{"Millimetres",RoiRadiusUnit::Millimetres},{"Voxels",RoiRadiusUnit::Voxels}});const auto kernel=GetEnum<RoiMorphologyKernel>(p,"kernelShape",{{"Sphere",RoiMorphologyKernel::Sphere},{"Box",RoiMorphologyKernel::Box}});if(kernel==RoiMorphologyKernel::Box)params.kernel=kernel;request.params=params;
     } else if(QStringList{"RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles"}.contains(action)) {
         RoiComponentParams params;params.operation=action=="KeepLargest"?RoiComponentOperation::KeepLargest:action=="KeepSelected"?RoiComponentOperation::KeepSelected:action=="Split"?RoiComponentOperation::Split:action=="FillHoles"?RoiComponentOperation::FillHoles:RoiComponentOperation::RemoveSmall;
         params.connectivity=connectivity();
@@ -146,7 +154,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     panel->SetNotice("区域只保存范围，不改变当前输入。创建工具与添加、扣除、替换独立；当前预览、统计和保存共用同一范围。复杂区域按源网格近似显示，显示失败不阻止数据保存。");
     const QJsonObject parameters{{"name","区域"},{"group",""},{"description",""},{"centerMM",QJsonValue()},
         {"sizeMM",QJsonValue()},{"direction3D",QJsonValue()},{"boxToSource",QJsonValue()},
-        {"axis",QJsonArray{0,0,1}},{"radius",1.0},{"height",2.0},{"shape","Box"},{"selectionMode","Replace"},{"outputMode","CreateNew"},
+        {"cornerRadiusMM",0.25},{"roundedSizeMM",QJsonArray{2,2}},{"axis",QJsonArray{0,0,1}},{"radius",1.0},{"height",2.0},{"shape","Box"},{"selectionMode","Replace"},{"outputMode","CreateNew"},
         {"planeToSource",GetValues(roiIdentityMatrix)},{"sourceToView",GetValues(roiIdentityMatrix)},{"viewToClip",GetValues(roiIdentityMatrix)},
         {"depthMM",QJsonArray{-0.5,0.5}},{"contours",QJsonArray{QJsonArray{QJsonArray{-1,-1},QJsonArray{1,-1},QJsonArray{1,1},QJsonArray{-1,1}}}},
         {"pathMM",QJsonArray{QJsonArray{0,0,0}}},{"isSliceBrush",false},{"mask",""},{"labels",QJsonArray{}}};
@@ -272,7 +280,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             {"roi",result.roi?GetRefText(result.roi->revision):QString()}});
     });
     const QJsonObject operationParameters{{"roi",""},{"outputMode","UpdateTarget"},{"operands",QJsonArray{}},
-        {"radius",1.0},{"radiusUnit","Millimetres"},{"connectivity","Faces"},{"minimumVolumeMM3",0.0},{"maximumHoleVolumeMM3",0.0},
+        {"radius",1.0},{"radiusUnit","Millimetres"},{"kernelShape","Sphere"},{"connectivity","Faces"},{"minimumVolumeMM3",0.0},{"maximumHoleVolumeMM3",0.0},
         {"componentLabels",QJsonArray{}},{"keepInput",true},{"grayRange",QJsonArray{0,1}},{"seedsMM",QJsonArray{}},
         {"useVgGrowth",false},{"growMode","Static"},{"tolerancePercent",25.0},{"limitGrowRadius",false},{"maximumRadiusMM",10.0},
         {"isGrow2D",false},{"growSlice",QJsonArray{2,0}},{"localRadiusVoxels",1},{"stayRoi",""},{"excludedRois",QJsonArray{}},{"avoidVisibleRois",false},
