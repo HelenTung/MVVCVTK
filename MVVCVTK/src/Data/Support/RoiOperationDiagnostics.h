@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <array>
 // 仓内定向验证使用的当前线程计数，不属于 API/SPI 或正式 ROI 存储。
 namespace RoiOperationDiagnostics {
 struct Counters final {
@@ -7,6 +8,8 @@ struct Counters final {
     std::size_t clipRows=0,clipRuns=0,clipMaskValues=0,clipCheckpoints=0;
 };
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
+// 只供仓内测试核对精确模顺序，不属于安装头/API/SPI。
+int CompareRefinementGradientNorm(const std::array<double,3>&,const std::array<double,3>&);
 inline thread_local Counters counters;
 inline void Reset(){counters={};}
 inline Counters Get(){return counters;}

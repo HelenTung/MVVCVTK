@@ -692,6 +692,37 @@ void VgPresentation(){
     Require(target.service.LoadArchiveReader(bad,{{"ct",target.source}}).error==RoiError::InvalidRequest && target.store.GetDataGraph().commitId==stable,"invalid archived display settings partially committed");
 }
 
+void RefinementAxisPermutation(int axis) {
+    const auto normOrder=RoiOperationDiagnostics::CompareRefinementGradientNorm;
+    Require(normOrder({3,3,0},{4,0,0})>0 && normOrder({4,0,0},{3,3,0})<0,"exact gradient norm must rank sqrt(18) above 4");
+    Require(normOrder({3,4,0},{0,0,5})==0,"exact gradient norm must preserve the 3-4-5 equality");
+    for(const int power:{-1000,1000}){const auto unit=std::ldexp(1.,power);
+        Require(normOrder({3*unit,3*unit,0},{4*unit,0,0})>0,"exact gradient norm lost 18>16 under binary scale");
+        Require(normOrder({0,3*unit,3*unit},{0,0,4*unit})>0,"exact gradient norm depends on component permutation");}
+    const auto maximum=std::numeric_limits<double>::max();Require(normOrder({maximum,maximum,0},{maximum,maximum*.5,maximum*.5})>0,"exact gradient norm overflowed the finite-binary64 square bound");
+    const std::uint64_t tiny3bits=3,tiny4bits=4;double tiny3=0,tiny4=0;std::memcpy(&tiny3,&tiny3bits,sizeof(double));std::memcpy(&tiny4,&tiny4bits,sizeof(double));
+    Require(normOrder({tiny3,tiny3,0},{tiny4,0,0})>0,"exact gradient norm truncated subnormal squares");
+    bool rejected=false;try{(void)normOrder({std::numeric_limits<double>::infinity(),0,0},{0,0,0});}catch(RoiError error){rejected=error==RoiError::InvalidGeometry;}
+    Require(rejected,"nonfinite gradient order must explicitly fail");
+    GridGeometry3D grid;grid.extent={0,2,0,2,0,2};grid.dimensions={3,3,3};grid.spacing={1,1,1};grid.dimensions[axis]=9;grid.extent[axis*2+1]=8;
+    std::vector<std::uint8_t> values(81,0);std::vector<RoiVoxel> initial;
+    for(int z=0;z<grid.dimensions[2];++z)for(int y=0;y<grid.dimensions[1];++y)for(int x=0;x<grid.dimensions[0];++x){
+        const std::array<int,3> i{x,y,z};values[std::size_t(x+grid.dimensions[0]*(y+grid.dimensions[1]*z))]=i[axis]>=2 && i[axis]<=6?100:0;
+        if(i[axis]>=2 && i[axis]<=4)initial.push_back({{x,y,z},1});}
+    Fixture fixture(grid,values);const auto input=fixture.Create(initial);Require(fixture.Count(input)==27,"axis fixture input must contain exactly 27 voxels");
+    RoiMorphologyParams params;params.operation=RoiMorphologyOperation::Refinement;params.refinement=RoiRefinementParams{2,0};
+    auto request=fixture.Operation(input,params);request.output=RoiOutputMode::CreateNew;const auto result=fixture.service.SetOperation(request);
+    Require(result.error==RoiError::None && result.rois.size()==1,"axis refinement operation failed");const auto count=fixture.Count(result.rois.front());
+    std::cout<<"refinement-axis="<<char('X'+axis)<<" initial=27 selected="<<count<<" expected=45\n";
+    Require(count==45,"axis-permuted refinement must contain the independent 5x3x3=45 cells");const auto read=fixture.Read(result.rois.front());
+    for(int z=0;z<grid.dimensions[2];++z)for(int y=0;y<grid.dimensions[1];++y)for(int x=0;x<grid.dimensions[0];++x){const std::array<int,3> i{x,y,z};
+        Require(read->GetContains({double(x),double(y),double(z)})==(i[axis]>=2 && i[axis]<=6),"axis refinement differs from the independent gray-slab membership");}
+    params.refinement->gradientThreshold=1000;request.params=params;auto unchanged=fixture.service.SetOperation(request);
+    Require(unchanged.error==RoiError::None && fixture.Count(unchanged.rois.front())==27,"axis high threshold changed the 27-voxel input");
+    params.refinement->gradientThreshold=0;params.refinement->searchDistanceMm=0;request.params=params;unchanged=fixture.service.SetOperation(request);
+    Require(unchanged.error==RoiError::None && fixture.Count(unchanged.rois.front())==27,"axis zero search changed the 27-voxel input");
+}
+
 void VgBoundary() {
     GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimensions={9,3,3};grid.spacing={1,1,1};
     std::vector<std::uint8_t> values(81,0);for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=6;++x)values[std::size_t(x+9*(y+3*z))]=100;
@@ -729,4 +760,4 @@ void VgBoundary() {
 }
 
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv) {try {if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
