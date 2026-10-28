@@ -121,3 +121,6 @@ add_test(NAME DataGraph.RoiVgBoundary COMMAND mvvcvtk_roi_operation_tests vg-bou
 
 add_test(NAME DataGraph.RoiVgPresentation COMMAND mvvcvtk_roi_operation_tests vg-presentation)
 SetTestRuntime(DataGraph.RoiVgPresentation mvvcvtk_roi_operation_tests)
+
+add_test(NAME DataGraph.RoiVgAdaptiveScale COMMAND mvvcvtk_roi_operation_tests vg-adaptive-scale)
+SetTestRuntime(DataGraph.RoiVgAdaptiveScale mvvcvtk_roi_operation_tests)

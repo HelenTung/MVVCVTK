@@ -211,3 +211,42 @@ out/batch5-frame-reader-safety.md逐路径说明：已绘制projection/section�
 V05材料表面生长未冒充实现：SurfaceDeterminationHostTypes.h:79–100的GenerationSnapshot给点/三角形/有效性/可选isoEstimate，注释仅保证已检查的三角形条件；HostFeature.h:35–44提供snapshot，无通用已确定表面体素侧/闭合屏障查询契约。现有SurfaceInterior/Layer不等于材料界面种子生长。需要标定表面侧分类/闭合与部分ROI边界定义，由协调者决定后续，不自行扩Surface模块。1/2/4/8bit按用户决定未做。无真实CT/VG精度、安装态SDK或性能/1536³验收。
 
 公开字段继续是破坏性ABI扩展，所有边界消费者一致重编，禁止混用；原8f尺寸数字不当作当前布局实测。旧链接结论仍是“已观察：旧增量产物稳定崩溃、同源码完整重链接后同一用例通过；未独立复算因果”，保留旧失败EXE/PDB与日志，不重开或弱化。
+
+## 批3a-2（最后一批更正，A1/E1）
+
+恢复点/归属：本批开始于4a895e70f2ee6e0cdabf16cada14d4e4e189de2b，当前为本人未提交改动。批5该提交后Debug28/29、39.96s（同F4），Release29/29、31.47s；两run.txt均HEAD=4a895e70、17 SHA及17条unchanged=1。实际最终HEAD和原始status仍以本批提交后run.txt为准，不以“分支干净”概括。
+
+### A1：灰度量级/偏置判据
+
+来源out/review-batch3a-20261028.md及协调者A1追加裁决。旧max(1,abs(gray))使0→1e-8和1e12→+100不吸附，属剩余P2。现仅GetAdaptiveCurve改用当前物理搜索球/平面内有效候选的灰度跨度：先用GetGrayOffsets原生作差（避免uint64先舍入），再分解spanScale/spanUnit与梯度缩放平方比较；无绝对1下限，denorm仅保护零跨度。无可靠峰仍保持输入，不发布非有限坐标。旧Threshold/SeedGrow visitor未改；GetGrayGrowth与4a逐字节一致，out/batch3a2-legacy-growth-audit.txt有SHA。
+
+DataGraph.RoiVgAdaptiveScale新独立真值：9³源、z4、左控制线x2.5，0→100、0→1e-8、1e12→1e12+100都吸附到x3；x2.75=false/x3.25=true；独立729体素比较x3..6/y2..6/z4，共20，三组完全同集合。常值7平区x2.75=true且所有控制点有限，不吸附。原1e-200/1e200两非零幅值现均吸附，此处明确更新旧1e-200回退期望，因为旧回退正是被撤销的绝对量级门槛，非放宽几何真值。原plane81、line5/10等常数未改；Debug定向RoiVgAdaptive/RoiVgAdaptiveScale 2/2通过。
+
+### E1：恢复隐式Begin与迭代参数前检
+
+修复批3a引入的UI回退：onObserve草稿优先；没有draft时按AdaptiveRectangle/Polygon/Line各自的roi参数读取正式目标解析图元，并用实际源网格判定Box对齐。合法正式Box/Contour可用，不靠禁用阻断原handler隐式Begin；Sphere与旋转Box仍禁用，后端校验保留且为最终权威。
+
+实际后台Qt测试QtFeature.RoiImplicitBegin证明无draft+正式Box动作可用，经真实按钮/记录/隐式Begin/异步后端得到独立mask；Sphere草稿优先于有效正式Box而禁用，正式旋转Box在无draft时禁用，两者后端直接请求独立返回UnsupportedRoi。
+
+真实入口暴露旧adaptiveIterations默认JSON数值与GetId仅字符串的接线缺口，首次run为InvalidInput并保留。现只加本地GetAdaptiveIterations，兼容旧十进制字符串/JSON非负整数，均保留UINT_MAX上限；handler在隐式Begin前预检，不改全局GetId或Grow分支。实际模块各自断言：字符串1→27、字符串UINT_MAX→0（最多3层后空，提前终止）、数值0→125、数值1→27、数值UINT_MAX→0；负数、小数、超UINT_MAX数值、非数字字符串、超界旧字符串均InvalidInput且迭代原因，draft_count/live_computations/admitted_computations各0。admitted计数依据现有record.admission.isAccepted，未调用SetAdmission(true)的缺失值计未接纳；原始JSON缺失本身保留，不伪造后端内部调用计数。
+
+### fixture缺陷与坐标更正（不得静默替换真值）
+
+初版测试错误地把“源索引[2,6]³去一层得[3,5]³=27”套到固定世界Box[2,6]³上，并误认为HostReload raw origin0/directionI就是内部RAS0/I。HostValueTypes.h:33–41规定输入为ITK/LPS，DataManager.cpp:118–149对XY反转；9³、spacing1、输入方向I时，内部RAS XY原点=-(LPS原点+8)。原默认raw origin0实际内部RAS(-8,-8,0)/I，源X/Y[-8,0]与固定世界Box[2,6]不相交，正确独立期望是0而非27。这记为fixture缺陷，不是产品修改、不作旧27通过。
+
+曾进一步声称raw LPS方向(-1,-1,1)可得到内部RAS0/I，此说法已撤回：方向翻转同时改变RAS direction，被前提断言拒绝，记fixture前提错误、不作通过。最终正例只使用raw方向I：LPS origin(-8,-8,0)→RAS0/I，和LPS origin0→RAS(-8,-8,0)/I；每次先断言实际descriptor的origin/direction，失败输出expected/actual完整JSON。第一例源索引Box[2,6]³剥一层27；第二例世界Box随源平移，仍27且逐729元素完全相等；第三例维持世界Box[2,6]在默认RAS源外，明确验证0。没有改数据加载或坐标转换实现。
+
+早期组合UI测试120s超时也保留：记录显示单操作约百毫秒完成但观察/导航间出现约30s空档。该测试改用项目现有Wait的默认10ms事件观察分支，仍由CTest120s/runner180s保护，不主动驱动Host tick、不放宽业务断言；最终Debug实际UI用例11.12s通过。未把早期fixture错误/超时写成通过，也不对空档唯一因果作过强归因。
+
+### 逐文件与验证状态
+
+RoiOperations.cpp为A1局部窗口标尺；RoiOperationsTests.cpp及DataGraph/CMakeLists.txt为新灰度等价真值/注册（原常数保留）；RoiTest.cpp为E1按目标可用性及本地数量前检；Automation/TestCaseRunner.cpp/.h为后台实际UI三几何配置、参数和双向拒绝；Automation/main.cpp/CMakeLists.txt为专用入口/既有target注册；本记录和交付说明更新语义与最终限制。无公开SDK布局新变更、无Core Reader/Fence/线程/数据发布或依赖修改。
+
+总测试从29新增DataGraph.RoiVgAdaptiveScale、QtFeature.RoiImplicitBegin为31，原29不删除。后续完整候选与提交后Debug/Release31项、逐文件SHA和运行后未变以out/batch3a2-*-tests.*、batch3a2-*-committed-tests.*实际结果为准；不得将F4失败稀释成全过。测试注册走既有例外，没有新target/Folder，已有33/87工程核对不因本批注册改变。
+
+本批完成后直接最终交付说明收口，不再新增功能。F1/F4同类判据缺陷、原始失败未逐例证明合法、所有边界消费者一致重编/破坏性ABI、旧链接因果未独立复算、材料表面生长依赖及无真实CT/VG精度/性能/安装态验收限制继续有效。
+
+
+批3a-2最终候选验证：Debug完整31/31、69.13s，Release31/31、43.28s，out/batch3a2-debug-tests.*与batch3a2-release-tests.*。本轮All通过仅参照，不宣布F1/F4修复，不覆盖批5原始/空载失败。out/batch3a2-test-set-audit.json确认原29全在、仅新增RoiVgAdaptiveScale/RoiImplicitBegin。双配置六目标已在各build/observer-build日志完成；最终代码稳定后Debug实际UI11.12s通过，Release完整31包含同一UI用例。CMake仅测试注册，configure/发现/构建/运行按既有例外；无新target/依赖。最终diff预定out/batch3a2-final.diff，提交后同一31项再次以batch3a2-{debug,release}-committed-tests.*记录被验HEAD与逐文件SHA/运行后未变。
+
+迭代参数的原始回执索引out/batch3a2-ui-parameter-evidence.json：合法回执admission.isAccepted=true；参数错误未调用SetAdmission(true)，字段缺失如实记为缺失而非伪造false，已接纳计算计数按true计1、其余0；各非法输入同时实测draft_count/live_computations为0。fixture前提错误、旧27来源和0的几何推导、负方向错误撤回、早期等待超时均保留，未静默替换。

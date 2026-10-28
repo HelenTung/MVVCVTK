@@ -587,17 +587,16 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
         for(int a=0;a<3;++a){const auto span=params.searchDistanceMm*std::hypot(sourceInverse[a*4],sourceInverse[a*4+1],sourceInverse[a*4+2]);
             const double first=std::max(double(grid.extent[a*2]),std::ceil(index[a]-span)),last=std::min(double(grid.extent[a*2+1]),std::floor(index[a]+span));
             if(first>last)return local;low[a]=static_cast<std::int64_t>(first);high[a]=static_cast<std::int64_t>(last);}
-        double best=-1,bestDistance=INFINITY;Point selected=original;std::size_t visited=0;
+        double best=-1,bestDistance=INFINITY,bestScale=0,bestSquared=1;Point selected=original;std::size_t visited=0;
+        std::function<long double(const Index&)> windowGray;long double minimum=0,maximum=0;
         for(auto z=low[2];z<=high[2];++z)for(auto y=low[1];y<=high[1];++y)for(auto x=low[0];x<=high[0];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};if(!GetValidCell(image,i))continue;
             const auto point=GetPoint(grid,i);const auto delta=Subtract(point,original);const double distance=std::hypot(delta[0],delta[1],delta[2]);if(distance>params.searchDistanceMm || std::abs(Dot(delta,normal))>planeHalf)continue;
+            if(!windowGray)windowGray=GetGrayOffsets(image,i);const auto value=windowGray(i);
+            Require(std::isfinite(value),RoiError::InvalidGeometry,"Adaptive search window gray span overflows.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);
             auto gradient=GetGrayGradient(image,sourceInverse,i);const auto out=Dot(gradient,normal);for(int a=0;a<3;++a)gradient[a]-=out*normal[a];
             const double scale=std::max({std::abs(gradient[0]),std::abs(gradient[1]),std::abs(gradient[2])});
             if(!(scale>0) || !std::isfinite(scale))continue;
             Point unit=gradient;for(auto& value:unit)value/=scale;const double scaledSquared=Dot(unit,unit);
-            // 等价于|g|²/reference²>epsilon，但不直接平方原幅值，避免上下溢。
-            // 可靠性不足是吸附失败，保留原控制点；不发布非有限坐标。
-            const double reference=std::max(1.,std::abs(static_cast<double>(GetGray(image,i))));
-            if(scale/reference<=std::sqrt(std::numeric_limits<double>::epsilon()/scaledSquared))continue;
             const double length=std::sqrt(scaledSquared),magnitude=scale*length;
             if(!std::isfinite(magnitude) || magnitude<params.edgeThreshold)continue;
             for(auto& value:unit)value/=length;
@@ -605,8 +604,16 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
             const double displacement=std::clamp(Dot(delta,unit),-params.searchDistanceMm,params.searchDistanceMm);
             Point snapped=original;for(int a=0;a<3;++a)snapped[a]+=(1-params.smoothing)*displacement*unit[a];
             if(!std::all_of(snapped.begin(),snapped.end(),[](double value){return std::isfinite(value);}))continue;
-            best=magnitude;bestDistance=distance;selected=snapped;}
-        if(best<0)return local;const auto transformed=Transform(localInverse,selected);return std::array<double,2>{transformed[0],transformed[1]};
+            best=magnitude;bestDistance=distance;bestScale=scale;bestSquared=scaledSquared;selected=snapped;}
+        if(best<0)return local;
+        // 窗口灰度先相对首个有效候选作原生差，再计算跨度；不依赖绝对灰度/偏置。
+        // 分解跨度避免大幅值相减溢出；denorm仅保护零跨度，不充当量级门槛。
+        const long double spanScale=std::max(std::abs(minimum),std::abs(maximum));
+        const long double reference=std::max(spanScale,static_cast<long double>(std::numeric_limits<double>::denorm_min()));
+        const long double spanUnit=spanScale>0?maximum/reference-minimum/reference:1;
+        const long double threshold=reference*std::sqrt(static_cast<long double>(std::numeric_limits<double>::epsilon())/bestSquared)*spanUnit;
+        if(bestScale<=threshold)return local;
+        const auto transformed=Transform(localInverse,selected);return std::array<double,2>{transformed[0],transformed[1]};
     };
     std::vector<std::vector<std::array<double,2>>> snapped;
     for(const auto& ring:controls){Require(ring.size()>=(line?2u:3u),RoiError::InvalidGeometry,"Adaptive path has too few control points.");std::vector<std::array<double,2>> output;

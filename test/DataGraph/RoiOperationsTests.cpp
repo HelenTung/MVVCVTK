@@ -599,7 +599,7 @@ void VgAdaptive() {
     params={};params.mode=RoiThresholdMode::AdaptivePolygon;params.adaptive=RoiAdaptiveParams{};params.adaptive->initialPrimitive=contour;
     const auto snapped=run(step,params);const auto polygon=step.Read(snapped);
     Require(!polygon->GetContains({2.75,4,4}) && polygon->GetContains({3.25,4,4}) && step.Count(snapped)==20,"polygon did not snap its left boundary to the local gradient peak");
-    // A1: 同一有限Float64阶跃只变幅值，极小梯度显式保持输入，大梯度应吸附x=3。
+    // A1修订：非零有限对比度按局部跨度归一，极小/极大幅值都应吸附x=3。
     for(const double amplitude:{1e-200,1e200}){
         const DataRevisionRef source{step.store.CreateDataEntityId(),1};auto bytes=std::make_shared<std::vector<std::uint8_t>>(729*sizeof(double));
         for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){const double value=x>=4?amplitude:0.;std::memcpy(bytes->data()+std::size_t(x+9*(y+9*z))*sizeof(double),&value,sizeof(double));}
@@ -608,7 +608,7 @@ void VgAdaptive() {
         request.source=source;request.params=params;const auto result=step.service.SetOperation(request);
         Require(result.error==RoiError::None && result.rois.size()==1,"finite-amplitude adaptive snap failed instead of a finite fallback/result");
         const auto candidate=step.Read(result.rois.front());
-        Require(candidate->GetContains({2.75,4,4})==(amplitude<1) && candidate->GetContains({3.25,4,4}),"adaptive amplitude fallback/normalized large snap differs from geometric truth");
+        Require(!candidate->GetContains({2.75,4,4}) && candidate->GetContains({3.25,4,4}),"adaptive finite-amplitude snap differs from gray-scale-invariant geometric truth");
         for(const auto& ring:candidate->GetDefinition().nodes.front().primitive.contours)for(const auto& point:ring)Require(std::isfinite(point[0]) && std::isfinite(point[1]),"adaptive snap published nonfinite controls");
     }
     params.adaptive->smoothing=1;Require(step.Read(run(step,params))->GetContains({2.75,4,4}),"high stiffness did not preserve the initial control line");
@@ -658,6 +658,25 @@ void VgAdaptive() {
     unsigned checkpoints=0;request.getCancelled=[&]{return ++checkpoints>3;};
     // 仅证明取消被接受；第4次回调不能证明已经进入Crack BFS。
     Require(RoiService::GetOperation(linear.store.GetDataGraph(),request).error==RoiError::Cancelled && checkpoints>3,"crack preparation did not accept cancellation");
+}
+
+void VgAdaptiveGrayScale(){
+    GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};Fixture f(grid,std::vector<std::uint8_t>(729,0));
+    RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.localToSource[11]=4;contour.contours={{{2.5,2},{6,2},{6,6},{2.5,6}}};
+    std::vector<bool> first;
+    for(const auto& transition:std::vector<std::pair<double,double>>{{0,100},{0,1e-8},{1e12,100},{7,0}}){
+        const auto base=transition.first,delta=transition.second;const DataRevisionRef source{f.store.CreateDataEntityId(),1};auto bytes=std::make_shared<std::vector<std::uint8_t>>(729*sizeof(double));
+        for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){const double value=base+(x>=4?delta:0);std::memcpy(bytes->data()+std::size_t(x+9*(y+9*z))*sizeof(double),&value,sizeof(double));}
+        DataTransaction tx;tx.outputs={{source.entityId,0,DataTypes::imageGrid3D,{},std::make_shared<const ImageGrid3DPayload>(grid,ImageValueType::Float64,1,bytes)}};Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"scale-invariant source publication failed");
+        RoiThresholdParams params;params.mode=RoiThresholdMode::AdaptivePolygon;params.adaptive=RoiAdaptiveParams{};params.adaptive->initialPrimitive=contour;
+        RoiOperationRequest request;request.source=source;request.output=RoiOutputMode::CreateNew;request.params=params;const auto result=f.service.SetOperation(request);
+        Require(result.error==RoiError::None && result.rois.size()==1,"scale/offset adaptive preparation failed");const auto read=f.Read(result.rois.front());
+        Require(read->GetContains({2.75,4,4})==(delta==0) && read->GetContains({3.25,4,4}),"gray scale/offset changed snap position or flat data moved the input");
+        std::vector<bool> members;unsigned count=0;
+        for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){const bool expected=x>=3 && x<=6 && y>=2 && y<=6 && z==4;const bool selected=read->GetContains({double(x),double(y),double(z)});Require(selected==expected,"adaptive scale/offset differs from independent 20-voxel rectangle");members.push_back(selected);count+=selected;}
+        Require(count==20,"adaptive scale/offset rectangle lost members");if(first.empty())first=members;else Require(first==members,"gray scale/offset changed the member set");
+        for(const auto& ring:read->GetDefinition().nodes.front().primitive.contours)for(const auto& point:ring)Require(std::isfinite(point[0]) && std::isfinite(point[1]),"flat/offset adaptive data produced nonfinite geometry");
+    }
 }
 
 void VgPresentation(){
@@ -710,4 +729,4 @@ void VgBoundary() {
 }
 
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

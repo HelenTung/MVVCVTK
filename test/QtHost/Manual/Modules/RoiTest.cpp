@@ -105,6 +105,14 @@ void SetRoiFields(ParameterEditor& form)
 }
 RoiMetadata GetRoiMetadata(const QJsonObject& p){return {GetText(p,"name").toStdString(),GetText(p,"group").toStdString(),GetText(p,"description").toStdString(),false};}
 
+unsigned GetAdaptiveIterations(const QJsonObject& p)
+{
+    try{const auto value=p["adaptiveIterations"];std::uint64_t count=0;
+        if(value.isString())count=GetId(value);else{const auto number=GetNumber(p,"adaptiveIterations");if(number<0 || number>UINT_MAX || std::floor(number)!=number)throw std::invalid_argument("range");count=static_cast<std::uint64_t>(number);}
+        if(count>UINT_MAX)throw std::invalid_argument("range");return static_cast<unsigned>(count);
+    }catch(const std::exception&){throw std::invalid_argument("迭代次数必须为0到UINT_MAX的整数或十进制整数字符串");}
+}
+
 RoiOperationRequest GetOperationRequest(const QString& action,const QJsonObject& p,const std::vector<DataRevisionRef>& visibleRois,const std::optional<DataRevisionRef>& editTarget)
 {
     RoiOperationRequest request;request.output=GetEnum<RoiOutputMode>(p,"outputMode",{{"UpdateTarget",RoiOutputMode::UpdateTarget},{"CreateNew",RoiOutputMode::CreateNew}});
@@ -147,7 +155,8 @@ RoiOperationRequest GetOperationRequest(const QString& action,const QJsonObject&
     } else if(QStringList{"AdaptiveRectangle","AdaptivePolygon","AdaptiveLine"}.contains(action)){
         RoiThresholdParams params;params.mode=action=="AdaptiveRectangle"?RoiThresholdMode::AdaptiveRectangle:action=="AdaptivePolygon"?RoiThresholdMode::AdaptivePolygon:RoiThresholdMode::AdaptiveLine;
         RoiAdaptiveParams adaptive;
-        if(action=="AdaptiveRectangle"){adaptive.isoValue=GetNumber(p,"adaptiveIso");const auto count=GetId(p["adaptiveIterations"]);if(count>UINT_MAX)throw std::invalid_argument("迭代次数超出范围");adaptive.iterations=unsigned(count);adaptive.voidSizeVoxels=GetNumber(p,"voidSizeVoxels");}
+        if(action=="AdaptiveRectangle"){
+            adaptive.isoValue=GetNumber(p,"adaptiveIso");adaptive.iterations=GetAdaptiveIterations(p);adaptive.voidSizeVoxels=GetNumber(p,"voidSizeVoxels");}
         else{adaptive.searchDistanceMm=GetNumber(p,"searchDistanceMM");adaptive.edgeThreshold=GetNumber(p,"edgeThreshold");adaptive.smoothing=GetNumber(p,"edgeSmoothing");if(action=="AdaptiveLine")adaptive.lineRadiusMm=GetNumber(p,"lineRadiusMM");}
         params.adaptive=adaptive;request.params=std::move(params);
     } else if(action=="Crack"){
@@ -313,6 +322,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         {"inwardMM",0.0},{"outwardMM",1.0},{"hasOrientation",false}};
     const QStringList operationActions{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","Refinement","Smoothing","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Threshold","Grow","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack","Invert","Clear","Transform","SurfaceInterior","SurfaceLayer"};
     for(const auto& action:operationActions)panel->AttachAction(action,operationParameters,[panel,feature,pendingOperation,operationAction,operationParametersSeen,appliedMetadata,appliedToolParameters,action,editTarget](auto id,const auto& p) {
+        if(action=="AdaptiveRectangle")(void)GetAdaptiveIterations(p); // 参数错误先拒绝，不隐式Begin。
         if(!feature->GetState().hasDraft) {
             const auto input=panel->GetSession()->GetImageDescriptor();if(!input)throw std::invalid_argument("请先选择源数据");
             RoiRequest draft;draft.definition.source=input->dataRevision;draft.metadata.name="区域";
@@ -393,20 +403,29 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             // 无草稿的运算会隐式 Begin，同样不能抢在参考视图切换之前进入编辑。
             if(!state.hasDraft)for(const auto& action:operationActions)disabled[action]=reason;
         }
-        // 静态可知的图元/网格对齐前提提前呈现；后端仍为最终权威。
-        const RoiPrimitive* initial=state.draft && state.draft->nodes.size()==1 && state.draft->nodes.front().kind==RoiNodeKind::Primitive?&state.draft->nodes.front().primitive:nullptr;
-        if(!initial || initial->shape!=RoiShape::Box)disabled["AdaptiveRectangle"]="自适应矩形需要单一、与源体素网格平行的Box草稿";
+        // 当前草稿优先；无草稿时按每个动作自己的正式目标判定，保留隐式Begin。
+        const auto initialFor=[&](const QString& action)->std::optional<RoiPrimitive>{
+            if(state.hasDraft){if(state.draft && state.draft->nodes.size()==1 && state.draft->nodes.front().kind==RoiNodeKind::Primitive)return state.draft->nodes.front().primitive;return {};}
+            if(!input)return {};
+            try{const auto selected=GetSelectedRoi(*panel->GetSession(),panel->GetActionParameters(action)["roi"],input->dataRevision);
+                const auto descriptor=selected?panel->GetSession()->GetRoiDescriptor(*selected):std::optional<RoiDescriptor>{};
+                if(descriptor && descriptor->definition.nodes.size()==1 && descriptor->definition.nodes.front().kind==RoiNodeKind::Primitive)return descriptor->definition.nodes.front().primitive;
+            }catch(const std::exception&){}return {};
+        };
+        const auto rectangle=initialFor("AdaptiveRectangle");
+        if(!rectangle || rectangle->shape!=RoiShape::Box)disabled["AdaptiveRectangle"]="自适应矩形需要单一、与源网格平行的Box草稿或正式目标";
         else if(input){
             std::array<double,16> source=roiIdentityMatrix,inverse{};
             for(int r=0;r<3;++r){for(int a=0;a<3;++a)source[r*4+a]=input->direction[r*3+a]*input->spacing[a];source[r*4+3]=input->origin[r];}
             vtkMatrix4x4::Invert(source.data(),inverse.data());bool aligned=true;std::array<bool,3> used{};
-            for(int c=0;c<3;++c){std::array<double,3> column{};for(int r=0;r<3;++r)for(int k=0;k<3;++k)column[r]+=inverse[r*4+k]*initial->localToSource[k*4+c];
+            for(int c=0;c<3;++c){std::array<double,3> column{};for(int r=0;r<3;++r)for(int k=0;k<3;++k)column[r]+=inverse[r*4+k]*rectangle->localToSource[k*4+c];
                 const auto axis=std::size_t(std::max_element(column.begin(),column.end(),[](double a,double b){return std::abs(a)<std::abs(b);})-column.begin());const auto scale=std::abs(column[axis]);
                 if(!(scale>0) || used[axis])aligned=false;used[axis]=true;for(int r=0;r<3;++r)if(std::size_t(r)!=axis && std::abs(column[r])>scale*1e-10)aligned=false;}
             if(!aligned)disabled["AdaptiveRectangle"]="旋转Box不适用：各轴必须平行于源体素网格";
         }
-        if(!initial || initial->shape!=RoiShape::Contour)disabled["AdaptivePolygon"]="自适应多边形需要单一平面Contour草稿";
-        if(!initial || (initial->shape!=RoiShape::Contour && initial->shape!=RoiShape::Brush))disabled["AdaptiveLine"]="自适应线需要单一平面Contour或切片Brush路径";
+        const auto polygon=initialFor("AdaptivePolygon"),line=initialFor("AdaptiveLine");
+        if(!polygon || polygon->shape!=RoiShape::Contour)disabled["AdaptivePolygon"]="自适应多边形需要单一平面Contour草稿或正式目标";
+        if(!line || (line->shape!=RoiShape::Contour && line->shape!=RoiShape::Brush))disabled["AdaptiveLine"]="自适应线需要单一平面Contour或切片Brush草稿/正式目标";
         const auto roi=state.committedRoi?panel->GetSession()->GetRoiDescriptor(*state.committedRoi):std::optional<RoiDescriptor>{};
         bool dirty=false;
         if(state.draft && input && state.draft->source==input->dataRevision) {

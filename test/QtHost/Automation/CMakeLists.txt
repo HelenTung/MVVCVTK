@@ -97,3 +97,9 @@ endif()
 
 add_test(NAME QtFeature.RoiUiText COMMAND qt_feature_tests --roi-ui-text-only)
 SetTestRuntime(QtFeature.RoiUiText qt_feature_tests)
+
+if(TARGET MVVCVTK::RoiEditing)
+    add_test(NAME QtFeature.RoiImplicitBegin COMMAND qt_feature_tests --background --roi-implicit-begin-only)
+    SetTestRuntime(QtFeature.RoiImplicitBegin qt_feature_tests)
+    set_tests_properties(QtFeature.RoiImplicitBegin PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+endif()
