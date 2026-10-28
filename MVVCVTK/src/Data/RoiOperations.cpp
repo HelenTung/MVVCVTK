@@ -660,6 +660,80 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
             if(cost<=p.qualityThreshold){grown.insert(i);queue.push_back(i);}else rejected.insert(i);}}
     return grown;
 }
+Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const RoiRefinementParams& params,const RoiOperationRequest& request){
+    Require(std::isfinite(params.searchDistanceMm) && params.searchDistanceMm>0 && std::isfinite(params.gradientThreshold) && params.gradientThreshold>=0,RoiError::InvalidRequest,"Invalid refinement controls.");
+    const auto& grid=image.GetGeometry();const auto matrix=GetSourceMatrix(grid),inverse=Invert(matrix);
+    auto original=GetCells(image,input,request);if(original.empty())return original;
+    double sampleStep=INFINITY;std::array<std::int64_t,3> halo{};
+    for(int a=0;a<3;++a){sampleStep=std::min(sampleStep,grid.spacing[a]*std::hypot(grid.direction[a],grid.direction[3+a],grid.direction[6+a])*.5);
+        halo[a]=static_cast<std::int64_t>(std::min(double(grid.dimensions[a]),std::ceil(params.searchDistanceMm*std::hypot(inverse[a*4],inverse[a*4+1],inverse[a*4+2]))+1));}
+    const double planned=std::max(1.,std::ceil(2*params.searchDistanceMm/sampleStep));
+    Require(std::isfinite(planned) && planned<double(std::numeric_limits<std::size_t>::max()),RoiError::TooLarge,"Refinement search overflows.");
+    const auto steps=static_cast<std::size_t>(planned);
+    std::map<Index,std::pair<double,double>> adjustments;std::size_t visited=0;
+    for(const auto& i:original)for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
+        Index outside=i;outside[axis]+=sign;if(original.count(outside))continue;CheckCancel(request);
+        Point face{double(i[0]),double(i[1]),double(i[2])};face[axis]=std::clamp(face[axis]+sign*.5,double(grid.extent[axis*2]),double(grid.extent[axis*2+1]));
+        const auto origin=Transform(matrix,face);Point normal{};for(int a=0;a<3;++a)normal[a]=sign*inverse[axis*4+a];
+        const double length=std::hypot(normal[0],normal[1],normal[2]);Require(std::isfinite(length) && length>0,RoiError::InvalidGeometry,"Refinement normal is unavailable.");for(auto& value:normal)value/=length;
+        double best=0,displacement=0;
+        for(std::size_t step=0;step<=steps;++step){if(!(visited++%1024))CheckCancel(request);
+            const double t=-params.searchDistanceMm+2*params.searchDistanceMm*double(step)/double(steps);Point point=origin;
+            for(int a=0;a<3;++a)point[a]+=normal[a]*t;const auto index=Transform(inverse,point);Index sample{};bool valid=true;
+            for(int a=0;a<3;++a){const auto value=std::floor(index[a]+.5);if(!std::isfinite(value) || value<grid.extent[a*2] || value>grid.extent[a*2+1]){valid=false;break;}sample[a]=static_cast<std::int64_t>(value);}
+            if(!valid || !GetValidCell(image,sample))continue;
+            const auto sampled=GetPoint(grid,sample);const double distance=Dot(Subtract(sampled,origin),normal);if(std::abs(distance)>params.searchDistanceMm)continue;
+            const auto gradient=GetGrayGradient(image,inverse,sample);const double strength=std::abs(Dot(gradient,normal));Require(std::isfinite(strength),RoiError::InvalidGeometry,"Refinement normal gradient overflows.");
+            if(!(strength>0) || strength<params.gradientThreshold || strength<best || (strength==best && std::abs(distance)>=std::abs(displacement)))continue;
+            best=strength;displacement=distance;
+        }
+        for(auto z=std::max<std::int64_t>(grid.extent[4],i[2]-halo[2]);z<=std::min<std::int64_t>(grid.extent[5],i[2]+halo[2]);++z)
+        for(auto y=std::max<std::int64_t>(grid.extent[2],i[1]-halo[1]);y<=std::min<std::int64_t>(grid.extent[3],i[1]+halo[1]);++y)
+        for(auto x=std::max<std::int64_t>(grid.extent[0],i[0]-halo[0]);x<=std::min<std::int64_t>(grid.extent[1],i[0]+halo[0]);++x){
+            if(!(visited++%1024))CheckCancel(request);Index candidate{x,y,z};if(!GetValidCell(image,candidate))continue;
+            Point patch=face;for(int a=0;a<3;++a)if(a!=axis)patch[a]=std::clamp(double(candidate[a]),std::max(double(grid.extent[a*2]),double(i[a])-.5),std::min(double(grid.extent[a*2+1]),double(i[a])+.5));
+            const auto world=GetPoint(grid,candidate),nearest=Transform(matrix,patch);const auto delta=Subtract(world,nearest);const double distance=std::hypot(delta[0],delta[1],delta[2]);
+            if(distance>params.searchDistanceMm)continue;
+            const auto found=adjustments.find(candidate);if(found==adjustments.end() || distance<found->second.first)adjustments[candidate]={distance,displacement};
+        }
+    }
+    auto result=original;
+    for(const auto& item:adjustments){if(!(visited++%1024))CheckCancel(request);const double distance=original.count(item.first)?-item.second.first:item.second.first;
+        if(distance<=item.second.second)result.insert(item.first);else result.erase(item.first);}
+    return result;
+}
+Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const RoiSmoothingParams& params,const RoiOperationRequest& request){
+    Require(std::isfinite(params.strength) && params.strength>0,RoiError::InvalidRequest,"Smoothing strength must be positive.");
+    const auto radiusValue=std::ceil(3*params.strength);Require(std::isfinite(radiusValue) && radiusValue<INT_MAX,RoiError::TooLarge,"Smoothing kernel overflows.");
+    const auto radius=static_cast<std::int64_t>(radiusValue);const auto& grid=image.GetGeometry();const auto original=GetCells(image,input,request);if(original.empty())return {};
+    std::array<std::int64_t,6> extent{INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN};
+    for(const auto& row:original.GetRows())for(const auto& run:row.second){CheckCancel(request);extent[0]=std::min(extent[0],run.first);extent[1]=std::max(extent[1],run.second);
+        for(int a=1;a<3;++a){extent[a*2]=std::min(extent[a*2],row.first[a-1]);extent[a*2+1]=std::max(extent[a*2+1],row.first[a-1]);}}
+    std::array<std::size_t,3> dimensions{};std::size_t total=1;
+    for(int a=0;a<3;++a){extent[a*2]=std::max<std::int64_t>(grid.extent[a*2],extent[a*2]-radius);extent[a*2+1]=std::min<std::int64_t>(grid.extent[a*2+1],extent[a*2+1]+radius);
+        dimensions[a]=std::size_t(extent[a*2+1]-extent[a*2]+1);Require(dimensions[a]<=std::numeric_limits<std::size_t>::max()/total,RoiError::TooLarge,"Smoothing extent overflows.");total*=dimensions[a];}
+    Require(total<=std::size_t(INT64_MAX)/sizeof(double),RoiError::TooLarge,"Smoothing storage overflows.");
+    const auto offset=[&](const Index& i){return std::size_t(i[0]-extent[0])+dimensions[0]*(std::size_t(i[1]-extent[2])+dimensions[1]*std::size_t(i[2]-extent[4]));};
+    PagedArray<double> values,next;values.reserve(total);next.reserve(total);
+    for(std::size_t i=0;i<total;++i){if(!(i%4096))CheckCancel(request);values.push_back(0);next.push_back(0);}
+    for(const auto& i:original)values[offset(i)]=1;
+    std::vector<double> weights;weights.reserve(std::size_t(radius*2+1));long double sum=0;std::size_t visited=0;
+    for(auto k=-radius;k<=radius;++k){if(!(visited++%1024))CheckCancel(request);const auto t=double(k)/params.strength;const auto weight=std::exp(-.5*t*t);weights.push_back(weight);sum+=weight;}
+    for(auto& weight:weights)weight=static_cast<double>(weight/sum);
+    for(int axis=0;axis<3;++axis){
+        for(auto z=extent[4];z<=extent[5];++z)for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){
+            if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};double value=0;
+            const auto first=std::max(-radius,extent[axis*2]-i[axis]),last=std::min(radius,extent[axis*2+1]-i[axis]);
+            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);auto sample=i;sample[axis]+=k;value+=values[offset(sample)]*weights[std::size_t(k+radius)];}
+            next[offset(i)]=value;}
+        values.swap(next);
+    }
+    Cells result;
+    for(auto z=extent[4];z<=extent[5];++z)for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};if(GetValidCell(image,i) && values[offset(i)]>=.5)result.insert(i);}
+    return result;
+}
 double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Point& c) {
     // 最近点保留在原三角形内，退化面片按三条边处理。
     const auto ab=Subtract(b,a),ac=Subtract(c,a),ap=Subtract(p,a);const auto normal=Cross(ab,ac);
@@ -751,7 +825,7 @@ DataProvenance GetOperationProvenance(const RoiOperationRequest& request)
     std::string operation;const auto values=[&](const auto& list){for(const auto& value:list)text<<value<<',';};
     std::visit([&](const auto& p){using T=std::decay_t<decltype(p)>;
         if constexpr(std::is_same_v<T,RoiBooleanParams>){operation="boolean";text<<int(p.operation);for(const auto& operand:p.operands)text<<';'<<RevisionText(operand);}
-        else if constexpr(std::is_same_v<T,RoiMorphologyParams>){operation="morphology";text<<int(p.operation)<<';'<<p.radius<<';'<<int(p.unit);if(p.kernel)text<<";kernel="<<int(*p.kernel);}
+        else if constexpr(std::is_same_v<T,RoiMorphologyParams>){operation="morphology";text<<int(p.operation)<<';'<<p.radius<<';'<<int(p.unit);if(p.kernel)text<<";kernel="<<int(*p.kernel);if(p.refinement)text<<";refinement="<<p.refinement->searchDistanceMm<<','<<p.refinement->gradientThreshold;if(p.smoothing)text<<";smoothing="<<p.smoothing->strength;}
         else if constexpr(std::is_same_v<T,RoiComponentParams>){operation="components";text<<int(p.operation)<<';'<<int(p.connectivity)<<';'<<p.minimumVolume<<';'<<p.maximumHoleVolume<<';'<<p.keepInput<<';';values(p.labels);}
         else if constexpr(std::is_same_v<T,RoiThresholdParams>){operation=p.mode==RoiThresholdMode::SeedGrow?"seed-grow":p.mode==RoiThresholdMode::Threshold?"threshold":p.mode==RoiThresholdMode::AdaptiveRectangle?"adaptive-rectangle":p.mode==RoiThresholdMode::AdaptivePolygon?"adaptive-polygon":p.mode==RoiThresholdMode::AdaptiveLine?"adaptive-line":p.mode==RoiThresholdMode::Crack?"crack":"invalid-gray-"+std::to_string(int(p.mode));values(p.range);text<<';'<<int(p.connectivity)<<';';for(const auto& seed:p.seeds){values(seed);text<<';';}
             if(p.grow){const auto& g=*p.grow;text<<"grow;"<<int(g.mode)<<';'<<g.tolerancePercent<<';'<<g.localRadiusVoxels<<';';
@@ -834,6 +908,21 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                 Require(image && image->GetValid(),RoiError::UnsupportedRoi,"This ROI operation requires a valid image grid.");
                 const auto& grid=image->GetGeometry();
                 if constexpr (std::is_same_v<T,RoiMorphologyParams>) {
+                    Require(target!=nullptr,RoiError::MissingInput,"ROI target is required.");
+                    if(params.operation==RoiMorphologyOperation::Refinement){
+                        Require(image->GetComponentCount()==1,RoiError::InvalidRequest,"Refinement needs scalar data.");
+                        Require(!params.smoothing && !params.kernel,RoiError::InvalidRequest,"Refinement does not use a morphology kernel.");
+                        const auto controls=params.refinement.value_or(RoiRefinementParams{});
+                        Require(std::isfinite(controls.searchDistanceMm) && controls.searchDistanceMm>=0 && std::isfinite(controls.gradientThreshold) && controls.gradientThreshold>=0,RoiError::InvalidRequest,"Invalid refinement controls.");
+                        if(controls.searchDistanceMm==0)add(target->GetDefinition());else add(GetVoxelDefinition(request.source,GetRefinedCells(*image,target,controls,request)));return;
+                    }
+                    if(params.operation==RoiMorphologyOperation::Smoothing){
+                        Require(!params.refinement && !params.kernel,RoiError::InvalidRequest,"Smoothing does not use a morphology kernel.");
+                        const auto controls=params.smoothing.value_or(RoiSmoothingParams{});Require(std::isfinite(controls.strength) && controls.strength>=0,RoiError::InvalidRequest,"Invalid smoothing strength.");
+                        if(controls.strength==0)add(target->GetDefinition());else add(GetVoxelDefinition(request.source,GetSmoothedCells(*image,target,controls,request)));return;
+                    }
+                    Require(!params.refinement && !params.smoothing,RoiError::InvalidRequest,"Boundary options require Refinement or Smoothing mode.");
+
                     Require(target!=nullptr,RoiError::MissingInput,"ROI target is required.");
                     auto cells=GetCells(*image,target,request);const auto kernel=GetKernel(grid,params,request);
                     // 域外非成员延拓；两步中间结果不裁剪，避免源边界及块接缝改变闭合结果。

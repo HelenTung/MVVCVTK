@@ -169,7 +169,7 @@ struct RoiResult final {
 enum class RoiSelectionMode : std::uint8_t { Replace, Add, Subtract, Intersect };
 enum class RoiOutputMode : std::uint8_t { UpdateTarget, CreateNew };
 enum class RoiBooleanOperation : std::uint8_t { Union, Intersection, Difference };
-enum class RoiMorphologyOperation : std::uint8_t { Dilate, Erode, Open, Close };
+enum class RoiMorphologyOperation : std::uint8_t { Dilate, Erode, Open, Close, Refinement, Smoothing };
 enum class RoiMorphologyKernel : std::uint8_t { Sphere, Box };
 enum class RoiRadiusUnit : std::uint8_t { Millimetres, Voxels };
 enum class RoiConnectivity : std::uint8_t { Faces, Full };
@@ -178,12 +178,21 @@ struct RoiBooleanParams final {
     RoiBooleanOperation operation = RoiBooleanOperation::Union;
     std::vector<DataRevisionRef> operands;
 };
+struct RoiRefinementParams final {
+    double searchDistanceMm = 1;
+    double gradientThreshold = 0; // 物理灰度梯度幅值；未找到可信边缘时保留原边界。
+};
+struct RoiSmoothingParams final {
+    double strength = 1; // Gaussian sigma，源网格体素单位；0精确保留初始定义。
+};
 struct RoiMorphologyParams final {
     RoiMorphologyOperation operation = RoiMorphologyOperation::Dilate;
     double radius = 0;
     RoiRadiusUnit unit = RoiRadiusUnit::Millimetres;
     // 缺省保留球核；Box以Voxels表示索引轴立方体，以Millimetres表示源物理轴立方体。
     std::optional<RoiMorphologyKernel> kernel;
+    std::optional<RoiRefinementParams> refinement;
+    std::optional<RoiSmoothingParams> smoothing;
 };
 struct RoiComponentParams final {
     RoiComponentOperation operation = RoiComponentOperation::RemoveSmall;

@@ -4,7 +4,7 @@
 
 ## 范围与基线
 
-唯一可写工作树E:/ROI/temp/roi-dev，分支experiment/roi-vg-parity-20261028-01，devStartCommit=a9dbad24741eb6089374000a6dcef40706b24bd9。当前HEAD=8f7645077548ff735e056ad9bb32026cc4278004（批2：补齐ROI立方结构元圆角矩形和圆锥），仅提交在本分支。F树、原资料/ZIP、research/task-loop只读；不改master/deps/vcpkg/SDK交付，不push/tag/PR/删除。复制的16份规范只读。
+唯一可写工作树E:/ROI/temp/roi-dev，分支experiment/roi-vg-parity-20261028-01，devStartCommit=a9dbad24741eb6089374000a6dcef40706b24bd9。当前HEAD=59c159287cf9194756b5d6b93d5e7e998542f194（批3：增加ROI自适应边界工具和三维裂纹分割），仅提交在本分支。F树、原资料/ZIP、research/task-loop只读；不改master/deps/vcpkg/SDK交付，不push/tag/PR/删除。复制的16份规范只读。
 
 用户授权顺序：1灰度生长；2形态学/圆角矩形/cone；3自适应/裂纹；4精修/平滑；5独立体渲染设置/边界显示。位深排除。公开头只加可选字段/枚举，旧默认行为保留；原型显示路径继续使用a9已有RoiSparse*与overlay。
 
@@ -125,3 +125,17 @@ F1：已确认的既有测试判据缺陷、原失败原因待证。Hide→Unbin
 批3逐文件：RoiTypes.h追加模式与可选adaptive/crack组；RoiOperations.cpp新增平面/结构张量算法、依赖/指纹与整数iso边界；编辑Feature追加seedRoi原worker读者/派生输入；DataGraph测试与1条注册、编辑Host实际流程、Qt RoiTest/ModulePanel/ParameterEditor/UiText；TASK_LOOP及交付说明。共12文件。没有新target/第三方依赖；CMake只有现有target测试注册。新操作结果沿用原Contour/VoxelSet、既有overlay/phase；没有位深、真实CT/VG精度/性能或安装态验收。
 
 公开布局继续变化，所有边界消费者必须一致重编，禁止混用；本批本地通过不解除F1、ABI迁移或独立复核的整体准出阻塞。后续批4精修/平滑，批5按协调者既定single-effect裁决。
+
+批3已提交59c159287cf9194756b5d6b93d5e7e998542f194并回报协调者；批4开始精修/平滑，5随后按single-effect裁决实施。后续报告只引用原始Git输出，不继承无提交改动的概括。
+
+## 批4精修与平滑（提交前本地验证）
+
+新增RoiRefinementParams可选搜索距离/灰度梯度阈值，RoiSmoothingParams可选Gaussian sigma（体素单位）；旧Morphology枚举序号和缺省球核保持。精修沿物理边界法线搜索梯度峰，平滑用有限3sigma可分卷积和0.5二值截断；强度/搜索距离0保留原定义。输出走原VoxelSet和原RoiOverlay/QueueDisplay/StartDisplay/PollDisplay，没有新显示架构、线程或数据发布协议。不是VG内部算法等价声明。
+
+逐文件：RoiTypes.h新增末尾枚举/optional；RoiOperations.cpp算法与签名；RoiOperationsTests.cpp新增VgBoundary独立灰度边缘和七体素真值/零强度/非法值/取消/篡改；DataGraph/CMakeLists.txt仅注册现有target测试；RoiEditingTests.cpp新增实际Host精修/平滑及取消恢复；RoiTest.cpp/ParameterEditor.cpp/UiText.cpp手工动作、参数、中文；本记录。
+
+最终候选构建：out/batch4-debug-final-build.log/.run.txt（roi-parity Debug五目标含Qt手工），out/batch4-release-final-build.log/.run.txt（vs2026-x64 Release四目标）。全部成功，无新编译warning，明确完整链接。候选测试out/batch4-debug-tests.log/.run.txt为25/25、42.50s；out/batch4-release-tests.log/.run.txt为25/25、24.29s；日志包含完整命令/cwd/PID/退出码及HEAD/status/diffstat、逐修改/新增文件sha256和运行后未变检查。候选HEAD为59c159287cf9194756b5d6b93d5e7e998542f194，文件为本人未提交批4，不将它冒充提交验证。提交后相同25项再跑，证据预定out/batch4-debug-committed-tests.*和batch4-release-committed-tests.*，以实际退出码为准。
+
+VgBoundary独立真值：9×3×3灰度条x2..6，初始x2..4的27体素精修至45；高阈值/搜索0均27。旋转各向异性源上3³块sigma1得中心+六面中心共7体素，sigma0为27。HostDetachRetry才调用新Host业务；All无参数不调用TestHostEditing，不合并覆盖。未跑真实CT、VG/性能/安装态验收。
+
+已读批3复核，批3a按协调者安排在批4提交后、批5前独立处理A1梯度数值/A2 Void/T1 mask长度/E1错误文本及T2签名与取消覆盖。复核发现未在产品运行复现，修复后以新真值测试为准。5³壳位于9³源域，不能写成9³壳。当前批4不夹带这些更改，不改F1断言。破坏性ABI及边界消费者一致重编要求继续有效，F1原失败原因待证，链接因果未独立复算。

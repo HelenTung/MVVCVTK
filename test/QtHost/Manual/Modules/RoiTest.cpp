@@ -116,6 +116,10 @@ RoiOperationRequest GetOperationRequest(const QString& action,const QJsonObject&
     } else if(QStringList{"Dilate","Erode","Open","Close"}.contains(action)) {
         RoiMorphologyParams params;params.operation=action=="Erode"?RoiMorphologyOperation::Erode:action=="Open"?RoiMorphologyOperation::Open:action=="Close"?RoiMorphologyOperation::Close:RoiMorphologyOperation::Dilate;
         params.radius=GetNumber(p,"radius");params.unit=GetEnum<RoiRadiusUnit>(p,"radiusUnit",{{"Millimetres",RoiRadiusUnit::Millimetres},{"Voxels",RoiRadiusUnit::Voxels}});const auto kernel=GetEnum<RoiMorphologyKernel>(p,"kernelShape",{{"Sphere",RoiMorphologyKernel::Sphere},{"Box",RoiMorphologyKernel::Box}});if(kernel==RoiMorphologyKernel::Box)params.kernel=kernel;request.params=params;
+    } else if(action=="Refinement" || action=="Smoothing"){
+        RoiMorphologyParams params;params.operation=action=="Refinement"?RoiMorphologyOperation::Refinement:RoiMorphologyOperation::Smoothing;
+        if(action=="Refinement")params.refinement=RoiRefinementParams{GetNumber(p,"searchDistanceMM"),GetNumber(p,"edgeThreshold")};
+        else params.smoothing=RoiSmoothingParams{GetNumber(p,"smoothStrength")};request.params=std::move(params);
     } else if(QStringList{"RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles"}.contains(action)) {
         RoiComponentParams params;params.operation=action=="KeepLargest"?RoiComponentOperation::KeepLargest:action=="KeepSelected"?RoiComponentOperation::KeepSelected:action=="Split"?RoiComponentOperation::Split:action=="FillHoles"?RoiComponentOperation::FillHoles:RoiComponentOperation::RemoveSmall;
         params.connectivity=connectivity();
@@ -297,11 +301,11 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         {"componentLabels",QJsonArray{}},{"keepInput",true},{"grayRange",QJsonArray{0,1}},{"seedsMM",QJsonArray{}},
         {"useVgGrowth",false},{"growMode","Static"},{"tolerancePercent",25.0},{"limitGrowRadius",false},{"maximumRadiusMM",10.0},
         {"isGrow2D",false},{"growSlice",QJsonArray{2,0}},{"localRadiusVoxels",1},{"stayRoi",""},{"excludedRois",QJsonArray{}},{"avoidVisibleRois",false},
-        {"adaptiveIso",0.0},{"adaptiveIterations",16},{"voidSizeVoxels",0.0},{"searchDistanceMM",1.0},{"edgeThreshold",0.0},{"edgeSmoothing",0.0},{"lineRadiusMM",.5},
+        {"adaptiveIso",0.0},{"adaptiveIterations",16},{"voidSizeVoxels",0.0},{"searchDistanceMM",1.0},{"edgeThreshold",0.0},{"edgeSmoothing",0.0},{"lineRadiusMM",.5},{"smoothStrength",1.0},
         {"crackType","Free"},{"crackQuality",.5},{"limitCrackBox",false},{"crackBounds",QJsonArray{0,1,0,1,0,1}},{"seedRoi",""},
         {"domainRoi",""},{"rasterize",false},{"sourceToTarget",GetValues(roiIdentityMatrix)},{"targetSource",""},{"mesh",""},{"meshToSource",GetValues(roiIdentityMatrix)},
         {"inwardMM",0.0},{"outwardMM",1.0},{"hasOrientation",false}};
-    const QStringList operationActions{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Threshold","Grow","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack","Invert","Clear","Transform","SurfaceInterior","SurfaceLayer"};
+    const QStringList operationActions{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","Refinement","Smoothing","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Threshold","Grow","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack","Invert","Clear","Transform","SurfaceInterior","SurfaceLayer"};
     for(const auto& action:operationActions)panel->AttachAction(action,operationParameters,[panel,feature,pendingOperation,operationAction,operationParametersSeen,appliedMetadata,appliedToolParameters,action,editTarget](auto id,const auto& p) {
         if(!feature->GetState().hasDraft) {
             const auto input=panel->GetSession()->GetImageDescriptor();if(!input)throw std::invalid_argument("请先选择源数据");

@@ -622,5 +622,41 @@ void VgAdaptive() {
     Require(RoiService::GetOperation(linear.store.GetDataGraph(),request).error==RoiError::Cancelled && checkpoints>3,"crack did not cancel during bounded work");
 }
 
+void VgBoundary() {
+    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimensions={9,3,3};grid.spacing={1,1,1};
+    std::vector<std::uint8_t> values(81,0);for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=6;++x)values[std::size_t(x+9*(y+3*z))]=100;
+    Fixture f(grid,values);std::vector<RoiVoxel> initial;for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=4;++x)initial.push_back({{x,y,z},1});
+    const auto input=f.Create(initial);RoiMorphologyParams refine;refine.operation=RoiMorphologyOperation::Refinement;refine.refinement=RoiRefinementParams{2,0};
+    auto request=f.Operation(input,refine);request.output=RoiOutputMode::CreateNew;auto result=f.service.SetOperation(request);
+    Require(result.error==RoiError::None && result.rois.size()==1,"refinement operation failed");const auto read=f.Read(result.rois.front());
+    for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=0;x<9;++x)
+        Require(read->GetContains({double(x),double(y),double(z)})==(x>=2 && x<=6),"refinement did not move to the independently defined gray edge");
+    refine.refinement->gradientThreshold=1000;request.params=refine;result=f.service.SetOperation(request);
+    Require(result.error==RoiError::None && f.Count(result.rois.front())==27,"high refinement threshold changed an unproven boundary");
+    refine.refinement->searchDistanceMm=0;request.params=refine;result=f.service.SetOperation(request);
+    Require(result.error==RoiError::None && f.Count(result.rois.front())==27,"zero refinement search must preserve membership");
+
+    grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={.5,1,2};grid.origin={12,-17,23};grid.direction={0,-1,0,1,0,0,0,0,1};
+    Fixture cube(grid,std::vector<std::uint8_t>(729,1));std::vector<RoiVoxel> voxels;
+    for(int z=3;z<=5;++z)for(int y=3;y<=5;++y)for(int x=3;x<=5;++x)voxels.push_back({{x,y,z},1});
+    const auto block=cube.Create(voxels);RoiMorphologyParams smooth;smooth.operation=RoiMorphologyOperation::Smoothing;smooth.smoothing=RoiSmoothingParams{1};
+    request=cube.Operation(block,smooth);request.output=RoiOutputMode::CreateNew;result=cube.service.SetOperation(request);
+    Require(result.error==RoiError::None && cube.Count(result.rois.front())==7,"sigma-one smoothing of a 3-cube must keep the analytic seven-voxel core");
+    const auto filtered=cube.Read(result.rois.front());
+    // 归一Gaussian一维权重给中心/面中心>0.5，边/角<0.5；该3D真值独立于卷积代码。
+    for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){
+        const bool expected=std::abs(x-4)+std::abs(y-4)+std::abs(z-4)<=1;
+        Require(filtered->GetContains({12.-y,-17.+x*.5,23.+z*2.})==expected,"smoothing lost voxel units or the rotated source transform");}
+    smooth.smoothing->strength=0;request.params=smooth;result=cube.service.SetOperation(request);
+    Require(result.error==RoiError::None && cube.Count(result.rois.front())==27,"zero smoothing changed the original ROI");
+    smooth.smoothing->strength=1;request.params=smooth;const auto prepared=RoiService::GetOperation(cube.store.GetDataGraph(),request);
+    smooth.smoothing->strength=.5;request.params=smooth;const auto before=cube.store.GetDataGraph().commitId;
+    Require(cube.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest && cube.store.GetDataGraph().commitId==before,"smoothing candidate accepted a different strength");
+    smooth.smoothing->strength=-1;request.params=smooth;
+    Require(RoiService::GetOperation(cube.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"negative smoothing strength accepted");
+    smooth.smoothing->strength=1;request.params=smooth;unsigned checks=0;request.getCancelled=[&]{return ++checks>3;};
+    Require(RoiService::GetOperation(cube.store.GetDataGraph(),request).error==RoiError::Cancelled && checks>3,"smoothing did not cancel during preparation");
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+
+}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
