@@ -1263,8 +1263,20 @@ void TestCommittedComplexDisplayStatus()
         "formal display retained the discarded draft status after rendering completed");
     Require(DetachEditor(editor),"formal display detach failed");
 }
+void RequireHostMaskExtent(const RoiMaskResult& mask,std::size_t expected) {
+    Require(mask.error==RoiError::None && mask.isComplete,"Host mask incomplete or failed");
+    if(mask.values.size()!=expected)throw std::runtime_error("Host mask length mismatch: expected "+std::to_string(expected)+", got "+std::to_string(mask.values.size()));
+}
+void TestHostMaskLength() {
+    for(const std::size_t length:{std::size_t(0),std::size_t(7)}){
+        RoiMaskResult mask;mask.error=RoiError::None;mask.isComplete=true;mask.values.resize(length);bool rejected=false;
+        try{RequireHostMaskExtent(mask,8);}catch(const std::runtime_error& error){rejected=std::string(error.what()).find("Host mask length mismatch: expected 8, got ")==0;}
+        Require(rejected,"empty/short Host mask passed the full-extent guard");
+    }
+}
 void TestHostEditing(const char* sample)
 {
+    TestHostMaskLength();
     const int dimension=sample?64:8;
     HostRenderViewConfig view;view.id="main";view.role=HostRenderViewRole::Primary3D;
     view.inputMode=HostInputMode::HostInjected;view.window.viewInit.viewMode=HostRenderMode::Volume;
@@ -1338,7 +1350,7 @@ void TestHostEditing(const char* sample)
     const auto growState=editor->GetState();Require(growState.operation.error==RoiError::None && growState.preview,"Host VG grow candidate failed");
     RoiMaskRequest growMaskRequest;growMaskRequest.region.size={std::size_t(dimension),std::size_t(dimension),std::size_t(dimension)};
     const auto growMask=growState.preview->GetMaskChunk(growMaskRequest);
-    Require(growMask.error==RoiError::None && growMask.isComplete,"Host VG grow mask incomplete");
+    RequireHostMaskExtent(growMask,std::size_t(dimension)*dimension*dimension);
     for(std::size_t i=0;i<growMask.values.size();++i){
         const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
         const bool expected=x>=dimension/4 && x<3*dimension/4 && y>=dimension/4 && y<3*dimension/4 && z==dimension/2;
@@ -1352,7 +1364,7 @@ void TestHostEditing(const char* sample)
     pump([&]{return !editor->GetState().isComputing;});
     const auto adaptiveState=editor->GetState();Require(adaptiveState.operation.error==RoiError::None && adaptiveState.preview,"Host adaptive candidate failed");
     const auto adaptiveMask=adaptiveState.preview->GetMaskChunk(growMaskRequest);
-    Require(adaptiveMask.error==RoiError::None && adaptiveMask.isComplete,"Host adaptive mask incomplete");
+    RequireHostMaskExtent(adaptiveMask,std::size_t(dimension)*dimension*dimension);
     for(std::size_t i=0;i<adaptiveMask.values.size();++i){const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
         const bool expected=x>=dimension/4+1 && x<3*dimension/4-1 && y>=dimension/4+1 && y<3*dimension/4-1 && z>=dimension/4+1 && z<3*dimension/4-1;
         Require(bool(adaptiveMask.values[i])==expected,"Host adaptive depth differs from one independently removed boundary layer");}
@@ -1364,7 +1376,7 @@ void TestHostEditing(const char* sample)
         Require(editor->SendRequest(boundary).error==RoiError::Pending,"Host boundary filter not admitted");
         pump([&]{return !editor->GetState().isComputing;});
         const auto filteredState=editor->GetState();Require(filteredState.operation.error==RoiError::None && filteredState.preview,"Host boundary filter failed");
-        const auto mask=filteredState.preview->GetMaskChunk(growMaskRequest);Require(mask.error==RoiError::None && mask.isComplete,"Host boundary mask incomplete");
+        const auto mask=filteredState.preview->GetMaskChunk(growMaskRequest);RequireHostMaskExtent(mask,std::size_t(dimension)*dimension*dimension);
         const int start=dimension/4,last=3*dimension/4-1;
         for(std::size_t i=0;i<mask.values.size();++i){const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
             const bool inside=x>=start && x<=last && y>=start && y<=last && z>=start && z<=last;
@@ -1383,7 +1395,7 @@ void TestHostEditing(const char* sample)
     Require(editor->SendRequest(segment).error==RoiError::Pending,"Host crack operation not admitted");
     pump([&]{return !editor->GetState().isComputing;});
     const auto crackState=editor->GetState();Require(crackState.operation.error==RoiError::None && crackState.preview,"Host crack candidate failed");
-    const auto crackMask=crackState.preview->GetMaskChunk(growMaskRequest);Require(crackMask.error==RoiError::None && crackMask.isComplete,"Host crack mask incomplete");
+    const auto crackMask=crackState.preview->GetMaskChunk(growMaskRequest);RequireHostMaskExtent(crackMask,std::size_t(dimension)*dimension*dimension);
     for(std::size_t i=0;i<crackMask.values.size();++i){const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
         const bool expected=x>=dimension/4-1 && x<=3*dimension/4 && y>=dimension/4-1 && y<=3*dimension/4 && z>=dimension/4-1 && z<=3*dimension/4;
         Require(bool(crackMask.values[i])==expected,"Host crack incorrectly restricted growth to the seed draft instead of the explicit limit box");}

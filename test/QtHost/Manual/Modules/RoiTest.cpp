@@ -370,7 +370,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
 #endif
     panel->onObserve=[panel,feature,appliedMetadata,observedPrimitive,appliedToolParameters,pendingSave,pendingOperation,finishSave,operationActions,crackSource] {
         const auto state=feature->GetState();
-        if(*pendingOperation && !state.isComputing){const auto id=**pendingOperation;pendingOperation->reset();panel->SetComplete(id,state.error==RoiError::None?"PreviewReady":"Failed",{{"error",int(state.error)},{"outputCount",int(state.operation.rois.size())}});}
+        if(*pendingOperation && !state.isComputing){const auto id=**pendingOperation;pendingOperation->reset();panel->SetComplete(id,state.error==RoiError::None?"PreviewReady":"Failed",{{"error",int(state.error)},{"message",QString::fromStdString(state.operation.message)},{"outputCount",int(state.operation.rois.size())}});}
         if(*pendingSave && !state.isComputing && !state.isSaving){const auto id=**pendingSave;pendingSave->reset();const bool saved=!state.hasDraft && state.error==RoiError::None;
             finishSave(id,saved?"Succeeded":state.hasDraft && state.error==RoiError::None?"Cancelled":"Failed",state.error,saved?state.committedRoi:std::nullopt);}
         // 控件形状草稿决定字段可用性；候选运算暂时没有原工具时也保留原表单。
@@ -387,6 +387,20 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             // 无草稿的运算会隐式 Begin，同样不能抢在参考视图切换之前进入编辑。
             if(!state.hasDraft)for(const auto& action:operationActions)disabled[action]=reason;
         }
+        // 静态可知的图元/网格对齐前提提前呈现；后端仍为最终权威。
+        const RoiPrimitive* initial=state.draft && state.draft->nodes.size()==1 && state.draft->nodes.front().kind==RoiNodeKind::Primitive?&state.draft->nodes.front().primitive:nullptr;
+        if(!initial || initial->shape!=RoiShape::Box)disabled["AdaptiveRectangle"]="自适应矩形需要单一、与源体素网格平行的Box草稿";
+        else if(input){
+            std::array<double,16> source=roiIdentityMatrix,inverse{};
+            for(int r=0;r<3;++r){for(int a=0;a<3;++a)source[r*4+a]=input->direction[r*3+a]*input->spacing[a];source[r*4+3]=input->origin[r];}
+            vtkMatrix4x4::Invert(source.data(),inverse.data());bool aligned=true;std::array<bool,3> used{};
+            for(int c=0;c<3;++c){std::array<double,3> column{};for(int r=0;r<3;++r)for(int k=0;k<3;++k)column[r]+=inverse[r*4+k]*initial->localToSource[k*4+c];
+                const auto axis=std::size_t(std::max_element(column.begin(),column.end(),[](double a,double b){return std::abs(a)<std::abs(b);})-column.begin());const auto scale=std::abs(column[axis]);
+                if(!(scale>0) || used[axis])aligned=false;used[axis]=true;for(int r=0;r<3;++r)if(std::size_t(r)!=axis && std::abs(column[r])>scale*1e-10)aligned=false;}
+            if(!aligned)disabled["AdaptiveRectangle"]="旋转Box不适用：各轴必须平行于源体素网格";
+        }
+        if(!initial || initial->shape!=RoiShape::Contour)disabled["AdaptivePolygon"]="自适应多边形需要单一平面Contour草稿";
+        if(!initial || (initial->shape!=RoiShape::Contour && initial->shape!=RoiShape::Brush))disabled["AdaptiveLine"]="自适应线需要单一平面Contour或切片Brush路径";
         const auto roi=state.committedRoi?panel->GetSession()->GetRoiDescriptor(*state.committedRoi):std::optional<RoiDescriptor>{};
         bool dirty=false;
         if(state.draft && input && state.draft->source==input->dataRevision) {

@@ -585,12 +585,32 @@ void VgAdaptive() {
     shell[2+9*(4+9*4)]=0;Fixture opening(grid,shell);box.localToSource={4,0,0,4,0,4,0,4,0,0,4,4,0,0,0,1};params.adaptive->initialPrimitive=box;
     Require(opening.Count(run(opening,params))==97,"zero void control did not penetrate the shell opening");
     params.adaptive->voidSizeVoxels=1;Require(opening.Count(run(opening,params))==125,"void control failed to bridge the one-voxel opening");
+    // 9³源域中的5³厚1壳有125-27=98成员；2×2口去4得94。
+    // Void=1不得桥接长度2，外界可达内腔，最终仅94材料；单口97则封口保留125。
+    for(int z=4;z<=5;++z)for(int y=4;y<=5;++y)shell[2+9*(y+9*z)]=0;
+    Fixture wideOpening(grid,shell);params.adaptive->voidSizeVoxels=0;
+    Require(wideOpening.Count(run(wideOpening,params))==94,"5-cube shell 2x2 opening Void0 must retain only 94 material cells");
+    params.adaptive->voidSizeVoxels=1;const auto openResult=run(wideOpening,params);
+    Require(wideOpening.Count(openResult)==94 && !wideOpening.Read(openResult)->GetContains({4,4,4}),"Void1 illegally closed the 2x2 opening");
+    params.adaptive->voidSizeVoxels=.99;Require(wideOpening.Count(run(wideOpening,params))==94,"subvoxel Void illegally bridged an integer gap");
 
     std::vector<std::uint8_t> edge(729,0);for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=4;x<9;++x)edge[std::size_t(x+9*(y+9*z))]=100;
     Fixture step(grid,edge);RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.localToSource[11]=4;contour.contours={{{2.5,2},{6,2},{6,6},{2.5,6}}};
     params={};params.mode=RoiThresholdMode::AdaptivePolygon;params.adaptive=RoiAdaptiveParams{};params.adaptive->initialPrimitive=contour;
     const auto snapped=run(step,params);const auto polygon=step.Read(snapped);
     Require(!polygon->GetContains({2.75,4,4}) && polygon->GetContains({3.25,4,4}) && step.Count(snapped)==20,"polygon did not snap its left boundary to the local gradient peak");
+    // A1: 同一有限Float64阶跃只变幅值，极小梯度显式保持输入，大梯度应吸附x=3。
+    for(const double amplitude:{1e-200,1e200}){
+        const DataRevisionRef source{step.store.CreateDataEntityId(),1};auto bytes=std::make_shared<std::vector<std::uint8_t>>(729*sizeof(double));
+        for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){const double value=x>=4?amplitude:0.;std::memcpy(bytes->data()+std::size_t(x+9*(y+9*z))*sizeof(double),&value,sizeof(double));}
+        DataTransaction tx;tx.outputs={{source.entityId,0,DataTypes::imageGrid3D,{},std::make_shared<const ImageGrid3DPayload>(grid,ImageValueType::Float64,1,bytes)}};
+        Require(step.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"adaptive finite-amplitude source failed");
+        request.source=source;request.params=params;const auto result=step.service.SetOperation(request);
+        Require(result.error==RoiError::None && result.rois.size()==1,"finite-amplitude adaptive snap failed instead of a finite fallback/result");
+        const auto candidate=step.Read(result.rois.front());
+        Require(candidate->GetContains({2.75,4,4})==(amplitude<1) && candidate->GetContains({3.25,4,4}),"adaptive amplitude fallback/normalized large snap differs from geometric truth");
+        for(const auto& ring:candidate->GetDefinition().nodes.front().primitive.contours)for(const auto& point:ring)Require(std::isfinite(point[0]) && std::isfinite(point[1]),"adaptive snap published nonfinite controls");
+    }
     params.adaptive->smoothing=1;Require(step.Read(run(step,params))->GetContains({2.75,4,4}),"high stiffness did not preserve the initial control line");
     std::vector<std::uint8_t> adjacent(729,0);for(int y=0;y<9;++y)for(int x=4;x<9;++x)adjacent[std::size_t(x+9*(y+9*5))]=100;
     Fixture otherSlice(grid,adjacent);params.adaptive->smoothing=0;params.adaptive->searchDistanceMm=2;
@@ -618,8 +638,26 @@ void VgAdaptive() {
     request.source=linear.source;request.params=params;const auto before=linear.store.GetDataGraph().commitId;auto prepared=RoiService::GetOperation(linear.store.GetDataGraph(),request);
     params.crack->qualityThreshold=.5;request.params=params;
     Require(linear.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest && linear.store.GetDataGraph().commitId==before,"crack candidate accepted altered quality controls");
+    // T2: 每个批3新增adaptive/crack字段独立篡改；拒绝且commitId不变。
+    const auto checkTamper=[&](Fixture& fixture,const RoiThresholdParams& base,const RoiThresholdParams& altered,const char* field){
+        RoiOperationRequest original;original.source=fixture.source;original.output=RoiOutputMode::CreateNew;original.params=base;
+        const auto candidate=RoiService::GetOperation(fixture.store.GetDataGraph(),original);Require(candidate.error==RoiError::None,"signature baseline preparation failed");
+        const auto commit=fixture.store.GetDataGraph().commitId;original.params=altered;
+        if(fixture.service.SetOperationCommit(original,candidate).error!=RoiError::InvalidRequest || fixture.store.GetDataGraph().commitId!=commit)throw std::runtime_error(std::string("unsigned batch3 parameter: ")+field);
+    };
+    RoiThresholdParams adaptiveBase;adaptiveBase.mode=RoiThresholdMode::AdaptivePolygon;adaptiveBase.adaptive=RoiAdaptiveParams{};adaptiveBase.adaptive->initialPrimitive=contour;
+    // polygon baseline must have a closed ring (the earlier line fixture has two points).
+    adaptiveBase.adaptive->initialPrimitive->contours={{{2.5,2},{6,2},{6,6},{2.5,6}}};
+    for(int field=0;field<8;++field){auto changed=adaptiveBase;auto& p=*changed.adaptive;
+        switch(field){case 0:p.isoValue=1;break;case 1:p.iterations=1;break;case 2:p.voidSizeVoxels=1;break;case 3:p.searchDistanceMm=2;break;case 4:p.edgeThreshold=1;break;case 5:p.smoothing=.5;break;case 6:p.lineRadiusMm=.7;break;case 7:p.initialPrimitive->contours[0][0][0]+=.1;break;}
+        checkTamper(step,adaptiveBase,changed,"adaptive field");}
+    auto crackBase=params;crackBase.crack->qualityThreshold=.25;const auto otherSeed=linear.Create({{{4,4,3},1}});
+    for(int field=0;field<4;++field){auto changed=crackBase;auto& p=*changed.crack;
+        switch(field){case 0:p.type=RoiCrackType::Free;break;case 1:p.qualityThreshold=.5;break;case 2:(*p.indexBounds)[4]=1;break;case 3:p.seedRoi=otherSeed.revision;break;}
+        checkTamper(linear,crackBase,changed,"crack field");}
     unsigned checkpoints=0;request.getCancelled=[&]{return ++checkpoints>3;};
-    Require(RoiService::GetOperation(linear.store.GetDataGraph(),request).error==RoiError::Cancelled && checkpoints>3,"crack did not cancel during bounded work");
+    // 仅证明取消被接受；第4次回调不能证明已经进入Crack BFS。
+    Require(RoiService::GetOperation(linear.store.GetDataGraph(),request).error==RoiError::Cancelled && checkpoints>3,"crack preparation did not accept cancellation");
 }
 
 void VgBoundary() {

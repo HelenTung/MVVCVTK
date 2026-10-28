@@ -118,7 +118,7 @@ F1：已确认的既有测试判据缺陷、原失败原因待证。Hide→Unbin
 
 已加AdaptiveRectangle/AdaptivePolygon/AdaptiveLine/Crack显式模式及可选参数组；旧Threshold/SeedGrow枚举和值/缺省路径保留。矩形网格对齐、iso迭代/窄开口保护，平面梯度峰吸附/刚度，有限深度线成员栅格化，3D暗结构种子/Planar/Linear/Free/索引限制框已实现。判据是项目实现，不宣称VG内部算法或VG默认参数等价。新seedRoi依赖、准备签名、worker读者、派生输入已接原链；Qt新增动作与适用参数，初次换源将裂纹框设为完整源extent，后续不覆盖用户编辑。
 
-新增独立真值：343→125→27逐层矩形；97体素有开口壳与Void闭合125；uint64等值面阈值2^63；平面内梯度吸附及邻切片干扰拒绝；线5/未吸附10；Planar暗平面81/Linear拒绝1，Linear暗通道9/Planar拒绝1，限制框5；seedROI输入保留、签名篡改拒绝、计算中取消。现有HostDetachRetry加入实际Host自适应边界一层剥离、裂纹从单seedROI扩展至限制框而非困在旧草稿、取消恢复的逐体素断言。
+新增独立真值：343→125→27逐层矩形；97体素有开口壳与Void闭合125；uint64等值面阈值2^63；平面内梯度吸附及邻切片干扰拒绝；线5/未吸附10；Planar暗平面81/Linear拒绝1，Linear暗通道9/Planar拒绝1，限制框5；seedROI输入保留、quality单参数签名篡改拒绝、准备阶段取消被接受（没有证明进入Crack BFS）。现有HostDetachRetry加入实际Host自适应边界一层剥离、裂纹从单seedROI扩展至限制框而非困在旧草稿、取消恢复的逐体素断言。
 
 后续runner已为全部新构建/测试生成完整*.run.txt，原始Git状态以这些文件为准。当前HEAD=8f7645077548ff735e056ad9bb32026cc4278004，有本人批3未提交改动及新增交付说明；不继承批1/2的整体R3准出。最新最终平面约束构建日志out/batch3-debug-plane-build.log/run.txt与batch3-release-plane-build.log/run.txt均成功、无新warning，Debug还编译Qt手工目标。最终平面约束快照Debug24/24通过44.22s，Release24/24通过24.39s；out/batch3-debug-plane-tests.log/.run.txt、batch3-release-plane-tests.log/.run.txt保存完整命令、原始Git状态、PID和退出码。此前快照证据不扩大覆盖。
 
@@ -139,3 +139,17 @@ F1：已确认的既有测试判据缺陷、原失败原因待证。Hide→Unbin
 VgBoundary独立真值：9×3×3灰度条x2..6，初始x2..4的27体素精修至45；高阈值/搜索0均27。旋转各向异性源上3³块sigma1得中心+六面中心共7体素，sigma0为27。HostDetachRetry才调用新Host业务；All无参数不调用TestHostEditing，不合并覆盖。未跑真实CT、VG/性能/安装态验收。
 
 已读批3复核，批3a按协调者安排在批4提交后、批5前独立处理A1梯度数值/A2 Void/T1 mask长度/E1错误文本及T2签名与取消覆盖。复核发现未在产品运行复现，修复后以新真值测试为准。5³壳位于9³源域，不能写成9³壳。当前批4不夹带这些更改，不改F1断言。破坏性ABI及边界消费者一致重编要求继续有效，F1原失败原因待证，链接因果未独立复算。
+
+## 批3a独立更正（A1/A2/E1/T1/T2）
+
+按协调者裁决排在批4 b7f77276之后、批5之前。复核发现未在产品运行复现，修复后以新真值测试为准。本人承担产品改法和验收，子代理仅原UI/测试定位。
+
+- A1：自适应吸附以max梯度分量缩放，比较相对局部灰度max(1,abs(gray))的幅值平方与double epsilon（用等价不平方原数的比较避免上下溢），不可靠则保持输入；正规化方向后投影，步长钳制搜索半径，最终有限性检查。不改旧Threshold/SeedGrow。VgAdaptive同9³ Float64阶跃：1e-200保持x2.5，1e200吸附x3；x2.75探针分别true/false，x3.25均true且控制点有限。
+- A2：Void实现改为源索引轴上两端材料夹住的暗游程长度<=floor(Void)才同步桥接，只看原前景，不递归扩张。删除ceil(Void*0.5) Box闭合，公开注释不改。VgAdaptive的9³源域中5³厚1壳真值：5³-3³=98；删1得97，Void1封口并保留整个5³=125；删2×2得94，Void0/1/.99均94，中心非成员。真正9³壳的相应算术是9³-7³=386、删1=385、删4=382，封闭实体729；本轮未运行真正9³壳测试，不把9³源域当9³壳。
+- T1：所有新Host grow/adaptive/crack/refine/smooth mask循环调用RequireHostMaskExtent，先检查完整/错误和精确extent字节数；空数组不再以空循环通过。TestHostMaskLength用expected8、got0/7注入两负例，必须抛含expected/got的可读原因；在HostDetachRetry进入业务前调用。
+- E1：UiText新增RoiError全部14个非零码的具体中文原因，普通GetFlowText展示整数error；后端operation.message转发；Sphere等不适用图元、旋转Box按动作disabled原因提前约束，后端拒绝仍权威。QtFeature.RoiUiText只测文本，不创建窗口/GL：14码均进入普通反馈，0无错误，255明确未知码。
+- T2：VgAdaptive逐项篡改adaptive的iso/iterations/void/search/edgeThreshold/smoothing/lineRadius/initialPrimitive共8字段及crack的type/quality/indexBounds/seedRoi共4字段，必须InvalidRequest且commitId不变。这是批3新增字段覆盖，不扩大为全部旧/新参数任意组合证明。取消仅证明被接受，无BFS阶段断言；HostDetachRetry调用TestHostEditing，All不调用，分开覆盖。
+
+逐文件：RoiOperations.cpp为A1/A2；RoiOperationsTests.cpp为A1/A2/T2；RoiEditingTests.cpp为T1；RoiTest.cpp为E1静态动作约束/后端原因；UiText.h/.cpp为错误映射；Automation/main.cpp及CMakeLists.txt为既有target新增文本测试入口/注册；本记录与交付说明。没有公开ABI新改动、线程/发布协议改动、新依赖或SDK交付物改动；不改F1断言，不重开ABI/链接结论。
+
+候选构建out/batch3a-debug-build.*（roi-parity Debug六目标含Qt手工/自动化）与batch3a-release-build.*（vs2026-x64 Release五目标含Qt自动化）全部完整链接成功，无新compiler warning。候选测试out/batch3a-debug-tests.*为26/26、43.56s，batch3a-release-tests.*为26/26、24.69s。原始Git状态、命令/cwd/PID/退出码、逐文件sha256及运行后未变检查在各run.txt。提交后同一26项复跑证据预定out/batch3a-debug-committed-tests.*及batch3a-release-committed-tests.*，以实际退出码为准。最终diff out/batch3a-final.diff供协调者复核。无真实CT、VG对照/性能、安装态及R3整体准出。

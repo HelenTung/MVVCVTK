@@ -1,5 +1,6 @@
 // 测试用途：为功能测试界面提供中文业务名称、操作和参数说明，并格式化业务流程日志。
 #include "UiText.h"
+#include "Data/RoiTypes.h"
 #include <QHash>
 #include <QJsonArray>
 #include <QStringList>
@@ -496,6 +497,27 @@ QString GetParameterGroup(const QString& module, const QString& key)
     if (module == "Part" && QStringList{"name", "colorRGBA", "isSelected", "isReviewed"}.contains(key)) return "零件属性";
     return "算法参数";
 }
+QString GetRoiErrorText(int error)
+{
+    switch(static_cast<RoiError>(error)){
+    case RoiError::None:return {};
+    case RoiError::Unavailable:return "区域服务当前不可用";
+    case RoiError::WrongThread:return "区域操作必须在宿主所属线程执行";
+    case RoiError::InvalidRequest:return "区域请求参数无效或组合不适用";
+    case RoiError::InvalidGeometry:return "区域几何无效或包含非有限坐标";
+    case RoiError::UnsupportedRoi:return "当前图元或方向不支持此操作，请检查工具要求";
+    case RoiError::MissingInput:return "缺少源数据、目标区域或必需种子";
+    case RoiError::SourceMismatch:return "区域与当前源数据不一致";
+    case RoiError::SourceUnresolved:return "无法解析区域引用的源数据";
+    case RoiError::RevisionConflict:return "区域或输入修订已变化，请重新准备操作";
+    case RoiError::TooLarge:return "区域计算或资源需求超过可支持范围";
+    case RoiError::Cancelled:return "区域操作已取消";
+    case RoiError::CommitFailed:return "区域结果提交失败";
+    case RoiError::Pending:return "区域计算正在进行";
+    case RoiError::DeadlineExceeded:return "区域操作超过截止时间";
+    }
+    return QString("未知区域错误（%1）").arg(error);
+}
 QString GetFlowText(const QJsonObject& record,bool detailed)
 {
     const auto module = record["module"].toString();
@@ -525,6 +547,9 @@ QString GetFlowText(const QJsonObject& record,bool detailed)
         parts << completed.value(action, "对齐操作完成");
     } else parts << statuses.value(status, status);
     const auto result = record["result"].toObject();
+    if(module=="Roi" && result["error"].isDouble()){
+        const auto reason=GetRoiErrorText(result["error"].toInt());if(!reason.isEmpty())parts<<reason;
+    }
     for (const auto* key : {"message", "error", "hint"}) {
         if (result[key].isString() && !result[key].toString().isEmpty()) parts << result[key].toString().simplified().left(300);
     }

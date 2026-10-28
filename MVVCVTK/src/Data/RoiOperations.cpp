@@ -543,8 +543,20 @@ Cells GetAdaptiveRectangle(const DataGraphSnapshot& graph,const ImageGrid3DPaylo
     auto cells=GetCells(image,preview.roi,request);Cells protectedCells;std::size_t visited=0;
     const auto foreground=GrayRange(image,{params.isoValue,std::numeric_limits<double>::max()});
     for(const auto& i:cells){if(!(visited++%1024))CheckCancel(request);const auto gray=GetGray(image,i);Require(std::isfinite(gray),RoiError::InvalidGeometry,"Adaptive domain has undefined gray values.");if(foreground(i))protectedCells.insert(i);}
-    if(params.voidSizeVoxels>0){RoiMorphologyParams close;close.radius=std::ceil(params.voidSizeVoxels*.5);close.unit=RoiRadiusUnit::Voxels;close.kernel=RoiMorphologyKernel::Box;
-        const auto kernel=GetKernel(image.GetGeometry(),close,request);protectedCells=Morph(Morph(protectedCells,kernel,true,request),kernel,false,request);}
+    if(params.voidSizeVoxels>=1){
+        // 同步桥接两端均为材料的暗游程；缺失体素数须<=Void。只读原前景，
+        // 不让本轮新桥接点连锁封闭更大的开口，也不将Void量化为核半径。
+        Cells bridges;const auto& grid=image.GetGeometry();
+        const double limit=std::floor(params.voidSizeVoxels);
+        for(const auto& i:protectedCells)for(int axis=0;axis<3;++axis){
+            Index candidate=i;++candidate[axis];std::vector<Index> gap;
+            while(candidate[axis]<=grid.extent[axis*2+1] && cells.count(candidate) && !protectedCells.count(candidate)){
+                if(!(visited++%1024))CheckCancel(request);gap.push_back(candidate);
+                if(double(gap.size())>limit)break;++candidate[axis];}
+            if(!gap.empty() && double(gap.size())<=limit && protectedCells.count(candidate))for(const auto& point:gap)bridges.insert(point);
+        }
+        for(const auto& i:bridges){if(!(visited++%1024))CheckCancel(request);protectedCells.insert(i);}
+    }
     const auto neighbours=GetNeighbours(RoiConnectivity::Faces);
     for(unsigned step=0;step<params.iterations;++step){CheckCancel(request);std::vector<Index> removed;
         for(const auto& i:cells){if(!(visited++%1024))CheckCancel(request);if(protectedCells.count(i))continue;
@@ -579,10 +591,21 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
         for(auto z=low[2];z<=high[2];++z)for(auto y=low[1];y<=high[1];++y)for(auto x=low[0];x<=high[0];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};if(!GetValidCell(image,i))continue;
             const auto point=GetPoint(grid,i);const auto delta=Subtract(point,original);const double distance=std::hypot(delta[0],delta[1],delta[2]);if(distance>params.searchDistanceMm || std::abs(Dot(delta,normal))>planeHalf)continue;
             auto gradient=GetGrayGradient(image,sourceInverse,i);const auto out=Dot(gradient,normal);for(int a=0;a<3;++a)gradient[a]-=out*normal[a];
-            const double magnitude=std::hypot(gradient[0],gradient[1],gradient[2]);if(!(magnitude>0) || magnitude<params.edgeThreshold)continue;
+            const double scale=std::max({std::abs(gradient[0]),std::abs(gradient[1]),std::abs(gradient[2])});
+            if(!(scale>0) || !std::isfinite(scale))continue;
+            Point unit=gradient;for(auto& value:unit)value/=scale;const double scaledSquared=Dot(unit,unit);
+            // 等价于|g|²/reference²>epsilon，但不直接平方原幅值，避免上下溢。
+            // 可靠性不足是吸附失败，保留原控制点；不发布非有限坐标。
+            const double reference=std::max(1.,std::abs(static_cast<double>(GetGray(image,i))));
+            if(scale/reference<=std::sqrt(std::numeric_limits<double>::epsilon()/scaledSquared))continue;
+            const double length=std::sqrt(scaledSquared),magnitude=scale*length;
+            if(!std::isfinite(magnitude) || magnitude<params.edgeThreshold)continue;
+            for(auto& value:unit)value/=length;
             if(magnitude<best || (magnitude==best && distance>=bestDistance))continue;
-            best=magnitude;bestDistance=distance;const auto displacement=Dot(delta,gradient)/(magnitude*magnitude);
-            for(int a=0;a<3;++a)selected[a]=original[a]+(1-params.smoothing)*displacement*gradient[a];}
+            const double displacement=std::clamp(Dot(delta,unit),-params.searchDistanceMm,params.searchDistanceMm);
+            Point snapped=original;for(int a=0;a<3;++a)snapped[a]+=(1-params.smoothing)*displacement*unit[a];
+            if(!std::all_of(snapped.begin(),snapped.end(),[](double value){return std::isfinite(value);}))continue;
+            best=magnitude;bestDistance=distance;selected=snapped;}
         if(best<0)return local;const auto transformed=Transform(localInverse,selected);return std::array<double,2>{transformed[0],transformed[1]};
     };
     std::vector<std::vector<std::array<double,2>>> snapped;

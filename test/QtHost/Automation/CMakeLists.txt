@@ -94,3 +94,6 @@ if(MVVCVTK_QT_ROI_CHAIN_INPUT)
             LABELS "real-data;roi;continuous;Reports;preview" RUN_SERIAL TRUE TIMEOUT 0)
     endforeach()
 endif()
+
+add_test(NAME QtFeature.RoiUiText COMMAND qt_feature_tests --roi-ui-text-only)
+SetTestRuntime(QtFeature.RoiUiText qt_feature_tests)

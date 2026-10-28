@@ -1,6 +1,8 @@
 // 测试用途：启动功能自动化测试，执行默认回归或指定 JSON 用例并导出记录。
 #include "App/TestWindow.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/UiText.h"
+#include "Data/RoiTypes.h"
 #include "TestCaseRunner.h"
 #include "ReportWorkflowTests.h"
 #include "ReportLargeTests.h"
@@ -61,6 +63,19 @@ bool IsBackgroundDesktop(const std::string& token)
 
 int main(int argc, char* argv[])
 {
+    // 纯文本映射不需要QApplication、窗口或GL上下文。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--roi-ui-text-only")==0){
+        try{
+            for(int code=1;code<=int(RoiError::DeadlineExceeded);++code){
+                const auto reason=Manual::GetRoiErrorText(code);
+                if(reason.isEmpty() || reason.contains("未知"))throw std::runtime_error("RoiError lacks a concrete UI reason");
+                QJsonObject record{{"module","Roi"},{"action","AdaptivePolygon"},{"status","Failed"},{"isTerminal",true},{"result",QJsonObject{{"error",code}}}};
+                if(!Manual::GetFlowText(record,false).contains(reason))throw std::runtime_error("integer-only ROI error missing from normal feedback");
+            }
+            if(!Manual::GetRoiErrorText(0).isEmpty() || !Manual::GetRoiErrorText(255).contains("255"))throw std::runtime_error("ROI success/unknown mapping is misleading");
+            std::cout<<"RoiUiText: 14 error mappings, success and unknown passed\n";return 0;
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
     bool background=false;std::string childDesktop;
     for(int i=1;i<argc;++i){
         background=background || std::strcmp(argv[i],"--background")==0;
