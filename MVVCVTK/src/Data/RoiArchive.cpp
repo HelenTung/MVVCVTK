@@ -221,13 +221,15 @@ RoiArchiveReadResult RoiService::GetArchiveReader(const DataGraphSnapshot& graph
             for(auto& entry:localVoxels){RoiArchiveVoxels value;value.sharedPayload=entry.first;value.nodeIndices=std::move(entry.second);item.voxels.push_back(std::move(value));}
             reader->metadata.rois.push_back(std::move(item));
         }
+        bool hasDomains=false;for(const auto& item:reader->metadata.rois)for(const auto& node:item.nodes)if(!node.domainConstraints.empty())hasDomains=true;
+        if(hasDomains){reader->metadata.schemaVersion=roiDomainArchiveSchemaVersion;for(auto& item:reader->metadata.rois)item.schemaVersion=roiDomainArchiveSchemaVersion;}
         result.reader=std::move(reader);result.error=RoiError::None;
     }catch(RoiError error){result.error=error;}catch(const std::bad_alloc&){result.error=RoiError::TooLarge;}catch(...){result.error=RoiError::InvalidRequest;}return result;
 }
 RoiArchiveRestoreResult RoiService::LoadArchiveReader(const RoiArchiveReader& reader,const std::vector<RoiSourceMapping>& mappings,const RoiArchiveRestoreOptions& options)
 {
     RoiArchiveRestoreResult result;const auto& bundle=reader.GetMetadata();
-    if((bundle.schemaVersion!=roiArchiveSchemaVersion&&bundle.schemaVersion!=4&&bundle.schemaVersion!=3) || bundle.rois.empty() || !options.chunkElements){result.error=RoiError::InvalidRequest;return result;}
+    if((bundle.schemaVersion!=roiDomainArchiveSchemaVersion&&bundle.schemaVersion!=roiArchiveSchemaVersion&&bundle.schemaVersion!=4&&bundle.schemaVersion!=3) || bundle.rois.empty() || !options.chunkElements){result.error=RoiError::InvalidRequest;return result;}
     try{
         const auto graph=m_store.GetDataGraph();std::map<std::string,DataRevisionRef> sources;
         for(const auto& mapping:mappings)if(mapping.sourceKey.empty() || mapping.sourceKey.size()>256 || !GetDataRevisionRefValid(mapping.source) || !sources.emplace(mapping.sourceKey,mapping.source).second){result.error=RoiError::SourceUnresolved;return result;}
@@ -250,6 +252,7 @@ RoiArchiveRestoreResult RoiService::LoadArchiveReader(const RoiArchiveReader& re
             const auto source=graph.view->GetData(mapped->second);if(!source){result.error=RoiError::SourceUnresolved;return result;}
             if(!GetSameSource(item.source,GetSourceDescriptor(source))){result.error=RoiError::SourceMismatch;return result;}
             RoiDefinition definition{mapped->second,item.nodes};std::set<std::uint32_t> nodes;
+            if(bundle.schemaVersion<roiDomainArchiveSchemaVersion)for(const auto& node:definition.nodes)if(!node.domainConstraints.empty()){result.error=RoiError::InvalidRequest;return result;}
             for(const auto& node:definition.nodes)if(node.primitive.mask || node.primitive.voxels){result.error=RoiError::InvalidRequest;return result;}
             for(const auto& mask:item.masks){
                 if(!mask.sharedPayload || *mask.sharedPayload>=bundle.masks.size() || mask.nodeIndices.empty()){result.error=RoiError::InvalidRequest;return result;}

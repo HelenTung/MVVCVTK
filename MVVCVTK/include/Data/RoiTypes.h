@@ -21,6 +21,8 @@ inline constexpr std::size_t roiNodeLimit = std::numeric_limits<std::uint32_t>::
 inline constexpr std::uint32_t roiSchemaVersion = 4;
 // 归档编码独立演进，不改变几何类型身份或算法参数指纹。
 inline constexpr std::uint32_t roiArchiveSchemaVersion = 5;
+// 只有携带节点局部源域的归档使用 v6；无约束的旧工作流仍导出 v5。
+inline constexpr std::uint32_t roiDomainArchiveSchemaVersion = 6;
 inline constexpr std::size_t roiChunkBytes = 8ULL * 1024 * 1024;
 inline constexpr std::array<double, 16> roiIdentityMatrix = {
     1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -108,12 +110,24 @@ struct RoiPrimitive final {
     std::optional<RoiRoundedRectangleParams> roundedRectangle;
 };
 
+// 自足的原源域快照。sourceToIndex 把本定义的物理坐标映射到冻结的源索引；
+// extent 是体素中心包络，validity 为空表示全有效，否则按 X/Y/Z 排列。
+// 内容摘要包括矩阵、extent 和 validity；不引用运行期数据修订或地址。
+struct RoiDomainConstraint final {
+    std::array<int,6> extent{};
+    std::array<double,16> sourceToIndex = roiIdentityMatrix;
+    std::vector<std::uint8_t> validity;
+    std::string contentDigest;
+};
+
 struct RoiNode final {
     RoiNodeKind kind = RoiNodeKind::Primitive;
     RoiPrimitive primitive;
     // 二元节点只引用更早节点；叶节点两项必须为 0，最后节点是根。
     std::uint32_t left = 0;
     std::uint32_t right = 0;
+    // 仅约束本节点的值，组合时不能提升到整个定义。缺省为空，保留旧查询。
+    std::vector<RoiDomainConstraint> domainConstraints;
 };
 
 struct RoiDefinition final {
@@ -256,11 +270,17 @@ struct RoiThresholdParams final {
 };
 struct RoiInvertParams final { std::optional<DataRevisionRef> domain; };
 struct RoiClearParams final {};
+enum class RoiTransformLabelPolicy : std::uint8_t { BinaryOne, PreserveSourceLabels };
+enum class RoiTransformGeometryPolicy : std::uint8_t { Legacy, ReencodeRepresentableV1 };
+enum class RoiTransformDomainPolicy : std::uint8_t { Legacy, InverseMappedSourceV1 };
 struct RoiTransformParams final {
     std::array<double,16> sourceToTarget = roiIdentityMatrix;
     std::optional<DataRevisionRef> targetSource;
     // 掩码或不能精确保留的几何必须由调用方显式选择按目标体素中心重采样。
     bool rasterize = false;
+    RoiTransformLabelPolicy labelPolicy = RoiTransformLabelPolicy::BinaryOne;
+    RoiTransformGeometryPolicy geometryPolicy = RoiTransformGeometryPolicy::Legacy;
+    RoiTransformDomainPolicy domainPolicy = RoiTransformDomainPolicy::Legacy;
 };
 enum class RoiMeshMode : std::uint8_t { Interior, Layer };
 struct RoiMeshParams final {

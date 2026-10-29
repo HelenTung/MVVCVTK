@@ -107,6 +107,8 @@ public:
     // 仅凸平面区域内点支持到边界的距离；区域外或不支持的表达式返回 NaN。
     virtual double GetBoundaryDistance(
         const std::array<double, 3>& sourcePoint) const noexcept = 0;
+    // 返回0/1成员字节，并遵守定义中的标签筛选与局部域；不是源标签图。
+    // 需要原始标签值时应使用带值查询接口，不从此mask的字节还原标签。
     virtual RoiMaskResult GetMaskChunk(const RoiMaskRequest& request) const = 0;
 };
 using RoiReadSnapshot = std::shared_ptr<const RoiReadView>;

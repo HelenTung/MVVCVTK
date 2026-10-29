@@ -5,6 +5,13 @@
 
 #include <functional>
 
+// Host 私有带值查询；不扩展公开 RoiQuery/RoiReadView 的虚表。
+class RoiLabelQuery {
+public:
+    virtual ~RoiLabelQuery() noexcept = default;
+    virtual std::uint64_t GetLabel(const std::array<double,3>& point) const noexcept = 0;
+};
+
 // Host 私有实现；直接事务与服务入口共享同一校验，不能由 Feature 绕过。
 class RoiEvaluator final {
 public:
@@ -15,4 +22,6 @@ public:
         const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef);
     static RoiReadResult GetPreview(const DataGraphSnapshot& graph,const RoiDefinition& definition);
     static std::vector<DataInputRef> GetInputs(const RoiDefinition& definition);
+    static std::unique_ptr<RoiLabelQuery> GetLabelQuery(const RoiReadSnapshot& read);
+    static std::string GetDomainDigest(const RoiDomainConstraint& domain);
 };

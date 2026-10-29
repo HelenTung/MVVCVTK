@@ -7,11 +7,17 @@
 #include <stdexcept>
 #include <utility>
 #include <tuple>
+#include <cstring>
+#include <sstream>
+#include <locale>
 
 
 namespace {
 using Point = std::array<double, 3>;
 using Matrix = std::array<double, 16>;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+thread_local std::size_t maskRunChunks=0,maskFullChunks=0,maskFallbackChunks=0,maskScanQueries=0;
+#endif
 
 template<std::size_t N> bool GetFinite(const std::array<double, N>& values) noexcept
 {
@@ -143,6 +149,27 @@ bool GetSelectedLabel(std::uint64_t value,const std::vector<std::uint64_t>& labe
     return value && (labels.empty() || std::find(labels.begin(),labels.end(),value)!=labels.end());
 }
 
+bool GetDomainContains(const RoiDomainConstraint& domain,const Point& p) noexcept
+{
+    const auto index=Transform(domain.sourceToIndex,p);
+    if(!GetFinite(index))return false;
+    std::size_t offset=0,stride=1;
+    for(int a=0;a<3;++a){
+        if(index[a]<double(domain.extent[a*2])-1e-9 || index[a]>double(domain.extent[a*2+1])+1e-9)return false;
+        const auto nearest=std::floor(index[a]+.5);
+        if(nearest<domain.extent[a*2] || nearest>domain.extent[a*2+1])return false;
+        offset+=static_cast<std::size_t>(nearest-domain.extent[a*2])*stride;
+        stride*=static_cast<std::size_t>(std::int64_t(domain.extent[a*2+1])-domain.extent[a*2]+1);
+    }
+    return domain.validity.empty() || domain.validity[offset]!=0;
+}
+
+bool GetNodeDomainContains(const RoiNode& node,const Point& p) noexcept
+{
+    for(const auto& domain:node.domainConstraints)if(!GetDomainContains(domain,p))return false;
+    return true;
+}
+
 bool GetContourContains(const RoiPrimitive& primitive,const std::array<double,2>& p) noexcept
 {
     bool inside=false;
@@ -215,6 +242,8 @@ public:
         m_planes.error=m_image && m_image->GetValidityMask()?RoiError::UnsupportedRoi:RoiError::None;
         for (std::size_t i=0;i<m_definition.nodes.size();++i) {
             const auto& node=m_definition.nodes[i];
+            // 任意局部域（尤其 validity 孔洞/Union）不能被平面快捷路径忽略。
+            if(!node.domainConstraints.empty())m_planes.error=RoiError::UnsupportedRoi;
             auto& prepared=m_prepared[i];
             if (node.kind==RoiNodeKind::Primitive) {
                 const auto& p=node.primitive;
@@ -308,9 +337,18 @@ public:
                         : std::min(bounds[node.left][a*2+1],bounds[node.right][a*2+1]);
                 }
             }
+            // 只收紧当前节点的保守包围盒，不把两个操作数的局部域错误求交。
+            for(const auto& domain:node.domainConstraints){
+                Matrix toSource;if(!Invert(domain.sourceToIndex,toSource))throw std::runtime_error("Invalid source domain matrix.");
+                std::array<double,6> clipped{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
+                for(unsigned corner=0;corner<8;++corner){Point index{};for(int a=0;a<3;++a)index[a]=double(domain.extent[2*a+((corner>>a)&1)])+(((corner>>a)&1)?1e-9:-1e-9);
+                    const auto point=Transform(toSource,index);for(int a=0;a<3;++a){clipped[2*a]=std::min(clipped[2*a],point[a]);clipped[2*a+1]=std::max(clipped[2*a+1],point[a]);}}
+                for(int a=0;a<3;++a){box[2*a]=std::max(box[2*a],clipped[2*a]);box[2*a+1]=std::min(box[2*a+1],clipped[2*a+1]);}
+            }
             for (int a=0;a<3;++a) { box[a*2]=std::max(box[a*2],m_bounds[a*2]); box[a*2+1]=std::min(box[a*2+1],m_bounds[a*2+1]); }
         }
         m_bounds=bounds[m_definition.nodes.size()-1];
+        PrepareMaskRuns();
     }
     DataRevisionRef GetRevision() const noexcept override { return m_revision; }
     DataRevisionRef GetSource() const noexcept override { return m_definition.source; }
@@ -488,11 +526,12 @@ public:
         if (!GetFinite(p)) return false;
         if (m_image) {
             index=Transform(m_sourceToIndex,p);
+            if(!GetFinite(index))return false;
             const auto& extent=m_image->GetGeometry().extent;
             for (int a=0;a<3;++a) if (index[a]<extent[a*2]-1e-9 || index[a]>extent[a*2+1]+1e-9) return false;
             if (m_image->GetValidityMask()) {
                 std::size_t offset=0,stride=1;
-                for (int a=0;a<3;++a) {offset+=static_cast<std::size_t>(std::floor(index[a]+0.5)-extent[a*2])*stride;stride*=static_cast<std::size_t>(m_image->GetGeometry().dimensions[a]);}
+                for (int a=0;a<3;++a) {const double nearest=std::floor(index[a]+0.5);if(nearest<extent[a*2] || nearest>extent[a*2+1])return false;offset+=static_cast<std::size_t>(nearest-extent[a*2])*stride;stride*=static_cast<std::size_t>(m_image->GetGeometry().dimensions[a]);}
                 if (!(*m_image->GetValidityMask())[offset]) return false;
             }
         } else {
@@ -501,6 +540,8 @@ public:
         return true;
     }
     bool GetPrimitiveContains(std::size_t i,const Point& p,const Point& index) const noexcept
+    {return GetPrimitiveLabel(i,p,index)!=0;}
+    std::uint64_t GetPrimitiveLabel(std::size_t i,const Point& p,const Point& index) const noexcept
     {
         const auto& node=m_definition.nodes[i];bool contains=false;
                 const auto& primitive=node.primitive;
@@ -569,7 +610,7 @@ public:
                         stride*=static_cast<std::size_t>(grid.dimensions[a]);
                     }
                     const auto label=primitive.shape==RoiShape::VoxelSet ? primitive.voxels->GetLabel(voxel):GetMaskValue(m_prepared[i].mask,offset);
-                    contains=GetSelectedLabel(label,primitive.labels);
+                    return GetSelectedLabel(label,primitive.labels)?label:0;
                 }
         return contains;
     }
@@ -600,9 +641,33 @@ public:
             case RoiNodeKind::Difference: values[i]=values[node.left]&&!values[node.right]; break;
             case RoiNodeKind::Primitive:values[i]=GetPrimitiveContains(i,p,index);break;
             }
+            if(values[i] && !GetNodeDomainContains(node,p))values[i]=false;
         }
         return values[m_definition.nodes.size()-1];
     }
+    std::uint64_t GetLabel(const Point& p,std::uint64_t* values) const noexcept
+    {
+        Point index{};if(!GetSourceContains(p,index))return 0;
+        for(std::size_t i=0;i<m_definition.nodes.size();++i){
+            const auto& node=m_definition.nodes[i];
+            switch(node.kind){
+            case RoiNodeKind::Empty:values[i]=0;break;
+            case RoiNodeKind::SourceDomain:values[i]=1;break;
+            case RoiNodeKind::Primitive:values[i]=GetPrimitiveLabel(i,p,index);break;
+            case RoiNodeKind::Union:values[i]=values[node.left]?values[node.left]:values[node.right];break;
+            case RoiNodeKind::Intersection:values[i]=values[node.right]?values[node.left]:0;break;
+            case RoiNodeKind::Difference:values[i]=values[node.right]?0:values[node.left];break;
+            }
+            if(values[i] && !GetNodeDomainContains(node,p))values[i]=0;
+        }
+        return values[m_definition.nodes.size()-1];
+    }
+    class LabelQuery final:public RoiLabelQuery {
+    public:
+        explicit LabelQuery(std::shared_ptr<const RoiView> view):m_view(std::move(view)),m_values(m_view->GetDefinition().nodes.size()){}
+        std::uint64_t GetLabel(const Point& p)const noexcept override{return m_view->GetLabel(p,m_values.data());}
+    private:std::shared_ptr<const RoiView> m_view;mutable std::vector<std::uint64_t> m_values;
+    };
     RoiPointsResult GetPoints(const std::vector<Point>& points) const override
     {
         RoiPointsResult result;
@@ -634,7 +699,34 @@ public:
         result.requiredBytes=bytes;
         try {
             const auto prepared=GetQuery();if(prepared.error!=RoiError::None){result.error=prepared.error;return result;}
-            result.values.resize(bytes);
+            result.values.resize(bytes,m_maskFull?1:0);
+            if(m_maskRuns || m_maskFull){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                if(m_maskFull)++maskFullChunks;else ++maskRunChunks;
+#endif
+                const auto& primitive=m_definition.nodes.front().primitive;
+                for(std::size_t i=0;i<bytes;){
+                    const auto offset=request.voxelOffset+i,x=offset%request.region.size[0];
+                    if(request.getCancelled && request.getCancelled()){result.values.clear();result.error=RoiError::Cancelled;return result;}
+                    const auto length=std::min(bytes-i,request.region.size[0]-x);
+                    if(!m_maskFull){
+                        const std::int64_t y=std::int64_t(grid.extent[2])+std::int64_t(request.region.offset[1]+(offset/request.region.size[0])%request.region.size[1]);
+                        const std::int64_t z=std::int64_t(grid.extent[4])+std::int64_t(request.region.offset[2]+offset/(request.region.size[0]*request.region.size[1]));
+                        const std::int64_t first=std::int64_t(grid.extent[0])+std::int64_t(request.region.offset[0]+x),last=first+std::int64_t(length)-1;
+                        const auto& runs=primitive.voxels->GetRuns();
+                        auto run=std::lower_bound(runs.begin(),runs.end(),std::array<std::int64_t,2>{y,z},[](const auto& r,const auto& row){return std::array<std::int64_t,2>{r.first[1],r.first[2]}<row;});
+                        for(;run!=runs.end() && run->first[1]==y && run->first[2]==z && run->first[0]<=last;++run){
+                            if(!primitive.labels.empty() && std::find(primitive.labels.begin(),primitive.labels.end(),run->label)==primitive.labels.end())continue;
+                            const auto low=std::max(first,std::int64_t(run->first[0])),high=std::min(last,std::int64_t(run->last));
+                            if(low<=high)std::fill(result.values.begin()+i+std::size_t(low-first),result.values.begin()+i+std::size_t(high-first)+1,1);
+                        }
+                    }
+                    i+=length;
+                }
+            }else{
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                ++maskFallbackChunks;
+#endif
             for (std::size_t i=0;i<bytes;++i) {
                 const auto offset=request.voxelOffset+i;
                 if ((i==0 || offset%request.region.size[0]==0)
@@ -647,7 +739,11 @@ public:
                 Point index{static_cast<double>(grid.extent[0])+static_cast<double>(request.region.offset[0]+x),
                     static_cast<double>(grid.extent[2])+static_cast<double>(request.region.offset[1]+y),
                     static_cast<double>(grid.extent[4])+static_cast<double>(request.region.offset[2]+z)};
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                ++maskScanQueries;
+#endif
                 result.values[i]=prepared.query->GetContains(Transform(m_indexMatrix,index))?1:0;
+            }
             }
             if (request.getCancelled && request.getCancelled()) { result.values.clear(); result.error=RoiError::Cancelled; return result; }
             result.error=RoiError::None;
@@ -658,6 +754,35 @@ public:
         return result;
     }
 private:
+    void PrepareMaskRuns() noexcept {
+        if(std::any_of(m_definition.nodes.begin(),m_definition.nodes.end(),[](const auto& node){return !node.domainConstraints.empty();}))return;
+        if(!m_image || m_image->GetValidityMask() || m_definition.nodes.size()!=1)return;
+        const auto& node=m_definition.nodes.front();const auto& p=node.primitive;const auto& grid=m_image->GetGeometry();
+        const bool voxel=node.kind==RoiNodeKind::Primitive && p.shape==RoiShape::VoxelSet && p.voxels;
+        const bool domain=node.kind==RoiNodeKind::SourceDomain;
+        const bool box=node.kind==RoiNodeKind::Primitive && p.shape==RoiShape::Box && p.boundaryPolicy==RoiBoundaryPolicy::Closed;
+        if((!voxel && !domain && !box) || grid.direction!=std::array<double,9>{1,0,0,0,1,0,0,0,1})return;
+        // 用实际读取路径的矩阵逐轴证明整个笛卡尔积；只在不可变 view
+        // 构造期计算一次，不引入可变缓存、锁或新的失效条件。
+        for(int a=0;a<3;++a){
+            if(grid.dimensions[a]>65536 || !std::isnormal(grid.spacing[a]) || !std::isnormal(1./grid.spacing[a]))return;
+            Point index{double(grid.extent[0]),double(grid.extent[2]),double(grid.extent[4])};
+            for(std::int64_t i=grid.extent[a*2];i<=grid.extent[a*2+1];++i){index[a]=double(i);
+                const auto point=Transform(m_indexMatrix,index),restored=Transform(m_sourceToIndex,point);
+                if(!GetFinite(point) || !GetFinite(restored) || restored[a]<grid.extent[a*2]-1e-9
+                    || restored[a]>grid.extent[a*2+1]+1e-9 || std::floor(restored[a]+.5)!=double(i))return;
+            }
+        }
+        if(box){
+            for(int a=0;a<3;++a){if(!(p.localToSource[a*4+a]>0) || !std::isnormal(p.localToSource[a*4+a]) || !std::isnormal(1./p.localToSource[a*4+a]))return;
+                for(int b=0;b<3;++b)if(a!=b && p.localToSource[a*4+b]!=0)return;}
+            // 正对角仿射逐轴单调，八角实际 Query 命中证明闭区间内
+            // 所有中心命中，包含 Query 自己的源域与 Box 容差。
+            for(unsigned c=0;c<8;++c){Point index{};for(int a=0;a<3;++a)index[a]=grid.extent[a*2+((c>>a)&1)];std::uint8_t scratch=0;
+                if(!GetContains(Transform(m_indexMatrix,index),&scratch))return;}
+        }
+        m_maskRuns=voxel;m_maskFull=domain || box;
+    }
     struct Prepared final { Matrix inverse=roiIdentityMatrix; Point normal{}; DataSnapshot mask; };
     DataRevisionRef m_revision;
     RoiDefinition m_definition;
@@ -679,8 +804,26 @@ private:
     Matrix m_sourceToIndex=roiIdentityMatrix;
     std::array<double,6> m_bounds{};
     RoiPlanesResult m_planes;
+    bool m_maskRuns=false,m_maskFull=false;
 };
 } // namespace
+
+std::unique_ptr<RoiLabelQuery> RoiEvaluator::GetLabelQuery(const RoiReadSnapshot& read)
+{
+    const auto view=std::dynamic_pointer_cast<const RoiView>(read);
+    return view?std::make_unique<RoiView::LabelQuery>(view):nullptr;
+}
+
+std::string RoiEvaluator::GetDomainDigest(const RoiDomainConstraint& domain)
+{
+    // 规范化 FNV-1a 内容指纹；显式小端编码，无指针/结构体填充或本地字节序。
+    std::uint64_t hash=1469598103934665603ULL;
+    const auto add=[&](std::uint64_t value){for(unsigned b=0;b<8;++b){hash^=(value>>(8*b))&255;hash*=1099511628211ULL;}};
+    for(auto value:domain.extent)add(static_cast<std::uint64_t>(static_cast<std::int64_t>(value)));
+    for(auto value:domain.sourceToIndex){if(value==0)value=0;std::uint64_t bits;std::memcpy(&bits,&value,8);add(bits);}
+    add(domain.validity.size());for(auto value:domain.validity){hash^=value;hash*=1099511628211ULL;}
+    std::ostringstream out;out.imbue(std::locale::classic());out<<std::hex<<hash;return out.str();
+}
 
 RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexcept
 {
@@ -690,6 +833,17 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
     std::vector<std::uint8_t> reachable(definition.nodes.size());
     for (std::size_t i=0;i<definition.nodes.size();++i) {
         const auto& n=definition.nodes[i];
+        for(const auto& domain:n.domainConstraints){
+            Matrix inverse;if(!Invert(domain.sourceToIndex,inverse))return RoiError::InvalidGeometry;
+            std::size_t count=1;
+            for(int a=0;a<3;++a){
+                const auto size=std::int64_t(domain.extent[a*2+1])-domain.extent[a*2]+1;
+                if(size<=0)return RoiError::InvalidGeometry;
+                if(static_cast<std::uint64_t>(size)>std::numeric_limits<std::size_t>::max()/count)return RoiError::TooLarge;
+                count*=static_cast<std::size_t>(size);
+            }
+            if((!domain.validity.empty() && domain.validity.size()!=count) || domain.contentDigest!=GetDomainDigest(domain))return RoiError::InvalidGeometry;
+        }
         const auto& p=n.primitive;
         const bool binary=n.kind==RoiNodeKind::Union || n.kind==RoiNodeKind::Intersection || n.kind==RoiNodeKind::Difference;
         if (binary) {

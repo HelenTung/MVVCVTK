@@ -94,7 +94,7 @@ set_target_properties(mvvcvtk_roi_tests PROPERTIES
 add_test(NAME DataGraph.Roi COMMAND mvvcvtk_roi_tests)
 add_test(NAME DataGraph.RoiMaskArchive COMMAND mvvcvtk_roi_tests mask-archive)
 
-add_executable(mvvcvtk_roi_operation_tests RoiOperationsTests.cpp
+add_executable(mvvcvtk_roi_operation_tests RoiOperationsTests.cpp RoiTransformTests.cpp
     "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/RoiService.cpp"
     "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/RoiOperations.cpp"
     "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/RoiArchive.cpp"
@@ -107,6 +107,7 @@ target_compile_definitions(mvvcvtk_roi_operation_tests PRIVATE MVVCVTK_ROI_DIAGN
 SetTargetDefaults(mvvcvtk_roi_operation_tests)
 set_target_properties(mvvcvtk_roi_operation_tests PROPERTIES PROJECT_LABEL RoiOperationTests FOLDER "MVVCVTK/test/Automation/DataGraph")
 add_test(NAME DataGraph.RoiOperations COMMAND mvvcvtk_roi_operation_tests)
+add_test(NAME DataGraph.RoiTransform COMMAND mvvcvtk_roi_operation_tests transform)
 add_test(NAME DataGraph.RoiProcessingRegression COMMAND mvvcvtk_roi_operation_tests processing)
 add_test(NAME DataGraph.RoiCompressed COMMAND mvvcvtk_roi_operation_tests compressed)
 add_test(NAME DataGraph.RoiIslands COMMAND mvvcvtk_roi_operation_tests islands)

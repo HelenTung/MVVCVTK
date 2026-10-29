@@ -22,6 +22,20 @@ namespace {
 using Index=std::array<std::int64_t,3>;
 using Point=std::array<double,3>;
 using Matrix=std::array<double,16>;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+// 只供直接包含本实现的门控验证使用；生产构建不保留计数。
+thread_local std::size_t thresholdIdentityTargets=0,thresholdCornerQueries=0,thresholdScanQueries=0,thresholdFallbackTargets=0;
+thread_local std::size_t thresholdRunTargets=0;
+thread_local std::size_t transformIdentityTargets=0,transformBoundedTargets=0,transformFallbackTargets=0,transformScanQueries=0;
+thread_local std::size_t smoothStreamingTargets=0,smoothDenseTargets=0,smoothWorkBytes=0;
+thread_local std::size_t refineSurfaceTargets=0,refineFallbackTargets=0,refineOriginalMembers=0,refineSurfaceMembers=0;
+#endif
+#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
+thread_local std::vector<std::pair<Index,double>> smoothDiagnosticValues;
+#endif
+#if defined(MVVCVTK_ROI_DIAGNOSTICS) || defined(MVVCVTK_ROI_CELLS_DIAGNOSTICS)
+thread_local std::size_t getCellsFullTargets=0,getCellsVoxelTargets=0,getCellsFallbackTargets=0,getCellsScanQueries=0;
+#endif
 void CheckCancel(const RoiOperationRequest& request);
 // X 连续区间按行保存；稠密选区不再为每个体素分配一个哈希节点。
 class Cells final {
@@ -99,6 +113,40 @@ bool Insert(Cells& cells,const Index& index,const RoiOperationRequest&){return c
 Point GetPoint(const GridGeometry3D& g,const Index& i) {
     Point p=g.origin;for (int r=0;r<3;++r) for (int a=0;a<3;++a) p[r]+=g.direction[r*3+a]*g.spacing[a]*i[a];return p;
 }
+bool GetThresholdTargetCoversGrid(const ImageGrid3DPayload& image,const DataRevisionRef& source,
+    const RoiReadSnapshot& target,const RoiQuery& query) {
+    if(!target || target->GetSource()!=source || image.GetValidityMask())return false;
+    const auto& grid=image.GetGeometry();const auto& definition=target->GetDefinition();
+    if(std::any_of(definition.nodes.begin(),definition.nodes.end(),[](const auto& node){return !node.domainConstraints.empty();}))return false;
+    if(grid.direction!=std::array<double,9>{1,0,0,0,1,0,0,0,1} || definition.source!=source || definition.nodes.size()!=1)return false;
+    const auto& node=definition.nodes.front();const auto& box=node.primitive;
+    const bool sourceDomain=node.kind==RoiNodeKind::SourceDomain;
+    if(!sourceDomain && (node.kind!=RoiNodeKind::Primitive || box.shape!=RoiShape::Box || box.boundaryPolicy!=RoiBoundaryPolicy::Closed || box.mask || box.voxels || !box.labels.empty()))return false;
+    const auto& matrix=sourceDomain?roiIdentityMatrix:box.localToSource;
+    if(matrix[12]!=0 || matrix[13]!=0 || matrix[14]!=0 || matrix[15]!=1)return false;
+    for(int a=0;a<3;++a){
+        // 极端/次正规比例不进入证明，避免把不受控的浮点尺度也纳入快路。
+        if(!(matrix[a*4+a]>0) || !(grid.spacing[a]>std::numeric_limits<double>::min()) || !std::isnormal(matrix[a*4+a]) || !std::isnormal(grid.spacing[a])
+            || !std::isnormal(1./matrix[a*4+a]) || !std::isnormal(1./grid.spacing[a]) || !std::isnormal(grid.spacing[a]/matrix[a*4+a]))return false;
+        for(int b=0;b<3;++b)if(a!=b && matrix[a*4+b]!=0)return false;
+    }
+    // 正对角使 GetPoint、源逆变换、Box 逆变换各轴独立。有限浮点仿射
+    // 非严格单调，故各轴两端均在原 Query 的闭区间内，就足以保证所有
+    // 中间合法索引也在区间内（舍入造成的平台不影响包含关系）。同源且无
+    // mask，单 SourceDomain 或 Closed Box 无其他谓词；SourceDomain 在源域
+    // 外仍为 false，不能省掉以下原 Query 的八角源域核验。核验同时覆盖源域
+    // 的 1e-9 容差和 Box 的 1e-12 容差。CropV1/一般仿射一律走原查询。
+    for(unsigned corner=0;corner<8;++corner){Index i{};for(int a=0;a<3;++a)i[a]=grid.extent[a*2+((corner>>a)&1)];
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        ++thresholdCornerQueries;
+#endif
+        if(!query.GetContains(GetPoint(grid,i)))return false;
+    }
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    ++thresholdIdentityTargets;
+#endif
+    return true;
+}
 Point Transform(const Matrix& m,const Point& p) {
     return {m[0]*p[0]+m[1]*p[1]+m[2]*p[2]+m[3],m[4]*p[0]+m[5]*p[1]+m[6]*p[2]+m[7],m[8]*p[0]+m[9]*p[1]+m[10]*p[2]+m[11]};
 }
@@ -117,9 +165,62 @@ Matrix Invert(const Matrix& m) {
     return result;
 }
 Matrix Multiply(const Matrix& a,const Matrix& b){Matrix result{};for(int r=0;r<4;++r)for(int c=0;c<4;++c)for(int k=0;k<4;++k)result[r*4+c]+=a[r*4+k]*b[k*4+c];return result;}
-RoiDefinition TransformAnalytic(const RoiDefinition& definition,const ImageGrid3DPayload& image,DataRevisionRef target,const Matrix& matrix)
+double Dot(const Point& a,const Point& b);
+Point Subtract(Point a,const Point& b);
+Point Linear(const Matrix& m,const Point& p){return {m[0]*p[0]+m[1]*p[1]+m[2]*p[2],m[4]*p[0]+m[5]*p[1]+m[6]*p[2],m[8]*p[0]+m[9]*p[1]+m[10]*p[2]};}
+// 单位轴的稳定正交基，保留完整 M（含镜像和剪切），不提取世界轴缩放。
+Matrix CylinderFrame(const Point& centre,Point axis,double radius,double height)
 {
-    if(target!=definition.source && image.GetValidityMask())Require(std::all_of(image.GetValidityMask()->begin(),image.GetValidityMask()->end(),[](auto value){return value!=0;}),RoiError::UnsupportedRoi,"Copying a non-rectangular source domain requires explicit resampling.");
+    const double length=std::hypot(axis[0],axis[1],axis[2]);for(auto& value:axis)value/=length;
+    const int least=std::abs(axis[0])<std::abs(axis[1])?(std::abs(axis[0])<std::abs(axis[2])?0:2):(std::abs(axis[1])<std::abs(axis[2])?1:2);
+    Point u{};u[least]=1;const double projection=Dot(u,axis);for(int a=0;a<3;++a)u[a]-=projection*axis[a];
+    const double ul=std::hypot(u[0],u[1],u[2]);for(auto& value:u)value/=ul;
+    const Point v{axis[1]*u[2]-axis[2]*u[1],axis[2]*u[0]-axis[0]*u[2],axis[0]*u[1]-axis[1]*u[0]};
+    Matrix b=roiIdentityMatrix;for(int r=0;r<3;++r){b[r*4]=radius*u[r];b[r*4+1]=radius*v[r];b[r*4+2]=height*.5*axis[r];b[r*4+3]=centre[r];}return b;
+}
+
+RoiDefinition ExpandBrushes(const RoiDefinition& definition,const RoiOperationRequest& request)
+{
+    RoiDefinition expanded{definition.source,{}};std::vector<std::uint32_t> mapping;
+    const auto append=[&](RoiNode node){Require(expanded.nodes.size()<roiNodeLimit,RoiError::TooLarge,"Brush node indices overflow.");expanded.nodes.push_back(std::move(node));return static_cast<std::uint32_t>(expanded.nodes.size()-1);};
+    for(auto node:definition.nodes){
+        CheckCancel(request);
+        if(node.kind==RoiNodeKind::Primitive && node.primitive.shape==RoiShape::Brush){
+            const auto& p=node.primitive;
+            Require(p.path.size()<=roiNodeLimit/4,RoiError::TooLarge,"Brush expansion exceeds node index range.");
+            const bool planar=p.height>0;const Matrix inverse=planar?Invert(p.localToSource):roiIdentityMatrix;
+            std::optional<std::uint32_t> root;
+            const auto leaf=[&](RoiPrimitive primitive){const auto index=append({RoiNodeKind::Primitive,std::move(primitive)});root=root?append({RoiNodeKind::Union,{},*root,index}):index;};
+            for(std::size_t k=0;k<p.path.size();++k){
+                CheckCancel(request);const Point point=planar?Transform(inverse,p.path[k]):p.path[k];RoiPrimitive end;
+                if(planar){end.shape=RoiShape::EllipticCylinder;Matrix frame=roiIdentityMatrix;frame[0]=frame[5]=p.radius;frame[3]=point[0];frame[7]=point[1];end.localToSource=Multiply(p.localToSource,frame);end.depth=p.depth;}
+                else{end.shape=RoiShape::Sphere;end.origin=point;end.radius=p.radius;}
+                leaf(std::move(end));if(!k)continue;
+                const auto previous=planar?Transform(inverse,p.path[k-1]):p.path[k-1];auto delta=Subtract(point,previous);if(planar)delta[2]=0;
+                const double length=std::hypot(delta[0],delta[1],delta[2]);if(length==0)continue;
+                RoiPrimitive segment;Point centre{};for(int a=0;a<3;++a)centre[a]=(point[a]+previous[a])*.5;
+                if(planar){segment.shape=RoiShape::Box;Matrix frame=roiIdentityMatrix;
+                    frame[0]=delta[0]*.5;frame[4]=delta[1]*.5;frame[1]=-delta[1]/length*p.radius;frame[5]=delta[0]/length*p.radius;
+                    frame[10]=(p.depth[1]-p.depth[0])*.5;frame[3]=centre[0];frame[7]=centre[1];frame[11]=(p.depth[0]+p.depth[1])*.5;
+                    segment.localToSource=Multiply(p.localToSource,frame);
+                }else{segment.shape=RoiShape::EllipticCylinder;segment.localToSource=CylinderFrame(centre,delta,p.radius,length);segment.depth={-1,1};}
+                leaf(std::move(segment));
+            }
+            expanded.nodes[*root].domainConstraints=std::move(node.domainConstraints);mapping.push_back(*root);
+        }else{
+            if(node.kind==RoiNodeKind::Union || node.kind==RoiNodeKind::Intersection || node.kind==RoiNodeKind::Difference){node.left=mapping[node.left];node.right=mapping[node.right];}
+            mapping.push_back(append(std::move(node)));
+        }
+    }
+    return expanded;
+}
+
+RoiDefinition TransformAnalytic(const RoiDefinition& input,const ImageGrid3DPayload& image,DataRevisionRef target,const Matrix& matrix,const RoiTransformParams& params,const RoiOperationRequest& request)
+{
+    const bool unified=params.domainPolicy==RoiTransformDomainPolicy::InverseMappedSourceV1;
+    const bool reencode=params.geometryPolicy==RoiTransformGeometryPolicy::ReencodeRepresentableV1;
+    const auto definition=reencode?ExpandBrushes(input,request):input;
+    if(!unified && target!=definition.source && image.GetValidityMask())Require(std::all_of(image.GetValidityMask()->begin(),image.GetValidityMask()->end(),[](auto value){return value!=0;}),RoiError::UnsupportedRoi,"DomainRequiresResampling: non-rectangular legacy source domain.");
     const auto inverse=Invert(matrix);const auto& grid=image.GetGeometry();
     Matrix index=roiIdentityMatrix;for(int r=0;r<3;++r){for(int a=0;a<3;++a)index[r*4+a]=grid.direction[r*3+a]*grid.spacing[a];index[r*4+3]=grid.origin[r];}
     const auto toIndex=Invert(index);RoiDefinition domain{definition.source,{}};
@@ -132,23 +233,44 @@ RoiDefinition TransformAnalytic(const RoiDefinition& definition,const ImageGrid3
     RoiDefinition transformed{target,{}};std::vector<std::uint32_t> mapping;
     const auto append=[&](const RoiDefinition& d){const auto base=static_cast<std::uint32_t>(transformed.nodes.size());for(auto node:d.nodes){if(node.kind==RoiNodeKind::Union || node.kind==RoiNodeKind::Intersection || node.kind==RoiNodeKind::Difference){node.left+=base;node.right+=base;}transformed.nodes.push_back(std::move(node));}return static_cast<std::uint32_t>(transformed.nodes.size()-1);};
     for(auto node:definition.nodes){
-        if(node.kind==RoiNodeKind::SourceDomain && target!=definition.source){mapping.push_back(append(domain));continue;}
+        if(!unified && node.kind==RoiNodeKind::SourceDomain && target!=definition.source){
+            const auto root=append(domain);transformed.nodes[root].domainConstraints=std::move(node.domainConstraints);mapping.push_back(root);continue;}
         if(node.kind==RoiNodeKind::Union || node.kind==RoiNodeKind::Intersection || node.kind==RoiNodeKind::Difference){node.left=mapping[node.left];node.right=mapping[node.right];}
         transformed.nodes.push_back(std::move(node));mapping.push_back(static_cast<std::uint32_t>(transformed.nodes.size()-1));
     }
-    if(target!=definition.source){const auto root=static_cast<std::uint32_t>(transformed.nodes.size()-1),domainRoot=append(domain);transformed.nodes.push_back({RoiNodeKind::Intersection,{},root,domainRoot});}
+    if(!unified && target!=definition.source){const auto root=static_cast<std::uint32_t>(transformed.nodes.size()-1),domainRoot=append(domain);transformed.nodes.push_back({RoiNodeKind::Intersection,{},root,domainRoot});}
     double scale=0;for(int r=0;r<3;++r)scale+=matrix[r*4]*matrix[r*4];scale=std::sqrt(scale);bool uniform=scale>0;
     for(int a=0;a<3;++a)for(int b=0;b<3;++b){double dot=0;for(int r=0;r<3;++r)dot+=matrix[r*4+a]*matrix[r*4+b];if(std::abs(dot-(a==b?scale*scale:0))>1e-9*std::max(1.,scale*scale))uniform=false;}
-    for(auto& node:transformed.nodes)if(node.kind==RoiNodeKind::Primitive){auto& p=node.primitive;
+    for(auto& node:transformed.nodes){CheckCancel(request);
+        for(auto& constraint:node.domainConstraints){constraint.sourceToIndex=Multiply(constraint.sourceToIndex,inverse);constraint.contentDigest=RoiEvaluator::GetDomainDigest(constraint);}
+        if(node.kind!=RoiNodeKind::Primitive)continue;auto& p=node.primitive;
         Require(p.shape!=RoiShape::MaskReference && p.shape!=RoiShape::VoxelSet,RoiError::UnsupportedRoi,"Voxel ROI transforms require explicit resampling.");
         if(p.shape==RoiShape::Sphere){Matrix sphere=roiIdentityMatrix;for(int a=0;a<3;++a){sphere[a*4+a]=p.radius;sphere[a*4+3]=p.origin[a];}p={};p.shape=RoiShape::Ellipsoid;p.localToSource=Multiply(matrix,sphere);}
         else if(p.shape==RoiShape::Box || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour)p.localToSource=Multiply(matrix,p.localToSource);
         else if(p.shape==RoiShape::HalfSpace){const auto normal=p.normal;p.origin=Transform(matrix,p.origin);for(int r=0;r<3;++r)p.normal[r]=inverse[r]*normal[0]+inverse[4+r]*normal[1]+inverse[8+r]*normal[2];}
         else if(p.shape==RoiShape::ProjectedContour){const double before=std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]);p.sourceToView=Multiply(p.sourceToView,inverse);const double after=std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]);p.depth[0]*=before/after;p.depth[1]*=before/after;}
+        else if(reencode && p.shape==RoiShape::Cylinder){const auto frame=CylinderFrame(p.origin,p.normal,p.radius,p.height);p={};p.shape=RoiShape::EllipticCylinder;p.localToSource=Multiply(matrix,frame);p.depth={-1,1};}
+        else if(reencode && p.shape==RoiShape::Cone){
+            const auto frame=CylinderFrame(p.origin,p.normal,1,2);
+            const auto u=Linear(matrix,{frame[0],frame[4],frame[8]}),v=Linear(matrix,{frame[1],frame[5],frame[9]}),axis=Linear(matrix,{frame[2],frame[6],frame[10]});
+            const double ur=std::hypot(u[0],u[1],u[2]),vr=std::hypot(v[0],v[1],v[2]),ax=std::hypot(axis[0],axis[1],axis[2]);
+            // 规范化 Gram 容差沿用几何验证 1e-9；仅接受圆截面且轴垂直的特例。
+            Require(std::isfinite(ur) && std::isfinite(vr) && std::isfinite(ax) && ur>0 && vr>0 && ax>0
+                && std::abs(ur-vr)<=1e-9*std::max(ur,vr) && std::abs(Dot(u,v)/(ur*vr))<=1e-9
+                && std::abs(Dot(u,axis)/(ur*ax))<=1e-9 && std::abs(Dot(v,axis)/(vr*ax))<=1e-9,
+                RoiError::UnsupportedRoi,"ConeRequiresResampling: transformed cone is elliptic or oblique; set rasterize=true.");
+            p.origin=Transform(matrix,p.origin);for(int a=0;a<3;++a)p.normal[a]=axis[a]/ax;p.radius*=ur;p.height*=ax;
+        }
         else if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone || p.shape==RoiShape::Brush){Require(uniform,RoiError::UnsupportedRoi,"Non-uniform cylinder/brush transforms require explicit resampling.");
             p.radius*=scale;if(p.shape==RoiShape::Cylinder || p.shape==RoiShape::Cone){p.height*=scale;p.origin=Transform(matrix,p.origin);const auto normal=p.normal;for(int r=0;r<3;++r)p.normal[r]=matrix[r*4]*normal[0]+matrix[r*4+1]*normal[1]+matrix[r*4+2]*normal[2];}
             else{for(auto& point:p.path)point=Transform(matrix,point);if(p.height>0){p.localToSource=Multiply(matrix,p.localToSource);for(int r=0;r<3;++r)for(int a=0;a<3;++a)p.localToSource[r*4+a]/=scale;p.depth[0]*=scale;p.depth[1]*=scale;}}
         }
+    }
+    if(unified){
+        RoiDomainConstraint constraint;constraint.extent=grid.extent;constraint.sourceToIndex=Multiply(toIndex,inverse);
+        if(image.GetValidityMask())constraint.validity=*image.GetValidityMask();
+        constraint.contentDigest=RoiEvaluator::GetDomainDigest(constraint);
+        transformed.nodes.back().domainConstraints.push_back(std::move(constraint));
     }
     return transformed;
 }
@@ -213,9 +335,96 @@ RoiDefinition GetVoxelDefinition(DataRevisionRef source,const Cells& cells) {
     for(const auto& row:cells.GetRows())for(const auto& run:row.second)values.push_back(GetVoxelRun({{run.first,row.first[0],row.first[1]},run.second},1));
     return GetVoxelDefinition(source,std::make_shared<const RoiVoxelSet>(std::move(values)));
 }
+bool GetVoxelIndexRoundTrip(const GridGeometry3D& grid) {
+    // 正对角时与 RoiEvaluator 的源逆变换逐项相同；逐轴枚举可证明整个
+    // 三维笛卡尔积。限制证明工作量，极端尺度/原点导致的舍入不符则回退。
+    Matrix matrix=roiIdentityMatrix;
+    for(int a=0;a<3;++a){if(grid.dimensions[a]>65536)return false;matrix[a*4+a]=grid.spacing[a];matrix[a*4+3]=grid.origin[a];}
+    const auto inverse=Invert(matrix);
+    for(int a=0;a<3;++a){
+        Index i{grid.extent[0],grid.extent[2],grid.extent[4]};
+        for(i[a]=grid.extent[a*2];i[a]<=grid.extent[a*2+1];++i[a]){
+            const auto point=GetPoint(grid,i),index=Transform(inverse,point);
+            if(!std::all_of(point.begin(),point.end(),[](double x){return std::isfinite(x);}) || !std::isfinite(index[a])
+                || index[a]<grid.extent[a*2]-1e-9 || index[a]>grid.extent[a*2+1]+1e-9 || std::floor(index[a]+.5)!=i[a])return false;
+        }
+    }
+    return true;
+}
+bool GetCellsFromRuns(const ImageGrid3DPayload& image,const RoiReadSnapshot& read,const RoiQuery& query,
+    const RoiOperationRequest& request,Cells& cells) {
+    const auto& grid=image.GetGeometry();const auto& definition=read->GetDefinition();
+    if(std::any_of(definition.nodes.begin(),definition.nodes.end(),[](const auto& node){return !node.domainConstraints.empty();}))return false;
+    if(read->GetSource()!=request.source || definition.source!=request.source || image.GetValidityMask()
+        || grid.direction!=std::array<double,9>{1,0,0,0,1,0,0,0,1} || definition.nodes.size()!=1)return false;
+    // 本地 Invert 拒绝恰为 min() 的主元；先回退，让原 GetCellExtent
+    // 决定空 bounds（无错误）与非空 bounds（原几何错误）的先后语义。
+    for(int a=0;a<3;++a)if(!(grid.spacing[a]>std::numeric_limits<double>::min()) || !std::isnormal(grid.spacing[a]) || !std::isnormal(1./grid.spacing[a]))return false;
+    const auto& node=definition.nodes.front();
+    const bool voxel=node.kind==RoiNodeKind::Primitive && node.primitive.shape==RoiShape::VoxelSet && node.primitive.voxels;
+    if(voxel){if(!GetVoxelIndexRoundTrip(grid))return false;}
+    else if(!GetThresholdTargetCoversGrid(image,request.source,read,query))return false;
+    const auto range=GetCellExtent(grid,read->GetBounds());if(!range)return true;const auto& extent=*range;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS) || defined(MVVCVTK_ROI_CELLS_DIAGNOSTICS)
+    if(voxel)++getCellsVoxelTargets;else ++getCellsFullTargets;
+#endif
+    const auto* runs=voxel?&node.primitive.voxels->GetRuns():nullptr;
+    for(std::int64_t z=extent[4];z<=extent[5];++z)for(std::int64_t y=extent[2];y<=extent[3];++y){
+        // 与 ForCells 同一行序、同一行检查及每1024格检查；空行/空块也检查。
+        CheckCancel(request);
+        auto next=runs?std::lower_bound(runs->begin(),runs->end(),std::array<std::int64_t,2>{y,z},
+            [](const auto& run,const auto& row){return std::array<std::int64_t,2>{run.first[1],run.first[2]}<row;}):std::vector<RoiVoxelRun>::const_iterator{};
+        for(std::int64_t first=extent[0];first<=extent[1];first+=1024){
+            CheckCancel(request);const auto last=std::min<std::int64_t>(extent[1],first+1023);
+            if(!runs){cells.InsertRun({first,y,z},last);continue;}
+            while(next!=runs->end() && next->first[1]==y && next->first[2]==z && next->last<first)++next;
+            for(auto run=next;run!=runs->end() && run->first[1]==y && run->first[2]==z && run->first[0]<=last;++run){
+                // GetCells 只保留二值成员；先按输入 label 选择，再由 InsertRun
+                // 合并已选的相邻区间，输出仍由 GetVoxelDefinition 统一为 label 1。
+                const auto& labels=node.primitive.labels;
+                if(!labels.empty() && std::find(labels.begin(),labels.end(),run->label)==labels.end())continue;
+                cells.InsertRun({std::max<std::int64_t>(first,run->first[0]),y,z},std::min<std::int64_t>(last,run->last));
+            }
+        }
+    }
+    return true;
+}
 Cells GetCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& read,const RoiOperationRequest& request) {
     const auto query=read->GetQuery();Require(query.error==RoiError::None && query.query,query.error,"ROI query preparation failed.");
-    Cells cells;ForCells(image,request,[&](const Index& i){if (query.query->GetContains(GetPoint(image.GetGeometry(),i))) Insert(cells,i,request);},read->GetBounds());return cells;
+    Cells cells;if(GetCellsFromRuns(image,read,*query.query,request,cells))return cells;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS) || defined(MVVCVTK_ROI_CELLS_DIAGNOSTICS)
+    ++getCellsFallbackTargets;
+#endif
+    ForCells(image,request,[&](const Index& i){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS) || defined(MVVCVTK_ROI_CELLS_DIAGNOSTICS)
+        ++getCellsScanQueries;
+#endif
+        if (query.query->GetContains(GetPoint(image.GetGeometry(),i))) Insert(cells,i,request);},read->GetBounds());return cells;
+}
+bool GetTransformIdentityCells(const ImageGrid3DPayload& source,const ImageGrid3DPayload& destination,
+    const RoiReadSnapshot& read,const RoiQuery& query,const RoiTransformParams& params,const RoiOperationRequest& request,Cells& cells) {
+    const auto& a=source.GetGeometry();const auto& b=destination.GetGeometry();
+    if(params.sourceToTarget!=roiIdentityMatrix || a.extent!=b.extent || a.dimensions!=b.dimensions
+        || a.origin!=b.origin || a.spacing!=b.spacing || a.direction!=b.direction || destination.GetValidityMask())return false;
+    // 同网格时原逆变换不改变采样点；复用逐轴往返证明、源 mask 和谓词门控。
+    return GetCellsFromRuns(source,read,query,request,cells);
+}
+std::optional<std::array<double,6>> GetTransformRunBounds(const ImageGrid3DPayload& source,const ImageGrid3DPayload& destination,
+    const RoiReadSnapshot& read,const RoiTransformParams& params) {
+    const auto& definition=read->GetDefinition();
+    if(definition.nodes.size()!=1 || definition.nodes.front().kind!=RoiNodeKind::Primitive
+        || definition.nodes.front().primitive.shape!=RoiShape::VoxelSet)return {};
+    // 整数中心/单位网格和整数平移的逆采样可精确表示。仅在此子域裁剪，
+    // 不把一般仿射的浮点误差或解析形状容差假定成固定 epsilon。
+    for(const auto* image:{&source,&destination}){const auto& grid=image->GetGeometry();
+        if(grid.origin!=Point{0,0,0} || grid.spacing!=Point{1,1,1}
+            || grid.direction!=std::array<double,9>{1,0,0,0,1,0,0,0,1})return {};}
+    auto linear=params.sourceToTarget;for(int a=0;a<3;++a){const auto t=linear[a*4+3];
+        if(!std::isfinite(t) || std::floor(t)!=t || std::abs(t)>double(INT_MAX))return {};linear[a*4+3]=0;}
+    if(linear!=roiIdentityMatrix)return {};
+    auto bounds=definition.nodes.front().primitive.voxels->GetIndexBounds(definition.nodes.front().primitive.labels);
+    for(int a=0;a<3;++a){bounds[a*2]+=params.sourceToTarget[a*4+3]-1;bounds[a*2+1]+=params.sourceToTarget[a*4+3]+1;}
+    return bounds;
 }
 std::vector<Index> GetNeighbours(RoiConnectivity connectivity) {
     Require(connectivity==RoiConnectivity::Faces || connectivity==RoiConnectivity::Full,RoiError::InvalidRequest,"Invalid ROI connectivity.");
@@ -720,6 +929,26 @@ int CompareRefinementGradientMagnitude(const Point& first,const Point& second){
     const auto left=squaredSum(a),right=squaredSum(b);
     for(std::size_t i=left.size();i>0;--i){if(left[i-1]!=right[i-1])return left[i-1]>right[i-1]?1:-1;}return 0;
 }
+Cells GetExposedMembers(const Cells& original,const RoiOperationRequest& request){
+    Cells exposed;
+    for(const auto& row:original.GetRows()){
+        CheckCancel(request);const auto y=row.first[0],z=row.first[1];
+        const std::array<const Cells::Runs*,4> adjacent{&original.GetRow({y-1,z}),&original.GetRow({y+1,z}),&original.GetRow({y,z-1}),&original.GetRow({y,z+1})};
+        for(const auto& run:row.second){
+            CheckCancel(request);exposed.InsertRun({run.first,y,z},run.first);exposed.InsertRun({run.second,y,z},run.second);
+            for(const auto* neighbours:adjacent){
+                auto next=std::lower_bound(neighbours->begin(),neighbours->end(),run.first,[](const auto& other,std::int64_t x){return other.second<x;});
+                auto first=run.first;
+                for(;next!=neighbours->end() && next->first<=run.second;++next){
+                    if(first<next->first)exposed.InsertRun({first,y,z},std::min(run.second,next->first-1));
+                    first=std::max(first,next->second+1);if(first>run.second)break;
+                }
+                if(first<=run.second)exposed.InsertRun({first,y,z},run.second);
+            }
+        }
+    }
+    return exposed;
+}
 Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
     const RoiRefinementParams& params,const RoiOperationRequest& request){
     Require(std::isfinite(params.searchDistanceMm) && params.searchDistanceMm>0 && std::isfinite(params.gradientThreshold) && params.gradientThreshold>=0,RoiError::InvalidRequest,"Invalid refinement controls.");
@@ -733,7 +962,24 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     const auto steps=static_cast<std::size_t>(planned);
     struct Adjustment {double distance=0,displacement=0;Point edgeGradient{};};
     std::map<Index,Adjustment> adjustments;std::size_t visited=0;
-    for(const auto& i:original)for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
+    std::size_t runCount=0;for(const auto& row:original.GetRows())runCount+=row.second.size();
+    Cells exposed;const Cells* candidates=&original;
+    // 短碎段本来多为边界，避免为其再建一份索引。长段按邻行区间差集
+    // 找所有暴露成员；有任一外露面当且仅当在此集合。Cells 保持原
+    // y/z/x 成员顺序，下面 axis/sign、择优与平局原文完全不动。
+    if(original.size()/runCount>=8){exposed=GetExposedMembers(original,request);candidates=&exposed;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        ++refineSurfaceTargets;
+#endif
+    }else{
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        ++refineFallbackTargets;
+#endif
+    }
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    refineOriginalMembers=original.size();refineSurfaceMembers=candidates->size();
+#endif
+    for(const auto& i:*candidates)for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
         Index outside=i;outside[axis]+=sign;if(original.count(outside))continue;CheckCancel(request);
         Point face{double(i[0]),double(i[1]),double(i[2])};face[axis]=std::clamp(face[axis]+sign*.5,double(grid.extent[axis*2]),double(grid.extent[axis*2+1]));
         const auto origin=Transform(matrix,face);Point normal{};for(int a=0;a<3;++a)normal[a]=sign*inverse[axis*4+a];
@@ -787,12 +1033,73 @@ Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& in
         dimensions[a]=std::size_t(extent[a*2+1]-extent[a*2]+1);Require(dimensions[a]<=std::numeric_limits<std::size_t>::max()/total,RoiError::TooLarge,"Smoothing extent overflows.");total*=dimensions[a];}
     Require(total<=std::size_t(INT64_MAX)/sizeof(double),RoiError::TooLarge,"Smoothing storage overflows.");
     const auto offset=[&](const Index& i){return std::size_t(i[0]-extent[0])+dimensions[0]*(std::size_t(i[1]-extent[2])+dimensions[1]*std::size_t(i[2]-extent[4]));};
-    PagedArray<double> values,next;values.reserve(total);next.reserve(total);
-    for(std::size_t i=0;i<total;++i){if(!(i%4096))CheckCancel(request);values.push_back(0);next.push_back(0);}
-    for(const auto& i:original)values[offset(i)]=1;
     std::vector<double> weights;weights.reserve(std::size_t(radius*2+1));long double sum=0;std::size_t visited=0;
     for(auto k=-radius;k<=radius;++k){if(!(visited++%1024))CheckCancel(request);const auto t=double(k)/params.strength;const auto weight=std::exp(-.5*t*t);weights.push_back(weight);sum+=weight;}
     for(auto& weight:weights)weight=static_cast<double>(weight/sum);
+    const auto plane=dimensions[0]*dimensions[1],planes=std::min(dimensions[2],std::size_t(radius*2+1));
+    constexpr std::size_t workLimit=256ULL*1024*1024;
+    // XY 是局部 FIR，Z 只保留中心前后 radius 个 XY 结果。容量门控避免
+    // 极端横截面/半径形成另一份大数组；超限保留原 PagedArray 路径。
+    if(plane<=workLimit/sizeof(double)/(planes+2)){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        ++smoothStreamingTargets;smoothWorkBytes=plane*(planes+2)*sizeof(double);
+#endif
+        std::vector<double> raw(plane),alongX(plane),alongY(plane*planes);
+        auto nextZ=extent[4];Cells result;
+        for(auto z=extent[4];z<=extent[5];++z){
+            const auto needed=std::min(extent[5],z+radius);
+            for(;nextZ<=needed;++nextZ){
+                CheckCancel(request);std::fill(raw.begin(),raw.end(),0.);
+                for(auto y=extent[2];y<=extent[3];++y){CheckCancel(request);
+                    const auto base=std::size_t(y-extent[2])*dimensions[0];
+                    for(const auto& run:original.GetRow({y,nextZ})){
+                        const auto low=std::max(run.first,extent[0]),high=std::min(run.second,extent[1]);
+                        if(low<=high)std::fill(raw.begin()+base+std::size_t(low-extent[0]),raw.begin()+base+std::size_t(high-extent[0])+1,1.);
+                    }
+                }
+                // 每个输出仍从 double(0) 开始，按 k 递增、同一 weights
+                // 顺序累加；跨平面调度不改变任何一个输出的运算序列。
+                for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){
+                    if(!(visited++%1024))CheckCancel(request);double value=0;
+                    const auto first=std::max(-radius,extent[0]-x),last=std::min(radius,extent[1]-x);
+                    const auto at=std::size_t(x-extent[0])+dimensions[0]*std::size_t(y-extent[2]);
+                    for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=raw[std::size_t(std::int64_t(at)+k)]*weights[std::size_t(k+radius)];}
+                    alongX[at]=value;
+                }
+                const auto slot=std::size_t(nextZ-extent[4])%planes*plane;
+                for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){
+                    if(!(visited++%1024))CheckCancel(request);double value=0;
+                    const auto first=std::max(-radius,extent[2]-y),last=std::min(radius,extent[3]-y);
+                    const auto at=std::size_t(x-extent[0])+dimensions[0]*std::size_t(y-extent[2]);
+                    for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=alongX[std::size_t(std::int64_t(at)+k*std::int64_t(dimensions[0]))]*weights[std::size_t(k+radius)];}
+                    alongY[slot+at]=value;
+                }
+            }
+            for(auto y=extent[2];y<=extent[3];++y){auto runStart=extent[1]+1;
+                for(auto x=extent[0];x<=extent[1];++x){
+                    if(!(visited++%1024))CheckCancel(request);double value=0;
+                    const auto first=std::max(-radius,extent[4]-z),last=std::min(radius,extent[5]-z);
+                    const auto at=std::size_t(x-extent[0])+dimensions[0]*std::size_t(y-extent[2]);
+                    for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);const auto slot=std::size_t(z+k-extent[4])%planes*plane;value+=alongY[slot+at]*weights[std::size_t(k+radius)];}
+                    Index i{x,y,z};
+#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
+                    smoothDiagnosticValues.push_back({i,value});
+#endif
+                    const bool selected=GetValidCell(image,i) && value>=.5;
+                    if(selected){if(runStart>extent[1])runStart=x;}
+                    else if(runStart<=extent[1]){result.InsertRun({runStart,y,z},x-1);runStart=extent[1]+1;}
+                }
+                if(runStart<=extent[1])result.InsertRun({runStart,y,z},extent[1]);
+            }
+        }
+        return result;
+    }
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    ++smoothDenseTargets;smoothWorkBytes=total*sizeof(double)*2;
+#endif
+    PagedArray<double> values,next;values.reserve(total);next.reserve(total);
+    for(std::size_t i=0;i<total;++i){if(!(i%4096))CheckCancel(request);values.push_back(0);next.push_back(0);}
+    for(const auto& i:original)values[offset(i)]=1;
     for(int axis=0;axis<3;++axis){
         for(auto z=extent[4];z<=extent[5];++z)for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){
             if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};double value=0;
@@ -802,7 +1109,11 @@ Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& in
         values.swap(next);
     }
     Cells result;
-    for(auto z=extent[4];z<=extent[5];++z)for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};if(GetValidCell(image,i) && values[offset(i)]>=.5)result.insert(i);}
+    for(auto z=extent[4];z<=extent[5];++z)for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};
+#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
+        smoothDiagnosticValues.push_back({i,values[offset(i)]});
+#endif
+        if(GetValidCell(image,i) && values[offset(i)]>=.5)result.insert(i);}
     return result;
 }
 double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Point& c) {
@@ -910,7 +1221,9 @@ DataProvenance GetOperationProvenance(const RoiOperationRequest& request)
             if(p.crack){const auto& c=*p.crack;text<<"crack;"<<int(c.type)<<';'<<c.qualityThreshold<<';';if(c.indexBounds)values(*c.indexBounds);text<<';'<<(c.seedRoi?RevisionText(*c.seedRoi):"input");}}
         else if constexpr(std::is_same_v<T,RoiInvertParams>){operation="invert";text<<(p.domain?RevisionText(*p.domain):"source-domain");}
         else if constexpr(std::is_same_v<T,RoiClearParams>)operation="clear";
-        else if constexpr(std::is_same_v<T,RoiTransformParams>){operation=p.rasterize?"transform-resample":"transform-analytic";values(p.sourceToTarget);text<<';'<<(p.targetSource?RevisionText(*p.targetSource):"same-source");}
+        else if constexpr(std::is_same_v<T,RoiTransformParams>){operation=p.rasterize?"transform-resample":"transform-analytic";values(p.sourceToTarget);text<<';'<<(p.targetSource?RevisionText(*p.targetSource):"same-source");
+            if(p.labelPolicy!=RoiTransformLabelPolicy::BinaryOne || p.geometryPolicy!=RoiTransformGeometryPolicy::Legacy || p.domainPolicy!=RoiTransformDomainPolicy::Legacy)
+                text<<";transform-policy-v1;"<<int(p.labelPolicy)<<';'<<int(p.geometryPolicy)<<';'<<int(p.domainPolicy);}
         else {operation="mesh-selection";text<<int(p.mode)<<';'<<p.inward<<';'<<p.outward<<';'<<p.hasOrientation<<';';values(p.meshToSource);text<<';'<<RevisionText(p.mesh);}
     },request.params);
     return {"Host.Roi",operation,"3",text.str()};
@@ -923,6 +1236,7 @@ std::uint64_t HashDefinition(const RoiDefinition& d){
         if(p.mask){for(auto byte:p.mask->entityId.bytes)hash(byte);hash(p.mask->generation);}hash(p.labels.size());for(auto label:p.labels)hash(label);if(p.roundedRectangle){hash(std::uint64_t(0x726f756e64));hash(p.roundedRectangle->halfSize);hash(p.roundedRectangle->radius);}
         hash(p.contours.size());for(const auto& ring:p.contours){hash(ring.size());for(const auto& point:ring)hash(point);}hash(p.path.size());for(const auto& point:p.path)hash(point);
         const auto identity=reinterpret_cast<std::uintptr_t>(p.voxels.get());hash(identity);
+        if(!n.domainConstraints.empty()){hash(std::uint64_t(0x646f6d61696e));hash(n.domainConstraints.size());for(const auto& domain:n.domainConstraints){hash(domain.extent);hash(domain.sourceToIndex);hash(domain.validity.size());for(auto byte:domain.validity)hash(byte);}}
     }return h;
 }
 std::string PreparedSignature(const RoiOperationRequest& request,const RoiOperationResult& result){
@@ -1058,7 +1372,44 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Require(image->GetComponentCount()==1 && std::isfinite(params.range[0]) && std::isfinite(params.range[1]) && params.range[0]<=params.range[1],RoiError::InvalidRequest,"Invalid ROI gray range.");
                     const auto inRange=GrayRange(*image,params.range);
                     const bool floating=image->GetValueType()==ImageValueType::Float32 || image->GetValueType()==ImageValueType::Float64;
-                    Cells eligible;ForCells(*image,request,[&](const Index& i){if(target && !targetQuery.query->GetContains(GetPoint(grid,i)))return;if(floating)Require(std::isfinite(GetGray(*image,i)),RoiError::InvalidGeometry,"ROI gray domain contains undefined scalar values.");
+                    const bool targetCoversGrid=params.mode==RoiThresholdMode::Threshold && target && GetThresholdTargetCoversGrid(*image,request.source,target,*targetQuery.query);
+                    Cells targetMembers;
+                    const bool targetRuns=params.mode==RoiThresholdMode::Threshold && target && !targetCoversGrid
+                        && target->GetDefinition().nodes.size()==1 && target->GetDefinition().nodes.front().kind==RoiNodeKind::Primitive
+                        && target->GetDefinition().nodes.front().primitive.shape==RoiShape::VoxelSet
+                        && GetCellsFromRuns(*image,target,*targetQuery.query,request,targetMembers);
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                    if(targetRuns)++thresholdRunTargets;
+                    if(params.mode==RoiThresholdMode::Threshold && target && !targetCoversGrid && !targetRuns)++thresholdFallbackTargets;
+#endif
+                    const auto selected=[&](const Index& i){
+                        if(floating){const auto value=GetGray(*image,i);Require(std::isfinite(value),RoiError::InvalidGeometry,"ROI gray domain contains undefined scalar values.");
+                            return value>=params.range[0] && value<=params.range[1];}
+                        return inRange(i);
+                    };
+                    Cells eligible;
+                    if(targetRuns){
+                        // 已证明的成员行段与原 bounds 求交；仅扫描允许灰度，
+                        // 保留全允许域的有限性校验，不能因阈值不命中跳过 NaN。
+                        const auto range=GetCellExtent(grid,target->GetBounds());
+                        if(range)for(std::int64_t z=(*range)[4];z<=(*range)[5];++z)for(std::int64_t y=(*range)[2];y<=(*range)[3];++y){
+                            CheckCancel(request);
+                            for(const auto& run:targetMembers.GetRow({y,z})){
+                                auto first=run.second+1;
+                                for(auto x=run.first;x<=run.second;++x){if(!((x-run.first)%1024))CheckCancel(request);
+                                    if(selected({x,y,z})){if(first>run.second)first=x;}
+                                    else if(first<=run.second){eligible.InsertRun({first,y,z},x-1);first=run.second+1;}
+                                }
+                                if(first<=run.second)eligible.InsertRun({first,y,z},run.second);
+                            }
+                        }
+                    }else ForCells(*image,request,[&](const Index& i){if(target && !targetCoversGrid){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                            ++thresholdScanQueries;
+#endif
+                            if(!targetQuery.query->GetContains(GetPoint(grid,i)))return;}
+                        if(floating){const bool match=selected(i);
+                            if(params.mode==RoiThresholdMode::Threshold && match)Insert(eligible,i,request);return;}
                         // 保留全允许域的有限灰度校验；生长不再保存整域 eligible 副本。
                         if(params.mode==RoiThresholdMode::Threshold && inRange(i))Insert(eligible,i,request);},target?std::optional<std::array<double,6>>(target->GetBounds()):std::nullopt);
                     if (params.mode==RoiThresholdMode::SeedGrow) {
@@ -1077,13 +1428,62 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         eligible=std::move(grown);
                     }add(GetVoxelDefinition(request.source,eligible));
                 } else if constexpr (std::is_same_v<T,RoiTransformParams>) {
+                    Require((params.labelPolicy==RoiTransformLabelPolicy::BinaryOne || params.labelPolicy==RoiTransformLabelPolicy::PreserveSourceLabels)
+                        && (params.geometryPolicy==RoiTransformGeometryPolicy::Legacy || params.geometryPolicy==RoiTransformGeometryPolicy::ReencodeRepresentableV1)
+                        && (params.domainPolicy==RoiTransformDomainPolicy::Legacy || params.domainPolicy==RoiTransformDomainPolicy::InverseMappedSourceV1),RoiError::InvalidRequest,"Unknown ROI transform policy.");
                     Require(target!=nullptr,RoiError::MissingInput,"ROI target is required.");const auto inverse=Invert(params.sourceToTarget);
+                    if(params.labelPolicy!=RoiTransformLabelPolicy::BinaryOne || params.geometryPolicy!=RoiTransformGeometryPolicy::Legacy || params.domainPolicy!=RoiTransformDomainPolicy::Legacy){
+                        RoiPrimitive matrixProbe;matrixProbe.localToSource=params.sourceToTarget;
+                        Require(RoiEvaluator::GetDefinitionError({request.source,{{RoiNodeKind::Primitive,matrixProbe}}})==RoiError::None
+                            && std::all_of(inverse.begin(),inverse.end(),[](double value){return std::isfinite(value);}),RoiError::InvalidGeometry,"ROI transform is numerically singular (scaled pivot <= 1e-12) or has a non-finite inverse.");
+                    }
                     const auto targetRef=params.targetSource.value_or(request.source);
                     const auto targetData=graph.view->GetData(targetRef);
                     const auto* targetImage=targetData ? dynamic_cast<const ImageGrid3DPayload*>(targetData->payload.get()):nullptr;
                     Require(targetImage && targetImage->GetValid(),RoiError::SourceMismatch,"ROI target source is not an image.");
-                    if(!params.rasterize)add(TransformAnalytic(target->GetDefinition(),*image,targetRef,params.sourceToTarget));
-                    else{Cells cells;ForCells(*targetImage,request,[&](const Index& i){if (targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)))) Insert(cells,i,request);});add(GetVoxelDefinition(targetRef,cells));}
+                    if(!params.rasterize)add(TransformAnalytic(target->GetDefinition(),*image,targetRef,params.sourceToTarget,params,request));
+                    else if(params.labelPolicy==RoiTransformLabelPolicy::BinaryOne && params.domainPolicy==RoiTransformDomainPolicy::Legacy
+                        && std::none_of(target->GetDefinition().nodes.begin(),target->GetDefinition().nodes.end(),[](const auto& node){return !node.domainConstraints.empty();})){Cells cells;
+                        if(GetTransformIdentityCells(*image,*targetImage,target,*targetQuery.query,params,request,cells)){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                            ++transformIdentityTargets;
+#endif
+                        }else{const auto bounds=GetTransformRunBounds(*image,*targetImage,target,params);
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                            if(bounds)++transformBoundedTargets;else ++transformFallbackTargets;
+#endif
+                            ForCells(*targetImage,request,[&](const Index& i){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                                ++transformScanQueries;
+#endif
+                                if(targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i))))Insert(cells,i,request);},bounds);
+                        }add(GetVoxelDefinition(targetRef,cells));}
+                    else if(params.labelPolicy==RoiTransformLabelPolicy::BinaryOne){Cells cells;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                        ++transformFallbackTargets;
+#endif
+                        ForCells(*targetImage,request,[&](const Index& i){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                            ++transformScanQueries;
+#endif
+                            if (targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)))) Insert(cells,i,request);});add(GetVoxelDefinition(targetRef,cells));}
+                    else{
+                        // 保标签模式逐点采样，不使用只存二值区间的快路。
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                        ++transformFallbackTargets;
+#endif
+                        const auto query=RoiEvaluator::GetLabelQuery(target);Require(query!=nullptr,RoiError::Unavailable,"ROI label query preparation failed.");
+                        std::vector<RoiVoxelRun> runs;
+                        ForCells(*targetImage,request,[&](const Index& i){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                            ++transformScanQueries;
+#endif
+                            const auto label=query->GetLabel(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)));if(!label)return;
+                            Require(label<=std::numeric_limits<std::uint32_t>::max(),RoiError::UnsupportedRoi,"SourceLabelWidth: sampled label exceeds UINT32_MAX.");
+                            if(!runs.empty() && runs.back().first[1]==i[1] && runs.back().first[2]==i[2] && std::int64_t(runs.back().last)+1==i[0] && runs.back().label==label)runs.back().last=static_cast<int>(i[0]);
+                            else runs.push_back({{static_cast<int>(i[0]),static_cast<int>(i[1]),static_cast<int>(i[2])},static_cast<int>(i[0]),static_cast<std::uint32_t>(label)});
+                        });add(GetVoxelDefinition(targetRef,std::make_shared<const RoiVoxelSet>(std::move(runs))));
+                    }
                 } else if constexpr (std::is_same_v<T,RoiMeshParams>) {
                     Require(std::isfinite(params.inward) && std::isfinite(params.outward) && params.inward>=0 && params.outward>=0,RoiError::InvalidRequest,"Invalid ROI surface layer thickness.");
                     const auto data=graph.view->GetData(params.mesh);const auto* mesh=data ? dynamic_cast<const SurfaceMeshPayload*>(data->payload.get()):nullptr;
