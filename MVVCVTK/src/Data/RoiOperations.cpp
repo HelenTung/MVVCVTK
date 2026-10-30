@@ -1602,9 +1602,15 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Require((params.mode!=RoiMeshMode::Interior && !params.hasOrientation) || closed,RoiError::InvalidGeometry,"An open surface cannot define a reliable interior.");
                     Cells cells;const Point ray{1,0.3713906763541037,0.529173652};std::vector<double> hits;
                     ForCells(*image,request,[&](const Index& index){
-                        const auto p=GetPoint(grid,index);const double distance=spatial->GetDistance(p,request);spatial->GetHits(p,ray,hits,request);
+                        const auto p=GetPoint(grid,index);
+                        double distance=params.mode==RoiMeshMode::Interior?INFINITY:spatial->GetDistance(p,request);
+                        spatial->GetHits(p,ray,hits,request);
                         std::sort(hits.begin(),hits.end());hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<=1e-10*std::max({1.0,std::abs(a),std::abs(b)});}),hits.end());
-                        const bool inside=hits.size()%2!=0 || distance==0;
+                        // Odd ray parity already proves Interior membership. Even parity
+                        // retains the original distance==0 surface-point rule.
+                        const bool odd=hits.size()%2!=0;
+                        if(params.mode==RoiMeshMode::Interior && !odd)distance=spatial->GetDistance(p,request);
+                        const bool inside=odd || distance==0;
                         const bool selected=params.mode==RoiMeshMode::Interior ? inside:distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
                         if (selected && (!target || targetQuery.query->GetContains(p))) Insert(cells,index,request);
                     },bounds);add(GetVoxelDefinition(request.source,cells));
