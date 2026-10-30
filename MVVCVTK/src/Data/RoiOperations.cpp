@@ -811,6 +811,57 @@ RoiPrimitive GetAdaptiveInitial(const RoiReadSnapshot& input,const RoiAdaptivePa
     Require(input && input->GetDefinition().nodes.size()==1 && input->GetDefinition().nodes.front().kind==RoiNodeKind::Primitive,RoiError::MissingInput,"Adaptive tools need one explicit initial primitive.");
     return input->GetDefinition().nodes.front().primitive;
 }
+// 矩形分类：每点只读一次；按 isoValue 切连续前景子 run，Cells::InsertRun 批量插入。
+// 判据与 GrayRange 的整数 ceil/floor 语义、浮点比较完全一致。
+template<class T> void ClassifyRectangleCellsTyped(const ImageGrid3DPayload& image,const Cells& cells,double isoValue,Cells& protectedCells,std::size_t& visited,const RoiOperationRequest& request){
+    const auto low=std::ceil(isoValue),high=std::floor(std::numeric_limits<double>::max());
+    const auto upperExclusive=std::ldexp(1.,std::numeric_limits<T>::digits);
+    const auto minimum=std::is_signed_v<T>?-upperExclusive:0.;
+    if(low>high || high<minimum || low>=upperExclusive)return;
+    const T first=low<=minimum?std::numeric_limits<T>::lowest():static_cast<T>(low);
+    const T last=high>=upperExclusive?std::numeric_limits<T>::max():static_cast<T>(high);
+    const auto& grid=image.GetGeometry();
+    for(const auto& row:cells.GetRows())for(const auto& run:row.second){
+        std::optional<std::int64_t> start;
+        for(std::int64_t x=run.first;x<=run.second;++x){
+            if(!(visited++%1024))CheckCancel(request);
+            Index index{};index[0]=x;index[1]=row.first[0];index[2]=row.first[1];
+            const auto value=ReadInteger<T>(image.GetValues()->data()+GetOffset(grid,index)*sizeof(T));
+            Require(std::isfinite(static_cast<double>(value)),RoiError::InvalidGeometry,"Adaptive domain has undefined gray values.");
+            const bool selected=value>=first && value<=last;
+            if(selected){if(!start)start=x;}else if(start){protectedCells.InsertRun({*start,row.first[0],row.first[1]},x-1);start.reset();}
+        }
+        if(start)protectedCells.InsertRun({*start,row.first[0],row.first[1]},run.second);
+    }
+}
+void ClassifyRectangleCellsFloat(const ImageGrid3DPayload& image,const Cells& cells,double isoValue,Cells& protectedCells,std::size_t& visited,const RoiOperationRequest& request){
+    const auto& grid=image.GetGeometry();
+    for(const auto& row:cells.GetRows())for(const auto& run:row.second){
+        std::optional<std::int64_t> start;
+        for(std::int64_t x=run.first;x<=run.second;++x){
+            if(!(visited++%1024))CheckCancel(request);
+            Index index{};index[0]=x;index[1]=row.first[0];index[2]=row.first[1];
+            const auto gray=GetGray(image,index);
+            Require(std::isfinite(gray),RoiError::InvalidGeometry,"Adaptive domain has undefined gray values.");
+            const bool selected=gray>=isoValue && gray<=std::numeric_limits<double>::max();
+            if(selected){if(!start)start=x;}else if(start){protectedCells.InsertRun({*start,row.first[0],row.first[1]},x-1);start.reset();}
+        }
+        if(start)protectedCells.InsertRun({*start,row.first[0],row.first[1]},run.second);
+    }
+}
+void ClassifyRectangleCells(const ImageGrid3DPayload& image,const Cells& cells,double isoValue,Cells& protectedCells,std::size_t& visited,const RoiOperationRequest& request){
+    switch(image.GetValueType()){
+    case ImageValueType::Int8:ClassifyRectangleCellsTyped<std::int8_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    case ImageValueType::UInt8:ClassifyRectangleCellsTyped<std::uint8_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    case ImageValueType::Int16:ClassifyRectangleCellsTyped<std::int16_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    case ImageValueType::UInt16:ClassifyRectangleCellsTyped<std::uint16_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    case ImageValueType::Int32:ClassifyRectangleCellsTyped<std::int32_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    case ImageValueType::UInt32:ClassifyRectangleCellsTyped<std::uint32_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    case ImageValueType::Int64:ClassifyRectangleCellsTyped<std::int64_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    case ImageValueType::UInt64:ClassifyRectangleCellsTyped<std::uint64_t>(image,cells,isoValue,protectedCells,visited,request);break;
+    default:ClassifyRectangleCellsFloat(image,cells,isoValue,protectedCells,visited,request);break;
+    }
+}
 Cells GetAdaptiveRectangleStep(const Cells& cells,const Cells& protectedCells,const RoiOperationRequest& request){
     Cells next;std::size_t visited=0;
     for(const auto& row:cells.GetRows()){
@@ -855,8 +906,7 @@ Cells GetAdaptiveRectangle(const DataGraphSnapshot& graph,const ImageGrid3DPaylo
         const double scale=std::abs(column[axis]);Require(scale>0 && !used[axis],RoiError::UnsupportedRoi,"Rectangle must be parallel to the source grid.");used[axis]=true;
         for(int r=0;r<3;++r)if(std::size_t(r)!=axis)Require(std::abs(column[r])<=scale*1e-10,RoiError::UnsupportedRoi,"Rectangle must be parallel to the source grid.");}
     auto cells=GetCells(image,preview.roi,request);Cells protectedCells;std::size_t visited=0;
-    const auto foreground=GrayRange(image,{params.isoValue,std::numeric_limits<double>::max()});
-    for(const auto& i:cells){if(!(visited++%1024))CheckCancel(request);const auto gray=GetGray(image,i);Require(std::isfinite(gray),RoiError::InvalidGeometry,"Adaptive domain has undefined gray values.");if(foreground(i))protectedCells.insert(i);}
+    ClassifyRectangleCells(image,cells,params.isoValue,protectedCells,visited,request);
     if(params.voidSizeVoxels>=1){
         // 同步桥接两端均为材料的暗游程；缺失体素数须<=Void。只读原前景，
         // 不让本轮新桥接点连锁封闭更大的开口，也不将Void量化为核半径。
