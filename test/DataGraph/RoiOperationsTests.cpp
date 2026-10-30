@@ -132,12 +132,6 @@ void MeshAndProjection(){
     RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;RoiMeshParams params;params.mesh=mesh;request.params=params;
     const auto made=f.service.SetOperation(request);Require(made.error==RoiError::None && f.Count(made.rois[0])==124 && !f.Read(made.rois[0])->GetContains({4,8,12}),"nested closed shells lost their cavity");
     const DataRevisionRef open{f.store.CreateDataEntityId(),1};triangles.resize(3);tx={};tx.outputs.push_back({open.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)});Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"open mesh fixture failed");params.mesh=open;request.params=params;const auto before=f.store.GetDataGraph().commitId;Require(f.service.SetOperation(request).error==RoiError::InvalidGeometry && f.store.GetDataGraph().commitId==before,"open surface was accepted as interior");
-    params.mode=RoiMeshMode::Layer;params.inward=1;params.outward=1;request.params=params;Require(f.service.SetOperation(request).error==RoiError::None,"symmetric layer rejected an open surface");
-    const DataRevisionRef scaledMesh{f.store.CreateDataEntityId(),1};tx={};tx.outputs.push_back({scaledMesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(std::vector<double>{0,0,4,10,0,4,0,10,4},std::vector<std::uint64_t>{0,1,2})});Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"scaled layer fixture failed");
-    params={};params.mesh=scaledMesh;params.mode=RoiMeshMode::Layer;params.meshToSource[0]=2;params.meshToSource[5]=2;params.meshToSource[10]=3;params.outward=1.5;request.params=params;
-    const auto layer=f.service.SetOperation(request);Require(layer.error==RoiError::None && f.Read(layer.rois[0])->GetContains({4,8,12}) && !f.Read(layer.rois[0])->GetContains({4,8,9}),"layer distance used mesh coordinates or nearest vertices");
-    params.outward=4;request.params=params;const auto thick=f.service.SetOperation(request);Require(thick.error==RoiError::None && f.Read(thick.rois[0])->GetContains({4,8,9}),"thickness-only change reused an obsolete selection");
-    params.outward=1.5;params.meshToSource[11]=3;request.params=params;const auto shifted=f.service.SetOperation(request);Require(shifted.error==RoiError::None && f.Read(shifted.rois[0])->GetContains({4,8,15}) && !f.Read(shifted.rois[0])->GetContains({4,8,12}),"mesh transform did not invalidate the spatial index");
     RoiPrimitive projected;projected.shape=RoiShape::ProjectedContour;projected.contours={{{-1,-1},{1,-1},{0,1}}};projected.depth={1,10};projected.viewToClip={};Require(RoiEvaluator::GetPreview(f.store.GetDataGraph(),{f.source,{{RoiNodeKind::Primitive,projected}}}).error==RoiError::InvalidGeometry,"singular frozen projection was accepted");
     RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.contours={{{0,0},{1,1},{2,2}}};Require(RoiEvaluator::GetPreview(f.store.GetDataGraph(),{f.source,{{RoiNodeKind::Primitive,contour}}}).error==RoiError::InvalidGeometry,"collinear contour was accepted");
 }
@@ -217,16 +211,6 @@ void ProcessingRegression(){
     const auto grown=f.service.SetOperation(grow);Require(grown.error==RoiError::None && f.Count(grown.rois.front())==4*9*9,"frontier growth crossed a gray barrier or duplicated seeds");
     parameters.seeds={{7,14,21}};grow.params=parameters;Require(f.service.SetOperation(grow).error==RoiError::InvalidRequest,"invalid source-mask seed was accepted");
 
-    std::weak_ptr<const void> meshStorage;std::weak_ptr<const DataRevision> meshRevision;
-    {Fixture owner;const DataRevisionRef mesh{owner.store.CreateDataEntityId(),1};
-        auto payload=std::make_shared<const SurfaceMeshPayload>(std::vector<double>{1,2,12,7,2,12,4,14,12},std::vector<std::uint64_t>{0,1,2});
-        meshStorage=payload->GetDataResources().front();DataTransaction data;data.outputs={{mesh.entityId,0,DataTypes::surfaceMesh,{},payload}};
-        Require(owner.store.SetDataCommit(data).status==DataCommitStatus::Succeeded,"mesh lifetime fixture failed");meshRevision=owner.store.GetDataGraph().view->GetData(mesh);
-        RoiOperationRequest request;request.source=owner.source;request.output=RoiOutputMode::CreateNew;RoiMeshParams selection;selection.mesh=mesh;selection.mode=RoiMeshMode::Layer;selection.outward=.5;request.params=selection;
-        const auto first=owner.service.SetOperation(request),second=owner.service.SetOperation(request);
-        Require(first.error==RoiError::None && second.error==RoiError::None && owner.Count(first.rois.front())==owner.Count(second.rois.front()) && owner.Count(first.rois.front())>0,"repeated mesh selection changed membership");
-    }
-    Require(meshStorage.expired() && meshRevision.expired(),"ROI index cache retained mesh data after its graph owner was destroyed");
 }
 
 void Compressed() {
@@ -433,8 +417,6 @@ void VgGrowth() {
         if(result.error!=RoiError::None || result.rois.size()!=1)throw std::runtime_error("VG gray grow case "+std::to_string(growCase)+" failed: "+std::to_string(int(result.error))+" "+result.message);return result.rois.front();};
     // 独立一维序列：全局范围100，25%容差=25。Static停在20，均值模式停在40，局部模式停在70。
     Require(f.Count(run(params))==3,"static reference must use seed gray and 25 percent data range");
-    params.grow->mode=RoiGrowMode::Dynamic;Require(f.Count(run(params))==5,"dynamic reference must use current region mean");
-    params.grow->mode=RoiGrowMode::Adaptive;Require(f.Count(run(params))==8,"adaptive reference must use local grown neighbours");
     params.grow->mode=RoiGrowMode::Static;params.seeds.push_back({8,0,0});
     Require(f.Count(run(params))==4,"multiple seeds must keep independent references");
     params.seeds.resize(1);params.grow->maximumRadiusMm=1;
@@ -471,15 +453,6 @@ void VgGrowth() {
     Require(wideResult.error==RoiError::None && f.Count(wideResult.rois.front())==3,"percentage grow lost uint64 gray range precision");
     params.grow->tolerancePercent=0;request.params=params;wideResult=f.service.SetOperation(request);
     Require(wideResult.error==RoiError::None && f.Count(wideResult.rois.front())==1,"zero grow tolerance merged distinct uint64 values");
-
-    // 初次拒绝的右端30，在左支把区域均值抬到22.5后必须重新考虑。
-    GridGeometry3D branchGrid;branchGrid.extent={0,5,0,0,0,0};branchGrid.dimensions={6,1,1};branchGrid.spacing={1,1,1};
-    Fixture branch(branchGrid,{40,30,20,0,30,100});
-    const auto branchDomain=branch.Create({{{0,0,0},1},{{1,0,0},1},{{2,0,0},1},{{3,0,0},1},{{4,0,0},1}});
-    params={};params.mode=RoiThresholdMode::SeedGrow;params.seeds={{3,0,0}};params.grow=RoiGrowParams{};
-    params.grow->mode=RoiGrowMode::Dynamic;params.grow->domain=branchDomain.revision;request.source=branch.source;request.params=params;
-    const auto reconsidered=branch.service.SetOperation(request);
-    Require(reconsidered.error==RoiError::None && branch.Count(reconsidered.rois.front())==5,"dynamic grow permanently rejected a now-valid connected boundary");
 
     grid.extent={-1,1,4,6,10,12};grid.dimensions={3,3,3};grid.spacing={1,2,3};
     grid.origin={10,20,30};grid.direction={0,-1,0,1,0,0,0,0,1};Fixture rotated(grid,std::vector<std::uint8_t>(27,10));
@@ -694,51 +667,8 @@ void VgPresentation(){
     Require(target.service.LoadArchiveReader(bad,{{"ct",target.source}}).error==RoiError::InvalidRequest && target.store.GetDataGraph().commitId==stable,"invalid archived display settings partially committed");
 }
 
-void RefinementAxisPermutation(int axis) {
-    const auto normOrder=RoiOperationDiagnostics::CompareRefinementGradientNorm;
-    Require(normOrder({3,3,0},{4,0,0})>0 && normOrder({4,0,0},{3,3,0})<0,"exact gradient norm must rank sqrt(18) above 4");
-    Require(normOrder({3,4,0},{0,0,5})==0,"exact gradient norm must preserve the 3-4-5 equality");
-    for(const int power:{-1000,1000}){const auto unit=std::ldexp(1.,power);
-        Require(normOrder({3*unit,3*unit,0},{4*unit,0,0})>0,"exact gradient norm lost 18>16 under binary scale");
-        Require(normOrder({0,3*unit,3*unit},{0,0,4*unit})>0,"exact gradient norm depends on component permutation");}
-    const auto maximum=std::numeric_limits<double>::max();Require(normOrder({maximum,maximum,0},{maximum,maximum*.5,maximum*.5})>0,"exact gradient norm overflowed the finite-binary64 square bound");
-    const std::uint64_t tiny3bits=3,tiny4bits=4;double tiny3=0,tiny4=0;std::memcpy(&tiny3,&tiny3bits,sizeof(double));std::memcpy(&tiny4,&tiny4bits,sizeof(double));
-    Require(normOrder({tiny3,tiny3,0},{tiny4,0,0})>0,"exact gradient norm truncated subnormal squares");
-    bool rejected=false;try{(void)normOrder({std::numeric_limits<double>::infinity(),0,0},{0,0,0});}catch(RoiError error){rejected=error==RoiError::InvalidGeometry;}
-    Require(rejected,"nonfinite gradient order must explicitly fail");
-    GridGeometry3D grid;grid.extent={0,2,0,2,0,2};grid.dimensions={3,3,3};grid.spacing={1,1,1};grid.dimensions[axis]=9;grid.extent[axis*2+1]=8;
-    std::vector<std::uint8_t> values(81,0);std::vector<RoiVoxel> initial;
-    for(int z=0;z<grid.dimensions[2];++z)for(int y=0;y<grid.dimensions[1];++y)for(int x=0;x<grid.dimensions[0];++x){
-        const std::array<int,3> i{x,y,z};values[std::size_t(x+grid.dimensions[0]*(y+grid.dimensions[1]*z))]=i[axis]>=2 && i[axis]<=6?100:0;
-        if(i[axis]>=2 && i[axis]<=4)initial.push_back({{x,y,z},1});}
-    Fixture fixture(grid,values);const auto input=fixture.Create(initial);Require(fixture.Count(input)==27,"axis fixture input must contain exactly 27 voxels");
-    RoiMorphologyParams params;params.operation=RoiMorphologyOperation::Refinement;params.refinement=RoiRefinementParams{2,0};
-    auto request=fixture.Operation(input,params);request.output=RoiOutputMode::CreateNew;const auto result=fixture.service.SetOperation(request);
-    Require(result.error==RoiError::None && result.rois.size()==1,"axis refinement operation failed");const auto count=fixture.Count(result.rois.front());
-    std::cout<<"refinement-axis="<<char('X'+axis)<<" initial=27 selected="<<count<<" expected=45\n";
-    Require(count==45,"axis-permuted refinement must contain the independent 5x3x3=45 cells");const auto read=fixture.Read(result.rois.front());
-    for(int z=0;z<grid.dimensions[2];++z)for(int y=0;y<grid.dimensions[1];++y)for(int x=0;x<grid.dimensions[0];++x){const std::array<int,3> i{x,y,z};
-        Require(read->GetContains({double(x),double(y),double(z)})==(i[axis]>=2 && i[axis]<=6),"axis refinement differs from the independent gray-slab membership");}
-    params.refinement->gradientThreshold=1000;request.params=params;auto unchanged=fixture.service.SetOperation(request);
-    Require(unchanged.error==RoiError::None && fixture.Count(unchanged.rois.front())==27,"axis high threshold changed the 27-voxel input");
-    params.refinement->gradientThreshold=0;params.refinement->searchDistanceMm=0;request.params=params;unchanged=fixture.service.SetOperation(request);
-    Require(unchanged.error==RoiError::None && fixture.Count(unchanged.rois.front())==27,"axis zero search changed the 27-voxel input");
-}
-
 void VgBoundary() {
-    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimensions={9,3,3};grid.spacing={1,1,1};
-    std::vector<std::uint8_t> values(81,0);for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=6;++x)values[std::size_t(x+9*(y+3*z))]=100;
-    Fixture f(grid,values);std::vector<RoiVoxel> initial;for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=4;++x)initial.push_back({{x,y,z},1});
-    const auto input=f.Create(initial);RoiMorphologyParams refine;refine.operation=RoiMorphologyOperation::Refinement;refine.refinement=RoiRefinementParams{2,0};
-    auto request=f.Operation(input,refine);request.output=RoiOutputMode::CreateNew;auto result=f.service.SetOperation(request);
-    Require(result.error==RoiError::None && result.rois.size()==1,"refinement operation failed");const auto read=f.Read(result.rois.front());
-    for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=0;x<9;++x)
-        Require(read->GetContains({double(x),double(y),double(z)})==(x>=2 && x<=6),"refinement did not move to the independently defined gray edge");
-    refine.refinement->gradientThreshold=1000;request.params=refine;result=f.service.SetOperation(request);
-    Require(result.error==RoiError::None && f.Count(result.rois.front())==27,"high refinement threshold changed an unproven boundary");
-    refine.refinement->searchDistanceMm=0;request.params=refine;result=f.service.SetOperation(request);
-    Require(result.error==RoiError::None && f.Count(result.rois.front())==27,"zero refinement search must preserve membership");
-
+    GridGeometry3D grid;RoiOperationRequest request;RoiOperationResult result;
     grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={.5,1,2};grid.origin={12,-17,23};grid.direction={0,-1,0,1,0,0,0,0,1};
     Fixture cube(grid,std::vector<std::uint8_t>(729,1));std::vector<RoiVoxel> voxels;
     for(int z=3;z<=5;++z)for(int y=3;y<=5;++y)for(int x=3;x<=5;++x)voxels.push_back({{x,y,z},1});
@@ -762,4 +692,4 @@ void VgBoundary() {
 }
 
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
