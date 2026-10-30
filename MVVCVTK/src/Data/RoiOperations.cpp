@@ -18,6 +18,7 @@
 #include <climits>
 #include <deque>
 #include <map>
+#include <unordered_map>
 #include <set>
 #include <stdexcept>
 #include <mutex>
@@ -725,6 +726,209 @@ std::vector<DataRevisionRef> GetThresholdInputs(const RoiThresholdParams& params
     if(params.crack && params.crack->seedRoi)refs.push_back(*params.crack->seedRoi);
     return refs;
 }
+// ---- Static grow: row/run path ------------------------------------------------
+// Only inputs that can be reproduced exactly as index-space row runs take this
+// path. Anything else (composites, other primitives, rotated boxes, domain
+// constraints, non-identity grids) keeps the original per-voxel BFS unchanged.
+using GrowRuns=std::vector<std::pair<std::int64_t,std::int64_t>>;
+struct GrowRowSource final {
+    enum class Kind : std::uint8_t { Whole, Voxel, Box } kind=Kind::Whole;
+    std::shared_ptr<const RoiVoxelSet> voxels;
+    std::vector<std::uint64_t> labels;
+    std::array<std::int64_t,6> range{};
+};
+struct GrowSpanSources final {
+    GrowRowSource target,domain;
+    std::vector<GrowRowSource> excluded;
+};
+void SetWholeRange(GrowRowSource& source,const GridGeometry3D& grid){
+    source.kind=GrowRowSource::Kind::Whole;
+    for(int a=0;a<3;++a){source.range[a*2]=grid.extent[a*2];source.range[a*2+1]=grid.extent[a*2+1];}
+}
+bool GetGrowBoxRange(const GridGeometry3D& grid,const RoiPrimitive& primitive,std::array<std::int64_t,6>& range){
+    if(primitive.shape!=RoiShape::Box || primitive.boundaryPolicy!=RoiBoundaryPolicy::Closed || primitive.mask || primitive.voxels || !primitive.labels.empty())return false;
+    const auto& m=primitive.localToSource;
+    if(m[12]!=0 || m[13]!=0 || m[14]!=0 || m[15]!=1)return false;
+    for(int a=0;a<3;++a){
+        if(!(m[a*4+a]>0) || !std::isnormal(m[a*4+a]) || !std::isnormal(1./m[a*4+a]))return false;
+        if(!(grid.spacing[a]>0) || !std::isnormal(grid.spacing[a]) || !std::isnormal(1./grid.spacing[a]))return false;
+        for(int b=0;b<3;++b)if(a!=b && m[a*4+b]!=0)return false;
+    }
+    Matrix inverse;if(!std::all_of(m.begin(),m.end(),[](double value){return std::isfinite(value);}))return false;
+    inverse=Invert(m);
+    for(auto value:inverse)if(!std::isfinite(value))return false;
+    const double edge=1+1e-12;
+    for(int a=0;a<3;++a){
+        const auto lo=std::int64_t(grid.extent[a*2]),hi=std::int64_t(grid.extent[a*2+1]);
+        const auto local=[&](std::int64_t x){Index i{};i[a]=x;for(int b=0;b<3;++b)if(b!=a)i[b]=grid.extent[b*2];
+            return Transform(inverse,GetPoint(grid,i))[a];};
+        const auto l0=local(lo),l1=local(hi);
+        if(!std::isfinite(l0) || !std::isfinite(l1) || l1<l0)return false;
+        // local() is the same expression the evaluator uses (diagonal matrix):
+        // monotone in the index, so the accepted band is one exact interval.
+        if(l1<-edge || l0>edge){range[a*2]=1;range[a*2+1]=0;continue;}
+        std::int64_t first=lo,last=hi,left=lo,right=hi;
+        while(left<right){const auto mid=left+(right-left)/2;if(local(mid)>=-edge)right=mid;else left=mid+1;}
+        first=left;left=first;right=hi;
+        while(left<right){const auto mid=left+(right-left+1)/2;if(local(mid)<=edge)left=mid;else right=mid-1;}
+        last=left;range[a*2]=first;range[a*2+1]=last;
+    }
+    return true;
+}
+bool GetGrowRowSource(const ImageGrid3DPayload& image,const DataRevisionRef& source,const RoiReadSnapshot& read,GrowRowSource& out){
+    const auto& grid=image.GetGeometry();
+    if(!read){SetWholeRange(out,grid);return true;}
+    if(read->GetSource()!=source)return false;
+    const auto& definition=read->GetDefinition();
+    if(definition.source!=source || definition.nodes.size()!=1)return false;
+    if(std::any_of(definition.nodes.begin(),definition.nodes.end(),[](const auto& node){return !node.domainConstraints.empty();}))return false;
+    const auto& node=definition.nodes.front();
+    if(node.kind==RoiNodeKind::SourceDomain){SetWholeRange(out,grid);return true;}
+    if(node.kind!=RoiNodeKind::Primitive)return false;
+    const auto& primitive=node.primitive;
+    if(primitive.shape==RoiShape::VoxelSet && primitive.voxels && !primitive.mask){out.kind=GrowRowSource::Kind::Voxel;out.voxels=primitive.voxels;out.labels=primitive.labels;return true;}
+    if(primitive.shape==RoiShape::Box && GetGrowBoxRange(grid,primitive,out.range)){out.kind=GrowRowSource::Kind::Box;return true;}
+    return false;
+}
+bool CanGrowByRows(const ImageGrid3DPayload& image){
+    const auto& grid=image.GetGeometry();
+    if(grid.direction!=std::array<double,9>{1,0,0,0,1,0,0,0,1})return false;
+    for(int a=0;a<3;++a)if(!(grid.spacing[a]>0) || !std::isnormal(grid.spacing[a]) || !std::isnormal(1./grid.spacing[a]))return false;
+    return GetVoxelIndexRoundTrip(grid);
+}
+bool GetGrowSpanSources(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,const DataRevisionRef& source,
+    const RoiReadSnapshot& target,const RoiGrowParams& p,GrowSpanSources& out){
+    if(!CanGrowByRows(image))return false;
+    if(!GetGrowRowSource(image,source,target,out.target))return false;
+    if(p.domain){const auto read=GetRead(graph,*p.domain,source);if(!read || !GetGrowRowSource(image,source,read,out.domain))return false;}
+    else SetWholeRange(out.domain,image.GetGeometry());
+    out.excluded.clear();
+    for(const auto& ref:p.excludedRois){
+        const auto read=GetRead(graph,ref,source);
+        GrowRowSource row;if(!read || !GetGrowRowSource(image,source,read,row))return false;
+        out.excluded.push_back(std::move(row));
+    }
+    return true;
+}
+GrowRuns IntersectRuns(const GrowRuns& a,const GrowRuns& b){
+    GrowRuns result;std::size_t i=0,j=0;
+    while(i<a.size()&&j<b.size()){
+        const auto lo=std::max(a[i].first,b[j].first),hi=std::min(a[i].second,b[j].second);
+        if(lo<=hi){if(!result.empty()&&lo<=result.back().second+1)result.back().second=std::max(result.back().second,hi);else result.push_back({lo,hi});}
+        if(a[i].second<b[j].second)++i;else ++j;}
+    return result;
+}
+GrowRuns SubtractRuns(const GrowRuns& a,const GrowRuns& b){
+    GrowRuns result;std::size_t j=0;
+    for(const auto& span:a){
+        std::int64_t current=span.first;
+        while(j<b.size()&&b[j].second<current)++j;
+        for(std::size_t k=j;k<b.size()&&b[k].first<=span.second;++k){
+            if(b[k].first>current)result.push_back({current,b[k].first-1});
+            current=std::max(current,b[k].second+1);
+            if(current>span.second)break;}
+        if(current<=span.second)result.push_back({current,span.second});}
+    return result;
+}
+GrowRuns GetVoxelRowRuns(const GrowRowSource& source,std::int64_t y,std::int64_t z,std::int64_t low,std::int64_t high){
+    GrowRuns result;const auto& runs=source.voxels->GetRuns();
+    auto next=std::lower_bound(runs.begin(),runs.end(),std::array<std::int64_t,2>{y,z},
+        [](const RoiVoxelRun& run,const std::array<std::int64_t,2>& row){return std::array<std::int64_t,2>{run.first[1],run.first[2]}<row;});
+    for(;next!=runs.end() && next->first[1]==y && next->first[2]==z;++next){
+        if(!source.labels.empty() && std::find(source.labels.begin(),source.labels.end(),std::uint64_t(next->label))==source.labels.end())continue;
+        const auto first=std::max<std::int64_t>(std::int64_t(next->first[0]),low);
+        const auto last=std::min<std::int64_t>(std::int64_t(next->last),high);
+        if(first>last)continue;
+        if(!result.empty() && first<=result.back().second+1)result.back().second=std::max(result.back().second,last);
+        else result.push_back({first,last});}
+    return result;
+}
+GrowRuns GetSourceRowRuns(const GrowRowSource& source,std::int64_t y,std::int64_t z,std::int64_t low,std::int64_t high){
+    if(source.kind==GrowRowSource::Kind::Whole)return low<=high?GrowRuns{{low,high}}:GrowRuns{};
+    if(source.kind==GrowRowSource::Kind::Box){
+        if(y<source.range[2] || y>source.range[3] || z<source.range[4] || z>source.range[5])return {};
+        const auto first=std::max(low,source.range[0]),last=std::min(high,source.range[1]);
+        return first<=last?GrowRuns{{first,last}}:GrowRuns{};}
+    return GetVoxelRowRuns(source,y,z,low,high);
+}
+struct GrowRow final {
+    std::int64_t y=0,z=0;bool built=false;
+    GrowRuns accepted;
+    std::vector<std::uint8_t> reached;
+};
+void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& request,const RoiThresholdParams& params,
+    const GrowSpanSources& sources,const Index& start,const std::array<double,3>& seed,long double tolerance,Cells& result){
+    const auto& grow=*params.grow;
+    const auto& grid=image.GetGeometry();
+    const auto gx0=std::int64_t(grid.extent[0]),gx1=std::int64_t(grid.extent[1]);
+    const auto gy0=std::int64_t(grid.extent[2]),gy1=std::int64_t(grid.extent[3]);
+    const auto gz0=std::int64_t(grid.extent[4]),gz1=std::int64_t(grid.extent[5]);
+    const auto grayOffset=GetGrayOffsets(image,start);
+    const bool full=params.connectivity==RoiConnectivity::Full;
+    std::unordered_map<std::uint64_t,GrowRow> cache;
+    std::size_t scanned=0;
+    const auto rowKey=[](std::int64_t y,std::int64_t z){return (std::uint64_t(std::uint32_t(y))<<32)|std::uint32_t(z);};
+    const auto rowIntervals=[&](std::int64_t y,std::int64_t z){
+        auto runs=GetSourceRowRuns(sources.target,y,z,gx0,gx1);
+        runs=IntersectRuns(runs,GetSourceRowRuns(sources.domain,y,z,gx0,gx1));
+        for(const auto& excluded:sources.excluded)runs=SubtractRuns(runs,GetSourceRowRuns(excluded,y,z,gx0,gx1));
+        return runs;};
+    const auto getRow=[&](std::int64_t y,std::int64_t z)->GrowRow&{
+        const auto key=rowKey(y,z);const auto found=cache.find(key);
+        if(found!=cache.end())return found->second;
+        auto& row=cache[key];row.y=y;row.z=z;row.built=true;
+        const auto intervals=rowIntervals(y,z);
+        for(const auto& span:intervals){
+            std::int64_t currentFirst=1,currentLast=0;
+            for(std::int64_t x=span.first;x<=span.second;++x){
+                if(!(++scanned%1024))CheckCancel(request);
+                const Index i{x,y,z};
+                if(!GetValidCell(image,i))continue;
+                if(grow.slice && i[grow.slice->axis]!=grow.slice->index)continue;
+                if(grow.maximumRadiusMm){const auto point=GetPoint(grid,i);
+                    if(std::hypot(point[0]-seed[0],point[1]-seed[1],point[2]-seed[2])>*grow.maximumRadiusMm)continue;}
+                if(std::abs(grayOffset(i))>tolerance)continue;
+                if(currentLast+1==x)currentLast=x;
+                else{if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});currentFirst=x;currentLast=x;}}
+            if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});}
+        row.reached.assign(row.accepted.size(),0);
+        return row;};
+    struct Pending final {std::int64_t y,z;std::uint32_t run;};
+    std::deque<Pending> queue;
+    const auto seedRun=[&](std::int64_t y,std::int64_t z,std::int64_t x){
+        if(y<gy0||y>gy1||z<gz0||z>gz1)return;
+        auto& row=getRow(y,z);
+        for(std::uint32_t j=0;j<row.accepted.size();++j){
+            const auto& run=row.accepted[j];
+            if(run.first<=x && x<=run.second && !row.reached[j]){row.reached[j]=1;queue.push_back({y,z,j});}}};
+    // Seed neighbours seed the run frontier exactly as the per-voxel BFS would.
+    for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+        if(!dx&&!dy&&!dz)continue;
+        if(!full && std::abs(dx)+std::abs(dy)+std::abs(dz)!=1)continue;
+        seedRun(start[1]+dy,start[2]+dz,start[0]+dx);}
+    std::size_t pops=0;
+    while(!queue.empty()){
+        if(!(++pops%1024))CheckCancel(request);
+        const auto pending=queue.front();queue.pop_front();
+        const auto found=cache.find(rowKey(pending.y,pending.z));Require(found!=cache.end(),RoiError::Unavailable,"ROI grow span row vanished.");
+        const auto& home=found->second;const auto a=home.accepted[pending.run].first,b=home.accepted[pending.run].second;
+        for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy){
+            if(!dy&&!dz)continue;
+            if(!full && std::abs(dy)+std::abs(dz)!=1)continue;
+            const auto y=pending.y+dy,z=pending.z+dz;
+            if(y<gy0||y>gy1||z<gz0||z>gz1)continue;
+            auto& row=getRow(y,z);const auto margin=full?1:0;
+            for(std::uint32_t j=0;j<row.accepted.size();++j){
+                const auto& run=row.accepted[j];
+                if(a<=run.second+margin && run.first<=b+margin && !row.reached[j]){row.reached[j]=1;queue.push_back({y,z,j});}}}}
+    for(const auto& entry:cache){
+        const auto& row=entry.second;
+        for(std::uint32_t j=0;j<row.accepted.size();++j)if(row.reached[j]){
+            const auto& run=row.accepted[j];result.InsertRun({run.first,row.y,row.z},run.second);}}
+    // The seed is always a member once allowed(start) passed, even when its own
+    // gray is outside the band; inserting it also merges it with adjacent runs.
+    result.InsertRun(start,start[0]);
+}
 Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,
     const RoiReadSnapshot& target,const RoiThresholdParams& params,const RoiOperationRequest& request)
 {
@@ -747,6 +951,9 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     Require(std::isfinite(tolerance),RoiError::InvalidGeometry,"ROI grow tolerance overflows.");
     Matrix matrix=roiIdentityMatrix;for(int r=0;r<3;++r){for(int a=0;a<3;++a)matrix[r*4+a]=grid.direction[r*3+a]*grid.spacing[a];matrix[r*4+3]=grid.origin[r];}
     const auto inverse=Invert(matrix);const auto neighbours=GetNeighbours(params.connectivity);Cells result;
+    GrowSpanSources spanSources;
+    const bool span=p.mode==RoiGrowMode::Static && GetGrowSpanSources(graph,image,request.source,target,p,spanSources);
+    if(span)MVVCVTK_ROI_COUNT(growSpanRuns,1);else MVVCVTK_ROI_COUNT(growFallbackRuns,1);
     for(const auto& seed:params.seeds){
         CheckCancel(request);const auto position=Transform(inverse,seed);Index start{};
         for(int a=0;a<3;++a){const auto value=std::floor(position[a]+.5);Require(std::isfinite(value) && value>=INT_MIN && value<=INT_MAX,RoiError::InvalidGeometry,"ROI seed is invalid.");start[a]=static_cast<std::int64_t>(value);}
@@ -759,6 +966,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             return true;
         };
         Require(allowed(start),RoiError::InvalidRequest,"ROI seed is outside the grow domain.");
+        if(span){GrowByRows(image,request,params,spanSources,start,seed,tolerance,result);continue;}
         Cells grown;grown.insert(start);std::deque<Index> queue{start};std::set<Index> pending;
         const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;long double mean=seedGray;std::size_t count=1,visited=0,considered=0;
         const auto consider=[&](const Index& candidate){

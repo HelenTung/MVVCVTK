@@ -6,6 +6,7 @@ namespace RoiOperationDiagnostics {
 struct Counters final {
     std::size_t componentComparisons=0,componentSuccessorSteps=0,componentConsumedRuns=0;
     std::size_t clipRows=0,clipRuns=0,clipMaskValues=0,clipCheckpoints=0;
+    std::size_t growSpanRuns=0,growFallbackRuns=0;
 };
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 // 只供仓内测试核对精确模顺序，不属于安装头/API/SPI。
