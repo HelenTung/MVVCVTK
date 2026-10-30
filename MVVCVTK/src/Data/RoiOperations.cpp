@@ -1991,10 +1991,44 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     if (params.operation==RoiComponentOperation::FillHoles) {
                         std::array<int,6> extent=grid.extent;
                         if(cells.empty()){add(GetVoxelDefinition(request.source,cells));return;}
-                        for(int a=0;a<3;++a){std::int64_t low=INT_MAX,high=INT_MIN;for(const auto& i:cells){low=std::min(low,i[a]);high=std::max(high,i[a]);}extent[a*2]=static_cast<int>(std::max(std::int64_t(grid.extent[a*2]),low-1));extent[a*2+1]=static_cast<int>(std::min(std::int64_t(grid.extent[a*2+1]),high+1));}
+                        // Bounds from ordered rows/runs: same min/max as the old
+                        // three per-member passes without expanding every run.
+                        std::int64_t low[3]={INT_MAX,INT_MAX,INT_MAX},high[3]={INT_MIN,INT_MIN,INT_MIN};
+                        for(const auto& row:cells.GetRows()){
+                            if(row.second.empty())continue;
+                            low[1]=std::min(low[1],row.first[0]);high[1]=std::max(high[1],row.first[0]);
+                            low[2]=std::min(low[2],row.first[1]);high[2]=std::max(high[2],row.first[1]);
+                            low[0]=std::min(low[0],row.second.front().first);high[0]=std::max(high[0],row.second.back().second);
+                        }
+                        for(int a=0;a<3;++a){extent[a*2]=static_cast<int>(std::max(std::int64_t(grid.extent[a*2]),low[a]-1));extent[a*2+1]=static_cast<int>(std::min(std::int64_t(grid.extent[a*2+1]),high[a]+1));}
                         const auto inside=[&](const Index& i){for(int a=0;a<3;++a)if(i[a]<extent[a*2] || i[a]>extent[a*2+1])return false;return true;};
-                        Cells background;
-                        for(std::int64_t z=extent[4];z<=extent[5];++z)for(std::int64_t y=extent[2];y<=extent[3];++y){CheckCancel(request);for(std::int64_t x=extent[0];x<=extent[1];++x){Index i{int(x),int(y),int(z)};if(GetValidCell(*image,i) && !cells.count(i))Insert(background,i,request);}}
+                        // Complement runs per row: valid x-runs minus member runs.
+                        // With a validity mask the valid runs are built by a row scan;
+                        // without one the whole row is valid. No per-voxel map lookup.
+                        Cells background;const auto validity=image->GetValidityMask();
+                        const std::int64_t x0=extent[0],x1=extent[1];
+                        for(std::int64_t z=extent[4];z<=extent[5];++z)for(std::int64_t y=extent[2];y<=extent[3];++y){
+                            CheckCancel(request);
+                            std::vector<std::pair<std::int64_t,std::int64_t>> valid;
+                            if(!validity)valid.push_back({x0,x1});
+                            else{
+                                std::int64_t first=1,last=0;
+                                for(std::int64_t x=x0;x<=x1;++x){const Index i{x,y,z};
+                                    if((*validity)[GetOffset(grid,i)]){if(last+1==x)last=x;else{if(last>=first)valid.push_back({first,last});first=x;last=x;}}}
+                                if(last>=first)valid.push_back({first,last});
+                            }
+                            if(valid.empty())continue;
+                            const auto& members=cells.GetRow({y,z});std::size_t m=0;
+                            for(const auto& span:valid){
+                                std::int64_t current=span.first;
+                                while(m<members.size() && members[m].second<current)++m;
+                                for(std::size_t k=m;k<members.size() && members[k].first<=span.second;++k){
+                                    if(members[k].first>current)background.InsertRun({current,y,z},members[k].first-1);
+                                    current=std::max(current,members[k].second+1);
+                                    if(current>span.second)break;}
+                                if(current<=span.second)background.InsertRun({current,y,z},span.second);
+                            }
+                        }
                         const auto components=GetComponents(std::move(background),params.connectivity,request);
                         const auto neighbours=GetNeighbours(params.connectivity);
                         std::size_t visited=0;
