@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
 #include <sstream>
 #include <iomanip>
 #include <locale>
@@ -1130,7 +1133,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     ForCells(image,request,[&](const Index& i){if(!gray)gray=GetGrayOffsets(image,i);const auto value=gray(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"Crack data have undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
     const long double range=maximum-minimum;Require(std::isfinite(range),RoiError::InvalidGeometry,"Crack gray range overflows.");
     long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;if(p.type!=RoiCrackType::Free)queue.push_back(i);}
-    const auto coherence=[&](const Index& i){
+    const auto coherenceOld=[&](const Index& i){
         if(p.type==RoiCrackType::Free)return 1.;
         std::array<double,9> tensor{};
         for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){const auto near=Add(i,{x,y,z});if(!GetValidCell(image,near))continue;
@@ -1139,14 +1142,80 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         const auto values=GetTensorValues(tensor);if(values[2]==0)return 1.;
         return std::clamp(p.type==RoiCrackType::Planar?(values[2]-values[1])/values[2]:(values[1]-values[0])/values[2],0.,1.);
     };
-    const auto neighbours=GetNeighbours(params.connectivity);
     if(p.type==RoiCrackType::Free)return GetCrackSpanGrowth(image,grown,extent,params.connectivity,seedMean,range,p.qualityThreshold,gray,request);
-    Cells rejected;std::size_t visited=0;
-    while(!queue.empty()){if(!(visited++%128))CheckCancel(request);const auto current=queue.front();queue.pop_front();
-        for(const auto& offset:neighbours){const auto i=Add(current,offset);if(!allowed(i) || grown.count(i) || rejected.count(i))continue;
-            const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coherence(i));
-            if(cost<=p.qualityThreshold){grown.insert(i);queue.push_back(i);}else rejected.insert(i);}}
-    return grown;
+    // ---- 流式 z 切片 CCL 诊断原型（非 Free）----
+    const bool fullConn=params.connectivity==RoiConnectivity::Full;
+    const auto& gd=grid.dimensions;const std::size_t gx=std::size_t(gd[0]),gy=std::size_t(gd[1]);
+    const auto ex0=grid.extent[0],ey0=grid.extent[2];
+    struct SymEig { static std::array<double,3> Values(double a11,double a22,double a33,double a12,double a13,double a23){
+        const double p1=a12*a12+a13*a13+a23*a23;std::array<double,3> e{};
+        if(p1==0.0){e[0]=a11;e[1]=a22;e[2]=a33;}
+        else{const double q=(a11+a22+a33)/3.0;const double p2=(a11-q)*(a11-q)+(a22-q)*(a22-q)+(a33-q)*(a33-q)+2.0*p1;
+            const double pw=std::sqrt(p2/6.0);const double b11=(a11-q)/pw,b22=(a22-q)/pw,b33=(a33-q)/pw,b12=a12/pw,b13=a13/pw,b23=a23/pw;
+            const double r=(b11*(b22*b33-b23*b23)-b12*(b12*b33-b23*b13)+b13*(b12*b23-b22*b13))/2.0;
+            const double phi=std::acos(std::clamp(r,-1.0,1.0))/3.0;
+            e[2]=q+2.0*pw*std::cos(phi);e[0]=q+2.0*pw*std::cos(phi+2.0*3.14159265358979323846/3.0);e[1]=3.0*q-e[0]-e[2];}
+        for(auto& v:e)v=std::max(0.0,v);std::sort(e.begin(),e.end());return e;}};
+    const auto idx2=[&](std::size_t x,std::size_t y){return x+gx*y;};
+    std::map<std::int64_t,std::vector<double>> boxCache;
+    const auto gradSlice=[&](std::int64_t z){std::vector<double> g(3*gx*gy,0.0);
+        for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};
+            if(!GetValidCell(image,i))continue;const auto gg=GetGrayGradient(image,inverse,i);const auto t=idx2(x,y);g[3*t]=gg[0];g[3*t+1]=gg[1];g[3*t+2]=gg[2];}
+        return g;};
+    const auto boxSlice=[&](std::int64_t z)->const std::vector<double>&{
+        const auto found=boxCache.find(z);if(found!=boxCache.end())return found->second;
+        const auto g=gradSlice(z);std::vector<double> pp(6*gx*gy,0.0),qq(gx*gy,0.0),rr(gx*gy,0.0),out(6*gx*gy,0.0);
+        for(std::size_t t=0;t<gx*gy;++t){const double a=g[3*t],b=g[3*t+1],c=g[3*t+2];
+            pp[0*gx*gy+t]=a*a;pp[1*gx*gy+t]=a*b;pp[2*gx*gy+t]=a*c;pp[3*gx*gy+t]=b*b;pp[4*gx*gy+t]=b*c;pp[5*gx*gy+t]=c*c;}
+        for(int comp=0;comp<6;++comp){const auto* P=pp.data()+std::size_t(comp)*gx*gy;
+            for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){double v=P[idx2(x,y)];if(x>0)v+=P[idx2(x-1,y)];if(x+1<gx)v+=P[idx2(x+1,y)];qq[idx2(x,y)]=v;}
+            for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){double v=qq[idx2(x,y)];if(y>0)v+=qq[idx2(x,y-1)];if(y+1<gy)v+=qq[idx2(x,y+1)];rr[idx2(x,y)]=v;}
+            for(std::size_t t=0;t<gx*gy;++t)out[std::size_t(comp)*gx*gy+t]=rr[t];}
+        return boxCache.emplace(z,std::move(out)).first->second;};
+    const char* predEnv=std::getenv("R11_CCL_PRED");const bool fastPred=!(predEnv&&std::string(predEnv)=="old");
+    const auto coherenceFast=[&](std::size_t x,std::size_t y,std::int64_t z){
+        const auto& b0=boxSlice(z);const auto& bm=boxSlice(z-1);const auto& bp=boxSlice(z+1);const auto t=idx2(x,y);
+        double T[6];for(int c=0;c<6;++c)T[c]=b0[std::size_t(c)*gx*gy+t]+bm[std::size_t(c)*gx*gy+t]+bp[std::size_t(c)*gx*gy+t];
+        const auto v=SymEig::Values(T[0],T[3],T[5],T[1],T[2],T[4]);
+        if(v[2]==0)return 1.;return std::clamp(p.type==RoiCrackType::Planar?(v[2]-v[1])/v[2]:(v[1]-v[0])/v[2],0.,1.);};
+    std::vector<Index> seedList;for(const auto& row:grown.GetRows())for(const auto& run:row.second)for(auto x=run.first;x<=run.second;++x)seedList.push_back({x,row.first[0],row.first[1]});
+    std::vector<std::uint32_t> parent;
+    const auto findRoot=[&](std::uint32_t v){auto r=v;while(parent[r]!=r)r=parent[r];while(parent[v]!=v){const auto nx=parent[v];parent[v]=r;v=nx;}return r;};
+    const auto unite=[&](std::uint32_t a,std::uint32_t b){a=findRoot(a);b=findRoot(b);if(a!=b)parent[b]=a;};
+    struct RunRec {std::int64_t z,y,first,last;std::uint32_t id;};
+    std::vector<RunRec> allRuns;std::vector<std::vector<RunRec>> prevRows(gy),curRows(gy);
+    std::vector<std::uint32_t> seedRunIds;
+    const std::int64_t expand=fullConn?1:0;
+    for(std::int64_t z=std::int64_t(grid.extent[4]);z<=std::int64_t(grid.extent[5]);++z){
+        CheckCancel(request);
+        std::vector<std::uint8_t> pred(gx*gy,0);
+        for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){
+            const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};if(!allowed(i))continue;
+            const auto coh=fastPred?coherenceFast(x,y,z):coherenceOld(i);
+            const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coh);
+            pred[idx2(x,y)]=cost<=p.qualityThreshold?1:0;}
+        for(const auto& s:seedList)if(s[2]==z){pred[idx2(std::size_t(s[0]-ex0),std::size_t(s[1]-ey0))]=1;}
+        for(auto& r:curRows)r.clear();
+        for(std::size_t y=0;y<gy;++y){
+            std::size_t x=0;
+            while(x<gx){if(!pred[idx2(x,y)]){++x;continue;}const std::size_t s0=x;while(x+1<gx&&pred[idx2(x+1,y)])++x;
+                const std::uint32_t id=std::uint32_t(parent.size());parent.push_back(id);
+                const RunRec rec{z,std::int64_t(y),std::int64_t(s0)+ex0,std::int64_t(x)+ex0,id};
+                allRuns.push_back(rec);curRows[y].push_back(rec);
+                for(int dy:{-1,1}){const auto ny=std::int64_t(y)+dy;if(ny<0||ny>=std::int64_t(gy))continue;
+                    for(const auto& o:curRows[std::size_t(ny)])if(o.first<=rec.last+expand&&rec.first<=o.last+expand)unite(id,o.id);}
+                if(fullConn){for(int dy:{-1,0,1}){const auto ny=std::int64_t(y)+dy;if(ny<0||ny>=std::int64_t(gy))continue;
+                    for(const auto& o:prevRows[std::size_t(ny)])if(o.first<=rec.last+expand&&rec.first<=o.last+expand)unite(id,o.id);}}
+                else{for(const auto& o:prevRows[y])if(o.first<=rec.last&&rec.first<=o.last)unite(id,o.id);}
+                ++x;}
+        }
+        for(const auto& s:seedList)if(s[2]==z){const auto y=std::size_t(s[1]-ey0);for(const auto& r:curRows[y])if(r.first<=s[0]&&s[0]<=r.last)seedRunIds.push_back(r.id);}
+        prevRows.swap(curRows);
+        while(!boxCache.empty()&&boxCache.begin()->first<z-1)boxCache.erase(boxCache.begin());
+    }
+    std::set<std::uint32_t> roots;for(auto id:seedRunIds)roots.insert(findRoot(id));
+    Cells result;for(const auto& r:allRuns)if(roots.count(findRoot(r.id)))result.InsertRun({r.first,r.y+ey0,r.z},r.last);
+    grown=std::move(result);return grown;
 }
 // Exact order of squared binary64 norms. Input squares range from 2^-2148
 // to <2^2048; three terms sum to <2^2050. In units of 2^-2148 this
