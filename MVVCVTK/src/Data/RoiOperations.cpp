@@ -65,6 +65,12 @@ public:
         if(added>std::numeric_limits<std::size_t>::max()-(m_count-removed))throw std::length_error("ROI member count overflows.");
         begin=runs.erase(begin,end);runs.insert(begin,{low,high});m_count=m_count-removed+added;
     }
+    // span 路径专用：接收已排序、互不重叠、已合并的整行 run；不逐 run 排序插入。
+    void AdoptRow(const std::array<std::int64_t,2>& row,Runs&& runs){
+        std::size_t count=0;for(const auto& run:runs)count+=std::size_t(run.second-run.first+1);
+        if(count>std::numeric_limits<std::size_t>::max()-m_count)throw std::length_error("ROI member count overflows.");
+        m_count+=count;m_rows[row]=std::move(runs);
+    }
     class Iterator final {
     public:
         using iterator_category=std::input_iterator_tag;
@@ -1029,8 +1035,8 @@ Cells GetCrackSpanGrowth(const ImageGrid3DPayload& image,const Cells& seeds,
         const auto index=row.Find(std::size_t(first-row.runs.begin()));if(index==row.runs.size() || row.runs[index].first>high)return {};
         const auto run=row.runs[index];row.next[index]=row.Find(index+1);return Cells::Span{{run.first,key[0],key[1]},run.second};
     };
-    Cells result;std::deque<Cells::Span> queue;
-    const auto append=[&](const Cells::Span& span){result.InsertRun(span.first,span.last);queue.push_back(span);};
+    Cells result;std::deque<Cells::Span> queue;std::vector<Cells::Runs> pending(rowWidth*rowHeight);std::vector<std::size_t> touched;
+    const auto append=[&](const Cells::Span& span){const auto rowIndex=std::size_t(std::int64_t(span.first[1])-extent[2])+rowWidth*std::size_t(std::int64_t(span.first[2])-extent[4]);auto& runs=pending[rowIndex];if(runs.empty())touched.push_back(rowIndex);runs.push_back({span.first[0],span.last});queue.push_back(span);};
     for(const auto& row:seeds.GetRows())for(const auto& seed:row.second){
         CheckCancel(request);while(const auto span=take(row.first,seed.first,seed.second))append(*span);
     }
@@ -1041,6 +1047,16 @@ Cells GetCrackSpanGrowth(const ImageGrid3DPayload& image,const Cells& seeds,
             const auto near=Add(span.first,{0,y,z});const int margin=connectivity==RoiConnectivity::Full?1:0;
             while(const auto joined=take({near[1],near[2]},span.first[0]-margin,span.last+margin))append(*joined);
         }
+    }
+    for(const auto rowIndex:touched){
+        auto& runs=pending[rowIndex];
+        std::sort(runs.begin(),runs.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+        std::size_t w=0;
+        for(std::size_t i=0;i<runs.size();++i){if(w && runs[i].first<=runs[w-1].second+1)runs[w-1].second=std::max(runs[w-1].second,runs[i].second);else runs[w++]=runs[i];}
+        runs.resize(w);
+        const auto y=std::int64_t(extent[2])+std::int64_t(rowIndex%rowWidth);
+        const auto z=std::int64_t(extent[4])+std::int64_t(rowIndex/rowWidth);
+        result.AdoptRow({y,z},std::move(runs));
     }
     CheckCancel(request);return result;
 }
