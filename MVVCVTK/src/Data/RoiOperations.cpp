@@ -994,10 +994,16 @@ Cells GetCrackSpanGrowth(const ImageGrid3DPayload& image,const Cells& seeds,
         std::size_t Find(std::size_t at){auto root=at;while(next[root]!=root)root=next[root];
             while(next[at]!=at){const auto after=next[at];next[at]=root;at=after;}return root;}
     };
-    std::map<std::array<std::int64_t,2>,Row> rows;
+    // 行号索引的 O(1) 平表；只为到达行分配 Row。行宽/行高来自 ROI 限位盒，
+    // 与体素数无关；int32 extent 下乘积 < 2^62，size_t 不溢出，无规模分支。
+    const std::size_t rowWidth=std::size_t(std::int64_t(extent[3])-extent[2]+1);
+    const std::size_t rowHeight=std::size_t(std::int64_t(extent[5])-extent[4]+1);
+    std::vector<std::unique_ptr<Row>> rows(rowWidth*rowHeight);
     const auto mask=image.GetValidityMask();const auto& grid=image.GetGeometry();
     const auto getRow=[&](const std::array<std::int64_t,2>& key)->Row& {
-        auto inserted=rows.try_emplace(key);auto& row=inserted.first->second;if(!inserted.second)return row;
+        auto& slot=rows[std::size_t(std::int64_t(key[0])-extent[2])+rowWidth*std::size_t(std::int64_t(key[1])-extent[4])];
+        if(slot)return *slot;
+        slot=std::make_unique<Row>();auto& row=*slot;
         CheckCancel(request);const auto& forced=seeds.GetRow(key);std::size_t seed=0;
         std::optional<std::int64_t> start;
         std::array<long double,1024> values{};std::array<unsigned char,1024> valid{},selected{};
