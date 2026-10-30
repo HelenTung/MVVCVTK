@@ -918,7 +918,29 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
     std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
     for(const auto& point:snapped.front())for(unsigned k=0;k<8;++k){const auto p=Transform(matrix,{point[0]+((k&1)?brush.radius:-brush.radius),point[1]+((k&2)?brush.radius:-brush.radius),brush.depth[(k&4)?1:0]});
         for(int a=0;a<3;++a){bounds[a*2]=std::min(bounds[a*2],p[a]);bounds[a*2+1]=std::max(bounds[a*2+1],p[a]);}}
-    Cells cells;ForCells(image,request,[&](const Index& i){if(query.query->GetContains(GetPoint(grid,i)))cells.insert(i);},bounds);
+    Cells cells;
+    // 单位平面、无有效性孔洞且源域往返已证明：XY 判定与 Z 无关。
+    // 每条 X 行只栅格化一次，再将相同闭区间沿合法深度复用；不以规模门控。
+    if(matrix==roiIdentityMatrix && !image.GetValidityMask() && GetVoxelIndexRoundTrip(grid)){
+        const auto range=GetCellExtent(grid,bounds);if(!range)return GetVoxelDefinition(request.source,cells);
+        const auto& extent=*range;std::vector<std::int64_t> depths;
+        for(std::int64_t z=extent[4];z<=extent[5];++z){
+            CheckCancel(request);const auto point=GetPoint(grid,{extent[0],extent[2],z});
+            if(point[2]>=brush.depth[0] && point[2]<=brush.depth[1])depths.push_back(z);
+        }
+        if(depths.empty())return GetVoxelDefinition(request.source,cells);
+        for(std::int64_t y=extent[2];y<=extent[3];++y){
+            CheckCancel(request);Cells::Runs runs;std::optional<std::int64_t> first;
+            for(std::int64_t x=extent[0];x<=extent[1];++x){
+                if(!((x-extent[0])%1024))CheckCancel(request);
+                const bool selected=query.query->GetContains(GetPoint(grid,{x,y,depths.front()}));
+                if(selected){if(!first)first=x;}
+                else if(first){runs.push_back({*first,x-1});first.reset();}
+            }
+            if(first)runs.push_back({*first,extent[1]});
+            for(const auto z:depths){CheckCancel(request);for(const auto& run:runs)cells.InsertRun({run.first,y,z},run.second);}
+        }
+    }else ForCells(image,request,[&](const Index& i){if(query.query->GetContains(GetPoint(grid,i)))cells.insert(i);},bounds);
     return GetVoxelDefinition(request.source,cells);
 }
 std::array<double,3> GetTensorValues(std::array<double,9> matrix){

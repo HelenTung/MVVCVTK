@@ -279,6 +279,15 @@ public:
                 } else {
                     if ((p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour || p.shape==RoiShape::Brush)
                         && !Invert(p.localToSource,prepared.inverse)) throw std::runtime_error("Invalid ROI matrix.");
+                    if(p.shape==RoiShape::Brush){
+                        prepared.brush.reserve(p.path.size());
+                        for(std::size_t k=0;k<p.path.size();++k){
+                            auto a=p.path[k?k-1:0],b=p.path[k];
+                            if(p.height>0){a=Transform(prepared.inverse,a);b=Transform(prepared.inverse,b);}
+                            const Point d{b[0]-a[0],b[1]-a[1],p.height>0?0:b[2]-a[2]};
+                            prepared.brush.push_back({a,d,Dot(d,d)});
+                        }
+                    }
                     m_planes.error=RoiError::UnsupportedRoi;
                 }
             } else if (node.kind!=RoiNodeKind::Intersection && node.kind!=RoiNodeKind::SourceDomain) {
@@ -589,13 +598,11 @@ public:
                 } else if (primitive.shape==RoiShape::Brush) {
                     contains=false;
                     const auto point=primitive.height>0 ? Transform(m_prepared[i].inverse,p):p;
-                    for (std::size_t k=0;k<primitive.path.size();++k) {
-                        auto a=primitive.path[k ? k-1:0], b=primitive.path[k];
-                        if (primitive.height>0) {a=Transform(m_prepared[i].inverse,a);b=Transform(m_prepared[i].inverse,b);}
+                    for (const auto& segment:m_prepared[i].brush) {
+                        const auto& a=segment.first;const auto& d=segment.delta;
                         if (primitive.height>0 && (point[2]<primitive.depth[0] || point[2]>primitive.depth[1])) continue;
-                        Point d{b[0]-a[0],b[1]-a[1],primitive.height>0 ? 0:b[2]-a[2]};
                         Point q{point[0]-a[0],point[1]-a[1],primitive.height>0 ? 0:point[2]-a[2]};
-                        const double t=Dot(d,d)>0 ? std::clamp(Dot(q,d)/Dot(d,d),0.0,1.0):0;
+                        const double t=segment.squared>0 ? std::clamp(Dot(q,d)/segment.squared,0.0,1.0):0;
                         contains=std::hypot(q[0]-t*d[0],q[1]-t*d[1],q[2]-t*d[2])<=primitive.radius;
                         if (contains) break;
                     }
@@ -775,7 +782,9 @@ private:
         }
         m_maskRuns=voxel;m_maskFull=domain || box;
     }
-    struct Prepared final { Matrix inverse=roiIdentityMatrix; Point normal{}; DataSnapshot mask; };
+    // 视图不可变，同一 Brush 的局部端点/方向/分母只准备一次，查询共享只读段。
+    struct BrushSegment final {Point first,delta;double squared;};
+    struct Prepared final { Matrix inverse=roiIdentityMatrix; Point normal{}; DataSnapshot mask;std::vector<BrushSegment> brush; };
     DataRevisionRef m_revision;
     RoiDefinition m_definition;
     class Query final : public RoiQuery {
