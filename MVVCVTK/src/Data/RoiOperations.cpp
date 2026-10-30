@@ -1002,7 +1002,28 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     std::function<long double(const Index&)> gray;long double minimum=INFINITY,maximum=-INFINITY;
     ForCells(image,request,[&](const Index& i){if(!gray)gray=GetGrayOffsets(image,i);const auto value=gray(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"Crack data have undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
     const long double range=maximum-minimum;Require(std::isfinite(range),RoiError::InvalidGeometry,"Crack gray range overflows.");
-    long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;queue.push_back(i);}
+    // Free 的固定谓词只依赖图像、seedMean/range 和当前位置。位图保存
+    // grown/rejected 的并集，在首次判定前标记；仍按原 FIFO 与邻居顺序推进。
+    // 只以类型和索引可表示性门控，不以体素数量选择算法。目录按 extent
+    // 编码，每页 32768 位按需分配，位页最多占 4096*ceil(N/32768) 字节加目录。
+    constexpr std::size_t pageBits=32768;
+    using VisitPage=std::array<std::uint64_t,pageBits/64>;
+    std::array<std::size_t,3> widths{};std::size_t volume=1;
+    bool bitmap=p.type==RoiCrackType::Free;
+    for(int a=0;a<3 && bitmap;++a){
+        const auto width=std::uint64_t(std::int64_t(extent[a*2+1])-extent[a*2]+1);
+        if(width>std::numeric_limits<std::size_t>::max()/volume)bitmap=false;
+        else{widths[a]=static_cast<std::size_t>(width);volume*=widths[a];}
+    }
+    std::vector<std::unique_ptr<VisitPage>> visitPages;
+    if(bitmap)visitPages.resize(volume/pageBits+(volume%pageBits!=0));
+    const auto firstVisit=[&](const Index& i){
+        const auto offset=std::size_t(i[0]-extent[0])+widths[0]*(std::size_t(i[1]-extent[2])+widths[1]*std::size_t(i[2]-extent[4]));
+        auto& page=visitPages[offset/pageBits];if(!page)page=std::make_unique<VisitPage>();
+        auto& word=(*page)[offset%pageBits/64];const auto bit=std::uint64_t(1)<<(offset%64);
+        const bool first=!(word&bit);word|=bit;return first;
+    };
+    long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;queue.push_back(i);if(bitmap)firstVisit(i);}
     const auto coherence=[&](const Index& i){
         if(p.type==RoiCrackType::Free)return 1.;
         std::array<double,9> tensor{};
@@ -1014,9 +1035,10 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     };
     const auto neighbours=GetNeighbours(params.connectivity);Cells rejected;std::size_t visited=0;
     while(!queue.empty()){if(!(visited++%128))CheckCancel(request);const auto current=queue.front();queue.pop_front();
-        for(const auto& offset:neighbours){const auto i=Add(current,offset);if(!allowed(i) || grown.count(i) || rejected.count(i))continue;
+        for(const auto& offset:neighbours){const auto i=Add(current,offset);if(!allowed(i))continue;
+            if(bitmap){if(!firstVisit(i))continue;}else if(grown.count(i) || rejected.count(i))continue;
             const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coherence(i));
-            if(cost<=p.qualityThreshold){grown.insert(i);queue.push_back(i);}else rejected.insert(i);}}
+            if(cost<=p.qualityThreshold){grown.insert(i);queue.push_back(i);}else if(!bitmap)rejected.insert(i);}}
     return grown;
 }
 // Exact order of squared binary64 norms. Input squares range from 2^-2148
