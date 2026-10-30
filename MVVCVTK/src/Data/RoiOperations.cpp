@@ -983,6 +983,61 @@ std::array<double,3> GetTensorValues(std::array<double,9> matrix){
         matrix=left;for(int k=0;k<3;++k){matrix[p*3+k]=c*left[p*3+k]-s*left[q*3+k];matrix[q*3+k]=s*left[p*3+k]+c*left[q*3+k];}}
     std::array<double,3> values{std::max(0.,matrix[0]),std::max(0.,matrix[4]),std::max(0.,matrix[8])};std::sort(values.begin(),values.end());return values;
 }
+// 按首次到达的行计算静态 Free 掩码，固定 1024 格批次；不扫描未到达行。
+// 行内最大 X 段一次消费，种子无条件加入掩码。消费顺序不参与判据，
+// 最终仍交给 Cells/GetVoxelDefinition 规范化为同一 label-1 run 列表。
+Cells GetCrackSpanGrowth(const ImageGrid3DPayload& image,const Cells& seeds,
+    const std::array<int,6>& extent,RoiConnectivity connectivity,long double seedMean,long double range,
+    double quality,const std::function<long double(const Index&)>& gray,const RoiOperationRequest& request){
+    struct Row final {
+        Cells::Runs runs;std::vector<std::size_t> next;
+        std::size_t Find(std::size_t at){auto root=at;while(next[root]!=root)root=next[root];
+            while(next[at]!=at){const auto after=next[at];next[at]=root;at=after;}return root;}
+    };
+    std::map<std::array<std::int64_t,2>,Row> rows;
+    const auto mask=image.GetValidityMask();const auto& grid=image.GetGeometry();
+    const auto getRow=[&](const std::array<std::int64_t,2>& key)->Row& {
+        auto inserted=rows.try_emplace(key);auto& row=inserted.first->second;if(!inserted.second)return row;
+        CheckCancel(request);const auto& forced=seeds.GetRow(key);std::size_t seed=0;
+        std::optional<std::int64_t> start;
+        std::array<long double,1024> values{};std::array<unsigned char,1024> valid{},selected{};
+        for(std::int64_t first=extent[0];first<=extent[1];first+=1024){
+            CheckCancel(request);const auto count=std::size_t(std::min<std::int64_t>(1024,std::int64_t(extent[1])-first+1));
+            const auto offset=GetOffset(grid,{first,key[0],key[1]});
+            for(std::size_t k=0;k<count;++k){valid[k]=!mask || (*mask)[offset+k]!=0;
+                values[k]=valid[k]?gray({first+std::int64_t(k),key[0],key[1]}):0.L;}
+            // 无循环间依赖的连续数组判据，保留原先的浮点运算次序。
+            for(std::size_t k=0;k<count;++k)selected[k]=valid[k] &&
+                std::max(0.L,range>0?(values[k]-seedMean)/range:0.L)+(1-1.)<=quality;
+            for(std::size_t k=0;k<count;++k){const auto x=first+std::int64_t(k);
+                while(seed<forced.size() && forced[seed].second<x)++seed;
+                const bool chosen=selected[k] || (seed<forced.size() && forced[seed].first<=x);
+                if(chosen){if(!start)start=x;}else if(start){row.runs.push_back({*start,x-1});start.reset();}}
+        }
+        if(start)row.runs.push_back({*start,extent[1]});
+        row.next.resize(row.runs.size()+1);std::iota(row.next.begin(),row.next.end(),std::size_t{0});return row;
+    };
+    const auto take=[&](const std::array<std::int64_t,2>& key,std::int64_t low,std::int64_t high)->std::optional<Cells::Span>{
+        if(key[0]<extent[2] || key[0]>extent[3] || key[1]<extent[4] || key[1]>extent[5])return {};
+        auto& row=getRow(key);const auto first=std::lower_bound(row.runs.begin(),row.runs.end(),low,[](const auto& run,std::int64_t x){return run.second<x;});
+        const auto index=row.Find(std::size_t(first-row.runs.begin()));if(index==row.runs.size() || row.runs[index].first>high)return {};
+        const auto run=row.runs[index];row.next[index]=row.Find(index+1);return Cells::Span{{run.first,key[0],key[1]},run.second};
+    };
+    Cells result;std::deque<Cells::Span> queue;
+    const auto append=[&](const Cells::Span& span){result.InsertRun(span.first,span.last);queue.push_back(span);};
+    for(const auto& row:seeds.GetRows())for(const auto& seed:row.second){
+        CheckCancel(request);while(const auto span=take(row.first,seed.first,seed.second))append(*span);
+    }
+    while(!queue.empty()){
+        CheckCancel(request);const auto span=queue.front();queue.pop_front();
+        for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y){
+            if((!y && !z) || (connectivity==RoiConnectivity::Faces && std::abs(y)+std::abs(z)!=1))continue;
+            const auto near=Add(span.first,{0,y,z});const int margin=connectivity==RoiConnectivity::Full?1:0;
+            while(const auto joined=take({near[1],near[2]},span.first[0]-margin,span.last+margin))append(*joined);
+        }
+    }
+    CheckCancel(request);return result;
+}
 Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
     const RoiThresholdParams& params,const RoiOperationRequest& request){
     const auto& p=*params.crack;const auto& grid=image.GetGeometry();
@@ -1002,28 +1057,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     std::function<long double(const Index&)> gray;long double minimum=INFINITY,maximum=-INFINITY;
     ForCells(image,request,[&](const Index& i){if(!gray)gray=GetGrayOffsets(image,i);const auto value=gray(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"Crack data have undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
     const long double range=maximum-minimum;Require(std::isfinite(range),RoiError::InvalidGeometry,"Crack gray range overflows.");
-    // Free 的固定谓词只依赖图像、seedMean/range 和当前位置。位图保存
-    // grown/rejected 的并集，在首次判定前标记；仍按原 FIFO 与邻居顺序推进。
-    // 只以类型和索引可表示性门控，不以体素数量选择算法。目录按 extent
-    // 编码，每页 32768 位按需分配，位页最多占 4096*ceil(N/32768) 字节加目录。
-    constexpr std::size_t pageBits=32768;
-    using VisitPage=std::array<std::uint64_t,pageBits/64>;
-    std::array<std::size_t,3> widths{};std::size_t volume=1;
-    bool bitmap=p.type==RoiCrackType::Free;
-    for(int a=0;a<3 && bitmap;++a){
-        const auto width=std::uint64_t(std::int64_t(extent[a*2+1])-extent[a*2]+1);
-        if(width>std::numeric_limits<std::size_t>::max()/volume)bitmap=false;
-        else{widths[a]=static_cast<std::size_t>(width);volume*=widths[a];}
-    }
-    std::vector<std::unique_ptr<VisitPage>> visitPages;
-    if(bitmap)visitPages.resize(volume/pageBits+(volume%pageBits!=0));
-    const auto firstVisit=[&](const Index& i){
-        const auto offset=std::size_t(i[0]-extent[0])+widths[0]*(std::size_t(i[1]-extent[2])+widths[1]*std::size_t(i[2]-extent[4]));
-        auto& page=visitPages[offset/pageBits];if(!page)page=std::make_unique<VisitPage>();
-        auto& word=(*page)[offset%pageBits/64];const auto bit=std::uint64_t(1)<<(offset%64);
-        const bool first=!(word&bit);word|=bit;return first;
-    };
-    long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;queue.push_back(i);if(bitmap)firstVisit(i);}
+    long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;if(p.type!=RoiCrackType::Free)queue.push_back(i);}
     const auto coherence=[&](const Index& i){
         if(p.type==RoiCrackType::Free)return 1.;
         std::array<double,9> tensor{};
@@ -1033,12 +1067,13 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         const auto values=GetTensorValues(tensor);if(values[2]==0)return 1.;
         return std::clamp(p.type==RoiCrackType::Planar?(values[2]-values[1])/values[2]:(values[1]-values[0])/values[2],0.,1.);
     };
-    const auto neighbours=GetNeighbours(params.connectivity);Cells rejected;std::size_t visited=0;
+    const auto neighbours=GetNeighbours(params.connectivity);
+    if(p.type==RoiCrackType::Free)return GetCrackSpanGrowth(image,grown,extent,params.connectivity,seedMean,range,p.qualityThreshold,gray,request);
+    Cells rejected;std::size_t visited=0;
     while(!queue.empty()){if(!(visited++%128))CheckCancel(request);const auto current=queue.front();queue.pop_front();
-        for(const auto& offset:neighbours){const auto i=Add(current,offset);if(!allowed(i))continue;
-            if(bitmap){if(!firstVisit(i))continue;}else if(grown.count(i) || rejected.count(i))continue;
+        for(const auto& offset:neighbours){const auto i=Add(current,offset);if(!allowed(i) || grown.count(i) || rejected.count(i))continue;
             const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coherence(i));
-            if(cost<=p.qualityThreshold){grown.insert(i);queue.push_back(i);}else if(!bitmap)rejected.insert(i);}}
+            if(cost<=p.qualityThreshold){grown.insert(i);queue.push_back(i);}else rejected.insert(i);}}
     return grown;
 }
 // Exact order of squared binary64 norms. Input squares range from 2^-2148
