@@ -805,6 +805,38 @@ RoiPrimitive GetAdaptiveInitial(const RoiReadSnapshot& input,const RoiAdaptivePa
     Require(input && input->GetDefinition().nodes.size()==1 && input->GetDefinition().nodes.front().kind==RoiNodeKind::Primitive,RoiError::MissingInput,"Adaptive tools need one explicit initial primitive.");
     return input->GetDefinition().nodes.front().primitive;
 }
+Cells GetAdaptiveRectangleStep(const Cells& cells,const Cells& protectedCells,const RoiOperationRequest& request){
+    Cells next;std::size_t visited=0;
+    for(const auto& row:cells.GetRows()){
+        CheckCancel(request);const auto y=row.first[0],z=row.first[1];Cells::Runs interior;
+        // 原枚举只追加 removed，整轮结束才删除；这里也只读本轮 cells。
+        // any_of(!contains) 的取反是六邻居全部存在，当前只消费布尔结果。
+        // 若以后需要邻居方向信息，必须另保留各方向区间，不能从交集反推。
+        for(const auto& run:row.second){
+            if(!(visited++%1024))CheckCancel(request);
+            if(run.second-run.first>=2)interior.push_back({run.first+1,run.second-1});
+        }
+        const std::array<const Cells::Runs*,4> adjacent{&cells.GetRow({y-1,z}),&cells.GetRow({y+1,z}),&cells.GetRow({y,z-1}),&cells.GetRow({y,z+1})};
+        for(const auto* neighbour:adjacent){
+            if(interior.empty())break;Cells::Runs intersection;std::size_t a=0,b=0;
+            while(a<interior.size() && b<neighbour->size()){
+                if(!(visited++%1024))CheckCancel(request);
+                const auto low=std::max(interior[a].first,(*neighbour)[b].first),high=std::min(interior[a].second,(*neighbour)[b].second);
+                if(low<=high)intersection.push_back({low,high});
+                if(interior[a].second<(*neighbour)[b].second)++a;else ++b;
+            }
+            interior=std::move(intersection);
+        }
+        // 分类/桥接后 P⊆S，且每轮只删除非保护点，故本行保护集始终可直接并回。
+        const auto& protectedRuns=protectedCells.GetRow(row.first);std::size_t a=0,b=0;
+        while(a<interior.size() || b<protectedRuns.size()){
+            if(!(visited++%1024))CheckCancel(request);
+            const auto& run=b==protectedRuns.size() || (a<interior.size() && interior[a].first<protectedRuns[b].first)?interior[a++]:protectedRuns[b++];
+            next.InsertRun({run.first,y,z},run.second);
+        }
+    }
+    return next;
+}
 Cells GetAdaptiveRectangle(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
     const RoiAdaptiveParams& params,const RoiOperationRequest& request){
     Require(std::isfinite(params.isoValue) && std::isfinite(params.voidSizeVoxels) && params.voidSizeVoxels>=0,RoiError::InvalidRequest,"Invalid adaptive rectangle parameters.");
@@ -833,11 +865,10 @@ Cells GetAdaptiveRectangle(const DataGraphSnapshot& graph,const ImageGrid3DPaylo
         }
         for(const auto& i:bridges){if(!(visited++%1024))CheckCancel(request);protectedCells.insert(i);}
     }
-    const auto neighbours=GetNeighbours(RoiConnectivity::Faces);
-    for(unsigned step=0;step<params.iterations;++step){CheckCancel(request);std::vector<Index> removed;
-        for(const auto& i:cells){if(!(visited++%1024))CheckCancel(request);if(protectedCells.count(i))continue;
-            if(std::any_of(neighbours.begin(),neighbours.end(),[&](const Index& d){return !cells.count(Add(i,d));}))removed.push_back(i);}
-        if(removed.empty())break;for(const auto& i:removed){if(!(visited++%1024))CheckCancel(request);cells.erase(i);}}
+    for(unsigned step=0;step<params.iterations;++step){
+        CheckCancel(request);auto next=GetAdaptiveRectangleStep(cells,protectedCells,request);
+        if(next.size()==cells.size())break;cells=std::move(next);
+    }
     return cells;
 }
 RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
