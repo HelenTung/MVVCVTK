@@ -1909,6 +1909,18 @@ std::string PreparedSignature(const RoiOperationRequest& request,const RoiOperat
 }
 
 }
+// Per-row run sink for the rasterized transform. The predicate stays per
+// voxel; only the Cells insertion is coalesced into x-runs. Constant memory.
+struct TransformRunSink final {
+    Cells& cells;std::int64_t y=0,z=0,first=1,last=0;
+    bool active()const noexcept{return last>=first;}
+    void flush(){if(last>=first)cells.InsertRun({first,y,z},last);first=1;last=0;}
+    void add(const Index& i,bool selected){
+        if(!selected){flush();return;}
+        if(last+1==i[0] && y==i[1] && z==i[2])last=i[0];
+        else{flush();first=i[0];last=i[0];y=i[1];z=i[2];}
+    }
+};
 RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& requested)
 {
     RoiOperationResult result;
@@ -2155,21 +2167,27 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                             if(bounds)++transformBoundedTargets;else ++transformFallbackTargets;
 #endif
+                            TransformRunSink sink{cells};
                             ForCells(*targetImage,request,[&](const Index& i){
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                                 ++transformScanQueries;
 #endif
-                                if(targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i))))Insert(cells,i,request);},bounds);
+                                const bool selected=targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)));
+                                if(selected || sink.active())sink.add(i,selected);},bounds);
+                            sink.flush();
                         }add(GetVoxelDefinition(targetRef,cells));}
                     else if(params.labelPolicy==RoiTransformLabelPolicy::BinaryOne){Cells cells;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                         ++transformFallbackTargets;
 #endif
+                        TransformRunSink sink{cells};
                         ForCells(*targetImage,request,[&](const Index& i){
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                             ++transformScanQueries;
 #endif
-                            if (targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)))) Insert(cells,i,request);});add(GetVoxelDefinition(targetRef,cells));}
+                            const bool selected=targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)));
+                            if(selected || sink.active())sink.add(i,selected);});
+                        sink.flush();add(GetVoxelDefinition(targetRef,cells));}
                     else{
                         // 保标签模式逐点采样，不使用只存二值区间的快路。
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
