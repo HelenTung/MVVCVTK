@@ -1217,14 +1217,19 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
     for(const auto& point:snapped.front())for(unsigned k=0;k<8;++k){const auto p=Transform(matrix,{point[0]+((k&1)?brush.radius:-brush.radius),point[1]+((k&2)?brush.radius:-brush.radius),brush.depth[(k&4)?1:0]});
         for(int a=0;a<3;++a){bounds[a*2]=std::min(bounds[a*2],p[a]);bounds[a*2+1]=std::max(bounds[a*2+1],p[a]);}}
     Cells cells;
-    // 单位平面、无有效性孔洞且源域往返已证明：XY 判定与 Z 无关。
-    // 每条 X 行只栅格化一次，再将相同闭区间沿合法深度复用；不以规模门控。
-    if(matrix==roiIdentityMatrix && !image.GetValidityMask() && GetVoxelIndexRoundTrip(grid)){
+    // 行复用成立的结构条件：无 validity 孔洞、索引往返可证、网格轴对齐，
+    // 且局部 Z 与源 X/Y 解耦（m2=m6=m8=m9=0、m10!=0）。此时 Brush 的
+    // XY 判定与 Z 无关，深度只约束局部 Z；X 行只需判定一次，再沿合法
+    // 深度复用同一组闭区间。也覆盖任意的 XY 旋转/剪切与平移，不以规模门控。
+    const bool rowReusable=!image.GetValidityMask() && GetVoxelIndexRoundTrip(grid)
+        && grid.direction==std::array<double,9>{1,0,0,0,1,0,0,0,1}
+        && matrix[2]==0 && matrix[6]==0 && matrix[8]==0 && matrix[9]==0 && matrix[10]!=0;
+    if(rowReusable){
         const auto range=GetCellExtent(grid,bounds);if(!range)return GetVoxelDefinition(request.source,cells);
         const auto& extent=*range;std::vector<std::int64_t> depths;
         for(std::int64_t z=extent[4];z<=extent[5];++z){
-            CheckCancel(request);const auto point=GetPoint(grid,{extent[0],extent[2],z});
-            if(point[2]>=brush.depth[0] && point[2]<=brush.depth[1])depths.push_back(z);
+            CheckCancel(request);const auto local=Transform(localInverse,GetPoint(grid,{extent[0],extent[2],z}));
+            if(local[2]>=brush.depth[0] && local[2]<=brush.depth[1])depths.push_back(z);
         }
         if(depths.empty())return GetVoxelDefinition(request.source,cells);
         for(std::int64_t y=extent[2];y<=extent[3];++y){
