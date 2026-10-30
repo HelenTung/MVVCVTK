@@ -1,9 +1,12 @@
 #include "Support/PagedArray.h"
 #include "Support/RoiOperationDiagnostics.h"
+#include "Support/RoiGridRoundTrip.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 
 #include <algorithm>
+#include <cassert>
+#include <chrono>
 #include <sstream>
 #include <iomanip>
 #include <locale>
@@ -26,9 +29,13 @@ using Matrix=std::array<double,16>;
 // 只供直接包含本实现的门控验证使用；生产构建不保留计数。
 thread_local std::size_t thresholdIdentityTargets=0,thresholdCornerQueries=0,thresholdScanQueries=0,thresholdFallbackTargets=0;
 thread_local std::size_t thresholdRunTargets=0;
+thread_local std::size_t thresholdBlockTargets=0,thresholdBlockFallbackTargets=0,thresholdBlockBuilds=0,thresholdBlockReuses=0,thresholdBlockBytes=0;
+thread_local std::size_t thresholdBlockRejects=0,thresholdBlockAccepts=0,thresholdBlockMixed=0,thresholdBlockReadValues=0;
+thread_local long long thresholdBlockBuildNs=0;
 thread_local std::size_t transformIdentityTargets=0,transformBoundedTargets=0,transformFallbackTargets=0,transformScanQueries=0;
 thread_local std::size_t smoothStreamingTargets=0,smoothDenseTargets=0,smoothWorkBytes=0;
 thread_local std::size_t refineSurfaceTargets=0,refineFallbackTargets=0,refineOriginalMembers=0,refineSurfaceMembers=0;
+thread_local std::size_t refineHashTargets=0,refineTreeTargets=0,refineHashRehashes=0,refineHashReservedBytes=0;
 #endif
 #if defined(MVVCVTK_ROI_SMOOTH_VALUES)
 thread_local std::vector<std::pair<Index,double>> smoothDiagnosticValues;
@@ -336,20 +343,9 @@ RoiDefinition GetVoxelDefinition(DataRevisionRef source,const Cells& cells) {
     return GetVoxelDefinition(source,std::make_shared<const RoiVoxelSet>(std::move(values)));
 }
 bool GetVoxelIndexRoundTrip(const GridGeometry3D& grid) {
-    // 正对角时与 RoiEvaluator 的源逆变换逐项相同；逐轴枚举可证明整个
-    // 三维笛卡尔积。限制证明工作量，极端尺度/原点导致的舍入不符则回退。
     Matrix matrix=roiIdentityMatrix;
-    for(int a=0;a<3;++a){if(grid.dimensions[a]>65536)return false;matrix[a*4+a]=grid.spacing[a];matrix[a*4+3]=grid.origin[a];}
-    const auto inverse=Invert(matrix);
-    for(int a=0;a<3;++a){
-        Index i{grid.extent[0],grid.extent[2],grid.extent[4]};
-        for(i[a]=grid.extent[a*2];i[a]<=grid.extent[a*2+1];++i[a]){
-            const auto point=GetPoint(grid,i),index=Transform(inverse,point);
-            if(!std::all_of(point.begin(),point.end(),[](double x){return std::isfinite(x);}) || !std::isfinite(index[a])
-                || index[a]<grid.extent[a*2]-1e-9 || index[a]>grid.extent[a*2+1]+1e-9 || std::floor(index[a]+.5)!=i[a])return false;
-        }
-    }
-    return true;
+    for(int a=0;a<3;++a){matrix[a*4+a]=grid.spacing[a];matrix[a*4+3]=grid.origin[a];}
+    return RoiGridRoundTrip::GetProven(grid,matrix,Invert(matrix));
 }
 bool GetCellsFromRuns(const ImageGrid3DPayload& image,const RoiReadSnapshot& read,const RoiQuery& query,
     const RoiOperationRequest& request,Cells& cells) {
@@ -625,6 +621,77 @@ std::function<bool(const Index&)> GrayRange(const ImageGrid3DPayload& image,cons
     default:return [&image,range](const Index& index){const auto value=GetGray(image,index);return value>=range[0] && value<=range[1];};
     }
 }
+struct ThresholdBlock final {double minimum=INFINITY,maximum=-INFINITY;std::uint32_t count=0,flags=0;};
+struct ThresholdBlockSummary final {
+    GridGeometry3D geometry;DataRevisionRef source;std::weak_ptr<const ImageScalarStorage> values;
+    std::array<std::size_t,3> dimensions{};std::vector<ThresholdBlock> blocks;
+};
+bool SameThresholdGeometry(const GridGeometry3D& a,const GridGeometry3D& b){return a.extent==b.extent && a.dimensions==b.dimensions
+    && a.spacing==b.spacing && a.origin==b.origin && a.direction==b.direction && a.coordinateFrame==b.coordinateFrame;}
+std::shared_ptr<const ThresholdBlockSummary> GetThresholdBlockSummary(const ImageGrid3DPayload& image,
+    DataRevisionRef source,const RoiOperationRequest& request){
+    // Derived from one frozen storage/revision/layout. Never reuse across revisions.
+    // Each caller thread retains at most its current binding, with no source owner pin.
+    static thread_local std::shared_ptr<const ThresholdBlockSummary> bound;
+    const auto& grid=image.GetGeometry();
+    if(bound && bound->source==source && bound->values.lock()==image.GetValues() && SameThresholdGeometry(bound->geometry,grid)){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        ++thresholdBlockReuses;
+#endif
+        return bound;
+    }
+    const auto start=std::chrono::steady_clock::now();auto summary=std::make_shared<ThresholdBlockSummary>();summary->geometry=grid;summary->source=source;summary->values=image.GetValues();
+    std::size_t count=1;for(int a=0;a<3;++a){summary->dimensions[a]=(std::size_t(grid.dimensions[a])+15)/16;
+        Require(summary->dimensions[a]<=std::numeric_limits<std::size_t>::max()/count,RoiError::TooLarge,"Threshold block index cannot be represented.");count*=summary->dimensions[a];}
+    summary->blocks.resize(count);const auto nx=std::size_t(grid.dimensions[0]),ny=std::size_t(grid.dimensions[1]);const auto* bytes=image.GetValues()->data();
+    for(std::size_t z=0;z<std::size_t(grid.dimensions[2]);++z)for(std::size_t y=0;y<ny;++y){CheckCancel(request);
+        for(std::size_t bx=0;bx<summary->dimensions[0];++bx){const auto first=bx*16,last=std::min(nx,first+16);if(!(first%1024))CheckCancel(request);
+            auto& block=summary->blocks[bx+summary->dimensions[0]*(y/16+summary->dimensions[1]*(z/16))];auto low=block.minimum,high=block.maximum;
+            for(auto x=first;x<last;++x){const double value=ReadInteger<float>(bytes+(x+nx*(y+ny*z))*sizeof(float));
+                if(!std::isfinite(value)){block.flags|=1;continue;}low=std::min(low,value);high=std::max(high,value);}
+            block.minimum=low;block.maximum=high;block.count+=static_cast<std::uint32_t>(last-first);
+        }
+    }
+    // Publish only a complete derived structure. Cancel/allocation failure leaves
+    // the former binding intact; the operation reports its error, never a fallback.
+    CheckCancel(request);bound=summary;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    ++thresholdBlockBuilds;thresholdBlockBuildNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+    thresholdBlockBytes=summary->blocks.size()*sizeof(ThresholdBlock);
+#else
+    (void)start;
+#endif
+    return summary;
+}
+Cells GetThresholdBlockCells(const ImageGrid3DPayload& image,DataRevisionRef source,const std::array<double,2>& range,const RoiOperationRequest& request){
+    const auto summary=GetThresholdBlockSummary(image,source,request);std::vector<std::uint8_t> states;states.reserve(summary->blocks.size());
+    for(const auto& block:summary->blocks){if(!(states.size()%1024))CheckCancel(request);std::uint8_t state=0;
+        if(!block.flags && block.count){if(block.maximum<range[0] || block.minimum>range[1])state=1;
+            else if(block.minimum>=range[0] && block.maximum<=range[1])state=2;}
+        states.push_back(state);
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        if(state==1)++thresholdBlockRejects;else if(state==2)++thresholdBlockAccepts;else ++thresholdBlockMixed;
+#endif
+    }
+    Cells result;const auto& g=image.GetGeometry();const auto nx=std::size_t(g.dimensions[0]),ny=std::size_t(g.dimensions[1]);const auto* bytes=image.GetValues()->data();
+    for(std::size_t z=0;z<std::size_t(g.dimensions[2]);++z)for(std::size_t y=0;y<ny;++y){CheckCancel(request);auto first=std::int64_t(g.extent[1])+1;
+        const auto close=[&](std::int64_t last){if(first<=last)result.InsertRun({first,std::int64_t(y)+g.extent[2],std::int64_t(z)+g.extent[4]},last);first=std::int64_t(g.extent[1])+1;};
+        for(std::size_t bx=0;bx<summary->dimensions[0];++bx){const auto low=bx*16,high=std::min(nx,low+16);if(!(low%1024))CheckCancel(request);
+            const auto state=states[bx+summary->dimensions[0]*(y/16+summary->dimensions[1]*(z/16))];const auto index=std::int64_t(low)+g.extent[0];
+            if(state==1){close(index-1);continue;}if(state==2){if(first>g.extent[1])first=index;continue;}
+            for(auto x=low;x<high;++x){const double value=ReadInteger<float>(bytes+(x+nx*(y+ny*z))*sizeof(float));
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                ++thresholdBlockReadValues;
+#endif
+                Require(std::isfinite(value),RoiError::InvalidGeometry,"ROI gray domain contains undefined scalar values.");
+                const auto i=std::int64_t(x)+g.extent[0];if(value>=range[0] && value<=range[1]){if(first>g.extent[1])first=i;}else close(i-1);
+            }
+        }
+        close(g.extent[1]);
+    }
+    return result;
+}
+
 template<class T> std::function<long double(const Index&)> GetIntegerOffsets(const ImageGrid3DPayload& image,const Index& origin) {
     using U=std::make_unsigned_t<T>;
     const auto rank=[](T value){U result=static_cast<U>(value);if constexpr(std::is_signed_v<T>)result^=U(1)<<(std::numeric_limits<U>::digits-1);return result;};
@@ -949,6 +1016,63 @@ Cells GetExposedMembers(const Cells& original,const RoiOperationRequest& request
     }
     return exposed;
 }
+// Operation-local storage only. The integer key is a bijection of valid grid
+// indices, ordered x/y/z exactly like Index; it contains no adjustment priority.
+// Updates retain the original face/candidate sequence, including first-wins ties.
+template<class Value> class RefinementAdjustments final {
+public:
+    explicit RefinementAdjustments(const GridGeometry3D& grid):extent(grid.extent){
+        for(int a=0;a<3;++a){assert(extent[a*2+1]>=extent[a*2]);
+            dimensions[a]=std::uint64_t(std::int64_t(extent[a*2+1])-extent[a*2]+1);}
+        const auto limit=std::numeric_limits<std::uint64_t>::max();
+        // GetGridVoxelCount has already validated every image used here: its
+        // voxel count fits size_t (<= uint64_t). Unreachable defensive assertion,
+        // not a runtime route or a workload limit.
+        static_assert(sizeof(std::size_t)<=sizeof(std::uint64_t));
+        assert(dimensions[0]<=limit/dimensions[1] && dimensions[0]*dimensions[1]<=limit/dimensions[2]);
+        (void)limit;slots.assign(16,0); // Geometric growth, no key-count cap.
+    }
+    bool GetHashed()const{return true;}
+    std::size_t GetRehashes()const{return rehashes;}
+    std::size_t GetReservedBytes()const{return slots.capacity()*sizeof(std::size_t)+entries.capacity()*sizeof(Entry);}
+    std::size_t size()const{return entries.size();}
+    Value* Find(const Index& index){
+        const auto key=Encode(index),slot=FindSlot(key);return slots[slot]?&entries[slots[slot]-1].second:nullptr;
+    }
+    Value& operator[](const Index& index){
+        const auto key=Encode(index);auto slot=FindSlot(key);
+        if(slots[slot])return entries[slots[slot]-1].second;
+        if(entries.size()+1>=slots.size()-slots.size()/3){
+            Require(slots.size()<=slots.max_size()/2,RoiError::TooLarge,"Refinement hash capacity overflows.");
+            slots.assign(slots.size()*2,0);++rehashes;
+            for(std::size_t n=0;n<entries.size();++n)slots[FindSlot(entries[n].first)]=n+1;
+            slot=FindSlot(key);
+        }
+        entries.push_back({key,{}});slots[slot]=entries.size();return entries.back().second;
+    }
+    template<class F> void ForEachOrdered(F&& apply){
+        // No lookup follows this seal: sorting entries invalidates slot indices.
+        std::sort(entries.begin(),entries.end(),[](const Entry& a,const Entry& b){return a.first<b.first;});
+        for(const auto& item:entries)apply(Decode(item.first),item.second);
+    }
+private:
+    using Entry=std::pair<std::uint64_t,Value>;
+    std::uint64_t Encode(const Index& index)const{
+        return std::uint64_t(index[2]-extent[4])+dimensions[2]*(std::uint64_t(index[1]-extent[2])+dimensions[1]*std::uint64_t(index[0]-extent[0]));
+    }
+    Index Decode(std::uint64_t key)const{
+        Index index{};index[2]=std::int64_t(key%dimensions[2])+extent[4];key/=dimensions[2];
+        index[1]=std::int64_t(key%dimensions[1])+extent[2];index[0]=std::int64_t(key/dimensions[1])+extent[0];return index;
+    }
+    std::size_t FindSlot(std::uint64_t key)const{
+        auto hash=key;hash=(hash^(hash>>30))*0xbf58476d1ce4e5b9ULL;hash=(hash^(hash>>27))*0x94d049bb133111ebULL;hash^=hash>>31;
+        auto slot=std::size_t(hash)&(slots.size()-1);
+        while(slots[slot] && entries[slots[slot]-1].first!=key)slot=(slot+1)&(slots.size()-1);
+        return slot;
+    }
+    std::array<int,6> extent{};std::array<std::uint64_t,3> dimensions{};
+    std::size_t rehashes=0;std::vector<Entry> entries;std::vector<std::size_t> slots;
+};
 Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
     const RoiRefinementParams& params,const RoiOperationRequest& request){
     Require(std::isfinite(params.searchDistanceMm) && params.searchDistanceMm>0 && std::isfinite(params.gradientThreshold) && params.gradientThreshold>=0,RoiError::InvalidRequest,"Invalid refinement controls.");
@@ -961,23 +1085,17 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     Require(std::isfinite(planned) && planned<double(std::numeric_limits<std::size_t>::max()),RoiError::TooLarge,"Refinement search overflows.");
     const auto steps=static_cast<std::size_t>(planned);
     struct Adjustment {double distance=0,displacement=0;Point edgeGradient{};};
-    std::map<Index,Adjustment> adjustments;std::size_t visited=0;
-    std::size_t runCount=0;for(const auto& row:original.GetRows())runCount+=row.second.size();
-    Cells exposed;const Cells* candidates=&original;
-    // 短碎段本来多为边界，避免为其再建一份索引。长段按邻行区间差集
-    // 找所有暴露成员；有任一外露面当且仅当在此集合。Cells 保持原
-    // y/z/x 成员顺序，下面 axis/sign、择优与平局原文完全不动。
-    if(original.size()/runCount>=8){exposed=GetExposedMembers(original,request);candidates=&exposed;
+    std::size_t visited=0;
+    // The six-neighbour exposure identity holds for every run length.
+    // Preserve the original y/z/x member and axis/sign face order for all inputs.
+    const auto exposed=GetExposedMembers(original,request);const Cells* candidates=&exposed;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
-        ++refineSurfaceTargets;
-#endif
-    }else{
-#if defined(MVVCVTK_ROI_DIAGNOSTICS)
-        ++refineFallbackTargets;
-#endif
-    }
-#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    ++refineSurfaceTargets;
     refineOriginalMembers=original.size();refineSurfaceMembers=candidates->size();
+#endif
+    RefinementAdjustments<Adjustment> adjustments(grid);
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    if(adjustments.GetHashed())++refineHashTargets;else ++refineTreeTargets;
 #endif
     for(const auto& i:*candidates)for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
         Index outside=i;outside[axis]+=sign;if(original.count(outside))continue;CheckCancel(request);
@@ -1006,8 +1124,8 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
             // 最近边界、位移幅值、命中搜索样本的局部物理梯度模依次择优。
             // 末级signed位移仅保证确定性、无业务含义；键不含轴索引或遍历序号。
             // 完全同键的distance/displacement相同，成员判定等价。
-            const auto found=adjustments.find(candidate);bool replace=found==adjustments.end();
-            if(!replace){const auto& previous=found->second;const auto movement=std::abs(displacement),previousMovement=std::abs(previous.displacement);
+            const auto found=adjustments.Find(candidate);bool replace=!found;
+            if(!replace){const auto& previous=*found;const auto movement=std::abs(displacement),previousMovement=std::abs(previous.displacement);
                 if(distance<previous.distance)replace=true;
                 else if(distance==previous.distance){if(movement>previousMovement)replace=true;
                     else if(movement==previousMovement){const auto gradientOrder=CompareRefinementGradientMagnitude(edgeGradient,previous.edgeGradient);
@@ -1015,9 +1133,12 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
             if(replace)adjustments[candidate]={distance,displacement,edgeGradient};
         }
     }
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    refineHashRehashes=adjustments.GetRehashes();refineHashReservedBytes=adjustments.GetReservedBytes();
+#endif
     auto result=original;
-    for(const auto& item:adjustments){if(!(visited++%1024))CheckCancel(request);const double distance=original.count(item.first)?-item.second.distance:item.second.distance;
-        if(distance<=item.second.displacement)result.insert(item.first);else result.erase(item.first);}
+    adjustments.ForEachOrdered([&](const Index& index,const Adjustment& adjustment){if(!(visited++%1024))CheckCancel(request);const double distance=original.count(index)?-adjustment.distance:adjustment.distance;
+        if(distance<=adjustment.displacement)result.insert(index);else result.erase(index);});
     return result;
 }
 Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
@@ -1031,16 +1152,14 @@ Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& in
     std::array<std::size_t,3> dimensions{};std::size_t total=1;
     for(int a=0;a<3;++a){extent[a*2]=std::max<std::int64_t>(grid.extent[a*2],extent[a*2]-radius);extent[a*2+1]=std::min<std::int64_t>(grid.extent[a*2+1],extent[a*2+1]+radius);
         dimensions[a]=std::size_t(extent[a*2+1]-extent[a*2]+1);Require(dimensions[a]<=std::numeric_limits<std::size_t>::max()/total,RoiError::TooLarge,"Smoothing extent overflows.");total*=dimensions[a];}
-    Require(total<=std::size_t(INT64_MAX)/sizeof(double),RoiError::TooLarge,"Smoothing storage overflows.");
-    const auto offset=[&](const Index& i){return std::size_t(i[0]-extent[0])+dimensions[0]*(std::size_t(i[1]-extent[2])+dimensions[1]*std::size_t(i[2]-extent[4]));};
     std::vector<double> weights;weights.reserve(std::size_t(radius*2+1));long double sum=0;std::size_t visited=0;
     for(auto k=-radius;k<=radius;++k){if(!(visited++%1024))CheckCancel(request);const auto t=double(k)/params.strength;const auto weight=std::exp(-.5*t*t);weights.push_back(weight);sum+=weight;}
     for(auto& weight:weights)weight=static_cast<double>(weight/sum);
     const auto plane=dimensions[0]*dimensions[1],planes=std::min(dimensions[2],std::size_t(radius*2+1));
-    constexpr std::size_t workLimit=256ULL*1024*1024;
-    // XY 是局部 FIR，Z 只保留中心前后 radius 个 XY 结果。容量门控避免
-    // 极端横截面/半径形成另一份大数组；超限保留原 PagedArray 路径。
-    if(plane<=workLimit/sizeof(double)/(planes+2)){
+    // Same streamed FIR for every geometry. Allocation failure is reported as a
+    // resource error by GetOperation; no memory-budget-dependent algorithm route.
+    Require(plane<=std::numeric_limits<std::size_t>::max()/sizeof(double)/(planes+2),RoiError::TooLarge,"Smoothing working storage cannot be represented.");
+    {
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
         ++smoothStreamingTargets;smoothWorkBytes=plane*(planes+2)*sizeof(double);
 #endif
@@ -1094,27 +1213,6 @@ Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& in
         }
         return result;
     }
-#if defined(MVVCVTK_ROI_DIAGNOSTICS)
-    ++smoothDenseTargets;smoothWorkBytes=total*sizeof(double)*2;
-#endif
-    PagedArray<double> values,next;values.reserve(total);next.reserve(total);
-    for(std::size_t i=0;i<total;++i){if(!(i%4096))CheckCancel(request);values.push_back(0);next.push_back(0);}
-    for(const auto& i:original)values[offset(i)]=1;
-    for(int axis=0;axis<3;++axis){
-        for(auto z=extent[4];z<=extent[5];++z)for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){
-            if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};double value=0;
-            const auto first=std::max(-radius,extent[axis*2]-i[axis]),last=std::min(radius,extent[axis*2+1]-i[axis]);
-            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);auto sample=i;sample[axis]+=k;value+=values[offset(sample)]*weights[std::size_t(k+radius)];}
-            next[offset(i)]=value;}
-        values.swap(next);
-    }
-    Cells result;
-    for(auto z=extent[4];z<=extent[5];++z)for(auto y=extent[2];y<=extent[3];++y)for(auto x=extent[0];x<=extent[1];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};
-#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
-        smoothDiagnosticValues.push_back({i,values[offset(i)]});
-#endif
-        if(GetValidCell(image,i) && values[offset(i)]>=.5)result.insert(i);}
-    return result;
 }
 double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Point& c) {
     // 最近点保留在原三角形内，退化面片按三条边处理。
@@ -1388,7 +1486,16 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         return inRange(i);
                     };
                     Cells eligible;
-                    if(targetRuns){
+                    const bool blockProperties=params.mode==RoiThresholdMode::Threshold && image->GetValueType()==ImageValueType::Float32
+                        && !image->GetValidityMask() && (!target || targetCoversGrid);
+                    bool blockDomain=false;
+                    if(blockProperties){const auto extent=GetCellExtent(grid,target?std::optional<std::array<double,6>>(target->GetBounds()):std::nullopt);
+                        blockDomain=extent.has_value();if(extent)for(int a=0;a<6;++a)blockDomain=blockDomain && (*extent)[a]==grid.extent[a];}
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                    if(blockDomain)++thresholdBlockTargets;else if(params.mode==RoiThresholdMode::Threshold)++thresholdBlockFallbackTargets;
+#endif
+                    if(blockDomain)eligible=GetThresholdBlockCells(*image,request.source,params.range,request);
+                    else if(targetRuns){
                         // 已证明的成员行段与原 bounds 求交；仅扫描允许灰度，
                         // 保留全允许域的有限性校验，不能因阈值不命中跳过 NaN。
                         const auto range=GetCellExtent(grid,target->GetBounds());

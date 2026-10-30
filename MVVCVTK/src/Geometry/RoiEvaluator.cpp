@@ -1,4 +1,5 @@
 #include "Geometry/RoiEvaluator.h"
+#include "../Data/Support/RoiGridRoundTrip.h"
 
 #include <algorithm>
 #include <cmath>
@@ -762,17 +763,8 @@ private:
         const bool domain=node.kind==RoiNodeKind::SourceDomain;
         const bool box=node.kind==RoiNodeKind::Primitive && p.shape==RoiShape::Box && p.boundaryPolicy==RoiBoundaryPolicy::Closed;
         if((!voxel && !domain && !box) || grid.direction!=std::array<double,9>{1,0,0,0,1,0,0,0,1})return;
-        // 用实际读取路径的矩阵逐轴证明整个笛卡尔积；只在不可变 view
-        // 构造期计算一次，不引入可变缓存、锁或新的失效条件。
-        for(int a=0;a<3;++a){
-            if(grid.dimensions[a]>65536 || !std::isnormal(grid.spacing[a]) || !std::isnormal(1./grid.spacing[a]))return;
-            Point index{double(grid.extent[0]),double(grid.extent[2]),double(grid.extent[4])};
-            for(std::int64_t i=grid.extent[a*2];i<=grid.extent[a*2+1];++i){index[a]=double(i);
-                const auto point=Transform(m_indexMatrix,index),restored=Transform(m_sourceToIndex,point);
-                if(!GetFinite(point) || !GetFinite(restored) || restored[a]<grid.extent[a*2]-1e-9
-                    || restored[a]>grid.extent[a*2+1]+1e-9 || std::floor(restored[a]+.5)!=double(i))return;
-            }
-        }
+        // Constant-cost conservative proof of the actual rounded operations.
+        if(!RoiGridRoundTrip::GetProven(grid,m_indexMatrix,m_sourceToIndex))return;
         if(box){
             for(int a=0;a<3;++a){if(!(p.localToSource[a*4+a]>0) || !std::isnormal(p.localToSource[a*4+a]) || !std::isnormal(1./p.localToSource[a*4+a]))return;
                 for(int b=0;b<3;++b)if(a!=b && p.localToSource[a*4+b]!=0)return;}
