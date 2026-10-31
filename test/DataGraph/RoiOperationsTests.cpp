@@ -1,6 +1,8 @@
 #include "RoiArchiveTestReader.h"
 #include "Support/RoiOperationDiagnostics.h"
 #include <queue>
+#include <deque>
+#include <array>
 #include <cstring>
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
@@ -495,6 +497,61 @@ void VgGrowth() {
     Require(RoiService::GetOperation(rotated.store.GetDataGraph(),request).error==RoiError::Cancelled,"grow cancellation was ignored");
 }
 
+void GrowPendingOrder() {
+    // 5x5x5 Adaptive 夹具（容差 25%、局部半径 1、种子 (3,0,1)）：
+    // 基线 pending 是 std::set<Index>，按 x→y→z 字典序重试；按位图线性偏移序
+    // （z→y→x）会得到 57 个成员，基线顺序得到 58 个。这里按基线顺序逐体素比对，
+    // 防止 pending 重试顺序再次漂移。
+    GridGeometry3D grid;grid.extent={0,4,0,4,0,4};grid.dimensions={5,5,5};grid.spacing={1,1,1};
+    const std::vector<std::uint8_t> values{
+        0,153,51,153,102,102,0,102,153,0,0,102,0,204,0,102,204,51,0,51,153,255,0,0,255,
+        102,102,255,153,204,0,0,102,153,102,0,153,153,102,51,204,102,204,102,153,51,255,255,204,0,
+        153,153,102,153,51,51,255,153,153,204,204,153,102,255,102,51,0,102,0,0,204,255,153,153,102,
+        102,102,0,255,255,255,153,255,204,153,153,255,255,255,255,0,204,153,51,51,255,204,153,102,255,
+        204,204,153,0,51,153,255,153,204,153,51,255,51,51,102,255,102,102,0,102,255,102,255,0,204};
+    Fixture f(grid,values);
+    RoiThresholdParams params;params.mode=RoiThresholdMode::SeedGrow;params.seeds={{3,0,1}};params.grow=RoiGrowParams{};
+    params.grow->mode=RoiGrowMode::Adaptive;params.grow->tolerancePercent=25;params.grow->localRadiusVoxels=1;
+    RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=params;
+    const auto grown=f.service.SetOperation(request);
+    Require(grown.error==RoiError::None && grown.rois.size()==1 && f.Count(grown.rois.front())==58,"adaptive pending retry order changed the member count");
+    const auto read=f.Read(grown.rois.front());
+    const int d=5;const auto at=[&](int x,int y,int z){return int(values[std::size_t(x)+d*(y+d*z)]);};
+    const int seedValue=at(3,0,1);
+    long double minimum=INFINITY,maximum=-INFINITY;
+    for(int z=0;z<d;++z)for(int y=0;y<d;++y)for(int x=0;x<d;++x){const long double value=static_cast<long double>(at(x,y,z))-seedValue;minimum=std::min(minimum,value);maximum=std::max(maximum,value);}
+    const long double tolerance=maximum*(params.grow->tolerancePercent/100.)-minimum*(params.grow->tolerancePercent/100.);
+    std::set<std::array<int,3>> members,pending;
+    std::deque<std::array<int,3>> queue;
+    const auto inside=[&](int x,int y,int z){return x>=0 && x<d && y>=0 && y<d && z>=0 && z<d;};
+    const auto consider=[&](std::array<int,3> candidate)->bool{
+        if(!inside(candidate[0],candidate[1],candidate[2]) || members.count(candidate))return false;
+        long double sum=0;std::size_t count=0;
+        for(int z=std::max(0,candidate[2]-1);z<=std::min(d-1,candidate[2]+1);++z)
+        for(int y=std::max(0,candidate[1]-1);y<=std::min(d-1,candidate[1]+1);++y)
+        for(int x=std::max(0,candidate[0]-1);x<=std::min(d-1,candidate[0]+1);++x)
+            if(members.count({x,y,z})){sum+=static_cast<long double>(at(x,y,z))-seedValue;++count;}
+        if(!count)return false;
+        const long double reference=sum/count;
+        const long double gray=static_cast<long double>(at(candidate[0],candidate[1],candidate[2]))-seedValue;
+        if(std::abs(gray-reference)>tolerance){pending.insert(candidate);return false;}
+        pending.erase(candidate);members.insert(candidate);queue.push_back(candidate);return true;
+    };
+    members.insert({3,0,1});queue.push_back({3,0,1});
+    const std::array<std::array<int,3>,6> neighbours={{{0,0,-1},{0,-1,0},{-1,0,0},{1,0,0},{0,1,0},{0,0,1}}};
+    for(;;){
+        while(!queue.empty()){const auto current=queue.front();queue.pop_front();
+            for(const auto& neighbour:neighbours)(void)consider({current[0]+neighbour[0],current[1]+neighbour[1],current[2]+neighbour[2]});}
+        bool changed=false;
+        for(auto it=pending.begin();it!=pending.end();){const auto current=*it;++it;changed=consider(current) || changed;}
+        if(!changed)break;
+    }
+    for(int z=0;z<d;++z)for(int y=0;y<d;++y)for(int x=0;x<d;++x){
+        const bool expected=members.count({x,y,z})!=0;
+        const bool actual=read->GetContains({static_cast<double>(x),static_cast<double>(y),static_cast<double>(z)});
+        Require(expected==actual,"adaptive pending retry order changed membership");
+    }
+}
 void VgShapes() {
     Fixture f;const auto point=f.Create({{{4,4,4},1}});
     RoiMorphologyParams box;box.radius=1;box.unit=RoiRadiusUnit::Voxels;box.kernel=RoiMorphologyKernel::Box;
@@ -762,4 +819,4 @@ void VgBoundary() {
 }
 
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
