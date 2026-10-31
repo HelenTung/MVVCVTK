@@ -1885,7 +1885,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     std::vector<Change> changes;
     std::atomic<std::int64_t> nextZ{box[4]};std::atomic<int> queryFailure{0};
     RoiOperationRequest threadedQuery=request;threadedQuery.getCancelled={};
-    const std::size_t queryWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12)});
+    const std::size_t queryWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(16)});
     const auto boxDistance=[](const std::array<double,6>& bounds,const Point& p){double sum=0;for(int a=0;a<3;++a){const double delta=std::max({bounds[a*2]-p[a],0.,p[a]-bounds[a*2+1]});sum+=delta*delta;}return std::sqrt(sum);};
     // 线程局部结果收集：用下标分槽，避免加锁。
     std::vector<std::vector<Change>> localChanges(queryWorkers);
@@ -1897,10 +1897,18 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                 const auto z=nextZ.fetch_add(1,std::memory_order_relaxed);if(z>box[5])break;
                 if(mainThread)CheckCancel(request);
                 else if(std::chrono::steady_clock::now()>=threadedQuery.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
-                for(std::int64_t y=box[2];y<=box[3];++y)for(std::int64_t x=box[0];x<=box[1];++x){
+                for(std::int64_t y=box[2];y<=box[3];++y){
+                    std::size_t hintFace=faces.size();
+                    for(std::int64_t x=box[0];x<=box[1];++x){
                     const Index index{x,y,z};if(!GetValidCell(image,index))continue;
                     const auto world=GetPoint(grid,index);
                     double best=INFINITY;std::size_t bestFace=faces.size();
+                    const auto faceDistance=[&](std::size_t fi)->double{
+                        const auto& face=faces[fi];Point patch{double(face.i[0]),double(face.i[1]),double(face.i[2])};
+                        patch[face.axis]=std::clamp(patch[face.axis]+face.sign*.5,double(grid.extent[face.axis*2]),double(grid.extent[face.axis*2+1]));
+                        for(int a=0;a<3;++a)if(a!=face.axis)patch[a]=std::clamp(double(index[a]),std::max(double(grid.extent[a*2]),double(face.i[a])-.5),std::min(double(grid.extent[a*2+1]),double(face.i[a])+.5));
+                        const auto nearestPoint=Transform(matrix,patch);const auto delta=Subtract(world,nearestPoint);return std::hypot(delta[0],delta[1],delta[2]);};
+                    if(hintFace<faces.size()){best=faceDistance(hintFace);bestFace=hintFace;}
                     const std::function<void(std::size_t)> visit=[&](std::size_t id){
                         const auto& node=nodes[id];if(boxDistance(node.bounds,world)>best)return;
                         if(node.count){for(std::size_t k=node.first;k<node.first+node.count;++k){const auto fi=order[k];const auto& face=faces[fi];
@@ -1918,11 +1926,13 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                         else{auto first=node.left,second=node.right;if(boxDistance(nodes[first].bounds,world)>boxDistance(nodes[second].bounds,world))std::swap(first,second);visit(first);visit(second);}
                     };
                     if(!nodes.empty())visit(0);
+                    hintFace=bestFace;
                     if(best>params.searchDistanceMm)continue;
                     const auto o=offsetOf(index);const bool originalMember=((member[o>>6]>>(o&63))&1ULL)!=0;
                     const double signedDistance=originalMember?-best:best;
                     const bool wanted=signedDistance<=faces[bestFace].displacement;
                     if(wanted!=originalMember)local.push_back({index,wanted});
+                    }
                 }
             }
         }catch(const Failure& e){int expected=0;queryFailure.compare_exchange_strong(expected,int(e.error));}
