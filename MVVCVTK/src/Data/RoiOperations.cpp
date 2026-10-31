@@ -131,6 +131,43 @@ void CheckCancel(const RoiOperationRequest& request) {
     try {if (request.getCancelled && request.getCancelled()) throw Failure{RoiError::Cancelled,"ROI operation cancelled."};}
     catch (const Failure&) {throw;} catch (...) {throw Failure{RoiError::Cancelled,"ROI cancellation callback failed."};}
 }
+// 独立采样/切片并行：每个工作槽由单线程独占（可保存查询实例），
+// 结果按下标写回，输出顺序与原串行扫描一致。工作线程只查 deadline，
+// 取消回调始终由主线程查询；错误码取第一次失败并与原语义同样上抛。
+std::size_t GetParallelWorkers(std::size_t limit){
+    return std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),limit});
+}
+template<class Body>
+void RunParallelIndexed(const RoiOperationRequest& request,std::size_t count,std::size_t maxWorkers,Body&& body){
+    std::atomic<std::size_t> next{0};std::atomic<int> failure{0};
+    RoiOperationRequest threaded=request;threaded.getCancelled={};
+    const auto record=[&](RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));};
+    const std::size_t workers=GetParallelWorkers(maxWorkers);
+    const auto worker=[&](std::size_t slot,bool mainThread){
+        try{
+            for(;;){
+                if(failure.load(std::memory_order_relaxed))return;
+                const auto index=next.fetch_add(1,std::memory_order_relaxed);if(index>=count)return;
+                if(mainThread){CheckCancel(request);body(index,request,slot);}
+                else{if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};body(index,threaded,slot);}
+            }
+        }catch(const Failure& e){record(e.error);}
+        catch(const std::bad_alloc&){record(RoiError::TooLarge);}
+        catch(...){record(RoiError::InvalidRequest);}
+    };
+    std::vector<std::thread> pool;pool.reserve(workers>1?workers-1:0);
+    for(std::size_t w=1;w<workers;++w){try{pool.emplace_back(worker,w,false);}catch(...){record(RoiError::InvalidRequest);break;}}
+    worker(0,true);for(auto& thread:pool)thread.join();
+    if(failure.load()){const auto code=static_cast<RoiError>(failure.load());
+        throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI operation failed."};}
+}
+template<class Body>
+void RunParallelSlices(const RoiOperationRequest& request,std::int64_t firstZ,std::int64_t lastZ,std::size_t maxWorkers,Body&& body){
+    if(lastZ<firstZ)return;
+    const auto count=std::size_t(lastZ-firstZ+1);
+    RunParallelIndexed(request,count,maxWorkers,[&](std::size_t index,const RoiOperationRequest& check,std::size_t slot){
+        body(firstZ+std::int64_t(index),check,slot);});
+}
 bool Insert(Cells& cells,const Index& index,const RoiOperationRequest&){return cells.insert(index);}
 Point GetPoint(const GridGeometry3D& g,const Index& i) {
     Point p=g.origin;for (int r=0;r<3;++r) for (int a=0;a<3;++a) p[r]+=g.direction[r*3+a]*g.spacing[a]*i[a];return p;
@@ -327,6 +364,61 @@ template<class F> void ForCells(const ImageGrid3DPayload& image,const RoiOperati
         CheckCancel(request);
         for (std::int64_t x=extent[0];x<=extent[1];++x) {if(!((x-extent[0])%1024))CheckCancel(request);Index i{static_cast<int>(x),static_cast<int>(y),static_cast<int>(z)};if (GetValidCell(image,i)) visit(i);}
     }
+}
+// 变换重采样的逐体素谓词路径：按 z 切片并行，每个工作槽独占查询实例。
+// 访问顺序、有效格过滤与 run 合并规则同原 ForCells + TransformRunSink。
+Cells GetTransformRasterBinary(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const Matrix& inverse,const std::optional<std::array<double,6>>& bounds,const RoiOperationRequest& request){
+    Cells cells;const auto range=GetCellExtent(image.GetGeometry(),bounds);if(!range)return cells;
+    const auto& extent=*range;const auto& grid=image.GetGeometry();
+    const std::size_t zCount=std::size_t(extent[5]-extent[4]+1);
+    std::vector<Cells> slices(zCount);
+    std::vector<RoiQueryResult> queries(GetParallelWorkers(16));
+    const auto makeQuery=[&](std::size_t slot)->RoiQuery&{
+        auto& prepared=queries[slot];if(prepared.query)return *prepared.query;
+        auto result=input->GetQuery();
+        Require(result.error==RoiError::None && result.query,result.error==RoiError::None?RoiError::Unavailable:result.error,"ROI transform query is unavailable.");
+        prepared=std::move(result);return *prepared.query;};
+    RunParallelSlices(request,extent[4],extent[5],16,[&](std::int64_t z,const RoiOperationRequest&,std::size_t slot){
+        auto& query=makeQuery(slot);auto& local=slices[std::size_t(z-extent[4])];
+        for(std::int64_t y=extent[2];y<=extent[3];++y){
+            std::int64_t first=1,last=0;
+            const auto flush=[&](){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;};
+            for(std::int64_t x=extent[0];x<=extent[1];++x){
+                const Index index{x,y,z};
+                if(!GetValidCell(image,index))continue;
+                if(!query.GetContains(Transform(inverse,GetPoint(grid,index)))){flush();continue;}
+                if(last+1==x)last=x;else{flush();first=x;last=x;}
+            }
+            flush();
+        }
+    });
+    for(auto& slice:slices)for(auto& row:std::move(slice).ReleaseRows())cells.AdoptRow(row.first,std::move(row.second));
+    return cells;
+}
+// 保标签重采样：逐体素取标签并按 x 行合并；按 z 切片并行后按下标顺序拼接。
+std::vector<RoiVoxelRun> GetTransformRasterLabels(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const Matrix& inverse,const RoiOperationRequest& request){
+    std::vector<RoiVoxelRun> runs;const auto range=GetCellExtent(image.GetGeometry(),std::nullopt);if(!range)return runs;
+    const auto& extent=*range;const auto& grid=image.GetGeometry();
+    std::vector<std::vector<RoiVoxelRun>> slices(std::size_t(extent[5]-extent[4]+1));
+    std::vector<std::unique_ptr<RoiLabelQuery>> queries(GetParallelWorkers(16));
+    const auto makeQuery=[&](std::size_t slot)->RoiLabelQuery&{
+        if(!queries[slot]){queries[slot]=RoiEvaluator::GetLabelQuery(input);
+            Require(queries[slot]!=nullptr,RoiError::Unavailable,"ROI label query preparation failed.");}
+        return *queries[slot];};
+    RunParallelSlices(request,extent[4],extent[5],16,[&](std::int64_t z,const RoiOperationRequest&,std::size_t slot){
+        auto& query=makeQuery(slot);auto& local=slices[std::size_t(z-extent[4])];
+        for(std::int64_t y=extent[2];y<=extent[3];++y)for(std::int64_t x=extent[0];x<=extent[1];++x){
+            const Index i{x,y,z};if(!GetValidCell(image,i))continue;
+            const auto label=query.GetLabel(Transform(inverse,GetPoint(grid,i)));if(!label)continue;
+            Require(label<=std::numeric_limits<std::uint32_t>::max(),RoiError::UnsupportedRoi,"SourceLabelWidth: sampled label exceeds UINT32_MAX.");
+            if(!local.empty() && local.back().first[1]==i[1] && local.back().first[2]==i[2] && std::int64_t(local.back().last)+1==i[0] && local.back().label==label)local.back().last=static_cast<int>(i[0]);
+            else local.push_back({{static_cast<int>(i[0]),static_cast<int>(i[1]),static_cast<int>(i[2])},static_cast<int>(i[0]),static_cast<std::uint32_t>(label)});
+        }
+    });
+    for(auto& slice:slices)runs.insert(runs.end(),slice.begin(),slice.end());
+    return runs;
 }
 RoiReadSnapshot GetRead(const DataGraphSnapshot& graph,const DataRevisionRef& ref,const DataRevisionRef& source) {
     auto read=RoiEvaluator::GetRoi(graph,ref,source);Require(read.error==RoiError::None && read.roi,read.error,"ROI input cannot be read.");return read.roi;
@@ -1329,15 +1421,15 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
     Point normal{localInverse[8],localInverse[9],localInverse[10]};const auto normalLength=std::hypot(normal[0],normal[1],normal[2]);Require(std::isfinite(normalLength) && normalLength>0,RoiError::InvalidGeometry,"Adaptive plane normal is unavailable.");for(auto& value:normal)value/=normalLength;
     const auto sourceMatrix=GetSourceMatrix(grid);double planeHalf=0;
     for(int a=0;a<3;++a){double projection=0;for(int r=0;r<3;++r)projection+=normal[r]*sourceMatrix[r*4+a];planeHalf+=std::abs(projection)*.5;}
-    const auto snap=[&](const std::array<double,2>& local){
-        CheckCancel(request);if(params.searchDistanceMm==0 || params.smoothing==1)return local;const auto original=Transform(matrix,{local[0],local[1],middle}),index=Transform(sourceInverse,original);
+    const auto snap=[&](const std::array<double,2>& local,const RoiOperationRequest& check){
+        CheckCancel(check);if(params.searchDistanceMm==0 || params.smoothing==1)return local;const auto original=Transform(matrix,{local[0],local[1],middle}),index=Transform(sourceInverse,original);
         std::array<std::int64_t,3> low{},high{};
         for(int a=0;a<3;++a){const auto span=params.searchDistanceMm*std::hypot(sourceInverse[a*4],sourceInverse[a*4+1],sourceInverse[a*4+2]);
             const double first=std::max(double(grid.extent[a*2]),std::ceil(index[a]-span)),last=std::min(double(grid.extent[a*2+1]),std::floor(index[a]+span));
             if(first>last)return local;low[a]=static_cast<std::int64_t>(first);high[a]=static_cast<std::int64_t>(last);}
         double best=-1,bestDistance=INFINITY,bestScale=0,bestSquared=1;Point selected=original;std::size_t visited=0;
         std::function<long double(const Index&)> windowGray;long double minimum=0,maximum=0;
-        for(auto z=low[2];z<=high[2];++z)for(auto y=low[1];y<=high[1];++y)for(auto x=low[0];x<=high[0];++x){if(!(visited++%1024))CheckCancel(request);Index i{x,y,z};if(!GetValidCell(image,i))continue;
+        for(auto z=low[2];z<=high[2];++z)for(auto y=low[1];y<=high[1];++y)for(auto x=low[0];x<=high[0];++x){if(!(visited++%1024))CheckCancel(check);Index i{x,y,z};if(!GetValidCell(image,i))continue;
             const auto point=GetPoint(grid,i);const auto delta=Subtract(point,original);const double distance=std::hypot(delta[0],delta[1],delta[2]);if(distance>params.searchDistanceMm || std::abs(Dot(delta,normal))>planeHalf)continue;
             if(!windowGray)windowGray=GetGrayOffsets(image,i);const auto value=windowGray(i);
             Require(std::isfinite(value),RoiError::InvalidGeometry,"Adaptive search window gray span overflows.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);
@@ -1363,19 +1455,31 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
         if(bestScale<=threshold)return local;
         const auto transformed=Transform(localInverse,selected);return std::array<double,2>{transformed[0],transformed[1]};
     };
-    std::vector<std::vector<std::array<double,2>>> snapped;
-    for(const auto& ring:controls){Require(ring.size()>=(line?2u:3u),RoiError::InvalidGeometry,"Adaptive path has too few control points.");std::vector<std::array<double,2>> output;
+    // 采样点全部生成后对每个采样独立做 snap；按原顺序写回再逐环去重。
+    // 同一采样的灰度读取/梯度与相邻采样无关，并行不改变结果。
+    struct Sample final {std::array<double,2> local{};};
+    std::vector<Sample> samples;std::vector<std::vector<std::size_t>> sampleCounts;
+    for(const auto& ring:controls){Require(ring.size()>=(line?2u:3u),RoiError::InvalidGeometry,"Adaptive path has too few control points.");
         for(const auto& point:ring)Require(std::isfinite(point[0]) && std::isfinite(point[1]),RoiError::InvalidGeometry,"Adaptive controls are undefined.");
-        const auto segments=line?ring.size()-1:ring.size();
+        const auto segments=line?ring.size()-1:ring.size();auto& counts=sampleCounts.emplace_back();counts.reserve(segments);
         for(std::size_t k=0;k<segments;++k){const auto& first=ring[k];const auto& last=ring[(k+1)%ring.size()];
             const auto a=Transform(matrix,{first[0],first[1],middle}),b=Transform(matrix,{last[0],last[1],middle});
             Require(std::all_of(a.begin(),a.end(),[](double v){return std::isfinite(v);}) && std::all_of(b.begin(),b.end(),[](double v){return std::isfinite(v);}),RoiError::InvalidGeometry,"Adaptive controls overflow source coordinates.");
             const double distance=std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]),planned=std::max(1.,std::ceil(distance/sampleStep));
             Require(std::isfinite(planned) && planned<double(std::numeric_limits<std::size_t>::max()),RoiError::TooLarge,"Adaptive path sampling overflows.");
-            const auto steps=static_cast<std::size_t>(planned);
-            for(std::size_t j=0;j<steps;++j){const double t=double(j)/double(steps);const auto point=snap({first[0]+t*(last[0]-first[0]),first[1]+t*(last[1]-first[1])});
-                if(output.empty() || point!=output.back())output.push_back(point);}}
-        if(line){const auto point=snap(ring.back());if(output.empty() || point!=output.back())output.push_back(point);}
+            const auto steps=static_cast<std::size_t>(planned);counts.push_back(steps);
+            for(std::size_t j=0;j<steps;++j){const double t=double(j)/double(steps);samples.push_back({{first[0]+t*(last[0]-first[0]),first[1]+t*(last[1]-first[1])}});}}
+        if(line)samples.push_back({ring.back()});
+    }
+    std::vector<std::array<double,2>> snappedPoints(samples.size());
+    if(params.searchDistanceMm==0 || params.smoothing==1){for(std::size_t k=0;k<samples.size();++k)snappedPoints[k]=samples[k].local;}
+    else RunParallelIndexed(request,samples.size(),16,[&](std::size_t k,const RoiOperationRequest& check,std::size_t){
+        snappedPoints[k]=snap(samples[k].local,check);});
+    std::vector<std::vector<std::array<double,2>>> snapped;std::size_t cursor=0;
+    for(std::size_t ringIndex=0;ringIndex<controls.size();++ringIndex){std::vector<std::array<double,2>> output;
+        for(const auto count:sampleCounts[ringIndex])for(std::size_t j=0;j<count;++j){const auto& point=snappedPoints[cursor++];
+            if(output.empty() || point!=output.back())output.push_back(point);}
+        if(line){const auto& point=snappedPoints[cursor++];if(output.empty() || point!=output.back())output.push_back(point);}
         else if(output.size()>1 && output.front()==output.back())output.pop_back();
         snapped.push_back(std::move(output));
     }
@@ -1417,7 +1521,33 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
             if(first)runs.push_back({*first,extent[1]});
             for(const auto z:depths){CheckCancel(request);for(const auto& run:runs)cells.InsertRun({run.first,y,z},run.second);}
         }
-    }else ForCells(image,request,[&](const Index& i){if(query.query->GetContains(GetPoint(grid,i)))cells.insert(i);},bounds);
+    }else{
+        // 非行复用：按 z 切片并行，每个工作槽独占查询实例；逐体素谓词与原路径相同。
+        const auto range=GetCellExtent(grid,bounds);
+        if(range){
+            const auto& extent=*range;
+            std::vector<Cells> slices(std::size_t(extent[5]-extent[4]+1));
+            std::vector<RoiQueryResult> queries(GetParallelWorkers(16));
+            RunParallelSlices(request,extent[4],extent[5],16,[&](std::int64_t z,const RoiOperationRequest&,std::size_t slot){
+                auto& prepared=queries[slot];
+                if(!prepared.query){auto result=preview.roi->GetQuery();
+                    Require(result.error==RoiError::None && result.query,result.error==RoiError::None?RoiError::Unavailable:result.error,"Adaptive line query failed.");prepared=std::move(result);}
+                auto& local=slices[std::size_t(z-extent[4])];
+                for(std::int64_t y=extent[2];y<=extent[3];++y){
+                    std::int64_t first=1,last=0;
+                    const auto flush=[&](){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;};
+                    for(std::int64_t x=extent[0];x<=extent[1];++x){
+                        const Index index{x,y,z};
+                        if(!GetValidCell(image,index))continue;
+                        if(!prepared.query->GetContains(GetPoint(grid,index))){flush();continue;}
+                        if(last+1==x)last=x;else{flush();first=x;last=x;}
+                    }
+                    flush();
+                }
+            });
+            for(auto& slice:slices)for(auto& row:std::move(slice).ReleaseRows())cells.AdoptRow(row.first,std::move(row.second));
+        }
+    }
     return GetVoxelDefinition(request.source,cells);
 }
 std::array<double,3> GetTensorValues(std::array<double,9> matrix){
@@ -2561,43 +2691,21 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                             if(bounds)++transformBoundedTargets;else ++transformFallbackTargets;
 #endif
-                            TransformRunSink sink{cells};
-                            ForCells(*targetImage,request,[&](const Index& i){
-#if defined(MVVCVTK_ROI_DIAGNOSTICS)
-                                ++transformScanQueries;
-#endif
-                                const bool selected=targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)));
-                                if(selected || sink.active())sink.add(i,selected);},bounds);
-                            sink.flush();
+                            cells=GetTransformRasterBinary(*targetImage,target,inverse,bounds,request);
                         }add(GetVoxelDefinition(targetRef,cells));}
                     else if(params.labelPolicy==RoiTransformLabelPolicy::BinaryOne){Cells cells;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                         ++transformFallbackTargets;
 #endif
-                        TransformRunSink sink{cells};
-                        ForCells(*targetImage,request,[&](const Index& i){
-#if defined(MVVCVTK_ROI_DIAGNOSTICS)
-                            ++transformScanQueries;
-#endif
-                            const bool selected=targetQuery.query->GetContains(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)));
-                            if(selected || sink.active())sink.add(i,selected);});
-                        sink.flush();add(GetVoxelDefinition(targetRef,cells));}
+                        cells=GetTransformRasterBinary(*targetImage,target,inverse,std::nullopt,request);
+                        add(GetVoxelDefinition(targetRef,cells));}
                     else{
                         // 保标签模式逐点采样，不使用只存二值区间的快路。
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                         ++transformFallbackTargets;
 #endif
-                        const auto query=RoiEvaluator::GetLabelQuery(target);Require(query!=nullptr,RoiError::Unavailable,"ROI label query preparation failed.");
-                        std::vector<RoiVoxelRun> runs;
-                        ForCells(*targetImage,request,[&](const Index& i){
-#if defined(MVVCVTK_ROI_DIAGNOSTICS)
-                            ++transformScanQueries;
-#endif
-                            const auto label=query->GetLabel(Transform(inverse,GetPoint(targetImage->GetGeometry(),i)));if(!label)return;
-                            Require(label<=std::numeric_limits<std::uint32_t>::max(),RoiError::UnsupportedRoi,"SourceLabelWidth: sampled label exceeds UINT32_MAX.");
-                            if(!runs.empty() && runs.back().first[1]==i[1] && runs.back().first[2]==i[2] && std::int64_t(runs.back().last)+1==i[0] && runs.back().label==label)runs.back().last=static_cast<int>(i[0]);
-                            else runs.push_back({{static_cast<int>(i[0]),static_cast<int>(i[1]),static_cast<int>(i[2])},static_cast<int>(i[0]),static_cast<std::uint32_t>(label)});
-                        });add(GetVoxelDefinition(targetRef,std::make_shared<const RoiVoxelSet>(std::move(runs))));
+                        auto runs=GetTransformRasterLabels(*targetImage,target,inverse,request);
+                        add(GetVoxelDefinition(targetRef,std::make_shared<const RoiVoxelSet>(std::move(runs))));
                     }
                 } else if constexpr (std::is_same_v<T,RoiMeshParams>) {
                     Require(std::isfinite(params.inward) && std::isfinite(params.outward) && params.inward>=0 && params.outward>=0,RoiError::InvalidRequest,"Invalid ROI surface layer thickness.");
