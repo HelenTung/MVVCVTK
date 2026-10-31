@@ -815,7 +815,9 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
     const std::size_t perSliceBytes=sliceCells*sizeof(std::uint16_t);
     const std::size_t budgetSlices=perSliceBytes?xyBudgetBytes/perSliceBytes:0;
     const std::size_t windowSlices=std::min<std::size_t>(nz,std::max<std::size_t>(2*zMargin+1,budgetSlices));
-    const std::size_t stripHeight=windowSlices>2*zMargin?windowSlices-2*zMargin:1;
+    // 窗口已覆盖整个盒子时一次处理（含 nz≤2*zMargin+1 的退化情形），避免条带高为 1
+    // 时每条带都重做整窗 z 变换；结果与条带切分无关。
+    const std::size_t stripHeight=windowSlices==nz?nz:(windowSlices>2*zMargin?windowSlices-2*zMargin:1);
     std::vector<std::uint16_t> xy(windowSlices*sliceCells);
     // 源行按 z 分桶，条带只取窗口内的行（Cells 行键为 (y,z)，不能按 z 连续迭代）。
     struct SourceRow final {std::int64_t y;const Cells::Runs* runs;};

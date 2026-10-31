@@ -575,6 +575,14 @@ void MorphologyEdtPath() {
     RoiOperationRequest request=f.Operation(whole,RoiMorphologyParams{RoiMorphologyOperation::Erode,8,RoiRadiusUnit::Voxels});request.output=RoiOutputMode::CreateNew;
     const auto eroded=f.service.SetOperation(request);
     Require(eroded.error==RoiError::None && f.Count(eroded.rois[0])==125 && f.Read(eroded.rois[0])->GetContains({8,10,10}) && !f.Read(eroded.rois[0])->GetContains({7,10,10}),"EDT erosion boundary differs");
+    // nz <= 2*halo：条带窗口覆盖整个盒子（r18 起一次处理），结果仍与解析球一致。
+    GridGeometry3D thin;thin.extent={0,20,0,20,0,8};thin.dimensions={21,21,9};thin.spacing={1,1,1};
+    Fixture tf(thin,std::vector<std::uint8_t>(21*21*9,10));const auto thinPoint=tf.Create({{{10,10,4},1}});
+    RoiOperationRequest thinRequest=tf.Operation(thinPoint,RoiMorphologyParams{RoiMorphologyOperation::Dilate,8,RoiRadiusUnit::Voxels});thinRequest.output=RoiOutputMode::CreateNew;
+    const auto thinDilated=tf.service.SetOperation(thinRequest);
+    std::size_t thinExpected=0;
+    for(int z=0;z<9;++z)for(int y=0;y<21;++y)for(int x=0;x<21;++x)if(std::hypot(double(x-10),double(y-10),double(z-4))<=8)++thinExpected;
+    Require(thinDilated.error==RoiError::None && tf.Count(thinDilated.rois[0])==thinExpected,"thin-box (nz<=2*halo) EDT differs from the analytic ball");
 }
 void AdaptiveLineBlockPath() {
     // 倾斜平面使行复用不成立，强制走胶囊块剔除；结果必须与该 Brush 谓词逐体素一致。
