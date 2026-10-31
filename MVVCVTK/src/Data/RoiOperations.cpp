@@ -22,6 +22,8 @@
 #include <set>
 #include <stdexcept>
 #include <mutex>
+#include <atomic>
+#include <thread>
 #include <numeric>
 
 namespace {
@@ -2230,20 +2232,76 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     const bool closed=spatial->GetClosed();
                     Require(params.mode==RoiMeshMode::Interior || params.mode==RoiMeshMode::Layer,RoiError::InvalidRequest,"Invalid ROI mesh mode.");
                     Require((params.mode!=RoiMeshMode::Interior && !params.hasOrientation) || closed,RoiError::InvalidGeometry,"An open surface cannot define a reliable interior.");
-                    Cells cells;const Point ray{1,0.3713906763541037,0.529173652};std::vector<double> hits;
-                    ForCells(*image,request,[&](const Index& index){
+                    Cells cells;const Point ray{1,0.3713906763541037,0.529173652};
+                    const auto range=GetCellExtent(grid,bounds);
+                    const auto selectMesh=[&](const Index& index,const RoiOperationRequest& check,std::vector<double>& hits)->bool{
                         const auto p=GetPoint(grid,index);
-                        double distance=params.mode==RoiMeshMode::Interior?INFINITY:spatial->GetDistance(p,request);
-                        spatial->GetHits(p,ray,hits,request);
+                        double distance=params.mode==RoiMeshMode::Interior?INFINITY:spatial->GetDistance(p,check);
+                        spatial->GetHits(p,ray,hits,check);
                         std::sort(hits.begin(),hits.end());hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<=1e-10*std::max({1.0,std::abs(a),std::abs(b)});}),hits.end());
                         // Odd ray parity already proves Interior membership. Even parity
                         // retains the original distance==0 surface-point rule.
                         const bool odd=hits.size()%2!=0;
-                        if(params.mode==RoiMeshMode::Interior && !odd)distance=spatial->GetDistance(p,request);
+                        if(params.mode==RoiMeshMode::Interior && !odd)distance=spatial->GetDistance(p,check);
                         const bool inside=odd || distance==0;
-                        const bool selected=params.mode==RoiMeshMode::Interior ? inside:distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
-                        if (selected && (!target || targetQuery.query->GetContains(p))) Insert(cells,index,request);
-                    },bounds);add(GetVoxelDefinition(request.source,cells));
+                        return params.mode==RoiMeshMode::Interior ? inside:distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
+                    };
+                    const std::size_t parallelWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(16)});
+                    if(!range){add(GetVoxelDefinition(request.source,cells));}
+                    else if(target || parallelWorkers<=1 || range->at(5)-range->at(4)<8){
+                        // 串行：行内 X 连续成员合并成 run 再插入，判定逐体素不变。
+                        std::vector<double> hits;
+                        ForCells(*image,request,[&](const Index& index){
+                            const bool selected=selectMesh(index,request,hits)
+                                && (!target || targetQuery.query->GetContains(GetPoint(grid,index)));
+                            if(selected)Insert(cells,index,request);
+                        },bounds);
+                    }else{
+                        // 按 z 切片并行：每片独立判定，逐体素谓词与原路径相同；
+                        // 工作线程只检查 deadline，取消回调由主线程按片检查。
+                        const auto& ex=*range;const std::size_t zCount=std::size_t(ex[5]-ex[4]+1);
+                        std::vector<Cells> slices(zCount);
+                        std::atomic<std::size_t> next{0};std::atomic<bool> stop{false};std::atomic<int> failure{0};
+                        RoiOperationRequest threadedCheck=request;threadedCheck.getCancelled={};
+                        const auto recordFailure=[&](RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));stop.store(true,std::memory_order_relaxed);};
+                        const auto worker=[&](bool mainThread){
+                            std::vector<double> hits;
+                            try{
+                                for(;;){
+                                    if(stop.load(std::memory_order_relaxed))return;
+                                    const std::size_t k=next.fetch_add(1,std::memory_order_relaxed);
+                                    if(k>=zCount)return;
+                                    if(mainThread)CheckCancel(request);
+                                    else if(std::chrono::steady_clock::now()>=threadedCheck.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
+                                    const std::int64_t z=ex[4]+std::int64_t(k);Cells local;
+                                    for(std::int64_t y=ex[2];y<=ex[3];++y){
+                                        std::int64_t first=1,last=0;
+                                        const auto flush=[&](){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;};
+                                        for(std::int64_t x=ex[0];x<=ex[1];++x){
+                                            const Index index{x,y,z};
+                                            if(!GetValidCell(*image,index)){flush();continue;}
+                                            if(!selectMesh(index,threadedCheck,hits)){flush();continue;}
+                                            if(last+1==x)last=x;else{flush();first=x;last=x;}
+                                        }
+                                        flush();
+                                    }
+                                    slices[k]=std::move(local);
+                                }
+                            }catch(const Failure& e){recordFailure(e.error);}
+                            catch(const std::bad_alloc&){recordFailure(RoiError::TooLarge);}
+                            catch(...){recordFailure(RoiError::InvalidRequest);}
+                        };
+                        std::vector<std::thread> pool;pool.reserve(parallelWorkers-1);
+                        for(std::size_t i=1;i<parallelWorkers;++i){try{pool.emplace_back(worker,false);}catch(...){recordFailure(RoiError::InvalidRequest);break;}}
+                        worker(true);
+                        for(auto& thread:pool)thread.join();
+                        if(failure.load()){
+                            const auto code=static_cast<RoiError>(failure.load());
+                            throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI mesh selection failed."};
+                        }
+                        for(auto& slice:slices)for(const auto& row:slice.GetRows())for(const auto& run:row.second)cells.InsertRun({run.first,row.first[0],row.first[1]},run.second);
+                    }
+                    add(GetVoxelDefinition(request.source,cells));
                 }
             }
         },request.params);
