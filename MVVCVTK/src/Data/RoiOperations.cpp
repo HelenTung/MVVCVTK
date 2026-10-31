@@ -623,6 +623,198 @@ Cells Morph(const Cells& cells,const std::vector<Cells::Span>& kernel,bool dilat
         if(!current.empty())result.AdoptRow(row.first,Cells::Runs(current.begin(),current.end()));
     }return result;
 }
+// ---- 球核精确整数距离变换快路 ----
+// 原实现把核展开成行区间，对每个输入行与每个核区间求平移/交集。球核是
+// 整数偏移集 K={k: hypot(J k) <= radius}；当 K 恰为整数索引球
+// {k: kx^2+ky^2+kz^2 <= D} 时，集合运算等价于精确整数平方距离阈值：
+//   膨胀 p∈M⊕K ⇔ min_{q∈M} d2(p−q) <= D
+//   腐蚀 p∈M⊖K ⇔ min_{q∉M} d2(p−q) >  D
+// （K 关于原点对称，腐蚀的 p+k 与 p−k 等价。）全部为整数比较，无浮点
+// 舍入；K 是索引球这一前提在计划阶段对 halo 盒内全部偏移逐项核验，
+// 核验失败或规模超出上限时回退原逐核平移。
+struct MorphEdtPlan final {
+    bool valid=false;std::int64_t halo[3]{};std::uint32_t maximum=0,cap=0;
+};
+MorphEdtPlan GetMorphEdtPlan(const GridGeometry3D& grid,const RoiMorphologyParams& params,const RoiOperationRequest& request){
+    MorphEdtPlan plan;
+    if(params.kernel.value_or(RoiMorphologyKernel::Sphere)!=RoiMorphologyKernel::Sphere)return plan;
+    if(!(params.radius>0))return plan;
+    Matrix j=roiIdentityMatrix;
+    for(int r=0;r<3;++r)for(int c=0;c<3;++c)j[r*4+c]=params.unit==RoiRadiusUnit::Voxels?(r==c?1.0:0.0):grid.direction[r*3+c]*grid.spacing[c];
+    Matrix inverse;try{inverse=Invert(j);}catch(...){return plan;}
+    std::int64_t halo[3]{};
+    for(int a=0;a<3;++a){
+        const double size=std::ceil(params.radius*std::hypot(inverse[a*4],inverse[a*4+1],inverse[a*4+2]));
+        if(!std::isfinite(size) || size<1 || size>160)return plan;
+        halo[a]=static_cast<std::int64_t>(size);
+    }
+    // 小核在原逐核平移下已很快，不额外占用整卷距离数组。
+    if(std::max({halo[0],halo[1],halo[2]})<8)return plan;
+    const std::uint64_t cube=std::uint64_t(2*halo[0]+1)*std::uint64_t(2*halo[1]+1)*std::uint64_t(2*halo[2]+1);
+    if(cube>20000000ULL)return plan;
+    const auto offsetSquared=[](std::int64_t x,std::int64_t y,std::int64_t z){
+        return std::uint64_t(x)*std::uint64_t(x)+std::uint64_t(y)*std::uint64_t(y)+std::uint64_t(z)*std::uint64_t(z);};
+    const auto inside=[&](std::int64_t x,std::int64_t y,std::int64_t z){
+        const auto q=Transform(j,{double(x),double(y),double(z)});
+        return std::hypot(q[0],q[1],q[2])<=params.radius;};
+    std::uint64_t maximum=0;bool any=false;
+    for(std::int64_t z=-halo[2];z<=halo[2];++z){CheckCancel(request);
+        for(std::int64_t y=-halo[1];y<=halo[1];++y)for(std::int64_t x=-halo[0];x<=halo[0];++x){
+            if(!inside(x,y,z))continue;maximum=std::max(maximum,offsetSquared(x,y,z));any=true;}}
+    if(!any || maximum>65534ULL)return plan;
+    // 索引球内偏移必须全部落在核枚举盒内，否则 K 不能由该球表示。
+    for(int a=0;a<3;++a)if(maximum>std::uint64_t(halo[a])*std::uint64_t(halo[a]))return plan;
+    for(std::int64_t z=-halo[2];z<=halo[2];++z){CheckCancel(request);
+        for(std::int64_t y=-halo[1];y<=halo[1];++y)for(std::int64_t x=-halo[0];x<=halo[0];++x){
+            if(inside(x,y,z)!=(offsetSquared(x,y,z)<=maximum))return plan;}}
+    plan.valid=true;for(int a=0;a<3;++a)plan.halo[a]=halo[a];
+    plan.maximum=static_cast<std::uint32_t>(maximum);plan.cap=plan.maximum+1;return plan;
+}
+std::int64_t CeilDivide(std::int64_t a,std::int64_t b){const std::int64_t quotient=a/b,remainder=a%b;return remainder>0?quotient+1:quotient;}
+// 单轴下包络：data[i*stride] 为输入平方距离（已截断到 cap），
+// 写回 min_q(data[q*stride]+(i−q)^2)，同样截断到 cap。
+void TransformDistanceLine(std::uint16_t* data,std::size_t count,std::size_t stride,
+    std::int64_t* positions,std::int64_t* starts,std::uint16_t* output,std::uint32_t cap){
+    const std::int64_t infinite=std::numeric_limits<std::int64_t>::max()/4;
+    std::size_t k=0;positions[0]=0;starts[0]=-infinite;starts[1]=infinite;
+    for(std::size_t q=1;q<count;++q){
+        const std::int64_t value=std::int64_t(data[q*stride])+std::int64_t(q)*std::int64_t(q);
+        std::int64_t start;
+        for(;;){
+            const std::int64_t previous=std::int64_t(data[std::size_t(positions[k])*stride])+positions[k]*positions[k];
+            start=CeilDivide(value-previous,2*(std::int64_t(q)-positions[k]));
+            if(start>starts[k])break;
+            --k;
+        }
+        ++k;positions[k]=std::int64_t(q);starts[k]=start;starts[k+1]=infinite;
+    }
+    std::size_t segment=0;
+    for(std::size_t i=0;i<count;++i){
+        while(starts[segment+1]<=std::int64_t(i))++segment;
+        const std::int64_t delta=std::int64_t(i)-positions[segment];
+        const std::int64_t value=std::int64_t(data[std::size_t(positions[segment])*stride])+delta*delta;
+        output[i]=static_cast<std::uint16_t>(value<std::int64_t(cap)?value:std::int64_t(cap));
+    }
+    for(std::size_t i=0;i<count;++i)data[i*stride]=output[i];
+}
+bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipDilate,const GridGeometry3D& grid,const RoiOperationRequest& request,Cells& result){
+    result=Cells{};if(cells.empty())return true;
+    // low 以 (min,max) 成对保存 x/y/z。
+    std::array<std::int64_t,6> low{INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN};
+    for(const auto& row:cells.GetRows()){
+        if(row.first[0]<low[2])low[2]=row.first[0];if(row.first[0]>low[3])low[3]=row.first[0];
+        if(row.first[1]<low[4])low[4]=row.first[1];if(row.first[1]>low[5])low[5]=row.first[1];
+        if(!row.second.empty()){
+            if(row.second.front().first<low[0])low[0]=row.second.front().first;
+            if(row.second.back().second>low[1])low[1]=row.second.back().second;
+        }
+    }
+    if(low[0]==INT64_MAX)return true; // 只有空行：结果为空。
+    std::array<std::int64_t,3> boxLow{},boxHigh{};std::size_t dimensions[3]{};std::size_t volume=1;
+    for(int a=0;a<3;++a){
+        // 最终膨胀随后会被裁到源域，只需域内结果；腐蚀与中间膨胀仍需域外 halo。
+        const bool clipped=dilate && clipDilate;
+        const std::int64_t margin=clipped?0:plan.halo[a];
+        boxLow[a]=std::max(low[a*2]-plan.halo[a],std::int64_t(grid.extent[a*2])-margin);
+        boxHigh[a]=std::min(low[a*2+1]+plan.halo[a],std::int64_t(grid.extent[a*2+1])+margin);
+        if(boxHigh[a]<boxLow[a])return true;
+        const auto span=std::uint64_t(boxHigh[a]-boxLow[a])+1;
+        if(volume>std::numeric_limits<std::size_t>::max()/span)return false;
+        dimensions[a]=std::size_t(span);volume*=dimensions[a];
+    }
+    if(volume>1500000000ULL)return false;
+    const std::size_t nx=dimensions[0],ny=dimensions[1],nz=dimensions[2];
+    const std::uint16_t seed=dilate?std::uint16_t(0):std::uint16_t(plan.cap);
+    const std::uint16_t other=dilate?std::uint16_t(plan.cap):std::uint16_t(0);
+    // 稀释到 16 位：只保留 <= D 的信息，cap=D+1 截断不改变阈值集合。
+    std::vector<std::uint16_t> distance(volume,other);
+    for(const auto& row:cells.GetRows()){
+        const std::int64_t y=row.first[0],z=row.first[1];
+        if(y<boxLow[1] || y>boxHigh[1] || z<boxLow[2] || z>boxHigh[2])continue;
+        auto* line=distance.data()+nx*(std::size_t(y-boxLow[1])+ny*std::size_t(z-boxLow[2]));
+        for(const auto& run:row.second){
+            const auto first=std::max<std::int64_t>(run.first,boxLow[0]),last=std::min<std::int64_t>(run.second,boxHigh[0]);
+            if(first>last)continue;
+            std::fill(line+std::size_t(first-boxLow[0]),line+std::size_t(last-boxLow[0])+1,seed);
+        }
+    }
+    const std::size_t workers=GetParallelWorkers(16);
+    std::vector<std::vector<std::int64_t>> positions(workers),starts(workers);
+    std::vector<std::vector<std::uint16_t>> output(workers);
+    const auto prepare=[&](std::size_t slot,std::size_t length){
+        auto& p=positions[slot];auto& s=starts[slot];auto& o=output[slot];
+        if(p.size()<length+2){p.resize(length+2);s.resize(length+2);o.resize(length);}
+    };
+    // X 轴只需两遍最近种子扫描（一维平方距离就是索引距离的平方）。
+    RunParallelIndexed(request,nz*ny,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t){
+        const std::size_t z=line/ny,y=line%ny;auto* row=distance.data()+nx*(y+ny*z);
+        std::uint32_t d=plan.cap;
+        for(std::size_t x=0;x<nx;++x){if(row[x]==0)d=0;else d=std::min(d+1,plan.cap);row[x]=static_cast<std::uint16_t>(d);}
+        d=plan.cap;
+        for(std::size_t i=nx;i-->0;){const std::uint32_t forward=row[i];d=(forward==0)?0:std::min(d+1,plan.cap);
+            const std::uint32_t value=std::min(forward,d);const std::uint64_t squared=std::uint64_t(value)*value;
+            row[i]=static_cast<std::uint16_t>(squared<plan.cap?squared:plan.cap);}
+    });
+    if(ny>1)RunParallelIndexed(request,nx*nz,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t slot){
+        const std::size_t z=line/nx,x=line%nx;prepare(slot,ny);
+        TransformDistanceLine(distance.data()+x+nx*ny*z,ny,nx,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
+    });
+    // Z 轴按 XY 瓦片聚成连续行再变换，避免按 z 直接跳 nx*ny 的跨页访问。
+    if(nz>1){
+        constexpr std::size_t tileWidth=32;
+        const std::size_t tileColumns=(nx+tileWidth-1)/tileWidth,tileRows=(ny+tileWidth-1)/tileWidth;
+        std::vector<std::vector<std::uint16_t>> tileBuffers(workers);
+        RunParallelIndexed(request,tileColumns*tileRows,16,[&](std::size_t index,const RoiOperationRequest&,std::size_t slot){
+            const std::size_t column=index%tileColumns,row=index/tileColumns;
+            const std::size_t x0=column*tileWidth,y0=row*tileWidth;
+            const std::size_t x1=std::min(nx,x0+tileWidth),y1=std::min(ny,y0+tileWidth);
+            const std::size_t width=x1-x0,height=y1-y0;
+            auto& buffer=tileBuffers[slot];buffer.resize(width*height*nz);
+            for(std::size_t y=0;y<height;++y)for(std::size_t z=0;z<nz;++z)
+                std::copy_n(distance.data()+nx*((y0+y)+ny*z)+x0,width,buffer.data()+width*(y+height*z));
+            prepare(slot,nz);
+            for(std::size_t y=0;y<height;++y)for(std::size_t x=0;x<width;++x)
+                TransformDistanceLine(buffer.data()+x+width*y,nz,width*height,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
+            for(std::size_t y=0;y<height;++y)for(std::size_t z=0;z<nz;++z)
+                std::copy_n(buffer.data()+width*(y+height*z),width,distance.data()+nx*((y0+y)+ny*z)+x0);
+        });
+    }
+    // 阈值化并按行合并为 run；腐蚀只保留源域内结果（域外随后被裁掉）。
+    std::vector<Cells> slices(nz);
+    const std::int64_t maximum=std::int64_t(plan.maximum);
+    RunParallelSlices(request,0,std::int64_t(nz)-1,16,[&](std::int64_t slice,const RoiOperationRequest&,std::size_t){
+        const std::size_t z=std::size_t(slice);auto& local=slices[z];
+        const std::int64_t worldZ=boxLow[2]+std::int64_t(z);
+        if(!dilate && (worldZ<grid.extent[4] || worldZ>grid.extent[5]))return;
+        for(std::size_t y=0;y<ny;++y){
+            const std::int64_t worldY=boxLow[1]+std::int64_t(y);
+            if(!dilate && (worldY<grid.extent[2] || worldY>grid.extent[3]))continue;
+            std::size_t firstX=0,lastX=nx;
+            if(!dilate){
+                if(boxHigh[0]<grid.extent[0] || boxLow[0]>grid.extent[1])continue;
+                firstX=std::size_t(std::max<std::int64_t>(boxLow[0],grid.extent[0])-boxLow[0]);
+                lastX=std::size_t(std::min<std::int64_t>(boxHigh[0],grid.extent[1])-boxLow[0])+1;
+            }
+            const auto* row=distance.data()+nx*(y+ny*z);
+            Cells::Runs runs;std::int64_t first=1,last=0;
+            for(std::size_t x=firstX;x<lastX;++x){
+                const bool keep=dilate?std::int64_t(row[x])<=maximum:std::int64_t(row[x])>maximum;
+                const std::int64_t worldX=boxLow[0]+std::int64_t(x);
+                if(!keep){if(last>=first)runs.push_back({first,last});first=1;last=0;continue;}
+                if(last+1==worldX)last=worldX;else{if(last>=first)runs.push_back({first,last});first=worldX;last=worldX;}
+            }
+            if(last>=first)runs.push_back({first,last});
+            if(!runs.empty())local.AdoptRow({worldY,worldZ},std::move(runs));
+        }
+    });
+    for(auto& slice:slices)for(auto& row:std::move(slice).ReleaseRows())result.AdoptRow(row.first,std::move(row.second));
+    return true;
+}
+Cells ApplyMorph(const Cells& cells,const std::vector<Cells::Span>& kernel,const MorphEdtPlan& plan,bool dilate,bool clipDilate,
+    const GridGeometry3D& grid,const RoiOperationRequest& request){
+    if(plan.valid){Cells output;if(MorphEdt(cells,plan,dilate,clipDilate,grid,request,output))return output;}
+    return Morph(cells,kernel,dilate,request);
+}
 // 只改变连通域提取期间的消费索引，区间数组保持有序且不搬移。
 class ComponentRuns final {
     struct Row final {
@@ -2509,12 +2701,13 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
 
                     Require(target!=nullptr,RoiError::MissingInput,"ROI target is required.");
                     auto cells=GetCells(*image,target,request);const auto kernel=GetKernel(grid,params,request);
+                    const auto plan=GetMorphEdtPlan(grid,params,request);
                     // 域外非成员延拓；两步中间结果不裁剪，避免源边界及块接缝改变闭合结果。
                     switch (params.operation) {
-                    case RoiMorphologyOperation::Dilate:cells=Morph(cells,kernel,true,request);break;
-                    case RoiMorphologyOperation::Erode:cells=Morph(cells,kernel,false,request);break;
-                    case RoiMorphologyOperation::Open:cells=Morph(Morph(cells,kernel,false,request),kernel,true,request);break;
-                    case RoiMorphologyOperation::Close:cells=Morph(Morph(cells,kernel,true,request),kernel,false,request);break;
+                    case RoiMorphologyOperation::Dilate:cells=ApplyMorph(cells,kernel,plan,true,true,grid,request);break;
+                    case RoiMorphologyOperation::Erode:cells=ApplyMorph(cells,kernel,plan,false,false,grid,request);break;
+                    case RoiMorphologyOperation::Open:cells=ApplyMorph(ApplyMorph(cells,kernel,plan,false,false,grid,request),kernel,plan,true,true,grid,request);break;
+                    case RoiMorphologyOperation::Close:cells=ApplyMorph(ApplyMorph(cells,kernel,plan,true,false,grid,request),kernel,plan,false,false,grid,request);break;
                     default:throw Failure{RoiError::InvalidRequest,"Invalid ROI morphology operation."};
                     }
                     cells=ClipSourceDomain(cells,*image,request);
