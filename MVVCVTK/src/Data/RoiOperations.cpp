@@ -22,6 +22,9 @@
 #include <set>
 #include <stdexcept>
 #include <mutex>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <atomic>
 #include <thread>
 #include <numeric>
@@ -967,24 +970,42 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     GrowSpanSources spanSources;
     const bool span=p.mode==RoiGrowMode::Static && GetGrowSpanSources(graph,image,request.source,target,p,spanSources);
     if(span)MVVCVTK_ROI_COUNT(growSpanRuns,1);else MVVCVTK_ROI_COUNT(growFallbackRuns,1);
+    const auto& growDims=grid.dimensions;const std::size_t growDx=std::size_t(growDims[0]),growDy=std::size_t(growDims[1]);
+    const std::size_t growVolume=growDx*growDy*std::size_t(growDims[2]);
+    const auto growOffset=[&](const Index& i){return std::size_t(i[0]-grid.extent[0])+growDx*(std::size_t(i[1]-grid.extent[2])+growDy*std::size_t(i[2]-grid.extent[4]));};
+    const std::size_t growWords=(growVolume+63)/64;
+    std::vector<std::uint64_t> growMember,growPending,growPendingSummary;
+    const auto pendingSet=[&](const Index& i){const auto o=growOffset(i);const auto w=o>>6;growPending[w]|=1ULL<<(o&63);growPendingSummary[w>>6]|=1ULL<<(w&63);};
+    const auto pendingClear=[&](const Index& i){const auto o=growOffset(i);const auto w=o>>6;growPending[w]&=~(1ULL<<(o&63));if(!growPending[w])growPendingSummary[w>>6]&=~(1ULL<<(w&63));};
+    const auto indexAt=[&](std::size_t o){Index i{};i[0]=std::int64_t(o%growDx)+grid.extent[0];o/=growDx;i[1]=std::int64_t(o%growDy)+grid.extent[2];i[2]=std::int64_t(o/growDy)+grid.extent[4];return i;};
+    GrowRowSource targetRow,domainRow;
+    const auto wholeRange=[&](const GrowRowSource& s){if(s.kind==GrowRowSource::Kind::Whole)return true;if(s.kind!=GrowRowSource::Kind::Box)return false;for(int a=0;a<3;++a)if(s.range[a*2]>grid.extent[a*2] || s.range[a*2+1]<grid.extent[a*2+1])return false;return true;};
+    const bool targetWhole=GetGrowRowSource(image,request.source,target,targetRow) && wholeRange(targetRow);
+    const bool domainWhole=!p.domain || (GetGrowRowSource(image,request.source,GetRead(graph,*p.domain,request.source),domainRow) && wholeRange(domainRow));
     for(const auto& seed:params.seeds){
         CheckCancel(request);const auto position=Transform(inverse,seed);Index start{};
         for(int a=0;a<3;++a){const auto value=std::floor(position[a]+.5);Require(std::isfinite(value) && value>=INT_MIN && value<=INT_MAX,RoiError::InvalidGeometry,"ROI seed is invalid.");start[a]=static_cast<std::int64_t>(value);}
+        const bool needPoint=bool(p.maximumRadiusMm) || (input && !targetWhole) || (domain && !domainWhole) || !excluded.empty();
         const auto allowed=[&](const Index& i){
             if(!GetValidCell(image,i) || (p.slice && i[p.slice->axis]!=p.slice->index))return false;
+            if(!needPoint)return true;
             const auto point=GetPoint(grid,i);
             if(p.maximumRadiusMm && std::hypot(point[0]-seed[0],point[1]-seed[1],point[2]-seed[2])>*p.maximumRadiusMm)return false;
-            if((input && !input->GetContains(point)) || (domain && !domain->GetContains(point)))return false;
+            if((input && !targetWhole && !input->GetContains(point)) || (domain && !domainWhole && !domain->GetContains(point)))return false;
             for(const auto& other:excluded)if(other->GetContains(point))return false;
             return true;
         };
         Require(allowed(start),RoiError::InvalidRequest,"ROI seed is outside the grow domain.");
         if(span){GrowByRows(image,request,params,spanSources,start,seed,tolerance,result);continue;}
-        Cells grown;grown.insert(start);std::deque<Index> queue{start};std::set<Index> pending;
+        if(growMember.size()!=growWords){growMember.assign(growWords,0);growPending.assign(growWords,0);growPendingSummary.assign((growWords+63)/64,0);}
+        else{std::fill(growMember.begin(),growMember.end(),0);std::fill(growPending.begin(),growPending.end(),0);std::fill(growPendingSummary.begin(),growPendingSummary.end(),0);}
+        const auto memberContains=[&](const Index& i){if(i[0]<grid.extent[0] || i[0]>grid.extent[1] || i[1]<grid.extent[2] || i[1]>grid.extent[3] || i[2]<grid.extent[4] || i[2]>grid.extent[5])return false;const auto o=growOffset(i);return ((growMember[o>>6]>>(o&63))&1ULL)!=0;};
+        const auto memberInsert=[&](const Index& i){const auto o=growOffset(i);growMember[o>>6]|=1ULL<<(o&63);};
+        memberInsert(start);std::deque<Index> queue{start};
         const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;long double mean=seedGray;std::size_t count=1,visited=0,considered=0;
         const auto consider=[&](const Index& candidate){
             if(!(considered++%1024))CheckCancel(request);
-            if(grown.count(candidate) || !allowed(candidate))return false;
+            if(memberContains(candidate) || !allowed(candidate))return false;
             long double reference=p.mode==RoiGrowMode::Static?seedGray:mean;
             if(p.mode==RoiGrowMode::Adaptive){
                 reference=0;std::size_t localCount=0,localVisited=0;const auto radius=std::int64_t(p.localRadiusVoxels);
@@ -992,13 +1013,13 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                 for(auto y=std::max<std::int64_t>(grid.extent[2],candidate[1]-radius);y<=std::min<std::int64_t>(grid.extent[3],candidate[1]+radius);++y)
                 for(auto x=std::max<std::int64_t>(grid.extent[0],candidate[0]-radius);x<=std::min<std::int64_t>(grid.extent[1],candidate[0]+radius);++x){
                     if(!(localVisited++%1024))CheckCancel(request);Index near{x,y,z};
-                    if(grown.count(near)){++localCount;reference+=(grayOffset(near)-reference)/localCount;}
+                    if(memberContains(near)){++localCount;reference+=(grayOffset(near)-reference)/localCount;}
                 }
                 if(!localCount)return false;
             }
             const auto gray=grayOffset(candidate);
-            if(std::abs(gray-reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pending.insert(candidate);return false;}
-            pending.erase(candidate);grown.insert(candidate);queue.push_back(candidate);++count;mean+=(gray-mean)/count;return true;
+            if(std::abs(gray-reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pendingSet(candidate);return false;}
+            pendingClear(candidate);memberInsert(candidate);queue.push_back(candidate);++count;mean+=(gray-mean)/count;return true;
         };
         for(;;){
             while(!queue.empty()){
@@ -1007,12 +1028,26 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             }
             // 均值/局部参考变化后重试尚未接纳的连通边界，不能把早期拒绝永久锁定。
             bool changed=false;
-            for(auto it=pending.begin();it!=pending.end();){const auto candidate=*it++;changed=consider(candidate) || changed;}
+            for(std::size_t sw=0;sw<growPendingSummary.size();++sw){
+                std::uint64_t summary=growPendingSummary[sw];
+                while(summary){
+                    unsigned sb=0;while(!((summary>>sb)&1ULL))++sb;summary&=~(1ULL<<sb);
+                    const std::size_t w=(sw<<6)+sb;std::uint64_t bits=growPending[w];
+                    while(bits){
+                        unsigned bit=0;while(!((bits>>bit)&1ULL))++bit;bits&=~(1ULL<<bit);
+                        const auto o=(w<<6)+bit;if(o>=growVolume)continue;
+                        const bool accepted=consider(indexAt(o));changed=accepted || changed;
+                    }
+                }
+            }
             if(!changed)break;
         }
         std::size_t merged=0;
-        for(const auto& row:grown.GetRows())for(const auto& run:row.second){
-            if(!(merged++%1024))CheckCancel(request);result.InsertRun({run.first,row.first[0],row.first[1]},run.second);}
+        for(std::int64_t z=grid.extent[4];z<=grid.extent[5];++z)for(std::int64_t y=grid.extent[2];y<=grid.extent[3];++y){
+            if(!(merged++%1024))CheckCancel(request);std::int64_t first=1,last=0;
+            for(std::int64_t x=grid.extent[0];x<=grid.extent[1];++x){if(!memberContains({x,y,z}))continue;
+                if(last+1==x)last=x;else{if(last>=first)result.InsertRun({first,y,z},last);first=x;last=x;}}
+            if(last>=first)result.InsertRun({first,y,z},last);}
     }
     return result;
 }
