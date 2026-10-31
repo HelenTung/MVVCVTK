@@ -1272,43 +1272,69 @@ void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& reque
     const auto gy0=std::int64_t(grid.extent[2]),gy1=std::int64_t(grid.extent[3]);
     const auto gz0=std::int64_t(grid.extent[4]),gz1=std::int64_t(grid.extent[5]);
     const auto grayOffset=GetGrayOffsets(image,start);
+    const bool float32=image.GetValueType()==ImageValueType::Float32;
+    const auto* raw=image.GetValues()->data();
+    const long double firstGray=float32?static_cast<long double>(ReadInteger<float>(raw+std::size_t(GetOffset(grid,start))*sizeof(float))):0.L;
     const bool full=params.connectivity==RoiConnectivity::Full;
-    std::unordered_map<std::uint64_t,GrowRow> cache;
-    std::size_t scanned=0;
-    const auto rowKey=[](std::int64_t y,std::int64_t z){return (std::uint64_t(std::uint32_t(y))<<32)|std::uint32_t(z);};
     const auto rowIntervals=[&](std::int64_t y,std::int64_t z){
         auto runs=GetSourceRowRuns(sources.target,y,z,gx0,gx1);
         runs=IntersectRuns(runs,GetSourceRowRuns(sources.domain,y,z,gx0,gx1));
         for(const auto& excluded:sources.excluded)runs=SubtractRuns(runs,GetSourceRowRuns(excluded,y,z,gx0,gx1));
         return runs;};
-    const auto getRow=[&](std::int64_t y,std::int64_t z)->GrowRow&{
-        const auto key=rowKey(y,z);const auto found=cache.find(key);
-        if(found!=cache.end())return found->second;
-        auto& row=cache[key];row.y=y;row.z=z;row.built=true;
-        const auto intervals=rowIntervals(y,z);
-        for(const auto& span:intervals){
-            std::int64_t currentFirst=1,currentLast=0;
-            for(std::int64_t x=span.first;x<=span.second;++x){
-                if(!(++scanned%1024))CheckCancel(request);
-                const Index i{x,y,z};
-                if(!GetValidCell(image,i))continue;
-                if(grow.slice && i[grow.slice->axis]!=grow.slice->index)continue;
-                if(grow.maximumRadiusMm){const auto point=GetPoint(grid,i);
-                    if(std::hypot(point[0]-seed[0],point[1]-seed[1],point[2]-seed[2])>*grow.maximumRadiusMm)continue;}
-                if(std::abs(grayOffset(i))>tolerance)continue;
-                if(currentLast+1==x)currentLast=x;
-                else{if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});currentFirst=x;currentLast=x;}}
-            if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});}
-        row.reached.assign(row.accepted.size(),0);
-        return row;};
+    // 行扫描与行内灰度判定彼此独立：先把 target∩domain 包围盒内的行并行预计算，
+    // 再在 run 级 BFS 中以平铺下标访问（不再每次 std::map 查找）。
+    std::int64_t ay0=gy0,ay1=gy1,az0=gz0,az1=gz1;
+    const auto limit=[&](const GrowRowSource& source){
+        if(source.kind==GrowRowSource::Kind::Whole)return;
+        if(source.kind==GrowRowSource::Kind::Box){
+            ay0=std::max(ay0,source.range[2]);ay1=std::min(ay1,source.range[3]);
+            az0=std::max(az0,source.range[4]);az1=std::min(az1,source.range[5]);return;}
+        std::int64_t y0=INT64_MAX,y1=INT64_MIN,z0=INT64_MAX,z1=INT64_MIN;
+        for(const auto& run:source.voxels->GetRuns()){
+            y0=std::min(y0,std::int64_t(run.first[1]));y1=std::max(y1,std::int64_t(run.first[1]));
+            z0=std::min(z0,std::int64_t(run.first[2]));z1=std::max(z1,std::int64_t(run.first[2]));}
+        if(y0>y1){ay1=ay0-1;return;}
+        ay0=std::max(ay0,y0);ay1=std::min(ay1,y1);az0=std::max(az0,z0);az1=std::min(az1,z1);};
+    limit(sources.target);limit(sources.domain);
+    const std::int64_t bboxY=ay1>=ay0?ay1-ay0+1:0,bboxZ=az1>=az0?az1-az0+1:0;
+    std::vector<GrowRow> rows;std::size_t rowStride=0;
+    if(bboxY>0 && bboxZ>0){
+        rowStride=std::size_t(bboxY);rows.resize(rowStride*std::size_t(bboxZ));
+        RunParallelSlices(request,az0,az1,16,[&](std::int64_t z,const RoiOperationRequest& check,std::size_t){
+            for(std::int64_t y=ay0;y<=ay1;++y){
+                CheckCancel(check);
+                auto& row=rows[std::size_t(y-ay0)+rowStride*std::size_t(z-az0)];row.y=y;row.z=z;row.built=true;
+                const auto intervals=rowIntervals(y,z);
+                const auto scan=[&](std::int64_t x)->bool{
+                    const Index i{x,y,z};
+                    if(!GetValidCell(image,i))return false;
+                    if(grow.slice && i[grow.slice->axis]!=grow.slice->index)return false;
+                    if(grow.maximumRadiusMm){const auto point=GetPoint(grid,i);
+                        if(std::hypot(point[0]-seed[0],point[1]-seed[1],point[2]-seed[2])>*grow.maximumRadiusMm)return false;}
+                    const long double gray=float32?static_cast<long double>(ReadInteger<float>(raw+std::size_t(GetOffset(grid,i))*sizeof(float)))-firstGray:grayOffset(i);
+                    return std::abs(gray)<=tolerance;};
+                for(const auto& span:intervals){
+                    std::int64_t currentFirst=1,currentLast=0;
+                    for(std::int64_t x=span.first;x<=span.second;++x){
+                        if(!scan(x))continue;
+                        if(currentLast+1==x)currentLast=x;
+                        else{if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});currentFirst=x;currentLast=x;}}
+                    if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});}
+                row.reached.assign(row.accepted.size(),0);
+            }
+        });
+    }
+    const auto rowAt=[&](std::int64_t y,std::int64_t z)->GrowRow*{
+        if(y<ay0||y>ay1||z<az0||z>az1)return nullptr;
+        return &rows[std::size_t(y-ay0)+rowStride*std::size_t(z-az0)];};
     struct Pending final {std::int64_t y,z;std::uint32_t run;};
     std::deque<Pending> queue;
     const auto seedRun=[&](std::int64_t y,std::int64_t z,std::int64_t x){
         if(y<gy0||y>gy1||z<gz0||z>gz1)return;
-        auto& row=getRow(y,z);
-        for(std::uint32_t j=0;j<row.accepted.size();++j){
-            const auto& run=row.accepted[j];
-            if(run.first<=x && x<=run.second && !row.reached[j]){row.reached[j]=1;queue.push_back({y,z,j});}}};
+        auto* row=rowAt(y,z);if(!row)return;
+        for(std::uint32_t j=0;j<row->accepted.size();++j){
+            const auto& run=row->accepted[j];
+            if(run.first<=x && x<=run.second && !row->reached[j]){row->reached[j]=1;queue.push_back({y,z,j});}}};
     // Seed neighbours seed the run frontier exactly as the per-voxel BFS would.
     for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
         if(!dx&&!dy&&!dz)continue;
@@ -1318,19 +1344,20 @@ void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& reque
     while(!queue.empty()){
         if(!(++pops%1024))CheckCancel(request);
         const auto pending=queue.front();queue.pop_front();
-        const auto found=cache.find(rowKey(pending.y,pending.z));Require(found!=cache.end(),RoiError::Unavailable,"ROI grow span row vanished.");
-        const auto& home=found->second;const auto a=home.accepted[pending.run].first,b=home.accepted[pending.run].second;
+        auto* home=rowAt(pending.y,pending.z);if(!home)continue;
+        const auto a=home->accepted[pending.run].first,b=home->accepted[pending.run].second;
         for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy){
             if(!dy&&!dz)continue;
             if(!full && std::abs(dy)+std::abs(dz)!=1)continue;
             const auto y=pending.y+dy,z=pending.z+dz;
             if(y<gy0||y>gy1||z<gz0||z>gz1)continue;
-            auto& row=getRow(y,z);const auto margin=full?1:0;
-            for(std::uint32_t j=0;j<row.accepted.size();++j){
-                const auto& run=row.accepted[j];
-                if(a<=run.second+margin && run.first<=b+margin && !row.reached[j]){row.reached[j]=1;queue.push_back({y,z,j});}}}}
-    for(const auto& entry:cache){
-        const auto& row=entry.second;
+            auto* row=rowAt(y,z);if(!row)continue;
+            const auto margin=full?1:0;
+            for(std::uint32_t j=0;j<row->accepted.size();++j){
+                const auto& run=row->accepted[j];
+                if(a<=run.second+margin && run.first<=b+margin && !row->reached[j]){row->reached[j]=1;queue.push_back({y,z,j});}}}}
+    for(const auto& row:rows){
+        if(!row.built)continue;
         for(std::uint32_t j=0;j<row.accepted.size();++j)if(row.reached[j]){
             const auto& run=row.accepted[j];result.InsertRun({run.first,row.y,row.z},run.second);}}
     // The seed is always a member once allowed(start) passed, even when its own
