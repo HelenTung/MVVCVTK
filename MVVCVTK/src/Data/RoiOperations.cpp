@@ -2586,6 +2586,21 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Require((params.mode!=RoiMeshMode::Interior && !params.hasOrientation) || closed,RoiError::InvalidGeometry,"An open surface cannot define a reliable interior.");
                     Cells cells;const Point ray{1,0.3713906763541037,0.529173652};
                     const auto range=GetCellExtent(grid,bounds);
+                    std::vector<std::uint64_t> meshTargetBits;
+                    const auto meshTargetAt=[&](const Index& index){const auto o=GetOffset(grid,index);return ((meshTargetBits[std::size_t(o)>>6]>>(o&63))&1ULL)!=0;};
+                    if(target && range){
+                        const auto& targetExtent=*range;
+                        const std::size_t targetVolume=std::size_t(grid.dimensions[0])*std::size_t(grid.dimensions[1])*std::size_t(grid.dimensions[2]);
+                        meshTargetBits.assign((targetVolume+63)/64,0);
+                        std::size_t targetChecked=0;
+                        for(std::int64_t z=targetExtent[4];z<=targetExtent[5];++z)for(std::int64_t y=targetExtent[2];y<=targetExtent[3];++y)for(std::int64_t x=targetExtent[0];x<=targetExtent[1];++x){
+                            if(!(targetChecked++&1023))CheckCancel(request);
+                            const Index index{x,y,z};if(!GetValidCell(*image,index))continue;
+                            if(!targetQuery.query->GetContains(GetPoint(grid,index)))continue;
+                            const auto o=GetOffset(grid,index);meshTargetBits[std::size_t(o)>>6]|=1ULL<<(o&63);
+                        }
+                    }
+                    const auto targetAccept=[&](const Index& index){return !target || meshTargetAt(index);};
                     const auto selectMesh=[&](const Index& index,const RoiOperationRequest& check,std::vector<double>& hits)->bool{
                         const auto p=GetPoint(grid,index);
                         double distance=params.mode==RoiMeshMode::Interior?INFINITY:spatial->GetDistance(p,check);
@@ -2600,12 +2615,11 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     };
                     const std::size_t parallelWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(16)});
                     if(!range){add(GetVoxelDefinition(request.source,cells));}
-                    else if(target || parallelWorkers<=1 || range->at(5)-range->at(4)<8){
+                    else if(parallelWorkers<=1 || range->at(5)-range->at(4)<8){
                         // 串行：行内 X 连续成员合并成 run 再插入，判定逐体素不变。
                         std::vector<double> hits;
                         ForCells(*image,request,[&](const Index& index){
-                            const bool selected=selectMesh(index,request,hits)
-                                && (!target || targetQuery.query->GetContains(GetPoint(grid,index)));
+                            const bool selected=selectMesh(index,request,hits) && targetAccept(index);
                             if(selected)Insert(cells,index,request);
                         },bounds);
                     }else{
@@ -2632,7 +2646,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                                         for(std::int64_t x=ex[0];x<=ex[1];++x){
                                             const Index index{x,y,z};
                                             if(!GetValidCell(*image,index)){flush();continue;}
-                                            if(!selectMesh(index,threadedCheck,hits)){flush();continue;}
+                                            if(!selectMesh(index,threadedCheck,hits) || !targetAccept(index)){flush();continue;}
                                             if(last+1==x)last=x;else{flush();first=x;last=x;}
                                         }
                                         flush();
