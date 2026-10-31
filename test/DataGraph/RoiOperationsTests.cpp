@@ -502,6 +502,9 @@ void GrowPendingOrder() {
     // 基线 pending 是 std::set<Index>，按 x→y→z 字典序重试；按位图线性偏移序
     // （z→y→x）会得到 57 个成员，基线顺序得到 58 个。这里按基线顺序逐体素比对，
     // 防止 pending 重试顺序再次漂移。
+    // 口径说明：参考实现固定的是“基线 x→y→z 顺序 + 当前生产的局部均值算术（sum/count）”。
+    // 它能区分 pending 顺序错误，但不单独证明与 7044482d 的逐位等价——后者依赖
+    // 整卷 dump 对照（r15 记录：Dynamic/Adaptive 与基线 dump 相同）。
     GridGeometry3D grid;grid.extent={0,4,0,4,0,4};grid.dimensions={5,5,5};grid.spacing={1,1,1};
     const std::vector<std::uint8_t> values{
         0,153,51,153,102,102,0,102,153,0,0,102,0,204,0,102,204,51,0,51,153,255,0,0,255,
