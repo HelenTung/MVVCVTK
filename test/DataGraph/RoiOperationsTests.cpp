@@ -717,15 +717,14 @@ void ParallelThreadCreateFailureSites(){
 }
 void AdaptiveLineRandomAffine() {
     // 随机旋转/平移（保持正交，平面 Brush 的校验要求）下，块剔除结果必须与谓词逐体素一致；
-    // 另加大坐标原点（1e6）情形，覆盖两次求逆的绝对舍入。
+    // 另加大坐标原点（1e6、1e7）情形，覆盖两次求逆与源坐标绝对量级的舍入。
     using Mat4=std::array<double,16>;
     const auto multiply=[](const Mat4& a,const Mat4& b){Mat4 r{};for(int i=0;i<4;++i)for(int j=0;j<4;++j)for(int k=0;k<4;++k)r[i*4+j]+=a[i*4+k]*b[k*4+j];return r;};
     std::uint64_t state=0x9e3779b97f4a7c15ULL;
     const auto next=[&]{state=state*6364136223846793005ULL+1442695040888963407ULL;return double((state>>33)&0x7fffffffu)/double(0x7fffffffu);};
     std::size_t nonEmpty=0,trials=0;
-    for(int largeOrigin=0;largeOrigin<2;++largeOrigin){
+    for(const double origin:{0.0,1e6,1e7}){
         for(int trial=0;trial<5;++trial,++trials){
-            const double origin=largeOrigin?1e6:0.0;
             GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};grid.origin={origin,origin,origin};
             Fixture f(grid,std::vector<std::uint8_t>(729,10));
             const double angle=next()*6.283185307179586,ca=std::cos(angle),sa=std::sin(angle);
@@ -756,7 +755,7 @@ void AdaptiveLineRandomAffine() {
             }
         }
     }
-    Require(trials==10 && nonEmpty>0,"random affine fixtures produced no members");
+    Require(trials==15 && nonEmpty>0,"random affine fixtures produced no members");
 }
 void VgShapes() {
     Fixture f;const auto point=f.Create({{{4,4,4},1}});

@@ -1885,12 +1885,20 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
                 const std::int64_t x1=std::min<std::int64_t>(extent[1]+1,x0+blockSize),y1=std::min<std::int64_t>(extent[3]+1,y0+blockSize),z1=std::min<std::int64_t>(extent[5]+1,z0+blockSize);
                 // 仿射像包含在八个角点的局部 AABB 内；外扩 margin 覆盖浮点舍入。
                 double lx0=INFINITY,ly0=INFINITY,lz0=INFINITY,lx1=-INFINITY,ly1=-INFINITY,lz1=-INFINITY;
+                double worldScale=0;
                 for(unsigned c=0;c<8;++c){const Index corner{(c&1)?x1-1:x0,(c&2)?y1-1:y0,(c&4)?z1-1:z0};
-                    const auto local=Transform(localInverse,GetPoint(grid,corner));for(int a=0;a<3;++a)if(!std::isfinite(local[a]))return;
+                    const auto world=GetPoint(grid,corner);
+                    for(int a=0;a<3;++a)worldScale=std::max(worldScale,std::abs(world[a]));
+                    const auto local=Transform(localInverse,world);for(int a=0;a<3;++a)if(!std::isfinite(local[a]))return;
                     lx0=std::min(lx0,local[0]);lx1=std::max(lx1,local[0]);ly0=std::min(ly0,local[1]);ly1=std::max(ly1,local[1]);
                     lz0=std::min(lz0,local[2]);lz1=std::max(lz1,local[2]);}
                 const double localScale=std::max({std::abs(lx0),std::abs(lx1),std::abs(ly0),std::abs(ly1),std::abs(lz0),std::abs(lz1)});
-                const double margin=1e-9+1e-12*conditioning*conditioning*(1.0+localScale);
+                // 外扩量 = 旧 1e-3 下限 + 条件数/局部尺度项 + 源坐标绝对量级项
+                // （局部坐标的绝对舍入 ≈ eps·||M^{-1}||·|world|）；各项之和只增不减，
+                // 因此坐标远离原点时也不会比旧 1e-3 更激进地剪枝。
+                const double epsilon=std::numeric_limits<double>::epsilon();
+                const double margin=1e-3+1e-12*conditioning*conditioning*(1.0+localScale)
+                    +16.0*epsilon*normInverse*(1.0+worldScale);
                 if(lz1<brush.depth[0]-margin || lz0>brush.depth[1]+margin)return;
                 double nearest=INFINITY;
                 for(const auto& segment:segments){
