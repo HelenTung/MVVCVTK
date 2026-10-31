@@ -982,8 +982,10 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     const auto wholeRange=[&](const GrowRowSource& s){if(s.kind==GrowRowSource::Kind::Whole)return true;if(s.kind!=GrowRowSource::Kind::Box)return false;for(int a=0;a<3;++a)if(s.range[a*2]>grid.extent[a*2] || s.range[a*2+1]<grid.extent[a*2+1])return false;return true;};
     const bool targetWhole=GetGrowRowSource(image,request.source,target,targetRow) && wholeRange(targetRow);
     const bool domainWhole=!p.domain || (GetGrowRowSource(image,request.source,GetRead(graph,*p.domain,request.source),domainRow) && wholeRange(domainRow));
-    const bool fastGrow=!span && !image.GetValidityMask() && !p.slice && !p.maximumRadiusMm && targetWhole && domainWhole && excluded.empty();
+    const bool simpleAllowed=!image.GetValidityMask() && !p.slice && !p.maximumRadiusMm && targetWhole && domainWhole && excluded.empty();
+    const bool fastGrow=!span;
     std::vector<std::uint64_t> interiorBits;
+    std::vector<std::uint64_t> allowedBits;
     if(fastGrow){
         interiorBits.assign(growWords,0);
         const std::int64_t idxDx=std::int64_t(growDx),idxDy=std::int64_t(growDy),idxDz=std::int64_t(grid.dimensions[2]);
@@ -1021,6 +1023,13 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
         if(fastGrow){
             if(growMember.size()!=growWords){growMember.assign(growWords,0);growPending.assign(growWords,0);growPendingSummary.assign((growWords+63)/64,0);}
             else{std::fill(growMember.begin(),growMember.end(),0);std::fill(growPending.begin(),growPending.end(),0);std::fill(growPendingSummary.begin(),growPendingSummary.end(),0);}
+            if(!simpleAllowed){
+                if(allowedBits.size()!=growWords)allowedBits.assign(growWords,0);else std::fill(allowedBits.begin(),allowedBits.end(),0);
+                std::size_t allowedChecked=0;
+                for(std::int64_t z=grid.extent[4];z<=grid.extent[5];++z)for(std::int64_t y=grid.extent[2];y<=grid.extent[3];++y)for(std::int64_t x=grid.extent[0];x<=grid.extent[1];++x){
+                    if(!(allowedChecked++&1023))CheckCancel(request);
+                    if(!allowed({x,y,z}))continue;const auto o=growOffset({x,y,z});allowedBits[std::size_t(o)>>6]|=1ULL<<(o&63);}
+            }
             const auto startOff=growOffset(start);
             const auto memberBit=[&](std::int64_t off){return ((growMember[std::size_t(off)>>6]>>(off&63))&1ULL)!=0;};
             const auto memberSet=[&](std::int64_t off){growMember[std::size_t(off)>>6]|=1ULL<<(off&63);};
@@ -1028,6 +1037,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             const auto pendingSetOff=[&](std::int64_t off){const auto w=std::size_t(off)>>6;growPending[w]|=1ULL<<(off&63);growPendingSummary[w>>6]|=1ULL<<(w&63);};
             const auto pendingClearOff=[&](std::int64_t off){const auto w=std::size_t(off)>>6;growPending[w]&=~(1ULL<<(off&63));if(!growPending[w])growPendingSummary[w>>6]&=~(1ULL<<(w&63));};
             const auto interiorBit=[&](std::int64_t off){return ((interiorBits[std::size_t(off)>>6]>>(off&63))&1ULL)!=0;};
+            const auto allowedAt=[&](std::int64_t off){return simpleAllowed?true:(((allowedBits[std::size_t(off)>>6]>>(off&63))&1ULL)!=0);};
             const auto decodeOff=[&](std::int64_t off){Index i{};std::int64_t t=off;i[0]=t%std::int64_t(growDx)+grid.extent[0];t/=std::int64_t(growDx);i[1]=t%std::int64_t(growDy)+grid.extent[2];i[2]=t/std::int64_t(growDy)+grid.extent[4];return i;};
             const auto* raw=image.GetValues()->data();const bool float32=image.GetValueType()==ImageValueType::Float32;
             long double firstGray=0;if(float32)firstGray=static_cast<long double>(reinterpret_cast<const float*>(raw)[startOff]);
@@ -1060,7 +1070,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             memberSet(startOff);std::vector<std::int64_t> fastQueue;fastQueue.reserve(4096);fastQueue.push_back(startOff);
             std::size_t fastHead=0,fastConsidered=0;
             const auto acceptFast=[&](std::int64_t off,long double gray)->bool{
-                if(memberBit(off))return false;
+                if(memberBit(off) || !allowedAt(off))return false;
                 const auto reference=referenceAt(off);if(!reference)return false;
                 if(std::abs(gray-*reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pendingSetOff(off);return false;}
                 pendingClearOff(off);memberSet(off);fastQueue.push_back(off);++fastCount;fastMean+=(gray-fastMean)/fastCount;return true;};
@@ -1071,13 +1081,14 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                     const auto current=fastQueue[fastHead++];
                     if(!(fastConsidered++&1023))CheckCancel(request);
                     if(interiorBit(current)){
-                        for(const auto d:fastOffsets){const auto n=current+d;if(memberBit(n))continue;
+                        for(const auto d:fastOffsets){const auto n=current+d;if(memberBit(n) || !allowedAt(n))continue;
                             const auto gray=grayAt(n);(void)acceptFast(n,gray);}
                     }else{
                         const auto center=decodeOff(current);
                         for(const auto& offset:neighbours){const auto candidate=Add(center,offset);
                             if(!GetValidCell(image,candidate) || memberContains(candidate))continue;
-                            const auto o=growOffset(candidate);const auto gray=grayAt(o);(void)acceptFast(o,gray);}
+                            const auto o=growOffset(candidate);if(!allowedAt(o))continue;
+                            const auto gray=grayAt(o);(void)acceptFast(o,gray);}
                     }
                 }
                 bool changed=false;
