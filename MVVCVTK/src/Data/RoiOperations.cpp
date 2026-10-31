@@ -35,6 +35,7 @@ using Index=std::array<std::int64_t,3>;
 using Point=std::array<double,3>;
 using Matrix=std::array<double,16>;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
+static std::atomic<bool> refineForceScan{false};
 // 只供直接包含本实现的门控验证使用；生产构建不保留计数。
 thread_local std::size_t thresholdIdentityTargets=0,thresholdCornerQueries=0,thresholdScanQueries=0,thresholdFallbackTargets=0;
 thread_local std::size_t thresholdRunTargets=0;
@@ -1344,9 +1345,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
         else{std::fill(growMember.begin(),growMember.end(),0);std::fill(growPending.begin(),growPending.end(),0);std::fill(growPendingSummary.begin(),growPendingSummary.end(),0);std::fill(growPendingOrdered.begin(),growPendingOrdered.end(),0);std::fill(growPendingOrderedSummary.begin(),growPendingOrderedSummary.end(),0);}
         const auto memberContains=[&](const Index& i){if(i[0]<grid.extent[0] || i[0]>grid.extent[1] || i[1]<grid.extent[2] || i[1]>grid.extent[3] || i[2]<grid.extent[4] || i[2]>grid.extent[5])return false;const auto o=growOffset(i);return ((growMember[o>>6]>>(o&63))&1ULL)!=0;};
         const auto memberInsert=[&](const Index& i){const auto o=growOffset(i);growMember[o>>6]|=1ULL<<(o&63);};
-        memberInsert(start);std::deque<Index> queue{start};
-        const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;long double mean=seedGray;std::size_t count=1,visited=0,considered=0;
-        if(span){GrowByRows(image,request,params,spanSources,start,seed,tolerance,result);continue;}
+        memberInsert(start);const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;
         // ---- 线性偏移快路：无 mask/slice/半径/查询限制时，用线性偏移、位图与直接灰度读取 ----
         if(fastGrow){
             if(growMember.size()!=growWords){growMember.assign(growWords,0);growPending.assign(growWords,0);growPendingSummary.assign((growWords+63)/64,0);growPendingOrdered.assign(growWords,0);growPendingOrderedSummary.assign((growWords+63)/64,0);}
@@ -1466,49 +1465,6 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                     if(last+1==x)last=x;else{if(last>=first)result.InsertRun({first,y,z},last);first=x;last=x;}}
                 if(last>=first)result.InsertRun({first,y,z},last);}
             continue;
-        }
-        const auto consider=[&](const Index& candidate){
-            if(!(considered++%1024))CheckCancel(request);
-            if(memberContains(candidate) || !allowed(candidate))return false;
-            long double reference=p.mode==RoiGrowMode::Static?seedGray:mean;
-            if(p.mode==RoiGrowMode::Adaptive){
-                long double localSum=0;std::size_t localCount=0,localVisited=0;const auto radius=std::int64_t(p.localRadiusVoxels);
-                for(auto z=std::max<std::int64_t>(grid.extent[4],candidate[2]-radius);z<=std::min<std::int64_t>(grid.extent[5],candidate[2]+radius);++z)
-                for(auto y=std::max<std::int64_t>(grid.extent[2],candidate[1]-radius);y<=std::min<std::int64_t>(grid.extent[3],candidate[1]+radius);++y)
-                for(auto x=std::max<std::int64_t>(grid.extent[0],candidate[0]-radius);x<=std::min<std::int64_t>(grid.extent[1],candidate[0]+radius);++x){
-                    if(!(localVisited++%1024))CheckCancel(request);Index near{x,y,z};
-                    if(memberContains(near)){++localCount;localSum+=grayOffset(near);}
-                }
-                if(!localCount)return false;reference=localSum/localCount;
-            }
-            const auto gray=grayOffset(candidate);
-            if(std::abs(gray-reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pendingSet(candidate);return false;}
-            pendingClear(candidate);memberInsert(candidate);queue.push_back(candidate);++count;mean+=(gray-mean)/count;return true;
-        };
-        for(;;){
-            while(!queue.empty()){
-                if(!(visited++%1024))CheckCancel(request);const auto current=queue.front();queue.pop_front();
-                for(const auto& offset:neighbours)(void)consider(Add(current,offset));
-            }
-            // 均值/局部参考变化后重试尚未接纳的连通边界，不能把早期拒绝永久锁定。
-            bool changed=false;
-            std::size_t swept=0;
-            for(std::size_t sw=0;sw<growPendingOrderedSummary.size();++sw){
-                std::uint64_t summary=growPendingOrderedSummary[sw];
-                while(summary){
-                    unsigned sb=0;while(!((summary>>sb)&1ULL))++sb;summary&=~(1ULL<<sb);
-                    const std::size_t w=(sw<<6)+sb;std::uint64_t bits=growPendingOrdered[w];
-                    while(bits){
-                        unsigned bit=0;while(!((bits>>bit)&1ULL))++bit;bits&=~(1ULL<<bit);
-                        const auto ord=std::size_t((w<<6)+bit);if(ord>=growVolume)continue;
-                        const std::size_t z=ord%growDz;const auto rest=ord/growDz;
-                        const std::size_t y=rest%growDy;const std::size_t x=rest/growDy;
-                        if(!(swept++&1023))CheckCancel(request);
-                        const bool accepted=consider({std::int64_t(x)+grid.extent[0],std::int64_t(y)+grid.extent[2],std::int64_t(z)+grid.extent[4]});changed=accepted || changed;
-                    }
-                }
-            }
-            if(!changed)break;
         }
         std::size_t merged=0;
         for(std::int64_t z=grid.extent[4];z<=grid.extent[5];++z)for(std::int64_t y=grid.extent[2];y<=grid.extent[3];++y){
@@ -1973,15 +1929,6 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     ForCells(image,request,[&](const Index& i){if(!gray)gray=GetGrayOffsets(image,i);const auto value=gray(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"Crack data have undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
     const long double range=maximum-minimum;Require(std::isfinite(range),RoiError::InvalidGeometry,"Crack gray range overflows.");
     long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;if(p.type!=RoiCrackType::Free)queue.push_back(i);}
-    const auto coherenceOld=[&](const Index& i){
-        if(p.type==RoiCrackType::Free)return 1.;
-        std::array<double,9> tensor{};
-        for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){const auto near=Add(i,{x,y,z});if(!GetValidCell(image,near))continue;
-            const auto gradient=GetGrayGradient(image,inverse,near);for(int a=0;a<3;++a)for(int b=0;b<3;++b)tensor[a*3+b]+=gradient[a]*gradient[b];}
-        Require(std::all_of(tensor.begin(),tensor.end(),[](double v){return std::isfinite(v);}),RoiError::InvalidGeometry,"Crack structure tensor overflows.");
-        const auto values=GetTensorValues(tensor);if(values[2]==0)return 1.;
-        return std::clamp(p.type==RoiCrackType::Planar?(values[2]-values[1])/values[2]:(values[1]-values[0])/values[2],0.,1.);
-    };
     if(p.type==RoiCrackType::Free)return GetCrackSpanGrowth(image,grown,extent,params.connectivity,seedMean,range,p.qualityThreshold,gray,request);
     // ---- 流式 z 切片 CCL（非 Free）：共享三片盒和窗口 + 按行并行 + 逐片 CCL ----
     // 只保留当前 z 需要的三片盒与一个谓词切片；不再保存全卷谓词数组。
@@ -2240,7 +2187,10 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
 #endif
     // 大搜索距离时原实现的“每个面扫 halo^3”不可行，改用 BVH 最近面片；
     // 小距离保留原算法与逐位行为。阈值按 halo 估计，不改语义参数。
-    const bool useBvh=std::max({halo[0],halo[1],halo[2]})>12;
+    bool useBvh=std::max({halo[0],halo[1],halo[2]})>12;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    if(refineForceScan.load(std::memory_order_relaxed))useBvh=false;
+#endif
     if(useBvh){
     // 面片只存 32 位体素坐标与位移；物理梯度与 faces 同下标另存，仅在并列时读取。
     struct Face final {std::int32_t x=0,y=0,z=0;double displacement=0;std::int8_t axis=0;std::int8_t sign=1;};
@@ -2261,8 +2211,8 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         const auto work=[&](bool mainThread){
             try{
                 for(;;){
-                    if(phaseFailure.load(std::memory_order_relaxed) || phaseStop.load(std::memory_order_relaxed))return;
-                    const auto k=nextFace.fetch_add(1,std::memory_order_relaxed);if(k>=faces.size())return;
+                    if(phaseFailure.load(std::memory_order_relaxed) || phaseStop.load(std::memory_order_relaxed))break;
+                    const auto k=nextFace.fetch_add(1,std::memory_order_relaxed);if(k>=faces.size())break;
                     if(mainThread)CheckCancel(request);
                     else if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
                     auto& face=faces[k];const Index i{face.x,face.y,face.z};const int axis=face.axis,sign=face.sign;
@@ -2472,7 +2422,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         Visitor visitor{grid,nodes,order,faces,faceGradients,matrix};
         try{
             for(;;){
-                if(queryFailure.load(std::memory_order_relaxed) || queryStop.load(std::memory_order_relaxed))return;
+                if(queryFailure.load(std::memory_order_relaxed) || queryStop.load(std::memory_order_relaxed))break;
                 const auto blockSlot=nextBlock.fetch_add(1,std::memory_order_relaxed);if(blockSlot>=queryBlockCount)break;
                 const auto blockIndex=blockOrder[blockSlot];
                 if(mainThread)CheckCancel(request);
@@ -2784,6 +2734,7 @@ double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Po
 }
 } // namespace
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
+void RoiOperationDiagnostics::SetRefineForceScan(bool value){refineForceScan.store(value,std::memory_order_relaxed);}
 int RoiOperationDiagnostics::CompareRefinementGradientNorm(const std::array<double,3>& a,const std::array<double,3>& b){try{return CompareRefinementGradientMagnitude(a,b);}catch(const Failure& failure){throw failure.error;}}
 #endif
 

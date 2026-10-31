@@ -552,6 +552,72 @@ void GrowPendingOrder() {
         Require(expected==actual,"adaptive pending retry order changed membership");
     }
 }
+void MorphologyEdtPath() {
+    // halo>=8 走精确整数 EDT；半径 2 仍走逐核平移。两者都对照 hypot<=radius 的解析核。
+    GridGeometry3D grid;grid.extent={0,20,0,20,0,20};grid.dimensions={21,21,21};grid.spacing={1,1,1};
+    Fixture f(grid,std::vector<std::uint8_t>(21*21*21,10));
+    const auto point=f.Create({{{10,10,10},1}});
+    const auto ball=[](double radius){std::size_t count=0;const int r=static_cast<int>(std::ceil(radius));
+        for(int z=-r;z<=r;++z)for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)if(std::hypot(double(x),double(y),double(z))<=radius)++count;return count;};
+    for(const double radius:{2.0,8.0}){
+        RoiOperationRequest request=f.Operation(point,RoiMorphologyParams{RoiMorphologyOperation::Dilate,radius,RoiRadiusUnit::Voxels});request.output=RoiOutputMode::CreateNew;
+        const auto dilated=f.service.SetOperation(request);
+        Require(dilated.error==RoiError::None && dilated.rois.size()==1,"EDT/scan dilation failed");
+        Require(f.Count(dilated.rois[0])==ball(radius),"dilation kernel differs from hypot<=radius");
+        Require(f.Read(dilated.rois[0])->GetContains({10,10,10}),"dilation lost its seed");
+    }
+    std::vector<RoiVoxel> all;
+    for(int z=0;z<21;++z)for(int y=0;y<21;++y)for(int x=0;x<21;++x)all.push_back({{x,y,z},1});
+    const auto whole=f.Create(std::move(all));
+    RoiOperationRequest request=f.Operation(whole,RoiMorphologyParams{RoiMorphologyOperation::Erode,8,RoiRadiusUnit::Voxels});request.output=RoiOutputMode::CreateNew;
+    const auto eroded=f.service.SetOperation(request);
+    Require(eroded.error==RoiError::None && f.Count(eroded.rois[0])==125 && f.Read(eroded.rois[0])->GetContains({8,10,10}) && !f.Read(eroded.rois[0])->GetContains({7,10,10}),"EDT erosion boundary differs");
+}
+void AdaptiveLineBlockPath() {
+    // 倾斜平面使行复用不成立，强制走胶囊块剔除；结果必须与该 Brush 谓词逐体素一致。
+    GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};
+    Fixture f(grid,std::vector<std::uint8_t>(729,10));
+    const double angle=0.4,ca=std::cos(angle),sa=std::sin(angle);
+    RoiPrimitive brush;brush.shape=RoiShape::Brush;brush.radius=.9;brush.height=1;brush.depth={-.6,.6};
+    brush.localToSource={1,0,0,4, 0,ca,-sa,4, 0,sa,ca,4, 0,0,0,1};
+    const auto pointInPlane=[&](double u,double v){return std::array<double,3>{4+u,4+ca*v,4+sa*v};};
+    brush.path={pointInPlane(-2.5,0),pointInPlane(0,0),pointInPlane(2.5,0),pointInPlane(2.5,2)};
+    RoiAdaptiveParams adaptive;adaptive.searchDistanceMm=0;adaptive.smoothing=0;adaptive.lineRadiusMm=.9;adaptive.initialPrimitive=brush;
+    RoiThresholdParams params;params.mode=RoiThresholdMode::AdaptiveLine;params.adaptive=adaptive;
+    RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=params;
+    const auto line=f.service.SetOperation(request);
+    Require(line.error==RoiError::None && line.rois.size()==1,"tilted adaptive line block path failed");
+    const auto result=f.Read(line.rois[0]);
+    const auto predicate=RoiEvaluator::GetPreview(f.store.GetDataGraph(),line.rois[0].definition);
+    Require(predicate.error==RoiError::None && predicate.roi,"adaptive line definition cannot be read");
+    for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){
+        const std::array<double,3> point{static_cast<double>(x),static_cast<double>(y),static_cast<double>(z)};
+        Require(result->GetContains(point)==predicate.roi->GetContains(point),"block pruning changed the adaptive line predicate");
+    }
+}
+void RefinementBvhMatchesScan() {
+    // searchDistance 13 体素 -> halo 14>12 走 QBVH；诊断开关强制逐面扫描后逐体素比对。
+    GridGeometry3D grid;grid.extent={0,16,0,16,0,16};grid.dimensions={17,17,17};grid.spacing={1,1,1};
+    std::vector<std::uint8_t> values(17*17*17);
+    for(int z=0;z<17;++z)for(int y=0;y<17;++y)for(int x=0;x<17;++x)values[std::size_t(x)+17*(y+17*std::size_t(z))]=static_cast<std::uint8_t>(100+40*((x*3+y*5+z*7)%5));
+    Fixture f(grid,values);
+    std::vector<RoiVoxel> box;
+    for(int z=6;z<=10;++z)for(int y=6;y<=10;++y)for(int x=6;x<=10;++x)box.push_back({{x,y,z},1});
+    const auto target=f.Create(std::move(box),"refine-target");
+    RoiMorphologyParams refine;refine.operation=RoiMorphologyOperation::Refinement;refine.refinement=RoiRefinementParams{13,0};
+    RoiOperationRequest request=f.Operation(target,refine);request.output=RoiOutputMode::CreateNew;
+    RoiOperationDiagnostics::SetRefineForceScan(false);
+    const auto bvh=f.service.SetOperation(request);
+    RoiOperationDiagnostics::SetRefineForceScan(true);
+    const auto scan=f.service.SetOperation(request);
+    RoiOperationDiagnostics::SetRefineForceScan(false);
+    Require(bvh.error==RoiError::None && scan.error==RoiError::None && bvh.rois.size()==1 && scan.rois.size()==1,"refinement BVH/scan failed");
+    const auto a=f.Read(bvh.rois[0]),b=f.Read(scan.rois[0]);
+    for(int z=0;z<17;++z)for(int y=0;y<17;++y)for(int x=0;x<17;++x){
+        const std::array<double,3> point{static_cast<double>(x),static_cast<double>(y),static_cast<double>(z)};
+        Require(a->GetContains(point)==b->GetContains(point),"refine BVH and per-face scan differ at a voxel");
+    }
+}
 void VgShapes() {
     Fixture f;const auto point=f.Create({{{4,4,4},1}});
     RoiMorphologyParams box;box.radius=1;box.unit=RoiRadiusUnit::Voxels;box.kernel=RoiMorphologyKernel::Box;
@@ -819,4 +885,4 @@ void VgBoundary() {
 }
 
 }
-int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==2 && std::string(argv[1])=="r15-grow"){GrowPendingOrder();return 0;}if(argc==2 && std::string(argv[1])=="r15-morph"){MorphologyEdtPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-line"){AdaptiveLineBlockPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-refine"){RefinementBvhMatchesScan();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

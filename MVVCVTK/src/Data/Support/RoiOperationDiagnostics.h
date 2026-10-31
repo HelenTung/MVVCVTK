@@ -11,6 +11,8 @@ struct Counters final {
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 // 只供仓内测试核对精确模顺序，不属于安装头/API/SPI。
 int CompareRefinementGradientNorm(const std::array<double,3>&,const std::array<double,3>&);
+// 强制边界精修走逐面扫描路径，供测试与 BVH 路径逐位比对。
+void SetRefineForceScan(bool value);
 inline thread_local Counters counters;
 inline void Reset(){counters={};}
 inline Counters Get(){return counters;}
