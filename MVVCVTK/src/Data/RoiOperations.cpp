@@ -777,7 +777,9 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
         if(volume>std::numeric_limits<std::size_t>::max()/span)return false;
         dimensions[a]=std::size_t(span);volume*=dimensions[a];
     }
-    if(volume>1500000000ULL)return false;
+    // 距离数组为 uint16：上限按内存（约 5 GB）而非旧 1.5e9 体素；旧上限会让
+    // 远大于整卷 648M 的输入静默回退到逐核平移（小时级），而 EDT 结果不变。
+    if(volume>2500000000ULL)return false;
     const std::size_t nx=dimensions[0],ny=dimensions[1],nz=dimensions[2];
     const std::uint16_t seed=dilate?std::uint16_t(0):std::uint16_t(plan.cap);
     const std::uint16_t other=dilate?std::uint16_t(plan.cap):std::uint16_t(0);
