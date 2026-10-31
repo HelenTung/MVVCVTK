@@ -2159,7 +2159,9 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         for(std::size_t y=0;y<gy;++y){
             std::size_t x=0;
             while(x<gx){if(!predRow[idx2(x,y)]){++x;continue;}const std::size_t s0=x;while(x+1<gx&&predRow[idx2(x+1,y)])++x;
-                const std::uint32_t id=std::uint32_t(parent.size());parent.push_back(id);
+                // run id/并查集索引为 32 位：超出时显式失败，不能静默截断成重复 id。
+                Require(parent.size()<std::numeric_limits<std::uint32_t>::max(),RoiError::TooLarge,"Crack run count exceeds 32-bit indices.");
+                const std::uint32_t id=static_cast<std::uint32_t>(parent.size());parent.push_back(id);
                 const RunRec rec{static_cast<std::int32_t>(z),static_cast<std::int32_t>(y),
                     static_cast<std::int32_t>(std::int64_t(s0)+ex0),static_cast<std::int32_t>(std::int64_t(x)+ex0),id};
                 allRuns.push_back(rec);curRows[y].push_back(rec);
