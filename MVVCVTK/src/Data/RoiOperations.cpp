@@ -38,6 +38,8 @@ thread_local std::size_t thresholdBlockRejects=0,thresholdBlockAccepts=0,thresho
 thread_local long long thresholdBlockBuildNs=0;
 thread_local std::size_t transformIdentityTargets=0,transformBoundedTargets=0,transformFallbackTargets=0,transformScanQueries=0;
 thread_local std::size_t smoothStreamingTargets=0,smoothDenseTargets=0,smoothWorkBytes=0;
+thread_local std::size_t refineSurfaceTargets=0,refineFallbackTargets=0,refineOriginalMembers=0,refineSurfaceMembers=0;
+thread_local std::size_t refineHashTargets=0,refineTreeTargets=0,refineHashRehashes=0,refineHashReservedBytes=0;
 #endif
 #if defined(MVVCVTK_ROI_SMOOTH_VALUES)
 thread_local std::vector<std::pair<Index,double>> smoothDiagnosticValues;
@@ -1412,6 +1414,181 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     Cells result;for(const auto& r:allRuns)if(roots.count(findRoot(r.id)))result.InsertRun({r.first,r.y+ey0,r.z},r.last);
     grown=std::move(result);return grown;
 }
+// Exact order of squared binary64 norms. Input squares range from 2^-2148
+// to <2^2048; three terms sum to <2^2050. In units of 2^-2148 this
+// needs at most 4198 bits. 66x64=4224 stack bits leave 26 bits of headroom.
+// TooLarge guards precede access and are unreachable for finite binary64 inputs;
+// this is a code-path guarantee, not a branch exercised by a legal input.
+int CompareRefinementGradientMagnitude(const Point& first,const Point& second){
+    static_assert(sizeof(double)==sizeof(std::uint64_t) && std::numeric_limits<double>::is_iec559
+        && std::numeric_limits<double>::digits==53 && std::numeric_limits<double>::max_exponent==1024,"Refinement order requires IEEE binary64.");
+    const auto components=[](const Point& gradient){std::array<std::uint64_t,3> bits{};
+        for(int a=0;a<3;++a){std::memcpy(&bits[a],&gradient[a],sizeof(double));bits[a]&=0x7fffffffffffffffULL;
+            Require((bits[a]&0x7ff0000000000000ULL)!=0x7ff0000000000000ULL,RoiError::InvalidGeometry,"Refinement gradient is non-finite.");}
+        std::sort(bits.begin(),bits.end());return bits;};
+    const auto a=components(first),b=components(second);if(a==b)return 0;
+    if(a[0]>=b[0] && a[1]>=b[1] && a[2]>=b[2])return 1;
+    if(a[0]<=b[0] && a[1]<=b[1] && a[2]<=b[2])return -1;
+    const auto squaredSum=[](const std::array<std::uint64_t,3>& values){std::array<std::uint64_t,66> words{};
+        const auto add=[&](std::size_t word,std::uint64_t value){while(value){
+            Require(word<words.size(),RoiError::TooLarge,"Refinement exact gradient order exceeds its binary64 bound.");
+            const auto before=words[word];words[word]+=value;value=words[word]<before?1:0;++word;}};
+        for(const auto bits:values){const auto exponent=int((bits>>52)&0x7ff);const auto mantissa=(bits&0x000fffffffffffffULL)|(exponent?0x0010000000000000ULL:0);
+            if(!mantissa)continue;const int power=exponent?exponent-1075:-1074,shift=2*power+2148;
+            Require(shift>=0 && shift<=4090,RoiError::TooLarge,"Refinement exact gradient exponent is out of range.");
+            const std::uint64_t lower=mantissa&0xffffffffULL,upper=mantissa>>32,cross=lower*upper;
+            auto low=lower*lower,high=upper*upper;const auto before=low;low+=cross<<33;high+=(cross>>31)+(low<before?1ULL:0ULL);
+            const auto word=std::size_t(shift/64);const auto bit=unsigned(shift%64);
+            add(word,low<<bit);if(bit)add(word+1,low>>(64-bit));add(word+1,high<<bit);if(bit)add(word+2,high>>(64-bit));}
+        return words;};
+    const auto left=squaredSum(a),right=squaredSum(b);
+    for(std::size_t i=left.size();i>0;--i){if(left[i-1]!=right[i-1])return left[i-1]>right[i-1]?1:-1;}return 0;
+}
+Cells GetExposedMembers(const Cells& original,const RoiOperationRequest& request){
+    Cells exposed;
+    for(const auto& row:original.GetRows()){
+        CheckCancel(request);const auto y=row.first[0],z=row.first[1];
+        const std::array<const Cells::Runs*,4> adjacent{&original.GetRow({y-1,z}),&original.GetRow({y+1,z}),&original.GetRow({y,z-1}),&original.GetRow({y,z+1})};
+        for(const auto& run:row.second){
+            CheckCancel(request);exposed.InsertRun({run.first,y,z},run.first);exposed.InsertRun({run.second,y,z},run.second);
+            for(const auto* neighbours:adjacent){
+                auto next=std::lower_bound(neighbours->begin(),neighbours->end(),run.first,[](const auto& other,std::int64_t x){return other.second<x;});
+                auto first=run.first;
+                for(;next!=neighbours->end() && next->first<=run.second;++next){
+                    if(first<next->first)exposed.InsertRun({first,y,z},std::min(run.second,next->first-1));
+                    first=std::max(first,next->second+1);if(first>run.second)break;
+                }
+                if(first<=run.second)exposed.InsertRun({first,y,z},run.second);
+            }
+        }
+    }
+    return exposed;
+}
+// Operation-local storage only. The integer key is a bijection of valid grid
+// indices, ordered x/y/z exactly like Index; it contains no adjustment priority.
+// Updates retain the original face/candidate sequence, including first-wins ties.
+template<class Value> class RefinementAdjustments final {
+public:
+    explicit RefinementAdjustments(const GridGeometry3D& grid):extent(grid.extent){
+        for(int a=0;a<3;++a){assert(extent[a*2+1]>=extent[a*2]);
+            dimensions[a]=std::uint64_t(std::int64_t(extent[a*2+1])-extent[a*2]+1);}
+        const auto limit=std::numeric_limits<std::uint64_t>::max();
+        // GetGridVoxelCount has already validated every image used here: its
+        // voxel count fits size_t (<= uint64_t). Unreachable defensive assertion,
+        // not a runtime route or a workload limit.
+        static_assert(sizeof(std::size_t)<=sizeof(std::uint64_t));
+        assert(dimensions[0]<=limit/dimensions[1] && dimensions[0]*dimensions[1]<=limit/dimensions[2]);
+        (void)limit;slots.assign(16,0); // Geometric growth, no key-count cap.
+    }
+    bool GetHashed()const{return true;}
+    std::size_t GetRehashes()const{return rehashes;}
+    std::size_t GetReservedBytes()const{return slots.capacity()*sizeof(std::size_t)+entries.capacity()*sizeof(Entry);}
+    std::size_t size()const{return entries.size();}
+    Value* Find(const Index& index){
+        const auto key=Encode(index),slot=FindSlot(key);return slots[slot]?&entries[slots[slot]-1].second:nullptr;
+    }
+    Value& operator[](const Index& index){
+        const auto key=Encode(index);auto slot=FindSlot(key);
+        if(slots[slot])return entries[slots[slot]-1].second;
+        if(entries.size()+1>=slots.size()-slots.size()/3){
+            Require(slots.size()<=slots.max_size()/2,RoiError::TooLarge,"Refinement hash capacity overflows.");
+            slots.assign(slots.size()*2,0);++rehashes;
+            for(std::size_t n=0;n<entries.size();++n)slots[FindSlot(entries[n].first)]=n+1;
+            slot=FindSlot(key);
+        }
+        entries.push_back({key,{}});slots[slot]=entries.size();return entries.back().second;
+    }
+    template<class F> void ForEachOrdered(F&& apply){
+        // No lookup follows this seal: sorting entries invalidates slot indices.
+        std::sort(entries.begin(),entries.end(),[](const Entry& a,const Entry& b){return a.first<b.first;});
+        for(const auto& item:entries)apply(Decode(item.first),item.second);
+    }
+private:
+    using Entry=std::pair<std::uint64_t,Value>;
+    std::uint64_t Encode(const Index& index)const{
+        return std::uint64_t(index[2]-extent[4])+dimensions[2]*(std::uint64_t(index[1]-extent[2])+dimensions[1]*std::uint64_t(index[0]-extent[0]));
+    }
+    Index Decode(std::uint64_t key)const{
+        Index index{};index[2]=std::int64_t(key%dimensions[2])+extent[4];key/=dimensions[2];
+        index[1]=std::int64_t(key%dimensions[1])+extent[2];index[0]=std::int64_t(key/dimensions[1])+extent[0];return index;
+    }
+    std::size_t FindSlot(std::uint64_t key)const{
+        auto hash=key;hash=(hash^(hash>>30))*0xbf58476d1ce4e5b9ULL;hash=(hash^(hash>>27))*0x94d049bb133111ebULL;hash^=hash>>31;
+        auto slot=std::size_t(hash)&(slots.size()-1);
+        while(slots[slot] && entries[slots[slot]-1].first!=key)slot=(slot+1)&(slots.size()-1);
+        return slot;
+    }
+    std::array<int,6> extent{};std::array<std::uint64_t,3> dimensions{};
+    std::size_t rehashes=0;std::vector<Entry> entries;std::vector<std::size_t> slots;
+};
+Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
+    const RoiRefinementParams& params,const RoiOperationRequest& request){
+    Require(std::isfinite(params.searchDistanceMm) && params.searchDistanceMm>0 && std::isfinite(params.gradientThreshold) && params.gradientThreshold>=0,RoiError::InvalidRequest,"Invalid refinement controls.");
+    const auto& grid=image.GetGeometry();const auto matrix=GetSourceMatrix(grid),inverse=Invert(matrix);
+    auto original=GetCells(image,input,request);if(original.empty())return original;
+    double sampleStep=INFINITY;std::array<std::int64_t,3> halo{};
+    for(int a=0;a<3;++a){sampleStep=std::min(sampleStep,grid.spacing[a]*std::hypot(grid.direction[a],grid.direction[3+a],grid.direction[6+a])*.5);
+        halo[a]=static_cast<std::int64_t>(std::min(double(grid.dimensions[a]),std::ceil(params.searchDistanceMm*std::hypot(inverse[a*4],inverse[a*4+1],inverse[a*4+2]))+1));}
+    const double planned=std::max(1.,std::ceil(2*params.searchDistanceMm/sampleStep));
+    Require(std::isfinite(planned) && planned<double(std::numeric_limits<std::size_t>::max()),RoiError::TooLarge,"Refinement search overflows.");
+    const auto steps=static_cast<std::size_t>(planned);
+    struct Adjustment {double distance=0,displacement=0;Point edgeGradient{};};
+    std::size_t visited=0;
+    // The six-neighbour exposure identity holds for every run length.
+    // Preserve the original y/z/x member and axis/sign face order for all inputs.
+    const auto exposed=GetExposedMembers(original,request);const Cells* candidates=&exposed;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    ++refineSurfaceTargets;
+    refineOriginalMembers=original.size();refineSurfaceMembers=candidates->size();
+#endif
+    RefinementAdjustments<Adjustment> adjustments(grid);
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    if(adjustments.GetHashed())++refineHashTargets;else ++refineTreeTargets;
+#endif
+    for(const auto& i:*candidates)for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
+        Index outside=i;outside[axis]+=sign;if(original.count(outside))continue;CheckCancel(request);
+        Point face{double(i[0]),double(i[1]),double(i[2])};face[axis]=std::clamp(face[axis]+sign*.5,double(grid.extent[axis*2]),double(grid.extent[axis*2+1]));
+        const auto origin=Transform(matrix,face);Point normal{};for(int a=0;a<3;++a)normal[a]=sign*inverse[axis*4+a];
+        const double length=std::hypot(normal[0],normal[1],normal[2]);Require(std::isfinite(length) && length>0,RoiError::InvalidGeometry,"Refinement normal is unavailable.");for(auto& value:normal)value/=length;
+        double best=0,displacement=0;Point edgeGradient{};
+        for(std::size_t step=0;step<=steps;++step){if(!(visited++%1024))CheckCancel(request);
+            const double t=-params.searchDistanceMm+2*params.searchDistanceMm*double(step)/double(steps);Point point=origin;
+            for(int a=0;a<3;++a)point[a]+=normal[a]*t;const auto index=Transform(inverse,point);Index sample{};bool valid=true;
+            for(int a=0;a<3;++a){const auto value=std::floor(index[a]+.5);if(!std::isfinite(value) || value<grid.extent[a*2] || value>grid.extent[a*2+1]){valid=false;break;}sample[a]=static_cast<std::int64_t>(value);}
+            if(!valid || !GetValidCell(image,sample))continue;
+            const auto sampled=GetPoint(grid,sample);const double distance=Dot(Subtract(sampled,origin),normal);if(std::abs(distance)>params.searchDistanceMm)continue;
+            const auto gradient=GetGrayGradient(image,inverse,sample);const double strength=std::abs(Dot(gradient,normal));Require(std::isfinite(strength),RoiError::InvalidGeometry,"Refinement normal gradient overflows.");
+            if(!(strength>0) || strength<params.gradientThreshold || strength<best || (strength==best && std::abs(distance)>=std::abs(displacement)))continue;
+            best=strength;displacement=distance;edgeGradient=gradient;
+        }
+        for(auto z=std::max<std::int64_t>(grid.extent[4],i[2]-halo[2]);z<=std::min<std::int64_t>(grid.extent[5],i[2]+halo[2]);++z)
+        for(auto y=std::max<std::int64_t>(grid.extent[2],i[1]-halo[1]);y<=std::min<std::int64_t>(grid.extent[3],i[1]+halo[1]);++y)
+        for(auto x=std::max<std::int64_t>(grid.extent[0],i[0]-halo[0]);x<=std::min<std::int64_t>(grid.extent[1],i[0]+halo[0]);++x){
+            if(!(visited++%1024))CheckCancel(request);Index candidate{x,y,z};if(!GetValidCell(image,candidate))continue;
+            Point patch=face;for(int a=0;a<3;++a)if(a!=axis)patch[a]=std::clamp(double(candidate[a]),std::max(double(grid.extent[a*2]),double(i[a])-.5),std::min(double(grid.extent[a*2+1]),double(i[a])+.5));
+            const auto world=GetPoint(grid,candidate),nearest=Transform(matrix,patch);const auto delta=Subtract(world,nearest);const double distance=std::hypot(delta[0],delta[1],delta[2]);
+            if(distance>params.searchDistanceMm)continue;
+            Require(std::isfinite(distance) && std::isfinite(displacement),RoiError::InvalidGeometry,"Refinement adjustment is non-finite.");
+            // 最近边界、位移幅值、命中搜索样本的局部物理梯度模依次择优。
+            // 末级signed位移仅保证确定性、无业务含义；键不含轴索引或遍历序号。
+            // 完全同键的distance/displacement相同，成员判定等价。
+            const auto found=adjustments.Find(candidate);bool replace=!found;
+            if(!replace){const auto& previous=*found;const auto movement=std::abs(displacement),previousMovement=std::abs(previous.displacement);
+                if(distance<previous.distance)replace=true;
+                else if(distance==previous.distance){if(movement>previousMovement)replace=true;
+                    else if(movement==previousMovement){const auto gradientOrder=CompareRefinementGradientMagnitude(edgeGradient,previous.edgeGradient);
+                        replace=gradientOrder>0 || (gradientOrder==0 && displacement>previous.displacement);}}}
+            if(replace)adjustments[candidate]={distance,displacement,edgeGradient};
+        }
+    }
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    refineHashRehashes=adjustments.GetRehashes();refineHashReservedBytes=adjustments.GetReservedBytes();
+#endif
+    auto result=original;
+    adjustments.ForEachOrdered([&](const Index& index,const Adjustment& adjustment){if(!(visited++%1024))CheckCancel(request);const double distance=original.count(index)?-adjustment.distance:adjustment.distance;
+        if(distance<=adjustment.displacement)result.insert(index);else result.erase(index);});
+    return result;
+}
 Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& input,
     const RoiSmoothingParams& params,const RoiOperationRequest& request){
     Require(std::isfinite(params.strength) && params.strength>0,RoiError::InvalidRequest,"Smoothing strength must be positive.");
@@ -1603,6 +1780,7 @@ double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Po
 }
 } // namespace
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
+int RoiOperationDiagnostics::CompareRefinementGradientNorm(const std::array<double,3>& a,const std::array<double,3>& b){try{return CompareRefinementGradientMagnitude(a,b);}catch(const Failure& failure){throw failure.error;}}
 #endif
 
 class SurfaceMeshPayload::RoiMeshIndex final {
@@ -1780,7 +1958,13 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                 const auto& grid=image->GetGeometry();
                 if constexpr (std::is_same_v<T,RoiMorphologyParams>) {
                     Require(target!=nullptr,RoiError::MissingInput,"ROI target is required.");
-                    Require(params.operation!=RoiMorphologyOperation::Refinement,RoiError::UnsupportedRoi,"Refinement mode is disabled.");
+                    if(params.operation==RoiMorphologyOperation::Refinement){
+                        Require(image->GetComponentCount()==1,RoiError::InvalidRequest,"Refinement needs scalar data.");
+                        Require(!params.smoothing && !params.kernel,RoiError::InvalidRequest,"Refinement does not use a morphology kernel.");
+                        const auto controls=params.refinement.value_or(RoiRefinementParams{});
+                        Require(std::isfinite(controls.searchDistanceMm) && controls.searchDistanceMm>=0 && std::isfinite(controls.gradientThreshold) && controls.gradientThreshold>=0,RoiError::InvalidRequest,"Invalid refinement controls.");
+                        if(controls.searchDistanceMm==0)add(target->GetDefinition());else add(GetVoxelDefinition(request.source,GetRefinedCells(*image,target,controls,request)));return;
+                    }
                     if(params.operation==RoiMorphologyOperation::Smoothing){
                         Require(!params.refinement && !params.kernel,RoiError::InvalidRequest,"Smoothing does not use a morphology kernel.");
                         const auto controls=params.smoothing.value_or(RoiSmoothingParams{});Require(std::isfinite(controls.strength) && controls.strength>=0,RoiError::InvalidRequest,"Invalid smoothing strength.");

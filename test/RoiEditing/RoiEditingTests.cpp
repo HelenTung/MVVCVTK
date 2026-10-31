@@ -1375,8 +1375,9 @@ void TestHostEditing(const char* sample)
         const bool expected=x>=dimension/4+1 && x<3*dimension/4-1 && y>=dimension/4+1 && y<3*dimension/4-1 && z>=dimension/4+1 && z<3*dimension/4-1;
         Require(bool(adaptiveMask.values[i])==expected,"Host adaptive depth differs from one independently removed boundary layer");}
     Require(editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None && checkMask(false)==initialSelected,"Host adaptive cancel failed");
-    {
-        RoiMorphologyParams filter;filter.operation=RoiMorphologyOperation::Smoothing;filter.smoothing=RoiSmoothingParams{1};
+for(const bool smoothing:{false,true}){
+        RoiMorphologyParams filter;filter.operation=smoothing?RoiMorphologyOperation::Smoothing:RoiMorphologyOperation::Refinement;
+        if(smoothing)filter.smoothing=RoiSmoothingParams{1};else filter.refinement=RoiRefinementParams{1,std::numeric_limits<double>::max()};
         RoiEditingRequest boundary;boundary.action=RoiEditingAction::BeginOperation;boundary.operation=RoiOperationRequest{};boundary.operation->params=filter;
         Require(editor->SendRequest(boundary).error==RoiError::Pending,"Host boundary filter not admitted");
         pump([&]{return !editor->GetState().isComputing;});
@@ -1386,7 +1387,7 @@ void TestHostEditing(const char* sample)
         for(std::size_t i=0;i<mask.values.size();++i){const int x=int(i%dimension),y=int(i/dimension%dimension),z=int(i/(dimension*dimension));
             const bool inside=x>=start && x<=last && y>=start && y<=last && z>=start && z<=last;
             const int borders=int(x==start || x==last)+int(y==start || y==last)+int(z==start || z==last);
-            Require(bool(mask.values[i])==(inside && borders<=1),"Host boundary result differs from independent cube/gaussian class truth");}
+            Require(bool(mask.values[i])==(inside && (!smoothing || borders<=1)),"Host boundary result differs from independent cube/gaussian class truth");}
         Require(editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None && checkMask(false)==initialSelected,"Host boundary cancel did not restore its initial ROI");
     }
 

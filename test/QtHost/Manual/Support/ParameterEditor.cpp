@@ -396,7 +396,7 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         if(key=="grayRange")return action=="Threshold" || (action=="Grow" && !enabled("useVgGrowth"));
         if(key=="seedsMM")return action=="Grow" || action=="Crack";
         if(key=="adaptiveIso" || key=="adaptiveIterations" || key=="voidSizeVoxels")return action=="AdaptiveRectangle";
-        if(key=="searchDistanceMM" || key=="edgeThreshold")return action=="AdaptivePolygon" || action=="AdaptiveLine";
+        if(key=="searchDistanceMM" || key=="edgeThreshold")return action=="AdaptivePolygon" || action=="AdaptiveLine" || action=="Refinement";
         if(key=="edgeSmoothing")return action=="AdaptivePolygon" || action=="AdaptiveLine";
         if(key=="smoothStrength")return action=="Smoothing";
         if(key=="lineRadiusMM")return action=="AdaptiveLine";
