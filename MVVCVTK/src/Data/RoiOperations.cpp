@@ -2393,6 +2393,8 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         const GridGeometry3D& grid;const std::vector<Node>& nodes;const std::vector<std::uint32_t>& order;
         const std::vector<Face>& faces;const std::vector<Point>& faceGradients;const Matrix& matrix;
         const Index* index=nullptr;Point world{};double best=INFINITY,bound=INFINITY;std::uint32_t bestFace=0;
+        // 逐体素查询时恢复基线的“每个带内候选都检查有限性”；块中心预查询不属于基线语义。
+        double searchDistance=INFINITY;bool validateCandidates=false;
         std::array<double,3> Patch(const Face& face)const{
             std::array<double,3> patch{double(face.x),double(face.y),double(face.z)};
             patch[face.axis]=std::clamp(patch[face.axis]+face.sign*.5,double(grid.extent[face.axis*2]),double(grid.extent[face.axis*2+1]));
@@ -2423,6 +2425,10 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
             for(std::uint32_t k=first;k<first+count;++k){const auto fi=order[k];const auto& face=faces[fi];
                 const auto patch=Patch(face);const auto nearest=Transform(matrix,patch);const auto delta=Subtract(world,nearest);
                 const double distance=std::hypot(delta[0],delta[1],delta[2]);
+                // 基线对每个距离在搜索半径内的候选（含非胜出候选）要求距离与位移有限；
+                // NaN 距离不满足 >search，因此同样被检查并报 InvalidGeometry。
+                if(validateCandidates && !(distance>searchDistance))
+                    Require(std::isfinite(distance) && std::isfinite(face.displacement),RoiError::InvalidGeometry,"Refinement adjustment is non-finite.");
                 if(distance<best){best=distance;bestFace=fi;}
                 else if(distance==best && bestFace<faces.size()){const auto& previous=faces[bestFace];
                     bool replace=false;const double movement=std::abs(face.displacement),previousMovement=std::abs(previous.displacement);
@@ -2451,6 +2457,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     const auto queryWorkerSlot=[&](std::size_t slotIndex,bool mainThread){
         auto& local=localChanges[slotIndex];
         Visitor visitor{grid,nodes,order,faces,faceGradients,matrix};
+        visitor.searchDistance=params.searchDistanceMm;
         try{
             for(;;){
                 if(queryFailure.load(std::memory_order_relaxed) || queryStop.load(std::memory_order_relaxed))break;
@@ -2466,7 +2473,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                 for(unsigned c=0;c<8;++c){const Index corner{(c&1)?bx1-1:bx0,(c&2)?by1-1:by0,(c&4)?bz1-1:bz0};
                     const auto delta=Subtract(GetPoint(grid,corner),centerWorld);reach=std::max(reach,std::hypot(delta[0],delta[1],delta[2]));}
                 visitor.index=&center;visitor.world=centerWorld;visitor.best=INFINITY;visitor.bestFace=static_cast<std::uint32_t>(faces.size());
-                visitor.bound=params.searchDistanceMm+reach+1e-6;
+                visitor.bound=params.searchDistanceMm+reach+1e-6;visitor.validateCandidates=false;
                 if(root.leaf)visitor.TestLeaf(root.value,root.count);else if(!nodes.empty())visitor.VisitNode(root.value);
                 if(!std::isfinite(visitor.best) || visitor.best-reach>params.searchDistanceMm+1e-6)continue;
                 for(std::int64_t z=bz0;z<bz1;++z)for(std::int64_t y=by0;y<by1;++y){
@@ -2474,7 +2481,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                     for(std::int64_t x=bx0;x<bx1;++x){
                     const Index index{x,y,z};if(!GetValidCell(image,index))continue;
                     visitor.index=&index;visitor.world=GetPoint(grid,index);visitor.best=INFINITY;visitor.bestFace=static_cast<std::uint32_t>(faces.size());
-                    visitor.bound=params.searchDistanceMm;
+                    visitor.bound=params.searchDistanceMm;visitor.validateCandidates=true;
                     if(hintFace<faces.size()){visitor.best=visitor.FaceDistance(static_cast<std::uint32_t>(hintFace));visitor.bestFace=static_cast<std::uint32_t>(hintFace);}
                     if(root.leaf)visitor.TestLeaf(root.value,root.count);else if(!nodes.empty())visitor.VisitNode(root.value);
                     const double best=visitor.best;const auto bestFace=visitor.bestFace;
