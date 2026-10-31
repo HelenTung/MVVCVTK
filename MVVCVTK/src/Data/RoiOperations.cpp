@@ -1778,8 +1778,14 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
             const std::size_t blockCount=bxCount*byCount*bzCount;
             std::vector<Cells> blocks(blockCount);
             std::vector<RoiQueryResult> queries(GetParallelWorkers(16));
-            const double margin=1e-3,radius=brush.radius;
-            const double depthLow=brush.depth[0]-margin,depthHigh=brush.depth[1]+margin;
+            const double radius=brush.radius;
+            // 块剔除的外扩量按矩阵条件数与块内局部坐标量级放大，覆盖两次
+            // 求逆/仿射坐标的舍入差异；条件数越大越保守（只会少剪枝）。
+            double normMatrix=0,normInverse=0;
+            for(int r=0;r<3;++r){double row=0,rowInverse=0;
+                for(int c=0;c<3;++c){row+=std::abs(matrix[r*4+c]);rowInverse+=std::abs(localInverse[r*4+c]);}
+                normMatrix=std::max(normMatrix,row);normInverse=std::max(normInverse,rowInverse);}
+            const double conditioning=std::max(1.0,normMatrix*normInverse);
             const auto& path=snapped.front();
             // 折线各段的二维 AABB；单点路径按退化段处理，端点盘由段覆盖。
             std::vector<std::array<double,4>> segments;
@@ -1797,7 +1803,9 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
                     const auto local=Transform(localInverse,GetPoint(grid,corner));for(int a=0;a<3;++a)if(!std::isfinite(local[a]))return;
                     lx0=std::min(lx0,local[0]);lx1=std::max(lx1,local[0]);ly0=std::min(ly0,local[1]);ly1=std::max(ly1,local[1]);
                     lz0=std::min(lz0,local[2]);lz1=std::max(lz1,local[2]);}
-                if(lz1<depthLow || lz0>depthHigh)return;
+                const double localScale=std::max({std::abs(lx0),std::abs(lx1),std::abs(ly0),std::abs(ly1),std::abs(lz0),std::abs(lz1)});
+                const double margin=1e-9+1e-12*conditioning*conditioning*(1.0+localScale);
+                if(lz1<brush.depth[0]-margin || lz0>brush.depth[1]+margin)return;
                 double nearest=INFINITY;
                 for(const auto& segment:segments){
                     const double dx=std::max({segment[0]-lx1,lx0-segment[2],0.0});

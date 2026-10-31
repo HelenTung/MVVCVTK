@@ -634,6 +634,49 @@ void MeshParallelSlices() {
     const auto made=f.service.SetOperation(request);
     Require(made.error==RoiError::None && made.rois.size()==1 && f.Count(made.rois[0])==250,"mesh parallel slice path changed the interior");
 }
+void AdaptiveLineRandomAffine() {
+    // 随机旋转/平移（保持正交，平面 Brush 的校验要求）下，块剔除结果必须与谓词逐体素一致；
+    // 另加大坐标原点（1e6）情形，覆盖两次求逆的绝对舍入。
+    using Mat4=std::array<double,16>;
+    const auto multiply=[](const Mat4& a,const Mat4& b){Mat4 r{};for(int i=0;i<4;++i)for(int j=0;j<4;++j)for(int k=0;k<4;++k)r[i*4+j]+=a[i*4+k]*b[k*4+j];return r;};
+    std::uint64_t state=0x9e3779b97f4a7c15ULL;
+    const auto next=[&]{state=state*6364136223846793005ULL+1442695040888963407ULL;return double((state>>33)&0x7fffffffu)/double(0x7fffffffu);};
+    std::size_t nonEmpty=0,trials=0;
+    for(int largeOrigin=0;largeOrigin<2;++largeOrigin){
+        for(int trial=0;trial<5;++trial,++trials){
+            const double origin=largeOrigin?1e6:0.0;
+            GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};grid.origin={origin,origin,origin};
+            Fixture f(grid,std::vector<std::uint8_t>(729,10));
+            const double angle=next()*6.283185307179586,ca=std::cos(angle),sa=std::sin(angle);
+            const double tilt=(next()-.5)*1.2,ct=std::cos(tilt),st=std::sin(tilt);
+            const double radius=.5+next()*.6;
+            const double tx=origin+4+(next()-.5)*2,ty=origin+4+(next()-.5)*2,tz=origin+4+(next()-.5)*2;
+            Mat4 rx=roiIdentityMatrix;rx[5]=ct;rx[6]=-st;rx[9]=st;rx[10]=ct;
+            Mat4 rz=roiIdentityMatrix;rz[0]=ca;rz[1]=-sa;rz[4]=sa;rz[5]=ca;
+            Mat4 translate=roiIdentityMatrix;translate[3]=tx;translate[7]=ty;translate[11]=tz;
+            const Mat4 matrix=multiply(translate,multiply(rz,rx));
+            const auto pointInPlane=[&](double u,double v){std::array<double,3> p{};const double local[3]={radius*u,radius*v,0};
+                for(int r=0;r<3;++r)p[r]=matrix[r*4]*local[0]+matrix[r*4+1]*local[1]+matrix[r*4+2]*local[2]+matrix[r*4+3];return p;};
+            RoiPrimitive brush;brush.shape=RoiShape::Brush;brush.radius=radius;brush.height=1;brush.depth={-.6,.6};brush.localToSource=matrix;
+            brush.path={pointInPlane(-1.5,0),pointInPlane(0,.5),pointInPlane(1.5,0),pointInPlane(1.5,1.2)};
+            RoiAdaptiveParams adaptive;adaptive.searchDistanceMm=0;adaptive.smoothing=0;adaptive.lineRadiusMm=radius;adaptive.initialPrimitive=brush;
+            RoiThresholdParams params;params.mode=RoiThresholdMode::AdaptiveLine;params.adaptive=adaptive;
+            RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=params;
+            const auto line=f.service.SetOperation(request);
+            Require(line.error==RoiError::None && line.rois.size()==1,"random affine adaptive line failed");
+            const auto result=f.Read(line.rois[0]);
+            const auto predicate=RoiEvaluator::GetPreview(f.store.GetDataGraph(),line.rois[0].definition);
+            Require(predicate.error==RoiError::None && predicate.roi,"random affine definition cannot be read");
+            for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x){
+                const std::array<double,3> point{origin+static_cast<double>(x),origin+static_cast<double>(y),origin+static_cast<double>(z)};
+                const bool expected=predicate.roi->GetContains(point);
+                Require(result->GetContains(point)==expected,"random affine block pruning changed the predicate");
+                if(expected)++nonEmpty;
+            }
+        }
+    }
+    Require(trials==10 && nonEmpty>0,"random affine fixtures produced no members");
+}
 void VgShapes() {
     Fixture f;const auto point=f.Create({{{4,4,4},1}});
     RoiMorphologyParams box;box.radius=1;box.unit=RoiRadiusUnit::Voxels;box.kernel=RoiMorphologyKernel::Box;
@@ -902,4 +945,5 @@ void VgBoundary() {
 
 }
 int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==2 && std::string(argv[1])=="r15-grow"){GrowPendingOrder();return 0;}if(argc==2 && std::string(argv[1])=="r15-morph"){MorphologyEdtPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-line"){AdaptiveLineBlockPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-refine"){RefinementBvhMatchesScan();return 0;}
-if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}
+if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
