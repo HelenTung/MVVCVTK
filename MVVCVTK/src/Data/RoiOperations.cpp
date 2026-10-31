@@ -77,6 +77,12 @@ public:
         if(added>std::numeric_limits<std::size_t>::max()-(m_count-removed))throw std::length_error("ROI member count overflows.");
         begin=runs.erase(begin,end);runs.insert(begin,{low,high});m_count=m_count-removed+added;
     }
+    // 局部重建用：移除整行并同步成员计数（行不存在时无操作）。
+    void EraseRow(const std::array<std::int64_t,2>& row){
+        const auto found=m_rows.find(row);if(found==m_rows.end())return;
+        for(const auto& run:found->second)m_count-=std::size_t(std::int64_t(run.second)-run.first+1);
+        m_rows.erase(found);
+    }
     // span 路径专用：接收已排序、互不重叠、已合并的整行 run；不逐 run 排序插入。
     void AdoptRow(const std::array<std::int64_t,2>& row,Runs&& runs){
         std::size_t count=0;for(const auto& run:runs)count+=std::size_t(run.second-run.first+1);
@@ -2520,13 +2526,16 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     for(const auto& list:localChanges)for(const auto key:list){
         const auto o=std::size_t(key&~insertFlag);auto& word=member[o>>6];const std::uint64_t bit=1ULL<<(o&63);
         if(key&insertFlag)word|=bit;else word&=~bit;}
-    Cells result;
+    // 改动只可能落在查询盒 box 内（查询循环只扫描该盒），因此只重建盒内的 y/z 行，
+    // 盒外的行沿用原结果；盒覆盖整个网格时与原来的全网格重建等价。
+    const bool fullBox=box[2]<=grid.extent[2] && box[3]>=grid.extent[3] && box[4]<=grid.extent[4] && box[5]>=grid.extent[5];
+    Cells result;if(!fullBox)result=original;
     {
-        std::vector<Cells> slices(std::size_t(grid.dimensions[2]));
-        RunParallelSlices(request,0,std::int64_t(grid.dimensions[2])-1,16,[&](std::int64_t slice,const RoiOperationRequest&,std::size_t){
-            auto& local=slices[std::size_t(slice)];const std::int64_t z=grid.extent[4]+slice;
-            for(std::int64_t y=grid.extent[2];y<=grid.extent[3];++y){
-                const auto base=dx*(std::size_t(y-grid.extent[2])+dy*std::size_t(slice));
+        std::vector<Cells> slices(std::size_t(box[5]-box[4]+1));
+        RunParallelSlices(request,box[4],box[5],16,[&](std::int64_t z,const RoiOperationRequest&,std::size_t){
+            auto& local=slices[std::size_t(z-box[4])];
+            for(std::int64_t y=box[2];y<=box[3];++y){
+                const auto base=dx*(std::size_t(y-grid.extent[2])+dy*std::size_t(z-grid.extent[4]));
                 std::int64_t first=1,last=0;
                 for(std::int64_t x=grid.extent[0];x<=grid.extent[1];++x){
                     const auto o=base+std::size_t(x-grid.extent[0]);
@@ -2536,7 +2545,16 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                 if(last>=first)local.InsertRun({first,y,z},last);
             }
         });
-        for(auto& slice:slices)for(auto& row:std::move(slice).ReleaseRows())result.AdoptRow(row.first,std::move(row.second));
+        for(std::int64_t z=box[4];z<=box[5];++z){
+            auto rows=std::move(slices[std::size_t(z-box[4])]).ReleaseRows();
+            for(std::int64_t y=box[2];y<=box[3];++y){
+                const std::array<std::int64_t,2> key{y,z};
+                const auto found=rows.find(key);
+                if(found==rows.end()){if(!fullBox)result.EraseRow(key);continue;}
+                if(!fullBox)result.EraseRow(key);
+                result.AdoptRow(key,std::move(found->second));rows.erase(found);
+            }
+        }
     }
     return result;
 }

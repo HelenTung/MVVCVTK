@@ -617,6 +617,26 @@ void RefinementBvhMatchesScan() {
         const std::array<double,3> point{static_cast<double>(x),static_cast<double>(y),static_cast<double>(z)};
         Require(a->GetContains(point)==b->GetContains(point),"refine BVH and per-face scan differ at a voxel");
     }
+    // 小 ROI + 大网格：查询盒只覆盖部分 y/z 行，盒外的行必须沿用原结果。
+    GridGeometry3D bigGrid;bigGrid.extent={0,39,0,39,0,39};bigGrid.dimensions={40,40,40};bigGrid.spacing={1,1,1};
+    std::vector<std::uint8_t> bigValues(40*40*40);
+    for(int z=0;z<40;++z)for(int y=0;y<40;++y)for(int x=0;x<40;++x)bigValues[std::size_t(x)+40*(y+40*std::size_t(z))]=static_cast<std::uint8_t>(100+40*((x*3+y*5+z*7)%5));
+    Fixture big(bigGrid,bigValues);std::vector<RoiVoxel> smallBox;
+    for(int z=18;z<=22;++z)for(int y=18;y<=22;++y)for(int x=18;x<=22;++x)smallBox.push_back({{x,y,z},1});
+    const auto small=big.Create(std::move(smallBox),"refine-small-roi");
+    RoiMorphologyParams bigRefine;bigRefine.operation=RoiMorphologyOperation::Refinement;bigRefine.refinement=RoiRefinementParams{13,0};
+    RoiOperationRequest bigRequest=big.Operation(small,bigRefine);bigRequest.output=RoiOutputMode::CreateNew;
+    RoiOperationDiagnostics::SetRefineForceScan(false);
+    const auto bigBvh=big.service.SetOperation(bigRequest);
+    RoiOperationDiagnostics::SetRefineForceScan(true);
+    const auto bigScan=big.service.SetOperation(bigRequest);
+    RoiOperationDiagnostics::SetRefineForceScan(false);
+    Require(bigBvh.error==RoiError::None && bigScan.error==RoiError::None && bigBvh.rois.size()==1 && bigScan.rois.size()==1,"small-ROI refinement BVH/scan failed");
+    const auto bigA=big.Read(bigBvh.rois[0]),bigB=big.Read(bigScan.rois[0]);
+    for(int z=0;z<40;++z)for(int y=0;y<40;++y)for(int x=0;x<40;++x){
+        const std::array<double,3> point{static_cast<double>(x),static_cast<double>(y),static_cast<double>(z)};
+        Require(bigA->GetContains(point)==bigB->GetContains(point),"box-limited rebuild differs from per-face scan");
+    }
 }
 void MeshParallelSlices() {
     // 10 层 z 切片 -> 走 mesh 的按片并行分支；解析期望 = 5x5x10 立方体内部。
