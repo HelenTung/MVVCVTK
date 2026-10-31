@@ -2256,13 +2256,14 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                         const double t=-searchDistance+2*searchDistance*double(step)/double(steps);Point point=origin;
                         for(int a=0;a<3;++a)point[a]+=normal[a]*t;const auto index=Transform(inverseRef,point);Index sample{};bool valid=true;
                         for(int a=0;a<3;++a){const auto value=std::floor(index[a]+.5);if(!std::isfinite(value) || value<gridRef.extent[a*2] || value>gridRef.extent[a*2+1]){valid=false;break;}sample[a]=static_cast<std::int64_t>(value);}
-                        if(!valid)continue;
+                        if(!valid || !GetValidCell(image,sample)){haveCached=false;continue;}
+                        // 与基线（逐面扫描）同序：先做搜索距离过滤，再求梯度；
+                        // 带外样本的非有限灰度/梯度不参与报错。
+                        const auto sampled=GetPoint(gridRef,sample);const double distance=Dot(Subtract(sampled,origin),normal);if(std::abs(distance)>searchDistance)continue;
                         const bool reused=haveCached && sample==cachedSample;
-                        if(!reused){if(!GetValidCell(image,sample)){haveCached=false;continue;}
-                            cachedGradient=GetGrayGradient(image,inverseRef,sample);cachedStrength=std::abs(Dot(cachedGradient,normal));
+                        if(!reused){cachedGradient=GetGrayGradient(image,inverseRef,sample);cachedStrength=std::abs(Dot(cachedGradient,normal));
                             Require(std::isfinite(cachedStrength),RoiError::InvalidGeometry,"Refinement normal gradient overflows.");
                             cachedSample=sample;haveCached=true;}
-                        const auto sampled=GetPoint(gridRef,sample);const double distance=Dot(Subtract(sampled,origin),normal);if(std::abs(distance)>searchDistance)continue;
                         const double strength=cachedStrength;
                         if(!(strength>0) || strength<threshold || strength<best || (strength==best && std::abs(distance)>=std::abs(displacement)))continue;
                         best=strength;displacement=distance;edgeGradient=cachedGradient;
