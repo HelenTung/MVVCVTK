@@ -1297,13 +1297,22 @@ void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& reque
         ay0=std::max(ay0,y0);ay1=std::min(ay1,y1);az0=std::max(az0,z0);az1=std::min(az1,z1);};
     limit(sources.target);limit(sources.domain);
     const std::int64_t bboxY=ay1>=ay0?ay1-ay0+1:0,bboxZ=az1>=az0?az1-az0+1:0;
-    std::vector<GrowRow> rows;std::size_t rowStride=0;
-    if(bboxY>0 && bboxZ>0){
-        rowStride=std::size_t(bboxY);rows.resize(rowStride*std::size_t(bboxZ));
-        RunParallelSlices(request,az0,az1,16,[&](std::int64_t z,const RoiOperationRequest& check,std::size_t){
+    // 按 z 条块（16 层）惰性预计算：只有 BFS 实际访问到某条块时才并行扫描该条块的行。
+    // 小生长区 + 大包围盒时只扫种子附近的条块；整卷/2× 情形每条块只扫一次，与全量
+    // 预计算同量级。行内容与串行逐位相同。
+    constexpr std::int64_t slabLayers=16;
+    const std::size_t rowStride=bboxY>0?std::size_t(bboxY):0;
+    const std::size_t slabCount=bboxY>0&&bboxZ>0?std::size_t((bboxZ+slabLayers-1)/slabLayers):0;
+    std::vector<std::vector<GrowRow>> slabs(slabCount);
+    std::vector<char> slabBuilt(slabCount,0);
+    const auto buildSlab=[&](std::size_t slabIndex){
+        if(slabBuilt[slabIndex])return;
+        const std::int64_t z0=az0+std::int64_t(slabIndex)*slabLayers,z1=std::min(az1,z0+slabLayers-1);
+        auto& slab=slabs[slabIndex];slab.resize(rowStride*std::size_t(z1-z0+1));
+        RunParallelSlices(request,z0,z1,16,[&](std::int64_t z,const RoiOperationRequest& check,std::size_t){
             for(std::int64_t y=ay0;y<=ay1;++y){
                 CheckCancel(check);
-                auto& row=rows[std::size_t(y-ay0)+rowStride*std::size_t(z-az0)];row.y=y;row.z=z;row.built=true;
+                auto& row=slab[std::size_t(y-ay0)+rowStride*std::size_t(z-z0)];row.y=y;row.z=z;row.built=true;
                 const auto intervals=rowIntervals(y,z);
                 const auto scan=[&](std::int64_t x)->bool{
                     const Index i{x,y,z};
@@ -1323,10 +1332,13 @@ void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& reque
                 row.reached.assign(row.accepted.size(),0);
             }
         });
-    }
+        slabBuilt[slabIndex]=1;
+    };
     const auto rowAt=[&](std::int64_t y,std::int64_t z)->GrowRow*{
         if(y<ay0||y>ay1||z<az0||z>az1)return nullptr;
-        return &rows[std::size_t(y-ay0)+rowStride*std::size_t(z-az0)];};
+        const std::size_t slabIndex=std::size_t((z-az0)/slabLayers);
+        if(!slabBuilt[slabIndex])buildSlab(slabIndex);
+        return &slabs[slabIndex][std::size_t((z-az0)%slabLayers)*rowStride+std::size_t(y-ay0)];};
     struct Pending final {std::int64_t y,z;std::uint32_t run;};
     std::deque<Pending> queue;
     const auto seedRun=[&](std::int64_t y,std::int64_t z,std::int64_t x){
@@ -1356,10 +1368,12 @@ void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& reque
             for(std::uint32_t j=0;j<row->accepted.size();++j){
                 const auto& run=row->accepted[j];
                 if(a<=run.second+margin && run.first<=b+margin && !row->reached[j]){row->reached[j]=1;queue.push_back({y,z,j});}}}}
-    for(const auto& row:rows){
-        if(!row.built)continue;
-        for(std::uint32_t j=0;j<row.accepted.size();++j)if(row.reached[j]){
-            const auto& run=row.accepted[j];result.InsertRun({run.first,row.y,row.z},run.second);}}
+    for(std::size_t slabIndex=0;slabIndex<slabCount;++slabIndex){
+        if(!slabBuilt[slabIndex])continue;
+        for(const auto& row:slabs[slabIndex]){
+            if(!row.built)continue;
+            for(std::uint32_t j=0;j<row.accepted.size();++j)if(row.reached[j]){
+                const auto& run=row.accepted[j];result.InsertRun({run.first,row.y,row.z},run.second);}}}
     // The seed is always a member once allowed(start) passed, even when its own
     // gray is outside the band; inserting it also merges it with adjacent runs.
     result.InsertRun(start,start[0]);
