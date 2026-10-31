@@ -777,24 +777,13 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
         if(volume>std::numeric_limits<std::size_t>::max()/span)return false;
         dimensions[a]=std::size_t(span);volume*=dimensions[a];
     }
-    // 距离数组为 uint16：上限按内存（约 5 GB）而非旧 1.5e9 体素；旧上限会让
-    // 远大于整卷 648M 的输入静默回退到逐核平移（小时级），而 EDT 结果不变。
+    // 盒体积兜底上限（进一步的资源保护，避免极端尺寸）；距离数组已改为按 z 条带
+    // 的有界窗口，不再随盒体积整块分配。
     if(volume>2500000000ULL)return false;
     const std::size_t nx=dimensions[0],ny=dimensions[1],nz=dimensions[2];
     const std::uint16_t seed=dilate?std::uint16_t(0):std::uint16_t(plan.cap);
     const std::uint16_t other=dilate?std::uint16_t(plan.cap):std::uint16_t(0);
-    // 稀释到 16 位：只保留 <= D 的信息，cap=D+1 截断不改变阈值集合。
-    std::vector<std::uint16_t> distance(volume,other);
-    for(const auto& row:cells.GetRows()){
-        const std::int64_t y=row.first[0],z=row.first[1];
-        if(y<boxLow[1] || y>boxHigh[1] || z<boxLow[2] || z>boxHigh[2])continue;
-        auto* line=distance.data()+nx*(std::size_t(y-boxLow[1])+ny*std::size_t(z-boxLow[2]));
-        for(const auto& run:row.second){
-            const auto first=std::max<std::int64_t>(run.first,boxLow[0]),last=std::min<std::int64_t>(run.second,boxHigh[0]);
-            if(first>last)continue;
-            std::fill(line+std::size_t(first-boxLow[0]),line+std::size_t(last-boxLow[0])+1,seed);
-        }
-    }
+    const std::size_t sliceCells=nx*ny;
     const std::size_t workers=GetParallelWorkers(16);
     std::vector<std::vector<std::int64_t>> positions(workers),starts(workers);
     std::vector<std::vector<std::uint16_t>> output(workers);
@@ -802,69 +791,115 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
         auto& p=positions[slot];auto& s=starts[slot];auto& o=output[slot];
         if(p.size()<length+2){p.resize(length+2);s.resize(length+2);o.resize(length);}
     };
-    // X 轴只需两遍最近种子扫描（一维平方距离就是索引距离的平方）。
-    RunParallelIndexed(request,nz*ny,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t){
-        const std::size_t z=line/ny,y=line%ny;auto* row=distance.data()+nx*(y+ny*z);
-        std::uint32_t d=plan.cap;
-        for(std::size_t x=0;x<nx;++x){if(row[x]==0)d=0;else d=std::min(d+1,plan.cap);row[x]=static_cast<std::uint16_t>(d);}
-        d=plan.cap;
-        for(std::size_t i=nx;i-->0;){const std::uint32_t forward=row[i];d=(forward==0)?0:std::min(d+1,plan.cap);
-            const std::uint32_t value=std::min(forward,d);const std::uint64_t squared=std::uint64_t(value)*value;
-            row[i]=static_cast<std::uint16_t>(squared<plan.cap?squared:plan.cap);}
-    });
-    if(ny>1)RunParallelIndexed(request,nx*nz,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t slot){
-        const std::size_t z=line/nx,x=line%nx;prepare(slot,ny);
-        TransformDistanceLine(distance.data()+x+nx*ny*z,ny,nx,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
-    });
-    // Z 轴按 XY 瓦片聚成连续行再变换，避免按 z 直接跳 nx*ny 的跨页访问。
-    if(nz>1){
-        constexpr std::size_t tileWidth=32;
-        const std::size_t tileColumns=(nx+tileWidth-1)/tileWidth,tileRows=(ny+tileWidth-1)/tileWidth;
-        std::vector<std::vector<std::uint16_t>> tileBuffers(workers);
-        RunParallelIndexed(request,tileColumns*tileRows,16,[&](std::size_t index,const RoiOperationRequest&,std::size_t slot){
-            const std::size_t column=index%tileColumns,row=index/tileColumns;
-            const std::size_t x0=column*tileWidth,y0=row*tileWidth;
-            const std::size_t x1=std::min(nx,x0+tileWidth),y1=std::min(ny,y0+tileWidth);
-            const std::size_t width=x1-x0,height=y1-y0;
-            auto& buffer=tileBuffers[slot];buffer.resize(width*height*nz);
-            for(std::size_t y=0;y<height;++y)for(std::size_t z=0;z<nz;++z)
-                std::copy_n(distance.data()+nx*((y0+y)+ny*z)+x0,width,buffer.data()+width*(y+height*z));
-            prepare(slot,nz);
-            for(std::size_t y=0;y<height;++y)for(std::size_t x=0;x<width;++x)
-                TransformDistanceLine(buffer.data()+x+width*y,nz,width*height,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
-            for(std::size_t y=0;y<height;++y)for(std::size_t z=0;z<nz;++z)
-                std::copy_n(buffer.data()+width*(y+height*z),width,distance.data()+nx*((y0+y)+ny*z)+x0);
-        });
+    // 有界内存：按 z 条带处理，只在内存里保留“条带 + 两侧 z 外扩”的 X/Y 距离。
+    // z 方向精确性只需 floor(sqrt(maximum)) 的外扩：更远源的平方距离 > maximum，
+    // 截断到 cap=maximum+1 后与整卷结果相同。
+    const std::size_t zMargin=std::size_t(std::floor(std::sqrt(double(plan.maximum))));
+    constexpr std::size_t xyBudgetBytes=std::size_t(1)<<30;
+    const std::size_t perSliceBytes=sliceCells*sizeof(std::uint16_t);
+    const std::size_t budgetSlices=perSliceBytes?xyBudgetBytes/perSliceBytes:0;
+    const std::size_t windowSlices=std::min<std::size_t>(nz,std::max<std::size_t>(2*zMargin+1,budgetSlices));
+    const std::size_t stripHeight=windowSlices>2*zMargin?windowSlices-2*zMargin:1;
+    std::vector<std::uint16_t> xy(windowSlices*sliceCells);
+    // 源行按 z 分桶，条带只取窗口内的行（Cells 行键为 (y,z)，不能按 z 连续迭代）。
+    struct SourceRow final {std::int64_t y;const Cells::Runs* runs;};
+    std::vector<std::vector<SourceRow>> rowsByZ(nz);
+    for(const auto& row:cells.GetRows()){
+        const std::int64_t zi=row.first[1]-boxLow[2];
+        if(zi<0 || zi>=std::int64_t(nz))continue;
+        rowsByZ[std::size_t(zi)].push_back({row.first[0],&row.second});
     }
-    // 阈值化并按行合并为 run；腐蚀只保留源域内结果（域外随后被裁掉）。
-    std::vector<Cells> slices(nz);
-    const std::int64_t maximum=std::int64_t(plan.maximum);
-    RunParallelSlices(request,0,std::int64_t(nz)-1,16,[&](std::int64_t slice,const RoiOperationRequest&,std::size_t){
-        const std::size_t z=std::size_t(slice);auto& local=slices[z];
-        const std::int64_t worldZ=boxLow[2]+std::int64_t(z);
-        if(!dilate && (worldZ<grid.extent[4] || worldZ>grid.extent[5]))return;
-        for(std::size_t y=0;y<ny;++y){
-            const std::int64_t worldY=boxLow[1]+std::int64_t(y);
-            if(!dilate && (worldY<grid.extent[2] || worldY>grid.extent[3]))continue;
-            std::size_t firstX=0,lastX=nx;
-            if(!dilate){
-                if(boxHigh[0]<grid.extent[0] || boxLow[0]>grid.extent[1])continue;
-                firstX=std::size_t(std::max<std::int64_t>(boxLow[0],grid.extent[0])-boxLow[0]);
-                lastX=std::size_t(std::min<std::int64_t>(boxHigh[0],grid.extent[1])-boxLow[0])+1;
+    const auto fillSlice=[&](std::size_t zIndex,std::uint16_t* dst){
+        std::fill(dst,dst+sliceCells,other);
+        for(const auto& source:rowsByZ[zIndex]){
+            const std::int64_t y=source.y;
+            if(y<boxLow[1] || y>boxHigh[1])continue;
+            auto* line=dst+nx*std::size_t(y-boxLow[1]);
+            for(const auto& run:*source.runs){
+                const auto first=std::max<std::int64_t>(run.first,boxLow[0]),last=std::min<std::int64_t>(run.second,boxHigh[0]);
+                if(first>last)continue;
+                std::fill(line+std::size_t(first-boxLow[0]),line+std::size_t(last-boxLow[0])+1,seed);
             }
-            const auto* row=distance.data()+nx*(y+ny*z);
-            Cells::Runs runs;std::int64_t first=1,last=0;
-            for(std::size_t x=firstX;x<lastX;++x){
-                const bool keep=dilate?std::int64_t(row[x])<=maximum:std::int64_t(row[x])>maximum;
-                const std::int64_t worldX=boxLow[0]+std::int64_t(x);
-                if(!keep){if(last>=first)runs.push_back({first,last});first=1;last=0;continue;}
-                if(last+1==worldX)last=worldX;else{if(last>=first)runs.push_back({first,last});first=worldX;last=worldX;}
-            }
-            if(last>=first)runs.push_back({first,last});
-            if(!runs.empty())local.AdoptRow({worldY,worldZ},std::move(runs));
         }
-    });
-    for(auto& slice:slices)for(auto& row:std::move(slice).ReleaseRows())result.AdoptRow(row.first,std::move(row.second));
+    };
+    std::size_t bufLo=0,bufHi=0;bool haveBuffer=false;
+    const auto ensureWindow=[&](std::size_t lo,std::size_t hi){
+        std::size_t firstZ=lo;
+        if(haveBuffer && lo>=bufLo && lo<=bufHi && hi-lo+1<=windowSlices){
+            const std::size_t shift=lo-bufLo;
+            if(shift){
+                const std::size_t count=bufHi-bufLo+1;
+                std::memmove(xy.data(),xy.data()+shift*sliceCells,(count-shift)*sliceCells*sizeof(std::uint16_t));
+                bufHi=lo+(count-shift)-1;bufLo=lo;
+            }
+            if(hi<=bufHi)return;
+            firstZ=bufHi+1;
+        }else{bufLo=lo;bufHi=lo;haveBuffer=false;}
+        for(std::size_t z=firstZ;z<=hi;++z)fillSlice(z,xy.data()+sliceCells*(z-bufLo));
+        const std::size_t count=hi-firstZ+1;
+        // X 轴只需两遍最近种子扫描（一维平方距离就是索引距离的平方）。
+        RunParallelIndexed(request,count*ny,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t){
+            const std::size_t z=firstZ+line/ny,y=line%ny;auto* row=xy.data()+sliceCells*(z-bufLo)+nx*y;
+            std::uint32_t d=plan.cap;
+            for(std::size_t x=0;x<nx;++x){if(row[x]==0)d=0;else d=std::min(d+1,plan.cap);row[x]=static_cast<std::uint16_t>(d);}
+            d=plan.cap;
+            for(std::size_t i=nx;i-->0;){const std::uint32_t forward=row[i];d=(forward==0)?0:std::min(d+1,plan.cap);
+                const std::uint32_t value=std::min(forward,d);const std::uint64_t squared=std::uint64_t(value)*value;
+                row[i]=static_cast<std::uint16_t>(squared<plan.cap?squared:plan.cap);}
+        });
+        if(ny>1)RunParallelIndexed(request,count*nx,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t slot){
+            const std::size_t z=firstZ+line/nx,x=line%nx;prepare(slot,ny);
+            TransformDistanceLine(xy.data()+sliceCells*(z-bufLo)+x,ny,nx,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
+        });
+        bufHi=hi;haveBuffer=true;
+    };
+    const std::int64_t maximum=std::int64_t(plan.maximum);
+    std::vector<std::vector<std::uint16_t>> lineScratch(workers);
+    std::vector<std::vector<std::int64_t>> firstScratch(workers),lastScratch(workers);
+    std::vector<std::vector<Cells>> workerSlices(workers);
+    for(std::size_t s0=0;s0<nz;s0+=stripHeight){
+        const std::size_t s1=std::min(nz,s0+stripHeight)-1;
+        const std::size_t lo=s0>zMargin?s0-zMargin:0;
+        const std::size_t hi=std::min(nz-1,s1+zMargin);
+        ensureWindow(lo,hi);
+        const std::size_t outCount=s1-s0+1,window=hi-lo+1,firstOut=s0-lo;
+        std::vector<char> sliceActive(outCount,1);
+        if(!dilate)for(std::size_t i=0;i<outCount;++i){const std::int64_t worldZ=boxLow[2]+std::int64_t(s0+i);
+            sliceActive[i]=(worldZ>=grid.extent[4] && worldZ<=grid.extent[5])?1:0;}
+        for(auto& slices:workerSlices)slices.resize(outCount);
+        RunParallelIndexed(request,ny,16,[&](std::size_t yIndex,const RoiOperationRequest&,std::size_t slot){
+            const std::int64_t worldY=boxLow[1]+std::int64_t(yIndex);
+            if(!dilate && (worldY<grid.extent[2] || worldY>grid.extent[3]))return;
+            std::size_t x0=0,x1=nx;
+            if(!dilate){
+                if(boxHigh[0]<grid.extent[0] || boxLow[0]>grid.extent[1])return;
+                x0=std::size_t(std::max<std::int64_t>(boxLow[0],grid.extent[0])-boxLow[0]);
+                x1=std::size_t(std::min<std::int64_t>(boxHigh[0],grid.extent[1])-boxLow[0])+1;
+            }
+            auto& line=lineScratch[slot];line.resize(window);
+            auto& first=firstScratch[slot];auto& last=lastScratch[slot];
+            first.assign(outCount,1);last.assign(outCount,0);
+            auto& slices=workerSlices[slot];prepare(slot,window);
+            const auto flush=[&](std::size_t i){
+                if(last[i]>=first[i]){slices[i].InsertRun({first[i],worldY,boxLow[2]+std::int64_t(s0+i)},last[i]);first[i]=1;last[i]=0;}};
+            for(std::size_t x=x0;x<x1;++x){
+                const auto* src=xy.data()+sliceCells*(lo-bufLo)+nx*yIndex+x;
+                for(std::size_t k=0;k<window;++k)line[k]=src[k*sliceCells];
+                TransformDistanceLine(line.data(),window,1,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
+                const std::int64_t worldX=boxLow[0]+std::int64_t(x);
+                for(std::size_t i=0;i<outCount;++i){
+                    if(!sliceActive[i])continue;
+                    const std::int64_t value=std::int64_t(line[firstOut+i]);
+                    const bool keep=dilate?value<=maximum:value>maximum;
+                    if(!keep){flush(i);continue;}
+                    if(last[i]+1==worldX)last[i]=worldX;else{flush(i);first[i]=worldX;last[i]=worldX;}
+                }
+            }
+            for(std::size_t i=0;i<outCount;++i)flush(i);
+        });
+        for(auto& perWorker:workerSlices)for(std::size_t i=0;i<outCount;++i)
+            for(auto& row:std::move(perWorker[i]).ReleaseRows())result.AdoptRow(row.first,std::move(row.second));
+    }
     return true;
 }
 Cells ApplyMorph(const Cells& cells,const std::vector<Cells::Span>& kernel,const MorphEdtPlan& plan,bool dilate,bool clipDilate,
