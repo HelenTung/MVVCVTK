@@ -3277,9 +3277,12 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Require((params.mode!=RoiMeshMode::Interior && !params.hasOrientation) || closed,RoiError::InvalidGeometry,"An open surface cannot define a reliable interior.");
                     Cells cells;const Point ray{1,0.3713906763541037,0.529173652};
                     const auto range=GetCellExtent(grid,bounds);
+                    // 已证明目标盒覆盖整个网格时，范围格的目标判定恒真：跳过整卷目标位图
+                    // 与逐体素 GetContains，与位图全 1 的判定逐位等价。
+                    const bool targetCoversAll=target && GetThresholdTargetCoversGrid(*image,request.source,target,*targetQuery.query);
                     std::vector<std::uint64_t> meshTargetBits;
                     const auto meshTargetAt=[&](const Index& index){const auto o=GetOffset(grid,index);return ((meshTargetBits[std::size_t(o)>>6]>>(o&63))&1ULL)!=0;};
-                    if(target && range){
+                    if(target && range && !targetCoversAll){
                         const auto& targetExtent=*range;
                         const std::size_t targetVolume=std::size_t(grid.dimensions[0])*std::size_t(grid.dimensions[1])*std::size_t(grid.dimensions[2]);
                         meshTargetBits.assign((targetVolume+63)/64,0);
@@ -3291,7 +3294,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                             const auto o=GetOffset(grid,index);meshTargetBits[std::size_t(o)>>6]|=1ULL<<(o&63);
                         }
                     }
-                    const auto targetAccept=[&](const Index& index){return !target || meshTargetAt(index);};
+                    const auto targetAccept=[&](const Index& index){return !target || targetCoversAll || meshTargetAt(index);};
                     const auto selectMesh=[&](const Index& index,const RoiOperationRequest& check,std::vector<double>& hits)->bool{
                         const auto p=GetPoint(grid,index);
                         double distance=params.mode==RoiMeshMode::Interior?INFINITY:spatial->GetDistance(p,check);
