@@ -1714,30 +1714,66 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
             for(const auto z:depths){CheckCancel(request);for(const auto& run:runs)cells.InsertRun({run.first,y,z},run.second);}
         }
     }else{
-        // 非行复用：按 z 切片并行，每个工作槽独占查询实例；逐体素谓词与原路径相同。
+        // 非行复用：Brush 谓词是“局部深度带 ∩ 到折线距离 ≤ 半径”。用该几何做
+        // 8^3 块的保守剔除——只有整块都在膨胀后的胶囊外才跳过；候选块仍用原
+        // Query 逐体素判定，故输出与原逐体素扫描逐位一致。块剔除只跳过必然
+        // 非成员的体素，不改变任何取等/边界语义。
         const auto range=GetCellExtent(grid,bounds);
         if(range){
             const auto& extent=*range;
-            std::vector<Cells> slices(std::size_t(extent[5]-extent[4]+1));
+            constexpr std::int64_t blockSize=8;
+            const auto countFor=[&](int axis){return std::size_t((extent[axis*2+1]-extent[axis*2]+blockSize)/blockSize);};
+            const std::size_t bxCount=countFor(0),byCount=countFor(1),bzCount=countFor(2);
+            const std::size_t blockCount=bxCount*byCount*bzCount;
+            std::vector<Cells> blocks(blockCount);
             std::vector<RoiQueryResult> queries(GetParallelWorkers(16));
-            RunParallelSlices(request,extent[4],extent[5],16,[&](std::int64_t z,const RoiOperationRequest&,std::size_t slot){
+            const double margin=1e-3,radius=brush.radius;
+            const double depthLow=brush.depth[0]-margin,depthHigh=brush.depth[1]+margin;
+            const auto& path=snapped.front();
+            // 折线各段的二维 AABB；单点路径按退化段处理，端点盘由段覆盖。
+            std::vector<std::array<double,4>> segments;
+            if(path.size()==1)segments.push_back({path.front()[0],path.front()[1],path.front()[0],path.front()[1]});
+            else for(std::size_t k=0;k+1<path.size();++k)
+                segments.push_back({std::min(path[k][0],path[k+1][0]),std::min(path[k][1],path[k+1][1]),
+                    std::max(path[k][0],path[k+1][0]),std::max(path[k][1],path[k+1][1])});
+            RunParallelIndexed(request,blockCount,16,[&](std::size_t index,const RoiOperationRequest&,std::size_t slot){
+                const std::size_t bx=index%bxCount,by=(index/bxCount)%byCount,bz=index/(bxCount*byCount);
+                const std::int64_t x0=extent[0]+std::int64_t(bx)*blockSize,y0=extent[2]+std::int64_t(by)*blockSize,z0=extent[4]+std::int64_t(bz)*blockSize;
+                const std::int64_t x1=std::min<std::int64_t>(extent[1]+1,x0+blockSize),y1=std::min<std::int64_t>(extent[3]+1,y0+blockSize),z1=std::min<std::int64_t>(extent[5]+1,z0+blockSize);
+                // 仿射像包含在八个角点的局部 AABB 内；外扩 margin 覆盖浮点舍入。
+                double lx0=INFINITY,ly0=INFINITY,lz0=INFINITY,lx1=-INFINITY,ly1=-INFINITY,lz1=-INFINITY;
+                for(unsigned c=0;c<8;++c){const Index corner{(c&1)?x1-1:x0,(c&2)?y1-1:y0,(c&4)?z1-1:z0};
+                    const auto local=Transform(localInverse,GetPoint(grid,corner));for(int a=0;a<3;++a)if(!std::isfinite(local[a]))return;
+                    lx0=std::min(lx0,local[0]);lx1=std::max(lx1,local[0]);ly0=std::min(ly0,local[1]);ly1=std::max(ly1,local[1]);
+                    lz0=std::min(lz0,local[2]);lz1=std::max(lz1,local[2]);}
+                if(lz1<depthLow || lz0>depthHigh)return;
+                double nearest=INFINITY;
+                for(const auto& segment:segments){
+                    const double dx=std::max({segment[0]-lx1,lx0-segment[2],0.0});
+                    const double dy=std::max({segment[1]-ly1,ly0-segment[3],0.0});
+                    nearest=std::min(nearest,std::hypot(dx,dy));
+                    if(nearest<=radius+margin)break;
+                }
+                if(!(nearest<=radius+margin))return;
                 auto& prepared=queries[slot];
                 if(!prepared.query){auto result=preview.roi->GetQuery();
                     Require(result.error==RoiError::None && result.query,result.error==RoiError::None?RoiError::Unavailable:result.error,"Adaptive line query failed.");prepared=std::move(result);}
-                auto& local=slices[std::size_t(z-extent[4])];
-                for(std::int64_t y=extent[2];y<=extent[3];++y){
-                    std::int64_t first=1,last=0;
-                    const auto flush=[&](){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;};
-                    for(std::int64_t x=extent[0];x<=extent[1];++x){
+                Cells local;
+                for(std::int64_t y=y0;y<y1;++y)for(std::int64_t z=z0;z<z1;++z){
+                    std::int64_t runFirst=1,runLast=0;
+                    for(std::int64_t x=x0;x<x1;++x){
                         const Index index{x,y,z};
                         if(!GetValidCell(image,index))continue;
-                        if(!prepared.query->GetContains(GetPoint(grid,index))){flush();continue;}
-                        if(last+1==x)last=x;else{flush();first=x;last=x;}
+                        if(!prepared.query->GetContains(GetPoint(grid,index))){
+                            if(runLast>=runFirst)local.InsertRun({runFirst,y,z},runLast);
+                            runFirst=1;runLast=0;continue;}
+                        if(runLast+1==x)runLast=x;else{if(runLast>=runFirst)local.InsertRun({runFirst,y,z},runLast);runFirst=x;runLast=x;}
                     }
-                    flush();
+                    if(runLast>=runFirst)local.InsertRun({runFirst,y,z},runLast);
                 }
+                blocks[index]=std::move(local);
             });
-            for(auto& slice:slices)for(auto& row:std::move(slice).ReleaseRows())cells.AdoptRow(row.first,std::move(row.second));
+            for(auto& local:blocks)for(const auto& row:local.GetRows())for(const auto& run:row.second)cells.InsertRun({run.first,row.first[0],row.first[1]},run.second);
         }
     }
     return GetVoxelDefinition(request.source,cells);
