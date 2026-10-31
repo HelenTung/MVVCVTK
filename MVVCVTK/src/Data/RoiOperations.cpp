@@ -420,7 +420,14 @@ std::vector<RoiVoxelRun> GetTransformRasterLabels(const ImageGrid3DPayload& imag
             else local.push_back({{static_cast<int>(i[0]),static_cast<int>(i[1]),static_cast<int>(i[2])},static_cast<int>(i[0]),static_cast<std::uint32_t>(label)});
         }
     });
-    for(auto& slice:slices)runs.insert(runs.end(),slice.begin(),slice.end());
+    // 按 z 顺序拼接并立即释放该片，避免"全部片 + 拼接结果"同时驻留；
+    // 容量按 4M run 分块增长，峰值约为单个完整结果加一块余量。
+    for(auto& slice:slices){
+        const auto needed=runs.size()+slice.size();
+        if(needed>runs.capacity())runs.reserve(needed+(1u<<22));
+        runs.insert(runs.end(),std::make_move_iterator(slice.begin()),std::make_move_iterator(slice.end()));
+        std::vector<RoiVoxelRun>().swap(slice);
+    }
     return runs;
 }
 RoiReadSnapshot GetRead(const DataGraphSnapshot& graph,const DataRevisionRef& ref,const DataRevisionRef& source) {
