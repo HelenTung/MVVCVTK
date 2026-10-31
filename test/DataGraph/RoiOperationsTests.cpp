@@ -634,6 +634,64 @@ void MeshParallelSlices() {
     const auto made=f.service.SetOperation(request);
     Require(made.error==RoiError::None && made.rois.size()==1 && f.Count(made.rois[0])==250,"mesh parallel slice path changed the interior");
 }
+void ParallelWaitProbe(){
+    // 尾项取消：正确计数（池线程 + 主线程）会在最后一个池线程仍在工作时继续轮询取消；
+    // 旧的“期望=池线程数但主线程也自增”会在等待开始时提前返回并漏报。
+    const auto tail=RoiOperationDiagnostics::RunParallelWaitProbe(0);
+    Require(tail==1 || tail==2,"tail-item cancellation was not polled while a pool worker was still running");
+    // 线程创建失败：等待期望必须可由“实际创建的线程 + 主线程”达到，且 failure 记录后
+    // 立即结束等待；旧实现期望 workers-1 永远不可达，会无限忙等。
+    const auto creation=RoiOperationDiagnostics::RunParallelWaitProbe(1);
+    Require(creation==1 || creation==2,"thread-creation failure did not end the wait with InvalidRequest");
+}
+void ParallelThreadCreateFailureSites(){
+    // 服务级注入：每个并行段创建失败都必须快速失败并保留错误码，不能挂起。
+    RoiOperationDiagnostics::SetParallelThreadCreateFailure(true);
+    struct Reset final {~Reset(){RoiOperationDiagnostics::SetParallelThreadCreateFailure(false);}} reset;
+    {   // 变换重采样 -> RunParallelIndexed
+        GridGeometry3D grid;grid.extent={0,8,0,8,0,9};grid.dimensions={9,9,10};grid.spacing={1,1,1};
+        Fixture f(grid,std::vector<std::uint8_t>(9*9*10,10));const auto point=f.Create({{{4,4,4},1}});
+        RoiTransformParams transform;transform.sourceToTarget=roiIdentityMatrix;transform.sourceToTarget[3]=1;transform.rasterize=true;
+        auto request=f.Operation(point,transform);request.output=RoiOutputMode::CreateNew;
+        Require(f.service.SetOperation(request).error==RoiError::InvalidRequest,"injected transform thread failure was not reported");
+    }
+    {   // 边界精修阶段 1 与 QBVH 构建
+        GridGeometry3D grid;grid.extent={0,16,0,16,0,16};grid.dimensions={17,17,17};grid.spacing={1,1,1};
+        std::vector<std::uint8_t> values(17*17*17);
+        for(int z=0;z<17;++z)for(int y=0;y<17;++y)for(int x=0;x<17;++x)values[std::size_t(x)+17*(y+17*std::size_t(z))]=static_cast<std::uint8_t>(100+40*((x*3+y*5+z*7)%5));
+        Fixture f(grid,values);std::vector<RoiVoxel> box;
+        for(int z=6;z<=10;++z)for(int y=6;y<=10;++y)for(int x=6;x<=10;++x)box.push_back({{x,y,z},1});
+        const auto target=f.Create(std::move(box),"refine-thread-failure");
+        RoiMorphologyParams refine;refine.operation=RoiMorphologyOperation::Refinement;refine.refinement=RoiRefinementParams{13,0};
+        auto request=f.Operation(target,refine);request.output=RoiOutputMode::CreateNew;
+        Require(f.service.SetOperation(request).error==RoiError::InvalidRequest,"injected refinement thread failure was not reported");
+    }
+    {   // mesh 按片并行
+        GridGeometry3D grid;grid.extent={0,8,0,8,0,9};grid.dimensions={9,9,10};grid.spacing={1,2,3};
+        Fixture f(grid,std::vector<std::uint8_t>(9*9*10,10));
+        std::vector<double> points;std::vector<std::uint64_t> triangles;
+        const auto cube=[&](double lx,double hx,double ly,double hy,double lz,double hz){const auto base=points.size()/3;
+            for(int z=0;z<2;++z)for(int y=0;y<2;++y)for(int x=0;x<2;++x){points.push_back(x?hx:lx);points.push_back((y?hy:ly)*2);points.push_back((z?hz:lz)*3);}
+            for(auto vertex:std::vector<std::uint64_t>{0,2,3,0,3,1,4,5,7,4,7,6,0,1,5,0,5,4,2,6,7,2,7,3,0,4,6,0,6,2,1,3,7,1,7,5})triangles.push_back(base+vertex);};
+        cube(1.5,6.5,1.5,6.5,-.5,9.5);
+        const DataRevisionRef mesh{f.store.CreateDataEntityId(),1};
+        DataTransaction tx;tx.outputs.push_back({mesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)});
+        Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"mesh thread-failure fixture failed");
+        RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;RoiMeshParams params;params.mesh=mesh;request.params=params;
+        Require(f.service.SetOperation(request).error==RoiError::InvalidRequest,"injected mesh thread failure was not reported");
+    }
+    {   // 裂纹行并行
+        GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};
+        std::vector<std::uint8_t> plane(729,100);for(int z=0;z<9;++z)for(int y=0;y<9;++y)plane[std::size_t(4+9*(y+9*z))]=0;
+        Fixture f(grid,plane);RoiThresholdParams params;params.mode=RoiThresholdMode::Crack;
+        // 两个沿 y 分布的种子让生长包围盒 gy>=2，进入裂纹的行并行分支。
+        params.seeds={{4,2,4},{4,6,4}};
+        params.crack=RoiCrackParams{};params.crack->type=RoiCrackType::Planar;params.crack->qualityThreshold=.25;
+        RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=params;
+        const auto crackResult=f.service.SetOperation(request);
+        if(crackResult.error!=RoiError::InvalidRequest)throw std::runtime_error("injected crack thread failure: "+std::to_string(int(crackResult.error))+" "+crackResult.message);
+    }
+}
 void AdaptiveLineRandomAffine() {
     // 随机旋转/平移（保持正交，平面 Brush 的校验要求）下，块剔除结果必须与谓词逐体素一致；
     // 另加大坐标原点（1e6）情形，覆盖两次求逆的绝对舍入。
@@ -946,4 +1004,4 @@ void VgBoundary() {
 }
 int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==2 && std::string(argv[1])=="r15-grow"){GrowPendingOrder();return 0;}if(argc==2 && std::string(argv[1])=="r15-morph"){MorphologyEdtPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-line"){AdaptiveLineBlockPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-refine"){RefinementBvhMatchesScan();return 0;}
 if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}
-if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();ParallelWaitProbe();ParallelThreadCreateFailureSites();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

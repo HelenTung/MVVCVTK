@@ -13,6 +13,10 @@ struct Counters final {
 int CompareRefinementGradientNorm(const std::array<double,3>&,const std::array<double,3>&);
 // 强制边界精修走逐面扫描路径，供测试与 BVH 路径逐位比对。
 void SetRefineForceScan(bool value);
+// 注入并行工作线程创建失败，验证等待/失败路径不会无限忙等。
+void SetParallelThreadCreateFailure(bool value);
+// 受控并行段探针：0=尾项取消、1=线程创建失败；返回 1=符合预期、2=跳过、0=不符合。
+int RunParallelWaitProbe(int scenario);
 inline thread_local Counters counters;
 inline void Reset(){counters={};}
 inline Counters Get(){return counters;}

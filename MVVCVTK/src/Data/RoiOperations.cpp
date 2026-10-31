@@ -36,6 +36,8 @@ using Point=std::array<double,3>;
 using Matrix=std::array<double,16>;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 static std::atomic<bool> refineForceScan{false};
+// 注入工作线程创建失败：验证等待计数与失败路径不会无限忙等/漏轮询。
+static std::atomic<bool> parallelThreadCreateFailure{false};
 // 只供直接包含本实现的门控验证使用；生产构建不保留计数。
 thread_local std::size_t thresholdIdentityTargets=0,thresholdCornerQueries=0,thresholdScanQueries=0,thresholdFallbackTargets=0;
 thread_local std::size_t thresholdRunTargets=0;
@@ -138,11 +140,22 @@ void CheckCancel(const RoiOperationRequest& request) {
 std::size_t GetParallelWorkers(std::size_t limit){
     return std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),limit});
 }
+// 注入开关只在诊断构建中读取；正式构建为恒假并由编译器折叠。
+bool InjectParallelThreadCreateFailure(){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    return parallelThreadCreateFailure.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
 // 主线程在等待工作线程时轮询取消回调/截止时间；工作线程按项检查共享 stop。
-// 返回 1=取消、2=截止，0=正常完成（此时失败由 failure 槽汇报）。
+// 期望值必须等于“会自增 finished 的参与者数”（主线程自增时含主线程）；
+// 线程创建失败时由 failure 立即结束等待，避免不可达的期望值造成无限忙等。
+// 返回 1=取消、2=截止，0=参与者全部结束或失败已记录（失败由 failure 槽汇报）。
 int WaitWorkersWithCancel(std::vector<std::thread>& pool,std::atomic<std::size_t>& finished,std::size_t expected,
-    const RoiOperationRequest& request,std::atomic<bool>& stop){
+    const RoiOperationRequest& request,std::atomic<bool>& stop,const std::atomic<int>& failure){
     while(finished.load(std::memory_order_relaxed)<expected){
+        if(failure.load(std::memory_order_relaxed))break;
         bool cancelled=false;
         try{cancelled=request.getCancelled && request.getCancelled();}catch(...){cancelled=true;}
         if(cancelled){stop.store(true,std::memory_order_relaxed);return 1;}
@@ -177,9 +190,12 @@ void RunParallelIndexed(const RoiOperationRequest& request,std::size_t count,std
         finished.fetch_add(1,std::memory_order_relaxed);
     };
     std::vector<std::thread> pool;pool.reserve(expectedThreads);
-    for(std::size_t w=1;w<workers;++w){try{pool.emplace_back(worker,w,false);}catch(...){record(RoiError::InvalidRequest);break;}}
+    for(std::size_t w=1;w<workers;++w){
+        if(InjectParallelThreadCreateFailure()){record(RoiError::InvalidRequest);break;}
+        try{pool.emplace_back(worker,w,false);}catch(...){record(RoiError::InvalidRequest);break;}}
     worker(0,true);
-    const int cancelled=WaitWorkersWithCancel(pool,finished,expectedThreads,request,stop);
+    // 主线程也自增 finished，期望值 = 实际创建的池线程数 + 1。
+    const int cancelled=WaitWorkersWithCancel(pool,finished,pool.size()+1,request,stop,failure);
     for(auto& thread:pool)thread.join();
     if(cancelled)ThrowParallelFailure(cancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded),"ROI operation failed.");
     if(failure.load())ThrowParallelFailure(failure.load(),"ROI operation failed.");
@@ -1971,13 +1987,18 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     const auto parallelRows=[&](const std::function<void(std::size_t,std::size_t)>& body){
         if(planarFailure.load())return;
         if(workers<=1 || gy<2){try{body(0,gy);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}return;}
+        // 计数按“本次进入”的工作线程统计；planarFinished 必须每次重置，否则第二次
+        // 起等待会因累计值达到期望而立即返回，主线程不再轮询取消/截止。
+        planarFinished.store(0,std::memory_order_relaxed);
         std::vector<std::thread> pool;const std::size_t base=gy/workers,extra=gy%workers;
         for(std::size_t w=1;w<workers;++w){const std::size_t start=w*base+std::min(w,extra),end=start+base+(w<extra?1:0);if(start>=end)continue;
+            if(InjectParallelThreadCreateFailure()){recordPlanarFailure(RoiError::InvalidRequest);break;}
             try{pool.emplace_back([&,start,end]{try{body(start,end);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}planarFinished.fetch_add(1,std::memory_order_relaxed);});}
             catch(...){recordPlanarFailure(RoiError::InvalidRequest);}}
         const std::size_t mainEnd=base+(extra?1:0);
         try{body(0,mainEnd);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}
-        const int cancelled=WaitWorkersWithCancel(pool,planarFinished,pool.size(),request,planarStop);
+        // 主线程在 parallelRows 中不自增计数，期望值就是实际创建的池线程数。
+        const int cancelled=WaitWorkersWithCancel(pool,planarFinished,pool.size(),request,planarStop,planarFailure);
         for(auto& thread:pool)thread.join();
         if(cancelled)recordPlanarFailure(cancelled==1?RoiError::Cancelled:RoiError::DeadlineExceeded);
     };
@@ -2254,9 +2275,11 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
             phaseFinished.fetch_add(1,std::memory_order_relaxed);
         };
         std::vector<std::thread> pool;pool.reserve(phaseWorkers>0?phaseWorkers-1:0);
-        for(std::size_t w=1;w<phaseWorkers;++w){try{pool.emplace_back(work,false);}catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
+        for(std::size_t w=1;w<phaseWorkers;++w){
+            if(InjectParallelThreadCreateFailure()){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}
+            try{pool.emplace_back(work,false);}catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
         work(true);
-        const int phaseCancelled=WaitWorkersWithCancel(pool,phaseFinished,pool.size(),request,phaseStop);
+        const int phaseCancelled=WaitWorkersWithCancel(pool,phaseFinished,pool.size()+1,request,phaseStop,phaseFailure);
         for(auto& thread:pool)thread.join();
         if(phaseCancelled){int expected=0;phaseFailure.compare_exchange_strong(expected,phaseCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
         if(phaseFailure.load()){const auto code=static_cast<RoiError>(phaseFailure.load());
@@ -2475,9 +2498,11 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     };
     {
         std::vector<std::thread> pool;pool.reserve(queryWorkers>0?queryWorkers-1:0);
-        for(std::size_t w=1;w<queryWorkers;++w){try{pool.emplace_back(queryWorkerSlot,w,false);}catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
+        for(std::size_t w=1;w<queryWorkers;++w){
+            if(InjectParallelThreadCreateFailure()){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}
+            try{pool.emplace_back(queryWorkerSlot,w,false);}catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
         queryWorkerSlot(0,true);
-        const int queryCancelled=WaitWorkersWithCancel(pool,queryFinished,pool.size(),request,queryStop);
+        const int queryCancelled=WaitWorkersWithCancel(pool,queryFinished,pool.size()+1,request,queryStop,queryFailure);
         for(auto& thread:pool)thread.join();
         if(queryCancelled){int expected=0;queryFailure.compare_exchange_strong(expected,queryCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
     }
@@ -2743,7 +2768,39 @@ double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Po
 } // namespace
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 void RoiOperationDiagnostics::SetRefineForceScan(bool value){refineForceScan.store(value,std::memory_order_relaxed);}
+void RoiOperationDiagnostics::SetParallelThreadCreateFailure(bool value){parallelThreadCreateFailure.store(value,std::memory_order_relaxed);}
 int RoiOperationDiagnostics::CompareRefinementGradientNorm(const std::array<double,3>& a,const std::array<double,3>& b){try{return CompareRefinementGradientMagnitude(a,b);}catch(const Failure& failure){throw failure.error;}}
+// 受控并行段探针：只验证等待计数/失败路径，不参与正式构建。
+// 0=尾项取消（期望 1=Cancelled）、1=线程创建失败（期望 1=InvalidRequest）、
+// 2=当前机器无法覆盖该场景（跳过）、0=未按预期失败。
+int RoiOperationDiagnostics::RunParallelWaitProbe(int scenario){
+    RoiOperationRequest request{};
+    if(scenario==0){
+        if(GetParallelWorkers(2)<2)return 2;
+        const auto begin=std::chrono::steady_clock::now();
+        request.getCancelled=[begin]{return std::chrono::steady_clock::now()-begin>=std::chrono::milliseconds(40);};
+        std::atomic<bool> poolFetched{false};
+        try{
+            RunParallelIndexed(request,2,2,[&](std::size_t,const RoiOperationRequest&,std::size_t slot){
+                if(slot!=0){poolFetched.store(true,std::memory_order_relaxed);std::this_thread::sleep_for(std::chrono::milliseconds(150));return;}
+                // 主线程先等池线程领到自己的项，确保“最后一个参与者”是池线程。
+                const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+                while(!poolFetched.load(std::memory_order_relaxed) && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+            });
+        }catch(const Failure& e){return int(e.error)==int(RoiError::Cancelled)?1:0;}
+        return 0;
+    }
+    if(scenario==1){
+        if(GetParallelWorkers(4)<2)return 2;
+        parallelThreadCreateFailure.store(true,std::memory_order_relaxed);
+        struct Reset final {~Reset(){parallelThreadCreateFailure.store(false,std::memory_order_relaxed);}} reset;
+        try{
+            RunParallelIndexed(request,16,4,[&](std::size_t,const RoiOperationRequest&,std::size_t){});
+        }catch(const Failure& e){return int(e.error)==int(RoiError::InvalidRequest)?1:0;}
+        return 0;
+    }
+    return -1;
+}
 #endif
 
 class SurfaceMeshPayload::RoiMeshIndex final {
@@ -3220,9 +3277,11 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                             finished.fetch_add(1,std::memory_order_relaxed);
                         };
                         std::vector<std::thread> pool;pool.reserve(parallelWorkers-1);
-                        for(std::size_t i=1;i<parallelWorkers;++i){try{pool.emplace_back(worker,false);}catch(...){recordFailure(RoiError::InvalidRequest);break;}}
+                        for(std::size_t i=1;i<parallelWorkers;++i){
+                            if(InjectParallelThreadCreateFailure()){recordFailure(RoiError::InvalidRequest);break;}
+                            try{pool.emplace_back(worker,false);}catch(...){recordFailure(RoiError::InvalidRequest);break;}}
                         worker(true);
-                        const int meshCancelled=WaitWorkersWithCancel(pool,finished,pool.size(),request,stop);
+                        const int meshCancelled=WaitWorkersWithCancel(pool,finished,pool.size()+1,request,stop,failure);
                         for(auto& thread:pool)thread.join();
                         if(meshCancelled){int expected=0;failure.compare_exchange_strong(expected,meshCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
                         if(failure.load()){
