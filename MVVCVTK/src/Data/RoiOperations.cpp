@@ -1008,14 +1008,14 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             if(memberContains(candidate) || !allowed(candidate))return false;
             long double reference=p.mode==RoiGrowMode::Static?seedGray:mean;
             if(p.mode==RoiGrowMode::Adaptive){
-                reference=0;std::size_t localCount=0,localVisited=0;const auto radius=std::int64_t(p.localRadiusVoxels);
+                long double localSum=0;std::size_t localCount=0,localVisited=0;const auto radius=std::int64_t(p.localRadiusVoxels);
                 for(auto z=std::max<std::int64_t>(grid.extent[4],candidate[2]-radius);z<=std::min<std::int64_t>(grid.extent[5],candidate[2]+radius);++z)
                 for(auto y=std::max<std::int64_t>(grid.extent[2],candidate[1]-radius);y<=std::min<std::int64_t>(grid.extent[3],candidate[1]+radius);++y)
                 for(auto x=std::max<std::int64_t>(grid.extent[0],candidate[0]-radius);x<=std::min<std::int64_t>(grid.extent[1],candidate[0]+radius);++x){
                     if(!(localVisited++%1024))CheckCancel(request);Index near{x,y,z};
-                    if(memberContains(near)){++localCount;reference+=(grayOffset(near)-reference)/localCount;}
+                    if(memberContains(near)){++localCount;localSum+=grayOffset(near);}
                 }
-                if(!localCount)return false;
+                if(!localCount)return false;reference=localSum/localCount;
             }
             const auto gray=grayOffset(candidate);
             if(std::abs(gray-reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pendingSet(candidate);return false;}
