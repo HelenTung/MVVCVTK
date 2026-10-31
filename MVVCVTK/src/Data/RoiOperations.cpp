@@ -2464,7 +2464,11 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                     if(root.leaf)visitor.TestLeaf(root.value,root.count);else if(!nodes.empty())visitor.VisitNode(root.value);
                     const double best=visitor.best;const auto bestFace=visitor.bestFace;
                     hintFace=bestFace;
+                    // NaN 会让后续比较全为 false 并误擦除成员；基线的逐面扫描不会
+                    // 产生 NaN 候选。+inf 表示搜索半径内没有面片，按基线语义保持不变。
+                    if(std::isnan(best))throw Failure{RoiError::InvalidGeometry,"Refinement adjustment is non-finite."};
                     if(best>params.searchDistanceMm)continue;
+                    Require(bestFace<faces.size() && std::isfinite(faces[bestFace].displacement),RoiError::InvalidGeometry,"Refinement adjustment is non-finite.");
                     const auto o=offsetOf(index);const bool originalMember=((member[o>>6]>>(o&63))&1ULL)!=0;
                     const double signedDistance=originalMember?-best:best;
                     const bool wanted=signedDistance<=faces[bestFace].displacement;
