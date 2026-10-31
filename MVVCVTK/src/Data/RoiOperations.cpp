@@ -1025,8 +1025,22 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             else{std::fill(growMember.begin(),growMember.end(),0);std::fill(growPending.begin(),growPending.end(),0);std::fill(growPendingSummary.begin(),growPendingSummary.end(),0);}
             if(!simpleAllowed){
                 if(allowedBits.size()!=growWords)allowedBits.assign(growWords,0);else std::fill(allowedBits.begin(),allowedBits.end(),0);
+                // 只在约束源包围盒的交集内逐体素判定；盒外必被 target/domain/半径排除。
+                std::array<std::int64_t,6> buildExtent{};for(int a=0;a<6;++a)buildExtent[a]=grid.extent[a];bool known=true;
+                const auto limitTo=[&](const GrowRowSource& source){
+                    if(source.kind==GrowRowSource::Kind::Whole)return;
+                    if(source.kind!=GrowRowSource::Kind::Box){known=false;return;}
+                    for(int a=0;a<3;++a){buildExtent[a*2]=std::max(buildExtent[a*2],source.range[a*2]);buildExtent[a*2+1]=std::min(buildExtent[a*2+1],source.range[a*2+1]);}
+                };
+                limitTo(targetRow);
+                if(p.domain)limitTo(domainRow);
+                if(p.maximumRadiusMm){
+                    for(int a=0;a<3;++a){const auto half=std::int64_t(std::ceil(*p.maximumRadiusMm*std::hypot(inverse[a*4],inverse[a*4+1],inverse[a*4+2])))+1;
+                        buildExtent[a*2]=std::max(buildExtent[a*2],start[a]-half);buildExtent[a*2+1]=std::min(buildExtent[a*2+1],start[a]+half);}
+                }
+                if(!known){for(int a=0;a<6;++a)buildExtent[a]=grid.extent[a];}
                 std::size_t allowedChecked=0;
-                for(std::int64_t z=grid.extent[4];z<=grid.extent[5];++z)for(std::int64_t y=grid.extent[2];y<=grid.extent[3];++y)for(std::int64_t x=grid.extent[0];x<=grid.extent[1];++x){
+                for(std::int64_t z=buildExtent[4];z<=buildExtent[5];++z)for(std::int64_t y=buildExtent[2];y<=buildExtent[3];++y)for(std::int64_t x=buildExtent[0];x<=buildExtent[1];++x){
                     if(!(allowedChecked++&1023))CheckCancel(request);
                     if(!allowed({x,y,z}))continue;const auto o=growOffset({x,y,z});allowedBits[std::size_t(o)>>6]|=1ULL<<(o&63);}
             }
