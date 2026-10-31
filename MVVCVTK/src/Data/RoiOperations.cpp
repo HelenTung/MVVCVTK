@@ -2391,6 +2391,35 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         auto& stored=faceBoxes[fi];
         for(int a=0;a<3;++a){stored[a*2]=std::nextafterf(static_cast<float>(bounds[a*2]),-INFINITY);stored[a*2+1]=std::nextafterf(static_cast<float>(bounds[a*2+1]),INFINITY);}
     });
+    // 基线对每个暴露面在其 halo 盒内的每个有效候选检查 (distance, displacement) 有限性；
+    // BVH 的 best 剪枝只会检查被访问到的候选。先做一次 O(faces) 预检，仅对可疑面按基线
+    // 的 halo 盒逐候选复核，从而在不关闭剪枝的前提下恢复基线的报错集合。
+    {
+        std::vector<std::uint32_t> suspectFaces;std::mutex suspectMutex;
+        RunParallelIndexed(request,faces.size(),16,[&](std::size_t fi,const RoiOperationRequest&,std::size_t){
+            const auto& face=faces[fi];Point patch;std::array<double,3> low,high;facePatch(face,patch,low,high);
+            const auto world=Transform(matrix,patch);bool finite=std::isfinite(face.displacement);
+            for(int a=0;a<3;++a)finite=finite && std::isfinite(world[a]) && std::isfinite(patch[a]);
+            if(!finite){std::lock_guard<std::mutex> lock(suspectMutex);suspectFaces.push_back(static_cast<std::uint32_t>(fi));}
+        });
+        for(const auto fi:suspectFaces){
+            CheckCancel(request);const auto& face=faces[fi];const Index i{face.x,face.y,face.z};const int axis=face.axis;
+            const std::array<std::int32_t,3> coords{face.x,face.y,face.z};
+            for(std::int64_t z=std::max<std::int64_t>(grid.extent[4],i[2]-halo[2]);z<=std::min<std::int64_t>(grid.extent[5],i[2]+halo[2]);++z)
+            for(std::int64_t y=std::max<std::int64_t>(grid.extent[2],i[1]-halo[1]);y<=std::min<std::int64_t>(grid.extent[3],i[1]+halo[1]);++y)
+            for(std::int64_t x=std::max<std::int64_t>(grid.extent[0],i[0]-halo[0]);x<=std::min<std::int64_t>(grid.extent[1],i[0]+halo[0]);++x){
+                const Index candidate{x,y,z};if(!GetValidCell(image,candidate))continue;
+                Point candidatePatch{double(face.x),double(face.y),double(face.z)};
+                candidatePatch[axis]=std::clamp(candidatePatch[axis]+face.sign*.5,double(grid.extent[axis*2]),double(grid.extent[axis*2+1]));
+                for(int a=0;a<3;++a)if(a!=axis)candidatePatch[a]=std::clamp(double(candidate[a]),
+                    std::max(double(grid.extent[a*2]),double(coords[a])-.5),std::min(double(grid.extent[a*2+1]),double(coords[a])+.5));
+                const auto world=GetPoint(grid,candidate),nearest=Transform(matrix,candidatePatch);const auto delta=Subtract(world,nearest);
+                const double distance=std::hypot(delta[0],delta[1],delta[2]);
+                if(distance>params.searchDistanceMm)continue;
+                Require(std::isfinite(distance) && std::isfinite(face.displacement),RoiError::InvalidGeometry,"Refinement adjustment is non-finite.");
+            }
+        }
+    }
     std::vector<std::uint32_t> order(faces.size());
     for(std::size_t k=0;k<order.size();++k)order[k]=static_cast<std::uint32_t>(k);
     std::vector<Node> nodes;nodes.reserve(faces.size()/8+64);
