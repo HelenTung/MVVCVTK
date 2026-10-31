@@ -125,6 +125,8 @@ SetTestRuntime(DataGraph.RoiVgPresentation mvvcvtk_roi_operation_tests)
 
 add_test(NAME DataGraph.RoiVgAdaptiveScale COMMAND mvvcvtk_roi_operation_tests vg-adaptive-scale)
 SetTestRuntime(DataGraph.RoiVgAdaptiveScale mvvcvtk_roi_operation_tests)
+add_test(NAME DataGraph.RoiParallelWait COMMAND mvvcvtk_roi_operation_tests r16-parallel)
+SetTestRuntime(DataGraph.RoiParallelWait mvvcvtk_roi_operation_tests)
 add_test(NAME DataGraph.RoiRefinementAxisX COMMAND mvvcvtk_roi_operation_tests refine-axis x)
 add_test(NAME DataGraph.RoiRefinementAxisY COMMAND mvvcvtk_roi_operation_tests refine-axis y)
 add_test(NAME DataGraph.RoiRefinementAxisZ COMMAND mvvcvtk_roi_operation_tests refine-axis z)
