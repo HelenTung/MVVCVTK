@@ -1656,6 +1656,164 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
     if(adjustments.GetHashed())++refineHashTargets;else ++refineTreeTargets;
 #endif
+    // 大搜索距离时原实现的“每个面扫 halo^3”不可行，改用 BVH 最近面片；
+    // 小距离保留原算法与逐位行为。阈值按 halo 估计，不改语义参数。
+    const bool useBvh=std::max({halo[0],halo[1],halo[2]})>12;
+    if(useBvh){
+    struct Face final {Index i{};double displacement=0;Point gradient{};std::int8_t axis=0;std::int8_t sign=1;};
+    std::vector<Face> faces;faces.reserve(candidates->size()*2);
+    for(const auto& i:*candidates)for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
+        Index outside=i;outside[axis]+=sign;if(original.count(outside))continue;
+        faces.push_back({i,0,{},static_cast<std::int8_t>(axis),static_cast<std::int8_t>(sign)});
+    }
+    if(faces.empty())return original;
+    // 阶段 1：每个暴露面对法向灰度梯度峰，运算与原实现相同；按面并行。
+    {
+        const auto& gridRef=grid;const auto& matrixRef=matrix;const auto& inverseRef=inverse;
+        const double searchDistance=params.searchDistanceMm;const double threshold=params.gradientThreshold;
+        std::atomic<std::size_t> nextFace{0};std::atomic<int> phaseFailure{0};
+        RoiOperationRequest threaded=request;threaded.getCancelled={};
+        const std::size_t phaseWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12)});
+        const auto work=[&](bool mainThread){
+            try{
+                for(;;){
+                    if(phaseFailure.load(std::memory_order_relaxed))return;
+                    const auto k=nextFace.fetch_add(1,std::memory_order_relaxed);if(k>=faces.size())return;
+                    if(mainThread)CheckCancel(request);
+                    else if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
+                    auto& face=faces[k];const Index i=face.i;const int axis=face.axis,sign=face.sign;
+                    Point patch{double(i[0]),double(i[1]),double(i[2])};patch[axis]=std::clamp(patch[axis]+sign*.5,double(gridRef.extent[axis*2]),double(gridRef.extent[axis*2+1]));
+                    const auto origin=Transform(matrixRef,patch);Point normal{};for(int a=0;a<3;++a)normal[a]=sign*inverseRef[axis*4+a];
+                    const double length=std::hypot(normal[0],normal[1],normal[2]);Require(std::isfinite(length) && length>0,RoiError::InvalidGeometry,"Refinement normal is unavailable.");for(auto& value:normal)value/=length;
+                    double best=0,displacement=0;Point edgeGradient{};
+                    for(std::size_t step=0;step<=steps;++step){
+                        const double t=-searchDistance+2*searchDistance*double(step)/double(steps);Point point=origin;
+                        for(int a=0;a<3;++a)point[a]+=normal[a]*t;const auto index=Transform(inverseRef,point);Index sample{};bool valid=true;
+                        for(int a=0;a<3;++a){const auto value=std::floor(index[a]+.5);if(!std::isfinite(value) || value<gridRef.extent[a*2] || value>gridRef.extent[a*2+1]){valid=false;break;}sample[a]=static_cast<std::int64_t>(value);}
+                        if(!valid || !GetValidCell(image,sample))continue;
+                        const auto sampled=GetPoint(gridRef,sample);const double distance=Dot(Subtract(sampled,origin),normal);if(std::abs(distance)>searchDistance)continue;
+                        const auto gradient=GetGrayGradient(image,inverseRef,sample);const double strength=std::abs(Dot(gradient,normal));Require(std::isfinite(strength),RoiError::InvalidGeometry,"Refinement normal gradient overflows.");
+                        if(!(strength>0) || strength<threshold || strength<best || (strength==best && std::abs(distance)>=std::abs(displacement)))continue;
+                        best=strength;displacement=distance;edgeGradient=gradient;
+                    }
+                    face.displacement=displacement;face.gradient=edgeGradient;
+                }
+            }catch(const Failure& e){int expected=0;phaseFailure.compare_exchange_strong(expected,int(e.error));}
+            catch(const std::bad_alloc&){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::TooLarge));}
+            catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));}
+        };
+        std::vector<std::thread> pool;pool.reserve(phaseWorkers>0?phaseWorkers-1:0);
+        for(std::size_t w=1;w<phaseWorkers;++w){try{pool.emplace_back(work,false);}catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
+        work(true);for(auto& thread:pool)thread.join();
+        if(phaseFailure.load()){const auto code=static_cast<RoiError>(phaseFailure.load());
+            throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI refinement failed."};}
+    }
+    // 阶段 2：BVH 逐体素求最近面片；与原实现“每个面对 d 邻域内候选择优”等价。
+    struct Node final {std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};std::size_t first=0,count=0,left=0,right=0;};
+    const auto facePatch=[&](const Face& face,Point& patch,std::array<double,3>& low,std::array<double,3>& high){
+        patch={double(face.i[0]),double(face.i[1]),double(face.i[2])};
+        patch[face.axis]=std::clamp(patch[face.axis]+face.sign*.5,double(grid.extent[face.axis*2]),double(grid.extent[face.axis*2+1]));
+        for(int a=0;a<3;++a){low[a]=std::max(double(grid.extent[a*2]),double(face.i[a])-.5);high[a]=std::min(double(grid.extent[a*2+1]),double(face.i[a])+.5);}
+    };
+    std::vector<std::size_t> order(faces.size());std::iota(order.begin(),order.end(),std::size_t{0});
+    std::vector<Node> nodes;nodes.reserve(faces.size()*2);
+    const auto faceBounds=[&](const Face& face,std::array<double,6>& bounds){
+        Point patch;std::array<double,3> low,high;facePatch(face,patch,low,high);
+        bounds={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
+        for(int a=0;a<3;++a)if(a==face.axis){low[a]=high[a]=patch[a];}
+        for(unsigned c=0;c<8;++c){Point corner=patch;for(int a=0;a<3;++a)if(a!=face.axis)corner[a]=(c>>a&1)?high[a]:low[a];
+            const auto world=Transform(matrix,corner);for(int a=0;a<3;++a){bounds[a*2]=std::min(bounds[a*2],world[a]);bounds[a*2+1]=std::max(bounds[a*2+1],world[a]);}}
+    };
+    std::function<std::size_t(std::size_t,std::size_t)> build=[&](std::size_t first,std::size_t count)->std::size_t{
+        if(!(first%1024))CheckCancel(request);
+        Node node;node.first=first;node.count=count;
+        for(std::size_t k=first;k<first+count;++k){std::array<double,6> bounds;faceBounds(faces[order[k]],bounds);for(int a=0;a<3;++a){node.bounds[a*2]=std::min(node.bounds[a*2],bounds[a*2]);node.bounds[a*2+1]=std::max(node.bounds[a*2+1],bounds[a*2+1]);}}
+        const auto id=nodes.size();nodes.push_back(node);
+        if(count>4){
+            int axis=0;for(int a=1;a<3;++a)if(node.bounds[a*2+1]-node.bounds[a*2]>node.bounds[axis*2+1]-node.bounds[axis*2])axis=a;
+            const auto middle=first+count/2;
+            std::nth_element(order.begin()+std::ptrdiff_t(first),order.begin()+std::ptrdiff_t(middle),order.begin()+std::ptrdiff_t(first+count),[&](std::size_t a,std::size_t b){
+                std::array<double,6> ba,bb;faceBounds(faces[a],ba);faceBounds(faces[b],bb);return (ba[axis*2]+ba[axis*2+1])<(bb[axis*2]+bb[axis*2+1]);});
+            const auto left=build(first,middle-first),right=build(middle,first+count-middle);
+            nodes[id].left=left;nodes[id].right=right;nodes[id].count=0;
+        }
+        return id;
+    };
+    build(0,faces.size());
+    // 原 ROI 成员位图，供逐体素 O(1) 查询。
+    const auto& dims=grid.dimensions;const std::size_t dx=std::size_t(dims[0]),dy=std::size_t(dims[1]);
+    const std::size_t volume=dx*dy*std::size_t(dims[2]);
+    std::vector<std::uint64_t> member((volume+63)/64,0);
+    const auto offsetOf=[&](const Index& i){return std::size_t(i[0]-grid.extent[0])+dx*(std::size_t(i[1]-grid.extent[2])+dy*std::size_t(i[2]-grid.extent[4]));};
+    for(const auto& row:original.GetRows())for(const auto& run:row.second){
+        auto o=offsetOf({run.first,row.first[0],row.first[1]});const auto end=o+std::size_t(run.second-run.first)+1;
+        while(o<end){const auto word=o>>6;const auto bit=unsigned(o&63);const auto take=std::min<std::size_t>(64-bit,end-o);
+            const std::uint64_t mask=(take==64?~std::uint64_t(0):((std::uint64_t(1)<<take)-1))<<bit;member[word]|=mask;o+=take;}
+    }
+    // 只扫描原 ROI 包围盒外扩搜索距离后的区域。
+    std::array<std::int64_t,6> box{INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN};
+    for(const auto& row:original.GetRows())for(const auto& run:row.second){box[0]=std::min(box[0],run.first);box[1]=std::max(box[1],run.second);
+        for(int a=1;a<3;++a){box[a*2]=std::min(box[a*2],row.first[a-1]);box[a*2+1]=std::max(box[a*2+1],row.first[a-1]);}}
+    for(int a=0;a<3;++a){box[a*2]=std::max<std::int64_t>(grid.extent[a*2],box[a*2]-halo[a]);box[a*2+1]=std::min<std::int64_t>(grid.extent[a*2+1],box[a*2+1]+halo[a]);}
+    struct Change final {Index index;bool insert;};
+    std::vector<Change> changes;
+    std::atomic<std::int64_t> nextZ{box[4]};std::atomic<int> queryFailure{0};
+    RoiOperationRequest threadedQuery=request;threadedQuery.getCancelled={};
+    const std::size_t queryWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12)});
+    const auto boxDistance=[](const std::array<double,6>& bounds,const Point& p){double sum=0;for(int a=0;a<3;++a){const double delta=std::max({bounds[a*2]-p[a],0.,p[a]-bounds[a*2+1]});sum+=delta*delta;}return std::sqrt(sum);};
+    // 线程局部结果收集：用下标分槽，避免加锁。
+    std::vector<std::vector<Change>> localChanges(queryWorkers);
+    const auto queryWorkerSlot=[&](std::size_t slotIndex,bool mainThread){
+        auto& local=localChanges[slotIndex];
+        try{
+            for(;;){
+                if(queryFailure.load(std::memory_order_relaxed))return;
+                const auto z=nextZ.fetch_add(1,std::memory_order_relaxed);if(z>box[5])break;
+                if(mainThread)CheckCancel(request);
+                else if(std::chrono::steady_clock::now()>=threadedQuery.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
+                for(std::int64_t y=box[2];y<=box[3];++y)for(std::int64_t x=box[0];x<=box[1];++x){
+                    const Index index{x,y,z};if(!GetValidCell(image,index))continue;
+                    const auto world=GetPoint(grid,index);
+                    double best=INFINITY;std::size_t bestFace=faces.size();
+                    const std::function<void(std::size_t)> visit=[&](std::size_t id){
+                        const auto& node=nodes[id];if(boxDistance(node.bounds,world)>best)return;
+                        if(node.count){for(std::size_t k=node.first;k<node.first+node.count;++k){const auto fi=order[k];const auto& face=faces[fi];
+                            Point patch;std::array<double,3> low,high;facePatch(face,patch,low,high);
+                            for(int a=0;a<3;++a)if(a!=face.axis)patch[a]=std::clamp(double(index[a]),low[a],high[a]);
+                            const auto nearest=Transform(matrix,patch);const auto delta=Subtract(world,nearest);const double distance=std::hypot(delta[0],delta[1],delta[2]);
+                            if(distance<best){best=distance;bestFace=fi;}
+                            else if(distance==best && bestFace<faces.size()){const auto& previous=faces[bestFace];
+                                bool replace=false;const double movement=std::abs(face.displacement),previousMovement=std::abs(previous.displacement);
+                                if(movement>previousMovement)replace=true;
+                                else if(movement==previousMovement){const auto gradientOrder=CompareRefinementGradientMagnitude(face.gradient,previous.gradient);
+                                    replace=gradientOrder>0 || (gradientOrder==0 && face.displacement>previous.displacement);}
+                                if(replace)bestFace=fi;}
+                        }}
+                        else{auto first=node.left,second=node.right;if(boxDistance(nodes[first].bounds,world)>boxDistance(nodes[second].bounds,world))std::swap(first,second);visit(first);visit(second);}
+                    };
+                    if(!nodes.empty())visit(0);
+                    if(best>params.searchDistanceMm)continue;
+                    const auto o=offsetOf(index);const bool originalMember=((member[o>>6]>>(o&63))&1ULL)!=0;
+                    const double signedDistance=originalMember?-best:best;
+                    const bool wanted=signedDistance<=faces[bestFace].displacement;
+                    if(wanted!=originalMember)local.push_back({index,wanted});
+                }
+            }
+        }catch(const Failure& e){int expected=0;queryFailure.compare_exchange_strong(expected,int(e.error));}
+        catch(const std::bad_alloc&){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::TooLarge));}
+        catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));}
+    };
+    {
+        std::vector<std::thread> pool;pool.reserve(queryWorkers>0?queryWorkers-1:0);
+        for(std::size_t w=1;w<queryWorkers;++w){try{pool.emplace_back(queryWorkerSlot,w,false);}catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
+        queryWorkerSlot(0,true);for(auto& thread:pool)thread.join();
+    }
+    if(queryFailure.load()){const auto code=static_cast<RoiError>(queryFailure.load());
+        throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI refinement failed."};}
+    auto result=original;
+    for(const auto& list:localChanges)for(const auto& change:list){if(change.insert)result.insert(change.index);else result.erase(change.index);}
+    return result;
+}
     for(const auto& i:*candidates)for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
         Index outside=i;outside[axis]+=sign;if(original.count(outside))continue;CheckCancel(request);
         Point face{double(i[0]),double(i[1]),double(i[2])};face[axis]=std::clamp(face[axis]+sign*.5,double(grid.extent[axis*2]),double(grid.extent[axis*2+1]));
