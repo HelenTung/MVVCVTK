@@ -15,6 +15,10 @@ int CompareRefinementGradientNorm(const std::array<double,3>&,const std::array<d
 void SetRefineForceScan(bool value);
 // 注入并行工作线程创建失败，验证等待/失败路径不会无限忙等。
 void SetParallelThreadCreateFailure(bool value);
+// 只对指定并行段注入（0=通用并行、1=精修阶段1、2=精修查询、3=mesh、4=裂纹；<0=全部）。
+void SetParallelThreadCreateFailureSite(int site);
+// 强制并行工作线程数（0=按机器；用于让注入/探针不依赖核数）。
+void SetParallelWorkerCountForTesting(std::size_t value);
 // 受控并行段探针：0=尾项取消、1=线程创建失败；返回 1=符合预期、2=跳过、0=不符合。
 int RunParallelWaitProbe(int scenario);
 inline thread_local Counters counters;

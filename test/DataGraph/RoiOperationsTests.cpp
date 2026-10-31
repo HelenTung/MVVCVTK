@@ -666,6 +666,9 @@ void MeshParallelSlices() {
     Require(made.error==RoiError::None && made.rois.size()==1 && f.Count(made.rois[0])==250,"mesh parallel slice path changed the interior");
 }
 void ParallelWaitProbe(){
+    // 强制 2 个工作线程：单核环境也能覆盖“主线程 + 池线程”的等待计数。
+    struct Workers final {Workers(){RoiOperationDiagnostics::SetParallelWorkerCountForTesting(2);}
+        ~Workers(){RoiOperationDiagnostics::SetParallelWorkerCountForTesting(0);}} workers;
     // 尾项取消：正确计数（池线程 + 主线程）会在最后一个池线程仍在工作时继续轮询取消；
     // 旧的“期望=池线程数但主线程也自增”会在等待开始时提前返回并漏报。
     const auto tail=RoiOperationDiagnostics::RunParallelWaitProbe(0);
@@ -675,10 +678,31 @@ void ParallelWaitProbe(){
     const auto creation=RoiOperationDiagnostics::RunParallelWaitProbe(1);
     Require(creation==1 || creation==2,"thread-creation failure did not end the wait with InvalidRequest");
 }
+void ParallelQuerySiteFailure(){
+    // 只对精修查询段注入创建失败：阶段 1/面盒正常，查询段池线程创建失败必须快速返回。
+    struct Workers final {Workers(){RoiOperationDiagnostics::SetParallelWorkerCountForTesting(2);}
+        ~Workers(){RoiOperationDiagnostics::SetParallelWorkerCountForTesting(0);}} workers;
+    RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(2);
+    struct Reset final {~Reset(){RoiOperationDiagnostics::SetParallelThreadCreateFailure(false);RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(-1);}} reset;
+    GridGeometry3D grid;grid.extent={0,16,0,16,0,16};grid.dimensions={17,17,17};grid.spacing={1,1,1};
+    std::vector<std::uint8_t> values(17*17*17);
+    for(int z=0;z<17;++z)for(int y=0;y<17;++y)for(int x=0;x<17;++x)values[std::size_t(x)+17*(y+17*std::size_t(z))]=static_cast<std::uint8_t>(100+40*((x*3+y*5+z*7)%5));
+    Fixture f(grid,values);std::vector<RoiVoxel> box;
+    for(int z=6;z<=10;++z)for(int y=6;y<=10;++y)for(int x=6;x<=10;++x)box.push_back({{x,y,z},1});
+    const auto target=f.Create(std::move(box),"refine-query-thread-failure");
+    RoiMorphologyParams refine;refine.operation=RoiMorphologyOperation::Refinement;refine.refinement=RoiRefinementParams{13,0};
+    auto request=f.Operation(target,refine);request.output=RoiOutputMode::CreateNew;
+    RoiOperationDiagnostics::SetParallelThreadCreateFailure(true);
+    Require(f.service.SetOperation(request).error==RoiError::InvalidRequest,"injected refinement-query thread failure was not reported");
+}
 void ParallelThreadCreateFailureSites(){
     // 服务级注入：每个并行段创建失败都必须快速失败并保留错误码，不能挂起。
+    // 强制 2 个工作线程，单核环境也能走到线程创建分支。
+    struct Workers final {Workers(){RoiOperationDiagnostics::SetParallelWorkerCountForTesting(2);}
+        ~Workers(){RoiOperationDiagnostics::SetParallelWorkerCountForTesting(0);}} workers;
+    RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(-1);
     RoiOperationDiagnostics::SetParallelThreadCreateFailure(true);
-    struct Reset final {~Reset(){RoiOperationDiagnostics::SetParallelThreadCreateFailure(false);}} reset;
+    struct Reset final {~Reset(){RoiOperationDiagnostics::SetParallelThreadCreateFailure(false);RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(-1);}} reset;
     {   // 变换重采样 -> RunParallelIndexed
         GridGeometry3D grid;grid.extent={0,8,0,8,0,9};grid.dimensions={9,9,10};grid.spacing={1,1,1};
         Fixture f(grid,std::vector<std::uint8_t>(9*9*10,10));const auto point=f.Create({{{4,4,4},1}});
@@ -1034,4 +1058,4 @@ void VgBoundary() {
 }
 int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==2 && std::string(argv[1])=="r15-grow"){GrowPendingOrder();return 0;}if(argc==2 && std::string(argv[1])=="r15-morph"){MorphologyEdtPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-line"){AdaptiveLineBlockPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-refine"){RefinementBvhMatchesScan();return 0;}
 if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}
-if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

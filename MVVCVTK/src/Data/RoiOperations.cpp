@@ -37,7 +37,11 @@ using Matrix=std::array<double,16>;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 static std::atomic<bool> refineForceScan{false};
 // 注入工作线程创建失败：验证等待计数与失败路径不会无限忙等/漏轮询。
+// site<0 表示所有并行段；0=RunParallelIndexed、1=精修阶段1、2=精修查询、3=mesh、4=裂纹。
 static std::atomic<bool> parallelThreadCreateFailure{false};
+static std::atomic<int> parallelThreadCreateFailureSite{-1};
+// 强制并行工作线程数（0=不强制），使注入/探针不依赖机器的核数。
+static std::atomic<std::size_t> parallelWorkerOverride{0};
 // 只供直接包含本实现的门控验证使用；生产构建不保留计数。
 thread_local std::size_t thresholdIdentityTargets=0,thresholdCornerQueries=0,thresholdScanQueries=0,thresholdFallbackTargets=0;
 thread_local std::size_t thresholdRunTargets=0;
@@ -144,14 +148,21 @@ void CheckCancel(const RoiOperationRequest& request) {
 // 结果按下标写回，输出顺序与原串行扫描一致。工作线程只查 deadline，
 // 取消回调始终由主线程查询；错误码取第一次失败并与原语义同样上抛。
 std::size_t GetParallelWorkers(std::size_t limit){
-    return std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),limit});
+    std::size_t workers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),limit});
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    const auto forced=parallelWorkerOverride.load(std::memory_order_relaxed);
+    if(forced)workers=std::min(forced,limit);
+#endif
+    return workers;
 }
 // 注入开关只在诊断构建中读取；正式构建为恒假并由编译器折叠。
-bool InjectParallelThreadCreateFailure(){
+bool InjectParallelThreadCreateFailure(int site){
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
-    return parallelThreadCreateFailure.load(std::memory_order_relaxed);
+    if(!parallelThreadCreateFailure.load(std::memory_order_relaxed))return false;
+    const int target=parallelThreadCreateFailureSite.load(std::memory_order_relaxed);
+    return target<0 || target==site;
 #else
-    return false;
+    (void)site;return false;
 #endif
 }
 // 主线程在等待工作线程时轮询取消回调/截止时间；工作线程按项检查共享 stop。
@@ -197,7 +208,7 @@ void RunParallelIndexed(const RoiOperationRequest& request,std::size_t count,std
     };
     std::vector<std::thread> pool;pool.reserve(expectedThreads);
     for(std::size_t w=1;w<workers;++w){
-        if(InjectParallelThreadCreateFailure()){record(RoiError::InvalidRequest);break;}
+        if(InjectParallelThreadCreateFailure(0)){record(RoiError::InvalidRequest);break;}
         try{pool.emplace_back(worker,w,false);}catch(...){record(RoiError::InvalidRequest);break;}}
     worker(0,true);
     // 主线程也自增 finished，期望值 = 实际创建的池线程数 + 1。
@@ -2073,7 +2084,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         return std::clamp(p.type==RoiCrackType::Planar?(values[2]-values[1])/values[2]:(values[1]-values[0])/values[2],0.,1.);};
     const std::int64_t zFirst=grid.extent[4],zLast=grid.extent[5];const std::size_t nz=std::size_t(zLast-zFirst+1);
     const std::size_t sliceSize=gx*gy,boxWords=6*sliceSize;
-    const std::size_t workers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12)});
+    const std::size_t workers=GetParallelWorkers(12);
     std::atomic<int> planarFailure{0};std::atomic<bool> planarStop{false};std::atomic<std::size_t> planarFinished{0};
     const auto recordPlanarFailure=[&](RoiError error){int expected=0;planarFailure.compare_exchange_strong(expected,int(error));planarStop.store(true,std::memory_order_relaxed);};
     // 行区间并行；异常只记录错误码，由主线程统一抛出。工作线程按行检查 stop，
@@ -2086,7 +2097,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         planarFinished.store(0,std::memory_order_relaxed);
         std::vector<std::thread> pool;const std::size_t base=gy/workers,extra=gy%workers;
         for(std::size_t w=1;w<workers;++w){const std::size_t start=w*base+std::min(w,extra),end=start+base+(w<extra?1:0);if(start>=end)continue;
-            if(InjectParallelThreadCreateFailure()){recordPlanarFailure(RoiError::InvalidRequest);break;}
+            if(InjectParallelThreadCreateFailure(4)){recordPlanarFailure(RoiError::InvalidRequest);break;}
             try{pool.emplace_back([&,start,end]{try{body(start,end);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}planarFinished.fetch_add(1,std::memory_order_relaxed);});}
             catch(...){recordPlanarFailure(RoiError::InvalidRequest);}}
         const std::size_t mainEnd=base+(extra?1:0);
@@ -2342,7 +2353,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         const double searchDistance=params.searchDistanceMm;const double threshold=params.gradientThreshold;
         std::atomic<std::size_t> nextFace{0};std::atomic<int> phaseFailure{0};std::atomic<bool> phaseStop{false};std::atomic<std::size_t> phaseFinished{0};
         RoiOperationRequest threaded=request;threaded.getCancelled={};
-        const std::size_t phaseWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12)});
+        const std::size_t phaseWorkers=GetParallelWorkers(12);
         const auto work=[&](bool mainThread){
             try{
                 for(;;){
@@ -2383,7 +2394,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         };
         std::vector<std::thread> pool;pool.reserve(phaseWorkers>0?phaseWorkers-1:0);
         for(std::size_t w=1;w<phaseWorkers;++w){
-            if(InjectParallelThreadCreateFailure()){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}
+            if(InjectParallelThreadCreateFailure(1)){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}
             try{pool.emplace_back(work,false);}catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
         work(true);
         const int phaseCancelled=WaitWorkersWithCancel(pool,phaseFinished,pool.size()+1,request,phaseStop,phaseFailure);
@@ -2522,7 +2533,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     }else for(std::size_t k=0;k<queryBlockCount;++k)blockOrder[k]=static_cast<std::uint32_t>(k);
     std::atomic<std::size_t> nextBlock{0};std::atomic<int> queryFailure{0};std::atomic<bool> queryStop{false};std::atomic<std::size_t> queryFinished{0};
     RoiOperationRequest threadedQuery=request;threadedQuery.getCancelled={};
-    const std::size_t queryWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(16)});
+    const std::size_t queryWorkers=GetParallelWorkers(16);
     // 每个工作线程复用同一访问器；4 叉节点按子盒距离升序访问，
     // 剪枝上界取 min(当前最优, 搜索半径)，取等仍访问；距离比较用平方值。
     struct Visitor final {
@@ -2642,7 +2653,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     {
         std::vector<std::thread> pool;pool.reserve(queryWorkers>0?queryWorkers-1:0);
         for(std::size_t w=1;w<queryWorkers;++w){
-            if(InjectParallelThreadCreateFailure()){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}
+            if(InjectParallelThreadCreateFailure(2)){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}
             try{pool.emplace_back(queryWorkerSlot,w,false);}catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
         queryWorkerSlot(0,true);
         const int queryCancelled=WaitWorkersWithCancel(pool,queryFinished,pool.size()+1,request,queryStop,queryFailure);
@@ -2924,6 +2935,8 @@ double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Po
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 void RoiOperationDiagnostics::SetRefineForceScan(bool value){refineForceScan.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelThreadCreateFailure(bool value){parallelThreadCreateFailure.store(value,std::memory_order_relaxed);}
+void RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(int site){parallelThreadCreateFailureSite.store(site,std::memory_order_relaxed);}
+void RoiOperationDiagnostics::SetParallelWorkerCountForTesting(std::size_t value){parallelWorkerOverride.store(value,std::memory_order_relaxed);}
 int RoiOperationDiagnostics::CompareRefinementGradientNorm(const std::array<double,3>& a,const std::array<double,3>& b){try{return CompareRefinementGradientMagnitude(a,b);}catch(const Failure& failure){throw failure.error;}}
 // 受控并行段探针：只验证等待计数/失败路径，不参与正式构建。
 // 0=尾项取消（期望 1=Cancelled）、1=线程创建失败（期望 1=InvalidRequest）、
@@ -3389,7 +3402,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         const bool inside=odd || distance==0;
                         return params.mode==RoiMeshMode::Interior ? inside:distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
                     };
-                    const std::size_t parallelWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(16)});
+                    const std::size_t parallelWorkers=GetParallelWorkers(16);
                     if(!range){add(GetVoxelDefinition(request.source,cells));}
                     else if(parallelWorkers<=1 || range->at(5)-range->at(4)<8){
                         // 串行：行内 X 连续成员合并成 run 再插入，判定逐体素不变。
@@ -3436,7 +3449,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         };
                         std::vector<std::thread> pool;pool.reserve(parallelWorkers-1);
                         for(std::size_t i=1;i<parallelWorkers;++i){
-                            if(InjectParallelThreadCreateFailure()){recordFailure(RoiError::InvalidRequest);break;}
+                            if(InjectParallelThreadCreateFailure(3)){recordFailure(RoiError::InvalidRequest);break;}
                             try{pool.emplace_back(worker,false);}catch(...){recordFailure(RoiError::InvalidRequest);break;}}
                         worker(true);
                         const int meshCancelled=WaitWorkersWithCancel(pool,finished,pool.size()+1,request,stop,failure);
