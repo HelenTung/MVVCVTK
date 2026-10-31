@@ -726,6 +726,22 @@ MorphEdtPlan GetMorphEdtPlan(const GridGeometry3D& grid,const RoiMorphologyParam
     plan.maximum=static_cast<std::uint32_t>(maximum);plan.cap=plan.maximum+1;return plan;
 }
 std::int64_t CeilDivide(std::int64_t a,std::int64_t b){const std::int64_t quotient=a/b,remainder=a%b;return remainder>0?quotient+1:quotient;}
+// 裂纹 run 可达数千万条：分块存储避免 vector 几何扩容时的瞬时双份内存，
+// 并允许最终输出时逐块释放。索引按 2^20 对齐，块内偏移用位运算。
+template<class T> class ChunkedArray final {
+public:
+    static constexpr std::size_t ChunkShift=20,ChunkSize=std::size_t(1)<<ChunkShift;
+    T& operator[](std::size_t i){return m_chunks[i>>ChunkShift][i&(ChunkSize-1)];}
+    const T& operator[](std::size_t i)const{return m_chunks[i>>ChunkShift][i&(ChunkSize-1)];}
+    void push_back(const T& value){
+        if(!(m_size&(ChunkSize-1)))m_chunks.emplace_back(new T[ChunkSize]);
+        (*this)[m_size]=value;++m_size;}
+    std::size_t size()const noexcept{return m_size;}
+    // 仅在对应块的内容已全部消费后调用（裂纹最终输出逐块释放）。
+    void Release(std::size_t chunk)noexcept{m_chunks[chunk].reset();}
+private:
+    std::vector<std::unique_ptr<T[]>> m_chunks;std::size_t m_size=0;
+};
 // 单轴下包络：data[i*stride] 为输入平方距离（已截断到 cap），
 // 写回 min_q(data[q*stride]+(i−q)^2)，同样截断到 cap。
 void TransformDistanceLine(std::uint16_t* data,std::size_t count,std::size_t stride,
@@ -2063,11 +2079,12 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         const auto v=SymEig::Values(T[0],T[3],T[5],T[1],T[2],T[4]);
         if(v[2]==0)return 1.;return std::clamp(p.type==RoiCrackType::Planar?(v[2]-v[1])/v[2]:(v[1]-v[0])/v[2],0.,1.);};
     std::vector<Index> seedList;for(const auto& row:grown.GetRows())for(const auto& run:row.second)for(auto x=run.first;x<=run.second;++x)seedList.push_back({x,row.first[0],row.first[1]});
-    std::vector<std::uint32_t> parent;
+    // 坐标都在 grid.extent（int 范围）内，32 位存储逐位不变，run 记录从 40 B 降到 20 B。
+    ChunkedArray<std::uint32_t> parent;
     const auto findRoot=[&](std::uint32_t v){auto r=v;while(parent[r]!=r)r=parent[r];while(parent[v]!=v){const auto nx=parent[v];parent[v]=r;v=nx;}return r;};
     const auto unite=[&](std::uint32_t a,std::uint32_t b){a=findRoot(a);b=findRoot(b);if(a!=b)parent[b]=a;};
-    struct RunRec {std::int64_t z,y,first,last;std::uint32_t id;};
-    std::vector<RunRec> allRuns;std::vector<std::vector<RunRec>> prevRows(gy),curRows(gy);
+    struct RunRec {std::int32_t z,y,first,last;std::uint32_t id;};
+    ChunkedArray<RunRec> allRuns;std::vector<std::vector<RunRec>> prevRows(gy),curRows(gy);
     std::vector<std::uint32_t> seedRunIds;
     const std::int64_t expand=fullConn?1:0;
     if(nz)computeBox(zFirst,boxRing[boxSlot(zFirst)]);
@@ -2092,7 +2109,8 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
             std::size_t x=0;
             while(x<gx){if(!predRow[idx2(x,y)]){++x;continue;}const std::size_t s0=x;while(x+1<gx&&predRow[idx2(x+1,y)])++x;
                 const std::uint32_t id=std::uint32_t(parent.size());parent.push_back(id);
-                const RunRec rec{z,std::int64_t(y),std::int64_t(s0)+ex0,std::int64_t(x)+ex0,id};
+                const RunRec rec{static_cast<std::int32_t>(z),static_cast<std::int32_t>(y),
+                    static_cast<std::int32_t>(std::int64_t(s0)+ex0),static_cast<std::int32_t>(std::int64_t(x)+ex0),id};
                 allRuns.push_back(rec);curRows[y].push_back(rec);
                 for(int dy:{-1,1}){const auto ny=std::int64_t(y)+dy;if(ny<0||ny>=std::int64_t(gy))continue;
                     for(const auto& o:curRows[std::size_t(ny)])if(o.first<=rec.last+expand&&rec.first<=o.last+expand)unite(id,o.id);}
@@ -2107,7 +2125,15 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     if(planarFailure.load()){const auto code=static_cast<RoiError>(planarFailure.load());
         throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI crack segmentation failed."};}
     std::set<std::uint32_t> roots;for(auto id:seedRunIds)roots.insert(findRoot(id));
-    Cells result;for(const auto& r:allRuns)if(roots.count(findRoot(r.id)))result.InsertRun({r.first,r.y+ey0,r.z},r.last);
+    // 逐块输出并在块内 run 全部消费后释放该块，避免“全部 run + 结果”同时驻留。
+    Cells result;const std::size_t runCount=allRuns.size();
+    for(std::size_t chunk=0;chunk*ChunkedArray<RunRec>::ChunkSize<runCount;++chunk){
+        const std::size_t first=chunk*ChunkedArray<RunRec>::ChunkSize;
+        const std::size_t last=std::min(runCount,first+ChunkedArray<RunRec>::ChunkSize);
+        for(std::size_t k=first;k<last;++k){const auto& r=allRuns[k];
+            if(roots.count(findRoot(r.id)))result.InsertRun({r.first,std::int64_t(r.y)+ey0,r.z},r.last);}
+        allRuns.Release(chunk);
+    }
     grown=std::move(result);return grown;
 }
 // Exact order of squared binary64 norms. Input squares range from 2^-2148
