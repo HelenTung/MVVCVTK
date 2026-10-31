@@ -944,12 +944,11 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     const RoiReadSnapshot& target,const RoiThresholdParams& params,const RoiOperationRequest& request)
 {
     const auto& p=*params.grow;const auto& grid=image.GetGeometry();
-    Require(p.mode!=RoiGrowMode::Dynamic,RoiError::UnsupportedRoi,"SeedGrow Dynamic mode is disabled.");
-    Require(p.mode!=RoiGrowMode::Adaptive,RoiError::UnsupportedRoi,"SeedGrow Adaptive mode is disabled.");
-    Require(p.mode==RoiGrowMode::Static,RoiError::InvalidRequest,"Invalid ROI grow mode.");
+    Require(p.mode==RoiGrowMode::Static || p.mode==RoiGrowMode::Dynamic || p.mode==RoiGrowMode::Adaptive,RoiError::InvalidRequest,"Invalid ROI grow mode.");
     Require(std::isfinite(p.tolerancePercent) && p.tolerancePercent>=0 && p.tolerancePercent<=100,RoiError::InvalidRequest,"ROI grow tolerance must be a percentage in [0,100].");
     Require(!p.maximumRadiusMm || (std::isfinite(*p.maximumRadiusMm) && *p.maximumRadiusMm>=0),RoiError::InvalidRequest,"ROI grow radius must be finite and nonnegative.");
     Require(!p.slice || (p.slice->axis<3 && p.slice->index>=grid.extent[p.slice->axis*2] && p.slice->index<=grid.extent[p.slice->axis*2+1]),RoiError::InvalidRequest,"ROI grow slice is outside the source grid.");
+    Require(p.mode!=RoiGrowMode::Adaptive || (p.localRadiusVoxels>0 && p.localRadiusVoxels<=unsigned(INT_MAX)),RoiError::InvalidRequest,"Adaptive grow needs a positive local radius.");
     const auto query=[&](const RoiReadSnapshot& read){if(!read)return std::shared_ptr<const RoiQuery>{};auto result=read->GetQuery();Require(result.error==RoiError::None && bool(result.query),result.error==RoiError::None?RoiError::Unavailable:result.error,"ROI grow query is unavailable.");return std::shared_ptr<const RoiQuery>(std::move(result.query));};
     const auto input=query(target);
     const auto domain=p.domain?query(GetRead(graph,*p.domain,request.source)):std::shared_ptr<const RoiQuery>{};
@@ -979,18 +978,35 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
         };
         Require(allowed(start),RoiError::InvalidRequest,"ROI seed is outside the grow domain.");
         if(span){GrowByRows(image,request,params,spanSources,start,seed,tolerance,result);continue;}
-        Cells grown;grown.insert(start);std::deque<Index> queue{start};
-        const auto grayOffset=GetGrayOffsets(image,start);std::size_t visited=0,considered=0;
+        Cells grown;grown.insert(start);std::deque<Index> queue{start};std::set<Index> pending;
+        const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;long double mean=seedGray;std::size_t count=1,visited=0,considered=0;
         const auto consider=[&](const Index& candidate){
             if(!(considered++%1024))CheckCancel(request);
             if(grown.count(candidate) || !allowed(candidate))return false;
+            long double reference=p.mode==RoiGrowMode::Static?seedGray:mean;
+            if(p.mode==RoiGrowMode::Adaptive){
+                reference=0;std::size_t localCount=0,localVisited=0;const auto radius=std::int64_t(p.localRadiusVoxels);
+                for(auto z=std::max<std::int64_t>(grid.extent[4],candidate[2]-radius);z<=std::min<std::int64_t>(grid.extent[5],candidate[2]+radius);++z)
+                for(auto y=std::max<std::int64_t>(grid.extent[2],candidate[1]-radius);y<=std::min<std::int64_t>(grid.extent[3],candidate[1]+radius);++y)
+                for(auto x=std::max<std::int64_t>(grid.extent[0],candidate[0]-radius);x<=std::min<std::int64_t>(grid.extent[1],candidate[0]+radius);++x){
+                    if(!(localVisited++%1024))CheckCancel(request);Index near{x,y,z};
+                    if(grown.count(near)){++localCount;reference+=(grayOffset(near)-reference)/localCount;}
+                }
+                if(!localCount)return false;
+            }
             const auto gray=grayOffset(candidate);
-            if(std::abs(gray)>tolerance)return false;
-            grown.insert(candidate);queue.push_back(candidate);return true;
+            if(std::abs(gray-reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pending.insert(candidate);return false;}
+            pending.erase(candidate);grown.insert(candidate);queue.push_back(candidate);++count;mean+=(gray-mean)/count;return true;
         };
-        while(!queue.empty()){
-            if(!(visited++%1024))CheckCancel(request);const auto current=queue.front();queue.pop_front();
-            for(const auto& offset:neighbours)(void)consider(Add(current,offset));
+        for(;;){
+            while(!queue.empty()){
+                if(!(visited++%1024))CheckCancel(request);const auto current=queue.front();queue.pop_front();
+                for(const auto& offset:neighbours)(void)consider(Add(current,offset));
+            }
+            // 均值/局部参考变化后重试尚未接纳的连通边界，不能把早期拒绝永久锁定。
+            bool changed=false;
+            for(auto it=pending.begin();it!=pending.end();){const auto candidate=*it++;changed=consider(candidate) || changed;}
+            if(!changed)break;
         }
         std::size_t merged=0;
         for(const auto& row:grown.GetRows())for(const auto& run:row.second){
@@ -2207,24 +2223,26 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     }
                 } else if constexpr (std::is_same_v<T,RoiMeshParams>) {
                     Require(std::isfinite(params.inward) && std::isfinite(params.outward) && params.inward>=0 && params.outward>=0,RoiError::InvalidRequest,"Invalid ROI surface layer thickness.");
-                    Require(params.mode==RoiMeshMode::Interior,RoiError::UnsupportedRoi,"Mesh Layer mode is disabled.");
                     const auto data=graph.view->GetData(params.mesh);const auto* mesh=data ? dynamic_cast<const SurfaceMeshPayload*>(data->payload.get()):nullptr;
                     Require(mesh && mesh->GetValid(),RoiError::MissingInput,"ROI surface mesh is missing.");(void)Invert(params.meshToSource);
                     const auto spatial=SurfaceMeshPayload::RoiMeshIndex::Get(data,params,request);auto bounds=spatial->GetBounds();
+                    const double margin=params.mode==RoiMeshMode::Layer?std::max(params.inward,params.outward):0;for(int a=0;a<3;++a){bounds[a*2]-=margin;bounds[a*2+1]+=margin;}
                     const bool closed=spatial->GetClosed();
-                    Require(closed,RoiError::InvalidGeometry,"An open surface cannot define a reliable interior.");
+                    Require(params.mode==RoiMeshMode::Interior || params.mode==RoiMeshMode::Layer,RoiError::InvalidRequest,"Invalid ROI mesh mode.");
+                    Require((params.mode!=RoiMeshMode::Interior && !params.hasOrientation) || closed,RoiError::InvalidGeometry,"An open surface cannot define a reliable interior.");
                     Cells cells;const Point ray{1,0.3713906763541037,0.529173652};std::vector<double> hits;
                     ForCells(*image,request,[&](const Index& index){
                         const auto p=GetPoint(grid,index);
-                        double distance=INFINITY;
+                        double distance=params.mode==RoiMeshMode::Interior?INFINITY:spatial->GetDistance(p,request);
                         spatial->GetHits(p,ray,hits,request);
                         std::sort(hits.begin(),hits.end());hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<=1e-10*std::max({1.0,std::abs(a),std::abs(b)});}),hits.end());
                         // Odd ray parity already proves Interior membership. Even parity
                         // retains the original distance==0 surface-point rule.
                         const bool odd=hits.size()%2!=0;
-                        if(!odd)distance=spatial->GetDistance(p,request);
+                        if(params.mode==RoiMeshMode::Interior && !odd)distance=spatial->GetDistance(p,request);
                         const bool inside=odd || distance==0;
-                        if (inside && (!target || targetQuery.query->GetContains(p))) Insert(cells,index,request);
+                        const bool selected=params.mode==RoiMeshMode::Interior ? inside:distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
+                        if (selected && (!target || targetQuery.query->GetContains(p))) Insert(cells,index,request);
                     },bounds);add(GetVoxelDefinition(request.source,cells));
                 }
             }

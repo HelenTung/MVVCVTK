@@ -132,6 +132,12 @@ void MeshAndProjection(){
     RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;RoiMeshParams params;params.mesh=mesh;request.params=params;
     const auto made=f.service.SetOperation(request);Require(made.error==RoiError::None && f.Count(made.rois[0])==124 && !f.Read(made.rois[0])->GetContains({4,8,12}),"nested closed shells lost their cavity");
     const DataRevisionRef open{f.store.CreateDataEntityId(),1};triangles.resize(3);tx={};tx.outputs.push_back({open.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)});Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"open mesh fixture failed");params.mesh=open;request.params=params;const auto before=f.store.GetDataGraph().commitId;Require(f.service.SetOperation(request).error==RoiError::InvalidGeometry && f.store.GetDataGraph().commitId==before,"open surface was accepted as interior");
+    params.mode=RoiMeshMode::Layer;params.inward=1;params.outward=1;request.params=params;Require(f.service.SetOperation(request).error==RoiError::None,"symmetric layer rejected an open surface");
+    const DataRevisionRef scaledMesh{f.store.CreateDataEntityId(),1};tx={};tx.outputs.push_back({scaledMesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(std::vector<double>{0,0,4,10,0,4,0,10,4},std::vector<std::uint64_t>{0,1,2})});Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"scaled layer fixture failed");
+    params={};params.mesh=scaledMesh;params.mode=RoiMeshMode::Layer;params.meshToSource[0]=2;params.meshToSource[5]=2;params.meshToSource[10]=3;params.outward=1.5;request.params=params;
+    const auto layer=f.service.SetOperation(request);Require(layer.error==RoiError::None && f.Read(layer.rois[0])->GetContains({4,8,12}) && !f.Read(layer.rois[0])->GetContains({4,8,9}),"layer distance used mesh coordinates or nearest vertices");
+    params.outward=4;request.params=params;const auto thick=f.service.SetOperation(request);Require(thick.error==RoiError::None && f.Read(thick.rois[0])->GetContains({4,8,9}),"thickness-only change reused an obsolete selection");
+    params.outward=1.5;params.meshToSource[11]=3;request.params=params;const auto shifted=f.service.SetOperation(request);Require(shifted.error==RoiError::None && f.Read(shifted.rois[0])->GetContains({4,8,15}) && !f.Read(shifted.rois[0])->GetContains({4,8,12}),"mesh transform did not invalidate the spatial index");
     RoiPrimitive projected;projected.shape=RoiShape::ProjectedContour;projected.contours={{{-1,-1},{1,-1},{0,1}}};projected.depth={1,10};projected.viewToClip={};Require(RoiEvaluator::GetPreview(f.store.GetDataGraph(),{f.source,{{RoiNodeKind::Primitive,projected}}}).error==RoiError::InvalidGeometry,"singular frozen projection was accepted");
     RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.contours={{{0,0},{1,1},{2,2}}};Require(RoiEvaluator::GetPreview(f.store.GetDataGraph(),{f.source,{{RoiNodeKind::Primitive,contour}}}).error==RoiError::InvalidGeometry,"collinear contour was accepted");
 }
@@ -211,6 +217,16 @@ void ProcessingRegression(){
     const auto grown=f.service.SetOperation(grow);Require(grown.error==RoiError::None && f.Count(grown.rois.front())==4*9*9,"frontier growth crossed a gray barrier or duplicated seeds");
     parameters.seeds={{7,14,21}};grow.params=parameters;Require(f.service.SetOperation(grow).error==RoiError::InvalidRequest,"invalid source-mask seed was accepted");
 
+    std::weak_ptr<const void> meshStorage;std::weak_ptr<const DataRevision> meshRevision;
+    {Fixture owner;const DataRevisionRef mesh{owner.store.CreateDataEntityId(),1};
+        auto payload=std::make_shared<const SurfaceMeshPayload>(std::vector<double>{1,2,12,7,2,12,4,14,12},std::vector<std::uint64_t>{0,1,2});
+        meshStorage=payload->GetDataResources().front();DataTransaction data;data.outputs={{mesh.entityId,0,DataTypes::surfaceMesh,{},payload}};
+        Require(owner.store.SetDataCommit(data).status==DataCommitStatus::Succeeded,"mesh lifetime fixture failed");meshRevision=owner.store.GetDataGraph().view->GetData(mesh);
+        RoiOperationRequest request;request.source=owner.source;request.output=RoiOutputMode::CreateNew;RoiMeshParams selection;selection.mesh=mesh;selection.mode=RoiMeshMode::Layer;selection.outward=.5;request.params=selection;
+        const auto first=owner.service.SetOperation(request),second=owner.service.SetOperation(request);
+        Require(first.error==RoiError::None && second.error==RoiError::None && owner.Count(first.rois.front())==owner.Count(second.rois.front()) && owner.Count(first.rois.front())>0,"repeated mesh selection changed membership");
+    }
+    Require(meshStorage.expired() && meshRevision.expired(),"ROI index cache retained mesh data after its graph owner was destroyed");
 }
 
 void Compressed() {
@@ -417,6 +433,8 @@ void VgGrowth() {
         if(result.error!=RoiError::None || result.rois.size()!=1)throw std::runtime_error("VG gray grow case "+std::to_string(growCase)+" failed: "+std::to_string(int(result.error))+" "+result.message);return result.rois.front();};
     // 独立一维序列：全局范围100，25%容差=25。Static停在20，均值模式停在40，局部模式停在70。
     Require(f.Count(run(params))==3,"static reference must use seed gray and 25 percent data range");
+    params.grow->mode=RoiGrowMode::Dynamic;Require(f.Count(run(params))==5,"dynamic reference must use current region mean");
+    params.grow->mode=RoiGrowMode::Adaptive;Require(f.Count(run(params))==8,"adaptive reference must use local grown neighbours");
     params.grow->mode=RoiGrowMode::Static;params.seeds.push_back({8,0,0});
     Require(f.Count(run(params))==4,"multiple seeds must keep independent references");
     params.seeds.resize(1);params.grow->maximumRadiusMm=1;
@@ -453,6 +471,15 @@ void VgGrowth() {
     Require(wideResult.error==RoiError::None && f.Count(wideResult.rois.front())==3,"percentage grow lost uint64 gray range precision");
     params.grow->tolerancePercent=0;request.params=params;wideResult=f.service.SetOperation(request);
     Require(wideResult.error==RoiError::None && f.Count(wideResult.rois.front())==1,"zero grow tolerance merged distinct uint64 values");
+
+    // 初次拒绝的右端30，在左支把区域均值抬到22.5后必须重新考虑。
+    GridGeometry3D branchGrid;branchGrid.extent={0,5,0,0,0,0};branchGrid.dimensions={6,1,1};branchGrid.spacing={1,1,1};
+    Fixture branch(branchGrid,{40,30,20,0,30,100});
+    const auto branchDomain=branch.Create({{{0,0,0},1},{{1,0,0},1},{{2,0,0},1},{{3,0,0},1},{{4,0,0},1}});
+    params={};params.mode=RoiThresholdMode::SeedGrow;params.seeds={{3,0,0}};params.grow=RoiGrowParams{};
+    params.grow->mode=RoiGrowMode::Dynamic;params.grow->domain=branchDomain.revision;request.source=branch.source;request.params=params;
+    const auto reconsidered=branch.service.SetOperation(request);
+    Require(reconsidered.error==RoiError::None && branch.Count(reconsidered.rois.front())==5,"dynamic grow permanently rejected a now-valid connected boundary");
 
     grid.extent={-1,1,4,6,10,12};grid.dimensions={3,3,3};grid.spacing={1,2,3};
     grid.origin={10,20,30};grid.direction={0,-1,0,1,0,0,0,0,1};Fixture rotated(grid,std::vector<std::uint8_t>(27,10));
