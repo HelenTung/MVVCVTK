@@ -498,22 +498,33 @@ Cells Morph(const Cells& cells,const std::vector<Cells::Span>& kernel,bool dilat
         if(!(visited++%1024))CheckCancel(request);
         const auto low=Add({run.first,row.first[0],row.first[1]},d.first),high=Add({run.second,row.first[0],row.first[1]},{d.last,d.first[1],d.first[2]});
         out.InsertRun(low,high[0]);}return out;}
-    out=cells;
-    for(const auto& d:kernel){
-        if(out.empty())break;Cells intersection;
-        for(const auto& row:out.GetRows())for(const auto& run:row.second){
-            if(!(visited++%1024))CheckCancel(request);
-            const auto low=Add({run.first,row.first[0],row.first[1]},d.first),high=Add({run.second,row.first[0],row.first[1]},{d.last,d.first[1],d.first[2]});
-            const auto& shifted=cells.GetRow({low[1],low[2]});
-            auto other=std::lower_bound(shifted.begin(),shifted.end(),low[0],[](const auto& r,std::int64_t x){return r.second<x;});
-            for(;other!=shifted.end() && other->first<=high[0];++other){
+    // 腐蚀按行独立：每次核区间只与原始 cells 的平移行求交，输出行坐标不变。
+    // 逐行累积全部核区间后再一次性写入结果，省去“每个核区间重建整张 Cells”；
+    // 区间运算与合并规则（相邻即并）与原 InsertRun 完全相同，结果集合逐位一致。
+    Cells result;Cells::Runs current,next;
+    for(const auto& row:cells.GetRows()){
+        CheckCancel(request);current=row.second;
+        for(const auto& d:kernel){
+            if(current.empty())break;
+            const auto& shifted=cells.GetRow({row.first[0]+d.first[1],row.first[1]+d.first[2]});
+            next.clear();
+            for(const auto& run:current){
                 if(!(visited++%1024))CheckCancel(request);
-                const auto first=std::max(std::int64_t(run.first),std::int64_t(other->first)-d.first[0]);
-                const auto last=std::min(std::int64_t(run.second),std::int64_t(other->second)-d.last);
-                if(first<=last)intersection.InsertRun({first,row.first[0],row.first[1]},last);
+                const auto low=run.first+d.first[0],high=run.second+d.last;
+                auto other=std::lower_bound(shifted.begin(),shifted.end(),low,[](const auto& r,std::int64_t x){return r.second<x;});
+                for(;other!=shifted.end() && other->first<=high;++other){
+                    if(!(visited++%1024))CheckCancel(request);
+                    const auto first=std::max(std::int64_t(run.first),std::int64_t(other->first)-d.first[0]);
+                    const auto last=std::min(std::int64_t(run.second),std::int64_t(other->second)-d.last);
+                    if(first>last)continue;
+                    if(!next.empty() && next.back().second+1>=first)next.back().second=std::max(next.back().second,last);
+                    else next.push_back({first,last});
+                }
             }
-        }out=std::move(intersection);
-    }return out;
+            current.swap(next);
+        }
+        if(!current.empty())result.AdoptRow(row.first,Cells::Runs(current.begin(),current.end()));
+    }return result;
 }
 // 只改变连通域提取期间的消费索引，区间数组保持有序且不搬移。
 class ComponentRuns final {
