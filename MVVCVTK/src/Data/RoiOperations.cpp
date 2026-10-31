@@ -1383,27 +1383,76 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
             e[2]=q+2.0*pw*std::cos(phi);e[0]=q+2.0*pw*std::cos(phi+2.0*3.14159265358979323846/3.0);e[1]=3.0*q-e[0]-e[2];}
         for(auto& v:e)v=std::max(0.0,v);std::sort(e.begin(),e.end());return e;}};
     const auto idx2=[&](std::size_t x,std::size_t y){return x+gx*y;};
-    std::map<std::int64_t,std::vector<double>> boxCache;
-    const auto gradSlice=[&](std::int64_t z){std::vector<double> g(3*gx*gy,0.0);
+    const char* predEnv=std::getenv("R11_CCL_PRED");const bool fastPred=!(predEnv&&std::string(predEnv)=="old");
+    const auto coherenceOldLocal=[&](const Index& i){
+        std::array<double,9> tensor{};
+        for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){const auto near=Add(i,{x,y,z});if(!GetValidCell(image,near))continue;
+            const auto gradient=GetGrayGradient(image,inverse,near);for(int a=0;a<3;++a)for(int b=0;b<3;++b)tensor[a*3+b]+=gradient[a]*gradient[b];}
+        Require(std::all_of(tensor.begin(),tensor.end(),[](double v){return std::isfinite(v);}),RoiError::InvalidGeometry,"Crack structure tensor overflows.");
+        const auto values=GetTensorValues(tensor);if(values[2]==0)return 1.;
+        return std::clamp(p.type==RoiCrackType::Planar?(values[2]-values[1])/values[2]:(values[1]-values[0])/values[2],0.,1.);};
+    // 每 z 切片只算 XY 3×3 的六分量盒和；z 方向由相邻三片相加。逐体素运算次序与原实现相同。
+    const auto boxSlice=[&](std::int64_t z)->std::vector<double>{
+        std::vector<double> g(3*gx*gy,0.0);
         for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};
             if(!GetValidCell(image,i))continue;const auto gg=GetGrayGradient(image,inverse,i);const auto t=idx2(x,y);g[3*t]=gg[0];g[3*t+1]=gg[1];g[3*t+2]=gg[2];}
-        return g;};
-    const auto boxSlice=[&](std::int64_t z)->const std::vector<double>&{
-        const auto found=boxCache.find(z);if(found!=boxCache.end())return found->second;
-        const auto g=gradSlice(z);std::vector<double> pp(6*gx*gy,0.0),qq(gx*gy,0.0),rr(gx*gy,0.0),out(6*gx*gy,0.0);
+        std::vector<double> pp(6*gx*gy,0.0),qq(gx*gy,0.0),rr(gx*gy,0.0),out(6*gx*gy,0.0);
         for(std::size_t t=0;t<gx*gy;++t){const double a=g[3*t],b=g[3*t+1],c=g[3*t+2];
             pp[0*gx*gy+t]=a*a;pp[1*gx*gy+t]=a*b;pp[2*gx*gy+t]=a*c;pp[3*gx*gy+t]=b*b;pp[4*gx*gy+t]=b*c;pp[5*gx*gy+t]=c*c;}
         for(int comp=0;comp<6;++comp){const auto* P=pp.data()+std::size_t(comp)*gx*gy;
             for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){double v=P[idx2(x,y)];if(x>0)v+=P[idx2(x-1,y)];if(x+1<gx)v+=P[idx2(x+1,y)];qq[idx2(x,y)]=v;}
             for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){double v=qq[idx2(x,y)];if(y>0)v+=qq[idx2(x,y-1)];if(y+1<gy)v+=qq[idx2(x,y+1)];rr[idx2(x,y)]=v;}
             for(std::size_t t=0;t<gx*gy;++t)out[std::size_t(comp)*gx*gy+t]=rr[t];}
-        return boxCache.emplace(z,std::move(out)).first->second;};
-    const char* predEnv=std::getenv("R11_CCL_PRED");const bool fastPred=!(predEnv&&std::string(predEnv)=="old");
-    const auto coherenceFast=[&](std::size_t x,std::size_t y,std::int64_t z){
-        const auto& b0=boxSlice(z);const auto& bm=boxSlice(z-1);const auto& bp=boxSlice(z+1);const auto t=idx2(x,y);
+        return out;};
+    const auto coherenceFast=[&](const std::vector<double>& bm,const std::vector<double>& b0,const std::vector<double>& bp,std::size_t x,std::size_t y){
+        const auto t=idx2(x,y);
         double T[6];for(int c=0;c<6;++c)T[c]=b0[std::size_t(c)*gx*gy+t]+bm[std::size_t(c)*gx*gy+t]+bp[std::size_t(c)*gx*gy+t];
         const auto v=SymEig::Values(T[0],T[3],T[5],T[1],T[2],T[4]);
         if(v[2]==0)return 1.;return std::clamp(p.type==RoiCrackType::Planar?(v[2]-v[1])/v[2]:(v[1]-v[0])/v[2],0.,1.);};
+    // 谓词按 z 切片并行预计算；每线程只写自己的切片，CCL 仍按 z 顺序串行。
+    const std::int64_t zFirst=grid.extent[4],zLast=grid.extent[5];const std::size_t nz=std::size_t(zLast-zFirst+1);
+    std::vector<std::uint8_t> predicate(nz*gx*gy,0);
+    const std::vector<double> zeroBox(6*gx*gy,0.0);
+    const std::size_t planarWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12),nz});
+    std::atomic<int> planarFailure{0};std::atomic<bool> planarStop{false};
+    RoiOperationRequest planarCheck=request;planarCheck.getCancelled={};
+    const auto recordPlanarFailure=[&](RoiError error){int expected=0;planarFailure.compare_exchange_strong(expected,int(error));planarStop.store(true,std::memory_order_relaxed);};
+    const auto planarWorker=[&](std::size_t chunkStart,std::size_t chunkEnd,bool mainThread){
+        const std::int64_t a=std::int64_t(zFirst)+std::int64_t(chunkStart),b=std::int64_t(zFirst)+std::int64_t(chunkEnd);
+        try{
+            std::vector<double> b0=(a-1>=zFirst)?boxSlice(a-1):zeroBox;
+            std::vector<double> b1=boxSlice(a),b2;
+            for(std::int64_t z=a;z<=b;++z){
+                if(planarStop.load(std::memory_order_relaxed))return;
+                if(mainThread)CheckCancel(request);
+                else if(std::chrono::steady_clock::now()>=planarCheck.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
+                b2=(z+1<=zLast)?boxSlice(z+1):zeroBox;
+                auto* row=predicate.data()+std::size_t(z-zFirst)*gx*gy;
+                for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){
+                    const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};if(!allowed(i))continue;
+                    const auto coh=fastPred?coherenceFast(b0,b1,b2,x,y):coherenceOldLocal(i);
+                    const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coh);
+                    row[idx2(x,y)]=cost<=p.qualityThreshold?1:0;}
+                std::swap(b0,b1);std::swap(b1,b2);
+            }
+        }catch(const Failure& e){recordPlanarFailure(e.error);}
+        catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}
+        catch(...){recordPlanarFailure(RoiError::InvalidRequest);}
+    };
+    if(planarWorkers<=1){planarWorker(0,nz-1,true);}
+    else{
+        std::vector<std::thread> pool;
+        const std::size_t base=nz/planarWorkers,extra=nz%planarWorkers;
+        for(std::size_t w=1;w<planarWorkers;++w){
+            const std::size_t start=w*base+std::min(w,extra),end=start+base+(w<extra?1:0)-1;
+            try{pool.emplace_back(planarWorker,start,end,false);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);break;}
+        }
+        const std::size_t mainEnd=base+(extra?1:0)-1;
+        planarWorker(0,mainEnd,true);
+        for(auto& thread:pool)thread.join();
+    }
+    if(planarFailure.load()){const auto code=static_cast<RoiError>(planarFailure.load());
+        throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI crack segmentation failed."};}
     std::vector<Index> seedList;for(const auto& row:grown.GetRows())for(const auto& run:row.second)for(auto x=run.first;x<=run.second;++x)seedList.push_back({x,row.first[0],row.first[1]});
     std::vector<std::uint32_t> parent;
     const auto findRoot=[&](std::uint32_t v){auto r=v;while(parent[r]!=r)r=parent[r];while(parent[v]!=v){const auto nx=parent[v];parent[v]=r;v=nx;}return r;};
@@ -1412,14 +1461,9 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     std::vector<RunRec> allRuns;std::vector<std::vector<RunRec>> prevRows(gy),curRows(gy);
     std::vector<std::uint32_t> seedRunIds;
     const std::int64_t expand=fullConn?1:0;
-    for(std::int64_t z=std::int64_t(grid.extent[4]);z<=std::int64_t(grid.extent[5]);++z){
+    for(std::int64_t z=zFirst;z<=zLast;++z){
         CheckCancel(request);
-        std::vector<std::uint8_t> pred(gx*gy,0);
-        for(std::size_t y=0;y<gy;++y)for(std::size_t x=0;x<gx;++x){
-            const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};if(!allowed(i))continue;
-            const auto coh=fastPred?coherenceFast(x,y,z):coherenceOld(i);
-            const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coh);
-            pred[idx2(x,y)]=cost<=p.qualityThreshold?1:0;}
+        auto* pred=predicate.data()+std::size_t(z-zFirst)*gx*gy;
         for(const auto& s:seedList)if(s[2]==z){pred[idx2(std::size_t(s[0]-ex0),std::size_t(s[1]-ey0))]=1;}
         for(auto& r:curRows)r.clear();
         for(std::size_t y=0;y<gy;++y){
@@ -1437,7 +1481,6 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         }
         for(const auto& s:seedList)if(s[2]==z){const auto y=std::size_t(s[1]-ey0);for(const auto& r:curRows[y])if(r.first<=s[0]&&s[0]<=r.last)seedRunIds.push_back(r.id);}
         prevRows.swap(curRows);
-        while(!boxCache.empty()&&boxCache.begin()->first<z-1)boxCache.erase(boxCache.begin());
     }
     std::set<std::uint32_t> roots;for(auto id:seedRunIds)roots.insert(findRoot(id));
     Cells result;for(const auto& r:allRuns)if(roots.count(findRoot(r.id)))result.InsertRun({r.first,r.y+ey0,r.z},r.last);
