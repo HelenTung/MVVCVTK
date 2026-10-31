@@ -982,6 +982,19 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     const auto wholeRange=[&](const GrowRowSource& s){if(s.kind==GrowRowSource::Kind::Whole)return true;if(s.kind!=GrowRowSource::Kind::Box)return false;for(int a=0;a<3;++a)if(s.range[a*2]>grid.extent[a*2] || s.range[a*2+1]<grid.extent[a*2+1])return false;return true;};
     const bool targetWhole=GetGrowRowSource(image,request.source,target,targetRow) && wholeRange(targetRow);
     const bool domainWhole=!p.domain || (GetGrowRowSource(image,request.source,GetRead(graph,*p.domain,request.source),domainRow) && wholeRange(domainRow));
+    const bool fastGrow=!span && !image.GetValidityMask() && !p.slice && !p.maximumRadiusMm && targetWhole && domainWhole && excluded.empty();
+    std::vector<std::uint64_t> interiorBits;
+    if(fastGrow){
+        interiorBits.assign(growWords,0);
+        const std::int64_t idxDx=std::int64_t(growDx),idxDy=std::int64_t(growDy),idxDz=std::int64_t(grid.dimensions[2]);
+        if(idxDx>2 && idxDy>2 && idxDz>2){
+            for(std::int64_t z=1;z+1<idxDz;++z)for(std::int64_t y=1;y+1<idxDy;++y){
+                auto off=std::size_t(1+idxDx*(y+idxDy*z));const auto end=off+std::size_t(idxDx-2);
+                while(off<end){const auto w=off>>6;const auto bit=unsigned(off&63);const auto take=std::min<std::size_t>(64-bit,end-off);
+                    interiorBits[w]|=((take==64?~std::uint64_t(0):((std::uint64_t(1)<<take)-1))<<bit);off+=take;}
+            }
+        }
+    }
     for(const auto& seed:params.seeds){
         CheckCancel(request);const auto position=Transform(inverse,seed);Index start{};
         for(int a=0;a<3;++a){const auto value=std::floor(position[a]+.5);Require(std::isfinite(value) && value>=INT_MIN && value<=INT_MAX,RoiError::InvalidGeometry,"ROI seed is invalid.");start[a]=static_cast<std::int64_t>(value);}
@@ -1003,6 +1016,94 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
         const auto memberInsert=[&](const Index& i){const auto o=growOffset(i);growMember[o>>6]|=1ULL<<(o&63);};
         memberInsert(start);std::deque<Index> queue{start};
         const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;long double mean=seedGray;std::size_t count=1,visited=0,considered=0;
+        if(span){GrowByRows(image,request,params,spanSources,start,seed,tolerance,result);continue;}
+        // ---- 线性偏移快路：无 mask/slice/半径/查询限制时，用线性偏移、位图与直接灰度读取 ----
+        if(fastGrow){
+            if(growMember.size()!=growWords){growMember.assign(growWords,0);growPending.assign(growWords,0);growPendingSummary.assign((growWords+63)/64,0);}
+            else{std::fill(growMember.begin(),growMember.end(),0);std::fill(growPending.begin(),growPending.end(),0);std::fill(growPendingSummary.begin(),growPendingSummary.end(),0);}
+            const auto startOff=growOffset(start);
+            const auto memberBit=[&](std::int64_t off){return ((growMember[std::size_t(off)>>6]>>(off&63))&1ULL)!=0;};
+            const auto memberSet=[&](std::int64_t off){growMember[std::size_t(off)>>6]|=1ULL<<(off&63);};
+            const auto pendingBit=[&](std::int64_t off){return ((growPending[std::size_t(off)>>6]>>(off&63))&1ULL)!=0;};
+            const auto pendingSetOff=[&](std::int64_t off){const auto w=std::size_t(off)>>6;growPending[w]|=1ULL<<(off&63);growPendingSummary[w>>6]|=1ULL<<(w&63);};
+            const auto pendingClearOff=[&](std::int64_t off){const auto w=std::size_t(off)>>6;growPending[w]&=~(1ULL<<(off&63));if(!growPending[w])growPendingSummary[w>>6]&=~(1ULL<<(w&63));};
+            const auto interiorBit=[&](std::int64_t off){return ((interiorBits[std::size_t(off)>>6]>>(off&63))&1ULL)!=0;};
+            const auto decodeOff=[&](std::int64_t off){Index i{};std::int64_t t=off;i[0]=t%std::int64_t(growDx)+grid.extent[0];t/=std::int64_t(growDx);i[1]=t%std::int64_t(growDy)+grid.extent[2];i[2]=t/std::int64_t(growDy)+grid.extent[4];return i;};
+            const auto* raw=image.GetValues()->data();const bool float32=image.GetValueType()==ImageValueType::Float32;
+            long double firstGray=0;if(float32)firstGray=static_cast<long double>(reinterpret_cast<const float*>(raw)[startOff]);
+            const auto grayAt=[&](std::int64_t off)->long double{
+                if(float32)return static_cast<long double>(reinterpret_cast<const float*>(raw)[off])-firstGray;
+                return grayOffset(decodeOff(off));};
+            std::vector<std::int64_t> fastOffsets;fastOffsets.reserve(neighbours.size());
+            for(const auto& o:neighbours)fastOffsets.push_back(o[0]+std::int64_t(growDx)*(o[1]+std::int64_t(growDy)*o[2]));
+            std::vector<std::int64_t> windowOffsets;
+            if(p.mode==RoiGrowMode::Adaptive && p.localRadiusVoxels==1){const auto dx=std::int64_t(growDx),dy=std::int64_t(growDy);
+                for(int dz=-1;dz<=1;++dz)for(int dyi=-1;dyi<=1;++dyi)for(int dxi=-1;dxi<=1;++dxi)windowOffsets.push_back(dxi+dyi*dx+dz*dx*dy);}
+            const auto localInterior=[&](std::int64_t off)->std::optional<long double>{
+                if(!interiorBit(off))return std::nullopt;
+                long double sum=0;std::size_t localCount=0;
+                for(const auto d:windowOffsets){const auto n=off+d;if(memberBit(n)){++localCount;sum+=grayAt(n);}}
+                if(!localCount)return std::nullopt;return sum/localCount;};
+            const auto localSlow=[&](std::int64_t off)->std::optional<long double>{
+                const auto candidate=decodeOff(off);long double sum=0;std::size_t localCount=0;const auto radius=std::int64_t(p.localRadiusVoxels);
+                for(auto z=std::max<std::int64_t>(grid.extent[4],candidate[2]-radius);z<=std::min<std::int64_t>(grid.extent[5],candidate[2]+radius);++z)
+                for(auto y=std::max<std::int64_t>(grid.extent[2],candidate[1]-radius);y<=std::min<std::int64_t>(grid.extent[3],candidate[1]+radius);++y)
+                for(auto x=std::max<std::int64_t>(grid.extent[0],candidate[0]-radius);x<=std::min<std::int64_t>(grid.extent[1],candidate[0]+radius);++x){
+                    const auto o=growOffset({x,y,z});if(memberBit(o)){++localCount;sum+=grayAt(o);}}
+                if(!localCount)return std::nullopt;return sum/localCount;};
+            long double fastMean=seedGray;std::size_t fastCount=1;
+            const auto referenceAt=[&](std::int64_t off)->std::optional<long double>{
+                if(p.mode==RoiGrowMode::Static)return seedGray;
+                if(p.mode!=RoiGrowMode::Adaptive)return fastMean;
+                if(p.localRadiusVoxels==1){const auto fast=localInterior(off);if(fast)return fast;}
+                return localSlow(off);};
+            memberSet(startOff);std::vector<std::int64_t> fastQueue;fastQueue.reserve(4096);fastQueue.push_back(startOff);
+            std::size_t fastHead=0,fastConsidered=0;
+            const auto acceptFast=[&](std::int64_t off,long double gray)->bool{
+                if(memberBit(off))return false;
+                const auto reference=referenceAt(off);if(!reference)return false;
+                if(std::abs(gray-*reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pendingSetOff(off);return false;}
+                pendingClearOff(off);memberSet(off);fastQueue.push_back(off);++fastCount;fastMean+=(gray-fastMean)/fastCount;return true;};
+            for(;;){
+                while(fastHead<fastQueue.size()){
+                    if(fastHead>=1048576 && (fastHead&0xFFFFF)==0 && fastHead*2>=fastQueue.size()){
+                        fastQueue.erase(fastQueue.begin(),fastQueue.begin()+std::ptrdiff_t(fastHead));fastHead=0;}
+                    const auto current=fastQueue[fastHead++];
+                    if(!(fastConsidered++&1023))CheckCancel(request);
+                    if(interiorBit(current)){
+                        for(const auto d:fastOffsets){const auto n=current+d;if(memberBit(n))continue;
+                            const auto gray=grayAt(n);(void)acceptFast(n,gray);}
+                    }else{
+                        const auto center=decodeOff(current);
+                        for(const auto& offset:neighbours){const auto candidate=Add(center,offset);
+                            if(!GetValidCell(image,candidate) || memberContains(candidate))continue;
+                            const auto o=growOffset(candidate);const auto gray=grayAt(o);(void)acceptFast(o,gray);}
+                    }
+                }
+                bool changed=false;
+                for(std::size_t sw=0;sw<growPendingSummary.size();++sw){
+                    std::uint64_t summary=growPendingSummary[sw];
+                    while(summary){
+                        unsigned sb=0;while(!((summary>>sb)&1ULL))++sb;summary&=~(1ULL<<sb);
+                        const std::size_t w=(sw<<6)+sb;std::uint64_t bits=growPending[w];
+                        while(bits){
+                            unsigned bit=0;while(!((bits>>bit)&1ULL))++bit;bits&=~(1ULL<<bit);
+                            const auto off=std::int64_t((w<<6)+bit);if(off>=std::int64_t(growVolume))continue;
+                            const auto gray=grayAt(off);if(acceptFast(off,gray))changed=true;
+                        }
+                    }
+                }
+                if(!changed)break;
+            }
+            std::size_t merged=0;
+            for(std::int64_t z=grid.extent[4];z<=grid.extent[5];++z)for(std::int64_t y=grid.extent[2];y<=grid.extent[3];++y){
+                if(!(merged++&1023))CheckCancel(request);const auto base=std::int64_t(growDx)*(std::int64_t(y-grid.extent[2])+std::int64_t(growDy)*std::int64_t(z-grid.extent[4]));
+                std::int64_t first=1,last=0;
+                for(std::int64_t x=grid.extent[0];x<=grid.extent[1];++x){const auto off=base+std::int64_t(x-grid.extent[0]);if(!memberBit(off))continue;
+                    if(last+1==x)last=x;else{if(last>=first)result.InsertRun({first,y,z},last);first=x;last=x;}}
+                if(last>=first)result.InsertRun({first,y,z},last);}
+            continue;
+        }
         const auto consider=[&](const Index& candidate){
             if(!(considered++%1024))CheckCancel(request);
             if(memberContains(candidate) || !allowed(candidate))return false;
