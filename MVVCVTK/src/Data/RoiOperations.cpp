@@ -137,29 +137,51 @@ void CheckCancel(const RoiOperationRequest& request) {
 std::size_t GetParallelWorkers(std::size_t limit){
     return std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),limit});
 }
+// 主线程在等待工作线程时轮询取消回调/截止时间；工作线程按项检查共享 stop。
+// 返回 1=取消、2=截止，0=正常完成（此时失败由 failure 槽汇报）。
+int WaitWorkersWithCancel(std::vector<std::thread>& pool,std::atomic<std::size_t>& finished,std::size_t expected,
+    const RoiOperationRequest& request,std::atomic<bool>& stop){
+    while(finished.load(std::memory_order_relaxed)<expected){
+        bool cancelled=false;
+        try{cancelled=request.getCancelled && request.getCancelled();}catch(...){cancelled=true;}
+        if(cancelled){stop.store(true,std::memory_order_relaxed);return 1;}
+        if(std::chrono::steady_clock::now()>=request.deadline){stop.store(true,std::memory_order_relaxed);return 2;}
+        std::this_thread::yield();
+    }
+    (void)pool;return 0;
+}
+void ThrowParallelFailure(int code,const char* fallback){
+    throw Failure{static_cast<RoiError>(code),code==int(RoiError::Cancelled)?"ROI operation cancelled.":
+        code==int(RoiError::DeadlineExceeded)?"ROI operation deadline exceeded.":
+        code==int(RoiError::TooLarge)?"ROI allocation failed.":fallback};
+}
 template<class Body>
 void RunParallelIndexed(const RoiOperationRequest& request,std::size_t count,std::size_t maxWorkers,Body&& body){
-    std::atomic<std::size_t> next{0};std::atomic<int> failure{0};
+    std::atomic<std::size_t> next{0};std::atomic<int> failure{0};std::atomic<bool> stop{false};std::atomic<std::size_t> finished{0};
     RoiOperationRequest threaded=request;threaded.getCancelled={};
-    const auto record=[&](RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));};
+    const auto record=[&](RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));stop.store(true,std::memory_order_relaxed);};
     const std::size_t workers=GetParallelWorkers(maxWorkers);
+    const std::size_t expectedThreads=workers>1?workers-1:0;
     const auto worker=[&](std::size_t slot,bool mainThread){
         try{
             for(;;){
-                if(failure.load(std::memory_order_relaxed))return;
-                const auto index=next.fetch_add(1,std::memory_order_relaxed);if(index>=count)return;
+                if(stop.load(std::memory_order_relaxed))break;
+                const auto index=next.fetch_add(1,std::memory_order_relaxed);if(index>=count)break;
                 if(mainThread){CheckCancel(request);body(index,request,slot);}
                 else{if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};body(index,threaded,slot);}
             }
         }catch(const Failure& e){record(e.error);}
         catch(const std::bad_alloc&){record(RoiError::TooLarge);}
         catch(...){record(RoiError::InvalidRequest);}
+        finished.fetch_add(1,std::memory_order_relaxed);
     };
-    std::vector<std::thread> pool;pool.reserve(workers>1?workers-1:0);
+    std::vector<std::thread> pool;pool.reserve(expectedThreads);
     for(std::size_t w=1;w<workers;++w){try{pool.emplace_back(worker,w,false);}catch(...){record(RoiError::InvalidRequest);break;}}
-    worker(0,true);for(auto& thread:pool)thread.join();
-    if(failure.load()){const auto code=static_cast<RoiError>(failure.load());
-        throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI operation failed."};}
+    worker(0,true);
+    const int cancelled=WaitWorkersWithCancel(pool,finished,expectedThreads,request,stop);
+    for(auto& thread:pool)thread.join();
+    if(cancelled)ThrowParallelFailure(cancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded),"ROI operation failed.");
+    if(failure.load())ThrowParallelFailure(failure.load(),"ROI operation failed.");
 }
 template<class Body>
 void RunParallelSlices(const RoiOperationRequest& request,std::int64_t firstZ,std::int64_t lastZ,std::size_t maxWorkers,Body&& body){
@@ -1363,9 +1385,11 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             const auto allowedAt=[&](std::int64_t off){return simpleAllowed?true:(((allowedBits[std::size_t(off)>>6]>>(off&63))&1ULL)!=0);};
             const auto decodeOff=[&](std::int64_t off){Index i{};std::int64_t t=off;i[0]=t%std::int64_t(growDx)+grid.extent[0];t/=std::int64_t(growDx);i[1]=t%std::int64_t(growDy)+grid.extent[2];i[2]=t/std::int64_t(growDy)+grid.extent[4];return i;};
             const auto* raw=image.GetValues()->data();const bool float32=image.GetValueType()==ImageValueType::Float32;
-            long double firstGray=0;if(float32)firstGray=static_cast<long double>(reinterpret_cast<const float*>(raw)[startOff]);
+            // float32 与 GetGray 一样用 memcpy 读取，避免严格别名/对齐假设。
+            const auto floatAt=[&](std::int64_t off){return static_cast<long double>(ReadInteger<float>(raw+std::size_t(off)*sizeof(float)));};
+            long double firstGray=0;if(float32)firstGray=floatAt(startOff);
             const auto grayAt=[&](std::int64_t off)->long double{
-                if(float32)return static_cast<long double>(reinterpret_cast<const float*>(raw)[off])-firstGray;
+                if(float32)return floatAt(off)-firstGray;
                 return grayOffset(decodeOff(off));};
             std::vector<std::int64_t> fastOffsets;fastOffsets.reserve(neighbours.size());
             for(const auto& o:neighbours)fastOffsets.push_back(o[0]+std::int64_t(growDx)*(o[1]+std::int64_t(growDy)*o[2]));
@@ -1414,8 +1438,8 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                             const auto gray=grayAt(o);(void)acceptFast(o,gray);}
                     }
                 }
-                bool changed=false;
-                // 按基线 x→y→z 字典序重试 pending。
+                bool changed=false;std::size_t swept=0;
+                // 按基线 x→y→z 字典序重试 pending；长 sweep 周期检查取消。
                 for(std::size_t sw=0;sw<growPendingOrderedSummary.size();++sw){
                     std::uint64_t summary=growPendingOrderedSummary[sw];
                     while(summary){
@@ -1427,6 +1451,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                             const std::size_t z=ord%growDz;const auto rest=ord/growDz;
                             const std::size_t y=rest%growDy;const std::size_t x=rest/growDy;
                             const auto off=std::int64_t(x)+std::int64_t(growDx)*(std::int64_t(y)+std::int64_t(growDy)*std::int64_t(z));
+                            if(!(swept++&1023))CheckCancel(request);
                             const auto gray=grayAt(off);if(acceptFast(off,gray))changed=true;
                         }
                     }
@@ -1467,6 +1492,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             }
             // 均值/局部参考变化后重试尚未接纳的连通边界，不能把早期拒绝永久锁定。
             bool changed=false;
+            std::size_t swept=0;
             for(std::size_t sw=0;sw<growPendingOrderedSummary.size();++sw){
                 std::uint64_t summary=growPendingOrderedSummary[sw];
                 while(summary){
@@ -1477,6 +1503,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                         const auto ord=std::size_t((w<<6)+bit);if(ord>=growVolume)continue;
                         const std::size_t z=ord%growDz;const auto rest=ord/growDz;
                         const std::size_t y=rest%growDy;const std::size_t x=rest/growDy;
+                        if(!(swept++&1023))CheckCancel(request);
                         const bool accepted=consider({std::int64_t(x)+grid.extent[0],std::int64_t(y)+grid.extent[2],std::int64_t(z)+grid.extent[4]});changed=accepted || changed;
                     }
                 }
@@ -1982,19 +2009,22 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     const std::int64_t zFirst=grid.extent[4],zLast=grid.extent[5];const std::size_t nz=std::size_t(zLast-zFirst+1);
     const std::size_t sliceSize=gx*gy,boxWords=6*sliceSize;
     const std::size_t workers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12)});
-    std::atomic<int> planarFailure{0};
-    const auto recordPlanarFailure=[&](RoiError error){int expected=0;planarFailure.compare_exchange_strong(expected,int(error));};
-    // 行区间并行；异常只记录错误码，由主线程统一抛出。
+    std::atomic<int> planarFailure{0};std::atomic<bool> planarStop{false};std::atomic<std::size_t> planarFinished{0};
+    const auto recordPlanarFailure=[&](RoiError error){int expected=0;planarFailure.compare_exchange_strong(expected,int(error));planarStop.store(true,std::memory_order_relaxed);};
+    // 行区间并行；异常只记录错误码，由主线程统一抛出。工作线程按行检查 stop，
+    // 主线程在等待工作时轮询取消回调，缩短取消/截止响应。
     const auto parallelRows=[&](const std::function<void(std::size_t,std::size_t)>& body){
         if(planarFailure.load())return;
         if(workers<=1 || gy<2){try{body(0,gy);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}return;}
         std::vector<std::thread> pool;const std::size_t base=gy/workers,extra=gy%workers;
         for(std::size_t w=1;w<workers;++w){const std::size_t start=w*base+std::min(w,extra),end=start+base+(w<extra?1:0);if(start>=end)continue;
-            try{pool.emplace_back([&,start,end]{try{body(start,end);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}});}
+            try{pool.emplace_back([&,start,end]{try{body(start,end);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}planarFinished.fetch_add(1,std::memory_order_relaxed);});}
             catch(...){recordPlanarFailure(RoiError::InvalidRequest);}}
         const std::size_t mainEnd=base+(extra?1:0);
         try{body(0,mainEnd);}catch(const Failure& e){recordPlanarFailure(e.error);}catch(const std::bad_alloc&){recordPlanarFailure(RoiError::TooLarge);}catch(...){recordPlanarFailure(RoiError::InvalidRequest);}
+        const int cancelled=WaitWorkersWithCancel(pool,planarFinished,pool.size(),request,planarStop);
         for(auto& thread:pool)thread.join();
+        if(cancelled)recordPlanarFailure(cancelled==1?RoiError::Cancelled:RoiError::DeadlineExceeded);
     };
     std::array<std::vector<double>,3> boxRing{std::vector<double>(boxWords),std::vector<double>(boxWords),std::vector<double>(boxWords)};
     const std::vector<double> zeroBox(boxWords,0.0);
@@ -2005,7 +2035,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         // A：逐行算梯度、外积与 XY 的 X 向和。顺序与原 gradSlice/boxSlice 相同。
         parallelRows([&](std::size_t y0,std::size_t y1){
             std::vector<double> g(3*gx),pp(6*gx);
-            for(std::size_t y=y0;y<y1;++y){const auto row=idx2(0,y);
+            for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;const auto row=idx2(0,y);
                 for(std::size_t x=0;x<gx;++x){const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};const auto t=idx2(x,y);
                     if(!GetValidCell(image,i)){g[3*x]=g[3*x+1]=g[3*x+2]=0;continue;}
                     const auto gg=GetGrayGradient(image,inverse,i);g[3*x]=gg[0];g[3*x+1]=gg[1];g[3*x+2]=gg[2];}
@@ -2018,7 +2048,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         if(planarFailure.load())return;
         // B：Y 向和写入目标切片。
         parallelRows([&](std::size_t y0,std::size_t y1){
-            for(std::size_t y=y0;y<y1;++y){const auto row=idx2(0,y);
+            for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;const auto row=idx2(0,y);
                 for(int comp=0;comp<6;++comp){const auto* Q=xsum.data()+std::size_t(comp)*sliceSize;auto* D=dst.data()+std::size_t(comp)*sliceSize+row;
                     for(std::size_t x=0;x<gx;++x){double v=Q[row+x];if(y>0)v+=Q[row-gx+x];if(y+1<gy)v+=Q[row+gx+x];D[x]=v;}}
             }
@@ -2045,12 +2075,12 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         std::fill(pred.begin(),pred.end(),0);
         const auto& bm=boxAt(z-1);const auto& b0=boxAt(z);const auto& bp=boxAt(z+1);
         parallelRows([&](std::size_t y0,std::size_t y1){
-            for(std::size_t y=y0;y<y1;++y)for(std::size_t x=0;x<gx;++x){
+            for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;for(std::size_t x=0;x<gx;++x){
                 const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};if(!allowed(i))continue;
                 const auto coh=fastPred?coherenceFast(bm,b0,bp,x,y):coherenceOldLocal(i);
                 const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coh);
                 pred[idx2(x,y)]=cost<=p.qualityThreshold?1:0;}
-        });
+        }});
         if(planarFailure.load())break;
         auto* predRow=pred.data();
         for(const auto& s:seedList)if(s[2]==z)predRow[idx2(std::size_t(s[0]-ex0),std::size_t(s[1]-ey0))]=1;
@@ -2225,13 +2255,13 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
     {
         const auto& gridRef=grid;const auto& matrixRef=matrix;const auto& inverseRef=inverse;
         const double searchDistance=params.searchDistanceMm;const double threshold=params.gradientThreshold;
-        std::atomic<std::size_t> nextFace{0};std::atomic<int> phaseFailure{0};
+        std::atomic<std::size_t> nextFace{0};std::atomic<int> phaseFailure{0};std::atomic<bool> phaseStop{false};std::atomic<std::size_t> phaseFinished{0};
         RoiOperationRequest threaded=request;threaded.getCancelled={};
         const std::size_t phaseWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(12)});
         const auto work=[&](bool mainThread){
             try{
                 for(;;){
-                    if(phaseFailure.load(std::memory_order_relaxed))return;
+                    if(phaseFailure.load(std::memory_order_relaxed) || phaseStop.load(std::memory_order_relaxed))return;
                     const auto k=nextFace.fetch_add(1,std::memory_order_relaxed);if(k>=faces.size())return;
                     if(mainThread)CheckCancel(request);
                     else if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
@@ -2260,13 +2290,17 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                     }
                     face.displacement=displacement;faceGradients[k]=edgeGradient;
                 }
-            }catch(const Failure& e){int expected=0;phaseFailure.compare_exchange_strong(expected,int(e.error));}
-            catch(const std::bad_alloc&){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::TooLarge));}
-            catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));}
+            }catch(const Failure& e){int expected=0;phaseFailure.compare_exchange_strong(expected,int(e.error));phaseStop.store(true,std::memory_order_relaxed);}
+            catch(const std::bad_alloc&){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::TooLarge));phaseStop.store(true,std::memory_order_relaxed);}
+            catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));phaseStop.store(true,std::memory_order_relaxed);}
+            phaseFinished.fetch_add(1,std::memory_order_relaxed);
         };
         std::vector<std::thread> pool;pool.reserve(phaseWorkers>0?phaseWorkers-1:0);
         for(std::size_t w=1;w<phaseWorkers;++w){try{pool.emplace_back(work,false);}catch(...){int expected=0;phaseFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
-        work(true);for(auto& thread:pool)thread.join();
+        work(true);
+        const int phaseCancelled=WaitWorkersWithCancel(pool,phaseFinished,pool.size(),request,phaseStop);
+        for(auto& thread:pool)thread.join();
+        if(phaseCancelled){int expected=0;phaseFailure.compare_exchange_strong(expected,phaseCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
         if(phaseFailure.load()){const auto code=static_cast<RoiError>(phaseFailure.load());
             throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI refinement failed."};}
     }
@@ -2369,7 +2403,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         }
         std::sort(blockOrder.begin(),blockOrder.end(),[&](std::uint32_t a,std::uint32_t b){return codes[a]<codes[b];});
     }else for(std::size_t k=0;k<queryBlockCount;++k)blockOrder[k]=static_cast<std::uint32_t>(k);
-    std::atomic<std::size_t> nextBlock{0};std::atomic<int> queryFailure{0};
+    std::atomic<std::size_t> nextBlock{0};std::atomic<int> queryFailure{0};std::atomic<bool> queryStop{false};std::atomic<std::size_t> queryFinished{0};
     RoiOperationRequest threadedQuery=request;threadedQuery.getCancelled={};
     const std::size_t queryWorkers=std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),std::size_t(16)});
     // 每个工作线程复用同一访问器；4 叉节点按子盒距离升序访问，
@@ -2438,7 +2472,7 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         Visitor visitor{grid,nodes,order,faces,faceGradients,matrix};
         try{
             for(;;){
-                if(queryFailure.load(std::memory_order_relaxed))return;
+                if(queryFailure.load(std::memory_order_relaxed) || queryStop.load(std::memory_order_relaxed))return;
                 const auto blockSlot=nextBlock.fetch_add(1,std::memory_order_relaxed);if(blockSlot>=queryBlockCount)break;
                 const auto blockIndex=blockOrder[blockSlot];
                 if(mainThread)CheckCancel(request);
@@ -2476,14 +2510,18 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                     }
                 }
             }
-        }catch(const Failure& e){int expected=0;queryFailure.compare_exchange_strong(expected,int(e.error));}
-        catch(const std::bad_alloc&){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::TooLarge));}
-        catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));}
+        }catch(const Failure& e){int expected=0;queryFailure.compare_exchange_strong(expected,int(e.error));queryStop.store(true,std::memory_order_relaxed);}
+        catch(const std::bad_alloc&){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::TooLarge));queryStop.store(true,std::memory_order_relaxed);}
+        catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));queryStop.store(true,std::memory_order_relaxed);}
+        queryFinished.fetch_add(1,std::memory_order_relaxed);
     };
     {
         std::vector<std::thread> pool;pool.reserve(queryWorkers>0?queryWorkers-1:0);
         for(std::size_t w=1;w<queryWorkers;++w){try{pool.emplace_back(queryWorkerSlot,w,false);}catch(...){int expected=0;queryFailure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));break;}}
-        queryWorkerSlot(0,true);for(auto& thread:pool)thread.join();
+        queryWorkerSlot(0,true);
+        const int queryCancelled=WaitWorkersWithCancel(pool,queryFinished,pool.size(),request,queryStop);
+        for(auto& thread:pool)thread.join();
+        if(queryCancelled){int expected=0;queryFailure.compare_exchange_strong(expected,queryCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
     }
     if(queryFailure.load()){const auto code=static_cast<RoiError>(queryFailure.load());
         throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI refinement failed."};}
@@ -3191,16 +3229,16 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         // 工作线程只检查 deadline，取消回调由主线程按片检查。
                         const auto& ex=*range;const std::size_t zCount=std::size_t(ex[5]-ex[4]+1);
                         std::vector<Cells> slices(zCount);
-                        std::atomic<std::size_t> next{0};std::atomic<bool> stop{false};std::atomic<int> failure{0};
+                        std::atomic<std::size_t> next{0};std::atomic<bool> stop{false};std::atomic<int> failure{0};std::atomic<std::size_t> finished{0};
                         RoiOperationRequest threadedCheck=request;threadedCheck.getCancelled={};
                         const auto recordFailure=[&](RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));stop.store(true,std::memory_order_relaxed);};
                         const auto worker=[&](bool mainThread){
                             std::vector<double> hits;
                             try{
                                 for(;;){
-                                    if(stop.load(std::memory_order_relaxed))return;
+                                    if(stop.load(std::memory_order_relaxed))break;
                                     const std::size_t k=next.fetch_add(1,std::memory_order_relaxed);
-                                    if(k>=zCount)return;
+                                    if(k>=zCount)break;
                                     if(mainThread)CheckCancel(request);
                                     else if(std::chrono::steady_clock::now()>=threadedCheck.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
                                     const std::int64_t z=ex[4]+std::int64_t(k);Cells local;
@@ -3220,11 +3258,14 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                             }catch(const Failure& e){recordFailure(e.error);}
                             catch(const std::bad_alloc&){recordFailure(RoiError::TooLarge);}
                             catch(...){recordFailure(RoiError::InvalidRequest);}
+                            finished.fetch_add(1,std::memory_order_relaxed);
                         };
                         std::vector<std::thread> pool;pool.reserve(parallelWorkers-1);
                         for(std::size_t i=1;i<parallelWorkers;++i){try{pool.emplace_back(worker,false);}catch(...){recordFailure(RoiError::InvalidRequest);break;}}
                         worker(true);
+                        const int meshCancelled=WaitWorkersWithCancel(pool,finished,pool.size(),request,stop);
                         for(auto& thread:pool)thread.join();
+                        if(meshCancelled){int expected=0;failure.compare_exchange_strong(expected,meshCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
                         if(failure.load()){
                             const auto code=static_cast<RoiError>(failure.load());
                             throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI mesh selection failed."};
