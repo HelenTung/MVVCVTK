@@ -1589,56 +1589,70 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
             // float32 与 GetGray 一样用 memcpy 读取，避免严格别名/对齐假设。
             // 位图偏移是约束盒内的局部偏移，读图像前要换回整卷偏移。
             const auto imageOffsetOf=[&](std::int64_t off){return GetOffset(grid,decodeOff(off));};
-            const auto floatAt=[&](std::int64_t off){return static_cast<long double>(ReadInteger<float>(raw+imageOffsetOf(off)*sizeof(float)));};
-            long double firstGray=0;if(float32)firstGray=floatAt(startOff);
+            const auto floatAtImage=[&](std::int64_t imageOff){return static_cast<long double>(ReadInteger<float>(raw+std::size_t(imageOff)*sizeof(float)));};
+            long double firstGray=0;if(float32)firstGray=floatAtImage(GetOffset(grid,start));
+            const auto grayAtImage=[&](std::int64_t imageOff){return floatAtImage(imageOff)-firstGray;};
+            const auto floatAt=[&](std::int64_t off){return floatAtImage(imageOffsetOf(off));};
             const auto grayAt=[&](std::int64_t off)->long double{
                 if(float32)return floatAt(off)-firstGray;
                 return grayOffset(decodeOff(off));};
-            std::vector<std::int64_t> fastOffsets;fastOffsets.reserve(neighbours.size());
-            for(const auto& o:neighbours)fastOffsets.push_back(o[0]+std::int64_t(growDx)*(o[1]+std::int64_t(growDy)*o[2]));
-            std::vector<std::int64_t> windowOffsets;
+            // 邻居偏移同时准备“局部位图偏移”和“整卷图像偏移”两份增量，
+            // 热循环里不再逐次 decode/GetOffset（位图局部化后灰度读取不再多付一次解码）。
+            const std::int64_t imageDx=std::int64_t(grid.dimensions[0]),imageDy=std::int64_t(grid.dimensions[1]);
+            std::vector<std::pair<std::int64_t,std::int64_t>> fastOffsets;fastOffsets.reserve(neighbours.size());
+            for(const auto& o:neighbours)fastOffsets.push_back({o[0]+std::int64_t(growDx)*(o[1]+std::int64_t(growDy)*o[2]),o[0]+imageDx*(o[1]+imageDy*o[2])});
+            std::vector<std::pair<std::int64_t,std::int64_t>> windowOffsets;
             if(p.mode==RoiGrowMode::Adaptive && p.localRadiusVoxels==1){const auto dx=std::int64_t(growDx),dy=std::int64_t(growDy);
-                for(int dz=-1;dz<=1;++dz)for(int dyi=-1;dyi<=1;++dyi)for(int dxi=-1;dxi<=1;++dxi)windowOffsets.push_back(dxi+dyi*dx+dz*dx*dy);}
-            const auto localInterior=[&](std::int64_t off)->std::optional<long double>{
+                for(int dz=-1;dz<=1;++dz)for(int dyi=-1;dyi<=1;++dyi)for(int dxi=-1;dxi<=1;++dxi)
+                    windowOffsets.push_back({dxi+dyi*dx+dz*dx*dy,dxi+dyi*imageDx+dz*imageDx*imageDy});}
+            const auto localInterior=[&](std::int64_t off,std::int64_t imageOff)->std::optional<long double>{
                 if(!interiorBit(off))return std::nullopt;
                 long double sum=0;std::size_t localCount=0;
-                for(const auto d:windowOffsets){const auto n=off+d;if(memberBit(n)){++localCount;sum+=grayAt(n);}}
+                for(const auto& d:windowOffsets){const auto n=off+d.first;if(!memberBit(n))continue;
+                    ++localCount;sum+=float32?grayAtImage(imageOff+d.second):grayOffset(decodeOff(n));}
                 if(!localCount)return std::nullopt;return sum/localCount;};
             const auto localSlow=[&](std::int64_t off)->std::optional<long double>{
                 const auto candidate=decodeOff(off);long double sum=0;std::size_t localCount=0;const auto radius=std::int64_t(p.localRadiusVoxels);
                 for(auto z=std::max<std::int64_t>(growBox[4],candidate[2]-radius);z<=std::min<std::int64_t>(growBox[5],candidate[2]+radius);++z)
                 for(auto y=std::max<std::int64_t>(growBox[2],candidate[1]-radius);y<=std::min<std::int64_t>(growBox[3],candidate[1]+radius);++y)
                 for(auto x=std::max<std::int64_t>(growBox[0],candidate[0]-radius);x<=std::min<std::int64_t>(growBox[1],candidate[0]+radius);++x){
-                    const auto o=growOffset({x,y,z});if(memberBit(o)){++localCount;sum+=grayAt(o);}}
+                    const auto o=growOffset({x,y,z});if(!memberBit(o))continue;
+                    ++localCount;sum+=float32?grayAtImage(GetOffset(grid,{x,y,z})):grayOffset({x,y,z});}
                 if(!localCount)return std::nullopt;return sum/localCount;};
             long double fastMean=seedGray;std::size_t fastCount=1;
-            const auto referenceAt=[&](std::int64_t off)->std::optional<long double>{
+            const auto referenceAt=[&](std::int64_t off,std::int64_t imageOff)->std::optional<long double>{
                 if(p.mode==RoiGrowMode::Static)return seedGray;
                 if(p.mode!=RoiGrowMode::Adaptive)return fastMean;
-                if(p.localRadiusVoxels==1){const auto fast=localInterior(off);if(fast)return fast;}
+                if(p.localRadiusVoxels==1){const auto fast=localInterior(off,imageOff);if(fast)return fast;}
                 return localSlow(off);};
-            memberSet(startOff);std::vector<std::int64_t> fastQueue;fastQueue.reserve(4096);fastQueue.push_back(startOff);
+            memberSet(startOff);std::vector<std::pair<std::int64_t,std::int64_t>> fastQueue;fastQueue.reserve(4096);
+            fastQueue.push_back({startOff,GetOffset(grid,start)});
             std::size_t fastHead=0,fastConsidered=0;
-            const auto acceptFast=[&](std::int64_t off,long double gray)->bool{
+            const auto acceptFast=[&](std::int64_t off,std::int64_t imageOff,long double gray)->bool{
                 if(memberBit(off) || !allowedAt(off))return false;
-                const auto reference=referenceAt(off);if(!reference)return false;
+                const auto reference=referenceAt(off,imageOff);if(!reference)return false;
                 if(std::abs(gray-*reference)>tolerance){if(p.mode!=RoiGrowMode::Static)pendingSetOff(off);return false;}
-                pendingClearOff(off);memberSet(off);fastQueue.push_back(off);++fastCount;fastMean+=(gray-fastMean)/fastCount;return true;};
+                pendingClearOff(off);memberSet(off);fastQueue.push_back({off,imageOff});++fastCount;fastMean+=(gray-fastMean)/fastCount;return true;};
             for(;;){
                 while(fastHead<fastQueue.size()){
                     if(fastHead>=1048576 && (fastHead&0xFFFFF)==0 && fastHead*2>=fastQueue.size()){
                         fastQueue.erase(fastQueue.begin(),fastQueue.begin()+std::ptrdiff_t(fastHead));fastHead=0;}
                     const auto current=fastQueue[fastHead++];
                     if(!(fastConsidered++&1023))CheckCancel(request);
-                    if(interiorBit(current)){
-                        for(const auto d:fastOffsets){const auto n=current+d;if(memberBit(n) || !allowedAt(n))continue;
-                            const auto gray=grayAt(n);(void)acceptFast(n,gray);}
+                    if(interiorBit(current.first)){
+                        for(const auto& d:fastOffsets){const auto n=current.first+d.first;if(memberBit(n) || !allowedAt(n))continue;
+                            const auto imageOff=current.second+d.second;
+                            const auto gray=float32?grayAtImage(imageOff):grayOffset(decodeOff(n));
+                            (void)acceptFast(n,imageOff,gray);}
                     }else{
-                        const auto center=decodeOff(current);
-                        for(const auto& offset:neighbours){const auto candidate=Add(center,offset);
+                        const auto center=decodeOff(current.first);
+                        const auto centerImage=GetOffset(grid,center);
+                        for(std::size_t ni=0;ni<neighbours.size();++ni){const auto candidate=Add(center,neighbours[ni]);
                             if(!GetValidCell(image,candidate) || !inGrowBox(candidate) || memberContains(candidate))continue;
                             const auto o=growOffset(candidate);if(!allowedAt(o))continue;
-                            const auto gray=grayAt(o);(void)acceptFast(o,gray);}
+                            const auto imageOff=centerImage+fastOffsets[ni].second;
+                            const auto gray=float32?grayAtImage(imageOff):grayOffset(candidate);
+                            (void)acceptFast(o,imageOff,gray);}
                     }
                 }
                 bool changed=false;std::size_t swept=0;
@@ -1655,7 +1669,9 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                             const std::size_t y=rest%growDy;const std::size_t x=rest/growDy;
                             const auto off=std::int64_t(x)+std::int64_t(growDx)*(std::int64_t(y)+std::int64_t(growDy)*std::int64_t(z));
                             if(!(swept++&1023))CheckCancel(request);
-                            const auto gray=grayAt(off);if(acceptFast(off,gray))changed=true;
+                            const auto imageOff=imageOffsetOf(off);
+                            const auto gray=float32?grayAtImage(imageOff):grayAt(off);
+                            if(acceptFast(off,imageOff,gray))changed=true;
                         }
                     }
                 }
