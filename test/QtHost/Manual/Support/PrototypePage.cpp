@@ -2162,6 +2162,9 @@ bool PrototypePage::SendCropPreview()
             m_panel->SendAction("Start", QJsonObject{{"shape", shape}, {"removalMode", removal}},
                 [this, exact, generation, tryStart, busy, stopPreview](const QString& status, const QJsonObject& result) {
                 if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
+                std::cout<<"CROP_START status="<<status.toStdString()
+                         <<" message="<<result.value("message").toString().toStdString()
+                         <<" failureReason="<<result.value("failureReason").toInt()<<std::endl;
                 if (status != "Succeeded") {
                     const auto message = result.value("message").toString();
                     if (busy(message)) {
@@ -2188,6 +2191,10 @@ bool PrototypePage::SendCropPreview()
                             if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                             if (appendStatus != "Succeeded") {
                                 const auto message = appendResult.value("message").toString();
+                                std::cout<<"CROP_APPEND status="<<appendStatus.toStdString()
+                                         <<" message="<<message.toStdString()
+                                         <<" failureReason="<<appendResult.value("failureReason").toInt()
+                                         <<" nodeId="<<appendResult.value("nodeId").toString().toStdString()<<std::endl;
                                 if (busy(message)) {
                                     QTimer::singleShot(500, this, [tryAppend] { (*tryAppend)(); });
                                     return;

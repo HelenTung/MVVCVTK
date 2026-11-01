@@ -4706,16 +4706,74 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             if (shape == "Cylinder")
                 typeInto("crop-height", QString::number(std::max(1.0, d->dims[2] * d->spacing[2] / 3.0), 'g', 8));
         }
+        if (const auto session = GetSession()) {
+            const auto scene = session->GetSceneViewState({"primary-3d"});
+            note(QString("CROP_BEFORE_PREVIEW shape=%1 index=%2 interactive=%3")
+                .arg(shape).arg(index)
+                .arg(scene && scene->presentation && scene->presentation->isInteracting ? 1 : 0));
+            if (auto* panel = GetModule("Crop")) {
+                panel->Observe();
+                const auto state = panel->GetObservedState();
+                note(QString("CROP_PRE_SOURCE doc=%1 source=%2 framesReady=%3 busy=%4")
+                    .arg(state["documentId"].toString(), state["source"].toString())
+                    .arg(state["framesReady"].toBool() ? 1 : 0)
+                    .arg(state["isBusy"].toBool() ? 1 : 0));
+                // 换源后旧文档仍占着当前裁剪文档；新文档会以旧标识被创建且源无法绑定。
+                // 驱动侧先关闭旧文档（用户切换输入前的等价动作），再让页面重建文档。
+                const auto input = session->GetImageDescriptor();
+                const auto inputRef = input ? GetRefText(input->dataRevision) : QString();
+                const auto sourceRef = state["source"].toString();
+                if (!state["documentId"].toString().isEmpty() && state["documentId"].toString() != "0"
+                    && !inputRef.isEmpty() && sourceRef != inputRef) {
+                    try { panel->SendAction("CloseDocument", QJsonObject{}); } catch (const std::exception&) {}
+                    const auto closed = [this]() {
+                        auto* crop = GetModule("Crop");
+                        if (!crop) return true;
+                        crop->Observe();
+                        const auto value = crop->GetObservedState()["documentId"].toString();
+                        return value.isEmpty() || value == "0";
+                    };
+                    if (!waitUntil(closed, 15000)) note("CROP_CLOSE_DOC timeout");
+                    else note("CROP_CLOSE_DOC ok");
+                }
+            }
+        }
         clickWidget(findChild<QPushButton*>("crop-preview"));
-        waitUntil([this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); }, 30000);
+        // 页面内部按 500 ms 重试 Start/AppendExact/FinishEditing/BuildResult，各段上限 60 s；
+        // 驱动侧等待必须覆盖整条重试链，否则会把“仍在重试”误判成不可发布。
+        waitUntil([this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); }, 60000);
         const auto saveEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-save-roi"); return b && b->isEnabled(); };
         // 连续循环时上一轮视图可能尚未收口；确认被“请等待”拒绝时等待后重试。
-        for (int attempt = 0; attempt < 4 && !saveEnabled(); ++attempt) {
+        for (int attempt = 0; attempt < 6 && !saveEnabled(); ++attempt) {
             clickWidget(findChild<QPushButton*>("crop-build"));
-            if (waitUntil(saveEnabled, 6000)) break;
+            if (waitUntil(saveEnabled, 20000)) break;
             pump(1200);
         }
-        if (!waitUntil(saveEnabled, 30000)) {
+        if (!waitUntil(saveEnabled, 60000)) {
+            if (auto* panel = GetModule("Crop")) {
+                panel->Observe();
+                const auto state = panel->GetObservedState();
+                note(QString("CROP_STUCK shape=%1 index=%2 feedback=%3 state=%4")
+                    .arg(shape).arg(index).arg(GetFeedback())
+                    .arg(QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact))));
+                if (const auto session = GetSession()) {
+                    const auto input = session->GetImageDescriptor();
+                    note(QString("CROP_STUCK_INPUT ref=%1")
+                        .arg(input ? GetRefText(input->dataRevision) : QString("<none>")));
+                    for (const auto& view : session->GetRenderViewStates()) {
+                        const auto scene = session->GetSceneViewState({view.id});
+                        note(QString("CROP_STUCK_VIEW id=%1 data=%2 binding=%3 available=%4 hasPresentation=%5 presentationData=%6 interactive=%7 renderPending=%8")
+                            .arg(QString::fromStdString(view.id), GetRefText(view.dataRevision))
+                            .arg(QString::number(view.bindingRevision))
+                            .arg(scene && scene->isAvailable ? 1 : 0)
+                            .arg(scene && scene->presentation ? 1 : 0)
+                            .arg(scene && scene->presentation ? GetRefText(scene->presentation->dataRevision) : QString("<none>"))
+                            .arg(scene && scene->presentation && scene->presentation->isInteracting ? 1 : 0)
+                            .arg(m_workflow.getRenderPending && m_workflow.getRenderPending(view.id) ? 1 : 0));
+                    }
+                }
+                noteStatus("CROP_STUCK");
+            }
             note(QString("CROP %1 #%2 CONFIRM-NOT-READY publish-pending").arg(shape).arg(index));
             stuck = true;
             return false;
@@ -4728,6 +4786,25 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             return false;
         }
         pump(2000);
+        if (const auto session = GetSession()) {
+            const auto scene = session->GetSceneViewState({"primary-3d"});
+            note(QString("CROP_AFTER_SAVE shape=%1 index=%2 interactive=%3")
+                .arg(shape).arg(index)
+                .arg(scene && scene->presentation && scene->presentation->isInteracting ? 1 : 0));
+        }
+        // 每次保存后关闭裁剪文档：旧文档保持“当前”会阻断换源后的新文档绑定
+        // （Start 新建的文档源为空、追加请求永远不完成）。用户切换输入前同样会关闭旧文档。
+        if (auto* panel = GetModule("Crop")) {
+            try { panel->SendAction("CloseDocument", QJsonObject{}); } catch (const std::exception&) {}
+            const auto closed = [this]() {
+                auto* crop = GetModule("Crop");
+                if (!crop) return true;
+                crop->Observe();
+                const auto value = crop->GetObservedState()["documentId"].toString();
+                return value.isEmpty() || value == "0";
+            };
+            if (!waitUntil(closed, 30000)) note(QString("CROP_CLOSE_AFTER_SAVE timeout shape=%1 index=%2").arg(shape).arg(index));
+        }
         note(QString("CROP %1 #%2 FEEDBACK %3").arg(shape).arg(index).arg(GetFeedback()));
         noteStatus("CROP");
         logRois("CROP");
