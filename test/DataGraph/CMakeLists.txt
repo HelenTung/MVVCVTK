@@ -94,7 +94,7 @@ set_target_properties(mvvcvtk_roi_tests PROPERTIES
 add_test(NAME DataGraph.Roi COMMAND mvvcvtk_roi_tests)
 add_test(NAME DataGraph.RoiMaskArchive COMMAND mvvcvtk_roi_tests mask-archive)
 
-add_executable(mvvcvtk_roi_operation_tests RoiOperationsTests.cpp
+add_executable(mvvcvtk_roi_operation_tests RoiOperationsTests.cpp RoiTransformTests.cpp
     "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/RoiService.cpp"
     "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/RoiOperations.cpp"
     "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/RoiArchive.cpp"
@@ -107,6 +107,7 @@ target_compile_definitions(mvvcvtk_roi_operation_tests PRIVATE MVVCVTK_ROI_DIAGN
 SetTargetDefaults(mvvcvtk_roi_operation_tests)
 set_target_properties(mvvcvtk_roi_operation_tests PROPERTIES PROJECT_LABEL RoiOperationTests FOLDER "MVVCVTK/test/Automation/DataGraph")
 add_test(NAME DataGraph.RoiOperations COMMAND mvvcvtk_roi_operation_tests)
+add_test(NAME DataGraph.RoiTransform COMMAND mvvcvtk_roi_operation_tests transform)
 add_test(NAME DataGraph.RoiProcessingRegression COMMAND mvvcvtk_roi_operation_tests processing)
 add_test(NAME DataGraph.RoiCompressed COMMAND mvvcvtk_roi_operation_tests compressed)
 add_test(NAME DataGraph.RoiIslands COMMAND mvvcvtk_roi_operation_tests islands)
@@ -114,3 +115,22 @@ add_test(NAME DataGraph.RoiIndexEndpoints COMMAND mvvcvtk_roi_operation_tests en
 add_test(NAME DataGraph.RoiComponentSuccessors COMMAND mvvcvtk_roi_operation_tests successors)
 add_test(NAME DataGraph.RoiFinalClipping COMMAND mvvcvtk_roi_operation_tests clipping)
 add_test(NAME DataGraph.RoiIntegerRanges COMMAND mvvcvtk_roi_operation_tests integer-range)
+add_test(NAME DataGraph.RoiVgGrowth COMMAND mvvcvtk_roi_operation_tests vg-growth)
+add_test(NAME DataGraph.RoiVgShapes COMMAND mvvcvtk_roi_operation_tests vg-shapes)
+add_test(NAME DataGraph.RoiVgAdaptive COMMAND mvvcvtk_roi_operation_tests vg-adaptive)
+add_test(NAME DataGraph.RoiVgBoundary COMMAND mvvcvtk_roi_operation_tests vg-boundary)
+
+add_test(NAME DataGraph.RoiVgPresentation COMMAND mvvcvtk_roi_operation_tests vg-presentation)
+SetTestRuntime(DataGraph.RoiVgPresentation mvvcvtk_roi_operation_tests)
+
+add_test(NAME DataGraph.RoiVgAdaptiveScale COMMAND mvvcvtk_roi_operation_tests vg-adaptive-scale)
+SetTestRuntime(DataGraph.RoiVgAdaptiveScale mvvcvtk_roi_operation_tests)
+add_test(NAME DataGraph.RoiParallelWait COMMAND mvvcvtk_roi_operation_tests r16-parallel)
+SetTestRuntime(DataGraph.RoiParallelWait mvvcvtk_roi_operation_tests)
+add_test(NAME DataGraph.RoiRefinementAxisX COMMAND mvvcvtk_roi_operation_tests refine-axis x)
+add_test(NAME DataGraph.RoiRefinementAxisY COMMAND mvvcvtk_roi_operation_tests refine-axis y)
+add_test(NAME DataGraph.RoiRefinementAxisZ COMMAND mvvcvtk_roi_operation_tests refine-axis z)
+SetTestRuntime(DataGraph.RoiRefinementAxisX mvvcvtk_roi_operation_tests)
+SetTestRuntime(DataGraph.RoiRefinementAxisY mvvcvtk_roi_operation_tests)
+SetTestRuntime(DataGraph.RoiRefinementAxisZ mvvcvtk_roi_operation_tests)
+

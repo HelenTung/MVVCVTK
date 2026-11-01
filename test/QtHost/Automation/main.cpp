@@ -1,6 +1,8 @@
 // 测试用途：启动功能自动化测试，执行默认回归或指定 JSON 用例并导出记录。
 #include "App/TestWindow.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/UiText.h"
+#include "Data/RoiTypes.h"
 #include "TestCaseRunner.h"
 #include "ReportWorkflowTests.h"
 #include "ReportLargeTests.h"
@@ -61,6 +63,19 @@ bool IsBackgroundDesktop(const std::string& token)
 
 int main(int argc, char* argv[])
 {
+    // 纯文本映射不需要QApplication、窗口或GL上下文。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--roi-ui-text-only")==0){
+        try{
+            for(int code=1;code<=int(RoiError::DeadlineExceeded);++code){
+                const auto reason=Manual::GetRoiErrorText(code);
+                if(reason.isEmpty() || reason.contains("未知"))throw std::runtime_error("RoiError lacks a concrete UI reason");
+                QJsonObject record{{"module","Roi"},{"action","AdaptivePolygon"},{"status","Failed"},{"isTerminal",true},{"result",QJsonObject{{"error",code}}}};
+                if(!Manual::GetFlowText(record,false).contains(reason))throw std::runtime_error("integer-only ROI error missing from normal feedback");
+            }
+            if(!Manual::GetRoiErrorText(0).isEmpty() || !Manual::GetRoiErrorText(255).contains("255"))throw std::runtime_error("ROI success/unknown mapping is misleading");
+            std::cout<<"RoiUiText: 14 error mappings, success and unknown passed\n";return 0;
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
     bool background=false;std::string childDesktop;
     for(int i=1;i<argc;++i){
         background=background || std::strcmp(argv[i],"--background")==0;
@@ -88,6 +103,7 @@ int main(int argc, char* argv[])
     parser.addHelpOption();
     parser.addOption({"case", "执行指定的 JSON 用例文件", "path"});
     parser.addOption({"record", "导出自动化操作记录", "path"});
+    parser.addOption({"roi-implicit-begin-only", "仅验证ROI正式目标隐式开始与不适用图元拒绝"});
     parser.addOption({"capture-consistency-only", "仅验证四视图整组截图的绑定切换、重拍和保存失败"});
     parser.addOption({"capture-output", "四视图截图守卫的输出根目录，每次保留独立 attempt", "path"});
     parser.addOption({"report-spatial-only", "仅复跑完整 CSV 的空间配对阶段"});
@@ -116,6 +132,7 @@ int main(int argc, char* argv[])
     if(parser.isSet("background")){window.setAttribute(Qt::WA_ShowWithoutActivating,true);window.setWindowFlag(Qt::WindowDoesNotAcceptFocus,true);window.setWindowFlag(Qt::WindowTransparentForInput,true);}
     window.show();
     QMetaObject::invokeMethod(&window, [&] {
+        if(parser.isSet("roi-implicit-begin-only")){try{Manual::CheckRoiImplicitBegin(window);app.exit(0);}catch(const std::exception& error){std::cerr<<error.what()<<std::endl;app.exit(1);}return;}
         const auto result = parser.isSet("capture-consistency-only")
             ? Manual::StartCaptureConsistencyTest(window,parser.value("capture-output"),parser.value("record"))
             : Manual::StartTestCase(window, parser.value("case"), parser.value("record"), !parser.isSet("case"));

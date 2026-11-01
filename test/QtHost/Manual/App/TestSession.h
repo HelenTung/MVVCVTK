@@ -10,6 +10,11 @@ public:
     bool BuildSession(HostSessionConfig config);
     bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
     bool Stop();
+    // Owner-thread automation only: borrow the already attached test feature.
+    std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const {
+        for(const auto& feature:m_features)if(feature->GetFeatureId()==id)return feature;
+        return {};
+    }
     std::shared_ptr<VtkAppHostSession> GetSession() const { return m_session; }
 private:
     std::shared_ptr<VtkAppHostSession> m_session;

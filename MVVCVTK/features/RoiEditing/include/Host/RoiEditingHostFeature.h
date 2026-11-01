@@ -1,6 +1,7 @@
 #pragma once
 #include "Host/HostFeature.h"
 #include "Data/RoiTypes.h"
+#include "Render/Contracts/RenderEffect.h"
 #include <utility>
 
 struct RoiEditingConfig final {
@@ -9,7 +10,7 @@ struct RoiEditingConfig final {
 };
 enum class RoiEditingAction : std::uint8_t {
     Begin, SetDraft, Commit, Cancel, SetVisible, ApplySelection,
-    BeginOperation, SetOperation, ApplyOperation, CancelOperation, Undo, Redo, ShowRoi, SetMetadata, BeginDrawing, EndDrawing, CancelSave
+    BeginOperation, SetOperation, ApplyOperation, CancelOperation, Undo, Redo, ShowRoi, SetMetadata, BeginDrawing, EndDrawing, CancelSave, SetPresentation
 };
 enum class RoiDrawingMode : std::uint8_t { SliceContour, SliceBrush, ProjectedContour, VisibleBrush, Seed, SliceRectangle, SliceEllipse, SliceCircle, EditControlPoint };
 struct RoiEditingRequest final {
@@ -23,6 +24,7 @@ struct RoiEditingRequest final {
     std::optional<DataRevisionRef> roi;
     std::optional<RoiDrawingMode> drawing;
     std::optional<RoiOutputMode> output;
+    std::optional<RoiPresentationSettings> presentation;
 };
 enum class RoiDisplayStatus : std::uint8_t { Updating, Displayed, Empty, Failed };
 struct RoiEditingState final {
@@ -45,6 +47,7 @@ struct RoiEditingState final {
     RoiOutputMode output = RoiOutputMode::CreateNew;
     RoiOperationResult operation;
     std::vector<DataRevisionRef> visibleRois;
+    std::optional<RenderEffectState> volumeDisplay;
 };
 // 仓内可选编辑器；请求、VTK 交互和正常 Detach 均在 Host owner thread。
 // 草稿不是正式数据，只有 Commit 调用 Host ROI 事务；应用负责组合本 Feature。

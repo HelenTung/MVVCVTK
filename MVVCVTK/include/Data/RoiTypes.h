@@ -21,6 +21,8 @@ inline constexpr std::size_t roiNodeLimit = std::numeric_limits<std::uint32_t>::
 inline constexpr std::uint32_t roiSchemaVersion = 4;
 // 归档编码独立演进，不改变几何类型身份或算法参数指纹。
 inline constexpr std::uint32_t roiArchiveSchemaVersion = 5;
+// 只有携带节点局部源域的归档使用 v6；无约束的旧工作流仍导出 v5。
+inline constexpr std::uint32_t roiDomainArchiveSchemaVersion = 6;
 inline constexpr std::size_t roiChunkBytes = 8ULL * 1024 * 1024;
 inline constexpr std::array<double, 16> roiIdentityMatrix = {
     1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -28,7 +30,7 @@ inline constexpr std::string_view roiCatalogBinding = "session.roi.catalog";
 
 enum class RoiShape : std::uint8_t {
     Box, HalfSpace, MaskReference, Sphere, Cylinder, Ellipsoid,
-    Contour, ProjectedContour, Brush, VoxelSet, EllipticCylinder
+    Contour, ProjectedContour, Brush, VoxelSet, EllipticCylinder, RoundedRectangle, Cone
 };
 
 struct RoiVoxel final {
@@ -75,6 +77,11 @@ enum class RoiNodeKind : std::uint8_t {
     Empty, SourceDomain, Primitive, Union, Intersection, Difference
 };
 
+struct RoiRoundedRectangleParams final {
+    std::array<double,2> halfSize = {1,1}; // 局部XY半尺寸；localToSource可继续作仿射变换。
+    double radius = 0; // 局部圆角半径，0为矩形；不得超过较小半尺寸。
+};
+
 struct RoiPrimitive final {
     RoiShape shape = RoiShape::Box;
     // sourcePoint = localToSource * localPoint；Box 局部域为 [-1,1]^3。
@@ -85,7 +92,7 @@ struct RoiPrimitive final {
     // 同源同网格的精确掩码修订，非零为前景；不接受额外空间变换。
     std::optional<DataRevisionRef> mask;
     RoiBoundaryPolicy boundaryPolicy = RoiBoundaryPolicy::Closed;
-    // 曲面使用 origin 为中心、normal 为柱轴；球体 height 必须为 0。
+    // 曲面使用origin为中心、normal为轴；Cone底面在-height/2，顶点在+height/2，radius为底面半径。
     double radius = 0;
     double height = 0;
     // 轮廓局部 XY 平面，多环奇偶填充；深度沿局部 Z，包含端面。
@@ -99,6 +106,18 @@ struct RoiPrimitive final {
     std::shared_ptr<const RoiVoxelSet> voxels;
     // 空集合表示全部非零标签，非空时只选择这些固定标签。
     std::vector<std::uint64_t> labels;
+    // 缺省为局部[-1,1]^2的直角矩形；Z使用depth。非正方形可保持真正圆弧角。
+    std::optional<RoiRoundedRectangleParams> roundedRectangle;
+};
+
+// 自足的原源域快照。sourceToIndex 把本定义的物理坐标映射到冻结的源索引；
+// extent 是体素中心包络，validity 为空表示全有效，否则按 X/Y/Z 排列。
+// 内容摘要包括矩阵、extent 和 validity；不引用运行期数据修订或地址。
+struct RoiDomainConstraint final {
+    std::array<int,6> extent{};
+    std::array<double,16> sourceToIndex = roiIdentityMatrix;
+    std::vector<std::uint8_t> validity;
+    std::string contentDigest;
 };
 
 struct RoiNode final {
@@ -107,6 +126,8 @@ struct RoiNode final {
     // 二元节点只引用更早节点；叶节点两项必须为 0，最后节点是根。
     std::uint32_t left = 0;
     std::uint32_t right = 0;
+    // 仅约束本节点的值，组合时不能提升到整个定义。缺省为空，保留旧查询。
+    std::vector<RoiDomainConstraint> domainConstraints;
 };
 
 struct RoiDefinition final {
@@ -114,11 +135,20 @@ struct RoiDefinition final {
     std::vector<RoiNode> nodes;
 };
 
+enum class RoiBoundaryDisplay : std::uint8_t { Default, AllOnTop, Off };
+struct RoiPresentationSettings final {
+    bool volumeEnabled = false;
+    std::array<double,3> colour = {1.,.7,.15};
+    // 乘当前CT传递函数的采样不透明度，范围[0,1]；不是第二个体渲染器。
+    double opacityScale = 1;
+    RoiBoundaryDisplay boundary = RoiBoundaryDisplay::Default;
+};
 struct RoiMetadata final {
     std::string name;
     std::string group;
     std::string description;
     bool isArchived = false;
+    std::optional<RoiPresentationSettings> presentation;
 };
 
 struct RoiDescriptor final {
@@ -162,7 +192,8 @@ struct RoiResult final {
 enum class RoiSelectionMode : std::uint8_t { Replace, Add, Subtract, Intersect };
 enum class RoiOutputMode : std::uint8_t { UpdateTarget, CreateNew };
 enum class RoiBooleanOperation : std::uint8_t { Union, Intersection, Difference };
-enum class RoiMorphologyOperation : std::uint8_t { Dilate, Erode, Open, Close };
+enum class RoiMorphologyOperation : std::uint8_t { Dilate, Erode, Open, Close, Refinement, Smoothing };
+enum class RoiMorphologyKernel : std::uint8_t { Sphere, Box };
 enum class RoiRadiusUnit : std::uint8_t { Millimetres, Voxels };
 enum class RoiConnectivity : std::uint8_t { Faces, Full };
 enum class RoiComponentOperation : std::uint8_t { RemoveSmall, KeepLargest, KeepSelected, Split, FillHoles };
@@ -170,10 +201,21 @@ struct RoiBooleanParams final {
     RoiBooleanOperation operation = RoiBooleanOperation::Union;
     std::vector<DataRevisionRef> operands;
 };
+struct RoiRefinementParams final {
+    double searchDistanceMm = 1;
+    double gradientThreshold = 0; // 物理灰度梯度幅值；未找到可信边缘时保留原边界。
+};
+struct RoiSmoothingParams final {
+    double strength = 1; // Gaussian sigma，源网格体素单位；0精确保留初始定义。
+};
 struct RoiMorphologyParams final {
     RoiMorphologyOperation operation = RoiMorphologyOperation::Dilate;
     double radius = 0;
     RoiRadiusUnit unit = RoiRadiusUnit::Millimetres;
+    // 缺省保留球核；Box以Voxels表示索引轴立方体，以Millimetres表示源物理轴立方体。
+    std::optional<RoiMorphologyKernel> kernel;
+    std::optional<RoiRefinementParams> refinement;
+    std::optional<RoiSmoothingParams> smoothing;
 };
 struct RoiComponentParams final {
     RoiComponentOperation operation = RoiComponentOperation::RemoveSmall;
@@ -183,20 +225,62 @@ struct RoiComponentParams final {
     std::vector<std::uint32_t> labels;
     bool keepInput = true;
 };
-enum class RoiThresholdMode : std::uint8_t { Threshold, SeedGrow };
+enum class RoiThresholdMode : std::uint8_t { Threshold, SeedGrow, AdaptiveRectangle, AdaptivePolygon, AdaptiveLine, Crack };
+enum class RoiGrowMode : std::uint8_t { Static, Dynamic, Adaptive };
+struct RoiGrowSlice final {
+    unsigned axis = 2; // 源网格索引轴，不是世界坐标轴。
+    int index = 0;
+};
+struct RoiGrowParams final {
+    RoiGrowMode mode = RoiGrowMode::Static;
+    double tolerancePercent = 25; // 有效数据集灰度最大值减最小值的百分比，[0,100]。
+    std::optional<double> maximumRadiusMm; // 每个种子球的物理半径；缺省不限。
+    std::optional<RoiGrowSlice> slice; // 缺省3D；启用后种子必须在指定索引切片。
+    std::optional<DataRevisionRef> domain; // Stay in ROI；与请求自身input/target求交。
+    std::vector<DataRevisionRef> excludedRois; // Host冻结的可见ROI修订；不隐式读取可见性。
+    unsigned localRadiusVoxels = 1; // Adaptive在已生长区域中的局部立方邻域。
+};
+struct RoiAdaptiveParams final {
+    std::optional<RoiPrimitive> initialPrimitive; // 缺省读取请求input/target的单一绘制图元。
+    double isoValue = 0;
+    unsigned iterations = 16; // Rectangle边界剥离次数；0保留初始区域。
+    double voidSizeVoxels = 0; // Rectangle在搜索前闭合不超过该尺度的窄开口。
+    double searchDistanceMm = 1;
+    double edgeThreshold = 0; // 源物理坐标中的灰度梯度幅值。
+    double smoothing = 0; // [0,1]；1保持原控制折线，0完全采用梯度吸附。
+    double lineRadiusMm = .5;
+};
+enum class RoiCrackType : std::uint8_t { Planar, Linear, Free };
+struct RoiCrackParams final {
+    RoiCrackType type = RoiCrackType::Free;
+    double qualityThreshold = .5; // 项目归一化代价上限[0,1]，不是灰度或VG默认值。
+    std::optional<std::array<int,6>> indexBounds; // 源索引含端点限制框；缺省完整源域。
+    std::optional<DataRevisionRef> seedRoi; // 额外种子ROI；也可用请求种子或已有input/target。
+};
 struct RoiThresholdParams final {
     RoiThresholdMode mode=RoiThresholdMode::Threshold;
     std::array<double,2> range{};
-    std::vector<std::array<double,3>> seeds; // 连通生长的源物理坐标种子；阈值模式必须为空
+    std::vector<std::array<double,3>> seeds; // 连通生长的源物理坐标种子；Crack也可使用；Threshold/Adaptive模式必须为空
     RoiConnectivity connectivity = RoiConnectivity::Faces;
+    // 缺省保留旧SeedGrow的绝对range行为；启用后range不参与生长。
+    // 多种子按给定顺序独立生长后求并，参考统计不跨种子混合。
+    std::optional<RoiGrowParams> grow;
+    std::optional<RoiAdaptiveParams> adaptive;
+    std::optional<RoiCrackParams> crack;
 };
 struct RoiInvertParams final { std::optional<DataRevisionRef> domain; };
 struct RoiClearParams final {};
+enum class RoiTransformLabelPolicy : std::uint8_t { BinaryOne, PreserveSourceLabels };
+enum class RoiTransformGeometryPolicy : std::uint8_t { Legacy, ReencodeRepresentableV1 };
+enum class RoiTransformDomainPolicy : std::uint8_t { Legacy, InverseMappedSourceV1 };
 struct RoiTransformParams final {
     std::array<double,16> sourceToTarget = roiIdentityMatrix;
     std::optional<DataRevisionRef> targetSource;
     // 掩码或不能精确保留的几何必须由调用方显式选择按目标体素中心重采样。
     bool rasterize = false;
+    RoiTransformLabelPolicy labelPolicy = RoiTransformLabelPolicy::BinaryOne;
+    RoiTransformGeometryPolicy geometryPolicy = RoiTransformGeometryPolicy::Legacy;
+    RoiTransformDomainPolicy domainPolicy = RoiTransformDomainPolicy::Legacy;
 };
 enum class RoiMeshMode : std::uint8_t { Interior, Layer };
 struct RoiMeshParams final {
