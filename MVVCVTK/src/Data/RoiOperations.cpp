@@ -41,8 +41,11 @@ static std::atomic<bool> refineForceScan{false};
 static std::atomic<bool> meshRowSweepDisabled{false};
 // 关闭距离查询的 4 叉 QBVH：验证与二分 BVH 逐位一致。
 static std::atomic<bool> meshQuadTreeDisabled{false};
+// 关闭生长/Mesh 目标的包围盒裁剪：只用于围盒前后对拍。
+static std::atomic<bool> growBoxDisabled{false};
+static std::atomic<bool> meshTargetBoxDisabled{false};
 // 注入工作线程创建失败：验证等待计数与失败路径不会无限忙等/漏轮询。
-// site<0 表示所有并行段；0=RunParallelIndexed、1=精修阶段1、2=精修查询、3=mesh、4=裂纹。
+// site<0 表示所有并行段；0=RunParallelIndexed、1=精修阶段1、2=精修查询、3=mesh、4=裂纹行、5=裂纹分块 CCL。
 static std::atomic<bool> parallelThreadCreateFailure{false};
 static std::atomic<int> parallelThreadCreateFailureSite{-1};
 // 强制并行工作线程数（0=不强制），使注入/探针不依赖机器的核数。
@@ -201,7 +204,15 @@ template<class Body>
 void RunParallelIndexed(const RoiOperationRequest& request,std::size_t count,std::size_t maxWorkers,Body&& body){
     std::atomic<std::size_t> next{0};std::atomic<int> failure{0};std::atomic<bool> stop{false};std::atomic<std::size_t> finished{0};
     RoiOperationRequest threaded=request;threaded.getCancelled={};
-    const auto record=[&](RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));stop.store(true,std::memory_order_relaxed);};
+    std::mutex messageMutex;std::string failureMessage;
+    // 首次失败的错误码与具体消息一起保留：并行体里的 Require 消息不因并行为
+    // 统一文案（复核 F5），错误码与原串行路径一致。
+    const auto recordFailure=[&](RoiError error,const char* message){
+        int expected=0;
+        if(failure.compare_exchange_strong(expected,int(error)) && message){
+            std::lock_guard<std::mutex> lock(messageMutex);failureMessage=message;}
+        stop.store(true,std::memory_order_relaxed);};
+    const auto record=[&](RoiError error){recordFailure(error,nullptr);};
     const std::size_t workers=GetParallelWorkers(maxWorkers);
     const std::size_t expectedThreads=workers>1?workers-1:0;
     const auto worker=[&](std::size_t slot,bool mainThread){
@@ -212,7 +223,7 @@ void RunParallelIndexed(const RoiOperationRequest& request,std::size_t count,std
                 if(mainThread){CheckCancel(request);body(index,request,slot);}
                 else{if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};body(index,threaded,slot);}
             }
-        }catch(const Failure& e){record(e.error);}
+        }catch(const Failure& e){recordFailure(e.error,e.message);}
         catch(const std::bad_alloc&){record(RoiError::TooLarge);}
         catch(...){record(RoiError::InvalidRequest);}
         finished.fetch_add(1,std::memory_order_relaxed);
@@ -226,7 +237,11 @@ void RunParallelIndexed(const RoiOperationRequest& request,std::size_t count,std
     const int cancelled=WaitWorkersWithCancel(pool,finished,pool.size()+1,request,stop,failure);
     for(auto& thread:pool)thread.join();
     if(cancelled)ThrowParallelFailure(cancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded),"ROI operation failed.");
-    if(failure.load())ThrowParallelFailure(failure.load(),"ROI operation failed.");
+    if(failure.load()){
+        std::string message;
+        {std::lock_guard<std::mutex> lock(messageMutex);message=failureMessage;}
+        ThrowParallelFailure(failure.load(),message.empty()?"ROI operation failed.":message.c_str());
+    }
 }
 template<class Body>
 void RunParallelSlices(const RoiOperationRequest& request,std::int64_t firstZ,std::int64_t lastZ,std::size_t maxWorkers,Body&& body){
@@ -1485,6 +1500,9 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     }
     // 空盒只会让种子校验失败并报错，先把跨度收成 1 避免无符号下溢。
     for(int a=0;a<3;++a)if(growBox[a*2+1]<growBox[a*2])growBox[a*2+1]=growBox[a*2];
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+    if(growBoxDisabled.load(std::memory_order_relaxed))for(int a=0;a<6;++a)growBox[a]=grid.extent[a];
+#endif
     const std::size_t growDx=std::size_t(growBox[1]-growBox[0]+1),growDy=std::size_t(growBox[3]-growBox[2]+1),growDz=std::size_t(growBox[5]-growBox[4]+1);
     const std::size_t growVolume=growDx*growDy*growDz;
     const auto growOffset=[&](const Index& i){return std::size_t(i[0]-growBox[0])+growDx*(std::size_t(i[1]-growBox[2])+growDy*std::size_t(i[2]-growBox[4]));};
@@ -2255,13 +2273,16 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         for(std::size_t c=0;c<cclChunks;++c){const auto count=base+(c<extra?1:0);
             chunks[c].z0=zFirst+static_cast<std::int64_t>(start);chunks[c].z1=chunks[c].z0+static_cast<std::int64_t>(count)-1;start+=count;}
     }
-    const auto processChunk=[&](std::size_t index,const RoiOperationRequest& check){
+    std::atomic<std::uint64_t> totalRuns{0};
+    const auto processChunk=[&](std::size_t index,const RoiOperationRequest& check,const std::atomic<bool>& stop){
         auto& chunk=chunks[index];
         std::vector<std::vector<CrackRun>> prevRows(gy),curRows(gy);
         const auto findRoot=[&](std::uint32_t v){auto r=v;while(chunk.parent[r]!=r)r=chunk.parent[r];
             while(chunk.parent[v]!=v){const auto next=chunk.parent[v];chunk.parent[v]=r;v=next;}return r;};
         const auto unite=[&](std::uint32_t a,std::uint32_t b){a=findRoot(a);b=findRoot(b);if(a!=b)chunk.parent[b]=a;};
         for(std::int64_t z=chunk.z0;z<=chunk.z1;++z){
+            // 工作线程也按 z 片轮询共享停止标志（与 r16 的等待/取消口径一致，复核 F1）。
+            if(stop.load(std::memory_order_relaxed))return;
             CheckCancel(check);
             const auto* bits=predBits.data()+std::size_t(z-zFirst)*sliceWords;
             for(auto& row:curRows)row.clear();
@@ -2293,11 +2314,20 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
             if(z==chunk.z1)chunk.lastRows=curRows;
             prevRows.swap(curRows);
         }
+        // 全局 run 总数仍按 32 位拒绝（复核 F8）：块内局部 id 之外再核总量。
+        const auto prior=totalRuns.fetch_add(chunk.runs.size(),std::memory_order_relaxed);
+        if(prior+chunk.runs.size()>=std::numeric_limits<std::uint32_t>::max())
+            throw Failure{RoiError::TooLarge,"Crack run count exceeds 32-bit indices."};
     };
     {
         std::atomic<std::size_t> nextChunk{0};std::atomic<bool> chunkStop{false};std::atomic<int> chunkFailure{0};std::atomic<std::size_t> chunkFinished{0};
         RoiOperationRequest threaded=request;threaded.getCancelled={};
-        const auto recordChunkFailure=[&](RoiError error){int expected=0;chunkFailure.compare_exchange_strong(expected,int(error));chunkStop.store(true,std::memory_order_relaxed);};
+        std::mutex chunkMessageMutex;std::string chunkMessage;
+        const auto recordChunkFailure=[&](RoiError error,const char* message=nullptr){
+            int expected=0;
+            if(chunkFailure.compare_exchange_strong(expected,int(error)) && message){
+                std::lock_guard<std::mutex> lock(chunkMessageMutex);chunkMessage=message;}
+            chunkStop.store(true,std::memory_order_relaxed);};
         const auto worker=[&](bool mainThread){
             try{
                 for(;;){
@@ -2305,32 +2335,37 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
                     const auto index=nextChunk.fetch_add(1,std::memory_order_relaxed);if(index>=chunks.size())break;
                     if(mainThread)CheckCancel(request);
                     else if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
-                    processChunk(index,mainThread?request:threaded);
+                    processChunk(index,mainThread?request:threaded,chunkStop);
                 }
-            }catch(const Failure& e){recordChunkFailure(e.error);}
+            }catch(const Failure& e){recordChunkFailure(e.error,e.message);}
             catch(const std::bad_alloc&){recordChunkFailure(RoiError::TooLarge);}
             catch(...){recordChunkFailure(RoiError::InvalidRequest);}
             chunkFinished.fetch_add(1,std::memory_order_relaxed);
         };
         std::vector<std::thread> pool;pool.reserve(cclChunks>0?cclChunks-1:0);
         for(std::size_t w=1;w<cclChunks;++w){
-            if(InjectParallelThreadCreateFailure(4)){recordChunkFailure(RoiError::InvalidRequest);break;}
+            if(InjectParallelThreadCreateFailure(5)){recordChunkFailure(RoiError::InvalidRequest);break;}
             try{pool.emplace_back(worker,false);}catch(...){recordChunkFailure(RoiError::InvalidRequest);break;}}
         worker(true);
         const int chunkCancelled=WaitWorkersWithCancel(pool,chunkFinished,pool.size()+1,request,chunkStop,chunkFailure);
         for(auto& thread:pool)thread.join();
         if(chunkCancelled){int expected=0;chunkFailure.compare_exchange_strong(expected,chunkCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
         if(chunkFailure.load()){const auto code=static_cast<RoiError>(chunkFailure.load());
-            throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI crack segmentation failed."};}
+            std::string message;
+            {std::lock_guard<std::mutex> lock(chunkMessageMutex);message=chunkMessage;}
+            throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":(message.empty()?"ROI crack segmentation failed.":message.c_str())};}
     }
+    Require(totalRuns.load(std::memory_order_relaxed)<std::numeric_limits<std::uint32_t>::max(),RoiError::TooLarge,"Crack run count exceeds 32-bit indices.");
     // 块内根 → 全局连通分量编号（按块序、run 序确定，保证可复现）。
     std::vector<std::uint32_t> globalParent;
     {
         std::size_t totalComponents=0;
         for(auto& chunk:chunks){
+            CheckCancel(request);
             const auto count=chunk.runs.size();chunk.globalRoot.assign(count,0);
             std::vector<std::uint32_t> localToGlobal(count,std::numeric_limits<std::uint32_t>::max());
             for(std::size_t i=0;i<count;++i){
+                if(!(i&0xFFFFF))CheckCancel(request);
                 auto root=static_cast<std::uint32_t>(i);while(chunk.parent[root]!=root)root=chunk.parent[root];
                 auto v=static_cast<std::uint32_t>(i);while(chunk.parent[v]!=v){const auto next=chunk.parent[v];chunk.parent[v]=root;v=next;}
                 if(localToGlobal[root]==std::numeric_limits<std::uint32_t>::max()){
@@ -2357,6 +2392,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         }
     };
     for(std::size_t c=1;c<chunks.size();++c){
+        CheckCancel(request);
         const auto& leftRows=chunks[c-1].lastRows;const auto& rightRows=chunks[c].firstRows;
         for(std::size_t y=0;y<gy;++y){
             if(y<rightRows.size())joinBoundaryRows(leftRows[y],rightRows[y],c-1,c);
@@ -2367,13 +2403,15 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     std::vector<std::uint32_t> seedRoots;std::vector<std::uint8_t> chosen(globalParent.size(),0);
     for(const auto& chunk:chunks)for(const auto id:chunk.seedIds)seedRoots.push_back(findGlobal(chunk.globalRoot[id]));
     std::sort(seedRoots.begin(),seedRoots.end());seedRoots.erase(std::unique(seedRoots.begin(),seedRoots.end()),seedRoots.end());
-    for(std::size_t i=0;i<globalParent.size();++i)globalParent[i]=findGlobal(static_cast<std::uint32_t>(i));
+    for(std::size_t i=0;i<globalParent.size();++i){if(!(i&0xFFFFF))CheckCancel(request);globalParent[i]=findGlobal(static_cast<std::uint32_t>(i));}
     for(const auto root:seedRoots)chosen[globalParent[root]]=1;
     // ---- 输出：逐块按行拼接（run 已是极大区间，直接 AdoptRow），逐块释放 ----
     Cells result;
     for(auto& chunk:chunks){
+        CheckCancel(request);
         Cells block;std::int64_t rowY=0,rowZ=0;bool hasRow=false;Cells::Runs rowRuns;
         for(std::size_t k=0;k<chunk.runs.size();++k){
+            if(!(k&0xFFFFF))CheckCancel(request);
             const auto& r=chunk.runs[k];
             if(!chosen[globalParent[chunk.globalRoot[k]]])continue;
             const auto y=std::int64_t(r.y)+ey0;
@@ -3122,6 +3160,8 @@ double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Po
 void RoiOperationDiagnostics::SetRefineForceScan(bool value){refineForceScan.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetMeshRowSweepDisabled(bool value){meshRowSweepDisabled.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetMeshQuadTreeDisabled(bool value){meshQuadTreeDisabled.store(value,std::memory_order_relaxed);}
+void RoiOperationDiagnostics::SetGrowBoxDisabled(bool value){growBoxDisabled.store(value,std::memory_order_relaxed);}
+void RoiOperationDiagnostics::SetMeshTargetBoxDisabled(bool value){meshTargetBoxDisabled.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelThreadCreateFailure(bool value){parallelThreadCreateFailure.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(int site){parallelThreadCreateFailureSite.store(site,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelWorkerCountForTesting(std::size_t value){parallelWorkerOverride.store(value,std::memory_order_relaxed);}
@@ -3753,8 +3793,13 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         // 位图只按 target∩扫描范围分配；目标包围盒外的体素必不满足 GetContains，
                         // 因此与整卷位图逐体素等价。
                         const auto targetCells=GetCellExtent(grid,target->GetBounds());
-                        if(!targetCells)meshTargetEmpty=true;
-                        else{
+                        bool forceFull=false;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                        forceFull=meshTargetBoxDisabled.load(std::memory_order_relaxed);
+#endif
+                        if(forceFull)for(int a=0;a<6;++a)meshTargetExtent[a]=static_cast<std::int64_t>((*range)[a]);
+                        else if(!targetCells)meshTargetEmpty=true;
+                        else if(!forceFull){
                             for(int a=0;a<3;++a){meshTargetExtent[a*2]=std::max<std::int64_t>((*range)[a*2],(*targetCells)[a*2]);
                                 meshTargetExtent[a*2+1]=std::min<std::int64_t>((*range)[a*2+1],(*targetCells)[a*2+1]);
                                 if(meshTargetExtent[a*2+1]<meshTargetExtent[a*2])meshTargetEmpty=true;}
@@ -3878,7 +3923,11 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                                 if(slope==0){if(!(std::abs(dist0)<=bandLimit))noBand=true;else{blo=double(x0);bhi=double(x1);}}
                                 else{const double planeX=double(x0)-dist0/slope,half=bandLimit/std::abs(slope);blo=planeX-half;bhi=planeX+half;}
                                 if(noBand)continue;
+                                // 先判范围并夹到行附近再转 int64：half 在近平行平面下可能超出 int64，
+                                // 直接 cast 是 UB（复核 F2）。
+                                if(!(blo<=bhi))continue;
                                 if(bhi<double(x0)-2 || blo>double(x1)+2)continue;
+                                if(blo<double(x0)-2)blo=double(x0)-2;if(bhi>double(x1)+2)bhi=double(x1)+2;
                                 const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(blo-1.0)));
                                 const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(bhi+1.0))+1);
                                 if(start<end){bandEvents.push_back({start,ti,true,0,0});bandEvents.push_back({end,ti,false,0,0});}
@@ -3891,14 +3940,25 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                             const double planeOffset=Dot(q,rt.n);
                             const double planeReach=epsilon*rt.planeLength;
                             if(needParity){
-                                // 零距离候选：行与三角形平面的唯一交点（行贴近平面时整行回退）。
-                                if(std::abs(planeOffset)<=planeReach)coplanarRow=true;
-                                else if(rt.planeDenom!=0 && std::isfinite(rt.planeDenom)){
+                                // 零距离候选：行与三角形平面的交点附近整数 x；仅当交点附近的
+                                // 整数体素真的贴着平面（含一个索引的舍入余量）时整行回退零距离查询。
+                                // 这样覆盖“行中途进入容差带”的情形，又不会把普通平面穿行整行降级（复核 F3）。
+                                if(rt.planeDenom==0 || !std::isfinite(rt.planeDenom)){
+                                    if(std::abs(planeOffset)<=planeReach)coplanarRow=true;
+                                }else{
                                     const double planeX=double(x0)-planeOffset/rt.planeDenom;
                                     if(std::isfinite(planeX) && planeX>=double(x0)-1 && planeX<=double(x1)+1){
-                                        const double rounded=std::floor(planeX+0.5);
-                                        if(std::abs(planeX-rounded)<=1e-6 && rounded>=double(x0) && rounded<=double(x1))
-                                            zeros.push_back({static_cast<std::int64_t>(rounded),ti});}}
+                                        const double nearest=std::floor(planeX+0.5);
+                                        if(std::abs(planeX-nearest)<=1e-6 && nearest>=double(x0) && nearest<=double(x1))
+                                            zeros.push_back({static_cast<std::int64_t>(nearest),ti});
+                                        for(int delta=-1;delta<=1;++delta){
+                                            const double candidate=nearest+double(delta);
+                                            if(candidate<double(x0) || candidate>double(x1))continue;
+                                            const double offsetAt=planeOffset+(candidate-double(x0))*rt.planeDenom;
+                                            if(std::abs(offsetAt)<=planeReach){coplanarRow=true;break;}
+                                        }
+                                    }
+                                }
                             }
                             if(!rt.usable)continue;
                             const double u0=Dot(q,rt.h)/rt.det;
@@ -3919,10 +3979,14 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                             addLower(t0,rt.dt,true);
                             if(bad){events.push_back({x0,ti,true,x1+1,x1});events.push_back({x1+1,ti,false,0,0});continue;}
                             if(!feasible)continue;
-                            if(lo>hi){ // 退化：只把窄带作为不确定区
+                            if(lo>hi){ // 退化：只把窄带作为不确定区（先夹到行附近再 cast，复核 F2）
                                 if(!(lo-hi<=2e-6))continue;
-                                const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(hi-1e-6)));
-                                const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(lo+1e-6))+1);
+                                double degenerateLo=hi,degenerateHi=lo;
+                                if(std::isnan(degenerateLo)||std::isnan(degenerateHi))continue;
+                                if(degenerateHi<double(x0)-2 || degenerateLo>double(x1)+2)continue;
+                                if(degenerateLo<double(x0)-2)degenerateLo=double(x0)-2;if(degenerateHi>double(x1)+2)degenerateHi=double(x1)+2;
+                                const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(degenerateLo-1e-6)));
+                                const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(degenerateHi+1e-6))+1);
                                 if(start<end){events.push_back({start,ti,true,x1+1,x1});events.push_back({end,ti,false,0,0});}
                                 continue;}
                             if(hi<double(x0)-2 || lo>double(x1)+2)continue;
