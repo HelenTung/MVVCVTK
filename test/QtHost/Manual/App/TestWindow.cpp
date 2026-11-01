@@ -4738,11 +4738,14 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 }
             }
         }
+        QElapsedTimer stageClock;
+        stageClock.start();
         clickWidget(findChild<QPushButton*>("crop-preview"));
         // 页面内部按 500 ms 重试 Start/AppendExact/FinishEditing/BuildResult，各段上限 60 s；
         // 驱动侧等待必须覆盖整条重试链，否则会把“仍在重试”误判成不可发布。
         // 整卷（数亿体素）上预览与发布可能要数分钟，窗口按页面内部 10 分钟段重试上限放宽。
         waitUntil([this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); }, 600000);
+        const qint64 previewMs = stageClock.restart();
         const auto saveEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-save-roi"); return b && b->isEnabled(); };
         // 连续循环时上一轮视图可能尚未收口；确认被“请等待”拒绝时等待后重试。
         for (int attempt = 0; attempt < 6 && !saveEnabled(); ++attempt) {
@@ -4779,13 +4782,17 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             stuck = true;
             return false;
         }
+        const qint64 confirmMs = stageClock.restart();
         clickWidget(findChild<QPushButton*>("crop-save-roi"));
-        // 保存后的发布若长时间不结束，记录并终止后续步骤（避免整链无界等待）。
-        if (!waitUntil([this]() { auto* panel = GetModule("Crop"); return !panel || !panel->GetHasPending(); }, 90000)) {
+        // 保存后的发布若长时间不结束，记录并终止后续步骤（避免整链无界等待）。整卷发布按 10 分钟等待。
+        if (!waitUntil([this]() { auto* panel = GetModule("Crop"); return !panel || !panel->GetHasPending(); }, 600000)) {
             note(QString("CROP %1 #%2 PUBLISH-STUCK feedback=%3").arg(shape).arg(index).arg(GetFeedback()));
             stuck = true;
             return false;
         }
+        const qint64 publishMs = stageClock.restart();
+        note(QString("CROP_TIMING shape=%1 index=%2 preview_ms=%3 confirm_ms=%4 publish_ms=%5")
+            .arg(shape).arg(index).arg(previewMs).arg(confirmMs).arg(publishMs));
         pump(2000);
         if (const auto session = GetSession()) {
             const auto scene = session->GetSceneViewState({"primary-3d"});
