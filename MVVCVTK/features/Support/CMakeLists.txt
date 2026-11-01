@@ -8,6 +8,7 @@ target_sources(
     mvvcvtk_feature_support
     INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/FeatureOverlayBase.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/RenderFrameLifetime.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/SpatialMeshView.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/SpatialMeshMapper.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/AnalysisColorStyle.h"

@@ -659,7 +659,7 @@ void ModulePanel::RefreshWorkflow()
         if (session) {
             std::vector<std::pair<QString,ParameterEditor*>> roiFields;
             for (const auto* key : {"analysisRoi", "processingRoi", "protectionRoi", "qualityRoi",
-                "editRoi", "evaluationRoi", "inputRoi", "roi","domainRoi","operands"})
+                "editRoi", "evaluationRoi", "inputRoi", "roi","domainRoi","operands","stayRoi","excludedRois","seedRoi"})
                 if(auto* field=form.second->GetField(key))roiFields.emplace_back(key,field);
             if(roiFields.empty())continue;
             auto source = descriptor ? descriptor->dataRevision : DataRevisionRef{};

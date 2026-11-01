@@ -8,6 +8,9 @@
 // 测试用途：自动执行实际页面入口的合成回归或指定用例，验证中文分派、业务日志和生命周期。
 #include "TestCaseRunner.h"
 #include "Host/HostFeature.h"
+#if defined(MANUAL_ROI)
+#include "Host/RoiEditingHostFeature.h"
+#endif
 #include "BusinessWorkflowTests.h"
 #include "WorkbenchV1Tests.h"
 #include "App/TestWindow.h"
@@ -4105,6 +4108,90 @@ std::uint64_t ClickPreparedAction(ModulePanel* panel,const QString& action,int t
         "actual command dispatch preserves the requested module and action");
     return id;
 }
+void CheckRoiImplicitBegin(TestWindow& window)
+{
+#if defined(MANUAL_ROI)
+    Check(Wait([&]{return window.GetIsReady();}),"ROI implicit fixture window/session becomes ready");
+    const auto session=window.GetSession();Check(bool(session),"ROI implicit fixture has a Host session");
+    auto* panel=window.GetModule("Roi");Check(panel,"actual ROI module is compiled");
+    const auto feature=std::dynamic_pointer_cast<RoiEditingHostFeature>(window.GetTestFeature("roi-editing"));Check(bool(feature),"actual ROI editor is attached");
+    const auto reload=[&](bool zeroRas){
+        HostReloadRequest load;load.geometry.dimensions={9,9,9};load.geometry.spacing={1,1,1};
+        // LPS的[origin,origin+8]经XY翻转：origin=-8得到内部RAS原点0，origin=0得到-8。
+        load.geometry.origin=zeroRas?std::array<double,3>{-8,-8,0}:std::array<double,3>{0,0,0};
+        load.geometry.direction={1,0,0,0,1,0,0,0,1};load.voxels.assign(729,1.f);
+        load.metadata.source.kind=ImageSourceKind::Memory;load.metadata.identity.datasetId=zeroRas?"roi-implicit-zero":"roi-implicit-default";load.metadata.source.uri="memory://roi-implicit-begin";
+        bool loaded=false;HostResult completed;Check(session->SendRequest(std::move(load),[&](HostResult result){completed=std::move(result);loaded=true;}).status==HostAdmissionStatus::Accepted,"ROI implicit fixture reload admitted");
+        Check(Wait([&]{return loaded;}) && completed.isSucceeded,"ROI implicit fixture reload completed");
+        const auto source=session->GetImageDescriptor();Check(bool(source),"ROI implicit descriptor available");
+        const std::array<double,3> expectedOrigin=zeroRas?std::array<double,3>{0,0,0}:std::array<double,3>{-8,-8,0};
+        const std::array<double,9> expectedDirection{1,0,0,0,1,0,0,0,1};
+        if(source->origin!=expectedOrigin || source->direction!=expectedDirection)throw std::runtime_error(("RAS fixture premise mismatch: "+GetJsonText(QJsonObject{{"expectedOrigin",GetValues(expectedOrigin)},{"actualOrigin",GetValues(source->origin)},{"expectedDirection",GetValues(expectedDirection)},{"actualDirection",GetValues(source->direction)}})).toStdString());
+        Check(true,"fixture independently verifies the actual RAS origin/direction");
+        NavigateTool(window,"Roi");panel->Observe();Check(Wait([&]{return panel->GetObservedState()["isInputReady"].toBool();}),"actual reference view settled");return *source;
+    };
+    const auto makeBox=[&](const ImageDescriptor& source,bool translate){
+        RoiRequest create;create.metadata.name=translate?"index-box":"fixed-world-box";RoiPrimitive box;box.localToSource={2,0,0,4,0,2,0,4,0,0,2,4,0,0,0,1};
+        if(translate)for(int a=0;a<3;++a)box.localToSource[a*4+3]+=source.origin[a];
+        create.definition={source.dataRevision,{{RoiNodeKind::Primitive,box}}};const auto saved=session->SetRoi(create);Check(saved.error==RoiError::None && saved.roi,"formal Box creation succeeded");return *saved.roi;
+    };
+    const auto run=[&](DataRevisionRef ref,const QJsonValue& iterations,int low,int high,unsigned count,bool button){
+        Check(!feature->GetState().hasDraft,"implicit action starts with no draft");
+        panel->SetParameterPatch("AdaptiveRectangle",{{"roi",GetRefText(ref)},{"adaptiveIso",2.},{"outputMode","CreateNew"}});
+        if(button)panel->SetParameterPatch("AdaptiveRectangle",{{"adaptiveIterations",iterations}});panel->Observe();
+        Check(panel->GetObservedState()["disabled"].toObject()["AdaptiveRectangle"].toString().isEmpty(),"formal Box enables adaptive rectangle without a draft");
+        auto parameters=panel->GetActionParameters("AdaptiveRectangle");parameters["adaptiveIterations"]=iterations;
+        const auto id=button?Click(window,"Roi","AdaptiveRectangle"):panel->SendAction("AdaptiveRectangle",parameters);const auto preview=GetComplete(window,id,"PreviewReady");
+        const auto state=feature->GetState();Check(state.hasDraft && state.preview && state.operation.error==RoiError::None && state.operation.rois.size()==1,"real module action reached implicit Begin and backend operation");
+        RoiMaskRequest request;request.region.size={9,9,9};const auto mask=state.preview->GetMaskChunk(request);Check(mask.error==RoiError::None && mask.isComplete && mask.values.size()==729,"implicit backend mask extent is complete");
+        unsigned selected=0;bool exact=true;for(std::size_t i=0;i<mask.values.size();++i){const int x=int(i%9),y=int(i/9%9),z=int(i/81);const bool expected=low<=high && x>=low && x<=high && y>=low && y<=high && z>=low && z<=high;exact=exact && bool(mask.values[i])==expected;selected+=mask.values[i]!=0;}
+        Check(exact && selected==count && preview["result"].toObject()["error"].toInt(-1)==0,"implicit adaptive mask matches independent index-box truth");
+        GetComplete(window,Click(window,"Roi","Cancel"),"Succeeded");return mask.values;
+    };
+    const auto zero=reload(true);const auto aligned=makeBox(zero,true);
+    // [2,6]^3一层去边界后[3,5]^3，独立体素数3^3=27。
+    const auto canonical=run(aligned.revision,1,3,5,27,true);
+    run(aligned.revision,QString("1"),3,5,27,false);
+    run(aligned.revision,QString::number(UINT_MAX),1,0,0,false); // 最多3层后空，非跑UINT_MAX次。
+    run(aligned.revision,0,2,6,125,false);
+    run(aligned.revision,double(UINT_MAX),1,0,0,false);
+    for(const auto& invalid:QVector<QJsonValue>{-1,1.5,double(UINT_MAX)+1,QString("abc"),QString("4294967296")}){
+        auto parameters=panel->GetActionParameters("AdaptiveRectangle");parameters["adaptiveIterations"]=invalid;
+        const auto rejected=GetComplete(window,panel->SendAction("AdaptiveRectangle",parameters),"InvalidInput");
+        const auto state=feature->GetState();const unsigned draftCount=state.hasDraft?1:0,liveComputations=state.isComputing?1:0,admittedComputations=rejected["admission"].toObject()["isAccepted"].toBool()?1:0;
+        Check(rejected["result"].toObject()["message"].toString().contains("迭代次数"),"invalid iteration reports a parameter cause");
+        Check(draftCount==0 && liveComputations==0 && admittedComputations==0,"invalid iteration has zero draft, live computation and backend admission counts");
+        std::cout<<"RoiIterationReject "<<GetJsonText(QJsonObject{{"value",invalid}}).toStdString()<<" draft_count="<<draftCount<<" live_computations="<<liveComputations<<" admitted_computations="<<admittedComputations<<'\n';
+    }
+    const auto original=reload(false);const auto translated=makeBox(original,true);
+    const auto shifted=run(translated.revision,1,3,5,27,true);Check(canonical.size()==729 && shifted.size()==729,"translation comparison covers all 729 members");
+    for(std::size_t i=0;i<729;++i)if(canonical[i]!=shifted[i])throw std::runtime_error("translated member differs at index "+std::to_string(i));
+    Check(true,"source and shape translation preserves every one of the 729 mask members");
+    const auto fixed=makeBox(original,false);run(fixed.revision,1,1,0,0,true); // 世界[2,6]与源X/Y[-8,0]不相交，独立真值0。
+    panel->SetParameterPatch("AdaptiveRectangle",{{"roi",GetRefText(translated.revision)}});panel->Observe();
+    const auto backendReject=[&]{RoiThresholdParams params;params.mode=RoiThresholdMode::AdaptiveRectangle;params.adaptive=RoiAdaptiveParams{};
+        RoiEditingRequest request;request.action=RoiEditingAction::BeginOperation;request.operation=RoiOperationRequest{};request.operation->params=params;request.operation->output=RoiOutputMode::CreateNew;
+        Check(feature->SendRequest(request).error==RoiError::Pending,"backend remains the final independent authority");
+        Check(Wait([&]{return !feature->GetState().isComputing;}) && feature->GetState().operation.error==RoiError::UnsupportedRoi,"backend independently rejects the unsupported adaptive primitive/orientation");
+        Check(feature->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"backend rejection fixture cancelled");panel->Observe();};
+    std::array<double,3> center=original.origin;for(auto& x:center)x+=4;
+    GetComplete(window,Click(window,"Roi","Begin",{{"name","sphere-rejection"},{"shape","Sphere"},{"centerMM",GetValues(center)},{"radius",1.}}),"Succeeded");panel->Observe();
+    Check(!panel->GetObservedState()["disabled"].toObject()["AdaptiveRectangle"].toString().isEmpty(),"Sphere draft disables adaptive rectangle despite the valid formal Box parameter");
+    GetComplete(window,panel->SendAction("AdaptiveRectangle",panel->GetActionParameters("AdaptiveRectangle")),"Rejected");backendReject();
+    RoiRequest rotated;rotated.metadata.name="rotated-box";auto primitive=translated.definition.nodes.front().primitive;const auto c=std::sqrt(.5);primitive.localToSource[0]=primitive.localToSource[5]=2*c;primitive.localToSource[1]=-2*c;primitive.localToSource[4]=2*c;
+    rotated.definition={original.dataRevision,{{RoiNodeKind::Primitive,primitive}}};const auto saved=session->SetRoi(rotated);Check(saved.error==RoiError::None && saved.roi,"rotated formal Box fixture valid");
+    panel->SetParameterPatch("AdaptiveRectangle",{{"roi",GetRefText(saved.roi->revision)}});panel->Observe();
+    Check(!feature->GetState().hasDraft && panel->GetObservedState()["disabled"].toObject()["AdaptiveRectangle"].toString().contains("旋转"),"rotated formal Box is disabled before implicit Begin");
+    GetComplete(window,panel->SendAction("AdaptiveRectangle",panel->GetActionParameters("AdaptiveRectangle")),"Rejected");
+    RoiRequest draft;draft.action=RoiAction::SetGeometry;draft.expectedRoi=saved.roi->revision;draft.definition=saved.roi->definition;draft.metadata=saved.roi->metadata;
+    Check(feature->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"backend can open a legal rotated Box draft");backendReject();
+    Check(Wait([&]{return window.StopSession();}),"implicit fixture stops normally");
+    std::cout<<"RoiImplicitBegin: RAS origins0/-8 translated core=27 exact, fixed-world outside=0; numeric/string/UINT_MAX accepted; invalid counts rejected before backend; Sphere/rotated UI and backend agree\n";
+#else
+    (void)window;throw std::runtime_error("ROI module is not compiled");
+#endif
+}
+
 int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath, bool selfTest)
 {
     int result = 0,shutdownTimeoutMs=30000;

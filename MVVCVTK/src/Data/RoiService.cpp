@@ -29,13 +29,15 @@ CatalogView GetCatalog(const DataGraphSnapshot& graph)
 
 bool GetMetadataValid(const RoiMetadata& metadata) noexcept
 {
-    return !metadata.name.empty() && metadata.name.size()<=256
-        && metadata.group.size()<=256 && metadata.description.size()<=4096;
+    return !metadata.name.empty() && metadata.name.size()<=256 && metadata.group.size()<=256 && metadata.description.size()<=4096
+        && (!metadata.presentation || ((metadata.presentation->opacityScale>=0 && metadata.presentation->opacityScale<=1)
+            && (metadata.presentation->boundary==RoiBoundaryDisplay::Default || metadata.presentation->boundary==RoiBoundaryDisplay::AllOnTop || metadata.presentation->boundary==RoiBoundaryDisplay::Off)
+            && std::all_of(metadata.presentation->colour.begin(),metadata.presentation->colour.end(),[](double value){return value>=0 && value<=1;})));
 }
 
 bool GetMetadataEmpty(const RoiMetadata& metadata) noexcept
 {
-    return metadata.name.empty() && metadata.group.empty() && metadata.description.empty() && !metadata.isArchived;
+    return metadata.name.empty() && metadata.group.empty() && metadata.description.empty() && !metadata.isArchived && !metadata.presentation;
 }
 
 RoiResult GetFailure(RoiError error,const char* message)
@@ -185,7 +187,10 @@ RoiResult RoiService::SetRoiCommit(const RoiRequest& request,std::vector<DataRev
         else if (creates) catalog.entries.push_back({target,request.metadata});
         else {
             selected->geometry=target;
-            if (request.action==RoiAction::SetMetadata || (request.action==RoiAction::SetGeometry && !GetMetadataEmpty(request.metadata))) selected->metadata=request.metadata;
+            if (request.action==RoiAction::SetMetadata || (request.action==RoiAction::SetGeometry && !GetMetadataEmpty(request.metadata))) {
+                auto metadata=request.metadata;if(!metadata.presentation)metadata.presentation=selected->metadata.presentation;
+                selected->metadata=std::move(metadata);
+            }
         }
         std::sort(catalog.entries.begin(),catalog.entries.end(),[](const RoiCatalogEntry& a,const RoiCatalogEntry& b){return a.geometry.entityId<b.geometry.entityId;});
         const DataRevisionRef catalogRef=catalog.data ? DataRevisionRef{catalog.data->self.entityId,catalog.data->self.generation+1}

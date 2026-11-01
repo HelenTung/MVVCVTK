@@ -2,7 +2,8 @@ set(roiEditingHeaders include/Host/RoiEditingHostFeature.h)
 set(roiEditingStage "${CMAKE_CURRENT_BINARY_DIR}/mvvcvtk-source-api-include")
 ResetSdkStage("${roiEditingStage}")
 BuildSourceHeaders(roiEditingSourceHeaders "${CMAKE_CURRENT_SOURCE_DIR}" "${roiEditingStage}" ${roiEditingHeaders})
-add_library(roi_editing STATIC ${roiEditingHeaders} src/RoiEditingHostFeature.cpp)
+add_library(roi_editing STATIC ${roiEditingHeaders} src/RoiEditingHostFeature.cpp
+    src/RoiSparseProjectionGeometry.cpp src/RoiSparseProjectionView.cpp src/RoiVolumeEffect.h src/RoiVolumeEffect.cpp)
 add_library(MVVCVTK::RoiEditing ALIAS roi_editing)
 target_include_directories(roi_editing PUBLIC "$<BUILD_INTERFACE:${roiEditingStage}>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
