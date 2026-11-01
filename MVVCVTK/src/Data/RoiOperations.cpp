@@ -782,7 +782,16 @@ void TransformDistanceLine(std::uint16_t* data,std::size_t count,std::size_t str
     }
     for(std::size_t i=0;i<count;++i)data[i*stride]=output[i];
 }
-bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipDilate,const GridGeometry3D& grid,const RoiOperationRequest& request,Cells& result){
+// 开/闭两次 EDT 共用的工作区：窗口缓冲与逐线程临时量可复用，避免重复分配/清零。
+struct MorphEdtScratch final {
+    // 裸数组：窗口内容总会先被 fillSlice 写满，不需要 vector 的零初始化。
+    std::unique_ptr<std::uint16_t[]> xy;std::size_t xySize=0;
+    std::vector<std::vector<std::int64_t>> positions,starts,firstScratch,lastScratch;
+    std::vector<std::vector<std::uint16_t>> output,lineScratch;
+    std::vector<std::vector<Cells>> workerSlices;
+    std::size_t bufLo=0,bufHi=0;bool haveBuffer=false;
+};
+bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipDilate,const GridGeometry3D& grid,const RoiOperationRequest& request,Cells& result,MorphEdtScratch* scratch=nullptr){
     result=Cells{};if(cells.empty())return true;
     // low 以 (min,max) 成对保存 x/y/z。
     std::array<std::int64_t,6> low{INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN};
@@ -815,8 +824,9 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
     const std::uint16_t other=dilate?std::uint16_t(plan.cap):std::uint16_t(0);
     const std::size_t sliceCells=nx*ny;
     const std::size_t workers=GetParallelWorkers(16);
-    std::vector<std::vector<std::int64_t>> positions(workers),starts(workers);
-    std::vector<std::vector<std::uint16_t>> output(workers);
+    MorphEdtScratch localScratch;MorphEdtScratch& scratchState=scratch?*scratch:localScratch;
+    auto& positions=scratchState.positions;auto& starts=scratchState.starts;auto& output=scratchState.output;
+    if(positions.size()<workers){positions.resize(workers);starts.resize(workers);output.resize(workers);}
     const auto prepare=[&](std::size_t slot,std::size_t length){
         auto& p=positions[slot];auto& s=starts[slot];auto& o=output[slot];
         if(p.size()<length+2){p.resize(length+2);s.resize(length+2);o.resize(length);}
@@ -832,7 +842,9 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
     // 窗口已覆盖整个盒子时一次处理（含 nz≤2*zMargin+1 的退化情形），避免条带高为 1
     // 时每条带都重做整窗 z 变换；结果与条带切分无关。
     const std::size_t stripHeight=windowSlices==nz?nz:(windowSlices>2*zMargin?windowSlices-2*zMargin:1);
-    std::vector<std::uint16_t> xy(windowSlices*sliceCells);
+    const std::size_t xyNeed=windowSlices*sliceCells;
+    if(scratchState.xySize<xyNeed){scratchState.xy.reset(new std::uint16_t[xyNeed]);scratchState.xySize=xyNeed;}
+    auto* const xyBase=scratchState.xy.get();scratchState.haveBuffer=false;
     // 源行按 z 分桶，条带只取窗口内的行（Cells 行键为 (y,z)，不能按 z 连续迭代）。
     struct SourceRow final {std::int64_t y;const Cells::Runs* runs;};
     std::vector<std::vector<SourceRow>> rowsByZ(nz);
@@ -854,24 +866,24 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
             }
         }
     };
-    std::size_t bufLo=0,bufHi=0;bool haveBuffer=false;
+    std::size_t& bufLo=scratchState.bufLo;std::size_t& bufHi=scratchState.bufHi;bool& haveBuffer=scratchState.haveBuffer;
     const auto ensureWindow=[&](std::size_t lo,std::size_t hi){
         std::size_t firstZ=lo;
         if(haveBuffer && lo>=bufLo && lo<=bufHi && hi-lo+1<=windowSlices){
             const std::size_t shift=lo-bufLo;
             if(shift){
                 const std::size_t count=bufHi-bufLo+1;
-                std::memmove(xy.data(),xy.data()+shift*sliceCells,(count-shift)*sliceCells*sizeof(std::uint16_t));
+                std::memmove(xyBase,xyBase+shift*sliceCells,(count-shift)*sliceCells*sizeof(std::uint16_t));
                 bufHi=lo+(count-shift)-1;bufLo=lo;
             }
             if(hi<=bufHi)return;
             firstZ=bufHi+1;
         }else{bufLo=lo;bufHi=lo;haveBuffer=false;}
-        for(std::size_t z=firstZ;z<=hi;++z)fillSlice(z,xy.data()+sliceCells*(z-bufLo));
+        for(std::size_t z=firstZ;z<=hi;++z)fillSlice(z,xyBase+sliceCells*(z-bufLo));
         const std::size_t count=hi-firstZ+1;
         // X 轴只需两遍最近种子扫描（一维平方距离就是索引距离的平方）。
         RunParallelIndexed(request,count*ny,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t){
-            const std::size_t z=firstZ+line/ny,y=line%ny;auto* row=xy.data()+sliceCells*(z-bufLo)+nx*y;
+            const std::size_t z=firstZ+line/ny,y=line%ny;auto* row=xyBase+sliceCells*(z-bufLo)+nx*y;
             std::uint32_t d=plan.cap;
             for(std::size_t x=0;x<nx;++x){if(row[x]==0)d=0;else d=std::min(d+1,plan.cap);row[x]=static_cast<std::uint16_t>(d);}
             d=plan.cap;
@@ -881,14 +893,13 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
         });
         if(ny>1)RunParallelIndexed(request,count*nx,16,[&](std::size_t line,const RoiOperationRequest&,std::size_t slot){
             const std::size_t z=firstZ+line/nx,x=line%nx;prepare(slot,ny);
-            TransformDistanceLine(xy.data()+sliceCells*(z-bufLo)+x,ny,nx,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
+            TransformDistanceLine(xyBase+sliceCells*(z-bufLo)+x,ny,nx,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
         });
         bufHi=hi;haveBuffer=true;
     };
     const std::int64_t maximum=std::int64_t(plan.maximum);
-    std::vector<std::vector<std::uint16_t>> lineScratch(workers);
-    std::vector<std::vector<std::int64_t>> firstScratch(workers),lastScratch(workers);
-    std::vector<std::vector<Cells>> workerSlices(workers);
+    auto& lineScratch=scratchState.lineScratch;auto& firstScratch=scratchState.firstScratch;auto& lastScratch=scratchState.lastScratch;auto& workerSlices=scratchState.workerSlices;
+    if(lineScratch.size()<workers){lineScratch.resize(workers);firstScratch.resize(workers);lastScratch.resize(workers);workerSlices.resize(workers);}
     for(std::size_t s0=0;s0<nz;s0+=stripHeight){
         const std::size_t s1=std::min(nz,s0+stripHeight)-1;
         const std::size_t lo=s0>zMargin?s0-zMargin:0;
@@ -915,7 +926,7 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
             const auto flush=[&](std::size_t i){
                 if(last[i]>=first[i]){slices[i].InsertRun({first[i],worldY,boxLow[2]+std::int64_t(s0+i)},last[i]);first[i]=1;last[i]=0;}};
             for(std::size_t x=x0;x<x1;++x){
-                const auto* src=xy.data()+sliceCells*(lo-bufLo)+nx*yIndex+x;
+                const auto* src=xyBase+sliceCells*(lo-bufLo)+nx*yIndex+x;
                 for(std::size_t k=0;k<window;++k)line[k]=src[k*sliceCells];
                 TransformDistanceLine(line.data(),window,1,positions[slot].data(),starts[slot].data(),output[slot].data(),plan.cap);
                 const std::int64_t worldX=boxLow[0]+std::int64_t(x);
@@ -935,8 +946,8 @@ bool MorphEdt(const Cells& cells,const MorphEdtPlan& plan,bool dilate,bool clipD
     return true;
 }
 Cells ApplyMorph(const Cells& cells,const std::vector<Cells::Span>& kernel,const MorphEdtPlan& plan,bool dilate,bool clipDilate,
-    const GridGeometry3D& grid,const RoiOperationRequest& request){
-    if(plan.valid){Cells output;if(MorphEdt(cells,plan,dilate,clipDilate,grid,request,output))return output;}
+    const GridGeometry3D& grid,const RoiOperationRequest& request,MorphEdtScratch* scratch=nullptr){
+    if(plan.valid){Cells output;if(MorphEdt(cells,plan,dilate,clipDilate,grid,request,output,scratch))return output;}
     return Morph(cells,kernel,dilate,request);
 }
 // 只改变连通域提取期间的消费索引，区间数组保持有序且不搬移。
@@ -3370,8 +3381,8 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     switch (params.operation) {
                     case RoiMorphologyOperation::Dilate:cells=ApplyMorph(cells,kernel,plan,true,true,grid,request);break;
                     case RoiMorphologyOperation::Erode:cells=ApplyMorph(cells,kernel,plan,false,false,grid,request);break;
-                    case RoiMorphologyOperation::Open:cells=ApplyMorph(ApplyMorph(cells,kernel,plan,false,false,grid,request),kernel,plan,true,true,grid,request);break;
-                    case RoiMorphologyOperation::Close:cells=ApplyMorph(ApplyMorph(cells,kernel,plan,true,false,grid,request),kernel,plan,false,false,grid,request);break;
+                    case RoiMorphologyOperation::Open:{MorphEdtScratch scratch;cells=ApplyMorph(ApplyMorph(cells,kernel,plan,false,false,grid,request,&scratch),kernel,plan,true,true,grid,request,&scratch);break;}
+                    case RoiMorphologyOperation::Close:{MorphEdtScratch scratch;cells=ApplyMorph(ApplyMorph(cells,kernel,plan,true,false,grid,request,&scratch),kernel,plan,false,false,grid,request,&scratch);break;}
                     default:throw Failure{RoiError::InvalidRequest,"Invalid ROI morphology operation."};
                     }
                     cells=ClipSourceDomain(cells,*image,request);
