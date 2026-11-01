@@ -1,0 +1,330 @@
+// 测试用途：按原型字段描述渲染参数页；字段编辑经既有 ModulePanel 动作分派，不另建协议。
+#pragma once
+#include <array>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QHash>
+#include <QPair>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+#include <QWidget>
+#include <functional>
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QPushButton;
+class QScrollArea;
+class QToolButton;
+class QVBoxLayout;
+class QButtonGroup;
+class QHBoxLayout;
+namespace Manual {
+class ModulePanel;
+// 字段类型沿用原型 layout-schema：text/combo/modes/vector/matrix/reference/label/button/check。
+struct ProtoField {
+    QString id;
+    QString label;
+    QString type;
+    QString text;
+    QStringList values;
+    QList<QPair<QString, QString>> options;
+    int columns = 0;
+    QJsonObject when;
+    bool primary = false;
+    // 后端接线；action 为空表示当前构建无对应能力，按原型呈现为只读/禁用。
+    QString bindAction;
+    QString bindPath;
+    QString bindKind;
+    QJsonValue bindConstant;
+    // 文本控件显示中文状态、但协议仍需固定哨兵值时使用（如零件目标 selected）。
+    QString protocolValue;
+    bool applyOnChange = false;
+    bool disabled = false;
+    QString disabledReason;
+    QString placeholder;
+    QString kinds;
+    QString bindingKind;
+    // range 类型的滑杆范围与步长；text 仍保存当前数值。
+    double minimum = 0;
+    double maximum = 1;
+    double step = 0.001;
+    // matrix 字段的真实元素个数（3×3=9、4×4=16），由字段声明给出，不从默认文本推断。
+    int matrixCount = 0;
+    // 图册结构：同一非空 row 的字段横向并排；axisLabels 覆盖 vector 的 X/Y/Z 标签。
+    QString row;
+    QStringList axisLabels;
+    // 标签前的标记符号（原型用红色菱形标出会联动直方图的关键字段）。
+    QString leadingMark;
+    // 控件右侧的紧凑按钮；action 复用 openFile/localIdentity/dataRangeCenter/report/pickReference。
+    QString trailingButton;
+    QString trailingAction;
+    QString trailingConstant;
+    // 组合字段内的辅助输入（层号）与前后缀；只显示，不参与动作参数。
+    QString auxLabel;
+    QString auxText;
+    QString auxSuffix;
+    bool auxReadOnly = false;
+    // 切片位置行对应的数据轴（0..2）：层数、间距、原点、方向余弦取自当前输入数据。
+    int axisIndex = -1;
+    // range：输入在上、滑杆在下（切片灰度）；行内按钮左对齐（适配三维视图）。
+    bool sliderBelow = false;
+    // 滑杆取值域随输入数据的灰度范围变化：value=完整灰度范围，width=窗宽，center=窗位。
+    // 为空时使用 minimum/maximum 固定取值域。
+    QString rangeMode;
+    // 滑杆右侧/下方的补充说明（ISO 的“范围外”）。
+    QString sliderCaption;
+    bool alignLeft = false;
+    // 从属于上一项的子字段（如切片子项、参与测厚的标签）整体缩进显示。
+    bool indent = false;
+    // 分组内的整行主按钮（报告页“导出报告”），紧随上一字段并铺满可用宽度。
+    bool block = false;
+    // 控件最大宽度（像素），0 表示铺满。
+    int widthHint = 0;
+};
+struct ProtoGroup {
+    QString title;
+    bool collapsed = false;
+    QJsonObject when;
+    QVector<ProtoField> fields;
+    // 图册中从属于上一项的子块（切片子项、标签参与、检测阈值…）整体缩进，且不画分组分隔线。
+    bool indent = false;
+    // 组标题右侧的紧凑按钮（ROI 中心“使用数据范围”）。
+    QString trailingButton;
+    QString trailingAction;
+    QString trailingConstant;
+};
+struct ProtoFooter {
+    QString id;
+    QString label;
+    QString type;
+    bool primary = false;
+    QString action;
+    bool business = true;
+    QJsonObject extra;
+    QString disabledReason;
+    // 同一组的按钮横向并排；为空时纵向堆叠。
+    QString row;
+    // 原型中只在编辑态出现的按钮，初始不占位。
+    bool hidden = false;
+    // 空态提示（type=label）：requires 中任一字段为空时显示 errorText。
+    QStringList requires;
+    QString errorText;
+    // 悬停说明：不常驻显示，替代页脚上方的前置条件小字。
+    QString tooltip;
+    // 条件：模式/选项不匹配时隐藏提示，且 requires 不参与按钮可用性。
+    QJsonObject when;
+};
+struct ProtoPageSpec {
+    QString id;
+    QString title;
+    QVector<ProtoGroup> groups;
+    QVector<ProtoFooter> footer;
+    bool hasFooter = true;
+    // 需要先进入编辑态才能改参数的页（姿态）初始禁用参数区，footer 仍可点“编辑”。
+    bool bodyEnabled = true;
+};
+
+class PrototypePage final : public QWidget {
+public:
+    PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* parent = nullptr);
+    ModulePanel* GetPanel() const { return m_panel; }
+    QString GetPageId() const { return m_spec.id; }
+    QString GetTitle() const { return m_spec.title; }
+    void Refresh();
+    // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
+    void ReloadFromPanel();
+    // 姿态页：仅编辑态允许改参数，确认/取消后回到禁用态。
+    void SetBodyEnabled(bool enabled);
+    void SetGroupVisible(const QString& title, bool visible);
+    // 报告页摘要等只读文本由宿主更新。
+    void SetLabelText(const QString& fieldId, const QString& text);
+    // 模块完成/失败回执同步到页脚状态行（调用方负责已做中文摘要）。
+    void SetPanelFeedback(const QString& text, bool error);
+    // 截图钩子：把参数区滚动到指定字段，或展开折叠分组。
+    void ScrollToField(const QString& fieldId);
+    void SetGroupExpanded(const QString& title, bool expanded);
+    // 截图钩子：按用户输入路径写入字段并走同一提交/分派逻辑。
+    bool SetFieldText(const QString& fieldId, const QString& text);
+    bool SetFieldChecked(const QString& fieldId, bool checked);
+    bool SetSliceIndexValue(int axis, int index);
+    // 中央视图显隐只改界面，不影响工作输入、选择或业务状态。
+    std::function<void(const QString&, bool)> onViewVisible;
+    std::function<void(bool)> onSliceViewsVisible;
+    std::function<void()> onOpenReport;
+    void InsertHeaderWidget(QWidget* widget);
+protected:
+    void showEvent(QShowEvent* event) override;
+
+private:
+    ModulePanel* m_panel = nullptr;
+    ProtoPageSpec m_spec;
+    QVBoxLayout* m_outer = nullptr;
+    QScrollArea* m_scroll = nullptr;
+    QWidget* m_body = nullptr;
+    QVBoxLayout* m_bodyLayout = nullptr;
+    QWidget* m_footer = nullptr;
+    QVBoxLayout* m_footerLayout = nullptr;
+    QLabel* m_status = nullptr;
+    // 错误行只在用户触发校验/后端失败时短暂显示；成功与进度不写页脚。
+    int m_statusGeneration = 0;
+    QVBoxLayout* m_headerSlot = nullptr;
+    struct FieldWidgets {
+        QWidget* row = nullptr;
+        QWidget* control = nullptr;
+        QList<QWidget*> inputs;
+        QComboBox* combo = nullptr;
+        QButtonGroup* modes = nullptr;
+        QCheckBox* check = nullptr;
+        QLineEdit* text = nullptr;
+        QLineEdit* aux = nullptr;
+        QLabel* suffix = nullptr;
+        QPlainTextEdit* matrix = nullptr;
+        QVector<QLineEdit*> vector;
+        QLabel* label = nullptr;
+        QPushButton* button = nullptr;
+        // 多选零件列表与可增删种子行的容器（multiparts / seedrows）。
+        QWidget* listBody = nullptr;
+        QWidget* seedBody = nullptr;
+        QWidget* groupBody = nullptr;
+        QToolButton* groupToggle = nullptr;
+        QJsonObject when;
+        QString fieldId;
+    };
+    QVector<FieldWidgets> m_fields;
+    QVector<FieldWidgets> m_groups;
+    QHash<QString, QWidget*> m_groupByTitle;
+    QHash<QString, QJsonValue> m_values;
+    QHash<QString, QPushButton*> m_footerButtons;
+    QHash<QString, QLabel*> m_footerLabels;
+    QHash<QString, QVector<QPair<QString, QString>>> m_referenceChoices;
+    bool m_building = false;
+    // 姿态预览：确认时把位移/旋转合成的 4×4 目标姿态经 SetMatrix 提交，撤销沿同一历史回退。
+    std::array<double, 16> m_poseCommitted{};
+    std::array<double, 16> m_poseUndoBefore{};
+    bool m_poseHasUndo = false;
+    bool m_poseEditing = false;
+    std::array<double, 16> m_poseTarget{};
+    void SyncPoseCommitted();
+    // 切片位置行的几何来源：当前已发布数据的维度/间距/原点/方向余弦。
+    struct SliceAxisState {
+        int count = 0;
+        double spacing = 0.0;
+        double origin = 0.0;
+        double cosine = 0.0;
+        bool valid = false;
+        // 初值用哨兵，确保首次刷新（含无数据态）也会执行一次清空/禁用。
+        QString signature = QStringLiteral("<uninitialized>");
+    };
+    std::array<SliceAxisState, 3> m_sliceAxes{};
+    QString m_sliceFieldIds[3];
+    // 导入页几何与显示页灰度默认值只在数据变化时重写，避免覆盖用户的本次编辑。
+    QString m_importSignature;
+    QString m_scalarSignature;
+    // ROI 中心/全尺寸：以数据修订变化作为激活/切换判据；同一修订的刷新不重写。
+    QString m_roiRangeSignature;
+    void RefreshRoiDataRange();
+    // ROI 编辑/运算：目标选择、后端编辑会话与新建结果的业务顺序编号。
+    QString m_roiEditTarget;
+    QString m_roiEditPanelSeen;
+    bool m_roiEditActive = false;
+    bool m_roiEditRequested = false;
+    bool m_roiEditSettled = false;
+    bool m_roiEditFailed = false;
+    bool m_roiSyncQueued = false;
+    bool m_roiOperationPending = false;
+    QString m_roiExpressionAuto;
+    QString RoiFieldRef(const QString& id) const;
+    void ResetRoiSession();
+    void QueueRoiSync();
+    void SyncRoiEditTarget();
+    void SendRoiEdit(const QString& ref);
+    void SaveRoiEdit();
+    void StartRoiOperation(const QString& action, const QJsonObject& params,
+        const QString& resultName, const QString& editRef);
+    void CommitRoiOperation(const QString& resultName);
+    bool RunRoiOperation();
+    void SyncRoiExpression();
+    QString NextRoiResultName(const QString& base) const;
+    // 对齐页“打开参考文件…”选中的参考文档路径；开始对齐时先导入该文档。
+    QString m_referenceDocumentPath;
+    // 孔隙检测阈值的三种表示（比例/绝对值/滑杆）共享同一取值；记录最后编辑源。
+    QString m_gapThresholdMode = "DataRangeRatio";
+    void SyncGapThreshold(const QString& sourceField);
+    void SyncGapThresholdFromSlider(int position);
+    // 孔隙结果目录：正式结果集引用、当前分页偏移与目录总对象数。
+    QString m_gapResultRef;
+    int m_gapPageOffset = 0;
+    qulonglong m_gapPageTotal = 0;
+    QString m_gapPageSignature;
+    QString m_gapCatalogSignature;
+    void RefreshGapCatalog();
+    void RefreshGapDefects(int offset);
+    void UpdateGapPager();
+    // 零件目录派生控件：目标零件选择器、多选零件列表。
+    QString m_partCatalogSignature;
+    void RefreshPartCatalog();
+    void SyncPartListValues();
+    // 种子行序列化/反序列化（seedrows）。
+    void AddSeedRow(const QString& fieldId, QWidget* body, QLineEdit* hidden, bool split,
+        const QStringList& values = {});
+    void SyncSeedRows(const QString& fieldId);
+    bool SetSeedRows(const QString& fieldId, const QString& text);
+    // 裁切页的精确几何阶段：预览节点确认后才能发布，发布后才能保存 ROI。
+    bool m_cropPreviewReady = false;
+    bool m_cropConfirmed = false;
+    // 预览的 Start/AppendExact 在视图收口期间同样会被拒绝；自动重试并阻止重复点击。
+    bool m_cropPreviewing = false;
+    int m_cropPreviewGeneration = 0;
+    // 确认请求在视图收口期间会被拒绝；保持置灰并在空闲后自动重试，避免重复点击。
+    bool m_cropConfirming = false;
+    // 参数收集发现契约不符（如方向矩阵维度或数值非法）时阻止本次提交，不能静默丢弃字段后继续发送。
+    mutable bool m_collectInvalid = false;
+    // ROI 保存的短时重复触发去重（定位重复 Begin）。
+    qint64 m_lastRoiSaveMs = 0;
+    // 零件编辑：只有候选就绪后才允许应用修改。
+    bool m_partPreviewReady = false;
+    void InvalidateCropStage();
+    void UpdateCropStage();
+    bool SendCropPreview();
+    void SendCropConfirm();
+    void SendCropSaveRoi();
+    bool m_grayRowsBound = false;
+    void UpdateSliceGeometry();
+    void UpdateImportGeometry();
+    void SetSliceIndex(int axis, int index);
+    void SetSliceWorld(int axis, const QString& text);
+    void DispatchSlice(int axis);
+    void BuildField(QVBoxLayout* layout, const ProtoField& field, const QJsonObject& groupWhen, FieldWidgets& out);
+    void BuildFieldRow(QVBoxLayout* layout, const QVector<const ProtoField*>& fields, const QJsonObject& groupWhen);
+    void BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, const QString& label, const QString& action,
+        const QString& constant);
+    void UpdateFooterState();
+    void SetVectorValue(const QString& fieldId, const QJsonArray& values);
+    bool FieldEmpty(const QString& fieldId) const;
+    QWidget* BuildGroup(QVBoxLayout* layout, const ProtoGroup& group);
+    void ConnectField(const ProtoField& field, FieldWidgets& widgets);
+    QJsonValue FieldValue(const ProtoField& field, const FieldWidgets& widgets) const;
+    void SetFieldValue(const ProtoField& field, FieldWidgets& widgets, const QJsonValue& value);
+    void UpdateConditions();
+    bool MatchesWhen(const QJsonObject& when) const;
+    void UpdateDynamicRanges();
+    void RefreshReferences();
+    void ApplyField(const ProtoField& field, bool dispatch);
+    // 单个显示字段直接下发目标视图，避免把互斥的 Set 字段一起提交。
+    void SendViewSet(const QJsonObject& params);
+    void SendSliceAxes(bool visible);
+    void UpdatePoseScalarRange();
+    void UpdatePosePreview();
+    void ResetPoseDraft();
+    void FillPoseCenter();
+    void SendFooter(const ProtoFooter& button);
+    void SendAction(const QString& action, bool business, const QJsonObject& extra = {});
+    QJsonObject Collect(const QString& action, bool visibleOnly) const;
+    bool IsFieldActive(const ProtoField& field) const;
+    void SetStatus(const QString& text, bool error = false) const;
+    QString ResolveReferenceOptions(const ProtoField& field, QList<QPair<QString, QString>>& options);
+};
+}

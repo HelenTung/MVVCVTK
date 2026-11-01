@@ -42,6 +42,12 @@ QJsonObject Statistics(const ThicknessSnapshot& result)
         reasonCounts[reasons[index]] = QString::number(s.reasonCounts[index]);
         reasonAreas[reasons[index]] = s.reasonAreas[index];
     }
+    std::size_t belowRegionCount = 0, aboveRegionCount = 0;
+    double belowRegionArea = 0.0, aboveRegionArea = 0.0;
+    for (const auto& region : result.regions) {
+        if (region.isBelowLower) { ++belowRegionCount; belowRegionArea += region.area; }
+        else { ++aboveRegionCount; aboveRegionArea += region.area; }
+    }
     return {{"result", GetRefText(result.result)}, {"isCurrent", result.isCurrent},
         {"source",GetRefText(result.archive.input.source)},{"labels",GetRefText(result.archive.input.labels)},
         {"mesh",GetRefText(result.archive.input.mesh)},
@@ -53,6 +59,9 @@ QJsonObject Statistics(const ThicknessSnapshot& result)
         {"coverage", s.coverage}, {"minimum", s.minimum ? QJsonValue(*s.minimum) : QJsonValue()},
         {"minimumSampleIndex", s.minimumSample ? QJsonValue(QString::number(*s.minimumSample)) : QJsonValue()},
         {"maximum", s.maximum ? QJsonValue(*s.maximum) : QJsonValue()}, {"mean", s.mean ? QJsonValue(*s.mean) : QJsonValue()},
+        {"evaluationLower", result.archive.evaluation.lower}, {"evaluationUpper", result.archive.evaluation.upper},
+        {"belowRegionCount", QString::number(belowRegionCount)}, {"aboveRegionCount", QString::number(aboveRegionCount)},
+        {"belowRegionArea", belowRegionArea}, {"aboveRegionArea", aboveRegionArea},
         {"regionCount", QString::number(result.regions.size())}, {"reasonCounts", reasonCounts}, {"reasonAreas", reasonAreas}};
 }
 ThicknessEvaluation Evaluation(const QJsonObject& p)

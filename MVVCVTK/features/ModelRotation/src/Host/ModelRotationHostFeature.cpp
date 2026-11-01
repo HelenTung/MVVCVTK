@@ -155,6 +155,19 @@ public:
             Math::GetWorldPoint(state.modelToWorld, *center)) : std::nullopt;
     }
 
+    static bool GetMatrixValid(const Math::Matrix& matrix)
+    {
+        // 与姿态端口一致：全部有限，末行 0,0,0,1；可逆性由端口再次校验。
+        for (const auto value : matrix) if (!std::isfinite(value)) return false;
+        return matrix[12] == 0.0 && matrix[13] == 0.0
+            && matrix[14] == 0.0 && matrix[15] == 1.0;
+    }
+    static bool IsValid(const ModelRotationRequest& request)
+    {
+        if (request.action != ModelRotationAction::SetMatrix) return true;
+        return request.modelToWorld && GetMatrixValid(*request.modelToWorld);
+    }
+
     bool StartNext()
     {
         if (m_requests.empty() || m_token || m_gesture) return true;
@@ -171,6 +184,10 @@ public:
         const bool isUndo = queued.request.action == ModelRotationAction::Undo;
         if (isUndo) {
             if (!m_history.empty()) matrix = m_history.back().before.modelToWorld;
+        }
+        else if (queued.request.action == ModelRotationAction::SetMatrix) {
+            // 4×4 入口：请求携带绝对 modelToWorld，不再由轴/角度派生。
+            matrix = queued.request.modelToWorld;
         }
         else {
             const auto rotation = Math::GetAxisRotation(
@@ -207,13 +224,15 @@ public:
     {
         const auto state = m_port->GetTransformState();
         if (!state || !GetDataRevisionRefValid(state->dataRevision)) return false;
+        if (!IsValid(request)) return false;
         if (request.action == ModelRotationAction::Rotate) {
             const auto rotation = Math::GetAxisRotation(request.worldAxis, request.angleDeg);
             const auto center = request.worldCenter ? request.worldCenter : GetCenter(*state);
             if (!rotation || !center
                 || !Math::GetRotatedMatrix(state->modelToWorld, *center, *rotation)) return false;
         }
-        else if (m_history.empty() && !m_token && m_requests.empty()) return false;
+        else if (request.action == ModelRotationAction::Undo
+            && m_history.empty() && !m_token && m_requests.empty()) return false;
         // 不以固定请求数量设门槛；真实分配失败发生在接纳前。
         try { m_requests.push_back({ request, *state, std::move(completion) }); }
         catch (const std::bad_alloc&) { return false; }
@@ -491,8 +510,10 @@ ModelRotationAdmission ModelRotationHostFeature::SendRequest(const ModelRotation
     const auto keepAlive = weak_from_this().lock();
     if (!m_impl->SetCompletion()) return {ModelRotationAdmissionStatus::Unavailable, 0};
     if (request.action != ModelRotationAction::Rotate
+        && request.action != ModelRotationAction::SetMatrix
         && (request.angleDeg != 0 || request.worldCenter
             || request.worldAxis != std::array<double,3>{0,0,1})) return {};
+    if (!m_impl->IsValid(request)) return {ModelRotationAdmissionStatus::InvalidRequest, 0};
     if (!m_impl->m_nextRequestId) return {ModelRotationAdmissionStatus::Unavailable, 0};
     const auto requestId = m_impl->m_nextRequestId++;
     ModelRotationHostFeature::Impl::Completion completion{requestId, std::move(onComplete)};
@@ -511,6 +532,7 @@ ModelRotationAdmission ModelRotationHostFeature::SendRequest(const ModelRotation
         return {ModelRotationAdmissionStatus::Accepted, requestId};
     case ModelRotationAction::Undo:
     case ModelRotationAction::Rotate:
+    case ModelRotationAction::SetMatrix:
         if (!m_impl->SendQueued(request, std::move(completion))) return {};
         return {ModelRotationAdmissionStatus::Accepted, requestId};
     }

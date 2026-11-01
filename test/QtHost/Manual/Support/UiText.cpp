@@ -169,12 +169,18 @@ QString GetActionText(const QString& module, const QString& action)
         {"MeasurementSelection", "读取有效计量选区"},
         {"ReadMeasurementSelection", "查看计量选区编号"}, {"CancelRead", "取消读取或导出"},
         {"Ring", "环形伪影校正"}, {"Diffusion", "扩散滤波"}, {"Combined", "环形校正与扩散滤波"},
-        {"SetEnabled", "设置旋转启用状态"}, {"Rotate", "旋转模型"},
+        {"SetEnabled", "设置旋转启用状态"}, {"Rotate", "旋转模型"}, {"SetMatrix", "设置姿态矩阵"},
         {"ExportSequentialPlanesTemplate", "导出顺序平面对齐模板"}, {"ExportPlaneTwoHolesTemplate", "导出一面两孔对齐模板"},
         {"ExportRpsTemplate", "导出参考点系统对齐模板"}, {"ExportConstrainedBestFitTemplate", "导出约束最佳拟合模板"},
         {"ImportReference", "导入名义参考"}, {"SaveRecipe", "保存对齐方案"}, {"Activate", "应用对齐结果"},
         {"Deactivate", "停用对齐结果"}, {"ExportArchive", "导出对齐归档"}, {"Restore", "恢复对齐归档"}, {"Result", "查看对齐结果"}};
-    return specific.value(module + "." + action, labels.value(action, action));
+    const auto specificText = specific.value(module + "." + action);
+    if (!specificText.isEmpty()) return specificText;
+    const auto text = labels.value(action);
+    if (!text.isEmpty()) return text;
+    for (const QChar ch : action)
+        if (ch.isLetter() && ch.unicode() < 128) return "执行操作";
+    return action;
 }
 QString GetParameterSectionText(const QString& module, const QString& action)
 {
@@ -484,6 +490,21 @@ QString GetParameterGroup(const QString& module, const QString& key)
     if (module == "Part" && QStringList{"name", "colorRGBA", "isSelected", "isReviewed"}.contains(key)) return "零件属性";
     return "算法参数";
 }
+namespace {
+// 后端原文只进日志/诊断面板；界面只显示含中文的简明消息。
+bool IsUserFacingMessage(const QString& text)
+{
+    if (text.isEmpty() || text.size() > 160) return false;
+    bool hasCjk = false;
+    for (const QChar ch : text)
+        if (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF) { hasCjk = true; break; }
+    if (!hasCjk) return false;
+    const auto lower = text.toLower();
+    for (const auto* token : {"=", "bytes", "ms=", "revision", "token", "binding", "peakworking", "labelbytes"})
+        if (lower.contains(QString::fromLatin1(token))) return false;
+    return true;
+}
+}
 QString GetFlowText(const QJsonObject& record,bool detailed)
 {
     const auto module = record["module"].toString();
@@ -511,20 +532,25 @@ QString GetFlowText(const QJsonObject& record,bool detailed)
             {"InspectGeometry","尺寸检测完成"},{"InspectSection","截面检测完成"},{"InspectPair","双几何检测完成"},{"EvaluateSurface","表面偏差检测完成"},{"EvaluateVoxelVolume","体素体积统计完成"},
             {"Deactivate", "对齐结果已停用"}, {"Restore", "归档方案已恢复，下一步重新求解"}, {"Visibility", "结果可见性已设置"}};
         parts << completed.value(action, "对齐操作完成");
-    } else parts << statuses.value(status, status);
+    } else parts << statuses.value(status, "操作状态已更新");
     const auto result = record["result"].toObject();
     for (const auto* key : {"message", "error", "hint"}) {
-        if (result[key].isString() && !result[key].toString().isEmpty()) parts << result[key].toString().simplified().left(300);
+        if (!result[key].isString() || result[key].toString().isEmpty()) continue;
+        const auto text = result[key].toString().simplified();
+        if (QString::fromLatin1(key) == "message" && !detailed && !IsUserFacingMessage(text)) continue;
+        parts << text.left(detailed ? 2000 : 160);
     }
     if (record["isTerminal"].toBool()) {
         for (const auto& field : QVector<std::pair<QString, QString>>{{"partCount", "零件数"}, {"pointCount", "网格点数"},
-            {"points", "网格点数"}, {"objectCount", "对象数"}, {"voidVolumeMM3", "孔隙体积（mm³）"}, {"porosityRatio", "孔隙率"},
+            {"points", "网格点数"}, {"objectCount", "对象数"}, {"surfaceAreaMM2", "表面积 / mm²"},
+            {"surfaceVolumeMM3", "体积 / mm³"}, {"voidVolumeMM3", "孔隙体积（mm³）"}, {"porosityRatio", "孔隙率"},
             {"previewId", "候选编号"}, {"errorCode", "错误码"}, {"failureReason", "失败原因码"}}) {
             const auto value = result[field.first];
             if(!detailed && (field.first=="errorCode" || field.first=="failureReason" || field.first=="previewId"))continue;
-            if (value.isString() && !value.toString().isEmpty()) parts << field.second + "=" + value.toString();
+            const auto separator = detailed ? QStringLiteral("=") : QStringLiteral(" ");
+            if (value.isString() && !value.toString().isEmpty()) parts << field.second + separator + value.toString();
             else if (value.isDouble() && ((!field.first.contains("Code") && field.first != "failureReason") || value.toDouble() != 0))
-                parts << field.second + "=" + QString::number(value.toDouble(), 'g', 8);
+                parts << field.second + separator + QString::number(value.toDouble(), 'g', 8);
         }
         if (module == "Artifact" && status == "Published") parts << "可选择“使用校正数据”切换当前输入";
         if (module == "Crop" && status == "Published") parts << "可选择“使用裁剪结果”切换当前输入";

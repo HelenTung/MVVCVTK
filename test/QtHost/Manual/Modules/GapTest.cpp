@@ -137,9 +137,11 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
                 {{"requestId", QString::number(admission.requestId)}, {"admission", static_cast<int>(admission.status)}});
         }, exit ? TestPolicy::Stop : TestPolicy::View);
     panel->onStop = [panel] { panel->SendAction("Exit", {}); };
-    panel->AttachAction("Defects",{{"pageOffset","0"}},[panel,feature,listRange,listedReader](auto id,const auto& p) {
+    panel->AttachAction("Defects",{{"pageOffset","0"},{"result",""}},[panel,feature,listRange,listedReader](auto id,const auto& p) {
         const auto state=feature->GetState();auto* widget=panel->GetStatisticsWidget();const auto offset=GetId(p["pageOffset"]);
-        const auto ref=offset?GetRef(widget->property("defectResult").toString()):state.resultSet;
+        // 原型结果目录选择：显式 result 可读取会话内任意正式结果集；空值保持当前结果语义。
+        const auto requestedResult=GetText(p,"result");
+        const auto ref=!requestedResult.isEmpty()?GetRef(requestedResult):(offset?GetRef(widget->property("defectResult").toString()):state.resultSet);
         const auto reader=*listedReader&&(*listedReader)->GetMetadata().result==ref?*listedReader:feature->GetResultReader(ref);
         if(!reader)throw std::invalid_argument("所选正式孔隙结果不可读，请显式刷新目录首页");
         *listedReader=reader;const auto source=reader->GetMetadata().source;

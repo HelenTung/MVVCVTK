@@ -62,6 +62,8 @@ public:
         TestPolicy policy = TestPolicy::Change, bool exitTools = false);
     using Completion = std::function<void(const QString&, const QJsonObject&)>;
     std::uint64_t SendAction(const QString& name, const QJsonObject& params, Completion onComplete = {});
+    // 参数清单导出：json 保持既有结构，csv 由前端把参数对象扁平化为表格。
+    bool ExportParameters(const QString& action, const QString& path, const QString& format);
     void SetComplete(std::uint64_t id, const QString& status, QJsonObject result = {});
     void SetAdmission(std::uint64_t id, bool accepted, QJsonObject raw = {});
     // 同步启动；忙或配置非法时抛异常，不调用 onSucceeded。任务期限在此冻结。
@@ -89,6 +91,8 @@ public:
     BusinessStatistics* GetGrayStatisticsWidget() const { return m_grayStatistics; }
     void RefreshStatistics();
     void RefreshGrayStatistics();
+    // 直方图“显示 ISO”标线的统一提交点；只有显示页持有对应的 Set 链。
+    void ApplyDisplayIso(double value);
     void ShowSources(DataRevisionRef root);
     QString GetName() const { return m_name; }
     QString GetDisplayName() const;
@@ -118,11 +122,20 @@ public:
     std::function<bool()> onStatistics;
     std::function<bool()> onGrayStatistics;
     std::function<GrayStatisticsScope()> getGrayScope;
+    // 体渲染节点模式：直方图标线选择/拖动转发给传输函数窗口。
+    std::function<bool(const QString&, double)> onTransferMarker;
+    void SetTransferMode(bool enabled) { m_transferMode = enabled; }
+    bool IsTransferMode() const { return m_transferMode; }
+    void SetTransferSelection(const QString& key) { m_transferSelection = key; }
+    QString GetTransferSelection() const { return m_transferSelection; }
     std::function<void()> onStop;
     // 关闭会话时释放分页快照；页面和业务完成回调仍保留到 Host 停止完成。
     std::function<void()> onSessionClosing;
     QString stopDescription;
     std::function<void(const QString&)> onMessage;
+    // 直方图标线等非表单途径改了草稿后，通知当前原型页把草稿值回填到可见字段。
+    std::function<void()> onDraftChanged;
+    void NotifyDraftChanged() { if (onDraftChanged) onDraftChanged(); }
     std::function<QString(const QString&, const QJsonObject&)> validateAction;
 protected:
     TestContext m_context;
@@ -165,6 +178,8 @@ private:
     QString m_taskGroup;
     QMap<QString,QString> m_taskSelections;
     QString m_parameterAction;
+    bool m_transferMode = false;
+    QString m_transferSelection;
     QLabel* m_noticeLabel = nullptr;
     QLabel* m_operationTitle = nullptr;
     QLabel* m_operationDescription = nullptr;

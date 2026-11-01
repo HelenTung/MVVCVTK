@@ -2,14 +2,16 @@
 #include <QWidget>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QStringList>
 #include <functional>
 #include <optional>
 class QTreeWidget;
+class QTreeWidgetItem;
 class QLineEdit;
-class QLabel;
 class QPushButton;
 namespace Manual {
 // 只保存目录投影与选择，不持有体素、网格或业务状态。
+// 界面按原型：单列场景树、source 根、分类折叠、可见性眼睛、ROI 分组与新建分组入口。
 class ObjectBrowser final : public QWidget {
 public:
     explicit ObjectBrowser(QWidget* parent = nullptr);
@@ -18,16 +20,38 @@ public:
         std::optional<double> currentOpacity = {},const QString& currentName = {});
     std::function<void(const QString&, const QString&, const QJsonObject&)> onAction;
     std::function<void(const QString&,const QString&)> onReport;
+    // 测试钩子与窗口菜单共用同一场景树对象；不复制模型。
+    void SetSearchText(const QString& text);
+    void CollapseSourceRoot();
+    void ExpandSourceRoot();
+    // 按标题前缀勾选/取消；走既有 itemChanged → Visibility/SetVolumeVisible 协议。
+    void SetNodeChecked(const QString& titlePrefix, bool checked);
+    void AddLocalGroup();
+    // 测试钩子：删除最近创建的本地空分组；后端分组删除见右键菜单。
+    bool DeleteLocalGroup(const QString& title);
+    // 测试钩子：按标题删除分组（后端分组会清成员 ROI 的 group 元信息）。
+    bool DeleteGroupByTitle(const QString& title);
 private:
-    void SetSelection();
     void FilterObjects();
+    bool FilterItem(QTreeWidgetItem* item, const QString& text);
     void SendObjectAction(const QString& id,const QString& action,const QJsonObject& overrides = {});
+    bool FindNode(const QJsonArray& nodes,const QString& id,QJsonObject& found) const;
+    void DeleteGroup(QTreeWidgetItem* item);
+    void Rebuild();
     QTreeWidget* m_tree = nullptr;
     QLineEdit* m_search = nullptr;
-    QLabel* m_summary = nullptr;
-    QPushButton* m_use = nullptr;
-    QPushButton* m_show = nullptr;
-    QPushButton* m_hide = nullptr;
+    QPushButton* m_addGroup = nullptr;
     QJsonArray m_objects;
+    int m_localGroupCount = 0;
+    // 本地分组只改变当前会话的组织；刷新目录时保留，不伪造 ROI 实体。
+    QStringList m_localGroups;
+    // 最近一次目录输入；删除本地分组后按同一输入重建，不重新读取业务数据。
+    QJsonObject m_lastGraph;
+    QJsonArray m_lastRegions;
+    QJsonArray m_lastModuleNodes;
+    QString m_lastCurrent;
+    QStringList m_lastRoiActions;
+    std::optional<double> m_lastOpacity;
+    QString m_lastCurrentName;
 };
 }

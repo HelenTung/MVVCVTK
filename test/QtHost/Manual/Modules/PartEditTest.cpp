@@ -3,6 +3,7 @@
 #include "PartInput.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/RoiSelection.h"
+#include <iostream>
 #include <QPointer>
 #include <type_traits>
 namespace Manual {
@@ -11,6 +12,10 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
     const auto complete = [owner = QPointer<ModulePanel>(panel), feature](std::uint64_t id, PartSegmentationResult result) {
         if (!owner) return;
         auto summary = GetPartResult(result);
+        // 原始失败原因只进日志，界面保持中文摘要（与状态行策略一致）。
+        std::cout<<"PARTEDIT status="<<static_cast<int>(result.status)
+                 <<" failure="<<static_cast<int>(result.failureReason)
+                 <<" message="<<result.message<<std::endl;
         if (result.status == PartResultStatus::PreviewReady) {
             const auto preview = feature->GetEditPreview();
             if (preview) summary["previewId"] = QString::number(preview->previewId);

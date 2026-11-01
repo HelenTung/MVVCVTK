@@ -27,6 +27,30 @@ QJsonObject GetIsoEstimate(const SurfaceIsoEstimate& value)
     else result["providedRange"]=QJsonArray{value.backgroundValue,value.materialValue};
     return result;
 }
+// 表面积/体积只汇总后端逐对象原生量值：面积取 areaModelUnit2，体积取
+// volumeValidity==Valid 的 volumeModelUnit3；不适用/无效对象的量值后端本就不提供，
+// 这里单独计数，避免把缺失量值当作零参与合计。
+struct SurfaceObjectTotals final
+{
+    double areaModelUnit2 = 0.0;
+    double volumeModelUnit3 = 0.0;
+    std::uint64_t areaCount = 0;
+    std::uint64_t volumeCount = 0;
+};
+SurfaceObjectTotals SumSurfaceObjects(const SurfaceGenerationSnapshot& snapshot)
+{
+    SurfaceObjectTotals totals;
+    if (!snapshot.objects) return totals;
+    for (std::size_t index = 0; index < snapshot.objects->size(); ++index) {
+        const auto object = (*snapshot.objects)[index];
+        if (object.areaModelUnit2) { totals.areaModelUnit2 += *object.areaModelUnit2; ++totals.areaCount; }
+        if (object.volumeValidity == SurfaceMetricValidity::Valid && object.volumeModelUnit3) {
+            totals.volumeModelUnit3 += *object.volumeModelUnit3;
+            ++totals.volumeCount;
+        }
+    }
+    return totals;
+}
 QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& feature,QJsonObject& formalStatistics,
     std::size_t objectOffset=0,std::size_t objectLimit=256,std::shared_ptr<const SurfaceGenerationSnapshot> anchored={})
 {
@@ -62,6 +86,14 @@ QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& f
         if(snapshot->isoEstimate)summary["isoEstimate"]=GetIsoEstimate(*snapshot->isoEstimate);
     }
     summary["mesh"] = GetRefText(snapshot->meshRevision);
+    // 仅正式测定结果提供表面积/体积合计；预览和估计不冒充实测值。
+    if (snapshot->purpose == SurfaceTaskPurpose::Determine && snapshot->objects) {
+        const auto totals = SumSurfaceObjects(*snapshot);
+        summary["surfaceAreaMM2"] = totals.areaModelUnit2;
+        summary["surfaceVolumeMM3"] = totals.volumeModelUnit3;
+        summary["surfaceAreaObjectCount"] = QString::number(totals.areaCount);
+        summary["surfaceVolumeObjectCount"] = QString::number(totals.volumeCount);
+    }
     summary["generation"]=GetRefText(snapshot->dataRevision);summary["selectedAreaMM2"]=snapshot->selectedAreaMM2;summary["selectionToleranceMM"]=snapshot->selectionToleranceMM;summary["selectionMesh"]=GetRefText(snapshot->selectionMeshRevision);
     summary["formalSource"]=GetRefText(snapshot->sourceRevision);
     summary["canonicalParameters"]=QString::fromStdString(snapshot->canonicalParameters);

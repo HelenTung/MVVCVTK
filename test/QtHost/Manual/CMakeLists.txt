@@ -1,5 +1,7 @@
 add_library(qt_feature_test_support STATIC
     App/TestWindow.cpp App/TestSession.cpp App/QtHostPump.cpp App/FeatureSetup.cpp App/TestWorkflow.cpp
+    App/PrototypePages.cpp Support/PrototypePage.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
+    Support/TransferEditor.cpp Support/TransferEditor.h
     "${PROJECT_SOURCE_DIR}/test/Host/FeatureInput.cpp"
     Modules/ModulePanel.cpp Modules/ModuleBusiness.cpp Modules/DataTest.cpp Modules/ViewTest.cpp
     Support/BusinessStep.cpp Support/ObjectBrowser.cpp
@@ -97,6 +99,13 @@ vtk_module_autoinit(TARGETS qt_feature_test_support MODULES ${MVVCVTK_QT_VTK_TAR
 if(MVVCVTK_BUILD_QT_MANUAL)
     add_executable(qt_feature_manual main.cpp)
     target_link_libraries(qt_feature_manual PRIVATE qt_feature_test_support)
+    # 真实交互证据：Esc 用 QtTest 键盘事件送到弹层；鼠标用 Win32 SendInput。
+    if(NOT TARGET Qt5::Test)
+        find_package(Qt5 5.14.2 EXACT CONFIG QUIET COMPONENTS Test)
+    endif()
+    if(TARGET Qt5::Test)
+        target_link_libraries(qt_feature_manual PRIVATE Qt5::Test)
+    endif()
     SetQtTargetDefaults(qt_feature_manual)
     set_target_properties(qt_feature_manual PROPERTIES OUTPUT_NAME QtFeatureManual
         PROJECT_LABEL QtFeatureManual FOLDER "MVVCVTK/test/Manual")

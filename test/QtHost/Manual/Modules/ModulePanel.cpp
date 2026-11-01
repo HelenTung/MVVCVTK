@@ -1,5 +1,6 @@
 // 测试用途：用场景节点选择对象，通过业务按钮直接分派请求并编辑紧凑参数。
 #include "ModulePanel.h"
+#include <iostream>
 #include "Support/ColorLegendEditor.h"
 #include "Support/UiText.h"
 #include "Support/ActionPolicy.h"
@@ -8,6 +9,7 @@
 #include "Support/SceneGraph.h"
 #include "Support/PathInput.h"
 #include "Support/ParameterEditor.h"
+#include "Support/CsvFormat.h"
 #include "Support/RoiSelection.h"
 #include "Support/BusinessStep.h"
 #include <QCheckBox>
@@ -44,6 +46,7 @@
 #include <QTabBar>
 #include <QTimer>
 #include <QResizeEvent>
+#include <QSaveFile>
 #include <atomic>
 #include <future>
 #include <algorithm>
@@ -908,7 +911,8 @@ void ModulePanel::RefreshWorkflow()
         const auto name=m_parameterAction;
         auto* parameters=m_operationMenu->addMenu("当前操作参数");
         parameters->addAction("导入参数…",this,[this,name]{const auto path=QFileDialog::getOpenFileName(this,"导入参数",{},"JSON (*.json)");if(path.isEmpty())return;try{SetParameters(name,LoadJson(path));}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
-        parameters->addAction("导出参数…",this,[this,name]{const auto path=QFileDialog::getSaveFileName(this,"导出参数",{},"JSON (*.json)");if(path.isEmpty())return;try{ExportJson(path,m_forms.at(name)->GetValue().toObject());}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
+        parameters->addAction("导出参数（JSON）…",this,[this,name]{const auto path=QFileDialog::getSaveFileName(this,"导出参数",{},"JSON (*.json)");if(path.isEmpty())return;try{if(!ExportParameters(name,path,"json"))throw std::runtime_error("当前操作没有可导出的参数");}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
+        parameters->addAction("导出参数（CSV）…",this,[this,name]{const auto path=QFileDialog::getSaveFileName(this,"导出参数",{},"CSV (*.csv)");if(path.isEmpty())return;try{if(!ExportParameters(name,path,"csv"))throw std::runtime_error("当前操作没有可导出的参数");}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
         parameters->addAction("恢复默认",this,[this,name]{SetParameters(name,m_entries.at(name).defaults);});m_operationMenu->addSeparator();
     }
     for(const auto& action:m_nextActionIds) {
@@ -1103,8 +1107,30 @@ std::uint64_t ModulePanel::SendAction(const QString& name, const QJsonObject& pa
     RefreshWorkflow();
     return id;
 }
-void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result)
+bool ModulePanel::ExportParameters(const QString& action, const QString& path, const QString& format)
 {
+    const auto form = m_forms.find(action);
+    if (form == m_forms.end() || !form->second) return false;
+    const auto value = form->second->GetValue().toObject();
+    if (format != "csv") {
+        ExportJson(path, value);
+        return true;
+    }
+    QVector<Csv::Row> rows;
+    for (auto it = value.begin(); it != value.end(); ++it)
+        Csv::AppendRows("参数", it.key(), it.value(), rows);
+    QString text = Csv::Line({"参数", "值", "类型"});
+    for (const auto& row : rows) text += Csv::Line({row.field, row.value, row.type});
+    // UTF-8 BOM 便于 Excel 识别中文；正文 CRLF。
+    const auto bytes = QByteArray("\xEF\xBB\xBF") + text.toUtf8();
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        throw std::runtime_error("参数 CSV 保存失败");
+    std::cout << "PARAMEXPORT action=" << action.toStdString() << " format=csv rows="
+              << rows.size() << " path=" << path.toStdString() << std::endl;
+    return true;
+}
+void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result){
     m_pending.erase(id);
     const auto session = GetSession();
     m_context.records.SetComplete(id, status, result,
@@ -1123,7 +1149,12 @@ void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObje
         }
     }
     if(QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status)) {
-        m_executionMessage->setText("上次操作 · "+result["message"].toString("操作未完成，请检查输入与前置条件。")); m_executionMessage->show();
+        // 后端原文只进日志与诊断面板；界面只保留中文可读说明。
+        auto detail=result["message"].toString();
+        bool hasCjk=false;for(const QChar ch:detail)if(ch.unicode()>=0x4E00&&ch.unicode()<=0x9FFF){hasCjk=true;break;}
+        if(!hasCjk || detail.contains('=') || detail.contains("bytes",Qt::CaseInsensitive) || detail.contains("revision",Qt::CaseInsensitive))
+            detail="操作未完成，请检查输入与前置条件。";
+        m_executionMessage->setText("上次操作 · "+detail); m_executionMessage->show();
     } else if(status!="Observed" && status!="ParametersCopied") { m_executionMessage->clear(); m_executionMessage->hide(); }
     SetState(m_context.records.GetRecord(id));
     const auto found=m_completions.find(id);

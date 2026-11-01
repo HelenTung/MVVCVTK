@@ -11,6 +11,7 @@
 #include <QSignalBlocker>
 #include <QToolButton>
 #include <algorithm>
+#include <cmath>
 namespace Manual {
 QJsonObject ModulePanel::GetActionParameters(const QString& action) const
 {
@@ -93,15 +94,21 @@ void ModulePanel::RefreshGrayStatistics()
     const auto displayView=m_observed["displayView"].toString(),displayMode=m_observed["displayModeName"].toString(),parameterAction=m_parameterAction;
     const auto displayTarget=m_name=="View"?GetSession()->GetRenderViewState({displayView.toStdString()}):std::optional<HostRenderViewState>{};
     const auto targetStamp=displayTarget?GetRefText(displayTarget->dataRevision)+":"+QString::number(displayTarget->bindingRevision)+":"+QString::number(static_cast<int>(displayTarget->viewMode)):QString();
-    const auto interactionContext=QString("input=%1/%2;source=%3;roi=%4;scope=%5;view=%6;mode=%7;action=%8").arg(GetRefText(input->dataRevision),QString::number(input->bindingRevision),GetRefText(source),GetRefText(roi),scope.key,displayView,displayMode,parameterAction)+";target="+targetStamp;
+    const auto interactionContext=QString("input=%1;source=%2;roi=%3;scope=%4;view=%5;mode=%6;action=%7").arg(GetRefText(input->dataRevision),GetRefText(source),GetRefText(roi),scope.key,displayView,displayMode,parameterAction)+";target="+targetStamp;
     m_grayStatistics->SetInteractionContext(interactionContext);
     const auto read=m_context.workflow.readGraySamples;
     if(!read){m_grayStatistics->SetMessage("灰度分布","当前构建没有统计读取器。");return;}
     const auto owner=QPointer<ModulePanel>(this);
+    // 显示页、零件页与壁厚页的主图纵轴只表示体素数量；背景/材料两条标线由数据峰估计。
+    m_grayStatistics->SetDerivedGrayMarkers((m_name=="View" && !(owner && owner->IsTransferMode())) || m_name=="Part" || m_name=="Wall");
+    // 灰度直方图横轴取当前输入数据的 scalarRange；看的是输出/历史修订时才回退到样本极值。
+    const bool axisFromInput = GetRefText(source)==GetRefText(input->dataRevision)
+        && std::isfinite(input->scalarRange[0]) && input->scalarRange[1]>input->scalarRange[0];
     m_grayStatistics->StartHistogram(GetRefText(source)+":"+GetRefText(roi)+":"+scope.key,scope.title.isEmpty() ? GetDataRevisionRefValid(roi) ? "正式 ROI 的有效灰度分布" : m_name=="Crop" && m_observed["viewingOutput"].toBool() ? "所看裁剪结果的有效灰度分布" : "当前输入有效域的灰度分布" : scope.title,
-        "原始灰度（未自动标定为 HU）","抽样频数",[owner,read,source,roi,scope](auto offset){
+        "原始灰度（未自动标定为 HU）","体素数量",[owner,read,source,roi,scope](auto offset){
             if(!owner || owner->m_context.workflow.GetIsClosing())throw std::runtime_error("会话已停止");auto result=read(source,roi,offset,scope.filter);result.description+=" · "+scope.description;return result;
-        });
+        },
+        axisFromInput ? std::optional<std::array<double,2>>{input->scalarRange} : std::nullopt);
     if(!m_grayStatistics->onInterval) m_grayStatistics->onInterval=[owner](double low,double high) {
         if(!owner)return;
         if(owner->m_name=="Part") owner->SetParameterPatch("Start",{{"threshold",(low+high)*0.5}});
@@ -119,19 +126,24 @@ void ModulePanel::RefreshGrayStatistics()
                 if(!inserted)nodes.append(QJsonArray{value,0.5});transfer["opacityNodes"]=nodes;owner->SetParameterPatch("Set",{{"transfer",transfer}});
             }
         }
-        if(owner->onMessage)owner->onMessage("已选统计区间，参数为草稿；通过主动作明确提交。");
+        if(owner->onMessage)owner->onMessage("已选统计区间；通过主动作提交。");
     };
     if(m_name=="View") {
         const auto mode=m_observed["displayModeName"].toString();
-        const auto modes=mode.contains("IsoSurface")?QStringList{"设置等值阈值"}:mode.startsWith("Slice")?QStringList{"设置窗宽窗位"}:QStringList{"添加透明度节点"};
-        m_grayStatistics->SetInteractionModes(modes);if(mode.contains("IsoSurface"))m_grayStatistics->SelectInteractionMode("设置等值阈值");
+        if(owner && owner->IsTransferMode()) {
+            m_grayStatistics->SetInteractionModes({"编辑传递节点"});
+            m_grayStatistics->SelectInteractionMode("编辑传递节点");
+        } else {
+            const auto modes=mode.contains("IsoSurface")?QStringList{"设置等值阈值"}:mode.startsWith("Slice")?QStringList{"设置窗宽窗位"}:QStringList{"添加透明度节点"};
+            m_grayStatistics->SetInteractionModes(modes);if(mode.contains("IsoSurface"))m_grayStatistics->SelectInteractionMode("设置等值阈值");
+        }
     }else if(m_name=="Part")m_grayStatistics->SetInteractionModes({"设置分割阈值"});
     else if(m_name=="Gap")m_grayStatistics->SetInteractionModes({"设置检出阈值"});
     else if(m_name=="Surface") {
         const auto* choice=findChild<QComboBox*>("surfaceParameterSource");const bool manual=choice && choice->currentData().toBool();
         m_grayStatistics->SetInteractionModes({"编辑表面初值"});m_grayStatistics->SelectInteractionMode("编辑表面初值");
         const auto params=GetActionParameters("GlobalAutomatic");
-        m_grayStatistics->SetMarkers(QJsonArray{QJsonObject{{"label",manual?"手动初值（待预览）":"初值草稿（尚未估计）"},{"key","initialIsoValue"},{"editable",true},{"value",GetInputNumber(params,"initialIsoValue",GetScalarMidpoint(*input))}}});
+        m_grayStatistics->SetMarkers(QJsonArray{QJsonObject{{"label",manual?"手动初值":"自动初值"},{"key","initialIsoValue"},{"editable",true},{"value",GetInputNumber(params,"initialIsoValue",GetScalarMidpoint(*input))}}});
         const auto sourceAtPresentation=input->dataRevision;const auto bindingAtPresentation=input->bindingRevision;const auto roiAtPresentation=params["analysisRoi"];m_grayStatistics->onMarker=[owner,sourceAtPresentation,bindingAtPresentation,roiAtPresentation](const QString& key,double value){
             try {
             if(key!="initialIsoValue" || !owner || owner->m_context.workflow.GetIsClosing())return;
@@ -139,6 +151,7 @@ void ModulePanel::RefreshGrayStatistics()
             if(auto* sourceChoice=owner->findChild<QComboBox*>("surfaceParameterSource");sourceChoice && !sourceChoice->currentData().toBool()){const auto index=sourceChoice->findData(true);if(index>=0)sourceChoice->setCurrentIndex(index);}
             if(!owner || owner->m_context.workflow.GetIsClosing())return;
             owner->SetParameterPatch("GlobalAutomatic",{{"initialIsoValue",value}});
+            owner->NotifyDraftChanged();
             if(owner && owner->onMessage)owner->onMessage("已修改手动初值；BG/M 未改，尚未生成正式表面。");
             }catch(const std::exception& error){if(owner)owner->SetFeedback(QString::fromUtf8(error.what()),"error");}
         };
@@ -146,22 +159,54 @@ void ModulePanel::RefreshGrayStatistics()
         m_grayStatistics->SetInteractionModes({"编辑灰度范围"});
         const auto range=GetActionParameters(m_parameterAction)["grayRange"].toArray();
         m_grayStatistics->SetMarkers(QJsonArray{QJsonObject{{"label","灰度下限"},{"key",m_parameterAction+":lower"},{"editable",true},{"value",range[0]}},QJsonObject{{"label","灰度上限"},{"key",m_parameterAction+":upper"},{"editable",true},{"value",range[1]}}});
-        m_grayStatistics->onMarker=[owner](const QString& key,double value){if(!owner || owner->m_context.workflow.GetIsClosing() || key.section(':',0,0)!=owner->m_parameterAction)return;auto range=owner->GetActionParameters(owner->m_parameterAction)["grayRange"].toArray();range[key.section(':',1)=="lower"?0:1]=value;
-            if(range[0].toDouble()>=range[1].toDouble()){if(owner->onMessage)owner->onMessage("灰度下限必须小于上限；草稿保持原值。");return;}owner->SetParameterPatch(owner->m_parameterAction,{{"grayRange",range}});};
+        m_grayStatistics->onMarker=[owner](const QString& key,double value){
+            if(key=="iso"){if(!owner || owner->m_context.workflow.GetIsClosing() || !owner->m_context.workflow.applyDisplayIso)return;owner->m_context.workflow.applyDisplayIso(value);owner->m_grayStatistics->UpdateMarkerValue(key,value);return;}
+            if(!owner || owner->m_context.workflow.GetIsClosing() || key.section(':',0,0)!=owner->m_parameterAction)return;auto range=owner->GetActionParameters(owner->m_parameterAction)["grayRange"].toArray();range[key.section(':',1)=="lower"?0:1]=value;
+            if(range[0].toDouble()>=range[1].toDouble()){if(owner->onMessage)owner->onMessage("灰度下限必须小于上限；保持原值。");return;}owner->SetParameterPatch(owner->m_parameterAction,{{"grayRange",range}});owner->NotifyDraftChanged();};
     }else m_grayStatistics->SetInteractionModes({});
-    if(m_name=="View")m_grayStatistics->SetMarkers(m_observed["displayMarkers"].toArray());
+    if(m_name=="View"){
+        // 主图不重复回显已应用的 ISO；可编辑的“显示 ISO”已给出同一数值。
+        QJsonArray markers;
+        // 切片灰度窗口：下/上限用蓝色折线与阈值带显示，取值来自当前切片视图的已应用窗口。
+        if(!(owner && owner->IsTransferMode())) if(auto slice=GetSession()->GetRenderViewState({"slice-top-down"})){
+            const auto width=slice->windowLevel.windowWidth,center=slice->windowLevel.windowCenter;
+            if(std::isfinite(width)&&width>0&&std::isfinite(center)){
+                markers.append(QJsonObject{{"label","窗口下界"},{"tone","window"},{"value",center-width*0.5}});
+                markers.append(QJsonObject{{"label","窗口上界"},{"tone","window"},{"value",center+width*0.5}});
+            }
+        }
+        for(const auto value:m_observed["displayMarkers"].toArray()){
+            auto item=value.toObject();
+            const auto label=item["label"].toString();
+            if(label.startsWith("已应用 ISO") || label.startsWith("窗口"))continue;
+            // 传输函数模式只显示当前选中节点：直方图上高亮并可拖动，避免多节点标签重叠。
+            if(owner && owner->IsTransferMode()){
+                if(item["key"].toString()!=owner->GetTransferSelection())continue;
+                item["selected"]=true;
+            }
+            markers.append(item);
+        }
+        m_grayStatistics->SetMarkers(markers);
+    }
     if(m_name=="View") {
         const auto expectedInput=GetRefText(input->dataRevision);const auto expectedBinding=input->bindingRevision;
         const auto expectedView=displayView,expectedMode=displayMode,expectedAction=parameterAction,expectedContext=interactionContext;
         m_grayStatistics->onMarker=[owner,expectedInput,expectedBinding,expectedView,expectedMode,expectedAction,expectedContext,targetStamp](const QString& key,double value){
             try {
-            if(key!="iso" || !owner || owner->m_context.workflow.GetIsClosing() || owner->m_grayStatistics->GetInteractionMode()!="设置等值阈值")return;
+            if(key.startsWith("transfer:")){
+                if(!owner || !owner->onTransferMarker)return;
+                if(owner->onTransferMarker(key,value))owner->m_grayStatistics->UpdateMarkerValue(key,value);
+                return;
+            }
+            if(key!="iso" || !owner || owner->m_context.workflow.GetIsClosing())return;
             const auto current=owner->GetSession()->GetImageDescriptor();
             const auto target=owner->GetSession()->GetRenderViewState({expectedView.toStdString()});
-            if(!target || GetRefText(target->dataRevision)+":"+QString::number(target->bindingRevision)+":"+QString::number(static_cast<int>(target->viewMode))!=targetStamp)return;
+            // 只要求同一视图仍指向当前输入；展示模式/修订号可由其它显示操作更新，不应阻止 ISO 拖动。
+            if(!target || GetRefText(target->dataRevision)!=expectedInput)return;
             const auto draft=owner->GetActionParameters("Set");
-            if(!current || GetRefText(current->dataRevision)!=expectedInput || current->bindingRevision!=expectedBinding
-                || draft["viewId"].toString()!=expectedView || (!draft["mode"].isNull() && draft["mode"].toString()!=expectedMode)
+            const auto draftView=draft["viewId"].toString();
+            if(!current || GetRefText(current->dataRevision)!=expectedInput
+                || (!draftView.isEmpty() && draftView!=expectedView)
                 || owner->m_observed["displayView"].toString()!=expectedView || owner->m_observed["displayModeName"].toString()!=expectedMode
                 || owner->m_parameterAction!=expectedAction || expectedMode.isEmpty())return;
             auto currentSource=current->dataRevision;DataRevisionRef currentRoi;
@@ -170,16 +215,66 @@ void ModulePanel::RefreshGrayStatistics()
             if(owner->m_name=="Roi" && owner->m_observed["isRoiCurrent"].toBool())currentRoi=GetRef(owner->m_observed["committedRoi"]);
             const auto currentScope=owner->getGrayScope?owner->getGrayScope():GrayStatisticsScope{};
             if(GetDataRevisionRefValid(currentScope.source)){currentSource=currentScope.source;currentRoi=currentScope.roi;}
-            const auto actual=QString("input=%1/%2;source=%3;roi=%4;scope=%5;view=%6;mode=%7;action=%8").arg(GetRefText(current->dataRevision),QString::number(current->bindingRevision),GetRefText(currentSource),GetRefText(currentRoi),currentScope.key,owner->m_observed["displayView"].toString(),owner->m_observed["displayModeName"].toString(),owner->m_parameterAction)+";target="+targetStamp;
+            const auto actual=QString("input=%1;source=%2;roi=%3;scope=%4;view=%5;mode=%6;action=%7").arg(GetRefText(current->dataRevision),GetRefText(currentSource),GetRefText(currentRoi),currentScope.key,owner->m_observed["displayView"].toString(),owner->m_observed["displayModeName"].toString(),owner->m_parameterAction)+";target="+targetStamp;
             if(actual!=expectedContext)return;
             owner->SetParameterPatch("Set",{{"iso",value}});
             if(owner && !owner->m_context.workflow.GetIsClosing())owner->SendBusinessAction("Set");
+            owner->m_grayStatistics->UpdateMarkerValue("iso",value);
+            if(owner)owner->NotifyDraftChanged();
             }catch(const std::exception& error){if(owner)owner->SetFeedback(QString::fromUtf8(error.what()),"error");}
         };
     }
-    if(m_name=="Part"){const auto p=GetActionParameters("Start");m_grayStatistics->SetMarkers(QJsonArray{QJsonObject{{"label","草稿材料阈值"},{"key","threshold"},{"editable",true},{"value",GetInputNumber(p,"threshold",GetScalarMidpoint(*input))}}});m_grayStatistics->onMarker=[owner](const QString& key,double value){if(owner && !owner->m_context.workflow.GetIsClosing())owner->SetParameterPatch("Start",{{key,value}});};}
-    if(m_name=="Gap"){const auto p=GetActionParameters("Start");QJsonArray markers{QJsonObject{{"label","草稿 BG"},{"value",GetInputNumber(p,"backgroundMean",input->scalarRange[0])}},QJsonObject{{"label","草稿 M"},{"value",GetInputNumber(p,"materialMean",input->scalarRange[1])}}};if(p["isoMode"]=="AbsoluteValue")markers.append(QJsonObject{{"label","草稿 ISO"},{"value",GetInputNumber(p,"absoluteIsoValue",GetScalarMidpoint(*input))}});m_grayStatistics->SetMarkers(markers);}
+    if(m_name=="Part"){const auto p=GetActionParameters("Start");m_grayStatistics->SetMarkers(QJsonArray{QJsonObject{{"label","材料阈值"},{"key","threshold"},{"editable",true},{"value",GetInputNumber(p,"threshold",GetScalarMidpoint(*input))}}});m_grayStatistics->onMarker=[owner](const QString& key,double value){if(owner && !owner->m_context.workflow.GetIsClosing()){owner->SetParameterPatch("Start",{{key,value}});owner->m_grayStatistics->UpdateMarkerValue(key,value);owner->NotifyDraftChanged();}};}
+    if(m_name=="Wall"){const auto p=GetActionParameters("Start");m_grayStatistics->SetMarkers(QJsonArray{QJsonObject{{"label","材料阈值"},{"key","materialThreshold"},{"editable",true},{"value",GetInputNumber(p,"materialThreshold",GetScalarMidpoint(*input))}}});m_grayStatistics->onMarker=[owner](const QString& key,double value){if(owner && !owner->m_context.workflow.GetIsClosing()){owner->SetParameterPatch("Start",{{key,value}});owner->m_grayStatistics->UpdateMarkerValue(key,value);owner->NotifyDraftChanged();}};}
+    if(m_name=="Gap"){
+        const auto p=GetActionParameters("Start");
+        const double low=input->scalarRange[0],high=input->scalarRange[1];
+        const double iso=p["isoMode"]=="AbsoluteValue"
+            ? GetInputNumber(p,"absoluteIsoValue",GetScalarMidpoint(*input))
+            : low+GetInputNumber(p,"dataRangeRatio",0.5)*(high-low);
+        m_grayStatistics->SetMarkers(QJsonArray{
+            QJsonObject{{"label","背景"},{"key","backgroundMean"},{"editable",true},{"value",GetInputNumber(p,"backgroundMean",low)}},
+            QJsonObject{{"label","材料"},{"key","materialMean"},{"editable",true},{"value",GetInputNumber(p,"materialMean",high)}},
+            QJsonObject{{"label","等值"},{"key","iso"},{"editable",true},{"value",iso}}});
+        m_grayStatistics->onMarker=[owner](const QString& key,double value){
+            if(!owner || owner->m_context.workflow.GetIsClosing())return;
+            if(key=="backgroundMean" || key=="materialMean"){
+                owner->SetParameterPatch("Start",{{key,value}});owner->m_grayStatistics->UpdateMarkerValue(key,value);owner->NotifyDraftChanged();return;
+            }
+            if(key!="iso")return;
+            const auto input=owner->GetSession()?owner->GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+            if(!input)return;const double low=input->scalarRange[0],high=input->scalarRange[1];
+            if(high<=low)return;
+            // 等值线与比例/绝对值是同一阈值：两个字段同时回填，提交口径沿用当前 isoMode。
+            owner->SetParameterPatch("Start",{{"dataRangeRatio",(value-low)/(high-low)},{"absoluteIsoValue",value}});
+            owner->m_grayStatistics->UpdateMarkerValue(key,value);
+            owner->NotifyDraftChanged();};
+    }
+    // 数据已载入时，未自带阈值线的页面统一显示同一条可拖动“显示 ISO”。
+    // 值取显示页当前视图的已应用阈值，拖动仍走显示页的 Set 链，不另建提交入口。
+    const auto displayIso=m_context.workflow.getDisplayIso ? m_context.workflow.getDisplayIso() : std::optional<double>{};
+    if(displayIso && QStringList{"Data","Rotation","Artifact","Roi","Crop","Alignment"}.contains(m_name)){
+        auto markers=m_grayStatistics->GetHistogram()["markers"].toArray();
+        QJsonArray next;
+        for(const auto value:markers)if(value.toObject()["key"].toString()!="iso")next.append(value);
+        next.append(QJsonObject{{"label","显示 ISO"},{"key","iso"},{"editable",true},{"value",*displayIso}});
+        m_grayStatistics->SetMarkers(next);
+        // ROI 的灰度上下限拖动仍由上面的分支处理；其余页面在这里补 ISO 的拖动与键盘提交。
+        if(!(m_name=="Roi" && QStringList{"Threshold","Grow"}.contains(m_parameterAction)))
+            m_grayStatistics->onMarker=[owner](const QString& key,double value){
+                if(key!="iso" || !owner || owner->m_context.workflow.GetIsClosing() || !owner->m_context.workflow.applyDisplayIso)return;
+                owner->m_context.workflow.applyDisplayIso(value);
+                owner->m_grayStatistics->UpdateMarkerValue(key,value);
+            };
+    }
     } catch(const std::exception& error){m_grayStatistics->SetMessage("业务统计不可用",QString::fromUtf8(error.what()));}
+}
+void ModulePanel::ApplyDisplayIso(double value)
+{
+    if(m_name!="View" || m_context.workflow.GetIsClosing())return;
+    SetParameterPatch("Set",{{"iso",value}});
+    SendBusinessAction("Set");
+    NotifyDraftChanged();
 }
 void ModulePanel::RefreshBusinessStep(const QJsonObject& state,const QJsonObject& input)
 {

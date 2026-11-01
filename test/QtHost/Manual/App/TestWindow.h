@@ -7,25 +7,46 @@
 #include "Modules/ModulePanel.h"
 #include <QMainWindow>
 #include <QLabel>
+#include <QHash>
 #include <QStackedWidget>
 #include <QFile>
 #include <QElapsedTimer>
+#include <QJsonArray>
+#include <QVector>
 #include <vtkGenericOpenGLRenderWindow.h>
 class QVTKOpenGLNativeWidget;
 class QAction;
+class QActionGroup;
+class QComboBox;
+class QDialog;
 class QDockWidget;
+class QGridLayout;
+class QFrame;
+class QVBoxLayout;
+class QSplitter;
+class QMenu;
+class QPushButton;
+class QTabWidget;
+class QTableWidget;
+class QTimer;
 class QToolBar;
-class QTabBar;
+class QToolButton;
 namespace Manual {
 class ResultReport;
 class ObjectBrowser;
 class InputIdentityLabel;
+class PrototypePage;
+class TransferEditor;
 class TestWindow final : public QMainWindow {
 public:
     explicit TestWindow(std::uint64_t budgetMiB = 0);
     ~TestWindow() override;
     void BuildSession();
     ModulePanel* GetModule(const QString& name) const;
+    // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
+    void ShowPage(const QString& pageId);
+    // 当前可见页对应的后端模块；报告页没有模块。
+    ModulePanel* ActivePanel() const;
     TestRecordWriter& GetRecords() { return m_records; }
     TestWorkflow& GetWorkflow() { return m_workflow; }
     std::shared_ptr<VtkAppHostSession> GetSession() const { return m_runtime.GetSession(); }
@@ -35,15 +56,43 @@ public:
     QString GetFeedback() const;
     void SetViewsVisible(bool visible);
     void SetInputFile(const QString& path);
+    // 测试钩子：启动即按既有 Data.Load/ActivateAccepted 协议加载 RAW。
+    // 几何参数缺省时沿用原有行为（立方体推断、1 mm、零原点、单位方向）。
+    void OpenRaw(const QString& path, const QJsonArray& dimensions = {}, const QJsonArray& spacing = {},
+        const QJsonArray& origin = {}, const QJsonArray& direction = {});
+    bool HasActiveData() const;
+    bool IsGrayHistogramReady() const;
+    // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。
+    bool ApplyState(const QString& state);
+    // 测试钩子：以进程内注入的鼠标事件顺序走通 12 页业务链，逐步落 PNG/LOG 并导出结果报告。
+    void RunClickChain(const QString& outputDir);
+    // 测试钩子：第二轮调查（孔隙目录/ROI 编辑目标/零件目标）并验证测厚与表面报告修复。
+    void RunClickChain2(const QString& outputDir);
+    // 测试钩子：10 条业务组合链（整卷、点击驱动、形状轮换、重复稳定性）。
+    void RunChainCombo(const QString& outputDir, const QString& chainId);
+    // 测试钩子：逐形状保存 ROI（含特殊形状修复验证）。
+    void RunRoiShapes(const QString& outputDir);
+    // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
+    void RunRoiEditOp(const QString& outputDir);
+    bool IsStateReady() const { return m_stateReady; }
+    // 浮出/悬浮的 dock 与菜单是独立顶层窗口，截图时按屏幕位置合成。
+    QList<QWidget*> GetOverlayWidgets() const;
     bool StopSession();
     void SaveLayout();
     void RestoreLayout();
     void ResetLayout();
+    // 视图布局：0 默认四宫格、1 仅3D、2 左大、3 右大、4 上大、5 下大。
+    void SetViewLayout(int layout);
+    void SetActiveView(int index);
+    int GetActiveView() const { return m_activeView; }
+    void UpdateActiveLines();
+    // 测试钩子：向所有可见分隔条发送真实鼠标拖动事件（非 setSizes）。
+    void DragViewSplitters();
     QString GetLayoutPath() const;
     std::uint64_t GetUpdateCount() const { return m_pump.GetUpdateCount(); }
     std::uint64_t GetRenderCount() const { return m_pump.GetRenderCount(); }
     QJsonObject GetDiagnostics() const;
-    void SetSynchronousSpan(const QString& phase,qint64 durationNs);
+    void SetSynchronousSpan(const QString& phase,qint64 ns);
 protected:
     void closeEvent(QCloseEvent* event) override;
     void showEvent(QShowEvent* event) override;
@@ -56,47 +105,109 @@ private:
     void ShowMessage(const QString& message, const char* tone = "neutral");
     void SetColumnVisible(int column, bool visible);
     void ShowHistogram();
-    QDockWidget* CreateDock(const QString& name, const QString& title, QWidget* content);
+    void ToggleGrayCollapsed(bool collapsed);
+    // 仅测试用：经既有 EditRoiBox/SetMetadata 协议造两三个 ROI，覆盖分组计数等状态。
+    void SeedRoiDemo(std::function<void()> done);
+    QDockWidget* CreateDock(const QString& name, const QString& title, QWidget* content, Qt::DockWidgetArea area);
+    // 原生 dock 按钮在构造时可能尚未创建，显示后再按原型统一图标与显隐。
+    void ConfigureDockTitleButtons(QDockWidget* dock);
     void UpdateMeasurements();
     void QueueObserve();
-    void SetWorkspace(int index);
+    void NavigateTo(const QString& pageId);
     void SyncNavigation();
-    void SetViewLayout(const QString& mode);
+    PrototypePage* ActivePage() const;
+    QWidget* GetPageWidget(const QString& pageId) const;
+    void BuildTopBar();
+    void BuildViewGrid();
+    void BuildReportWorkspace();
+    void BuildSceneDock();
+    void BuildParameterDock();
+    void BuildHistogramDock();
+    void BuildReportWindows();
+    void BuildResultsPage();
+    void ShowReportWindow();
+    void ShowStatisticsWindow();
+    // 体渲染传输函数窗口：单实例、非模态，关闭只隐藏。
+    void OpenTransferEditor();
+    void SetTransferSelection(const QString& key);
     void UpdateStopCommand();
     void UpdateInputIdentity();
     void RefreshObjects();
     void StartResponseProbe();
     void SampleResponse();
-    struct View { QString id; QVTKOpenGLNativeWidget* widget; vtkSmartPointer<vtkGenericOpenGLRenderWindow> window; QWidget* frame; QDockWidget* dock; };
+    struct Mode {
+        QString title;
+        QStringList pages;
+        QToolButton* button = nullptr;
+        QMenu* menu = nullptr;
+        QActionGroup* group = nullptr;
+    };
+    struct View { QString id; QVTKOpenGLNativeWidget* widget; vtkSmartPointer<vtkGenericOpenGLRenderWindow> window; QWidget* frame; };
     TestSession m_runtime;
     TestWorkflow m_workflow;
     TestRecordWriter m_records;
     QtHostPump m_pump;
     std::vector<View> m_views;
     std::vector<ModulePanel*> m_modules;
+    std::vector<Mode> m_modes;
     QString m_colorModule;QJsonObject m_colorParameters;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_browsers = nullptr;
     QStackedWidget* m_statisticsPages = nullptr;
     QStackedWidget* m_grayPages = nullptr;
     ObjectBrowser* m_objects = nullptr;
-    QTabWidget* m_resultTabs = nullptr;
     QToolButton* m_showStatistics = nullptr;
     QComboBox* m_renderMode = nullptr;
-    QPushButton* m_openVolume = nullptr;
+    QToolButton* m_openVolume = nullptr;
     QPushButton* m_stop = nullptr;
-    QComboBox* m_workspaceTabs = nullptr;
-    QComboBox* m_featureTabs = nullptr;
     QDockWidget* m_objectDock = nullptr;
     QDockWidget* m_parameterDock = nullptr;
     QDockWidget* m_grayDock = nullptr;
-    QDockWidget* m_resultDock = nullptr;
-    QDockWidget* m_reportDock = nullptr;
-    QToolBar* m_contextTools = nullptr;
-    QAction* m_contextToolsAction = nullptr;
-    QTabBar* m_steps = nullptr;
-    QAction* m_histogramAction = nullptr;
+    TransferEditor* m_transferEditor = nullptr;
+    QString m_histogramMode = "iso";
+    QAction* m_brandAction = nullptr;
+    QToolBar* m_topBar = nullptr;
+    QToolButton* m_settingsButton = nullptr;
+    QToolButton* m_windowButton = nullptr;
+    QToolButton* m_appearanceButton = nullptr;
+    QMenu* m_settingsMenu = nullptr;
+    QMenu* m_toolsMenu = nullptr;
+    QMenu* m_appearanceMenu = nullptr;
+    QMenu* m_stateSubmenu = nullptr;
     QMenu* m_windowMenu = nullptr;
+    QToolButton* m_histogramButton = nullptr;
+    QMenu* m_histogramMenu = nullptr;
+    QAction* m_histogramAction = nullptr;
+    QToolButton* m_testTools = nullptr;
+    QWidget* m_viewGrid = nullptr;
+    QSplitter* m_viewRoot = nullptr;
+    QVBoxLayout* m_viewHostLayout = nullptr;
+    int m_viewLayout = 0;
+    int m_activeView = 0;
+    QActionGroup* m_viewLayoutGroup = nullptr;
+    QStackedWidget* m_center = nullptr;
+    QWidget* m_reportWorkspace = nullptr;
+    QLabel* m_reportResult = nullptr;
+    QLabel* m_reportSummary = nullptr;
+    QTableWidget* m_reportTable = nullptr;
+    QDialog* m_reportWindow = nullptr;
+    QDialog* m_statisticsWindow = nullptr;
+    QTabWidget* m_statisticsTabs = nullptr;
+    PrototypePage* m_resultsPage = nullptr;
+    // 报告页：从真实操作记录中选结果，生成 HTML 并写入选定路径。
+    QString m_reportSelection;
+    // 导入页“导入并使用”：Load 成功后自动激活，使数据进入已加载态。
+    bool m_importAutoActivate = false;
+    void RefreshReportEntries();
+    QJsonObject SelectedReportRecord() const;
+    void UpdateReportWorkspace();
+    void UpdateReportExportState();
+    bool ExportSelectedReport(const QString& path, const QString& format, QString& error);
+    bool ExportTestRecords(const QString& path, const QString& format, QString& error);
+    QString BuildReportHtml(const QJsonObject& record) const;
+    QString BuildReportCsv(const QJsonObject& record) const;
+    void WireReportPage();
+    QHash<QString,QWidget*> m_pageById;
     QTimer m_layoutTimer;
     QTimer m_responseTimer;
     QElapsedTimer m_responseClock;
@@ -109,19 +220,21 @@ private:
     QJsonObject m_startupTimings;
     std::uint64_t m_over100Ms=0,m_over1000Ms=0,m_droppedSamples=0,m_droppedStalls=0;
     QJsonArray m_responseStalls,m_synchronousSpans;
-    QToolButton* m_objectToggle = nullptr;
-    QToolButton* m_parameterToggle = nullptr;
     bool m_restoringLayout = true;
+    bool m_reportMode = false;
+    bool m_grayDockWasVisible = true;
+    bool m_grayCollapsed = false;
+    int m_graySavedHeight = 0;
+    bool m_rawActivating = false;
+    bool m_stateReady = true;
+    QMenu* m_statePopup = nullptr;
     bool m_layoutReady = false;
     bool m_firstShow = false;
     bool m_hadSavedLayout = false;
     bool m_reportOpened = false;
     bool m_viewsVisible = true;
-    QString m_viewLayoutMode = "FourViews";
-    QMap<QString,bool> m_grayPreferences;
-    QString m_lastModule,m_savedModule;
-    bool m_syncGray = false;
-    QStringList m_workspaceSelections{"Data", "Surface", "Roi", "Alignment"};
+    QString m_savedModule;
+    QAction* m_lockAction = nullptr;
     InputIdentityLabel* m_inputIdentity = nullptr;
     QLabel* m_inputGeometry = nullptr;
     QAction* m_sourceAction = nullptr;

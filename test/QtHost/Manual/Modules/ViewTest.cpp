@@ -245,7 +245,16 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                 markers.append(QJsonObject{{"label","显示 ISO"},{"key","iso"},{"editable",true},{"value",specified("iso")?p["iso"]:QJsonValue(applied->isoThreshold)}});
             }
             else if(ModeName(effectiveMode).startsWith("Slice")){const auto width=applied->windowLevel.windowWidth,center=applied->windowLevel.windowCenter;markers.append(QJsonObject{{"label","窗口下界"},{"value",center-width*0.5}});markers.append(QJsonObject{{"label","窗口上界"},{"value",center+width*0.5}});}
-            else for(const auto& node:applied->volumeTransferFunction.opacityNodes)markers.append(QJsonObject{{"label","传递节点"},{"value",node.scalar}});
+            else {
+                // 颜色/不透明度节点共用灰度横轴；key 供传输函数窗口与直方图联动。
+                const auto& transfer = applied->volumeTransferFunction;
+                for (size_t index = 0; index < transfer.colorNodes.size(); ++index)
+                    markers.append(QJsonObject{{"label",QString("颜色节点 %1").arg(index+1)},{"key",QString("transfer:color:%1").arg(index)},
+                        {"editable",true},{"value",transfer.colorNodes[index].scalar}});
+                for (size_t index = 0; index < transfer.opacityNodes.size(); ++index)
+                    markers.append(QJsonObject{{"label",QString("不透明度节点 %1").arg(index+1)},{"key",QString("transfer:opacity:%1").arg(index)},
+                        {"editable",true},{"value",transfer.opacityNodes[index].scalar}});
+            }
         }catch(const std::exception&){dirty=true;}
         panel->SetState({{"views", views}, {"displayMode", int(effectiveMode)}, {"displayModeName",ModeName(effectiveMode)}, {"displayView", viewId},{"parametersChanged",dirty},{"appliedDisplay",appliedValues},{"displayMarkers",markers}});
     };

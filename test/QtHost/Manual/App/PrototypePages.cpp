@@ -1,0 +1,1091 @@
+// 测试用途：按图册逐页重建原型参数页，并接到既有 ModulePanel 动作；字段结构以图册可见形态为准。
+#include "PrototypePages.h"
+#include <QJsonArray>
+#include <QJsonObject>
+namespace Manual {
+namespace {
+ProtoField* FindField(QVector<ProtoGroup>& groups, const QString& id)
+{
+    for (auto& group : groups)
+        for (auto& field : group.fields)
+            if (field.id == id) return &field;
+    return nullptr;
+}
+ProtoGroup& AddGroup(QVector<ProtoGroup>& groups, const QString& title, const QJsonObject& when = {},
+    bool collapsed = false)
+{
+    ProtoGroup group;
+    group.title = title;
+    group.when = when;
+    group.collapsed = collapsed;
+    groups.append(group);
+    return groups.last();
+}
+ProtoField& AddField(ProtoGroup& group, const QString& id, const QString& label, const QString& type,
+    const QString& text = {}, const QStringList& values = {})
+{
+    ProtoField field;
+    field.id = id;
+    field.label = label;
+    field.type = type;
+    field.text = text;
+    field.values = values;
+    group.fields.append(field);
+    return group.fields.last();
+}
+void Options(ProtoField& field, const QList<QPair<QString, QString>>& options)
+{
+    field.options = options;
+}
+void Bind(ProtoField& field, const QString& action, const QString& path, const QString& kind = {})
+{
+    field.bindAction = action;
+    field.bindPath = path;
+    if (!kind.isEmpty()) field.bindKind = kind;
+}
+void Bind(QVector<ProtoGroup>& groups, const QString& id, const QString& action, const QString& path,
+    const QString& kind = {})
+{
+    if (auto* field = FindField(groups, id)) Bind(*field, action, path, kind);
+}
+void Disable(QVector<ProtoGroup>& groups, const QString& id, const QString& reason)
+{
+    if (auto* field = FindField(groups, id)) {
+        field->disabled = true;
+        field->disabledReason = reason;
+    }
+}
+void Unsupported(QVector<ProtoGroup>& groups, const QString& id, const QString& reason)
+{
+    if (auto* field = FindField(groups, id)) {
+        field->disabledReason = reason;
+        field->bindKind = "unsupported";
+    }
+}
+void Range(QVector<ProtoGroup>& groups, const QString& id, double minimum, double maximum, double step)
+{
+    if (auto* field = FindField(groups, id)) {
+        field->minimum = minimum;
+        field->maximum = maximum;
+        field->step = step;
+    }
+}
+ProtoFooter& AddFooter(QVector<ProtoFooter>& footer, const QString& id, const QString& label, bool primary,
+    const QString& row = {})
+{
+    ProtoFooter item;
+    item.id = id;
+    item.label = label;
+    item.type = "button";
+    item.primary = primary;
+    item.row = row;
+    footer.append(item);
+    return footer.last();
+}
+QJsonObject WhenIs(const QString& key, const QString& value)
+{
+    return QJsonObject{{key, value}};
+}
+QJsonObject WhenAny(const QString& key, const QStringList& values)
+{
+    QJsonArray array;
+    for (const auto& value : values) array.append(value);
+    return QJsonObject{{key, array}};
+}
+ProtoPageSpec BuildImportSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "import";
+    spec.title = "数据导入";
+    auto& input = AddGroup(spec.groups, {});
+    // 参考实现：文件输入、选择…按钮、数据类型、字节序同属一个无标题分组。
+    AddField(input, "import-file", "输入文件", "file", "", {}).placeholder = "选择或输入 RAW 数据文件";
+    // 宿主只解码 float32 小端 X 最快；不展示后端不具备的类型。
+    Options(AddField(input, "import-value-type", "数据类型", "combo", "Float32"), {{"Float32", "Float32"}});
+    auto& order = AddField(input, "import-byte-order", "字节序", "modes", "LittleEndian");
+    Options(order, {{"LittleEndian", "小端"}, {"BigEndian", "大端"}});
+    order.columns = 2;
+    auto& geometry = AddGroup(spec.groups, {});
+    AddField(geometry, "import-dimension-title", "体素数量", "heading");
+    // 参考实现的初值来自演示数据集；载入数据后由绑定值覆盖。
+    auto& dimension = AddField(geometry, "import-dimension", "", "vector", "", {"600", "1800", "600"});
+    dimension.axisLabels = QStringList{"X", "Y", "Z"};
+    AddField(geometry, "import-spacing-title", "体素间距 / mm", "heading");
+    auto& spacing = AddField(geometry, "import-spacing", "", "vector", "", {"0.02", "0.02", "0.02"});
+    spacing.axisLabels = QStringList{"X", "Y", "Z"};
+    auto& info = AddGroup(spec.groups, "空间信息 · LPS", {}, true);
+    auto& origin = AddField(info, "import-origin", "原点 / mm", "vector", "", {"0", "0", "0"});
+    origin.axisLabels = QStringList{"X", "Y", "Z"};
+    auto& direction = AddField(info, "import-direction", "3 × 3 方向 · LPS", "matrix",
+        "1 0 0\n0 1 0\n0 0 1");
+    // 后端 directionLPS 契约为 9 个元素的 3×3 线性矩阵（Modules/DataTest.cpp:52、Support/JsonInput.cpp:96）。
+    direction.matrixCount = 9;
+    Q_UNUSED(direction);
+    auto& reset = AddField(info, "reset-import-direction", "单位矩阵", "button");
+    reset.bindKind = "localIdentity";
+    reset.bindConstant = "import-direction";
+    // 字段接入既有 Load 请求；类型只接受 Float32 小端，字节序按钮保持展示但不写请求。
+    auto& groups = spec.groups;
+    Bind(groups, "import-file", "Load", "filePath");
+    Bind(groups, "import-dimension", "Load", "dimensions", "numbers3");
+    Bind(groups, "import-spacing", "Load", "spacingLPS", "numbers3");
+    Bind(groups, "import-origin", "Load", "originLPS", "numbers3");
+    Bind(groups, "import-direction", "Load", "directionLPS", "matrix");
+    auto& run = AddFooter(spec.footer, "import-action", "导入并使用", true);
+    run.action = "Load";
+    // 导入是首个输入，不能走“需要已有输入”的业务输出采用路径。
+    run.business = false;
+    run.requires = QStringList{"import-file"};
+    run.tooltip = "请先选择输入文件。";
+    return spec;
+}
+ProtoPageSpec BuildDisplaySpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "display";
+    spec.title = "显示";
+    spec.hasFooter = false;
+    auto& view = AddGroup(spec.groups, {});
+    AddField(view, "show-3d", "三维显示", "check", "true");
+    auto& mode = AddField(view, "display-mode", "", "modes", "IsoSurface");
+    Options(mode, {{"IsoSurface", "等值面"}, {"Volume", "体渲染"}});
+    mode.columns = 2;
+    AddField(view, "display-quality-label", "等值面质量", "label");
+    auto& quality = AddField(view, "display-quality", "", "modes", "High");
+    Options(quality, {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra"}});
+    quality.columns = 5;
+    AddField(view, "display-slices", "切片", "check", "true");
+    // 图册中切片子项整体缩进在“切片”复选框之下。
+    auto& sliceBody = AddGroup(spec.groups, {});
+    sliceBody.indent = true;
+    auto& opacityLabel = AddField(sliceBody, "display-opacity-label", "3D不透明度", "label");
+    opacityLabel.indent = true;
+    auto& opacity = AddField(sliceBody, "display-opacity", "", "range", "1");
+    opacity.indent = true;
+    opacity.minimum = 0;
+    opacity.maximum = 1;
+    auto& planes = AddField(sliceBody, "display-planes", "三维参考平面", "check", "false");
+    planes.indent = true;
+    auto& ruler = AddField(sliceBody, "display-ruler", "三维标尺", "check", "true");
+    ruler.indent = true;
+    auto& axes3d = AddField(sliceBody, "display-axes", "显示三维坐标轴", "check", "false");
+    axes3d.indent = true;
+    auto& fit = AddField(sliceBody, "display-fit", "适配三维视图", "button");
+    fit.indent = true;
+    fit.alignLeft = true;
+    auto& gray = AddGroup(spec.groups, "灰度");
+    auto& isoLabel = AddField(gray, "display-iso-label", "三维等值面 ISO", "label");
+    isoLabel.leadingMark = "◆";
+    auto& iso = AddField(gray, "display-iso", "", "range", "");
+    // ISO 的控件域与初值在运行时取自当前输入数据的灰度范围；无数据时留空并禁用。
+    iso.rangeMode = "value";
+    iso.sliderCaption = "范围外";
+    AddField(gray, "display-gray-slices", "切片灰度", "heading");
+    auto& ww = AddField(gray, "display-ww", "窗宽 WW", "text", "");
+    ww.row = "display-window";
+    // 参考实现的窗宽/窗位各有滑杆，数值与滑杆双向投影。
+    ww.sliderBelow = true;
+    ww.rangeMode = "width";
+    auto& wc = AddField(gray, "display-wc", "窗位 WC", "text", "");
+    wc.row = "display-window";
+    wc.sliderBelow = true;
+    wc.rangeMode = "center";
+    auto& autoWindow = AddField(gray, "display-auto-window", "自动窗宽窗位", "button");
+    autoWindow.alignLeft = true;
+    auto& position = AddGroup(spec.groups, "切片位置");
+    const QStringList axes{"x", "y", "z"};
+    for (int index = 0; index < axes.size(); ++index) {
+        auto& slice = AddField(position, "display-slice-" + axes[index],
+            axes[index].toUpper() + " / mm", "slice");
+        // 层数、间距、原点、方向余弦在运行时取自当前输入数据；无数据时留空并禁用。
+        slice.axisIndex = index;
+        slice.text.clear();
+        slice.auxLabel = QString("IJK")[index] + " 层";
+        slice.auxText.clear();
+        slice.auxSuffix.clear();
+    }
+    auto& crosshair = AddField(position, "display-crosshair", "显示十字线", "check", "true");
+    crosshair.row = "display-crosshair-row";
+    auto& reset = AddField(position, "display-reset", "重置", "button");
+    reset.row = "display-crosshair-row";
+    AddField(position, "display-slice-axes", "显示切片坐标轴", "check", "false");
+    auto& groups = spec.groups;
+    if (auto* field = FindField(groups, "show-3d")) {
+        field->bindKind = "viewVisible";
+        field->bindConstant = "primary-3d";
+    }
+    Bind(groups, "display-mode", "Set", "mode", "string");
+    if (auto* field = FindField(groups, "display-mode")) { field->applyOnChange = true; field->bindKind = "viewMode"; }
+    Bind(groups, "display-quality", "Set", "quality", "string");
+    if (auto* field = FindField(groups, "display-quality")) { field->applyOnChange = true; field->bindKind = "viewQuality"; }
+    if (auto* field = FindField(groups, "display-slices")) field->bindKind = "sliceVisible";
+    Bind(groups, "display-opacity", "Set", "opacity", "number");
+    if (auto* field = FindField(groups, "display-opacity")) { field->applyOnChange = true; field->bindKind = "viewOpacity"; }
+    Range(groups, "display-opacity", 0, 1, 0.001);
+    if (auto* field = FindField(groups, "display-planes")) Bind(*field, "Visibility", "planes", "boolAction");
+    if (auto* field = FindField(groups, "display-ruler")) Bind(*field, "Visibility", "ruler", "boolAction");
+    if (auto* field = FindField(groups, "display-axes")) { Bind(*field, "Set", "axes", "viewAxes"); field->applyOnChange = false; }
+    if (auto* field = FindField(groups, "display-fit")) field->bindAction = "Reset";
+    Bind(groups, "display-iso", "Set", "iso", "number");
+    if (auto* field = FindField(groups, "display-iso")) { field->applyOnChange = true; field->bindKind = "viewIso"; }
+    // 参考实现的窗宽/窗位并排两列、各带滑杆，二者同属 View 的 windowLevel=[窗宽, 窗位]。
+    Bind(groups, "display-ww", "Set", "windowLevel.0", "number");
+    if (auto* field = FindField(groups, "display-ww")) { field->applyOnChange = true; field->bindKind = "viewWindow"; }
+    Bind(groups, "display-wc", "Set", "windowLevel.1", "number");
+    if (auto* field = FindField(groups, "display-wc")) { field->applyOnChange = true; field->bindKind = "viewWindow"; }
+    if (auto* field = FindField(groups, "display-auto-window")) field->bindKind = "autoWindow";
+    for (int index = 0; index < axes.size(); ++index) {
+        Bind(groups, "display-slice-" + axes[index], "Cursor",
+            "world." + QString::number(index), "number");
+        if (auto* field = FindField(groups, "display-slice-" + axes[index])) {
+            // 世界位置由层号 × 间距 × 方向余弦 + 原点换算，随当前数据刷新。
+            field->bindKind = "sliceCursor";
+            field->applyOnChange = true;
+        }
+    }
+    if (auto* field = FindField(groups, "display-crosshair")) Bind(*field, "Visibility", "crosshair", "boolAction");
+    // 切片坐标轴按三个切片视图分别下发 Set.isAxesVisible，与三维方向轴互不共享状态。
+    if (auto* field = FindField(groups, "display-slice-axes")) field->bindKind = "sliceAxes";
+    if (auto* field = FindField(groups, "display-reset")) {
+        field->bindAction = "Cursor";
+        field->bindKind = "resetCursor";
+    }
+    return spec;
+}
+ProtoPageSpec BuildPoseSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "pose";
+    spec.title = "模型姿态";
+    spec.bodyEnabled = false;
+    auto& group = AddGroup(spec.groups, {});
+    auto& mode = AddField(group, "pose-mode", "", "modes", "translate");
+    Options(mode, {{"translate", "平移"}, {"rotate", "旋转"}});
+    mode.columns = 2;
+    // 图册在模式行下方有“操作轴”分组标题（pose-default 与 pose-matrices 均可见）。
+    auto& axisTitle = AddField(group, "pose-axis-title", "操作轴", "label");
+    axisTitle.when = WhenIs("pose-mode", "rotate");
+    auto& axis = AddField(group, "pose-axis", "", "modes", "0");
+    Options(axis, {{"0", "X轴"}, {"1", "Y轴"}, {"2", "Z轴"}});
+    axis.columns = 3;
+    axis.when = WhenIs("pose-mode", "rotate");
+    // 图册在滑杆上方按模式显示“世界坐标位移分量”或“旋转角度”。
+    auto& translateTitle = AddField(group, "pose-translate-title", "世界坐标位移分量", "label");
+    translateTitle.when = WhenIs("pose-mode", "translate");
+    // 平移按世界坐标 X/Y/Z 三个分量输入：4×4 姿态入口支持任意平移向量。
+    auto& translation = AddField(group, "pose-translation", "", "vector", "", {"0", "0", "0"});
+    translation.axisLabels = QStringList{"X", "Y", "Z"};
+    translation.when = WhenIs("pose-mode", "translate");
+    auto& rotateTitle = AddField(group, "pose-rotate-title", "旋转角度", "label");
+    rotateTitle.when = WhenIs("pose-mode", "rotate");
+    // 参考实现的滑杆与数值框同排：旋转按角度。
+    auto& scalar = AddField(group, "pose-scalar", "", "range", "0");
+    scalar.minimum = -180;
+    scalar.maximum = 180;
+    scalar.text = "0";
+    scalar.when = WhenIs("pose-mode", "rotate");
+    auto& centerGroup = AddGroup(spec.groups, "旋转中心 · 世界坐标", WhenIs("pose-mode", "rotate"));
+    auto& center = AddField(centerGroup, "pose-center", "", "vector", "", {"0", "0", "0"});
+    center.axisLabels = QStringList{"X", "Y", "Z"};
+    auto& advanced = AddGroup(spec.groups, "变换矩阵", {}, true);
+    AddField(advanced, "pose-target-label", "目标姿态矩阵", "label");
+    auto& poseTarget = AddField(advanced, "pose-target-matrix", "", "matrix", "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
+    poseTarget.matrixCount = 16;
+    AddField(advanced, "pose-delta-label", "本次变换矩阵", "label");
+    auto& poseDelta = AddField(advanced, "pose-delta-matrix", "", "matrix", "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
+    poseDelta.matrixCount = 16;
+    auto& groups = spec.groups;
+    Bind(groups, "pose-scalar", "Rotate", "angleDeg", "poseScalar");
+    Range(groups, "pose-scalar", -180, 180, 0.1);
+    if (auto* field = FindField(groups, "pose-axis")) {
+        field->bindAction = "Rotate";
+        field->bindPath = "worldAxis";
+        field->bindKind = "axis";
+    }
+    Bind(groups, "pose-center", "Rotate", "worldCenter", "numbers3");
+    // 参考实现的平移模式没有对应后端动作：姿态只支持绕世界轴旋转，平移无法提交。
+    if (auto* field = FindField(groups, "pose-mode")) field->bindKind = "localPoseMode";
+    // 姿态通过 4×4 绝对 modelToWorld 提交（ModelRotationAction::SetMatrix）；两份矩阵只读显示，
+    // 目标矩阵即在身份/当前姿态上合成后的提交值。
+    Disable(groups, "pose-target-matrix",
+        "目标姿态矩阵为确认时提交的 4×4 姿态预览（只读）。");
+    Disable(groups, "pose-delta-matrix",
+        "本次变换矩阵按位移与旋转合成，确认时并入目标姿态（只读）。");
+    auto& begin = AddFooter(spec.footer, "pose-begin", "编辑", true, "pose-row");
+    begin.action = "SetEnabled";
+    begin.business = false;
+    begin.extra = QJsonObject{{"isEnabled", true}};
+    auto& confirm = AddFooter(spec.footer, "pose-confirm", "确认", true, "pose-row");
+    confirm.action = "SetMatrix";
+    confirm.business = false;
+    confirm.hidden = true;
+    auto& cancel = AddFooter(spec.footer, "pose-cancel", "取消", false, "pose-row");
+    cancel.action = "Cancel";
+    cancel.business = false;
+    cancel.hidden = true;
+    auto& undo = AddFooter(spec.footer, "pose-undo", "撤销", false, "pose-row");
+    undo.action = "Undo";
+    undo.business = false;
+    undo.disabledReason = "当前没有可撤销的姿态调整。";
+    return spec;
+}
+ProtoPageSpec BuildArtifactSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "artifact";
+    spec.title = "校正";
+    auto& candidate = AddGroup(spec.groups, {});
+    // 图册的“无候选”是普通文本行，不是加粗小标题。
+    AddField(candidate, "artifact-candidates", "无候选", "label");
+    auto& input = AddGroup(spec.groups, "输入");
+    AddField(input, "artifact-source-label", "灰度数据", "label");
+    auto& sourceField = AddField(input, "artifact-source", "", "reference");
+    sourceField.placeholder = "可选数据 ID";
+    sourceField.kinds = "data";
+    auto& operation = AddGroup(spec.groups, "校正操作");
+    auto& methods = AddField(operation, "artifact-methods", "", "modes", "ring");
+    Options(methods, {{"ring", "环校正"}, {"diffusion", "扩散"}, {"smooth", "组合"}});
+    methods.columns = 3;
+    AddField(operation, "artifact-processing", "处理范围 ROI", "reference").placeholder = "可选 ROI ID";
+    AddField(operation, "artifact-protection", "保护范围 ROI", "reference").placeholder = "可选 ROI ID";
+    AddField(operation, "artifact-quality", "质量采样 ROI", "reference").placeholder = "可选 ROI ID";
+    auto& ring = AddGroup(spec.groups, {});
+    ring.when = WhenAny("artifact-methods", {"ring", "smooth"});
+    AddField(ring, "artifact-axis-title", "网格轴", "label");
+    auto& axis = AddField(ring, "artifact-axis", "", "modes", "2");
+    Options(axis, {{"0", "X"}, {"1", "Y"}, {"2", "Z"}});
+    axis.columns = 3;
+    auto& indexU = AddField(ring, "artifact-index", "环中心 U / 体素索引", "text");
+    indexU.row = "artifact-center-row";
+    indexU.placeholder = "未指定";
+    auto& indexV = AddField(ring, "artifact-index-v", "环中心 V / 体素索引", "text");
+    indexV.row = "artifact-center-row";
+    indexV.placeholder = "未指定";
+    // 扩散参数：参考 schema 的完整四项；仅在扩散/组合模式下可见。
+    auto& diffusionGroup = AddGroup(spec.groups, "扩散参数", WhenAny("artifact-methods", {"diffusion", "smooth"}));
+    AddField(diffusionGroup, "artifact-iterations", "迭代次数", "text", "4");
+    AddField(diffusionGroup, "artifact-diffusion-threshold", "扩散阈值", "text", "1");
+    AddField(diffusionGroup, "artifact-factor", "扩散系数", "text", "0.25");
+    AddField(diffusionGroup, "artifact-slab", "分块深度", "text", "8");
+    auto& groups = spec.groups;
+    Bind(groups, "artifact-source", "Ring|Diffusion|Combined", "source", "string");
+    Bind(groups, "artifact-processing", "Ring|Diffusion|Combined", "processingRoi", "string");
+    Bind(groups, "artifact-protection", "Ring|Diffusion|Combined", "protectionRoi", "string");
+    Bind(groups, "artifact-quality", "Ring|Diffusion|Combined", "qualityRoi", "string");
+    if (auto* field = FindField(groups, "artifact-axis")) {
+        field->bindAction = "Ring|Combined";
+        field->bindPath = "ring.axis";
+        field->bindKind = "integer";
+    }
+    Bind(groups, "artifact-index", "Ring|Combined", "ring.centerIndex.0", "number");
+    Bind(groups, "artifact-index-v", "Ring|Combined", "ring.centerIndex.1", "number");
+    Bind(groups, "artifact-iterations", "Diffusion|Combined", "diffusion.iterations", "number");
+    Bind(groups, "artifact-diffusion-threshold", "Diffusion|Combined", "diffusion.threshold", "number");
+    Bind(groups, "artifact-factor", "Diffusion|Combined", "diffusion.factor", "number");
+    Bind(groups, "artifact-slab", "Diffusion|Combined", "diffusion.slabDepth", "number");
+    auto& run = AddFooter(spec.footer, "artifact-generate", "生成校正候选", true);
+    run.action = "Ring";
+    run.business = false;
+    run.extra = QJsonObject{{"__fromField", "artifact-methods"},
+        {"__map", QJsonObject{{"ring", "Ring"}, {"diffusion", "Diffusion"}, {"smooth", "Combined"}}}};
+    // 环中心留空时后端按数据截面中心自动估计，不作为必填门禁。
+    run.tooltip = "参数须为有限数值；环中心留空时按数据截面中心自动估计。";
+    run.when = WhenAny("artifact-methods", {"ring", "smooth"});
+    return spec;
+}
+ProtoPageSpec BuildRoiSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "roi";
+    spec.title = "ROI";
+    auto& taskGroup = AddGroup(spec.groups, {});
+    auto& task = AddField(taskGroup, "roi-task", "", "modes", "create");
+    Options(task, {{"create", "新建"}, {"edit", "编辑"}, {"operation", "运算"}});
+    task.columns = 3;
+    auto& world = AddGroup(spec.groups, "世界 RAS / mm", WhenAny("roi-task", {"create", "edit"}));
+    AddField(world, "roi-shape-title", "形状", "heading");
+    auto& shape = AddField(world, "roi-shape", "", "modes", "Box");
+    Options(shape, {{"Box", "ROI盒"}, {"Sphere", "球"}, {"Cylinder", "圆柱"}, {"Ellipsoid", "椭球"},
+        {"HalfSpace", "半空间"}, {"EllipticCylinder", "椭圆柱"}, {"Contour", "轮廓"},
+        {"ProjectedContour", "投影轮廓"}, {"Brush", "笔刷"}, {"MaskReference", "掩膜引用"}});
+    shape.columns = 3;
+    auto& centerTitle = AddField(world, "roi-center-title", "中心 / mm", "heading");
+    centerTitle.trailingButton = "使用数据范围";
+    centerTitle.trailingAction = "dataRangeCenter";
+    centerTitle.trailingConstant = "roi-center";
+    auto& center = AddField(world, "roi-center", "", "vector", "", {"0", "0", "0"});
+    center.axisLabels = QStringList{"X", "Y", "Z"};
+    AddField(world, "roi-size-title", "全尺寸 / mm", "heading");
+    auto& size = AddField(world, "roi-size", "", "vector", "", {"80", "120", "60"});
+    size.axisLabels = QStringList{"长X", "宽Y", "高Z"};
+    size.when = WhenAny("roi-shape", {"Box", "Ellipsoid", "EllipticCylinder"});
+    auto& radius = AddField(world, "roi-radius", "半径 / mm", "text", "30");
+    radius.when = WhenAny("roi-shape", {"Sphere", "Cylinder", "Brush"});
+    auto& height = AddField(world, "roi-height", "高度 / mm", "text", "80");
+    height.when = WhenAny("roi-shape", {"Cylinder", "EllipticCylinder"});
+    auto& axis = AddField(world, "roi-axis", "轴向", "vector", "", {"0", "0", "1"});
+    axis.when = WhenAny("roi-shape", {"Cylinder", "EllipticCylinder"});
+    auto& normal = AddField(world, "roi-normal", "平面法向 / 无单位", "vector", "", {"0", "0", "1"});
+    normal.when = WhenIs("roi-shape", "HalfSpace");
+    auto& contour = AddField(world, "roi-contour", "轮廓点 / mm", "matrix", "");
+    contour.when = WhenAny("roi-shape", {"Contour", "ProjectedContour"});
+    auto& mask = AddField(world, "roi-mask-reference", "掩膜引用", "reference");
+    mask.when = WhenIs("roi-shape", "MaskReference");
+    // 掩膜引用需要 32 位十六进制:generation 修订串，且必须指向标签图或二值掩膜；
+    // 区域几何（ROI 结果）本身不是掩膜输入，不能作为候选。
+    mask.trailingButton = "从场景选取";
+    mask.trailingAction = "pickReference";
+    mask.trailingConstant = "roi-mask-reference";
+    mask.kinds = "mask";
+    auto& target = AddGroup(spec.groups, "目标", WhenIs("roi-task", "edit"));
+    auto& editTarget = AddField(target, "roi-edit-target", "编辑目标", "reference");
+    editTarget.placeholder = "选择要编辑的已保存 ROI";
+    editTarget.kinds = "roi";
+    // 目标既可从已保存 ROI 列表选择，也可由场景树的“编辑”动作写入。
+    editTarget.trailingButton = "从场景选取";
+    editTarget.trailingAction = "pickReference";
+    editTarget.trailingConstant = "roi-edit-target";
+    auto& operation = AddGroup(spec.groups, "ROI运算", WhenIs("roi-task", "operation"));
+    auto& family = AddField(operation, "roi-family", "运算类型", "modes", "set");
+    Options(family, {{"set", "ROI集合运算"}, {"morphology", "形态学"}});
+    family.columns = 2;
+    auto& setOperation = AddField(operation, "roi-set-operation", "集合运算", "modes", "union");
+    Options(setOperation, {{"union", "并集"}, {"intersection", "交集"}, {"difference", "差集"}});
+    setOperation.columns = 3;
+    setOperation.when = WhenIs("roi-family", "set");
+    auto& operandA = AddField(operation, "roi-operand-a", "操作数 A", "reference");
+    operandA.placeholder = "选择 ROI A";
+    operandA.kinds = "roi";
+    operandA.trailingButton = "从场景选取";
+    operandA.trailingAction = "pickReference";
+    operandA.trailingConstant = "roi-operand-a";
+    auto& operandB = AddField(operation, "roi-operand-b", "操作数 B", "reference");
+    operandB.placeholder = "选择 ROI B";
+    operandB.kinds = "roi";
+    operandB.trailingButton = "从场景选取";
+    operandB.trailingAction = "pickReference";
+    operandB.trailingConstant = "roi-operand-b";
+    operandB.when = WhenIs("roi-family", "set");
+    auto& expression = AddField(operation, "roi-expression", "表达式", "text");
+    expression.placeholder = "A ∪ B / A ∩ B / A − B；留空按上面选择执行";
+    expression.when = WhenIs("roi-family", "set");
+    auto& morphInput = AddField(operation, "roi-morph-input", "输入 ROI", "reference");
+    morphInput.placeholder = "选择要膨胀/腐蚀的 ROI";
+    morphInput.kinds = "roi";
+    morphInput.trailingButton = "从场景选取";
+    morphInput.trailingAction = "pickReference";
+    morphInput.trailingConstant = "roi-morph-input";
+    morphInput.when = WhenIs("roi-family", "morphology");
+    auto& morphOperation = AddField(operation, "roi-morph-operation", "形态学", "modes", "dilate");
+    Options(morphOperation, {{"dilate", "膨胀"}, {"erode", "腐蚀"}, {"open", "开运算"}, {"close", "闭运算"}});
+    morphOperation.columns = 4;
+    morphOperation.when = WhenIs("roi-family", "morphology");
+    auto& morphRadius = AddField(operation, "roi-morph-radius", "半径", "text", "1.0");
+    morphRadius.when = WhenIs("roi-family", "morphology");
+    auto& morphUnit = AddField(operation, "roi-morph-unit", "单位", "modes", "Millimetres");
+    Options(morphUnit, {{"Millimetres", "毫米"}, {"Voxels", "体素"}});
+    morphUnit.columns = 2;
+    morphUnit.when = WhenIs("roi-family", "morphology");
+    auto& advanced = AddGroup(spec.groups, "坐标与变换", WhenAny("roi-task", {"create", "edit"}), true);
+    auto& roiDirection = AddField(advanced, "roi-direction", "3 × 3 方向", "matrix", "1 0 0\n0 1 0\n0 0 1");
+    roiDirection.matrixCount = 9;
+    auto& roiTransform = AddField(advanced, "roi-transform", "4 × 4 变换", "matrix", "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
+    roiTransform.matrixCount = 16;
+    AddField(advanced, "roi-name", "名称", "text");
+    auto& groups = spec.groups;
+    const QString draft = "SetDraft";
+    Bind(groups, "roi-shape", draft, "shape", "string");
+    Bind(groups, "roi-center", draft, "centerMM", "numbers3");
+    Bind(groups, "roi-size", draft, "sizeMM", "numbers3");
+    Bind(groups, "roi-radius", draft, "radius", "number");
+    Bind(groups, "roi-height", draft, "height", "number");
+    Bind(groups, "roi-axis", draft, "axis", "numbers3");
+    Bind(groups, "roi-normal", draft, "axis", "numbers3");
+    Bind(groups, "roi-contour", draft, "contours", "contour");
+    Bind(groups, "roi-mask-reference", draft, "mask", "string");
+    Bind(groups, "roi-name", draft, "name", "string");
+    if (auto* field = FindField(groups, "roi-edit-target")) {
+        field->bindAction = "Edit";
+        field->bindPath = "roi";
+        field->bindKind = "presence";
+    }
+    Disable(groups, "roi-direction", "既有 ROI 参数按形状字段接收方向，未单独暴露 3×3 方向矩阵。");
+    Disable(groups, "roi-transform", "既有 ROI 参数不接受 4×4 变换，几何由形状字段与方向给出。");
+    // 目标、操作数与表达式走独立的后端动作，不再禁用。
+    auto& save = AddFooter(spec.footer, "roi-save", "保存为ROI", true);
+    save.when = WhenIs("roi-task", "create");
+    save.action = "SetDraft";
+    save.business = false;
+    save.extra = QJsonObject{{"__sequence", QJsonArray{"Begin", "Commit"}}, {"__source", "SetDraft"}};
+    auto& saveEdit = AddFooter(spec.footer, "roi-save-edit", "保存修改", true);
+    saveEdit.when = WhenIs("roi-task", "edit");
+    auto& run = AddFooter(spec.footer, "roi-run", "执行运算", true);
+    run.when = WhenIs("roi-task", "operation");
+    return spec;
+}
+ProtoPageSpec BuildCropSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "crop";
+    spec.title = "裁切";
+    auto& keepGroup = AddGroup(spec.groups, "保留方式");
+    auto& keep = AddField(keepGroup, "crop-keep", "", "modes", "KeepInside");
+    Options(keep, {{"KeepInside", "保留内部"}, {"RemoveInside", "保留外部"}});
+    keep.columns = 2;
+    auto& shapeGroup = AddGroup(spec.groups, "裁切形状");
+    auto& shape = AddField(shapeGroup, "crop-shape", "", "modes", "Box");
+    Options(shape, {{"Box", "□ 盒形"}, {"Plane", "∕ 平面"}, {"Sphere", "○ 球形"}, {"Cylinder", "▱ 圆柱"}});
+    shape.columns = 2;
+    auto& exact = AddGroup(spec.groups, "精确参数", {}, true);
+    auto& center = AddField(exact, "crop-center", "位置 / mm", "vector", "", {"0", "0", "0"});
+    center.axisLabels = QStringList{"X", "Y", "Z"};
+    auto& size = AddField(exact, "crop-size", "尺寸 / mm", "vector", "", {"80", "100", "60"});
+    size.axisLabels = QStringList{"X", "Y", "Z"};
+    size.when = WhenIs("crop-shape", "Box");
+    auto& radius = AddField(exact, "crop-radius", "半径 / mm", "text", "30");
+    radius.when = WhenAny("crop-shape", {"Sphere", "Cylinder"});
+    auto& height = AddField(exact, "crop-height", "高度 / mm", "text", "80");
+    height.when = WhenIs("crop-shape", "Cylinder");
+    auto& angles = AddField(exact, "crop-angles", "绕 X / Y / Z 的角度 / °", "vector", "", {"0", "0", "0"});
+    angles.axisLabels = QStringList{"X", "Y", "Z"};
+    angles.when = WhenAny("crop-shape", {"Box", "Plane", "Cylinder"});
+    // 显式 ROI 约束：BuildResult 携带 inputRoi 时从文档 Root 按该 ROI 构建，
+    // 不消费上面的精确裁切历史（CropHostFeature.h: CropHostRequest::inputRoi）。
+    auto& regionGroup = AddGroup(spec.groups, "ROI 约束");
+    auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");
+    region.placeholder = "可选 ROI ID";
+    region.kinds = "roi";
+    region.trailingButton = "从场景选取";
+    region.trailingAction = "pickReference";
+    region.trailingConstant = "crop-region";
+    auto& groups = spec.groups;
+    Bind(groups, "crop-keep", "Start|AppendExact", "removalMode", "string");
+    Bind(groups, "crop-shape", "Start|AppendExact", "shape", "string");
+    // 精确参数按 AppendExact 契约组合：位置/尺寸/角度在页内合成 4×4 矩阵，
+    // 球/圆柱的轴由角度旋出；半径与高度必须是有限正数。
+    Bind(groups, "crop-center", "AppendExact", "center", "numbers3");
+    Bind(groups, "crop-radius", "AppendExact", "radius", "positive");
+    Bind(groups, "crop-height", "AppendExact", "height", "positive");
+    Bind(groups, "crop-region", "BuildResult", "inputRoi", "string");
+    auto& preview = AddFooter(spec.footer, "crop-preview", "预览", false, "crop-row");
+    preview.action = "AppendExact";
+    preview.business = false;
+    auto& build = AddFooter(spec.footer, "crop-build", "确认", false, "crop-row");
+    build.action = "BuildResult";
+    build.business = false;
+    auto& save = AddFooter(spec.footer, "crop-save-roi", "保存为ROI", false, "crop-row");
+    save.action = "SaveRoi";
+    save.business = false;
+    return spec;
+}
+ProtoPageSpec BuildSurfaceSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "surface";
+    spec.title = "表面测定";
+    auto& gray = AddGroup(spec.groups, "灰度模式");
+    AddField(gray, "surface-source-label", "阈值来源", "label");
+    auto& source = AddField(gray, "surface-source", "", "modes", "auto");
+    Options(source, {{"auto", "自动估计"}, {"manual", "手动设置"}});
+    source.columns = 2;
+    // 图册手动模式不显示分组标题，直接接“初始 ISO”与并列的背景/材料灰度。
+    auto& manual = AddGroup(spec.groups, {}, WhenIs("surface-source", "manual"));
+    AddField(manual, "surface-iso", "初始 ISO", "text").placeholder = "未指定";
+    auto& low = AddField(manual, "surface-low", "背景灰度", "text");
+    low.row = "surface-gray-row";low.placeholder = "未指定";
+    auto& high = AddField(manual, "surface-high", "材料灰度", "text");
+    high.row = "surface-gray-row";high.placeholder = "未指定";
+    auto& componentsGroup = AddGroup(spec.groups, "连通部分");
+    AddField(componentsGroup, "surface-components-label", "保留范围", "label");
+    auto& components = AddField(componentsGroup, "surface-components", "", "modes", "All");
+    Options(components, {{"All", "全部"}, {"Largest", "最大部分"}, {"Seeded", "点选部分"}});
+    components.columns = 3;
+    AddField(componentsGroup, "surface-minimum", "最小封闭部分 / 体素", "text", "0");
+    auto& seed = AddField(componentsGroup, "surface-seed-point", "拾取位置 / 模型长度单位", "vector",
+        "", {"", "", ""});
+    seed.when = WhenIs("surface-components", "Seeded");
+    seed.axisLabels = QStringList{"X", "Y", "Z"};
+    auto& pick = AddField(componentsGroup, "surface-pick-point", "从视图拾取位置", "button");
+    pick.when = WhenIs("surface-components", "Seeded");
+    auto& regionGroup = AddGroup(spec.groups, "表面选区");
+    auto& region = AddField(regionGroup, "surface-region", "表面选区 ROI", "reference");
+    region.placeholder = "可选 ROI ID";
+    region.kinds = "roi";
+    region.trailingButton = "从场景选取";
+    region.trailingAction = "pickReference";
+    region.trailingConstant = "surface-region";
+    // 后端把 analysisRoi 作为“完整表面上的选片”，网格点数仍是完整表面；选区面积/选区网格
+    // 来自 selectedAreaMM2/selectionMesh，单独显示，避免用户误以为点数应缩小。
+    AddField(regionGroup, "surface-selection-summary", "选区结果", "label", "未选择选区");
+    auto& exportGroup = AddGroup(spec.groups, "采样与文件导出", {}, true);
+    AddField(exportGroup, "surface-visible", "显示当前表面", "check", "true");
+    AddField(exportGroup, "surface-objects", "查看连通对象", "button");
+    // 图册的“采样数量”在后端没有对应导出参数（ExportNominalMeshFixture 不接收采样数量），
+    // 保留会形成永远禁用的无效控件；按用户要求隐藏该字段。
+    AddField(exportGroup, "surface-export-path", "导出文件", "text", "surface.ply");
+    auto& exportMatrix = AddField(exportGroup, "surface-export-matrix", "4 × 4 网格变换", "matrix",
+        "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
+    exportMatrix.matrixCount = 16;
+    AddField(exportGroup, "surface-selection-only", "仅当前选择", "check", "true");
+    AddField(exportGroup, "surface-export", "导出", "button");
+    auto& groups = spec.groups;
+    // 初始 ISO 为空表示采用自动估计；一旦填写就按 JSON 数字提交，不能以字符串下发。
+    Bind(groups, "surface-iso", "GlobalAutomatic", "initialIsoValue", "number");
+    Bind(groups, "surface-low", "GlobalAutomatic", "materialRange", "rangeLow");
+    Bind(groups, "surface-high", "GlobalAutomatic", "materialRange", "rangeHigh");
+    Bind(groups, "surface-components", "GlobalAutomatic", "componentSelection", "string");
+    Bind(groups, "surface-seed-point", "GlobalAutomatic", "seedModelPoint", "numbers3");
+    Disable(groups, "surface-seed-point",
+        "Host 只提供 SurfaceObjectPickModeRequest（表面对象选择），没有 3D 模型点拾取请求；拾取位置只能手工输入。");
+    Disable(groups, "surface-pick-point",
+        "Host 没有 3D 点拾取请求；该按钮保持禁用，须在拾取位置字段手工输入 X/Y/Z。");
+    Bind(groups, "surface-minimum", "GlobalAutomatic", "minimumObjectVoxels", "u64string");
+    Bind(groups, "surface-region", "GlobalAutomatic", "analysisRoi", "string");
+    if (auto* field = FindField(groups, "surface-visible")) {
+        field->bindAction = "Visibility";
+        field->bindPath = "isVisible";
+        field->bindKind = "boolAction";
+    }
+    if (auto* field = FindField(groups, "surface-objects")) field->bindAction = "ReadObjects";
+    Bind(groups, "surface-export-path", "ExportNominalMeshFixture", "outputPath", "string");
+    Bind(groups, "surface-export-matrix", "ExportNominalMeshFixture", "transform", "matrix");
+    Bind(groups, "surface-selection-only", "ExportNominalMeshFixture", "selectionOnly", "bool");
+    if (auto* field = FindField(groups, "surface-export")) field->bindAction = "ExportNominalMeshFixture";
+    auto& run = AddFooter(spec.footer, "surface-run", "生成表面", true);
+    run.action = "GlobalAutomatic";
+    run.business = true;
+    return spec;
+}
+ProtoPageSpec BuildPartSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "part";
+    spec.title = "零件分割";
+    auto& tabs = AddGroup(spec.groups, {});
+    auto& tab = AddField(tabs, "part-tabs", "", "modes", "segment");
+    Options(tab, {{"segment", "分割"}, {"edit", "零件编辑"}});
+    tab.columns = 2;
+    auto& segment = AddGroup(spec.groups, {}, WhenIs("part-tabs", "segment"));
+    AddField(segment, "part-threshold", "分割灰度阈值", "text");
+    AddField(segment, "part-minimum", "最小零件体素数", "text", "1");
+    auto& edit = AddGroup(spec.groups, {}, WhenIs("part-tabs", "edit"));
+    // 目标零件从当前零件目录选择（列目录中的零件）；协议提交零件绑定的完整引用，
+    // 不依赖“目录唯一选择”哨兵，避免多选时误提交到错误目标。
+    auto& target = AddField(edit, "part-target", "目标零件", "partselect");
+    target.placeholder = "未选择";
+    auto& tools = AddField(edit, "part-tools", "", "modes", "paint");
+    Options(tools, {{"paint", "涂绘"}, {"erase", "擦除"}, {"fill", "填充"}, {"island", "孤岛"},
+        {"grow", "生长"}, {"split", "拆分"}, {"merge", "合并"}});
+    tools.columns = 3;
+    const auto editTool = [](const QJsonArray& tools) { return QJsonObject{{"part-tabs", "edit"}, {"part-tools", tools}}; };
+    auto& brush = AddGroup(spec.groups, {}, editTool(QJsonArray{"paint", "erase"}));
+    auto& radius = AddField(brush, "part-brush-radius", "笔刷半径 / mm", "text", "1");
+    radius.row = "part-brush-row";
+    auto& point = AddField(brush, "part-brush-point", "笔刷点 / mm", "vector", "", {"", "", ""});
+    point.row = "part-brush-row";point.axisLabels = QStringList{"X", "Y", "Z"};
+    auto& fillGroup = AddGroup(spec.groups, {}, editTool(QJsonArray{"fill"}));
+    auto& fillSeed = AddField(fillGroup, "part-fill-seed", "填充种子 / 体素索引", "vector", "", {"", "", ""});
+    fillSeed.axisLabels = QStringList{"X", "Y", "Z"};
+    auto& islandGroup = AddGroup(spec.groups, {}, editTool(QJsonArray{"island"}));
+    AddField(islandGroup, "part-island-min", "最小连通块体素数", "text", "1");
+    auto& growGroup = AddGroup(spec.groups, {}, editTool(QJsonArray{"grow"}));
+    // 图册要求按种子逐行编辑（X/Y/Z + 移除，可添加）；行内值序列化为既有的 seedList 文本。
+    AddField(growGroup, "part-grow-seeds", "生长种子 / 体素索引", "seedrows", "grow");
+    auto& growMin = AddField(growGroup, "part-grow-min", "灰度下限（存储值）", "text", "0");
+    growMin.row = "part-grow-range";
+    auto& growMax = AddField(growGroup, "part-grow-max", "灰度上限（存储值）", "text", "1");
+    growMax.row = "part-grow-range";
+    auto& splitGroup = AddGroup(spec.groups, {}, editTool(QJsonArray{"split"}));
+    AddField(splitGroup, "part-split-seeds", "拆分种子 / 体素索引与子序号", "seedrows", "split");
+    auto& mergeGroup = AddGroup(spec.groups, {}, editTool(QJsonArray{"merge"}));
+    AddField(mergeGroup, "part-merge-parts", "待合并零件", "multiparts");
+    auto& scope = AddGroup(spec.groups, "修改范围", WhenIs("part-tabs", "edit"));
+    auto& editRoi = AddField(scope, "part-edit-roi", "编辑范围 ROI", "reference");
+    editRoi.kinds = "roi";editRoi.placeholder = "可选 ROI ID";
+    auto& protectRoi = AddField(scope, "part-protection-roi", "保护范围 ROI", "reference");
+    protectRoi.kinds = "roi";protectRoi.placeholder = "可选 ROI ID";
+    AddField(scope, "part-protected-parts", "保护零件", "multiparts");
+    AddField(scope, "part-background-allowed", "允许覆盖背景", "check", "true");
+    AddField(scope, "part-overwrite-parts", "允许覆盖的零件", "multiparts");
+    auto& groups = spec.groups;
+    Bind(groups, "part-threshold", "Start", "threshold", "number");
+    Bind(groups, "part-minimum", "Start", "minPartVoxels", "u64string");
+    Bind(groups, "part-target", "Paint|Erase|Fill|Island|Grow|Split", "target", "partTarget");
+    Bind(groups, "part-brush-radius", "Paint|Erase", "radiusMM", "number");
+    Bind(groups, "part-brush-point", "Paint|Erase", "sourcePointsMM", "pointList");
+    Bind(groups, "part-fill-seed", "Fill", "seed", "numbers3");
+    Bind(groups, "part-island-min", "Island", "minIslandVoxels", "u64string");
+    Bind(groups, "part-grow-seeds", "Grow", "seeds", "seedList");
+    Bind(groups, "part-grow-min", "Grow", "minimum", "number");
+    Bind(groups, "part-grow-max", "Grow", "maximum", "number");
+    Bind(groups, "part-split-seeds", "Split", "seeds", "splitSeeds");
+    Bind(groups, "part-merge-parts", "Merge", "parts", "partRefs");
+    Bind(groups, "part-edit-roi", "Paint|Erase|Fill|Island|Grow|Split|Merge", "editRoi", "string");
+    Bind(groups, "part-protection-roi", "Paint|Erase|Fill|Island|Grow|Split|Merge", "protectionRoi", "string");
+    Bind(groups, "part-protected-parts", "Paint|Erase|Fill|Island|Grow|Split|Merge", "protectedParts", "partRefs");
+    Bind(groups, "part-background-allowed", "Paint|Grow", "isBackgroundAllowed", "bool");
+    Bind(groups, "part-overwrite-parts", "Paint|Grow", "overwriteParts", "partRefs");
+    auto& run = AddFooter(spec.footer, "part-start", "开始分割", true);
+    run.action = "Start";
+    run.business = true;
+    run.when = WhenIs("part-tabs", "segment");
+    auto& preview = AddFooter(spec.footer, "part-preview", "预览修改", true);
+    preview.action = "Paint";
+    preview.business = false;
+    preview.extra = QJsonObject{{"__fromField", "part-tools"},
+        {"__map", QJsonObject{{"paint", "Paint"}, {"erase", "Erase"}, {"fill", "Fill"}, {"island", "Island"},
+            {"grow", "Grow"}, {"split", "Split"}, {"merge", "Merge"}}}};
+    preview.when = WhenIs("part-tabs", "edit");
+    auto& apply = AddFooter(spec.footer, "part-commit", "应用修改", false);
+    apply.action = "Commit";
+    apply.business = false;
+    apply.when = WhenIs("part-tabs", "edit");
+    auto& cancel = AddFooter(spec.footer, "part-discard", "取消修改", false);
+    cancel.action = "Discard";
+    cancel.business = false;
+    cancel.when = WhenIs("part-tabs", "edit");
+    return spec;
+}
+ProtoPageSpec BuildWallSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "wall";
+    spec.title = "壁厚";
+    auto& tabs = AddGroup(spec.groups, {});
+    auto& tab = AddField(tabs, "wall-tabs", "", "modes", "compute");
+    Options(tab, {{"compute", "计算"}, {"evaluate", "评价与显示"}});
+    tab.columns = 2;
+    auto& compute = AddGroup(spec.groups, {}, WhenIs("wall-tabs", "compute"));
+    AddField(compute, "wall-source-label", "灰度数据", "label");
+    auto& source = AddField(compute, "wall-source", "", "reference", "current");
+    source.placeholder = "当前输入";
+    source.trailingButton = "从场景选取";
+    source.trailingAction = "pickReference";
+    source.kinds = "data";
+    AddField(compute, "wall-label-ref-label", "零件分割结果", "label");
+    auto& labels = AddField(compute, "wall-label-ref", "", "reference", "parts");
+    labels.placeholder = "当前零件标签";
+    labels.trailingButton = "从场景选取";
+    labels.trailingAction = "pickReference";
+    labels.kinds = "labels";
+    auto& materialLabel = AddField(compute, "wall-material-label", "参与测厚的标签", "label");
+    materialLabel.indent = true;
+    auto& material = AddField(compute, "wall-material", "", "modes", "all");
+    Options(material, {{"all", "全部非零标签"}, {"selected", "指定标签编号"}});
+    material.columns = 2;
+    material.indent = true;
+    auto& labelIds = AddField(compute, "wall-labels", "标签编号", "text");
+    labelIds.when = WhenIs("wall-material", "selected");
+    labelIds.indent = true;
+    AddField(compute, "wall-mesh-label", "测厚表面", "label");
+    auto& mesh = AddField(compute, "wall-mesh", "", "reference", "surface");
+    mesh.placeholder = "当前有效测量表面";
+    mesh.trailingButton = "从场景选取";
+    mesh.trailingAction = "pickReference";
+    mesh.kinds = "mesh";
+    auto& threshold = AddGroup(spec.groups, "材料灰度阈值（存储值）", WhenIs("wall-tabs", "compute"));
+    AddField(threshold, "wall-threshold", "", "text", "");
+    auto& parameters = AddGroup(spec.groups, "测厚参数", WhenIs("wall-tabs", "compute"));
+    auto& distance = AddField(parameters, "wall-distance", "最大测量距离 / mm", "text", "1");
+    distance.row = "wall-distance-row";
+    auto& spacing = AddField(parameters, "wall-spacing", "采样间距 / mm", "text", "0.1");
+    spacing.row = "wall-distance-row";
+    auto& evaluate = AddGroup(spec.groups, "壁厚结果", WhenIs("wall-tabs", "evaluate"));
+    auto& result = AddField(evaluate, "wall-current-result", "壁厚结果", "reference", "current");
+    result.placeholder = "当前业务结果";
+    result.kinds = "analysis";
+    AddField(evaluate, "wall-locate", "定位最薄处", "button");
+    auto& tolerance = AddGroup(spec.groups, "公差评价", WhenIs("wall-tabs", "evaluate"));
+    AddField(tolerance, "wall-lower", "合格厚度下限 / mm", "text", "0");
+    AddField(tolerance, "wall-upper", "合格厚度上限 / mm", "text", "1");
+    auto& statistics = AddGroup(spec.groups, "统计条件", WhenIs("wall-tabs", "evaluate"), true);
+    AddField(statistics, "wall-hist-low", "直方图下限 / mm", "text", "0");
+    AddField(statistics, "wall-hist-high", "直方图上限 / mm", "text", "1");
+    AddField(statistics, "wall-bins", "区间数", "text", "32");
+    AddField(statistics, "wall-min-area", "最小区域面积 / mm²", "text", "0");
+    auto& groups = spec.groups;
+    Bind(groups, "wall-source", "Start", "source", "string");
+    Bind(groups, "wall-label-ref", "Start", "labels", "string");
+    Bind(groups, "wall-labels", "Start", "materialLabels", "csv");
+    Bind(groups, "wall-mesh", "Start", "mesh", "string");
+    Bind(groups, "wall-threshold", "Start", "materialThreshold", "number");
+    Bind(groups, "wall-distance", "Start", "maxDistance", "positive");
+    Bind(groups, "wall-spacing", "Start", "sampleSpacing", "positive");
+    // 结果引用接既有 Result 观察动作；显式选择后评价/定位都针对该结果。
+    Bind(groups, "wall-current-result", "Result", "result", "string");
+    if (auto* field = FindField(groups, "wall-current-result")) field->applyOnChange = true;
+    Bind(groups, "wall-lower", "SetEvaluation", "lower", "number");
+    Bind(groups, "wall-upper", "SetEvaluation", "upper", "presenceNumber");
+    Bind(groups, "wall-hist-low", "SetEvaluation", "histogramRange", "rangeLow");
+    Bind(groups, "wall-hist-high", "SetEvaluation", "histogramRange", "rangeHigh");
+    Bind(groups, "wall-bins", "SetEvaluation", "histogramBins", "integer");
+    Bind(groups, "wall-min-area", "SetEvaluation", "minRegionArea", "nonnegative");
+    if (auto* field = FindField(groups, "wall-locate")) field->bindAction = "LocateMinimum";
+    auto& run = AddFooter(spec.footer, "wall-run", "开始测厚", true);
+    run.action = "Start";
+    run.business = true;
+    run.when = WhenIs("wall-tabs", "compute");
+    auto& evaluateButton = AddFooter(spec.footer, "wall-evaluate", "更新评价", true);
+    evaluateButton.action = "SetEvaluation";
+    evaluateButton.business = false;
+    evaluateButton.when = WhenIs("wall-tabs", "evaluate");
+    return spec;
+}
+ProtoPageSpec BuildGapSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "gap";
+    spec.title = "孔隙";
+    auto& tabs = AddGroup(spec.groups, {});
+    auto& tab = AddField(tabs, "gap-tabs", "", "modes", "detect");
+    Options(tab, {{"detect", "检测"}, {"results", "结果与统计"}});
+    tab.columns = 2;
+    auto& input = AddGroup(spec.groups, {}, WhenIs("gap-tabs", "detect"));
+    AddField(input, "gap-source-label", "灰度数据", "label");
+    auto& source = AddField(input, "gap-source", "", "reference", "current");
+    source.placeholder = "当前输入";
+    source.kinds = "data";
+    AddField(input, "gap-use-detection-region", "按 ROI 筛选孔隙", "check", "false");
+    auto& detectionRoi = AddField(input, "gap-detection-roi", "孔隙筛选 ROI", "reference");
+    detectionRoi.placeholder = "可选 ROI ID";
+    detectionRoi.when = WhenIs("gap-use-detection-region", "true");
+    auto& thresholdGroup = AddGroup(spec.groups, "检测阈值", WhenIs("gap-tabs", "detect"));
+    auto& threshold = AddField(thresholdGroup, "gap-threshold-slider", "阈值", "slider");
+    threshold.row = "gap-threshold-row";
+    threshold.indent = true;
+    threshold.minimum = 0;
+    threshold.maximum = 1;
+    auto& ratio = AddField(thresholdGroup, "gap-ratio", "比例", "text");
+    ratio.row = "gap-threshold-row";
+    ratio.indent = true;
+    auto& absolute = AddField(thresholdGroup, "gap-absolute", "绝对值", "text");
+    absolute.row = "gap-threshold-row";
+    absolute.indent = true;
+    auto& background = AddField(thresholdGroup, "gap-background", "背景灰度均值", "text");
+    background.row = "gap-mean-row";
+    background.indent = true;
+    auto& material = AddField(thresholdGroup, "gap-material", "材料灰度均值", "text");
+    material.row = "gap-mean-row";
+    material.indent = true;
+    AddField(thresholdGroup, "gap-filter", "按最小体积过滤", "check", "false");
+    auto& minimum = AddField(thresholdGroup, "gap-minimum", "最小体积 / mm³", "text", "0");
+    minimum.when = WhenIs("gap-filter", "true");
+    auto& results = AddGroup(spec.groups, "检测结果", WhenIs("gap-tabs", "results"));
+    // 结果目录从当前会话的正式孔隙结果目录（result-set 数据）中选择；运行时填充。
+    auto& resultDir = AddField(results, "gap-result-dir", "孔隙结果", "combo");
+    resultDir.placeholder = "当前结果";
+    AddField(results, "gap-result-count", "0 个目录对象", "label");
+    auto& defectRow = AddField(results, "gap-defect-label", "本页孔隙编号", "label");
+    defectRow.row = "gap-defect-row";
+    auto& defect = AddField(results, "gap-defect", "孔隙编号", "text", "1");
+    defect.row = "gap-defect-row";
+    auto& locate = AddField(results, "gap-locate", "定位切片", "button");
+    locate.row = "gap-defect-buttons";
+    auto& select = AddField(results, "gap-select", "选择", "button");
+    select.row = "gap-defect-buttons";
+    auto& isolate = AddField(results, "gap-isolate", "隔离", "button");
+    isolate.row = "gap-defect-buttons";
+    auto& clear = AddField(results, "gap-clear-selection", "清除选择 / 隔离", "button");
+    clear.alignLeft = true;
+    AddField(results, "gap-pick", "拾取孔隙", "check", "false");
+    AddField(results, "gap-selection-state", "未选择孔隙", "label");
+    auto& prevPage = AddField(results, "gap-prev-page", "上一页", "button");
+    prevPage.row = "gap-pager";
+    auto& pageLabel = AddField(results, "gap-page-label", "第 0 / 0 页", "label");
+    pageLabel.row = "gap-pager";
+    auto& nextPage = AddField(results, "gap-next-page", "下一页", "button");
+    nextPage.row = "gap-pager";
+    auto& scope = AddGroup(spec.groups, "统计范围", WhenIs("gap-tabs", "results"));
+    auto& scopeMode = AddField(scope, "gap-scope", "", "modes", "all");
+    Options(scopeMode, {{"all", "全部检测范围"}, {"roi", "指定 ROI"}});
+    scopeMode.columns = 2;
+    auto& evaluationRoi = AddField(scope, "gap-evaluation-roi", "统计范围 ROI", "reference");
+    evaluationRoi.placeholder = "可选 ROI ID";
+    evaluationRoi.when = WhenIs("gap-scope", "roi");
+    // 提交值必须是后端枚举名（GapTest.cpp:45、GapHostTypes.h），显示文案保持中文。
+    auto& policy = AddField(scope, "gap-policy", "统计口径", "combo", "WholeIfIntersects");
+    Options(policy, {{"WholeIfIntersects", "相交则整个孔隙"}, {"InsideOnly", "仅计算 ROI 内交集"}});
+    auto& groups = spec.groups;
+    Bind(groups, "gap-source", "Start", "source", "string");
+    Bind(groups, "gap-detection-roi", "Start", "detectionRoi", "string");
+    Bind(groups, "gap-ratio", "Start", "dataRangeRatio", "ratio");
+    Bind(groups, "gap-absolute", "Start", "absoluteIsoValue", "number");
+    Bind(groups, "gap-background", "Start", "backgroundMean", "number");
+    Bind(groups, "gap-material", "Start", "materialMean", "number");
+    // 结果目录、目录对象数、上下页均由宿主按正式结果目录接口填充/驱动。
+    if (auto* field = FindField(groups, "gap-result-dir")) field->bindKind = "gapResultDir";
+    if (auto* field = FindField(groups, "gap-prev-page")) field->bindKind = "gapPagePrev";
+    if (auto* field = FindField(groups, "gap-next-page")) field->bindKind = "gapPageNext";
+    Bind(groups, "gap-defect", "LocateDefectById|SelectObject|IsolateObject", "regionId", "string");
+    if (auto* field = FindField(groups, "gap-locate")) field->bindAction = "LocateDefectById";
+    if (auto* field = FindField(groups, "gap-select")) {
+        field->bindAction = "SelectObject";
+        field->bindPath = "regionId";
+    }
+    if (auto* field = FindField(groups, "gap-isolate")) {
+        field->bindAction = "IsolateObject";
+        field->bindPath = "regionId";
+    }
+    if (auto* field = FindField(groups, "gap-clear-selection")) field->bindAction = "ClearObjectSelection";
+    if (auto* field = FindField(groups, "gap-pick")) field->bindAction = "ObjectPicking";
+    if (auto* field = FindField(groups, "gap-pick")) field->bindPath = "isEnabled";
+    Bind(groups, "gap-evaluation-roi", "Evaluate", "evaluationRoi", "string");
+    Bind(groups, "gap-policy", "Evaluate", "roiPolicy", "string");
+    Bind(groups, "gap-filter", "Start|Evaluate", "filter", "bool");
+    Bind(groups, "gap-minimum", "Start|Evaluate", "minVolumeMM3", "nonnegative");
+    auto& run = AddFooter(spec.footer, "gap-start", "开始检测", true);
+    run.action = "Start";
+    run.business = true;
+    run.when = WhenIs("gap-tabs", "detect");
+    auto& evaluateButton = AddFooter(spec.footer, "gap-evaluate", "统计现有结果", true);
+    evaluateButton.action = "Evaluate";
+    evaluateButton.business = false;
+    evaluateButton.when = WhenIs("gap-tabs", "results");
+    return spec;
+}
+ProtoPageSpec BuildAlignmentSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "alignment";
+    spec.title = "测量";
+    auto& tabs = AddGroup(spec.groups, {});
+    auto& tab = AddField(tabs, "alignment-tabs", "", "modes", "align");
+    Options(tab, {{"align", "参考与对齐"}, {"inspect", "尺寸 / 几何"}, {"deviation", "表面偏差"}, {"volume", "体素体积"}});
+    tab.columns = 2;
+    auto& input = AddGroup(spec.groups, {}, WhenIs("alignment-tabs", "align"));
+    auto& inputTitle = AddField(input, "alignment-input-title", "输入", "heading");
+    inputTitle.trailingButton = "打开参考文件…";
+    inputTitle.trailingAction = "openFile";
+    inputTitle.trailingConstant = "align-target";
+    auto& source = AddField(input, "align-source", "被测表面", "reference");
+    source.placeholder = "可选表面结果 ID";
+    source.kinds = "mesh";
+    auto& target = AddField(input, "align-target", "参考表面", "reference");
+    target.placeholder = "未选择";
+    target.kinds = "mesh";
+    auto& method = AddGroup(spec.groups, "对齐方法", WhenIs("alignment-tabs", "align"));
+    auto& methods = AddField(method, "align-method", "", "modes", "SequentialPlanes");
+    Options(methods, {{"SequentialPlanes", "顺序平面基准"}, {"PlaneTwoHoles", "平面与双孔"},
+        {"Rps", "参考点约束位置与方\n向（RPS）"}, {"ConstrainedBestFit", "带基准的最佳拟合"}});
+    methods.columns = 2;
+    auto& datum = AddGroup(spec.groups, "基准平面", WhenIs("alignment-tabs", "align"));
+    auto& datumA = AddField(datum, "align-datum-a", "第一基准平面", "reference");
+    datumA.placeholder = "可选 ROI ID";
+    datumA.indent = true;
+    auto& datumB = AddField(datum, "align-datum-b", "第二基准平面", "reference");
+    datumB.placeholder = "可选 ROI ID";
+    datumB.indent = true;
+    auto& datumC = AddField(datum, "align-datum-c", "第三基准平面", "reference");
+    datumC.placeholder = "可选 ROI ID";
+    datumC.indent = true;
+    auto& initial = AddGroup(spec.groups, "初始变换矩阵", WhenIs("alignment-tabs", "align"), true);
+    auto& initialMatrix = AddField(initial, "m-initial", "4 × 4 刚体矩阵", "matrix", "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
+    initialMatrix.matrixCount = 16;
+    auto& inspect = AddGroup(spec.groups, "被测几何", WhenIs("alignment-tabs", "inspect"));
+    AddField(inspect, "inspect-result", "对齐结果", "reference");
+    AddField(inspect, "inspect-kind", "几何类型", "combo", "Plane");
+    auto& deviation = AddGroup(spec.groups, "表面偏差", WhenIs("alignment-tabs", "deviation"));
+    AddField(deviation, "deviation-result", "对齐结果", "reference");
+    auto& metric = AddField(deviation, "deviation-metric", "距离方式", "combo", "UnsignedDistance");
+    Options(metric, {{"UnsignedDistance", "表面距离"}, {"NominalNormalProjection", "名义面法向投影"}});
+    AddField(deviation, "deviation-distance", "最大匹配距离 / mm", "text", "1");
+    AddField(deviation, "deviation-reverse", "检查参考面反向覆盖", "check", "true");
+    AddField(deviation, "m-use-normal", "限定法向夹角", "check", "false");
+    auto& normal = AddField(deviation, "m-normal-cosine", "最小法向余弦", "text", "0.5");
+    normal.when = WhenIs("m-use-normal", "true");
+    auto& volume = AddGroup(spec.groups, "体素体积", WhenIs("alignment-tabs", "volume"));
+    auto& volumeMethod = AddField(volume, "m-volume-method", "方法", "combo", "Count");
+    Options(volumeMethod, {{"Count", "体素计数"}, {"LabelVolume", "标签体积"}});
+    AddField(volume, "volume-source", "数据源", "reference");
+    auto& volumeMin = AddField(volume, "volume-min", "存储值下限", "text");
+    volumeMin.row = "volume-range-row";
+    auto& volumeMax = AddField(volume, "volume-max", "存储值上限", "text");
+    volumeMax.row = "volume-range-row";
+    AddField(volume, "volume-enclosed", "要求封闭选择", "check", "false");
+    auto& groups = spec.groups;
+    // 被测表面即导入参考时使用的测量网格；参考表面与配方由参考文件提供。
+    Bind(groups, "align-source", "ImportReference", "mesh", "string");
+    Disable(groups, "align-target",
+        "参考表面与配方由“打开参考文件…”选择的参考文档提供；开始对齐时先导入该文档。");
+    Disable(groups, "align-datum-a", "基准平面需填入所对齐方法的 recipe 结构，尚未接入。");
+    Disable(groups, "align-datum-b", "基准平面需填入所对齐方法的 recipe 结构，尚未接入。");
+    Disable(groups, "align-datum-c", "基准平面需填入所对齐方法的 recipe 结构，尚未接入。");
+    Bind(groups, "m-initial", "Start", "initialPoses.0", "matrix");
+    Disable(groups, "inspect-result", "对齐结果选择沿用当前正式结果，尚未接入结果目录引用。");
+    Disable(groups, "inspect-kind", "几何测量参数需按单几何/截面/双几何拆分到 InspectGeometry/InspectSection/InspectPair，尚未接入。");
+    Disable(groups, "deviation-result", "偏差结果选择沿用当前对齐结果，尚未接入结果目录引用。");
+    Bind(groups, "deviation-metric", "EvaluateSurface", "metric", "string");
+    Bind(groups, "deviation-distance", "EvaluateSurface", "maxDistance", "number");
+    Bind(groups, "deviation-reverse", "EvaluateSurface", "reverseCoverage", "bool");
+    Bind(groups, "m-use-normal", "EvaluateSurface", "minNormalCosine", "normalEnable");
+    Bind(groups, "m-normal-cosine", "EvaluateSurface", "minNormalCosine", "number");
+    Bind(groups, "m-volume-method", "EvaluateVoxelVolume", "id", "string");
+    Bind(groups, "volume-source", "EvaluateVoxelVolume", "source", "string");
+    Bind(groups, "volume-min", "EvaluateVoxelVolume", "storedValueRange", "rangeLow");
+    Bind(groups, "volume-max", "EvaluateVoxelVolume", "storedValueRange", "rangeHigh");
+    Bind(groups, "volume-enclosed", "EvaluateVoxelVolume", "requireEnclosedSelection", "bool");
+    auto& run = AddFooter(spec.footer, "alignment-run", "开始对齐", true);
+    // 开始对齐 = 导入参考文档 → 保存配方 → 按初始姿态求解；由 PrototypePage 串接既有动作。
+    run.action = "ImportReference";
+    run.business = false;
+    // 未指定被测表面时后端默认使用当前有效测量表面；没有表面时由后端给出中文错误。
+    run.tooltip = "先通过“打开参考文件…”选择参考文档；未指定被测表面时使用当前有效测量表面。";
+    return spec;
+}
+ProtoPageSpec BuildResultsSpec()
+{
+    ProtoPageSpec spec;
+    spec.id = "results";
+    spec.title = "报告";
+    auto& content = AddGroup(spec.groups, "报告内容");
+    auto& results = AddField(content, "right-show-results", "查看结果", "combo", "");
+    Options(results, {{"", "（未选择结果）"}});
+    auto& includes = AddGroup(spec.groups, "包含内容");
+    AddField(includes, "report-include-results", "结果明细表", "check", "true");
+    AddField(includes, "report-include-parameters", "计算与显示设置", "check", "true");
+    AddField(includes, "report-include-view", "数据来源", "check", "true");
+    auto& exportGroup = AddGroup(spec.groups, "文件导出");
+    auto& format = AddField(exportGroup, "report-format", "格式", "combo", "html");
+    Options(format, {{"html", "HTML报告"}, {"csv", "CSV"}});
+    AddField(exportGroup, "report-name", "文件名", "text", "报告.html");
+    // 图册把主按钮紧跟“文件名”内联在分组内，其下留空，不固定在 dock 底部。
+    auto& exportButton = AddField(exportGroup, "report-export", "导出报告", "button");
+    exportButton.primary = true;
+    exportButton.block = true;
+    // 导出由宿主用当前选中结果生成 HTML；按钮可用性随选择与文件名更新。
+    exportButton.bindKind = "hostReport";
+    return spec;
+}
+}
+QStringList GetPrototypePageIds()
+{
+    return {"import", "display", "pose", "artifact", "roi", "crop", "surface", "part",
+        "alignment", "wall", "gap", "results"};
+}
+QString GetPrototypePageTitle(const QString& pageId)
+{
+    static const QHash<QString, QString> titles{
+        {"import", "数据导入"}, {"display", "显示"}, {"pose", "模型姿态"}, {"artifact", "校正"},
+        {"roi", "ROI"}, {"crop", "裁切"}, {"surface", "表面测定"}, {"part", "零件分割"},
+        {"alignment", "测量"}, {"wall", "壁厚"}, {"gap", "孔隙"}, {"results", "报告"}};
+    return titles.value(pageId);
+}
+PrototypePage* BuildPrototypePage(const QString& pageId, ModulePanel* panel, QWidget* parent)
+{
+    ProtoPageSpec spec;
+    if (pageId == "import") spec = BuildImportSpec();
+    else if (pageId == "display") spec = BuildDisplaySpec();
+    else if (pageId == "pose") spec = BuildPoseSpec();
+    else if (pageId == "artifact") spec = BuildArtifactSpec();
+    else if (pageId == "roi") spec = BuildRoiSpec();
+    else if (pageId == "crop") spec = BuildCropSpec();
+    else if (pageId == "surface") spec = BuildSurfaceSpec();
+    else if (pageId == "part") spec = BuildPartSpec();
+    else if (pageId == "alignment") spec = BuildAlignmentSpec();
+    else if (pageId == "wall") spec = BuildWallSpec();
+    else if (pageId == "gap") spec = BuildGapSpec();
+    else if (pageId == "results") spec = BuildResultsSpec();
+    else return nullptr;
+    return new PrototypePage(panel, std::move(spec), parent);
+}
+}

@@ -72,6 +72,9 @@ public:
     std::function<std::optional<ImageDescriptor>(DataRevisionRef)> getImageInput;
     std::function<QJsonObject()> getViewTransforms;
     std::function<DataRevisionRef()> getPartLabels;
+    // 直方图“显示 ISO”跨页标线：读显示页当前视图的已应用阈值，提交仍走显示页的 Set 链。
+    std::function<std::optional<double>()> getDisplayIso;
+    std::function<void(double)> applyDisplayIso;
     std::function<StatisticsSamples(DataRevisionRef,DataRevisionRef,std::size_t,GrayPointFilter)> readGraySamples;
     std::function<StatisticsSamples(DataRevisionRef,const std::string&,std::size_t)> readRecordSamples;
     std::function<QJsonObject(DataRevisionRef,std::size_t,std::size_t,std::optional<std::array<double,2>>)> readRecordPage;

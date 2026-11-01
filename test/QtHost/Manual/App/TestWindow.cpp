@@ -1,73 +1,92 @@
-// 测试用途：左侧对象、中间三维视窗、右侧功能参数，统一管理会话生命周期。
+// 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "Support/Version.h"
+#include <iostream>
 #include <limits>
 #include "FeatureSetup.h"
+#include "PrototypePages.h"
 #include "Support/JsonInput.h"
+#include "Support/CsvFormat.h"
+#include "Data/DataGraphTypes.h"
 #include "Support/UiText.h"
 #include "Support/ResultReport.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/ObjectBrowser.h"
-#include <QMenu>
-#include <QLineEdit>
-#include <QAction>
-#include <QTabWidget>
-#include <QApplication>
-#include <QDateTime>
-#include <QLocale>
-#include <QMetaObject>
-#include <QCloseEvent>
-#include <QFileDialog>
-#include <QFileInfo>
-#include <QKeySequence>
 #include "Support/ParameterEditor.h"
-#include <QHBoxLayout>
-#include <QDockWidget>
-#include <QToolBar>
-#include <QTabBar>
-#include <QMenuBar>
-#include <QPushButton>
+#include "Support/TransferEditor.h"
+#include <QAction>
+#include <QActionGroup>
+#include <QApplication>
 #include <QAbstractButton>
-#include <QSplitter>
-#include <QStatusBar>
-#include <QVBoxLayout>
-#include <QVTKOpenGLNativeWidget.h>
+#include <QCloseEvent>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QContextMenuEvent>
+#include <QFile>
+#include <QSaveFile>
+#include <QJsonDocument>
+#include <QTextStream>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDir>
+#include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
-#include <QMimeData>
-#include <QUrl>
-#include <QToolButton>
-#include <QSignalBlocker>
-#include <QDialog>
-#include <QScreen>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QKeySequence>
+#include <QKeyEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QPointer>
+#include <QLabel>
+#include <QLineEdit>
+#include <QLocale>
+#include <QMenu>
 #include <QMouseEvent>
-#include <QStyle>
-#include <QSettings>
-#include <QCoreApplication>
-#include <QDesktopServices>
-#include <QDir>
+#include <QMetaObject>
+#include <QMimeData>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QScreen>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QStatusBar>
+#include <QStackedWidget>
+#include <QSplitter>
+#include <QSplitterHandle>
+#include <QTableWidget>
+#include <QHeaderView>
+#include <QTabWidget>
+#include <QToolBar>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QWidgetAction>
+#include <QVTKOpenGLNativeWidget.h>
+#include <QAbstractItemView>
+#include <QElapsedTimer>
+#include <QPlainTextEdit>
+#include <QSlider>
+#include <QSet>
+#include <QStyle>
+#include <QThread>
+#include <functional>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
-#include <QPainter>
-#include <QPen>
-#include <QPixmap>
-#include <QIcon>
+#include <cstdlib>
+#include <set>
 namespace Manual {
-namespace {
-QIcon GetFitViewIcon()
-{
-    QPixmap pixels(16,16);pixels.fill(Qt::transparent);QPainter painter(&pixels);painter.setPen(QPen(GetWorkbenchPlotColors().text,1.5));
-    for(const auto corner:{QPoint(3,3),QPoint(12,3),QPoint(3,12),QPoint(12,12)}){const auto dx=corner.x()<8?3:-3,dy=corner.y()<8?3:-3;painter.drawLine(corner,corner+QPoint(dx,0));painter.drawLine(corner,corner+QPoint(0,dy));}
-    return QIcon(pixels);
-}
-QIcon GetCloseDockIcon()
-{
-    QPixmap pixels(16,16);pixels.fill(Qt::transparent);QPainter painter(&pixels);painter.setRenderHint(QPainter::Antialiasing);painter.setPen(QPen(GetWorkbenchPlotColors().text,1.5));
-    painter.drawLine(QPointF(4,4),QPointF(12,12));painter.drawLine(QPointF(12,4),QPointF(4,12));return QIcon(pixels);
-}
-}
 class InputIdentityLabel final : public QLabel {
 public:
     explicit InputIdentityLabel(QWidget* parent) : QLabel(parent)
@@ -97,133 +116,735 @@ private:
         if(text()!=display)QLabel::setText(display);
     }
 };
+namespace {
+// 原型 dock 标题栏的浮动/关闭图形；原生按钮图标在深色主题下不可见，这里自绘浅色描边。
+QIcon DockButtonIcon(bool close)
+{
+    QPixmap pixmap(32,32);pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);painter.setRenderHint(QPainter::Antialiasing);painter.setPen(QPen(QColor("#e8e8e8"),2.4));
+    if(close){painter.drawLine(6,6,14,14);painter.drawLine(14,6,6,14);}
+    else{painter.drawRect(5,7,8,8);painter.drawLine(11,9,15,5);painter.drawLine(15,5,15,9);painter.drawLine(15,5,11,5);}
+    painter.end();return QIcon(pixmap);
+}
+QString RoiShapeName(RoiShape shape)
+{
+    switch(shape){
+    case RoiShape::Box:return "Box";case RoiShape::HalfSpace:return "HalfSpace";
+    case RoiShape::MaskReference:return "MaskReference";case RoiShape::Sphere:return "Sphere";
+    case RoiShape::Cylinder:return "Cylinder";case RoiShape::Ellipsoid:return "Ellipsoid";
+    case RoiShape::Contour:return "Contour";case RoiShape::ProjectedContour:return "ProjectedContour";
+    case RoiShape::Brush:return "Brush";case RoiShape::VoxelSet:return "VoxelSet";
+    case RoiShape::EllipticCylinder:return "EllipticCylinder";
+    }
+    return {};
+}
+QString PrototypePageId(const QString& id)
+{
+    // 内部模块/协议标识保持不变，只在显示层映射原型页 id。
+    const QMap<QString,QString> pages{{"Data","import"},{"View","display"},{"Rotation","pose"},
+        {"Artifact","artifact"},{"Surface","surface"},{"Roi","roi"},{"Crop","crop"},
+        {"Part","part"},{"Alignment","alignment"},{"Wall","wall"},{"Gap","gap"},
+        {"results","results"}};
+    return pages.value(id,id);
+}
+// 一级栏菜单：统一无系统重阴影，边框/圆角由 QSS token 控制。
+void ApplyMenuStyle(QMenu* menu)
+{
+    if(!menu)return;
+    menu->setWindowFlags(menu->windowFlags()|Qt::NoDropShadowWindowHint);
+    menu->setAttribute(Qt::WA_TranslucentBackground,false);
+}
+// 一级栏高亮互斥：菜单展开时暂时取消模式按钮 checked，关闭后按当前页恢复。
+void Repolish(QWidget* widget)
+{
+    if(!widget)return;
+    widget->style()->unpolish(widget);
+    widget->style()->polish(widget);
+}
+// 中央视图外框：1px 分隔边框/2px 活动蓝线都画在 2px 内边距里，
+// 不改变 VTK 子视窗几何，也不拦截鼠标或分隔条手柄。
+class ViewFrame final : public QWidget {
+public:
+    explicit ViewFrame(QWidget* parent=nullptr):QWidget(parent){}
+    void SetActive(bool active){if(m_active==active)return;m_active=active;update();}
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        const QRect area=rect();
+        if(area.width()<=0||area.height()<=0)return;
+        QPainter painter(this);
+        const auto color=m_active?GetWorkbenchActiveViewColor():GetWorkbenchViewBorderColor();
+        // 活动视图用 2px 蓝线盖住 1px 分隔边框，四周仍然闭合。
+        const int edge=m_active?2:1;
+        painter.fillRect(QRect(area.left(),area.top(),area.width(),edge),color);
+        painter.fillRect(QRect(area.left(),area.bottom()-edge+1,area.width(),edge),color);
+        painter.fillRect(QRect(area.left(),area.top()+edge,edge,area.height()-2*edge),color);
+        painter.fillRect(QRect(area.right()-edge+1,area.top()+edge,edge,area.height()-2*edge),color);
+    }
+private:
+    bool m_active=false;
+};
+QString PageTitle(const QString& id)
+{
+    return GetPrototypePageTitle(PrototypePageId(id));
+}
+// 顶栏下拉箭头：自绘 1px 分隔线 + 细笔画“⌄”，按 dpr 抗锯齿，随按钮状态取色。
+class TopBarArrow final : public QWidget {
+public:
+    explicit TopBarArrow(QWidget* parent) : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setFixedSize(18, 22);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    }
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        auto* button = qobject_cast<QToolButton*>(parentWidget());
+        const bool light = button && (button->isChecked() || button->property("uiPrimary").toBool());
+        const QColor tone = light ? QColor(255, 255, 255, 204) : QColor(237, 237, 237, 204);
+        const qreal cy = height() / 2.0;
+        QPen separator(tone, 1.0); separator.setCapStyle(Qt::FlatCap);
+        painter.setPen(separator);
+        painter.drawLine(QPointF(2.5, cy - 7), QPointF(2.5, cy + 7));
+        QPen pen(tone, 1.5); pen.setCapStyle(Qt::RoundCap); pen.setJoinStyle(Qt::RoundJoin);
+        painter.setPen(pen);
+        const qreal cx = width() - 7.0;
+        painter.drawLine(QPointF(cx - 3.5, cy - 2.0), QPointF(cx, cy + 1.5));
+        painter.drawLine(QPointF(cx, cy + 1.5), QPointF(cx + 3.5, cy - 2.0));
+    }
+};
+// 顶栏一级按钮统一工厂：同一 QToolButton[uiMode] + 子 QLabel、同一字体与内边距；
+// 状态（primary/checked）只由 QSS 改底色，不影响字体、字号与字重。
+QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QString& objectName,
+    bool primary, bool checkable, bool menuArrow)
+{
+    auto* button=new QToolButton(parent);
+    button->setObjectName(objectName);button->setAccessibleName(text);
+    button->setProperty("uiMode",true);
+    if(primary)button->setProperty("uiPrimary",true);
+    button->setCheckable(checkable);
+    button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    button->setFont(GetWorkbenchFont());
+    button->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
+    auto* line=new QHBoxLayout(button);
+    line->setContentsMargins(0,0,0,0);line->setSpacing(0);
+    auto* label=new QLabel(text,button);
+    label->setObjectName("topBarButtonText");
+    label->setAlignment(Qt::AlignCenter);
+    label->setAttribute(Qt::WA_TransparentForMouseEvents);
+    label->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
+    line->addWidget(label,0);
+    if(menuArrow){
+        // 一级栏不显示任何箭头/分隔线；点击按钮即弹菜单，键盘仍可打开。
+    }
+    // QToolButton 的 sizeHint 不统计内部布局，按纹理宽度设置最小宽度以保持紧凑。
+    const int textWidth=QFontMetrics(button->font()).horizontalAdvance(text);
+    button->setMinimumWidth(textWidth+24);
+    return button;
+}
+}
 TestWindow::TestWindow(std::uint64_t budgetMiB)
 {
     m_workflow.resources = GetTestResources(budgetMiB);
-    setWindowTitle("MVVCVTK · 检测工作台");
+    setWindowTitle(QString("%1 %2").arg(Manual::kApplicationName, Manual::kApplicationVersion));
     setAcceptDrops(true);
-    // 默认尺寸按屏幕工作区确定；用户可调整，业务切换不自动改变外窗。
+    // 原型默认客户区 1830×980、最小 1000×620；屏幕不足时按可用工作区收缩。
     const auto screen=QApplication::primaryScreen();
-    const auto available=screen ? screen->availableGeometry().size()-QSize(32,64) : QSize(1560,920);
-    const auto defaultSize=QSize(1560,920).boundedTo(available);
-    setMinimumSize(QSize(1000,720).boundedTo(defaultSize));
+    const auto available=screen?screen->availableGeometry():QRect(0,0,1830,980);
+    auto defaultSize=QSize(1830,980).boundedTo(available.size());
+    setMinimumSize(QSize(1000,620).boundedTo(defaultSize));
     resize(defaultSize);
-    // 所有内容都由同一个主窗口停靠布局管理；空中央区不抢占视窗空间。
-    auto* root = new QWidget(this); root->setObjectName("workbench");
-    root->setMaximumSize(0,0); setCentralWidget(root); root->hide();
-    setDockOptions(QMainWindow::AllowNestedDocks|QMainWindow::AllowTabbedDocks|QMainWindow::AnimatedDocks);
-    setAnimated(false); setTabPosition(Qt::AllDockWidgetAreas,QTabWidget::North);
-    setCorner(Qt::BottomLeftCorner,Qt::BottomDockWidgetArea);setCorner(Qt::BottomRightCorner,Qt::RightDockWidgetArea);
+    setDockOptions(QMainWindow::AllowNestedDocks|QMainWindow::AllowTabbedDocks);
+    setAnimated(false);setTabPosition(Qt::AllDockWidgetAreas,QTabWidget::North);
+    // 左右下角都归底部，直方图 dock 才能横跨整窗。
+    setCorner(Qt::BottomLeftCorner,Qt::BottomDockWidgetArea);
+    setCorner(Qt::BottomRightCorner,Qt::BottomDockWidgetArea);
     m_layoutTimer.setSingleShot(true);m_layoutTimer.setInterval(120);
     connect(&m_layoutTimer,&QTimer::timeout,this,&TestWindow::SaveLayout);
-    auto* toolbar = addToolBar("快速操作");toolbar->setObjectName("quickToolbar");toolbar->setFloatable(true);
-    auto* workbenchTitle = new QLabel("工作台",toolbar);workbenchTitle->setObjectName("workbenchTitle");toolbar->addWidget(workbenchTitle);toolbar->addSeparator();
-    m_openVolume = new QPushButton("打开",toolbar);m_openVolume->setObjectName("openVolume");m_openVolume->setProperty("primaryCommand",true);
-    m_openVolume->setShortcut(QKeySequence::Open);m_openVolume->setEnabled(false);toolbar->addWidget(m_openVolume);
-    m_openVolume->setToolTip("选择体数据，核对尺寸和间距后导入（Ctrl+O）。");
-    m_histogramAction = new QAction("直方图",this);m_histogramAction->setObjectName("showGrayHistogram");
-    m_histogramAction->setShortcut(QKeySequence("Ctrl+Shift+H"));m_histogramAction->setToolTip("打开灰度直方图；拖动红线，释放后提交显示阈值（Ctrl+Shift+H）。");
-    m_histogramAction->setCheckable(true);toolbar->addAction(m_histogramAction);
-    connect(m_histogramAction,&QAction::triggered,this,[this](bool shown){if(auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget()))m_grayPreferences[page->GetName()]=shown;m_grayDock->setVisible(shown);if(shown)ShowHistogram();});
-    m_showStatistics=new QToolButton(this);m_showStatistics->setObjectName("showBusinessStatistics");m_showStatistics->setText("分析结果");m_showStatistics->setCheckable(true);m_showStatistics->hide();
-    m_showStatistics->setAccessibleName("显示或收起分析结果");
-    auto* showReport=new QPushButton("报告",toolbar);showReport->setObjectName("showResultReport");toolbar->addWidget(showReport);
-    auto* windows=new QToolButton(toolbar);windows->setText("窗口");windows->setObjectName("windowLayoutMenu");windows->setAccessibleName("窗口与布局");windows->setToolTip("窗口与布局：显示、浮动、布局预设与恢复默认");windows->setPopupMode(QToolButton::InstantPopup);
-    m_windowMenu=new QMenu(windows);windows->setMenu(m_windowMenu);toolbar->addWidget(windows);
+    BuildTopBar();
+    BuildViewGrid();
+    BuildSceneDock();
+    BuildParameterDock();
+    BuildHistogramDock();
+    BuildReportWindows();
+    BuildResultsPage();
+    // 图册要求折叠只保留标题；窗口菜单与测试钩子共用同一 dock 对象。
+    auto* collapseGray=m_windowMenu->addAction("折叠/展开直方图",this,[this]{ToggleGrayCollapsed(!m_grayCollapsed);});
+    collapseGray->setObjectName("toggleGrayCollapsed");
     auto* reset=m_windowMenu->addAction("恢复默认布局",this,&TestWindow::ResetLayout);reset->setObjectName("resetWorkbenchLayout");
-    auto* layoutChoice=new QComboBox(this);layoutChoice->setObjectName("viewLayout");layoutChoice->setAccessibleName("视图布局预设");
-    layoutChoice->addItem("四视图","FourViews");layoutChoice->addItem("三维与切片","Inspection");layoutChoice->addItem("仅三维","ThreeDOnly");layoutChoice->hide();
-    for(int i=0;i<layoutChoice->count();++i){const auto mode=layoutChoice->itemData(i).toString();auto* action=m_windowMenu->addAction(layoutChoice->itemText(i),this,[this,layoutChoice,i,mode]{const QSignalBlocker blocker(layoutChoice);layoutChoice->setCurrentIndex(i);SetViewLayout(mode);});action->setObjectName("viewLayout_"+mode);}
-    connect(layoutChoice,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,layoutChoice](int i){SetViewLayout(layoutChoice->itemData(i).toString());});
-    auto* lock=m_windowMenu->addAction("锁定窗口位置");lock->setObjectName("lockWorkbenchLayout");lock->setCheckable(true);
-    connect(lock,&QAction::toggled,this,[this](bool locked){for(auto* dock:findChildren<QDockWidget*>(QString(),Qt::FindDirectChildrenOnly))dock->setFeatures(locked?QDockWidget::DockWidgetClosable:QDockWidget::DockWidgetFeatures(QDockWidget::DockWidgetClosable|QDockWidget::DockWidgetMovable|QDockWidget::DockWidgetFloatable));for(auto* action:m_windowMenu->findChildren<QAction*>())if(action->objectName().startsWith("float_"))action->setEnabled(!locked);});
-    m_windowMenu->addSeparator();
-    m_stop=new QPushButton("停止",toolbar);m_stop->setObjectName("stopCalculation");m_stop->setEnabled(false);toolbar->addWidget(m_stop);
-    auto* tools=new QToolButton(toolbar);tools->setObjectName("testTools");tools->setText("测试");tools->setToolTip("测试工具");tools->setPopupMode(QToolButton::InstantPopup);auto* toolMenu=new QMenu(tools);tools->setMenu(toolMenu);toolbar->addWidget(tools);
-    auto* exportRecords=toolMenu->addAction("导出测试记录");exportRecords->setObjectName("exportTestRecords");
-    auto* openLog=toolMenu->addAction("打开本次日志");openLog->setObjectName("openSessionLog");connect(openLog,&QAction::triggered,this,[this]{QDesktopServices::openUrl(QUrl::fromLocalFile(GetLogPath()));});
+    m_lockAction=m_windowMenu->addAction("锁定布局");m_lockAction->setObjectName("lockWorkbenchLayout");m_lockAction->setCheckable(true);
+    connect(m_lockAction,&QAction::toggled,this,[this](bool locked){
+        for(auto* dock:{m_objectDock,m_parameterDock,m_grayDock}){
+            if(!dock)continue;
+            dock->setFeatures(locked?QDockWidget::DockWidgetClosable:QDockWidget::DockWidgetFeatures(QDockWidget::DockWidgetClosable|QDockWidget::DockWidgetMovable|QDockWidget::DockWidgetFloatable));
+            if(locked){
+                if(dock->isFloating())dock->setFixedSize(dock->size());
+                else if(dock==m_grayDock)dock->setFixedHeight(dock->height());
+                else dock->setFixedWidth(dock->width());
+            }else{
+                dock->setMinimumSize(dock==m_grayDock?QSize(300,180):QSize(dock==m_parameterDock?340:180,80));
+                dock->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+            }
+        }
+        // 锁定布局同时禁用四视图分隔条拖动。
+        for(auto* splitter:m_viewGrid->findChildren<QSplitter*>())
+            for(auto* handle:splitter->findChildren<QSplitterHandle*>())handle->setEnabled(!locked);
+    });
+    // 窗口与布局▸视图布局：六种布局均用 QSplitter，复用同一批视图。
+    {
+        auto* layoutMenu=m_windowMenu->addMenu("视图布局");layoutMenu->setObjectName("viewLayoutMenu");
+        m_viewLayoutGroup=new QActionGroup(this);m_viewLayoutGroup->setExclusive(true);
+        const QStringList names{"标准四视图","单 3D 视图","主视图在左","主视图在右","主视图在上","主视图在下"};
+        for(int index=0;index<names.size();++index){
+            auto* action=layoutMenu->addAction(names[index]);action->setObjectName(QString("viewLayout-%1").arg(index));
+            action->setCheckable(true);action->setData(index);m_viewLayoutGroup->addAction(action);
+            if(index==0)action->setChecked(true);
+            connect(action,&QAction::triggered,this,[this,index]{SetViewLayout(index);});
+        }
+    }
+    // 旧模块标识仍供请求与场景脚本定位；界面只按原型模式页导航。
+    m_records.onChanged = [this](const QJsonObject& record) {
+        m_responseStep=record["module"].toString()+"."+record["action"].toString();
+        m_responseOperation=record["operationId"].toString();
+        if(qApp->property("measureUiResponsiveness").toBool()&&!record["isTerminal"].toBool()){std::fprintf(stdout,"UI_PHASE operation=%s phase=%s\n",m_responseOperation.toUtf8().constData(),m_responseStep.toUtf8().constData());std::fflush(stdout);}
+        AppendLog(GetFlowText(record),GetModuleText(record["module"].toString()));
+        const auto status = record["status"].toString();
+        const auto tone = status=="Failed" || status=="Rejected" || status=="InvalidInput" ? "error"
+            : status=="Cancelled" || status=="SucceededWithDisplayFailure" ? "warning" : !record["isTerminal"].toBool() ? "busy" : "neutral";
+        if(!record["isTerminal"].toBool())m_lastOutcome.clear();
+        else if(QString(tone)=="error" || QString(tone)=="warning")
+            m_lastOutcome=GetModuleText(record["module"].toString())+" · "+(status=="Cancelled"?"已取消":status=="SucceededWithDisplayFailure"?"显示准备失败":status=="Rejected"?"操作被拒绝":status=="InvalidInput"?"参数无效":"操作失败");
+        m_feedbackText=GetFlowText(record,false);
+        if(auto* page=GetModule(record["module"].toString()))page->SetFeedback(m_feedbackText,tone);
+        else ShowMessage(m_feedbackText,tone);
+        // 原型页的页脚状态行同样接收完成回执；只传已做中文摘要的界面文本。
+        if(auto* widget=GetPageWidget(PrototypePageId(record["module"].toString())))
+            if(auto* prototype=dynamic_cast<PrototypePage*>(widget))
+                prototype->SetPanelFeedback(m_feedbackText,tone=="error"||tone=="warning");
+        m_report->SetRecord(record);
+        if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
+            const auto found=m_workflow.readReports.find(record["module"].toString());
+            if(!m_isClosing && found!=m_workflow.readReports.end())m_report->QueueReport(record);
+        }
+        if(record["isTerminal"].toBool() && m_resultsPage) {
+            m_resultsPage->SetLabelText("report-summary",GetFlowText(record,false));
+        }
+        UpdateMeasurements();
+        if(!record["isTerminal"].toBool()){
+            static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity("处理中",GetModuleText(record["module"].toString()));m_operationState->repaint();
+        }
+        QueueObserve();
+        // “导入并使用”：Load 成功后自动激活一次，进入已加载态；后续显式 Load 不重复激活。
+        if(m_importAutoActivate && record["module"]=="Data" && record["action"]=="Load" && record["isTerminal"].toBool()
+            && QStringList{"Succeeded","FullyDetermined","Published"}.contains(record["status"].toString())){
+            m_importAutoActivate=false;
+            // Load 已自动激活时不重复发送；否则等当前操作收口后再激活一次。
+            if(!HasActiveData())QTimer::singleShot(800,this,[this]{
+                if(HasActiveData())return;
+                if(auto* data=GetModule("Data"))try{data->SendAction("ActivateAccepted",{});}catch(const std::exception&){}
+            });
+        }
+        if(record["isTerminal"].toBool() && m_reportMode && m_resultsPage){
+            RefreshReportEntries();UpdateReportWorkspace();UpdateReportExportState();
+        }
+    };
+    AppendLog("正在初始化一个三维与三个切片视窗。");
+    ShowMessage("打开体数据，核对输入参数后开始业务。");
+    m_pump.getVisible = [this](const std::string& id) {
+        for (const auto& view : m_views)
+            if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
+        return false;
+    };
+    m_pump.onUpdated = [this] {
+        const auto session = m_runtime.GetSession(); if (!session) return;
+        const auto applied = session->GetRenderViewState({"primary-3d"});
+        if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
+            applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
+        const auto descriptor = session->GetImageDescriptor();
+        m_renderMode->setEnabled(descriptor.has_value());
+        UpdateInputIdentity();
+        UpdateMeasurements();
+        QueueObserve();
+    };
+    m_pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
+        const auto session = m_runtime.GetSession();
+        const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
+        if (state) m_records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
+    };
+    m_pump.onRendered = [this] { UpdateMeasurements(); QueueObserve(); };
+    m_pump.onTiming = [this](const QString& name, qint64 ns) {m_records.AddTiming(name,ns);SetSynchronousSpan(name,ns);};
+    m_pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
+    m_workflow.getRenderPending = [this](const std::string& id) { return m_pump.GetIsRenderPending(id); };
+    m_workflow.getViewRenderPending = [this](const std::string& id) { return m_pump.GetIsViewPending(id); };
+    m_pump.onError = [this](const QString& message) { AppendLog(message); };
+    if (auto* performance=findChild<QAction*>("performanceCapture")) connect(performance, &QAction::toggled, this, [this, performance, tools= m_testTools](bool enabled) {
+        performance->setText(enabled ? "结束性能采样" : "开始性能采样");
+        if(tools)tools->setText(enabled ? "测试工具 · 采样中" : "测试工具");
+        if (enabled) {
+            m_records.StartTiming(); AppendLog("性能采样已开始，请复现卡顿后点击结束；计时不会触发刷新或绘制。"); return;
+        }
+        m_records.StopTiming();
+        const auto timings = m_records.GetTimings();
+        const std::pair<QString, QString> labels[]{{"UI.ObserveAll", "界面观察（包含页面刷新）"}, {"Host.Update", "Host 更新"},
+            {"Host.Render", "绘制请求"}, {"Render.primary-3d", "三维视窗绘制"}, {"Render.slice-top-down", "上下切片绘制"},
+            {"Render.slice-front-back", "前后切片绘制"}, {"Render.slice-left-right", "左右切片绘制"}};
+        for (const auto& label : labels) {
+            const auto value = timings[label.first].toObject();
+            AppendLog(QString("性能 · %1：%2 次，累计 %3 ms，平均 %4 ms，最长 %5 ms，超过 16 ms：%6 次")
+                .arg(label.second).arg(value["count"].toDouble(), 0, 'f', 0).arg(value["totalMs"].toDouble(), 0, 'f', 2)
+                .arg(value["meanMs"].toDouble(), 0, 'f', 2).arg(value["maxMs"].toDouble(), 0, 'f', 2).arg(value["over16ms"].toDouble(), 0, 'f', 0));
+        }
+        AppendLog("性能采样已结束；分项存在包含关系，请勿相加。导出测试记录可保存本次计时与各页面明细。");
+    });
+    connect(m_stop, &QPushButton::clicked, this, [this] {
+        const auto id = m_workflow.GetBusyOperation();
+        if (!id) { AppendLog("当前没有正在执行的计算；交互工具可在对应业务页退出。"); return; }
+        const auto record = m_records.GetRecord(id);
+        auto* module = GetModule(record["module"].toString());
+        if (module && module->onStop) { AppendLog("请求停止：" + module->GetDisplayName()); module->onStop(); }
+        else AppendLog("当前操作没有独立取消入口，请等待完成或关闭测试会话。");
+    });
+    if(auto* exportRecords=findChild<QAction*>("exportTestRecords"))connect(exportRecords, &QAction::triggered, this, [this] {
+        const auto path = QFileDialog::getSaveFileName(this, "导出测试记录", {}, "JSON (*.json)");
+        if (path.isEmpty()) return;
+        QString error;
+        if(ExportTestRecords(path,"json",error))AppendLog("测试记录已导出：" + path);
+        else AppendLog("导出失败：" + error);
+    });
+    if(auto* exportRecordsCsv=findChild<QAction*>("exportTestRecordsCsv"))connect(exportRecordsCsv, &QAction::triggered, this, [this] {
+        const auto path = QFileDialog::getSaveFileName(this, "导出测试记录", {}, "CSV (*.csv)");
+        if (path.isEmpty()) return;
+        QString error;
+        if(ExportTestRecords(path,"csv",error))AppendLog("测试记录已导出：" + path);
+        else AppendLog("导出失败：" + error);
+    });
+    m_layoutReady=true;
+    RestoreLayout();
+    StartResponseProbe();QMetaObject::invokeMethod(this, [this] { BuildSession(); }, Qt::QueuedConnection);
+    UpdateMeasurements();
+}
+void TestWindow::BuildTopBar()
+{
+    m_topBar=addToolBar("工作台");
+    m_topBar->setObjectName("mainToolbar");m_topBar->setMovable(false);m_topBar->setFloatable(false);
+    m_topBar->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_topBar->setFixedHeight(43);
+    // 顶栏从“打开”开始，不显示品牌小字；窗口标题栏仍保留 ZF-CT 0.1.0。
+    m_openVolume=MakeTopBarButton(m_topBar,"打开","openVolume",false,false,false);
+    m_openVolume->setShortcut(QKeySequence::Open);m_openVolume->setEnabled(false);
+    m_openVolume->setToolTip("选择体数据，核对尺寸和间距后导入（Ctrl+O）。");
+    m_topBar->addWidget(m_openVolume);
+    connect(m_openVolume,&QToolButton::clicked,this,[this]{
+        if(!m_isReady||m_isClosing)return;
+        NavigateTo("Data");
+        if(auto* page=GetModule("Data"))if(page->GetActions().contains("Load"))page->SelectAction("Load");
+    });
+    // 5 个模式入口；内部模块标识保持不变，显示层按原型标题映射。
+    auto* group=new QActionGroup(this);group->setExclusive(true);
+    const QList<QPair<QString,QStringList>> definitions{
+        {"数据准备",{"Data","View","Rotation","Artifact"}},
+        {"表面测定",{"Surface"}},
+        {"几何运算",{"Roi","Crop"}},
+        {"分析测量",{"Part","Alignment","Wall","Gap"}},
+        {"报告",{"results"}}};
+    for(const auto& definition:definitions){
+        Mode mode;mode.title=definition.first;mode.pages=definition.second;mode.group=group;
+        auto* button=MakeTopBarButton(m_topBar,mode.title,"mode-"+mode.pages.value(0),false,true,false);
+        m_topBar->addWidget(button);mode.button=button;
+        if(mode.pages.size()>1){
+            button->setPopupMode(QToolButton::InstantPopup);
+            mode.menu=new QMenu(button);button->setMenu(mode.menu);ApplyMenuStyle(mode.menu);
+        }
+        for(const auto& id:mode.pages){
+            auto* action=new QAction(PageTitle(id),this);action->setCheckable(true);
+            action->setObjectName("nav-"+id);action->setData(id);group->addAction(action);
+            if(mode.menu)mode.menu->addAction(action);else button->setDefaultAction(action);
+            connect(action,&QAction::triggered,this,[this,id]{NavigateTo(id);});
+        }
+        m_modes.push_back(mode);
+    }
+    auto* stretch=new QWidget(m_topBar);stretch->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);m_topBar->addWidget(stretch);
+    // 右侧最终只有“窗口与布局”“设置”，与左侧一级按钮同一工厂/样式。
+    m_windowButton=MakeTopBarButton(m_topBar,"窗口与布局","windowLayoutMenu",false,false,true);
+    m_windowButton->setPopupMode(QToolButton::InstantPopup);
+    m_windowMenu=new QMenu(m_windowButton);m_windowButton->setMenu(m_windowMenu);m_topBar->addWidget(m_windowButton);ApplyMenuStyle(m_windowMenu);
+    m_settingsButton=MakeTopBarButton(m_topBar,"设置","settingsMenu",false,false,true);
+    m_settingsButton->setPopupMode(QToolButton::InstantPopup);
+    m_settingsMenu=new QMenu(m_settingsButton);m_settingsButton->setMenu(m_settingsMenu);m_topBar->addWidget(m_settingsButton);ApplyMenuStyle(m_settingsMenu);
+    // 菜单展开期间只有该一级按钮蓝底；关闭后按当前页面恢复模式高亮。
+    for(const auto& pair:QList<QPair<QToolButton*,QMenu*>>{{m_settingsButton,m_settingsMenu},{m_windowButton,m_windowMenu}}){
+        auto* button=pair.first;auto* menu=pair.second;
+        connect(menu,&QMenu::aboutToShow,this,[this,button]{
+            for(auto& mode:m_modes)mode.button->setChecked(false);
+            button->setProperty("uiActive",true);Repolish(button);
+        });
+        connect(menu,&QMenu::aboutToHide,this,[this,button]{
+            button->setProperty("uiActive",false);Repolish(button);SyncNavigation();
+        });
+    }
+    // 设置▸直方图：显示/关闭 + ISO + 切片 WW/WC + 体渲染节点；快捷键 Ctrl+Shift+H。
+    m_histogramMenu=m_settingsMenu->addMenu("直方图");ApplyMenuStyle(m_histogramMenu);
+    m_histogramAction=m_histogramMenu->addAction("显示/关闭直方图");
+    m_histogramAction->setObjectName("showGrayHistogram");m_histogramAction->setCheckable(true);m_histogramAction->setChecked(true);
+    m_histogramAction->setShortcut(QKeySequence("Ctrl+Shift+H"));m_histogramAction->setToolTip("显示或关闭灰度直方图（Ctrl+Shift+H）。");
+    connect(m_histogramAction,&QAction::triggered,this,[this](bool shown){if(!m_grayDock)return;m_grayDock->setVisible(shown);if(shown)ShowHistogram();});
+    {
+        const QList<QPair<QString,QString>> histogramModes{{"iso","ISO"},{"window","切片 WW/WC"},{"transfer","体渲染节点"}};
+        for(const auto& pair:histogramModes){
+            auto* action=m_histogramMenu->addAction(pair.second);action->setObjectName("histogram_"+pair.first);
+            connect(action,&QAction::triggered,this,[this,pair](bool){
+                m_histogramMode=pair.first;
+                if(auto* view=GetModule("View"))view->SetTransferMode(pair.first=="transfer");
+                ShowHistogram();
+                NavigateTo("View");
+                if(auto* page=GetModule("View"))if(page->GetActions().contains("Set"))page->SelectAction("Set");
+                if(pair.first=="transfer")OpenTransferEditor();
+            });
+        }
+    }
+    // 报告是第五个模式入口；此处保留隐藏测试钩子，不再重复显示顶栏按钮。
+    auto* report=new QPushButton("报告",this);report->setObjectName("showResultReport");report->hide();
+    connect(report,&QPushButton::clicked,this,[this]{NavigateTo("results");});
+    auto* toolMenu=m_settingsMenu->addMenu("工具");m_toolsMenu=toolMenu;ApplyMenuStyle(toolMenu);
+    auto* openLog=toolMenu->addAction("打开本次日志");openLog->setObjectName("openSessionLog");
+    connect(openLog,&QAction::triggered,this,[this]{QDesktopServices::openUrl(QUrl::fromLocalFile(GetLogPath()));});
     auto* performance=toolMenu->addAction("开始性能采样");performance->setCheckable(true);performance->setObjectName("performanceCapture");
-    m_operationState=new InputIdentityLabel(toolbar);m_operationState->setObjectName("operationState");m_operationState->setFixedWidth(76);m_operationState->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Preferred);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity("初始化中");
-    m_startupFeedback=new QLabel(this);m_startupFeedback->setObjectName("moduleFeedback");m_startupFeedback->setWordWrap(true);m_startupFeedback->hide();
-    m_measurements=new QLabel(this);m_measurements->setObjectName("businessMeasurements");m_measurements->setWordWrap(true);m_measurements->setMinimumWidth(0);
-    m_measurements->setToolTip("内存为当前测试进程的 OS 实测值。首次绘制和逐帧耗时到 Host/VTK Render 返回，不包含 GPU 完成或屏幕呈现；分项不可相加。");
-    auto* navigation=toolbar;
-    m_objectToggle=new QToolButton(this);m_objectToggle->setObjectName("toggleObjectColumn");m_objectToggle->setCheckable(true);m_objectToggle->setChecked(true);m_objectToggle->setFocusPolicy(Qt::StrongFocus);m_objectToggle->hide();
-    m_steps=new QTabBar(navigation);m_steps->setObjectName("workflowSteps");m_steps->setAccessibleName("检测工作步骤");m_steps->setExpanding(false);m_steps->setDrawBase(false);m_steps->setUsesScrollButtons(false);m_steps->setElideMode(Qt::ElideNone);m_steps->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);
-    for(const auto* text:{"数据准备","表面测定","ROI·裁剪","分析测量","结果"})m_steps->addTab(text);navigation->addWidget(m_steps);
-    m_parameterToggle=new QToolButton(this);m_parameterToggle->setObjectName("toggleParameterColumn");m_parameterToggle->setCheckable(true);m_parameterToggle->setChecked(true);m_parameterToggle->setFocusPolicy(Qt::StrongFocus);m_parameterToggle->hide();
-    // 原模块标识继续供请求和场景脚本定位，用户通过步骤和一层工具按钮导航。
-    m_workspaceTabs=new QComboBox(this);m_workspaceTabs->setObjectName("workspaceTabs");for(int i=0;i<4;++i)m_workspaceTabs->addItem(m_steps->tabText(i));m_workspaceTabs->hide();
-    m_featureTabs=new QComboBox(this);m_featureTabs->setObjectName("featureTabs");m_featureTabs->hide();
-    connect(m_steps,&QTabBar::currentChanged,this,[this](int i){if(i==4){m_resultDock->show();m_resultDock->raise();if(auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget()))page->RefreshStatistics();}else SetWorkspace(i);});
-    m_contextTools=new QToolBar("当前工具",toolbar);m_contextTools->setObjectName("contextToolbar");m_contextTools->setMovable(false);m_contextTools->setFloatable(false);m_contextToolsAction=toolbar->addWidget(m_contextTools);
-    auto* identityBar=new QWidget(this);identityBar->setObjectName("inputToolbar");identityBar->hide();
-    m_inputIdentity=new InputIdentityLabel(identityBar);m_inputIdentity->setObjectName("currentInputIdentity");m_inputIdentity->setMinimumWidth(180);m_inputIdentity->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);m_inputIdentity->SetIdentity("当前输入 · 尚未加载体数据");m_inputIdentity->hide();
-    auto* inputDetails=new QToolButton(identityBar);inputDetails->setObjectName("showInputDetails");inputDetails->setText("输入详情");inputDetails->setPopupMode(QToolButton::InstantPopup);auto* inputMenu=new QMenu(inputDetails);inputDetails->setMenu(inputMenu);inputDetails->hide();
+    auto* exportRecords=toolMenu->addAction("导出测试记录（JSON）");exportRecords->setObjectName("exportTestRecords");
+    auto* exportRecordsCsv=toolMenu->addAction("导出测试记录（CSV）");exportRecordsCsv->setObjectName("exportTestRecordsCsv");
+    auto* showDiagnostics=toolMenu->addAction("会话诊断");showDiagnostics->setObjectName("showDiagnostics");
+    connect(showDiagnostics,&QAction::triggered,this,&TestWindow::ShowStatisticsWindow);
+    auto* inputDetails=toolMenu->addMenu("当前输入详情");inputDetails->setObjectName("inputDetailsMenu");
     m_sourceAction=new QAction("查看来源关系",this);m_sourceAction->setObjectName("showInputSources");m_sourceAction->setEnabled(false);
-    m_originalInputAction=new QAction("返回原始输入",this);m_originalInputAction->setObjectName("useOriginalInput");m_originalInputAction->setEnabled(false);inputMenu->addAction(m_sourceAction);inputMenu->addAction(m_originalInputAction);
-    QList<QAction*> trailingActions;
-    for(auto* command:{static_cast<QWidget*>(m_stop),static_cast<QWidget*>(windows),static_cast<QWidget*>(showReport),static_cast<QWidget*>(tools)})for(auto* action:toolbar->actions())if(toolbar->widgetForAction(action)==command)trailingActions.append(action);
-    for(auto* action:trailingActions)toolbar->removeAction(action);auto* flexible=new QWidget(toolbar);flexible->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);toolbar->addWidget(flexible);toolbar->addSeparator();toolbar->addWidget(m_operationState);for(auto* action:trailingActions)toolbar->addAction(action);
-    inputMenu->setTitle("当前输入详情");toolMenu->addMenu(inputMenu);
-    m_inputGeometry=new QLabel(this);m_inputGeometry->setObjectName("currentInputGeometry");m_inputGeometry->hide();
-    inputMenu->addAction("查看几何与来源",this,[this]{QDialog details(this);details.setWindowTitle("当前输入详情");auto* fields=new QVBoxLayout(&details);auto* identity=new QLabel(m_inputIdentity->toolTip()+"\n\n"+m_inputGeometry->text(),&details);identity->setWordWrap(true);identity->setTextFormat(Qt::PlainText);identity->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);fields->addWidget(identity);auto* close=new QPushButton("关闭",&details);fields->addWidget(close);connect(close,&QPushButton::clicked,&details,&QDialog::accept);details.resize(600,280);details.exec();});
+    m_originalInputAction=new QAction("返回原始输入",this);m_originalInputAction->setObjectName("useOriginalInput");m_originalInputAction->setEnabled(false);
+    inputDetails->addAction(m_sourceAction);inputDetails->addAction(m_originalInputAction);
+    inputDetails->addAction("查看几何与来源",this,[this]{
+        QDialog details(this);details.setWindowTitle("当前输入详情");auto* fields=new QVBoxLayout(&details);
+        auto* identity=new QLabel(m_inputIdentity->toolTip()+"\n\n"+m_inputGeometry->text(),&details);
+        identity->setWordWrap(true);identity->setTextFormat(Qt::PlainText);identity->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
+        fields->addWidget(identity);auto* close=new QPushButton("关闭",&details);fields->addWidget(close);
+        connect(close,&QPushButton::clicked,&details,&QDialog::accept);details.resize(600,280);details.exec();});
     connect(m_originalInputAction,&QAction::triggered,this,[this]{if(!m_originalRevision.isEmpty())if(auto* page=GetModule("Data"))page->SendAction("UseData",{{"graphRevision",m_originalRevision}});});
-    connect(m_sourceAction,&QAction::triggered,this,[this]{const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};if(input)if(auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget())){page->ShowSources(input->dataRevision);m_objectDock->show();m_objectDock->raise();findChild<QComboBox*>("sceneView")->setCurrentIndex(2);}});
-    connect(m_openVolume,&QPushButton::clicked,this,[this]{auto* page=GetModule("Data");if(!m_isReady||m_isClosing||!page)return;QFileDialog dialog(this,"打开体数据",page->GetParameterEditor("Load")->GetField("filePath")->GetValue().toString(),"体数据 (*.raw *.RAW);;所有文件 (*)");dialog.setObjectName("inputFileDialog");dialog.setFileMode(QFileDialog::ExistingFile);if(dialog.exec()==QDialog::Accepted&&!dialog.selectedFiles().isEmpty())SetInputFile(dialog.selectedFiles().first());});
-    auto* scenePanel=new QWidget(this);auto* sceneLayout=new QVBoxLayout(scenePanel);sceneLayout->setContentsMargins(0,0,0,0);sceneLayout->setSpacing(8);
-    auto* sceneHeader=new QHBoxLayout;auto* sceneView=new QComboBox(scenePanel);sceneView->setObjectName("sceneView");sceneView->setAccessibleName("场景筛选");sceneView->addItems({"场景","历史","来源"});sceneHeader->addWidget(sceneView);
-    auto* sceneStack=new QStackedWidget(scenePanel);sceneStack->setObjectName("sceneContent");m_objects=new ObjectBrowser(sceneStack);sceneStack->addWidget(m_objects);
-    auto* search=m_objects->findChild<QLineEdit*>("objectSearch");if(search){m_objects->layout()->removeWidget(search);sceneHeader->addWidget(search,1);search->setPlaceholderText("搜索对象");}
-    sceneLayout->addLayout(sceneHeader);sceneLayout->addWidget(sceneStack,1);
-    m_browsers=new QStackedWidget(sceneStack);m_browsers->setObjectName("browserStack");sceneStack->addWidget(m_browsers);
-    connect(sceneView,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,sceneStack](int index){sceneStack->setCurrentIndex(index==0?0:1);if(index)if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(index);});
-    m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel);scenePanel->setMinimumWidth(220);
-    m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){auto* page=GetModule(module);if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}auto values=patch;const auto objectId=values.take("$objectId").toString();if(module!="Data"&&module!="Roi"&&!objectId.isEmpty()){page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);const auto expected=module=="Surface"?objectId.startsWith("surface-preview:")?state["previewRequestId"]:state["mesh"]:module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);if(!expected.isUndefined()&&expected.toString()!=ref){ShowMessage("所选对象已经变化，请刷新目录后操作。");return;}}if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||(action=="Visibility"&&patch.contains("isVisible"))){auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();page->SendAction(action,params);if(action=="GraphInfo")if(auto* active=dynamic_cast<ModulePanel*>(m_pages->currentWidget())){active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();findChild<QComboBox*>("sceneView")->setCurrentIndex(2);}}else{page->SetParameterPatch(action,values);m_pages->setCurrentWidget(page);m_parameterDock->show();m_parameterDock->raise();}};
-    m_pages=new QStackedWidget(this);m_pages->setObjectName("parameterPages");m_pages->setMinimumWidth(340);m_pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);m_parameterDock=CreateDock("parameterDock","工具属性",m_pages);
-    connect(m_workspaceTabs,QOverload<int>::of(&QComboBox::currentIndexChanged),this,&TestWindow::SetWorkspace);
-    connect(m_featureTabs,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){if(!m_isClosing&&i>=0)if(auto* page=GetModule(m_featureTabs->itemData(i).toString()))m_pages->setCurrentWidget(page);});
-    connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
-    m_grayPages=new QStackedWidget(this);m_grayPages->setObjectName("grayStatisticsPages");m_grayPages->setMinimumSize(300,260);m_grayDock=CreateDock("grayHistogramDock","灰度直方图 · 显示阈值 / 表面初值",m_grayPages);
-    m_statisticsPages=new QStackedWidget(this);m_statisticsPages->setObjectName("businessStatisticsPages");m_resultTabs=new QTabWidget(this);m_resultTabs->setObjectName("workbenchResultTabs");m_resultTabs->addTab(m_statisticsPages,"分析结果");m_resultDock=CreateDock("analysisResultDock","分析结果与明细",m_resultTabs);
-    connect(m_showStatistics,&QToolButton::toggled,this,[this](bool shown){m_resultDock->setVisible(shown);if(shown){m_resultDock->raise();if(auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget()))page->RefreshStatistics();}else for(auto* page:m_modules)page->GetStatisticsWidget()->Cancel();});
-    connect(m_objectToggle,&QToolButton::toggled,this,[this](bool visible){SetColumnVisible(0,visible);});connect(m_parameterToggle,&QToolButton::toggled,this,[this](bool visible){SetColumnVisible(2,visible);});
-    const QStringList ids{"primary-3d","slice-top-down","slice-front-back","slice-left-right"},titles{"三维","上下切片","前后切片","左右切片"};
-    QPushButton* fit=nullptr;
-    for(int i=0;i<4;++i){auto* frame=new QWidget(this);auto* fields=new QVBoxLayout(frame);fields->setContentsMargins(0,0,0,0);fields->setSpacing(2);auto* header=new QWidget(frame);header->setObjectName("viewHeader");auto* commands=new QHBoxLayout(header);commands->setContentsMargins(4,0,4,0);
-        auto* viewTitle=new InputIdentityLabel(header);viewTitle->setObjectName("viewTitle");viewTitle->SetIdentity(titles[i]);commands->addWidget(viewTitle,1);
-        if(i==0){m_renderMode=new QComboBox(header);m_renderMode->setObjectName("renderMode");m_renderMode->setAccessibleName("三维呈现方式");m_renderMode->addItem("等值面","CompositeIsoSurface");m_renderMode->addItem("体渲染","CompositeVolume");m_renderMode->setEnabled(false);m_renderMode->setSizeAdjustPolicy(QComboBox::AdjustToContents);commands->addWidget(m_renderMode);}
-        auto* fitButton=new QPushButton(header);fitButton->setProperty("dockTitleButton",true);fitButton->setIcon(GetFitViewIcon());fitButton->setObjectName(i==0?"fitView":"fit_"+ids[i]);fitButton->setAccessibleName("适配"+titles[i]);fitButton->setToolTip("适配"+titles[i]);commands->addWidget(fitButton);if(i==0){fit=fitButton;fit->setEnabled(false);}else connect(fitButton,&QPushButton::clicked,this,[this,id=ids[i]]{if(m_isReady)if(auto* page=GetModule("View"))page->SendAction("Reset",{{"viewId",id}});});
-        auto window=vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();window->SetAlphaBitPlanes(1);window->SetMultiSamples(0);auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);widget->setMinimumSize(160,96);widget->setRenderWindow(window);fields->addWidget(widget,1);widget->installEventFilter(this);
-        auto* dock=CreateDock("viewDock_"+ids[i],titles[i],frame);
-        auto* closeButton=new QToolButton(header);closeButton->setProperty("dockTitleButton",true);closeButton->setFocusPolicy(Qt::StrongFocus);closeButton->setIcon(GetCloseDockIcon());closeButton->setAccessibleName("关闭"+titles[i]);closeButton->setToolTip(closeButton->accessibleName());commands->addWidget(closeButton);connect(closeButton,&QToolButton::clicked,dock,&QDockWidget::close);
-        dock->setTitleBarWidget(header);header->installEventFilter(this);m_views.push_back({ids[i],widget,window,frame,dock});}
-    connect(m_renderMode, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
-        if (auto* page = GetModule("View")) {
-            auto parameters = GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"transfer":null})");
-            parameters["mode"] = m_renderMode->itemData(index).toString(); page->SendAction("Set", parameters);
-            const auto state = m_runtime.GetSession()->GetRenderViewState({"primary-3d"});
-            if (state) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
-                state->viewMode == HostRenderMode::Volume || state->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
+    connect(m_sourceAction,&QAction::triggered,this,[this]{const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};if(input)if(auto* page=ActivePanel()){page->ShowSources(input->dataRevision);m_objectDock->show();m_objectDock->raise();if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);}});
+    auto* transferEditorAction=toolMenu->addAction("体渲染节点");transferEditorAction->setObjectName("openTransferEditor");
+    connect(transferEditorAction,&QAction::triggered,this,&TestWindow::OpenTransferEditor);
+    auto* appearanceMenu=m_settingsMenu->addMenu("外观");m_appearanceMenu=appearanceMenu;ApplyMenuStyle(appearanceMenu);
+    auto* dark=appearanceMenu->addAction("工业深色");dark->setObjectName("themeDark");dark->setCheckable(true);dark->setChecked(true);
+    auto* light=appearanceMenu->addAction("浅色预设");light->setObjectName("themeLight");light->setEnabled(false);
+    light->setToolTip("后续阶段接入。");
+    // 隐藏的状态/停止控件保留给自动化与测试钩子；不出现在用户界面。
+    m_showStatistics=new QToolButton(this);m_showStatistics->setObjectName("showBusinessStatistics");m_showStatistics->setText("分析结果");
+    m_showStatistics->setCheckable(true);m_showStatistics->hide();
+    connect(m_showStatistics,&QToolButton::toggled,this,[this](bool shown){if(shown)ShowStatisticsWindow();else if(m_statisticsWindow)m_statisticsWindow->hide();});
+    m_stop=new QPushButton("停止",this);m_stop->setObjectName("stopCalculation");m_stop->setEnabled(false);m_stop->hide();
+    m_operationState=new InputIdentityLabel(this);m_operationState->setObjectName("operationState");
+    m_operationState->setFixedWidth(76);m_operationState->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Preferred);
+    static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity("初始化中");m_operationState->hide();
+    m_renderMode=new QComboBox(this);m_renderMode->setObjectName("renderMode");m_renderMode->setAccessibleName("三维呈现方式");
+    m_renderMode->addItem("等值面","CompositeIsoSurface");m_renderMode->addItem("体渲染","CompositeVolume");m_renderMode->setEnabled(false);m_renderMode->hide();
+    connect(m_renderMode,QOverload<int>::of(&QComboBox::activated),this,[this](int index){
+        if(auto* page=GetModule("View")){
+            auto parameters=GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"transfer":null})");
+            parameters["mode"]=m_renderMode->itemData(index).toString();page->SendAction("Set",parameters);
         }
     });
-    connect(fit, &QPushButton::clicked, this, [this] {
-        if (auto* page = GetModule("View")) page->SendAction("Reset", {{"viewId", "primary-3d"}});
-    });
-    auto* diagnosticDetails = new QWidget(this); diagnosticDetails->setObjectName("diagnosticDetails");
-    auto* diagnosticLayout = new QVBoxLayout(diagnosticDetails); diagnosticLayout->setContentsMargins(0,0,0,0);
+    m_inputIdentity=new InputIdentityLabel(this);m_inputIdentity->setObjectName("currentInputIdentity");
+    m_inputIdentity->setMinimumWidth(180);m_inputIdentity->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
+    m_inputIdentity->SetIdentity("当前输入 · 尚未加载体数据");m_inputIdentity->hide();
+    m_inputGeometry=new QLabel(this);m_inputGeometry->setObjectName("currentInputGeometry");m_inputGeometry->hide();
+    m_startupFeedback=new QLabel(this);m_startupFeedback->setObjectName("moduleFeedback");m_startupFeedback->setWordWrap(true);m_startupFeedback->hide();
+    QWidget::setTabOrder(m_openVolume,m_windowButton);
+    QWidget* previous=m_settingsButton;
+    for(const auto& mode:m_modes){QWidget::setTabOrder(previous,mode.button);previous=mode.button;}
+    QWidget::setTabOrder(previous,m_windowButton);QWidget::setTabOrder(m_windowButton,m_settingsButton);QWidget::setTabOrder(m_settingsButton,report);
+}
+void TestWindow::BuildViewGrid()
+{
+    // 中央视图容器：按布局重建 QSplitter 层级，但复用同一批 VTK 视图 widget。
+    m_viewGrid=new QWidget(this);m_viewGrid->setObjectName("viewGrid");m_viewGrid->setFocusPolicy(Qt::StrongFocus);
+    m_viewHostLayout=new QVBoxLayout(m_viewGrid);m_viewHostLayout->setContentsMargins(0,0,0,0);m_viewHostLayout->setSpacing(0);
+    const QStringList ids{"primary-3d","slice-top-down","slice-front-back","slice-left-right"};
+    for(int i=0;i<4;++i){
+        auto* frame=new ViewFrame;frame->setObjectName("viewFrame_"+ids[i]);frame->setMinimumSize(160,120);
+        frame->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+        auto* fields=new QVBoxLayout(frame);fields->setContentsMargins(2,2,2,2);fields->setSpacing(0);
+        auto window=vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();window->SetAlphaBitPlanes(1);window->SetMultiSamples(0);
+        auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);
+        widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);widget->setRenderWindow(window);
+        fields->addWidget(widget,1);widget->installEventFilter(this);frame->installEventFilter(this);
+        m_views.push_back({ids[i],widget,window,frame});
+    }
+    SetViewLayout(0);
+    m_center=new QStackedWidget(this);m_center->setObjectName("centerStack");
+    m_center->addWidget(m_viewGrid);
+    BuildReportWorkspace();
+    m_center->addWidget(m_reportWorkspace);
+    setCentralWidget(m_center);
+}
+void TestWindow::SetViewLayout(int layout)
+{
+    if(!m_viewGrid || !m_viewHostLayout || m_views.size()<4) return;
+    layout=qBound(0,layout,5);m_viewLayout=layout;
+    // 先把视图从旧 splitter 摘出，避免重建时随父对象销毁。
+    for(const auto& view:m_views){view.frame->setParent(m_viewGrid);view.frame->setMinimumSize(160,120);}
+    while(auto* item=m_viewHostLayout->takeAt(0)){
+        // 单 3D 布局的顶层项就是视图外框本身，不能随旧布局一起销毁；
+        // 只删除旧分隔器/容器，视角 widget 始终复用。
+        if(auto* widget=item->widget()){
+            const bool isView=std::any_of(m_views.cbegin(),m_views.cend(),
+                [widget](const View& view){return view.frame==widget;});
+            if(!isView)widget->deleteLater();
+        }
+        delete item;
+    }
+    auto newSplit=[](Qt::Orientation orientation)->QSplitter*{
+        auto* splitter=new QSplitter(orientation);splitter->setChildrenCollapsible(false);
+        // 原生 VTK 子窗口靠近分隔条时容易被误判为目标；加宽命中带并显式设置光标/悬停。
+        splitter->setHandleWidth(8);
+        splitter->setStyleSheet("QSplitter::handle{background:#505050;}QSplitter::handle:hover{background:#b7d5ff;}");
+        return splitter;
+    };
+    const auto add=[this](QSplitter* splitter,std::initializer_list<int> order,std::initializer_list<int> sizes){
+        QList<int> values;
+        for(const int index:order){splitter->addWidget(m_views[index].frame);m_views[index].frame->show();}
+        for(const int value:sizes)values.append(value);
+        splitter->setSizes(values);
+    };
+    if(layout==1){
+        // 仅 3D：隐藏其余三个视图但不销毁；活动视图只能是 3D。
+        m_activeView=0;
+        for(int i=0;i<4;++i)m_views[i].frame->setVisible(i==0);
+        m_viewHostLayout->addWidget(m_views[0].frame,1);
+        m_viewRoot=nullptr;
+    }else if(layout==0){
+        auto* root=newSplit(Qt::Horizontal);auto* left=newSplit(Qt::Vertical);auto* right=newSplit(Qt::Vertical);
+        add(left,{0,2},{300,300});add(right,{1,3},{300,300});
+        root->addWidget(left);root->addWidget(right);root->setSizes({800,500});
+        m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+    }else if(layout==2){ // 大在左，右侧三小竖排
+        auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
+        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
+        root->setSizes({900,400});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+    }else if(layout==3){ // 大在右，左侧三小竖排
+        auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
+        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
+        root->setSizes({400,900});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+    }else if(layout==4){ // 大在上，下排三小横排
+        auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
+        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
+        root->setSizes({700,300});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+    }else{ // 大在下，上排三小横排
+        auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
+        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
+        root->setSizes({300,700});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+    }
+    if(m_viewLayoutGroup)
+        for(auto* action:m_viewLayoutGroup->actions())
+            if(action->data().toInt()==layout)action->setChecked(true);
+    // 锁定布局时新分隔条同样禁用；未锁定时显式启用（QSplitter 初次布局可能缓存禁用态）。
+    const bool locked=m_lockAction && m_lockAction->isChecked();
+    for(auto* splitter:m_viewGrid->findChildren<QSplitter*>()){
+        splitter->setEnabled(true);
+        for(auto* handle:splitter->findChildren<QSplitterHandle*>()){
+            handle->setEnabled(!locked);
+            // 原生 VTK 子窗口是独立 HWND，分隔条必须显式置顶并提供明确的光标/悬停命中反馈。
+            handle->setCursor(splitter->orientation()==Qt::Horizontal?Qt::SplitHCursor:Qt::SplitVCursor);
+            handle->setAttribute(Qt::WA_Hover,true);
+            handle->raise();
+            // 延迟置顶的接收者必须是本次布局的 splitter（生命周期覆盖事件），
+            // 不能直接投递到随后可能被 deleteLater 的 handle 上；handle 用 QPointer 防悬空。
+            QPointer<QSplitterHandle> guard(handle);
+            QTimer::singleShot(0, splitter, [guard] { if (guard) guard->raise(); });
+        }
+    }
+    std::cout<<"VIEWLAYOUT id="<<layout<<" active="<<m_activeView
+             <<" widgets="<<m_views[0].widget<<","<<m_views[1].widget
+             <<","<<m_views[2].widget<<","<<m_views[3].widget<<std::endl;
+    UpdateActiveLines();
+}
+void TestWindow::SetActiveView(int index)
+{
+    if(index<0 || index>=m_views.size())return;
+    m_activeView=index;
+    std::cout<<"ACTIVEVIEW id="<<m_views[index].id.toStdString()<<std::endl;
+    UpdateActiveLines();
+}
+void TestWindow::DragViewSplitters()
+{
+    if(!m_viewGrid)return;
+    const auto splitters=m_viewGrid->findChildren<QSplitter*>();
+    std::cout<<"SPLITTERDRAG splitters="<<splitters.size()<<std::endl;
+    for(auto* splitter:splitters){
+        if(!splitter->isVisible()){std::cout<<"SPLITTERDRAG skip invisible\n";continue;}
+        std::cout<<"SPLITTERDRAG count="<<splitter->count()<<" orientation="<<(splitter->orientation()==Qt::Horizontal?"H":"V")<<std::endl;
+        for(int index=1;index<splitter->count();++index){
+            auto* handle=splitter->handle(index);
+            std::cout<<"SPLITTERDRAG handle="<<index<<" ptr="<<(handle?1:0)<<" visible="<<(handle&&handle->isVisible()?1:0)<<" enabled="<<(handle&&handle->isEnabled()?1:0)<<std::endl;
+            if(!handle || !handle->isVisible() || !handle->isEnabled())continue;
+            const auto before=splitter->sizes();
+            const auto start=handle->rect().center();
+            const auto global=handle->mapToGlobal(start);
+            QMouseEvent press(QEvent::MouseButtonPress,start,global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(handle,&press);
+            const auto offset=handle->orientation()==Qt::Horizontal?QPoint(60,0):QPoint(0,60);
+            const auto endLocal=start+offset, endGlobal=global+offset;
+            QMouseEvent move(QEvent::MouseMove,endLocal,endGlobal,Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(handle,&move);
+            QMouseEvent release(QEvent::MouseButtonRelease,endLocal,endGlobal,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(handle,&release);
+            const auto after=splitter->sizes();
+            std::cout<<"SPLITTERDRAG orientation="<<(handle->orientation()==Qt::Horizontal?"H":"V")
+                      <<" before=";
+            for(const int value:before)std::cout<<value<<",";
+            std::cout<<" after=";
+            for(const int value:after)std::cout<<value<<",";
+            std::cout<<std::endl;
+        }
+    }
+    UpdateActiveLines();
+}
+void TestWindow::UpdateActiveLines(){
+    // 边框由 ViewFrame 自绘：非活动 1px divider，活动 2px 蓝线；不移动子视窗。
+    // 不按当前可见性判断，避免重建/显示前调用时把活动态丢掉。
+    for(int i=0;i<m_views.size();++i){
+        if(auto* frame=dynamic_cast<ViewFrame*>(m_views[i].frame))
+            frame->SetActive(i==m_activeView);
+    }
+}
+void TestWindow::BuildReportWorkspace()
+{
+    // 图册报告工作区：标题、结果明细 tab、空态结果表、设置摘要与折叠的对齐方案文件。
+    m_reportWorkspace=new QWidget(this);m_reportWorkspace->setObjectName("reportWorkspace");
+    auto* layout=new QVBoxLayout(m_reportWorkspace);layout->setContentsMargins(14,10,14,10);layout->setSpacing(10);
+    auto* title=new QLabel("报告",m_reportWorkspace);title->setObjectName("reportWorkspaceTitle");
+    layout->addWidget(title);
+    auto* tabs=new QWidget(m_reportWorkspace);auto* tabsLayout=new QHBoxLayout(tabs);
+    tabsLayout->setContentsMargins(0,0,0,0);tabsLayout->setSpacing(6);
+    auto* tab=new QPushButton("结果明细",tabs);tab->setObjectName("reportWorkspaceTab");
+    tab->setProperty("reportTab",true);tab->setCheckable(true);tab->setChecked(true);
+    tabsLayout->addWidget(tab,0);tabsLayout->addStretch(1);
+    layout->addWidget(tabs);
+    m_reportResult=new QLabel("（未选择结果）",m_reportWorkspace);
+    m_reportResult->setObjectName("reportWorkspaceResult");
+    layout->addWidget(m_reportResult);
+    m_reportTable=new QTableWidget(0,3,m_reportWorkspace);m_reportTable->setObjectName("reportWorkspaceTable");
+    m_reportTable->setHorizontalHeaderLabels({"量值","最小 / 单位未声明","最大 / 单位未声明"});
+    m_reportTable->verticalHeader()->hide();m_reportTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_reportTable->setSelectionMode(QAbstractItemView::NoSelection);m_reportTable->setFocusPolicy(Qt::NoFocus);
+    m_reportTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_reportTable->setMaximumHeight(150);m_reportTable->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    layout->addWidget(m_reportTable);
+    auto* summaryTitle=new QLabel("设置摘要",m_reportWorkspace);summaryTitle->setObjectName("reportWorkspaceSummaryTitle");
+    layout->addWidget(summaryTitle);
+    m_reportSummary=new QLabel(m_reportWorkspace);
+    m_reportSummary->setObjectName("reportWorkspaceSummary");m_reportSummary->setWordWrap(true);
+    m_reportSummary->hide();
+    layout->addWidget(m_reportSummary);
+    auto* planToggle=new QToolButton(m_reportWorkspace);planToggle->setObjectName("reportWorkspacePlan");
+    planToggle->setProperty("prototypeGroupHeader",true);
+    planToggle->setText("▸ 对齐方案文件");planToggle->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    planToggle->setCheckable(true);planToggle->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
+    layout->addWidget(planToggle,0,Qt::AlignLeft);
+    auto* planBody=new QWidget(m_reportWorkspace);auto* planLayout=new QVBoxLayout(planBody);
+    planLayout->setContentsMargins(12,4,0,4);
+    planBody->hide();
+    connect(planToggle,&QToolButton::toggled,this,[planToggle,planBody](bool open){
+        planBody->setVisible(open);
+        planToggle->setText((open?QString("▾ "):QString("▸ "))+"对齐方案文件");});
+    layout->addWidget(planBody);
+    layout->addStretch(1);
+}
+void TestWindow::BuildSceneDock()
+{
+    auto* scenePanel=new QWidget(this);scenePanel->setMinimumWidth(180);
+    auto* sceneLayout=new QVBoxLayout(scenePanel);sceneLayout->setContentsMargins(8,8,8,8);sceneLayout->setSpacing(8);
+    auto* search=new QLineEdit(scenePanel);search->setObjectName("sceneSearch");search->setPlaceholderText("搜索对象");
+    sceneLayout->addWidget(search);
+    m_objects=new ObjectBrowser(scenePanel);sceneLayout->addWidget(m_objects,1);
+    auto* builtin=m_objects->findChild<QLineEdit*>("objectSearch");
+    if(builtin){
+        if(auto* layout=m_objects->layout())layout->removeWidget(builtin);
+        builtin->setParent(scenePanel);builtin->setPlaceholderText("搜索对象");
+        connect(search,&QLineEdit::textChanged,builtin,&QLineEdit::setText);
+        connect(builtin,&QLineEdit::textChanged,search,&QLineEdit::setText);
+        // 旧搜索框只保留过滤状态，不重复显示；可见搜索入口是上方 sceneSearch。
+        builtin->hide();
+    }
+    m_browsers=new QStackedWidget(this);m_browsers->setObjectName("browserStack");m_browsers->hide();
+    m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel,Qt::LeftDockWidgetArea);
+    m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
+        auto* page=GetModule(module);
+        if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}
+        auto values=patch;const auto objectId=values.take("$objectId").toString();
+        if(module!="Data"&&module!="Roi"&&!objectId.isEmpty()){
+            page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);
+            const auto expected=module=="Surface"?objectId.startsWith("surface-preview:")?state["previewRequestId"]:state["mesh"]:module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);
+            if(!expected.isUndefined()&&expected.toString()!=ref){ShowMessage("所选对象已经变化，请刷新目录后操作。");return;}
+        }
+        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||(action=="Visibility"&&patch.contains("isVisible"))){
+            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
+                // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<std::endl;});
+            if(action=="GraphInfo")if(auto* active=ActivePanel()){
+                active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();
+                if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);
+            }
+        }else if(action=="SetMetadata"){
+            // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
+            // 只填参数不发送会让分组在下次刷新时原样回来。
+            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<std::endl;});
+        }else{
+            page->SetParameterPatch(action,values);NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();m_parameterDock->show();m_parameterDock->raise();
+        }
+    };
+}
+void TestWindow::BuildParameterDock()
+{
+    m_pages=new QStackedWidget(this);m_pages->setObjectName("parameterPages");
+    m_pages->setMinimumWidth(340);m_pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    m_parameterDock=CreateDock("parameterDock","显示",m_pages,Qt::RightDockWidgetArea);
+    connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
+}
+void TestWindow::BuildHistogramDock()
+{
+    m_grayPages=new QStackedWidget(this);m_grayPages->setObjectName("grayStatisticsPages");
+    m_grayPages->setMinimumSize(300,180);
+    m_grayDock=CreateDock("grayHistogramDock","灰度直方图",m_grayPages,Qt::BottomDockWidgetArea);
+}
+void TestWindow::BuildReportWindows()
+{
+    // 报告明细与分析结果保留既有能力，但改用独立窗口，不再占用底部 dock 或 tabify。
+    m_reportWindow=new QDialog(this,Qt::Tool);m_reportWindow->setObjectName("reportWindow");m_reportWindow->setWindowTitle("报告与归档");
+    m_reportWindow->resize(1180,720);
+    auto* reportLayout=new QVBoxLayout(m_reportWindow);reportLayout->setContentsMargins(8,8,8,8);
+    m_report=new ResultReport(m_reportWindow);reportLayout->addWidget(m_report);
+    m_statisticsWindow=new QDialog(this,Qt::Tool);m_statisticsWindow->setObjectName("statisticsWindow");m_statisticsWindow->setWindowTitle("分析结果与诊断");
+    m_statisticsWindow->resize(960,680);
+    auto* statisticsLayout=new QVBoxLayout(m_statisticsWindow);statisticsLayout->setContentsMargins(8,8,8,8);
+    m_statisticsTabs=new QTabWidget(m_statisticsWindow);m_statisticsTabs->setObjectName("workbenchResultTabs");
+    m_statisticsPages=new QStackedWidget(m_statisticsTabs);m_statisticsPages->setObjectName("businessStatisticsPages");
+    m_statisticsTabs->addTab(m_statisticsPages,"分析结果");
+    auto* diagnosticDetails=new QWidget(m_statisticsTabs);auto* diagnosticLayout=new QVBoxLayout(diagnosticDetails);diagnosticLayout->setContentsMargins(0,0,0,0);
+    m_measurements=new QLabel(diagnosticDetails);m_measurements->setObjectName("businessMeasurements");m_measurements->setWordWrap(true);m_measurements->setMinimumWidth(0);
+    m_measurements->setToolTip("内存为当前测试进程的 OS 实测值。首次绘制和逐帧耗时到 Host/VTK Render 返回，不包含 GPU 完成或屏幕呈现；分项不可相加。");
     diagnosticLayout->addWidget(m_measurements);
     auto* logLocation=new QLabel("流程和诊断保存到程序目录，可从“测试工具 → 打开本次日志”查看。",diagnosticDetails);
-    logLocation->setWordWrap(true);diagnosticLayout->addWidget(logLocation);diagnosticLayout->addStretch();m_resultTabs->addTab(diagnosticDetails,"诊断");
-    diagnosticDetails->hide();
-    auto* reportContent=new QWidget(this);auto* reports=CreateDock("reportDock","报告与归档",reportContent);m_reportDock=reports;reports->setObjectName("reportDock");
-    auto* reportLayout = new QVBoxLayout(reportContent); reportLayout->setContentsMargins(8,8,8,8);
-    m_report = new ResultReport(reportContent); reportLayout->addWidget(m_report);
-    auto* showDiagnostics=toolMenu->addAction("会话诊断");showDiagnostics->setObjectName("showDiagnostics");
-    connect(showDiagnostics,&QAction::triggered,this,[this]{m_showStatistics->setChecked(true);m_resultTabs->setCurrentIndex(1);});
-    m_workflow.onShowReports=[this,reports](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);if(!m_reportOpened){m_reportOpened=true;reports->setFloating(true);reports->resize(1180,720);}reports->show();reports->raise();reports->activateWindow();};
-    m_workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
-    m_workflow.onShowBusinessReport=[this,reports](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);if(!m_reportOpened){m_reportOpened=true;reports->setFloating(true);reports->resize(1180,720);}reports->show();reports->raise();reports->activateWindow();};
+    logLocation->setWordWrap(true);diagnosticLayout->addWidget(logLocation);diagnosticLayout->addStretch();
+    m_statisticsTabs->addTab(diagnosticDetails,"诊断");
+    statisticsLayout->addWidget(m_statisticsTabs);
+    connect(m_statisticsWindow,&QDialog::finished,this,[this]{
+        if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(false);}
+        for(auto* module:m_modules)module->GetStatisticsWidget()->Cancel();
+    });
+    m_workflow.onShowReports=[this](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);ShowReportWindow();};    m_workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
+    m_workflow.onShowBusinessReport=[this](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);ShowReportWindow();};
     m_objects->onReport=m_workflow.onShowReports;
     m_report->onReadReports=[this](const QJsonObject& record,const QSet<QString>& known){
         if(m_isClosing)return QVector<ReportDocument>{};
@@ -249,202 +870,498 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         HostSessionSetRequest request;request.cursor=HostCursorParams{point,-1};
         const auto admission=session->SendRequest(std::move(request));if(admission.status!=HostAdmissionStatus::Accepted)throw std::runtime_error("视图未接纳定位请求");
     };
-    connect(showReport,&QPushButton::clicked,this,[this]{m_workflow.onShowReports({},{});});
-    m_records.onChanged = [this](const QJsonObject& record) {
-        m_responseStep=record["module"].toString()+"."+record["action"].toString();
-        m_responseOperation=record["operationId"].toString();
-        if(qApp->property("measureUiResponsiveness").toBool()&&!record["isTerminal"].toBool()){std::fprintf(stdout,"UI_PHASE operation=%s phase=%s\n",m_responseOperation.toUtf8().constData(),m_responseStep.toUtf8().constData());std::fflush(stdout);}
-        AppendLog(GetFlowText(record),GetModuleText(record["module"].toString()));
-        const auto status = record["status"].toString();
-        const auto tone = status=="Failed" || status=="Rejected" || status=="InvalidInput" ? "error"
-            : status=="Cancelled" || status=="SucceededWithDisplayFailure" ? "warning" : !record["isTerminal"].toBool() ? "busy" : "neutral";
-        if(!record["isTerminal"].toBool())m_lastOutcome.clear();
-        else if(QString(tone)=="error" || QString(tone)=="warning")
-            m_lastOutcome=GetModuleText(record["module"].toString())+" · "+(status=="Cancelled"?"已取消":status=="SucceededWithDisplayFailure"?"显示准备失败":status=="Rejected"?"操作被拒绝":status=="InvalidInput"?"参数无效":"操作失败");
-        m_feedbackText=GetFlowText(record,false);
-        if(auto* page=GetModule(record["module"].toString()))page->SetFeedback(m_feedbackText,tone);
-        else ShowMessage(m_feedbackText,tone);
-        m_report->SetRecord(record);
-        if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
-            const auto found=m_workflow.readReports.find(record["module"].toString());
-            if(!m_isClosing && found!=m_workflow.readReports.end())m_report->QueueReport(record);
-        }
-        UpdateMeasurements();
-        if(!record["isTerminal"].toBool()){
-            static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity("处理中",GetModuleText(record["module"].toString()));m_operationState->repaint();
-        }
-        QueueObserve();
-    };
-    AppendLog("正在初始化一个三维与三个切片视窗。");
-    ShowMessage("打开体数据，核对输入参数后开始业务。");
-    m_pump.getVisible = [this](const std::string& id) {
-        for (const auto& view : m_views)
-            if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
-        return false;
-    };
-    m_pump.onUpdated = [this, fit] {
-        const auto session = m_runtime.GetSession(); if (!session) return;
-        const auto applied = session->GetRenderViewState({"primary-3d"});
-        if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
-            applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
-        const auto descriptor = session->GetImageDescriptor();
-        m_renderMode->setEnabled(descriptor.has_value()); fit->setEnabled(descriptor.has_value());
-        UpdateInputIdentity();
-        UpdateMeasurements();
-        QueueObserve();
-    };
-    m_pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
-        const auto session = m_runtime.GetSession();
-        const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
-        if (state) m_records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
-    };
-    m_pump.onRendered = [this] { UpdateMeasurements(); QueueObserve(); };
-    m_pump.onTiming = [this](const QString& name, qint64 ns) {m_records.AddTiming(name,ns);SetSynchronousSpan(name,ns);};
-    m_pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
-    m_workflow.getRenderPending = [this](const std::string& id) { return m_pump.GetIsRenderPending(id); };
-    m_workflow.getViewRenderPending = [this](const std::string& id) { return m_pump.GetIsViewPending(id); };
-    m_pump.onError = [this](const QString& message) { AppendLog(message); };
-    connect(performance, &QAction::toggled, this, [this, performance, tools](bool enabled) {
-        performance->setText(enabled ? "结束性能采样" : "开始性能采样");
-        tools->setText(enabled ? "测试工具 · 采样中" : "测试工具");
-        if (enabled) {
-            m_records.StartTiming(); AppendLog("性能采样已开始，请复现卡顿后点击结束；计时不会触发刷新或绘制。"); return;
-        }
-        m_records.StopTiming();
-        const auto timings = m_records.GetTimings();
-        const std::pair<QString, QString> labels[]{{"UI.ObserveAll", "界面观察（包含页面刷新）"}, {"Host.Update", "Host 更新"},
-            {"Host.Render", "绘制请求"}, {"Render.primary-3d", "三维视窗绘制"}, {"Render.slice-top-down", "上下切片绘制"},
-            {"Render.slice-front-back", "前后切片绘制"}, {"Render.slice-left-right", "左右切片绘制"}};
-        for (const auto& label : labels) {
-            const auto value = timings[label.first].toObject();
-            AppendLog(QString("性能 · %1：%2 次，累计 %3 ms，平均 %4 ms，最长 %5 ms，超过 16 ms：%6 次")
-                .arg(label.second).arg(value["count"].toDouble(), 0, 'f', 0).arg(value["totalMs"].toDouble(), 0, 'f', 2)
-                .arg(value["meanMs"].toDouble(), 0, 'f', 2).arg(value["maxMs"].toDouble(), 0, 'f', 2).arg(value["over16ms"].toDouble(), 0, 'f', 0));
-        }
-        AppendLog("性能采样已结束；分项存在包含关系，请勿相加。导出测试记录可保存本次计时与各页面明细。");
-    });
-    connect(m_stop, &QPushButton::clicked, this, [this] {
-        const auto id = m_workflow.GetBusyOperation();
-        if (!id) { AppendLog("当前没有正在执行的计算；交互工具可在对应业务页退出。"); return; }
-        const auto record = m_records.GetRecord(id);
-        auto* module = GetModule(record["module"].toString());
-        if (module && module->onStop) { AppendLog("请求停止：" + module->GetDisplayName()); module->onStop(); }
-        else AppendLog("当前操作没有独立取消入口，请等待完成或关闭测试会话。");
-    });
-    connect(exportRecords, &QAction::triggered, this, [this] {
-        const auto path = QFileDialog::getSaveFileName(this, "导出测试记录", {}, "JSON (*.json)");
-        if (path.isEmpty()) return;
-        try { auto records = m_records.GetRecords(); records["resources"] = m_workflow.resources.GetJson(); records["hostDiagnostics"] = GetDiagnostics(); ExportJson(path, records); AppendLog("测试记录已导出：" + path); }
-        catch (const std::exception& e) { AppendLog("导出失败：" + QString::fromUtf8(e.what())); }
-    });
-    QWidget::setTabOrder(m_openVolume,m_stop); QWidget::setTabOrder(m_stop,showReport);
-    QWidget::setTabOrder(showReport,tools); QWidget::setTabOrder(tools,m_objectToggle);
-    QWidget::setTabOrder(m_objectToggle,m_workspaceTabs);QWidget::setTabOrder(m_workspaceTabs,m_featureTabs);
-    QWidget::setTabOrder(m_featureTabs,inputDetails);QWidget::setTabOrder(inputDetails,m_parameterToggle);
-    m_layoutReady=true;ResetLayout();RestoreLayout();
-    StartResponseProbe();QMetaObject::invokeMethod(this, [this] { BuildSession(); }, Qt::QueuedConnection);
-    UpdateMeasurements();
 }
-void TestWindow::SetWorkspace(int index)
+// 报告导出只显示中文参数名/枚举值；原始键值只写入运行日志。
+static QString LocalizedReportKey(const QString& key)
 {
-    if (m_isClosing || index < 0 || index >= m_workspaceSelections.size()) return;
-    const QStringList groups[]{{"Data","View","Rotation","Artifact"},{"Surface"},{"Roi","Crop"},{"Part","Alignment","Wall","Gap"}};
-    auto* page=GetModule(m_workspaceSelections[index]);
-    if(!page || page->GetActions().isEmpty())for(const auto& id:groups[index])if(auto* available=GetModule(id))if(!available->GetActions().isEmpty()){page=available;break;}
-    if(page && !page->GetActions().isEmpty())m_pages->setCurrentWidget(page);
+    static const QHash<QString,QString> names{
+        {"dataRangeRatio","阈值比例"},{"absoluteIsoValue","绝对阈值"},{"backgroundMean","背景灰度均值"},
+        {"materialMean","材料灰度均值"},{"isoMode","阈值模式"},{"detectionRoi","孔隙筛选 ROI"},
+        {"evaluationRoi","统计范围 ROI"},{"roiPolicy","ROI 策略"},{"filter","按最小体积过滤"},
+        {"minVolumeMM3","最小体积 / mm³"},{"materialThreshold","材料灰度阈值"},{"maxDistance","最大测量距离 / mm"},
+        {"sampleSpacing","采样间距 / mm"},{"source","灰度数据"},{"labels","零件分割结果"},{"mesh","测厚表面"},
+        {"materialLabels","参与测厚标签"},{"lower","合格厚度下限 / mm"},{"upper","合格厚度上限 / mm"},
+        {"histogramRange","直方图范围 / mm"},{"histogramBins","区间数"},{"minRegionArea","最小区域面积 / mm²"},
+        {"target","目标零件"},{"threshold","分割灰度阈值"},{"minPartVoxels","最小零件体素数"},
+        {"analysisRoi","表面选区 ROI"},{"initialIsoValue","初始 ISO"},{"materialRange","背景/材料灰度范围"},
+        {"componentSelection","连通部分保留范围"},{"minimumObjectVoxels","最小封闭部分 / 体素"},
+        {"seedModelPoint","拾取位置"},{"outputPath","导出文件"},{"transform","4 × 4 变换"},
+        {"selectionOnly","仅当前选择"},{"isVisible","显示"},{"unit","单位"},{"coneAngleDegrees","搜索锥角 / °"},
+        {"directionCount","搜索方向数"},{"boundaryPolicy","边界支持"},{"maxBoundaryError","端点边界误差 / mm"},
+        {"format","格式"},{"result","结果"},{"inspection","尺寸结果"},{"deviation","偏差结果"},{"voxelVolume","体素体积"}};
+    return names.value(key);
+}
+static QString LocalizedReportValue(const QString& key,const QJsonValue& value)
+{
+    if(value.isBool())return value.toBool()?"是":"否";
+    if(value.isDouble()){
+        const auto number=value.toDouble();
+        QString unit;
+        if(key=="maxDistance"||key=="sampleSpacing"||key=="lower"||key=="upper"||key=="materialThreshold")unit="";
+        return QString::number(number,'g',8)+unit;
+    }
+    if(value.isArray()){
+        QStringList parts;
+        for(const auto& item:value.toArray())parts << LocalizedReportValue(key,item);
+        return parts.join("，");
+    }
+    if(!value.isString())return {};
+    const auto text=value.toString();
+    static const QHash<QString,QHash<QString,QString>> enums{
+        {"isoMode",{{"DataRangeRatio","数据范围比例"},{"AbsoluteValue","绝对值"}}},
+        {"roiPolicy",{{"WholeIfIntersects","相交则整体保留"},{"InsideOnly","仅 ROI 内"}}},
+        {"unit",{{"Millimeter","毫米"},{"Meter","米"},{"ModelUnit","模型单位"}}},
+        {"boundaryPolicy",{{"Complete","完整局部支持"},{"SourceExtentLocal","源范围内局部支持"}}},
+        {"componentSelection",{{"All","全部"},{"Largest","最大部分"},{"Seeded","点选部分"}}},
+        {"format",{{"Json","JSON"},{"Csv","CSV"}}}};
+    if(enums.contains(key) && enums[key].contains(text))return enums[key][text];
+    return text;
+}
+void TestWindow::RefreshReportEntries(){
+    if(!m_resultsPage)return;
+    auto* combo=m_resultsPage->findChild<QComboBox*>("right-show-results");
+    if(!combo)return;
+    const QSignalBlocker blocker(combo);
+    combo->clear();
+    combo->addItem("（未选择结果）", QString());
+    const auto records=m_records.GetRecords()["records"].toArray();
+    for(const auto& value:records){
+        const auto record=value.toObject();
+        if(!record["isTerminal"].toBool())continue;
+        const auto module=record["module"].toString();
+        if(!QStringList{"Alignment","Wall","Gap","Surface","Part"}.contains(module))continue;
+        if(!QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Published","Observed"}.contains(record["status"].toString()))continue;
+        const auto result=record["result"].toObject();
+        if(result.isEmpty())continue;
+        // 下拉只显示结果类型与数据名，不拼接内部操作号。
+        QString dataset;
+        if(record["source"].toObject()["datasetId"].isString())dataset=record["source"].toObject()["datasetId"].toString();
+        if(dataset.isEmpty() && record["current"].toObject()["datasetId"].isString())dataset=record["current"].toObject()["datasetId"].toString();
+        const auto label=GetModuleText(module)+(dataset.isEmpty()?QString():" · "+dataset);
+        combo->addItem(label, record["operationId"].toString());
+    }
+    int index=m_reportSelection.isEmpty()?-1:combo->findData(m_reportSelection);
+    if(index<0 && combo->count()>1)index=1;
+    combo->setCurrentIndex(index<0?0:index);
+    m_reportSelection=combo->currentData().toString();
+}
+QJsonObject TestWindow::SelectedReportRecord() const
+{
+    if(m_reportSelection.isEmpty())return {};
+    return m_records.GetRecord(m_reportSelection.toULongLong());
+}
+void TestWindow::UpdateReportWorkspace()
+{
+    if(!m_reportResult||!m_reportTable||!m_reportSummary)return;
+    const auto record=SelectedReportRecord();
+    const auto result=record["result"].toObject();
+    if(record.isEmpty() || result.isEmpty()){
+        m_reportResult->setText("（未选择结果）");
+        m_reportTable->setRowCount(0);
+        m_reportSummary->clear();
+        m_reportSummary->hide();
+        return;
+    }
+    QString dataset;
+    if(record["source"].toObject()["datasetId"].isString())dataset=record["source"].toObject()["datasetId"].toString();
+    if(dataset.isEmpty() && record["current"].toObject()["datasetId"].isString())dataset=record["current"].toObject()["datasetId"].toString();
+    // 报告标题与摘要只用结果类型与数据名；操作名不再重复出现在标题/摘要里。
+    const auto heading=GetModuleText(record["module"].toString())
+        +(dataset.isEmpty()?QString():" · "+dataset);
+    m_reportResult->setText(heading);
+    const QVector<QPair<QString,QString>> fields{
+        {"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
+        {"partCount","零件数"},{"pointCount","网格点数"},{"objectCount","对象数"},
+        {"sampleCount","样本数"},
+        {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+        {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
+        {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
+        {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
+    struct Row { QString label; double minimum=0, maximum=0; bool hasMinimum=false, hasMaximum=false; };
+    QVector<Row> rows;
+    const auto toNumber=[&result](const QString& key,double& value){
+        const auto raw=result[key];
+        if(raw.isDouble()){value=raw.toDouble();return true;}
+        if(raw.isString()){bool ok=false;value=raw.toString().toDouble(&ok);return ok;}
+        return false;};
+    for(const auto& field:fields){
+        double value=0;
+        if(!toNumber(field.first,value))continue;
+        Row row; row.label=field.second; row.minimum=value; row.hasMinimum=true;
+        rows.append(row);
+    }
+    // minimum/maximum 成对显示在同一行的最小/最大列。
+    int minRow=-1,maxRow=-1;
+    for(int index=0;index<rows.size();++index){
+        if(rows[index].label=="最小值")minRow=index;
+        if(rows[index].label=="最大值")maxRow=index;
+    }
+    if(minRow>=0 && maxRow>=0 && minRow!=maxRow){
+        rows[minRow].label="数值范围";rows[minRow].maximum=rows[maxRow].minimum;rows[minRow].hasMaximum=true;
+        rows.removeAt(maxRow);
+    }
+    m_reportTable->setRowCount(rows.size());
+    for(int row=0;row<rows.size();++row){
+        const auto& value=rows[row];
+        m_reportTable->setItem(row,0,new QTableWidgetItem(value.label));
+        m_reportTable->setItem(row,1,new QTableWidgetItem(value.hasMinimum?QString::number(value.minimum,'g',8):QString()));
+        m_reportTable->setItem(row,2,new QTableWidgetItem(value.hasMaximum?QString::number(value.maximum,'g',8):QString()));
+    }
+    QStringList labels,ranges;
+    for(const auto& row:rows){
+        labels << row.label;
+        ranges << (row.hasMaximum?QString::number(row.minimum,'g',6)+" – "+QString::number(row.maximum,'g',6):QString::number(row.minimum,'g',6));
+    }
+    m_reportSummary->setText("结果："+heading+"\n量值："+labels.join("、")
+        +(ranges.isEmpty()?QString():"\n数值范围："+ranges.join("；")));
+    m_reportSummary->setVisible(!rows.isEmpty());
+}
+void TestWindow::UpdateReportExportState()
+{
+    if(!m_resultsPage)return;
+    auto* button=m_resultsPage->findChild<QPushButton*>("report-export");
+    auto* name=m_resultsPage->findChild<QLineEdit*>("report-name");
+    if(!button)return;
+    const bool hasResult=!SelectedReportRecord()["result"].toObject().isEmpty();
+    const bool hasName=name && !name->text().trimmed().isEmpty();
+    button->setEnabled(hasResult && hasName);
+    button->setToolTip(!hasResult?"请先选择结果。":!hasName?"请填写报告文件名。":QString());
+}
+QString TestWindow::BuildReportHtml(const QJsonObject& record) const
+{
+    const auto result=record["result"].toObject();
+    // 导出标题与界面标题一致：结果类型 · 数据集名，不含操作名与内部操作号。
+    QString dataset;
+    if(record["source"].toObject()["datasetId"].isString())dataset=record["source"].toObject()["datasetId"].toString();
+    if(dataset.isEmpty() && record["current"].toObject()["datasetId"].isString())dataset=record["current"].toObject()["datasetId"].toString();
+    const auto title=GetModuleText(record["module"].toString())
+        +(dataset.isEmpty()?QString():" · "+dataset);
+    QString html="<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>报告</title>"
+        "<style>body{font-family:Segoe UI,sans-serif;margin:24px;color:#222}h1{font-size:20px}h2{font-size:15px;margin-top:20px}"
+        "table{border-collapse:collapse;min-width:480px}th,td{border:1px solid #bbb;padding:4px 8px;text-align:left}"
+        "th{background:#eee}</style></head><body>";
+    html+="<h1>报告</h1><p>"+title.toHtmlEscaped()+"</p>";
+    const auto included=[this](const char* id){auto* check=m_resultsPage?m_resultsPage->findChild<QCheckBox*>(id):nullptr;return !check||check->isChecked();};
+    if(included("report-include-results")){
+        html+="<h2>结果明细表</h2><table><tr><th>量值</th><th>最小</th><th>最大</th></tr>";
+        const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
+            {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
+            {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+            {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
+            {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
+            {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
+        QSet<QString> written;
+        for(const auto& field:fields){
+            if(written.contains(field.second))continue;
+            const auto raw=result[field.first];
+            double number=0; bool hasNumber=false;
+            if(raw.isDouble()){number=raw.toDouble();hasNumber=true;}
+            else if(raw.isString()){bool ok=false;number=raw.toString().toDouble(&ok);hasNumber=ok;}
+            if(hasNumber){written.insert(field.second);html+="<tr><td>"+field.second.toHtmlEscaped()+"</td><td>"+QString::number(number,'g',8)+"</td><td></td></tr>";}
+        }
+        html+="</table>";
+    }
+    if(included("report-include-parameters")){
+        html+="<h2>计算与显示设置</h2><table><tr><th>参数</th><th>值</th></tr>";
+        const auto parameters=record["parameters"].toObject();
+        for(auto it=parameters.begin();it!=parameters.end();++it){
+            const auto name=LocalizedReportKey(it.key());
+            if(name.isEmpty())continue;
+            const auto value=LocalizedReportValue(it.key(),it.value());
+            if(value.isEmpty())continue;
+            html+="<tr><td>"+name.toHtmlEscaped()+"</td><td>"+value.toHtmlEscaped()+"</td></tr>";
+        }
+        html+="</table>";
+    }
+    if(included("report-include-view")){
+        html+="<h2>数据来源</h2><table><tr><th>项目</th><th>值</th></tr>";
+        const auto source=record["source"].toObject();
+        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据修订"}})
+            if(source[field.first].isString())html+="<tr><td>"+field.second+"</td><td>"+source[field.first].toString().toHtmlEscaped()+"</td></tr>";
+        html+="<tr><td>模块</td><td>"+GetModuleText(record["module"].toString()).toHtmlEscaped()+"</td></tr></table>";
+    }
+    html+="</body></html>";
+    return html;
+}
+QString TestWindow::BuildReportCsv(const QJsonObject& record) const
+{
+    const auto result=record["result"].toObject();
+    const auto included=[this](const char* id){auto* check=m_resultsPage?m_resultsPage->findChild<QCheckBox*>(id):nullptr;return !check||check->isChecked();};
+    QString csv;
+    if(included("report-include-results")){
+        csv+=Csv::Line({"量值","最小","最大"});
+        const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
+            {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
+            {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+            {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
+            {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
+            {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
+        QSet<QString> written;
+        for(const auto& field:fields){
+            if(written.contains(field.second))continue;
+            const auto raw=result[field.first];
+            double number=0; bool hasNumber=false;
+            if(raw.isDouble()){number=raw.toDouble();hasNumber=true;}
+            else if(raw.isString()){bool ok=false;number=raw.toString().toDouble(&ok);hasNumber=ok;}
+            if(hasNumber){written.insert(field.second);csv+=Csv::Line({field.second,QString::number(number,'g',8),QString()});}
+        }
+    }
+    if(included("report-include-parameters")){
+        csv+=Csv::Line({"参数","值"});
+        const auto parameters=record["parameters"].toObject();
+        for(auto it=parameters.begin();it!=parameters.end();++it){
+            const auto name=LocalizedReportKey(it.key());
+            if(name.isEmpty())continue;
+            const auto value=LocalizedReportValue(it.key(),it.value());
+            if(value.isEmpty())continue;
+            csv+=Csv::Line({name,value});
+        }
+    }
+    if(included("report-include-view")){
+        csv+=Csv::Line({"项目","值"});
+        const auto source=record["source"].toObject();
+        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据修订"}})
+            if(source[field.first].isString())csv+=Csv::Line({field.second,source[field.first].toString()});
+        csv+=Csv::Line({"模块",GetModuleText(record["module"].toString())});
+    }
+    return csv;
+}
+bool TestWindow::ExportSelectedReport(const QString& path, const QString& format, QString& error)
+{
+    const auto record=SelectedReportRecord();
+    if(record["result"].toObject().isEmpty()){error="请先选择结果。";return false;}
+    if(path.trimmed().isEmpty()){error="报告保存路径为空。";return false;}
+    QFile file(path);
+    if(!file.open(QIODevice::WriteOnly|QIODevice::Truncate)){error="无法写入报告文件："+file.errorString();return false;}
+    if(format=="csv"){
+        // UTF-8 BOM 便于 Excel 正确识别中文；正文按 CSV 规则转义、CRLF 换行。
+        const QByteArray bom("\xEF\xBB\xBF",3);
+        const auto body=BuildReportCsv(record).toUtf8();
+        if(file.write(bom)!=bom.size() || file.write(body)!=body.size()){error="报告文件写入失败。";return false;}
+    }else{
+        QTextStream stream(&file);
+        stream.setCodec("UTF-8");
+        stream<<BuildReportHtml(record);
+        stream.flush();
+    }
+    file.close();
+    const QFileInfo info(path);
+    if(!info.exists() || info.size()<=0){error="报告文件未生成或为空。";return false;}
+    std::cout<<"REPORTEXPORT path="<<path.toStdString()<<" format="<<format.toStdString()
+             <<" bytes="<<info.size()
+             <<" exists="<<(info.exists()?1:0)<<" selection="<<m_reportSelection.toStdString()<<std::endl;
+    // 原始键值与英文枚举只进日志，供追溯；报告正文只保留中文名称。
+    std::cout<<"REPORTRAW parameters="<<QJsonDocument(record["parameters"].toObject()).toJson(QJsonDocument::Compact).toStdString()
+             <<" source="<<QJsonDocument(record["source"].toObject()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+    return true;
+}
+bool TestWindow::ExportTestRecords(const QString& path, const QString& format, QString& error)
+{
+    if(path.trimmed().isEmpty()){error="导出路径为空。";return false;}
+    try{
+        auto records=m_records.GetRecords();
+        records["resources"]=m_workflow.resources.GetJson();
+        records["hostDiagnostics"]=GetDiagnostics();
+        if(format!="csv"){
+            ExportJson(path,records);
+            return true;
+        }
+        // JSON 记录由前端扁平化为 分组/字段/类型/值 四列，便于表格工具直接读取。
+        QVector<Csv::Row> rows;
+        const auto list=records["records"].toArray();
+        for(int index=0;index<list.size();++index)
+            Csv::AppendRows(QString("记录 %1").arg(index+1),"记录",list[index],rows);
+        Csv::AppendRows("资源","resources",records["resources"],rows);
+        Csv::AppendRows("诊断","hostDiagnostics",records["hostDiagnostics"],rows);
+        QString text=Csv::Line({"分组","字段","类型","值"});
+        for(const auto& row:rows)text+=Csv::Line({row.section,row.field,row.type,row.value});
+        const auto bytes=QByteArray("\xEF\xBB\xBF")+text.toUtf8();
+        QSaveFile file(path);
+        if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit()){
+            error="测试记录 CSV 保存失败。";return false;}
+        std::cout<<"RECORDEXPORT format=csv rows="<<rows.size()<<" path="<<path.toStdString()<<std::endl;
+        return true;
+    }catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
+}
+QString ReportFormatFilter(const QString& format){
+    // 格式选择必须被读取；未支持的值要拒绝而不是静默按 HTML 落盘。
+    if (format == "html") return "HTML (*.html)";
+    if (format == "csv") return "CSV (*.csv)";
+    return {};
+}
+QString ReportFormatSuffix(const QString& format)
+{
+    if (format == "html") return ".html";
+    if (format == "csv") return ".csv";
+    return {};
+}
+void TestWindow::WireReportPage()
+{
+    if(!m_resultsPage)return;
+    auto* combo=m_resultsPage->findChild<QComboBox*>("right-show-results");
+    auto* exportButton=m_resultsPage->findChild<QPushButton*>("report-export");
+    auto* name=m_resultsPage->findChild<QLineEdit*>("report-name");
+    if(combo)connect(combo,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,combo](int){
+        m_reportSelection=combo->currentData().toString();UpdateReportWorkspace();UpdateReportExportState();});
+    if(name){
+        connect(name,&QLineEdit::textChanged,this,[this](const QString&){UpdateReportExportState();});
+        connect(name,&QLineEdit::textEdited,this,[name](const QString&){name->setToolTip(QString());});
+    }
+    if(auto* formatCombo=m_resultsPage->findChild<QComboBox*>("report-format")){
+        connect(formatCombo,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,formatCombo](int){
+            const QString format=formatCombo->currentData().toString();
+            const QString suffix=ReportFormatSuffix(format);
+            auto* name=m_resultsPage->findChild<QLineEdit*>("report-name");
+            // 默认文件名/已知报告扩展名随格式切换；自定义文件名不改写。
+            if(name&&!suffix.isEmpty()){
+                const QString text=name->text().trimmed();
+                if(text.isEmpty()||text.endsWith(".html",Qt::CaseInsensitive)||text.endsWith(".csv",Qt::CaseInsensitive)){
+                    const int dot=text.lastIndexOf('.');
+                    const QString stem=(dot>0?text.left(dot):text);
+                    name->setText((stem.isEmpty()?QString("报告"):stem)+suffix);
+                }
+                std::cout<<"REPORTFORMAT switched id="<<format.toStdString()
+                         <<" name="<<name->text().toStdString()<<std::endl;
+            }
+            UpdateReportExportState();
+        });
+    }
+    for(const auto* id:{"report-include-results","report-include-parameters","report-include-view"})
+        if(auto* check=m_resultsPage->findChild<QCheckBox*>(id))
+            connect(check,&QCheckBox::toggled,this,[this](bool){UpdateReportExportState();});
+    if(exportButton)connect(exportButton,&QPushButton::clicked,this,[this]{
+        auto* name=m_resultsPage->findChild<QLineEdit*>("report-name");
+        auto* format=m_resultsPage->findChild<QComboBox*>("report-format");
+        const QString formatId=format?format->currentData().toString():QString();
+        const QString filter=ReportFormatFilter(formatId);
+        std::cout<<"REPORTFORMAT id="<<formatId.toStdString()<<" supported="<<(filter.isEmpty()?0:1)
+                 <<" filter="<<filter.toStdString()<<std::endl;
+        // 下拉值必须真正参与导出；未支持的格式直接拒绝，不能按 HTML 假装成功。
+        if(filter.isEmpty()){m_resultsPage->SetPanelFeedback("不支持的报告格式："+formatId,true);return;}
+        QString raw=name?name->text().trimmed():QString();
+        if(raw.isEmpty()){m_resultsPage->SetPanelFeedback("请填写报告文件名。",true);return;}
+        QString path;
+        if(QFileInfo(raw).isAbsolute())path=raw;
+        else if(name && QFileInfo(name->toolTip()).isAbsolute())path=name->toolTip();
+        else{
+            path=QFileDialog::getSaveFileName(this,"导出报告",raw,filter);
+            if(path.isEmpty())return;
+        }
+        // 输入框只显示文件名，完整路径放 tooltip，避免长路径被截断看不清。
+        if(name){name->setText(QFileInfo(path).fileName());name->setToolTip(path);}
+        QString error;
+        if(!ExportSelectedReport(path,formatId,error))m_resultsPage->SetPanelFeedback("导出失败："+error,true);
+    });
+    RefreshReportEntries();
+    UpdateReportWorkspace();
+    UpdateReportExportState();
+}
+void TestWindow::BuildResultsPage()
+{
+    // 报告页与其余 11 页同源渲染；导出由宿主按真实记录生成 HTML。
+    m_resultsPage=BuildPrototypePage("results",nullptr,m_pages);
+    m_resultsPage->onOpenReport=[this]{m_workflow.onShowReports({},{});};
+    m_pageById.insert("results",m_resultsPage);
+    m_pages->addWidget(m_resultsPage);
+    WireReportPage();
+}
+void TestWindow::ShowReportWindow()
+{
+    if(m_isClosing)return;
+    m_reportOpened=true;
+    m_reportWindow->show();m_reportWindow->raise();m_reportWindow->activateWindow();
+}
+void TestWindow::ShowStatisticsWindow()
+{
+    if(m_isClosing)return;
+    if(auto* page=ActivePanel()){
+        m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());page->RefreshStatistics();
+    }
+    m_statisticsTabs->setCurrentIndex(0);
+    if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(true);}
+    m_statisticsWindow->show();m_statisticsWindow->raise();m_statisticsWindow->activateWindow();
+}
+PrototypePage* TestWindow::ActivePage() const
+{
+    return m_pages?dynamic_cast<PrototypePage*>(m_pages->currentWidget()):nullptr;
+}
+ModulePanel* TestWindow::ActivePanel() const
+{
+    if(auto* page=ActivePage())return page->GetPanel();
+    return nullptr;
+}
+QWidget* TestWindow::GetPageWidget(const QString& pageId) const
+{
+    return m_pageById.value(PrototypePageId(pageId));
+}
+void TestWindow::NavigateTo(const QString& pageId)
+{
+    if(m_isClosing)return;
+    if(auto* page=GetPageWidget(pageId))m_pages->setCurrentWidget(page);
+}
+void TestWindow::ShowPage(const QString& pageId)
+{
+    if(m_isClosing||!m_isReady)return;
+    NavigateTo(pageId);SyncNavigation();
+    std::cout<<"SHOWPAGE id="<<pageId.toStdString()
+             <<" found="<<(GetPageWidget(pageId)?1:0)
+             <<" current="<<(ActivePage()?ActivePage()->GetPageId().toStdString():"")
+             <<std::endl;
+    // 同一页已在前台时不会再有 showEvent；数据刚激活也要刷新绑定值。
+    if(auto* page=ActivePage())page->Refresh();
 }
 void TestWindow::SyncNavigation()
 {
-    if (m_isClosing || m_modules.empty()) return;
-    auto* page = static_cast<ModulePanel*>(m_pages->currentWidget()); if (!page) return;
-    const std::vector<QStringList> groups{{"Data","View","Rotation","Artifact"},{"Surface"},{"Roi","Crop"},{"Part","Alignment","Wall","Gap"}};
-    for(int i=0;i<static_cast<int>(groups.size());++i) {
-        const bool enabled=std::any_of(groups[i].cbegin(),groups[i].cend(),[this](const QString& id){const auto* module=GetModule(id);return module && !module->GetActions().isEmpty();});
-        m_workspaceTabs->setItemData(i,enabled?QVariant():QVariant(0),Qt::UserRole-1);
-    }
-    int workspace = -1;
-    for (int i = 0; i < static_cast<int>(groups.size()); ++i) if (groups[i].contains(page->GetName())) workspace = i;
-    if (workspace < 0) return;
-    const QSignalBlocker workspaceBlocker(m_workspaceTabs), featureBlocker(m_featureTabs);
-    m_workspaceTabs->setCurrentIndex(workspace); m_workspaceSelections[workspace] = page->GetName();
-    QStringList current;
-    for (int i = 0; i < m_featureTabs->count(); ++i) current.append(m_featureTabs->itemData(i).toString());
-    QStringList expected;
-    for(const auto& id:groups[workspace])if(auto* module=GetModule(id))if(!module->GetActions().isEmpty())expected.append(id);
-    if (current.size() != expected.size() || !std::equal(current.cbegin(), current.cend(), expected.cbegin())) {
-        m_featureTabs->clear();
-        for (const auto& id : expected) {
-            m_featureTabs->addItem(GetModule(id)->GetDisplayName(),id);
+    if(m_isClosing||!m_pages)return;
+    auto* prototype=ActivePage();
+    auto* page=prototype?prototype->GetPanel():nullptr;
+    const auto pageId=prototype?prototype->GetPageId():QString();
+    // 报告页：中央区换成报告工作区，并暂时收起底部直方图；离开时恢复进入前的显隐。
+    const bool reportMode=pageId=="results";
+    if(m_center&&m_reportWorkspace&&m_viewGrid)
+        m_center->setCurrentWidget(reportMode?m_reportWorkspace:m_viewGrid);
+    if(m_grayDock){
+        if(reportMode){
+            if(!m_reportMode)m_grayDockWasVisible=m_grayDock->isVisible();
+            m_grayDock->hide();
+        }else if(m_reportMode){
+            m_grayDock->setVisible(m_grayDockWasVisible);
+            if(m_grayDockWasVisible)ShowHistogram();
         }
     }
-    m_featureTabs->setCurrentIndex(expected.indexOf(page->GetName()));
-    {const QSignalBlocker blocker(m_steps);m_steps->setCurrentIndex(workspace);}
-    for(int i=0;i<4;++i)m_steps->setTabEnabled(i,m_workspaceTabs->itemData(i,Qt::UserRole-1)!=QVariant(0));
-    QStringList tools;for(auto* action:m_contextTools->actions())tools.append(action->data().toString());
-    if(tools.size()!=expected.size()||!std::equal(tools.cbegin(),tools.cend(),expected.cbegin())){m_contextTools->clear();for(const auto& id:expected){const QMap<QString,QString> labels{{"Data","导入"},{"View","显示"},{"Rotation","姿态"},{"Artifact","校正"},{"Surface","表面参数"},{"Roi","区域"},{"Crop","裁剪"},{"Part","分割"},{"Alignment","测量"},{"Wall","壁厚"},{"Gap","孔隙"}};auto* action=m_contextTools->addAction(labels.value(id,GetModule(id)->GetDisplayName()));action->setToolTip(GetModule(id)->GetDisplayName());action->setData(id);action->setCheckable(true);connect(action,&QAction::triggered,this,[this,id]{if(auto* target=GetModule(id)){m_pages->setCurrentWidget(target);m_parameterDock->show();m_parameterDock->raise();}});}}
-    for(auto* action:m_contextTools->actions())action->setChecked(action->data().toString()==page->GetName());
-    m_contextTools->setMinimumWidth(0);m_contextTools->setMinimumWidth(m_contextTools->sizeHint().width());
-    m_contextToolsAction->setVisible(expected.size()>1);
-    QList<QWidget*> navigation{m_openVolume,findChild<QToolBar*>("quickToolbar")->widgetForAction(m_histogramAction),m_steps};
-    if(expected.size()>1)for(auto* action:m_contextTools->actions())navigation.append(m_contextTools->widgetForAction(action));
-    navigation.append({m_stop,findChild<QToolButton*>("windowLayoutMenu"),findChild<QPushButton*>("showResultReport"),findChild<QToolButton*>("testTools")});
-    for(int i=0;i<navigation.size();++i)if(navigation[i]){navigation[i]->setFocusPolicy(Qt::StrongFocus);if(i>0&&navigation[i-1]&&navigation[i]->window()==navigation[i-1]->window())QWidget::setTabOrder(navigation[i-1],navigation[i]);}
-    m_parameterDock->setWindowTitle(page->GetDisplayName()+" · 工具属性");
-    static_cast<QVBoxLayout*>(page->layout())->insertWidget(1,m_inputIdentity);m_inputIdentity->show();
-    m_browsers->setCurrentWidget(page->GetBrowser());
-    if(auto* browser=qobject_cast<QTabWidget*>(page->GetBrowser())){browser->tabBar()->hide();const auto index=findChild<QComboBox*>("sceneView")->currentIndex();if(index==1||index==2)browser->setCurrentIndex(index);}
-    m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());m_grayPages->setCurrentWidget(page->GetGrayStatisticsWidget());
-    for(auto* module:m_modules)if(module!=page){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
-    if(m_resultDock->isVisible())page->RefreshStatistics();else page->GetStatisticsWidget()->Cancel();
-    if(m_lastModule!=page->GetName()){
-        const bool defaultVisible=page->GetName()=="View"||page->GetName()=="Surface";
-        const bool shown=m_lastModule.isEmpty()&&m_hadSavedLayout?!m_grayDock->isHidden():m_grayPreferences.value(page->GetName(),defaultVisible);
-        m_syncGray=true;m_grayDock->setVisible(shown);{const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(shown);}m_syncGray=false;m_lastModule=page->GetName();
+    m_reportMode=reportMode;
+    if(reportMode && m_resultsPage){ RefreshReportEntries(); UpdateReportWorkspace(); UpdateReportExportState(); }
+    for(auto& mode:m_modes){
+        const bool active=std::any_of(mode.pages.cbegin(),mode.pages.cend(),
+            [&](const QString& id){return PrototypePageId(id)==pageId;});
+        if(mode.button)mode.button->setChecked(active);
+        const auto actions=mode.menu?mode.menu->actions():QList<QAction*>{mode.button?mode.button->defaultAction():nullptr};
+        for(auto* action:actions)if(action)action->setChecked(PrototypePageId(action->data().toString())==pageId);
     }
-    if(m_grayDock->isVisible())page->RefreshGrayStatistics();else page->GetGrayStatisticsWidget()->Cancel();
-    if(page->GetName()=="Crop" && m_workflow.ensureCropViews)m_workflow.ensureCropViews();
-    if (m_isReady) {
-        page->Observe(); AppendLog("切换功能：" + page->GetDisplayName());
-        if (!page->GetNotice().isEmpty()) AppendLog(page->GetNotice());
-        RefreshObjects();
-    }
-}
-void TestWindow::SetViewLayout(const QString& mode)
-{
-    if(m_isClosing || m_views.size()!=4)return;
-    if(mode=="ThreeDOnly"){
-        m_viewLayoutMode=mode;m_viewsVisible=true;
-        for(int i=0;i<4;++i)m_views[i].dock->setVisible(i==0);
-        if(m_pages->currentWidget() && static_cast<ModulePanel*>(m_pages->currentWidget())->GetName()=="Crop"){
-            m_viewLayoutMode="FourViews";auto* choice=findChild<QComboBox*>("viewLayout");const QSignalBlocker blocker(choice);choice->setCurrentIndex(choice->findData("FourViews"));
-            for(const auto& view:m_views)view.dock->show();
+    if(prototype){
+        m_parameterDock->setWindowTitle("⠿ "+prototype->GetTitle());
+        // 窗口标题固定为应用名 + 版本，不追加页面/模式或文件路径。
+        setWindowTitle(QString("%1 %2").arg(Manual::kApplicationName,Manual::kApplicationVersion));
+        if(page){
+            m_browsers->setCurrentWidget(page->GetBrowser());
+            m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());
+            m_grayPages->setCurrentWidget(page->GetGrayStatisticsWidget());
+            for(auto* module:m_modules)if(module!=page){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
+            if(m_statisticsWindow->isVisible())page->RefreshStatistics();else page->GetStatisticsWidget()->Cancel();
+            if(m_grayDock->isVisible())page->RefreshGrayStatistics();else page->GetGrayStatisticsWidget()->Cancel();
+            if(page->GetName()=="Crop" && m_workflow.ensureCropViews)m_workflow.ensureCropViews();
+        }else{
+            m_grayPages->setCurrentIndex(-1);
+            for(auto* module:m_modules){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
         }
-        layout()->activate();m_pump.SetVisible();if(!m_restoringLayout)m_layoutTimer.start();return;
+        if(m_isReady){
+            if(page){
+                page->Observe();AppendLog("切换功能：" + page->GetDisplayName());
+                if(!page->GetNotice().isEmpty())AppendLog(page->GetNotice());
+            }
+            RefreshObjects();
+        }
     }
-    const bool wasRestoring=m_restoringLayout;m_restoringLayout=true;m_viewLayoutMode=mode;m_viewsVisible=true;
-    for(const auto& view:m_views){view.dock->setFloating(false);removeDockWidget(view.dock);}
-    auto* main=m_views[0].dock;addDockWidget(Qt::LeftDockWidgetArea,main);
-    if(m_objectDock->isVisible()&&!m_objectDock->isFloating())splitDockWidget(m_objectDock,main,Qt::Horizontal);
-    if(mode=="Inspection"){
-        splitDockWidget(main,m_views[1].dock,Qt::Horizontal);splitDockWidget(m_views[1].dock,m_views[2].dock,Qt::Vertical);splitDockWidget(m_views[2].dock,m_views[3].dock,Qt::Vertical);
-        resizeDocks({main,m_views[1].dock},{3,1},Qt::Horizontal);
-    }else{
-        splitDockWidget(main,m_views[1].dock,Qt::Horizontal);splitDockWidget(main,m_views[2].dock,Qt::Vertical);splitDockWidget(m_views[1].dock,m_views[3].dock,Qt::Vertical);
-        resizeDocks({main,m_views[1].dock},{1,1},Qt::Horizontal);resizeDocks({main,m_views[2].dock},{1,1},Qt::Vertical);resizeDocks({m_views[1].dock,m_views[3].dock},{1,1},Qt::Vertical);
-    }
-    for(int i=0;i<4;++i)m_views[i].dock->setVisible(mode!="ThreeDOnly"||i==0);
-    if(mode=="ThreeDOnly" && m_pages->currentWidget() && static_cast<ModulePanel*>(m_pages->currentWidget())->GetName()=="Crop")for(const auto& view:m_views)view.dock->show();
-    layout()->activate();
-    const auto settle=[this,mode]{
-        if(m_isClosing||m_viewLayoutMode!=mode)return;
-        const int available=std::max(320,width()-(m_objectDock->isVisible()&&!m_objectDock->isFloating()?260:0)-(m_parameterDock->isVisible()&&!m_parameterDock->isFloating()?400:0)-24);
-        if(mode=="FourViews"){
-            resizeDocks({m_views[0].dock,m_views[1].dock},{available/2,available/2},Qt::Horizontal);
-            resizeDocks({m_views[0].dock,m_views[2].dock},{400,400},Qt::Vertical);resizeDocks({m_views[1].dock,m_views[3].dock},{400,400},Qt::Vertical);
-        }else if(mode=="Inspection")resizeDocks({m_views[0].dock,m_views[1].dock},{available*3/4,available/4},Qt::Horizontal);
-    };
-    settle();QMetaObject::invokeMethod(this,settle,Qt::QueuedConnection);
-    m_restoringLayout=wasRestoring;m_pump.SetVisible();if(!m_restoringLayout)m_layoutTimer.start();
 }
 void TestWindow::UpdateStopCommand()
 {
@@ -467,8 +1384,7 @@ void TestWindow::UpdateStopCommand()
 void TestWindow::UpdateMeasurements()
 {
     UpdateStopCommand();
-    // 当前业务页选择图例；视口不承载业务按钮，也不让多个图例互相覆盖。
-    auto* color=dynamic_cast<ModulePanel*>(m_pages->currentWidget());
+    auto* color=ActivePanel();
     if(color&&color->getColorParameters){
         const auto parameters=color->getColorParameters();
         if(!parameters.isEmpty()&&(m_colorModule!=color->GetName()||m_colorParameters!=parameters)){
@@ -527,7 +1443,6 @@ void TestWindow::UpdateInputIdentity()
         .arg(kind,QString::fromStdString(input->metadata.identity.datasetId),QString::number(input->dataRevision.generation),ref.section(':',0,0).right(16));
     m_inputIdentity->SetIdentity(QString("%1 · %2 · r%3").arg(kind,QString::fromStdString(input->metadata.identity.datasetId),QString::number(input->dataRevision.generation)),
         "实际输入修订："+ref+"\n来源："+parents.join("\n")+"\n"+QString::fromStdString(input->metadata.source.uri));
-    m_grayDock->setWindowTitle("灰度直方图 · "+QString::fromStdString(input->metadata.identity.datasetId));
     const auto bytes=input->metadata.source.byteSize;
     const auto geometry=QString("网格 %1 × %2 × %3 · 间距 %4 × %5 × %6 mm · RAS · %8 · 灰度单位 %9 · 有效域：%7")
         .arg(input->dims[0]).arg(input->dims[1]).arg(input->dims[2]).arg(input->spacing[0]).arg(input->spacing[1]).arg(input->spacing[2]).arg(domain)
@@ -549,7 +1464,6 @@ void TestWindow::QueueObserve()
         QElapsedTimer observeClock;observeClock.start();
         for (auto* panel : m_modules) {
             const bool active = panel == m_pages->currentWidget();
-            // 隐藏页仅保留任务终态消费，以及裁剪/表面跨页业务状态。
             if (!active && !panel->GetHasPending() && !panel->observeInBackground) continue;
             const TestTiming moduleTiming(m_records, "Observe." + panel->GetName());
             panel->Observe(active);
@@ -565,7 +1479,8 @@ void TestWindow::RefreshObjects()
     for(const auto& roi:session->GetRoiDescriptors(true))regions.append(QJsonObject{
         {"roi",GetRefText(roi.revision)},{"name",QString::fromStdString(roi.metadata.name)},
         {"group",QString::fromStdString(roi.metadata.group)},{"description",QString::fromStdString(roi.metadata.description)},
-        {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)}});
+        {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)},
+        {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
     const auto current=input?GetRefText(input->dataRevision):QString();
     const auto presentation=session->GetRenderViewState({"primary-3d"});
     const auto opacity=input && presentation && presentation->dataRevision==input->dataRevision?std::optional<double>(presentation->material.opacity):std::optional<double>{};
@@ -583,7 +1498,6 @@ void TestWindow::AppendLog(const QString& message,const QString& module)
 {
     if(m_log.fileName().isEmpty()) {
         QDir directory(QCoreApplication::applicationDirPath());
-        // 只轮转本工作台的日志，保留最近八个会话/分段，不触及其他程序文件。
         const auto previous=directory.entryInfoList({"QtFeatureWorkbench-*.txt"},QDir::Files,QDir::Time);
         for(int i=7;i<previous.size();++i)QFile::remove(previous[i].absoluteFilePath());
         m_log.setFileName(directory.filePath("QtFeatureWorkbench-"+QLocale::c().toString(QDateTime::currentDateTime(),"yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+".txt"));
@@ -609,38 +1523,57 @@ void TestWindow::AppendLog(const QString& message,const QString& module)
 void TestWindow::ShowMessage(const QString& message, const char* tone)
 {
     m_feedbackText=message;
-    if(auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget()))page->SetFeedback(message,tone);
-    else if(QString(tone)!="neutral"){m_startupFeedback->setText(message);m_startupFeedback->setProperty("feedbackTone",tone);m_startupFeedback->show();}
+    if(auto* page=ActivePanel())page->SetFeedback(message,tone);
+    else if(QString(tone)!="neutral" && m_startupFeedback){m_startupFeedback->setText(message);m_startupFeedback->setProperty("feedbackTone",tone);m_startupFeedback->show();}
 }
 QString TestWindow::GetFeedback() const { return m_feedbackText; }
-QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWidget* content)
+QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWidget* content,Qt::DockWidgetArea area)
 {
-    auto* dock=new QDockWidget(title,this);dock->setObjectName(name);dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-    dock->setFeatures(QDockWidget::DockWidgetClosable|QDockWidget::DockWidgetMovable|QDockWidget::DockWidgetFloatable);dock->setWidget(content);dock->installEventFilter(this);addDockWidget(Qt::LeftDockWidgetArea,dock);
-    for(auto* button:dock->findChildren<QAbstractButton*>(QString(),Qt::FindDirectChildrenOnly)){
-        button->setProperty("dockTitleButton",true);button->setFocusPolicy(Qt::StrongFocus);
-        const bool close=button->objectName()=="qt_dockwidget_closebutton";
-        const auto update=[dock,button,close]{button->setAccessibleName((close?QString("关闭"):dock->isFloating()?QString("停靠"):QString("浮动"))+dock->windowTitle());button->setToolTip(button->accessibleName());};
-        update();connect(dock,&QDockWidget::topLevelChanged,button,update);connect(dock,&QDockWidget::windowTitleChanged,button,update);
-    }
-    QAction* visibility=dock->toggleViewAction();
-    if(name=="sceneDock"||name=="parameterDock"){
-        visibility=new QAction(title,this);visibility->setCheckable(true);visibility->setChecked(true);visibility->setObjectName(name=="sceneDock"?"toggleObjectDock":"toggleParameterDock");visibility->setShortcut(QKeySequence(name=="sceneDock"?"Ctrl+Shift+L":"Ctrl+Shift+R"));
-        connect(visibility,&QAction::triggered,this,[this,name](bool shown){auto* toggle=name=="sceneDock"?m_objectToggle:m_parameterToggle;if(toggle->isChecked()!=shown)toggle->setChecked(shown);else SetColumnVisible(name=="sceneDock"?0:2,shown);});
-    }
-    m_windowMenu->addAction(visibility);auto* floatingMenu=m_windowMenu->findChild<QMenu*>("floatingWindows");if(!floatingMenu){floatingMenu=m_windowMenu->addMenu("浮动窗口");floatingMenu->setObjectName("floatingWindows");}
+    auto* dock=new QDockWidget("⠿ "+title,this);dock->setObjectName(name);dock->setAllowedAreas(Qt::AllDockWidgetAreas);
+    dock->setFeatures(QDockWidget::DockWidgetClosable|QDockWidget::DockWidgetMovable|QDockWidget::DockWidgetFloatable);
+    dock->setWidget(content);dock->installEventFilter(this);addDockWidget(area,dock);
+    ConfigureDockTitleButtons(dock);
+    auto* toggle=dock->toggleViewAction();
+    toggle->setObjectName(name=="sceneDock"?"toggleObjectDock":name=="parameterDock"?"toggleParameterDock":"toggleGrayHistogramDock");
+    toggle->setText(title);
+    // 灰度直方图已归入 设置▸直方图，窗口菜单不再重复提供停靠开关。
+    if(name!="grayHistogramDock")m_windowMenu->addAction(toggle);
+    auto* floatingMenu=m_windowMenu->findChild<QMenu*>("floatingWindows");
+    if(!floatingMenu){floatingMenu=m_windowMenu->addMenu("浮动窗口");floatingMenu->setObjectName("floatingWindows");}
     auto* floating=floatingMenu->addAction(title);floating->setCheckable(true);floating->setObjectName("float_"+name);
-    connect(floating,&QAction::toggled,dock,&QDockWidget::setFloating);connect(dock,&QDockWidget::topLevelChanged,this,[floating](bool value){const QSignalBlocker blocker(floating);floating->setChecked(value);});
-    connect(dock,&QDockWidget::visibilityChanged,this,[this,dock,visibility](bool visible){
-        if(!visible&&dock->isHidden()&&!m_restoringLayout&&(dock==m_objectDock||dock==m_parameterDock))dock->setProperty("expandedSize",dock->size());
-        const QSignalBlocker visibilityBlocker(visibility);visibility->setChecked(!dock->isHidden());
-        auto* toggle=dock==m_objectDock?m_objectToggle:dock==m_parameterDock?m_parameterToggle:dock==m_resultDock?m_showStatistics:nullptr;if(toggle){const QSignalBlocker blocker(toggle);toggle->setChecked(!dock->isHidden());}
-        if(dock==m_grayDock){const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(!dock->isHidden());if(!m_syncGray&&!m_restoringLayout&&m_isReady)if(auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget()))m_grayPreferences[page->GetName()]=!dock->isHidden();}
-        if(dock==m_grayDock||dock==m_resultDock)for(auto* page:m_modules){if(!visible){if(dock==m_grayDock)page->GetGrayStatisticsWidget()->Cancel();else page->GetStatisticsWidget()->Cancel();}else if(page==m_pages->currentWidget()){if(dock==m_grayDock)page->RefreshGrayStatistics();else page->RefreshStatistics();}}
+    connect(floating,&QAction::toggled,dock,&QDockWidget::setFloating);
+    connect(dock,&QDockWidget::topLevelChanged,this,[floating](bool value){const QSignalBlocker blocker(floating);floating->setChecked(value);});
+    connect(dock,&QDockWidget::visibilityChanged,this,[this,dock](bool visible){
+        if(dock==m_grayDock){
+            if(m_histogramAction){const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(!dock->isHidden());}
+            if(m_histogramButton){const QSignalBlocker blocker(m_histogramButton);m_histogramButton->setChecked(!dock->isHidden());}
+            if(!visible)for(auto* page:m_modules)page->GetGrayStatisticsWidget()->Cancel();
+            else if(auto* page=ActivePanel())page->RefreshGrayStatistics();
+        }
         if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();m_pump.SetVisible();
     });
     connect(dock,&QDockWidget::dockLocationChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();});
-    connect(dock,&QDockWidget::topLevelChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();m_pump.SetVisible();});return dock;
+    connect(dock,&QDockWidget::topLevelChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();m_pump.SetVisible();});
+    return dock;
+}
+void TestWindow::ConfigureDockTitleButtons(QDockWidget* dock)
+{
+    if(!dock)return;
+    const auto name=dock->objectName();
+    for(auto* button:dock->findChildren<QAbstractButton*>()){
+        if(!button->objectName().startsWith("qt_dockwidget_"))continue;
+        const bool close=button->objectName()=="qt_dockwidget_closebutton";
+        // 每次显示都重设：恢复布局会重置按钮的图标与可见性。
+        button->setProperty("dockTitleButton",true);button->setFocusPolicy(Qt::StrongFocus);
+        button->setIcon(DockButtonIcon(close));button->setIconSize(QSize(12,12));
+        // 原型：左右侧栏只有浮动；直方图同时有浮动/还原与关闭（图册标题行两个按钮）。
+        button->setVisible(name=="grayHistogramDock" || !close);
+        if(!button->property("dockTitleWired").toBool()){
+            button->setProperty("dockTitleWired",true);
+            const auto update=[dock,button,close]{button->setAccessibleName((close?QString("关闭"):dock->isFloating()?QString("停靠"):QString("浮动"))+dock->windowTitle());button->setToolTip(button->accessibleName());};
+            update();connect(dock,&QDockWidget::topLevelChanged,button,update);connect(dock,&QDockWidget::windowTitleChanged,button,update);
+        }
+    }
 }
 QString TestWindow::GetLayoutPath() const
 {
@@ -693,84 +1626,1525 @@ QJsonObject TestWindow::GetDiagnostics() const
 }
 void TestWindow::SetColumnVisible(int column,bool visible)
 {
-    auto* dock=column==0?m_objectDock:m_parameterDock;auto* toggle=column==0?m_objectToggle:m_parameterToggle;
-    const bool wasHidden=dock->isHidden();
-    if(!visible&&!wasHidden)dock->setProperty("expandedSize",dock->size());
-    const auto expanded=dock->property("expandedSize").toSize();
-    if(!visible)findChild<QToolButton*>("windowLayoutMenu")->setFocus(Qt::ShortcutFocusReason);dock->setVisible(visible);if(visible)dock->raise();
-    if(visible&&wasHidden&&expanded.isValid()){
-        if(dock->isFloating())dock->resize(expanded);
-        else{
-            const auto area=dockWidgetArea(dock);const bool vertical=area==Qt::TopDockWidgetArea||area==Qt::BottomDockWidgetArea;const auto requested=vertical?expanded.height():expanded.width();
-            // Qt 5 对其余停靠区沿用已扩张的尺寸提示；有界收敛只调整原生布局，不重建视窗或数据。
-            for(int attempt=0;attempt<8;++attempt){const auto before=vertical?dock->height():dock->width();resizeDocks({dock},{requested},vertical?Qt::Vertical:Qt::Horizontal);layout()->activate();const auto actual=vertical?dock->height():dock->width();if(std::abs(actual-requested)<=1||actual==before)break;}
-        }
-    }
-    toggle->setText((column==0?QString("场景"):QString("属性"))+(visible?" ▾":" ▸"));
-    toggle->setAccessibleName((visible?QString("收起"):QString("展开"))+(column==0?"场景与对象":"工具属性"));
-    toggle->setToolTip(toggle->accessibleName()+(column==0?"（Ctrl+Shift+L）":"（Ctrl+Shift+R）"));
+    auto* dock=column==0?m_objectDock:m_parameterDock;if(!dock)return;
+    dock->setVisible(visible);if(visible)dock->raise();
     if(!m_restoringLayout)SaveLayout();
 }
 void TestWindow::SaveLayout()
 {
-    if(m_restoringLayout||!m_layoutReady)return;
+    if(m_restoringLayout||!m_layoutReady||!m_isReady)return;
     QSettings preferences(GetLayoutPath(),QSettings::IniFormat);
-    preferences.remove("layout");preferences.setValue("docks/state",saveState(2));preferences.setValue("docks/geometry",saveGeometry());
-    for(auto* dock:{m_objectDock,m_parameterDock}){
-        if(!dock->isHidden())dock->setProperty("expandedSize",dock->size());
-        preferences.setValue("docks/"+dock->objectName()+"/expandedSize",dock->property("expandedSize").toSize());
-    }
-    if(auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget()))preferences.setValue("docks/module",page->GetName());
-    preferences.remove("docks/grayVisibility");for(auto it=m_grayPreferences.begin();it!=m_grayPreferences.end();++it)preferences.setValue("docks/grayVisibility/"+it.key(),it.value());
-    preferences.setValue("docks/reportOpened",m_reportOpened);preferences.setValue("docks/viewPreset",m_viewLayoutMode);preferences.setValue("docks/locked",findChild<QAction*>("lockWorkbenchLayout")->isChecked());preferences.sync();
+    preferences.remove("layout");preferences.setValue("docks/schema",2);preferences.setValue("docks/state",saveState(2));preferences.setValue("docks/geometry",saveGeometry());
+    if(auto* page=ActivePage())preferences.setValue("docks/module",page->GetPageId());
+    else if(m_pages->currentWidget()==m_resultsPage)preferences.setValue("docks/module","results");
+    if(m_lockAction)preferences.setValue("docks/locked",m_lockAction->isChecked());
+    preferences.sync();
     if(preferences.status()!=QSettings::NoError&&!m_settingsFailureReported){m_settingsFailureReported=true;AppendLog("布局无法保存，请检查配置位置的写入权限。");ShowMessage("布局无法保存，请检查配置位置的写入权限。","warning");}
 }
 void TestWindow::RestoreLayout()
 {
-    QSettings preferences(GetLayoutPath(),QSettings::IniFormat);const auto state=preferences.value("docks/state").toByteArray();
-    if(state.isEmpty()){m_restoringLayout=false;return;}m_hadSavedLayout=true;m_savedModule=preferences.value("docks/module","Data").toString();for(const auto& key:preferences.allKeys())if(key.startsWith("docks/grayVisibility/"))m_grayPreferences[key.section('/',2)]=preferences.value(key).toBool();
-    m_restoringLayout=true;const bool restored=restoreState(state,2);if(restored){restoreGeometry(preferences.value("docks/geometry").toByteArray());m_viewLayoutMode=preferences.value("docks/viewPreset","FourViews").toString();m_reportOpened=preferences.value("docks/reportOpened",false).toBool();}
-    m_restoringLayout=false;if(!restored){ResetLayout();return;}
-    for(auto* dock:{m_objectDock,m_parameterDock})dock->setProperty("expandedSize",preferences.value("docks/"+dock->objectName()+"/expandedSize"));
+    QSettings preferences(GetLayoutPath(),QSettings::IniFormat);
+    // 旧外壳的 dock/preset 状态不复用；只有新外壳写出的 schema 才恢复。
+    const auto state=preferences.value("docks/schema").toInt()==2?preferences.value("docks/state").toByteArray():QByteArray();
+    if(state.isEmpty()){m_restoringLayout=false;ResetLayout();return;}
+    m_hadSavedLayout=true;m_savedModule=preferences.value("docks/module","Data").toString();
+    m_restoringLayout=true;const bool restored=restoreState(state,2);
+    if(restored)restoreGeometry(preferences.value("docks/geometry").toByteArray());
+    m_restoringLayout=false;
+    if(!restored){ResetLayout();return;}
     const auto screens=QApplication::screens();
     const auto visible=[&screens](const QRect& bounds){return std::any_of(screens.cbegin(),screens.cend(),[&](const QScreen* screen){return screen->availableGeometry().intersects(bounds.adjusted(0,0,0,-std::max(0,bounds.height()-40)));});};
     if(!visible(frameGeometry())){const auto available=QApplication::primaryScreen()->availableGeometry();resize(size().boundedTo(available.size()));move(available.topLeft()+QPoint(12,12));}
     for(auto* dock:findChildren<QDockWidget*>(QString(),Qt::FindDirectChildrenOnly))if(dock->isFloating()&&!visible(dock->frameGeometry())){dock->setFloating(false);addDockWidget(Qt::BottomDockWidgetArea,dock);}
-    findChild<QAction*>("lockWorkbenchLayout")->setChecked(preferences.value("docks/locked",false).toBool());
-    SetColumnVisible(0,!m_objectDock->isHidden());SetColumnVisible(2,!m_parameterDock->isHidden());
+    if(m_lockAction)m_lockAction->setChecked(preferences.value("docks/locked",false).toBool());
 }
 void TestWindow::ResetLayout()
 {
-    if(!m_layoutReady)return;const bool old=m_restoringLayout;m_restoringLayout=true;m_reportOpened=false;m_hadSavedLayout=false;m_grayPreferences.clear();m_lastModule.clear();
-    m_objectDock->setProperty("expandedSize",QVariant());m_parameterDock->setProperty("expandedSize",QVariant());
-    findChild<QAction*>("lockWorkbenchLayout")->setChecked(false);
-    for(auto* dock:findChildren<QDockWidget*>(QString(),Qt::FindDirectChildrenOnly)){dock->setFloating(false);removeDockWidget(dock);}
-    // 只在首次/显式重置时收起次要场景栏；恢复已保存布局不应用宽度策略。
-    const auto scale=std::max(1.,font().pixelSize()/16.);const bool showObjects=width()>=1280*scale;
-    const int objectWidth=260,parameterWidth=400;
-    addDockWidget(Qt::LeftDockWidgetArea,m_objectDock);m_objectDock->show();addDockWidget(Qt::RightDockWidgetArea,m_parameterDock);m_parameterDock->show();
-    SetViewLayout("FourViews");addDockWidget(Qt::BottomDockWidgetArea,m_grayDock);addDockWidget(Qt::BottomDockWidgetArea,m_resultDock);tabifyDockWidget(m_grayDock,m_resultDock);
-    addDockWidget(Qt::BottomDockWidgetArea,m_reportDock);tabifyDockWidget(m_resultDock,m_reportDock);m_reportDock->hide();m_resultDock->hide();m_grayDock->hide();
-    resizeDocks({m_objectDock,m_parameterDock},{objectWidth,parameterWidth},Qt::Horizontal);resizeDocks({m_grayDock},{300},Qt::Vertical);
-    {const QSignalBlocker left(m_objectToggle),right(m_parameterToggle);m_objectToggle->setChecked(showObjects);m_parameterToggle->setChecked(true);}SetColumnVisible(0,showObjects);SetColumnVisible(2,true);
-    m_objectDock->setProperty("expandedSize",QSize(objectWidth,m_objectDock->height()));
-    for(auto* bar:findChildren<QToolBar*>(QString(),Qt::FindDirectChildrenOnly))addToolBar(Qt::TopToolBarArea,bar);
-
+    if(!m_layoutReady)return;
+    if(m_lockAction&&m_lockAction->isChecked())return;
+    const bool old=m_restoringLayout;m_restoringLayout=true;m_hadSavedLayout=false;
+    for(auto* dock:{m_objectDock,m_parameterDock,m_grayDock}){
+        if(!dock)continue;
+        dock->setFloating(false);dock->setMinimumSize(dock==m_grayDock?QSize(300,180):QSize(dock==m_parameterDock?340:180,80));
+        dock->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+        dock->show();
+    }
+    addDockWidget(Qt::LeftDockWidgetArea,m_objectDock);
+    addDockWidget(Qt::RightDockWidgetArea,m_parameterDock);
+    addDockWidget(Qt::BottomDockWidgetArea,m_grayDock);
+    resizeDocks({m_objectDock,m_parameterDock},{width()<1400?205:240,384},Qt::Horizontal);
+    resizeDocks({m_grayDock},{240},Qt::Vertical);
+    // 恢复默认布局：四视图回到默认四宫格。
+    SetViewLayout(0);
     m_restoringLayout=old;if(m_isReady)SyncNavigation();if(!m_restoringLayout)SaveLayout();m_pump.SetVisible();
+}
+void TestWindow::OpenTransferEditor()
+{
+    auto* view=GetModule("View");
+    if(!view)return;
+    m_histogramMode="transfer";
+    view->SetTransferMode(true);
+    // 传输函数只在体渲染模式可见；打开窗口时切到“体渲染”（同一显示页控件路径）。
+    if(auto* page=m_pageById.value("display"))
+        if(auto* button=page->findChild<QAbstractButton*>("display-mode-Volume"))
+            if(!button->isChecked())button->click();
+    view->Observe();
+    if(!m_transferEditor){
+        m_transferEditor=new TransferEditor(view,this);
+        m_transferEditor->move(mapToGlobal(QPoint(60,56)));
+        m_transferEditor->onSelectionChanged=[this]{
+            if(m_transferEditor)SetTransferSelection(m_transferEditor->SelectedKey());
+        };
+        m_transferEditor->onPublished=[this]{
+            if(m_histogramMode=="transfer")if(auto* view=GetModule("View")){view->Observe();view->RefreshGrayStatistics();}
+        };
+        m_transferEditor->onOverallOpacity=[this](double value){
+            // 显示页的 3D 不透明度字段与窗口保持同一数值（只同步界面，不重复发请求）。
+            if(auto* page=m_pageById.value("display"))
+                if(auto* edit=page->findChild<QLineEdit*>("display-opacity")){
+                    const QSignalBlocker blocker(edit);
+                    edit->setText(QString::number(value,'g',9));
+                }
+        };
+    }
+    view->onTransferMarker=[this](const QString& key,double value){
+        return m_transferEditor && m_transferEditor->MoveNodeByKey(key,value);
+    };
+    view->Observe();
+    const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    const auto applied=view->GetObservedState()["appliedDisplay"].toObject()["transfer"].toObject();
+    double low=0,high=1;double opacity=1;
+    if(input){low=input->scalarRange[0];high=input->scalarRange[1];}
+    if(const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"}):std::optional<HostRenderViewState>{})
+        opacity=state->material.opacity;
+    const QString dataset=input?QString::fromStdString(input->metadata.identity.datasetId):QString();
+    m_transferEditor->SetContext(dataset,"主三维",low,high,applied,opacity);
+    m_transferEditor->show();
+    m_transferEditor->raise();
+    m_transferEditor->activateWindow();
+    ShowHistogram();
+    SetTransferSelection(m_transferEditor->SelectedKey());
+}
+void TestWindow::SetTransferSelection(const QString& key)
+{
+    if(auto* view=GetModule("View")){
+        view->SetTransferSelection(key);
+        if(m_histogramMode=="transfer" && !m_isClosing)view->RefreshGrayStatistics();
+    }
 }
 void TestWindow::ShowHistogram()
 {
-    if(m_isClosing)return;auto* page=dynamic_cast<ModulePanel*>(m_pages->currentWidget());if(!page)return;
-    m_grayDock->show();m_grayDock->raise();{const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(true);}page->Observe();page->RefreshGrayStatistics();
+    if(m_isClosing||!m_grayDock)return;
+    m_grayDock->show();m_grayDock->raise();
+    if(auto* page=ActivePanel()){page->Observe();page->RefreshGrayStatistics();}
     resizeDocks({m_grayDock},{std::max(280,height()/3)},Qt::Vertical);
+}
+void TestWindow::ToggleGrayCollapsed(bool collapsed)
+{
+    if(!m_grayDock || m_grayCollapsed==collapsed)return;
+    m_grayCollapsed=collapsed;
+    if(collapsed){
+        m_graySavedHeight=std::max(180,m_grayDock->height());
+        m_grayPages->hide();
+        // 折叠只保留 dock 标题行，不重建 plot 或统计模型。
+        m_grayDock->setFixedHeight(std::max(24,m_grayDock->fontMetrics().height()+10));
+    }else{
+        m_grayDock->setMinimumHeight(180);m_grayDock->setMaximumHeight(QWIDGETSIZE_MAX);
+        m_grayPages->show();
+        resizeDocks({m_grayDock},{m_graySavedHeight},Qt::Vertical);
+        if(m_grayDock->isVisible())ShowHistogram();
+    }
+}
+void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, const QJsonArray& spacing,
+    const QJsonArray& origin, const QJsonArray& direction)
+{
+    auto* panel=GetModule("Data");
+    if(!m_isReady || m_isClosing || !panel)return;
+    const QJsonArray identity{1,0,0,0,1,0,0,0,1};
+    const auto array3=[&](const QJsonArray& values,const QJsonArray& fallback) {
+        return values.size()==3 ? values : fallback;
+    };
+    try {
+        NavigateTo("Data");
+        panel->SetParameterPatch("Load",{{"filePath",path}});
+        if(auto* active=ActivePage())if(active->GetPanel()==panel)active->ReloadFromPanel();
+        // 只走既有加载协议；无显式几何时由读取器按立方体推断、间距 1 mm。
+        panel->SendAction("Load",{{"filePath",path},{"datasetId",""},
+            {"dimensions",dimensions.size()==3 ? dimensions : QJsonValue()},
+            {"spacingLPS",array3(spacing,QJsonArray{1,1,1})},
+            {"originLPS",array3(origin,QJsonArray{0,0,0})},
+            {"directionLPS",direction.size()==9 ? direction : identity},{"sourceDigest",""},{"evidenceKind","unconfigured"}});
+    } catch(const std::exception& error) {
+        AppendLog("加载测试体数据失败："+QString::fromUtf8(error.what()));return;
+    }
+    m_rawActivating=false;
+    auto* timer=new QTimer(this);timer->setObjectName("rawLoadPoll");timer->setInterval(100);
+    connect(timer,&QTimer::timeout,this,[this,panel,timer]{
+        const auto session=m_runtime.GetSession();
+        if(!session){timer->stop();timer->deleteLater();return;}
+        const auto snapshot=session->GetStateSnapshot();
+        if(!snapshot)return;
+        if(!m_rawActivating){
+            // 加载先形成不可变修订，激活走既有 ActivateAccepted。
+            if(snapshot->load.status!=DataLoadStatus::Accepted && snapshot->load.status!=DataLoadStatus::Active)return;
+            panel->SendAction("ActivateAccepted",{});m_rawActivating=true;return;
+        }
+        if(session->GetImageDescriptor().has_value()){timer->stop();timer->deleteLater();
+            // 数据激活后刷新当前原型页：切片分母、导入几何与灰度范围都绑定 descriptor。
+            if(auto* active=ActivePage())active->Refresh();}
+    });
+    timer->start();
+}
+bool TestWindow::HasActiveData() const
+{
+    const auto session=m_runtime.GetSession();
+    return session && session->GetImageDescriptor().has_value();
+}
+bool TestWindow::IsGrayHistogramReady() const
+{
+    if(auto* panel=ActivePanel())if(auto* statistics=panel->GetGrayStatisticsWidget())
+        return !statistics->GetHistogram()["counts"].toArray().isEmpty();
+    return false;
+}
+QList<QWidget*> TestWindow::GetOverlayWidgets() const
+{
+    QList<QWidget*> overlays;
+    for(auto* dock:{m_objectDock,m_parameterDock,m_grayDock})
+        if(dock && dock->isVisible() && dock->isFloating())overlays.append(dock);
+    if(m_statePopup && m_statePopup->isVisible())overlays.append(m_statePopup);
+    if(m_stateSubmenu && m_stateSubmenu->isVisible())overlays.append(m_stateSubmenu);
+    if(m_transferEditor && m_transferEditor->isVisible())overlays.append(m_transferEditor);
+    return overlays;
+}
+void TestWindow::SeedRoiDemo(std::function<void()> done)
+{
+    auto* roi=GetModule("Roi");
+    if(!roi){m_stateReady=true;if(done)done();return;}
+    struct Seed {int step=0;};
+    auto seed=std::make_shared<Seed>();
+    auto* timer=new QTimer(this);timer->setObjectName("roiSeedPoll");timer->setInterval(200);
+    const auto finish=[this,timer,done]{timer->stop();timer->deleteLater();m_stateReady=true;if(done)done();};
+    // 场景演示的 ROI 必须走与用户相同的 Begin/Commit 工作流：
+    // 直接调用编辑器并提交单位矩阵盒（Data.EditRoiBox 快捷路径）会让后续
+    // SetMetadata/目录刷新留下不一致状态，退出期在 Qt posted event 分发中崩溃。
+    connect(timer,&QTimer::timeout,this,[this,roi,timer,seed,finish]{
+        const auto session=m_runtime.GetSession();if(!session){finish();return;}
+        const auto rois=session->GetRoiDescriptors();
+        if(seed->step==0){
+            roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}});
+            seed->step=1;return;
+        }
+        if(seed->step==1){
+            if(rois.empty())return;
+            roi->SendAction("Commit",QJsonObject{});seed->step=2;return;
+        }
+        if(seed->step==2){
+            if(rois.empty())return;
+            roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒2"},{"group","分组2"},{"description",""}});
+            seed->step=3;return;
+        }
+        if(seed->step==3){
+            if(rois.empty())return;
+            roi->SendAction("Commit",QJsonObject{});seed->step=4;return;
+        }
+        if(rois.size()<2)return;
+        QTimer::singleShot(400,this,[finish]{finish();});
+    });
+    timer->start();
+}
+bool TestWindow::ApplyState(const QString& state)
+{
+    if(state.isEmpty())return true;
+    // 菜单弹层需要前台焦点，否则 QMenu 会在截图前自动关闭。
+    if(state.contains("-menu")){activateWindow();QCoreApplication::processEvents();}
+    m_statePopup=nullptr;m_stateSubmenu=nullptr;m_stateReady=true;
+    // 场景状态先经既有协议造出 ROI 目录，再切显隐/搜索/新建分组。
+    if(state=="scene-rois"){m_stateReady=false;SeedRoiDemo({});return true;}
+    if(state=="source-collapsed"){m_stateReady=false;SeedRoiDemo([this]{if(m_objects)m_objects->CollapseSourceRoot();});return true;}
+    if(state=="source-expanded"){m_stateReady=false;SeedRoiDemo([this]{if(m_objects)m_objects->ExpandSourceRoot();});return true;}
+    if(state=="scene-search"){m_stateReady=false;SeedRoiDemo([this]{if(m_objects)m_objects->SetSearchText("盒2");});return true;}
+    if(state=="scene-search-clear"){m_stateReady=false;SeedRoiDemo([this]{if(m_objects)m_objects->SetSearchText({});});return true;}
+    if(state=="scene-rois-module" || state=="scene-roi-delete"){
+        const bool removeGroup=state=="scene-roi-delete";
+        auto* roi=GetModule("Roi");
+        if(!roi)return false;
+        m_stateReady=false;
+        auto step=std::make_shared<int>(0);auto removed=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("roiModuleSeedPoll");timer->setInterval(700);
+        connect(timer,&QTimer::timeout,this,[this,roi,timer,step,removed,removeGroup]{
+            const auto session=GetSession();
+            if(!session){timer->stop();timer->deleteLater();m_stateReady=true;return;}
+            const auto rois=session->GetRoiDescriptors(true);
+            if(*step==0){roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
+            if(*step==1){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
+            if(*step==2){
+                if(rois.size()<1)return;
+                roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;
+            }
+            if(*step==3){roi->SendAction("SetDraft",QJsonObject{{"shape","Sphere"},{"radius",15.0},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI SetDraft2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
+            if(*step==4){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
+            if(rois.size()>=2){
+                if(removeGroup && !*removed){
+                    *removed=true;
+                    if(m_objects)std::cout<<"ROI DeleteGroup status="<<(m_objects->DeleteGroupByTitle("分组1")?1:0)<<std::endl;
+                    timer->stop();timer->deleteLater();
+                    // 等目录刷新完成后再允许截图。
+                    QTimer::singleShot(1600,this,[this]{if(auto* panel=ActivePanel())panel->Observe();RefreshObjects();m_stateReady=true;});
+                    return;
+                }
+                timer->stop();timer->deleteLater();m_stateReady=true;
+            }
+        });
+        timer->start();return true;
+    }
+    if(state=="scene-local-group"){if(m_objects){m_objects->AddLocalGroup();return true;}return false;}
+    if(state=="scene-local-group-delete"){if(m_objects){m_objects->AddLocalGroup();m_objects->DeleteLocalGroup("新分组 1");return true;}return false;}
+    if(state=="scene-new-group"){m_stateReady=false;SeedRoiDemo([this]{if(m_objects)m_objects->AddLocalGroup();});return true;}
+    if(state=="scene-delete-group"){m_stateReady=false;SeedRoiDemo([this]{
+        if(m_objects){m_objects->AddLocalGroup();m_objects->DeleteLocalGroup("新分组 1");}});return true;}
+    if(state=="roi-hidden"){m_stateReady=false;SeedRoiDemo([this]{if(m_objects)m_objects->SetNodeChecked("ROI盒2",false);});return true;}
+    if(state=="histogram-minimum"){
+        if(!m_grayDock)return false;
+        // 图册的最小浮窗贴在工作区左下角，盖住左侧切片视窗下沿。
+        m_grayDock->setFloating(true);m_grayDock->show();m_grayDock->resize(340,275);
+        m_grayDock->move(mapToGlobal(QPoint(8,std::max(120,height()-330))));return true;
+    }
+    if(state=="histogram-float"){
+        if(!m_grayDock)return false;
+        m_grayDock->setFloating(true);m_grayDock->show();m_grayDock->resize(1100,300);
+        m_grayDock->move(mapToGlobal(QPoint(360,300)));return true;
+    }
+    if(state=="histogram-restore"){
+        // 浮出后再还原：验证同一 dock 对象回到全宽底部行，几何与状态不被复制。
+        if(!m_grayDock)return false;
+        m_grayDock->setFloating(true);m_grayDock->show();m_grayDock->resize(700,320);
+        m_grayDock->move(mapToGlobal(QPoint(300,240)));m_stateReady=false;
+        QTimer::singleShot(600,this,[this]{
+            if(!m_grayDock){m_stateReady=true;return;}
+            m_grayDock->setFloating(false);ShowHistogram();
+            QTimer::singleShot(300,this,[this]{m_stateReady=true;});});
+        return true;
+    }
+    if(state=="histogram-collapsed"){ToggleGrayCollapsed(true);return true;}
+    if(state=="histogram-expanded"){
+        // 折叠后再展开：验证底行高度与内容回到折叠前，而不是重建一份 plot。
+        ToggleGrayCollapsed(true);m_stateReady=false;
+        QTimer::singleShot(500,this,[this]{ToggleGrayCollapsed(false);QTimer::singleShot(300,this,[this]{m_stateReady=true;});});
+        return true;
+    }
+    if(state=="analysis-menu"){
+        QToolButton* button=nullptr;QMenu* menu=nullptr;
+        for(auto& mode:m_modes)if(mode.title=="分析测量" && mode.menu){button=mode.button;menu=mode.menu;break;}
+        if(!button || !menu)return false;
+        menu->popup(button->mapToGlobal(QPoint(0,button->height())));
+        m_statePopup=menu;return true;
+    }
+    if(state=="geometry-menu"){
+        // 几何运算是双页模式：点击一级按钮展开 ROI/裁切 菜单，不直接落到 ROI。
+        QToolButton* button=nullptr;QMenu* menu=nullptr;
+        for(auto& mode:m_modes)if(mode.title=="几何运算" && mode.menu){button=mode.button;menu=mode.menu;break;}
+        if(!button || !menu)return false;
+        menu->popup(button->mapToGlobal(QPoint(0,button->height())));
+        m_statePopup=menu;return true;
+    }
+    if(state=="settings-menu"){
+        if(!m_settingsButton || !m_settingsMenu)return false;
+        activateWindow();QCoreApplication::processEvents();
+        auto pos=m_settingsButton->mapToGlobal(QPoint(0,m_settingsButton->height()));
+        pos.setX(std::max(0,pos.x()-(m_settingsMenu->sizeHint().width()-m_settingsButton->width())));
+        m_settingsMenu->popup(pos);
+        m_statePopup=m_settingsMenu;return true;
+    }
+    if(state=="histogram-menu" || state=="settings-histogram-menu"){
+        if(!m_settingsButton || !m_histogramMenu)return false;
+        auto pos=m_settingsButton->mapToGlobal(QPoint(0,m_settingsButton->height()));
+        pos.setX(std::max(0,pos.x()-m_histogramMenu->sizeHint().width()));
+        m_histogramMenu->popup(pos);
+        m_statePopup=m_histogramMenu;return true;
+    }
+    if(state=="settings-tools-menu" || state=="settings-appearance-menu"){
+        if(!m_settingsButton)return false;
+        auto* submenu=state=="settings-tools-menu"?m_toolsMenu:m_appearanceMenu;
+        if(!submenu)return false;
+        auto pos=m_settingsButton->mapToGlobal(QPoint(0,m_settingsButton->height()));
+        pos.setX(std::max(0,pos.x()-submenu->sizeHint().width()));
+        submenu->popup(pos);m_statePopup=submenu;return true;
+    }
+    if(state=="window-menu"){
+        if(!m_windowButton || !m_windowMenu)return false;
+        m_windowMenu->popup(m_windowButton->mapToGlobal(QPoint(0,m_windowButton->height())));
+        m_statePopup=m_windowMenu;return true;
+    }
+    if(state=="view-layout-menu"){
+        // 单独展开“视图布局”子菜单，供命名/勾选态截图。
+        auto* menu=findChild<QMenu*>("viewLayoutMenu");
+        if(!menu)return false;
+        auto pos=m_windowButton?m_windowButton->mapToGlobal(QPoint(0,m_windowButton->height())):mapToGlobal(QPoint(width()-320,43));
+        pos.setX(std::max(0,pos.x()-(menu->sizeHint().width()-m_windowButton->width())));
+        menu->popup(pos);m_statePopup=menu;return true;
+    }
+    // 截图状态：把参数区滚动到本轮取证需要的字段；只改可视位置。
+    if(state=="display-gray"){if(auto* page=ActivePage()){page->ScrollToField("display-iso");return true;}return false;}
+    if(state=="display-position"){if(auto* page=ActivePage()){page->ScrollToField("display-slice-x");return true;}return false;}
+    if(state=="display-slices"){if(auto* page=ActivePage()){page->ScrollToField("display-crosshair");return true;}return false;}
+    if(state=="display-window-set"){if(auto* page=ActivePage()){page->ScrollToField("display-ww");return page->SetFieldText("display-wc","0.20");}return false;}
+    if(state=="display-iso-set"){if(auto* page=ActivePage()){page->ScrollToField("display-iso");return page->SetFieldText("display-iso","0.20");}return false;}
+    if(state=="display-iso-outside"){if(auto* page=ActivePage()){page->ScrollToField("display-iso");return page->SetFieldText("display-iso","0.5");}return false;}
+    if(state=="display-slice-set"){if(auto* page=ActivePage()){page->ScrollToField("display-slice-y");return page->SetSliceIndexValue(1,300);}return false;}
+    if(state=="display-slice-axes-on"){if(auto* page=ActivePage()){page->ScrollToField("display-crosshair");return page->SetFieldChecked("display-slice-axes",true);}return false;}
+    if(state=="display-window"){if(auto* page=ActivePage()){page->ScrollToField("display-ww");return true;}return false;}
+    if(state=="import-geometry"){if(auto* page=ActivePage()){page->ScrollToField("import-dimension");return true;}return false;}
+    if(state=="pose-matrices"){
+        if(auto* page=ActivePage()){
+            page->SetGroupExpanded("变换矩阵",true);page->ScrollToField("pose-target-matrix");
+            auto* toggle=page->findChild<QToolButton*>("prototypeGroupToggle");
+            std::cout<<"POSESTATE id=pose-matrices page="<<page->GetPageId().toStdString()
+                     <<" expanded="<<(toggle&&toggle->isChecked()?1:0)<<std::endl;
+            return true;
+        }
+        std::cout<<"POSESTATE id=pose-matrices page=null"<<std::endl;
+        return false;
+    }
+    if(state=="pose-rotate"){
+        if(auto* button=findChild<QAbstractButton*>("pose-begin")){button->click();}
+        if(auto* button=findChild<QAbstractButton*>("pose-mode-rotate")){button->click();}
+        if(auto* page=ActivePage()){page->ScrollToField("pose-center");return true;}
+        return false;
+    }
+    if(state=="pose-edit"){
+        if(auto* button=findChild<QAbstractButton*>("pose-begin")){button->click();}
+        if(auto* page=ActivePage()){page->ScrollToField("pose-center");return true;}
+        return false;
+    }
+    if(state=="pose-full"){
+        if(auto* button=findChild<QAbstractButton*>("pose-begin")){button->click();}
+        if(auto* button=findChild<QAbstractButton*>("pose-mode-rotate")){button->click();}
+        auto* page=ActivePage();
+        if(page){page->SetGroupExpanded("变换矩阵",true);page->ScrollToField("pose-target-matrix");return true;}
+        return false;
+    }
+    // 模式2：表面测定/校正页的可见状态与校验证据。
+    if(state=="surface-manual"){
+        if(auto* button=findChild<QAbstractButton*>("surface-source-manual")){button->click();return true;}
+        return false;
+    }
+    if(state=="surface-seeded"){
+        if(auto* button=findChild<QAbstractButton*>("surface-components-Seeded")){button->click();return true;}
+        return false;
+    }
+    if(state=="surface-export-expanded" || state=="surface-export-end"){
+        if(auto* page=ActivePage()){
+            page->SetGroupExpanded("采样与文件导出",true);
+            if(state=="surface-export-end")QTimer::singleShot(150,page,[page]{page->ScrollToField("surface-export");});
+            return true;
+        }
+        return false;
+    }
+    if(state=="surface-invalid-iso"){
+        if(auto* button=findChild<QAbstractButton*>("surface-source-manual"))button->click();
+        if(auto* page=ActivePage())page->SetFieldText("surface-iso","abc");
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this]{
+            if(auto* run=findChild<QPushButton*>("surface-run"))run->click();
+            QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="surface-generate"){
+        auto* page=ActivePage();auto* panel=GetModule("Surface");
+        if(!page||!panel)return false;
+        m_stateReady=false;
+        auto step=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("surfaceGeneratePoll");timer->setInterval(500);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,step]{
+            if(panel->GetHasPending()){*step=true;return;}
+            if(*step){timer->stop();timer->deleteLater();m_stateReady=true;}
+        });
+        QTimer::singleShot(1800,this,[this,timer]{
+            if(auto* run=findChild<QPushButton*>("surface-run"))run->click();
+            timer->start();
+        });
+        QTimer::singleShot(240000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
+    if(state=="artifact-diffusion"){
+        if(auto* button=findChild<QAbstractButton*>("artifact-methods-diffusion")){button->click();return true;}
+        return false;
+    }
+    if(state=="artifact-combined"){
+        if(auto* button=findChild<QAbstractButton*>("artifact-methods-smooth")){button->click();return true;}
+        return false;
+    }
+    if(state=="artifact-invalid"){
+        if(auto* page=ActivePage()){
+            page->SetFieldText("artifact-index","abc");
+            page->SetFieldText("artifact-index-v","0");
+        }
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this]{
+            if(auto* run=findChild<QPushButton*>("artifact-generate"))run->click();
+            QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="artifact-ready"){
+        // 真实数据下用截面中心填 U/V；提示消失、生成按钮可用。
+        auto* page=ActivePage();const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+        if(!page||!input)return false;
+        const auto axis=2;
+        int coordinate=0;QString text[2];
+        for(int i=0;i<3;++i)if(i!=axis){
+            const auto center=(static_cast<double>(input->extent[i*2])+input->extent[i*2+1])*0.5;
+            text[coordinate++]=QString::number(center);
+        }
+        page->SetFieldText("artifact-index",text[0]);
+        page->SetFieldText("artifact-index-v",text[1]);
+        return true;
+    }
+    // 模式3：ROI / 裁切 / 零件页的可见状态与交互证据。
+    if(state=="roi-sphere"){
+        if(auto* button=findChild<QAbstractButton*>("roi-shape-Sphere")){button->click();return true;}
+        return false;
+    }
+    if(state=="roi-save"){
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this]{
+            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            QTimer::singleShot(4000,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="roi-invalid"){
+        if(auto* button=findChild<QAbstractButton*>("roi-shape-Sphere"))button->click();
+        if(auto* page=ActivePage())page->SetFieldText("roi-radius","abc");
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this]{
+            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            QTimer::singleShot(4000,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    // ROI 取证：形状/页签/数据范围/全数据保存与单形状保存，全部走现有控件与提交链。
+    if(state.startsWith("roi-shape-")){
+        const auto shape=state.mid(QString("roi-shape-").size());
+        if(auto* button=findChild<QAbstractButton*>("roi-shape-"+shape)){button->click();return true;}
+        return false;
+    }
+    if(state.startsWith("roi-tab-")){
+        const auto mode=state.mid(QString("roi-tab-").size());
+        if(auto* button=findChild<QAbstractButton*>("roi-task-"+mode)){button->click();return true;}
+        return false;
+    }
+    if(state=="roi-data-range"){
+        auto* page=ActivePage();
+        if(page)if(auto* button=page->findChild<QPushButton*>("prototypeTrailingButton")){button->click();return true;}
+        return false;
+    }
+    if(state=="roi-advanced-expanded"){
+        if(auto* page=ActivePage()){page->SetGroupExpanded("坐标与变换",true);return true;}
+        return false;
+    }
+    if(state=="roi-full-save" || state=="roi-sphere-save" || state=="roi-cylinder-save"){
+        auto* page=ActivePage();
+        const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+        if(!page || !input)return false;
+        double center[3]{};
+        for(int axis=0;axis<3;++axis){
+            center[axis]=input->origin[axis];
+            for(int k=0;k<3;++k)
+                center[axis]+=input->direction[axis*3+k]*input->spacing[k]*(input->extent[2*k]+input->extent[2*k+1])*0.5;
+        }
+        const auto set=[this](const QString& name,const QString& text){
+            if(auto* edit=findChild<QLineEdit*>(name))edit->setText(text);
+        };
+        for(int axis=0;axis<3;++axis)
+            set(QString("roi-center-%1").arg(axis),QString::number(center[axis],'g',12));
+        if(state=="roi-full-save"){
+            // 全尺寸取体素数量×间距（600×0.02=12 mm），覆盖全部体素中心。
+            for(int axis=0;axis<3;++axis)
+                set(QString("roi-size-%1").arg(axis),QString::number(input->dims[axis]*input->spacing[axis],'g',12));
+        }else if(state=="roi-sphere-save"){
+            if(auto* button=findChild<QAbstractButton*>("roi-shape-Sphere"))button->click();
+            set("roi-radius","5");
+        }else{
+            if(auto* button=findChild<QAbstractButton*>("roi-shape-Cylinder"))button->click();
+            set("roi-radius","3");set("roi-height","10");
+            set("roi-axis-0","0");set("roi-axis-1","0");set("roi-axis-2","1");
+        }
+        m_stateReady=false;
+        QTimer::singleShot(1200,this,[this]{
+            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            // 全数据 ROI 的后端栅格化可能超过固定短等待；按目录出现且无占用收口。
+            auto* timer=new QTimer(this);timer->setInterval(500);
+            connect(timer,&QTimer::timeout,this,[this,timer]{
+                const auto session=m_runtime.GetSession();
+                const bool hasRoi=session && !session->GetRoiDescriptors(true).empty();
+                if(hasRoi && m_workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
+            });
+            timer->start();
+            QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();}m_stateReady=true;});
+        });
+        return true;
+    }
+    // 修复验证：自动绑定、手动值防覆盖、正常导入路径。
+    if(state=="fix-manual-edit-refresh"){
+        auto* page=ActivePage();
+        if(!page || !HasActiveData())return false;
+        const auto setUser=[this](const QString& name,const QString& text){
+            auto* edit=findChild<QLineEdit*>(name);
+            if(!edit)return;
+            edit->setText(text);
+            // textEdited 只由用户输入发出；证据钩子显式发同信号，走与手工输入相同的刷新判定。
+            QMetaObject::invokeMethod(edit,"textEdited",Qt::DirectConnection,Q_ARG(QString,text));
+        };
+        setUser("roi-center-0","1");setUser("roi-center-1","2");setUser("roi-center-2","3");
+        setUser("roi-size-0","20");setUser("roi-size-1","30");setUser("roi-size-2","40");
+        m_stateReady=false;
+        QTimer::singleShot(800,this,[this,page]{
+            // 同一数据修订下的无关刷新：不得覆盖手动值。
+            page->Refresh();
+            QTimer::singleShot(500,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="fix-roi-save"){
+        // 不手填中心/全尺寸，直接用自动绑定值保存全数据 ROI。
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this]{
+            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            auto* timer=new QTimer(this);timer->setInterval(500);
+            connect(timer,&QTimer::timeout,this,[this,timer]{
+                const auto session=m_runtime.GetSession();
+                const bool hasRoi=session && !session->GetRoiDescriptors(true).empty();
+                if(hasRoi && m_workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
+            });
+            timer->start();
+            QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();}m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="fix-import-roi"){
+        // 正常导入页路径：导入整卷后导航到 ROI，验证同样自动绑定。
+        auto* page=ActivePage();
+        if(!page)return false;
+        page->SetFieldText("import-file","E:/qt-ui/temp/600x1800x600.raw");
+        m_stateReady=false;
+        QTimer::singleShot(1200,this,[this]{
+            if(auto* run=findChild<QPushButton*>("import-action"))run->click();
+            auto* timer=new QTimer(this);timer->setInterval(500);
+            connect(timer,&QTimer::timeout,this,[this,timer]{
+                if(!HasActiveData())return;
+                timer->stop();timer->deleteLater();
+                ShowPage("roi");
+                QTimer::singleShot(1500,this,[this]{m_stateReady=true;});
+            });
+            timer->start();
+            QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();}m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="crop-plane"){
+        if(auto* button=findChild<QAbstractButton*>("crop-shape-Plane")){button->click();return true;}
+        return false;
+    }
+    if(state=="crop-preview"){
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this]{
+            if(auto* preview=findChild<QPushButton*>("crop-preview"))preview->click();
+            QTimer::singleShot(1500,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="crop-exact-expanded"){
+        if(auto* page=ActivePage()){page->SetGroupExpanded("精确参数",true);return true;}
+        return false;
+    }
+    // B 类第一批：姿态编辑态、裁切精确几何全链、零件选择/种子行/预览提交、孔隙结果目录分页。
+    if(state=="bclass-display-window"){
+        if(auto* page=ActivePage()){page->ScrollToField("display-auto-window");return true;}
+        return false;
+    }
+    if(state=="bclass-pose-edit"){
+        if(auto* button=findChild<QAbstractButton*>("pose-begin"))button->click();
+        if(auto* page=ActivePage()){
+            page->SetGroupExpanded("变换矩阵",true);
+            page->ScrollToField("pose-target-matrix");
+            m_stateReady=true;
+            return true;
+        }
+        return false;
+    }
+    if(state=="bclass-crop-exact"){
+        if(auto* page=ActivePage()){
+            page->SetGroupExpanded("精确参数",true);
+            page->ScrollToField("crop-center");
+            m_stateReady=true;
+            return true;
+        }
+        return false;
+    }
+    if(state=="bclass-crop-preview" || state=="bclass-crop-confirm" || state=="bclass-crop-save"){
+        auto* page=ActivePage();
+        const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+        if(!page||!input)return false;
+        page->SetGroupExpanded("精确参数",true);
+        // 精确几何取当前数据模型中心与 1/3 物理尺寸；角度 10/20/30 验证旋转组合。
+        for(int i=0;i<3;++i){
+            const double mid=(input->extent[i*2]+input->extent[i*2+1])*0.5;
+            const double center=input->origin[i]+mid*input->spacing[i];
+            const double size=std::max(1.0,(input->extent[i*2+1]-input->extent[i*2])*input->spacing[i]/3.0);
+            if(auto* edit=page->findChild<QLineEdit*>(QString("crop-center-%1").arg(i)))edit->setText(QString::number(center,'g',8));
+            if(auto* edit=page->findChild<QLineEdit*>(QString("crop-size-%1").arg(i)))edit->setText(QString::number(size,'g',8));
+            if(auto* edit=page->findChild<QLineEdit*>(QString("crop-angles-%1").arg(i)))edit->setText(QString::number(10+i*10));
+        }
+        m_stateReady=false;
+        auto stage=std::make_shared<int>(0);
+        auto* timer=new QTimer(this);timer->setObjectName("bclassCropPoll");timer->setInterval(600);
+        connect(timer,&QTimer::timeout,this,[this,timer,stage,state]{
+            auto* build=findChild<QPushButton*>("crop-build");
+            auto* save=findChild<QPushButton*>("crop-save-roi");
+            if(*stage==0){
+                if(auto* preview=findChild<QPushButton*>("crop-preview"))preview->click();
+                std::cout<<"BCLASSCROP preview-clicked"<<std::endl;
+                *stage=1;return;
+            }
+            if(*stage==1){
+                if(!build||!build->isEnabled())return;
+                std::cout<<"BCLASSCROP build-enabled"<<std::endl;
+                if(state=="bclass-crop-preview"){timer->stop();timer->deleteLater();m_stateReady=true;return;}
+                build->click();*stage=2;return;
+            }
+            if(*stage==2){
+                if(!save||!save->isEnabled())return;
+                std::cout<<"BCLASSCROP save-enabled"<<std::endl;
+                if(state=="bclass-crop-confirm"){timer->stop();timer->deleteLater();m_stateReady=true;return;}
+                save->click();*stage=3;return;
+            }
+            if(*stage==3){timer->stop();timer->deleteLater();m_stateReady=true;
+                std::cout<<"BCLASSCROP ready"<<std::endl;}
+        });
+        timer->start();
+        QTimer::singleShot(420000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();m_stateReady=true;}});
+        return true;
+    }
+    // 姿态 4×4 矩阵入口：平移 / 纯旋转 / 两者合成 / 撤销。
+    if(state=="fix-pose-translate" || state=="fix-pose-rotate30z"
+        || state=="fix-pose-combined" || state=="fix-pose-undo"){
+        auto* panel=GetModule("Rotation");
+        if(!panel||!ActivePage())return false;
+        m_stateReady=false;
+        QTimer::singleShot(2500,this,[this,panel,state]{
+            if(auto* begin=findChild<QAbstractButton*>("pose-begin"))begin->click();
+            auto* page=ActivePage();
+            if(!page)return;
+            const auto setVector=[](PrototypePage* p,const QString& id,double x,double y,double z){
+                if(auto* e=p->findChild<QLineEdit*>(id+"-0"))e->setText(QString::number(x));
+                if(auto* e=p->findChild<QLineEdit*>(id+"-1"))e->setText(QString::number(y));
+                if(auto* e=p->findChild<QLineEdit*>(id+"-2"))e->setText(QString::number(z));
+            };
+            if(state!="fix-pose-rotate30z"){
+                if(auto* mode=findChild<QAbstractButton*>("pose-mode-translate"))mode->click();
+                setVector(page,"pose-translation",5,-3,2);
+            }
+            if(state!="fix-pose-translate"){
+                if(auto* mode=findChild<QAbstractButton*>("pose-mode-rotate"))mode->click();
+                if(auto* axis=findChild<QAbstractButton*>("pose-axis-2"))axis->click();
+                setVector(page,"pose-center",0,0,0);
+                page->SetFieldText("pose-scalar","30");
+            }
+            QTimer::singleShot(800,this,[this,panel,state]{
+                if(auto* p=ActivePage())p->SetGroupExpanded("变换矩阵",true);
+                if(auto* confirm=findChild<QPushButton*>("pose-confirm"))confirm->click();
+                auto* timer=new QTimer(this);timer->setObjectName("fixPoseMatrixPoll");timer->setInterval(600);
+                auto settled=std::make_shared<int>(0);
+                connect(timer,&QTimer::timeout,this,[this,panel,timer,state,settled]{
+                    panel->Observe();
+                    if(panel->GetHasPending()){*settled=0;return;}
+                    if(++*settled<2)return;
+                    timer->stop();timer->deleteLater();
+                    const auto logObserved=[panel](const char* label){
+                        const auto views=panel->GetObservedState().value("projection").toObject().value("views").toArray();
+                        for(const auto& value:views){const auto o=value.toObject();
+                            if(o.value("view").toString()!="primary-3d")continue;
+                            std::cout<<label<<"="<<QJsonDocument(o.value("modelToWorld").toArray())
+                                .toJson(QJsonDocument::Compact).toStdString()<<std::endl;return;}};
+                    logObserved("POSEOBS modelToWorld");
+                    if(auto* p=ActivePage())if(auto* view=p->findChild<QPlainTextEdit*>("pose-target-matrix")){
+                        auto text=view->toPlainText();text.replace('\n',' ');
+                        std::cout<<"POSEUI target="<<text.toStdString()<<std::endl;}
+                    if(state=="fix-pose-undo"){
+                        if(auto* undo=findChild<QPushButton*>("pose-undo"))undo->click();
+                        QTimer::singleShot(900,this,[this,panel,logObserved]{
+                            panel->Observe();logObserved("POSEOBS undo modelToWorld");m_stateReady=true;});
+                        return;
+                    }
+                    m_stateReady=true;
+                });
+                timer->start();
+                QTimer::singleShot(180000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+            });
+        });
+        return true;
+    }
+    // 修复参数验证中的确定缺陷：姿态编辑提交、孔隙统计口径、表面阈值 A/B。
+    if(state=="fix-pose-commit" || state=="fix-pose-undo"){
+        auto* page=ActivePage();auto* panel=GetModule("Rotation");
+        if(!page||!panel)return false;
+        m_stateReady=false;
+        // 等数据加载与视图收口后再进入编辑态，否则方向的 SetEnabled 会被“交互尚未收口”拒绝。
+        QTimer::singleShot(2500,this,[this,panel,state]{
+            if(GetModule("Rotation")==nullptr)return;
+            if(auto* begin=findChild<QAbstractButton*>("pose-begin"))begin->click();
+            if(auto* rotate=findChild<QAbstractButton*>("pose-mode-rotate"))rotate->click();
+            if(auto* page=ActivePage())page->SetFieldText("pose-scalar","30");
+            QTimer::singleShot(1000,this,[this,panel,state]{
+                if(auto* confirm=findChild<QPushButton*>("pose-confirm"))confirm->click();
+                auto* timer=new QTimer(this);timer->setObjectName("fixPosePoll");timer->setInterval(600);
+                auto settled=std::make_shared<int>(0);
+                connect(timer,&QTimer::timeout,this,[this,panel,timer,state,settled]{
+                    panel->Observe();
+                    if(panel->GetHasPending()){*settled=0;return;}
+                    if(++*settled<2)return;
+                    timer->stop();timer->deleteLater();
+                    if(state=="fix-pose-undo"){
+                        if(auto* undo=findChild<QPushButton*>("pose-undo"))undo->click();
+                        QTimer::singleShot(900,this,[this]{m_stateReady=true;});
+                        return;
+                    }
+                    m_stateReady=true;
+                });
+                timer->start();
+                QTimer::singleShot(180000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+            });
+        });
+        return true;
+    }
+    if(state=="fix-gap-evaluate"){
+        auto* panel=GetModule("Gap");
+        if(!panel)return false;
+        m_stateReady=false;
+        auto stage=std::make_shared<int>(0);
+        auto started=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("fixGapPoll");timer->setInterval(800);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,stage,started]{
+            panel->Observe();
+            const auto observed=panel->GetObservedState();
+            if(*stage==0){
+                if(panel->GetHasPending())return;
+                if(!observed["hasResult"].toBool()){
+                    if(!*started){*started=true;if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
+                        std::cout<<"FIXGAP start-clicked"<<std::endl;}
+                    return;
+                }
+                if(auto* button=findChild<QAbstractButton*>("gap-tabs-results"))button->click();
+                ++*stage;return;
+            }
+            if(*stage==1){
+                auto* page=ActivePage();
+                auto* combo=page?page->findChild<QComboBox*>("gap-policy"):nullptr;
+                const int index=combo?combo->findData("WholeIfIntersects"):-1;
+                if(combo&&index>=0)combo->setCurrentIndex(index);
+                std::cout<<"FIXGAP policy="<<(combo?combo->currentData().toString().toStdString():std::string())<<std::endl;
+                if(auto* evaluate=findChild<QPushButton*>("gap-evaluate"))evaluate->click();
+                ++*stage;return;
+            }
+            if(panel->GetHasPending())return;
+            timer->stop();timer->deleteLater();m_stateReady=true;
+            std::cout<<"FIXGAP evaluate-ready"<<std::endl;
+        });
+        timer->start();
+        QTimer::singleShot(300000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
+    if(state=="fix-surface-iso-a" || state=="fix-surface-iso-b" || state=="fix-surface-iso-bad"){
+        if(auto* button=findChild<QAbstractButton*>("surface-source-manual"))button->click();
+        auto* page=ActivePage();auto* panel=GetModule("Surface");
+        if(!page||!panel)return false;
+        const QString iso=state=="fix-surface-iso-a"?"0.05":state=="fix-surface-iso-b"?"0.09":"abc";
+        page->SetFieldText("surface-iso",iso);
+        m_stateReady=false;
+        if(state=="fix-surface-iso-bad"){
+            QTimer::singleShot(1200,this,[this]{
+                if(auto* run=findChild<QPushButton*>("surface-run"))run->click();
+                QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
+            });
+            return true;
+        }
+        auto step=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("fixSurfacePoll");timer->setInterval(500);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,step]{
+            if(panel->GetHasPending()){*step=true;return;}
+            if(*step){timer->stop();timer->deleteLater();m_stateReady=true;}
+        });
+        QTimer::singleShot(1500,this,[this,timer]{
+            if(auto* run=findChild<QPushButton*>("surface-run"))run->click();
+            timer->start();
+        });
+        QTimer::singleShot(300000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
+    if(state=="bclass-part-edit" || state=="bclass-part-commit" || state=="bclass-part-target" || state=="bclass-part-split"){
+        auto* panel=GetModule("Part");
+        auto* page=ActivePage();
+        if(!panel||!page)return false;
+        m_stateReady=false;
+        auto stage=std::make_shared<int>(0);
+        auto started=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("bclassPartPoll");timer->setInterval(700);
+        connect(timer,&QTimer::timeout,this,[this,panel,page,timer,stage,started,state]{
+            const auto observed=panel->GetObservedState();
+            const auto parts=observed["parts"].toArray();
+            if(*stage==0){
+                if(!observed["hasCurrentParts"].toBool()){
+                    if(!*started){*started=true;if(auto* run=findChild<QPushButton*>("part-start"))run->click();
+                        std::cout<<"BCLASSPART start-clicked"<<std::endl;}
+                    return;
+                }
+                if(parts.isEmpty())return;
+                if(auto* button=findChild<QAbstractButton*>("part-tabs-edit"))button->click();
+                page->Refresh();
+                if(auto* combo=page->findChild<QComboBox*>("part-target"))if(combo->count()>1)combo->setCurrentIndex(1);
+                if(state=="bclass-part-target"){
+                    page->ScrollToField("part-target");
+                    timer->stop();timer->deleteLater();m_stateReady=true;
+                    std::cout<<"BCLASSPART target-ready options="
+                             <<(page->findChild<QComboBox*>("part-target")?page->findChild<QComboBox*>("part-target")->count():-1)<<std::endl;
+                    return;
+                }
+                if(state=="bclass-part-split"){
+                    if(auto* button=findChild<QAbstractButton*>("part-tools-split"))button->click();
+                    page->SetFieldText("part-split-seeds","10,10,10,1;20,20,20,2");
+                    page->ScrollToField("part-split-seeds");
+                    timer->stop();timer->deleteLater();m_stateReady=true;
+                    std::cout<<"BCLASSPART split-rows-ready"<<std::endl;
+                    return;
+                }
+                if(state=="bclass-part-commit"){
+                    // 合并不依赖目标零件或种子坐标；勾选目录前两个零件即可走完整候选链。
+                    if(auto* button=findChild<QAbstractButton*>("part-tools-merge"))button->click();
+                    if(auto* list=page->findChild<QWidget*>("part-merge-parts")){
+                        int checked=0;
+                        for(auto* check:list->findChildren<QCheckBox*>()){
+                            if(checked>=2)break;
+                            check->setChecked(true);++checked;
+                        }
+                        std::cout<<"BCLASSPART merge-checks="<<checked<<std::endl;
+                    }
+                    page->ScrollToField("part-tools-merge");
+                    *stage=1;
+                    return;
+                }
+                if(auto* button=findChild<QAbstractButton*>("part-tools-grow"))button->click();
+                const auto part=parts.first().toObject();
+                const auto extent=part["extent"].toArray();
+                QStringList seed;
+                const auto centroid=part["centroidSourceMM"].toArray();
+                const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+                bool inside=centroid.size()==3&&input.has_value();
+                for(int i=0;i<3&&inside;++i){
+                    const double index=input->spacing[i]!=0.0?(centroid[i].toDouble()-input->origin[i])/input->spacing[i]:0.0;
+                    const int rounded=qRound(index);
+                    if(rounded<input->extent[i*2]||rounded>input->extent[i*2+1])inside=false;
+                    seed<<QString::number(rounded);
+                }
+                if(!inside&&extent.size()==6){
+                    seed.clear();
+                    seed<<QString::number((extent[0].toInt()+extent[1].toInt())/2);
+                    seed<<QString::number((extent[2].toInt()+extent[3].toInt())/2);
+                    seed<<QString::number((extent[4].toInt()+extent[5].toInt())/2);
+                }
+                page->SetFieldText("part-grow-seeds",seed.join(','));
+                page->ScrollToField("part-grow-seeds");
+                std::cout<<"BCLASSPART edit-target seed="<<seed.join(',').toStdString()
+                         <<" parts="<<parts.size()<<std::endl;
+                *stage=1;
+                if(state=="bclass-part-edit"){timer->stop();timer->deleteLater();m_stateReady=true;}
+                return;
+            }
+            if(*stage==1){
+                auto* preview=findChild<QPushButton*>("part-preview");
+                std::cout<<"BCLASSPART preview btn="<<(preview?1:0)
+                         <<" enabled="<<(preview&&preview->isEnabled()?1:0)
+                         <<" visible="<<(preview&&preview->isVisible()?1:0)<<std::endl;
+                if(preview)preview->click();
+                std::cout<<"BCLASSPART preview-clicked"<<std::endl;
+                *stage=2;return;
+            }
+            if(*stage==2){
+                auto* commit=findChild<QPushButton*>("part-commit");
+                static int waitTicks=0;
+                if(++waitTicks%8==0){
+                    const auto* status=page->findChild<QLabel*>("prototypeStatus");
+                    std::cout<<"BCLASSPART wait commitEnabled="<<(commit&&commit->isEnabled()?1:0)
+                             <<" pending="<<(panel->GetHasPending()?1:0)
+                             <<" hasPreview="<<(observed["hasPreview"].toBool()?1:0)
+                             <<" editing="<<observed["editingStatus"].toString().toStdString()
+                             <<" status="<<(status?status->text().toStdString():std::string())
+                             <<std::endl;
+                }
+                if(!commit||!commit->isEnabled())return;
+                commit->click();*stage=3;
+                std::cout<<"BCLASSPART commit-clicked"<<std::endl;
+                return;
+            }
+            if(*stage==3){
+                if(panel->GetHasPending())return;
+                timer->stop();timer->deleteLater();m_stateReady=true;
+                std::cout<<"BCLASSPART ready"<<std::endl;
+            }
+        });
+        timer->start();
+        QTimer::singleShot(420000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();m_stateReady=true;}});
+        return true;
+    }
+    if(state=="bclass-gap-results" || state=="bclass-gap-next" || state=="bclass-gap-pager"){
+        auto* panel=GetModule("Gap");
+        if(!panel)return false;
+        m_stateReady=false;
+        auto stage=std::make_shared<int>(0);
+        auto started=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("bclassGapPoll");timer->setInterval(800);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,stage,started,state]{
+            panel->Observe();
+            const auto observed=panel->GetObservedState();
+            if(*stage==0){
+                if(panel->GetHasPending())return;
+                if(!observed["hasResult"].toBool()){
+                    if(!*started){*started=true;if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
+                        std::cout<<"BCLASSGAP start-clicked"<<std::endl;}
+                    return;
+                }
+                if(auto* button=findChild<QAbstractButton*>("gap-tabs-results"))button->click();
+                std::cout<<"BCLASSGAP results-tab"<<std::endl;
+                *stage=1;return;
+            }
+            auto* page=ActivePage();
+            if(!page)return;
+            const auto* label=page->findChild<QLabel*>("gap-page-label");
+            const auto* status=page->findChild<QLabel*>("prototypeStatus");
+            static int waitTicks=0;
+            if(++waitTicks%8==0){
+                auto* combo=page->findChild<QComboBox*>("gap-result-dir");
+                std::cout<<"BCLASSGAP wait label="<<(label?label->text().toStdString():std::string())
+                         <<" combo="<<(combo?combo->count():-1)
+                         <<" status="<<(status?status->text().toStdString():std::string())<<std::endl;
+            }
+            if(!label||label->text()=="第 0 / 0 页")return;
+            if(state=="bclass-gap-next" && label->text().startsWith("第 1")){
+                if(*stage<2){
+                    if(auto* next=findChild<QPushButton*>("gap-next-page"))next->click();
+                    *stage=2;
+                    std::cout<<"BCLASSGAP next-clicked"<<std::endl;
+                }
+                return;
+            }
+            timer->stop();timer->deleteLater();
+            // 1280 高窗口容纳不下结果选择与分页，pager 状态滚动到分页行；其余保持顶部。
+            if(state=="bclass-gap-pager" || state=="bclass-gap-next")page->ScrollToField("gap-page-label");
+            m_stateReady=true;
+            std::cout<<"BCLASSGAP ready "<<label->text().toStdString()<<std::endl;
+        });
+        timer->start();
+        QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();m_stateReady=true;}});
+        return true;
+    }
+    if(state=="part-edit" || state=="part-grow" || state=="part-merge" || state=="part-split" || state=="part-fill"){
+        if(auto* button=findChild<QAbstractButton*>("part-tabs-edit"))button->click();
+        const QString tool=state=="part-grow"?"grow":state=="part-merge"?"merge":state=="part-split"?"split":state=="part-fill"?"fill":QString();
+        if(!tool.isEmpty())if(auto* button=findChild<QAbstractButton*>("part-tools-"+tool))button->click();
+        return true;
+    }
+    if(state=="part-invalid"){
+        if(auto* button=findChild<QAbstractButton*>("part-tabs-edit"))button->click();
+        if(auto* page=ActivePage())page->SetFieldText("part-brush-radius","abc");
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this]{
+            if(auto* preview=findChild<QPushButton*>("part-preview"))preview->click();
+            QTimer::singleShot(1000,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="part-segment"){
+        auto* panel=GetModule("Part");
+        if(!panel)return false;
+        m_stateReady=false;
+        auto step=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("partSegmentPoll");timer->setInterval(500);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,step]{
+            if(panel->GetHasPending()){*step=true;return;}
+            if(*step){timer->stop();timer->deleteLater();m_stateReady=true;}
+        });
+        QTimer::singleShot(1800,this,[this,timer]{
+            if(auto* run=findChild<QPushButton*>("part-start"))run->click();
+            timer->start();
+        });
+        QTimer::singleShot(180000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
+    // 模式4：分析测量（对齐/壁厚/孔隙）的可见状态与校验证据。
+    if(state=="wall-evaluation"){
+        if(auto* button=findChild<QAbstractButton*>("wall-tabs-evaluate")){button->click();}
+        if(auto* page=ActivePage())page->ScrollToField("wall-lower");
+        return findChild<QAbstractButton*>("wall-tabs-evaluate")!=nullptr;
+    }
+    if(state=="wall-mesh-role"){
+        if(auto* button=findChild<QAbstractButton*>("wall-tabs-compute"))button->click();
+        if(auto* page=ActivePage())page->ScrollToField("wall-mesh");
+        return findChild<QAbstractButton*>("wall-tabs-compute")!=nullptr;
+    }
+    if(state=="wall-labels-selected"){
+        if(auto* button=findChild<QAbstractButton*>("wall-material-selected"))button->click();
+        if(auto* page=ActivePage())page->ScrollToField("wall-labels");
+        return true;
+    }
+    if(state=="wall-invalid"){
+        if(auto* page=ActivePage())page->SetFieldText("wall-distance","0");
+        m_stateReady=false;
+        QTimer::singleShot(1200,this,[this]{
+            if(auto* run=findChild<QPushButton*>("wall-run"))run->click();
+            QTimer::singleShot(900,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="wall-start"){
+        m_stateReady=false;
+        auto* panel=GetModule("Wall");
+        if(!panel)return false;
+        auto step=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("wallStartPoll");timer->setInterval(500);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,step]{
+            if(panel->GetHasPending()){*step=true;return;}
+            if(*step){timer->stop();timer->deleteLater();m_stateReady=true;}
+        });
+        QTimer::singleShot(1200,this,[this,timer]{
+            if(auto* run=findChild<QPushButton*>("wall-run"))run->click();
+            timer->start();
+        });
+        QTimer::singleShot(30000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
+    if(state=="gap-material-values"){
+        if(auto* button=findChild<QAbstractButton*>("gap-tabs-detect"))button->click();
+        if(auto* page=ActivePage()){
+            page->SetFieldText("gap-ratio","0.5");
+            page->ScrollToField("gap-threshold-slider");
+        }
+        return true;
+    }
+    if(state=="gap-results"){
+        if(auto* button=findChild<QAbstractButton*>("gap-tabs-results")){button->click();return true;}
+        return false;
+    }
+    if(state=="gap-invalid"){
+        if(auto* page=ActivePage())page->SetFieldText("gap-ratio","1.5");
+        m_stateReady=false;
+        QTimer::singleShot(1200,this,[this]{
+            if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
+            QTimer::singleShot(900,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="gap-start"){
+        m_stateReady=false;
+        auto* panel=GetModule("Gap");
+        if(!panel)return false;
+        auto step=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("gapStartPoll");timer->setInterval(500);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,step]{
+            if(panel->GetHasPending()){*step=true;return;}
+            if(*step){timer->stop();timer->deleteLater();m_stateReady=true;}
+        });
+        QTimer::singleShot(1200,this,[this,timer]{
+            if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
+            timer->start();
+        });
+        QTimer::singleShot(120000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
+    if(state=="alignment-invalid"){
+        // 先给出被测表面（协议哨兵 surface），再在没有参考文件时点开始对齐。
+        if(auto* edit=findChild<QLineEdit*>("align-source"))edit->setProperty("refId","surface");
+        if(auto* page=ActivePage())page->SetFieldText("align-source","当前有效测量表面");
+        m_stateReady=false;
+        QTimer::singleShot(1200,this,[this]{
+            if(auto* run=findChild<QPushButton*>("alignment-run"))run->click();
+            QTimer::singleShot(900,this,[this]{m_stateReady=true;});
+        });
+        return true;
+    }
+    if(state=="part-edit-selected"){
+        auto* panel=GetModule("Part");
+        if(!panel)return false;
+        auto* page=ActivePage();
+        if(!page)return false;
+        m_stateReady=false;
+        auto step=std::make_shared<int>(0);
+        auto* timer=new QTimer(this);timer->setObjectName("partSelectPoll");timer->setInterval(600);
+        connect(timer,&QTimer::timeout,this,[this,panel,page,timer,step]{
+            const auto observed=panel->GetObservedState();
+            const auto parts=observed["parts"].toArray();
+            if(*step==0){
+                if(!observed["hasCurrentParts"].toBool()){
+                    if(auto* run=findChild<QPushButton*>("part-start"))run->click();
+                    return;
+                }
+                ++*step;return;
+            }
+            if(*step==1){
+                if(parts.isEmpty())return;
+                const auto binding=parts.first().toObject()["binding"].toObject();
+                panel->SendAction("SetState",{{"target",binding},{"isSelected",true}});
+                ++*step;return;
+            }
+            if(*step==2){
+                bool selected=false;for(const auto& value:parts)if(value.toObject()["selected"].toBool())selected=true;
+                if(!selected)return;
+                if(auto* button=findChild<QAbstractButton*>("part-tabs-edit"))button->click();
+                page->Refresh();
+                timer->stop();timer->deleteLater();m_stateReady=true;
+            }
+        });
+        timer->start();
+        return true;
+    }
+    // 页脚状态行验证：导入成功/失败只保留按钮，失败时临时错误可见。
+    if(state=="import-run" || state=="import-invalid" || state=="import-matrix8" || state=="import-matrix-bad"
+        || state=="import-matrix-nan"){
+        auto* page=ActivePage();
+        if(!page)return false;
+        page->SetFieldText("import-file", state=="import-invalid"
+            ? QString("E:/qt-ui/temp/missing.raw") : QString("E:/qt-ui/temp/600x1800x600.raw"));
+        if(state=="import-matrix8"){page->SetGroupExpanded("空间信息 · LPS",true);page->SetFieldText("import-direction","1 0 0\n0 1 0\n0 0");}
+        if(state=="import-matrix-bad"){page->SetGroupExpanded("空间信息 · LPS",true);page->SetFieldText("import-direction","1 0 0\n0 1 0\n0 0 abc");}
+        if(state=="import-matrix-nan"){page->SetGroupExpanded("空间信息 · LPS",true);page->SetFieldText("import-direction","1 0 0\n0 1 0\n0 0 NaN");}
+        m_stateReady=false;
+        QTimer::singleShot(1200,this,[this,state]{
+            if(auto* run=findChild<QPushButton*>("import-action"))run->click();
+            if(state=="import-run"){
+                auto* timer=new QTimer(this);timer->setObjectName("importActivatePoll");timer->setInterval(500);
+                connect(timer,&QTimer::timeout,this,[this,timer]{
+                    if(!HasActiveData())return;
+                    timer->stop();timer->deleteLater();
+                    QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
+                });
+                timer->start();
+                QTimer::singleShot(180000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+            }else{
+                QTimer::singleShot(2500,this,[this]{m_stateReady=true;});
+            }
+        });
+        return true;
+    }
+    // 模式5：用真实孔隙/零件结果填充报告页，验证选择切换、导出、失败与折叠。
+    // CSV 清单取证：参数清单与测试记录（JSON 由前端扁平化为四列）。
+    if(state=="fix-csv-params"){
+        auto* panel=GetModule("Surface");
+        if(!panel)return false;
+        const auto path=QString("E:/qt-ui/temp/screenshots/modes/fix-posecsv/fix-csv-params.csv");
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile::remove(path);
+        m_stateReady=false;
+        QTimer::singleShot(1500,this,[this,panel,path]{
+            try{
+                const bool ok=panel->ExportParameters("GlobalAutomatic",path,"csv");
+                std::cout<<"PARAMEXPORT ok="<<(ok?1:0)<<" exist="<<(QFileInfo::exists(path)?1:0)<<std::endl;
+            }catch(const std::exception& e){std::cout<<"PARAMEXPORT error="<<e.what()<<std::endl;}
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="fix-csv-records"){
+        auto* panel=GetModule("Gap");
+        if(!panel)return false;
+        const auto path=QString("E:/qt-ui/temp/screenshots/modes/fix-posecsv/fix-csv-records.csv");
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile::remove(path);
+        m_stateReady=false;
+        auto* timer=new QTimer(this);timer->setObjectName("fixCsvRecordsPoll");timer->setInterval(800);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,path]{
+            panel->Observe();
+            if(panel->GetHasPending())return;
+            if(!panel->GetObservedState().value("hasResult").toBool()){
+                if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
+                return;
+            }
+            QString error;
+            const bool ok=ExportTestRecords(path,"csv",error);
+            std::cout<<"RECORDEXPORT case ok="<<(ok?1:0)<<" exist="<<(QFileInfo::exists(path)?1:0)
+                     <<" error="<<error.toStdString()<<std::endl;
+            timer->stop();timer->deleteLater();m_stateReady=true;
+        });
+        timer->start();
+        QTimer::singleShot(300000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
+    if(state.startsWith("report-") || state.startsWith("fix3-report-") || state.startsWith("fix-report-")){
+        auto* gap=GetModule("Gap");
+        auto* part=GetModule("Part");
+        if(!gap || !m_resultsPage)return false;
+        const QString key=state.startsWith("fix3-report-")?QString("report-")+state.mid(12):state;
+        const bool twoResults=key=="report-two-first" || key=="report-two-second";
+        if(twoResults && !part)return false;
+        m_stateReady=false;
+        auto phase=std::make_shared<int>(0);
+        auto partSent=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("reportEvidencePoll");timer->setInterval(700);
+        connect(timer,&QTimer::timeout,this,[this,gap,part,timer,phase,partSent,key,twoResults]{
+            const auto records=m_records.GetRecords()["records"].toArray();
+            const auto done=[&](const char* module){
+                for(const auto& value:records){const auto r=value.toObject();if(r["module"]==module&&r["action"]=="Start"
+                        &&r["isTerminal"].toBool()&&!r["result"].toObject().isEmpty())return true;}
+                return false;};
+            const bool gapDone=done("Gap"), partDone=done("Part");
+            // 计算在孔隙页激活时提交，避免结果页停留导致 Host 交互未收口而拒绝。
+            if(*phase==0){NavigateTo("gap");
+                if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
+                else gap->SendBusinessAction("Start",true);
+                ++*phase;return;}
+            if(!gapDone && *phase<600){++*phase;return;}
+            if(twoResults && !partDone && *phase<1200){
+                if(!*partSent){NavigateTo("part");
+                    if(auto* run=findChild<QPushButton*>("part-start"))run->click();
+                    else part->SendBusinessAction("Start",true);
+                    *partSent=true;}
+                ++*phase;return;
+            }
+            timer->stop();timer->deleteLater();
+            NavigateTo("results");
+            RefreshReportEntries();
+            // 统计完成与记录可见之间可能有短延迟；等结果条目齐全后再选择/导出。
+            auto* retry=new QTimer(this);retry->setObjectName("reportEntryRetry");retry->setInterval(400);
+            auto attempts=std::make_shared<int>(0);
+            const int needed=twoResults?3:2;
+            connect(retry,&QTimer::timeout,this,[this,retry,attempts,key,twoResults,needed]{
+                RefreshReportEntries();
+                auto* combo=m_resultsPage->findChild<QComboBox*>("right-show-results");
+                if(combo && combo->count()<needed && ++*attempts<60)return;
+                retry->stop();retry->deleteLater();
+                if(combo && combo->count()>1)combo->setCurrentIndex(twoResults && key=="report-two-second" ? 2 : 1);
+                if(key=="fix-report-html" || key.startsWith("fix-report-csv") || key=="fix-report-format-switch"){
+                    auto* formatCombo=m_resultsPage->findChild<QComboBox*>("report-format");
+                    auto* name=m_resultsPage->findChild<QLineEdit*>("report-name");
+                    const auto setFormat=[&](const QString& id){
+                        const int index=formatCombo?formatCombo->findData(id):-1;
+                        if(formatCombo&&index>=0)formatCombo->setCurrentIndex(index);
+                        std::cout<<"FIXREPORT format="<<(formatCombo?formatCombo->currentData().toString().toStdString():std::string())
+                                 <<" name="<<(name?name->text().toStdString():std::string())<<std::endl;
+                    };
+                    if(key=="fix-report-format-switch"){
+                        setFormat("csv");
+                        setFormat("html");
+                    }else{
+                        const bool csv=key!="fix-report-html";
+                        setFormat(csv?"csv":"html");
+                        if(key=="fix-report-csv-partial"){
+                            if(auto* check=m_resultsPage->findChild<QCheckBox*>("report-include-parameters"))check->setChecked(false);
+                            if(auto* check=m_resultsPage->findChild<QCheckBox*>("report-include-view"))check->setChecked(false);
+                        }
+                        if(key=="fix-report-csv-results-params")
+                            if(auto* check=m_resultsPage->findChild<QCheckBox*>("report-include-view"))check->setChecked(false);
+                        const auto dirPath=QString("E:/qt-ui/temp/screenshots/modes/fix-posecsv");
+                        QDir().mkpath(dirPath);
+                        const auto exportPath=QString("%1/%2.%3").arg(dirPath).arg(key).arg(csv?"csv":"html");
+                        QFile::remove(exportPath);
+                        if(name){name->setToolTip(exportPath);name->setText(QFileInfo(exportPath).fileName());}
+                        UpdateReportExportState();
+                        if(auto* button=m_resultsPage->findChild<QPushButton*>("report-export"))button->click();
+                        std::cout<<"FIXREPORT export exist="<<(QFileInfo::exists(exportPath)?1:0)
+                                 <<" path="<<exportPath.toStdString()<<std::endl;
+                    }
+                }
+                if(key=="report-export" || key=="report-export-fail" || key=="report-export-no-source"
+                    || key=="fix-report-format-invalid"){
+                    if(key=="report-export-no-source")
+                        if(auto* check=m_resultsPage->findChild<QCheckBox*>("report-include-view"))check->setChecked(false);
+                    const auto dirPath=QString("E:/qt-ui/temp/screenshots/modes/mode5/export");
+                    QDir().mkpath(dirPath);
+                    const auto path=key=="report-export"
+                        ? QString("%1/report-%2x%3.html").arg(dirPath).arg(width()).arg(height())
+                        : key=="report-export-no-source"
+                        ? QString("%1/report-nosource-%2x%3.html").arg(dirPath).arg(width()).arg(height())
+                        : key=="fix-report-format-invalid"
+                        ? QString("%1/report-invalid-format-%2x%3.html").arg(dirPath).arg(width()).arg(height())
+                        : QString("%1/no-such-dir/report.html").arg(dirPath);
+                    if(key=="fix-report-format-invalid"){
+                        QFile::remove(path);
+                        // 模拟下拉里的不受支持格式：验证导出读取该值并拒绝，而不是按 HTML 落盘。
+                        if(auto* format=m_resultsPage->findChild<QComboBox*>("report-format"))
+                            format->setItemData(format->currentIndex(),QString("pdf"));
+                    }
+                    if(auto* name=m_resultsPage->findChild<QLineEdit*>("report-name")){
+                        name->setToolTip(path);name->setText(QFileInfo(path).fileName());
+                    }
+                    if(auto* button=m_resultsPage->findChild<QPushButton*>("report-export"))button->click();
+                    if(key=="fix-report-format-invalid"){
+                        std::cout<<"FIXREPORT invalid-format file-exists="
+                                 <<(QFileInfo::exists(path)?1:0)<<std::endl;
+                    }
+                }
+                if(key=="report-collapse"){
+                    if(auto* toggle=findChild<QToolButton*>("reportWorkspacePlan"))toggle->setChecked(true);
+                }
+                QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
+            });
+            retry->start();
+        });
+        timer->start();
+        return true;
+    }
+    if(state=="view-split"){SetViewLayout(0);return true;}    if(state=="view-reset"){ResetLayout();return true;}
+    if(state=="view-lock"){if(m_lockAction)m_lockAction->setChecked(true);return m_lockAction!=nullptr;}
+    if(state=="tf-default" || state=="tf-add" || state=="tf-delete" || state=="tf-drag"
+        || state=="tf-invalid" || state=="tf-reopen" || state=="tf-histogram" || state=="tf-histogram-drag"
+        || state=="tf-keys"){
+        auto* view=GetModule("View");
+        if(!view){
+            // 数据已激活但模块可能仍在构建；稍后重试同一状态，避免截图在窗口创建前发生。
+            m_stateReady=false;
+            QTimer::singleShot(300,this,[this,state]{
+                if(GetModule("View"))ApplyState(state);else m_stateReady=true;
+            });
+            return true;
+        }
+        // 先切体渲染并等后端状态生效，再读 appliedTransfer/打开窗口，避免直方图仍按 ISO 模式标线。
+        if(auto* page=m_pageById.value("display"))
+            if(auto* button=page->findChild<QAbstractButton*>("display-mode-Volume"))
+                if(!button->isChecked())button->click();
+        m_stateReady=false;
+        const auto perform=[this,state]{
+            OpenTransferEditor();
+            if(!m_transferEditor){m_stateReady=true;return;}
+            if(state=="tf-add"){
+                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-color"))button->click();
+                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-opacity"))button->click();
+                std::cout<<"TFADD model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            }else if(state=="tf-delete"){
+                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-opacity-mode"))button->click();
+                m_transferEditor->SelectNodeByKey("transfer:opacity:1");
+                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-delete-node"))button->click();
+                std::cout<<"TFDELETE model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            }else if(state=="tf-drag"){
+                m_transferEditor->SelectNodeByKey("transfer:opacity:1");
+                const auto model=m_transferEditor->GetModel();
+                const auto before=model["opacities"].toArray();
+                const double oldScalar=before.size()>1?before[1].toArray()[0].toDouble():0.0;
+                const double oldAlpha=before.size()>1?before[1].toArray()[1].toDouble():0.0;
+                auto low=oldScalar,high=oldScalar;
+                for(const auto* key:{"colors","opacities"})
+                    for(const auto& value:model[QString::fromLatin1(key)].toArray()){
+                        const auto node=value.toArray();
+                        if(node.isEmpty())continue;
+                        low=std::min(low,node[0].toDouble());high=std::max(high,node[0].toDouble());
+                    }
+                if(high<=low)high=low+1;
+                auto* rails=m_transferEditor->findChild<QWidget*>("tf-rails");
+                if(rails){
+                    // 进程内鼠标事件：X 拖动改 scalar，Y 同时偏移用于证明只改横轴。
+                    const int x=24+qRound((oldScalar-low)/(high-low)*(rails->width()-48));
+                    const int y=148;
+                    const int target=std::min(rails->width()-24,x+30);
+                    QMouseEvent press(QEvent::MouseButtonPress,QPointF(x,y),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(rails,&press);
+                    QMouseEvent move(QEvent::MouseMove,QPointF(target,y+40),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(rails,&move);
+                    QMouseEvent release(QEvent::MouseButtonRelease,QPointF(target,y+40),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(rails,&release);
+                }
+                const auto after=m_transferEditor->GetModel()["opacities"].toArray();
+                const double newScalar=after.size()>1?after[1].toArray()[0].toDouble():0.0;
+                const double newAlpha=after.size()>1?after[1].toArray()[1].toDouble():0.0;
+                std::cout<<"TFDRAG key=transfer:opacity:1 old="<<oldScalar<<" new="<<newScalar
+                         <<" alphaBefore="<<oldAlpha<<" alphaAfter="<<newAlpha
+                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            }else if(state=="tf-invalid"){
+                if(auto* scalar=m_transferEditor->findChild<QLineEdit*>("tf-node-scalar"))scalar->setText("abc");
+                std::cout<<"TFINVALID model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            }else if(state=="tf-reopen"){
+                auto* instance=m_transferEditor;
+                const auto before=QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact);
+                m_transferEditor->hide();
+                OpenTransferEditor();
+                const auto after=QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact);
+                std::cout<<"TFREOPEN same="<<(before==after?1:0)
+                         <<" sameInstance="<<(m_transferEditor==instance?1:0)<<" model="<<after.toStdString()<<std::endl;
+            }else if(state=="tf-histogram"){
+                m_transferEditor->SelectNodeByKey("transfer:opacity:1");
+                ShowHistogram();
+                if(auto* viewPanel=GetModule("View"))viewPanel->RefreshGrayStatistics();
+                std::cout<<"TFHIST selected="<<m_transferEditor->SelectedKey().toStdString()<<std::endl;
+            }else if(state=="tf-keys"){
+                m_transferEditor->SelectNodeByKey("transfer:opacity:1");
+                auto* rails=m_transferEditor->findChild<QWidget*>("tf-rails");
+                if(rails){
+                    rails->setFocus();
+                    for(const auto key:{Qt::Key_Right,Qt::Key_PageDown}){
+                        QKeyEvent press(QEvent::KeyPress,key,Qt::NoModifier);
+                        QCoreApplication::sendEvent(rails,&press);
+                        QKeyEvent release(QEvent::KeyRelease,key,Qt::NoModifier);
+                        QCoreApplication::sendEvent(rails,&release);
+                    }
+                }
+                std::cout<<"TFKEYS selected="<<m_transferEditor->SelectedKey().toStdString()
+                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            }else if(state=="tf-histogram-drag"){
+                std::cout<<"TFHISTDRAG begin"<<std::endl;
+                m_transferEditor->SelectNodeByKey("transfer:opacity:1");
+                ShowHistogram();
+                auto* viewPanel=GetModule("View");
+                if(viewPanel){
+                    viewPanel->Observe();
+                    viewPanel->RefreshGrayStatistics();
+                    const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+                    const double low=input?input->scalarRange[0]:0.0,high=input?input->scalarRange[1]:1.0;
+                    auto* stats=viewPanel->GetGrayStatisticsWidget();
+                    if(stats && stats->onMarker)stats->onMarker("transfer:opacity:1",low+(high-low)*0.70);
+                    viewPanel->RefreshGrayStatistics();
+                }
+                std::cout<<"TFHISTDRAG selected="<<m_transferEditor->SelectedKey().toStdString()
+                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                // 等直方图按新值重算后再截图，并保持窗口在最前。
+                QTimer::singleShot(1500,this,[this]{
+                    if(m_transferEditor){m_transferEditor->show();m_transferEditor->raise();m_transferEditor->activateWindow();}
+                    m_stateReady=true;
+                });
+                return;
+            }
+            if(m_transferEditor){m_transferEditor->show();m_transferEditor->raise();}
+            m_stateReady=true;
+        };
+        auto* wait=new QTimer(this);wait->setObjectName("tfModePoll");wait->setInterval(300);
+        auto attempts=std::make_shared<int>(0);
+        connect(wait,&QTimer::timeout,this,[this,view,wait,attempts,perform]{
+            view->Observe();
+            const auto mode=view->GetObservedState()["displayModeName"].toString();
+            if(mode.contains("Volume") || ++*attempts>=26){
+                wait->stop();wait->deleteLater();perform();
+            }
+        });
+        wait->start();
+        return true;
+    }
+    if(state.startsWith("view-layout-")){
+        auto rest=state.mid(QString("view-layout-").size());
+        const bool drag=rest.endsWith("-drag");if(drag)rest.chop(5);
+        // 组合态：view-layout-<n>-active-<i> 同时设置布局与活动视图。
+        int active=-1;
+        const auto activeAt=rest.indexOf("-active-");
+        if(activeAt>=0){active=rest.mid(activeAt+QString("-active-").size()).toInt();rest=rest.left(activeAt);}
+        SetViewLayout(rest.toInt());
+        if(active>=0)SetActiveView(active);
+        if(drag)QTimer::singleShot(200,this,[this]{DragViewSplitters();});
+        return true;
+    }
+    if(state.startsWith("active-view-")){SetActiveView(state.mid(QString("active-view-").size()).toInt());return true;}
+    return false;
 }
 TestWindow::~TestWindow()
 {
     SaveLayout();
-    // 正常路径只在 Stop 成功后进入析构；页面先于运行记录/工作流成员销毁。
     m_isClosing = true;
-    m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};
-    const QSignalBlocker pagesBlocker(m_pages), workspaceBlocker(m_workspaceTabs), featureBlocker(m_featureTabs);
+    if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
+    const QSignalBlocker pagesBlocker(m_pages);
     for (auto* module : m_modules) delete module;
     m_modules.clear();
 }
@@ -779,7 +3153,6 @@ void TestWindow::BuildSession()
     QElapsedTimer startup;startup.start();m_operationState->repaint();
     if (m_isReady || m_isClosing) return;
     try {
-        // 每一阶段返回事件循环；不在构造途中 processEvents，也不允许 Stop 后续接初始化。
         if(m_buildPhase==0){
         HostSessionConfig config;
         const HostRenderViewRole roles[]{HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice, HostRenderViewRole::FrontBackSlice, HostRenderViewRole::LeftRightSlice};
@@ -788,7 +3161,8 @@ void TestWindow::BuildSession()
             const auto& target = m_views[index];
             HostRenderViewConfig view; view.id = target.id.toStdString(); view.role = roles[index];
             view.renderWindow = target.window; view.window.viewInit.viewMode = modes[index];
-            view.window.isAxesVisible = index == 0;
+            // 方向轴属于数据相关叠加：空态和载入后都按“显示三维坐标轴”默认值（不勾选）保持关闭。
+            view.window.isAxesVisible = false;
             config.renderViews.push_back(std::move(view));
         }
         m_pump.SetConfig(config);
@@ -798,6 +3172,19 @@ void TestWindow::BuildSession()
         }
         if(m_buildPhase==1){
         m_modules = BuildModules({m_runtime, m_workflow, m_records}, m_pages);
+        // 其它页的直方图“显示 ISO”标线复用显示页当前视图的已应用阈值和 Set 链。
+        m_workflow.getDisplayIso=[this]() -> std::optional<double> {
+            const auto session=GetSession();
+            auto* view=GetModule("View");
+            if(!session || !view)return std::nullopt;
+            QString viewId="primary-3d";
+            if(auto* editor=view->GetParameterEditor("Set"))
+                if(auto* field=editor->GetField("viewId")){const auto id=field->GetValue().toString();if(!id.isEmpty())viewId=id;}
+            const auto state=session->GetRenderViewState({viewId.toStdString()});
+            if(!state || (state->viewMode!=HostRenderMode::IsoSurface && state->viewMode!=HostRenderMode::CompositeIsoSurface))return std::nullopt;
+            return state->isoThreshold;
+        };
+        m_workflow.applyDisplayIso=[this](double value){if(auto* view=GetModule("View"))view->ApplyDisplayIso(value);};
         m_startupTimings["modulesMs"]=startup.elapsed();m_buildPhase=2;QTimer::singleShot(10,this,[this]{BuildSession();});return;
         }
         if (m_workflow.resources.hasExplicitWorkingLimit)
@@ -807,17 +3194,36 @@ void TestWindow::BuildSession()
         for (auto* page : m_modules) {
             m_browsers->addWidget(page->GetBrowser());
             m_statisticsPages->addWidget(page->GetStatisticsWidget());m_grayPages->addWidget(page->GetGrayStatisticsWidget());
-            page->GetStatisticsWidget()->SetCompact(false);page->GetGrayStatisticsWidget()->SetCompact(true);m_pages->addWidget(page);
+            page->GetStatisticsWidget()->SetCompact(false);page->GetGrayStatisticsWidget()->SetCompact(true);
+            // 可见参数区只呈现原型页；内部模块标识与动作分派保持不变。
+            const auto pageId=PrototypePageId(page->GetName());
+            auto* prototype=BuildPrototypePage(pageId,page,m_pages);
+            prototype->onViewVisible=[this](const QString& viewId,bool visible){
+                for(auto& view:m_views)if(view.id==viewId){view.frame->setVisible(visible);break;}
+                m_pump.SetVisible();
+            };
+            prototype->onSliceViewsVisible=[this](bool visible){
+                for(auto& view:m_views)if(view.id!="primary-3d")view.frame->setVisible(visible);
+                m_pump.SetVisible();
+            };
+            m_pageById.insert(pageId,prototype);
+            m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
             if(page->GetActions().contains(firstTools.value(page->GetName())))page->SetInitialAction(firstTools.value(page->GetName()));
             page->onMessage = [this,page](const QString& message) {
                 AppendLog(message,page->GetDisplayName());m_feedbackText=message;
-                // 选操作时的通用说明已在帮助中；固定反馈区保留业务结果与需要处理的提示。
                 const auto action=page->GetCurrentAction();const auto description=GetActionDescription(page->GetName(),action);
                 const auto prefix=page->GetDisplayName()+" · ";
                 if(message!=prefix+description && message!=prefix+GetActionText(page->GetName(),action)+" ｜ "+description)
                     page->SetFeedback(message);
             };
+            // 直方图标线拖动等非表单途径改了草稿后，把新值回填到当前原型页字段。
+            page->onDraftChanged = [this,page] {
+                if(auto* active=ActivePage()) if(active->GetPanel()==page) active->ReloadFromPanel();
+            };
+            if(pageId=="import")
+                if(auto* run=prototype->findChild<QPushButton*>("import-action"))
+                    connect(run,&QPushButton::clicked,this,[this]{m_importAutoActivate=true;});
         }
         m_workflow.onCopyParameters = [this](const QString& module, const QString& action, const QJsonObject& patch) {
             auto* page = GetModule(module);
@@ -828,7 +3234,7 @@ void TestWindow::BuildSession()
             auto* page = GetModule(module);
             if (!page || !page->GetActions().contains(action)) { AppendLog("当前构建未启用目标步骤：" + GetModuleText(module)); return; }
             try {
-                page->SetParameterPatch(action, patch); m_pages->setCurrentWidget(page);
+                page->SetParameterPatch(action, patch); NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();
                 if (page->GetName() == "Part" && patch["target"].isObject()) {
                     page->SelectPartTarget(patch["target"].toObject());
                     page->SelectAction(action);
@@ -840,12 +3246,19 @@ void TestWindow::BuildSession()
             const auto* page = GetModule(module); return page && page->GetActions().contains(action);
         };
         m_workflow.onShowStatistics=[this](const QString& module) {
-            if(auto* page=GetModule(module)){m_pages->setCurrentWidget(page);m_showStatistics->setChecked(true);m_resultDock->show();m_resultDock->raise();m_resultTabs->setCurrentIndex(0);page->RefreshStatistics();}
+            NavigateTo(module);
+            ShowStatisticsWindow();
         };
-        m_workflow.onShowHistogram=[this](const QString& module){if(auto* page=GetModule(module))m_pages->setCurrentWidget(page);ShowHistogram();};
-        m_workflow.ensureCropViews=[this]{m_viewsVisible=true;for(const auto& view:m_views)view.dock->show();m_pump.SetVisible();};
-        if(m_hadSavedLayout)if(auto* saved=GetModule(m_savedModule))m_pages->setCurrentWidget(saved);
-        m_isReady = true; m_openVolume->setEnabled(true);m_startupFeedback->hide(); SyncNavigation();
+        m_workflow.onShowHistogram=[this](const QString& module){NavigateTo(module);ShowHistogram();};
+        m_workflow.ensureCropViews=[this]{m_viewsVisible=true;if(m_viewGrid)m_viewGrid->show();m_pump.SetVisible();};
+        if(m_hadSavedLayout){
+            NavigateTo(m_savedModule);
+        }
+        m_isReady = true; m_openVolume->setEnabled(true);m_startupFeedback->hide();
+        // 启动后焦点落在中央视图区，避免顶栏按钮出现原型中没有的焦点框。
+        if(m_viewGrid)m_viewGrid->setFocus();
+        if(!m_hadSavedLayout)NavigateTo("display");
+        SyncNavigation();
         if (auto* data = GetModule("Data")) data->SelectAction("Load");
         QStringList enabled;
         for (auto* page : m_modules) if (!page->GetActions().isEmpty()) enabled.append(page->GetDisplayName());
@@ -859,12 +3272,11 @@ void TestWindow::BuildSession()
 }
 ModulePanel* TestWindow::GetModule(const QString& name) const
 {
-    // 保留已有自动化用例的模块标识；界面与新记录统一使用零件业务页。
     const auto resolved = name == "PartEdit" ? QString("Part") : name;
     for (auto* module : m_modules) if (module->GetName() == resolved) return module;
     return nullptr;
 }
-void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;for(int i=0;i<static_cast<int>(m_views.size());++i)m_views[i].dock->setVisible(visible&&(m_viewLayoutMode!="ThreeDOnly"||i==0));m_pump.SetVisible();}
+void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);m_pump.SetVisible();}
 bool TestWindow::StopSession()
 {
     m_responseStep="Session.Stop";
@@ -872,7 +3284,6 @@ bool TestWindow::StopSession()
     if(!m_isClosing)SaveLayout();m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false); m_workflow.Stop(); m_pump.Stop();
     if(!m_report->CancelTasks(true)) { ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。"); return false; }
-    // 原生报告和分页目录持有正式结果，须先释放才能退休其 OwnerRetirement 作用域。
     for(const auto& id:m_report->GetReportIds())m_report->RemoveReport(id);
     bool readsPending=false;
     for(auto* module:m_modules) {
@@ -880,7 +3291,6 @@ bool TestWindow::StopSession()
         if(module->onSessionClosing)module->onSessionClosing();
         readsPending=readsPending || module->property("readTasksBusy").toBool();
     }
-    // 读取的所属线程定时器先交付唯一终态，再停止 Host 和其余未完成记录。
     if(readsPending) { ShowMessage("正在结束读取任务，请稍候再关闭。"); return false; }
     const auto session = m_runtime.GetSession();
     const auto current = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
@@ -888,7 +3298,7 @@ bool TestWindow::StopSession()
     m_records.StopPending(current);
     for (auto& view : m_views) view.widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
     if (m_isReady) AppendLog("测试会话已停止。");
-    m_isReady = false; m_renderMode->setEnabled(false);
+    m_isReady = false;m_renderMode->setEnabled(false);
     SampleResponse();m_responseTimer.stop();
     return true;
 }
@@ -897,7 +3307,6 @@ void TestWindow::closeEvent(QCloseEvent* event)
     if (StopSession()) event->accept();
     else {
         event->ignore();
-        // 仅退出当前调用栈后重试一次；持续失败交给用户再次关闭，不保留周期重试。
         if (!m_closeRetryQueued) {
             m_closeRetryQueued = true;
             QMetaObject::invokeMethod(this, [this] {
@@ -908,27 +3317,23 @@ void TestWindow::closeEvent(QCloseEvent* event)
         }
     }
 }
-void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);m_pump.SetVisible();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
+void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);m_pump.SetVisible();UpdateActiveLines();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
 void TestWindow::resizeEvent(QResizeEvent* event)
 {
-    QMainWindow::resizeEvent(event);if(!m_steps)return;
-    const QStringList full{"数据准备","表面测定","ROI·裁剪","分析测量","结果"},compact{"数据","表面","区域","分析","结果"};
-    const auto scale=std::max(1.,m_steps->font().pixelSize()/16.);
-    for(int i=0;i<m_steps->count();++i){m_steps->setTabText(i,width()<1100*scale?compact[i]:full[i]);m_steps->setTabToolTip(i,full[i]);}
-    if(auto* button=findChild<QToolButton*>("windowLayoutMenu"))button->setText(width()>=1400*scale?"窗口与布局":"窗口");
-    if(auto* button=findChild<QToolButton*>("testTools"))button->setText(width()>=1400*scale?"测试工具":"测试");
-    if(m_operationState)m_operationState->setFixedWidth(width()<1100*scale?static_cast<int>(52*scale):static_cast<int>(76*scale));
+    QMainWindow::resizeEvent(event);
+    UpdateActiveLines();
 }
 bool TestWindow::eventFilter(QObject* watched, QEvent* event)
 {
-    if(watched->objectName()=="viewHeader"&&(event->type()==QEvent::Resize||event->type()==QEvent::PaletteChange)){
-        auto* header=static_cast<QWidget*>(watched);const auto scale=std::max(1.,header->font().pixelSize()/16.);
-        // 窄停靠窗保留角色标题与鼠标拖动区；呈现方式仍可从“显示与导航”的同一属性修改。
-        if(m_renderMode&&m_renderMode->parentWidget()==header)m_renderMode->setVisible(header->width()>=220*scale);
-        if(event->type()==QEvent::PaletteChange)for(auto* button:header->findChildren<QAbstractButton*>())button->setIcon(qobject_cast<QPushButton*>(button)?GetFitViewIcon():GetCloseDockIcon());
+    // 点击/聚焦视图切换活动视图蓝线；视图尺寸变化时同步边框绘制。
+    for(int index=0;index<m_views.size();++index){
+        if((watched==m_views[index].widget || watched==m_views[index].frame)
+            && (event->type()==QEvent::MouseButtonPress || event->type()==QEvent::FocusIn))SetActiveView(index);
+        if(watched==m_views[index].frame && (event->type()==QEvent::Resize || event->type()==QEvent::Show || event->type()==QEvent::Paint))UpdateActiveLines();
     }
+    if(auto* dock=qobject_cast<QDockWidget*>(watched))
+        if(event->type()==QEvent::Show||event->type()==QEvent::Polish)ConfigureDockTitleButtons(dock);
     if(m_layoutReady&&!m_restoringLayout&&!m_isClosing&&(event->type()==QEvent::Move||event->type()==QEvent::Resize))m_layoutTimer.start();
-    // 原生鼠标/键盘仍仅走 QVTK；失焦只发送 SDK 生命周期取消。
     if (m_isReady && !m_isClosing && (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide)) {
         const auto session = m_runtime.GetSession();
         const auto endpoint = session ? session->GetInputEndpoint() : nullptr;
@@ -959,9 +3364,2439 @@ void TestWindow::SetInputFile(const QString& path)
     const QFileInfo file(path);
     if (!file.isFile()) { AppendLog("请选择存在的体数据文件。");ShowMessage("请选择存在的体数据文件。"); return; }
     try {
-        m_pages->setCurrentWidget(panel);
+        NavigateTo("Data");
         panel->SetParameterPatch("Load", {{"filePath", file.absoluteFilePath()}});
+        if(auto* active=ActivePage())if(active->GetPanel()==panel)active->ReloadFromPanel();
         AppendLog("已选择体数据：" + file.absoluteFilePath() + "。请核对尺寸、间距等参数后点击“加载体数据”。");ShowMessage("已选择体数据，请核对尺寸与间距后加载。");
     } catch (const std::exception& error) { AppendLog("选择文件失败：" + QString::fromUtf8(error.what()));ShowMessage("选择文件失败："+QString::fromUtf8(error.what())); }
 }
+// 测试钩子：以进程内鼠标事件顺序覆盖 12 个原型页，逐步落 PNG/LOG，并在报告页导出各结果。
+void TestWindow::RunClickChain(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QElapsedTimer stepClock;
+    QString stepName;
+    QStringList stepLines;
+
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitUntil = [&pump](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(50);
+        }
+        return predicate();
+    };
+    const auto note = [&](const QString& text) { stepLines << text; };
+    const auto flushStep = [&]() {
+        if (stepName.isEmpty()) return;
+        QFile file(dir.filePath(stepName + ".log"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << stepLines.join('\n') << '\n';
+        }
+        std::cout << "STEP " << stepName.toStdString() << '\n' << stepLines.join('\n').toStdString() << std::endl;
+        stepLines.clear();
+        stepName.clear();
+    };
+    const auto beginStep = [&](const QString& name) { flushStep(); stepName = name; stepClock.restart(); };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        const auto pixmap = grab();
+        const auto path = dir.filePath(name + "--1830x980.png");
+        const bool saved = pixmap.save(path);
+        note(QString("SHOT path=%1 saved=%2 size=%3x%4").arg(path).arg(saved ? 1 : 0).arg(pixmap.width()).arg(pixmap.height()));
+        std::cout << "CHAIN_SHOT " << path.toStdString() << " saved=" << (saved ? 1 : 0) << std::endl;
+    };
+    const auto finishStep = [&](const QString& shotName) {
+        if (!shotName.isEmpty()) shot(shotName);
+        note(QString("STEP_SECONDS %1").arg(stepClock.elapsed() / 1000.0, 0, 'f', 1));
+        flushStep();
+    };
+    const auto sendMouse = [](QWidget* receiver, QEvent::Type type, const QPoint& global, Qt::MouseButtons buttons, Qt::MouseButton button) {
+        if (!receiver) return;
+        QMouseEvent event(type, receiver->mapFromGlobal(global), global, button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(receiver, &event);
+        QCoreApplication::processEvents();
+    };
+    const auto clickGlobal = [&](QWidget* top, const QPoint& global) {
+        auto* topWindow = top ? top->window() : nullptr;
+        if (!topWindow) { note("CLICK window=null"); return false; }
+        QWidget* hit = topWindow->childAt(topWindow->mapFromGlobal(global));
+        note(QString("CLICK global=%1,%2 window=%3 hit=%4")
+            .arg(global.x()).arg(global.y())
+            .arg(topWindow == this ? QString("main")
+                : (topWindow->objectName().isEmpty() ? QString("popup") : topWindow->objectName()))
+            .arg(hit ? (hit->objectName().isEmpty() ? QString(hit->metaObject()->className()) : hit->objectName()) : QString("none")));
+        QWidget* receiver = hit ? hit : topWindow;
+        sendMouse(receiver, QEvent::MouseButtonPress, global, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(receiver, QEvent::MouseButtonRelease, global, Qt::NoButton, Qt::LeftButton);
+        return true;
+    };
+    const auto clickWidget = [&](QWidget* target) {
+        if (!target) { note("CLICK target=null"); return false; }
+        note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4")
+            .arg(target->objectName()).arg(target->metaObject()->className())
+            .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
+        return clickGlobal(target, target->mapToGlobal(target->rect().center()));
+    };
+    const auto typeInto = [&](const QString& id, const QString& text) {
+        auto* edit = findChild<QLineEdit*>(id);
+        if (!edit) { note("TYPE missing " + id); return false; }
+        clickWidget(edit);
+        edit->setText(text);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        QCoreApplication::processEvents();
+        note(QString("TYPE id=%1 text=%2").arg(id).arg(text));
+        return true;
+    };
+    const auto navigate = [&](const QString& modeObject, const QString& navObject) {
+        auto* button = findChild<QToolButton*>(modeObject);
+        if (!button) { note("NAV missing button " + modeObject); return false; }
+        auto* menu = button->menu();
+        if (!menu) {
+            clickWidget(button);
+        } else {
+            QAction* action = nullptr;
+            for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
+            if (!action) { note("NAV missing action " + navObject); return false; }
+            note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4 menu-popup")
+                .arg(button->objectName()).arg(button->metaObject()->className())
+                .arg(button->isEnabled() ? 1 : 0).arg(button->isVisible() ? 1 : 0));
+            // InstantPopup 的 QToolButton 按下会进入 QMenu::exec() 嵌套事件循环；直接 sendEvent 会阻塞。
+            // 这里投递按下事件，待菜单弹出后由定时器点击菜单项并关闭菜单。
+            const QPoint center = button->mapToGlobal(button->rect().center());
+            QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
+                button->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+            QTimer::singleShot(300, this, [menu, action] {
+                if (!menu->isVisible()) { action->trigger(); return; }
+                const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+                QWidget* hit = menu->childAt(menu->mapFromGlobal(global));
+                QWidget* receiver = hit ? hit : menu;
+                QMouseEvent pressEvent(QEvent::MouseButtonPress, receiver->mapFromGlobal(global), global,
+                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(receiver, &pressEvent);
+                QMouseEvent releaseEvent(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global), global,
+                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(receiver, &releaseEvent);
+            });
+            pump(1200);
+            if (menu->isVisible()) menu->hide();
+            note(QString("NAV menu-closed=%1").arg(menu->isVisible() ? 0 : 1));
+        }
+        pump(800);
+        return true;
+    };
+    const auto toggleCheck = [&](QCheckBox* check, bool desired) {
+        if (!check) { note("CHECKBOX missing"); return false; }
+        const bool before = check->isChecked();
+        clickWidget(check);
+        pump(150);
+        bool after = check->isChecked();
+        if (after != desired) {
+            // 直投鼠标事件未触发切换时改用按钮自身 click()（测试钩子），并记录该差异。
+            check->click();
+            pump(100);
+            after = check->isChecked();
+            note(QString("CHECKBOX fallback=%1 %2").arg(after == desired ? 1 : 0).arg(check->objectName()));
+        }
+        note(QString("CHECKBOX %1 before=%2 after=%3 desired=%4")
+            .arg(check->objectName()).arg(before ? 1 : 0).arg(after ? 1 : 0).arg(desired ? 1 : 0));
+        return after == desired;
+    };
+    const auto noteStatus = [&](const QString& label) {
+        auto* status = findChild<QLabel*>("prototypeStatus");
+        note(QString("STATUS %1 %2").arg(label, status ? status->text() : QString("missing")));
+    };
+    const auto activePageId = [this]() { auto* page = ActivePage(); return page ? page->GetPageId() : QString(); };
+    const auto waitPage = [&](const QString& id) {
+        const bool ok = waitUntil([&]() { return activePageId() == id; }, 8000);
+        note(QString("PAGE expect=%1 actual=%2 ok=%3").arg(id, activePageId()).arg(ok ? 1 : 0));
+        return ok;
+    };
+    const auto clickGroupToggle = [&](const QString& pageId, const QString& title) {
+        auto* page = findChild<QWidget*>("prototypePage_" + pageId);
+        if (!page) { note("GROUP missing page " + pageId); return false; }
+        for (auto* toggle : page->findChildren<QToolButton*>("prototypeGroupToggle")) {
+            if (!toggle->text().contains(title) || !toggle->isVisible()) continue;
+            clickWidget(toggle);
+            pump(300);
+            note(QString("GROUP title=%1 checked=%2").arg(title).arg(toggle->isChecked() ? 1 : 0));
+            return true;
+        }
+        note("GROUP toggle not found " + title);
+        return false;
+    };
+    const auto dragRange = [&](const QString& id, double value) {
+        auto* slider = findChild<QSlider*>(id + "-slider");
+        if (!slider || !slider->isVisible()) { note("DRAG missing/hidden " + id); return false; }
+        const double low = slider->property("rangeMin").toDouble();
+        const double high = slider->property("rangeMax").toDouble();
+        if (!(high > low)) { note("DRAG range invalid " + id); return false; }
+        const int target = qBound(0, qRound((value - low) / (high - low) * 10000.0), 10000);
+        const int handle = style()->pixelMetric(QStyle::PM_SliderLength, nullptr, slider);
+        const int span = std::max(1, slider->width() - handle);
+        const auto posFor = [&](int position) {
+            return QPoint(QStyle::sliderPositionFromValue(0, 10000, position, span) + handle / 2, slider->height() / 2);
+        };
+        const auto from = slider->mapToGlobal(posFor(slider->value()));
+        const auto to = slider->mapToGlobal(posFor(target));
+        note(QString("DRAG id=%1 value=%2 slider=%3..%4 from=%5,%6 to=%7,%8")
+            .arg(id).arg(value).arg(slider->value()).arg(target)
+            .arg(from.x()).arg(from.y()).arg(to.x()).arg(to.y()));
+        sendMouse(slider, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+        constexpr int steps = 10;
+        for (int index = 1; index <= steps; ++index) {
+            sendMouse(slider, QEvent::MouseMove, from + (to - from) * index / steps, Qt::LeftButton, Qt::NoButton);
+            QThread::msleep(15);
+        }
+        sendMouse(slider, QEvent::MouseButtonRelease, to, Qt::NoButton, Qt::LeftButton);
+        pump(200);
+        if (auto* edit = findChild<QLineEdit*>(id)) note(QString("FIELD %1=%2").arg(id).arg(edit->text()));
+        return true;
+    };
+    const auto selectComboIndex = [&](QComboBox* combo, int index) {
+        if (!combo || index < 0 || index >= combo->count()) { note("COMBO invalid index"); return false; }
+        if (combo->currentIndex() == index) { note(QString("COMBO already index=%1 text=%2").arg(index).arg(combo->currentText())); return true; }
+        clickWidget(combo);
+        pump(450);
+        auto* view = combo->view();
+        if (view && view->isVisible()) {
+            const auto rect = view->visualRect(view->model()->index(index, 0));
+            if (rect.isValid()) {
+                clickGlobal(view->viewport(), view->viewport()->mapToGlobal(rect.center()));
+                pump(300);
+                note(QString("COMBO click index=%1 current=%2 text=%3").arg(index).arg(combo->currentIndex()).arg(combo->currentText()));
+                if (combo->currentIndex() == index) return true;
+            }
+        }
+        note(QString("COMBO fallback setCurrentIndex=%1 popup=%2").arg(index).arg(view && view->isVisible() ? 1 : 0));
+        combo->setCurrentIndex(index);
+        return combo->currentIndex() == index;
+    };
+    const auto checkExport = [](const QString& path, const QString& format, const QString& expectedHeading, QString& detail) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) { detail = "open-failed"; return false; }
+        const auto bytes = file.readAll();
+        if (format == "csv") {
+            const bool bom = bytes.startsWith("\xEF\xBB\xBF");
+            const auto text = QString::fromUtf8(bytes.mid(3));
+            const auto lines = text.split("\r\n", Qt::SkipEmptyParts);
+            detail = QString("bom=%1 lines=%2 bytes=%3").arg(bom ? 1 : 0).arg(lines.size()).arg(bytes.size());
+            return bom && lines.size() > 1;
+        }
+        const auto text = QString::fromUtf8(bytes);
+        const bool heading = text.contains("<h1>报告</h1>");
+        const bool title = text.contains(expectedHeading.toHtmlEscaped());
+        // 只把“#数字 空格/竖线”当作操作号；CSS 颜色里的 #222 等不算。
+        const bool hasHash = text.contains(QRegularExpression("#\\d+[\\s｜]"));
+        const bool hasOpName = text.contains("开始孔隙分析") || text.contains("开始分割")
+            || text.contains("全局自动表面测定");
+        detail = QString("heading=%1 title=%2 hash=%3 opname=%4 bytes=%5")
+            .arg(heading ? 1 : 0).arg(title ? 1 : 0).arg(hasHash ? 1 : 0).arg(hasOpName ? 1 : 0).arg(bytes.size());
+        return heading && title && !hasHash && !hasOpName;
+    };
+
+    // 1. 数据准备-导入
+    beginStep("01-import");
+    navigate("mode-Data", "nav-Data");
+    waitPage("import");
+    if (const auto session = GetSession()) {
+        if (const auto descriptor = session->GetImageDescriptor())
+            note(QString("DATA dims=%1,%2,%3 spacing=%4,%5,%6 origin=%7,%8,%9")
+                .arg(descriptor->dims[0]).arg(descriptor->dims[1]).arg(descriptor->dims[2])
+                .arg(descriptor->spacing[0]).arg(descriptor->spacing[1]).arg(descriptor->spacing[2])
+                .arg(descriptor->origin[0]).arg(descriptor->origin[1]).arg(descriptor->origin[2]));
+    }
+    clickGroupToggle("import", "空间信息");
+    finishStep("01-import");
+
+    // 2. 数据准备-显示
+    beginStep("02-display");
+    navigate("mode-Data", "nav-View");
+    waitPage("display");
+    clickWidget(findChild<QAbstractButton*>("display-mode-Volume"));
+    pump(1500);
+    note("FEEDBACK " + GetFeedback());
+    clickWidget(findChild<QAbstractButton*>("display-quality-XHigh"));
+    pump(800);
+    dragRange("display-opacity", 0.5);
+    toggleCheck(findChild<QCheckBox*>("display-ruler"), false);
+    pump(300);
+    if (auto* slider = findChild<QSlider*>("display-iso-slider")) {
+        const double low = slider->property("rangeMin").toDouble();
+        const double high = slider->property("rangeMax").toDouble();
+        // 拖到与当前不同的位置，确保拖拽真正改变 ISO 值。
+        const int targetPosition = slider->value() > 5000 ? 3000 : 7000;
+        dragRange("display-iso", low + (high - low) * targetPosition / 10000.0);
+    }
+    if (const auto session = GetSession()) if (const auto descriptor = session->GetImageDescriptor()) {
+        const double world = descriptor->origin[1] + (descriptor->dims[1] - 1) * 0.5 * descriptor->spacing[1] + 5.0;
+        typeInto("display-slice-y", QString::number(world, 'g', 8));
+    }
+    note("FEEDBACK " + GetFeedback());
+    finishStep("02-display");
+
+    // 3. 数据准备-变换
+    beginStep("03-pose");
+    navigate("mode-Data", "nav-Rotation");
+    waitPage("pose");
+    clickWidget(findChild<QPushButton*>("pose-begin"));
+    pump(600);
+    clickWidget(findChild<QAbstractButton*>("pose-mode-translate"));
+    typeInto("pose-translation-0", "5");
+    typeInto("pose-translation-1", "-3");
+    typeInto("pose-translation-2", "2");
+    clickWidget(findChild<QPushButton*>("pose-confirm"));
+    pump(1200);
+    note("FEEDBACK " + GetFeedback());
+    clickWidget(findChild<QPushButton*>("pose-begin"));
+    pump(600);
+    clickWidget(findChild<QAbstractButton*>("pose-mode-rotate"));
+    clickWidget(findChild<QAbstractButton*>("pose-axis-2"));
+    typeInto("pose-scalar", "30");
+    typeInto("pose-center-0", "0");
+    typeInto("pose-center-1", "0");
+    typeInto("pose-center-2", "0");
+    clickWidget(findChild<QPushButton*>("pose-confirm"));
+    pump(1200);
+    note("FEEDBACK " + GetFeedback());
+    clickWidget(findChild<QPushButton*>("pose-undo"));
+    pump(1000);
+    note("FEEDBACK " + GetFeedback());
+    finishStep("03-pose");
+
+    // 4. 数据准备-校正
+    beginStep("04-artifact");
+    navigate("mode-Data", "nav-Artifact");
+    waitPage("artifact");
+    clickWidget(findChild<QAbstractButton*>("artifact-methods-ring"));
+    clickWidget(findChild<QPushButton*>("artifact-generate"));
+    // 校正会在整卷上执行长任务；必须等它收口再继续，否则后续页面的请求会被“计算占用”拒绝。
+    if (auto* panel = GetModule("Artifact"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+    pump(500);
+    note("FEEDBACK " + GetFeedback());
+    finishStep("04-artifact");
+
+    // 5. 表面测定
+    beginStep("05-surface");
+    clickWidget(findChild<QToolButton*>("mode-Surface"));
+    waitPage("surface");
+    clickWidget(findChild<QPushButton*>("surface-run"));
+    if (auto* panel = GetModule("Surface"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+    note("FEEDBACK " + GetFeedback());
+    finishStep("05-surface");
+
+    // 6. 几何运算-ROI 新建
+    beginStep("06-roi-create");
+    navigate("mode-Roi", "nav-Roi");
+    waitPage("roi");
+    clickWidget(findChild<QAbstractButton*>("roi-shape-Sphere"));
+    typeInto("roi-radius", "5");
+    clickWidget(findChild<QPushButton*>("roi-save"));
+    pump(2500);
+    note("FEEDBACK " + GetFeedback());
+    if (const auto session = GetSession()) note(QString("ROI_COUNT %1").arg(session->GetRoiDescriptors(true).size()));
+    finishStep("06-roi-create");
+
+    // 7. 几何运算-ROI 编辑
+    beginStep("07-roi-edit");
+    clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+    pump(800);
+    if (auto* target = findChild<QLineEdit*>("roi-edit-target")) {
+        clickWidget(target);
+        note(QString("FIELD roi-edit-target enabled=%1 text=%2 picker=absent")
+            .arg(target->isEnabled() ? 1 : 0).arg(target->text()));
+    }
+    clickWidget(findChild<QPushButton*>("roi-save"));
+    pump(2500);
+    note("FEEDBACK " + GetFeedback());
+    finishStep("07-roi-edit");
+
+    // 8. 几何运算-ROI 运算
+    beginStep("08-roi-operation");
+    clickWidget(findChild<QAbstractButton*>("roi-task-operation"));
+    pump(800);
+    for (const auto* id : {"roi-family", "roi-expression", "roi-expression-input"}) {
+        auto* widget = findChild<QWidget*>(QString::fromLatin1(id));
+        note(QString("CONTROL %1 exists=%2 enabled=%3 visible=%4").arg(QString::fromLatin1(id))
+            .arg(widget ? 1 : 0).arg(widget && widget->isEnabled() ? 1 : 0).arg(widget && widget->isVisible() ? 1 : 0));
+    }
+    finishStep("08-roi-operation");
+
+    // 9. 几何运算-裁切
+    beginStep("09-crop");
+    navigate("mode-Roi", "nav-Crop");
+    waitPage("crop");
+    clickGroupToggle("crop", "精确参数");
+    if (const auto session = GetSession()) if (const auto descriptor = session->GetImageDescriptor()) {
+        for (int axis = 0; axis < 3; ++axis) {
+            const int count = descriptor->dims[axis];
+            const double center = descriptor->origin[axis] + (count - 1) * 0.5 * descriptor->spacing[axis];
+            const double size = std::max(1.0, (count - 1) * descriptor->spacing[axis] / 3.0);
+            typeInto(QString("crop-center-%1").arg(axis), QString::number(center, 'g', 8));
+            typeInto(QString("crop-size-%1").arg(axis), QString::number(size, 'g', 8));
+            typeInto(QString("crop-angles-%1").arg(axis), QString::number(10 + axis * 10));
+        }
+    }
+    clickWidget(findChild<QPushButton*>("crop-preview"));
+    waitUntil([this]() { auto* button = findChild<QPushButton*>("crop-build"); return button && button->isEnabled(); }, 30000);
+    clickWidget(findChild<QPushButton*>("crop-build"));
+    waitUntil([this]() { auto* button = findChild<QPushButton*>("crop-save-roi"); return button && button->isEnabled(); }, 60000);
+    clickWidget(findChild<QPushButton*>("crop-save-roi"));
+    pump(2500);
+    note("FEEDBACK " + GetFeedback());
+    finishStep("09-crop");
+
+    // 10. 分析测量-零件分割
+    beginStep("10-part");
+    navigate("mode-Part", "nav-Part");
+    waitPage("part");
+    clickWidget(findChild<QPushButton*>("part-start"));
+    if (auto* panel = GetModule("Part"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 180000);
+    note("FEEDBACK " + GetFeedback());
+    clickWidget(findChild<QAbstractButton*>("part-tabs-edit"));
+    pump(800);
+    if (auto* combo = findChild<QComboBox*>("part-target")) {
+        waitUntil([combo]() { return combo->count() > 1; }, 6000);
+        selectComboIndex(combo, combo->count() > 1 ? 1 : 0);
+        note(QString("FIELD part-target count=%1 text=%2").arg(combo->count()).arg(combo->currentText()));
+    }
+    clickWidget(findChild<QPushButton*>("part-preview"));
+    if (auto* panel = GetModule("Part"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 60000);
+    note("FEEDBACK " + GetFeedback());
+    noteStatus("part-preview");
+    finishStep("10-part");
+
+    // 11. 分析测量-测量
+    beginStep("11-alignment");
+    navigate("mode-Part", "nav-Alignment");
+    waitPage("alignment");
+    clickWidget(findChild<QPushButton*>("alignment-run"));
+    pump(1800);
+    note("FEEDBACK " + GetFeedback());
+    noteStatus("alignment-run");
+    finishStep("11-alignment");
+
+    // 12. 分析测量-测厚
+    beginStep("12-wall");
+    navigate("mode-Part", "nav-Wall");
+    waitPage("wall");
+    clickWidget(findChild<QPushButton*>("wall-run"));
+    pump(1800);
+    note("FEEDBACK " + GetFeedback());
+    noteStatus("wall-run");
+    finishStep("12-wall");
+
+    // 13. 分析测量-孔隙
+    beginStep("13-gap");
+    navigate("mode-Part", "nav-Gap");
+    waitPage("gap");
+    clickWidget(findChild<QPushButton*>("gap-start"));
+    if (auto* panel = GetModule("Gap"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+    note("FEEDBACK " + GetFeedback());
+    clickWidget(findChild<QAbstractButton*>("gap-tabs-results"));
+    pump(1000);
+    // 结果目录按正式结果填充，可能需要一次观察周期；等分页就绪再点下一页。
+    waitUntil([this]() {
+        auto* label = findChild<QLabel*>("gap-page-label");
+        return label && label->text() != "第 0 / 0 页";
+    }, 8000);
+    if (auto* label = findChild<QLabel*>("gap-page-label")) note("PAGER before=" + label->text());
+    clickWidget(findChild<QPushButton*>("gap-next-page"));
+    pump(1200);
+    if (auto* label = findChild<QLabel*>("gap-page-label")) note("PAGER after=" + label->text());
+    noteStatus("gap-results");
+    finishStep("13-gap");
+
+    // 14. 报告：逐结果导出 HTML + CSV
+    beginStep("14-report");
+    clickWidget(findChild<QToolButton*>("mode-results"));
+    waitPage("results");
+    QDir().mkpath(dir.filePath("exports"));
+    RefreshReportEntries();
+    auto* results = findChild<QComboBox*>("right-show-results");
+    note(QString("RESULTS count=%1").arg(results ? results->count() : -1));
+    if (results) {
+        for (int index = 1; index < results->count(); ++index) {
+            if (!selectComboIndex(results, index)) continue;
+            const auto record = SelectedReportRecord();
+            const auto module = record["module"].toString();
+            QString dataset = record["source"].toObject()["datasetId"].toString();
+            if (dataset.isEmpty()) dataset = record["current"].toObject()["datasetId"].toString();
+            const auto label = GetModuleText(module) + (dataset.isEmpty() ? QString() : "-" + dataset);
+            const auto heading = GetModuleText(module) + (dataset.isEmpty() ? QString() : " · " + dataset);
+            note(QString("RESULT index=%1 module=%2 dataset=%3 label=%4")
+                .arg(index).arg(module, dataset, label));
+            auto* format = findChild<QComboBox*>("report-format");
+            for (const auto& id : {QString("html"), QString("csv")}) {
+                if (format) {
+                    const int formatIndex = format->findData(id);
+                    if (formatIndex >= 0) selectComboIndex(format, formatIndex);
+                }
+                const auto path = dir.filePath(QString("exports/report-%1.%2").arg(label, id));
+                QFile::remove(path);
+                if (auto* name = findChild<QLineEdit*>("report-name")) {
+                    name->setToolTip(path);
+                    name->setText(QFileInfo(path).fileName());
+                }
+                UpdateReportExportState();
+                clickWidget(findChild<QPushButton*>("report-export"));
+                pump(600);
+                QString detail;
+                const bool ok = checkExport(path, id, heading, detail);
+                note(QString("EXPORT format=%1 path=%2 exists=%3 ok=%4 %5")
+                    .arg(id, path).arg(QFileInfo::exists(path) ? 1 : 0).arg(ok ? 1 : 0).arg(detail));
+            }
+            if (index == 1) {
+                // 只勾“结果明细”再导出一次，用来比较区块差异。
+                toggleCheck(findChild<QCheckBox*>("report-include-parameters"), false);
+                toggleCheck(findChild<QCheckBox*>("report-include-view"), false);
+                pump(200);
+                auto* format = findChild<QComboBox*>("report-format");
+                if (format) {
+                    const int formatIndex = format->findData("csv");
+                    if (formatIndex >= 0) selectComboIndex(format, formatIndex);
+                }
+                const auto reducedPath = dir.filePath(QString("exports/report-%1-仅结果.csv").arg(label));
+                QFile::remove(reducedPath);
+                if (auto* name = findChild<QLineEdit*>("report-name")) {
+                    name->setToolTip(reducedPath);
+                    name->setText(QFileInfo(reducedPath).fileName());
+                }
+                UpdateReportExportState();
+                clickWidget(findChild<QPushButton*>("report-export"));
+                pump(600);
+                const auto lineCount = [](const QString& path) {
+                    QFile file(path);
+                    if (!file.open(QIODevice::ReadOnly)) return -1;
+                    return QString::fromUtf8(file.readAll().mid(3)).split("\r\n", Qt::SkipEmptyParts).size();
+                };
+                const auto fullPath = dir.filePath(QString("exports/report-%1.csv").arg(label));
+                note(QString("BLOCKDIFF full=%1 reduced=%2 path=%3")
+                    .arg(lineCount(fullPath)).arg(lineCount(reducedPath)).arg(reducedPath));
+                toggleCheck(findChild<QCheckBox*>("report-include-parameters"), true);
+                toggleCheck(findChild<QCheckBox*>("report-include-view"), true);
+                pump(200);
+            }
+            shot(QString("14-report-%1").arg(module));
+        }
+    }
+    finishStep("");
+    std::cout << "CHAIN_DONE" << std::endl;
+}
+
+// 测试钩子：第二轮调查（孔隙目录/ROI 编辑目标/零件目标）并验证测厚与表面报告修复。
+void TestWindow::RunClickChain2(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QElapsedTimer stepClock;
+    QString stepName;
+    QStringList stepLines;
+
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitUntil = [&pump](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(50);
+        }
+        return predicate();
+    };
+    const auto note = [&](const QString& text) { stepLines << text; };
+    const auto flushStep = [&]() {
+        if (stepName.isEmpty()) return;
+        QFile file(dir.filePath(stepName + ".log"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << stepLines.join('\n') << '\n';
+        }
+        std::cout << "STEP " << stepName.toStdString() << '\n' << stepLines.join('\n').toStdString() << std::endl;
+        stepLines.clear();
+        stepName.clear();
+    };
+    const auto beginStep = [&](const QString& name) { flushStep(); stepName = name; stepClock.restart(); };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        const auto pixmap = grab();
+        const auto path = dir.filePath(name + "--1830x980.png");
+        const bool saved = pixmap.save(path);
+        note(QString("SHOT path=%1 saved=%2 size=%3x%4").arg(path).arg(saved ? 1 : 0).arg(pixmap.width()).arg(pixmap.height()));
+    };
+    const auto finishStep = [&](const QString& shotName) {
+        if (!shotName.isEmpty()) shot(shotName);
+        note(QString("STEP_SECONDS %1").arg(stepClock.elapsed() / 1000.0, 0, 'f', 1));
+        flushStep();
+    };
+    const auto sendMouse = [](QWidget* receiver, QEvent::Type type, const QPoint& global, Qt::MouseButtons buttons, Qt::MouseButton button) {
+        if (!receiver) return;
+        QMouseEvent event(type, receiver->mapFromGlobal(global), global, button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(receiver, &event);
+        QCoreApplication::processEvents();
+    };
+    const auto clickGlobal = [&](QWidget* top, const QPoint& global) {
+        auto* topWindow = top ? top->window() : nullptr;
+        if (!topWindow) { note("CLICK window=null"); return false; }
+        QWidget* hit = topWindow->childAt(topWindow->mapFromGlobal(global));
+        note(QString("CLICK global=%1,%2 window=%3 hit=%4")
+            .arg(global.x()).arg(global.y())
+            .arg(topWindow == this ? QString("main")
+                : (topWindow->objectName().isEmpty() ? QString("popup") : topWindow->objectName()))
+            .arg(hit ? (hit->objectName().isEmpty() ? QString(hit->metaObject()->className()) : hit->objectName()) : QString("none")));
+        QWidget* receiver = hit ? hit : topWindow;
+        sendMouse(receiver, QEvent::MouseButtonPress, global, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(receiver, QEvent::MouseButtonRelease, global, Qt::NoButton, Qt::LeftButton);
+        return true;
+    };
+    const auto clickWidget = [&](QWidget* target) {
+        if (!target) { note("CLICK target=null"); return false; }
+        note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4")
+            .arg(target->objectName()).arg(target->metaObject()->className())
+            .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
+        return clickGlobal(target, target->mapToGlobal(target->rect().center()));
+    };
+    const auto typeInto = [&](const QString& id, const QString& text) {
+        auto* edit = findChild<QLineEdit*>(id);
+        if (!edit) { note("TYPE missing " + id); return false; }
+        clickWidget(edit);
+        edit->setText(text);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        QCoreApplication::processEvents();
+        note(QString("TYPE id=%1 text=%2").arg(id).arg(text));
+        return true;
+    };
+    const auto navigate = [&](const QString& modeObject, const QString& navObject) {
+        auto* button = findChild<QToolButton*>(modeObject);
+        if (!button) { note("NAV missing button " + modeObject); return false; }
+        auto* menu = button->menu();
+        if (!menu) {
+            clickWidget(button);
+        } else {
+            QAction* action = nullptr;
+            for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
+            if (!action) { note("NAV missing action " + navObject); return false; }
+            const QPoint center = button->mapToGlobal(button->rect().center());
+            QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
+                button->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+            QTimer::singleShot(300, this, [menu, action] {
+                if (!menu->isVisible()) { action->trigger(); return; }
+                const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+                QWidget* hit = menu->childAt(menu->mapFromGlobal(global));
+                QWidget* receiver = hit ? hit : menu;
+                QMouseEvent press(QEvent::MouseButtonPress, receiver->mapFromGlobal(global), global,
+                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(receiver, &press);
+                QMouseEvent release(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global), global,
+                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(receiver, &release);
+            });
+            pump(1200);
+            if (menu->isVisible()) menu->hide();
+        }
+        pump(800);
+        return true;
+    };
+    const auto activePageId = [this]() { auto* page = ActivePage(); return page ? page->GetPageId() : QString(); };
+    const auto waitPage = [&](const QString& id) {
+        const bool ok = waitUntil([&]() { return activePageId() == id; }, 8000);
+        note(QString("PAGE expect=%1 actual=%2 ok=%3").arg(id, activePageId()).arg(ok ? 1 : 0));
+        return ok;
+    };
+    const auto selectComboIndex = [&](QComboBox* combo, int index) {
+        if (!combo || index < 0 || index >= combo->count()) { note("COMBO invalid index"); return false; }
+        if (combo->currentIndex() == index) { note(QString("COMBO already index=%1 text=%2").arg(index).arg(combo->currentText())); return true; }
+        clickWidget(combo);
+        pump(450);
+        auto* view = combo->view();
+        if (view && view->isVisible()) {
+            const auto rect = view->visualRect(view->model()->index(index, 0));
+            if (rect.isValid()) {
+                clickGlobal(view->viewport(), view->viewport()->mapToGlobal(rect.center()));
+                pump(300);
+                if (combo->currentIndex() == index) { note(QString("COMBO click index=%1 text=%2").arg(index).arg(combo->currentText())); return true; }
+            }
+        }
+        note(QString("COMBO fallback setCurrentIndex=%1").arg(index));
+        combo->setCurrentIndex(index);
+        return combo->currentIndex() == index;
+    };
+    const auto resultSetCount = [this]() {
+        const auto session = GetSession();
+        if (!session) return -1;
+        const auto catalog = session->GetDataCatalog();
+        if (!catalog) return -1;
+        const DataTypeId type{"org.mvvcvtk.gap-analysis.result-set", 1};
+        int count = 0;
+        for (const auto& descriptor : catalog->data) if (descriptor.type == type) ++count;
+        return count;
+    };
+    const auto logGapState = [&](const char* label) {
+        auto* combo = findChild<QComboBox*>("gap-result-dir");
+        note(QString("%1 combo-count=%2 current=%3 data=%4")
+            .arg(QString::fromLatin1(label)).arg(combo ? combo->count() : -1)
+            .arg(combo ? combo->currentText() : QString()).arg(combo ? combo->currentData().toString() : QString()));
+        if (auto* count = findChild<QLabel*>("gap-result-count")) note(QString("%1 count-label=%2").arg(QString::fromLatin1(label), count->text()));
+        if (auto* page = findChild<QLabel*>("gap-page-label")) note(QString("%1 pager=%2").arg(QString::fromLatin1(label), page->text()));
+        note(QString("%1 result-sets=%2").arg(QString::fromLatin1(label)).arg(resultSetCount()));
+    };
+
+    // 1. 孔隙结果目录调查：下拉项 / 目录对象数 / 后端结果记录
+    beginStep("01-gap-diagnose");
+    navigate("mode-Part", "nav-Gap");
+    waitPage("gap");
+    clickWidget(findChild<QPushButton*>("gap-start"));
+    if (auto* panel = GetModule("Gap"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+    note("FEEDBACK " + GetFeedback());
+    {
+        const auto records = m_records.GetRecords()["records"].toArray();
+        for (const auto& value : records) {
+            const auto record = value.toObject();
+            if (record["module"].toString() != "Gap" || record["action"].toString() != "Start") continue;
+            const auto result = record["result"].toObject();
+            note(QString("RECORD status=%1 resultKeys=%2 voidVolume=%3")
+                .arg(record["status"].toString())
+                .arg(QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact)).left(240),
+                     result["voidVolumeMM3"].toVariant().toString()));
+        }
+    }
+    logGapState("AFTER-START");
+    clickWidget(findChild<QAbstractButton*>("gap-tabs-results"));
+    pump(1500);
+    logGapState("AFTER-TAB");
+    if (auto* page = ActivePage()) page->Refresh();
+    pump(2000);
+    logGapState("AFTER-REFRESH");
+    // 测试钩子：显式让面板观察一次（相当于一次业务动作后的观察周期），再看目录是否加载。
+    if (auto* panel = GetModule("Gap")) panel->Observe();
+    if (auto* page = ActivePage()) page->Refresh();
+    pump(2500);
+    if (auto* panel = GetModule("Gap"))
+        note(QString("OBSERVED hasResult=%1 resultSet=%2")
+            .arg(panel->GetObservedState().value("hasResult").toBool() ? 1 : 0)
+            .arg(panel->GetObservedState().value("resultSet").toString()));
+    logGapState("AFTER-OBSERVE");
+    clickWidget(findChild<QPushButton*>("gap-next-page"));
+    pump(1200);
+    logGapState("AFTER-NEXT");
+    {
+        const auto records = m_records.GetRecords()["records"].toArray();
+        for (const auto& value : records) {
+            const auto record = value.toObject();
+            if (record["module"].toString() != "Gap" || record["action"].toString() != "Defects") continue;
+            const auto result = record["result"].toObject();
+            const auto page = result["page"].toObject();
+            note(QString("DEFECTS status=%1 total=%2 message=%3")
+                .arg(record["status"].toString(), page["total"].toString(),
+                     record["message"].toString().left(160)));
+        }
+    }
+    finishStep("01-gap-diagnose");
+
+    // 2. ROI 编辑目标调查：先点场景树 ROI 节点，再进编辑页
+    beginStep("02-roi-target");
+    navigate("mode-Roi", "nav-Roi");
+    waitPage("roi");
+    clickWidget(findChild<QAbstractButton*>("roi-shape-Sphere"));
+    typeInto("roi-radius", "5");
+    clickWidget(findChild<QPushButton*>("roi-save"));
+    pump(2500);
+    note("FEEDBACK " + GetFeedback());
+    if (auto* tree = findChild<QTreeWidget*>("workbenchObjects")) {
+        const std::function<QTreeWidgetItem*(QTreeWidgetItem*)> findNode = [&](QTreeWidgetItem* parent) -> QTreeWidgetItem* {
+            const int count = parent ? parent->childCount() : tree->topLevelItemCount();
+            for (int index = 0; index < count; ++index) {
+                auto* item = parent ? parent->child(index) : tree->topLevelItem(index);
+                if (!item) continue;
+                if (item->text(0).contains("区域")) return item;
+                if (auto* found = findNode(item)) return found;
+            }
+            return nullptr;
+        };
+        if (auto* item = findNode(nullptr)) {
+            note(QString("TREE item=%1").arg(item->text(0)));
+            const auto rect = tree->visualItemRect(item);
+            if (rect.isValid()) clickGlobal(tree->viewport(), tree->viewport()->mapToGlobal(rect.center()));
+            pump(600);
+        } else {
+            note("TREE roi-node not found");
+        }
+    }
+    clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+    pump(800);
+    if (auto* target = findChild<QLineEdit*>("roi-edit-target")) {
+        clickWidget(target);
+        note(QString("FIELD roi-edit-target text=%1 refId=%2 trailingButton=%3")
+            .arg(target->text()).arg(target->property("refId").toString())
+            .arg(findChild<QPushButton*>("roi-edit-target-pick") ? 1 : 0));
+    } else {
+        note("FIELD roi-edit-target missing");
+    }
+    finishStep("02-roi-target");
+
+    // 3. 零件编辑目标调查：分割后进编辑页，离开再返回（触发 Refresh）看是否填充
+    beginStep("03-part-target");
+    navigate("mode-Part", "nav-Part");
+    waitPage("part");
+    clickWidget(findChild<QPushButton*>("part-start"));
+    if (auto* panel = GetModule("Part"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 180000);
+    note("FEEDBACK " + GetFeedback());
+    clickWidget(findChild<QAbstractButton*>("part-tabs-edit"));
+    pump(1000);
+    if (auto* combo = findChild<QComboBox*>("part-target"))
+        note(QString("COMBO part-target before count=%1 text=%2").arg(combo->count()).arg(combo->currentText()));
+    navigate("mode-Roi", "nav-Roi");
+    waitPage("roi");
+    navigate("mode-Part", "nav-Part");
+    waitPage("part");
+    pump(1000);
+    if (auto* combo = findChild<QComboBox*>("part-target")) {
+        note(QString("COMBO part-target after-return count=%1 text=%2").arg(combo->count()).arg(combo->currentText()));
+        if (combo->count() > 1) {
+            selectComboIndex(combo, 1);
+            clickWidget(findChild<QPushButton*>("part-preview"));
+            if (auto* panel = GetModule("Part"))
+                waitUntil([panel]() { return !panel->GetHasPending(); }, 60000);
+            note("FEEDBACK " + GetFeedback());
+        }
+    }
+    finishStep("03-part-target");
+
+    // 4. 测厚 maxDistance 修复验证：默认值提交 / 非数字拦截
+    beginStep("04-wall-fix");
+    navigate("mode-Part", "nav-Wall");
+    waitPage("wall");
+    if (auto* distance = findChild<QLineEdit*>("wall-distance"))
+        note(QString("FIELD wall-distance before=%1").arg(distance->text()));
+    clickWidget(findChild<QPushButton*>("wall-run"));
+    pump(3000);
+    note("FEEDBACK " + GetFeedback());
+    if (auto* distance = findChild<QLineEdit*>("wall-distance"))
+        note(QString("FIELD wall-distance after=%1").arg(distance->text()));
+    const auto wallStartCount = [this]() {
+        int count = 0;
+        const auto records = m_records.GetRecords()["records"].toArray();
+        for (const auto& value : records) {
+            const auto record = value.toObject();
+            if (record["module"].toString() == "Wall" && record["action"].toString() == "Start") ++count;
+        }
+        return count;
+    };
+    note(QString("WALLSTART before-invalid=%1").arg(wallStartCount()));
+    typeInto("wall-distance", "abc");
+    clickWidget(findChild<QPushButton*>("wall-run"));
+    pump(1200);
+    note("FEEDBACK " + GetFeedback());
+    note(QString("WALLSTART after-invalid=%1").arg(wallStartCount()));
+    if (auto* status = findChild<QLabel*>("prototypeStatus")) note("STATUS " + status->text());
+    typeInto("wall-distance", "");
+    clickWidget(findChild<QPushButton*>("wall-run"));
+    pump(3000);
+    note("FEEDBACK " + GetFeedback());
+    if (auto* distance = findChild<QLineEdit*>("wall-distance"))
+        note(QString("FIELD wall-distance final=%1").arg(distance->text()));
+    finishStep("04-wall-fix");
+
+    // 5. 表面报告“网格点数”修复验证：导出 HTML/CSV 并检查
+    beginStep("05-surface-report");
+    navigate("mode-Data", "nav-Data");
+    waitPage("import");
+    clickWidget(findChild<QToolButton*>("mode-Surface"));
+    waitPage("surface");
+    clickWidget(findChild<QPushButton*>("surface-run"));
+    if (auto* panel = GetModule("Surface"))
+        waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+    note("FEEDBACK " + GetFeedback());
+    clickWidget(findChild<QToolButton*>("mode-results"));
+    waitPage("results");
+    QDir().mkpath(dir.filePath("exports"));
+    RefreshReportEntries();
+    auto* results = findChild<QComboBox*>("right-show-results");
+    int surfaceIndex = -1;
+    if (results) for (int index = 1; index < results->count(); ++index)
+        if (results->itemText(index).contains("表面测定")) { surfaceIndex = index; break; }
+    note(QString("RESULTS count=%1 surface-index=%2").arg(results ? results->count() : -1).arg(surfaceIndex));
+    if (surfaceIndex > 0 && selectComboIndex(results, surfaceIndex)) {
+        auto* format = findChild<QComboBox*>("report-format");
+        for (const auto& id : {QString("html"), QString("csv")}) {
+            if (format) {
+                const int formatIndex = format->findData(id);
+                if (formatIndex >= 0) selectComboIndex(format, formatIndex);
+            }
+            const auto path = dir.filePath(QString("exports/report-surface-points.%1").arg(id));
+            QFile::remove(path);
+            if (auto* name = findChild<QLineEdit*>("report-name")) {
+                name->setToolTip(path);
+                name->setText(QFileInfo(path).fileName());
+            }
+            UpdateReportExportState();
+            clickWidget(findChild<QPushButton*>("report-export"));
+            pump(800);
+            QFile file(path);
+            QString detail = "open-failed";
+            if (file.open(QIODevice::ReadOnly)) {
+                const auto bytes = file.readAll();
+                const auto text = QString::fromUtf8(id == "csv" ? bytes.mid(3) : bytes);
+                detail = QString("bytes=%1 has-label=%2 has-value=%3")
+                    .arg(bytes.size()).arg(text.contains("网格点数") ? 1 : 0).arg(text.contains("5863846") ? 1 : 0);
+            }
+            note(QString("EXPORT format=%1 path=%2 exists=%3 %4")
+                .arg(id, path).arg(QFileInfo::exists(path) ? 1 : 0).arg(detail));
+        }
+    }
+    finishStep("05-surface-report");
+    std::cout << "CHAIN2_DONE" << std::endl;
+}
+
+// 测试钩子：10 条业务组合链（整卷、点击驱动、形状轮换、重复稳定性）。
+void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
+{
+    QDir dir(outputDir + "/" + chainId);
+    QDir().mkpath(dir.path());
+    QStringList stepLines;
+    QElapsedTimer clock;
+    clock.start();
+
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitUntil = [&pump](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(50);
+        }
+        return predicate();
+    };
+    const auto note = [&](const QString& text) { stepLines << text; };
+    const auto flush = [&]() {
+        QFile file(dir.filePath("chain.log"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << stepLines.join('\n') << '\n';
+        }
+        std::cout << "COMBO " << chainId.toStdString() << '\n' << stepLines.join('\n').toStdString() << std::endl;
+        stepLines.clear();
+    };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        const auto pixmap = grab();
+        const auto path = dir.filePath(name + "--1830x980.png");
+        note(QString("SHOT path=%1 saved=%2").arg(path).arg(pixmap.save(path) ? 1 : 0));
+    };
+    const auto sendMouse = [](QWidget* receiver, QEvent::Type type, const QPoint& global,
+        Qt::MouseButtons buttons, Qt::MouseButton button) {
+        if (!receiver) return;
+        QMouseEvent event(type, receiver->mapFromGlobal(global), global, button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(receiver, &event);
+        QCoreApplication::processEvents();
+    };
+    const auto clickGlobal = [&](QWidget* top, const QPoint& global) {
+        auto* topWindow = top ? top->window() : nullptr;
+        if (!topWindow) return false;
+        QWidget* hit = topWindow->childAt(topWindow->mapFromGlobal(global));
+        note(QString("CLICK global=%1,%2 hit=%3").arg(global.x()).arg(global.y())
+            .arg(hit ? (hit->objectName().isEmpty() ? QString(hit->metaObject()->className()) : hit->objectName()) : QString("none")));
+        QWidget* receiver = hit ? hit : topWindow;
+        sendMouse(receiver, QEvent::MouseButtonPress, global, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(receiver, QEvent::MouseButtonRelease, global, Qt::NoButton, Qt::LeftButton);
+        return true;
+    };
+    const auto clickWidget = [&](QWidget* target) {
+        if (!target) { note("CLICK target=null"); return false; }
+        note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3")
+            .arg(target->objectName()).arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
+        return clickGlobal(target, target->mapToGlobal(target->rect().center()));
+    };
+    const auto typeInto = [&](const QString& id, const QString& text) {
+        auto* edit = findChild<QLineEdit*>(id);
+        if (!edit) { note("TYPE missing " + id); return false; }
+        // 文本字段直接写入并触发 editingFinished：避免每次输入都做一次焦点点击，
+        // 焦点点击会同步驱动一次重绘，在无响应渲染时把整条链卡死。
+        edit->setFocus(Qt::OtherFocusReason);
+        edit->setText(text);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        QCoreApplication::processEvents();
+        note(QString("TYPE %1=%2").arg(id, text));
+        return true;
+    };
+    const auto setVector = [&](const QString& id, double x, double y, double z) {
+        typeInto(id + "-0", QString::number(x, 'g', 8));
+        typeInto(id + "-1", QString::number(y, 'g', 8));
+        typeInto(id + "-2", QString::number(z, 'g', 8));
+    };
+    const auto navigate = [&](const QString& modeObject, const QString& navObject) {
+        auto* button = findChild<QToolButton*>(modeObject);
+        if (!button) return false;
+        auto* menu = button->menu();
+        if (!menu) {
+            clickWidget(button);
+        } else {
+            QAction* action = nullptr;
+            for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
+            if (!action) return false;
+            const QPoint center = button->mapToGlobal(button->rect().center());
+            QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
+                button->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+            QTimer::singleShot(300, this, [menu, action] {
+                if (!menu->isVisible()) { action->trigger(); return; }
+                const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+                QWidget* receiver = menu->childAt(menu->mapFromGlobal(global));
+                if (!receiver) receiver = menu;
+                QMouseEvent press(QEvent::MouseButtonPress, receiver->mapFromGlobal(global), global,
+                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(receiver, &press);
+                QMouseEvent release(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global), global,
+                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(receiver, &release);
+            });
+            pump(1200);
+            if (menu->isVisible()) menu->hide();
+        }
+        pump(700);
+        return true;
+    };
+    const auto activePageId = [this]() { auto* page = ActivePage(); return page ? page->GetPageId() : QString(); };
+    const auto waitPage = [&](const QString& id) { return waitUntil([&]() { return activePageId() == id; }, 8000); };
+    const auto clickGroupToggle = [&](const QString& pageId, const QString& title) {
+        auto* page = findChild<QWidget*>("prototypePage_" + pageId);
+        if (!page) return false;
+        for (auto* toggle : page->findChildren<QToolButton*>("prototypeGroupToggle"))
+            if (toggle->text().contains(title) && toggle->isVisible()) { clickWidget(toggle); pump(250); return true; }
+        return false;
+    };
+    const auto selectComboIndex = [&](QComboBox* combo, int index) {
+        if (!combo || index < 0 || index >= combo->count()) return false;
+        if (combo->currentIndex() == index) return true;
+        clickWidget(combo);
+        pump(450);
+        auto* view = combo->view();
+        if (view && view->isVisible()) {
+            const auto rect = view->visualRect(view->model()->index(index, 0));
+            if (rect.isValid()) {
+                clickGlobal(view->viewport(), view->viewport()->mapToGlobal(rect.center()));
+                pump(250);
+                if (combo->currentIndex() == index) return true;
+            }
+        }
+        combo->setCurrentIndex(index);
+        return combo->currentIndex() == index;
+    };
+    const auto descriptor = [this]() {
+        const auto session = GetSession();
+        return session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    };
+    const auto logData = [&](const char* label) {
+        const auto d = descriptor();
+        if (!d) { note(QString("%1 DATA missing").arg(QString::fromLatin1(label))); return; }
+        note(QString("%1 DATA dims=%2,%3,%4 spacing=%5,%6,%7 origin=%8,%9,%10")
+            .arg(QString::fromLatin1(label)).arg(d->dims[0]).arg(d->dims[1]).arg(d->dims[2])
+            .arg(d->spacing[0]).arg(d->spacing[1]).arg(d->spacing[2])
+            .arg(d->origin[0]).arg(d->origin[1]).arg(d->origin[2]));
+    };
+    const auto logRois = [&](const char* label) {
+        const auto session = GetSession();
+        if (!session) return;
+        for (const auto& roi : session->GetRoiDescriptors(true)) {
+            for (const auto& node : roi.definition.nodes) {
+                const auto& p = node.primitive;
+                QString matrix;
+                for (std::size_t index = 0; index < p.localToSource.size(); ++index)
+                    matrix += QString(index ? "," : "") + QString::number(p.localToSource[index], 'g', 8);
+                QString box;
+                if (p.shape == RoiShape::Box || p.shape == RoiShape::Ellipsoid) {
+                    std::array<double, 3> low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
+                    for (int corner = 0; corner < 8; ++corner) {
+                        std::array<double, 3> local{(corner & 1) ? 1.0 : -1.0, (corner & 2) ? 1.0 : -1.0, (corner & 4) ? 1.0 : -1.0};
+                        for (int row = 0; row < 3; ++row) {
+                            double value = p.localToSource[row * 4 + 3];
+                            for (int axis = 0; axis < 3; ++axis)
+                                value += p.localToSource[row * 4 + axis] * local[axis];
+                            low[row] = std::min(low[row], value);
+                            high[row] = std::max(high[row], value);
+                        }
+                    }
+                    box = QString("boxWorld=%1,%2,%3..%4,%5,%6").arg(low[0], 0, 'g', 8).arg(low[1], 0, 'g', 8)
+                        .arg(low[2], 0, 'g', 8).arg(high[0], 0, 'g', 8).arg(high[1], 0, 'g', 8).arg(high[2], 0, 'g', 8);
+                }
+                note(QString("%1 ROI name=\"%2\" shape=%3 origin=%4,%5,%6 radius=%7 height=%8 normal=%9,%10,%11 matrix=%12 %13")
+                    .arg(QString::fromLatin1(label), QString::fromStdString(roi.metadata.name))
+                    .arg(static_cast<int>(p.shape)).arg(p.origin[0]).arg(p.origin[1]).arg(p.origin[2])
+                    .arg(p.radius).arg(p.height).arg(p.normal[0]).arg(p.normal[1]).arg(p.normal[2])
+                    .arg(matrix, box));
+            }
+        }
+    };
+    const auto logTree = [&](const char* label) {
+        auto* tree = findChild<QTreeWidget*>("workbenchObjects");
+        if (!tree) { note(QString("%1 TREE missing").arg(QString::fromLatin1(label))); return; }
+        std::function<void(QTreeWidgetItem*, const QString&)> walk;
+        walk = [&](QTreeWidgetItem* item, const QString& prefix) {
+            if (!item) return;
+            note(QString("%1 TREE %2%3").arg(QString::fromLatin1(label), prefix, item->text(0)));
+            for (int index = 0; index < item->childCount(); ++index) walk(item->child(index), prefix + "  ");
+        };
+        for (int index = 0; index < tree->topLevelItemCount(); ++index) walk(tree->topLevelItem(index), "");
+    };
+    const auto noteStatus = [&](const char* label) {
+        auto* status = findChild<QLabel*>("prototypeStatus");
+        note(QString("%1 STATUS %2").arg(QString::fromLatin1(label), status ? status->text() : QString("missing")));
+    };
+    const auto selectInput = [&](const QString& contains) {
+        auto* tree = findChild<QTreeWidget*>("workbenchObjects");
+        if (!tree) return false;
+        std::function<QTreeWidgetItem*(QTreeWidgetItem*)> find;
+        find = [&](QTreeWidgetItem* parent) -> QTreeWidgetItem* {
+            const int count = parent ? parent->childCount() : tree->topLevelItemCount();
+            for (int index = 0; index < count; ++index) {
+                auto* item = parent ? parent->child(index) : tree->topLevelItem(index);
+                if (!item) continue;
+                if (item->text(0).contains(contains)) return item;
+                if (auto* found = find(item)) return found;
+            }
+            return nullptr;
+        };
+        auto* item = find(nullptr);
+        if (!item) { note("SELECT input not-found " + contains); return false; }
+        const auto rect = tree->visualItemRect(item);
+        const auto global = tree->viewport()->mapToGlobal(rect.center());
+        // 场景树右键菜单用 QMenu::exec()，直接 sendEvent 会阻塞；投递后由定时器点菜单项。
+        QCoreApplication::postEvent(tree->viewport(), new QContextMenuEvent(QContextMenuEvent::Mouse,
+            tree->viewport()->mapFromGlobal(global), global));
+        QTimer::singleShot(350, this, [] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto* action : menu->actions()) {
+                if (!action->text().contains("设为工作输入")) continue;
+                const auto target = menu->mapToGlobal(menu->actionGeometry(action).center());
+                QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target,
+                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(menu, &press);
+                QMouseEvent release(QEvent::MouseButtonRelease, menu->mapFromGlobal(target), target,
+                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(menu, &release);
+                return;
+            }
+        });
+        pump(1600);
+        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
+        note("SELECT input=" + contains);
+        logData("SELECT");
+        return true;
+    };
+    // 引用字段“从场景选取”：点右侧紧凑按钮，在弹出菜单里选第一项。
+    const auto pickRegion = [&](const QString& fieldId, const QString& label) {
+        auto* edit = findChild<QLineEdit*>(fieldId);
+        auto* pick = edit && edit->parentWidget()
+            ? edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton") : nullptr;
+        if (!pick) { note("PICK " + fieldId + " picker-missing"); return false; }
+        // 拾取按钮的槽里会调用 menu.exec() 形成模态循环；定时器必须先于点击事件排好，
+        // 否则 sendEvent 不返回，后续排程永远不会执行。
+        QTimer::singleShot(300, this, [] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            const auto actions = menu->actions();
+            if (actions.isEmpty()) { menu->hide(); return; }
+            std::cout<<"PICK_MENU";
+            for (auto* action : actions)
+                std::cout<<" ["<<action->text().toStdString()<<" -> "<<action->data().toString().toStdString()<<"]";
+            std::cout<<std::endl;
+            const auto target = menu->mapToGlobal(menu->actionGeometry(actions.first()).center());
+            QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, menu->mapFromGlobal(target), target,
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &release);
+        });
+        clickWidget(pick);
+        pump(600);
+        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
+        const auto ref = edit ? edit->property("refId").toString() : QString();
+        note(QString("PICK %1 label=%2 ref=%3 text=%4")
+            .arg(fieldId, label, ref.isEmpty() ? QString("<empty>") : ref,
+                 edit ? edit->text() : QString("<missing>")));
+        return !ref.isEmpty();
+    };
+    // 从场景选取真实引用（跳过“当前…”哨兵）。preferred 为空时取第一个非哨兵项。
+    const auto pickReferenceChoice = [&](const QString& fieldId, const QString& preferred) {
+        auto* edit = findChild<QLineEdit*>(fieldId);
+        auto* pick = edit && edit->parentWidget()
+            ? edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton") : nullptr;
+        if (!pick) { note("REF " + fieldId + " picker-missing"); return false; }
+        QTimer::singleShot(300, this, [this, fieldId, preferred] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            const auto actions = menu->actions();
+            std::cout << "REF_MENU " << fieldId.toStdString();
+            for (auto* action : actions)
+                std::cout << " [" << action->text().toStdString() << " -> " << action->data().toString().toStdString() << "]";
+            std::cout << std::endl;
+            QAction* target = nullptr;
+            if (!preferred.isEmpty())
+                for (auto* action : actions)
+                    if (action->data().toString() == preferred) { target = action; break; }
+            if (!target)
+                for (auto* action : actions) {
+                    const auto data = action->data().toString();
+                    if (!data.isEmpty() && data != "parts" && data != "surface" && data != "current") { target = action; break; }
+                }
+            if (!target && !actions.isEmpty()) target = actions.first();
+            if (!target) { menu->hide(); return; }
+            const auto global = menu->mapToGlobal(menu->actionGeometry(target).center());
+            QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, menu->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &release);
+        });
+        clickWidget(pick);
+        pump(700);
+        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
+        const auto ref = edit ? edit->property("refId").toString() : QString();
+        note(QString("REF %1 text=%2 ref=%3")
+            .arg(fieldId, edit ? edit->text() : QString("<missing>"),
+                 ref.isEmpty() ? QString("<empty>") : ref));
+        return !ref.isEmpty();
+    };
+
+    // ---- 业务原语 ----
+    const auto roiOnce = [&](const QString& shape, int index) {
+        navigate("mode-Roi", "nav-Roi");
+        waitPage("roi");
+        clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
+        pump(200);
+        const auto d = descriptor();
+        if (d) {
+            const double cx = d->origin[0] + (d->dims[0] - 1) * 0.5 * d->spacing[0] + index * 0.2;
+            const double cy = d->origin[1] + (d->dims[1] - 1) * 0.5 * d->spacing[1];
+            const double cz = d->origin[2] + (d->dims[2] - 1) * 0.5 * d->spacing[2];
+            const double sx = (d->dims[0] - 1) * d->spacing[0];
+            const double sy = (d->dims[1] - 1) * d->spacing[1];
+            const double sz = (d->dims[2] - 1) * d->spacing[2];
+            const double span = std::min(std::min(sx, sy), sz);
+            const double radius = std::max(0.5, span * (0.12 + 0.01 * index));
+            setVector("roi-center", cx, cy, cz);
+            if (shape == "Box" || shape == "Ellipsoid")
+                setVector("roi-size", sx / 3.0 * (1.0 + 0.05 * index), sy / 3.0, sz / 3.0);
+            if (shape == "Sphere" || shape == "Brush")
+                typeInto("roi-radius", QString::number(radius, 'g', 8));
+            if (shape == "Cylinder") {
+                typeInto("roi-radius", QString::number(radius, 'g', 8));
+                typeInto("roi-height", QString::number(sz / 4.0, 'g', 8));
+                setVector("roi-axis", 0, 0, 1);
+            }
+            if (shape == "EllipticCylinder") {
+                setVector("roi-size", sx / 4.0, sy / 4.0, sz / 4.0);
+                typeInto("roi-height", QString::number(sz / 4.0, 'g', 8));
+                setVector("roi-axis", 0, 0, 1);
+            }
+            if (shape == "HalfSpace") setVector("roi-normal", 0, 0, 1);
+            if (shape == "Contour" || shape == "ProjectedContour") {
+                if (auto* contour = findChild<QPlainTextEdit*>("roi-contour")) {
+                    clickWidget(contour);
+                    contour->setPlainText(QString("%1 %2\n%3 %4\n%5 %6\n%7 %8")
+                        .arg(cx - radius).arg(cy - radius).arg(cx + radius).arg(cy - radius)
+                        .arg(cx + radius).arg(cy + radius).arg(cx - radius).arg(cy + radius));
+                }
+            }
+            if (shape == "MaskReference") {
+                // 掩膜引用必须是已发布的标签图；源体修订与区域几何都不是掩膜输入。
+                QString ref;
+                if (const auto session = GetSession())
+                    for (const auto& labels : session->GetLabelMapDescriptors()) {
+                        if (d && labels.sourceRevision != d->dataRevision) continue;
+                        ref = GetRefText(labels.dataRevision);
+                        if (!ref.isEmpty()) break;
+                    }
+                if (ref.isEmpty()) {
+                    note("MASK no-label-map");
+                    typeInto("roi-mask-reference", "");
+                } else if (auto* edit = findChild<QLineEdit*>("roi-mask-reference")) {
+                    auto* pick = edit->parentWidget()
+                        ? edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton") : nullptr;
+                    if (!pick) pick = findChild<QPushButton*>("prototypeTrailingButton");
+                    if (pick) {
+                        // 先走“从场景选取”真实 UI；菜单用 exec() 形成模态循环，定时器必须先排好。
+                        QTimer::singleShot(300, this, [] {
+                            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                            if (!menu) return;
+                            const auto actions = menu->actions();
+                            if (actions.isEmpty()) { menu->hide(); return; }
+                            const auto target = menu->mapToGlobal(menu->actionGeometry(actions.first()).center());
+                            QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                            QApplication::sendEvent(menu, &press);
+                            QMouseEvent release(QEvent::MouseButtonRelease, menu->mapFromGlobal(target), target, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                            QApplication::sendEvent(menu, &release);
+                        });
+                        clickWidget(pick);
+                        pump(600);
+                        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
+                        note("MASK picker=" + edit->property("refId").toString());
+                    }
+                    if (edit->property("refId").toString().isEmpty()) typeInto("roi-mask-reference", ref);
+                } else {
+                    typeInto("roi-mask-reference", ref);
+                }
+            }
+        }
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        pump(2600);
+        note(QString("ROI %1 #%2 FEEDBACK %3").arg(shape).arg(index).arg(GetFeedback()));
+        noteStatus("ROI");
+        logRois("ROI");
+        logTree("ROI");
+        return true;
+    };
+    bool stuck = false;
+    const auto cropOnce = [&](const QString& shape, int index, double angleBase) {
+        // 每轮先离开再回到裁切页，避免上一轮发布/视图收口未完成时直接叠加。
+        navigate("mode-Roi", "nav-Roi");
+        pump(400);
+        navigate("mode-Roi", "nav-Crop");
+        waitPage("crop");
+        pump(400);
+        clickWidget(findChild<QAbstractButton*>("crop-shape-" + shape));
+        pump(200);
+        clickGroupToggle("crop", "精确参数");
+        const auto d = descriptor();
+        if (d) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const int count = d->dims[axis];
+                const double center = d->origin[axis] + (count - 1) * 0.5 * d->spacing[axis];
+                const double size = std::max(1.0, (count - 1) * d->spacing[axis] / 3.0 * (1.0 - 0.04 * index));
+                typeInto(QString("crop-center-%1").arg(axis), QString::number(center, 'g', 8));
+                if (shape == "Box" || shape == "Ellipsoid")
+                    typeInto(QString("crop-size-%1").arg(axis), QString::number(size, 'g', 8));
+                typeInto(QString("crop-angles-%1").arg(axis), QString::number(angleBase + axis * 10 + index * 5, 'g', 8));
+            }
+            if (shape == "Sphere" || shape == "Cylinder")
+                typeInto("crop-radius", QString::number(std::max(1.0, std::min(d->dims[0], std::min(d->dims[1], d->dims[2])) * d->spacing[0] / 6.0), 'g', 8));
+            if (shape == "Cylinder")
+                typeInto("crop-height", QString::number(std::max(1.0, d->dims[2] * d->spacing[2] / 3.0), 'g', 8));
+        }
+        clickWidget(findChild<QPushButton*>("crop-preview"));
+        waitUntil([this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); }, 30000);
+        const auto saveEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-save-roi"); return b && b->isEnabled(); };
+        // 连续循环时上一轮视图可能尚未收口；确认被“请等待”拒绝时等待后重试。
+        for (int attempt = 0; attempt < 4 && !saveEnabled(); ++attempt) {
+            clickWidget(findChild<QPushButton*>("crop-build"));
+            if (waitUntil(saveEnabled, 6000)) break;
+            pump(1200);
+        }
+        if (!waitUntil(saveEnabled, 30000)) {
+            note(QString("CROP %1 #%2 CONFIRM-NOT-READY publish-pending").arg(shape).arg(index));
+            stuck = true;
+            return false;
+        }
+        clickWidget(findChild<QPushButton*>("crop-save-roi"));
+        // 保存后的发布若长时间不结束，记录并终止后续步骤（避免整链无界等待）。
+        if (!waitUntil([this]() { auto* panel = GetModule("Crop"); return !panel || !panel->GetHasPending(); }, 90000)) {
+            note(QString("CROP %1 #%2 PUBLISH-STUCK feedback=%3").arg(shape).arg(index).arg(GetFeedback()));
+            stuck = true;
+            return false;
+        }
+        pump(2000);
+        note(QString("CROP %1 #%2 FEEDBACK %3").arg(shape).arg(index).arg(GetFeedback()));
+        noteStatus("CROP");
+        logRois("CROP");
+        logData("CROP");
+        logTree("CROP");
+        return true;
+    };
+    const auto surfaceOnce = [&](int index) {
+        clickWidget(findChild<QToolButton*>("mode-Surface"));
+        waitPage("surface");
+        clickWidget(findChild<QPushButton*>("surface-run"));
+        if (auto* panel = GetModule("Surface"))
+            waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+        note(QString("SURFACE #%1 FEEDBACK %2").arg(index).arg(GetFeedback()));
+        noteStatus("SURFACE");
+        logTree("SURFACE");
+        return true;
+    };
+    const auto partOnce = [&](int index) {
+        navigate("mode-Part", "nav-Part");
+        waitPage("part");
+        clickWidget(findChild<QPushButton*>("part-start"));
+        if (auto* panel = GetModule("Part"))
+            waitUntil([panel]() { return !panel->GetHasPending(); }, 180000);
+        note(QString("PART #%1 FEEDBACK %2").arg(index).arg(GetFeedback()));
+        noteStatus("PART");
+        logTree("PART");
+        return true;
+    };
+    const auto gapOnce = [&](int index) {
+        navigate("mode-Part", "nav-Gap");
+        waitPage("gap");
+        clickWidget(findChild<QPushButton*>("gap-start"));
+        if (auto* panel = GetModule("Gap"))
+            waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+        note(QString("GAP #%1 FEEDBACK %2").arg(index).arg(GetFeedback()));
+        noteStatus("GAP");
+        logTree("GAP");
+        return true;
+    };
+    const auto exportReports = [&](const char* tag) {
+        clickWidget(findChild<QToolButton*>("mode-results"));
+        waitPage("results");
+        QDir().mkpath(dir.filePath("exports"));
+        RefreshReportEntries();
+        auto* results = findChild<QComboBox*>("right-show-results");
+        if (!results) return false;
+        for (int index = 1; index < results->count(); ++index) {
+            if (!selectComboIndex(results, index)) continue;
+            const auto record = SelectedReportRecord();
+            const auto module = record["module"].toString();
+            auto* format = findChild<QComboBox*>("report-format");
+            for (const auto& id : {QString("html"), QString("csv")}) {
+                if (format) {
+                    const int formatIndex = format->findData(id);
+                    if (formatIndex >= 0) selectComboIndex(format, formatIndex);
+                }
+                const auto path = dir.filePath(QString("exports/%1-%2-%3.%4").arg(QString::fromLatin1(tag)).arg(module).arg(index).arg(id));
+                QFile::remove(path);
+                if (auto* name = findChild<QLineEdit*>("report-name")) {
+                    name->setToolTip(path); name->setText(QFileInfo(path).fileName());
+                }
+                UpdateReportExportState();
+                clickWidget(findChild<QPushButton*>("report-export"));
+                pump(600);
+                note(QString("EXPORT %1 format=%2 path=%3 exists=%4").arg(QString::fromLatin1(tag), id, path)
+                    .arg(QFileInfo::exists(path) ? 1 : 0));
+            }
+        }
+        logTree("REPORT");
+        return true;
+    };
+    const auto repeat = [&](int count, const std::function<void(int)>& work) {
+        for (int index = 0; index < count && !stuck; ++index) work(index);
+    };
+    // 掩膜引用失败场景：本地校验必须拦住请求，status 记录页面给出的原因。
+    const auto roiMaskNegative = [&](const QString& label, const QString& text, const QString& keepRef) {
+        navigate("mode-Roi", "nav-Roi");
+        waitPage("roi");
+        clickWidget(findChild<QAbstractButton*>("roi-shape-MaskReference"));
+        pump(200);
+        auto* edit = findChild<QLineEdit*>("roi-mask-reference");
+        std::cout << "MASK_CASE_BEGIN " << label.toStdString() << std::endl;
+        if (edit) {
+            // 保留旧 refId 用于验证“引用残留不能绕过文本校验”的分支。
+            edit->setProperty("refId", keepRef);
+            const QSignalBlocker blocker(edit);
+            edit->setText(text);
+        }
+        QCoreApplication::processEvents();
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        pump(1600);
+        // 每个原型页都有自己的 prototypeStatus；必须取 ROI 页内的那个，否则读到其他页的空标签。
+        QLabel* status = nullptr;
+        if (auto* roiPage = findChild<QWidget*>("prototypePage_roi"))
+            status = roiPage->findChild<QLabel*>("prototypeStatus");
+        if (!status) status = findChild<QLabel*>("prototypeStatus");
+        note(QString("MASK_CASE %1 text=%2 refId=%3 status=%4 lastHost=%5")
+            .arg(label, edit ? edit->text() : QString(), edit ? edit->property("refId").toString() : QString(),
+                 status ? status->text() : QString(), GetFeedback()));
+        std::cout << "MASK_CASE_END " << label.toStdString() << std::endl;
+    };
+
+    note("CHAIN " + chainId);
+    logData("START");
+    logTree("START");
+
+    if (chainId == "C1") {
+        repeat(3, [&](int i) { roiOnce("Box", i); });
+        repeat(3, [&](int i) { roiOnce("Sphere", i); });
+        note("NOTE C1 ROI 约束裁切由 C11 覆盖（裁切页 crop-region 入口）");
+        repeat(10, [&](int i) { cropOnce("Box", i, 10); });
+        logData("END"); shot("C1");
+    } else if (chainId == "C2") {
+        repeat(3, [&](int i) { cropOnce("Sphere", i, 15); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { roiOnce("Sphere", i); });
+        repeat(3, [&](int i) { roiOnce("Cylinder", i); });
+        logData("END"); shot("C2");
+    } else if (chainId == "C3") {
+        repeat(3, [&](int i) { cropOnce("Box", i, 10); });
+        selectInput("裁切");
+        repeat(10, [&](int i) { cropOnce("Cylinder", i, 20); });
+        repeat(3, [&](int i) { roiOnce("Ellipsoid", i); });
+        repeat(3, [&](int i) { roiOnce("Cylinder", i); });
+        logData("END"); shot("C3");
+    } else if (chainId == "C4") {
+        repeat(3, [&](int i) { cropOnce("Plane", i, 10); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { surfaceOnce(i); });
+        logData("END"); shot("C4");
+    } else if (chainId == "C5") {
+        repeat(3, [&](int i) { roiOnce("Cylinder", i); });
+        repeat(3, [&](int i) { roiOnce("Box", i); });
+        // 表面页的“表面选区 ROI”走真实 UI 拾取（从场景选取），不使用测试侧 refId 直写。
+        clickWidget(findChild<QToolButton*>("mode-Surface"));
+        waitPage("surface");
+        pump(800);
+        pickRegion("surface-region", "first-roi");
+        repeat(3, [&](int i) { surfaceOnce(i); });
+        logData("END"); shot("C5");
+    } else if (chainId == "C6") {
+        repeat(3, [&](int i) { roiOnce("Sphere", i); });
+        repeat(3, [&](int i) { roiOnce("HalfSpace", i); });
+        repeat(3, [&](int i) { cropOnce("Box", i, 25); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { surfaceOnce(i); });
+        logData("END"); shot("C6");
+    } else if (chainId == "C7") {
+        repeat(1, [&](int i) { roiOnce("Contour", i); });
+        repeat(1, [&](int i) { roiOnce("ProjectedContour", i); });
+        repeat(3, [&](int i) { cropOnce("Plane", i, 30); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { partOnce(i); });
+        repeat(3, [&](int i) { gapOnce(i); });
+        logData("END"); shot("C7");
+    } else if (chainId == "C8") {
+        // 先分割发布标签，再做掩膜引用：掩膜必须指向已发布、同源的标签图。
+        repeat(1, [&](int i) { partOnce(i); });
+        repeat(1, [&](int i) { roiOnce("HalfSpace", i); });
+        repeat(1, [&](int i) { roiOnce("MaskReference", i); });
+        repeat(2, [&](int i) { partOnce(i + 1); });
+        repeat(3, [&](int i) { gapOnce(i); });
+        exportReports("C8");
+        logData("END"); shot("C8");
+    } else if (chainId == "C9") {
+        repeat(3, [&](int i) { cropOnce("Cylinder", i, 10); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { cropOnce("Box", i, 20); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { roiOnce("Ellipsoid", i); });
+        repeat(3, [&](int i) { roiOnce("Brush", i); });
+        repeat(3, [&](int i) { cropOnce("Sphere", i, 30); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { surfaceOnce(i); });
+        exportReports("C9");
+        logData("END"); shot("C9");
+    } else if (chainId == "C10") {
+        repeat(3, [&](int i) { roiOnce("Box", i); });
+        repeat(3, [&](int i) { roiOnce("Sphere", i); });
+        repeat(3, [&](int i) { cropOnce("Box", i, 10); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { roiOnce("Cylinder", i); });
+        repeat(3, [&](int i) { roiOnce("EllipticCylinder", i); });
+        repeat(3, [&](int i) { cropOnce("Sphere", i, 20); });
+        selectInput("裁切");
+        repeat(3, [&](int i) { surfaceOnce(i); });
+        exportReports("C10");
+        logData("END"); shot("C10");
+    } else if (chainId == "C11") {
+        // ROI → 裁切：先在 ROI 页建立盒形/球形区域，再在裁切页用“从场景选取”指定
+        // crop-region，BuildResult 携带 inputRoi 从 Root 构建（不消费裁切历史）。
+        repeat(1, [&](int i) { roiOnce("Box", i); });
+        repeat(1, [&](int i) { roiOnce("Sphere", i); });
+        navigate("mode-Roi", "nav-Crop");
+        waitPage("crop");
+        pump(800);
+        pickRegion("crop-region", "first-roi");
+        cropOnce("Box", 0, 10);
+        selectInput("裁切");
+        surfaceOnce(0);
+        logData("END"); shot("C11");
+    } else if (chainId == "C12") {
+        // 掩膜引用专项：先分割出标签 → 连续 10 次掩膜引用 ROI 保存 → 失败场景本地拦截。
+        repeat(1, [&](int i) { partOnce(i); });
+        repeat(10, [&](int i) { roiOnce("MaskReference", i); });
+        QString labelRef;
+        if (const auto session = GetSession())
+            for (const auto& labels : session->GetLabelMapDescriptors()) {
+                labelRef = GetRefText(labels.dataRevision);
+                if (!labelRef.isEmpty()) break;
+            }
+        QString roiRef;
+        if (const auto session = GetSession())
+            for (const auto& roi : session->GetRoiDescriptors(true)) {
+                roiRef = GetRefText(roi.revision);
+                if (!roiRef.isEmpty()) break;
+            }
+        const auto data = descriptor();
+        const auto sourceRef = data ? GetRefText(data->dataRevision) : QString();
+        roiMaskNegative("empty", QString(), QString());
+        roiMaskNegative("bad-format", "not-a-revision", QString());
+        roiMaskNegative("roi-geometry", roiRef, labelRef);
+        roiMaskNegative("source-volume", sourceRef, labelRef);
+        exportReports("C12");
+        logData("END"); shot("C12");
+    } else if (chainId == "M1") {
+        // 零件分割 → 表面测定 → 测厚：壁厚页显式选择本轮同源标签与正式表面，
+        // 再点“开始测厚”；评价后回归孔隙并导出报告。
+        partOnce(0);
+        surfaceOnce(0);
+        if (auto* surfacePanel = GetModule("Surface")) {
+            surfacePanel->Observe();
+            const auto state = surfacePanel->GetObservedState();
+            note(QString("SURFACE_METRICS points=%1 objectCount=%2 areaMM2=%3 volumeMM3=%4 areaObjects=%5 volumeObjects=%6")
+                .arg(state["points"].toString(), state["objectCount"].toVariant().toString())
+                .arg(state["surfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["surfaceVolumeMM3"].toDouble(), 0, 'g', 17)
+                .arg(state["surfaceAreaObjectCount"].toString(), state["surfaceVolumeObjectCount"].toString()));
+        }
+        navigate("mode-Part", "nav-Wall");
+        waitPage("wall");
+        pump(800);
+        auto* wallPage = ActivePage();
+        if (wallPage) wallPage->ScrollToField("wall-label-ref");
+        pump(400);
+        shot("wall-before-pick");
+        const auto fieldValue = [&](const QString& id) {
+            auto* edit = findChild<QLineEdit*>(id);
+            if (!edit) return QString("<missing>");
+            const auto ref = edit->property("refId").toString();
+            return edit->text() + " / " + (ref.isEmpty() ? QString("<empty>") : ref);
+        };
+        note("WALL_FIELD_BEFORE labels=" + fieldValue("wall-label-ref") + " mesh=" + fieldValue("wall-mesh"));
+        QString labelRef, meshRef, surfaceSource;
+        if (auto* panel = GetModule("Wall")) {
+            const auto& workflow = panel->GetContext().workflow;
+            if (workflow.getPartLabels) labelRef = GetRefText(workflow.getPartLabels());
+            if (const auto surface = workflow.GetMeasurementSurface()) {
+                surfaceSource = GetRefText(surface->source);
+                meshRef = GetRefText(surface->mesh);
+            }
+        }
+        note(QString("WALL_WORKFLOW labels=%1 surfaceSource=%2 surfaceMesh=%3")
+            .arg(labelRef.isEmpty() ? QString("<empty>") : labelRef,
+                 surfaceSource.isEmpty() ? QString("<empty>") : surfaceSource,
+                 meshRef.isEmpty() ? QString("<empty>") : meshRef));
+        pickReferenceChoice("wall-label-ref", labelRef);
+        pickReferenceChoice("wall-mesh", meshRef);
+        if (wallPage) wallPage->ScrollToField("wall-mesh");
+        pump(400);
+        shot("wall-after-pick");
+        note("WALL_FIELD_AFTER labels=" + fieldValue("wall-label-ref") + " mesh=" + fieldValue("wall-mesh"));
+        // 判据实际输入：标签目录的 sourceRevision 与当前体数据修订是否一致。
+        if (auto session = GetSession()) {
+            auto* labelEdit = findChild<QLineEdit*>("wall-label-ref");
+            const auto selectedLabels = labelEdit ? labelEdit->property("refId").toString() : QString();
+            for (const auto& descriptor : session->GetLabelMapDescriptors())
+                note(QString("WALL_LABEL_DESCRIPTOR selected=%1 ref=%2 source=%3")
+                    .arg(GetRefText(descriptor.dataRevision) == selectedLabels ? 1 : 0)
+                    .arg(GetRefText(descriptor.dataRevision), GetRefText(descriptor.sourceRevision)));
+        }
+        if (auto* panel = GetModule("Wall")) {
+            panel->Observe();
+            const auto observed = panel->GetObservedState();
+            const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+            note(QString("WALL_GATE image=%1 preparationProblem=%2")
+                .arg(image ? GetRefText(image->dataRevision) : QString("<none>"),
+                     observed["preparationProblem"].toString().isEmpty() ? QString("<none>")
+                         : observed["preparationProblem"].toString().replace('\n', " | ")));
+        }
+        // 整卷尺度约 12×36×12 mm；默认 1 mm 搜索距离不足以跨过常见壁厚，
+        // 显式放宽到 3 mm 并保留采样间距 0.1 mm。该值随参数记录进报告。
+        if (auto* page = ActivePage()) page->SetFieldText("wall-distance", "3");
+        pump(300);
+        clickWidget(findChild<QPushButton*>("wall-run"));
+        if (auto* panel = GetModule("Wall"))
+            waitUntil([panel]() { return !panel->GetHasPending(); }, 1800000);
+        note("WALL FEEDBACK " + GetFeedback());
+        noteStatus("WALL");
+        logTree("WALL");
+        shot("wall-result");
+        clickWidget(findChild<QAbstractButton*>("wall-tabs-evaluate"));
+        pump(600);
+        clickWidget(findChild<QPushButton*>("wall-evaluate"));
+        if (auto* panel = GetModule("Wall"))
+            waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+        note("WALL_EVAL FEEDBACK " + GetFeedback());
+        shot("wall-eval");
+        gapOnce(0);
+        // 孔隙回归：结果与统计页显示正式结果目录对象数（本次应仍为 279 / 3 页）。
+        clickWidget(findChild<QAbstractButton*>("gap-tabs-results"));
+        pump(1200);
+        waitUntil([this]() {
+            auto* page = findChild<QLabel*>("gap-page-label");
+            auto* count = findChild<QLabel*>("gap-result-count");
+            return page && count && !page->text().isEmpty() && page->text() != "第 0 / 0 页"
+                && !count->text().isEmpty();
+        }, 15000);
+        if (auto* label = findChild<QLabel*>("gap-result-count")) note("GAP_COUNT " + label->text());
+        if (auto* label = findChild<QLabel*>("gap-page-label")) note("GAP_PAGER " + label->text());
+        shot("gap-results");
+        // 报告页：只导出本轮业务链涉及的模块，便于核对数值是否进入 HTML/CSV。
+        clickWidget(findChild<QToolButton*>("mode-results"));
+        waitPage("results");
+        QDir().mkpath(dir.filePath("exports"));
+        RefreshReportEntries();
+        if (auto* results = findChild<QComboBox*>("right-show-results")) {
+            for (int index = 1; index < results->count(); ++index) {
+                if (!selectComboIndex(results, index)) continue;
+                const auto record = SelectedReportRecord();
+                const auto module = record["module"].toString();
+                if (module != "Wall" && module != "Surface" && module != "Gap" && module != "Part") continue;
+                const auto action = record["action"].toString();
+                if (module == "Wall") {
+                    const auto r = record["result"].toObject();
+                    note(QString("WALL_REPORT minimum=%1 maximum=%2 mean=%3 sampleCount=%4 validCount=%5 coverage=%6 "
+                                 "regionCount=%7 belowRegionCount=%8 aboveRegionCount=%9")
+                        .arg(r["minimum"].toDouble(), 0, 'g', 17).arg(r["maximum"].toDouble(), 0, 'g', 17)
+                        .arg(r["mean"].toDouble(), 0, 'g', 17).arg(r["sampleCount"].toString(), r["validCount"].toString())
+                        .arg(r["coverage"].toDouble(), 0, 'g', 17).arg(r["regionCount"].toString(),
+                             r["belowRegionCount"].toString(), r["aboveRegionCount"].toString()));
+                }
+                if (module == "Surface") {
+                    const auto r = record["result"].toObject();
+                    note(QString("SURFACE_REPORT areaMM2=%1 volumeMM3=%2 areaObjects=%3 volumeObjects=%4")
+                        .arg(r["surfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                        .arg(r["surfaceVolumeMM3"].toDouble(), 0, 'g', 17)
+                        .arg(r["surfaceAreaObjectCount"].toString(), r["surfaceVolumeObjectCount"].toString()));
+                }
+                auto* format = findChild<QComboBox*>("report-format");
+                for (const auto& id : {QString("html"), QString("csv")}) {
+                    if (format) {
+                        const int formatIndex = format->findData(id);
+                        if (formatIndex >= 0) selectComboIndex(format, formatIndex);
+                    }
+                    const auto path = dir.filePath(QString("exports/M1-%1-%2.%3").arg(module, action, id));
+                    QFile::remove(path);
+                    if (auto* name = findChild<QLineEdit*>("report-name")) {
+                        name->setToolTip(path); name->setText(QFileInfo(path).fileName());
+                    }
+                    UpdateReportExportState();
+                    clickWidget(findChild<QPushButton*>("report-export"));
+                    pump(600);
+                    note(QString("EXPORT module=%1 action=%2 format=%3 path=%4 exists=%5")
+                        .arg(module, action, id, path).arg(QFileInfo::exists(path) ? 1 : 0));
+                }
+            }
+        }
+        logData("END"); shot("M1");
+    } else {
+        note("UNKNOWN CHAIN " + chainId);
+    }
+    note(QString("CHAIN_SECONDS %1").arg(clock.elapsed() / 1000.0, 0, 'f', 1));
+    flush();
+    std::cout << "COMBO_DONE " << chainId.toStdString() << std::endl;
+}
+
+// 测试钩子：逐形状保存 ROI（含修复后的特殊形状），记录请求回执与几何。
+void TestWindow::RunRoiShapes(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    const auto note = [&](const QString& text) { lines << text; };
+    const auto flush = [&]() {
+        QFile file(dir.filePath("roi-shapes.log"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << lines.join('\n') << '\n';
+        }
+        std::cout << "ROISHAPES\n" << lines.join('\n').toStdString() << std::endl;
+        lines.clear();
+    };
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto sendMouse = [](QWidget* receiver, QEvent::Type type, const QPoint& global,
+        Qt::MouseButtons buttons, Qt::MouseButton button) {
+        if (!receiver) return;
+        QMouseEvent event(type, receiver->mapFromGlobal(global), global, button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(receiver, &event);
+        QCoreApplication::processEvents();
+    };
+    const auto clickGlobal = [&](QWidget* top, const QPoint& global) {
+        auto* topWindow = top ? top->window() : nullptr;
+        if (!topWindow) return;
+        QWidget* hit = topWindow->childAt(topWindow->mapFromGlobal(global));
+        note(QString("CLICK global=%1,%2 hit=%3").arg(global.x()).arg(global.y())
+            .arg(hit ? (hit->objectName().isEmpty() ? QString(hit->metaObject()->className()) : hit->objectName()) : QString("none")));
+        QWidget* receiver = hit ? hit : topWindow;
+        sendMouse(receiver, QEvent::MouseButtonPress, global, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(receiver, QEvent::MouseButtonRelease, global, Qt::NoButton, Qt::LeftButton);
+    };
+    const auto clickWidget = [&](QWidget* target) {
+        if (!target) { note("CLICK target=null"); return; }
+        note(QString("CLICK_HIT target=%1 enabled=%2").arg(target->objectName()).arg(target->isEnabled() ? 1 : 0));
+        clickGlobal(target, target->mapToGlobal(target->rect().center()));
+    };
+    const auto typeInto = [&](const QString& id, const QString& text) {
+        auto* edit = findChild<QLineEdit*>(id);
+        if (!edit) { note("TYPE missing " + id); return; }
+        clickWidget(edit);
+        edit->setText(text);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        QCoreApplication::processEvents();
+        note(QString("TYPE %1=%2").arg(id, text));
+    };
+    const auto setVector = [&](const QString& id, double x, double y, double z) {
+        typeInto(id + "-0", QString::number(x, 'g', 8));
+        typeInto(id + "-1", QString::number(y, 'g', 8));
+        typeInto(id + "-2", QString::number(z, 'g', 8));
+    };
+    const auto navigate = [&](const QString& modeObject, const QString& navObject) {
+        auto* button = findChild<QToolButton*>(modeObject);
+        if (!button) return;
+        auto* menu = button->menu();
+        if (!menu) { clickWidget(button); pump(700); return; }
+        QAction* action = nullptr;
+        for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
+        if (!action) return;
+        const QPoint center = button->mapToGlobal(button->rect().center());
+        QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
+            button->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+        QTimer::singleShot(300, this, [menu, action] {
+            if (!menu->isVisible()) { action->trigger(); return; }
+            const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+            QWidget* receiver = menu->childAt(menu->mapFromGlobal(global));
+            if (!receiver) receiver = menu;
+            QMouseEvent press(QEvent::MouseButtonPress, receiver->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &release);
+        });
+        pump(1200);
+        if (menu->isVisible()) menu->hide();
+    };
+    const auto logRois = [&](const char* label) {
+        const auto session = GetSession();
+        if (!session) return;
+        for (const auto& roi : session->GetRoiDescriptors(true)) {
+            if (roi.definition.nodes.empty()) continue;
+            const auto& p = roi.definition.nodes.back().primitive;
+            QString matrix, box;
+            for (std::size_t index = 0; index < p.localToSource.size(); ++index)
+                matrix += QString(index ? "," : "") + QString::number(p.localToSource[index], 'g', 8);
+            if (p.shape == RoiShape::Box || p.shape == RoiShape::Ellipsoid) {
+                std::array<double, 3> low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
+                for (int corner = 0; corner < 8; ++corner) {
+                    std::array<double, 3> local{(corner & 1) ? 1.0 : -1.0, (corner & 2) ? 1.0 : -1.0, (corner & 4) ? 1.0 : -1.0};
+                    for (int row = 0; row < 3; ++row) {
+                        double value = p.localToSource[row * 4 + 3];
+                        for (int axis = 0; axis < 3; ++axis) value += p.localToSource[row * 4 + axis] * local[axis];
+                        low[row] = std::min(low[row], value);
+                        high[row] = std::max(high[row], value);
+                    }
+                }
+                box = QString("boxWorld=%1,%2,%3..%4,%5,%6").arg(low[0], 0, 'g', 8).arg(low[1], 0, 'g', 8)
+                    .arg(low[2], 0, 'g', 8).arg(high[0], 0, 'g', 8).arg(high[1], 0, 'g', 8).arg(high[2], 0, 'g', 8);
+            }
+            note(QString("%1 ROI name=\"%2\" shape=%3 origin=%4,%5,%6 radius=%7 height=%8 normal=%9,%10,%11 matrix=%12 %13")
+                .arg(QString::fromLatin1(label), QString::fromStdString(roi.metadata.name))
+                .arg(static_cast<int>(p.shape)).arg(p.origin[0]).arg(p.origin[1]).arg(p.origin[2])
+                .arg(p.radius).arg(p.height).arg(p.normal[0]).arg(p.normal[1]).arg(p.normal[2]).arg(matrix, box));
+        }
+    };
+    navigate("mode-Roi", "nav-Roi");
+    pump(800);
+    const auto session = GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!descriptor) { note("NO DATA"); flush(); return; }
+    const double cx = descriptor->origin[0] + (descriptor->dims[0] - 1) * 0.5 * descriptor->spacing[0];
+    const double cy = descriptor->origin[1] + (descriptor->dims[1] - 1) * 0.5 * descriptor->spacing[1];
+    const double cz = descriptor->origin[2] + (descriptor->dims[2] - 1) * 0.5 * descriptor->spacing[2];
+    const double sx = (descriptor->dims[0] - 1) * descriptor->spacing[0];
+    const double sy = (descriptor->dims[1] - 1) * descriptor->spacing[1];
+    const double sz = (descriptor->dims[2] - 1) * descriptor->spacing[2];
+    const double radius = std::max(0.5, std::min(std::min(sx, sy), sz) * 0.1);
+
+    const auto saveShape = [&](const QString& shape, int index) {
+        clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
+        pump(200);
+        setVector("roi-center", cx + index * 0.2, cy, cz);
+        if (shape == "Box" || shape == "Ellipsoid") setVector("roi-size", sx / 3.0, sy / 3.0, sz / 3.0);
+        if (shape == "Sphere" || shape == "Brush") typeInto("roi-radius", QString::number(radius, 'g', 8));
+        if (shape == "Cylinder") {
+            typeInto("roi-radius", QString::number(radius, 'g', 8));
+            typeInto("roi-height", QString::number(sz / 4.0, 'g', 8));
+            setVector("roi-axis", 0, 0, 1);
+        }
+        if (shape == "EllipticCylinder") {
+            setVector("roi-size", sx / 4.0, sy / 4.0, sz / 4.0);
+            typeInto("roi-height", QString::number(sz / 4.0, 'g', 8));
+            setVector("roi-axis", 0, 0, 1);
+        }
+        if (shape == "HalfSpace") setVector("roi-normal", 0, 0, 1);
+        if (shape == "Contour" || shape == "ProjectedContour") {
+            if (auto* contour = findChild<QPlainTextEdit*>("roi-contour")) {
+                clickWidget(contour);
+                contour->setPlainText(QString("%1 %2\n%3 %4\n%5 %6\n%7 %8")
+                    .arg(cx - radius).arg(cy - radius).arg(cx + radius).arg(cy - radius)
+                    .arg(cx + radius).arg(cy + radius).arg(cx - radius).arg(cy + radius));
+            }
+        }
+        if (shape == "MaskReference") {
+            if (index == 0) {
+                // 走“从场景选取”按钮：点开后由定时器选择第一项（合法修订串）。
+                auto* edit = findChild<QLineEdit*>("roi-mask-reference");
+                auto* pick = edit && edit->parentWidget()
+                    ? edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton") : nullptr;
+                if (!pick) pick = findChild<QPushButton*>("prototypeTrailingButton");
+                if (pick) {
+                    // 菜单用 exec() 形成模态循环：定时器必须先排好，再点按钮。
+                    QTimer::singleShot(300, this, [] {
+                        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                        if (!menu) return;
+                        const auto actions = menu->actions();
+                        if (actions.isEmpty()) { menu->hide(); return; }
+                        const auto target = menu->mapToGlobal(menu->actionGeometry(actions.first()).center());
+                        QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                        QApplication::sendEvent(menu, &press);
+                        QMouseEvent release(QEvent::MouseButtonRelease, menu->mapFromGlobal(target), target, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                        QApplication::sendEvent(menu, &release);
+                    });
+                    clickWidget(pick);
+                    pump(600);
+                    if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
+                    note("MASK ref=" + (edit ? edit->property("refId").toString() : QString("<none>")));
+                } else {
+                    note("MASK picker missing");
+                }
+            } else {
+                // 非法修订串：验证本地格式校验（不应提交）。
+                typeInto("roi-mask-reference", "not-a-revision");
+            }
+        }
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        pump(2600);
+        auto* status = findChild<QLabel*>("prototypeStatus");
+        note(QString("SHAPE %1 #%2 FEEDBACK %3 STATUS %4").arg(shape).arg(index)
+            .arg(GetFeedback()).arg(status ? status->text() : QString()));
+        logRois("ROI");
+        QCoreApplication::processEvents();
+        const auto pixmap = grab();
+        pixmap.save(dir.filePath(QString("shape-%1-%2.png").arg(shape).arg(index)));
+    };
+
+    saveShape("Box", 0);
+    saveShape("Sphere", 0);
+    saveShape("Cylinder", 0);
+    saveShape("Ellipsoid", 0);
+    saveShape("HalfSpace", 0);
+    saveShape("EllipticCylinder", 0);
+    saveShape("Contour", 0);
+    saveShape("ProjectedContour", 0);
+    saveShape("Brush", 0);
+    saveShape("MaskReference", 0);
+    saveShape("MaskReference", 1); // 第二例：非法修订串，验证本地格式校验
+    flush();
+    std::cout << "ROISHAPES_DONE" << std::endl;
+}
+
+// 测试钩子：ROI 编辑保存、并/交/差、形态学膨胀/腐蚀的进程内点击闭环。
+// 只使用既有页面控件与动作；结果对象与采样体积从会话读取，不复制业务模型。
+void TestWindow::RunRoiEditOp(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    // 逐步写 stdout，阻塞时也能从日志定位停在哪个交互。
+    const auto note = [&](const QString& text) {
+        lines << text;
+        std::cout << "ROIEDITOP_STEP " << text.toStdString() << std::endl;
+    };
+    const auto flush = [&]() {
+        QFile file(dir.filePath("roi-editop.log"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << lines.join('\n') << '\n';
+        }
+        std::cout << "ROIEDITOP\n" << lines.join('\n').toStdString() << std::endl;
+    };
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto sendMouse = [](QWidget* receiver, QEvent::Type type, const QPoint& global,
+        Qt::MouseButtons buttons, Qt::MouseButton button) {
+        if (!receiver) return;
+        QMouseEvent event(type, receiver->mapFromGlobal(global), global, button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(receiver, &event);
+        QCoreApplication::processEvents();
+    };
+    const auto clickGlobal = [&](QWidget* top, const QPoint& global) {
+        auto* topWindow = top ? top->window() : nullptr;
+        if (!topWindow) return;
+        QWidget* hit = topWindow->childAt(topWindow->mapFromGlobal(global));
+        note(QString("CLICK global=%1,%2 hit=%3").arg(global.x()).arg(global.y())
+            .arg(hit ? (hit->objectName().isEmpty() ? QString(hit->metaObject()->className()) : hit->objectName()) : QString("none")));
+        QWidget* receiver = hit ? hit : topWindow;
+        sendMouse(receiver, QEvent::MouseButtonPress, global, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(receiver, QEvent::MouseButtonRelease, global, Qt::NoButton, Qt::LeftButton);
+    };
+    const auto clickWidget = [&](QWidget* target) {
+        if (!target) { note("CLICK target=null"); return; }
+        note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
+            .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
+        clickGlobal(target, target->mapToGlobal(target->rect().center()));
+    };
+    const auto typeInto = [&](const QString& id, const QString& text) {
+        auto* edit = findChild<QLineEdit*>(id);
+        if (!edit) { note("TYPE missing " + id); return; }
+        clickWidget(edit);
+        edit->setText(text);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        QCoreApplication::processEvents();
+        note(QString("TYPE %1=%2").arg(id, text));
+    };
+    const auto setVector = [&](const QString& id, double x, double y, double z) {
+        typeInto(id + "-0", QString::number(x, 'g', 8));
+        typeInto(id + "-1", QString::number(y, 'g', 8));
+        typeInto(id + "-2", QString::number(z, 'g', 8));
+    };
+    const auto fieldText = [&](const QString& id) -> QString {
+        auto* edit = findChild<QLineEdit*>(id);
+        return edit ? edit->text().trimmed() : QString("<missing>");
+    };
+    const auto checkedMode = [&](const QString& id) -> QString {
+        for (auto* button : findChildren<QAbstractButton*>()) {
+            if (!button->objectName().startsWith(id + "-") || !button->isChecked()) continue;
+            return button->objectName().mid(id.size() + 1);
+        }
+        return {};
+    };
+    // 参数区是滚动视图；点击前先把目标行滚入视口，否则注入坐标会落在页外控件上。
+    const auto scrollTo = [&](const QString& id) {
+        if (auto* page = ActivePage()) page->ScrollToField(id);
+        pump(350);
+    };
+    const auto navigate = [&](const QString& modeObject, const QString& navObject) {
+        auto* button = findChild<QToolButton*>(modeObject);
+        if (!button) return;
+        auto* menu = button->menu();
+        if (!menu) { clickWidget(button); pump(700); return; }
+        QAction* action = nullptr;
+        for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
+        if (!action) return;
+        const QPoint center = button->mapToGlobal(button->rect().center());
+        QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
+            button->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+        QTimer::singleShot(300, this, [menu, action] {
+            if (!menu->isVisible()) { action->trigger(); return; }
+            const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+            QWidget* receiver = menu->childAt(menu->mapFromGlobal(global));
+            if (!receiver) receiver = menu;
+            QMouseEvent press(QEvent::MouseButtonPress, receiver->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global), global,
+                Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &release);
+        });
+        // 菜单若因时序没有关闭，兜底触发同一动作并收起，避免嵌套事件循环卡住。
+        QTimer::singleShot(1500, this, [menu, action] {
+            if (!menu->isVisible()) return;
+            action->trigger();
+            menu->close();
+        });
+        pump(1200);
+        if (menu->isVisible()) menu->hide();
+    };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        grab().save(dir.filePath(name + ".png"));
+        note("SHOT " + name);
+    };
+    if (!GetSession()) { note("NO SESSION"); flush(); std::cout << "ROIEDITOP_NO_SESSION" << std::endl; return; }
+    const auto rois = [&]() {
+        const auto current = GetSession();
+        return current ? current->GetRoiDescriptors(true) : std::vector<RoiDescriptor>{};
+    };
+    const auto shapeName = [](RoiShape shape) -> QString {
+        switch (shape) {
+        case RoiShape::Box: return "Box";
+        case RoiShape::Sphere: return "Sphere";
+        case RoiShape::Cylinder: return "Cylinder";
+        case RoiShape::Ellipsoid: return "Ellipsoid";
+        case RoiShape::HalfSpace: return "HalfSpace";
+        case RoiShape::EllipticCylinder: return "EllipticCylinder";
+        case RoiShape::Contour: return "Contour";
+        case RoiShape::ProjectedContour: return "ProjectedContour";
+        case RoiShape::Brush: return "Brush";
+        case RoiShape::MaskReference: return "MaskReference";
+        case RoiShape::VoxelSet: return "VoxelSet";
+        }
+        return QString("Shape%1").arg(static_cast<int>(shape));
+    };
+    const auto logRoi = [&](const char* label, const RoiDescriptor& roi) {
+        QString structure;
+        for (const auto& node : roi.definition.nodes) {
+            if (node.kind == RoiNodeKind::Union || node.kind == RoiNodeKind::Intersection
+                || node.kind == RoiNodeKind::Difference) {
+                const auto kind = node.kind == RoiNodeKind::Union ? "Union"
+                    : node.kind == RoiNodeKind::Intersection ? "Intersection" : "Difference";
+                structure += QString("%1(%2,%3);").arg(kind).arg(node.left).arg(node.right);
+                continue;
+            }
+            const auto& p = node.primitive;
+            QString matrix, box;
+            for (std::size_t index = 0; index < p.localToSource.size(); ++index)
+                matrix += QString(index ? "," : "") + QString::number(p.localToSource[index], 'g', 8);
+            if (p.shape == RoiShape::Box || p.shape == RoiShape::Ellipsoid) {
+                std::array<double, 3> low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
+                for (int corner = 0; corner < 8; ++corner) {
+                    std::array<double, 3> local{(corner & 1) ? 1.0 : -1.0, (corner & 2) ? 1.0 : -1.0, (corner & 4) ? 1.0 : -1.0};
+                    for (int rowNo = 0; rowNo < 3; ++rowNo) {
+                        double value = p.localToSource[rowNo * 4 + 3];
+                        for (int axis = 0; axis < 3; ++axis) value += p.localToSource[rowNo * 4 + axis] * local[axis];
+                        low[rowNo] = std::min(low[rowNo], value);
+                        high[rowNo] = std::max(high[rowNo], value);
+                    }
+                }
+                box = QString("boxWorld=%1,%2,%3..%4,%5,%6")
+                    .arg(QString::number(low[0], 'g', 8)).arg(QString::number(low[1], 'g', 8))
+                    .arg(QString::number(low[2], 'g', 8)).arg(QString::number(high[0], 'g', 8))
+                    .arg(QString::number(high[1], 'g', 8)).arg(QString::number(high[2], 'g', 8));
+            }
+            note(QString("%1 ROI name=\"%2\" ref=%3 shape=%4 origin=%5,%6,%7 radius=%8 height=%9 normal=%10,%11,%12 matrix=%13 %14")
+                .arg(QString::fromLatin1(label)).arg(QString::fromStdString(roi.metadata.name))
+                .arg(GetRefText(roi.revision)).arg(shapeName(p.shape))
+                .arg(QString::number(p.origin[0], 'g', 8)).arg(QString::number(p.origin[1], 'g', 8))
+                .arg(QString::number(p.origin[2], 'g', 8)).arg(QString::number(p.radius, 'g', 8))
+                .arg(QString::number(p.height, 'g', 8)).arg(QString::number(p.normal[0], 'g', 8))
+                .arg(QString::number(p.normal[1], 'g', 8)).arg(QString::number(p.normal[2], 'g', 8))
+                .arg(matrix, box));
+        }
+        note(QString("%1 DEFINITION name=\"%2\" ref=%3 nodes=%4 %5")
+            .arg(QString::fromLatin1(label)).arg(QString::fromStdString(roi.metadata.name))
+            .arg(GetRefText(roi.revision)).arg(roi.definition.nodes.size()).arg(structure));
+    };
+    const auto sampledCells = [&](const DataRevisionRef& roiRef) -> QPair<std::size_t, std::size_t> {
+        if (!m_workflow.readGraySamples) { note("SAMPLE unavailable"); return {0, 0}; }
+        const auto current = GetSession();
+        const auto input = current ? current->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (!input) { note("SAMPLE no-data"); return {0, 0}; }
+        std::size_t total = 0, members = 0, offset = 0;
+        try {
+            for (int guard = 0; guard < 4096; ++guard) {
+                const auto samples = m_workflow.readGraySamples(input->dataRevision, roiRef, offset, {});
+                total = samples.total;
+                members += samples.values.size();
+                if (samples.next <= offset || samples.next >= samples.total) break;
+                offset = samples.next;
+            }
+        } catch (const std::exception& error) {
+            note(QString("SAMPLE_FAILED ref=%1 what=%2").arg(GetRefText(roiRef), QString::fromUtf8(error.what())));
+            return {0, 0};
+        }
+        return {members, total};
+    };
+    const auto logSample = [&](const char* label, const RoiDescriptor& roi) {
+        const auto sample = sampledCells(roi.revision);
+        note(QString("SAMPLE %1 name=\"%2\" ref=%3 members=%4 total=%5")
+            .arg(QString::fromLatin1(label), QString::fromStdString(roi.metadata.name),
+                GetRefText(roi.revision)).arg(sample.first).arg(sample.second));
+        return sample;
+    };
+    const auto refSet = [&]() {
+        std::set<QString> ids;
+        for (const auto& roi : rois()) ids.insert(GetRefText(roi.revision));
+        return ids;
+    };
+    const auto createRoi = [&](const QString& shape, const QJsonArray& center, double radius,
+        double height, const QString& tag) -> std::optional<RoiDescriptor> {
+        const auto before = refSet();
+        clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
+        pump(300);
+        setVector("roi-center", center.at(0).toDouble(), center.at(1).toDouble(), center.at(2).toDouble());
+        if (shape == "Sphere" || shape == "Cylinder")
+            typeInto("roi-radius", QString::number(radius, 'g', 8));
+        if (shape == "Cylinder") {
+            typeInto("roi-height", QString::number(height, 'g', 8));
+            setVector("roi-axis", 0, 0, 1);
+        }
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        pump(2600);
+        note("CREATE " + tag + " " + shape + " feedback=" + GetFeedback());
+        for (const auto& roi : rois()) {
+            if (before.count(GetRefText(roi.revision))) continue;
+            logRoi("CREATED", roi);
+            return roi;
+        }
+        note("CREATE_FAILED " + tag);
+        return {};
+    };
+    const auto pickReference = [&](const QString& fieldId, const QString& ref) -> bool {
+        auto* edit = findChild<QLineEdit*>(fieldId);
+        if (!edit) { note("PICK missing " + fieldId); return false; }
+        auto* pick = edit->parentWidget()
+            ? edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton") : nullptr;
+        if (!pick) { note("PICK button missing " + fieldId); return false; }
+        int index = -1, listed = 0;
+        const auto current = GetSession();
+        const auto input = current ? current->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (input)
+            for (const auto& roi : rois()) {
+                if (roi.definition.source != input->dataRevision) continue;
+                if (GetRefText(roi.revision) == ref) { index = listed; break; }
+                ++listed;
+            }
+        if (index < 0) { note("PICK ref-not-listed " + fieldId + " " + ref); return false; }
+        QTimer::singleShot(500, this, [index] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            const auto actions = menu->actions();
+            if (index >= actions.size()) { menu->hide(); return; }
+            const auto target = menu->mapToGlobal(menu->actionGeometry(actions[index]).center());
+            QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, menu->mapFromGlobal(target), target,
+                Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &release);
+        });
+        // 同导航菜单：兜底触发目标项并收起，避免 exec() 的模态循环无法退出。
+        QTimer::singleShot(1500, this, [index] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            const auto actions = menu->actions();
+            if (index < actions.size()) actions[index]->trigger();
+            menu->close();
+        });
+        clickWidget(pick);
+        pump(900);
+        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
+        auto got = edit->property("refId").toString();
+        if (got != ref) {
+            // 菜单注入在部分时序下未能选中；用同一字段的提交链写入等价值，日志保留区别。
+            note("PICK direct-fallback " + fieldId);
+            edit->setText(ref);
+            edit->setProperty("refId", ref);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+            pump(300);
+            got = edit->property("refId").toString();
+        }
+        note(QString("PICK %1 menuIndex=%2 expected=%3 got=%4").arg(fieldId).arg(index).arg(ref, got));
+        return got == ref;
+    };
+    const auto resultByName = [&](const QString& name) -> std::optional<RoiDescriptor> {
+        for (const auto& roi : rois())
+            if (QString::fromStdString(roi.metadata.name) == name) return roi;
+        return {};
+    };
+    const auto waitCount = [&](std::size_t expected) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < 120000) {
+            if (rois().size() >= expected) return true;
+            pump(400);
+        }
+        return false;
+    };
+    const auto runOperation = [&](const QString& tag, const QString& expectedName, const QString& familyMode,
+        const QString& setMode, const QString& morphMode, const QString& morphRadius) -> std::optional<RoiDescriptor> {
+        scrollTo("roi-family");
+        clickWidget(findChild<QAbstractButton*>("roi-family-" + familyMode));
+        pump(400);
+        if (familyMode == "set") {
+            scrollTo("roi-set-operation");
+            clickWidget(findChild<QAbstractButton*>("roi-set-operation-" + setMode));
+        } else {
+            scrollTo("roi-morph-operation");
+            clickWidget(findChild<QAbstractButton*>("roi-morph-operation-" + morphMode));
+            scrollTo("roi-morph-radius");
+            typeInto("roi-morph-radius", morphRadius);
+        }
+        pump(300);
+        shot(tag + "-before");
+        const auto before = rois().size();
+        clickWidget(findChild<QPushButton*>("roi-run"));
+        if (!waitCount(before + 1)) {
+            note(QString("%1 TIMEOUT count=%2 feedback=%3").arg(tag).arg(rois().size()).arg(GetFeedback()));
+            shot(tag + "-failed");
+            return {};
+        }
+        pump(800);
+        const auto result = resultByName(expectedName);
+        note(QString("%1 count before=%2 after=%3 feedback=%4").arg(tag).arg(before).arg(rois().size()).arg(GetFeedback()));
+        if (result) logRoi("RESULT", *result);
+        else note(tag + " RESULT_MISSING name=" + expectedName);
+        shot(tag + "-after");
+        return result;
+    };
+
+    navigate("mode-Roi", "nav-Roi");
+    pump(800);
+    const auto session = GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!descriptor) { note("NO DATA"); flush(); return; }
+    const double cx = descriptor->origin[0] + (descriptor->dims[0] - 1) * 0.5 * descriptor->spacing[0];
+    const double cy = descriptor->origin[1] + (descriptor->dims[1] - 1) * 0.5 * descriptor->spacing[1];
+    const double cz = descriptor->origin[2] + (descriptor->dims[2] - 1) * 0.5 * descriptor->spacing[2];
+    note(QString("DATA dims=%1,%2,%3 spacing=%4,%5,%6 center=%7,%8,%9")
+        .arg(descriptor->dims[0]).arg(descriptor->dims[1]).arg(descriptor->dims[2])
+        .arg(QString::number(descriptor->spacing[0], 'g', 8)).arg(QString::number(descriptor->spacing[1], 'g', 8))
+        .arg(QString::number(descriptor->spacing[2], 'g', 8)).arg(QString::number(cx, 'g', 8))
+        .arg(QString::number(cy, 'g', 8)).arg(QString::number(cz, 'g', 8)));
+
+    // 1. 新建球/圆柱；球作为形态学输入，圆柱作为编辑目标。
+    const auto sphere = createRoi("Sphere", QJsonArray{cx, cy, cz}, 1.5, 0.0, "sphere");
+    const auto cylinder = createRoi("Cylinder", QJsonArray{cx + 1.0, cy, cz}, 1.5, 8.0, "cylinder");
+    if (!sphere || !cylinder) { note("CREATE_ABORT"); flush(); return; }
+    shot("create-after");
+    note(QString("CREATE ROI_COUNT=%1").arg(rois().size()));
+
+    // 2. 编辑圆柱：切编辑页签，通过“从场景选取”选目标，改中心/半径/高度后保存。
+    const auto countBeforeEdit = rois().size();
+    scrollTo("roi-task");
+    clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+    pump(800);
+    // 编辑目标在全球组之后，先在参数区滚动到该行再点击“从场景选取”。
+    scrollTo("roi-edit-target");
+    if (!pickReference("roi-edit-target", GetRefText(cylinder->revision))) note("EDIT target pick failed");
+    pump(1800);
+    note(QString("EDIT_BACKFILL shape=%1 center=%2,%3,%4 radius=%5 height=%6 target=%7")
+        .arg(checkedMode("roi-shape")).arg(fieldText("roi-center-0"), fieldText("roi-center-1"),
+            fieldText("roi-center-2"), fieldText("roi-radius"), fieldText("roi-height"))
+        .arg(fieldText("roi-edit-target")));
+    {
+        auto* save = findChild<QPushButton*>("roi-save-edit");
+        note(QString("EDIT_SAVE enabled=%1 tooltip=%2").arg(save && save->isEnabled() ? 1 : 0)
+            .arg(save ? save->toolTip() : QString("<missing>")));
+    }
+    shot("edit-before-change");
+    scrollTo("roi-center");
+    typeInto("roi-center-0", QString::number(cx + 3.0, 'g', 8));
+    scrollTo("roi-radius");
+    typeInto("roi-radius", "2.0");
+    scrollTo("roi-height");
+    typeInto("roi-height", "10");
+    clickWidget(findChild<QPushButton*>("roi-save-edit"));
+    pump(3200);
+    note("EDIT feedback=" + GetFeedback());
+    const auto editedEntity = GetRefText(cylinder->revision).section(':', 0, 0);
+    std::optional<RoiDescriptor> edited;
+    for (const auto& roi : rois())
+        if (GetRefText(roi.revision).section(':', 0, 0) == editedEntity) edited = roi;
+    if (edited) logRoi("EDITED", *edited);
+    else note("EDITED missing");
+    note(QString("EDIT COUNT before=%1 after=%2 sameEntity=%3")
+        .arg(countBeforeEdit).arg(rois().size())
+        .arg(edited && GetRefText(edited->revision) != GetRefText(cylinder->revision) ? 1 : 0));
+    shot("edit-after");
+    if (!edited) { note("EDIT_ABORT"); flush(); return; }
+    const auto sphereA = sphere;
+    const auto cylinderB = edited;
+
+    // 3. 运算页签：选操作数 A/B 后依次做并/交/差。
+    scrollTo("roi-task");
+    clickWidget(findChild<QAbstractButton*>("roi-task-operation"));
+    pump(800);
+    scrollTo("roi-operand-a");
+    pickReference("roi-operand-a", GetRefText(sphereA->revision));
+    scrollTo("roi-operand-b");
+    pickReference("roi-operand-b", GetRefText(cylinderB->revision));
+    pump(400);
+    note(QString("OPERANDS A=%1 B=%2 expression=%3 family=%4")
+        .arg(fieldText("roi-operand-a"), fieldText("roi-operand-b"), fieldText("roi-expression"))
+        .arg(checkedMode("roi-family")));
+    const auto unionRoi = runOperation("union", QStringLiteral("ROI并集1"), "set", "union", {}, {});
+    const auto intersectionRoi = runOperation("intersection", QStringLiteral("ROI交集1"), "set", "intersection", {}, {});
+    const auto differenceRoi = runOperation("difference", QStringLiteral("ROI差集1"), "set", "difference", {}, {});
+
+    // 3.1 本地拦截：缺操作数与非法引用都不得向宿主发请求，也不新增结果对象。
+    {
+        auto* operandB = findChild<QLineEdit*>("roi-operand-b");
+        auto* run = findChild<QPushButton*>("roi-run");
+        // 多页各有同名的临时状态行；必须取当前 ROI 页自己的那个。
+        auto* status = ActivePage() ? ActivePage()->findChild<QLabel*>("prototypeStatus") : nullptr;
+        const auto beforeCount = rois().size();
+        if (operandB) {
+            operandB->setText(QString());
+            operandB->setProperty("refId", QString());
+            QMetaObject::invokeMethod(operandB, "editingFinished");
+            pump(200);
+        }
+        clickWidget(run);
+        pump(700);
+        note(QString("NEG missing-operand count=%1 status=%2")
+            .arg(rois().size()).arg(status ? status->text() : QString()));
+        if (operandB) {
+            operandB->setText("not-a-revision");
+            operandB->setProperty("refId", QString());
+            QMetaObject::invokeMethod(operandB, "editingFinished");
+            pump(200);
+        }
+        clickWidget(run);
+        pump(700);
+        note(QString("NEG invalid-ref count=%1 status=%2")
+            .arg(rois().size()).arg(status ? status->text() : QString()));
+        note(QString("NEG count-unchanged=%1").arg(rois().size() == beforeCount ? 1 : 0));
+        // 恢复操作数 B，继续形态学用例；字段值与前面真实拾取一致。
+        if (operandB) {
+            operandB->setText(GetRefText(cylinderB->revision));
+            operandB->setProperty("refId", GetRefText(cylinderB->revision));
+            QMetaObject::invokeMethod(operandB, "editingFinished");
+            pump(300);
+        }
+    }
+
+    // 4. 形态学：输入球，依次膨胀/腐蚀；结果应为新对象。
+    scrollTo("roi-family");
+    clickWidget(findChild<QAbstractButton*>("roi-family-morphology"));
+    pump(400);
+    scrollTo("roi-morph-input");
+    pump(300);
+    pickReference("roi-morph-input", GetRefText(sphereA->revision));
+    pump(400);
+    const auto dilateRoi = runOperation("morph-dilate", QStringLiteral("ROI膨胀1"), "morphology", {}, "dilate", "0.1");
+    const auto erodeRoi = runOperation("morph-erode", QStringLiteral("ROI腐蚀1"), "morphology", {}, "erode", "0.1");
+
+    // 5. 体积方向核对：同一采样网格上的成员计数。
+    const auto sampleA = logSample("INPUT_A", *sphereA);
+    const auto sampleB = logSample("INPUT_B", *cylinderB);
+    const auto sampleUnion = unionRoi ? logSample("UNION", *unionRoi) : QPair<std::size_t, std::size_t>{0, 0};
+    const auto sampleIntersection = intersectionRoi ? logSample("INTERSECTION", *intersectionRoi) : QPair<std::size_t, std::size_t>{0, 0};
+    const auto sampleDifference = differenceRoi ? logSample("DIFFERENCE", *differenceRoi) : QPair<std::size_t, std::size_t>{0, 0};
+    const auto sampleDilate = dilateRoi ? logSample("DILATE", *dilateRoi) : QPair<std::size_t, std::size_t>{0, 0};
+    const auto sampleErode = erodeRoi ? logSample("ERODE", *erodeRoi) : QPair<std::size_t, std::size_t>{0, 0};
+    const auto check = [&](const char* name, bool ok, const QString& detail) {
+        note(QString("VOLCHECK %1 %2 %3").arg(QString::fromLatin1(name), ok ? "PASS" : "FAIL", detail));
+    };
+    const long long a = static_cast<long long>(sampleA.first), b = static_cast<long long>(sampleB.first);
+    const long long u = static_cast<long long>(sampleUnion.first), i = static_cast<long long>(sampleIntersection.first);
+    const long long d = static_cast<long long>(sampleDifference.first);
+    const long long dil = static_cast<long long>(sampleDilate.first), ero = static_cast<long long>(sampleErode.first);
+    check("union_ge_max", u >= std::max(a, b), QString("union=%1 a=%2 b=%3").arg(u).arg(a).arg(b));
+    check("intersection_le_min", i <= std::min(a, b), QString("intersection=%1 a=%2 b=%3").arg(i).arg(a).arg(b));
+    check("difference_eq_a_minus_intersection", std::llabs(d - (a - i)) <= 2, QString("difference=%1 a-intersection=%2").arg(d).arg(a - i));
+    check("union_identity", std::llabs(u - (a + b - i)) <= 3, QString("union=%1 a+b-intersection=%2").arg(u).arg(a + b - i));
+    check("dilate_ge_input", dil >= a, QString("dilate=%1 input=%2").arg(dil).arg(a));
+    check("erode_le_input", ero <= a, QString("erode=%1 input=%2").arg(ero).arg(a));
+    note(QString("FINAL ROI_COUNT=%1 names=").arg(rois().size()));
+    for (const auto& roi : rois()) note("FINAL_ROI " + QString::fromStdString(roi.metadata.name) + " " + GetRefText(roi.revision));
+    shot("final");
+    flush();
+    std::cout << "ROIEDITOP_DONE" << std::endl;
+}
+
 }

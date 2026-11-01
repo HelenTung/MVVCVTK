@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <optional>
 #include <QWidget>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -38,11 +40,17 @@ public:
     void SetTable(const QStringList& headings,const QJsonArray& rows);
     void SetMessage(const QString& title,const QString& message);
     void StartHistogram(const QString& key,const QString& title,const QString& xUnit,
-        const QString& yUnit,std::function<StatisticsSamples(std::size_t)> read);
+        const QString& yUnit,std::function<StatisticsSamples(std::size_t)> read,
+        std::optional<std::array<double,2>> fixedRange = {});
     void Cancel();
     void SetCompact(bool compact);
+    // 显示页的灰度直方图按数据本身估计背景/材料两个峰；只加标线，不改阈值口径。
+    // editable 只对确有对应后端字段的页面开启（当前为孔隙分析的背景/材料均值）。
+    void SetDerivedGrayMarkers(bool enabled,bool editable=false);
     bool ContainsInterval(double value,double low,double high) const;
     void SetMarkers(const QJsonArray& markers);
+    // 拖动释放后把标线停在提交值，不必等待下一次分布刷新。
+    void UpdateMarkerValue(const QString& key,double value);
     void SetInteractionModes(const QStringList& modes);
     void SetInteractionContext(const QString& context);
     void CancelInteraction();
@@ -70,6 +78,7 @@ private:
     QLineEdit* m_markerValue=nullptr;
     QPushButton* m_applyMarker=nullptr;
     QWidget* m_markerRow=nullptr;
+    QWidget* m_controlsRow=nullptr;
     QHBoxLayout* m_controls=nullptr;
     QToolButton* m_info=nullptr;
     QHBoxLayout* m_markerLayout=nullptr;
@@ -85,11 +94,15 @@ private:
     std::size_t m_offset=0,m_used=0,m_excluded=0;
     qint64 m_maximumOwnerBlockNs=0;
     double m_minimum=0,m_maximum=0;
+    // 显示页按数据 descriptor 的 scalarRange 固定坐标轴；为空时沿用样本 min/max。
+    std::optional<std::array<double,2>> m_fixedRange;
     bool m_isCounting=false,m_hasValue=false;
     enum class State { None,Loading,Ready,Empty,Failed,Cancelled };
     State m_state=State::None;
     std::uint64_t m_generation=0;
     bool m_compact=false;
+    bool m_derivedGrayMarkers=false;
+    bool m_derivedEditable=false;
     int m_tableTab=-1;
     QString m_interactionContext;
     QStringList m_interactionModes;
@@ -99,6 +112,7 @@ private:
     void StopRead();
     void ResetPresentation();
     void Present(const QJsonObject& data);
+    QJsonArray DerivedMarkers(const QJsonArray& markers) const;
     void ReadBlock();
 };
 QJsonObject BuildHistogram(const std::vector<double>& values,const std::vector<double>& weights,

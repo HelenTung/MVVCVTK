@@ -1,5 +1,6 @@
 #include "BusinessStatistics.h"
 #include "WorkbenchStyle.h"
+#include <iostream>
 #include <QLabel>
 #include <QVBoxLayout>
 #include <QTreeWidget>
@@ -28,6 +29,8 @@
 #include <QPushButton>
 #include <QLocale>
 #include <QElapsedTimer>
+#include <QPainterPath>
+#include <QLinearGradient>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -62,7 +65,7 @@ QJsonObject BuildHistogram(const std::vector<double>& values,const std::vector<d
     for(auto value:values) if(std::isfinite(value)){low=std::min(low,value);high=std::max(high,value);}
     if(!std::isfinite(low)) return {{"title",title},{"description",description+" · 无有效样本"}};
     if(low==high){const double half=std::max(0.5,std::abs(low)*1e-6);low-=half;high+=half;}
-    std::vector<double> counts(32,0);
+    std::vector<double> counts(180,0);
     for(std::size_t i=0;i<values.size();++i) if(std::isfinite(values[i])) {
         const auto bin=std::min<std::size_t>(counts.size()-1,static_cast<std::size_t>(std::max(0.0,(values[i]-low)/(high-low))*counts.size()));
         if(weights.empty()) counts[bin]+=1;
@@ -77,6 +80,15 @@ public:
     void CancelInteraction(){m_dragKey.clear();m_dragMode.clear();m_pressBin=-1;m_dragSource={};m_pressSource={};update();}
     void ValidateMarkers(const QJsonArray& markers){if(m_dragKey.isEmpty())return;for(const auto item:markers){const auto marker=item.toObject();if(marker["key"].toString(marker["label"].toString())==m_dragKey && marker["editable"].toBool())return;}CancelInteraction();}
     QJsonObject SourceStamp() const{return GetSourceStamp();}
+    // 体素数量轴按图册用一位有效数字的 e 记法；小数量仍给普通数字。
+    static QString FormatCount(double value,const QLocale& locale)
+    {
+        if(value<=0)return QStringLiteral("0");
+        if(value>=1000){const auto exponent=std::floor(std::log10(value));
+            const auto mantissa=std::trunc(value/std::pow(10.0,exponent));
+            return QString("%1e%2").arg(static_cast<int>(mantissa)).arg(static_cast<int>(exponent));}
+        return locale.toString(value,'g',4);
+    }
 protected:
     void paintEvent(QPaintEvent*) override {
         const auto colors=GetWorkbenchPlotColors();
@@ -86,45 +98,131 @@ protected:
         if(hasFocus()){painter.setPen(QPen(colors.marker,1,Qt::DashLine));painter.drawRect(rect().adjusted(1,1,-2,-2));painter.setPen(colors.text);}
         const auto counts=m_owner.m_data["counts"].toArray(),edges=m_owner.m_data["edges"].toArray();
         const auto comparison=m_owner.m_data["comparisonCounts"].toArray();
-        if(counts.isEmpty() || edges.size()!=counts.size()+1){painter.drawText(rect(),Qt::AlignCenter,m_owner.m_state==State::Loading?m_owner.m_isCounting?"正在统计灰度分布…":"正在读取灰度范围…":"暂无可用分布数据");return;}
-        const auto area=GetPlotArea();const int textHeight=fontMetrics().height()+2;
-        if(area.width()<=0 || area.height()<=0)return;
+        if(counts.isEmpty() || edges.size()!=counts.size()+1){if(m_owner.m_state!=State::Loading)painter.drawText(rect(),Qt::AlignCenter,"暂无可用分布数据");return;}
+        const auto area=GetPlotArea();if(area.width()<=0 || area.height()<=0)return;
+        const int textHeight=fontMetrics().height()+2;
         const auto fullLow=edges.first().toDouble(),fullHigh=edges.last().toDouble();
         if(!(fullHigh>fullLow))return;
         if(m_edges!=edges){m_owner.CancelInteraction();m_edges=edges;m_hasRange=false;}
         const auto low=m_hasRange?m_low:fullLow,high=m_hasRange?m_high:fullHigh;
         double maximum=0;for(const auto value:counts) maximum=std::max(maximum,value.toDouble());
         for(const auto value:comparison)maximum=std::max(maximum,value.toDouble());
-        const auto yUnit=m_owner.m_data["yUnit"].toString();painter.drawText(QRectF(4,0,62,textHeight),Qt::AlignLeft,yUnit.contains("频数")||yUnit.contains("次数")?QString("频数"):fontMetrics().elidedText(yUnit,Qt::ElideRight,62));
-        const int gridSteps=area.height()<60?2:3;
-        for(int i=0;i<=gridSteps;++i){const auto y=area.bottom()-area.height()*i/gridSteps;painter.setPen(colors.grid);painter.drawLine(QPointF(area.left(),y),QPointF(area.right(),y));painter.setPen(colors.text);painter.drawText(QRectF(0,y-textHeight/2.,56,textHeight),Qt::AlignRight|Qt::AlignVCenter,locale.toString(maximum*i/gridSteps,'g',4));}
-        painter.setPen(colors.text);
-        painter.setPen(Qt::NoPen);
+        // 纵轴单位置顶左；主图只有体素数量，不混入 TF alpha 第二纵轴。
+        painter.drawText(QRectF(4,2,area.left()+area.width()-8,textHeight),Qt::AlignLeft|Qt::AlignVCenter,
+            fontMetrics().elidedText(m_owner.m_data["yUnit"].toString(),Qt::ElideRight,std::max(1,int(area.left()+area.width()-12))));
+        const int gridSteps=area.height()<90?2:3;
+        for(int i=0;i<=gridSteps;++i){
+            const auto y=area.bottom()-area.height()*i/gridSteps;
+            painter.setPen(i==0?QPen(colors.grid,1,Qt::SolidLine):QPen(colors.grid,1,Qt::DashLine));
+            painter.drawLine(QPointF(area.left(),y),QPointF(area.right(),y));
+            painter.setPen(colors.text);
+            painter.drawText(QRectF(area.left()-44,y-textHeight/2.,40,textHeight),Qt::AlignRight|Qt::AlignVCenter,FormatCount(maximum*i/gridSteps,locale));
+        }
+        for(int i=1;i<=2;++i){const auto x=area.left()+area.width()*i/3.;painter.setPen(QPen(colors.grid,1,Qt::DashLine));painter.drawLine(QPointF(x,area.top()),QPointF(x,area.bottom()));}
+        // 主曲线用 bin 中心点连线闭合填充（连续面积），分箱少时也不出现分段柱与空隙。
         const auto span=high-low;painter.save();painter.setClipRect(area);
-        for(int i=0;i<counts.size();++i){const auto h=maximum>0 ? area.height()*counts[i].toDouble()/maximum : 0;const auto x=area.left()+area.width()*(edges[i].toDouble()-low)/span;const auto w=area.width()*(edges[i+1].toDouble()-edges[i].toDouble())/span;
-            painter.setBrush(colors.series);painter.setPen(Qt::NoPen);painter.drawRect(QRectF(x,area.bottom()-h,std::max(0.5,(comparison.isEmpty()?w:w*0.5)-0.5),h));
-            if(comparison.size()==counts.size()){const auto other=maximum>0?area.height()*comparison[i].toDouble()/maximum:0;const QRectF bar(x+w*0.5,area.bottom()-other,std::max(0.5,w*0.5-0.5),other);painter.setBrush(QBrush(colors.comparison,Qt::DiagCrossPattern));painter.setPen(QPen(colors.comparison,0.8));painter.drawRect(bar);}}
+        const auto centerX=[&](int i){const auto center=(edges[i].toDouble()+edges[i+1].toDouble())*0.5;
+            return area.left()+area.width()*(center-low)/span;};
+        QPainterPath path;path.moveTo(area.left(),area.bottom());
+        for(int i=0;i<counts.size();++i){
+            const auto h=maximum>0 ? area.height()*counts[i].toDouble()/maximum : 0;
+            path.lineTo(centerX(i),area.bottom()-h);
+        }
+        path.lineTo(area.right(),area.bottom());path.closeSubpath();
+        // 灰度垂直渐变：顶部亮、底部暗，保持与图册/业务同类工具一致的填充观感。
+        QLinearGradient fill(area.topLeft(),area.bottomLeft());
+        fill.setColorAt(0,colors.series.lighter(140));fill.setColorAt(1,colors.series.darker(125));
+        painter.fillPath(path,fill);
+        painter.setPen(QPen(colors.series.lighter(130),1));painter.drawPath(path);
+        // 比较分布仍用纹理柱，保持原来源对照口径。
+        if(comparison.size()==counts.size())for(int i=0;i<counts.size();++i){
+            const auto h=maximum>0?area.height()*comparison[i].toDouble()/maximum:0;
+            const auto x=area.left()+area.width()*(edges[i].toDouble()-low)/span;
+            const auto w=area.width()*(edges[i+1].toDouble()-edges[i].toDouble())/span;
+            painter.setBrush(QBrush(colors.comparison,Qt::DiagCrossPattern));painter.setPen(QPen(colors.comparison,0.8));
+            painter.drawRect(QRectF(x+w*0.5,area.bottom()-h,std::max(0.5,w*0.5-0.5),h));
+        }
         painter.restore();
+        // 横轴四个刻度：两端贴边，中间三等分。
         painter.setPen(colors.text);
-        painter.drawText(QRectF(area.left()-12,area.bottom()+2,100,textHeight),Qt::AlignLeft,locale.toString(low,'g',6));
-        painter.drawText(QRectF(area.right()-100,area.bottom()+2,110,textHeight),Qt::AlignRight,locale.toString(high,'g',6));
-        painter.drawText(QRectF(area.left(),height()-textHeight,area.width(),textHeight),Qt::AlignCenter,m_owner.m_data["xUnit"].toString());
-        int markerIndex=0;const auto legendWidth=area.width()/std::max(1,m_owner.m_data["markers"].toArray().size());
+        for(int i=0;i<=3;++i){
+            const auto x=area.left()+area.width()*i/3.;const auto value=low+span*i/3.;
+            // 两端标签的文本框分别贴住左右边缘，避免超出 dock 被裁掉。
+            const auto box=i==0?QRectF(area.left(),area.bottom()+2,140,textHeight)
+                :i==3?QRectF(area.right()-140,area.bottom()+2,140,textHeight)
+                :QRectF(x-70,area.bottom()+2,140,textHeight);
+            const int flag=i==0?Qt::AlignLeft:i==3?Qt::AlignRight:Qt::AlignHCenter;
+            painter.drawText(box,flag|Qt::AlignTop,locale.toString(value,'g',4));
+        }
+        // 图册主图没有原始灰度回显行；完整统计窗口仍保留横轴单位。
+        if(!m_owner.m_compact)painter.drawText(QRectF(area.left(),height()-textHeight,area.width(),textHeight),Qt::AlignCenter,m_owner.m_data["xUnit"].toString());
+        // 标线：编辑态红实线（ISO）；窗口下/上限用蓝色折线与圆形手柄，阈值带用半透明色块。
+        double windowLow=std::numeric_limits<double>::quiet_NaN(),windowHigh=windowLow;
+        for(const auto marker:m_owner.m_data["markers"].toArray()){
+            const auto item=marker.toObject();if(item["tone"].toString()!="window")continue;
+            const auto value=item["value"].toDouble();
+            if(std::isnan(windowLow))windowLow=value;
+            else if(std::isnan(windowHigh)||value>windowHigh){windowHigh=value;}
+        }
+        if(std::isnan(windowHigh)&&!std::isnan(windowLow)){windowHigh=windowLow;windowLow=std::numeric_limits<double>::quiet_NaN();}
+        if(!std::isnan(windowLow)&&!std::isnan(windowHigh)&&windowHigh>windowLow && high>low){
+            const auto xl=area.left()+area.width()*(windowLow-low)/span;
+            const auto xr=area.left()+area.width()*(windowHigh-low)/span;
+            QColor band=colors.comparison;band.setAlpha(42);
+            painter.save();painter.setClipRect(area);
+            painter.fillRect(QRectF(xl,area.top(),xr-xl,area.height()),band);
+            painter.restore();
+            // 顶部折线连接两个圆形手柄，表达“窗口下限/上限”。
+            painter.setPen(QPen(colors.comparison,1.2));
+            painter.drawLine(QPointF(xl,area.top()+6),QPointF(xr,area.top()+6));
+        }
+        int labelRow=0;double lastLabelRight=-1e9;
         if(high>low) for(const auto marker:m_owner.m_data["markers"].toArray()) {
             const auto item=marker.toObject();const auto key=item["key"].toString(item["label"].toString());const bool candidate=key==m_dragKey;
             const auto value=candidate?m_candidate:item["value"].toDouble();if(value<low || value>high)continue;
-            const auto x=area.left()+area.width()*(value-low)/(high-low);const bool editable=item["editable"].toBool();QPen pen(editable?colors.marker:colors.text);pen.setStyle(editable?Qt::SolidLine:Qt::DashLine);painter.setPen(pen);painter.drawLine(QPointF(x,area.top()),QPointF(x,area.bottom()));
-            if(editable){painter.setBrush(colors.marker);painter.drawRect(QRectF(x-4,area.top()-3,8,8));}
-            const auto legend=item["label"].toString()+(editable?QString():" "+locale.toString(value,'g',5));
-            painter.drawText(QRectF(area.left()+8+legendWidth*markerIndex,0,std::max(0.,legendWidth-8),textHeight),Qt::AlignLeft,fontMetrics().elidedText(legend,Qt::ElideRight,static_cast<int>(std::max(0.,legendWidth-8))));++markerIndex;
-            if(candidate){painter.setPen(colors.marker);painter.drawText(QRectF(area.left(),area.top()+4,area.width(),textHeight),Qt::AlignCenter,QString("%1 · 待提交").arg(locale.toString(value,'g',6)));}
+            const auto x=area.left()+area.width()*(value-low)/span;const bool editable=item["editable"].toBool();
+            const auto toneName=item["tone"].toString();
+            const bool derived=toneName=="comparison";
+            const bool windowMark=toneName=="window";
+            const auto tone=windowMark||derived?colors.comparison:editable?colors.marker:colors.text;
+            QPen pen(tone);pen.setStyle(windowMark||editable||derived?Qt::SolidLine:Qt::DashLine);painter.setPen(pen);painter.drawLine(QPointF(x,area.top()),QPointF(x,area.bottom()));
+            // 传输函数窗口选中的节点：加粗竖线并画选中框，便于与窗口选择对应。
+            if(item["selected"].toBool()){painter.setPen(QPen(colors.marker,2));painter.drawLine(QPointF(x,area.top()),QPointF(x,area.bottom()));
+                painter.setBrush(Qt::NoBrush);painter.drawRect(QRectF(x-5,area.top(),10,10));painter.setPen(pen);}
+            if(windowMark){painter.setBrush(colors.comparison);painter.setPen(Qt::NoPen);painter.drawEllipse(QPointF(x,area.top()+6),4,4);painter.setPen(pen);}
+            // ISO 等可编辑标线只保留细竖线与文字，不再绘制顶端方块；窗口上下限仍用圆手柄。
+            const auto legend=item["label"].toString()+" "+locale.toString(value,'g',5);
+            const auto legendWidth=fontMetrics().horizontalAdvance(legend);
+            if(x+4<lastLabelRight)++labelRow;else labelRow=0;
+            // 靠右边缘的标线把文字画在左侧，避免“材料”等右端标记的标签被裁掉。
+            const double labelX=legendWidth+8<=area.right()-x ? x+4 : std::max<double>(area.left(),x-4-legendWidth);
+            const auto labelY=area.top()+2+labelRow*(textHeight+1);
+            const auto clipped=fontMetrics().elidedText(legend,Qt::ElideRight,std::max(1,int(area.right()-labelX-2)));
+            painter.setPen(tone);painter.drawText(QRectF(labelX,labelY,std::max(1.,area.right()-labelX),textHeight),Qt::AlignLeft|Qt::AlignTop,clipped);
+            lastLabelRight=labelX+std::min<double>(legendWidth,area.right()-labelX);
+            if(candidate){painter.setPen(colors.marker);painter.drawText(QRectF(area.left(),area.top()+4,area.width(),textHeight),Qt::AlignCenter,locale.toString(value,'g',6));}
         }
     }
     void mouseMoveEvent(QMouseEvent* event) override {
         if(!m_dragKey.isEmpty()) {
             if(m_dragSource!=GetSourceStamp() || !m_owner.onMarker){CancelInteraction();return;}
-            if(m_owner.GetInteractionMode()=="查看分布"){CancelInteraction();return;}
-            m_candidate=ValueAt(event->pos().x());static_cast<MarkerInput*>(m_owner.m_markerValue)->SetNumber(m_candidate);update();return;
+            m_candidate=ValueAt(event->pos().x());static_cast<MarkerInput*>(m_owner.m_markerValue)->SetNumber(m_candidate);
+            setCursor(Qt::SizeHorCursor);
+            std::cout<<"MARKERDRAG move key="<<m_dragKey.toStdString()<<" candidate="<<m_candidate<<std::endl;
+            update();return;
+        }
+        // 悬停在可拖动标线附近时给出水平调整光标。
+        setCursor(Qt::ArrowCursor);
+        const auto edgesForCursor=m_owner.m_data["edges"].toArray();
+        if(edgesForCursor.size()>=2 && m_owner.onMarker){
+            const auto low=m_hasRange?m_low:edgesForCursor.first().toDouble(),high=m_hasRange?m_high:edgesForCursor.last().toDouble();
+            const auto area=GetPlotArea();
+            if(high>low && area.width()>0 && area.top()<=event->pos().y() && event->pos().y()<=area.bottom())
+                for(const auto value:m_owner.m_data["markers"].toArray()){
+                    const auto marker=value.toObject();if(!marker["editable"].toBool())continue;
+                    const auto x=area.left()+area.width()*(marker["value"].toDouble()-low)/(high-low);
+                    if(std::abs(event->pos().x()-x)<=10){setCursor(Qt::SizeHorCursor);break;}
+                }
         }
         const auto counts=m_owner.m_data["counts"].toArray(),edges=m_owner.m_data["edges"].toArray();
         const auto i=GetBin(event->pos(),counts.size());
@@ -139,11 +237,15 @@ protected:
         if(event->button()!=Qt::LeftButton)return;m_owner.CancelInteraction();setFocus();
         const auto edges=m_owner.m_data["edges"].toArray();if(edges.size()<2)return;
         const auto low=m_hasRange?m_low:edges.first().toDouble(),high=m_hasRange?m_high:edges.last().toDouble();
-        if(m_owner.GetInteractionMode()!="查看分布" && m_owner.onMarker && high>low)for(const auto value:m_owner.m_data["markers"].toArray()) {
+        if(m_owner.onMarker && high>low)for(const auto value:m_owner.m_data["markers"].toArray()) {
             const auto marker=value.toObject();if(!marker["editable"].toBool())continue;
-            const auto x=62+(width()-82)*(marker["value"].toDouble()-low)/(high-low);
-            if(std::abs(event->pos().x()-x)<=8 && event->pos().y()>=4 && event->pos().y()<=height()-36) {
-                m_dragKey=marker["key"].toString(marker["label"].toString());m_candidate=marker["value"].toDouble();m_dragSource=GetSourceStamp();m_dragMode=m_owner.GetInteractionMode();return;
+            const auto area=GetPlotArea();
+            const auto x=area.left()+area.width()*(marker["value"].toDouble()-low)/(high-low);
+            if(area.width()>0 && std::abs(event->pos().x()-x)<=10 && area.top()<=event->pos().y() && event->pos().y()<=area.bottom()) {
+                m_dragKey=marker["key"].toString(marker["label"].toString());m_candidate=marker["value"].toDouble();m_dragSource=GetSourceStamp();m_dragMode=m_owner.GetInteractionMode();
+                setCursor(Qt::SizeHorCursor);
+                std::cout<<"MARKERDRAG press key="<<m_dragKey.toStdString()<<" value="<<m_candidate<<" mode="<<m_dragMode.toStdString()<<std::endl;
+                return;
             }
         }
         m_pressX=event->pos().x();m_pressBin=GetBin(event->pos(),edges.size()-1);m_pressSource=GetSourceStamp();m_pressMode=m_owner.GetInteractionMode();
@@ -152,7 +254,10 @@ protected:
         if(event->button()!=Qt::LeftButton)return;
         if(!m_dragKey.isEmpty()){
             const auto key=m_dragKey;const auto value=m_candidate;const auto source=m_dragSource;const auto mode=m_dragMode;CancelInteraction();const auto callback=m_owner.onMarker;
-            if(source==GetSourceStamp() && m_owner.GetInteractionMode()==mode && m_owner.GetInteractionMode()!="查看分布" && callback)callback(key,value);
+            setCursor(Qt::ArrowCursor);
+            const bool submitted=source==GetSourceStamp() && m_owner.GetInteractionMode()==mode && callback;
+            std::cout<<"MARKERDRAG release key="<<key.toStdString()<<" value="<<value<<" submitted="<<(submitted?1:0)<<std::endl;
+            if(submitted)callback(key,value);
             return;
         }
         const auto edges=m_owner.m_data["edges"].toArray();const auto i=GetBin(event->pos(),edges.size()-1);
@@ -172,6 +277,7 @@ protected:
         if(m_high>m_low){m_owner.CancelInteraction();m_hasRange=true;update();}event->accept();
     }
     void keyPressEvent(QKeyEvent* event) override {
+        if(event->key()==Qt::Key_Home && event->modifiers()==Qt::NoModifier){m_hasRange=false;m_owner.CancelInteraction();update();return;}
         if(event->key()==Qt::Key_Escape){CancelInteraction();m_owner.CancelInteraction();return;}
         if(m_owner.GetInteractionMode()=="查看分布"){QWidget::keyPressEvent(event);return;}
         if(event->key()==Qt::Key_Left || event->key()==Qt::Key_Right) {
@@ -191,7 +297,7 @@ private:
     QString m_dragKey,m_dragMode,m_pressMode;
     QJsonObject m_dragSource,m_pressSource;
     int m_pressX=0,m_pressBin=-1;
-    QRectF GetPlotArea() const {const int textHeight=fontMetrics().height()+2;const int top=std::max(24,textHeight+2),bottom=std::max(36,textHeight*2+4);return QRectF(62,top,width()-82,height()-top-bottom);}
+    QRectF GetPlotArea() const {const int textHeight=fontMetrics().height()+2;const int top=textHeight+6,bottom=m_owner.m_compact?textHeight+8:textHeight*2+8;return QRectF(46,top,std::max(0,width()-54),std::max(0,height()-top-bottom));}
     void CommitCandidate(){if(m_dragKey.isEmpty() || m_dragSource!=GetSourceStamp() || m_dragMode!=m_owner.GetInteractionMode())return;const auto key=m_dragKey;const auto value=m_candidate;const auto source=m_dragSource;const auto mode=m_dragMode;CancelInteraction();const auto callback=m_owner.onMarker;if(source==GetSourceStamp() && mode==m_owner.GetInteractionMode() && callback)callback(key,value);}
     QJsonObject GetSourceStamp() const {
         const auto edges=m_owner.m_data["edges"].toArray();QJsonArray modes;for(const auto& mode:m_owner.m_interactionModes)modes.append(mode);
@@ -199,13 +305,13 @@ private:
             {"low",m_hasRange?m_low:edges.isEmpty()?0:edges.first().toDouble()},{"high",m_hasRange?m_high:edges.isEmpty()?0:edges.last().toDouble()}};
     }
     double ValueAt(int x) const {
-        const auto edges=m_owner.m_data["edges"].toArray();if(edges.size()<2 || width()<=82)return 0;
+        const auto edges=m_owner.m_data["edges"].toArray();const auto area=GetPlotArea();if(edges.size()<2 || area.width()<=0)return 0;
         const auto low=m_hasRange?m_low:edges.first().toDouble(),high=m_hasRange?m_high:edges.last().toDouble();
-        return low+(high-low)*std::clamp((x-62)/(width()-82.),0.,1.);
+        return low+(high-low)*std::clamp((x-area.left())/area.width(),0.,1.);
     }
     int GetBin(const QPoint& point,int count) const {
         const auto edges=m_owner.m_data["edges"].toArray();
-        if(count<=0 || edges.size()!=count+1 || width()<=82 || height()<=60 || !GetPlotArea().contains(point))return -1;
+        if(count<=0 || edges.size()!=count+1 || GetPlotArea().width()<=0 || GetPlotArea().height()<=0 || !GetPlotArea().contains(point))return -1;
         const auto value=ValueAt(point.x());
         int low=0,high=count;while(low+1<high){const auto middle=(low+high)/2;if(value>=edges[middle].toDouble())low=middle;else high=middle;}return low;
     }
@@ -218,8 +324,9 @@ BusinessStatistics::BusinessStatistics(QWidget* parent):QWidget(parent)
     layout->addWidget(m_title);layout->addWidget(m_description);
     m_tabs=new QTabWidget(this);m_tabs->setObjectName("statisticsContentTabs");m_tabs->setTabBarAutoHide(true);layout->addWidget(m_tabs,1);
     auto* chart=new QWidget(m_tabs);auto* chartLayout=new QVBoxLayout(chart);chartLayout->setContentsMargins(0,0,0,0);chartLayout->setSpacing(2);
-    auto* controls=new QHBoxLayout;m_controls=controls;m_interaction=new QComboBox(chart);m_interaction->setObjectName("histogramInteraction");m_interaction->addItem("查看分布");m_interaction->setMinimumContentsLength(2);m_interaction->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);controls->addWidget(m_interaction,1);
-    auto* reset=new QToolButton(chart);reset->setText("适配坐标");reset->setAccessibleName("适配直方图坐标轴");reset->setObjectName("resetHistogramRange");controls->addWidget(reset);chartLayout->addLayout(controls);
+    m_controlsRow=new QWidget(chart);m_controlsRow->setObjectName("histogramControls");
+    auto* controls=new QHBoxLayout(m_controlsRow);controls->setContentsMargins(0,0,0,0);m_controls=controls;m_interaction=new QComboBox(m_controlsRow);m_interaction->setObjectName("histogramInteraction");m_interaction->addItem("查看分布");m_interaction->setMinimumContentsLength(2);m_interaction->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);controls->addWidget(m_interaction,1);
+    auto* reset=new QToolButton(chart);reset->setText("适配坐标");reset->setAccessibleName("适配直方图坐标轴");reset->setObjectName("resetHistogramRange");controls->addWidget(reset);chartLayout->addWidget(m_controlsRow);
     m_info=new QToolButton(chart);m_info->setObjectName("histogramInfo");m_info->setText("信息");m_info->setAccessibleName("分布来源、采样与有效范围");controls->addWidget(m_info);
     m_plot=new Plot(*this);m_plot->setToolTip("滚轮缩放坐标轴；先选择用途，再点击区间或拖动可编辑标记。Esc 取消标记编辑。");chartLayout->addWidget(m_plot,1);
     m_markerRow=new QWidget(chart);auto* markerRow=new QHBoxLayout(m_markerRow);m_markerLayout=markerRow;markerRow->setContentsMargins(0,0,0,0);
@@ -247,7 +354,9 @@ void BusinessStatistics::SetHistogram(const QJsonObject& data)
 void BusinessStatistics::Present(const QJsonObject& data)
 {
     if(data!=m_data)CancelInteraction();
-    m_data=data;m_title->setText(data["title"].toString());
+    m_data=data;
+    if(m_derivedGrayMarkers)m_data["markers"]=DerivedMarkers(m_data["markers"].toArray());
+    m_title->setText(data["title"].toString());
     const auto description=data["description"].toString()+(data["comparisonCounts"].toArray().isEmpty()?QString():QString(" · 源：实心；候选：纹理"));
     m_description->setText(QFontMetrics(m_description->font()).elidedText(description,Qt::ElideRight,std::max(1,m_description->width())));m_description->setToolTip(description);
     m_info->setToolTip(data["title"].toString()+"\n"+description);m_description->setVisible(!m_compact);
@@ -273,7 +382,49 @@ void BusinessStatistics::Cancel(){StopRead();CancelInteraction();onInterval={};o
 void BusinessStatistics::SetCompact(bool compact)
 {
     m_compact=compact;m_title->setVisible(!compact);m_description->setVisible(!compact);m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
+    // 图册主图没有查看分布/适配坐标/信息工具行；完整统计窗口保留这些控件。
+    m_controlsRow->setVisible(!compact);
+    if(compact)m_markerRow->hide();
     m_plot->setMinimumHeight(150);
+}
+void BusinessStatistics::SetDerivedGrayMarkers(bool enabled,bool editable)
+{
+    if(m_derivedGrayMarkers==enabled && m_derivedEditable==editable)return;
+    m_derivedGrayMarkers=enabled;m_derivedEditable=editable;
+    m_data["markers"]=DerivedMarkers(m_data["markers"].toArray());
+    if(m_plot)m_plot->update();
+}
+QJsonArray BusinessStatistics::DerivedMarkers(const QJsonArray& markers) const
+{
+    QJsonArray base;
+    for(const auto value:markers)if(!value.toObject()["key"].toString().startsWith("derived:"))base.append(value);
+    const auto counts=m_data["counts"].toArray(),edges=m_data["edges"].toArray();
+    if(!m_derivedGrayMarkers || counts.size()<8 || edges.size()!=counts.size()+1)return base;
+    // 背景/材料取最强两个峰，只作标线；阈值仍由参数页明确提交。
+    int first=0;for(int i=1;i<counts.size();++i)if(counts[i].toDouble()>counts[first].toDouble())first=i;
+    int second=-1;for(int i=0;i<counts.size();++i){if(std::abs(i-first)<2)continue;if(second<0 || counts[i].toDouble()>counts[second].toDouble())second=i;}
+    if(second<0)return base;
+    const auto lower=std::min(first,second),upper=std::max(first,second);
+    const auto center=[&](int bin){return (edges[bin].toDouble()+edges[bin+1].toDouble())*0.5;};
+    const auto has=[&base](const QString& label){for(const auto value:base)if(value.toObject()["label"].toString()==label)return true;return false;};
+    QJsonArray next;
+    if(!has("背景"))next.append(QJsonObject{{"label","背景"},{"key","derived:background"},{"value",center(lower)},{"tone","comparison"},{"editable",m_derivedEditable}});
+    if(!has("材料"))next.append(QJsonObject{{"label","材料"},{"key","derived:material"},{"value",center(upper)},{"tone","comparison"},{"editable",m_derivedEditable}});
+    for(const auto value:base)next.append(value);
+    return next;
+}
+void BusinessStatistics::UpdateMarkerValue(const QString& key,double value)
+{
+    auto markers=m_data["markers"].toArray();
+    bool changed=false;
+    for(int index=0;index<markers.size();++index){
+        const auto marker=markers[index].toObject();
+        if(marker["key"].toString()!=key)continue;
+        auto updated=marker;updated["value"]=value;markers[index]=updated;changed=true;
+    }
+    if(!changed)return;
+    m_data["markers"]=markers;
+    if(m_plot)m_plot->update();
 }
 void BusinessStatistics::SetInteractionModes(const QStringList& modes)
 {
@@ -303,13 +454,14 @@ bool BusinessStatistics::ContainsInterval(double value,double low,double high) c
     const auto edges=m_data["edges"].toArray();return value>=low && (value<high || (!edges.isEmpty() && high==edges.last().toDouble() && value==high));
 }
 void BusinessStatistics::SetMarkers(const QJsonArray& markers){
+    const auto all=DerivedMarkers(markers);
     m_plot->ValidateMarkers(markers);
     if(!m_markerEditKey.isEmpty()){bool found=false;for(const auto item:markers){const auto marker=item.toObject();if(marker["key"].toString(marker["label"].toString())==m_markerEditKey && marker["editable"].toBool())found=true;}if(!found)CancelInteraction();}
     if(m_markerEditKey.isEmpty())for(const auto item:markers){const auto marker=item.toObject();if(marker["editable"].toBool()){static_cast<MarkerInput*>(m_markerValue)->SetNumber(marker["value"].toDouble());break;}}
     const bool editable=std::any_of(markers.begin(),markers.end(),[](const QJsonValue& marker){return marker.toObject()["editable"].toBool();});
-    m_markerValue->setVisible(editable);m_markerValue->setAccessibleName("当前用途的阈值候选值");m_applyMarker->setVisible(editable);m_markerRow->setVisible(editable&&!m_inlineMarker);
+    m_markerValue->setVisible(editable);m_markerValue->setAccessibleName("当前用途的阈值候选值");m_applyMarker->setVisible(editable);m_markerRow->setVisible(editable&&!m_inlineMarker&&!m_compact);
     m_markerValue->setEnabled(GetInteractionMode()!="查看分布");m_applyMarker->setEnabled(GetInteractionMode()!="查看分布");
-    m_data["markers"]=markers;m_plot->update();
+    m_data["markers"]=all;m_plot->update();
 }
 void BusinessStatistics::hideEvent(QHideEvent* event){CancelInteraction();QWidget::hideEvent(event);}
 void BusinessStatistics::focusOutEvent(QFocusEvent* event){CancelInteraction();QWidget::focusOutEvent(event);}
@@ -324,11 +476,12 @@ void BusinessStatistics::resizeEvent(QResizeEvent* event)
     if(inlineValue){m_controls->insertWidget(1,m_markerValue,1);m_controls->insertWidget(2,m_applyMarker);}else{m_markerLayout->addWidget(m_markerValue,1);m_markerLayout->addWidget(m_applyMarker);}
     SetMarkers(m_data["markers"].toArray());
 }
-void BusinessStatistics::StartHistogram(const QString& key,const QString& title,const QString& xUnit,const QString& yUnit,std::function<StatisticsSamples(std::size_t)> read)
+void BusinessStatistics::StartHistogram(const QString& key,const QString& title,const QString& xUnit,const QString& yUnit,std::function<StatisticsSamples(std::size_t)> read,std::optional<std::array<double,2>> fixedRange)
 {
     if(key==m_key && ((m_state==State::Loading && m_read) || ((m_state==State::Ready || m_state==State::Empty) && m_data["cacheKey"]==key)))return;
     StopRead();ResetPresentation();m_key=key;m_jobTitle=title;m_xUnit=xUnit;m_yUnit=yUnit;m_state=State::Loading;m_read=std::move(read);
-    m_offset=0;m_used=0;m_excluded=0;m_maximumOwnerBlockNs=0;m_isCounting=false;m_hasValue=false;m_counts.assign(32,0);m_comparisonCounts.clear();m_jobDescription.clear();
+    m_fixedRange=fixedRange;
+    m_offset=0;m_used=0;m_excluded=0;m_maximumOwnerBlockNs=0;m_isCounting=false;m_hasValue=false;m_counts.assign(180,0);m_comparisonCounts.clear();m_jobDescription.clear();
     Present({{"cacheKey",key},{"status","Loading"},{"title",title},{"description","正在读取该精确修订的样本；分块统计不会触发业务算法。"}});m_timer.start(120);
 }
 void BusinessStatistics::ReadBlock()
@@ -343,16 +496,21 @@ void BusinessStatistics::ReadBlock()
         m_jobDescription=block.description;
         for(std::size_t i=0;i<block.values.size();++i) {
             const auto value=block.values[i];if(!std::isfinite(value))continue;
-            if(!m_isCounting){if(!m_hasValue){m_minimum=m_maximum=value;m_hasValue=true;}else{m_minimum=std::min(m_minimum,value);m_maximum=std::max(m_maximum,value);}++m_used;}
-            else {const auto bin=std::min<std::size_t>(31,static_cast<std::size_t>(std::max(0.0,(value-m_minimum)/(m_maximum-m_minimum))*32));
-                if(!block.groups.empty() && block.groups.at(i)==1){if(m_comparisonCounts.empty())m_comparisonCounts.assign(32,0);m_comparisonCounts[bin]+=block.weights.empty()?1:block.weights.at(i);}
+            if(!m_isCounting){
+                if(m_fixedRange){m_minimum=(*m_fixedRange)[0];m_maximum=(*m_fixedRange)[1];m_hasValue=true;}
+                else if(!m_hasValue){m_minimum=m_maximum=value;m_hasValue=true;}
+                else{m_minimum=std::min(m_minimum,value);m_maximum=std::max(m_maximum,value);}
+                ++m_used;
+            }
+            else {const auto bin=std::min<std::size_t>(179,static_cast<std::size_t>(std::max(0.0,(value-m_minimum)/(m_maximum-m_minimum))*180));
+                if(!block.groups.empty() && block.groups.at(i)==1){if(m_comparisonCounts.empty())m_comparisonCounts.assign(180,0);m_comparisonCounts[bin]+=block.weights.empty()?1:block.weights.at(i);}
                 else m_counts[bin]+=block.weights.empty()?1:block.weights.at(i);}
         }
         if(!m_isCounting)m_excluded+=block.excluded;
         m_maximumOwnerBlockNs=std::max(m_maximumOwnerBlockNs,blockClock.nsecsElapsed());
         if(block.next>m_offset && block.next<block.total){m_offset=block.next;m_timer.start(1);return;}
         if(!m_hasValue){m_state=State::Empty;Present({{"cacheKey",m_key},{"status","Empty"},{"title",m_jobTitle},{"description",m_jobDescription+(block.total==0 ? " · 有效结果：0 个对象，分布为空" : " · 抽样未命中有效样本，不能据此判定范围没有体素")}});StopRead();return;}
-        if(!m_isCounting){if(m_minimum==m_maximum){const auto half=std::max(0.5,std::abs(m_minimum)*1e-6);m_minimum-=half;m_maximum+=half;}m_isCounting=true;m_offset=0;m_timer.start(1);return;}
+        if(!m_isCounting){if(!m_fixedRange && m_minimum==m_maximum){const auto half=std::max(0.5,std::abs(m_minimum)*1e-6);m_minimum-=half;m_maximum+=half;}m_isCounting=true;m_offset=0;m_timer.start(1);return;}
         auto data=HistogramData(m_counts,m_minimum,m_maximum,m_jobTitle,m_jobDescription+QString(" · 有效样本 %1 · 排除 %2").arg(m_used).arg(m_excluded),m_xUnit,m_yUnit);data["cacheKey"]=m_key;
         if(!m_comparisonCounts.empty()){QJsonArray other;for(auto value:m_comparisonCounts)other.append(value);data["comparisonCounts"]=other;}
         data["markers"]=m_data["markers"];data["status"]="Ready";data["maximumOwnerBlockMs"]=m_maximumOwnerBlockNs/1000000.;m_state=State::Ready;Present(data);StopRead();
