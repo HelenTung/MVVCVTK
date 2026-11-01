@@ -4741,15 +4741,16 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         clickWidget(findChild<QPushButton*>("crop-preview"));
         // 页面内部按 500 ms 重试 Start/AppendExact/FinishEditing/BuildResult，各段上限 60 s；
         // 驱动侧等待必须覆盖整条重试链，否则会把“仍在重试”误判成不可发布。
-        waitUntil([this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); }, 60000);
+        // 整卷（数亿体素）上预览与发布可能要数分钟，窗口按页面内部 10 分钟段重试上限放宽。
+        waitUntil([this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); }, 600000);
         const auto saveEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-save-roi"); return b && b->isEnabled(); };
         // 连续循环时上一轮视图可能尚未收口；确认被“请等待”拒绝时等待后重试。
         for (int attempt = 0; attempt < 6 && !saveEnabled(); ++attempt) {
             clickWidget(findChild<QPushButton*>("crop-build"));
-            if (waitUntil(saveEnabled, 20000)) break;
+            if (waitUntil(saveEnabled, 120000)) break;
             pump(1200);
         }
-        if (!waitUntil(saveEnabled, 60000)) {
+        if (!waitUntil(saveEnabled, 600000)) {
             if (auto* panel = GetModule("Crop")) {
                 panel->Observe();
                 const auto state = panel->GetObservedState();

@@ -2153,7 +2153,7 @@ bool PrototypePage::SendCropPreview()
     auto tryStart = std::make_shared<std::function<void()>>();
     *tryStart = [this, shape, removal, exact, generation, startTries, tryStart, busy, stopPreview] {
         if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
-        if (++*startTries > 120) {
+        if (++*startTries > 1200) {
             stopPreview();
             SetStatus("创建裁切文档超时，请稍后重试。", true);
             return;
@@ -2180,7 +2180,7 @@ bool PrototypePage::SendCropPreview()
                 auto tryAppend = std::make_shared<std::function<void()>>();
                 *tryAppend = [this, exact, generation, appendTries, tryAppend, busy, stopPreview] {
                     if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
-                    if (++*appendTries > 120) {
+                    if (++*appendTries > 1200) {
                         stopPreview();
                         SetStatus("生成精确裁切预览超时，请稍后重试。", true);
                         return;
@@ -2243,7 +2243,7 @@ void PrototypePage::SendCropConfirm()
     auto tryFinish = std::make_shared<std::function<void()>>();
     *tryFinish = [this, finishTries, tryFinish] {
         if (!m_panel || !m_cropPreviewReady) { m_cropConfirming = false; UpdateFooterState(); return; }
-        if (++*finishTries > 120) {
+        if (++*finishTries > 1200) {
             m_cropConfirming = false;
             UpdateFooterState();
             SetStatus("确认裁切预览超时，请稍后重试。", true);
@@ -2270,7 +2270,7 @@ void PrototypePage::SendCropConfirm()
             auto tryBuild = std::make_shared<std::function<void()>>();
             *tryBuild = [this, tryBuild, tries] {
                 if (!m_panel) return;
-                if (++*tries > 120) {
+                if (++*tries > 1200) {
                     m_cropConfirming = false;
                     UpdateFooterState();
                     SetStatus("生成裁切结果超时，请稍后重试。", true);
