@@ -18,6 +18,7 @@
 #include <climits>
 #include <deque>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <set>
 #include <stdexcept>
@@ -36,6 +37,8 @@ using Point=std::array<double,3>;
 using Matrix=std::array<double,16>;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 static std::atomic<bool> refineForceScan{false};
+// 关闭 mesh 行扫描快路：验证与逐体素路径逐位一致。
+static std::atomic<bool> meshRowSweepDisabled{false};
 // 注入工作线程创建失败：验证等待计数与失败路径不会无限忙等/漏轮询。
 // site<0 表示所有并行段；0=RunParallelIndexed、1=精修阶段1、2=精修查询、3=mesh、4=裂纹。
 static std::atomic<bool> parallelThreadCreateFailure{false};
@@ -2934,6 +2937,7 @@ double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Po
 } // namespace
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 void RoiOperationDiagnostics::SetRefineForceScan(bool value){refineForceScan.store(value,std::memory_order_relaxed);}
+void RoiOperationDiagnostics::SetMeshRowSweepDisabled(bool value){meshRowSweepDisabled.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelThreadCreateFailure(bool value){parallelThreadCreateFailure.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(int site){parallelThreadCreateFailureSite.store(site,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelWorkerCountForTesting(std::size_t value){parallelWorkerOverride.store(value,std::memory_order_relaxed);}
@@ -3006,6 +3010,20 @@ public:
     bool GetClosed()const noexcept{return m_closed;}
     double GetDistance(const Point& point,const RoiOperationRequest& request)const{double distance=INFINITY;if(!m_nodes.empty())Distance(0,point,distance,request);return distance;}
     void GetHits(const Point& point,const Point& ray,std::vector<double>& hits,const RoiOperationRequest& request)const{hits.clear();if(!m_nodes.empty())Hits(0,point,ray,hits,request);}
+    std::size_t GetTriangleCount()const noexcept{return m_triangles.size()/3;}
+    std::array<Point,3> GetTriangle(std::size_t id)const{return Triangle(id);}
+    // 是否存在原距离恰为 0 的三角形：与 GetDistance(...)==0 逐位等价
+    // （GetTriangleDistance 非负，min==0 当且仅当某个三角形为 0）。
+    // 先用“点到三角形平面的距离”作下界剪枝：平面距离 > 0 的三角形不可能贡献 0。
+    bool HasZeroDistance(const Point& point,const RoiOperationRequest& request)const{
+        if(m_nodes.empty())return false;bool found=false;
+        SurfaceZero(0,point,request,found);return found;
+    }
+    // 是否存在原最近距离 <= limit 的三角形：与 GetDistance(...)<=limit 等价。
+    bool GetDistanceAtMost(const Point& point,double limit,const RoiOperationRequest& request)const{
+        if(m_nodes.empty())return false;bool found=false;
+        SurfaceWithin(0,point,limit,request,found);return found;
+    }
 private:
     std::array<Point,3> Triangle(std::size_t id)const{return {m_points[m_triangles[id*3]],m_points[m_triangles[id*3+1]],m_points[m_triangles[id*3+2]]};}
     std::size_t Build(std::size_t first,std::size_t count,const RoiOperationRequest& request){
@@ -3032,6 +3050,48 @@ private:
         for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);const auto& a=triangle[0];const auto ab=Subtract(triangle[1],a),ac=Subtract(triangle[2],a),h=Cross(ray,ac);const double det=Dot(ab,h);
             if(std::abs(det)<=1e-14)continue;const auto q=Subtract(p,a);const double u=Dot(q,h)/det;if(u<0 || u>1)continue;
             const auto cross=Cross(q,ab);const double v=Dot(ray,cross)/det,t=Dot(ac,cross)/det;if(v>=0 && u+v<=1 && t>0)hits.push_back(t);}
+    }
+    // 零距离/带限查询的尺度余量：只用于保守剪枝，不进入结果。
+    double Epsilon(const Point& p)const{double scale=1;for(int a=0;a<3;++a)scale=std::max(scale,std::abs(p[a]));
+        for(int a=0;a<6;++a)scale=std::max(scale,std::abs(m_bounds[a]));return 1e-9*scale;}
+    // 平面距离下界：点到三角形所在平面的距离 <= 点到三角形的最短距离，
+    // 因此平面距离超过 limit 的三角形不可能贡献 <= limit 的原距离值。
+    static double PlaneDistance(const Point& p,const std::array<Point,3>& triangle){
+        const auto ab=Subtract(triangle[1],triangle[0]),ac=Subtract(triangle[2],triangle[0]);
+        const auto normal=Cross(ab,ac);const double area=Dot(normal,normal);
+        if(!(area>0))return 0;return std::abs(Dot(Subtract(p,triangle[0]),normal))/std::sqrt(area);
+    }
+    void SurfaceZero(std::size_t id,const Point& p,const RoiOperationRequest& request,bool& found)const{
+        if(found)return;const auto& node=m_nodes[id];const double epsilon=Epsilon(p);
+        // 原距离为 0 的点必在三角形内（含舍入余量），盒子距离大于该余量即可跳过。
+        if(BoxDistance(node.bounds,p)>epsilon)return;
+        CheckCancel(request);
+        if(node.count){
+            for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
+                const auto ab=Subtract(triangle[1],triangle[0]),ac=Subtract(triangle[2],triangle[0]);
+                const auto normal=Cross(ab,ac);const double area=Dot(normal,normal);
+                // 平面分支为 |ap·n|/sqrt(area)：只有 |ap·n| 在舍入尺度内才可能恰为 0。
+                if(!(std::abs(Dot(Subtract(p,triangle[0]),normal))<=epsilon*(area>0?std::sqrt(area):0.0)+std::numeric_limits<double>::denorm_min()))continue;
+                if(GetTriangleDistance(p,triangle[0],triangle[1],triangle[2])==0){found=true;return;}}
+            return;
+        }
+        auto first=node.left,second=node.right;
+        if(BoxDistance(m_nodes[first].bounds,p)>BoxDistance(m_nodes[second].bounds,p))std::swap(first,second);
+        SurfaceZero(first,p,request,found);SurfaceZero(second,p,request,found);
+    }
+    void SurfaceWithin(std::size_t id,const Point& p,double limit,const RoiOperationRequest& request,bool& found)const{
+        if(found)return;const auto& node=m_nodes[id];const double epsilon=Epsilon(p);
+        if(BoxDistance(node.bounds,p)>limit+epsilon)return;
+        CheckCancel(request);
+        if(node.count){
+            for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
+                if(PlaneDistance(p,triangle)>limit+epsilon)continue;
+                if(GetTriangleDistance(p,triangle[0],triangle[1],triangle[2])<=limit){found=true;return;}}
+            return;
+        }
+        auto first=node.left,second=node.right;
+        if(BoxDistance(m_nodes[first].bounds,p)>BoxDistance(m_nodes[second].bounds,p))std::swap(first,second);
+        SurfaceWithin(first,p,limit,request,found);SurfaceWithin(second,p,limit,request,found);
     }
     MeshReadArray<std::uint64_t> m_triangles;
     PagedArray<Point> m_points;PagedArray<std::size_t> m_order;PagedArray<Node> m_nodes;std::array<double,6> m_bounds;bool m_closed=false;
@@ -3376,41 +3436,250 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     // 与逐体素 GetContains，与位图全 1 的判定逐位等价。
                     const bool targetCoversAll=target && GetThresholdTargetCoversGrid(*image,request.source,target,*targetQuery.query);
                     std::vector<std::uint64_t> meshTargetBits;
-                    const auto meshTargetAt=[&](const Index& index){const auto o=GetOffset(grid,index);return ((meshTargetBits[std::size_t(o)>>6]>>(o&63))&1ULL)!=0;};
+                    std::array<std::int64_t,6> meshTargetExtent{};
+                    std::size_t meshTargetDx=0,meshTargetDy=0;bool meshTargetEmpty=false;
+                    const auto meshTargetOffset=[&](const Index& index){
+                        return std::size_t(index[0]-meshTargetExtent[0])+meshTargetDx*(std::size_t(index[1]-meshTargetExtent[2])+meshTargetDy*std::size_t(index[2]-meshTargetExtent[4]));};
+                    const auto meshTargetAt=[&](const Index& index){
+                        if(meshTargetEmpty)return false;
+                        for(int a=0;a<3;++a)if(index[a]<meshTargetExtent[a*2] || index[a]>meshTargetExtent[a*2+1])return false;
+                        const auto o=meshTargetOffset(index);return ((meshTargetBits[std::size_t(o)>>6]>>(o&63))&1ULL)!=0;};
                     if(target && range && !targetCoversAll){
-                        const auto& targetExtent=*range;
-                        const std::size_t targetVolume=std::size_t(grid.dimensions[0])*std::size_t(grid.dimensions[1])*std::size_t(grid.dimensions[2]);
-                        meshTargetBits.assign((targetVolume+63)/64,0);
-                        std::size_t targetChecked=0;
-                        for(std::int64_t z=targetExtent[4];z<=targetExtent[5];++z)for(std::int64_t y=targetExtent[2];y<=targetExtent[3];++y)for(std::int64_t x=targetExtent[0];x<=targetExtent[1];++x){
-                            if(!(targetChecked++&1023))CheckCancel(request);
-                            const Index index{x,y,z};if(!GetValidCell(*image,index))continue;
-                            if(!targetQuery.query->GetContains(GetPoint(grid,index)))continue;
-                            const auto o=GetOffset(grid,index);meshTargetBits[std::size_t(o)>>6]|=1ULL<<(o&63);
+                        // 位图只按 target∩扫描范围分配；目标包围盒外的体素必不满足 GetContains，
+                        // 因此与整卷位图逐体素等价。
+                        const auto targetCells=GetCellExtent(grid,target->GetBounds());
+                        if(!targetCells)meshTargetEmpty=true;
+                        else{
+                            for(int a=0;a<3;++a){meshTargetExtent[a*2]=std::max<std::int64_t>((*range)[a*2],(*targetCells)[a*2]);
+                                meshTargetExtent[a*2+1]=std::min<std::int64_t>((*range)[a*2+1],(*targetCells)[a*2+1]);
+                                if(meshTargetExtent[a*2+1]<meshTargetExtent[a*2])meshTargetEmpty=true;}
+                        }
+                        if(!meshTargetEmpty){
+                            meshTargetDx=std::size_t(meshTargetExtent[1]-meshTargetExtent[0]+1);
+                            meshTargetDy=std::size_t(meshTargetExtent[3]-meshTargetExtent[2]+1);
+                            const std::size_t targetVolume=meshTargetDx*meshTargetDy*std::size_t(meshTargetExtent[5]-meshTargetExtent[4]+1);
+                            meshTargetBits.assign((targetVolume+63)/64,0);
+                            std::size_t targetChecked=0;
+                            for(std::int64_t z=meshTargetExtent[4];z<=meshTargetExtent[5];++z)for(std::int64_t y=meshTargetExtent[2];y<=meshTargetExtent[3];++y)for(std::int64_t x=meshTargetExtent[0];x<=meshTargetExtent[1];++x){
+                                if(!(targetChecked++&1023))CheckCancel(request);
+                                const Index index{x,y,z};if(!GetValidCell(*image,index))continue;
+                                if(!targetQuery.query->GetContains(GetPoint(grid,index)))continue;
+                                const auto o=meshTargetOffset(index);meshTargetBits[std::size_t(o)>>6]|=1ULL<<(o&63);
+                            }
                         }
                     }
                     const auto targetAccept=[&](const Index& index){return !target || targetCoversAll || meshTargetAt(index);};
+                    // 原逐体素判定：射线奇偶；偶校验保留 distance==0 的表面点规则。
+                    // Interior 的 distance==0 用等价的“存在零距离三角形”查询，避免逐体素最近距离。
                     const auto selectMesh=[&](const Index& index,const RoiOperationRequest& check,std::vector<double>& hits)->bool{
                         const auto p=GetPoint(grid,index);
-                        double distance=params.mode==RoiMeshMode::Interior?INFINITY:spatial->GetDistance(p,check);
                         spatial->GetHits(p,ray,hits,check);
                         std::sort(hits.begin(),hits.end());hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<=1e-10*std::max({1.0,std::abs(a),std::abs(b)});}),hits.end());
+                        const bool odd=hits.size()%2!=0;
+                        if(params.mode==RoiMeshMode::Layer){
+                            const double distance=spatial->GetDistance(p,check);
+                            const bool inside=odd || distance==0;
+                            return distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
+                        }
                         // Odd ray parity already proves Interior membership. Even parity
                         // retains the original distance==0 surface-point rule.
-                        const bool odd=hits.size()%2!=0;
-                        if(params.mode==RoiMeshMode::Interior && !odd)distance=spatial->GetDistance(p,check);
-                        const bool inside=odd || distance==0;
-                        return params.mode==RoiMeshMode::Interior ? inside:distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
+                        return odd || spatial->HasZeroDistance(p,check);
+                    };
+                    // ---- 按行（固定 y,z，沿网格 x 方向）的等价射线奇偶扫描 ----
+                    // 原判定是固定射线的奇偶法：对每个三角形，u/v/t 都是体素 x 的仿射函数
+                    // （在 x0 处按原表达式取一次值，再按每步斜率外推）。解出命中条件成立的
+                    // 真实 x 区间后按事件扫描整行；只有两类体素回退到原逐体素表达式：
+                    // 区间端点一个索引单位以内的（舍入可能翻转），以及命中数 >= 2 的
+                    // （需要原排序去重）。distance==0 规则同样行化：零距离点必在三角形
+                    // 所在平面上，每行与每个平面至多一个交点，只在该整数 x 处做原距离判定。
+                    struct RowTriangle final {Point a,ab,ac,h,n;double det=0,du=0,dv=0,dt=0,planeDenom=0,planeLength=0;bool usable=false;};
+                    struct RowEvent final {std::int64_t x;std::size_t tri;bool add;std::int64_t certainLo,certainHi;};
+                    struct RowActive final {std::size_t tri;std::int64_t certainLo,certainHi;};
+                    struct ZeroCandidate final {std::int64_t x;std::size_t tri;};
+                    const bool needParity=params.mode==RoiMeshMode::Interior || params.hasOrientation;
+                    const std::size_t triangleCount=spatial->GetTriangleCount();
+                    const std::uint64_t rowPairs=range?std::uint64_t(triangleCount)*std::uint64_t(range->at(5)-range->at(4)+1)*std::uint64_t(range->at(3)-range->at(2)+1):0;
+                    const bool rowSweep=range && triangleCount<=256 && rowPairs<=64000000ULL
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                        && !meshRowSweepDisabled.load(std::memory_order_relaxed)
+#endif
+                        ;
+                    std::vector<RowTriangle> rowTriangles;
+                    if(rowSweep){
+                        Point step{};for(int r=0;r<3;++r)step[r]=grid.direction[r*3]*grid.spacing[0];
+                        rowTriangles.resize(triangleCount);
+                        for(std::size_t ti=0;ti<triangleCount;++ti){
+                            const auto tri=spatial->GetTriangle(ti);auto& rt=rowTriangles[ti];
+                            rt.a=tri[0];rt.ab=Subtract(tri[1],tri[0]);rt.ac=Subtract(tri[2],tri[0]);
+                            rt.h=Cross(ray,rt.ac);rt.det=Dot(rt.ab,rt.h);
+                            rt.n=Cross(rt.ab,rt.ac);rt.planeDenom=Dot(step,rt.n);rt.planeLength=std::sqrt(Dot(rt.n,rt.n));
+                            if(!std::isfinite(rt.det) || std::abs(rt.det)<=1e-14)continue;
+                            rt.usable=true;rt.du=Dot(step,rt.h)/rt.det;rt.dv=Dot(ray,Cross(step,rt.ab))/rt.det;rt.dt=Dot(rt.ac,Cross(step,rt.ab))/rt.det;
+                        }
+                    }
+                    struct RowScratch final {
+                        std::vector<RowEvent> events,bandEvents;
+                        std::vector<RowActive> active,bandActive;
+                        std::vector<double> hits;
+                        std::vector<ZeroCandidate> zeros;
+                    };
+                    const auto sweepRow=[&](std::int64_t z,std::int64_t y,const RoiOperationRequest& check,Cells& out,RowScratch& scratch){
+                        CheckCancel(check);
+                        const std::int64_t x0=range->at(0),x1=range->at(1);
+                        auto& events=scratch.events;auto& active=scratch.active;auto& zeros=scratch.zeros;
+                        auto& bandEvents=scratch.bandEvents;auto& bandActive=scratch.bandActive;auto& hits=scratch.hits;
+                        events.clear();active.clear();zeros.clear();bandEvents.clear();bandActive.clear();
+                        const bool banded=params.mode==RoiMeshMode::Layer;
+                        // Layer 的薄层查询用平面距离带：|平面距离|>厚度 ⇒ 原距离必然 > 厚度，
+                        // 只需对带内体素做原 GetTriangleDistance 比较；带内再用实际阈值判定。
+                        const double bandLimit=std::max(params.inward,params.outward);
+                        const Point p0=GetPoint(grid,{x0,y,z});
+                        bool coplanarRow=false;
+                        double scale=1;for(int a=0;a<3;++a)scale=std::max(scale,std::abs(p0[a]));
+                        const double epsilon=1e-9*scale;
+                        for(std::size_t ti=0;ti<rowTriangles.size();++ti){
+                            const auto& rt=rowTriangles[ti];
+                            const auto q=Subtract(p0,rt.a);
+                            const double planeOffset=Dot(q,rt.n);
+                            const double planeReach=epsilon*rt.planeLength;
+                            if(needParity){
+                                // 零距离候选：行与三角形平面的唯一交点（行贴近平面时整行回退）。
+                                if(std::abs(planeOffset)<=planeReach)coplanarRow=true;
+                                else if(rt.planeDenom!=0 && std::isfinite(rt.planeDenom)){
+                                    const double planeX=double(x0)-planeOffset/rt.planeDenom;
+                                    if(std::isfinite(planeX) && planeX>=double(x0)-1 && planeX<=double(x1)+1){
+                                        const double rounded=std::floor(planeX+0.5);
+                                        if(std::abs(planeX-rounded)<=1e-6 && rounded>=double(x0) && rounded<=double(x1))
+                                            zeros.push_back({static_cast<std::int64_t>(rounded),ti});}}
+                            }
+                            if(banded){
+                                if(rt.planeLength>0){
+                                    const double slope=rt.planeDenom/rt.planeLength,dist0=planeOffset/rt.planeLength;
+                                    bool noBand=false;double blo=0,bhi=0;
+                                    if(slope==0){if(!(std::abs(dist0)<=bandLimit))noBand=true;else{blo=double(x0);bhi=double(x1);}}
+                                    else{const double planeX=double(x0)-dist0/slope,half=bandLimit/std::abs(slope);blo=planeX-half;bhi=planeX+half;}
+                                    if(!noBand){
+                                        if(!(bhi<double(x0)-2 || blo>double(x1)+2)){
+                                            const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(blo-1.0)));
+                                            const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(bhi+1.0))+1);
+                                            if(start<end){bandEvents.push_back({start,ti,true,0,0});bandEvents.push_back({end,ti,false,0,0});}
+                                        }
+                                    }
+                                }
+                            }
+                            if(!rt.usable)continue;
+                            const double u0=Dot(q,rt.h)/rt.det;
+                            const auto cross0=Cross(q,rt.ab);
+                            const double v0=Dot(ray,cross0)/rt.det,t0=Dot(rt.ac,cross0)/rt.det;
+                            if(std::isnan(u0)||std::isnan(v0)||std::isnan(t0)){ // 保守：整行回退原谓词
+                                events.push_back({x0,ti,true,x1+1,x1});events.push_back({x1+1,ti,false,0,0});continue;}
+                            double lo=(std::numeric_limits<double>::lowest)(),hi=(std::numeric_limits<double>::max)();
+                            bool feasible=true,bad=false;
+                            const auto addLower=[&](double f0,double s,bool strict){
+                                if(std::isnan(f0)||std::isnan(s)){bad=true;return;}
+                                if(s>0)lo=std::max(lo,double(x0)-f0/s);
+                                else if(s<0)hi=std::min(hi,double(x0)-f0/s);
+                                else if(!(strict?f0>0:f0>=0))feasible=false;};
+                            const double w0=u0+v0;
+                            addLower(u0,rt.du,false);addLower(1.0-u0,-rt.du,false);
+                            addLower(v0,rt.dv,false);addLower(1.0-w0,-(rt.du+rt.dv),false);
+                            addLower(t0,rt.dt,true);
+                            if(bad){events.push_back({x0,ti,true,x1+1,x1});events.push_back({x1+1,ti,false,0,0});continue;}
+                            if(!feasible)continue;
+                            if(lo>hi){ // 退化：只把窄带作为不确定区
+                                if(!(lo-hi<=2e-6))continue;
+                                const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(hi-1e-6)));
+                                const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(lo+1e-6))+1);
+                                if(start<end){events.push_back({start,ti,true,x1+1,x1});events.push_back({end,ti,false,0,0});}
+                                continue;}
+                            if(hi<double(x0)-2 || lo>double(x1)+2)continue;
+                            if(lo<double(x0)-2)lo=double(x0)-2;if(hi>double(x1)+2)hi=double(x1)+2;
+                            const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(lo-1e-6)));
+                            const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(hi+1e-6))+1);
+                            if(start>=end)continue;
+                            std::int64_t certainLo=x1+1,certainHi=x1;
+                            const auto cl=static_cast<std::int64_t>(std::ceil(lo+1e-6)),ch=static_cast<std::int64_t>(std::floor(hi-1e-6));
+                            if(cl<=ch){certainLo=std::max(x0,cl);certainHi=std::min(x1,ch);
+                                if(certainLo>certainHi){certainLo=x1+1;certainHi=x1;}}
+                            events.push_back({start,ti,true,certainLo,certainHi});
+                            events.push_back({end,ti,false,0,0});
+                        }
+                        std::sort(events.begin(),events.end(),[](const RowEvent& a,const RowEvent& b){return a.x<b.x;});
+                        std::sort(bandEvents.begin(),bandEvents.end(),[](const RowEvent& a,const RowEvent& b){return a.x<b.x;});
+                        std::sort(zeros.begin(),zeros.end(),[](const ZeroCandidate& a,const ZeroCandidate& b){return a.x<b.x;});
+                        std::size_t ei=0,zi=0,bi=0;
+                        std::int64_t first=1,last=0;
+                        const auto flush=[&](){if(last>=first)out.InsertRun({first,y,z},last);first=1;last=0;};
+                        const auto zeroAt=[&](const Point& p,std::int64_t x){
+                            for(std::size_t k=zi;k<zeros.size() && zeros[k].x==x;++k){const auto tri=spatial->GetTriangle(zeros[k].tri);
+                                if(GetTriangleDistance(p,tri[0],tri[1],tri[2])==0)return true;}
+                            return coplanarRow && spatial->HasZeroDistance(p,check);};
+                        for(std::int64_t x=x0;x<=x1;++x){
+                            while(ei<events.size() && events[ei].x==x){
+                                if(events[ei].add)active.push_back({events[ei].tri,events[ei].certainLo,events[ei].certainHi});
+                                else for(std::size_t k=0;k<active.size();++k)if(active[k].tri==events[ei].tri){active[k]=active.back();active.pop_back();break;}
+                                ++ei;}
+                            while(bi<bandEvents.size() && bandEvents[bi].x==x){
+                                if(bandEvents[bi].add)bandActive.push_back({bandEvents[bi].tri,0,0});
+                                else for(std::size_t k=0;k<bandActive.size();++k)if(bandActive[k].tri==bandEvents[bi].tri){bandActive[k]=bandActive.back();bandActive.pop_back();break;}
+                                ++bi;}
+                            while(zi<zeros.size() && zeros[zi].x<x)++zi;
+                            const Index index{x,y,z};
+                            if(!GetValidCell(*image,index)){flush();continue;}
+                            bool inside=true;
+                            if(needParity){
+                                bool certain=true;
+                                for(const auto& a:active)if(x<a.certainLo || x>a.certainHi){certain=false;break;}
+                                if(active.empty())inside=zeroAt(GetPoint(grid,index),x);
+                                else if(certain && active.size()==1)inside=true;
+                                else{
+                                    const auto p=GetPoint(grid,index);
+                                    hits.clear();
+                                    for(const auto& a:active){const auto& rt=rowTriangles[a.tri];const auto q=Subtract(p,rt.a);
+                                        const double u=Dot(q,rt.h)/rt.det;if(u<0 || u>1)continue;
+                                        const auto cross=Cross(q,rt.ab);const double v=Dot(ray,cross)/rt.det,t=Dot(rt.ac,cross)/rt.det;
+                                        if(v>=0 && u+v<=1 && t>0)hits.push_back(t);}
+                                    std::sort(hits.begin(),hits.end());hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<=1e-10*std::max({1.0,std::abs(a),std::abs(b)});}),hits.end());
+                                    inside=hits.size()%2!=0;
+                                    if(!inside)inside=zeroAt(p,x);
+                                }
+                            }
+                            bool selected=inside;
+                            if(banded){
+                                selected=false;
+                                if(!bandActive.empty()){
+                                    const auto p=GetPoint(grid,index);
+                                    const double threshold=params.hasOrientation ? (inside ? params.inward:params.outward):bandLimit;
+                                    for(const auto& b:bandActive){const auto tri=spatial->GetTriangle(b.tri);
+                                        if(GetTriangleDistance(p,tri[0],tri[1],tri[2])<=threshold){selected=true;break;}}
+                                }
+                            }
+                            if(!selected || !targetAccept(index)){flush();continue;}
+                            if(last+1==x)last=x;else{flush();first=x;last=x;}
+                        }
+                        flush();
+                    };
+                    const auto processSlice=[&](std::int64_t z,const RoiOperationRequest& check,Cells& local,RowScratch& scratch){
+                        const std::int64_t x0=range->at(0),x1=range->at(1);
+                        for(std::int64_t y=range->at(2);y<=range->at(3);++y){
+                            if(rowSweep){sweepRow(z,y,check,local,scratch);continue;}
+                            std::int64_t first=1,last=0;
+                            const auto flush=[&](){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;};
+                            for(std::int64_t x=x0;x<=x1;++x){
+                                const Index index{x,y,z};
+                                if(!GetValidCell(*image,index)){flush();continue;}
+                                if(!selectMesh(index,check,scratch.hits) || !targetAccept(index)){flush();continue;}
+                                if(last+1==x)last=x;else{flush();first=x;last=x;}
+                            }
+                            flush();
+                        }
                     };
                     const std::size_t parallelWorkers=GetParallelWorkers(16);
                     if(!range){add(GetVoxelDefinition(request.source,cells));}
                     else if(parallelWorkers<=1 || range->at(5)-range->at(4)<8){
                         // 串行：行内 X 连续成员合并成 run 再插入，判定逐体素不变。
-                        std::vector<double> hits;
-                        ForCells(*image,request,[&](const Index& index){
-                            const bool selected=selectMesh(index,request,hits) && targetAccept(index);
-                            if(selected)Insert(cells,index,request);
-                        },bounds);
+                        RowScratch scratch;
+                        for(std::int64_t z=range->at(4);z<=range->at(5);++z){CheckCancel(request);processSlice(z,request,cells,scratch);}
                     }else{
                         // 按 z 切片并行：每片独立判定，逐体素谓词与原路径相同；
                         // 工作线程只检查 deadline，取消回调由主线程按片检查。
@@ -3420,7 +3689,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         RoiOperationRequest threadedCheck=request;threadedCheck.getCancelled={};
                         const auto recordFailure=[&](RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));stop.store(true,std::memory_order_relaxed);};
                         const auto worker=[&](bool mainThread){
-                            std::vector<double> hits;
+                            RowScratch scratch;
                             try{
                                 for(;;){
                                     if(stop.load(std::memory_order_relaxed))break;
@@ -3429,17 +3698,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                                     if(mainThread)CheckCancel(request);
                                     else if(std::chrono::steady_clock::now()>=threadedCheck.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
                                     const std::int64_t z=ex[4]+std::int64_t(k);Cells local;
-                                    for(std::int64_t y=ex[2];y<=ex[3];++y){
-                                        std::int64_t first=1,last=0;
-                                        const auto flush=[&](){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;};
-                                        for(std::int64_t x=ex[0];x<=ex[1];++x){
-                                            const Index index{x,y,z};
-                                            if(!GetValidCell(*image,index)){flush();continue;}
-                                            if(!selectMesh(index,threadedCheck,hits) || !targetAccept(index)){flush();continue;}
-                                            if(last+1==x)last=x;else{flush();first=x;last=x;}
-                                        }
-                                        flush();
-                                    }
+                                    processSlice(z,mainThread?request:threadedCheck,local,scratch);
                                     slices[k]=std::move(local);
                                 }
                             }catch(const Failure& e){recordFailure(e.error);}

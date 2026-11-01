@@ -1019,8 +1019,74 @@ void RefinementAxisPermutation(int axis) {
     Require(unchanged.error==RoiError::None && fixture.Count(unchanged.rois.front())==27,"axis zero search changed the 27-voxel input");
 }
 
-void VgBoundary() {
-    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimensions={9,3,3};grid.spacing={1,1,1};
+void MeshRowSweepMatchesVoxel() {
+    // mesh 行扫描快路 vs 逐体素原路径：闭合网格 × Interior/Layer × 有效性掩码。
+    struct MeshCase final {const char* name;std::vector<double> points;std::vector<std::uint64_t> triangles;};
+    const auto boxPoints=[](double x0,double x1,double y0,double y1,double z0,double z1){
+        return std::vector<double>{x0,y0,z0, x1,y0,z0, x1,y1,z0, x0,y1,z0, x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1};};
+    const std::vector<std::uint64_t> boxTriangles{0,2,3,0,3,1,4,5,7,4,7,6,0,1,5,0,5,4,2,6,7,2,7,3,0,4,6,0,6,2,1,3,7,1,7,5};
+    const auto octahedron=[](double cx,double cy,double cz,double r){
+        return std::vector<double>{cx-r,cy,cz, cx+r,cy,cz, cx,cy-r,cz, cx,cy+r,cz, cx,cy,cz-r, cx,cy,cz+r};};
+    const std::vector<std::uint64_t> octaTriangles{0,2,4, 2,1,4, 1,3,4, 3,0,4, 2,0,5, 1,2,5, 3,1,5, 0,3,5};
+    auto tiltedPoints=boxPoints(1,7,1,7,1,7);
+    {   // 绕 z 轴 30°、再绕 x 轴 15°，中心 (4,4,4)。
+        const double ca=std::cos(0.5235987755982988),sa=std::sin(0.5235987755982988);
+        const double cb=std::cos(0.2617993877991494),sb=std::sin(0.2617993877991494);
+        for(std::size_t k=0;k<tiltedPoints.size();k+=3){
+            double x=tiltedPoints[k]-4,y=tiltedPoints[k+1]-4,z=tiltedPoints[k+2]-4;
+            const double xr=ca*x-sa*y,yr=sa*x+ca*y;
+            tiltedPoints[k]=4+xr;tiltedPoints[k+1]=4+(cb*yr-sb*z);tiltedPoints[k+2]=4+(sb*yr+cb*z);
+        }
+    }
+    const std::array<MeshCase,3> cases{{
+        {"aligned",boxPoints(0,8,0,8,0,8),boxTriangles},
+        {"tilted",tiltedPoints,boxTriangles},
+        {"octahedron",octahedron(4.2,4.4,4.1,5.3),octaTriangles}}};
+    // 对齐/倾斜网格使用 9x9x9、spacing 1：体素中心落在盒面时覆盖 distance==0 规则。
+    for(const auto& meshCase:cases){
+        GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};
+        Fixture f(grid,std::vector<std::uint8_t>(729,10));
+        const auto& points=meshCase.points;const auto& triangles=meshCase.triangles;
+        const auto run=[&](const RoiMeshParams& params)->std::vector<std::uint8_t>{
+            const DataRevisionRef mesh{f.store.CreateDataEntityId(),1};
+            DataTransaction tx;tx.outputs={{mesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)}};
+            Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"mesh row-sweep fixture failed");
+            RoiMeshParams selection=params;selection.mesh=mesh;
+            RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=selection;
+            const auto made=f.service.SetOperation(request);
+            Require(made.error==RoiError::None && made.rois.size()==1,"mesh row-sweep operation failed");
+            auto read=f.Read(made.rois.front());RoiMaskRequest r;
+            r.region={{0,0,0},{std::size_t(grid.dimensions[0]),std::size_t(grid.dimensions[1]),std::size_t(grid.dimensions[2])}};
+            const auto mask=read->GetMaskChunk(r);Require(mask.error==RoiError::None,"mesh row-sweep mask read failed");return mask.values;};
+        for(const int mode:{0,1,2}){
+            RoiMeshParams params;params.mode=mode==0?RoiMeshMode::Interior:RoiMeshMode::Layer;
+            params.inward=.9;params.outward=1.4;params.hasOrientation=mode==2;
+            RoiOperationDiagnostics::SetMeshRowSweepDisabled(false);const auto fast=run(params);
+            RoiOperationDiagnostics::SetMeshRowSweepDisabled(true);const auto slow=run(params);
+            RoiOperationDiagnostics::SetMeshRowSweepDisabled(false);
+            Require(fast==slow,"mesh row sweep differs from the per-voxel path");
+        }
+        // 有效性掩码：行扫描与逐体素对无效格的跳过必须一致。
+        std::vector<std::uint8_t> mask(729,1);for(int z=0;z<9;++z)for(int y=0;y<9;++y)for(int x=0;x<9;++x)if((x*3+y*5+z*7)%5==0)mask[std::size_t(x+9*(y+9*z))]=0;
+        Fixture masked(grid,std::vector<std::uint8_t>(729,10),std::make_shared<const std::vector<std::uint8_t>>(std::move(mask)));
+        RoiMeshParams params;params.mode=RoiMeshMode::Interior;
+        const auto runMasked=[&](const RoiMeshParams& selection)->std::vector<std::uint8_t>{
+            const DataRevisionRef mesh{masked.store.CreateDataEntityId(),1};
+            DataTransaction tx;tx.outputs={{mesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)}};
+            Require(masked.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"masked mesh fixture failed");
+            RoiMeshParams withMesh=selection;withMesh.mesh=mesh;
+            RoiOperationRequest request;request.source=masked.source;request.output=RoiOutputMode::CreateNew;request.params=withMesh;
+            const auto made=masked.service.SetOperation(request);Require(made.error==RoiError::None && made.rois.size()==1,"masked mesh operation failed");
+            auto read=masked.Read(made.rois.front());RoiMaskRequest r;
+            r.region={{0,0,0},{9,9,9}};const auto maskRead=read->GetMaskChunk(r);
+            Require(maskRead.error==RoiError::None,"masked mesh mask read failed");return maskRead.values;};
+        RoiOperationDiagnostics::SetMeshRowSweepDisabled(false);const auto fastMasked=runMasked(params);
+        RoiOperationDiagnostics::SetMeshRowSweepDisabled(true);const auto slowMasked=runMasked(params);
+        RoiOperationDiagnostics::SetMeshRowSweepDisabled(false);
+        Require(fastMasked==slowMasked,"masked mesh row sweep differs from the per-voxel path");
+    }
+}
+void VgBoundary() {    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimensions={9,3,3};grid.spacing={1,1,1};
     std::vector<std::uint8_t> values(81,0);for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=6;++x)values[std::size_t(x+9*(y+3*z))]=100;
     Fixture f(grid,values);std::vector<RoiVoxel> initial;for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=4;++x)initial.push_back({{x,y,z},1});
     const auto input=f.Create(initial);RoiMorphologyParams refine;refine.operation=RoiMorphologyOperation::Refinement;refine.refinement=RoiRefinementParams{2,0};
@@ -1058,4 +1124,5 @@ void VgBoundary() {
 }
 int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==2 && std::string(argv[1])=="r15-grow"){GrowPendingOrder();return 0;}if(argc==2 && std::string(argv[1])=="r15-morph"){MorphologyEdtPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-line"){AdaptiveLineBlockPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-refine"){RefinementBvhMatchesScan();return 0;}
 if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}
-if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+if(argc==2 && std::string(argv[1])=="r19-mesh-rows"){MeshRowSweepMatchesVoxel();return 0;}
+if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();MeshRowSweepMatchesVoxel();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
