@@ -1143,8 +1143,32 @@ std::function<long double(const Index&)> GetGrayOffsets(const ImageGrid3DPayload
     default:{const auto first=GetGray(image,origin);return [&image,first](const Index& i){return static_cast<long double>(GetGray(image,i))-first;};}
     }
 }
-std::vector<DataRevisionRef> GetThresholdInputs(const RoiThresholdParams& params) {
-    std::vector<DataRevisionRef> refs;
+// 有效数据集的灰度 min/max：与 ForCells 逐格扫描相同的集合（min/max 与顺序无关）。
+// 浮点类型的偏移访问器以 x→y→z 第一个有效格为零点，与串行实现一致；非有限值同样报错。
+void GetGrayRange(const ImageGrid3DPayload& image,const RoiOperationRequest& request,
+    std::function<long double(const Index&)>& gray,long double& minimum,long double& maximum,const char* message){
+    minimum=INFINITY;maximum=-INFINITY;
+    Index first{};bool found=false;
+    for(std::int64_t z=image.GetGeometry().extent[4];z<=image.GetGeometry().extent[5] && !found;++z)
+    for(std::int64_t y=image.GetGeometry().extent[2];y<=image.GetGeometry().extent[3] && !found;++y)
+    for(std::int64_t x=image.GetGeometry().extent[0];x<=image.GetGeometry().extent[1];++x){
+        const Index i{static_cast<int>(x),static_cast<int>(y),static_cast<int>(z)};
+        if(GetValidCell(image,i)){first=i;found=true;break;}}
+    if(!found)return;
+    gray=GetGrayOffsets(image,first);
+    const auto& extent=image.GetGeometry().extent;
+    const std::size_t zCount=std::size_t(extent[5]-extent[4]+1);
+    std::vector<long double> minima(zCount,INFINITY),maxima(zCount,-INFINITY);
+    RunParallelIndexed(request,zCount,16,[&](std::size_t k,const RoiOperationRequest&,std::size_t){
+        const auto z=std::int64_t(extent[4])+std::int64_t(k);long double lo=INFINITY,hi=-INFINITY;
+        for(std::int64_t y=extent[2];y<=extent[3];++y)for(std::int64_t x=extent[0];x<=extent[1];++x){
+            const Index i{static_cast<int>(x),static_cast<int>(y),static_cast<int>(z)};if(!GetValidCell(image,i))continue;
+            const auto value=gray(i);Require(std::isfinite(value),RoiError::InvalidGeometry,message);
+            lo=std::min(lo,value);hi=std::max(hi,value);}
+        minima[k]=lo;maxima[k]=hi;});
+    for(std::size_t k=0;k<zCount;++k){minimum=std::min(minimum,minima[k]);maximum=std::max(maximum,maxima[k]);}
+}
+std::vector<DataRevisionRef> GetThresholdInputs(const RoiThresholdParams& params) {    std::vector<DataRevisionRef> refs;
     if(params.grow){if(params.grow->domain)refs.push_back(*params.grow->domain);
         refs.insert(refs.end(),params.grow->excludedRois.begin(),params.grow->excludedRois.end());}
     if(params.crack && params.crack->seedRoi)refs.push_back(*params.crack->seedRoi);
@@ -2058,7 +2082,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         Require(allowed(i),RoiError::InvalidRequest,"Crack seed is outside the limiting box.");grown.insert(i);}
     Require(!grown.empty(),RoiError::MissingInput,"Crack segmentation needs an explicit seed area or point.");
     std::function<long double(const Index&)> gray;long double minimum=INFINITY,maximum=-INFINITY;
-    ForCells(image,request,[&](const Index& i){if(!gray)gray=GetGrayOffsets(image,i);const auto value=gray(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"Crack data have undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
+    GetGrayRange(image,request,gray,minimum,maximum,"Crack data have undefined gray values.");
     const long double range=maximum-minimum;Require(std::isfinite(range),RoiError::InvalidGeometry,"Crack gray range overflows.");
     long double seedMean=0;std::size_t count=0;std::deque<Index> queue;for(const auto& i:grown){if(!(count%1024))CheckCancel(request);++count;seedMean+=(gray(i)-seedMean)/count;if(p.type!=RoiCrackType::Free)queue.push_back(i);}
     if(p.type==RoiCrackType::Free)return GetCrackSpanGrowth(image,grown,extent,params.connectivity,seedMean,range,p.qualityThreshold,gray,request);
@@ -2144,14 +2168,11 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         const auto v=SymEig::Values(T[0],T[3],T[5],T[1],T[2],T[4]);
         if(v[2]==0)return 1.;return std::clamp(p.type==RoiCrackType::Planar?(v[2]-v[1])/v[2]:(v[1]-v[0])/v[2],0.,1.);};
     std::vector<Index> seedList;for(const auto& row:grown.GetRows())for(const auto& run:row.second)for(auto x=run.first;x<=run.second;++x)seedList.push_back({x,row.first[0],row.first[1]});
-    // 坐标都在 grid.extent（int 范围）内，32 位存储逐位不变，run 记录从 40 B 降到 20 B。
-    ChunkedArray<std::uint32_t> parent;
-    const auto findRoot=[&](std::uint32_t v){auto r=v;while(parent[r]!=r)r=parent[r];while(parent[v]!=v){const auto nx=parent[v];parent[v]=r;v=nx;}return r;};
-    const auto unite=[&](std::uint32_t a,std::uint32_t b){a=findRoot(a);b=findRoot(b);if(a!=b)parent[b]=a;};
-    struct RunRec {std::int32_t z,y,first,last;std::uint32_t id;};
-    ChunkedArray<RunRec> allRuns;std::vector<std::vector<RunRec>> prevRows(gy),curRows(gy);
-    std::vector<std::uint32_t> seedRunIds;
     const std::int64_t expand=fullConn?1:0;
+    // ---- 阶段 A：逐 z 计算谓词并按行对齐打包（行内 64 位对齐，行与行不共享字） ----
+    // 三片盒与窗口仍只保留当前 z；谓词位图整卷约占 volume/8 字节。
+    const std::size_t rowWords=(gx+63)/64,sliceWords=rowWords*gy;
+    std::vector<std::uint64_t> predBits(nz*sliceWords,0);
     if(nz)computeBox(zFirst,boxRing[boxSlot(zFirst)]);
     for(std::int64_t z=zFirst;z<=zLast;++z){
         CheckCancel(request);
@@ -2159,47 +2180,169 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         if(planarFailure.load())break;
         std::fill(pred.begin(),pred.end(),0);
         const auto& bm=boxAt(z-1);const auto& b0=boxAt(z);const auto& bp=boxAt(z+1);
+        auto* bits=predBits.data()+std::size_t(z-zFirst)*sliceWords;
         parallelRows([&](std::size_t y0,std::size_t y1){
             for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;for(std::size_t x=0;x<gx;++x){
                 const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};if(!allowed(i))continue;
                 const auto coh=fastPred?coherenceFast(bm,b0,bp,x,y):coherenceOldLocal(i);
                 const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coh);
                 pred[idx2(x,y)]=cost<=p.qualityThreshold?1:0;}
-        }});
+                std::uint64_t* rowBits=bits+y*rowWords;
+                for(std::size_t w=0;w<rowWords;++w){std::uint64_t value=0;const auto base=w*64;
+                    for(std::size_t b=0;b<64;++b){const auto x=base+b;if(x<gx && pred[idx2(x,y)])value|=std::uint64_t(1)<<b;}
+                    rowBits[w]=value;}
+            }
+        });
         if(planarFailure.load())break;
-        auto* predRow=pred.data();
-        for(const auto& s:seedList)if(s[2]==z)predRow[idx2(std::size_t(s[0]-ex0),std::size_t(s[1]-ey0))]=1;
-        for(auto& r:curRows)r.clear();
-        for(std::size_t y=0;y<gy;++y){
-            std::size_t x=0;
-            while(x<gx){if(!predRow[idx2(x,y)]){++x;continue;}const std::size_t s0=x;while(x+1<gx&&predRow[idx2(x+1,y)])++x;
-                // run id/并查集索引为 32 位：超出时显式失败，不能静默截断成重复 id。
-                Require(parent.size()<std::numeric_limits<std::uint32_t>::max(),RoiError::TooLarge,"Crack run count exceeds 32-bit indices.");
-                const std::uint32_t id=static_cast<std::uint32_t>(parent.size());parent.push_back(id);
-                const RunRec rec{static_cast<std::int32_t>(z),static_cast<std::int32_t>(y),
-                    static_cast<std::int32_t>(std::int64_t(s0)+ex0),static_cast<std::int32_t>(std::int64_t(x)+ex0),id};
-                allRuns.push_back(rec);curRows[y].push_back(rec);
-                for(int dy:{-1,1}){const auto ny=std::int64_t(y)+dy;if(ny<0||ny>=std::int64_t(gy))continue;
-                    for(const auto& o:curRows[std::size_t(ny)])if(o.first<=rec.last+expand&&rec.first<=o.last+expand)unite(id,o.id);}
-                if(fullConn){for(int dy:{-1,0,1}){const auto ny=std::int64_t(y)+dy;if(ny<0||ny>=std::int64_t(gy))continue;
-                    for(const auto& o:prevRows[std::size_t(ny)])if(o.first<=rec.last+expand&&rec.first<=o.last+expand)unite(id,o.id);}}
-                else{for(const auto& o:prevRows[y])if(o.first<=rec.last&&rec.first<=o.last)unite(id,o.id);}
-                ++x;}
-        }
-        for(const auto& s:seedList)if(s[2]==z){const auto y=std::size_t(s[1]-ey0);for(const auto& r:curRows[y])if(r.first<=s[0]&&s[0]<=r.last)seedRunIds.push_back(r.id);}
-        prevRows.swap(curRows);
+        for(const auto& s:seedList)if(s[2]==z){const auto x=std::size_t(s[0]-ex0),y=std::size_t(s[1]-ey0);
+            bits[y*rowWords+(x>>6)]|=std::uint64_t(1)<<(x&63);}
     }
     if(planarFailure.load()){const auto code=static_cast<RoiError>(planarFailure.load());
         throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI crack segmentation failed."};}
-    std::set<std::uint32_t> roots;for(auto id:seedRunIds)roots.insert(findRoot(id));
-    // 逐块输出并在块内 run 全部消费后释放该块，避免“全部 run + 结果”同时驻留。
-    Cells result;const std::size_t runCount=allRuns.size();
-    for(std::size_t chunk=0;chunk*ChunkedArray<RunRec>::ChunkSize<runCount;++chunk){
-        const std::size_t first=chunk*ChunkedArray<RunRec>::ChunkSize;
-        const std::size_t last=std::min(runCount,first+ChunkedArray<RunRec>::ChunkSize);
-        for(std::size_t k=first;k<last;++k){const auto& r=allRuns[k];
-            if(roots.count(findRoot(r.id)))result.InsertRun({r.first,std::int64_t(r.y)+ey0,r.z},r.last);}
-        allRuns.Release(chunk);
+    // ---- 阶段 B：按 z 分块并行 union-find；块内完全独立，块边界只跨一对相邻 z 片 ----
+    // 输出集合只取决于连通关系（并查集可结合），块序与全局编号不影响结果。
+    struct CrackRun final {std::int32_t z,y,first,last;std::uint32_t id;};
+    struct CrackChunk final {
+        std::int64_t z0=0,z1=-1;
+        std::vector<CrackRun> runs;
+        std::vector<std::vector<CrackRun>> firstRows,lastRows;
+        std::vector<std::uint32_t> parent,globalRoot,seedIds;
+    };
+    const std::size_t cclChunks=std::min<std::size_t>(workers,std::max<std::size_t>(1,nz));
+    std::vector<CrackChunk> chunks(cclChunks);
+    {
+        const std::size_t base=nz/cclChunks,extra=nz%cclChunks;std::size_t start=0;
+        for(std::size_t c=0;c<cclChunks;++c){const auto count=base+(c<extra?1:0);
+            chunks[c].z0=zFirst+static_cast<std::int64_t>(start);chunks[c].z1=chunks[c].z0+static_cast<std::int64_t>(count)-1;start+=count;}
+    }
+    const auto processChunk=[&](std::size_t index,const RoiOperationRequest& check){
+        auto& chunk=chunks[index];
+        std::vector<std::vector<CrackRun>> prevRows(gy),curRows(gy);
+        const auto findRoot=[&](std::uint32_t v){auto r=v;while(chunk.parent[r]!=r)r=chunk.parent[r];
+            while(chunk.parent[v]!=v){const auto next=chunk.parent[v];chunk.parent[v]=r;v=next;}return r;};
+        const auto unite=[&](std::uint32_t a,std::uint32_t b){a=findRoot(a);b=findRoot(b);if(a!=b)chunk.parent[b]=a;};
+        for(std::int64_t z=chunk.z0;z<=chunk.z1;++z){
+            CheckCancel(check);
+            const auto* bits=predBits.data()+std::size_t(z-zFirst)*sliceWords;
+            for(auto& row:curRows)row.clear();
+            for(std::size_t y=0;y<gy;++y){
+                const std::uint64_t* rowBits=bits+y*rowWords;
+                const auto bitAt=[&](std::size_t x){return ((rowBits[x>>6]>>(x&63))&std::uint64_t(1))!=0;};
+                std::size_t x=0;
+                while(x<gx){
+                    if(!bitAt(x)){++x;continue;}
+                    const std::size_t s0=x;while(x+1<gx && bitAt(x+1))++x;
+                    // run id/并查集索引为 32 位：超出时显式失败，不能静默截断成重复 id。
+                    Require(chunk.runs.size()<std::numeric_limits<std::uint32_t>::max(),RoiError::TooLarge,"Crack run count exceeds 32-bit indices.");
+                    const std::uint32_t id=static_cast<std::uint32_t>(chunk.runs.size());
+                    chunk.runs.push_back({static_cast<std::int32_t>(z),static_cast<std::int32_t>(y),
+                        static_cast<std::int32_t>(std::int64_t(s0)+ex0),static_cast<std::int32_t>(std::int64_t(x)+ex0),id});
+                    chunk.parent.push_back(id);
+                    const auto rec=chunk.runs.back();
+                    curRows[y].push_back(rec);
+                    for(int dy:{-1,1}){const auto ny=std::int64_t(y)+dy;if(ny<0||ny>=std::int64_t(gy))continue;
+                        for(const auto& o:curRows[std::size_t(ny)])if(o.first<=rec.last+expand&&rec.first<=o.last+expand)unite(id,o.id);}
+                    if(fullConn){for(int dy:{-1,0,1}){const auto ny=std::int64_t(y)+dy;if(ny<0||ny>=std::int64_t(gy))continue;
+                        for(const auto& o:prevRows[std::size_t(ny)])if(o.first<=rec.last+expand&&rec.first<=o.last+expand)unite(id,o.id);}}
+                    else{for(const auto& o:prevRows[y])if(o.first<=rec.last&&rec.first<=o.last)unite(id,o.id);}
+                    ++x;
+                }
+            }
+            for(const auto& s:seedList)if(s[2]==z){const auto y=std::size_t(s[1]-ey0);for(const auto& r:curRows[y])if(r.first<=s[0]&&s[0]<=r.last)chunk.seedIds.push_back(r.id);}
+            if(z==chunk.z0)chunk.firstRows=curRows;
+            if(z==chunk.z1)chunk.lastRows=curRows;
+            prevRows.swap(curRows);
+        }
+    };
+    {
+        std::atomic<std::size_t> nextChunk{0};std::atomic<bool> chunkStop{false};std::atomic<int> chunkFailure{0};std::atomic<std::size_t> chunkFinished{0};
+        RoiOperationRequest threaded=request;threaded.getCancelled={};
+        const auto recordChunkFailure=[&](RoiError error){int expected=0;chunkFailure.compare_exchange_strong(expected,int(error));chunkStop.store(true,std::memory_order_relaxed);};
+        const auto worker=[&](bool mainThread){
+            try{
+                for(;;){
+                    if(chunkStop.load(std::memory_order_relaxed))break;
+                    const auto index=nextChunk.fetch_add(1,std::memory_order_relaxed);if(index>=chunks.size())break;
+                    if(mainThread)CheckCancel(request);
+                    else if(std::chrono::steady_clock::now()>=threaded.deadline)throw Failure{RoiError::DeadlineExceeded,"ROI operation deadline exceeded."};
+                    processChunk(index,mainThread?request:threaded);
+                }
+            }catch(const Failure& e){recordChunkFailure(e.error);}
+            catch(const std::bad_alloc&){recordChunkFailure(RoiError::TooLarge);}
+            catch(...){recordChunkFailure(RoiError::InvalidRequest);}
+            chunkFinished.fetch_add(1,std::memory_order_relaxed);
+        };
+        std::vector<std::thread> pool;pool.reserve(cclChunks>0?cclChunks-1:0);
+        for(std::size_t w=1;w<cclChunks;++w){
+            if(InjectParallelThreadCreateFailure(4)){recordChunkFailure(RoiError::InvalidRequest);break;}
+            try{pool.emplace_back(worker,false);}catch(...){recordChunkFailure(RoiError::InvalidRequest);break;}}
+        worker(true);
+        const int chunkCancelled=WaitWorkersWithCancel(pool,chunkFinished,pool.size()+1,request,chunkStop,chunkFailure);
+        for(auto& thread:pool)thread.join();
+        if(chunkCancelled){int expected=0;chunkFailure.compare_exchange_strong(expected,chunkCancelled==1?int(RoiError::Cancelled):int(RoiError::DeadlineExceeded));}
+        if(chunkFailure.load()){const auto code=static_cast<RoiError>(chunkFailure.load());
+            throw Failure{code,code==RoiError::Cancelled?"ROI operation cancelled.":code==RoiError::DeadlineExceeded?"ROI operation deadline exceeded.":code==RoiError::TooLarge?"ROI allocation failed.":"ROI crack segmentation failed."};}
+    }
+    // 块内根 → 全局连通分量编号（按块序、run 序确定，保证可复现）。
+    std::vector<std::uint32_t> globalParent;
+    {
+        std::size_t totalComponents=0;
+        for(auto& chunk:chunks){
+            const auto count=chunk.runs.size();chunk.globalRoot.assign(count,0);
+            std::vector<std::uint32_t> localToGlobal(count,std::numeric_limits<std::uint32_t>::max());
+            for(std::size_t i=0;i<count;++i){
+                auto root=static_cast<std::uint32_t>(i);while(chunk.parent[root]!=root)root=chunk.parent[root];
+                auto v=static_cast<std::uint32_t>(i);while(chunk.parent[v]!=v){const auto next=chunk.parent[v];chunk.parent[v]=root;v=next;}
+                if(localToGlobal[root]==std::numeric_limits<std::uint32_t>::max()){
+                    Require(totalComponents<std::numeric_limits<std::uint32_t>::max(),RoiError::TooLarge,"Crack run count exceeds 32-bit indices.");
+                    localToGlobal[root]=static_cast<std::uint32_t>(totalComponents++);}
+                chunk.globalRoot[i]=localToGlobal[root];
+            }
+            chunk.parent.clear();chunk.parent.shrink_to_fit();
+        }
+        globalParent.resize(totalComponents);std::iota(globalParent.begin(),globalParent.end(),std::uint32_t(0));
+    }
+    const auto findGlobal=[&](std::uint32_t v){auto r=v;while(globalParent[r]!=r)r=globalParent[r];return r;};
+    const auto uniteGlobal=[&](std::uint32_t a,std::uint32_t b){a=findGlobal(a);b=findGlobal(b);if(a!=b)globalParent[b]=a;};
+    // 块边界：块 c 的首片与块 c-1 的末片按原相邻规则合并（逐行双指针，O(run)）。
+    const auto joinBoundaryRows=[&](const std::vector<CrackRun>& left,const std::vector<CrackRun>& right,std::size_t leftChunk,std::size_t rightChunk){
+        std::size_t i=0,j=0;
+        while(i<left.size() && j<right.size()){
+            if(left[i].first<=right[j].last+expand && right[j].first<=left[i].last+expand){
+                uniteGlobal(chunks[leftChunk].globalRoot[left[i].id],chunks[rightChunk].globalRoot[right[j].id]);
+                if(left[i].last<right[j].last)++i;else ++j;
+            }else if(left[i].last+expand<right[j].first)++i;
+            else if(right[j].last+expand<left[i].first)++j;
+            else ++j;
+        }
+    };
+    for(std::size_t c=1;c<chunks.size();++c){
+        const auto& leftRows=chunks[c-1].lastRows;const auto& rightRows=chunks[c].firstRows;
+        for(std::size_t y=0;y<gy;++y){
+            if(y<rightRows.size())joinBoundaryRows(leftRows[y],rightRows[y],c-1,c);
+            if(fullConn && y+1<gy && y+1<rightRows.size())joinBoundaryRows(leftRows[y],rightRows[y+1],c-1,c);
+            if(fullConn && y>0 && y-1<rightRows.size())joinBoundaryRows(leftRows[y],rightRows[y-1],c-1,c);
+        }
+    }
+    std::vector<std::uint32_t> seedRoots;std::vector<std::uint8_t> chosen(globalParent.size(),0);
+    for(const auto& chunk:chunks)for(const auto id:chunk.seedIds)seedRoots.push_back(findGlobal(chunk.globalRoot[id]));
+    std::sort(seedRoots.begin(),seedRoots.end());seedRoots.erase(std::unique(seedRoots.begin(),seedRoots.end()),seedRoots.end());
+    for(std::size_t i=0;i<globalParent.size();++i)globalParent[i]=findGlobal(static_cast<std::uint32_t>(i));
+    for(const auto root:seedRoots)chosen[globalParent[root]]=1;
+    // ---- 输出：逐块按行拼接（run 已是极大区间，直接 AdoptRow），逐块释放 ----
+    Cells result;
+    for(auto& chunk:chunks){
+        Cells block;std::int64_t rowY=0,rowZ=0;bool hasRow=false;Cells::Runs rowRuns;
+        for(std::size_t k=0;k<chunk.runs.size();++k){
+            const auto& r=chunk.runs[k];
+            if(!chosen[globalParent[chunk.globalRoot[k]]])continue;
+            const auto y=std::int64_t(r.y)+ey0;
+            if(!hasRow || r.z!=rowZ || y!=rowY){if(hasRow)block.AdoptRow({rowY,rowZ},std::move(rowRuns));rowRuns.clear();rowY=y;rowZ=r.z;hasRow=true;}
+            rowRuns.push_back({r.first,r.last});
+        }
+        if(hasRow)block.AdoptRow({rowY,rowZ},std::move(rowRuns));
+        for(auto& row:std::move(block).ReleaseRows())result.AdoptRow(row.first,std::move(row.second));
+        chunk.runs.clear();chunk.runs.shrink_to_fit();chunk.firstRows.clear();chunk.lastRows.clear();
     }
     grown=std::move(result);return grown;
 }
