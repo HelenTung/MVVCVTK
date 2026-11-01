@@ -2059,15 +2059,6 @@ RoiDefinition GetAdaptiveCurve(const DataGraphSnapshot& graph,const ImageGrid3DP
     }
     return GetVoxelDefinition(request.source,cells);
 }
-std::array<double,3> GetTensorValues(std::array<double,9> matrix){
-    // 对称3x3 Jacobi；不为数据核心引入VTK/OpenCV依赖。
-    for(unsigned step=0;step<32;++step){int p=0,q=1;
-        for(int a=0;a<3;++a)for(int b=a+1;b<3;++b)if(std::abs(matrix[a*3+b])>std::abs(matrix[p*3+q])){p=a;q=b;}
-        if(matrix[p*3+q]==0)break;const double angle=.5*std::atan2(2*matrix[p*3+q],matrix[q*3+q]-matrix[p*3+p]),c=std::cos(angle),s=std::sin(angle);
-        auto left=matrix;for(int r=0;r<3;++r){left[r*3+p]=c*matrix[r*3+p]-s*matrix[r*3+q];left[r*3+q]=s*matrix[r*3+p]+c*matrix[r*3+q];}
-        matrix=left;for(int k=0;k<3;++k){matrix[p*3+k]=c*left[p*3+k]-s*left[q*3+k];matrix[q*3+k]=s*left[p*3+k]+c*left[q*3+k];}}
-    std::array<double,3> values{std::max(0.,matrix[0]),std::max(0.,matrix[4]),std::max(0.,matrix[8])};std::sort(values.begin(),values.end());return values;
-}
 // 按首次到达的行计算静态 Free 掩码，固定 1024 格批次；不扫描未到达行。
 // 行内最大 X 段一次消费，种子无条件加入掩码。消费顺序不参与判据，
 // 最终仍交给 Cells/GetVoxelDefinition 规范化为同一 label-1 run 列表。
@@ -2175,14 +2166,6 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
             e[2]=q+2.0*pw*std::cos(phi);e[0]=q+2.0*pw*std::cos(phi+2.0*3.14159265358979323846/3.0);e[1]=3.0*q-e[0]-e[2];}
         for(auto& v:e)v=std::max(0.0,v);std::sort(e.begin(),e.end());return e;}};
     const auto idx2=[&](std::size_t x,std::size_t y){return x+gx*y;};
-    const char* predEnv=std::getenv("R11_CCL_PRED");const bool fastPred=!(predEnv&&std::string(predEnv)=="old");
-    const auto coherenceOldLocal=[&](const Index& i){
-        std::array<double,9> tensor{};
-        for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){const auto near=Add(i,{x,y,z});if(!GetValidCell(image,near))continue;
-            const auto gradient=GetGrayGradient(image,inverse,near);for(int a=0;a<3;++a)for(int b=0;b<3;++b)tensor[a*3+b]+=gradient[a]*gradient[b];}
-        Require(std::all_of(tensor.begin(),tensor.end(),[](double v){return std::isfinite(v);}),RoiError::InvalidGeometry,"Crack structure tensor overflows.");
-        const auto values=GetTensorValues(tensor);if(values[2]==0)return 1.;
-        return std::clamp(p.type==RoiCrackType::Planar?(values[2]-values[1])/values[2]:(values[1]-values[0])/values[2],0.,1.);};
     const std::int64_t zFirst=grid.extent[4],zLast=grid.extent[5];const std::size_t nz=std::size_t(zLast-zFirst+1);
     const std::size_t sliceSize=gx*gy,boxWords=6*sliceSize;
     const std::size_t workers=GetParallelWorkers(12);
@@ -2258,7 +2241,7 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
         parallelRows([&](std::size_t y0,std::size_t y1){
             for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;for(std::size_t x=0;x<gx;++x){
                 const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};if(!allowed(i))continue;
-                const auto coh=fastPred?coherenceFast(bm,b0,bp,x,y):coherenceOldLocal(i);
+                const auto coh=coherenceFast(bm,b0,bp,x,y);
                 const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coh);
                 pred[idx2(x,y)]=cost<=p.qualityThreshold?1:0;}
                 std::uint64_t* rowBits=bits+y*rowWords;
