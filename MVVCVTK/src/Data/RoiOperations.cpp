@@ -1445,7 +1445,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     for(const auto& ref:p.excludedRois){CheckCancel(request);excluded.push_back(query(GetRead(graph,ref,request.source)));}
     long double minimum=INFINITY,maximum=-INFINITY;std::function<long double(const Index&)> dataOffsets;
     // 百分比基于整个有效数据集，不随允许ROI或本次选中成员改变。
-    ForCells(image,request,[&](const Index& i){if(!dataOffsets)dataOffsets=GetGrayOffsets(image,i);const auto value=dataOffsets(i);Require(std::isfinite(value),RoiError::InvalidGeometry,"ROI grow data set has undefined gray values.");minimum=std::min(minimum,value);maximum=std::max(maximum,value);});
+    GetGrayRange(image,request,dataOffsets,minimum,maximum,"ROI grow data set has undefined gray values.");
     Require(std::isfinite(minimum) && std::isfinite(maximum),RoiError::InvalidGeometry,"ROI grow data set is empty.");
     const long double tolerance=maximum*(p.tolerancePercent/100.)-minimum*(p.tolerancePercent/100.);
     Require(std::isfinite(tolerance),RoiError::InvalidGeometry,"ROI grow tolerance overflows.");
@@ -1454,30 +1454,47 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
     GrowSpanSources spanSources;
     const bool span=p.mode==RoiGrowMode::Static && GetGrowSpanSources(graph,image,request.source,target,p,spanSources);
     if(span)MVVCVTK_ROI_COUNT(growSpanRuns,1);else MVVCVTK_ROI_COUNT(growFallbackRuns,1);
-    const auto& growDims=grid.dimensions;const std::size_t growDx=std::size_t(growDims[0]),growDy=std::size_t(growDims[1]);
-    const std::size_t growVolume=growDx*growDy*std::size_t(growDims[2]);
-    const auto growOffset=[&](const Index& i){return std::size_t(i[0]-grid.extent[0])+growDx*(std::size_t(i[1]-grid.extent[2])+growDy*std::size_t(i[2]-grid.extent[4]));};
-    const std::size_t growWords=(growVolume+63)/64;
-    std::vector<std::uint64_t> growMember,growPending,growPendingOrdered,growPendingOrderedSummary;
-    // 基线 pending 是 std::set<Index>，按 x→y→z 字典序重试；Index 的 x 是主序。
-    // 另存一份 x 主序位图 ord=z'+dz*(y'+dy*x')，线性升序扫描即基线顺序；
-    // x 快序位图保留作 O(1) 位测（pendingBit）。
-    const std::size_t growDz=std::size_t(grid.dimensions[2]);
-    const auto orderedFromLinear=[&](std::int64_t off){
-        const auto nx=std::int64_t(growDx),ny=std::int64_t(growDy);
-        const std::int64_t x=off%nx;off/=nx;const std::int64_t y=off%ny;const std::int64_t z=off/ny;
-        return std::size_t(z)+growDz*(std::size_t(y)+std::size_t(growDy)*std::size_t(x));};
     GrowRowSource targetRow,domainRow;
     const auto wholeRange=[&](const GrowRowSource& s){if(s.kind==GrowRowSource::Kind::Whole)return true;if(s.kind!=GrowRowSource::Kind::Box)return false;for(int a=0;a<3;++a)if(s.range[a*2]>grid.extent[a*2] || s.range[a*2+1]<grid.extent[a*2+1])return false;return true;};
     const bool targetWhole=GetGrowRowSource(image,request.source,target,targetRow) && wholeRange(targetRow);
     const bool domainWhole=!p.domain || (GetGrowRowSource(image,request.source,GetRead(graph,*p.domain,request.source),domainRow) && wholeRange(domainRow));
     const bool simpleAllowed=!image.GetValidityMask() && !p.slice && !p.maximumRadiusMm && targetWhole && domainWhole && excluded.empty();
+    // 位图范围：约束源可表示为盒时只在 target∩domain（及 slice 平面）内分配与扫描；
+    // 不可界定（VoxelSet/复合等）时退回整卷，与原实现一致。半径/排除只收缩可达集。
+    std::array<std::int64_t,6> growBox{};
+    for(int a=0;a<6;++a)growBox[a]=grid.extent[a];
+    {
+        bool known=true;
+        const auto limitTo=[&](const GrowRowSource& source){
+            if(source.kind==GrowRowSource::Kind::Whole)return;
+            if(source.kind!=GrowRowSource::Kind::Box){known=false;return;}
+            for(int a=0;a<3;++a){growBox[a*2]=std::max(growBox[a*2],source.range[a*2]);growBox[a*2+1]=std::min(growBox[a*2+1],source.range[a*2+1]);}
+        };
+        if(target)limitTo(targetRow);
+        if(p.domain)limitTo(domainRow);
+        if(p.slice)growBox[p.slice->axis*2]=growBox[p.slice->axis*2+1]=p.slice->index;
+        if(!known)for(int a=0;a<6;++a)growBox[a]=grid.extent[a];
+    }
+    // 空盒只会让种子校验失败并报错，先把跨度收成 1 避免无符号下溢。
+    for(int a=0;a<3;++a)if(growBox[a*2+1]<growBox[a*2])growBox[a*2+1]=growBox[a*2];
+    const std::size_t growDx=std::size_t(growBox[1]-growBox[0]+1),growDy=std::size_t(growBox[3]-growBox[2]+1),growDz=std::size_t(growBox[5]-growBox[4]+1);
+    const std::size_t growVolume=growDx*growDy*growDz;
+    const auto growOffset=[&](const Index& i){return std::size_t(i[0]-growBox[0])+growDx*(std::size_t(i[1]-growBox[2])+growDy*std::size_t(i[2]-growBox[4]));};
+    const std::size_t growWords=(growVolume+63)/64;
+    std::vector<std::uint64_t> growMember,growPending,growPendingOrdered,growPendingOrderedSummary;
+    // 基线 pending 是 std::set<Index>，按 x→y→z 字典序重试；Index 的 x 是主序。
+    // 另存一份 x 主序位图 ord=z'+dz*(y'+dy*x')，线性升序扫描即基线顺序；
+    // x 快序位图保留作 O(1) 位测（pendingBit）。
+    const auto orderedFromLinear=[&](std::int64_t off){
+        const auto nx=std::int64_t(growDx),ny=std::int64_t(growDy);
+        const std::int64_t x=off%nx;off/=nx;const std::int64_t y=off%ny;const std::int64_t z=off/ny;
+        return std::size_t(z)+growDz*(std::size_t(y)+growDy*std::size_t(x));};
     const bool fastGrow=!span;
     std::vector<std::uint64_t> interiorBits;
     std::vector<std::uint64_t> allowedBits;
     if(fastGrow){
         interiorBits.assign(growWords,0);
-        const std::int64_t idxDx=std::int64_t(growDx),idxDy=std::int64_t(growDy),idxDz=std::int64_t(grid.dimensions[2]);
+        const std::int64_t idxDx=std::int64_t(growDx),idxDy=std::int64_t(growDy),idxDz=std::int64_t(growDz);
         if(idxDx>2 && idxDy>2 && idxDz>2){
             for(std::int64_t z=1;z+1<idxDz;++z)for(std::int64_t y=1;y+1<idxDy;++y){
                 auto off=std::size_t(1+idxDx*(y+idxDy*z));const auto end=off+std::size_t(idxDx-2);
@@ -1501,7 +1518,8 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
         };
         Require(allowed(start),RoiError::InvalidRequest,"ROI seed is outside the grow domain.");
         if(span){GrowByRows(image,request,params,spanSources,start,seed,tolerance,result);continue;}
-        const auto memberContains=[&](const Index& i){if(i[0]<grid.extent[0] || i[0]>grid.extent[1] || i[1]<grid.extent[2] || i[1]>grid.extent[3] || i[2]<grid.extent[4] || i[2]>grid.extent[5])return false;const auto o=growOffset(i);return ((growMember[o>>6]>>(o&63))&1ULL)!=0;};
+        const auto inGrowBox=[&](const Index& i){return i[0]>=growBox[0] && i[0]<=growBox[1] && i[1]>=growBox[2] && i[1]<=growBox[3] && i[2]>=growBox[4] && i[2]<=growBox[5];};
+        const auto memberContains=[&](const Index& i){if(!inGrowBox(i))return false;const auto o=growOffset(i);return ((growMember[o>>6]>>(o&63))&1ULL)!=0;};
         const auto grayOffset=GetGrayOffsets(image,start);const long double seedGray=0;
         // ---- 线性偏移快路：无 mask/slice/半径/查询限制时，用线性偏移、位图与直接灰度读取 ----
         if(fastGrow){
@@ -1523,6 +1541,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                         buildExtent[a*2]=std::max(buildExtent[a*2],start[a]-half);buildExtent[a*2+1]=std::min(buildExtent[a*2+1],start[a]+half);}
                 }
                 if(!known){for(int a=0;a<6;++a)buildExtent[a]=grid.extent[a];}
+                for(int a=0;a<3;++a){buildExtent[a*2]=std::max(buildExtent[a*2],growBox[a*2]);buildExtent[a*2+1]=std::min(buildExtent[a*2+1],growBox[a*2+1]);}
                 std::size_t allowedChecked=0;
                 for(std::int64_t z=buildExtent[4];z<=buildExtent[5];++z)for(std::int64_t y=buildExtent[2];y<=buildExtent[3];++y)for(std::int64_t x=buildExtent[0];x<=buildExtent[1];++x){
                     if(!(allowedChecked++&1023))CheckCancel(request);
@@ -1539,10 +1558,12 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                 const auto ord=orderedFromLinear(off);const auto ow=ord>>6;growPendingOrdered[ow]&=~(1ULL<<(ord&63));if(!growPendingOrdered[ow])growPendingOrderedSummary[ow>>6]&=~(1ULL<<(ow&63));};
             const auto interiorBit=[&](std::int64_t off){return ((interiorBits[std::size_t(off)>>6]>>(off&63))&1ULL)!=0;};
             const auto allowedAt=[&](std::int64_t off){return simpleAllowed?true:(((allowedBits[std::size_t(off)>>6]>>(off&63))&1ULL)!=0);};
-            const auto decodeOff=[&](std::int64_t off){Index i{};std::int64_t t=off;i[0]=t%std::int64_t(growDx)+grid.extent[0];t/=std::int64_t(growDx);i[1]=t%std::int64_t(growDy)+grid.extent[2];i[2]=t/std::int64_t(growDy)+grid.extent[4];return i;};
+            const auto decodeOff=[&](std::int64_t off){Index i{};std::int64_t t=off;i[0]=t%std::int64_t(growDx)+growBox[0];t/=std::int64_t(growDx);i[1]=t%std::int64_t(growDy)+growBox[2];i[2]=t/std::int64_t(growDy)+growBox[4];return i;};
             const auto* raw=image.GetValues()->data();const bool float32=image.GetValueType()==ImageValueType::Float32;
             // float32 与 GetGray 一样用 memcpy 读取，避免严格别名/对齐假设。
-            const auto floatAt=[&](std::int64_t off){return static_cast<long double>(ReadInteger<float>(raw+std::size_t(off)*sizeof(float)));};
+            // 位图偏移是约束盒内的局部偏移，读图像前要换回整卷偏移。
+            const auto imageOffsetOf=[&](std::int64_t off){return GetOffset(grid,decodeOff(off));};
+            const auto floatAt=[&](std::int64_t off){return static_cast<long double>(ReadInteger<float>(raw+imageOffsetOf(off)*sizeof(float)));};
             long double firstGray=0;if(float32)firstGray=floatAt(startOff);
             const auto grayAt=[&](std::int64_t off)->long double{
                 if(float32)return floatAt(off)-firstGray;
@@ -1559,9 +1580,9 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                 if(!localCount)return std::nullopt;return sum/localCount;};
             const auto localSlow=[&](std::int64_t off)->std::optional<long double>{
                 const auto candidate=decodeOff(off);long double sum=0;std::size_t localCount=0;const auto radius=std::int64_t(p.localRadiusVoxels);
-                for(auto z=std::max<std::int64_t>(grid.extent[4],candidate[2]-radius);z<=std::min<std::int64_t>(grid.extent[5],candidate[2]+radius);++z)
-                for(auto y=std::max<std::int64_t>(grid.extent[2],candidate[1]-radius);y<=std::min<std::int64_t>(grid.extent[3],candidate[1]+radius);++y)
-                for(auto x=std::max<std::int64_t>(grid.extent[0],candidate[0]-radius);x<=std::min<std::int64_t>(grid.extent[1],candidate[0]+radius);++x){
+                for(auto z=std::max<std::int64_t>(growBox[4],candidate[2]-radius);z<=std::min<std::int64_t>(growBox[5],candidate[2]+radius);++z)
+                for(auto y=std::max<std::int64_t>(growBox[2],candidate[1]-radius);y<=std::min<std::int64_t>(growBox[3],candidate[1]+radius);++y)
+                for(auto x=std::max<std::int64_t>(growBox[0],candidate[0]-radius);x<=std::min<std::int64_t>(growBox[1],candidate[0]+radius);++x){
                     const auto o=growOffset({x,y,z});if(memberBit(o)){++localCount;sum+=grayAt(o);}}
                 if(!localCount)return std::nullopt;return sum/localCount;};
             long double fastMean=seedGray;std::size_t fastCount=1;
@@ -1589,7 +1610,7 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                     }else{
                         const auto center=decodeOff(current);
                         for(const auto& offset:neighbours){const auto candidate=Add(center,offset);
-                            if(!GetValidCell(image,candidate) || memberContains(candidate))continue;
+                            if(!GetValidCell(image,candidate) || !inGrowBox(candidate) || memberContains(candidate))continue;
                             const auto o=growOffset(candidate);if(!allowedAt(o))continue;
                             const auto gray=grayAt(o);(void)acceptFast(o,gray);}
                     }
@@ -1615,10 +1636,10 @@ Cells GetGrayGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& ima
                 if(!changed)break;
             }
             std::size_t merged=0;
-            for(std::int64_t z=grid.extent[4];z<=grid.extent[5];++z)for(std::int64_t y=grid.extent[2];y<=grid.extent[3];++y){
-                if(!(merged++&1023))CheckCancel(request);const auto base=std::int64_t(growDx)*(std::int64_t(y-grid.extent[2])+std::int64_t(growDy)*std::int64_t(z-grid.extent[4]));
+            for(std::int64_t z=growBox[4];z<=growBox[5];++z)for(std::int64_t y=growBox[2];y<=growBox[3];++y){
+                if(!(merged++&1023))CheckCancel(request);const auto base=std::int64_t(growDx)*(std::int64_t(y-growBox[2])+std::int64_t(growDy)*std::int64_t(z-growBox[4]));
                 std::int64_t first=1,last=0;
-                for(std::int64_t x=grid.extent[0];x<=grid.extent[1];++x){const auto off=base+std::int64_t(x-grid.extent[0]);if(!memberBit(off))continue;
+                for(std::int64_t x=growBox[0];x<=growBox[1];++x){const auto off=base+std::int64_t(x-growBox[0]);if(!memberBit(off))continue;
                     if(last+1==x)last=x;else{if(last>=first)result.InsertRun({first,y,z},last);first=x;last=x;}}
                 if(last>=first)result.InsertRun({first,y,z},last);}
             continue;
@@ -2647,25 +2668,25 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         nodes.push_back(node);return result;
     };
     const auto root=build(0,faces.size());
-    // 原 ROI 成员位图，供逐体素 O(1) 查询。
-    const auto& dims=grid.dimensions;const std::size_t dx=std::size_t(dims[0]),dy=std::size_t(dims[1]);
-    const std::size_t volume=dx*dy*std::size_t(dims[2]);
-    std::vector<std::uint64_t> member((volume+63)/64,0);
-    const auto offsetOf=[&](const Index& i){return std::size_t(i[0]-grid.extent[0])+dx*(std::size_t(i[1]-grid.extent[2])+dy*std::size_t(i[2]-grid.extent[4]));};
-    for(const auto& row:original.GetRows())for(const auto& run:row.second){
-        auto o=offsetOf({run.first,row.first[0],row.first[1]});const auto end=o+std::size_t(run.second-run.first)+1;
-        while(o<end){const auto word=o>>6;const auto bit=unsigned(o&63);const auto take=std::min<std::size_t>(64-bit,end-o);
-            const std::uint64_t mask=(take==64?~std::uint64_t(0):((std::uint64_t(1)<<take)-1))<<bit;member[word]|=mask;o+=take;}
-    }
-    // 只扫描原 ROI 包围盒外扩搜索距离后的区域。
+    // 只扫描原 ROI 包围盒外扩搜索距离后的区域；成员位图也按该盒分配，
+    // 小 ROI + 大网格时不再按整卷分配。
     std::array<std::int64_t,6> box{INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN,INT64_MAX,INT64_MIN};
     for(const auto& row:original.GetRows())for(const auto& run:row.second){box[0]=std::min(box[0],run.first);box[1]=std::max(box[1],run.second);
         for(int a=1;a<3;++a){box[a*2]=std::min(box[a*2],row.first[a-1]);box[a*2+1]=std::max(box[a*2+1],row.first[a-1]);}}
     for(int a=0;a<3;++a){box[a*2]=std::max<std::int64_t>(grid.extent[a*2],box[a*2]-halo[a]);box[a*2+1]=std::min<std::int64_t>(grid.extent[a*2+1],box[a*2+1]+halo[a]);}
+    const auto& dims=grid.dimensions;const std::size_t dx=std::size_t(dims[0]),dy=std::size_t(dims[1]);
+    const std::size_t volume=dx*dy*std::size_t(dims[2]);
+    const std::size_t boxDx=std::size_t(box[1]-box[0]+1),boxDy=std::size_t(box[3]-box[2]+1),boxDz=std::size_t(box[5]-box[4]+1);
+    std::vector<std::uint64_t> member((boxDx*boxDy*boxDz+63)/64,0);
+    const auto boxOffset=[&](const Index& i){return std::size_t(i[0]-box[0])+boxDx*(std::size_t(i[1]-box[2])+boxDy*std::size_t(i[2]-box[4]));};
+    for(const auto& row:original.GetRows())for(const auto& run:row.second){
+        auto o=boxOffset({run.first,row.first[0],row.first[1]});const auto end=o+std::size_t(run.second-run.first)+1;
+        while(o<end){const auto word=o>>6;const auto bit=unsigned(o&63);const auto take=std::min<std::size_t>(64-bit,end-o);
+            const std::uint64_t mask=(take==64?~std::uint64_t(0):((std::uint64_t(1)<<take)-1))<<bit;member[word]|=mask;o+=take;}
+    }
     // 改动打包成“索引键 + 最高位插入标志”，避免每格 32 B 的临时记录。
     constexpr std::uint64_t insertFlag=1ULL<<63;
     Require(volume<insertFlag,RoiError::TooLarge,"Refinement change keys exceed 63 bits.");
-    const auto encodeIndex=[&](const Index& i){return std::uint64_t(i[0]-grid.extent[0])+dx*(std::uint64_t(i[1]-grid.extent[2])+dy*std::uint64_t(i[2]-grid.extent[4]));};
     // 块级保守跳过：块中心到最近面片的距离减块半径后仍大于搜索半径时，
     // 块内任何体素的最近面片都超出搜索半径，原判定必然 continue；
     // 其余块再逐体素求最近面片。该剪枝不改变任何体素的判定结果。
@@ -2795,10 +2816,10 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
                     if(std::isnan(best))throw Failure{RoiError::InvalidGeometry,"Refinement adjustment is non-finite."};
                     if(best>params.searchDistanceMm)continue;
                     Require(bestFace<faces.size() && std::isfinite(faces[bestFace].displacement),RoiError::InvalidGeometry,"Refinement adjustment is non-finite.");
-                    const auto o=offsetOf(index);const bool originalMember=((member[o>>6]>>(o&63))&1ULL)!=0;
+                    const auto o=boxOffset(index);const bool originalMember=((member[o>>6]>>(o&63))&1ULL)!=0;
                     const double signedDistance=originalMember?-best:best;
                     const bool wanted=signedDistance<=faces[bestFace].displacement;
-                    if(wanted!=originalMember)local.push_back(encodeIndex(index)|(wanted?insertFlag:0));
+                    if(wanted!=originalMember)local.push_back(static_cast<std::uint64_t>(boxOffset(index))|(wanted?insertFlag:0));
                     }
                 }
             }
@@ -2832,11 +2853,11 @@ Cells GetRefinedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& inp
         RunParallelSlices(request,box[4],box[5],16,[&](std::int64_t z,const RoiOperationRequest&,std::size_t){
             auto& local=slices[std::size_t(z-box[4])];
             for(std::int64_t y=box[2];y<=box[3];++y){
-                const auto base=dx*(std::size_t(y-grid.extent[2])+dy*std::size_t(z-grid.extent[4]));
                 std::int64_t first=1,last=0;
                 for(std::int64_t x=grid.extent[0];x<=grid.extent[1];++x){
-                    const auto o=base+std::size_t(x-grid.extent[0]);
-                    if(((member[o>>6]>>(o&63))&1ULL)==0){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;continue;}
+                    bool isMember=false;
+                    if(x>=box[0] && x<=box[1]){const auto o=boxOffset({x,y,z});isMember=((member[o>>6]>>(o&63))&1ULL)!=0;}
+                    if(!isMember){if(last>=first)local.InsertRun({first,y,z},last);first=1;last=0;continue;}
                     if(last+1==x)last=x;else{if(last>=first)local.InsertRun({first,y,z},last);first=x;last=x;}
                 }
                 if(last>=first)local.InsertRun({first,y,z},last);
