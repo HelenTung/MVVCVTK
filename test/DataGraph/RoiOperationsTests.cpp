@@ -1038,10 +1038,15 @@ void MeshRowSweepMatchesVoxel() {
             tiltedPoints[k]=4+xr;tiltedPoints[k+1]=4+(cb*yr-sb*z);tiltedPoints[k+2]=4+(sb*yr+cb*z);
         }
     }
-    const std::array<MeshCase,3> cases{{
+    // 射线过顶点：四面体一个顶点恰在体素 (1,2,3) 的固定射线上（t=3）。
+    const double rayDir[3]={1,0.3713906763541037,0.529173652};
+    std::vector<double> vertexRay{1+3*rayDir[0],2+3*rayDir[1],3+3*rayDir[2], 5.1,3.2,3.4, 3.2,4.4,3.6, 3.9,2.4,5.3};
+    const std::vector<std::uint64_t> tetraTriangles{0,2,1, 0,1,3, 0,3,2, 1,2,3};
+    const std::array<MeshCase,4> cases{{
         {"aligned",boxPoints(0,8,0,8,0,8),boxTriangles},
         {"tilted",tiltedPoints,boxTriangles},
-        {"octahedron",octahedron(4.2,4.4,4.1,5.3),octaTriangles}}};
+        {"octahedron",octahedron(4.2,4.4,4.1,5.3),octaTriangles},
+        {"vertex-ray",std::move(vertexRay),tetraTriangles}}};
     // 对齐/倾斜网格使用 9x9x9、spacing 1：体素中心落在盒面时覆盖 distance==0 规则。
     for(const auto& meshCase:cases){
         GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};
@@ -1084,6 +1089,25 @@ void MeshRowSweepMatchesVoxel() {
         RoiOperationDiagnostics::SetMeshRowSweepDisabled(true);const auto slowMasked=runMasked(params);
         RoiOperationDiagnostics::SetMeshRowSweepDisabled(false);
         Require(fastMasked==slowMasked,"masked mesh row sweep differs from the per-voxel path");
+    }
+    {   // 行落在三角形平面内（dt==0 共面行）：开放面片只适用 Layer，行扫描/逐体素必须一致。
+        GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};
+        Fixture f(grid,std::vector<std::uint8_t>(729,10));
+        const std::vector<double> points{2,4,2, 6,4,2, 6,4,6, 2,4,6};
+        const std::vector<std::uint64_t> triangles{0,1,2, 0,2,3};
+        const auto runOpen=[&](bool disabled)->std::vector<std::uint8_t>{
+            RoiOperationDiagnostics::SetMeshRowSweepDisabled(disabled);
+            const DataRevisionRef mesh{f.store.CreateDataEntityId(),1};
+            DataTransaction tx;tx.outputs={{mesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)}};
+            Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"open plane fixture failed");
+            RoiMeshParams params;params.mode=RoiMeshMode::Layer;params.inward=1.5;params.outward=1.5;params.mesh=mesh;
+            RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=params;
+            const auto made=f.service.SetOperation(request);Require(made.error==RoiError::None && made.rois.size()==1,"open plane layer failed");
+            auto read=f.Read(made.rois.front());RoiMaskRequest r;r.region={{0,0,0},{9,9,9}};
+            const auto maskRead=read->GetMaskChunk(r);Require(maskRead.error==RoiError::None,"open plane mask failed");return maskRead.values;};
+        const auto fastOpen=runOpen(false);const auto slowOpen=runOpen(true);
+        RoiOperationDiagnostics::SetMeshRowSweepDisabled(false);
+        Require(fastOpen==slowOpen,"coplanar-row mesh sweep differs from the per-voxel path");
     }
 }
 void VgBoundary() {    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimensions={9,3,3};grid.spacing={1,1,1};

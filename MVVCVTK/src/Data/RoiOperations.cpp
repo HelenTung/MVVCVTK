@@ -168,6 +168,12 @@ bool InjectParallelThreadCreateFailure(int site){
     (void)site;return false;
 #endif
 }
+// 高频树遍历里的取消/截止轮询：每 1024 次节点访问检查一次，保持微秒级响应，
+// 避免大网格逐体素路径里每个节点一次 steady_clock 成为主要成本。
+thread_local unsigned cancelCheckTick=0;
+inline void CheckCancelThrottled(const RoiOperationRequest& request){
+    if((++cancelCheckTick&0x3FF)==0)CheckCancel(request);
+}
 // 主线程在等待工作线程时轮询取消回调/截止时间；工作线程按项检查共享 stop。
 // 期望值必须等于“会自增 finished 的参与者数”（主线程自增时含主线程）；
 // 线程创建失败时由 failure 立即结束等待，避免不可达的期望值造成无限忙等。
@@ -3166,18 +3172,18 @@ public:
         :m_triangles(mesh.GetTriangleIndices()){
         m_bounds={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
         m_points.reserve(mesh.GetPointValues().size()/3);
-        for(std::size_t i=0;i<mesh.GetPointValues().size();i+=3){if(i%768==0)CheckCancel(request);
+        for(std::size_t i=0;i<mesh.GetPointValues().size();i+=3){if(i%768==0)CheckCancelThrottled(request);
             const auto p=Transform(matrix,{mesh.GetPointValues()[i],mesh.GetPointValues()[i+1],mesh.GetPointValues()[i+2]});
             Require(std::all_of(p.begin(),p.end(),[](double value){return std::isfinite(value);}),RoiError::InvalidGeometry,"ROI transformed mesh is not finite.");
             m_points.push_back(p);for(int a=0;a<3;++a){m_bounds[a*2]=std::min(m_bounds[a*2],p[a]);m_bounds[a*2+1]=std::max(m_bounds[a*2+1],p[a]);}}
         const auto& triangles=mesh.GetTriangleIndices();PagedArray<std::array<std::uint64_t,2>> edges;
-        for(std::size_t i=0;i<triangles.size();i+=3){if(i%768==0)CheckCancel(request);
+        for(std::size_t i=0;i<triangles.size();i+=3){if(i%768==0)CheckCancelThrottled(request);
             const auto normal=Cross(Subtract(m_points[triangles[i+1]],m_points[triangles[i]]),Subtract(m_points[triangles[i+2]],m_points[triangles[i]]));
             Require(Dot(normal,normal)>0 && std::isfinite(Dot(normal,normal)),RoiError::InvalidGeometry,"ROI mesh contains a degenerate face.");
             for(int e=0;e<3;++e){auto a=triangles[i+e],b=triangles[i+(e+1)%3];if(a>b)std::swap(a,b);edges.push_back({a,b});}}
-        SortPagedArray(edges,std::less<std::array<std::uint64_t,2>>{},[&]{CheckCancel(request);});
+        SortPagedArray(edges,std::less<std::array<std::uint64_t,2>>{},[&]{CheckCancelThrottled(request);});
         m_closed=!triangles.empty();
-        for(std::size_t first=0;first<edges.size();){CheckCancel(request);auto end=first+1;while(end<edges.size() && edges[end]==edges[first])++end;if(end-first!=2)m_closed=false;first=end;}
+        for(std::size_t first=0;first<edges.size();){CheckCancelThrottled(request);auto end=first+1;while(end<edges.size() && edges[end]==edges[first])++end;if(end-first!=2)m_closed=false;first=end;}
         m_order.resize(triangles.size()/3);std::iota(m_order.begin(),m_order.end(),0);
         if(!m_order.empty())Build(0,m_order.size(),request);
     }
@@ -3187,6 +3193,9 @@ public:
     void GetHits(const Point& point,const Point& ray,std::vector<double>& hits,const RoiOperationRequest& request)const{hits.clear();if(!m_nodes.empty())Hits(0,point,ray,hits,request);}
     std::size_t GetTriangleCount()const noexcept{return m_triangles.size()/3;}
     std::array<Point,3> GetTriangle(std::size_t id)const{return Triangle(id);}
+    // 行候选按 BVH 叶子顺序返回位置 k；同一叶子的 k 连续，便于顺序访问预处理表。
+    std::size_t GetOrderSize()const noexcept{return m_order.size();}
+    std::size_t GetOrderTriangle(std::size_t position)const{return m_order[position];}
     // 是否存在原距离恰为 0 的三角形：与 GetDistance(...)==0 逐位等价
     // （GetTriangleDistance 非负，min==0 当且仅当某个三角形为 0）。
     // 先用“点到三角形平面的距离”作下界剪枝：平面距离 > 0 的三角形不可能贡献 0。
@@ -3199,11 +3208,34 @@ public:
         if(m_nodes.empty())return false;bool found=false;
         SurfaceWithin(0,point,limit,request,found);return found;
     }
+    // 行候选：所有与“行平面”（行内体素 + 固定射线方向张成的平面）相交的三角形。
+    // 行内任一射线命中必落在此平面上，因此该集合是逐体素判定的超集；只用作剪枝。
+    void GetRowCandidates(const Point& point,const Point& normal,std::vector<std::uint32_t>& out)const{
+        out.clear();if(m_nodes.empty()||!std::isfinite(Dot(normal,normal)))return;
+        PlaneVisit(0,point,normal,std::sqrt(Dot(normal,normal)),out);
+    }
 private:
+    void PlaneVisit(std::size_t id,const Point& p,const Point& normal,double length,std::vector<std::uint32_t>& out)const{
+        const auto& node=m_nodes[id];
+        double low=0,high=0;
+        for(int a=0;a<3;++a){const double d0=normal[a]*(node.bounds[a*2]-p[a]),d1=normal[a]*(node.bounds[a*2+1]-p[a]);low+=std::min(d0,d1);high+=std::max(d0,d1);}
+        // 平面距离余量：坐标/法向的舍入远小于 1e-9*|n|*尺度。
+        double scale=1;for(int a=0;a<3;++a){scale=std::max(scale,std::abs(p[a]));scale=std::max(scale,std::abs(node.bounds[a*2]));scale=std::max(scale,std::abs(node.bounds[a*2+1]));}
+        const double epsilon=1e-9*length*scale;
+        if(low>epsilon || high<-epsilon)return;
+        if(!node.count){PlaneVisit(node.left,p,normal,length,out);PlaneVisit(node.right,p,normal,length,out);return;}
+        for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
+            bool allPositive=true,allNegative=true;
+            for(int c=0;c<3;++c){const double d=Dot(Subtract(triangle[c],p),normal);
+                if(!(d>epsilon))allPositive=false;
+                if(!(d<-epsilon))allNegative=false;}
+            if(!allPositive && !allNegative)out.push_back(static_cast<std::uint32_t>(k));}
+    }
+
     std::array<Point,3> Triangle(std::size_t id)const{return {m_points[m_triangles[id*3]],m_points[m_triangles[id*3+1]],m_points[m_triangles[id*3+2]]};}
     std::size_t Build(std::size_t first,std::size_t count,const RoiOperationRequest& request){
-        CheckCancel(request);Node node;node.bounds={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};node.first=first;node.count=count;
-        for(std::size_t k=first;k<first+count;++k){if(k%1024==0)CheckCancel(request);for(const auto& p:Triangle(m_order[k]))for(int a=0;a<3;++a){node.bounds[a*2]=std::min(node.bounds[a*2],p[a]);node.bounds[a*2+1]=std::max(node.bounds[a*2+1],p[a]);}}
+        CheckCancelThrottled(request);Node node;node.bounds={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};node.first=first;node.count=count;
+        for(std::size_t k=first;k<first+count;++k){if(k%1024==0)CheckCancelThrottled(request);for(const auto& p:Triangle(m_order[k]))for(int a=0;a<3;++a){node.bounds[a*2]=std::min(node.bounds[a*2],p[a]);node.bounds[a*2+1]=std::max(node.bounds[a*2+1],p[a]);}}
         const auto id=m_nodes.size();m_nodes.push_back(node);
         if(count>8){int axis=0;for(int a=1;a<3;++a)if(node.bounds[a*2+1]-node.bounds[a*2]>node.bounds[axis*2+1]-node.bounds[axis*2])axis=a;
             const auto middle=first+count/2;std::nth_element(m_order.begin()+first,m_order.begin()+middle,m_order.begin()+first+count,[&](auto a,auto b){const auto x=Triangle(a),y=Triangle(b);return x[0][axis]/3+x[1][axis]/3+x[2][axis]/3<y[0][axis]/3+y[1][axis]/3+y[2][axis]/3;});
@@ -3212,7 +3244,7 @@ private:
     }
     static double BoxDistance(const std::array<double,6>& box,const Point& p){double sum=0;for(int a=0;a<3;++a){const double delta=std::max({box[a*2]-p[a],0.,p[a]-box[a*2+1]});sum+=delta*delta;}return std::sqrt(sum);}
     void Distance(std::size_t id,const Point& p,double& distance,const RoiOperationRequest& request)const{
-        const auto& node=m_nodes[id];if(BoxDistance(node.bounds,p)>distance)return;CheckCancel(request);
+        const auto& node=m_nodes[id];if(BoxDistance(node.bounds,p)>distance)return;CheckCancelThrottled(request);
         if(node.count){for(std::size_t k=node.first;k<node.first+node.count;++k){const auto t=Triangle(m_order[k]);distance=std::min(distance,GetTriangleDistance(p,t[0],t[1],t[2]));}}
         else{auto first=node.left,second=node.right;if(BoxDistance(m_nodes[first].bounds,p)>BoxDistance(m_nodes[second].bounds,p))std::swap(first,second);Distance(first,p,distance,request);Distance(second,p,distance,request);}
     }
@@ -3220,7 +3252,7 @@ private:
         const auto& node=m_nodes[id];double low=0,high=INFINITY;
         for(int a=0;a<3;++a){const double pad=64*std::numeric_limits<double>::epsilon()*std::max({1.,std::abs(node.bounds[a*2]),std::abs(node.bounds[a*2+1])});
             double near=(node.bounds[a*2]-pad-p[a])/ray[a],far=(node.bounds[a*2+1]+pad-p[a])/ray[a];if(near>far)std::swap(near,far);low=std::max(low,near);high=std::min(high,far);if(low>high)return;}
-        CheckCancel(request);
+        CheckCancelThrottled(request);
         if(!node.count){Hits(node.left,p,ray,hits,request);Hits(node.right,p,ray,hits,request);return;}
         for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);const auto& a=triangle[0];const auto ab=Subtract(triangle[1],a),ac=Subtract(triangle[2],a),h=Cross(ray,ac);const double det=Dot(ab,h);
             if(std::abs(det)<=1e-14)continue;const auto q=Subtract(p,a);const double u=Dot(q,h)/det;if(u<0 || u>1)continue;
@@ -3240,7 +3272,7 @@ private:
         if(found)return;const auto& node=m_nodes[id];const double epsilon=Epsilon(p);
         // 原距离为 0 的点必在三角形内（含舍入余量），盒子距离大于该余量即可跳过。
         if(BoxDistance(node.bounds,p)>epsilon)return;
-        CheckCancel(request);
+        CheckCancelThrottled(request);
         if(node.count){
             for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
                 const auto ab=Subtract(triangle[1],triangle[0]),ac=Subtract(triangle[2],triangle[0]);
@@ -3257,7 +3289,7 @@ private:
     void SurfaceWithin(std::size_t id,const Point& p,double limit,const RoiOperationRequest& request,bool& found)const{
         if(found)return;const auto& node=m_nodes[id];const double epsilon=Epsilon(p);
         if(BoxDistance(node.bounds,p)>limit+epsilon)return;
-        CheckCancel(request);
+        CheckCancelThrottled(request);
         if(node.count){
             for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
                 if(PlaneDistance(p,triangle)>limit+epsilon)continue;
@@ -3648,13 +3680,20 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     // Interior 的 distance==0 用等价的“存在零距离三角形”查询，避免逐体素最近距离。
                     const auto selectMesh=[&](const Index& index,const RoiOperationRequest& check,std::vector<double>& hits)->bool{
                         const auto p=GetPoint(grid,index);
+                        if(params.mode==RoiMeshMode::Layer && !params.hasOrientation){
+                            // 无方向约束的薄层只看距离：distance<=max(inward,outward)。
+                            // 与逐体素原实现等价，且不需要射线奇偶查询。
+                            return spatial->GetDistanceAtMost(p,std::max(params.inward,params.outward),check);
+                        }
                         spatial->GetHits(p,ray,hits,check);
                         std::sort(hits.begin(),hits.end());hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<=1e-10*std::max({1.0,std::abs(a),std::abs(b)});}),hits.end());
                         const bool odd=hits.size()%2!=0;
                         if(params.mode==RoiMeshMode::Layer){
-                            const double distance=spatial->GetDistance(p,check);
-                            const bool inside=odd || distance==0;
-                            return distance<=(params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward));
+                            // distance<=阈值 与“存在阈值内的三角形”等价；用阈值剪枝的最近距离查询，
+                            // distance==0 仍用等价的零距离查询，结果与逐体素原实现相同。
+                            const bool inside=odd || spatial->HasZeroDistance(p,check);
+                            const double threshold=params.hasOrientation ? (inside ? params.inward:params.outward):std::max(params.inward,params.outward);
+                            return spatial->GetDistanceAtMost(p,threshold,check);
                         }
                         // Odd ray parity already proves Interior membership. Even parity
                         // retains the original distance==0 surface-point rule.
@@ -3667,29 +3706,33 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     // 区间端点一个索引单位以内的（舍入可能翻转），以及命中数 >= 2 的
                     // （需要原排序去重）。distance==0 规则同样行化：零距离点必在三角形
                     // 所在平面上，每行与每个平面至多一个交点，只在该整数 x 处做原距离判定。
-                    struct RowTriangle final {Point a,ab,ac,h,n;double det=0,du=0,dv=0,dt=0,planeDenom=0,planeLength=0;bool usable=false;};
+                    struct RowTriangle final {Point a,ab,ac,h,n;double det=0,du=0,dv=0,dt=0,planeDenom=0,planeLength=0;std::size_t id=0;bool usable=false;};
                     struct RowEvent final {std::int64_t x;std::size_t tri;bool add;std::int64_t certainLo,certainHi;};
                     struct RowActive final {std::size_t tri;std::int64_t certainLo,certainHi;};
                     struct ZeroCandidate final {std::int64_t x;std::size_t tri;};
                     const bool needParity=params.mode==RoiMeshMode::Interior || params.hasOrientation;
                     const std::size_t triangleCount=spatial->GetTriangleCount();
-                    const std::uint64_t rowPairs=range?std::uint64_t(triangleCount)*std::uint64_t(range->at(5)-range->at(4)+1)*std::uint64_t(range->at(3)-range->at(2)+1):0;
-                    const bool rowSweep=range && triangleCount<=256 && rowPairs<=64000000ULL
+                    // 奇偶（Interior / 有方向 Layer）用行平面候选，三角形数不再设上限；
+                    // Layer 的距离带不经过行平面（近面三角形可能整体在平面一侧），
+                    // 大网格改走逐体素阈值距离查询，小网格仍按行遍历全部三角形。
+                    const bool rowSweep=range.has_value() && (params.mode==RoiMeshMode::Interior || triangleCount<=512)
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
                         && !meshRowSweepDisabled.load(std::memory_order_relaxed)
 #endif
                         ;
                     std::vector<RowTriangle> rowTriangles;
+                    Point rowStep{};
                     if(rowSweep){
-                        Point step{};for(int r=0;r<3;++r)step[r]=grid.direction[r*3]*grid.spacing[0];
-                        rowTriangles.resize(triangleCount);
-                        for(std::size_t ti=0;ti<triangleCount;++ti){
-                            const auto tri=spatial->GetTriangle(ti);auto& rt=rowTriangles[ti];
-                            rt.a=tri[0];rt.ab=Subtract(tri[1],tri[0]);rt.ac=Subtract(tri[2],tri[0]);
+                        for(int r=0;r<3;++r)rowStep[r]=grid.direction[r*3]*grid.spacing[0];
+                        const std::size_t orderSize=spatial->GetOrderSize();
+                        rowTriangles.resize(orderSize);
+                        for(std::size_t k=0;k<orderSize;++k){
+                            const auto id=spatial->GetOrderTriangle(k);const auto tri=spatial->GetTriangle(id);auto& rt=rowTriangles[k];
+                            rt.id=id;rt.a=tri[0];rt.ab=Subtract(tri[1],tri[0]);rt.ac=Subtract(tri[2],tri[0]);
                             rt.h=Cross(ray,rt.ac);rt.det=Dot(rt.ab,rt.h);
-                            rt.n=Cross(rt.ab,rt.ac);rt.planeDenom=Dot(step,rt.n);rt.planeLength=std::sqrt(Dot(rt.n,rt.n));
+                            rt.n=Cross(rt.ab,rt.ac);rt.planeDenom=Dot(rowStep,rt.n);rt.planeLength=std::sqrt(Dot(rt.n,rt.n));
                             if(!std::isfinite(rt.det) || std::abs(rt.det)<=1e-14)continue;
-                            rt.usable=true;rt.du=Dot(step,rt.h)/rt.det;rt.dv=Dot(ray,Cross(step,rt.ab))/rt.det;rt.dt=Dot(rt.ac,Cross(step,rt.ab))/rt.det;
+                            rt.usable=true;rt.du=Dot(rowStep,rt.h)/rt.det;rt.dv=Dot(ray,Cross(rowStep,rt.ab))/rt.det;rt.dt=Dot(rt.ac,Cross(rowStep,rt.ab))/rt.det;
                         }
                     }
                     struct RowScratch final {
@@ -3697,6 +3740,9 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         std::vector<RowActive> active,bandActive;
                         std::vector<double> hits;
                         std::vector<ZeroCandidate> zeros;
+                        std::vector<std::uint32_t> candidates,eventStart,eventCursor,bandStart,bandCursor,zeroStart,zeroCursor;
+                        std::vector<RowEvent> eventStorage,bandStorage;
+                        std::vector<ZeroCandidate> zeroStorage;
                     };
                     const auto sweepRow=[&](std::int64_t z,std::int64_t y,const RoiOperationRequest& check,Cells& out,RowScratch& scratch){
                         CheckCancel(check);
@@ -3709,10 +3755,39 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         // 只需对带内体素做原 GetTriangleDistance 比较；带内再用实际阈值判定。
                         const double bandLimit=std::max(params.inward,params.outward);
                         const Point p0=GetPoint(grid,{x0,y,z});
+                        // 行候选：只保留与“行平面”（行内体素 + 固定射线）相交的三角形，
+                        // 其余三角形不可能被本行任一射线命中。平面退化时退回全部三角形。
+                        auto& candidates=scratch.candidates;
+                        const Point rowNormal=Cross(rowStep,ray);
+                        if(Dot(rowNormal,rowNormal)>0 && std::isfinite(Dot(rowNormal,rowNormal))){
+                            spatial->GetRowCandidates(p0,rowNormal,candidates);
+                        }else{
+                            candidates.resize(rowTriangles.size());
+                            for(std::size_t k=0;k<rowTriangles.size();++k)candidates[k]=static_cast<std::uint32_t>(k);
+                        }
                         bool coplanarRow=false;
                         double scale=1;for(int a=0;a<3;++a)scale=std::max(scale,std::abs(p0[a]));
                         const double epsilon=1e-9*scale;
-                        for(std::size_t ti=0;ti<rowTriangles.size();++ti){
+                        if(banded){
+                            // 距离带必须看全部三角形：近面三角形不一定与行平面相交。
+                            for(std::size_t ti=0;ti<rowTriangles.size();++ti){
+                                const auto& rt=rowTriangles[ti];
+                                if(!(rt.planeLength>0))continue;
+                                const auto q=Subtract(p0,rt.a);
+                                const double planeOffset=Dot(q,rt.n);
+                                const double slope=rt.planeDenom/rt.planeLength,dist0=planeOffset/rt.planeLength;
+                                bool noBand=false;double blo=0,bhi=0;
+                                if(slope==0){if(!(std::abs(dist0)<=bandLimit))noBand=true;else{blo=double(x0);bhi=double(x1);}}
+                                else{const double planeX=double(x0)-dist0/slope,half=bandLimit/std::abs(slope);blo=planeX-half;bhi=planeX+half;}
+                                if(noBand)continue;
+                                if(bhi<double(x0)-2 || blo>double(x1)+2)continue;
+                                const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(blo-1.0)));
+                                const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(bhi+1.0))+1);
+                                if(start<end){bandEvents.push_back({start,ti,true,0,0});bandEvents.push_back({end,ti,false,0,0});}
+                            }
+                        }
+                        for(const auto tri:candidates){
+                            const std::size_t ti=std::size_t(tri);
                             const auto& rt=rowTriangles[ti];
                             const auto q=Subtract(p0,rt.a);
                             const double planeOffset=Dot(q,rt.n);
@@ -3726,21 +3801,6 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                                         const double rounded=std::floor(planeX+0.5);
                                         if(std::abs(planeX-rounded)<=1e-6 && rounded>=double(x0) && rounded<=double(x1))
                                             zeros.push_back({static_cast<std::int64_t>(rounded),ti});}}
-                            }
-                            if(banded){
-                                if(rt.planeLength>0){
-                                    const double slope=rt.planeDenom/rt.planeLength,dist0=planeOffset/rt.planeLength;
-                                    bool noBand=false;double blo=0,bhi=0;
-                                    if(slope==0){if(!(std::abs(dist0)<=bandLimit))noBand=true;else{blo=double(x0);bhi=double(x1);}}
-                                    else{const double planeX=double(x0)-dist0/slope,half=bandLimit/std::abs(slope);blo=planeX-half;bhi=planeX+half;}
-                                    if(!noBand){
-                                        if(!(bhi<double(x0)-2 || blo>double(x1)+2)){
-                                            const auto start=std::max(x0,static_cast<std::int64_t>(std::ceil(blo-1.0)));
-                                            const auto end=std::min(x1+1,static_cast<std::int64_t>(std::floor(bhi+1.0))+1);
-                                            if(start<end){bandEvents.push_back({start,ti,true,0,0});bandEvents.push_back({end,ti,false,0,0});}
-                                        }
-                                    }
-                                }
                             }
                             if(!rt.usable)continue;
                             const double u0=Dot(q,rt.h)/rt.det;
@@ -3779,26 +3839,41 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                             events.push_back({start,ti,true,certainLo,certainHi});
                             events.push_back({end,ti,false,0,0});
                         }
-                        std::sort(events.begin(),events.end(),[](const RowEvent& a,const RowEvent& b){return a.x<b.x;});
-                        std::sort(bandEvents.begin(),bandEvents.end(),[](const RowEvent& a,const RowEvent& b){return a.x<b.x;});
-                        std::sort(zeros.begin(),zeros.end(),[](const ZeroCandidate& a,const ZeroCandidate& b){return a.x<b.x;});
-                        std::size_t ei=0,zi=0,bi=0;
+                        // 事件按 x 桶排序（O(事件数+行宽)），避免大网格每行排序。
+                        const std::size_t buckets=std::size_t(x1-x0+2);
+                        scratch.eventStart.assign(buckets,0);
+                        for(const auto& e:events)++scratch.eventStart[std::size_t(e.x-x0)];
+                        {std::uint32_t total=0;for(auto& b:scratch.eventStart){const auto count=b;b=total;total+=count;}}
+                        scratch.eventCursor=scratch.eventStart;scratch.eventStorage.resize(events.size());
+                        for(const auto& e:events)scratch.eventStorage[scratch.eventCursor[std::size_t(e.x-x0)]++]=e;
+                        scratch.bandStart.assign(buckets,0);
+                        for(const auto& e:bandEvents)++scratch.bandStart[std::size_t(e.x-x0)];
+                        {std::uint32_t total=0;for(auto& b:scratch.bandStart){const auto count=b;b=total;total+=count;}}
+                        scratch.bandCursor=scratch.bandStart;scratch.bandStorage.resize(bandEvents.size());
+                        for(const auto& e:bandEvents)scratch.bandStorage[scratch.bandCursor[std::size_t(e.x-x0)]++]=e;
+                        scratch.zeroStart.assign(buckets,0);
+                        for(const auto& e:zeros)++scratch.zeroStart[std::size_t(e.x-x0)];
+                        {std::uint32_t total=0;for(auto& b:scratch.zeroStart){const auto count=b;b=total;total+=count;}}
+                        scratch.zeroCursor=scratch.zeroStart;scratch.zeroStorage.resize(zeros.size());
+                        for(const auto& e:zeros)scratch.zeroStorage[scratch.zeroCursor[std::size_t(e.x-x0)]++]=e;
                         std::int64_t first=1,last=0;
                         const auto flush=[&](){if(last>=first)out.InsertRun({first,y,z},last);first=1;last=0;};
                         const auto zeroAt=[&](const Point& p,std::int64_t x){
-                            for(std::size_t k=zi;k<zeros.size() && zeros[k].x==x;++k){const auto tri=spatial->GetTriangle(zeros[k].tri);
+                            for(std::size_t k=scratch.zeroStart[std::size_t(x-x0)];k<scratch.zeroStart[std::size_t(x-x0)+1];++k){
+                                const auto tri=spatial->GetTriangle(rowTriangles[scratch.zeroStorage[k].tri].id);
                                 if(GetTriangleDistance(p,tri[0],tri[1],tri[2])==0)return true;}
                             return coplanarRow && spatial->HasZeroDistance(p,check);};
                         for(std::int64_t x=x0;x<=x1;++x){
-                            while(ei<events.size() && events[ei].x==x){
-                                if(events[ei].add)active.push_back({events[ei].tri,events[ei].certainLo,events[ei].certainHi});
-                                else for(std::size_t k=0;k<active.size();++k)if(active[k].tri==events[ei].tri){active[k]=active.back();active.pop_back();break;}
-                                ++ei;}
-                            while(bi<bandEvents.size() && bandEvents[bi].x==x){
-                                if(bandEvents[bi].add)bandActive.push_back({bandEvents[bi].tri,0,0});
-                                else for(std::size_t k=0;k<bandActive.size();++k)if(bandActive[k].tri==bandEvents[bi].tri){bandActive[k]=bandActive.back();bandActive.pop_back();break;}
-                                ++bi;}
-                            while(zi<zeros.size() && zeros[zi].x<x)++zi;
+                            for(std::size_t k=scratch.eventStart[std::size_t(x-x0)];k<scratch.eventStart[std::size_t(x-x0)+1];++k){
+                                const auto& e=scratch.eventStorage[k];
+                                if(e.add)active.push_back({e.tri,e.certainLo,e.certainHi});
+                                else for(std::size_t a=0;a<active.size();++a)if(active[a].tri==e.tri){active[a]=active.back();active.pop_back();break;}
+                            }
+                            for(std::size_t k=scratch.bandStart[std::size_t(x-x0)];k<scratch.bandStart[std::size_t(x-x0)+1];++k){
+                                const auto& e=scratch.bandStorage[k];
+                                if(e.add)bandActive.push_back({e.tri,0,0});
+                                else for(std::size_t a=0;a<bandActive.size();++a)if(bandActive[a].tri==e.tri){bandActive[a]=bandActive.back();bandActive.pop_back();break;}
+                            }
                             const Index index{x,y,z};
                             if(!GetValidCell(*image,index)){flush();continue;}
                             bool inside=true;
@@ -3825,7 +3900,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                                 if(!bandActive.empty()){
                                     const auto p=GetPoint(grid,index);
                                     const double threshold=params.hasOrientation ? (inside ? params.inward:params.outward):bandLimit;
-                                    for(const auto& b:bandActive){const auto tri=spatial->GetTriangle(b.tri);
+                                    for(const auto& b:bandActive){const auto tri=spatial->GetTriangle(rowTriangles[b.tri].id);
                                         if(GetTriangleDistance(p,tri[0],tri[1],tri[2])<=threshold){selected=true;break;}}
                                 }
                             }
