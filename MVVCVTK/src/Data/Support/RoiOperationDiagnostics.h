@@ -15,6 +15,8 @@ int CompareRefinementGradientNorm(const std::array<double,3>&,const std::array<d
 void SetRefineForceScan(bool value);
 // 关闭 mesh 行扫描快路，供测试与逐体素路径逐位比对。
 void SetMeshRowSweepDisabled(bool value);
+// 关闭 mesh 距离查询的 4 叉 QBVH，供测试与二分 BVH 逐体素比对。
+void SetMeshQuadTreeDisabled(bool value);
 // 注入并行工作线程创建失败，验证等待/失败路径不会无限忙等。
 void SetParallelThreadCreateFailure(bool value);
 // 只对指定并行段注入（0=通用并行、1=精修阶段1、2=精修查询、3=mesh、4=裂纹；<0=全部）。

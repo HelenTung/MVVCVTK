@@ -1109,6 +1109,37 @@ void MeshRowSweepMatchesVoxel() {
         RoiOperationDiagnostics::SetMeshRowSweepDisabled(false);
         Require(fastOpen==slowOpen,"coplanar-row mesh sweep differs from the per-voxel path");
     }
+    {   // >512 三角形：距离查询的 4 叉 QBVH 与二分 BVH 逐体素一致（Layer 走逐体素阈值距离）。
+        GridGeometry3D grid;grid.extent={0,8,0,8,0,8};grid.dimensions={9,9,9};grid.spacing={1,1,1};
+        Fixture f(grid,std::vector<std::uint8_t>(729,10));
+        const int nu=20,nv=20;const double cx=4,cy=4,cz=4,radius=3;
+        std::vector<double> points;std::vector<std::uint64_t> tris;
+        const auto ring=[&](int i,int j){return std::uint64_t(1)+std::uint64_t(i-1)*nv+std::uint64_t((j+nv)%nv);};
+        points.insert(points.end(),{cx,cy,cz-radius});
+        for(int i=1;i<nu;++i){const double theta=3.14159265358979323846*double(i)/nu;
+            for(int j=0;j<nv;++j){const double phi=2.0*3.14159265358979323846*double(j)/nv;
+                points.insert(points.end(),{cx+radius*std::sin(theta)*std::cos(phi),cy+radius*std::sin(theta)*std::sin(phi),cz+radius*std::cos(theta)});}}
+        const std::uint64_t north=1+std::uint64_t(nu-1)*nv;
+        points.insert(points.end(),{cx,cy,cz+radius});
+        for(int j=0;j<nv;++j)tris.insert(tris.end(),{0,ring(1,j),ring(1,j+1)});
+        for(int i=1;i<nu-1;++i)for(int j=0;j<nv;++j){
+            tris.insert(tris.end(),{ring(i,j),ring(i,j+1),ring(i+1,j+1)});
+            tris.insert(tris.end(),{ring(i,j),ring(i+1,j+1),ring(i+1,j)});}
+        for(int j=0;j<nv;++j)tris.insert(tris.end(),{ring(nu-1,j),north,ring(nu-1,j+1)});
+        const auto runSphere=[&](bool quadDisabled)->std::vector<std::uint8_t>{
+            RoiOperationDiagnostics::SetMeshQuadTreeDisabled(quadDisabled);
+            const DataRevisionRef mesh{f.store.CreateDataEntityId(),1};
+            DataTransaction tx;tx.outputs={{mesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,tris)}};
+            Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"sphere quad fixture failed");
+            RoiMeshParams params;params.mode=RoiMeshMode::Layer;params.inward=1.5;params.outward=1.5;params.mesh=mesh;
+            RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=params;
+            const auto made=f.service.SetOperation(request);Require(made.error==RoiError::None && made.rois.size()==1,"sphere quad layer failed");
+            auto read=f.Read(made.rois.front());RoiMaskRequest r;r.region={{0,0,0},{9,9,9}};
+            const auto maskRead=read->GetMaskChunk(r);Require(maskRead.error==RoiError::None,"sphere quad mask failed");return maskRead.values;};
+        const auto quadOn=runSphere(false);const auto quadOff=runSphere(true);
+        RoiOperationDiagnostics::SetMeshQuadTreeDisabled(false);
+        Require(quadOn==quadOff,"distance QBVH differs from the binary BVH");
+    }
 }
 void VgBoundary() {    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimensions={9,3,3};grid.spacing={1,1,1};
     std::vector<std::uint8_t> values(81,0);for(int z=0;z<3;++z)for(int y=0;y<3;++y)for(int x=2;x<=6;++x)values[std::size_t(x+9*(y+3*z))]=100;

@@ -39,6 +39,8 @@ using Matrix=std::array<double,16>;
 static std::atomic<bool> refineForceScan{false};
 // 关闭 mesh 行扫描快路：验证与逐体素路径逐位一致。
 static std::atomic<bool> meshRowSweepDisabled{false};
+// 关闭距离查询的 4 叉 QBVH：验证与二分 BVH 逐位一致。
+static std::atomic<bool> meshQuadTreeDisabled{false};
 // 注入工作线程创建失败：验证等待计数与失败路径不会无限忙等/漏轮询。
 // site<0 表示所有并行段；0=RunParallelIndexed、1=精修阶段1、2=精修查询、3=mesh、4=裂纹。
 static std::atomic<bool> parallelThreadCreateFailure{false};
@@ -3119,6 +3121,7 @@ double GetTriangleDistance(const Point& p,const Point& a,const Point& b,const Po
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
 void RoiOperationDiagnostics::SetRefineForceScan(bool value){refineForceScan.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetMeshRowSweepDisabled(bool value){meshRowSweepDisabled.store(value,std::memory_order_relaxed);}
+void RoiOperationDiagnostics::SetMeshQuadTreeDisabled(bool value){meshQuadTreeDisabled.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelThreadCreateFailure(bool value){parallelThreadCreateFailure.store(value,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelThreadCreateFailureSite(int site){parallelThreadCreateFailureSite.store(site,std::memory_order_relaxed);}
 void RoiOperationDiagnostics::SetParallelWorkerCountForTesting(std::size_t value){parallelWorkerOverride.store(value,std::memory_order_relaxed);}
@@ -3158,6 +3161,8 @@ int RoiOperationDiagnostics::RunParallelWaitProbe(int scenario){
 
 class SurfaceMeshPayload::RoiMeshIndex final {
     struct Node final {std::array<double,6> bounds;std::size_t first=0,count=0,left=0,right=0;};
+    // 4 叉距离 QBVH：float AABB（向外取整）只为保守下界剪枝，三角形距离仍用原函数。
+    struct Quad final {float minimum[3][4];float maximum[3][4];std::uint32_t child[4]{};std::uint32_t count[4]{};};
 public:
     static std::shared_ptr<const RoiMeshIndex> Get(const DataSnapshot& data,const RoiMeshParams& params,const RoiOperationRequest& request){
         const auto& mesh=dynamic_cast<const SurfaceMeshPayload&>(*data->payload);
@@ -3205,8 +3210,14 @@ public:
     }
     // 是否存在原最近距离 <= limit 的三角形：与 GetDistance(...)<=limit 等价。
     bool GetDistanceAtMost(const Point& point,double limit,const RoiOperationRequest& request)const{
-        if(m_nodes.empty())return false;bool found=false;
-        SurfaceWithin(0,point,limit,request,found);return found;
+        if(m_nodes.empty())return false;
+        bool useQuad=true;
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        useQuad=!meshQuadTreeDisabled.load(std::memory_order_relaxed);
+#endif
+        if(useQuad && EnsureQuad(request)){
+            bool found=false;SurfaceWithinQuad(m_quadRoot,point,limit,request,found);return found;}
+        bool found=false;SurfaceWithin(0,point,limit,request,found);return found;
     }
     // 行候选：所有与“行平面”（行内体素 + 固定射线方向张成的平面）相交的三角形。
     // 行内任一射线命中必落在此平面上，因此该集合是逐体素判定的超集；只用作剪枝。
@@ -3300,8 +3311,95 @@ private:
         if(BoxDistance(m_nodes[first].bounds,p)>BoxDistance(m_nodes[second].bounds,p))std::swap(first,second);
         SurfaceWithin(first,p,limit,request,found);SurfaceWithin(second,p,limit,request,found);
     }
+    struct QuadBuilt final {std::uint32_t id=0,first=0;bool leaf=false;std::uint32_t triangles=0;std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};};
+    // 距离 QBVH 惰性构建：只有实际做距离阈值查询时才付构建成本（同时避免 Interior 变慢）。
+    bool EnsureQuad(const RoiOperationRequest& request)const{
+        if(m_quadRoot.load(std::memory_order_acquire)!=std::numeric_limits<std::uint32_t>::max())return true;
+        std::lock_guard<std::mutex> lock(m_quadMutex);
+        if(m_quadRoot.load(std::memory_order_relaxed)!=std::numeric_limits<std::uint32_t>::max())return true;
+        if(m_order.empty())return false;
+        std::vector<Quad> quads;std::vector<std::size_t> order(m_order.size());
+        for(std::size_t i=0;i<order.size();++i)order[i]=m_order[i];
+        const auto built=BuildQuad(quads,order,0,order.size(),request);
+        m_quads=std::move(quads);m_quadOrder=std::move(order);m_quadRoot.store(built.id,std::memory_order_release);
+        return true;
+    }
+    QuadBuilt BuildQuad(std::vector<Quad>& quads,std::vector<std::size_t>& order,std::size_t first,std::size_t count,const RoiOperationRequest& request)const{
+        CheckCancelThrottled(request);
+        QuadBuilt result;std::array<double,6> bounds=result.bounds;
+        for(std::size_t k=first;k<first+count;++k){const auto triangle=Triangle(order[k]);
+            for(const auto& p:triangle)for(int a=0;a<3;++a){bounds[a*2]=std::min(bounds[a*2],p[a]);bounds[a*2+1]=std::max(bounds[a*2+1],p[a]);}}
+        result.bounds=bounds;
+        const auto id=static_cast<std::uint32_t>(quads.size());quads.push_back(Quad{});result.id=id;
+        if(count<=8){
+            result.leaf=true;result.triangles=static_cast<std::uint32_t>(count);result.first=static_cast<std::uint32_t>(first);
+            auto& node=quads[id];
+            for(int a=0;a<3;++a){const float low=std::nextafterf(static_cast<float>(bounds[a*2]),-INFINITY);
+                const float high=std::nextafterf(static_cast<float>(bounds[a*2+1]),INFINITY);
+                for(int c=0;c<4;++c){node.minimum[a][c]=low;node.maximum[a][c]=high;}}
+            node.child[0]=static_cast<std::uint32_t>(first);node.count[0]=static_cast<std::uint32_t>(count);
+            for(int c=1;c<4;++c){node.child[c]=std::numeric_limits<std::uint32_t>::max();node.count[c]=0;}
+            return result;
+        }
+        int axis=0;for(int a=1;a<3;++a)if(bounds[a*2+1]-bounds[a*2]>bounds[axis*2+1]-bounds[axis*2])axis=a;
+        const auto keyOf=[&](std::size_t triangleId){const auto triangle=Triangle(triangleId);
+            return triangle[0][axis]/3+triangle[1][axis]/3+triangle[2][axis]/3;};
+        std::size_t starts[5]={first};std::size_t low=first,high=first+count;
+        for(int c=0;c<3;++c){const auto cut=low+(high-low)/4;
+            std::nth_element(order.begin()+low,order.begin()+cut,order.begin()+high,
+                [&](std::size_t a,std::size_t b){return keyOf(a)<keyOf(b);});
+            starts[c+1]=cut;low=cut;high=first+count;}
+        starts[4]=first+count;
+        for(int c=0;c<4;++c){
+            const auto size=starts[c+1]-starts[c];
+            auto& node=quads[id];
+            if(!size){node.child[c]=std::numeric_limits<std::uint32_t>::max();node.count[c]=0;
+                for(int a=0;a<3;++a){node.minimum[a][c]=INFINITY;node.maximum[a][c]=-INFINITY;}
+                continue;}
+            const auto child=BuildQuad(quads,order,starts[c],size,request);
+            auto& owner=quads[id];
+            owner.child[c]=child.leaf?child.first:child.id;owner.count[c]=child.leaf?child.triangles:0;
+            for(int a=0;a<3;++a){owner.minimum[a][c]=std::nextafterf(static_cast<float>(child.bounds[a*2]),-INFINITY);
+                owner.maximum[a][c]=std::nextafterf(static_cast<float>(child.bounds[a*2+1]),INFINITY);}
+        }
+        return result;
+    }
+    static void QuadDistancesSquared(const Quad& node,const Point& p,double out[4]){
+#if defined(_MSC_VER) && defined(__AVX2__)
+        const __m256d px=_mm256_set1_pd(p[0]),py=_mm256_set1_pd(p[1]),pz=_mm256_set1_pd(p[2]);
+        const __m256d zero=_mm256_setzero_pd();__m256d sum=zero;
+        for(int a=0;a<3;++a){const __m256d point=a==0?px:(a==1?py:pz);
+            const __m256d low=_mm256_cvtps_pd(_mm_loadu_ps(node.minimum[a]));
+            const __m256d high=_mm256_cvtps_pd(_mm_loadu_ps(node.maximum[a]));
+            __m256d delta=_mm256_max_pd(_mm256_sub_pd(low,point),_mm256_sub_pd(point,high));
+            delta=_mm256_max_pd(delta,zero);sum=_mm256_add_pd(sum,_mm256_mul_pd(delta,delta));}
+        _mm256_storeu_pd(out,sum);
+#else
+        for(int c=0;c<4;++c){double sum=0;for(int a=0;a<3;++a){const double low=node.minimum[a][c],high=node.maximum[a][c];
+            const double delta=std::max({low-p[a],0.,p[a]-high});sum+=delta*delta;}out[c]=sum;}
+#endif
+    }
+    void SurfaceWithinQuad(std::uint32_t id,const Point& p,double limit,const RoiOperationRequest& request,bool& found)const{
+        if(found)return;
+        const auto& node=m_quads[id];
+        const double epsilon=Epsilon(p);const double limitWithEpsilon=limit+epsilon;
+        const double limitSquared=limitWithEpsilon*limitWithEpsilon;
+        double squared[4];QuadDistancesSquared(node,p,squared);
+        int order[4]={0,1,2,3};bool present[4];
+        for(int c=0;c<4;++c){present[c]=node.count[c]!=0 || node.child[c]!=std::numeric_limits<std::uint32_t>::max();if(!present[c])squared[c]=INFINITY;}
+        for(int a=1;a<4;++a)for(int b=a;b>0 && squared[order[b-1]]>squared[order[b]];--b)std::swap(order[b-1],order[b]);
+        for(int k=0;k<4;++k){const int c=order[k];if(!present[c]||squared[c]>limitSquared)break;
+            if(node.count[c]){
+                CheckCancelThrottled(request);
+                for(std::uint32_t offset=0;offset<node.count[c];++offset){const auto triangle=Triangle(m_quadOrder[std::size_t(node.child[c])+offset]);
+                    if(PlaneDistance(p,triangle)>limitWithEpsilon)continue;
+                    if(GetTriangleDistance(p,triangle[0],triangle[1],triangle[2])<=limit){found=true;return;}}
+            }else SurfaceWithinQuad(node.child[c],p,limit,request,found);
+            if(found)return;}
+    }
     MeshReadArray<std::uint64_t> m_triangles;
     PagedArray<Point> m_points;PagedArray<std::size_t> m_order;PagedArray<Node> m_nodes;std::array<double,6> m_bounds;bool m_closed=false;
+    mutable std::vector<Quad> m_quads;mutable std::vector<std::size_t> m_quadOrder;mutable std::atomic<std::uint32_t> m_quadRoot{std::numeric_limits<std::uint32_t>::max()};mutable std::mutex m_quadMutex;
 };
 
 namespace {
