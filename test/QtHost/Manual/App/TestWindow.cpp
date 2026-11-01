@@ -135,6 +135,7 @@ QString RoiShapeName(RoiShape shape)
     case RoiShape::Contour:return "Contour";case RoiShape::ProjectedContour:return "ProjectedContour";
     case RoiShape::Brush:return "Brush";case RoiShape::VoxelSet:return "VoxelSet";
     case RoiShape::EllipticCylinder:return "EllipticCylinder";
+    case RoiShape::Cone:return "Cone";case RoiShape::RoundedRectangle:return "RoundedRectangle";
     }
     return {};
 }
@@ -4606,10 +4607,15 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 setVector("roi-size", sx / 3.0 * (1.0 + 0.05 * index), sy / 3.0, sz / 3.0);
             if (shape == "Sphere" || shape == "Brush")
                 typeInto("roi-radius", QString::number(radius, 'g', 8));
-            if (shape == "Cylinder") {
+            if (shape == "Cylinder" || shape == "Cone") {
                 typeInto("roi-radius", QString::number(radius, 'g', 8));
                 typeInto("roi-height", QString::number(sz / 4.0, 'g', 8));
                 setVector("roi-axis", 0, 0, 1);
+            }
+            if (shape == "RoundedRectangle") {
+                typeInto("roi-rounded-size-0", QString::number(sx / 4.0, 'g', 8));
+                typeInto("roi-rounded-size-1", QString::number(sy / 4.0, 'g', 8));
+                typeInto("roi-corner-radius", QString::number(radius * 0.25, 'g', 8));
             }
             if (shape == "EllipticCylinder") {
                 setVector("roi-size", sx / 4.0, sy / 4.0, sz / 4.0);
@@ -5092,6 +5098,164 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             }
         }
         logData("END"); shot("M1");
+    } else if (chainId == "C13") {
+        // ROI 能力扩展：新形状、精修/平滑、分量处理、灰度选区、连通生长、自适应选区、
+        // 暗裂纹、反选、变换与区域显示。全部经原型页控件驱动，结果从会话读取。
+        const auto roiCount = [&]() {
+            const auto session = GetSession();
+            return session ? session->GetRoiDescriptors(true).size() : std::size_t(0);
+        };
+        const auto waitRoiIncrease = [&](std::size_t before, int timeoutMs) {
+            return waitUntil([this, before]() {
+                const auto session = GetSession();
+                return session && session->GetRoiDescriptors(true).size() > before;
+            }, timeoutMs);
+        };
+        // 参数区会滚动，合成鼠标点击在控件不在视口内时落空；这里按对象名直接触发按钮，
+        // 仍走同一 checked/clicked 提交链。
+        const auto press = [&](const QString& name) {
+            auto* button = findChild<QAbstractButton*>(name);
+            if (!button) { note("C13 BUTTON missing " + name); return false; }
+            button->click();
+            QCoreApplication::processEvents();
+            pump(150);
+            return true;
+        };
+        const auto runOp = [&](const QString& label, const QString& family, const QString& modeField,
+            const QString& mode, const std::function<void()>& fill) {
+            const auto before = roiCount();
+            navigate("mode-Roi", "nav-Roi");
+            waitPage("roi");
+            press("roi-task-operation");
+            pump(250);
+            press("roi-family-" + family);
+            pump(200);
+            if (!modeField.isEmpty() && !mode.isEmpty()) press(modeField + "-" + mode);
+            pump(200);
+            fill();
+            press("roi-run");
+            const bool grew = waitRoiIncrease(before, 120000);
+            note(QString("OP %1 family=%2 mode=%3 count=%4 grew=%5 feedback=%6")
+                .arg(label, family, mode).arg(roiCount()).arg(grew ? 1 : 0).arg(GetFeedback()));
+            std::cout << "C13_OP " << label.toStdString() << " family=" << family.toStdString()
+                      << " mode=" << mode.toStdString() << " count=" << roiCount()
+                      << " grew=" << (grew ? 1 : 0)
+                      << " feedback=" << GetFeedback().toStdString() << std::endl;
+            QCoreApplication::processEvents();
+        };
+        // 目录顺序不保证是创建顺序，按形状取最后一条匹配的正式 ROI。
+        const auto roiOfShape = [&](RoiShape shape, const QString& fallback) {
+            QString ref;
+            if (const auto session = GetSession())
+                for (const auto& roi : session->GetRoiDescriptors(true)) {
+                    if (roi.definition.nodes.empty()) continue;
+                    if (roi.definition.nodes.back().primitive.shape != shape) continue;
+                    const auto candidate = GetRefText(roi.revision);
+                    if (!candidate.isEmpty()) ref = candidate;
+                }
+            return ref.isEmpty() ? fallback : ref;
+        };
+        roiOnce("Box", 0);
+        const auto boxRoi = roiOfShape(RoiShape::Box, QString());
+        const auto firstRoi = boxRoi;
+        note("C13 INPUT ref=" + firstRoi);
+        roiOnce("Cone", 1);
+        roiOnce("RoundedRectangle", 2);
+        roiOnce("Contour", 3);
+        const auto contourRoi = roiOfShape(RoiShape::Contour, firstRoi);
+        note("C13 CONTOUR ref=" + contourRoi);
+        runOp("refinement", "morphology", "roi-morph-operation", "refinement", [&] {
+            typeInto("roi-morph-input", firstRoi);
+            typeInto("roi-refine-search", "1.0");
+            typeInto("roi-refine-edge", "0");
+        });
+        runOp("smoothing", "morphology", "roi-morph-operation", "smoothing", [&] {
+            typeInto("roi-morph-input", firstRoi);
+            typeInto("roi-smooth-strength", "1.0");
+        });
+        runOp("remove-small", "components", "roi-component-operation", "removeSmall", [&] {
+            typeInto("roi-component-input", firstRoi);
+            typeInto("roi-component-minimum", "0");
+        });
+        runOp("keep-largest", "components", "roi-component-operation", "keepLargest", [&] {
+            typeInto("roi-component-input", firstRoi);
+        });
+        runOp("fill-holes", "components", "roi-component-operation", "fillHoles", [&] {
+            typeInto("roi-component-input", firstRoi);
+            typeInto("roi-component-hole", "0");
+        });
+        runOp("threshold", "threshold", "", "", [&] {
+            typeInto("roi-threshold-range-0", "0");
+            typeInto("roi-threshold-range-1", "1");
+        });
+        runOp("grow-static", "grow", "", "", [&] {
+            if (const auto d = descriptor()) {
+                typeInto("roi-grow-seeds", QString("%1,%2,%3")
+                    .arg(d->origin[0] + (d->dims[0] - 1) * 0.5 * d->spacing[0], 0, 'g', 8)
+                    .arg(d->origin[1] + (d->dims[1] - 1) * 0.5 * d->spacing[1], 0, 'g', 8)
+                    .arg(d->origin[2] + (d->dims[2] - 1) * 0.5 * d->spacing[2], 0, 'g', 8));
+                // 闭区间灰度生长沿用当前数据的实际灰度域，避免固定 0..1 排除真实材料。
+                typeInto("roi-grow-range-0", QString::number(d->scalarRange[0], 'g', 8));
+                typeInto("roi-grow-range-1", QString::number(d->scalarRange[1], 'g', 8));
+            }
+        });
+        runOp("grow-vg-dynamic", "grow", "roi-grow-mode", "Dynamic", [&] {
+            if (const auto d = descriptor())
+                typeInto("roi-grow-seeds", QString("%1,%2,%3")
+                    .arg(d->origin[0] + (d->dims[0] - 1) * 0.5 * d->spacing[0], 0, 'g', 8)
+                    .arg(d->origin[1] + (d->dims[1] - 1) * 0.5 * d->spacing[1], 0, 'g', 8)
+                    .arg(d->origin[2] + (d->dims[2] - 1) * 0.5 * d->spacing[2], 0, 'g', 8));
+            if (auto* useVg = findChild<QCheckBox*>("roi-grow-use-vg")) useVg->setChecked(true);
+            typeInto("roi-grow-tolerance", "25");
+        });
+        runOp("adaptive-rectangle", "adaptive", "roi-adaptive-mode", "AdaptiveRectangle", [&] {
+            typeInto("roi-adaptive-input", firstRoi);
+            typeInto("roi-adaptive-iso", "0");
+            typeInto("roi-adaptive-iterations", "4");
+        });
+        // 自适应多边形/线需要单一平面 Contour 草稿或正式目标。
+        runOp("adaptive-polygon", "adaptive", "roi-adaptive-mode", "AdaptivePolygon", [&] {
+            typeInto("roi-adaptive-input", contourRoi);
+            typeInto("roi-adaptive-search", "1.0");
+        });
+        runOp("adaptive-line", "adaptive", "roi-adaptive-mode", "AdaptiveLine", [&] {
+            typeInto("roi-adaptive-input", contourRoi);
+            typeInto("roi-adaptive-line-radius", "0.5");
+        });
+        runOp("crack", "crack", "roi-crack-type", "Planar", [&] {
+            if (const auto d = descriptor())
+                typeInto("roi-crack-seeds", QString("%1,%2,%3")
+                    .arg(d->origin[0] + (d->dims[0] - 1) * 0.5 * d->spacing[0], 0, 'g', 8)
+                    .arg(d->origin[1] + (d->dims[1] - 1) * 0.5 * d->spacing[1], 0, 'g', 8)
+                    .arg(d->origin[2] + (d->dims[2] - 1) * 0.5 * d->spacing[2], 0, 'g', 8));
+            typeInto("roi-crack-quality", "0.5");
+        });
+        runOp("invert", "invert", "", "", [&] {
+            typeInto("roi-invert-input", firstRoi);
+        });
+        runOp("transform", "transform", "", "", [&] {
+            typeInto("roi-transform-input", firstRoi);
+            if (auto* matrix = findChild<QPlainTextEdit*>("roi-transform-matrix"))
+                matrix->setPlainText("1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
+        });
+        {
+            // 区域显示：只切换边界显示方式，不启用独立体渲染，避免无谓的 GPU 体素准备。
+            navigate("mode-Roi", "nav-Roi");
+            waitPage("roi");
+            press("roi-task-display");
+            pump(300);
+            typeInto("roi-display-roi", firstRoi);
+            press("roi-boundary-AllOnTop");
+            pump(200);
+            press("roi-present");
+            pump(1500);
+            note(QString("PRESENT boundary=AllOnTop count=%1 feedback=%2")
+                .arg(roiCount()).arg(GetFeedback()));
+            std::cout << "C13_PRESENT count=" << roiCount()
+                      << " feedback=" << GetFeedback().toStdString() << std::endl;
+        }
+        logRois("END");
+        logData("END"); shot("C13");
     } else {
         note("UNKNOWN CHAIN " + chainId);
     }
@@ -5233,10 +5397,15 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
         setVector("roi-center", cx + index * 0.2, cy, cz);
         if (shape == "Box" || shape == "Ellipsoid") setVector("roi-size", sx / 3.0, sy / 3.0, sz / 3.0);
         if (shape == "Sphere" || shape == "Brush") typeInto("roi-radius", QString::number(radius, 'g', 8));
-        if (shape == "Cylinder") {
+        if (shape == "Cylinder" || shape == "Cone") {
             typeInto("roi-radius", QString::number(radius, 'g', 8));
             typeInto("roi-height", QString::number(sz / 4.0, 'g', 8));
             setVector("roi-axis", 0, 0, 1);
+        }
+        if (shape == "RoundedRectangle") {
+            typeInto("roi-rounded-size-0", QString::number(sx / 4.0, 'g', 8));
+            typeInto("roi-rounded-size-1", QString::number(sy / 4.0, 'g', 8));
+            typeInto("roi-corner-radius", QString::number(radius * 0.25, 'g', 8));
         }
         if (shape == "EllipticCylinder") {
             setVector("roi-size", sx / 4.0, sy / 4.0, sz / 4.0);
@@ -5251,6 +5420,13 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
                     .arg(cx - radius).arg(cy - radius).arg(cx + radius).arg(cy - radius)
                     .arg(cx + radius).arg(cy + radius).arg(cx - radius).arg(cy + radius));
             }
+        }
+        if (shape == "Brush") {
+            // 画笔路径按源坐标毫米给出；至少一个点，否则适配层会以缺字段拒绝。
+            typeInto("roi-brush-path", QString("%1,%2,%3;%4,%5,%6")
+                .arg(cx - radius).arg(cy).arg(cz).arg(cx + radius).arg(cy).arg(cz));
+            if (auto* slice = findChild<QCheckBox*>("roi-slice-brush"))
+                if (slice->isChecked()) slice->setChecked(false);
         }
         if (shape == "MaskReference") {
             if (index == 0) {
@@ -5297,6 +5473,8 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
 
     saveShape("Box", 0);
     saveShape("Sphere", 0);
+    saveShape("Cone", 0);
+    saveShape("RoundedRectangle", 0);
     saveShape("Cylinder", 0);
     saveShape("Ellipsoid", 0);
     saveShape("HalfSpace", 0);
@@ -5445,6 +5623,8 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         case RoiShape::Brush: return "Brush";
         case RoiShape::MaskReference: return "MaskReference";
         case RoiShape::VoxelSet: return "VoxelSet";
+        case RoiShape::Cone: return "Cone";
+        case RoiShape::RoundedRectangle: return "RoundedRectangle";
         }
         return QString("Shape%1").arg(static_cast<int>(shape));
     };

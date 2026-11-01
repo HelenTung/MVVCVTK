@@ -675,6 +675,10 @@ int main(int argc, char* argv[])
                 if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiEditOp.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
+                        // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
+                        std::cout << "CHAIN_START ready=" << (ready ? 1 : 0)
+                                  << " data=" << (window.HasActiveData() ? 1 : 0)
+                                  << " elapsed_ms=" << elapsed << std::endl;
                         if (!clickChain.isEmpty()) window.RunClickChain(clickChain);
                         else if (!clickChain2.isEmpty()) window.RunClickChain2(clickChain2);
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);

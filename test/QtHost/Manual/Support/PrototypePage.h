@@ -242,10 +242,13 @@ private:
     void SyncRoiEditTarget();
     void SendRoiEdit(const QString& ref);
     void SaveRoiEdit();
+    // startDraft 为 false 时直接发送运算动作，由适配层按源域隐式建立草稿。
     void StartRoiOperation(const QString& action, const QJsonObject& params,
-        const QString& resultName, const QString& editRef);
+        const QString& resultName, const QString& editRef, bool startDraft = true);
     void CommitRoiOperation(const QString& resultName);
     bool RunRoiOperation();
+    // 区域显示：把“显示”页签的体渲染/边界设置下发到 SetPresentation。
+    void SendRoiPresentation();
     void SyncRoiExpression();
     QString NextRoiResultName(const QString& base) const;
     // 对齐页“打开参考文件…”选中的参考文档路径；开始对齐时先导入该文档。

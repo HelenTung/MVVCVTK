@@ -2412,6 +2412,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     if (button.id == "crop-save-roi") { SendCropSaveRoi(); return; }
     if (button.id == "roi-save-edit") { SaveRoiEdit(); return; }
     if (button.id == "roi-run") { RunRoiOperation(); return; }
+    if (button.id == "roi-present") { SendRoiPresentation(); return; }
     // 零件编辑预览：先做本地形状校验，避免种子/多选不完整时把默认值当成用户输入提交。
     if (button.id == "part-preview") {
         const auto tool = m_values.value("part-tools").toString();
@@ -2788,6 +2789,34 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                     }
                 }
                 if (valid && !seeds.isEmpty()) PutPath(params, spec.bindPath, seeds);
+                continue;
+            }
+            if (spec.bindKind == "points3") {
+                // 种子行文本（x,y,z;x,y,z）转换为三维点数组；画笔路径与生长/裂纹种子共用。
+                if (!widgets->text) continue;
+                QJsonArray points;
+                bool valid = true;
+                for (const auto& row : widgets->text->text().split(';', Qt::SkipEmptyParts)) {
+                    const auto tokens = row.split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
+                    if (tokens.size() < 3) { valid = false; break; }
+                    QJsonArray point;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        double number = 0.0;
+                        if (!ToNumber(tokens[axis], number)) { valid = false; break; }
+                        point.append(number);
+                    }
+                    if (!valid) break;
+                    points.append(point);
+                }
+                if (valid && !points.isEmpty()) PutPath(params, spec.bindPath, points);
+                continue;
+            }
+            if (spec.bindKind == "idList") {
+                // 标签列表：逗号/空白分隔的十进制标签，保持字符串形态由后端解析。
+                QJsonArray labels;
+                for (const auto& token : value.toString().split(QRegularExpression("[,，\\s]+"), Qt::SkipEmptyParts))
+                    labels.append(token);
+                if (!labels.isEmpty()) PutPath(params, spec.bindPath, labels);
                 continue;
             }
             if (spec.bindKind == "partRefs") {
@@ -3269,27 +3298,220 @@ bool PrototypePage::RunRoiOperation()
     };
     QString action, nameBase, editRef;
     QJsonObject params;
+    // 源域运算由适配层隐式建立草稿，前端不再先建 1 mm 盒草稿。
+    bool startDraft = true;
     const auto family = m_values.value("roi-family").toString("set");
+    // 运算参数直接从当前控件取值；运算字段不参与 SetDraft 绑定。
+    const auto textValue = [this](const QString& id, const QString& fallback = {}) -> QString {
+        for (const auto& widgets : m_fields)
+            if (widgets.fieldId == id && widgets.text) return widgets.text->text().trimmed();
+        return fallback;
+    };
+    const auto numberValue = [&textValue](const QString& id, double fallback) {
+        double value = 0.0;
+        return ToNumber(textValue(id), value) && std::isfinite(value) ? value : fallback;
+    };
+    const auto boolValue = [this](const QString& id, bool fallback) {
+        for (const auto& widgets : m_fields)
+            if (widgets.fieldId == id && widgets.check) return widgets.check->isChecked();
+        return fallback;
+    };
+    const auto vectorValue = [this](const QString& id) {
+        for (const auto& widgets : m_fields)
+            if (widgets.fieldId == id) {
+                QJsonArray array;
+                double value = 0.0;
+                for (auto* edit : widgets.vector) {
+                    if (!ToNumber(edit->text(), value)) return QJsonArray{};
+                    array.append(value);
+                }
+                return array;
+            }
+        return QJsonArray{};
+    };
+    const auto matrixValue = [this](const QString& id) {
+        for (const auto& widgets : m_fields)
+            if (widgets.fieldId == id && widgets.matrix) {
+                QJsonArray array;
+                for (const auto& line : widgets.matrix->toPlainText().split('\n', Qt::SkipEmptyParts))
+                    for (const auto& token : SplitNumbers(line)) {
+                        double value = 0.0;
+                        if (!ToNumber(token, value)) return QJsonArray{};
+                        array.append(value);
+                    }
+                return array;
+            }
+        return QJsonArray{};
+    };
+    const auto pointsValue = [&textValue](const QString& id) {
+        QJsonArray points;
+        for (const auto& row : textValue(id).split(';', Qt::SkipEmptyParts)) {
+            const auto tokens = row.split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
+            if (tokens.size() < 3) continue;
+            QJsonArray point;
+            double value = 0.0;
+            bool valid = true;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!ToNumber(tokens[axis], value)) { valid = false; break; }
+                point.append(value);
+            }
+            if (valid) points.append(point);
+        }
+        return points;
+    };
+    const auto listValue = [&textValue](const QString& id) {
+        QJsonArray values;
+        for (const auto& token : textValue(id).split(QRegularExpression("[,，\\s]+"), Qt::SkipEmptyParts))
+            values.append(token);
+        return values;
+    };
+    const auto optionalRef = [this](const QString& id) {
+        const auto text = RoiFieldRef(id);
+        return text.isEmpty() ? QString() : text;
+    };
     if (family == "morphology") {
         const auto inputRef = resolve("roi-morph-input", "形态学输入 ROI");
         if (!inputRef) return false;
         const auto morph = m_values.value("roi-morph-operation").toString("dilate");
-        action = morph == "erode" ? QStringLiteral("Erode") : morph == "open" ? QStringLiteral("Open")
-            : morph == "close" ? QStringLiteral("Close") : QStringLiteral("Dilate");
-        nameBase = morph == "erode" ? QStringLiteral("ROI腐蚀") : morph == "open" ? QStringLiteral("ROI开运算")
-            : morph == "close" ? QStringLiteral("ROI闭运算") : QStringLiteral("ROI膨胀");
-        QString radiusText;
-        for (const auto& widgets : m_fields)
-            if (widgets.fieldId == "roi-morph-radius" && widgets.text) radiusText = widgets.text->text().trimmed();
-        double radius = 0.0;
-        if (!ToNumber(radiusText, radius) || radius < 0.0) {
-            SetStatus("形态学半径必须是有限的非负数。", true);
-            return false;
+        if (morph == "refinement" || morph == "smoothing") {
+            // 精修/平滑使用物理量与平滑强度，不读取形态学半径。
+            action = morph == "refinement" ? QStringLiteral("Refinement") : QStringLiteral("Smoothing");
+            nameBase = morph == "refinement" ? QStringLiteral("ROI边界精修") : QStringLiteral("ROI区域平滑");
+            params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}};
+            if (action == "Refinement") {
+                params["searchDistanceMM"] = numberValue("roi-refine-search", 1.0);
+                params["edgeThreshold"] = numberValue("roi-refine-edge", 0.0);
+            } else {
+                params["smoothStrength"] = numberValue("roi-smooth-strength", 1.0);
+            }
+        } else {
+            action = morph == "erode" ? QStringLiteral("Erode") : morph == "open" ? QStringLiteral("Open")
+                : morph == "close" ? QStringLiteral("Close") : QStringLiteral("Dilate");
+            nameBase = morph == "erode" ? QStringLiteral("ROI腐蚀") : morph == "open" ? QStringLiteral("ROI开运算")
+                : morph == "close" ? QStringLiteral("ROI闭运算") : QStringLiteral("ROI膨胀");
+            double radius = 0.0;
+            if (!ToNumber(textValue("roi-morph-radius"), radius) || radius < 0.0) {
+                SetStatus("形态学半径必须是有限的非负数。", true);
+                return false;
+            }
+            const auto unit = m_values.value("roi-morph-unit").toString("Millimetres");
+            const auto kernel = m_values.value("roi-morph-kernel").toString("Sphere");
+            params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}, {"radius", radius},
+                {"radiusUnit", unit == "Voxels" ? "Voxels" : "Millimetres"},
+                {"kernelShape", kernel == "Box" ? "Box" : "Sphere"}};
         }
-        const auto unit = m_values.value("roi-morph-unit").toString("Millimetres");
-        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}, {"radius", radius},
-            {"radiusUnit", unit == "Voxels" ? "Voxels" : "Millimetres"}};
         editRef = GetRefText(*inputRef);
+    } else if (family == "components") {
+        const auto inputRef = resolve("roi-component-input", "分量处理输入 ROI");
+        if (!inputRef) return false;
+        const auto operation = m_values.value("roi-component-operation").toString("removeSmall");
+        action = operation == "keepLargest" ? QStringLiteral("KeepLargest")
+            : operation == "keepSelected" ? QStringLiteral("KeepSelected")
+            : operation == "split" ? QStringLiteral("Split")
+            : operation == "fillHoles" ? QStringLiteral("FillHoles") : QStringLiteral("RemoveSmall");
+        nameBase = operation == "keepLargest" ? QStringLiteral("ROI最大分量")
+            : operation == "keepSelected" ? QStringLiteral("ROI保留分量")
+            : operation == "split" ? QStringLiteral("ROI拆分")
+            : operation == "fillHoles" ? QStringLiteral("ROI填孔") : QStringLiteral("ROI去小分量");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"connectivity", m_values.value("roi-component-connectivity").toString("Faces")},
+            {"minimumVolumeMM3", numberValue("roi-component-minimum", 0.0)},
+            {"maximumHoleVolumeMM3", numberValue("roi-component-hole", 0.0)},
+            {"componentLabels", listValue("roi-component-labels")},
+            {"keepInput", boolValue("roi-component-keep-input", true)}};
+        editRef = GetRefText(*inputRef);
+    } else if (family == "threshold") {
+        action = QStringLiteral("Threshold");
+        nameBase = QStringLiteral("ROI灰度选区");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"grayRange", vectorValue("roi-threshold-range")}};
+        startDraft = false;
+    } else if (family == "grow") {
+        action = QStringLiteral("Grow");
+        nameBase = QStringLiteral("ROI生长");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"seedsMM", pointsValue("roi-grow-seeds")},
+            {"connectivity", m_values.value("roi-grow-connectivity").toString("Faces")},
+            {"useVgGrowth", boolValue("roi-grow-use-vg", false)},
+            {"growMode", m_values.value("roi-grow-mode").toString("Static")},
+            {"tolerancePercent", numberValue("roi-grow-tolerance", 25.0)},
+            {"limitGrowRadius", boolValue("roi-grow-limit-radius", false)},
+            {"maximumRadiusMM", numberValue("roi-grow-max-radius", 10.0)},
+            {"isGrow2D", boolValue("roi-grow-2d", false)},
+            {"growSlice", vectorValue("roi-grow-slice")},
+            // GetId 只接受 uint64 十进制字符串，JSON 数字会被适配层拒绝。
+            {"localRadiusVoxels", QString::number(qRound(numberValue("roi-grow-local-radius", 1.0)))},
+            {"stayRoi", optionalRef("roi-grow-stay-roi")},
+            {"excludedRois", listValue("roi-grow-excluded")},
+            {"avoidVisibleRois", boolValue("roi-grow-avoid-visible", false)},
+            {"grayRange", vectorValue("roi-grow-range")}};
+        startDraft = false;
+    } else if (family == "adaptive") {
+        const auto inputRef = resolve("roi-adaptive-input", "自适应输入 ROI");
+        if (!inputRef) return false;
+        const auto mode = m_values.value("roi-adaptive-mode").toString("AdaptiveRectangle");
+        action = mode == "AdaptivePolygon" ? QStringLiteral("AdaptivePolygon")
+            : mode == "AdaptiveLine" ? QStringLiteral("AdaptiveLine") : QStringLiteral("AdaptiveRectangle");
+        nameBase = action == "AdaptivePolygon" ? QStringLiteral("ROI自适应多边形")
+            : action == "AdaptiveLine" ? QStringLiteral("ROI自适应线") : QStringLiteral("ROI自适应矩形");
+        if (action == "AdaptiveRectangle") {
+            params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+                {"adaptiveIso", numberValue("roi-adaptive-iso", 0.0)},
+                {"adaptiveIterations", QString::number(qRound(numberValue("roi-adaptive-iterations", 16.0)))},
+                {"voidSizeVoxels", numberValue("roi-adaptive-void", 0.0)}};
+        } else {
+            params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+                {"searchDistanceMM", numberValue("roi-adaptive-search", 1.0)},
+                {"edgeThreshold", numberValue("roi-adaptive-edge", 0.0)},
+                {"edgeSmoothing", numberValue("roi-adaptive-smoothing", 0.0)}};
+            if (action == "AdaptiveLine")
+                params["lineRadiusMM"] = numberValue("roi-adaptive-line-radius", 0.5);
+        }
+        editRef = GetRefText(*inputRef);
+    } else if (family == "crack") {
+        action = QStringLiteral("Crack");
+        nameBase = QStringLiteral("ROI暗裂纹");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"seedsMM", pointsValue("roi-crack-seeds")},
+            {"connectivity", m_values.value("roi-crack-connectivity").toString("Faces")},
+            {"crackType", m_values.value("roi-crack-type").toString("Free")},
+            {"crackQuality", numberValue("roi-crack-quality", 0.5)},
+            {"limitCrackBox", boolValue("roi-crack-limit-box", false)},
+            {"crackBounds", vectorValue("roi-crack-bounds")},
+            {"seedRoi", optionalRef("roi-crack-seed-roi")}};
+        startDraft = false;
+    } else if (family == "invert") {
+        const auto inputRef = resolve("roi-invert-input", "反选输入 ROI");
+        if (!inputRef) return false;
+        action = QStringLiteral("Invert");
+        nameBase = QStringLiteral("ROI反选");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"domainRoi", optionalRef("roi-invert-domain")}};
+        editRef = GetRefText(*inputRef);
+    } else if (family == "transform") {
+        const auto inputRef = resolve("roi-transform-input", "变换输入 ROI");
+        if (!inputRef) return false;
+        action = QStringLiteral("Transform");
+        nameBase = QStringLiteral("ROI变换");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"sourceToTarget", matrixValue("roi-transform-matrix")},
+            {"rasterize", boolValue("roi-transform-rasterize", false)},
+            {"targetSource", optionalRef("roi-transform-target")}};
+        editRef = GetRefText(*inputRef);
+    } else if (family == "surface") {
+        const auto meshRef = optionalRef("roi-surface-mesh");
+        if (meshRef.isEmpty()) { SetStatus("请选择表面网格。", true); return false; }
+        const auto surfaceOperation = m_values.value("roi-surface-operation").toString("SurfaceInterior");
+        action = surfaceOperation == "SurfaceLayer" ? QStringLiteral("SurfaceLayer")
+            : QStringLiteral("SurfaceInterior");
+        nameBase = action == "SurfaceLayer" ? QStringLiteral("ROI表面薄层") : QStringLiteral("ROI表面内部");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"mesh", meshRef},
+            {"meshToSource", matrixValue("roi-surface-mesh-to-source")},
+            {"inwardMM", numberValue("roi-surface-inward", 0.0)},
+            {"outwardMM", numberValue("roi-surface-outward", 1.0)},
+            {"hasOrientation", boolValue("roi-surface-orientation", false)}};
+        startDraft = false;
     } else {
         QString operation = m_values.value("roi-set-operation").toString("union");
         bool firstIsA = true;
@@ -3308,9 +3530,11 @@ bool PrototypePage::RunRoiOperation()
             firstIsA = parsedFirst;
         }
         action = operation == "intersection" ? QStringLiteral("Intersection")
-            : operation == "difference" ? QStringLiteral("Difference") : QStringLiteral("Union");
+            : operation == "difference" ? QStringLiteral("Difference")
+            : operation == "merge" ? QStringLiteral("Merge") : QStringLiteral("Union");
         nameBase = operation == "intersection" ? QStringLiteral("ROI交集")
-            : operation == "difference" ? QStringLiteral("ROI差集") : QStringLiteral("ROI并集");
+            : operation == "difference" ? QStringLiteral("ROI差集")
+            : operation == "merge" ? QStringLiteral("ROI合并") : QStringLiteral("ROI并集");
         const auto a = resolve("roi-operand-a", "操作数 A");
         if (!a) return false;
         const auto b = resolve("roi-operand-b", "操作数 B");
@@ -3333,7 +3557,7 @@ bool PrototypePage::RunRoiOperation()
         std::cout << "ROI_OP_START family=" << family.toStdString() << " action=" << action.toStdString()
                   << " name=" << resultName.toStdString()
                   << " params=" << QJsonDocument(full).toJson(QJsonDocument::Compact).toStdString() << std::endl;
-        StartRoiOperation(action, full, resultName, editRef);
+        StartRoiOperation(action, full, resultName, editRef, startDraft);
     } catch (const std::exception& error) {
         m_roiOperationPending = false;
         UpdateFooterState();
@@ -3342,10 +3566,70 @@ bool PrototypePage::RunRoiOperation()
     }
     return true;
 }
+void PrototypePage::SendRoiPresentation()
+{
+    if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
+    const auto ref = RoiFieldRef("roi-display-roi");
+    QJsonArray colour{1.0, 0.7, 0.15};
+    double opacity = 1.0;
+    for (const auto& widgets : m_fields) {
+        if (widgets.fieldId == "roi-colour") {
+            QJsonArray values;
+            double value = 0.0;
+            for (auto* edit : widgets.vector)
+                if (ToNumber(edit->text(), value)) values.append(value);
+            if (values.size() == 3) colour = values;
+        } else if (widgets.fieldId == "roi-opacity" && widgets.text) {
+            if (!ToNumber(widgets.text->text(), opacity)) opacity = 1.0;
+        }
+    }
+    const auto params = QJsonObject{{"roi", ref},
+        {"volumeEnabled", m_values.value("roi-volume-enabled").toBool()},
+        {"roiColour", colour}, {"roiOpacity", opacity},
+        {"boundaryDisplay", m_values.value("roi-boundary").toString("Default")}};
+    try {
+        m_panel->SetParameters("SetPresentation", params);
+        m_panel->SendAction("SetPresentation", m_panel->GetActionParameters("SetPresentation"),
+            [this](const QString& status, const QJsonObject& result) {
+                if (status == "Succeeded") return;
+                const auto message = result.value("message").toString();
+                SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
+            });
+    } catch (const std::exception& error) {
+        SetStatus(QString::fromUtf8(error.what()), true);
+    }
+}
 void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& params,
-    const QString& resultName, const QString& editRef)
+    const QString& resultName, const QString& editRef, bool startDraft)
 {
     if (!m_panel) return;
+    if (!startDraft) {
+        // 源域运算（灰度选区/生长/裂纹/表面）由适配层自行建立源域草稿；
+        // 这里直接发送运算动作，不再先建 1 mm 盒草稿。
+        try {
+            m_panel->SendAction(action, params, [this, resultName](const QString& opStatus, const QJsonObject& opResult) {
+                if (opStatus != "PreviewReady") {
+                    m_roiOperationPending = false;
+                    UpdateFooterState();
+                    const auto error = opResult.value("error").toInt();
+                    SetStatus(opStatus == "Failed" ? RoiErrorText(error)
+                        : QString("ROI 运算未完成（%1）。").arg(opStatus), true);
+                    std::cout << "ROI_OP_RESULT status=" << opStatus.toStdString()
+                              << " error=" << error
+                              << " message=" << opResult.value("message").toString().toStdString() << std::endl;
+                    return;
+                }
+                std::cout << "ROI_OP_RESULT status=PreviewReady outputs="
+                          << opResult.value("outputCount").toInt() << std::endl;
+                CommitRoiOperation(resultName);
+            });
+        } catch (const std::exception& error) {
+            m_roiOperationPending = false;
+            UpdateFooterState();
+            SetStatus(QString::fromUtf8(error.what()), true);
+        }
+        return;
+    }
     if (m_panel->GetObservedState().value("hasDraft").toBool()) {
         try { m_panel->SendAction("Cancel", QJsonObject{}); }
         catch (const std::exception& error) {

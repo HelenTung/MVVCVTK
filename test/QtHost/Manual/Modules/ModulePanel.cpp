@@ -947,10 +947,11 @@ void ModulePanel::RefreshWorkflow()
 QString ModulePanel::GetActionGroup(const QString& action) const
 {
     if(m_name=="Roi") {
-        if(action=="Begin" || action.startsWith("Draw") || QStringList{"PickSeed","Threshold","Grow","SurfaceInterior","SurfaceLayer"}.contains(action))return "创建";
+        if(action=="Begin" || action.startsWith("Draw") || QStringList{"PickSeed","Threshold","Grow","SurfaceInterior","SurfaceLayer","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack"}.contains(action))return "创建";
         if(QStringList{"SetDraft","Edit","EditControlPoint","EndDrawing","ApplySelection","Undo","Redo"}.contains(action))return "编辑";
         if(QStringList{"SetMetadata","Copy","Visibility","Remove","OpenCrop","OpenGap"}.contains(action))return "管理";
-        if(QStringList{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Invert","Clear","Transform","ApplyOperation","CancelOperation"}.contains(action))return "运算";
+        if(action=="SetPresentation")return "显示";
+        if(QStringList{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","Refinement","Smoothing","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Invert","Clear","Transform","ApplyOperation","CancelOperation"}.contains(action))return "运算";
     }
     if (m_name == "Alignment") {
         if (action.startsWith("Export") && action.endsWith("Template")) return "对齐";
