@@ -1535,6 +1535,21 @@ void TestWindow::QueueObserve()
     QMetaObject::invokeMethod(this, [this] {
         m_observeQueued = false;
         if (m_isClosing) return;
+        // 结果达到 2 万级对象时，每次绘制都全量观察并比较/刷新对象树会持续占用
+        // UI 线程；这里限制到 5 Hz，并尾随补一次，保证最终状态仍会刷新。
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const qint64 lastObserveMs = property("lastObserveMs").toLongLong();
+        if (lastObserveMs > 0 && nowMs - lastObserveMs < 200) {
+            if (!property("observeTrailing").toBool()) {
+                setProperty("observeTrailing", true);
+                QTimer::singleShot(static_cast<int>(200 - (nowMs - lastObserveMs)), this, [this] {
+                    setProperty("observeTrailing", false);
+                    QueueObserve();
+                });
+            }
+            return;
+        }
+        setProperty("lastObserveMs", nowMs);
         UpdateStopCommand();
         UpdateInputIdentity();
         const TestTiming timing(m_records, "UI.ObserveAll");
@@ -1543,9 +1558,13 @@ void TestWindow::QueueObserve()
             const bool active = panel == m_pages->currentWidget();
             if (!active && !panel->GetHasPending() && !panel->observeInBackground) continue;
             const TestTiming moduleTiming(m_records, "Observe." + panel->GetName());
-            panel->Observe(active);
+            if (active) panel->Observe(true);
+            else panel->ObserveIfChanged();
         }
-        RefreshObjects();SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
+        QElapsedTimer refreshClock;refreshClock.start();
+        RefreshObjects();
+        SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
+        SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
     }, Qt::QueuedConnection);
 }
 void TestWindow::RefreshObjects()
@@ -1730,8 +1749,58 @@ bool TestWindow::ApplyPerfAction(const QString& action)
         return false;
     }
     if (kind == "button") { auto* button = findChild<QAbstractButton*>(parts.value(1)); if (!button) return false; button->click(); return true; }
+    if (kind == "send") {
+        auto* panel = GetModule(parts.value(1));
+        if (!panel) return false;
+        panel->SendAction(parts.value(2), panel->GetParameters());
+        return true;
+    }
+    if (kind == "wait-business") {
+        QElapsedTimer clock;
+        clock.start();
+        while (clock.elapsed() < 1800000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            QThread::msleep(1);
+            bool busy = false;
+            for (auto* panel : m_modules) busy = busy || panel->GetHasPending();
+            if (!busy && clock.elapsed() > 1500) return true;
+        }
+        return false;
+    }
+    if (kind == "tree-check") {
+        if (!m_objects) return false;
+        m_objects->SetNodeChecked(parts.value(1), parts.value(2) != "0");
+        return true;
+    }
     if (kind == "action") { auto* act = findChild<QAction*>(parts.value(1)); if (!act) return false; act->trigger(); return true; }
-    if (kind == "wait") return true;
+    if (kind == "wait") {
+        const int milliseconds = parts.value(1).toInt();
+        QElapsedTimer clock;
+        clock.start();
+        while (clock.elapsed() < milliseconds) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(1);
+        }
+        return true;
+    }
+    if (kind == "wait-ready") {
+        // 业务入口要求计算与交互都已收口；加载后的初始激活可能仍在占用。
+        QElapsedTimer clock;
+        clock.start();
+        qint64 idleSince = -1;
+        while (clock.elapsed() < 300000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            QThread::msleep(1);
+            bool busy = m_workflow.GetBusyOperation() != 0;
+            for (auto* panel : m_modules) busy = busy || panel->GetHasPending();
+            if (!busy) {
+                if (idleSince < 0) idleSince = clock.elapsed();
+                else if (clock.elapsed() - idleSince >= 3000) return true;
+            }
+            else idleSince = -1;
+        }
+        return false;
+    }
     return false;
 }
 void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& actions)

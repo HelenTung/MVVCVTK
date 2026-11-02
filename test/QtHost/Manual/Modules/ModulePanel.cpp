@@ -975,9 +975,15 @@ QString ModulePanel::GetActionGroup(const QString& action) const
     if (QStringList{"Paint", "Erase", "Fill", "Island", "Grow", "Undo", "Redo", "Split", "Merge", "EditSelected", "Catalog"}.contains(action)) return "对象与编辑";
     return m_commandRows.count(action) ? "参数操作" : "其他命令";
 }
+void ModulePanel::ObserveIfChanged()
+{
+    if (m_lastObservedRevision == m_observeRevision) return;
+    Observe(false);
+}
 void ModulePanel::Observe(bool refresh)
 {
     if (!onObserve || m_context.workflow.GetIsClosing() || m_isObserving) return;
+    m_lastObservedRevision = m_observeRevision;
     m_isObserving = true;
     try { onObserve(); } catch (...) { m_isObserving = false; throw; }
     m_isObserving = false;
@@ -1173,6 +1179,7 @@ void ModulePanel::SetAdmission(std::uint64_t id, bool accepted, QJsonObject raw)
 }
 void ModulePanel::SetState(const QJsonObject& value)
 {
+    ++m_observeRevision;
     if (value.contains("operationId") && value["isTerminal"].toBool()) {
         const auto result = value["result"].toObject();
         if (result.contains("mask") || result.contains("samples") || result.contains("residuals")) m_lastResult = result;
