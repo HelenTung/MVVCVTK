@@ -1214,7 +1214,12 @@ bool CropBridge::Impl::SendShaderCommit()
             if(!pending.renderRequested[index])pending.renderRequested[index]=target.service->SetRenderNeeded();
         }
     }
-    if(!ready)return false;
+    if(!ready) {
+        // 等待异步帧期间不持有“交互中”：交互只表示用户手势，帧就绪/确认
+        // 不能被一趟未完成的提交永久压住（否则等待帧本身会阻止帧就绪）。
+        (void)SetInteraction(m_commitSource,false);
+        return false;
+    }
     std::size_t committed=0;
     for(const auto& target:pending.targets) {
         if(!target.effect->StartCropCommit(pending.payload.revision))break;
