@@ -407,8 +407,8 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
         const auto descriptor = session->GetImageDescriptor();
         m_renderMode->setEnabled(descriptor.has_value());
-        // 工作输入变化时退出旧裁剪文档：旧文档绑定的是旧源，保留它会与新文档的
-        // 源提交互相等待（换源后预览永远无法确认）。这是用户换源时的既有处理。
+        // 工作输入变化时退出旧裁剪文档：旧文档绑定旧源，保留会与新文档源提交互相等待。
+        // 产品侧退役路径尚未修好前的临时处理，修好后移除。
         const auto inputRef = descriptor ? GetRefText(descriptor->dataRevision) : QString();
         if (inputRef != m_cropInputRevision) {
             m_cropInputRevision = inputRef;
