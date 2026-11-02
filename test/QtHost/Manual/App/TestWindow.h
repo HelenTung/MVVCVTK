@@ -68,6 +68,10 @@ public:
     // 测试钩子：在已加载数据上顺序执行显示开关，记录每次提交与稳定耗时并写出 JSON。
     // 动作格式见 ApplyPerfAction：state:/page:/layout:/view:/check:/text:/mode:/button:/action:/slice:。
     void RunPerfSweep(const QString& outputPath, const QStringList& actions);
+    // 测试钩子：三个切片视图各连续滚轮 50 次，记录帧间隔与切片号连续性。
+    void RunSliceWheelBench(const QString& outputPath);
+    // 测试钩子：进入裁切页并等直方图就绪后，输出按钮/直方图/停靠几何与命中关系。
+    void ProbeCropLayout(const QString& outputPath);
     // 测试钩子：以进程内注入的鼠标事件顺序走通 12 页业务链，逐步落 PNG/LOG 并导出结果报告。
     void RunClickChain(const QString& outputDir);
     // 测试钩子：第二轮调查（孔隙目录/ROI 编辑目标/零件目标）并验证测厚与表面报告修复。

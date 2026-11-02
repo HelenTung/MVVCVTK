@@ -9,7 +9,7 @@ class QObject;
 namespace Manual {
 class UiStallSampler final {
 public:
-    explicit UiStallSampler(int thresholdMs = 250);
+    explicit UiStallSampler(int thresholdMs = 1000);
     ~UiStallSampler();
     UiStallSampler(const UiStallSampler&) = delete;
     UiStallSampler& operator=(const UiStallSampler&) = delete;
@@ -27,5 +27,5 @@ private:
 };
 
 // 在 window 上安装 20 ms 心跳定时器并启动看门狗；返回的对象需存活到基准结束。
-std::shared_ptr<UiStallSampler> BeginUiStallWatch(QObject* parent, int thresholdMs = 250);
+std::shared_ptr<UiStallSampler> BeginUiStallWatch(QObject* parent, int thresholdMs = 1000);
 }

@@ -50,6 +50,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QWheelEvent>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QMetaObject>
@@ -4731,6 +4732,16 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         if (!target) { note("CLICK target=null"); return false; }
         note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3")
             .arg(target->objectName()).arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
+        // 命中保护：按目标中心点实际命中的控件必须就是目标（或其子控件），否则判遮挡，不误点。
+        if (auto* top = target->window()) {
+            const auto center = target->mapToGlobal(target->rect().center());
+            auto* hit = top->childAt(top->mapFromGlobal(center));
+            if (hit && hit != target && !target->isAncestorOf(hit)) {
+                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
+                    .arg(target->objectName(), hit->objectName()));
+                return false;
+            }
+        }
         return clickGlobal(target, target->mapToGlobal(target->rect().center()));
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
@@ -6732,4 +6743,131 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     std::cout << "ROIEDITOP_DONE" << std::endl;
 }
 
+// 测试钩子：三个切片视图各连续滚轮 50 次，记录帧间隔与切片号连续性。
+void TestWindow::RunSliceWheelBench(const QString& outputDir)
+{
+    QDir().mkpath(outputDir);
+    QFile file(QDir(outputDir).filePath("slice-wheel.log"));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    QTextStream out(&file); out.setCodec("UTF-8");
+    ShowPage("view");
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 200);
+    const QStringList ids{"slice-top-down","slice-front-back","slice-left-right"};
+    const QStringList fields{"display-slice-x","display-slice-y","display-slice-z"};
+    for (const auto& id : ids) {
+        auto* view = findChild<QWidget*>(id);
+        if (!view) { out << "MISSING view=" << id << "\n"; continue; }
+        QElapsedTimer clock; clock.start();
+        qint64 last = 0;
+        QVector<QVector<double>> samples;
+        for (int i = 0; i < 50; ++i) {
+            const QPoint pos = view->rect().center();
+            QWheelEvent wheel(QPointF(pos), QPointF(view->mapToGlobal(pos)), QPoint(0, 0), QPoint(0, 120),
+                Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+            QApplication::sendEvent(view, &wheel);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            const qint64 now = clock.elapsed();
+            QVector<double> values;
+            for (const auto& field : fields) {
+                auto* edit = findChild<QLineEdit*>(field);
+                values.push_back(edit ? QLocale::c().toDouble(edit->text().trimmed()) : 0.0);
+            }
+            samples.push_back(values);
+            out << QString("WHEEL view=%1 i=%2 dt_ms=%3 slice=%4,%5,%6\n")
+                .arg(id).arg(i).arg(now - last)
+                .arg(values[0], 0, 'g', 8).arg(values[1], 0, 'g', 8).arg(values[2], 0, 'g', 8);
+            last = now;
+        }
+        int changedAxis = -1, anomalies = 0;
+        double prevStep = 0;
+        for (int i = 1; i < samples.size(); ++i) {
+            int changed = -1, count = 0;
+            double step = 0;
+            for (int a = 0; a < 3; ++a) {
+                const double d = samples[i][a] - samples[i - 1][a];
+                if (std::abs(d) > 1e-9) { ++count; changed = a; step = d; }
+            }
+            if (count != 1) { ++anomalies; continue; }
+            if (changedAxis < 0) { changedAxis = changed; prevStep = step; }
+            else if (changed != changedAxis || std::abs(step - prevStep) > 1e-6) ++anomalies;
+        }
+        out << QString("SUMMARY view=%1 events=50 axis=%2 anomalies=%3 total_ms=%4\n")
+            .arg(id).arg(changedAxis).arg(anomalies).arg(clock.elapsed());
+    }
+    out.flush();
+}
+// 测试钩子：进入裁切页并等灰度直方图就绪后，输出关键控件几何、z 顺序与命中的是谁。
+void TestWindow::ProbeCropLayout(const QString& outputDir)
+{
+    QDir().mkpath(outputDir);
+    ShowPage("crop");
+    QElapsedTimer timer;
+    timer.start();
+    while (!IsGrayHistogramReady() && timer.elapsed() < 180000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QThread::msleep(20);
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 0);
+    QStringList lines;
+    // 就绪瞬间连续采样：确认停靠面板是否短暂浮起盖住参数页。
+    for (const int waitMs : {0, 100, 300, 1000}) {
+        QElapsedTimer settle; settle.start();
+        while (settle.elapsed() < waitMs) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(5); }
+        auto* pv = findChild<QPushButton*>("crop-preview");
+        auto* top = pv ? pv->window() : nullptr;
+        auto* hit = (pv && top) ? top->childAt(top->mapFromGlobal(pv->mapToGlobal(pv->rect().center()))) : nullptr;
+        lines << QString("SAMPLE wait_ms=%1 previewVisible=%2 dockVisible=%3 dockFloating=%4 hit=%5 isTarget=%6")
+            .arg(waitMs).arg(pv && pv->isVisible() ? 1 : 0)
+            .arg(m_grayDock && m_grayDock->isVisible() ? 1 : 0)
+            .arg(m_grayDock && m_grayDock->isFloating() ? 1 : 0)
+            .arg(hit ? hit->objectName() : QString("<null>"))
+            .arg(hit && pv && (hit == pv || pv->isAncestorOf(hit)) ? 1 : 0);
+    }
+    const auto dump = [&](const QString& label, QWidget* w) {
+        if (!w) { lines << label + " <null>"; return; }
+        const auto g = w->geometry();
+        const auto p = w->mapToGlobal(w->rect().center());
+        QString parents;
+        for (auto* pw = w->parentWidget(); pw; pw = pw->parentWidget())
+            parents += (pw->objectName().isEmpty() ? QString::fromLatin1(pw->metaObject()->className()) : pw->objectName()) + "<";
+        lines << QString("%1 name=%2 class=%3 visible=%4 geom=%5,%6,%7,%8 globalCenter=%9,%10 parent=%11")
+            .arg(label, w->objectName(), QString::fromLatin1(w->metaObject()->className()))
+            .arg(w->isVisible() ? 1 : 0).arg(g.x()).arg(g.y()).arg(g.width()).arg(g.height())
+            .arg(p.x()).arg(p.y()).arg(parents);
+    };
+    auto* preview = findChild<QPushButton*>("crop-preview");
+    auto* cropPanel = GetModule("Crop");
+    dump("PREVIEW", preview);
+    if (cropPanel) dump("PANEL", cropPanel);
+    if (cropPanel) dump("GRAY_STATS", cropPanel->GetGrayStatisticsWidget());
+    dump("GRAY_DOCK", m_grayDock);
+    if (auto* page = ActivePage()) dump("PAGE", page);
+    if (preview) {
+        const auto center = preview->mapToGlobal(preview->rect().center());
+        auto* top = preview->window();
+        auto* hit = top ? top->childAt(top->mapFromGlobal(center)) : nullptr;
+        lines << QString("HIT name=%1 class=%2 isTarget=%3")
+            .arg(hit ? hit->objectName() : QString("<null>"))
+            .arg(hit ? QString::fromLatin1(hit->metaObject()->className()) : QString("<null>"))
+            .arg(hit == preview || (hit && preview->isAncestorOf(hit)) ? 1 : 0);
+    }
+    if (m_grayDock) {
+        lines << QString("GRAY_DOCK floating=%1 visible=%2 allowedAreas=%3")
+            .arg(m_grayDock->isFloating() ? 1 : 0)
+            .arg(m_grayDock->isVisible() ? 1 : 0)
+            .arg(int(m_grayDock->allowedAreas()));
+    }
+    const auto shot = grab();
+    const auto path = QDir(outputDir).filePath("crop-layout.png");
+    shot.save(path);
+    lines << "SHOT " + path;
+    lines << QString("HISTOGRAM_READY %1").arg(IsGrayHistogramReady() ? 1 : 0);
+    QFile file(QDir(outputDir).filePath("crop-layout.txt"));
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QTextStream out(&file);
+        out.setCodec("UTF-8");
+        out << lines.join('\n') << '\n';
+    }
+    for (const auto& line : lines) std::cout << "LAYOUT " << line.toStdString() << std::endl;
+}
 }
