@@ -26,9 +26,10 @@ namespace {
 std::size_t GetPreparationWorkers(std::size_t planes){
     return std::min<std::size_t>({std::max(1u,std::thread::hardware_concurrency()),planes,std::size_t(12)});
 }
-template<class Value>
-void BuildVolumeMask(const RoiSparse::Matrix& matrix,const std::array<int,3>& low,const std::array<int,3>& size,
-    const std::vector<Input>& inputs,std::uint32_t maximumIndex,const std::function<void()>& checkpoint,std::vector<Value>& mask){
+// writer(voxelOffset, winningInput)：winningInput=0 表示没有启用的 ROI 覆盖该体素。
+template<class Writer>
+void BuildVolumeValues(const RoiSparse::Matrix& matrix,const std::array<int,3>& low,const std::array<int,3>& size,
+    const std::vector<Input>& inputs,const std::function<void()>& checkpoint,Writer&& writer){
     const std::size_t planes=std::size_t(size[2]),planeSize=std::size_t(size[0])*std::size_t(size[1]);
     std::atomic<std::size_t> next{0};std::atomic<int> failure{0};
     const auto body=[&]{
@@ -42,12 +43,12 @@ void BuildVolumeMask(const RoiSparse::Matrix& matrix,const std::array<int,3>& lo
             if(failure.load(std::memory_order_relaxed))return;
             const auto k=next.fetch_add(1,std::memory_order_relaxed);if(k>=planes)return;
             try{
-                checkpoint();auto* voxels=mask.data()+k*planeSize;const auto z=std::int64_t(low[2])+std::int64_t(k);
+                checkpoint();const auto z=std::int64_t(low[2])+std::int64_t(k);
                 for(std::int64_t y=low[1];y<std::int64_t(low[1])+size[1];++y)for(std::int64_t x=low[0];x<std::int64_t(low[0])+size[0];++x){
-                    const auto p=RoiSparse::Map(matrix,{double(x),double(y),double(z)});Value value=0;
+                    const auto p=RoiSparse::Map(matrix,{double(x),double(y),double(z)});std::size_t value=0;
                     // 与串行实现相同的稳定目录顺序：第一个启用的 ROI 覆盖重叠采样。
-                    for(std::size_t i=0;i<queries.size() && i<maximumIndex;++i)if(queries[i]->GetContains(p)){value=static_cast<Value>(i+1);break;}
-                    voxels[std::size_t(x-low[0])+std::size_t(size[0])*std::size_t(y-low[1])]=value;}
+                    for(std::size_t i=0;i<queries.size();++i)if(queries[i]->GetContains(p)){value=i+1;break;}
+                    writer(k*planeSize+std::size_t(x-low[0])+std::size_t(size[0])*std::size_t(y-low[1]),value);}
             }catch(RoiError error){int expected=0;failure.compare_exchange_strong(expected,int(error));return;}
             catch(...){int expected=0;failure.compare_exchange_strong(expected,int(RoiError::Unavailable));return;}
         }
@@ -57,6 +58,19 @@ void BuildVolumeMask(const RoiSparse::Matrix& matrix,const std::array<int,3>& lo
         try{pool.emplace_back(body);}catch(...){int expected=0;failure.compare_exchange_strong(expected,int(RoiError::Unavailable));break;}}
     body();for(auto& thread:pool)thread.join();
     if(failure.load())throw static_cast<RoiError>(failure.load());
+}
+void BuildVolumeMask(const RoiSparse::Matrix& matrix,const std::array<int,3>& low,const std::array<int,3>& size,
+    const std::vector<Input>& inputs,const std::function<void()>& checkpoint,std::vector<std::uint8_t>& mask){
+    BuildVolumeValues(matrix,low,size,inputs,checkpoint,[&](std::size_t index,std::size_t input){mask[index]=static_cast<std::uint8_t>(input);});
+}
+void BuildVolumeRgba(const RoiSparse::Matrix& matrix,const std::array<int,3>& low,const std::array<int,3>& size,
+    const std::vector<Input>& inputs,const std::function<void()>& checkpoint,std::vector<std::uint8_t>& rgba){
+    BuildVolumeValues(matrix,low,size,inputs,checkpoint,[&](std::size_t index,std::size_t input){
+        auto* voxel=rgba.data()+index*4;
+        if(!input){voxel[0]=voxel[1]=voxel[2]=voxel[3]=0;return;}
+        const auto& settings=inputs[input-1].settings;
+        for(int a=0;a<3;++a)voxel[a]=static_cast<std::uint8_t>(std::lround(settings.colour[a]*255));
+        voxel[3]=static_cast<std::uint8_t>(1+std::lround(settings.opacityScale*254));});
 }
 }
 void SetPreparationObserverForTesting(std::function<void()> observer){const std::lock_guard<std::mutex> guard(observerMutex);preparationObserver=std::move(observer);}
@@ -87,14 +101,23 @@ std::shared_ptr<const Product> Prepare(const DataSnapshot& source,const std::vec
         double error=std::abs(double(result->sourceToTexture[a*4+3])-toTexture[a*4+3]),magnitude=std::abs(toTexture[a*4+3]);
         for(int k=0;k<3;++k){error+=std::abs(double(result->sourceToTexture[a*4+k])-toTexture[a*4+k])*std::abs(p[k]);magnitude+=std::abs(toTexture[a*4+k]*p[k]);}
         if((error+32*std::numeric_limits<float>::epsilon()*magnitude)*result->size[a]>.125)throw RoiError::UnsupportedRoi;}
-    // 调色板保存原先 RGBA 纹理的量化值：8 位量化后再除以 255，着色结果与 4 B 纹理相同。
-    for(std::size_t i=0;i<inputs.size() && i+1<paletteSlotCount;++i){
-        const auto byte=[](double value){return static_cast<double>(std::lround(value))/255.;};
-        for(int a=0;a<3;++a)result->palette[(i+1)*4+std::size_t(a)]=static_cast<float>(byte(inputs[i].settings.colour[a]*255));
-        result->palette[(i+1)*4+3]=static_cast<float>(byte(1.+std::lround(inputs[i].settings.opacityScale*254)));}
-    result->buffers->Resize(RoiSparseProjection::Sum(RoiSparseProjection::Product(count,1),paletteSlotCount*4*sizeof(float)),0);
-    result->mask.assign(count,0);
-    if(!empty)BuildVolumeMask(matrix,low,result->size,inputs,std::uint32_t(paletteSlotCount-1),checkpoint,result->mask);
+    // 输入数在调色板容量内用 1 B 索引 + uniform 调色板；超出时回退到 4 B RGBA，
+    // 保证任意数量的 ROI 都能参与体积显示。
+    result->isRgba=inputs.size()>=paletteSlotCount;
+    if(result->isRgba){
+        result->rgba.assign(RoiSparseProjection::Product(count,4),0);
+        result->buffers->Resize(result->rgba.size(),0);
+        if(!empty)BuildVolumeRgba(matrix,low,result->size,inputs,checkpoint,result->rgba);
+    }else{
+        // 调色板保存原先 RGBA 纹理的量化值：8 位量化后再除以 255，着色结果与 4 B 纹理相同。
+        for(std::size_t i=0;i<inputs.size();++i){
+            const auto byte=[](double value){return static_cast<double>(std::lround(value))/255.;};
+            for(int a=0;a<3;++a)result->palette[(i+1)*4+std::size_t(a)]=static_cast<float>(byte(inputs[i].settings.colour[a]*255));
+            result->palette[(i+1)*4+3]=static_cast<float>(byte(1.+std::lround(inputs[i].settings.opacityScale*254)));}
+        result->buffers->Resize(RoiSparseProjection::Sum(RoiSparseProjection::Product(count,1),paletteSlotCount*4*sizeof(float)),0);
+        result->mask.assign(count,0);
+        if(!empty)BuildVolumeMask(matrix,low,result->size,inputs,checkpoint,result->mask);
+    }
     checkpoint();return result;
 }
 namespace {
@@ -113,22 +136,23 @@ class Binding final:public RenderEffectBinding {
 public:
     Binding(std::shared_ptr<Shared> root,const RenderEffectTarget& target,RenderBindingUse use):m_root(std::move(root)),m_target(target),m_use(use){
         m_mapper=vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper);m_shader=target.shaderProperty;m_stamp=target.inputStamp;
-        const std::string declarations="//VTK::Cropping::Dec\nuniform sampler3D mvvcvtk_roiVolume;\nuniform vec4 mvvcvtk_roiPalette[64];\nuniform mat4 mvvcvtk_roiToTexture;\nuniform int mvvcvtk_roiActive;\n";
+        const std::string declarations="//VTK::Cropping::Dec\nuniform sampler3D mvvcvtk_roiVolume;\nuniform vec4 mvvcvtk_roiPalette[64];\nuniform mat4 mvvcvtk_roiToTexture;\nuniform int mvvcvtk_roiMode;\n";
         m_shader->AddFragmentShaderReplacement("//VTK::Cropping::Dec",true,declarations,false);
         // Retain VTK's lighting/opacity implementation, wrap its scalar TF1D colour function.
         m_shader->AddFragmentShaderReplacement("//VTK::ComputeColor::Dec",true,
             "#define computeColor mvvcvtk_roiBaseColor\n//VTK::ComputeColor::Dec\n#undef computeColor\n"
             "vec4 computeColor(vec4 scalar,float opacity){\n"
             " vec4 base=mvvcvtk_roiBaseColor(scalar,opacity);\n"
-            " if(mvvcvtk_roiActive!=0){\n"
+            " if(mvvcvtk_roiMode!=0){\n"
             "  vec3 point=(in_textureDatasetMatrix[0]*vec4(g_dataPos,1.0)).xyz;\n"
             "  vec3 uv=(mvvcvtk_roiToTexture*vec4(point,1.0)).xyz;\n"
             "  if(all(greaterThanEqual(uv,vec3(0.0))) && all(lessThan(uv,vec3(1.0)))){\n"
             "   vec4 roi=texture3D(mvvcvtk_roiVolume,uv);\n"
-            "   int index=int(floor(roi.r*255.0+0.5));\n"
-            "   if(index>0){\n"
-            "    vec4 entry=mvvcvtk_roiPalette[min(index,63)];\n"
-            "    base.rgb=entry.rgb;base.a*=clamp((entry.a*255.0-1.0)/254.0,0.0,1.0);}\n"
+            "   if(mvvcvtk_roiMode==1){\n"
+            "    int index=int(floor(roi.r*255.0+0.5));\n"
+            "    if(index>0){vec4 entry=mvvcvtk_roiPalette[index];\n"
+            "     base.rgb=entry.rgb;base.a*=clamp((entry.a*255.0-1.0)/254.0,0.0,1.0);}\n"
+            "   }else if(roi.a>0.5/255.0){base.rgb=roi.rgb;base.a*=clamp((roi.a*255.0-1.0)/254.0,0.0,1.0);}\n"
             "  }\n }\n return base;\n}\n",false);
         m_callback->SetClientData(this);m_callback->SetCallback([](vtkObject*,unsigned long,void* client,void* data){auto* self=static_cast<Binding*>(client);try{self->SetProgram(static_cast<vtkShaderProgram*>(data));}catch(...){self->Fail(RenderEffectFailure::TextureFailed,"ROI shader uniforms failed.");}});
         m_observer=m_mapper->AddObserver(vtkCommand::UpdateShaderEvent,m_callback);
@@ -161,7 +185,6 @@ public:
                     std::uint8_t emptyMask=0;
                     if(!texture->value->Create3DFromRaw(1,1,1,1,VTK_UNSIGNED_CHAR,&emptyMask))return Fail(RenderEffectFailure::TextureFailed,"ROI fallback texture upload failed.");
                     texture->buffers->Resize(0,1);m_texture=std::move(texture);}
-                // 调色板只在 ROI 生效帧绑定，避免与 VTK 复用的 1D 传递函数单元冲突。
                 m_texture->value->Activate();m_bound=true;*m_state={};m_state->isRenderPending=*m_pendingFrames>0;RefreshProgram();return true;
             }
             m_state->stagedRevision=next->version;
@@ -172,8 +195,13 @@ public:
             if(next!=m_data){const auto maximum=vtkTextureObject::GetMaximumTextureSize3D(context);for(int size:next->size)if(size>maximum)return Fail(RenderEffectFailure::ResourceLimit,"ROI volume exceeds the GPU 3D texture extent.");
                 auto texture=std::make_shared<Texture>();texture->context=context;texture->value->SetContext(context);texture->value->SetWrapS(vtkTextureObject::ClampToEdge);texture->value->SetWrapT(vtkTextureObject::ClampToEdge);texture->value->SetWrapR(vtkTextureObject::ClampToEdge);
                 texture->value->SetMinificationFilter(vtkTextureObject::Nearest);texture->value->SetMagnificationFilter(vtkTextureObject::Nearest);
-                texture->buffers->Resize(0,next->mask.size());
-                if(!texture->value->Create3DFromRaw(next->size[0],next->size[1],next->size[2],1,VTK_UNSIGNED_CHAR,const_cast<std::uint8_t*>(next->mask.data())))return Fail(RenderEffectFailure::TextureFailed,"ROI volume texture upload failed.");
+                if(next->isRgba){
+                    texture->buffers->Resize(0,next->rgba.size());
+                    if(!texture->value->Create3DFromRaw(next->size[0],next->size[1],next->size[2],4,VTK_UNSIGNED_CHAR,const_cast<std::uint8_t*>(next->rgba.data())))return Fail(RenderEffectFailure::TextureFailed,"ROI volume texture upload failed.");
+                }else{
+                    texture->buffers->Resize(0,next->mask.size());
+                    if(!texture->value->Create3DFromRaw(next->size[0],next->size[1],next->size[2],1,VTK_UNSIGNED_CHAR,const_cast<std::uint8_t*>(next->mask.data())))return Fail(RenderEffectFailure::TextureFailed,"ROI volume texture upload failed.");
+                }
                 m_texture=std::move(texture);m_data=std::move(next);*m_state={};m_state->status=RenderEffectStatus::Staged;m_state->stagedRevision=m_data->version;
             }
             m_texture->value->Activate();m_bound=true;
@@ -203,7 +231,7 @@ private:
     bool Fail(RenderEffectFailure why,const char* text)noexcept{
         m_state->status=RenderEffectStatus::Failed;m_state->failureReason=why;try{m_state->message=text;}catch(...){m_state->message.clear();}
         if(m_frame)m_frame->failed=true;m_active=false;
-        try{if(m_settingProgram){if(m_program)(void)m_program->SetUniformi("mvvcvtk_roiActive",0);}else RefreshProgram();}catch(...){}
+        try{if(m_settingProgram){if(m_program)(void)m_program->SetUniformi("mvvcvtk_roiMode",0);}else RefreshProgram();}catch(...){}
         return false;
     }
     void RefreshProgram(){if(m_context && m_program){auto* cache=m_context->GetShaderCache();if(cache)SetProgram(cache->ReadyShaderProgram(m_program));}}
@@ -211,12 +239,13 @@ private:
         struct Guard {bool& flag;bool old;explicit Guard(bool& value):flag(value),old(value){flag=true;}~Guard(){flag=old;}} guard(m_settingProgram);
         m_program=program;
         const bool enabled=m_active && m_data && m_texture && m_data->source==m_stamp.dataRevision;
-        const bool accepted=program->SetUniformi("mvvcvtk_roiActive",enabled?1:0);
+        const int mode=enabled?(m_data->isRgba?2:1):0;
+        const bool accepted=program->SetUniformi("mvvcvtk_roiMode",mode);
         if(m_bound && m_texture && !program->SetUniformi("mvvcvtk_roiVolume",m_texture->value->GetTextureUnit())){Fail(RenderEffectFailure::CompileFailed,"ROI volume sampler unavailable.");return;}
         if(enabled){auto matrix=m_data->sourceToTexture; // vtkShaderProgram expects a column-major OpenGL array.
             std::array<float,16> column{};for(int r=0;r<4;++r)for(int c=0;c<4;++c)column[c*4+r]=matrix[r*4+c];
-            if(!accepted || !program->SetUniformi("mvvcvtk_roiVolume",m_texture->value->GetTextureUnit())
-                || !program->SetUniform4fv("mvvcvtk_roiPalette",int(paletteSlotCount),reinterpret_cast<const float(*)[4]>(m_data->palette.data()))
+            const bool palette=mode!=1 || program->SetUniform4fv("mvvcvtk_roiPalette",int(paletteSlotCount),reinterpret_cast<const float(*)[4]>(m_data->palette.data()));
+            if(!accepted || !program->SetUniformi("mvvcvtk_roiVolume",m_texture->value->GetTextureUnit()) || !palette
                 || !program->SetUniformMatrix4x4("mvvcvtk_roiToTexture",column.data())){Fail(RenderEffectFailure::CompileFailed,"ROI volume shader uniforms unavailable.");return;}if(m_frame)m_frame->hasProgram=true;}
     }
     std::shared_ptr<Shared> m_root;RenderEffectTarget m_target;RenderBindingUse m_use;RenderInputStamp m_stamp;std::array<double,16> m_local=roiIdentityMatrix;
