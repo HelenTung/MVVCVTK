@@ -14,6 +14,7 @@
 #include <vtkTransform.h>
 
 #include <vtkBoxRepresentation.h>
+#include "Render/CropWidgetXray.h"
 #include <vtkBoxWidget2.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
@@ -103,7 +104,7 @@ CropBoxWidget::Impl::Impl()
     // 初始化 widget 和 representation；
     // 普通态使用中性色，是因为裁切盒只是空间手柄；只有被 VTK 选中/拖拽时才用高亮色提示交互焦点。
     m_widget = vtkSmartPointer<FeatureSupport::RoutedBoxWidget>::New();
-    m_representation = vtkSmartPointer<vtkBoxRepresentation>::New();
+    m_representation = vtkSmartPointer<CropWidgetXray::BoxRepresentation>::New();
     m_representation->SetPlaceFactor(1.0);
 
     // BOX 裁切只让线框承载交互反馈；

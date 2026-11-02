@@ -12,6 +12,7 @@
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
 #include <vtkImplicitPlaneRepresentation.h>
+#include "Render/CropWidgetXray.h"
 #include <vtkImplicitPlaneWidget2.h>
 #include <vtkMath.h>
 #include <vtkProperty.h>
@@ -102,7 +103,7 @@ CropPlaneWidget::Impl::Impl()
 {
     // 平面 widget 外观固定在控制器内，上层 bridge 只消费 world 中心点/法线。
     m_widget = vtkSmartPointer<FeatureSupport::RoutedPlaneWidget>::New();
-    m_representation = vtkSmartPointer<vtkImplicitPlaneRepresentation>::New();
+    m_representation = vtkSmartPointer<CropWidgetXray::PlaneRepresentation>::New();
     m_representation->SetPlaceFactor(1.0);
     m_representation->DrawPlaneOn();
     m_representation->SetCropPlaneToBoundingBox(false);

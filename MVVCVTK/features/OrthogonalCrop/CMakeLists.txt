@@ -14,6 +14,8 @@ set(MVVCVTK_CROP_SOURCES
     include/Render/CropCylinderVisual.h
     include/Render/CropCurveProjection.h
     include/Render/CropSphereVisual.h
+    include/Render/CropXrayActor.h
+    include/Render/CropWidgetXray.h
     include/Routing/CropRouter.h
     src/Algorithms/CropAlgorithm.cpp
     src/Algorithms/CropGeometry.cpp

@@ -7161,11 +7161,12 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         // 保留体积大于模型本身，预览裁剪后模型仍在，用于观察控件被模型遮挡的段落。
         setText(QStringLiteral("crop-radius"),QString::number(extent[0]*.55,'g',8));
         setText(QStringLiteral("crop-height"),QString::number(extent[2]*.9,'g',8));
-        for(const auto& shape:{QStringLiteral("Sphere"),QStringLiteral("Cylinder"),QStringLiteral("Box")}){
+        for(const auto& shape:{QStringLiteral("Sphere"),QStringLiteral("Cylinder"),QStringLiteral("Box"),QStringLiteral("Plane")}){
             const bool selected=clickButton(QStringLiteral("crop-shape-")+shape);pump(500);
             const bool previewed=clickButton(QStringLiteral("crop-preview"));
             WaitForPumpQuiet(120000);pump(1500);fitCamera();
             capturePose(QStringLiteral("crop-")+shape.toLower()+QStringLiteral("-az000"),0,0);
+            capturePose(QStringLiteral("crop-")+shape.toLower()+QStringLiteral("-az120"),120,15);
             note(QString("CROP shape=%1 selected=%2 preview=%3").arg(shape).arg(selected?1:0).arg(previewed?1:0));
         }
     }
