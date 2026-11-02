@@ -151,7 +151,7 @@ void LogBench(const QString& scenario, const QString& stage,
 // 拖动一次：按下后沿给定屏幕方向正弦移动，最后松开。
 // 盒/平面控件把普通左键映射为 Select（只高亮），必须带 Shift 才是 Translate。
 void DragOnce(QWidget* widget, const QPoint& start, int moveCount, const QPoint& direction,
-    Qt::KeyboardModifiers modifiers)
+    Qt::KeyboardModifiers modifiers, const std::function<void()>& onMidDrag = {})
 {
     widget->setFocus(Qt::OtherFocusReason);
     SendMouse(widget, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton, modifiers);
@@ -176,6 +176,7 @@ void DragOnce(QWidget* widget, const QPoint& start, int moveCount, const QPoint&
         last = next;
         ++sent;
         Pump(8);
+        if (onMidDrag && index == std::max(1, moveCount / 2)) onMidDrag();
         std::cout << "RT_BENCH move i=" << index
                   << " send_us=" << (pumpStartUs - sendStartUs)
                   << " pump_us=" << (NowUs() - pumpStartUs) << std::endl;
@@ -338,7 +339,8 @@ bool RunDragWithCandidates(BenchContext& context, const QString& scenario,
             .arg(start.direction.x()).arg(start.direction.y())
             .arg((start.modifiers & Qt::ShiftModifier) ? 1 : 0));
         context.Screenshot(scenario + "-before");
-        DragOnce(context.view, start.point, context.moveCount, start.direction, start.modifiers);
+        DragOnce(context.view, start.point, context.moveCount, start.direction, start.modifiers,
+            [&context, scenario] { context.Screenshot(scenario + "-during"); });
         LogBench(scenario, "drag-end", QString("candidate=%1").arg(index));
         const bool isChanged = WaitUntil(hasChanged, 30000);
         context.WaitIdle(120000);
