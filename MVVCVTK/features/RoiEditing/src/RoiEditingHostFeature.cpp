@@ -14,6 +14,7 @@
 #include "RoiVolumeEffect.h"
 
 #include <vtkActor.h>
+#include <vtkShaderProperty.h>
 #include <vtkObjectFactory.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkOpenGLActor.h>
@@ -165,7 +166,21 @@ public:
     static RoiFeedbackActor* New();vtkTypeMacro(RoiFeedbackActor,vtkOpenGLActor);
     std::weak_ptr<const void> snapshot;
     std::function<bool(std::shared_ptr<const void>)> pin;
+    // 与 RoiBoundaryActor 相同的置顶策略：边界模式为 AllOnTop 时在覆盖阶段绘制，
+    // 避免稀疏预览/控制点被等值面或体渲染挡住。
+    bool allOnTop=false;
     int RenderOpaqueGeometry(vtkViewport* viewport)override{
+        if(allOnTop)return 0;
+        return RenderPinned(viewport);
+    }
+    int RenderOverlay(vtkViewport* viewport)override{
+        if(!allOnTop)return 0;
+        auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)return 0;
+        auto* gl=window->GetState();vtkOpenGLState::ScopedglDepthMask depth(gl);vtkOpenGLState::ScopedglEnableDisable test(gl,GL_DEPTH_TEST);
+        gl->vtkglDepthMask(GL_FALSE);gl->vtkglDisable(GL_DEPTH_TEST);
+        return RenderPinned(viewport);
+    }
+    int RenderPinned(vtkViewport* viewport){
         try{const auto current=snapshot.lock();if(!current || !pin)return 0;
             struct Use{std::shared_ptr<const void> snapshot;vtkSmartPointer<vtkActor> actor;vtkSmartPointer<vtkMapper> mapper;};
             if(!pin(std::make_shared<Use>(Use{current,this,this->GetMapper()})))return 0;
@@ -200,6 +215,27 @@ public:
     }
 };
 vtkStandardNewMacro(RoiBoundaryActor);
+// 透视遍：与实线 actor 共用 mapper，在覆盖阶段只画被场景深度判定为“更远”的片元
+// （GL_GREATER），并用屏幕空间片元丢弃形成虚线；可见段仍由实线 actor 负责，前后关系不变。
+class RoiXrayActor final:public vtkOpenGLActor {
+public:
+    static RoiXrayActor* New();vtkTypeMacro(RoiXrayActor,vtkOpenGLActor);
+    bool enabled=true;
+    vtkActor* source=nullptr;
+    int RenderOpaqueGeometry(vtkViewport*)override{return 0;}
+    int RenderTranslucentPolygonalGeometry(vtkViewport*)override{return 0;}
+    int RenderOverlay(vtkViewport* viewport)override{
+        if(!enabled || !source || !source->GetVisibility())return 0;
+        auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)return 0;
+        auto* gl=window->GetState();
+        vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
+        vtkOpenGLState::ScopedglDepthMask depthMask(gl);
+        vtkOpenGLState::ScopedglEnableDisable test(gl,GL_DEPTH_TEST);
+        gl->vtkglEnable(GL_DEPTH_TEST);gl->vtkglDepthFunc(GL_GREATER);gl->vtkglDepthMask(GL_FALSE);
+        return this->Superclass::RenderOpaqueGeometry(viewport);
+    }
+};
+vtkStandardNewMacro(RoiXrayActor);
 class RoiOverlay final : public FeatureOverlayBase {
 public:
     explicit RoiOverlay(HostRenderViewRole role)
@@ -236,6 +272,26 @@ public:
             m_frontMapper->SetInputData(m_frontLines);m_backMapper->SetInputData(m_backLines);
             m_frontActor->SetMapper(m_frontMapper);m_backActor->SetMapper(m_backMapper);
             for(auto* actor:{m_frontActor.GetPointer(),m_backActor.GetPointer()}){actor->PickableOff();actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(2);actor->GetProperty()->SetPointSize(5);actor->SetVisibility(false);AttachProp(actor);}
+            // 默认两遍绘制：实线遍保留深度感；透视遍与实线共用 mapper，只在
+            // GL_GREATER 命中（被场景遮挡）的片元处画屏幕空间虚线，颜色稍淡。
+            const auto addXray=[this](RoiXrayActor* actor,vtkActor* source,vtkMapper* mapper,bool dashed){
+                actor->source=source;actor->SetMapper(mapper);actor->PickableOff();
+                actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(1.4f);
+                // 覆盖阶段的 Superclass 绘制要求 actor 视为不透明；虚线由片元丢弃形成。
+                actor->GetProperty()->SetOpacity(1.0);
+                if(dashed){
+                    // 屏幕空间虚线：沿屏幕对角线交替丢弃片元，不依赖已弃用的线型。
+                    auto shader=vtkSmartPointer<vtkShaderProperty>::New();
+                    shader->AddFragmentShaderReplacement("//VTK::Color::Impl",true,
+                        "//VTK::Color::Impl\n  if (fract((gl_FragCoord.x+gl_FragCoord.y)/12.0)>0.5) discard;\n",false);
+                    actor->SetShaderProperty(shader);
+                }
+                AttachProp(actor);
+            };
+            m_xrayMapper->SetInputData(m_xrayLines);
+            addXray(m_xrayActor.GetPointer(),m_frontActor.GetPointer(),m_xrayMapper,true);
+            addXray(m_regionXray.GetPointer(),m_regionActor.GetPointer(),m_regionMapper,true);
+            addXray(m_handleXray.GetPointer(),m_handleActor.GetPointer(),m_handleMapper,false);
         }
     }
     ~RoiOverlay() override {m_projection.SetNotifier({});m_projection.Unbind();RemoveCameraObserver();if(m_renderer)FeatureOverlayBase::DetachRenderer(m_renderer.GetPointer());}
@@ -271,7 +327,9 @@ public:
     void SetCapScheduler(std::function<void(RoiSparseProjection::CapWork)> scheduler){m_projection.SetCapScheduler(std::move(scheduler));}
     void SetBoundaryMode(RoiBoundaryDisplay mode){
         m_boundaryMode=mode;const bool top=mode==RoiBoundaryDisplay::AllOnTop;
-        m_actor->allOnTop=top;m_frontActor->allOnTop=top;m_backActor->allOnTop=top;
+        m_actor->allOnTop=top;m_frontActor->allOnTop=top;m_backActor->allOnTop=top;m_regionActor->allOnTop=top;m_handleActor->allOnTop=top;
+        const bool xray=m_boundaryMode==RoiBoundaryDisplay::Default;
+        m_xrayActor->enabled=xray;m_regionXray->enabled=xray;m_handleXray->enabled=xray;
         SetRegionVisible(true);if(mode==RoiBoundaryDisplay::Off)for(auto& actor:m_sectionActors)if(actor)actor->SetVisibility(false);
         if(m_renderer)m_renderer->Modified();
     }
@@ -349,7 +407,9 @@ public:
     void SetHandles(const RoiPrimitive& primitive,bool visible,std::size_t active=SIZE_MAX){const auto controls=GetControlPoints(primitive);vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> cells;vtkNew<vtkUnsignedCharArray> colours;colours->SetNumberOfComponents(3);
         for(std::size_t i=0;i<controls.size();++i){if(controls.size()>6 && i!=active && i!=0 && i+1!=controls.size() && i*4/controls.size()==(i-1)*4/controls.size())continue;const auto id=points->InsertNextPoint(controls[i].data());cells->InsertNextCell(1,&id);const auto& handleColour=i==active?InteractionTheme::selected:InteractionTheme::unselected;const unsigned char colour[]{static_cast<unsigned char>(std::lround(handleColour[0]*255)),static_cast<unsigned char>(std::lround(handleColour[1]*255)),static_cast<unsigned char>(std::lround(handleColour[2]*255))};colours->InsertNextTypedTuple(colour);}
         m_handles->SetPoints(points);m_handles->SetVerts(cells);m_handles->GetPointData()->SetScalars(colours);m_handleActor->SetVisibility(visible && !controls.empty());}
-    void SetColour(const std::array<double,3>& colour){m_colour=colour;m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_backActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);}
+    void SetColour(const std::array<double,3>& colour){m_colour=colour;m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_backActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);
+        const std::array<double,3> xray{colour[0]*.75,colour[1]*.75,colour[2]*.75};
+        m_xrayActor->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_regionXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_handleXray->GetProperty()->SetColor(colour[0],colour[1],colour[2]);}
     void SetHighlightState(const RoiHighlightState state){
         const auto& colour=state==RoiHighlightState::Selected?InteractionTheme::selected
             :state==RoiHighlightState::Interactive?InteractionTheme::interactive
@@ -487,6 +547,24 @@ private:
         front->Modified();back->Modified();fc->Modified();bc->Modified();
         m_frontLines->SetPoints(front);m_frontLines->SetLines(fc);m_backLines->SetPoints(back);m_backLines->SetLines(bc);
         m_frontLines->SetVerts(vertices);
+        // 透视遍几何是所有边线/点的并集；GL_GREATER 只保留被场景遮挡的片元，
+        // 可见段由实线 actor 负责，因此不会重复描线。
+        {
+            vtkNew<vtkPoints> xrayPoints;xrayPoints->SetDataTypeToDouble();
+            vtkNew<vtkCellArray> xrayLines,xrayVerts;
+            const auto append=[&](vtkPolyData* data,bool isVerts){
+                vtkCellArray* source=isVerts?data->GetVerts():data->GetLines();
+                vtkCellArray* target=isVerts?xrayVerts.GetPointer():xrayLines.GetPointer();
+                source->InitTraversal();vtkIdType count=0;const vtkIdType* ids=nullptr;
+                while(source->GetNextCell(count,ids)){
+                    std::vector<vtkIdType> next(static_cast<std::size_t>(count));
+                    for(vtkIdType i=0;i<count;++i){double point[3];data->GetPoint(ids[i],point);next[static_cast<std::size_t>(i)]=xrayPoints->InsertNextPoint(point);}
+                    target->InsertNextCell(count,next.data());
+                }
+            };
+            append(m_frontLines.GetPointer(),false);append(m_backLines.GetPointer(),false);append(m_frontLines.GetPointer(),true);
+            m_xrayLines->SetPoints(xrayPoints);m_xrayLines->SetLines(xrayLines);m_xrayLines->SetVerts(xrayVerts);m_xrayLines->Modified();
+        }
         vtkNew<vtkDoubleArray> stats;stats->SetName("RoiSparseStats");stats->SetNumberOfComponents(4);
         const double tuple[]{double(m_sparsePrimitive?(primitiveAnalytic?lines.size():m_clippedEdges.size()):m_sparseEdges.size()),double(fc->GetNumberOfCells()+bc->GetNumberOfCells()+vertices->GetNumberOfCells()),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),double(++m_sparseBuilds)};stats->InsertNextTuple(tuple);m_frontLines->GetFieldData()->AddArray(stats);
         m_frontActor->SetVisibility(m_sparseVisible);m_backActor->SetVisibility(m_sparseVisible);
@@ -522,7 +600,7 @@ private:
     std::shared_ptr<RoiPlane> m_currentSlicePlane=std::make_shared<RoiPlane>();
     vtkSmartPointer<vtkPolyData> m_handles=vtkSmartPointer<vtkPolyData>::New();
     vtkSmartPointer<vtkPolyDataMapper> m_handleMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
-    vtkSmartPointer<vtkActor> m_handleActor=vtkSmartPointer<vtkActor>::New();
+    vtkSmartPointer<RoiBoundaryActor> m_handleActor=vtkSmartPointer<RoiBoundaryActor>::New();
     vtkSmartPointer<vtkCubeSource> m_cube=vtkSmartPointer<vtkCubeSource>::New();
     vtkSmartPointer<vtkSphereSource> m_sphere=vtkSmartPointer<vtkSphereSource>::New();
     vtkSmartPointer<vtkCylinderSource> m_cylinder=vtkSmartPointer<vtkCylinderSource>::New();
@@ -536,6 +614,11 @@ private:
     vtkSmartPointer<vtkPolyData> m_sliceClipSurface;
     vtkSmartPointer<vtkPolyDataMapper> m_mapper=vtkSmartPointer<vtkPolyDataMapper>::New();
     vtkSmartPointer<RoiBoundaryActor> m_actor=vtkSmartPointer<RoiBoundaryActor>::New();
+    vtkSmartPointer<vtkPolyData> m_xrayLines=vtkSmartPointer<vtkPolyData>::New();
+    vtkSmartPointer<vtkPolyDataMapper> m_xrayMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
+    vtkSmartPointer<RoiXrayActor> m_xrayActor=vtkSmartPointer<RoiXrayActor>::New();
+    vtkSmartPointer<RoiXrayActor> m_regionXray=vtkSmartPointer<RoiXrayActor>::New();
+    vtkSmartPointer<RoiXrayActor> m_handleXray=vtkSmartPointer<RoiXrayActor>::New();
 };
 }
 
