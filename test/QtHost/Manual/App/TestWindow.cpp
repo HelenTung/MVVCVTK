@@ -6448,6 +6448,97 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(state["formalSource"].toString()));
         }
         logData("END"); shot("surface-global");
+    } else if (chainId == "SC") {
+        // 比例尺截图：显示页默认四视图，抓取窗口自身绘制用于像素测量。
+        ShowPage("display");
+        pump(1500);
+        QElapsedTimer clock; clock.start();
+        while (clock.elapsed() < 1200) pump(50);
+        const auto rulerStates=[&]{
+            QStringList parts;
+            if(auto session=GetSession())for(const auto& state:session->GetRenderViewStates()){
+                parts<<QString("%1=%2/%3px").arg(QString::fromStdString(state.id))
+                    .arg(static_cast<int>(state.rulerState.status)).arg(state.rulerState.lengthPixels,0,'g',5);
+            }
+            return parts.join(",");
+        };
+        grab().save(dir.filePath("scale-display.png"));
+        note("SCALE_SHOT base " + rulerStates());
+        const auto visibleCheck=[](QWidget* root,const QString& name,bool preferChecked)->QCheckBox*{
+            if(!root)return nullptr;
+            QCheckBox* firstVisible=nullptr;
+            for(auto* candidate:root->findChildren<QCheckBox*>(name)){
+                if(!candidate->isVisible())continue;
+                if(!firstVisible)firstVisible=candidate;
+                if(candidate->isChecked()==preferChecked)return candidate;
+            }
+            return firstVisible?firstVisible:root->findChild<QCheckBox*>(name);
+        };
+        if(auto* toggle3d=visibleCheck(ActivePage(),"display-ruler",true)){
+            if(toggle3d->isChecked())toggle3d->click();
+            pump(800);grab().save(dir.filePath("scale-no3d.png"));
+            note("SCALE_SHOT no3d " + rulerStates());
+            if(!toggle3d->isChecked())toggle3d->click();
+            pump(600);
+        }
+        if(auto* toggle2d=visibleCheck(ActivePage(),"display-ruler-2d",true)){
+            if(toggle2d->isChecked())toggle2d->click();
+            pump(800);grab().save(dir.filePath("scale-no2d.png"));
+            note("SCALE_SHOT no2d " + rulerStates());
+        }
+        std::cout << "SCALE_SHOT_DONE" << std::endl;
+    } else if (chainId == "S3") {
+        // ROI 约束 → 表面：按用户方式在表面页选择 ROI，核对请求修订与选区结果。
+        const auto session = GetSession();
+        const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (!session || !descriptor) { note("ROI_AUDIT_NO_INPUT"); return; }
+        const auto centre = [&](int axis) {
+            return descriptor->origin[axis] + (descriptor->dims[axis] - 1) * 0.5 * descriptor->spacing[axis];
+        };
+        const double span = (descriptor->dims[0] - 1) * descriptor->spacing[0];
+        RoiPrimitive box; box.shape = RoiShape::Box;
+        box.localToSource = {span * 0.35, 0, 0, centre(0) + span * 0.25,
+                             0, span * 0.5, 0, centre(1),
+                             0, 0, span * 0.5, centre(2), 0, 0, 0, 1};
+        RoiRequest request; request.action = RoiAction::Create; request.metadata.name = "audit-roi";
+        request.definition = {descriptor->dataRevision, {{RoiNodeKind::Primitive, box}}};
+        const auto roi = session->SetRoi(request);
+        if (!roi.roi) { note("ROI_AUDIT_CREATE_FAILED"); return; }
+        const auto roiRef = GetRefText(roi.roi->revision);
+        note("ROI_AUDIT_CREATE roi=" + roiRef);
+        clickWidget(findChild<QToolButton*>("mode-Surface"));
+        waitPage("surface");
+        pump(600);
+        if (auto* edit = ActivePage() ? ActivePage()->findChild<QLineEdit*>("surface-region") : nullptr) {
+            edit->setText(roiRef);
+            edit->setProperty("refId", roiRef);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+            note("ROI_AUDIT_FIELD roi=" + edit->property("refId").toString());
+        } else {
+            note("ROI_AUDIT_NO_FIELD");
+        }
+        auto* primary = findChild<QPushButton*>("businessPrimary");
+        note(QString("ROI_AUDIT_PRIMARY exists=%1 visible=%2 enabled=%3 action=%4")
+            .arg(primary ? 1 : 0).arg(primary && primary->isVisible() ? 1 : 0)
+            .arg(primary && primary->isEnabled() ? 1 : 0)
+            .arg(primary ? primary->property("businessAction").toString() : QString()));
+        const auto surfaceBefore = recordCount();
+        if (primary && primary->isVisible() && primary->isEnabled()
+            && primary->property("businessAction").toString() == "GlobalAutomatic")
+            clickWidget(primary);
+        else clickWidget(findChild<QPushButton*>("surface-run"));
+        waitBusinessTerminal("SURFACE-ROI", surfaceBefore, 1800000);
+        if (auto* surfacePanel = GetModule("Surface")) {
+            surfacePanel->Observe();
+            const auto state = surfacePanel->GetObservedState();
+            const auto formal = state["formalParameters"].toObject();
+            note(QString("SURFACE_ROI_PROBE roi=%1 requestRoi=%2 objectCount=%3 totalAreaMM2=%4 selectedAreaMM2=%5 selectionMesh=%6 source=%7")
+                .arg(roiRef, formal["analysisRoi"].toString(), state["objectCount"].toVariant().toString())
+                .arg(state["totalSurfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["selectedAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["selectionMesh"].toString(), state["formalSource"].toString()));
+        }
+        logData("END"); shot("surface-roi");
     } else if (chainId == "S2") {
         // 连续两次平面裁切 → 表面：确认第二次基于第一次的结果，业务取最新输入。
         QElapsedTimer cropClock; cropClock.start();

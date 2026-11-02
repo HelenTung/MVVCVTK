@@ -166,8 +166,10 @@ ProtoPageSpec BuildDisplaySpec()
     opacity.maximum = 1;
     auto& planes = AddField(sliceBody, "display-planes", "三维参考平面", "check", "false");
     planes.indent = true;
-    auto& ruler = AddField(sliceBody, "display-ruler", "三维标尺", "check", "true");
+    auto& ruler = AddField(sliceBody, "display-ruler", "显示 3D 比例尺", "check", "true");
     ruler.indent = true;
+    auto& ruler2d = AddField(sliceBody, "display-ruler-2d", "显示 2D 比例尺", "check", "true");
+    ruler2d.indent = true;
     auto& axes3d = AddField(sliceBody, "display-axes", "显示三维坐标轴", "check", "false");
     axes3d.indent = true;
     auto& fit = AddField(sliceBody, "display-fit", "适配三维视图", "button");
@@ -244,7 +246,14 @@ ProtoPageSpec BuildDisplaySpec()
     Bind(groups, "display-gradient-low", "Set", "gradientLower", "number");
     Bind(groups, "display-gradient-high", "Set", "gradientUpper", "number");
     if (auto* field = FindField(groups, "display-planes")) Bind(*field, "Visibility", "planes", "boolAction");
-    if (auto* field = FindField(groups, "display-ruler")) Bind(*field, "Visibility", "ruler", "boolAction");
+    if (auto* field = FindField(groups, "display-ruler")) {
+        Bind(*field, "Visibility", "ruler", "rulerScope");
+        field->bindConstant = "primary-3d";
+    }
+    if (auto* field = FindField(groups, "display-ruler-2d")) {
+        Bind(*field, "Visibility", "ruler", "rulerScope");
+        field->bindConstant = "slices";
+    }
     if (auto* field = FindField(groups, "display-axes")) { Bind(*field, "Set", "axes", "viewAxes"); field->applyOnChange = false; }
     if (auto* field = FindField(groups, "display-fit")) field->bindAction = "Reset";
     Bind(groups, "display-iso", "Set", "iso", "number");

@@ -3499,7 +3499,12 @@ bool AppRuntime::SetStrategyState()
         }
     }
 
-    if (strategyFlags != UpdateFlags::None) SetRulerInput(params, strategyFlags);
+    // 三维等值面策略可能不消费 Visibility；比例尺仍需在勾选变化时立即更新显隐。
+    auto rulerFlags = strategyFlags;
+    const bool rulerVisibilityChanged = m_viewState
+        && m_rulerInput.isVisible != ((m_viewState->GetVisibilityMask() & VisFlags::Ruler) != 0);
+    if (rulerVisibilityChanged) rulerFlags |= UpdateFlags::Visibility;
+    if (rulerFlags != UpdateFlags::None) SetRulerInput(params, rulerFlags);
 
     // Strategy 已消费本次快照，发布本帧 Render 请求；Timer 随后用 ResetDirty() 领取。
     SetDirty();
@@ -3522,9 +3527,8 @@ void AppRuntime::SetRulerInput(const RenderParams& params, const UpdateFlags fla
     if ((flags & UpdateFlags::Transform) != UpdateFlags::None) {
         m_rulerInput.modelToWorld = params.modelMatrix;
     }
-    if ((flags & UpdateFlags::Visibility) != UpdateFlags::None) {
-        m_rulerInput.isVisible = (params.visibilityMask & VisFlags::Ruler) != 0;
-    }
+    // 以视图状态为准；三维策略可能不把最新 visibilityMask 带入本帧参数。
+    if (m_viewState) m_rulerInput.isVisible = (m_viewState->GetVisibilityMask() & VisFlags::Ruler) != 0;
     m_ruler.SetInput(m_rulerInput, m_rulerParams);
 }
 

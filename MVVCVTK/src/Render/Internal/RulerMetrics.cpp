@@ -101,9 +101,9 @@ RulerState RulerMetrics::BuildState(const double mmPerPixel,
     }
     const double pixels = length / mmPerPixel;
     if (!std::isfinite(pixels) || pixels <= 0.0 || pixels > availablePixels) return state;
-    const bool isMicrometer = params.unit == RulerUnit::Micrometer
-        || (params.unit == RulerUnit::Auto && length < 1.0);
-    const double value = length * (isMicrometer ? 1000.0 : 1.0);
+    // 自动模式始终使用模型长度单位（mm），不按量级换成 um/m；只有调用方显式要求 um 才换算。
+    const bool isMicrometer = params.unit == RulerUnit::Micrometer;
+    const double value = isMicrometer ? length * 1000.0 : length;
     std::ostringstream text;
     text.imbue(std::locale::classic());
     if (value < 0.0001 || value >= 1e7) {

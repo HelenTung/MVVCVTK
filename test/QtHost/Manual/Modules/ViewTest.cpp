@@ -39,6 +39,8 @@ bool IsApplicable(HostRenderMode mode, std::uint32_t bit)
     const bool slice = mode == HostRenderMode::SliceTopDown || mode == HostRenderMode::SliceFrontBack || mode == HostRenderMode::SliceLeftRight;
     if (bit == crosshairBit || bit == grayImageBit) return slice;
     if (bit == planesBit) return mode == HostRenderMode::CompositeVolume || mode == HostRenderMode::CompositeIsoSurface;
+    // 比例尺同时适用于三维与三个切片视图。
+    if (bit == rulerBit) return true;
     return !slice;
 }
 std::vector<HostRenderViewState> GetScope(ModulePanel* panel, const QString& scope)

@@ -78,15 +78,14 @@ public:
             state.status = RulerStatus::InvalidTransform; return 0;
         }
         auto* camera = view ? view->GetActiveCamera() : nullptr;
-        if (!camera || !camera->GetParallelProjection()) {
+        if (!camera) {
             state.status = RulerStatus::UnsupportedProjection; return 0;
         }
-        // ExplicitProjectionTransformMatrix 可覆盖 ParallelProjection 标志；必须确认
-        // 实际投影的齐次 w 不依赖 world 位置，才能把一把标尺用于整个平行视平面。
+        // 透视投影下比例只对焦平面成立；仍按焦平面深度反投影计算，平行投影同样适用。
         auto* projection = camera->GetCompositeProjectionTransformMatrix(view->GetTiledAspectRatio(), 0.0, 1.0);
-        if (!projection || projection->GetElement(3,0) != 0.0 || projection->GetElement(3,1) != 0.0
-            || projection->GetElement(3,2) != 0.0 || !std::isfinite(projection->GetElement(3,3))
-            || projection->GetElement(3,3) == 0.0) {
+        if (!projection || !std::isfinite(projection->GetElement(3,0))
+            || !std::isfinite(projection->GetElement(3,1)) || !std::isfinite(projection->GetElement(3,2))
+            || !std::isfinite(projection->GetElement(3,3))) {
             state.status = RulerStatus::UnsupportedProjection; return 0;
         }
         int axis = -1;
