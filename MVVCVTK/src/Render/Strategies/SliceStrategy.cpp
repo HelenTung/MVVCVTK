@@ -442,6 +442,11 @@ protected:
     {
         this->SliceMapper->Delete();
         this->SliceMapper = EffectImageSliceMapper::New();
+        // 显示始终从体数据按屏幕像素全分辨率重采样，不做固定分辨率纹理放大；
+        // 只允许 VTK 在交互帧自动降采样，静止帧恢复 1:1 采样。
+        this->ResampleToScreenPixelsOn();
+        this->SetImageSampleFactor(1);
+        this->SetAutoAdjustImageQuality(1);
         m_maskReslice = vtkSmartPointer<vtkImageReslice>::New();
         m_maskReslice->SetInterpolationModeToNearestNeighbor();
         m_maskReslice->SetOutputScalarType(VTK_UNSIGNED_CHAR);
