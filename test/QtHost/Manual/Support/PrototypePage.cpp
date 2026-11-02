@@ -2178,6 +2178,12 @@ void PrototypePage::InvalidateCropStage()
 bool PrototypePage::SendCropPreview()
 {
     if (!m_panel) return false;
+    // 预热未完成时用户点了预览：把这次点击排到预热之后，按钮始终可点，
+    // 预热本身只是后台优化，失败也会在放弃时立即放行。
+    if (GetPageId() == "crop" && !m_cropWarmDone) {
+        m_cropPreviewWarmPending = true;
+        return true;
+    }
     const auto valueOf = [this](const QString& id) -> QJsonValue {
         for (const auto& group : m_spec.groups)
             for (const auto& field : group.fields) {
@@ -4426,5 +4432,50 @@ void PrototypePage::showEvent(QShowEvent* event)
     QWidget::showEvent(event);
     if (m_panel) m_panel->Observe();
     Refresh();
+    // 进入裁切页时后台预热裁切文档与控件/视图绑定：首次预览不再承担
+    // 冷启动的文档创建与首帧同步（球/圆柱冷启动会长时间停在“请等待”）。
+    // Start 在视图收口期间会被拒绝，预热同样按 500 ms 重试直到文档建立。
+    if (GetPageId() == "crop" && m_panel && !m_cropWarmed) {
+        m_cropWarmed = true;
+        auto tries = std::make_shared<int>(0);
+        auto tryWarm = std::make_shared<std::function<void()>>();
+        *tryWarm = [this, tries, tryWarm] {
+            if (!m_panel || ++*tries > 60) {
+                // 放弃预热也放行排队的预览点击，退回原有“创建失败再重试”的路径。
+                m_cropWarmDone = true;
+                UpdateFooterState();
+                if (m_cropPreviewWarmPending) {
+                    m_cropPreviewWarmPending = false;
+                    SendCropPreview();
+                }
+                return;
+            }
+            try {
+                m_panel->SendAction("Start",
+                    QJsonObject{{"shape", "Box"}, {"removalMode", "KeepInside"}},
+                    [this, tries, tryWarm](const QString& status, const QJsonObject& result) {
+                        std::cout << "CROP_WARM try=" << *tries << " status=" << status.toStdString()
+                                  << " message=" << result.value("message").toString().toStdString()
+                                  << std::endl;
+                        if (status == "Succeeded") {
+                            m_cropWarmDone = true;
+                            UpdateFooterState();
+                            if (m_cropPreviewWarmPending) {
+                                m_cropPreviewWarmPending = false;
+                                SendCropPreview();
+                            }
+                            return;
+                        }
+                        // 进入页面时源数据可能尚未就绪（“请先加载输入数据”），与收口等待
+                        // 一样按固定间隔重试，直到文档真正建立；失败也重试，避免一次
+                        // 瞬时拒绝让预热失效。
+                        QTimer::singleShot(500, this, [tryWarm] { (*tryWarm)(); });
+                    });
+            }
+            catch (...) {}
+        };
+        QTimer::singleShot(0, this, [tryWarm] { (*tryWarm)(); });
+        UpdateFooterState();
+    }
 }
 }
