@@ -6250,6 +6250,168 @@ void TestWindow::RunRoiColorStates(const QString& outputDir)
     note(QString("ROI_COLOR_STATE hasDraft=%1 isDragging=%2")
         .arg(feature->GetState().hasDraft?1:0).arg(feature->GetState().isDragging?1:0));
     std::cout << "ROI_COLOR_STATES_DONE" << std::endl;
+// 测试钩子：ROI 遮挡证据。经既有 Begin/SetDraft/Commit 动作建立内部盒与包裹盒，
+// 再按相机方位切换等值面/体渲染并导出三维视图、切片视图与整窗截图。
+// 只读取会话描述符并使用显示页现有模式按钮，不改业务状态。
+void TestWindow::RunOcclusionEvidence(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    const auto note=[&](const QString& text){
+        lines<<text;std::cout<<"OCCLUSION "<<text.toStdString()<<std::endl;
+    };
+    const auto flush=[&]{
+        QFile file(dir.filePath("occlusion.log"));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");
+            stream<<lines.join('\n')<<'\n';
+        }
+    };
+    const auto pump=[&](int milliseconds){
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<milliseconds){
+            QCoreApplication::processEvents(QEventLoop::AllEvents,20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitFor=[&](const std::function<bool()>& predicate,int timeoutMs){
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<timeoutMs){
+            QCoreApplication::processEvents(QEventLoop::AllEvents,20);
+            if(predicate())return true;
+            QThread::msleep(20);
+        }
+        return false;
+    };
+    auto* roi=GetModule("Roi");
+    auto session=GetSession();
+    const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    if(!roi||!session||!input){
+        note("SETUP failed module/session/input");flush();m_stateReady=true;
+        std::cout<<"OCCLUSION_DONE"<<std::endl;return;
+    }
+    // 四视图布局：三维遮挡证据与二维截面同时可见。
+    SetViewLayout(0);pump(800);
+    std::array<double,3> middle{},extent{};
+    for(int axis=0;axis<3;++axis){
+        const double low=input->origin[axis]+input->extent[2*axis]*input->spacing[axis];
+        const double high=input->origin[axis]+input->extent[2*axis+1]*input->spacing[axis];
+        middle[axis]=(low+high)*.5;extent[axis]=high-low;
+    }
+    note(QString("SOURCE extent=%1,%2,%3 center=%4,%5,%6")
+        .arg(extent[0],0,'g',8).arg(extent[1],0,'g',8).arg(extent[2],0,'g',8)
+        .arg(middle[0],0,'g',8).arg(middle[1],0,'g',8).arg(middle[2],0,'g',8));
+    const auto createBox=[&](const QString& name,double fraction)->bool{
+        const auto before=session->GetRoiDescriptors().size();
+        roi->SendAction("Begin",{{"shape","Box"},{"name",name},{"group","遮挡证据"},{"description",""}});
+        pump(700);
+        const std::array<double,3> size{fraction*extent[0],fraction*extent[1],fraction*extent[2]};
+        const QJsonObject patch{{"shape","Box"},{"centerMM",GetValues(middle)},{"sizeMM",GetValues(size)},
+            {"selectionMode","Replace"},{"outputMode","CreateNew"},
+            {"name",name},{"group","遮挡证据"},{"description",""}};
+        // Commit 读取表单当前值；先写回表单，再提交同一几何。
+        roi->SetParameterPatch("SetDraft",patch);
+        roi->SendAction("SetDraft",patch);
+        pump(900);
+        roi->SendAction("Commit",{});
+        const bool committed=waitFor([&]{return session->GetRoiDescriptors().size()>before;},60000);
+        note(QString("ROI name=%1 fraction=%2 committed=%3").arg(name).arg(fraction).arg(committed?1:0));
+        return committed;
+    };
+    const bool inside=createBox(QStringLiteral("遮挡内部"),0.20);
+    const bool shell=createBox(QStringLiteral("遮挡包裹"),0.80);
+    note(QString("ROI inside=%1 shell=%2").arg(inside?1:0).arg(shell?1:0));
+    // 显式使用默认边界显示，确保证据对应“两遍绘制”的默认项。
+    QString insideRef,shellRef;
+    for(const auto& descriptor:session->GetRoiDescriptors()){
+        const auto name=QString::fromStdString(descriptor.metadata.name);
+        if(name!=QStringLiteral("遮挡内部")&&name!=QStringLiteral("遮挡包裹"))continue;
+        if(name==QStringLiteral("遮挡内部"))insideRef=GetRefText(descriptor.revision);
+        else shellRef=GetRefText(descriptor.revision);
+        roi->SendAction("SetPresentation",{{"roi",GetRefText(descriptor.revision)},{"volumeEnabled",false},
+            {"roiColour",QJsonArray{1.,.7,.15}},{"roiOpacity",1.},{"boundaryDisplay","Default"}});
+        pump(400);
+    }
+    auto* renderer=m_views.empty()?nullptr:m_views[0].window->GetRenderers()->GetFirstRenderer();
+    auto* camera=renderer?renderer->GetActiveCamera():nullptr;
+    vtkSmartPointer<vtkCamera> saved=vtkSmartPointer<vtkCamera>::New();
+    if(camera)saved->DeepCopy(camera);
+    const auto capturePose=[&](const QString& name,int azimuth,int elevation){
+        pump(400);
+        if(camera&&saved){
+            camera->DeepCopy(saved);camera->Azimuth(azimuth);camera->Elevation(elevation);
+            camera->OrthogonalizeViewUp();
+        }
+        if(renderer){
+            renderer->ResetCameraClippingRange();
+            m_views[0].window->Render();
+        }
+        // 不在取景后继续泵事件：宿主的下一次视图事务会重置相机。
+        const QImage view=m_views[0].widget->grabFramebuffer();
+        view.save(dir.filePath(name+".png"));
+        const QImage window=grab().toImage();
+        window.save(dir.filePath(name+"-window.png"));
+        for(int index=1;index<static_cast<int>(m_views.size());++index){
+            const QImage slice=m_views[index].widget->grabFramebuffer();
+            slice.save(dir.filePath(name+"-slice"+QString::number(index)+".png"));
+        }
+        double position[3]{},focal[3]{};
+        if(camera){camera->GetPosition(position);camera->GetFocalPoint(focal);}
+        note(QString("SHOT %1 view=%2x%3 window=%4x%5 camera=%6,%7,%8 focus=%9,%10,%11")
+            .arg(name).arg(view.width()).arg(view.height()).arg(window.width()).arg(window.height())
+            .arg(position[0],0,'g',6).arg(position[1],0,'g',6).arg(position[2],0,'g',6)
+            .arg(focal[0],0,'g',6).arg(focal[1],0,'g',6).arg(focal[2],0,'g',6));
+    };
+    const auto setMode=[&](const QString& id){
+        auto* button=findChild<QAbstractButton*>(id);
+        if(!button)return false;
+        if(!button->isChecked())button->click();
+        return true;
+    };
+    // 每种三维呈现方式切换后按实际可见图元重新取景；否则相机停在默认 2 mm 距离，
+    // 证据图只会拍进模型内部。取景结果同时作为后续方位旋转的基准。
+    const auto fitCamera=[&]{
+        if(!renderer||!camera)return;
+        renderer->ResetCamera();
+        // 统一取斜前上方视角：只看距离会让上次方位残留到体渲染证据。
+        double focal[3]{};
+        camera->GetFocalPoint(focal);
+        const double distance=camera->GetDistance();
+        const std::array<double,3> direction{0.85,-0.85,0.6};
+        camera->SetPosition(focal[0]+direction[0]*distance,focal[1]+direction[1]*distance,focal[2]+direction[2]*distance);
+        camera->SetViewUp(0,0,1);
+        camera->OrthogonalizeViewUp();
+        saved->DeepCopy(camera);
+        renderer->ResetCameraClippingRange();
+        m_views[0].window->Render();
+        pump(200);
+    };
+    note(QString("MODE isosurface=%1").arg(setMode(QStringLiteral("display-mode-IsoSurface"))?1:0));
+    WaitForPumpQuiet(120000);fitCamera();
+    capturePose(QStringLiteral("iso-az000"),0,0);
+    capturePose(QStringLiteral("iso-az120"),120,15);
+    capturePose(QStringLiteral("iso-az240"),240,15);
+    // 隔离单个 ROI：包裹盒的边线投影会盖住内部盒的透视效果。
+    if(!shellRef.isEmpty()){
+        roi->SendAction("Visibility",{{"isVisible",false},{"roi",shellRef}});pump(700);
+        capturePose(QStringLiteral("iso-inside-only"),0,0);
+        roi->SendAction("Visibility",{{"isVisible",true},{"roi",shellRef}});pump(500);
+    }
+    if(!insideRef.isEmpty()){
+        roi->SendAction("Visibility",{{"isVisible",false},{"roi",insideRef}});pump(700);
+        capturePose(QStringLiteral("iso-shell-only"),0,0);
+        roi->SendAction("Visibility",{{"isVisible",true},{"roi",insideRef}});pump(500);
+    }
+    note(QString("MODE volume=%1").arg(setMode(QStringLiteral("display-mode-Volume"))?1:0));
+    // 体渲染 LOD 由后台分块准备；静默不等于首帧到齐，固定留出整卷准备时间。
+    WaitForPumpQuiet(120000);pump(25000);fitCamera();
+    capturePose(QStringLiteral("volume-az000"),0,0);
+    capturePose(QStringLiteral("volume-az180"),180,0);
+    if(m_transferEditor)m_transferEditor->hide();
+    flush();
+    m_stateReady=true;
+    std::cout<<"OCCLUSION_DONE"<<std::endl;
 }
 
 // 测试钩子：ROI 编辑保存、并/交/差、形态学膨胀/腐蚀的进程内点击闭环。
