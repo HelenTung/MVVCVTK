@@ -25,12 +25,36 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <thread>
 #include <utility>
+
+namespace {
+// 交互计时：仅 MVVCVTK_INTERACTION_TIMING 置位时输出。
+bool GetVolumeTimingOn()
+{
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t size = 0;
+    const bool isOn = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0
+        && value != nullptr && *value != '\0';
+    std::free(value);
+    return isOn;
+#else
+    return std::getenv("MVVCVTK_INTERACTION_TIMING") != nullptr;
+#endif
+}
+std::uint64_t GetVolumeNowUs()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -1945,6 +1969,16 @@ bool VolumeStrategy::SetVisualState(
         isPipelineSet = m_mapper
             && m_mapper->SetPreviewUse(nextInteracting);
         m_transition.stats.isPreview = nextInteracting;
+        if (GetVolumeTimingOn()) {
+            const auto profile = m_lodController->GetProfile();
+            std::cout << "RT_QUALITY t_us=" << GetVolumeNowUs()
+                      << " preview=" << (nextInteracting ? 1 : 0)
+                      << " image_distance=" << (nextInteracting ? profile.previewImageDistance : 1.0)
+                      << " ray_factor=" << (nextInteracting ? profile.previewRayFactor : profile.stillRayStepFactor)
+                      << " dimensions=" << profile.outputDimensions[0] << 'x'
+                      << profile.outputDimensions[1] << 'x' << profile.outputDimensions[2]
+                      << std::endl;
+        }
     }
     if (!isPipelineSet) {
         m_quality = oldQuality;

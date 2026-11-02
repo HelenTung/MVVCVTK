@@ -1,5 +1,6 @@
 // 测试用途：启动交互式功能手动测试窗口；自动回归由独立自动化项目执行。
 #include "App/TestWindow.h"
+#include "App/RenderBench.h"
 #include "Support/BusinessStatistics.h"
 #include "Support/Version.h"
 #include "Support/WorkbenchStyle.h"
@@ -580,6 +581,8 @@ int main(int argc, char* argv[])
     parser.addOption({"chain-id", "组合链编号 C1..C12", "id"});
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"render-bench", "整卷裁切/ROI 拖动渲染基准（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"render-bench-moves", "每个拖动场景的移动事件数（测试钩子）", "count", "100"});
     parser.addOption({"grab-window", "截图只抓窗口自身绘制（测试钩子；无原生视窗时需要）"});
     parser.addOption({"screenshot-focus", "截图前把该 objectName 滚动到参数区可见位置（测试钩子）", "name"});
     parser.addOption({"interact", "截图前模拟一次交互（测试钩子：slice-layer/slice-invalid/iso-outside/pose-edit）", "name"});
@@ -629,6 +632,9 @@ int main(int argc, char* argv[])
         const auto chainId = parser.value("chain-id");
         const auto roiShapes = parser.value("roi-shapes");
         const auto roiEditOp = parser.value("roi-editop");
+        const auto renderBench = parser.value("render-bench");
+        bool benchMovesValid = false;
+        const int renderBenchMoves = std::max(1, parser.value("render-bench-moves").toInt(&benchMovesValid));
         // 数值列表按逗号/空白拆分；数量不符时留空，由读取器按原有缺省处理。
         const auto numberList = [](const QString& raw) {
             QJsonArray values;
@@ -663,7 +669,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-            QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection] {
+            QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiEditOp, renderBench, renderBenchMoves, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
@@ -672,7 +678,7 @@ int main(int argc, char* argv[])
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiEditOp.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiEditOp.isEmpty() || !renderBench.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -683,7 +689,8 @@ int main(int argc, char* argv[])
                         else if (!clickChain2.isEmpty()) window.RunClickChain2(clickChain2);
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
                         else if (!roiShapes.isEmpty()) window.RunRoiShapes(roiShapes);
-                        else window.RunRoiEditOp(roiEditOp);
+                        else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
+                        else RunRenderBench(window, renderBench, renderBenchMoves);
                         std::cout << "CHAIN_DONE_WAIT" << std::endl;
                         QCoreApplication::quit();
                     }

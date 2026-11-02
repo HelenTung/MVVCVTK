@@ -19,8 +19,34 @@
 #include <vtkSmartPointer.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include <memory>
 #include <utility>
+
+namespace {
+// 交互计时：仅 MVVCVTK_INTERACTION_TIMING 置位时输出。
+bool GetCropPlaneTimingOn()
+{
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t size = 0;
+    const bool isOn = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0
+        && value != nullptr && *value != '\0';
+    std::free(value);
+    return isOn;
+#else
+    return std::getenv("MVVCVTK_INTERACTION_TIMING") != nullptr;
+#endif
+}
+std::uint64_t GetCropPlaneNowUs()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
 
 static constexpr double kPlaneWidgetNormalEpsilon = 1e-8;
 static constexpr double kPlaneColorRed = 0.1;
@@ -339,10 +365,18 @@ void CropPlaneWidget::Impl::OnWidgetEvent(unsigned long eventId)
     m_currentWorldOrigin = worldOrigin;
     m_currentWorldNormal = worldNormal;
     if (m_planeCallback) {
+        const bool isTimingOn = GetCropPlaneTimingOn();
+        const std::uint64_t startUs = isTimingOn ? GetCropPlaneNowUs() : 0;
+        const auto phase = GetEventPhase(eventId);
         m_planeCallback(
             m_currentWorldOrigin,
             m_currentWorldNormal,
-            GetEventPhase(eventId));
+            phase);
+        if (isTimingOn) {
+            std::cout << "RT_EVENT src=crop shape=Plane t_us=" << startUs
+                      << " cb_us=" << (GetCropPlaneNowUs() - startUs)
+                      << " phase=" << static_cast<int>(phase) << std::endl;
+        }
     }
 }
 

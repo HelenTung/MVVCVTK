@@ -23,8 +23,34 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkSmartPointer.h>
 
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include <memory>
 #include <utility>
+
+namespace {
+// 交互计时：仅 MVVCVTK_INTERACTION_TIMING 置位时输出，生产路径无副作用。
+bool GetCropWidgetTimingOn()
+{
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t size = 0;
+    const bool isOn = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0
+        && value != nullptr && *value != '\0';
+    std::free(value);
+    return isOn;
+#else
+    return std::getenv("MVVCVTK_INTERACTION_TIMING") != nullptr;
+#endif
+}
+std::uint64_t GetCropWidgetNowUs()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
 
 static constexpr double kBoxOutlineNormalRed = 0.74;
 static constexpr double kBoxOutlineNormalGreen = 0.80;
@@ -382,7 +408,14 @@ void CropBoxWidget::Impl::OnWidgetEvent(unsigned long eventId)
     if (m_boundsCallback) {
         // 这里不做任何 preview / 算法调用，只把纯状态变化上抛给交互桥。
         // 因此 dragging 与 released 的不同处理策略，完全由桥接层决定。
+        const bool isTimingOn = GetCropWidgetTimingOn();
+        const std::uint64_t startUs = isTimingOn ? GetCropWidgetNowUs() : 0;
         m_boundsCallback(m_currentWorldBounds, interactionPhase);
+        if (isTimingOn) {
+            std::cout << "RT_EVENT src=crop shape=Box t_us=" << startUs
+                      << " cb_us=" << (GetCropWidgetNowUs() - startUs)
+                      << " phase=" << static_cast<int>(interactionPhase) << std::endl;
+        }
     }
 }
 

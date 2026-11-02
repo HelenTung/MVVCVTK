@@ -6,8 +6,32 @@
 #include <QMetaObject>
 #include <QElapsedTimer>
 #include <cstdio>
+#include <cstdlib>
+#include <iostream>
 
 namespace Manual {
+namespace {
+// 交互计时以环境变量开关；关闭时不进入任何字符串/时钟路径。
+bool GetInteractionTimingOn()
+{
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t size = 0;
+    const bool isOn = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0
+        && value != nullptr && *value != '\0';
+    std::free(value);
+    return isOn;
+#else
+    return std::getenv("MVVCVTK_INTERACTION_TIMING") != nullptr;
+#endif
+}
+std::uint64_t GetSteadyNowUs()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
 QtHostPump::QtHostPump(QObject* parent) : QObject(parent), m_signal(std::make_shared<Signal>())
 {
     m_signal->receiver = QCoreApplication::instance();
@@ -49,9 +73,19 @@ void QtHostPump::SendUpdates()
     const auto session = m_session.lock();
     if (!session || m_signal->isStopped.load()) return;
     if(onPhaseStarting)onPhaseStarting("Host.Update");
+    const bool isTimingOn = GetInteractionTimingOn();
+    const std::uint64_t updateStartUs = isTimingOn ? GetSteadyNowUs() : 0;
     QElapsedTimer clock; clock.start();
     const auto update = session->SendUpdates();
     if (onTiming) onTiming("Host.Update", clock.nsecsElapsed());
+    if (isTimingOn) {
+        const std::uint64_t updateEndUs = GetSteadyNowUs();
+        std::cout << "RT_UPDATE t_start_us=" << updateStartUs
+                  << " t_end_us=" << updateEndUs
+                  << " wall_us=" << (updateEndUs - updateStartUs)
+                  << " status=" << static_cast<int>(update.status)
+                  << " dirty_views=" << update.renderViewIds.size() << std::endl;
+    }
     ++m_updateCount;
     if (update.status == HostUpdateStatus::Failed) {
         ++m_updateFailures; ++m_pendingUpdateFailures;
@@ -98,9 +132,25 @@ void QtHostPump::SendRender()
     for (const auto& id : m_pending) if (getVisible && getVisible(id)) request.viewIds.push_back(id);
     if (request.viewIds.empty()) return;
     if(onPhaseStarting)onPhaseStarting("Host.Render");
+    const bool isTimingOn = GetInteractionTimingOn();
+    static std::uint64_t s_lastFrameEndUs = 0;
+    const std::uint64_t frameStartUs = isTimingOn ? GetSteadyNowUs() : 0;
     QElapsedTimer clock; clock.start();
     const auto result = session->SendRender(request);
     if (onTiming) onTiming("Host.Render", clock.nsecsElapsed());
+    if (isTimingOn) {
+        const std::uint64_t frameEndUs = GetSteadyNowUs();
+        std::cout << "RT_FRAME t_start_us=" << frameStartUs
+                  << " t_end_us=" << frameEndUs
+                  << " wall_us=" << (frameEndUs - frameStartUs)
+                  << " gap_us=" << (s_lastFrameEndUs ? frameStartUs - s_lastFrameEndUs : 0);
+        for (const auto& view : result.views) {
+            std::cout << " " << view.viewId << ':' << static_cast<int>(view.status)
+                      << ':' << view.durationUs;
+        }
+        std::cout << std::endl;
+        s_lastFrameEndUs = frameEndUs;
+    }
     ++m_renderCount;
     m_nextFrame = now + std::chrono::milliseconds(33);
     bool wasRendered = false;
