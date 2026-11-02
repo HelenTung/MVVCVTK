@@ -6250,6 +6250,7 @@ void TestWindow::RunRoiColorStates(const QString& outputDir)
     note(QString("ROI_COLOR_STATE hasDraft=%1 isDragging=%2")
         .arg(feature->GetState().hasDraft?1:0).arg(feature->GetState().isDragging?1:0));
     std::cout << "ROI_COLOR_STATES_DONE" << std::endl;
+}
 // 测试钩子：ROI 遮挡证据。经既有 Begin/SetDraft/Commit 动作建立内部盒与包裹盒，
 // 再按相机方位切换等值面/体渲染并导出三维视图、切片视图与整窗截图。
 // 只读取会话描述符并使用显示页现有模式按钮，不改业务状态。
@@ -6402,6 +6403,32 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         roi->SendAction("Visibility",{{"isVisible",false},{"roi",insideRef}});pump(700);
         capturePose(QStringLiteral("iso-shell-only"),0,0);
         roi->SendAction("Visibility",{{"isVisible",true},{"roi",insideRef}});pump(500);
+    }
+    // 裁切控件证据：球/圆柱/盒依次预览，沿用同一相机方位；盒在三维无独立轮廓，
+    // 仍保留截图用于对照。预览与参数都走裁切页现有控件。
+    if(auto* page=GetPageWidget("crop")){
+        ShowPage("crop");pump(900);
+        const auto setVector=[&](const QString& id,const std::array<double,3>& values){
+            for(int axis=0;axis<3;++axis)if(auto* edit=page->findChild<QLineEdit*>(QString("%1-%2").arg(id).arg(axis))){
+                edit->setText(QString::number(values[axis],'g',10));QMetaObject::invokeMethod(edit,"editingFinished");}
+        };
+        const auto setText=[&](const QString& id,const QString& value){
+            if(auto* edit=page->findChild<QLineEdit*>(id)){edit->setText(value);QMetaObject::invokeMethod(edit,"editingFinished");}
+        };
+        const auto clickButton=[&](const QString& id){
+            if(auto* button=page->findChild<QAbstractButton*>(id)){button->click();return true;}return false;
+        };
+        setVector(QStringLiteral("crop-center"),middle);
+        // 保留体积大于模型本身，预览裁剪后模型仍在，用于观察控件被模型遮挡的段落。
+        setText(QStringLiteral("crop-radius"),QString::number(extent[0]*.55,'g',8));
+        setText(QStringLiteral("crop-height"),QString::number(extent[2]*.9,'g',8));
+        for(const auto& shape:{QStringLiteral("Sphere"),QStringLiteral("Cylinder"),QStringLiteral("Box")}){
+            const bool selected=clickButton(QStringLiteral("crop-shape-")+shape);pump(500);
+            const bool previewed=clickButton(QStringLiteral("crop-preview"));
+            WaitForPumpQuiet(120000);pump(1500);fitCamera();
+            capturePose(QStringLiteral("crop-")+shape.toLower()+QStringLiteral("-az000"),0,0);
+            note(QString("CROP shape=%1 selected=%2 preview=%3").arg(shape).arg(selected?1:0).arg(previewed?1:0));
+        }
     }
     note(QString("MODE volume=%1").arg(setMode(QStringLiteral("display-mode-Volume"))?1:0));
     // 体渲染 LOD 由后台分块准备；静默不等于首帧到齐，固定留出整卷准备时间。
