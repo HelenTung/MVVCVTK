@@ -281,6 +281,8 @@ private:
     // 预览的 Start/AppendExact 在视图收口期间同样会被拒绝；自动重试并阻止重复点击。
     bool m_cropPreviewing = false;
     bool m_cropWarmed = false;
+    // 预热完成前到来的预览点击只排队一次，预热成功或放弃后立即放行。
+    bool m_cropPreviewWarmPending = false;
     // 预热建立裁切文档前预览按钮保持禁用，避免用户（或基准）在应用尚未就绪时
     // 触发一次必然要等文档创建的预览。预热放弃时置位，退回原有重试路径。
     bool m_cropWarmDone = false;

@@ -1794,9 +1794,9 @@ void PrototypePage::UpdateFooterState()
     // 裁切：确认按钮只在预览节点生成后可用，保存 ROI 只在结果发布后可用。
     if (m_spec.id == "crop") {
         if (auto* item = m_footerButtons.value("crop-preview")) {
-            item->setEnabled(!m_cropPreviewing && m_cropWarmDone);
-            item->setToolTip(m_cropPreviewing ? QString("正在创建裁切预览…")
-                : (m_cropWarmDone ? QString() : QString("正在准备裁切文档…")));
+            // 预热只是后台优化：按钮始终可点，预热完成前的点击排队，不放宽也不拦截。
+            item->setEnabled(!m_cropPreviewing);
+            item->setToolTip(m_cropPreviewing ? QString("正在创建裁切预览…") : QString());
         }
         if (auto* item = m_footerButtons.value("crop-build")) {
             item->setEnabled(m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
