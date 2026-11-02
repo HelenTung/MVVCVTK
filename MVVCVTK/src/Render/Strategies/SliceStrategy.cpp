@@ -345,6 +345,10 @@ public:
         vtkRenderer* renderer,
         vtkImageSlice* prop) override
     {
+        // 背景色随渲染器同步：数据框外的填充色与视口一致，避免出现另一块底色。
+        if (renderer && prop) {
+            prop->GetProperty()->SetBackingColor(renderer->GetBackground());
+        }
         if (!m_validityMask) {
             this->Superclass::Render(renderer, prop);
             return;
@@ -423,11 +427,8 @@ public:
         sliceMapper->SetBorder(
             this->Border
             || this->InternalResampleToScreenPixels);
-        sliceMapper->SetBackground(
-            this->Background
-            && !(this->SliceFacesCamera
-                && this->InternalResampleToScreenPixels
-                && !this->SeparateWindowLevelOperation));
+        // 数据框外填充与视口一致的背景色（AttachRenderer 已同步颜色），避免出现黑框。
+        sliceMapper->SetBackground(true);
         sliceMapper->SetDisplayExtent(
             this->ImageReslice->GetOutputExtent());
         sliceMapper->SetNumberOfThreads(
@@ -730,6 +731,10 @@ bool SliceStrategy::GetMaskWorkingPixelsValid() const
 void SliceStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> ren) {
     BaseVisualStrategy::AttachRenderer(ren); //
     m_renderer = ren;
+    // 数据框外沿用视口背景色，切片范围内的背景峰也映射到同一灰度，消除矩形边界。
+    if (m_slice && ren) {
+        m_slice->GetProperty()->SetBackingColor(ren->GetBackground());
+    }
 }
 
 void SliceStrategy::SetCrosshair(const double focusWorld[3],

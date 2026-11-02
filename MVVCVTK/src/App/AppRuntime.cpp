@@ -1,5 +1,32 @@
 #include "AppRuntime.h"
 
+namespace {
+// 默认灰度映射：背景峰落到视口背景亮度，材料峰落到 80% 亮度，
+// 材料以上的高值留出余量，避免纯黑框和材料饱和截断。
+constexpr double kMaterialDisplayFraction = 0.80;
+
+std::optional<WindowLevelParams> MakePeakWindowLevel(
+    const double background,
+    const double material,
+    const double backgroundFraction)
+{
+    const double span = material - background;
+    const double lowFraction =
+        std::clamp(backgroundFraction, 0.02, 0.30);
+    if (!std::isfinite(span) || span <= 0.0
+        || lowFraction >= kMaterialDisplayFraction) {
+        return std::nullopt;
+    }
+    const double width =
+        span / (kMaterialDisplayFraction - lowFraction);
+    const double center = background + width * (0.5 - lowFraction);
+    if (!std::isfinite(width) || !std::isfinite(center)) {
+        return std::nullopt;
+    }
+    return WindowLevelParams{width, center};
+}
+}
+
 AppRuntime::AppRuntime(AppServiceArgs args)
     : m_dataManager(std::move(args.dataManager))
     , m_histogram(args.histogram
@@ -1131,19 +1158,24 @@ bool AppRuntime::ResetWindowLevel()
     if (!m_sharedState || !m_viewState) return false;
     auto windowLevel = GetAutoWindowLevel(
         m_sharedState->GetScalarRange());
-    // 背景/材料峰结果对应当前显示输入时，重置也按峰间范围恢复默认窗宽窗位。
-    if (windowLevel && GetIsOwnerThread() && m_renderSnapshot
+    // 背景/材料峰结果对应当前显示输入时，重置也恢复峰到灰度的默认映射。
+    const bool peakBased = windowLevel && GetIsOwnerThread() && m_renderSnapshot
         && m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
         && GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)
         && m_autoDisplayDefaults->backgroundValue
-        && m_autoDisplayDefaults->materialValue) {
-        const double width = *m_autoDisplayDefaults->materialValue
-            - *m_autoDisplayDefaults->backgroundValue;
-        if (std::isfinite(width) && width > 0.0)
-            windowLevel->windowWidth = width;
+        && m_autoDisplayDefaults->materialValue;
+    if (peakBased) {
+        if (const auto peakLevel = MakePeakWindowLevel(
+                *m_autoDisplayDefaults->backgroundValue,
+                *m_autoDisplayDefaults->materialValue,
+                GetViewportBackgroundFraction())) {
+            windowLevel = peakLevel;
+        }
     }
     // Data.Select 可已更新共享范围，而当前 View 仍显示旧输入；不能拼接两源参数。
-    if (GetIsOwnerThread() && windowLevel && m_renderSnapshot && m_renderSnapshot->data
+    // 峰映射已确定窗位，只有回退全范围时才把窗位拉到自动 ISO。
+    if (!peakBased && GetIsOwnerThread() && windowLevel
+        && m_renderSnapshot && m_renderSnapshot->data
         && m_sharedState->GetDataRevision() == m_renderSnapshot->data->self) {
         if (const auto iso = GetAutoDisplayIso(m_renderSnapshot))
             windowLevel->windowCenter = *iso;
@@ -1832,22 +1864,33 @@ std::optional<WindowLevelParams> AppRuntime::GetAutoDisplayWindowLevel(
     const VtkRenderInputSnapshot& snapshot,
     const std::array<double, 2>& scalarRange) const
 {
-    // 背景/材料峰可用时，默认窗宽窗位取峰间范围：空气与视口背景接近黑，
-    // 材料进入高灰度；仅在统计结果对应同一输入时使用，否则回退全范围。
+    // 背景/材料峰可用时，默认窗宽窗位按峰到灰度的落点：空气与视口背景同灰，
+    // 材料约 80% 亮度；仅在统计结果对应同一输入时使用，否则回退全范围。
     if (m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
         && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
         && m_autoDisplayDefaults->backgroundValue
         && m_autoDisplayDefaults->materialValue) {
-        const double background = *m_autoDisplayDefaults->backgroundValue;
-        const double material = *m_autoDisplayDefaults->materialValue;
-        const double width = material - background;
-        if (std::isfinite(background) && std::isfinite(material)
-            && std::isfinite(width) && width > 0.0) {
-            return WindowLevelParams{
-                width, background * 0.5 + material * 0.5 };
+        if (const auto peakLevel = MakePeakWindowLevel(
+                *m_autoDisplayDefaults->backgroundValue,
+                *m_autoDisplayDefaults->materialValue,
+                GetViewportBackgroundFraction())) {
+            return peakLevel;
         }
     }
     return GetAutoWindowLevel(scalarRange);
+}
+
+double AppRuntime::GetViewportBackgroundFraction() const
+{
+    // 2D 视口背景由渲染器背景色决定；背景峰按同一亮度显示，矩形边界才会消失。
+    if (GetIsOwnerThread() && m_renderer) {
+        const double* color = m_renderer->GetBackground();
+        const double luminance =
+            0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+        if (std::isfinite(luminance))
+            return std::clamp(luminance, 0.02, 0.30);
+    }
+    return 27.0 / 255.0;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2602,20 +2645,23 @@ void AppRuntime::SendAutoDisplayDefaults()
         && (m_currentMode == VizMode::IsoSurface || m_currentMode == VizMode::CompositeIsoSurface))
         m_viewState->SetIsoValue(*iso);
     if (!m_isAccepting.load() || !GetSameInput(snapshot, m_renderSnapshot)) return;
-    // 峰统计晚于首次全范围默认到达：只要窗宽窗位仍处于自动模式就替换为峰间范围；
+    // 峰统计晚于首次全范围默认到达：只要窗宽窗位仍处于自动模式就替换为峰映射；
     // 用户手动改过（模式为 Manual）时保持用户值。
     if (!m_hasSuppliedAutoWindow
         || m_viewState->GetWindowLevelMode() == WindowLevelMode::Auto) {
-        auto windowLevel = m_viewState->GetWindowLevel();
-        windowLevel.windowCenter = *iso;
         if (m_autoDisplayDefaults->backgroundValue
             && m_autoDisplayDefaults->materialValue) {
-            const double width = *m_autoDisplayDefaults->materialValue
-                - *m_autoDisplayDefaults->backgroundValue;
-            if (std::isfinite(width) && width > 0.0)
-                windowLevel.windowWidth = width;
+            if (const auto peakLevel = MakePeakWindowLevel(
+                    *m_autoDisplayDefaults->backgroundValue,
+                    *m_autoDisplayDefaults->materialValue,
+                    GetViewportBackgroundFraction())) {
+                (void)m_viewState->SetAutoWindowLevel(*peakLevel);
+            }
+        } else {
+            auto windowLevel = m_viewState->GetWindowLevel();
+            windowLevel.windowCenter = *iso;
+            (void)m_viewState->SetAutoWindowLevel(windowLevel);
         }
-        (void)m_viewState->SetAutoWindowLevel(windowLevel);
     }
 }
 
@@ -2736,7 +2782,15 @@ DataStageStatus AppRuntime::StartDataStage(
         snapshot, stage.readyState.scalarRange);
     if (!autoWindowLevel) return finish(DataStageStatus::Failed);
     stage.autoWindowLevel = *autoWindowLevel;
-    if (const auto iso = GetAutoDisplayIso(snapshot)) stage.autoWindowLevel.windowCenter = *iso;
+    // 峰映射已按背景/材料确定窗位；只有回退全范围时才用自动 ISO 作为窗位。
+    const bool peakBased = m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
+        && m_autoDisplayDefaults->backgroundValue
+        && m_autoDisplayDefaults->materialValue;
+    if (!peakBased) {
+        if (const auto iso = GetAutoDisplayIso(snapshot))
+            stage.autoWindowLevel.windowCenter = *iso;
+    }
     if (m_viewState->GetWindowLevelMode()
         == WindowLevelMode::Auto) {
         stage.nextParams.windowLevel = stage.autoWindowLevel;

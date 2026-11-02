@@ -385,6 +385,8 @@ private:
     std::optional<WindowLevelParams> GetAutoDisplayWindowLevel(
         const VtkRenderInputSnapshot& snapshot,
         const std::array<double, 2>& scalarRange) const;
+    // 视口背景色的亮度（0..1），作为背景峰的默认灰度落点。
+    double GetViewportBackgroundFraction() const;
     void SetSyncNeeded();
     void SetPendingFlags(UpdateFlags flags);
     void SetDataRefresh();
