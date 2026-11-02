@@ -1532,14 +1532,23 @@ public:
             if (!m_state.isDragging) m_representation->SetTransform(transform);
             m_widget->SetEnabled(m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape && (m_tool.shape==RoiShape::Box || m_tool.shape==RoiShape::Ellipsoid) ? 1:0);
         }
-        if (m_geometryDirty) {m_draftMesh=nullptr;m_state.displayError=RoiError::None;
+        if (m_geometryDirty) {
+            m_state.displayError=RoiError::None;
+            if (m_state.isDragging) {
+                // 交互降质量：拖动中不重建区域（整卷上单次可达上百毫秒），保留上一帧网格/轮廓；
+                // 释放时再补一次完整区域，拖动帧只更新手柄与已投影轮廓。
+                if (!m_draftMesh) m_state.displayStatus=RoiDisplayStatus::Updating;
+            } else {
+            m_draftMesh=nullptr;
             const auto bounds=m_state.preview->GetBounds();const bool emptyBounds=bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5] || std::any_of(m_bindings.begin(),m_bindings.end(),[&](const auto& binding){return binding.overlay->GetReadEmpty(m_state.preview);});
             if(emptyBounds){m_draftMesh=std::make_shared<const RegionProduct>(RegionProduct{{},{},true});m_state.displayStatus=RoiDisplayStatus::Empty;}
             else if (!(m_request.definition.nodes.size()==1 && m_request.definition.nodes[0].kind==RoiNodeKind::Primitive
                 && (m_request.definition.nodes[0].primitive.shape==RoiShape::Box || m_request.definition.nodes[0].primitive.shape==RoiShape::Sphere || m_request.definition.nodes[0].primitive.shape==RoiShape::Cylinder || m_request.definition.nodes[0].primitive.shape==RoiShape::Ellipsoid || m_request.definition.nodes[0].primitive.shape==RoiShape::Cone || m_request.definition.nodes[0].primitive.shape==RoiShape::RoundedRectangle)
                 && std::none_of(m_bindings.begin(),m_bindings.end(),[](const auto& b){return b.overlay->GetHasValidity();}))) {
                 m_state.displayStatus=RoiDisplayStatus::Updating;QueueDisplay(m_state.preview);
-            }else m_state.displayStatus=RoiDisplayStatus::Displayed;m_geometryDirty=false;
+            }else m_state.displayStatus=RoiDisplayStatus::Displayed;
+            m_geometryDirty=false;
+            }
         }
         for (auto& binding:m_bindings) {
             binding.overlay->SetHandles(m_tool,m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
@@ -1780,7 +1789,7 @@ public:
         }
         const bool valid=edits?m_controlIndex!=SIZE_MAX:planarShape?m_drawPoints.size()>1 && GetMatrixValid(m_drawPrimitive.localToSource):m_drawPrimitive.shape==RoiShape::Brush?!m_drawPrimitive.path.empty():!m_drawPrimitive.contours.empty() && m_drawPrimitive.contours.front().size()>=3;
         if(valid && !edits && *m_drawing!=RoiDrawingMode::Seed){auto primitive=m_drawPrimitive;if(primitive.shape==RoiShape::Box)primitive.depth={-.5,.5};m_state.error=SetSelection(primitive);}
-        if(event.phase==InputPhase::End){const bool applied=valid && m_state.error==RoiError::None;CancelDrawing(!applied);if(applied)SetHistory();}
+        if(event.phase==InputPhase::End){const bool applied=valid && m_state.error==RoiError::None;CancelDrawing(!applied);if(applied)SetHistory();m_geometryDirty=true;(void)SetProjection();}
         return {true,true,m_state.error==RoiError::None,m_state.error==RoiError::None?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
     }
     RoiError Begin(const RoiRequest& request)
