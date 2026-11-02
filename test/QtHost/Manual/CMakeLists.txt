@@ -1,6 +1,6 @@
 add_library(qt_feature_test_support STATIC
     App/TestWindow.cpp App/TestSession.cpp App/QtHostPump.cpp App/FeatureSetup.cpp App/TestWorkflow.cpp
-    App/RenderBench.cpp App/RenderBench.h
+    App/RenderBench.cpp App/RenderBench.h App/UiStallSampler.cpp App/UiStallSampler.h
     App/PrototypePages.cpp Support/PrototypePage.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
     Support/TransferEditor.cpp Support/TransferEditor.h
     "${PROJECT_SOURCE_DIR}/test/Host/FeatureInput.cpp"
@@ -18,6 +18,10 @@ target_include_directories(qt_feature_test_support PRIVATE "${PROJECT_SOURCE_DIR
 target_link_libraries(qt_feature_test_support PUBLIC MVVCVTK::Host MVVCVTK::FeatureSPI
     Qt5::Core Qt5::Gui Qt5::Widgets Qt5::OpenGL VTK::GUISupportQt ${MVVCVTK_VTK_TARGETS})
 target_link_libraries(qt_feature_test_support PRIVATE MVVCVTKInternal::FeatureSupport)
+if(WIN32)
+    # UI 卡顿看门狗用 StackWalk64 采集调用栈。
+    target_link_libraries(qt_feature_test_support PRIVATE dbghelp)
+endif()
 foreach(spec IN ITEMS "CROP;OrthogonalCrop;Crop" "GAP;GapAnalysis;Gap" "PART;PartSegmentation;Part"
     "SURFACE;SurfaceDetermination;Surface" "ARTIFACT;ArtifactReduction;Artifact" "ROTATION;ModelRotation;Rotation"
     "ALIGNMENT;MetrologyAlignment;Alignment" "WALL;WallThickness;Wall" "ROI;RoiEditing;Roi")

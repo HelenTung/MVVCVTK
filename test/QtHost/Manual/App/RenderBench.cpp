@@ -4,6 +4,7 @@
 #include "Modules/ModulePanel.h"
 #include "Host/CropHostFeature.h"
 #include "Host/RoiEditingHostFeature.h"
+#include "UiStallSampler.h"
 
 #include <QApplication>
 #include <QAbstractButton>
@@ -899,6 +900,8 @@ void RunRoiParameterBurst(BenchContext& context, const QString& shape)
 void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
     int previewRepeats)
 {
+    const auto stallWatch = BeginUiStallWatch(&window);
+    (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount,
         std::max(1, previewRepeats), false};
     QDir().mkpath(outputDir);
@@ -938,6 +941,8 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
 
 void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
 {
+    const auto stallWatch = BeginUiStallWatch(&window);
+    (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, 1, false};
     QDir().mkpath(outputDir);
     if (!context.view) {
@@ -971,6 +976,8 @@ void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
 
 void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds, int wheelSeconds)
 {
+    const auto stallWatch = BeginUiStallWatch(&window);
+    (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
     QDir().mkpath(outputDir);
     if (!context.view) {
