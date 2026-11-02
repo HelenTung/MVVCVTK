@@ -357,8 +357,234 @@ bool GetRamValid(
         && fixedBytes + sliceBytes <= availableRamBytes;
 }
 
+// ---- 裁切 mask 扫描：并行化与谓词内联 -----------------------------------
+//
+// 原实现逐个 648M 体素调用 CropGeometry 的跨翻译单元谓词函数。这里保留
+// 相同的双精度判定公式（逐句一致，保证 mask 逐体素不变），把公式内联到
+// 本翻译单元，并按 z 片并行扫描。
+
+
+struct CropScanPredicate final {
+    CropShape shape = CropShape::Box;
+    CropRemovalMode removalMode = CropRemovalMode::KeepInside;
+    CropMatrixDouble16Array boxInverse{};
+    std::array<double, 3> boxRowNorm{};
+    std::array<double, 3> center{};
+    std::array<double, 3> axis{};
+    double radius = 0.0;
+    double halfHeight = 0.0;
+};
+
+inline double GetScanDot(
+    const CropVectorDouble3Array& a,
+    const CropVectorDouble3Array& b) noexcept
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+inline CropVectorDouble3Array GetScanOffset(
+    const CropVectorDouble3Array& point,
+    const std::array<double, 3>& center) noexcept
+{
+    return { point[0] - center[0], point[1] - center[1], point[2] - center[2] };
+}
+
+// 与 CropGeometry::GetSignedDistance 逐句一致；只在裁切 worker 内使用。
+inline double GetScanDistance(
+    const CropScanPredicate& predicate,
+    const CropVectorDouble3Array& point) noexcept
+{
+    switch (predicate.shape) {
+    case CropShape::Box: {
+        double distance = -std::numeric_limits<double>::infinity();
+        for (int row = 0; row < 3; ++row) {
+            const auto q = predicate.boxInverse[row * 4] * point[0]
+                + predicate.boxInverse[row * 4 + 1] * point[1]
+                + predicate.boxInverse[row * 4 + 2] * point[2]
+                + predicate.boxInverse[row * 4 + 3];
+            distance = std::max(distance,
+                (std::abs(q) - (1.0 + 1.0e-6)) / predicate.boxRowNorm[row]);
+        }
+        return distance;
+    }
+    case CropShape::Plane:
+        return -GetScanDot(GetScanOffset(point, predicate.center), predicate.axis);
+    case CropShape::Sphere: {
+        const auto offset = GetScanOffset(point, predicate.center);
+        return std::hypot(offset[0], offset[1], offset[2]) - predicate.radius;
+    }
+    case CropShape::Cylinder: {
+        const auto offset = GetScanOffset(point, predicate.center);
+        const auto axial = GetScanDot(offset, predicate.axis);
+        const auto radial = std::hypot(
+            offset[0] - axial * predicate.axis[0],
+            offset[1] - axial * predicate.axis[1],
+            offset[2] - axial * predicate.axis[2]) - predicate.radius;
+        const auto cap = std::abs(axial) - predicate.halfHeight;
+        return std::hypot(std::max(radial, 0.0), std::max(cap, 0.0))
+            + std::min(std::max(radial, cap), 0.0);
+    }
+    default:
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+// 与 CropGeometry::GetKept 一致：非有限点/距离按移除处理。
+inline bool GetScanKept(
+    const CropScanPredicate& predicate,
+    const CropVectorDouble3Array& point) noexcept
+{
+    if (!std::isfinite(point[0]) || !std::isfinite(point[1])
+        || !std::isfinite(point[2])) {
+        return false;
+    }
+    const auto distance = GetScanDistance(predicate, point);
+    if (!std::isfinite(distance)) return false;
+    const bool inside = predicate.shape == CropShape::Plane
+        ? distance < 0.0 : distance <= 0.0;
+    return predicate.removalMode == CropRemovalMode::KeepInside ? inside : !inside;
+}
+
+// 与扫描循环相同的模型点公式：先取 extent 起点，再按偏移量相加。
+inline void GetScanRowPoint(
+    const std::array<double, 12>& indexToModel,
+    const int extent0,
+    const double indexJ,
+    const double indexK,
+    const vtkIdType xOffset,
+    CropVectorDouble3Array& point) noexcept
+{
+    const double indexI = static_cast<double>(extent0)
+        + static_cast<double>(xOffset);
+    for (int row = 0; row < 3; ++row) {
+        const auto* matrixRow = indexToModel.data() + row * 4;
+        point[row] = matrixRow[0] * indexI
+            + matrixRow[1] * indexJ + matrixRow[2] * indexK + matrixRow[3];
+    }
+}
+
+void BuildScanPredicates(
+    const CropPredicateTable& table,
+    const std::size_t nodeCount,
+    std::vector<CropScanPredicate>& predicates)
+{
+    predicates.clear();
+    predicates.reserve(nodeCount);
+    for (std::size_t index = 0; index < nodeCount; ++index) {
+        const auto& operation = table.geometry[index].GetOperation();
+        CropScanPredicate predicate;
+        predicate.shape = operation.geometryType;
+        predicate.removalMode = operation.removalMode;
+        switch (predicate.shape) {
+        case CropShape::Box:
+            predicate.boxInverse = table.geometry[index].GetBoxInverse();
+            for (int row = 0; row < 3; ++row) {
+                predicate.boxRowNorm[row] = std::hypot(
+                    predicate.boxInverse[row * 4],
+                    predicate.boxInverse[row * 4 + 1],
+                    predicate.boxInverse[row * 4 + 2]);
+            }
+            break;
+        case CropShape::Plane:
+            predicate.center = operation.planeCenterInInputModel;
+            predicate.axis = operation.planeNormalInInputModel;
+            break;
+        case CropShape::Sphere:
+            predicate.center = operation.centerInInputModel;
+            predicate.radius = operation.radius;
+            break;
+        case CropShape::Cylinder:
+            predicate.center = operation.centerInInputModel;
+            predicate.axis = operation.axisInInputModel;
+            predicate.radius = operation.radius;
+            predicate.halfHeight = operation.height * 0.5;
+            break;
+        default:
+            break;
+        }
+        predicates.push_back(predicate);
+    }
+}
+
+// worker 内显式启用 VTK 的 STDThread 后端。VTK 默认后端是 Sequential，
+// 而整卷确认段的 mask 扫描按 z 片/行切分、各体素只写自己的字节。
+void EnsureCropSmpBackend()
+{
+    static const bool isReady = [] {
+        return vtkSMPTools::SetBackend("STDThread");
+    }();
+    static_cast<void>(isReady);
+}
+
+bool ScanCropImageMask(
+    const std::vector<CropScanPredicate>& predicates,
+    const std::array<double, 12>& indexToModel,
+    const int extent[6],
+    const vtkIdType xCount,
+    const vtkIdType yCount,
+    const vtkIdType zCount,
+    const unsigned char* inputMask,
+    const vtkIdType inputInc[3],
+    unsigned char* outputMask,
+    const vtkIdType outputInc[3],
+    std::size_t* keptBySlice,
+    const std::function<bool()>& getStopped)
+{
+    const vtkIdType xLast = xCount - 1;
+    std::atomic<bool> isStopped{ false };
+    vtkSMPTools::For(
+        vtkIdType{ 0 },
+        zCount,
+        [&](const vtkIdType first, const vtkIdType last) {
+            for (vtkIdType zOffset = first; zOffset < last; ++zOffset) {
+                const vtkIdType zIndex = static_cast<vtkIdType>(extent[4]) + zOffset;
+                std::size_t sliceCount = 0;
+                const auto* inputSlice = inputMask
+                    ? inputMask + zOffset * inputInc[2] : nullptr;
+                auto* outputSlice = outputMask + zOffset * outputInc[2];
+                for (vtkIdType yOffset = 0; yOffset < yCount; ++yOffset) {
+                    if (isStopped.load(std::memory_order_relaxed)
+                        || (yOffset % 64 == 0 && getStopped())) {
+                        isStopped.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    const double indexJ = static_cast<double>(extent[2])
+                        + static_cast<double>(yOffset);
+                    const vtkIdType lo = 0;
+                    const vtkIdType hi = xLast;
+                    const auto* inputRow = inputSlice
+                        ? inputSlice + yOffset * inputInc[1] : nullptr;
+                    auto* outputRow = outputSlice + yOffset * outputInc[1];
+                    for (vtkIdType x = lo; x <= hi; ++x) {
+                        if ((x & 4095) == 0 && getStopped()) {
+                            isStopped.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        CropVectorDouble3Array point;
+                        GetScanRowPoint(indexToModel, extent[0], indexJ,
+                            static_cast<double>(zIndex), x, point);
+                        bool isKept = !inputRow
+                            || inputRow[x * inputInc[0]] != 0;
+                        if (isKept) {
+                            for (const auto& predicate : predicates) {
+                                if (!GetScanKept(predicate, point)) {
+                                    isKept = false;
+                                    break;
+                                }
+                            }
+                        }
+                        outputRow[x * outputInc[0]] = isKept ? 255 : 0;
+                        sliceCount += isKept ? 1 : 0;
+                    }
+                }
+                keptBySlice[static_cast<std::size_t>(zOffset)] = sliceCount;
+            }
+        });
+    return !isStopped.load(std::memory_order_relaxed);
+}
 
 }
+
 
 CropMatrixDouble16Array CropAlgorithm::GetIdentityMatrix()
 {
@@ -680,80 +906,21 @@ CropMaterializationCandidate CropAlgorithm::GetResult(
     outputInc[1] = xCount;
     outputInc[2] = xCount * yCount;
 
-    const auto& canonical=payload.predicateTable->geometry;
     std::vector<std::size_t> keptBySlice(
         static_cast<std::size_t>(zCount),
         0);
-    vtkSMPTools::For(
-        vtkIdType{ 0 },
-        zCount,
-        [&](const vtkIdType first,
-            const vtkIdType last) {
-            for (vtkIdType zOffset = first;
-                zOffset < last;
-                ++zOffset) {
-                const double indexK =
-                    static_cast<double>(extent[4])
-                    + static_cast<double>(zOffset);
-                const auto* inputSlice = inputMask
-                    ? inputMask
-                        + zOffset * inputInc[2]
-                    : nullptr;
-                auto* outputSlice =
-                    outputMask
-                    + zOffset * outputInc[2];
-                std::size_t sliceCount = 0;
-                for (vtkIdType yOffset = 0;
-                    yOffset < yCount;
-                    ++yOffset) {
-                    const double indexJ =
-                        static_cast<double>(extent[2])
-                        + static_cast<double>(yOffset);
-                    const auto* inputRow = inputSlice
-                        ? inputSlice
-                            + yOffset * inputInc[1]
-                        : nullptr;
-                    auto* outputRow =
-                        outputSlice
-                        + yOffset * outputInc[1];
-                    for (vtkIdType xOffset = 0;
-                        xOffset < xCount;
-                        ++xOffset) {
-                        if (xOffset % 4096 == 0 && getStopped()) return;
-                        const double indexI =
-                            static_cast<double>(extent[0])
-                            + static_cast<double>(xOffset);
-                        CropVectorDouble3Array inputModelPoint = {};
-                        for (int row = 0;
-                            row < 3;
-                            ++row) {
-                            const auto* matrixRow =
-                                indexToModel.data()
-                                + row * 4;
-                            inputModelPoint[row] = matrixRow[0] * indexI
-                                + matrixRow[1] * indexJ + matrixRow[2] * indexK + matrixRow[3];
-                        }
-                        const bool hasBaseline =
-                            !inputRow
-                            || inputRow[
-                                xOffset * inputInc[0]]
-                                != 0;
-                        const bool isKept = hasBaseline && std::all_of(canonical.begin(),canonical.begin()+payload.nodeCount,
-                            [&](const CropGeometry& predicate){return predicate.GetKept(inputModelPoint);});
-                        outputRow[
-                            xOffset * outputInc[0]] =
-                            isKept ? 255 : 0;
-                        sliceCount +=
-                            isKept ? 1 : 0;
-                    }
-                }
-                keptBySlice[
-                    static_cast<std::size_t>(
-                        zOffset)] =
-                    sliceCount;
-            }
-        });
-    if (getStopped()) return getCancelled();
+    std::vector<CropScanPredicate> scanPredicates;
+    BuildScanPredicates(
+        *payload.predicateTable, payload.nodeCount, scanPredicates);
+    for (auto& predicate : scanPredicates) {
+    }
+    EnsureCropSmpBackend();
+    const bool isScanFinished = ScanCropImageMask(
+        scanPredicates, indexToModel, extent,
+        xCount, yCount, zCount,
+        inputMask, inputInc, outputMask, outputInc,
+        keptBySlice.data(), getStopped);
+    if (!isScanFinished || getStopped()) return getCancelled();
     const std::size_t keptCount =
         std::accumulate(
             keptBySlice.begin(),
