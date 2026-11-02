@@ -1938,7 +1938,7 @@ int GetCropFailCount()
         && std::abs(
             splitMapper->GetSampleDistance()
                 - splitSampleDistance * 4.0) < 1e-12
-        && splitMapper->GetUseJittering() == 0;
+        && splitMapper->GetUseJittering() != 0;
     const bool isSplitDragClear = splitService
         && splitService->SetInteracting(
             splitDragSource, false);

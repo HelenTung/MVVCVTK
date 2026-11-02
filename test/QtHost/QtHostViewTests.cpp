@@ -2157,7 +2157,7 @@ int GetRenderContractFailCount()
             && std::abs(
                 mapper->GetMaximumImageSampleDistance() - 2.5)
                 < 1e-12
-            && std::abs(mapper->GetSampleDistance() - 0.75)
+            && std::abs(mapper->GetSampleDistance() - 0.25)
                 < 1e-12
             && mapper->GetUseJittering() != 0
             && volume->GetProperty()->HasGradientOpacity()
@@ -2184,7 +2184,7 @@ int GetRenderContractFailCount()
         && mapper->GetAutoAdjustSampleDistances() == 0
         && std::abs(mapper->GetImageSampleDistance() - 1.0)
             < 1e-12
-        && std::abs(mapper->GetSampleDistance() - 0.75)
+        && std::abs(mapper->GetSampleDistance() - 0.25)
             < 1e-12
         && mapper->GetUseJittering() != 0;
 
@@ -2197,7 +2197,7 @@ int GetRenderContractFailCount()
         && mapper->GetAutoAdjustSampleDistances() == 0
         && std::abs(mapper->GetImageSampleDistance() - 1.0)
             < 1e-12
-        && std::abs(mapper->GetSampleDistance() - 0.75)
+        && std::abs(mapper->GetSampleDistance() - 0.25)
             < 1e-12
         && mapper->GetUseJittering() != 0;
     failureCount += GetCaseResult(
@@ -2339,10 +2339,12 @@ int GetRenderContractFailCount()
             && std::abs(
                 previewMapper->GetSampleDistance()
                     - previewQuality[1] * profileStillRay) < 1e-12
-            && previewMapper->GetUseJittering() == 0
+            // 交互期保持 jitter 与着色开启：两者都是着色器编译期开关，切换会
+            // 重建体渲染着色器（整卷上秒级停顿），帧成本由 preview 采样承担。
+            && previewMapper->GetUseJittering() != 0
             && previewVolume
             && previewVolume->GetProperty()
-            && previewVolume->GetProperty()->GetShade() == 0
+            && previewVolume->GetProperty()->GetShade() != 0
             && previewMapper->GetInputConnection(0, 0) == profileInput;
         const bool isStillSet = setPreviewState(
             false, GetRenderRate(false));
@@ -2451,7 +2453,7 @@ int GetRenderContractFailCount()
         && std::abs(
             previewMapper->GetSampleDistance() - 4.0 * stillRay)
                 < 1e-12
-        && previewMapper->GetUseJittering() == 0
+        && previewMapper->GetUseJittering() != 0
         && previewMapper->GetInputConnection(0, 0) == previewInput
         && previewMapper->GetMaskInput() == previewMaskInput
         && previewProperty
@@ -2461,7 +2463,7 @@ int GetRenderContractFailCount()
             == previewOpacity
         && previewProperty->GetGradientOpacity()
             == previewGradient
-        && previewProperty->GetShade() == 0
+        && previewProperty->GetShade() != 0
         && previewMapper->GetMaxMemoryInBytes()
             == previewMemoryBytes
         && std::abs(
@@ -2554,7 +2556,7 @@ int GetRenderContractFailCount()
         && std::abs(
             previewMapper->GetSampleDistance() - 4.0 * stillRay)
             < 1e-12
-        && previewMapper->GetUseJittering() == 0
+        && previewMapper->GetUseJittering() != 0
         && previewProperty
         && previewProperty->GetRGBTransferFunction()
             == rollbackColor
@@ -2562,7 +2564,7 @@ int GetRenderContractFailCount()
             == rollbackOpacity
         && previewProperty->GetGradientOpacity()
             == rollbackGradient
-        && previewProperty->GetShade() == 0
+        && previewProperty->GetShade() != 0
         && previewProperty->GetMTime()
             == rollbackPropertyTime;
     if (!isInvalidPreviewRolledBack) {
@@ -2628,9 +2630,9 @@ int GetRenderContractFailCount()
         && std::abs(
             previewMapper->GetSampleDistance() - 4.0 * stillRay)
             < 1e-12
-        && previewMapper->GetUseJittering() == 0
+        && previewMapper->GetUseJittering() != 0
         && previewProperty
-        && previewProperty->GetShade() == 0;
+        && previewProperty->GetShade() != 0;
 
     previewParams.volumeTransferFunction.colorNodes = {
         { 0.0, 0.75, 0.75, 0.75 },
@@ -2679,7 +2681,7 @@ int GetRenderContractFailCount()
             == updatedOpacity
         && previewProperty->GetGradientOpacity()
             == updatedGradient
-        && previewProperty->GetShade() == 0
+        && previewProperty->GetShade() != 0
         && std::abs(previewProperty->GetAmbient() - 0.25)
             < 1e-12
         && std::abs(previewProperty->GetDiffuse() - 0.65)
@@ -2717,7 +2719,7 @@ int GetRenderContractFailCount()
             previewMapper->GetSampleDistance()
                 - qualityStillRay * 4.0)
             < 1e-12
-        && previewMapper->GetUseJittering() == 0;
+        && previewMapper->GetUseJittering() != 0;
     const bool isQualityStillSet = setPreviewState(
         false, GetRenderRate(false));
     const bool isQualityRestored =
@@ -2776,8 +2778,8 @@ int GetRenderContractFailCount()
             && std::abs(
                 previewMapper->GetSampleDistance() - 4.0 * materialRay)
                 < 1e-12
-            && previewMapper->GetUseJittering() == 0
-            && previewProperty->GetShade() == 0
+            && previewMapper->GetUseJittering() != 0
+            && previewProperty->GetShade() != 0
             && std::abs(
                 previewProperty->GetAmbient() - material.ambient)
                 < 1e-12
@@ -2880,10 +2882,10 @@ int GetRenderContractFailCount()
         && std::abs(
             compositeMapper->GetSampleDistance()
                 - 4.0 * compositeStillRay) < 1e-12
-        && compositeMapper->GetUseJittering() == 0
+        && compositeMapper->GetUseJittering() != 0
         && compositeVolume
         && compositeVolume->GetProperty()
-        && compositeVolume->GetProperty()->GetShade() == 0
+        && compositeVolume->GetProperty()->GetShade() != 0
         && areReferencePropsStable;
     compositeParams.isInteracting = false;
     const bool isCompositeStillSet = compositeStrategy.SetVisualState(
@@ -3436,3 +3438,5 @@ int GetViewFailCount()
     failureCount += GetRenderContractFailCount();
     return failureCount;
 }
+
+
