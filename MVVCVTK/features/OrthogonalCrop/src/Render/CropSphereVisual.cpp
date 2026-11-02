@@ -70,9 +70,15 @@ CropSphereVisual::CropSphereVisual() {
     m_ringMapper->SetColorModeToDirectScalars(); m_ringMapper->SetScalarModeToUsePointData();
     m_ringActor=vtkSmartPointer<vtkActor>::New(); m_ringActor->SetMapper(m_ringMapper);
     m_outlineActor=vtkSmartPointer<vtkActor>::New(); m_outlineActor->SetMapper(m_outlineMapper);
-    for(auto* actor:{m_ringActor.GetPointer(),m_outlineActor.GetPointer()}) {
+    // 透视遍与实线共用 mapper：覆盖阶段只画被模型遮挡的片元，屏幕空间虚线。
+    m_xrayRing=vtkSmartPointer<CropXrayActor>::New(); m_xrayOutline=vtkSmartPointer<CropXrayActor>::New();
+    m_xrayRing->source=m_ringActor; m_xrayRing->SetMapper(m_ringMapper);
+    m_xrayOutline->source=m_outlineActor; m_xrayOutline->SetMapper(m_outlineMapper);
+    for(auto* actor:{m_ringActor.GetPointer(),m_outlineActor.GetPointer(),
+            static_cast<vtkActor*>(m_xrayRing.GetPointer()),static_cast<vtkActor*>(m_xrayOutline.GetPointer())}) {
         actor->PickableOff(); actor->UseBoundsOff(); actor->GetProperty()->LightingOff(); actor->SetUserMatrix(m_modelToWorld);
     }
+    CropXrayActor::ApplyDashStyle(m_xrayRing); CropXrayActor::ApplyDashStyle(m_xrayOutline);
     m_renderObserver=vtkSmartPointer<vtkCallbackCommand>::New(); m_renderObserver->SetClientData(this);
     m_renderObserver->SetCallback([](vtkObject*,unsigned long,void* data,void*) { static_cast<CropSphereVisual*>(data)->UpdateView(); });
     ApplyStyle();
@@ -83,6 +89,7 @@ void CropSphereVisual::AttachRenderer(vtkRenderer* renderer) {
     DetachRenderer(); m_renderer=renderer;
     if(!renderer)return;
     renderer->AddActor(m_ringActor); renderer->AddActor(m_outlineActor);
+    renderer->AddActor(m_xrayRing); renderer->AddActor(m_xrayOutline);
     m_renderTag=renderer->AddObserver(vtkCommand::StartEvent,m_renderObserver,1.0f);
     m_viewDirty=true; UpdateView();
 }
@@ -90,6 +97,7 @@ void CropSphereVisual::DetachRenderer() {
     if(m_renderer) {
         m_renderer->RemoveObserver(m_renderTag);
         m_renderer->RemoveActor(m_ringActor); m_renderer->RemoveActor(m_outlineActor);
+        m_renderer->RemoveActor(m_xrayRing); m_renderer->RemoveActor(m_xrayOutline);
     }
     m_renderTag=0; m_renderer=nullptr; m_camera=nullptr; m_viewDirty=true;
 }

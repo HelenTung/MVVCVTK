@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OrthogonalCropTypes.h"
+#include "Render/CropXrayActor.h"
 #include <vtkSmartPointer.h>
 #include <vtkWeakPointer.h>
 #include <array>
@@ -57,5 +58,7 @@ private:
     vtkSmartPointer<vtkPolyData> m_rings, m_outline;
     vtkSmartPointer<vtkPolyDataMapper> m_ringMapper, m_outlineMapper;
     vtkSmartPointer<vtkActor> m_ringActor, m_outlineActor;
+    // 透视遍：共用 ring/outline mapper，只画被模型遮挡的片元并显示虚线。
+    vtkSmartPointer<CropXrayActor> m_xrayRing, m_xrayOutline;
     vtkSmartPointer<vtkUnsignedCharArray> m_ringColors;
 };

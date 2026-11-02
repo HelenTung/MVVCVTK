@@ -85,6 +85,8 @@ public:
     void RunRoiEditOp(const QString& outputDir);
     // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。
     void RunRoiLayoutSweep(const QString& outputDir);
+    // 测试钩子：ROI 遮挡证据；内部/包裹盒 + 相机方位 + 三维呈现方式截图。
+    void RunOcclusionEvidence(const QString& outputDir);
     bool IsStateReady() const { return m_stateReady; }
     // 浮出/悬浮的 dock 与菜单是独立顶层窗口，截图时按屏幕位置合成。
     QList<QWidget*> GetOverlayWidgets() const;
