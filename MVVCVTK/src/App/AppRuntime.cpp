@@ -3239,11 +3239,14 @@ AppRuntime::GetDefaultVolumeTransfer(
         return function;
     }
 
+    // 默认传递函数：值域下段是空气/背景噪声，保持全透明；材料峰附近才升到
+    // 不透明。零不透明的折点从 0.5 推到 0.6，并让上段更早饱和，避免噪声区间
+    // 被渲染成可见的雾状颗粒。
     constexpr std::array<double, 4> positions{
-        0.0, 0.5, 0.85, 1.0
+        0.0, 0.6, 0.8, 0.95
     };
     constexpr std::array<double, 4> opacities{
-        0.0, 0.0, 0.8, 1.0
+        0.0, 0.0, 0.85, 1.0
     };
     constexpr double defaultColor = 0.75;
     std::array<double, 4> scalars{};
