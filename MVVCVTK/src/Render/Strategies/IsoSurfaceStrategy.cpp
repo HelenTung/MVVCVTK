@@ -6,6 +6,7 @@
 #include <vtkOpenGLPolyDataMapper.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkPolyData.h>
+#include <vtkPoints.h>
 #include <vtkPointData.h>
 #include <vtkProperty.h>
 #include <vtkType.h>
@@ -593,8 +594,45 @@ bool IsoSurfaceStrategy::SetProduct(
         result.product->triangleIndices->SetPreparedIndices(result.preparedIndices);
     }
     const auto gpuCommitStart = std::chrono::steady_clock::now();
-    if (!m_activeProduct || m_activeProduct->surface != result.product->surface)
-        m_mapper->SetInputData(result.product->surface);
+    // 空等值面仍需要一次真实绘制：RenderEffect 的着色器事务（裁切预览等）
+    // 只在映射器真正绘制时获得帧完成。用一个不可见的退化三角形作为锚点，
+    // 让空表面继续参与渲染事务，画面保持不变。
+    if (!m_emptySurfaceAnchor) {
+        m_emptySurfaceAnchor = vtkSmartPointer<vtkPolyData>::New();
+    }
+    const bool isEmptySurface = !result.product->surface
+        || result.product->surface->GetNumberOfPolys() <= 0;
+    if (isEmptySurface) {
+        // 锚点放在输入体中心，保证位于当前相机取景内（渲染器会剔除视野外
+        // 的 prop）；尺寸取体对角线千分之一，低于一个像素且不产生可见像素。
+        double center[3] = { 0.0, 0.0, 0.0 };
+        double span = 1.0;
+        if (auto* image = vtkImageData::SafeDownCast(m_lastInput)) {
+            double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            image->GetBounds(bounds);
+            for (int axis = 0; axis < 3; ++axis) {
+                center[axis] = 0.5 * (bounds[axis * 2] + bounds[axis * 2 + 1]);
+                span = std::max(span, bounds[axis * 2 + 1] - bounds[axis * 2]);
+            }
+        }
+        const double size = span * 1.0e-3;
+        auto points = vtkSmartPointer<vtkPoints>::New();
+        points->InsertNextPoint(center[0], center[1], center[2]);
+        points->InsertNextPoint(center[0] + size, center[1], center[2]);
+        points->InsertNextPoint(center[0], center[1] + size, center[2]);
+        auto triangles = vtkSmartPointer<vtkCellArray>::New();
+        triangles->InsertNextCell(3);
+        triangles->InsertCellPoint(0);
+        triangles->InsertCellPoint(1);
+        triangles->InsertCellPoint(2);
+        m_emptySurfaceAnchor->SetPoints(points);
+        m_emptySurfaceAnchor->SetPolys(triangles);
+        m_emptySurfaceAnchor->Modified();
+    }
+    const auto surface = isEmptySurface
+        ? m_emptySurfaceAnchor : result.product->surface;
+    if (!m_activeProduct || m_activeProduct->surface != surface)
+        m_mapper->SetInputData(surface);
     m_mapper->SetPreparedProduct(result.product);
     m_mapper->ScalarVisibilityOff();
     const auto gpuUploadUs = std::max(std::uint64_t{ 1 },
