@@ -41,7 +41,7 @@ CropCylinderVisual::CropCylinderVisual(){
 CropCylinderVisual::~CropCylinderVisual(){DetachRenderer();m_observer->SetClientData(nullptr);}
 void CropCylinderVisual::AttachRenderer(vtkRenderer* r){if(m_renderer==r)return;DetachRenderer();m_renderer=r;if(r){r->AddActor(m_actor);r->AddActor(m_auxActor);r->AddActor(m_xrayOutline);r->AddActor(m_xrayAux);m_tag=r->AddObserver(vtkCommand::StartEvent,m_observer,1.f);m_dirty=true;UpdateView();}}
 void CropCylinderVisual::DetachRenderer(){if(m_renderer){m_renderer->RemoveObserver(m_tag);m_renderer->RemoveActor(m_actor);m_renderer->RemoveActor(m_auxActor);m_renderer->RemoveActor(m_xrayOutline);m_renderer->RemoveActor(m_xrayAux);}m_renderer=nullptr;m_camera=nullptr;m_tag=0;}
-void CropCylinderVisual::SetVisible(bool v){if(m_visible==v)return;m_visible=v;if(v){m_dirty=true;UpdateView();}m_actor->SetVisibility(v);m_auxActor->SetVisibility(v);}
+void CropCylinderVisual::SetVisible(bool v){if(m_visible==v)return;m_visible=v;if(v){m_dirty=true;UpdateView();}m_actor->SetVisibility(v);m_auxActor->SetVisibility(v);m_xrayOutline->SetVisibility(v);m_xrayAux->SetVisibility(v);}
 void CropCylinderVisual::SetRadiusActive(bool v){if(m_radiusActive==v)return;m_radiusActive=v;m_dirty=true;UpdateView();}
 void CropCylinderVisual::SetGeometry(const CropOpItem& op,vtkMatrix4x4* matrix){
     bool same=op.centerInInputModel==m_op.centerInInputModel&&op.axisInInputModel==m_op.axisInInputModel&&op.radius==m_op.radius&&op.height==m_op.height;

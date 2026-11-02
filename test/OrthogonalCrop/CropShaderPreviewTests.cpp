@@ -1147,7 +1147,8 @@ bool StartSliceCoordinateCase()
         };
         params.windowLevel.windowWidth = 1.0;
         params.windowLevel.windowCenter = 0.5;
-        params.visibilityMask = 0;
+        // 切片灰度显隐由 VisFlags::GrayImage 单独控制；基线像素检查需要灰度可见。
+        params.visibilityMask = VisFlags::GrayImage;
         view.m_strategy->SetVisualState(
             params,
             UpdateFlags::Transform | UpdateFlags::Cursor

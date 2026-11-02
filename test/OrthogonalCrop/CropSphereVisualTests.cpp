@@ -1,5 +1,6 @@
 #include "Interaction/CropCurveWidget.h"
 #include "Render/CropGeometryOverlay.h"
+#include "Render/CropXrayActor.h"
 #include <vtkActor.h>
 #include <vtkActor2D.h>
 #include <vtkActorCollection.h>
@@ -44,6 +45,8 @@ struct Actors {
 Actors GetActors(vtkRenderer& renderer) {
     Actors result;auto* actors=renderer.GetActors();actors->InitTraversal();
     while(auto* actor=actors->GetNextActor()) {
+        // 遮挡透视遍与实线共用 mapper，只是渲染阶段差异；这里只看实线 actor 的属性。
+        if(CropXrayActor::SafeDownCast(actor))continue;
         auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
         if(actor->GetPickable()||!mapper)continue;
         mapper->Update();auto* data=mapper->GetInput();if(!data)continue;

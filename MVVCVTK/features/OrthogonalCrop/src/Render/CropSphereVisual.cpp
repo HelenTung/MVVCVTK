@@ -141,6 +141,8 @@ void CropSphereVisual::ApplyStyle() {
     m_outlineActor->GetProperty()->SetOpacity(1);
     m_outlineActor->GetProperty()->SetLineWidth(hover||dragging?2.4f:2.1f);
     m_ringActor->SetVisibility(m_visible); m_outlineActor->SetVisibility(m_visible&&m_outline->GetNumberOfPoints()>0);
+    // 透视遍与实线共用 mapper；显隐随实线同步，避免隐藏后 xray 遍仍被视为可见。
+    m_xrayRing->SetVisibility(m_ringActor->GetVisibility()); m_xrayOutline->SetVisibility(m_outlineActor->GetVisibility());
 }
 P CropSphereVisual::Project(const P& point) const {
     const auto world=Transform(*m_modelToWorld,point,1);
