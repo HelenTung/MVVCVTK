@@ -18,6 +18,8 @@ public:
     // 传入 UI 线程 id；看门狗线程只在心跳超时后挂起并采样。
     void Start(unsigned long uiThreadId);
     void Stop();
+    // 基准自身的长 I/O（截图、日志落盘）不计入 UI 卡顿。
+    void SetPaused(bool isPaused);
 
 private:
     class Impl;

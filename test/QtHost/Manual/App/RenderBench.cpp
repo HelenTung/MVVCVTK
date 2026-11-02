@@ -286,9 +286,11 @@ struct BenchContext final {
     int moveCount = 100;
     int previewRepeats = 1;
     bool isFailed = false;
+    std::shared_ptr<UiStallSampler> stallWatch;
 
     void Note(const QString& text)
     {
+        if (stallWatch) stallWatch->SetPaused(true);
         lines << text;
         QFile file(dir.filePath("bench.log"));
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -297,13 +299,16 @@ struct BenchContext final {
             stream << lines.join('\n') << '\n';
         }
         std::cout << "BENCH " << text.toStdString() << std::endl;
+        if (stallWatch) stallWatch->SetPaused(false);
     }
 
     void Screenshot(const QString& name)
     {
+        if (stallWatch) stallWatch->SetPaused(true);
         QCoreApplication::processEvents();
         const auto path = dir.filePath(name + ".png");
         const bool isSaved = window.grab().save(path);
+        if (stallWatch) stallWatch->SetPaused(false);
         Note(QString("SHOT %1 saved=%2").arg(name).arg(isSaved ? 1 : 0));
     }
 
@@ -904,6 +909,7 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
     (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount,
         std::max(1, previewRepeats), false};
+    context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_BENCH failed: primary3D view not found" << std::endl;
@@ -944,6 +950,7 @@ void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
     const auto stallWatch = BeginUiStallWatch(&window);
     (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, 1, false};
+    context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_CAMERA failed: primary3D view not found" << std::endl;
@@ -979,6 +986,7 @@ void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds,
     const auto stallWatch = BeginUiStallWatch(&window);
     (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_LONG failed: primary3D view not found" << std::endl;

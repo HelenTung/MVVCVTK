@@ -58,6 +58,7 @@ public:
     }
 
     void MarkUiTick() { m_lastTickUs.store(NowUs()); }
+    void SetPaused(bool value) { m_isPaused.store(value); }
 
     int thresholdMs = 250;
 
@@ -80,6 +81,11 @@ private:
         while (!m_stop.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
             if (m_stop.load()) break;
+            if (m_isPaused.load()) {
+                m_lastTickUs.store(NowUs());
+                isReported = false;
+                continue;
+            }
             const std::uint64_t last = m_lastTickUs.load();
             const std::uint64_t ageUs = NowUs() - last;
             if (ageUs < static_cast<std::uint64_t>(thresholdMs) * 1000ULL) {
@@ -149,6 +155,7 @@ private:
 #endif
 
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_isPaused{false};
     std::atomic<std::uint64_t> m_lastTickUs{0};
     DWORD m_uiThreadId = 0;
 #if defined(_WIN32)
@@ -161,6 +168,7 @@ UiStallSampler::~UiStallSampler() = default;
 void UiStallSampler::MarkUiTick() { m_impl->MarkUiTick(); }
 void UiStallSampler::Start(unsigned long uiThreadId) { m_impl->Start(uiThreadId); }
 void UiStallSampler::Stop() { m_impl->Stop(); }
+void UiStallSampler::SetPaused(bool isPaused) { m_impl->SetPaused(isPaused); }
 
 std::shared_ptr<UiStallSampler> BeginUiStallWatch(QObject* parent, int thresholdMs)
 {
