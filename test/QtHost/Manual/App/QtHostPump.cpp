@@ -31,25 +31,6 @@ std::uint64_t GetSteadyNowUs()
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
-// 交互渲染调度开关：默认开启；MVVCVTK_INTERACTIVE_RENDER=0 仅用于同机前后对照。
-bool GetInteractiveRenderOn()
-{
-    static const bool isOn = [] {
-#if defined(_MSC_VER)
-        char* value = nullptr;
-        std::size_t size = 0;
-        const bool isSet = _dupenv_s(&value, &size, "MVVCVTK_INTERACTIVE_RENDER") == 0
-            && value != nullptr && *value != '\0';
-        const bool isOff = isSet && value[0] == '0';
-        std::free(value);
-        return !isOff;
-#else
-        const auto* value = std::getenv("MVVCVTK_INTERACTIVE_RENDER");
-        return !(value && value[0] == '0');
-#endif
-    }();
-    return isOn;
-}
 }
 QtHostPump::QtHostPump(QObject* parent) : QObject(parent), m_signal(std::make_shared<Signal>())
 {
@@ -159,7 +140,7 @@ void QtHostPump::SendRender()
     // 上一帧被 Host 判为 Deferred 时，先把最新标脏并入帧阶段再绘制，避免连续输入下
     // 永远赶在阶段提交之后、画面长时间不刷新。正常帧不额外收口，避免每帧重复做
     // 一次可能很重的 SendUpdates（整卷交互开始时可到数百毫秒）。
-    if (GetInteractiveRenderOn() && m_isRenderDeferred) SendUpdates();
+    if (m_isRenderDeferred) SendUpdates();
     HostRenderRequest request;
     request.desiredUpdateRate = 30.0;
     for (const auto& id : m_pending) if (getVisible && getVisible(id)) request.viewIds.push_back(id);
@@ -187,8 +168,7 @@ void QtHostPump::SendRender()
     ++m_renderCount;
     m_isRenderDeferred = result.status == HostRenderStatus::Deferred;
     // 交互期不排下一帧间隔；静止期从绘制返回时刻重新计 33 ms，避免长帧后连续无间隔重绘。
-    m_nextFrame = (GetInteractiveRenderOn() && !isViewInteracting
-        ? std::chrono::steady_clock::now() : now)
+    m_nextFrame = std::chrono::steady_clock::now()
         + (isViewInteracting ? std::chrono::milliseconds(0) : std::chrono::milliseconds(33));
     bool wasRendered = false;
     for (const auto& view : result.views) {
