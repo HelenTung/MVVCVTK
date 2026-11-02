@@ -1852,6 +1852,11 @@ bool TestWindow::ApplyPerfAction(const QString& action)
         m_objects->SetNodeChecked(parts.value(1), parts.value(2) != "0");
         return true;
     }
+    if (kind == "tree-expand") {
+        if (!m_objects) return false;
+        m_objects->ExpandSourceRoot();
+        return true;
+    }
     if (kind == "action") { auto* act = findChild<QAction*>(parts.value(1)); if (!act) return false; act->trigger(); return true; }
     if (kind == "wait") {
         const int milliseconds = parts.value(1).toInt();
