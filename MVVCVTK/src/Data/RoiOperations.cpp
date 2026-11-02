@@ -1177,10 +1177,23 @@ std::function<long double(const Index&)> GetGrayOffsets(const ImageGrid3DPayload
     default:{const auto first=GetGray(image,origin);return [&image,first](const Index& i){return static_cast<long double>(GetGray(image,i))-first;};}
     }
 }
+// 整卷灰度摘要按源修订/存储/几何缓存：同一来源的 Grow/Crack 只扫描一次。
+// 只缓存成功结果；源或修订变化（或存储已释放）时自动失效并重算。
+struct GrayRangeSummary final {
+    DataRevisionRef source;GridGeometry3D geometry;
+    std::weak_ptr<const ImageScalarStorage> values;DataBytes validity;
+    Index first{};long double minimum=INFINITY,maximum=-INFINITY;
+};
 // 有效数据集的灰度 min/max：与 ForCells 逐格扫描相同的集合（min/max 与顺序无关）。
 // 浮点类型的偏移访问器以 x→y→z 第一个有效格为零点，与串行实现一致；非有限值同样报错。
 void GetGrayRange(const ImageGrid3DPayload& image,const RoiOperationRequest& request,
     std::function<long double(const Index&)>& gray,long double& minimum,long double& maximum,const char* message){
+    static thread_local std::shared_ptr<const GrayRangeSummary> bound;
+    const auto& grid=image.GetGeometry();
+    if(bound && bound->source==request.source && bound->values.lock()==image.GetValues()
+        && bound->validity==image.GetValidityMask() && SameThresholdGeometry(bound->geometry,grid)){
+        gray=GetGrayOffsets(image,bound->first);minimum=bound->minimum;maximum=bound->maximum;return;
+    }
     minimum=INFINITY;maximum=-INFINITY;
     Index first{};bool found=false;
     for(std::int64_t z=image.GetGeometry().extent[4];z<=image.GetGeometry().extent[5] && !found;++z)
@@ -1201,6 +1214,9 @@ void GetGrayRange(const ImageGrid3DPayload& image,const RoiOperationRequest& req
             lo=std::min(lo,value);hi=std::max(hi,value);}
         minima[k]=lo;maxima[k]=hi;});
     for(std::size_t k=0;k<zCount;++k){minimum=std::min(minimum,minima[k]);maximum=std::max(maximum,maxima[k]);}
+    auto summary=std::make_shared<GrayRangeSummary>();summary->source=request.source;summary->geometry=grid;
+    summary->values=image.GetValues();summary->validity=image.GetValidityMask();
+    summary->first=first;summary->minimum=minimum;summary->maximum=maximum;bound=summary;
 }
 std::vector<DataRevisionRef> GetThresholdInputs(const RoiThresholdParams& params) {    std::vector<DataRevisionRef> refs;
     if(params.grow){if(params.grow->domain)refs.push_back(*params.grow->domain);
