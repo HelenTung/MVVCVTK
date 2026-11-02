@@ -16,6 +16,19 @@
 #include <string>
 #include <vector>
 
+// ROI/裁切交互的统一三态色。数值与 Qt 工作台 ThemeTokens 的深色主题一致：
+// unselected=primary #315f9d、interactive=focus #b7d5ff、selected=warning #e2bc7a。
+namespace InteractionTheme
+{
+inline constexpr std::array<double, 3> unselected{0.192, 0.373, 0.616};
+inline constexpr std::array<double, 3> interactive{0.718, 0.835, 1.000};
+inline constexpr std::array<double, 3> selected{0.886, 0.737, 0.478};
+inline constexpr std::array<double, 3> draft = interactive;
+inline constexpr std::array<double, 3> handle = selected;
+inline constexpr std::array<double, 3> handleInteractive = interactive;
+inline constexpr std::array<double, 3> section = {0.621, 0.516, 0.334};
+} // namespace InteractionTheme
+
 // 节点索引的表示上限；不按历史长度或 ROI 数量另设业务门槛。
 inline constexpr std::size_t roiNodeLimit = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint32_t roiSchemaVersion = 4;
@@ -136,9 +149,11 @@ struct RoiDefinition final {
 };
 
 enum class RoiBoundaryDisplay : std::uint8_t { Default, AllOnTop, Off };
+enum class RoiHighlightState : std::uint8_t { Unselected, Interactive, Selected };
 struct RoiPresentationSettings final {
     bool volumeEnabled = false;
-    std::array<double,3> colour = {1.,.7,.15};
+    bool isColourByObject = false;
+    std::array<double,3> colour = InteractionTheme::unselected;
     // 乘当前CT传递函数的采样不透明度，范围[0,1]；不是第二个体渲染器。
     double opacityScale = 1;
     RoiBoundaryDisplay boundary = RoiBoundaryDisplay::Default;

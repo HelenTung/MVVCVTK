@@ -17,18 +17,19 @@
 #include <vtkProperty.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkSmartPointer.h>
+#include "Data/RoiTypes.h"
 
 #include <algorithm>
 #include <memory>
 #include <utility>
 
 static constexpr double kPlaneWidgetNormalEpsilon = 1e-8;
-static constexpr double kPlaneColorRed = 0.1;
-static constexpr double kPlaneColorGreen = 0.85;
-static constexpr double kPlaneColorBlue = 0.5;
-static constexpr double kPlaneSelectedRed = 1.0;
-static constexpr double kPlaneSelectedGreen = 0.55;
-static constexpr double kPlaneSelectedBlue = 0.12;
+static constexpr double kPlaneColorRed = InteractionTheme::unselected[0];
+static constexpr double kPlaneColorGreen = InteractionTheme::unselected[1];
+static constexpr double kPlaneColorBlue = InteractionTheme::unselected[2];
+static constexpr double kPlaneSelectedRed = InteractionTheme::selected[0];
+static constexpr double kPlaneSelectedGreen = InteractionTheme::selected[1];
+static constexpr double kPlaneSelectedBlue = InteractionTheme::selected[2];
 static constexpr double kPlaneOpacity = 0.28;
 static constexpr double kPlaneSelectedOpacity = 0.36;
 static constexpr double kPlaneLineWidth = 2.0;

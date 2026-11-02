@@ -3605,7 +3605,7 @@ void PrototypePage::SendRoiPresentation()
 {
     if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
     const auto ref = RoiFieldRef("roi-display-roi");
-    QJsonArray colour{1.0, 0.7, 0.15};
+    QJsonArray colour{0.192, 0.373, 0.616};
     double opacity = 1.0;
     for (const auto& widgets : m_fields) {
         if (widgets.fieldId == "roi-colour") {
@@ -3620,6 +3620,7 @@ void PrototypePage::SendRoiPresentation()
     }
     const auto params = QJsonObject{{"roi", ref},
         {"volumeEnabled", m_values.value("roi-volume-enabled").toBool()},
+        {"colourByObject", m_values.value("roi-colour-by-object").toBool()},
         {"roiColour", colour}, {"roiOpacity", opacity},
         {"boundaryDisplay", m_values.value("roi-boundary").toString("Default")}};
     try {

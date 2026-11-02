@@ -1,4 +1,5 @@
 #include "RoiSparseProjectionView.h"
+#include "Data/RoiTypes.h"
 #include "RoiSparseMaskStroke.h"
 #include "Render/Support/RenderFrameLifetime.h"
 #include <vtkActor.h>
@@ -61,7 +62,7 @@ struct FrameUse final {
 };
 class ViewResource;
 struct State final {
-    GeometrySnapshot geometry;std::array<double,16> model=roiIdentityMatrix;std::array<double,3> colour{1,.7,.15};
+    GeometrySnapshot geometry;std::array<double,16> model=roiIdentityMatrix;std::array<double,3> colour=InteractionTheme::unselected;
     vtkWeakPointer<vtkRenderer> renderer;std::shared_ptr<ViewResource> resource;
     std::shared_ptr<RenderFrameLifetime> frames;vtkSmartPointer<vtkImageData> image;
     std::shared_ptr<BufferReservation> imageBuffers;
