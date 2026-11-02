@@ -8,10 +8,16 @@ namespace RoiVolume {
 // Private deterministic test gate; no installed API or production scheduler hook.
 void SetPreparationObserverForTesting(std::function<void()>);
 struct Input final {RoiReadSnapshot read;RoiPresentationSettings settings;};
+// 体积显示调色板槽数：0=空，槽 k 对应 inputs[k-1]。uniform 数组避免额外采样器
+// （附加 2D 采样器会与 VTK 自身的纹理单元冲突并让整帧绘制失败）。
+constexpr std::size_t paletteSlotCount=64;
 struct Product final {
     DataRevisionRef source;std::uint64_t version=0;
     std::array<int,3> size{1,1,1};std::array<float,16> sourceToTexture{};
-    std::vector<std::uint8_t> rgba;
+    // 调色板索引逐体素 1 B（0=空，k+1=inputs[k]，最多 paletteSlotCount-1 个输入）；
+    // palette 保存原先 RGBA 纹理的量化值，着色结果与 4 B/voxel 相同。
+    std::vector<std::uint8_t> mask;
+    std::array<float,paletteSlotCount*4> palette{};
     DataSnapshot sourceData;std::vector<Input> inputs;std::shared_ptr<const void> readers;
     std::shared_ptr<RoiSparseProjection::BufferReservation> buffers;
 };

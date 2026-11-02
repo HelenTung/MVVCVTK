@@ -172,7 +172,9 @@ void TestVolumePresentation(){
     RoiPresentationSettings settings;settings.volumeEnabled=true;settings.colour={1,0,0};
     auto product=RoiVolume::Prepare(sourceData,{{read,settings}},readers,1,[]{});readers.reset();
     Require(product->size==std::array<int,3>{9,9,9},"volume texture must use the ROI candidate box");
-    for(std::size_t i=0;i<product->rgba.size();i+=4)Require(product->rgba[i]==255 && product->rgba[i+1]==0 && product->rgba[i+2]==0 && product->rgba[i+3]==255,"volume RGBA membership differs from the independent closed cube");
+    Require(product->mask.size()==std::size_t(9*9*9),"volume mask layout differs from the 1 B palette format");
+    Require(std::all_of(product->mask.begin(),product->mask.end(),[](std::uint8_t value){return value==1;}),"volume mask membership differs from the independent closed cube");
+    Require(product->palette[4]==1.f && product->palette[5]==0.f && product->palette[6]==0.f && product->palette[7]==1.f,"volume palette differs from the requested opaque red");
     vtkNew<vtkRenderer> renderer;vtkNew<vtkRenderWindow> window;window->SetOffScreenRendering(1);window->SetShowWindow(false);window->SetMultiSamples(0);window->SetSize(128,128);window->AddRenderer(renderer);
     vtkNew<vtkOpenGLGPUVolumeRayCastMapper> mapper;mapper->SetInputData(image);mapper->SetAutoAdjustSampleDistances(0);mapper->SetSampleDistance(.5);
     vtkNew<vtkVolume> volume;volume->SetMapper(mapper);volume->GetProperty()->ShadeOff();volume->GetProperty()->SetInterpolationTypeToNearest();
