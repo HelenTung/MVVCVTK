@@ -25,6 +25,7 @@
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QSettings>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -74,7 +75,10 @@ public:
     QSize minimumSize() const override
     {
         QSize size;
-        for (const auto* item : m_items) size = size.expandedTo(item->minimumSize());
+        for (const auto* item : m_items) {
+            if (item->isEmpty()) continue;
+            size = size.expandedTo(item->minimumSize());
+        }
         return size;
     }
     QSize sizeHint() const override { return minimumSize(); }
@@ -95,6 +99,8 @@ private:
         const QRect effective = rect.adjusted(left, top, -right, -bottom);
         int x = effective.x(), y = effective.y(), lineHeight = 0;
         for (auto* item : m_items) {
+            // 隐藏的按钮不占位：档位过滤后必须重排，否则行高与换行位置仍是旧档位的。
+            if (item->isEmpty()) continue;
             const QSize hint = item->sizeHint();
             const int nextX = x + hint.width() + m_hSpace;
             if (nextX - m_hSpace > effective.right() + 1 && lineHeight > 0) {
@@ -1312,8 +1318,21 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 settings.setValue("roi/tier", m_values.value(field.id).toString());
                 settings.sync();
             }
+            if (field.id == "roi-output-mode") m_roiOutputExplicit = true;
             if (field.id == "roi-task") {
                 ResetRoiSession();
+                // 切到运算页时把未显式选择的输出方式复位为新建，显示与默认语义一致。
+                if (m_values.value(field.id).toString() == "operation" && !m_roiOutputExplicit) {
+                    for (auto& widgets : m_fields)
+                        if (widgets.fieldId == "roi-output-mode" && widgets.modes)
+                            for (auto* button : widgets.modes->buttons())
+                                if (button->property("fieldValue").toString() == "CreateNew") {
+                                    const QSignalBlocker blocker(widgets.modes);
+                                    button->setChecked(true);
+                                    m_values.insert("roi-output-mode", "CreateNew");
+                                    break;
+                                }
+                }
                 if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
             } else if (field.id == "roi-edit-target") {
                 QueueRoiSync();
@@ -1770,6 +1789,20 @@ void PrototypePage::ApplyRoiTier()
             if (widgets.fieldId != fieldId || !widgets.modes) continue;
             for (auto* button : widgets.modes->buttons())
                 button->setVisible(rank >= required(button->property("fieldValue").toString()));
+            // FlowLayout 缓存了行高；切换档位后必须失效并重新计算，否则按钮行会塌成 0 高或溢出。
+            QWidget* container = nullptr;
+            for (auto* button : widgets.modes->buttons())
+                if (button->parentWidget()) { container = button->parentWidget(); break; }
+            if (container) {
+                // 以滚动视口宽度作为换行上限：页面内容可能因其他行更宽，按钮行不能跟着溢出。
+                const int available = m_scroll && m_scroll->viewport() ? m_scroll->viewport()->width() : 0;
+                if (available > 0) container->setMaximumWidth(std::max(80, available - 10));
+                if (auto* layout = container->layout()) { layout->invalidate(); layout->activate(); }
+                // 用视口宽度直接算行高：容器的 width() 在布局完成前仍是旧值。
+                const int layoutWidth = available > 0 ? std::max(80, available - 10) : container->width();
+                if (layoutWidth > 0) container->setMinimumHeight(container->heightForWidth(layoutWidth));
+                container->updateGeometry();
+            }
             break;
         }
     };
@@ -1796,6 +1829,16 @@ void PrototypePage::SetBodyEnabled(bool enabled)
 void PrototypePage::SetGroupVisible(const QString& title, bool visible)
 {
     if (auto* group = m_groupByTitle.value(title)) group->setVisible(visible);
+}
+QString PrototypePage::CatalogRefFor(const QString& ref) const
+{
+    if (!m_panel || ref.isEmpty()) return ref;
+    DataRevisionRef parsed;
+    try { parsed = GetRef(ref); } catch (const std::exception&) { return ref; }
+    if (const auto session = m_panel->GetSession())
+        for (const auto& roi : session->GetRoiDescriptors(true))
+            if (roi.revision.entityId == parsed.entityId) return GetRefText(roi.revision);
+    return ref;
 }
 bool PrototypePage::FieldEmpty(const QString& fieldId) const
 {
@@ -2596,11 +2639,28 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     if (button.id == "roi-save-edit") { SaveRoiEdit(); return; }
     if (button.id == "roi-run") { RunRoiOperation(); return; }
     if (button.id == "roi-clear") {
-        if (m_panel) try { m_panel->SendAction("Clear", QJsonObject{}); } catch (const std::exception&) {}
+        if (!m_panel) return;
+        // 清空作用于当前草稿；没有草稿时自动选用编辑目标/显示区域，入口不弹提示。
+        if (m_roiDraftOpen) {
+            try { m_panel->SendAction("Clear", QJsonObject{}); } catch (const std::exception&) {}
+            return;
+        }
+        QString target = RoiFieldRef("roi-edit-target");
+        if (target.isEmpty()) target = RoiFieldRef("roi-display-roi");
+        if (target.isEmpty()) {
+            if (const auto session = m_panel->GetSession())
+                for (const auto& roi : session->GetRoiDescriptors(true)) { target = GetRefText(roi.revision); break; }
+        }
+        if (target.isEmpty()) return;
+        target = CatalogRefFor(target);
+        try {
+            m_panel->SetParameters("Clear", QJsonObject{{"roi", ""}, {"outputMode", "UpdateTarget"}});
+            StartRoiOperation("Clear", m_panel->GetActionParameters("Clear"), QStringLiteral("ROI清空"), target, true);
+        } catch (const std::exception&) {}
         return;
     }
     if (button.id == "roi-copy") {
-        const auto ref = RoiFieldRef("roi-edit-target");
+        const auto ref = CatalogRefFor(RoiFieldRef("roi-edit-target"));
         if (ref.isEmpty()) { SetStatus("先选择要复制的 ROI。", true); return; }
         QString name = QStringLiteral("区域副本");
         for (auto& widgets : m_fields)
@@ -2617,13 +2677,13 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         return;
     }
     if (button.id == "roi-delete") {
-        const auto ref = RoiFieldRef("roi-edit-target");
+        const auto ref = CatalogRefFor(RoiFieldRef("roi-edit-target"));
         if (ref.isEmpty()) { SetStatus("先选择要删除的 ROI。", true); return; }
         if (m_panel) try { m_panel->SendAction("Remove", QJsonObject{{"roi", ref}}); } catch (const std::exception&) {}
         return;
     }
     if (button.id == "roi-domain-apply") {
-        const auto ref = RoiFieldRef("roi-edit-target");
+        const auto ref = CatalogRefFor(RoiFieldRef("roi-edit-target"));
         if (ref.isEmpty()) { SetStatus("先选择 ROI。", true); return; }
         QString extent;
         QJsonArray sourceToIndex;
@@ -3391,6 +3451,10 @@ void PrototypePage::ResetRoiSession()
     if (m_panel->GetObservedState().value("hasDraft").toBool()) {
         try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
     }
+    m_roiDraftOpen = false;
+    m_roiTool.clear();
+    m_roiToolDraft = false;
+    SyncRoiToolField();
     UpdateFooterState();
 }
 void PrototypePage::SetRoiTool(const QString& tool)
@@ -3404,8 +3468,14 @@ void PrototypePage::SetRoiTool(const QString& tool)
         if (!m_panel) return;
         try {
             m_panel->SendAction(selected, QJsonObject{},
-                [this](const QString& status, const QJsonObject&) {
-                    if (status == "PreviewReady" || status == "Succeeded") { m_roiToolDraft = true; return; }
+                [this, selected](const QString& status, const QJsonObject& result) {
+                    // 显示失败不阻止交互：整卷下 ROI 体渲染可能返回 SucceededWithDisplayFailure。
+                    if (status == "PreviewReady" || status == "Succeeded"
+                        || status == "SucceededWithDisplayFailure") { m_roiToolDraft = true; return; }
+                    std::cout << "ROI_TOOL_FAIL action=" << selected.toStdString()
+                              << " status=" << status.toStdString()
+                              << " error=" << result.value("error").toInt()
+                              << " message=" << result.value("message").toString().toStdString() << std::endl;
                     m_roiTool.clear();
                     SyncRoiToolField();
                 });
@@ -3416,7 +3486,7 @@ void PrototypePage::SetRoiTool(const QString& tool)
     };
     const auto begin = [this, start] {
         if (!m_panel) return;
-        if (m_panel->GetObservedState().value("hasDraft").toBool()) { start(); return; }
+        if (m_roiDraftOpen) { start(); return; }
         auto params = Collect("SetDraft", true);
         if (m_collectInvalid) { m_roiTool.clear(); SyncRoiToolField(); return; }
         if (params["direction3D"].isNull())
@@ -3428,7 +3498,10 @@ void PrototypePage::SetRoiTool(const QString& tool)
             m_panel->SendAction("Begin", params,
                 [self, start](const QString& status, const QJsonObject& result) {
                     if (!self) return;
-                    if (status != "Succeeded") {
+                    if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+                        std::cout << "ROI_BEGIN_FAIL status=" << status.toStdString()
+                                  << " error=" << result.value("error").toInt()
+                                  << " message=" << result.value("message").toString().toStdString() << std::endl;
                         const auto message = result.value("message").toString();
                         self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
                         self->m_roiTool.clear();
@@ -3437,6 +3510,7 @@ void PrototypePage::SetRoiTool(const QString& tool)
                         return;
                     }
                     self->m_roiToolDraft = true;
+                    self->m_roiDraftOpen = true;
                     start();
                 });
         } catch (const std::exception& error) {
@@ -3482,7 +3556,7 @@ void PrototypePage::SyncRoiToolField()
 void PrototypePage::ApplyRoiBrushParameters()
 {
     if (!m_panel || m_roiTool != "DrawBrush2D" && m_roiTool != "DrawBrush3D") return;
-    if (!m_panel->GetObservedState().value("hasDraft").toBool()) return;
+    if (!m_roiDraftOpen) return;
     auto params = Collect("SetDraft", true);
     if (m_collectInvalid) return;
     double radius = 1.0;
@@ -3505,6 +3579,13 @@ void PrototypePage::ApplyRoiBrushParameters()
         m_panel->SetParameters("SetDraft", params);
         m_panel->SendAction("SetDraft", m_panel->GetActionParameters("SetDraft"));
     } catch (const std::exception&) {}
+}
+void PrototypePage::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    if (m_spec.id != "roi") return;
+    // 宽度变化后布局尚未完成，延后一拍再按最终宽度重排流式按钮行。
+    QTimer::singleShot(0, this, [this] { ApplyRoiTier(); });
 }
 void PrototypePage::keyPressEvent(QKeyEvent* event)
 {
@@ -3589,9 +3670,10 @@ void PrototypePage::SendRoiEdit(const QString& ref)
         m_roiEditPanelSeen = ref;
         m_panel->SendAction("Edit", QJsonObject{{"roi", ref}}, [this, ref](const QString& status, const QJsonObject& result) {
             m_roiEditRequested = false;
-            if (status == "Succeeded") {
+            if (status == "Succeeded" || status == "SucceededWithDisplayFailure") {
                 m_roiEditActive = true;
                 m_roiEditFailed = false;
+                m_roiDraftOpen = true;
                 ReloadFromPanel();
                 std::cout << "ROI_EDIT_OPEN ref=" << ref.toStdString() << " status=" << status.toStdString() << std::endl;
             } else {
@@ -3634,6 +3716,7 @@ void PrototypePage::SaveRoiEdit()
             const auto roi = commitResult.value("roi").toString();
             std::cout << "ROI_EDIT_COMMIT roi=" << roi.toStdString() << std::endl;
             m_roiEditActive = false;
+            m_roiDraftOpen = false;
             if (!roi.isEmpty()) {
                 m_roiEditTarget = roi;
                 m_roiEditPanelSeen = roi;
@@ -3952,8 +4035,9 @@ bool PrototypePage::RunRoiOperation()
         operands.append(firstIsA ? bText : aText);
         params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}, {"operands", operands}};
     }
-    // 输出方式：合并固定新建；其余按运算页选择。更新目标时用所选输入作为编辑目标。
-    const auto selectedOutput = m_values.value("roi-output-mode").toString("CreateNew");
+    // 输出方式：合并固定新建；其余按运算页选择。未显式选择时默认新建，避免把输入对象当更新目标。
+    const auto selectedOutput = m_roiOutputExplicit
+        ? m_values.value("roi-output-mode").toString("CreateNew") : QStringLiteral("CreateNew");
     if (!params.isEmpty() && action != "Merge") params["outputMode"] = selectedOutput;
     if (selectedOutput == "UpdateTarget" && editRef.isEmpty()) {
         for (const auto* id : {"roi-morph-input", "roi-component-input", "roi-adaptive-input",

@@ -140,6 +140,8 @@ public:
     // 姿态页：仅编辑态允许改参数，确认/取消后回到禁用态。
     void SetBodyEnabled(bool enabled);
     void SetGroupVisible(const QString& title, bool visible);
+    // 选中的引用可能已被后续编辑推进；按实体解析目录里的当前修订。
+    QString CatalogRefFor(const QString& ref) const;
     // 报告页摘要等只读文本由宿主更新。
     void SetLabelText(const QString& fieldId, const QString& text);
     // 模块完成/失败回执同步到页脚状态行（调用方负责已做中文摘要）。
@@ -164,6 +166,8 @@ public:
 protected:
     void showEvent(QShowEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    // 面板宽度变化后按新的可用宽度重排 ROI 的流式按钮行。
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     ModulePanel* m_panel = nullptr;
@@ -246,6 +250,10 @@ private:
     QString m_roiTool;
     // 工具在新建页签建立、尚未提交的草稿；保存时直接 Commit，不再重复 Begin。
     bool m_roiToolDraft = false;
+    // 页面自己维护草稿是否打开：观察状态可能滞后，工具入口不能依赖它。
+    bool m_roiDraftOpen = false;
+    // 运算页输出方式：只有用户显式选过才沿用；否则运算默认新建，避免把输入对象当更新目标。
+    bool m_roiOutputExplicit = false;
     void SetRoiTool(const QString& tool);
     void EndRoiTool();
     void SyncRoiToolField();
