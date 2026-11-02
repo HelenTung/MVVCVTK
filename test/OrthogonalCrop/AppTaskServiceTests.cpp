@@ -1790,6 +1790,24 @@ void StartCandidateParams(int& failureCount)
         && sharedHistogram->GetBuildCount() == 0;
     const bool isSecondCleared = secondPorts.dataStage
         && secondPorts.dataStage->ClearDataStage(2);
+    // 默认传递函数已改为“按分布估计材料区间 + 固定折点”，不再按 min/max 映射；
+    // 这里校验结构不变量：四个折点、严格递增、落在数据值域内、不透明度斜坡固定。
+    const auto& defaultTf = capture->params.volumeTransferFunction;
+    bool isRampedDefault = defaultTf.colorNodes.size() == 4
+        && defaultTf.opacityNodes.size() == 4;
+    for (std::size_t index = 0; isRampedDefault && index < 4; ++index) {
+        const double colorScalar = defaultTf.colorNodes[index].scalar;
+        const double opacityScalar = defaultTf.opacityNodes[index].scalar;
+        isRampedDefault = std::abs(colorScalar - opacityScalar) < 1e-12
+            && colorScalar >= -3.0 - 1e-9 && colorScalar <= 5.0 + 1e-9
+            && (index == 0 || colorScalar
+                > defaultTf.colorNodes[index - 1].scalar);
+    }
+    isRampedDefault = isRampedDefault
+        && defaultTf.opacityNodes[0].opacity == 0.0
+        && defaultTf.opacityNodes[1].opacity == 0.5
+        && defaultTf.opacityNodes[2].opacity == 0.9
+        && defaultTf.opacityNodes[3].opacity == 1.0;
     const bool hasNextParams = capture->setCount > 0
         && capture->flags != UpdateFlags::None
         && capture->params.scalarRange[0] == -3.0
@@ -1801,25 +1819,7 @@ void StartCandidateParams(int& failureCount)
         && capture->params.cursorAxis == -1
         && capture->params.windowLevel.windowWidth == 8.0
         && capture->params.windowLevel.windowCenter == 1.0
-        && capture->params.volumeTransferFunction.colorNodes.size() == 4
-        && capture->params.volumeTransferFunction.opacityNodes.size() == 4
-        && capture->params.volumeTransferFunction.colorNodes[0].scalar
-            == -3.0
-        && capture->params.volumeTransferFunction.colorNodes[1].scalar
-            == 1.0
-        && std::abs(
-            capture->params.volumeTransferFunction.colorNodes[2].scalar
-                - 3.8) < 1e-12
-        && capture->params.volumeTransferFunction.colorNodes[3].scalar
-            == 5.0
-        && capture->params.volumeTransferFunction.opacityNodes[0].opacity
-            == 0.0
-        && capture->params.volumeTransferFunction.opacityNodes[1].opacity
-            == 0.0
-        && capture->params.volumeTransferFunction.opacityNodes[2].opacity
-            == 0.8
-        && capture->params.volumeTransferFunction.opacityNodes[3].opacity
-            == 1.0;
+        && isRampedDefault;
     const bool isSharedUnchanged =
         state->GetScalarRange()
             == std::array<double, 2>{ 100.0, 200.0 }
@@ -1854,6 +1854,54 @@ void StartCandidateParams(int& failureCount)
     const bool isConstantCleared = ports.dataStage
         && ports.dataStage->ClearDataStage(3);
 
+    // bottle 类分布：96% 背景 + 材料平台 + 一个离群极大值（最大值只出现在 1 个
+    // 体素上）。默认传递函数必须让材料可见，不能因离群值把材料整体映射到全透明。
+    auto bottle = vtkSmartPointer<vtkImageData>::New();
+    bottle->SetDimensions(16, 16, 16);
+    bottle->SetSpacing(1.0, 1.0, 1.0);
+    bottle->AllocateScalars(VTK_FLOAT, 1);
+    auto* bottleValues = static_cast<float*>(bottle->GetScalarPointer());
+    std::fill_n(bottleValues, 16 * 16 * 16, 0.0f);
+    for (int z = 4; z < 12; ++z)
+        for (int y = 4; y < 12; ++y)
+            for (int x = 4; x < 12; ++x)
+                bottleValues[x + 16 * (y + 16 * z)] = 5000.0f;
+    bottleValues[0] = 44545.0f;
+    bottle->GetPointData()->GetScalars()->Modified();
+    bottle->Modified();
+    (void)dataManager->SetPrimaryForTest(bottle);
+    const auto bottleSnapshot = dataManager->GetPrimaryImage();
+    const int oldBottleCount = capture->setCount;
+    const bool isBottleBuilt = ports.dataStage
+        && ports.dataStage->StartDataStage(bottleSnapshot, 4)
+            == DataStageStatus::Preparing
+        && ports.dataStage->SetDataStageReady(bottleSnapshot, 4)
+            == DataStageStatus::Ready;
+    const auto& bottleOpacity =
+        capture->params.volumeTransferFunction.opacityNodes;
+    const auto opacityAt = [&bottleOpacity](const double scalar) {
+        if (bottleOpacity.empty()) return 0.0;
+        if (scalar <= bottleOpacity.front().scalar)
+            return bottleOpacity.front().opacity;
+        if (scalar >= bottleOpacity.back().scalar)
+            return bottleOpacity.back().opacity;
+        for (std::size_t index = 1; index < bottleOpacity.size(); ++index) {
+            const auto& lower = bottleOpacity[index - 1];
+            const auto& upper = bottleOpacity[index];
+            if (scalar > upper.scalar) continue;
+            const double width = upper.scalar - lower.scalar;
+            if (width <= 0.0) return upper.opacity;
+            const double t = (scalar - lower.scalar) / width;
+            return lower.opacity + (upper.opacity - lower.opacity) * t;
+        }
+        return bottleOpacity.back().opacity;
+    };
+    const bool hasBottleMaterial = capture->setCount > oldBottleCount
+        && opacityAt(5000.0) > 0.5
+        && opacityAt(0.0) < 1e-9;
+    const bool isBottleCleared = ports.dataStage
+        && ports.dataStage->ClearDataStage(4);
+
     SetExpect(isBound
             && isBuilt
             && isSecondBound
@@ -1866,8 +1914,11 @@ void StartCandidateParams(int& failureCount)
             && isConstantBuilt
             && hasConstantWindow
             && isConstantScanSkipped
-            && isConstantCleared,
-        "candidate strategy must use a range-mapped default TF without scanning the volume",
+            && isConstantCleared
+            && isBottleBuilt
+            && hasBottleMaterial
+            && isBottleCleared,
+        "candidate strategy uses a capped-sample default TF; bottle-like material is not fully transparent",
         failureCount);
 }
 
