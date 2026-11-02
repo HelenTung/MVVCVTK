@@ -168,6 +168,12 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     auto requestedParameters=std::make_shared<QJsonObject>();
     auto formalStatistics=std::make_shared<QJsonObject>();
     auto listedSurface=std::make_shared<std::shared_ptr<const SurfaceGenerationSnapshot>>();
+    struct SortedObjects final {
+        DataRevisionRef revision;
+        std::vector<SurfaceObjectRecord> objects;
+        std::size_t limit=100;
+    };
+    auto sortedObjects=std::make_shared<std::shared_ptr<SortedObjects>>();
     const auto getEstimateSnapshot=[panel,feature]() -> std::shared_ptr<const SurfaceGenerationSnapshot>{
         auto snapshot=feature->GetPreviewSnapshot();const auto formal=feature->GetSurfaceSnapshot();
         if(!snapshot||(formal&&formal->requestId>snapshot->requestId))snapshot=formal;
@@ -183,7 +189,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         return scope;
     };
     panel->AttachAction("ReadObjects",{{"pageOffset","0"},{"pageSize","256"},{"generation","current"}},
-        [panel,feature,formalStatistics,listedSurface](auto id,const auto& p) {
+        [panel,feature,formalStatistics,listedSurface,sortedObjects](auto id,const auto& p) {
             const auto offset=GetId(p["pageOffset"]),count=GetId(p["pageSize"]);
             if(!count||count>4096)throw std::invalid_argument("对象分页大小必须为 1～4096");
             DataRevisionRef revision;
@@ -194,10 +200,32 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             if(!GetDataRevisionRefValid(revision)||!snapshot)throw std::invalid_argument("正式表面修订不可读；请从第一页显式刷新");
             *listedSurface=snapshot;
             panel->setProperty("surfaceObjectsGeneration",GetRefText(revision));
-            const auto page=snapshot->GetObjectPage(offset,static_cast<std::size_t>(count));
-            if(!page)throw std::invalid_argument("表面对象页不可读");
+            // 前端列表层：全量按体积倒序（无体积时依次用总面积、点数），默认只显示前 100 个。
+            if(!*sortedObjects||(*sortedObjects)->revision!=revision){
+                auto list=std::make_shared<SortedObjects>();list->revision=revision;
+                std::size_t cursor=0;
+                for(;;){
+                    const auto chunk=snapshot->GetObjectPage(cursor,4096);
+                    if(!chunk)break;
+                    list->objects.insert(list->objects.end(),chunk->objects.begin(),chunk->objects.end());
+                    cursor=chunk->next;
+                    if(cursor>=chunk->total||chunk->objects.empty())break;
+                }
+                std::sort(list->objects.begin(),list->objects.end(),[](const SurfaceObjectRecord& a,const SurfaceObjectRecord& b){
+                    const double av=a.volumeModelUnit3.value_or(0.0),bv=b.volumeModelUnit3.value_or(0.0);
+                    if(av!=bv)return av>bv;
+                    const double aa=a.totalAreaModelUnit2.value_or(a.areaModelUnit2.value_or(0.0));
+                    const double ba=b.totalAreaModelUnit2.value_or(b.areaModelUnit2.value_or(0.0));
+                    if(aa!=ba)return aa>ba;
+                    return a.pointCount>b.pointCount;
+                });
+                *sortedObjects=list;
+            }
+            auto list=*sortedObjects;
+            const auto shown=std::min(list->objects.size(),list->limit);
             QJsonArray rows,ids;
-            for(const auto& object:page->objects) {
+            for(std::size_t index=0;index<shown;++index){
+                const auto& object=list->objects[index];
                 rows.append(QJsonArray{QString::number(object.objectIndex),QString::number(object.pointCount),QString::number(object.triangleCount),
                     object.areaModelUnit2?QJsonValue(*object.areaModelUnit2):QJsonValue(),
                     object.totalAreaModelUnit2?QJsonValue(*object.totalAreaModelUnit2):QJsonValue(),
@@ -207,17 +235,22 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
                 ids.append(QString::number(object.objectIndex));
             }
             auto* widget=panel->GetStatisticsWidget();widget->SetTable({"对象编号","点数","三角形数","有效面积","总面积","体积","面积有效性","体积有效性","体积方法"},rows);widget->ShowTable();
-            widget->setProperty("surfaceObjectIds",ids);widget->setProperty("surfaceObjectNext",QString::number(page->next));widget->setProperty("surfaceObjectTotal",QString::number(page->total));
+            widget->setProperty("surfaceObjectIds",ids);widget->setProperty("surfaceObjectNext",QString::number(shown));
+            widget->setProperty("surfaceObjectTotal",QString::number(list->objects.size()));
             widget->setProperty("surfaceObjectGeneration",GetRefText(revision));
             widget->onRow=[panel,widget](int row){const auto ids=widget->property("surfaceObjectIds").toJsonArray();if(row<0||row>=ids.size())return;
                 panel->SendAction("SelectObject",{{"objectIndex",ids[row]},{"generation",widget->property("surfaceObjectGeneration").toString()}});};
             panel->SetComplete(id,"Observed",GetSurface(feature,*formalStatistics,static_cast<std::size_t>(offset),static_cast<std::size_t>(count),snapshot));
         },TestPolicy::Read);
-    panel->AttachAction("NextObjectPage",{},[panel](auto id,const auto&){
-        auto* widget=panel->GetStatisticsWidget();const auto next=widget->property("surfaceObjectNext").toString().toULongLong();
-        if(next>=widget->property("surfaceObjectTotal").toString().toULongLong())throw std::invalid_argument("当前已是表面对象列表末页");
-        auto parameters=panel->GetActionParameters("ReadObjects");parameters["pageOffset"]=QString::number(next);parameters["generation"]=widget->property("surfaceObjectGeneration").toString();
-        panel->SendAction("ReadObjects",parameters);panel->SetComplete(id,"Observed");
+    panel->AttachAction("NextObjectPage",{},[panel,sortedObjects](auto id,const auto&){
+        auto* widget=panel->GetStatisticsWidget();
+        if(!*sortedObjects||(*sortedObjects)->limit>=(*sortedObjects)->objects.size())
+            throw std::invalid_argument("当前已是表面对象列表末页");
+        (*sortedObjects)->limit+=100;
+        auto parameters=panel->GetActionParameters("ReadObjects");
+        parameters["pageOffset"]="0";
+        parameters["generation"]=widget->property("surfaceObjectGeneration").toString();
+        panel->SendAction("ReadObjects",parameters);panel->SetComplete(id,"Observed",{{"limit",QString::number((*sortedObjects)->limit)}});
     },TestPolicy::Read);
     const auto getObjectSnapshot=[panel,feature,listedSurface](const QJsonObject& p){
         const auto text=p["generation"].toString();

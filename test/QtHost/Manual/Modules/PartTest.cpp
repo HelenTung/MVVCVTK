@@ -74,6 +74,10 @@ struct PartPreviewDisplay : std::enable_shared_from_this<PartPreviewDisplay> {
 ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentationHostFeature> feature, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Part", parent);
+    auto partListLimit=std::make_shared<unsigned>(100);
+    panel->AttachAction("ShowMoreParts",{},[panel,partListLimit](auto id,const auto&){
+        *partListLimit+=100;panel->Observe();panel->SetComplete(id,"Observed",{{"limit",QString::number(*partListLimit)}});
+    },TestPolicy::View);
     panel->observeInBackground = true;
     auto preview = std::make_shared<PartPreviewDisplay>();
     auto segmentationParameters=std::make_shared<QJsonObject>();
@@ -185,8 +189,9 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
             "来源 "+GetRefText(catalog->sourceRevision)+" · 标签目录修订 "+QString::number(catalog->catalogRevision)+" · 全量正式零件；不替换灰度输入","体积 / mm³","零件数量"));
         return true;
     };
-    panel->onObserve = [panel, feature, preview,segmentationParameters] {
+    panel->onObserve = [panel, feature, preview,segmentationParameters,partListLimit] {
         auto summary = GetCatalog(*feature);
+        summary["partListLimit"]=QString::number(*partListLimit);
         const auto input = panel->GetSession()->GetImageDescriptor();
         try {const auto p=panel->GetActionParameters("Start");summary["parametersChanged"]=input && !segmentationParameters->isEmpty() && QJsonObject{{"source",GetRefText(input->dataRevision)},{"threshold",GetInputNumber(p,"threshold",GetScalarMidpoint(*input))},{"minPartVoxels",QString::number(GetId(p["minPartVoxels"]))}}!=*segmentationParameters;}
         catch(const std::exception&){summary["parametersChanged"]=true;}

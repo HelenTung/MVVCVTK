@@ -113,7 +113,7 @@ QString GetActionText(const QString& module, const QString& action)
     if(action=="LocateDefect")return "定位孔隙缺陷";
     if(action=="LocateDefectById")return "按原始编号定位孔隙";
     if(action=="ReadDefectGeometry")return "读取孔隙几何页";
-    if(action=="NextObjectPage")return "下一页表面对象";
+    if(action=="NextObjectPage")return "显示更多（+100）";
     if(action=="LocateObject")return "定位表面对象";
     if(action=="ReadObjectPoints")return "读取对象点页";
     if(action=="ReadObjectTriangles")return "读取对象三角形页";

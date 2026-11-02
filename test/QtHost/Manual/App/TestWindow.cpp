@@ -6476,6 +6476,72 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(state["formalSource"].toString()));
         }
         logData("END"); shot("surface-global");
+    } else if (chainId == "P2") {
+        // 零件列表：分割耗时、树节点数、前 100 截取与“显示更多（+100）”。
+        QElapsedTimer partClock; partClock.start();
+        partOnce(0);
+        const auto partMs=partClock.elapsed();
+        const auto countTree=[&]{
+            QElapsedTimer clock; clock.start();
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            int all=0,visible=0;
+            if(tree)for(QTreeWidgetItemIterator it(tree);*it;++it){
+                const auto id=(*it)->data(0,Qt::UserRole).toJsonObject()["id"].toString();
+                if(!id.startsWith("part:"))continue;
+                ++all; if(!(*it)->isHidden())++visible;
+            }
+            return std::make_tuple(all,visible,clock.elapsed());
+        };
+        QElapsedTimer settle;settle.start();while(settle.elapsed()<800){QCoreApplication::processEvents();QThread::msleep(20);}
+        auto [all,visible,refreshMs]=countTree();
+        note(QString("PART_LIST partMs=%1 nodes=%2 visible=%3 refreshMs=%4").arg(partMs).arg(all).arg(visible).arg(refreshMs));
+        if(auto* panel=GetModule("Part")){
+            QElapsedTimer moreClock; moreClock.start();
+            panel->SendAction("ShowMoreParts",QJsonObject{});
+            QElapsedTimer wait; wait.start();
+            while(wait.elapsed()<3000){QCoreApplication::processEvents();QThread::msleep(20);}
+            auto [all2,visible2,refreshMs2]=countTree();
+            note(QString("PART_LIST moreMs=%1 nodes=%2 visible=%3 refreshMs=%4").arg(moreClock.elapsed()).arg(all2).arg(visible2).arg(refreshMs2));
+        }
+        shot("part-list");
+    } else if (chainId == "L1") {
+        // 表面对象列表：体积倒序、前 100、显示更多（+100）的耗时与数量。
+        QElapsedTimer surfaceClock; surfaceClock.start();
+        surfaceOnce(0);
+        const auto surfaceMs=surfaceClock.elapsed();
+        if(auto* panel=GetModule("Surface")){
+            panel->Observe();
+            const auto read=[&](const QString& tag){
+                QElapsedTimer clock; clock.start();
+                panel->SendAction("ReadObjects",panel->GetActionParameters("ReadObjects"));
+                QElapsedTimer wait; wait.start();
+                while(wait.elapsed()<20000){
+                    QCoreApplication::processEvents();
+                    auto* widget=panel->GetStatisticsWidget();
+                    if(widget&&widget->property("surfaceObjectIds").toJsonArray().size()>0)break;
+                    QThread::msleep(20);
+                }
+                auto* widget=panel->GetStatisticsWidget();
+                const auto rows=widget?widget->property("surfaceObjectIds").toJsonArray().size():0;
+                const auto total=widget?widget->property("surfaceObjectTotal").toString():QString();
+                note(QString("SURFACE_LIST tag=%1 ms=%2 rows=%3 total=%4").arg(tag).arg(clock.elapsed()).arg(rows).arg(total));
+            };
+            read("first");
+            QElapsedTimer moreClock; moreClock.start();
+            panel->SendAction("NextObjectPage",QJsonObject{});
+            QElapsedTimer wait; wait.start();
+            while(wait.elapsed()<20000){
+                QCoreApplication::processEvents();
+                auto* widget=panel->GetStatisticsWidget();
+                if(widget&&widget->property("surfaceObjectIds").toJsonArray().size()>100)break;
+                QThread::msleep(20);
+            }
+            auto* widget=panel->GetStatisticsWidget();
+            note(QString("SURFACE_LIST tag=more ms=%1 rows=%2").arg(moreClock.elapsed())
+                .arg(widget?widget->property("surfaceObjectIds").toJsonArray().size():0));
+            shot("surface-list");
+        }
+        note(QString("SURFACE_LIST surfaceMs=%1").arg(surfaceMs));
     } else if (chainId == "SC") {
         // 比例尺截图：显示页默认四视图，抓取窗口自身绘制用于像素测量。
         ShowPage("display");

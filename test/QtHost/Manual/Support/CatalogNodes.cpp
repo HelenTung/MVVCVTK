@@ -32,8 +32,10 @@ QJsonObject PartNode(const QJsonObject& part, bool current, const QString& prefi
     const QStringList targeted{"Highlight", "ClearHighlight", "EditSelected", "SetState", "Paint", "Erase", "Fill", "Island", "Grow", "Split"};
     for (const auto& action : targeted) patches[action] = QJsonObject{{"target", binding}};
     const auto name = part["name"].toString().isEmpty() ? "零件 " + part["labelId"].toString() : part["name"].toString();
+    const auto volume=part["volumeMM3"].toDouble();
+    const auto measure=volume>0.0?QString("%1 mm³").arg(volume,0,'f',2):part["voxelCount"].toString()+" 体素";
     auto node = Node(prefix + id, name + " · 标签 " + part["labelId"].toString(),
-        current ? (part["selected"].toBool() ? "视图中高亮" : part["voxelCount"].toString() + " 体素") : "已过期", actions, patches);
+        current ? (part["selected"].toBool() ? "视图中高亮" : measure) : "已过期", actions, patches);
     node["binding"] = binding; return node;
 }
 QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current)
@@ -173,11 +175,26 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             node["description"] = "上一版目录的来源零件，仅展示真实拆分、合并或延续关系；历史来源不支持单独恢复或编辑。";
             previous[from] = node;
         }
-        for (const auto p : s["parts"].toArray()) {
-            auto node = PartNode(p.toObject(), s["hasCurrentParts"].toBool()); const auto id = node["id"].toString();
-            node["parents"] = parents.value(id); node["current"] = p.toObject()["selected"].toBool();
+        std::vector<QJsonObject> partValues;
+        for(const auto& value:s["parts"].toArray())partValues.push_back(value.toObject());
+        std::sort(partValues.begin(),partValues.end(),[](const QJsonObject& a,const QJsonObject& b){
+            const double av=a["volumeMM3"].toDouble(),bv=b["volumeMM3"].toDouble();
+            if(av!=bv)return av>bv;
+            return a["voxelCount"].toString().toULongLong()>b["voxelCount"].toString().toULongLong();});
+        const int limit=std::max(1,s["partListLimit"].toInt(100));
+        for(int index=0;index<partValues.size();++index){
+            const auto p=partValues[index];
+            auto node = PartNode(p, s["hasCurrentParts"].toBool()); const auto id = node["id"].toString();
+            node["parents"] = parents.value(id); node["current"] = p["selected"].toBool();
+            if(index>=limit)node["deferred"]=true;
             if (!kinds.value(id).isEmpty()) node["description"] = "与上一版零件目录的关系：" + kinds.value(id).join("、") + "。当前零件可执行节点菜单中的业务操作。";
             parts.append(node);
+        }
+        if(partValues.size()>limit){
+            auto more=Node("parts-show-more",QString("显示更多（+100） · 其余 %1 个").arg(partValues.size()-limit),
+                "按体积从大到小",{"ShowMoreParts"},{{"ShowMoreParts",QJsonObject{}}});
+            more["module"]="Part";
+            parts.append(more);
         }
         for (const auto& node : previous) parts.append(node);
         if (s["hasPreview"].toBool()) {

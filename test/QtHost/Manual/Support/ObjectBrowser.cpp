@@ -74,6 +74,12 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     m_addGroup->setToolTip("新建的分组只改变当前场景树的组织；持久化分组需 ROI 元信息提交。");
     layout->addWidget(m_addGroup);
     connect(m_addGroup,&QPushButton::clicked,this,&ObjectBrowser::AddLocalGroup);
+    connect(m_tree,&QTreeWidget::itemClicked,this,[this](QTreeWidgetItem* item,int){
+        if(!item)return;
+        const auto node=item->data(0,Qt::UserRole).toJsonObject();
+        if(node["id"].toString()=="parts-show-more"&&node["actions"].toArray().contains("ShowMoreParts"))
+            SendObjectAction(node["id"].toString(),"ShowMoreParts");
+    });
     connect(m_tree,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
         if(column!=0)return;
         const auto node=item->data(0,Qt::UserRole).toJsonObject();
@@ -366,7 +372,9 @@ bool ObjectBrowser::FilterItem(QTreeWidgetItem* item,const QString& text)
     bool childMatch=false;
     for(int index=0;index<item->childCount();++index)childMatch=FilterItem(item->child(index),text)||childMatch;
     const bool visible=match||childMatch;
-    item->setHidden(!text.isEmpty() && !visible);
+    const bool deferred=item->data(0,Qt::UserRole).toJsonObject()["deferred"].toBool();
+    // 未搜索时只显示前 N 个零件；搜索覆盖全部对象，命中即可显示/定位。
+    item->setHidden(text.isEmpty()?deferred:(!visible));
     if(!text.isEmpty() && childMatch)item->setExpanded(true);
     return visible;
 }
