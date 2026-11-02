@@ -38,6 +38,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QScreen>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -753,6 +754,48 @@ void TestWindow::SetActiveView(int index)
     m_activeView=index;
     std::cout<<"ACTIVEVIEW id="<<m_views[index].id.toStdString()<<std::endl;
     UpdateActiveLines();
+}
+void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
+{
+    const auto session=GetSession();
+    const auto descriptor=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    if(!(pixelsPerVoxel>0.0)||!descriptor)return;
+    // 三个正交切片在当前样本中等间距；用该间距把切片相机换算为指定屏幕像素/体素。
+    const double spacing=descriptor->spacing[0];
+    for(std::size_t index=1;index<m_views.size();++index){
+        auto* renderer=m_views[index].window->GetRenderers()->GetFirstRenderer();
+        auto* camera=renderer?renderer->GetActiveCamera():nullptr;
+        const int* size=m_views[index].window->GetSize();
+        if(!renderer||!camera||!size||size[1]<=0)continue;
+        camera->ParallelProjectionOn();
+        camera->SetParallelScale(double(size[1])*spacing/(2.0*pixelsPerVoxel));
+        m_views[index].window->Render();
+        std::cout<<"SLICEZOOM view="<<m_views[index].id.toStdString()
+                 <<" pixels_per_voxel="<<pixelsPerVoxel
+                 <<" parallelScale="<<camera->GetParallelScale()
+                 <<" size="<<size[0]<<"x"<<size[1]<<std::endl;
+    }
+}
+void TestWindow::CaptureSliceZoomShots(const QString& directory)
+{
+    if(directory.isEmpty())return;
+    QDir().mkpath(directory);
+    raise();activateWindow();
+    QCoreApplication::processEvents();QThread::msleep(400);
+    const auto capture=[this,&directory](const QString& name){
+        QCoreApplication::processEvents();QThread::msleep(700);QCoreApplication::processEvents();
+        const auto path=QDir(directory).filePath(name);
+        const bool saved=screen()&&screen()->grabWindow(winId()).save(path);
+        std::cout<<"ZOOMSHOT path="<<path.toStdString()<<" saved="<<(saved?1:0)<<std::endl;
+    };
+    SetSliceZoomPixelsPerVoxel(1.0);capture("slice-zoom-1x.png");
+    SetSliceZoomPixelsPerVoxel(4.0);capture("slice-zoom-4x.png");
+    // 切换 X 切片后复查表面截线是否跟随更新、是否残留旧线段。
+    if(auto* edit=findChild<QLineEdit*>("display-slice-x-aux")){
+        edit->setText("500");
+        QMetaObject::invokeMethod(edit,"editingFinished");
+        capture("slice-zoom-4x-slice-switched.png");
+    }
 }
 void TestWindow::DragViewSplitters()
 {
@@ -2307,6 +2350,62 @@ bool TestWindow::ApplyState(const QString& state)
         QTimer::singleShot(240000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
         return true;
     }
+    // 测试钩子：表面测定量值取证；fix-surface-iso:<ISO> 或 fix-surface-range:<ISO>:<背景>:<材料>。
+    if(state=="fix-surface-auto" || state.startsWith("fix-surface-iso:")
+        || state.startsWith("fix-surface-range:")){
+        auto* page=ActivePage();auto* panel=GetModule("Surface");
+        if(!page||!panel)return false;
+        const bool isRange=state.startsWith("fix-surface-range:");
+        const auto values=state.mid(isRange?QString("fix-surface-range:").size()
+            :QString("fix-surface-iso:").size()).split(':');
+        const QString iso=(state.startsWith("fix-surface-iso:")||isRange)?values.value(0):QString();
+        if(!iso.isEmpty()){
+            if(auto* button=findChild<QAbstractButton*>("surface-source-manual"))button->click();
+            page->SetFieldText("surface-iso",iso);
+            if(isRange){
+                page->SetFieldText("surface-low",values.value(1));
+                page->SetFieldText("surface-high",values.value(2));
+            }
+        }
+        m_stateReady=false;
+        auto step=std::make_shared<bool>(false);
+        auto* timer=new QTimer(this);timer->setObjectName("surfaceMetricsPoll");timer->setInterval(500);
+        connect(timer,&QTimer::timeout,this,[this,panel,timer,step,iso]{
+            if(panel->GetHasPending()){*step=true;return;}
+            if(!*step)return;
+            timer->stop();timer->deleteLater();
+            panel->Observe();
+            const auto s=panel->GetObservedState();
+            const auto estimate=s["isoEstimate"].toObject();
+            std::cout<<"SURFACE_METRICS mode="<<(iso.isEmpty()?"auto":"iso="+iso.toStdString())
+                <<" stage="<<s["stage"].toInt()
+                <<" points="<<s["points"].toString().toStdString()
+                <<" objectCount="<<s["objectCount"].toVariant().toString().toStdString()
+                <<" areaMM2="<<QString::number(s["surfaceAreaMM2"].toDouble(),'g',17).toStdString()
+                <<" volumeMM3="<<QString::number(s["surfaceVolumeMM3"].toDouble(),'g',17).toStdString()
+                <<" totalAreaMM2="<<QString::number(s["totalSurfaceAreaMM2"].toDouble(),'g',17).toStdString()
+                <<" totalVolumeMM3="<<QString::number(s["totalSurfaceVolumeMM3"].toDouble(),'g',17).toStdString()
+                <<" areaObjects="<<s["surfaceAreaObjectCount"].toString().toStdString()
+                <<" volumeObjects="<<s["surfaceVolumeObjectCount"].toString().toStdString()
+                <<" iso="<<QString::number(estimate["iso"].toDouble(),'g',17).toStdString()
+                <<" background="<<QString::number(estimate["background"].toDouble(),'g',17).toStdString()
+                <<" material="<<QString::number(estimate["material"].toDouble(),'g',17).toStdString()
+                <<" error=\""<<s["error"].toString().toStdString()<<"\""
+                <<" params=\""<<s["canonicalParameters"].toString().toStdString()<<"\""<<std::endl;
+            // 取证截图必须等到表面真正显示后再做；目录由启动环境显式给出。
+            const auto shots=qEnvironmentVariable("MVVCVTK_SURFACE_SHOTS");
+            if(!shots.isEmpty())CaptureSliceZoomShots(shots);
+            m_stateReady=true;
+        });
+        QTimer::singleShot(1800,this,[this,timer,step]{
+            if(auto* run=findChild<QPushButton*>("surface-run"))run->click();
+            // 小数据可能是同步完成：提交后即允许轮询在本轮结束，避免等不到 pending。
+            *step=true;
+            timer->start();
+        });
+        QTimer::singleShot(600000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+        return true;
+    }
     if(state=="artifact-diffusion"){
         if(auto* button=findChild<QAbstractButton*>("artifact-methods-diffusion")){button->click();return true;}
         return false;
@@ -3362,6 +3461,13 @@ bool TestWindow::ApplyState(const QString& state)
             }
         });
         wait->start();
+        return true;
+    }
+    // 测试钩子：按“屏幕像素/体素”设置三个切片视图的平行投影缩放并立即绘制。
+    if(state.startsWith("fix-slice-zoom:")){
+        bool ok=false;const double pixelsPerVoxel=state.mid(QString("fix-slice-zoom:").size()).toDouble(&ok);
+        if(!ok||pixelsPerVoxel<=0.0)return false;
+        SetSliceZoomPixelsPerVoxel(pixelsPerVoxel);
         return true;
     }
     if(state.startsWith("view-layout-")){

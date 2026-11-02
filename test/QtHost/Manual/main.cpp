@@ -790,6 +790,9 @@ int main(int argc, char* argv[])
                     } else if (interact.startsWith("roi-tab-")) {
                         const auto mode = interact.mid(QString("roi-tab-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-task-" + mode)) button->click();
+                    } else if (interact.startsWith("slice-zoom-shots:")) {
+                        // 显示取证：三个切片视图分别放大到 1:1 与 4:1 并各截一张窗口图。
+                        window.CaptureSliceZoomShots(interact.mid(QString("slice-zoom-shots:").size()));
                     } else if (interact.startsWith("histogram-drag-")) {
                         // 直方图标线：进程内窗口事件路径，命中测试与真实鼠标一致，不触碰桌面。
                         const auto key = interact.mid(QString("histogram-drag-").size());
