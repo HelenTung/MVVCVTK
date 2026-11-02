@@ -82,12 +82,16 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         if(node["kind"]=="group"){
             // 分组眼睛是组内投影的批量显隐；改动子项时不再重复触发单对象菜单逻辑。
             const QSignalBlocker blocker(m_tree);
-            for(int index=0;index<item->childCount();++index)
-                item->child(index)->setCheckState(0,visible?Qt::Checked:Qt::Unchecked);
+            for(int index=0;index<item->childCount();++index){
+                auto* child=item->child(index);
+                if(child->checkState(0)!=(visible?Qt::Checked:Qt::Unchecked))
+                    child->setCheckState(0,visible?Qt::Checked:Qt::Unchecked);
+            }
+            // 只下发状态确实变化的叶项；组内已一致时不再产生逐对象请求风暴。
             for(const auto value:node["children"].toArray()){
                 const auto leaf=value.toObject();
-                if(leaf["isVisible"].isBool())
-                    SendObjectAction(leaf["id"].toString(),leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",visible}});
+                if(!leaf["isVisible"].isBool() || leaf["isVisible"].toBool()==visible)continue;
+                SendObjectAction(leaf["id"].toString(),leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",visible}});
             }
             return;
         }
