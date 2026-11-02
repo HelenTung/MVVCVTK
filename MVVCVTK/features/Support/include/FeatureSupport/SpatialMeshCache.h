@@ -70,12 +70,6 @@ public:
         }
         const auto entry=found->second;entry->used=++m_clock;entry->isPending=true;
         if(!entry->previous&&m_reuseGeometry)entry->previous=std::move(heldGeometry);
-        // 队列满时按“暂缓”返回并保留条目；若继续提交，Submit 会返回空令牌，
-        // 上层会把条目当作终止态删除，下一帧重新建立并重复装饰工作。
-        if(!m_queue->HasCapacity()){
-            entry->isPending=false;
-            return Read{{},{},false,true,m_styleVersion,entry};
-        }
         const auto weak=weak_from_this();const auto version=m_styleVersion;
         const std::weak_ptr<Entry> weakEntry=entry;
         std::shared_ptr<std::atomic<bool>> admitted;

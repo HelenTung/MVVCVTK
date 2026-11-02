@@ -21,11 +21,6 @@ public:
     // 在途上限：显示读取单个任务只解码一个批次；上限过小时，切片视窗每帧可推进的
     // 批次被卡在 8 个，整卷表面在切片切换时需要多帧才能追平。
     static constexpr std::size_t maxInFlight=8;
-    bool HasCapacity()
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        return !m_stopping&&TotalLocked()<maxInFlight;
-    }
     // 切片截线读取优先于整卷三维表面块读取：忙期两维切片仍要即时响应。
     std::shared_ptr<std::atomic<bool>> Submit(Task task,bool highPriority=false)
     {
