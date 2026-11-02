@@ -2329,11 +2329,11 @@ bool PrototypePage::SendCropPreview()
     };
     auto startGate = std::make_shared<CropRetryGate>();
     auto tryStart = std::make_shared<std::function<void()>>();
-    *tryStart = [this, shape, removal, exact, generation, startTries, tryStart, busy, stopPreview, previewClock] {
+    *tryStart = [this, shape, removal, exact, generation, startGate, tryStart, busy, stopPreview, previewClock] {
         if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
         try {
             m_panel->SendAction("Start", QJsonObject{{"shape", shape}, {"removalMode", removal}},
-                [this, exact, generation, tryStart, busy, stopPreview, previewClock](const QString& status, const QJsonObject& result) {
+                [this, exact, generation, startGate, tryStart, busy, stopPreview, previewClock](const QString& status, const QJsonObject& result) {
                 if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                 std::cout<<"CROP_START status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()
@@ -2354,11 +2354,11 @@ bool PrototypePage::SendCropPreview()
                 if (!m_panel) return;
                 auto appendGate = std::make_shared<CropRetryGate>();
                 auto tryAppend = std::make_shared<std::function<void()>>();
-                *tryAppend = [this, exact, generation, appendTries, tryAppend, busy, stopPreview, previewClock] {
+                *tryAppend = [this, exact, generation, appendGate, tryAppend, busy, stopPreview, previewClock] {
                     if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                     try {
                         m_panel->SendAction("AppendExact", exact,
-                            [this, generation, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
+                            [this, generation, appendGate, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
                             if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                             std::cout<<"CROP_APPEND_DONE status="<<appendStatus.toStdString()
                                      <<" ms="<<previewClock->elapsed()<<std::endl;

@@ -776,7 +776,8 @@ ProtoPageSpec BuildRoiSpec()
     transformDomainPolicy.columns = 2;
     transformDomainPolicy.when = transformWhen;
     // 区域显示：独立体渲染开关/颜色/采样不透明度与边界显示方式。
-    auto& displayGroup = AddGroup(spec.groups, "区域显示");
+    const auto displayWhen = WhenIs("roi-task", "display");
+    auto& displayGroup = AddGroup(spec.groups, "区域显示", displayWhen);
     auto& displayRoi = AddField(displayGroup, "roi-display-roi", "区域", "reference");
     displayRoi.placeholder = "选择要显示设置的 ROI";
     displayRoi.kinds = "roi";

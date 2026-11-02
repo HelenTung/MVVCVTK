@@ -1027,17 +1027,23 @@ void TestWindow::StartRotationMeasurement(const int durationMs)
     m_isMeasuringRotation=true;
     QElapsedTimer timer;timer.start();
     const QPoint center=widget->rect().center();
-    QTest::mousePress(widget,Qt::LeftButton,Qt::NoModifier,center);
+    // 不依赖 QtTest 链接：按测试工作台既有方式直接投递 QMouseEvent。
+    const auto sendMouse=[widget](QEvent::Type type,const QPoint& local,Qt::MouseButton button,Qt::MouseButtons buttons) {
+        const QPoint global=widget->mapToGlobal(local);
+        QMouseEvent event(type,local,global,button,buttons,Qt::NoModifier);
+        QApplication::sendEvent(widget,&event);
+    };
+    sendMouse(QEvent::MouseButtonPress,center,Qt::LeftButton,Qt::LeftButton);
     int step=0;
     while(timer.elapsed()<durationMs){
         const double angle=step*0.15;
         const QPoint point=center+QPoint(int(40.0*std::sin(angle)),int(12.0*std::cos(angle)));
-        QTest::mouseMove(widget,point,5);
+        sendMouse(QEvent::MouseMove,point,Qt::NoButton,Qt::LeftButton);
         QCoreApplication::processEvents(QEventLoop::AllEvents,5);
         QThread::msleep(10);
         ++step;
     }
-    QTest::mouseRelease(widget,Qt::LeftButton,Qt::NoModifier,center);
+    sendMouse(QEvent::MouseButtonRelease,center,Qt::LeftButton,Qt::NoButton);
     m_isMeasuringRotation=false;
     if(m_rotationTimes.size()<2){
         std::cout<<"ROTATE_P95 samples="<<m_rotationTimes.size()<<" p50=- p95=- max=-"<<std::endl;

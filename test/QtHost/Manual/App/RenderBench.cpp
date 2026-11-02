@@ -79,6 +79,7 @@ struct ActionState final {
     bool isDone = false;
     QString status;
     QJsonObject result;
+    qint64 elapsedMs = 0;
 };
 
 bool SendAction(ModulePanel* panel, const QString& action, const QJsonObject& params,
@@ -86,8 +87,11 @@ bool SendAction(ModulePanel* panel, const QString& action, const QJsonObject& pa
 {
     if (!panel) return false;
     const auto state = std::make_shared<ActionState>();
+    const auto clock = std::make_shared<QElapsedTimer>();
+    clock->start();
     try {
-        panel->SendAction(action, params, [state](const QString& status, const QJsonObject& result) {
+        panel->SendAction(action, params, [state, clock](const QString& status, const QJsonObject& result) {
+            state->elapsedMs = clock->elapsed();
             state->isDone = true;
             state->status = status;
             state->result = result;
