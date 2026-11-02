@@ -101,15 +101,16 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             HostViewSetRequest request;request.targetView.viewId=view.id;request.visibility=visibility;
             requests.push_back(std::move(request));
         }
-        struct Batch{std::size_t remaining;QStringList errors;};
-        auto batch=std::make_shared<Batch>();batch->remaining=requests.size();
+        struct Batch{std::size_t remaining;QStringList errors;QElapsedTimer timer;};
+        auto batch=std::make_shared<Batch>();batch->remaining=requests.size();batch->timer.start();
         const QPointer<ModulePanel> owner(panel);bool accepted=false;
         for(auto& request:requests){
             const auto complete=[owner,batch,id](HostResult result){
                 if(!owner)return;
                 if(!result.isSucceeded)batch->errors.append(QString::fromStdString(result.message));
                 if(--batch->remaining==0)owner->SetComplete(id,batch->errors.isEmpty()?"Succeeded":"Failed",
-                    {{"message",batch->errors.isEmpty()?QString("已更新切片灰度显示"):batch->errors.join("；")}});
+                    {{"message",batch->errors.isEmpty()?QString("已更新切片灰度显示"):batch->errors.join("；")},
+                     {"ms",batch->timer.elapsed()}});
             };
             const auto admission=panel->GetSession()->SendRequest(std::move(request),complete);
             if(admission.status==HostAdmissionStatus::Accepted)accepted=true;

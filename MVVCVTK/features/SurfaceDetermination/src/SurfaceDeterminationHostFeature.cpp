@@ -279,6 +279,7 @@ private:
     bool RemoveDisplay();
     bool SendDisplayDelta();
     bool SetVisibility(const SurfaceVisibilityRequest& request);
+    void ApplyLayerVisibility();
     bool SetObjectSelection(const SurfaceObjectSelectionRequest& request);
     bool SetObjectPicking(bool enabled);
     InteractionResult OnObjectInput(const InteractionEvent& event);
@@ -1128,18 +1129,7 @@ bool SurfaceDeterminationHostFeature::Impl::BuildBindings(
 {
     if (!displayData || !source || !source->image || !m_views) return false;
     bindings.reserve(views.size());
-    const auto state = GetState();
     for (const HostFeatureView& view : views) {
-        const bool is3D = view.role == HostRenderViewRole::Primary3D
-            || view.role == HostRenderViewRole::Composite3D;
-        const bool isSlice = view.role == HostRenderViewRole::TopDownSlice
-            || view.role == HostRenderViewRole::FrontBackSlice
-            || view.role == HostRenderViewRole::LeftRightSlice;
-        // 3D 网格与 2D 截线分别受显隐开关控制；未勾选的视图不建叠加。
-        if ((is3D && !state.is3DVisible)
-            || (isSlice && !state.isSliceVisible)) {
-            continue;
-        }
         auto service = m_views->GetOverlayPort(view.id);
         auto overlay = service
             ? CreateOverlay(view.role, isPreview) : nullptr;
@@ -1310,6 +1300,7 @@ void SurfaceDeterminationHostFeature::Impl::ContinueObjectSelection()
             m_objectOperation.status = FeatureRunStatus::Preparing;
             ++m_objectOperation.stateRevision;
             if(BuildBindings(display,job->views,job->source,m_objectBindings,true)) {
+                ApplyLayerVisibility();
                 auto active=GetViewIds(job->views);
                 for(const auto& binding:m_bindings)active.push_back(binding.viewId);
                 std::sort(active.begin(),active.end());active.erase(std::unique(active.begin(),active.end()),active.end());
@@ -1494,6 +1485,21 @@ InteractionResult SurfaceDeterminationHostFeature::Impl::OnObjectInput(const Int
     return {true,true,succeeded,succeeded?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
 }
 
+void SurfaceDeterminationHostFeature::Impl::ApplyLayerVisibility()
+{
+    const auto state = GetState();
+    const auto apply = [&state](const std::vector<OverlayBinding>& bindings) {
+        for (const auto& binding : bindings) {
+            if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))
+                mesh->SetLayerVisible(state.isOverlayVisible && state.is3DVisible);
+            else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))
+                slice->SetLayerVisible(state.isOverlayVisible && state.isSliceVisible);
+        }
+    };
+    apply(m_bindings);
+    apply(m_objectBindings);
+}
+
 bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
     const SurfaceVisibilityRequest& request)
 {
@@ -1515,12 +1521,20 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
             layerChanged = true;
         }
     }
-    if (layerChanged || !request.isVisible) {
+    if (!request.isVisible) {
         if (!RemoveDisplay()) return false;
-        if (!request.isVisible) {
-            m_isDisplayPending = false;
-            return true;
+        m_isDisplayPending = false;
+        return true;
+    }
+    if (layerChanged) {
+        // 只切 actor 可见性：不重建 5.8M 点叠加，也不重新准备显示几何。
+        ApplyLayerVisibility();
+        if (m_host) {
+            (void)m_host->SetActiveViews(GetViewIds(m_activeViews));
+            (void)m_host->SendWorkAvailable();
         }
+        m_isDisplayPending = false;
+        return true;
     }
     m_isDisplayPending = !SetDisplayProjection();
     return !m_isDisplayPending;
@@ -1636,6 +1650,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
         }
         catch (...) { RemoveBindings(bindings); return false; }
         m_bindings = std::move(bindings);
+        ApplyLayerVisibility();
     }
     return SendDisplayDelta();
 }

@@ -3,6 +3,7 @@
 #include "Render/Support/FeatureOverlayBase.h"
 #include "Render/Support/SpatialMeshView.h"
 
+#include <vtkActor.h>
 #include <vtkSmartPointer.h>
 #include <vtkWeakPointer.h>
 
@@ -25,6 +26,8 @@ public:
     void SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,
         std::size_t capacity,std::function<void()> requestFrame);
     FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
+    // 图层显隐只切换 actor 可见性，不重建 5.8M 点叠加。
+    void SetLayerVisible(bool isVisible) { if (m_actor) m_actor->SetVisibility(isVisible ? 1 : 0); }
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
     void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
 
@@ -46,6 +49,7 @@ public:
     void SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,
         std::size_t capacity,std::function<void()> requestFrame);
     FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
+    void SetLayerVisible(bool isVisible) { if (m_actor) m_actor->SetVisibility(isVisible ? 1 : 0); }
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
     void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
 

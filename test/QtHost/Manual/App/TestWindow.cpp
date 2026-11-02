@@ -4059,6 +4059,7 @@ void TestWindow::BuildSession()
                         [visible](const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION gray visible="<<visible
                                      <<" status="<<status.toStdString()
+                                     <<" ms="<<result.value("ms").toInt()
                                      <<" msg="<<result.value("message").toString().toStdString()<<std::endl;
                         });
             };            prototype->onContentVisible=[this](bool visible){
