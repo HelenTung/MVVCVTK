@@ -3031,148 +3031,88 @@ Cells GetSmoothedCells(const ImageGrid3DPayload& image,const RoiReadSnapshot& in
         double constantY=0;for(auto k=-radius;k<=radius;++k)constantY+=constantX*weights[std::size_t(k+radius)];
         double constantZ=0;for(auto k=-radius;k<=radius;++k)constantZ+=constantY*weights[std::size_t(k+radius)];
         auto nextZ=extent[4];Cells result;
+        std::vector<std::vector<std::pair<std::int64_t,std::int64_t>>> rowRuns(rowCount);
+#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
+        std::vector<std::vector<std::pair<Index,double>>> rowValues(rowCount);
+#endif
         for(auto z=extent[4];z<=extent[5];++z){
             const auto needed=std::min(extent[5],z+radius);
             for(;nextZ<=needed;++nextZ){
-                CheckCancel(request);std::fill(raw.begin(),raw.end(),0.);
-                for(auto y=extent[2];y<=extent[3];++y){CheckCancel(request);
-                    const auto base=std::size_t(y-extent[2])*dimensions[0];
+                // 三遍可分离 FIR 都按 y 行独立并行：每个输出点的加法顺序与串行实现相同。
+                RunParallelIndexed(request,rowCount,16,[&](std::size_t rowIndex,const RoiOperationRequest&,std::size_t){
+                    const auto y=extent[2]+std::int64_t(rowIndex);const auto base=rowIndex*dimensions[0];
+                    std::fill(raw.begin()+std::ptrdiff_t(base),raw.begin()+std::ptrdiff_t(base+dimensions[0]),0.);
                     std::size_t runs=0;std::int64_t lowMost=INT64_MAX,highMost=INT64_MIN;
                     for(const auto& run:original.GetRow({y,nextZ})){
                         const auto low=std::max(run.first,extent[0]),high=std::min(run.second,extent[1]);
                         if(low>high)continue;
-                        std::fill(raw.begin()+base+std::size_t(low-extent[0]),raw.begin()+base+std::size_t(high-extent[0])+1,1.);
-                        ++runs;lowMost=std::min(lowMost,low);highMost=std::max(highMost,high);
-                    }
-                    xFullRow[std::size_t(y-extent[2])]=runs==1 && lowMost<=extent[0] && highMost>=extent[1];
-                }
+                        std::fill(raw.begin()+std::ptrdiff_t(base+std::size_t(low-extent[0])),raw.begin()+std::ptrdiff_t(base+std::size_t(high-extent[0])+1),1.);
+                        ++runs;lowMost=std::min(lowMost,low);highMost=std::max(highMost,high);}
+                    xFullRow[rowIndex]=runs==1 && lowMost<=extent[0] && highMost>=extent[1];
+                });
                 // 只有整行都被成员覆盖（单个 run 覆盖整个 extent 行）时整行取常量；
                 // 否则整行仍走原逐点循环。纯结构条件，不依赖占比。
-                for(auto y=extent[2];y<=extent[3];++y){
-                    const auto rowIndex=std::size_t(y-extent[2]);
+                RunParallelIndexed(request,rowCount,16,[&](std::size_t rowIndex,const RoiOperationRequest&,std::size_t){
                     const auto base=rowIndex*dimensions[0];
+                    const auto filterX=[&](std::int64_t x){double value=0;
+                        const auto first=std::max(-radius,extent[0]-x),last=std::min(radius,extent[1]-x);const auto at=std::size_t(x-extent[0])+base;
+                        for(auto k=first;k<=last;++k)value+=raw[std::size_t(std::int64_t(at)+k)]*weights[std::size_t(k+radius)];return value;};
                     if(xFullRow[rowIndex] && extent[0]+radius<=extent[1]-radius){
                         const auto loX=extent[0]+radius,hiX=extent[1]-radius;
-                        for(auto x=extent[0];x<loX;++x){
-                            if(!(visited++%1024))CheckCancel(request);double value=0;
-                            const auto first=std::max(-radius,extent[0]-x),last=std::min(radius,extent[1]-x);
-                            const auto at=std::size_t(x-extent[0])+base;
-                            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=raw[std::size_t(std::int64_t(at)+k)]*weights[std::size_t(k+radius)];}
-                            alongX[at]=value;
-                        }
+                        for(auto x=extent[0];x<loX;++x)alongX[std::size_t(x-extent[0])+base]=filterX(x);
                         std::fill(alongX.begin()+std::ptrdiff_t(base+std::size_t(loX-extent[0])),alongX.begin()+std::ptrdiff_t(base+std::size_t(hiX-extent[0])+1),constantX);
-                        for(auto x=hiX+1;x<=extent[1];++x){
-                            if(!(visited++%1024))CheckCancel(request);double value=0;
-                            const auto first=std::max(-radius,extent[0]-x),last=std::min(radius,extent[1]-x);
-                            const auto at=std::size_t(x-extent[0])+base;
-                            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=raw[std::size_t(std::int64_t(at)+k)]*weights[std::size_t(k+radius)];}
-                            alongX[at]=value;
-                        }
-                    }else{
-                        for(auto x=extent[0];x<=extent[1];++x){
-                            if(!(visited++%1024))CheckCancel(request);double value=0;
-                            const auto first=std::max(-radius,extent[0]-x),last=std::min(radius,extent[1]-x);
-                            const auto at=std::size_t(x-extent[0])+base;
-                            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=raw[std::size_t(std::int64_t(at)+k)]*weights[std::size_t(k+radius)];}
-                            alongX[at]=value;
-                        }
-                    }
-                }
+                        for(auto x=hiX+1;x<=extent[1];++x)alongX[std::size_t(x-extent[0])+base]=filterX(x);
+                    }else for(auto x=extent[0];x<=extent[1];++x)alongX[std::size_t(x-extent[0])+base]=filterX(x);
+                });
                 const auto slotIndex=std::size_t(nextZ-extent[4])%planes;
                 const auto slot=slotIndex*plane;
-                for(auto y=extent[2];y<=extent[3];++y){
-                    const auto rowIndex=std::size_t(y-extent[2]);
-                    const auto base=rowIndex*dimensions[0];
+                RunParallelIndexed(request,rowCount,16,[&](std::size_t rowIndex,const RoiOperationRequest&,std::size_t){
+                    const auto y=extent[2]+std::int64_t(rowIndex);const auto base=rowIndex*dimensions[0];
                     bool full=y-radius>=extent[2] && y+radius<=extent[3];
                     if(full)for(auto k=-radius;k<=radius && full;++k)full=xFullRow[std::size_t(y+k-extent[2])]!=0;
                     yFullRow[slotIndex*rowCount+rowIndex]=full?1:0;
+                    const auto filterY=[&](std::int64_t x){double value=0;
+                        const auto first=std::max(-radius,extent[2]-y),last=std::min(radius,extent[3]-y);const auto at=std::size_t(x-extent[0])+base;
+                        for(auto k=first;k<=last;++k)value+=alongX[std::size_t(std::int64_t(at)+k*std::int64_t(dimensions[0]))]*weights[std::size_t(k+radius)];return value;};
                     if(full && extent[0]+radius<=extent[1]-radius){
                         const auto loX=extent[0]+radius,hiX=extent[1]-radius;
-                        for(auto x=extent[0];x<loX;++x){
-                            if(!(visited++%1024))CheckCancel(request);double value=0;
-                            const auto first=std::max(-radius,extent[2]-y),last=std::min(radius,extent[3]-y);
-                            const auto at=std::size_t(x-extent[0])+base;
-                            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=alongX[std::size_t(std::int64_t(at)+k*std::int64_t(dimensions[0]))]*weights[std::size_t(k+radius)];}
-                            alongY[slot+at]=value;
-                        }
+                        for(auto x=extent[0];x<loX;++x)alongY[slot+std::size_t(x-extent[0])+base]=filterY(x);
                         std::fill(alongY.begin()+std::ptrdiff_t(slot+base+std::size_t(loX-extent[0])),alongY.begin()+std::ptrdiff_t(slot+base+std::size_t(hiX-extent[0])+1),constantY);
-                        for(auto x=hiX+1;x<=extent[1];++x){
-                            if(!(visited++%1024))CheckCancel(request);double value=0;
-                            const auto first=std::max(-radius,extent[2]-y),last=std::min(radius,extent[3]-y);
-                            const auto at=std::size_t(x-extent[0])+base;
-                            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=alongX[std::size_t(std::int64_t(at)+k*std::int64_t(dimensions[0]))]*weights[std::size_t(k+radius)];}
-                            alongY[slot+at]=value;
-                        }
-                    }else{
-                        for(auto x=extent[0];x<=extent[1];++x){
-                            if(!(visited++%1024))CheckCancel(request);double value=0;
-                            const auto first=std::max(-radius,extent[2]-y),last=std::min(radius,extent[3]-y);
-                            const auto at=std::size_t(x-extent[0])+base;
-                            for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);value+=alongX[std::size_t(std::int64_t(at)+k*std::int64_t(dimensions[0]))]*weights[std::size_t(k+radius)];}
-                            alongY[slot+at]=value;
-                        }
-                    }
-                }
+                        for(auto x=hiX+1;x<=extent[1];++x)alongY[slot+std::size_t(x-extent[0])+base]=filterY(x);
+                    }else for(auto x=extent[0];x<=extent[1];++x)alongY[slot+std::size_t(x-extent[0])+base]=filterY(x);
+                });
             }
-            for(auto y=extent[2];y<=extent[3];++y){auto runStart=extent[1]+1;
-                const auto rowIndex=std::size_t(y-extent[2]);
+            for(auto& runs:rowRuns)runs.clear();
+#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
+            for(auto& values:rowValues)values.clear();
+#endif
+            RunParallelIndexed(request,rowCount,16,[&](std::size_t rowIndex,const RoiOperationRequest&,std::size_t){
+                const auto y=extent[2]+std::int64_t(rowIndex);auto& runs=rowRuns[rowIndex];std::int64_t runStart=extent[1]+1;
                 bool full=z-radius>=extent[4] && z+radius<=extent[5];
                 if(full)for(auto k=-radius;k<=radius && full;++k){const auto s=std::size_t(z+k-extent[4])%planes;full=yFullRow[s*rowCount+rowIndex]!=0;}
+                const auto filterZ=[&](std::int64_t x){double value=0;
+                    const auto first=std::max(-radius,extent[4]-z),last=std::min(radius,extent[5]-z);
+                    const auto at=std::size_t(x-extent[0])+dimensions[0]*std::size_t(y-extent[2]);
+                    for(auto k=first;k<=last;++k){const auto slot=std::size_t(z+k-extent[4])%planes*plane;value+=alongY[slot+at]*weights[std::size_t(k+radius)];}return value;};
+                const auto select=[&](std::int64_t x,double value){const Index i{x,y,z};
+#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
+                    rowValues[rowIndex].push_back({i,value});
+#endif
+                    const bool selected=GetValidCell(image,i) && value>=.5;
+                    if(selected){if(runStart>extent[1])runStart=x;}
+                    else if(runStart<=extent[1]){runs.push_back({runStart,x-1});runStart=extent[1]+1;}};
                 if(full && extent[0]+radius<=extent[1]-radius){
                     const auto loX=extent[0]+radius,hiX=extent[1]-radius;
-                    for(auto x=extent[0];x<loX;++x){
-                        if(!(visited++%1024))CheckCancel(request);double value=0;
-                        const auto first=std::max(-radius,extent[4]-z),last=std::min(radius,extent[5]-z);
-                        const auto at=std::size_t(x-extent[0])+dimensions[0]*std::size_t(y-extent[2]);
-                        for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);const auto slot=std::size_t(z+k-extent[4])%planes*plane;value+=alongY[slot+at]*weights[std::size_t(k+radius)];}
-                        Index i{x,y,z};
+                    for(auto x=extent[0];x<loX;++x)select(x,filterZ(x));
+                    for(auto x=loX;x<=hiX;++x)select(x,constantZ);
+                    for(auto x=hiX+1;x<=extent[1];++x)select(x,filterZ(x));
+                }else for(auto x=extent[0];x<=extent[1];++x)select(x,filterZ(x));
+                if(runStart<=extent[1])runs.push_back({runStart,extent[1]});
+            });
+            for(std::size_t rowIndex=0;rowIndex<rowCount;++rowIndex)for(const auto& run:rowRuns[rowIndex])result.InsertRun({run.first,extent[2]+std::int64_t(rowIndex),z},run.second);
 #if defined(MVVCVTK_ROI_SMOOTH_VALUES)
-                        smoothDiagnosticValues.push_back({i,value});
+            for(std::size_t rowIndex=0;rowIndex<rowCount;++rowIndex)for(const auto& value:rowValues[rowIndex])smoothDiagnosticValues.push_back(value);
 #endif
-                        const bool selected=GetValidCell(image,i) && value>=.5;
-                        if(selected){if(runStart>extent[1])runStart=x;}
-                        else if(runStart<=extent[1]){result.InsertRun({runStart,y,z},x-1);runStart=extent[1]+1;}
-                    }
-                    for(auto x=loX;x<=hiX;++x){
-                        if(!(visited++%1024))CheckCancel(request);const double value=constantZ;
-                        Index i{x,y,z};
-#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
-                        smoothDiagnosticValues.push_back({i,value});
-#endif
-                        const bool selected=GetValidCell(image,i) && value>=.5;
-                        if(selected){if(runStart>extent[1])runStart=x;}
-                        else if(runStart<=extent[1]){result.InsertRun({runStart,y,z},x-1);runStart=extent[1]+1;}
-                    }
-                    for(auto x=hiX+1;x<=extent[1];++x){
-                        if(!(visited++%1024))CheckCancel(request);double value=0;
-                        const auto first=std::max(-radius,extent[4]-z),last=std::min(radius,extent[5]-z);
-                        const auto at=std::size_t(x-extent[0])+dimensions[0]*std::size_t(y-extent[2]);
-                        for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);const auto slot=std::size_t(z+k-extent[4])%planes*plane;value+=alongY[slot+at]*weights[std::size_t(k+radius)];}
-                        Index i{x,y,z};
-#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
-                        smoothDiagnosticValues.push_back({i,value});
-#endif
-                        const bool selected=GetValidCell(image,i) && value>=.5;
-                        if(selected){if(runStart>extent[1])runStart=x;}
-                        else if(runStart<=extent[1]){result.InsertRun({runStart,y,z},x-1);runStart=extent[1]+1;}
-                    }
-                }else{
-                    for(auto x=extent[0];x<=extent[1];++x){
-                        if(!(visited++%1024))CheckCancel(request);double value=0;
-                        const auto first=std::max(-radius,extent[4]-z),last=std::min(radius,extent[5]-z);
-                        const auto at=std::size_t(x-extent[0])+dimensions[0]*std::size_t(y-extent[2]);
-                        for(auto k=first;k<=last;++k){if(!(visited++%1024))CheckCancel(request);const auto slot=std::size_t(z+k-extent[4])%planes*plane;value+=alongY[slot+at]*weights[std::size_t(k+radius)];}
-                        Index i{x,y,z};
-#if defined(MVVCVTK_ROI_SMOOTH_VALUES)
-                        smoothDiagnosticValues.push_back({i,value});
-#endif
-                        const bool selected=GetValidCell(image,i) && value>=.5;
-                        if(selected){if(runStart>extent[1])runStart=x;}
-                        else if(runStart<=extent[1]){result.InsertRun({runStart,y,z},x-1);runStart=extent[1]+1;}
-                    }
-                }
-                if(runStart<=extent[1])result.InsertRun({runStart,y,z},extent[1]);
-            }
         }
         return result;
     }
