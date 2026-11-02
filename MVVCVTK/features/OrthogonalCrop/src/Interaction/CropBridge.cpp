@@ -1127,6 +1127,20 @@ bool CropBridge::Impl::SendNextOp()
         return true;
     }
     if (!SetShader(std::move(stage))) {
+        // 换源瞬间新策略的 binding 仍处于候选期（尚无 Current，或仍绑定旧输入戳）：
+        // 这是瞬态，保留同一条命令等下一次工作事件重试；当作终态会让换源后的
+        // 第一次裁切直接失败。
+        const auto inputStamp = GetInputStamp(m_input);
+        const bool isBindingTransient = m_previewFailure == CropFailure::PreviewNotReady
+            && std::any_of(m_targets.begin(),m_targets.end(),
+                [&inputStamp](const auto& target){
+                    return target.effect
+                        && !target.effect->GetHasCurrentBindingsForInput(inputStamp);
+                });
+        if (isBindingTransient) {
+            try { if (onWorkAvailable) onWorkAvailable(); } catch (...) {}
+            return false;
+        }
         m_commands.SetFailed(m_tree,m_previewFailure);
         (void)SetInteraction(m_commitSource,!m_commands.GetIsEmpty());
         return false;
