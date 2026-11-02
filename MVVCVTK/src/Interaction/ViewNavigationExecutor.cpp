@@ -243,6 +243,21 @@ InteractionResult ViewNavigationExecutor::Send(const InteractionEvent& e,const N
     if(!p.Valid()||e.area!=InputArea::View)return {};
     p.currentMode=e.vizMode;
     const bool wheel=IsWheel(e.eventKind);
+    // 滚轮手势延续：离散滚轮事件不再逐次结束交互。否则每个事件都会让
+    // isInteracting 翻转一次，所有视图被标脏并反复在交互/静止质量间切换。
+    // 后续非滚轮事件到达时再收口（按下类事件先结束滚动手势，避免吞掉点击）。
+    if(GetIsActive()&&p.isWheelGesture&&!wheel) {
+        (void)p.Cleanup();
+        p.isWheelGesture=false;
+        if(e.eventKind==InteractionEventKind::PrimaryPress
+            ||e.eventKind==InteractionEventKind::SecondaryPress
+            ||e.eventKind==InteractionEventKind::MiddlePress) {
+            // 结束滚动后继续按新的按下事件启动对应手势。
+        }
+        else {
+            return {};
+        }
+    }
     const bool active=GetIsActive();
     if(active&&!wheel&&e.eventKind!=InteractionEventKind::PointerMove)return {true,true};
     if(!active) {
@@ -257,6 +272,8 @@ InteractionResult ViewNavigationExecutor::Send(const InteractionEvent& e,const N
         p.options=p.navigation->GetOptions();{const auto wl=p.ports.slice->GetWindowLevel();p.initialWindowLevel={wl.windowWidth,wl.windowCenter};}p.precisionBinding=bindings.GetInputBinding(NavigationAction::Precision);p.acceleratedBinding=bindings.GetInputBinding(NavigationAction::Accelerated);p.isWheelGesture=wheel&&e.phase!=InputPhase::Discrete;
         p.release=wheel?InteractionEventKind::None:e.eventKind==InteractionEventKind::MiddlePress?InteractionEventKind::MiddleRelease
             :e.eventKind==InteractionEventKind::SecondaryPress?InteractionEventKind::SecondaryRelease:InteractionEventKind::PrimaryRelease;
+        // 离散滚轮同样视为手势：交互态跨事件保持，由下一个非滚轮事件收口。
+        if(wheel)p.isWheelGesture=true;
         if(!p.ports.state->SetInteracting(p.source,true)){p.action=NavigationAction::Count;return Result(NavigationStatus::Failed);}
     }
     const auto position=e.displayPosition.value_or(std::array<double,2>{static_cast<double>(e.x),static_cast<double>(e.y)});

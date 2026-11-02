@@ -829,6 +829,10 @@ void RunLongScenario(BenchContext& context, const QString& name, const QString& 
     if (!isWheel && !isHover) {
         SendMouse(view, QEvent::MouseButtonRelease, last, Qt::NoButton, button);
     }
+    if (isWheel) {
+        // 滚轮手势跨事件保持，靠下一个非滚轮事件收口；模拟用户停止滚动后移动鼠标。
+        SendMouse(view, QEvent::MouseMove, center, Qt::NoButton, Qt::NoButton);
+    }
     Pump(30);
     if (renderWindow) {
         if (startTag != 0) renderWindow->RemoveObserver(startTag);
