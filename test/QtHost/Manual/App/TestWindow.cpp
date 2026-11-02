@@ -4458,6 +4458,28 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         return predicate();
     };
     const auto note = [&](const QString& text) { stepLines << text; };
+    // 裁切等待：以面板观测状态/反馈指纹判断进度，连续无进展才判卡死，不用固定总时长。
+    const auto waitUntilProgress = [&](const std::function<bool()>& predicate, int stallMs, const QString& label,
+        bool noteStall = true) {
+        QString lastSignature;
+        qint64 lastChangeMs = QDateTime::currentMSecsSinceEpoch();
+        while (true) {
+            if (predicate()) return true;
+            pump(100);
+            QString signature = GetFeedback();
+            if (auto* panel = GetModule("Crop")) {
+                panel->Observe();
+                signature += QJsonDocument(panel->GetObservedState()).toJson(QJsonDocument::Compact);
+            }
+            const auto now = QDateTime::currentMSecsSinceEpoch();
+            if (signature != lastSignature) { lastSignature = signature; lastChangeMs = now; }
+            if (now - lastChangeMs > stallMs) {
+                if (noteStall)
+                    note(QString("STALL item=%1 idle_ms=%2 feedback=%3").arg(label).arg(now - lastChangeMs).arg(GetFeedback()));
+                return false;
+            }
+        }
+    };
     const auto flush = [&]() {
         QFile file(dir.filePath("chain.log"));
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -4993,19 +5015,18 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         QElapsedTimer stageClock;
         stageClock.start();
         clickWidget(findChild<QPushButton*>("crop-preview"));
-        // 页面内部按 500 ms 重试 Start/AppendExact/FinishEditing/BuildResult，各段上限 60 s；
-        // 驱动侧等待必须覆盖整条重试链，否则会把“仍在重试”误判成不可发布。
-        // 整卷（数亿体素）上预览与发布可能要数分钟，窗口按页面内部 10 分钟段重试上限放宽。
-        waitUntil([this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); }, 600000);
+        // 页面内部按退避重试 Start/AppendExact；驱动侧只看“有无进展”，不看固定总时长。
+        const auto buildEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); };
+        waitUntilProgress(buildEnabled, 900000, QString("CROP-PREVIEW-%1-%2").arg(shape).arg(index));
         const qint64 previewMs = stageClock.restart();
         const auto saveEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-save-roi"); return b && b->isEnabled(); };
-        // 连续循环时上一轮视图可能尚未收口；确认被“请等待”拒绝时等待后重试。
-        for (int attempt = 0; attempt < 6 && !saveEnabled(); ++attempt) {
-            clickWidget(findChild<QPushButton*>("crop-build"));
-            if (waitUntil(saveEnabled, 120000)) break;
-            pump(1200);
+        // 确认由页面内部按状态重试；这里只在按钮仍可点时补一次点击，最多三次。
+        for (int attempt = 0; attempt < 3 && !saveEnabled(); ++attempt) {
+            if (auto* build = findChild<QPushButton*>("crop-build"); build && build->isEnabled())
+                clickWidget(build);
+            if (waitUntilProgress(saveEnabled, 30000, QString("CROP-CONFIRM-CHUNK-%1-%2").arg(shape).arg(index), false)) break;
         }
-        if (!waitUntil(saveEnabled, 600000)) {
+        if (!saveEnabled() && !waitUntilProgress(saveEnabled, 900000, QString("CROP-CONFIRM-%1-%2").arg(shape).arg(index))) {
             if (auto* panel = GetModule("Crop")) {
                 panel->Observe();
                 const auto state = panel->GetObservedState();

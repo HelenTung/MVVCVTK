@@ -34,6 +34,8 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <memory>
 namespace Manual {
 namespace {
 QString DisabledText(const ProtoField& field)
@@ -45,6 +47,24 @@ bool ToNumber(const QString& raw, double& value)
     bool ok = false;
     value = QLocale::c().toDouble(raw.trimmed(), &ok);
     return ok && std::isfinite(value);
+}
+// 裁切段重试：只做指数退避（100 ms→2 s），不判失败、不中止；
+// 长时间等待只在状态栏提示已等待时长。
+struct CropRetryGate final {
+    int tries = 0;
+    qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
+};
+void ScheduleCropRetry(QObject* owner, ModulePanel* panel, const std::shared_ptr<CropRetryGate>& gate,
+    const std::shared_ptr<std::function<void()>>& retry, const std::function<void(qint64)>& notifyWaiting)
+{
+    if (!owner || !gate || !retry) return;
+    const int delay = std::min(2000, 100 << std::min(gate->tries, 4));
+    ++gate->tries;
+    QTimer::singleShot(delay, owner, [panel, gate, retry, notifyWaiting] {
+        if (panel) panel->Observe();
+        if (notifyWaiting) notifyWaiting(QDateTime::currentMSecsSinceEpoch() - gate->startedMs);
+        (*retry)();
+    });
 }
 // ROI 全数据盒：中心 = origin + direction × (spacing × (dims-1)/2)，全尺寸 = dims × spacing。
 QJsonArray RoiDataCenter(const ImageDescriptor& input)
@@ -2149,18 +2169,13 @@ bool PrototypePage::SendCropPreview()
         m_cropPreviewing = false;
         UpdateFooterState();
     };
-    auto startTries = std::make_shared<int>(0);
+    auto startGate = std::make_shared<CropRetryGate>();
     auto tryStart = std::make_shared<std::function<void()>>();
-    *tryStart = [this, shape, removal, exact, generation, startTries, tryStart, busy, stopPreview] {
+    *tryStart = [this, shape, removal, exact, generation, startGate, tryStart, busy, stopPreview] {
         if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
-        if (++*startTries > 1200) {
-            stopPreview();
-            SetStatus("创建裁切文档超时，请稍后重试。", true);
-            return;
-        }
         try {
             m_panel->SendAction("Start", QJsonObject{{"shape", shape}, {"removalMode", removal}},
-                [this, exact, generation, tryStart, busy, stopPreview](const QString& status, const QJsonObject& result) {
+                [this, exact, generation, startGate, tryStart, busy, stopPreview](const QString& status, const QJsonObject& result) {
                 if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                 std::cout<<"CROP_START status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()
@@ -2168,7 +2183,9 @@ bool PrototypePage::SendCropPreview()
                 if (status != "Succeeded") {
                     const auto message = result.value("message").toString();
                     if (busy(message)) {
-                        QTimer::singleShot(500, this, [tryStart] { (*tryStart)(); });
+                        ScheduleCropRetry(this, m_panel, startGate, tryStart, [this](qint64 waitedMs) {
+                            SetStatus(QString("仍在等待裁切文档…（已等 %1 分钟）").arg(waitedMs / 60000), false);
+                        });
                         return;
                     }
                     stopPreview();
@@ -2176,18 +2193,13 @@ bool PrototypePage::SendCropPreview()
                     return;
                 }
                 if (!m_panel) return;
-                auto appendTries = std::make_shared<int>(0);
+                auto appendGate = std::make_shared<CropRetryGate>();
                 auto tryAppend = std::make_shared<std::function<void()>>();
-                *tryAppend = [this, exact, generation, appendTries, tryAppend, busy, stopPreview] {
+                *tryAppend = [this, exact, generation, appendGate, tryAppend, busy, stopPreview] {
                     if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
-                    if (++*appendTries > 1200) {
-                        stopPreview();
-                        SetStatus("生成精确裁切预览超时，请稍后重试。", true);
-                        return;
-                    }
                     try {
                         m_panel->SendAction("AppendExact", exact,
-                            [this, generation, tryAppend, busy, stopPreview](const QString& appendStatus, const QJsonObject& appendResult) {
+                            [this, generation, appendGate, tryAppend, busy, stopPreview](const QString& appendStatus, const QJsonObject& appendResult) {
                             if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                             if (appendStatus != "Succeeded") {
                                 const auto message = appendResult.value("message").toString();
@@ -2196,7 +2208,9 @@ bool PrototypePage::SendCropPreview()
                                          <<" failureReason="<<appendResult.value("failureReason").toInt()
                                          <<" nodeId="<<appendResult.value("nodeId").toString().toStdString()<<std::endl;
                                 if (busy(message)) {
-                                    QTimer::singleShot(500, this, [tryAppend] { (*tryAppend)(); });
+                                    ScheduleCropRetry(this, m_panel, appendGate, tryAppend, [this](qint64 waitedMs) {
+                                        SetStatus(QString("仍在等待裁切预览…（已等 %1 分钟）").arg(waitedMs / 60000), false);
+                                    });
                                     return;
                                 }
                                 stopPreview();
@@ -2239,23 +2253,19 @@ void PrototypePage::SendCropConfirm()
     // 自动重试，避免把一次“未就绪”当成终态。
     m_cropConfirming = true;
     UpdateFooterState();
-    auto finishTries = std::make_shared<int>(0);
+    auto finishGate = std::make_shared<CropRetryGate>();
     auto tryFinish = std::make_shared<std::function<void()>>();
-    *tryFinish = [this, finishTries, tryFinish] {
+    *tryFinish = [this, finishGate, tryFinish] {
         if (!m_panel || !m_cropPreviewReady) { m_cropConfirming = false; UpdateFooterState(); return; }
-        if (++*finishTries > 1200) {
-            m_cropConfirming = false;
-            UpdateFooterState();
-            SetStatus("确认裁切预览超时，请稍后重试。", true);
-            return;
-        }
-        m_panel->SendAction("FinishEditing", {}, [this, tryFinish](const QString& status, const QJsonObject& result) {
+        m_panel->SendAction("FinishEditing", {}, [this, finishGate, tryFinish](const QString& status, const QJsonObject& result) {
             std::cout<<"CROP confirm finish status="<<status.toStdString()
                      <<" message="<<result.value("message").toString().toStdString()<<std::endl;
             if (status != "PreviewConfirmed") {
                 const auto message = result.value("message").toString();
                 if (message.contains("请等待") || message.contains("收口") || message.contains("尚未")) {
-                    QTimer::singleShot(500, this, [tryFinish] { (*tryFinish)(); });
+                    ScheduleCropRetry(this, m_panel, finishGate, tryFinish, [this](qint64 waitedMs) {
+                        SetStatus(QString("仍在等待确认响应…（已等 %1 分钟）").arg(waitedMs / 60000), false);
+                    });
                     return;
                 }
                 m_cropConfirming = false;
@@ -2265,17 +2275,11 @@ void PrototypePage::SendCropConfirm()
             }
             if (!m_panel) return;
             // FinishEditing 之后视图/交互仍在收口；BuildResult 会以“请等待当前操作与视图完成”拒绝，
-            // 按固定间隔重试，直到工作流空闲或发布成功。
-            auto tries = std::make_shared<int>(0);
+            // 按指数退避重试，直到工作流空闲或发布成功；无进展超过阈值才判超时。
+            auto buildGate = std::make_shared<CropRetryGate>();
             auto tryBuild = std::make_shared<std::function<void()>>();
-            *tryBuild = [this, tryBuild, tries] {
+            *tryBuild = [this, buildGate, tryBuild] {
                 if (!m_panel) return;
-                if (++*tries > 1200) {
-                    m_cropConfirming = false;
-                    UpdateFooterState();
-                    SetStatus("生成裁切结果超时，请稍后重试。", true);
-                    return;
-                }
                 try {
                     // 使用页面收集的参数：crop-region 等只绑定在 BuildResult 的字段必须经
                     // Collect 叠加到面板默认值（nodeId）上，不能直接读面板参数。
@@ -2287,7 +2291,7 @@ void PrototypePage::SendCropConfirm()
                         return;
                     }
                     m_panel->SendAction("BuildResult", buildParams,
-                        [this, tryBuild, tries](const QString& buildStatus, const QJsonObject& buildResult) {
+                        [this, buildGate, tryBuild](const QString& buildStatus, const QJsonObject& buildResult) {
                         std::cout<<"CROP build status="<<buildStatus.toStdString()
                                  <<" message="<<buildResult.value("message").toString().toStdString()<<std::endl;
                         if (buildStatus == "Published") {
@@ -2297,7 +2301,9 @@ void PrototypePage::SendCropConfirm()
                             return;
                         }
                         if (buildResult.value("message").toString().contains("请等待")) {
-                            QTimer::singleShot(500, this, [tryBuild] { (*tryBuild)(); });
+                            ScheduleCropRetry(this, m_panel, buildGate, tryBuild, [this](qint64 waitedMs) {
+                                SetStatus(QString("仍在等待生成结果…（已等 %1 分钟）").arg(waitedMs / 60000), false);
+                            });
                             return;
                         }
                         const auto message = buildResult.value("message").toString();
@@ -2647,15 +2653,22 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             m_panel->SetParameters("SetDraft", params);
             params = m_panel->GetActionParameters("SetDraft");
             std::cout<<"ROI_SAVE_ROUNDTRIP params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<std::endl;
-            m_panel->SendAction("Begin", params);
+            // Begin 同步建立草稿；以完成回执为事件立即提交，不再固定等待 1200 ms。
+            QPointer<PrototypePage> self(this);
+            m_panel->SendAction("Begin", params, [self](const QString& status, const QJsonObject& result) {
+                if (!self || !self->m_panel) return;
+                if (status != "Succeeded") {
+                    const auto message = result.value("message").toString();
+                    self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
+                    return;
+                }
+                try { self->m_panel->SendAction("Commit", {}); }
+                catch (const std::exception& error) { self->SetStatus(QString::fromUtf8(error.what()), true); }
+            });
         } catch (const std::exception& error) {
             SetStatus(QString::fromUtf8(error.what()), true);
             return;
         }
-        QTimer::singleShot(1200, this, [this] {
-            try { m_panel->SendAction("Commit", {}); }
-            catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
-        });
         return;
     }
     // 表面测定：选区 ROI 的结果是完整表面上的选片（selectedAreaMM2/selectionMesh），

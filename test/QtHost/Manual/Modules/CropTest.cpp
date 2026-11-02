@@ -343,7 +343,10 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         const auto displayProblem=GetDisplayProblem(panel);
         if(!displayProblem.isEmpty())for(const auto* action:{"Start","Box","Plane","Sphere","Cylinder","KeepInside","RemoveInside"})disabled[action]=displayProblem;
         const bool busy=flow->pending||state.isPublishing||state.history.pendingRequestCount||state.history.isDragging;
-        if(busy||(!framesReady && !framesStale))for(const auto* action:{"Start","Previous","Next","Node","ResetPreview","FinishEditing","PruneSubtree","PruneDescendants","PruneOutsidePaths","BuildResult","SaveRoi"})disabled[action]="请等待当前操作与视图完成。";
+        // 单飞/发布中/拖动只拦所有动作；视图帧就绪只约束“所见即所确认”的 FinishEditing，
+        // 发布与保存基于已提交历史，不再等全部视图呈现。
+        if(busy)for(const auto* action:{"Start","Previous","Next","Node","ResetPreview","FinishEditing","PruneSubtree","PruneDescendants","PruneOutsidePaths","BuildResult","SaveRoi"})disabled[action]="请等待当前操作与视图完成。";
+        else if(!framesReady && !framesStale)disabled["FinishEditing"]="请等待当前操作与视图完成。";
         // 新历史可先提交、后呈现；此时旧视图的就绪位不能让确认按钮提前可点。
         if(state.history.appliedHead!=state.history.renderedHead && !framesStale)
             disabled["FinishEditing"]="请等待当前裁剪预览在所有视图中更新完成。";
