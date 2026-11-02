@@ -3758,17 +3758,55 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     if (params.mode==RoiThresholdMode::SeedGrow) {
                         Matrix j=roiIdentityMatrix;for (int r=0;r<3;++r) {for (int c=0;c<3;++c) j[r*4+c]=grid.direction[r*3+c]*grid.spacing[c];j[r*4+3]=grid.origin[r];}const auto inverse=Invert(j);
                         const auto domain=GetCellExtent(grid,target?std::optional<std::array<double,6>>(target->GetBounds()):std::nullopt);
+                        // 目标已证明覆盖整网格时逐点目标判定恒真，可跳过；否则保留原语义。
+                        const bool targetCoversGrid=target && GetThresholdTargetCoversGrid(*image,request.source,target,*targetQuery.query);
                         const auto allowed=[&](const Index& i){if(!domain)return false;for(int axis=0;axis<3;++axis)if(i[axis]<(*domain)[axis*2] || i[axis]>(*domain)[axis*2+1])return false;
-                            if(!GetValidCell(*image,i) || (target && !targetQuery.query->GetContains(GetPoint(grid,i))))return false;
+                            if(!GetValidCell(*image,i) || (target && !targetCoversGrid && !targetQuery.query->GetContains(GetPoint(grid,i))))return false;
                             return inRange(i);};
-                        Cells grown;std::deque<Index> queue;for (const auto& seed:params.seeds) {
+                        if(!domain){
+                            // 无可用域时第一个种子即失败，保留原错误与顺序。
+                            if(!params.seeds.empty()){
+                                const auto p=Transform(inverse,params.seeds.front());Index i{};for(int a=0;a<3;++a){const auto rounded=std::floor(p[a]+0.5);Require(std::isfinite(rounded) && rounded>=INT_MIN && rounded<=INT_MAX,RoiError::InvalidGeometry,"ROI seed is invalid.");i[a]=static_cast<std::int64_t>(rounded);}
+                                Require(allowed(i),RoiError::InvalidRequest,"ROI seed is outside the permitted gray domain.");}
+                            add(GetVoxelDefinition(request.source,Cells{}));return;
+                        }
+                        // allowed 是纯函数：先在域盒内求值一次为位图，再用位图 BFS 扩展。
+                        // 与逐邻居 deque BFS 的可达集合一致（去掉每个邻居的 Cells 行查找），
+                        // 最后按 (z,y,x) 生成 run，RoiVoxelSet 再统一排序/合并。
+                        const std::int64_t x0=(*domain)[0],y0=(*domain)[2],z0=(*domain)[4],x1=(*domain)[1],y1=(*domain)[3],z1=(*domain)[5];
+                        const std::size_t dx=std::size_t(x1-x0+1),dy=std::size_t(y1-y0+1);
+                        const std::size_t volume=dx*dy*std::size_t(z1-z0+1),words=(volume+63)/64;
+                        std::vector<std::uint64_t> allowedBits(words,0),memberBits(words,0);
+                        const auto offsetOf=[&](std::int64_t x,std::int64_t y,std::int64_t z){return std::size_t(x-x0)+dx*(std::size_t(y-y0)+dy*std::size_t(z-z0));};
+                        std::size_t scanned=0;
+                        for(std::int64_t z=z0;z<=z1;++z)for(std::int64_t y=y0;y<=y1;++y){
+                            if(!(scanned++&1023))CheckCancel(request);
+                            for(std::int64_t x=x0;x<=x1;++x){const auto o=offsetOf(x,y,z);if(allowed({x,y,z}))allowedBits[o>>6]|=1ULL<<(o&63);}}
+                        const auto memberBit=[&](std::size_t o){return ((memberBits[o>>6]>>(o&63))&1ULL)!=0;};
+                        const auto allowedBit=[&](std::size_t o){return ((allowedBits[o>>6]>>(o&63))&1ULL)!=0;};
+                        std::deque<std::size_t> queue;
+                        for (const auto& seed:params.seeds) {
                             const auto p=Transform(inverse,seed);Index i{};for (int a=0;a<3;++a) {const auto rounded=std::floor(p[a]+0.5);Require(std::isfinite(rounded) && rounded>=INT_MIN && rounded<=INT_MAX,RoiError::InvalidGeometry,"ROI seed is invalid.");i[a]=static_cast<std::int64_t>(rounded);}
-                            Require(allowed(i),RoiError::InvalidRequest,"ROI seed is outside the permitted gray domain.");if(Insert(grown,i,request))queue.push_back(i);
+                            Require(allowed(i),RoiError::InvalidRequest,"ROI seed is outside the permitted gray domain.");
+                            const auto o=offsetOf(i[0],i[1],i[2]);if(!memberBit(o)){memberBits[o>>6]|=1ULL<<(o&63);queue.push_back(o);}
                         }
                         const auto neighbours=GetNeighbours(params.connectivity);std::size_t visited=0;
-                        while(!queue.empty()){if(!(visited++%1024))CheckCancel(request);const auto current=queue.front();queue.pop_front();
-                            for(const auto& d:neighbours){const auto i=Add(current,d);if(!grown.count(i) && allowed(i)){Insert(grown,i,request);queue.push_back(i);}}}
-                        eligible=std::move(grown);
+                        while(!queue.empty()){
+                            if(!(visited++&4095))CheckCancel(request);
+                            const auto o=queue.front();queue.pop_front();Index current{};
+                            {std::size_t t=o;current[0]=std::int64_t(t%dx)+x0;t/=dx;current[1]=std::int64_t(t%dy)+y0;current[2]=std::int64_t(t/dy)+z0;}
+                            for(const auto& d:neighbours){const auto i=Add(current,d);
+                                if(i[0]<x0 || i[0]>x1 || i[1]<y0 || i[1]>y1 || i[2]<z0 || i[2]>z1)continue;
+                                const auto no=offsetOf(i[0],i[1],i[2]);if(memberBit(no) || !allowedBit(no))continue;
+                                memberBits[no>>6]|=1ULL<<(no&63);queue.push_back(no);}}
+                        std::vector<RoiVoxelRun> runs;
+                        for(std::int64_t z=z0;z<=z1;++z)for(std::int64_t y=y0;y<=y1;++y){
+                            std::int64_t first=0;bool active=false;
+                            for(std::int64_t x=x0;x<=x1;++x){
+                                if(memberBit(offsetOf(x,y,z))){if(!active){first=x;active=true;}}
+                                else if(active){runs.push_back({{int(first),int(y),int(z)},int(x-1),1});active=false;}}
+                            if(active)runs.push_back({{int(first),int(y),int(z)},int(x1),1});}
+                        add(GetVoxelDefinition(request.source,std::make_shared<const RoiVoxelSet>(std::move(runs))));return;
                     }add(GetVoxelDefinition(request.source,eligible));
                 } else if constexpr (std::is_same_v<T,RoiTransformParams>) {
                     Require((params.labelPolicy==RoiTransformLabelPolicy::BinaryOne || params.labelPolicy==RoiTransformLabelPolicy::PreserveSourceLabels)

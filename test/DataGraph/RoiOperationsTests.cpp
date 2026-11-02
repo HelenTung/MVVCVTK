@@ -676,6 +676,66 @@ void GrowMaskHash(const std::string& path,int nx,int ny,int nz,double percent,bo
              <<" full="<<(full?1:0)<<" seed="<<sx<<","<<sy<<","<<sz
              <<" count="<<count<<" hash="<<std::hex<<hash<<std::dec<<std::endl;
 }
+// UI 默认静态生长（SeedGrow + 绝对灰度区间，不启用参考灰度生长）的 mask 指纹，
+// 用于位图 BFS 改造前后逐位比对。
+void SeedGrowMaskHash(const std::string& path,int nx,int ny,int nz,double low,double high,int sx,int sy,int sz){
+    const std::size_t voxels=std::size_t(nx)*std::size_t(ny)*std::size_t(nz);
+    std::ifstream stream(path,std::ios::binary|std::ios::ate);
+    Require(stream.good(),"seed hash fixture cannot be opened");
+    Require(std::size_t(stream.tellg())==voxels*sizeof(float),"seed hash fixture size mismatch");
+    std::vector<std::uint8_t> values(voxels*sizeof(float));
+    stream.seekg(0);stream.read(reinterpret_cast<char*>(values.data()),std::streamsize(values.size()));
+    Require(stream.good(),"seed hash fixture read failed");
+    GridGeometry3D grid;grid.extent={0,nx-1,0,ny-1,0,nz-1};grid.dimensions={nx,ny,nz};grid.spacing={1,1,1};
+    DataGraphStore store;RoiService service{store};DataRevisionRef source{store.CreateDataEntityId(),1};
+    DataTransaction tx;tx.outputs={{source.entityId,0,DataTypes::imageGrid3D,{},
+        std::make_shared<const ImageGrid3DPayload>(grid,ImageValueType::Float32,1,
+            std::make_shared<const std::vector<std::uint8_t>>(values))}};
+    Require(store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"seed hash fixture commit failed");
+    RoiThresholdParams params;params.mode=RoiThresholdMode::SeedGrow;params.range={low,high};
+    params.connectivity=RoiConnectivity::Faces;
+    params.seeds.push_back({double(sx),double(sy),double(sz)});
+    RoiOperationRequest request;request.source=source;request.output=RoiOutputMode::CreateNew;request.params=params;
+    const auto result=service.SetOperation(request);
+    Require(result.error==RoiError::None && result.rois.size()==1,"seed hash fixture grow failed");
+    auto read=RoiEvaluator::GetRoi(store.GetDataGraph(),result.rois.front().revision,result.rois.front().definition.source);
+    Require(read.error==RoiError::None && read.roi,"seed hash ROI read failed");
+    RoiMaskRequest maskRequest;maskRequest.region={{0,0,0},{std::size_t(nx),std::size_t(ny),std::size_t(nz)}};
+    std::vector<std::uint8_t> observed;
+    observed.reserve(voxels);
+    for(;;){
+        const auto chunk=read.roi->GetMaskChunk(maskRequest);
+        Require(chunk.error==RoiError::None,"seed hash mask read failed");
+        observed.insert(observed.end(),chunk.values.begin(),chunk.values.end());
+        if(chunk.isComplete)break;
+        Require(chunk.nextOffset>maskRequest.voxelOffset,"seed hash chunk did not advance");
+        maskRequest.voxelOffset=chunk.nextOffset;
+    }
+    Require(observed.size()==voxels,"seed hash mask size mismatch");
+    // 逐体素 deque BFS 参考实现（改造前的算法）：同一 allowed 谓词下可达集合必须一致。
+    const auto indexOf=[&](int x,int y,int z){return std::size_t(x)+std::size_t(nx)*(std::size_t(y)+std::size_t(ny)*std::size_t(z));};
+    const auto allowed=[&](const std::vector<std::uint8_t>& bytes,std::size_t i){float value;std::memcpy(&value,bytes.data()+i*sizeof(float),sizeof(float));return double(value)>=low && double(value)<=high;};
+    std::vector<std::uint8_t> reference(voxels,0);
+    Require(sx>=0 && sy>=0 && sz>=0 && sx<nx && sy<ny && sz<nz,"seed hash seed is out of range");
+    Require(allowed(values,indexOf(sx,sy,sz)),"seed hash seed is outside the gray range");
+    std::deque<std::array<int,3>> queue;queue.push_back({sx,sy,sz});reference[indexOf(sx,sy,sz)]=1;
+    while(!queue.empty()){
+        const auto cell=queue.front();queue.pop_front();
+        for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+            if(std::abs(dx)+std::abs(dy)+std::abs(dz)!=1)continue;
+            const int x=cell[0]+dx,y=cell[1]+dy,z=cell[2]+dz;
+            if(x<0||y<0||z<0||x>=nx||y>=ny||z>=nz)continue;
+            const auto offset=indexOf(x,y,z);if(reference[offset] || !allowed(values,offset))continue;
+            reference[offset]=1;queue.push_back({x,y,z});}}
+    std::uint64_t hash=1469598103934665603ULL,referenceHash=1469598103934665603ULL;std::size_t count=0,referenceCount=0;
+    for(std::size_t i=0;i<voxels;++i){
+        hash^=observed[i]?1:0;hash*=1099511628211ULL;count+=observed[i]?1:0;
+        referenceHash^=reference[i]?1:0;referenceHash*=1099511628211ULL;referenceCount+=reference[i]?1:0;}
+    Require(count==referenceCount && hash==referenceHash,"seed grow bitmap mask differs from deque BFS reference");
+    std::cout<<"SEED_HASH path="<<path<<" dims="<<nx<<","<<ny<<","<<nz<<" range="<<low<<","<<high
+             <<" seed="<<sx<<","<<sy<<","<<sz<<" count="<<count<<" hash="<<std::hex<<hash
+             <<" reference="<<referenceHash<<std::dec<<std::endl;
+}
 // 并行 run 级连通域必须与逐体素 BFS 的最终 mask 逐位一致；覆盖多 run、掩膜、
 // Faces/Full 连通与多轮不同容差。
 void GrowParallelMaskMatchesBfs() {
@@ -747,6 +807,54 @@ void GrowParallelMaskMatchesBfs() {
                 if(twoSeeds)std::cerr<<" seed1="<<secondSeed[0]<<","<<secondSeed[1]<<","<<secondSeed[2]
                          <<" gray1="<<int(values[indexOf(secondSeed[0],secondSeed[1],secondSeed[2])])<<std::endl;
                 Require(false,"parallel grow mask differs from per-voxel BFS");}
+    }
+}
+
+// UI 默认静态种子生长（SeedGrow + 绝对灰度区间）的位图 BFS 必须与逐邻居
+// deque BFS 的可达集合逐位一致；覆盖 validity 掩膜、Faces/Full 连通与多轮区间。
+void SeedGrowBitmapMatchesDequeBfs() {
+    const int n=18;
+    GridGeometry3D grid;grid.extent={0,n-1,0,n-1,0,n-1};grid.dimensions={n,n,n};grid.spacing={1,1,1};
+    std::mt19937 random(20261103u);
+    std::vector<std::uint8_t> values(std::size_t(n*n*n));
+    for(auto& value:values)value=static_cast<std::uint8_t>(random()%201);
+    std::vector<std::uint8_t> validity(values.size(),1);
+    for(std::size_t i=0;i<validity.size();++i)if(random()%17==0)validity[i]=0;
+    Fixture f(grid,values,std::make_shared<std::vector<std::uint8_t>>(validity));
+    const auto indexOf=[&](int x,int y,int z){return std::size_t(x)+std::size_t(n)*(std::size_t(y)+std::size_t(n)*std::size_t(z));};
+    for(int trial=0;trial<12;++trial){
+        const double low=double((trial*13)%70),high=low+double(30+(trial*11)%90);
+        std::array<int,3> seed{-1,-1,-1};
+        for(std::size_t i=0;i<values.size();++i)if(validity[i] && values[i]>=low && values[i]<=high){seed={int(i%std::size_t(n)),int((i/std::size_t(n))%std::size_t(n)),int(i/std::size_t(n)/std::size_t(n))};break;}
+        Require(seed[0]>=0,"seed grow bitmap fixture has no eligible seed");
+        RoiThresholdParams params;params.mode=RoiThresholdMode::SeedGrow;params.range={low,high};
+        params.connectivity=trial%3?RoiConnectivity::Faces:RoiConnectivity::Full;
+        params.seeds.push_back({double(seed[0]),double(seed[1]),double(seed[2])});
+        RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;request.params=params;
+        const auto result=f.service.SetOperation(request);
+        Require(result.error==RoiError::None && result.rois.size()==1,"seed grow bitmap case failed");
+        auto read=f.Read(result.rois.front());RoiMaskRequest maskRequest;maskRequest.region={{0,0,0},{std::size_t(n),std::size_t(n),std::size_t(n)}};
+        const auto observed=read->GetMaskChunk(maskRequest);
+        Require(observed.error==RoiError::None && observed.isComplete && observed.values.size()==values.size(),"seed grow bitmap mask read failed");
+        std::vector<std::uint8_t> expected(values.size(),0);
+        std::deque<std::array<int,3>> queue;queue.push_back(seed);expected[indexOf(seed[0],seed[1],seed[2])]=1;
+        while(!queue.empty()){
+            const auto cell=queue.front();queue.pop_front();
+            for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+                if(!dx&&!dy&&!dz)continue;
+                if(params.connectivity==RoiConnectivity::Faces && std::abs(dx)+std::abs(dy)+std::abs(dz)!=1)continue;
+                const int x=cell[0]+dx,y=cell[1]+dy,z=cell[2]+dz;
+                if(x<0||y<0||z<0||x>=n||y>=n||z>=n)continue;
+                const auto offset=indexOf(x,y,z);
+                if(expected[offset] || !validity[offset])continue;
+                const double value=double(values[offset]);
+                if(value<low || value>high)continue;
+                expected[offset]=1;queue.push_back({x,y,z});}}
+        for(std::size_t i=0;i<values.size();++i)if((observed.values[i]!=0)!=(expected[i]!=0)){
+            std::cerr<<"seed grow bitmap mismatch trial="<<trial<<" i="<<i<<" observed="<<int(observed.values[i])
+                     <<" expected="<<int(expected[i])<<" value="<<int(values[i])<<" valid="<<int(validity[i])
+                     <<" range="<<low<<","<<high<<std::endl;
+            Require(false,"seed grow bitmap mask differs from per-voxel BFS");}
     }
 }
 
@@ -1543,4 +1651,4 @@ int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transf
 if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}
 if(argc==2 && std::string(argv[1])=="r19-mesh-rows"){MeshRowSweepMatchesVoxel();return 0;}
 if(argc==2 && std::string(argv[1])=="r20-review"){ReviewRound2Fixes();return 0;}
-if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="grow-parallel-mask"){GrowParallelMaskMatchesBfs();return 0;}if(argc==3 && std::string(argv[1])=="grow-parallel-bench"){GrowParallelBenchmark(std::stoi(argv[2]));return 0;}if(argc==6 && std::string(argv[1])=="grow-parallel-bench-raw"){GrowParallelBenchmarkRaw(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]));return 0;}if(argc==8 && std::string(argv[1])=="component-mask-hash"){ComponentMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==8 && std::string(argv[1])=="threshold-mask-hash"){ThresholdMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==11 && std::string(argv[1])=="grow-parallel-bench-hash"){GrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stoi(argv[7])!=0,std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowParallelMaskMatchesBfs();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();MeshRowSweepMatchesVoxel();ReviewRound2Fixes();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="grow-parallel-mask"){GrowParallelMaskMatchesBfs();return 0;}if(argc==2 && std::string(argv[1])=="seed-grow-bitmap-mask"){SeedGrowBitmapMatchesDequeBfs();return 0;}if(argc==11 && std::string(argv[1])=="seed-grow-mask-hash"){SeedGrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]),std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==3 && std::string(argv[1])=="grow-parallel-bench"){GrowParallelBenchmark(std::stoi(argv[2]));return 0;}if(argc==6 && std::string(argv[1])=="grow-parallel-bench-raw"){GrowParallelBenchmarkRaw(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]));return 0;}if(argc==8 && std::string(argv[1])=="component-mask-hash"){ComponentMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==8 && std::string(argv[1])=="threshold-mask-hash"){ThresholdMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==11 && std::string(argv[1])=="grow-parallel-bench-hash"){GrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stoi(argv[7])!=0,std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowParallelMaskMatchesBfs();SeedGrowBitmapMatchesDequeBfs();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();MeshRowSweepMatchesVoxel();ReviewRound2Fixes();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
