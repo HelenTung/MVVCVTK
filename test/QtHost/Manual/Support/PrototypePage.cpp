@@ -2630,6 +2630,10 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         }
         m_lastRoiSaveMs = now;
         auto params = Collect("SetDraft", true);
+        // 首次保存缺少方向矩阵时按源方向补单位阵：适配层后续回填的也是这一默认，
+        // 避免整卷首帧因 direction3D 为 null 与后续保存行为不一致。
+        if (params["direction3D"].isNull())
+            params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
         std::cout<<"ROI_SAVE_CHECK invalid="<<(m_collectInvalid ? 1 : 0)
                  <<" shape="<<params.value("shape").toString().toStdString()
                  <<" mask="<<params.value("mask").toString().toStdString()<<std::endl;
@@ -3226,6 +3230,8 @@ void PrototypePage::SaveRoiEdit()
     }
     auto params = Collect("SetDraft", true);
     if (m_collectInvalid) return;
+    if (params["direction3D"].isNull())
+        params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     // 编辑保存必须指向既有修订；CreateNew 会把修改变成新对象。
     params["outputMode"] = "UpdateTarget";
     try {

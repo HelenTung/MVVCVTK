@@ -4587,7 +4587,92 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
     };
 
     // ---- 业务原语 ----
+    // 业务终态等待：以操作记录为准，本次点击产生的全部记录都到终态且面板无挂起才算完成；
+    // 只有长时间没有任何进度变化时判卡死并落现场证据。
+    const auto recordCount = [this]() {
+        return GetRecords().GetRecords()["records"].toArray().size();
+    };
+    const auto isTerminalStatus = [](const QString& status) {
+        static const QStringList terminal{"Succeeded", "Failed", "Rejected", "InvalidInput", "Cancelled",
+            "CancelledOrInvalidated", "Unchanged", "SucceededWithDisplayFailure", "ParametersCopied", "Discarded"};
+        return terminal.contains(status);
+    };
+    const auto waitBusinessTerminal = [&](const QString& label, qint64 beforeCount,
+        int stallMs = 600000) {
+        QString lastSignature;
+        QString initialSignature;
+        bool hasInitial = false;
+        qint64 lastChangeMs = QDateTime::currentMSecsSinceEpoch();
+        qint64 stableSinceMs = lastChangeMs;
+        while (true) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(50);
+            const auto feedback = GetFeedback();
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            QString stateSignature = feedback;
+            if (auto* panel = ActivePanel()) {
+                panel->Observe();
+                stateSignature += QJsonDocument(panel->GetObservedState()).toJson(QJsonDocument::Compact);
+            }
+            const auto now = QDateTime::currentMSecsSinceEpoch();
+            if (!hasInitial) { initialSignature = stateSignature; hasInitial = true; }
+            if (stateSignature != lastSignature) {
+                lastSignature = stateSignature;
+                lastChangeMs = now;
+                stableSinceMs = now;
+            }
+            // 1) 记录路径：本次点击产生的记录全部到终态且面板无挂起。
+            if (records.size() > beforeCount) {
+                bool allTerminal = true;
+                bool anyFailed = false;
+                QString recordSignature;
+                for (int index = int(beforeCount); index < records.size(); ++index) {
+                    const auto record = records[index].toObject();
+                    const auto status = record["status"].toString();
+                    recordSignature += record["operationId"].toString() + ":" + status + ":"
+                        + QString::number(record["progress"].toInt()) + ";";
+                    if (!isTerminalStatus(status)) allTerminal = false;
+                    if (status == "Failed" || status == "Rejected" || status == "InvalidInput") anyFailed = true;
+                }
+                const bool busy = ActivePanel() && ActivePanel()->GetHasPending();
+                if (allTerminal && !busy) {
+                    note(QString("RESULT item=%1 status=%2 feedback=%3 records=%4")
+                        .arg(label, anyFailed ? "fail" : "ok", feedback)
+                        .arg(QString::number(records.size())));
+                    return true;
+                }
+            } else {
+                // 2) 无新记录（部分动作不落记录）：以反馈终态 + 状态已变化 + 稳定 2 s 为终态。
+                const bool terminalText = feedback.contains("操作成功") || feedback.contains("操作失败")
+                    || feedback.contains("操作被拒绝") || feedback.contains("已取消")
+                    || feedback.contains("已丢弃") || feedback.contains("无标签变化");
+                // 该路径没有操作记录可依，反馈终态与状态变化已能证明业务结束；
+                // 面板挂起位可能残留（例如 ROI 保存的接纳/提交分离），不作为必要条件。
+                if (terminalText && stateSignature != initialSignature && now - stableSinceMs > 2000) {
+                    const auto status = (feedback.contains("操作成功") || feedback.contains("无标签变化")) ? "ok" : "fail";
+                    note(QString("RESULT item=%1 status=%2 feedback=%3 records=fallback")
+                        .arg(label, status, feedback));
+                    return true;
+                }
+            }
+            if (now - lastChangeMs > stallMs) {
+                QJsonObject state;
+                if (auto* panel = ActivePanel()) { panel->Observe(); state = panel->GetObservedState(); }
+                note(QString("RESULT item=%1 status=incomplete feedback=%2 state=%3 records_before=%4 records_now=%5")
+                    .arg(label, feedback, QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact)))
+                    .arg(beforeCount).arg(records.size()));
+                note(QString("STALL item=%1 idle_ms=%2").arg(label).arg(now - lastChangeMs));
+                return false;
+            }
+        }
+    };
     const auto roiOnce = [&](const QString& shape, int index) {
+        if (shape == "ProjectedContour") {
+            // 原型页明确拒绝投影轮廓：宿主未提供相机 sourceToView/viewToClip，属既有限制。
+            note(QString("RESULT item=ROI-%1-%2 status=unsupported feedback=投影轮廓需要相机 sourceToView/viewToClip；当前宿主未提供视图矩阵，暂不可保存。")
+                .arg(shape).arg(index));
+            return true;
+        }
         navigate("mode-Roi", "nav-Roi");
         waitPage("roi");
         clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
@@ -4671,8 +4756,35 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 }
             }
         }
+        // ROI 保存以“区域目录新增一条正式区域”为成功判据；失败看终态文案；无变化才判卡死。
+        const auto roiCountNow = [this]() {
+            const auto session = GetSession();
+            return session ? session->GetRoiDescriptors(true).size() : std::size_t(0);
+        };
+        const auto roiBefore = roiCountNow();
         clickWidget(findChild<QPushButton*>("roi-save"));
-        pump(2600);
+        {
+            qint64 lastChangeMs = QDateTime::currentMSecsSinceEpoch();
+            QString lastFeedback = GetFeedback();
+            bool saved = false;
+            bool failed = false;
+            while (true) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(50);
+                const auto feedback = GetFeedback();
+                if (roiCountNow() > roiBefore) { saved = true; break; }
+                if (feedback != lastFeedback) { lastFeedback = feedback; lastChangeMs = QDateTime::currentMSecsSinceEpoch(); }
+                if (feedback.contains("操作失败") || feedback.contains("操作被拒绝")
+                    || feedback.contains("不能提交") || feedback.contains("暂不可保存")) { failed = true; break; }
+                if (QDateTime::currentMSecsSinceEpoch() - lastChangeMs > 600000) {
+                    note(QString("STALL item=ROI-%1-%2 idle_ms=%3 feedback=%4")
+                        .arg(shape).arg(index).arg(QDateTime::currentMSecsSinceEpoch() - lastChangeMs).arg(feedback));
+                    break;
+                }
+            }
+            note(QString("RESULT item=ROI-%1-%2 status=%3 feedback=%4")
+                .arg(shape).arg(index).arg(saved ? "ok" : failed ? "fail" : "incomplete", GetFeedback()));
+        }
         note(QString("ROI %1 #%2 FEEDBACK %3").arg(shape).arg(index).arg(GetFeedback()));
         noteStatus("ROI");
         logRois("ROI");
@@ -4783,9 +4895,10 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             return false;
         }
         const qint64 confirmMs = stageClock.restart();
+        const auto cropSaveBefore = recordCount();
         clickWidget(findChild<QPushButton*>("crop-save-roi"));
-        // 保存后的发布若长时间不结束，记录并终止后续步骤（避免整链无界等待）。整卷发布按 10 分钟等待。
-        if (!waitUntil([this]() { auto* panel = GetModule("Crop"); return !panel || !panel->GetHasPending(); }, 600000)) {
+        // 保存后必须等到业务终态；只有长时间没有进度变化才判卡死并落现场证据（整卷发布按 15 分钟）。
+        if (!waitBusinessTerminal(QString("CROP-%1-%2").arg(shape).arg(index), cropSaveBefore, 900000)) {
             note(QString("CROP %1 #%2 PUBLISH-STUCK feedback=%3").arg(shape).arg(index).arg(GetFeedback()));
             stuck = true;
             return false;
@@ -4823,9 +4936,9 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
     const auto surfaceOnce = [&](int index) {
         clickWidget(findChild<QToolButton*>("mode-Surface"));
         waitPage("surface");
+        const auto surfaceBefore = recordCount();
         clickWidget(findChild<QPushButton*>("surface-run"));
-        if (auto* panel = GetModule("Surface"))
-            waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+        waitBusinessTerminal(QString("SURFACE-%1").arg(index), surfaceBefore, 1800000);
         note(QString("SURFACE #%1 FEEDBACK %2").arg(index).arg(GetFeedback()));
         noteStatus("SURFACE");
         logTree("SURFACE");
@@ -4834,9 +4947,9 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
     const auto partOnce = [&](int index) {
         navigate("mode-Part", "nav-Part");
         waitPage("part");
+        const auto partBefore = recordCount();
         clickWidget(findChild<QPushButton*>("part-start"));
-        if (auto* panel = GetModule("Part"))
-            waitUntil([panel]() { return !panel->GetHasPending(); }, 180000);
+        waitBusinessTerminal(QString("PART-%1").arg(index), partBefore, 1800000);
         note(QString("PART #%1 FEEDBACK %2").arg(index).arg(GetFeedback()));
         noteStatus("PART");
         logTree("PART");
@@ -4845,9 +4958,9 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
     const auto gapOnce = [&](int index) {
         navigate("mode-Part", "nav-Gap");
         waitPage("gap");
+        const auto gapBefore = recordCount();
         clickWidget(findChild<QPushButton*>("gap-start"));
-        if (auto* panel = GetModule("Gap"))
-            waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
+        waitBusinessTerminal(QString("GAP-%1").arg(index), gapBefore, 1800000);
         note(QString("GAP #%1 FEEDBACK %2").arg(index).arg(GetFeedback()));
         noteStatus("GAP");
         logTree("GAP");
@@ -5219,7 +5332,26 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             pump(200);
             fill();
             press("roi-run");
-            const bool grew = waitRoiIncrease(before, 120000);
+            // 运算以“区域目录新增正式结果”为成功判据；失败看终态文案；只在无任何变化时判卡死。
+            const bool grew = [&]() {
+                qint64 lastChangeMs = QDateTime::currentMSecsSinceEpoch();
+                QString lastFeedback = GetFeedback();
+                while (true) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QThread::msleep(50);
+                    if (roiCount() > before) return true;
+                    const auto feedback = GetFeedback();
+                    if (feedback != lastFeedback) { lastFeedback = feedback; lastChangeMs = QDateTime::currentMSecsSinceEpoch(); }
+                    if (feedback.contains("操作失败") || feedback.contains("操作被拒绝")
+                        || feedback.contains("运算未完成") || feedback.contains("运算无法开始")) return false;
+                    if (QDateTime::currentMSecsSinceEpoch() - lastChangeMs > 900000) {
+                        note(QString("STALL item=OP-%1 idle_ms=%2 feedback=%3")
+                            .arg(label).arg(QDateTime::currentMSecsSinceEpoch() - lastChangeMs).arg(feedback));
+                        return false;
+                    }
+                }
+            }();
+            note(QString("RESULT item=OP-%1 status=%2 feedback=%3").arg(label, grew ? "ok" : "fail", GetFeedback()));
             note(QString("OP %1 family=%2 mode=%3 count=%4 grew=%5 feedback=%6")
                 .arg(label, family, mode).arg(roiCount()).arg(grew ? 1 : 0).arg(GetFeedback()));
             std::cout << "C13_OP " << label.toStdString() << " family=" << family.toStdString()
@@ -5332,8 +5464,9 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             typeInto("roi-display-roi", firstRoi);
             press("roi-boundary-AllOnTop");
             pump(200);
+            const auto presentBefore = recordCount();
             press("roi-present");
-            pump(1500);
+            waitBusinessTerminal("PRESENT", presentBefore, 600000);
             note(QString("PRESENT boundary=AllOnTop count=%1 feedback=%2")
                 .arg(roiCount()).arg(GetFeedback()));
             std::cout << "C13_PRESENT count=" << roiCount()
