@@ -580,6 +580,9 @@ int main(int argc, char* argv[])
     parser.addOption({"chain-id", "组合链编号 C1..C12", "id"});
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
+    // 性能普查：载入数据后顺序执行显示开关，逐项记录提交/稳定耗时并写出 JSON。
+    parser.addOption({"perf-sweep", "载入数据后顺序执行显示开关并输出耗时证据（测试钩子）", "path"});
+    parser.addOption({"perf-actions", "分号分隔的显示开关动作（配合 --perf-sweep）", "list"});
     parser.addOption({"grab-window", "截图只抓窗口自身绘制（测试钩子；无原生视窗时需要）"});
     parser.addOption({"screenshot-focus", "截图前把该 objectName 滚动到参数区可见位置（测试钩子）", "name"});
     parser.addOption({"interact", "截图前模拟一次交互（测试钩子：slice-layer/slice-invalid/iso-outside/pose-edit）", "name"});
@@ -588,6 +591,8 @@ int main(int argc, char* argv[])
     parser.process(app);
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
+    // 性能普查需要现有 UI 响应探针记录超过 1 s 的事件循环停顿。
+    if (parser.isSet("perf-sweep")) app.setProperty("measureUiResponsiveness", true);
     try {
         Manual::TestWindow window(budget);
         {
@@ -629,6 +634,7 @@ int main(int argc, char* argv[])
         const auto chainId = parser.value("chain-id");
         const auto roiShapes = parser.value("roi-shapes");
         const auto roiEditOp = parser.value("roi-editop");
+        const auto perfSweep = parser.value("perf-sweep");
         // 数值列表按逗号/空白拆分；数量不符时留空，由读取器按原有缺省处理。
         const auto numberList = [](const QString& raw) {
             QJsonArray values;
@@ -1087,6 +1093,32 @@ int main(int argc, char* argv[])
                                       << " enabled=" << (button->isEnabled() ? 1 : 0)
                                       << " iconNull=" << (button->icon().isNull() ? 1 : 0) << std::endl;
                         }
+                QCoreApplication::quit();
+            });
+            poll->start();
+        }
+        // 性能普查独占事件循环：只负责载入数据、切页并顺序执行动作，不进入截图流程。
+        else if (!perfSweep.isEmpty()) {
+            const auto perfActions = parser.value("perf-actions").split(';', Qt::SkipEmptyParts);
+            auto* poll = new QTimer(&window);
+            auto* clock = new QElapsedTimer;
+            clock->start();
+            auto opened = std::make_shared<bool>(false);
+            auto navigated = std::make_shared<bool>(false);
+            auto started = std::make_shared<bool>(false);
+            poll->setInterval(100);
+            QObject::connect(poll, &QTimer::timeout, &window, [&window, poll, clock, perfSweep, perfActions, page, openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, opened, navigated, started] {
+                const auto elapsed = clock->elapsed();
+                if (!window.GetIsReady() && elapsed < 120000) return;
+                if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection); *opened = true; return; }
+                if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 480000) return;
+                if (!page.isEmpty() && !*navigated) { window.ShowPage(page); *navigated = true; return; }
+                if (*started) return;
+                *started = true;
+                poll->stop();
+                std::cout << "PERF_START elapsed_ms=" << elapsed << " actions=" << perfActions.size() << std::endl;
+                window.RunPerfSweep(perfSweep, perfActions);
+                std::cout << "PERF_DONE elapsed_ms=" << clock->elapsed() << std::endl;
                 QCoreApplication::quit();
             });
             poll->start();

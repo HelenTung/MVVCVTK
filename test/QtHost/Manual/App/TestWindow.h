@@ -65,6 +65,9 @@ public:
     bool IsGrayHistogramReady() const;
     // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。
     bool ApplyState(const QString& state);
+    // 测试钩子：在已加载数据上顺序执行显示开关，记录每次提交与稳定耗时并写出 JSON。
+    // 动作格式见 ApplyPerfAction：state:/page:/layout:/view:/check:/text:/mode:/button:/action:/slice:。
+    void RunPerfSweep(const QString& outputPath, const QStringList& actions);
     // 测试钩子：以进程内注入的鼠标事件顺序走通 12 页业务链，逐步落 PNG/LOG 并导出结果报告。
     void RunClickChain(const QString& outputDir);
     // 测试钩子：第二轮调查（孔隙目录/ROI 编辑目标/零件目标）并验证测厚与表面报告修复。
@@ -134,6 +137,13 @@ private:
     void UpdateStopCommand();
     void UpdateInputIdentity();
     void RefreshObjects();
+    // 视图显隐：隐藏时把窗口收缩到 0 尺寸而不是 hide，避免 QOpenGLWidget 释放 GL 上下文后
+    // 重新显示时重传整卷纹理（整卷实测单次可达 9 s/视窗）。
+    void SetViewFrameDisplayed(int index, bool displayed);
+    // 性能普查辅助：推进事件循环直到 Host 更新/绘制计数连续 400 ms 不变。
+    // 返回进入静默所耗毫秒；达到 timeoutMs 仍未静默返回 -1。
+    qint64 WaitForPumpQuiet(int timeoutMs);
+    bool ApplyPerfAction(const QString& action);
     void StartResponseProbe();
     void SampleResponse();
     struct Mode {

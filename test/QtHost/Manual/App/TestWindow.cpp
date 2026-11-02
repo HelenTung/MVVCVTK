@@ -80,6 +80,8 @@
 #include <vtkVolume.h>
 #include <QAbstractItemView>
 #include <QElapsedTimer>
+#include <QEventLoop>
+#include <QOpenGLWidget>
 #include <QPlainTextEdit>
 #include <QSlider>
 #include <QSet>
@@ -629,6 +631,10 @@ void TestWindow::BuildViewGrid()
         auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);
         widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);widget->setRenderWindow(window);
         fields->addWidget(widget,1);widget->installEventFilter(this);frame->installEventFilter(this);
+        // 诊断：记录每次 Qt 合成（paint）耗时；整卷视图收缩/展开时的长停顿需要区分到具体视窗。
+        auto* paintClock=new QElapsedTimer;
+        QObject::connect(widget,&QOpenGLWidget::aboutToCompose,widget,[paintClock]{paintClock->start();});
+        QObject::connect(widget,&QOpenGLWidget::frameSwapped,widget,[this,id=ids[i],paintClock]{SetSynchronousSpan("View.Paint."+id,paintClock->nsecsElapsed());});
         m_views.push_back({ids[i],widget,window,frame});
     }
     SetViewLayout(0);
@@ -638,28 +644,43 @@ void TestWindow::BuildViewGrid()
     m_center->addWidget(m_reportWorkspace);
     setCentralWidget(m_center);
 }
+void TestWindow::SetViewFrameDisplayed(int index, bool displayed)
+{
+    if(index<0 || index>=static_cast<int>(m_views.size())) return;
+    auto* frame=m_views[index].frame;
+    frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+    frame->setMinimumSize(160,120);
+    frame->setVisible(displayed);
+}
 void TestWindow::SetViewLayout(int layout)
 {
     if(!m_viewGrid || !m_viewHostLayout || m_views.size()<4) return;
     layout=qBound(0,layout,5);m_viewLayout=layout;
-    // 先把视图从旧 splitter 摘出，避免重建时随父对象销毁。
-    for(const auto& view:m_views){view.frame->setParent(m_viewGrid);view.frame->setMinimumSize(160,120);}
-    while(auto* item=m_viewHostLayout->takeAt(0)){
-        // 单 3D 布局的顶层项就是视图外框本身，不能随旧布局一起销毁；
-        // 只删除旧分隔器/容器，视角 widget 始终复用。
-        if(auto* widget=item->widget()){
-            const bool isView=std::any_of(m_views.cbegin(),m_views.cend(),
-                [widget](const View& view){return view.frame==widget;});
-            if(!isView)widget->deleteLater();
-        }
-        delete item;
+    // 新层级先把视图直接迁入，避免“旧 splitter→网格→新 splitter”两次原生窗口重挂。
+    // 并恢复上一次布局里可能被隐藏的窗口，后续由当前布局决定实际显隐。
+    for(const auto& view:m_views){
+        view.frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+        view.frame->setMinimumSize(160,120);
+        view.frame->setVisible(true);
     }
-    auto newSplit=[](Qt::Orientation orientation)->QSplitter*{
-        auto* splitter=new QSplitter(orientation);splitter->setChildrenCollapsible(false);
+    auto newSplit=[this](Qt::Orientation orientation)->QSplitter*{
+        // 以网格为 parent 构建，避免无父级 splitter 把视图短暂变成顶层原生窗口。
+        auto* splitter=new QSplitter(orientation,m_viewGrid);splitter->setChildrenCollapsible(false);
         // 原生 VTK 子窗口靠近分隔条时容易被误判为目标；加宽命中带并显式设置光标/悬停。
         splitter->setHandleWidth(8);
         splitter->setStyleSheet("QSplitter::handle{background:#505050;}QSplitter::handle:hover{background:#b7d5ff;}");
         return splitter;
+    };
+    // 旧层级在视图迁出后删除；单 3D 布局的顶层项就是视图外框本身，不能删除。
+    const auto removeOldLayout=[this] {
+        while(auto* item=m_viewHostLayout->takeAt(0)){
+            if(auto* widget=item->widget()){
+                const bool isView=std::any_of(m_views.cbegin(),m_views.cend(),
+                    [widget](const View& view){return view.frame==widget;});
+                if(!isView)widget->deleteLater();
+            }
+            delete item;
+        }
     };
     const auto add=[this](QSplitter* splitter,std::initializer_list<int> order,std::initializer_list<int> sizes){
         QList<int> values;
@@ -670,30 +691,31 @@ void TestWindow::SetViewLayout(int layout)
     if(layout==1){
         // 仅 3D：隐藏其余三个视图但不销毁；活动视图只能是 3D。
         m_activeView=0;
-        for(int i=0;i<4;++i)m_views[i].frame->setVisible(i==0);
+        for(int i=0;i<4;++i){m_views[i].frame->setParent(m_viewGrid);SetViewFrameDisplayed(i,i==0);}
+        removeOldLayout();
         m_viewHostLayout->addWidget(m_views[0].frame,1);
         m_viewRoot=nullptr;
     }else if(layout==0){
         auto* root=newSplit(Qt::Horizontal);auto* left=newSplit(Qt::Vertical);auto* right=newSplit(Qt::Vertical);
         add(left,{0,2},{300,300});add(right,{1,3},{300,300});
         root->addWidget(left);root->addWidget(right);root->setSizes({800,500});
-        m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+        removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==2){ // 大在左，右侧三小竖排
         auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
         add(minorSplit,{1,2,3},{200,200,200});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
-        root->setSizes({900,400});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+        root->setSizes({900,400});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==3){ // 大在右，左侧三小竖排
         auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
         add(minorSplit,{1,2,3},{200,200,200});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
-        root->setSizes({400,900});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+        root->setSizes({400,900});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==4){ // 大在上，下排三小横排
         auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
         add(minorSplit,{1,2,3},{300,300,300});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
-        root->setSizes({700,300});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+        root->setSizes({700,300});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else{ // 大在下，上排三小横排
         auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
         add(minorSplit,{1,2,3},{300,300,300});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
-        root->setSizes({300,700});m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
+        root->setSizes({300,700});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }
     if(m_viewLayoutGroup)
         for(auto* action:m_viewLayoutGroup->actions())
@@ -1665,6 +1687,85 @@ void TestWindow::SetSynchronousSpan(const QString& phase,qint64 durationNs)
         m_synchronousSpans.append(QJsonObject{{"step",m_responseStep},{"operationId",m_responseOperation},{"phase",phase},
             {"durationMs",durationNs/1000000.},{"elapsedMs",static_cast<double>(m_responseClock.elapsed())}});
     }
+}
+qint64 TestWindow::WaitForPumpQuiet(const int timeoutMs)
+{
+    QElapsedTimer clock;
+    clock.start();
+    auto lastUpdates = m_pump.GetUpdateCount();
+    auto lastRenders = m_pump.GetRenderCount();
+    qint64 quietSince = -1;
+    while (clock.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QThread::msleep(1);
+        const auto now = clock.elapsed();
+        const auto updates = m_pump.GetUpdateCount();
+        const auto renders = m_pump.GetRenderCount();
+        if (updates == lastUpdates && renders == lastRenders) {
+            if (quietSince < 0) quietSince = now;
+            else if (now - quietSince >= 400) return quietSince;
+        }
+        else {
+            lastUpdates = updates;
+            lastRenders = renders;
+            quietSince = -1;
+        }
+    }
+    return -1;
+}
+bool TestWindow::ApplyPerfAction(const QString& action)
+{
+    const auto parts = action.split(':', Qt::KeepEmptyParts);
+    const auto kind = parts.value(0);
+    if (kind == "state") return ApplyState(parts.value(1));
+    if (kind == "page") { ShowPage(parts.value(1)); return true; }
+    if (kind == "layout") { SetViewLayout(parts.value(1).toInt()); return true; }
+    if (kind == "view") { SetActiveView(parts.value(1).toInt()); return true; }
+    if (kind == "slice") return ActivePage() && ActivePage()->SetSliceIndexValue(parts.value(1).toInt(), parts.value(2).toInt());
+    if (kind == "check") return ActivePage() && ActivePage()->SetFieldChecked(parts.value(1), parts.value(2) != "0");
+    if (kind == "text") return ActivePage() && ActivePage()->SetFieldText(parts.value(1), parts.mid(2).join(':'));
+    if (kind == "mode") {
+        if (auto* button = findChild<QToolButton*>(parts.value(1))) { button->click(); return true; }
+        if (auto* page = ActivePage()) if (auto* button = page->findChild<QToolButton*>(parts.value(1))) { button->click(); return true; }
+        return false;
+    }
+    if (kind == "button") { auto* button = findChild<QAbstractButton*>(parts.value(1)); if (!button) return false; button->click(); return true; }
+    if (kind == "action") { auto* act = findChild<QAction*>(parts.value(1)); if (!act) return false; act->trigger(); return true; }
+    if (kind == "wait") return true;
+    return false;
+}
+void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& actions)
+{
+    m_records.StartTiming();
+    QJsonArray results;
+    for (const auto& action : actions) {
+        const auto preIdleMs = WaitForPumpQuiet(60000);
+        QElapsedTimer clock;
+        clock.start();
+        const bool applied = ApplyPerfAction(action);
+        const auto dispatchMs = clock.elapsed();
+        const auto settleMs = WaitForPumpQuiet(180000);
+        const auto totalMs = clock.elapsed();
+        results.append(QJsonObject{{"action", action}, {"applied", applied},
+            {"dispatchMs", static_cast<double>(dispatchMs)},
+            {"settleMs", settleMs < 0 ? QJsonValue() : QJsonValue(static_cast<double>(settleMs))},
+            {"totalMs", static_cast<double>(totalMs)}, {"timedOut", settleMs < 0},
+            {"preIdleMs", static_cast<double>(preIdleMs)}});
+        std::cout << "PERF action=" << action.toStdString()
+                  << " applied=" << (applied ? 1 : 0)
+                  << " dispatch_ms=" << dispatchMs
+                  << " total_ms=" << totalMs
+                  << " timeout=" << (settleMs < 0 ? 1 : 0) << std::endl;
+    }
+    m_records.StopTiming();
+    QJsonObject document{{"actions", results}, {"timings", m_records.GetTimings()}, {"diagnostics", GetDiagnostics()}};
+    QSaveFile file(outputPath);
+    if (file.open(QIODevice::WriteOnly)) {
+        file.write(QJsonDocument(document).toJson(QJsonDocument::Indented));
+        file.commit();
+        std::cout << "PERF report=" << outputPath.toStdString() << std::endl;
+    }
+    else std::cerr << "PERF cannot write " << outputPath.toStdString() << std::endl;
 }
 QJsonObject TestWindow::GetDiagnostics() const
 {
@@ -3254,11 +3355,20 @@ void TestWindow::BuildSession()
             const auto pageId=PrototypePageId(page->GetName());
             auto* prototype=BuildPrototypePage(pageId,page,m_pages);
             prototype->onViewVisible=[this](const QString& viewId,bool visible){
-                for(auto& view:m_views)if(view.id==viewId){view.frame->setVisible(visible);break;}
+                for(int index=0;index<static_cast<int>(m_views.size());++index)
+                    if(m_views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
                 m_pump.SetVisible();
             };
             prototype->onSliceViewsVisible=[this](bool visible){
-                for(auto& view:m_views)if(view.id!="primary-3d")view.frame->setVisible(visible);
+                // 仅有三视图与三维两种状态：复用布局 1/0 的成熟路径（视图迁出/迁回，
+                // 不把切片窗留在 splitter 内做 0/1 尺寸收缩，后者整卷会触发秒级重绘）。
+                if(m_viewLayout==0 || m_viewLayout==1){
+                    SetViewLayout(visible?0:1);
+                    m_pump.SetVisible();
+                    return;
+                }
+                for(int index=0;index<static_cast<int>(m_views.size());++index)
+                    if(m_views[index].id!="primary-3d")SetViewFrameDisplayed(index,visible);
                 m_pump.SetVisible();
             };
             m_pageById.insert(pageId,prototype);
