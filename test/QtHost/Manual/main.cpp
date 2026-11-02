@@ -867,13 +867,15 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     return;
                 }
                 // 直方图为分块统计，等分布就绪再截图；有灰度直方图的页都等待。
+                // 整卷首次体渲染可能长时间占用界面线程，传递函数状态给足同一长测期限。
                 const bool histogramState = page.isEmpty() || page == "display" || page == "part"
                     || page == "wall" || page == "gap" || page == "alignment"
                     || state.startsWith("histogram") || state == "analysis-menu";
+                const int histogramWaitMs = state.startsWith("tf-") ? 420000 : 30000;
                 if (histogramState && window.HasActiveData() && !window.IsGrayHistogramReady()
-                    && clock->elapsed() - *stateAt < 30000) return;
+                    && clock->elapsed() - *stateAt < histogramWaitMs) return;
                 // 导入首次载入 600 体数据可能超过 30 s；B 类全链状态也会跑真实数据与计算。
-                const bool longState = state == "import-run" || state.startsWith("bclass-") || state.startsWith("roi-") || state.startsWith("fix-") || state.startsWith("fix3-") || state.startsWith("report-");
+                const bool longState = state == "import-run" || state.startsWith("bclass-") || state.startsWith("roi-") || state.startsWith("fix-") || state.startsWith("fix3-") || state.startsWith("report-") || state.startsWith("tf-");
                 const int stateWaitMs = longState ? 420000 : 30000;
                 if (!window.IsStateReady() && clock->elapsed() - *stateAt < stateWaitMs) return;
                 // 交互后留出后端回执时间：拖动直方图标线会提交一次显示请求，1.2 s 内常拿不到完成记录。
