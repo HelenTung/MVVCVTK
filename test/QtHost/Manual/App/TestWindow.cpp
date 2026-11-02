@@ -415,8 +415,13 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             m_cropInputRevision = inputRef;
             if (auto* crop = GetModule("Crop")) {
                 crop->Observe();
-                const auto document = crop->GetObservedState()["documentId"].toString();
-                if (!document.isEmpty() && document != "0") {
+                const auto state = crop->GetObservedState();
+                const auto document = state["documentId"].toString();
+                // 工作输入切换到本文档已发布的结果时保留输入；关闭文档会把绑定退回源。
+                bool isOwnOutput=false;
+                for(const auto& value:state["results"].toArray())
+                    if(value.toObject()["output"].toString()==inputRef){isOwnOutput=true;break;}
+                if (!document.isEmpty() && document != "0" && !isOwnOutput) {
                     try { crop->SendAction("CloseDocument", QJsonObject{}); } catch (const std::exception&) {}
                 }
             }
