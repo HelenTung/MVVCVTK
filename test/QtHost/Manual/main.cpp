@@ -839,8 +839,24 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         const auto mode = interact.mid(QString("roi-tab-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-task-" + mode)) button->click();
                     } else if (interact.startsWith("slice-zoom-shots:")) {
-                        // 显示取证：三个切片视图分别放大到 1:1 与 4:1 并各截一张窗口图。
-                        window.CaptureSliceZoomShots(interact.mid(QString("slice-zoom-shots:").size()));
+                        // 显示取证：三个切片视图分别放大到 1:1 与 4:1 并各截一张窗口图；
+                        // 目录后可附“|插值”切换 linear/cubic 以对比放大画质。
+                        const auto payload = interact.mid(QString("slice-zoom-shots:").size());
+                        const auto separator = payload.lastIndexOf('|');
+                        window.CaptureSliceZoomShots(
+                            separator > 0 ? payload.left(separator) : payload,
+                            separator > 0 ? payload.mid(separator + 1) : QString());
+                    } else if (interact == "gray-probe") {
+                        window.ProbeGrayVisibility();
+                    } else if (interact == "rotate-p95") {
+                        // 3D 旋转帧间隔 P95（测试钩子）。
+                        window.StartRotationMeasurement(3000);
+                    } else if (interact == "display-mode-timing") {
+                        // 显示图层切换耗时（整卷验收 < 1 s）。
+                        window.MeasureDisplayModeToggles();
+                    } else if (interact.startsWith("display-mode-shots:")) {
+                        // 显示组合取证：灰度/轮廓/体/表面各组合四视图截图。
+                        window.CaptureDisplayModeShots(interact.mid(QString("display-mode-shots:").size()));
                     } else if (interact.startsWith("histogram-drag-")) {
                         // 直方图标线：进程内窗口事件路径，命中测试与真实鼠标一致，不触碰桌面。
                         const auto key = interact.mid(QString("histogram-drag-").size());

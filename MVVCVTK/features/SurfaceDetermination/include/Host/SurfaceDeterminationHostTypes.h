@@ -157,7 +157,12 @@ struct SurfaceStopRequest final {
     // Stop 时为 0 表示当前最新请求，否则必须与仍在执行的请求匹配。
     std::uint64_t targetRequestId = 0;
 };
-struct SurfaceVisibilityRequest final { bool isVisible = true; };
+struct SurfaceVisibilityRequest final {
+    bool isVisible = true;
+    // 分视图类型显隐：3D 网格与 2D 切片截线可独立开关；缺省沿用当前值。
+    std::optional<bool> is3DVisible;
+    std::optional<bool> isSliceVisible;
+};
 struct SurfaceClearRequest final {};
 struct SurfaceClearPreviewRequest final {};
 struct SurfaceObjectSelectionRequest final {
@@ -275,6 +280,9 @@ struct SurfaceDeterminationState final {
     std::uint32_t objectCount = 0;
     std::uint32_t nonManifoldObjectCount = 0;
     bool isOverlayVisible = true;
+    // 表面结果的 3D 网格 / 2D 截线各自显隐；默认都显示。
+    bool is3DVisible = true;
+    bool isSliceVisible = true;
     std::string errorMessage;
     // 正式测定终态与当前视域几何的准备状态分开。
     bool isDisplayComplete=true,hasDisplayFailure=false;

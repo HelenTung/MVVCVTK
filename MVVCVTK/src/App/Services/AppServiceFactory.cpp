@@ -441,6 +441,11 @@ private:
                     VisFlags::Ruler,
                     *visibility.isRulerVisible);
             }
+            if (visibility.isGrayImageVisible) {
+                m_service->SetElementVisible(
+                    VisFlags::GrayImage,
+                    *visibility.isGrayImageVisible);
+            }
         }
         return true;
     }
@@ -471,6 +476,8 @@ private:
             (state.visibilityMask & VisFlags::Crosshair) != 0;
         visibility.isRulerVisible =
             (state.visibilityMask & VisFlags::Ruler) != 0;
+        visibility.isGrayImageVisible =
+            (state.visibilityMask & VisFlags::GrayImage) != 0;
         update.visibility = visibility;
         if (!GetUpdateValid(update) || !SetUpdate(update)) {
             return false;

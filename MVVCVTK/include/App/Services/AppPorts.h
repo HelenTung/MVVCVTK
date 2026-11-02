@@ -64,6 +64,7 @@ struct AppVisibilityUpdate final {
     std::optional<bool> isPlanes3DVisible;
     std::optional<bool> isCrosshairVisible;
     std::optional<bool> isRulerVisible;
+    std::optional<bool> isGrayImageVisible;
 };
 
 // App 内部使用类型化轴语义；Qt/Host DTO 的既有 int 字段只在 Router 边界校验并转换。

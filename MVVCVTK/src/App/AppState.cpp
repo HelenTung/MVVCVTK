@@ -73,7 +73,8 @@ public:
         WindowLevelParams windowLevel;
         WindowLevelMode windowLevelMode = WindowLevelMode::Auto;
         uint32_t visibilityMask = VisFlags::Planes3D
-            | VisFlags::Crosshair | VisFlags::Ruler;
+            | VisFlags::Crosshair | VisFlags::Ruler
+            | VisFlags::GrayImage;
         std::array<double, 3> cursorWorld = { 0.0, 0.0, 0.0 };
         std::array<double, 3> cursorRawWorld = { 0.0, 0.0, 0.0 };
         int cursorAxis = -1;

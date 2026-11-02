@@ -1329,6 +1329,10 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             m_values.insert(field.id, checked);
             if (field.bindKind == "viewVisible" && onViewVisible) onViewVisible(field.bindConstant.toString(), checked);
             else if (field.bindKind == "sliceVisible" && onSliceViewsVisible) onSliceViewsVisible(checked);
+            else if (field.bindKind == "grayImageVisible" && onGrayImageVisible) onGrayImageVisible(checked);
+            else if (field.bindKind == "contentVisible" && onContentVisible) onContentVisible(checked);
+            else if (field.bindKind == "surface3DVisible" && onSurface3DVisible) onSurface3DVisible(checked);
+            else if (field.bindKind == "surfaceSliceVisible" && onSurfaceSliceVisible) onSurfaceSliceVisible(checked);
             else if (field.bindKind == "viewAxes") SendViewSet({{"viewId", "primary-3d"}, {"axes", checked}});
             else if (field.bindKind == "sliceAxes") SendSliceAxes(checked);
             else if (field.bindKind == "boolAction" && !field.bindAction.isEmpty()) SendAction(field.bindAction, false);

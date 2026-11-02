@@ -119,4 +119,6 @@ struct HostVisibilityParams {
     std::optional<bool> isPlanes3DVisible;
     std::optional<bool> isCrosshairVisible;
     std::optional<bool> isRulerVisible;
+    // 2D 切片灰度显隐；表面轮廓由 Surface 特性单独控制。
+    std::optional<bool> isGrayImageVisible;
 };

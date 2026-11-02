@@ -703,6 +703,8 @@ bool HostCommandRouter::Impl::SetView(
             visibility.isCrosshairVisible;
         appVisibility.isRulerVisible =
             visibility.isRulerVisible;
+        appVisibility.isGrayImageVisible =
+            visibility.isGrayImageVisible;
         update.visibility = std::move(appVisibility);
     }
 

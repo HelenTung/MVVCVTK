@@ -192,6 +192,12 @@ ProtoPageSpec BuildDisplaySpec()
     wc.rangeMode = "center";
     auto& autoWindow = AddField(gray, "display-auto-window", "自动窗宽窗位", "button");
     autoWindow.alignLeft = true;
+    // 显示图层：2D 灰度/轮廓与 3D 体/表面各自独立，可组合成只看轮廓或只看灰度。
+    auto& layers = AddGroup(spec.groups, "显示图层");
+    AddField(layers, "layer-gray", "切片灰度图像", "check", "true");
+    AddField(layers, "layer-surface-slice", "切片表面截线", "check", "true");
+    AddField(layers, "layer-content", "三维体 / 等值面", "check", "true");
+    AddField(layers, "layer-surface-3d", "三维表面网格", "check", "true");
     auto& position = AddGroup(spec.groups, "切片位置");
     const QStringList axes{"x", "y", "z"};
     for (int index = 0; index < axes.size(); ++index) {
@@ -234,6 +240,10 @@ ProtoPageSpec BuildDisplaySpec()
     Bind(groups, "display-wc", "Set", "windowLevel.1", "number");
     if (auto* field = FindField(groups, "display-wc")) { field->applyOnChange = true; field->bindKind = "viewWindow"; }
     if (auto* field = FindField(groups, "display-auto-window")) field->bindKind = "autoWindow";
+    if (auto* field = FindField(groups, "layer-gray")) field->bindKind = "grayImageVisible";
+    if (auto* field = FindField(groups, "layer-surface-slice")) field->bindKind = "surfaceSliceVisible";
+    if (auto* field = FindField(groups, "layer-content")) field->bindKind = "contentVisible";
+    if (auto* field = FindField(groups, "layer-surface-3d")) field->bindKind = "surface3DVisible";
     for (int index = 0; index < axes.size(); ++index) {
         Bind(groups, "display-slice-" + axes[index], "Cursor",
             "world." + QString::number(index), "number");

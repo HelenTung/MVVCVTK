@@ -153,6 +153,11 @@ public:
     // 中央视图显隐只改界面，不影响工作输入、选择或业务状态。
     std::function<void(const QString&, bool)> onViewVisible;
     std::function<void(bool)> onSliceViewsVisible;
+    // 2D 灰度 / 3D 体与等值面 / 表面网格 / 表面切片截线的独立显隐。
+    std::function<void(bool)> onGrayImageVisible;
+    std::function<void(bool)> onContentVisible;
+    std::function<void(bool)> onSurface3DVisible;
+    std::function<void(bool)> onSurfaceSliceVisible;
     std::function<void()> onOpenReport;
     void InsertHeaderWidget(QWidget* widget);
 protected:

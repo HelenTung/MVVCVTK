@@ -8,8 +8,8 @@
 #include <algorithm>
 namespace Manual {
 namespace {
-// HostRenderViewState 的三个可见性位，分别对应 HostVisibilityParams 的三个字段。
-constexpr std::uint32_t planesBit = 1U, crosshairBit = 2U, rulerBit = 4U;
+// HostRenderViewState 的可见性位，分别对应 HostVisibilityParams 的各字段。
+constexpr std::uint32_t planesBit = 1U, crosshairBit = 2U, rulerBit = 4U, grayImageBit = 8U;
 HostRenderMode GetMode(const QJsonObject& params)
 {
     return GetEnum<HostRenderMode>(params, "mode", {
@@ -35,7 +35,7 @@ QString ModeName(HostRenderMode mode)
 bool IsApplicable(HostRenderMode mode, std::uint32_t bit)
 {
     const bool slice = mode == HostRenderMode::SliceTopDown || mode == HostRenderMode::SliceFrontBack || mode == HostRenderMode::SliceLeftRight;
-    if (bit == crosshairBit) return slice;
+    if (bit == crosshairBit || bit == grayImageBit) return slice;
     if (bit == planesBit) return mode == HostRenderMode::CompositeVolume || mode == HostRenderMode::CompositeIsoSurface;
     return !slice;
 }
@@ -70,6 +70,48 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         HostViewSetRequest request;request.targetView.viewId="primary-3d";
         request.opacity=visible?(view->material.opacity>0?view->material.opacity:hiddenOpacity->first==ref?hiddenOpacity->second:1.):0.;
         panel->SendHost(id,std::move(request));
+    },TestPolicy::View);
+    // 3D 底层体/等值面显隐：不改视图显隐与方向轴，只把体内容透明度压到 0 并记住原值。
+    panel->AttachAction("SetContentVisible",{{"isVisible",true}},[panel,hiddenOpacity](auto id,const auto& params) {
+        const auto view=panel->GetSession()->GetRenderViewState({"primary-3d"});
+        if(!view)throw std::invalid_argument("当前没有可用的三维视图");
+        const bool visible=GetBool(params,"isVisible");
+        const auto ref=GetRefText(view->dataRevision);
+        if(!visible && view->material.opacity>0)*hiddenOpacity={ref,view->material.opacity};
+        HostViewSetRequest request;request.targetView.viewId="primary-3d";
+        request.opacity=visible
+            ? (view->material.opacity>0 ? view->material.opacity
+                : (hiddenOpacity->first==ref && hiddenOpacity->second>0 ? hiddenOpacity->second : 1.))
+            : 0.;
+        panel->SendHost(id,std::move(request));
+    },TestPolicy::View);
+    // 2D 灰度图像显隐：只影响切片视图的灰度层，表面截线由 Surface 特性独立控制。
+    panel->AttachAction("SetSliceGrayVisible",{{"isVisible",true}},[panel](auto id,const auto& params) {
+        const auto views=GetScope(panel,"slices");
+        if(views.empty())throw std::invalid_argument("当前没有可用的切片视图");
+        const bool visible=GetBool(params,"isVisible");
+        std::vector<HostViewSetRequest> requests;
+        for(const auto& view:views){
+            HostVisibilityParams visibility;
+            visibility.isGrayImageVisible=visible;
+            HostViewSetRequest request;request.targetView.viewId=view.id;request.visibility=visibility;
+            requests.push_back(std::move(request));
+        }
+        struct Batch{std::size_t remaining;QStringList errors;};
+        auto batch=std::make_shared<Batch>();batch->remaining=requests.size();
+        const QPointer<ModulePanel> owner(panel);bool accepted=false;
+        for(auto& request:requests){
+            const auto complete=[owner,batch,id](HostResult result){
+                if(!owner)return;
+                if(!result.isSucceeded)batch->errors.append(QString::fromStdString(result.message));
+                if(--batch->remaining==0)owner->SetComplete(id,batch->errors.isEmpty()?"Succeeded":"Failed",
+                    {{"message",batch->errors.isEmpty()?QString("已更新切片灰度显示"):batch->errors.join("；")}});
+            };
+            const auto admission=panel->GetSession()->SendRequest(std::move(request),complete);
+            if(admission.status==HostAdmissionStatus::Accepted)accepted=true;
+            else complete({false,admission.errorCode,admission.message});
+        }
+        panel->SetAdmission(id,accepted);
     },TestPolicy::View);
     panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"transfer":null})"),
         [panel](auto id, const auto& params) {
@@ -115,7 +157,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             }
             panel->SendHost(id, std::move(request));
         }, TestPolicy::View);
-    panel->AttachAction("Visibility", {{"viewScope", "all"}, {"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"ruler", QJsonValue()}},
+    panel->AttachAction("Visibility", {{"viewScope", "all"}, {"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"ruler", QJsonValue()}, {"gray", QJsonValue()}},
         [panel](auto id, const auto& params) {
             const auto views = GetScope(panel, GetText(params, "viewScope"));
             if (views.empty()) throw std::invalid_argument("辅助显示作用范围没有可用视图");
@@ -123,13 +165,16 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             if (!params["planes"].isNull()) visibility.isPlanes3DVisible = GetBool(params, "planes");
             if (!params["crosshair"].isNull()) visibility.isCrosshairVisible = GetBool(params, "crosshair");
             if (!params["ruler"].isNull()) visibility.isRulerVisible = GetBool(params, "ruler");
+            if (!params["gray"].isNull()) visibility.isGrayImageVisible = GetBool(params, "gray");
             std::vector<HostViewSetRequest> requests;
             for (const auto& view : views) {
                 auto applicable = visibility;
                 if (!IsApplicable(view.viewMode, planesBit)) applicable.isPlanes3DVisible.reset();
                 if (!IsApplicable(view.viewMode, crosshairBit)) applicable.isCrosshairVisible.reset();
                 if (!IsApplicable(view.viewMode, rulerBit)) applicable.isRulerVisible.reset();
-                if (!applicable.isPlanes3DVisible.has_value() && !applicable.isCrosshairVisible.has_value() && !applicable.isRulerVisible.has_value()) continue;
+                if (!IsApplicable(view.viewMode, grayImageBit)) applicable.isGrayImageVisible.reset();
+                if (!applicable.isPlanes3DVisible.has_value() && !applicable.isCrosshairVisible.has_value()
+                    && !applicable.isRulerVisible.has_value() && !applicable.isGrayImageVisible.has_value()) continue;
                 HostViewSetRequest request; request.targetView.viewId = view.id; request.visibility = applicable;
                 requests.push_back(std::move(request));
             }
@@ -222,7 +267,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         const auto targets = GetScope(panel, scope);
         QString context = scope;
         for (const auto& target : targets) context += QString("/%1:%2").arg(QString::fromStdString(target.id)).arg(static_cast<int>(target.viewMode));
-        for (const auto& entry : {std::make_pair("planes", planesBit), std::make_pair("crosshair", crosshairBit), std::make_pair("ruler", rulerBit)}) {
+        for (const auto& entry : {std::make_pair("planes", planesBit), std::make_pair("crosshair", crosshairBit), std::make_pair("ruler", rulerBit), std::make_pair("gray", grayImageBit)}) {
             const bool available = std::any_of(targets.begin(), targets.end(), [&](const auto& target) { return IsApplicable(target.viewMode, entry.second); });
             visibility->GetField(entry.first)->SetAppliedBoolean(GetVisibility(targets, entry.second), context, available ? QString() : "当前视图模式不支持此项");
         }

@@ -278,7 +278,7 @@ private:
         std::vector<OverlayBinding>& bindings) noexcept;
     bool RemoveDisplay();
     bool SendDisplayDelta();
-    bool SetVisibility(bool isVisible);
+    bool SetVisibility(const SurfaceVisibilityRequest& request);
     bool SetObjectSelection(const SurfaceObjectSelectionRequest& request);
     bool SetObjectPicking(bool enabled);
     InteractionResult OnObjectInput(const InteractionEvent& event);
@@ -784,7 +784,7 @@ SurfaceDeterminationHostFeature::Impl::SendRequest(
     }
     const std::uint64_t requestId = GetNextRequestId();
     const auto* visibility = std::get_if<SurfaceVisibilityRequest>(&request);
-    if (visibility && SetVisibility(visibility->isVisible)) {
+    if (visibility && SetVisibility(*visibility)) {
         admission = { SurfaceAdmissionStatus::Accepted, requestId };
     }
     else if (std::holds_alternative<SurfaceClearPreviewRequest>(request) && ClearPreview()) {
@@ -1128,7 +1128,18 @@ bool SurfaceDeterminationHostFeature::Impl::BuildBindings(
 {
     if (!displayData || !source || !source->image || !m_views) return false;
     bindings.reserve(views.size());
+    const auto state = GetState();
     for (const HostFeatureView& view : views) {
+        const bool is3D = view.role == HostRenderViewRole::Primary3D
+            || view.role == HostRenderViewRole::Composite3D;
+        const bool isSlice = view.role == HostRenderViewRole::TopDownSlice
+            || view.role == HostRenderViewRole::FrontBackSlice
+            || view.role == HostRenderViewRole::LeftRightSlice;
+        // 3D 网格与 2D 截线分别受显隐开关控制；未勾选的视图不建叠加。
+        if ((is3D && !state.is3DVisible)
+            || (isSlice && !state.isSliceVisible)) {
+            continue;
+        }
         auto service = m_views->GetOverlayPort(view.id);
         auto overlay = service
             ? CreateOverlay(view.role, isPreview) : nullptr;
@@ -1483,14 +1494,34 @@ InteractionResult SurfaceDeterminationHostFeature::Impl::OnObjectInput(const Int
     return {true,true,succeeded,succeeded?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
 }
 
-bool SurfaceDeterminationHostFeature::Impl::SetVisibility(const bool isVisible)
+bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
+    const SurfaceVisibilityRequest& request)
 {
+    bool layerChanged = false;
     {
         const std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_state.isOverlayVisible = isVisible;
-        m_stateBeforeRequest.isOverlayVisible = isVisible;
+        m_state.isOverlayVisible = request.isVisible;
+        m_stateBeforeRequest.isOverlayVisible = request.isVisible;
+        if (request.is3DVisible
+            && *request.is3DVisible != m_state.is3DVisible) {
+            m_state.is3DVisible = *request.is3DVisible;
+            m_stateBeforeRequest.is3DVisible = m_state.is3DVisible;
+            layerChanged = true;
+        }
+        if (request.isSliceVisible
+            && *request.isSliceVisible != m_state.isSliceVisible) {
+            m_state.isSliceVisible = *request.isSliceVisible;
+            m_stateBeforeRequest.isSliceVisible = m_state.isSliceVisible;
+            layerChanged = true;
+        }
     }
-    if (!isVisible) { m_isDisplayPending = false; return RemoveDisplay(); }
+    if (layerChanged || !request.isVisible) {
+        if (!RemoveDisplay()) return false;
+        if (!request.isVisible) {
+            m_isDisplayPending = false;
+            return true;
+        }
+    }
     m_isDisplayPending = !SetDisplayProjection();
     return !m_isDisplayPending;
 }
@@ -1505,6 +1536,8 @@ bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
     const bool visible = GetState().isOverlayVisible;
     auto restored = m_store.GetGeneration() ? m_stateBeforeRequest : SurfaceDeterminationState{};
     restored.isOverlayVisible = visible;
+    restored.is3DVisible = GetState().is3DVisible;
+    restored.isSliceVisible = GetState().isSliceVisible;
     SetState(std::move(restored));
     if (m_isDisplayPending) SetDisplayFailure();
     return !m_isDisplayPending;
@@ -1522,6 +1555,8 @@ bool SurfaceDeterminationHostFeature::Impl::ClearResult()
     m_isDisplayPending = false;
     SurfaceDeterminationState idle;
     idle.isOverlayVisible = GetState().isOverlayVisible;
+    idle.is3DVisible = GetState().is3DVisible;
+    idle.isSliceVisible = GetState().isSliceVisible;
     m_stateBeforeRequest = idle;
     SetState(std::move(idle));
     return !m_data || m_resultScopes.Clear(*m_data);
@@ -1638,10 +1673,16 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
                 auto state = GetState();
                 m_stateBeforeRequest = {};
                 m_stateBeforeRequest.isOverlayVisible = state.isOverlayVisible;
+                m_stateBeforeRequest.is3DVisible = state.is3DVisible;
+                m_stateBeforeRequest.isSliceVisible = state.isSliceVisible;
                 if (state.stage == SurfaceDeterminationStage::Ready) {
                     const bool isVisible = state.isOverlayVisible;
+                    const bool is3DVisible = state.is3DVisible;
+                    const bool isSliceVisible = state.isSliceVisible;
                     state = {};
                     state.isOverlayVisible = isVisible;
+                    state.is3DVisible = is3DVisible;
+                    state.isSliceVisible = isSliceVisible;
                     if (binding.target) {
                         state.stage = SurfaceDeterminationStage::Stale;
                         state.failureReason = SurfaceFailureReason::SourceChanged;
@@ -1689,6 +1730,8 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
             ready.truncatedPointCount = statistics.truncatedPointCount;
             ready.nonManifoldObjectCount = statistics.nonManifoldObjectCount;
             ready.isOverlayVisible = GetState().isOverlayVisible;
+            ready.is3DVisible = GetState().is3DVisible;
+            ready.isSliceVisible = GetState().isSliceVisible;
             if (!GetPreviewSnapshot() && (m_latestRequestId == 0
                 || GetState().stage == SurfaceDeterminationStage::Ready)) SetState(ready);
             m_stateBeforeRequest = std::move(ready);
@@ -1730,6 +1773,8 @@ void SurfaceDeterminationHostFeature::Impl::SetSourceStale()
     stale.sourceRevision = previousState.sourceRevision;
     stale.resultRevision = m_resultRevision;
     stale.isOverlayVisible = isVisible;
+    stale.is3DVisible = GetState().is3DVisible;
+    stale.isSliceVisible = GetState().isSliceVisible;
     stale.errorMessage = "Surface source changed before commit.";
     SetState(std::move(stale));
 }
@@ -2077,6 +2122,8 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
             stagedGeneration->objects->size());
         ready.nonManifoldObjectCount = result.nonManifoldObjectCount;
         ready.isOverlayVisible = isVisible;
+        ready.is3DVisible = GetState().is3DVisible;
+        ready.isSliceVisible = GetState().isSliceVisible;
         // observer 可能已经接纳下一请求；旧提交不得覆盖新的 Preparing/requestId。
         if (m_latestRequestId == requestId) SetState(ready);
         m_stateBeforeRequest = std::move(ready);

@@ -99,6 +99,18 @@ public:
     void SetActiveView(int index);
     // 测试钩子：按“屏幕像素/体素”设置三个切片视图的平行投影缩放并立即绘制。
     void SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel);
+    // 测试钩子：切换三个切片视图的重采样插值（linear/cubic/nearest），用于放大画质评估。
+    void SetSliceInterpolation(const QString& mode);
+    // 表面结果就绪后的默认显示：3D 只显示表面网格，2D 保留灰度与截线。
+    void ApplySurfaceDisplayDefault();
+    // 测试钩子：逐个切换显示图层并输出提交到完成的耗时。
+    void MeasureDisplayModeToggles();
+    // 测试钩子：按灰度/轮廓/体/表面的组合各截一张四视图。
+    void CaptureDisplayModeShots(const QString& directory);
+    // 测试钩子：直接对切片视图下发灰度显隐，用于定位链路问题。
+    void ProbeGrayVisibility();
+    // 测试钩子：在 3D 视图注入旋转拖动并统计帧间隔 P95。
+    void StartRotationMeasurement(int durationMs);
     // 测试钩子：依次截 1:1、4:1 与切换切片后的窗口图，供表面显示样式取证。
     // interp 非空时先切换切片插值（linear/cubic/nearest）。
     void CaptureSliceZoomShots(const QString& directory,const QString& interp=QString());
@@ -178,6 +190,13 @@ private:
     TestRecordWriter m_records;
     QtHostPump m_pump;
     std::vector<View> m_views;
+    // 表面结果默认显示只对新正式网格应用一次；用户之后的开关改动优先。
+    QString m_lastSurfaceDefaultMesh;
+    bool m_surfaceDefaultApplying = false;
+    // 旋转帧间隔采样（仅测试钩子）。
+    bool m_isMeasuringRotation = false;
+    QElapsedTimer m_rotationClock;
+    std::vector<qint64> m_rotationTimes;
     // 最近一次工作输入修订；变化时关闭旧裁剪文档（产品退役路径修好前的临时处理）。
     QString m_cropInputRevision;
     std::vector<ModulePanel*> m_modules;

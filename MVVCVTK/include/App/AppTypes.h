@@ -122,6 +122,7 @@ namespace VisFlags {
     constexpr uint32_t Planes3D = 1 << 0;   // 3D 彩色切平面
     constexpr uint32_t Crosshair = 1 << 1;  // 2D 十字线
     constexpr uint32_t Ruler = 1 << 2;      // 单 View 物理比例尺
+    constexpr uint32_t GrayImage = 1 << 3;  // 2D 切片灰度图像（表面轮廓独立叠加）
 }
 
 // --- 渲染参数结构体（Strategy 的唯一输入，不含 VTK 指针）---
@@ -148,7 +149,8 @@ struct RenderParams {
     uint32_t visibilityMask =
         VisFlags::Planes3D
         | VisFlags::Crosshair
-        | VisFlags::Ruler; // 默认全部显示
+        | VisFlags::Ruler
+        | VisFlags::GrayImage; // 默认全部显示
 };
 
 // --- 前处理配置快照（批量提交，减少锁争用和广播次数）---

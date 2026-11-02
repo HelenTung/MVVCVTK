@@ -14,6 +14,7 @@
 #include "Support/WorkbenchStyle.h"
 #include "Support/ObjectBrowser.h"
 #include "Support/ParameterEditor.h"
+#include "Support/PrototypePage.h"
 #include "Support/TransferEditor.h"
 #include <algorithm>
 #include <cmath>
@@ -97,6 +98,78 @@
 #include <QSet>
 #include <QStyle>
 #include <QThread>
+#include <QImage>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+namespace {
+// 截屏取证：窗口可能被遮挡或正在重绘，先判整块单色，再退回 PrintWindow 取合成内容。
+bool IsNearlyUniform(const QImage& image)
+{
+    if(image.isNull()||image.width()<8||image.height()<8)return true;
+    const int stepX=qMax(1,image.width()/8),stepY=qMax(1,image.height()/8);
+    const QRgb first=image.pixel(stepX,stepY);
+    for(int y=stepY;y<image.height();y+=stepY)
+        for(int x=stepX;x<image.width();x+=stepX){
+            const QRgb value=image.pixel(x,y);
+            if(qAbs(qRed(first)-qRed(value))>3
+                ||qAbs(qGreen(first)-qGreen(value))>3
+                ||qAbs(qBlue(first)-qBlue(value))>3)return false;
+        }
+    return true;
+}
+#ifdef Q_OS_WIN
+QPixmap CaptureWindowPixmap(QWidget* widget)
+{
+    if(!widget)return {};
+    const auto hwnd=reinterpret_cast<HWND>(widget->winId());
+    // 被其它应用遮挡时 Windows 可能返回整块占位灰；临时置顶后再抓。
+    if(hwnd){
+        SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+        QCoreApplication::processEvents();QThread::msleep(500);QCoreApplication::processEvents();
+    }
+    for(int attempt=0;attempt<4;++attempt){
+        QPixmap pix;
+        if(auto* screen=widget->screen())pix=screen->grabWindow(widget->winId());
+        if(!pix.isNull()&&pix.width()>1&&!IsNearlyUniform(pix.toImage())){
+            if(hwnd)SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
+            return pix;
+        }
+        QCoreApplication::processEvents();QThread::msleep(600);QCoreApplication::processEvents();
+    }
+    RECT rect{};GetClientRect(hwnd,&rect);
+    const int width=rect.right-rect.left,height=rect.bottom-rect.top;
+    if(hwnd&&width>0&&height>0){
+        HDC hdc=GetDC(hwnd);HDC mem=CreateCompatibleDC(hdc);
+        HBITMAP bmp=CreateCompatibleBitmap(hdc,width,height);
+        HGDIOBJ old=SelectObject(mem,bmp);
+        if(PrintWindow(hwnd,mem,PW_CLIENTONLY|0x2/*PW_RENDERFULLCONTENT*/)){
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth=width;bi.bmiHeader.biHeight=-height;
+            bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
+            bi.bmiHeader.biCompression=BI_RGB;
+            QImage image(width,height,QImage::Format_RGB32);
+            if(GetDIBits(mem,bmp,0,height,image.bits(),&bi,DIB_RGB_COLORS)){
+                SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);ReleaseDC(hwnd,hdc);
+                if(!IsNearlyUniform(image)){
+                    SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
+                    return QPixmap::fromImage(image);
+                }
+            }
+        }
+        SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);ReleaseDC(hwnd,hdc);
+    }
+    SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
+    return widget->grab();
+}
+#else
+QPixmap CaptureWindowPixmap(QWidget* widget)
+{
+    return widget?widget->grab():QPixmap{};
+}
+#endif
+}
 #include <functional>
 #include <algorithm>
 #include <climits>
@@ -450,6 +523,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         }
         UpdateInputIdentity();
         UpdateMeasurements();
+        ApplySurfaceDisplayDefault();
         QueueObserve();
     };
     m_pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
@@ -795,7 +869,215 @@ void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
                  <<" size="<<size[0]<<"x"<<size[1]<<std::endl;
     }
 }
-void TestWindow::CaptureSliceZoomShots(const QString& directory)
+void TestWindow::ApplySurfaceDisplayDefault()
+{
+    if (m_surfaceDefaultApplying) return;
+    auto* panel = GetModule("Surface");
+    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    if (!panel || !display) return;
+    const auto state = panel->GetObservedState();
+    const auto mesh = state.value("formalMesh").toString();
+    if (mesh.isEmpty() || !state.value("isFormalCurrent").toBool()
+        || mesh == m_lastSurfaceDefaultMesh) return;
+    m_lastSurfaceDefaultMesh = mesh;
+    m_surfaceDefaultApplying = true;
+    // VGMAX 习惯：测定完成后三维只保留表面网格，二维保留灰度与截线；
+    // 用户手动改过的开关在下一份结果之前保持不动。
+    display->SetFieldChecked("layer-content", false);
+    display->SetFieldChecked("layer-gray", true);
+    display->SetFieldChecked("layer-surface-slice", true);
+    display->SetFieldChecked("layer-surface-3d", true);
+    m_surfaceDefaultApplying = false;
+}
+void TestWindow::MeasureDisplayModeToggles()
+{
+    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    if (!display) { std::cout << "DISPLAYMODES no-page" << std::endl; return; }
+    const std::array<std::pair<const char*, bool>, 6> steps{{
+        {"layer-surface-slice", false}, {"layer-surface-slice", true},
+        {"layer-gray", false}, {"layer-gray", true},
+        {"layer-content", false}, {"layer-content", true}}};
+    for (const auto& step : steps) {
+        QElapsedTimer timer; timer.start();
+        const bool fieldFound = display->SetFieldChecked(step.first, step.second);
+        std::cout << "DISPLAYMODEFIELD id=" << step.first
+                  << " found=" << (fieldFound ? 1 : 0) << std::endl;
+        while (timer.elapsed() < 2000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            bool busy = false;
+            for (auto* module : {GetModule("Surface"), GetModule("View")})
+                if (module && module->GetHasPending()) busy = true;
+            if (!busy && timer.elapsed() > 30) break;
+            QThread::msleep(2);
+        }
+        std::cout << "DISPLAYMODE id=" << step.first
+                  << " value=" << step.second
+                  << " ms=" << timer.elapsed() << std::endl;
+        if (const auto session = GetSession())
+            for (const auto& view : session->GetRenderViewStates())
+                std::cout << "VIEWMASK id=" << view.id
+                          << " mask=" << view.visibilityMask
+                          << " mode=" << static_cast<int>(view.viewMode) << std::endl;
+    }
+}
+void TestWindow::CaptureDisplayModeShots(const QString& directory)
+{
+    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    if (!display || directory.isEmpty()) return;
+    QDir().mkpath(directory);
+    if (isMinimized()) showNormal();
+    raise(); activateWindow();
+#ifdef Q_OS_WIN
+    if (const auto hwnd = reinterpret_cast<HWND>(winId())) {
+        ::ShowWindow(hwnd, SW_RESTORE);
+        ::BringWindowToTop(hwnd);
+        ::SetForegroundWindow(hwnd);
+    }
+#endif
+    QCoreApplication::processEvents(); QThread::msleep(600); QCoreApplication::processEvents();
+    const auto settle = [this] {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < 10000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            bool busy = false;
+            for (auto* module : {GetModule("Surface"), GetModule("View")})
+                if (module && module->GetHasPending()) busy = true;
+            if (!busy && timer.elapsed() > 800) break;
+            QThread::msleep(20);
+        }
+    };
+    const auto capture = [this, &directory](const QString& name) {
+        QCoreApplication::processEvents(); QThread::msleep(500); QCoreApplication::processEvents();
+        const auto path = QDir(directory).filePath(name);
+        QPixmap pixels = CaptureWindowPixmap(this);
+        const bool saved = !pixels.isNull() && pixels.save(path);
+        std::cout << "DISPLAYSHOT path=" << path.toStdString() << " saved=" << (saved ? 1 : 0)
+                  << " size=" << pixels.width() << "x" << pixels.height() << std::endl;
+    };
+    const auto set = [display](const char* id, bool value) {
+        display->SetFieldChecked(id, value);
+    };
+    // 每个组合单独取证，便于和 VG 四视图逐项对照。
+    set("layer-gray", true); set("layer-surface-slice", true);
+    set("layer-content", false); set("layer-surface-3d", true);
+    settle(); capture("mode-gray-surface.png");
+    set("layer-gray", false);
+    settle(); capture("mode-contour-only.png");
+    set("layer-gray", true); set("layer-surface-slice", false);
+    settle(); capture("mode-gray-only.png");
+    set("layer-surface-slice", true); set("layer-surface-3d", false); set("layer-content", true);
+    settle(); capture("mode-3d-volume-only.png");
+    set("layer-surface-3d", true);
+    settle(); capture("mode-3d-volume-surface.png");
+    set("layer-content", false);
+    settle(); capture("mode-3d-surface-only.png");
+    // 恢复默认：2D 灰度+轮廓，3D 只表面。
+    set("layer-gray", true); set("layer-surface-slice", true);
+    set("layer-content", false); set("layer-surface-3d", true);
+    settle();
+}
+void TestWindow::ProbeGrayVisibility()
+{
+    const auto session = GetSession();
+    if (!session) { std::cout << "PROBE no-session" << std::endl; return; }
+    HostViewSetRequest request;
+    request.targetView.viewId = "slice-top-down";
+    HostVisibilityParams visibility;
+    visibility.isGrayImageVisible = false;
+    request.visibility = visibility;
+    const auto admission = session->SendRequest(std::move(request),
+        [](HostResult result) {
+            std::cout << "PROBE result ok=" << result.isSucceeded
+                      << " msg=" << result.message << std::endl;
+        });
+    std::cout << "PROBE admission=" << static_cast<int>(admission.status)
+              << " msg=" << admission.message << std::endl;
+    QElapsedTimer timer; timer.start();
+    while (timer.elapsed() < 800) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(5);
+    }
+    for (const auto& view : session->GetRenderViewStates())
+        if (view.id == "slice-top-down")
+            std::cout << "PROBE mask=" << view.visibilityMask << std::endl;
+    // 再走 View 模块动作，确认参数合并/动作分派是否把 gray 送达。
+    if (auto* view = GetModule("View")) {
+        const auto id = view->SendAction("Visibility",
+            {{"viewScope", "slices"}, {"gray", true}});
+        std::cout << "PROBE action-id=" << id << std::endl;
+        QElapsedTimer settle; settle.start();
+        while (settle.elapsed() < 1200) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(5);
+        }
+    }
+    for (const auto& view : session->GetRenderViewStates())
+        if (view.id == "slice-top-down")
+            std::cout << "PROBE mask-after-action=" << view.visibilityMask << std::endl;
+}
+void TestWindow::StartRotationMeasurement(const int durationMs)
+{
+    if(m_views.empty()||!m_views[0].widget)return;
+    auto* widget=m_views[0].widget;
+    // 驱动 MSAA 能力与当前窗口采样数：FXAA/MSAA 取舍的依据。
+    std::cout<<"MSAA max_global="<<vtkOpenGLRenderWindow::GetGlobalMaximumNumberOfMultiSamples()
+             <<" multisamples="<<m_views[0].window->GetMultiSamples()<<std::endl;
+    m_rotationTimes.clear();
+    m_rotationClock.start();
+    m_isMeasuringRotation=true;
+    QElapsedTimer timer;timer.start();
+    const QPoint center=widget->rect().center();
+    QTest::mousePress(widget,Qt::LeftButton,Qt::NoModifier,center);
+    int step=0;
+    while(timer.elapsed()<durationMs){
+        const double angle=step*0.15;
+        const QPoint point=center+QPoint(int(40.0*std::sin(angle)),int(12.0*std::cos(angle)));
+        QTest::mouseMove(widget,point,5);
+        QCoreApplication::processEvents(QEventLoop::AllEvents,5);
+        QThread::msleep(10);
+        ++step;
+    }
+    QTest::mouseRelease(widget,Qt::LeftButton,Qt::NoModifier,center);
+    m_isMeasuringRotation=false;
+    if(m_rotationTimes.size()<2){
+        std::cout<<"ROTATE_P95 samples="<<m_rotationTimes.size()<<" p50=- p95=- max=-"<<std::endl;
+        return;
+    }
+    std::vector<qint64> intervals;
+    intervals.reserve(m_rotationTimes.size()-1);
+    for(std::size_t index=1;index<m_rotationTimes.size();++index)
+        intervals.push_back(m_rotationTimes[index]-m_rotationTimes[index-1]);
+    std::sort(intervals.begin(),intervals.end());
+    const auto percentile=[&intervals](double fraction){
+        const auto position=std::min(intervals.size()-1,std::size_t(fraction*intervals.size()));
+        return intervals[position];
+    };
+    std::cout<<"ROTATE_P95 samples="<<m_rotationTimes.size()
+        <<" p50="<<percentile(0.50)<<" p95="<<percentile(0.95)
+        <<" max="<<intervals.back()<<std::endl;
+}
+void TestWindow::SetSliceInterpolation(const QString& mode)
+{
+    int type=VTK_LINEAR_INTERPOLATION;
+    if(mode=="cubic")type=VTK_CUBIC_INTERPOLATION;
+    else if(mode=="nearest")type=VTK_NEAREST_INTERPOLATION;
+    for(std::size_t index=1;index<m_views.size();++index){
+        if(!m_views[index].window)continue;
+        auto* renderers=m_views[index].window->GetRenderers();
+        renderers->InitTraversal();
+        while(auto* renderer=renderers->GetNextItem()){
+            auto* props=renderer->GetViewProps();
+            props->InitTraversal();
+            while(auto* prop=props->GetNextProp()){
+                if(auto* slice=vtkImageSlice::SafeDownCast(prop))
+                    slice->GetProperty()->SetInterpolationType(type);
+            }
+        }
+        m_views[index].window->Render();
+    }
+    std::cout<<"SLICEINTERP mode="<<mode.toStdString()<<std::endl;
+}
+void TestWindow::CaptureSliceZoomShots(const QString& directory,const QString& interp)
 {
     if(directory.isEmpty())return;
     // 环境变量让状态完成回调内的取证也能切换插值（交互触发会被后续相机状态覆盖）。
@@ -804,12 +1086,22 @@ void TestWindow::CaptureSliceZoomShots(const QString& directory)
     if(!effectiveInterp.isEmpty())SetSliceInterpolation(effectiveInterp);
     QDir().mkpath(directory);
     raise();activateWindow();
-    QCoreApplication::processEvents();QThread::msleep(400);
+#ifdef Q_OS_WIN
+    // 截屏取的是窗口所在屏幕区域；把窗口置前后再抓，避免抓到覆盖在上面的其它应用。
+    if(const auto hwnd=reinterpret_cast<HWND>(winId())){
+        ::ShowWindow(hwnd,SW_RESTORE);
+        ::BringWindowToTop(hwnd);
+        ::SetForegroundWindow(hwnd);
+    }
+#endif
+    QCoreApplication::processEvents();QThread::msleep(600);QCoreApplication::processEvents();
     const auto capture=[this,&directory](const QString& name){
         QCoreApplication::processEvents();QThread::msleep(700);QCoreApplication::processEvents();
         const auto path=QDir(directory).filePath(name);
-        const bool saved=screen()&&screen()->grabWindow(winId()).save(path);
-        std::cout<<"ZOOMSHOT path="<<path.toStdString()<<" saved="<<(saved?1:0)<<std::endl;
+        QPixmap pixels=CaptureWindowPixmap(this);
+        const bool saved=!pixels.isNull()&&pixels.save(path);
+        std::cout<<"ZOOMSHOT path="<<path.toStdString()<<" saved="<<(saved?1:0)
+                 <<" size="<<pixels.width()<<"x"<<pixels.height()<<std::endl;
     };
     SetSliceZoomPixelsPerVoxel(1.0);capture("slice-zoom-1x.png");
     SetSliceZoomPixelsPerVoxel(4.0);capture("slice-zoom-4x.png");
@@ -3745,6 +4037,36 @@ void TestWindow::BuildSession()
                 for(int index=0;index<static_cast<int>(m_views.size());++index)
                     if(m_views[index].id!="primary-3d")SetViewFrameDisplayed(index,visible);
                 m_pump.SetVisible();
+            };
+            prototype->onGrayImageVisible=[this](bool visible){
+                if(auto* view=GetModule("View"))
+                    view->SendAction("SetSliceGrayVisible",{{"isVisible",visible}},
+                        [visible](const QString& status,const QJsonObject& result){
+                            std::cout<<"LAYERACTION gray visible="<<visible
+                                     <<" status="<<status.toStdString()
+                                     <<" msg="<<result.value("message").toString().toStdString()<<std::endl;
+                        });
+            };            prototype->onContentVisible=[this](bool visible){
+                if(auto* view=GetModule("View"))
+                    view->SendAction("SetContentVisible",{{"isVisible",visible}});
+            };
+            prototype->onSurface3DVisible=[this](bool visible){
+                if(auto* surface=GetModule("Surface"))
+                    surface->SendAction("Set3DVisible",{{"isVisible",visible}},
+                        [visible](const QString& status,const QJsonObject& result){
+                            std::cout<<"LAYERACTION surface3d visible="<<visible
+                                     <<" status="<<status.toStdString()
+                                     <<" msg="<<result.value("message").toString().toStdString()<<std::endl;
+                        });
+            };
+            prototype->onSurfaceSliceVisible=[this](bool visible){
+                if(auto* surface=GetModule("Surface"))
+                    surface->SendAction("SetSliceVisible",{{"isVisible",visible}},
+                        [visible](const QString& status,const QJsonObject& result){
+                            std::cout<<"LAYERACTION surface-slice visible="<<visible
+                                     <<" status="<<status.toStdString()
+                                     <<" msg="<<result.value("message").toString().toStdString()<<std::endl;
+                        });
             };
             m_pageById.insert(pageId,prototype);
             m_pages->addWidget(prototype);

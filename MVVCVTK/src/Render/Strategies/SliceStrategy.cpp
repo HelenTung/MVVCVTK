@@ -871,6 +871,9 @@ bool SliceStrategy::SetVisualState(
             (params.visibilityMask & VisFlags::Crosshair) ? 1 : 0;
         if (m_vLineActor) m_vLineActor->SetVisibility(visibility);
         if (m_hLineActor) m_hLineActor->SetVisibility(visibility);
+        // 灰度图像可单独隐藏，表面轮廓由 SurfaceOverlay 独立叠加，互不影响。
+        if (m_slice) m_slice->SetVisibility(
+            (params.visibilityMask & VisFlags::GrayImage) ? 1 : 0);
     }
     return true;
 }

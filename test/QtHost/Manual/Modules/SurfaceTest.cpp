@@ -334,7 +334,15 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         if (action == "Stop") defaults = {{"targetRequestId", "0"}};
         panel->AttachAction(action, defaults, [panel, feature, action](auto id, const auto& params) {
             SurfaceDeterminationRequest request = SurfaceClearRequest{};
-            if (action == "Visibility") request = SurfaceVisibilityRequest{GetBool(params, "isVisible")};
+            if (action == "Visibility") {
+                SurfaceVisibilityRequest visibility;
+                visibility.isVisible = GetBool(params, "isVisible");
+                if (params.contains("is3DVisible") && !params["is3DVisible"].isNull())
+                    visibility.is3DVisible = GetBool(params, "is3DVisible");
+                if (params.contains("isSliceVisible") && !params["isSliceVisible"].isNull())
+                    visibility.isSliceVisible = GetBool(params, "isSliceVisible");
+                request = visibility;
+            }
             else if (action == "Stop") { panel->CancelReadTasks();request = SurfaceStopRequest{GetId(params["targetRequestId"])}; }
             else if (action == "ClearPreview") request = SurfaceClearPreviewRequest{};
             const QPointer<ModulePanel> owner(panel);
@@ -346,6 +354,29 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             panel->SetAdmission(id, admission.status == SurfaceAdmissionStatus::Accepted,
                 {{"requestId", QString::number(admission.requestId)}, {"admission", static_cast<int>(admission.status)}});
         }, action == "Stop" ? TestPolicy::Stop : TestPolicy::Change);
+    }
+    // 表面图层显隐：3D 网格与 2D 截线独立开关，走同一 SurfaceVisibilityRequest。
+    for (const auto& layer : {std::make_pair(QString("Set3DVisible"), false),
+                              std::make_pair(QString("SetSliceVisible"), true)}) {
+        panel->AttachAction(layer.first, {{"isVisible", true}},
+            [panel, feature, is3D = layer.second](auto id, const auto& params) {
+                SurfaceVisibilityRequest visibility;
+                visibility.isVisible = GetBool(params, "isVisible");
+                if (is3D) visibility.is3DVisible = visibility.isVisible;
+                else visibility.isSliceVisible = visibility.isVisible;
+                const QPointer<ModulePanel> owner(panel);
+                const auto admission = feature->SendRequest(std::move(visibility),
+                    [owner, id](SurfaceDeterminationResult result) {
+                        if (owner) owner->SetComplete(id,
+                            result.status == SurfaceResultStatus::Succeeded ? "Succeeded"
+                            : result.status == SurfaceResultStatus::Cancelled ? "Cancelled" : "Failed",
+                            {{"requestId", QString::number(result.requestId)},
+                             {"message", QString::fromStdString(result.message)}});
+                    });
+                panel->SetAdmission(id, admission.status == SurfaceAdmissionStatus::Accepted,
+                    {{"requestId", QString::number(admission.requestId)},
+                     {"admission", static_cast<int>(admission.status)}});
+            }, TestPolicy::Change);
     }
     for (const QString destination : {QString("Display"), QString("Gap"), QString("Part")})
         panel->AttachAction("CopyIsoTo" + destination, {}, [panel, feature, destination](auto id, const auto&) {
@@ -513,6 +544,8 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         summary["hasResult"] = current || hasPreview || summary["hasIso"].toBool();
         summary["hasMesh"] = (current && GetDataRevisionRefValid(snapshot->meshRevision)) || hasPreview;
         summary["isOverlayVisible"] = state.isOverlayVisible;
+        summary["is3DVisible"] = state.is3DVisible;
+        summary["isSliceVisible"] = state.isSliceVisible;
         const auto displayKey = hasPreview ? QString::number(preview->requestId) : summary["mesh"].toString();
         panel->GetParameterEditor("Visibility")->GetField("isVisible")->SetAppliedBoolean(summary["hasMesh"].toBool() ? QJsonValue(state.isOverlayVisible) : QJsonValue(), displayKey, summary["hasMesh"].toBool() ? QString() : "当前没有可用表面");
         panel->GetParameterEditor("ObjectPicking")->GetField("isEnabled")->SetAppliedBoolean(state.isObjectPickingEnabled,GetRefText(state.selectionGeneration));
