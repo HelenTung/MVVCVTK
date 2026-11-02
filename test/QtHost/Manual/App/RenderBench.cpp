@@ -1,0 +1,994 @@
+// 测试用途：整卷交互渲染基准；注入真实 Qt 鼠标事件驱动裁切/ROI 控件拖动。
+#include "RenderBench.h"
+#include "App/TestWindow.h"
+#include "Modules/ModulePanel.h"
+#include "Host/CropHostFeature.h"
+#include "Host/RoiEditingHostFeature.h"
+
+#include <QApplication>
+#include <QAbstractButton>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLineEdit>
+#include <QMouseEvent>
+#include <QPushButton>
+#include <QTextStream>
+#include <QThread>
+#include <QVTKOpenGLNativeWidget.h>
+#include <QWheelEvent>
+
+#include <vtkActor.h>
+#include <vtkActorCollection.h>
+#include <vtkCamera.h>
+#include <vtkCallbackCommand.h>
+#include <vtkCommand.h>
+#include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkRenderWindow.h>
+#include <vtkRenderer.h>
+#include <vtkRendererCollection.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace Manual {
+namespace {
+std::uint64_t NowUs()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void Pump(int ms)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < ms) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(5);
+    }
+}
+
+template <typename Predicate>
+bool WaitUntil(Predicate predicate, int timeoutMs)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        if (predicate()) return true;
+        Pump(20);
+    }
+    return predicate();
+}
+
+struct ActionState final {
+    bool isDone = false;
+    QString status;
+    QJsonObject result;
+};
+
+bool SendAction(ModulePanel* panel, const QString& action, const QJsonObject& params,
+    ActionState& out, int timeoutMs)
+{
+    if (!panel) return false;
+    const auto state = std::make_shared<ActionState>();
+    try {
+        panel->SendAction(action, params, [state](const QString& status, const QJsonObject& result) {
+            state->isDone = true;
+            state->status = status;
+            state->result = result;
+        });
+    }
+    catch (const std::exception& error) {
+        out.status = QString::fromUtf8(error.what());
+        return false;
+    }
+    const bool isSettled = WaitUntil([&state] { return state->isDone; }, timeoutMs);
+    out = *state;
+    return isSettled && (out.status == "Succeeded" || out.status == "PreviewReady"
+        || out.status == "ParametersCopied" || out.status == "Published");
+}
+
+QWidget* FindViewWidget(TestWindow& window)
+{
+    return window.findChild<QVTKOpenGLNativeWidget*>("primary3D");
+}
+
+vtkRenderer* GetPrimaryRenderer(QWidget* viewWidget)
+{
+    auto* view = qobject_cast<QVTKOpenGLNativeWidget*>(viewWidget);
+    if (!view || !view->renderWindow()) return nullptr;
+    return view->renderWindow()->GetRenderers()
+        ? view->renderWindow()->GetRenderers()->GetFirstRenderer() : nullptr;
+}
+
+// 世界坐标投影到 VTK 显示坐标（左下角原点，像素）。
+std::optional<QPointF> ProjectWorld(vtkRenderer* renderer, const std::array<double, 3>& point)
+{
+    if (!renderer) return std::nullopt;
+    renderer->SetWorldPoint(point[0], point[1], point[2], 1.0);
+    renderer->WorldToDisplay();
+    const auto* display = renderer->GetDisplayPoint();
+    if (!display) return std::nullopt;
+    return QPointF(display[0], display[1]);
+}
+
+// 显示坐标转为 Qt 局部坐标（左上角原点），按设备像素比换算。
+QPoint ToWidgetPoint(QWidget* widget, const QPointF& display)
+{
+    auto* view = qobject_cast<QVTKOpenGLNativeWidget*>(widget);
+    const int heightPx = view && view->renderWindow() ? view->renderWindow()->GetSize()[1] : widget->height();
+    const double ratio = widget->devicePixelRatioF() > 0.0 ? widget->devicePixelRatioF() : 1.0;
+    return QPoint(
+        static_cast<int>(std::lround(display.x() / ratio)),
+        static_cast<int>(std::lround((heightPx - 1.0 - display.y()) / ratio)));
+}
+
+void SendMouse(QWidget* widget, QEvent::Type type, const QPoint& local,
+    Qt::MouseButtons buttons, Qt::MouseButton button,
+    Qt::KeyboardModifiers modifiers = Qt::NoModifier)
+{
+    const QPoint global = widget->mapToGlobal(local);
+    QMouseEvent event(type, local, global, button, buttons, modifiers);
+    QApplication::sendEvent(widget, &event);
+}
+
+void LogBench(const QString& scenario, const QString& stage,
+    const QString& extra = QString())
+{
+    std::cout << "RT_BENCH scenario=" << scenario.toStdString()
+              << " stage=" << stage.toStdString()
+              << " t_us=" << NowUs();
+    if (!extra.isEmpty()) std::cout << ' ' << extra.toStdString();
+    std::cout << std::endl;
+}
+
+// 拖动一次：按下后沿给定屏幕方向正弦移动，最后松开。
+// 盒/平面控件把普通左键映射为 Select（只高亮），必须带 Shift 才是 Translate。
+void DragOnce(QWidget* widget, const QPoint& start, int moveCount, const QPoint& direction,
+    Qt::KeyboardModifiers modifiers, const std::function<void()>& onMidDrag = {})
+{
+    widget->setFocus(Qt::OtherFocusReason);
+    SendMouse(widget, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton, modifiers);
+    Pump(6);
+    QPoint last = start;
+    QElapsedTimer dragClock;
+    dragClock.start();
+    int sent = 0;
+    for (int index = 1; index <= moveCount; ++index) {
+        // 单个场景最多持续 120 s；整卷上慢帧只记录实际移动数，不阻塞后续场景。
+        if (dragClock.elapsed() > 120000) break;
+        const double phase = 2.0 * 3.14159265358979323846 * index
+            / std::max(10, moveCount / 4);
+        // 振荡叠加单调漂移：结束位置不回到起点，松手时几何与按下时不同，才会提交新节点。
+        const double scale = 0.6 * std::sin(phase)
+            + 0.4 * (static_cast<double>(index) / std::max(1, moveCount));
+        const QPoint next(start.x() + static_cast<int>(std::lround(direction.x() * scale)),
+            start.y() + static_cast<int>(std::lround(direction.y() * scale)));
+        const std::uint64_t sendStartUs = NowUs();
+        SendMouse(widget, QEvent::MouseMove, next, Qt::LeftButton, Qt::NoButton, modifiers);
+        const std::uint64_t pumpStartUs = NowUs();
+        last = next;
+        ++sent;
+        Pump(8);
+        if (onMidDrag && index == std::max(1, moveCount / 2)) onMidDrag();
+        std::cout << "RT_BENCH move i=" << index
+                  << " send_us=" << (pumpStartUs - sendStartUs)
+                  << " pump_us=" << (NowUs() - pumpStartUs) << std::endl;
+    }
+    SendMouse(widget, QEvent::MouseButtonRelease, last, Qt::NoButton, Qt::LeftButton, modifiers);
+    Pump(10);
+    if (sent < moveCount) {
+        std::cout << "RT_BENCH move-capped sent=" << sent
+                  << " wall_ms=" << dragClock.elapsed() << std::endl;
+    }
+}
+
+std::array<double, 3> GetDataCenter(const ImageDescriptor& descriptor)
+{
+    std::array<double, 3> center{};
+    for (int axis = 0; axis < 3; ++axis) {
+        const double index = std::max(0, descriptor.dims[axis] - 1) * 0.5;
+        center[axis] = descriptor.origin[axis];
+        for (int row = 0; row < 3; ++row) {
+            center[row] += descriptor.direction[row * 3 + axis] * index * descriptor.spacing[axis];
+        }
+    }
+    return center;
+}
+
+std::array<double, 3> GetDataHalfExtent(const ImageDescriptor& descriptor)
+{
+    std::array<double, 3> half{};
+    for (int axis = 0; axis < 3; ++axis) {
+        half[axis] = std::max(1.0, static_cast<double>(descriptor.dims[axis] - 1)) * 0.5 * descriptor.spacing[axis];
+    }
+    return half;
+}
+
+struct FaceCandidate final {
+    std::array<double, 3> center{};
+    std::array<double, 3> normal{};
+};
+
+// 选择与视线接近垂直的面：面手柄只能沿法线移动，正对相机的面在屏幕上无法拖动。
+std::vector<FaceCandidate> GetDraggableFaces(vtkRenderer* renderer,
+    const std::array<double, 3>& center, const std::array<double, 3>& half)
+{
+    std::vector<FaceCandidate> faces;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int sign : {1, -1}) {
+            FaceCandidate candidate;
+            candidate.center = center;
+            candidate.center[axis] += static_cast<double>(sign) * half[axis];
+            candidate.normal = {0.0, 0.0, 0.0};
+            candidate.normal[axis] = static_cast<double>(sign);
+            faces.push_back(candidate);
+        }
+    }
+    if (!renderer || !renderer->GetActiveCamera()) return faces;
+    const auto* position = renderer->GetActiveCamera()->GetPosition();
+    const auto* focal = renderer->GetActiveCamera()->GetFocalPoint();
+    if (!position || !focal) return faces;
+    std::array<double, 3> view{position[0] - focal[0], position[1] - focal[1],
+        position[2] - focal[2]};
+    const double length = std::hypot(view[0], std::hypot(view[1], view[2]));
+    if (length < 1e-9) return faces;
+    for (auto& value : view) value /= length;
+    std::vector<FaceCandidate> kept;
+    for (const auto& face : faces) {
+        const double alignment = std::abs(face.normal[0] * view[0]
+            + face.normal[1] * view[1] + face.normal[2] * view[2]);
+        if (alignment <= 0.7) kept.push_back(face);
+    }
+    return kept.empty() ? faces : kept;
+}
+
+QJsonArray ToJsonArray(const std::array<double, 3>& values)
+{
+    return QJsonArray{values[0], values[1], values[2]};
+}
+
+QJsonArray IdentityMatrix()
+{
+    return QJsonArray{1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+}
+
+QJsonArray BoxMatrix(const std::array<double, 3>& center, const std::array<double, 3>& half)
+{
+    return QJsonArray{half[0], 0.0, 0.0, center[0],
+        0.0, half[1], 0.0, center[1],
+        0.0, 0.0, half[2], center[2],
+        0.0, 0.0, 0.0, 1.0};
+}
+
+struct BenchContext final {
+    TestWindow& window;
+    QWidget* view = nullptr;
+    vtkRenderer* renderer = nullptr;
+    QDir dir;
+    QStringList lines;
+    int moveCount = 100;
+    int previewRepeats = 1;
+    bool isFailed = false;
+
+    void Note(const QString& text)
+    {
+        lines << text;
+        QFile file(dir.filePath("bench.log"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file);
+            stream.setCodec("UTF-8");
+            stream << lines.join('\n') << '\n';
+        }
+        std::cout << "BENCH " << text.toStdString() << std::endl;
+    }
+
+    void Screenshot(const QString& name)
+    {
+        QCoreApplication::processEvents();
+        const auto path = dir.filePath(name + ".png");
+        const bool isSaved = window.grab().save(path);
+        Note(QString("SHOT %1 saved=%2").arg(name).arg(isSaved ? 1 : 0));
+    }
+
+    // 等待帧收口：连续 600 ms 没有新的更新/绘制且 pending 为空。
+    void WaitIdle(int timeoutMs)
+    {
+        const auto pumpCount = [this] {
+            return window.GetUpdateCount() + window.GetRenderCount();
+        };
+        std::uint64_t last = pumpCount();
+        QElapsedTimer quiet;
+        quiet.start();
+        QElapsedTimer total;
+        total.start();
+        while (total.elapsed() < timeoutMs) {
+            Pump(50);
+            const auto now = pumpCount();
+            if (now != last) {
+                last = now;
+                quiet.restart();
+            }
+            else if (quiet.elapsed() > 600) {
+                return;
+            }
+        }
+    }
+};
+
+struct DragCandidate final {
+    QPoint point;
+    QPoint direction{26, 0};
+    Qt::KeyboardModifiers modifiers = Qt::NoModifier;
+};
+
+// 依次尝试若干候选命中点，直到一次拖动确实改变了业务几何。
+bool RunDragWithCandidates(BenchContext& context, const QString& scenario,
+    const std::vector<DragCandidate>& candidates, const std::function<bool()>& hasChanged)
+{
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const auto& start = candidates[index];
+        LogBench(scenario, "drag-begin", QString("candidate=%1 x=%2 y=%3 dx=%4 dy=%5 shift=%6")
+            .arg(index).arg(start.point.x()).arg(start.point.y())
+            .arg(start.direction.x()).arg(start.direction.y())
+            .arg((start.modifiers & Qt::ShiftModifier) ? 1 : 0));
+        context.Screenshot(scenario + "-before");
+        DragOnce(context.view, start.point, context.moveCount, start.direction, start.modifiers,
+            [&context, scenario] { context.Screenshot(scenario + "-during"); });
+        LogBench(scenario, "drag-end", QString("candidate=%1").arg(index));
+        const bool isChanged = WaitUntil(hasChanged, 30000);
+        context.WaitIdle(120000);
+        if (isChanged) {
+            LogBench(scenario, "changed", QString("candidate=%1").arg(index));
+            context.Screenshot(scenario + "-after");
+            return true;
+        }
+        LogBench(scenario, "missed", QString("candidate=%1").arg(index));
+    }
+    return false;
+}
+
+// 走页面按钮的预览路径：设置精确参数后点击“预览”，等到“生成裁剪结果”可用。
+void RunPagePreview(BenchContext& context, const QString& shape)
+{
+    context.window.ShowPage("crop");
+    Pump(400);
+    const auto session = context.window.GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+    if (!descriptor) return;
+    const auto center = GetDataCenter(*descriptor);
+    const auto half = GetDataHalfExtent(*descriptor);
+    const std::array<double, 3> size{
+        std::max(2.0, half[0] * 0.6), std::max(2.0, half[1] * 0.6), std::max(2.0, half[2] * 0.6)};
+    const double radius = std::max(2.0, std::min({size[0], size[1], size[2]}) * 0.5);
+    const double height = std::max(2.0, size[2]);
+
+    if (auto* button = context.window.findChild<QAbstractButton*>("crop-shape-" + shape)) {
+        button->click();
+        Pump(150);
+    }
+    const auto typeInto = [&context](const QString& id, const QString& text) {
+        if (auto* edit = context.window.findChild<QLineEdit*>(id)) {
+            edit->setFocus(Qt::OtherFocusReason);
+            edit->setText(text);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+        }
+    };
+    for (int axis = 0; axis < 3; ++axis) {
+        typeInto(QString("crop-center-%1").arg(axis), QString::number(center[axis], 'g', 10));
+        if (shape == "Box") typeInto(QString("crop-size-%1").arg(axis), QString::number(size[axis], 'g', 10));
+        typeInto(QString("crop-angles-%1").arg(axis), "0");
+    }
+    if (shape == "Sphere" || shape == "Cylinder") typeInto("crop-radius", QString::number(radius, 'g', 10));
+    if (shape == "Cylinder") typeInto("crop-height", QString::number(height, 'g', 10));
+    Pump(150);
+
+    const QString scenario = "preview-" + shape.toLower();
+    for (int repeat = 1; repeat <= context.previewRepeats; ++repeat) {
+        auto* preview = context.window.findChild<QPushButton*>("crop-preview");
+        if (!preview || !preview->isEnabled()) {
+            context.Note(QString("PREVIEW CLICK SKIP shape=%1 repeat=%2 enabled=%3")
+                .arg(shape).arg(repeat).arg(preview && preview->isEnabled() ? 1 : 0));
+            return;
+        }
+        LogBench(scenario, "begin", QString("repeat=%1").arg(repeat));
+        QElapsedTimer clock;
+        clock.start();
+        preview->click();
+        const bool isReady = WaitUntil([&context] {
+            auto* build = context.window.findChild<QPushButton*>("crop-build");
+            return build && build->isEnabled();
+        }, 600000);
+        const qint64 elapsedMs = clock.elapsed();
+        LogBench(scenario, "end", QString("preview_ms=%1 ready=%2").arg(elapsedMs).arg(isReady ? 1 : 0));
+        context.Note(QString("PREVIEW %1 repeat=%2 ms=%3 ready=%4")
+            .arg(shape).arg(repeat).arg(elapsedMs).arg(isReady ? 1 : 0));
+        context.WaitIdle(120000);
+    }
+    context.Screenshot(scenario + "-after");
+}
+
+void RunCropScenario(BenchContext& context, const QString& shape)
+{
+    auto* cropPanel = context.window.GetModule("Crop");
+    if (!cropPanel) {
+        context.Note("MISSING module=Crop");
+        context.isFailed = true;
+        return;
+    }
+    context.window.ShowPage("crop");
+    Pump(400);
+    const auto session = context.window.GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+    if (!descriptor) {
+        context.Note("MISSING input");
+        context.isFailed = true;
+        return;
+    }
+    const auto center = GetDataCenter(*descriptor);
+    const auto half = GetDataHalfExtent(*descriptor);
+    const std::array<double, 3> size{
+        std::max(2.0, half[0] * 0.6),
+        std::max(2.0, half[1] * 0.6),
+        std::max(2.0, half[2] * 0.6)};
+    const double radius = std::max(2.0, std::min({size[0], size[1], size[2]}) * 0.5);
+    const double height = std::max(2.0, size[2]);
+
+    ActionState action;
+    if (!SendAction(cropPanel, "Start", QJsonObject{{"shape", shape}, {"removalMode", "KeepInside"}},
+            action, 120000)) {
+        context.Note(QString("CROP START FAILED shape=%1 status=%2").arg(shape, action.status));
+        context.isFailed = true;
+        return;
+    }
+    QJsonObject exact{
+        {"parentNodeId", "Root"}, {"shape", shape}, {"removalMode", "KeepInside"},
+        {"matrix", shape == "Box" ? BoxMatrix(center, {size[0] * 0.5, size[1] * 0.5, size[2] * 0.5})
+                                  : IdentityMatrix()},
+        {"center", ToJsonArray(center)}, {"axis", QJsonArray{0.0, 0.0, 1.0}},
+        {"radius", radius}, {"height", height}};
+    if (!SendAction(cropPanel, "AppendExact", exact, action, 600000)) {
+        context.Note(QString("CROP APPEND FAILED shape=%1 status=%2").arg(shape, action.status));
+        context.isFailed = true;
+        return;
+    }
+    context.WaitIdle(600000);
+
+    // 拖动是否真的写入历史，以模块观察到的 appliedHead 为准（GetTestFeature 可能不是模块使用的实例）。
+    auto lastCheck = std::make_shared<QElapsedTimer>();
+    lastCheck->start();
+    cropPanel->Observe();
+    const auto headBefore = cropPanel->GetObservedState()["appliedHead"].toString();
+    const auto operationBefore = cropPanel->GetObservedState()["appliedOperation"].toObject();
+    context.Note(QString("CROP OP BEFORE shape=%1 head=%2 %3").arg(shape)
+        .arg(headBefore)
+        .arg(QString::fromUtf8(QJsonDocument(operationBefore).toJson(QJsonDocument::Compact))));
+
+    // 候选命中点：盒取与视线垂直的面（面手柄只能沿法线动），曲线取中心手柄。
+    // 拖动方向取该法线在屏幕上的投影方向，保证位移落在手柄允许的自由度上。
+    std::vector<DragCandidate> candidates;
+    const auto dragModifiers = (shape == "Box" || shape == "Plane")
+        ? Qt::KeyboardModifiers{Qt::ShiftModifier} : Qt::KeyboardModifiers{Qt::NoModifier};
+    if (shape == "Box") {
+        for (const auto& face : GetDraggableFaces(context.renderer, center, half)) {
+            const auto faceDisplay = ProjectWorld(context.renderer, face.center);
+            std::array<double, 3> probe = face.center;
+            for (int axis = 0; axis < 3; ++axis) probe[axis] += face.normal[axis] * half[axis] * 0.1;
+            const auto probeDisplay = ProjectWorld(context.renderer, probe);
+            if (!faceDisplay || !probeDisplay) continue;
+            QPointF screen{probeDisplay->x() - faceDisplay->x(), probeDisplay->y() - faceDisplay->y()};
+            const double length = std::hypot(screen.x(), screen.y());
+            if (length < 1e-6) continue;
+            screen /= length;
+            const QPoint direction(static_cast<int>(std::lround(screen.x() * 30.0)),
+                static_cast<int>(std::lround(screen.y() * 30.0)));
+            const QPoint point = ToWidgetPoint(context.view, *faceDisplay);
+            candidates.push_back({point, direction, dragModifiers});
+            candidates.push_back({point, -direction, dragModifiers});
+        }
+    }
+    else {
+        const auto display = ProjectWorld(context.renderer, center);
+        if (display) {
+            const QPoint point = ToWidgetPoint(context.view, *display);
+            candidates.push_back({point, QPoint(26, 0), dragModifiers});
+            candidates.push_back({point, QPoint(0, 26), dragModifiers});
+            candidates.push_back({point + QPoint(18, 0), QPoint(26, 0), dragModifiers});
+            candidates.push_back({point + QPoint(0, 18), QPoint(0, 26), dragModifiers});
+        }
+    }
+    const auto scenario = "crop-" + shape.toLower();
+    const auto hasChanged = [cropPanel, headBefore, lastCheck] {
+        // 30 s 内每 300 ms 观察一次，避免在忙帧里反复驱动页面刷新。
+        if (lastCheck->elapsed() < 300) return false;
+        lastCheck->restart();
+        cropPanel->Observe();
+        return cropPanel->GetObservedState()["appliedHead"].toString() != headBefore;
+    };
+    if (!RunDragWithCandidates(context, scenario, candidates, hasChanged)) {
+        context.Note(QString("CROP DRAG MISSED shape=%1").arg(shape));
+        context.isFailed = true;
+    }
+    cropPanel->Observe();
+    const auto operationAfter = cropPanel->GetObservedState()["appliedOperation"].toObject();
+    context.Note(QString("CROP OP AFTER shape=%1 head=%2 %3").arg(shape)
+        .arg(cropPanel->GetObservedState()["appliedHead"].toString())
+        .arg(QString::fromUtf8(QJsonDocument(operationAfter).toJson(QJsonDocument::Compact))));
+    context.Note(QString("CROP DONE shape=%1 appliedHead=%2")
+        .arg(shape).arg(cropPanel->GetObservedState()["appliedHead"].toString()));
+}
+
+void RunRoiBoxScenario(BenchContext& context)
+{
+    // 裁切文档会占用 3D 视图输入；进入 ROI 前显式关闭，避免 Begin 被“已有交互来源”拒绝。
+    if (auto* cropPanel = context.window.GetModule("Crop")) {
+        ActionState close;
+        SendAction(cropPanel, "CloseDocument", QJsonObject{}, close, 120000);
+        context.WaitIdle(60000);
+    }
+    auto* roiPanel = context.window.GetModule("Roi");
+    if (!roiPanel) {
+        context.Note("MISSING module=Roi");
+        context.isFailed = true;
+        return;
+    }
+    context.window.ShowPage("roi");
+    Pump(400);
+    const auto session = context.window.GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+    if (!descriptor) {
+        context.Note("MISSING input");
+        context.isFailed = true;
+        return;
+    }
+    const auto center = GetDataCenter(*descriptor);
+    const auto half = GetDataHalfExtent(*descriptor);
+    const std::array<double, 3> size{
+        std::max(2.0, half[0] * 0.8), std::max(2.0, half[1] * 0.8), std::max(2.0, half[2] * 0.8)};
+
+    ActionState action;
+    QJsonObject begin{
+        {"shape", "Box"}, {"centerMM", ToJsonArray(center)}, {"sizeMM", ToJsonArray(size)},
+        {"name", "BenchBox"}, {"group", ""}, {"description", ""}, {"outputMode", "CreateNew"}};
+    if (!SendAction(roiPanel, "Begin", begin, action, 120000)) {
+        context.Note(QString("ROI BEGIN FAILED status=%1").arg(action.status));
+        context.isFailed = true;
+        return;
+    }
+    context.WaitIdle(120000);
+
+    auto roiFeature = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+        context.window.GetTestFeature("roi-editing"));
+    const auto logTool = [&context, &roiFeature](const char* stage) {
+        if (!roiFeature) return;
+        const auto state = roiFeature->GetState();
+        if (!state.tool) {
+            context.Note(QString("ROI TOOL %1 none").arg(stage));
+            return;
+        }
+        const auto& p = *state.tool;
+        context.Note(QString("ROI TOOL %1 center=%2,%3,%4 radius=%5 height=%6")
+            .arg(stage)
+            .arg(p.origin[0], 0, 'g', 10).arg(p.origin[1], 0, 'g', 10).arg(p.origin[2], 0, 'g', 10)
+            .arg(p.radius, 0, 'g', 10).arg(p.height, 0, 'g', 10));
+    };
+    logTool("BEFORE");
+
+    std::vector<DragCandidate> candidates;
+    for (const auto& face : GetDraggableFaces(context.renderer, center,
+            {size[0] * 0.5, size[1] * 0.5, size[2] * 0.5})) {
+        const auto faceDisplay = ProjectWorld(context.renderer, face.center);
+        std::array<double, 3> probe = face.center;
+        for (int axis = 0; axis < 3; ++axis) probe[axis] += face.normal[axis] * size[axis] * 0.05;
+        const auto probeDisplay = ProjectWorld(context.renderer, probe);
+        if (!faceDisplay || !probeDisplay) continue;
+        QPointF screen{probeDisplay->x() - faceDisplay->x(), probeDisplay->y() - faceDisplay->y()};
+        const double length = std::hypot(screen.x(), screen.y());
+        if (length < 1e-6) continue;
+        screen /= length;
+        const QPoint direction(static_cast<int>(std::lround(screen.x() * 30.0)),
+            static_cast<int>(std::lround(screen.y() * 30.0)));
+        const QPoint point = ToWidgetPoint(context.view, *faceDisplay);
+        candidates.push_back({point, direction, Qt::ShiftModifier});
+        candidates.push_back({point, -direction, Qt::ShiftModifier});
+    }
+    auto lastRoiCheck = std::make_shared<QElapsedTimer>();
+    lastRoiCheck->start();
+    roiPanel->Observe();
+    const auto draftBefore = roiPanel->GetActionParameters("SetDraft");
+    const auto hasChanged = [roiPanel, draftBefore, lastRoiCheck] {
+        if (lastRoiCheck->elapsed() < 300) return false;
+        lastRoiCheck->restart();
+        roiPanel->Observe();
+        const auto now = roiPanel->GetActionParameters("SetDraft");
+        return now["centerMM"] != draftBefore["centerMM"]
+            || now["radius"] != draftBefore["radius"]
+            || now["boxToSource"] != draftBefore["boxToSource"];
+    };
+    if (!RunDragWithCandidates(context, "roi-box", candidates, hasChanged)) {
+        context.Note("ROI DRAG MISSED shape=Box");
+        context.isFailed = true;
+    }
+    logTool("AFTER");
+    context.Note("ROI DONE shape=Box");
+}
+
+// ROI Sphere/Cylinder 在现有产品中没有可拖控件；用连续参数更新近似拖动帧率。
+// 相机交互的场景：切换显示模式后，用指定鼠标键在 3D 视图内连续拖动。
+// 每次真实 Render 的 Start/End 间隔由 RT_CAMERA 输出，覆盖 style/导航/泵触发的绘制。
+void RunCameraScenario(BenchContext& context, const QString& mode, const QString& buttonName,
+    Qt::MouseButton button)
+{
+    context.window.ShowPage("display");
+    Pump(400);
+    if (auto* viewPanel = context.window.GetModule("View")) {
+        ActionState action;
+        QJsonObject params{{"viewId", "primary-3d"}, {"mode", mode}};
+        if (mode == "IsoSurface") {
+            // 等值面需要有效的 iso 阈值；阈值落在灰度范围外会得到空网格，测不到真实网格代价。
+            const auto session = context.window.GetSession();
+            const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+            if (descriptor && descriptor->scalarRange[1] > descriptor->scalarRange[0]) {
+                params["iso"] = descriptor->scalarRange[0]
+                    + 0.5 * (descriptor->scalarRange[1] - descriptor->scalarRange[0]);
+            }
+            params["opacity"] = 0.8;
+        }
+        const bool isOk = SendAction(viewPanel, "Set", params, action, 300000);
+        context.Note(QString("CAMERA MODE %1 ok=%2 status=%3")
+            .arg(mode).arg(isOk ? 1 : 0).arg(action.status));
+    }
+    context.WaitIdle(300000);
+    const QString scenario = "camera-" + mode.toLower() + "-" + buttonName;
+    context.Screenshot(scenario + "-before");
+
+    auto* view = qobject_cast<QVTKOpenGLNativeWidget*>(context.view);
+    vtkRenderWindow* renderWindow = view ? view->renderWindow() : nullptr;
+    struct RenderWatch final {
+        std::uint64_t startUs = 0;
+    };
+    auto watch = std::make_shared<RenderWatch>();
+    auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+    callback->SetClientData(watch.get());
+    callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+        auto& state = *static_cast<RenderWatch*>(data);
+        if (eventId == vtkCommand::StartEvent) {
+            state.startUs = NowUs();
+        }
+        else if (eventId == vtkCommand::EndEvent && state.startUs != 0) {
+            const auto endUs = NowUs();
+            std::cout << "RT_CAMERA end_us=" << endUs
+                      << " dur_us=" << (endUs - state.startUs) << std::endl;
+            state.startUs = 0;
+        }
+    });
+    unsigned long startTag = 0;
+    unsigned long endTag = 0;
+    if (renderWindow) {
+        startTag = renderWindow->AddObserver(vtkCommand::StartEvent, callback);
+        endTag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+    }
+
+    const QPoint center = context.view->rect().center();
+    LogBench(scenario, "drag-begin", QString("moves=%1 center=%2,%3")
+        .arg(context.moveCount).arg(center.x()).arg(center.y()));
+    QElapsedTimer clock;
+    clock.start();
+    SendMouse(context.view, QEvent::MouseButtonPress, center, button, button);
+    Pump(6);
+    QPoint last = center;
+    int sent = 0;
+    for (int index = 1; index <= context.moveCount; ++index) {
+        if (clock.elapsed() > 180000) break;
+        const double angle = 2.0 * 3.14159265358979323846 * index / 20.0;
+        const QPoint next(center.x() + static_cast<int>(std::lround(40.0 * std::cos(angle))),
+            center.y() + static_cast<int>(std::lround(40.0 * std::sin(angle))));
+        SendMouse(context.view, QEvent::MouseMove, next, button, Qt::NoButton);
+        last = next;
+        ++sent;
+        Pump(8);
+    }
+    SendMouse(context.view, QEvent::MouseButtonRelease, last, Qt::NoButton, button);
+    Pump(30);
+    if (renderWindow) {
+        if (startTag != 0) renderWindow->RemoveObserver(startTag);
+        if (endTag != 0) renderWindow->RemoveObserver(endTag);
+    }
+    callback->SetClientData(nullptr);
+    LogBench(scenario, "drag-end", QString("sent=%1").arg(sent));
+    context.WaitIdle(300000);
+    context.Screenshot(scenario + "-after");
+    // 记录当前最大网格规模，用于判断渲染耗时是三角形成本还是采样/分辨率成本。
+    if (context.renderer) {
+        vtkIdType maxCells = -1;
+        vtkIdType maxPoints = -1;
+        auto* actors = context.renderer->GetActors();
+        actors->InitTraversal();
+        while (auto* actor = actors->GetNextActor()) {
+            auto* mapper = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* data = mapper ? mapper->GetInput() : nullptr;
+            if (data && data->GetNumberOfCells() > maxCells) {
+                maxCells = data->GetNumberOfCells();
+                maxPoints = data->GetNumberOfPoints();
+            }
+        }
+        context.Note(QString("CAMERA MESH %1 max_cells=%2 max_points=%3")
+            .arg(mode).arg(static_cast<qlonglong>(maxCells)).arg(static_cast<qlonglong>(maxPoints)));
+    }
+    context.Note(QString("CAMERA DONE mode=%1 button=%2 sent=%3")
+        .arg(mode, buttonName).arg(sent));
+}
+
+// 连续操作：按约 60 Hz 注入事件，持续 seconds 秒；每 7 s 有 1 s 停顿，
+// 每 2 s 变向一次，用于暴露长时间交互后的回切/内存/hover 问题。
+void RunLongScenario(BenchContext& context, const QString& name, const QString& mode,
+    Qt::MouseButton button, int seconds, bool isWheel, QWidget* view)
+{
+    if (!view) return;
+    context.window.ShowPage("display");
+    Pump(300);
+    if (auto* viewPanel = context.window.GetModule("View")) {
+        ActionState action;
+        QJsonObject params{{"viewId", "primary-3d"}, {"mode", mode}};
+        if (mode == "IsoSurface") {
+            const auto session = context.window.GetSession();
+            const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+            if (descriptor && descriptor->scalarRange[1] > descriptor->scalarRange[0]) {
+                params["iso"] = descriptor->scalarRange[0]
+                    + 0.5 * (descriptor->scalarRange[1] - descriptor->scalarRange[0]);
+            }
+            params["opacity"] = 0.8;
+        }
+        SendAction(viewPanel, "Set", params, action, 300000);
+    }
+    context.WaitIdle(300000);
+    context.Screenshot(name + "-before");
+
+    auto* viewWidget = qobject_cast<QVTKOpenGLNativeWidget*>(view);
+    vtkRenderWindow* renderWindow = viewWidget ? viewWidget->renderWindow() : nullptr;
+    struct RenderWatch final {
+        std::uint64_t startUs = 0;
+    };
+    auto watch = std::make_shared<RenderWatch>();
+    auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+    callback->SetClientData(watch.get());
+    callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+        auto& state = *static_cast<RenderWatch*>(data);
+        if (eventId == vtkCommand::StartEvent) {
+            state.startUs = NowUs();
+        }
+        else if (eventId == vtkCommand::EndEvent && state.startUs != 0) {
+            const auto endUs = NowUs();
+            std::cout << "RT_CAMERA end_us=" << endUs
+                      << " dur_us=" << (endUs - state.startUs) << std::endl;
+            state.startUs = 0;
+        }
+    });
+    unsigned long startTag = 0;
+    unsigned long endTag = 0;
+    if (renderWindow) {
+        startTag = renderWindow->AddObserver(vtkCommand::StartEvent, callback);
+        endTag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+    }
+
+    const QPoint center = view->rect().center();
+    LogBench(name, "drag-begin", QString("seconds=%1 wheel=%2").arg(seconds).arg(isWheel ? 1 : 0));
+    const bool isHover = button == Qt::NoButton;
+    if (!isWheel && !isHover) {
+        SendMouse(view, QEvent::MouseButtonPress, center, button, button);
+        Pump(6);
+    }
+    QElapsedTimer clock;
+    clock.start();
+    qint64 nextTickMs = 0;
+    int sent = 0;
+    QPoint last = center;
+    while (clock.elapsed() < seconds * 1000) {
+        const qint64 elapsedMs = clock.elapsed();
+        // 每 7 s 停 1 s：保持按键但不发移动，检验停顿后继续。
+        if ((elapsedMs / 1000) % 7 == 6) {
+            Pump(10);
+            continue;
+        }
+        // 每 2 s 变向；沿椭圆往返，覆盖快速方向变化。
+        const double direction = ((elapsedMs / 2000) % 2) ? -1.0 : 1.0;
+        const double angle = direction * elapsedMs * 0.003;
+        const QPoint next(center.x() + static_cast<int>(std::lround(70.0 * std::cos(angle))),
+            center.y() + static_cast<int>(std::lround(45.0 * std::sin(angle))));
+        if (isWheel) {
+            const int delta = direction > 0 ? 120 : -120;
+            QWheelEvent wheel(QPointF(next), QPointF(view->mapToGlobal(next)),
+                QPoint(0, 0), QPoint(0, delta), button, Qt::NoModifier,
+                Qt::ScrollUpdate, false);
+            QApplication::sendEvent(view, &wheel);
+        }
+        else {
+            SendMouse(view, QEvent::MouseMove, next,
+                isHover ? Qt::NoButton : button, Qt::NoButton);
+        }
+        last = next;
+        ++sent;
+        nextTickMs += 16;
+        while (clock.elapsed() < nextTickMs) Pump(1);
+    }
+    if (!isWheel && !isHover) {
+        SendMouse(view, QEvent::MouseButtonRelease, last, Qt::NoButton, button);
+    }
+    Pump(30);
+    if (renderWindow) {
+        if (startTag != 0) renderWindow->RemoveObserver(startTag);
+        if (endTag != 0) renderWindow->RemoveObserver(endTag);
+    }
+    callback->SetClientData(nullptr);
+    LogBench(name, "drag-end", QString("sent=%1").arg(sent));
+    context.WaitIdle(300000);
+    context.Screenshot(name + "-after");
+    context.Note(QString("LONG DONE %1 sent=%2").arg(name).arg(sent));
+}
+
+void RunRoiParameterBurst(BenchContext& context, const QString& shape)
+{
+    auto* roiPanel = context.window.GetModule("Roi");
+    if (!roiPanel) return;
+    // 上一场景可能留下未提交草稿；先取消，Begin 才不会被“已有草稿”拒绝。
+    {
+        ActionState cancel;
+        SendAction(roiPanel, "Cancel", QJsonObject{}, cancel, 60000);
+        context.WaitIdle(30000);
+    }
+    context.window.ShowPage("roi");
+    Pump(400);
+    const auto session = context.window.GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+    if (!descriptor) return;
+    const auto center = GetDataCenter(*descriptor);
+    const auto half = GetDataHalfExtent(*descriptor);
+    const double radius = std::max(2.0, std::min({half[0], half[1], half[2]}) * 0.5);
+    const double height = std::max(2.0, half[2]);
+    const auto scenario = "roi-" + shape.toLower() + "-params";
+    ActionState action;
+    QJsonObject begin{
+        {"shape", shape}, {"centerMM", ToJsonArray(center)}, {"radius", radius},
+        {"axis", QJsonArray{0.0, 0.0, 1.0}}, {"height", height},
+        {"name", "Bench" + shape}, {"group", ""}, {"description", ""}, {"outputMode", "CreateNew"}};
+    if (!SendAction(roiPanel, "Begin", begin, action, 120000)) {
+        context.Note(QString("ROI BEGIN FAILED shape=%1 status=%2").arg(shape, action.status));
+        return;
+    }
+    context.WaitIdle(120000);
+    context.Screenshot(scenario + "-before");
+    LogBench(scenario, "drag-begin", QString("mode=parameter-burst moves=%1").arg(context.moveCount));
+    for (int index = 1; index <= context.moveCount; ++index) {
+        const double phase = 2.0 * 3.14159265358979323846 * index / 25.0;
+        auto next = begin;
+        next["radius"] = radius * (1.0 + 0.08 * std::sin(phase));
+        next["height"] = height * (1.0 + 0.04 * std::cos(phase));
+        auto* panel = roiPanel;
+        try {
+            panel->SendAction("SetDraft", next, {});
+        }
+        catch (...) {}
+        Pump(8);
+    }
+    LogBench(scenario, "drag-end");
+    context.WaitIdle(600000);
+    context.Screenshot(scenario + "-after");
+    context.Note(QString("ROI PARAM BURST DONE shape=%1").arg(shape));
+}
+}
+
+void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
+    int previewRepeats)
+{
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount,
+        std::max(1, previewRepeats), false};
+    QDir().mkpath(outputDir);
+    if (!context.view) {
+        std::cerr << "RT_BENCH failed: primary3D view not found" << std::endl;
+        return;
+    }
+    context.renderer = GetPrimaryRenderer(context.view);
+    if (!context.renderer) {
+        std::cerr << "RT_BENCH failed: primary3D renderer not found" << std::endl;
+        return;
+    }
+    context.Note(QString("START moves=%1 view=%2").arg(moveCount).arg(context.view->objectName()));
+
+    // 统一把主三维视图切到体渲染，基准测的是体渲染路径（默认可能是等值面）。
+    if (auto* viewPanel = window.GetModule("View")) {
+        ActionState modeAction;
+        const bool isOk = SendAction(viewPanel, "Set",
+            QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}}, modeAction, 120000);
+        context.Note(QString("MODE Volume ok=%1 status=%2").arg(isOk ? 1 : 0).arg(modeAction.status));
+        context.WaitIdle(120000);
+    }
+
+    for (const auto* shape : {"Box", "Sphere", "Cylinder", "Plane"}) {
+        RunCropScenario(context, shape);
+    }
+    for (const auto* shape : {"Box", "Sphere", "Cylinder", "Plane"}) {
+        RunPagePreview(context, shape);
+    }
+    RunRoiBoxScenario(context);
+    for (const auto* shape : {"Sphere", "Cylinder"}) {
+        RunRoiParameterBurst(context, shape);
+    }
+
+    context.Note(QString("DONE failed=%1").arg(context.isFailed ? 1 : 0));
+}
+
+void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
+{
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, 1, false};
+    QDir().mkpath(outputDir);
+    if (!context.view) {
+        std::cerr << "RT_CAMERA failed: primary3D view not found" << std::endl;
+        return;
+    }
+    context.renderer = GetPrimaryRenderer(context.view);
+    if (!context.renderer) {
+        std::cerr << "RT_CAMERA failed: primary3D renderer not found" << std::endl;
+        return;
+    }
+    context.Note(QString("CAMERA START moves=%1").arg(moveCount));
+    struct Scenario final {
+        const char* mode;
+        const char* button;
+        Qt::MouseButton mouseButton;
+    };
+    const Scenario scenarios[] = {
+        {"IsoSurface", "left", Qt::LeftButton},
+        {"IsoSurface", "right", Qt::RightButton},
+        {"IsoSurface", "middle", Qt::MiddleButton},
+        {"Volume", "left", Qt::LeftButton},
+        {"Volume", "right", Qt::RightButton},
+        {"Volume", "middle", Qt::MiddleButton},
+    };
+    for (const auto& scenario : scenarios) {
+        RunCameraScenario(context, scenario.mode, scenario.button, scenario.mouseButton);
+    }
+    context.Note("CAMERA BENCH DONE");
+}
+
+void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds, int wheelSeconds)
+{
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    QDir().mkpath(outputDir);
+    if (!context.view) {
+        std::cerr << "RT_LONG failed: primary3D view not found" << std::endl;
+        return;
+    }
+    context.renderer = GetPrimaryRenderer(context.view);
+    if (!context.renderer) {
+        std::cerr << "RT_LONG failed: primary3D renderer not found" << std::endl;
+        return;
+    }
+    QWidget* slice = window.findChild<QVTKOpenGLNativeWidget*>("slice-top-down");
+    context.Note(QString("LONG START drag_s=%1 wheel_s=%2").arg(dragSeconds).arg(wheelSeconds));
+    for (const auto* mode : {"IsoSurface", "Volume"}) {
+        const QString prefix = QString("long-") + QString(mode).toLower();
+        RunLongScenario(context, prefix + "-rotate", mode, Qt::LeftButton, dragSeconds, false, context.view);
+        RunLongScenario(context, prefix + "-pan", mode, Qt::MiddleButton, dragSeconds, false, context.view);
+        RunLongScenario(context, prefix + "-wheel", mode, Qt::NoButton, wheelSeconds, true, context.view);
+    }
+    // 悬停不按键：检查 hover/拾取/坐标显示/十字线是否在整卷上持续触发重算。
+    RunLongScenario(context, "long-hover-3d", "Volume", Qt::NoButton, dragSeconds, false, context.view);
+    RunLongScenario(context, "long-hover-slice", "Volume", Qt::NoButton, dragSeconds, false, slice);
+    context.Note("LONG BENCH DONE");
+}
+}

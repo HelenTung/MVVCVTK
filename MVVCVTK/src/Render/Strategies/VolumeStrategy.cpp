@@ -1629,7 +1629,9 @@ bool VolumeStrategy::SetMapperQuality(const LodEntry& lod)
     quality.previewImage = profile.previewImageDistance;
     quality.previewRayMultiplier = profile.previewRayFactor;
     quality.isJitter = profile.isJitterOn;
-    quality.isPreviewJitter = profile.isPreviewJitterOn;
+    // 交互切换时保持 jitter 与静止态一致：UseJittering 是 shader 编译期开关，
+    // 拖动开始/结束各切换一次会触发体渲染着色器重建，在整卷上表现为秒级卡死。
+    quality.isPreviewJitter = profile.isJitterOn;
     return m_mapper->SetStillQuality(quality);
 }
 

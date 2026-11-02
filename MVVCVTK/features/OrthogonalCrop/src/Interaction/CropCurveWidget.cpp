@@ -340,7 +340,9 @@ public:
             dragGeometry=operation;dragRadial=radial;dragLever=Unit(Add(RotationLever(),operation.centerInInputModel,-1));
             active=static_cast<int>(index);visualState=CropSphereVisual::State::Hover;
             if(operation.geometryType==CropShape::Sphere)ApplySphereStyle();else ApplyCylinderStyle();
-            if(renderCallback)renderCallback();if(callback)callback(CropInteractionPhase::Hover);return;
+            if(renderCallback)renderCallback();
+            if(callback)callback(CropInteractionPhase::Hover);
+            return;
         }
         if(active!=static_cast<int>(index)){Sync();return;}
         if(event==vtkCommand::InteractionEvent) {
@@ -374,7 +376,8 @@ public:
             radial=nextRadial;rotationOffset=nextRotation;operation=valid->GetOperation();visualState=CropSphereVisual::State::Dragging;Sync(operation.geometryType==CropShape::Sphere?static_cast<int>(index):-1);
             if(callback)callback(CropInteractionPhase::Dragging);
         } else if(event==vtkCommand::EndInteractionEvent) {
-            active=-1;if(operation.geometryType==CropShape::Cylinder){hover=false;hovered=-1;}Sync();SyncView();if(callback)callback(CropInteractionPhase::Released);
+            active=-1;if(operation.geometryType==CropShape::Cylinder){hover=false;hovered=-1;}Sync();SyncView();
+            if(callback)callback(CropInteractionPhase::Released);
         }
     }
     CropOpItem operation;bool ready=false,enabled=false;int active=-1;
