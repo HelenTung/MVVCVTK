@@ -156,10 +156,10 @@ void QtHostPump::SendRender()
         m_renderTimer.start(static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(m_nextFrame - now).count()) + 1);
         return;
     }
-    // 交互期每帧先把最新标脏并入帧阶段。Host 的“任一 View 尚未提交”检查
-    // 会把绘制整帧判为 Deferred；连续鼠标输入下新标脏总在阶段提交之后到达，
-    // 若不在这里收口，画面会一直不刷新，直到输入停顿才出一帧（拖动假死）。
-    if (GetInteractiveRenderOn()) SendUpdates();
+    // 上一帧被 Host 判为 Deferred 时，先把最新标脏并入帧阶段再绘制，避免连续输入下
+    // 永远赶在阶段提交之后、画面长时间不刷新。正常帧不额外收口，避免每帧重复做
+    // 一次可能很重的 SendUpdates（整卷交互开始时可到数百毫秒）。
+    if (GetInteractiveRenderOn() && m_isRenderDeferred) SendUpdates();
     HostRenderRequest request;
     request.desiredUpdateRate = 30.0;
     for (const auto& id : m_pending) if (getVisible && getVisible(id)) request.viewIds.push_back(id);
@@ -185,6 +185,7 @@ void QtHostPump::SendRender()
         s_lastFrameEndUs = frameEndUs;
     }
     ++m_renderCount;
+    m_isRenderDeferred = result.status == HostRenderStatus::Deferred;
     // 交互期不排下一帧间隔；静止期从绘制返回时刻重新计 33 ms，避免长帧后连续无间隔重绘。
     m_nextFrame = (GetInteractiveRenderOn() && !isViewInteracting
         ? std::chrono::steady_clock::now() : now)

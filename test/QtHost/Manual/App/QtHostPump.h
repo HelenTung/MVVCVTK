@@ -49,6 +49,7 @@ private:
     std::function<void()> m_queueUpdates;
     QTimer m_renderTimer;
     bool m_renderQueued = false;
+    bool m_isRenderDeferred = false;
     std::set<std::string> m_pending;
     std::chrono::steady_clock::time_point m_nextFrame{};
     std::uint64_t m_updateCount = 0;
