@@ -1033,9 +1033,15 @@ std::vector<Component> GetComponents(Cells cells,RoiConnectivity connectivity,co
                 if(parent[b].compare_exchange_weak(expected,a,std::memory_order_relaxed)){
                     rank[a].fetch_add(rb,std::memory_order_relaxed);return;}}};
         const auto margin=connectivity==RoiConnectivity::Full?std::int64_t(1):std::int64_t(0);
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        std::atomic<std::size_t> comparisons{0};
+#endif
         const auto uniteRows=[&](const ComponentRow& a,const ComponentRow& b){
             std::size_t i=0,j=0;
             while(i<a.runs.size() && j<b.runs.size()){
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+                comparisons.fetch_add(1,std::memory_order_relaxed);
+#endif
                 const auto& ra=a.runs[i];const auto& rb=b.runs[j];
                 if(ra.second+margin<rb.first){++i;continue;}
                 if(rb.second+margin<ra.first){++j;continue;}
@@ -1057,6 +1063,10 @@ std::vector<Component> GetComponents(Cells cells,RoiConnectivity connectivity,co
             const auto& run=row.runs[j];const Index first{run.first,row.y,row.z};
             entry->second.first=std::min(entry->second.first,first);
             entry->second.cells.InsertRun(first,run.second);}
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+        MVVCVTK_ROI_COUNT(componentComparisons,comparisons.load(std::memory_order_relaxed));
+        MVVCVTK_ROI_COUNT(componentConsumedRuns,totalRuns);
+#endif
         std::vector<Component> components;components.reserve(groups.size());
         for(auto& entry:groups)components.push_back(std::move(entry.second));
         std::sort(components.begin(),components.end(),[](const auto& a,const auto& b){return a.first<b.first;});
