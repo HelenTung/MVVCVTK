@@ -1558,7 +1558,17 @@ public:
         if(event.phase==InputPhase::Begin){
             CancelDrawing(false);m_state.error=RoiError::None;m_drawStart=m_request.definition;m_drawToolStart=m_tool;m_drawToolIndexStart=m_toolNodeIndex;m_drawPoints.clear();m_drawView=event.viewId;m_drawIsSlice=slice;
             const auto matrix=port->GetModelToWorld();if(!matrix)return {};m_drawDisplay=*matrix;
-            if(slice){const auto binding=std::find_if(m_bindings.begin(),m_bindings.end(),[&](const auto& b){return b.view==port;});if(binding==m_bindings.end())return {};m_drawPlane=binding->overlay->GetSlicePlane();}
+            if(slice){
+                const auto binding=std::find_if(m_bindings.begin(),m_bindings.end(),[&](const auto& b){return b.view==port;});if(binding==m_bindings.end())return {};
+                // 覆盖层的切片平面是世界坐标；草稿几何与 GetDrawingPoint 都在源坐标里工作，先换到源坐标。
+                const auto plane=binding->overlay->GetSlicePlane();
+                vtkNew<vtkMatrix4x4> worldToModel;worldToModel->DeepCopy(m_drawDisplay.data());worldToModel->Invert();
+                m_drawPlane.origin=MapPoint(worldToModel,plane.origin);
+                const std::array<double,4> normal{plane.normal[0],plane.normal[1],plane.normal[2],0.};
+                double mapped[4]{};worldToModel->MultiplyPoint(normal.data(),mapped);
+                const auto length=std::hypot(mapped[0],mapped[1],mapped[2]);
+                m_drawPlane.normal=length>1e-12?std::array<double,3>{mapped[0]/length,mapped[1]/length,mapped[2]/length}:plane.normal;
+            }
             if(!port->SetInteracting({"roi-editing","drawing"},true))return {};m_state.isDragging=true;
             if(edits){
                 m_drawPrimitive=m_tool;const auto controls=GetControlPoints(m_tool);double best=144.;m_controlIndex=SIZE_MAX;
@@ -1588,7 +1598,9 @@ public:
                     }else{CancelDrawing(false);return {};}
                 }
                 if(m_tool.shape==RoiShape::ProjectedContour){vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_tool.sourceToView.data());inverse->Invert();m_drawPlane.origin=MapPoint(inverse,{0,0,-(m_tool.depth[0]+m_tool.depth[1])*.5*std::hypot(m_tool.sourceToView[8],m_tool.sourceToView[9],m_tool.sourceToView[10])});m_drawPlane.normal={m_tool.sourceToView[8],m_tool.sourceToView[9],m_tool.sourceToView[10]};}
-                else{m_drawPlane.origin={m_tool.localToSource[3],m_tool.localToSource[7],m_tool.localToSource[11]};m_drawPlane.normal={m_tool.localToSource[2],m_tool.localToSource[6],m_tool.localToSource[10]};}
+                // 切片视图里按当前切片平面拖动：球/圆柱/圆锥/半空间的局部矩阵没有可用的 Z 平面，
+                // 用图元自身的 Z 平面会把拖动点算到错误的深度。
+                else if(!slice){m_drawPlane.origin={m_tool.localToSource[3],m_tool.localToSource[7],m_tool.localToSource[11]};m_drawPlane.normal={m_tool.localToSource[2],m_tool.localToSource[6],m_tool.localToSource[10]};}
                 m_drawPlaneMatrix=m_drawPrimitive.localToSource;
             }else if(*m_drawing==RoiDrawingMode::ProjectedContour){
                 vtkNew<vtkMatrix4x4> display;display->DeepCopy(matrix->data());vtkNew<vtkMatrix4x4> frozen;
