@@ -641,6 +641,14 @@ int main(int argc, char* argv[])
     // 性能普查：载入数据后顺序执行显示开关，逐项记录提交/稳定耗时并写出 JSON。
     parser.addOption({"perf-sweep", "载入数据后顺序执行显示开关并输出耗时证据（测试钩子）", "path"});
     parser.addOption({"perf-actions", "分号分隔的显示开关动作（配合 --perf-sweep）", "list"});
+    parser.addOption({"render-bench", "整卷裁切/ROI 拖动渲染基准（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"render-bench-moves", "每个拖动场景的移动事件数（测试钩子）", "count", "100"});
+    parser.addOption({"preview-repeats", "每种裁切形状的页面预览重复次数（测试钩子）", "count", "1"});
+    parser.addOption({"camera-bench", "整卷 3D 相机交互基准（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"camera-bench-moves", "每个相机交互场景的移动事件数（测试钩子）", "count", "100"});
+    parser.addOption({"long-bench", "整卷连续操作基准（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"long-bench-seconds", "连续旋转/平移/悬停时长（测试钩子，秒）", "s", "30"});
+    parser.addOption({"long-bench-wheel-seconds", "连续滚轮缩放时长（测试钩子，秒）", "s", "15"});
     parser.addOption({"grab-window", "截图只抓窗口自身绘制（测试钩子；无原生视窗时需要）"});
     parser.addOption({"screenshot-focus", "截图前把该 objectName 滚动到参数区可见位置（测试钩子）", "name"});
     parser.addOption({"interact", "截图前模拟一次交互（测试钩子：slice-layer/slice-invalid/iso-outside/pose-edit）", "name"});
@@ -696,6 +704,19 @@ int main(int argc, char* argv[])
         const auto roiColorStates = parser.value("roi-color-states");
         const auto roiEditOp = parser.value("roi-editop");
         const auto perfSweep = parser.value("perf-sweep");
+        const auto renderBench = parser.value("render-bench");
+        const auto cameraBench = parser.value("camera-bench");
+        const auto longBench = parser.value("long-bench");
+        bool longSecondsValid = false;
+        const int longBenchSeconds = std::max(1, parser.value("long-bench-seconds").toInt(&longSecondsValid));
+        bool longWheelValid = false;
+        const int longWheelSeconds = std::max(1, parser.value("long-bench-wheel-seconds").toInt(&longWheelValid));
+        bool benchMovesValid = false;
+        const int renderBenchMoves = std::max(1, parser.value("render-bench-moves").toInt(&benchMovesValid));
+        bool previewRepeatsValid = false;
+        const int previewRepeats = std::max(1, parser.value("preview-repeats").toInt(&previewRepeatsValid));
+        bool cameraMovesValid = false;
+        const int cameraBenchMoves = std::max(1, parser.value("camera-bench-moves").toInt(&cameraMovesValid));
         // 数值列表按逗号/空白拆分；数量不符时留空，由读取器按原有缺省处理。
         const auto numberList = [](const QString& raw) {
             QJsonArray values;
