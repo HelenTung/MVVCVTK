@@ -1,4 +1,5 @@
 #include "Interaction/CropCurveWidget.h"
+#include "Data/RoiTypes.h"
 #include "FeatureSupport/WidgetBindings.h"
 #include "FeatureSupport/RoutedWidgets.h"
 #include "Algorithms/CropGeometry.h"
@@ -63,7 +64,7 @@ public:
     Impl() {
         modelToWorld=vtkSmartPointer<vtkMatrix4x4>::New();worldToModel=vtkSmartPointer<vtkMatrix4x4>::New();
         text=vtkSmartPointer<vtkTextActor>::New();text->PickableOff();text->UseBoundsOff();text->SetPosition(12,36);
-        text->GetTextProperty()->SetFontSize(12);text->GetTextProperty()->SetColor(1,.86,.62);
+        text->GetTextProperty()->SetFontSize(12);text->GetTextProperty()->SetColor(InteractionTheme::interactive[0],InteractionTheme::interactive[1],InteractionTheme::interactive[2]);
         RenderTextStyle::SetFont(*text->GetTextProperty());text->GetTextProperty()->ShadowOn();text->VisibilityOff();
         viewObserver=vtkSmartPointer<vtkCallbackCommand>::New();viewObserver->SetClientData(this);
         viewObserver->SetCallback([](vtkObject*,unsigned long,void* data,void*) {
@@ -79,8 +80,8 @@ public:
             handle.representation=vtkSmartPointer<vtkPointHandleRepresentation3D>::New();
             handle.representation->UseBoundsOff();
             handle.representation->AllOff();handle.representation->TranslationModeOn();
-            handle.representation->GetProperty()->SetColor(i==1?0.2:0.9,i==1?0.8:0.6,0.2);
-            handle.representation->GetSelectedProperty()->SetColor(1,0.68,0.16);
+            handle.representation->GetProperty()->SetColor(InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
+            handle.representation->GetSelectedProperty()->SetColor(InteractionTheme::selected[0],InteractionTheme::selected[1],InteractionTheme::selected[2]);
             handle.representation->SetHandleSize(8);handle.widget->AllowHandleResizeOff();
             handle.widget->EnableAxisConstraintOff();handle.widget->SetRepresentation(handle.representation);
             handle.observer=vtkSmartPointer<vtkCallbackCommand>::New();handle.observer->SetClientData(&handle);
@@ -295,7 +296,7 @@ public:
         sphereVisual.SetState(state);
         for(int i=0;i<2;++i) {
             const bool selected=active==i||hovered==i;
-            handles[i].representation->GetProperty()->SetColor(1,i==0?.88:.64,i==0?.58:.26);
+            const auto& sphereColour=selected?InteractionTheme::selected:InteractionTheme::unselected;handles[i].representation->GetProperty()->SetColor(sphereColour[0],sphereColour[1],sphereColour[2]);
             handles[i].representation->GetProperty()->SetOpacity(selected?1:.65);
             handles[i].representation->SetHandleSize(selected?10:8);
         }
@@ -309,7 +310,7 @@ public:
     void ApplyCylinderStyle() {
         cylinderVisual.SetRadiusActive(active==1||hovered==1);
         for(int i=0;i<5;++i){const bool selected=active==i||hovered==i;
-            handles[i].representation->GetProperty()->SetColor(i==1?.2:i==4?.45:.95,i==1?.8:i==4?.65:.65,i==4?1:.2);
+            const auto& cylinderColour=selected?InteractionTheme::selected:InteractionTheme::unselected;handles[i].representation->GetProperty()->SetColor(cylinderColour[0],cylinderColour[1],cylinderColour[2]);
             handles[i].representation->GetProperty()->SetOpacity(selected?1:.8);handles[i].representation->SetHandleSize(selected?10:8);}
         text->SetVisibility(hover||active>=0);std::ostringstream label;label<<std::fixed<<std::setprecision(2);
         const int handle=active>=0?active:hovered;

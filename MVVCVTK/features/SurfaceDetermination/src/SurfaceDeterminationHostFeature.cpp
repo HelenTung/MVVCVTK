@@ -123,6 +123,39 @@ SurfaceDeterminationResult BuildResult(
     return result;
 }
 
+void FillSurfaceMetricTotals(
+    SurfaceDeterminationResult& result,
+    const PagedArray<SurfaceObjectRecord>& objects)
+{
+    result.objectCount = static_cast<std::uint32_t>(objects.size());
+    result.totalAreaModelUnit2 = 0.0;
+    result.validAreaModelUnit2 = 0.0;
+    result.totalVolumeModelUnit3 = 0.0;
+    result.validVolumeModelUnit3 = 0.0;
+    result.areaObjectCount = 0;
+    result.validAreaObjectCount = 0;
+    result.volumeObjectCount = 0;
+    result.validVolumeObjectCount = 0;
+    for (std::size_t index = 0; index < objects.size(); ++index) {
+        const auto& object = objects[index];
+        if (object.totalAreaModelUnit2) result.totalAreaModelUnit2 += *object.totalAreaModelUnit2;
+        else if (object.areaModelUnit2) result.totalAreaModelUnit2 += *object.areaModelUnit2;
+        if (object.areaModelUnit2) {
+            result.validAreaModelUnit2 += *object.areaModelUnit2;
+            ++result.areaObjectCount;
+        }
+        if (object.areaValidity == SurfaceMetricValidity::Valid) ++result.validAreaObjectCount;
+        if (object.volumeModelUnit3) {
+            result.totalVolumeModelUnit3 += *object.volumeModelUnit3;
+            ++result.volumeObjectCount;
+        }
+        if (object.volumeValidity == SurfaceMetricValidity::Valid && object.volumeModelUnit3) {
+            result.validVolumeModelUnit3 += *object.volumeModelUnit3;
+            ++result.validVolumeObjectCount;
+        }
+    }
+}
+
 } // namespace
 
 class SurfaceDeterminationHostFeature::Impl final {
@@ -1734,6 +1767,7 @@ void SurfaceDeterminationHostFeature::Impl::SetRequestComplete(SurfaceJobComplet
     }
     auto callbackResult = BuildResult(complete.requestId, result.status, result.failureReason,
         result.sourceRevision, 0, result.points.size(), static_cast<std::uint32_t>(result.objects.size()), result.message);
+    FillSurfaceMetricTotals(callbackResult, result.objects);
     callbackResult.purpose = purpose;
     callbackResult.resultScope = request.params.resultScope;
     callbackResult.isoEstimate = result.isoEstimate;

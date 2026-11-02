@@ -1,5 +1,6 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "Host/RoiEditingHostFeature.h"
 #include "Support/Version.h"
 #include <iostream>
 #include <limits>
@@ -416,8 +417,13 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             m_cropInputRevision = inputRef;
             if (auto* crop = GetModule("Crop")) {
                 crop->Observe();
-                const auto document = crop->GetObservedState()["documentId"].toString();
-                if (!document.isEmpty() && document != "0") {
+                const auto state = crop->GetObservedState();
+                const auto document = state["documentId"].toString();
+                // 工作输入切换到本文档已发布的结果时保留输入；关闭文档会把绑定退回源。
+                bool isOwnOutput=false;
+                for(const auto& value:state["results"].toArray())
+                    if(value.toObject()["output"].toString()==inputRef){isOwnOutput=true;break;}
+                if (!document.isEmpty() && document != "0" && !isOwnOutput) {
                     try { crop->SendAction("CloseDocument", QJsonObject{}); } catch (const std::exception&) {}
                 }
             }
@@ -1051,6 +1057,9 @@ void TestWindow::UpdateReportWorkspace()
         {"partCount","零件数"},{"pointCount","网格点数"},{"objectCount","对象数"},
         {"sampleCount","样本数"},
         {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
+        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
+        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
         {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
         {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
         {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
@@ -1124,6 +1133,9 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
         const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
             {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
             {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
+        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
+        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
             {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
             {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
             {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
@@ -1170,6 +1182,9 @@ QString TestWindow::BuildReportCsv(const QJsonObject& record) const
         const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
             {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
             {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
+        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
+        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
             {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
             {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
             {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
@@ -5041,7 +5056,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         return true;
     };
     bool stuck = false;
-    const auto cropOnce = [&](const QString& shape, int index, double angleBase) {
+    const auto cropOnce = [&](const QString& shape, int index, double angleBase, std::optional<std::array<double,3>> fixedAngles={}) {
         // 每轮先离开再回到裁切页，避免上一轮发布/视图收口未完成时直接叠加。
         navigate("mode-Roi", "nav-Roi");
         pump(400);
@@ -5060,7 +5075,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 typeInto(QString("crop-center-%1").arg(axis), QString::number(center, 'g', 8));
                 if (shape == "Box" || shape == "Ellipsoid")
                     typeInto(QString("crop-size-%1").arg(axis), QString::number(size, 'g', 8));
-                typeInto(QString("crop-angles-%1").arg(axis), QString::number(angleBase + axis * 10 + index * 5, 'g', 8));
+                typeInto(QString("crop-angles-%1").arg(axis), QString::number(fixedAngles?(*fixedAngles)[axis]:angleBase + axis * 10 + index * 5, 'g', 8));
             }
             if (shape == "Sphere" || shape == "Cylinder")
                 typeInto("crop-radius", QString::number(std::max(1.0, std::min(d->dims[0], std::min(d->dims[1], d->dims[2])) * d->spacing[0] / 6.0), 'g', 8));
@@ -5707,6 +5722,48 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         note("C14 SWITCH 4");
         cropOnce("Plane", 4, 50);
         logData("END"); shot("C14");
+    } else if (chainId == "S0") {
+        // 当前输入直接全局表面：记录封闭对象体素/带符号体积差与截断情况。
+        QElapsedTimer surfaceClock; surfaceClock.start();
+        surfaceOnce(0);
+        const auto surfaceMs = surfaceClock.elapsed();
+        if (auto* surfacePanel = GetModule("Surface")) {
+            surfacePanel->Observe();
+            const auto state = surfacePanel->GetObservedState();
+            note(QString("SURFACE_GLOBAL_PROBE surfaceMs=%1 objectCount=%2 truncatedObjects=%3 closedObjects=%4 totalAreaMM2=%5 totalVolumeMM3=%6 validAreaMM2=%7 validVolumeMM3=%8 closedVoxelSignedMaxRelDiff=%9 source=%10")
+                .arg(surfaceMs).arg(state["objectCount"].toVariant().toString())
+                .arg(state["truncatedSurfaceObjectCount"].toString(), state["closedSurfaceVolumeObjectCount"].toString())
+                .arg(state["totalSurfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["totalSurfaceVolumeMM3"].toDouble(), 0, 'g', 17)
+                .arg(state["validSurfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["validSurfaceVolumeMM3"].toDouble(), 0, 'g', 17)
+                .arg(state["closedVoxelSignedMaxRelDiff"].toDouble(), 0, 'g', 6)
+                .arg(state["formalSource"].toString()));
+        }
+        logData("END"); shot("surface-global");
+    } else if (chainId == "S1") {
+        // 真实子卷：平面裁切 → 全局表面，核对总面积/总体积/截断对象与耗时。
+        QElapsedTimer cropClock; cropClock.start();
+        cropOnce("Plane", 0, 25, std::array<double,3>{0,0,0});
+        selectInput("裁切");
+        const auto cropMs = cropClock.elapsed();
+        QElapsedTimer surfaceClock; surfaceClock.start();
+        surfaceOnce(0);
+        const auto surfaceMs = surfaceClock.elapsed();
+        if (auto* surfacePanel = GetModule("Surface")) {
+            surfacePanel->Observe();
+            const auto state = surfacePanel->GetObservedState();
+            note(QString("SURFACE_PLANE_PROBE cropMs=%1 surfaceMs=%2 objectCount=%3 truncatedObjects=%4 closedObjects=%5 totalAreaMM2=%6 totalVolumeMM3=%7 validAreaMM2=%8 validVolumeMM3=%9 closedVoxelSignedMaxRelDiff=%10 source=%11")
+                .arg(cropMs).arg(surfaceMs).arg(state["objectCount"].toVariant().toString())
+                .arg(state["truncatedSurfaceObjectCount"].toString(), state["closedSurfaceVolumeObjectCount"].toString())
+                .arg(state["totalSurfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["totalSurfaceVolumeMM3"].toDouble(), 0, 'g', 17)
+                .arg(state["validSurfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["validSurfaceVolumeMM3"].toDouble(), 0, 'g', 17)
+                .arg(state["closedVoxelSignedMaxRelDiff"].toDouble(), 0, 'g', 6)
+                .arg(state["formalSource"].toString()));
+        }
+        logData("END"); shot("surface-plane");
     } else {
         note("UNKNOWN CHAIN " + chainId);
     }
@@ -5937,6 +5994,68 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
     saveShape("MaskReference", 1); // 第二例：非法修订串，验证本地格式校验
     flush();
     std::cout << "ROISHAPES_DONE" << std::endl;
+}
+
+// 测试钩子：两个 ROI 同屏，依次截取未选中、选中、交互（拖动草稿）三态。
+void TestWindow::RunRoiColorStates(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto note = [](const QString& text) { std::cout << text.toStdString() << std::endl; };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        grab().save(dir.filePath(name + ".png"));
+        note("SHOT " + name);
+    };
+    ShowPage("roi");
+    pump(800);
+    auto session = GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    const auto feature = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+    if (!descriptor || !feature) { note("ROI_COLOR_NO_SESSION_OR_FEATURE"); return; }
+    const auto centre = [&](int axis) {
+        return descriptor->origin[axis] + (descriptor->dims[axis] - 1) * 0.5 * descriptor->spacing[axis];
+    };
+    const double spanX = (descriptor->dims[0] - 1) * descriptor->spacing[0];
+    const double spanY = (descriptor->dims[1] - 1) * descriptor->spacing[1];
+    const double spanZ = (descriptor->dims[2] - 1) * descriptor->spacing[2];
+    const auto create = [&](const QString& name, const RoiPrimitive& primitive, const std::optional<DataRevisionRef>& expected={}) {
+        RoiRequest request; request.action=expected?RoiAction::SetGeometry:RoiAction::Create; request.metadata.name=name.toStdString();
+        request.definition={descriptor->dataRevision,{{RoiNodeKind::Primitive,primitive}}}; if(expected)request.expectedRoi=*expected;
+        return session->SetRoi(request);
+    };
+    RoiPrimitive box; const double hx=spanX*0.11, hy=spanY*0.11, hz=spanZ*0.11;
+    box.shape=RoiShape::Box;
+    box.localToSource={hx,0,0,centre(0)-spanX*0.18, 0,hy,0,centre(1), 0,0,hz,centre(2), 0,0,0,1};
+    RoiPrimitive sphere; sphere.shape=RoiShape::Sphere;
+    const double radius=std::max(0.5,std::min(spanX,std::min(spanY,spanZ))*0.08);
+    sphere.origin={centre(0)+spanX*0.18,centre(1),centre(2)};sphere.normal={0,0,1};sphere.radius=radius;
+    const auto boxRoi=create("color-box",box); const auto sphereRoi=create("color-sphere",sphere);
+    if(boxRoi.error!=RoiError::None || sphereRoi.error!=RoiError::None){note(QString("ROI_COLOR_CREATE_FAILED box=%1 sphere=%2 message=%3")
+        .arg(static_cast<int>(boxRoi.error)).arg(static_cast<int>(sphereRoi.error)).arg(QString::fromStdString(sphereRoi.message)));return;}
+    const auto show=[&](const DataRevisionRef& ref){RoiEditingRequest request;request.action=RoiEditingAction::ShowRoi;request.roi=ref;request.isVisible=true;return feature->SendRequest(request);};
+    show(boxRoi.roi->revision); show(sphereRoi.roi->revision);
+    pump(1200); shot("states-unselected-multi");
+    RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=sphereRoi.roi->revision;
+    presentation.presentation=RoiPresentationSettings{};
+    (void)feature->SendRequest(presentation);
+    pump(1200); shot("states-selected-multi");
+    RoiEditingRequest begin;begin.action=RoiEditingAction::Begin;
+    RoiRequest draft;draft.action=RoiAction::Create;draft.definition=sphereRoi.roi->definition;draft.metadata=sphereRoi.roi->metadata;draft.expectedRoi=sphereRoi.roi->revision;
+    begin.draft=draft;
+    const auto began=feature->SendRequest(begin);
+    note(QString("ROI_COLOR_DRAFT error=%1").arg(static_cast<int>(began.error)));
+    pump(1200); shot("states-interactive-drag");
+    note(QString("ROI_COLOR_STATE hasDraft=%1 isDragging=%2")
+        .arg(feature->GetState().hasDraft?1:0).arg(feature->GetState().isDragging?1:0));
+    std::cout << "ROI_COLOR_STATES_DONE" << std::endl;
 }
 
 // 测试钩子：ROI 编辑保存、并/交/差、形态学膨胀/腐蚀的进程内点击闭环。

@@ -50,6 +50,7 @@
 #include <iterator>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -542,11 +543,63 @@ void RunRealInteraction(Manual::TestWindow& window, const QString& name)
     }
     LogReal("unknown", false, name);
 }
+#ifdef Q_OS_WIN
+// 与自动化测试相同：在独立桌面启动子进程，交互桌面锁定时仍可渲染并截图。
+struct DesktopHandle {
+    HDESK value=nullptr;
+    ~DesktopHandle(){if(value)CloseDesktop(value);}
+};
+int RunOnBackgroundDesktop()
+{
+    auto name=L"MVVCVTK-QtManualTest-"+std::to_wstring(GetCurrentProcessId());
+    DesktopHandle desktop{CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr)};
+    if(!desktop.value){std::cerr<<"Cannot create Qt test desktop: "<<GetLastError()<<std::endl;return 2;}
+    wchar_t image[32768]{};const auto length=GetModuleFileNameW(nullptr,image,32768);
+    if(!length || length>=32768){std::cerr<<"Cannot resolve Qt test executable."<<std::endl;return 2;}
+    auto command=std::wstring(GetCommandLineW())+L" --background-child="+name;
+    STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.lpDesktop=name.data();
+    startup.dwFlags=STARTF_USESTDHANDLES;startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE);startup.hStdError=GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION child{};
+    if(!CreateProcessW(image,command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&child)){
+        std::cerr<<"Cannot launch background Qt test: "<<GetLastError()<<std::endl;return 2;
+    }
+    CloseHandle(child.hThread);
+    std::cout<<"BACKGROUND_DESKTOP: MVVCVTK-QtManualTest-"<<GetCurrentProcessId()<<" child="<<child.dwProcessId<<std::endl;
+    DWORD result=2;
+    if(WaitForSingleObject(child.hProcess,INFINITE)==WAIT_OBJECT_0)GetExitCodeProcess(child.hProcess,&result);
+    else{TerminateProcess(child.hProcess,2);WaitForSingleObject(child.hProcess,5000);}
+    CloseHandle(child.hProcess);
+    return static_cast<int>(result);
+}
+bool IsBackgroundDesktop(const std::string& token)
+{
+    const std::wstring expected(token.begin(),token.end());wchar_t actual[256]{};DWORD size=0;
+    return expected.rfind(L"MVVCVTK-QtManualTest-",0)==0
+        && GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,actual,sizeof(actual),&size)
+        && expected==actual;
+}
+#endif
 }
 
 
 int main(int argc, char* argv[])
 {
+    bool background=false;std::string childDesktop;
+    for(int i=1;i<argc;++i){
+        background=background || std::strcmp(argv[i],"--background")==0;
+        const std::string arg=argv[i];const std::string prefix="--background-child=";
+        if(arg.rfind(prefix,0)==0)childDesktop=arg.substr(prefix.size());
+    }
+    if(background){
+#ifdef Q_OS_WIN
+        if(childDesktop.empty())return RunOnBackgroundDesktop();
+        if(!IsBackgroundDesktop(childDesktop)){std::cerr<<"Qt test desktop isolation mismatch."<<std::endl;return 2;}
+        std::cout<<"BACKGROUND_CHILD_DESKTOP: "<<childDesktop<<std::endl;
+#else
+        std::cerr<<"Background Qt tests require Windows desktop isolation."<<std::endl;return 2;
+#endif
+    }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<std::endl;return 2;}
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
@@ -563,6 +616,9 @@ int main(int argc, char* argv[])
     parser.setApplicationDescription("全功能手动测试；结构化参数支持 JSON 导入。");
     parser.addHelpOption();
     parser.addOption({"memory-budget-mib", "算法工作集上限（MiB），0 为不启用估算工作集硬限额", "MiB", "0"});
+    parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在当前桌面（测试钩子）"});
+    parser.addOption({"background-child", "内部测试子进程桌面标识", "name"});
+    parser.addOption({"layout-config", "测试使用独立布局文件（测试钩子）", "path"});
     // 测试钩子：就绪后截图并退出，不参与业务界面。
     parser.addOption({"screenshot", "就绪后保存初始界面截图（测试钩子）", "path"});
     parser.addOption({"screenshot-delay", "启动到截图的最短等待毫秒数（测试钩子）", "ms", "1500"});
@@ -579,6 +635,7 @@ int main(int argc, char* argv[])
     parser.addOption({"chain-combo", "10 条业务组合链（测试钩子，参数为证据根目录）", "dir"});
     parser.addOption({"chain-id", "组合链编号 C1..C12", "id"});
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
     // 性能普查：载入数据后顺序执行显示开关，逐项记录提交/稳定耗时并写出 JSON。
     parser.addOption({"perf-sweep", "载入数据后顺序执行显示开关并输出耗时证据（测试钩子）", "path"});
@@ -589,6 +646,8 @@ int main(int argc, char* argv[])
     parser.addOption({"real-interact", "截图前用 Win32 SendInput 执行真实交互（测试钩子）", "name"});
     parser.addOption({"screenshot-render", "用窗口自身绘制截图，避免被其他实例遮挡（测试钩子）"});
     parser.process(app);
+    // 测试钩子：独立布局文件，避免复用上次手工退出时保存的工作台状态。
+    if (parser.isSet("layout-config")) app.setProperty("workbenchLayoutPath", parser.value("layout-config"));
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
     // 性能普查需要现有 UI 响应探针记录超过 1 s 的事件循环停顿。
@@ -633,6 +692,7 @@ int main(int argc, char* argv[])
         const auto chainCombo = parser.value("chain-combo");
         const auto chainId = parser.value("chain-id");
         const auto roiShapes = parser.value("roi-shapes");
+        const auto roiColorStates = parser.value("roi-color-states");
         const auto roiEditOp = parser.value("roi-editop");
         const auto perfSweep = parser.value("perf-sweep");
         // 数值列表按逗号/空白拆分；数量不符时留空，由读取器按原有缺省处理。
@@ -669,7 +729,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-            QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection] {
+            QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
@@ -678,7 +738,7 @@ int main(int argc, char* argv[])
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiEditOp.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -689,6 +749,7 @@ int main(int argc, char* argv[])
                         else if (!clickChain2.isEmpty()) window.RunClickChain2(clickChain2);
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
                         else if (!roiShapes.isEmpty()) window.RunRoiShapes(roiShapes);
+                        else if (!roiColorStates.isEmpty()) window.RunRoiColorStates(roiColorStates);
                         else window.RunRoiEditOp(roiEditOp);
                         std::cout << "CHAIN_DONE_WAIT" << std::endl;
                         QCoreApplication::quit();

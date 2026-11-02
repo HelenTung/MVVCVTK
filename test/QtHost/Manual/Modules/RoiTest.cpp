@@ -294,9 +294,10 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto result=panel->GetSession()->SetRoi(request);
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});
     });
-    panel->AttachAction("SetPresentation",{{"roi",""},{"volumeEnabled",false},{"roiColour",QJsonArray{1.,.7,.15}},{"roiOpacity",1.},{"boundaryDisplay","Default"}},[panel,feature](auto id,const auto& p){
+    panel->AttachAction("SetPresentation",{{"roi",""},{"volumeEnabled",false},{"colourByObject",false},{"colourExplicit",false},{"roiColour",QJsonArray{1.,.7,.15}},{"roiOpacity",1.},{"boundaryDisplay","Default"}},[panel,feature](auto id,const auto& p){
         RoiEditingRequest request;request.action=RoiEditingAction::SetPresentation;request.roi=GetRef(p["roi"]);RoiPresentationSettings settings;
-        settings.volumeEnabled=GetBool(p,"volumeEnabled");settings.colour=GetArray<double,3>(p["roiColour"]);settings.opacityScale=GetNumber(p,"roiOpacity");
+        settings.volumeEnabled=GetBool(p,"volumeEnabled");settings.isColourByObject=GetBool(p,"colourByObject");settings.opacityScale=GetNumber(p,"roiOpacity");
+        settings.hasExplicitColour=GetBool(p,"colourExplicit");settings.colour=GetArray<double,3>(p["roiColour"]);
         settings.boundary=GetEnum<RoiBoundaryDisplay>(p,"boundaryDisplay",{{"Default",RoiBoundaryDisplay::Default},{"AllOnTop",RoiBoundaryDisplay::AllOnTop},{"Off",RoiBoundaryDisplay::Off}});request.presentation=settings;
         const auto result=feature->SendRequest(request);panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)},{"message",QString::fromStdString(result.message)},{"renderStatus",settings.volumeEnabled?"等待体素准备与实际帧":"已禁用独立体渲染"}});
     });

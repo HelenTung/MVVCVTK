@@ -22,16 +22,17 @@
 #include <vtkProperty.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkSmartPointer.h>
+#include "Data/RoiTypes.h"
 
 #include <memory>
 #include <utility>
 
-static constexpr double kBoxOutlineNormalRed = 0.74;
-static constexpr double kBoxOutlineNormalGreen = 0.80;
-static constexpr double kBoxOutlineNormalBlue = 0.86;
-static constexpr double kBoxOutlineSelectedRed = 1.0;
-static constexpr double kBoxOutlineSelectedGreen = 0.68;
-static constexpr double kBoxOutlineSelectedBlue = 0.16;
+static constexpr double kBoxOutlineNormalRed = InteractionTheme::unselected[0];
+static constexpr double kBoxOutlineNormalGreen = InteractionTheme::unselected[1];
+static constexpr double kBoxOutlineNormalBlue = InteractionTheme::unselected[2];
+static constexpr double kBoxOutlineSelectedRed = InteractionTheme::selected[0];
+static constexpr double kBoxOutlineSelectedGreen = InteractionTheme::selected[1];
+static constexpr double kBoxOutlineSelectedBlue = InteractionTheme::selected[2];
 static constexpr double kBoxLineWidth = 2.0;
 static constexpr double kBoxHotWidth = 2.8;
 static constexpr double kBoxFaceOpacity = 0.0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Data/RoiTypes.h"
 #include "OrthogonalCropTypes.h"
 #include "Host/Types/HostViewTypes.h"
 #include "Render/Support/FeatureOverlayBase.h"
@@ -48,7 +49,7 @@ public:
         m_planeEdges->SetInputData(m_mesh);m_planeEdges->BoundaryEdgesOn();
         m_planeEdges->FeatureEdgesOff();m_planeEdges->NonManifoldEdgesOff();m_planeEdges->ManifoldEdgesOff();
         m_mapper->ScalarVisibilityOff(); m_actor->SetMapper(m_mapper);
-        m_actor->GetProperty()->SetColor(0.95, 0.2, 0.2);
+        m_actor->GetProperty()->SetColor(InteractionTheme::unselected[0], InteractionTheme::unselected[1], InteractionTheme::unselected[2]);
         m_actor->GetProperty()->SetLineWidth(1.5);
         m_actor->PickableOff();m_actor->UseBoundsOff();
         if (m_axis >= 0) {
@@ -63,7 +64,7 @@ public:
         }
         m_text->GetTextProperty()->SetFontSize(12);
         RenderTextStyle::SetFont(*m_text->GetTextProperty());
-        m_text->GetTextProperty()->SetColor(1, 1, 1);
+        m_text->GetTextProperty()->SetColor(InteractionTheme::interactive[0], InteractionTheme::interactive[1], InteractionTheme::interactive[2]);
         m_text->GetTextProperty()->ShadowOn();
         m_text->SetPosition(12, 12);
         m_text->PickableOff();m_text->UseBoundsOff(); AttachProp(m_text);
