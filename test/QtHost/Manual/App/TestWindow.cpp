@@ -23,6 +23,8 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QAbstractButton>
+#include <QAbstractScrollArea>
+#include <QScrollArea>
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QComboBox>
@@ -5254,17 +5256,70 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         if (!target) { note("CLICK target=null"); return false; }
         note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3")
             .arg(target->objectName()).arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        // 命中保护：按目标中心点实际命中的控件必须就是目标（或其子控件），否则判遮挡，不误点。
+        // 目标可能在滚动区内：先把目标滚进视口，再取“目标与视口交集”的中心。
+        // 直接取控件几何中心会把半隐藏控件的点击落到相邻面板（直方图/页脚按钮）。
+        QAbstractScrollArea* area = nullptr; QScrollArea* scroll = nullptr;
+        for (auto* ancestor = target->parentWidget(); ancestor && (!area || !scroll); ancestor = ancestor->parentWidget()) {
+            if (!area) area = qobject_cast<QAbstractScrollArea*>(ancestor);
+            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
+        }
+        QWidget* viewport = area ? area->viewport() : nullptr;
+        if (scroll && viewport) {
+            scroll->ensureWidgetVisible(target, 12, 12);
+            QCoreApplication::processEvents();
+        }
+        auto local = target->rect().center();
+        if (viewport) {
+            const auto visibleRect = target->rect().intersected(
+                QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
+            if (visibleRect.isEmpty()) {
+                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
+                return false;
+            }
+            local = visibleRect.center();
+        }
+        // 命中保护按真实鼠标分发判定（尊重父级裁剪），而不是遍历子控件几何。
         if (auto* top = target->window()) {
-            const auto center = target->mapToGlobal(target->rect().center());
-            auto* hit = top->childAt(top->mapFromGlobal(center));
-            if (hit && hit != target && !target->isAncestorOf(hit)) {
+            const auto center = target->mapToGlobal(local);
+            auto* hit = QApplication::widgetAt(center);
+            if (hit && hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
                 note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
                     .arg(target->objectName(), hit->objectName()));
+                const auto describe = [&](const QString& label, QWidget* widget) {
+                    if (!widget) { note(label + "=<null>"); return; }
+                    QString chain;
+                    for (auto* parent = widget->parentWidget(); parent; parent = parent->parentWidget()) {
+                        chain += parent->objectName().isEmpty()
+                            ? QString::fromLatin1(parent->metaObject()->className()) : parent->objectName();
+                        chain += parent->isWindow() ? QStringLiteral("(window)") : QString();
+                        chain += QStringLiteral(" < ");
+                    }
+                    note(QString("%1 name=%2 geom=%3,%4 %5x%6 global=%7,%8 visible=%9 window=%10 chain=%11")
+                        .arg(label, widget->objectName()).arg(widget->x()).arg(widget->y())
+                        .arg(widget->width()).arg(widget->height())
+                        .arg(widget->mapToGlobal(QPoint(0, 0)).x()).arg(widget->mapToGlobal(QPoint(0, 0)).y())
+                        .arg(widget->isVisible() ? 1 : 0).arg(widget->window() == top ? 1 : 0).arg(chain));
+                };
+                describe("OCCL_TARGET", target);
+                describe("OCCL_HIT", hit);
+                if (m_grayDock) {
+                    note(QString("OCCL_DOCK gray floating=%1 visible=%2 geom=%3,%4 %5x%6 global=%7,%8")
+                        .arg(m_grayDock->isFloating() ? 1 : 0).arg(m_grayDock->isVisible() ? 1 : 0)
+                        .arg(m_grayDock->x()).arg(m_grayDock->y()).arg(m_grayDock->width()).arg(m_grayDock->height())
+                        .arg(m_grayDock->mapToGlobal(QPoint(0, 0)).x()).arg(m_grayDock->mapToGlobal(QPoint(0, 0)).y()));
+                    describe("OCCL_GRAYPAGES", m_grayPages);
+                }
+                if (m_parameterDock) {
+                    note(QString("OCCL_DOCK param floating=%1 visible=%2 geom=%3,%4 %5x%6 global=%7,%8")
+                        .arg(m_parameterDock->isFloating() ? 1 : 0).arg(m_parameterDock->isVisible() ? 1 : 0)
+                        .arg(m_parameterDock->x()).arg(m_parameterDock->y()).arg(m_parameterDock->width()).arg(m_parameterDock->height())
+                        .arg(m_parameterDock->mapToGlobal(QPoint(0, 0)).x()).arg(m_parameterDock->mapToGlobal(QPoint(0, 0)).y()));
+                }
+                shot(QString("occlusion-%1").arg(target->objectName()));
                 return false;
             }
         }
-        return clickGlobal(target, target->mapToGlobal(target->rect().center()));
+        return clickGlobal(target, target->mapToGlobal(local));
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
