@@ -460,7 +460,7 @@ ProtoPageSpec BuildRoiSpec()
     selectionMode.columns = 4;
     // 公共区域名称：三档都显示，固定在世界坐标分组之前。
     auto& identityGroup = AddGroup(spec.groups, "区域");
-    AddField(identityGroup, "roi-name", "名称", "text");
+    AddField(identityGroup, "roi-name", "名称", "text", "区域");
     auto& metaGroup = AddGroup(spec.groups, "元信息");
     AddField(metaGroup, "roi-group", "分组", "text");
     AddField(metaGroup, "roi-description", "描述", "text");

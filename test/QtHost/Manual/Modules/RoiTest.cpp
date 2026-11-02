@@ -177,7 +177,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     auto* panel=new ModulePanel(context,"Roi",parent);
     const QJsonObject parameters{{"name","区域"},{"group",""},{"description",""},{"centerMM",QJsonValue()},
         {"sizeMM",QJsonValue()},{"direction3D",QJsonValue()},{"boxToSource",QJsonValue()},
-        {"cornerRadiusMM",0.25},{"roundedSizeMM",QJsonArray{2,2}},{"axis",QJsonArray{0,0,1}},{"radius",1.0},{"height",2.0},{"shape","Box"},{"selectionMode","Replace"},{"outputMode","CreateNew"},
+        {"cornerRadiusMM",0.25},{"roundedSizeMM",QJsonArray{2,2}},{"axis",QJsonArray{0,0,1}},{"radius",1.0},{"height",2.0},{"shape","Box"},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"isArchived",false},
         {"planeToSource",GetValues(roiIdentityMatrix)},{"sourceToView",GetValues(roiIdentityMatrix)},{"viewToClip",GetValues(roiIdentityMatrix)},
         {"depthMM",QJsonArray{-0.5,0.5}},{"contours",QJsonArray{QJsonArray{QJsonArray{-1,-1},QJsonArray{1,-1},QJsonArray{1,1},QJsonArray{-1,1}}}},
         {"pathMM",QJsonArray{QJsonArray{0,0,0}}},{"isSliceBrush",false},{"mask",""},{"labels",QJsonArray{}}};
@@ -310,7 +310,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)},
             {"roi",result.roi?GetRefText(result.roi->revision):QString()}});
     });
-    const QJsonObject operationParameters{{"roi",""},{"outputMode","UpdateTarget"},{"operands",QJsonArray{}},
+    const QJsonObject operationParameters{{"roi",""},{"outputMode","CreateNew"},{"operands",QJsonArray{}},
         {"radius",1.0},{"radiusUnit","Millimetres"},{"kernelShape","Sphere"},{"connectivity","Faces"},{"minimumVolumeMM3",0.0},{"maximumHoleVolumeMM3",0.0},
         {"componentLabels",QJsonArray{}},{"keepInput",true},{"grayRange",QJsonArray{0,1}},{"seedsMM",QJsonArray{}},
         {"useVgGrowth",false},{"growMode","Static"},{"tolerancePercent",25.0},{"limitGrowRadius",false},{"maximumRadiusMM",10.0},
