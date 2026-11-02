@@ -85,8 +85,10 @@
 #include <vtkImageSlice.h>
 #include <vtkMatrix4x4.h>
 #include <vtkOpenGLRenderWindow.h>
+#include <vtkProp3D.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
+#include <vtkVolume.h>
 #include <vtkRendererCollection.h>
 #include <vtkVolume.h>
 #include <QAbstractItemView>
@@ -480,8 +482,13 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             auto* props = renderer->GetViewProps();
             props->InitTraversal();
             for (auto* prop = props->GetNextProp(); prop; prop = props->GetNextProp()) {
-                auto* volume = vtkVolume::SafeDownCast(prop);
-                if (volume && volume->GetUserMatrix()) { modelToWorld = volume->GetUserMatrix(); break; }
+                // 切片视窗是 vtkImageSlice，三维视窗是 vtkVolume；两者携带同一 model-to-world。
+                auto* prop3D = vtkProp3D::SafeDownCast(prop);
+                if (prop3D && prop3D->GetUserMatrix()
+                    && (vtkVolume::SafeDownCast(prop) || vtkImageSlice::SafeDownCast(prop))) {
+                    modelToWorld = prop3D->GetUserMatrix();
+                    break;
+                }
             }
             if (modelToWorld) {
                 vtkNew<vtkMatrix4x4> combined;
@@ -5624,10 +5631,22 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             }
         }
     };
+    // ROI 创建模式分档：按形状切到对应档位（基础/进阶；高级形状为空）。
+    const auto roiTierForShape = [](const QString& shape) {
+        return shape == "Contour" || shape == "ProjectedContour" || shape == "MaskReference"
+            ? QStringLiteral("intermediate") : QStringLiteral("basic");
+    };
+    const auto selectRoiTier = [&](const QString& tier) {
+        if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) {
+            button->click();
+            QCoreApplication::processEvents();
+        }
+    };
     const auto roiOnce = [&](const QString& shape, int index) {
         checkBusinessSource(QString("ROI-%1-%2").arg(shape).arg(index));
         navigate("mode-Roi", "nav-Roi");
         waitPage("roi");
+        selectRoiTier(roiTierForShape(shape));
         clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
         pump(200);
         const auto d = descriptor();
@@ -6263,6 +6282,12 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             const auto before = roiCount();
             navigate("mode-Roi", "nav-Roi");
             waitPage("roi");
+            // 选区族是创建模式：阈值/Static 生长在进阶，自适应/裂纹在高级。
+            const auto tier = family == "adaptive" || family == "crack" ? QStringLiteral("expert")
+                : family == "threshold" || family == "grow" ? QStringLiteral("intermediate") : QString();
+            if (!tier.isEmpty()) {
+                if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) { button->click(); pump(200); }
+            }
             press("roi-task-operation");
             pump(250);
             press("roi-family-" + family);
@@ -6813,10 +6838,19 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
                 box = QString("boxWorld=%1,%2,%3..%4,%5,%6").arg(low[0], 0, 'g', 8).arg(low[1], 0, 'g', 8)
                     .arg(low[2], 0, 'g', 8).arg(high[0], 0, 'g', 8).arg(high[1], 0, 'g', 8).arg(high[2], 0, 'g', 8);
             }
-            note(QString("%1 ROI name=\"%2\" shape=%3 origin=%4,%5,%6 radius=%7 height=%8 normal=%9,%10,%11 matrix=%12 %13")
+            // 笔刷/轮廓点数用于判断视图绘制与拖动是否真正写进保存的几何。
+            QString extra;
+            if (p.shape == RoiShape::Brush) {
+                extra = QString(" path=%1").arg(p.path.size());
+                if (!p.path.empty()) extra += QString(" first=%1,%2,%3").arg(p.path.front()[0], 0, 'g', 6)
+                    .arg(p.path.front()[1], 0, 'g', 6).arg(p.path.front()[2], 0, 'g', 6);
+            } else if (!p.contours.empty()) {
+                extra = QString(" rings=%1 points=%2").arg(p.contours.size()).arg(p.contours.front().size());
+            }
+            note(QString("%1 ROI name=\"%2\" shape=%3 origin=%4,%5,%6 radius=%7 height=%8 normal=%9,%10,%11 matrix=%12 %13%14")
                 .arg(QString::fromLatin1(label), QString::fromStdString(roi.metadata.name))
                 .arg(static_cast<int>(p.shape)).arg(p.origin[0]).arg(p.origin[1]).arg(p.origin[2])
-                .arg(p.radius).arg(p.height).arg(p.normal[0]).arg(p.normal[1]).arg(p.normal[2]).arg(matrix, box));
+                .arg(p.radius).arg(p.height).arg(p.normal[0]).arg(p.normal[1]).arg(p.normal[2]).arg(matrix, box, extra));
         }
     };
     navigate("mode-Roi", "nav-Roi");
@@ -6833,6 +6867,9 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
     const double radius = std::max(0.5, std::min(std::min(sx, sy), sz) * 0.1);
 
     const auto saveShape = [&](const QString& shape, int index) {
+        const auto tier = (shape == "Contour" || shape == "ProjectedContour" || shape == "MaskReference")
+            ? QStringLiteral("intermediate") : QStringLiteral("basic");
+        if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) { button->click(); pump(200); }
         clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
         pump(200);
         setVector("roi-center", cx + index * 0.2, cy, cz);
@@ -7199,15 +7236,19 @@ void TestWindow::RunRoiLayoutSweep(const QString& outputDir)
     ShowPage("roi");
     pump(900);
     const int widths[] = {300, 370, 450, 600};
-    const QSize windows[] = {QSize(1366, 768), QSize(1920, 1080), QSize(2560, 1440)};
-    const QStringList tabs = {"create", "edit", "operation", "display"};
+    const QStringList tiers = {"basic", "intermediate", "expert"};
+    const QStringList tabs = {"create", "operation"};
     int count = 0;
-    for (const int width : widths) {
-        for (const QSize& size : windows) {
-            if (isMaximized() || isFullScreen()) showNormal();
-            resize(size);
-            ResetLayout();
+    if (isMaximized() || isFullScreen()) showNormal();
+    resize(1920, 1080);
+    ResetLayout();
+    pump(300);
+    for (const auto& tier : tiers) {
+        if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) {
+            button->click();
             pump(300);
+        }
+        for (const int width : widths) {
             if (m_parameterDock)
                 resizeDocks({m_parameterDock}, {width}, Qt::Horizontal);
             pump(300);
@@ -7217,8 +7258,8 @@ void TestWindow::RunRoiLayoutSweep(const QString& outputDir)
                     pump(250);
                 }
                 QCoreApplication::processEvents();
-                const QString name = QString("roi_%1px_%2x%3_%4")
-                    .arg(width).arg(size.width()).arg(size.height()).arg(tab);
+                const QString name = QString("roi_%1_%2px_%3")
+                    .arg(tier).arg(width).arg(tab);
                 grab().save(dir.filePath(name + ".png"));
                 std::cout << "ROI_LAYOUT " << name.toStdString() << std::endl;
                 ++count;
@@ -7231,6 +7272,13 @@ void TestWindow::RunRoiLayoutSweep(const QString& outputDir)
 void TestWindow::RunRoiEditOp(const QString& outputDir)
 {
     QDir dir(outputDir);
+    // 创建模式分档：基础=基本形状与 2D 矩形/圆/椭圆，进阶=轮廓/笔刷/掩膜/阈值/Static 生长，高级=PickSeed/自适应/裂纹。
+    const auto selectTier = [&](const QString& tier) {
+        if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) {
+            button->click();
+            QCoreApplication::processEvents();
+        }
+    };
     QDir().mkpath(outputDir);
     QStringList lines;
     // 逐步写 stdout，阻塞时也能从日志定位停在哪个交互。
@@ -7396,6 +7444,14 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                     .arg(QString::number(low[2], 'g', 8)).arg(QString::number(high[0], 'g', 8))
                     .arg(QString::number(high[1], 'g', 8)).arg(QString::number(high[2], 'g', 8));
             }
+            // 笔刷/轮廓的点数用于判断视图绘制与拖动是否真正写进保存的几何。
+            if (p.shape == RoiShape::Brush) {
+                box += QString(" path=%1").arg(p.path.size());
+                if (!p.path.empty()) box += QString(" p0=(%1,%2,%3)").arg(p.path.front()[0], 0, 'g', 6)
+                    .arg(p.path.front()[1], 0, 'g', 6).arg(p.path.front()[2], 0, 'g', 6);
+            } else if (!p.contours.empty()) {
+                box += QString(" rings=%1 points=%2").arg(p.contours.size()).arg(p.contours.front().size());
+            }
             note(QString("%1 ROI name=\"%2\" ref=%3 shape=%4 origin=%5,%6,%7 radius=%8 height=%9 normal=%10,%11,%12 matrix=%13 %14")
                 .arg(QString::fromLatin1(label)).arg(QString::fromStdString(roi.metadata.name))
                 .arg(GetRefText(roi.revision)).arg(shapeName(p.shape))
@@ -7444,7 +7500,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     const auto createRoi = [&](const QString& shape, const QJsonArray& center, double radius,
         double height, const QString& tag) -> std::optional<RoiDescriptor> {
         const auto before = refSet();
-        clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
+        if (auto* button = findChild<QAbstractButton*>("roi-shape-" + shape)) button->click();
         pump(300);
         setVector("roi-center", center.at(0).toDouble(), center.at(1).toDouble(), center.at(2).toDouble());
         if (shape == "Sphere" || shape == "Cylinder")
@@ -7710,6 +7766,613 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     check("union_identity", std::llabs(u - (a + b - i)) <= 3, QString("union=%1 a+b-intersection=%2").arg(u).arg(a + b - i));
     check("dilate_ge_input", dil >= a, QString("dilate=%1 input=%2").arg(dil).arg(a));
     check("erode_le_input", ero <= a, QString("erode=%1 input=%2").arg(ero).arg(a));
+
+    // 6. 视图工具：真实鼠标按下/拖动/松开驱动 ROI 绘制与编辑。
+    const auto viewWidget = [&](int index) -> QVTKOpenGLNativeWidget* {
+        return index >= 0 && index < static_cast<int>(m_views.size()) ? m_views[index].widget : nullptr;
+    };
+    const auto dragInView = [&](QVTKOpenGLNativeWidget* view, const QPoint& from,
+        const QPoint& to, int steps, const char* tag) {
+        if (!view) { note(QString("TOOL_DRAG missing-view %1").arg(QString::fromLatin1(tag))); return; }
+        m_dragFrames.clear();
+        m_dragCapture = true;
+        note(QString("TOOL_PROJ %1 start=%2,%3 end=%4,%5 view=%6x%7")
+            .arg(QString::fromLatin1(tag)).arg(from.x()).arg(from.y())
+            .arg(to.x()).arg(to.y()).arg(view->width()).arg(view->height()));
+        QTest::mousePress(view, Qt::LeftButton, Qt::NoModifier, from);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        for (int step = 1; step <= steps; ++step) {
+            const QPoint point = from + QPoint((to.x() - from.x()) * step / steps,
+                (to.y() - from.y()) * step / steps);
+            // 拖动过程中必须带左键状态；QTest::mouseMove 不带按键，宿主不会当成拖动更新。
+            QMouseEvent move(QEvent::MouseMove, point, view->mapToGlobal(point),
+                Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(view, &move);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(20);
+        }
+        QTest::mouseRelease(view, Qt::LeftButton, Qt::NoModifier, to);
+        QCoreApplication::processEvents();
+        m_dragCapture = false;
+        std::vector<qint64> intervals;
+        for (std::size_t index = 1; index < m_dragFrames.size(); ++index)
+            intervals.push_back(m_dragFrames[index] - m_dragFrames[index - 1]);
+        if (intervals.size() >= 2) {
+            std::sort(intervals.begin(), intervals.end());
+            const auto percentile = [&](double q) {
+                return intervals[std::min(intervals.size() - 1, static_cast<std::size_t>(q * intervals.size()))];
+            };
+            note(QString("TOOL_FRAME %1 frames=%2 p50=%3 p95=%4").arg(QString::fromLatin1(tag))
+                .arg(m_dragFrames.size()).arg(percentile(0.5)).arg(percentile(0.95)));
+        } else {
+            note(QString("TOOL_FRAME %1 frames=%2").arg(QString::fromLatin1(tag)).arg(m_dragFrames.size()));
+        }
+    };
+    const auto toolButton = [&](const QString& tool) -> QAbstractButton* {
+        return findChild<QAbstractButton*>("roi-tool-" + tool);
+    };
+    const auto hasDraft = [&]() {
+        auto* panel = GetModule("Roi");
+        return panel && panel->GetObservedState().value("hasDraft").toBool();
+    };
+    const auto moduleButton = [&](const QString& name) -> QAbstractButton* {
+        auto* panel = GetModule("Roi");
+        return panel ? panel->findChild<QAbstractButton*>("action_" + name) : nullptr;
+    };
+    const auto brushRoiOf = [&]() -> std::optional<RoiDescriptor> {
+        for (const auto& roi : rois())
+            if (roi.definition.nodes.size() == 1
+                && roi.definition.nodes.front().kind == RoiNodeKind::Primitive
+                && roi.definition.nodes.front().primitive.shape == RoiShape::Brush)
+                return roi;
+        return {};
+    };
+    // 源坐标 → 三维视图控件坐标：与 ROI 特征一致，先乘体 actor 的 model-to-world。
+    const auto projectSourcePoint = [&](const std::array<double,3>& source, int viewIndex = 0) -> QPoint {
+        auto* view = viewWidget(viewIndex);
+        auto* renderer = view && m_views[viewIndex].window
+            ? m_views[viewIndex].window->GetRenderers()->GetFirstRenderer() : nullptr;
+        if (!view || !renderer) return {};
+        std::array<double,4> world{source[0], source[1], source[2], 1.0};
+        // 产品用共享的 model-to-world（三维视窗的体 actor）；切片 actor 的矩阵可能带切片专用变换。
+        const auto findModel = [&](int index) -> vtkMatrix4x4* {
+            auto* target = index >= 0 && index < static_cast<int>(m_views.size()) && m_views[index].window
+                ? m_views[index].window->GetRenderers()->GetFirstRenderer() : nullptr;
+            if (!target) return nullptr;
+            auto* targetProps = target->GetViewProps();
+            targetProps->InitTraversal();
+            for (auto* prop = targetProps->GetNextProp(); prop; prop = targetProps->GetNextProp()) {
+                auto* prop3D = vtkProp3D::SafeDownCast(prop);
+                if (prop3D && prop3D->GetUserMatrix()
+                    && (vtkVolume::SafeDownCast(prop) || vtkImageSlice::SafeDownCast(prop)))
+                    return prop3D->GetUserMatrix();
+            }
+            return nullptr;
+        };
+        vtkMatrix4x4* modelToWorld = findModel(0);
+        if (!modelToWorld) modelToWorld = findModel(viewIndex);
+        if (modelToWorld) {
+            double out[4]{};
+            modelToWorld->MultiplyPoint(world.data(), out);
+            world = {out[0] / out[3], out[1] / out[3], out[2] / out[3], 1.0};
+        }
+        renderer->SetWorldPoint(world[0], world[1], world[2], 1.0);
+        renderer->WorldToDisplay();
+        const double* display = renderer->GetDisplayPoint();
+        return QPoint(qRound(display[0]), view->height() - qRound(display[1]));
+    };
+    const auto findRoiByEntity = [&](const QString& entity) -> std::optional<RoiDescriptor> {
+        for (const auto& roi : rois())
+            if (GetRefText(roi.revision).section(':', 0, 0) == entity) return roi;
+        return {};
+    };
+
+    // 6a. 新建页签：二维笔刷在俯视切片里画一笔，结束工具后保存为 Brush ROI。
+    scrollTo("roi-task");
+    clickWidget(findChild<QAbstractButton*>("roi-task-create"));
+    pump(600);
+    selectTier("intermediate");
+    scrollTo("roi-tool");
+    const auto brushCountBefore = rois().size();
+    if (auto* tool = toolButton("DrawBrush2D")) tool->click();
+    pump(900);
+    note(QString("TOOL brush2d tool=%1 hasDraft=%2").arg(checkedMode("roi-tool")).arg(hasDraft() ? 1 : 0));
+    {
+        auto* view = viewWidget(1);
+        const QPoint center = view ? view->rect().center() : QPoint(0, 0);
+        dragInView(view, center - QPoint(24, 0), center + QPoint(24, 0), 6, "brush2d");
+    }
+    clickWidget(findChild<QPushButton*>("roi-end-tool"));
+    pump(400);
+    clickWidget(findChild<QPushButton*>("roi-save"));
+    pump(2600);
+    note("TOOL brush2d save feedback=" + GetFeedback());
+    const auto brushRoi = brushRoiOf();
+    if (brushRoi) logRoi("TOOL_BRUSH", *brushRoi); else note("TOOL_BRUSH missing");
+    note(QString("TOOL_BRUSH count before=%1 after=%2").arg(brushCountBefore).arg(rois().size()));
+    shot("tool-brush");
+
+    // 6b. 编辑页签：EditControlPoint 拖动笔刷路径点，保存后同一实体出现新修订。
+    if (brushRoi) {
+        scrollTo("roi-task");
+        clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+        pump(500);
+        scrollTo("roi-edit-target");
+        if (pickReference("roi-edit-target", GetRefText(brushRoi->revision))) {
+            pump(1200);
+            scrollTo("roi-tool");
+            if (auto* tool = toolButton("EditControlPoint")) tool->click();
+            pump(600);
+            note(QString("TOOL editcp tool=%1").arg(checkedMode("roi-tool")));
+            auto* view = viewWidget(1);
+            const QPoint center = view ? view->rect().center() : QPoint(0, 0);
+            dragInView(view, center - QPoint(24, 0), center - QPoint(10, 8), 4, "editcp");
+            // 保存前在同一草稿上撤销/重做：历史必须在草稿生命周期内。
+            if (auto* undo = moduleButton("Undo")) {
+                clickWidget(undo);
+                pump(600);
+                note("TOOL undo feedback=" + GetFeedback());
+            }
+            if (auto* redo = moduleButton("Redo")) {
+                clickWidget(redo);
+                pump(600);
+                note("TOOL redo feedback=" + GetFeedback());
+            }
+            clickWidget(findChild<QPushButton*>("roi-end-tool"));
+            pump(300);
+            clickWidget(findChild<QPushButton*>("roi-save-edit"));
+            pump(3000);
+            note("TOOL editcp save feedback=" + GetFeedback());
+            const auto entity = GetRefText(brushRoi->revision).section(':', 0, 0);
+            std::optional<RoiDescriptor> editedBrush;
+            for (const auto& roi : rois())
+                if (GetRefText(roi.revision).section(':', 0, 0) == entity) editedBrush = roi;
+            if (editedBrush) logRoi("TOOL_EDITCP", *editedBrush);
+            else note("TOOL_EDITCP missing");
+        }
+    }
+    // 6c. 基本图元控制点：Box 角点拖动改尺寸；Sphere 半径点拖动改半径。
+    std::optional<RoiDescriptor> boxRoi;
+    std::optional<RoiDescriptor> sphereRoi;
+    {
+        selectTier("basic");
+        scrollTo("roi-task");
+        clickWidget(findChild<QAbstractButton*>("roi-task-create"));
+        pump(500);
+        if (auto* button = findChild<QAbstractButton*>("roi-shape-Box")) button->click();
+        pump(300);
+        scrollTo("roi-center");
+        setVector("roi-center", cx, cy, cz);
+        scrollTo("roi-size");
+        setVector("roi-size", 8, 8, 8);
+        const auto boxBefore = refSet();
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        pump(2500);
+        // 只取本次新建的 Box；旧运算结果里也有 Box，不能按形状取第一个。
+        for (const auto& roi : rois())
+            if (!boxBefore.count(GetRefText(roi.revision))
+                && roi.definition.nodes.size() == 1
+                && roi.definition.nodes.front().kind == RoiNodeKind::Primitive
+                && roi.definition.nodes.front().primitive.shape == RoiShape::Box) {
+                boxRoi = roi;
+                break;
+            }
+        if (boxRoi) {
+            const auto boxEntity = GetRefText(boxRoi->revision).section(':', 0, 0);
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+            pump(400);
+            scrollTo("roi-edit-target");
+            if (pickReference("roi-edit-target", GetRefText(boxRoi->revision))) {
+                pump(1000);
+                scrollTo("roi-tool");
+                if (auto* tool = toolButton("EditControlPoint")) tool->click();
+                pump(500);
+                const auto& primitive = boxRoi->definition.nodes.front().primitive;
+                vtkNew<vtkMatrix4x4> boxMatrix;
+                boxMatrix->DeepCopy(primitive.localToSource.data());
+                double local[4]{1, 1, 1, 1};
+                double world[4]{};
+                boxMatrix->MultiplyPoint(local, world);
+                const QPoint start = projectSourcePoint({world[0], world[1], world[2]}, 1);
+                dragInView(viewWidget(1), start, start + QPoint(18, 12), 4, "boxcorner");
+                clickWidget(findChild<QPushButton*>("roi-end-tool"));
+                pump(300);
+                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                pump(3000);
+                note("TOOL boxcorner save feedback=" + GetFeedback());
+                if (const auto edited = findRoiByEntity(boxEntity)) logRoi("TOOL_BOX", *edited);
+                else note("TOOL_BOX missing");
+            }
+        }
+        // Sphere 半径控制点（+X 方向的半径点）。
+        scrollTo("roi-task");
+        clickWidget(findChild<QAbstractButton*>("roi-task-create"));
+        pump(400);
+        sphereRoi = createRoi("Sphere", QJsonArray{cx, cy, cz}, 3.0, 0.0, "tool-sphere");
+        if (sphereRoi) {
+            const auto sphereEntity = GetRefText(sphereRoi->revision).section(':', 0, 0);
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+            pump(400);
+            scrollTo("roi-edit-target");
+            if (pickReference("roi-edit-target", GetRefText(sphereRoi->revision))) {
+                pump(1000);
+                scrollTo("roi-tool");
+                if (auto* tool = toolButton("EditControlPoint")) tool->click();
+                pump(500);
+                auto point = sphereRoi->definition.nodes.front().primitive.origin;
+                point[0] += sphereRoi->definition.nodes.front().primitive.radius;
+                const QPoint start = projectSourcePoint(point, 1);
+                dragInView(viewWidget(1), start, start + QPoint(16, 0), 4, "sphereradius");
+                clickWidget(findChild<QPushButton*>("roi-end-tool"));
+                pump(300);
+                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                pump(3000);
+                note("TOOL sphereradius save feedback=" + GetFeedback());
+                if (const auto edited = findRoiByEntity(sphereEntity)) logRoi("TOOL_SPHERE", *edited);
+                else note("TOOL_SPHERE missing");
+            }
+        }
+    }
+    // 6d. 取消编辑：拖动后 Cancel，原 ROI 修订与几何不变。
+    if (brushRoi) {
+        const auto revisionsBefore = refSet();
+        scrollTo("roi-task");
+        clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+        pump(400);
+        scrollTo("roi-edit-target");
+        if (pickReference("roi-edit-target", GetRefText(brushRoi->revision))) {
+            pump(1000);
+            scrollTo("roi-tool");
+            if (auto* tool = toolButton("EditControlPoint")) tool->click();
+            pump(500);
+            auto* view = viewWidget(1);
+            const QPoint center = view ? view->rect().center() : QPoint(0, 0);
+            dragInView(view, center - QPoint(24, 0), center - QPoint(8, 10), 3, "cancel");
+            if (auto* cancel = moduleButton("Cancel")) {
+                clickWidget(cancel);
+                pump(800);
+                note("TOOL cancel feedback=" + GetFeedback());
+            }
+        }
+        const auto revisionsAfter = refSet();
+        note(QString("TOOL_CANCEL revisions before=%1 after=%2 unchanged=%3")
+            .arg(revisionsBefore.size()).arg(revisionsAfter.size())
+            .arg(revisionsBefore == revisionsAfter ? 1 : 0));
+    }
+    // 6e. 绘图工具矩阵：每种工具在新建与编辑会话里各真实拖动一次（含折线拖动构造非退化轮廓）。
+    const auto dragPathInView = [&](QVTKOpenGLNativeWidget* view, const QVector<QPoint>& path,
+        int steps, const char* tag) {
+        if (!view || path.size() < 2) { note(QString("TOOL_DRAG missing-path %1").arg(QString::fromLatin1(tag))); return; }
+        m_dragFrames.clear();
+        m_dragCapture = true;
+        note(QString("TOOL_PROJ %1 start=%2,%3 view=%4x%5")
+            .arg(QString::fromLatin1(tag)).arg(path.front().x()).arg(path.front().y())
+            .arg(view->width()).arg(view->height()));
+        QTest::mousePress(view, Qt::LeftButton, Qt::NoModifier, path.front());
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        for (int index = 1; index < path.size(); ++index) {
+            const QPoint from = path[index - 1], to = path[index];
+            for (int step = 1; step <= steps; ++step) {
+                const QPoint point = from + QPoint((to.x() - from.x()) * step / steps,
+                    (to.y() - from.y()) * step / steps);
+                QMouseEvent move(QEvent::MouseMove, point, view->mapToGlobal(point),
+                    Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(view, &move);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(15);
+            }
+        }
+        QTest::mouseRelease(view, Qt::LeftButton, Qt::NoModifier, path.back());
+        QCoreApplication::processEvents();
+        m_dragCapture = false;
+        std::vector<qint64> intervals;
+        for (std::size_t index = 1; index < m_dragFrames.size(); ++index)
+            intervals.push_back(m_dragFrames[index] - m_dragFrames[index - 1]);
+        if (intervals.size() >= 2) {
+            std::sort(intervals.begin(), intervals.end());
+            const auto percentile = [&](double q) {
+                return intervals[std::min(intervals.size() - 1, static_cast<std::size_t>(q * intervals.size()))];
+            };
+            note(QString("TOOL_FRAME %1 frames=%2 p50=%3 p95=%4").arg(QString::fromLatin1(tag))
+                .arg(m_dragFrames.size()).arg(percentile(0.5)).arg(percentile(0.95)));
+        } else note(QString("TOOL_FRAME %1 frames=%2").arg(QString::fromLatin1(tag)).arg(m_dragFrames.size()));
+    };
+    const auto toolPath = [&](QVTKOpenGLNativeWidget* view, bool triangle) {
+        const QPoint center = view ? view->rect().center() : QPoint(0, 0);
+        if (!triangle) return QVector<QPoint>{center - QPoint(40, 22), center + QPoint(40, 22)};
+        return QVector<QPoint>{center - QPoint(44, 24), center + QPoint(44, 22),
+            center + QPoint(6, 44), center - QPoint(44, 24)};
+    };
+    const auto toolCreate = [&](const QString& tool, bool in3d, bool triangle, const char* tag) {
+        scrollTo("roi-task");
+        clickWidget(findChild<QAbstractButton*>("roi-task-create"));
+        pump(500);
+        if (hasDraft()) { if (auto* cancel = moduleButton("Cancel")) { clickWidget(cancel); pump(500); } }
+        const auto before = refSet();
+        selectTier(tool == "DrawContour2D" || tool == "DrawContour3D" || tool == "DrawBrush2D" || tool == "DrawBrush3D" ? "intermediate" : tool == "PickSeed" ? "expert" : "basic");
+        scrollTo("roi-tool");
+        auto* button = toolButton(tool);
+        if (!button) { note(QString("TOOLX %1 missing-button").arg(QString::fromLatin1(tag))); return; }
+        button->click();
+        pump(700);
+        note(QString("TOOLX %1 tool=%2 hasDraft=%3").arg(QString::fromLatin1(tag), checkedMode("roi-tool")).arg(hasDraft() ? 1 : 0));
+        auto* view = viewWidget(in3d ? 0 : 1);
+        dragPathInView(view, toolPath(view, triangle), 6, tag);
+        clickWidget(findChild<QPushButton*>("roi-end-tool"));
+        pump(600);
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        pump(2800);
+        note(QString("TOOLX %1 save=%2").arg(QString::fromLatin1(tag), GetFeedback()));
+        for (const auto& roi : rois())
+            if (!before.count(GetRefText(roi.revision))) { const auto label = "TOOLX_" + QString::fromLatin1(tag).toUpper(); logRoi(label.toStdString().c_str(), roi); return; }
+        note(QString("TOOLX %1 no-new-roi count=%2").arg(QString::fromLatin1(tag)).arg(rois().size()));
+    };
+    toolCreate("DrawRectangle2D", false, false, "rect2d");
+    toolCreate("DrawCircle2D", false, false, "circle2d");
+    toolCreate("DrawEllipse2D", false, false, "ellipse2d");
+    toolCreate("DrawContour2D", false, true, "contour2d");
+    toolCreate("DrawContour3D", true, true, "contour3d");
+    toolCreate("DrawBrush3D", true, false, "brush3d");
+    const auto toolEdit = [&](const QString& tool, const RoiDescriptor& target, bool in3d, bool triangle, const char* tag) {
+        const auto entity = GetRefText(target.revision).section(':', 0, 0);
+        const auto revisionBefore = GetRefText(target.revision);
+        scrollTo("roi-task");
+        clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+        pump(500);
+        scrollTo("roi-edit-target");
+        if (!pickReference("roi-edit-target", revisionBefore)) { note(QString("TOOLX %1 pick-failed").arg(QString::fromLatin1(tag))); return; }
+        pump(1200);
+        selectTier(tool == "DrawContour2D" || tool == "DrawContour3D" || tool == "DrawBrush2D" || tool == "DrawBrush3D" ? "intermediate" : tool == "PickSeed" ? "expert" : "basic");
+        scrollTo("roi-tool");
+        auto* button = toolButton(tool);
+        if (!button) { note(QString("TOOLX %1 missing-button").arg(QString::fromLatin1(tag))); return; }
+        button->click();
+        pump(700);
+        note(QString("TOOLX %1 tool=%2 hasDraft=%3").arg(QString::fromLatin1(tag), checkedMode("roi-tool")).arg(hasDraft() ? 1 : 0));
+        auto* view = viewWidget(in3d ? 0 : 1);
+        dragPathInView(view, toolPath(view, triangle), 6, tag);
+        clickWidget(findChild<QPushButton*>("roi-end-tool"));
+        pump(600);
+        clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        pump(3200);
+        note(QString("TOOLX %1 save=%2").arg(QString::fromLatin1(tag), GetFeedback()));
+        if (const auto edited = findRoiByEntity(entity)) { const auto label = "TOOLX_" + QString::fromLatin1(tag).toUpper(); logRoi(label.toStdString().c_str(), *edited); }
+        else note(QString("TOOLX %1 missing").arg(QString::fromLatin1(tag)));
+    };
+    if (boxRoi) {
+        toolEdit("DrawRectangle2D", *boxRoi, false, false, "rect2d_edit");
+        toolEdit("DrawCircle2D", *boxRoi, false, false, "circle2d_edit");
+        toolEdit("DrawContour2D", *boxRoi, false, true, "contour2d_edit");
+        toolEdit("DrawBrush2D", *boxRoi, false, false, "brush2d_edit");
+        toolEdit("DrawContour3D", *boxRoi, true, true, "contour3d_edit");
+        toolEdit("DrawBrush3D", *boxRoi, true, false, "brush3d_edit");
+    }
+    // 6f. 元信息/显示/显隐/删除/多 ROI 切换/连续编辑（另建一个 Box，避免工具矩阵已把它改成别的形状）。
+    scrollTo("roi-task");
+    clickWidget(findChild<QAbstractButton*>("roi-task-create"));
+    pump(400);
+    if (hasDraft()) { if (auto* cancel = moduleButton("Cancel")) { clickWidget(cancel); pump(500); } }
+    const auto metaRoi = createRoi("Box", QJsonArray{cx, cy, cz}, 0.0, 0.0, "meta-box");
+    if (metaRoi) {
+        const auto entity = GetRefText(metaRoi->revision).section(':', 0, 0);
+        // 之前每轮编辑都会产生新修订，按实体取当前修订再选目标。
+        const auto currentRef = [&](const QString& id) -> QString {
+            const auto roi = findRoiByEntity(id);
+            return roi ? GetRefText(roi->revision) : QString();
+        };
+        if (auto* page = ActivePage()) page->SetGroupExpanded("坐标与变换", true);
+        scrollTo("roi-task");
+        clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+        pump(400);
+        scrollTo("roi-edit-target");
+        if (pickReference("roi-edit-target", currentRef(entity))) {
+            pump(900);
+            if (auto* name = findChild<QLineEdit*>("roi-name")) {
+                name->setText(QStringLiteral("ROI改名A"));
+                QMetaObject::invokeMethod(name, "editingFinished");
+            }
+            pump(300);
+            clickWidget(findChild<QPushButton*>("roi-save-edit"));
+            pump(2800);
+            if (const auto renamed = findRoiByEntity(entity))
+                note(QString("META rename name=%1 ref=%2")
+                    .arg(QString::fromStdString(renamed->metadata.name), GetRefText(renamed->revision)));
+            else note("META rename missing");
+        }
+        // 元信息：分组/描述与归档；保存后同一实体出现新修订。
+        {
+            const auto current = currentRef(entity);
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+            pump(300);
+            scrollTo("roi-edit-target");
+            if (pickReference("roi-edit-target", current)) {
+                pump(900);
+                if (auto* group = findChild<QLineEdit*>("roi-group")) {
+                    group->setText(QStringLiteral("测试组"));
+                    QMetaObject::invokeMethod(group, "editingFinished");
+                }
+                if (auto* description = findChild<QLineEdit*>("roi-description")) {
+                    description->setText(QStringLiteral("编辑矩阵覆盖"));
+                    QMetaObject::invokeMethod(description, "editingFinished");
+                }
+                pump(300);
+                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                pump(2800);
+                if (const auto edited = findRoiByEntity(entity))
+                    note(QString("META meta group=%1 description=%2 ref=%3")
+                        .arg(QString::fromStdString(edited->metadata.group),
+                            QString::fromStdString(edited->metadata.description), GetRefText(edited->revision)));
+            }
+        }
+        auto* panel = GetModule("Roi");
+        const auto ref = currentRef(entity);
+        const auto action = [&](const QString& name, const QJsonObject& params) {
+            if (!panel) return;
+            panel->SendAction(name, params, [&, name](const QString& status, const QJsonObject& result) {
+                note(QString("META %1 status=%2 error=%3 message=%4").arg(name, status)
+                    .arg(result.value("error").toInt()).arg(result.value("message").toString()));
+            });
+            pump(900);
+        };
+        action("SetPresentation", QJsonObject{{"roi", ref}, {"volumeEnabled", true},
+            {"roiColour", QJsonArray{0.2, 0.8, 0.3}}, {"roiOpacity", 0.6}, {"boundaryDisplay", "AllOnTop"}});
+        action("Visibility", QJsonObject{{"isVisible", false}, {"roi", ref}});
+        action("Visibility", QJsonObject{{"isVisible", true}, {"roi", ref}});
+        // 多 ROI 切换：先后选 Box 与 Sphere 作为编辑目标并各保存一次。
+        if (sphereRoi) {
+            for (const auto& targetEntity : {entity, GetRefText(sphereRoi->revision).section(':', 0, 0)}) {
+                const auto targetRef = currentRef(targetEntity);
+                scrollTo("roi-task");
+                clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+                pump(300);
+                scrollTo("roi-edit-target");
+                if (!pickReference("roi-edit-target", targetRef)) continue;
+                pump(900);
+                scrollTo("roi-center");
+                setVector("roi-center", cx + 1.0, cy, cz);
+                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                pump(2600);
+                if (const auto edited = findRoiByEntity(targetEntity))
+                    note(QString("META switch target=%1 ref=%2").arg(targetRef, GetRefText(edited->revision)));
+            }
+        }
+        // 连续两次编辑同一 ROI：修订号连续递增。
+        for (int round = 0; round < 2; ++round) {
+            const auto roundRef = currentRef(entity);
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+            pump(300);
+            scrollTo("roi-edit-target");
+            if (!pickReference("roi-edit-target", roundRef)) break;
+            pump(900);
+            scrollTo("roi-center");
+            setVector("roi-center", cx + 2.0 + round, cy, cz);
+            clickWidget(findChild<QPushButton*>("roi-save-edit"));
+            pump(2600);
+            if (const auto edited = findRoiByEntity(entity))
+                note(QString("META repeat round=%1 ref=%2").arg(round).arg(GetRefText(edited->revision)));
+        }
+        // 删除：用球体做一次性对象，删除后目录里不再出现。
+        if (sphereRoi) {
+            const auto sphereRef = currentRef(GetRefText(sphereRoi->revision).section(':', 0, 0));
+            const auto sphereEntity = sphereRef.section(':', 0, 0);
+            const auto beforeCount = rois().size();
+            action("Remove", QJsonObject{{"roi", sphereRef}});
+            bool stillListed = false;
+            for (const auto& roi : rois())
+                if (GetRefText(roi.revision).section(':', 0, 0) == sphereEntity) stillListed = true;
+            note(QString("META remove before=%1 after=%2 stillListed=%3")
+                .arg(beforeCount).arg(rois().size()).arg(stillListed ? 1 : 0));
+        }
+        // 复制：编辑页签的复制按钮生成新对象。
+        {
+            const auto beforeCount = rois().size();
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+            pump(300);
+            scrollTo("roi-edit-target");
+            if (pickReference("roi-edit-target", currentRef(entity))) {
+                pump(700);
+                scrollTo("roi-copy");
+                clickWidget(findChild<QPushButton*>("roi-copy"));
+                pump(1800);
+                note(QString("META copy before=%1 after=%2 feedback=%3")
+                    .arg(beforeCount).arg(rois().size()).arg(GetFeedback()));
+            }
+        }
+        // 选择模式：基础档选“并入”，在切片里补画一个矩形后保存，草稿节点应变为组合。
+        {
+            selectTier("basic");
+            const auto current = currentRef(entity);
+            const auto entityBefore = current.section(':', 0, 0);
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+            pump(300);
+            scrollTo("roi-edit-target");
+            if (pickReference("roi-edit-target", current)) {
+                pump(800);
+                scrollTo("roi-selection-mode");
+                if (auto* add = findChild<QAbstractButton*>("roi-selection-mode-Add")) add->click();
+                pump(300);
+                scrollTo("roi-tool");
+                if (auto* tool = toolButton("DrawRectangle2D")) clickWidget(tool);
+                pump(600);
+                auto* view = viewWidget(1);
+                const QPoint center = view ? view->rect().center() : QPoint(0, 0);
+                dragInView(view, center + QPoint(4, 4), center + QPoint(28, 20), 4, "seladd");
+                clickWidget(findChild<QPushButton*>("roi-end-tool"));
+                pump(400);
+                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                pump(2800);
+                if (const auto edited = findRoiByEntity(entityBefore))
+                    note(QString("META selection=Add ref=%1 nodes=%2 feedback=%3")
+                        .arg(GetRefText(edited->revision)).arg(edited->definition.nodes.size()).arg(GetFeedback()));
+                // 恢复替换，避免影响后续步骤。
+                if (auto* replace = findChild<QAbstractButton*>("roi-selection-mode-Replace")) replace->click();
+            }
+        }
+        // 输出方式：集合运算选“更新目标”，结果应更新所选操作数而不是新增对象。
+        {
+            selectTier("basic");
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-operation"));
+            pump(500);
+            scrollTo("roi-family");
+            if (auto* set = findChild<QAbstractButton*>("roi-family-set")) set->click();
+            pump(300);
+            scrollTo("roi-output-mode");
+            if (auto* update = findChild<QAbstractButton*>("roi-output-mode-UpdateTarget")) update->click();
+            pump(300);
+            scrollTo("roi-operand-a");
+            pickReference("roi-operand-a", currentRef(entity));
+            scrollTo("roi-operand-b");
+            const auto other = sphereRoi ? currentRef(GetRefText(sphereRoi->revision).section(':', 0, 0)) : QString();
+            if (!other.isEmpty()) pickReference("roi-operand-b", other);
+            pump(300);
+            const auto beforeCount = rois().size();
+            const auto beforeRef = currentRef(entity);
+            scrollTo("roi-run");
+            clickWidget(findChild<QPushButton*>("roi-run"));
+            pump(2500);
+            note(QString("META output=UpdateTarget before=%1 after=%2 ref=%3 feedback=%4")
+                .arg(beforeCount).arg(rois().size()).arg(beforeRef, GetFeedback()));
+            if (auto* create = findChild<QAbstractButton*>("roi-output-mode-CreateNew")) create->click();
+        }
+        // 清空：运算页签的清空按钮产生空区域结果。
+        {
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-operation"));
+            pump(400);
+            const auto beforeCount = rois().size();
+            scrollTo("roi-clear");
+            clickWidget(findChild<QPushButton*>("roi-clear"));
+            pump(2000);
+            note(QString("META clear before=%1 after=%2 feedback=%3")
+                .arg(beforeCount).arg(rois().size()).arg(GetFeedback()));
+        }
+        // 局部源域：编辑页签填范围与单位矩阵后应用。
+        {
+            scrollTo("roi-task");
+            clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
+            pump(300);
+            scrollTo("roi-edit-target");
+            if (pickReference("roi-edit-target", currentRef(entity))) {
+                pump(800);
+                scrollTo("roi-domain-extent");
+                typeInto("roi-domain-extent", QStringLiteral("0,31,0,31,0,31"));
+                scrollTo("roi-domain-apply");
+                clickWidget(findChild<QPushButton*>("roi-domain-apply"));
+                pump(2000);
+                note("META domain feedback=" + GetFeedback());
+            }
+        }
+    }
+    shot("tool-edit");
+
+
     note(QString("FINAL ROI_COUNT=%1 names=").arg(rois().size()));
     for (const auto& roi : rois()) note("FINAL_ROI " + QString::fromStdString(roi.metadata.name) + " " + GetRefText(roi.revision));
     shot("final");
