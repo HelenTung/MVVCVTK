@@ -186,15 +186,21 @@ bool MovePrimitiveControlPoint(RoiPrimitive& primitive,const std::size_t index,
         const double local[4]{(corner&1)?1.:-1.,(corner&2)?1.:-1.,(corner&4)?1.:-1.,1.};
         double opposite[4]{};matrix->MultiplyPoint(local,opposite);
         std::array<std::array<double,3>,3> axes{};
+        std::array<double,3> originalHalf{};
+        const std::array<double,3> originalCenter{primitive.localToSource[3],primitive.localToSource[7],primitive.localToSource[11]};
         for(int axis=0;axis<3;++axis){
             std::array<double,3> column{primitive.localToSource[axis],primitive.localToSource[4+axis],primitive.localToSource[8+axis]};
+            originalHalf[axis]=length(column);
             if(!normalized(column,axes[axis]))return false;
         }
         std::array<double,3> center{};
         for(int row=0;row<3;++row)center[row]=(point[row]+opposite[row])*.5;
         for(int axis=0;axis<3;++axis){
             const auto delta=(point[0]-opposite[0])*axes[axis][0]+(point[1]-opposite[1])*axes[axis][1]+(point[2]-opposite[2])*axes[axis][2];
-            const auto half=std::max(1e-6,std::abs(delta)*.5);
+            auto half=std::abs(delta)*.5;
+            // 拖动落点几乎与对角重合时该轴会塌成近零厚度（整卷尺度下常见）；保留原厚度与中心，避免保存退化几何。
+            if(half<originalHalf[axis]*1e-3){half=originalHalf[axis];center[axis]=originalCenter[axis];}
+            half=std::max(1e-6,half);
             for(int row=0;row<3;++row)primitive.localToSource[row*4+axis]=axes[axis][row]*half;
         }
         for(int row=0;row<3;++row)primitive.localToSource[row*4+3]=center[row];
@@ -1177,7 +1183,18 @@ public:
         const auto source=geometry->GetDefinition().source;
         const auto sourceData=m_data->GetData(graph,source);const auto* image=sourceData?dynamic_cast<const ImageGrid3DPayload*>(sourceData->payload.get()):nullptr;
         if(settings.volumeEnabled && (!image || !image->GetValid() || image->GetComponentCount()!=1)){result.error=RoiError::UnsupportedRoi;result.message="ROI volume settings require a scalar image volume.";return result;}
-        if(settings.volumeEnabled && !EnsureVolumeBindings(source)){result.error=RoiError::Unavailable;result.message="ROI volume effect slot is occupied or unavailable; disable the current effect first.";return result;}
+        if(settings.volumeEnabled && !EnsureVolumeBindings(source)){
+            // 区分“没有匹配当前源的 3D 视图”和“效果槽被占用”，便于定位整卷下的显示失败。
+            bool matched=false;
+            for(const auto& view:m_views->GetViews(m_config.targetViews)){
+                if(view.role!=HostRenderViewRole::Primary3D && view.role!=HostRenderViewRole::Composite3D)continue;
+                const auto port=m_views->GetFeaturePort(view.id);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
+                if(stamp && stamp->dataRevision==source){matched=true;break;}
+            }
+            result.error=RoiError::Unavailable;
+            result.message=matched?"ROI volume effect slot is occupied or unavailable; disable the current effect first."
+                :"ROI volume effect requires a 3D view with the current source.";
+            return result;}
         RoiRequest request;request.action=RoiAction::SetMetadata;request.expectedRoi=ref;request.expectedCatalogRevision=descriptor->catalogRevision;request.metadata=descriptor->metadata;request.metadata.presentation=settings;
         m_isPublishing=true;
         try{result=m_data->SetRoi(request);}catch(...){m_isPublishing=false;throw;}
