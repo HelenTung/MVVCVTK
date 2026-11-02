@@ -2135,11 +2135,23 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     const auto& p=*params.crack;const auto& grid=image.GetGeometry();
     Require(p.type==RoiCrackType::Free || p.type==RoiCrackType::Planar || p.type==RoiCrackType::Linear,RoiError::InvalidRequest,"Invalid crack type.");
     Require(std::isfinite(p.qualityThreshold) && p.qualityThreshold>=0 && p.qualityThreshold<=1,RoiError::InvalidRequest,"Crack quality must be in [0,1].");
-    const auto extent=p.indexBounds.value_or(grid.extent);
+    const auto inverse=Invert(GetSourceMatrix(grid));
+    auto seedRead=p.seedRoi?GetRead(graph,*p.seedRoi,request.source):input;
+    // 显式 indexBounds（含整卷）优先；未给出时只扫描 target/seed 的包围盒。
+    // 两者都没有时保持整卷，与原先行为一致。
+    std::array<int,6> extent=grid.extent;
+    if(p.indexBounds)extent=*p.indexBounds;
+    else{
+        std::array<double,6> combined{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};bool any=false;
+        const std::array<RoiReadSnapshot,2> reads{input,seedRead};
+        for(const auto& read:reads)if(read){const auto bounds=read->GetBounds();
+            if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5])continue;
+            for(int a=0;a<3;++a){combined[a*2]=std::min(combined[a*2],bounds[a*2]);combined[a*2+1]=std::max(combined[a*2+1],bounds[a*2+1]);}any=true;}
+        if(any){const auto box=GetCellExtent(grid,std::optional<std::array<double,6>>(combined));if(box)extent=*box;}
+    }
     for(int a=0;a<3;++a)Require(extent[a*2]<=extent[a*2+1] && extent[a*2]>=grid.extent[a*2] && extent[a*2+1]<=grid.extent[a*2+1],RoiError::InvalidRequest,"Crack bounds exceed the source.");
     const auto allowed=[&](const Index& i){for(int a=0;a<3;++a)if(i[a]<extent[a*2] || i[a]>extent[a*2+1])return false;return GetValidCell(image,i);};
-    const auto inverse=Invert(GetSourceMatrix(grid));Cells grown;
-    auto seedRead=p.seedRoi?GetRead(graph,*p.seedRoi,request.source):input;
+    Cells grown;
     const bool automaticDomain=seedRead && !request.target && !p.seedRoi && seedRead->GetDefinition().nodes.size()==1 && seedRead->GetDefinition().nodes.front().kind==RoiNodeKind::SourceDomain;
     if(seedRead && !automaticDomain){const auto seeds=GetCells(image,seedRead,request);std::size_t visited=0;for(const auto& i:seeds){if(!(visited++%1024))CheckCancel(request);if(allowed(i))grown.insert(i);}}
     for(const auto& seed:params.seeds){const auto point=Transform(inverse,seed);Index i{};
@@ -2166,7 +2178,13 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
             e[2]=q+2.0*pw*std::cos(phi);e[0]=q+2.0*pw*std::cos(phi+2.0*3.14159265358979323846/3.0);e[1]=3.0*q-e[0]-e[2];}
         for(auto& v:e)v=std::max(0.0,v);std::sort(e.begin(),e.end());return e;}};
     const auto idx2=[&](std::size_t x,std::size_t y){return x+gx*y;};
-    const std::int64_t zFirst=grid.extent[4],zLast=grid.extent[5];const std::size_t nz=std::size_t(zLast-zFirst+1);
+    const std::int64_t zFirst=extent[4],zLast=extent[5];const std::size_t nz=std::size_t(zLast-zFirst+1);
+    // 默认扫描范围就是 extent；下面所有循环按索引区间裁剪，避免整卷空转。
+    // 梯度/盒和需要 1 格外扩的 halo，箱内结果与整卷扫描逐位相同。
+    const std::size_t xFirst=std::size_t(extent[0]-ex0),xLast=std::size_t(extent[1]-ex0);
+    const std::size_t yFirst=std::size_t(extent[2]-ey0),yLast=std::size_t(extent[3]-ey0);
+    const std::size_t gx0=xFirst?xFirst-1:0,gx1=std::min(xLast+1,gx-1);
+    const std::size_t gy0=yFirst?yFirst-1:0,gy1=std::min(yLast+1,gy-1);
     const std::size_t sliceSize=gx*gy,boxWords=6*sliceSize;
     const std::size_t workers=GetParallelWorkers(12);
     std::atomic<int> planarFailure{0};std::atomic<bool> planarStop{false};std::atomic<std::size_t> planarFinished{0};
@@ -2195,27 +2213,27 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     const std::vector<double> zeroBox(boxWords,0.0);
     std::vector<double> xsum(boxWords),pred(sliceSize);
     const auto boxSlot=[&](std::int64_t z){return std::size_t((z-zFirst+1)%3);};
-    const auto boxAt=[&](std::int64_t z)->const std::vector<double>&{return (z<zFirst || z>zLast)?zeroBox:boxRing[boxSlot(z)];};
+    const auto boxAt=[&](std::int64_t z)->const std::vector<double>&{return (z<zFirst-1 || z>zLast+1 || z<grid.extent[4] || z>grid.extent[5])?zeroBox:boxRing[boxSlot(z)];};
     const auto computeBox=[&](std::int64_t z,std::vector<double>& dst){
         // A：逐行算梯度、外积与 XY 的 X 向和。顺序与原 gradSlice/boxSlice 相同。
         parallelRows([&](std::size_t y0,std::size_t y1){
             std::vector<double> g(3*gx),pp(6*gx);
-            for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;const auto row=idx2(0,y);
-                for(std::size_t x=0;x<gx;++x){const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};const auto t=idx2(x,y);
+            for(std::size_t y=y0;y<y1;++y){if(y<gy0 || y>gy1)continue;if(planarStop.load(std::memory_order_relaxed))return;const auto row=idx2(0,y);
+                for(std::size_t x=gx0;x<=gx1;++x){const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};
                     if(!GetValidCell(image,i)){g[3*x]=g[3*x+1]=g[3*x+2]=0;continue;}
                     const auto gg=GetGrayGradient(image,inverse,i);g[3*x]=gg[0];g[3*x+1]=gg[1];g[3*x+2]=gg[2];}
-                for(std::size_t x=0;x<gx;++x){const double a=g[3*x],b=g[3*x+1],c=g[3*x+2];
+                for(std::size_t x=gx0;x<=gx1;++x){const double a=g[3*x],b=g[3*x+1],c=g[3*x+2];
                     pp[0*gx+x]=a*a;pp[1*gx+x]=a*b;pp[2*gx+x]=a*c;pp[3*gx+x]=b*b;pp[4*gx+x]=b*c;pp[5*gx+x]=c*c;}
                 for(int comp=0;comp<6;++comp){const auto* P=pp.data()+std::size_t(comp)*gx;auto* Q=xsum.data()+std::size_t(comp)*sliceSize+row;
-                    for(std::size_t x=0;x<gx;++x){double v=P[x];if(x>0)v+=P[x-1];if(x+1<gx)v+=P[x+1];Q[x]=v;}}
+                    for(std::size_t x=xFirst;x<=xLast;++x){double v=P[x];if(x>0)v+=P[x-1];if(x+1<gx)v+=P[x+1];Q[x]=v;}}
             }
         });
         if(planarFailure.load())return;
         // B：Y 向和写入目标切片。
         parallelRows([&](std::size_t y0,std::size_t y1){
-            for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;const auto row=idx2(0,y);
+            for(std::size_t y=y0;y<y1;++y){if(y<yFirst || y>yLast)continue;if(planarStop.load(std::memory_order_relaxed))return;const auto row=idx2(0,y);
                 for(int comp=0;comp<6;++comp){const auto* Q=xsum.data()+std::size_t(comp)*sliceSize;auto* D=dst.data()+std::size_t(comp)*sliceSize+row;
-                    for(std::size_t x=0;x<gx;++x){double v=Q[row+x];if(y>0)v+=Q[row-gx+x];if(y+1<gy)v+=Q[row+gx+x];D[x]=v;}}
+                    for(std::size_t x=xFirst;x<=xLast;++x){double v=Q[row+x];if(y>0)v+=Q[row-gx+x];if(y+1<gy)v+=Q[row+gx+x];D[x]=v;}}
             }
         });
     };
@@ -2231,15 +2249,17 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
     const std::size_t rowWords=(gx+63)/64,sliceWords=rowWords*gy;
     std::vector<std::uint64_t> predBits(nz*sliceWords,0);
     if(nz)computeBox(zFirst,boxRing[boxSlot(zFirst)]);
+    // 片间相干性用到 z±1 的盒和；只算到网格边界，箱内结果与整卷扫描相同。
+    if(nz && zFirst>grid.extent[4])computeBox(zFirst-1,boxRing[boxSlot(zFirst-1)]);
     for(std::int64_t z=zFirst;z<=zLast;++z){
         CheckCancel(request);
-        if(z+1<=zLast && !planarFailure.load())computeBox(z+1,boxRing[boxSlot(z+1)]);
+        if(z+1<=grid.extent[5] && !planarFailure.load())computeBox(z+1,boxRing[boxSlot(z+1)]);
         if(planarFailure.load())break;
         std::fill(pred.begin(),pred.end(),0);
         const auto& bm=boxAt(z-1);const auto& b0=boxAt(z);const auto& bp=boxAt(z+1);
         auto* bits=predBits.data()+std::size_t(z-zFirst)*sliceWords;
         parallelRows([&](std::size_t y0,std::size_t y1){
-            for(std::size_t y=y0;y<y1;++y){if(planarStop.load(std::memory_order_relaxed))return;for(std::size_t x=0;x<gx;++x){
+            for(std::size_t y=y0;y<y1;++y){if(y<yFirst || y>yLast)continue;if(planarStop.load(std::memory_order_relaxed))return;for(std::size_t x=xFirst;x<=xLast;++x){
                 const Index i{std::int64_t(x)+ex0,std::int64_t(y)+ey0,z};if(!allowed(i))continue;
                 const auto coh=coherenceFast(bm,b0,bp,x,y);
                 const auto cost=std::max(0.L,range>0?(gray(i)-seedMean)/range:0.L)+(1-coh);
@@ -2285,13 +2305,13 @@ Cells GetCrackGrowth(const DataGraphSnapshot& graph,const ImageGrid3DPayload& im
             CheckCancel(check);
             const auto* bits=predBits.data()+std::size_t(z-zFirst)*sliceWords;
             for(auto& row:curRows)row.clear();
-            for(std::size_t y=0;y<gy;++y){
+            for(std::size_t y=yFirst;y<=yLast;++y){
                 const std::uint64_t* rowBits=bits+y*rowWords;
                 const auto bitAt=[&](std::size_t x){return ((rowBits[x>>6]>>(x&63))&std::uint64_t(1))!=0;};
-                std::size_t x=0;
-                while(x<gx){
+                std::size_t x=xFirst;
+                while(x<=xLast){
                     if(!bitAt(x)){++x;continue;}
-                    const std::size_t s0=x;while(x+1<gx && bitAt(x+1))++x;
+                    const std::size_t s0=x;while(x+1<=xLast && bitAt(x+1))++x;
                     // run id/并查集索引为 32 位：超出时显式失败，不能静默截断成重复 id。
                     Require(chunk.runs.size()<std::numeric_limits<std::uint32_t>::max(),RoiError::TooLarge,"Crack run count exceeds 32-bit indices.");
                     const std::uint32_t id=static_cast<std::uint32_t>(chunk.runs.size());
