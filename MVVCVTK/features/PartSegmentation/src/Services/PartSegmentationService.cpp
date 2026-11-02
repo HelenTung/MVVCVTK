@@ -481,13 +481,16 @@ void PartSegmentationService::WorkerLoop() noexcept
         if (surface) {
             auto result = PartSurfaceProductBuilder::BuildProduct(surface->request,
                 [cancel = surface->cancelled] { return cancel->load(); }, {});
+            bool notify = false;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_isSurfaceBusy = m_isBusy = false;
                 if (!surface->cancelled->load() && !m_isStopping)
                     m_surfaceComplete = PartSurfaceCompletion{surface->labels, surface->requestId, std::move(result)};
+                // 收尾期间不得再进入宿主通知：宿主锁可能正被等待 join 的 UI 线程持有。
+                notify = !m_isStopping;
             }
-            try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {}
+            if (notify) { try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {} }
             continue;
         }
 
@@ -500,15 +503,17 @@ void PartSegmentationService::WorkerLoop() noexcept
             candidate.failureReason = PartFailureReason::TimedOut;
             candidate.message = "Part edit deadline was exceeded.";
         }
+        bool notify = false;
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
             m_isBusy = false;
             m_complete = std::move(candidate);
             ++m_executionRevision;
+            // 收尾期间宿主可能正等待本线程退出；此时只发布结果，不再回调宿主。
+            notify = !m_isStopping;
         }
         // completion 已发布；通知只排队，业务仍由 owner tick 消费。
-        try { if (m_onWorkAvailable) m_onWorkAvailable(); }
-        catch (...) {}
+        if (notify) { try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {} }
     }
 
     {
