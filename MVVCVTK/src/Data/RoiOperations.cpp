@@ -1154,14 +1154,19 @@ std::shared_ptr<const ThresholdBlockSummary> GetThresholdBlockSummary(const Imag
     std::size_t count=1;for(int a=0;a<3;++a){summary->dimensions[a]=(std::size_t(grid.dimensions[a])+15)/16;
         Require(summary->dimensions[a]<=std::numeric_limits<std::size_t>::max()/count,RoiError::TooLarge,"Threshold block index cannot be represented.");count*=summary->dimensions[a];}
     summary->blocks.resize(count);const auto nx=std::size_t(grid.dimensions[0]),ny=std::size_t(grid.dimensions[1]);const auto* bytes=image.GetValues()->data();
-    for(std::size_t z=0;z<std::size_t(grid.dimensions[2]);++z)for(std::size_t y=0;y<ny;++y){CheckCancel(request);
-        for(std::size_t bx=0;bx<summary->dimensions[0];++bx){const auto first=bx*16,last=std::min(nx,first+16);if(!(first%1024))CheckCancel(request);
-            auto& block=summary->blocks[bx+summary->dimensions[0]*(y/16+summary->dimensions[1]*(z/16))];auto low=block.minimum,high=block.maximum;
-            for(auto x=first;x<last;++x){const double value=ReadInteger<float>(bytes+(x+nx*(y+ny*z))*sizeof(float));
-                if(!std::isfinite(value)){block.flags|=1;continue;}low=std::min(low,value);high=std::max(high,value);}
-            block.minimum=low;block.maximum=high;block.count+=static_cast<std::uint32_t>(last-first);
+    // 16 层 z 条块彼此独立，每个块只写自己的 ThresholdBlock；按条块并行扫描，min/max/count/flags 与串行逐位相同。
+    const std::size_t zLayers=std::size_t(grid.dimensions[2]),zBlocks=(zLayers+15)/16;
+    RunParallelSlices(request,0,std::int64_t(zBlocks)-1,16,[&](std::int64_t zb,const RoiOperationRequest& check,std::size_t){
+        const std::size_t z0=std::size_t(zb)*16,z1=std::min(zLayers,z0+16);
+        for(std::size_t z=z0;z<z1;++z)for(std::size_t y=0;y<ny;++y){CheckCancelThrottled(check);
+            for(std::size_t bx=0;bx<summary->dimensions[0];++bx){const auto first=bx*16,last=std::min(nx,first+16);
+                auto& block=summary->blocks[bx+summary->dimensions[0]*(y/16+summary->dimensions[1]*(z/16))];auto low=block.minimum,high=block.maximum;
+                for(auto x=first;x<last;++x){const double value=ReadInteger<float>(bytes+(x+nx*(y+ny*z))*sizeof(float));
+                    if(!std::isfinite(value)){block.flags|=1;continue;}low=std::min(low,value);high=std::max(high,value);}
+                block.minimum=low;block.maximum=high;block.count+=static_cast<std::uint32_t>(last-first);
+            }
         }
-    }
+    });
     // Publish only a complete derived structure. Cancel/allocation failure leaves
     // the former binding intact; the operation reports its error, never a fallback.
     CheckCancel(request);bound=summary;
@@ -1183,22 +1188,30 @@ Cells GetThresholdBlockCells(const ImageGrid3DPayload& image,DataRevisionRef sou
         if(state==1)++thresholdBlockRejects;else if(state==2)++thresholdBlockAccepts;else ++thresholdBlockMixed;
 #endif
     }
-    Cells result;const auto& g=image.GetGeometry();const auto nx=std::size_t(g.dimensions[0]),ny=std::size_t(g.dimensions[1]);const auto* bytes=image.GetValues()->data();
-    for(std::size_t z=0;z<std::size_t(g.dimensions[2]);++z)for(std::size_t y=0;y<ny;++y){CheckCancel(request);auto first=std::int64_t(g.extent[1])+1;
-        const auto close=[&](std::int64_t last){if(first<=last)result.InsertRun({first,std::int64_t(y)+g.extent[2],std::int64_t(z)+g.extent[4]},last);first=std::int64_t(g.extent[1])+1;};
-        for(std::size_t bx=0;bx<summary->dimensions[0];++bx){const auto low=bx*16,high=std::min(nx,low+16);if(!(low%1024))CheckCancel(request);
-            const auto state=states[bx+summary->dimensions[0]*(y/16+summary->dimensions[1]*(z/16))];const auto index=std::int64_t(low)+g.extent[0];
-            if(state==1){close(index-1);continue;}if(state==2){if(first>g.extent[1])first=index;continue;}
-            for(auto x=low;x<high;++x){const double value=ReadInteger<float>(bytes+(x+nx*(y+ny*z))*sizeof(float));
+    const auto& g=image.GetGeometry();const auto nx=std::size_t(g.dimensions[0]),ny=std::size_t(g.dimensions[1]);const auto* bytes=image.GetValues()->data();
+    // 每个 z 切片独立成行；按切片并行填充每线程局部 Cells，再按行合并，集合内容与串行扫描一致。
+    const std::size_t workers=GetParallelWorkers(16);
+    std::vector<Cells> locals(workers);
+    RunParallelSlices(request,0,std::int64_t(g.dimensions[2])-1,16,[&](std::int64_t zIndex,const RoiOperationRequest& check,std::size_t slot){
+        auto& local=locals[slot];const auto z=std::size_t(zIndex);
+        for(std::size_t y=0;y<ny;++y){CheckCancelThrottled(check);auto first=std::int64_t(g.extent[1])+1;
+            const auto close=[&](std::int64_t last){if(first<=last)local.InsertRun({first,std::int64_t(y)+g.extent[2],std::int64_t(z)+g.extent[4]},last);first=std::int64_t(g.extent[1])+1;};
+            for(std::size_t bx=0;bx<summary->dimensions[0];++bx){const auto low=bx*16,high=std::min(nx,low+16);
+                const auto state=states[bx+summary->dimensions[0]*(y/16+summary->dimensions[1]*(z/16))];const auto index=std::int64_t(low)+g.extent[0];
+                if(state==1){close(index-1);continue;}if(state==2){if(first>g.extent[1])first=index;continue;}
+                for(auto x=low;x<high;++x){const double value=ReadInteger<float>(bytes+(x+nx*(y+ny*z))*sizeof(float));
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
-                ++thresholdBlockReadValues;
+                    ++thresholdBlockReadValues;
 #endif
-                Require(std::isfinite(value),RoiError::InvalidGeometry,"ROI gray domain contains undefined scalar values.");
-                const auto i=std::int64_t(x)+g.extent[0];if(value>=range[0] && value<=range[1]){if(first>g.extent[1])first=i;}else close(i-1);
+                    Require(std::isfinite(value),RoiError::InvalidGeometry,"ROI gray domain contains undefined scalar values.");
+                    const auto i=std::int64_t(x)+g.extent[0];if(value>=range[0] && value<=range[1]){if(first>g.extent[1])first=i;}else close(i-1);
+                }
             }
+            close(g.extent[1]);
         }
-        close(g.extent[1]);
-    }
+    });
+    Cells result;
+    for(auto& local:locals)for(auto& entry:std::move(local).ReleaseRows())result.AdoptRow(entry.first,std::move(entry.second));
     return result;
 }
 
