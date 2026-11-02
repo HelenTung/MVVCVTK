@@ -54,8 +54,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <iostream>
 #include <set>
 #include <thread>
 #include <utility>
@@ -78,53 +76,6 @@
 #include <windows.h>
 
 namespace {
-// 交互计时：仅 MVVCVTK_INTERACTION_TIMING 置位时输出。
-bool GetRoiTimingOn()
-{
-#if defined(_MSC_VER)
-    char* value = nullptr;
-    std::size_t size = 0;
-    const bool isOn = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0
-        && value != nullptr && *value != '\0';
-    std::free(value);
-    return isOn;
-#else
-    return std::getenv("MVVCVTK_INTERACTION_TIMING") != nullptr;
-#endif
-}
-std::uint64_t GetRoiNowUs()
-{
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-const char* GetRoiShapeName(const RoiShape shape)
-{
-    switch (shape) {
-    case RoiShape::Box: return "Box";
-    case RoiShape::Sphere: return "Sphere";
-    case RoiShape::Cylinder: return "Cylinder";
-    case RoiShape::Ellipsoid: return "Ellipsoid";
-    case RoiShape::Cone: return "Cone";
-    case RoiShape::HalfSpace: return "HalfSpace";
-    default: return "Other";
-    }
-}
-struct RoiEventTimer final {
-    bool isOn = false;
-    std::uint64_t startUs = 0;
-    const char* source = "";
-    const char* shape = "";
-    int phase = 0;
-    int eventKind = 0;
-    ~RoiEventTimer()
-    {
-        if (!isOn) return;
-        std::cout << "RT_EVENT src=" << source << " shape=" << shape
-                  << " t_us=" << startUs << " cb_us=" << (GetRoiNowUs() - startUs)
-                  << " phase=" << phase << " kind=" << eventKind << std::endl;
-    }
-};
 struct RegionProduct final {
     std::shared_ptr<std::vector<vtkSmartPointer<vtkPolyData>>> blocks=std::make_shared<std::vector<vtkSmartPointer<vtkPolyData>>>();
     std::map<std::string,std::pair<RoiPlane,vtkSmartPointer<vtkPolyData>>> slices;
@@ -1355,8 +1306,6 @@ public:
     }
     void OnWidget(unsigned long event)
     {
-        const bool isTimingOn=GetRoiTimingOn();
-        RoiEventTimer timer{isTimingOn,isTimingOn?GetRoiNowUs():std::uint64_t{0},"roi",GetRoiShapeName(m_tool.shape),static_cast<int>(event),0};
         if (GetAccessError()!=RoiError::None || !m_state.hasDraft || !m_reference) return;
         const auto matrix=m_reference->GetModelToWorld();
         if (!matrix || !GetMatrixValid(*matrix)) return;
@@ -1410,8 +1359,6 @@ public:
     }
     InteractionResult OnInput(const InteractionEvent& event)
     {
-        const bool isTimingOn=GetRoiTimingOn();
-        RoiEventTimer timer{isTimingOn,isTimingOn?GetRoiNowUs():std::uint64_t{0},"roi-input",GetRoiShapeName(m_tool.shape),static_cast<int>(event.phase),static_cast<int>(event.eventKind)};
         if(GetAccessError()!=RoiError::None || !m_state.hasDraft || !m_drawing)return {};
         if(event.eventKind==InteractionEventKind::Cancel){
             CancelDrawing(true);return {true,true,true};

@@ -282,6 +282,7 @@ struct BenchContext final {
     QDir dir;
     QStringList lines;
     int moveCount = 100;
+    int previewRepeats = 1;
     bool isFailed = false;
 
     void Note(const QString& text)
@@ -396,25 +397,28 @@ void RunPagePreview(BenchContext& context, const QString& shape)
     if (shape == "Cylinder") typeInto("crop-height", QString::number(height, 'g', 10));
     Pump(150);
 
-    auto* preview = context.window.findChild<QPushButton*>("crop-preview");
-    if (!preview || !preview->isEnabled()) {
-        context.Note(QString("PREVIEW CLICK SKIP shape=%1 enabled=%2")
-            .arg(shape).arg(preview && preview->isEnabled() ? 1 : 0));
-        return;
-    }
     const QString scenario = "preview-" + shape.toLower();
-    LogBench(scenario, "begin");
-    QElapsedTimer clock;
-    clock.start();
-    preview->click();
-    const bool isReady = WaitUntil([&context] {
-        auto* build = context.window.findChild<QPushButton*>("crop-build");
-        return build && build->isEnabled();
-    }, 600000);
-    const qint64 elapsedMs = clock.elapsed();
-    LogBench(scenario, "end", QString("preview_ms=%1 ready=%2").arg(elapsedMs).arg(isReady ? 1 : 0));
-    context.Note(QString("PREVIEW %1 ms=%2 ready=%3").arg(shape).arg(elapsedMs).arg(isReady ? 1 : 0));
-    context.WaitIdle(120000);
+    for (int repeat = 1; repeat <= context.previewRepeats; ++repeat) {
+        auto* preview = context.window.findChild<QPushButton*>("crop-preview");
+        if (!preview || !preview->isEnabled()) {
+            context.Note(QString("PREVIEW CLICK SKIP shape=%1 repeat=%2 enabled=%3")
+                .arg(shape).arg(repeat).arg(preview && preview->isEnabled() ? 1 : 0));
+            return;
+        }
+        LogBench(scenario, "begin", QString("repeat=%1").arg(repeat));
+        QElapsedTimer clock;
+        clock.start();
+        preview->click();
+        const bool isReady = WaitUntil([&context] {
+            auto* build = context.window.findChild<QPushButton*>("crop-build");
+            return build && build->isEnabled();
+        }, 600000);
+        const qint64 elapsedMs = clock.elapsed();
+        LogBench(scenario, "end", QString("preview_ms=%1 ready=%2").arg(elapsedMs).arg(isReady ? 1 : 0));
+        context.Note(QString("PREVIEW %1 repeat=%2 ms=%3 ready=%4")
+            .arg(shape).arg(repeat).arg(elapsedMs).arg(isReady ? 1 : 0));
+        context.WaitIdle(120000);
+    }
     context.Screenshot(scenario + "-after");
 }
 
@@ -780,9 +784,11 @@ void RunRoiParameterBurst(BenchContext& context, const QString& shape)
 }
 }
 
-void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount)
+void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
+    int previewRepeats)
 {
-    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, false};
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount,
+        std::max(1, previewRepeats), false};
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_BENCH failed: primary3D view not found" << std::endl;
@@ -820,7 +826,7 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount)
 
 void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
 {
-    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, false};
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, 1, false};
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_CAMERA failed: primary3D view not found" << std::endl;

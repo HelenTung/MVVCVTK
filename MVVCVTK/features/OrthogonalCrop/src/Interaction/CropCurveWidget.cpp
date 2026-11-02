@@ -28,37 +28,14 @@
 #include <vtkWeakPointer.h>
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <iomanip>
-#include <iostream>
 #include <limits>
 #include <sstream>
 #include <utility>
 #include <vector>
 
 namespace {
-// 交互计时：仅 MVVCVTK_INTERACTION_TIMING 置位时输出。
-bool GetCropCurveTimingOn()
-{
-#if defined(_MSC_VER)
-    char* value = nullptr;
-    std::size_t size = 0;
-    const bool isOn = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0
-        && value != nullptr && *value != '\0';
-    std::free(value);
-    return isOn;
-#else
-    return std::getenv("MVVCVTK_INTERACTION_TIMING") != nullptr;
-#endif
-}
-std::uint64_t GetCropCurveNowUs()
-{
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-}
 using P=CropVectorDouble3Array;
 P Add(const P& a,const P& b,double scale=1) {return {a[0]+scale*b[0],a[1]+scale*b[1],a[2]+scale*b[2]};}
 double Dot(const P& a,const P& b) {return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
@@ -363,15 +340,7 @@ public:
             active=static_cast<int>(index);visualState=CropSphereVisual::State::Hover;
             if(operation.geometryType==CropShape::Sphere)ApplySphereStyle();else ApplyCylinderStyle();
             if(renderCallback)renderCallback();
-            if(callback) {
-                const bool isTimingOn = GetCropCurveTimingOn();
-                const std::uint64_t startUs = isTimingOn ? GetCropCurveNowUs() : 0;
-                callback(CropInteractionPhase::Hover);
-                if (isTimingOn) std::cout << "RT_EVENT src=crop shape="
-                    << (operation.geometryType==CropShape::Sphere ? "Sphere" : "Cylinder")
-                    << " t_us=" << startUs << " cb_us=" << (GetCropCurveNowUs() - startUs)
-                    << " phase=" << static_cast<int>(CropInteractionPhase::Hover) << std::endl;
-            }
+            if(callback)callback(CropInteractionPhase::Hover);
             return;
         }
         if(active!=static_cast<int>(index)){Sync();return;}
@@ -404,26 +373,10 @@ public:
             if(operation.geometryType==CropShape::Sphere&&index==1)
                 sphereVisual.SetRadiusHandleDirection(Add(position,operation.centerInInputModel,-1));
             radial=nextRadial;rotationOffset=nextRotation;operation=valid->GetOperation();visualState=CropSphereVisual::State::Dragging;Sync(operation.geometryType==CropShape::Sphere?static_cast<int>(index):-1);
-            if(callback) {
-                const bool isTimingOn = GetCropCurveTimingOn();
-                const std::uint64_t startUs = isTimingOn ? GetCropCurveNowUs() : 0;
-                callback(CropInteractionPhase::Dragging);
-                if (isTimingOn) std::cout << "RT_EVENT src=crop shape="
-                    << (operation.geometryType==CropShape::Sphere ? "Sphere" : "Cylinder")
-                    << " t_us=" << startUs << " cb_us=" << (GetCropCurveNowUs() - startUs)
-                    << " phase=" << static_cast<int>(CropInteractionPhase::Dragging) << std::endl;
-            }
+            if(callback)callback(CropInteractionPhase::Dragging);
         } else if(event==vtkCommand::EndInteractionEvent) {
             active=-1;if(operation.geometryType==CropShape::Cylinder){hover=false;hovered=-1;}Sync();SyncView();
-            if(callback) {
-                const bool isTimingOn = GetCropCurveTimingOn();
-                const std::uint64_t startUs = isTimingOn ? GetCropCurveNowUs() : 0;
-                callback(CropInteractionPhase::Released);
-                if (isTimingOn) std::cout << "RT_EVENT src=crop shape="
-                    << (operation.geometryType==CropShape::Sphere ? "Sphere" : "Cylinder")
-                    << " t_us=" << startUs << " cb_us=" << (GetCropCurveNowUs() - startUs)
-                    << " phase=" << static_cast<int>(CropInteractionPhase::Released) << std::endl;
-            }
+            if(callback)callback(CropInteractionPhase::Released);
         }
     }
     CropOpItem operation;bool ready=false,enabled=false;int active=-1;

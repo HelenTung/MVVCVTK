@@ -583,6 +583,7 @@ int main(int argc, char* argv[])
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"render-bench", "整卷裁切/ROI 拖动渲染基准（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"render-bench-moves", "每个拖动场景的移动事件数（测试钩子）", "count", "100"});
+    parser.addOption({"preview-repeats", "每种裁切形状的页面预览重复次数（测试钩子）", "count", "1"});
     parser.addOption({"camera-bench", "整卷 3D 相机交互基准（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"camera-bench-moves", "每个相机交互场景的移动事件数（测试钩子）", "count", "100"});
     parser.addOption({"grab-window", "截图只抓窗口自身绘制（测试钩子；无原生视窗时需要）"});
@@ -638,6 +639,8 @@ int main(int argc, char* argv[])
         const auto cameraBench = parser.value("camera-bench");
         bool benchMovesValid = false;
         const int renderBenchMoves = std::max(1, parser.value("render-bench-moves").toInt(&benchMovesValid));
+        bool previewRepeatsValid = false;
+        const int previewRepeats = std::max(1, parser.value("preview-repeats").toInt(&previewRepeatsValid));
         bool cameraMovesValid = false;
         const int cameraBenchMoves = std::max(1, parser.value("camera-bench-moves").toInt(&cameraMovesValid));
         // 数值列表按逗号/空白拆分；数量不符时留空，由读取器按原有缺省处理。
@@ -674,7 +677,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-            QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiEditOp, renderBench, renderBenchMoves, cameraBench, cameraBenchMoves, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection] {
+            QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiEditOp, renderBench, renderBenchMoves, previewRepeats, cameraBench, cameraBenchMoves, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
@@ -695,7 +698,7 @@ int main(int argc, char* argv[])
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
                         else if (!roiShapes.isEmpty()) window.RunRoiShapes(roiShapes);
                         else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
-                        else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves);
+                        else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
                         else RunCameraBench(window, cameraBench, cameraBenchMoves);
                         std::cout << "CHAIN_DONE_WAIT" << std::endl;
                         QCoreApplication::quit();

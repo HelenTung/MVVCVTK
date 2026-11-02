@@ -33,31 +33,9 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <cstdlib>
 namespace Manual {
 namespace {
-// 预览计时：仅 MVVCVTK_INTERACTION_TIMING 置位时输出。
-bool GetCropPreviewTimingOn()
-{
-#if defined(_MSC_VER)
-    char* value = nullptr;
-    std::size_t size = 0;
-    const bool isOn = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0
-        && value != nullptr && *value != '\0';
-    std::free(value);
-    return isOn;
-#else
-    return std::getenv("MVVCVTK_INTERACTION_TIMING") != nullptr;
-#endif
-}
-std::uint64_t GetCropPreviewNowUs()
-{
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-}
 QString DisabledText(const ProtoField& field)
 {
     return field.disabledReason.isEmpty() ? QString("当前构建未接入此字段。") : field.disabledReason;
@@ -2162,10 +2140,6 @@ bool PrototypePage::SendCropPreview()
     // 置灰并自动重试，避免把一次“未就绪”当成终态。
     if (m_cropPreviewing) return false;
     m_cropPreviewing = true;
-    if (GetCropPreviewTimingOn()) {
-        std::cout << "RT_PREVIEW stage=entry shape=" << shape.toStdString()
-                  << " t_us=" << GetCropPreviewNowUs() << std::endl;
-    }
     const int generation = m_cropPreviewGeneration;
     UpdateFooterState();
     const auto busy = [](const QString& message) {
@@ -2186,7 +2160,7 @@ bool PrototypePage::SendCropPreview()
         }
         try {
             m_panel->SendAction("Start", QJsonObject{{"shape", shape}, {"removalMode", removal}},
-                [this, shape, exact, generation, tryStart, busy, stopPreview](const QString& status, const QJsonObject& result) {
+                [this, exact, generation, tryStart, busy, stopPreview](const QString& status, const QJsonObject& result) {
                 if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                 std::cout<<"CROP_START status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()
@@ -2202,13 +2176,9 @@ bool PrototypePage::SendCropPreview()
                     return;
                 }
                 if (!m_panel) return;
-                if (GetCropPreviewTimingOn()) {
-                    std::cout << "RT_PREVIEW stage=start-ok shape=" << shape.toStdString()
-                              << " t_us=" << GetCropPreviewNowUs() << std::endl;
-                }
                 auto appendTries = std::make_shared<int>(0);
                 auto tryAppend = std::make_shared<std::function<void()>>();
-                *tryAppend = [this, shape, exact, generation, appendTries, tryAppend, busy, stopPreview] {
+                *tryAppend = [this, exact, generation, appendTries, tryAppend, busy, stopPreview] {
                     if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                     if (++*appendTries > 1200) {
                         stopPreview();
@@ -2217,7 +2187,7 @@ bool PrototypePage::SendCropPreview()
                     }
                     try {
                         m_panel->SendAction("AppendExact", exact,
-                            [this, shape, generation, tryAppend, busy, stopPreview](const QString& appendStatus, const QJsonObject& appendResult) {
+                            [this, generation, tryAppend, busy, stopPreview](const QString& appendStatus, const QJsonObject& appendResult) {
                             if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                             if (appendStatus != "Succeeded") {
                                 const auto message = appendResult.value("message").toString();
@@ -2232,10 +2202,6 @@ bool PrototypePage::SendCropPreview()
                                 stopPreview();
                                 SetStatus(message.isEmpty() ? QStringLiteral("精确裁切预览失败") : message, true);
                                 return;
-                            }
-                            if (GetCropPreviewTimingOn()) {
-                                std::cout << "RT_PREVIEW stage=append-ok shape=" << shape.toStdString()
-                                          << " t_us=" << GetCropPreviewNowUs() << std::endl;
                             }
                             m_cropPreviewing = false;
                             m_cropPreviewReady = true;
