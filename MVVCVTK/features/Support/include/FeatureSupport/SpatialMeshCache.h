@@ -69,6 +69,12 @@ public:
         }
         const auto entry=found->second;entry->used=++m_clock;entry->isPending=true;
         if(!entry->previous&&m_reuseGeometry)entry->previous=std::move(heldGeometry);
+        // 队列满时按“暂缓”返回并保留条目；若继续提交，Submit 会返回空令牌，
+        // 上层会把条目当作终止态删除，下一帧重新建立并重复装饰工作。
+        if(!m_queue->HasCapacity()){
+            entry->isPending=false;
+            return Read{{},{},false,true,m_styleVersion,entry};
+        }
         const auto weak=weak_from_this();const auto version=m_styleVersion;
         const std::weak_ptr<Entry> weakEntry=entry;
         std::shared_ptr<std::atomic<bool>> admitted;
@@ -79,17 +85,20 @@ public:
                 try {
                     const auto cancel=[&]{return stopped()||pending->cancelled.load(std::memory_order_acquire);};
                     if(cancel())return;
-                    vtkSmartPointer<vtkPolyData> mesh;SpatialMeshSource::Batch decoded;
+                    vtkSmartPointer<vtkPolyData> sourceMesh;SpatialMeshSource::Batch decoded;
                     Decorate decorate;vtkSmartPointer<vtkPolyData> previous;
                     {const std::lock_guard<std::mutex> lock(self->m_mutex);decorate=self->m_decorate;previous=pending->previous;}
-                    if(previous){mesh=vtkSmartPointer<vtkPolyData>::New();mesh->ShallowCopy(previous);}
-                    else {decoded=self->m_source->Read(key.batch,cancel,key.firstFace,key.endFace);mesh=decoded.mesh;}
-                    if(decorate)decorate(*mesh,*self->m_source,cancel);
+                    // 装饰（切片截线）始终作用在未装饰源网格的副本上；源网格保留在
+                    // 条目里，切片位置变化时无需再从批次源重读。
+                    if(previous)sourceMesh=previous;
+                    else {decoded=self->m_source->Read(key.batch,cancel,key.firstFace,key.endFace);sourceMesh=decoded.mesh;}
+                    vtkSmartPointer<vtkPolyData> mesh=sourceMesh;
+                    if(decorate){mesh=vtkSmartPointer<vtkPolyData>::New();mesh->ShallowCopy(sourceMesh);decorate(*mesh,*self->m_source,cancel);}
                     if(cancel())return;
                     const std::lock_guard<std::mutex> lock(self->m_mutex);
                     const auto current=self->m_entries.find(key);
                     if(version!=self->m_styleVersion||current==self->m_entries.end()||current->second!=pending||cancel())return;
-                    pending->mesh=std::move(mesh);pending->previous=nullptr;pending->isPending=false;
+                    pending->mesh=std::move(mesh);pending->source=std::move(sourceMesh);pending->previous=nullptr;pending->isPending=false;
                     if(decoded.mesh){++self->m_counters.batchesRead;self->m_counters.pointsRead+=decoded.sourcePointsRead;self->m_counters.facesRead+=decoded.sourceFacesRead;self->m_counters.indexRecordsRead+=decoded.sourceIndexRecordsRead;}
                     self->m_revision.fetch_add(1,std::memory_order_release);
                 }catch(...) {
@@ -125,7 +134,11 @@ public:
         std::map<Key,std::shared_ptr<Entry>> replacement;
         for(auto& item:m_entries) {
             const auto old=item.second;
-            auto next=std::make_shared<Entry>();if(reuseGeometry)next->previous=old->mesh?old->mesh:old->previous;next->used=old->used;replacement.emplace(item.first,std::move(next));
+            auto next=std::make_shared<Entry>();
+            // 几何复用优先未装饰源网格：切片装饰变化只重跑装饰（截线），不重读批次。
+            if(reuseGeometry)next->previous=old->mesh?old->mesh:old->previous;
+            else next->previous=old->source?old->source:old->mesh;
+            next->used=old->used;replacement.emplace(item.first,std::move(next));
         }
         for(auto& item:m_entries)item.second->cancelled.store(true,std::memory_order_release);
         m_entries.swap(replacement);++m_styleVersion;m_reuseGeometry=reuseGeometry;m_decorate=std::move(decorate);
@@ -137,7 +150,8 @@ public:
         m_entries.clear();++m_styleVersion;m_reuseGeometry=false;m_revision.fetch_add(1,std::memory_order_release);
     }
 private:
-    struct Entry final {vtkSmartPointer<vtkPolyData> mesh,previous;std::exception_ptr failure;std::uint64_t used=0;bool isPending=false;std::atomic<bool> cancelled{false};std::shared_ptr<std::atomic<bool>> queueToken;};
+    // source 保留未装饰批次；mesh 是当前装饰结果（无装饰时与 source 同一对象）。
+    struct Entry final {vtkSmartPointer<vtkPolyData> mesh,previous,source;std::exception_ptr failure;std::uint64_t used=0;bool isPending=false;std::atomic<bool> cancelled{false};std::shared_ptr<std::atomic<bool>> queueToken;};
     std::shared_ptr<const SpatialMeshSource> m_source;
     std::shared_ptr<ReadTaskQueue> m_queue;
     const std::size_t m_capacity;

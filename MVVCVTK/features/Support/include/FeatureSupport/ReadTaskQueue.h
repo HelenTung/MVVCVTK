@@ -18,11 +18,19 @@ public:
     std::mutex mutex;
     std::condition_variable ready;
     std::function<void()> onPending;
+    // 在途上限：显示读取单个任务只解码一个批次；上限过小时，切片视窗每帧可推进的
+    // 批次被卡在 8 个，整卷表面在切片切换时需要多帧才能追平。
+    static constexpr std::size_t maxInFlight=64;
+    bool HasCapacity()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return !m_stopping&&m_pending.size()+(m_active?1:0)<maxInFlight;
+    }
     std::shared_ptr<std::atomic<bool>> Submit(Task task)
     {
         auto token=std::make_shared<std::atomic<bool>>(false);
         {const std::lock_guard<std::mutex> lock(mutex);
-            if(m_stopping||m_pending.size()+(m_active?1:0)>=8)return {};
+            if(m_stopping||m_pending.size()+(m_active?1:0)>=maxInFlight)return {};
             m_pending.push_back({std::move(task),token});
         }
         ready.notify_one();
