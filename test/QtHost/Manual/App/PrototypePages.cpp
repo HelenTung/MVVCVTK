@@ -1294,7 +1294,7 @@ ProtoPageSpec BuildAlignmentSpec()
     auto& method = AddGroup(spec.groups, "对齐方法", WhenIs("alignment-tabs", "align"));
     auto& methods = AddField(method, "align-method", "", "modes", "SequentialPlanes");
     Options(methods, {{"SequentialPlanes", "顺序平面基准"}, {"PlaneTwoHoles", "平面与双孔"},
-        {"Rps", "参考点约束位置与方\n向（RPS）"}, {"ConstrainedBestFit", "带基准的最佳拟合"}});
+        {"Rps", "RPS 约束"}, {"ConstrainedBestFit", "带基准的最佳拟合"}});
     methods.columns = 2;
     auto& datum = AddGroup(spec.groups, "基准平面", WhenIs("alignment-tabs", "align"));
     auto& datumA = AddField(datum, "align-datum-a", "第一基准平面", "reference");
