@@ -135,9 +135,13 @@ RoiResult RoiService::SetRoiCommit(const RoiRequest& request,std::vector<DataRev
                 if (!payload) return GetFailure(RoiError::MissingInput,"Copy source is not an ROI revision.");
                 definition=payload->GetDefinition();
             } else {
-                const auto error=RoiEvaluator::GetDefinitionError(request.definition);
+                // 节点局部域的摘要由求值器按同一规则补齐；调用方只需给出范围与矩阵。
+                auto candidate=request.definition;
+                for(auto& node:candidate.nodes)for(auto& domain:node.domainConstraints)
+                    if(domain.contentDigest.empty())domain.contentDigest=RoiEvaluator::GetDomainDigest(domain);
+                const auto error=RoiEvaluator::GetDefinitionError(candidate);
                 if (error!=RoiError::None) return GetFailure(error,"ROI definition is invalid.");
-                definition=request.definition;
+                definition=std::move(candidate);
             }
             if (!creates) {
                 const auto previous=graph.view->GetData(selected->geometry);
