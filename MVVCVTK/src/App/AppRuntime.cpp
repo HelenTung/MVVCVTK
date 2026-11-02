@@ -1,4 +1,75 @@
 #include "AppRuntime.h"
+#include <vtkDataArray.h>
+#include <vtkImageData.h>
+#include <vtkPointData.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace {
+// 默认体积传递函数使用的稳健值域：直接取 min/max 会被极少数离群体素拉偏——
+// bottle 数据 96% 体素为 0、材料集中在值域 8%–33%，最大值只出现在 2 个体素上，
+// 按 min/max 生成的默认斜坡会把整个材料映射到全透明区（3D 全黑）。
+// 这里抽样估计背景峰，取其右侧第一个显著 bin 作为材料起点，按非背景样本的
+// 99.5% 分位作为材料终点；扫描量固定有上限，不随体数据规模线性增长。
+std::optional<std::array<double, 2>> GetRobustScalarRange(vtkImageData* image)
+{
+    if (!image) return std::nullopt;
+    auto* scalars = image->GetPointData()
+        ? image->GetPointData()->GetScalars() : nullptr;
+    if (!scalars) return std::nullopt;
+    const vtkIdType count = scalars->GetNumberOfTuples();
+    const int components = scalars->GetNumberOfComponents();
+    if (count <= 0 || components <= 0) return std::nullopt;
+    const vtkIdType stride = std::max<vtkIdType>(1, count / 2000000);
+    std::vector<double> sample;
+    sample.reserve(static_cast<std::size_t>(count / stride) + 1);
+    for (vtkIdType index = 0; index < count; index += stride) {
+        const double value = scalars->GetComponent(index, 0);
+        if (std::isfinite(value)) sample.push_back(value);
+    }
+    if (sample.size() < 16) return std::nullopt;
+    const auto [minIt, maxIt] = std::minmax_element(sample.begin(), sample.end());
+    const double minimum = *minIt;
+    const double maximum = *maxIt;
+    const double width = maximum - minimum;
+    if (!std::isfinite(width) || width <= 0.0) return std::nullopt;
+    constexpr int binCount = 256;
+    std::vector<std::uint64_t> histogram(binCount, 0);
+    for (const double value : sample) {
+        const int bin = std::clamp(
+            static_cast<int>((value - minimum) / width * binCount), 0, binCount - 1);
+        ++histogram[bin];
+    }
+    const int backgroundBin = static_cast<int>(
+        std::max_element(histogram.begin(), histogram.end()) - histogram.begin());
+    double materialStart = minimum + width * backgroundBin / binCount;
+    for (int bin = backgroundBin + 1; bin < binCount; ++bin) {
+        if (histogram[bin] >= histogram[backgroundBin] / 100) {
+            materialStart = minimum + width * bin / binCount;
+            break;
+        }
+    }
+    std::uint64_t materialCount = 0;
+    for (int bin = 0; bin < binCount; ++bin) {
+        if (bin != backgroundBin) materialCount += histogram[bin];
+    }
+    double materialEnd = maximum;
+    std::uint64_t accumulated = 0;
+    for (int bin = 0; bin < binCount; ++bin) {
+        if (bin == backgroundBin) continue;
+        accumulated += histogram[bin];
+        if (static_cast<long double>(accumulated)
+            >= static_cast<long double>(materialCount) * 0.995L) {
+            materialEnd = minimum + width * (bin + 1) / binCount;
+            break;
+        }
+    }
+    if (!(materialEnd > materialStart)) return std::nullopt;
+    return std::array<double, 2>{ materialStart, materialEnd };
+}
+} // namespace
 
 namespace {
 // 默认灰度映射：背景峰落到视口背景亮度，材料峰落到 80% 亮度，
@@ -3206,8 +3277,10 @@ AppRuntime::GetDefaultVolumeTransfer(
 
     double scalarRange[2] = {};
     snapshot->image->GetScalarRange(scalarRange);
-    const double rangeMin = scalarRange[0];
-    const double rangeMax = scalarRange[1];
+    // 优先使用按分布估计的稳健值域，避免孤立极大值把材料推到透明区。
+    const auto robustRange = GetRobustScalarRange(snapshot->image);
+    const double rangeMin = robustRange ? (*robustRange)[0] : scalarRange[0];
+    const double rangeMax = robustRange ? (*robustRange)[1] : scalarRange[1];
     const double rangeWidth = rangeMax - rangeMin;
     if (!std::isfinite(rangeWidth) || rangeWidth < 0.0) {
         return std::nullopt;
@@ -3239,14 +3312,13 @@ AppRuntime::GetDefaultVolumeTransfer(
         return function;
     }
 
-    // 默认传递函数：值域下段是空气/背景噪声，保持全透明；材料峰附近才升到
-    // 不透明。零不透明的折点从 0.5 推到 0.6，并让上段更早饱和，避免噪声区间
-    // 被渲染成可见的雾状颗粒。
+    // 稳健值域已经裁到材料区间，这里只需在材料内部做透明->不透明的过渡：
+    // 最暗材料接近全透明，亮部饱和，保留内部结构同时不产生雾状颗粒。
     constexpr std::array<double, 4> positions{
-        0.0, 0.6, 0.8, 0.95
+        0.0, 0.3, 0.7, 1.0
     };
     constexpr std::array<double, 4> opacities{
-        0.0, 0.0, 0.85, 1.0
+        0.0, 0.5, 0.9, 1.0
     };
     constexpr double defaultColor = 0.75;
     std::array<double, 4> scalars{};
