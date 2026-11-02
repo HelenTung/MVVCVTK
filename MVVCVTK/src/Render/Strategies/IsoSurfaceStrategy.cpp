@@ -603,23 +603,20 @@ bool IsoSurfaceStrategy::SetProduct(
     const bool isEmptySurface = !result.product->surface
         || result.product->surface->GetNumberOfPolys() <= 0;
     if (isEmptySurface) {
-        // 锚点放在输入体中心，保证位于当前相机取景内（渲染器会剔除视野外
-        // 的 prop）；尺寸取体对角线千分之一，低于一个像素且不产生可见像素。
-        double center[3] = { 0.0, 0.0, 0.0 };
-        double span = 1.0;
+        // 三个共线点（体最小角、中心、最大角）组成零面积三角形：栅格化不产生
+        // 任何像素，但 polydata 的 bounds 仍是输入体范围，ResetCamera 取景与
+        // 非空表面一致；不会拾取（actor 已 PickableOff），也不参与数据统计。
+        double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
         if (auto* image = vtkImageData::SafeDownCast(m_lastInput)) {
-            double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
             image->GetBounds(bounds);
-            for (int axis = 0; axis < 3; ++axis) {
-                center[axis] = 0.5 * (bounds[axis * 2] + bounds[axis * 2 + 1]);
-                span = std::max(span, bounds[axis * 2 + 1] - bounds[axis * 2]);
-            }
         }
-        const double size = span * 1.0e-3;
         auto points = vtkSmartPointer<vtkPoints>::New();
-        points->InsertNextPoint(center[0], center[1], center[2]);
-        points->InsertNextPoint(center[0] + size, center[1], center[2]);
-        points->InsertNextPoint(center[0], center[1] + size, center[2]);
+        points->InsertNextPoint(bounds[0], bounds[2], bounds[4]);
+        points->InsertNextPoint(
+            0.5 * (bounds[0] + bounds[1]),
+            0.5 * (bounds[2] + bounds[3]),
+            0.5 * (bounds[4] + bounds[5]));
+        points->InsertNextPoint(bounds[1], bounds[3], bounds[5]);
         auto triangles = vtkSmartPointer<vtkCellArray>::New();
         triangles->InsertNextCell(3);
         triangles->InsertCellPoint(0);
