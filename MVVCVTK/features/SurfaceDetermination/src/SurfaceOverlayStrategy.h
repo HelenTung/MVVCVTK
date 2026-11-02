@@ -4,6 +4,7 @@
 #include "Render/Support/SpatialMeshView.h"
 
 #include <vtkSmartPointer.h>
+#include <vtkWeakPointer.h>
 
 #include <array>
 
@@ -11,6 +12,7 @@ class vtkActor;
 class vtkCutter;
 class vtkPlane;
 class vtkPolyDataMapper;
+class vtkRenderer;
 
 class SurfaceOverlayStrategy final : public FeatureOverlayBase {
 public:
@@ -54,4 +56,7 @@ private:
     vtkSmartPointer<vtkPlane> m_plane;
     vtkSmartPointer<vtkPolyDataMapper> m_mapper;
     std::array<double, 3> m_normalModel{ 0.0, 0.0, 1.0 };
+    // 表面截线显示期间临时开启 FXAA；卸载时恢复渲染器原状态。
+    vtkWeakPointer<vtkRenderer> m_fxaaRenderer;
+    bool m_previousFxaa = false;
 };

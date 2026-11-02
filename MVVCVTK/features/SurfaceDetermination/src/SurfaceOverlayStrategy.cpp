@@ -31,14 +31,20 @@ bool SetNormalized(std::array<double, 3>& normal)
 
 void SetActorStyle(vtkActor& actor, bool isSlice, bool isPreview)
 {
-    actor.GetProperty()->SetColor(isPreview ? 0.15 : isSlice ? 1.0 : 0.83,
-        isPreview ? 0.85 : isSlice ? 1.0 : 0.84, isPreview ? 1.0 : isSlice ? 1.0 : 0.86);
+    // 正式表面按 VGMAX 的银灰、不透明、带柔和明暗层次显示；切片截线保持纯白。
+    actor.GetProperty()->SetColor(isPreview ? 0.15 : isSlice ? 1.0 : 0.78,
+        isPreview ? 0.85 : isSlice ? 1.0 : 0.78, isPreview ? 1.0 : isSlice ? 1.0 : 0.79);
     // 直接参考的稳定切片预览为黄色；正式轮廓仍为白色。
     if (isPreview && isSlice) actor.GetProperty()->SetColor(1.0, 1.0, 0.0);
-    actor.GetProperty()->SetOpacity(isSlice ? 1.0 : isPreview ? 0.35 : 0.92);
+    actor.GetProperty()->SetOpacity(isSlice ? 1.0 : isPreview ? 0.35 : 1.0);
     actor.GetProperty()->SetLighting(!isSlice && !isPreview);
-    actor.GetProperty()->SetAmbient(0.35);
-    actor.GetProperty()->SetDiffuse(0.65);
+    actor.GetProperty()->SetAmbient(0.30);
+    actor.GetProperty()->SetDiffuse(0.70);
+    if (!isSlice && !isPreview) {
+        // 仅正式三维网格带轻微高光，避免与体数据叠加时显得平或发白。
+        actor.GetProperty()->SetSpecular(0.12);
+        actor.GetProperty()->SetSpecularPower(18.0);
+    }
     if (isPreview && !isSlice) actor.GetProperty()->SetRepresentationToWireframe();
     actor.SetPickable(false);
 }
@@ -100,9 +106,13 @@ SurfaceSliceOverlayStrategy::SurfaceSliceOverlayStrategy(
     m_cutter->GenerateTrianglesOff();
     m_mapper->SetInputConnection(m_cutter->GetOutputPort());
     m_mapper->ScalarVisibilityOff();
+    // 截线与切片图像共面：线偏移拉向相机，避免深度竞争造成闪烁或断续。
+    m_mapper->SetResolveCoincidentTopologyToPolygonOffset();
+    m_mapper->SetRelativeCoincidentTopologyLineOffsetParameters(-1.0, -1.0);
     m_actor->SetMapper(m_mapper);
     SetActorStyle(*m_actor, true, isPreview);
-    m_actor->GetProperty()->SetLineWidth(2.0F);
+    // VGMAX 的切片截线为细线；线宽随屏幕像素，不随缩放变化。
+    m_actor->GetProperty()->SetLineWidth(1.0F);
     AttachProp(m_actor);
 }
 
@@ -122,10 +132,22 @@ void SurfaceSliceOverlayStrategy::SetDisplayCache(std::shared_ptr<FeatureInterna
 void SurfaceSliceOverlayStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
     FeatureOverlayBase::AttachRenderer(renderer);m_stream.AttachRenderer(renderer);
+    if (renderer) {
+        // 仅表面截线显示期间开启 FXAA，改善细线锯齿；卸载时恢复原设置。
+        m_previousFxaa = renderer->GetUseFXAA();
+        renderer->UseFXAAOn();
+        m_fxaaRenderer = renderer;
+    }
 }
 void SurfaceSliceOverlayStrategy::DetachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
     m_stream.DetachRenderer();FeatureOverlayBase::DetachRenderer(renderer);
+    if (auto* previous = m_fxaaRenderer.GetPointer()) {
+        if (!renderer || previous == renderer.GetPointer()) {
+            previous->SetUseFXAA(m_previousFxaa);
+            m_fxaaRenderer = nullptr;
+        }
+    }
 }
 
 void SurfaceSliceOverlayStrategy::SetOverlayState(
