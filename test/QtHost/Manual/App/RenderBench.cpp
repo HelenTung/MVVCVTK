@@ -629,8 +629,18 @@ void RunCameraScenario(BenchContext& context, const QString& mode, const QString
     Pump(400);
     if (auto* viewPanel = context.window.GetModule("View")) {
         ActionState action;
-        const bool isOk = SendAction(viewPanel, "Set",
-            QJsonObject{{"viewId", "primary-3d"}, {"mode", mode}}, action, 300000);
+        QJsonObject params{{"viewId", "primary-3d"}, {"mode", mode}};
+        if (mode == "IsoSurface") {
+            // 等值面需要有效的 iso 阈值；阈值落在灰度范围外会得到空网格，测不到真实网格代价。
+            const auto session = context.window.GetSession();
+            const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+            if (descriptor && descriptor->scalarRange[1] > descriptor->scalarRange[0]) {
+                params["iso"] = descriptor->scalarRange[0]
+                    + 0.5 * (descriptor->scalarRange[1] - descriptor->scalarRange[0]);
+            }
+            params["opacity"] = 0.8;
+        }
+        const bool isOk = SendAction(viewPanel, "Set", params, action, 300000);
         context.Note(QString("CAMERA MODE %1 ok=%2 status=%3")
             .arg(mode).arg(isOk ? 1 : 0).arg(action.status));
     }

@@ -142,7 +142,17 @@ void QtHostPump::SendRender()
     const auto session = m_session.lock();
     if (!session || m_signal->isStopped.load()) return;
     const auto now = std::chrono::steady_clock::now();
-    if (now < m_nextFrame) {
+    // 相机/控件交互期间不额外压帧：静止 33 ms 节流会把有效帧率压到约 21 fps，
+    // 即使用户输入更快也看不到更流畅的画面。交互结束后恢复静止节流。
+    const auto getIsViewInteracting = [this, &session] {
+        for (const auto& id : m_pending) {
+            const auto scene = session->GetSceneViewState({id});
+            if (scene && scene->presentation && scene->presentation->isInteracting) return true;
+        }
+        return false;
+    };
+    const bool isViewInteracting = getIsViewInteracting();
+    if (!isViewInteracting && now < m_nextFrame) {
         m_renderTimer.start(static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(m_nextFrame - now).count()) + 1);
         return;
     }
@@ -175,9 +185,10 @@ void QtHostPump::SendRender()
         s_lastFrameEndUs = frameEndUs;
     }
     ++m_renderCount;
-    // 从绘制返回时刻重新计 33 ms，避免长帧后 now 已过期造成连续无间隔重绘、饿死输入。
-    m_nextFrame = (GetInteractiveRenderOn()
-        ? std::chrono::steady_clock::now() : now) + std::chrono::milliseconds(33);
+    // 交互期不排下一帧间隔；静止期从绘制返回时刻重新计 33 ms，避免长帧后连续无间隔重绘。
+    m_nextFrame = (GetInteractiveRenderOn() && !isViewInteracting
+        ? std::chrono::steady_clock::now() : now)
+        + (isViewInteracting ? std::chrono::milliseconds(0) : std::chrono::milliseconds(33));
     bool wasRendered = false;
     for (const auto& view : result.views) {
         if (view.status == HostRenderStatus::Rendered && onViewRendered) onViewRendered(view);
