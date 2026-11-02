@@ -112,10 +112,164 @@ std::vector<std::array<double,3>> GetControlPoints(const RoiPrimitive& primitive
     vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(primitive.localToSource.data());
     vtkNew<vtkMatrix4x4> inverseView;inverseView->DeepCopy(primitive.sourceToView.data());inverseView->Invert();
     vtkNew<vtkMatrix4x4> inverseClip;inverseClip->DeepCopy(primitive.viewToClip.data());inverseClip->Invert();
+    // 基本图元的控制点：视图里直接拖这些点改尺寸/半径/高度/轴向。
+    switch(primitive.shape) {
+    case RoiShape::Box: case RoiShape::Ellipsoid:
+        for(int corner=0;corner<8;++corner){
+            const std::array<double,3> local{(corner&1)?1.:-1.,(corner&2)?1.:-1.,(corner&4)?1.:-1.};
+            points.push_back(MapRoiPoint(plane,local));
+        }
+        return points;
+    case RoiShape::Sphere:
+        for(int axis=0;axis<3;++axis)for(int sign:{ -1,1 }){auto p=primitive.origin;p[axis]+=sign*primitive.radius;points.push_back(p);}
+        return points;
+    case RoiShape::Cylinder: {
+        auto axis=primitive.normal;if(!std::all_of(axis.begin(),axis.end(),[](double v){return std::isfinite(v);}))return points;
+        const auto length=std::hypot(axis[0],axis[1],axis[2]);if(!(length>0))return points;for(auto& v:axis)v/=length;
+        double u[3]{},v[3]{};vtkMath::Perpendiculars(axis.data(),u,v,0);
+        const double half=primitive.height*.5;
+        std::array<double,3> top{},bottom{};
+        for(int k=0;k<3;++k){top[k]=primitive.origin[k]+axis[k]*half;bottom[k]=primitive.origin[k]-axis[k]*half;}
+        points.push_back(top);points.push_back(bottom);
+        for(int k=0;k<3;++k)points.push_back({top[k]+u[k]*primitive.radius});
+        for(int k=0;k<3;++k)points.push_back({bottom[k]+u[k]*primitive.radius});
+        return points;
+    }
+    case RoiShape::Cone: {
+        auto axis=primitive.normal;if(!std::all_of(axis.begin(),axis.end(),[](double v){return std::isfinite(v);}))return points;
+        const auto length=std::hypot(axis[0],axis[1],axis[2]);if(!(length>0))return points;for(auto& v:axis)v/=length;
+        double u[3]{},v[3]{};vtkMath::Perpendiculars(axis.data(),u,v,0);
+        const double half=primitive.height*.5;
+        std::array<double,3> apex{},base{};
+        for(int k=0;k<3;++k){apex[k]=primitive.origin[k]+axis[k]*half;base[k]=primitive.origin[k]-axis[k]*half;}
+        points.push_back(apex);points.push_back(base);
+        for(int k=0;k<3;++k)points.push_back({base[k]+u[k]*primitive.radius});
+        for(int k=0;k<3;++k)points.push_back({base[k]+v[k]*primitive.radius});
+        return points;
+    }
+    case RoiShape::HalfSpace: {
+        auto normal=primitive.normal;const auto length=std::hypot(normal[0],normal[1],normal[2]);
+        if(!(length>0)||!std::isfinite(length))return points;for(auto& v:normal)v/=length;
+        points.push_back(primitive.origin);
+        std::array<double,3> tip=primitive.origin;for(int k=0;k<3;++k)tip[k]+=normal[k]*std::max(1.,primitive.radius);
+        points.push_back(tip);
+        return points;
+    }
+    case RoiShape::RoundedRectangle: {
+        const auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
+        for(int corner=0;corner<4;++corner){
+            const std::array<double,3> local{(corner&1)?rounded.halfSize[0]:-rounded.halfSize[0],(corner&2)?rounded.halfSize[1]:-rounded.halfSize[1],depth};
+            points.push_back(MapRoiPoint(plane,local));
+        }
+        return points;
+    }
+    default: break;
+    }
     for(const auto& ring:primitive.contours)for(const auto& point:ring){
         if(primitive.shape==RoiShape::Contour)points.push_back(MapRoiPoint(plane,{point[0],point[1],depth}));
         else if(primitive.shape==RoiShape::ProjectedContour){const auto a=MapRoiPoint(inverseClip,{point[0],point[1],-1}),b=MapRoiPoint(inverseClip,{point[0],point[1],1});const double t=(-depth-a[2])/(b[2]-a[2]);std::array<double,3> view{};for(int k=0;k<3;++k)view[k]=a[k]+t*(b[k]-a[k]);const auto source=MapRoiPoint(inverseView,view);if(std::all_of(source.begin(),source.end(),[](double v){return std::isfinite(v);}))points.push_back(source);}
     }return points;
+}
+
+// 把被拖动的控制点写回基本图元几何；只改私有交互语义，不改请求/状态契约。
+bool MovePrimitiveControlPoint(RoiPrimitive& primitive,const std::size_t index,
+    const std::array<double,3>& point)
+{
+    const auto length=[](const std::array<double,3>& v){return std::hypot(v[0],v[1],v[2]);};
+    const auto normalized=[&](std::array<double,3> v,std::array<double,3>& out){
+        const auto size=length(v);if(!(size>1e-12)||!std::isfinite(size))return false;for(auto& value:v)value/=size;out=v;return true;};
+    if(primitive.shape==RoiShape::Box||primitive.shape==RoiShape::Ellipsoid){
+        if(index>=8)return false;
+        vtkNew<vtkMatrix4x4> matrix;matrix->DeepCopy(primitive.localToSource.data());
+        const auto corner=static_cast<int>(7-index);
+        const double local[4]{(corner&1)?1.:-1.,(corner&2)?1.:-1.,(corner&4)?1.:-1.,1.};
+        double opposite[4]{};matrix->MultiplyPoint(local,opposite);
+        std::array<std::array<double,3>,3> axes{};
+        for(int axis=0;axis<3;++axis){
+            std::array<double,3> column{primitive.localToSource[axis],primitive.localToSource[4+axis],primitive.localToSource[8+axis]};
+            if(!normalized(column,axes[axis]))return false;
+        }
+        std::array<double,3> center{};
+        for(int row=0;row<3;++row)center[row]=(point[row]+opposite[row])*.5;
+        for(int axis=0;axis<3;++axis){
+            const auto delta=(point[0]-opposite[0])*axes[axis][0]+(point[1]-opposite[1])*axes[axis][1]+(point[2]-opposite[2])*axes[axis][2];
+            const auto half=std::max(1e-6,std::abs(delta)*.5);
+            for(int row=0;row<3;++row)primitive.localToSource[row*4+axis]=axes[axis][row]*half;
+        }
+        for(int row=0;row<3;++row)primitive.localToSource[row*4+3]=center[row];
+        return true;
+    }
+    if(primitive.shape==RoiShape::Sphere){
+        if(index>=6)return false;
+        const auto radius=std::max(1e-6,std::hypot(point[0]-primitive.origin[0],point[1]-primitive.origin[1],point[2]-primitive.origin[2]));
+        primitive.radius=radius;return true;
+    }
+    if(primitive.shape==RoiShape::Cylinder||primitive.shape==RoiShape::Cone){
+        std::array<double,3> axis{};
+        if(!normalized(primitive.normal,axis))return false;
+        const auto half=primitive.height*.5;
+        std::array<double,3> top{},bottom{};
+        for(int k=0;k<3;++k){top[k]=primitive.origin[k]+axis[k]*half;bottom[k]=primitive.origin[k]-axis[k]*half;}
+        if(primitive.shape==RoiShape::Cylinder){
+            if(index==0||index==1){
+                std::array<double,3> anchor=index==0?bottom:top;
+                std::array<double,3> direction{};
+                for(int k=0;k<3;++k)direction[k]=point[k]-anchor[k];
+                std::array<double,3> next{};if(!normalized(direction,next))return false;
+                primitive.height=std::max(1e-6,length(direction));primitive.normal=next;
+                for(int k=0;k<3;++k)primitive.origin[k]=(point[k]+anchor[k])*.5;
+                return true;
+            }
+            if(index>=2&&index<4){
+                std::array<double,3> offset{};for(int k=0;k<3;++k)offset[k]=point[k]-primitive.origin[k];
+                const auto axial=offset[0]*axis[0]+offset[1]*axis[1]+offset[2]*axis[2];
+                std::array<double,3> radial{};for(int k=0;k<3;++k)radial[k]=offset[k]-axial*axis[k];
+                primitive.radius=std::max(1e-6,length(radial));return true;
+            }
+            return false;
+        }
+        // Cone：0 顶点、1 底面中心、2/3 底面径向点。
+        if(index==0){
+            std::array<double,3> direction{};for(int k=0;k<3;++k)direction[k]=point[k]-bottom[k];
+            std::array<double,3> next{};if(!normalized(direction,next))return false;
+            primitive.height=std::max(1e-6,length(direction));primitive.normal=next;
+            for(int k=0;k<3;++k)primitive.origin[k]=bottom[k]+next[k]*primitive.height*.5;
+            return true;
+        }
+        if(index==1){
+            std::array<double,3> direction{};for(int k=0;k<3;++k)direction[k]=top[k]-point[k];
+            std::array<double,3> next{};if(!normalized(direction,next))return false;
+            primitive.height=std::max(1e-6,length(direction));primitive.normal=next;
+            for(int k=0;k<3;++k)primitive.origin[k]=point[k]+next[k]*primitive.height*.5;
+            return true;
+        }
+        if(index>=2&&index<4){
+            std::array<double,3> offset{};for(int k=0;k<3;++k)offset[k]=point[k]-bottom[k];
+            const auto axial=offset[0]*axis[0]+offset[1]*axis[1]+offset[2]*axis[2];
+            std::array<double,3> radial{};for(int k=0;k<3;++k)radial[k]=offset[k]-axial*axis[k];
+            primitive.radius=std::max(1e-6,length(radial));return true;
+        }
+        return false;
+    }
+    if(primitive.shape==RoiShape::HalfSpace){
+        if(index==0){primitive.origin=point;return true;}
+        if(index==1){
+            std::array<double,3> direction{};for(int k=0;k<3;++k)direction[k]=point[k]-primitive.origin[k];
+            std::array<double,3> next{};if(!normalized(direction,next))return false;
+            primitive.normal=next;return true;
+        }
+        return false;
+    }
+    if(primitive.shape==RoiShape::RoundedRectangle){
+        if(index>=4)return false;
+        vtkNew<vtkMatrix4x4> matrix;matrix->DeepCopy(primitive.localToSource.data());
+        vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(matrix);inverse->Invert();
+        const auto local=MapRoiPoint(inverse,point);
+        auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
+        rounded.halfSize={std::max(1e-6,std::abs(local[0])),std::max(1e-6,std::abs(local[1]))};
+        primitive.roundedRectangle=rounded;return true;
+    }
+    return false;
 }
 
 RoiSparse::Domain GetSparseDomain(const DataSnapshot& source){
@@ -1409,7 +1563,30 @@ public:
             if(edits){
                 m_drawPrimitive=m_tool;const auto controls=GetControlPoints(m_tool);double best=144.;m_controlIndex=SIZE_MAX;
                 for(std::size_t i=0;i<controls.size();++i){vtkNew<vtkMatrix4x4> display;display->DeepCopy(matrix->data());const auto p=MapPoint(display,controls[i]);input->renderer->SetWorldPoint(p[0],p[1],p[2],1);input->renderer->WorldToDisplay();const auto* q=input->renderer->GetDisplayPoint();const double distance=(q[0]-event.x)*(q[0]-event.x)+(q[1]-event.y)*(q[1]-event.y);if(distance<best){best=distance;m_controlIndex=i;}}
-                if(m_controlIndex==SIZE_MAX){CancelDrawing(false);return {};}
+                // Ctrl+点击控制点：删除该点（轮廓环保持至少 3 点，笔刷保持至少 1 点）。
+                if(m_controlIndex!=SIZE_MAX && event.isCtrlDown
+                    && (m_tool.shape==RoiShape::Brush||m_tool.shape==RoiShape::Contour||m_tool.shape==RoiShape::ProjectedContour)){
+                    if(m_tool.shape==RoiShape::Brush){if(m_drawPrimitive.path.size()>1)m_drawPrimitive.path.erase(m_drawPrimitive.path.begin()+static_cast<std::ptrdiff_t>(m_controlIndex));}
+                    else{std::size_t index=m_controlIndex;for(auto it=m_drawPrimitive.contours.begin();it!=m_drawPrimitive.contours.end();++it){if(index<it->size()){if(it->size()>3)it->erase(it->begin()+static_cast<std::ptrdiff_t>(index));else if(m_drawPrimitive.contours.size()>1)m_drawPrimitive.contours.erase(it);break;}index-=it->size();}}
+                    auto definition=m_drawStart;definition.nodes[m_toolNodeIndex].primitive=m_drawPrimitive;
+                    if(SetDefinition(std::move(definition))==RoiError::None){m_tool=m_drawPrimitive;SetHistory();}
+                    CancelDrawing(false);return {true,true,true};
+                }
+                if(m_controlIndex==SIZE_MAX){
+                    // 空白处按下：轮廓/笔刷加点；基本图元只拖已有控制点。
+                    const auto newPoint=GetDrawingPoint(event,*input);
+                    if(!newPoint){CancelDrawing(false);return {};}
+                    if(m_tool.shape==RoiShape::Brush){
+                        m_drawPrimitive.path.push_back(*newPoint);
+                        m_controlIndex=m_drawPrimitive.path.size()-1;
+                    }else if(m_tool.shape==RoiShape::Contour){
+                        vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawPrimitive.localToSource.data());inverse->Invert();
+                        const auto local=MapPoint(inverse,*newPoint);
+                        if(m_drawPrimitive.contours.empty())m_drawPrimitive.contours.emplace_back();
+                        m_drawPrimitive.contours.front().push_back({local[0],local[1]});
+                        m_controlIndex=controls.size();
+                    }else{CancelDrawing(false);return {};}
+                }
                 if(m_tool.shape==RoiShape::ProjectedContour){vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_tool.sourceToView.data());inverse->Invert();m_drawPlane.origin=MapPoint(inverse,{0,0,-(m_tool.depth[0]+m_tool.depth[1])*.5*std::hypot(m_tool.sourceToView[8],m_tool.sourceToView[9],m_tool.sourceToView[10])});m_drawPlane.normal={m_tool.sourceToView[8],m_tool.sourceToView[9],m_tool.sourceToView[10]};}
                 else{m_drawPlane.origin={m_tool.localToSource[3],m_tool.localToSource[7],m_tool.localToSource[11]};m_drawPlane.normal={m_tool.localToSource[2],m_tool.localToSource[6],m_tool.localToSource[10]};}
                 m_drawPlaneMatrix=m_drawPrimitive.localToSource;
@@ -1441,10 +1618,13 @@ public:
             const auto point=GetDrawingPoint(event,*input);
             if(point){
                 if(edits){
+                    const bool movedPrimitive=MovePrimitiveControlPoint(m_drawPrimitive,m_controlIndex,*point);
+                    if(!movedPrimitive){
                     if(m_drawPrimitive.shape==RoiShape::Brush)m_drawPrimitive.path[m_controlIndex]=*point;
                     else{std::array<double,2> value{};if(m_drawPrimitive.shape==RoiShape::Contour){vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawPrimitive.localToSource.data());inverse->Invert();const auto local=MapPoint(inverse,*point);value={local[0],local[1]};}
                         else{vtkNew<vtkMatrix4x4> view;view->DeepCopy(m_drawPrimitive.sourceToView.data());const auto p=MapPoint(view,*point);vtkNew<vtkMatrix4x4> clip;clip->DeepCopy(m_drawPrimitive.viewToClip.data());const auto q=MapPoint(clip,p);value={q[0],q[1]};}
                         auto index=m_controlIndex;for(auto& ring:m_drawPrimitive.contours){if(index<ring.size()){ring[index]=value;break;}index-=ring.size();}
+                    }
                     }
                     auto definition=m_drawStart;definition.nodes[m_toolNodeIndex].primitive=m_drawPrimitive;m_state.error=SetDefinition(std::move(definition));if(m_state.error==RoiError::None)m_tool=m_drawPrimitive;
                 }else if(*m_drawing==RoiDrawingMode::Seed){
