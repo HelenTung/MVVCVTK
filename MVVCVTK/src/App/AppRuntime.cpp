@@ -2874,9 +2874,11 @@ DataStageStatus AppRuntime::StartDataStage(
             || stage.oldSnapshot->data->self != snapshot->data->self)) {
         const auto effectState =
             stage.oldStrategy->GetRenderEffectState();
-        if (effectState.status == RenderEffectStatus::Staged
-            || effectState.status == RenderEffectStatus::Ready) {
-            // 旧输入上的正式 effect 事务尚未结束，只能等待，不能冻结为永久失败。
+        // 只等待“已渲染、待提交”的 effect 事务：它下一帧就会推进。
+        // 尚未渲染的 Staged 事务在换源期间拿不到帧（Pending 的数据阶段不做绘制），
+        // 继续等待会与绘制互锁；让换源完成，effect 随新策略重建 binding。
+        if (effectState.status == RenderEffectStatus::Ready
+            && effectState.stagedRevision != 0) {
             return DataStageStatus::Preparing;
         }
     }
