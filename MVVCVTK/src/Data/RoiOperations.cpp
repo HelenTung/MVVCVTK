@@ -1351,8 +1351,8 @@ GrowRuns GetSourceRowRuns(const GrowRowSource& source,std::int64_t y,std::int64_
 }
 struct GrowRow final {
     std::int64_t y=0,z=0;bool built=false;
+    std::uint32_t runBase=0;
     GrowRuns accepted;
-    std::vector<std::uint8_t> reached;
 };
 void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& request,const RoiThresholdParams& params,
     const GrowSpanSources& sources,const Index& start,const std::array<double,3>& seed,long double tolerance,Cells& result){
@@ -1419,7 +1419,6 @@ void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& reque
                         if(currentLast+1==x)currentLast=x;
                         else{if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});currentFirst=x;currentLast=x;}}
                     if(currentLast>=currentFirst)row.accepted.push_back({currentFirst,currentLast});}
-                row.reached.assign(row.accepted.size(),0);
             }
         });
         slabBuilt[slabIndex]=1;
@@ -1429,41 +1428,82 @@ void GrowByRows(const ImageGrid3DPayload& image,const RoiOperationRequest& reque
         const std::size_t slabIndex=std::size_t((z-az0)/slabLayers);
         if(!slabBuilt[slabIndex])buildSlab(slabIndex);
         return &slabs[slabIndex][std::size_t((z-az0)%slabLayers)*rowStride+std::size_t(y-ay0)];};
-    struct Pending final {std::int64_t y,z;std::uint32_t run;};
-    std::deque<Pending> queue;
-    const auto seedRun=[&](std::int64_t y,std::int64_t z,std::int64_t x){
-        if(y<gy0||y>gy1||z<gz0||z>gz1)return;
-        auto* row=rowAt(y,z);if(!row)return;
-        for(std::uint32_t j=0;j<row->accepted.size();++j){
-            const auto& run=row->accepted[j];
-            if(run.first<=x && x<=run.second && !row->reached[j]){row->reached[j]=1;queue.push_back({y,z,j});}}};
-    // Seed neighbours seed the run frontier exactly as the per-voxel BFS would.
-    for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
-        if(!dx&&!dy&&!dz)continue;
-        if(!full && std::abs(dx)+std::abs(dy)+std::abs(dz)!=1)continue;
-        seedRun(start[1]+dy,start[2]+dz,start[0]+dx);}
-    std::size_t pops=0;
-    while(!queue.empty()){
-        if(!(++pops%1024))CheckCancel(request);
-        const auto pending=queue.front();queue.pop_front();
-        auto* home=rowAt(pending.y,pending.z);if(!home)continue;
-        const auto a=home->accepted[pending.run].first,b=home->accepted[pending.run].second;
-        for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy){
-            if(!dy&&!dz)continue;
-            if(!full && std::abs(dy)+std::abs(dz)!=1)continue;
-            const auto y=pending.y+dy,z=pending.z+dz;
-            if(y<gy0||y>gy1||z<gz0||z>gz1)continue;
-            auto* row=rowAt(y,z);if(!row)continue;
-            const auto margin=full?1:0;
-            for(std::uint32_t j=0;j<row->accepted.size();++j){
-                const auto& run=row->accepted[j];
-                if(a<=run.second+margin && run.first<=b+margin && !row->reached[j]){row->reached[j]=1;queue.push_back({y,z,j});}}}}
-    for(std::size_t slabIndex=0;slabIndex<slabCount;++slabIndex){
-        if(!slabBuilt[slabIndex])continue;
-        for(const auto& row:slabs[slabIndex]){
-            if(!row.built)continue;
-            for(std::uint32_t j=0;j<row.accepted.size();++j)if(row.reached[j]){
-                const auto& run=row.accepted[j];result.InsertRun({run.first,row.y,row.z},run.second);}}}
+    // 全量构建行条块：后续并查集只读 accepted run；行扫描本身已按 z 并行。
+    for(std::size_t slabIndex=0;slabIndex<slabCount;++slabIndex)buildSlab(slabIndex);
+    std::size_t runCount=0;
+    for(std::int64_t z=az0;z<=az1;++z)for(std::int64_t y=ay0;y<=ay1;++y){
+        auto* row=rowAt(y,z);if(!row)continue;
+        row->runBase=static_cast<std::uint32_t>(runCount);
+        runCount+=row->accepted.size();
+    }
+    Require(runCount<=std::size_t(std::numeric_limits<std::uint32_t>::max()),RoiError::TooLarge,"ROI grow run count exceeds parallel index range.");
+    const auto totalRuns=static_cast<std::uint32_t>(runCount);
+    // 每个 accepted run 是一个节点；相邻行/相邻 z 层的 run 只要区间相交（26 邻接再加 1 体素裕量）
+    // 就属于同一连通分量。并查集只做集合合并，最终取种子邻居所在分量，与串行 BFS 的可达集合一致。
+    if(totalRuns>0){
+        std::vector<std::atomic<std::uint32_t>> parent(totalRuns),rank(totalRuns);
+        for(std::uint32_t i=0;i<totalRuns;++i){parent[i].store(i,std::memory_order_relaxed);rank[i].store(1,std::memory_order_relaxed);}
+        const auto findRoot=[&](std::uint32_t i){
+            for(;;){
+                std::uint32_t p=parent[i].load(std::memory_order_relaxed);
+                if(p==i)return i;
+                const std::uint32_t gp=parent[p].load(std::memory_order_relaxed);
+                if(gp==p)return p;
+                parent[i].compare_exchange_weak(p,gp,std::memory_order_relaxed);}};
+        const auto unite=[&](std::uint32_t a,std::uint32_t b){
+            for(;;){
+                a=findRoot(a);b=findRoot(b);if(a==b)return;
+                std::uint32_t ra=rank[a].load(std::memory_order_relaxed),rb=rank[b].load(std::memory_order_relaxed);
+                if(ra<rb || (ra==rb && a>b)){std::swap(a,b);std::swap(ra,rb);}
+                std::uint32_t expected=b;
+                if(parent[b].compare_exchange_weak(expected,a,std::memory_order_relaxed)){
+                    rank[a].fetch_add(rb,std::memory_order_relaxed);return;}}};
+        const auto margin=full?std::int64_t(1):std::int64_t(0);
+        const auto uniteRows=[&](const GrowRow& a,const GrowRow& b){
+            std::size_t i=0,j=0;
+            while(i<a.accepted.size() && j<b.accepted.size()){
+                const auto& ra=a.accepted[i];const auto& rb=b.accepted[j];
+                if(ra.second+margin<rb.first){++i;continue;}
+                if(rb.second+margin<ra.first){++j;continue;}
+                unite(a.runBase+std::uint32_t(i),b.runBase+std::uint32_t(j));
+                if(ra.second<rb.second)++i;else if(rb.second<ra.second)++j;else{++i;++j;}}};
+        // 同一 z 内相邻 y 行。
+        RunParallelSlices(request,az0,az1,16,[&](std::int64_t z,const RoiOperationRequest& check,std::size_t){
+            for(std::int64_t y=ay0;y<ay1;++y){CheckCancelThrottled(check);
+                auto* a=rowAt(y,z);auto* b=rowAt(y+1,z);if(a&&b)uniteRows(*a,*b);}});
+        // z 与 z+1 之间：Faces 只允许 dy=0，Full 允许 dy=-1/0/1。
+        if(az1>az0)RunParallelSlices(request,az0,az1-1,16,[&](std::int64_t z,const RoiOperationRequest& check,std::size_t){
+            for(std::int64_t y=ay0;y<=ay1;++y)for(int dy=-1;dy<=1;++dy){
+                if(!full && dy!=0)continue;
+                const auto ny=y+dy;if(ny<ay0||ny>ay1)continue;CheckCancelThrottled(check);
+                auto* a=rowAt(y,z);auto* b=rowAt(ny,z+1);if(a&&b)uniteRows(*a,*b);}});
+        // 种子邻居的 run 所在分量与串行 BFS 的初始 frontier 完全相同。
+        std::vector<std::uint32_t> seedRoots;
+        const auto seedRun=[&](std::int64_t y,std::int64_t z,std::int64_t x){
+            if(y<gy0||y>gy1||z<gz0||z>gz1)return;
+            auto* row=rowAt(y,z);if(!row)return;
+            const auto it=std::upper_bound(row->accepted.begin(),row->accepted.end(),x,
+                [](std::int64_t value,const auto& run){return value<run.first;});
+            if(it==row->accepted.begin())return;
+            const auto run=std::prev(it);
+            if(x<run->first||x>run->second)return;
+            const auto root=findRoot(row->runBase+std::uint32_t(std::distance(row->accepted.begin(),run)));
+            if(std::find(seedRoots.begin(),seedRoots.end(),root)==seedRoots.end())seedRoots.push_back(root);};
+        for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+            if(!dx&&!dy&&!dz)continue;
+            if(!full && std::abs(dx)+std::abs(dy)+std::abs(dz)!=1)continue;
+            seedRun(start[1]+dy,start[2]+dz,start[0]+dx);}
+        if(!seedRoots.empty()){
+            const auto inSeed=[&](std::uint32_t root){
+                return std::find(seedRoots.begin(),seedRoots.end(),root)!=seedRoots.end();};
+            std::size_t rows=0;
+            for(std::int64_t z=az0;z<=az1;++z)for(std::int64_t y=ay0;y<=ay1;++y){
+                if(!(rows++&1023))CheckCancel(request);
+                auto* row=rowAt(y,z);if(!row)continue;
+                for(std::uint32_t j=0;j<row->accepted.size();++j){
+                    if(!inSeed(findRoot(row->runBase+j)))continue;
+                    const auto& run=row->accepted[j];result.InsertRun({run.first,row->y,row->z},run.second);}}}
+    }
     // The seed is always a member once allowed(start) passed, even when its own
     // gray is outside the band; inserting it also merges it with adjacent runs.
     result.InsertRun(start,start[0]);
