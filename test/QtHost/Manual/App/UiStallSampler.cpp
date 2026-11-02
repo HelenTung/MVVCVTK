@@ -88,13 +88,16 @@ private:
             }
             if (isReported) continue;
             isReported = true;
-            if (SuspendThread(thread) == static_cast<DWORD>(-1)) continue;
+            // 只在挂起窗口内取上下文，立刻恢复；符号解析放在恢复之后，
+            // 避免被挂起的 UI 线程正持有加载器锁时与 SymFromAddr 互相等待。
             CONTEXT context{};
             context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-            if (GetThreadContext(thread, &context)) {
-                DumpStack(thread, context, ageUs / 1000.0);
+            bool hasContext = false;
+            if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+                hasContext = GetThreadContext(thread, &context) != 0;
+                ResumeThread(thread);
             }
-            ResumeThread(thread);
+            if (hasContext) DumpStack(thread, context, ageUs / 1000.0);
         }
         CloseHandle(thread);
         SymCleanup(GetCurrentProcess());
