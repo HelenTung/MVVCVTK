@@ -1794,8 +1794,9 @@ void PrototypePage::UpdateFooterState()
     // 裁切：确认按钮只在预览节点生成后可用，保存 ROI 只在结果发布后可用。
     if (m_spec.id == "crop") {
         if (auto* item = m_footerButtons.value("crop-preview")) {
-            item->setEnabled(!m_cropPreviewing);
-            item->setToolTip(m_cropPreviewing ? QString("正在创建裁切预览…") : QString());
+            item->setEnabled(!m_cropPreviewing && m_cropWarmDone);
+            item->setToolTip(m_cropPreviewing ? QString("正在创建裁切预览…")
+                : (m_cropWarmDone ? QString() : QString("正在准备裁切文档…")));
         }
         if (auto* item = m_footerButtons.value("crop-build")) {
             item->setEnabled(m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
@@ -2270,6 +2271,9 @@ bool PrototypePage::SendCropPreview()
     // 置灰并自动重试，避免把一次“未就绪”当成终态。
     if (m_cropPreviewing) return false;
     m_cropPreviewing = true;
+    // 预览链总耗时（点击→文档→追加→提交完成）按阶段输出，定位首次预览的冷启动开销。
+    auto previewClock = std::make_shared<QElapsedTimer>();
+    previewClock->start();
     const int generation = m_cropPreviewGeneration;
     UpdateFooterState();
     const auto busy = [](const QString& message) {
@@ -2281,15 +2285,16 @@ bool PrototypePage::SendCropPreview()
     };
     auto startGate = std::make_shared<CropRetryGate>();
     auto tryStart = std::make_shared<std::function<void()>>();
-    *tryStart = [this, shape, removal, exact, generation, startGate, tryStart, busy, stopPreview] {
+    *tryStart = [this, shape, removal, exact, generation, startTries, tryStart, busy, stopPreview, previewClock] {
         if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
         try {
             m_panel->SendAction("Start", QJsonObject{{"shape", shape}, {"removalMode", removal}},
-                [this, exact, generation, startGate, tryStart, busy, stopPreview](const QString& status, const QJsonObject& result) {
+                [this, exact, generation, tryStart, busy, stopPreview, previewClock](const QString& status, const QJsonObject& result) {
                 if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                 std::cout<<"CROP_START status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()
-                         <<" failureReason="<<result.value("failureReason").toInt()<<std::endl;
+                         <<" failureReason="<<result.value("failureReason").toInt()
+                         <<" ms="<<previewClock->elapsed()<<std::endl;
                 if (status != "Succeeded") {
                     const auto message = result.value("message").toString();
                     if (busy(message)) {
@@ -2305,12 +2310,14 @@ bool PrototypePage::SendCropPreview()
                 if (!m_panel) return;
                 auto appendGate = std::make_shared<CropRetryGate>();
                 auto tryAppend = std::make_shared<std::function<void()>>();
-                *tryAppend = [this, exact, generation, appendGate, tryAppend, busy, stopPreview] {
+                *tryAppend = [this, exact, generation, appendTries, tryAppend, busy, stopPreview, previewClock] {
                     if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                     try {
                         m_panel->SendAction("AppendExact", exact,
-                            [this, generation, appendGate, tryAppend, busy, stopPreview](const QString& appendStatus, const QJsonObject& appendResult) {
+                            [this, generation, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
                             if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
+                            std::cout<<"CROP_APPEND_DONE status="<<appendStatus.toStdString()
+                                     <<" ms="<<previewClock->elapsed()<<std::endl;
                             if (appendStatus != "Succeeded") {
                                 const auto message = appendResult.value("message").toString();
                                 std::cout<<"CROP_APPEND status="<<appendStatus.toStdString()
@@ -4441,13 +4448,9 @@ void PrototypePage::showEvent(QShowEvent* event)
         auto tryWarm = std::make_shared<std::function<void()>>();
         *tryWarm = [this, tries, tryWarm] {
             if (!m_panel || ++*tries > 60) {
-                // 放弃预热也放行排队的预览点击，退回原有“创建失败再重试”的路径。
+                // 放弃预热也要解除禁用，让预览走原有“创建失败再重试”的路径。
                 m_cropWarmDone = true;
                 UpdateFooterState();
-                if (m_cropPreviewWarmPending) {
-                    m_cropPreviewWarmPending = false;
-                    SendCropPreview();
-                }
                 return;
             }
             try {

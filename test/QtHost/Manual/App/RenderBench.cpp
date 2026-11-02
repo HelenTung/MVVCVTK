@@ -405,6 +405,16 @@ void RunPagePreview(BenchContext& context, const QString& shape)
     Pump(150);
 
     const QString scenario = "preview-" + shape.toLower();
+    // 页面在裁切文档就绪前禁用预览按钮；先等按钮可用，等价于用户在页面可用后
+    // 才点第一次预览，测到的就是预览链本身而不是页面初始化。
+    if (auto* preview = context.window.findChild<QPushButton*>("crop-preview");
+        preview && !preview->isEnabled()) {
+        const bool isEnabled = WaitUntil([&context] {
+            auto* button = context.window.findChild<QPushButton*>("crop-preview");
+            return button && button->isEnabled();
+        }, 120000);
+        context.Note(QString("PREVIEW READY enabled=%1").arg(isEnabled ? 1 : 0));
+    }
     for (int repeat = 1; repeat <= context.previewRepeats; ++repeat) {
         auto* preview = context.window.findChild<QPushButton*>("crop-preview");
         if (!preview || !preview->isEnabled()) {
