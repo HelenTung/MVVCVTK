@@ -302,7 +302,7 @@ void CheckWorkbenchV1(TestWindow& window)
         Require(!form->GetField("operands")->isHidden() && form->GetField("radius")->isHidden(),"difference offers operands without unrelated morphology parameters");
         auto* primary=roi->findChild<QPushButton*>("businessPrimary");auto* scroll=roi->findChild<QScrollArea*>("operationScroll");
         Require(primary->parentWidget()->objectName()=="businessCommandFooter" && !scroll->isAncestorOf(primary),"ROI save remains outside the parameter scroller");
-        const auto footerHeight=primary->parentWidget()->height();auto* hidden=roi->findChild<QWidget*>("commands_SurfaceInterior");
+        const auto footerHeight=primary->parentWidget()->height();auto* hidden=roi->findChild<QWidget*>("commands_Transform");
         Require(hidden && hidden->isHidden(),"the command height regression uses an existing hidden mode");
         hidden->setMinimumHeight(1200);QCoreApplication::processEvents();
         Require(primary->parentWidget()->height()==footerHeight && scroll->height()>=100,"a hidden command page cannot reserve footer height or crush the parameter area");

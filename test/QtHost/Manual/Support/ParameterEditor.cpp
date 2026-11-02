@@ -404,8 +404,6 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         if(key=="crackBounds")return action=="Crack" && enabled("limitCrackBox");
         if(key=="domainRoi")return action=="Invert";
         if(key=="sourceToTarget" || key=="rasterize" || key=="targetSource")return action=="Transform";
-        if(key=="mesh" || key=="meshToSource")return action=="SurfaceInterior" || action=="SurfaceLayer";
-        if(key=="inwardMM" || key=="outwardMM" || key=="hasOrientation")return action=="SurfaceLayer";
     }
     if (m_key.isEmpty() && m_module == "Surface" && key == "seedModelPoint") {
         const auto selection = m_fields.find("componentSelection");

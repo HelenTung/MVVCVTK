@@ -947,7 +947,7 @@ void ModulePanel::RefreshWorkflow()
 QString ModulePanel::GetActionGroup(const QString& action) const
 {
     if(m_name=="Roi") {
-        if(action=="Begin" || action.startsWith("Draw") || QStringList{"PickSeed","Threshold","Grow","SurfaceInterior","SurfaceLayer","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack"}.contains(action))return "创建";
+        if(action=="Begin" || action.startsWith("Draw") || QStringList{"PickSeed","Threshold","Grow","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack"}.contains(action))return "创建";
         if(QStringList{"SetDraft","Edit","EditControlPoint","EndDrawing","ApplySelection","Undo","Redo"}.contains(action))return "编辑";
         if(QStringList{"SetMetadata","Copy","Visibility","Remove","OpenCrop","OpenGap"}.contains(action))return "管理";
         if(action=="SetPresentation")return "显示";

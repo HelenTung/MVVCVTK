@@ -481,7 +481,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& family = AddField(operation, "roi-family", "运算类型", "modes", "set");
     Options(family, {{"set", "集合运算"}, {"morphology", "形态学"}, {"components", "分量处理"},
         {"threshold", "灰度选区"}, {"grow", "连通生长"}, {"adaptive", "自适应选区"},
-        {"crack", "暗裂纹"}, {"invert", "反选"}, {"transform", "变换"}, {"surface", "表面内部/薄层"}});
+        {"crack", "暗裂纹"}, {"invert", "反选"}, {"transform", "变换"}});
     family.columns = 5;
     auto& setOperation = AddField(operation, "roi-set-operation", "集合运算", "modes", "union");
     Options(setOperation, {{"union", "并集"}, {"intersection", "交集"}, {"difference", "差集"},
@@ -705,29 +705,6 @@ ProtoPageSpec BuildRoiSpec()
     transformTarget.when = transformWhen;
     auto& transformRasterize = AddField(operation, "roi-transform-rasterize", "显式按目标网格重采样", "check", "false");
     transformRasterize.when = transformWhen;
-    const auto surfaceWhen = WhenIs("roi-family", "surface");
-    auto& surfaceOperation = AddField(operation, "roi-surface-operation", "表面方式", "modes", "SurfaceInterior");
-    Options(surfaceOperation, {{"SurfaceInterior", "闭合表面内部"}, {"SurfaceLayer", "表面薄层"}});
-    surfaceOperation.columns = 2;
-    surfaceOperation.when = surfaceWhen;
-    auto& surfaceMesh = AddField(operation, "roi-surface-mesh", "网格", "reference");
-    surfaceMesh.placeholder = "选择正式表面网格";
-    surfaceMesh.kinds = "mesh";
-    surfaceMesh.trailingButton = "从场景选取";
-    surfaceMesh.trailingAction = "pickReference";
-    surfaceMesh.trailingConstant = "roi-surface-mesh";
-    surfaceMesh.when = surfaceWhen;
-    auto& surfaceMeshToSource = AddField(operation, "roi-surface-mesh-to-source", "网格到源 4 × 4", "matrix",
-        "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
-    surfaceMeshToSource.matrixCount = 16;
-    surfaceMeshToSource.when = surfaceWhen;
-    const auto surfaceLayerWhen = QJsonObject{{"roi-family", "surface"}, {"roi-surface-operation", "SurfaceLayer"}};
-    auto& surfaceInward = AddField(operation, "roi-surface-inward", "向内厚度 / mm", "text", "0");
-    surfaceInward.when = surfaceLayerWhen;
-    auto& surfaceOutward = AddField(operation, "roi-surface-outward", "向外厚度 / mm", "text", "1");
-    surfaceOutward.when = surfaceLayerWhen;
-    auto& surfaceOrientation = AddField(operation, "roi-surface-orientation", "按内外侧分别取薄层", "check", "false");
-    surfaceOrientation.when = surfaceLayerWhen;
     // 区域显示：独立体渲染开关/颜色/采样不透明度与边界显示方式。
     const auto displayWhen = WhenIs("roi-task", "display");
     auto& displayGroup = AddGroup(spec.groups, "区域显示", displayWhen);
