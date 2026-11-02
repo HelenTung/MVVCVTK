@@ -973,41 +973,6 @@ Cells ApplyMorph(const Cells& cells,const std::vector<Cells::Span>& kernel,const
     if(plan.valid){Cells output;if(MorphEdt(cells,plan,dilate,clipDilate,grid,request,output,scratch))return output;}
     return Morph(cells,kernel,dilate,request);
 }
-// 只改变连通域提取期间的消费索引，区间数组保持有序且不搬移。
-class ComponentRuns final {
-    struct Row final {
-        Cells::Runs runs;std::vector<std::size_t> next;std::size_t remaining;
-        explicit Row(Cells::Runs values):runs(std::move(values)),next(runs.size()+1),remaining(runs.size()) {
-            std::iota(next.begin(),next.end(),std::size_t{0});
-        }
-        std::size_t Find(std::size_t index) {
-            auto root=index;
-            while(next[root]!=root){MVVCVTK_ROI_COUNT(componentSuccessorSteps,1);root=next[root];}
-            while(next[index]!=index){const auto following=next[index];next[index]=root;index=following;
-                MVVCVTK_ROI_COUNT(componentSuccessorSteps,1);}
-            return root;
-        }
-    };
-    std::map<std::array<std::int64_t,2>,Row> m_rows;
-public:
-    explicit ComponentRuns(Cells cells) {
-        for(auto& row:std::move(cells).ReleaseRows())m_rows.emplace(row.first,Row(std::move(row.second)));
-    }
-    bool empty()const{return m_rows.empty();}
-    Index First(){auto& row=*m_rows.begin();const auto index=row.second.Find(0);return {row.second.runs[index].first,row.first[0],row.first[1]};}
-    std::optional<Cells::Span> TakeRun(const std::array<std::int64_t,2>& key,std::int64_t low,std::int64_t high) {
-        const auto found=m_rows.find(key);if(found==m_rows.end())return {};
-        auto& row=found->second;
-        const auto first=std::lower_bound(row.runs.begin(),row.runs.end(),low,[](const auto& run,std::int64_t x){
-            MVVCVTK_ROI_COUNT(componentComparisons,1);return run.second<x;});
-        const auto index=row.Find(static_cast<std::size_t>(first-row.runs.begin()));
-        if(index==row.runs.size() || row.runs[index].first>high)return {};
-        const auto run=row.runs[index];const Cells::Span result{{run.first,key[0],key[1]},run.second};
-        row.next[index]=row.Find(index+1);MVVCVTK_ROI_COUNT(componentConsumedRuns,1);
-        if(!--row.remaining)m_rows.erase(found); // 整行已消费，立即释放区间和跳转索引。
-        return result;
-    }
-};
 Cells ClipSourceDomain(const Cells& cells,const ImageGrid3DPayload& image,const RoiOperationRequest& request) {
     Cells result;const auto& grid=image.GetGeometry();const auto mask=image.GetValidityMask();
     const auto check=[&]{MVVCVTK_ROI_COUNT(clipCheckpoints,1);CheckCancel(request);};
