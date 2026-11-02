@@ -13,6 +13,8 @@
 #include "Algorithms/CropAlgorithm.h"
 
 #include "Data/DataPayloads.h"
+#include "Data/VtkDataBridge.h"
+#include "Host/TrustedDataPort.h"
 
 #include <vtkDataArray.h>
 #include <vtkFloatArray.h>
@@ -241,6 +243,23 @@ int RunCropAlgorithmBenchmark(int argc, char* argv[])
 
     const auto cases = BuildBenchCases(width, height, depth);
     const auto sourceRevision = GetBenchRevision();
+    auto sourceRevisionData = std::make_shared<const DataRevision>(DataRevision{
+        sourceRevision, DataTypes::imageGrid3D, {}, sourcePayload,
+        std::nullopt, {}, {}, DataLifetimePolicy::OwnerRetirement });
+    auto sourceView = std::make_shared<VtkImageGridView>();
+    sourceView->data = sourceRevisionData;
+    sourceView->image = image;
+    // 一次性测量与 GetResult 内部相同的 648 MB mask 零初始化成本。
+    double maskZeroMs = 0.0;
+    {
+        const auto start = std::chrono::steady_clock::now();
+        std::vector<std::uint8_t> zeroProbe(voxelCount, 0);
+        const auto end = std::chrono::steady_clock::now();
+        maskZeroMs = std::chrono::duration<double, std::milli>(end - start).count();
+        std::cout << "BENCH_MASKZERO dims=" << width << "x" << height << "x" << depth
+            << " bytes=" << voxelCount
+            << " ms=" << static_cast<std::uint64_t>(maskZeroMs) << '\n';
+    }
     for (const auto& benchCase : cases) {
         if (shape != "all" && shape != benchCase.name) continue;
         CropShaderPayload payload;
@@ -265,6 +284,7 @@ int RunCropAlgorithmBenchmark(int argc, char* argv[])
         std::size_t keptCount = 0;
         double bestMs = 0.0;
         double totalMs = 0.0;
+        double prepareMs = 0.0;
         for (int attempt = 0; attempt < repeat; ++attempt) {
             const auto start = std::chrono::steady_clock::now();
             auto result = CropAlgorithm::GetResult(
@@ -306,6 +326,19 @@ int RunCropAlgorithmBenchmark(int argc, char* argv[])
                     return 2;
                 }
             }
+            // 模拟 owner thread 的 VtkPreparedDataView::BuildDataView：
+            // 复用源标量，只带有结果 mask 的 VTK shell 拷贝。
+            const auto prepareStart = std::chrono::steady_clock::now();
+            auto prepared = VtkPreparedDataView::BuildDataView(
+                result.outputPayload, sourceView);
+            const auto prepareEnd = std::chrono::steady_clock::now();
+            prepareMs = std::chrono::duration<double, std::milli>(
+                prepareEnd - prepareStart).count();
+            if (!prepared) {
+                std::cerr << "Benchmark prepared view failed for "
+                    << benchCase.name << '\n';
+                return 1;
+            }
         }
         std::cout << "BENCH dims=" << width << "x" << height << "x" << depth
             << " shape=" << benchCase.name
@@ -314,6 +347,8 @@ int RunCropAlgorithmBenchmark(int argc, char* argv[])
             << " repeats=" << repeat
             << " bestMs=" << static_cast<std::uint64_t>(bestMs)
             << " meanMs=" << static_cast<std::uint64_t>(totalMs / repeat)
+            << " prepareMs=" << static_cast<std::uint64_t>(prepareMs)
+            << " maskZeroMs=" << static_cast<std::uint64_t>(maskZeroMs)
             << " kept=" << keptCount
             << " hash=0x" << std::hex << hash << std::dec << '\n';
         std::cout.flush();
