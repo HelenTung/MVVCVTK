@@ -1037,25 +1037,67 @@ Cells ClipSourceDomain(const Cells& cells,const ImageGrid3DPayload& image,const 
 }
 struct Component final {Index first;Cells cells;};
 std::vector<Component> GetComponents(Cells cells,RoiConnectivity connectivity,const RoiOperationRequest& request) {
-    ComponentRuns remaining(std::move(cells));
     Require(connectivity==RoiConnectivity::Faces || connectivity==RoiConnectivity::Full,RoiError::InvalidRequest,"Invalid ROI connectivity.");
-    std::vector<Component> components;std::size_t visited=0;
-    // 任取剩余行，提取时记录分量最小坐标；最后统一排序，避免每个孤岛扫描所有行。
-    while(!remaining.empty()){
-        CheckCancel(request);const auto seed=remaining.First();Component component{seed,{}};std::deque<Cells::Span> frontier;
-        const auto append=[&](Cells::Span span){component.first=std::min(component.first,span.first);component.cells.InsertRun(span.first,span.last);frontier.push_back(span);};
-        append(*remaining.TakeRun({seed[1],seed[2]},seed[0],seed[0]));
-        while(!frontier.empty()){
-            if(!(visited++%1024))CheckCancel(request);const auto span=frontier.front();frontier.pop_front();
-            for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y){
-                if((!y && !z) || (connectivity==RoiConnectivity::Faces && std::abs(y)+std::abs(z)!=1))continue;
-                const auto next=Add(span.first,{0,y,z});const int margin=connectivity==RoiConnectivity::Full?1:0;
-                while(const auto joined=remaining.TakeRun({next[1],next[2]},std::int64_t(span.first[0])-margin,std::int64_t(span.last)+margin))append(*joined);
-            }
-        }components.push_back(std::move(component));
+    struct ComponentRow final {std::int64_t y=0,z=0;std::uint32_t runBase=0;Cells::Runs runs;};
+    auto input=std::move(cells).ReleaseRows();
+    std::vector<ComponentRow> rows;rows.reserve(input.size());
+    for(auto& entry:input)rows.push_back({entry.first[0],entry.first[1],0,std::move(entry.second)});
+    std::map<std::array<std::int64_t,2>,std::uint32_t> rowIndex;
+    std::size_t runCount=0;
+    for(std::uint32_t i=0;i<rows.size();++i){
+        rows[i].runBase=static_cast<std::uint32_t>(runCount);runCount+=rows[i].runs.size();
+        rowIndex[{rows[i].y,rows[i].z}]=i;}
+    Require(runCount<=std::size_t(std::numeric_limits<std::uint32_t>::max()),RoiError::TooLarge,"ROI component run count exceeds parallel index range.");
+    const auto totalRuns=static_cast<std::uint32_t>(runCount);
+    if(totalRuns){
+        std::vector<std::atomic<std::uint32_t>> parent(totalRuns),rank(totalRuns);
+        for(std::uint32_t i=0;i<totalRuns;++i){parent[i].store(i,std::memory_order_relaxed);rank[i].store(1,std::memory_order_relaxed);}
+        const auto findRoot=[&](std::uint32_t i){
+            for(;;){
+                std::uint32_t p=parent[i].load(std::memory_order_relaxed);
+                if(p==i)return i;
+                const std::uint32_t gp=parent[p].load(std::memory_order_relaxed);
+                if(gp==p)return p;
+                parent[i].compare_exchange_weak(p,gp,std::memory_order_relaxed);}};
+        const auto unite=[&](std::uint32_t a,std::uint32_t b){
+            for(;;){
+                a=findRoot(a);b=findRoot(b);if(a==b)return;
+                std::uint32_t ra=rank[a].load(std::memory_order_relaxed),rb=rank[b].load(std::memory_order_relaxed);
+                if(ra<rb || (ra==rb && a>b)){std::swap(a,b);std::swap(ra,rb);}
+                std::uint32_t expected=b;
+                if(parent[b].compare_exchange_weak(expected,a,std::memory_order_relaxed)){
+                    rank[a].fetch_add(rb,std::memory_order_relaxed);return;}}};
+        const auto margin=connectivity==RoiConnectivity::Full?std::int64_t(1):std::int64_t(0);
+        const auto uniteRows=[&](const ComponentRow& a,const ComponentRow& b){
+            std::size_t i=0,j=0;
+            while(i<a.runs.size() && j<b.runs.size()){
+                const auto& ra=a.runs[i];const auto& rb=b.runs[j];
+                if(ra.second+margin<rb.first){++i;continue;}
+                if(rb.second+margin<ra.first){++j;continue;}
+                unite(a.runBase+std::uint32_t(i),b.runBase+std::uint32_t(j));
+                if(ra.second<rb.second)++i;else if(rb.second<ra.second)++j;else{++i;++j;}}};
+        RunParallelIndexed(request,rows.size(),16,[&](std::size_t index,const RoiOperationRequest& check,std::size_t){
+            const auto& row=rows[index];CheckCancelThrottled(check);
+            const auto sameZ=rowIndex.find({row.y+1,row.z});
+            if(sameZ!=rowIndex.end())uniteRows(row,rows[sameZ->second]);
+            for(int dy=-1;dy<=1;++dy){
+                if(connectivity==RoiConnectivity::Faces && dy!=0)continue;
+                const auto next=rowIndex.find({row.y+dy,row.z+1});
+                if(next!=rowIndex.end())uniteRows(row,rows[next->second]);}});
+        std::unordered_map<std::uint32_t,Component> groups;
+        for(const auto& row:rows)for(std::uint32_t j=0;j<row.runs.size();++j){
+            const auto root=findRoot(row.runBase+j);
+            auto [entry,inserted]=groups.try_emplace(root);
+            if(inserted)entry->second.first={INT64_MAX,INT64_MAX,INT64_MAX};
+            const auto& run=row.runs[j];const Index first{run.first,row.y,row.z};
+            entry->second.first=std::min(entry->second.first,first);
+            entry->second.cells.InsertRun(first,run.second);}
+        std::vector<Component> components;components.reserve(groups.size());
+        for(auto& entry:groups)components.push_back(std::move(entry.second));
+        std::sort(components.begin(),components.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+        CheckCancel(request);return components;
     }
-    std::sort(components.begin(),components.end(),[&](const auto& a,const auto& b){if(!(visited++%1024))CheckCancel(request);return a.first<b.first;});
-    CheckCancel(request);return components;
+    return {};
 }
 template<class T> T ReadInteger(const std::uint8_t* bytes) {T value;std::memcpy(&value,bytes,sizeof(T));return value;}
 template<class T> double ReadValue(const std::uint8_t* bytes) {return static_cast<double>(ReadInteger<T>(bytes));}

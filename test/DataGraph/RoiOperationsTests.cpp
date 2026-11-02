@@ -565,6 +565,79 @@ void GrowParallelBenchmarkRaw(const std::string& path,int nx,int ny,int nz){
     std::cout<<"GROW_BENCH_RAW path="<<path<<" dims="<<nx<<","<<ny<<","<<nz
              <<" voxels="<<voxels<<" seconds="<<seconds<<std::endl;
 }
+// 阈值主扫描的 mask 指纹，用于改造前后逐位比对。
+void ThresholdMaskHash(const std::string& path,int nx,int ny,int nz,double low,double high){
+    const std::size_t voxels=std::size_t(nx)*std::size_t(ny)*std::size_t(nz);
+    std::ifstream stream(path,std::ios::binary|std::ios::ate);
+    Require(stream.good(),"threshold hash fixture cannot be opened");
+    Require(std::size_t(stream.tellg())==voxels*sizeof(float),"threshold hash fixture size mismatch");
+    std::vector<std::uint8_t> values(voxels*sizeof(float));
+    stream.seekg(0);stream.read(reinterpret_cast<char*>(values.data()),std::streamsize(values.size()));
+    Require(stream.good(),"threshold hash fixture read failed");
+    GridGeometry3D grid;grid.extent={0,nx-1,0,ny-1,0,nz-1};grid.dimensions={nx,ny,nz};grid.spacing={1,1,1};
+    DataGraphStore store;RoiService service{store};DataRevisionRef source{store.CreateDataEntityId(),1};
+    DataTransaction tx;tx.outputs={{source.entityId,0,DataTypes::imageGrid3D,{},
+        std::make_shared<const ImageGrid3DPayload>(grid,ImageValueType::Float32,1,
+            std::make_shared<const std::vector<std::uint8_t>>(std::move(values)))}};
+    Require(store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"threshold hash fixture commit failed");
+    RoiThresholdParams params;params.mode=RoiThresholdMode::Threshold;params.range={low,high};params.connectivity=RoiConnectivity::Faces;
+    RoiOperationRequest request;request.source=source;request.output=RoiOutputMode::CreateNew;request.params=params;
+    const auto result=service.SetOperation(request);
+    Require(result.error==RoiError::None && result.rois.size()==1,"threshold hash fixture operation failed");
+    auto read=RoiEvaluator::GetRoi(store.GetDataGraph(),result.rois.front().revision,result.rois.front().definition.source);
+    Require(read.error==RoiError::None && read.roi,"threshold hash fixture ROI read failed");
+    RoiMaskRequest maskRequest;maskRequest.region={{0,0,0},{std::size_t(nx),std::size_t(ny),std::size_t(nz)}};
+    std::uint64_t hash=1469598103934665603ULL;std::size_t count=0;
+    for(;;){
+        const auto chunk=read.roi->GetMaskChunk(maskRequest);
+        Require(chunk.error==RoiError::None,"threshold hash fixture mask read failed");
+        for(const auto value:chunk.values){hash^=value?1:0;hash*=1099511628211ULL;count+=value?1:0;}
+        if(chunk.isComplete)break;
+        Require(chunk.nextOffset>maskRequest.voxelOffset,"threshold hash fixture chunk did not advance");
+        maskRequest.voxelOffset=chunk.nextOffset;
+    }
+    std::cout<<"THRESHOLD_HASH path="<<path<<" dims="<<nx<<","<<ny<<","<<nz<<" range="<<low<<","<<high
+             <<" count="<<count<<" hash="<<std::hex<<hash<<std::dec<<std::endl;
+}
+// 连通分量处理的 mask 指纹：先做阈值 ROI，再取最大分量。
+void ComponentMaskHash(const std::string& path,int nx,int ny,int nz,double low,double high){
+    const std::size_t voxels=std::size_t(nx)*std::size_t(ny)*std::size_t(nz);
+    std::ifstream stream(path,std::ios::binary|std::ios::ate);
+    Require(stream.good(),"component hash fixture cannot be opened");
+    Require(std::size_t(stream.tellg())==voxels*sizeof(float),"component hash fixture size mismatch");
+    std::vector<std::uint8_t> values(voxels*sizeof(float));
+    stream.seekg(0);stream.read(reinterpret_cast<char*>(values.data()),std::streamsize(values.size()));
+    Require(stream.good(),"component hash fixture read failed");
+    GridGeometry3D grid;grid.extent={0,nx-1,0,ny-1,0,nz-1};grid.dimensions={nx,ny,nz};grid.spacing={1,1,1};
+    DataGraphStore store;RoiService service{store};DataRevisionRef source{store.CreateDataEntityId(),1};
+    DataTransaction tx;tx.outputs={{source.entityId,0,DataTypes::imageGrid3D,{},
+        std::make_shared<const ImageGrid3DPayload>(grid,ImageValueType::Float32,1,
+            std::make_shared<const std::vector<std::uint8_t>>(std::move(values)))}};
+    Require(store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"component hash fixture commit failed");
+    RoiThresholdParams threshold;threshold.mode=RoiThresholdMode::Threshold;threshold.range={low,high};threshold.connectivity=RoiConnectivity::Faces;
+    RoiOperationRequest request;request.source=source;request.output=RoiOutputMode::CreateNew;request.params=threshold;
+    const auto base=service.SetOperation(request);
+    Require(base.error==RoiError::None && base.rois.size()==1,"component hash threshold failed");
+    RoiComponentParams components;components.operation=RoiComponentOperation::KeepLargest;components.connectivity=RoiConnectivity::Faces;
+    request.target=base.rois.front().revision;request.params=components;
+    const auto result=service.SetOperation(request);
+    Require(result.error==RoiError::None && result.rois.size()==1,"component hash operation failed");
+    auto read=RoiEvaluator::GetRoi(store.GetDataGraph(),result.rois.front().revision,result.rois.front().definition.source);
+    Require(read.error==RoiError::None && read.roi,"component hash ROI read failed");
+    RoiMaskRequest maskRequest;maskRequest.region={{0,0,0},{std::size_t(nx),std::size_t(ny),std::size_t(nz)}};
+    std::uint64_t hash=1469598103934665603ULL;std::size_t count=0;
+    for(;;){
+        const auto chunk=read.roi->GetMaskChunk(maskRequest);
+        Require(chunk.error==RoiError::None,"component hash mask read failed");
+        for(const auto value:chunk.values){hash^=value?1:0;hash*=1099511628211ULL;count+=value?1:0;}
+        if(chunk.isComplete)break;
+        Require(chunk.nextOffset>maskRequest.voxelOffset,"component hash chunk did not advance");
+        maskRequest.voxelOffset=chunk.nextOffset;
+    }
+    std::cout<<"COMPONENT_HASH path="<<path<<" dims="<<nx<<","<<ny<<","<<nz<<" range="<<low<<","<<high
+             <<" count="<<count<<" hash="<<std::hex<<hash<<std::dec<<std::endl;
+}
+
 // 同一 RAW 的静态生长 mask 指纹，用于改造前后逐位比对。
 void GrowMaskHash(const std::string& path,int nx,int ny,int nz,double percent,bool full,int sx,int sy,int sz){
     const std::size_t voxels=std::size_t(nx)*std::size_t(ny)*std::size_t(nz);
@@ -1470,4 +1543,4 @@ int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transf
 if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}
 if(argc==2 && std::string(argv[1])=="r19-mesh-rows"){MeshRowSweepMatchesVoxel();return 0;}
 if(argc==2 && std::string(argv[1])=="r20-review"){ReviewRound2Fixes();return 0;}
-if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="grow-parallel-mask"){GrowParallelMaskMatchesBfs();return 0;}if(argc==3 && std::string(argv[1])=="grow-parallel-bench"){GrowParallelBenchmark(std::stoi(argv[2]));return 0;}if(argc==6 && std::string(argv[1])=="grow-parallel-bench-raw"){GrowParallelBenchmarkRaw(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]));return 0;}if(argc==11 && std::string(argv[1])=="grow-parallel-bench-hash"){GrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stoi(argv[7])!=0,std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowParallelMaskMatchesBfs();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();MeshRowSweepMatchesVoxel();ReviewRound2Fixes();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="grow-parallel-mask"){GrowParallelMaskMatchesBfs();return 0;}if(argc==3 && std::string(argv[1])=="grow-parallel-bench"){GrowParallelBenchmark(std::stoi(argv[2]));return 0;}if(argc==6 && std::string(argv[1])=="grow-parallel-bench-raw"){GrowParallelBenchmarkRaw(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]));return 0;}if(argc==8 && std::string(argv[1])=="component-mask-hash"){ComponentMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==8 && std::string(argv[1])=="threshold-mask-hash"){ThresholdMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==11 && std::string(argv[1])=="grow-parallel-bench-hash"){GrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stoi(argv[7])!=0,std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowParallelMaskMatchesBfs();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();MeshRowSweepMatchesVoxel();ReviewRound2Fixes();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
