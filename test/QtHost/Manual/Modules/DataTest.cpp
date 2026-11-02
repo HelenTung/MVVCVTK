@@ -35,7 +35,6 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
 #else
     (void)editor;
 #endif
-    panel->SetNotice("RAW 使用原生字节序的 32 位浮点数据，X 轴变化最快。几何输入采用 LPS，数据描述采用 RAS；修订编号使用字符串。");
     panel->AttachAction("Load", GetJson(R"({"filePath":"","datasetId":"","dimensions":null,"spacingLPS":[1,1,1],"originLPS":[0,0,0],"directionLPS":[1,0,0,0,1,0,0,0,1],"sourceDigest":"","evidenceKind":"unconfigured"})"),
         [panel,activation](auto id, const auto& params) {
             activation->event=id;activation->target={};

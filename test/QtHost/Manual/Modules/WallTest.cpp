@@ -105,7 +105,6 @@ ThicknessDisplay Display(const QJsonObject& p)
 ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHostFeature> feature, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Wall", parent);
-    panel->SetNotice("CUDA 并行计算原始灰度场中的局部壁厚。测量采用固定九点积分；显示按各三角形局部边长细分，不受全网格最大边长影响。网格无需整体闭合或流形，缺支撑区域保留未测并计入覆盖率。可选择已有输入与结果；长度单位为 mm。");
     auto visible = std::make_shared<bool>(true);
     const auto resolveResult = [feature](const QJsonObject& p) {
         return GetText(p, "result") == "current" ? feature->GetState().result : GetRef(p["result"]);

@@ -24,7 +24,6 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
     auto runParameters=std::make_shared<QJsonObject>();
     auto listRange=std::make_shared<std::optional<std::array<double,2>>>();
     auto listedReader=std::make_shared<std::shared_ptr<const GapResultReader>>();
-    panel->SetNotice("切换结果叠加显示可隐藏或显示分析结果；退出分析需等待当前处理结束。正式孔隙统计、列表和分布排除边界不确定对象；其可见片段保留在叠加显示和报告中，并标明边界状态。");
     for(const auto& action:QStringList{"Start","Evaluate"})panel->AttachAction(action, GetJson(R"({"isoMode":"DataRangeRatio","dataRangeRatio":0.5,"absoluteIsoValue":null,"backgroundMean":null,"materialMean":null,"filter":false,"minVolumeMM3":0,"parentResult":"","evaluationRoi":"","detectionRoi":"","roiPolicy":"WholeIfIntersects"})"),
         [panel, feature,runParameters,action](auto id, const auto& params) {
             const auto input = panel->GetSession()->GetImageDescriptor();

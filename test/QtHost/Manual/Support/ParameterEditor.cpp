@@ -707,7 +707,7 @@ void ParameterEditor::BuildValue(const QJsonValue& value)
         const bool indexList = m_key == "vertexIds" || m_key == "sourceTriangles" || m_key == "referenceTriangles" || m_key == "triangleIds";
         if (indexList && array.size()>128) {
             auto* layout = new QVBoxLayout(m_body); layout->setContentsMargins(0,0,0,0);
-            auto* count = new QLabel(QString("批量索引：%1 项；完整数组保留，可整体编辑。").arg(array.size()),m_body);
+            auto* count = new QLabel(QString("批量索引：%1 项").arg(array.size()),m_body);
             auto* input = new QPlainTextEdit(m_body); input->setObjectName("bulkIndices");
             input->setLineWrapMode(QPlainTextEdit::NoWrap); input->setMaximumHeight(120);
             input->setPlainText(QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));

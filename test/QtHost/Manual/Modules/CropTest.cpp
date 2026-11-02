@@ -75,7 +75,6 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
 {
     auto* panel=new ModulePanel(context,"Crop",parent);
     auto flow=std::make_shared<CropFlow>();
-    panel->SetNotice("开始会为当前数据创建裁剪文档。盒、平面、球和圆柱的每次有效拖动生成稳定节点；可选择分支、裁除子树、保存 ROI 或发布结果。返回源数据会尝试释放本次裁剪结果；仍被下游引用时保留结果，新的裁剪使用独立文档。");
     context.workflow.AttachExit("Crop",[owner=QPointer<ModulePanel>(panel),feature,flow] {
         if(!feature->GetState().isActive)return true;
         if(!owner||flow->pending||!GetFramesReady(owner))return false;
@@ -100,15 +99,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         if(accepted){request={};request.action=CropHostAction::Mode;request.target=GetCropTarget();request.removalMode=mode;accepted=feature->SendRequest(request);}
         flow->pending=0;flow->preferredMode=mode;flow->isConfirmed=false;flow->viewedOutput={};flow->roiOnly=false;
         panel->SetParameterPatch("BuildResult",{{"inputRoi",""}});
-        const QString hint=shape==CropHostAction::Sphere
-            ? "球裁剪：暖白色手柄移动球心，浅金色手柄调整半径；三圆环表示空间范围，亮色外轮廓随视角更新。"
-            : shape==CropHostAction::Cylinder
-                ? "圆柱裁剪：拖动中心控制点平移，绿色控制点调整半径，两端控制点调整方向和长度。"
-                : shape==CropHostAction::Box
-                    ? "盒裁剪：拖动面中心控制点调整边界，按住 Shift 拖动可整体平移。"
-                    : "平面裁剪：拖动中心控制点移动平面，拖动法线箭头调整方向。";
-        if(accepted)panel->SetNotice(hint+" 保留或移除模式下，松开鼠标会更新各视图预览并生成历史节点；仅定位模式不生成历史。可在结果目录选择历史分支、保存 ROI 或发布结果。");
-        panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",hint}});
+        panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted?"裁剪工具已启用":"未启用"}});
     };
     panel->AttachAction("Start",{{"shape","Box"},{"removalMode","KeepInside"}},[panel,feature,flow,startWidget](auto id,const auto& p) {
         const auto shape=GetEnum<CropHostAction>(p,"shape",{{"Box",CropHostAction::Box},{"Plane",CropHostAction::Plane},{"Sphere",CropHostAction::Sphere},{"Cylinder",CropHostAction::Cylinder}});

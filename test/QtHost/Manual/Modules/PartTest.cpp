@@ -77,7 +77,6 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
     panel->observeInBackground = true;
     auto preview = std::make_shared<PartPreviewDisplay>();
     auto segmentationParameters=std::make_shared<QJsonObject>();
-    panel->SetNotice("先分割生成零件，再选择零件进行属性设置、涂绘、拆分或合并；编辑候选需确认后才替换正式结果。等值面显示零件表面，体渲染保留灰度背景。种子使用体素索引，笔刷点和半径以毫米计。");
     panel->AttachAction("Start", GetJson(R"({"threshold":null,"minPartVoxels":"1"})"), [panel, feature, preview,segmentationParameters](auto id, const auto& params) {
         const auto source = panel->GetSession()->GetImageDescriptor();
         if (!source) throw std::invalid_argument("请先选择体数据输入");

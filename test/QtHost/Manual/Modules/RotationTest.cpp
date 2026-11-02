@@ -7,7 +7,6 @@ namespace Manual {
 ModulePanel* CreateRotationTest(TestContext context, std::shared_ptr<ModelRotationHostFeature> feature, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Rotation", parent);
-    panel->SetNotice("旋转轴和旋转中心使用世界坐标。旋转请求接纳后仍需等待视图更新；相机导航和计量对齐是独立操作。");
     context.workflow.AttachExit("Rotation", [feature] {
         const auto state = feature->GetState();
         if (!state.isEnabled) return true;

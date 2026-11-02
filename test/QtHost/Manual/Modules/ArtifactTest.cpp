@@ -54,7 +54,6 @@ int GetInt(const QJsonObject& p, const char* key)
 ModulePanel* CreateArtifactTest(TestContext context, std::shared_ptr<ArtifactReductionHostFeature> feature, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Artifact", parent);
-    panel->SetNotice("处理轴使用网格轴，环形中心使用截面索引。计算候选 → 发布校正结果 → 使用校正数据。灰度统计变化不能单独证明校正保真。");
     struct Pending { std::uint64_t operation = 0,binding=0; DataRevisionRef source; DataRevisionRef output; ArtifactInputMode mode=ArtifactInputMode::CurrentPrimary; QString action; QJsonObject parameters; };
     auto pending = std::make_shared<Pending>();
     const auto defaults = GetJson(R"({"source":"current","processingRoi":"","protectionRoi":"","qualityRoi":"","timeoutMs":null,"ring":{"axis":2,"centerIndex":null,"threshMin":0,"threshMax":1,"threshold":1,"angularMin":30,"ringWidth":3,"mode":"Wrap","strength":1,"maxCorrection":1},"diffusion":{"iterations":4,"threshold":1,"factor":0.25,"slabDepth":8}})");

@@ -11,7 +11,6 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
     std::shared_ptr<ReferenceDataSource> dataSource, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Alignment", parent);
-    panel->SetNotice("有效测量表面 → 导入参考 → 保存方案 → 对齐 → 检测 / 偏差 / 报告。检测选区独立于配准选区；截面使用目标坐标系。未提供名义值时只报告实测，不判合格。模型姿态只改变显示，不重采样。");
     struct State { std::optional<ReferenceInput> reference; DataRevisionRef recipe; DataRevisionRef result; QJsonObject savedParameters,startParameters; bool isReviewed = false; };
     auto state = std::make_shared<State>();
     for (const auto& method : std::vector<std::pair<QString, AlignmentMethod>>{

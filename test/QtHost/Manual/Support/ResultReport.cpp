@@ -979,7 +979,9 @@ void ResultReport::CompareSelected()
     });
     m_buildTimer->stop();
     QDialog dialog(this);dialog.setWindowTitle("核对比较指标、单位与匹配依据");auto* layout=new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel("A · "+a.title+"\nB · "+b.title+"\n编号只有在确认为同一业务对象时才能配对；空间匹配需要同一坐标系。",&dialog));
+    auto* mappingIntro=new QLabel("A · "+a.title+"\nB · "+b.title,&dialog);
+    mappingIntro->setToolTip("编号只有在确认为同一业务对象时才能配对；空间匹配需要同一坐标系。");
+    layout->addWidget(mappingIntro);
     struct Mapping { QComboBox *value,*identity,*validity,*x,*y,*z,*unit,*coordinateUnit;QLineEdit *quantity,*validValues; };
     const auto addMapping=[&](const QString& title,const ReportDocument& doc,const QString& prefix) {
         auto* box=new QWidget(&dialog);auto* form=new QFormLayout(box);form->addRow(new QLabel(title,box));Mapping m;

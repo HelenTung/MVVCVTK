@@ -13,10 +13,6 @@ ColorLegendEditor::ColorLegendEditor(QString module, QString action, QJsonObject
     setAttribute(Qt::WA_DeleteOnClose);
     resize(390, 570);
     auto *layout = new QVBoxLayout(this);
-    auto *structure = new QLabel(
-        "−∞ → 下侧恒定色 → L → 中间色段 → U → 上侧恒定色 → +∞\nNaN／未测使用独立状态色。", this);
-    structure->setWordWrap(true);
-    layout->addWidget(structure);
     m_applied = new QLabel(this);
     m_applied->setWordWrap(true);
     layout->addWidget(m_applied);

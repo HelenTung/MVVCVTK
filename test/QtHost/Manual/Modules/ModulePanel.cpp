@@ -96,7 +96,7 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
     if(m_name=="Surface"){
         auto* preview=new QPushButton("预览",commandFooter);preview->setObjectName("previewSurface");primaryRow->insertWidget(0,preview);
         connect(preview,&QPushButton::clicked,this,[this]{SendBusinessAction("Preview");});
-        auto* estimate=new QLabel("初始阈值尚未估计；预览后查看背景、材料与初值。",this);estimate->setObjectName("surfaceEstimateStatus");estimate->setWordWrap(true);layout->addWidget(estimate);
+        auto* estimate=new QLabel("初始阈值尚未估计。",this);estimate->setObjectName("surfaceEstimateStatus");estimate->setWordWrap(true);layout->addWidget(estimate);
     }
     m_executionMessage = new QLabel(commandFooter); m_executionMessage->setObjectName("businessRecovery"); m_executionMessage->setWordWrap(true); m_executionMessage->hide(); footerLayout->addWidget(m_executionMessage);
     m_viewReport=new QPushButton("查看结果明细",commandFooter);m_viewReport->setObjectName("viewBusinessReport");m_viewReport->hide();footerLayout->addWidget(m_viewReport);
@@ -447,7 +447,7 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
             if(name=="GraphInfo")m_sourceRoot.clear();
             m_parameterAction=name;
             if (onParametersEdited) try {onParametersEdited(name,GetActionParameters(name));} catch (const std::exception&) {}
-            if (m_currentAction != name) { m_currentAction = name; if (onMessage) onMessage(GetDisplayName() + " · " + GetActionDescription(m_name, name)); }
+            if (m_currentAction != name) { m_currentAction = name; if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, name)); }
             Observe();
             QueueFocusOrder();
         };
@@ -529,7 +529,7 @@ void ModulePanel::SelectAction(const QString& action)
     if (action.isEmpty()) return;
     try {
         SetParameterPatch(action, m_node["patches"].toObject()[action].toObject());
-        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action) + " ｜ " + GetActionDescription(m_name, action));
+        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action));
     } catch (const std::exception& e) { SetState({{"inputError", QString::fromUtf8(e.what())}}); }
 }
 void ModulePanel::SetInitialAction(const QString& action)
@@ -579,7 +579,7 @@ void ModulePanel::SendButton(const QString& action, const QJsonObject& context)
             for (const auto& key : patch.keys()) if (!bound.contains(key)) patch.remove(key);
         }
         SetParameterPatch(action, patch);
-        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action) + " ｜ " + GetActionDescription(m_name, action));
+        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action));
         SendAction(action, GetParameters());
     } catch (const std::exception& e) { SetState({{"inputError", QString::fromUtf8(e.what())}}); }
 }
@@ -894,7 +894,7 @@ void ModulePanel::RefreshWorkflow()
     m_noticeLabel->setVisible((m_help->isChecked() || m_entries.empty()) && !m_notice.isEmpty());
     m_parameterScroll->setVisible(!m_commandRows.empty());
     m_operationTitle->setText(GetActionText(m_name, m_parameterAction));
-    m_operationDescription->setText(GetActionDescription(m_name, m_parameterAction));
+    m_operationDescription->clear();
     if(m_name=="Roi" && m_parameterAction=="Difference") {
         const auto params=GetActionParameters("Difference");
         m_operationDescription->setText("结果：输入 A − 输入 B。A 为本次编辑草稿或明确所选 ROI；B 为下方操作数，提交后输出目标固定。\n输出："+params["outputMode"].toString());

@@ -984,8 +984,7 @@ void TestWindow::BuildReportWindows()
     m_measurements=new QLabel(diagnosticDetails);m_measurements->setObjectName("businessMeasurements");m_measurements->setWordWrap(true);m_measurements->setMinimumWidth(0);
     m_measurements->setToolTip("内存为当前测试进程的 OS 实测值。首次绘制和逐帧耗时到 Host/VTK Render 返回，不包含 GPU 完成或屏幕呈现；分项不可相加。");
     diagnosticLayout->addWidget(m_measurements);
-    auto* logLocation=new QLabel("流程和诊断保存到程序目录，可从“测试工具 → 打开本次日志”查看。",diagnosticDetails);
-    logLocation->setWordWrap(true);diagnosticLayout->addWidget(logLocation);diagnosticLayout->addStretch();
+    diagnosticLayout->addStretch();
     m_statisticsTabs->addTab(diagnosticDetails,"诊断");
     statisticsLayout->addWidget(m_statisticsTabs);
     connect(m_statisticsWindow,&QDialog::finished,this,[this]{

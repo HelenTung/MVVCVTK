@@ -60,7 +60,6 @@ QJsonValue GetVisibility(const std::vector<HostRenderViewState>& views, std::uin
 ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "View", parent);
-    panel->SetNotice("中央保留一个三维视窗和三个切片图。三维可切换等值面与体渲染；切片可用滚轮逐层查看，也可通过“切片位置”定位。");
     auto hiddenOpacity=std::make_shared<std::pair<QString,double>>(QString(),1.);
     panel->AttachAction("SetVolumeVisible",{{"graphRevision",""},{"isVisible",true}},[panel,hiddenOpacity](auto id,const auto& params) {
         const auto input=panel->GetSession()->GetImageDescriptor();const auto view=panel->GetSession()->GetRenderViewState({"primary-3d"});
