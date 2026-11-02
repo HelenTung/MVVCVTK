@@ -3275,6 +3275,128 @@ void PrototypePage::ResetRoiSession()
     }
     UpdateFooterState();
 }
+void PrototypePage::SetRoiTool(const QString& tool)
+{
+    if (!m_panel || m_spec.id != "roi") return;
+    const auto selected = (tool.isEmpty() || tool == "None") ? QString() : tool;
+    if (selected.isEmpty()) { EndRoiTool(); return; }
+    m_roiTool = selected;
+    SyncRoiToolField();
+    const auto start = [this, selected] {
+        if (!m_panel) return;
+        try {
+            m_panel->SendAction(selected, QJsonObject{},
+                [this](const QString& status, const QJsonObject&) {
+                    if (status == "PreviewReady" || status == "Succeeded") { m_roiToolDraft = true; return; }
+                    m_roiTool.clear();
+                    SyncRoiToolField();
+                });
+        } catch (const std::exception&) {
+            m_roiTool.clear();
+            SyncRoiToolField();
+        }
+    };
+    const auto begin = [this, start] {
+        if (!m_panel) return;
+        if (m_panel->GetObservedState().value("hasDraft").toBool()) { start(); return; }
+        auto params = Collect("SetDraft", true);
+        if (m_collectInvalid) { m_roiTool.clear(); SyncRoiToolField(); return; }
+        if (params["direction3D"].isNull())
+            params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+        try {
+            m_panel->SetParameters("SetDraft", params);
+            params = m_panel->GetActionParameters("SetDraft");
+            QPointer<PrototypePage> self(this);
+            m_panel->SendAction("Begin", params,
+                [self, start](const QString& status, const QJsonObject& result) {
+                    if (!self) return;
+                    if (status != "Succeeded") {
+                        const auto message = result.value("message").toString();
+                        self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
+                        self->m_roiTool.clear();
+                        self->m_roiToolDraft = false;
+                        self->SyncRoiToolField();
+                        return;
+                    }
+                    self->m_roiToolDraft = true;
+                    start();
+                });
+        } catch (const std::exception& error) {
+            SetStatus(QString::fromUtf8(error.what()), true);
+            m_roiTool.clear();
+            SyncRoiToolField();
+        }
+    };
+    // 笔刷工具先把半径/擦除模式写入草稿工具，再进入绘制；没有草稿时先 Begin。
+    if (selected == "DrawBrush2D" || selected == "DrawBrush3D") {
+        if (m_panel->GetObservedState().value("hasDraft").toBool()) {
+            ApplyRoiBrushParameters();
+            start();
+        } else {
+            begin();
+        }
+        return;
+    }
+    begin();
+}
+void PrototypePage::EndRoiTool()
+{
+    m_roiTool.clear();
+    SyncRoiToolField();
+    if (!m_panel) return;
+    try { m_panel->SendAction("EndDrawing", QJsonObject{}); } catch (const std::exception&) {}
+}
+void PrototypePage::SyncRoiToolField()
+{
+    const auto value = m_roiTool.isEmpty() ? QString("None") : m_roiTool;
+    for (auto& widgets : m_fields) {
+        if (widgets.fieldId != "roi-tool" || !widgets.modes) continue;
+        for (auto* button : widgets.modes->buttons()) {
+            if (button->property("fieldValue").toString() != value) continue;
+            const QSignalBlocker blocker(widgets.modes);
+            button->setChecked(true);
+            break;
+        }
+        m_values.insert("roi-tool", value);
+        break;
+    }
+}
+void PrototypePage::ApplyRoiBrushParameters()
+{
+    if (!m_panel || m_roiTool != "DrawBrush2D" && m_roiTool != "DrawBrush3D") return;
+    if (!m_panel->GetObservedState().value("hasDraft").toBool()) return;
+    auto params = Collect("SetDraft", true);
+    if (m_collectInvalid) return;
+    double radius = 1.0;
+    for (const auto& widgets : m_fields)
+        if (widgets.fieldId == "roi-brush-radius" && widgets.text)
+            ToNumber(widgets.text->text(), radius);
+    if (!(radius > 0.0)) radius = 1.0;
+    bool erase = false;
+    for (const auto& widgets : m_fields)
+        if (widgets.fieldId == "roi-brush-erase" && widgets.check)
+            erase = widgets.check->isChecked();
+    // 笔刷工具用当前半径/切片深度生成 Brush 工具；擦除通过 Subtract 选择模式表达。
+    params["shape"] = "Brush";
+    params["radius"] = radius;
+    params["isSliceBrush"] = m_roiTool == "DrawBrush2D";
+    params["selectionMode"] = erase ? "Subtract" : "Replace";
+    if (params["depthMM"].isNull() || params["depthMM"].toArray().isEmpty())
+        params["depthMM"] = QJsonArray{-0.5, 0.5};
+    try {
+        m_panel->SetParameters("SetDraft", params);
+        m_panel->SendAction("SetDraft", m_panel->GetActionParameters("SetDraft"));
+    } catch (const std::exception&) {}
+}
+void PrototypePage::keyPressEvent(QKeyEvent* event)
+{
+    if (event && event->key() == Qt::Key_Escape && m_spec.id == "roi" && !m_roiTool.isEmpty()) {
+        EndRoiTool();
+        event->accept();
+        return;
+    }
+    QWidget::keyPressEvent(event);
+}
 void PrototypePage::QueueRoiSync()
 {
     if (m_spec.id != "roi" || m_roiSyncQueued) return;
@@ -3381,6 +3503,47 @@ void PrototypePage::SaveRoiEdit()
             : QStringLiteral("所选 ROI 的编辑会话不可用，请重新选择。"), true);
         return;
     }
+    const auto commitDraft = [this] {
+        m_panel->SendAction("Commit", QJsonObject{}, [this](const QString& commitStatus, const QJsonObject& commitResult) {
+            if (commitStatus != "Succeeded" && commitStatus != "SucceededWithDisplayFailure") {
+                const auto message = commitResult.value("message").toString();
+                SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);
+                std::cout << "ROI_EDIT_COMMIT_FAILED status=" << commitStatus.toStdString()
+                          << " error=" << commitResult.value("error").toInt() << std::endl;
+                UpdateFooterState();
+                return;
+            }
+            const auto roi = commitResult.value("roi").toString();
+            std::cout << "ROI_EDIT_COMMIT roi=" << roi.toStdString() << std::endl;
+            m_roiEditActive = false;
+            if (!roi.isEmpty()) {
+                m_roiEditTarget = roi;
+                m_roiEditPanelSeen = roi;
+                try { m_panel->SetParameterPatch("Edit", QJsonObject{{"roi", roi}}); } catch (const std::exception&) {}
+                for (auto& widgets : m_fields) {
+                    if (widgets.fieldId != "roi-edit-target" || !widgets.text) continue;
+                    const QSignalBlocker blocker(widgets.text);
+                    widgets.text->setProperty("refId", roi);
+                    QString display = roi;
+                    for (const auto& choice : m_referenceChoices.value(widgets.fieldId))
+                        if (choice.first == roi) display = choice.second;
+                    widgets.text->setText(display);
+                    m_values.insert(widgets.fieldId, roi);
+                    break;
+                }
+            }
+            m_roiEditSettled = true;
+            Refresh();
+            UpdateFooterState();
+        });
+    };
+    // 视图工具已把几何写进草稿；表单控件仍是开始工具前的快照，再发 SetDraft 会把草稿覆盖回旧几何。
+    if (m_roiToolDraft) {
+        m_roiToolDraft = false;
+        std::cout << "ROI_EDIT_COMMIT_DRAFT_ONLY" << std::endl;
+        try { commitDraft(); } catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
+        return;
+    }
     auto params = Collect("SetDraft", true);
     if (m_collectInvalid) return;
     if (params["direction3D"].isNull())
@@ -3392,7 +3555,7 @@ void PrototypePage::SaveRoiEdit()
         params = m_panel->GetActionParameters("SetDraft");
         std::cout << "ROI_EDIT_SAVE target=" << m_roiEditTarget.toStdString()
                   << " params=" << QJsonDocument(params).toJson(QJsonDocument::Compact).toStdString() << std::endl;
-        m_panel->SendAction("SetDraft", params, [this](const QString& status, const QJsonObject& result) {
+        m_panel->SendAction("SetDraft", params, [this, commitDraft](const QString& status, const QJsonObject& result) {
             if (status != "Succeeded") {
                 const auto message = result.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
@@ -3400,38 +3563,7 @@ void PrototypePage::SaveRoiEdit()
                           << " error=" << result.value("error").toInt() << std::endl;
                 return;
             }
-            m_panel->SendAction("Commit", QJsonObject{}, [this](const QString& commitStatus, const QJsonObject& commitResult) {
-                if (commitStatus != "Succeeded" && commitStatus != "SucceededWithDisplayFailure") {
-                    const auto message = commitResult.value("message").toString();
-                    SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);
-                    std::cout << "ROI_EDIT_COMMIT_FAILED status=" << commitStatus.toStdString()
-                              << " error=" << commitResult.value("error").toInt() << std::endl;
-                    UpdateFooterState();
-                    return;
-                }
-                const auto roi = commitResult.value("roi").toString();
-                std::cout << "ROI_EDIT_COMMIT roi=" << roi.toStdString() << std::endl;
-                m_roiEditActive = false;
-                if (!roi.isEmpty()) {
-                    m_roiEditTarget = roi;
-                    m_roiEditPanelSeen = roi;
-                    try { m_panel->SetParameterPatch("Edit", QJsonObject{{"roi", roi}}); } catch (const std::exception&) {}
-                    for (auto& widgets : m_fields) {
-                        if (widgets.fieldId != "roi-edit-target" || !widgets.text) continue;
-                        const QSignalBlocker blocker(widgets.text);
-                        widgets.text->setProperty("refId", roi);
-                        QString display = roi;
-                        for (const auto& choice : m_referenceChoices.value(widgets.fieldId))
-                            if (choice.first == roi) display = choice.second;
-                        widgets.text->setText(display);
-                        m_values.insert(widgets.fieldId, roi);
-                        break;
-                    }
-                }
-                m_roiEditSettled = true;
-                Refresh();
-                UpdateFooterState();
-            });
+            commitDraft();
         });
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);
