@@ -48,6 +48,69 @@ bool ToNumber(const QString& raw, double& value)
     value = QLocale::c().toDouble(raw.trimmed(), &ok);
     return ok && std::isfinite(value);
 }
+// 自动换行的流式布局：窄面板下按钮组按可用宽度换行，不再被水平截断。
+class FlowLayout final : public QLayout {
+public:
+    explicit FlowLayout(QWidget* parent = nullptr, int margin = 0, int hSpacing = 4, int vSpacing = 4)
+        : QLayout(parent), m_hSpace(hSpacing), m_vSpace(vSpacing)
+    {
+        setContentsMargins(margin, margin, margin, margin);
+    }
+    ~FlowLayout() override
+    {
+        while (QLayoutItem* item = takeAt(0)) delete item;
+    }
+    void addItem(QLayoutItem* item) override { m_items.append(item); }
+    int count() const override { return m_items.size(); }
+    QLayoutItem* itemAt(int index) const override { return m_items.value(index); }
+    QLayoutItem* takeAt(int index) override
+    {
+        return index >= 0 && index < m_items.size() ? m_items.takeAt(index) : nullptr;
+    }
+    Qt::Orientations expandingDirections() const override { return {}; }
+    bool hasHeightForWidth() const override { return true; }
+    QSize minimumSize() const override
+    {
+        QSize size;
+        for (const auto* item : m_items) size = size.expandedTo(item->minimumSize());
+        return size;
+    }
+    QSize sizeHint() const override { return minimumSize(); }
+    int heightForWidth(int width) const override
+    {
+        return doLayout(QRect(0, 0, width, 0), true);
+    }
+    void setGeometry(const QRect& rect) override
+    {
+        QLayout::setGeometry(rect);
+        doLayout(rect, false);
+    }
+private:
+    int doLayout(const QRect& rect, bool testOnly) const
+    {
+        int left = 0, top = 0, right = 0, bottom = 0;
+        getContentsMargins(&left, &top, &right, &bottom);
+        const QRect effective = rect.adjusted(left, top, -right, -bottom);
+        int x = effective.x(), y = effective.y(), lineHeight = 0;
+        for (auto* item : m_items) {
+            const QSize hint = item->sizeHint();
+            const int nextX = x + hint.width() + m_hSpace;
+            if (nextX - m_hSpace > effective.right() + 1 && lineHeight > 0) {
+                x = effective.x();
+                y += lineHeight + m_vSpace;
+                lineHeight = 0;
+            }
+            if (!testOnly) item->setGeometry(QRect(QPoint(x, y), hint));
+            x += hint.width() + m_hSpace;
+            lineHeight = std::max(lineHeight, hint.height());
+        }
+        return y + lineHeight - rect.y() + bottom;
+    }
+    QList<QLayoutItem*> m_items;
+    int m_hSpace = 4;
+    int m_vSpace = 4;
+};
+
 // 裁切段重试：只做指数退避（100 ms→2 s），不判失败、不中止；
 // 长时间等待只在状态栏提示已等待时长。
 struct CropRetryGate final {
@@ -252,6 +315,11 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     m_bodyLayout->setSpacing(10);
     m_scroll->setWidget(m_body);
     m_outer->addWidget(m_scroll, 1);
+    // ROI 参数页在窄停靠面板下按最小宽度换行/堆叠，不再横向截断。
+    if (m_spec.id == "roi") {
+        setMinimumWidth(260);
+        m_body->setMinimumWidth(0);
+    }
     m_footer = new QWidget;
     m_footer->setObjectName("prototypePageFooter");
     m_footer->setAttribute(Qt::WA_StyledBackground, true);
@@ -399,11 +467,14 @@ void PrototypePage::BuildFieldRow(QVBoxLayout* layout, const QVector<const Proto
 {
     auto* holder = new QWidget(m_body);
     holder->setObjectName("prototypeFieldRow");
-    auto* line = new QHBoxLayout(holder);
+    // ROI 窄面板：同一行的字段改为纵向堆叠，避免水平截断。
+    const bool stacked = m_spec.id == "roi";
+    QBoxLayout* line = stacked ? static_cast<QBoxLayout*>(new QVBoxLayout(holder))
+        : static_cast<QBoxLayout*>(new QHBoxLayout(holder));
     const bool indented = std::any_of(fields.begin(), fields.end(),
         [](const ProtoField* field) { return field->indent; });
     line->setContentsMargins(indented ? 20 : 0, 0, 0, 0);
-    line->setSpacing(8);
+    line->setSpacing(stacked ? 4 : 8);
     for (const auto* field : fields) {
         auto* cell = new QWidget(holder);
         auto* cellLayout = new QVBoxLayout(cell);
@@ -415,7 +486,7 @@ void PrototypePage::BuildFieldRow(QVBoxLayout* layout, const QVector<const Proto
         local.indent = false;
         BuildField(cellLayout, local, groupWhen, widgets);
         m_fields.append(widgets);
-        line->addWidget(cell, field->type == "button" ? 0 : 1);
+        line->addWidget(cell, stacked ? 0 : (field->type == "button" ? 0 : 1));
     }
     layout->addWidget(holder);
 }
@@ -603,31 +674,60 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             out.combo = combo;
             out.control = combo;
         } else if (field.type == "reference") {
-            // 图册的引用字段是文本输入框（空态显示占位），右侧可带“从场景选取”紧凑按钮。
+            // 引用字段是文本输入框（空态显示占位）；ROI 窄面板把“从场景选取”折到下一行。
             auto* holder = new QWidget(row);
-            auto* line = new QHBoxLayout(holder);
-            line->setContentsMargins(0, 0, 0, 0);
-            line->setSpacing(6);
             auto* edit = new QLineEdit(holder);
             edit->setObjectName(field.id);
             edit->setText(field.text);
             edit->setPlaceholderText(field.placeholder);
             edit->setProperty("refId", field.text);
+            edit->setMinimumWidth(0);
             if (field.widthHint > 0) edit->setMaximumWidth(field.widthHint);
-            line->addWidget(edit, 1);
-            if (!field.trailingButton.isEmpty() || !field.trailingAction.isEmpty())
-                BuildTrailingButton(holder, line,
-                    field.trailingButton.isEmpty() ? QString("从场景选取") : field.trailingButton,
-                    field.trailingAction.isEmpty() ? QString("pickReference") : field.trailingAction,
-                    field.trailingConstant.isEmpty() ? field.id : field.trailingConstant);
+            const bool hasTrailing = !field.trailingButton.isEmpty() || !field.trailingAction.isEmpty();
+            if (m_spec.id == "roi") {
+                auto* box = new QVBoxLayout(holder);
+                box->setContentsMargins(0, 0, 0, 0);
+                box->setSpacing(4);
+                box->addWidget(edit);
+                if (hasTrailing) {
+                    auto* buttonRow = new QWidget(holder);
+                    auto* line = new QHBoxLayout(buttonRow);
+                    line->setContentsMargins(0, 0, 0, 0);
+                    BuildTrailingButton(buttonRow, line,
+                        field.trailingButton.isEmpty() ? QString("从场景选取") : field.trailingButton,
+                        field.trailingAction.isEmpty() ? QString("pickReference") : field.trailingAction,
+                        field.trailingConstant.isEmpty() ? field.id : field.trailingConstant);
+                    box->addWidget(buttonRow);
+                }
+            } else {
+                auto* line = new QHBoxLayout(holder);
+                line->setContentsMargins(0, 0, 0, 0);
+                line->setSpacing(6);
+                line->addWidget(edit, 1);
+                if (hasTrailing)
+                    BuildTrailingButton(holder, line,
+                        field.trailingButton.isEmpty() ? QString("从场景选取") : field.trailingButton,
+                        field.trailingAction.isEmpty() ? QString("pickReference") : field.trailingAction,
+                        field.trailingConstant.isEmpty() ? field.id : field.trailingConstant);
+            }
             column->addWidget(holder);
             out.text = edit;
             out.control = holder;
         } else if (field.type == "modes") {
             auto* holder = new QWidget(row);
-            auto* grid = new QGridLayout(holder);
-            grid->setContentsMargins(0, 0, 0, 0);
-            grid->setSpacing(4);
+            // ROI 页面用流式布局：窄面板下按钮自动换行，避免左右被截断。
+            const bool flow = m_spec.id == "roi";
+            QGridLayout* grid = flow ? nullptr : new QGridLayout(holder);
+            auto* flowing = flow ? new FlowLayout(holder, 0, 4, 4) : nullptr;
+            if (grid) {
+                grid->setContentsMargins(0, 0, 0, 0);
+                grid->setSpacing(4);
+            } else {
+                auto policy = holder->sizePolicy();
+                policy.setHeightForWidth(true);
+                holder->setSizePolicy(policy);
+                holder->setMinimumWidth(0);
+            }
             auto* group = new QButtonGroup(holder);
             group->setExclusive(true);
             const int columns = field.columns > 0 ? field.columns : std::max(1, field.options.size());
@@ -659,7 +759,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 // 图册末行不满时，最后一个按钮跨满剩余列（ROI 形状矩阵的“掩膜引用”）。
                 const bool last = index + 1 == field.options.size();
                 const int span = last ? columns - index % columns : 1;
-                grid->addWidget(button, index / columns, index % columns, 1, span);
+                if (flowing) flowing->addWidget(button);
+                else grid->addWidget(button, index / columns, index % columns, 1, span);
                 out.inputs.append(button);
             }
             column->addWidget(holder);
@@ -729,6 +830,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 edit->setObjectName(field.id + "-" + QString::number(index));
                 edit->setText(field.values.value(index));
                 edit->setPlaceholderText(field.placeholder);
+                // 窄面板下允许输入框收缩，避免把整页撑宽。
+                edit->setMinimumWidth(0);
                 grid->addWidget(axis, 0, index);
                 grid->addWidget(edit, 1, index);
                 out.vector.append(edit);
@@ -742,6 +845,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             edit->setPlainText(field.text);
             edit->setLineWrapMode(QPlainTextEdit::NoWrap);
             edit->setProperty("uiRole", "mono");
+            edit->setMinimumWidth(0);
             edit->setMinimumHeight(96);
             edit->setMaximumHeight(168);
             column->addWidget(edit);
