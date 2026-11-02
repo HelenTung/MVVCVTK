@@ -566,6 +566,15 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount)
     }
     context.Note(QString("START moves=%1 view=%2").arg(moveCount).arg(context.view->objectName()));
 
+    // 统一把主三维视图切到体渲染，基准测的是体渲染路径（默认可能是等值面）。
+    if (auto* viewPanel = window.GetModule("View")) {
+        ActionState modeAction;
+        const bool isOk = SendAction(viewPanel, "Set",
+            QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}}, modeAction, 120000);
+        context.Note(QString("MODE Volume ok=%1 status=%2").arg(isOk ? 1 : 0).arg(modeAction.status));
+        context.WaitIdle(120000);
+    }
+
     for (const auto* shape : {"Box", "Sphere", "Cylinder", "Plane"}) {
         RunCropScenario(context, shape);
     }
