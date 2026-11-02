@@ -2681,7 +2681,7 @@ int GetRenderContractFailCount()
             == updatedOpacity
         && previewProperty->GetGradientOpacity()
             == updatedGradient
-        && previewProperty->GetShade() != 0
+        && previewProperty->GetShade() == 0
         && std::abs(previewProperty->GetAmbient() - 0.25)
             < 1e-12
         && std::abs(previewProperty->GetDiffuse() - 0.65)
@@ -2779,7 +2779,8 @@ int GetRenderContractFailCount()
                 previewMapper->GetSampleDistance() - 4.0 * materialRay)
                 < 1e-12
             && previewMapper->GetUseJittering() != 0
-            && previewProperty->GetShade() != 0
+            && previewProperty->GetShade()
+                == static_cast<int>(material.isShadeOn)
             && std::abs(
                 previewProperty->GetAmbient() - material.ambient)
                 < 1e-12
