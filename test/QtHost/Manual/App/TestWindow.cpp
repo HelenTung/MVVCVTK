@@ -6469,6 +6469,51 @@ void TestWindow::RunRoiColorStates(const QString& outputDir)
 
 // 测试钩子：ROI 编辑保存、并/交/差、形态学膨胀/腐蚀的进程内点击闭环。
 // 只使用既有页面控件与动作；结果对象与采样体积从会话读取，不复制业务模型。
+// 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。
+void TestWindow::RunRoiLayoutSweep(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    const auto pump = [](int ms) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    ShowPage("roi");
+    pump(900);
+    const int widths[] = {300, 370, 450, 600};
+    const QSize windows[] = {QSize(1366, 768), QSize(1920, 1080), QSize(2560, 1440)};
+    const QStringList tabs = {"create", "edit", "operation", "display"};
+    int count = 0;
+    for (const int width : widths) {
+        for (const QSize& size : windows) {
+            if (isMaximized() || isFullScreen()) showNormal();
+            resize(size);
+            ResetLayout();
+            pump(300);
+            if (m_parameterDock)
+                resizeDocks({m_parameterDock}, {width}, Qt::Horizontal);
+            pump(300);
+            for (const auto& tab : tabs) {
+                if (auto* button = findChild<QAbstractButton*>("roi-task-" + tab)) {
+                    button->click();
+                    pump(250);
+                }
+                QCoreApplication::processEvents();
+                const QString name = QString("roi_%1px_%2x%3_%4")
+                    .arg(width).arg(size.width()).arg(size.height()).arg(tab);
+                grab().save(dir.filePath(name + ".png"));
+                std::cout << "ROI_LAYOUT " << name.toStdString() << std::endl;
+                ++count;
+            }
+        }
+    }
+    std::cout << "ROI_LAYOUT_DONE " << count << std::endl;
+}
+
 void TestWindow::RunRoiEditOp(const QString& outputDir)
 {
     QDir dir(outputDir);

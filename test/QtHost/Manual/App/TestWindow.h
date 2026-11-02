@@ -83,6 +83,8 @@ public:
     void RunRoiColorStates(const QString& outputDir);
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
+    // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。
+    void RunRoiLayoutSweep(const QString& outputDir);
     bool IsStateReady() const { return m_stateReady; }
     // 浮出/悬浮的 dock 与菜单是独立顶层窗口，截图时按屏幕位置合成。
     QList<QWidget*> GetOverlayWidgets() const;

@@ -638,6 +638,7 @@ int main(int argc, char* argv[])
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"roi-layout", "ROI 页面布局矩阵截图（测试钩子，参数为证据目录）", "dir"});
     // 性能普查：载入数据后顺序执行显示开关，逐项记录提交/稳定耗时并写出 JSON。
     parser.addOption({"perf-sweep", "载入数据后顺序执行显示开关并输出耗时证据（测试钩子）", "path"});
     parser.addOption({"perf-actions", "分号分隔的显示开关动作（配合 --perf-sweep）", "list"});
@@ -705,6 +706,7 @@ int main(int argc, char* argv[])
         const auto roiShapes = parser.value("roi-shapes");
         const auto roiColorStates = parser.value("roi-color-states");
         const auto roiEditOp = parser.value("roi-editop");
+        const auto roiLayout = parser.value("roi-layout");
         const auto perfSweep = parser.value("perf-sweep");
         const auto renderBench = parser.value("render-bench");
         const auto cameraBench = parser.value("camera-bench");
@@ -755,7 +757,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, renderBench, renderBenchMoves, previewRepeats, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, renderBench, renderBenchMoves, previewRepeats, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
@@ -764,7 +766,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !renderBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !renderBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -776,6 +778,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
                         else if (!roiShapes.isEmpty()) window.RunRoiShapes(roiShapes);
                         else if (!roiColorStates.isEmpty()) window.RunRoiColorStates(roiColorStates);
+                        else if (!roiLayout.isEmpty()) window.RunRoiLayoutSweep(roiLayout);
                         else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
                         else if (!cameraBench.isEmpty()) RunCameraBench(window, cameraBench, cameraBenchMoves);
