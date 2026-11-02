@@ -190,6 +190,9 @@ private:
     TestRecordWriter m_records;
     QtHostPump m_pump;
     std::vector<View> m_views;
+    // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
+    bool m_dragCapture = false;
+    std::vector<qint64> m_dragFrames;
     // 表面结果默认显示只对新正式网格应用一次；用户之后的开关改动优先。
     QString m_lastSurfaceDefaultMesh;
     bool m_surfaceDefaultApplying = false;

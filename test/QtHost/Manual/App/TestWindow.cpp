@@ -33,6 +33,7 @@
 #include <QTextStream>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QtTest/QTest>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
@@ -539,7 +540,8 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         if (state) m_records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
     };
     m_pump.onRendered = [this] { UpdateMeasurements(); QueueObserve(); };
-    m_pump.onTiming = [this](const QString& name, qint64 ns) {m_records.AddTiming(name,ns);SetSynchronousSpan(name,ns);};
+    m_pump.onTiming = [this](const QString& name, qint64 ns) {m_records.AddTiming(name,ns);SetSynchronousSpan(name,ns);
+        if (m_dragCapture && name.startsWith("Render.")) m_dragFrames.push_back(QDateTime::currentMSecsSinceEpoch());};
     m_pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
     m_workflow.getRenderPending = [this](const std::string& id) { return m_pump.GetIsRenderPending(id); };
     m_workflow.getViewRenderPending = [this](const std::string& id) { return m_pump.GetIsViewPending(id); };
