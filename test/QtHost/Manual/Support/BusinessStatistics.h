@@ -58,11 +58,26 @@ public:
     QString GetInteractionMode() const;
     void ShowTable();
     QJsonObject GetHistogram() const { return m_data; }
+    // 传递函数折线编辑：节点 [标量, r, g, b, 不透明度]，与直方图共用同一标量横轴。
+    // 只有显示页在传递节点模式打开；阈值标线仍按原有 markers 绘制。
+    void SetTransferEditing(bool enabled);
+    bool IsTransferEditing() const { return m_transferEditing; }
+    void SetTransferNodes(const QJsonArray& nodes,int selected);
+    QJsonArray GetTransferNodes() const { return m_transferNodes; }
+    int GetTransferSelection() const { return m_transferSelected; }
+    // 自动化取证用：节点在绘图区内的像素位置（控件坐标）。
+    QPointF GetTransferNodePosition(int index) const;
     std::function<void(double,double)> onInterval;
     std::function<void(int)> onRow;
     // 仅 owner thread 的释放、确认或 Enter 同步通知；移动、取消和失效不通知。
     // 调用前已清除候选，回调可发既有请求、查询或关闭界面；返回后不沿用旧交互状态。
     std::function<void(const QString&,double)> onMarker;
+    // 拖动期间 final=false 用于实时预览，final=true 在松手时提交；返回值是节点新索引。
+    std::function<int(int,double,double,bool)> onTransferMove;
+    std::function<int(double,double)> onTransferAdd;
+    std::function<int(int)> onTransferRemove;
+    std::function<void(int)> onTransferColorPick;
+    std::function<void(int)> onTransferSelect;
 protected:
     void resizeEvent(QResizeEvent* event) override;
     void hideEvent(QHideEvent* event) override;
@@ -103,6 +118,9 @@ private:
     bool m_compact=false;
     bool m_derivedGrayMarkers=false;
     bool m_derivedEditable=false;
+    bool m_transferEditing=false;
+    QJsonArray m_transferNodes;
+    int m_transferSelected=0;
     int m_tableTab=-1;
     QString m_interactionContext;
     QStringList m_interactionModes;

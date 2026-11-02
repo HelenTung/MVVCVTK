@@ -15,6 +15,9 @@
 #include "Support/ObjectBrowser.h"
 #include "Support/ParameterEditor.h"
 #include "Support/TransferEditor.h"
+#include <algorithm>
+#include <cmath>
+#include <memory>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -135,6 +138,17 @@ QIcon DockButtonIcon(bool close)
     if(close){painter.drawLine(6,6,14,14);painter.drawLine(14,6,6,14);}
     else{painter.drawRect(5,7,8,8);painter.drawLine(11,9,15,5);painter.drawLine(15,5,15,9);painter.drawLine(15,5,11,5);}
     painter.end();return QIcon(pixmap);
+}
+QString VolumeQualityName(HostVolumeQuality quality)
+{
+    switch(quality){
+    case HostVolumeQuality::Auto:return "Auto";
+    case HostVolumeQuality::Low:return "Low";
+    case HostVolumeQuality::High:return "High";
+    case HostVolumeQuality::XHigh:return "XHigh";
+    case HostVolumeQuality::Ultra:return "Ultra";
+    }
+    return "High";
 }
 QString RoiShapeName(RoiShape shape)
 {
@@ -1982,6 +1996,7 @@ void TestWindow::OpenTransferEditor()
         m_transferEditor->onPublished=[this]{
             if(m_histogramMode=="transfer")if(auto* view=GetModule("View")){view->Observe();view->RefreshGrayStatistics();}
         };
+        m_transferEditor->onModelChanged=[this]{ SyncTransferNodes(); };
         m_transferEditor->onOverallOpacity=[this](double value){
             // 显示页的 3D 不透明度字段与窗口保持同一数值（只同步界面，不重复发请求）。
             if(auto* page=m_pageById.value("display"))
@@ -2003,6 +2018,10 @@ void TestWindow::OpenTransferEditor()
         opacity=state->material.opacity;
     const QString dataset=input?QString::fromStdString(input->metadata.identity.datasetId):QString();
     m_transferEditor->SetContext(dataset,"主三维",low,high,applied,opacity);
+    if(const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"}):std::optional<HostRenderViewState>{})
+        m_transferEditor->SetRestoreQuality(VolumeQualityName(state->volumeQuality));
+    BindTransferHistogram();
+    SyncTransferNodes();
     m_transferEditor->show();
     m_transferEditor->raise();
     m_transferEditor->activateWindow();
@@ -2011,10 +2030,41 @@ void TestWindow::OpenTransferEditor()
 }
 void TestWindow::SetTransferSelection(const QString& key)
 {
-    if(auto* view=GetModule("View")){
-        view->SetTransferSelection(key);
-        if(m_histogramMode=="transfer" && !m_isClosing)view->RefreshGrayStatistics();
-    }
+    // 传递节点改由直方图折线覆盖层绘制；选择只同步给显示页，不再整份重读统计。
+    if(auto* view=GetModule("View"))view->SetTransferSelection(key);
+}
+void TestWindow::SyncTransferNodes()
+{
+    if(!m_transferEditor)return;
+    auto* view=GetModule("View");
+    if(!view)return;
+    if(auto* stats=view->GetGrayStatisticsWidget())
+        stats->SetTransferNodes(m_transferEditor->GetNodes(),m_transferEditor->GetSelectedIndex());
+}
+void TestWindow::BindTransferHistogram()
+{
+    auto* view=GetModule("View");
+    if(!view)return;
+    auto* stats=view->GetGrayStatisticsWidget();
+    if(!stats)return;
+    stats->onTransferMove=[this](int index,double scalar,double alpha,bool final){
+        if(!m_transferEditor)return -1;
+        if(!final)if(const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"}):std::optional<HostRenderViewState>{})
+            m_transferEditor->SetRestoreQuality(VolumeQualityName(state->volumeQuality));
+        return m_transferEditor->MoveNodeAt(index,scalar,alpha,final);
+    };
+    stats->onTransferAdd=[this](double scalar,double alpha){
+        return m_transferEditor?m_transferEditor->AddNodeAt(scalar,alpha):-1;
+    };
+    stats->onTransferRemove=[this](int index){
+        return m_transferEditor?m_transferEditor->RemoveNodeAt(index):-1;
+    };
+    stats->onTransferColorPick=[this](int index){
+        if(m_transferEditor)m_transferEditor->PickColor(index);
+    };
+    stats->onTransferSelect=[this](int index){
+        if(m_transferEditor)m_transferEditor->SelectNode(index);
+    };
 }
 void TestWindow::ShowHistogram()
 {
@@ -3334,8 +3384,8 @@ bool TestWindow::ApplyState(const QString& state)
     }
     if(state=="view-split"){SetViewLayout(0);return true;}    if(state=="view-reset"){ResetLayout();return true;}
     if(state=="view-lock"){if(m_lockAction)m_lockAction->setChecked(true);return m_lockAction!=nullptr;}
-    if(state=="tf-default" || state=="tf-add" || state=="tf-delete" || state=="tf-drag"
-        || state=="tf-invalid" || state=="tf-reopen" || state=="tf-histogram" || state=="tf-histogram-drag"
+    if(state=="tf-default" || state=="tf-add" || state=="tf-delete" || state=="tf-color" || state=="tf-ops" || state=="tf-drag"
+        || state=="tf-drag-long" || state=="tf-invalid" || state=="tf-reopen" || state=="tf-histogram" || state=="tf-histogram-drag"
         || state=="tf-keys"){
         auto* view=GetModule("View");
         if(!view){
@@ -3355,40 +3405,40 @@ bool TestWindow::ApplyState(const QString& state)
             OpenTransferEditor();
             if(!m_transferEditor){m_stateReady=true;return;}
             if(state=="tf-add"){
-                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-color"))button->click();
-                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-opacity"))button->click();
+                // 统一节点模型：每次添加一个同时带颜色和不透明度的节点。
+                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-node")){button->click();button->click();}
                 std::cout<<"TFADD model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
             }else if(state=="tf-delete"){
-                if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-opacity-mode"))button->click();
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
                 if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-delete-node"))button->click();
                 std::cout<<"TFDELETE model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            }else if(state=="tf-color"){
+                m_transferEditor->SelectNodeByKey("transfer:opacity:2");
+                if(auto* red=m_transferEditor->findChild<QLineEdit*>("tf-rgb-0"))red->setText("1");
+                if(auto* green=m_transferEditor->findChild<QLineEdit*>("tf-rgb-1"))green->setText("0.25");
+                if(auto* blue=m_transferEditor->findChild<QLineEdit*>("tf-rgb-2"))blue->setText("0");
+                std::cout<<"TFCOLOR model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
             }else if(state=="tf-drag"){
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
                 const auto model=m_transferEditor->GetModel();
                 const auto before=model["opacities"].toArray();
                 const double oldScalar=before.size()>1?before[1].toArray()[0].toDouble():0.0;
                 const double oldAlpha=before.size()>1?before[1].toArray()[1].toDouble():0.0;
-                auto low=oldScalar,high=oldScalar;
-                for(const auto* key:{"colors","opacities"})
-                    for(const auto& value:model[QString::fromLatin1(key)].toArray()){
-                        const auto node=value.toArray();
-                        if(node.isEmpty())continue;
-                        low=std::min(low,node[0].toDouble());high=std::max(high,node[0].toDouble());
-                    }
-                if(high<=low)high=low+1;
-                auto* rails=m_transferEditor->findChild<QWidget*>("tf-rails");
-                if(rails){
-                    // 进程内鼠标事件：X 拖动改 scalar，Y 同时偏移用于证明只改横轴。
-                    const int x=24+qRound((oldScalar-low)/(high-low)*(rails->width()-48));
-                    const int y=148;
-                    const int target=std::min(rails->width()-24,x+30);
-                    QMouseEvent press(QEvent::MouseButtonPress,QPointF(x,y),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
-                    QCoreApplication::sendEvent(rails,&press);
-                    QMouseEvent move(QEvent::MouseMove,QPointF(target,y+40),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
-                    QCoreApplication::sendEvent(rails,&move);
-                    QMouseEvent release(QEvent::MouseButtonRelease,QPointF(target,y+40),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
-                    QCoreApplication::sendEvent(rails,&release);
+                auto* viewPanel=GetModule("View");
+                auto* stats=viewPanel?viewPanel->GetGrayStatisticsWidget():nullptr;
+                auto* plot=stats?stats->findChild<QWidget*>("businessHistogramPlot"):nullptr;
+                if(plot && stats){
+                    ShowHistogram();
+                    if(viewPanel){viewPanel->Observe();viewPanel->RefreshGrayStatistics();}
+                    SyncTransferNodes();
+                    const auto start=stats->GetTransferNodePosition(1);
+                    const QPoint target(qRound(start.x())+30,qRound(start.y())-30);
+                    QMouseEvent press(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(plot,&press);
+                    QMouseEvent move(QEvent::MouseMove,QPointF(target),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(plot,&move);
+                    QMouseEvent release(QEvent::MouseButtonRelease,QPointF(target),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(plot,&release);
                 }
                 const auto after=m_transferEditor->GetModel()["opacities"].toArray();
                 const double newScalar=after.size()>1?after[1].toArray()[0].toDouble():0.0;
@@ -3396,6 +3446,90 @@ bool TestWindow::ApplyState(const QString& state)
                 std::cout<<"TFDRAG key=transfer:opacity:1 old="<<oldScalar<<" new="<<newScalar
                          <<" alphaBefore="<<oldAlpha<<" alphaAfter="<<newAlpha
                          <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            }else if(state=="tf-ops"){
+                // 一次运行依次取证：加节点、拖动、改颜色、删节点。
+                m_transferEditor->SelectNodeByKey("transfer:opacity:1");
+                auto* viewPanel=GetModule("View");
+                auto* stats=viewPanel?viewPanel->GetGrayStatisticsWidget():nullptr;
+                auto* plot=stats?stats->findChild<QWidget*>("businessHistogramPlot"):nullptr;
+                if(plot && stats){
+                    ShowHistogram();
+                    if(viewPanel){viewPanel->Observe();viewPanel->RefreshGrayStatistics();}
+                    SyncTransferNodes();
+                    auto* timer=new QTimer(this);
+                    timer->setInterval(700);
+                    auto step=std::make_shared<int>(0);
+                    connect(timer,&QTimer::timeout,this,[this,plot,stats,step,timer]{
+                        const int phase=(*step)++;
+                        if(phase==0){
+                            if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-node"))button->click();
+                            std::cout<<"TFOP add model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                        }else if(phase==1){
+                            const auto start=stats->GetTransferNodePosition(m_transferEditor->GetSelectedIndex());
+                            const QPointF target(start.x()+35,start.y()-30);
+                            QMouseEvent press(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                            QCoreApplication::sendEvent(plot,&press);
+                            QMouseEvent move(QEvent::MouseMove,target,Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+                            QCoreApplication::sendEvent(plot,&move);
+                            QMouseEvent release(QEvent::MouseButtonRelease,target,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                            QCoreApplication::sendEvent(plot,&release);
+                            std::cout<<"TFOP drag model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                        }else if(phase==2){
+                            if(auto* red=m_transferEditor->findChild<QLineEdit*>("tf-rgb-0"))red->setText("0.9");
+                            if(auto* green=m_transferEditor->findChild<QLineEdit*>("tf-rgb-1"))green->setText("0.3");
+                            if(auto* blue=m_transferEditor->findChild<QLineEdit*>("tf-rgb-2"))blue->setText("0.1");
+                            std::cout<<"TFOP color model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                        }else if(phase==3){
+                            if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-delete-node"))button->click();
+                            std::cout<<"TFOP delete model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                        }else{
+                            timer->stop();timer->deleteLater();
+                            QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
+                        }
+                    });
+                    timer->start();
+                    return;
+                }
+                m_stateReady=true;
+            }else if(state=="tf-drag-long"){
+                // 交互帧间隔取证：连续拖动节点，RT_FRAME 行由 QtHostPump 按现有开关输出。
+                m_transferEditor->SelectNodeByKey("transfer:opacity:1");
+                auto* viewPanel=GetModule("View");
+                auto* stats=viewPanel?viewPanel->GetGrayStatisticsWidget():nullptr;
+                auto* plot=stats?stats->findChild<QWidget*>("businessHistogramPlot"):nullptr;
+                if(plot && stats){
+                    ShowHistogram();
+                    if(viewPanel){viewPanel->Observe();viewPanel->RefreshGrayStatistics();}
+                    SyncTransferNodes();
+                    const auto start=stats->GetTransferNodePosition(1);
+                    auto* timer=new QTimer(this);
+                    timer->setInterval(8);
+                    auto step=std::make_shared<int>(0);
+                    connect(timer,&QTimer::timeout,this,[this,plot,start,step,timer]{
+                        const int count=150;
+                        if(*step==0){
+                            QMouseEvent press(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                            QCoreApplication::sendEvent(plot,&press);
+                            std::cout<<"TFDRAGLONG begin"<<std::endl;
+                        }
+                        const double t=double(*step)/count;
+                        const QPointF point(start.x()+std::sin(t*6.283185307179586)*40.0,
+                            start.y()+std::sin(t*12.566370614359172)*45.0);
+                        QMouseEvent move(QEvent::MouseMove,point,Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+                        QCoreApplication::sendEvent(plot,&move);
+                        if(++*step>=count){
+                            QMouseEvent release(QEvent::MouseButtonRelease,point,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                            QCoreApplication::sendEvent(plot,&release);
+                            timer->stop();timer->deleteLater();
+                            std::cout<<"TFDRAGLONG end model="
+                                <<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                            QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
+                        }
+                    });
+                    timer->start();
+                    return;
+                }
+                m_stateReady=true;
             }else if(state=="tf-invalid"){
                 if(auto* scalar=m_transferEditor->findChild<QLineEdit*>("tf-node-scalar"))scalar->setText("abc");
                 std::cout<<"TFINVALID model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
@@ -3414,14 +3548,16 @@ bool TestWindow::ApplyState(const QString& state)
                 std::cout<<"TFHIST selected="<<m_transferEditor->SelectedKey().toStdString()<<std::endl;
             }else if(state=="tf-keys"){
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
-                auto* rails=m_transferEditor->findChild<QWidget*>("tf-rails");
-                if(rails){
-                    rails->setFocus();
+                auto* viewPanel=GetModule("View");
+                auto* stats=viewPanel?viewPanel->GetGrayStatisticsWidget():nullptr;
+                auto* plot=stats?stats->findChild<QWidget*>("businessHistogramPlot"):nullptr;
+                if(plot){
+                    plot->setFocus();
                     for(const auto key:{Qt::Key_Right,Qt::Key_PageDown}){
                         QKeyEvent press(QEvent::KeyPress,key,Qt::NoModifier);
-                        QCoreApplication::sendEvent(rails,&press);
+                        QCoreApplication::sendEvent(plot,&press);
                         QKeyEvent release(QEvent::KeyRelease,key,Qt::NoModifier);
-                        QCoreApplication::sendEvent(rails,&release);
+                        QCoreApplication::sendEvent(plot,&release);
                     }
                 }
                 std::cout<<"TFKEYS selected="<<m_transferEditor->SelectedKey().toStdString()

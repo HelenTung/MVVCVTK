@@ -12,6 +12,7 @@
 #include <QTabWidget>
 #include <QTabBar>
 #include <QToolButton>
+#include <QToolTip>
 #include <QHBoxLayout>
 #include <QSignalBlocker>
 #include <QWheelEvent>
@@ -77,9 +78,10 @@ class BusinessStatistics::Plot final : public QWidget {
 public:
     explicit Plot(BusinessStatistics& owner):QWidget(&owner),m_owner(owner){setObjectName("businessHistogramPlot");setMinimumHeight(150);setMouseTracking(true);setFocusPolicy(Qt::StrongFocus);setAccessibleName("灰度直方图；方向键调整候选，Enter 提交，Esc 取消");}
     void ResetRange(){m_owner.CancelInteraction();m_hasRange=false;update();}
-    void CancelInteraction(){m_dragKey.clear();m_dragMode.clear();m_pressBin=-1;m_dragSource={};m_pressSource={};update();}
+    void CancelInteraction(){m_dragKey.clear();m_dragMode.clear();m_pressBin=-1;m_dragSource={};m_pressSource={};m_transferDrag=-1;update();}
     void ValidateMarkers(const QJsonArray& markers){if(m_dragKey.isEmpty())return;for(const auto item:markers){const auto marker=item.toObject();if(marker["key"].toString(marker["label"].toString())==m_dragKey && marker["editable"].toBool())return;}CancelInteraction();}
     QJsonObject SourceStamp() const{return GetSourceStamp();}
+    QPointF MapTransferNode(int index) const{if(index<0 || index>=m_owner.m_transferNodes.size())return {};return TransferPoint(m_owner.m_transferNodes[index].toArray());}
     // 体素数量轴按图册用一位有效数字的 e 记法；小数量仍给普通数字。
     static QString FormatCount(double value,const QLocale& locale)
     {
@@ -143,6 +145,67 @@ protected:
             painter.drawRect(QRectF(x+w*0.5,area.bottom()-h,std::max(0.5,w*0.5-0.5),h));
         }
         painter.restore();
+        // 传递函数折线：与直方图共用标量横轴，纵向表示不透明度；颜色只在节点与填充里表达。
+        if(TransferActive()){
+            const auto& nodes=m_owner.m_transferNodes;
+            QPolygonF curve,areaFill;
+            QLinearGradient nodeColors(area.topLeft(),area.topRight());
+            const auto pointOf=[&](const QJsonArray& node) {
+                const double scalar=node[0].toDouble();
+                const double x=area.left()+area.width()*(scalar-low)/span;
+                const double y=area.bottom()-qBound(0.0,node[4].toDouble(),1.0)*area.height();
+                return QPointF(x,y);
+            };
+            for(int index=0;index<nodes.size();++index){
+                const auto node=nodes[index].toArray();
+                if(node.size()<5)continue;
+                const auto point=pointOf(node);
+                curve<<point;
+                if(areaFill.isEmpty())areaFill<<QPointF(point.x(),area.bottom());
+                areaFill<<point;
+                const double t=qBound(0.0,node[0].toDouble()>=low && high>low ? (node[0].toDouble()-low)/span : 0.0,1.0);
+                nodeColors.setColorAt(t,QColor::fromRgbF(qBound(0.0,node[1].toDouble(),1.0),
+                    qBound(0.0,node[2].toDouble(),1.0),qBound(0.0,node[3].toDouble(),1.0),0.38));
+            }
+            if(curve.size()>=2){
+                areaFill<<QPointF(curve.last().x(),area.bottom());
+                painter.save();painter.setClipRect(area);
+                painter.setPen(Qt::NoPen);painter.setBrush(nodeColors);painter.drawPolygon(areaFill);
+                QColor lineColor=GetWorkbenchActiveViewColor().lighter(135);
+                painter.setBrush(Qt::NoBrush);painter.setPen(QPen(lineColor,1.6));painter.drawPolyline(curve);
+                painter.restore();
+                painter.save();painter.setClipRect(area.adjusted(-7,-7,7,7));
+                for(int index=0;index<nodes.size();++index){
+                    const auto node=nodes[index].toArray();
+                    if(node.size()<5)continue;
+                    const auto center=pointOf(node);
+                    const bool selected=index==m_owner.m_transferSelected;
+                    const QRectF square(center-QPointF(4.5,4.5),QSizeF(9,9));
+                    painter.setPen(QPen(selected?colors.marker:QColor(colors.surface.red()/3,colors.surface.green()/3,colors.surface.blue()/3),
+                        selected?2:1));
+                    painter.setBrush(QColor::fromRgbF(qBound(0.0,node[1].toDouble(),1.0),qBound(0.0,node[2].toDouble(),1.0),
+                        qBound(0.0,node[3].toDouble(),1.0)));
+                    painter.drawRect(square);
+                    if(selected){
+                        painter.setPen(QPen(colors.marker,1,Qt::DashLine));painter.setBrush(Qt::NoBrush);
+                        painter.drawRect(QRectF(center-QPointF(8,8),QSizeF(16,16)));
+                    }
+                }
+                painter.restore();
+            }
+            // 右侧不透明度刻度（0–100%），与左侧体素数量轴分开。
+            painter.setPen(colors.text);
+            painter.drawText(QRectF(area.right()+6,area.top()-textHeight-2,60,textHeight),
+                Qt::AlignLeft|Qt::AlignBottom,"不透明度");
+            for(int i=0;i<=4;++i){
+                const double y=area.bottom()-area.height()*i/4.0;
+                painter.setPen(QPen(colors.grid,1,Qt::DashLine));
+                painter.drawLine(QPointF(area.right(),y),QPointF(area.right()+4,y));
+                painter.setPen(colors.text);
+                painter.drawText(QRectF(area.right()+7,y-textHeight/2.,40,textHeight),
+                    Qt::AlignLeft|Qt::AlignVCenter,QString::number(i*25)+"%");
+            }
+        }
         // 横轴四个刻度：两端贴边，中间三等分。
         painter.setPen(colors.text);
         for(int i=0;i<=3;++i){
@@ -176,9 +239,12 @@ protected:
             painter.setPen(QPen(colors.comparison,1.2));
             painter.drawLine(QPointF(xl,area.top()+6),QPointF(xr,area.top()+6));
         }
-        int labelRow=0;double lastLabelRight=-1e9;
+        // 标签按行分配空位，逐个检查与已有标签矩形是否相交，避免标线密集时文字重叠。
+        std::vector<std::vector<QRectF>> labelLanes;
         if(high>low) for(const auto marker:m_owner.m_data["markers"].toArray()) {
             const auto item=marker.toObject();const auto key=item["key"].toString(item["label"].toString());const bool candidate=key==m_dragKey;
+            // 传递函数节点由折线覆盖层绘制，不再作为全高标线参与标签排布。
+            if(key.startsWith("transfer:"))continue;
             const auto value=candidate?m_candidate:item["value"].toDouble();if(value<low || value>high)continue;
             const auto x=area.left()+area.width()*(value-low)/span;const bool editable=item["editable"].toBool();
             const auto toneName=item["tone"].toString();
@@ -193,23 +259,54 @@ protected:
             // ISO 等可编辑标线只保留细竖线与文字，不再绘制顶端方块；窗口上下限仍用圆手柄。
             const auto legend=item["label"].toString()+" "+locale.toString(value,'g',5);
             const auto legendWidth=fontMetrics().horizontalAdvance(legend);
-            if(x+4<lastLabelRight)++labelRow;else labelRow=0;
             // 靠右边缘的标线把文字画在左侧，避免“材料”等右端标记的标签被裁掉。
-            const double labelX=legendWidth+8<=area.right()-x ? x+4 : std::max<double>(area.left(),x-4-legendWidth);
-            const auto labelY=area.top()+2+labelRow*(textHeight+1);
-            const auto clipped=fontMetrics().elidedText(legend,Qt::ElideRight,std::max(1,int(area.right()-labelX-2)));
-            painter.setPen(tone);painter.drawText(QRectF(labelX,labelY,std::max(1.,area.right()-labelX),textHeight),Qt::AlignLeft|Qt::AlignTop,clipped);
-            lastLabelRight=labelX+std::min<double>(legendWidth,area.right()-labelX);
+            double labelX=legendWidth+8<=area.right()-x ? x+4 : std::max<double>(area.left(),x-4-legendWidth);
+            labelX=std::min(labelX,std::max<double>(area.left(),area.right()-legendWidth));
+            QRectF labelRect;
+            for(std::size_t lane=0;lane<6;++lane){
+                if(labelLanes.size()<=lane)labelLanes.resize(lane+1);
+                const QRectF candidate(labelX,area.top()+2+double(lane)*(textHeight+1),
+                    std::max(1.0,std::min<double>(legendWidth,area.right()-labelX)),textHeight);
+                bool overlaps=false;
+                for(const auto& used:labelLanes[lane])if(used.intersects(candidate)){overlaps=true;break;}
+                if(!overlaps){labelLanes[lane].push_back(candidate);labelRect=candidate;break;}
+            }
+            if(labelRect.isNull())labelRect=QRectF(labelX,area.top()+2,std::max(1.0,std::min<double>(legendWidth,area.right()-labelX)),textHeight);
+            const auto clipped=fontMetrics().elidedText(legend,Qt::ElideRight,std::max(1,int(labelRect.width())));
+            painter.setPen(tone);painter.drawText(labelRect,Qt::AlignLeft|Qt::AlignTop,clipped);
             if(candidate){painter.setPen(colors.marker);painter.drawText(QRectF(area.left(),area.top()+4,area.width(),textHeight),Qt::AlignCenter,locale.toString(value,'g',6));}
         }
     }
     void mouseMoveEvent(QMouseEvent* event) override {
+        // 传递节点拖动：X 改标量，Y 改不透明度；拖动期间持续预览。
+        if(m_transferDrag>=0){
+            const auto area=GetPlotArea();
+            const double scalar=ValueAt(event->pos().x());
+            const double alpha=area.height()>0?std::clamp(1.0-(event->pos().y()-area.top())/area.height(),0.0,1.0):0.0;
+            if(m_owner.onTransferMove){
+                const int index=m_owner.onTransferMove(m_transferDrag,scalar,alpha,false);
+                if(index>=0){m_transferDrag=index;m_owner.m_transferSelected=index;}
+            }
+            setCursor(Qt::SizeAllCursor);
+            if(m_transferDrag>=0 && m_transferDrag<m_owner.m_transferNodes.size())
+                QToolTip::showText(event->globalPos(),TransferTooltip(m_transferDrag),this);
+            update();return;
+        }
         if(!m_dragKey.isEmpty()) {
             if(m_dragSource!=GetSourceStamp() || !m_owner.onMarker){CancelInteraction();return;}
             m_candidate=ValueAt(event->pos().x());static_cast<MarkerInput*>(m_owner.m_markerValue)->SetNumber(m_candidate);
             setCursor(Qt::SizeHorCursor);
             std::cout<<"MARKERDRAG move key="<<m_dragKey.toStdString()<<" candidate="<<m_candidate<<std::endl;
             update();return;
+        }
+        if(TransferActive()){
+            const int hit=TransferHit(event->pos());
+            if(hit>=0){
+                setCursor(Qt::SizeAllCursor);setToolTip({});
+                QToolTip::showText(event->globalPos(),TransferTooltip(hit),this);
+                return;
+            }
+            QToolTip::hideText();
         }
         // 悬停在可拖动标线附近时给出水平调整光标。
         setCursor(Qt::ArrowCursor);
@@ -234,7 +331,21 @@ protected:
         } else setToolTip({});
     }
     void mousePressEvent(QMouseEvent* event) override {
+        if(event->button()==Qt::RightButton && TransferActive()){
+            const int hit=TransferHit(event->pos());
+            if(hit>=0 && m_owner.onTransferRemove){m_owner.CancelInteraction();setFocus();m_owner.onTransferRemove(hit);}
+            return;
+        }
         if(event->button()!=Qt::LeftButton)return;m_owner.CancelInteraction();setFocus();
+        if(TransferActive()){
+            const int hit=TransferHit(event->pos());
+            if(hit>=0){
+                m_transferDrag=hit;m_owner.m_transferSelected=hit;
+                if(m_owner.onTransferSelect)m_owner.onTransferSelect(hit);
+                setCursor(Qt::SizeAllCursor);
+                return;
+            }
+        }
         const auto edges=m_owner.m_data["edges"].toArray();if(edges.size()<2)return;
         const auto low=m_hasRange?m_low:edges.first().toDouble(),high=m_hasRange?m_high:edges.last().toDouble();
         if(m_owner.onMarker && high>low)for(const auto value:m_owner.m_data["markers"].toArray()) {
@@ -250,8 +361,35 @@ protected:
         }
         m_pressX=event->pos().x();m_pressBin=GetBin(event->pos(),edges.size()-1);m_pressSource=GetSourceStamp();m_pressMode=m_owner.GetInteractionMode();
     }
+    void mouseDoubleClickEvent(QMouseEvent* event) override {
+        if(event->button()==Qt::LeftButton && TransferActive()){
+            const int hit=TransferHit(event->pos());
+            if(hit>=0){
+                if(m_owner.onTransferColorPick)m_owner.onTransferColorPick(hit);
+                return;
+            }
+            const auto area=GetPlotArea();
+            if(area.contains(event->pos()) && m_owner.onTransferAdd){
+                const double scalar=ValueAt(event->pos().x());
+                const double alpha=area.height()>0?std::clamp(1.0-(event->pos().y()-area.top())/area.height(),0.0,1.0):0.0;
+                const int index=m_owner.onTransferAdd(scalar,alpha);
+                if(index>=0){m_owner.m_transferSelected=index;if(m_owner.onTransferSelect)m_owner.onTransferSelect(index);}
+                return;
+            }
+        }
+        QWidget::mouseDoubleClickEvent(event);
+    }
     void mouseReleaseEvent(QMouseEvent* event) override {
         if(event->button()!=Qt::LeftButton)return;
+        if(m_transferDrag>=0){
+            const auto area=GetPlotArea();
+            const double scalar=ValueAt(event->pos().x());
+            const double alpha=area.height()>0?std::clamp(1.0-(event->pos().y()-area.top())/area.height(),0.0,1.0):0.0;
+            const int index=m_transferDrag;m_transferDrag=-1;
+            if(m_owner.onTransferMove)m_owner.onTransferMove(index,scalar,alpha,true);
+            QToolTip::hideText();setCursor(Qt::ArrowCursor);update();
+            return;
+        }
         if(!m_dragKey.isEmpty()){
             const auto key=m_dragKey;const auto value=m_candidate;const auto source=m_dragSource;const auto mode=m_dragMode;CancelInteraction();const auto callback=m_owner.onMarker;
             setCursor(Qt::ArrowCursor);
@@ -260,6 +398,8 @@ protected:
             if(submitted)callback(key,value);
             return;
         }
+        // 传递节点模式下空白单击不启用区间选择，避免与节点编辑混淆。
+        if(TransferActive())return;
         const auto edges=m_owner.m_data["edges"].toArray();const auto i=GetBin(event->pos(),edges.size()-1);
         const auto select=m_owner.onInterval;
         const auto pressBin=m_pressBin;const auto pressSource=m_pressSource;const auto pressMode=m_pressMode;const auto pressX=m_pressX;m_pressBin=-1;
@@ -279,6 +419,42 @@ protected:
     void keyPressEvent(QKeyEvent* event) override {
         if(event->key()==Qt::Key_Home && event->modifiers()==Qt::NoModifier){m_hasRange=false;m_owner.CancelInteraction();update();return;}
         if(event->key()==Qt::Key_Escape){CancelInteraction();m_owner.CancelInteraction();return;}
+        if(TransferActive()){
+            const auto& nodes=m_owner.m_transferNodes;
+            const int selected=std::clamp(m_owner.m_transferSelected,0,qMax(0,nodes.size()-1));
+            if(!nodes.isEmpty()){
+                const auto node=nodes[selected].toArray();
+                const auto edges=m_owner.m_data["edges"].toArray();
+                const double domainLow=edges.isEmpty()?0:edges.first().toDouble(),domainHigh=edges.isEmpty()?1:edges.last().toDouble();
+                if(event->key()==Qt::Key_Delete){
+                    if(m_owner.onTransferRemove)m_owner.onTransferRemove(selected);
+                    event->accept();return;
+                }
+                if(event->key()==Qt::Key_PageUp || event->key()==Qt::Key_PageDown){
+                    if(nodes.size()>1){
+                        const int delta=event->key()==Qt::Key_PageDown?1:nodes.size()-1;
+                        const int next=(selected+delta)%nodes.size();
+                        m_owner.m_transferSelected=next;
+                        if(m_owner.onTransferSelect)m_owner.onTransferSelect(next);
+                    }
+                    event->accept();return;
+                }
+                if(event->key()==Qt::Key_Left || event->key()==Qt::Key_Right
+                    || event->key()==Qt::Key_Up || event->key()==Qt::Key_Down){
+                    const double scale=event->modifiers().testFlag(Qt::ShiftModifier)?0.1:1.0;
+                    double scalar=node[0].toDouble(),alpha=node[4].toDouble();
+                    if(event->key()==Qt::Key_Left)scalar-=(domainHigh-domainLow)/1000.0*scale;
+                    else if(event->key()==Qt::Key_Right)scalar+=(domainHigh-domainLow)/1000.0*scale;
+                    else if(event->key()==Qt::Key_Up)alpha+=0.01*scale;
+                    else alpha-=0.01*scale;
+                    if(m_owner.onTransferMove){
+                        const int index=m_owner.onTransferMove(selected,scalar,std::clamp(alpha,0.0,1.0),true);
+                        if(index>=0)m_owner.m_transferSelected=index;
+                    }
+                    event->accept();return;
+                }
+            }
+        }
         if(m_owner.GetInteractionMode()=="查看分布"){QWidget::keyPressEvent(event);return;}
         if(event->key()==Qt::Key_Left || event->key()==Qt::Key_Right) {
             if(m_dragKey.isEmpty())for(const auto value:m_owner.m_data["markers"].toArray()){const auto marker=value.toObject();if(marker["editable"].toBool()){m_dragKey=marker["key"].toString(marker["label"].toString());m_candidate=marker["value"].toDouble();m_dragSource=GetSourceStamp();m_dragMode=m_owner.GetInteractionMode();break;}}
@@ -297,7 +473,48 @@ private:
     QString m_dragKey,m_dragMode,m_pressMode;
     QJsonObject m_dragSource,m_pressSource;
     int m_pressX=0,m_pressBin=-1;
-    QRectF GetPlotArea() const {const int textHeight=fontMetrics().height()+2;const int top=textHeight+6,bottom=m_owner.m_compact?textHeight+8:textHeight*2+8;return QRectF(46,top,std::max(0,width()-54),std::max(0,height()-top-bottom));}
+    int m_transferDrag=-1;
+    bool TransferActive() const {return m_owner.m_transferEditing && m_owner.m_transferNodes.size()>=2
+        && m_owner.GetInteractionMode()!="查看分布";}
+    QPointF TransferPoint(const QJsonArray& node) const
+    {
+        const auto edges=m_owner.m_data["edges"].toArray();
+        const double low=m_hasRange?m_low:edges.isEmpty()?0.0:edges.first().toDouble();
+        const double high=m_hasRange?m_high:edges.isEmpty()?1.0:edges.last().toDouble();
+        const auto area=GetPlotArea();
+        if(high<=low || area.width()<=0 || area.height()<=0)return {};
+        return QPointF(area.left()+area.width()*(node[0].toDouble()-low)/(high-low),
+            area.bottom()-qBound(0.0,node[4].toDouble(),1.0)*area.height());
+    }
+    int TransferHit(const QPoint& point) const
+    {
+        if(!TransferActive())return -1;
+        int best=-1;double bestDistance=10.0;
+        for(int index=0;index<m_owner.m_transferNodes.size();++index){
+            const auto node=m_owner.m_transferNodes[index].toArray();
+            if(node.size()<5)continue;
+            const auto center=TransferPoint(node);
+            const double distance=std::hypot(center.x()-point.x(),center.y()-point.y());
+            if(distance<=bestDistance){bestDistance=distance;best=index;}
+        }
+        return best;
+    }
+    QString TransferTooltip(int index) const
+    {
+        if(index<0 || index>=m_owner.m_transferNodes.size())return {};
+        const auto node=m_owner.m_transferNodes[index].toArray();
+        if(node.size()<5)return {};
+        const QColor color=QColor::fromRgbF(qBound(0.0,node[1].toDouble(),1.0),
+            qBound(0.0,node[2].toDouble(),1.0),qBound(0.0,node[3].toDouble(),1.0));
+        return QString("值 %1 / 不透明度 %2 / 颜色 %3")
+            .arg(QString::number(node[0].toDouble(),'g',7))
+            .arg(QString::number(node[4].toDouble(),'g',4))
+            .arg(color.name().toUpper());
+    }
+    QRectF GetPlotArea() const {const int textHeight=fontMetrics().height()+2;const int top=textHeight+6,bottom=m_owner.m_compact?textHeight+8:textHeight*2+8;
+        // 传递函数编辑时右侧留出 0–100% 不透明度刻度，不与左侧体素数量轴混用。
+        const int right=m_owner.m_transferEditing?68:8;
+        return QRectF(46,top,std::max(0,width()-46-right),std::max(0,height()-top-bottom));}
     void CommitCandidate(){if(m_dragKey.isEmpty() || m_dragSource!=GetSourceStamp() || m_dragMode!=m_owner.GetInteractionMode())return;const auto key=m_dragKey;const auto value=m_candidate;const auto source=m_dragSource;const auto mode=m_dragMode;CancelInteraction();const auto callback=m_owner.onMarker;if(source==GetSourceStamp() && mode==m_owner.GetInteractionMode() && callback)callback(key,value);}
     QJsonObject GetSourceStamp() const {
         const auto edges=m_owner.m_data["edges"].toArray();QJsonArray modes;for(const auto& mode:m_owner.m_interactionModes)modes.append(mode);
@@ -462,6 +679,24 @@ void BusinessStatistics::SetMarkers(const QJsonArray& markers){
     m_markerValue->setVisible(editable);m_markerValue->setAccessibleName("当前用途的阈值候选值");m_applyMarker->setVisible(editable);m_markerRow->setVisible(editable&&!m_inlineMarker&&!m_compact);
     m_markerValue->setEnabled(GetInteractionMode()!="查看分布");m_applyMarker->setEnabled(GetInteractionMode()!="查看分布");
     m_data["markers"]=all;m_plot->update();
+}
+void BusinessStatistics::SetTransferEditing(bool enabled)
+{
+    if(m_transferEditing==enabled)return;
+    m_transferEditing=enabled;m_plot->CancelInteraction();
+    m_plot->setToolTip(enabled
+        ? "拖动节点：左右改值，上下改不透明度；双击空白添加；双击节点改颜色；Delete 或右键删除。"
+        : "滚轮缩放坐标轴；先选择用途，再点击区间或拖动可编辑标记。Esc 取消标记编辑。");
+    if(m_plot)m_plot->update();
+}
+void BusinessStatistics::SetTransferNodes(const QJsonArray& nodes,int selected)
+{
+    m_transferNodes=nodes;m_transferSelected=qMax(0,qMin(selected,nodes.size()-1));
+    if(m_plot)m_plot->update();
+}
+QPointF BusinessStatistics::GetTransferNodePosition(int index) const
+{
+    return m_plot?m_plot->MapTransferNode(index):QPointF();
 }
 void BusinessStatistics::hideEvent(QHideEvent* event){CancelInteraction();QWidget::hideEvent(event);}
 void BusinessStatistics::focusOutEvent(QFocusEvent* event){CancelInteraction();QWidget::focusOutEvent(event);}

@@ -14,8 +14,9 @@ class QWidget;
 class QTimer;
 namespace Manual {
 class ModulePanel;
-class TransferRails;
-// 体渲染传输函数编辑窗口：单实例非模态；颜色/不透明度节点共用灰度横轴。
+// 体渲染传输函数编辑窗口：节点统一保存为“标量 + 颜色 + 不透明度”，
+// 发布时拆回 colorNodes/opacityNodes 两组既有契约；直方图上的折线是主要编辑面，
+// 本窗口保留精确数值输入、整体不透明度和节点列表。
 class TransferEditor final : public QDialog {
 public:
     explicit TransferEditor(ModulePanel* viewPanel, QWidget* parent = nullptr);
@@ -31,24 +32,45 @@ public:
     void ShowBackendError(const QString& message);
     QString SelectedKey() const;
     QJsonObject GetModel() const;
+    // [标量, r, g, b, 不透明度]，与直方图共用同一标量横轴。
+    QJsonArray GetNodes() const;
+    int GetSelectedIndex() const { return m_selected; }
     bool MoveNodeByKey(const QString& key, double scalar);
+    // 直方图回调：返回节点新索引，失败返回 -1；final=false 为拖动预览。
+    int MoveNodeAt(int index, double scalar, double alpha, bool final);
+    int AddNodeAt(double scalar, double alpha);
+    int RemoveNodeAt(int index);
+    void SetNodeColor(int index, double r, double g, double b);
+    void PickColor(int index);
+    void SelectNode(int index);
     void SelectNodeByKey(const QString& key);
+    // 拖动预览期间降到 Low，松手恢复用户原档位；空字符串表示不改变质量。
+    // 已降档时忽略新值，避免把预览期的 Low 记成恢复目标。
+    void SetRestoreQuality(const QString& quality) { if (!m_degraded) m_restoreQuality = quality; }
     std::function<void()> onSelectionChanged;
     std::function<void()> onPublished;
+    // 拖动预览的发布回执；不触发整份统计重读。
+    std::function<void()> onPreviewPublished;
     std::function<void(double)> onOverallOpacity;
+    // 模型或选择变化后通知直方图重画。
+    std::function<void()> onModelChanged;
 protected:
     void closeEvent(QCloseEvent* event) override;
 private:
-    friend class TransferRails;
     ModulePanel* m_viewPanel = nullptr;
-    std::vector<Node> m_colors, m_opacities;
-    bool m_colorMode = true;
+    std::vector<Node> m_nodes;
     bool m_invalid = false;
     bool m_initialized = false;
     int m_selected = 0;
     double m_domainLow = 0, m_domainHigh = 1;
     QString m_dataset, m_viewName = "主三维";
-    TransferRails* m_rails = nullptr;
+    QString m_restoreQuality;
+    bool m_degraded = false;
+    bool m_finalPending = false;
+    // 同一时间只允许一个 Set 在途；编辑期间的新模型排队，收到回执后再发，避免后端拒绝并发显示更新。
+    bool m_publishInFlight = false;
+    bool m_pendingPublish = false;
+    bool m_pendingFinal = false;
     QLineEdit* m_scalar = nullptr;
     QLineEdit* m_alpha = nullptr;
     QLineEdit* m_rgb[3] = {nullptr, nullptr, nullptr};
@@ -61,20 +83,20 @@ private:
     QListWidget* m_list = nullptr;
     QPushButton* m_remove = nullptr;
     QTimer* m_publishTimer = nullptr;
-    QWidget* m_rgbRow = nullptr;
-    QWidget* m_alphaRow = nullptr;
-    std::vector<Node>& Nodes();
+    std::vector<Node>& Nodes() { return m_nodes; }
+    const std::vector<Node>& Nodes() const { return m_nodes; }
     void BuildUi();
     void SyncFields();
-    void Select(bool color, int index);
     void EditCurrent();
-    void AddNode(bool color);
+    void AddNode();
     void RemoveCurrent();
-    void Publish();
+    void SchedulePublish(bool final);
+    void Publish(bool final);
     bool Validate(const std::vector<Node>& candidate, int selected) const;
     void SortWithSelected(const std::vector<Node>& source, Node node, std::vector<Node>& candidate, int& selected) const;
     void SetInvalidInput(QWidget* widget, bool bad);
     void UpdateTitle();
     QJsonObject BuildTransfer() const;
+    void NotifyModelChanged();
 };
 }

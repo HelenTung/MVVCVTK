@@ -1,21 +1,15 @@
 #include "TransferEditor.h"
 #include "Modules/ModulePanel.h"
-#include <QButtonGroup>
 #include <QCloseEvent>
 #include <QColorDialog>
-#include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QLineF>
 #include <QListWidget>
 #include <QLocale>
-#include <QMouseEvent>
-#include <QPainter>
-#include <QPainterPath>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -25,7 +19,9 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <iostream>
 namespace Manual {
 namespace {
 bool Numeric(const QString& raw, double& value)
@@ -52,207 +48,38 @@ bool ParseKey(const QString& key, bool& color, int& index)
     color = parts[1] == "color";
     return ok && index >= 0;
 }
+double Clamped(double value)
+{
+    return std::isfinite(value) ? std::min(1.0, std::max(0.0, value)) : 0.0;
 }
-class TransferRails final : public QWidget {
-public:
-    explicit TransferRails(TransferEditor* editor) : QWidget(editor), m_editor(editor)
-    {
-        setObjectName("tf-rails");
-        setFocusPolicy(Qt::StrongFocus);
-        setAccessibleName("颜色与不透明度节点轨道");
-        setMinimumSize(280, 250);
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+// 在统一节点列表上按标量线性插值颜色；两端外推取端点。
+TransferEditor::Node InterpolatedNode(const std::vector<TransferEditor::Node>& nodes, double scalar)
+{
+    if (nodes.empty()) return {scalar, 0, 0, 0, 0};
+    if (scalar <= nodes.front().scalar) {
+        auto node = nodes.front();
+        node.scalar = scalar;
+        return node;
     }
-protected:
-    void paintEvent(QPaintEvent*) override
-    {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing);
-        const auto fm = QFontMetricsF(font());
-        const auto textColor = palette().color(QPalette::Text);
-        const QColor railBase("#171b21"), border("#3c444e"), accent("#5a9cff"), line("#9dc1e8");
-        const auto domain = Range();
-        const auto colorRail = Rail(true);
-        const auto opacityRail = Rail(false);
-        p.setPen(textColor);
-        p.drawText(QPointF(36, colorRail.top() - 24 + fm.ascent()), "颜色");
-        p.drawText(QPointF(36, opacityRail.top() - 24 + fm.ascent()), "不透明度");
-        const auto drawBase = [&](const QRectF& rect) {
-            p.setPen(QPen(border, 1));
-            p.setBrush(railBase);
-            p.drawRect(rect);
-        };
-        drawBase(colorRail);
-        const auto& colors = m_editor->m_colors;
-        if (colors.size() >= 2) {
-            QLinearGradient gradient(colorRail.topLeft(), colorRail.topRight());
-            for (const auto& node : colors) {
-                const double t = qBound(0.0, Fraction(node.scalar, domain.first, domain.second), 1.0);
-                gradient.setColorAt(t, QColor::fromRgbF(node.r, node.g, node.b));
-            }
-            p.fillRect(colorRail.adjusted(1, 1, -1, -1), gradient);
-        }
-        drawBase(opacityRail);
-        const auto opacityInner = opacityRail.adjusted(1, 1, -1, -1);
-        const auto& opacities = m_editor->m_opacities;
-        if (opacities.size() >= 2) {
-            QPolygonF curve, fill;
-            fill << QPointF(opacityInner.left(), opacityInner.bottom());
-            for (const auto& node : opacities) {
-                const double x = Position(node.scalar);
-                const double y = opacityInner.bottom() - qBound(0.0, node.alpha, 1.0) * opacityInner.height();
-                curve << QPointF(x, y);
-                fill << QPointF(x, y);
-            }
-            fill << QPointF(opacityInner.right(), opacityInner.bottom());
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(90, 150, 230, 55));
-            p.drawPolygon(fill);
-            p.setPen(QPen(line, 1.5));
-            p.setBrush(Qt::NoBrush);
-            p.drawPolyline(curve);
-        }
-        for (bool color : {true, false}) {
-            const auto& nodes = color ? m_editor->m_colors : m_editor->m_opacities;
-            for (int i = 0; i < int(nodes.size()); ++i) {
-                const auto center = NodePoint(color, i);
-                const bool selected = m_editor->m_colorMode == color && m_editor->m_selected == i;
-                if (color) {
-                    const QRectF square(center - QPointF(4, 4), QSizeF(8, 8));
-                    p.setPen(QPen(selected ? accent : QColor("#0d1014"), selected ? 2 : 1));
-                    p.setBrush(QColor::fromRgbF(nodes[size_t(i)].r, nodes[size_t(i)].g, nodes[size_t(i)].b));
-                    p.drawRect(square);
-                    if (selected) {
-                        p.setPen(QPen(accent, 1, Qt::DashLine));
-                        p.setBrush(Qt::NoBrush);
-                        p.drawRect(QRectF(center - QPointF(8, 8), QSizeF(16, 16)));
-                    }
-                } else {
-                    p.setPen(QPen(selected ? accent : QColor("#0d1014"), selected ? 2 : 1));
-                    p.setBrush(line);
-                    p.drawEllipse(center, 4.5, 4.5);
-                    if (selected) {
-                        p.setPen(QPen(accent, 1));
-                        p.setBrush(Qt::NoBrush);
-                        p.drawEllipse(center, 7.5, 7.5);
-                    }
-                }
-            }
-        }
-        p.setPen(textColor);
-        const qreal axisY = height() - 26;
-        p.drawLine(QPointF(36, axisY), QPointF(width() - 36, axisY));
-        for (int i = 0; i < 3; ++i) {
-            const double t = i / 2.0;
-            const QString label = QString::number(domain.first * (1 - t) + domain.second * t, 'g', 5);
-            const double x = 36 + t * (width() - 72);
-            const double tw = fm.horizontalAdvance(label);
-            const double left = qBound(0.0, x - tw * .5, width() - tw);
-            p.drawText(QPointF(left, axisY + fm.ascent() + 2), label);
-        }
-        if (hasFocus()) {
-            p.setPen(QPen(accent, 2));
-            p.setBrush(Qt::NoBrush);
-            p.drawRect(rect().adjusted(1, 1, -2, -2));
-        }
+    if (scalar >= nodes.back().scalar) {
+        auto node = nodes.back();
+        node.scalar = scalar;
+        return node;
     }
-    void mousePressEvent(QMouseEvent* event) override
-    {
-        if (event->button() != Qt::LeftButton || m_editor->m_invalid) return;
-        setFocus();
-        for (bool color : {true, false}) {
-            const auto& nodes = color ? m_editor->m_colors : m_editor->m_opacities;
-            for (int i = 0; i < int(nodes.size()); ++i) {
-                const auto center = NodePoint(color, i);
-                if (QLineF(center, event->pos()).length() < 18) {
-                    m_editor->Select(color, i);
-                    m_dragging = true;
-                    return;
-                }
-            }
-        }
+    for (size_t index = 1; index < nodes.size(); ++index) {
+        if (scalar > nodes[index].scalar) continue;
+        const auto& a = nodes[index - 1];
+        const auto& b = nodes[index];
+        const double span = b.scalar - a.scalar;
+        const double t = span > 0 ? (scalar - a.scalar) / span : 0.0;
+        return {scalar, a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t,
+            a.alpha + (b.alpha - a.alpha) * t};
     }
-    void mouseMoveEvent(QMouseEvent* event) override
-    {
-        if (!m_dragging) return;
-        const auto domain = Range();
-        const double t = qBound(0.0, (event->pos().x() - 36.0) / qMax(1.0, width() - 72.0), 1.0);
-        m_editor->MoveNodeByKey(m_editor->SelectedKey(), domain.first * (1 - t) + domain.second * t);
-    }
-    void mouseReleaseEvent(QMouseEvent*) override { m_dragging = false; }
-    void keyPressEvent(QKeyEvent* event) override
-    {
-        if (m_editor->m_invalid) {
-            QWidget::keyPressEvent(event);
-            return;
-        }
-        if (event->key() == Qt::Key_Delete) {
-            m_editor->RemoveCurrent();
-            event->accept();
-            return;
-        }
-        if (event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown) {
-            const int count = int(m_editor->Nodes().size());
-            if (count <= 0) return;
-            const int delta = event->key() == Qt::Key_PageDown ? 1 : count - 1;
-            m_editor->Select(m_editor->m_colorMode, (m_editor->m_selected + delta) % count);
-            event->accept();
-            return;
-        }
-        if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right) {
-            const auto domain = Range();
-            const double step = (domain.second - domain.first) / 1000.0
-                * (event->modifiers().testFlag(Qt::ShiftModifier) ? 0.1 : 1.0);
-            const auto& nodes = m_editor->Nodes();
-            if (m_editor->m_selected >= int(nodes.size())) return;
-            const double value = nodes[size_t(m_editor->m_selected)].scalar
-                + (event->key() == Qt::Key_Right ? step : -step);
-            m_editor->MoveNodeByKey(m_editor->SelectedKey(), value);
-            event->accept();
-            return;
-        }
-        QWidget::keyPressEvent(event);
-    }
-    void resizeEvent(QResizeEvent*) override { m_dragging = false; }
-private:
-    TransferEditor* m_editor;
-    bool m_dragging = false;
-    QRectF Rail(bool color) const
-    {
-        return QRectF(36, color ? 76 : 150, qMax(1, width() - 72), 38);
-    }
-    QPointF NodePoint(bool color, int index) const
-    {
-        const auto& nodes = color ? m_editor->m_colors : m_editor->m_opacities;
-        if (index < 0 || index >= int(nodes.size())) return {};
-        const auto rect = Rail(color);
-        const double x = Position(nodes[size_t(index)].scalar);
-        if (color) return QPointF(x, rect.center().y());
-        const auto inner = rect.adjusted(1, 1, -1, -1);
-        const double alpha = qBound(0.0, nodes[size_t(index)].alpha, 1.0);
-        return QPointF(x, inner.bottom() - alpha * inner.height());
-    }
-    QPair<double, double> Range() const
-    {
-        double low = m_editor->m_domainLow, high = m_editor->m_domainHigh;
-        for (const auto* nodes : {&m_editor->m_colors, &m_editor->m_opacities})
-            for (const auto& node : *nodes) {
-                low = qMin(low, node.scalar);
-                high = qMax(high, node.scalar);
-            }
-        if (!(high > low)) high = low + 1.0;
-        return {low, high};
-    }
-    double Fraction(double value, double low, double high) const
-    {
-        return high <= low ? 0.0 : qBound(0.0, (value - low) / (high - low), 1.0);
-    }
-    double Position(double value) const
-    {
-        const auto domain = Range();
-        return 36 + Fraction(value, domain.first, domain.second) * (width() - 72);
-    }
-};
+    auto node = nodes.back();
+    node.scalar = scalar;
+    return node;
+}
+}
 TransferEditor::TransferEditor(ModulePanel* viewPanel, QWidget* parent)
     : QDialog(parent, Qt::Tool), m_viewPanel(viewPanel)
 {
@@ -262,11 +89,15 @@ TransferEditor::TransferEditor(ModulePanel* viewPanel, QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose, false);
     m_publishTimer = new QTimer(this);
     m_publishTimer->setSingleShot(true);
-    m_publishTimer->setInterval(120);
-    connect(m_publishTimer, &QTimer::timeout, this, [this] { Publish(); });
+    m_publishTimer->setInterval(90);
+    connect(m_publishTimer, &QTimer::timeout, this, [this] {
+        if (!m_finalPending) return;
+        m_finalPending = false;
+        Publish(true);
+    });
     BuildUi();
-    resize(820, 620);
-    setMinimumSize(760, 560);
+    resize(520, 520);
+    setMinimumSize(460, 440);
 }
 void TransferEditor::BuildUi()
 {
@@ -290,28 +121,13 @@ void TransferEditor::BuildUi()
     auto* left = new QWidget(this);
     auto* leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(0, 0, 0, 0);
-    leftLayout->setSpacing(8);
+    leftLayout->setSpacing(6);
     body->addWidget(left, 1);
     auto* right = new QWidget(this);
     auto* rightLayout = new QVBoxLayout(right);
     rightLayout->setContentsMargins(0, 0, 0, 0);
     rightLayout->setSpacing(8);
     body->addWidget(right, 1);
-    auto* types = new QHBoxLayout;
-    auto* group = new QButtonGroup(this);
-    const QStringList names{"颜色节点", "不透明度节点"};
-    for (int index = 0; index < names.size(); ++index) {
-        auto* button = new QPushButton(names[index], left);
-        button->setObjectName(index == 0 ? "tf-color-mode" : "tf-opacity-mode");
-        button->setCheckable(true);
-        button->setChecked(index == 0);
-        button->setProperty("uiMode", true);
-        group->addButton(button, index);
-        types->addWidget(button);
-    }
-    leftLayout->addLayout(types);
-    m_rails = new TransferRails(this);
-    leftLayout->addWidget(m_rails, 1);
     auto* disclosure = new QToolButton(left);
     disclosure->setText("节点列表");
     disclosure->setCheckable(true);
@@ -319,12 +135,14 @@ void TransferEditor::BuildUi()
     disclosure->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     leftLayout->addWidget(disclosure);
     m_list = new QListWidget(left);
-    m_list->setMaximumHeight(120);
+    m_list->setObjectName("tf-node-list");
+    m_list->setMaximumHeight(180);
     m_list->hide();
     leftLayout->addWidget(m_list);
+    leftLayout->addStretch(1);
     auto* properties = new QGroupBox("节点参数", right);
     auto* form = new QVBoxLayout(properties);
-    // QGroupBox 标题占据框架上沿；留出上边距避免与“颜色节点/不透明度节点”标题重叠。
+    // QGroupBox 标题占据框架上沿；留出上边距避免与标题重叠。
     form->setContentsMargins(10, 18, 10, 10);
     form->setSpacing(6);
     m_nodeTitle = new QLabel(properties);
@@ -335,47 +153,47 @@ void TransferEditor::BuildUi()
     auto* scalarLayout = new QVBoxLayout(scalarRow);
     scalarLayout->setContentsMargins(0, 0, 0, 0);
     scalarLayout->setSpacing(2);
-    auto* scalarLabel = new QLabel("灰度值", scalarRow);
+    auto* scalarLabel = new QLabel("值", scalarRow);
     m_scalar = new QLineEdit(scalarRow);
     m_scalar->setObjectName("tf-node-scalar");
     scalarLayout->addWidget(scalarLabel);
     scalarLayout->addWidget(m_scalar);
     form->addWidget(scalarRow);
-    m_rgbRow = new QWidget(properties);
-    auto* rgbLayout = new QVBoxLayout(m_rgbRow);
+    auto* rgbRow = new QWidget(properties);
+    auto* rgbLayout = new QVBoxLayout(rgbRow);
     rgbLayout->setContentsMargins(0, 0, 0, 0);
     rgbLayout->setSpacing(2);
-    auto* rgbLabel = new QLabel("RGB", m_rgbRow);
+    auto* rgbLabel = new QLabel("颜色 RGB", rgbRow);
     auto* rgbFields = new QHBoxLayout;
     for (int index = 0; index < 3; ++index) {
-        m_rgb[index] = new QLineEdit(m_rgbRow);
+        m_rgb[index] = new QLineEdit(rgbRow);
         m_rgb[index]->setObjectName("tf-rgb-" + QString::number(index));
         rgbFields->addWidget(m_rgb[index]);
     }
-    auto* picker = new QPushButton("选色…", m_rgbRow);
+    auto* picker = new QPushButton("选色…", rgbRow);
     picker->setObjectName("tf-color-picker");
     picker->setProperty("uiCompact", true);
     rgbFields->addWidget(picker);
     rgbLayout->addWidget(rgbLabel);
     rgbLayout->addLayout(rgbFields);
-    form->addWidget(m_rgbRow);
-    m_alphaRow = new QWidget(properties);
-    auto* alphaLayout = new QVBoxLayout(m_alphaRow);
+    form->addWidget(rgbRow);
+    auto* alphaRow = new QWidget(properties);
+    auto* alphaLayout = new QVBoxLayout(alphaRow);
     alphaLayout->setContentsMargins(0, 0, 0, 0);
     alphaLayout->setSpacing(2);
-    auto* alphaLabel = new QLabel("不透明度", m_alphaRow);
+    auto* alphaLabel = new QLabel("不透明度", alphaRow);
     auto* alphaFields = new QHBoxLayout;
-    m_alphaSlider = new QSlider(Qt::Horizontal, m_alphaRow);
+    m_alphaSlider = new QSlider(Qt::Horizontal, alphaRow);
     m_alphaSlider->setObjectName("tf-alpha-slider");
     m_alphaSlider->setRange(0, 10000);
-    m_alpha = new QLineEdit(m_alphaRow);
+    m_alpha = new QLineEdit(alphaRow);
     m_alpha->setObjectName("tf-node-alpha");
     m_alpha->setMaximumWidth(90);
     alphaFields->addWidget(m_alphaSlider, 1);
     alphaFields->addWidget(m_alpha);
     alphaLayout->addWidget(alphaLabel);
     alphaLayout->addLayout(alphaFields);
-    form->addWidget(m_alphaRow);
+    form->addWidget(alphaRow);
     m_remove = new QPushButton("删除当前节点", properties);
     m_remove->setObjectName("tf-delete-node");
     form->addWidget(m_remove);
@@ -399,14 +217,11 @@ void TransferEditor::BuildUi()
     m_error->hide();
     outer->addWidget(m_error);
     auto* footer = new QHBoxLayout;
-    auto* addColor = new QPushButton("添加颜色节点", this);
-    addColor->setObjectName("tf-add-color");
-    auto* addOpacity = new QPushButton("添加不透明度节点", this);
-    addOpacity->setObjectName("tf-add-opacity");
+    auto* add = new QPushButton("添加节点", this);
+    add->setObjectName("tf-add-node");
     auto* close = new QPushButton("关闭", this);
     close->setObjectName("tf-close");
-    footer->addWidget(addColor);
-    footer->addWidget(addOpacity);
+    footer->addWidget(add);
     footer->addStretch();
     footer->addWidget(close);
     outer->addLayout(footer);
@@ -416,15 +231,12 @@ void TransferEditor::BuildUi()
     });
     connect(closeTop, &QPushButton::clicked, this, &QDialog::hide);
     connect(close, &QPushButton::clicked, this, &QDialog::hide);
-    connect(group, QOverload<int>::of(&QButtonGroup::buttonClicked), this,
-        [this](int index) { Select(index == 0, 0); });
-    connect(addColor, &QPushButton::clicked, this, [this] { AddNode(true); });
-    connect(addOpacity, &QPushButton::clicked, this, [this] { AddNode(false); });
+    connect(add, &QPushButton::clicked, this, [this] { AddNode(); });
     connect(m_scalar, &QLineEdit::textChanged, this, [this] { EditCurrent(); });
     connect(m_alpha, &QLineEdit::textChanged, this, [this] { EditCurrent(); });
     for (auto* edit : m_rgb) connect(edit, &QLineEdit::textChanged, this, [this] { EditCurrent(); });
     connect(m_alphaSlider, &QSlider::valueChanged, this, [this](int value) {
-        if (!m_colorMode) m_alpha->setText(QString::number(value / 10000.0, 'g', 10));
+        m_alpha->setText(QString::number(value / 10000.0, 'g', 10));
     });
     connect(m_overallSlider, &QSlider::valueChanged, this, [this](int value) {
         m_overall->setText(QString::number(value / 10000.0, 'g', 10));
@@ -452,31 +264,10 @@ void TransferEditor::BuildUi()
     });
     connect(m_remove, &QPushButton::clicked, this, [this] { RemoveCurrent(); });
     connect(m_list, &QListWidget::currentRowChanged, this, [this](int row) {
-        if (row >= 0 && !m_invalid) Select(m_colorMode, row);
+        if (row >= 0 && !m_invalid) SelectNode(row);
     });
-    connect(picker, &QPushButton::clicked, this, [this] {
-        if (!m_colorMode || m_invalid) return;
-        const auto node = Nodes()[size_t(m_selected)];
-        auto* dialog = new QColorDialog(QColor::fromRgbF(node.r, node.g, node.b), this);
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setModal(false);
-        const int selected = m_selected;
-        connect(dialog, &QColorDialog::colorSelected, this, [this, selected](const QColor& color) {
-            if (!m_colorMode || m_invalid || m_selected != selected) return;
-            const QSignalBlocker a(m_rgb[0]), b(m_rgb[1]), c(m_rgb[2]);
-            m_rgb[0]->setText(QString::number(color.redF(), 'g', 10));
-            m_rgb[1]->setText(QString::number(color.greenF(), 'g', 10));
-            m_rgb[2]->setText(QString::number(color.blueF(), 'g', 10));
-            EditCurrent();
-        });
-        dialog->open();
-    });
-    // 图册默认选中“不透明度节点 1”。
-    m_colorMode = false;
-    m_selected = 0;
-    if (auto* opacityMode = findChild<QPushButton*>("tf-opacity-mode")) opacityMode->setChecked(true);
+    connect(picker, &QPushButton::clicked, this, [this] { PickColor(m_selected); });
 }
-
 void TransferEditor::SetContext(const QString& dataset, const QString& viewName,
     double scalarLow, double scalarHigh, const QJsonObject& appliedTransfer, double overallOpacity)
 {
@@ -488,46 +279,85 @@ void TransferEditor::SetContext(const QString& dataset, const QString& viewName,
     if (!m_initialized) {
         const auto colors = appliedTransfer["colorNodes"].toArray();
         const auto opacities = appliedTransfer["opacityNodes"].toArray();
+        std::vector<double> scalars;
         for (const auto& value : colors) {
             const auto node = value.toArray();
-            if (node.size() < 4) continue;
-            m_colors.push_back({node[0].toDouble(), node[1].toDouble(), node[2].toDouble(), node[3].toDouble(), 0.0});
+            if (node.size() >= 4) scalars.push_back(node[0].toDouble());
         }
         for (const auto& value : opacities) {
             const auto node = value.toArray();
-            if (node.size() < 2) continue;
-            m_opacities.push_back({node[0].toDouble(), 0, 0, 0, node[1].toDouble()});
+            if (node.size() >= 2) scalars.push_back(node[0].toDouble());
         }
-        if (m_colors.size() < 2) {
+        std::sort(scalars.begin(), scalars.end());
+        scalars.erase(std::unique(scalars.begin(), scalars.end()), scalars.end());
+        if (scalars.size() < 2) {
             const double mid = m_domainLow + (m_domainHigh - m_domainLow) * 0.5;
-            m_colors = {{m_domainLow, 0, 0, 0, 0}, {mid, .75, .78, .8, 0}, {m_domainHigh, 1, 1, 1, 0}};
+            scalars = {m_domainLow, mid, m_domainHigh};
         }
-        if (m_opacities.size() < 2) {
-            const double mid = m_domainLow + (m_domainHigh - m_domainLow) * 0.5;
-            m_opacities = {{m_domainLow, 0, 0, 0, 0}, {mid, 0, 0, 0, .32}, {m_domainHigh, 0, 0, 0, 1}};
-        }
-        // 后端默认体渲染常给出单一灰度颜色；首次打开时按标量铺成黑→白，便于辨认颜色轨。
-        if (m_colors.size() >= 2) {
-            const auto first = m_colors.front();
-            const bool uniform = std::all_of(m_colors.begin(), m_colors.end(), [&](const Node& node) {
-                return std::abs(node.r - first.r) < 1e-9 && std::abs(node.g - first.g) < 1e-9
-                    && std::abs(node.b - first.b) < 1e-9;
-            });
-            if (uniform) {
-                for (auto& node : m_colors) {
-                    const double t = qBound(0.0, (node.scalar - m_domainLow)
-                        / std::max(1e-12, m_domainHigh - m_domainLow), 1.0);
-                    node.r = node.g = node.b = t;
+        // 后端默认体渲染常给出单一灰度颜色；首次打开时按标量铺成黑→白，便于辨认颜色。
+        bool uniform = colors.size() >= 2;
+        if (uniform) {
+            const auto first = colors[0].toArray();
+            for (const auto& value : colors) {
+                const auto node = value.toArray();
+                if (node.size() < 4 || std::abs(node[1].toDouble() - first[1].toDouble()) > 1e-9
+                    || std::abs(node[2].toDouble() - first[2].toDouble()) > 1e-9
+                    || std::abs(node[3].toDouble() - first[3].toDouble()) > 1e-9) {
+                    uniform = false;
+                    break;
                 }
             }
         }
-        std::sort(m_colors.begin(), m_colors.end(), [](const Node& a, const Node& b) { return a.scalar < b.scalar; });
-        std::sort(m_opacities.begin(), m_opacities.end(), [](const Node& a, const Node& b) { return a.scalar < b.scalar; });
+        const auto colorAt = [&](double scalar) {
+            if (colors.size() < 2 || uniform) {
+                const double t = qBound(0.0, (scalar - m_domainLow) / std::max(1e-12, m_domainHigh - m_domainLow), 1.0);
+                return std::array<double, 3>{t, t, t};
+            }
+            std::vector<std::array<double, 4>> stops;
+            for (const auto& value : colors) {
+                const auto node = value.toArray();
+                if (node.size() >= 4) stops.push_back({node[0].toDouble(), node[1].toDouble(), node[2].toDouble(), node[3].toDouble()});
+            }
+            if (stops.empty()) return std::array<double, 3>{0.0, 0.0, 0.0};
+            if (scalar <= stops.front()[0]) return std::array<double, 3>{stops.front()[1], stops.front()[2], stops.front()[3]};
+            for (size_t index = 1; index < stops.size(); ++index) {
+                if (scalar > stops[index][0]) continue;
+                const double span = stops[index][0] - stops[index - 1][0];
+                const double t = span > 0 ? (scalar - stops[index - 1][0]) / span : 0.0;
+                return std::array<double, 3>{stops[index - 1][1] + (stops[index][1] - stops[index - 1][1]) * t,
+                    stops[index - 1][2] + (stops[index][2] - stops[index - 1][2]) * t,
+                    stops[index - 1][3] + (stops[index][3] - stops[index - 1][3]) * t};
+            }
+            const auto& last = stops.back();
+            return std::array<double, 3>{last[1], last[2], last[3]};
+        };
+        const auto alphaAt = [&](double scalar) {
+            if (opacities.size() < 2) {
+                const double span = std::max(1e-12, m_domainHigh - m_domainLow);
+                const double t = qBound(0.0, (scalar - m_domainLow) / span, 1.0);
+                if (t < 0.5) return t * 0.64;
+                return 0.32 + (t - 0.5) * 1.36;
+            }
+            for (int index = 0; index + 1 < opacities.size(); ++index) {
+                const auto a = opacities[index].toArray(), b = opacities[index + 1].toArray();
+                if (a.size() < 2 || b.size() < 2 || scalar < a[0].toDouble() || scalar > b[0].toDouble()) continue;
+                const double span = b[0].toDouble() - a[0].toDouble();
+                const double t = span > 0 ? (scalar - a[0].toDouble()) / span : 0.0;
+                return a[1].toDouble() + (b[1].toDouble() - a[1].toDouble()) * t;
+            }
+            if (scalar < opacities[0].toArray()[0].toDouble()) return opacities[0].toArray()[1].toDouble();
+            const auto last = opacities[opacities.size() - 1].toArray();
+            return last.size() >= 2 ? last[1].toDouble() : 0.0;
+        };
+        for (double scalar : scalars) {
+            const auto rgb = colorAt(scalar);
+            m_nodes.push_back({scalar, Clamped(rgb[0]), Clamped(rgb[1]), Clamped(rgb[2]), Clamped(alphaAt(scalar))});
+        }
+        std::sort(m_nodes.begin(), m_nodes.end(), [](const Node& a, const Node& b) { return a.scalar < b.scalar; });
         m_selected = qBound(0, m_selected, int(Nodes().size()) - 1);
         m_initialized = true;
         SyncFields();
-    } else {
-        m_rails->update();
+        NotifyModelChanged();
     }
     SetOverallOpacity(overallOpacity);
 }
@@ -544,39 +374,41 @@ void TransferEditor::SetOverallOpacity(double value)
     m_overall->setText(Number(value));
     m_overallSlider->setValue(qRound(qBound(0.0, value, 1.0) * 10000));
 }
-std::vector<TransferEditor::Node>& TransferEditor::Nodes()
-{
-    return m_colorMode ? m_colors : m_opacities;
-}
 QString TransferEditor::SelectedKey() const
 {
-    return NodeKey(m_colorMode, m_selected);
+    return NodeKey(false, m_selected);
 }
 QJsonObject TransferEditor::GetModel() const
 {
     QJsonArray colors, opacities;
-    for (const auto& node : m_colors) colors.append(QJsonArray{node.scalar, node.r, node.g, node.b});
-    for (const auto& node : m_opacities) opacities.append(QJsonArray{node.scalar, node.alpha});
-    return {{"colors", colors}, {"opacities", opacities}, {"selectedColor", m_colorMode},
+    for (const auto& node : m_nodes) {
+        colors.append(QJsonArray{node.scalar, node.r, node.g, node.b});
+        opacities.append(QJsonArray{node.scalar, node.alpha});
+    }
+    return {{"colors", colors}, {"opacities", opacities}, {"selectedColor", false},
         {"selectedIndex", m_selected}, {"selectedKey", SelectedKey()}, {"invalid", m_invalid}};
 }
-void TransferEditor::Select(bool color, int index)
+QJsonArray TransferEditor::GetNodes() const
 {
-    if (m_invalid) return;
-    m_colorMode = color;
-    const int count = int(Nodes().size());
-    m_selected = count > 0 ? qBound(0, index, count - 1) : 0;
+    QJsonArray nodes;
+    for (const auto& node : m_nodes)
+        nodes.append(QJsonArray{node.scalar, node.r, node.g, node.b, node.alpha});
+    return nodes;
+}
+void TransferEditor::SelectNode(int index)
+{
+    if (m_invalid || m_nodes.empty()) return;
+    m_selected = qBound(0, index, int(Nodes().size()) - 1);
     SyncFields();
     if (onSelectionChanged) onSelectionChanged();
+    NotifyModelChanged();
 }
 void TransferEditor::SelectNodeByKey(const QString& key)
 {
     bool color = true;
     int index = 0;
     if (!ParseKey(key, color, index)) return;
-    const auto& nodes = color ? m_colors : m_opacities;
-    if (index < 0 || index >= int(nodes.size())) return;
-    Select(color, index);
+    SelectNode(index);
 }
 void TransferEditor::SyncFields()
 {
@@ -595,21 +427,17 @@ void TransferEditor::SyncFields()
         m_rgb[index]->setText(Number(index == 0 ? node.r : index == 1 ? node.g : node.b));
         SetInvalidInput(m_rgb[index], false);
     }
-    m_rgbRow->setVisible(m_colorMode);
-    m_alphaRow->setVisible(!m_colorMode);
     {
         const QSignalBlocker blocker(m_alphaSlider);
         m_alphaSlider->setValue(qRound(node.alpha * 10000));
     }
-    m_nodeTitle->setText(QString("%1节点 %2").arg(m_colorMode ? "颜色" : "不透明度").arg(m_selected + 1));
-    if (auto* colorButton = findChild<QPushButton*>("tf-color-mode")) colorButton->setChecked(m_colorMode);
-    if (auto* opacityButton = findChild<QPushButton*>("tf-opacity-mode")) opacityButton->setChecked(!m_colorMode);
+    m_nodeTitle->setText(QString("节点 %1").arg(m_selected + 1));
     {
         const QSignalBlocker blocker(m_list);
         m_list->clear();
         for (const auto& value : nodes)
-            m_list->addItem(QString::number(value.scalar, 'g', 8)
-                + (m_colorMode ? QString() : " · alpha " + QString::number(value.alpha, 'g', 6)));
+            m_list->addItem(QString::number(value.scalar, 'g', 8) + " · alpha " + QString::number(value.alpha, 'g', 6)
+                + " · " + QColor::fromRgbF(Clamped(value.r), Clamped(value.g), Clamped(value.b)).name().toUpper());
         m_list->setCurrentRow(m_selected);
     }
     m_error->clear();
@@ -618,7 +446,6 @@ void TransferEditor::SyncFields()
     SetInvalidInput(m_scalar, false);
     SetInvalidInput(m_alpha, false);
     m_remove->setEnabled(nodes.size() > 2);
-    m_rails->update();
 }
 void TransferEditor::SetInvalidInput(QWidget* widget, bool bad)
 {
@@ -644,10 +471,8 @@ bool TransferEditor::Validate(const std::vector<Node>& candidate, int selected) 
     for (size_t index = 0; index < candidate.size(); ++index) {
         const auto& node = candidate[index];
         if (!std::isfinite(node.scalar) || (index && candidate[index - 1].scalar >= node.scalar)) return false;
-        if (m_colorMode) {
-            for (double value : {node.r, node.g, node.b})
-                if (!std::isfinite(value) || value < 0 || value > 1) return false;
-        } else if (!std::isfinite(node.alpha) || node.alpha < 0 || node.alpha > 1) return false;
+        for (double value : {node.r, node.g, node.b, node.alpha})
+            if (!std::isfinite(value) || value < 0 || value > 1) return false;
     }
     if (candidate.front().scalar > m_domainHigh || candidate.back().scalar < m_domainLow) return false;
     return true;
@@ -661,21 +486,20 @@ void TransferEditor::EditCurrent()
     double scalar = 0;
     bool valid = Numeric(m_scalar->text(), scalar);
     SetInvalidInput(m_scalar, !valid);
-    if (m_colorMode) {
-        double* values[3] = {&node.r, &node.g, &node.b};
-        for (int index = 0; index < 3; ++index) {
-            double value = 0;
-            const bool ok = Numeric(m_rgb[index]->text(), value) && value >= 0 && value <= 1;
-            SetInvalidInput(m_rgb[index], !ok);
-            valid = valid && ok;
-            if (ok) *values[index] = value;
-        }
-    } else {
+    double* values[3] = {&node.r, &node.g, &node.b};
+    for (int index = 0; index < 3; ++index) {
         double value = 0;
-        const bool ok = Numeric(m_alpha->text(), value) && value >= 0 && value <= 1;
+        const bool ok = Numeric(m_rgb[index]->text(), value) && value >= 0 && value <= 1;
+        SetInvalidInput(m_rgb[index], !ok);
+        valid = valid && ok;
+        if (ok) *values[index] = value;
+    }
+    double alpha = 0;
+    {
+        const bool ok = Numeric(m_alpha->text(), alpha) && alpha >= 0 && alpha <= 1;
         SetInvalidInput(m_alpha, !ok);
         valid = valid && ok;
-        if (ok) node.alpha = value;
+        if (ok) node.alpha = alpha;
     }
     if (!valid) {
         m_invalid = true;
@@ -703,116 +527,201 @@ void TransferEditor::EditCurrent()
         m_alphaSlider->setValue(qRound(node.alpha * 10000));
     }
     m_remove->setEnabled(Nodes().size() > 2);
-    m_rails->update();
     if (onSelectionChanged) onSelectionChanged();
-    m_publishTimer->start();
+    NotifyModelChanged();
+    SchedulePublish(true);
 }
-void TransferEditor::AddNode(bool color)
+void TransferEditor::AddNode()
 {
-    if (m_invalid) return;
-    const bool previous = m_colorMode;
-    m_colorMode = color;
-    auto& nodes = Nodes();
+    if (m_invalid || m_nodes.empty()) return;
     size_t best = 0;
     double gap = -1;
-    for (size_t index = 0; index + 1 < nodes.size(); ++index) {
-        const double value = nodes[index + 1].scalar - nodes[index].scalar;
+    for (size_t index = 0; index + 1 < m_nodes.size(); ++index) {
+        const double value = m_nodes[index + 1].scalar - m_nodes[index].scalar;
         if (value > gap) { gap = value; best = index; }
     }
-    Node node = nodes[best];
-    const auto other = nodes[best + 1];
-    node.scalar = node.scalar * .5 + other.scalar * .5;
-    node.r = (node.r + other.r) * .5;
-    node.g = (node.g + other.g) * .5;
-    node.b = (node.b + other.b) * .5;
-    node.alpha = (node.alpha + other.alpha) * .5;
-    auto candidate = nodes;
-    candidate.insert(candidate.begin() + ptrdiff_t(best + 1), node);
-    int selected = int(best + 1);
-    if (!Validate(candidate, selected)) {
-        m_colorMode = previous;
-        return;
-    }
-    nodes = candidate;
+    const double scalar = m_nodes[best].scalar * .5 + m_nodes[best + 1].scalar * .5;
+    const int index = AddNodeAt(scalar, (m_nodes[best].alpha + m_nodes[best + 1].alpha) * .5);
+    if (index < 0) m_error->setText("该位置已有节点，未添加。");
+    if (index < 0) m_error->show();
+}
+int TransferEditor::AddNodeAt(double scalar, double alpha)
+{
+    if (!m_initialized || m_invalid || m_nodes.empty()) return -1;
+    if (!std::isfinite(scalar) || !std::isfinite(alpha)) return -1;
+    scalar = std::min(m_domainHigh, std::max(m_domainLow, scalar));
+    for (const auto& node : m_nodes)
+        if (std::abs(node.scalar - scalar) < 1e-12) return -1;
+    auto node = InterpolatedNode(m_nodes, scalar);
+    node.alpha = Clamped(alpha);
+    std::vector<Node> candidate = m_nodes;
+    const auto position = std::lower_bound(candidate.begin(), candidate.end(), scalar,
+        [](const Node& value, double target) { return value.scalar < target; });
+    const int index = int(position - candidate.begin());
+    candidate.insert(position, node);
+    if (!Validate(candidate, index)) return -1;
+    m_nodes = candidate;
+    m_selected = index;
+    m_invalid = false;
+    SyncFields();
+    if (onSelectionChanged) onSelectionChanged();
+    NotifyModelChanged();
+    SchedulePublish(true);
+    return m_selected;
+}
+int TransferEditor::RemoveNodeAt(int index)
+{
+    if (m_invalid || m_nodes.size() <= 2) return -1;
+    if (index < 0 || index >= int(m_nodes.size())) return -1;
+    auto candidate = m_nodes;
+    candidate.erase(candidate.begin() + index);
+    const int selected = std::min(index, int(candidate.size()) - 1);
+    if (!Validate(candidate, selected)) return -1;
+    m_nodes = candidate;
     m_selected = selected;
     m_invalid = false;
     SyncFields();
-    m_publishTimer->start();
     if (onSelectionChanged) onSelectionChanged();
+    NotifyModelChanged();
+    SchedulePublish(true);
+    return m_selected;
 }
 void TransferEditor::RemoveCurrent()
 {
-    if (m_invalid) return;
-    auto& nodes = Nodes();
-    if (nodes.size() <= 2) return;
-    auto candidate = nodes;
-    candidate.erase(candidate.begin() + m_selected);
-    const int selected = qMin(m_selected, int(candidate.size()) - 1);
-    if (!Validate(candidate, selected)) return;
-    nodes = candidate;
-    m_selected = selected;
+    RemoveNodeAt(m_selected);
+}
+void TransferEditor::SetNodeColor(int index, double r, double g, double b)
+{
+    if (m_invalid || index < 0 || index >= int(m_nodes.size())) return;
+    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) return;
+    m_nodes[size_t(index)].r = Clamped(r);
+    m_nodes[size_t(index)].g = Clamped(g);
+    m_nodes[size_t(index)].b = Clamped(b);
     SyncFields();
-    m_publishTimer->start();
+    NotifyModelChanged();
+    SchedulePublish(true);
+}
+void TransferEditor::PickColor(int index)
+{
+    if (m_invalid || index < 0 || index >= int(m_nodes.size())) return;
+    const auto node = m_nodes[size_t(index)];
+    auto* dialog = new QColorDialog(QColor::fromRgbF(Clamped(node.r), Clamped(node.g), Clamped(node.b)), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setModal(false);
+    connect(dialog, &QColorDialog::colorSelected, this, [this, index](const QColor& color) {
+        SetNodeColor(index, color.redF(), color.greenF(), color.blueF());
+    });
+    dialog->open();
+}
+int TransferEditor::MoveNodeAt(int index, double scalar, double alpha, bool final)
+{
+    if (!m_initialized || m_invalid || index < 0 || index >= int(m_nodes.size())) return -1;
+    if (!std::isfinite(scalar) || !std::isfinite(alpha)) return -1;
+    scalar = std::min(m_domainHigh, std::max(m_domainLow, scalar));
+    Node node = m_nodes[size_t(index)];
+    node.scalar = scalar;
+    node.alpha = Clamped(alpha);
+    std::vector<Node> candidate;
+    int selected = index;
+    SortWithSelected(m_nodes, node, candidate, selected);
+    if (!Validate(candidate, selected)) return -1;
+    m_nodes = candidate;
+    m_selected = selected;
+    m_invalid = false;
+    SyncFields();
     if (onSelectionChanged) onSelectionChanged();
-}
-QJsonObject TransferEditor::BuildTransfer() const
-{
-    QJsonArray colors, opacities;
-    for (const auto& node : m_colors) colors.append(QJsonArray{node.scalar, node.r, node.g, node.b});
-    for (const auto& node : m_opacities) opacities.append(QJsonArray{node.scalar, node.alpha});
-    return {{"colorNodes", colors}, {"opacityNodes", opacities}};
-}
-void TransferEditor::Publish()
-{
-    if (!m_viewPanel || !m_initialized) return;
-    // 合法草稿先留在本地；后端失败只提示，不回滚。
-    const auto transfer = BuildTransfer();
-    try {
-        m_viewPanel->SendAction("Set", QJsonObject{{"viewId", "primary-3d"}, {"transfer", transfer}},
-            [this](const QString& status, const QJsonObject& result) {
-                if (status == "Succeeded" || status == "Observed") {
-                    if (onPublished) onPublished();
-                    return;
-                }
-                ShowBackendError("后端未接受当前传递函数。");
-                std::cout << "TRANSFER backend status=" << status.toStdString()
-                          << " message=" << result.value("message").toString().toStdString() << std::endl;
-            });
-    } catch (const std::exception& exception) {
-        ShowBackendError("后端未接受当前传递函数。");
-        std::cout << "TRANSFER backend exception=" << exception.what() << std::endl;
-    }
-}
-void TransferEditor::ShowBackendError(const QString& message)
-{
-    m_error->setText(message);
-    m_error->show();
+    NotifyModelChanged();
+    SchedulePublish(final);
+    return selected;
 }
 bool TransferEditor::MoveNodeByKey(const QString& key, double scalar)
 {
     bool color = true;
     int index = 0;
-    if (!ParseKey(key, color, index) || !std::isfinite(scalar) || m_invalid) return false;
-    const auto& source = color ? m_colors : m_opacities;
-    if (index < 0 || index >= int(source.size())) return false;
-    Node node = source[size_t(index)];
-    node.scalar = scalar;
-    std::vector<Node> candidate;
-    int selected = index;
-    SortWithSelected(source, node, candidate, selected);
-    m_colorMode = color;
-    if (!Validate(candidate, selected)) {
-        m_error->setText("该位置与相邻节点重合，未发布。");
-        m_error->show();
-        return false;
+    if (!ParseKey(key, color, index) || !std::isfinite(scalar) || index < 0 || index >= int(m_nodes.size())) return false;
+    return MoveNodeAt(index, scalar, m_nodes[size_t(index)].alpha, true) >= 0;
+}
+QJsonObject TransferEditor::BuildTransfer() const
+{
+    QJsonArray colors, opacities;
+    for (const auto& node : m_nodes) {
+        colors.append(QJsonArray{node.scalar, node.r, node.g, node.b});
+        opacities.append(QJsonArray{node.scalar, node.alpha});
     }
-    (color ? m_colors : m_opacities) = candidate;
-    m_selected = selected;
-    m_invalid = false;
-    SyncFields();
+    return {{"colorNodes", colors}, {"opacityNodes", opacities}};
+}
+void TransferEditor::SchedulePublish(bool final)
+{
+    if (!m_initialized || !m_viewPanel) return;
+    if (final) m_finalPending = true;
+    if (m_publishTimer->isActive()) return;
+    Publish(final);
+    if (final) m_finalPending = false;
     m_publishTimer->start();
-    if (onSelectionChanged) onSelectionChanged();
-    return true;
+}
+void TransferEditor::Publish(bool final)
+{
+    if (!m_viewPanel || !m_initialized) return;
+    if (m_publishInFlight) {
+        m_pendingPublish = true;
+        m_pendingFinal = m_pendingFinal || final;
+        return;
+    }
+    // 拖动预览走现有 Set 的 Low 质量档；松手恢复用户原档位。数值编辑只在末尾提交一次。
+    QJsonObject params{{"viewId", "primary-3d"}, {"transfer", BuildTransfer()}};
+    if (!final && !m_restoreQuality.isEmpty() && m_restoreQuality != "Low") {
+        params["quality"] = "Low";
+        m_degraded = true;
+    } else if (final && m_degraded) {
+        params["quality"] = m_restoreQuality.isEmpty() ? "High" : m_restoreQuality;
+        m_degraded = false;
+    }
+    m_publishInFlight = true;
+    try {
+        std::cout << "TRANSFER publish final=" << (final ? 1 : 0)
+                  << " quality=" << params.value("quality").toString().toStdString()
+                  << " nodes=" << m_nodes.size() << std::endl;
+        m_viewPanel->SendAction("Set", params,
+            [this, final](const QString& status, const QJsonObject& result) {
+                m_publishInFlight = false;
+                if (status == "Succeeded" || status == "Observed") {
+                    if (final) {
+                        if (onPublished) onPublished();
+                    } else if (onPreviewPublished) {
+                        onPreviewPublished();
+                    }
+                } else {
+                    ShowBackendError("后端未接受当前传递函数。");
+                    std::cout << "TRANSFER backend status=" << status.toStdString()
+                              << " message=" << result.value("message").toString().toStdString() << std::endl;
+                }
+                if (m_pendingPublish) {
+                    m_pendingPublish = false;
+                    const bool again = m_pendingFinal;
+                    m_pendingFinal = false;
+                    Publish(again);
+                }
+            });
+    } catch (const std::exception& exception) {
+        m_publishInFlight = false;
+        ShowBackendError("后端未接受当前传递函数。");
+        std::cout << "TRANSFER backend exception=" << exception.what() << std::endl;
+        if (m_pendingPublish) {
+            m_pendingPublish = false;
+            const bool again = m_pendingFinal;
+            m_pendingFinal = false;
+            Publish(again);
+        }
+    }
+}
+void TransferEditor::NotifyModelChanged()
+{
+    if (onModelChanged) onModelChanged();
+}
+void TransferEditor::ShowBackendError(const QString& message)
+{
+    m_error->setText(message);
+    m_error->show();
 }
 void TransferEditor::closeEvent(QCloseEvent* event)
 {

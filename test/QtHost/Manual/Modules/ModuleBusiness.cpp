@@ -130,6 +130,7 @@ void ModulePanel::RefreshGrayStatistics()
     };
     if(m_name=="View") {
         const auto mode=m_observed["displayModeName"].toString();
+        m_grayStatistics->SetTransferEditing(owner && owner->IsTransferMode());
         if(owner && owner->IsTransferMode()) {
             m_grayStatistics->SetInteractionModes({"编辑传递节点"});
             m_grayStatistics->SelectInteractionMode("编辑传递节点");
@@ -168,7 +169,7 @@ void ModulePanel::RefreshGrayStatistics()
         // 主图不重复回显已应用的 ISO；可编辑的“显示 ISO”已给出同一数值。
         QJsonArray markers;
         // 切片灰度窗口：下/上限用蓝色折线与阈值带显示，取值来自当前切片视图的已应用窗口。
-        if(!(owner && owner->IsTransferMode())) if(auto slice=GetSession()->GetRenderViewState({"slice-top-down"})){
+        if(auto slice=GetSession()->GetRenderViewState({"slice-top-down"})){
             const auto width=slice->windowLevel.windowWidth,center=slice->windowLevel.windowCenter;
             if(std::isfinite(width)&&width>0&&std::isfinite(center)){
                 markers.append(QJsonObject{{"label","窗口下界"},{"tone","window"},{"value",center-width*0.5}});
@@ -179,11 +180,8 @@ void ModulePanel::RefreshGrayStatistics()
             auto item=value.toObject();
             const auto label=item["label"].toString();
             if(label.startsWith("已应用 ISO") || label.startsWith("窗口"))continue;
-            // 传输函数模式只显示当前选中节点：直方图上高亮并可拖动，避免多节点标签重叠。
-            if(owner && owner->IsTransferMode()){
-                if(item["key"].toString()!=owner->GetTransferSelection())continue;
-                item["selected"]=true;
-            }
+            // 传递函数节点改由直方图折线覆盖层绘制，阈值标线保持原样。
+            if(owner && owner->IsTransferMode() && item["key"].toString().startsWith("transfer:"))continue;
             markers.append(item);
         }
         m_grayStatistics->SetMarkers(markers);
