@@ -175,7 +175,6 @@ RoiOperationRequest GetOperationRequest(const QString& action,const QJsonObject&
 ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFeature> feature,QWidget* parent)
 {
     auto* panel=new ModulePanel(context,"Roi",parent);
-    panel->SetNotice("区域只保存范围，不改变当前输入。创建工具与添加、扣除、替换独立；当前预览、统计和保存共用同一范围。复杂区域按源网格近似显示，显示失败不阻止数据保存。");
     const QJsonObject parameters{{"name","区域"},{"group",""},{"description",""},{"centerMM",QJsonValue()},
         {"sizeMM",QJsonValue()},{"direction3D",QJsonValue()},{"boxToSource",QJsonValue()},
         {"cornerRadiusMM",0.25},{"roundedSizeMM",QJsonArray{2,2}},{"axis",QJsonArray{0,0,1}},{"radius",1.0},{"height",2.0},{"shape","Box"},{"selectionMode","Replace"},{"outputMode","CreateNew"},
@@ -363,7 +362,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         request.expectedCatalogRevision=roi->catalogRevision;request.definition=roi->definition;
         if(request.definition.nodes.empty())throw std::invalid_argument("区域定义为空");
         RoiDomainConstraint domain;
-        const auto tokens=GetText(p,"extent").split(QRegularExpression("[,\s]+"),Qt::SkipEmptyParts);
+        const auto tokens=GetText(p,"extent").split(QRegularExpression(R"([,\s]+)"),Qt::SkipEmptyParts);
         if(tokens.size()!=6)throw std::invalid_argument("范围需要 6 个整数");
         for(int index=0;index<6;++index){bool ok=false;const auto value=tokens[index].toInt(&ok);if(!ok)throw std::invalid_argument("范围必须是整数");domain.extent[index]=value;}
         domain.sourceToIndex=GetAffineMatrix(p["sourceToIndex"]);

@@ -895,10 +895,8 @@ void ModulePanel::RefreshWorkflow()
     m_parameterScroll->setVisible(!m_commandRows.empty());
     m_operationTitle->setText(GetActionText(m_name, m_parameterAction));
     m_operationDescription->clear();
-    if(m_name=="Roi" && m_parameterAction=="Difference") {
-        const auto params=GetActionParameters("Difference");
-        m_operationDescription->setText("结果：输入 A − 输入 B。A 为本次编辑草稿或明确所选 ROI；B 为下方操作数，提交后输出目标固定。\n输出："+params["outputMode"].toString());
-    }
+    if(m_name=="Roi" && m_parameterAction=="Difference")
+        m_operationDescription->setText("输出：A − B");
     // 区域编辑的名称已在标签页中显示；专门运算的定义和前置条件仍保持可见。
     m_operationTitle->hide();m_operationDescription->setVisible(!m_parameterAction.isEmpty() && (m_help->isChecked() || (m_name=="Roi" && m_parameterAction=="Difference")));
     // QMenu::clear 不负责销毁子菜单；刷新前显式回收原分类容器。
