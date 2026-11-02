@@ -98,7 +98,8 @@ public:
     // 测试钩子：按“屏幕像素/体素”设置三个切片视图的平行投影缩放并立即绘制。
     void SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel);
     // 测试钩子：依次截 1:1、4:1 与切换切片后的窗口图，供表面显示样式取证。
-    void CaptureSliceZoomShots(const QString& directory);
+    // interp 非空时先切换切片插值（linear/cubic/nearest）。
+    void CaptureSliceZoomShots(const QString& directory,const QString& interp=QString());
     int GetActiveView() const { return m_activeView; }
     void UpdateActiveLines();
     // 测试钩子：向所有可见分隔条发送真实鼠标拖动事件（非 setSizes）。

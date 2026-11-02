@@ -80,7 +80,11 @@
 #include <QWidgetAction>
 #include <QVTKOpenGLNativeWidget.h>
 #include <vtkCamera.h>
+#include <vtkImageProperty.h>
+#include <vtkImageSlice.h>
 #include <vtkMatrix4x4.h>
+#include <vtkOpenGLRenderWindow.h>
+#include <vtkPropCollection.h>
 #include <vtkRenderer.h>
 #include <vtkRendererCollection.h>
 #include <vtkVolume.h>
@@ -794,6 +798,10 @@ void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
 void TestWindow::CaptureSliceZoomShots(const QString& directory)
 {
     if(directory.isEmpty())return;
+    // 环境变量让状态完成回调内的取证也能切换插值（交互触发会被后续相机状态覆盖）。
+    const auto effectiveInterp=interp.isEmpty()
+        ? qEnvironmentVariable("MVVCVTK_SLICE_INTERP") : interp;
+    if(!effectiveInterp.isEmpty())SetSliceInterpolation(effectiveInterp);
     QDir().mkpath(directory);
     raise();activateWindow();
     QCoreApplication::processEvents();QThread::msleep(400);
