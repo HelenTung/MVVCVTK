@@ -1601,20 +1601,30 @@ public:
         double input[4]{p[0],p[1],p[2],1},out[4]{};matrix->MultiplyPoint(input,out);
         return {out[0]/out[3],out[1]/out[3],out[2]/out[3]};
     }
+    std::optional<std::array<double,3>> GetRayPlanePoint(const InteractionEvent& event,const HostInputView& input,
+        vtkMatrix4x4* inverse,const std::array<double,3>& origin,const std::array<double,3>& normal)
+    {
+        std::array<std::array<double,3>,2> ray{};
+        for(int k=0;k<2;++k){input.renderer->SetDisplayPoint(event.x,event.y,k);input.renderer->DisplayToWorld();
+            const auto* p=input.renderer->GetWorldPoint();if(!p || p[3]==0)return {};ray[k]=MapPoint(inverse,{p[0]/p[3],p[1]/p[3],p[2]/p[3]});}
+        double dot=0,offset=0;for(int a=0;a<3;++a){dot+=normal[a]*(ray[1][a]-ray[0][a]);offset+=normal[a]*(origin[a]-ray[0][a]);}
+        if(std::abs(dot)<1e-12)return {};
+        std::array<double,3> p{};for(int a=0;a<3;++a)p[a]=ray[0][a]+offset/dot*(ray[1][a]-ray[0][a]);return p;
+    }
     std::optional<std::array<double,3>> GetDrawingPoint(const InteractionEvent& event,const HostInputView& input)
     {
         vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawDisplay.data());inverse->Invert();
         if(*m_drawing==RoiDrawingMode::VisibleBrush || (*m_drawing==RoiDrawingMode::Seed && !m_drawIsSlice) || (*m_drawing==RoiDrawingMode::EditControlPoint && m_drawPrimitive.shape==RoiShape::Brush && m_drawPrimitive.height==0)){
             vtkNew<vtkCellPicker> picker;picker->SetTolerance(.001);
-            if(!picker->Pick(event.x,event.y,0,input.renderer))return {};
+            if(!picker->Pick(event.x,event.y,0,input.renderer)){
+                // 整卷等场景下体拾取可能失败；三维笔刷改用过源域中心、朝相机的平面继续取点。
+                if(*m_drawing==RoiDrawingMode::VisibleBrush && m_hasPickFallback)
+                    return GetRayPlanePoint(event,input,inverse.GetPointer(),m_pickFallbackOrigin,m_pickFallbackNormal);
+                return {};
+            }
             const auto* position=picker->GetPickPosition();return MapPoint(inverse,{position[0],position[1],position[2]});
         }
-        std::array<std::array<double,3>,2> ray{};
-        for(int k=0;k<2;++k){input.renderer->SetDisplayPoint(event.x,event.y,k);input.renderer->DisplayToWorld();
-            const auto* p=input.renderer->GetWorldPoint();if(!p || p[3]==0)return {};ray[k]=MapPoint(inverse,{p[0]/p[3],p[1]/p[3],p[2]/p[3]});}
-        double dot=0,offset=0;for(int a=0;a<3;++a){dot+=m_drawPlane.normal[a]*(ray[1][a]-ray[0][a]);offset+=m_drawPlane.normal[a]*(m_drawPlane.origin[a]-ray[0][a]);}
-        if(std::abs(dot)<1e-12)return {};
-        std::array<double,3> p{};for(int a=0;a<3;++a)p[a]=ray[0][a]+offset/dot*(ray[1][a]-ray[0][a]);return p;
+        return GetRayPlanePoint(event,input,inverse.GetPointer(),m_drawPlane.origin,m_drawPlane.normal);
     }
     void CancelDrawing(bool restore)
     {
@@ -1641,6 +1651,22 @@ public:
         if(event.phase==InputPhase::Begin){
             CancelDrawing(false);m_state.error=RoiError::None;m_drawStart=m_request.definition;m_drawToolStart=m_tool;m_drawToolIndexStart=m_toolNodeIndex;m_drawPoints.clear();m_drawView=event.viewId;m_drawIsSlice=slice;
             const auto matrix=port->GetModelToWorld();if(!matrix)return {};m_drawDisplay=*matrix;
+            // 三维笔刷的拾取回退平面：过源域中心，法向取相机方向（源坐标）。
+            m_hasPickFallback=false;
+            if(*m_drawing==RoiDrawingMode::VisibleBrush){
+                const auto domain=m_data->GetRoiPreview(m_data->GetDataGraph(),{m_request.definition.source,{{RoiNodeKind::SourceDomain}}});
+                if(domain.roi){
+                    const auto bounds=domain.roi->GetBounds();
+                    m_pickFallbackOrigin={(bounds[0]+bounds[1])*.5,(bounds[2]+bounds[3])*.5,(bounds[4]+bounds[5])*.5};
+                    vtkNew<vtkMatrix4x4> worldToModel;worldToModel->DeepCopy(m_drawDisplay.data());worldToModel->Invert();
+                    double direction[3]{0,0,-1};input->renderer->GetActiveCamera()->GetDirectionOfProjection(direction);
+                    const std::array<double,4> dir{direction[0],direction[1],direction[2],0.};double mapped[4]{};
+                    worldToModel->MultiplyPoint(dir.data(),mapped);
+                    const auto length=std::hypot(mapped[0],mapped[1],mapped[2]);
+                    m_pickFallbackNormal=length>1e-12?std::array<double,3>{mapped[0]/length,mapped[1]/length,mapped[2]/length}:std::array<double,3>{0,0,1};
+                    m_hasPickFallback=true;
+                }
+            }
             if(slice){
                 const auto binding=std::find_if(m_bindings.begin(),m_bindings.end(),[&](const auto& b){return b.view==port;});if(binding==m_bindings.end())return {};
                 // 覆盖层的切片平面是世界坐标；草稿几何与 GetDrawingPoint 都在源坐标里工作，先换到源坐标。
@@ -1816,6 +1842,8 @@ public:
     std::optional<RoiDrawingMode> m_drawing;std::string m_drawView;bool m_drawIsSlice=false;
     RoiDefinition m_drawStart;RoiPrimitive m_drawPrimitive,m_drawToolStart;std::size_t m_drawToolIndexStart=0;RoiPlane m_drawPlane;
     std::vector<std::array<double,3>> m_drawPoints;std::array<double,16> m_drawDisplay=roiIdentityMatrix,m_drawPlaneMatrix=roiIdentityMatrix;std::array<int,4> m_drawViewport{};
+    // 三维笔刷拾取失败时的退化平面：过源域中心、朝相机，保证拖动仍能生成点。
+    std::array<double,3> m_pickFallbackOrigin{},m_pickFallbackNormal{0,0,1};bool m_hasPickFallback=false;
     RoiEditingConfig m_config;
     std::thread::id m_owner;
     std::shared_ptr<TrustedDataPort> m_data;
