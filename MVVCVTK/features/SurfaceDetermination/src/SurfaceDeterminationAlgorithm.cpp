@@ -45,6 +45,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <xmmintrin.h>
@@ -1458,15 +1459,69 @@ std::optional<double> GetObjectVoxelVolume(
     for (std::size_t row = 0; row < rows.size(); ++row) visited[row].assign(rows[row].size(), 0);
     std::vector<std::pair<std::size_t, std::size_t>> stack{*seed};
     visited[seed->first][seed->second] = 1;
-    std::uint64_t materialVoxels = 0;
+    // 部分体积权重：体素中心到等值面的有符号距离由灰度/梯度估计，
+    // 体素占有率为 clamp(0.5 + (v-iso)/|grad v|, 0, 1)，比二值计数更接近真实体积。
+    const double background = params.isoEstimate
+        ? params.isoEstimate->backgroundValue : volume.sourceRange[0];
+    const double material = params.isoEstimate
+        ? params.isoEstimate->materialValue : volume.sourceRange[1];
+    const bool hasPartialVolume = std::isfinite(background) && std::isfinite(material)
+        && background < iso && iso < material;
+    const auto valueAt = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        if (x < extent[0] || x > extent[1] || y < extent[2] || y > extent[3]
+            || z < extent[4] || z > extent[5]) return background;
+        const auto tuple = GetTupleIndex(volume.geometry,
+            static_cast<int>(x), static_cast<int>(y), static_cast<int>(z));
+        if (volume.validity && volume.validity[tuple] == 0) return background;
+        const auto value = volume.scalars.GetValue(tuple);
+        return std::isfinite(value) ? value : background;
+    };
+    const auto occupancy = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        const double value = valueAt(x, y, z);
+        if (!hasPartialVolume) return value >= iso ? 1.0 : 0.0;
+        const double gx = 0.5 * (valueAt(x + 1, y, z) - valueAt(x - 1, y, z));
+        const double gy = 0.5 * (valueAt(x, y + 1, z) - valueAt(x, y - 1, z));
+        const double gz = 0.5 * (valueAt(x, y, z + 1) - valueAt(x, y, z - 1));
+        const double gradient = std::sqrt(gx * gx + gy * gy + gz * gz);
+        if (!(gradient > 1.0e-12)) return value >= iso ? 1.0 : 0.0;
+        return std::clamp(0.5 + (value - iso) / gradient, 0.0, 1.0);
+    };
+    std::unordered_set<std::size_t> countedBackground;
+    double materialVolumeVoxels = 0.0;
+    std::size_t cancellationChecks = 0;
+    static constexpr int neighbourOffsets[6][3] = {
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     while (!stack.empty()) {
         CheckCancellation(cancellationBatch, cancelled);
         const auto [row, runIndex] = stack.back();
         stack.pop_back();
         const auto& run = rows[row][runIndex];
-        materialVoxels += static_cast<std::uint64_t>(run.second - run.first + 1);
         const auto yIndex = static_cast<std::int64_t>(row / nz);
         const auto zIndex = static_cast<std::int64_t>(row % nz);
+        const auto y = bounds[2] + yIndex;
+        const auto z = bounds[4] + zIndex;
+        for (std::int64_t x = run.first; x <= run.second; ++x) {
+            CheckCancellation(cancellationChecks, cancelled);
+            bool isBoundary = false;
+            for (const auto& offset : neighbourOffsets) {
+                const auto nx = x + offset[0], ny = y + offset[1], nz2 = z + offset[2];
+                const bool inExtent = nx >= extent[0] && nx <= extent[1]
+                    && ny >= extent[2] && ny <= extent[3]
+                    && nz2 >= extent[4] && nz2 <= extent[5];
+                if (!inExtent || !isMaterial(nx, ny, nz2)) {
+                    isBoundary = true;
+                    // 背景侧紧邻体素只在其物理边界内计入；同一体素只加一次。
+                    if (inExtent) {
+                        const auto tuple = GetTupleIndex(volume.geometry,
+                            static_cast<int>(nx), static_cast<int>(ny), static_cast<int>(nz2));
+                        if ((!volume.validity || volume.validity[tuple] != 0)
+                            && countedBackground.insert(tuple).second)
+                            materialVolumeVoxels += occupancy(nx, ny, nz2);
+                    }
+                }
+            }
+            materialVolumeVoxels += isBoundary ? occupancy(x, y, z) : 1.0;
+        }
         // 六邻接：同行的 x 方向由 run 自身覆盖；只扩散 y±1 和 z±1 两行。
         const std::array<std::pair<std::int64_t, std::int64_t>, 4> adjacent{{
             {yIndex + 1, zIndex}, {yIndex - 1, zIndex},
@@ -1484,7 +1539,7 @@ std::optional<double> GetObjectVoxelVolume(
             }
         }
     }
-    return static_cast<double>(materialVoxels) * volume.geometry.voxelVolume;
+    return materialVolumeVoxels * volume.geometry.voxelVolume;
 }
 
 void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, const std::uint32_t objectIndex,

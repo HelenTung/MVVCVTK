@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <numeric>
 #include <unordered_map>
@@ -235,6 +236,42 @@ void TestSphereMetrics(Checks& checks)
         "sphere diameter bias is at most 0.20 voxel");
 }
 
+void TestLargeSpherePartialVolume(Checks& checks)
+{
+    constexpr double radius = 40.0;
+    constexpr double centre = 63.5;
+    const auto source = BuildSnapshot(
+        { 128, 128, 128 }, { 1, 1, 1 }, { 0, 0, 0 },
+        { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, VTK_FLOAT,
+        [radius, centre](const Point3& point) {
+            const double dx = point[0] - centre;
+            const double dy = point[1] - centre;
+            const double dz = point[2] - centre;
+            return GetSmoothInside(std::sqrt(dx * dx + dy * dy + dz * dz) - radius);
+        });
+    const auto result = Build(source, GetParams());
+    checks.Get(result.status == SurfaceResultStatus::Succeeded && result.objects.size() == 1,
+        "128^3 sphere produces one closed surface");
+    if (result.objects.empty()) return;
+    const auto& object = result.objects.front();
+    checks.Get(object.isClosed && object.volumeValidity == SurfaceMetricValidity::Valid
+            && object.volumeModelUnit3 && object.voxelVolumeModelUnit3,
+        "128^3 sphere publishes signed and voxel volumes");
+    if (!object.volumeModelUnit3 || !object.voxelVolumeModelUnit3) return;
+    constexpr double pi = 3.14159265358979323846;
+    const double analytic = 4.0 / 3.0 * pi * radius * radius * radius;
+    const double signedRelative = std::abs(*object.volumeModelUnit3 - analytic) / analytic;
+    const double voxelRelative = std::abs(*object.voxelVolumeModelUnit3 - *object.volumeModelUnit3)
+        / *object.volumeModelUnit3;
+    std::cout << "LARGE_SPHERE_VOLUME analytic=" << analytic
+              << " signed=" << *object.volumeModelUnit3
+              << " voxel=" << *object.voxelVolumeModelUnit3
+              << " signedRel=" << signedRelative
+              << " voxelRel=" << voxelRelative << std::endl;
+    checks.Get(voxelRelative <= 0.005,
+        "128^3 sphere voxel volume agrees with signed volume within 0.5 percent");
+}
+
 void TestCylinderDiameter(Checks& checks)
 {
     constexpr Point3 center{ 19.5, 19.5, 19.5 };
@@ -449,6 +486,7 @@ int GetSurfaceGeometryFailCount()
 {
     Checks checks;
     TestSphereMetrics(checks);
+    TestLargeSpherePartialVolume(checks);
     TestCylinderDiameter(checks);
     TestComponentSelection(checks);
     TestRoiAndInvalidGeometry(checks);
