@@ -11,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineEdit>
 #include <QMouseEvent>
@@ -129,10 +130,11 @@ QPoint ToWidgetPoint(QWidget* widget, const QPointF& display)
 }
 
 void SendMouse(QWidget* widget, QEvent::Type type, const QPoint& local,
-    Qt::MouseButtons buttons, Qt::MouseButton button)
+    Qt::MouseButtons buttons, Qt::MouseButton button,
+    Qt::KeyboardModifiers modifiers = Qt::NoModifier)
 {
     const QPoint global = widget->mapToGlobal(local);
-    QMouseEvent event(type, local, global, button, buttons, Qt::NoModifier);
+    QMouseEvent event(type, local, global, button, buttons, modifiers);
     QApplication::sendEvent(widget, &event);
 }
 
@@ -146,12 +148,13 @@ void LogBench(const QString& scenario, const QString& stage,
     std::cout << std::endl;
 }
 
-// 拖动一次：按下后按正弦轨迹移动（始终留在控件附近），最后松开。
-void DragOnce(QWidget* widget, const QPoint& start, int moveCount, int amplitude,
-    bool isVertical)
+// 拖动一次：按下后沿给定屏幕方向正弦移动，最后松开。
+// 盒/平面控件把普通左键映射为 Select（只高亮），必须带 Shift 才是 Translate。
+void DragOnce(QWidget* widget, const QPoint& start, int moveCount, const QPoint& direction,
+    Qt::KeyboardModifiers modifiers)
 {
     widget->setFocus(Qt::OtherFocusReason);
-    SendMouse(widget, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    SendMouse(widget, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton, modifiers);
     Pump(6);
     QPoint last = start;
     QElapsedTimer dragClock;
@@ -162,11 +165,13 @@ void DragOnce(QWidget* widget, const QPoint& start, int moveCount, int amplitude
         if (dragClock.elapsed() > 120000) break;
         const double phase = 2.0 * 3.14159265358979323846 * index
             / std::max(10, moveCount / 4);
-        const int offset = static_cast<int>(std::lround(amplitude * std::sin(phase)));
-        const QPoint next = isVertical ? QPoint(start.x() + offset, start.y())
-                                       : QPoint(start.x(), start.y() + offset);
+        // 振荡叠加单调漂移：结束位置不回到起点，松手时几何与按下时不同，才会提交新节点。
+        const double scale = 0.6 * std::sin(phase)
+            + 0.4 * (static_cast<double>(index) / std::max(1, moveCount));
+        const QPoint next(start.x() + static_cast<int>(std::lround(direction.x() * scale)),
+            start.y() + static_cast<int>(std::lround(direction.y() * scale)));
         const std::uint64_t sendStartUs = NowUs();
-        SendMouse(widget, QEvent::MouseMove, next, Qt::LeftButton, Qt::NoButton);
+        SendMouse(widget, QEvent::MouseMove, next, Qt::LeftButton, Qt::NoButton, modifiers);
         const std::uint64_t pumpStartUs = NowUs();
         last = next;
         ++sent;
@@ -175,7 +180,7 @@ void DragOnce(QWidget* widget, const QPoint& start, int moveCount, int amplitude
                   << " send_us=" << (pumpStartUs - sendStartUs)
                   << " pump_us=" << (NowUs() - pumpStartUs) << std::endl;
     }
-    SendMouse(widget, QEvent::MouseButtonRelease, last, Qt::NoButton, Qt::LeftButton);
+    SendMouse(widget, QEvent::MouseButtonRelease, last, Qt::NoButton, Qt::LeftButton, modifiers);
     Pump(10);
     if (sent < moveCount) {
         std::cout << "RT_BENCH move-capped sent=" << sent
@@ -205,16 +210,24 @@ std::array<double, 3> GetDataHalfExtent(const ImageDescriptor& descriptor)
     return half;
 }
 
+struct FaceCandidate final {
+    std::array<double, 3> center{};
+    std::array<double, 3> normal{};
+};
+
 // 选择与视线接近垂直的面：面手柄只能沿法线移动，正对相机的面在屏幕上无法拖动。
-std::vector<std::array<double, 3>> GetDraggableFaceCenters(vtkRenderer* renderer,
+std::vector<FaceCandidate> GetDraggableFaces(vtkRenderer* renderer,
     const std::array<double, 3>& center, const std::array<double, 3>& half)
 {
-    std::vector<std::array<double, 3>> faces;
+    std::vector<FaceCandidate> faces;
     for (int axis = 0; axis < 3; ++axis) {
         for (int sign : {1, -1}) {
-            auto face = center;
-            face[axis] += static_cast<double>(sign) * half[axis];
-            faces.push_back(face);
+            FaceCandidate candidate;
+            candidate.center = center;
+            candidate.center[axis] += static_cast<double>(sign) * half[axis];
+            candidate.normal = {0.0, 0.0, 0.0};
+            candidate.normal[axis] = static_cast<double>(sign);
+            faces.push_back(candidate);
         }
     }
     if (!renderer || !renderer->GetActiveCamera()) return faces;
@@ -226,14 +239,11 @@ std::vector<std::array<double, 3>> GetDraggableFaceCenters(vtkRenderer* renderer
     const double length = std::hypot(view[0], std::hypot(view[1], view[2]));
     if (length < 1e-9) return faces;
     for (auto& value : view) value /= length;
-    std::vector<std::array<double, 3>> kept;
-    for (int axis = 0; axis < 3; ++axis) {
-        if (std::abs(view[axis]) > 0.7) continue;
-        for (int sign : {1, -1}) {
-            auto face = center;
-            face[axis] += static_cast<double>(sign) * half[axis];
-            kept.push_back(face);
-        }
+    std::vector<FaceCandidate> kept;
+    for (const auto& face : faces) {
+        const double alignment = std::abs(face.normal[0] * view[0]
+            + face.normal[1] * view[1] + face.normal[2] * view[2]);
+        if (alignment <= 0.7) kept.push_back(face);
     }
     return kept.empty() ? faces : kept;
 }
@@ -313,7 +323,8 @@ struct BenchContext final {
 
 struct DragCandidate final {
     QPoint point;
-    bool isVertical = false;
+    QPoint direction{26, 0};
+    Qt::KeyboardModifiers modifiers = Qt::NoModifier;
 };
 
 // 依次尝试若干候选命中点，直到一次拖动确实改变了业务几何。
@@ -322,11 +333,12 @@ bool RunDragWithCandidates(BenchContext& context, const QString& scenario,
 {
     for (std::size_t index = 0; index < candidates.size(); ++index) {
         const auto& start = candidates[index];
-        LogBench(scenario, "drag-begin", QString("candidate=%1 x=%2 y=%3 vertical=%4")
+        LogBench(scenario, "drag-begin", QString("candidate=%1 x=%2 y=%3 dx=%4 dy=%5 shift=%6")
             .arg(index).arg(start.point.x()).arg(start.point.y())
-            .arg(start.isVertical ? 1 : 0));
+            .arg(start.direction.x()).arg(start.direction.y())
+            .arg((start.modifiers & Qt::ShiftModifier) ? 1 : 0));
         context.Screenshot(scenario + "-before");
-        DragOnce(context.view, start.point, context.moveCount, 26, start.isVertical);
+        DragOnce(context.view, start.point, context.moveCount, start.direction, start.modifiers);
         LogBench(scenario, "drag-end", QString("candidate=%1").arg(index));
         const bool isChanged = WaitUntil(hasChanged, 30000);
         context.WaitIdle(120000);
@@ -443,59 +455,68 @@ void RunCropScenario(BenchContext& context, const QString& shape)
     }
     context.WaitIdle(600000);
 
-    auto cropFeature = std::dynamic_pointer_cast<CropHostFeature>(
-        context.window.GetTestFeature("crop"));
-    const auto headBefore = cropFeature ? cropFeature->GetHistory().appliedHead : 0;
-    const auto revisionBefore = cropFeature ? cropFeature->GetHistory().stateRevision : 0;
+    // 拖动是否真的写入历史，以模块观察到的 appliedHead 为准（GetTestFeature 可能不是模块使用的实例）。
+    auto lastCheck = std::make_shared<QElapsedTimer>();
+    lastCheck->start();
+    cropPanel->Observe();
+    const auto headBefore = cropPanel->GetObservedState()["appliedHead"].toString();
+    const auto operationBefore = cropPanel->GetObservedState()["appliedOperation"].toObject();
+    context.Note(QString("CROP OP BEFORE shape=%1 head=%2 %3").arg(shape)
+        .arg(headBefore)
+        .arg(QString::fromUtf8(QJsonDocument(operationBefore).toJson(QJsonDocument::Compact))));
 
     // 候选命中点：盒取与视线垂直的面（面手柄只能沿法线动），曲线取中心手柄。
-    std::vector<std::array<double, 3>> worldCandidates;
-    std::vector<bool> verticalFlags;
+    // 拖动方向取该法线在屏幕上的投影方向，保证位移落在手柄允许的自由度上。
+    std::vector<DragCandidate> candidates;
+    const auto dragModifiers = (shape == "Box" || shape == "Plane")
+        ? Qt::KeyboardModifiers{Qt::ShiftModifier} : Qt::KeyboardModifiers{Qt::NoModifier};
     if (shape == "Box") {
-        for (const auto& face : GetDraggableFaceCenters(context.renderer, center, half)) {
-            worldCandidates.push_back(face);
-            const auto faceDisplay = ProjectWorld(context.renderer, face);
-            const auto centerDisplay = ProjectWorld(context.renderer, center);
-            bool isVertical = false;
-            if (faceDisplay && centerDisplay) {
-                isVertical = std::abs(faceDisplay->x() - centerDisplay->x())
-                    < std::abs(faceDisplay->y() - centerDisplay->y());
-            }
-            verticalFlags.push_back(isVertical);
+        for (const auto& face : GetDraggableFaces(context.renderer, center, half)) {
+            const auto faceDisplay = ProjectWorld(context.renderer, face.center);
+            std::array<double, 3> probe = face.center;
+            for (int axis = 0; axis < 3; ++axis) probe[axis] += face.normal[axis] * half[axis] * 0.1;
+            const auto probeDisplay = ProjectWorld(context.renderer, probe);
+            if (!faceDisplay || !probeDisplay) continue;
+            QPointF screen{probeDisplay->x() - faceDisplay->x(), probeDisplay->y() - faceDisplay->y()};
+            const double length = std::hypot(screen.x(), screen.y());
+            if (length < 1e-6) continue;
+            screen /= length;
+            const QPoint direction(static_cast<int>(std::lround(screen.x() * 30.0)),
+                static_cast<int>(std::lround(screen.y() * 30.0)));
+            const QPoint point = ToWidgetPoint(context.view, *faceDisplay);
+            candidates.push_back({point, direction, dragModifiers});
+            candidates.push_back({point, -direction, dragModifiers});
         }
     }
     else {
-        worldCandidates.push_back(center);
-        verticalFlags.push_back(false);
-        for (int axis = 0; axis < 3; ++axis) {
-            auto offset = center;
-            offset[axis] += half[axis] * 0.25;
-            worldCandidates.push_back(offset);
-            verticalFlags.push_back(axis == 1);
+        const auto display = ProjectWorld(context.renderer, center);
+        if (display) {
+            const QPoint point = ToWidgetPoint(context.view, *display);
+            candidates.push_back({point, QPoint(26, 0), dragModifiers});
+            candidates.push_back({point, QPoint(0, 26), dragModifiers});
+            candidates.push_back({point + QPoint(18, 0), QPoint(26, 0), dragModifiers});
+            candidates.push_back({point + QPoint(0, 18), QPoint(0, 26), dragModifiers});
         }
     }
-    std::vector<DragCandidate> candidates;
-    for (std::size_t index = 0; index < worldCandidates.size(); ++index) {
-        const auto display = ProjectWorld(context.renderer, worldCandidates[index]);
-        if (!display) continue;
-        const QPoint point = ToWidgetPoint(context.view, *display);
-        candidates.push_back({point, verticalFlags[index]});
-        candidates.push_back({point, !verticalFlags[index]});
-        candidates.push_back({point + QPoint(18, 0), verticalFlags[index]});
-        candidates.push_back({point + QPoint(0, 18), verticalFlags[index]});
-    }
     const auto scenario = "crop-" + shape.toLower();
-    const auto hasChanged = [cropFeature, headBefore, revisionBefore] {
-        if (!cropFeature) return false;
-        const auto history = cropFeature->GetHistory();
-        return history.appliedHead != headBefore || history.stateRevision != revisionBefore;
+    const auto hasChanged = [cropPanel, headBefore, lastCheck] {
+        // 30 s 内每 300 ms 观察一次，避免在忙帧里反复驱动页面刷新。
+        if (lastCheck->elapsed() < 300) return false;
+        lastCheck->restart();
+        cropPanel->Observe();
+        return cropPanel->GetObservedState()["appliedHead"].toString() != headBefore;
     };
     if (!RunDragWithCandidates(context, scenario, candidates, hasChanged)) {
         context.Note(QString("CROP DRAG MISSED shape=%1").arg(shape));
         context.isFailed = true;
     }
+    cropPanel->Observe();
+    const auto operationAfter = cropPanel->GetObservedState()["appliedOperation"].toObject();
+    context.Note(QString("CROP OP AFTER shape=%1 head=%2 %3").arg(shape)
+        .arg(cropPanel->GetObservedState()["appliedHead"].toString())
+        .arg(QString::fromUtf8(QJsonDocument(operationAfter).toJson(QJsonDocument::Compact))));
     context.Note(QString("CROP DONE shape=%1 appliedHead=%2")
-        .arg(shape).arg(cropFeature ? static_cast<qulonglong>(cropFeature->GetHistory().appliedHead) : 0));
+        .arg(shape).arg(cropPanel->GetObservedState()["appliedHead"].toString()));
 }
 
 void RunRoiBoxScenario(BenchContext& context)
@@ -539,35 +560,57 @@ void RunRoiBoxScenario(BenchContext& context)
 
     auto roiFeature = std::dynamic_pointer_cast<RoiEditingHostFeature>(
         context.window.GetTestFeature("roi-editing"));
-    const auto stateBefore = roiFeature ? roiFeature->GetState() : RoiEditingState{};
+    const auto logTool = [&context, &roiFeature](const char* stage) {
+        if (!roiFeature) return;
+        const auto state = roiFeature->GetState();
+        if (!state.tool) {
+            context.Note(QString("ROI TOOL %1 none").arg(stage));
+            return;
+        }
+        const auto& p = *state.tool;
+        context.Note(QString("ROI TOOL %1 center=%2,%3,%4 radius=%5 height=%6")
+            .arg(stage)
+            .arg(p.origin[0], 0, 'g', 10).arg(p.origin[1], 0, 'g', 10).arg(p.origin[2], 0, 'g', 10)
+            .arg(p.radius, 0, 'g', 10).arg(p.height, 0, 'g', 10));
+    };
+    logTool("BEFORE");
 
     std::vector<DragCandidate> candidates;
-    for (const auto& face : GetDraggableFaceCenters(context.renderer, center,
+    for (const auto& face : GetDraggableFaces(context.renderer, center,
             {size[0] * 0.5, size[1] * 0.5, size[2] * 0.5})) {
-        const auto faceDisplay = ProjectWorld(context.renderer, face);
-        const auto centerDisplay = ProjectWorld(context.renderer, center);
-        if (!faceDisplay) continue;
-        bool isVertical = false;
-        if (centerDisplay) {
-            isVertical = std::abs(faceDisplay->x() - centerDisplay->x())
-                < std::abs(faceDisplay->y() - centerDisplay->y());
-        }
+        const auto faceDisplay = ProjectWorld(context.renderer, face.center);
+        std::array<double, 3> probe = face.center;
+        for (int axis = 0; axis < 3; ++axis) probe[axis] += face.normal[axis] * size[axis] * 0.05;
+        const auto probeDisplay = ProjectWorld(context.renderer, probe);
+        if (!faceDisplay || !probeDisplay) continue;
+        QPointF screen{probeDisplay->x() - faceDisplay->x(), probeDisplay->y() - faceDisplay->y()};
+        const double length = std::hypot(screen.x(), screen.y());
+        if (length < 1e-6) continue;
+        screen /= length;
+        const QPoint direction(static_cast<int>(std::lround(screen.x() * 30.0)),
+            static_cast<int>(std::lround(screen.y() * 30.0)));
         const QPoint point = ToWidgetPoint(context.view, *faceDisplay);
-        candidates.push_back({point, isVertical});
-        candidates.push_back({point, !isVertical});
-        candidates.push_back({point + QPoint(20, 0), isVertical});
-        candidates.push_back({point + QPoint(0, 20), isVertical});
+        candidates.push_back({point, direction, Qt::ShiftModifier});
+        candidates.push_back({point, -direction, Qt::ShiftModifier});
     }
-    const auto hasChanged = [roiFeature, stateBefore] {
-        if (!roiFeature) return false;
-        const auto state = roiFeature->GetState();
-        if (!state.tool || !stateBefore.tool) return false;
-        return state.tool->localToSource != stateBefore.tool->localToSource;
+    auto lastRoiCheck = std::make_shared<QElapsedTimer>();
+    lastRoiCheck->start();
+    roiPanel->Observe();
+    const auto draftBefore = roiPanel->GetActionParameters("SetDraft");
+    const auto hasChanged = [roiPanel, draftBefore, lastRoiCheck] {
+        if (lastRoiCheck->elapsed() < 300) return false;
+        lastRoiCheck->restart();
+        roiPanel->Observe();
+        const auto now = roiPanel->GetActionParameters("SetDraft");
+        return now["centerMM"] != draftBefore["centerMM"]
+            || now["radius"] != draftBefore["radius"]
+            || now["boxToSource"] != draftBefore["boxToSource"];
     };
     if (!RunDragWithCandidates(context, "roi-box", candidates, hasChanged)) {
         context.Note("ROI DRAG MISSED shape=Box");
         context.isFailed = true;
     }
+    logTool("AFTER");
     context.Note("ROI DONE shape=Box");
 }
 
