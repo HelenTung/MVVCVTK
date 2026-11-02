@@ -538,7 +538,8 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
     }
     try {
         auto isoFilter = vtkSmartPointer<vtkFlyingEdges3D>::New();
-        isoFilter->ComputeNormalsOff();
+        // 点法线用于平滑着色；梯度数组仍不额外发布，避免增加无关字段。
+        isoFilter->ComputeNormalsOn();
         isoFilter->ComputeGradientsOff();
         isoFilter->SetValue(0, request.key.isoValue);
 

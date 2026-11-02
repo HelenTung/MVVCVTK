@@ -624,6 +624,11 @@ HostViewRuntimeRegistry::Impl::BuildView(
         config.inputMode == HostInputMode::HostInjected,
         core.isHostDriven, bindings);
     if (!context) return std::nullopt;
+    // 仅 3D 视图启用 FXAA；切片视图保持原始灰度采样。
+    if (config.role == HostRenderViewRole::Primary3D
+        || config.role == HostRenderViewRole::Composite3D) {
+        (void)context->SetRenderAntialiasing(true);
+    }
 
     HostRenderViewRuntime view;
     view.config = std::move(config);

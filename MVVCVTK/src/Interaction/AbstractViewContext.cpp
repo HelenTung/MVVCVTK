@@ -174,6 +174,15 @@ vtkRenderWindow* AbstractViewContext::GetRenderWindow() const
     return GetIsOwnerThread() ? m_renderWindow.GetPointer() : nullptr;
 }
 
+bool AbstractViewContext::SetRenderAntialiasing(const bool isEnabled)
+{
+    if (!GetIsOwnerThread() || !m_renderer) return false;
+    // FXAA 是渲染器级后处理，只供 3D 视图使用；切片灰度不做模糊。
+    if (isEnabled) m_renderer->UseFXAAOn();
+    else m_renderer->UseFXAAOff();
+    return true;
+}
+
 bool AbstractViewContext::SetWindowSize(
     const int width,
     const int height)
