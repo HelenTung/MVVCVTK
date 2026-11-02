@@ -109,6 +109,8 @@ public:
     bool SelectPartTarget(const QJsonObject& binding);
     void RefreshWorkflow();
     void Observe(bool refresh = true);
+    // 后台模块只在状态修订号变化时观察；结果对象很多时避免每帧重建大投影。
+    void ObserveIfChanged();
     bool GetHasPending() const { return !m_pending.empty(); }
     bool observeInBackground = false;
     void SetDroppedPath(const QString& path);
@@ -157,6 +159,9 @@ private:
     std::set<std::uint64_t> m_pending;
     std::map<std::uint64_t, Completion> m_completions;
     QJsonObject m_observed;
+    // 每次模块状态更新递增；后台观察据此跳过无变化帧。
+    std::uint64_t m_observeRevision = 1;
+    std::uint64_t m_lastObservedRevision = 0;
     QTreeWidget* m_nodes = nullptr;
     QTreeWidget* m_scene = nullptr;
     QTreeWidget* m_sources = nullptr;
