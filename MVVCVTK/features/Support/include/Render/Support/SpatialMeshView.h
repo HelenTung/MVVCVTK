@@ -158,12 +158,11 @@ public:
                     m_cache->SetDecoration([origin,normal](vtkPolyData& mesh,const auto&,const auto& cancel){
                         if(cancel())throw std::runtime_error("Slice display cancelled.");
                         vtkNew<vtkPlane> cutPlane;cutPlane->SetOrigin(origin.data());cutPlane->SetNormal(normal.data());
-                        // 单次平面切割不建球树；vtkPlaneCutter 走 SMP 的凸面片切割，比通用
-                        // vtkCutter 逐点求值快一个量级。
-                        vtkNew<vtkPlaneCutter> cutter;cutter->SetInputData(&mesh);cutter->SetPlane(cutPlane);cutter->SetBuildTree(false);cutter->Update();
+                        // 保留 vtkCutter：它把源单元数据（含全局正式面 ID）带到截线单元上，
+                        // 选中/统计/报告依赖该映射；替换切割器会丢 ID。
+                        vtkNew<vtkCutter> cutter;cutter->SetCutFunction(cutPlane);cutter->GenerateTrianglesOff();cutter->SetInputData(&mesh);cutter->Update();
                         if(cancel())throw std::runtime_error("Slice display cancelled.");
-                        auto* output=vtkPolyData::SafeDownCast(cutter->GetOutputDataObject(0));
-                        if(output)mesh.ShallowCopy(output);
+                        mesh.ShallowCopy(cutter->GetOutput());
                     },false);
                 }
             }

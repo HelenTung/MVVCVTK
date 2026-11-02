@@ -20,7 +20,7 @@ public:
     std::function<void()> onPending;
     // 在途上限：显示读取单个任务只解码一个批次；上限过小时，切片视窗每帧可推进的
     // 批次被卡在 8 个，整卷表面在切片切换时需要多帧才能追平。
-    static constexpr std::size_t maxInFlight=64;
+    static constexpr std::size_t maxInFlight=8;
     bool HasCapacity()
     {
         const std::lock_guard<std::mutex> lock(mutex);
