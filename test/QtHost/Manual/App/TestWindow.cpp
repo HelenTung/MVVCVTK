@@ -3897,6 +3897,10 @@ void TestWindow::RunClickChain(const QString& outputDir)
     beginStep("03-pose");
     navigate("mode-Data", "nav-Rotation");
     waitPage("pose");
+    if (const auto session = GetSession()) {
+        const auto input = session->GetImageDescriptor();
+        note("BIZ_SOURCE item=ROTATION actual=" + (input ? GetRefText(input->dataRevision) : QString("<none>")));
+    }
     clickWidget(findChild<QPushButton*>("pose-begin"));
     pump(600);
     clickWidget(findChild<QAbstractButton*>("pose-mode-translate"));
@@ -4032,6 +4036,10 @@ void TestWindow::RunClickChain(const QString& outputDir)
     beginStep("11-alignment");
     navigate("mode-Part", "nav-Alignment");
     waitPage("alignment");
+    if (const auto session = GetSession()) {
+        const auto input = session->GetImageDescriptor();
+        note("BIZ_SOURCE item=ALIGNMENT actual=" + (input ? GetRefText(input->dataRevision) : QString("<none>")));
+    }
     clickWidget(findChild<QPushButton*>("alignment-run"));
     pump(1800);
     note("FEEDBACK " + GetFeedback());
@@ -4737,6 +4745,8 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         auto* status = findChild<QLabel*>("prototypeStatus");
         note(QString("%1 STATUS %2").arg(QString::fromLatin1(label), status ? status->text() : QString("missing")));
     };
+    QString expectedBusinessSource;
+    bool businessSourceMismatch = false;
     const auto selectInput = [&](const QString& contains) {
         auto* tree = findChild<QTreeWidget*>("workbenchObjects");
         if (!tree) return false;
@@ -4776,8 +4786,35 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         pump(1600);
         if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
         note("SELECT input=" + contains);
+        // 记录换源后的工作输入修订：后续业务请求必须使用该修订（裁切结果），否则判失败。
+        if (const auto session = GetSession()) {
+            const auto input = session->GetImageDescriptor();
+            expectedBusinessSource = input ? GetRefText(input->dataRevision) : QString();
+            note("BIZ_SOURCE_SELECT expected=" + expectedBusinessSource);
+        }
         logData("SELECT");
         return true;
+    };
+    // 业务请求源核对：裁切后接业务的链，请求所用工作输入必须等于刚选中的裁剪结果修订。
+    const auto checkBusinessSource = [&](const QString& label, const QString& roiField = QString()) {
+        const auto session = GetSession();
+        const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        const auto actual = input ? GetRefText(input->dataRevision) : QString("<none>");
+        const bool match = expectedBusinessSource.isEmpty() || actual == expectedBusinessSource;
+        note(QString("BIZ_SOURCE item=%1 expected=%2 actual=%3 match=%4")
+            .arg(label, expectedBusinessSource, actual).arg(match ? 1 : 0));
+        if (!roiField.isEmpty()) {
+            auto* edit = findChild<QLineEdit*>(roiField);
+            const auto ref = edit ? edit->property("refId").toString() : QString();
+            note(QString("BIZ_ROI item=%1 field=%2 ref=%3 text=%4")
+                .arg(label, roiField, ref.isEmpty() ? QString("<none>") : ref,
+                    edit ? edit->text() : QString("<missing>")));
+        }
+        if (!match) {
+            businessSourceMismatch = true;
+            note(QString("RESULT item=%1 status=fail reason=source-mismatch expected=%2 actual=%3")
+                .arg(label, expectedBusinessSource, actual));
+        }
     };
     // 引用字段“从场景选取”：点右侧紧凑按钮，在弹出菜单里选第一项。
     const auto pickRegion = [&](const QString& fieldId, const QString& label) {
@@ -4937,6 +4974,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         }
     };
     const auto roiOnce = [&](const QString& shape, int index) {
+        checkBusinessSource(QString("ROI-%1-%2").arg(shape).arg(index));
         navigate("mode-Roi", "nav-Roi");
         waitPage("roi");
         clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
@@ -5166,6 +5204,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         return true;
     };
     const auto surfaceOnce = [&](int index) {
+        checkBusinessSource(QString("SURFACE-%1").arg(index), "surface-region");
         clickWidget(findChild<QToolButton*>("mode-Surface"));
         waitPage("surface");
         const auto surfaceBefore = recordCount();
@@ -5177,6 +5216,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         return true;
     };
     const auto partOnce = [&](int index) {
+        checkBusinessSource(QString("PART-%1").arg(index));
         navigate("mode-Part", "nav-Part");
         waitPage("part");
         const auto partBefore = recordCount();
@@ -5188,6 +5228,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         return true;
     };
     const auto gapOnce = [&](int index) {
+        checkBusinessSource(QString("GAP-%1").arg(index));
         navigate("mode-Part", "nav-Gap");
         waitPage("gap");
         const auto gapBefore = recordCount();
@@ -5199,6 +5240,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         return true;
     };
     const auto exportReports = [&](const char* tag) {
+        checkBusinessSource(QString("EXPORT-%1").arg(tag));
         clickWidget(findChild<QToolButton*>("mode-results"));
         waitPage("results");
         QDir().mkpath(dir.filePath("exports"));
@@ -5453,6 +5495,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         // 显式放宽到 3 mm 并保留采样间距 0.1 mm。该值随参数记录进报告。
         if (auto* page = ActivePage()) page->SetFieldText("wall-distance", "3");
         pump(300);
+        checkBusinessSource("WALL-M1", "wall-mesh");
         clickWidget(findChild<QPushButton*>("wall-run"));
         if (auto* panel = GetModule("Wall"))
             waitUntil([panel]() { return !panel->GetHasPending(); }, 1800000);
@@ -5553,6 +5596,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         };
         const auto runOp = [&](const QString& label, const QString& family, const QString& modeField,
             const QString& mode, const std::function<void()>& fill) {
+            checkBusinessSource(QString("ROIOP-%1").arg(label));
             const auto before = roiCount();
             navigate("mode-Roi", "nav-Roi");
             waitPage("roi");
@@ -5767,6 +5811,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
     } else {
         note("UNKNOWN CHAIN " + chainId);
     }
+    if (businessSourceMismatch) note("RESULT item=CHAIN status=fail reason=business-source-mismatch");
     note(QString("CHAIN_SECONDS %1").arg(clock.elapsed() / 1000.0, 0, 'f', 1));
     flush();
     std::cout << "COMBO_DONE " << chainId.toStdString() << std::endl;
