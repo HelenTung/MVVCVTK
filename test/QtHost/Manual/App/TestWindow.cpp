@@ -6107,6 +6107,32 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(state["formalSource"].toString()));
         }
         logData("END"); shot("surface-global");
+    } else if (chainId == "S2") {
+        // 连续两次平面裁切 → 表面：确认第二次基于第一次的结果，业务取最新输入。
+        QElapsedTimer cropClock; cropClock.start();
+        cropOnce("Plane", 0, 0, std::array<double,3>{0,0,0});
+        selectInput("裁切");
+        const auto first = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        cropOnce("Plane", 0, 0, std::array<double,3>{0,0,0});
+        selectInput("裁切");
+        const auto second = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        const auto cropMs = cropClock.elapsed();
+        QElapsedTimer surfaceClock; surfaceClock.start();
+        surfaceOnce(0);
+        const auto surfaceMs = surfaceClock.elapsed();
+        if (auto* surfacePanel = GetModule("Surface")) {
+            surfacePanel->Observe();
+            const auto state = surfacePanel->GetObservedState();
+            note(QString("SURFACE_DOUBLE_CROP firstInput=%1 secondInput=%2 cropMs=%3 surfaceMs=%4 objectCount=%5 truncatedObjects=%6 totalAreaMM2=%7 totalVolumeMM3=%8 source=%9")
+                .arg(first ? GetRefText(first->dataRevision) : QString("none"),
+                     second ? GetRefText(second->dataRevision) : QString("none"))
+                .arg(cropMs).arg(surfaceMs).arg(state["objectCount"].toVariant().toString())
+                .arg(state["truncatedSurfaceObjectCount"].toString())
+                .arg(state["totalSurfaceAreaMM2"].toDouble(), 0, 'g', 17)
+                .arg(state["totalSurfaceVolumeMM3"].toDouble(), 0, 'g', 17)
+                .arg(state["formalSource"].toString()));
+        }
+        logData("END"); shot("surface-double-crop");
     } else if (chainId == "S1") {
         // 真实子卷：平面裁切 → 全局表面，核对总面积/总体积/截断对象与耗时。
         QElapsedTimer cropClock; cropClock.start();
