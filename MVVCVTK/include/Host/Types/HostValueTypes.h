@@ -30,6 +30,13 @@ struct HostVolumeTransferFunction final {
     std::vector<OpacityNode> opacityNodes;
 };
 
+// 梯度不透明度节点：横轴为标量梯度幅值（标量单位/体素），纵轴为不透明度 [0,1]。
+// 节点按 gradient 严格非降排列；空数组表示不使用梯度不透明度（VTK 默认）。
+struct HostGradientOpacityNode final {
+    double gradient = 0.0;
+    double opacity = 0.0;
+};
+
 struct HostVolumeGeometry {
     std::array<int, 3> dimensions{ 0, 0, 0 }; // 体素数，顺序固定为 X/Y/Z。
     std::array<double, 3> spacing{};            // 相邻体素的物理间距，单位 mm。

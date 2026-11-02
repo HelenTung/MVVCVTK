@@ -150,6 +150,11 @@ struct HostViewSetRequest final : HostRequest {
     std::optional<double> opacity;
     std::optional<HostVolumeTransferFunction>
         volumeTransferFunction;
+    // 可选新增字段：缺省表示保持该视图当前梯度不透明度不变；显式空数组表示
+    // 关闭梯度不透明度（回到 VTK 默认），非空数组按节点设置。不传该字段的
+    // 现有调用方行为与之前逐字节一致。
+    std::optional<std::vector<HostGradientOpacityNode>>
+        gradientOpacity;
     std::optional<double> iso;
     std::optional<HostBackgroundColor> background;
     std::optional<HostWindowLevelParams> windowLevel;

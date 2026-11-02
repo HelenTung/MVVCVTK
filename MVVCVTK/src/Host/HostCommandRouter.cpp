@@ -50,6 +50,8 @@ private:
         std::optional<double> opacity;
         std::optional<VolumeTransferFunction>
             volumeTransferFunction;
+        std::optional<std::vector<GradientOpacityNode>>
+            gradientOpacity;
         std::optional<double> iso;
         std::optional<BackgroundColor> background;
         std::optional<WindowLevelParams> windowLevel;
@@ -570,6 +572,23 @@ HostCommandRouter::Impl::BuildViewCandidate(
         ? HostTransferCodec::BuildVolumeTransferFunction(
             *request.volumeTransferFunction)
         : std::optional<VolumeTransferFunction>{};
+    if (request.gradientOpacity) {
+        std::vector<GradientOpacityNode> nodes;
+        nodes.reserve(request.gradientOpacity->size());
+        double previousGradient = 0.0;
+        for (std::size_t index = 0;
+            index < request.gradientOpacity->size(); ++index) {
+            const auto& node = (*request.gradientOpacity)[index];
+            if (!std::isfinite(node.gradient) || node.gradient < 0.0
+                || !GetUnitValid(node.opacity)
+                || (index > 0 && node.gradient < previousGradient)) {
+                return std::nullopt;
+            }
+            nodes.push_back({ node.gradient, node.opacity });
+            previousGradient = node.gradient;
+        }
+        candidate.gradientOpacity = std::move(nodes);
+    }
     candidate.iso = request.iso;
     candidate.background = request.background
         ? BuildAppBackground(*request.background)
@@ -689,6 +708,7 @@ bool HostCommandRouter::Impl::SetView(
     update.opacity = candidate->opacity;
     update.volumeTransferFunction =
         candidate->volumeTransferFunction;
+    update.gradientOpacity = candidate->gradientOpacity;
     update.isoThreshold = candidate->iso;
     update.background = candidate->background;
     update.windowLevel = candidate->windowLevel;
