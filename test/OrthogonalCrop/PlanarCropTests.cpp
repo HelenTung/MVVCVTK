@@ -22,6 +22,8 @@ int main(int argc, char* argv[])
     if (suite == "history") return GetCropHistoryFailures() == 0 ? 0 : 1;
     if (suite == "mesh") return GetCropMeshFailures() == 0 ? 0 : 1;
     if (suite == "geometry") return GetCropGeometryFailures() == 0 ? 0 : 1;
+    // 性能/回归基准：需要显式 --dims 与真实规模内存，不注册为常规 CTest 用例。
+    if (suite == "bench") return RunCropAlgorithmBenchmark(argc, argv);
     if (suite == "algorithm") {
         return CropAlgorithmSuite().GetFailCount() == 0
             ? 0 : 1;
