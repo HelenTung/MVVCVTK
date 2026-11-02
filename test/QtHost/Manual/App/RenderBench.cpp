@@ -19,6 +19,7 @@
 #include <QTextStream>
 #include <QThread>
 #include <QVTKOpenGLNativeWidget.h>
+#include <QWheelEvent>
 
 #include <vtkActor.h>
 #include <vtkActorCollection.h>
@@ -733,6 +734,113 @@ void RunCameraScenario(BenchContext& context, const QString& mode, const QString
         .arg(mode, buttonName).arg(sent));
 }
 
+// 连续操作：按约 60 Hz 注入事件，持续 seconds 秒；每 7 s 有 1 s 停顿，
+// 每 2 s 变向一次，用于暴露长时间交互后的回切/内存/hover 问题。
+void RunLongScenario(BenchContext& context, const QString& name, const QString& mode,
+    Qt::MouseButton button, int seconds, bool isWheel, QWidget* view)
+{
+    if (!view) return;
+    context.window.ShowPage("display");
+    Pump(300);
+    if (auto* viewPanel = context.window.GetModule("View")) {
+        ActionState action;
+        QJsonObject params{{"viewId", "primary-3d"}, {"mode", mode}};
+        if (mode == "IsoSurface") {
+            const auto session = context.window.GetSession();
+            const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+            if (descriptor && descriptor->scalarRange[1] > descriptor->scalarRange[0]) {
+                params["iso"] = descriptor->scalarRange[0]
+                    + 0.5 * (descriptor->scalarRange[1] - descriptor->scalarRange[0]);
+            }
+            params["opacity"] = 0.8;
+        }
+        SendAction(viewPanel, "Set", params, action, 300000);
+    }
+    context.WaitIdle(300000);
+    context.Screenshot(name + "-before");
+
+    auto* viewWidget = qobject_cast<QVTKOpenGLNativeWidget*>(view);
+    vtkRenderWindow* renderWindow = viewWidget ? viewWidget->renderWindow() : nullptr;
+    struct RenderWatch final {
+        std::uint64_t startUs = 0;
+    };
+    auto watch = std::make_shared<RenderWatch>();
+    auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+    callback->SetClientData(watch.get());
+    callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+        auto& state = *static_cast<RenderWatch*>(data);
+        if (eventId == vtkCommand::StartEvent) {
+            state.startUs = NowUs();
+        }
+        else if (eventId == vtkCommand::EndEvent && state.startUs != 0) {
+            const auto endUs = NowUs();
+            std::cout << "RT_CAMERA end_us=" << endUs
+                      << " dur_us=" << (endUs - state.startUs) << std::endl;
+            state.startUs = 0;
+        }
+    });
+    unsigned long startTag = 0;
+    unsigned long endTag = 0;
+    if (renderWindow) {
+        startTag = renderWindow->AddObserver(vtkCommand::StartEvent, callback);
+        endTag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+    }
+
+    const QPoint center = view->rect().center();
+    LogBench(name, "drag-begin", QString("seconds=%1 wheel=%2").arg(seconds).arg(isWheel ? 1 : 0));
+    const bool isHover = button == Qt::NoButton;
+    if (!isWheel && !isHover) {
+        SendMouse(view, QEvent::MouseButtonPress, center, button, button);
+        Pump(6);
+    }
+    QElapsedTimer clock;
+    clock.start();
+    qint64 nextTickMs = 0;
+    int sent = 0;
+    QPoint last = center;
+    while (clock.elapsed() < seconds * 1000) {
+        const qint64 elapsedMs = clock.elapsed();
+        // 每 7 s 停 1 s：保持按键但不发移动，检验停顿后继续。
+        if ((elapsedMs / 1000) % 7 == 6) {
+            Pump(10);
+            continue;
+        }
+        // 每 2 s 变向；沿椭圆往返，覆盖快速方向变化。
+        const double direction = ((elapsedMs / 2000) % 2) ? -1.0 : 1.0;
+        const double angle = direction * elapsedMs * 0.003;
+        const QPoint next(center.x() + static_cast<int>(std::lround(70.0 * std::cos(angle))),
+            center.y() + static_cast<int>(std::lround(45.0 * std::sin(angle))));
+        if (isWheel) {
+            const int delta = direction > 0 ? 120 : -120;
+            QWheelEvent wheel(QPointF(next), QPointF(view->mapToGlobal(next)),
+                QPoint(0, 0), QPoint(0, delta), button, Qt::NoModifier,
+                Qt::ScrollUpdate, false);
+            QApplication::sendEvent(view, &wheel);
+        }
+        else {
+            SendMouse(view, QEvent::MouseMove, next,
+                isHover ? Qt::NoButton : button, Qt::NoButton);
+        }
+        last = next;
+        ++sent;
+        nextTickMs += 16;
+        while (clock.elapsed() < nextTickMs) Pump(1);
+    }
+    if (!isWheel && !isHover) {
+        SendMouse(view, QEvent::MouseButtonRelease, last, Qt::NoButton, button);
+    }
+    Pump(30);
+    if (renderWindow) {
+        if (startTag != 0) renderWindow->RemoveObserver(startTag);
+        if (endTag != 0) renderWindow->RemoveObserver(endTag);
+    }
+    callback->SetClientData(nullptr);
+    LogBench(name, "drag-end", QString("sent=%1").arg(sent));
+    context.WaitIdle(300000);
+    context.Screenshot(name + "-after");
+    context.Note(QString("LONG DONE %1 sent=%2").arg(name).arg(sent));
+}
+
 void RunRoiParameterBurst(BenchContext& context, const QString& shape)
 {
     auto* roiPanel = context.window.GetModule("Roi");
@@ -855,5 +963,32 @@ void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
         RunCameraScenario(context, scenario.mode, scenario.button, scenario.mouseButton);
     }
     context.Note("CAMERA BENCH DONE");
+}
+
+void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds, int wheelSeconds)
+{
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    QDir().mkpath(outputDir);
+    if (!context.view) {
+        std::cerr << "RT_LONG failed: primary3D view not found" << std::endl;
+        return;
+    }
+    context.renderer = GetPrimaryRenderer(context.view);
+    if (!context.renderer) {
+        std::cerr << "RT_LONG failed: primary3D renderer not found" << std::endl;
+        return;
+    }
+    QWidget* slice = window.findChild<QVTKOpenGLNativeWidget*>("slice-top-down");
+    context.Note(QString("LONG START drag_s=%1 wheel_s=%2").arg(dragSeconds).arg(wheelSeconds));
+    for (const auto* mode : {"IsoSurface", "Volume"}) {
+        const QString prefix = QString("long-") + QString(mode).toLower();
+        RunLongScenario(context, prefix + "-rotate", mode, Qt::LeftButton, dragSeconds, false, context.view);
+        RunLongScenario(context, prefix + "-pan", mode, Qt::MiddleButton, dragSeconds, false, context.view);
+        RunLongScenario(context, prefix + "-wheel", mode, Qt::NoButton, wheelSeconds, true, context.view);
+    }
+    // 悬停不按键：检查 hover/拾取/坐标显示/十字线是否在整卷上持续触发重算。
+    RunLongScenario(context, "long-hover-3d", "Volume", Qt::NoButton, dragSeconds, false, context.view);
+    RunLongScenario(context, "long-hover-slice", "Volume", Qt::NoButton, dragSeconds, false, slice);
+    context.Note("LONG BENCH DONE");
 }
 }

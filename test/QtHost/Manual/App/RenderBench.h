@@ -15,4 +15,9 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount 
 // 3D 相机交互基准：等值面/体渲染 × 左键旋转/右键缩放/中键平移。
 // 逐次输出 RT_CAMERA（每次 Render 的 Start/End 耗时）与拖动窗口标记。
 void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount = 100);
+
+// 连续操作基准：两种显示模式下各做 30 s 旋转/平移、15 s 滚轮缩放，
+// 以及 3D/2D 视图各 30 s 无按键悬停；按约 60 Hz 注入事件，中途变向与停顿。
+void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds = 30,
+    int wheelSeconds = 15);
 }
