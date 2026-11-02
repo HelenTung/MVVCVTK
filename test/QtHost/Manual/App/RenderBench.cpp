@@ -500,6 +500,12 @@ void RunCropScenario(BenchContext& context, const QString& shape)
 
 void RunRoiBoxScenario(BenchContext& context)
 {
+    // 裁切文档会占用 3D 视图输入；进入 ROI 前显式关闭，避免 Begin 被“已有交互来源”拒绝。
+    if (auto* cropPanel = context.window.GetModule("Crop")) {
+        ActionState close;
+        SendAction(cropPanel, "CloseDocument", QJsonObject{}, close, 120000);
+        context.WaitIdle(60000);
+    }
     auto* roiPanel = context.window.GetModule("Roi");
     if (!roiPanel) {
         context.Note("MISSING module=Roi");
@@ -570,6 +576,12 @@ void RunRoiParameterBurst(BenchContext& context, const QString& shape)
 {
     auto* roiPanel = context.window.GetModule("Roi");
     if (!roiPanel) return;
+    // 上一场景可能留下未提交草稿；先取消，Begin 才不会被“已有草稿”拒绝。
+    {
+        ActionState cancel;
+        SendAction(roiPanel, "Cancel", QJsonObject{}, cancel, 60000);
+        context.WaitIdle(30000);
+    }
     context.window.ShowPage("roi");
     Pump(400);
     const auto session = context.window.GetSession();
