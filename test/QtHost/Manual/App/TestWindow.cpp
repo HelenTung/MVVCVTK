@@ -6169,6 +6169,55 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(state["formalSource"].toString()));
         }
         logData("END"); shot("surface-plane");
+    } else if (chainId == "G1") {
+        // 单点复现：整卷 ROI 灰度静态连通生长（全灰度域 + 中心种子），不设截止，最长 30 分钟。
+        const auto roiCount = [&]() {
+            const auto session = GetSession();
+            return session ? session->GetRoiDescriptors(true).size() : std::size_t(0);
+        };
+        const auto press = [&](const QString& name) {
+            auto* button = findChild<QAbstractButton*>(name);
+            if (!button) { note("G1 BUTTON missing " + name); return false; }
+            button->click();
+            QCoreApplication::processEvents();
+            pump(150);
+            return true;
+        };
+        navigate("mode-Roi", "nav-Roi");
+        waitPage("roi");
+        pump(500);
+        const auto before = roiCount();
+        press("roi-task-operation");
+        pump(250);
+        press("roi-family-grow");
+        pump(200);
+        if (const auto d = descriptor()) {
+            typeInto("roi-grow-seeds", QString("%1,%2,%3")
+                .arg(d->origin[0] + (d->dims[0] - 1) * 0.5 * d->spacing[0], 0, 'g', 8)
+                .arg(d->origin[1] + (d->dims[1] - 1) * 0.5 * d->spacing[1], 0, 'g', 8)
+                .arg(d->origin[2] + (d->dims[2] - 1) * 0.5 * d->spacing[2], 0, 'g', 8));
+            typeInto("roi-grow-range-0", QString::number(d->scalarRange[0], 'g', 8));
+            typeInto("roi-grow-range-1", QString::number(d->scalarRange[1], 'g', 8));
+        }
+        note(QString("G1_START count=%1").arg(before));
+        press("roi-run");
+        QElapsedTimer g1;
+        g1.start();
+        qint64 lastReport = -10000;
+        while (g1.elapsed() < 1800000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(50);
+            if (roiCount() > before) {
+                note(QString("G1_DONE elapsed_ms=%1 feedback=%2").arg(g1.elapsed()).arg(GetFeedback()));
+                break;
+            }
+            if (g1.elapsed() - lastReport >= 10000) {
+                lastReport = g1.elapsed();
+                note(QString("G1_WAIT elapsed_ms=%1 feedback=%2").arg(g1.elapsed()).arg(GetFeedback()));
+            }
+        }
+        if (roiCount() <= before) note("G1_TIMEOUT_OR_STUCK");
+        logData("END"); shot("G1");
     } else if (chainId == "L1") {
         // 泄漏专项：裁切→使用结果→表面→关闭文档并释放结果→恢复原卷，循环 5 次。
         const auto currentInput = [&]() {
