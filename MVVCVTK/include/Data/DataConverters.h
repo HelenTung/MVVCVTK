@@ -22,6 +22,9 @@ enum class TaskAdmissionResult : std::uint8_t;
 // 仓内数据准备结果；不进入 HostAPI/FeatureSPI 或安装头集合。
 struct AutoIsoResult final {
     std::optional<double> isoValue;
+    // 自动显示的默认窗宽窗位按背景/材料峰取值；缺失时调用方回退到全范围。
+    std::optional<double> backgroundValue;
+    std::optional<double> materialValue;
     bool isCancelled = false;
     std::string message;
 };

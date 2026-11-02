@@ -260,6 +260,8 @@ private:
         VtkRenderInputSnapshot snapshot;
         std::shared_ptr<AutoIsoTask> task;
         std::optional<double> isoValue;
+        std::optional<double> backgroundValue;
+        std::optional<double> materialValue;
         bool hasResult = false;
         bool needsApply = true;
     };
@@ -378,6 +380,10 @@ private:
     void SetRendererBg();
     void ClearStrategies();
     std::optional<WindowLevelParams> GetAutoWindowLevel(
+        const std::array<double, 2>& scalarRange) const;
+    // 按已完成的背景/材料峰给出默认窗宽窗位；峰不可用时回退全范围。
+    std::optional<WindowLevelParams> GetAutoDisplayWindowLevel(
+        const VtkRenderInputSnapshot& snapshot,
         const std::array<double, 2>& scalarRange) const;
     void SetSyncNeeded();
     void SetPendingFlags(UpdateFlags flags);

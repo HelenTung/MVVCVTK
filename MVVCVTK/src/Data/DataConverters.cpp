@@ -146,8 +146,11 @@ TaskAdmissionResult HistogramConverter::StartAutoIso(const DataRevisionRef& revi
                 }
                 const auto failure = ImagePeakEstimator::BuildEstimate(input, cancelled, estimate, result.message);
                 result.isCancelled = stopping();
-                if (!result.isCancelled && failure == ImagePeakFailure::None && estimate)
+                if (!result.isCancelled && failure == ImagePeakFailure::None && estimate) {
                     result.isoValue = estimate->isoValue;
+                    result.backgroundValue = estimate->backgroundValue;
+                    result.materialValue = estimate->materialValue;
+                }
             } catch (const std::exception& error) {
                 result.message = error.what();
                 result.isCancelled = stopping();

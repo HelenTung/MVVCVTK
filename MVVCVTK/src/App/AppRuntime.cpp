@@ -1131,6 +1131,17 @@ bool AppRuntime::ResetWindowLevel()
     if (!m_sharedState || !m_viewState) return false;
     auto windowLevel = GetAutoWindowLevel(
         m_sharedState->GetScalarRange());
+    // 背景/材料峰结果对应当前显示输入时，重置也按峰间范围恢复默认窗宽窗位。
+    if (windowLevel && GetIsOwnerThread() && m_renderSnapshot
+        && m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)
+        && m_autoDisplayDefaults->backgroundValue
+        && m_autoDisplayDefaults->materialValue) {
+        const double width = *m_autoDisplayDefaults->materialValue
+            - *m_autoDisplayDefaults->backgroundValue;
+        if (std::isfinite(width) && width > 0.0)
+            windowLevel->windowWidth = width;
+    }
     // Data.Select 可已更新共享范围，而当前 View 仍显示旧输入；不能拼接两源参数。
     if (GetIsOwnerThread() && windowLevel && m_renderSnapshot && m_renderSnapshot->data
         && m_sharedState->GetDataRevision() == m_renderSnapshot->data->self) {
@@ -1815,6 +1826,28 @@ std::optional<WindowLevelParams> AppRuntime::GetAutoWindowLevel(
     }
     return WindowLevelParams{
         std::max(rangeWidth, safeWidth), windowCenter };
+}
+
+std::optional<WindowLevelParams> AppRuntime::GetAutoDisplayWindowLevel(
+    const VtkRenderInputSnapshot& snapshot,
+    const std::array<double, 2>& scalarRange) const
+{
+    // 背景/材料峰可用时，默认窗宽窗位取峰间范围：空气与视口背景接近黑，
+    // 材料进入高灰度；仅在统计结果对应同一输入时使用，否则回退全范围。
+    if (m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
+        && m_autoDisplayDefaults->backgroundValue
+        && m_autoDisplayDefaults->materialValue) {
+        const double background = *m_autoDisplayDefaults->backgroundValue;
+        const double material = *m_autoDisplayDefaults->materialValue;
+        const double width = material - background;
+        if (std::isfinite(background) && std::isfinite(material)
+            && std::isfinite(width) && width > 0.0) {
+            return WindowLevelParams{
+                width, background * 0.5 + material * 0.5 };
+        }
+    }
+    return GetAutoWindowLevel(scalarRange);
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2548,7 +2581,11 @@ void AppRuntime::SendAutoDisplayDefaults()
         const auto result = m_autoDisplayDefaults->task->GetResult();
         if (!result) return;
         m_autoDisplayDefaults->hasResult = true;
-        if (!result->isCancelled) m_autoDisplayDefaults->isoValue = result->isoValue;
+        if (!result->isCancelled) {
+            m_autoDisplayDefaults->isoValue = result->isoValue;
+            m_autoDisplayDefaults->backgroundValue = result->backgroundValue;
+            m_autoDisplayDefaults->materialValue = result->materialValue;
+        }
         m_autoDisplayDefaults->task.reset();
     }
     // 其他数据事务仍可使用原候选参数；迟到默认不使它失效或重启。
@@ -2565,9 +2602,19 @@ void AppRuntime::SendAutoDisplayDefaults()
         && (m_currentMode == VizMode::IsoSurface || m_currentMode == VizMode::CompositeIsoSurface))
         m_viewState->SetIsoValue(*iso);
     if (!m_isAccepting.load() || !GetSameInput(snapshot, m_renderSnapshot)) return;
-    if (!m_hasSuppliedAutoWindow) {
+    // 峰统计晚于首次全范围默认到达：只要窗宽窗位仍处于自动模式就替换为峰间范围；
+    // 用户手动改过（模式为 Manual）时保持用户值。
+    if (!m_hasSuppliedAutoWindow
+        || m_viewState->GetWindowLevelMode() == WindowLevelMode::Auto) {
         auto windowLevel = m_viewState->GetWindowLevel();
         windowLevel.windowCenter = *iso;
+        if (m_autoDisplayDefaults->backgroundValue
+            && m_autoDisplayDefaults->materialValue) {
+            const double width = *m_autoDisplayDefaults->materialValue
+                - *m_autoDisplayDefaults->backgroundValue;
+            if (std::isfinite(width) && width > 0.0)
+                windowLevel.windowWidth = width;
+        }
         (void)m_viewState->SetAutoWindowLevel(windowLevel);
     }
 }
@@ -2685,8 +2732,8 @@ DataStageStatus AppRuntime::StartDataStage(
             stage.readyState.scalarRange)) {
         return finish(DataStageStatus::Failed);
     }
-    const auto autoWindowLevel = GetAutoWindowLevel(
-        stage.readyState.scalarRange);
+    const auto autoWindowLevel = GetAutoDisplayWindowLevel(
+        snapshot, stage.readyState.scalarRange);
     if (!autoWindowLevel) return finish(DataStageStatus::Failed);
     stage.autoWindowLevel = *autoWindowLevel;
     if (const auto iso = GetAutoDisplayIso(snapshot)) stage.autoWindowLevel.windowCenter = *iso;
