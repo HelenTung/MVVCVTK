@@ -6,12 +6,15 @@
 #include "Host/RoiEditingHostFeature.h"
 
 #include <QApplication>
+#include <QAbstractButton>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QLineEdit>
 #include <QMouseEvent>
+#include <QPushButton>
 #include <QTextStream>
 #include <QThread>
 #include <QVTKOpenGLNativeWidget.h>
@@ -337,6 +340,63 @@ bool RunDragWithCandidates(BenchContext& context, const QString& scenario,
     return false;
 }
 
+// 走页面按钮的预览路径：设置精确参数后点击“预览”，等到“生成裁剪结果”可用。
+void RunPagePreview(BenchContext& context, const QString& shape)
+{
+    context.window.ShowPage("crop");
+    Pump(400);
+    const auto session = context.window.GetSession();
+    const auto descriptor = session ? session->GetImageDescriptor() : std::nullopt;
+    if (!descriptor) return;
+    const auto center = GetDataCenter(*descriptor);
+    const auto half = GetDataHalfExtent(*descriptor);
+    const std::array<double, 3> size{
+        std::max(2.0, half[0] * 0.6), std::max(2.0, half[1] * 0.6), std::max(2.0, half[2] * 0.6)};
+    const double radius = std::max(2.0, std::min({size[0], size[1], size[2]}) * 0.5);
+    const double height = std::max(2.0, size[2]);
+
+    if (auto* button = context.window.findChild<QAbstractButton*>("crop-shape-" + shape)) {
+        button->click();
+        Pump(150);
+    }
+    const auto typeInto = [&context](const QString& id, const QString& text) {
+        if (auto* edit = context.window.findChild<QLineEdit*>(id)) {
+            edit->setFocus(Qt::OtherFocusReason);
+            edit->setText(text);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+        }
+    };
+    for (int axis = 0; axis < 3; ++axis) {
+        typeInto(QString("crop-center-%1").arg(axis), QString::number(center[axis], 'g', 10));
+        if (shape == "Box") typeInto(QString("crop-size-%1").arg(axis), QString::number(size[axis], 'g', 10));
+        typeInto(QString("crop-angles-%1").arg(axis), "0");
+    }
+    if (shape == "Sphere" || shape == "Cylinder") typeInto("crop-radius", QString::number(radius, 'g', 10));
+    if (shape == "Cylinder") typeInto("crop-height", QString::number(height, 'g', 10));
+    Pump(150);
+
+    auto* preview = context.window.findChild<QPushButton*>("crop-preview");
+    if (!preview || !preview->isEnabled()) {
+        context.Note(QString("PREVIEW CLICK SKIP shape=%1 enabled=%2")
+            .arg(shape).arg(preview && preview->isEnabled() ? 1 : 0));
+        return;
+    }
+    const QString scenario = "preview-" + shape.toLower();
+    LogBench(scenario, "begin");
+    QElapsedTimer clock;
+    clock.start();
+    preview->click();
+    const bool isReady = WaitUntil([&context] {
+        auto* build = context.window.findChild<QPushButton*>("crop-build");
+        return build && build->isEnabled();
+    }, 600000);
+    const qint64 elapsedMs = clock.elapsed();
+    LogBench(scenario, "end", QString("preview_ms=%1 ready=%2").arg(elapsedMs).arg(isReady ? 1 : 0));
+    context.Note(QString("PREVIEW %1 ms=%2 ready=%3").arg(shape).arg(elapsedMs).arg(isReady ? 1 : 0));
+    context.WaitIdle(120000);
+    context.Screenshot(scenario + "-after");
+}
+
 void RunCropScenario(BenchContext& context, const QString& shape)
 {
     auto* cropPanel = context.window.GetModule("Crop");
@@ -577,6 +637,9 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount)
 
     for (const auto* shape : {"Box", "Sphere", "Cylinder", "Plane"}) {
         RunCropScenario(context, shape);
+    }
+    for (const auto* shape : {"Box", "Sphere", "Cylinder", "Plane"}) {
+        RunPagePreview(context, shape);
     }
     RunRoiBoxScenario(context);
     for (const auto* shape : {"Sphere", "Cylinder"}) {
