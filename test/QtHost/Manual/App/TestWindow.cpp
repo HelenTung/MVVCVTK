@@ -3413,10 +3413,16 @@ bool TestWindow::ApplyState(const QString& state)
                 if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-delete-node"))button->click();
                 std::cout<<"TFDELETE model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
             }else if(state=="tf-color"){
+                const auto setColor=[this](int index,const char* r,const char* g,const char* b){
+                    m_transferEditor->SelectNodeByKey(QString("transfer:opacity:%1").arg(index));
+                    if(auto* edit=m_transferEditor->findChild<QLineEdit*>("tf-rgb-0"))edit->setText(r);
+                    if(auto* edit=m_transferEditor->findChild<QLineEdit*>("tf-rgb-1"))edit->setText(g);
+                    if(auto* edit=m_transferEditor->findChild<QLineEdit*>("tf-rgb-2"))edit->setText(b);
+                };
+                setColor(0,"0.1","0.4","1");
+                setColor(2,"0.9","0.2","0.1");
+                setColor(3,"0.2","0.9","0.3");
                 m_transferEditor->SelectNodeByKey("transfer:opacity:2");
-                if(auto* red=m_transferEditor->findChild<QLineEdit*>("tf-rgb-0"))red->setText("1");
-                if(auto* green=m_transferEditor->findChild<QLineEdit*>("tf-rgb-1"))green->setText("0.25");
-                if(auto* blue=m_transferEditor->findChild<QLineEdit*>("tf-rgb-2"))blue->setText("0");
                 std::cout<<"TFCOLOR model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
             }else if(state=="tf-drag"){
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
@@ -3501,32 +3507,44 @@ bool TestWindow::ApplyState(const QString& state)
                     ShowHistogram();
                     if(viewPanel){viewPanel->Observe();viewPanel->RefreshGrayStatistics();}
                     SyncTransferNodes();
-                    const auto start=stats->GetTransferNodePosition(1);
+                    auto start=std::make_shared<QPointF>();
                     auto* timer=new QTimer(this);
-                    timer->setInterval(8);
+                    timer->setTimerType(Qt::PreciseTimer);
+                    timer->setInterval(16);
                     auto step=std::make_shared<int>(0);
-                    connect(timer,&QTimer::timeout,this,[this,plot,start,step,timer]{
-                        const int count=150;
+                    connect(timer,&QTimer::timeout,this,[this,plot,stats,start,step,timer]{
+                        const int count=180;
                         if(*step==0){
-                            QMouseEvent press(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                            *start=stats->GetTransferNodePosition(1);
+                            QMouseEvent press(QEvent::MouseButtonPress,*start,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
                             QCoreApplication::sendEvent(plot,&press);
-                            std::cout<<"TFDRAGLONG begin"<<std::endl;
+                            std::cout<<"TFDRAGLONG begin t_ms="<<QDateTime::currentMSecsSinceEpoch()<<std::endl;
                         }
                         const double t=double(*step)/count;
-                        const QPointF point(start.x()+std::sin(t*6.283185307179586)*40.0,
-                            start.y()+std::sin(t*12.566370614359172)*45.0);
+                        const QPointF point(start->x()+std::sin(t*6.283185307179586)*40.0,
+                            start->y()+std::sin(t*12.566370614359172)*45.0);
                         QMouseEvent move(QEvent::MouseMove,point,Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
                         QCoreApplication::sendEvent(plot,&move);
                         if(++*step>=count){
                             QMouseEvent release(QEvent::MouseButtonRelease,point,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
                             QCoreApplication::sendEvent(plot,&release);
                             timer->stop();timer->deleteLater();
-                            std::cout<<"TFDRAGLONG end model="
+                            std::cout<<"TFDRAGLONG end t_ms="<<QDateTime::currentMSecsSinceEpoch()
+                                <<" model="
                                 <<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
                             QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
                         }
                     });
-                    timer->start();
+                    // 先触发一次 Low 预览并等降质量重建完成，再开始计帧，排除首次切档的一次性停顿。
+                    QTimer::singleShot(600,this,[this,plot,stats,timer]{
+                        const auto warm=stats->GetTransferNodePosition(1);
+                        QMouseEvent press(QEvent::MouseButtonPress,warm,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                        QCoreApplication::sendEvent(plot,&press);
+                        QMouseEvent move(QEvent::MouseMove,warm+QPointF(6,-6),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+                        QCoreApplication::sendEvent(plot,&move);
+                        std::cout<<"TFDRAGLONG warmup"<<std::endl;
+                        QTimer::singleShot(2500,this,[timer]{timer->start();});
+                    });
                     return;
                 }
                 m_stateReady=true;

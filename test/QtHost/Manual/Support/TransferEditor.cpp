@@ -34,6 +34,16 @@ QString Number(double value)
 {
     return QString::number(value, 'g', 10);
 }
+// 显示用：按数据范围保留合适有效位，避免 float 尾差（0.2249999866 → 0.225）。
+// 模型仍保存原始双精度；只有文本确实被改动时才按用户输入重新解析。
+QString ScalarText(double value)
+{
+    return QString::number(value, 'g', 6);
+}
+QString ChannelText(double value)
+{
+    return QString::number(value, 'g', 5);
+}
 QString NodeKey(bool color, int index)
 {
     return QString("transfer:%1:%2").arg(color ? "color" : "opacity").arg(index);
@@ -89,7 +99,7 @@ TransferEditor::TransferEditor(ModulePanel* viewPanel, QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose, false);
     m_publishTimer = new QTimer(this);
     m_publishTimer->setSingleShot(true);
-    m_publishTimer->setInterval(90);
+    m_publishTimer->setInterval(40);
     connect(m_publishTimer, &QTimer::timeout, this, [this] {
         if (!m_finalPending) return;
         m_finalPending = false;
@@ -419,12 +429,12 @@ void TransferEditor::SyncFields()
     const auto& node = nodes[size_t(m_selected)];
     {
         const QSignalBlocker a(m_scalar), b(m_alpha);
-        m_scalar->setText(Number(node.scalar));
-        m_alpha->setText(Number(node.alpha));
+        m_scalar->setText(ScalarText(node.scalar));
+        m_alpha->setText(ChannelText(node.alpha));
     }
     for (int index = 0; index < 3; ++index) {
         const QSignalBlocker blocker(m_rgb[index]);
-        m_rgb[index]->setText(Number(index == 0 ? node.r : index == 1 ? node.g : node.b));
+        m_rgb[index]->setText(ChannelText(index == 0 ? node.r : index == 1 ? node.g : node.b));
         SetInvalidInput(m_rgb[index], false);
     }
     {
@@ -436,7 +446,7 @@ void TransferEditor::SyncFields()
         const QSignalBlocker blocker(m_list);
         m_list->clear();
         for (const auto& value : nodes)
-            m_list->addItem(QString::number(value.scalar, 'g', 8) + " · alpha " + QString::number(value.alpha, 'g', 6)
+            m_list->addItem(ScalarText(value.scalar) + " · alpha " + ChannelText(value.alpha)
                 + " · " + QColor::fromRgbF(Clamped(value.r), Clamped(value.g), Clamped(value.b)).name().toUpper());
         m_list->setCurrentRow(m_selected);
     }
@@ -483,23 +493,35 @@ void TransferEditor::EditCurrent()
     const auto source = Nodes();
     if (m_selected < 0 || m_selected >= int(source.size())) return;
     Node node = source[size_t(m_selected)];
-    double scalar = 0;
-    bool valid = Numeric(m_scalar->text(), scalar);
-    SetInvalidInput(m_scalar, !valid);
+    double scalar = node.scalar;
+    bool valid = true;
+    // 未被改动的字段沿用模型原值，避免把显示用的有效位截断写回模型。
+    if (m_scalar->text() != ScalarText(node.scalar)) {
+        valid = Numeric(m_scalar->text(), scalar);
+        SetInvalidInput(m_scalar, !valid);
+    } else {
+        SetInvalidInput(m_scalar, false);
+    }
     double* values[3] = {&node.r, &node.g, &node.b};
     for (int index = 0; index < 3; ++index) {
+        if (m_rgb[index]->text() == ChannelText(*values[index])) {
+            SetInvalidInput(m_rgb[index], false);
+            continue;
+        }
         double value = 0;
         const bool ok = Numeric(m_rgb[index]->text(), value) && value >= 0 && value <= 1;
         SetInvalidInput(m_rgb[index], !ok);
         valid = valid && ok;
         if (ok) *values[index] = value;
     }
-    double alpha = 0;
-    {
+    if (m_alpha->text() != ChannelText(node.alpha)) {
+        double alpha = 0;
         const bool ok = Numeric(m_alpha->text(), alpha) && alpha >= 0 && alpha <= 1;
         SetInvalidInput(m_alpha, !ok);
         valid = valid && ok;
         if (ok) node.alpha = alpha;
+    } else {
+        SetInvalidInput(m_alpha, false);
     }
     if (!valid) {
         m_invalid = true;
