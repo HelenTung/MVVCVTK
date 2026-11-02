@@ -132,8 +132,10 @@ std::vector<std::array<double,3>> GetControlPoints(const RoiPrimitive& primitive
         std::array<double,3> top{},bottom{};
         for(int k=0;k<3;++k){top[k]=primitive.origin[k]+axis[k]*half;bottom[k]=primitive.origin[k]-axis[k]*half;}
         points.push_back(top);points.push_back(bottom);
-        for(int k=0;k<3;++k)points.push_back({top[k]+u[k]*primitive.radius});
-        for(int k=0;k<3;++k)points.push_back({bottom[k]+u[k]*primitive.radius});
+        // 径向控制点必须一次构造完整坐标；逐分量花括号会退化成 (值,0,0)。
+        std::array<double,3> topEdge{},bottomEdge{};
+        for(int k=0;k<3;++k){topEdge[k]=top[k]+u[k]*primitive.radius;bottomEdge[k]=bottom[k]+u[k]*primitive.radius;}
+        points.push_back(topEdge);points.push_back(bottomEdge);
         return points;
     }
     case RoiShape::Cone: {
@@ -144,8 +146,9 @@ std::vector<std::array<double,3>> GetControlPoints(const RoiPrimitive& primitive
         std::array<double,3> apex{},base{};
         for(int k=0;k<3;++k){apex[k]=primitive.origin[k]+axis[k]*half;base[k]=primitive.origin[k]-axis[k]*half;}
         points.push_back(apex);points.push_back(base);
-        for(int k=0;k<3;++k)points.push_back({base[k]+u[k]*primitive.radius});
-        for(int k=0;k<3;++k)points.push_back({base[k]+v[k]*primitive.radius});
+        std::array<double,3> uEdge{},vEdge{};
+        for(int k=0;k<3;++k){uEdge[k]=base[k]+u[k]*primitive.radius;vEdge[k]=base[k]+v[k]*primitive.radius;}
+        points.push_back(uEdge);points.push_back(vEdge);
         return points;
     }
     case RoiShape::HalfSpace: {
@@ -1551,7 +1554,8 @@ public:
             }
         }
         for (auto& binding:m_bindings) {
-            binding.overlay->SetHandles(m_tool,m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
+            // 控制点只在有绘制/编辑会话时显示；被动草稿只画投影边界，避免退化成视口边缘或内部的散点。
+            binding.overlay->SetHandles(m_tool,m_drawing.has_value() && m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
             if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
             else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
             else binding.overlay->SetRegionVisible(false);
