@@ -4036,6 +4036,16 @@ void TestWindow::RunClickChain(const QString& outputDir)
     beginStep("04-artifact");
     navigate("mode-Data", "nav-Artifact");
     waitPage("artifact");
+    if (const auto session = GetSession()) {
+        const auto input = session->GetImageDescriptor();
+        note("BIZ_SOURCE item=ARTIFACT actual=" + (input ? GetRefText(input->dataRevision) : QString("<none>")));
+    }
+    for (const auto* field : {"artifact-processing", "artifact-protection", "artifact-quality"}) {
+        auto* edit = findChild<QLineEdit*>(field);
+        const auto ref = edit ? edit->property("refId").toString() : QString();
+        note(QString("BIZ_ARTIFACT_ROI field=%1 ref=%2 text=%3").arg(QString::fromLatin1(field),
+            ref.isEmpty() ? QString("<none>") : ref, edit ? edit->text() : QString("<missing>")));
+    }
     clickWidget(findChild<QAbstractButton*>("artifact-methods-ring"));
     clickWidget(findChild<QPushButton*>("artifact-generate"));
     // 校正会在整卷上执行长任务；必须等它收口再继续，否则后续页面的请求会被“计算占用”拒绝。
@@ -4145,6 +4155,12 @@ void TestWindow::RunClickChain(const QString& outputDir)
     if (const auto session = GetSession()) {
         const auto input = session->GetImageDescriptor();
         note("BIZ_SOURCE item=ALIGNMENT actual=" + (input ? GetRefText(input->dataRevision) : QString("<none>")));
+    }
+    if (auto* panel = GetModule("Alignment")) {
+        panel->Observe();
+        const auto state = panel->GetObservedState();
+        note(QString("BIZ_ALIGN targetSource=%1 targetMesh=%2")
+            .arg(state.value("targetSource").toString(), state.value("targetMesh").toString()));
     }
     clickWidget(findChild<QPushButton*>("alignment-run"));
     pump(1800);
@@ -4909,6 +4925,12 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         const bool match = expectedBusinessSource.isEmpty() || actual == expectedBusinessSource;
         note(QString("BIZ_SOURCE item=%1 expected=%2 actual=%3 match=%4")
             .arg(label, expectedBusinessSource, actual).arg(match ? 1 : 0));
+        if (const auto session = GetSession()) {
+            const auto view = session->GetRenderViewState({"primary-3d"});
+            note(QString("BIZ_BINDING item=%1 viewData=%2 binding=%3")
+                .arg(label, view ? GetRefText(view->dataRevision) : QString("<none>"))
+                .arg(view ? QString::number(view->bindingRevision) : QString("<none>")));
+        }
         if (!roiField.isEmpty()) {
             auto* edit = findChild<QLineEdit*>(roiField);
             const auto ref = edit ? edit->property("refId").toString() : QString();
@@ -5357,6 +5379,9 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             if (!selectComboIndex(results, index)) continue;
             const auto record = SelectedReportRecord();
             const auto module = record["module"].toString();
+            note(QString("REPORT_RECORD index=%1 module=%2 action=%3 source=%4")
+                .arg(index).arg(module, record["action"].toString(),
+                    QString::fromUtf8(QJsonDocument(record["source"].toObject()).toJson(QJsonDocument::Compact))));
             auto* format = findChild<QComboBox*>("report-format");
             for (const auto& id : {QString("html"), QString("csv")}) {
                 if (format) {
@@ -5602,6 +5627,13 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         if (auto* page = ActivePage()) page->SetFieldText("wall-distance", "3");
         pump(300);
         checkBusinessSource("WALL-M1", "wall-mesh");
+        if (auto* panel = GetModule("Wall")) {
+            panel->Observe();
+            const auto state = panel->GetObservedState();
+            note(QString("BIZ_WALL source=%1 labels=%2 mesh=%3 evaluationRoi=%4")
+                .arg(state.value("source").toString(), state.value("labels").toString(),
+                    state.value("mesh").toString(), state.value("evaluationRoi").toString()));
+        }
         clickWidget(findChild<QPushButton*>("wall-run"));
         if (auto* panel = GetModule("Wall"))
             waitUntil([panel]() { return !panel->GetHasPending(); }, 1800000);
