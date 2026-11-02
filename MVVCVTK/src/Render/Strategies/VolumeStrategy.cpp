@@ -1994,7 +1994,10 @@ bool VolumeStrategy::SetVisualState(
         m_isShadeOn = params.material.isShadeOn;
     }
     if (hasMaterialChanged || hasRenderRateChanged) {
-        if (m_isShadeOn && !m_isInteracting) prop->ShadeOn();
+        // 着色开关与 jitter 一样是体渲染的着色器编译期分支：交互开始/结束时
+        // 切换会重建整条光线投射着色器，在整卷上表现为秒级停顿。保持交互与
+        // 静止一致，交互期的帧成本由 preview 采样距离与图像采样距离承担。
+        if (m_isShadeOn) prop->ShadeOn();
         else prop->ShadeOff();
     }
 

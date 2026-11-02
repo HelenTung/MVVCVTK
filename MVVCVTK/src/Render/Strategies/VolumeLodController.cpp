@@ -218,7 +218,7 @@ VolumeLodController::Profile VolumeLodController::BuildProfile(
     profile.targetFps = GetTargetFps(quality);
     switch (quality) {
     case VolumeQuality::Auto:
-        profile.stillRayStepFactor = 0.75;
+        profile.stillRayStepFactor = 0.45;
         profile.maxImageDistance = 2.5;
         profile.previewImageDistance = 3.0;
         profile.previewRayFactor = 3.0;
@@ -233,14 +233,14 @@ VolumeLodController::Profile VolumeLodController::BuildProfile(
         break;
     case VolumeQuality::High:
         profile.dimensionRatio = highRatio;
-        profile.stillRayStepFactor = 0.75;
+        profile.stillRayStepFactor = 0.45;
         profile.maxImageDistance = 2.5;
         profile.previewImageDistance = 3.0;
         profile.previewRayFactor = 3.0;
         break;
     case VolumeQuality::XHigh:
         profile.dimensionRatio = xHighRatio;
-        profile.stillRayStepFactor = 0.5;
+        profile.stillRayStepFactor = 0.45;
         profile.maxImageDistance = 2.0;
         profile.previewImageDistance = 3.0;
         profile.previewRayFactor = 4.0;

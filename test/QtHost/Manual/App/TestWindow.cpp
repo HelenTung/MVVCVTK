@@ -3662,6 +3662,15 @@ void TestWindow::BuildSession()
             const auto& target = m_views[index];
             HostRenderViewConfig view; view.id = target.id.toStdString(); view.role = roles[index];
             view.renderWindow = target.window; view.window.viewInit.viewMode = modes[index];
+            if (index == 0) {
+                // 三维视图的体渲染静止帧需要梯度光照才有立体感；材质系数只作用于
+                // 该视图，切片窗不读取材质。交互期策略仍会临时关掉着色保帧率。
+                view.window.viewInit.material.isShadeOn = true;
+                view.window.viewInit.material.ambient = 0.12;
+                view.window.viewInit.material.diffuse = 0.85;
+                view.window.viewInit.material.specular = 0.25;
+                view.window.viewInit.material.specularPower = 18.0;
+            }
             // 方向轴属于数据相关叠加：空态和载入后都按“显示三维坐标轴”默认值（不勾选）保持关闭。
             view.window.isAxesVisible = false;
             config.renderViews.push_back(std::move(view));
