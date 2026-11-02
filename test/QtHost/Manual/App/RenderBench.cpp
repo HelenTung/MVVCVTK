@@ -21,7 +21,10 @@
 #include <QVTKOpenGLNativeWidget.h>
 
 #include <vtkCamera.h>
+#include <vtkCallbackCommand.h>
+#include <vtkCommand.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkRendererCollection.h>
 
@@ -617,6 +620,84 @@ void RunRoiBoxScenario(BenchContext& context)
 }
 
 // ROI Sphere/Cylinder 在现有产品中没有可拖控件；用连续参数更新近似拖动帧率。
+// 相机交互的场景：切换显示模式后，用指定鼠标键在 3D 视图内连续拖动。
+// 每次真实 Render 的 Start/End 间隔由 RT_CAMERA 输出，覆盖 style/导航/泵触发的绘制。
+void RunCameraScenario(BenchContext& context, const QString& mode, const QString& buttonName,
+    Qt::MouseButton button)
+{
+    context.window.ShowPage("display");
+    Pump(400);
+    if (auto* viewPanel = context.window.GetModule("View")) {
+        ActionState action;
+        const bool isOk = SendAction(viewPanel, "Set",
+            QJsonObject{{"viewId", "primary-3d"}, {"mode", mode}}, action, 300000);
+        context.Note(QString("CAMERA MODE %1 ok=%2 status=%3")
+            .arg(mode).arg(isOk ? 1 : 0).arg(action.status));
+    }
+    context.WaitIdle(300000);
+    const QString scenario = "camera-" + mode.toLower() + "-" + buttonName;
+    context.Screenshot(scenario + "-before");
+
+    auto* view = qobject_cast<QVTKOpenGLNativeWidget*>(context.view);
+    vtkRenderWindow* renderWindow = view ? view->renderWindow() : nullptr;
+    struct RenderWatch final {
+        std::uint64_t startUs = 0;
+    };
+    auto watch = std::make_shared<RenderWatch>();
+    auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+    callback->SetClientData(watch.get());
+    callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+        auto& state = *static_cast<RenderWatch*>(data);
+        if (eventId == vtkCommand::StartEvent) {
+            state.startUs = NowUs();
+        }
+        else if (eventId == vtkCommand::EndEvent && state.startUs != 0) {
+            const auto endUs = NowUs();
+            std::cout << "RT_CAMERA end_us=" << endUs
+                      << " dur_us=" << (endUs - state.startUs) << std::endl;
+            state.startUs = 0;
+        }
+    });
+    unsigned long startTag = 0;
+    unsigned long endTag = 0;
+    if (renderWindow) {
+        startTag = renderWindow->AddObserver(vtkCommand::StartEvent, callback);
+        endTag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+    }
+
+    const QPoint center = context.view->rect().center();
+    LogBench(scenario, "drag-begin", QString("moves=%1 center=%2,%3")
+        .arg(context.moveCount).arg(center.x()).arg(center.y()));
+    QElapsedTimer clock;
+    clock.start();
+    SendMouse(context.view, QEvent::MouseButtonPress, center, button, button);
+    Pump(6);
+    QPoint last = center;
+    int sent = 0;
+    for (int index = 1; index <= context.moveCount; ++index) {
+        if (clock.elapsed() > 180000) break;
+        const double angle = 2.0 * 3.14159265358979323846 * index / 20.0;
+        const QPoint next(center.x() + static_cast<int>(std::lround(40.0 * std::cos(angle))),
+            center.y() + static_cast<int>(std::lround(40.0 * std::sin(angle))));
+        SendMouse(context.view, QEvent::MouseMove, next, button, Qt::NoButton);
+        last = next;
+        ++sent;
+        Pump(8);
+    }
+    SendMouse(context.view, QEvent::MouseButtonRelease, last, Qt::NoButton, button);
+    Pump(30);
+    if (renderWindow) {
+        if (startTag != 0) renderWindow->RemoveObserver(startTag);
+        if (endTag != 0) renderWindow->RemoveObserver(endTag);
+    }
+    callback->SetClientData(nullptr);
+    LogBench(scenario, "drag-end", QString("sent=%1").arg(sent));
+    context.WaitIdle(300000);
+    context.Screenshot(scenario + "-after");
+    context.Note(QString("CAMERA DONE mode=%1 button=%2 sent=%3")
+        .arg(mode, buttonName).arg(sent));
+}
+
 void RunRoiParameterBurst(BenchContext& context, const QString& shape)
 {
     auto* roiPanel = context.window.GetModule("Roi");
@@ -704,5 +785,38 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount)
     }
 
     context.Note(QString("DONE failed=%1").arg(context.isFailed ? 1 : 0));
+}
+
+void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
+{
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, false};
+    QDir().mkpath(outputDir);
+    if (!context.view) {
+        std::cerr << "RT_CAMERA failed: primary3D view not found" << std::endl;
+        return;
+    }
+    context.renderer = GetPrimaryRenderer(context.view);
+    if (!context.renderer) {
+        std::cerr << "RT_CAMERA failed: primary3D renderer not found" << std::endl;
+        return;
+    }
+    context.Note(QString("CAMERA START moves=%1").arg(moveCount));
+    struct Scenario final {
+        const char* mode;
+        const char* button;
+        Qt::MouseButton mouseButton;
+    };
+    const Scenario scenarios[] = {
+        {"IsoSurface", "left", Qt::LeftButton},
+        {"IsoSurface", "right", Qt::RightButton},
+        {"IsoSurface", "middle", Qt::MiddleButton},
+        {"Volume", "left", Qt::LeftButton},
+        {"Volume", "right", Qt::RightButton},
+        {"Volume", "middle", Qt::MiddleButton},
+    };
+    for (const auto& scenario : scenarios) {
+        RunCameraScenario(context, scenario.mode, scenario.button, scenario.mouseButton);
+    }
+    context.Note("CAMERA BENCH DONE");
 }
 }

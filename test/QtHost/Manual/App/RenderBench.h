@@ -10,4 +10,8 @@ class TestWindow;
 // 每个场景约 moveCount 个移动事件，证据（marker、截图、摘要）写入 outputDir。
 // 仅当 MVVCVTK_INTERACTION_TIMING 置位时逐帧计时会额外落到 stdout。
 void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount = 100);
+
+// 3D 相机交互基准：等值面/体渲染 × 左键旋转/右键缩放/中键平移。
+// 逐次输出 RT_CAMERA（每次 Render 的 Start/End 耗时）与拖动窗口标记。
+void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount = 100);
 }
