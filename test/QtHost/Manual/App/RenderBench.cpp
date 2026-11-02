@@ -325,7 +325,7 @@ bool RunDragWithCandidates(BenchContext& context, const QString& scenario,
         context.Screenshot(scenario + "-before");
         DragOnce(context.view, start.point, context.moveCount, 26, start.isVertical);
         LogBench(scenario, "drag-end", QString("candidate=%1").arg(index));
-        const bool isChanged = WaitUntil(hasChanged, 90000);
+        const bool isChanged = WaitUntil(hasChanged, 30000);
         context.WaitIdle(120000);
         if (isChanged) {
             LogBench(scenario, "changed", QString("candidate=%1").arg(index));
