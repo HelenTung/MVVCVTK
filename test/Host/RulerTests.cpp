@@ -186,14 +186,40 @@ void TestRender() {
         ruler.SetInput(input,params); window->Render();
         Check(Near(ruler.GetState().lengthMm/ruler.GetState().lengthPixels,
             (25.0/300)*std::hypot(1.0/6,1.0/3)),"rendered shear rotation translation nonuniform scale");
+        input=GetInput(); ruler.SetInput(input,params); window->Render();
         camera->ParallelProjectionOff(); window->Render();
-        Check(ruler.GetState().status==RulerStatus::UnsupportedProjection && ruler.GetState().label.empty(),"perspective clears stale ruler");
-        camera->ParallelProjectionOn();
+        auto perspectiveState=ruler.GetState();
+        // 透视投影按焦平面深度计算：焦平面世界高度 = 2 * 距离 * tan(视角/2)。
+        const double focalHeight=2.0*camera->GetDistance()
+            *std::tan(camera->GetViewAngle()*std::acos(-1.0)/360.0);
+        // 独立参考：在焦平面深度上把两个相隔 100 像素的显示点反投影为世界点。
+        const auto* focalPoint=camera->GetFocalPoint();
+        view->SetWorldPoint(focalPoint[0],focalPoint[1],focalPoint[2],1.0);
+        view->WorldToDisplay(); const double focalDepth=view->GetDisplayPoint()[2];
+        std::array<std::array<double,3>,2> focalWorld{};
+        for(int endpoint=0;endpoint<2;++endpoint){
+            view->SetDisplayPoint(200.0+endpoint*100.0,150.0,focalDepth);
+            view->DisplayToWorld();
+            const auto* point=view->GetWorldPoint();
+            if(!std::isfinite(point[3]) || point[3]==0.0)continue;
+            for(int axis=0;axis<3;++axis)focalWorld[endpoint][axis]=point[axis]/point[3];
+        }
+        const double focalRatio=std::hypot(focalWorld[1][0]-focalWorld[0][0],
+            focalWorld[1][1]-focalWorld[0][1],focalWorld[1][2]-focalWorld[0][2])/100.0;
+        Check(perspectiveState.status==RulerStatus::Visible
+            && Near(perspectiveState.lengthMm/perspectiveState.lengthPixels,focalRatio,1e-6),
+            "perspective ruler uses focal-plane physical scale");
+        camera->ParallelProjectionOn(); window->Render();
+        const double parallelRatio=ruler.GetState().lengthMm/ruler.GetState().lengthPixels;
         auto projection=vtkSmartPointer<vtkMatrix4x4>::New(); projection->Identity();
         projection->SetElement(3,2,-1);projection->SetElement(3,3,0);
         camera->SetExplicitProjectionTransformMatrix(projection);
         camera->UseExplicitProjectionTransformMatrixOn(); window->Render();
-        Check(ruler.GetState().status==RulerStatus::UnsupportedProjection,"explicit perspective cannot masquerade as parallel projection");
+        auto explicitState=ruler.GetState();
+        Check(explicitState.status==RulerStatus::Visible && explicitState.lengthPixels>0
+            && !explicitState.label.empty()
+            && !Near(explicitState.lengthMm/explicitState.lengthPixels,parallelRatio,1e-6),
+            "explicit perspective recomputes focal-plane ruler instead of keeping the parallel value");
         camera->UseExplicitProjectionTransformMatrixOff();
         input=GetInput(); input.modelToWorld[0]=0; ruler.SetInput(input,params); window->Render();
         Check(ruler.GetState().status==RulerStatus::InvalidTransform,"singular draw hidden");
