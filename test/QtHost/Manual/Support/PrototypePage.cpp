@@ -15,6 +15,7 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QSlider>
 #include <QLabel>
 #include <QCursor>

@@ -12,6 +12,7 @@
 #include <functional>
 class QCheckBox;
 class QComboBox;
+class QKeyEvent;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -162,6 +163,7 @@ public:
     void InsertHeaderWidget(QWidget* widget);
 protected:
     void showEvent(QShowEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
 
 private:
     ModulePanel* m_panel = nullptr;
@@ -240,6 +242,14 @@ private:
     bool m_roiEditFailed = false;
     bool m_roiSyncQueued = false;
     bool m_roiOperationPending = false;
+    // 当前选中的视图编辑工具（模块动作名）；空表示未进入绘制/控制点编辑。
+    QString m_roiTool;
+    // 工具在新建页签建立、尚未提交的草稿；保存时直接 Commit，不再重复 Begin。
+    bool m_roiToolDraft = false;
+    void SetRoiTool(const QString& tool);
+    void EndRoiTool();
+    void SyncRoiToolField();
+    void ApplyRoiBrushParameters();
     QString m_roiExpressionAuto;
     QString RoiFieldRef(const QString& id) const;
     void ResetRoiSession();
