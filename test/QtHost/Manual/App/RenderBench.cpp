@@ -4,6 +4,7 @@
 #include "Modules/ModulePanel.h"
 #include "Host/CropHostFeature.h"
 #include "Host/RoiEditingHostFeature.h"
+#include "UiStallSampler.h"
 
 #include <QApplication>
 #include <QAbstractButton>
@@ -285,9 +286,11 @@ struct BenchContext final {
     int moveCount = 100;
     int previewRepeats = 1;
     bool isFailed = false;
+    std::shared_ptr<UiStallSampler> stallWatch;
 
     void Note(const QString& text)
     {
+        if (stallWatch) stallWatch->SetPaused(true);
         lines << text;
         QFile file(dir.filePath("bench.log"));
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -296,13 +299,16 @@ struct BenchContext final {
             stream << lines.join('\n') << '\n';
         }
         std::cout << "BENCH " << text.toStdString() << std::endl;
+        if (stallWatch) stallWatch->SetPaused(false);
     }
 
     void Screenshot(const QString& name)
     {
+        if (stallWatch) stallWatch->SetPaused(true);
         QCoreApplication::processEvents();
         const auto path = dir.filePath(name + ".png");
         const bool isSaved = window.grab().save(path);
+        if (stallWatch) stallWatch->SetPaused(false);
         Note(QString("SHOT %1 saved=%2").arg(name).arg(isSaved ? 1 : 0));
     }
 
@@ -829,6 +835,10 @@ void RunLongScenario(BenchContext& context, const QString& name, const QString& 
     if (!isWheel && !isHover) {
         SendMouse(view, QEvent::MouseButtonRelease, last, Qt::NoButton, button);
     }
+    if (isWheel) {
+        // 滚轮手势跨事件保持，靠下一个非滚轮事件收口；模拟用户停止滚动后移动鼠标。
+        SendMouse(view, QEvent::MouseMove, center, Qt::NoButton, Qt::NoButton);
+    }
     Pump(30);
     if (renderWindow) {
         if (startTag != 0) renderWindow->RemoveObserver(startTag);
@@ -895,8 +905,11 @@ void RunRoiParameterBurst(BenchContext& context, const QString& shape)
 void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
     int previewRepeats)
 {
+    const auto stallWatch = BeginUiStallWatch(&window);
+    (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount,
         std::max(1, previewRepeats), false};
+    context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_BENCH failed: primary3D view not found" << std::endl;
@@ -934,7 +947,10 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
 
 void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
 {
+    const auto stallWatch = BeginUiStallWatch(&window);
+    (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, moveCount, 1, false};
+    context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_CAMERA failed: primary3D view not found" << std::endl;
@@ -967,7 +983,10 @@ void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
 
 void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds, int wheelSeconds)
 {
+    const auto stallWatch = BeginUiStallWatch(&window);
+    (void)stallWatch;
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
         std::cerr << "RT_LONG failed: primary3D view not found" << std::endl;
