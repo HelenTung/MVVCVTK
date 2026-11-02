@@ -624,6 +624,7 @@ int main(int argc, char* argv[])
     parser.addOption({"screenshot", "就绪后保存初始界面截图（测试钩子）", "path"});
     parser.addOption({"screenshot-delay", "启动到截图的最短等待毫秒数（测试钩子）", "ms", "1500"});
     parser.addOption({"screenshot-size", "截图前把窗口客户区设为 WxH（测试钩子）", "WxH"});
+    parser.addOption({"panel-width", "截图前把参数停靠面板宽度设为 px（测试钩子）", "px", "0"});
     parser.addOption({"page", "启动后切到指定原型页 id（测试钩子）", "id"});
     parser.addOption({"open-raw", "就绪后经既有协议加载 RAW 体数据（测试钩子）", "path"});
     parser.addOption({"raw-dims", "加载 RAW 的体素数量 X,Y,Z（测试钩子；缺省按立方体推断）", "X,Y,Z"});
@@ -699,6 +700,8 @@ int main(int argc, char* argv[])
                 }
             }
         }
+        const auto panelWidth = parser.value("panel-width").toInt();
+        if (panelWidth > 0) window.SetParameterDockWidth(panelWidth);
         const auto screenshot = parser.value("screenshot");
         const auto page = parser.value("page");
         const auto openRaw = parser.value("open-raw");
@@ -1183,12 +1186,14 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     for (int index = 0; index < tree->topLevelItemCount(); ++index)
                         walk(tree->topLevelItem(index), QString());
                 }
-                // 证据：参数区滚动条占位固定，右边界不随内容多少跳变。
-                for (const auto* name : {"prototypeScroll_display", "prototypeScroll_import", "prototypeScroll_pose"}) {
-                    if (auto* area = window.findChild<QScrollArea*>(QString::fromLatin1(name)))
-                        std::cout << "SCROLL " << name << " viewport=" << area->viewport()->width()
-                                  << " vbar=" << (area->verticalScrollBar()->isVisible() ? 1 : 0)
-                                  << " policy=" << static_cast<int>(area->verticalScrollBarPolicy()) << std::endl;
+                // 证据：参数区滚动条占位固定，右边界不随内容多少跳变；hbar 暴露横向溢出。
+                for (auto* area : window.findChildren<QScrollArea*>()) {
+                    const auto name = area->objectName();
+                    if (!name.startsWith("prototypeScroll_")) continue;
+                    std::cout << "SCROLL " << name.toStdString() << " viewport=" << area->viewport()->width()
+                              << " vbar=" << (area->verticalScrollBar()->isVisible() ? 1 : 0)
+                              << " hbar=" << (area->horizontalScrollBar()->isVisible() ? 1 : 0)
+                              << " policy=" << static_cast<int>(area->verticalScrollBarPolicy()) << std::endl;
                 }
                 // 测试钩子：核对 dock 标题按钮是否按原型显示（诊断用）。
                 for (auto* dock : window.findChildren<QDockWidget*>())

@@ -314,7 +314,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
                 else if(dock==m_grayDock)dock->setFixedHeight(dock->height());
                 else dock->setFixedWidth(dock->width());
             }else{
-                dock->setMinimumSize(dock==m_grayDock?QSize(300,180):QSize(dock==m_parameterDock?340:180,80));
+                dock->setMinimumSize(dock==m_grayDock?QSize(300,180):QSize(dock==m_parameterDock?260:180,80));
                 dock->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
             }
         }
@@ -957,7 +957,7 @@ void TestWindow::BuildSceneDock()
 void TestWindow::BuildParameterDock()
 {
     m_pages=new QStackedWidget(this);m_pages->setObjectName("parameterPages");
-    m_pages->setMinimumWidth(340);m_pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    m_pages->setMinimumWidth(260);m_pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     m_parameterDock=CreateDock("parameterDock","显示",m_pages,Qt::RightDockWidgetArea);
     connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
 }
@@ -1971,7 +1971,7 @@ void TestWindow::ResetLayout()
     const bool old=m_restoringLayout;m_restoringLayout=true;m_hadSavedLayout=false;
     for(auto* dock:{m_objectDock,m_parameterDock,m_grayDock}){
         if(!dock)continue;
-        dock->setFloating(false);dock->setMinimumSize(dock==m_grayDock?QSize(300,180):QSize(dock==m_parameterDock?340:180,80));
+        dock->setFloating(false);dock->setMinimumSize(dock==m_grayDock?QSize(300,180):QSize(dock==m_parameterDock?260:180,80));
         dock->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
         dock->show();
     }
@@ -1980,6 +1980,7 @@ void TestWindow::ResetLayout()
     addDockWidget(Qt::BottomDockWidgetArea,m_grayDock);
     resizeDocks({m_objectDock,m_parameterDock},{width()<1400?205:240,384},Qt::Horizontal);
     resizeDocks({m_grayDock},{240},Qt::Vertical);
+    if(m_panelWidth>0)resizeDocks({m_parameterDock},{m_panelWidth},Qt::Horizontal);
     // 恢复默认布局：四视图回到默认四宫格。
     SetViewLayout(0);
     m_restoringLayout=old;if(m_isReady)SyncNavigation();if(!m_restoringLayout)SaveLayout();m_pump.SetVisible();
@@ -2080,6 +2081,14 @@ void TestWindow::ShowHistogram()
     m_grayDock->show();m_grayDock->raise();
     if(auto* page=ActivePanel()){page->Observe();page->RefreshGrayStatistics();}
     resizeDocks({m_grayDock},{std::max(280,height()/3)},Qt::Vertical);
+}
+void TestWindow::SetParameterDockWidth(int width)
+{
+    m_panelWidth = width;
+    if(!m_parameterDock || width<=0)return;
+    m_parameterDock->setMinimumWidth(260);
+    if(m_pages)m_pages->setMinimumWidth(260);
+    resizeDocks({m_parameterDock},{width},Qt::Horizontal);
 }
 void TestWindow::ToggleGrayCollapsed(bool collapsed)
 {

@@ -316,11 +316,9 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     m_bodyLayout->setSpacing(10);
     m_scroll->setWidget(m_body);
     m_outer->addWidget(m_scroll, 1);
-    // ROI 参数页在窄停靠面板下按最小宽度换行/堆叠，不再横向截断。
-    if (m_spec.id == "roi") {
-        setMinimumWidth(260);
-        m_body->setMinimumWidth(0);
-    }
+    // 所有参数页在窄停靠面板下按最小宽度换行/堆叠，不再横向截断。
+    setMinimumWidth(260);
+    m_body->setMinimumWidth(0);
     m_footer = new QWidget;
     m_footer->setObjectName("prototypePageFooter");
     m_footer->setAttribute(Qt::WA_StyledBackground, true);
@@ -484,8 +482,8 @@ void PrototypePage::BuildFieldRow(QVBoxLayout* layout, const QVector<const Proto
 {
     auto* holder = new QWidget(m_body);
     holder->setObjectName("prototypeFieldRow");
-    // ROI 窄面板：同一行的字段改为纵向堆叠，避免水平截断。
-    const bool stacked = m_spec.id == "roi";
+    // 窄面板：同一行的字段改为纵向堆叠，避免水平截断。
+    const bool stacked = true;
     QBoxLayout* line = stacked ? static_cast<QBoxLayout*>(new QVBoxLayout(holder))
         : static_cast<QBoxLayout*>(new QHBoxLayout(holder));
     const bool indented = std::any_of(fields.begin(), fields.end(),
@@ -701,7 +699,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             edit->setMinimumWidth(0);
             if (field.widthHint > 0) edit->setMaximumWidth(field.widthHint);
             const bool hasTrailing = !field.trailingButton.isEmpty() || !field.trailingAction.isEmpty();
-            if (m_spec.id == "roi") {
+            {
                 auto* box = new QVBoxLayout(holder);
                 box->setContentsMargins(0, 0, 0, 0);
                 box->setSpacing(4);
@@ -716,24 +714,14 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                         field.trailingConstant.isEmpty() ? field.id : field.trailingConstant);
                     box->addWidget(buttonRow);
                 }
-            } else {
-                auto* line = new QHBoxLayout(holder);
-                line->setContentsMargins(0, 0, 0, 0);
-                line->setSpacing(6);
-                line->addWidget(edit, 1);
-                if (hasTrailing)
-                    BuildTrailingButton(holder, line,
-                        field.trailingButton.isEmpty() ? QString("从场景选取") : field.trailingButton,
-                        field.trailingAction.isEmpty() ? QString("pickReference") : field.trailingAction,
-                        field.trailingConstant.isEmpty() ? field.id : field.trailingConstant);
             }
             column->addWidget(holder);
             out.text = edit;
             out.control = holder;
         } else if (field.type == "modes") {
             auto* holder = new QWidget(row);
-            // ROI 页面用流式布局：窄面板下按钮自动换行，避免左右被截断。
-            const bool flow = m_spec.id == "roi";
+            // 所有页面用流式布局：窄面板下按钮自动换行，避免左右被截断。
+            const bool flow = true;
             QGridLayout* grid = flow ? nullptr : new QGridLayout(holder);
             auto* flowing = flow ? new FlowLayout(holder, 0, 4, 4) : nullptr;
             if (grid) {

@@ -111,6 +111,8 @@ public:
     std::uint64_t GetRenderCount() const { return m_pump.GetRenderCount(); }
     QJsonObject GetDiagnostics() const;
     void SetSynchronousSpan(const QString& phase,qint64 ns);
+    // 测试钩子：固定参数停靠面板宽度，用于窄面板布局取证。
+    void SetParameterDockWidth(int width);
 protected:
     void closeEvent(QCloseEvent* event) override;
     void showEvent(QShowEvent* event) override;
@@ -259,6 +261,7 @@ private:
     bool m_stateReady = true;
     QMenu* m_statePopup = nullptr;
     bool m_layoutReady = false;
+    int m_panelWidth = 0;
     bool m_firstShow = false;
     bool m_hadSavedLayout = false;
     bool m_reportOpened = false;
