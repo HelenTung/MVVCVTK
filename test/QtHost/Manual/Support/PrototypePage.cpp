@@ -24,6 +24,7 @@
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSettings>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QSet>
@@ -367,6 +368,22 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     // 图册中显示页没有 footer；仅在需要反馈时临时显示状态行。
     if (m_spec.footer.isEmpty()) m_footer->hide();
     m_body->setEnabled(m_spec.bodyEnabled);
+    // ROI 模式沿用上次选择；必须在首次条件计算前回填，避免先以基础档出现。
+    if (m_spec.id == "roi") {
+        QSettings settings("MVVCVTK", "QtFeatureManual");
+        const auto saved = settings.value("roi/tier", "basic").toString();
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != "roi-tier" || !widgets.modes) continue;
+            for (auto* button : widgets.modes->buttons())
+                if (button->property("fieldValue").toString() == saved) {
+                    const QSignalBlocker blocker(widgets.modes);
+                    button->setChecked(true);
+                    m_values.insert("roi-tier", saved);
+                    break;
+                }
+            break;
+        }
+    }
     // 初始条件必须在控件建好后立即算一次：否则带 when 的分组会先以可见态出现。
     UpdateConditions();
     UpdateFooterState();
@@ -1301,6 +1318,11 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         if (field.applyOnChange) ApplyField(field, true);
         // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
         if (m_spec.id == "roi") {
+            if (field.id == "roi-tier") {
+                QSettings settings("MVVCVTK", "QtFeatureManual");
+                settings.setValue("roi/tier", m_values.value(field.id).toString());
+                settings.sync();
+            }
             if (field.id == "roi-task") {
                 ResetRoiSession();
                 if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
@@ -1735,6 +1757,36 @@ void PrototypePage::UpdateConditions()
         }
         field.row->setVisible(visible);
     }
+    ApplyRoiTier();
+}
+void PrototypePage::ApplyRoiTier()
+{
+    if (m_spec.id != "roi") return;
+    const auto tier = m_values.value("roi-tier").toString("basic");
+    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : 0;
+    const auto filter = [&](const QString& fieldId, const std::function<int(const QString&)>& required) {
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != fieldId || !widgets.modes) continue;
+            for (auto* button : widgets.modes->buttons())
+                button->setVisible(rank >= required(button->property("fieldValue").toString()));
+            break;
+        }
+    };
+    // 基础：基本形状与 2D 矩形/圆/椭圆；进阶：轮廓/投影轮廓/掩膜/笔刷/阈值/Static 生长；
+    // 高级：PickSeed、Dynamic/Adaptive 生长、自适应、裂纹。
+    filter("roi-shape", [](const QString& value) {
+        return value == "Contour" || value == "ProjectedContour" || value == "MaskReference" ? 1 : 0;
+    });
+    filter("roi-tool", [](const QString& value) {
+        if (value == "DrawContour2D" || value == "DrawContour3D"
+            || value == "DrawBrush2D" || value == "DrawBrush3D") return 1;
+        return value == "PickSeed" ? 2 : 0;
+    });
+    filter("roi-family", [](const QString& value) {
+        if (value == "threshold" || value == "grow") return 1;
+        return value == "adaptive" || value == "crack" ? 2 : 0;
+    });
+    filter("roi-grow-mode", [](const QString& value) { return value == "Static" ? 0 : 2; });
 }
 void PrototypePage::SetBodyEnabled(bool enabled)
 {
@@ -2542,6 +2594,58 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     if (button.id == "crop-save-roi") { SendCropSaveRoi(); return; }
     if (button.id == "roi-save-edit") { SaveRoiEdit(); return; }
     if (button.id == "roi-run") { RunRoiOperation(); return; }
+    if (button.id == "roi-clear") {
+        if (m_panel) try { m_panel->SendAction("Clear", QJsonObject{}); } catch (const std::exception&) {}
+        return;
+    }
+    if (button.id == "roi-copy") {
+        const auto ref = RoiFieldRef("roi-edit-target");
+        if (ref.isEmpty()) { SetStatus("先选择要复制的 ROI。", true); return; }
+        QString name = QStringLiteral("区域副本");
+        for (auto& widgets : m_fields)
+            if (widgets.fieldId == "roi-name" && widgets.text && !widgets.text->text().trimmed().isEmpty())
+                name = widgets.text->text().trimmed() + QStringLiteral(" 副本");
+        if (m_panel) try {
+            m_panel->SendAction("Copy", QJsonObject{{"roi", ref}, {"name", name}},
+                [this](const QString& status, const QJsonObject& result) {
+                    if (status == "Succeeded") return;
+                    const auto message = result.value("message").toString();
+                    SetStatus(message.isEmpty() ? QStringLiteral("复制失败") : message, true);
+                });
+        } catch (const std::exception&) {}
+        return;
+    }
+    if (button.id == "roi-delete") {
+        const auto ref = RoiFieldRef("roi-edit-target");
+        if (ref.isEmpty()) { SetStatus("先选择要删除的 ROI。", true); return; }
+        if (m_panel) try { m_panel->SendAction("Remove", QJsonObject{{"roi", ref}}); } catch (const std::exception&) {}
+        return;
+    }
+    if (button.id == "roi-domain-apply") {
+        const auto ref = RoiFieldRef("roi-edit-target");
+        if (ref.isEmpty()) { SetStatus("先选择 ROI。", true); return; }
+        QString extent;
+        QJsonArray sourceToIndex;
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId == "roi-domain-extent" && widgets.text) extent = widgets.text->text().trimmed();
+            if (widgets.fieldId == "roi-domain-source-to-index" && widgets.matrix) {
+                const auto rows = widgets.matrix->toPlainText().split('\n', Qt::SkipEmptyParts);
+                for (const auto& row : rows)
+                    for (const auto& token : row.split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts)) {
+                        bool ok = false;
+                        const auto value = token.toDouble(&ok);
+                        if (!ok) { sourceToIndex = QJsonArray{}; break; }
+                        sourceToIndex.append(value);
+                    }
+            }
+        }
+        if (sourceToIndex.size() != 16) { SetStatus("源到索引矩阵需要 16 个数值。", true); return; }
+        if (m_panel) try {
+            m_panel->SendAction("SetDomain", QJsonObject{{"roi", ref}, {"extent", extent},
+                {"sourceToIndex", sourceToIndex}});
+        } catch (const std::exception&) {}
+        return;
+    }
     if (button.id == "roi-present") { SendRoiPresentation(); return; }
     // 零件编辑预览：先做本地形状校验，避免种子/多选不完整时把默认值当成用户输入提交。
     if (button.id == "part-preview") {
@@ -3807,7 +3911,10 @@ bool PrototypePage::RunRoiOperation()
         params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
             {"sourceToTarget", matrixValue("roi-transform-matrix")},
             {"rasterize", boolValue("roi-transform-rasterize", false)},
-            {"targetSource", optionalRef("roi-transform-target")}};
+            {"targetSource", optionalRef("roi-transform-target")},
+            {"labelPolicy", m_values.value("roi-transform-label-policy").toString("BinaryOne")},
+            {"geometryPolicy", m_values.value("roi-transform-geometry-policy").toString("Legacy")},
+            {"domainPolicy", m_values.value("roi-transform-domain-policy").toString("Legacy")}};
         editRef = GetRefText(*inputRef);
     } else {
         QString operation = m_values.value("roi-set-operation").toString("union");
@@ -3843,6 +3950,16 @@ bool PrototypePage::RunRoiOperation()
         QJsonArray operands;
         operands.append(firstIsA ? bText : aText);
         params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}, {"operands", operands}};
+    }
+    // 输出方式：合并固定新建；其余按运算页选择。更新目标时用所选输入作为编辑目标。
+    const auto selectedOutput = m_values.value("roi-output-mode").toString("CreateNew");
+    if (!params.isEmpty() && action != "Merge") params["outputMode"] = selectedOutput;
+    if (selectedOutput == "UpdateTarget" && editRef.isEmpty()) {
+        for (const auto* id : {"roi-morph-input", "roi-component-input", "roi-adaptive-input",
+                 "roi-invert-input", "roi-transform-input"}) {
+            const auto ref = RoiFieldRef(id);
+            if (!ref.isEmpty()) { editRef = ref; break; }
+        }
     }
     const auto resultName = NextRoiResultName(nameBase);
     try {

@@ -318,6 +318,8 @@ private:
     QJsonValue FieldValue(const ProtoField& field, const FieldWidgets& widgets) const;
     void SetFieldValue(const ProtoField& field, FieldWidgets& widgets, const QJsonValue& value);
     void UpdateConditions();
+    // ROI 创建模式分档：只过滤形状/绘制工具/选区族与生长模式按钮，通用操作不分档。
+    void ApplyRoiTier();
     bool MatchesWhen(const QJsonObject& when) const;
     void UpdateDynamicRanges();
     void RefreshReferences();
