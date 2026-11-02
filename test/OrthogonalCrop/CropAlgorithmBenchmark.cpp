@@ -276,13 +276,16 @@ int RunCropAlgorithmBenchmark(int argc, char* argv[])
             if (attempt == 0) bestMs = elapsedMs;
             bestMs = std::min(bestMs, elapsedMs);
             totalMs += elapsedMs;
-            if (!result.isSucceeded || !result.outputPayload
-                || !result.outputPayload->GetValidityMask()) {
+            const auto outputPayload =
+                std::dynamic_pointer_cast<const ImageGrid3DPayload>(
+                    result.outputPayload);
+            if (!result.isSucceeded || !outputPayload
+                || !outputPayload->GetValidityMask()) {
                 std::cerr << "Benchmark build failed for " << benchCase.name
                     << ": " << result.message << '\n';
                 return 1;
             }
-            const auto& mask = *result.outputPayload->GetValidityMask();
+            const auto& mask = *outputPayload->GetValidityMask();
             hash = GetMaskHash(mask.data(), mask.size());
             keptCount = static_cast<std::size_t>(
                 std::count(mask.begin(), mask.end(), std::uint8_t{ 255 }));
