@@ -3338,7 +3338,7 @@ int GetViewFailCount()
         // spacing 需要正式 ImageGrid；独立 cursor 是值状态，仍可完整传播。
         && state->cursorWorld == std::array<double, 3>{ 1.0, 2.0, 3.0 }
         && state->visibilityMask
-            == (VisFlags::Planes3D | VisFlags::Ruler)
+            == (VisFlags::Planes3D | VisFlags::Ruler | VisFlags::GrayImage)
         && state->isAxesVisible
         && allStates.size() == 2
         && linkedState != allStates.end()
@@ -3357,7 +3357,7 @@ int GetViewFailCount()
         && linkedState->cursorWorld
             == std::array<double, 3>{ 1.0, 2.0, 3.0 }
         // 统一物理比例尺在各 View 默认启用；设置另一 View 不改变此默认位。
-        && linkedState->visibilityMask == (VisFlags::Crosshair | VisFlags::Ruler)
+        && linkedState->visibilityMask == (VisFlags::Crosshair | VisFlags::Ruler | VisFlags::GrayImage)
         && !linkedState->isAxesVisible;
     failureCount += GetCaseResult(
         isStateReadBack,
