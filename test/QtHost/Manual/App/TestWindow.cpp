@@ -5234,6 +5234,8 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
     };
     bool stuck = false;
     const auto cropOnce = [&](const QString& shape, int index, double angleBase, std::optional<std::array<double,3>> fixedAngles={}) {
+        // 逐次核对裁切用的工作输入：换源后必须等于刚选中的裁剪结果修订。
+        checkBusinessSource(QString("CROP-%1-%2").arg(shape).arg(index));
         // 每轮先离开再回到裁切页，避免上一轮发布/视图收口未完成时直接叠加。
         navigate("mode-Roi", "nav-Roi");
         pump(400);
@@ -5957,6 +5959,65 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(state["formalSource"].toString()));
         }
         logData("END"); shot("surface-plane");
+    } else if (chainId == "L1") {
+        // 泄漏专项：裁切→使用结果→表面→关闭文档并释放结果→恢复原卷，循环 5 次。
+        const auto currentInput = [&]() {
+            const auto session = GetSession();
+            const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+            return input ? GetRefText(input->dataRevision) : QString();
+        };
+        const QString originalInput = currentInput();
+        note("LEAK_BASE original=" + originalInput);
+        for (int i = 0; i < 5; ++i) {
+            QStringList outputs;
+            cropOnce("Box", i, 10);
+            if (auto* crop = GetModule("Crop")) {
+                crop->Observe();
+                for (const auto& value : crop->GetObservedState()["results"].toArray())
+                    outputs << value.toObject()["output"].toString();
+            }
+            selectInput("裁切");
+            surfaceOnce(0);
+            if (auto* crop = GetModule("Crop")) {
+                try { crop->SendAction("CloseDocument", QJsonObject{}); } catch (...) {}
+            }
+            pump(2000);
+            if (auto* data = GetModule("Data")) {
+                for (const auto& output : outputs) {
+                    if (output.isEmpty()) continue;
+                    try { data->SendAction("ReleaseResult", QJsonObject{{"graphRevision", output}}); } catch (...) {}
+                    try { data->SendAction("UnloadResult", QJsonObject{{"graphRevision", output}}); } catch (...) {}
+                }
+                if (!originalInput.isEmpty()) {
+                    try { data->SendAction("UseData", QJsonObject{{"graphRevision", originalInput}}); } catch (...) {}
+                }
+            }
+            pump(3000);
+            note(QString("LEAK_CROP_CYCLE index=%1 outputs=%2 restored=%3 input=%4")
+                .arg(i).arg(outputs.join('|'), originalInput, currentInput()));
+            logData("LEAK");
+        }
+        logData("END"); shot("L1");
+    } else if (chainId == "L2") {
+        // 泄漏专项：ROI 新建→运算占位→体积显示开/关；前端对象树无 ROI 删除入口，按近似路径并记录。
+        for (int i = 0; i < 5; ++i) {
+            roiOnce("Box", i);
+            QString roiRef;
+            if (const auto session = GetSession())
+                for (const auto& roi : session->GetRoiDescriptors(true)) roiRef = GetRefText(roi.revision);
+            if (auto* roi = GetModule("Roi")) {
+                if (!roiRef.isEmpty()) {
+                    try { roi->SendAction("SetPresentation", QJsonObject{{"roi", roiRef}, {"volumeEnabled", true}}); } catch (...) {}
+                    pump(1500);
+                    try { roi->SendAction("SetPresentation", QJsonObject{{"roi", roiRef}, {"volumeEnabled", false}}); } catch (...) {}
+                }
+            }
+            pump(2000);
+            note(QString("LEAK_ROI_CYCLE index=%1 roi=%2 deleteEntry=missing(approx: volume-off)")
+                .arg(i).arg(roiRef));
+            logData("LEAK");
+        }
+        logData("END"); shot("L2");
     } else {
         note("UNKNOWN CHAIN " + chainId);
     }
