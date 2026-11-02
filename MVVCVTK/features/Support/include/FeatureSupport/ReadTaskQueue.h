@@ -24,14 +24,15 @@ public:
     bool HasCapacity()
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        return !m_stopping&&m_pending.size()+(m_active?1:0)<maxInFlight;
+        return !m_stopping&&TotalLocked()<maxInFlight;
     }
-    std::shared_ptr<std::atomic<bool>> Submit(Task task)
+    // 切片截线读取优先于整卷三维表面块读取：忙期两维切片仍要即时响应。
+    std::shared_ptr<std::atomic<bool>> Submit(Task task,bool highPriority=false)
     {
         auto token=std::make_shared<std::atomic<bool>>(false);
         {const std::lock_guard<std::mutex> lock(mutex);
-            if(m_stopping||m_pending.size()+(m_active?1:0)>=maxInFlight)return {};
-            m_pending.push_back({std::move(task),token});
+            if(m_stopping||TotalLocked()>=maxInFlight)return {};
+            (highPriority?m_pendingHigh:m_pendingLow).push_back({std::move(task),token});
         }
         ready.notify_one();
         return token;
@@ -47,22 +48,25 @@ public:
     }
     bool GetIsStopping() {const std::lock_guard<std::mutex> lock(mutex);return m_stopping;}
     // 以下方法由拥有 mutex 的 worker/接管点调用。
-    bool GetHasPendingLocked() const noexcept {return !m_pending.empty();}
+    bool GetHasPendingLocked() const noexcept {return !m_pendingHigh.empty()||!m_pendingLow.empty();}
     std::optional<Job> TakeLocked()
     {
-        if(m_pending.empty()||m_stopping)return {};
-        auto job=std::move(m_pending.front());m_pending.pop_front();m_active=job.cancelled;return job;
+        if(m_stopping)return {};
+        auto& pending=!m_pendingHigh.empty()?m_pendingHigh:m_pendingLow;
+        if(pending.empty())return {};
+        auto job=std::move(pending.front());pending.pop_front();m_active=job.cancelled;return job;
     }
     void FinishLocked() noexcept {m_active.reset();}
     void CancelLocked() noexcept
     {
         if(m_active)m_active->store(true,std::memory_order_release);
-        for(auto& job:m_pending)job.cancelled->store(true,std::memory_order_release);
-        m_pending.clear();
+        for(auto* queue:{&m_pendingHigh,&m_pendingLow})for(auto& job:*queue)job.cancelled->store(true,std::memory_order_release);
+        m_pendingHigh.clear();m_pendingLow.clear();
     }
     void StopLocked() noexcept {m_stopping=true;CancelLocked();onPending={};}
 private:
-    std::deque<Job> m_pending;
+    std::size_t TotalLocked() const noexcept {return m_pendingHigh.size()+m_pendingLow.size()+(m_active?1:0);}
+    std::deque<Job> m_pendingHigh,m_pendingLow;
     std::shared_ptr<std::atomic<bool>> m_active;
     bool m_stopping=false;
 };

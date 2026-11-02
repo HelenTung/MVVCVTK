@@ -25,9 +25,10 @@ public:
     };
     struct Counters final {std::uint64_t batchesRead=0,pointsRead=0,facesRead=0,indexRecordsRead=0,cacheHits=0;std::size_t entries=0;};
     using Decorate=std::function<void(vtkPolyData&,const SpatialMeshSource&,const ReadTaskQueue::Cancel&)>;
+    // highPriority 供切片截线缓存使用：忙期优先于整卷三维表面块读取。
     SpatialMeshCache(std::shared_ptr<const SpatialMeshSource> source,std::shared_ptr<ReadTaskQueue> queue,
-        std::size_t capacity=128,Decorate decorate={})
-        :m_source(std::move(source)),m_queue(std::move(queue)),m_capacity(std::max(std::size_t{1},capacity)),m_decorate(std::move(decorate))
+        std::size_t capacity=128,Decorate decorate={},bool highPriority=false)
+        :m_source(std::move(source)),m_queue(std::move(queue)),m_capacity(std::max(std::size_t{1},capacity)),m_decorate(std::move(decorate)),m_highPriority(highPriority)
     {
         if(!m_source||!m_queue)throw std::invalid_argument("Display cache requires a source and an existing worker queue.");
     }
@@ -112,7 +113,7 @@ public:
                     pending->failure=failure;pending->isPending=false;
                     self->m_revision.fetch_add(1,std::memory_order_release);
                 }
-            });
+            },m_highPriority);
         }catch(...){entry->isPending=false;throw;}
         entry->queueToken=std::move(admitted);
         if(!entry->queueToken) {
@@ -161,6 +162,7 @@ private:
     Counters m_counters;
     std::uint64_t m_clock=0,m_styleVersion=0;
     bool m_reuseGeometry=true;
+    const bool m_highPriority=false;
     std::atomic<std::uint64_t> m_revision{1};
 };
 } // namespace FeatureInternal
