@@ -4325,7 +4325,30 @@ void TestWindow::RunClickChain(const QString& outputDir)
         note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4")
             .arg(target->objectName()).arg(target->metaObject()->className())
             .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        return clickGlobal(target, target->mapToGlobal(target->rect().center()));
+        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
+        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
+        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
+            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
+        }
+        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
+        auto local = target->rect().center();
+        if (viewport) {
+            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
+            if (visibleRect.isEmpty()) {
+                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
+                return false;
+            }
+            local = visibleRect.center();
+        }
+        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
+            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
+                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
+                    .arg(target->objectName(), hit->objectName()));
+                return false;
+            }
+        }
+        return clickGlobal(target, target->mapToGlobal(local));
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -4876,7 +4899,30 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4")
             .arg(target->objectName()).arg(target->metaObject()->className())
             .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        return clickGlobal(target, target->mapToGlobal(target->rect().center()));
+        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
+        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
+        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
+            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
+        }
+        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
+        auto local = target->rect().center();
+        if (viewport) {
+            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
+            if (visibleRect.isEmpty()) {
+                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
+                return false;
+            }
+            local = visibleRect.center();
+        }
+        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
+            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
+                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
+                    .arg(target->objectName(), hit->objectName()));
+                return false;
+            }
+        }
+        return clickGlobal(target, target->mapToGlobal(local));
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -6933,7 +6979,30 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
     const auto clickWidget = [&](QWidget* target) {
         if (!target) { note("CLICK target=null"); return; }
         note(QString("CLICK_HIT target=%1 enabled=%2").arg(target->objectName()).arg(target->isEnabled() ? 1 : 0));
-        clickGlobal(target, target->mapToGlobal(target->rect().center()));
+        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
+        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
+        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
+            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
+        }
+        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
+        auto local = target->rect().center();
+        if (viewport) {
+            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
+            if (visibleRect.isEmpty()) {
+                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
+                return;
+            }
+            local = visibleRect.center();
+        }
+        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
+            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
+                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
+                    .arg(target->objectName(), hit->objectName()));
+                return;
+            }
+        }
+        clickGlobal(target, target->mapToGlobal(local));
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -7482,7 +7551,30 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         if (!target) { note("CLICK target=null"); return; }
         note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
             .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        clickGlobal(target, target->mapToGlobal(target->rect().center()));
+        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
+        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
+        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
+            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
+        }
+        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
+        auto local = target->rect().center();
+        if (viewport) {
+            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
+            if (visibleRect.isEmpty()) {
+                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
+                return;
+            }
+            local = visibleRect.center();
+        }
+        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
+            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
+                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
+                    .arg(target->objectName(), hit->objectName()));
+                return;
+            }
+        }
+        clickGlobal(target, target->mapToGlobal(local));
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
