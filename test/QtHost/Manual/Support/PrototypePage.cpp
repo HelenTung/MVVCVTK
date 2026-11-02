@@ -2917,6 +2917,13 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             return;
         }
         m_lastRoiSaveMs = now;
+        // 视图工具会先建立草稿；此时保存只提交现有草稿，不再重复 Begin。
+        if (m_roiToolDraft) {
+            std::cout<<"ROI_SAVE_COMMIT_EXISTING_DRAFT"<<std::endl;
+            m_roiToolDraft = false;
+            m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}});
+            return;
+        }
         auto params = Collect("SetDraft", true);
         // 首次保存缺少方向矩阵时按源方向补单位阵：适配层后续回填的也是这一默认，
         // 避免整卷首帧因 direction3D 为 null 与后续保存行为不一致。
@@ -3704,7 +3711,8 @@ void PrototypePage::SaveRoiEdit()
         return;
     }
     const auto commitDraft = [this] {
-        m_panel->SendAction("Commit", QJsonObject{}, [this](const QString& commitStatus, const QJsonObject& commitResult) {
+        // 工具草稿只提交草稿本身，不再按表单重建图元（表单的数组长度可能与当前形状不匹配）。
+        m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}}, [this](const QString& commitStatus, const QJsonObject& commitResult) {
             if (commitStatus != "Succeeded" && commitStatus != "SucceededWithDisplayFailure") {
                 const auto message = commitResult.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);

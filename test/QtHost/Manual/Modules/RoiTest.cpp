@@ -249,7 +249,9 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                     request.output=GetEnum<RoiOutputMode>(current,"outputMode",{{"CreateNew",RoiOutputMode::CreateNew},{"UpdateTarget",RoiOutputMode::UpdateTarget}});
                     const auto selection=GetEnum<RoiSelectionMode>(current,"selectionMode",{{"Replace",RoiSelectionMode::Replace},{"Add",RoiSelectionMode::Add},{"Subtract",RoiSelectionMode::Subtract},{"Intersect",RoiSelectionMode::Intersect}});
                     const auto source=panel->GetSession()->GetImageDescriptor();if(!source)throw std::invalid_argument("源数据不可用");
-                    if((state.tool || *observedPrimitive) && RoiToolParameters(current)!=*appliedToolParameters){
+                    // 工具草稿保存：几何已在草稿里，跳过按表单重建图元，避免表单数组长度与当前形状不匹配。
+                    const bool draftOnly=p.value("__draftOnly").toBool();
+                    if(!draftOnly && (state.tool || *observedPrimitive) && RoiToolParameters(current)!=*appliedToolParameters){
                         request.primitive=GetRoiPrimitive(current,*source,state.tool?*state.tool:**observedPrimitive);request.selection=selection;}
                     if(!request.primitive && !operationAction->isEmpty() && state.operation.error!=RoiError::Unavailable){
                         const auto parameters=panel->GetActionParameters(*operationAction);

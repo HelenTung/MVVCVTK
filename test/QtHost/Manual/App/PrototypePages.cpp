@@ -842,6 +842,7 @@ ProtoPageSpec BuildRoiSpec()
     Bind(groups, "roi-brush-path", draft, "pathMM", "points3");
     Bind(groups, "roi-slice-brush", draft, "isSliceBrush", "bool");
     Bind(groups, "roi-selection-mode", draft, "selectionMode", "string");
+    if (auto* field = FindField(groups, "roi-selection-mode")) field->applyOnChange = true;
     Bind(groups, "roi-output-mode", draft, "outputMode", "string");
     Bind(groups, "roi-name", draft, "name", "string");
     Bind(groups, "roi-group", draft, "group", "string");
