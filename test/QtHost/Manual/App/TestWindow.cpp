@@ -6476,6 +6476,42 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(state["formalSource"].toString()));
         }
         logData("END"); shot("surface-global");
+    } else if (chainId == "P4") {
+        // 零件目录交互：显隐、重命名、高亮、撤销/重做的响应时间。
+        partOnce(0);
+        {QElapsedTimer settle;settle.start();while(settle.elapsed()<2500){QCoreApplication::processEvents();QThread::msleep(20);}}
+        if(auto* panel=GetModule("Part")){
+            panel->Observe();
+            const auto parts=panel->GetObservedState()["parts"].toArray();
+            if(parts.isEmpty()){note("PART_EDIT_NO_PARTS");return;}
+            const auto binding=parts.at(0).toObject()["binding"].toObject();
+            const auto partName=parts.at(0).toObject()["name"].toString();
+            const auto timeAction=[&](const QString& action,QJsonObject params,const QString& tag){
+                auto full=panel->GetActionParameters(action);
+                for(auto it=params.begin();it!=params.end();++it)full[it.key()]=it.value();
+                full["target"]=action=="SetState"?QJsonValue("selected"):QJsonValue(binding);
+                params=full;
+                QElapsedTimer clock; clock.start();
+                const auto id=panel->SendAction(action,params);
+                QElapsedTimer wait; wait.start();
+                while(wait.elapsed()<10000){
+                    QCoreApplication::processEvents();
+                    const auto record=GetRecords().GetRecord(id);
+                    if(record["isTerminal"].toBool())break;
+                    QThread::msleep(10);
+                }
+                const auto record=GetRecords().GetRecord(id);
+                note(QString("PART_EDIT tag=%1 ms=%2 status=%3").arg(tag).arg(clock.elapsed()).arg(record["status"].toString()));
+            };
+            timeAction("Highlight",QJsonObject{},"highlight");
+            timeAction("SetState",QJsonObject{{"name","perf-vis"},{"isVisible",false}},"hide");
+            timeAction("SetState",QJsonObject{{"name","perf-vis"},{"isVisible",true}},"show");
+            timeAction("SetState",QJsonObject{{"name","perf-rename"},{"isVisible",true}},"rename");
+            timeAction("Highlight",QJsonObject{},"highlight");
+            timeAction("Undo",QJsonObject{{"expectedLabelMap","current"}},"undo");
+            timeAction("Redo",QJsonObject{{"expectedLabelMap","current"}},"redo");
+        }
+        shot("part-edit");
     } else if (chainId == "P2") {
         // 零件列表：分割耗时、树节点数、前 100 截取与“显示更多（+100）”。
         QElapsedTimer partClock; partClock.start();
