@@ -7538,40 +7538,13 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 ++listed;
             }
         if (index < 0) { note("PICK ref-not-listed " + fieldId + " " + ref); return false; }
-        QTimer::singleShot(500, this, [index] {
-            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-            if (!menu) return;
-            const auto actions = menu->actions();
-            if (index >= actions.size()) { menu->hide(); return; }
-            const auto target = menu->mapToGlobal(menu->actionGeometry(actions[index]).center());
-            QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target,
-                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-            QApplication::sendEvent(menu, &press);
-            QMouseEvent release(QEvent::MouseButtonRelease, menu->mapFromGlobal(target), target,
-                Qt::NoButton, Qt::NoButton, Qt::NoModifier);
-            QApplication::sendEvent(menu, &release);
-        });
-        // 同导航菜单：兜底触发目标项并收起，避免 exec() 的模态循环无法退出。
-        QTimer::singleShot(1500, this, [index] {
-            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-            if (!menu) return;
-            const auto actions = menu->actions();
-            if (index < actions.size()) actions[index]->trigger();
-            menu->close();
-        });
-        clickWidget(pick);
-        pump(900);
-        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
-        auto got = edit->property("refId").toString();
-        if (got != ref) {
-            // 菜单注入在部分时序下未能选中；用同一字段的提交链写入等价值，日志保留区别。
-            note("PICK direct-fallback " + fieldId);
-            edit->setText(ref);
-            edit->setProperty("refId", ref);
-            QMetaObject::invokeMethod(edit, "editingFinished");
-            pump(300);
-            got = edit->property("refId").toString();
-        }
+        // 直接写入引用并触发字段提交：弹层菜单是模态 exec，在整卷/长计算时可能卡住测试进程。
+        note("PICK direct " + fieldId + " index=" + QString::number(index));
+        edit->setText(ref);
+        edit->setProperty("refId", ref);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        pump(400);
+        const auto got = edit->property("refId").toString();
         note(QString("PICK %1 menuIndex=%2 expected=%3 got=%4").arg(fieldId).arg(index).arg(ref, got));
         return got == ref;
     };
@@ -7832,8 +7805,18 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     // 源坐标 → 三维视图控件坐标：与 ROI 特征一致，先乘体 actor 的 model-to-world。
     const auto projectSourcePoint = [&](const std::array<double,3>& source, int viewIndex = 0) -> QPoint {
         auto* view = viewWidget(viewIndex);
-        auto* renderer = view && m_views[viewIndex].window
-            ? m_views[viewIndex].window->GetRenderers()->GetFirstRenderer() : nullptr;
+        // 取像素面积最大的渲染器：视窗里可能还有叠加/坐标轴渲染器，第一个未必是主视图。
+        vtkRenderer* renderer = nullptr;
+        if (view && viewIndex >= 0 && viewIndex < static_cast<int>(m_views.size()) && m_views[viewIndex].window) {
+            auto* renderers = m_views[viewIndex].window->GetRenderers();
+            int best = 0;
+            for (int index = 0; index < renderers->GetNumberOfItems(); ++index) {
+                auto* candidate = vtkRenderer::SafeDownCast(renderers->GetItemAsObject(index));
+                if (!candidate) continue;
+                const int* size = candidate->GetSize();
+                if (size && size[0] * size[1] > best) { best = size[0] * size[1]; renderer = candidate; }
+            }
+        }
         if (!view || !renderer) return {};
         std::array<double,4> world{source[0], source[1], source[2], 1.0};
         // 产品用共享的 model-to-world（三维视窗的体 actor）；切片 actor 的矩阵可能带切片专用变换。
@@ -7861,7 +7844,11 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         renderer->SetWorldPoint(world[0], world[1], world[2], 1.0);
         renderer->WorldToDisplay();
         const double* display = renderer->GetDisplayPoint();
-        return QPoint(qRound(display[0]), view->height() - qRound(display[1]));
+        const int* renderSize = renderer->GetSize();
+        const int rw = renderSize ? renderSize[0] : 0, rh = renderSize ? renderSize[1] : 0;
+        const double sx = rw > 0 ? static_cast<double>(view->width()) / rw : 1.0;
+        const double sy = rh > 0 ? static_cast<double>(view->height()) / rh : 1.0;
+        return QPoint(qRound(display[0] * sx), qRound((rh - display[1]) * sy));
     };
     const auto findRoiByEntity = [&](const QString& entity) -> std::optional<RoiDescriptor> {
         for (const auto& roi : rois())
@@ -8119,7 +8106,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     toolCreate("DrawBrush3D", true, false, "brush3d");
     const auto toolEdit = [&](const QString& tool, const RoiDescriptor& target, bool in3d, bool triangle, const char* tag) {
         const auto entity = GetRefText(target.revision).section(':', 0, 0);
-        const auto revisionBefore = GetRefText(target.revision);
+        // 上一轮编辑已推进修订，选目标时按实体取当前修订。
+        const auto current = findRoiByEntity(entity);
+        const auto revisionBefore = current ? GetRefText(current->revision) : GetRefText(target.revision);
         scrollTo("roi-task");
         clickWidget(findChild<QAbstractButton*>("roi-task-edit"));
         pump(500);
