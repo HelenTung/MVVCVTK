@@ -105,6 +105,14 @@ struct SurfacePointRecord final
     SurfacePointFlags flags = SurfacePointFlags::None;
 };
 
+// 体积的计算口径：Signed 为闭合网格的带符号体积；Voxel 为开放/截断对象的体素计数体积。
+enum class SurfaceVolumeMethod : std::uint8_t
+{
+    None,
+    Signed,
+    Voxel
+};
+
 struct SurfaceObjectRecord final
 {
     std::uint32_t objectIndex = 0;
@@ -121,8 +129,13 @@ struct SurfaceObjectRecord final
     bool isOrientationValid = false;
     SurfaceMetricValidity areaValidity = SurfaceMetricValidity::InsufficientQuality;
     SurfaceMetricValidity volumeValidity = SurfaceMetricValidity::InsufficientQuality;
+    // areaModelUnit2 保持既有口径：完整有效支撑三角形的面积；totalAreaModelUnit2 为整对象三角网面积。
     std::optional<double> areaModelUnit2;
+    std::optional<double> totalAreaModelUnit2;
+    // volumeModelUnit3 为对外发布的体积；voxelVolumeModelUnit3 保留体素法结果供口径对照。
     std::optional<double> volumeModelUnit3;
+    std::optional<double> voxelVolumeModelUnit3;
+    SurfaceVolumeMethod volumeMethod = SurfaceVolumeMethod::None;
 };
 
 struct SurfaceIsoEstimate final

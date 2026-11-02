@@ -1337,6 +1337,156 @@ SurfaceMetricValidity GetAreaValidity(
     return SurfaceMetricValidity::Valid;
 }
 
+// 裁切/有效域的开放边界：采样点所在体素或其六邻域不属于有效域时视为 ROI 边界。
+// 只读查询，不改变掩膜或采样结果。
+bool GetPointAtRoiBoundary(const VolumeView& volume, const Point3& modelPoint)
+{
+    if (!volume.validity) return false;
+    const auto index = GetContinuousIndex(volume.geometry, modelPoint);
+    const auto& extent = volume.geometry.extent;
+    std::int64_t center[3]{};
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(index[axis])) return true;
+        const auto rounded = std::llround(index[axis]);
+        if (rounded < extent[axis * 2] || rounded > extent[axis * 2 + 1]) return true;
+        center[axis] = rounded;
+    }
+    const auto isInvalid = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        if (x < extent[0] || x > extent[1] || y < extent[2] || y > extent[3]
+            || z < extent[4] || z > extent[5]) return true;
+        return volume.validity[GetTupleIndex(volume.geometry, static_cast<int>(x), static_cast<int>(y), static_cast<int>(z))] == 0;
+    };
+    if (isInvalid(center[0], center[1], center[2])) return true;
+    static constexpr int offsets[6][3] = {
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (const auto& offset : offsets)
+        if (isInvalid(center[0] + offset[0], center[1] + offset[1], center[2] + offset[2])) return true;
+    return false;
+}
+
+// 开放/截断对象的体素法体积：在对象点包围盒内按材料阈值建行段，取与表面点相邻的
+// 材料连通段并累计体素数。只用于发布/对照，不改变拓扑有效性或网格。
+std::optional<double> GetObjectVoxelVolume(
+    const VolumeView& volume, const ResolvedParams& params,
+    const SurfaceRecordRange& records, const SurfaceCancelCheck& cancelled)
+{
+    const double iso = params.initialIsoValue;
+    if (!std::isfinite(iso) || records.empty() || volume.geometry.voxelVolume <= 0
+        || !(volume.sourceRange[0] < iso && iso < volume.sourceRange[1])) return std::nullopt;
+    const auto& extent = volume.geometry.extent;
+    std::array<std::int64_t, 6> bounds{
+        std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::lowest(),
+        std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::lowest(),
+        std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::lowest()};
+    for (const auto& record : records) {
+        const auto index = GetContinuousIndex(volume.geometry, record.positionModel);
+        for (int axis = 0; axis < 3; ++axis) {
+            if (!std::isfinite(index[axis])) return std::nullopt;
+            const auto low = static_cast<std::int64_t>(std::floor(index[axis])) - 1;
+            const auto high = static_cast<std::int64_t>(std::ceil(index[axis])) + 1;
+            bounds[axis * 2] = std::min(bounds[axis * 2], low);
+            bounds[axis * 2 + 1] = std::max(bounds[axis * 2 + 1], high);
+        }
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        bounds[axis * 2] = std::max<std::int64_t>(bounds[axis * 2], extent[axis * 2]);
+        bounds[axis * 2 + 1] = std::min<std::int64_t>(bounds[axis * 2 + 1], extent[axis * 2 + 1]);
+        if (bounds[axis * 2] > bounds[axis * 2 + 1]) return std::nullopt;
+    }
+    const auto nx = static_cast<std::size_t>(bounds[1] - bounds[0] + 1);
+    const auto ny = static_cast<std::size_t>(bounds[3] - bounds[2] + 1);
+    const auto nz = static_cast<std::size_t>(bounds[5] - bounds[4] + 1);
+    constexpr std::size_t voxelLimit = 2500000000ULL;
+    if (ny > voxelLimit / nx || nz > voxelLimit / (nx * ny)) return std::nullopt;
+    const auto isMaterial = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        const auto tuple = GetTupleIndex(volume.geometry, static_cast<int>(x), static_cast<int>(y), static_cast<int>(z));
+        if (volume.validity && volume.validity[tuple] == 0) return false;
+        const auto value = volume.scalars.GetValue(tuple);
+        return std::isfinite(value) && value >= iso;
+    };
+    using Run = std::pair<std::int64_t, std::int64_t>;
+    std::vector<std::vector<Run>> rows(ny * nz);
+    std::size_t cancellationBatch = 0;
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        CheckCancellation(cancellationBatch, cancelled);
+        const auto y = bounds[2] + static_cast<std::int64_t>(row / nz);
+        const auto z = bounds[4] + static_cast<std::int64_t>(row % nz);
+        auto& runs = rows[row];
+        bool inRun = false;
+        Run current{};
+        for (std::int64_t x = bounds[0]; x <= bounds[1]; ++x) {
+            if (isMaterial(x, y, z)) {
+                if (!inRun) { current = {x, x}; inRun = true; }
+                else current.second = x;
+            } else if (inRun) {
+                runs.push_back(current);
+                inRun = false;
+            }
+        }
+        if (inRun) runs.push_back(current);
+    }
+    const auto findRun = [](const std::vector<Run>& runs, const std::int64_t x) -> std::optional<std::size_t> {
+        for (std::size_t index = 0; index < runs.size(); ++index)
+            if (x >= runs[index].first && x <= runs[index].second) return index;
+        return std::nullopt;
+    };
+    std::optional<std::pair<std::size_t, std::size_t>> seed;
+    double seedValue = -std::numeric_limits<double>::infinity();
+    static constexpr int seedOffsets[7][3] = {
+        {0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (const auto& record : records) {
+        const auto index = GetContinuousIndex(volume.geometry, record.positionModel);
+        const std::int64_t x = std::llround(index[0]);
+        const std::int64_t y = std::llround(index[1]);
+        const std::int64_t z = std::llround(index[2]);
+        for (const auto& offset : seedOffsets) {
+            const auto sx = x + offset[0], sy = y + offset[1], sz = z + offset[2];
+            if (sx < bounds[0] || sx > bounds[1] || sy < bounds[2] || sy > bounds[3]
+                || sz < bounds[4] || sz > bounds[5] || !isMaterial(sx, sy, sz)) continue;
+            const auto row = static_cast<std::size_t>(sy - bounds[2]) * nz
+                + static_cast<std::size_t>(sz - bounds[4]);
+            const auto run = findRun(rows[row], sx);
+            if (!run) continue;
+            const auto value = volume.scalars.GetValue(GetTupleIndex(volume.geometry,
+                static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(sz)));
+            if (value > seedValue) { seedValue = value; seed = std::make_pair(row, *run); }
+        }
+        if (seed) break;
+    }
+    if (!seed) return std::nullopt;
+    std::vector<std::vector<std::uint8_t>> visited(rows.size());
+    for (std::size_t row = 0; row < rows.size(); ++row) visited[row].assign(rows[row].size(), 0);
+    std::vector<std::pair<std::size_t, std::size_t>> stack{*seed};
+    visited[seed->first][seed->second] = 1;
+    std::uint64_t materialVoxels = 0;
+    while (!stack.empty()) {
+        CheckCancellation(cancellationBatch, cancelled);
+        const auto [row, runIndex] = stack.back();
+        stack.pop_back();
+        const auto& run = rows[row][runIndex];
+        materialVoxels += static_cast<std::uint64_t>(run.second - run.first + 1);
+        const auto yIndex = static_cast<std::int64_t>(row / nz);
+        const auto zIndex = static_cast<std::int64_t>(row % nz);
+        // 六邻接：同行的 x 方向由 run 自身覆盖；只扩散 y±1 和 z±1 两行。
+        const std::array<std::pair<std::int64_t, std::int64_t>, 4> adjacent{{
+            {yIndex + 1, zIndex}, {yIndex - 1, zIndex},
+            {yIndex, zIndex + 1}, {yIndex, zIndex - 1}}};
+        for (const auto& [ay, az] : adjacent) {
+            if (ay < 0 || az < 0 || ay >= static_cast<std::int64_t>(ny)
+                || az >= static_cast<std::int64_t>(nz)) continue;
+            const auto nextRow = static_cast<std::size_t>(ay) * nz + static_cast<std::size_t>(az);
+            for (std::size_t index = 0; index < rows[nextRow].size(); ++index) {
+                if (visited[nextRow][index]) continue;
+                const auto& next = rows[nextRow][index];
+                if (next.second < run.first || next.first > run.second) continue;
+                visited[nextRow][index] = 1;
+                stack.emplace_back(nextRow, index);
+            }
+        }
+    }
+    return static_cast<double>(materialVoxels) * volume.geometry.voxelVolume;
+}
+
 void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, const std::uint32_t objectIndex,
                      const PagedArray<Point3> &originalPoints, const PagedArray<Triangle> &triangles,
                      SurfaceRecordRange records, PagedArray<Point3>& classifications,
@@ -1377,7 +1527,7 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
                                 GetFiniteFloat(record.seedNormalModel[2])};
         }
         record.objectIndex = objectIndex;
-        bool roiBoundary=false;
+        const bool roiBoundary = GetPointAtRoiBoundary(volume, record.positionModel);
         auto& classified=classifications[pointIndex++];
         classified={SurfaceContract::GetPointValid(record,params.method)?1.:0.,
             GetPointAtDataBoundary(volume.geometry,record.positionModel,boundaryTolerance)?1.:0.,
@@ -1447,14 +1597,22 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
     object.isOrientationValid = topology.isOrientationValid;
     object.areaValidity = GetAreaValidity(
         topology, isTruncated, hasQuality);
+    object.totalAreaModelUnit2 = totalArea;
     if (object.areaValidity != SurfaceMetricValidity::InsufficientQuality
         && object.areaValidity != SurfaceMetricValidity::NonManifold) {
         object.areaModelUnit2 = validArea;
     }
     object.volumeValidity = GetVolumeValidity(
         topology, isTruncated, hasCompleteSupport);
+    const auto voxelVolume = GetObjectVoxelVolume(volume, params, records, cancelled);
+    if (voxelVolume) object.voxelVolumeModelUnit3 = *voxelVolume;
     if (object.volumeValidity == SurfaceMetricValidity::Valid) {
         object.volumeModelUnit3 = std::abs(topology.signedVolume);
+        object.volumeMethod = SurfaceVolumeMethod::Signed;
+    } else if (voxelVolume) {
+        // 开放/截断对象用体素法给出可比较的体积，但有效性仍保持原判定，不冒充认证值。
+        object.volumeModelUnit3 = *voxelVolume;
+        object.volumeMethod = SurfaceVolumeMethod::Voxel;
     }
 
     if (!object.isManifold) ++totals.nonManifold;

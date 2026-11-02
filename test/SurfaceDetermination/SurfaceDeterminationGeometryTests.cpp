@@ -163,6 +163,31 @@ void TestSphereMetrics(Checks& checks)
             && std::abs(*object.volumeModelUnit3 - expectedVolume)
                 / expectedVolume <= 0.05,
         "sphere volume agrees with the analytic value within 5 percent");
+    checks.Get(
+        object.voxelVolumeModelUnit3 && object.volumeModelUnit3
+            && std::abs(*object.voxelVolumeModelUnit3 - *object.volumeModelUnit3)
+                / std::max(*object.volumeModelUnit3, 1e-12) <= 0.15,
+        "sphere voxel volume agrees with signed volume within 15 percent");
+    const auto cropped = BuildSnapshot(
+        {32, 32, 32}, {1, 1, 1}, {0, 0, 0}, {1, 0, 0, 0, 1, 0, 0, 0, 1}, VTK_FLOAT,
+        [radius](const Point3& p) {
+            return GetSmoothInside(std::hypot(p[0] - 15.5, p[1] - 15.5, p[2] - 15.5) - radius);
+        },
+        [](const Point3& p) { return p[0] <= 16.0; });
+    const auto croppedResult = Build(cropped, GetParams());
+    checks.Get(croppedResult.status == SurfaceResultStatus::Succeeded && !croppedResult.objects.empty(),
+        "cropped validity produces a surface");
+    if (!croppedResult.objects.empty()) {
+        const auto& croppedObject = croppedResult.objects.front();
+        checks.Get(croppedObject.isTruncated, "crop boundary is marked truncated");
+        checks.Get(croppedObject.totalAreaModelUnit2 && *croppedObject.totalAreaModelUnit2 > 0,
+            "cropped object has a nonzero total area");
+        checks.Get(croppedObject.volumeModelUnit3 && *croppedObject.volumeModelUnit3 > 0
+                && croppedObject.volumeMethod == SurfaceVolumeMethod::Voxel,
+            "cropped object reports a nonzero voxel volume");
+        checks.Get(croppedObject.volumeValidity != SurfaceMetricValidity::Valid,
+            "cropped volume is not certified as a closed volume");
+    }
     std::vector<double> radialErrors;
     radialErrors.reserve(result.points.size());
     for (const SurfacePointRecord& point : result.points) {

@@ -90,8 +90,9 @@ void TestAreaCoverage(Checks& checks)
     const auto& object=result.objects.front();
     checks.Get(total>0 && valid>0 && valid<=total && std::abs(object.validAreaRatio-valid/total)<1e-12,
         "coverage is independently verified by triangle area rather than vertex count");
-    checks.Get(!object.volumeModelUnit3 && object.volumeValidity!=SurfaceMetricValidity::Valid,
-        "closed geometry with missing measurement support cannot report complete volume");
+    checks.Get(object.volumeValidity != SurfaceMetricValidity::Valid
+            && object.volumeMethod != SurfaceVolumeMethod::Signed,
+        "closed geometry with missing measurement support cannot report complete signed volume");
     checks.Get(!object.areaModelUnit2 || std::abs(*object.areaModelUnit2-valid)<1e-10,
         "reported observed area excludes rejected faces");
     const auto count=std::count_if(result.points.begin(),result.points.end(),[&](const auto& p){return SurfaceContract::GetPointValid(p,result.method);});

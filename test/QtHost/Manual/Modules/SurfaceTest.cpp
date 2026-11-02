@@ -33,9 +33,13 @@ QJsonObject GetIsoEstimate(const SurfaceIsoEstimate& value)
 struct SurfaceObjectTotals final
 {
     double areaModelUnit2 = 0.0;
+    double totalAreaModelUnit2 = 0.0;
     double volumeModelUnit3 = 0.0;
+    double totalVolumeModelUnit3 = 0.0;
     std::uint64_t areaCount = 0;
+    std::uint64_t validAreaCount = 0;
     std::uint64_t volumeCount = 0;
+    std::uint64_t validVolumeCount = 0;
 };
 SurfaceObjectTotals SumSurfaceObjects(const SurfaceGenerationSnapshot& snapshot)
 {
@@ -43,10 +47,14 @@ SurfaceObjectTotals SumSurfaceObjects(const SurfaceGenerationSnapshot& snapshot)
     if (!snapshot.objects) return totals;
     for (std::size_t index = 0; index < snapshot.objects->size(); ++index) {
         const auto object = (*snapshot.objects)[index];
+        if (object.totalAreaModelUnit2) totals.totalAreaModelUnit2 += *object.totalAreaModelUnit2;
+        else if (object.areaModelUnit2) totals.totalAreaModelUnit2 += *object.areaModelUnit2;
         if (object.areaModelUnit2) { totals.areaModelUnit2 += *object.areaModelUnit2; ++totals.areaCount; }
+        if (object.areaValidity == SurfaceMetricValidity::Valid) ++totals.validAreaCount;
+        if (object.volumeModelUnit3) { totals.totalVolumeModelUnit3 += *object.volumeModelUnit3; ++totals.volumeCount; }
         if (object.volumeValidity == SurfaceMetricValidity::Valid && object.volumeModelUnit3) {
             totals.volumeModelUnit3 += *object.volumeModelUnit3;
-            ++totals.volumeCount;
+            ++totals.validVolumeCount;
         }
     }
     return totals;
@@ -91,8 +99,14 @@ QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& f
         const auto totals = SumSurfaceObjects(*snapshot);
         summary["surfaceAreaMM2"] = totals.areaModelUnit2;
         summary["surfaceVolumeMM3"] = totals.volumeModelUnit3;
+        summary["totalSurfaceAreaMM2"] = totals.totalAreaModelUnit2;
+        summary["totalSurfaceVolumeMM3"] = totals.totalVolumeModelUnit3;
+        summary["validSurfaceAreaMM2"] = totals.areaModelUnit2;
+        summary["validSurfaceVolumeMM3"] = totals.volumeModelUnit3;
         summary["surfaceAreaObjectCount"] = QString::number(totals.areaCount);
         summary["surfaceVolumeObjectCount"] = QString::number(totals.volumeCount);
+        summary["validSurfaceAreaObjectCount"] = QString::number(totals.validAreaCount);
+        summary["validSurfaceVolumeObjectCount"] = QString::number(totals.validVolumeCount);
     }
     summary["generation"]=GetRefText(snapshot->dataRevision);summary["selectedAreaMM2"]=snapshot->selectedAreaMM2;summary["selectionToleranceMM"]=snapshot->selectionToleranceMM;summary["selectionMesh"]=GetRefText(snapshot->selectionMeshRevision);
     summary["formalSource"]=GetRefText(snapshot->sourceRevision);
@@ -117,7 +131,10 @@ QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& f
             {"manifold", object.isManifold}, {"truncated", object.isTruncated}, {"orientationValid", object.isOrientationValid},
             {"areaValidity", static_cast<int>(object.areaValidity)}, {"volumeValidity", static_cast<int>(object.volumeValidity)},
             {"area", object.areaModelUnit2 ? QJsonValue(*object.areaModelUnit2) : QJsonValue()},
+            {"totalArea", object.totalAreaModelUnit2 ? QJsonValue(*object.totalAreaModelUnit2) : QJsonValue()},
             {"volume", object.volumeModelUnit3 ? QJsonValue(*object.volumeModelUnit3) : QJsonValue()},
+            {"voxelVolume", object.voxelVolumeModelUnit3 ? QJsonValue(*object.voxelVolumeModelUnit3) : QJsonValue()},
+            {"volumeMethod", static_cast<int>(object.volumeMethod)},
             {"firstPoint",QString::number(object.firstPoint)},{"pointCount",QString::number(object.pointCount)},
             {"firstTriangle",QString::number(object.firstTriangle)},{"triangleCount",QString::number(object.triangleCount)},
             {"boundsModel",GetValues(object.boundsModel)}});
@@ -169,11 +186,14 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             QJsonArray rows,ids;
             for(const auto& object:page->objects) {
                 rows.append(QJsonArray{QString::number(object.objectIndex),QString::number(object.pointCount),QString::number(object.triangleCount),
-                    object.areaModelUnit2?QJsonValue(*object.areaModelUnit2):QJsonValue(),object.volumeModelUnit3?QJsonValue(*object.volumeModelUnit3):QJsonValue(),
-                    static_cast<int>(object.areaValidity),static_cast<int>(object.volumeValidity)});
+                    object.areaModelUnit2?QJsonValue(*object.areaModelUnit2):QJsonValue(),
+                    object.totalAreaModelUnit2?QJsonValue(*object.totalAreaModelUnit2):QJsonValue(),
+                    object.volumeModelUnit3?QJsonValue(*object.volumeModelUnit3):QJsonValue(),
+                    static_cast<int>(object.areaValidity),static_cast<int>(object.volumeValidity),
+                    static_cast<int>(object.volumeMethod)});
                 ids.append(QString::number(object.objectIndex));
             }
-            auto* widget=panel->GetStatisticsWidget();widget->SetTable({"对象编号","点数","三角形数","面积","体积","面积有效性","体积有效性"},rows);widget->ShowTable();
+            auto* widget=panel->GetStatisticsWidget();widget->SetTable({"对象编号","点数","三角形数","有效面积","总面积","体积","面积有效性","体积有效性","体积方法"},rows);widget->ShowTable();
             widget->setProperty("surfaceObjectIds",ids);widget->setProperty("surfaceObjectNext",QString::number(page->next));widget->setProperty("surfaceObjectTotal",QString::number(page->total));
             widget->setProperty("surfaceObjectGeneration",GetRefText(revision));
             widget->onRow=[panel,widget](int row){const auto ids=widget->property("surfaceObjectIds").toJsonArray();if(row<0||row>=ids.size())return;

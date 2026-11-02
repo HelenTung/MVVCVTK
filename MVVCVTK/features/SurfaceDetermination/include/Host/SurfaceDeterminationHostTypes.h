@@ -240,6 +240,15 @@ struct SurfaceDeterminationResult final {
     std::uint64_t resultRevision = 0;
     std::uint64_t pointCount = 0;
     std::uint32_t objectCount = 0;
+    // 整面量值：total 为全部对象的三角网面积/可用体积；valid 只含按既有有效性规则可认证的子集。
+    double totalAreaModelUnit2 = 0.0;
+    double validAreaModelUnit2 = 0.0;
+    double totalVolumeModelUnit3 = 0.0;
+    double validVolumeModelUnit3 = 0.0;
+    std::uint32_t areaObjectCount = 0;
+    std::uint32_t validAreaObjectCount = 0;
+    std::uint32_t volumeObjectCount = 0;
+    std::uint32_t validVolumeObjectCount = 0;
     std::string message;
     std::optional<SurfaceIsoEstimate> isoEstimate;
 };

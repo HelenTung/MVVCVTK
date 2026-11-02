@@ -587,7 +587,12 @@ QString GetFlowText(const QJsonObject& record,bool detailed)
     if (record["isTerminal"].toBool()) {
         for (const auto& field : QVector<std::pair<QString, QString>>{{"partCount", "零件数"}, {"pointCount", "网格点数"},
             {"points", "网格点数"}, {"objectCount", "对象数"}, {"surfaceAreaMM2", "表面积 / mm²"},
-            {"surfaceVolumeMM3", "体积 / mm³"}, {"voidVolumeMM3", "孔隙体积（mm³）"}, {"porosityRatio", "孔隙率"},
+            {"surfaceVolumeMM3", "体积 / mm³"},
+            {"totalSurfaceAreaMM2", "总面积 / mm²"}, {"validSurfaceAreaMM2", "有效面积 / mm²"},
+            {"totalSurfaceVolumeMM3", "总体积 / mm³"}, {"validSurfaceVolumeMM3", "有效体积 / mm³"},
+            {"surfaceAreaObjectCount", "面积对象数"}, {"validSurfaceAreaObjectCount", "面积有效对象数"},
+            {"surfaceVolumeObjectCount", "体积对象数"}, {"validSurfaceVolumeObjectCount", "体积有效对象数"},
+            {"voidVolumeMM3", "孔隙体积（mm³）"}, {"porosityRatio", "孔隙率"},
             {"previewId", "候选编号"}, {"errorCode", "错误码"}, {"failureReason", "失败原因码"}}) {
             const auto value = result[field.first];
             if(!detailed && (field.first=="errorCode" || field.first=="failureReason" || field.first=="previewId"))continue;

@@ -1029,6 +1029,9 @@ void TestWindow::UpdateReportWorkspace()
         {"partCount","零件数"},{"pointCount","网格点数"},{"objectCount","对象数"},
         {"sampleCount","样本数"},
         {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
+        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
+        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
         {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
         {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
         {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
@@ -1102,6 +1105,9 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
         const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
             {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
             {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
+        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
+        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
             {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
             {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
             {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
@@ -1148,6 +1154,9 @@ QString TestWindow::BuildReportCsv(const QJsonObject& record) const
         const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
             {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
             {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
+        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
+        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
+        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
             {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
             {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
             {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
