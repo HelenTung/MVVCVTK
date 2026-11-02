@@ -81,6 +81,7 @@
 #include <QAbstractItemView>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QOpenGLWidget>
 #include <QPlainTextEdit>
 #include <QSlider>
 #include <QSet>
@@ -630,6 +631,10 @@ void TestWindow::BuildViewGrid()
         auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);
         widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);widget->setRenderWindow(window);
         fields->addWidget(widget,1);widget->installEventFilter(this);frame->installEventFilter(this);
+        // 诊断：记录每次 Qt 合成（paint）耗时；整卷视图收缩/展开时的长停顿需要区分到具体视窗。
+        auto* paintClock=new QElapsedTimer;
+        QObject::connect(widget,&QOpenGLWidget::aboutToCompose,widget,[paintClock]{paintClock->start();});
+        QObject::connect(widget,&QOpenGLWidget::frameSwapped,widget,[this,id=ids[i],paintClock]{SetSynchronousSpan("View.Paint."+id,paintClock->nsecsElapsed());});
         m_views.push_back({ids[i],widget,window,frame});
     }
     SetViewLayout(0);
@@ -639,12 +644,25 @@ void TestWindow::BuildViewGrid()
     m_center->addWidget(m_reportWorkspace);
     setCentralWidget(m_center);
 }
+void TestWindow::SetViewFrameDisplayed(int index, bool displayed)
+{
+    if(index<0 || index>=static_cast<int>(m_views.size())) return;
+    auto* frame=m_views[index].frame;
+    frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+    frame->setMinimumSize(160,120);
+    frame->setVisible(displayed);
+}
 void TestWindow::SetViewLayout(int layout)
 {
     if(!m_viewGrid || !m_viewHostLayout || m_views.size()<4) return;
     layout=qBound(0,layout,5);m_viewLayout=layout;
     // 新层级先把视图直接迁入，避免“旧 splitter→网格→新 splitter”两次原生窗口重挂。
-    for(const auto& view:m_views)view.frame->setMinimumSize(160,120);
+    // 并恢复上一次布局里可能被隐藏的窗口，后续由当前布局决定实际显隐。
+    for(const auto& view:m_views){
+        view.frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+        view.frame->setMinimumSize(160,120);
+        view.frame->setVisible(true);
+    }
     auto newSplit=[this](Qt::Orientation orientation)->QSplitter*{
         // 以网格为 parent 构建，避免无父级 splitter 把视图短暂变成顶层原生窗口。
         auto* splitter=new QSplitter(orientation,m_viewGrid);splitter->setChildrenCollapsible(false);
@@ -673,7 +691,7 @@ void TestWindow::SetViewLayout(int layout)
     if(layout==1){
         // 仅 3D：隐藏其余三个视图但不销毁；活动视图只能是 3D。
         m_activeView=0;
-        for(int i=0;i<4;++i){m_views[i].frame->setParent(m_viewGrid);m_views[i].frame->setVisible(i==0);}
+        for(int i=0;i<4;++i){m_views[i].frame->setParent(m_viewGrid);SetViewFrameDisplayed(i,i==0);}
         removeOldLayout();
         m_viewHostLayout->addWidget(m_views[0].frame,1);
         m_viewRoot=nullptr;
@@ -3337,11 +3355,20 @@ void TestWindow::BuildSession()
             const auto pageId=PrototypePageId(page->GetName());
             auto* prototype=BuildPrototypePage(pageId,page,m_pages);
             prototype->onViewVisible=[this](const QString& viewId,bool visible){
-                for(auto& view:m_views)if(view.id==viewId){view.frame->setVisible(visible);break;}
+                for(int index=0;index<static_cast<int>(m_views.size());++index)
+                    if(m_views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
                 m_pump.SetVisible();
             };
             prototype->onSliceViewsVisible=[this](bool visible){
-                for(auto& view:m_views)if(view.id!="primary-3d")view.frame->setVisible(visible);
+                // 仅有三视图与三维两种状态：复用布局 1/0 的成熟路径（视图迁出/迁回，
+                // 不把切片窗留在 splitter 内做 0/1 尺寸收缩，后者整卷会触发秒级重绘）。
+                if(m_viewLayout==0 || m_viewLayout==1){
+                    SetViewLayout(visible?0:1);
+                    m_pump.SetVisible();
+                    return;
+                }
+                for(int index=0;index<static_cast<int>(m_views.size());++index)
+                    if(m_views[index].id!="primary-3d")SetViewFrameDisplayed(index,visible);
                 m_pump.SetVisible();
             };
             m_pageById.insert(pageId,prototype);

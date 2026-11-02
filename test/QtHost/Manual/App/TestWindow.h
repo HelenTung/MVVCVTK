@@ -137,6 +137,9 @@ private:
     void UpdateStopCommand();
     void UpdateInputIdentity();
     void RefreshObjects();
+    // 视图显隐：隐藏时把窗口收缩到 0 尺寸而不是 hide，避免 QOpenGLWidget 释放 GL 上下文后
+    // 重新显示时重传整卷纹理（整卷实测单次可达 9 s/视窗）。
+    void SetViewFrameDisplayed(int index, bool displayed);
     // 性能普查辅助：推进事件循环直到 Host 更新/绘制计数连续 400 ms 不变。
     // 返回进入静默所耗毫秒；达到 timeoutMs 仍未静默返回 -1。
     qint64 WaitForPumpQuiet(int timeoutMs);
