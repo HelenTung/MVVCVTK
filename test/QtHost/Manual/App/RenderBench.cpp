@@ -20,10 +20,14 @@
 #include <QThread>
 #include <QVTKOpenGLNativeWidget.h>
 
+#include <vtkActor.h>
+#include <vtkActorCollection.h>
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkRendererCollection.h>
@@ -704,6 +708,23 @@ void RunCameraScenario(BenchContext& context, const QString& mode, const QString
     LogBench(scenario, "drag-end", QString("sent=%1").arg(sent));
     context.WaitIdle(300000);
     context.Screenshot(scenario + "-after");
+    // 记录当前最大网格规模，用于判断渲染耗时是三角形成本还是采样/分辨率成本。
+    if (context.renderer) {
+        vtkIdType maxCells = -1;
+        vtkIdType maxPoints = -1;
+        auto* actors = context.renderer->GetActors();
+        actors->InitTraversal();
+        while (auto* actor = actors->GetNextActor()) {
+            auto* mapper = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* data = mapper ? mapper->GetInput() : nullptr;
+            if (data && data->GetNumberOfCells() > maxCells) {
+                maxCells = data->GetNumberOfCells();
+                maxPoints = data->GetNumberOfPoints();
+            }
+        }
+        context.Note(QString("CAMERA MESH %1 max_cells=%2 max_points=%3")
+            .arg(mode).arg(static_cast<qlonglong>(maxCells)).arg(static_cast<qlonglong>(maxPoints)));
+    }
     context.Note(QString("CAMERA DONE mode=%1 button=%2 sent=%3")
         .arg(mode, buttonName).arg(sent));
 }
