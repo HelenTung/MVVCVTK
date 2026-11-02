@@ -73,6 +73,7 @@ public:
     void RunChainCombo(const QString& outputDir, const QString& chainId);
     // 测试钩子：逐形状保存 ROI（含特殊形状修复验证）。
     void RunRoiShapes(const QString& outputDir);
+    void RunRoiColorStates(const QString& outputDir);
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
     bool IsStateReady() const { return m_stateReady; }

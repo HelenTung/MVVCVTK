@@ -3621,6 +3621,7 @@ void PrototypePage::SendRoiPresentation()
     const auto params = QJsonObject{{"roi", ref},
         {"volumeEnabled", m_values.value("roi-volume-enabled").toBool()},
         {"colourByObject", m_values.value("roi-colour-by-object").toBool()},
+        {"colourExplicit", m_values.value("roi-colour-custom").toBool()},
         {"roiColour", colour}, {"roiOpacity", opacity},
         {"boundaryDisplay", m_values.value("roi-boundary").toString("Default")}};
     try {

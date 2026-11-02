@@ -611,7 +611,7 @@ public:
                 else if (shown.mesh) overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);
                 else {shown.displayError=RoiError::TooLarge;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
                 overlay->SetBoundaryMode(shown.presentation.boundary);
-                if(shown.hasCustomPresentation)overlay->SetColour(shown.presentation.colour);
+                if(shown.hasCustomPresentation && shown.presentation.hasExplicitColour)overlay->SetColour(shown.presentation.colour);
                 else if(shown.presentation.isColourByObject)overlay->SetColour(GetObjectColour(ref));
                 else overlay->SetHighlightState(m_highlightedRoi && *m_highlightedRoi==ref?RoiHighlightState::Selected:RoiHighlightState::Unselected);
                 shown.bindings.push_back({overlays,port,overlay,view.id});if (!overlays->AttachOverlay(overlay)) {overlays->RemoveOverlay(overlay);shown.bindings.pop_back();shown.displayError=RoiError::Unavailable;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
@@ -631,7 +631,7 @@ public:
     void RefreshShownHighlight()
     {
         for (auto& item : m_shown) {
-            if (item.second.hasCustomPresentation) continue;
+            if (item.second.hasCustomPresentation && item.second.presentation.hasExplicitColour) continue;
             for (auto& binding : item.second.bindings) {
                 if (item.second.presentation.isColourByObject) binding.overlay->SetColour(GetObjectColour(item.first));
                 else binding.overlay->SetHighlightState(m_highlightedRoi && *m_highlightedRoi == item.first
@@ -914,7 +914,7 @@ public:
         if(m_displayRunning && m_displayRunning->volume)CancelDisplay();
         m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& work){return bool(work.volume);}),m_displayQueue.end());
         const auto graph=m_data->GetDataGraph();std::map<DataRevisionRef,std::vector<RoiVolume::Input>> groups;
-        for(const auto& item:m_shown)if(item.second.isVisible && item.second.read && item.second.presentation.volumeEnabled && GetSourceVisible(item.second.source)){auto settings=item.second.presentation;if(!item.second.hasCustomPresentation){if(item.second.presentation.isColourByObject)settings.colour=GetObjectColour(item.first);else if(m_highlightedRoi && *m_highlightedRoi==item.first)settings.colour=InteractionTheme::selected;}groups[item.second.source].push_back({item.second.read,settings});}
+        for(const auto& item:m_shown)if(item.second.isVisible && item.second.read && item.second.presentation.volumeEnabled && GetSourceVisible(item.second.source)){auto settings=item.second.presentation;if(!(item.second.hasCustomPresentation && item.second.presentation.hasExplicitColour)){if(item.second.presentation.isColourByObject)settings.colour=GetObjectColour(item.first);else if(m_highlightedRoi && *m_highlightedRoi==item.first)settings.colour=InteractionTheme::selected;}groups[item.second.source].push_back({item.second.read,settings});}
         for(auto it=m_volumeBindings.begin();it!=m_volumeBindings.end();){const auto stamp=it->second.view->GetRenderInputStamp();
             if(!stamp || stamp->dataRevision!=it->second.source || !groups.count(it->second.source)){it->second.view->DetachRenderEffect(it->second.effect.get());it->second.view->SetRenderNeeded();it=m_volumeBindings.erase(it);}else{it->second.effect->SetProduct({});it->second.view->SetRenderNeeded();++it;}}
         m_state.volumeDisplay.reset();
@@ -1292,7 +1292,7 @@ public:
             if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
             else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
             else binding.overlay->SetRegionVisible(false);
-            binding.overlay->SetHighlightState(m_state.isDragging?RoiHighlightState::Selected:RoiHighlightState::Interactive);
+            binding.overlay->SetHighlightState(RoiHighlightState::Interactive);
             (void)binding.view->SetRenderNeeded();
         }
         RefreshSelectedSections();

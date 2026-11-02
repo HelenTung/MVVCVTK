@@ -718,6 +718,8 @@ ProtoPageSpec BuildRoiSpec()
     volumeEnabled.when = displayWhen;
     auto& colourByObject = AddField(displayGroup, "roi-colour-by-object", "按对象着色（默认关闭）", "check", "false");
     colourByObject.when = displayWhen;
+    auto& colourCustom = AddField(displayGroup, "roi-colour-custom", "使用自定义颜色（默认关闭）", "check", "false");
+    colourCustom.when = displayWhen;
     auto& roiColour = AddField(displayGroup, "roi-colour", "区域体渲染颜色", "vector", "", {"0.192", "0.373", "0.616"});
     roiColour.axisLabels = QStringList{"R", "G", "B"};
     roiColour.when = displayWhen;

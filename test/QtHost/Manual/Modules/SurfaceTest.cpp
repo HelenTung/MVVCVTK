@@ -17,6 +17,7 @@
 #include <QCryptographicHash>
 #include <QLocale>
 #include <cmath>
+#include <algorithm>
 #include <limits>
 namespace Manual {
 namespace {
@@ -40,6 +41,9 @@ struct SurfaceObjectTotals final
     std::uint64_t validAreaCount = 0;
     std::uint64_t volumeCount = 0;
     std::uint64_t validVolumeCount = 0;
+    std::uint64_t truncatedCount = 0;
+    std::uint64_t closedVolumeCount = 0;
+    double closedVoxelSignedMaxRelDiff = 0.0;
 };
 SurfaceObjectTotals SumSurfaceObjects(const SurfaceGenerationSnapshot& snapshot)
 {
@@ -55,6 +59,13 @@ SurfaceObjectTotals SumSurfaceObjects(const SurfaceGenerationSnapshot& snapshot)
         if (object.volumeValidity == SurfaceMetricValidity::Valid && object.volumeModelUnit3) {
             totals.volumeModelUnit3 += *object.volumeModelUnit3;
             ++totals.validVolumeCount;
+        }
+        if (object.isTruncated) ++totals.truncatedCount;
+        if (object.volumeMethod == SurfaceVolumeMethod::Signed && object.volumeModelUnit3 && object.voxelVolumeModelUnit3
+            && *object.volumeModelUnit3 > 0) {
+            ++totals.closedVolumeCount;
+            totals.closedVoxelSignedMaxRelDiff = std::max(totals.closedVoxelSignedMaxRelDiff,
+                std::abs(*object.voxelVolumeModelUnit3 - *object.volumeModelUnit3) / *object.volumeModelUnit3);
         }
     }
     return totals;
@@ -107,6 +118,9 @@ QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& f
         summary["surfaceVolumeObjectCount"] = QString::number(totals.volumeCount);
         summary["validSurfaceAreaObjectCount"] = QString::number(totals.validAreaCount);
         summary["validSurfaceVolumeObjectCount"] = QString::number(totals.validVolumeCount);
+        summary["truncatedSurfaceObjectCount"] = QString::number(totals.truncatedCount);
+        summary["closedSurfaceVolumeObjectCount"] = QString::number(totals.closedVolumeCount);
+        summary["closedVoxelSignedMaxRelDiff"] = totals.closedVoxelSignedMaxRelDiff;
     }
     summary["generation"]=GetRefText(snapshot->dataRevision);summary["selectedAreaMM2"]=snapshot->selectedAreaMM2;summary["selectionToleranceMM"]=snapshot->selectionToleranceMM;summary["selectionMesh"]=GetRefText(snapshot->selectionMeshRevision);
     summary["formalSource"]=GetRefText(snapshot->sourceRevision);

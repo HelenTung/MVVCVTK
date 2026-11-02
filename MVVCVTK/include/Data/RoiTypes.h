@@ -153,6 +153,8 @@ enum class RoiHighlightState : std::uint8_t { Unselected, Interactive, Selected 
 struct RoiPresentationSettings final {
     bool volumeEnabled = false;
     bool isColourByObject = false;
+    // 只有用户显式设置过颜色才使用 colour；否则按未选中/交互/选中三态取主题色。
+    bool hasExplicitColour = false;
     std::array<double,3> colour = InteractionTheme::unselected;
     // 乘当前CT传递函数的采样不透明度，范围[0,1]；不是第二个体渲染器。
     double opacityScale = 1;
