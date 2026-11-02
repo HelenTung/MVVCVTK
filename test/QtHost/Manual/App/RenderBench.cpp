@@ -1023,12 +1023,25 @@ void RunVolumeShot(TestWindow& window, const QString& outputDir)
     context.renderer = GetPrimaryRenderer(context.view);
     const auto viewPanel = window.GetModule("View");
     if (!viewPanel) return;
+    // 体渲染黑屏排查：先记录数据值域，再记录切换后视图实际使用的传递函数节点。
+    if (const auto input = window.GetSession()->GetImageDescriptor())
+        context.Note(QString("VOLUME RANGE min=%1 max=%2")
+            .arg(QString::number(input->scalarRange[0], 'g', 8),
+                QString::number(input->scalarRange[1], 'g', 8)));
     // 体渲染模式切换后等待静止帧真正收口，截图只反映静止画质。
     ActionState modeAction;
     SendAction(viewPanel, "Set", QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}},
         modeAction, 120000);
-    context.Note(QString("VOLUME MODE status=%1 ms=%2").arg(modeAction.status).arg(modeAction.elapsedMs));
+    context.Note(QString("VOLUME MODE status=%1 ms=%2 message=%3").arg(modeAction.status).arg(modeAction.elapsedMs)
+        .arg(modeAction.result.value("message").toString()));
     context.WaitIdle(600000);
+    if (const auto view = window.GetSession()->GetRenderViewState({"primary-3d"})) {
+        QStringList opacities;
+        for (const auto& node : view->volumeTransferFunction.opacityNodes)
+            opacities << QString("%1:%2")
+                .arg(QString::number(node.scalar, 'g', 5), QString::number(node.opacity, 'g', 3));
+        context.Note("VOLUME TF opacity=" + opacities.join(","));
+    }
     context.Screenshot("volume-still");
     context.Note("VOLUME SHOT DONE");
 }

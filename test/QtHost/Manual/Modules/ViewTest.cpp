@@ -4,8 +4,10 @@
 #include "Support/ParameterEditor.h"
 #include <QPointer>
 #include <QCheckBox>
+#include <QLocale>
 #include <QLineEdit>
 #include <algorithm>
+#include <cmath>
 namespace Manual {
 namespace {
 // HostRenderViewState 的可见性位，分别对应 HostVisibilityParams 的各字段。
@@ -113,8 +115,9 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         }
         panel->SetAdmission(id,accepted);
     },TestPolicy::View);
-    panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"transfer":null})"),
-        [panel](auto id, const auto& params) {
+    auto gradientChosen = std::make_shared<bool>(false);
+    panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"transfer":null,"gradientEnabled":null,"gradientLower":null,"gradientUpper":null})"),
+        [panel, gradientChosen](auto id, const auto& params) {
             HostViewSetRequest request;
             request.targetView.viewId = GetText(params, "viewId").toStdString();
             const auto current = panel->GetSession()->GetRenderViewState(request.targetView);
@@ -154,6 +157,57 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                 const bool sliceMode = mode == HostRenderMode::SliceTopDown || mode == HostRenderMode::SliceFrontBack || mode == HostRenderMode::SliceLeftRight;
                 if (request.targetView.viewId != "primary-3d" || sliceMode)
                     throw std::invalid_argument("渲染模式仅作用于三维视窗；三个切片窗口保持各自方向");
+            }
+            // 梯度不透明度：体渲染的两点斜坡 [{下限,0},{上限,1}]。开关关闭时显式
+            // 下发空数组回到 VTK 默认；两项都未填写且用户从未设置过时，按数据值域
+            // 生成默认斜坡并回填到输入框，之后以用户输入为准。
+            const bool isVolumeMode = effectiveMode == HostRenderMode::Volume
+                || effectiveMode == HostRenderMode::CompositeVolume;
+            if (isVolumeMode) {
+                const QString lowText = params.contains("gradientLower")
+                    ? params["gradientLower"].toString().trimmed() : QString();
+                const QString highText = params.contains("gradientUpper")
+                    ? params["gradientUpper"].toString().trimmed() : QString();
+                const bool isGradientOn = !params.contains("gradientEnabled")
+                    || params["gradientEnabled"].toBool(true);
+                if (params.contains("gradientEnabled") && !isGradientOn) {
+                    request.gradientOpacity = std::vector<HostGradientOpacityNode>{};
+                    *gradientChosen = true;
+                }
+                else if (!lowText.isEmpty() && !highText.isEmpty()) {
+                    bool isLowValid = false, isHighValid = false;
+                    const double low = QLocale::c().toDouble(lowText, &isLowValid);
+                    const double high = QLocale::c().toDouble(highText, &isHighValid);
+                    if (!isLowValid || !isHighValid || !std::isfinite(low) || !std::isfinite(high)
+                        || low < 0.0 || high <= low)
+                        throw std::invalid_argument("梯度不透明度的上限必须大于下限，且两者都不小于 0");
+                    request.gradientOpacity = std::vector<HostGradientOpacityNode>{{low, 0.0}, {high, 1.0}};
+                    *gradientChosen = true;
+                }
+                else if (!*gradientChosen) {
+                    // 默认斜坡沿用当前已应用的传递函数值域（材料区间），避免直接
+                    // 用原始 min/max 被离群体素拉偏；无传递函数时退回数据值域。
+                    double rangeLow = 0.0;
+                    double rangeHigh = 0.0;
+                    const auto& nodes = current->volumeTransferFunction.opacityNodes;
+                    if (nodes.size() >= 2) {
+                        rangeLow = nodes.front().scalar;
+                        rangeHigh = nodes.back().scalar;
+                    }
+                    else if (const auto input = panel->GetSession()->GetImageDescriptor()) {
+                        rangeLow = input->scalarRange[0];
+                        rangeHigh = input->scalarRange[1];
+                    }
+                    const double span = rangeHigh - rangeLow;
+                    if (std::isfinite(span) && span > 0.0) {
+                        const double low = rangeLow + 0.01 * span;
+                        const double high = rangeLow + 0.05 * span;
+                        request.gradientOpacity = std::vector<HostGradientOpacityNode>{{low, 0.0}, {high, 1.0}};
+                        panel->SetParameterPatch("Set", QJsonObject{
+                            {"gradientLower", QString::number(low, 'g', 6)},
+                            {"gradientUpper", QString::number(high, 'g', 6)}});
+                    }
+                }
             }
             panel->SendHost(id, std::move(request));
         }, TestPolicy::View);
