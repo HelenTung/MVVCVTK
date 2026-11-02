@@ -80,11 +80,21 @@ void QtHostPump::SendUpdates()
     if (onTiming) onTiming("Host.Update", clock.nsecsElapsed());
     if (isTimingOn) {
         const std::uint64_t updateEndUs = GetSteadyNowUs();
+        int interactingMask = 0;
+        int bit = 1;
+        for (const auto& view : session->GetRenderViewStates()) {
+            const auto scene = session->GetSceneViewState({view.id});
+            if (scene && scene->presentation && scene->presentation->isInteracting) {
+                interactingMask |= bit;
+            }
+            bit <<= 1;
+        }
         std::cout << "RT_UPDATE t_start_us=" << updateStartUs
                   << " t_end_us=" << updateEndUs
                   << " wall_us=" << (updateEndUs - updateStartUs)
                   << " status=" << static_cast<int>(update.status)
-                  << " dirty_views=" << update.renderViewIds.size() << std::endl;
+                  << " dirty_views=" << update.renderViewIds.size()
+                  << " interacting=" << interactingMask << std::endl;
     }
     ++m_updateCount;
     if (update.status == HostUpdateStatus::Failed) {
