@@ -981,6 +981,48 @@ void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
     context.Note("CAMERA BENCH DONE");
 }
 
+void RunColdPreview(TestWindow& window, const QString& outputDir, const QString& shape)
+{
+    const auto stallWatch = BeginUiStallWatch(&window);
+    (void)stallWatch;
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    context.stallWatch = stallWatch;
+    QDir().mkpath(outputDir);
+    if (!context.view) return;
+    context.renderer = GetPrimaryRenderer(context.view);
+    context.window.ShowPage("crop");
+    Pump(500);
+    // 与页面一致：先把主三维视图切到体渲染。
+    if (auto* viewPanel = window.GetModule("View")) {
+        ActionState modeAction;
+        SendAction(viewPanel, "Set", QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}},
+            modeAction, 120000);
+        context.WaitIdle(120000);
+    }
+    RunPagePreview(context, shape);
+    context.Note(QString("COLD PREVIEW DONE shape=%1").arg(shape));
+}
+
+void RunVolumeShot(TestWindow& window, const QString& outputDir)
+{
+    const auto stallWatch = BeginUiStallWatch(&window);
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    context.stallWatch = stallWatch;
+    QDir().mkpath(outputDir);
+    if (!context.view) return;
+    context.renderer = GetPrimaryRenderer(context.view);
+    const auto viewPanel = window.GetModule("View");
+    if (!viewPanel) return;
+    // 体渲染模式切换后等待静止帧真正收口，截图只反映静止画质。
+    ActionState modeAction;
+    SendAction(viewPanel, "Set", QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}},
+        modeAction, 120000);
+    context.Note(QString("VOLUME MODE status=%1 ms=%2").arg(modeAction.status).arg(modeAction.elapsedMs));
+    context.WaitIdle(600000);
+    context.Screenshot("volume-still");
+    context.Note("VOLUME SHOT DONE");
+}
+
 void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds, int wheelSeconds)
 {
     const auto stallWatch = BeginUiStallWatch(&window);

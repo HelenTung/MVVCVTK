@@ -20,4 +20,10 @@ void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount 
 // 以及 3D/2D 视图各 30 s 无按键悬停；按约 60 Hz 注入事件，中途变向与停顿。
 void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds = 30,
     int wheelSeconds = 15);
+
+// 冷启动首次预览：只进入裁切页、设置该形状参数并点一次预览，不执行其它场景。
+void RunColdPreview(TestWindow& window, const QString& outputDir, const QString& shape);
+
+// 体渲染静止帧取证：整卷切到体渲染、等静止帧收口后按默认相机截取 3D 视图。
+void RunVolumeShot(TestWindow& window, const QString& outputDir);
 }
