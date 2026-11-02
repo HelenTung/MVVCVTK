@@ -149,6 +149,8 @@ private:
     TestRecordWriter m_records;
     QtHostPump m_pump;
     std::vector<View> m_views;
+    // 最近一次工作输入修订；变化时关闭旧裁剪文档（换源处理）。
+    QString m_cropInputRevision;
     std::vector<ModulePanel*> m_modules;
     std::vector<Mode> m_modes;
     QString m_colorModule;QJsonObject m_colorParameters;

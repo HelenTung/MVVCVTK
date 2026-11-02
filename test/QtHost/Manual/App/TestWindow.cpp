@@ -73,6 +73,11 @@
 #include <QVBoxLayout>
 #include <QWidgetAction>
 #include <QVTKOpenGLNativeWidget.h>
+#include <vtkCamera.h>
+#include <vtkMatrix4x4.h>
+#include <vtkRenderer.h>
+#include <vtkRendererCollection.h>
+#include <vtkVolume.h>
 #include <QAbstractItemView>
 #include <QElapsedTimer>
 #include <QPlainTextEdit>
@@ -359,6 +364,42 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
         return false;
     };
+    m_workflow.getViewProjection = [this](const QString& viewId) {
+        QJsonObject result;
+        for (const auto& view : m_views) {
+            if (view.id != viewId || !view.window) continue;
+            auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
+            auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+            if (!camera) break;
+            const auto toArray = [](vtkMatrix4x4* matrix) {
+                QJsonArray values;
+                for (int row = 0; row < 4; ++row)
+                    for (int column = 0; column < 4; ++column)
+                        values.append(matrix->GetElement(row, column));
+                return values;
+            };
+            // 与 ROI 特征一致：sourceToView = 相机 model-view × 视图的 model-to-world（体 actor 的 UserMatrix）。
+            auto* modelView = camera->GetModelViewTransformMatrix();
+            vtkMatrix4x4* modelToWorld = nullptr;
+            auto* props = renderer->GetViewProps();
+            props->InitTraversal();
+            for (auto* prop = props->GetNextProp(); prop; prop = props->GetNextProp()) {
+                auto* volume = vtkVolume::SafeDownCast(prop);
+                if (volume && volume->GetUserMatrix()) { modelToWorld = volume->GetUserMatrix(); break; }
+            }
+            if (modelToWorld) {
+                vtkNew<vtkMatrix4x4> combined;
+                vtkMatrix4x4::Multiply4x4(modelView, modelToWorld, combined);
+                result["sourceToView"] = toArray(combined);
+            } else {
+                result["sourceToView"] = toArray(modelView);
+            }
+            result["viewToClip"] = toArray(camera->GetProjectionTransformMatrix(renderer->GetTiledAspectRatio(), -1, 1));
+            result["viewId"] = view.id;
+            break;
+        }
+        return result;
+    };
     m_pump.onUpdated = [this] {
         const auto session = m_runtime.GetSession(); if (!session) return;
         const auto applied = session->GetRenderViewState({"primary-3d"});
@@ -366,6 +407,19 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
         const auto descriptor = session->GetImageDescriptor();
         m_renderMode->setEnabled(descriptor.has_value());
+        // 工作输入变化时退出旧裁剪文档：旧文档绑定的是旧源，保留它会与新文档的
+        // 源提交互相等待（换源后预览永远无法确认）。这是用户换源时的既有处理。
+        const auto inputRef = descriptor ? GetRefText(descriptor->dataRevision) : QString();
+        if (inputRef != m_cropInputRevision) {
+            m_cropInputRevision = inputRef;
+            if (auto* crop = GetModule("Crop")) {
+                crop->Observe();
+                const auto document = crop->GetObservedState()["documentId"].toString();
+                if (!document.isEmpty() && document != "0") {
+                    try { crop->SendAction("CloseDocument", QJsonObject{}); } catch (const std::exception&) {}
+                }
+            }
+        }
         UpdateInputIdentity();
         UpdateMeasurements();
         QueueObserve();
@@ -4667,12 +4721,6 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         }
     };
     const auto roiOnce = [&](const QString& shape, int index) {
-        if (shape == "ProjectedContour") {
-            // 原型页明确拒绝投影轮廓：宿主未提供相机 sourceToView/viewToClip，属既有限制。
-            note(QString("RESULT item=ROI-%1-%2 status=unsupported feedback=投影轮廓需要相机 sourceToView/viewToClip；当前宿主未提供视图矩阵，暂不可保存。")
-                .arg(shape).arg(index));
-            return true;
-        }
         navigate("mode-Roi", "nav-Roi");
         waitPage("roi");
         clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
@@ -4830,24 +4878,6 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                     .arg(state["documentId"].toString(), state["source"].toString())
                     .arg(state["framesReady"].toBool() ? 1 : 0)
                     .arg(state["isBusy"].toBool() ? 1 : 0));
-                // 换源后旧文档仍占着当前裁剪文档；新文档会以旧标识被创建且源无法绑定。
-                // 驱动侧先关闭旧文档（用户切换输入前的等价动作），再让页面重建文档。
-                const auto input = session->GetImageDescriptor();
-                const auto inputRef = input ? GetRefText(input->dataRevision) : QString();
-                const auto sourceRef = state["source"].toString();
-                if (!state["documentId"].toString().isEmpty() && state["documentId"].toString() != "0"
-                    && !inputRef.isEmpty() && sourceRef != inputRef) {
-                    try { panel->SendAction("CloseDocument", QJsonObject{}); } catch (const std::exception&) {}
-                    const auto closed = [this]() {
-                        auto* crop = GetModule("Crop");
-                        if (!crop) return true;
-                        crop->Observe();
-                        const auto value = crop->GetObservedState()["documentId"].toString();
-                        return value.isEmpty() || value == "0";
-                    };
-                    if (!waitUntil(closed, 15000)) note("CROP_CLOSE_DOC timeout");
-                    else note("CROP_CLOSE_DOC ok");
-                }
             }
         }
         QElapsedTimer stageClock;
@@ -4912,19 +4942,6 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             note(QString("CROP_AFTER_SAVE shape=%1 index=%2 interactive=%3")
                 .arg(shape).arg(index)
                 .arg(scene && scene->presentation && scene->presentation->isInteracting ? 1 : 0));
-        }
-        // 每次保存后关闭裁剪文档：旧文档保持“当前”会阻断换源后的新文档绑定
-        // （Start 新建的文档源为空、追加请求永远不完成）。用户切换输入前同样会关闭旧文档。
-        if (auto* panel = GetModule("Crop")) {
-            try { panel->SendAction("CloseDocument", QJsonObject{}); } catch (const std::exception&) {}
-            const auto closed = [this]() {
-                auto* crop = GetModule("Crop");
-                if (!crop) return true;
-                crop->Observe();
-                const auto value = crop->GetObservedState()["documentId"].toString();
-                return value.isEmpty() || value == "0";
-            };
-            if (!waitUntil(closed, 30000)) note(QString("CROP_CLOSE_AFTER_SAVE timeout shape=%1 index=%2").arg(shape).arg(index));
         }
         note(QString("CROP %1 #%2 FEEDBACK %3").arg(shape).arg(index).arg(GetFeedback()));
         noteStatus("CROP");
@@ -5474,6 +5491,22 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         }
         logRois("END");
         logData("END"); shot("C13");
+    } else if (chainId == "C14") {
+        // 手工式换源：裁切 → 换源 → 再裁切，交替四轮；不使用任何关闭文档的驱动绕行。
+        cropOnce("Box", 0, 10);
+        selectInput("裁切");
+        note("C14 SWITCH 1");
+        cropOnce("Box", 1, 20);
+        selectInput("裁切");
+        note("C14 SWITCH 2");
+        cropOnce("Sphere", 2, 30);
+        selectInput("裁切");
+        note("C14 SWITCH 3");
+        cropOnce("Cylinder", 3, 40);
+        selectInput("裁切");
+        note("C14 SWITCH 4");
+        cropOnce("Plane", 4, 50);
+        logData("END"); shot("C14");
     } else {
         note("UNKNOWN CHAIN " + chainId);
     }

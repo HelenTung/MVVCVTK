@@ -3003,8 +3003,44 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
             params["depthMM"] = depth;
         } else if (shape == "Contour" || shape == "ProjectedContour") {
             if (shape == "ProjectedContour") {
-                SetStatus("投影轮廓需要相机 sourceToView/viewToClip；当前宿主未提供视图矩阵，暂不可保存。", true);
-                m_collectInvalid = true;
+                // 投影轮廓需要当前三维视图的相机矩阵：sourceToView 与 viewToClip 由工作台从
+                // 实际 VTK 相机读取，和用户看到的视图一致；拿不到时才拒绝保存。
+                const auto projection = m_panel && m_panel->GetContext().workflow.getViewProjection
+                    ? m_panel->GetContext().workflow.getViewProjection("primary-3d") : QJsonObject{};
+                const auto sourceToView = projection.value("sourceToView").toArray();
+                const auto viewToClip = projection.value("viewToClip").toArray();
+                if (sourceToView.size() != 16 || viewToClip.size() != 16) {
+                    SetStatus("投影轮廓需要当前三维视图的相机矩阵，当前不可用。", true);
+                    m_collectInvalid = true;
+                } else {
+                    params["sourceToView"] = sourceToView;
+                    params["viewToClip"] = viewToClip;
+                    // 深度取源域包围盒在视图空间 z 的范围，与 ROI 特征内部的计算一致。
+                    QJsonArray projectedDepth = depth;
+                    if (descriptor) {
+                        double nearZ = 1e300, farZ = -1e300;
+                        const auto matrixAt = [&](int row, int column) {
+                            return sourceToView[row * 4 + column].toDouble();
+                        };
+                        for (int corner = 0; corner < 8; ++corner) {
+                            const double local[3] = {
+                                static_cast<double>(descriptor->extent[(corner & 1) ? 1 : 0]),
+                                static_cast<double>(descriptor->extent[(corner & 2) ? 3 : 2]),
+                                static_cast<double>(descriptor->extent[(corner & 4) ? 5 : 4])};
+                            double z = matrixAt(2, 3);
+                            for (int axis = 0; axis < 3; ++axis) z += matrixAt(2, axis) * local[axis];
+                            nearZ = std::min(nearZ, -z);
+                            farZ = std::max(farZ, -z);
+                        }
+                        const double scale = std::hypot(matrixAt(2, 0), matrixAt(2, 1), matrixAt(2, 2));
+                        if (scale > 0.0 && std::isfinite(nearZ) && std::isfinite(farZ)) {
+                            projectedDepth = QJsonArray{std::max(0.0, nearZ / scale), farZ / scale};
+                        }
+                    }
+                    params["depthMM"] = projectedDepth;
+                    std::cout<<"PROJECTED_FMT view="<<projection.value("viewId").toString().toStdString()
+                             <<" sourceToView="<<QString::fromUtf8(QJsonDocument(sourceToView).toJson(QJsonDocument::Compact)).toStdString()<<std::endl;
+                }
             } else {
                 params["planeToSource"] = planeMatrix(1.0, 1.0, {0.0, 0.0, 0.0});
                 params["depthMM"] = depth;
@@ -3511,20 +3547,6 @@ bool PrototypePage::RunRoiOperation()
             {"rasterize", boolValue("roi-transform-rasterize", false)},
             {"targetSource", optionalRef("roi-transform-target")}};
         editRef = GetRefText(*inputRef);
-    } else if (family == "surface") {
-        const auto meshRef = optionalRef("roi-surface-mesh");
-        if (meshRef.isEmpty()) { SetStatus("请选择表面网格。", true); return false; }
-        const auto surfaceOperation = m_values.value("roi-surface-operation").toString("SurfaceInterior");
-        action = surfaceOperation == "SurfaceLayer" ? QStringLiteral("SurfaceLayer")
-            : QStringLiteral("SurfaceInterior");
-        nameBase = action == "SurfaceLayer" ? QStringLiteral("ROI表面薄层") : QStringLiteral("ROI表面内部");
-        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
-            {"mesh", meshRef},
-            {"meshToSource", matrixValue("roi-surface-mesh-to-source")},
-            {"inwardMM", numberValue("roi-surface-inward", 0.0)},
-            {"outwardMM", numberValue("roi-surface-outward", 1.0)},
-            {"hasOrientation", boolValue("roi-surface-orientation", false)}};
-        startDraft = false;
     } else {
         QString operation = m_values.value("roi-set-operation").toString("union");
         bool firstIsA = true;

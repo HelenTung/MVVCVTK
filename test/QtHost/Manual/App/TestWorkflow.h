@@ -71,6 +71,8 @@ public:
     std::function<DataCommitResult(DataRevisionRef)> unloadResult;
     std::function<std::optional<ImageDescriptor>(DataRevisionRef)> getImageInput;
     std::function<QJsonObject()> getViewTransforms;
+    // 当前视图相机矩阵：sourceToView/viewToClip（行主序 16 个数），供投影轮廓 ROI 使用。
+    std::function<QJsonObject(const QString&)> getViewProjection;
     std::function<DataRevisionRef()> getPartLabels;
     // 直方图“显示 ISO”跨页标线：读显示页当前视图的已应用阈值，提交仍走显示页的 Set 链。
     std::function<std::optional<double>()> getDisplayIso;
