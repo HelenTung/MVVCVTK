@@ -18,6 +18,14 @@ target_include_directories(qt_feature_test_support PRIVATE "${PROJECT_SOURCE_DIR
 target_link_libraries(qt_feature_test_support PUBLIC MVVCVTK::Host MVVCVTK::FeatureSPI
     Qt5::Core Qt5::Gui Qt5::Widgets Qt5::OpenGL VTK::GUISupportQt ${MVVCVTK_VTK_TARGETS})
 target_link_libraries(qt_feature_test_support PRIVATE MVVCVTKInternal::FeatureSupport)
+# TestWindow 的 ROI 视图工具矩阵用 QTest 注入真实鼠标事件；支持库把 Test 模块
+# 传给所有最终可执行目标，避免 Automation 目标缺 QTest 符号。
+if(NOT TARGET Qt5::Test)
+    find_package(Qt5 5.14.2 EXACT CONFIG QUIET COMPONENTS Test)
+endif()
+if(TARGET Qt5::Test)
+    target_link_libraries(qt_feature_test_support PUBLIC Qt5::Test)
+endif()
 if(WIN32)
     # UI 卡顿看门狗用 StackWalk64 采集调用栈。
     target_link_libraries(qt_feature_test_support PRIVATE dbghelp)
