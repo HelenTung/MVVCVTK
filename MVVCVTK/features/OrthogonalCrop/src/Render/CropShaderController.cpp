@@ -1008,6 +1008,7 @@ public:
     bool ClearCropParams();
     CropNodeId GetRenderedNode() const;
     bool GetHasCurrentBindingsForInput(RenderInputStamp input) const;
+    bool GetStageReplaced() const;
     CropCoordinatePrecision GetCoordinatePrecision() const;
     CropPreviewPrecision GetPreviewPrecision(const std::vector<CropVectorDouble3Array>& points) const;
     bool GetPointVisible(RenderInputStamp input,const std::array<double,3>& point) const;
@@ -1125,6 +1126,20 @@ bool CropShaderEffect::Impl::GetHasCurrentBindingsForInput(const RenderInputStam
     const auto bindings = GetCurrentBindings();
     return std::any_of(bindings.begin(), bindings.end(),
         [&input](const auto& binding) { return binding->GetInputStamp() == input; });
+}
+
+bool CropShaderEffect::Impl::GetStageReplaced() const
+{
+    if (m_staged.revision == 0) return false;
+    const auto current = GetCurrentBindings();
+    const auto staged = GetStagedBindings();
+    return !(staged.size() == m_stagedBindings.size()
+        && current.size() == staged.size()
+        && std::all_of(staged.begin(), staged.end(),
+            [&current](const auto& binding) {
+                return std::find(current.begin(), current.end(), binding)
+                    != current.end();
+            }));
 }
 
 RenderEffectState CropShaderEffect::Impl::GetState() const
@@ -1495,6 +1510,11 @@ bool CropShaderEffect::ClearCropStage(const std::uint64_t revision)
 bool CropShaderEffect::GetHasCurrentBindingsForInput(const RenderInputStamp input) const
 {
     return m_impl && m_impl->GetHasCurrentBindingsForInput(input);
+}
+
+bool CropShaderEffect::GetStageReplaced() const
+{
+    return m_impl && m_impl->GetStageReplaced();
 }
 
 bool CropShaderEffect::ClearCropParams()

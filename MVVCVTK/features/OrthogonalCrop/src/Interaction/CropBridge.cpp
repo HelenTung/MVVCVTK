@@ -1221,7 +1221,16 @@ bool CropBridge::Impl::SendShaderCommit()
         const auto stamp=target.service->GetRenderInputStamp();
         if(!stamp || *stamp!=pending.payload.sourceStamp) {FailPending(CropFailure::SourceMismatch);return false;}
         const auto state=target.effect->GetState();
-        if(state.status==RenderEffectStatus::Failed) {FailPending(GetPreviewFailure(state.failureReason));return false;}
+        if(state.status==RenderEffectStatus::Failed) {
+            // 换源会在暂存之后替换目标 binding；这不是着色器失败，清掉本轮
+            // 暂存并在新 binding 上重新暂存（命令仍排在队列里）。
+            if(target.effect->GetStageReplaced()) {
+                ClearShaderStage();
+                (void)SetInteraction(m_commitSource,false);
+                return SendNextOp();
+            }
+            FailPending(GetPreviewFailure(state.failureReason));return false;
+        }
         if(state.stagedRevision!=pending.payload.revision || state.status!=RenderEffectStatus::Ready) {
             ready=false;
             // 每个修订、每个目标只请求一次；隐藏视图保留 pending，等待真实绘制。

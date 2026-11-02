@@ -71,6 +71,8 @@ public:
     // 换源后新 binding 尚未提升为 Current、或仍绑定旧输入戳时，裁切暂存是
     // 瞬态失败而非终态。
     bool GetHasCurrentBindingsForInput(RenderInputStamp input) const;
+    // 暂存后目标 binding 被换源替换：需要在新 binding 上重新暂存。
+    bool GetStageReplaced() const;
     CropCoordinatePrecision GetCoordinatePrecision() const;
     CropPreviewPrecision GetPreviewPrecision(const std::vector<CropVectorDouble3Array>& points) const;
     bool GetPointVisible(RenderInputStamp input,const std::array<double,3>& point) const override;
