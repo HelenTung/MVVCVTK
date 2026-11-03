@@ -98,7 +98,8 @@ public:
         const std::function<bool()>& cancelled,
         std::optional<ImagePeakEstimate>& estimate, std::string& message, ImagePeakStats* statistics = nullptr,
         unsigned threadLimit = 1, ImagePeakDispatch dispatch = {},
-        const std::function<unsigned()>& getThreadLimit = {})
+        const std::function<unsigned()>& getThreadLimit = {},
+        std::size_t scanStride = 1)
     {
         using ImagePeakDetail::GetIndex;
         using ImagePeakDetail::GetSmoothCount;
@@ -190,7 +191,7 @@ public:
         std::mutex mergeMutex;
         const auto scan=[&](std::size_t begin, std::size_t end, auto& coarseCounts, auto& fineCounts,
                             std::uint64_t& localValid, std::uint64_t& localExcluded) {
-            for (std::size_t index=begin; index<end; ++index) {
+            for (std::size_t index=begin; index<end; index+=scanStride) {
                 if ((index & 65535U)==0 && (wasCancelled.load(std::memory_order_relaxed) || (cancelled && cancelled()))) {
                     wasCancelled.store(true,std::memory_order_relaxed);
                     return;

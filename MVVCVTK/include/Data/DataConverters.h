@@ -57,6 +57,12 @@ public:
         std::shared_ptr<AutoIsoTask>& task);
     std::uint64_t GetPeakBuildCount() const;
 
+    // 同步采样峰值：供数据提交前决定默认 ISO/窗宽窗位，不进入后台任务。
+    // maxSamples 限制直方图扫描样本数；失败返回空，调用方保持原有回退。
+    std::optional<AutoIsoResult> BuildSamplePeaks(
+        const std::shared_ptr<const ImageGrid3DPayload>& source,
+        std::size_t maxSamples) const;
+
     // 直方图转图片；filePath 为 UTF-8 路径。
     void ExportHistogram(vtkSmartPointer<vtkImageData> input, const std::string& filePath);
 

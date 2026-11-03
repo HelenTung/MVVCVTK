@@ -347,6 +347,8 @@ private:
     void SetTransitionFailure(const DataStageIdentity&, DataStageStatus);
     bool GetHasTransitionFailure() const;
     void StartAutoDisplayDefaults() noexcept;
+    // 在数据阶段参数计算前同步采样峰值，使默认 ISO/窗宽窗位从首帧生效。
+    void EnsureAutoDisplayDefaults(const VtkRenderInputSnapshot&);
     void SendAutoDisplayDefaults();
     std::optional<double> GetAutoDisplayIso(const VtkRenderInputSnapshot&) const;
     bool GetStageCurrent(const DataStage& stage) const;
