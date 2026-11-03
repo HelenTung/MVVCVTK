@@ -1,5 +1,6 @@
 #include "AppRuntime.h"
 #include "Data/DataPayloads.h"
+#include "../Data/Support/RobustScalarRangeEstimator.h"
 #include <vtkDataArray.h>
 #include <vtkImageData.h>
 #include <vtkPointData.h>
@@ -9,133 +10,6 @@
 #include <vector>
 
 namespace {
-struct RobustScalarRange final {
-    double lower = 0.0;
-    double upper = 0.0;
-    // 背景峰右侧首个显著谷：低于它的体素按“背景噪声带”处理（默认传递函数里
-    // 完全不透明）。没有可分辨噪声带时 hasNoiseBand=false，lower 即为材料起点。
-    double noiseUpper = 0.0;
-    bool hasNoiseBand = false;
-};
-
-// 默认体积传递函数使用的稳健值域：直接取 min/max 会被极少数离群体素拉偏——
-// bottle 数据 96% 体素为 0、材料集中在值域 8%–33%，最大值只出现在 2 个体素上，
-// 按 min/max 生成的默认斜坡会把整个材料映射到全透明区（3D 全黑）。
-// 这里抽样估计背景峰，取其右侧第一个显著 bin 作为材料起点，按非背景样本的
-// 99.5% 分位作为材料终点；扫描量固定有上限，不随体数据规模线性增长。
-// 另外在平滑直方图上找背景峰右侧首个显著谷：当 (材料起点, 谷) 这条低值带
-// 的人口达到背景人口的显著比例时，说明它是填充整个体数据的弥散噪声而非
-// 薄壁材料，交给默认传递函数把该带完全透明（见 GetDefaultVolumeTransfer）。
-std::optional<RobustScalarRange> GetRobustScalarRange(vtkImageData* image)
-{
-    if (!image) return std::nullopt;
-    auto* scalars = image->GetPointData()
-        ? image->GetPointData()->GetScalars() : nullptr;
-    if (!scalars) return std::nullopt;
-    const vtkIdType count = scalars->GetNumberOfTuples();
-    const int components = scalars->GetNumberOfComponents();
-    if (count <= 0 || components <= 0) return std::nullopt;
-    const vtkIdType stride = std::max<vtkIdType>(1, count / 2000000);
-    std::vector<double> sample;
-    sample.reserve(static_cast<std::size_t>(count / stride) + 1);
-    for (vtkIdType index = 0; index < count; index += stride) {
-        const double value = scalars->GetComponent(index, 0);
-        if (std::isfinite(value)) sample.push_back(value);
-    }
-    if (sample.size() < 16) return std::nullopt;
-    const auto [minIt, maxIt] = std::minmax_element(sample.begin(), sample.end());
-    const double minimum = *minIt;
-    const double maximum = *maxIt;
-    const double width = maximum - minimum;
-    if (!std::isfinite(width) || width <= 0.0) return std::nullopt;
-    constexpr int binCount = 256;
-    std::vector<std::uint64_t> histogram(binCount, 0);
-    for (const double value : sample) {
-        const int bin = std::clamp(
-            static_cast<int>((value - minimum) / width * binCount), 0, binCount - 1);
-        ++histogram[bin];
-    }
-    const int backgroundBin = static_cast<int>(
-        std::max_element(histogram.begin(), histogram.end()) - histogram.begin());
-    double materialStart = minimum + width * backgroundBin / binCount;
-    for (int bin = backgroundBin + 1; bin < binCount; ++bin) {
-        if (histogram[bin] >= histogram[backgroundBin] / 100) {
-            materialStart = minimum + width * bin / binCount;
-            break;
-        }
-    }
-    std::uint64_t materialCount = 0;
-    for (int bin = 0; bin < binCount; ++bin) {
-        if (bin != backgroundBin) materialCount += histogram[bin];
-    }
-    double materialEnd = maximum;
-    std::uint64_t accumulated = 0;
-    for (int bin = 0; bin < binCount; ++bin) {
-        if (bin == backgroundBin) continue;
-        accumulated += histogram[bin];
-        if (static_cast<long double>(accumulated)
-            >= static_cast<long double>(materialCount) * 0.995L) {
-            materialEnd = minimum + width * (bin + 1) / binCount;
-            break;
-        }
-    }
-    if (!(materialEnd > materialStart)) return std::nullopt;
-
-    RobustScalarRange range;
-    range.lower = materialStart;
-    range.upper = materialEnd;
-    // 背景噪声带：3 bin 平滑后背景峰右侧的第一个局部极小；谷相对背景峰要
-    // 足够深，且 (材料起点, 谷) 的低值带人口相对背景人口要足够大，避免把
-    // 薄壁材料的肩部当成噪声切掉。这些比例都是相对统计量，随数据变化。
-    constexpr double valleyDepthRatio = 0.05;
-    constexpr double bandPopulationRatio = 0.25;
-    // 谷之后必须出现明显抬升，才算“背景峰/材料峰”之间的分离；否则只是材料
-    // 分布内部的浅坑（bottle 的薄壁肩部），不能把谷以下当成噪声切掉。
-    constexpr double materialRiseRatio = 3.0;
-    std::vector<double> smoothed(binCount, 0.0);
-    for (int bin = 0; bin < binCount; ++bin) {
-        double sum = static_cast<double>(histogram[bin]);
-        int weight = 1;
-        if (bin > 0) { sum += static_cast<double>(histogram[bin - 1]); ++weight; }
-        if (bin + 1 < binCount) { sum += static_cast<double>(histogram[bin + 1]); ++weight; }
-        smoothed[bin] = sum / weight;
-    }
-    int valleyBin = -1;
-    for (int bin = backgroundBin + 1; bin + 1 < binCount; ++bin) {
-        if (smoothed[bin] <= smoothed[bin - 1]
-            && smoothed[bin] <= smoothed[bin + 1]) {
-            valleyBin = bin;
-            break;
-        }
-    }
-    if (valleyBin > backgroundBin
-        && static_cast<double>(histogram[valleyBin])
-            <= static_cast<double>(histogram[backgroundBin]) * valleyDepthRatio) {
-        const auto peakIt = std::max_element(
-            histogram.begin() + valleyBin + 1, histogram.end());
-        const std::uint64_t materialPeak =
-            peakIt != histogram.end() ? *peakIt : 0;
-        if (static_cast<double>(materialPeak)
-            < static_cast<double>(histogram[valleyBin]) * materialRiseRatio) {
-            return range;
-        }
-        const double valleyScalar = minimum + width * valleyBin / binCount;
-        std::uint64_t bandCount = 0;
-        std::uint64_t backgroundCount = 0;
-        for (const double value : sample) {
-            if (value < materialStart) ++backgroundCount;
-            else if (value < valleyScalar) ++bandCount;
-        }
-        if (backgroundCount > 0
-            && static_cast<long double>(bandCount)
-                >= static_cast<long double>(backgroundCount)
-                    * bandPopulationRatio) {
-            range.noiseUpper = valleyScalar;
-            range.hasNoiseBand = true;
-        }
-    }
-    return range;
-}
 
 // 来源文件身份：同一 uri/数据集身份、同一内容（摘要或字节数）与同维度的重载
 // 才视为同一来源；值域/spacing/origin 的变化不改变来源身份（同源重载按新值域
@@ -338,6 +212,8 @@ bool AppRuntime::SetDataTaskStopping()
 {
     m_isAccepting = false;
     m_autoDisplayDefaults.reset();
+    ResetRobustRangeDefaults();
+    ClearDefaultTransferPlans();
     if (m_pendingLoadCommit) {
         PendingLoadCommit pending = std::move(*m_pendingLoadCommit);
         m_pendingLoadCommit.reset();
@@ -1390,8 +1266,13 @@ bool AppRuntime::ResetTransferToDefault()
     if (!m_viewState) return false;
     // 空载或暂时算不出默认节点时保持原值，不阻断视图 Reset 原有语义。
     if (!m_renderSnapshot) return true;
-    const auto function = GetDefaultVolumeTransfer(m_renderSnapshot);
+    // 值域不在界面线程扫描：已完成的稳健值域直接复用，否则先用完整值域提交，
+    // 后台结果迟到后只在传递函数仍为该回退值时替换。
+    const auto robustRange = GetReadyRobustRange(m_renderSnapshot);
+    const auto function = GetDefaultVolumeTransfer(
+        m_renderSnapshot, robustRange ? &*robustRange : nullptr);
     if (!function) return true;
+    SetDefaultTransferPlan(m_renderSnapshot, *function, false);
     return m_viewState->ResetTransfer(*function);
 }
 
@@ -2284,6 +2165,8 @@ bool AppRuntime::SendUpdates()
 
     // 默认结果只由完整 owner 更新领取，不能进入 frame freeze 的 pending-only 路径。
     SendAutoDisplayDefaults();
+    // 稳健值域在后台估计；迟到结果只替换仍为默认派生的传递函数。
+    SendRobustRangeDefaults();
     const bool isPendingSet = SendPendingUpdates();
     // 普通刷新可刚刚正式提交新输入；只接纳后台统计，不在本轮回读或等待结果。
     StartAutoDisplayDefaults();
@@ -2643,6 +2526,8 @@ bool AppRuntime::ClearRenderInput(const DataEntityId& entity) noexcept
         ClearStrategies();
         m_renderSnapshot.reset();
         m_autoDisplayDefaults.reset();
+        ResetRobustRangeDefaults();
+        ClearDefaultTransferPlans();
         m_hasDataRefreshNeed = false;
         {
             const std::lock_guard<std::mutex> lock(m_transitionMutex);
@@ -3106,6 +2991,266 @@ void AppRuntime::SendAutoDisplayDefaults()
     }
 }
 
+bool AppRuntime::GetSameInputIdentity(
+    const TransferInputIdentity& identity,
+    const VtkRenderInputSnapshot& snapshot)
+{
+    if (!snapshot || !snapshot->data || identity.data != snapshot->data->self
+        || identity.binding.has_value() != snapshot->binding.has_value()) {
+        return false;
+    }
+    return !identity.binding
+        || (identity.binding->name == snapshot->binding->name
+            && identity.binding->revision == snapshot->binding->revision
+            && identity.binding->target == snapshot->binding->target);
+}
+
+std::optional<AppRuntime::DefaultTransferPlan> AppRuntime::GetDefaultTransferPlan(
+    const VtkRenderInputSnapshot& snapshot) const
+{
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    const auto plan = std::find_if(
+        m_defaultTransferPlans.begin(), m_defaultTransferPlans.end(),
+        [&](const DefaultTransferPlan& entry) {
+            return GetSameInputIdentity(entry.input, snapshot);
+        });
+    return plan != m_defaultTransferPlans.end()
+        ? std::optional<DefaultTransferPlan>(*plan) : std::nullopt;
+}
+
+void AppRuntime::SetDefaultTransferPlan(
+    const VtkRenderInputSnapshot& snapshot,
+    const VolumeTransferFunction& function,
+    const bool usesSetAuto)
+{
+    if (!snapshot || !snapshot->data) return;
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    const TransferInputIdentity input{ snapshot->data->self, snapshot->binding };
+    const auto plan = std::find_if(
+        m_defaultTransferPlans.begin(), m_defaultTransferPlans.end(),
+        [&](const DefaultTransferPlan& entry) {
+            return GetSameInputIdentity(entry.input, snapshot);
+        });
+    if (plan != m_defaultTransferPlans.end()) {
+        plan->input = input;
+        plan->function = function;
+        plan->usesSetAuto = usesSetAuto;
+        return;
+    }
+    // 新候选准备期间仍须保留已提交输入的迟到应用计划。
+    constexpr std::size_t planLimit = 2;
+    if (m_defaultTransferPlans.size() >= planLimit)
+        m_defaultTransferPlans.erase(m_defaultTransferPlans.begin());
+    m_defaultTransferPlans.push_back(
+        DefaultTransferPlan{ input, function, usesSetAuto });
+}
+
+void AppRuntime::RemoveDefaultTransferPlan(
+    const VtkRenderInputSnapshot& snapshot)
+{
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    m_defaultTransferPlans.erase(
+        std::remove_if(
+            m_defaultTransferPlans.begin(), m_defaultTransferPlans.end(),
+            [&](const DefaultTransferPlan& entry) {
+                return GetSameInputIdentity(entry.input, snapshot);
+            }),
+        m_defaultTransferPlans.end());
+}
+
+void AppRuntime::ClearDefaultTransferPlans() noexcept
+{
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    m_defaultTransferPlans.clear();
+}
+
+std::optional<RobustScalarRange> AppRuntime::GetReadyRobustRange(
+    const VtkRenderInputSnapshot& snapshot) const
+{
+    if (!snapshot || !snapshot->data) return std::nullopt;
+    const std::lock_guard<std::mutex> lock(m_robustRangeMutex);
+    const auto data = snapshot->data->self;
+    if (m_robustRange && m_robustRange->data == data
+        && m_robustRange->hasResult && m_robustRange->result) {
+        return m_robustRange->result;
+    }
+    for (const auto& entry : m_robustRangeCache) {
+        if (entry.data == data) return entry.range;
+    }
+    return std::nullopt;
+}
+
+void AppRuntime::CacheRobustRangeLocked(
+    const DataRevisionRef& data,
+    const RobustScalarRange& range)
+{
+    const auto found = std::find_if(
+        m_robustRangeCache.begin(), m_robustRangeCache.end(),
+        [&](const CachedRobustRange& entry) { return entry.data == data; });
+    if (found != m_robustRangeCache.end()) {
+        found->range = range;
+        return;
+    }
+    constexpr std::size_t cacheLimit = 4;
+    if (m_robustRangeCache.size() >= cacheLimit)
+        m_robustRangeCache.erase(m_robustRangeCache.begin());
+    m_robustRangeCache.push_back(CachedRobustRange{ data, range });
+}
+
+void AppRuntime::ResetRobustRangeDefaults() noexcept
+{
+    const std::lock_guard<std::mutex> lock(m_robustRangeMutex);
+    ResetRobustRangeDefaultsLocked();
+    // 停止或清空显示输入后不再保留历史结果。
+    m_robustRangeCache.clear();
+}
+
+void AppRuntime::ResetRobustRangeDefaultsLocked() noexcept
+{
+    if (m_robustRange && m_robustRange->state)
+        m_robustRange->state->isCancelled.store(
+            true, std::memory_order_release);
+    m_robustRange.reset();
+}
+
+void AppRuntime::StartRobustRangeEstimatorLocked(
+    const VtkRenderInputSnapshot& snapshot) noexcept
+{
+    if (!m_isAccepting.load() || !m_robustRange || m_robustRange->hasResult
+        || m_robustRange->state) return;
+    if (!snapshot || !snapshot->data || !snapshot->image
+        || m_robustRange->data != snapshot->data->self
+        || !m_taskExecutor) return;
+    const auto payload = std::dynamic_pointer_cast<const ImageGrid3DPayload>(
+        snapshot->data->payload);
+    const auto values = payload ? payload->GetValues() : ImageScalarBytes{};
+    if (!values || !values->data()) return;
+    const auto type = payload->GetValueType();
+    const auto components = payload->GetComponentCount();
+    const auto scalarBytes = GetImageValueBytes(type);
+    const auto* scalars = snapshot->image->GetPointData()
+        ? snapshot->image->GetPointData()->GetScalars() : nullptr;
+    if (!scalars) return;
+    const auto tupleCount = static_cast<std::size_t>(
+        scalars->GetNumberOfTuples());
+    if (components == 0 || scalarBytes == 0 || tupleCount == 0
+        || tupleCount > values->size() / scalarBytes / components) {
+        return;
+    }
+    auto state = std::make_shared<RobustScalarRangeState>();
+    try {
+        RenderLaneWork work(
+            [values, type, components, tupleCount, state](TaskStopToken stop) {
+                const auto isStopped = [&] {
+                    return stop.GetIsStopped()
+                        || state->isCancelled.load(std::memory_order_acquire);
+                };
+                std::optional<RobustScalarRange> result;
+                std::string message;
+                try {
+                    if (!isStopped()) {
+                        // 与提交路径同一抽样实现；只读取不可变载荷，不触碰 VTK 对象。
+                        result = EstimateRobustScalarRange(
+                            tupleCount,
+                            [&](const std::size_t index) {
+                                return ReadRobustScalarRangeValue(
+                                    type, values->data(), index * components);
+                            },
+                            isStopped);
+                    }
+                }
+                catch (const std::exception& error) {
+                    message = error.what();
+                }
+                catch (...) {
+                    message = "robust scalar range estimation failed";
+                }
+                // 诊断只随结果带回，由 owner 线程按需输出；worker 不直接写
+                // 共享流对象，避免与调用方的流缓冲替换竞争。
+                {
+                    const std::lock_guard<std::mutex> lock(state->mutex);
+                    state->result = std::move(result);
+                    state->message = std::move(message);
+                    state->isFinished = true;
+                }
+                return true;
+            });
+        const auto admission = m_taskExecutor->SendTask(
+            std::move(work), LoadEventKind::None);
+        if (admission == TaskAdmissionResult::Accepted) {
+            m_robustRange->state = std::move(state);
+            return;
+        }
+        // QueueFull 不保留请求：等现有任务完成通知后按同一输入重试。
+        if (admission == TaskAdmissionResult::QueueFull) return;
+    }
+    catch (...) {
+    }
+    // 后台 lane 不可用时不回退到界面线程扫描，保持完整值域默认。
+    std::cerr << "[RobustRange] 默认传递函数沿用完整值域: "
+        "statistics task unavailable\n";
+}
+
+void AppRuntime::SendRobustRangeDefaults()
+{
+    const std::lock_guard<std::mutex> lock(m_robustRangeMutex);
+    if (!m_isAccepting.load()) {
+        ResetRobustRangeDefaultsLocked();
+        return;
+    }
+    const auto committed = m_renderSnapshot;
+    if (!committed || !committed->image) {
+        ResetRobustRangeDefaultsLocked();
+        return;
+    }
+    // 只按数据修订失效：绑定重排、切页或同数据重绑都复用后台结果。
+    if (m_robustRange && m_robustRange->data != committed->data->self)
+        ResetRobustRangeDefaultsLocked();
+    const auto plan = GetDefaultTransferPlan(committed);
+    if (!plan) return;
+    if (!m_robustRange) {
+        m_robustRange = RobustRangeDefaults{};
+        m_robustRange->data = committed->data->self;
+    }
+    auto& range = *m_robustRange;
+    if (!range.hasResult) {
+        if (!range.state) StartRobustRangeEstimatorLocked(committed);
+        if (!range.state) return;
+        bool isFinished = false;
+        std::optional<RobustScalarRange> result;
+        std::string message;
+        {
+            const std::lock_guard<std::mutex> lock(range.state->mutex);
+            isFinished = range.state->isFinished;
+            result = range.state->result;
+            message = range.state->message;
+        }
+        if (!isFinished) return;
+        range.state.reset();
+        range.hasResult = true;
+        range.result = std::move(result);
+        if (range.result) CacheRobustRangeLocked(range.data, *range.result);
+        // 仅在真正失败（异常/框架错误）时提示；值域不可分辨属于正常回退。
+        if (!range.result && !message.empty())
+            std::cerr << "[RobustRange] 默认传递函数沿用完整值域: "
+                << message << '\n';
+    }
+    // 数据事务期间不改展示真源；下一轮本函数会在同一输入上继续尝试。
+    if (range.isApplied || !range.result || m_dataStage) return;
+    if (!GetSameInput(committed, m_renderSnapshot)
+        || !GetTransferEqual(
+            m_viewState->GetVolumeTransferFunction(), plan->function)) {
+        return;
+    }
+    const auto function = GetDefaultVolumeTransfer(committed, &*range.result);
+    if (!function) return;
+    range.isApplied = true;
+    // 只替换提交时仍是默认派生、且未被用户/调用方改写的传递函数；
+    // 窗口宽/中心与 ISO 的迟到语义由 AutoDisplayDefaults 单独负责。
+    if (plan->usesSetAuto) (void)m_viewState->SetAutoTransfer(*function);
+    else (void)m_viewState->ResetTransfer(*function);
+}
+
 DataStageStatus AppRuntime::StartDataStage(
     const VtkRenderInputSnapshot& snapshot,
     const std::uint64_t transactionRevision,const std::optional<RenderEffectChange>& effectChange,
@@ -3217,10 +3362,17 @@ DataStageStatus AppRuntime::StartDataStage(
     const bool isNewSource = m_autoDisplayDefaults
         && !GetSameSourceIdentity(m_autoDisplayDefaults->snapshot, snapshot);
     if (m_viewState->GetTransferAuto() || isNewSource) {
-        const auto function = GetDefaultVolumeTransfer(snapshot);
+        // 值域不在界面线程扫描：同一输入已完成的后台结果直接复用，否则先用
+        // 完整值域完成提交，稳健值域由 SendRobustRangeDefaults 迟到替换。
+        const auto robustRange = GetReadyRobustRange(snapshot);
+        const auto function = GetDefaultVolumeTransfer(
+            snapshot, robustRange ? &*robustRange : nullptr);
         if (!function) return finish(DataStageStatus::Failed);
         stage.nextParams.volumeTransferFunction = *function;
         stage.hasDefaultTransfer = true;
+        // 记录本次实际写入的默认值与来源分支，供迟到值域核对“仍未被改写”。
+        SetDefaultTransferPlan(
+            snapshot, *function, m_viewState->GetTransferAuto());
     }
     else if (hasColorTransfer != hasOpacityTransfer
         || !hasColorTransfer
@@ -3230,6 +3382,10 @@ DataStageStatus AppRuntime::StartDataStage(
             stage.nextParams.volumeTransferFunction,
             stage.readyState.scalarRange)) {
         return finish(DataStageStatus::Failed);
+    }
+    else {
+        // 显式节点不是默认派生值，后台值域不得替换。
+        RemoveDefaultTransferPlan(snapshot);
     }
     const auto autoWindowLevel = GetAutoDisplayWindowLevel(
         snapshot, stage.readyState.scalarRange);
@@ -3703,7 +3859,8 @@ void AppRuntime::SetDataStageComplete(
 
 std::optional<VolumeTransferFunction>
 AppRuntime::GetDefaultVolumeTransfer(
-    const VtkRenderInputSnapshot& snapshot)
+    const VtkRenderInputSnapshot& snapshot,
+    const RobustScalarRange* robustRange)
 {
     if (!snapshot || !snapshot->image || !snapshot->data) {
         return std::nullopt;
@@ -3712,7 +3869,7 @@ AppRuntime::GetDefaultVolumeTransfer(
     double scalarRange[2] = {};
     snapshot->image->GetScalarRange(scalarRange);
     // 优先使用按分布估计的稳健值域，避免孤立极大值把材料推到透明区。
-    const auto robustRange = GetRobustScalarRange(snapshot->image);
+    // 估计由后台完成；未就绪时先用完整值域，结果迟到后再替换。
     const double rangeMin = robustRange ? robustRange->lower : scalarRange[0];
     const double rangeMax = robustRange ? robustRange->upper : scalarRange[1];
     const double rangeWidth = rangeMax - rangeMin;

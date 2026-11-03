@@ -11,6 +11,7 @@
 #include "DataConverters.h"
 #include "DataManager.h"
 #include "Data/DataPayloads.h"
+#include "../Data/Support/RobustScalarRangeEstimator.h"
 #include "InteractionComputeService.h"
 #include "Interaction/InteractionPorts.h"
 #include "Render/Contracts/OverlayService.h"
@@ -357,6 +358,14 @@ private:
     bool GetHasTransitionFailure() const;
     void StartAutoDisplayDefaults() noexcept;
     void SendAutoDisplayDefaults();
+    // 稳健值域的后台估计与迟到应用：只替换提交时仍是默认派生、且未被
+    // 用户/调用方改写的默认传递函数；窗口与 ISO 仍由 AutoDisplayDefaults 负责。
+    void StartRobustRangeEstimatorLocked(const VtkRenderInputSnapshot&) noexcept;
+    void SendRobustRangeDefaults();
+    void ResetRobustRangeDefaults() noexcept;
+    void ResetRobustRangeDefaultsLocked() noexcept;
+    std::optional<RobustScalarRange> GetReadyRobustRange(
+        const VtkRenderInputSnapshot&) const;
     std::optional<double> GetAutoDisplayIso(const VtkRenderInputSnapshot&) const;
     // 自动 ISO 默认值的唯一来源：优先同输入已完成的峰值，否则使用共享回退规则。
     // 数据提交路径与“自动 ISO”请求都从这里取值，禁止各自再写一套回退。
@@ -365,6 +374,49 @@ private:
     // 数据提交阶段实际采用的默认 ISO（无峰值时的回退值），供自动重置复用同一来源。
     std::optional<double> m_stageDefaultIso;
     DataRevisionRef m_stageDefaultIsoSource;
+    // 提交时实际写入的默认传递函数及其来源分支：后台稳健值域迟到后，只有在
+    // 当前值仍与它逐位相同时才替换，显式/编辑节点保持不变。
+    // 只保存输入身份而不持有快照，避免延长已换下数据资源的生命周期。
+    struct TransferInputIdentity final {
+        DataRevisionRef data;
+        std::optional<DataBinding> binding;
+    };
+    struct DefaultTransferPlan final {
+        TransferInputIdentity input;
+        VolumeTransferFunction function;
+        bool usesSetAuto = false;
+    };
+    // 同一数据修订的稳健值域只估计一次；绑定重排或切页不得触发重算。
+    struct RobustRangeDefaults final {
+        DataRevisionRef data;
+        std::shared_ptr<RobustScalarRangeState> state;
+        std::optional<RobustScalarRange> result;
+        bool hasResult = false;
+        bool isApplied = false;
+    };
+    // 结果只含四个标量；按数据修订保留少量历史，切回同一输入可直接复用。
+    struct CachedRobustRange final {
+        DataRevisionRef data;
+        RobustScalarRange range;
+    };
+    static bool GetSameInputIdentity(const TransferInputIdentity&,
+        const VtkRenderInputSnapshot&);
+    void CacheRobustRangeLocked(const DataRevisionRef&,
+        const RobustScalarRange&);
+    std::optional<DefaultTransferPlan> GetDefaultTransferPlan(
+        const VtkRenderInputSnapshot&) const;
+    void SetDefaultTransferPlan(const VtkRenderInputSnapshot&,
+        const VolumeTransferFunction&, bool usesSetAuto);
+    void RemoveDefaultTransferPlan(const VtkRenderInputSnapshot&);
+    void ClearDefaultTransferPlans() noexcept;
+    std::optional<RobustRangeDefaults> m_robustRange;
+    std::vector<CachedRobustRange> m_robustRangeCache;
+    // 按输入保留最近两条：新候选准备期间不能覆盖仍已提交输入的迟到应用计划。
+    std::vector<DefaultTransferPlan> m_defaultTransferPlans;
+    // ResetTransferToDefault 允许来自非 owner 线程；迟到值域状态与计划表须与
+    // owner 线程的提交路径互斥。两把锁不嵌套，也不与其他成员锁嵌套。
+    mutable std::mutex m_robustRangeMutex;
+    mutable std::mutex m_defaultTransferPlanMutex;
     bool GetStageCurrent(const DataStage& stage) const;
     static bool GetSameInput(
         const VtkRenderInputSnapshot& left,
@@ -379,7 +431,8 @@ private:
                 && left->binding->target == right->binding->target);
     }
     std::optional<VolumeTransferFunction> GetDefaultVolumeTransfer(
-        const VtkRenderInputSnapshot& snapshot);
+        const VtkRenderInputSnapshot& snapshot,
+        const RobustScalarRange* robustRange = nullptr);
     bool GetVolumeTransferValid(
         const VolumeTransferFunction& function) const;
     bool GetTransferRangeValid(
