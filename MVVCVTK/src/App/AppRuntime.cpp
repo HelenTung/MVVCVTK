@@ -3,11 +3,46 @@
 #include <vtkImageData.h>
 #include <vtkPointData.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <vector>
 
 namespace {
+// 诊断计时：仅在环境变量 MVVCVTK_INTERACTION_TIMING 置位时向 stdout 输出，
+// 未置位时只读一次环境并走空路径，不改变任何提交/渲染行为。
+class StageTiming final {
+public:
+    explicit StageTiming(const char* name)
+        : m_name(name)
+    {
+        static const bool enabled = [] {
+            char* value = nullptr;
+            std::size_t size = 0;
+            const bool isSet = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0 && value != nullptr;
+            std::free(value);
+            return isSet;
+        }();
+        m_enabled = enabled;
+        if (m_enabled) m_start = std::chrono::steady_clock::now();
+    }
+    ~StageTiming()
+    {
+        if (!m_enabled) return;
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - m_start).count();
+        std::cout << "STAGE_APP name=" << m_name << " ms=" << elapsed << std::endl;
+    }
+    StageTiming(const StageTiming&) = delete;
+    StageTiming& operator=(const StageTiming&) = delete;
+private:
+    const char* m_name;
+    bool m_enabled = false;
+    std::chrono::steady_clock::time_point m_start{};
+};
+
 struct RobustScalarRange final {
     double lower = 0.0;
     double upper = 0.0;
@@ -2041,7 +2076,7 @@ bool AppRuntime::SendUpdates()
     // 更新入口按固定阶段收敛 pending/current、完成回调和渲染变更；常规由主线程 Timer 驱动，
     // 外部 reload handler 只允许发布 pending，最终提交仍由 owner Timer 消费。
     // 1. 先领取所有 ready 任务并 join worker，load 的 pending 只由 owner 提交。
-    SendTasks();
+    { StageTiming timing("SendUpdates.SendTasks"); SendTasks(); }
 
     // 2. Session render lane 只推进 CPU 产品；当前 View 只提交自己的 mailbox。
     const bool areRenderTasksSent = !m_renderServices
@@ -2052,13 +2087,14 @@ bool AppRuntime::SendUpdates()
     const bool isProductStateSet = SetProductState();
 
     // 3. 发起 View 每个 tick 只推进一次跨 View load transaction。
-    SendLoadCommit();
+    { StageTiming timing("SendUpdates.SendLoadCommit"); SendLoadCommit(); }
 
     // 默认结果只由完整 owner 更新领取，不能进入 frame freeze 的 pending-only 路径。
-    SendAutoDisplayDefaults();
-    const bool isPendingSet = SendPendingUpdates();
+    { StageTiming timing("SendUpdates.SendAutoDisplayDefaults"); SendAutoDisplayDefaults(); }
+    bool isPendingSet = false;
+    { StageTiming timing("SendUpdates.SendPendingUpdates"); isPendingSet = SendPendingUpdates(); }
     // 普通刷新可刚刚正式提交新输入；只接纳后台统计，不在本轮回读或等待结果。
-    StartAutoDisplayDefaults();
+    { StageTiming timing("SendUpdates.StartAutoDisplayDefaults"); StartAutoDisplayDefaults(); }
     return areRenderTasksSent && isProductCommitted
         && isProductStateSet && isPendingSet;
 }
@@ -2073,8 +2109,11 @@ bool AppRuntime::SendPendingUpdates()
         if (!loadNotice.isStateSet) {
             if (loadNotice.isSucceeded) {
                 const auto current=GetPrimaryRenderInput();
-                const auto status = GetSameInput(current, m_renderSnapshot)
-                    ? DataStageStatus::Ready : BuildPipeline();
+                DataStageStatus status = DataStageStatus::Ready;
+                if (!GetSameInput(current, m_renderSnapshot)) {
+                    StageTiming timing("SendPendingUpdates.BuildPipeline");
+                    status = BuildPipeline();
+                }
                 if (status == DataStageStatus::Preparing) {
                     // 仍在准备的显示不是 load 失败；保留 admission 和原终态通知。
                     CreateLoadNotice(loadNotice.kind, true, false);
@@ -2107,7 +2146,11 @@ bool AppRuntime::SendPendingUpdates()
 
     // spacing / mode 等非 load 结构变化继续使用独立门铃，不与 load 终态混槽。
     if (m_hasDataRefreshNeed.exchange(false)) {
-        const auto status = BuildPipeline();
+        DataStageStatus status = DataStageStatus::Idle;
+        {
+            StageTiming timing("SendPendingUpdates.BuildPipeline.refresh");
+            status = BuildPipeline();
+        }
         if (status == DataStageStatus::Preparing) m_hasDataRefreshNeed = true;
     }
     const bool isStrategySet = SetStrategyState();
@@ -2690,13 +2733,26 @@ DataStageStatus AppRuntime::BuildPipeline()
             return fail(DataStageStatus::Failed);
         }
         revision = ++m_nextLoadTransactionRevision;
-        const auto started = StartDataStage(snapshot, revision, {}, true);
+        DataStageStatus started = DataStageStatus::Failed;
+        {
+            StageTiming timing("BuildPipeline.StartDataStage");
+            started = StartDataStage(snapshot, revision, {}, true);
+        }
         if (!m_dataStage) return fail(started);
     }
     const auto identity = m_dataStage->identity;
-    const auto ready = SetDataStageReady(snapshot, revision);
+    DataStageStatus ready = DataStageStatus::Failed;
+    {
+        StageTiming timing("BuildPipeline.SetDataStageReady");
+        ready = SetDataStageReady(snapshot, revision);
+    }
     if (ready == DataStageStatus::Preparing) return ready;
-    if (ready != DataStageStatus::Ready || !SetViewStage(snapshot, revision)) {
+    bool isViewStageReady = false;
+    if (ready == DataStageStatus::Ready) {
+        StageTiming timing("BuildPipeline.SetViewStage");
+        isViewStageReady = SetViewStage(snapshot, revision);
+    }
+    if (ready != DataStageStatus::Ready || !isViewStageReady) {
         if (m_dataStage && m_dataStage->identity.serial == identity.serial) {
             if (ready == DataStageStatus::Ready) m_dataStage->status = DataStageStatus::Failed;
             (void)ClearDataStage(revision);
@@ -2704,7 +2760,7 @@ DataStageStatus AppRuntime::BuildPipeline()
         const auto terminal = ready == DataStageStatus::Cancelled ? ready : DataStageStatus::Failed;
         return fail(terminal);
     }
-    SetDataStageComplete(revision);
+    { StageTiming timing("BuildPipeline.SetDataStageComplete"); SetDataStageComplete(revision); }
     return DataStageStatus::Ready;
 }
 
@@ -3022,7 +3078,12 @@ DataStageStatus AppRuntime::SetDataStageReady(
     if (stage.status != DataStageStatus::Preparing) {
         return stage.status;
     }
-    if (!stage.nextStrategy->SetProductCommit()) {
+    bool isProductCommitted = false;
+    {
+        StageTiming timing("SetDataStageReady.SetProductCommit");
+        isProductCommitted = stage.nextStrategy->SetProductCommit();
+    }
+    if (!isProductCommitted) {
         const auto failed = stage.nextStrategy->GetTransitionState();
         std::cerr << "[SetDataStageReady] Product commit failed: "
             << static_cast<int>(failed.failureReason) << ' ' << failed.message << '\n';
@@ -3047,7 +3108,7 @@ DataStageStatus AppRuntime::SetDataStageReady(
 
     const auto effect = stage.nextEffect;
     try {
-        stage.nextStrategy->AttachRenderer(m_renderer);
+        { StageTiming timing("SetDataStageReady.AttachRenderer"); stage.nextStrategy->AttachRenderer(m_renderer); }
         stage.isRendererAttached = true;
         constexpr int producerBits =
             static_cast<int>(UpdateFlags::Quality)
@@ -3055,8 +3116,12 @@ DataStageStatus AppRuntime::SetDataStageReady(
             | static_cast<int>(UpdateFlags::IsoValue);
         const auto visualFlags = static_cast<UpdateFlags>(
             static_cast<int>(UpdateFlags::All) & ~producerBits);
-        if (!stage.nextStrategy->SetVisualState(
-                stage.nextParams, visualFlags)) {
+        bool isVisualStateSet = false;
+        {
+            StageTiming timing("SetDataStageReady.SetVisualState");
+            isVisualStateSet = stage.nextStrategy->SetVisualState(stage.nextParams, visualFlags);
+        }
+        if (!isVisualStateSet) {
             throw std::runtime_error(
                 "Candidate visual state was rejected.");
         }
@@ -3092,7 +3157,7 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 watch.endTag=window->AddObserver(vtkCommand::EndEvent,watch.callback);
                 watch.errorTag=window->AddObserver(vtkCommand::ErrorEvent,watch.callback);
                 // Prepare shader resources in the back buffer; no candidate frame is presented.
-                window->SwapBuffersOff();window->Render();
+                { StageTiming timing("SetDataStageReady.EffectWarmRender"); window->SwapBuffersOff();window->Render(); }
                 if(!watch.ended || watch.failed) throw std::runtime_error("Candidate shader render failed.");
                 effectState=stage.nextStrategy->GetRenderEffectState();
             }
@@ -3112,7 +3177,7 @@ DataStageStatus AppRuntime::SetDataStageReady(
                     "Candidate render effect commit failed.");
             }
         }
-        stage.nextStrategy->DetachRendererForStage(m_renderer);
+        { StageTiming timing("SetDataStageReady.DetachRendererForStage"); stage.nextStrategy->DetachRendererForStage(m_renderer); }
         stage.isRendererAttached = false;
         stage.isPrepared = true;
         stage.status = DataStageStatus::Ready;
