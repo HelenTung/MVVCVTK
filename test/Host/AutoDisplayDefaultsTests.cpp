@@ -7,10 +7,13 @@
 #include "Host/LoadCommitCoordinator.h"
 #include "Render/Support/BaseVisualStrategy.h"
 
+#include <vtkCamera.h>
 #include <vtkImageData.h>
+#include <vtkCubeSource.h>
 #include <vtkDataArray.h>
 #include <vtkPlaneSource.h>
 #include <vtkPointData.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 
@@ -58,6 +61,63 @@ public:
     void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
     bool SetProductCommit() override { return true; }
     RenderTransitionState GetTransitionState() const override { return {}; }
+};
+
+// 产品替换回归：先在渲染器上挂一个很小的产品（初始等值面碎片），提交后再
+// 换成覆盖整个数据的网格；用于验证裁剪范围按数据 bounds 重算而不是锁在碎片上。
+class ProductCubeStrategy final : public BaseVisualStrategy {
+public:
+    explicit ProductCubeStrategy(const std::array<double, 6>& initial)
+    {
+        m_actor = vtkSmartPointer<vtkActor>::New();
+        m_actor->SetMapper(MakeMapper(initial));
+        AttachProp(m_actor);
+    }
+
+    void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
+
+    void PrepareBox(const std::array<double, 6>& bounds)
+    {
+        m_pending = bounds;
+        m_hasPending = true;
+        ++m_requestRevision;
+    }
+
+    bool SetProductCommit() override
+    {
+        if (!m_hasPending) return true;
+        m_actor->SetMapper(MakeMapper(m_pending));
+        m_activeRevision = m_requestRevision;
+        m_hasPending = false;
+        return true;
+    }
+
+    RenderTransitionState GetTransitionState() const override
+    {
+        RenderTransitionState state;
+        state.status = RenderProductStatus::Active;
+        state.stats.activeRevision = m_activeRevision;
+        state.stats.requestRevision = m_requestRevision;
+        state.stats.isPreview = false;
+        return state;
+    }
+
+private:
+    static vtkSmartPointer<vtkPolyDataMapper> MakeMapper(const std::array<double, 6>& bounds)
+    {
+        auto source = vtkSmartPointer<vtkCubeSource>::New();
+        source->SetBounds(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]);
+        source->Update();
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputData(source->GetOutput());
+        return mapper;
+    }
+
+    vtkSmartPointer<vtkActor> m_actor;
+    std::array<double, 6> m_pending{};
+    bool m_hasPending = false;
+    std::uint64_t m_requestRevision = 0;
+    std::uint64_t m_activeRevision = 0;
 };
 
 class RenderWindowProbe final : public vtkRenderWindow {
@@ -261,7 +321,8 @@ public:
         std::shared_ptr<HistogramConverter> converter,
         bool holdWorkers = true,
         std::shared_ptr<SharedInteractionState> sharedState = nullptr,
-        std::shared_ptr<SharedStateBroadcaster> sharedEvents = nullptr)
+        std::shared_ptr<SharedStateBroadcaster> sharedEvents = nullptr,
+        std::function<std::shared_ptr<AbstractVisualStrategy>(VizMode)> customStrategy = {})
         : data(std::move(source)), histogram(std::move(converter)), gate(std::make_shared<WorkerGate>())
     {
         AppServiceArgs args;
@@ -280,10 +341,15 @@ public:
                 return workers->Start(std::move(work));
             };
         }
-        args.strategyCreate = [count = strategyCreations](const VizMode) -> std::shared_ptr<AbstractVisualStrategy> {
-            ++*count;
-            return std::make_shared<PassiveStrategy>();
-        };
+        if (customStrategy) {
+            args.strategyCreate = std::move(customStrategy);
+        }
+        else {
+            args.strategyCreate = [count = strategyCreations](const VizMode) -> std::shared_ptr<AbstractVisualStrategy> {
+                ++*count;
+                return std::make_shared<PassiveStrategy>();
+            };
+        }
         ports = CreateAppPorts(std::move(args));
         if (holdWorkers && !gate->WaitForWorkers(Clock::now() + std::chrono::seconds(5))) {
             gate->Release();
@@ -1322,6 +1388,78 @@ void TestNonImageCommitKeepsNoCandidate(int& failures)
         "non-image commits keep the last image defaults", failures);
 }
 
+bool ClipCoversBounds(vtkRenderer* renderer, const double bounds[6])
+{
+    auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+    if (!camera) return false;
+    double clip[2] = { 0.0, 0.0 };
+    camera->GetClippingRange(clip);
+    double direction[3] = { 0.0, 0.0, 0.0 };
+    camera->GetDirectionOfProjection(direction);
+    const double* position = camera->GetPosition();
+    for (int corner = 0; corner < 8; ++corner) {
+        const double point[3] = {
+            bounds[(corner & 1) ? 1 : 0],
+            bounds[(corner & 2) ? 3 : 2],
+            bounds[(corner & 4) ? 5 : 4]};
+        const double depth =
+            (position[0] - point[0]) * direction[0]
+            + (position[1] - point[1]) * direction[1]
+            + (position[2] - point[2]) * direction[2];
+        if (depth <= 0.0) continue;
+        if (depth < clip[0] - 1e-6 || depth > clip[1] + 1e-6) return false;
+    }
+    return true;
+}
+
+void TestProductReplacementRefreshesClip(int& failures)
+{
+    // 初始产品是远角的一个小碎片（等价于初始等值面碎片），提交后替换成覆盖
+    // 整个数据的网格：裁剪范围必须覆盖数据 bounds，且相机位置/焦点不变。
+    auto data = std::make_shared<TestData>();
+    if (!Check(SetBimodalSource(*data), "clip refresh source publication", failures)) return;
+    const auto source = data->GetPrimaryImage();
+    double dataBounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    source->image->GetBounds(dataBounds);
+    const double span = std::max({dataBounds[1] - dataBounds[0],
+        dataBounds[3] - dataBounds[2], dataBounds[5] - dataBounds[4]});
+    const double tiny = (std::max)(span * 0.01, 1e-6);
+    auto strategy = std::make_shared<ProductCubeStrategy>(std::array<double, 6>{
+        dataBounds[0], dataBounds[0] + tiny,
+        dataBounds[2], dataBounds[2] + tiny,
+        dataBounds[5] - tiny, dataBounds[5]});
+    auto histogram = std::make_shared<HistogramConverter>();
+    RuntimeFixture fixture(data, histogram, true, nullptr, nullptr,
+        [strategy](VizMode) -> std::shared_ptr<AbstractVisualStrategy> {
+            return strategy;
+        });
+    if (!Check(fixture.BeginCandidate(source, 1201)
+            && fixture.CommitCandidate(source, 1201),
+            "clip refresh commits with the tiny initial product", failures)) return;
+    for (int tick = 0; tick < 3; ++tick) (void)fixture.ports.interaction.update->SendUpdates();
+    Check(ClipCoversBounds(fixture.renderer, dataBounds),
+        "initial camera clip covers the whole data bounds", failures);
+    auto* camera = fixture.renderer->GetActiveCamera();
+    const double beforePosition[3] = {
+        camera->GetPosition()[0], camera->GetPosition()[1], camera->GetPosition()[2]};
+    const double beforeFocal[3] = {
+        camera->GetFocalPoint()[0], camera->GetFocalPoint()[1], camera->GetFocalPoint()[2]};
+    strategy->PrepareBox(std::array<double, 6>{
+        dataBounds[0], dataBounds[1], dataBounds[2], dataBounds[3],
+        dataBounds[4], dataBounds[5]});
+    for (int tick = 0; tick < 3; ++tick) (void)fixture.ports.interaction.update->SendUpdates();
+    Check(ClipCoversBounds(fixture.renderer, dataBounds),
+        "clip covers the data bounds after the product replacement", failures);
+    bool isCameraUnchanged = true;
+    for (int axis = 0; axis < 3; ++axis) {
+        isCameraUnchanged = isCameraUnchanged
+            && camera->GetPosition()[axis] == beforePosition[axis]
+            && camera->GetFocalPoint()[axis] == beforeFocal[axis];
+    }
+    Check(isCameraUnchanged,
+        "product replacement only refreshes the clip, not the camera", failures);
+}
+
 int GetAutoDisplayDefaultsFailCount()
 {
     int failures = 0;
@@ -1338,6 +1476,7 @@ int GetAutoDisplayDefaultsFailCount()
     TestPublishedDataViewKeepsDefaults(failures);
     TestSustainedCancellationNoSpin(failures);
     TestNonImageCommitKeepsNoCandidate(failures);
+    TestProductReplacementRefreshesClip(failures);
     TestPreparationOwnership(failures);
     TestLoadTimeEditSurvivesNewSource(failures);
     TestAutoIsoResetAndReadback(failures);
