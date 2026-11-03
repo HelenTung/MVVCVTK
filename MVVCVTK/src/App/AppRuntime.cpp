@@ -3896,34 +3896,13 @@ bool AppRuntime::SetStrategyState()
                         : 2.0 * camera->GetDistance()
                             * std::tan(camera->GetViewAngle() * pi / 360.0);
                     // 裁剪范围也要覆盖数据 bounds：产品替换后取景尺度可能正常，
-                    // 但 clip 仍锁在初始碎片深度，主体会被裁掉。只统计相机
-                    // 前方的角点，用户缩放到体内时不在每轮强制改 clip。
-                    const auto clipCoversData = [&] {
-                        double clip[2] = { 0.0, 0.0 };
-                        camera->GetClippingRange(clip);
-                        double direction[3] = { 0.0, 0.0, 0.0 };
-                        camera->GetDirectionOfProjection(direction);
-                        const double* position = camera->GetPosition();
-                        for (int corner = 0; corner < 8; ++corner) {
-                            const double point[3] = {
-                                bounds[(corner & 1) ? 1 : 0],
-                                bounds[(corner & 2) ? 3 : 2],
-                                bounds[(corner & 4) ? 5 : 4]};
-                            const double depth =
-                                (position[0] - point[0]) * direction[0]
-                                + (position[1] - point[1]) * direction[1]
-                                + (position[2] - point[2]) * direction[2];
-                            if (depth <= 0.0) continue;
-                            if (depth < clip[0] - 1e-6 || depth > clip[1] + 1e-6)
-                                return false;
-                        }
-                        return true;
-                    };
+                    // 但 clip 仍锁在初始碎片深度，主体会被裁掉。当前 clip 已覆盖
+                    // 时不改，用户/回滚设置的裁剪范围保持原值。
                     if (!(framed > diagonal * 0.05)) {
                         m_renderer->ResetCamera(bounds);
                         m_renderer->ResetCameraClippingRange(bounds);
                     }
-                    else if (!clipCoversData()) {
+                    else if (!ClipCoversBounds(bounds)) {
                         // 只重算裁剪范围，不移动相机位置/焦点。
                         m_renderer->ResetCameraClippingRange(bounds);
                     }
@@ -4061,7 +4040,40 @@ void AppRuntime::RefreshCameraClippingRange()
             bounds[2 * axis + 1] = std::max(bounds[2 * axis + 1], visible[2 * axis + 1]);
         }
     }
+    // 当前裁剪范围已经覆盖目标 bounds 时保持原值：用户手动设置或回滚恢复的
+    // clip 不应被产品修订覆盖；只有确实覆盖不到时才扩大。
+    if (ClipCoversBounds(bounds)) return;
     m_renderer->ResetCameraClippingRange(bounds);
+}
+
+bool AppRuntime::ClipCoversBounds(const double bounds[6]) const
+{
+    auto* camera = m_renderer ? m_renderer->GetActiveCamera() : nullptr;
+    if (!camera || !bounds) return true;
+    double clip[2] = { 0.0, 0.0 };
+    camera->GetClippingRange(clip);
+    double direction[3] = { 0.0, 0.0, 0.0 };
+    camera->GetDirectionOfProjection(direction);
+    const double* position = camera->GetPosition();
+    bool hasFrontCorner = false;
+    for (int corner = 0; corner < 8; ++corner) {
+        const double point[3] = {
+            bounds[(corner & 1) ? 1 : 0],
+            bounds[(corner & 2) ? 3 : 2],
+            bounds[(corner & 4) ? 5 : 4]};
+        // DirectionOfProjection 的定义是“相机位置 → 焦点”，沿视线进入场景；
+        // 相机前方角点的深度为正。
+        const double depth =
+            (point[0] - position[0]) * direction[0]
+            + (point[1] - position[1]) * direction[1]
+            + (point[2] - position[2]) * direction[2];
+        if (depth <= 0.0) continue;
+        hasFrontCorner = true;
+        if (depth < clip[0] - 1e-6 || depth > clip[1] + 1e-6) return false;
+    }
+    // 没有任何角点在相机前方时无法证明覆盖（相机退化/朝向背离数据），
+    // 按未覆盖处理，让调用方按数据 bounds 重算。
+    return hasFrontCorner;
 }
 
 bool AppRuntime::SetProductState()

@@ -397,8 +397,12 @@ private:
     bool SetCameraState(const CameraState& state);
     bool SetModeCamera(VizMode mode, const VtkRenderInputSnapshot& snapshot);
     // 产品提交/替换后按“数据 bounds ∪ 可见 prop bounds”重算裁剪范围；只写
-    // clip，不改相机位置与焦点，用户缩放和视角保持不变。
+    // clip，不改相机位置与焦点，用户缩放和视角保持不变。当前 clip 已覆盖
+    // 目标 bounds 时保持不动，避免覆盖用户或回滚恢复的裁剪范围。
     void RefreshCameraClippingRange();
+    // bounds 的 8 个角点是否都落在相机前方且位于当前裁剪范围内；没有角点
+    // 在相机前方（相机退化或朝向背离数据）时按“未覆盖”处理，交给调用方扩展。
+    bool ClipCoversBounds(const double bounds[6]) const;
     bool SetCameraCenter(
         const std::array<double, 16>& modelToWorld,
         const VtkRenderInputSnapshot& snapshot);
