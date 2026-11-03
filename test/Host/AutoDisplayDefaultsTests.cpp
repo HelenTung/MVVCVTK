@@ -254,6 +254,23 @@ vtkSmartPointer<vtkImageData> MakeShiftedBimodalImage()
     });
 }
 
+// 背景占绝对多数、材料集中在高值、另有极少数离群极大值：稳健值域
+// [937.5, 1171.875] 与完整值域 [0, 60000] 明显不同，可用于区分两条路径。
+vtkSmartPointer<vtkImageData> MakeBackgroundDominantImage(const int side = 24)
+{
+    auto image = MakeImage([&](const int x, const int, const int) {
+        return x < side - 4 ? 0.0 : 1000.0;
+    }, side);
+    if (!image) return nullptr;
+    auto* values = static_cast<float*>(image->GetScalarPointer());
+    if (!values) return nullptr;
+    values[0] = 60000.0f;
+    values[1] = 60000.0f;
+    image->GetPointData()->GetScalars()->Modified();
+    image->Modified();
+    return image;
+}
+
 vtkSmartPointer<vtkImageData> MakeValidityMask(vtkImageData* image)
 {
     if (!image) return nullptr;
@@ -272,6 +289,14 @@ vtkSmartPointer<vtkImageData> MakeValidityMask(vtkImageData* image)
 bool SetBimodalSource(TestData& data, vtkSmartPointer<vtkImageData> image = {})
 {
     if (!image) image = MakeBimodalImage();
+    auto mask = MakeValidityMask(image);
+    return mask && data.SetImageWithMask(std::move(image), std::move(mask));
+}
+
+bool SetBackgroundDominantSource(TestData& data)
+{
+    auto image = MakeBackgroundDominantImage();
+    if (!image) return false;
     auto mask = MakeValidityMask(image);
     return mask && data.SetImageWithMask(std::move(image), std::move(mask));
 }
@@ -457,6 +482,28 @@ public:
             if (!wake->WaitForChange(before, deadline)) return false;
             if (Clock::now() >= deadline) return false;
             if (wake->GetGeneration() == before) continue;
+        }
+    }
+
+    // 后台稳健值域只改默认传递函数；等首节点标量到位即表示迟到结果已被应用。
+    bool WaitForDefaultTransfer(
+        const DataRevisionRef& revision,
+        const double firstScalar,
+        const std::size_t nodeCount)
+    {
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            const auto before = wake->GetGeneration();
+            (void)ports.interaction.update->SendUpdates();
+            const auto state = ports.app.view->GetViewState();
+            const auto& nodes = state.volumeTransferFunction.opacityNodes;
+            if (state.dataRevision == revision && nodes.size() == nodeCount
+                && !nodes.empty() && nodes.front().scalar == firstScalar) {
+                return true;
+            }
+            if (Clock::now() >= deadline) return false;
+            if (!wake->WaitForChange(before, deadline) && Clock::now() >= deadline)
+                return false;
         }
     }
 
@@ -1493,7 +1540,102 @@ void TestProductReplacementRefreshesClip(int& failures)
     }
     Check(isCameraUnchanged,
         "product replacement only refreshes the clip, not the camera", failures);
-}
+
+// 稳健值域不得在界面线程扫描：提交先写完整值域默认，后台结果迟到后只替换
+// 仍为默认派生的传递函数；显式节点与 WW/WC/ISO 不受影响。
+void TestRobustRangeOffUI(int& failures)
+{
+    constexpr double fullRangeFirst = 0.0;
+    constexpr double fullRangeLast = 60000.0;
+    constexpr double robustFirst = 937.5;
+    constexpr double robustLast = 1171.875;
+
+    auto data = std::make_shared<TestData>();
+    Check(SetBackgroundDominantSource(*data), "robust range source publication", failures);
+    RuntimeFixture fixture(data, std::make_shared<HistogramConverter>());
+    const auto source = data->GetPrimaryImage();
+    Check(fixture.BeginCandidate(source, 801)
+        && fixture.CommitCandidate(source, 801),
+        "robust range source commits while all workers remain gated", failures);
+    const auto committed = fixture.ports.app.view->GetViewState();
+    Check(committed.isTransferAuto
+        && committed.volumeTransferFunction.opacityNodes.size() == 4
+        && committed.volumeTransferFunction.opacityNodes.front().scalar == fullRangeFirst
+        && committed.volumeTransferFunction.opacityNodes.back().scalar == fullRangeLast,
+        "commit uses the full-range default without scanning the volume on the UI thread",
+        failures);
+    const double committedIso = committed.isoThreshold;
+    const double committedWidth = committed.windowLevel.windowWidth;
+    const double committedCenter = committed.windowLevel.windowCenter;
+    for (int tick = 0; tick < 4; ++tick)
+        (void)fixture.ports.interaction.update->SendUpdates();
+    const auto held = fixture.ports.app.view->GetViewState();
+    Check(held.volumeTransferFunction.opacityNodes.front().scalar == fullRangeFirst
+        && held.isoThreshold == committedIso,
+        "repeated owner ticks neither rescan nor replace the held default transfer", failures);
+    fixture.gate->Release();
+    Check(fixture.WaitForDefaultTransfer(source->data->self, robustFirst, 4),
+        "late robust range replaces the default transfer function", failures);
+    const auto applied = fixture.ports.app.view->GetViewState();
+    Check(applied.volumeTransferFunction.opacityNodes.back().scalar == robustLast
+        && applied.volumeTransferFunction.colorNodes.size() == 4
+        && applied.isTransferAuto,
+        "applied robust range keeps the automatic transfer source", failures);
+    Check(applied.isoThreshold == committedIso
+        && applied.windowLevel.windowWidth == committedWidth
+        && applied.windowLevel.windowCenter == committedCenter,
+        "late robust range leaves ISO and window width/center untouched", failures);
+
+    // 同一数据修订、不同绑定（切页/重绑）必须在提交时直接复用缓存值：
+    // 若按绑定重新估计，提交瞬间只能得到完整值域回退节点。
+    auto recordCopy = std::make_shared<DataRevision>(*source->data);
+    recordCopy->payload = source->data->payload->CreateSnapshot();
+    auto snapshotCopy = std::make_shared<VtkImageGridView>(*source);
+    snapshotCopy->data = recordCopy;
+    snapshotCopy->binding->revision = source->binding->revision + 1;
+    Check(fixture.BeginCandidate(snapshotCopy, 803)
+        && fixture.CommitCandidate(snapshotCopy, 803),
+        "same-revision rebind commits while all workers remain gated", failures);
+    const auto rebound = fixture.ports.app.view->GetViewState();
+    Check(rebound.dataRevision == source->data->self
+        && rebound.volumeTransferFunction.opacityNodes.size() == 4
+        && rebound.volumeTransferFunction.opacityNodes.front().scalar == robustFirst
+        && rebound.volumeTransferFunction.opacityNodes.back().scalar == robustLast,
+        "same data revision reuses the cached robust range on rebind without rescanning",
+        failures);
+
+    // 显式传递函数：迟到结果不得覆盖；随后 Reset 能用缓存结果同步重建默认节点。
+    auto explicitData = std::make_shared<TestData>();
+    Check(SetBackgroundDominantSource(*explicitData),
+        "robust range explicit source publication", failures);
+    RuntimeFixture explicitFixture(explicitData, std::make_shared<HistogramConverter>());
+    Check(explicitFixture.SetExplicitView(),
+        "robust range explicit view parameters configure", failures);
+    const auto explicitSource = explicitData->GetPrimaryImage();
+    Check(explicitFixture.BeginCandidate(explicitSource, 802)
+        && explicitFixture.CommitCandidate(explicitSource, 802),
+        "robust range explicit source commits while workers remain gated", failures);
+    explicitFixture.gate->Release();
+    for (int tick = 0; tick < 20; ++tick) {
+        const auto before = explicitFixture.wake->GetGeneration();
+        (void)explicitFixture.ports.interaction.update->SendUpdates();
+        (void)explicitFixture.wake->WaitForChange(
+            before, Clock::now() + std::chrono::milliseconds(50));
+    }
+    const auto explicitState = explicitFixture.ports.app.view->GetViewState();
+    Check(!explicitState.isTransferAuto
+        && explicitState.volumeTransferFunction.opacityNodes.size() == 2
+        && explicitState.volumeTransferFunction.opacityNodes.front().scalar == -900.0
+        && explicitState.volumeTransferFunction.opacityNodes.back().scalar == 1000.0,
+        "late robust range never overwrites an explicit transfer function", failures);
+    AppViewUpdate reset;
+    reset.resetTransfer = true;
+    Check(explicitFixture.ports.app.view->SendViewUpdate(reset),
+        "explicit transfer reset is accepted", failures);
+    Check(explicitFixture.WaitForDefaultTransfer(explicitSource->data->self, robustFirst, 4),
+        "a cached robust range rebuilds the default transfer without rescanning", failures);
+    Check(fixture.window->renderCount == 0 && explicitFixture.window->renderCount == 0,
+        "robust range regressions never call Render", failures);}
 
 // 默认视线跟随体数据最短轴：ResetCamera(bounds) 保留上一次的 view plane normal，
 // 所以先看最短 X、再换成最短 Z 的数据、并从切片返回 3D 时，必须重新按 Z 取景。
@@ -1581,5 +1723,6 @@ int GetAutoDisplayDefaultsFailCount()
     TestPreparationOwnership(failures);
     TestLoadTimeEditSurvivesNewSource(failures);
     TestAutoIsoResetAndReadback(failures);
+    TestRobustRangeOffUI(failures);
     return failures;
 }
