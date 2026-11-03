@@ -1572,7 +1572,9 @@ void TestRobustRangeOffUI(int& failures)
         (void)fixture.ports.interaction.update->SendUpdates();
     const auto held = fixture.ports.app.view->GetViewState();
     Check(held.volumeTransferFunction.opacityNodes.front().scalar == fullRangeFirst
-        && held.isoThreshold == committedIso,
+        && held.isoThreshold == committedIso
+        && held.windowLevel.windowWidth == committedWidth
+        && held.windowLevel.windowCenter == committedCenter,
         "repeated owner ticks neither rescan nor replace the held default transfer", failures);
     fixture.gate->Release();
     Check(fixture.WaitForDefaultTransfer(source->data->self, robustFirst, 4),
@@ -1582,10 +1584,16 @@ void TestRobustRangeOffUI(int& failures)
         && applied.volumeTransferFunction.colorNodes.size() == 4
         && applied.isTransferAuto,
         "applied robust range keeps the automatic transfer source", failures);
-    Check(applied.isoThreshold == committedIso
-        && applied.windowLevel.windowWidth == committedWidth
-        && applied.windowLevel.windowCenter == committedCenter,
-        "late robust range leaves ISO and window width/center untouched", failures);
+    // 稳健值域只拥有传递函数：峰值完成后 ISO 与窗宽窗位必须是 AutoDisplayDefaults
+    // 的选峰结果，不能因为稳健值域的迟到应用而改变。
+    Check(fixture.WaitForPeakCompletion(), "peak completion after late transfer", failures);
+    for (int tick = 0; tick < 10; ++tick)
+        (void)fixture.ports.interaction.update->SendUpdates();
+    Check(CheckAutomaticValues(fixture, 500.0, 1000.0 / (0.8 - 0.1), 500.0),
+        "late robust range leaves ISO and window defaults to AutoDisplayDefaults", failures);
+    const auto afterPeak = fixture.ports.app.view->GetViewState();
+    Check(afterPeak.volumeTransferFunction.opacityNodes.front().scalar == robustFirst,
+        "automatic ISO/window application does not restore the full-range transfer", failures);
 
     // 同一数据修订、不同绑定（切页/重绑）必须在提交时直接复用缓存值：
     // 若按绑定重新估计，提交瞬间只能得到完整值域回退节点。
