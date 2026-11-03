@@ -13,6 +13,10 @@
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QVector>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <vtkGenericOpenGLRenderWindow.h>
 class QVTKOpenGLNativeWidget;
 class QAction;
@@ -98,7 +102,7 @@ public:
     // 浮出/悬浮的 dock 与菜单是独立顶层窗口，截图时按屏幕位置合成。
     QList<QWidget*> GetOverlayWidgets() const;
     bool StopSession();
-    void SaveLayout();
+    void SaveLayout(bool syncNow = true);
     void RestoreLayout();
     void ResetLayout();
     // 视图布局：0 默认四宫格、1 仅3D、2 左大、3 右大、4 上大、5 下大。
@@ -141,6 +145,9 @@ protected:
     void dropEvent(QDropEvent* event) override;
 private:
     void AppendLog(const QString& message, const QString& module = "工作台");
+    void WriteLogBatch(std::vector<QByteArray> batch);
+    void StartLogWriter();
+    void StopLogWriter();
     void ShowMessage(const QString& message, const char* tone = "neutral");
     void SetColumnVisible(int column, bool visible);
     void ShowHistogram();
@@ -312,6 +319,19 @@ private:
     QLabel* m_operationState = nullptr;
     QFile m_log;
     QString m_logFailure;
+    std::mutex m_logMutex;
+    std::condition_variable m_logCondition;
+    std::vector<QByteArray> m_logQueue;
+    std::thread m_logWriter;
+    bool m_logWriterRunning = false;
+    bool m_logWriterStop = false;
+    bool m_logFailureReported = false;
+    // 布局缓存：只在值变化时写盘；关闭路径不做同步 sync。
+    QByteArray m_savedLayoutState;
+    QByteArray m_savedLayoutGeometry;
+    QString m_savedLayoutModule;
+    int m_savedLayoutLocked = -1;
+    bool m_hasSavedLayout = false;
     QString m_feedbackText;
     QString m_lastOutcome;
     QLabel* m_startupFeedback = nullptr;

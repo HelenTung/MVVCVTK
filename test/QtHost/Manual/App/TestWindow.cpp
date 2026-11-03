@@ -404,7 +404,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     setCorner(Qt::BottomLeftCorner,Qt::BottomDockWidgetArea);
     setCorner(Qt::BottomRightCorner,Qt::BottomDockWidgetArea);
     m_layoutTimer.setSingleShot(true);m_layoutTimer.setInterval(120);
-    connect(&m_layoutTimer,&QTimer::timeout,this,&TestWindow::SaveLayout);
+    connect(&m_layoutTimer,&QTimer::timeout,this,[this]{SaveLayout();});
     BuildTopBar();
     BuildViewGrid();
     BuildSceneDock();
@@ -2009,23 +2009,93 @@ void TestWindow::AppendLog(const QString& message,const QString& module)
         for(int i=7;i<previous.size();++i)QFile::remove(previous[i].absoluteFilePath());
         m_log.setFileName(directory.filePath("QtFeatureWorkbench-"+QLocale::c().toString(QDateTime::currentDateTime(),"yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+".txt"));
     }
+    const auto timestamp=QLocale::c().toString(QDateTime::currentDateTime(),"[yyyy-MM-dd HH:mm:ss.zzz] ");
+    const auto lines=message.split(QRegularExpression("[\\r\\n]+"),QString::SkipEmptyParts);
+    std::vector<QByteArray> batch;
+    batch.reserve(static_cast<std::size_t>(lines.size()));
+    for(const auto& line:lines)
+        batch.push_back((timestamp+"["+module.simplified()+"] "+line+"\n").toUtf8());
+    if(batch.empty()) return;
+    bool writeSynchronously=false,startWriter=false;
+    {
+        // UI 线程只入队；实际写盘由后台线程按批完成，避免逐条 flush 阻塞交互。
+        const std::lock_guard<std::mutex> lock(m_logMutex);
+        writeSynchronously=m_logWriterStop;
+        if(!writeSynchronously) {
+            if(!m_logWriterRunning){m_logWriterRunning=true;startWriter=true;}
+            for(auto& bytes:batch)m_logQueue.push_back(std::move(bytes));
+        }
+    }
+    if(startWriter)StartLogWriter();
+    if(writeSynchronously)WriteLogBatch(std::move(batch));
+    else m_logCondition.notify_one();
+    QString failure;
+    {
+        const std::lock_guard<std::mutex> lock(m_logMutex);
+        if(!m_logFailure.isEmpty()&&!m_logFailureReported){m_logFailureReported=true;failure=m_logFailure;}
+    }
+    if(!failure.isEmpty())ShowMessage(failure,"error");
+}
+void TestWindow::StartLogWriter()
+{
+    m_logWriter=std::thread([this] {
+        for(;;) {
+            std::vector<QByteArray> batch;
+            {
+                std::unique_lock<std::mutex> lock(m_logMutex);
+                // 短延时合并同批日志，减少写盘次数；停止时立即处理剩余队列。
+                m_logCondition.wait_for(lock,std::chrono::milliseconds(50),[this] {return m_logWriterStop||!m_logQueue.empty();});
+                if(m_logQueue.empty()&&m_logWriterStop)break;
+                batch.swap(m_logQueue);
+            }
+            if(!batch.empty())WriteLogBatch(std::move(batch));
+        }
+        std::vector<QByteArray> remaining;
+        {
+            const std::lock_guard<std::mutex> lock(m_logMutex);
+            remaining.swap(m_logQueue);
+            m_logWriterRunning=false;
+        }
+        if(!remaining.empty())WriteLogBatch(std::move(remaining));
+    });
+}
+void TestWindow::StopLogWriter()
+{
+    {
+        const std::lock_guard<std::mutex> lock(m_logMutex);
+        m_logWriterStop=true;
+    }
+    m_logCondition.notify_all();
+    if(m_logWriter.joinable())m_logWriter.join();
+    m_logWriterRunning=false;
+}
+void TestWindow::WriteLogBatch(std::vector<QByteArray> batch)
+{
     const auto logBytes=m_log.isOpen()?m_log.size():QFileInfo(m_log.fileName()).size();
     if(logBytes>=4*1024*1024) {
         m_log.close();const auto previous=m_log.fileName()+".previous.txt";
         if((QFile::exists(previous) && !QFile::remove(previous)) || !QFile::rename(m_log.fileName(),previous)) {
-            ShowMessage("日志轮转失败，当前日志已保留；请检查程序目录权限或文件占用。","error");return;
+            const std::lock_guard<std::mutex> lock(m_logMutex);
+            m_logFailure="日志轮转失败，当前日志已保留；请检查日志目录权限或文件占用。";
+            return;
         }
     }
     if(!m_log.isOpen() && !m_log.open(QIODevice::WriteOnly|QIODevice::Append)) {
-        m_logFailure="无法写入会话日志："+m_log.errorString();ShowMessage(m_logFailure,"error");return;
+        const std::lock_guard<std::mutex> lock(m_logMutex);
+        m_logFailure="无法写入会话日志："+m_log.errorString();
+        return;
     }
-    const auto timestamp=QLocale::c().toString(QDateTime::currentDateTime(),"[yyyy-MM-dd HH:mm:ss.zzz] ");
-    const auto lines=message.split(QRegularExpression("[\\r\\n]+"),QString::SkipEmptyParts);
-    for(const auto& line:lines) {
-        const auto bytes=(timestamp+"["+module.simplified()+"] "+line+"\n").toUtf8();
-        if(m_log.write(bytes)!=bytes.size()){m_logFailure="日志写入失败："+m_log.errorString();ShowMessage(m_logFailure,"error");return;}
+    for(const auto& bytes:batch) {
+        if(m_log.write(bytes)!=bytes.size()) {
+            const std::lock_guard<std::mutex> lock(m_logMutex);
+            m_logFailure="日志写入失败："+m_log.errorString();
+            return;
+        }
     }
-    if(!m_log.flush()){m_logFailure="日志保存失败："+m_log.errorString();ShowMessage(m_logFailure,"error");}
+    if(!m_log.flush()) {
+        const std::lock_guard<std::mutex> lock(m_logMutex);
+        m_logFailure="日志保存失败："+m_log.errorString();
+    }
 }
 void TestWindow::ShowMessage(const QString& message, const char* tone)
 {
@@ -2271,16 +2341,53 @@ void TestWindow::SetColumnVisible(int column,bool visible)
     dock->setVisible(visible);if(visible)dock->raise();
     if(!m_restoringLayout)SaveLayout();
 }
-void TestWindow::SaveLayout()
+void TestWindow::SaveLayout(bool syncNow)
 {
     if(m_restoringLayout||!m_layoutReady||!m_isReady)return;
+    const auto state=saveState(2);
+    const auto geometry=saveGeometry();
+    QString module;
+    if(auto* page=ActivePage())module=page->GetPageId();
+    else if(m_pages->currentWidget()==m_resultsPage)module="results";
+    const int locked=m_lockAction?(m_lockAction->isChecked()?1:0):-1;
+    const auto previousState=m_savedLayoutState,previousGeometry=m_savedLayoutGeometry;
+    const auto previousModule=m_savedLayoutModule;const int previousLocked=m_savedLayoutLocked;
+    const bool changed=!m_hasSavedLayout||state!=previousState||geometry!=previousGeometry
+        ||module!=previousModule||locked!=previousLocked;
+    // 内容未变化时完全不构造 QSettings、不写盘（空载关闭的常见路径）。
+    if(!changed)return;
+    const bool first=!m_hasSavedLayout;
+    m_savedLayoutState=state;m_savedLayoutGeometry=geometry;
+    m_savedLayoutModule=module;m_savedLayoutLocked=locked;m_hasSavedLayout=true;
+    if(!syncNow) {
+        // 关闭路径：窗口已隐藏，交给后台线程写盘，避免在 closeEvent 内同步 sync。
+        const auto path=GetLayoutPath();
+        std::thread([path,state,geometry,module,locked,first] {
+            static std::mutex writeMutex;
+            const std::lock_guard<std::mutex> lock(writeMutex);
+            QSettings preferences(path,QSettings::IniFormat);
+            if(first)preferences.remove("layout");
+            preferences.setValue("docks/schema",2);
+            preferences.setValue("docks/state",state);
+            preferences.setValue("docks/geometry",geometry);
+            preferences.setValue("docks/module",module);
+            preferences.setValue("docks/locked",locked!=0);
+            preferences.sync();
+        }).detach();
+        return;
+    }
     QSettings preferences(GetLayoutPath(),QSettings::IniFormat);
-    preferences.remove("layout");preferences.setValue("docks/schema",2);preferences.setValue("docks/state",saveState(2));preferences.setValue("docks/geometry",saveGeometry());
-    if(auto* page=ActivePage())preferences.setValue("docks/module",page->GetPageId());
-    else if(m_pages->currentWidget()==m_resultsPage)preferences.setValue("docks/module","results");
-    if(m_lockAction)preferences.setValue("docks/locked",m_lockAction->isChecked());
+    if(first)preferences.remove("layout");
+    if(first||state!=previousState)preferences.setValue("docks/state",state);
+    preferences.setValue("docks/schema",2);
+    if(first||geometry!=previousGeometry)preferences.setValue("docks/geometry",geometry);
+    if(first||module!=previousModule)preferences.setValue("docks/module",module);
+    if(first||locked!=previousLocked)preferences.setValue("docks/locked",locked!=0);
     preferences.sync();
-    if(preferences.status()!=QSettings::NoError&&!m_settingsFailureReported){m_settingsFailureReported=true;AppendLog("布局无法保存，请检查配置位置的写入权限。");ShowMessage("布局无法保存，请检查配置位置的写入权限。","warning");}
+    if(preferences.status()!=QSettings::NoError) {
+        m_hasSavedLayout=false;
+        if(!m_settingsFailureReported){m_settingsFailureReported=true;AppendLog("布局无法保存，请检查配置位置的写入权限。");ShowMessage("布局无法保存，请检查配置位置的写入权限。","warning");}
+    }
 }
 void TestWindow::RestoreLayout()
 {
@@ -4016,6 +4123,7 @@ bool TestWindow::ApplyState(const QString& state)
 }
 TestWindow::~TestWindow()
 {
+    StopLogWriter();
     SaveLayout();
     m_isClosing = true;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
@@ -4206,7 +4314,7 @@ bool TestWindow::StopSession()
     StopStageTiming totalTiming("StopSession.Total");
     m_responseStep="Session.Stop";
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
-    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); SaveLayout(); }m_layoutTimer.stop();
+    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(false); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
     { StopStageTiming timing("StopSession.WorkflowStop"); m_workflow.Stop(); }
     { StopStageTiming timing("StopSession.PumpStop"); m_pump.Stop(); }
@@ -4235,6 +4343,7 @@ bool TestWindow::StopSession()
         m_views[index].widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
     }
     { StopStageTiming timing("StopSession.Done"); if (m_isReady) AppendLog("测试会话已停止。"); }
+    { StopStageTiming timing("StopSession.LogFlush"); StopLogWriter(); }
     m_isReady = false;m_renderMode->setEnabled(false);
     SampleResponse();m_responseTimer.stop();
     return true;
