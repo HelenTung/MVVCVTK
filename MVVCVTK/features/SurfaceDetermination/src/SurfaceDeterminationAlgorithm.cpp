@@ -1051,8 +1051,30 @@ TopologyMetrics GetTopologyMetrics(const PointArray& points,const TriangleArray&
     return metrics;
 }
 
+// 组件顺序的内存排序峰值是两份 64 位键（键 + 基数排序暂存 = 16 B/三角形），排序后保留 8 B/三角形。
+// 只在可用物理内存与“剩余工作上限”都允许时驻留；不足时退回文件后备路径，两条路径全序一致。
+bool GetFitsMemoryComponentOrder(const std::size_t count, const std::uint64_t availableBytes,
+                                 const WorkLimit remainingBudget)
+{
+    if (count == 0) return true;
+    if (count > SIZE_MAX / (2U * sizeof(std::uint64_t))) return false;
+    const auto peakBytes = std::uint64_t(count) * 2U * std::uint64_t(sizeof(std::uint64_t));
+    if (availableBytes / 8U < peakBytes) return false;
+    const auto remaining = remainingBudget.GetValue();
+    return !remaining || peakBytes <= std::uint64_t(*remaining);
+}
+
+std::uint64_t GetAvailablePhysicalBytes()
+{
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    return GlobalMemoryStatusEx(&memory) ? memory.ullAvailPhys : 0;
+}
+
 ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<Triangle>& triangles,
-                             const double voxelVolume,const SurfaceCancelCheck& cancelled={})
+                             const double voxelVolume,const SurfaceCancelCheck& cancelled={},
+                             const std::uint64_t packedOrderAvailableBytes=0,
+                             const WorkLimit remainingBudget={})
 {
     std::size_t cancellationBatch=0;
     const auto checkpoint=[&]{if(cancelled && cancelled())throw SurfaceCancelled{};};
@@ -1063,20 +1085,51 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         sets.SetJoined(triangle.vertices[1],triangle.vertices[2]);
     }
     struct RootTriangle final {std::uint32_t root=0;std::uint64_t index=0;};
-    PagedArray<RootTriangle> order;order.reserve(triangles.size());
-    for(std::size_t i=0;i<triangles.size();++i){CheckCancellation(cancellationBatch,cancelled);order.push_back({sets.GetRoot(triangles[i].vertices[0]),i});}
-    // 根编号与原三角形序号共同决定顺序，组件内的浮点累加次序不变。
-    SortPagedArray(order,[](const RootTriangle& a,const RootTriangle& b){return a.root<b.root || (a.root==b.root && a.index<b.index);},checkpoint);
+    // 根编号与三角形序号打包成 64 位键（根在高 32 位）后排序：(root,index) 全序与逐位结果不变。
+    // 可用内存不足或分配失败时退回文件后备路径，两条路径输出一致。
+    PagedArray<RootTriangle> order;
+    std::vector<std::uint64_t> packed;
+    bool packedOrder=false;
+    if(triangles.size()<=UINT32_MAX &&
+        GetFitsMemoryComponentOrder(triangles.size(),
+            packedOrderAvailableBytes?packedOrderAvailableBytes:GetAvailablePhysicalBytes(),
+            remainingBudget)) {
+        try {
+            packed.resize(triangles.size());
+            for(std::size_t i=0;i<triangles.size();++i){
+                CheckCancellation(cancellationBatch,cancelled);
+                packed[i]=(std::uint64_t(sets.GetRoot(triangles[i].vertices[0]))<<32U)|std::uint64_t(i);
+            }
+            SortPackedEdgeKeys(packed,cancelled);
+            packedOrder=true;
+        } catch(const std::bad_alloc&) {
+            // 与临时 buffer 交换后立即释放；只 clear/shrink 不保证峰值内存回收。
+            std::vector<std::uint64_t>().swap(packed);
+        }
+    }
+    if(!packedOrder) {
+        order.reserve(triangles.size());
+        for(std::size_t i=0;i<triangles.size();++i){CheckCancellation(cancellationBatch,cancelled);order.push_back({sets.GetRoot(triangles[i].vertices[0]),i});}
+        // 根编号与原三角形序号共同决定顺序，组件内的浮点累加次序不变。
+        SortPagedArray(order,[](const RootTriangle& a,const RootTriangle& b){return a.root<b.root || (a.root==b.root && a.index<b.index);},checkpoint);
+    }
+    const auto orderSize=packedOrder?packed.size():order.size();
+    const auto rootAt=[&](const std::size_t position) {
+        return packedOrder?static_cast<std::uint32_t>(packed[position]>>32U):order[position].root;
+    };
+    const auto faceAt=[&](const std::size_t position) {
+        return packedOrder?static_cast<std::size_t>(packed[position]&UINT64_C(0xffffffff)):static_cast<std::size_t>(order[position].index);
+    };
     auto localIds=sets.ReleaseParents();auto seen=sets.ReleaseRanks();
     for(auto& marker:seen){CheckCancellation(cancellationBatch,cancelled);marker=0;}
     ComponentSet components;components.triangleStore->reserve(triangles.size());
-    for(std::size_t first=0;first<order.size();){
+    for(std::size_t first=0;first<orderSize;){
         auto end=first+1;
-        while(end<order.size() && order[end].root==order[first].root){CheckCancellation(cancellationBatch,cancelled);++end;}
+        while(end<orderSize && rootAt(end)==rootAt(first)){CheckCancellation(cancellationBatch,cancelled);++end;}
         PagedArray<std::uint32_t> ids;
         for(auto i=first;i<end;++i){
             CheckCancellation(cancellationBatch,cancelled);
-            for(auto id:triangles[std::size_t(order[i].index)].vertices)if(!seen[id]){seen[id]=1;ids.push_back(id);}
+            for(auto id:triangles[faceAt(i)].vertices)if(!seen[id]){seen[id]=1;ids.push_back(id);}
         }
         SortPagedArray(ids,std::less<std::uint32_t>{},checkpoint);
         MeshComponent component;
@@ -1090,7 +1143,7 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         component.triangles={components.triangleStore.get(),components.triangleStore->size(),end-first};
         for(auto i=first;i<end;++i){
             CheckCancellation(cancellationBatch,cancelled);
-            auto triangle=triangles[std::size_t(order[i].index)];
+            auto triangle=triangles[faceAt(i)];
             for(auto& id:triangle.vertices)id=localIds[id];
             components.triangleStore->push_back(triangle);
         }
@@ -1809,7 +1862,8 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                                         const WorkLimit maxWorkingBytes,
                                         const SurfaceCancelCheck &getCancelled,
                                         const SurfaceProgressCallback &onProgress,
-                                        const SurfaceAlgorithmInputs &inputs)
+                                        const SurfaceAlgorithmInputs &inputs,
+                                        const std::uint64_t availableBytesForComponentOrder)
 {
     SurfaceAlgorithmResult result;
     std::optional<std::pair<SurfaceBackendCalibrationCache::Key,SurfaceBackendCalibration>> completedCalibration;
@@ -1961,7 +2015,10 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         SendProgress(onProgress, SurfaceDeterminationStage::SubvoxelRefinement,
                      .1 + .8 * (pairIndex + .25) / pairCount);
         auto components =
-            BuildComponents(meshPoints, meshTriangles, volume.geometry.voxelVolume, getCancelled);
+            BuildComponents(meshPoints, meshTriangles, volume.geometry.voxelVolume, getCancelled,
+                availableBytesForComponentOrder,
+                // 与现有工作量估算同一口径：组件排序的峰值内存占用剩余工作上限。
+                maxWorkingBytes - result.requiredBytes);
         result.componentsMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         [[maybe_unused]] const auto meshTriangleLogicalBytes=meshTriangles.size()*sizeof(Triangle);
         PagedArray<Triangle>().swap(meshTriangles);
@@ -2560,11 +2617,13 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
 SurfaceAlgorithmResult SurfaceDeterminationAlgorithm::BuildSurface(
     const VtkImageGridSnapshot &source, const SurfaceDeterminationStartParams &params,
     const WorkLimit maxWorkingBytes, const SurfaceCancelCheck &getCancelled,
-    const SurfaceProgressCallback &onProgress, const SurfaceAlgorithmInputs &inputs)
+    const SurfaceProgressCallback &onProgress, const SurfaceAlgorithmInputs &inputs,
+    const std::uint64_t availableBytesForComponentOrder)
 {
     try {
         if(inputs.parent)return SelectParentSurface(source,params,maxWorkingBytes,getCancelled,inputs);
-        return BuildSurfaceImpl(source, params, maxWorkingBytes, getCancelled, onProgress, inputs);
+        return BuildSurfaceImpl(source, params, maxWorkingBytes, getCancelled, onProgress, inputs,
+            availableBytesForComponentOrder);
     }
     catch (const SurfaceCancelled &)
     {

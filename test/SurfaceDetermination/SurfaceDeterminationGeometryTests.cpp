@@ -576,6 +576,55 @@ void TestPreparedGeometryPathsAgree(Checks& checks)
     checks.Get(SameDisplay(lazy->display, materialized->display),
         "prepared display polydata is bit-identical");
 }
+// 组件顺序的两条路径（内存基数排序 / 文件后备归并）必须逐位一致。
+void TestComponentOrderFallbackMatches(Checks& checks)
+{
+    constexpr double radius = 18.0;
+    const auto source = BuildSnapshot(
+        { 64, 64, 64 }, { 1, 1, 1 }, { 0, 0, 0 },
+        { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, VTK_FLOAT,
+        [radius](const Point3& point) {
+            const double dx = point[0] - 31.5;
+            const double dy = point[1] - 31.5;
+            const double dz = point[2] - 31.5;
+            return GetSmoothInside(std::sqrt(dx * dx + dy * dy + dz * dz) - radius);
+        });
+    const auto memory = Build(source, GetParams());
+    // 阈值 1 字节强制文件后备路径；两条路径的全序相同，结果逐位一致。
+    const auto file = SurfaceDeterminationAlgorithm::BuildSurface(
+        source, GetParams(), 128U * 1024U * 1024U, [] { return false; }, {}, {}, 1U);
+    bool same = memory.status == SurfaceResultStatus::Succeeded
+        && file.status == memory.status
+        && memory.points.size() == file.points.size()
+        && memory.triangleIndices.size() == file.triangleIndices.size()
+        && memory.objects.size() == file.objects.size();
+    for (std::size_t i = 0; same && i < memory.triangleIndices.size(); ++i)
+        same = memory.triangleIndices[i] == file.triangleIndices[i];
+    for (std::size_t i = 0; same && i < memory.points.size(); ++i) {
+        const auto& left = memory.points[i];
+        const auto& right = file.points[i];
+        same = std::memcmp(left.positionModel.data(), right.positionModel.data(),
+                   sizeof(left.positionModel)) == 0
+            && std::memcmp(left.normalModel.data(), right.normalModel.data(),
+                   sizeof(left.normalModel)) == 0
+            && left.flags == right.flags && left.objectIndex == right.objectIndex
+            && left.interfaceIndex == right.interfaceIndex;
+    }
+    for (std::size_t i = 0; same && i < memory.objects.size(); ++i) {
+        const auto& left = memory.objects[i];
+        const auto& right = file.objects[i];
+        same = left.firstPoint == right.firstPoint && left.pointCount == right.pointCount
+            && left.firstTriangle == right.firstTriangle
+            && left.triangleCount == right.triangleCount
+            && left.volumeValidity == right.volumeValidity
+            && left.volumeModelUnit3 == right.volumeModelUnit3
+            && left.voxelVolumeModelUnit3 == right.voxelVolumeModelUnit3;
+    }
+    checks.Get(same,
+        "component order memory and file fallback paths publish identical surfaces");
+    std::cout << "COMPONENT_ORDER_TIMING memoryMs=" << memory.componentsMs
+              << " fileMs=" << file.componentsMs << std::endl;
+}
 
 } // namespace
 
@@ -589,5 +638,6 @@ int GetSurfaceGeometryFailCount()
     TestRoiAndInvalidGeometry(checks);
     TestDirectionExtentAndDeterminism(checks);
     TestPreparedGeometryPathsAgree(checks);
+    TestComponentOrderFallbackMatches(checks);
     return checks.failureCount;
 }
