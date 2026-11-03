@@ -16,7 +16,10 @@
 #include <vtkRenderer.h>
 #include <vtkWeakPointer.h>
 #include <functional>
+#include <array>
 #include <climits>
+#include <cmath>
+#include <cstdint>
 #include <optional>
 #include <thread>
 #include <cassert>
@@ -68,7 +71,7 @@ public:
         SetObjectRange({});m_firstFace=0;m_endFace=UINT64_MAX;
         m_cache=std::move(cache);m_cacheTarget=cacheTarget;m_requestFrame=std::move(requestFrame);m_sliceNormal=std::move(sliceNormal);
         if(m_sliceNormal)m_cache=std::make_shared<SpatialMeshCache>(m_cache->GetSourceOwner(),m_cache->GetQueue(),m_cacheTarget,SpatialMeshCache::Decorate{},true);
-        m_mapper->SetInputDataObject(m_blocks);m_dirty=true;m_planeDirty=true;m_cameraTime=0;m_cacheRevision=0;
+        m_mapper->SetInputDataObject(m_blocks);m_dirty=true;m_planeDirty=true;m_cameraTime=0;m_cacheRevision=0;m_sectionTag=0;m_section={};
         m_blocks->Initialize();m_current.clear();m_styles.clear();m_tickets.clear();m_visible.clear();m_progress={};m_progress.isComplete=false;
     }
     void SetRange(std::uint64_t firstFace=0,std::uint64_t endFace=UINT64_MAX)
@@ -148,23 +151,16 @@ public:
         if(m_dirty||cameraTime!=m_cameraTime||aspect!=m_aspect) {
             const bool recut=m_sliceNormal&&m_planeDirty;
             std::optional<std::array<double,4>> section;
+            std::uint64_t sectionTag=0;
             if(m_sliceNormal) {
                 vtkNew<vtkPlane> plane;
                 if(!SliceContourPlane::SetPlane(*plane,m_state.cursor,*m_sliceNormal,m_state.modelToWorld))throw std::invalid_argument("Display transform is singular.");
                 const std::array<double,3> origin{plane->GetOrigin()[0],plane->GetOrigin()[1],plane->GetOrigin()[2]};
                 const std::array<double,3> normal{plane->GetNormal()[0],plane->GetNormal()[1],plane->GetNormal()[2]};
                 section=std::array<double,4>{normal[0],normal[1],normal[2],-(normal[0]*origin[0]+normal[1]*origin[1]+normal[2]*origin[2])};
-                if(m_planeDirty) {
-                    m_cache->SetDecoration([origin,normal](vtkPolyData& mesh,const auto&,const auto& cancel){
-                        if(cancel())throw std::runtime_error("Slice display cancelled.");
-                        vtkNew<vtkPlane> cutPlane;cutPlane->SetOrigin(origin.data());cutPlane->SetNormal(normal.data());
-                        // 保留 vtkCutter：它把源单元数据（含全局正式面 ID）带到截线单元上，
-                        // 选中/统计/报告依赖该映射；替换切割器会丢 ID。
-                        vtkNew<vtkCutter> cutter;cutter->SetCutFunction(cutPlane);cutter->GenerateTrianglesOff();cutter->SetInputData(&mesh);cutter->Update();
-                        if(cancel())throw std::runtime_error("Slice display cancelled.");
-                        mesh.ShallowCopy(cutter->GetOutput());
-                    },false);
-                }
+                // 键 = 表面修订（缓存生命周期内固定）+ 切片轴与层号（由切面唯一确定）；
+                // 同一位置的截线在批次条目内复用，切换回旧位置不再重读、重切。
+                sectionTag=SectionTag(*section);m_section=*section;m_sectionTag=sectionTag;
             }
             double world[24];m_renderer->GetActiveCamera()->GetFrustumPlanes(aspect,world);
             SpatialMeshSource::Planes model{};
@@ -191,7 +187,7 @@ public:
             // 完成块只做 SetBlock，代价远低于一次绘制；批量挂接让切片切换在少量帧内追平，
             // 读取请求仍受读取队列容量限制（队列满时按暂缓处理，不丢弃条目）。
             if(adopted==64||requests==32)continue;
-            ++requests;const auto read=m_cache->Get({m_visible[i],m_firstFace,m_endFace},m_current[i]);m_tickets[i]=read.ticket;
+            ++requests;const auto read=m_cache->Get({m_visible[i],m_firstFace,m_endFace},m_sectionTag,m_section,m_current[i]);m_tickets[i]=read.ticket;
             if(!read.error.empty()){m_progress.hasFailure=true;m_progress.message=read.error;}
             if(read.mesh) {
                 m_current[i]=read.mesh;m_styles[i]=read.styleVersion;m_tickets[i].reset();m_blocks->SetBlock(static_cast<unsigned>(i),read.mesh);++adopted;++m_progress.loaded;changed=true;
@@ -215,6 +211,16 @@ public:
         return static_cast<std::uint64_t>(ids->GetValue(cell));
     }
 private:
+    // 切面 -> 稳定键：模型坐标量化到 1e-6（远小于体素），同一层号每次得到同一键。
+    static std::uint64_t SectionTag(const std::array<double,4>& section)
+    {
+        std::uint64_t hash=1469598103934665603ull;
+        for(const double value:section) {
+            const auto quantized=static_cast<std::int64_t>(std::llround(value*1e6));
+            hash=(hash^static_cast<std::uint64_t>(quantized))*1099511628211ull;
+        }
+        return hash?hash:1;
+    }
     void SetFailure(const std::string& error){m_blocks->Initialize();m_current.clear();m_styles.clear();m_tickets.clear();m_visible.clear();m_progress.isComplete=false;m_progress.hasFailure=true;m_progress.message=error;}
     vtkSmartPointer<vtkActor> m_actor;
     vtkSmartPointer<vtkCompositePolyDataMapper> m_mapper;
@@ -235,6 +241,8 @@ private:
     std::vector<std::uint64_t> m_styles;
     std::vector<std::shared_ptr<const void>> m_tickets;
     std::uint64_t m_cacheRevision=0,m_firstFace=0,m_endFace=UINT64_MAX;
+    std::uint64_t m_sectionTag=0;
+    std::array<double,4> m_section{};
     std::size_t m_cacheTarget=128;
     bool m_dirty=true,m_planeDirty=true,m_failedRefresh=false,m_isIsolated=false;
     Progress m_progress;

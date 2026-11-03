@@ -162,9 +162,15 @@ int main(int argc,char** argv)
         Require(view.GetProgress().isComplete&&view.GetProgress().requested==1&&contour&&contour->GetNumberOfLines()==Source::facesPerBatch,"slice worker reads and cuts only plane-intersecting spatial batches");
         auto* ids=vtkIdTypeArray::SafeDownCast(contour->GetCellData()->GetArray(Source::faceIds));
         Require(ids&&ids->GetValue(0)>=Source::facesPerBatch&&ids->GetValue(ids->GetNumberOfValues()-1)<2*Source::facesPerBatch,"slice cutting preserves global formal face IDs");
+        auto* firstContour=contour;
         slice.cursor={5.5,0,0};view.SetState(slice);view.Refresh();Require(view.GetProgress().loaded==0&&view.GetBlocks()->GetNumberOfBlocks()==0,"new slice outside the current frustum cannot show contours from the old plane");
         camera->SetPosition(5.5,.5,10);camera->SetFocalPoint(5.5,.5,0);view.Refresh();Work(queue);view.Refresh();
         contour=vtkPolyData::SafeDownCast(view.GetBlocks()->GetBlock(0));Require(contour&&contour->GetBounds()[0]>5,"new slice is delivered from the same formal result");
+        // 回到旧切片位置：截线从位置缓存直接取回，不重读批次也不重切。
+        slice.cursor={.5,0,0};view.SetState(slice);camera->SetPosition(0,.5,10);camera->SetFocalPoint(0,.5,0);view.Refresh();
+        auto* revisited=vtkPolyData::SafeDownCast(view.GetBlocks()->GetBlock(0));
+        Require(view.GetProgress().isComplete&&revisited==firstContour,
+            "returning to a previous slice reuses the cached cut without rereading or recutting");
         FeatureOverlayState singular;singular.modelToWorld.fill(0);view.SetState(singular);view.Refresh();
         Require(view.GetProgress().hasFailure&&!view.GetProgress().isComplete&&source->GetMesh().GetValid(),"display transform failure stays inside the display boundary and preserves formal data");
         Require(!view.Refresh(),"unchanged failed display does not continuously resubmit or redraw");
