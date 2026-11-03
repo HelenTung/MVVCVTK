@@ -91,6 +91,8 @@ struct AppViewUpdate final {
     std::optional<bool> isDenoiseOn;
     std::optional<AppVisibilityUpdate> visibility;
     std::optional<RulerParams> ruler;
+    // 视图重置：除窗宽窗位回 Auto 外，把传递函数恢复为按当前数据计算的默认节点。
+    bool resetTransfer = false;
 };
 
 struct AppViewState final {

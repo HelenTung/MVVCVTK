@@ -1,4 +1,5 @@
 #include "AppRuntime.h"
+#include "Data/DataPayloads.h"
 #include <vtkDataArray.h>
 #include <vtkImageData.h>
 #include <vtkPointData.h>
@@ -169,6 +170,22 @@ std::optional<RobustScalarRange> GetRobustScalarRange(vtkImageData* image)
         }
     }
     return range;
+}
+
+// 同一来源（相同 URI）视为“同一数据重新加载”；换 URI 视为换源/新数据。
+bool GetSameSource(
+    const VtkRenderInputSnapshot& left,
+    const VtkRenderInputSnapshot& right)
+{
+    if (!left || !right || !left->data || !right->data) return false;
+    const auto* leftPayload = dynamic_cast<const ImageGrid3DPayload*>(
+        left->data->payload.get());
+    const auto* rightPayload = dynamic_cast<const ImageGrid3DPayload*>(
+        right->data->payload.get());
+    if (!leftPayload || !rightPayload) return false;
+    const auto& leftUri = leftPayload->GetMetadata().source.uri;
+    const auto& rightUri = rightPayload->GetMetadata().source.uri;
+    return !leftUri.empty() && leftUri == rightUri;
 }
 } // namespace
 
@@ -1247,6 +1264,13 @@ bool AppRuntime::ResetTransfer(
     return m_viewState
         && (isEmpty || GetVolumeTransferValid(function))
         && m_viewState->ResetTransfer(function);
+}
+
+bool AppRuntime::ResetTransferToDefault()
+{
+    if (!m_viewState || !m_renderSnapshot) return false;
+    const auto function = GetDefaultVolumeTransfer(m_renderSnapshot);
+    return function && m_viewState->ResetTransfer(*function);
 }
 
 VolumeTransferFunction AppRuntime::GetVolumeTransferFunction() const
@@ -2962,7 +2986,11 @@ DataStageStatus AppRuntime::StartDataStage(
         !stage.nextParams.volumeTransferFunction.colorNodes.empty();
     const bool hasOpacityTransfer =
         !stage.nextParams.volumeTransferFunction.opacityNodes.empty();
-    if (m_viewState->GetTransferAuto()) {
+    // 换源/新数据时要算出新数据的默认节点（提交后据此重置来源）；同一来源且
+    // 用户已修改过时保持用户节点，不重复计算。
+    const bool isSameSource = m_autoDisplayDefaults
+        && GetSameSource(m_autoDisplayDefaults->snapshot, snapshot);
+    if (m_viewState->GetTransferAuto() || !isSameSource) {
         const auto function = GetDefaultVolumeTransfer(snapshot);
         if (!function) return finish(DataStageStatus::Failed);
         stage.nextParams.volumeTransferFunction = *function;
@@ -3390,10 +3418,21 @@ void AppRuntime::SetDataStageComplete(
             WindowFieldSource::Auto, WindowFieldSource::Auto);
     }
     if (m_dataStage->hasDefaultTransfer && m_viewState) {
-        // 自动值只在 Auto 意图仍有效时写回；加载期间到达的显式 TF
-        // 已经把来源切为 Explicit，不能被旧候选覆盖。
-        (void)m_viewState->SetAutoTransfer(
-            m_dataStage->nextParams.volumeTransferFunction);
+        // 换源/新数据：默认传递函数来源回到按数据计算，写入新数据的默认节点，
+        // 不再保留旧数据的手动节点；同一数据重新加载（同名来源）时仍按默认
+        // 来源写回，但用户改过的节点不会被覆盖（SetAutoTransfer 的内部判据）。
+        const bool isSameSource = m_autoDisplayDefaults
+            && GetSameSource(
+                m_autoDisplayDefaults->snapshot,
+                m_dataStage->nextSnapshot);
+        if (isSameSource) {
+            (void)m_viewState->SetAutoTransfer(
+                m_dataStage->nextParams.volumeTransferFunction);
+        }
+        else {
+            (void)m_viewState->ResetTransfer(
+                m_dataStage->nextParams.volumeTransferFunction);
+        }
     }
     const auto committed = m_dataStage->nextSnapshot;
     m_dataStage.reset();

@@ -81,6 +81,8 @@ public:
         const VolumeTransferFunction& function);
     bool ResetTransfer(
         const VolumeTransferFunction& function);
+    // 按当前输入重新计算默认传递函数并切回默认来源（视图“重置”使用）。
+    bool ResetTransferToDefault();
     VolumeTransferFunction GetVolumeTransferFunction() const;
     bool GetTransferAuto() const;
     void SetIsoThreshold(double val);

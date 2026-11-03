@@ -420,6 +420,10 @@ private:
                 *update.volumeTransferFunction)) {
             return false;
         }
+        if (update.resetTransfer
+            && !m_service->ResetTransferToDefault()) {
+            return false;
+        }
         if (update.isoThreshold) {
             m_service->SetIsoThreshold(*update.isoThreshold);
         }

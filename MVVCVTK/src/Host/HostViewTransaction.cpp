@@ -74,6 +74,8 @@ bool HostViewTransaction::ResetView() const
 
     AppViewUpdate viewUpdate;
     viewUpdate.windowLevelMode = WindowLevelMode::Auto;
+    // 视图重置同时把传递函数恢复为按当前数据计算的默认节点（不新增按钮）。
+    viewUpdate.resetTransfer = true;
     if (!m_view->SendViewUpdate(viewUpdate)) return false;
     const AppViewState nextState = m_view->GetViewState();
     if (nextState.revision <= oldState.revision) {
