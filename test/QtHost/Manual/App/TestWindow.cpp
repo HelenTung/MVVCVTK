@@ -7168,13 +7168,6 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
     const double cx = descriptor->origin[0] + (descriptor->dims[0] - 1) * 0.5 * descriptor->spacing[0];
     const double cy = descriptor->origin[1] + (descriptor->dims[1] - 1) * 0.5 * descriptor->spacing[1];
     const double cz = descriptor->origin[2] + (descriptor->dims[2] - 1) * 0.5 * descriptor->spacing[2];
-    const double editSpanX = (descriptor->dims[0] - 1) * descriptor->spacing[0];
-    const double editSpanY = (descriptor->dims[1] - 1) * descriptor->spacing[1];
-    const double editSpanZ = (descriptor->dims[2] - 1) * descriptor->spacing[2];
-    const double editRadius = std::max(descriptor->spacing[0],
-        std::min({editSpanX, editSpanY, editSpanZ}) * 0.05);
-    const double editHeight = std::max(descriptor->spacing[2], editSpanZ * 0.2);
-    const double editStep = descriptor->spacing[0] * 2.0;
     const double sx = (descriptor->dims[0] - 1) * descriptor->spacing[0];
     const double sy = (descriptor->dims[1] - 1) * descriptor->spacing[1];
     const double sz = (descriptor->dims[2] - 1) * descriptor->spacing[2];
@@ -7936,6 +7929,14 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     const double cx = descriptor->origin[0] + (descriptor->dims[0] - 1) * 0.5 * descriptor->spacing[0];
     const double cy = descriptor->origin[1] + (descriptor->dims[1] - 1) * 0.5 * descriptor->spacing[1];
     const double cz = descriptor->origin[2] + (descriptor->dims[2] - 1) * 0.5 * descriptor->spacing[2];
+    // 编辑钩子的几何全部按当前数据跨度与 spacing 推导，换数据/间距时保持相对位置。
+    const double editSpanX = (descriptor->dims[0] - 1) * descriptor->spacing[0];
+    const double editSpanY = (descriptor->dims[1] - 1) * descriptor->spacing[1];
+    const double editSpanZ = (descriptor->dims[2] - 1) * descriptor->spacing[2];
+    const double editRadius = std::max(descriptor->spacing[0],
+        std::min({editSpanX, editSpanY, editSpanZ}) * 0.05);
+    const double editHeight = std::max(descriptor->spacing[2], editSpanZ * 0.2);
+    const double editStep = descriptor->spacing[0] * 2.0;
     note(QString("DATA dims=%1,%2,%3 spacing=%4,%5,%6 center=%7,%8,%9")
         .arg(descriptor->dims[0]).arg(descriptor->dims[1]).arg(descriptor->dims[2])
         .arg(QString::number(descriptor->spacing[0], 'g', 8)).arg(QString::number(descriptor->spacing[1], 'g', 8))
@@ -8052,8 +8053,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     pump(300);
     pickReference("roi-morph-input", GetRefText(sphereA->revision));
     pump(400);
-    const auto dilateRoi = runOperation("morph-dilate", QStringLiteral("ROI膨胀1"), "morphology", {}, "dilate", "0.1");
-    const auto erodeRoi = runOperation("morph-erode", QStringLiteral("ROI腐蚀1"), "morphology", {}, "erode", "0.1");
+    const auto morphRadius = QString::number(editStep * 0.5, 'g', 8);
+    const auto dilateRoi = runOperation("morph-dilate", QStringLiteral("ROI膨胀1"), "morphology", {}, "dilate", morphRadius);
+    const auto erodeRoi = runOperation("morph-erode", QStringLiteral("ROI腐蚀1"), "morphology", {}, "erode", morphRadius);
 
     // 5. 体积方向核对：同一采样网格上的成员计数。
     const auto sampleA = logSample("INPUT_A", *sphereA);
