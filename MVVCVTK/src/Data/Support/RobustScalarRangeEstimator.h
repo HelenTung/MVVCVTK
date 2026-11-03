@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -95,11 +96,17 @@ template <class ReadValue>
 std::optional<RobustScalarRange> EstimateRobustScalarRange(
     const std::size_t count,
     ReadValue&& readValue,
-    const std::function<bool()>& isCancelled = {})
+    const std::function<bool()>& isCancelled = {},
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::time_point::max())
 {
     if (count == 0) return std::nullopt;
-    const auto stopped = [&isCancelled] {
-        return isCancelled && isCancelled();
+    const auto hasDeadline =
+        deadline != std::chrono::steady_clock::time_point::max();
+    const auto stopped = [&isCancelled, hasDeadline, deadline] {
+        if (isCancelled && isCancelled()) return true;
+        return hasDeadline
+            && std::chrono::steady_clock::now() >= deadline;
     };
     constexpr std::size_t cancelCheckInterval = 65536;
     const std::size_t stride = std::max<std::size_t>(1, count / 2000000);
@@ -204,5 +211,8 @@ std::optional<RobustScalarRange> EstimateRobustScalarRange(
             range.hasNoiseBand = true;
         }
     }
+    // 最终写入结果前再核对墙钟期限：超时不得把结果当作成功统计返回。
+    if (hasDeadline && std::chrono::steady_clock::now() >= deadline)
+        return std::nullopt;
     return range;
 }

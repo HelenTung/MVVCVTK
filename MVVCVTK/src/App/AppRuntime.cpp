@@ -6,6 +6,7 @@
 #include <vtkPointData.h>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -3179,6 +3180,12 @@ AppRuntime::RobustRangeStart AppRuntime::StartRobustRangeEstimatorLocked(
         auto state = std::make_shared<RobustScalarRangeState>();
         RenderLaneWork work(
             [values, type, components, tupleCount, state](TaskStopToken stop) {
+                // 私有统计执行期限（ENGINEERING.core 10.3）：固定 30 s，从 worker
+                // 开始执行起算；排队由既有有界 lane 与停止治理，不改 TaskStopToken。
+                // 依据：700 全流程（含 4.76 GB 加载）实测 7.6 s，2M 采样 Release
+                // 亚秒级，30 s 是保守的固定上限且与数据量无关。
+                const auto deadline = std::chrono::steady_clock::now()
+                    + std::chrono::seconds(30);
                 const auto isStopped = [&] {
                     return stop.GetIsStopped()
                         || state->isCancelled.load(std::memory_order_acquire);
@@ -3188,13 +3195,18 @@ AppRuntime::RobustRangeStart AppRuntime::StartRobustRangeEstimatorLocked(
                 try {
                     if (!isStopped()) {
                         // 与提交路径同一抽样实现；只读取不可变载荷，不触碰 VTK 对象。
+                        // 超时在采样检查与最终写结果前各核一次，返回空结果。
                         result = EstimateRobustScalarRange(
                             tupleCount,
                             [&](const std::size_t index) {
                                 return ReadRobustScalarRangeValue(
                                     type, values->data(), index * components);
                             },
-                            isStopped);
+                            isStopped, deadline);
+                        if (!result && !isStopped()
+                            && std::chrono::steady_clock::now() >= deadline) {
+                            message = "robust range deadline";
+                        }
                     }
                 }
                 catch (const std::exception& error) {

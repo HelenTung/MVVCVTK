@@ -6,6 +6,7 @@
 #include "Data/DataManager.h"
 #include "Host/LoadCommitCoordinator.h"
 #include "Render/Support/BaseVisualStrategy.h"
+#include "../../MVVCVTK/src/Data/Support/RobustScalarRangeEstimator.h"
 
 #include <vtkCamera.h>
 #include <vtkImageData.h>
@@ -764,7 +765,31 @@ void TestExplicitAndInFlightOverride(int& failures)
     edit.volumeTransferFunction = RuntimeFixture::MakeExplicitTransferFunction();
     Check(pending.ports.app.view->SendViewUpdate(edit), "manual values update during peak computation", failures);
     pending.gate->Release();
-    Check(pending.WaitForPresentation(pendingSource->data->self)
+    // 显式值本来就满足，不能只等值立即返回；先确认 owner 已消费后台完成
+    // （自动默认值可读回 500）再驱动一个完整 tick，确保延迟应用/迟到的默认
+    // 值不会在断言之后才生效。
+    bool isPeakConsumed = false;
+    {
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            const auto before = pending.wake->GetGeneration();
+            (void)pending.ports.interaction.update->SendUpdates();
+            const auto state = pending.ports.app.view->GetViewState();
+            if (state.autoIsoThreshold && *state.autoIsoThreshold == 500.0) {
+                isPeakConsumed = true;
+                break;
+            }
+            if (Clock::now() >= deadline) break;
+            if (!pending.wake->WaitForChange(before, deadline)
+                && Clock::now() >= deadline) {
+                break;
+            }
+        }
+    }
+    if (isPeakConsumed)
+        (void)pending.ports.interaction.update->SendUpdates();
+    Check(isPeakConsumed
+        && pending.WaitForPresentation(pendingSource->data->self)
         && CheckAutomaticValues(pending, 321.0, 88.0, 44.0),
         "cancelled automatic result drains after an in-flight user edit", failures);
     const auto finalState = pending.ports.app.view->GetViewState();
@@ -822,6 +847,10 @@ void TestSuppliedAutoWindowAndSourceReset(int& failures)
         fixture.gate->Release();
         Check(fixture.WaitForPresentation(source->data->self),
             "supplied Auto case consumes the completed peak result", failures);
+        // 先等自动 ISO 真正应用 500，再读 supplied 的 WW/WC：owner 尚未消费
+        // 后台完成（延迟应用）时读到的是回退值，不能当作最终态断言。
+        Check(fixture.WaitForValues(source->data->self, 500.0, 77.0, 66.0),
+            "supplied Auto waits for the applied automatic ISO", failures);
         const auto after = fixture.ports.app.view->GetViewState();
         std::cout << "Auto supplied (" << (fromWorker ? "non-owner" : "owner")
             << "): accepted=" << before.windowLevel.windowWidth << ',' << before.windowLevel.windowCenter
@@ -939,6 +968,11 @@ void TestRejectedAutoWindowPreservesIntent(int& failures)
         "rejected compound update restores the previous window values", failures);
     fixture.gate->Release();
     Check(fixture.WaitForPresentation(source->data->self), "rejected Auto case drains peak completion", failures);
+    // 拒绝不得改变 Auto 来源；再等合法后台默认真正应用，而不是只等峰 future。
+    Check(fixture.ports.app.view->GetViewState().windowLevelMode == WindowLevelMode::Auto,
+        "rejected update keeps the Auto window source", failures);
+    Check(fixture.WaitForValues(source->data->self, 500.0, 1000.0 / (0.8 - 0.1), 500.0),
+        "rejected Auto waits for the applied automatic defaults", failures);
     const auto after = fixture.ports.app.view->GetViewState();
     std::cout << "Rejected Auto: completed=" << after.windowLevel.windowWidth << ','
         << after.windowLevel.windowCenter << '\n';
@@ -1750,6 +1784,34 @@ void TestDefaultCameraFollowsShortestAxis(int& failures)
         "default Z view keeps Y up", failures);
 }
 
+// 真正墙钟期限谓词：已过期不读数据返回空；未来期限与无期限结果逐项相同。
+void TestRobustRangeDeadline(int& failures)
+{
+    using Clock = std::chrono::steady_clock;
+    std::size_t reads = 0;
+    const auto expired = Clock::now() - std::chrono::seconds(1);
+    const auto empty = EstimateRobustScalarRange(
+        64, [&](const std::size_t) { ++reads; return 1.0; },
+        {}, expired);
+    Check(!empty && reads == 0,
+        "an already expired deadline returns no range without reading data", failures);
+
+    std::vector<double> values;
+    values.reserve(64);
+    for (int index = 0; index < 64; ++index)
+        values.push_back(index < 50 ? 0.0 : (index < 62 ? 1000.0 : 60000.0));
+    const auto read = [&](const std::size_t index) { return values[index]; };
+    const auto future = EstimateRobustScalarRange(
+        values.size(), read, {}, Clock::now() + std::chrono::hours(1));
+    const auto plain = EstimateRobustScalarRange(values.size(), read);
+    Check(future && plain
+        && future->lower == plain->lower
+        && future->upper == plain->upper
+        && future->noiseUpper == plain->noiseUpper
+        && future->hasNoiseBand == plain->hasNoiseBand,
+        "a future deadline produces the same range as no deadline", failures);
+}
+
 int GetAutoDisplayDefaultsFailCount()
 {
     int failures = 0;
@@ -1773,5 +1835,6 @@ int GetAutoDisplayDefaultsFailCount()
     TestLoadTimeEditSurvivesNewSource(failures);
     TestAutoIsoResetAndReadback(failures);
     TestRobustRangeOffUI(failures);
+    TestRobustRangeDeadline(failures);
     return failures;
 }
