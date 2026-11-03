@@ -17,6 +17,7 @@
 #include <vector>
 #include "Data/DataPayloads.h"
 #include "Support/ImagePeakEstimator.h"
+#include "Support/ImagePeakParallelDispatch.h"
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -144,7 +145,10 @@ TaskAdmissionResult HistogramConverter::StartAutoIso(const DataRevisionRef& revi
                     input.readScalar = GetPeakReader(source->GetValueType());
                     input.validity = source->GetValidityMask() ? source->GetValidityMask()->data() : nullptr;
                 }
-                const auto failure = ImagePeakEstimator::BuildEstimate(input, cancelled, estimate, result.message);
+                // 显示默认值仍在本 worker 上等待结果，但计数分派到受限并行线程；
+                // 结果与串行逐桶相等（整数桶合并），只缩短到达时间。
+                const auto failure = ImagePeakEstimator::BuildEstimate(input, cancelled, estimate, result.message,
+                    nullptr, 1, GetImagePeakDispatch(), [] { return GetImagePeakThreadLimit(); });
                 result.isCancelled = stopping();
                 if (!result.isCancelled && failure == ImagePeakFailure::None && estimate) {
                     result.isoValue = estimate->isoValue;
