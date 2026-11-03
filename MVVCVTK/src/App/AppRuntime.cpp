@@ -8,12 +8,24 @@
 #include <vector>
 
 namespace {
+struct RobustScalarRange final {
+    double lower = 0.0;
+    double upper = 0.0;
+    // 背景峰右侧首个显著谷：低于它的体素按“背景噪声带”处理（默认传递函数里
+    // 完全不透明）。没有可分辨噪声带时 hasNoiseBand=false，lower 即为材料起点。
+    double noiseUpper = 0.0;
+    bool hasNoiseBand = false;
+};
+
 // 默认体积传递函数使用的稳健值域：直接取 min/max 会被极少数离群体素拉偏——
 // bottle 数据 96% 体素为 0、材料集中在值域 8%–33%，最大值只出现在 2 个体素上，
 // 按 min/max 生成的默认斜坡会把整个材料映射到全透明区（3D 全黑）。
 // 这里抽样估计背景峰，取其右侧第一个显著 bin 作为材料起点，按非背景样本的
 // 99.5% 分位作为材料终点；扫描量固定有上限，不随体数据规模线性增长。
-std::optional<std::array<double, 2>> GetRobustScalarRange(vtkImageData* image)
+// 另外在平滑直方图上找背景峰右侧首个显著谷：当 (材料起点, 谷) 这条低值带
+// 的人口达到背景人口的显著比例时，说明它是填充整个体数据的弥散噪声而非
+// 薄壁材料，交给默认传递函数把该带完全透明（见 GetDefaultVolumeTransfer）。
+std::optional<RobustScalarRange> GetRobustScalarRange(vtkImageData* image)
 {
     if (!image) return std::nullopt;
     auto* scalars = image->GetPointData()
@@ -67,7 +79,61 @@ std::optional<std::array<double, 2>> GetRobustScalarRange(vtkImageData* image)
         }
     }
     if (!(materialEnd > materialStart)) return std::nullopt;
-    return std::array<double, 2>{ materialStart, materialEnd };
+
+    RobustScalarRange range;
+    range.lower = materialStart;
+    range.upper = materialEnd;
+    // 背景噪声带：3 bin 平滑后背景峰右侧的第一个局部极小；谷相对背景峰要
+    // 足够深，且 (材料起点, 谷) 的低值带人口相对背景人口要足够大，避免把
+    // 薄壁材料的肩部当成噪声切掉。这些比例都是相对统计量，随数据变化。
+    constexpr double valleyDepthRatio = 0.05;
+    constexpr double bandPopulationRatio = 0.25;
+    // 谷之后必须出现明显抬升，才算“背景峰/材料峰”之间的分离；否则只是材料
+    // 分布内部的浅坑（bottle 的薄壁肩部），不能把谷以下当成噪声切掉。
+    constexpr double materialRiseRatio = 3.0;
+    std::vector<double> smoothed(binCount, 0.0);
+    for (int bin = 0; bin < binCount; ++bin) {
+        double sum = static_cast<double>(histogram[bin]);
+        int weight = 1;
+        if (bin > 0) { sum += static_cast<double>(histogram[bin - 1]); ++weight; }
+        if (bin + 1 < binCount) { sum += static_cast<double>(histogram[bin + 1]); ++weight; }
+        smoothed[bin] = sum / weight;
+    }
+    int valleyBin = -1;
+    for (int bin = backgroundBin + 1; bin + 1 < binCount; ++bin) {
+        if (smoothed[bin] <= smoothed[bin - 1]
+            && smoothed[bin] <= smoothed[bin + 1]) {
+            valleyBin = bin;
+            break;
+        }
+    }
+    if (valleyBin > backgroundBin
+        && static_cast<double>(histogram[valleyBin])
+            <= static_cast<double>(histogram[backgroundBin]) * valleyDepthRatio) {
+        const auto peakIt = std::max_element(
+            histogram.begin() + valleyBin + 1, histogram.end());
+        const std::uint64_t materialPeak =
+            peakIt != histogram.end() ? *peakIt : 0;
+        if (static_cast<double>(materialPeak)
+            < static_cast<double>(histogram[valleyBin]) * materialRiseRatio) {
+            return range;
+        }
+        const double valleyScalar = minimum + width * valleyBin / binCount;
+        std::uint64_t bandCount = 0;
+        std::uint64_t backgroundCount = 0;
+        for (const double value : sample) {
+            if (value < materialStart) ++backgroundCount;
+            else if (value < valleyScalar) ++bandCount;
+        }
+        if (backgroundCount > 0
+            && static_cast<long double>(bandCount)
+                >= static_cast<long double>(backgroundCount)
+                    * bandPopulationRatio) {
+            range.noiseUpper = valleyScalar;
+            range.hasNoiseBand = true;
+        }
+    }
+    return range;
 }
 } // namespace
 
@@ -3287,8 +3353,8 @@ AppRuntime::GetDefaultVolumeTransfer(
     snapshot->image->GetScalarRange(scalarRange);
     // 优先使用按分布估计的稳健值域，避免孤立极大值把材料推到透明区。
     const auto robustRange = GetRobustScalarRange(snapshot->image);
-    const double rangeMin = robustRange ? (*robustRange)[0] : scalarRange[0];
-    const double rangeMax = robustRange ? (*robustRange)[1] : scalarRange[1];
+    const double rangeMin = robustRange ? robustRange->lower : scalarRange[0];
+    const double rangeMax = robustRange ? robustRange->upper : scalarRange[1];
     const double rangeWidth = rangeMax - rangeMin;
     if (!std::isfinite(rangeWidth) || rangeWidth < 0.0) {
         return std::nullopt;
@@ -3335,6 +3401,20 @@ AppRuntime::GetDefaultVolumeTransfer(
             : index + 1 == positions.size() ? rangeMax
             : rangeMin + positions[index] * rangeWidth;
         if (!std::isfinite(scalars[index])) return std::nullopt;
+    }
+    // 背景噪声带：只把 (rangeMin, 噪声带上界) 置透明，材料段的节点位置与
+    // 不透明度保持不变——首节点移到噪声带上界；若原 30% 节点落在带内，
+    // 按 30:70 的比例在噪声带上界与 70% 节点之间重排，保持斜坡连续。
+    if (robustRange && robustRange->hasNoiseBand) {
+        const double noiseUpper = robustRange->noiseUpper;
+        if (noiseUpper > rangeMin && noiseUpper < scalars[2]) {
+            if (scalars[1] <= noiseUpper) {
+                scalars[1] = noiseUpper
+                    + (scalars[2] - noiseUpper)
+                        * (positions[1] / positions[2]);
+            }
+            scalars[0] = noiseUpper;
+        }
     }
     const bool hasDistinctScalars = std::adjacent_find(
         scalars.begin(), scalars.end(),
