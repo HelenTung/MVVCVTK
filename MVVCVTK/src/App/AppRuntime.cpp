@@ -137,10 +137,10 @@ std::optional<RobustScalarRange> GetRobustScalarRange(vtkImageData* image)
     return range;
 }
 
-// 同一来源：路径、数据集身份与载荷几何/值域都一致才视为“同一数据重新加载”。
-// 同路径但换了 datasetId（或摘要/字节数/几何）视为换源，按新数据重置默认节点。
-// 有内容摘要时以摘要为准；RAW 导入未提供摘要时退到字节数 + 几何/值域。
-bool GetSameSource(
+// 来源文件身份：同一 uri/数据集身份、同一内容（摘要或字节数）与同维度的重载
+// 才视为同一来源；值域/spacing/origin 的变化不改变来源身份（同源重载按新值域
+// 校验显式节点）。空 uri 与摘要/维度变化一律按换源处理。
+bool GetSameSourceIdentity(
     const VtkRenderInputSnapshot& left,
     const VtkRenderInputSnapshot& right)
 {
@@ -153,59 +153,31 @@ bool GetSameSource(
     const auto& leftMetadata = leftPayload->GetMetadata();
     const auto& rightMetadata = rightPayload->GetMetadata();
     if (leftMetadata.source.uri.empty()
-        || leftMetadata.source.uri != rightMetadata.source.uri) {
-        return false;
-    }
-    if (leftMetadata.identity.datasetId != rightMetadata.identity.datasetId
+        || leftMetadata.source.uri != rightMetadata.source.uri
+        || leftMetadata.identity.datasetId != rightMetadata.identity.datasetId
         || leftMetadata.identity.inspectionId
             != rightMetadata.identity.inspectionId
-        || leftMetadata.identity.objectId
-            != rightMetadata.identity.objectId
-        || leftMetadata.identity.batchId
-            != rightMetadata.identity.batchId) {
+        || leftMetadata.identity.objectId != rightMetadata.identity.objectId
+        || leftMetadata.identity.batchId != rightMetadata.identity.batchId) {
         return false;
     }
+    // 有摘要时摘要必须一致；无摘要时退回字节数比较（零值不参与）。
     if (leftMetadata.source.digest.has_value()
         != rightMetadata.source.digest.has_value()) {
         return false;
     }
     if (leftMetadata.source.digest) {
-        return *leftMetadata.source.digest
-            == *rightMetadata.source.digest;
+        if (*leftMetadata.source.digest != *rightMetadata.source.digest)
+            return false;
     }
-    if (leftMetadata.source.byteSize != 0
+    else if (leftMetadata.source.byteSize != 0
         && rightMetadata.source.byteSize != 0
-        && leftMetadata.source.byteSize
-            != rightMetadata.source.byteSize) {
+        && leftMetadata.source.byteSize != rightMetadata.source.byteSize) {
         return false;
     }
-    auto* leftImage = left->image.GetPointer();
-    auto* rightImage = right->image.GetPointer();
-    if (!leftImage || !rightImage) return false;
-    int leftDimensions[3] = {};
-    int rightDimensions[3] = {};
-    leftImage->GetDimensions(leftDimensions);
-    rightImage->GetDimensions(rightDimensions);
-    if (leftDimensions[0] != rightDimensions[0]
-        || leftDimensions[1] != rightDimensions[1]
-        || leftDimensions[2] != rightDimensions[2]) {
-        return false;
-    }
-    const auto isSameRange = [](const double* a, const double* b,
-                                 const std::size_t count) {
-        for (std::size_t index = 0; index < count; ++index) {
-            const double scale = std::max(1.0, std::max(
-                std::abs(a[index]), std::abs(b[index])));
-            if (std::abs(a[index] - b[index]) > 1e-9 * scale) {
-                return false;
-            }
-        }
-        return true;
-    };
-    return isSameRange(leftImage->GetSpacing(), rightImage->GetSpacing(), 3)
-        && isSameRange(leftImage->GetOrigin(), rightImage->GetOrigin(), 3)
-        && isSameRange(leftImage->GetScalarRange(),
-            rightImage->GetScalarRange(), 2);
+    // 维度变化表示重新导入/替换，按换源处理。
+    return leftPayload->GetGeometry().dimensions
+        == rightPayload->GetGeometry().dimensions;
 }
 
 // 传递函数节点逐项比较，用于判断加载期间用户是否又改过节点。
@@ -3081,10 +3053,10 @@ DataStageStatus AppRuntime::StartDataStage(
         !stage.nextParams.volumeTransferFunction.colorNodes.empty();
     const bool hasOpacityTransfer =
         !stage.nextParams.volumeTransferFunction.opacityNodes.empty();
-    // 换源/新数据时要算出新数据的默认节点（提交后据此重置来源）；同一来源
-    // （含首次载入）保持现有来源：用户已修改过时不重复计算、也不覆盖。
+    // 同源重载保留用户显式节点（按新值域校验）；真正的换源才使用按新数据
+    // 计算的默认节点，并在提交时决定是否覆盖（加载期间的显式编辑仍然保留）。
     const bool isNewSource = m_autoDisplayDefaults
-        && !GetSameSource(m_autoDisplayDefaults->snapshot, snapshot);
+        && !GetSameSourceIdentity(m_autoDisplayDefaults->snapshot, snapshot);
     if (m_viewState->GetTransferAuto() || isNewSource) {
         const auto function = GetDefaultVolumeTransfer(snapshot);
         if (!function) return finish(DataStageStatus::Failed);
@@ -3504,11 +3476,10 @@ void AppRuntime::SetDataStageComplete(
             WindowFieldSource::Auto, WindowFieldSource::Auto);
     }
     if (m_dataStage->hasDefaultTransfer && m_viewState) {
-        // 换源/新数据：默认传递函数来源回到按数据计算，写入新数据的默认节点，
-        // 不再保留旧数据的手动节点；同一数据重新加载（同名来源）时仍按默认
-        // 来源写回，但用户改过的节点不会被覆盖（SetAutoTransfer 的内部判据）。
+        // 同源重载：SetAutoTransfer 只作用于自动来源，用户显式节点保持不变。
+        // 换源：加载期间用户改过节点则保留该编辑，否则重置为新数据默认节点。
         const bool isSameSource = m_autoDisplayDefaults
-            && GetSameSource(
+            && GetSameSourceIdentity(
                 m_autoDisplayDefaults->snapshot,
                 m_dataStage->nextSnapshot);
         if (isSameSource) {
@@ -3516,8 +3487,6 @@ void AppRuntime::SetDataStageComplete(
                 m_dataStage->nextParams.volumeTransferFunction);
         }
         else {
-            // 换源时若用户在本次加载期间又改过节点，保留这次新编辑；否则把
-            // 旧来源的节点重置为新数据算出的默认节点。
             const bool wasEditedDuringLoad =
                 !m_viewState->GetTransferAuto()
                 && !GetTransferEqual(
