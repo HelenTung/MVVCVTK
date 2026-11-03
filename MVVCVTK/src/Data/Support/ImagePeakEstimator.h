@@ -55,6 +55,47 @@ enum class ImagePeakFailure {
     Cancelled
 };
 
+// 内部分析原因码：只用于日志/诊断，不改变任何数值；默认不传则不产生开销。
+enum class ImagePeakReason : std::uint8_t {
+    NotRun,
+    InvalidSource,
+    InvalidGeometry,
+    InsufficientSamples,
+    DegenerateRange,
+    TooFewPeaks,
+    NoMaterialGroup,
+    RefinementUnsupported,
+    Cancelled,
+    Succeeded
+};
+
+inline const char* GetImagePeakReasonName(const ImagePeakReason reason) noexcept
+{
+    switch (reason) {
+    case ImagePeakReason::NotRun: return "not-run";
+    case ImagePeakReason::InvalidSource: return "invalid-source";
+    case ImagePeakReason::InvalidGeometry: return "invalid-geometry";
+    case ImagePeakReason::InsufficientSamples: return "insufficient-samples";
+    case ImagePeakReason::DegenerateRange: return "degenerate-range";
+    case ImagePeakReason::TooFewPeaks: return "too-few-peaks";
+    case ImagePeakReason::NoMaterialGroup: return "no-material-group";
+    case ImagePeakReason::RefinementUnsupported: return "refinement-unsupported";
+    case ImagePeakReason::Cancelled: return "cancelled";
+    case ImagePeakReason::Succeeded: return "succeeded";
+    }
+    return "unknown";
+}
+
+struct ImagePeakDiagnostics final {
+    ImagePeakReason reason = ImagePeakReason::NotRun;
+    std::uint64_t validSamples = 0;
+    std::uint64_t excludedSamples = 0;
+    std::size_t peakCount = 0;
+    std::size_t groupCount = 0;
+    double minimum = 0.0;
+    double maximum = 0.0;
+};
+
 using ImagePeakDispatch = std::function<unsigned(std::size_t, unsigned,
     const std::function<bool()>&, const std::function<void(std::size_t, std::size_t)>&)>;
 namespace ImagePeakDetail {
@@ -98,7 +139,8 @@ public:
         const std::function<bool()>& cancelled,
         std::optional<ImagePeakEstimate>& estimate, std::string& message, ImagePeakStats* statistics = nullptr,
         unsigned threadLimit = 1, ImagePeakDispatch dispatch = {},
-        const std::function<unsigned()>& getThreadLimit = {})
+        const std::function<unsigned()>& getThreadLimit = {},
+        ImagePeakDiagnostics* diagnostics = nullptr)
     {
         using ImagePeakDetail::GetIndex;
         using ImagePeakDetail::GetSmoothCount;
@@ -112,16 +154,23 @@ public:
             ImagePeakStats& value; ImagePeakStats* output;
             ~StatsGuard() { if (output) *output=value; }
         } statsGuard{stats,statistics};
+        ImagePeakDiagnostics diag;
+        struct DiagGuard final {
+            ImagePeakDiagnostics& value; ImagePeakDiagnostics* output;
+            ~DiagGuard() { if (output) *output = value; }
+        } diagGuard{diag,diagnostics};
         estimate.reset();
         message.clear();
-        if (!input.values || !input.readScalar) return ImagePeakFailure::InvalidSource;
+        if (!input.values || !input.readScalar) { diag.reason = ImagePeakReason::InvalidSource; return ImagePeakFailure::InvalidSource; }
         std::size_t count = 1;
         for (const auto dimension : input.dimensions) {
-            if (dimension < 2 || count > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dimension))
+            if (dimension < 2 || count > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dimension)) {
+                diag.reason = ImagePeakReason::InvalidGeometry;
                 return ImagePeakFailure::InvalidGeometry;
+            }
             count *= static_cast<std::size_t>(dimension);
         }
-        if (cancelled && cancelled()) return ImagePeakFailure::Cancelled;
+        if (cancelled && cancelled()) { diag.reason = ImagePeakReason::Cancelled; return ImagePeakFailure::Cancelled; }
         double isoValue = 0;
         double minimum = std::numeric_limits<double>::max(), maximum = std::numeric_limits<double>::lowest();
         std::uint64_t validCount = 0, excludedCount = 0;
@@ -141,8 +190,10 @@ public:
         for (std::int64_t z = extent[4] + sampleSteps[2] / 2; z <= extent[5]; z += sampleSteps[2])
             for (std::int64_t y = extent[2] + sampleSteps[1] / 2; y <= extent[3]; y += sampleSteps[1])
             {
-                if (cancelled && cancelled())
+                if (cancelled && cancelled()) {
+                    diag.reason = ImagePeakReason::Cancelled;
                     return ImagePeakFailure::Cancelled;
+                }
                 for (std::int64_t x = extent[0] + sampleSteps[0] / 2; x <= extent[1]; x += sampleSteps[0])
                 {
                     const auto id = GetIndex(input, x, y, z);
@@ -171,6 +222,8 @@ public:
             || !std::isfinite(maximum) || !std::isfinite(maximum - minimum)
             || maximum - minimum <= geometryEpsilon
                 * std::max({ 1.0, std::abs(minimum), std::abs(maximum) })) {
+            diag.reason = validCount < 64 ? ImagePeakReason::InsufficientSamples : ImagePeakReason::DegenerateRange;
+            diag.validSamples = validCount;
             message = "Surface material range estimation requires a non-degenerate bimodal histogram.";
             return ImagePeakFailure::ThresholdUnreliable;
         }
@@ -239,9 +292,14 @@ public:
             }
         }
         if (wasCancelled.load(std::memory_order_relaxed)) {
+            diag.reason = ImagePeakReason::Cancelled;
             message="Surface histogram estimation was cancelled.";
             return ImagePeakFailure::Cancelled;
         }
+        diag.validSamples = validCount;
+        diag.excludedSamples = excludedCount;
+        diag.minimum = minimum;
+        diag.maximum = maximum;
         const auto countFinished=std::chrono::steady_clock::now();
         stats.countMs=std::chrono::duration<double,std::milli>(countFinished-rangeFinished).count();
 
@@ -274,10 +332,10 @@ public:
         const std::size_t minimumSeparation = histogramBinCount / 10;
         const double minimumPeakHeight = std::max(
             2.0, static_cast<double>(validCount) * 1.0e-5);
+        std::vector<Peak> groups;
         if (!peaks.empty()) {
             // 按谷分群；近背景起伏和同一材料上的小尖峰合并，
             // 非空气材料按原始直方图积分样本数比较，而不是按峰高或离背景的距离比较。
-            std::vector<Peak> groups;
             for (const auto& peak : peaks) {
                 if (peak.height < minimumPeakHeight) continue;
                 const bool separated = std::all_of(groups.begin(), groups.end(), [&](const Peak& group) {
@@ -317,6 +375,9 @@ public:
             }
         }
         if (!selected) {
+            diag.peakCount = peaks.size();
+            diag.groupCount = groups.size();
+            diag.reason = groups.size() < 2 ? ImagePeakReason::TooFewPeaks : ImagePeakReason::NoMaterialGroup;
             message = "Surface material range estimation could not identify two reliable peaks.";
             return ImagePeakFailure::ThresholdUnreliable;
         }
@@ -356,16 +417,19 @@ public:
         };
         const auto backgroundPeak = getPeakValue(selected->first), materialPeak = getPeakValue(selected->second);
         if (refinementCancelled) {
+            diag.reason = ImagePeakReason::Cancelled;
             message="Surface peak refinement was cancelled.";
             return ImagePeakFailure::Cancelled;
         }
         if (!backgroundPeak || !materialPeak) {
+            diag.reason = ImagePeakReason::RefinementUnsupported;
             message = "Selected material groups have no finite full-volume histogram support.";
             return ImagePeakFailure::ThresholdUnreliable;
         }
         const double background = *backgroundPeak, material = *materialPeak;
         isoValue = 0.5 * background + 0.5 * material;
         if (!std::isfinite(isoValue) || material <= background) {
+            diag.reason = ImagePeakReason::RefinementUnsupported;
             message = "Surface material range estimation produced an invalid threshold.";
             return ImagePeakFailure::ThresholdUnreliable;
         }
@@ -378,6 +442,13 @@ public:
         estimate->histogramEdges.back()=maximum;
         for(std::size_t i=1;i<histogramBinCount;++i) estimate->histogramEdges[i]=minimum+(static_cast<double>(i)-0.5)*binWidth;
         estimate->histogramSampleSteps = {1,1,1};
+        diag.reason = ImagePeakReason::Succeeded;
+        diag.validSamples = validCount;
+        diag.excludedSamples = excludedCount;
+        diag.peakCount = peaks.size();
+        diag.groupCount = groups.size();
+        diag.minimum = minimum;
+        diag.maximum = maximum;
         stats.peakMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-countFinished).count();
         return ImagePeakFailure::None;
     }

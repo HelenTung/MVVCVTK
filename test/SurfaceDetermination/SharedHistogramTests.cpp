@@ -284,6 +284,49 @@ int GetSharedHistogramFailCount()
     const auto unimodal = MakeSymmetricMixture(0.0);
     CompareCase(checks, unimodal);
 
+    // P0：内部原因码只做分类，不改变任何估计数值。
+    {
+        struct DiagnosticResult final { ImagePeakFailure failure; ImagePeakDiagnostics diagnostics; };
+        const auto runDiagnostics = [](const HistogramCase& testCase) {
+            std::optional<ImagePeakEstimate> estimate;
+            std::string message;
+            ImagePeakDiagnostics diagnostics;
+            const auto failure = ImagePeakEstimator::BuildEstimate(MakeImagePeakInput(testCase),
+                [] { return false; }, estimate, message, nullptr, 1, ImagePeakDispatch{}, {},
+                &diagnostics);
+            return DiagnosticResult{failure, diagnostics};
+        };
+        HistogramCase tiny;
+        tiny.name = "tiny-2x2x2";
+        tiny.dimensions = {2, 2, 2};
+        tiny.values.assign(8, 1.0);
+        const auto tinyResult = runDiagnostics(tiny);
+        checks.Get(tinyResult.failure == ImagePeakFailure::ThresholdUnreliable
+            && tinyResult.diagnostics.reason == ImagePeakReason::InsufficientSamples,
+            "diagnostics: fewer than 64 samples reports insufficient-samples");
+        HistogramCase bimodal32;
+        bimodal32.name = "bimodal-32";
+        bimodal32.dimensions = {32, 32, 32};
+        bimodal32.values.resize(32U * 32U * 32U);
+        for (std::size_t i = 0; i < bimodal32.values.size(); ++i)
+            bimodal32.values[i] = i % 32 < 16 ? 0.0 : 1000.0;
+        const auto bimodal32Result = runDiagnostics(bimodal32);
+        checks.Get(bimodal32Result.failure == ImagePeakFailure::None
+            && bimodal32Result.diagnostics.reason == ImagePeakReason::Succeeded,
+            "diagnostics: normal 32x32x32 bimodal input succeeds (not invalid-geometry)");
+        const auto constantResult = runDiagnostics(constant);
+        checks.Get(constantResult.failure == ImagePeakFailure::ThresholdUnreliable
+            && constantResult.diagnostics.reason == ImagePeakReason::DegenerateRange,
+            "diagnostics: constant volume reports degenerate-range");
+        const auto robustResult = runDiagnostics(robust);
+        checks.Get(robustResult.failure == ImagePeakFailure::None
+            && robustResult.diagnostics.reason == ImagePeakReason::Succeeded
+            && robustResult.diagnostics.validSamples == robust.expectedSamples
+            && robustResult.diagnostics.peakCount >= 2
+            && robustResult.diagnostics.groupCount >= 2,
+            "diagnostics: success reports reason, samples, peaks and groups");
+    }
+
     checks.Get(SurfaceHistogramReference::GetWorkingBytes(1)
         == SurfaceHistogramEstimator::GetWorkingBytes(1)
         && SurfaceHistogramReference::GetWorkingBytes(2)
