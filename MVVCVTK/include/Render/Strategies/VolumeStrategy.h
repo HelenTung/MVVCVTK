@@ -108,6 +108,10 @@ private:
     double GetDenoiseThreshold(vtkImageData* image) const;
     double GetQualityStep(
         const LodEntry& lod) const;
+    // 体渲染的物理量按输入数据 spacing 推导：不透明度单位距离取原生最小间距，
+    // 尚无 LOD 时采样步长按当前质量档的比例乘最小间距；换数据时重算。
+    double GetMinInputSpacing() const;
+    void ApplyInputSpacingDerived();
     bool BuildLodPlan();
     std::optional<VolumeLodBuildRequest> BuildRequest(
         std::uint64_t requestRevision,

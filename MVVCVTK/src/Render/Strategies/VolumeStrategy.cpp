@@ -402,6 +402,8 @@ VolumeStrategy::VolumeStrategy(
     m_mapper->SetImageSampleDistance(1.0);
     m_mapper->SetMinimumImageSampleDistance(1.0);
     m_mapper->SetMaximumImageSampleDistance(1.0);
+    // 数据到达前只是占位初值；SetInputTimes 会按输入 spacing 重算采样步长，
+    // 不把 1.0 世界单位当成固定物理尺度。
     m_mapper->SetSampleDistance(1.0);
     m_mapper->SetUseJittering(true);
     m_volume->SetMapper(m_mapper);
@@ -410,6 +412,7 @@ VolumeStrategy::VolumeStrategy(
     auto volumeProperty = vtkSmartPointer<vtkVolumeProperty>::New();
     volumeProperty->ShadeOff();
     volumeProperty->SetInterpolationTypeToLinear();
+    // 同上：不透明度单位距离在 SetInputTimes 中按输入 spacing 重算。
     volumeProperty->SetScalarOpacityUnitDistance(1.0);
     m_volume->SetProperty(volumeProperty);
 
@@ -527,6 +530,7 @@ bool VolumeStrategy::SetVolumeInput(
         m_maskExtent = oldMaskExtent;
         m_inputSpacing = oldInputSpacing;
         m_maskSpacing = oldMaskSpacing;
+        ApplyInputSpacingDerived();
         m_lodPlanCount = oldPlanCount;
         m_autoTopologyRevision = oldTopologyRevision;
         m_resampleBuildCount = oldBuildCount;
@@ -903,6 +907,39 @@ void VolumeStrategy::SetInputTimes(
         m_maskExtent.fill(0);
         m_maskSpacing.fill(0.0);
     }
+    ApplyInputSpacingDerived();
+}
+
+double VolumeStrategy::GetMinInputSpacing() const
+{
+    double minSpacing = (std::numeric_limits<double>::max)();
+    for (const double spacing : m_inputSpacing) {
+        if (std::isfinite(spacing) && spacing > 0.0) {
+            minSpacing = std::min(minSpacing, spacing);
+        }
+    }
+    return minSpacing == (std::numeric_limits<double>::max)()
+        ? 0.0 : minSpacing;
+}
+
+void VolumeStrategy::ApplyInputSpacingDerived()
+{
+    const double minSpacing = GetMinInputSpacing();
+    if (!std::isfinite(minSpacing) || minSpacing <= 0.0) return;
+    // 不透明度单位距离与体素同量级：同一传递函数在不同 spacing 下
+    // 按体素产生相同的累积不透明度，而不是固定在 1.0 世界单位。
+    auto* volumeProperty = m_volume ? m_volume->GetProperty() : nullptr;
+    if (volumeProperty) {
+        volumeProperty->SetScalarOpacityUnitDistance(minSpacing);
+    }
+    // LOD 尚未提交时先按原生 spacing 给出静止基线；LOD 提交后
+    // SetMapperQuality 会按输出体素间距覆盖为同一语义的值。
+    if (!m_activeLod && m_mapper && m_lodController) {
+        const double factor = m_lodController->GetProfile().stillRayStepFactor;
+        if (std::isfinite(factor) && factor > 0.0) {
+            m_mapper->SetSampleDistance(factor * minSpacing);
+        }
+    }
 }
 
 vtkMTimeType VolumeStrategy::GetScalarTime(vtkImageData* image) const
@@ -928,12 +965,16 @@ double VolumeStrategy::GetQualityStep(
     const LodEntry& lod) const
 {
     if (!lod.volume || !m_lodController) return 0.0;
-    const double minSpacing = std::min(
+    double minSpacing = std::min(
         { lod.outputSpacing[0],
           lod.outputSpacing[1],
           lod.outputSpacing[2] });
     if (!std::isfinite(minSpacing) || minSpacing <= 0.0) {
-        return 0.0;
+        // 输出间距异常时按原生 spacing 推导，不沿用上一次或构造期的值。
+        minSpacing = GetMinInputSpacing();
+        if (!std::isfinite(minSpacing) || minSpacing <= 0.0) {
+            return 0.0;
+        }
     }
     return m_lodController->GetProfile(
         lod.requestedQuality).stillRayStepFactor
