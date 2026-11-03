@@ -2970,7 +2970,10 @@ void AppRuntime::SendAutoDisplayDefaults()
 {
     // 视图可能直接以已发布数据创建（没有自己的提交事务）：此时也要为当前
     // renderSnapshot 建立候选容器，否则迟到的默认值任务永远不会启动。
-    if (!m_autoDisplayDefaults && m_renderSnapshot && m_renderSnapshot->data) {
+    // 口径与 SetDataStageComplete 一致：非图像快照（纯网格）不建候选，
+    // 否则网格提交后在下一个 tick 会把刚清掉的候选又建回来并尝试峰值估计。
+    if (!m_autoDisplayDefaults && m_renderSnapshot && m_renderSnapshot->image
+        && m_isAccepting.load()) {
         m_autoDisplayDefaults = AutoDisplayDefaults{m_renderSnapshot};
         m_autoDefaultsCancelRetries = 0;
     }

@@ -4,10 +4,12 @@
 #include "App/AppStateEvents.h"
 #include "Data/DataConverters.h"
 #include "Data/DataManager.h"
+#include "Host/LoadCommitCoordinator.h"
 #include "Render/Support/BaseVisualStrategy.h"
 
 #include <vtkImageData.h>
 #include <vtkDataArray.h>
+#include <vtkPlaneSource.h>
 #include <vtkPointData.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
@@ -1248,6 +1250,78 @@ void TestSustainedCancellationNoSpin(int& failures)
         "retry exhaustion stops self-waking owner ticks", failures);
 }
 
+void TestNonImageCommitKeepsNoCandidate(int& failures)
+{
+    // 非图像快照（纯网格）提交后 SetDataStageComplete 会清空候选；后续 owner
+    // tick 不得按当前 renderSnapshot 重建候选，也不得启动峰值估计。
+    auto data = std::make_shared<TestData>();
+    if (!Check(SetBimodalSource(*data), "non-image case source publication", failures)) return;
+    auto histogram = std::make_shared<HistogramConverter>();
+    RuntimeFixture fixture(data, histogram);
+    const auto source = data->GetPrimaryImage();
+    if (!Check(fixture.BeginCandidate(source, 1101)
+            && fixture.CommitCandidate(source, 1101),
+            "non-image case commits the image first", failures)) return;
+    fixture.gate->Release();
+    if (!Check(fixture.WaitForValues(source->data->self, 500.0, 1000.0 / (0.8 - 0.1), 500.0),
+            "non-image case starts from the applied image defaults", failures)) return;
+    const auto beforeState = fixture.ports.app.view->GetViewState();
+    const auto buildsBefore = histogram->GetPeakBuildCount();
+
+    auto plane = vtkSmartPointer<vtkPlaneSource>::New();
+    plane->SetOrigin(-1, -1, -1);
+    plane->SetPoint1(1, -1, 0);
+    plane->SetPoint2(-1, 1, 1);
+    plane->Update();
+    const auto entity = data->CreateDataEntityId();
+    const DataRevisionRef meshRef{entity, 1};
+    DataTransaction create;
+    create.outputs.push_back({entity, 0, DataTypes::surfaceMesh, {},
+        VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()), {}});
+    if (!Check(data->SetDataCommit(std::move(create)).status == DataCommitStatus::Succeeded,
+            "non-image case publishes a mesh payload", failures)) return;
+    const auto graph = data->GetDataGraph();
+    const auto mesh = VtkRenderInputView::FromMesh(graph,
+        DataBinding{std::string(primaryVolumeBinding), meshRef,
+            source->binding ? source->binding->revision + 1 : 1},
+        data->GetSurfaceMesh(graph, meshRef));
+    if (!Check(mesh && mesh->mesh && !mesh->image && !mesh->imageView,
+            "non-image case snapshot carries no image", failures)) return;
+
+    LoadCommitCoordinator coordinator(data);
+    LoadCommitRequest request;
+    request.ownerId = 7;
+    request.transactionRevision = 1102;
+    request.sourceRevision = meshRef;
+    request.renderInput = mesh;
+    request.stages.push_back(fixture.ports.dataStage);
+    request.onPublish = [&] {
+        DataTransaction binding;
+        binding.bindings.push_back({std::string(primaryVolumeBinding),
+            source->binding ? source->binding->revision : 0, true,
+            source->data->self, meshRef});
+        return data->SetDataCommit(std::move(binding)).status == DataCommitStatus::Succeeded;
+    };
+    auto result = coordinator.SetLoadCommit(request);
+    for (int tick = 0; tick < 200 && result.status == LoadCommitStatus::Preparing; ++tick) {
+        (void)fixture.ports.interaction.update->SendUpdates();
+        result = coordinator.SetLoadCommit(request);
+    }
+    if (!Check(result.status == LoadCommitStatus::Succeeded,
+            "non-image case commits the mesh snapshot", failures)) return;
+    // 之后多轮 owner tick：不得重建候选或启动估计。
+    for (int tick = 0; tick < 8; ++tick) (void)fixture.ports.interaction.update->SendUpdates();
+    const auto afterState = fixture.ports.app.view->GetViewState();
+    Check(afterState.dataRevision == meshRef,
+        "non-image input becomes the visible revision", failures);
+    Check(histogram->GetPeakBuildCount() == buildsBefore,
+        "non-image commits schedule no peak estimate", failures);
+    Check(afterState.isoThreshold == beforeState.isoThreshold
+        && afterState.windowLevel.windowWidth == beforeState.windowLevel.windowWidth
+        && afterState.windowLevel.windowCenter == beforeState.windowLevel.windowCenter,
+        "non-image commits keep the last image defaults", failures);
+}
+
 int GetAutoDisplayDefaultsFailCount()
 {
     int failures = 0;
@@ -1263,6 +1337,7 @@ int GetAutoDisplayDefaultsFailCount()
     TestIdleCompletionApplies(failures);
     TestPublishedDataViewKeepsDefaults(failures);
     TestSustainedCancellationNoSpin(failures);
+    TestNonImageCommitKeepsNoCandidate(failures);
     TestPreparationOwnership(failures);
     TestLoadTimeEditSurvivesNewSource(failures);
     TestAutoIsoResetAndReadback(failures);
