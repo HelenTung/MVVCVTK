@@ -38,6 +38,15 @@
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QVTKOpenGLNativeWidget.h>
+#include <QDateTime>
+#include <exception>
+#include <cstdlib>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <dbghelp.h>
+#include <signal.h>
+#include <crtdbg.h>
+#endif
 #include <QWindow>
 #include <algorithm>
 #include <array>
@@ -584,8 +593,50 @@ bool IsBackgroundDesktop(const std::string& token)
 }
 
 
+#ifdef Q_OS_WIN
+namespace {
+// 稳定性长跑用的崩溃捕获：未处理异常、CRT 非法参数/purecall、SIGABRT 和
+// std::terminate 都落一个 MiniDump 并在 stdout/stderr 留标记，便于统计。
+LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* info)
+{
+    const auto path = QDir(QCoreApplication::applicationDirPath()).filePath(
+        QString("crash-%1-%2.dmp").arg(GetCurrentProcessId())
+            .arg(QDateTime::currentMSecsSinceEpoch()));
+    HANDLE file = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()),
+        GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
+        exceptionInfo.ThreadId = GetCurrentThreadId();
+        exceptionInfo.ExceptionPointers = info;
+        exceptionInfo.ClientPointers = FALSE;
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
+            MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory,
+            info ? &exceptionInfo : nullptr, nullptr, nullptr);
+        CloseHandle(file);
+    }
+    std::cerr << "CRASH_DUMP " << path.toStdString() << std::endl;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+void OnInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t)
+{ std::cerr << "CRASH invalid_parameter" << std::endl; WriteCrashDump(nullptr); }
+void OnPureCall() { std::cerr << "CRASH purecall" << std::endl; WriteCrashDump(nullptr); }
+void OnAbort(int) { std::cerr << "CRASH SIGABRT" << std::endl; WriteCrashDump(nullptr); std::_Exit(3); }
+void InstallCrashCapture()
+{
+    SetUnhandledExceptionFilter(WriteCrashDump);
+    _set_invalid_parameter_handler(OnInvalidParameter);
+    _set_purecall_handler(OnPureCall);
+    signal(SIGABRT, OnAbort);
+    std::set_terminate([] { std::cerr << "CRASH terminate" << std::endl; WriteCrashDump(nullptr); std::_Exit(4); });
+}
+}
+#endif
+
 int main(int argc, char* argv[])
 {
+#ifdef Q_OS_WIN
+    InstallCrashCapture();
+#endif
     bool background=false;std::string childDesktop;
     for(int i=1;i<argc;++i){
         background=background || std::strcmp(argv[i],"--background")==0;

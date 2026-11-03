@@ -112,6 +112,10 @@ vtk_module_autoinit(TARGETS qt_feature_test_support MODULES ${MVVCVTK_QT_VTK_TAR
 if(MVVCVTK_BUILD_QT_MANUAL)
     add_executable(qt_feature_manual main.cpp)
     target_link_libraries(qt_feature_manual PRIVATE qt_feature_test_support)
+    if(WIN32)
+        # 稳定性长跑的崩溃捕获用 MiniDumpWriteDump。
+        target_link_libraries(qt_feature_manual PRIVATE dbghelp)
+    endif()
     # 真实交互证据：Esc 用 QtTest 键盘事件送到弹层；鼠标用 Win32 SendInput。
     if(NOT TARGET Qt5::Test)
         find_package(Qt5 5.14.2 EXACT CONFIG QUIET COMPONENTS Test)
