@@ -286,7 +286,7 @@ int GetSharedHistogramFailCount()
 
     // P0：内部原因码只做分类，不改变任何估计数值。
     {
-        struct DiagnosticResult final { ImagePeakFailure failure; ImagePeakDiagnostics diagnostics; };
+        struct DiagnosticResult final { ImagePeakFailure failure; ImagePeakDiagnostics diagnostics; std::optional<ImagePeakEstimate> estimate; };
         const auto runDiagnostics = [](const HistogramCase& testCase) {
             std::optional<ImagePeakEstimate> estimate;
             std::string message;
@@ -294,7 +294,7 @@ int GetSharedHistogramFailCount()
             const auto failure = ImagePeakEstimator::BuildEstimate(MakeImagePeakInput(testCase),
                 [] { return false; }, estimate, message, nullptr, 1, ImagePeakDispatch{}, {},
                 &diagnostics);
-            return DiagnosticResult{failure, diagnostics};
+            return DiagnosticResult{failure, diagnostics, estimate};
         };
         HistogramCase tiny;
         tiny.name = "tiny-2x2x2";
@@ -314,6 +314,27 @@ int GetSharedHistogramFailCount()
         checks.Get(bimodal32Result.failure == ImagePeakFailure::None
             && bimodal32Result.diagnostics.reason == ImagePeakReason::Succeeded,
             "diagnostics: normal 32x32x32 bimodal input succeeds (not invalid-geometry)");
+        // 对抗用例：大计数空气由两个子峰（2 与 14，均位于值域最低 10% 桶内、相距 <51 桶）
+        // 组成，中间是深谷；真实材料在 150 且计数更少。拆开空气后，其子群不得被选成材料，
+        // ISO 必须落在空气与真实材料之间。
+        HistogramCase splitAir;
+        splitAir.name = "split-air-vs-material";
+        splitAir.dimensions = {64, 64, 64};
+        constexpr std::size_t splitAirCount = 64U * 64U * 64U;
+        splitAir.values.reserve(splitAirCount);
+        splitAir.values.insert(splitAir.values.end(), std::size_t(double(splitAirCount) * 0.005), 0.0);
+        splitAir.values.insert(splitAir.values.end(), std::size_t(double(splitAirCount) * 0.60), 2.0);
+        splitAir.values.insert(splitAir.values.end(), std::size_t(double(splitAirCount) * 0.25), 14.0);
+        splitAir.values.insert(splitAir.values.end(), std::size_t(double(splitAirCount) * 0.10), 150.0);
+        splitAir.values.insert(splitAir.values.end(), std::size_t(double(splitAirCount) * 0.045), 70.0);
+        const auto splitAirResult = runDiagnostics(splitAir);
+        checks.Get(splitAirResult.failure == ImagePeakFailure::None
+            && splitAirResult.estimate
+            && splitAirResult.estimate->backgroundValue < 5.0
+            && splitAirResult.estimate->materialValue > 100.0
+            && splitAirResult.estimate->isoValue > 40.0
+            && splitAirResult.estimate->isoValue < 150.0,
+            "diagnostics: split air background still selects the distant material");
         const auto constantResult = runDiagnostics(constant);
         checks.Get(constantResult.failure == ImagePeakFailure::ThresholdUnreliable
             && constantResult.diagnostics.reason == ImagePeakReason::DegenerateRange,

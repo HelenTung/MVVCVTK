@@ -311,6 +311,8 @@ public:
             std::size_t index = 0;
             double height = 0.0;
             std::size_t left = 0, right = histogramBinCount;
+            // 拆分背景群得到的子群不是材料候选，避免把空气细分选成材料。
+            bool materialCandidate = true;
         };
         std::vector<Peak> peaks;
         peaks.reserve(histogramBinCount);
@@ -350,7 +352,83 @@ public:
                 if (separated) groups.push_back(peak);
             }
             std::sort(groups.begin(), groups.end(), [](const Peak& a, const Peak& b) { return a.index < b.index; });
-            std::vector<std::uint64_t> counts;
+        }
+
+        // P1′：成功路径上检查被选中的群内部是否仍有“近邻深谷”而被 51 桶规则掩盖。
+        // 用 radius=1 轮廓（压掉单桶量化毛刺，又保留 10 桶级双峰）；最多拆 3 次。
+        std::array<double, histogramBinCount> smoothInternal{};
+        bool hasInternalProfile = false;
+        const auto ensureInternalProfile = [&] {
+            if (hasInternalProfile) return;
+            for (std::size_t i = 0; i < histogramBinCount; ++i)
+                smoothInternal[i] = GetSmoothCount(histogram, i, 1);
+            hasInternalProfile = true;
+        };
+        struct InternalSplit final {
+            std::size_t first = 0, valley = 0, second = 0;
+        };
+        const auto findInternalSplit = [&](const Peak& group) -> std::optional<InternalSplit> {
+            if (group.right <= group.left + 8) return std::nullopt;
+            ensureInternalProfile();
+            std::vector<std::size_t> maxima;
+            for (auto i = group.left + 1; i + 1 < group.right; ++i)
+                if (smoothInternal[i] > 0 && smoothInternal[i] > smoothInternal[i-1]
+                    && smoothInternal[i] >= smoothInternal[i+1])
+                    maxima.push_back(i);
+            if (maxima.size() < 2) return std::nullopt;
+            const auto groupMax = *std::max_element(smoothInternal.begin()+std::ptrdiff_t(group.left),
+                smoothInternal.begin()+std::ptrdiff_t(group.right));
+            const auto keepAbove = std::max(2.0, groupMax * 0.005);
+            std::vector<std::size_t> kept;
+            for (const auto m : maxima) if (smoothInternal[m] >= keepAbove) kept.push_back(m);
+            std::optional<InternalSplit> best;
+            double bestRatio = 1.0;
+            for (std::size_t i = 0; i + 1 < kept.size(); ++i) {
+                const auto first = kept[i], second = kept[i+1];
+                const auto valleyAt = std::min_element(smoothInternal.begin()+std::ptrdiff_t(first),
+                    smoothInternal.begin()+std::ptrdiff_t(second)+1);
+                const double lower = std::min(smoothInternal[first], smoothInternal[second]);
+                if (lower <= 0) continue;
+                const double valley = *valleyAt;
+                const double ratio = valley / lower;
+                if (ratio <= 0.25
+                    && (lower - valley) >= peakCountMargin * std::sqrt(lower + valley)
+                    && ratio < bestRatio) {
+                    bestRatio = ratio;
+                    best = InternalSplit{first, std::size_t(valleyAt - smoothInternal.begin()), second};
+                }
+            }
+            return best;
+        };
+        const auto splitSelectedGroup = [&](const Peak& target, const bool isBackground,
+                                            const bool airLikeBackground) {
+            const auto at = std::find_if(groups.begin(), groups.end(), [&](const Peak& group) {
+                return group.index == target.index; });
+            if (at == groups.end()) return false;
+            const auto split = findInternalSplit(*at);
+            if (!split) return false;
+            // 峰高统一使用默认半径的 smooth[]，与其余群同一尺度参与背景/材料判定。
+            Peak first{split->first, smooth[split->first], at->left, split->valley};
+            Peak second{split->second, smooth[split->second], split->valley, at->right};
+            // 背景群位于值域最低 10% 桶时视为空气/低密度分布的细分：其子群只能作为背景，
+            // 不得被选成材料。若背景群在值域中部（可能是与背景灰度接近的真实材料被 51 桶
+            // 规则合并，如 95/105），则保留上半子群作为材料候选。
+            if (isBackground && at->index < histogramBinCount / 10) {
+                first.materialCandidate = false;
+                second.materialCandidate = false;
+            } else if (airLikeBackground) {
+                // 空气背景的邻域内被合并进材料群的子峰（例如 14 灰度并入下一个群的支撑）
+                // 同样属于空气细分，不能作为材料候选。
+                if (split->first < histogramBinCount / 10) first.materialCandidate = false;
+                if (split->second < histogramBinCount / 10) second.materialCandidate = false;
+            }
+            const auto position = std::size_t(at - groups.begin());
+            groups[position] = first;
+            groups.insert(groups.begin() + std::ptrdiff_t(position + 1), second);
+            return true;
+        };
+        for (int pass = 0; !groups.empty(); ++pass) {
+            std::vector<std::uint64_t> counts(groups.size());
             for (std::size_t i = 0; i < groups.size(); ++i) {
                 const auto left = i == 0 ? std::ptrdiff_t{0}
                     : std::min_element(smooth.begin()+groups[i-1].index, smooth.begin()+groups[i].index+1)-smooth.begin();
@@ -359,8 +437,9 @@ public:
                     : static_cast<std::ptrdiff_t>(histogramBinCount);
                 groups[i].left = static_cast<std::size_t>(left);
                 groups[i].right = static_cast<std::size_t>(right);
-                counts.push_back(std::accumulate(histogram.begin()+left, histogram.begin()+right, std::uint64_t{0}));
+                counts[i] = std::accumulate(histogram.begin()+left, histogram.begin()+right, std::uint64_t{0});
             }
+            selected.reset();
             if (!counts.empty()) {
                 // 背景取有显著峰高与样本支持的最低灰度群；最高峰可能属于材料。
                 // 低值小伪影不能顶替空气。范围需包含足够背景，才能识别这对灰度群。
@@ -370,9 +449,19 @@ public:
                     && (groups[background].height < 0.01*peaks.front().height || counts[background] < 0.05*maximumCount)) ++background;
                 std::uint64_t largestCount = 0;
                 for (std::size_t i = background+1; i < groups.size(); ++i) {
+                    if (!groups[i].materialCandidate) continue;
                     if (counts[i] > largestCount) { largestCount = counts[i]; selected = std::make_pair(groups[background], groups[i]); }
                 }
             }
+            if (!selected) break;
+            // 最多 3 次拆分；第 3 次拆完后再选一次（下一轮）才退出。
+            if (pass >= 3) break;
+            // 每轮只拆一个群，下一轮重算边界/计数并重新选择；背景优先。
+            const bool airLikeBackground = selected->first.index < histogramBinCount / 10;
+            const bool splitBackground = splitSelectedGroup(selected->first, true, airLikeBackground);
+            const bool splitMaterial = splitBackground ? false
+                : splitSelectedGroup(selected->second, false, airLikeBackground);
+            if (!splitBackground && !splitMaterial) break;
         }
         if (!selected) {
             diag.peakCount = peaks.size();
