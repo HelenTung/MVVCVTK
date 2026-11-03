@@ -2018,9 +2018,9 @@ void TestWindow::AppendLog(const QString& message,const QString& module)
     if(batch.empty()) return;
     bool writeSynchronously=false,startWriter=false;
     {
-        // UI 线程只入队；实际写盘由后台线程按批完成，避免逐条 flush 阻塞交互。
+        // UI 线程只入队；只有写线程已结束（m_logWriterDone）才允许界面线程直写。
         const std::lock_guard<std::mutex> lock(m_logMutex);
-        writeSynchronously=m_logWriterStop;
+        writeSynchronously=m_logWriterDone;
         if(!writeSynchronously) {
             if(!m_logWriterRunning){m_logWriterRunning=true;startWriter=true;}
             for(auto& bytes:batch)m_logQueue.push_back(std::move(bytes));
@@ -2041,31 +2041,74 @@ void TestWindow::StartLogWriter()
     m_logWriter=std::thread([this] {
         for(;;) {
             std::vector<QByteArray> batch;
+            bool hasLayout=false,layoutFirst=false;
+            QString layoutPath,layoutModule; QByteArray layoutState,layoutGeometry; int layoutLocked=-1;
             {
                 std::unique_lock<std::mutex> lock(m_logMutex);
-                // 短延时合并同批日志，减少写盘次数；停止时立即处理剩余队列。
-                m_logCondition.wait_for(lock,std::chrono::milliseconds(50),[this] {return m_logWriterStop||!m_logQueue.empty();});
-                if(m_logQueue.empty()&&m_logWriterStop)break;
+                // 短延时合并同批日志，减少写盘次数；停止时立即处理剩余队列与待写布局。
+                m_logCondition.wait_for(lock,std::chrono::milliseconds(50),[this] {return m_logWriterStop||!m_logQueue.empty()||m_layoutWritePending;});
+                // 在持锁状态下确认队列与待写布局都为空再置 done，避免收尾与入队竞态。
+                if(m_logQueue.empty()&&!m_layoutWritePending&&m_logWriterStop){
+                    m_logWriterRunning=false;
+                    m_logWriterDone=true;
+                    lock.unlock();
+                    m_logDoneCondition.notify_all();
+                    return;
+                }
                 batch.swap(m_logQueue);
+                if(m_layoutWritePending){
+                    hasLayout=true;
+                    layoutPath=m_layoutWritePath;layoutState=m_layoutWriteState;layoutGeometry=m_layoutWriteGeometry;
+                    layoutModule=m_layoutWriteModule;layoutLocked=m_layoutWriteLocked;layoutFirst=m_layoutWriteFirst;
+                    m_layoutWritePending=false;
+                }
             }
+            if(hasLayout)WriteLayoutNow(layoutPath,layoutState,layoutGeometry,layoutModule,layoutLocked,layoutFirst);
             if(!batch.empty())WriteLogBatch(std::move(batch));
         }
-        std::vector<QByteArray> remaining;
-        {
-            const std::lock_guard<std::mutex> lock(m_logMutex);
-            remaining.swap(m_logQueue);
-            m_logWriterRunning=false;
-        }
-        if(!remaining.empty())WriteLogBatch(std::move(remaining));
     });
 }
-void TestWindow::StopLogWriter()
+void TestWindow::WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first)
 {
+    QSettings preferences(path,QSettings::IniFormat);
+    if(first)preferences.remove("layout");
+    preferences.setValue("docks/schema",2);
+    preferences.setValue("docks/state",state);
+    preferences.setValue("docks/geometry",geometry);
+    preferences.setValue("docks/module",module);
+    preferences.setValue("docks/locked",locked!=0);
+    preferences.sync();
+    if(preferences.status()!=QSettings::NoError){
+        const std::lock_guard<std::mutex> lock(m_logMutex);
+        m_logFailure="布局无法保存，请检查配置位置的写入权限。";
+    }
+}
+void TestWindow::StopLogWriter(bool waitForever)
+{
+    bool neverStarted=false;
     {
         const std::lock_guard<std::mutex> lock(m_logMutex);
         m_logWriterStop=true;
+        // 写线程从未启动（未运行且未完成）：直接视为已完成，避免无谓等待或 join 不存在的线程。
+        if(!m_logWriterRunning&&!m_logWriterDone){m_logWriterDone=true;neverStarted=true;}
     }
     m_logCondition.notify_all();
+    if(neverStarted){m_logDoneCondition.notify_all();return;}
+    std::unique_lock<std::mutex> lock(m_logMutex);
+    if(!m_logWriterDone){
+        if(waitForever)m_logDoneCondition.wait(lock,[this]{return m_logWriterDone;});
+        else m_logDoneCondition.wait_for(lock,std::chrono::milliseconds(2000),[this]{return m_logWriterDone;});
+    }
+    if(!m_logWriterDone){
+        // 关闭路径上限 2 s：不长时间阻塞界面线程；说明入队，写线程恢复后落盘，
+        // 进程退出前析构函数会以 waitForever=true 再 join 一次完成最终写盘。
+        const auto timestamp=QLocale::c().toString(QDateTime::currentDateTime(),"[yyyy-MM-dd HH:mm:ss.zzz] ");
+        m_logQueue.push_back((timestamp+"[工作台] 关闭等待写盘超过 2000 ms，后台继续写入。\n").toUtf8());
+        lock.unlock();
+        m_logCondition.notify_one();
+        return;
+    }
+    lock.unlock();
     if(m_logWriter.joinable())m_logWriter.join();
     m_logWriterRunning=false;
 }
@@ -2341,7 +2384,7 @@ void TestWindow::SetColumnVisible(int column,bool visible)
     dock->setVisible(visible);if(visible)dock->raise();
     if(!m_restoringLayout)SaveLayout();
 }
-void TestWindow::SaveLayout(bool syncNow)
+void TestWindow::SaveLayout()
 {
     if(m_restoringLayout||!m_layoutReady||!m_isReady)return;
     const auto state=saveState(2);
@@ -2354,40 +2397,31 @@ void TestWindow::SaveLayout(bool syncNow)
     const auto previousModule=m_savedLayoutModule;const int previousLocked=m_savedLayoutLocked;
     const bool changed=!m_hasSavedLayout||state!=previousState||geometry!=previousGeometry
         ||module!=previousModule||locked!=previousLocked;
-    // 内容未变化时完全不构造 QSettings、不写盘（空载关闭的常见路径）。
+    // 内容未变化时完全不写盘；界面线程只做 saveState/saveGeometry 与比较。
     if(!changed)return;
     const bool first=!m_hasSavedLayout;
     m_savedLayoutState=state;m_savedLayoutGeometry=geometry;
     m_savedLayoutModule=module;m_savedLayoutLocked=locked;m_hasSavedLayout=true;
-    if(!syncNow) {
-        // 关闭路径：窗口已隐藏，交给后台线程写盘，避免在 closeEvent 内同步 sync。
-        const auto path=GetLayoutPath();
-        std::thread([path,state,geometry,module,locked,first] {
-            static std::mutex writeMutex;
-            const std::lock_guard<std::mutex> lock(writeMutex);
-            QSettings preferences(path,QSettings::IniFormat);
-            if(first)preferences.remove("layout");
-            preferences.setValue("docks/schema",2);
-            preferences.setValue("docks/state",state);
-            preferences.setValue("docks/geometry",geometry);
-            preferences.setValue("docks/module",module);
-            preferences.setValue("docks/locked",locked!=0);
-            preferences.sync();
-        }).detach();
+    // 运行中与关闭路径一致：布局写盘只入队给写线程（后到覆盖先到）；
+    // 仅当写线程已结束（关闭收尾/析构）才允许界面线程同步写。
+    bool startWriter=false,writerDone=false;
+    {
+        const std::lock_guard<std::mutex> lock(m_logMutex);
+        writerDone=m_logWriterDone;
+        if(!writerDone){
+            m_layoutWritePending=true;
+            m_layoutWritePath=GetLayoutPath();
+            m_layoutWriteState=state;m_layoutWriteGeometry=geometry;
+            m_layoutWriteModule=module;m_layoutWriteLocked=locked;m_layoutWriteFirst=first;
+            if(!m_logWriterRunning){m_logWriterRunning=true;startWriter=true;}
+        }
+    }
+    if(writerDone){
+        WriteLayoutNow(GetLayoutPath(),state,geometry,module,locked,first);
         return;
     }
-    QSettings preferences(GetLayoutPath(),QSettings::IniFormat);
-    if(first)preferences.remove("layout");
-    if(first||state!=previousState)preferences.setValue("docks/state",state);
-    preferences.setValue("docks/schema",2);
-    if(first||geometry!=previousGeometry)preferences.setValue("docks/geometry",geometry);
-    if(first||module!=previousModule)preferences.setValue("docks/module",module);
-    if(first||locked!=previousLocked)preferences.setValue("docks/locked",locked!=0);
-    preferences.sync();
-    if(preferences.status()!=QSettings::NoError) {
-        m_hasSavedLayout=false;
-        if(!m_settingsFailureReported){m_settingsFailureReported=true;AppendLog("布局无法保存，请检查配置位置的写入权限。");ShowMessage("布局无法保存，请检查配置位置的写入权限。","warning");}
-    }
+    if(startWriter)StartLogWriter();
+    else m_logCondition.notify_one();
 }
 void TestWindow::RestoreLayout()
 {
@@ -4123,7 +4157,7 @@ bool TestWindow::ApplyState(const QString& state)
 }
 TestWindow::~TestWindow()
 {
-    StopLogWriter();
+    StopLogWriter(true);
     SaveLayout();
     m_isClosing = true;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
@@ -4314,7 +4348,7 @@ bool TestWindow::StopSession()
     StopStageTiming totalTiming("StopSession.Total");
     m_responseStep="Session.Stop";
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
-    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(false); }m_layoutTimer.stop();
+    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
     { StopStageTiming timing("StopSession.WorkflowStop"); m_workflow.Stop(); }
     { StopStageTiming timing("StopSession.PumpStop"); m_pump.Stop(); }

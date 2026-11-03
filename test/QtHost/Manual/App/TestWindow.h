@@ -14,6 +14,7 @@
 #include <QJsonArray>
 #include <QVector>
 #include <condition_variable>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -102,7 +103,7 @@ public:
     // 浮出/悬浮的 dock 与菜单是独立顶层窗口，截图时按屏幕位置合成。
     QList<QWidget*> GetOverlayWidgets() const;
     bool StopSession();
-    void SaveLayout(bool syncNow = true);
+    void SaveLayout();
     void RestoreLayout();
     void ResetLayout();
     // 视图布局：0 默认四宫格、1 仅3D、2 左大、3 右大、4 上大、5 下大。
@@ -146,8 +147,9 @@ protected:
 private:
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
+    void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first);
     void StartLogWriter();
-    void StopLogWriter();
+    void StopLogWriter(bool waitForever = false);
     void ShowMessage(const QString& message, const char* tone = "neutral");
     void SetColumnVisible(int column, bool visible);
     void ShowHistogram();
@@ -325,7 +327,17 @@ private:
     std::thread m_logWriter;
     bool m_logWriterRunning = false;
     bool m_logWriterStop = false;
+    bool m_logWriterDone = false;
+    std::condition_variable m_logDoneCondition;
     bool m_logFailureReported = false;
+    // 关闭路径的布局写盘：并入日志写线程，StopLogWriter 退出前 join，保证落盘。
+    bool m_layoutWritePending = false;
+    QString m_layoutWritePath;
+    QByteArray m_layoutWriteState;
+    QByteArray m_layoutWriteGeometry;
+    QString m_layoutWriteModule;
+    int m_layoutWriteLocked = -1;
+    bool m_layoutWriteFirst = false;
     // 布局缓存：只在值变化时写盘；关闭路径不做同步 sync。
     QByteArray m_savedLayoutState;
     QByteArray m_savedLayoutGeometry;
