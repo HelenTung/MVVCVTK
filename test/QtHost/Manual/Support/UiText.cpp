@@ -8,7 +8,7 @@
 namespace Manual {
 bool IsPartEditAction(const QString& action)
 {
-    static const QStringList actions{"Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Undo", "Redo", "Commit", "Discard"};
+    static const QStringList actions{"Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Remove", "Undo", "Redo", "Commit", "Discard"};
     return actions.contains(action);
 }
 QString GetActionDescription(const QString& module, const QString& action)
@@ -165,7 +165,7 @@ QString GetActionText(const QString& module, const QString& action)
         {"SetPartVisible", "设置此零件显隐"}, {"SetBatchVisible", "设置整批显隐"}, {"RenameBatch", "重命名批次"},
         {"Highlight", "高亮此零件"}, {"ClearHighlight", "取消此零件高亮"},
         {"Paint", "涂绘标签"}, {"Erase", "擦除标签"}, {"Fill", "填充区域"}, {"Island", "处理孤岛"},
-        {"Grow", "区域生长"}, {"Split", "拆分零件"}, {"Merge", "合并零件"}, {"Undo", "撤销"}, {"Redo", "重做"},
+        {"Grow", "区域生长"}, {"Split", "拆分零件"}, {"Merge", "合并零件"}, {"Remove", "删除零件"}, {"Undo", "撤销"}, {"Redo", "重做"},
         {"Discard", "丢弃候选"}, {"Cancel", "取消计算"},
         {"GlobalAutomatic", "全局自动表面测定"},
         {"CopyIsoToDisplay", "将阈值复制到视图"}, {"CopyIsoToGap", "将阈值复制到孔隙分析"},

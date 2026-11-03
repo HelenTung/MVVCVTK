@@ -1023,7 +1023,7 @@ ProtoPageSpec BuildPartSpec()
     target.placeholder = "未选择";
     auto& tools = AddField(edit, "part-tools", "", "modes", "paint");
     Options(tools, {{"paint", "涂绘"}, {"erase", "擦除"}, {"fill", "填充"}, {"island", "孤岛"},
-        {"grow", "生长"}, {"split", "拆分"}, {"merge", "合并"}});
+        {"grow", "生长"}, {"split", "拆分"}, {"merge", "合并"}, {"remove", "删除"}});
     tools.columns = 3;
     const auto editTool = [](const QJsonArray& tools) { return QJsonObject{{"part-tabs", "edit"}, {"part-tools", tools}}; };
     auto& brush = AddGroup(spec.groups, {}, editTool(QJsonArray{"paint", "erase"}));
@@ -1058,7 +1058,7 @@ ProtoPageSpec BuildPartSpec()
     auto& groups = spec.groups;
     Bind(groups, "part-threshold", "Start", "threshold", "number");
     Bind(groups, "part-minimum", "Start", "minPartVoxels", "u64string");
-    Bind(groups, "part-target", "Paint|Erase|Fill|Island|Grow|Split", "target", "partTarget");
+    Bind(groups, "part-target", "Paint|Erase|Fill|Island|Grow|Split|Remove", "target", "partTarget");
     Bind(groups, "part-brush-radius", "Paint|Erase", "radiusMM", "number");
     Bind(groups, "part-brush-point", "Paint|Erase", "sourcePointsMM", "pointList");
     Bind(groups, "part-fill-seed", "Fill", "seed", "numbers3");
@@ -1068,9 +1068,9 @@ ProtoPageSpec BuildPartSpec()
     Bind(groups, "part-grow-max", "Grow", "maximum", "number");
     Bind(groups, "part-split-seeds", "Split", "seeds", "splitSeeds");
     Bind(groups, "part-merge-parts", "Merge", "parts", "partRefs");
-    Bind(groups, "part-edit-roi", "Paint|Erase|Fill|Island|Grow|Split|Merge", "editRoi", "string");
-    Bind(groups, "part-protection-roi", "Paint|Erase|Fill|Island|Grow|Split|Merge", "protectionRoi", "string");
-    Bind(groups, "part-protected-parts", "Paint|Erase|Fill|Island|Grow|Split|Merge", "protectedParts", "partRefs");
+    Bind(groups, "part-edit-roi", "Paint|Erase|Fill|Island|Grow|Split|Merge|Remove", "editRoi", "string");
+    Bind(groups, "part-protection-roi", "Paint|Erase|Fill|Island|Grow|Split|Merge|Remove", "protectionRoi", "string");
+    Bind(groups, "part-protected-parts", "Paint|Erase|Fill|Island|Grow|Split|Merge|Remove", "protectedParts", "partRefs");
     Bind(groups, "part-background-allowed", "Paint|Grow", "isBackgroundAllowed", "bool");
     Bind(groups, "part-overwrite-parts", "Paint|Grow", "overwriteParts", "partRefs");
     auto& run = AddFooter(spec.footer, "part-start", "开始分割", true);
@@ -1082,7 +1082,7 @@ ProtoPageSpec BuildPartSpec()
     preview.business = false;
     preview.extra = QJsonObject{{"__fromField", "part-tools"},
         {"__map", QJsonObject{{"paint", "Paint"}, {"erase", "Erase"}, {"fill", "Fill"}, {"island", "Island"},
-            {"grow", "Grow"}, {"split", "Split"}, {"merge", "Merge"}}}};
+            {"grow", "Grow"}, {"split", "Split"}, {"merge", "Merge"}, {"remove", "Remove"}}}};
     preview.when = WhenIs("part-tabs", "edit");
     auto& apply = AddFooter(spec.footer, "part-commit", "应用修改", false);
     apply.action = "Commit";

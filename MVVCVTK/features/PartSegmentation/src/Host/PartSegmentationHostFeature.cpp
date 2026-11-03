@@ -1161,6 +1161,10 @@ DataProvenance PartSegmentationHostFeature::Impl::BuildEditProvenance(const Part
             result.operationId = "merge";
             json << "\"parts\":"; bindings(op.parts);
         }
+        else if constexpr (std::is_same_v<Op, PartRemoveEdit>) {
+            result.operationId = "remove";
+            json << "\"target\":"; binding(op.target);
+        }
         else {
             json << "\"target\":"; binding(op.target);
             if constexpr (std::is_same_v<Op, PartBrushEdit>) {

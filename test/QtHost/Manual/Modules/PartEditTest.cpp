@@ -67,7 +67,7 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
             ? "edit-preview:" + summary["previewId"].toString() : "part-edit-targets");
     };
     for (const QString operation : {QString("Paint"), QString("Erase"), QString("Fill"), QString("Island"),
-        QString("Grow"), QString("Split"), QString("Merge"), QString("Undo"), QString("Redo")}) {
+        QString("Grow"), QString("Split"), QString("Merge"), QString("Remove"), QString("Undo"), QString("Redo")}) {
         auto defaults = GetJson(R"({"target":"selected","expectedLabelMap":"current","expectedCatalogRevision":"current","editRoi":"","protectionRoi":"","protectedParts":[]})");
         if (operation == "Undo" || operation == "Redo") defaults = {{"expectedLabelMap", "current"}, {"expectedCatalogRevision", "current"}};
         if (operation == "Merge") defaults.remove("target");
@@ -126,6 +126,7 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
                 }
                 request.operation = edit;
             } else if (operation == "Merge") request.operation = PartMergeEdit{GetParts(p["parts"], *catalog)};
+            else if (operation == "Remove") request.operation = PartRemoveEdit{GetPart(p["target"], *catalog)};
             else request.operation = PartHistoryEdit{operation == "Redo"};
             panel->GetContext().records.SetAdmission(id, {{"expectedLabelMap", GetRefText(request.expectedLabelMap)},
                 {"expectedCatalogRevision", QString::number(request.expectedCatalogRevision)}});
