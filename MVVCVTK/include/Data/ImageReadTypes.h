@@ -63,6 +63,9 @@ struct ImageMetadata final {
     DatasetIdentity identity;
     ImageSourceMetadata source;
     ScalarSemantics scalar;
+    // 源文件标量类型；RAW 由调用方声明，加载后内部仍以 float32 存储。
+    // 默认 Float32 保持既有调用方语义不变。
+    ImageValueType sourceValueType = ImageValueType::Float32;
     std::vector<MetadataAttribute> attributes;
 };
 

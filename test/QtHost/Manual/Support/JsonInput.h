@@ -21,7 +21,7 @@ double GetScalarMidpoint(const ImageDescriptor& image);
 double GetInputNumber(const QJsonObject& object, const char* key, double defaultValue);
 std::array<double, 16> GetAffineMatrix(const QJsonValue& value, bool rigid = false);
 std::array<double, 9> GetDirectionMatrix(const QJsonValue& value);
-std::array<int, 3> GetInputDimensions(const QString& path, const QJsonValue& value);
+std::array<int, 3> GetInputDimensions(const QString& path, const QJsonValue& value, int valueBytes = 4);
 double GetVoxelSpacing(const ImageDescriptor& image);
 double GetInputDiagonal(const ImageDescriptor& image);
 bool GetBool(const QJsonObject& object, const char* key);

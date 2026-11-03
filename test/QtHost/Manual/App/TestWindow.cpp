@@ -2639,7 +2639,7 @@ void TestWindow::ToggleGrayCollapsed(bool collapsed)
     }
 }
 void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, const QJsonArray& spacing,
-    const QJsonArray& origin, const QJsonArray& direction)
+    const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
 {
     auto* panel=GetModule("Data");
     if(!m_isReady || m_isClosing || !panel)return;
@@ -2656,7 +2656,8 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
             {"dimensions",dimensions.size()==3 ? dimensions : QJsonValue()},
             {"spacingLPS",array3(spacing,QJsonArray{1,1,1})},
             {"originLPS",array3(origin,QJsonArray{0,0,0})},
-            {"directionLPS",direction.size()==9 ? direction : identity},{"sourceDigest",""},{"evidenceKind","unconfigured"}});
+            {"directionLPS",direction.size()==9 ? direction : identity},{"sourceDigest",""},{"evidenceKind","unconfigured"},
+            {"valueType",valueType}});
     } catch(const std::exception& error) {
         AppendLog("加载测试体数据失败："+QString::fromUtf8(error.what()));return;
     }

@@ -109,8 +109,9 @@ ProtoPageSpec BuildImportSpec()
     auto& input = AddGroup(spec.groups, {});
     // 参考实现：文件输入、选择…按钮、数据类型、字节序同属一个无标题分组。
     AddField(input, "import-file", "输入文件", "file", "", {}).placeholder = "选择或输入 RAW 数据文件";
-    // 宿主只解码 float32 小端 X 最快；不展示后端不具备的类型。
-    Options(AddField(input, "import-value-type", "数据类型", "combo", "Float32"), {{"Float32", "Float32"}});
+    // 宿主支持 float32/uint16 小端 X 最快；未实现的类型不展示。
+    Options(AddField(input, "import-value-type", "数据类型", "combo", "Float32"),
+        {{"Float32", "Float32"}, {"UInt16", "UInt16"}});
     auto& order = AddField(input, "import-byte-order", "字节序", "modes", "LittleEndian");
     Options(order, {{"LittleEndian", "小端"}, {"BigEndian", "大端"}});
     order.columns = 2;
@@ -133,9 +134,10 @@ ProtoPageSpec BuildImportSpec()
     auto& reset = AddField(info, "reset-import-direction", "单位矩阵", "button");
     reset.bindKind = "localIdentity";
     reset.bindConstant = "import-direction";
-    // 字段接入既有 Load 请求；类型只接受 Float32 小端，字节序按钮保持展示但不写请求。
+    // 字段接入既有 Load 请求；类型写入 valueType，字节序按钮保持展示但不写请求。
     auto& groups = spec.groups;
     Bind(groups, "import-file", "Load", "filePath");
+    Bind(groups, "import-value-type", "Load", "valueType");
     Bind(groups, "import-dimension", "Load", "dimensions", "numbers3");
     IntegerValue(groups, "import-dimension");
     Bind(groups, "import-spacing", "Load", "spacingLPS", "numbers3");

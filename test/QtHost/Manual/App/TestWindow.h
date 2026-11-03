@@ -66,7 +66,7 @@ public:
     // 测试钩子：启动即按既有 Data.Load/ActivateAccepted 协议加载 RAW。
     // 几何参数缺省时沿用原有行为（立方体推断、1 mm、零原点、单位方向）。
     void OpenRaw(const QString& path, const QJsonArray& dimensions = {}, const QJsonArray& spacing = {},
-        const QJsonArray& origin = {}, const QJsonArray& direction = {});
+        const QJsonArray& origin = {}, const QJsonArray& direction = {}, const QString& valueType = {});
     bool HasActiveData() const;
     bool IsGrayHistogramReady() const;
     // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。

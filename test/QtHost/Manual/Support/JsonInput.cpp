@@ -113,25 +113,26 @@ std::array<double, 16> GetAffineMatrix(const QJsonValue& value, bool rigid)
     return matrix;
 }
 
-std::array<int, 3> GetInputDimensions(const QString& path, const QJsonValue& value)
+std::array<int, 3> GetInputDimensions(const QString& path, const QJsonValue& value, int valueBytes)
 {
+    if (valueBytes != 2 && valueBytes != 4) throw std::invalid_argument("RAW 数据类型只支持 2 或 4 字节标量");
     const auto size = QFileInfo(path).size();
-    if (size <= 0 || size % sizeof(float) != 0) throw std::invalid_argument("文件长度不符合 float32 RAW 输入契约");
+    if (size <= 0 || size % valueBytes != 0) throw std::invalid_argument("文件长度不符合所选 RAW 数据类型契约");
     std::array<int,3> dimensions{};
     if (value.isNull() || value.isUndefined()) {
-        const auto count = static_cast<std::uint64_t>(size) / sizeof(float);
+        const auto count = static_cast<std::uint64_t>(size) / static_cast<std::uint64_t>(valueBytes);
         const auto side = static_cast<std::uint64_t>(std::llround(std::cbrt(static_cast<double>(count))));
         if (side == 0 || side > static_cast<std::uint64_t>((std::numeric_limits<int>::max)()) || side * side * side != count)
             throw std::invalid_argument("RAW 没有尺寸头，当前文件不能按立方体推测；请提供 X、Y、Z 尺寸");
         dimensions.fill(static_cast<int>(side));
     } else dimensions = GetArray<int,3>(value);
-    std::uint64_t bytes = sizeof(float);
+    std::uint64_t bytes = static_cast<std::uint64_t>(valueBytes);
     for (const auto side : dimensions) {
         if (side <= 0 || bytes > (std::numeric_limits<std::uint64_t>::max)() / static_cast<std::uint64_t>(side))
             throw std::invalid_argument("体素尺寸必须为正整数且不能溢出");
         bytes *= static_cast<std::uint64_t>(side);
     }
-    if (bytes != static_cast<std::uint64_t>(size)) throw std::invalid_argument("尺寸与文件长度不一致，请核对 X、Y、Z 及 float32 数据类型");
+    if (bytes != static_cast<std::uint64_t>(size)) throw std::invalid_argument("尺寸与文件长度不一致，请核对 X、Y、Z 及 RAW 数据类型");
     return dimensions;
 }
 double GetVoxelSpacing(const ImageDescriptor& image)

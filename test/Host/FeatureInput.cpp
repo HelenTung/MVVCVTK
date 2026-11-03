@@ -134,8 +134,13 @@ HostLoadRequest GetFeatureLoadRequest(const FeatureTestOptions& options, bool is
         throw std::invalid_argument("真实输入需要显式dimensions/spacing/origin/direction");
     if (options.inputFrame != "LPS" || options.inputUnit != "mm")
         throw std::invalid_argument("真实加载边界要求input-frame=LPS、input-unit=mm；内部由Host转换为RAS");
-    if (options.inputFormat != "float32-le-xfastest")
-        throw std::invalid_argument("当前RAW入口仅支持float32-le-xfastest单分量无头数据");
+    ImageValueType sourceValueType = ImageValueType::Float32;
+    if (options.inputFormat == "float32-le-xfastest")
+        sourceValueType = ImageValueType::Float32;
+    else if (options.inputFormat == "uint16-le-xfastest")
+        sourceValueType = ImageValueType::UInt16;
+    else
+        throw std::invalid_argument("当前RAW入口仅支持 float32/uint16 单分量无头数据");
     if (options.datasetId.empty() || options.datasetId.size() > imageDatasetIdByteLimit)
         throw std::invalid_argument("真实输入需要有效dataset-id");
     if ((isAudit || !options.inputDigest.empty())
@@ -152,6 +157,7 @@ HostLoadRequest GetFeatureLoadRequest(const FeatureTestOptions& options, bool is
     request.metadata.identity.datasetId = options.datasetId;
     request.metadata.source.kind = ImageSourceKind::RawFile;
     request.metadata.source.uri = request.filePath;
+    request.metadata.sourceValueType = sourceValueType;
     if (!options.inputDigest.empty()) request.metadata.source.digest = "sha256:" + options.inputDigest;
     request.metadata.attributes = {
         {"input-coordinate-frame", std::string{"LPS"}},

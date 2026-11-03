@@ -795,6 +795,7 @@ int main(int argc, char* argv[])
     parser.addOption({"raw-spacing", "加载 RAW 的体素间距 mm X,Y,Z（测试钩子；缺省 1,1,1）", "X,Y,Z"});
     parser.addOption({"raw-origin", "加载 RAW 的物理原点 mm X,Y,Z（测试钩子；缺省 0,0,0）", "X,Y,Z"});
     parser.addOption({"raw-direction", "加载 RAW 的 3×3 方向余弦行主序（测试钩子；缺省单位矩阵）", "9 个数"});
+    parser.addOption({"raw-type", "加载 RAW 的标量类型 Float32/UInt16（测试钩子；缺省 Float32）", "type"});
     parser.addOption({"state", "就绪后切到图册状态（测试钩子）", "id"});
     parser.addOption({"click-chain", "载入数据后以进程内鼠标事件跑通 12 页点击链（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"click-chain2", "第二轮点击调查与修复验证（测试钩子，参数为证据目录）", "dir"});
@@ -950,6 +951,7 @@ int main(int argc, char* argv[])
         const auto rawSpacing = numberList(parser.value("raw-spacing"));
         const auto rawOrigin = numberList(parser.value("raw-origin"));
         const auto rawDirection = numberList(parser.value("raw-direction"));
+        const auto rawType = parser.value("raw-type");
         const auto transferProbeAltDims = numberList(parser.value("transfer-probe-alt-dims"));
         const auto transferProbeAltSpacing = numberList(parser.value("transfer-probe-alt-spacing"));
         if (!screenshot.isEmpty()) {
@@ -971,12 +973,12 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
                 // 测试体数据先按既有加载协议装载，激活完成后再切页/切状态。
-                if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection); *opened = true; return; }
+                if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType); *opened = true; return; }
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
@@ -1458,10 +1460,10 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
             auto navigated = std::make_shared<bool>(false);
             auto started = std::make_shared<bool>(false);
             poll->setInterval(100);
-            QObject::connect(poll, &QTimer::timeout, &window, [&window, poll, clock, perfSweep, perfActions, page, openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, opened, navigated, started] {
+            QObject::connect(poll, &QTimer::timeout, &window, [&window, poll, clock, perfSweep, perfActions, page, openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, opened, navigated, started] {
                 const auto elapsed = clock->elapsed();
                 if (!window.GetIsReady() && elapsed < 120000) return;
-                if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection); *opened = true; return; }
+                if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType); *opened = true; return; }
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 480000) return;
                 if (!page.isEmpty() && !*navigated) { window.ShowPage(page); *navigated = true; return; }
                 if (*started) return;

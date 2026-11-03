@@ -305,6 +305,14 @@ std::optional<VolumeLayout> HostCommandRouter::Impl::BuildLoadLayout(
     const HostLoadRequest& request) const
 {
     auto dimensions = request.geometry.dimensions;
+    if (request.metadata.source.kind == ImageSourceKind::RawFile) {
+        // RAW 只接受显式声明的受支持标量类型；加载后内部统一为 float32。
+        const auto sourceType = request.metadata.sourceValueType;
+        if (sourceType != ImageValueType::Float32
+            && sourceType != ImageValueType::UInt16) {
+            return std::nullopt;
+        }
+    }
     if (dimensions == std::array<int, 3>{ 0, 0, 0 }) {
         if (request.metadata.source.kind
             != ImageSourceKind::RawFile) {

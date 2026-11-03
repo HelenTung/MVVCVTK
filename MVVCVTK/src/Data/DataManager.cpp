@@ -727,6 +727,56 @@ public:
         return !stopToken.GetIsStopped();
     }
 
+    // uint16 源：与 float32 路径相同的 LPS→RAS（整片反向）与分块，值原样转 float32。
+    bool SetRasScalarsU16(
+        const std::uint16_t* src,
+        float* dst,
+        const int dims[3],
+        size_t availableCount,
+        const TaskStopToken& stopToken) const
+    {
+        const auto voxelCount = GetVoxelCount(dims);
+        if (!voxelCount) {
+            return false;
+        }
+        const size_t nx = static_cast<size_t>(dims[0]);
+        const size_t ny = static_cast<size_t>(dims[1]);
+        const size_t nz = static_cast<size_t>(dims[2]);
+        const size_t sliceSize = nx * ny;
+        const size_t totalCount = *voxelCount;
+
+        if (!dst || totalCount == 0 || availableCount > totalCount
+            || stopToken.GetIsStopped()) {
+            return false;
+        }
+        if (!src || availableCount == 0) {
+            std::fill(dst, dst + totalCount, 0.0f);
+            return !stopToken.GetIsStopped();
+        }
+        if (availableCount != totalCount) {
+            return false;
+        }
+        const auto convert = [&](std::size_t first, std::size_t last) {
+            for (auto z = first; z < last; ++z) {
+                if (stopToken.GetIsStopped()) return false;
+                const auto* begin = src + z * sliceSize;
+                auto* out = dst + z * sliceSize;
+                for (std::size_t i = 0; i < sliceSize; ++i)
+                    out[i] = static_cast<float>(begin[sliceSize - 1 - i]);
+            }
+            return !stopToken.GetIsStopped();
+        };
+        const auto workers = totalCount < 4U * 1024U * 1024U ? std::size_t{1}
+            : std::min({nz, std::size_t{4},
+                static_cast<std::size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+        std::vector<std::future<bool>> work;
+        for (std::size_t i = 1; i < workers; ++i)
+            work.push_back(std::async(std::launch::async, convert, nz * i / workers, nz * (i + 1) / workers));
+        bool isSucceeded = convert(0, nz / workers);
+        for (auto& task : work) isSucceeded = task.get() && isSucceeded;
+        return isSucceeded;
+    }
+
     std::string GetOrientName(Orientation value) const
     {
         switch (value) {
@@ -2362,8 +2412,25 @@ bool RawVolumeDataManager::SetDataLoaded(
     std::error_code fileError;
     const auto fileBytes = std::filesystem::file_size(
         PlatformPath::GetNativePath(filePath), fileError);
-    if (fileError || fileBytes != layout.GetByteCount()
-        || fileBytes > std::numeric_limits<std::uint64_t>::max()
+    const auto sourceType = layout.GetMetadata().sourceValueType;
+    std::size_t bytesPerVoxel = 0;
+    switch (sourceType) {
+    case ImageValueType::Float32:
+        bytesPerVoxel = sizeof(float);
+        break;
+    case ImageValueType::UInt16:
+        bytesPerVoxel = sizeof(std::uint16_t);
+        break;
+    default:
+        return false; // RAW 只接受显式声明的 float32/uint16（float16 后续提交加入）。
+    }
+    const auto voxelCount = layout.GetVoxelCount();
+    if (voxelCount == 0
+        || voxelCount > (std::numeric_limits<std::uint64_t>::max)() / bytesPerVoxel) {
+        return false;
+    }
+    const auto expectedBytes = static_cast<std::uint64_t>(voxelCount) * bytesPerVoxel;
+    if (fileError || static_cast<std::uint64_t>(fileBytes) != expectedBytes
         || stopToken.GetIsStopped()) {
         return false;
     }
@@ -2389,10 +2456,17 @@ bool RawVolumeDataManager::SetDataLoaded(
     float* dst = static_cast<float*>(newImage->GetScalarPointer());
     MemMappedFile mmf;
     if (!mmf.Load(filePath) || stopToken.GetIsStopped()
-        || mmf.GetSize() != layout.GetByteCount()
-        || !m_impl->SetRasScalars(
+        || static_cast<std::uint64_t>(mmf.GetSize()) != expectedBytes) {
+        return false;
+    }
+    const bool isLoaded = sourceType == ImageValueType::UInt16
+        ? m_impl->SetRasScalarsU16(
+            static_cast<const std::uint16_t*>(mmf.GetData()), dst,
+            rasDims, voxelCount, stopToken)
+        : m_impl->SetRasScalars(
             static_cast<const float*>(mmf.GetData()), dst,
-            rasDims, layout.GetVoxelCount(), stopToken)) {
+            rasDims, voxelCount, stopToken);
+    if (!isLoaded) {
         return false;
     }
 

@@ -3,6 +3,7 @@
 #include "Support/ReferenceDataSource.h"
 #include "Support/ParameterEditor.h"
 #include <QFileInfo>
+#include <array>
 #include <QElapsedTimer>
 #include <chrono>
 #include <cmath>
@@ -43,9 +44,15 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
             FeatureTestOptions options;
             const auto path = GetText(params, "filePath");
             if (!QFileInfo::exists(path)) throw std::invalid_argument("输入文件不存在");
+            QString format = GetText(params, "valueType");
+            if (format == "Float32") format = "float32-le-xfastest";
+            else if (format == "UInt16") format = "uint16-le-xfastest";
+            else if (format == "Float16") format = "float16-le-xfastest";
+            if (format.isEmpty()) format = "float32-le-xfastest";
+            const int valueBytes = format.startsWith("uint16") || format.startsWith("float16") ? 2 : 4;
             options.inputPath = path.toUtf8().toStdString();
             options.hasDimensions = true;
-            options.dimensions = GetInputDimensions(path,params["dimensions"]);
+            options.dimensions = GetInputDimensions(path,params["dimensions"],valueBytes);
             options.spacing = GetArray<double, 3>(params["spacingLPS"]);
             options.origin = GetArray<double, 3>(params["originLPS"]);
             options.direction = GetDirectionMatrix(params["directionLPS"]);
@@ -54,7 +61,7 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
             options.inputDigest = GetText(params, "sourceDigest").toStdString();
             options.inputFrame = "LPS";
             options.inputUnit = "mm";
-            options.inputFormat = "float32-le-xfastest";
+            options.inputFormat = format.toStdString();
             auto request = GetFeatureLoadRequest(options, false);
             request.metadata.attributes.push_back({"manual.evidence", GetText(params, "evidenceKind").toStdString()});
             panel->SendHost(id, std::move(request));
@@ -157,7 +164,13 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
         }, TestPolicy::Compute, true);
     panel->onObserve = [panel,activation] {
         auto* load = panel->GetParameterEditor("Load");
-        try { load->GetField("dimensions")->SetDefaultValue(GetValues(GetInputDimensions(load->GetField("filePath")->GetValue().toString(),QJsonValue()))); }
+        try {
+            const auto path = load->GetField("filePath")->GetValue().toString();
+            std::array<int, 3> dims{};
+            try { dims = GetInputDimensions(path, QJsonValue(), 4); }
+            catch (const std::exception&) { dims = GetInputDimensions(path, QJsonValue(), 2); }
+            load->GetField("dimensions")->SetDefaultValue(GetValues(dims));
+        }
         catch (const std::exception&) { load->GetField("dimensions")->SetDefaultValue(QJsonArray{0,0,0}); }
         // Comparison exports below read immutable results through the public ports.
         QJsonArray labels;
