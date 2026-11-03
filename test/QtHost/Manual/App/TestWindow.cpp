@@ -2545,7 +2545,14 @@ bool TestWindow::ApplyState(const QString& state)
                 if(rois.size()<1)return;
                 roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;
             }
-            if(*step==3){roi->SendAction("SetDraft",QJsonObject{{"shape","Sphere"},{"radius",15.0},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI SetDraft2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
+            if(*step==3){
+                double seedRadius = 15.0;
+                if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+                    const double span = std::min({(image->dims[0] - 1) * image->spacing[0],
+                        (image->dims[1] - 1) * image->spacing[1], (image->dims[2] - 1) * image->spacing[2]});
+                    seedRadius = std::max(image->spacing[0], span * 0.1);
+                }
+                roi->SendAction("SetDraft",QJsonObject{{"shape","Sphere"},{"radius",seedRadius},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI SetDraft2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
             if(*step==4){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
             if(rois.size()>=2){
                 if(removeGroup && !*removed){
@@ -2885,10 +2892,13 @@ bool TestWindow::ApplyState(const QString& state)
                 set(QString("roi-size-%1").arg(axis),QString::number(input->dims[axis]*input->spacing[axis],'g',12));
         }else if(state=="roi-sphere-save"){
             if(auto* button=findChild<QAbstractButton*>("roi-shape-Sphere"))button->click();
-            set("roi-radius","5");
+            const double span=std::min({(input->dims[0]-1)*input->spacing[0],(input->dims[1]-1)*input->spacing[1],(input->dims[2]-1)*input->spacing[2]});
+            set("roi-radius",QString::number(std::max(input->spacing[0],span*0.1),'g',12));
         }else{
             if(auto* button=findChild<QAbstractButton*>("roi-shape-Cylinder"))button->click();
-            set("roi-radius","3");set("roi-height","10");
+            const double span=std::min({(input->dims[0]-1)*input->spacing[0],(input->dims[1]-1)*input->spacing[1],(input->dims[2]-1)*input->spacing[2]});
+            set("roi-radius",QString::number(std::max(input->spacing[0],span*0.06),'g',12));
+            set("roi-height",QString::number(std::max(input->spacing[2],(input->dims[2]-1)*input->spacing[2]*0.3),'g',12));
             set("roi-axis-0","0");set("roi-axis-1","0");set("roi-axis-2","1");
         }
         m_stateReady=false;
@@ -2917,8 +2927,14 @@ bool TestWindow::ApplyState(const QString& state)
             // textEdited 只由用户输入发出；证据钩子显式发同信号，走与手工输入相同的刷新判定。
             QMetaObject::invokeMethod(edit,"textEdited",Qt::DirectConnection,Q_ARG(QString,text));
         };
-        setUser("roi-center-0","1");setUser("roi-center-1","2");setUser("roi-center-2","3");
-        setUser("roi-size-0","20");setUser("roi-size-1","30");setUser("roi-size-2","40");
+        if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const double center = image->origin[axis] + (image->dims[axis] - 1) * 0.5 * image->spacing[axis];
+                const double span = (image->dims[axis] - 1) * image->spacing[axis];
+                setUser(QString("roi-center-%1").arg(axis), QString::number(center, 'g', 12));
+                setUser(QString("roi-size-%1").arg(axis), QString::number(std::max(image->spacing[axis], span / 4.0), 'g', 12));
+            }
+        }
         m_stateReady=false;
         QTimer::singleShot(800,this,[this,page]{
             // 同一数据修订下的无关刷新：不得覆盖手动值。
@@ -3233,7 +3249,13 @@ bool TestWindow::ApplyState(const QString& state)
                 }
                 if(state=="bclass-part-split"){
                     if(auto* button=findChild<QAbstractButton*>("part-tools-split"))button->click();
-                    page->SetFieldText("part-split-seeds","10,10,10,1;20,20,20,2");
+                    if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+                        const auto a0 = std::max(1, image->dims[0] / 3), b0 = std::max(a0 + 1, image->dims[0] * 2 / 3);
+                        const auto a1 = std::max(1, image->dims[1] / 3), b1 = std::max(a1 + 1, image->dims[1] * 2 / 3);
+                        const auto a2 = std::max(1, image->dims[2] / 3), b2 = std::max(a2 + 1, image->dims[2] * 2 / 3);
+                        page->SetFieldText("part-split-seeds", QString("%1,%2,%3,1;%4,%5,%6,2")
+                            .arg(a0).arg(a1).arg(a2).arg(b0).arg(b1).arg(b2));
+                    }
                     page->ScrollToField("part-split-seeds");
                     timer->stop();timer->deleteLater();m_stateReady=true;
                     std::cout<<"BCLASSPART split-rows-ready"<<std::endl;
@@ -4558,9 +4580,17 @@ void TestWindow::RunClickChain(const QString& outputDir)
     clickWidget(findChild<QPushButton*>("pose-begin"));
     pump(600);
     clickWidget(findChild<QAbstractButton*>("pose-mode-translate"));
-    typeInto("pose-translation-0", "5");
-    typeInto("pose-translation-1", "-3");
-    typeInto("pose-translation-2", "2");
+    {
+        double tx = 5.0, ty = -3.0, tz = 2.0;
+        if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+            tx = (image->dims[0] - 1) * image->spacing[0] * 0.05;
+            ty = -(image->dims[1] - 1) * image->spacing[1] * 0.03;
+            tz = (image->dims[2] - 1) * image->spacing[2] * 0.02;
+        }
+        typeInto("pose-translation-0", QString::number(tx, 'g', 8));
+        typeInto("pose-translation-1", QString::number(ty, 'g', 8));
+        typeInto("pose-translation-2", QString::number(tz, 'g', 8));
+    }
     clickWidget(findChild<QPushButton*>("pose-confirm"));
     pump(1200);
     note("FEEDBACK " + GetFeedback());
@@ -4569,9 +4599,13 @@ void TestWindow::RunClickChain(const QString& outputDir)
     clickWidget(findChild<QAbstractButton*>("pose-mode-rotate"));
     clickWidget(findChild<QAbstractButton*>("pose-axis-2"));
     typeInto("pose-scalar", "30");
-    typeInto("pose-center-0", "0");
-    typeInto("pose-center-1", "0");
-    typeInto("pose-center-2", "0");
+    if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+        typeInto("pose-center-0", QString::number(image->origin[0] + (image->dims[0] - 1) * 0.5 * image->spacing[0], 'g', 8));
+        typeInto("pose-center-1", QString::number(image->origin[1] + (image->dims[1] - 1) * 0.5 * image->spacing[1], 'g', 8));
+        typeInto("pose-center-2", QString::number(image->origin[2] + (image->dims[2] - 1) * 0.5 * image->spacing[2], 'g', 8));
+    } else {
+        typeInto("pose-center-0", "0"); typeInto("pose-center-1", "0"); typeInto("pose-center-2", "0");
+    }
     clickWidget(findChild<QPushButton*>("pose-confirm"));
     pump(1200);
     note("FEEDBACK " + GetFeedback());
@@ -4618,7 +4652,12 @@ void TestWindow::RunClickChain(const QString& outputDir)
     navigate("mode-Roi", "nav-Roi");
     waitPage("roi");
     clickWidget(findChild<QAbstractButton*>("roi-shape-Sphere"));
-    typeInto("roi-radius", "5");
+    if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+        const double span = std::min({(image->dims[0] - 1) * image->spacing[0], (image->dims[1] - 1) * image->spacing[1], (image->dims[2] - 1) * image->spacing[2]});
+        typeInto("roi-radius", QString::number(std::max(image->spacing[0], span * 0.05), 'g', 8));
+    } else {
+        typeInto("roi-radius", "5");
+    }
     clickWidget(findChild<QPushButton*>("roi-save"));
     pump(2500);
     note("FEEDBACK " + GetFeedback());
@@ -5067,7 +5106,12 @@ void TestWindow::RunClickChain2(const QString& outputDir)
     navigate("mode-Roi", "nav-Roi");
     waitPage("roi");
     clickWidget(findChild<QAbstractButton*>("roi-shape-Sphere"));
-    typeInto("roi-radius", "5");
+    if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+        const double span = std::min({(image->dims[0] - 1) * image->spacing[0], (image->dims[1] - 1) * image->spacing[1], (image->dims[2] - 1) * image->spacing[2]});
+        typeInto("roi-radius", QString::number(std::max(image->spacing[0], span * 0.05), 'g', 8));
+    } else {
+        typeInto("roi-radius", "5");
+    }
     clickWidget(findChild<QPushButton*>("roi-save"));
     pump(2500);
     note("FEEDBACK " + GetFeedback());
@@ -5755,7 +5799,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         pump(200);
         const auto d = descriptor();
         if (d) {
-            const double cx = d->origin[0] + (d->dims[0] - 1) * 0.5 * d->spacing[0] + index * 0.2;
+            const double cx = d->origin[0] + (d->dims[0] - 1) * 0.5 * d->spacing[0] + index * 0.6 * d->spacing[0];
             const double cy = d->origin[1] + (d->dims[1] - 1) * 0.5 * d->spacing[1];
             const double cz = d->origin[2] + (d->dims[2] - 1) * 0.5 * d->spacing[2];
             const double sx = (d->dims[0] - 1) * d->spacing[0];
@@ -6270,9 +6314,16 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                      observed["preparationProblem"].toString().isEmpty() ? QString("<none>")
                          : observed["preparationProblem"].toString().replace('\n', " | ")));
         }
-        // 整卷尺度约 12×36×12 mm；默认 1 mm 搜索距离不足以跨过常见壁厚，
-        // 显式放宽到 3 mm 并保留采样间距 0.1 mm。该值随参数记录进报告。
-        if (auto* page = ActivePage()) page->SetFieldText("wall-distance", "3");
+        // 搜索距离按当前数据最小物理跨度取 4%，随数据与 spacing 自动缩放。
+        if (auto* page = ActivePage()) {
+            double distance = 3.0;
+            if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+                const double span = std::min({(image->dims[0] - 1) * image->spacing[0],
+                    (image->dims[1] - 1) * image->spacing[1], (image->dims[2] - 1) * image->spacing[2]});
+                distance = std::max(image->spacing[0], span * 0.04);
+            }
+            page->SetFieldText("wall-distance", QString::number(distance, 'g', 8));
+        }
         pump(300);
         checkBusinessSource("WALL-M1", "wall-mesh");
         if (auto* panel = GetModule("Wall")) {
@@ -6451,7 +6502,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         note("C13 CONTOUR ref=" + contourRoi);
         runOp("refinement", "morphology", "roi-morph-operation", "refinement", [&] {
             typeInto("roi-morph-input", firstRoi);
-            typeInto("roi-refine-search", "1.0");
+            if (const auto d = descriptor()) typeInto("roi-refine-search", QString::number(d->spacing[0] * 2.0, 'g', 8));
             typeInto("roi-refine-edge", "0");
         });
         runOp("smoothing", "morphology", "roi-morph-operation", "smoothing", [&] {
@@ -6470,8 +6521,10 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             typeInto("roi-component-hole", "0");
         });
         runOp("threshold", "threshold", "", "", [&] {
-            typeInto("roi-threshold-range-0", "0");
-            typeInto("roi-threshold-range-1", "1");
+            if (const auto d = descriptor()) {
+                typeInto("roi-threshold-range-0", QString::number(d->scalarRange[0], 'g', 8));
+                typeInto("roi-threshold-range-1", QString::number(d->scalarRange[1], 'g', 8));
+            }
         });
         runOp("grow-static", "grow", "", "", [&] {
             if (const auto d = descriptor()) {
@@ -6501,11 +6554,11 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         // 自适应多边形/线需要单一平面 Contour 草稿或正式目标。
         runOp("adaptive-polygon", "adaptive", "roi-adaptive-mode", "AdaptivePolygon", [&] {
             typeInto("roi-adaptive-input", contourRoi);
-            typeInto("roi-adaptive-search", "1.0");
+            if (const auto d = descriptor()) typeInto("roi-adaptive-search", QString::number(d->spacing[0] * 2.0, 'g', 8));
         });
         runOp("adaptive-line", "adaptive", "roi-adaptive-mode", "AdaptiveLine", [&] {
             typeInto("roi-adaptive-input", contourRoi);
-            typeInto("roi-adaptive-line-radius", "0.5");
+            if (const auto d = descriptor()) typeInto("roi-adaptive-line-radius", QString::number(d->spacing[0] * 2.0, 'g', 8));
         });
         runOp("crack", "crack", "roi-crack-type", "Planar", [&] {
             if (const auto d = descriptor())
@@ -7126,7 +7179,7 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
         if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) { button->click(); pump(200); }
         clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
         pump(200);
-        setVector("roi-center", cx + index * 0.2, cy, cz);
+        setVector("roi-center", cx + index * 0.6 * (descriptor ? descriptor->spacing[0] : 1.0), cy, cz);
         if (shape == "Box" || shape == "Ellipsoid") setVector("roi-size", sx / 3.0, sy / 3.0, sz / 3.0);
         if (shape == "Sphere" || shape == "Brush") typeInto("roi-radius", QString::number(radius, 'g', 8));
         if (shape == "Cylinder" || shape == "Cone") {
@@ -8208,7 +8261,13 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         scrollTo("roi-center");
         setVector("roi-center", cx, cy, cz);
         scrollTo("roi-size");
-        setVector("roi-size", 8, 8, 8);
+        if (const auto image = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+            setVector("roi-size", (image->dims[0] - 1) * image->spacing[0] / 4.0,
+                (image->dims[1] - 1) * image->spacing[1] / 4.0,
+                (image->dims[2] - 1) * image->spacing[2] / 4.0);
+        } else {
+            setVector("roi-size", 8, 8, 8);
+        }
         const auto boxBefore = refSet();
         clickWidget(findChild<QPushButton*>("roi-save"));
         pump(2500);
