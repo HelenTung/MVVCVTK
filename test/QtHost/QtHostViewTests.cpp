@@ -2067,6 +2067,18 @@ int GetRenderContractFailCount()
     const bool hasSamePointerNewPipeline = isoMapper
         && isoMapper->GetInputConnection(0, 0)
             != ultraIsoInput.GetPointer();
+    std::cout << "ISO_TIER_DIAG profiles=" << areIsoProfilesValid
+        << " auto=" << isAutoIsoBounded
+        << " invalidQuality=" << isInvalidIsoRejected
+        << " badMask=" << isMisalignedMaskRejected
+        << " rollback=" << isMisalignedRollbackValid
+        << " rebuilt=" << isSamePointerRebuilt
+        << " newPipeline=" << hasSamePointerNewPipeline
+        << " qualityUltra=" << (isoQualityStrategy.GetQuality() == VolumeQuality::Ultra)
+        << " mapperSame=" << (isoQualityActor->GetMapper() == isoMapperIdentity)
+        << " ultraConn=" << ultraIsoInput.GetPointer()
+        << " currentConn=" << (isoMapper ? isoMapper->GetInputConnection(0, 0) : nullptr)
+        << std::endl;
     failureCount += GetCaseResult(
         areIsoProfilesValid
             && isAutoIsoBounded

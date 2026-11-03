@@ -602,6 +602,10 @@ bool IsoSurfaceStrategy::SetProduct(
     }
     const bool isEmptySurface = !result.product->surface
         || result.product->surface->GetNumberOfPolys() <= 0;
+    // 锚点只保持渲染事务；每次提交给 mapper 独立浅拷贝，保证输入连接随产品提交
+    // 变化，而不是复用同一个 vtkPolyData 对象（VTK 对同一数据对象重复设置输入
+    // 不会产生新的管线身份）。
+    vtkSmartPointer<vtkPolyData> surface;
     if (isEmptySurface) {
         // 三个共线点（体最小角、中心、最大角）组成零面积三角形：栅格化不产生
         // 任何像素，但 polydata 的 bounds 仍是输入体范围，ResetCamera 取景与
@@ -625,9 +629,11 @@ bool IsoSurfaceStrategy::SetProduct(
         m_emptySurfaceAnchor->SetPoints(points);
         m_emptySurfaceAnchor->SetPolys(triangles);
         m_emptySurfaceAnchor->Modified();
+        surface = vtkSmartPointer<vtkPolyData>::New();
+        surface->ShallowCopy(m_emptySurfaceAnchor);
+    } else {
+        surface = result.product->surface;
     }
-    const auto surface = isEmptySurface
-        ? m_emptySurfaceAnchor : result.product->surface;
     if (!m_activeProduct || m_activeProduct->surface != surface)
         m_mapper->SetInputData(surface);
     m_mapper->SetPreparedProduct(result.product);
