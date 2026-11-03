@@ -7168,6 +7168,13 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
     const double cx = descriptor->origin[0] + (descriptor->dims[0] - 1) * 0.5 * descriptor->spacing[0];
     const double cy = descriptor->origin[1] + (descriptor->dims[1] - 1) * 0.5 * descriptor->spacing[1];
     const double cz = descriptor->origin[2] + (descriptor->dims[2] - 1) * 0.5 * descriptor->spacing[2];
+    const double editSpanX = (descriptor->dims[0] - 1) * descriptor->spacing[0];
+    const double editSpanY = (descriptor->dims[1] - 1) * descriptor->spacing[1];
+    const double editSpanZ = (descriptor->dims[2] - 1) * descriptor->spacing[2];
+    const double editRadius = std::max(descriptor->spacing[0],
+        std::min({editSpanX, editSpanY, editSpanZ}) * 0.05);
+    const double editHeight = std::max(descriptor->spacing[2], editSpanZ * 0.2);
+    const double editStep = descriptor->spacing[0] * 2.0;
     const double sx = (descriptor->dims[0] - 1) * descriptor->spacing[0];
     const double sy = (descriptor->dims[1] - 1) * descriptor->spacing[1];
     const double sz = (descriptor->dims[2] - 1) * descriptor->spacing[2];
@@ -7936,8 +7943,8 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         .arg(QString::number(cy, 'g', 8)).arg(QString::number(cz, 'g', 8)));
 
     // 1. 新建球/圆柱；球作为形态学输入，圆柱作为编辑目标。
-    const auto sphere = createRoi("Sphere", QJsonArray{cx, cy, cz}, 1.5, 0.0, "sphere");
-    const auto cylinder = createRoi("Cylinder", QJsonArray{cx + 1.0, cy, cz}, 1.5, 8.0, "cylinder");
+    const auto sphere = createRoi("Sphere", QJsonArray{cx, cy, cz}, editRadius, 0.0, "sphere");
+    const auto cylinder = createRoi("Cylinder", QJsonArray{cx + editStep, cy, cz}, editRadius, editHeight, "cylinder");
     if (!sphere || !cylinder) { note("CREATE_ABORT"); flush(); return; }
     shot("create-after");
     note(QString("CREATE ROI_COUNT=%1").arg(rois().size()));
@@ -7962,11 +7969,11 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     }
     shot("edit-before-change");
     scrollTo("roi-center");
-    typeInto("roi-center-0", QString::number(cx + 3.0, 'g', 8));
+    typeInto("roi-center-0", QString::number(cx + editStep * 2.0, 'g', 8));
     scrollTo("roi-radius");
-    typeInto("roi-radius", "2.0");
+    typeInto("roi-radius", QString::number(editRadius, 'g', 8));
     scrollTo("roi-height");
-    typeInto("roi-height", "10");
+    typeInto("roi-height", QString::number(editHeight, 'g', 8));
     clickWidget(findChild<QPushButton*>("roi-save-edit"));
     pump(3200);
     note("EDIT feedback=" + GetFeedback());
@@ -8312,7 +8319,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         scrollTo("roi-task");
         clickWidget(findChild<QAbstractButton*>("roi-task-create"));
         pump(400);
-        sphereRoi = createRoi("Sphere", QJsonArray{cx, cy, cz}, 3.0, 0.0, "tool-sphere");
+        sphereRoi = createRoi("Sphere", QJsonArray{cx, cy, cz}, editRadius, 0.0, "tool-sphere");
         if (sphereRoi) {
             const auto sphereEntity = GetRefText(sphereRoi->revision).section(':', 0, 0);
             scrollTo("roi-task");
