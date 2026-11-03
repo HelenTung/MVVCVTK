@@ -229,19 +229,31 @@ void TransferEditor::BuildUi()
     m_gradientOn = new QCheckBox("启用", gradient);
     m_gradientOn->setObjectName("tf-gradient-on");
     m_gradientOn->setChecked(true);
+    m_gradientList = new QListWidget(gradient);
+    m_gradientList->setObjectName("tf-gradient-list");
+    m_gradientList->setMaximumHeight(96);
     auto* gradientFields = new QWidget(gradient);
     auto* gradientFieldsLayout = new QHBoxLayout(gradientFields);
     gradientFieldsLayout->setContentsMargins(0, 0, 0, 0);
     gradientFieldsLayout->setSpacing(6);
-    m_gradientLow = new QLineEdit(gradientFields);
-    m_gradientLow->setObjectName("tf-gradient-low");
-    m_gradientLow->setPlaceholderText("下限（自动）");
-    m_gradientHigh = new QLineEdit(gradientFields);
-    m_gradientHigh->setObjectName("tf-gradient-high");
-    m_gradientHigh->setPlaceholderText("上限（自动）");
-    gradientFieldsLayout->addWidget(m_gradientLow, 1);
-    gradientFieldsLayout->addWidget(m_gradientHigh, 1);
+    m_gradientScalar = new QLineEdit(gradientFields);
+    m_gradientScalar->setObjectName("tf-gradient-scalar");
+    m_gradientScalar->setPlaceholderText("梯度");
+    m_gradientAlpha = new QLineEdit(gradientFields);
+    m_gradientAlpha->setObjectName("tf-gradient-alpha");
+    m_gradientAlpha->setPlaceholderText("不透明度");
+    auto* gradientAdd = new QPushButton("添加", gradientFields);
+    gradientAdd->setObjectName("tf-gradient-add");
+    gradientAdd->setProperty("uiCompact", true);
+    auto* gradientRemove = new QPushButton("删除", gradientFields);
+    gradientRemove->setObjectName("tf-gradient-remove");
+    gradientRemove->setProperty("uiCompact", true);
+    gradientFieldsLayout->addWidget(m_gradientScalar, 1);
+    gradientFieldsLayout->addWidget(m_gradientAlpha, 1);
+    gradientFieldsLayout->addWidget(gradientAdd);
+    gradientFieldsLayout->addWidget(gradientRemove);
     gradientLayout->addWidget(m_gradientOn);
+    gradientLayout->addWidget(m_gradientList);
     gradientLayout->addWidget(gradientFields);
     rightLayout->addWidget(gradient);
     rightLayout->addStretch(1);
@@ -266,6 +278,9 @@ void TransferEditor::BuildUi()
     connect(closeTop, &QPushButton::clicked, this, &QDialog::hide);
     connect(close, &QPushButton::clicked, this, &QDialog::hide);
     connect(add, &QPushButton::clicked, this, [this] { AddNode(); });
+    connect(gradientAdd, &QPushButton::clicked, this, [this] { AddGradientNode(); });
+    connect(gradientRemove, &QPushButton::clicked, this, [this] { RemoveGradientNode(); });
+    connect(m_gradientOn, &QCheckBox::toggled, this, [this](bool) { Publish(true); });
     connect(m_scalar, &QLineEdit::textChanged, this, [this] { EditCurrent(); });
     connect(m_alpha, &QLineEdit::textChanged, this, [this] { EditCurrent(); });
     for (auto* edit : m_rgb) connect(edit, &QLineEdit::textChanged, this, [this] { EditCurrent(); });
@@ -577,6 +592,58 @@ void TransferEditor::EditCurrent()
     NotifyModelChanged();
     SchedulePublish(true);
 }
+void TransferEditor::AddGradientNode()
+{
+    double gradient = 0.0;
+    double alpha = 0.0;
+    if (!Numeric(m_gradientScalar ? m_gradientScalar->text() : QString(), gradient)
+        || !Numeric(m_gradientAlpha ? m_gradientAlpha->text() : QString(), alpha)
+        || !std::isfinite(gradient) || gradient < 0.0
+        || !std::isfinite(alpha) || alpha < 0.0 || alpha > 1.0) {
+        ShowBackendError("梯度节点需要非负梯度值和 0..1 的不透明度。");
+        return;
+    }
+    auto position = std::lower_bound(
+        m_gradientNodes.begin(), m_gradientNodes.end(), gradient,
+        [](const std::pair<double, double>& node, const double value) {
+            return node.first < value;
+        });
+    m_gradientNodes.insert(position, { gradient, alpha });
+    RefreshGradientList();
+    Publish(true);
+}
+
+void TransferEditor::RemoveGradientNode()
+{
+    if (!m_gradientList) return;
+    const int index = m_gradientList->currentRow();
+    if (index < 0 || index >= static_cast<int>(m_gradientNodes.size())) return;
+    m_gradientNodes.erase(m_gradientNodes.begin() + index);
+    RefreshGradientList();
+    Publish(true);
+}
+
+void TransferEditor::RefreshGradientList()
+{
+    if (!m_gradientList) return;
+    const QSignalBlocker blocker(m_gradientList);
+    m_gradientList->clear();
+    for (const auto& [gradient, alpha] : m_gradientNodes) {
+        m_gradientList->addItem(QString("%1 → %2")
+            .arg(QString::number(gradient, 'g', 8),
+                QString::number(alpha, 'g', 4)));
+    }
+}
+
+QJsonArray TransferEditor::GradientNodesJson() const
+{
+    QJsonArray nodes;
+    for (const auto& [gradient, alpha] : m_gradientNodes) {
+        nodes.append(QJsonArray{ gradient, alpha });
+    }
+    return nodes;
+}
+
 void TransferEditor::AddNode()
 {
     if (m_invalid || m_nodes.empty()) return;
@@ -715,13 +782,12 @@ void TransferEditor::Publish(bool final)
     }
     // 拖动预览走现有 Set 的 Low 质量档；松手恢复用户原档位。数值编辑只在末尾提交一次。
     QJsonObject params{{"viewId", "primary-3d"}, {"transfer", BuildTransfer()}};
-    // 梯度不透明度作用于梯度幅值，与灰度 opacityNodes 分开下发；空值保持自动。
-    if (m_gradientOn) params["gradientEnabled"] = m_gradientOn->isChecked();
-    if (m_gradientLow && !m_gradientLow->text().trimmed().isEmpty()) {
-        params["gradientLower"] = m_gradientLow->text().trimmed();
+    // 梯度不透明度按节点下发（梯度幅值, 不透明度）；关闭时下发空数组回到默认。
+    if (m_gradientOn && !m_gradientOn->isChecked()) {
+        params["gradientOpacity"] = QJsonArray{};
     }
-    if (m_gradientHigh && !m_gradientHigh->text().trimmed().isEmpty()) {
-        params["gradientUpper"] = m_gradientHigh->text().trimmed();
+    else if (!m_gradientNodes.empty()) {
+        params["gradientOpacity"] = GradientNodesJson();
     }
     if (!final && !m_restoreQuality.isEmpty() && m_restoreQuality != "Low") {
         params["quality"] = "Low";

@@ -273,6 +273,20 @@ bool GetTransferEqual(
     }
     return true;
 }
+// 梯度不透明度节点逐项比较，用于同口径判断换源与加载期编辑。
+bool GetGradientEqual(
+    const std::vector<GradientOpacityNode>& left,
+    const std::vector<GradientOpacityNode>& right)
+{
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (std::abs(left[index].gradient - right[index].gradient) > 1e-9
+            || std::abs(left[index].opacity - right[index].opacity) > 1e-9) {
+            return false;
+        }
+    }
+    return true;
+}
 } // namespace
 
 namespace {
@@ -3020,6 +3034,7 @@ DataStageStatus AppRuntime::StartDataStage(
         stage.transitionRevision = m_transitionRevision;
         stage.nextParams = GetRenderParams(UpdateFlags::All);
         stage.startTransfer = stage.nextParams.volumeTransferFunction;
+        stage.startGradient = GetGradientOpacity();
         if (m_dataStageIdentity
             && m_dataStageIdentity->serial == (std::numeric_limits<std::uint64_t>::max)())
             return DataStageStatus::Failed;
@@ -3530,6 +3545,12 @@ void AppRuntime::SetDataStageComplete(
             if (!wasEditedDuringLoad) {
                 (void)m_viewState->ResetTransfer(
                     m_dataStage->nextParams.volumeTransferFunction);
+            }
+            // 梯度节点与灰度节点同一来源口径：换源且用户未在本轮加载期间改过时，
+            // 清空为用户默认（随新数据重新推导），避免残留旧数据量纲的节点。
+            if (GetGradientEqual(
+                    GetGradientOpacity(), m_dataStage->startGradient)) {
+                (void)SetGradientOpacity({});
             }
         }
     }

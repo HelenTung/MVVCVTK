@@ -173,7 +173,17 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                     ? params["gradientUpper"].toString().trimmed() : QString();
                 const bool isGradientOn = !params.contains("gradientEnabled")
                     || params["gradientEnabled"].toBool(true);
-                if (params.contains("gradientEnabled") && !isGradientOn) {
+                if (params.contains("gradientOpacity")) {
+                    // 节点化入口：任意 {梯度幅值, 不透明度} 序列，按原顺序下发。
+                    std::vector<HostGradientOpacityNode> nodes;
+                    for (const auto node : params["gradientOpacity"].toArray()) {
+                        const auto point = GetArray<double, 2>(node);
+                        nodes.push_back({point[0], point[1]});
+                    }
+                    request.gradientOpacity = std::move(nodes);
+                    *gradientChosen = true;
+                }
+                else if (params.contains("gradientEnabled") && !isGradientOn) {
                     request.gradientOpacity = std::vector<HostGradientOpacityNode>{};
                     *gradientChosen = true;
                 }
@@ -261,9 +271,11 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         request.cursor = HostCursorParams{GetArray<double, 3>(params["world"]), static_cast<int>(axis)};
         panel->SendHost(id, std::move(request));
     }, TestPolicy::View);
-    panel->AttachAction("Reset", {{"viewId", "primary-3d"}}, [panel](auto id, const auto& params) {
+    panel->AttachAction("Reset", {{"viewId", "primary-3d"}}, [panel, gradientChosen](auto id, const auto& params) {
         HostViewResetRequest request;
         request.targetView.viewId = GetText(params, "viewId").toStdString();
+        // 视图重置后梯度不透明度回到默认，允许下次 Set 重新生成按数据的默认斜坡。
+        *gradientChosen = false;
         panel->SendHost(id, std::move(request));
     }, TestPolicy::View);
     panel->AttachAction("State", {}, [panel](auto id, const auto&) {
@@ -275,7 +287,16 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
     }, TestPolicy::Read);
     struct DisplayContext { QString viewId; std::optional<HostRenderMode> mode; };
     auto displayContext = std::make_shared<DisplayContext>();
-    panel->onObserve = [panel, displayContext] {
+    auto observedDataRef = std::make_shared<QString>();
+    panel->onObserve = [panel, displayContext, gradientChosen, observedDataRef] {
+        // 换源后允许按新数据重新生成默认梯度斜坡；同源刷新不改。
+        if (const auto input = panel->GetSession()->GetImageDescriptor()) {
+            const auto dataRef = GetRefText(input->dataRevision);
+            if (!dataRef.isEmpty() && *observedDataRef != dataRef) {
+                *observedDataRef = dataRef;
+                *gradientChosen = false;
+            }
+        }
         QJsonArray views;
         const auto labels = GetParameterChoices("View", "viewId");
         for (const auto& scene : panel->GetSession()->GetSceneViewStates()) {

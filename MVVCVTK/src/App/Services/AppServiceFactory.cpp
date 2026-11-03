@@ -421,7 +421,8 @@ private:
             return false;
         }
         if (update.resetTransfer
-            && !m_service->ResetTransferToDefault()) {
+            && (!m_service->ResetTransferToDefault()
+                || !m_service->SetGradientOpacity({}))) {
             return false;
         }
         if (update.isoThreshold) {

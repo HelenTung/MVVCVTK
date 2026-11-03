@@ -3,6 +3,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <functional>
+#include <utility>
 #include <vector>
 class QLineEdit;
 class QSlider;
@@ -80,8 +81,15 @@ private:
     QSlider* m_overallSlider = nullptr;
     // 梯度不透明度单独一组：它作用于梯度幅值，不是灰度 opacityNodes 的一部分。
     QCheckBox* m_gradientOn = nullptr;
-    QLineEdit* m_gradientLow = nullptr;
-    QLineEdit* m_gradientHigh = nullptr;
+    QListWidget* m_gradientList = nullptr;
+    QLineEdit* m_gradientScalar = nullptr;
+    QLineEdit* m_gradientAlpha = nullptr;
+    // 梯度节点：{梯度幅值, 不透明度}，按梯度升序；空表示使用默认。
+    std::vector<std::pair<double, double>> m_gradientNodes;
+    void AddGradientNode();
+    void RemoveGradientNode();
+    void RefreshGradientList();
+    QJsonArray GradientNodesJson() const;
     QLabel* m_nodeTitle = nullptr;
     QLabel* m_error = nullptr;
     QLabel* m_header = nullptr;

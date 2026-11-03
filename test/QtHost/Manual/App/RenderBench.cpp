@@ -32,6 +32,7 @@
 #include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkImageData.h>
+#include <vtkPiecewiseFunction.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkRenderWindow.h>
@@ -1288,9 +1289,68 @@ void RunTransferProbe(TestWindow& window, const QString& outputDir,
         context.WaitIdle(300000);
         describe("data-change");
     }
+    // 梯度不透明度节点化：下发任意节点序列，读回 VTK 梯度不透明度函数的节点数。
+    context.renderer = GetPrimaryRenderer(context.view);
+    {
+        ActionState gradientAction;
+        const QJsonArray gradientNodes{
+            QJsonArray{ 100.0, 0.0 },
+            QJsonArray{ 300.0, 0.5 },
+            QJsonArray{ 600.0, 1.0 }
+        };
+        const bool isGradientSent = SendAction(viewPanel, "Set",
+            QJsonObject{{"viewId", "primary-3d"},
+                {"gradientOpacity", gradientNodes}},
+            gradientAction, 120000);
+        context.WaitIdle(120000);
+        vtkVolume* volumeProp = nullptr;
+        if (context.renderer) {
+            auto* props = context.renderer->GetViewProps();
+            props->InitTraversal();
+            while (auto* prop = props->GetNextProp()) {
+                if (auto* candidate = vtkVolume::SafeDownCast(prop)) {
+                    volumeProp = candidate;
+                    break;
+                }
+            }
+        }
+        auto* property = volumeProp ? volumeProp->GetProperty() : nullptr;
+        auto* gradient = property ? property->GetGradientOpacity() : nullptr;
+        QString gradientInfo = "missing";
+        if (gradient) {
+            double range[2] = {0.0, 0.0};
+            gradient->GetRange(range);
+            gradientInfo = QString("size=%1 range=%2..%3")
+                .arg(gradient->GetSize())
+                .arg(QString::number(range[0], 'g', 8),
+                    QString::number(range[1], 'g', 8));
+        }
+        context.Note(QString("TRANSFER gradient-nodes ok=%1 status=%2 -> %3")
+            .arg(isGradientSent ? 1 : 0).arg(gradientAction.status)
+            .arg(gradientInfo));
+        // 视图重置后梯度不透明度回到默认：再读一次节点数。
+        ActionState gradientResetAction;
+        const bool isGradientReset = SendAction(viewPanel, "Reset",
+            QJsonObject{{"viewId", "primary-3d"}},
+            gradientResetAction, 120000);
+        context.WaitIdle(120000);
+        auto* resetGradient = property ? property->GetGradientOpacity() : nullptr;
+        QString resetInfo = "missing";
+        if (resetGradient) {
+            double range[2] = {0.0, 0.0};
+            resetGradient->GetRange(range);
+            resetInfo = QString("size=%1 range=%2..%3")
+                .arg(resetGradient->GetSize())
+                .arg(QString::number(range[0], 'g', 8),
+                    QString::number(range[1], 'g', 8));
+        }
+        context.Note(QString("TRANSFER gradient-after-reset ok=%1 status=%2 -> %3")
+            .arg(isGradientReset ? 1 : 0).arg(gradientResetAction.status)
+            .arg(resetInfo));
+    }
+
     // 竞态：换源载入后、提交前用户再改节点，提交不得覆盖这次新编辑。
-    if (!samePath.isEmpty()) {
-        context.Note("TRANSFER race-load path=" + samePath);
+    if (!samePath.isEmpty()) {        context.Note("TRANSFER race-load path=" + samePath);
         window.OpenRaw(samePath, sameDimensions, sameSpacing);
         Pump(300);
         ActionState raceAction;

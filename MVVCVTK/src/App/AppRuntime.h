@@ -252,6 +252,8 @@ private:
         bool hasDefaultIso = false;
         // 数据准备开始时的传递函数快照：区分换源前的旧值与加载期间的新编辑。
         VolumeTransferFunction startTransfer;
+        // 数据准备开始时的梯度不透明度节点，用于同口径判断换源与加载期编辑。
+        std::vector<GradientOpacityNode> startGradient;
         double previousIso = 0.0;
         bool isCommitted = false;
         std::uint64_t transactionRevision = 0;
