@@ -863,6 +863,8 @@ ProtoPageSpec BuildRoiSpec()
     save.extra = QJsonObject{{"__sequence", QJsonArray{"Begin", "Commit"}}, {"__source", "SetDraft"}};
     auto& saveEdit = AddFooter(spec.footer, "roi-save-edit", "保存修改", true);
     saveEdit.when = WhenIs("roi-task", "edit");
+    auto& endTool = AddFooter(spec.footer, "roi-end-tool", "结束绘制", true);
+    endTool.when = WhenAny("roi-task", {"create", "edit"});
     auto& run = AddFooter(spec.footer, "roi-run", "执行运算", true);
     run.when = WhenIs("roi-task", "operation");
     auto& clear = AddFooter(spec.footer, "roi-clear", "清空", true);

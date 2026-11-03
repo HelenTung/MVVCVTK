@@ -1364,6 +1364,11 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 || field.id == "roi-operand-a" || field.id == "roi-operand-b"
                 || field.id == "roi-expression") {
                 SyncRoiExpression();
+            } else if (field.id == "roi-tool") {
+                SetRoiTool(m_values.value(field.id).toString());
+            } else if (field.id == "roi-brush-radius" || field.id == "roi-brush-erase") {
+                if (m_roiTool == "DrawBrush2D" || m_roiTool == "DrawBrush3D")
+                    ApplyRoiBrushParameters();
             }
         }
     };
@@ -1390,6 +1395,9 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 SendAction(field.bindAction, false, field.bindConstant.toString().isEmpty()
                     ? QJsonObject{} : QJsonObject{{"viewScope", field.bindConstant.toString()}});
             else if (field.applyOnChange) ApplyField(field, true);
+            if (m_spec.id == "roi" && field.id == "roi-brush-erase"
+                && (m_roiTool == "DrawBrush2D" || m_roiTool == "DrawBrush3D"))
+                ApplyRoiBrushParameters();
             UpdateConditions();
             Q_UNUSED(commit);
         });
@@ -2689,6 +2697,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     if (button.id == "crop-build") { SendCropConfirm(); return; }
     if (button.id == "crop-save-roi") { SendCropSaveRoi(); return; }
     if (button.id == "roi-save-edit") { SaveRoiEdit(); return; }
+    if (button.id == "roi-end-tool") { EndRoiTool(); return; }
     if (button.id == "roi-run") { RunRoiOperation(); return; }
     if (button.id == "roi-clear") {
         if (!m_panel) return;
@@ -2973,6 +2982,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         if (m_roiToolDraft) {
             std::cout<<"ROI_SAVE_COMMIT_EXISTING_DRAFT"<<std::endl;
             m_roiToolDraft = false;
+            m_roiDraftOpen = false;
             m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}});
             return;
         }
@@ -4737,6 +4747,12 @@ void PrototypePage::RefreshDataDefaults()
 void PrototypePage::Refresh()
 {
     if (!m_panel || m_building) return;
+    // 草稿结束（保存/取消/失败）后视图工具自动退出，参数栏回到“选择”。
+    if (m_spec.id == "roi" && !m_roiTool.isEmpty() && !m_roiDraftOpen
+        && !m_panel->GetObservedState().value("hasDraft").toBool()) {
+        m_roiTool.clear();
+        SyncRoiToolField();
+    }
     RefreshDataDefaults();
     // 零件分割的灰度阈值在载入数据后默认取 scalarRange 中点（用户未填写时）。
     if (m_spec.id == "part") {
