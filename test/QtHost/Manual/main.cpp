@@ -1,5 +1,6 @@
 // 测试用途：启动交互式功能手动测试窗口；自动回归由独立自动化项目执行。
 #include "App/TestWindow.h"
+#include "App/UiStallSampler.h"
 #include "App/RenderBench.h"
 #include "App/SurfaceBench.h"
 #include "Support/PrototypePage.h"
@@ -837,6 +838,7 @@ int main(int argc, char* argv[])
     parser.addOption({"interact", "截图前模拟一次交互（测试钩子：slice-layer/slice-invalid/iso-outside/pose-edit）", "name"});
     parser.addOption({"real-interact", "截图前用 Win32 SendInput 执行真实交互（测试钩子）", "name"});
     parser.addOption({"screenshot-render", "用窗口自身绘制截图，避免被其他实例遮挡（测试钩子）"});
+    parser.addOption({"ui-stall-ms", "UI 卡顿栈采样阈值毫秒（测试钩子；0=关闭）", "ms", "0"});
     parser.process(app);
     // 测试钩子：独立布局文件，避免复用上次手工退出时保存的工作台状态。
     if (parser.isSet("layout-config")) app.setProperty("workbenchLayoutPath", parser.value("layout-config"));
@@ -860,6 +862,12 @@ int main(int argc, char* argv[])
             }
         }
         window.show();
+        // UI 卡顿栈采样（测试钩子）：阈值来自 --ui-stall-ms，0 关闭。
+        std::shared_ptr<Manual::UiStallSampler> uiStallWatch;
+        {
+            const int uiStallMs = parser.value("ui-stall-ms").toInt();
+            if (uiStallMs > 0) uiStallWatch = Manual::BeginUiStallWatch(&app, uiStallMs);
+        }
         // show 时会恢复上次保存的窗口几何，截图钩子要求的客户区尺寸必须在显示后重新应用。
         {
             const auto requested=parser.value("screenshot-size").split('x');
