@@ -24,15 +24,21 @@
 
 #include <vtkActor.h>
 #include <vtkActorCollection.h>
+#include <vtkAlgorithm.h>
+#include <vtkAlgorithmOutput.h>
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
+#include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkImageData.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkRendererCollection.h>
+#include <vtkVolume.h>
+#include <vtkVolumeProperty.h>
 
 #include <algorithm>
 #include <array>
@@ -1046,7 +1052,126 @@ void RunVolumeShot(TestWindow& window, const QString& outputDir)
                 .arg(QString::number(node.scalar, 'g', 5), QString::number(node.opacity, 'g', 3));
         context.Note("VOLUME TF opacity=" + opacities.join(","));
     }
+
+    // 画质取证：体渲染实际生效的采样参数（世界单位）与静止/交互帧耗时。
+    vtkVolume* volumeProp = nullptr;
+    if (context.renderer) {
+        auto* props = context.renderer->GetViewProps();
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            if (auto* candidate = vtkVolume::SafeDownCast(prop)) {
+                volumeProp = candidate;
+                break;
+            }
+        }
+    }
+    auto* volumeMapper = volumeProp
+        ? vtkGPUVolumeRayCastMapper::SafeDownCast(volumeProp->GetMapper()) : nullptr;
+    const auto noteProbe = [&context, volumeProp, volumeMapper](const QString& phase) {
+        if (!volumeMapper) {
+            context.Note("VOLUME PROBE phase=" + phase + " mapper=missing");
+            return;
+        }
+        auto* input = vtkImageData::SafeDownCast(volumeMapper->GetInput());
+        double spacing[3] = {0.0, 0.0, 0.0};
+        if (!input) {
+            if (auto* connection = volumeMapper->GetInputConnection(0, 0)) {
+                input = vtkImageData::SafeDownCast(connection->GetProducer()
+                    ? connection->GetProducer()->GetOutputDataObject(0) : nullptr);
+            }
+        }
+        if (input) input->GetSpacing(spacing);
+        auto* property = volumeProp ? volumeProp->GetProperty() : nullptr;
+        context.Note(QString(
+            "VOLUME PROBE phase=%1 sample=%2 auto=%3 image=%4 minImage=%5 maxImage=%6 opacityUnit=%7 spacing=%8,%9,%10")
+            .arg(phase)
+            .arg(QString::number(volumeMapper->GetSampleDistance(), 'g', 9))
+            .arg(volumeMapper->GetAutoAdjustSampleDistances())
+            .arg(QString::number(volumeMapper->GetImageSampleDistance(), 'g', 9))
+            .arg(QString::number(volumeMapper->GetMinimumImageSampleDistance(), 'g', 9))
+            .arg(QString::number(volumeMapper->GetMaximumImageSampleDistance(), 'g', 9))
+            .arg(QString::number(property ? property->GetScalarOpacityUnitDistance() : 0.0, 'g', 9))
+            .arg(QString::number(spacing[0], 'g', 9),
+                QString::number(spacing[1], 'g', 9),
+                QString::number(spacing[2], 'g', 9)));
+    };
+    noteProbe("still");
+    auto* renderView = qobject_cast<QVTKOpenGLNativeWidget*>(context.view);
+    if (renderView && renderView->renderWindow()) {
+        const auto startUs = NowUs();
+        renderView->renderWindow()->Render();
+        context.Note(QString("VOLUME STILL_FRAME dur_us=%1").arg(NowUs() - startUs));
+    }
     context.Screenshot("volume-still");
+
+    // 交互帧：小幅旋转，逐帧读取生效参数，记录最小/最大采样距离与图像采样距离。
+    if (renderView && renderView->renderWindow()) {
+        auto* renderWindow = renderView->renderWindow();
+        struct InteractionProbe final {
+            std::uint64_t frames = 0;
+            double minSample = 0.0;
+            double maxSample = 0.0;
+            double minImage = 0.0;
+            double maxImage = 0.0;
+            int autoAdjust = -1;
+            vtkGPUVolumeRayCastMapper* mapper = nullptr;
+        };
+        auto probe = std::make_shared<InteractionProbe>();
+        probe->mapper = volumeMapper;
+        auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+        callback->SetClientData(probe.get());
+        callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+            if (eventId != vtkCommand::StartEvent) return;
+            auto& state = *static_cast<InteractionProbe*>(data);
+            auto* mapper = state.mapper;
+            if (!mapper) return;
+            const double sample = mapper->GetSampleDistance();
+            const double image = mapper->GetImageSampleDistance();
+            if (state.frames == 0) {
+                state.minSample = state.maxSample = sample;
+                state.minImage = state.maxImage = image;
+            }
+            else {
+                state.minSample = std::min(state.minSample, sample);
+                state.maxSample = std::max(state.maxSample, sample);
+                state.minImage = std::min(state.minImage, image);
+                state.maxImage = std::max(state.maxImage, image);
+            }
+            state.autoAdjust = mapper->GetAutoAdjustSampleDistances();
+            ++state.frames;
+        });
+        const auto tag = volumeMapper
+            ? renderWindow->AddObserver(vtkCommand::StartEvent, callback) : 0UL;
+        const QPoint center = context.view->rect().center();
+        SendMouse(context.view, QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+        Pump(6);
+        QPoint last = center;
+        for (int index = 1; index <= 12; ++index) {
+            const double angle = 2.0 * 3.14159265358979323846 * index / 12.0;
+            const QPoint next(center.x() + static_cast<int>(std::lround(30.0 * std::cos(angle))),
+                center.y() + static_cast<int>(std::lround(30.0 * std::sin(angle))));
+            SendMouse(context.view, QEvent::MouseMove, next, Qt::LeftButton, Qt::NoButton);
+            last = next;
+            Pump(8);
+        }
+        SendMouse(context.view, QEvent::MouseButtonRelease, last, Qt::NoButton, Qt::LeftButton);
+        Pump(30);
+        if (tag != 0) renderWindow->RemoveObserver(tag);
+        callback->SetClientData(nullptr);
+        noteProbe("after-interaction");
+        if (probe->frames > 0) {
+            context.Note(QString(
+                "VOLUME INTERACTION frames=%1 sample=%2..%3 image=%4..%5 auto=%6")
+                .arg(probe->frames)
+                .arg(QString::number(probe->minSample, 'g', 9),
+                    QString::number(probe->maxSample, 'g', 9),
+                    QString::number(probe->minImage, 'g', 9),
+                    QString::number(probe->maxImage, 'g', 9))
+                .arg(probe->autoAdjust));
+        }
+        context.WaitIdle(600000);
+        context.Screenshot("volume-after-interaction");
+    }
     context.Note("VOLUME SHOT DONE");
 }
 
