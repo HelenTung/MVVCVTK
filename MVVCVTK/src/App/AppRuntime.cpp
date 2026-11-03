@@ -596,9 +596,41 @@ bool AppRuntime::SetModeCamera(
             if (snapshot->image) snapshot->image->GetBounds(bounds);
             else snapshot->mesh->GetBounds(bounds);
             m_renderer->ResetCamera(bounds);
+            // 默认沿世界 AABB 最短轴观察，使投影面最大；最短轴并列时按 Z、Y、X
+            // 顺序取第一个（不引入 PCA/数据本征轴语义）。ResetCamera(bounds) 会
+            // 保留上一次的 view plane normal（从切片返回或先看过其它轴时不一定
+            // 回到 Z），所以无论选中哪条轴都显式设置位置与 up。
+            const std::array<double, 3> extents{
+                bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4] };
+            const double shortest = *std::min_element(extents.begin(), extents.end());
+            const auto isShortest = [&](const int axis) {
+                return extents[axis] <= shortest * (1.0 + 1e-9) + 1e-12;
+            };
+            const int viewAxis = isShortest(2) ? 2 : (isShortest(1) ? 1 : 0);
+            {
+                // 保持 ResetCamera 的焦点与距离，只改位置与 up。up 取其余两轴
+                // 中较长者；Z 视野沿用原本的 Y 向上，避免改变 600/1000³ 观感。
+                double focalPoint[3]{};
+                camera->GetFocalPoint(focalPoint);
+                const double distance = camera->GetDistance();
+                double position[3]{ focalPoint[0], focalPoint[1], focalPoint[2] };
+                position[viewAxis] += distance;
+                double viewUp[3]{ 0.0, 0.0, 0.0 };
+                if (viewAxis == 2) {
+                    viewUp[1] = 1.0;
+                }
+                else {
+                    const int otherA = viewAxis == 0 ? 1 : 0;
+                    const int otherB = viewAxis == 2 ? 1 : 2;
+                    viewUp[extents[otherA] >= extents[otherB] ? otherA : otherB] = 1.0;
+                }
+                camera->SetPosition(position);
+                camera->SetViewUp(viewUp);
+            }
             // 裁剪范围也按同一世界 bounds 计算：此刻可能只挂着很小的初始
             // 等值面碎片，按可见 prop 计算会把范围锁死在碎片深度，完整产品
             // 提交后瓶子等主体会被裁掉（bottle 默认视角只剩一个圆盘）。
+            // 放在相机方向设置之后，按新视线计算深度。
             m_renderer->ResetCameraClippingRange(bounds);
         }
         else {

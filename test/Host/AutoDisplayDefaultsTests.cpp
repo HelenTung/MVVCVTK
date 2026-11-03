@@ -1460,6 +1460,70 @@ void TestProductReplacementRefreshesClip(int& failures)
         "product replacement only refreshes the clip, not the camera", failures);
 }
 
+// 默认视线跟随体数据最短轴：ResetCamera(bounds) 保留上一次的 view plane normal，
+// 所以先看最短 X、再换成最短 Z 的数据、并从切片返回 3D 时，必须重新按 Z 取景。
+void TestDefaultCameraFollowsShortestAxis(int& failures)
+{
+    auto makeSource = [](const std::array<double, 3>& spacing,
+                          std::shared_ptr<TestData>& data) {
+        auto image = MakeBimodalImage();
+        if (!image) return VtkImageGridSnapshot{};
+        image->SetSpacing(spacing[0], spacing[1], spacing[2]);
+        const double direction[9]{
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+        image->SetDirectionMatrix(direction);
+        image->Modified();
+        auto mask = MakeValidityMask(image);
+        if (!mask || !data->SetImageWithMask(std::move(image), std::move(mask)))
+            return VtkImageGridSnapshot{};
+        return data->GetPrimaryImage();
+    };
+    auto data = std::make_shared<TestData>();
+    auto histogram = std::make_shared<HistogramConverter>();
+    RuntimeFixture fixture(data, histogram);
+    auto source = makeSource({1.0, 10.0, 10.0}, data);
+    if (!Check(source != nullptr, "camera axis source publication", failures)) return;
+    if (!Check(fixture.BeginCandidate(source, 1401)
+            && fixture.CommitCandidate(source, 1401),
+            "camera axis X-shortest source commits", failures)) return;
+    auto* camera = fixture.renderer->GetActiveCamera();
+    const auto isAlongAxis = [&](const int axis) {
+        const double* position = camera->GetPosition();
+        const double* focal = camera->GetFocalPoint();
+        const double delta[3]{
+            position[0] - focal[0], position[1] - focal[1], position[2] - focal[2]};
+        const double length = std::sqrt(
+            delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+        return length > 0.0 && std::abs(delta[axis]) >= length * 0.999;
+    };
+    Check(isAlongAxis(0),
+        "default camera looks along the shortest X axis", failures);
+
+    // 换成最短 Z 的数据，并经切片返回 3D（同一渲染器，旧朝向会残留）。
+    auto zSource = makeSource({10.0, 10.0, 1.0}, data);
+    if (!Check(zSource != nullptr
+            && fixture.BeginCandidate(zSource, 1402)
+            && fixture.CommitCandidate(zSource, 1402),
+            "camera axis Z-shortest source commits", failures)) return;
+    AppViewUpdate toSlice;
+    toSlice.mode = VizMode::SliceFront_back;
+    Check(fixture.ports.app.view->SendViewUpdate(toSlice),
+        "camera axis slice mode is accepted", failures);
+    (void)fixture.ports.interaction.update->SendUpdates();
+    AppViewUpdate to3D;
+    to3D.mode = VizMode::IsoSurface;
+    Check(fixture.ports.app.view->SendViewUpdate(to3D),
+        "camera axis 3D mode is accepted", failures);
+    (void)fixture.ports.interaction.update->SendUpdates();
+    Check(isAlongAxis(2),
+        "returning to 3D looks along the shortest Z axis, not the stale slice direction",
+        failures);
+    const double* viewUp = camera->GetViewUp();
+    Check(std::abs(viewUp[0]) < 1e-9 && std::abs(viewUp[1] - 1.0) < 1e-9
+        && std::abs(viewUp[2]) < 1e-9,
+        "default Z view keeps Y up", failures);
+}
+
 int GetAutoDisplayDefaultsFailCount()
 {
     int failures = 0;
@@ -1477,6 +1541,7 @@ int GetAutoDisplayDefaultsFailCount()
     TestSustainedCancellationNoSpin(failures);
     TestNonImageCommitKeepsNoCandidate(failures);
     TestProductReplacementRefreshesClip(failures);
+    TestDefaultCameraFollowsShortestAxis(failures);
     TestPreparationOwnership(failures);
     TestLoadTimeEditSurvivesNewSource(failures);
     TestAutoIsoResetAndReadback(failures);
