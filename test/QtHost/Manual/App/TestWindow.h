@@ -85,6 +85,8 @@ public:
     void RunRoiEditOp(const QString& outputDir);
     // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。
     void RunRoiLayoutSweep(const QString& outputDir);
+    // 测试钩子：ROI 三档逐模式截图、切档自动切换与 HalfSpace 通用操作隐藏证据。
+    void RunRoiTierModeShots(const QString& outputDir);
     // 测试钩子：ROI 遮挡证据；内部/包裹盒 + 相机方位 + 三维呈现方式截图。
     void RunOcclusionEvidence(const QString& outputDir);
     bool IsStateReady() const { return m_stateReady; }

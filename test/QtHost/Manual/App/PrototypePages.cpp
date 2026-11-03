@@ -464,20 +464,28 @@ ProtoPageSpec BuildRoiSpec()
         {"HalfSpace", "半空间"}, {"EllipticCylinder", "椭圆柱"}, {"Contour", "轮廓"},
         {"ProjectedContour", "投影轮廓"}, {"Brush", "笔刷"}, {"MaskReference", "掩膜引用"}});
     shape.columns = 3;
+    // 中心只在后端实际读取 centerMM 的形状显示；圆角矩形/轮廓/投影轮廓/掩膜由
+    // 各自的平面矩阵或掩膜定义，不消费中心。
+    const auto centerWhen = WhenAny("roi-shape", {"Box", "Sphere", "Cylinder", "Ellipsoid",
+        "EllipticCylinder", "Cone", "HalfSpace", "Brush"});
     auto& centerTitle = AddField(world, "roi-center-title", "中心 / mm", "heading");
     centerTitle.trailingButton = "使用数据范围";
     centerTitle.trailingAction = "dataRangeCenter";
     centerTitle.trailingConstant = "roi-center";
+    centerTitle.when = centerWhen;
     auto& center = AddField(world, "roi-center", "", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};
-    AddField(world, "roi-size-title", "全尺寸 / mm", "heading");
+    center.when = centerWhen;
+    const auto sizeWhen = WhenAny("roi-shape", {"Box", "Ellipsoid", "EllipticCylinder"});
+    auto& sizeTitle = AddField(world, "roi-size-title", "全尺寸 / mm", "heading");
+    sizeTitle.when = sizeWhen;
     auto& size = AddField(world, "roi-size", "", "vector", "", {"80", "120", "60"});
     size.axisLabels = QStringList{"长X", "宽Y", "高Z"};
-    size.when = WhenAny("roi-shape", {"Box", "Ellipsoid", "EllipticCylinder"});
+    size.when = sizeWhen;
     auto& radius = AddField(world, "roi-radius", "半径 / mm", "text", "30");
     radius.when = WhenAny("roi-shape", {"Sphere", "Cylinder", "Brush", "Cone"});
     auto& height = AddField(world, "roi-height", "高度 / mm", "text", "80");
-    height.when = WhenAny("roi-shape", {"Cylinder", "EllipticCylinder", "Cone"});
+    height.when = WhenAny("roi-shape", {"Cylinder", "Cone"});
     auto& axis = AddField(world, "roi-axis", "轴向", "vector", "", {"0", "0", "1"});
     axis.when = WhenAny("roi-shape", {"Cylinder", "EllipticCylinder", "Cone"});
     auto& normal = AddField(world, "roi-normal", "平面法向 / 无单位", "vector", "", {"0", "0", "1"});
@@ -523,7 +531,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& maskLabels = AddField(world, "roi-mask-labels", "标签（逗号分隔）", "text");
     maskLabels.placeholder = "留空表示全部标签";
     maskLabels.when = WhenIs("roi-shape", "MaskReference");
-    auto& target = AddGroup(spec.groups, "目标");
+    auto& target = AddGroup(spec.groups, "目标", WhenIs("roi-task", "edit"));
     auto& editTarget = AddField(target, "roi-edit-target", "编辑目标", "reference");
     editTarget.placeholder = "选择要编辑的已保存 ROI";
     editTarget.kinds = "roi";
@@ -798,11 +806,6 @@ ProtoPageSpec BuildRoiSpec()
         auto& boundaryDisplay = AddField(displayGroup, "roi-boundary", "边界显示", "modes", "Default");
     Options(boundaryDisplay, {{"Default", "原型默认"}, {"AllOnTop", "边界始终置顶"}, {"Off", "关闭边界"}});
     boundaryDisplay.columns = 3;
-        auto& advanced = AddGroup(spec.groups, "坐标与变换", WhenAny("roi-task", {"create", "edit"}), true);
-    auto& roiDirection = AddField(advanced, "roi-direction", "3 × 3 方向", "matrix", "1 0 0\n0 1 0\n0 0 1");
-    roiDirection.matrixCount = 9;
-    auto& roiTransform = AddField(advanced, "roi-transform", "4 × 4 变换", "matrix", "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
-    roiTransform.matrixCount = 16;
     // 节点局部源域（高级）：范围 + 源到索引矩阵；应用按钮提交到选区根节点。
     auto& domainGroup = AddGroup(spec.groups, "局部源域", WhenIs("roi-task", "edit"));
     auto& domainExtent = AddField(domainGroup, "roi-domain-extent", "范围 [minX,maxX,minY,maxY,minZ,maxZ]", "text", "0,0,0,0,0,0");
@@ -843,8 +846,6 @@ ProtoPageSpec BuildRoiSpec()
         field->bindPath = "roi";
         field->bindKind = "presence";
     }
-    Disable(groups, "roi-direction", "既有 ROI 参数按形状字段接收方向，未单独暴露 3×3 方向矩阵。");
-    Disable(groups, "roi-transform", "既有 ROI 参数不接受 4×4 变换，几何由形状字段与方向给出。");
     // 目标、操作数与表达式走独立的后端动作，不再禁用。
     auto& save = AddFooter(spec.footer, "roi-save", "保存为ROI", true);
     save.when = WhenIs("roi-task", "create");
@@ -867,6 +868,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& applyDomain = AddFooter(spec.footer, "roi-domain-apply", "应用局部源域", true);
     applyDomain.when = WhenIs("roi-task", "edit");
     auto& present = AddFooter(spec.footer, "roi-present", "应用显示设置", true);
+    present.when = WhenIs("roi-task", "display");
     return spec;
 }
 ProtoPageSpec BuildCropSpec()

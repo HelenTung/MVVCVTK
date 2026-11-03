@@ -5778,10 +5778,14 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             }
         }
     };
-    // ROI 创建模式分档：按形状切到对应档位（基础/进阶；高级形状为空）。
+    // ROI 创建模式分档：基础=盒/球/圆柱/椭球/椭圆柱；进阶=圆角矩形/圆锥/半空间/轮廓/笔刷/掩膜；
+    // 高级=投影轮廓。
     const auto roiTierForShape = [](const QString& shape) {
-        return shape == "Contour" || shape == "ProjectedContour" || shape == "MaskReference"
-            ? QStringLiteral("intermediate") : QStringLiteral("basic");
+        if (shape == "ProjectedContour") return QStringLiteral("expert");
+        if (shape == "RoundedRectangle" || shape == "Cone" || shape == "HalfSpace"
+            || shape == "Contour" || shape == "Brush" || shape == "MaskReference")
+            return QStringLiteral("intermediate");
+        return QStringLiteral("basic");
     };
     const auto selectRoiTier = [&](const QString& tier) {
         if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) {
@@ -6436,9 +6440,10 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             const auto before = roiCount();
             navigate("mode-Roi", "nav-Roi");
             waitPage("roi");
-            // 选区族是创建模式：阈值/Static 生长在进阶，自适应/裂纹在高级。
+            // 选区族是创建模式：灰度选区在基础，生长在进阶，自适应/裂纹在高级。
             const auto tier = family == "adaptive" || family == "crack" ? QStringLiteral("expert")
-                : family == "threshold" || family == "grow" ? QStringLiteral("intermediate") : QString();
+                : family == "grow" ? QStringLiteral("intermediate")
+                : family == "threshold" ? QStringLiteral("basic") : QString();
             if (!tier.isEmpty()) {
                 if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) { button->click(); pump(200); }
             }
@@ -7173,8 +7178,10 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
     const double radius = std::max(0.5, std::min(std::min(sx, sy), sz) * 0.1);
 
     const auto saveShape = [&](const QString& shape, int index) {
-        const auto tier = (shape == "Contour" || shape == "ProjectedContour" || shape == "MaskReference")
-            ? QStringLiteral("intermediate") : QStringLiteral("basic");
+        const auto tier = shape == "ProjectedContour" ? QStringLiteral("expert")
+            : (shape == "RoundedRectangle" || shape == "Cone" || shape == "HalfSpace"
+                || shape == "Contour" || shape == "Brush" || shape == "MaskReference")
+                ? QStringLiteral("intermediate") : QStringLiteral("basic");
         if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) { button->click(); pump(200); }
         clickWidget(findChild<QAbstractButton*>("roi-shape-" + shape));
         pump(200);
@@ -7575,10 +7582,129 @@ void TestWindow::RunRoiLayoutSweep(const QString& outputDir)
     std::cout << "ROI_LAYOUT_DONE " << count << std::endl;
 }
 
+void TestWindow::RunRoiTierModeShots(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    const auto pump = [](int ms) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    ShowPage("roi");
+    pump(900);
+    if (isMaximized() || isFullScreen()) showNormal();
+    resize(1600, 1000);
+    ResetLayout();
+    pump(300);
+    if (m_parameterDock) resizeDocks({m_parameterDock}, {600}, Qt::Horizontal);
+    pump(300);
+    const auto press = [&](const QString& name) {
+        if (auto* button = findChild<QAbstractButton*>(name)) { button->click(); pump(250); return true; }
+        return false;
+    };
+    const auto shot = [&](const QString& name) {
+        grab().save(dir.filePath(name + ".png"));
+        std::cout << "ROI_TIER_SHOT " << name.toStdString() << std::endl;
+    };
+    const auto checked = [&](const QString& prefix) {
+        for (auto* button : findChildren<QAbstractButton*>())
+            if (button->objectName().startsWith(prefix) && button->isChecked())
+                return button->objectName();
+        return QString();
+    };
+    const auto visibleButtons = [&](const QString& prefix) {
+        QStringList names;
+        for (auto* button : findChildren<QAbstractButton*>())
+            if (button->objectName().startsWith(prefix) && button->isVisible())
+                names << button->objectName();
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    // 逐档逐模式：档位只显示该档创建模式；参数栏随模式切换。
+    for (const auto& tier : QStringList{"basic", "intermediate", "expert"}) {
+        press("roi-tier-" + tier);
+        press("roi-task-create");
+        for (const auto& name : visibleButtons("roi-shape-"))
+            if (press(name)) shot(tier + "_" + name);
+        press("roi-task-operation");
+        for (const auto& name : visibleButtons("roi-family-"))
+            if (press(name)) shot(tier + "_" + name);
+    }
+    // 切档自动切换：进阶选轮廓，切回基础应自动落到基础第一个模式（ROI盒）。
+    press("roi-tier-intermediate");
+    press("roi-task-create");
+    press("roi-shape-Contour");
+    const auto beforeSwitch = checked("roi-shape-");
+    press("roi-tier-basic");
+    const auto afterSwitch = checked("roi-shape-");
+    std::cout << "ROI_TIER_AUTOSWITCH before=" << beforeSwitch.toStdString()
+              << " after=" << afterSwitch.toStdString() << std::endl;
+    shot("autoswitch_after_basic");
+    // HalfSpace：先保存一个 Box 供基础档通用操作验证，再保存半空间 ROI 作对照片段。
+    press("roi-tier-basic");
+    press("roi-task-create");
+    press("roi-shape-Box");
+    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    press("roi-tier-intermediate");
+    press("roi-task-create");
+    press("roi-shape-HalfSpace");
+    const auto beforeCount = GetSession() ? GetSession()->GetRoiDescriptors(true).size() : std::size_t(0);
+    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    const auto rois = GetSession() ? GetSession()->GetRoiDescriptors(true) : std::vector<RoiDescriptor>{};
+    std::cout << "ROI_TIER_HALFSPACE saved_before=" << beforeCount
+              << " saved_after=" << rois.size() << std::endl;
+    press("roi-task-operation");
+    press("roi-family-morphology");
+    if (auto* edit = findChild<QLineEdit*>("roi-morph-input"); edit && !rois.empty()) {
+        const auto ref = GetRefText(rois.back().revision);
+        edit->setProperty("refId", ref);
+        edit->setText(ref);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        pump(700);
+    }
+    const auto visible = [&](const QString& name) {
+        auto* button = findChild<QAbstractButton*>(name);
+        return button && button->isVisible();
+    };
+    std::cout << "ROI_TIER_HALFSPACE visible morphology=" << visible("roi-family-morphology")
+              << " components=" << visible("roi-family-components")
+              << " invert=" << visible("roi-family-invert")
+              << " adaptive=" << visible("roi-family-adaptive") << std::endl;
+    shot("halfspace_operation");
+    // 基础档通用操作：把非半空间对象选为形态学输入，形态学/分量/反选/变换应显示。
+    QString boxRef;
+    for (const auto& roi : rois)
+        if (!roi.definition.nodes.empty() && roi.definition.nodes.front().kind == RoiNodeKind::Primitive
+            && roi.definition.nodes.front().primitive.shape == RoiShape::Box) {
+            boxRef = GetRefText(roi.revision);
+            break;
+        }
+    press("roi-tier-basic");
+    if (auto* edit = findChild<QLineEdit*>("roi-morph-input"); edit && !boxRef.isEmpty()) {
+        edit->setProperty("refId", boxRef);
+        edit->setText(boxRef);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        pump(700);
+    }
+    std::cout << "ROI_TIER_BASIC_COMMON visible set=" << visible("roi-family-set")
+              << " morphology=" << visible("roi-family-morphology")
+              << " components=" << visible("roi-family-components")
+              << " invert=" << visible("roi-family-invert")
+              << " transform=" << visible("roi-family-transform")
+              << " adaptive=" << visible("roi-family-adaptive") << std::endl;
+    shot("basic_common_ops");
+    std::cout << "ROI_TIER_SHOTS_DONE" << std::endl;
+}
 void TestWindow::RunRoiEditOp(const QString& outputDir)
 {
     QDir dir(outputDir);
-    // 创建模式分档：基础=基本形状与 2D 矩形/圆/椭圆，进阶=轮廓/笔刷/掩膜/阈值/Static 生长，高级=PickSeed/自适应/裂纹。
+    // 创建模式分档：基础=盒/球/圆柱/椭球/椭圆柱/2D 矩形/圆/椭圆/灰度选区；
+    // 进阶=圆角矩形/圆锥/半空间/轮廓/笔刷/掩膜/2D 轮廓/2D 笔刷/3D 笔刷/Static、Dynamic 生长；
+    // 高级=投影轮廓/3D 轮廓/种子/Dynamic、Adaptive 生长/自适应/裂纹。
     const auto selectTier = [&](const QString& tier) {
         if (auto* button = findChild<QAbstractButton*>("roi-tier-" + tier)) {
             button->click();
@@ -8422,7 +8548,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         pump(500);
         if (hasDraft()) { if (auto* cancel = moduleButton("Cancel")) { clickWidget(cancel); pump(500); } }
         const auto before = refSet();
-        selectTier(tool == "DrawContour2D" || tool == "DrawContour3D" || tool == "DrawBrush2D" || tool == "DrawBrush3D" ? "intermediate" : tool == "PickSeed" ? "expert" : "basic");
+        selectTier(tool == "DrawContour3D" ? "expert"
+            : (tool == "DrawContour2D" || tool == "DrawBrush2D" || tool == "DrawBrush3D")
+                ? "intermediate" : "basic");
         scrollTo("roi-tool");
         auto* button = toolButton(tool);
         if (!button) { note(QString("TOOLX %1 missing-button").arg(QString::fromLatin1(tag))); return; }
@@ -8457,7 +8585,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         scrollTo("roi-edit-target");
         if (!pickReference("roi-edit-target", revisionBefore)) { note(QString("TOOLX %1 pick-failed").arg(QString::fromLatin1(tag))); return; }
         pump(1200);
-        selectTier(tool == "DrawContour2D" || tool == "DrawContour3D" || tool == "DrawBrush2D" || tool == "DrawBrush3D" ? "intermediate" : tool == "PickSeed" ? "expert" : "basic");
+        selectTier(tool == "DrawContour3D" ? "expert"
+            : (tool == "DrawContour2D" || tool == "DrawBrush2D" || tool == "DrawBrush3D")
+                ? "intermediate" : "basic");
         scrollTo("roi-tool");
         auto* button = toolButton(tool);
         if (!button) { note(QString("TOOLX %1 missing-button").arg(QString::fromLatin1(tag))); return; }

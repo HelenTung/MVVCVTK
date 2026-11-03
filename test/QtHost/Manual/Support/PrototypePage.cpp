@@ -1811,6 +1811,7 @@ bool PrototypePage::MatchesWhen(const QJsonObject& when) const
 }
 void PrototypePage::UpdateConditions()
 {
+    if (m_spec.id == "roi") NormalizeRoiModeSelections();
     const auto matches = [this](const QJsonObject& when) {
         for (auto it = when.begin(); it != when.end(); ++it) {
             const auto current = ValueText(m_values.value(it.key()));
@@ -1842,48 +1843,203 @@ void PrototypePage::UpdateConditions()
     }
     ApplyRoiTier();
 }
+namespace {
+// 档位只约束“创建模式”：形状、绘制工具、生成方式（灰度选区/生长/自适应/裂纹）。
+// 返回 -1 表示不参与档位过滤（编辑工具与通用操作按对象适用性单独处理）。
+int RoiTierRequirement(const QString& fieldId, const QString& value)
+{
+    if (fieldId == "roi-shape") {
+        if (value == "ProjectedContour") return 2;
+        if (value == "RoundedRectangle" || value == "Cone" || value == "HalfSpace"
+            || value == "Contour" || value == "Brush" || value == "MaskReference") return 1;
+        return 0;
+    }
+    if (fieldId == "roi-tool") {
+        if (value == "DrawContour3D") return 2;
+        if (value == "DrawContour2D" || value == "DrawBrush2D" || value == "DrawBrush3D") return 1;
+        if (value == "DrawRectangle2D" || value == "DrawCircle2D" || value == "DrawEllipse2D") return 0;
+        return -1;
+    }
+    if (fieldId == "roi-family") {
+        if (value == "threshold") return 0;
+        if (value == "grow") return 1;
+        if (value == "adaptive" || value == "crack") return 2;
+        return -1;
+    }
+    if (fieldId == "roi-grow-mode") return value == "Adaptive" ? 2 : 1;
+    return -1;
+}
+}
+namespace {
+QString RoiShapeName(RoiShape shape)
+{
+    switch (shape) {
+    case RoiShape::RoundedRectangle: return QStringLiteral("RoundedRectangle");
+    case RoiShape::Cone: return QStringLiteral("Cone");
+    case RoiShape::Sphere: return QStringLiteral("Sphere");
+    case RoiShape::Cylinder: return QStringLiteral("Cylinder");
+    case RoiShape::Ellipsoid: return QStringLiteral("Ellipsoid");
+    case RoiShape::EllipticCylinder: return QStringLiteral("EllipticCylinder");
+    case RoiShape::HalfSpace: return QStringLiteral("HalfSpace");
+    case RoiShape::Contour: return QStringLiteral("Contour");
+    case RoiShape::ProjectedContour: return QStringLiteral("ProjectedContour");
+    case RoiShape::Brush: return QStringLiteral("Brush");
+    case RoiShape::MaskReference: return QStringLiteral("MaskReference");
+    default: return QStringLiteral("Box");
+    }
+}
+}
+QString PrototypePage::ResolveRoiRefShape(const QString& text) const
+{
+    if (text.isEmpty() || !m_panel) return {};
+    const auto session = m_panel->GetSession();
+    if (!session) return {};
+    DataRevisionRef parsed;
+    try { parsed = GetRef(text); } catch (const std::exception&) { return {}; }
+    for (const auto& roi : session->GetRoiDescriptors(true))
+        if (roi.revision.entityId == parsed.entityId) {
+            const auto& nodes = roi.definition.nodes;
+            if (nodes.size() == 1 && nodes.front().kind == RoiNodeKind::Primitive)
+                return RoiShapeName(nodes.front().primitive.shape);
+            return {};
+        }
+    return {};
+}
+QString PrototypePage::CurrentRoiObjectShape() const
+{
+    if (!m_panel) return {};
+    // 有草稿时草稿形状就是表单当前形状；否则按运算页各输入引用解析，解析不到视为未选对象。
+    if (m_panel->GetObservedState().value("hasDraft").toBool())
+        return m_values.value("roi-shape").toString("Box");
+    const QStringList inputs{"roi-adaptive-input", "roi-morph-input", "roi-component-input",
+        "roi-invert-input", "roi-transform-input", "roi-edit-target", "roi-operand-a", "roi-operand-b"};
+    for (const auto& id : inputs) {
+        const auto shape = ResolveRoiRefShape(RoiFieldRef(id));
+        if (!shape.isEmpty()) return shape;
+    }
+    return {};
+}
+bool PrototypePage::RoiModeVisible(const QString& fieldId, const QString& value,
+    const QString& formShape, const QString& objectShape, int rank, bool hasObject) const
+{
+    const int required = RoiTierRequirement(fieldId, value);
+    if (required >= 0) {
+        // 点哪个档位只显示该档创建模式；生长需要同时出现在进阶（Static/Dynamic）
+        // 与高级（Adaptive），因此按“至少该档”处理。
+        const bool tierOk = fieldId == "roi-family" && value == "grow" ? rank >= 1 : required == rank;
+        if (!tierOk) return false;
+    }
+    if (fieldId == "roi-tool") {
+        if (value == "EditControlPoint")
+            // 控制点编辑只在有可编辑对象且形状提供控制点时出现；椭圆柱/掩膜引用没有控制点。
+            return hasObject && formShape != "EllipticCylinder" && formShape != "MaskReference";
+        if (value == "PickSeed") {
+            const auto family = m_values.value("roi-family").toString();
+            return family == "threshold" || family == "grow"
+                || family == "adaptive" || family == "crack";
+        }
+        return true;
+    }
+    if (fieldId == "roi-family") {
+        // 通用操作不进档位：只按当前对象是否适用显示。
+        if (value == "morphology" || value == "components" || value == "invert")
+            return hasObject && objectShape != "HalfSpace";
+        if (value == "transform") return hasObject;
+        if (value == "adaptive")
+            // 尚未选输入对象时保留入口；选定对象后只保留可用形状。
+            return objectShape.isEmpty() || objectShape == "Box"
+                || objectShape == "Contour" || objectShape == "Brush";
+        return true;
+    }
+    if (fieldId == "roi-adaptive-mode") {
+        if (objectShape.isEmpty()) return true;
+        if (value == "AdaptiveRectangle") return objectShape == "Box";
+        if (value == "AdaptivePolygon") return objectShape == "Contour";
+        if (value == "AdaptiveLine") return objectShape == "Contour" || objectShape == "Brush";
+    }
+    return true;
+}
+bool PrototypePage::NormalizeRoiModeSelections()
+{
+    if (m_spec.id != "roi") return false;
+    const auto tier = m_values.value("roi-tier").toString("basic");
+    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : 0;
+    const bool hasDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
+    bool hasObject = hasDraft;
+    if (!hasObject && m_panel)
+        if (const auto session = m_panel->GetSession())
+            hasObject = !session->GetRoiDescriptors(true).empty();
+    // 形状先归一化，后续模式按新形状判断适用性。
+    const QStringList order{"roi-shape", "roi-tool", "roi-family", "roi-grow-mode", "roi-adaptive-mode"};
+    bool changed = false;
+    for (const auto& fieldId : order) {
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != fieldId || !widgets.modes) continue;
+            const auto formShape = m_values.value("roi-shape").toString("Box");
+            const auto objectShape = CurrentRoiObjectShape();
+            auto* current = widgets.modes->checkedButton();
+            if (current && RoiModeVisible(fieldId, current->property("fieldValue").toString(),
+                formShape, objectShape, rank, hasObject))
+                break;
+            QAbstractButton* replacement = nullptr;
+            for (auto* button : widgets.modes->buttons())
+                if (RoiModeVisible(fieldId, button->property("fieldValue").toString(),
+                    formShape, objectShape, rank, hasObject)) {
+                    replacement = button;
+                    break;
+                }
+            if (!replacement) break;
+            const auto value = replacement->property("fieldValue").toString();
+            {
+                const QSignalBlocker blocker(widgets.modes);
+                replacement->setChecked(true);
+            }
+            m_values.insert(fieldId, value);
+            if (fieldId == "roi-tool" && !m_roiTool.isEmpty() && m_roiTool != value) {
+                m_roiTool.clear();
+                m_roiToolDraft = false;
+            }
+            changed = true;
+            break;
+        }
+    }
+    return changed;
+}
 void PrototypePage::ApplyRoiTier()
 {
     if (m_spec.id != "roi") return;
     const auto tier = m_values.value("roi-tier").toString("basic");
     const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : 0;
-    const auto filter = [&](const QString& fieldId, const std::function<int(const QString&)>& required) {
-        for (auto& widgets : m_fields) {
-            if (widgets.fieldId != fieldId || !widgets.modes) continue;
-            for (auto* button : widgets.modes->buttons())
-                button->setVisible(rank >= required(button->property("fieldValue").toString()));
-            // FlowLayout 缓存了行高；切换档位后必须失效并重新计算，否则按钮行会塌成 0 高或溢出。
-            QWidget* container = nullptr;
-            for (auto* button : widgets.modes->buttons())
-                if (button->parentWidget()) { container = button->parentWidget(); break; }
-            if (container) {
-                // 以滚动视口宽度作为换行上限：页面内容可能因其他行更宽，按钮行不能跟着溢出。
-                const int available = m_scroll && m_scroll->viewport() ? m_scroll->viewport()->width() : 0;
-                if (available > 0) container->setMaximumWidth(std::max(80, available - 10));
-                if (auto* layout = container->layout()) { layout->invalidate(); layout->activate(); }
-                // 用视口宽度直接算行高：容器的 width() 在布局完成前仍是旧值。
-                const int layoutWidth = available > 0 ? std::max(80, available - 10) : container->width();
-                if (layoutWidth > 0) container->setMinimumHeight(container->heightForWidth(layoutWidth));
-                container->updateGeometry();
-            }
-            break;
+    const auto formShape = m_values.value("roi-shape").toString("Box");
+    const auto objectShape = CurrentRoiObjectShape();
+    const bool hasDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
+    bool hasObject = hasDraft;
+    if (!hasObject && m_panel)
+        if (const auto session = m_panel->GetSession())
+            hasObject = !session->GetRoiDescriptors(true).empty();
+    for (auto& widgets : m_fields) {
+        if (!widgets.modes) continue;
+        const auto fieldId = widgets.fieldId;
+        if (fieldId != "roi-shape" && fieldId != "roi-tool" && fieldId != "roi-family"
+            && fieldId != "roi-grow-mode" && fieldId != "roi-adaptive-mode") continue;
+        for (auto* button : widgets.modes->buttons())
+            button->setVisible(RoiModeVisible(fieldId,
+                button->property("fieldValue").toString(), formShape, objectShape, rank, hasObject));
+        // FlowLayout 缓存了行高；切换档位/模式后必须失效并重新计算，否则按钮行会塌成 0 高或溢出。
+        QWidget* container = nullptr;
+        for (auto* button : widgets.modes->buttons())
+            if (button->parentWidget()) { container = button->parentWidget(); break; }
+        if (container) {
+            // 以滚动视口宽度作为换行上限：页面内容可能因其他行更宽，按钮行不能跟着溢出。
+            const int available = m_scroll && m_scroll->viewport() ? m_scroll->viewport()->width() : 0;
+            if (available > 0) container->setMaximumWidth(std::max(80, available - 10));
+            if (auto* layout = container->layout()) { layout->invalidate(); layout->activate(); }
+            // 用视口宽度直接算行高：容器的 width() 在布局完成前仍是旧值。
+            const int layoutWidth = available > 0 ? std::max(80, available - 10) : container->width();
+            if (layoutWidth > 0) container->setMinimumHeight(container->heightForWidth(layoutWidth));
+            container->updateGeometry();
         }
-    };
-    // 基础：基本形状与 2D 矩形/圆/椭圆；进阶：轮廓/投影轮廓/掩膜/笔刷/阈值/Static 生长；
-    // 高级：PickSeed、Dynamic/Adaptive 生长、自适应、裂纹。
-    filter("roi-shape", [](const QString& value) {
-        return value == "Contour" || value == "ProjectedContour" || value == "MaskReference" ? 1 : 0;
-    });
-    filter("roi-tool", [](const QString& value) {
-        if (value == "DrawContour2D" || value == "DrawContour3D"
-            || value == "DrawBrush2D" || value == "DrawBrush3D") return 1;
-        return value == "PickSeed" ? 2 : 0;
-    });
-    filter("roi-family", [](const QString& value) {
-        if (value == "threshold" || value == "grow") return 1;
-        return value == "adaptive" || value == "crack" ? 2 : 0;
-    });
-    filter("roi-grow-mode", [](const QString& value) { return value == "Static" ? 0 : 2; });
+    }
 }
 void PrototypePage::SetBodyEnabled(bool enabled)
 {
@@ -4798,6 +4954,8 @@ void PrototypePage::Refresh()
     }
     UpdateDynamicRanges();
     RefreshReferences();
+    // ROI 模式适用性依赖当前草稿/已保存对象；观察刷新后同步按钮与参数可见性。
+    if (m_spec.id == "roi") UpdateConditions();
     // 场景树/外部步骤可能只写了后端参数；页面观察时把编辑目标同步成后端会话。
     QueueRoiSync();
 }

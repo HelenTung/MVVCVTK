@@ -344,8 +344,15 @@ private:
     QJsonValue FieldValue(const ProtoField& field, const FieldWidgets& widgets) const;
     void SetFieldValue(const ProtoField& field, FieldWidgets& widgets, const QJsonValue& value);
     void UpdateConditions();
-    // ROI 创建模式分档：只过滤形状/绘制工具/选区族与生长模式按钮，通用操作不分档。
+    // ROI 创建模式分档：档位只过滤创建模式；编辑工具与通用操作按当前对象适用性显示。
     void ApplyRoiTier();
+    // 当前模式在新档位/新对象下不可见时，切到第一个可用模式，避免隐藏值继续驱动参数栏。
+    bool NormalizeRoiModeSelections();
+    bool RoiModeVisible(const QString& fieldId, const QString& value, const QString& formShape,
+        const QString& objectShape, int rank, bool hasObject) const;
+    // 运算页按输入引用解析当前对象形状；解析不到返回空（尚未选择对象）。
+    QString CurrentRoiObjectShape() const;
+    QString ResolveRoiRefShape(const QString& text) const;
     bool MatchesWhen(const QJsonObject& when) const;
     void UpdateDynamicRanges();
     void RefreshReferences();
