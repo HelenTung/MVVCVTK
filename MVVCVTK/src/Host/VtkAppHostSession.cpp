@@ -25,8 +25,6 @@
 #include <exception>
 #include <functional>
 #include <iostream>
-#include <chrono>
-#include <cstdlib>
 #include <list>
 #include <limits>
 #include <cmath>
@@ -39,38 +37,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-namespace {
-// 诊断计时：MVVCVTK_INTERACTION_TIMING 置位时输出 STAGE_APP，未置位零开销。
-class StageTiming final {
-public:
-    explicit StageTiming(const char* name) : m_name(name)
-    {
-        static const bool enabled = [] {
-            char* value = nullptr;
-            std::size_t size = 0;
-            const bool isSet = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0 && value != nullptr;
-            std::free(value);
-            return isSet;
-        }();
-        m_enabled = enabled;
-        if (m_enabled) m_start = std::chrono::steady_clock::now();
-    }
-    ~StageTiming()
-    {
-        if (!m_enabled) return;
-        const auto elapsed = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - m_start).count();
-        std::cout << "STAGE_APP name=" << m_name << " ms=" << elapsed << std::endl;
-    }
-    StageTiming(const StageTiming&) = delete;
-    StageTiming& operator=(const StageTiming&) = delete;
-private:
-    const char* m_name;
-    bool m_enabled = false;
-    std::chrono::steady_clock::time_point m_start{};
-};
-}
 
 bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
     std::vector<DataEntityId>& releasingScopes)
@@ -1805,12 +1771,11 @@ HostUpdateResult VtkAppHostSession::Impl::SendUpdates()
         return result;
     }
     isFrameExecuting = true;
-    if (workSignal) { StageTiming timing("Session.SendUpdates.WorkSignal"); workSignal->SendUpdates(); }
+    if (workSignal) workSignal->SendUpdates();
     const auto frames = frameCoordinator;
     try {
-        { StageTiming timing("Session.SendUpdates.PollFrames"); (void)RenderFrameLifetime::PollAll(); }
-        HostFrameCoordinator::FlushStatus status = HostFrameCoordinator::FlushStatus::Failed;
-        { StageTiming timing("Session.SendUpdates.FrameCoordinator"); status = frames->SendUpdates(); }
+        (void)RenderFrameLifetime::PollAll();
+        const auto status = frames->SendUpdates();
         result.sceneEpoch = frames->GetCommittedEpoch();
         result.renderViewIds = renderViews.GetRenderViewIds();
         switch (status) {
@@ -1825,7 +1790,7 @@ HostUpdateResult VtkAppHostSession::Impl::SendUpdates()
         }
     }
     catch (...) { result.status = HostUpdateStatus::Failed; }
-    { StageTiming timing("Session.SendUpdates.SendPendingFrameWork"); SendPendingFrameWork(); }
+    SendPendingFrameWork();
     isFrameExecuting = false;
     if (stopState.load() == HostStopState::StopRequested) {
         (void)Stop();
