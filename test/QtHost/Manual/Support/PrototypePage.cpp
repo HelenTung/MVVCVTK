@@ -1,4 +1,5 @@
 #include <iostream>
+#include <cstdio>
 #include "PrototypePage.h"
 #include "Modules/ModulePanel.h"
 #include "JsonInput.h"
@@ -312,6 +313,13 @@ Matrix4 RotationAbout(int axis, double degrees, const std::array<double, 3>& cen
     return Multiply4(Multiply4(toCenter, rotation), back);
 }
 }
+namespace {
+QVector<QPointer<PrototypePage>>& SyncPageRegistry()
+{
+    static QVector<QPointer<PrototypePage>> registry;
+    return registry;
+}
+}
 PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* parent)
     : QWidget(parent), m_panel(panel), m_spec(std::move(spec))
 {
@@ -407,7 +415,28 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     // 初始条件必须在控件建好后立即算一次：否则带 when 的分组会先以可见态出现。
     UpdateConditions();
     UpdateFooterState();
+    // 只有带 Host 映射的页面进入刷新登记表；QPointer 自动淘汰已销毁页面。
+    for (const auto& group : m_spec.groups) {
+        bool hasBinding = false;
+        for (const auto& field : group.fields)
+            if (!field.syncSource.isEmpty()) { hasBinding = true; break; }
+        if (hasBinding) {
+            PruneSyncPages();
+            SyncPageRegistry().append(QPointer<PrototypePage>(this));
+            break;
+        }
+    }
     QTimer::singleShot(0, this, [this] { Refresh(); });
+}
+const QVector<QPointer<PrototypePage>>& PrototypePage::GetSyncPages()
+{
+    return SyncPageRegistry();
+}
+void PrototypePage::PruneSyncPages()
+{
+    auto& registry = SyncPageRegistry();
+    for (int index = registry.size() - 1; index >= 0; --index)
+        if (registry[index].isNull()) registry.removeAt(index);
 }
 void PrototypePage::InsertHeaderWidget(QWidget* widget)
 {
@@ -1662,10 +1691,11 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         });
     }
 }
-void PrototypePage::UpdateSliceGeometry()
+void PrototypePage::UpdateSliceGeometry(const std::shared_ptr<VtkAppHostSession>& sessionOverride)
 {
     // 切片行的分母、层号范围与世界位置全部来自当前已发布数据；无数据时清空并禁用。
-    const auto session = m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{};
+    const auto session = sessionOverride ? sessionOverride
+        : (m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{});
     const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     for (int axis = 0; axis < 3; ++axis) {
         auto& state = m_sliceAxes[axis];
@@ -1802,10 +1832,11 @@ void PrototypePage::DispatchSlice(int axis)
     if (axis < 0 || axis > 2 || !m_sliceAxes[axis].valid) return;
     SendAction("Cursor", false, QJsonObject{{"axis", axis}});
 }
-void PrototypePage::UpdateImportGeometry()
+void PrototypePage::UpdateImportGeometry(const std::shared_ptr<VtkAppHostSession>& sessionOverride)
 {
     // 导入页的体素数量/间距/原点/方向反映当前已发布数据；仅在数据几何变化时重写。
-    const auto session = m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{};
+    const auto session = sessionOverride ? sessionOverride
+        : (m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{});
     const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     QString signature;
     if (descriptor) {
@@ -5146,152 +5177,7 @@ void PrototypePage::Refresh()
     if (m_spec.id == "roi") UpdateConditions();
     // 场景树/外部步骤可能只写了后端参数；页面观察时把编辑目标同步成后端会话。
     QueueRoiSync();
-    // 统一联动由 HostFieldSync::Refresh 统一执行；旧入口保留但不再调用（第 3 步删除）。
-}
-void PrototypePage::SyncFromHost()
-{
-    if (!m_panel || m_building || m_syncingHost) return;
-    // 请求在途时以用户草稿为先，完成后由下一次观察按 Host 读回值统一回填。
-    if (m_panel->GetHasPending()) return;
-    const auto session = m_panel->GetSession();
-    if (!session) return;
-    const auto descriptor = session->GetImageDescriptor();
-    const auto snapshot = session->GetStateSnapshot();
-    const auto observed = m_panel->GetObservedState();
-    QString signature = descriptor ? GetRefText(descriptor->dataRevision) : QString();
-    if (descriptor) signature += QString("|%1").arg(descriptor->bindingRevision);
-    if (snapshot) {
-        signature += QString("|%1").arg(snapshot->graphCommitId);
-        for (const auto& scene : snapshot->scenes)
-            signature += QString("|%1:%2:%3").arg(QString::fromStdString(scene.id))
-                .arg(scene.presentationRevision).arg(scene.sceneEpoch);
-    }
-    signature += "|" + observed.value("syncRevision").toString();
-    if (signature == m_hostSyncSignature) return;
-    m_hostSyncSignature = signature;
-    // 轻量性证据：同步只做快照读取/控件刷新；超过 25 ms 时打印，便于区分直方图等重路径。
-    QElapsedTimer syncClock;
-    syncClock.start();
-
-    QString viewId = "primary-3d";
-    const auto setParams = m_panel->GetActionParameters("Set");
-    if (!setParams.value("viewId").toString().isEmpty())
-        viewId = setParams.value("viewId").toString();
-
-    const auto findField = [this](const QString& id) -> const ProtoField* {
-        for (const auto& group : m_spec.groups)
-            for (const auto& field : group.fields)
-                if (field.id == id) return &field;
-        return nullptr;
-    };
-    const auto jsonPath = [](const QJsonObject& object, const QStringList& parts) {
-        QJsonValue current(object);
-        for (const auto& part : parts) {
-            if (!current.isObject()) return QJsonValue();
-            current = current.toObject().value(part);
-        }
-        return current;
-    };
-    const auto resolve = [&](const QString& source) -> QJsonValue {
-        const auto parts = source.split(':');
-        if (parts.size() >= 3 && parts[0] == "view") {
-            const auto id = parts[1] == "current" ? viewId : parts[1];
-            const auto state = session->GetRenderViewState({id.toStdString()});
-            if (!state) return {};
-            const auto path = parts.mid(2).join(':');
-            if (path == "isoThreshold") return state->isoThreshold;
-            if (path == "material.opacity") return state->material.opacity;
-            if (path == "windowLevel.0") return state->windowLevel.windowWidth;
-            if (path == "windowLevel.1") return state->windowLevel.windowCenter;
-            if (path.startsWith("cursorWorld.")) {
-                const int axis = path.mid(12).toInt();
-                if (axis >= 0 && axis < 3) return state->cursorWorld[axis];
-            }
-            if (path == "visibilityMask") return static_cast<double>(state->visibilityMask);
-            if (path == "isAxesVisible") return state->isAxesVisible;
-            if (path == "viewMode") return static_cast<int>(state->viewMode);
-            if (path == "volumeQuality") return static_cast<int>(state->volumeQuality);
-            return {};
-        }
-        if (parts.size() == 2 && parts[0] == "input" && descriptor) {
-            const auto key = parts[1];
-            const auto indexOf = [&key](const QString& prefix, int& index) {
-                if (!key.startsWith(prefix)) return false;
-                index = key.mid(prefix.size()).toInt();
-                return index >= 0 && index < 3;
-            };
-            int index = -1;
-            if (indexOf("dims.", index)) return descriptor->dims[index];
-            if (indexOf("spacing.", index)) return descriptor->spacing[index];
-            if (indexOf("origin.", index)) return descriptor->origin[index];
-            if (indexOf("scalarRange.", index)) return descriptor->scalarRange[index];
-            return {};
-        }
-        if (parts.size() >= 2 && parts[0] == "observed")
-            return jsonPath(observed, parts.mid(1).join(':').split('.'));
-        return {};
-    };
-
-    m_syncingHost = true;
-    for (auto& widgets : m_fields) {
-        const auto* field = findField(widgets.fieldId);
-        if (!field || field->syncSource.isEmpty()) continue;
-        // 用户草稿优先：正在编辑（本轮已标脏）或持有焦点的控件不被 Host 回填覆盖。
-        bool focused = (widgets.text && widgets.text->hasFocus())
-            || (widgets.aux && widgets.aux->hasFocus())
-            || (widgets.matrix && widgets.matrix->hasFocus());
-        for (auto* edit : widgets.vector) if (edit && edit->hasFocus()) focused = true;
-        if (m_dirtyFields.contains(field->id) || focused) continue;
-        const auto value = resolve(field->syncSource);
-        if (!value.isDouble() && !value.isBool()) continue;
-        // 切片行：mm 为 Host 读回值；层号与滑杆按当前几何同步投影。
-        if (field->type == "slice" && value.isDouble() && field->axisIndex >= 0 && field->axisIndex < 3) {
-            const auto& slice = m_sliceAxes[field->axisIndex];
-            if (slice.valid && slice.spacing > 0 && std::abs(slice.cosine) > 1e-9) {
-                const double raw = (value.toDouble() - slice.origin) / (slice.spacing * slice.cosine);
-                const int index = qBound(1, static_cast<int>(std::floor(raw + 0.5)) + 1, slice.count);
-                const QSignalBlocker worldBlock(widgets.text), indexBlock(widgets.aux);
-                if (widgets.text) widgets.text->setText(FormatFieldNumber(value.toDouble(), false));
-                if (widgets.aux) widgets.aux->setText(QString::number(index));
-                if (widgets.suffix) widgets.suffix->setText("/" + QString::number(slice.count));
-                for (auto* input : widgets.inputs) {
-                    auto* slider = qobject_cast<QSlider*>(input);
-                    if (!slider) continue;
-                    const QSignalBlocker blocker(slider);
-                    slider->setRange(1, slice.count);
-                    slider->setValue(index);
-                }
-                m_values.insert(field->id, value.toDouble());
-                continue;
-            }
-        }
-        std::vector<std::unique_ptr<QSignalBlocker>> blockers;
-        if (widgets.text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.text));
-        if (widgets.aux) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.aux));
-        if (widgets.matrix) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.matrix));
-        for (auto* edit : widgets.vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(edit));
-        if (widgets.combo) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.combo));
-        if (widgets.check) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.check));
-        SetFieldValue(*field, widgets, value);
-        // m_values 保存 Host 读回的原始值；显示文本只是 5 位小数投影。
-        m_values.insert(field->id, value);
-        if (value.isDouble() && (field->type == "range" || field->sliderBelow)) {
-            for (auto* input : widgets.inputs) {
-                auto* slider = qobject_cast<QSlider*>(input);
-                if (!slider) continue;
-                const double minimum = slider->property("rangeMin").toDouble();
-                const double maximum = slider->property("rangeMax").toDouble();
-                if (maximum <= minimum) continue;
-                const QSignalBlocker blocker(slider);
-                slider->setValue(qBound(0, qRound((value.toDouble() - minimum)
-                    / (maximum - minimum) * 10000.0), 10000));
-            }
-        }
-    }
-    m_syncingHost = false;
-    if (syncClock.elapsed() > 25)
-        std::cout << "SYNC_HOST_SLOW ms=" << syncClock.elapsed()
-                  << " page=" << m_spec.id.toStdString() << '\n';
+    // 统一联动由 HostFieldSync::Refresh 统一执行（观察完成后按映射回填）。
 }
 QVector<QPair<QString, QString>> PrototypePage::GetHostBindings() const
 {
@@ -5327,12 +5213,12 @@ std::optional<double> PrototypePage::GetAppliedDisplayValue(const QString& key,
     }
     return std::nullopt;
 }
-bool PrototypePage::PrepareHostSync()
+bool PrototypePage::PrepareHostSync(const std::shared_ptr<VtkAppHostSession>& session)
 {
     if (m_building) return false;
-    // 层数/间距/原点/方向余弦与导入几何是控件配置，回填前先与当前输入对齐。
-    UpdateSliceGeometry();
-    UpdateImportGeometry();
+    // 层数/间距/原点/方向余弦与导入几何是控件配置；会话由刷新口传入。
+    UpdateSliceGeometry(session);
+    UpdateImportGeometry(session);
     return true;
 }
 void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue& value)

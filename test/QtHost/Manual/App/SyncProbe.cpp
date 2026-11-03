@@ -1,6 +1,7 @@
 // 测试用途：统一联动探针；驱动既有控件，断言关联控件与 Host 读回值一致。
 #include "TestWindow.h"
 #include "Modules/ModulePanel.h"
+#include "Support/PrototypePage.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -656,6 +657,9 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
         report("integer_vs_real_format", pass, detail.join(" "));
     }
 
+    note(QString("SYNC_PROBE_PAGES live=%1 registry=%2")
+        .arg(findChildren<PrototypePage*>().size())
+        .arg(PrototypePage::GetSyncPages().size()));
     grab().save(dir.filePath("sync-probe.png"));
     heartbeat.stop();
     note(QString("SYNC_PROBE_UI_MAX_STALL_MS %1").arg(uiMaxStallMs));

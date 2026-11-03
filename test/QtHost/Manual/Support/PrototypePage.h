@@ -3,7 +3,9 @@
 #include <QPointer>
 #include "Modules/ModulePanel.h"
 #include <array>
+#include <memory>
 #include <optional>
+#include <QPointer>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QHash>
@@ -27,6 +29,7 @@ class QVBoxLayout;
 class QButtonGroup;
 class QHBoxLayout;
 struct HostRenderViewState;
+class VtkAppHostSession;
 namespace Manual {
 class ModulePanel;
 // 字段类型沿用原型 layout-schema：text/combo/modes/vector/matrix/reference/label/button/check。
@@ -145,12 +148,15 @@ public:
     QString GetPageId() const { return m_spec.id; }
     QString GetTitle() const { return m_spec.title; }
     void Refresh();
-    // 统一联动入口：Host 修订签名变化时，按 syncSource 把所有已映射字段回填为已应用值。
-    void SyncFromHost();
     // 统一映射表：本页参与 Host 回填的字段（fieldId, source）。
     QVector<QPair<QString, QString>> GetHostBindings() const;
+    // 有 Host 映射的页面登记表；QPointer 自动淘汰已销毁页面，刷新口不再遍历全部子控件。
+    static const QVector<QPointer<PrototypePage>>& GetSyncPages();
+    // 清理登记表中已销毁的页面，避免静态表只增不减。
+    static void PruneSyncPages();
     // 刷新前同步本页几何/量程等 UI 配置（不写 Host 值）；页面尚未构建完成时返回 false。
-    bool PrepareHostSync();
+    // session 由统一刷新口传入，避免跨页刷新时经由页面旧面板指针取会话。
+    bool PrepareHostSync(const std::shared_ptr<VtkAppHostSession>& session = {});
     // 已应用显示值（iso / window.0 / window.1）：刷新口与 3eda83fb 的默认值共用此唯一读取。
     // 带视图实参的重载供一次刷新内复用同一视图快照，避免重复查询。
     std::optional<double> GetAppliedDisplayValue(const QString& key) const;
@@ -269,7 +275,6 @@ private:
     // 统一写路径：用户改动 → 模型值（原始 double）→ Host；exact 为空时从控件解析。
     void CommitField(const ProtoField& field, const FieldWidgets& widgets, std::optional<double> exact);
     // 统一联动：Host 修订签名与回填防回环标记。
-    QString m_hostSyncSignature;
     bool m_syncingHost = false;
     void RefreshDataDefaults();
     // ROI 编辑/运算：目标选择、后端编辑会话与新建结果的业务顺序编号。
@@ -359,8 +364,8 @@ private:
     void SendCropConfirm();
     void SendCropSaveRoi();
     bool m_grayRowsBound = false;
-    void UpdateSliceGeometry();
-    void UpdateImportGeometry();
+    void UpdateSliceGeometry(const std::shared_ptr<VtkAppHostSession>& sessionOverride = {});
+    void UpdateImportGeometry(const std::shared_ptr<VtkAppHostSession>& sessionOverride = {});
     void SetSliceIndex(int axis, int index);
     void SetSliceWorld(int axis, const QString& text);
     void DispatchSlice(int axis);

@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <cmath>
+#include <cstdio>
 #include <iostream>
 namespace Manual {
 namespace {
@@ -21,7 +22,7 @@ QJsonValue JsonPath(const QJsonObject& object, const QStringList& parts)
     return current;
 }
 }
-bool HostFieldSync::Refresh(ModulePanel* panel, const QVector<PrototypePage*>& pages)
+bool HostFieldSync::Refresh(ModulePanel* panel, const QVector<QPointer<PrototypePage>>& pages)
 {
     if (m_refreshing || !panel || panel->GetHasPending()) return false;
     const auto session = panel->GetSession();
@@ -103,9 +104,21 @@ bool HostFieldSync::Refresh(ModulePanel* panel, const QVector<PrototypePage*>& p
     QElapsedTimer clock;
     clock.start();
     int applied = 0;
-    for (auto* page : pages) {
-        if (!page || !page->PrepareHostSync()) continue;
-        for (const auto& binding : page->GetHostBindings()) {
+    // 先清理登记表中的空项，避免静态表只增不减。
+    PrototypePage::PruneSyncPages();
+    for (const auto& guard : pages) {
+        PrototypePage* page = guard.data();
+        if (!page) continue;
+        // 映射条目先拷贝为局部值；Prepare 可能触发面板重建。
+        const auto bindings = page->GetHostBindings();
+        if (bindings.isEmpty()) continue;
+        page->PrepareHostSync(session);
+        // Prepare 期间页面可能已被销毁，使用前重新检查。
+        if (guard.isNull()) continue;
+        page = guard.data();
+        for (const auto& binding : bindings) {
+            if (guard.isNull()) break;
+            page = guard.data();
             const auto value = resolve(binding.second, page);
             if (!value.isDouble() && !value.isBool()) continue;
             page->ApplyHostModelValue(binding.first, value);

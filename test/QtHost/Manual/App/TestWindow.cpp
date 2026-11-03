@@ -2014,12 +2014,10 @@ void TestWindow::QueueObserve()
         // 统一联动：观察完成后，由统一刷新口按 Host 修订签名回填所有页面控件。
         // 启动阶段页面尚未构建完成，等就绪后再接入刷新口。
         if (m_isReady) {
-            // 第 1 步保持既有行为：只刷新当前页；第 3 步页面模型化后再扩到全部页面。
-            QVector<PrototypePage*> pages;
-            if (auto* page = ActivePage()) pages.append(page);
+            // 统一刷新：只遍历登记过映射的页面；QPointer 自动跳过已销毁页面。
             auto* syncPanel = ActivePanel();
             if (!syncPanel) syncPanel = GetModule("View");
-            m_hostSync.Refresh(syncPanel, pages);
+            m_hostSync.Refresh(syncPanel, PrototypePage::GetSyncPages());
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
