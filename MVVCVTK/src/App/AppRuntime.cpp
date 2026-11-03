@@ -2931,7 +2931,28 @@ void AppRuntime::StartAutoDisplayDefaults() noexcept
         const auto admission = m_histogram->StartAutoIso(defaults.snapshot->data->self, payload,
             [this](RenderLaneWork work) {
                 // 复用通用后台 lane；统计绝不占用 load/render 的 worker 或提交槽。
-                return m_taskExecutor->SendTask(std::move(work), LoadEventKind::None);
+                // 完成时把本视图标脏并通知宿主：否则界面已空闲时不会再有 owner
+                // tick，迟到的默认值永远不会被应用。
+                auto inner = std::make_shared<RenderLaneWork>(std::move(work));
+                RenderLaneWork wrapped([this, inner](TaskStopToken token) {
+                    bool isOk = true;
+                    try { (*inner)(token); }
+                    catch (const std::exception& error) {
+                        std::cerr << "[AutoIso] worker exception: " << error.what() << '\n';
+                        isOk = false;
+                    }
+                    catch (...) {
+                        std::cerr << "[AutoIso] worker exception: unknown\n";
+                        isOk = false;
+                    }
+                    // SetDirty 只写 atomic 并投递宿主队列，可由 worker 线程调用；
+                    // AppRuntime 析构时先停并 join m_taskExecutor（声明顺序在
+                    // m_viewState 之前，见 AppRuntime.h:464），本 lambda 不会
+                    // 在析构后的成员上运行。
+                    SetDirty();
+                    return isOk;
+                });
+                return m_taskExecutor->SendTask(std::move(wrapped), LoadEventKind::None);
             }, defaults.task);
         if (admission == TaskAdmissionResult::Accepted || admission == TaskAdmissionResult::QueueFull) return;
         defaults.hasResult = true;
@@ -2947,7 +2968,16 @@ void AppRuntime::StartAutoDisplayDefaults() noexcept
 
 void AppRuntime::SendAutoDisplayDefaults()
 {
+    // 视图可能直接以已发布数据创建（没有自己的提交事务）：此时也要为当前
+    // renderSnapshot 建立候选容器，否则迟到的默认值任务永远不会启动。
+    if (!m_autoDisplayDefaults && m_renderSnapshot && m_renderSnapshot->data) {
+        m_autoDisplayDefaults = AutoDisplayDefaults{m_renderSnapshot};
+        m_autoDefaultsCancelRetries = 0;
+    }
     if (!m_isAccepting.load() || !m_autoDisplayDefaults) return;
+    // 数据阶段进行中不应用也不销毁候选默认值：提交时按新快照接管/保留，
+    // 避免每次布局或模式刷新都取消正在进行的峰值估计（大数据上永远算不完）。
+    if (m_dataStage) return;
     if (m_hasAutoWindowReset.exchange(false)) m_autoDisplayDefaults->needsApply = true;
     const auto snapshot = m_autoDisplayDefaults->snapshot;
     const auto sharedSource = m_sharedState->GetDataRevision();
@@ -2961,18 +2991,37 @@ void AppRuntime::SendAutoDisplayDefaults()
         if (!m_autoDisplayDefaults->task) return;
         const auto result = m_autoDisplayDefaults->task->GetResult();
         if (!result) return;
-        m_autoDisplayDefaults->hasResult = true;
-        if (!result->isCancelled) {
-            m_autoDisplayDefaults->isoValue = result->isoValue;
-            m_autoDisplayDefaults->backgroundValue = result->backgroundValue;
-            m_autoDisplayDefaults->materialValue = result->materialValue;
+        if (result->isCancelled) {
+            // 统计被取消（会话重建/换源）：只在输入未变且仍接受时有限次重试，
+            // 持续取消时不再自我唤醒，避免空转。
+            m_autoDisplayDefaults->task.reset();
+            m_autoDisplayDefaults->needsApply = true;
+            if (m_isAccepting.load() && GetSameInput(snapshot, m_renderSnapshot)
+                && m_autoDefaultsCancelRetries < 3) {
+                ++m_autoDefaultsCancelRetries;
+                if (m_onWorkAvailable) m_onWorkAvailable();
+            }
+            else {
+                m_autoDisplayDefaults->hasResult = true;
+                m_autoDisplayDefaults->needsApply = false;
+                std::cerr << "[AutoIso] 自动峰值重试耗尽 reason=cancelled retries="
+                          << m_autoDefaultsCancelRetries << "，沿用范围中点\n";
+            }
+            return;
         }
+        m_autoDefaultsCancelRetries = 0;
+        m_autoDisplayDefaults->hasResult = true;
+        m_autoDisplayDefaults->isoValue = result->isoValue;
+        m_autoDisplayDefaults->backgroundValue = result->backgroundValue;
+        m_autoDisplayDefaults->materialValue = result->materialValue;
         m_autoDisplayDefaults->task.reset();
     }
     // 其他数据事务仍可使用原候选参数；迟到默认不使它失效或重启。
-    if (m_dataStage || !m_autoDisplayDefaults->needsApply) return;
+    if (!m_autoDisplayDefaults->needsApply) return;
     const std::lock_guard<std::mutex> lock(m_transitionMutex);
     if (m_hasViewUpdate) {
+        // 视图更新在途：只置位，由 SetViewUpdateCommit 在更新结束后统一
+        // SetDirty 再应用；不在锁内回调宿主，也不每个 tick 自我唤醒。
         m_hasAutoWindowReset = true;
         return;
     }
@@ -2982,7 +3031,11 @@ void AppRuntime::SendAutoDisplayDefaults()
     if (!m_hasExplicitIso && m_isoSource == snapshot->data->self
         && (m_currentMode == VizMode::IsoSurface || m_currentMode == VizMode::CompositeIsoSurface))
         m_viewState->SetIsoValue(*iso);
-    if (!m_isAccepting.load() || !GetSameInput(snapshot, m_renderSnapshot)) return;
+    if (!m_isAccepting.load() || !GetSameInput(snapshot, m_renderSnapshot)) {
+        // 输入已变化：这一轮结果不再属于当前输入，丢弃而不是重试。
+        m_autoDisplayDefaults.reset();
+        return;
+    }
     // 晚到峰值按字段来源更新：只有仍为“自动”的字段允许被替换；
     // 调用方或用户已给出的字段保持不动。
     if (m_viewState->GetWindowLevelMode() == WindowLevelMode::Auto) {
@@ -3581,8 +3634,31 @@ void AppRuntime::SetDataStageComplete(
         m_autoDisplayDefaults.reset();
         return;
     }
-    if (!m_autoDisplayDefaults || !GetSameInput(m_autoDisplayDefaults->snapshot, committed))
-        m_autoDisplayDefaults = AutoDisplayDefaults{committed};
+    if (!m_autoDisplayDefaults || !GetSameInput(m_autoDisplayDefaults->snapshot, committed)) {
+        AutoDisplayDefaults next{committed};
+        // 同一底层载荷的刷新提交（布局/模式切换）保留正在进行的峰值估计；
+        // 否则每次提交都会销毁任务并在统计完成前取消，大数据上永远算不出结果。
+        const auto* previousPayload = m_autoDisplayDefaults
+            && m_autoDisplayDefaults->snapshot
+            && m_autoDisplayDefaults->snapshot->data
+            ? dynamic_cast<const ImageGrid3DPayload*>(
+                m_autoDisplayDefaults->snapshot->data->payload.get())
+            : nullptr;
+        const auto* nextPayload = committed->data
+            ? dynamic_cast<const ImageGrid3DPayload*>(
+                committed->data->payload.get())
+            : nullptr;
+        if (previousPayload && nextPayload
+            && previousPayload->GetValues() == nextPayload->GetValues()) {
+            next.task = std::move(m_autoDisplayDefaults->task);
+            next.isoValue = m_autoDisplayDefaults->isoValue;
+            next.backgroundValue = m_autoDisplayDefaults->backgroundValue;
+            next.materialValue = m_autoDisplayDefaults->materialValue;
+            next.hasResult = m_autoDisplayDefaults->hasResult;
+        }
+        m_autoDisplayDefaults = std::move(next);
+        m_autoDefaultsCancelRetries = 0;
+    }
     m_autoDisplayDefaults->needsApply = true;
 }
 

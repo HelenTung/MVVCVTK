@@ -107,8 +107,20 @@ TaskAdmissionResult HistogramConverter::StartAutoIso(const DataRevisionRef& revi
                 && entry->valueType == source->GetValueType()
                 && entry->components == source->GetComponentCount()) {
                 if (auto request = entry->request.lock()) {
-                    task = std::move(request);
-                    return TaskAdmissionResult::Accepted;
+                    // 请求仍在但工作已被会话重建停止/取消时不能再发给新视图：
+                    // 否则新视图拿到的任务永远没有结果，自动默认值永远不生效。
+                    bool isDead = false;
+                    {
+                        const std::lock_guard<std::mutex> resultLock(entry->state->mutex);
+                        isDead = entry->state->isCancelled.load()
+                            || (entry->state->result
+                                && entry->state->result->isCancelled);
+                    }
+                    if (!isDead) {
+                        task = std::move(request);
+                        return TaskAdmissionResult::Accepted;
+                    }
+                    entry->request.reset();
                 }
                 {
                     const std::lock_guard<std::mutex> resultLock(entry->state->mutex);
@@ -149,7 +161,9 @@ TaskAdmissionResult HistogramConverter::StartAutoIso(const DataRevisionRef& revi
                 // 结果与串行逐桶相等（整数桶合并），只缩短到达时间。
                 const auto failure = ImagePeakEstimator::BuildEstimate(input, cancelled, estimate, result.message,
                     nullptr, 1, GetImagePeakDispatch(), [] { return GetImagePeakThreadLimit(); });
-                result.isCancelled = stopping();
+                // 只按估计自身的结果判定取消：任务结束时 stop token 可能刚被会话
+                // 重建置位，但扫描已成功完成，结果仍然有效（来源身份由调用方校验）。
+                result.isCancelled = failure == ImagePeakFailure::Cancelled;
                 if (!result.isCancelled && failure == ImagePeakFailure::None && estimate) {
                     result.isoValue = estimate->isoValue;
                     result.backgroundValue = estimate->backgroundValue;

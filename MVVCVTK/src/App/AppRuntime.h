@@ -491,6 +491,8 @@ private:
     // 独立于数据事务：只有正式提交后的输入才能启动，结果仅更新展示默认值。
     std::optional<AutoDisplayDefaults> m_autoDisplayDefaults;
     std::atomic<bool> m_hasAutoWindowReset{false};
+    // 峰值估计被取消后的重试次数；仅在输入未变且仍接受时重试，防止空转。
+    int m_autoDefaultsCancelRetries = 0;
     // 显示请求代数独立于 LoadCommitCoordinator 的事务号；模式 ABA 也会失效。
     mutable std::mutex m_transitionMutex;
     std::uint64_t m_transitionRevision = 0;

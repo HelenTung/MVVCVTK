@@ -1188,7 +1188,48 @@ void RunViewShot(TestWindow& window, const QString& outputDir)
         return;
     }
     context.renderer = GetPrimaryRenderer(context.view);
+    // 等自动默认值生效（最多 60s）：以切片视图已应用窗宽脱离“全范围回退”为标志。
+    if (const auto input = window.GetSession()->GetImageDescriptor()) {
+        const double fullWidth = input->scalarRange[1] - input->scalarRange[0];
+        const auto started = std::chrono::steady_clock::now();
+        while (fullWidth > 0.0
+            && std::chrono::steady_clock::now() - started
+                < std::chrono::seconds(60)) {
+            const auto slice = window.GetSession()->GetRenderViewState(
+                {"slice-top-down"});
+            if (slice
+                && std::abs(slice->windowLevel.windowWidth - fullWidth)
+                    > fullWidth * 1e-3) {
+                break;
+            }
+            Pump(200);
+        }
+    }
     context.WaitIdle(120000);
+    if (const auto state = window.GetSession()->GetRenderViewState({"primary-3d"})) {
+        context.Note(QString("VIEW STATE iso=%1 ww=%2 wc=%3 mode=%4")
+            .arg(QString::number(state->isoThreshold, 'g', 9),
+                 QString::number(state->windowLevel.windowWidth, 'g', 9),
+                 QString::number(state->windowLevel.windowCenter, 'g', 9))
+            .arg(static_cast<int>(state->viewMode)));
+    }
+    if (const auto slice = window.GetSession()->GetRenderViewState({"slice-top-down"})) {
+        context.Note(QString("SLICE STATE ww=%1 wc=%2")
+            .arg(QString::number(slice->windowLevel.windowWidth, 'g', 9),
+                 QString::number(slice->windowLevel.windowCenter, 'g', 9)));
+    }
+    if (context.renderer && context.renderer->GetActiveCamera()) {
+        auto* camera = context.renderer->GetActiveCamera();
+        context.Note(QString("VIEW CAMERA pos=%1,%2,%3 focal=%4,%5,%6 dist=%7 scale=%8")
+            .arg(QString::number(camera->GetPosition()[0], 'g', 9),
+                 QString::number(camera->GetPosition()[1], 'g', 9),
+                 QString::number(camera->GetPosition()[2], 'g', 9),
+                 QString::number(camera->GetFocalPoint()[0], 'g', 9),
+                 QString::number(camera->GetFocalPoint()[1], 'g', 9),
+                 QString::number(camera->GetFocalPoint()[2], 'g', 9),
+                 QString::number(camera->GetDistance(), 'g', 9),
+                 QString::number(camera->GetParallelScale(), 'g', 9)));
+    }
     context.Screenshot("view-default");
     auto* renderView = qobject_cast<QVTKOpenGLNativeWidget*>(context.view);
     auto* camera = context.renderer ? context.renderer->GetActiveCamera() : nullptr;

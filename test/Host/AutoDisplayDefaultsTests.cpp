@@ -257,12 +257,18 @@ public:
     RuntimeFixture(
         std::shared_ptr<TestData> source,
         std::shared_ptr<HistogramConverter> converter,
-        bool holdWorkers = true)
+        bool holdWorkers = true,
+        std::shared_ptr<SharedInteractionState> sharedState = nullptr,
+        std::shared_ptr<SharedStateBroadcaster> sharedEvents = nullptr)
         : data(std::move(source)), histogram(std::move(converter)), gate(std::make_shared<WorkerGate>())
     {
         AppServiceArgs args;
         args.dataManager = data;
-        state = std::make_shared<SharedInteractionState>(events);
+        // 多视图共享同一会话状态；单视图夹具自建状态。
+        events = sharedEvents ? std::move(sharedEvents)
+                              : std::make_shared<SharedStateBroadcaster>();
+        state = sharedState ? std::move(sharedState)
+                            : std::make_shared<SharedInteractionState>(events);
         args.interactionState = state;
         args.eventSource = events;
         args.histogram = histogram;
@@ -1148,6 +1154,100 @@ void TestAutoIsoResetAndReadback(int& failures)
         "the shifted source exposes its own automatic ISO default", failures);
 }
 
+void TestIdleCompletionApplies(int& failures)
+{
+    // 估计在界面空闲时完成：完成后第一次 owner tick 必须应用迟到默认值。
+    auto data = std::make_shared<TestData>();
+    if (!Check(SetBimodalSource(*data), "idle completion source publication", failures)) return;
+    auto histogram = std::make_shared<HistogramConverter>();
+    RuntimeFixture fixture(data, histogram);
+    const auto source = data->GetPrimaryImage();
+    if (!Check(fixture.BeginCandidate(source, 701)
+            && fixture.CommitCandidate(source, 701),
+            "idle completion commits with workers gated", failures)) return;
+    // 释放门后不再主动 tick，模拟界面空闲；完成只依赖工作通知。
+    fixture.gate->Release();
+    if (!Check(fixture.WaitForPeakCompletion(),
+            "idle completion estimate finishes without owner ticks", failures)) return;
+    (void)fixture.ports.interaction.update->SendUpdates();
+    Check(CheckAutomaticValues(fixture, 500.0, 1000.0 / (0.8 - 0.1), 500.0),
+        "idle completion is applied on the following owner tick", failures);
+}
+
+void TestPublishedDataViewKeepsDefaults(int& failures)
+{
+    // 视图没有自己的新提交事务，只跟随会话已发布数据：会话修订被另一个视图
+    // 推进后，本视图的候选容器会被丢弃，下一次 owner tick 必须按当前
+    // renderSnapshot 重建，否则迟到的峰值永远不会被应用。
+    auto data = std::make_shared<TestData>();
+    if (!Check(SetBimodalSource(*data), "published data source publication", failures)) return;
+    auto events = std::make_shared<SharedStateBroadcaster>();
+    auto state = std::make_shared<SharedInteractionState>(events);
+    auto histogramA = std::make_shared<HistogramConverter>();
+    RuntimeFixture first(data, histogramA, true, state, events);
+    const auto sourceA = data->GetPrimaryImage();
+    if (!Check(first.BeginCandidate(sourceA, 1001)
+            && first.CommitCandidate(sourceA, 1001),
+            "published data view commits its own source", failures)) return;
+    // 第二个视图把会话修订推进到 B；第一个视图此后没有自己的提交事务。
+    auto histogramB = std::make_shared<HistogramConverter>();
+    RuntimeFixture second(data, histogramB, true, state, events);
+    if (!Check(SetShiftedBimodalSource(*data),
+            "session revision moves to the shifted source", failures)) return;
+    const auto sourceB = data->GetPrimaryImage();
+    if (!Check(second.BeginCandidate(sourceB, 1002)
+            && second.CommitCandidate(sourceB, 1002),
+            "second view publishes the shifted source", failures)) return;
+    second.gate->Release();
+    for (int tick = 0; tick < 4; ++tick) (void)second.ports.interaction.update->SendUpdates();
+    // 共享修订已变为 B：第一个视图的候选容器被丢弃并按自己的 renderSnapshot 重建。
+    for (int tick = 0; tick < 4; ++tick) (void)first.ports.interaction.update->SendUpdates();
+    first.gate->Release();
+    Check(first.WaitForValues(sourceA->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
+        "a view without its own commit still applies its late automatic defaults", failures);
+}
+
+void TestSustainedCancellationNoSpin(int& failures)
+{
+    // 峰值估计持续处于停止/取消状态：重试次数必须有上限，耗尽后不再自我
+    // 唤醒，展示停在范围中点，而不是每个 owner tick 都重新调度估计。
+    auto data = std::make_shared<TestData>();
+    if (!Check(SetBimodalSource(*data), "sustained cancellation source publication", failures)) return;
+    auto histogram = std::make_shared<HistogramConverter>();
+    RuntimeFixture fixture(data, histogram);
+    const auto source = data->GetPrimaryImage();
+    if (!Check(fixture.BeginCandidate(source, 1003)
+            && fixture.CommitCandidate(source, 1003),
+            "sustained cancellation commits with the estimate gated", failures)) return;
+    const auto buildsBefore = histogram->GetPeakBuildCount();
+    const bool isStopSet = fixture.ports.taskControl
+        && fixture.ports.taskControl->SetTaskStopping();
+    fixture.gate->Release();
+    if (!Check(isStopSet, "sustained cancellation stop is requested", failures)) return;
+    for (int tick = 0; tick < 16; ++tick) {
+        (void)fixture.ports.interaction.update->SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto retryBuilds = histogram->GetPeakBuildCount() - buildsBefore;
+    Check(retryBuilds <= 3, "sustained cancellation retries stay within the budget", failures);
+    const auto settled = fixture.ports.app.view->GetViewState();
+    Check(settled.isoThreshold == 50.0
+        && settled.windowLevel.windowWidth == 1900.0
+        && settled.windowLevel.windowCenter == 50.0,
+        "cancelled estimates fall back to the range midpoint", failures);
+    // 再空闲若干轮：不得再调度估计，也不得再改动展示值。
+    for (int tick = 0; tick < 8; ++tick) {
+        (void)fixture.ports.interaction.update->SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto idle = fixture.ports.app.view->GetViewState();
+    Check(histogram->GetPeakBuildCount() - buildsBefore == retryBuilds
+        && idle.isoThreshold == settled.isoThreshold
+        && idle.windowLevel.windowWidth == settled.windowLevel.windowWidth
+        && idle.windowLevel.windowCenter == settled.windowLevel.windowCenter,
+        "retry exhaustion stops self-waking owner ticks", failures);
+}
+
 int GetAutoDisplayDefaultsFailCount()
 {
     int failures = 0;
@@ -1160,6 +1260,9 @@ int GetAutoDisplayDefaultsFailCount()
     TestRejectedAutoWindowPreservesIntent(failures);
     TestCancellationAndStop(failures);
     TestCancelledCacheRetry(failures);
+    TestIdleCompletionApplies(failures);
+    TestPublishedDataViewKeepsDefaults(failures);
+    TestSustainedCancellationNoSpin(failures);
     TestPreparationOwnership(failures);
     TestLoadTimeEditSurvivesNewSource(failures);
     TestAutoIsoResetAndReadback(failures);
