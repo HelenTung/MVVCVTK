@@ -99,8 +99,9 @@ void ModulePanel::RefreshGrayStatistics()
     const auto read=m_context.workflow.readGraySamples;
     if(!read){m_grayStatistics->SetMessage("灰度分布","当前构建没有统计读取器。");return;}
     const auto owner=QPointer<ModulePanel>(this);
-    // 显示页、零件页与壁厚页的主图纵轴只表示体素数量；背景/材料两条标线由数据峰估计。
-    m_grayStatistics->SetDerivedGrayMarkers((m_name=="View" && !(owner && owner->IsTransferMode())) || m_name=="Part" || m_name=="Wall");
+    // 只有零件/壁厚页把背景/材料标线当作可编辑的业务输入；显示页不再自己
+    // 估一遍峰值（会与后端默认值矛盾），只显示后端已应用状态给出的标线。
+    m_grayStatistics->SetDerivedGrayMarkers(m_name=="Part" || m_name=="Wall");
     // 灰度直方图横轴取当前输入数据的 scalarRange；看的是输出/历史修订时才回退到样本极值。
     const bool axisFromInput = GetRefText(source)==GetRefText(input->dataRevision)
         && std::isfinite(input->scalarRange[0]) && input->scalarRange[1]>input->scalarRange[0];

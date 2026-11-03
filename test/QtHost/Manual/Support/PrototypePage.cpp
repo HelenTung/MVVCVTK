@@ -1750,11 +1750,29 @@ void PrototypePage::UpdateDynamicRanges()
             widgets.text->clear();
         }
     }
-    if (!hasData) { m_scalarSignature.clear(); return; }
+    if (!hasData) { m_scalarSignature.clear(); m_appliedDisplaySignature.clear(); return; }
     const double low = descriptor->scalarRange[0], high = descriptor->scalarRange[1];
     const auto signature = QString("%1|%2").arg(low, 0, 'g', 17).arg(high, 0, 'g', 17);
-    if (signature != m_scalarSignature) {
+    // 默认 ISO/窗宽窗位以后端已应用值为准；后端尚无结果时才回退到范围推导。
+    const auto appliedIso = session->GetRenderViewState({"primary-3d"});
+    const auto appliedSlice = session->GetRenderViewState({"slice-top-down"});
+    const bool hasAppliedIso = appliedIso && std::isfinite(appliedIso->isoThreshold);
+    const bool hasAppliedWindow = appliedSlice
+        && std::isfinite(appliedSlice->windowLevel.windowWidth)
+        && appliedSlice->windowLevel.windowWidth > 0.0
+        && std::isfinite(appliedSlice->windowLevel.windowCenter);
+    const double isoValue = hasAppliedIso ? appliedIso->isoThreshold : (low + high) * 0.5;
+    const double windowWidth = hasAppliedWindow
+        ? appliedSlice->windowLevel.windowWidth : high - low;
+    const double windowCenter = hasAppliedWindow
+        ? appliedSlice->windowLevel.windowCenter : (low + high) * 0.5;
+    const auto appliedSignature = QString("%1|%2|%3")
+        .arg(isoValue, 0, 'g', 17).arg(windowWidth, 0, 'g', 17)
+        .arg(windowCenter, 0, 'g', 17);
+    if (signature != m_scalarSignature
+        || appliedSignature != m_appliedDisplaySignature) {
         m_scalarSignature = signature;
+        m_appliedDisplaySignature = appliedSignature;
         const auto setText = [this](const QString& id, double value) {
             for (auto& widgets : m_fields) {
                 if (widgets.fieldId != id || !widgets.text) continue;
@@ -1763,10 +1781,10 @@ void PrototypePage::UpdateDynamicRanges()
                 m_values.insert(id, widgets.text->text());
             }
         };
-        // 初值由灰度范围推导：ISO 取范围中点，窗宽取全跨度、窗位取中点（即自动窗宽窗位）。
-        setText("display-iso", (low + high) * 0.5);
-        setText("display-ww", high - low);
-        setText("display-wc", (low + high) * 0.5);
+        // 已应用值优先；只有后端尚未给出该字段时才用灰度范围推导。
+        if (!m_userEdited.contains("display-iso")) setText("display-iso", isoValue);
+        if (!m_userEdited.contains("display-ww")) setText("display-ww", windowWidth);
+        if (!m_userEdited.contains("display-wc")) setText("display-wc", windowCenter);
     }
     for (const auto& group : m_spec.groups) {
         for (const auto& field : group.fields) {

@@ -236,6 +236,8 @@ private:
     // 导入页几何与显示页灰度默认值只在数据变化时重写，避免覆盖用户的本次编辑。
     QString m_importSignature;
     QString m_scalarSignature;
+    // 显示页 ISO/窗宽窗位与后端已应用值同步；后端默认值晚到时也要刷新字段。
+    QString m_appliedDisplaySignature;
     // 数据派生初值随几何更新；用户编辑的字段保留其值。
     QString m_dataDefaultsSignature;
     QSet<QString> m_userEdited;
