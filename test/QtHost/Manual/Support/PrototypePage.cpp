@@ -3078,7 +3078,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             SetStatus("请先通过“打开参考文件…”选择参考文档。", true);
             return;
         }
-        auto* panel = m_panel;
+        auto panel = m_panel.data();
         QPointer<PrototypePage> self(this);
         auto params = Collect("ImportReference", true);
         params["filePath"] = m_referenceDocumentPath;

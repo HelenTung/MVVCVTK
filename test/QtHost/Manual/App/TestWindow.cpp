@@ -4220,6 +4220,14 @@ TestWindow::~TestWindow()
     m_isClosing = true;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
     const QSignalBlocker pagesBlocker(m_pages);
+    // 先销毁页面再销毁模块：页面在销毁期仍可能触发定时/槽回调，此时模块面板已释放会悬空。
+    if (m_pages) {
+        while (m_pages->count() > 0) {
+            auto* page = m_pages->widget(0);
+            m_pages->removeWidget(page);
+            delete page;
+        }
+    }
     for (auto* module : m_modules) delete module;
     m_modules.clear();
 }

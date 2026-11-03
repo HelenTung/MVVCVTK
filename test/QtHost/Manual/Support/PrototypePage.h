@@ -1,5 +1,7 @@
 // 测试用途：按原型字段描述渲染参数页；字段编辑经既有 ModulePanel 动作分派，不另建协议。
 #pragma once
+#include <QPointer>
+#include "Modules/ModulePanel.h"
 #include <array>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -171,7 +173,7 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
 private:
-    ModulePanel* m_panel = nullptr;
+    QPointer<ModulePanel> m_panel = nullptr;
     ProtoPageSpec m_spec;
     QVBoxLayout* m_outer = nullptr;
     QScrollArea* m_scroll = nullptr;
