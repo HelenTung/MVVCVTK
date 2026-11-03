@@ -1,11 +1,44 @@
 #include "Host/HostFrameCoordinator.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <utility>
 
 namespace {
+
+// 诊断计时：MVVCVTK_INTERACTION_TIMING 置位时输出 STAGE_APP，未置位零开销。
+class StageTiming final {
+public:
+    explicit StageTiming(const char* name) : m_name(name)
+    {
+        static const bool enabled = [] {
+            char* value = nullptr;
+            std::size_t size = 0;
+            const bool isSet = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0 && value != nullptr;
+            std::free(value);
+            return isSet;
+        }();
+        m_enabled = enabled;
+        if (m_enabled) m_start = std::chrono::steady_clock::now();
+    }
+    ~StageTiming()
+    {
+        if (!m_enabled) return;
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - m_start).count();
+        std::cout << "STAGE_APP name=" << m_name << " ms=" << elapsed << std::endl;
+    }
+    StageTiming(const StageTiming&) = delete;
+    StageTiming& operator=(const StageTiming&) = delete;
+private:
+    const char* m_name;
+    bool m_enabled = false;
+    std::chrono::steady_clock::time_point m_start{};
+};
 
 bool GetPriorityValid(const FeatureScenePriority priority) noexcept
 {
@@ -267,21 +300,25 @@ HostFrameCoordinator::FlushStatus HostFrameCoordinator::SendFrame(
     try {
         // 业务更新持续消费；旧展示回调仍等待全部相关 View 的绘制完成。
         m_frameCompletes.splice(m_frameCompletes.end(), m_pendingCompletes);
-        if (!m_callbacks.collectUpdates()) {
+        bool isCollected = false;
+        { StageTiming timing("SendFrame.collectUpdates"); isCollected = m_callbacks.collectUpdates(); }
+        if (!isCollected) {
             ClearStage();
             SendDisplayCompletions(false);
             return FlushStatus::Failed;
         }
         if (m_isStopped.load(std::memory_order_acquire))
             return FlushStatus::Stopped;
-        if (isFeatureTick) m_callbacks.sendFeatureTicks();
+        if (isFeatureTick) { StageTiming timing("SendFrame.sendFeatureTicks"); m_callbacks.sendFeatureTicks(); }
         if (m_isStopped.load(std::memory_order_acquire))
             return FlushStatus::Stopped;
         // 从这一点起，任一 commit 前失败都必须把同一批 intent 放回 inbox。
         // restoreIntents 在 freeze 前置位，因此 mutex 获取异常也走同一恢复出口。
         restoreIntents = true;
-        FreezeIntents(intents);
-        if (!m_callbacks.setIntents(intents)) {
+        { StageTiming timing("SendFrame.FreezeIntents"); FreezeIntents(intents); }
+        bool isIntentsSet = false;
+        { StageTiming timing("SendFrame.setIntents"); isIntentsSet = m_callbacks.setIntents(intents); }
+        if (!isIntentsSet) {
             RestoreIntents(std::move(intents));
             restoreIntents = false;
             ClearStage();
@@ -290,7 +327,12 @@ HostFrameCoordinator::FlushStatus HostFrameCoordinator::SendFrame(
         }
         if (m_isStopped.load(std::memory_order_acquire))
             return FlushStatus::Stopped;
-        if (isFeatureTick && !m_callbacks.applyFeatureUpdates()) {
+        bool areFeatureUpdatesApplied = true;
+        if (isFeatureTick) {
+            StageTiming timing("SendFrame.applyFeatureUpdates");
+            areFeatureUpdatesApplied = m_callbacks.applyFeatureUpdates();
+        }
+        if (!areFeatureUpdatesApplied) {
             RestoreIntents(std::move(intents));
             restoreIntents = false;
             ClearStage();
@@ -309,7 +351,8 @@ HostFrameCoordinator::FlushStatus HostFrameCoordinator::SendFrame(
             return FlushStatus::Failed;
         }
         const auto nextEpoch = currentEpoch + 1;
-        const auto stageStatus = m_callbacks.buildStage(nextEpoch);
+        HostFrameStageStatus stageStatus = HostFrameStageStatus::Failed;
+        { StageTiming timing("SendFrame.buildStage"); stageStatus = m_callbacks.buildStage(nextEpoch); }
         if (m_isStopped.load(std::memory_order_acquire)) {
             ClearStage();
             return FlushStatus::Stopped;
@@ -325,37 +368,45 @@ HostFrameCoordinator::FlushStatus HostFrameCoordinator::SendFrame(
         }
         if (stageStatus == HostFrameStageStatus::Unchanged) {
             restoreIntents = false;
-            if (isRenderEnabled && (m_hasPendingCompletion || m_callbacks.getRenderPending())) {
-                if (!m_callbacks.sendRender(currentEpoch)) {
+            bool isRenderPending = false;
+            if (isRenderEnabled) {
+                StageTiming timing("SendFrame.getRenderPending");
+                isRenderPending = m_hasPendingCompletion || m_callbacks.getRenderPending();
+            }
+            if (isRenderEnabled && isRenderPending) {
+                bool isSent = false;
+                { StageTiming timing("SendFrame.sendRender"); isSent = m_callbacks.sendRender(currentEpoch); }
+                if (!isSent) {
                     SendDisplayCompletions(false);
                     return FlushStatus::RenderPending;
                 }
             }
             m_hasPendingCompletion = false;
-            SendCompletions();
+            { StageTiming timing("SendFrame.completions"); SendCompletions(); }
             return m_isStopped.load(std::memory_order_acquire)
                 ? FlushStatus::Stopped : FlushStatus::Completed;
         }
 
         // setCommit 的目标实现必须 noexcept；全量 stage 已完成，之后不再回滚。
-        m_callbacks.setCommit(nextEpoch);
+        { StageTiming timing("SendFrame.commit"); m_callbacks.setCommit(nextEpoch); }
         committedThisFrame = true;
         restoreIntents = false;
         m_sceneEpoch.store(nextEpoch, std::memory_order_release);
         AdvancePendingBaseEpoch(currentEpoch, nextEpoch);
         if (!isRenderEnabled) {
-            SendCompletions();
+            { StageTiming timing("SendFrame.completions"); SendCompletions(); }
             return m_isStopped.load(std::memory_order_acquire)
                 ? FlushStatus::Stopped : FlushStatus::Completed;
         }
         m_hasPendingCompletion = true;
-        const bool isRendered = m_callbacks.sendRender(nextEpoch);
+        bool isRendered = false;
+        { StageTiming timing("SendFrame.sendRender"); isRendered = m_callbacks.sendRender(nextEpoch); }
         if (m_isStopped.load(std::memory_order_acquire)) return FlushStatus::Stopped;
         if (!isRendered) {
             SendDisplayCompletions(false);
             return FlushStatus::RenderPending;
         }
-        SendCompletions();
+        { StageTiming timing("SendFrame.completions"); SendCompletions(); }
         m_hasPendingCompletion = false;
         return FlushStatus::Completed;
     }

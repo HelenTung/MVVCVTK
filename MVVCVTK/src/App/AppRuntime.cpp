@@ -2206,12 +2206,21 @@ bool AppRuntime::SendUpdates()
     { StageTiming timing("SendUpdates.SendTasks"); SendTasks(); }
 
     // 2. Session render lane 只推进 CPU 产品；当前 View 只提交自己的 mailbox。
-    const bool areRenderTasksSent = !m_renderServices
-        || !m_renderServices->resources
-        || m_renderServices->resources->SendTasks();
-    const bool isProductCommitted = !m_currentStrategy
-        || m_currentStrategy->SetProductCommit();
-    const bool isProductStateSet = SetProductState();
+    bool areRenderTasksSent = false;
+    {
+        StageTiming timing("SendUpdates.RenderLane.SendTasks");
+        areRenderTasksSent = !m_renderServices
+            || !m_renderServices->resources
+            || m_renderServices->resources->SendTasks();
+    }
+    bool isProductCommitted = false;
+    {
+        StageTiming timing("SendUpdates.RenderLane.SetProductCommit");
+        isProductCommitted = !m_currentStrategy
+            || m_currentStrategy->SetProductCommit();
+    }
+    bool isProductStateSet = false;
+    { StageTiming timing("SendUpdates.RenderLane.SetProductState"); isProductStateSet = SetProductState(); }
 
     // 3. 发起 View 每个 tick 只推进一次跨 View load transaction。
     { StageTiming timing("SendUpdates.SendLoadCommit"); SendLoadCommit(); }
@@ -2300,6 +2309,7 @@ void AppRuntime::SendTasks()
     // 1. 锁内只把 ready future 从 active 列表 splice 到局部列表；未完成任务继续由 service 持有。
     std::list<ActiveTask> readyTasks;
     {
+        StageTiming timing("SendTasks.CollectReady");
         std::lock_guard<std::mutex> lock(m_activeTaskMutex);
         for (auto entry = m_activeTasks.begin(); entry != m_activeTasks.end();) {
             const bool isReady = entry->result.valid()
@@ -2314,11 +2324,14 @@ void AppRuntime::SendTasks()
         }
     }
     // 2. 固定 worker 已完成 packaged_task；锁外读取结果并区分普通任务与 Load/Reload。
-    for (auto& task : readyTasks) {
-        bool isSuccess = false;
-        try { isSuccess = task.result.get(); }
-        catch (...) { isSuccess = false; }
-        SetTaskResult(std::move(task), isSuccess);
+    {
+        StageTiming timing("SendTasks.ConsumeResults");
+        for (auto& task : readyTasks) {
+            bool isSuccess = false;
+            try { isSuccess = task.result.get(); }
+            catch (...) { isSuccess = false; }
+            SetTaskResult(std::move(task), isSuccess);
+        }
     }
 }
 
