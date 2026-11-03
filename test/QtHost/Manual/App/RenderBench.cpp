@@ -1176,6 +1176,38 @@ void RunVolumeShot(TestWindow& window, const QString& outputDir)
     context.Note("VOLUME SHOT DONE");
 }
 
+void RunViewShot(TestWindow& window, const QString& outputDir)
+{
+    // 画质取证：不切模式，按页面当前默认显示截取 3D 默认视角与推近视图。
+    const auto stallWatch = BeginUiStallWatch(&window);
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    context.stallWatch = stallWatch;
+    QDir().mkpath(outputDir);
+    if (!context.view) {
+        std::cerr << "VIEW_SHOT failed: primary3D view not found" << std::endl;
+        return;
+    }
+    context.renderer = GetPrimaryRenderer(context.view);
+    context.WaitIdle(120000);
+    context.Screenshot("view-default");
+    auto* renderView = qobject_cast<QVTKOpenGLNativeWidget*>(context.view);
+    auto* camera = context.renderer ? context.renderer->GetActiveCamera() : nullptr;
+    if (renderView && renderView->renderWindow() && camera) {
+        // 推近到默认视距的 1/3：保留焦点（体中心），用于近距离细节取证。
+        const double distance = camera->GetDistance();
+        if (std::isfinite(distance) && distance > 0.0) {
+            camera->SetDistance(distance / 3.0);
+            context.renderer->ResetCameraClippingRange();
+            renderView->renderWindow()->Render();
+            context.Note(QString("VIEW SHOT closeup distance=%1")
+                .arg(QString::number(camera->GetDistance(), 'g', 9)));
+            context.WaitIdle(120000);
+            context.Screenshot("view-closeup");
+        }
+    }
+    context.Note("VIEW SHOT DONE");
+}
+
 // 传递函数 Auto/手动语义取证：先切体渲染记录自动节点，再手动把最低节点移到
 // 噪声带内，随后按实际输入参数重载同一数据、按显式测试参数换一份数据。
 void RunTransferProbe(TestWindow& window, const QString& outputDir,

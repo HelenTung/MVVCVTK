@@ -1501,13 +1501,56 @@ bool GetTransferIntentValid()
     };
     if (SendReload(router, views, std::move(mismatch))) return false;
     const auto afterMismatch = views.GetViewState(primary);
-    return beforeMismatch
+    if (!(beforeMismatch
         && afterMismatch
         && afterMismatch->bindingRevision
             == beforeMismatch->bindingRevision
         && GetTransferEqual(
             afterMismatch->volumeTransferFunction,
-            currentFunction);
+            currentFunction))) {
+        return false;
+    }
+
+    // 同一 uri、同维度但内容摘要变化：按换源处理，显式节点重置为新数据默认。
+    HostReloadRequest digestReload = GetReload();
+    digestReload.voxels = {
+        40.0f, 41.0f, 42.0f, 43.0f,
+        44.0f, 45.0f, 46.0f, 47.0f
+    };
+    digestReload.metadata = GetLoadMetadata();
+    digestReload.metadata.source.digest = std::string("digest-b");
+    if (!SendReload(router, views, std::move(digestReload))) return false;
+    const auto digestState = views.GetViewState(primary);
+    if (!digestState
+        || digestState->volumeTransferFunction.colorNodes.size() != 4
+        || digestState->volumeTransferFunction.colorNodes.front().scalar
+            != 40.0
+        || digestState->volumeTransferFunction.colorNodes.back().scalar
+            != 47.0) {
+        return false;
+    }
+
+    // 同 uri 但维度变化：按换源处理，显式节点同样回到默认。
+    HostViewSetRequest digestExplicitRequest;
+    digestExplicitRequest.targetView = primary;
+    digestExplicitRequest.volumeTransferFunction = currentFunction;
+    if (!router.Dispatch(std::move(digestExplicitRequest))) return false;
+    HostReloadRequest dimsReload = GetReload();
+    dimsReload.geometry = { { 2, 2, 3 }, { 1.0f, 1.0f, 1.0f }, {} };
+    dimsReload.metadata = GetLoadMetadata();
+    dimsReload.metadata.source.digest = std::string("digest-b");
+    dimsReload.voxels = {
+        40.0f, 41.0f, 42.0f, 43.0f, 44.0f, 45.0f,
+        46.0f, 47.0f, 48.0f, 49.0f, 50.0f, 51.0f
+    };
+    if (!SendReload(router, views, std::move(dimsReload))) return false;
+    const auto dimsState = views.GetViewState(primary);
+    return dimsState
+        && dimsState->volumeTransferFunction.colorNodes.size() == 4
+        && dimsState->volumeTransferFunction.colorNodes.front().scalar
+            == 40.0
+        && dimsState->volumeTransferFunction.colorNodes.back().scalar
+            == 51.0;
 }
 
 bool GetPublishLastValid()
