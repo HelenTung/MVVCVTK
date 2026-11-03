@@ -1272,7 +1272,7 @@ bool AppRuntime::ResetTransferToDefault()
     const auto function = GetDefaultVolumeTransfer(
         m_renderSnapshot, robustRange ? &*robustRange : nullptr);
     if (!function) return true;
-    SetDefaultTransferPlan(m_renderSnapshot, *function, false);
+    SetDefaultTransferPlan(m_renderSnapshot, *function);
     return m_viewState->ResetTransfer(*function);
 }
 
@@ -3020,8 +3020,7 @@ std::optional<AppRuntime::DefaultTransferPlan> AppRuntime::GetDefaultTransferPla
 
 void AppRuntime::SetDefaultTransferPlan(
     const VtkRenderInputSnapshot& snapshot,
-    const VolumeTransferFunction& function,
-    const bool usesSetAuto)
+    const VolumeTransferFunction& function)
 {
     if (!snapshot || !snapshot->data) return;
     const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
@@ -3034,7 +3033,6 @@ void AppRuntime::SetDefaultTransferPlan(
     if (plan != m_defaultTransferPlans.end()) {
         plan->input = input;
         plan->function = function;
-        plan->usesSetAuto = usesSetAuto;
         return;
     }
     // 新候选准备期间仍须保留已提交输入的迟到应用计划。
@@ -3042,7 +3040,7 @@ void AppRuntime::SetDefaultTransferPlan(
     if (m_defaultTransferPlans.size() >= planLimit)
         m_defaultTransferPlans.erase(m_defaultTransferPlans.begin());
     m_defaultTransferPlans.push_back(
-        DefaultTransferPlan{ input, function, usesSetAuto });
+        DefaultTransferPlan{ input, function });
 }
 
 void AppRuntime::RemoveDefaultTransferPlan(
@@ -3126,6 +3124,11 @@ void AppRuntime::StartRobustRangeEstimatorLocked(
     const auto values = payload ? payload->GetValues() : ImageScalarBytes{};
     if (!values || !values->data()) return;
     const auto type = payload->GetValueType();
+    // RAW Float16 在加载边界统一转成 float32 载荷（RawVolumeDataManager::
+    // SetDataLoaded 分配 VTK_FLOAT 并由 SetRasScalarsF16 转换，CreateImagePayload
+    // 记录 Float32），此处只防御异常载荷，避免用错误宽度读出 NaN 采样。
+    if (type == ImageValueType::Unknown
+        || type == ImageValueType::Float16) return;
     const auto components = payload->GetComponentCount();
     const auto scalarBytes = GetImageValueBytes(type);
     const auto* scalars = snapshot->image->GetPointData()
@@ -3137,8 +3140,10 @@ void AppRuntime::StartRobustRangeEstimatorLocked(
         || tupleCount > values->size() / scalarBytes / components) {
         return;
     }
-    auto state = std::make_shared<RobustScalarRangeState>();
     try {
+        // 状态分配与任务构造都纳入异常回退：本函数标 noexcept，分配失败
+        // 只能落到“沿用完整值域”，不能让 terminate 中止界面线程。
+        auto state = std::make_shared<RobustScalarRangeState>();
         RenderLaneWork work(
             [values, type, components, tupleCount, state](TaskStopToken stop) {
                 const auto isStopped = [&] {
@@ -3237,7 +3242,11 @@ void AppRuntime::SendRobustRangeDefaults()
     }
     // 数据事务期间不改展示真源；下一轮本函数会在同一输入上继续尝试。
     if (range.isApplied || !range.result || m_dataStage) return;
-    if (!GetSameInput(committed, m_renderSnapshot)
+    if (!GetSameInput(committed, m_renderSnapshot)) return;
+    // 显式来源（用户/调用方写入的节点）永不覆盖，即使数值恰好等于回退默认；
+    // 只在仍为自动来源且当前值仍为提交时写入的回退值时替换。SetAutoTransfer
+    // 内部再次核验自动来源，避免检查与写入之间被显式设置穿透。
+    if (!m_viewState->GetTransferAuto()
         || !GetTransferEqual(
             m_viewState->GetVolumeTransferFunction(), plan->function)) {
         return;
@@ -3245,10 +3254,8 @@ void AppRuntime::SendRobustRangeDefaults()
     const auto function = GetDefaultVolumeTransfer(committed, &*range.result);
     if (!function) return;
     range.isApplied = true;
-    // 只替换提交时仍是默认派生、且未被用户/调用方改写的传递函数；
     // 窗口宽/中心与 ISO 的迟到语义由 AutoDisplayDefaults 单独负责。
-    if (plan->usesSetAuto) (void)m_viewState->SetAutoTransfer(*function);
-    else (void)m_viewState->ResetTransfer(*function);
+    (void)m_viewState->SetAutoTransfer(*function);
 }
 
 DataStageStatus AppRuntime::StartDataStage(
@@ -3370,9 +3377,8 @@ DataStageStatus AppRuntime::StartDataStage(
         if (!function) return finish(DataStageStatus::Failed);
         stage.nextParams.volumeTransferFunction = *function;
         stage.hasDefaultTransfer = true;
-        // 记录本次实际写入的默认值与来源分支，供迟到值域核对“仍未被改写”。
-        SetDefaultTransferPlan(
-            snapshot, *function, m_viewState->GetTransferAuto());
+        // 记录本次实际写入的默认值，供迟到值域核对“仍未被改写”。
+        SetDefaultTransferPlan(snapshot, *function);
     }
     else if (hasColorTransfer != hasOpacityTransfer
         || !hasColorTransfer

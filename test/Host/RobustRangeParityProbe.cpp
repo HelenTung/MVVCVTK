@@ -84,6 +84,44 @@ std::string FormatExact(const double value)
     return buffer;
 }
 
+// JSON 字符串转义：只转义引号、反斜杠与控制字符；路径中的非 ASCII 原样保留。
+std::string JsonEscape(const std::string& text)
+{
+    std::string escaped;
+    escaped.reserve(text.size() + 8);
+    for (const unsigned char value : text) {
+        switch (value) {
+        case '"': escaped += "\\\""; break;
+        case '\\': escaped += "\\\\"; break;
+        case '\b': escaped += "\\b"; break;
+        case '\f': escaped += "\\f"; break;
+        case '\n': escaped += "\\n"; break;
+        case '\r': escaped += "\\r"; break;
+        case '\t': escaped += "\\t"; break;
+        default:
+            if (value < 0x20) {
+                char buffer[8]{};
+                std::snprintf(buffer, sizeof(buffer), "\\u%04x", value);
+                escaped += buffer;
+            }
+            else {
+                escaped += static_cast<char>(value);
+            }
+        }
+    }
+    return escaped;
+}
+
+// 非有限值不得进入 JSON：输出 null 并置低位，由成功条件拒绝。
+std::string JsonNumber(const double value, bool& hasInvalidNumber)
+{
+    if (!std::isfinite(value)) {
+        hasInvalidNumber = true;
+        return "null";
+    }
+    return FormatExact(value);
+}
+
 std::optional<RobustScalarRange> GetExpectedRobustRange(vtkImageData* image)
 {
     auto* scalars = image && image->GetPointData()
@@ -226,9 +264,10 @@ int main(int argc, char** argv)
         ? (expected->hasNoiseBand ? expected->noiseUpper : expected->lower) : 0.0;
     std::shared_ptr<AutoIsoTask> peakTask;
     bool peakSettled = false;
+    bool converged = false;
     int stableTicks = 0;
     std::string lastTransfer;
-    const auto converged = [&] {
+    const auto checkConverged = [&] {
         const auto view = ports.app.view->GetViewState();
         if (!view.volumeTransferFunction.opacityNodes.empty()) {
             std::stringstream text;
@@ -261,7 +300,10 @@ int main(int argc, char** argv)
             }
         }
         if (peakTask && peakTask->GetResult()) peakSettled = true;
-        if (peakSettled && converged()) break;
+        if (peakSettled && checkConverged()) {
+            converged = true;
+            break;
+        }
         (void)wake->WaitForChange(
             before, std::min(deadline, Clock::now() + std::chrono::milliseconds(50)));
     }
@@ -269,52 +311,77 @@ int main(int argc, char** argv)
         (void)ports.interaction.update->SendUpdates();
 
     const auto view = ports.app.view->GetViewState();
+    const bool dataReady = view.dataRevision == snapshot->data->self;
+    std::string payloadType = "none";
+    if (const auto payload = std::dynamic_pointer_cast<const ImageGrid3DPayload>(
+            snapshot->data->payload)) {
+        switch (payload->GetValueType()) {
+        case ImageValueType::Int8: payloadType = "Int8"; break;
+        case ImageValueType::UInt8: payloadType = "UInt8"; break;
+        case ImageValueType::Int16: payloadType = "Int16"; break;
+        case ImageValueType::UInt16: payloadType = "UInt16"; break;
+        case ImageValueType::Int32: payloadType = "Int32"; break;
+        case ImageValueType::UInt32: payloadType = "UInt32"; break;
+        case ImageValueType::Int64: payloadType = "Int64"; break;
+        case ImageValueType::UInt64: payloadType = "UInt64"; break;
+        case ImageValueType::Float32: payloadType = "Float32"; break;
+        case ImageValueType::Float64: payloadType = "Float64"; break;
+        case ImageValueType::Float16: payloadType = "Float16"; break;
+        default: payloadType = "Unknown"; break;
+        }
+    }
+    bool hasInvalidNumber = false;
     std::ostringstream output;
     output << '{'
-        << "\"raw\":\"" << rawPath << "\","
-        << "\"type\":\"" << type << "\","
-        << "\"dims\":\"" << dims << "\","
+        << "\"raw\":\"" << JsonEscape(rawPath) << "\","
+        << "\"type\":\"" << JsonEscape(type) << "\","
+        << "\"dims\":\"" << JsonEscape(dims) << "\","
+        << "\"payloadType\":\"" << payloadType << "\","
         << "\"revision\":" << view.dataRevision.generation << ','
-        << "\"dataReady\":" << (view.dataRevision == snapshot->data->self ? "true" : "false") << ','
+        << "\"dataReady\":" << (dataReady ? "true" : "false") << ','
         << "\"transferAuto\":" << (view.isTransferAuto ? "true" : "false") << ','
         << "\"opacityNodes\":[";
     for (std::size_t i = 0; i < view.volumeTransferFunction.opacityNodes.size(); ++i) {
         const auto& node = view.volumeTransferFunction.opacityNodes[i];
         if (i) output << ',';
-        output << '[' << FormatExact(node.scalar) << ',' << FormatExact(node.opacity) << ']';
+        output << '[' << JsonNumber(node.scalar, hasInvalidNumber)
+               << ',' << JsonNumber(node.opacity, hasInvalidNumber) << ']';
     }
     output << "],\"colorNodes\":[";
     for (std::size_t i = 0; i < view.volumeTransferFunction.colorNodes.size(); ++i) {
         const auto& node = view.volumeTransferFunction.colorNodes[i];
         if (i) output << ',';
-        output << '[' << FormatExact(node.scalar) << ',' << FormatExact(node.r)
-               << ',' << FormatExact(node.g) << ',' << FormatExact(node.b) << ']';
+        output << '[' << JsonNumber(node.scalar, hasInvalidNumber)
+               << ',' << JsonNumber(node.r, hasInvalidNumber)
+               << ',' << JsonNumber(node.g, hasInvalidNumber)
+               << ',' << JsonNumber(node.b, hasInvalidNumber) << ']';
     }
     output << "],"
-        << "\"iso\":" << FormatExact(view.isoThreshold) << ','
-        << "\"windowWidth\":" << FormatExact(view.windowLevel.windowWidth) << ','
-        << "\"windowCenter\":" << FormatExact(view.windowLevel.windowCenter) << ','
+        << "\"iso\":" << JsonNumber(view.isoThreshold, hasInvalidNumber) << ','
+        << "\"windowWidth\":" << JsonNumber(view.windowLevel.windowWidth, hasInvalidNumber) << ','
+        << "\"windowCenter\":" << JsonNumber(view.windowLevel.windowCenter, hasInvalidNumber) << ','
         << "\"windowMode\":" << (view.windowLevelMode == WindowLevelMode::Auto ? "\"Auto\"" : "\"Manual\"") << ','
         << "\"autoIso\":";
-    if (view.autoIsoThreshold) output << FormatExact(*view.autoIsoThreshold);
+    if (view.autoIsoThreshold) output << JsonNumber(*view.autoIsoThreshold, hasInvalidNumber);
     else output << "null";
     output << ",\"autoBackground\":";
-    if (view.autoBackgroundValue) output << FormatExact(*view.autoBackgroundValue);
+    if (view.autoBackgroundValue) output << JsonNumber(*view.autoBackgroundValue, hasInvalidNumber);
     else output << "null";
     output << ",\"autoMaterial\":";
-    if (view.autoMaterialValue) output << FormatExact(*view.autoMaterialValue);
+    if (view.autoMaterialValue) output << JsonNumber(*view.autoMaterialValue, hasInvalidNumber);
     else output << "null";
     output << ",\"expectedRobust\":";
     if (expected) {
-        output << '[' << FormatExact(expected->lower) << ','
-               << FormatExact(expected->upper) << ','
-               << FormatExact(expected->noiseUpper) << ','
+        output << '[' << JsonNumber(expected->lower, hasInvalidNumber) << ','
+               << JsonNumber(expected->upper, hasInvalidNumber) << ','
+               << JsonNumber(expected->noiseUpper, hasInvalidNumber) << ','
                << (expected->hasNoiseBand ? "true" : "false") << ']';
     }
     else {
         output << "null";
     }
-    output << ",\"wakeLevel\":" << (peakSettled ? 1 : 0)
+    output << ",\"peakSettled\":" << (peakSettled ? "true" : "false")
+        << ",\"converged\":" << (converged ? "true" : "false")
         << ",\"renderCalls\":" << window->renderCount
         << '}';
     std::cout << output.str() << std::endl;
@@ -322,5 +389,12 @@ int main(int argc, char** argv)
     if (ports.taskControl)
         (void)ports.taskControl->StopTasks(
             Clock::now() + std::chrono::seconds(30));
+    if (!dataReady || !peakSettled || !converged || hasInvalidNumber) {
+        std::cerr << "probe verification failed: dataReady=" << dataReady
+            << " peakSettled=" << peakSettled
+            << " converged=" << converged
+            << " invalidNumber=" << hasInvalidNumber << '\n';
+        return 2;
+    }
     return 0;
 }

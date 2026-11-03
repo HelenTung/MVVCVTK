@@ -1635,7 +1635,47 @@ void TestRobustRangeOffUI(int& failures)
     Check(explicitFixture.WaitForDefaultTransfer(explicitSource->data->self, robustFirst, 4),
         "a cached robust range rebuilds the default transfer without rescanning", failures);
     Check(fixture.window->renderCount == 0 && explicitFixture.window->renderCount == 0,
-        "robust range regressions never call Render", failures);}
+        "robust range regressions never call Render", failures);
+
+    // 显式设置与完整值域回退逐位相同的节点：数值相等但来源是显式，迟到结果不得覆盖。
+    auto equalData = std::make_shared<TestData>();
+    Check(SetBackgroundDominantSource(*equalData),
+        "robust range equal explicit source publication", failures);
+    RuntimeFixture equalFixture(equalData, std::make_shared<HistogramConverter>());
+    const auto equalSource = equalData->GetPrimaryImage();
+    Check(equalFixture.BeginCandidate(equalSource, 805)
+        && equalFixture.CommitCandidate(equalSource, 805),
+        "robust range equal explicit source commits while workers remain gated", failures);
+    VolumeTransferFunction fallbackTransfer;
+    fallbackTransfer.colorNodes = {
+        { 0.0, 0.75, 0.75, 0.75 }, { 18000.0, 0.75, 0.75, 0.75 },
+        { 42000.0, 0.75, 0.75, 0.75 }, { 60000.0, 0.75, 0.75, 0.75 } };
+    fallbackTransfer.opacityNodes = {
+        { 0.0, 0.0 }, { 18000.0, 0.5 }, { 42000.0, 0.9 }, { 60000.0, 1.0 } };
+    AppViewUpdate equalEdit;
+    equalEdit.volumeTransferFunction = fallbackTransfer;
+    const bool isEdited = equalFixture.ports.app.view->SendViewUpdate(equalEdit);
+    const auto edited = equalFixture.ports.app.view->GetViewState();
+    Check(isEdited && !edited.isTransferAuto
+        && edited.volumeTransferFunction.opacityNodes.front().scalar == 0.0,
+        "an explicit transfer equal to the fallback reports explicit provenance", failures);
+    equalFixture.gate->Release();
+    for (int tick = 0; tick < 40; ++tick) {
+        const auto before = equalFixture.wake->GetGeneration();
+        (void)equalFixture.ports.interaction.update->SendUpdates();
+        (void)equalFixture.wake->WaitForChange(
+            before, Clock::now() + std::chrono::milliseconds(50));
+    }
+    const auto equalState = equalFixture.ports.app.view->GetViewState();
+    Check(!equalState.isTransferAuto
+        && equalState.volumeTransferFunction.opacityNodes.size() == 4
+        && equalState.volumeTransferFunction.opacityNodes.front().scalar == 0.0
+        && equalState.volumeTransferFunction.opacityNodes.back().scalar == 60000.0,
+        "late robust range never overwrites an explicit transfer equal to the fallback",
+        failures);
+    Check(equalFixture.window->renderCount == 0,
+        "equal explicit transfer regression never calls Render", failures);
+}
 
 // 默认视线跟随体数据最短轴：ResetCamera(bounds) 保留上一次的 view plane normal，
 // 所以先看最短 X、再换成最短 Z 的数据、并从切片返回 3D 时，必须重新按 Z 取景。

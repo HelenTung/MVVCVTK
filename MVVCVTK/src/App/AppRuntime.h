@@ -374,8 +374,8 @@ private:
     // 数据提交阶段实际采用的默认 ISO（无峰值时的回退值），供自动重置复用同一来源。
     std::optional<double> m_stageDefaultIso;
     DataRevisionRef m_stageDefaultIsoSource;
-    // 提交时实际写入的默认传递函数及其来源分支：后台稳健值域迟到后，只有在
-    // 当前值仍与它逐位相同时才替换，显式/编辑节点保持不变。
+    // 提交时实际写入的默认传递函数：后台稳健值域迟到后，只有当来源仍为自动、
+    // 且当前值仍与它逐位相同时才替换；显式/编辑节点永久保留。
     // 只保存输入身份而不持有快照，避免延长已换下数据资源的生命周期。
     struct TransferInputIdentity final {
         DataRevisionRef data;
@@ -384,7 +384,6 @@ private:
     struct DefaultTransferPlan final {
         TransferInputIdentity input;
         VolumeTransferFunction function;
-        bool usesSetAuto = false;
     };
     // 同一数据修订的稳健值域只估计一次；绑定重排或切页不得触发重算。
     struct RobustRangeDefaults final {
@@ -406,15 +405,16 @@ private:
     std::optional<DefaultTransferPlan> GetDefaultTransferPlan(
         const VtkRenderInputSnapshot&) const;
     void SetDefaultTransferPlan(const VtkRenderInputSnapshot&,
-        const VolumeTransferFunction&, bool usesSetAuto);
+        const VolumeTransferFunction&);
     void RemoveDefaultTransferPlan(const VtkRenderInputSnapshot&);
     void ClearDefaultTransferPlans() noexcept;
     std::optional<RobustRangeDefaults> m_robustRange;
     std::vector<CachedRobustRange> m_robustRangeCache;
     // 按输入保留最近两条：新候选准备期间不能覆盖仍已提交输入的迟到应用计划。
     std::vector<DefaultTransferPlan> m_defaultTransferPlans;
-    // ResetTransferToDefault 允许来自非 owner 线程；迟到值域状态与计划表须与
-    // owner 线程的提交路径互斥。两把锁不嵌套，也不与其他成员锁嵌套。
+    // ResetTransferToDefault 允许来自非 owner 线程；值域状态与计划表须与 owner
+    // 线程的提交路径互斥。锁序只允许 robust → plan（SendRobustRangeDefaults 内），
+    // 反向路径均为先后获取、不嵌套；停止/清空在 robust 锁内只释放状态。
     mutable std::mutex m_robustRangeMutex;
     mutable std::mutex m_defaultTransferPlanMutex;
     bool GetStageCurrent(const DataStage& stage) const;
