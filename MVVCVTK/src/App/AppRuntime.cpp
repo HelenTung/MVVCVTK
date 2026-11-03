@@ -1221,6 +1221,7 @@ std::array<double, 3> AppRuntime::GetSpacing() const
 
 void AppRuntime::SetWindowLevel(double ww, double wc)
 {
+    // 展示状态同步记录两个字段都来自用户写入；事务失败时随 shadow 一起回滚。
     m_viewState->SetWindowLevel(ww, wc);
 }
 
@@ -1229,8 +1230,10 @@ bool AppRuntime::ResetWindowLevel()
     if (!m_sharedState || !m_viewState) return false;
     auto windowLevel = GetAutoWindowLevel(
         m_sharedState->GetScalarRange());
-    // 背景/材料峰结果对应当前显示输入时，重置也恢复峰到灰度的默认映射。
-    const bool peakBased = windowLevel && GetIsOwnerThread() && m_renderSnapshot
+    const bool sameInput = GetIsOwnerThread() && m_renderSnapshot
+        && m_renderSnapshot->data
+        && m_sharedState->GetDataRevision() == m_renderSnapshot->data->self;
+    const bool peakBased = windowLevel && !m_dataStage && sameInput
         && m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
         && GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)
         && m_autoDisplayDefaults->backgroundValue
@@ -1240,24 +1243,24 @@ bool AppRuntime::ResetWindowLevel()
                 *m_autoDisplayDefaults->backgroundValue,
                 *m_autoDisplayDefaults->materialValue,
                 GetViewportBackgroundFraction())) {
-            windowLevel = peakLevel;
+            windowLevel->windowWidth = peakLevel->windowWidth;
         }
     }
-    // Data.Select 可已更新共享范围，而当前 View 仍显示旧输入；不能拼接两源参数。
-    // 峰映射已确定窗位，只有回退全范围时才把窗位拉到自动 ISO。
-    if (!peakBased && GetIsOwnerThread() && windowLevel
-        && m_renderSnapshot && m_renderSnapshot->data
-        && m_sharedState->GetDataRevision() == m_renderSnapshot->data->self) {
-        if (const auto iso = GetAutoDisplayIso(m_renderSnapshot))
-            windowLevel->windowCenter = *iso;
+    // 共享范围可能已被 Data.Select 更新而 View 仍显示旧输入；
+    // 只有两者指向同一修订时，缓存峰值才属于本次重置使用的输入。
+    std::optional<double> isoValue;
+    if (sameInput && m_renderSnapshot && m_autoDisplayDefaults
+        && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)
+        && m_autoDisplayDefaults->isoValue) {
+        isoValue = m_autoDisplayDefaults->isoValue;
     }
+    if (!isoValue && sameInput) isoValue = GetAutoDisplayIso(m_renderSnapshot);
+    if (isoValue) windowLevel->windowCenter = *isoValue;
     if (!windowLevel) return false;
-    {
-        const std::lock_guard<std::mutex> lock(m_transitionMutex);
-        if (!m_viewState->ResetWindowLevel(*windowLevel)) return false;
-        if (m_hasViewUpdate) m_suppliedAutoWindowUpdate = false;
-        else m_hasSuppliedAutoWindow = false;
-    }
+    // 重置让宽度与中心都回到自动来源；晚到峰值可以继续更新这两个字段。
+    if (!m_viewState->ResetWindowLevel(*windowLevel,
+            WindowFieldSource::Auto, WindowFieldSource::Auto)) return false;
     m_hasAutoWindowReset = true;
     SetDirty();
     return true;
@@ -1268,13 +1271,9 @@ bool AppRuntime::ResetWindowLevel(
 {
     if (!m_viewState || !std::isfinite(windowLevel.windowWidth)
         || windowLevel.windowWidth <= 0.0 || !std::isfinite(windowLevel.windowCenter)) return false;
-    {
-        const std::lock_guard<std::mutex> lock(m_transitionMutex);
-        if (!m_viewState->ResetWindowLevel(windowLevel)) return false;
-        // Auto 加具体值（含快照恢复）是已确定的本次请求，不能被后台默认重写。
-        if (m_hasViewUpdate) m_suppliedAutoWindowUpdate = true;
-        else m_hasSuppliedAutoWindow = true;
-    }
+    // 带参 Auto 是调用方/快照给出的确定值，两个字段都不被后台默认重写。
+    if (!m_viewState->ResetWindowLevel(windowLevel,
+            WindowFieldSource::Supplied, WindowFieldSource::Supplied)) return false;
     SetDirty();
     return true;
 }
@@ -2302,7 +2301,6 @@ bool AppRuntime::StartViewUpdate()
     const std::lock_guard<std::mutex> lock(m_transitionMutex);
     if (!m_viewState || !m_viewState->StartUpdate()) return false;
     m_hasViewUpdate = true;
-    m_suppliedAutoWindowUpdate.reset();
     return true;
 }
 
@@ -2315,15 +2313,12 @@ bool AppRuntime::SetViewUpdateCommit(
         const bool isRetry = isCommitted && m_transitionFailure.has_value();
         if (isRetry && m_transitionRevision == (std::numeric_limits<std::uint64_t>::max)()) return false;
         if (!m_viewState || !m_viewState->SetUpdateCommit(isCommitted, pendingFlags)) return false;
-        if (isCommitted && m_suppliedAutoWindowUpdate.has_value())
-            m_hasSuppliedAutoWindow = *m_suppliedAutoWindowUpdate;
         if (isRetry) {
             // 推进请求身份，使已终结候选与旧失败立即失效，而非只清查询标记。
             // 保留旧值至新候选冻结，清理重入期间接受的后续重试也须有独立代数。
             ++m_transitionRevision;
             m_hasDataRefreshNeed = true;
         }
-        m_suppliedAutoWindowUpdate.reset();
         m_hasViewUpdate = false;
     }
     // 事务期间到达的默认保留原门铃，关闭后在完整 owner 更新恢复，锁外通知。
@@ -2716,22 +2711,33 @@ void AppRuntime::SendAutoDisplayDefaults()
         && (m_currentMode == VizMode::IsoSurface || m_currentMode == VizMode::CompositeIsoSurface))
         m_viewState->SetIsoValue(*iso);
     if (!m_isAccepting.load() || !GetSameInput(snapshot, m_renderSnapshot)) return;
-    // 峰统计晚于首次全范围默认到达：只要窗宽窗位仍处于自动模式就替换为峰映射；
-    // 用户手动改过（模式为 Manual）时保持用户值。
-    if (!m_hasSuppliedAutoWindow
-        || m_viewState->GetWindowLevelMode() == WindowLevelMode::Auto) {
+    // 晚到峰值按字段来源更新：只有仍为“自动”的字段允许被替换；
+    // 调用方或用户已给出的字段保持不动。
+    if (m_viewState->GetWindowLevelMode() == WindowLevelMode::Auto) {
         if (m_autoDisplayDefaults->backgroundValue
             && m_autoDisplayDefaults->materialValue) {
             if (const auto peakLevel = MakePeakWindowLevel(
                     *m_autoDisplayDefaults->backgroundValue,
                     *m_autoDisplayDefaults->materialValue,
                     GetViewportBackgroundFraction())) {
-                (void)m_viewState->SetAutoWindowLevel(*peakLevel);
+                auto windowLevel = m_viewState->GetWindowLevel();
+                bool changed = false;
+                if (m_viewState->GetWindowWidthSource() == WindowFieldSource::Auto) {
+                    windowLevel.windowWidth = peakLevel->windowWidth;
+                    changed = true;
+                }
+                if (m_viewState->GetWindowCenterSource() == WindowFieldSource::Auto) {
+                    windowLevel.windowCenter = *iso;
+                    changed = true;
+                }
+                if (changed) (void)m_viewState->SetAutoWindowLevel(windowLevel);
             }
         } else {
             auto windowLevel = m_viewState->GetWindowLevel();
-            windowLevel.windowCenter = *iso;
-            (void)m_viewState->SetAutoWindowLevel(windowLevel);
+            if (m_viewState->GetWindowCenterSource() == WindowFieldSource::Auto) {
+                windowLevel.windowCenter = *iso;
+                (void)m_viewState->SetAutoWindowLevel(windowLevel);
+            }
         }
     }
 }
@@ -3247,10 +3253,10 @@ void AppRuntime::SetDataStageComplete(
         // 候选阶段不改展示真源；只有数据已不可逆发布后才提交自动值。
         // 若期间出现显式设置/拖拽，SetAutoWindowLevel 会保留新的 Manual 意图。
         const std::lock_guard<std::mutex> lock(m_transitionMutex);
-        if (m_viewState->SetAutoWindowLevel(m_dataStage->autoWindowLevel)) {
-            // 正常数据提交仍执行 c722 的 Auto 重置；旧的带参请求不跨该重置固化。
-            m_hasSuppliedAutoWindow = false;
-        }
+        (void)m_viewState->SetAutoWindowLevel(m_dataStage->autoWindowLevel);
+        // 正常数据提交仍执行 c722 的 Auto 重置；带参请求不跨该重置固化。
+        m_viewState->SetWindowFieldSources(
+            WindowFieldSource::Auto, WindowFieldSource::Auto);
     }
     if (m_dataStage->hasDefaultTransfer && m_viewState) {
         // 自动值只在 Auto 意图仍有效时写回；加载期间到达的显式 TF

@@ -72,6 +72,9 @@ public:
         BackgroundColor background;
         WindowLevelParams windowLevel;
         WindowLevelMode windowLevelMode = WindowLevelMode::Auto;
+        // 与窗宽窗位同处 shadow/commit 事务：失败更新不会留下来源偏差。
+        WindowFieldSource windowWidthSource = WindowFieldSource::Auto;
+        WindowFieldSource windowCenterSource = WindowFieldSource::Auto;
         uint32_t visibilityMask = VisFlags::Planes3D
             | VisFlags::Crosshair | VisFlags::Ruler
             | VisFlags::GrayImage;
@@ -811,6 +814,8 @@ void SharedInteractionState::SetPreInitConfig(const PreInitConfig& config)
             const bool hasModeChanged =
                 view.windowLevelMode != WindowLevelMode::Manual;
             view.windowLevelMode = WindowLevelMode::Manual;
+            view.windowWidthSource = WindowFieldSource::Manual;
+            view.windowCenterSource = WindowFieldSource::Manual;
             const bool hasValueChanged = Impl::SetWindowLevel(
                 view.windowLevel, config.windowLevel);
             if (hasModeChanged || hasValueChanged) {
@@ -1244,6 +1249,8 @@ void SharedInteractionState::SetWindowLevel(double windowWidth, double windowCen
         const bool hasModeChanged =
             view.windowLevelMode != WindowLevelMode::Manual;
         view.windowLevelMode = WindowLevelMode::Manual;
+        view.windowWidthSource = WindowFieldSource::Manual;
+        view.windowCenterSource = WindowFieldSource::Manual;
         const bool hasValueChanged = Impl::SetWindowLevel(
             view.windowLevel,
             { windowWidth, windowCenter });
@@ -1274,7 +1281,9 @@ bool SharedInteractionState::SetAutoWindowLevel(
 }
 
 bool SharedInteractionState::ResetWindowLevel(
-    const WindowLevelParams& windowLevel)
+    const WindowLevelParams& windowLevel,
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
 {
     bool hasChanged = false;
     {
@@ -1283,14 +1292,42 @@ bool SharedInteractionState::ResetWindowLevel(
         const bool hasModeChanged =
             view.windowLevelMode != WindowLevelMode::Auto;
         view.windowLevelMode = WindowLevelMode::Auto;
+        // 来源与值同事务写入；失败事务丢弃整个 shadow，不会留下偏差。
+        const bool hasSourceChanged =
+            view.windowWidthSource != windowWidthSource
+            || view.windowCenterSource != windowCenterSource;
+        view.windowWidthSource = windowWidthSource;
+        view.windowCenterSource = windowCenterSource;
         const bool hasValueChanged = Impl::SetWindowLevel(
             view.windowLevel, windowLevel);
-        hasChanged = hasModeChanged || hasValueChanged;
+        hasChanged = hasModeChanged || hasSourceChanged || hasValueChanged;
         m_impl->SetViewChanged(
             UpdateFlags::WindowLevel, hasChanged);
     }
     if (hasChanged) m_impl->SendFlags(UpdateFlags::WindowLevel);
     return true;
+}
+
+void SharedInteractionState::SetWindowFieldSources(
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    auto& view = m_impl->GetViewValues();
+    view.windowWidthSource = windowWidthSource;
+    view.windowCenterSource = windowCenterSource;
+}
+
+WindowFieldSource SharedInteractionState::GetWindowWidthSource() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->GetViewValues().windowWidthSource;
+}
+
+WindowFieldSource SharedInteractionState::GetWindowCenterSource() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->GetViewValues().windowCenterSource;
 }
 
 WindowLevelParams SharedInteractionState::GetWindowLevel() const
@@ -1528,9 +1565,30 @@ bool ViewPresentationState::SetAutoWindowLevel(
 }
 
 bool ViewPresentationState::ResetWindowLevel(
-    const WindowLevelParams& windowLevel)
+    const WindowLevelParams& windowLevel,
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
 {
-    return m_impl->storage.ResetWindowLevel(windowLevel);
+    return m_impl->storage.ResetWindowLevel(
+        windowLevel, windowWidthSource, windowCenterSource);
+}
+
+void ViewPresentationState::SetWindowFieldSources(
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
+{
+    m_impl->storage.SetWindowFieldSources(
+        windowWidthSource, windowCenterSource);
+}
+
+WindowFieldSource ViewPresentationState::GetWindowWidthSource() const
+{
+    return m_impl->storage.GetWindowWidthSource();
+}
+
+WindowFieldSource ViewPresentationState::GetWindowCenterSource() const
+{
+    return m_impl->storage.GetWindowCenterSource();
 }
 
 WindowLevelParams ViewPresentationState::GetWindowLevel() const

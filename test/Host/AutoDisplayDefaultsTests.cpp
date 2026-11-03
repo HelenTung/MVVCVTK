@@ -473,7 +473,7 @@ void TestBimodalDefaultAndCache(int& failures)
     (void)first.ports.interaction.update->SendPendingUpdates();
     Check(CheckAutomaticValues(first, 50.0, 1900.0, 50.0),
         "frame freeze consumes no late worker defaults and preserves the frozen presentation", failures);
-    Check(first.WaitForValues(sourceA->data->self, 500.0, 1900.0, 500.0),
+    Check(first.WaitForValues(sourceA->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
         "completed bimodal estimate updates ISO and window center to T", failures);
     const auto peakBuilds = histogram->GetPeakBuildCount();
     Check(peakBuilds == beforeTicks,
@@ -492,7 +492,7 @@ void TestBimodalDefaultAndCache(int& failures)
         resetAccepted = first.ports.app.view->SendViewUpdate(reset);
     });
     resetter.join();
-    Check(resetAccepted && first.WaitForValues(sourceA->data->self, 500.0, 1900.0, 500.0),
+    Check(resetAccepted && first.WaitForValues(sourceA->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
         "a non-owner auto reset returns through owner presentation without reading owner-only peak state", failures);
 
     RuntimeFixture second(data, histogram);
@@ -505,7 +505,7 @@ void TestBimodalDefaultAndCache(int& failures)
     Check(CheckCommittedInput(second, snapshotCopy),
         "second view publishes the exact shared data revision immediately", failures);
     second.gate->Release();
-    Check(second.WaitForValues(sourceA->data->self, 500.0, 1900.0, 500.0),
+    Check(second.WaitForValues(sourceA->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
         "same-source reboxed view reaches the cached automatic value", failures);
     Check(histogram->GetPeakBuildCount() == peakBuilds,
         "same source revision reuses one peak estimate across views and payload reboxing", failures);
@@ -523,7 +523,7 @@ void TestBimodalDefaultAndCache(int& failures)
         && sourceBState.windowLevel.windowCenter == 150.0,
         "source B identity and synchronous midpoint commit before its scan", failures);
     secondSource.gate->Release();
-    Check(secondSource.WaitForValues(sourceB->data->self, 600.0, 1900.0, 600.0),
+    Check(secondSource.WaitForValues(sourceB->data->self, 600.0, (1000.0 / (0.8 - 0.1)), 600.0),
         "new source revision recomputes the shared ISO and center", failures);
     Check(histogram->GetPeakBuildCount() == peakBuilds + 1,
         "new source revision invalidates the previous estimate exactly once", failures);
@@ -537,7 +537,7 @@ void TestBimodalDefaultAndCache(int& failures)
         && restoredA.windowLevel.windowCenter == 500.0,
         "restoring source A publishes its identity and consumes an already completed cached default", failures);
     restoredView.gate->Release();
-    Check(restoredView.WaitForValues(sourceA->data->self, 500.0, 1900.0, 500.0),
+    Check(restoredView.WaitForValues(sourceA->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
         "returning to source A restores its automatic peak value", failures);
     Check(histogram->GetPeakBuildCount() == peakBuilds + 1,
         "restoring source A reuses its previous estimate", failures);
@@ -706,7 +706,7 @@ void TestSuppliedAutoWindowAndSourceReset(int& failures)
             Check(SetShiftedBimodalSource(*data), "supplied Auto later source publication", failures);
             const auto next = data->GetPrimaryImage();
             Check(fixture.BeginCandidate(next, 902) && fixture.CommitCandidate(next, 902)
-                && fixture.WaitForValues(next->data->self, 600.0, 1900.0, 600.0)
+                && fixture.WaitForValues(next->data->self, 600.0, (1000.0 / (0.8 - 0.1)), 600.0)
                 && fixture.ports.app.view->GetViewState().windowLevelMode == WindowLevelMode::Auto,
                 "normal new-source Auto reset retains c722 behavior rather than making a supplied value permanent", failures);
         } else {
@@ -714,8 +714,8 @@ void TestSuppliedAutoWindowAndSourceReset(int& failures)
             AppViewUpdate pureAuto;
             pureAuto.windowLevelMode = WindowLevelMode::Auto;
             Check(fixture.ports.app.view->SendViewUpdate(pureAuto)
-                && fixture.WaitForValues(source->data->self, 500.0, 77.0, 500.0),
-                "a later pure Auto request resumes cached center defaults without replacing its chosen width", failures);
+                && fixture.WaitForValues(source->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
+                "a later pure Auto request resumes automatic width and center defaults", failures);
         }
         Check(fixture.window->renderCount == 0, "supplied Auto regression never calls Render", failures);
     }
@@ -780,8 +780,8 @@ void TestPureAutoPreservesWindowWidth(int& failures)
     std::cout << "Pure Auto: accepted=" << before.windowLevel.windowWidth << ',' << before.windowLevel.windowCenter
         << " completed=" << after.windowLevel.windowWidth << ',' << after.windowLevel.windowCenter << '\n';
     Check(after.windowLevelMode == WindowLevelMode::Auto
-        && after.windowLevel.windowWidth == 77.0 && after.windowLevel.windowCenter == 500.0,
-        "late pure Auto peak changes only the center and retains the accepted width", failures);
+        && after.windowLevel.windowWidth == (1000.0 / (0.8 - 0.1)) && after.windowLevel.windowCenter == 500.0,
+        "late pure Auto peak updates automatic width and center", failures);
     Check(fixture.window->renderCount == 0, "pure Auto width regression never calls Render", failures);
 }
 
@@ -814,7 +814,7 @@ void TestRejectedAutoWindowPreservesIntent(int& failures)
     std::cout << "Rejected Auto: completed=" << after.windowLevel.windowWidth << ','
         << after.windowLevel.windowCenter << '\n';
     Check(after.windowLevelMode == WindowLevelMode::Auto
-        && after.windowLevel.windowWidth == 1900.0 && after.windowLevel.windowCenter == 500.0,
+        && after.windowLevel.windowWidth == (1000.0 / (0.8 - 0.1)) && after.windowLevel.windowCenter == 500.0,
         "rejected supplied values do not replace the previous pure Auto intent", failures);
     Check(fixture.window->renderCount == 0, "rejected Auto regression never calls Render", failures);
 }
@@ -846,12 +846,12 @@ void TestCancellationAndStop(int& failures)
         && visibleB.windowLevel.windowCenter == 150.0,
         "source B identity and synchronous midpoint replace A before T is available", failures);
     changing.gate->Release();
-    Check(changing.WaitForValues(sourceB->data->self, 600.0, 1900.0, 600.0),
+    Check(changing.WaitForValues(sourceB->data->self, 600.0, (1000.0 / (0.8 - 0.1)), 600.0),
         "the committed source B result is applied independently of the cancelled A task", failures);
     Check(changing.ports.taskControl->StopTasks(Clock::now() + std::chrono::seconds(10)),
         "all old-source workers exit before the stale-result assertion", failures);
     (void)changing.ports.interaction.update->SendUpdates();
-    Check(CheckAutomaticValues(changing, 600.0, 1900.0, 600.0)
+    Check(CheckAutomaticValues(changing, 600.0, (1000.0 / (0.8 - 0.1)), 600.0)
         && changing.ports.app.view->GetViewState().dataRevision == sourceB->data->self,
         "late A result cannot overwrite the committed B ISO or window center", failures);
     Check(changing.window->renderCount == 0, "source replacement never calls Render", failures);
@@ -884,7 +884,7 @@ void TestCancellationAndStop(int& failures)
         && fixture.ports.app.view->GetViewState().isoThreshold == 150.0,
         "retry input identity and midpoint are immediately visible", failures);
     fixture.gate->Release();
-    Check(fixture.WaitForValues(retrySource->data->self, 600.0, 1900.0, 600.0),
+    Check(fixture.WaitForValues(retrySource->data->self, 600.0, (1000.0 / (0.8 - 0.1)), 600.0),
         "retry publishes defaults for the new source instead of stale cancelled output", failures);
 
     auto stopData = std::make_shared<TestData>();
@@ -993,13 +993,13 @@ void TestPreparationOwnership(int& failures)
     Check(histogram->GetPeakBuildCount() == buildsBeforeRelease,
         "repeated owner ticks do not scan the same pending source", failures);
     automatic.gate->Release();
-    const bool presented = automatic.WaitForValues(source->data->self, 500.0, 1900.0, 500.0);
+    const bool presented = automatic.WaitForValues(source->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0);
     const auto completedBuilds = histogram->GetPeakBuildCount();
     for (int tick = 0; tick < 8; ++tick) (void)automatic.ports.interaction.update->SendUpdates();
     Check(presented && completedBuilds == buildsBeforeRelease
         && histogram->GetPeakBuildCount() == completedBuilds
         && automatic.strategyCreations->load() == strategiesBeforeRelease
-        && CheckAutomaticValues(automatic, 500.0, 1900.0, 500.0),
+        && CheckAutomaticValues(automatic, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
         "completed same-source reset is not rescanned or rebuilt by later owner ticks", failures);
 
     auto externalData = std::make_shared<TestData>();
@@ -1014,8 +1014,11 @@ void TestPreparationOwnership(int& failures)
     const bool kept = external.ports.dataStage->GetDataStageStatus(701) == DataStageStatus::Ready
         && external.ports.app.view->GetViewState().dataRevision != externalSource->data->self;
     external.gate->Release();
+    // 本轮普通背景更新也参与峰到灰度的映射；迟到自动窗宽随当前视口背景比例推导。
+    const double expectedWidth = 1000.0
+        / (0.8 - (0.2126 * 0.1 + 0.7152 * 0.2 + 0.0722 * 0.3));
     Check(kept && external.CommitCandidate(externalSource, 701)
-        && external.WaitForValues(externalSource->data->self, 500.0, 1900.0, 500.0),
+        && external.WaitForValues(externalSource->data->self, 500.0, expectedWidth, 500.0),
         "ordinary updates cannot take ownership of an external ready data-stage transaction", failures);
     Check(automatic.window->renderCount == 0 && external.window->renderCount == 0,
         "ownership regression never calls Render", failures);

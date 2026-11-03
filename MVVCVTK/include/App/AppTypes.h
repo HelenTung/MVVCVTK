@@ -82,6 +82,14 @@ enum class WindowLevelMode {
     Manual
 };
 
+// 窗宽/窗位各自的值来源，随展示状态一起提交或回滚；只有 Auto 字段允许被晚到默认覆盖。
+// Supplied 表示调用方（含快照恢复）给出 Auto 加具体值，Manual 表示用户或交互写入。
+enum class WindowFieldSource {
+    Auto,
+    Supplied,
+    Manual
+};
+
 // --- 更新类型位掩码（可组合）---
 enum class UpdateFlags : int {
     None = 0,

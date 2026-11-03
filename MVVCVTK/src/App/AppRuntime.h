@@ -474,9 +474,7 @@ private:
     std::uint64_t m_transitionRevision = 0;
     bool m_hasVisualConfig = false;
     bool m_hasExplicitIso = false; // m_transitionMutex 保护阈值来源和默认值版本。
-    bool m_hasSuppliedAutoWindow = false; // 同一锁保护带参 Auto 的确定值，避免迟到默认覆盖。
     bool m_hasViewUpdate = false;
-    std::optional<bool> m_suppliedAutoWindowUpdate; // 随既有 ViewUpdate 提交，拒绝时不发布意图。
     DataRevisionRef m_isoSource;
     std::optional<DataStageIdentity> m_dataStageIdentity; // 每次全参数候选尝试递增 serial，m_transitionMutex 保护。
     std::optional<DataStageIdentity> m_transitionFailure; // 同一锁保护；查询按当前请求核验，旧值保留到新候选冻结。

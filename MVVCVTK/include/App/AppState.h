@@ -47,7 +47,14 @@ public:
     BackgroundColor GetBackground() const;
     void SetWindowLevel(double windowWidth, double windowCenter);
     bool SetAutoWindowLevel(const WindowLevelParams& windowLevel);
-    bool ResetWindowLevel(const WindowLevelParams& windowLevel);
+    bool ResetWindowLevel(const WindowLevelParams& windowLevel,
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    void SetWindowFieldSources(
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    WindowFieldSource GetWindowWidthSource() const;
+    WindowFieldSource GetWindowCenterSource() const;
     WindowLevelParams GetWindowLevel() const;
     WindowLevelMode GetWindowLevelMode() const;
     void SetElementVisible(uint32_t flagBit, bool isVisible);
@@ -173,7 +180,14 @@ private:
         const VolumeTransferFunction& function);
     bool ResetTransfer(
         const VolumeTransferFunction& function);
-    bool ResetWindowLevel(const WindowLevelParams& windowLevel);
+    bool ResetWindowLevel(const WindowLevelParams& windowLevel,
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    void SetWindowFieldSources(
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    WindowFieldSource GetWindowWidthSource() const;
+    WindowFieldSource GetWindowCenterSource() const;
     bool GetTransferAuto() const;
     WindowLevelMode GetWindowLevelMode() const;
 
