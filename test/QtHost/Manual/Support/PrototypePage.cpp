@@ -39,6 +39,7 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <vector>
 namespace Manual {
 namespace {
 QString DisabledText(const ProtoField& field)
@@ -560,7 +561,8 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
             // 按钮按当前数据同时设置中心与全尺寸；公式与自动绑定一致。
             SetVectorValue(constant, RoiDataCenter(*descriptor));
             SetVectorValue("roi-size", RoiDataSize(*descriptor));
-            m_roiRangeSignature = GetRefText(descriptor->dataRevision);
+            m_userEdited.insert(constant);
+            m_userEdited.insert("roi-size");
             return;
         }
         if (action == "openFile") {
@@ -825,6 +827,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             out.control = holder;
             const bool split = field.text == "split";
             connect(add, &QPushButton::clicked, this, [this, fieldId = field.id, body, hidden, split] {
+                m_userEdited.insert(fieldId);
                 AddSeedRow(fieldId, body, hidden, split);
             });
         } else if (field.type == "vector") {
@@ -949,6 +952,10 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             suffix->setText(field.auxSuffix);
             const int axis = field.axisIndex;
             if (axis >= 0 && axis < 3) m_sliceFieldIds[axis] = field.id;
+            if (axis >= 0 && axis < 3) {
+                connect(aux, &QLineEdit::textEdited, this, [this, axis] { m_sliceIndexEdited[axis] = true; });
+                connect(edit, &QLineEdit::textEdited, this, [this, axis] { m_sliceIndexEdited[axis] = false; });
+            }
             if (!field.auxReadOnly) {
                 // 层号 1 基，世界位置 = 原点 + (层号-1)×间距×方向余弦。
                 connect(aux, &QLineEdit::editingFinished, this, [this, axis, aux] {
@@ -964,7 +971,11 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 });
             }
             connect(slider, &QSlider::valueChanged, this, [this, axis](int index) {
-                if (!m_building) SetSliceIndex(axis, index);
+                if (!m_building) {
+                    m_userEdited.insert(m_sliceFieldIds[qBound(0, axis, 2)]);
+                    m_sliceIndexEdited[qBound(0, axis, 2)] = true;
+                    SetSliceIndex(axis, index);
+                }
             });
             // 拖动结束后下发一次 Cursor；拖动过程中只做三处控件的互相投影。
             connect(slider, &QSlider::sliderReleased, this, [this, axis] {
@@ -1098,6 +1109,7 @@ void PrototypePage::AddSeedRow(const QString& fieldId, QWidget* body, QLineEdit*
         auto* edit = new QLineEdit(axes);
         edit->setObjectName(QString(index == 0 ? "x" : index == 1 ? "y" : "z"));
         edit->setText(values.value(index));
+        connect(edit, &QLineEdit::textEdited, this, [this, fieldId] { m_userEdited.insert(fieldId); });
         grid->addWidget(axis, 0, index);
         grid->addWidget(edit, 1, index);
         connect(edit, &QLineEdit::textChanged, this, [this, fieldId] { SyncSeedRows(fieldId); });
@@ -1113,6 +1125,7 @@ void PrototypePage::AddSeedRow(const QString& fieldId, QWidget* body, QLineEdit*
         auto* target = new QLineEdit(targetRow);
         target->setObjectName("target");
         target->setText(values.value(3));
+        connect(target, &QLineEdit::textEdited, this, [this, fieldId] { m_userEdited.insert(fieldId); });
         targetLayout->addWidget(targetLabel);
         targetLayout->addWidget(target);
         column->addWidget(targetRow);
@@ -1121,6 +1134,7 @@ void PrototypePage::AddSeedRow(const QString& fieldId, QWidget* body, QLineEdit*
     auto* layout = qobject_cast<QVBoxLayout*>(body->layout());
     if (layout) layout->addWidget(row);
     connect(remove, &QToolButton::clicked, this, [this, fieldId, row] {
+        m_userEdited.insert(fieldId);
         row->setParent(nullptr);
         row->deleteLater();
         SyncSeedRows(fieldId);
@@ -1289,9 +1303,19 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
 }
 void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
 {
+    // textEdited 只由用户输入产生，未失焦的手动输入也应跨数据切换保留。
+    const auto edited = [this, id = field.id] {
+        if (!m_building) m_userEdited.insert(id);
+    };
+    if (widgets.text) connect(widgets.text, &QLineEdit::textEdited, this, edited);
+    if (widgets.aux) connect(widgets.aux, &QLineEdit::textEdited, this, edited);
+    for (auto* edit : widgets.vector) connect(edit, &QLineEdit::textEdited, this, edited);
     const auto commit = [this, field, widgets] {
         if (m_building) return;
-        m_values.insert(field.id, FieldValue(field, widgets));
+        const auto value = FieldValue(field, widgets);
+        if (value != m_values.value(field.id)) m_userEdited.insert(field.id);
+        m_values.insert(field.id, value);
+        if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
         UpdateConditions();
         UpdateFooterState();
         if (m_spec.id == "pose") { UpdatePoseScalarRange(); UpdatePosePreview(); }
@@ -1346,6 +1370,7 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
     if (field.type == "check" && widgets.check) {
         connect(widgets.check, &QCheckBox::toggled, this, [this, field, commit](bool checked) {
             if (m_building) return;
+            m_userEdited.insert(field.id);
             m_values.insert(field.id, checked);
             if (field.bindKind == "viewVisible" && onViewVisible) onViewVisible(field.bindConstant.toString(), checked);
             else if (field.bindKind == "sliceVisible" && onSliceViewsVisible) onSliceViewsVisible(checked);
@@ -1402,6 +1427,7 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         // 层号输入同样提交世界位置；文本已由层号回写后再走一次 commit。
         if (field.type == "slice" && widgets.aux && !widgets.aux->isReadOnly())
             connect(widgets.aux, &QLineEdit::editingFinished, this, [this, field, widgets] {
+                if (m_building) return;
                 m_values.insert(field.id, FieldValue(field, widgets));
                 UpdateFooterState();
                 if (field.applyOnChange) ApplyField(field, true);
@@ -1548,11 +1574,40 @@ void PrototypePage::UpdateSliceGeometry()
         if (!changed) continue;
         if (state.valid) {
             // 参考实现：初值取中心层，层号 1 基。
-            SetSliceIndex(axis, state.count / 2 + 1);
+            if (!m_userEdited.contains(m_sliceFieldIds[axis])) {
+                SetSliceIndex(axis, state.count / 2 + 1);
+            } else {
+                for (auto& widgets : m_fields) {
+                    if (widgets.fieldId != m_sliceFieldIds[axis]) continue;
+                    // 保留用户实际编辑的表示，另一表示按新的几何重新投影。
+                    const QSignalBlocker worldBlock(widgets.text), indexBlock(widgets.aux);
+                    if (widgets.text && widgets.aux) {
+                        if (m_sliceIndexEdited[axis]) {
+                            const double world = state.origin + (widgets.aux->text().toInt() - 1) * state.spacing * state.cosine;
+                            widgets.text->setText(QString::number(world, 'g', 10));
+                        } else {
+                            const double index = (widgets.text->text().toDouble() - state.origin) / (state.spacing * state.cosine);
+                            widgets.aux->setText(QString::number(std::floor(index + 0.5) + 1, 'f', 0));
+                        }
+                        m_values.insert(widgets.fieldId, widgets.text->text());
+                    }
+                    if (widgets.row) widgets.row->setEnabled(true);
+                    if (widgets.suffix) widgets.suffix->setText("/" + QString::number(state.count));
+                    for (auto* control : widgets.inputs) if (auto* slider = qobject_cast<QSlider*>(control)) {
+                        const QSignalBlocker blocker(slider);
+                        slider->setRange(1, state.count);
+                        if (widgets.aux) slider->setValue(qBound(1, widgets.aux->text().toInt(), state.count));
+                    }
+                }
+            }
             continue;
         }
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != m_sliceFieldIds[axis]) continue;
+            if (m_userEdited.contains(widgets.fieldId)) {
+                if (widgets.row) widgets.row->setEnabled(false);
+                continue;
+            }
             const QSignalBlocker b1(widgets.text), b2(widgets.aux);
             if (widgets.row) widgets.row->setEnabled(false);
             if (widgets.text) widgets.text->clear();
@@ -2196,15 +2251,12 @@ void PrototypePage::SyncPoseCommitted()
 }
 void PrototypePage::FillPoseCenter()
 {
+    if (m_userEdited.contains("pose-center")) return;
     // 参考实现进入编辑时把旋转中心放到当前模型中心；这里由输入数据几何计算。
     const auto session = m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{};
     const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     if (!descriptor) return;
-    QJsonArray center;
-    for (int axis = 0; axis < 3; ++axis)
-        center.append(descriptor->origin[axis]
-            + (descriptor->dims[axis] - 1) * 0.5 * descriptor->spacing[axis]
-                * descriptor->direction[axis * 3 + axis]);
+    const auto center = RoiDataCenter(*descriptor);
     SetVectorValue("pose-center", center);
     m_values.insert("pose-center", center);
 }
@@ -4358,6 +4410,7 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
 {
     for (auto& widgets : m_fields) {
         if (widgets.fieldId != fieldId) continue;
+        m_userEdited.insert(fieldId);
         for (const auto& group : m_spec.groups)
             for (const auto& field : group.fields)
                 if (field.id == fieldId && field.type == "seedrows") return SetSeedRows(fieldId, text);
@@ -4582,23 +4635,109 @@ void PrototypePage::RefreshGapDefects(int offset)
     }
     UpdateGapPager();
 }
-void PrototypePage::RefreshRoiDataRange()
+void PrototypePage::RefreshDataDefaults()
 {
-    if (m_spec.id != "roi" || !m_panel) return;
+    if (!m_panel) return;
     const auto session = m_panel->GetSession();
     const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-    if (!input) return;
-    // 数据修订变化才视为新的激活/切换周期；同一修订的切页/重绘不覆盖用户手动值。
-    const auto signature = GetRefText(input->dataRevision);
-    if (signature.isEmpty() || signature == m_roiRangeSignature) return;
-    m_roiRangeSignature = signature;
-    SetVectorValue("roi-center", RoiDataCenter(*input));
-    SetVectorValue("roi-size", RoiDataSize(*input));
+    if (!input) { m_dataDefaultsSignature.clear(); return; }
+    QString signature = GetRefText(input->dataRevision);
+    for (int axis = 0; axis < 3; ++axis)
+        signature += QString("|%1,%2,%3").arg(input->dims[axis])
+            .arg(input->spacing[axis], 0, 'g', 17).arg(input->origin[axis], 0, 'g', 17);
+    for (double value : input->direction) signature += "|" + QString::number(value, 'g', 17);
+    // 环中心的截面随网格轴改变；已手工输入的 U/V 仍保留。
+    if (m_spec.id == "artifact") signature += "|" + m_values.value("artifact-axis").toString();
+    if (signature == m_dataDefaultsSignature) return;
+    m_dataDefaultsSignature = signature;
+
+    std::array<double, 3> extent{};
+    for (int axis = 0; axis < 3; ++axis)
+        extent[axis] = std::max(input->spacing[axis], (input->dims[axis] - 1) * input->spacing[axis]);
+    const double span = *std::min_element(extent.begin(), extent.end());
+    const double voxel = *std::max_element(input->spacing.begin(), input->spacing.end());
+    const auto center = RoiDataCenter(*input);
+    const auto setDefault = [this](const QString& id, const QJsonValue& value) {
+        if (m_userEdited.contains(id)) return;
+        for (const auto& group : m_spec.groups)
+            for (const auto& field : group.fields) {
+                if (field.id != id) continue;
+                for (auto& widgets : m_fields) {
+                    if (widgets.fieldId != id) continue;
+                    // 只阻断本次物理默认值写入；其他页面回填仍走既有投影逻辑。
+                    std::vector<std::unique_ptr<QSignalBlocker>> blockers;
+                    if (widgets.text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.text));
+                    if (widgets.matrix) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.matrix));
+                    for (auto* edit : widgets.vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(edit));
+                    if (field.type == "seedrows") SetSeedRows(id, value.toString());
+                    else SetFieldValue(field, widgets, value);
+                    m_values.insert(id, FieldValue(field, widgets));
+                    return;
+                }
+            }
+    };
+    setDefault("roi-center", center);
+    setDefault("roi-size", QJsonArray{extent[0] / 3, extent[1] / 3, extent[2] / 3});
+    setDefault("roi-radius", span / 8);
+    setDefault("roi-height", extent[2] / 4);
+    setDefault("roi-brush-radius", std::min(4 * voxel, span / 2));
+    setDefault("roi-rounded-size", QJsonArray{span / 3, span / 3});
+    setDefault("roi-corner-radius", std::min(voxel, span / 6));
+    setDefault("roi-depth", QJsonArray{-voxel / 2, voxel / 2});
+    QJsonArray plane;
+    for (int row = 0; row < 3; ++row) {
+        for (int axis = 0; axis < 3; ++axis) plane.append(input->direction[row * 3 + axis]);
+        plane.append(center[row]);
+    }
+    plane.append(0); plane.append(0); plane.append(0); plane.append(1);
+    setDefault("roi-plane-to-source", plane);
+    setDefault("roi-refine-search", 2 * voxel);
+    setDefault("roi-morph-radius", 2 * voxel);
+    setDefault("roi-grow-max-radius", span / 2);
+    const auto seedMM = QString("%1,%2,%3").arg(center[0].toDouble(), 0, 'g', 12)
+        .arg(center[1].toDouble(), 0, 'g', 12).arg(center[2].toDouble(), 0, 'g', 12);
+    setDefault("roi-grow-seeds", seedMM);
+    setDefault("roi-crack-seeds", seedMM);
+    // 局部半径的契约单位为体素，默认一体素；不改变单位选择器。
+    setDefault("roi-grow-local-radius", 1);
+    setDefault("roi-grow-slice", QJsonArray{2, (input->dims[2] - 1) / 2});
+    setDefault("roi-adaptive-search", 2 * voxel);
+    setDefault("roi-adaptive-line-radius", voxel / 2);
+    const QJsonArray indices{0, input->dims[0] - 1, 0, input->dims[1] - 1, 0, input->dims[2] - 1};
+    setDefault("roi-crack-bounds", indices);
+    setDefault("roi-domain-extent", QString("0,%1,0,%2,0,%3")
+        .arg(input->dims[0] - 1).arg(input->dims[1] - 1).arg(input->dims[2] - 1));
+    setDefault("crop-center", center);
+    setDefault("crop-size", QJsonArray{extent[0], extent[1], extent[2]});
+    setDefault("crop-radius", span / 2);
+    setDefault("crop-height", extent[2]);
+    setDefault("part-brush-radius", std::min(4 * voxel, span / 2));
+    setDefault("part-brush-point", center);
+    setDefault("part-fill-seed", QJsonArray{(input->dims[0] - 1) / 2,
+        (input->dims[1] - 1) / 2, (input->dims[2] - 1) / 2});
+    const auto seedIndex = QString("%1,%2,%3").arg((input->dims[0] - 1) / 2)
+        .arg((input->dims[1] - 1) / 2).arg((input->dims[2] - 1) / 2);
+    setDefault("part-grow-seeds", seedIndex);
+    setDefault("part-split-seeds", seedIndex + ",1");
+    setDefault("wall-distance", span / 16);
+    setDefault("wall-spacing", voxel / 2);
+    setDefault("wall-upper", span / 16);
+    setDefault("wall-hist-high", span / 16);
+    setDefault("deviation-distance", span / 16);
+    setDefault("pose-center", center);
+    if (m_spec.id == "artifact") {
+        const int axis = qBound(0, m_values.value("artifact-axis").toString().toInt(), 2);
+        const int u = axis == 0 ? 1 : 0;
+        const int v = axis == 2 ? 1 : 2;
+        setDefault("artifact-index", (input->dims[u] - 1) * 0.5);
+        setDefault("artifact-index-v", (input->dims[v] - 1) * 0.5);
+    }
+    UpdateFooterState();
 }
 void PrototypePage::Refresh()
 {
     if (!m_panel || m_building) return;
-    RefreshRoiDataRange();
+    RefreshDataDefaults();
     // 零件分割的灰度阈值在载入数据后默认取 scalarRange 中点（用户未填写时）。
     if (m_spec.id == "part") {
         const auto input = m_panel->GetSession() ? m_panel->GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};

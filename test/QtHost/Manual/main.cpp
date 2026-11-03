@@ -1,6 +1,8 @@
 // 测试用途：启动交互式功能手动测试窗口；自动回归由独立自动化项目执行。
 #include "App/TestWindow.h"
 #include "App/RenderBench.h"
+#include "Support/PrototypePage.h"
+#include "Host/VtkAppHostSession.h"
 #include "Support/BusinessStatistics.h"
 #include "Support/Version.h"
 #include "Support/WorkbenchStyle.h"
@@ -12,6 +14,7 @@
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QFile>
 #include <QFontInfo>
 #include <QFontMetrics>
 #include <QJsonArray>
@@ -61,6 +64,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <memory>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -631,6 +635,112 @@ void InstallCrashCapture()
 }
 }
 #endif
+// 复用现有截图钩子采集真实控件值；换 spacing 的检查仅由显式测试参数触发。
+void CaptureDataDefaults(Manual::TestWindow& window, const QString& outputDir,
+    const QString& rawPath, const QJsonArray& dims, const QJsonArray& spacing,
+    const QJsonArray& origin, const QJsonArray& direction, bool checkSwitch)
+{
+    QDir dir(outputDir);
+    dir.mkpath(".");
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(10); }
+    };
+    QHash<QString, Manual::PrototypePage*> pages;
+    for (auto* widget : window.findChildren<QWidget*>())
+        if (auto* page = dynamic_cast<Manual::PrototypePage*>(widget)) pages.insert(page->GetPageId(), page);
+    QJsonObject values;
+    QString initialTier = "basic";
+    for (const auto& tier : {"basic", "intermediate", "expert"})
+        if (auto* button = window.findChild<QAbstractButton*>(QString("roi-tier-") + tier))
+            if (button->isChecked()) initialTier = tier;
+    QJsonObject data;
+    if (const auto input = window.GetSession()->GetImageDescriptor()) {
+        QJsonArray size, step, base;
+        for (int axis = 0; axis < 3; ++axis) {
+            size.append(input->dims[axis]); step.append(input->spacing[axis]); base.append(input->origin[axis]);
+        }
+        data = {{"dims", size}, {"spacing", step}, {"origin", base}};
+    }
+    bool ok = true;
+    for (const auto& id : {"roi", "crop", "surface", "part", "wall", "gap", "alignment", "artifact", "display", "pose"}) {
+        auto* page = pages.value(id);
+        if (!page) { ok = false; continue; }
+        window.ShowPage(id); page->Refresh(); pump(150);
+        QJsonObject fields;
+        for (auto* edit : page->findChildren<QLineEdit*>())
+            if (edit->objectName().startsWith(QString(id) + "-") || edit->objectName().startsWith("deviation-"))
+                fields.insert(edit->objectName(), edit->text());
+        for (auto* edit : page->findChildren<QPlainTextEdit*>())
+            if (edit->objectName().startsWith(QString(id) + "-")) fields.insert(edit->objectName(), edit->toPlainText());
+        values.insert(id, fields);
+        ok = window.grab().save(dir.filePath(QString(id) + ".png")) && ok;
+    }
+    // 显示受条件控制的尺寸/半径与运算参数，截图中保留当前数据视图作参照。
+    const auto mode = [&window, &ok](const QString& id, const QString& value) {
+        auto* button = window.findChild<QAbstractButton*>(id + "-" + value);
+        if (button) button->click(); else ok = false;
+    };
+    const auto shot = [&](const QString& pageId, const QString& focus, const QString& name) {
+        window.ShowPage(pageId);
+        auto* page = pages.value(pageId);
+        if (!page) { ok = false; return; }
+        for (auto* toggle : page->findChildren<QToolButton*>("prototypeGroupToggle")) toggle->setChecked(true);
+        page->ScrollToField(focus); pump(160);
+        ok = window.grab().save(dir.filePath(name + ".png")) && ok;
+    };
+    window.ShowPage("roi"); mode("roi-tier", "expert");
+    mode("roi-shape", "Cylinder"); shot("roi", "roi-center", "roi-cylinder");
+    mode("roi-shape", "RoundedRectangle"); shot("roi", "roi-rounded-size", "roi-rounded");
+    mode("roi-task", "operation"); mode("roi-family", "morphology");
+    shot("roi", "roi-morph-radius", "roi-morphology");
+    mode("roi-family", "grow"); shot("roi", "roi-grow-max-radius", "roi-grow");
+    mode("roi-family", "crack"); shot("roi", "roi-crack-bounds", "roi-crack");
+    window.ShowPage("crop"); mode("crop-shape", "Cylinder"); shot("crop", "crop-radius", "crop-cylinder");
+    window.ShowPage("wall"); mode("wall-tabs", "evaluate"); shot("wall", "wall-upper", "wall-evaluate");
+    window.ShowPage("part"); mode("part-tabs", "edit"); mode("part-tools", "paint");
+    shot("part", "part-brush-radius", "part-brush");
+    mode("part-tools", "grow"); shot("part", "part-grow-seeds", "part-grow");
+    mode("part-tools", "split"); shot("part", "part-split-seeds", "part-split");
+    window.ShowPage("alignment"); mode("alignment-tabs", "deviation");
+    shot("alignment", "deviation-distance", "alignment-deviation");
+
+    QJsonObject switching;
+    if (checkSwitch && !rawPath.isEmpty() && spacing.size() == 3) {
+        window.ShowPage("roi"); mode("roi-task", "create"); mode("roi-shape", "Cylinder");
+        auto* radius = window.findChild<QLineEdit*>("roi-radius");
+        auto* height = window.findChild<QLineEdit*>("roi-height");
+        const auto before = window.GetSession()->GetImageDescriptor();
+        const double oldHeight = height ? height->text().toDouble() : 0;
+        if (radius && height && before) {
+            const QString manual = QString::number(radius->text().toDouble() * 0.75, 'g', 12);
+            radius->setText(manual);
+            QMetaObject::invokeMethod(radius, "editingFinished");
+            QJsonArray nextSpacing;
+            for (const auto& value : spacing) nextSpacing.append(value.toDouble() * 2);
+            window.OpenRaw(rawPath, dims, nextSpacing, origin, direction);
+            QElapsedTimer wait; wait.start(); bool changed = false;
+            while (wait.elapsed() < 60000) {
+                pump(50);
+                const auto input = window.GetSession()->GetImageDescriptor();
+                if (input && input->spacing[0] == nextSpacing[0].toDouble()) { changed = true; break; }
+            }
+            pages.value("roi")->Refresh();
+            const bool preserved = radius->text() == manual;
+            const bool updated = std::abs(height->text().toDouble() - oldHeight * 2) < 1e-7;
+            switching = {{"dataChanged", changed}, {"manualRadiusPreserved", preserved},
+                {"untouchedHeightUpdated", updated}, {"radius", radius->text()}, {"height", height->text()}};
+            ok = changed && preserved && updated && ok;
+            shot("roi", "roi-center", "spacing-switch");
+        } else ok = false;
+    }
+    mode("roi-tier", initialTier);
+    QFile file(dir.filePath("defaults.json"));
+    if (file.open(QIODevice::WriteOnly))
+        file.write(QJsonDocument(QJsonObject{{"data", data}, {"pages", values}, {"switch", switching}, {"ok", ok}}).toJson());
+    else ok = false;
+    std::cout << "DATA_DEFAULTS ok=" << ok << " output=" << outputDir.toStdString() << std::endl;
+}
 
 int main(int argc, char* argv[])
 {
@@ -864,7 +974,12 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         && !window.IsGrayHistogramReady() && clock->elapsed() - *stateAt < 30000) return;
                     *interacted = true;
                     *stateAt = clock->elapsed();
-                    if (interact == "slice-layer") {
+                    if (interact == "data-defaults" || interact == "data-defaults-switch") {
+                        poll->stop();
+                        CaptureDataDefaults(window, QFileInfo(screenshot).absolutePath(), openRaw,
+                            rawDims, rawSpacing, rawOrigin, rawDirection, interact == "data-defaults-switch");
+                        poll->start();
+                    } else if (interact == "slice-layer") {
                         if (auto* edit = window.findChild<QLineEdit*>("display-slice-x-aux")) {
                             edit->setText("500");
                             QMetaObject::invokeMethod(edit, "editingFinished");

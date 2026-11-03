@@ -5,6 +5,7 @@
 #include <QJsonValue>
 #include <QHash>
 #include <QPair>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -230,13 +231,15 @@ private:
         QString signature = QStringLiteral("<uninitialized>");
     };
     std::array<SliceAxisState, 3> m_sliceAxes{};
+    std::array<bool, 3> m_sliceIndexEdited{};
     QString m_sliceFieldIds[3];
     // 导入页几何与显示页灰度默认值只在数据变化时重写，避免覆盖用户的本次编辑。
     QString m_importSignature;
     QString m_scalarSignature;
-    // ROI 中心/全尺寸：以数据修订变化作为激活/切换判据；同一修订的刷新不重写。
-    QString m_roiRangeSignature;
-    void RefreshRoiDataRange();
+    // 数据派生初值随几何更新；用户编辑的字段保留其值。
+    QString m_dataDefaultsSignature;
+    QSet<QString> m_userEdited;
+    void RefreshDataDefaults();
     // ROI 编辑/运算：目标选择、后端编辑会话与新建结果的业务顺序编号。
     QString m_roiEditTarget;
     QString m_roiEditPanelSeen;
