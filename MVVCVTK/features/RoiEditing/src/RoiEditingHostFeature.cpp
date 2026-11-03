@@ -601,8 +601,14 @@ public:
         if(regions && regions->projection && regions->projection->surface && regions->projection->surface->GetNumberOfPolys()){
             // Final immutable face cache replaces the local-normal rendering;
             // retain the existing published edge blocks as business/test cache.
-            if(m_regionBlocks!=blocks){m_regionData->Initialize();if(blocks)for(std::size_t i=0;i<blocks->size();++i){if(i>=std::numeric_limits<unsigned>::max())throw RoiError::TooLarge;m_regionData->SetBlock(unsigned(i),(*blocks)[i]);}}
-            m_regionBlocks=blocks;m_blockCount=blocks?blocks->size():0;m_regions=regions;m_regionActor->snapshot=regions;m_sparsePrimitive.reset();m_sparseVisible=isVisible;m_regionActor->SetVisibility(false);
+            // 显示批次会在每个 tick 复制块指针表；按前缀复用已登记的块，
+            // 避免每次批次把整个复合数据集重建一遍。
+            const bool prefix=m_regionBlocks && blocks && m_blockCount<=blocks->size() && m_blockCount<=m_regionBlocks->size()
+                && std::equal(m_regionBlocks->begin(),m_regionBlocks->begin()+m_blockCount,blocks->begin());
+            if(!prefix){m_regionData->Initialize();m_blockCount=0;}
+            m_regionBlocks=blocks;
+            if(blocks)for(;m_blockCount<blocks->size();++m_blockCount){if(m_blockCount>=std::numeric_limits<unsigned>::max())throw RoiError::TooLarge;m_regionData->SetBlock(unsigned(m_blockCount),(*blocks)[m_blockCount]);}
+            m_regions=regions;m_regionActor->snapshot=regions;m_sparsePrimitive.reset();m_sparseVisible=isVisible;m_regionActor->SetVisibility(false);
             SetColour(m_colour.value_or((isDraft?InteractionTheme::draft:InteractionTheme::unselected)));UpdateSparse();return;
         }
         m_projection.SetInput({},m_modelToWorld,m_colour.value_or(InteractionTheme::unselected),false);
