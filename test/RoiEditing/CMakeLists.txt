@@ -16,6 +16,7 @@ SetTestRuntime(RoiEditing.NotificationException mvvcvtk_roi_editing_tests)
 # 复用 Display 的生命周期测试安全超时；故障路径独立进程运行。
 set_tests_properties(RoiEditing.WorkerDestruction RoiEditing.WorkerCancellation RoiEditing.NotificationException PROPERTIES TIMEOUT 120)
 add_test(NAME RoiEditing.Display COMMAND mvvcvtk_roi_editing_tests display)
+add_test(NAME RoiEditing.ImplicitBegin COMMAND mvvcvtk_roi_editing_tests implicit-begin)
 SetTestRuntime(RoiEditing.Display mvvcvtk_roi_editing_tests)
 set_tests_properties(RoiEditing.Display PROPERTIES TIMEOUT 120)
 add_library(mvvcvtk_roi_header_probe OBJECT RoiHeaderProbe.cpp)

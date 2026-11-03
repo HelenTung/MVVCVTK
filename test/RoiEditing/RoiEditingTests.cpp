@@ -1542,6 +1542,124 @@ void TestHostEditing(const char* sample)
         <<" initial_selected="<<initialSelected<<" inverted_selected="<<invertedSelected<<'\n';
 }
 }
+
+// 迁移自旧工作台的 QtFeature.RoiImplicitBegin：只经 Host 特征/数据端口验证
+// 正式 ROI 作为隐式输入的自适应矩形语义，不经过任何 UI 对象。
+void TestAdaptiveImplicitBegin()
+{
+    const auto runCase=[&](const std::array<double,3>& imageOrigin,
+                           const std::array<double,3>& boxOffset,
+                           const std::array<double,9>& rotation,
+                           bool expectUnsupported,
+                           std::vector<std::uint8_t>& maskOut) {
+        auto data=std::make_shared<TestDataPort>();
+        vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_FLOAT,1);
+        std::fill_n(static_cast<float*>(image->GetScalarPointer()),729,1.f);
+        image->SetOrigin(imageOrigin[0],imageOrigin[1],imageOrigin[2]);image->SetSpacing(1,1,1);
+        const auto source=data->SetPrimaryImage(image)->data->self;
+        auto views=std::make_shared<Views>();
+        auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;
+        auto other=std::make_shared<View>("other",HostRenderViewRole::FrontBackSlice);other->source=source;
+        views->views={{"main",main},{"other",other}};
+        RoiEditingHostFeature editor({{"main"},{{"main","other"},{}}});
+        HostFeatureContext context;context.data=data;context.views=views;
+        Require(editor.AttachHost(context),"adaptive implicit attach failed");
+        RoiRequest request;request.metadata.name="implicit-box";
+        RoiPrimitive box;box.shape=RoiShape::Box;
+        box.localToSource={rotation[0],rotation[1],rotation[2],4+boxOffset[0],
+                           rotation[3],rotation[4],rotation[5],4+boxOffset[1],
+                           rotation[6],rotation[7],rotation[8],4+boxOffset[2],0,0,0,1};
+        request.definition={source,{{RoiNodeKind::Primitive,box}}};
+        const auto made=data->SetRoi(request);
+        Require(made.error==RoiError::None && made.roi,"implicit Box creation failed");
+        // StartOperation 使用当前草稿作为输入；正式 ROI 的“隐式开始”由上层
+        // 动作先把正式定义装入草稿，这里按同一后端路径直接开草稿。
+        RoiRequest draft;draft.action=RoiAction::SetGeometry;draft.expectedRoi=made.roi->revision;
+        draft.definition=made.roi->definition;draft.metadata=made.roi->metadata;
+        Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,
+            "implicit draft open failed");
+        PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});
+        RoiEditingRequest begin;begin.action=RoiEditingAction::BeginOperation;
+        begin.operation=RoiOperationRequest{};begin.operation->source=source;
+        RoiThresholdParams params;params.mode=RoiThresholdMode::AdaptiveRectangle;
+        RoiAdaptiveParams adaptive;adaptive.isoValue=2.;adaptive.iterations=1;
+        params.adaptive=adaptive;begin.operation->params=params;
+        begin.operation->output=RoiOutputMode::CreateNew;
+        const auto admitted=editor.SendRequest(begin);
+        Require(admitted.error==RoiError::Pending || admitted.error==RoiError::None,"adaptive implicit begin not admitted");
+        PumpEditor(editor,[&]{return !editor.GetState().isComputing;});
+        const auto state=editor.GetState();
+        if(expectUnsupported) {
+            // 草稿自身的显示仍然存在；被拒绝的是自适应操作本身。
+            Require(state.operation.error==RoiError::UnsupportedRoi,
+                "rotated formal Box was not rejected by the backend");
+            Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"adaptive implicit cancel failed");
+            maskOut.clear();return;
+        }
+        Require(bool(state.preview) && state.operation.error==RoiError::None,"adaptive implicit preview missing");
+        RoiMaskRequest mask;mask.region.size={9,9,9};
+        const auto chunk=state.preview->GetMaskChunk(mask);
+        Require(chunk.error==RoiError::None && chunk.isComplete && chunk.values.size()==729,"adaptive mask incomplete");
+        maskOut.assign(chunk.values.begin(),chunk.values.end());
+        Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"adaptive implicit cancel failed");
+        PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});
+    };
+    const std::array<double,9> identity{2,0,0,0,2,0,0,0,2};
+    std::vector<std::uint8_t> canonical;
+    runCase({0,0,0},{0,0,0},identity,false,canonical);
+    unsigned selected=0;bool exact=true;
+    for(std::size_t i=0;i<canonical.size();++i){const int x=int(i%9),y=int(i/9%9),z=int(i/81);
+        const bool expected=x>=3&&x<=5&&y>=3&&y<=5&&z>=3&&z<=5;
+        exact=exact&&bool(canonical[i])==expected;selected+=canonical[i]!=0;}
+    Require(exact && selected==27,"adaptive implicit mask differs from the independent [3,5]^3 truth");
+    std::vector<std::uint8_t> translated;
+    runCase({-8,-8,0},{-8,-8,0},identity,false,translated);
+    Require(translated.size()==canonical.size() && translated==canonical,
+        "source translation changed the implicit mask members");
+    std::vector<std::uint8_t> outside;
+    runCase({-8,-8,0},{0,0,0},identity,false,outside);
+    Require(std::none_of(outside.begin(),outside.end(),[](std::uint8_t v){return v!=0;}),
+        "fixed-world box outside the source retained members");
+    std::vector<std::uint8_t> rotated;
+    const double c=std::sqrt(.5);
+    runCase({0,0,0},{0,0,0},{2*c,-2*c,0,2*c,2*c,0,0,0,2},true,rotated);
+    {
+        auto data=std::make_shared<TestDataPort>();
+        vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_FLOAT,1);
+        std::fill_n(static_cast<float*>(image->GetScalarPointer()),729,1.f);
+        const auto source=data->SetPrimaryImage(image)->data->self;
+        auto views=std::make_shared<Views>();
+        auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;
+        views->views={{"main",main}};
+        RoiEditingHostFeature editor({{"main"},{{"main"},{}}});
+        HostFeatureContext context;context.data=data;context.views=views;
+        Require(editor.AttachHost(context),"sphere rejection attach failed");
+        RoiRequest request;request.metadata.name="implicit-sphere";
+        RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={4,4,4};sphere.radius=2;
+        request.definition={source,{{RoiNodeKind::Primitive,sphere}}};
+        const auto made=data->SetRoi(request);
+        Require(made.error==RoiError::None && made.roi,"implicit sphere creation failed");
+        RoiRequest draft;draft.action=RoiAction::SetGeometry;draft.expectedRoi=made.roi->revision;
+        draft.definition=made.roi->definition;draft.metadata=made.roi->metadata;
+        Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,
+            "sphere draft open failed");
+        PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});
+        RoiEditingRequest begin;begin.action=RoiEditingAction::BeginOperation;
+        begin.operation=RoiOperationRequest{};begin.operation->source=source;
+        RoiThresholdParams params;params.mode=RoiThresholdMode::AdaptiveRectangle;
+        RoiAdaptiveParams adaptive;adaptive.isoValue=2.;adaptive.iterations=1;
+        params.adaptive=adaptive;begin.operation->params=params;
+        begin.operation->output=RoiOutputMode::CreateNew;
+        const auto admitted=editor.SendRequest(begin);
+        Require(admitted.error==RoiError::Pending || admitted.error==RoiError::None,"sphere adaptive begin not admitted");
+        PumpEditor(editor,[&]{return !editor.GetState().isComputing;});
+        Require(editor.GetState().operation.error==RoiError::UnsupportedRoi,
+            "sphere formal ROI was not rejected for adaptive rectangle");
+        Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"sphere rejection cancel failed");
+    }
+    std::cout<<"ImplicitBegin: canonical [3,5]^3=27 exact, translation invariant, fixed-world outside=0, rotated and sphere rejected by backend\n";
+}
+
 int main(int argc,char** argv)
 {
 #ifdef _MSC_VER
@@ -1575,6 +1693,7 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="worker-destruction"){TestWorkerDestruction(false);return 0;}
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
+        if(argc==2&&std::string(argv[1])=="implicit-begin"){TestAdaptiveImplicitBegin();return 0;}
         TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
