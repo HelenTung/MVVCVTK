@@ -7699,6 +7699,135 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     shot("basic_common_ops");
     std::cout << "ROI_TIER_SHOTS_DONE" << std::endl;
 }
+void TestWindow::RunRoiParamsShots(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    const auto pump = [](int ms) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    ShowPage("roi");
+    pump(900);
+    if (isMaximized() || isFullScreen()) showNormal();
+    resize(1600, 1000);
+    ResetLayout();
+    pump(300);
+    if (m_parameterDock) resizeDocks({m_parameterDock}, {600}, Qt::Horizontal);
+    pump(300);
+    // 直方图晚到会让截图出现空图；先等分布就绪（最多 30 秒）。
+    {
+        QElapsedTimer wait;
+        wait.start();
+        while (!IsGrayHistogramReady() && wait.elapsed() < 30000) pump(200);
+    }
+    // 收起与模式无关的“区域/元信息”，把纵向空间留给模式行和参数区。
+    const auto compact = [&] {
+        if (auto* page = ActivePage()) {
+            page->SetGroupExpanded("元信息", false);
+            page->SetGroupExpanded("区域", false);
+        }
+        pump(150);
+    };
+    const auto press = [&](const QString& name) {
+        if (auto* button = findChild<QAbstractButton*>(name)) { button->click(); pump(250); return true; }
+        return false;
+    };
+    const auto shot = [&](const QString& name) {
+        grab().save(dir.filePath(name + ".png"));
+        std::cout << "ROI_PARAM_SHOT " << name.toStdString() << std::endl;
+    };
+    const auto shapeShot = [&](const QString& tier, const QString& shape, const QString& field,
+        const QString& name) {
+        press("roi-tier-" + tier);
+        press("roi-task-create");
+        press("roi-shape-" + shape);
+        compact();
+        if (auto* page = ActivePage()) page->ScrollToField(field);
+        pump(450);
+        shot("params_" + name);
+    };
+    const auto familyShot = [&](const QString& tier, const QString& family, const QString& modeField,
+        const QString& mode, const QString& field, const QString& name) {
+        press("roi-tier-" + tier);
+        press("roi-task-operation");
+        press("roi-family-" + family);
+        if (!modeField.isEmpty() && !mode.isEmpty()) press(modeField + "-" + mode);
+        compact();
+        if (auto* page = ActivePage()) page->ScrollToField(field);
+        pump(450);
+        shot("params_" + name);
+    };
+    shapeShot("basic", "Box", "roi-size", "Box");
+    shapeShot("basic", "Sphere", "roi-radius", "Sphere");
+    shapeShot("basic", "EllipticCylinder", "roi-size", "EllipticCylinder");
+    // 椭圆柱不消费高度：滚到轴向，证明全尺寸之后直接是轴向。
+    shapeShot("basic", "EllipticCylinder", "roi-axis", "EllipticCylinder_axis");
+    shapeShot("intermediate", "RoundedRectangle", "roi-rounded-size", "RoundedRectangle");
+    shapeShot("intermediate", "Contour", "roi-contour", "Contour");
+    shapeShot("intermediate", "Brush", "roi-brush-path", "Brush");
+    shapeShot("intermediate", "MaskReference", "roi-mask-reference", "MaskReference");
+    shapeShot("expert", "ProjectedContour", "roi-contour", "ProjectedContour");
+    familyShot("basic", "threshold", QString(), QString(), "roi-threshold-range", "threshold");
+    familyShot("intermediate", "grow", "roi-grow-mode", "Static", "roi-grow-max-radius", "grow_Static");
+    familyShot("expert", "grow", "roi-grow-mode", "Adaptive", "roi-grow-local-radius", "grow_Adaptive");
+    // 裂纹参数行较多；滚到“运算类型”让裂纹选中按钮与操作数/种子/邻接同框。
+    familyShot("expert", "crack", QString(), QString(), "roi-family", "crack");
+    // 半空间选为形态学输入：运算类型只剩适用项。
+    const auto typeInto = [&](const QString& name, const QString& text) {
+        if (auto* edit = findChild<QLineEdit*>(name)) {
+            edit->setText(text);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+            pump(250);
+        }
+    };
+    press("roi-tier-basic");
+    press("roi-task-create");
+    press("roi-shape-Box");
+    typeInto("roi-name", "Box-ROI");
+    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    press("roi-tier-intermediate");
+    press("roi-task-create");
+    press("roi-shape-HalfSpace");
+    typeInto("roi-name", "HalfSpace-ROI");
+    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    // 目录顺序不保证创建顺序，按形状取半空间 ROI。
+    QString halfSpaceRef;
+    if (const auto session = GetSession())
+        for (const auto& roi : session->GetRoiDescriptors(true)) {
+            if (roi.definition.nodes.empty()) continue;
+            if (roi.definition.nodes.back().primitive.shape != RoiShape::HalfSpace) continue;
+            const auto candidate = GetRefText(roi.revision);
+            if (!candidate.isEmpty()) halfSpaceRef = candidate;
+        }
+    press("roi-task-operation");
+    QString operandText;
+    if (auto* edit = findChild<QLineEdit*>("roi-operand-a"); edit && !halfSpaceRef.isEmpty()) {
+        edit->setProperty("refId", halfSpaceRef);
+        edit->setText(halfSpaceRef);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        pump(700);
+        operandText = edit->text();
+    }
+    compact();
+    // 运算类型是这条证据的锚点：先滚到它，参数区自然落在下方。
+    if (auto* page = ActivePage()) page->ScrollToField("roi-family");
+    pump(450);
+    shot("params_halfspace_operation");
+    const auto visible = [&](const QString& name) {
+        auto* button = findChild<QAbstractButton*>(name);
+        return button && button->isVisible();
+    };
+    std::cout << "ROI_PARAM_HALFSPACE input=" << operandText.toStdString()
+              << " visible morphology=" << visible("roi-family-morphology")
+              << " components=" << visible("roi-family-components")
+              << " invert=" << visible("roi-family-invert") << std::endl;
+    std::cout << "ROI_PARAM_SHOTS_DONE" << std::endl;
+}
 void TestWindow::RunRoiEditOp(const QString& outputDir)
 {
     QDir dir(outputDir);

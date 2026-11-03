@@ -87,6 +87,8 @@ public:
     void RunRoiLayoutSweep(const QString& outputDir);
     // 测试钩子：ROI 三档逐模式截图、切档自动切换与 HalfSpace 通用操作隐藏证据。
     void RunRoiTierModeShots(const QString& outputDir);
+    // 测试钩子：每个创建/运算模式连同参数区一起入镜（等直方图就绪后截图）。
+    void RunRoiParamsShots(const QString& outputDir);
     // 测试钩子：ROI 遮挡证据；内部/包裹盒 + 相机方位 + 三维呈现方式截图。
     void RunOcclusionEvidence(const QString& outputDir);
     bool IsStateReady() const { return m_stateReady; }
