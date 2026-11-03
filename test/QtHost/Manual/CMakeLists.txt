@@ -101,9 +101,12 @@ foreach(input IN LISTS manual_inputs)
     string(APPEND manual_fingerprints "${input_name}:${input_hash}\n")
 endforeach()
 string(SHA256 manual_source_fingerprint "${manual_fingerprints}")
-target_compile_definitions(qt_feature_test_support PRIVATE
-    MANUAL_CODE_HEAD="${manual_head}" MANUAL_BUILD_CONFIG="$<CONFIG>"
-    MANUAL_SOURCE_FINGERPRINT="${manual_source_fingerprint}")
+# 版本/指纹宏只在 TestRecordWriter.cpp 中消费；改为源文件级编译定义，
+# 避免 HEAD 或输入指纹变化改变整库编译命令、迫使无关源重编。
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/Support/TestRecordWriter.cpp"
+    TARGET_DIRECTORY qt_feature_test_support
+    PROPERTIES COMPILE_DEFINITIONS
+        "MANUAL_CODE_HEAD=\"${manual_head}\";MANUAL_BUILD_CONFIG=\"$<CONFIG>\";MANUAL_SOURCE_FINGERPRINT=\"${manual_source_fingerprint}\"")
 SetQtTargetDefaults(qt_feature_test_support)
 set_target_properties(qt_feature_test_support PROPERTIES
     PROJECT_LABEL QtFeatureTestSupport FOLDER "MVVCVTK/test/Support")
