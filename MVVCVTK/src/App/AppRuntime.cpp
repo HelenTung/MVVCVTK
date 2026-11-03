@@ -596,11 +596,15 @@ bool AppRuntime::SetModeCamera(
             if (snapshot->image) snapshot->image->GetBounds(bounds);
             else snapshot->mesh->GetBounds(bounds);
             m_renderer->ResetCamera(bounds);
+            // 裁剪范围也按同一世界 bounds 计算：此刻可能只挂着很小的初始
+            // 等值面碎片，按可见 prop 计算会把范围锁死在碎片深度，完整产品
+            // 提交后瓶子等主体会被裁掉（bottle 默认视角只剩一个圆盘）。
+            m_renderer->ResetCameraClippingRange(bounds);
         }
         else {
             m_renderer->ResetCamera();
+            m_renderer->ResetCameraClippingRange();
         }
-        m_renderer->ResetCameraClippingRange();
         return true;
     }
     case VizMode::SliceTop_down:
@@ -3859,9 +3863,37 @@ bool AppRuntime::SetStrategyState()
                         ? 2.0 * camera->GetParallelScale()
                         : 2.0 * camera->GetDistance()
                             * std::tan(camera->GetViewAngle() * pi / 360.0);
+                    // 裁剪范围也要覆盖数据 bounds：产品替换后取景尺度可能正常，
+                    // 但 clip 仍锁在初始碎片深度，主体会被裁掉。只统计相机
+                    // 前方的角点，用户缩放到体内时不在每轮强制改 clip。
+                    const auto clipCoversData = [&] {
+                        double clip[2] = { 0.0, 0.0 };
+                        camera->GetClippingRange(clip);
+                        double direction[3] = { 0.0, 0.0, 0.0 };
+                        camera->GetDirectionOfProjection(direction);
+                        const double* position = camera->GetPosition();
+                        for (int corner = 0; corner < 8; ++corner) {
+                            const double point[3] = {
+                                bounds[(corner & 1) ? 1 : 0],
+                                bounds[(corner & 2) ? 3 : 2],
+                                bounds[(corner & 4) ? 5 : 4]};
+                            const double depth =
+                                (position[0] - point[0]) * direction[0]
+                                + (position[1] - point[1]) * direction[1]
+                                + (position[2] - point[2]) * direction[2];
+                            if (depth <= 0.0) continue;
+                            if (depth < clip[0] - 1e-6 || depth > clip[1] + 1e-6)
+                                return false;
+                        }
+                        return true;
+                    };
                     if (!(framed > diagonal * 0.05)) {
                         m_renderer->ResetCamera(bounds);
-                        m_renderer->ResetCameraClippingRange();
+                        m_renderer->ResetCameraClippingRange(bounds);
+                    }
+                    else if (!clipCoversData()) {
+                        // 只重算裁剪范围，不移动相机位置/焦点。
+                        m_renderer->ResetCameraClippingRange(bounds);
                     }
                 }
             }
