@@ -608,14 +608,14 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         const auto path = QFileDialog::getSaveFileName(this, "导出测试记录", {}, "JSON (*.json)");
         if (path.isEmpty()) return;
         QString error;
-        if(ExportTestRecords(path,"json",error))AppendLog("测试记录已导出：" + path);
+        if(ExportTestRecords(path,"json",error))AppendLog("已提交导出：" + path);
         else AppendLog("导出失败：" + error);
     });
     if(auto* exportRecordsCsv=findChild<QAction*>("exportTestRecordsCsv"))connect(exportRecordsCsv, &QAction::triggered, this, [this] {
         const auto path = QFileDialog::getSaveFileName(this, "导出测试记录", {}, "CSV (*.csv)");
         if (path.isEmpty()) return;
         QString error;
-        if(ExportTestRecords(path,"csv",error))AppendLog("测试记录已导出：" + path);
+        if(ExportTestRecords(path,"csv",error))AppendLog("已提交导出：" + path);
         else AppendLog("导出失败：" + error);
     });
     m_layoutReady=true;
@@ -1654,29 +1654,58 @@ bool TestWindow::ExportTestRecords(const QString& path, const QString& format, Q
 {
     if(path.trimmed().isEmpty()){error="导出路径为空。";return false;}
     try{
-        auto records=m_records.GetRecords();
+        // 界面线程只做记录快照；序列化与 QSaveFile commit 在日志写线程完成。
+        QJsonObject records=m_records.GetRecords();
         records["resources"]=m_workflow.resources.GetJson();
         records["hostDiagnostics"]=GetDiagnostics();
-        if(format!="csv"){
-            ExportJson(path,records);
-            return true;
+        bool startWriter=false;
+        {
+            const std::lock_guard<std::mutex> lock(m_logMutex);
+            if(m_exportInProgress||m_exportPending){error="已有导出任务正在进行。";return false;}
+            if(m_logWriterDone){error="正在关闭，无法导出。";return false;}
+            m_exportInProgress=true;m_exportPending=true;
+            m_exportPath=path;m_exportFormat=format;m_exportRecords=records;
+            if(!m_logWriterRunning){m_logWriterRunning=true;startWriter=true;}
         }
-        // JSON 记录由前端扁平化为 分组/字段/类型/值 四列，便于表格工具直接读取。
-        QVector<Csv::Row> rows;
-        const auto list=records["records"].toArray();
-        for(int index=0;index<list.size();++index)
-            Csv::AppendRows(QString("记录 %1").arg(index+1),"记录",list[index],rows);
-        Csv::AppendRows("资源","resources",records["resources"],rows);
-        Csv::AppendRows("诊断","hostDiagnostics",records["hostDiagnostics"],rows);
-        QString text=Csv::Line({"分组","字段","类型","值"});
-        for(const auto& row:rows)text+=Csv::Line({row.section,row.field,row.type,row.value});
-        const auto bytes=QByteArray("\xEF\xBB\xBF")+text.toUtf8();
-        QSaveFile file(path);
-        if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit()){
-            error="测试记录 CSV 保存失败。";return false;}
-        std::cout<<"RECORDEXPORT format=csv rows="<<rows.size()<<" path="<<path.toStdString()<<std::endl;
+        if(startWriter)StartLogWriter(); else m_logCondition.notify_one();
+        // 导出期间禁用入口，完成后由 FinishExport 在界面线程恢复。
+        if(auto* action=findChild<QAction*>("exportTestRecords"))action->setEnabled(false);
+        if(auto* action=findChild<QAction*>("exportTestRecordsCsv"))action->setEnabled(false);
         return true;
     }catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
+}
+void TestWindow::WriteExportNow(const QString& path,const QString& format,QJsonObject records)
+{
+    QString error;
+    try{
+        if(format!="csv"){
+            ExportJson(path,records);
+        }else{
+            // JSON 记录由前端扁平化为 分组/字段/类型/值 四列，便于表格工具直接读取。
+            QVector<Csv::Row> rows;
+            const auto list=records["records"].toArray();
+            for(int index=0;index<list.size();++index)
+                Csv::AppendRows(QString("记录 %1").arg(index+1),"记录",list[index],rows);
+            Csv::AppendRows("资源","resources",records["resources"],rows);
+            Csv::AppendRows("诊断","hostDiagnostics",records["hostDiagnostics"],rows);
+            QString text=Csv::Line({"分组","字段","类型","值"});
+            for(const auto& row:rows)text+=Csv::Line({row.section,row.field,row.type,row.value});
+            const auto bytes=QByteArray("\xEF\xBB\xBF")+text.toUtf8();
+            QSaveFile file(path);
+            if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())
+                throw std::runtime_error("测试记录 CSV 保存失败。");
+            std::cout<<"RECORDEXPORT format=csv rows="<<rows.size()<<" path="<<path.toStdString()<<std::endl;
+        }
+    }catch(const std::exception& e){error=QString::fromUtf8(e.what());}
+    QMetaObject::invokeMethod(this,[this,path,error]{FinishExport(error.isEmpty(),path,error);},Qt::QueuedConnection);
+}
+void TestWindow::FinishExport(bool ok,const QString& path,const QString& error)
+{
+    m_exportInProgress=false;
+    if(auto* action=findChild<QAction*>("exportTestRecords"))action->setEnabled(true);
+    if(auto* action=findChild<QAction*>("exportTestRecordsCsv"))action->setEnabled(true);
+    if(ok)AppendLog("测试记录已导出：" + path);
+    else AppendLog("导出失败：" + error);
 }
 QString ReportFormatFilter(const QString& format){
     // 格式选择必须被读取；未支持的值要拒绝而不是静默按 HTML 落盘。
@@ -2050,14 +2079,15 @@ void TestWindow::StartLogWriter()
     m_logWriter=std::thread([this] {
         for(;;) {
             std::vector<QByteArray> batch;
-            bool hasLayout=false,layoutFirst=false;
+            bool hasLayout=false,layoutFirst=false,hasExport=false;
             QString layoutPath,layoutModule; QByteArray layoutState,layoutGeometry; int layoutLocked=-1;
+            QString exportPath,exportFormat; QJsonObject exportRecords;
             {
                 std::unique_lock<std::mutex> lock(m_logMutex);
-                // 短延时合并同批日志，减少写盘次数；停止时立即处理剩余队列与待写布局。
-                m_logCondition.wait_for(lock,std::chrono::milliseconds(50),[this] {return m_logWriterStop||!m_logQueue.empty()||m_layoutWritePending;});
-                // 在持锁状态下确认队列与待写布局都为空再置 done，避免收尾与入队竞态。
-                if(m_logQueue.empty()&&!m_layoutWritePending&&m_logWriterStop){
+                // 短延时合并同批日志，减少写盘次数；停止时立即处理剩余队列、待写布局与导出。
+                m_logCondition.wait_for(lock,std::chrono::milliseconds(50),[this] {return m_logWriterStop||!m_logQueue.empty()||m_layoutWritePending||m_exportPending;});
+                // 在持锁状态下确认队列、待写布局与导出都为空再置 done，避免收尾与入队竞态。
+                if(m_logQueue.empty()&&!m_layoutWritePending&&!m_exportPending&&m_logWriterStop){
                     m_logWriterRunning=false;
                     m_logWriterDone=true;
                     lock.unlock();
@@ -2071,9 +2101,15 @@ void TestWindow::StartLogWriter()
                     layoutModule=m_layoutWriteModule;layoutLocked=m_layoutWriteLocked;layoutFirst=m_layoutWriteFirst;
                     m_layoutWritePending=false;
                 }
+                if(m_exportPending){
+                    hasExport=true;
+                    exportPath=m_exportPath;exportFormat=m_exportFormat;exportRecords=m_exportRecords;
+                    m_exportPending=false;m_exportRecords=QJsonObject();
+                }
             }
             if(hasLayout)WriteLayoutNow(layoutPath,layoutState,layoutGeometry,layoutModule,layoutLocked,layoutFirst);
             if(!batch.empty())WriteLogBatch(std::move(batch));
+            if(hasExport)WriteExportNow(exportPath,exportFormat,exportRecords);
         }
     });
 }
@@ -3783,10 +3819,23 @@ bool TestWindow::ApplyState(const QString& state)
                 return;
             }
             QString error;
-            const bool ok=ExportTestRecords(path,"csv",error);
-            std::cout<<"RECORDEXPORT case ok="<<(ok?1:0)<<" exist="<<(QFileInfo::exists(path)?1:0)
-                     <<" error="<<error.toStdString()<<std::endl;
-            timer->stop();timer->deleteLater();m_stateReady=true;
+            const bool accepted=ExportTestRecords(path,"csv",error);
+            // 导出已改为后台写盘，测试钩子改为轮询完成（最多 30 s）。
+            timer->stop();timer->deleteLater();
+            if(!accepted){
+                std::cout<<"RECORDEXPORT case ok=0 exist=0 error="<<error.toStdString()<<std::endl;
+                m_stateReady=true;
+            }else{
+                auto* wait=new QTimer(this);auto* elapsed=new QElapsedTimer;elapsed->start();wait->setInterval(200);
+                connect(wait,&QTimer::timeout,this,[this,path,wait,elapsed]{
+                    const bool exists=QFileInfo::exists(path);
+                    if(!exists && elapsed->elapsed()<30000)return;
+                    std::cout<<"RECORDEXPORT case ok="<<(exists?1:0)<<" exist="<<(exists?1:0)
+                             <<" path="<<path.toStdString()<<std::endl;
+                    wait->stop();wait->deleteLater();delete elapsed;m_stateReady=true;
+                });
+                wait->start();
+            }
         });
         timer->start();
         QTimer::singleShot(300000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});

@@ -148,6 +148,8 @@ private:
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
     void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first);
+    void WriteExportNow(const QString& path,const QString& format,QJsonObject records);
+    void FinishExport(bool ok,const QString& path,const QString& error);
     void StartLogWriter();
     void StopLogWriter(bool waitForever = false);
     void ShowMessage(const QString& message, const char* tone = "neutral");
@@ -338,6 +340,12 @@ private:
     QString m_layoutWriteModule;
     int m_layoutWriteLocked = -1;
     bool m_layoutWriteFirst = false;
+    // 测试记录导出：界面线程只做快照，写盘在日志写线程，完成后排队回界面线程。
+    bool m_exportInProgress = false;
+    bool m_exportPending = false;
+    QString m_exportPath;
+    QString m_exportFormat;
+    QJsonObject m_exportRecords;
     // 布局缓存：只在值变化时写盘；关闭路径不做同步 sync。
     QByteArray m_savedLayoutState;
     QByteArray m_savedLayoutGeometry;
