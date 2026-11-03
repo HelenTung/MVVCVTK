@@ -396,6 +396,9 @@ private:
     CameraState GetCameraState() const;
     bool SetCameraState(const CameraState& state);
     bool SetModeCamera(VizMode mode, const VtkRenderInputSnapshot& snapshot);
+    // 产品提交/替换后按“数据 bounds ∪ 可见 prop bounds”重算裁剪范围；只写
+    // clip，不改相机位置与焦点，用户缩放和视角保持不变。
+    void RefreshCameraClippingRange();
     bool SetCameraCenter(
         const std::array<double, 16>& modelToWorld,
         const VtkRenderInputSnapshot& snapshot);

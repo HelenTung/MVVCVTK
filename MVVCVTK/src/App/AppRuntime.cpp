@@ -4007,9 +4007,49 @@ void AppRuntime::SetRulerInput(const RenderParams& params, const UpdateFlags fla
     m_ruler.SetInput(m_rulerInput, m_rulerParams);
 }
 
+void AppRuntime::RefreshCameraClippingRange()
+{
+    // 产品替换（初始碎片 → 完整网格）后按“数据 bounds ∪ 可见 prop bounds”
+    // 重算裁剪范围；只写 clip，不移动相机位置/焦点，用户缩放与视角保持不变。
+    if (!m_renderer || !m_renderer->GetActiveCamera() || !m_renderSnapshot) return;
+    double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    if (m_renderSnapshot->image) m_renderSnapshot->image->GetBounds(bounds);
+    else if (m_renderSnapshot->mesh) m_renderSnapshot->mesh->GetBounds(bounds);
+    else return;
+    double visible[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    m_renderer->ComputeVisiblePropBounds(visible);
+    // 无可见 prop 时 VTK 返回 ±VTK_DOUBLE_MAX，不能并进 bounds。
+    const bool hasVisible = std::isfinite(visible[0]) && std::isfinite(visible[1])
+        && std::abs(visible[0]) < 1e30 && std::abs(visible[1]) < 1e30
+        && visible[1] >= visible[0] && visible[3] >= visible[2]
+        && visible[5] >= visible[4];
+    if (hasVisible) {
+        for (int axis = 0; axis < 3; ++axis) {
+            bounds[2 * axis] = std::min(bounds[2 * axis], visible[2 * axis]);
+            bounds[2 * axis + 1] = std::max(bounds[2 * axis + 1], visible[2 * axis + 1]);
+        }
+    }
+    m_renderer->ResetCameraClippingRange(bounds);
+}
+
 bool AppRuntime::SetProductState()
 {
     if (!m_currentStrategy) return true;
+    // 新产品生效时重算裁剪范围：初始等值面碎片可能已被完整网格替换，
+    // 但 SetModeCamera 时刻的裁剪范围仍锁在碎片深度（只改 clip，不动相机）。
+    const auto refreshClipForProduct = [this] {
+        if (!m_currentMode) return;
+        switch (*m_currentMode) {
+        case VizMode::Volume:
+        case VizMode::IsoSurface:
+        case VizMode::CompositeVolume:
+        case VizMode::CompositeIsoSurface:
+            RefreshCameraClippingRange();
+            break;
+        default:
+            break;
+        }
+    };
     const auto transition =
         m_currentStrategy->GetTransitionState();
     if (transition.status == RenderProductStatus::Idle) {
@@ -4024,6 +4064,7 @@ bool AppRuntime::SetProductState()
             != transition.stats.activeRevision) {
             m_renderNeededProductRevision =
                 transition.stats.activeRevision;
+            refreshClipForProduct();
             SetDirty();
         }
         std::lock_guard<std::mutex> lock(m_viewConfigMutex);
@@ -4042,6 +4083,7 @@ bool AppRuntime::SetProductState()
         && m_renderNeededProductRevision
             != transition.stats.activeRevision) {
         m_renderNeededProductRevision = transition.stats.activeRevision;
+        refreshClipForProduct();
         SetDirty();
     }
 
