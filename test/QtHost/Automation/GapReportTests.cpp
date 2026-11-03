@@ -33,6 +33,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -90,17 +91,23 @@ public:
     bool SendSceneDelta(FeatureSceneDelta) override { return true; }
     bool SendOwnerComplete(std::function<void()> complete) override
     {
+        // Gap 的完成投递可能来自分析 worker，不能无锁写 owner 侧容器。
+        const std::lock_guard<std::mutex> lock(m_mutex);
         pending.push_back(std::move(complete));
         return true;
     }
     void Drain()
     {
-        auto ready = std::move(pending);
-        pending.clear();
+        std::vector<std::function<void()>> ready;
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            ready.swap(pending);
+        }
         for (auto& complete : ready) complete();
     }
 
 private:
+    std::mutex m_mutex;
     std::vector<std::function<void()>> pending;
 };
 
