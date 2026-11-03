@@ -12,7 +12,6 @@ std::uint64_t ClickPreparedAction(ModulePanel* panel,const QString& action,int t
 // complete 返回 false 时仅重试就绪检查，true 表示已完成一次真实交互；异常在退出弹窗后重抛。
 void DrivePopupInteraction(const std::function<void()>& open,const std::function<bool()>& complete,
     const char* failureMessage,int timeoutMs=5000);
-void CheckRoiImplicitBegin(TestWindow& window);
-int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath, bool selfTest);
+int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath);
 int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const QString& recordPath);
 }
