@@ -1397,19 +1397,43 @@ bool ClipCoversBounds(vtkRenderer* renderer, const double bounds[6])
     double direction[3] = { 0.0, 0.0, 0.0 };
     camera->GetDirectionOfProjection(direction);
     const double* position = camera->GetPosition();
+    bool hasFrontCorner = false;
     for (int corner = 0; corner < 8; ++corner) {
         const double point[3] = {
             bounds[(corner & 1) ? 1 : 0],
             bounds[(corner & 2) ? 3 : 2],
             bounds[(corner & 4) ? 5 : 4]};
+        // DirectionOfProjection 是“相机位置 → 焦点”，沿视线进入场景，
+        // 相机前方角点的深度为正。
         const double depth =
-            (position[0] - point[0]) * direction[0]
-            + (position[1] - point[1]) * direction[1]
-            + (position[2] - point[2]) * direction[2];
+            (point[0] - position[0]) * direction[0]
+            + (point[1] - position[1]) * direction[1]
+            + (point[2] - position[2]) * direction[2];
         if (depth <= 0.0) continue;
+        hasFrontCorner = true;
         if (depth < clip[0] - 1e-6 || depth > clip[1] + 1e-6) return false;
     }
-    return true;
+    // 与产品实现一致：没有前方角点视为未覆盖。
+    return hasFrontCorner;
+}
+
+void TestClipCoverageDetectsUncoveredRange(int& failures)
+{
+    // 相机在 (0,0,10) 看向原点，数据角点深度为 8..10；远裁剪面在 5 时必须
+    // 判为未覆盖，否则覆盖检查会恒真。
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    auto camera = vtkSmartPointer<vtkCamera>::New();
+    renderer->SetActiveCamera(camera);
+    camera->SetPosition(0.0, 0.0, 10.0);
+    camera->SetFocalPoint(0.0, 0.0, 0.0);
+    camera->SetViewUp(0.0, 1.0, 0.0);
+    const double bounds[6] = { -1.0, 1.0, -1.0, 1.0, 0.0, 2.0 };
+    camera->SetClippingRange(0.1, 5.0);
+    Check(!ClipCoversBounds(renderer, bounds),
+        "clip ending before the data is detected as uncovered", failures);
+    camera->SetClippingRange(0.1, 20.0);
+    Check(ClipCoversBounds(renderer, bounds),
+        "clip spanning the data is detected as covered", failures);
 }
 
 void TestProductReplacementRefreshesClip(int& failures)
@@ -1433,13 +1457,24 @@ void TestProductReplacementRefreshesClip(int& failures)
         [strategy](VizMode) -> std::shared_ptr<AbstractVisualStrategy> {
             return strategy;
         });
+    // 先提交初始小碎片让策略完成挂载（SetModeCamera 会自行取景），再按数据
+    // 中心重新取景并把 clip 设成明显不覆盖数据的窄范围：产品换成完整网格时
+    // 必须由覆盖检查触发扩展，且相机位置/焦点保持不变。
     if (!Check(fixture.BeginCandidate(source, 1201)
             && fixture.CommitCandidate(source, 1201),
             "clip refresh commits with the tiny initial product", failures)) return;
     for (int tick = 0; tick < 3; ++tick) (void)fixture.ports.interaction.update->SendUpdates();
-    Check(ClipCoversBounds(fixture.renderer, dataBounds),
-        "initial camera clip covers the whole data bounds", failures);
+    const double center[3] = {
+        (dataBounds[0] + dataBounds[1]) * 0.5,
+        (dataBounds[2] + dataBounds[3]) * 0.5,
+        (dataBounds[4] + dataBounds[5]) * 0.5};
     auto* camera = fixture.renderer->GetActiveCamera();
+    camera->SetFocalPoint(center);
+    camera->SetPosition(center[0], center[1], center[2] + span * 3.0);
+    camera->SetViewUp(0.0, 1.0, 0.0);
+    camera->SetClippingRange(1e-3, 2e-3);
+    Check(!ClipCoversBounds(fixture.renderer, dataBounds),
+        "narrow clip does not cover the data before replacement", failures);
     const double beforePosition[3] = {
         camera->GetPosition()[0], camera->GetPosition()[1], camera->GetPosition()[2]};
     const double beforeFocal[3] = {
@@ -1541,6 +1576,7 @@ int GetAutoDisplayDefaultsFailCount()
     TestSustainedCancellationNoSpin(failures);
     TestNonImageCommitKeepsNoCandidate(failures);
     TestProductReplacementRefreshesClip(failures);
+    TestClipCoverageDetectsUncoveredRange(failures);
     TestDefaultCameraFollowsShortestAxis(failures);
     TestPreparationOwnership(failures);
     TestLoadTimeEditSurvivesNewSource(failures);
