@@ -427,10 +427,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         m_feedbackText=GetFlowText(record,false);
         if(auto* page=GetModule(record["module"].toString()))page->SetFeedback(m_feedbackText,tone);
         else ShowMessage(m_feedbackText,tone);
-        // 原型页的页脚状态行同样接收完成回执；只传已做中文摘要的界面文本。
-        if(auto* widget=GetPageWidget(PrototypePageId(record["module"].toString())))
-            if(auto* prototype=dynamic_cast<PrototypePage*>(widget))
-                prototype->SetPanelFeedback(m_feedbackText,tone=="error"||tone=="warning");
+        // 业务操作状态/说明不再写入原型页页脚小字；动作结果与拒绝原因保留在业务记录和日志中。
         m_report->SetRecord(record);
         if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
             const auto found=m_workflow.readReports.find(record["module"].toString());
