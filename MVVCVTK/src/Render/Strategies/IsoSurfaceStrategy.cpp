@@ -179,7 +179,7 @@ IsoSurfaceStrategy::IsoSurfaceStrategy(
         vtkOpenGLPolyDataMapper::DISABLE_SHIFT_SCALE);
     m_mapper->ScalarVisibilityOff();
     m_actor->SetMapper(m_mapper);
-    m_actor->GetProperty()->SetInterpolationToFlat();
+    m_actor->GetProperty()->SetInterpolationToPhong();
     m_actor->SetPickable(false);
 
     AttachProp(m_actor);
@@ -339,7 +339,8 @@ bool IsoSurfaceStrategy::SetPolyInput(
     property->SetDiffuse(0.8);
     property->SetSpecular(0.15);
     property->SetSpecularPower(15.0);
-    property->SetInterpolationToFlat();
+    // 不在这里重置插值：构造已给出默认 Phong，显式 Material 设置（明暗开关）
+    // 必须跨输入切换保留，不能被换一份 poly 覆盖。
     m_transition = {};
     return true;
 }
@@ -962,6 +963,8 @@ bool IsoSurfaceStrategy::SetVisualState(
         property->SetOpacity(params.material.opacity);
         // 零透明度几何仍可能消耗深度剥离层，遮掉独立的 Feature 网格。
         m_actor->SetVisibility(params.material.opacity > 0.0 ? 1 : 0);
+        // 等值面默认使用平滑法线插值；显式关闭明暗（isShadeOn=false）时仍按要求
+        // 退回 Flat，保留该开关原有的可见作用（几何与法线本身不变）。
         if (params.material.isShadeOn) {
             property->SetInterpolationToPhong();
         }

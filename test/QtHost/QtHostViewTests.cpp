@@ -1978,8 +1978,8 @@ int GetRenderContractFailCount()
     failureCount += GetCaseResult(
         actor && actor->GetProperty()
             && actor->GetProperty()->GetInterpolation()
-                == VTK_FLAT,
-        "Iso constructor follows default Flat interpolation") ? 0 : 1;
+                == VTK_PHONG,
+        "Iso constructor uses smooth (Phong) interpolation for the iso actor") ? 0 : 1;
 
     auto isoImage = vtkSmartPointer<vtkImageData>::New();
     isoImage->SetDimensions(1200, 40, 40);
@@ -2147,8 +2147,41 @@ int GetRenderContractFailCount()
             && getColorMatches(
                 polyActor->GetProperty()->GetColor())
             && polyActor->GetProperty()->GetInterpolation()
-                == VTK_FLAT,
-        "Iso polydata input exposes the base RGB and Flat interpolation") ? 0 : 1;
+                == VTK_PHONG,
+        "Iso polydata input exposes the base RGB and smooth interpolation") ? 0 : 1;
+
+    // 明暗开关状态必须跨输入切换保留：SetPolyInput 不重置插值，只有显式
+    // Material 更新才切换 Phong/Flat。
+    auto polyDataCopy = vtkSmartPointer<vtkPolyData>::New();
+    polyDataCopy->DeepCopy(polyData);
+    RenderParams isoShadeOff;
+    isoShadeOff.material.isShadeOn = false;
+    isoShadeOff.material.opacity = 1.0;
+    const bool isShadeOffFlat = polyStrategy.SetVisualState(
+        isoShadeOff, UpdateFlags::Material)
+        && polyActor->GetProperty()->GetInterpolation() == VTK_FLAT;
+    polyStrategy.SetInputData(polyDataCopy);
+    const bool isShadeOffKeptAcrossPoly =
+        polyActor->GetProperty()->GetInterpolation() == VTK_FLAT;
+    RenderParams isoShadeOn;
+    isoShadeOn.material.isShadeOn = true;
+    isoShadeOn.material.opacity = 1.0;
+    const bool isShadeOnPhong = polyStrategy.SetVisualState(
+        isoShadeOn, UpdateFlags::Material)
+        && polyActor->GetProperty()->GetInterpolation() == VTK_PHONG;
+    // 必须换成与当前 m_lastInput（polyDataCopy）不同的对象，否则
+    // SetPolyInput 会因输入未变而早退，测不到“换输入后保持 Phong”。
+    auto polyDataCopy2 = vtkSmartPointer<vtkPolyData>::New();
+    polyDataCopy2->DeepCopy(polyData);
+    polyStrategy.SetInputData(polyDataCopy2);
+    const bool isShadeOnKeptAcrossPoly =
+        polyActor->GetProperty()->GetInterpolation() == VTK_PHONG;
+    failureCount += GetCaseResult(
+        isShadeOffFlat && isShadeOffKeptAcrossPoly,
+        "Iso shade-off stays Flat across a poly input switch") ? 0 : 1;
+    failureCount += GetCaseResult(
+        isShadeOnPhong && isShadeOnKeptAcrossPoly,
+        "Iso shade-on stays Phong across a poly input switch") ? 0 : 1;
 
     RenderParams transparentIso;
     transparentIso.material.opacity = 0.0;
