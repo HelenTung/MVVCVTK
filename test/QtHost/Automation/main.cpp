@@ -4,6 +4,9 @@
 #include "Support/UiText.h"
 #include "Data/RoiTypes.h"
 #include "TestCaseRunner.h"
+#if defined(MANUAL_GAP)
+#include "GapReportTests.h"
+#endif
 #include "ReportWorkflowTests.h"
 #include "ReportLargeTests.h"
 #include <QApplication>
@@ -108,6 +111,8 @@ int main(int argc, char* argv[])
     parser.addOption({"report-spatial-only", "仅复跑完整 CSV 的空间配对阶段"});
     parser.addOption({"report-csv", "复用已保存的完整 CSV 验证生产配对", "path"});
     parser.addOption({"reports-only", "仅执行独立报告导入、比较、分页与选择回归，不创建业务会话"});
+    parser.addOption({"gap-report-contract", "仅验证孔隙边界/混合报告、历史分页身份与 CSV 单元格，不创建旧工作台窗口"});
+    parser.addOption({"gap-report-real-input", "孔隙报告契约使用的真实 32^3 float32 输入", "path"});
     parser.addOption({"layout-config", "自动化独立布局配置文件", "path"});
     parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在用户桌面"});
     parser.addOption({"background-child", "内部测试子进程桌面标识", "name"});
@@ -118,6 +123,9 @@ int main(int argc, char* argv[])
     try {
     if(parser.isSet("report-csv")){Manual::CheckSavedReportComparisons(parser.value("report-csv"),parser.isSet("report-spatial-only"));return 0;}
     if(parser.isSet("reports-only")){Manual::CheckReportWorkflow();return 0;}
+#if defined(MANUAL_GAP)
+    if(parser.isSet("gap-report-contract")){Manual::CheckGapBoundaryReport(parser.value("gap-report-real-input"));return 0;}
+#endif
     QTemporaryDir layoutDirectory(QDir::tempPath()+"/qt-workbench-XXXXXX");
     if(!layoutDirectory.isValid())throw std::runtime_error("cannot isolate workbench layout");
     app.setProperty("workbenchLayoutPath",parser.isSet("layout-config")?parser.value("layout-config"):layoutDirectory.filePath("layout.ini"));

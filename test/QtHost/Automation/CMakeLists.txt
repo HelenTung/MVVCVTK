@@ -1,8 +1,12 @@
 add_executable(qt_feature_tests main.cpp TestCaseRunner.cpp
     ReportWorkflowTests.cpp ReportWorkflowTests.h ReportRepairTests.cpp ReportLargeTests.cpp ReportLargeTests.h
     RoiContinuousRegression.py ReportLargeRegression.py)
+if(TARGET MVVCVTK::GapAnalysis)
+    target_sources(qt_feature_tests PRIVATE GapReportTests.cpp GapReportTests.h)
+endif()
 target_link_libraries(qt_feature_tests PRIVATE qt_feature_test_support)
-target_include_directories(qt_feature_tests PRIVATE "${PROJECT_SOURCE_DIR}/MVVCVTK/src")
+target_include_directories(qt_feature_tests PRIVATE "${PROJECT_SOURCE_DIR}/MVVCVTK/src"
+    "${PROJECT_SOURCE_DIR}/MVVCVTK/include")
 SetQtTargetDefaults(qt_feature_tests)
 set_target_properties(qt_feature_tests PROPERTIES OUTPUT_NAME QtFeatureTests
     PROJECT_LABEL QtFeatureTests FOLDER "MVVCVTK/test/Automation")
@@ -19,6 +23,17 @@ set_tests_properties(QtFeature.CaptureConsistency PROPERTIES RUN_SERIAL TRUE TIM
 add_test(NAME QtFeature.Reports COMMAND qt_feature_tests --background --reports-only)
 SetTestRuntime(QtFeature.Reports qt_feature_tests)
 set_tests_properties(QtFeature.Reports PROPERTIES TIMEOUT 0 LABELS "Reports;preview")
+if(TARGET MVVCVTK::GapAnalysis)
+    add_test(NAME QtFeature.GapReportContract COMMAND qt_feature_tests --background --gap-report-contract)
+    SetTestRuntime(QtFeature.GapReportContract qt_feature_tests)
+    set_tests_properties(QtFeature.GapReportContract PROPERTIES RUN_SERIAL TRUE TIMEOUT 0 LABELS "Reports;Gap")
+    if(MVVCVTK_GAP_REAL_SMALL_INPUT)
+        add_test(NAME QtFeature.GapReportContractReal COMMAND qt_feature_tests --background
+            --gap-report-contract --gap-report-real-input "${MVVCVTK_GAP_REAL_SMALL_INPUT}")
+        SetTestRuntime(QtFeature.GapReportContractReal qt_feature_tests)
+        set_tests_properties(QtFeature.GapReportContractReal PROPERTIES RUN_SERIAL TRUE TIMEOUT 0 LABELS "real-data;Reports;Gap")
+    endif()
+endif()
 # 大报告专项完整读取真实 600 整卷；不裁 ROI、不截取结果行。
 set(MVVCVTK_QT_REPORT_INPUT "" CACHE FILEPATH "600x1800x600 float32 报告专项真实 CT")
 set(MVVCVTK_QT_REPORT_SPACING_MM "" CACHE STRING "报告专项真实 CT 的等距体素间距，mm")
