@@ -150,13 +150,100 @@ SurfaceSeedStatus ClipMesh(const std::vector<RoiPlane> &planes, const WorkLimit 
     triangles = std::move(clipped);
     return triangles.empty() ? SurfaceSeedStatus::NoSurface : SurfaceSeedStatus::Succeeded;
 }
+std::uint64_t GetAvailablePhysicalBytes()
+{
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    return GlobalMemoryStatusEx(&memory) ? memory.ullAvailPhys : 0;
+}
+
+// 稠密边表：按 (y,x,axis) 的相对索引直接定位，代际标记等价于逐层清空。// 键、插入顺序与 PagedMap 完全一致，因此点编号与结果逐位不变；只在预算与可用内存允许时启用。
+class DenseEdgeLayers final {
+public:
+    static constexpr std::size_t axisCount = 4;
+    static std::size_t GetBytes(std::size_t width, std::size_t height) noexcept {
+        if (!width || !height || height > SIZE_MAX / axisCount / width) return 0;
+        const auto entries = width * height * axisCount;
+        // 每项两层共 16 B（stamp+id 各 4 B，两份层表）。
+        if (entries > SIZE_MAX / 16U) return 0;
+        return entries * 16U;
+    }
+    bool Reset(const std::size_t width, const std::size_t height, const std::size_t byteLimit)
+    {
+        const auto bytes = GetBytes(width, height);
+        if (!bytes || bytes > byteLimit) return false;
+        const auto entries = width * height * axisCount;
+        try {
+            for (auto& layer : m_layers) {
+                layer.stamps.assign(entries, 0);
+                layer.ids.assign(entries, 0);
+                layer.generation = 1;
+            }
+        } catch (const std::bad_alloc&) {
+            Release();
+            return false;
+        }
+        m_entries = entries;
+        return true;
+    }
+    void Release() noexcept
+    {
+        for (auto& layer : m_layers) {
+            std::vector<std::uint32_t>().swap(layer.stamps);
+            std::vector<std::uint32_t>().swap(layer.ids);
+            layer.generation = 1;
+        }
+        m_entries = 0;
+    }
+    bool IsActive() const noexcept { return m_entries != 0; }
+    std::size_t GetBytes() const noexcept
+    {
+        return m_entries * 2U * sizeof(std::uint32_t) * 2U;
+    }
+    void NextGeneration(const std::size_t layer) noexcept
+    {
+        auto& current = m_layers[layer];
+        if (++current.generation == 0) {
+            std::fill(current.stamps.begin(), current.stamps.end(), 0);
+            current.generation = 1;
+        }
+    }
+    // 0=未命中、1=命中、-1=越界（调用方必须按错误处理，不能当成新边继续）。
+    int Find(const std::size_t layer, const std::uint64_t key, std::uint32_t& id) const noexcept
+    {
+        if (key >= m_entries) return -1;
+        const auto& current = m_layers[layer];
+        if (current.stamps[key] != current.generation) return 0;
+        id = current.ids[key];
+        return 1;
+    }
+    // 1=插入成功、0=已存在、-1=越界。
+    int Insert(const std::size_t layer, const std::uint64_t key, const std::uint32_t id) noexcept
+    {
+        if (key >= m_entries) return -1;
+        auto& current = m_layers[layer];
+        if (current.stamps[key] == current.generation) return 0;
+        current.stamps[key] = current.generation;
+        current.ids[key] = id;
+        return 1;
+    }
+private:
+    struct Layer final {
+        std::vector<std::uint32_t> stamps;
+        std::vector<std::uint32_t> ids;
+        std::uint32_t generation = 1;
+    };
+    std::array<Layer, 2> m_layers;
+    std::size_t m_entries = 0;
+};
+
 template <bool HasMask, class ScalarReader>
 SurfaceSeedStatus BuildSeedMesh(
     const SurfaceSeedGrid &grid, const double iso,
     const RoiReadSnapshot &roi, const double haloModel, const std::uint32_t blockDepth,
     const WorkLimit budget, const std::function<bool()> &cancelled, PagedArray<Point> &points,
     PagedArray<SurfaceSeedTriangle> &triangles, SurfaceExecutionStats &stats,
-    const ScalarReader &readScalar)
+    const ScalarReader &readScalar, const std::uint64_t denseEdgesAvailableBytes)
 {
     const auto started = std::chrono::steady_clock::now();
     if ((!grid.scalarValues && (!grid.values || !grid.readScalar)) ||
@@ -234,9 +321,27 @@ SurfaceSeedStatus BuildSeedMesh(
         std::vector<unsigned char>().swap(nodeTags[1]);
         cacheBytes = 0;
     };
+    // 稠密边表：扫描前一次性选择路径（运行中不切换，保证已有 edge→pointId 映射不丢失）。
+    // 常驻字节同时受可用物理内存（1/8）与调用方工作上限约束。
+    DenseEdgeLayers denseEdges;
+    {
+        const auto available = denseEdgesAvailableBytes ? denseEdgesAvailableBytes
+                                                        : GetAvailablePhysicalBytes();
+        // 与现有工作量估算同一口径：扣掉已分配的标签缓存后，剩余工作上限再限制边表。
+        const auto remaining = budget - cacheBytes;
+        const auto limit = remaining.GetBound(std::min<std::size_t>(
+            std::size_t(256) * 1024U * 1024U,
+            available ? static_cast<std::size_t>(available / 8U) : std::size_t(0)));
+        (void)denseEdges.Reset(nodeWidth, nodeHeight, limit);
+    }
+    const std::size_t edgeTableBytes = denseEdges.IsActive() ? denseEdges.GetBytes() : 0;
+    if (edgeTableBytes) {
+        const auto estimate = GetWorkingEstimate(0, 0, cacheBytes + edgeTableBytes);
+        if (estimate) stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);
+    }
     const auto meshBudget = [&](std::size_t pointCount, std::size_t triangleCount) {
         if (cacheBytes) {
-            const auto estimate = GetWorkingEstimate(pointCount, triangleCount, cacheBytes);
+            const auto estimate = GetWorkingEstimate(pointCount, triangleCount, cacheBytes + edgeTableBytes);
             if (estimate && (DataArrayStorage::GetCurrent() || *estimate <= budget)) {
                 stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);
                 return true;
@@ -245,6 +350,8 @@ SurfaceSeedStatus BuildSeedMesh(
             releaseCache();
             if (grid.audit) ++grid.audit->budgetFallbackCount;
         }
+        const auto estimate = GetWorkingEstimate(pointCount, triangleCount, edgeTableBytes);
+        if (estimate) stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);
         return GetBudget(pointCount, triangleCount, budget, stats);
     };
     const auto fillTags = [&](std::size_t layer, int z) {
@@ -290,7 +397,8 @@ SurfaceSeedStatus BuildSeedMesh(
             {
                 const auto lowerLayer=std::size_t(zz-range[4])&1U;
                 const auto upperLayer=lowerLayer^1U;
-                edgeLayers[upperLayer].clear();
+                if (denseEdges.IsActive()) denseEdges.NextGeneration(upperLayer);
+                else edgeLayers[upperLayer].clear();
                 if (cacheBytes) {
                     if (zz == range[4] && !fillTags(lowerLayer, static_cast<int>(zz)))
                         return SurfaceSeedStatus::Cancelled;
@@ -429,14 +537,22 @@ SurfaceSeedStatus BuildSeedMesh(
                                         edgeOrigin[d] = static_cast<std::int64_t>(corner[d]);
                                     axis = 3;
                                 }
-                                // z 由缓存槽承担；XY 与轴/角点标签在已检查的范围内一一对应。
-                                const auto xy = std::uint64_t(edgeOrigin[1] - grid.extent[2]) *
-                                                    std::uint64_t(grid.dimensions[0]) +
-                                                std::uint64_t(edgeOrigin[0] - grid.extent[0]);
-                                const auto key = xy * 4U + axis;
-                                auto& edgeIds=edgeLayers[edgeOrigin[2]==zz?lowerLayer:upperLayer];
-                                auto found = edgeIds.Find(key);
-                                if (!found)
+                                // 与稠密标签缓存同一坐标系（range 相对）；范围越界必须是错误而不是新边。
+                                const auto edgeX = std::uint64_t(edgeOrigin[0] - range[0]);
+                                const auto edgeY = std::uint64_t(edgeOrigin[1] - range[2]);
+                                const auto key = (edgeY * std::uint64_t(nodeWidth) + edgeX) * 4U + axis;
+                                const auto layerIndex = std::size_t(edgeOrigin[2] == zz ? lowerLayer : upperLayer);
+                                std::uint32_t foundId = 0;
+                                bool foundHit = false;
+                                if (denseEdges.IsActive()) {
+                                    const int hit = denseEdges.Find(layerIndex, key, foundId);
+                                    if (hit < 0) return SurfaceSeedStatus::InvalidInput;
+                                    foundHit = hit > 0;
+                                } else {
+                                    const auto found = edgeLayers[layerIndex].Find(key);
+                                    if (found) { foundId = *found; foundHit = true; }
+                                }
+                                if (!foundHit)
                                 {
                                     if (!meshBudget(points.size() + 1, triangles.size() + 1))
                                         return SurfaceSeedStatus::BudgetExceeded;
@@ -449,9 +565,15 @@ SurfaceSeedStatus BuildSeedMesh(
                                         return SurfaceSeedStatus::InvalidInput;
                                     const auto id = static_cast<std::uint32_t>(points.size());
                                     points.push_back(point);
-                                    found = edgeIds.Insert(key, id);
+                                    if (denseEdges.IsActive()) {
+                                        if (denseEdges.Insert(layerIndex, key, id) < 0)
+                                            return SurfaceSeedStatus::InvalidInput;
+                                    } else {
+                                        edgeLayers[layerIndex].Insert(key, id);
+                                    }
+                                    foundId = id;
                                 }
-                                cellIds[edgeId] = triangle.vertices[v] = *found;
+                                cellIds[edgeId] = triangle.vertices[v] = foundId;
                             }
                             if (triangle.vertices[0] != triangle.vertices[1] &&
                                 triangle.vertices[1] != triangle.vertices[2] &&
@@ -501,7 +623,8 @@ SurfaceSeedStatus SurfaceSeedBuilder::BuildMesh(
     const SurfaceSeedGrid &grid, const double iso, const RoiReadSnapshot &roi,
     const double haloModel, const std::uint32_t blockDepth, const WorkLimit budget,
     const std::function<bool()> &cancelled, PagedArray<Point> &points,
-    PagedArray<SurfaceSeedTriangle> &triangles, SurfaceExecutionStats &stats)
+    PagedArray<SurfaceSeedTriangle> &triangles, SurfaceExecutionStats &stats,
+    const std::uint64_t denseEdgesAvailableBytes)
 {
     if (grid.audit) *grid.audit = {};
     for (unsigned axis = 0; axis < 3; ++axis) {
@@ -524,7 +647,7 @@ SurfaceSeedStatus SurfaceSeedBuilder::BuildMesh(
             else return value;
         };
         return BuildSeedMesh<decltype(hasMask)::value>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                             points, triangles, stats, read);
+                             points, triangles, stats, read, denseEdgesAvailableBytes);
         };
         if (grid.materialRange) {
             if (grid.validity) return selected(std::true_type{}, std::true_type{});
@@ -554,7 +677,7 @@ SurfaceSeedStatus SurfaceSeedBuilder::BuildMesh(
     const auto read = [&](std::size_t index) { return grid.readScalar(grid.values, index); };
     if (grid.validity)
         return BuildSeedMesh<true>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                                  points, triangles, stats, read);
+                                  points, triangles, stats, read, denseEdgesAvailableBytes);
     return BuildSeedMesh<false>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                               points, triangles, stats, read);
+                               points, triangles, stats, read, denseEdgesAvailableBytes);
 }

@@ -626,6 +626,47 @@ void TestComponentOrderFallbackMatches(Checks& checks)
               << " fileMs=" << file.componentsMs << std::endl;
 }
 
+// 种子稠密边表与原 PagedMap 路径必须逐位一致（默认、强制稠密、强制文件后备三条）。
+void TestSeedEdgeTableFallbackMatches(Checks& checks)
+{
+    constexpr double radius = 18.0;
+    const auto source = BuildSnapshot(
+        { 64, 64, 64 }, { 1, 1, 1 }, { 0, 0, 0 },
+        { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, VTK_FLOAT,
+        [radius](const Point3& point) {
+            const double dx = point[0] - 31.5;
+            const double dy = point[1] - 31.5;
+            const double dz = point[2] - 31.5;
+            return GetSmoothInside(std::sqrt(dx * dx + dy * dy + dz * dz) - radius);
+        });
+    const auto build = [&](std::uint64_t denseBytes) {
+        return SurfaceDeterminationAlgorithm::BuildSurface(
+            source, GetParams(), 128U * 1024U * 1024U, [] { return false; }, {}, {}, 0, denseBytes);
+    };
+    const auto dense = build(1U << 30);
+    const auto paged = build(1U);
+    bool same = dense.status == SurfaceResultStatus::Succeeded
+        && paged.status == dense.status
+        && dense.points.size() == paged.points.size()
+        && dense.triangleIndices.size() == paged.triangleIndices.size()
+        && dense.objects.size() == paged.objects.size();
+    for (std::size_t i = 0; same && i < dense.triangleIndices.size(); ++i)
+        same = dense.triangleIndices[i] == paged.triangleIndices[i];
+    for (std::size_t i = 0; same && i < dense.points.size(); ++i) {
+        const auto& left = dense.points[i];
+        const auto& right = paged.points[i];
+        same = std::memcmp(left.positionModel.data(), right.positionModel.data(),
+                   sizeof(left.positionModel)) == 0
+            && std::memcmp(left.normalModel.data(), right.normalModel.data(),
+                   sizeof(left.normalModel)) == 0
+            && left.flags == right.flags && left.objectIndex == right.objectIndex;
+    }
+    checks.Get(same,
+        "seed dense edge table and paged map paths publish identical surfaces");
+    std::cout << "SEED_EDGE_TIMING denseMs=" << dense.execution.seedMs
+              << " pagedMs=" << paged.execution.seedMs << std::endl;
+}
+
 } // namespace
 
 int GetSurfaceGeometryFailCount()
@@ -639,5 +680,6 @@ int GetSurfaceGeometryFailCount()
     TestDirectionExtentAndDeterminism(checks);
     TestPreparedGeometryPathsAgree(checks);
     TestComponentOrderFallbackMatches(checks);
+    TestSeedEdgeTableFallbackMatches(checks);
     return checks.failureCount;
 }

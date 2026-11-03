@@ -114,7 +114,10 @@ public:
                                              const SurfaceAlgorithmInputs &inputs = {},
                                              // 0=按系统可用物理内存决定组件顺序是否驻留排序；
                                              // 单元测试可传很小的值强制文件后备路径，两条路径结果逐位一致。
-                                             std::uint64_t availableBytesForComponentOrder = 0);
+                                             std::uint64_t availableBytesForComponentOrder = 0,
+                                             // 0=按系统可用物理内存与工作上限决定种子稠密边表；
+                                             // 单元测试可传很小的值强制原 PagedMap 路径，结果逐位一致。
+                                             std::uint64_t denseEdgesAvailableBytes = 0);
   static SurfacePointDiagnostic GetPointDiagnostic(const VtkImageGridSnapshot &source,
                                                        const SurfaceDeterminationStartParams &resolved,
                                                        const SurfacePointRecord &point,

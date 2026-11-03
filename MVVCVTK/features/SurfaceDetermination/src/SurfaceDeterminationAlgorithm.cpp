@@ -1863,7 +1863,8 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                                         const SurfaceCancelCheck &getCancelled,
                                         const SurfaceProgressCallback &onProgress,
                                         const SurfaceAlgorithmInputs &inputs,
-                                        const std::uint64_t availableBytesForComponentOrder)
+                                        const std::uint64_t availableBytesForComponentOrder,
+                                        const std::uint64_t denseEdgesAvailableBytes)
 {
     SurfaceAlgorithmResult result;
     std::optional<std::pair<SurfaceBackendCalibrationCache::Key,SurfaceBackendCalibration>> completedCalibration;
@@ -1986,7 +1987,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         const auto seedStatus = SurfaceSeedBuilder::BuildMesh(
             grid, params.initialIsoValue, {}, halo,
             inputParams.seedBlockDepth, maxWorkingBytes, getCancelled, meshPoints,
-            meshTriangles, statistics);
+            meshTriangles, statistics, denseEdgesAvailableBytes);
         result.requiredBytes =
             std::max(result.requiredBytes, statistics.estimatedWorkingBytes + retained);
         result.seedClassificationCacheBytes = std::max(result.seedClassificationCacheBytes,
@@ -2618,12 +2619,13 @@ SurfaceAlgorithmResult SurfaceDeterminationAlgorithm::BuildSurface(
     const VtkImageGridSnapshot &source, const SurfaceDeterminationStartParams &params,
     const WorkLimit maxWorkingBytes, const SurfaceCancelCheck &getCancelled,
     const SurfaceProgressCallback &onProgress, const SurfaceAlgorithmInputs &inputs,
-    const std::uint64_t availableBytesForComponentOrder)
+    const std::uint64_t availableBytesForComponentOrder,
+    const std::uint64_t denseEdgesAvailableBytes)
 {
     try {
         if(inputs.parent)return SelectParentSurface(source,params,maxWorkingBytes,getCancelled,inputs);
         return BuildSurfaceImpl(source, params, maxWorkingBytes, getCancelled, onProgress, inputs,
-            availableBytesForComponentOrder);
+            availableBytesForComponentOrder, denseEdgesAvailableBytes);
     }
     catch (const SurfaceCancelled &)
     {

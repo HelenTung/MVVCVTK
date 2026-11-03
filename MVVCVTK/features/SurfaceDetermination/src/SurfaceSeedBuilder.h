@@ -58,5 +58,7 @@ class SurfaceSeedBuilder final
                                        const std::function<bool()> &cancelled,
                                        PagedArray<std::array<double, 3>> &points,
                                        PagedArray<SurfaceSeedTriangle> &triangles,
-                                       SurfaceExecutionStats &statistics);
+                                       SurfaceExecutionStats &statistics,
+                                       // 0=按系统可用物理内存；单元测试传很小的值强制 PagedMap 路径。
+                                       std::uint64_t denseEdgesAvailableBytes = 0);
 };
