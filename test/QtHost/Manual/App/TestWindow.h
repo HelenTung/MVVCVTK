@@ -363,6 +363,7 @@ private:
     bool m_settingsFailureReported = false;
     ResultReport* m_report = nullptr;
     bool m_observeQueued = false;
+    bool m_observeFollowUp = false;
     bool m_visibilityQueued = false;
     bool m_closeRetryQueued = false;
     bool m_isReady = false;

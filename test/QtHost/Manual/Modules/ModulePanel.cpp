@@ -1137,6 +1137,8 @@ bool ModulePanel::ExportParameters(const QString& action, const QString& path, c
 }
 void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result){
     m_pending.erase(id);
+    // 最后一个在途请求结束：只发一次通知，由接收方经既有队列合并后再观察/回读。
+    if (m_pending.empty() && onPendingDrained) onPendingDrained();
     const auto session = GetSession();
     m_context.records.SetComplete(id, status, result,
         GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{}));

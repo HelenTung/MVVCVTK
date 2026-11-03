@@ -138,6 +138,8 @@ public:
     // 直方图标线等非表单途径改了草稿后，通知当前原型页把草稿值回填到可见字段。
     std::function<void()> onDraftChanged;
     void NotifyDraftChanged() { if (onDraftChanged) onDraftChanged(); }
+    // 最后一个在途请求结束时通知一次；接收方走既有观察队列合并，不在此同步刷新。
+    std::function<void()> onPendingDrained;
     std::function<QString(const QString&, const QJsonObject&)> validateAction;
 protected:
     TestContext m_context;

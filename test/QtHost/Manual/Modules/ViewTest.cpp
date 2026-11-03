@@ -119,7 +119,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         panel->SetAdmission(id,accepted);
     },TestPolicy::View);
     auto gradientChosen = std::make_shared<bool>(false);
-    panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"transfer":null,"gradientEnabled":null,"gradientLower":null,"gradientUpper":null})"),
+    panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"isoAuto":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"windowLevelAuto":null,"transfer":null,"gradientEnabled":null,"gradientLower":null,"gradientUpper":null})"),
         [panel, gradientChosen](auto id, const auto& params) {
             HostViewSetRequest request;
             request.targetView.viewId = GetText(params, "viewId").toStdString();
@@ -133,6 +133,18 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                     throw std::invalid_argument((GetParameterText(key) + "不适用于当前视图模式").toStdString());
             }
             if (params.contains("iso") && !params["iso"].isNull()) request.iso = GetNumber(params, "iso");
+            // 自动 ISO/自动窗宽窗位只转发意图，具体数值由 Host 计算并通过映射表读回；
+            // 与显式 iso/windowLevel 同时提供时由 Host 判定为歧义并拒绝。
+            if (params.contains("isoAuto") && !params["isoAuto"].isNull()) {
+                if (!IsDisplayFieldApplicable(effectiveMode, "iso", request.targetView.viewId == "primary-3d"))
+                    throw std::invalid_argument("自动 ISO 不适用于当前视图模式");
+                request.isoAuto = GetBool(params, "isoAuto");
+            }
+            if (params.contains("windowLevelAuto") && !params["windowLevelAuto"].isNull()) {
+                if (!IsDisplayFieldApplicable(effectiveMode, "windowLevel", request.targetView.viewId == "primary-3d"))
+                    throw std::invalid_argument("自动窗宽窗位不适用于当前视图模式");
+                request.windowLevelAuto = GetBool(params, "windowLevelAuto");
+            }
             if (params.contains("opacity") && !params["opacity"].isNull()) request.opacity = GetNumber(params, "opacity");
             if (params.contains("axes") && !params["axes"].isNull()) request.isAxesVisible = GetBool(params, "axes");
             if (params.contains("quality") && !params["quality"].isNull()) request.volumeQuality = GetEnum<HostVolumeQuality>(params, "quality", {

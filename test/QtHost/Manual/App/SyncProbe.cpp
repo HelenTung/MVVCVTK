@@ -3,6 +3,7 @@
 #include "Modules/ModulePanel.h"
 #include "Support/PrototypePage.h"
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -553,18 +554,177 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
             WaitFor([&] { return !panel->GetHasPending(); }, 30000);
             PumpFor(900);
             const auto st = hostState();
+            const auto& d = descriptor->direction;
+            bool axisAligned = true;
+            for (int row = 0; row < 3; ++row)
+                for (int axis = 0; axis < 3; ++axis)
+                    if (row != axis && std::abs(d[row * 3 + axis]) > 1e-9) axisAligned = false;
+            // 与产品同一口径的完整索引→世界转换：origin + D × (spacing × floor(dims/2))。
+            double center[3]{};
+            for (int row = 0; row < 3; ++row) {
+                center[row] = descriptor->origin[row];
+                for (int axis = 0; axis < 3; ++axis)
+                    center[row] += d[row * 3 + axis] * descriptor->spacing[axis]
+                        * static_cast<double>(descriptor->dims[axis] / 2);
+            }
+            const auto closeWorld = [](double actual, double expected) {
+                return std::isfinite(actual) && std::abs(actual - expected) <= 1e-9 * std::max(1.0, std::abs(expected));
+            };
             const double spacing = descriptor->spacing[0];
-            const double cosine = descriptor->direction[0];
+            const double cosine = d[0];
             const int expected = st && std::abs(spacing * cosine) > 1e-12
                 ? qBound(1, static_cast<int>(std::floor((st->cursorWorld[0] - descriptor->origin[0])
                     / (spacing * cosine) + 0.5)) + 1, descriptor->dims[0]) : -1;
-            pass = st && expected > 0 && mm->text() == Format(st->cursorWorld[0])
+            pass = st && closeWorld(st->cursorWorld[0], center[0])
+                && closeWorld(st->cursorWorld[1], center[1]) && closeWorld(st->cursorWorld[2], center[2])
+                && mm->text() == Format(st->cursorWorld[0]);
+            // 轴对齐时层号/滑杆应落在中心层；旋转/轴交换数据下前端的按轴切片模型本身
+            // 只按对角元投影，这里不把该既有局限当成重置失败。
+            if (axisAligned) pass = pass && expected > 0
                 && aux->text() == QString::number(expected) && sl->value() == expected;
-            detail = QString("host=%1 mm=%2 aux=%3 slider=%4 expected=%5")
-                .arg(st ? QString::number(st->cursorWorld[0], 'g', 17) : QString("-"))
-                .arg(mm->text(), aux->text()).arg(sl->value()).arg(expected);
+            detail = QString("host=%1,%2,%3 center=%4,%5,%6 mm=%7 aux=%8 slider=%9 expected=%10 dir=%11")
+                .arg(st ? QString::number(st->cursorWorld[0], 'g', 17) : QString("-"),
+                    st ? QString::number(st->cursorWorld[1], 'g', 17) : QString("-"),
+                    st ? QString::number(st->cursorWorld[2], 'g', 17) : QString("-"))
+                .arg(QString::number(center[0], 'g', 17), QString::number(center[1], 'g', 17),
+                    QString::number(center[2], 'g', 17))
+                .arg(mm->text(), aux->text()).arg(sl->value()).arg(expected)
+                .arg(axisAligned ? QString("aligned") : QString("rotated"));
         } else detail = "missing reset or slice controls";
         report("reset_slice_refresh", pass, detail);
+    }
+
+    // 9c2) 自动 ISO / 自动窗宽窗位：按钮只发 Host 请求，读回后文本与滑杆按 Host 已应用值刷新。
+    step("auto-buttons");
+    {
+        auto* autoIso = findChild<QPushButton*>("display-auto-iso");
+        auto* autoWindow = findChild<QPushButton*>("display-auto-window");
+        bool isoPass = false, windowPass = false;
+        QString isoDetail, windowDetail;
+        if (autoIso) {
+            // 先设一个与自动值不同的手动 ISO：否则按钮请求未被转发、原来恰好
+            // 已是自动值时也会误判通过。自动阈值取 Host 当前公布值。
+            const auto descriptor = session->GetImageDescriptor();
+            const auto primary = [&] { return session->GetRenderViewState({"primary-3d"}); };
+            double manualIso = std::numeric_limits<double>::quiet_NaN();
+            const auto pre = primary();
+            if (pre && descriptor) {
+                const double low = descriptor->scalarRange[0], span = descriptor->scalarRange[1] - low;
+                const double autoValue = pre->autoIsoThreshold ? *pre->autoIsoThreshold
+                    : pre->isoThreshold;
+                for (const double fraction : {0.75, 0.25, 0.5}) {
+                    const double candidate = low + span * fraction;
+                    if (!std::isfinite(autoValue) || std::abs(candidate - autoValue) > 1e-9 * std::max(1.0, std::abs(span))) {
+                        manualIso = candidate; break;
+                    }
+                }
+                if (std::isfinite(manualIso)) {
+                    panel->SendAction("Set", QJsonObject{{"viewId", "primary-3d"}, {"iso", manualIso}});
+                    WaitFor([&] { return !panel->GetHasPending(); }, 30000);
+                    PumpFor(400);
+                }
+            }
+            const auto manual = primary();
+            const bool manualApplied = manual && std::isfinite(manualIso)
+                && manual->isoThreshold == manualIso;
+            // 按可观察状态等待回读完成：每 50 ms 采样，最长 15 s（测试保护，不是产品时延）。
+            // 只把样本存内存，结束后一次写盘，避免 UI 线程高频 printf/flush 污染测量。
+            autoIso->click();
+            QStringList samples;
+            const double checkpoints[] = {0, 50, 100, 200, 400, 600, 1000, 2000, 4000, 8000, 15000};
+            int nextCheckpoint = 0;
+            QElapsedTimer wait; wait.start();
+            bool converged = false;
+            double finalHost = std::numeric_limits<double>::quiet_NaN();
+            while (wait.elapsed() < 15000) {
+                const qint64 elapsed = wait.elapsed();
+                const auto st = primary();
+                const double hostIso = st ? st->isoThreshold
+                    : std::numeric_limits<double>::quiet_NaN();
+                const double autoValue = st && st->autoIsoThreshold
+                    ? *st->autoIsoThreshold : std::numeric_limits<double>::quiet_NaN();
+                const QString shownText = text("display-iso");
+                const bool pending = panel->GetHasPending();
+                if (nextCheckpoint < int(sizeof(checkpoints) / sizeof(checkpoints[0]))
+                    && elapsed >= checkpoints[nextCheckpoint]) {
+                    samples.append(QString("AUTO_ISO_SAMPLE ms=%1 epoch=%2 host=%3 auto=%4 text=%5 pending=%6")
+                        .arg(elapsed)
+                        .arg(QDateTime::currentMSecsSinceEpoch())
+                        .arg(std::isfinite(hostIso) ? QString::number(hostIso, 'g', 17) : QString("-"),
+                            std::isfinite(autoValue) ? QString::number(autoValue, 'g', 17) : QString("fallback"),
+                            shownText, pending ? QString("1") : QString("0")));
+                    ++nextCheckpoint;
+                }
+                finalHost = hostIso;
+                const bool hostAtAuto = std::isfinite(autoValue)
+                    ? (hostIso == autoValue) : std::isfinite(hostIso);
+                if (hostAtAuto && std::isfinite(hostIso) && shownText == Format(hostIso)) {
+                    converged = true;
+                    isoDetail = QString("latency_ms=%1 host=%2 manual=%3 applied=%4 auto=%5 text=%6")
+                        .arg(elapsed).arg(QString::number(hostIso, 'g', 17))
+                        .arg(QString::number(manualIso, 'g', 17), manualApplied ? QString("1") : QString("0"),
+                            std::isfinite(autoValue) ? QString::number(autoValue, 'g', 17) : QString("fallback"),
+                            shownText);
+                    break;
+                }
+                PumpFor(50);
+            }
+            if (!converged) {
+                isoDetail = QString("timeout host=%1 text=%2 pending=%3")
+                    .arg(std::isfinite(finalHost) ? QString::number(finalHost, 'g', 17) : QString("-"),
+                        text("display-iso"), panel->GetHasPending() ? QString("1") : QString("0"));
+            }
+            for (const auto& sample : samples) note(sample);
+            isoPass = manualApplied && converged;
+        } else isoDetail = "missing display-auto-iso";
+        if (autoWindow) {
+            // 先把窗口改成已知的手动值，自动窗宽窗位后必须离开该值，避免“按钮被拒绝但旧值恰好匹配”。
+            const auto descriptor = session->GetImageDescriptor();
+            if (descriptor) {
+                const double span = descriptor->scalarRange[1] - descriptor->scalarRange[0];
+                const double mid = (descriptor->scalarRange[0] + descriptor->scalarRange[1]) * 0.5;
+                panel->SendAction("Set", QJsonObject{{"viewId", "slice-top-down"},
+                    {"windowLevel", QJsonArray{span * 0.25, mid}}});
+                WaitFor([&] { return !panel->GetHasPending(); }, 30000);
+                PumpFor(400);
+            }
+            const auto before = session->GetRenderViewState({"slice-top-down"});
+            autoWindow->click();
+            WaitFor([&] { return !panel->GetHasPending(); }, 30000);
+            PumpFor(1200);
+            const auto window = session->GetRenderViewState({"slice-top-down"});
+            const bool textSync = window
+                && text("display-ww") == Format(window->windowLevel.windowWidth)
+                && text("display-wc") == Format(window->windowLevel.windowCenter);
+            const bool changed = window && before
+                && (window->windowLevel.windowWidth != before->windowLevel.windowWidth
+                    || window->windowLevel.windowCenter != before->windowLevel.windowCenter);
+            bool differs = true;
+            if (window && descriptor && hostState() && hostState()->autoIsoThreshold) {
+                const double span = descriptor->scalarRange[1] - descriptor->scalarRange[0];
+                const double mid = (descriptor->scalarRange[0] + descriptor->scalarRange[1]) * 0.5;
+                differs = window->windowLevel.windowWidth != span
+                    || window->windowLevel.windowCenter != mid;
+            }
+            windowPass = window && textSync && changed && differs;
+            // 三个切片视图都必须收到自动值，不能只更新被读回的那一个。
+            bool allSlices = true;
+            if (window) {
+                for (const auto* viewId : {"slice-front-back", "slice-left-right"}) {
+                    const auto other = session->GetRenderViewState({viewId});
+                    allSlices = allSlices && other
+                        && other->windowLevel.windowWidth == window->windowLevel.windowWidth
+                        && other->windowLevel.windowCenter == window->windowLevel.windowCenter;
+                }
+            } else allSlices = false;
+            windowPass = windowPass && allSlices;
+            windowDetail = QString("host=%1/%2 text=%3/%4 changed=%5 slices=%6")
+                .arg(window ? QString::number(window->windowLevel.windowWidth, 'g', 17) : QString("-"),
+                    window ? QString::number(window->windowLevel.windowCenter, 'g', 17) : QString("-"),
+                    text("display-ww"), text("display-wc")).arg(changed ? 1 : 0).arg(allSlices ? 1 : 0);
+        } else windowDetail = "missing display-auto-window";
+        report("auto_iso_button", isoPass, isoDetail);
+        report("auto_window_button", windowPass, windowDetail);
     }
 
     // 9d) 键入未提交的草稿在无关 Host 修订后不丢（脏字段/焦点字段跳过回填）。

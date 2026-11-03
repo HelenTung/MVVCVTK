@@ -202,6 +202,9 @@ ProtoPageSpec BuildDisplaySpec()
     // ISO 的控件域与初值在运行时取自当前输入数据的灰度范围；无数据时留空并禁用。
     iso.rangeMode = "value";
     iso.sliderCaption = "范围外";
+    // 自动 ISO：把 ISO 恢复为后端按当前数据推导的默认值（无可靠估计时后端保持回退口径）。
+    auto& autoIso = AddField(gray, "display-auto-iso", "自动 ISO", "button");
+    autoIso.alignLeft = true;
     // 显示图层：2D 灰度/轮廓与 3D 体/表面各自独立，可组合成只看轮廓或只看灰度。
     auto& layers = AddGroup(spec.groups, "显示图层");
     AddField(layers, "layer-gray", "切片灰度图像", "check", "true");
@@ -250,6 +253,8 @@ ProtoPageSpec BuildDisplaySpec()
     if (auto* field = FindField(groups, "display-fit")) field->bindAction = "Reset";
     Bind(groups, "display-iso", "Set", "iso", "number");
     if (auto* field = FindField(groups, "display-iso")) { field->applyOnChange = true; field->bindKind = "viewIso"; }
+    // 自动 ISO 只发 Host 的 isoAuto 请求；读回仍走统一映射 applied:iso。
+    if (auto* field = FindField(groups, "display-auto-iso")) field->bindKind = "autoIso";
     // 参考实现的窗宽/窗位并排两列、各带滑杆，二者同属 View 的 windowLevel=[窗宽, 窗位]。
     Bind(groups, "display-ww", "Set", "windowLevel.0", "number");
     if (auto* field = FindField(groups, "display-ww")) { field->applyOnChange = true; field->bindKind = "viewWindow"; }

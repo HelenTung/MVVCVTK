@@ -1633,8 +1633,21 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             }
             if (field.bindKind == "resetCursor") {
                 if (!m_panel) return;
+                // 重置回到数据中心离散层：world = origin + D × (spacing × floor(dims/2))，
+                // 不能用 direction 对角元近似（旋转/轴交换数据会落到错误位置）。
+                const auto session = m_panel->GetSession();
+                const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+                if (!descriptor) { SetStatus("重置切片位置需要已载入的数据。", true); return; }
+                QJsonArray world;
+                for (int row = 0; row < 3; ++row) {
+                    double value = descriptor->origin[row];
+                    for (int axis = 0; axis < 3; ++axis)
+                        value += descriptor->direction[row * 3 + axis] * descriptor->spacing[axis]
+                            * static_cast<double>(descriptor->dims[axis] / 2);
+                    world.append(value);
+                }
                 try {
-                    m_panel->SendAction("Cursor", QJsonObject{{"world", QJsonArray{0, 0, 0}}, {"axis", -1}});
+                    m_panel->SendAction("Cursor", QJsonObject{{"world", world}, {"axis", -1}});
                 } catch (const std::exception& error) {
                     SetStatus(QString::fromUtf8(error.what()), true);
                 }
@@ -1649,28 +1662,29 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 return;
             }
             if (field.bindKind == "autoWindow") {
-                // 参考实现由固定演示值填充；这里按当前输入数据的灰度范围计算，不写死数值。
+                // 只发 Host 的自动窗宽窗位请求：后端按背景/材料双峰（或既有范围回退）计算，
+                // 前端不再自算全范围/中点；随后由统一映射 applied:window.0/1 读回刷新 WW/WC 与滑杆。
                 if (!m_panel) return;
-                const auto session = m_panel->GetSession();
-                const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-                if (!descriptor) { SetStatus("自动窗宽窗位需要已载入的数据。", true); return; }
-                const double low = descriptor->scalarRange[0], high = descriptor->scalarRange[1];
-                if (!(high > low)) { SetStatus("当前灰度范围无效，无法计算窗宽窗位。", true); return; }
-                const double width = high - low;
-                const double center = (low + high) * 0.5;
-                for (auto& other : m_fields) {
-                    const QSignalBlocker blocker(other.text);
-                    if (other.fieldId == "display-ww" && other.text) {
-                        other.text->setText(FormatFieldNumber(width, false));
-                        m_values.insert(other.fieldId, width);
-                    } else if (other.fieldId == "display-wc" && other.text) {
-                        other.text->setText(FormatFieldNumber(center, false));
-                        m_values.insert(other.fieldId, center);
-                    }
+                try {
+                    for (const auto* viewId : {"slice-top-down", "slice-front-back", "slice-left-right"})
+                        m_panel->SendAction("Set",
+                            QJsonObject{{"viewId", viewId}, {"windowLevelAuto", true},
+                                {"windowLevel", QJsonValue::Null}});
+                } catch (const std::exception& error) {
+                    SetStatus(QString::fromUtf8(error.what()), true);
                 }
-                UpdateDynamicRanges();
-                // 提交用完整精度 double；显示文本的 5 位小数不参与发送。
-                SendAction("Set", true, QJsonObject{{"windowLevel", QJsonArray{width, center}}});
+                return;
+            }
+            if (field.bindKind == "autoIso") {
+                if (!m_panel) return;
+                // 只用公开 Host 请求：isoAuto=true 由后端恢复按当前数据推导的默认 ISO。
+                try {
+                    m_panel->SendAction("Set",
+                        QJsonObject{{"viewId", "primary-3d"}, {"isoAuto", true},
+                            {"iso", QJsonValue::Null}});
+                } catch (const std::exception& error) {
+                    SetStatus(QString::fromUtf8(error.what()), true);
+                }
                 return;
             }
             if (field.bindKind == "openFile") {

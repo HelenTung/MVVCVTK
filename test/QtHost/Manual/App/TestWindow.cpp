@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <utility>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -491,6 +492,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         if(!record["isTerminal"].toBool()){
             static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity("处理中",GetModuleText(record["module"].toString()));m_operationState->repaint();
         }
+        // 记录终态推进后补一次观察（与 completion 通知、渲染通知走同一合并入口）。
         QueueObserve();
         // “导入并使用”：Load 成功后自动激活一次，进入已加载态；后续显式 Load 不重复激活。
         if(m_importAutoActivate && record["module"]=="Data" && record["action"]=="Load" && record["isTerminal"].toBool()
@@ -578,7 +580,10 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
         if (state) m_records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
     };
-    m_pump.onRendered = [this] { UpdateMeasurements(); QueueObserve(); };
+    m_pump.onRendered = [this] {
+        UpdateMeasurements();
+        QueueObserve();
+    };
     m_pump.onTiming = [this](const QString& name, qint64 ns) {m_records.AddTiming(name,ns);SetSynchronousSpan(name,ns);
         if (m_dragCapture && name.startsWith("Render.")) m_dragFrames.push_back(QDateTime::currentMSecsSinceEpoch());};
     m_pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
@@ -1985,11 +1990,19 @@ void TestWindow::UpdateInputIdentity()
 }
 void TestWindow::QueueObserve()
 {
-    if (m_observeQueued || m_isClosing) return;
+    if (m_isClosing) return;
+    // 已有一次观察在队列中：登记尾随，等它执行完再补一次。
+    // 否则“在途请求结束”或最后一次渲染的通知可能正好落在观察执行前被吞掉，
+    // 导致 Host 已应用值停在旧文本且再无触发。
+    if (m_observeQueued) {
+        m_observeFollowUp = true;
+        return;
+    }
     m_observeQueued = true;
     QMetaObject::invokeMethod(this, [this] {
         m_observeQueued = false;
-        if (m_isClosing) return;
+        if (m_isClosing) { m_observeFollowUp = false; return; }
+        const bool followUp = std::exchange(m_observeFollowUp, false);
         // 结果达到 2 万级对象时，每次绘制都全量观察并比较/刷新对象树会持续占用
         // UI 线程；这里限制到 5 Hz，并尾随补一次，保证最终状态仍会刷新。
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -2002,6 +2015,8 @@ void TestWindow::QueueObserve()
                     QueueObserve();
                 });
             }
+            // 本次请求在队列中到达、但被 5 Hz 限速：尾随已在计时，这里只保留一次补观察。
+            if (followUp) QTimer::singleShot(0, this, [this] { QueueObserve(); });
             return;
         }
         setProperty("lastObserveMs", nowMs);
@@ -2029,6 +2044,7 @@ void TestWindow::QueueObserve()
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
+        if (followUp) QMetaObject::invokeMethod(this, [this] { QueueObserve(); }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
 void TestWindow::RefreshObjects()
@@ -4282,6 +4298,20 @@ void TestWindow::BuildSession()
         }
         if(m_buildPhase==1){
         m_modules = BuildModules({m_runtime, m_workflow, m_records}, m_pages);
+        // 在途请求全部结束后补一次观察：Host 应用值可能在 pending 期间被刷新口整轮跳过，
+        // 若恰好没有后续渲染，回读将一直停在旧值。这里复用既有 QueueObserve 的合并/尾随。
+        for (auto* module : m_modules) {
+            if (!module) continue;
+            // 通知本身也排到下一事件轮：SetComplete 返回后再生效，不在处理中间重入观察。
+            // QPointer 作为上下文守卫，窗口销毁后迟到调用自动失效。
+            const QPointer<TestWindow> guard(this);
+            module->onPendingDrained = [guard] {
+                if (!guard) return;
+                QMetaObject::invokeMethod(guard.data(), [guard] {
+                    if (guard) guard->QueueObserve();
+                }, Qt::QueuedConnection);
+            };
+        }
         // 其它页的直方图“显示 ISO”标线复用显示页当前视图的已应用阈值和 Set 链。
         m_workflow.getDisplayIso=[this]() -> std::optional<double> {
             const auto session=GetSession();
