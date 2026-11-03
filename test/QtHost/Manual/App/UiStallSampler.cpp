@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <string>
 #include <thread>
 
 #if defined(_WIN32)
@@ -132,7 +133,7 @@ private:
         frame.AddrStack.Mode = AddrModeFlat;
         const HANDLE process = GetCurrentProcess();
         std::cout << "RT_STALL ms=" << static_cast<long long>(stallMs) << " stack=";
-        for (int index = 0; index < 24; ++index) {
+        for (int index = 0; index < 40; ++index) {
             if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, thread, &frame,
                 const_cast<CONTEXT*>(&context), ReadProcessMemoryProc,
                 SymFunctionTableAccess64, SymGetModuleBase64, nullptr)) {
@@ -144,11 +145,20 @@ private:
             symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
             symbol->MaxNameLen = 255;
             DWORD64 displacement = 0;
-            const char* name = "?";
+            std::string text = "?";
             if (SymFromAddr(process, frame.AddrPC.Offset, &displacement, symbol)) {
-                name = symbol->Name;
+                text = symbol->Name;
+                if (displacement != 0) text += "+" + std::to_string(displacement);
+                IMAGEHLP_LINE64 line{};
+                line.SizeOfStruct = sizeof(IMAGEHLP_LINE64);
+                DWORD lineDisplacement = 0;
+                if (SymGetLineFromAddr64(process, frame.AddrPC.Offset, &lineDisplacement, &line)) {
+                    text += " [";
+                    text += line.FileName ? line.FileName : "?";
+                    text += ":" + std::to_string(line.LineNumber) + "]";
+                }
             }
-            std::cout << (index == 0 ? "" : "|") << name;
+            std::cout << (index == 0 ? "" : "|") << text;
         }
         std::cout << std::endl;
     }
