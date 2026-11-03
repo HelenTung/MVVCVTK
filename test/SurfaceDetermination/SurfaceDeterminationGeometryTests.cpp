@@ -3,7 +3,12 @@
 
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceDeterminationTestSupport.h"
+#include "SurfaceGeometryStorage.h"
 
+#include <vtkCellArray.h>
+#include <vtkDataArray.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
 #include <vtkType.h>
 
 #include <algorithm>
@@ -11,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -480,6 +486,97 @@ void TestDirectionExtentAndDeterminism(Checks& checks)
         "nonzero VTK extent is supported");
 }
 
+template <class Value>
+bool SameArray(const MeshReadArray<Value>& left, const MeshReadArray<Value>& right)
+{
+    if (left.size() != right.size()) return false;
+    for (std::size_t offset = 0; offset < left.size();) {
+        const auto first = left.GetChunk(offset, 8192);
+        const auto second = right.GetChunk(offset, 8192);
+        if (first.error != MeshReadError::None || second.error != MeshReadError::None
+            || first.values.size() != second.values.size()) return false;
+        if (!first.values.empty()
+            && std::memcmp(first.values.data(), second.values.data(),
+                first.values.size() * sizeof(Value)) != 0) return false;
+        offset = first.nextOffset;
+    }
+    return true;
+}
+
+bool SameFields(const std::vector<MeshField>& left, const std::vector<MeshField>& right)
+{
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (left[index].name != right[index].name
+            || left[index].componentCount != right[index].componentCount
+            || left[index].activeRoles != right[index].activeRoles
+            || !SameArray(left[index].values, right[index].values)) return false;
+    }
+    return true;
+}
+
+bool SameDisplay(vtkPolyData* left, vtkPolyData* right)
+{
+    if (!left || !right || left->GetNumberOfPoints() != right->GetNumberOfPoints()
+        || left->GetNumberOfCells() != right->GetNumberOfCells()) return false;
+    auto* leftPoints = left->GetPoints() ? left->GetPoints()->GetData() : nullptr;
+    auto* rightPoints = right->GetPoints() ? right->GetPoints()->GetData() : nullptr;
+    if (!leftPoints || !rightPoints
+        || leftPoints->GetNumberOfTuples() != rightPoints->GetNumberOfTuples()
+        || leftPoints->GetNumberOfComponents() != rightPoints->GetNumberOfComponents()) return false;
+    for (vtkIdType tuple = 0; tuple < leftPoints->GetNumberOfTuples(); ++tuple) {
+        for (int component = 0; component < leftPoints->GetNumberOfComponents(); ++component) {
+            const double first = leftPoints->GetComponent(tuple, component);
+            const double second = rightPoints->GetComponent(tuple, component);
+            if (std::memcmp(&first, &second, sizeof(double)) != 0) return false;
+        }
+    }
+    auto* leftCells = left->GetPolys();
+    auto* rightCells = right->GetPolys();
+    if (!leftCells || !rightCells) return leftCells == rightCells;
+    auto* leftOffsets = leftCells->GetOffsetsArray();
+    auto* rightOffsets = rightCells->GetOffsetsArray();
+    auto* leftIds = leftCells->GetConnectivityArray();
+    auto* rightIds = rightCells->GetConnectivityArray();
+    if (!leftOffsets || !rightOffsets || !leftIds || !rightIds) return false;
+    if (leftOffsets->GetNumberOfTuples() != rightOffsets->GetNumberOfTuples()
+        || leftIds->GetNumberOfTuples() != rightIds->GetNumberOfTuples()) return false;
+    for (vtkIdType index = 0; index < leftOffsets->GetNumberOfTuples(); ++index) {
+        if (leftOffsets->GetComponent(index, 0) != rightOffsets->GetComponent(index, 0)) return false;
+    }
+    for (vtkIdType index = 0; index < leftIds->GetNumberOfTuples(); ++index) {
+        if (leftIds->GetComponent(index, 0) != rightIds->GetComponent(index, 0)) return false;
+    }
+    return true;
+}
+
+void TestPreparedGeometryPathsAgree(Checks& checks)
+{
+    auto result = Build(BuildPlane(), GetParams());
+    checks.Get(result.status == SurfaceResultStatus::Succeeded,
+        "prepared geometry source succeeds");
+    if (result.status != SurfaceResultStatus::Succeeded) return;
+    const SurfaceCancelCheck none = [] { return false; };
+    // 预算 0 强制惰性路径；无预算走融合物化路径，两条路径必须逐位一致。
+    const auto lazy = PrepareSurfaceGeometry(result, "RAS", true, none, {}, WorkLimit(0));
+    const auto materialized = PrepareSurfaceGeometry(result, "RAS", true, none, {}, WorkLimit());
+    checks.Get(lazy && lazy->mesh && lazy->display, "lazy prepared geometry is available");
+    checks.Get(materialized && materialized->mesh && materialized->display,
+        "materialized prepared geometry is available");
+    if (!lazy || !lazy->mesh || !lazy->display
+        || !materialized || !materialized->mesh || !materialized->display) return;
+    checks.Get(SameArray(lazy->mesh->GetPointValues(), materialized->mesh->GetPointValues()),
+        "prepared point coordinates are bit-identical");
+    checks.Get(SameArray(lazy->mesh->GetTriangleIndices(), materialized->mesh->GetTriangleIndices()),
+        "prepared triangle indices are bit-identical");
+    checks.Get(SameFields(lazy->mesh->GetPointFields(), materialized->mesh->GetPointFields()),
+        "prepared point fields are bit-identical");
+    checks.Get(SameFields(lazy->mesh->GetCellFields(), materialized->mesh->GetCellFields()),
+        "prepared cell fields are bit-identical");
+    checks.Get(SameDisplay(lazy->display, materialized->display),
+        "prepared display polydata is bit-identical");
+}
+
 } // namespace
 
 int GetSurfaceGeometryFailCount()
@@ -491,5 +588,6 @@ int GetSurfaceGeometryFailCount()
     TestComponentSelection(checks);
     TestRoiAndInvalidGeometry(checks);
     TestDirectionExtentAndDeterminism(checks);
+    TestPreparedGeometryPathsAgree(checks);
     return checks.failureCount;
 }

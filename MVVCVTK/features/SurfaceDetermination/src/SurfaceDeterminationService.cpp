@@ -324,7 +324,7 @@ void SurfaceDeterminationService::WorkerLoop() noexcept
                     const auto* image=dynamic_cast<const ImageGrid3DPayload*>(job.source->data->payload.get());
                     complete.result.prepared=image?PrepareSurfaceGeometry(complete.result,image->GetGeometry().coordinateFrame,
                         job.params.componentSelection==SurfaceComponentSelection::All && !job.params.analysisRoi && job.params.minimumObjectVoxels<=1,
-                        [cancel=job.isCancelled]{return cancel->load();},job.inputs.parentStorage):nullptr;
+                        [cancel=job.isCancelled]{return cancel->load();},job.inputs.parentStorage,job.maxWorkingBytes):nullptr;
                     if(!complete.result.prepared){
                         if(job.isCancelled->load())complete=BuildCancelled(job);
                         else {complete.result.status=SurfaceResultStatus::Failed;complete.result.failureReason=SurfaceFailureReason::InvalidGeometry;complete.result.message="Surface storage preparation failed.";}

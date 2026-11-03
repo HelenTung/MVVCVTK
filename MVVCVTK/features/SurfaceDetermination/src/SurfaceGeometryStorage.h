@@ -4,6 +4,11 @@
 #include "PagedArray.h"
 #include "MeshVtkStorage.h"
 
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <vector>
+
 struct SurfacePreparedGeometry final {
     MeshReadArray<SurfacePointRecord> points;
     MeshReadArray<std::uint32_t> triangles;
@@ -39,9 +44,147 @@ inline vtkSmartPointer<vtkPolyData> BuildSurfaceObjectDisplay(
     return mesh?MeshVtkStorage::Build(*mesh,cancelled):nullptr;
 }
 
+namespace SurfacePrepDetail {
+inline bool AddBytes(std::size_t count,std::size_t bytesPerItem,std::size_t& total)
+{
+    if(bytesPerItem && count>(std::numeric_limits<std::size_t>::max()-total)/bytesPerItem)return false;
+    total+=count*bytesPerItem;return true;
+}
+// 物化峰值：坐标 3×double/点、9 个点属性合计 11×double/点、拓扑 3 个索引/三角形、
+// qualification 1×double/三角形；再加 display 构建时 VTK 的坐标、连接与偏移。
+inline bool GetMaterializeBytes(std::size_t pointCount,std::size_t triangleIndexCount,std::size_t validityCount,std::size_t& required)
+{
+    required=0;
+    return AddBytes(pointCount,3*sizeof(double),required)
+        && AddBytes(pointCount,11*sizeof(double),required)
+        && AddBytes(triangleIndexCount,sizeof(std::uint64_t),required)
+        && AddBytes(validityCount,sizeof(double),required)
+        && AddBytes(pointCount,3*sizeof(double),required)
+        && AddBytes(triangleIndexCount,sizeof(std::int64_t),required)
+        && AddBytes(triangleIndexCount/3+1,sizeof(std::int64_t),required);
+}
+struct PreparedMeshInputs final {
+    MeshReadArray<double> points;
+    MeshReadArray<std::uint64_t> triangles;
+    std::vector<MeshField> fields;
+    MeshReadArray<double> validity;
+};
+// 惰性路径：与改动前完全一致的 ConvertMeshArray 组合，作为预算不足/分配失败的回退。
+inline void BuildPreparedInputsLazy(const SurfacePreparedGeometry& stored,SurfaceDeterminationMethod method,bool completeBoundary,PreparedMeshInputs& inputs)
+{
+    inputs.points=ConvertMeshArray<double>(stored.points,3,[](const auto& point,std::size_t c){return point.positionModel[c];});
+    inputs.triangles=ConvertMeshArray<std::uint64_t>(stored.triangles,1,[](auto value,std::size_t){return std::uint64_t(value);});
+    const auto normalLength=[](const SurfacePointRecord& point){double length=0;for(auto v:point.normalModel)length+=static_cast<double>(v)*v;return std::sqrt(length);};
+    const auto quality=[normalLength](const SurfacePointRecord& point){
+        const auto length=normalLength(point);
+        return std::isfinite(point.fitResidual) && std::isfinite(point.validSupportRatio)
+            && std::isfinite(point.estimatedLocalizationSigma) && std::isfinite(length) && length>1e-12
+            && point.fitResidual>=0 && point.validSupportRatio>0 && point.validSupportRatio<=1 && point.estimatedLocalizationSigma>=0;
+    };
+    inputs.fields={
+        {"measurement.valid",1,ConvertMeshArray<double>(stored.points,1,[method](const auto& p,std::size_t){return SurfaceContract::GetPointValid(p,method)?1.0:0.0;})},
+        {"measurement.fit-residual",1,ConvertMeshArray<double>(stored.points,1,[quality](const auto& p,std::size_t){return quality(p)?double(p.fitResidual):0.0;})},
+        {"measurement.support-ratio",1,ConvertMeshArray<double>(stored.points,1,[quality](const auto& p,std::size_t){return quality(p)?double(p.validSupportRatio):0.0;})},
+        {"measurement.localization-sigma",1,ConvertMeshArray<double>(stored.points,1,[quality](const auto& p,std::size_t){return quality(p)?double(p.estimatedLocalizationSigma):0.0;})},
+        {"measurement.normal",3,ConvertMeshArray<double>(stored.points,3,[quality,normalLength](const auto& p,std::size_t c){return quality(p)?p.normalModel[c]/normalLength(p):0.0;})},
+        {"measurement.boundary-complete",1,ConvertMeshArray<double>(stored.points,1,[completeBoundary](const auto&,std::size_t){return completeBoundary?1.0:0.0;})},
+        {"measurement.flags",1,ConvertMeshArray<double>(stored.points,1,[](const auto& p,std::size_t){return double(static_cast<std::uint32_t>(p.flags));})},
+        {"surface.interface-index",1,ConvertMeshArray<double>(stored.points,1,[](const auto& p,std::size_t){return double(p.interfaceIndex);})},
+        {"surface.override-index",1,ConvertMeshArray<double>(stored.points,1,[](const auto& p,std::size_t){return double(p.overrideIndex);})}
+    };
+    inputs.validity=ConvertMeshArray<double>(stored.validity,1,[](auto value,std::size_t){if(value>1)throw std::runtime_error("Invalid surface qualification.");return double(value);});
+}
+// 融合单趟：顺序分块读出点记录后一次算齐坐标与 9 个属性；公式、判定与除法
+// 表达式与原逐字段实现一致。取消返回 false；读取/计数错误保持原有异常语义。
+inline bool BuildPreparedInputsMaterialized(const SurfacePreparedGeometry& stored,SurfaceDeterminationMethod method,bool completeBoundary,const SurfaceCancelCheck& cancelled,PreparedMeshInputs& inputs)
+{
+    const std::size_t pointCount=stored.points.size();
+    const std::size_t triangleIndexCount=stored.triangles.size();
+    const std::size_t validityCount=stored.validity.size();
+    if(triangleIndexCount%3)throw std::runtime_error("Surface triangle index count is invalid.");
+    if(pointCount>std::numeric_limits<std::size_t>::max()/3)throw std::length_error("Surface point count overflows.");
+    std::vector<double> positions(pointCount*3);
+    std::vector<double> validField(pointCount),fitField(pointCount),supportField(pointCount),sigmaField(pointCount);
+    std::vector<double> normalField(pointCount*3),boundaryField(pointCount),flagsField(pointCount);
+    std::vector<double> interfaceField(pointCount),overrideField(pointCount);
+    const auto normalLength=[](const SurfacePointRecord& point){double length=0;for(auto v:point.normalModel)length+=static_cast<double>(v)*v;return std::sqrt(length);};
+    std::size_t index=0;
+    for(std::size_t offset=0;offset<pointCount;){
+        auto chunk=stored.points.GetChunk(offset,65536/sizeof(SurfacePointRecord)+1,cancelled);
+        if(chunk.error==MeshReadError::Cancelled || (cancelled && cancelled()))return false;
+        if(chunk.error!=MeshReadError::None || chunk.values.empty())throw std::runtime_error("Converted mesh source read failed.");
+        for(const auto& p:chunk.values){
+            if(index>=pointCount)throw std::runtime_error("Surface point count changed during preparation.");
+            positions[index*3]=p.positionModel[0];positions[index*3+1]=p.positionModel[1];positions[index*3+2]=p.positionModel[2];
+            validField[index]=SurfaceContract::GetPointValid(p,method)?1.0:0.0;
+            const auto length=normalLength(p);
+            const bool quality=std::isfinite(p.fitResidual) && std::isfinite(p.validSupportRatio)
+                && std::isfinite(p.estimatedLocalizationSigma) && std::isfinite(length) && length>1e-12
+                && p.fitResidual>=0 && p.validSupportRatio>0 && p.validSupportRatio<=1 && p.estimatedLocalizationSigma>=0;
+            fitField[index]=quality?double(p.fitResidual):0.0;
+            supportField[index]=quality?double(p.validSupportRatio):0.0;
+            sigmaField[index]=quality?double(p.estimatedLocalizationSigma):0.0;
+            normalField[index*3]=quality?p.normalModel[0]/length:0.0;
+            normalField[index*3+1]=quality?p.normalModel[1]/length:0.0;
+            normalField[index*3+2]=quality?p.normalModel[2]/length:0.0;
+            boundaryField[index]=completeBoundary?1.0:0.0;
+            flagsField[index]=double(static_cast<std::uint32_t>(p.flags));
+            interfaceField[index]=double(p.interfaceIndex);
+            overrideField[index]=double(p.overrideIndex);
+            ++index;
+        }
+        offset=chunk.nextOffset;
+    }
+    if(index!=pointCount)throw std::runtime_error("Surface point read count mismatch.");
+    std::vector<std::uint64_t> triangles(triangleIndexCount);
+    {
+        std::size_t out=0;
+        for(std::size_t offset=0;offset<triangleIndexCount;){
+            auto chunk=stored.triangles.GetChunk(offset,65536,cancelled);
+            if(chunk.error==MeshReadError::Cancelled || (cancelled && cancelled()))return false;
+            if(chunk.error!=MeshReadError::None || chunk.values.empty())throw std::runtime_error("Converted mesh source read failed.");
+            for(auto value:chunk.values){if(out>=triangles.size())throw std::runtime_error("Surface triangle count changed during preparation.");triangles[out++]=std::uint64_t(value);}
+            offset=chunk.nextOffset;
+        }
+        if(out!=triangleIndexCount)throw std::runtime_error("Surface triangle read count mismatch.");
+    }
+    std::vector<double> validity(validityCount);
+    {
+        std::size_t out=0;
+        for(std::size_t offset=0;offset<validityCount;){
+            auto chunk=stored.validity.GetChunk(offset,65536,cancelled);
+            if(chunk.error==MeshReadError::Cancelled || (cancelled && cancelled()))return false;
+            if(chunk.error!=MeshReadError::None || chunk.values.empty())throw std::runtime_error("Converted mesh source read failed.");
+            for(auto value:chunk.values){
+                if(value>1)throw std::runtime_error("Invalid surface qualification.");
+                if(out>=validity.size())throw std::runtime_error("Surface qualification count changed during preparation.");
+                validity[out++]=double(value);
+            }
+            offset=chunk.nextOffset;
+        }
+        if(out!=validityCount)throw std::runtime_error("Surface qualification read count mismatch.");
+    }
+    inputs.points=MeshReadArray<double>(std::move(positions));
+    inputs.triangles=MeshReadArray<std::uint64_t>(std::move(triangles));
+    inputs.fields={
+        {"measurement.valid",1,MeshReadArray<double>(std::move(validField))},
+        {"measurement.fit-residual",1,MeshReadArray<double>(std::move(fitField))},
+        {"measurement.support-ratio",1,MeshReadArray<double>(std::move(supportField))},
+        {"measurement.localization-sigma",1,MeshReadArray<double>(std::move(sigmaField))},
+        {"measurement.normal",3,MeshReadArray<double>(std::move(normalField))},
+        {"measurement.boundary-complete",1,MeshReadArray<double>(std::move(boundaryField))},
+        {"measurement.flags",1,MeshReadArray<double>(std::move(flagsField))},
+        {"surface.interface-index",1,MeshReadArray<double>(std::move(interfaceField))},
+        {"surface.override-index",1,MeshReadArray<double>(std::move(overrideField))}
+    };
+    inputs.validity=MeshReadArray<double>(std::move(validity));
+    return true;
+}
+} // namespace SurfacePrepDetail
+
 inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
     SurfaceAlgorithmResult& result,const std::string& frame,bool completeBoundary,const SurfaceCancelCheck& cancelled,
-    const std::shared_ptr<const SurfacePreparedGeometry>& parent={})
+    const std::shared_ptr<const SurfacePreparedGeometry>& parent={},const WorkLimit& materializeBudget={})
 {
     if(cancelled && cancelled())return {};
     auto stored=std::make_shared<SurfacePreparedGeometry>();
@@ -50,31 +193,24 @@ inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
     stored->selection=result.selection.GetReadSnapshot();
     if(parent){stored->mesh=parent->mesh;stored->display=parent->display;}
     else {
-    const auto points=ConvertMeshArray<double>(stored->points,3,[](const auto& point,std::size_t c){return point.positionModel[c];});
-    const auto triangles=ConvertMeshArray<std::uint64_t>(stored->triangles,1,[](auto value,std::size_t){return std::uint64_t(value);});
-    const auto method=result.method;
-    const auto normalLength=[](const SurfacePointRecord& point){double length=0;for(auto v:point.normalModel)length+=static_cast<double>(v)*v;return std::sqrt(length);};
-    const auto quality=[normalLength](const SurfacePointRecord& point){
-        const auto length=normalLength(point);
-        return std::isfinite(point.fitResidual) && std::isfinite(point.validSupportRatio)
-            && std::isfinite(point.estimatedLocalizationSigma) && std::isfinite(length) && length>1e-12
-            && point.fitResidual>=0 && point.validSupportRatio>0 && point.validSupportRatio<=1 && point.estimatedLocalizationSigma>=0;
-    };
-    std::vector<MeshField> fields{
-        {"measurement.valid",1,ConvertMeshArray<double>(stored->points,1,[method](const auto& p,std::size_t){return SurfaceContract::GetPointValid(p,method)?1.0:0.0;})},
-        {"measurement.fit-residual",1,ConvertMeshArray<double>(stored->points,1,[quality](const auto& p,std::size_t){return quality(p)?double(p.fitResidual):0.0;})},
-        {"measurement.support-ratio",1,ConvertMeshArray<double>(stored->points,1,[quality](const auto& p,std::size_t){return quality(p)?double(p.validSupportRatio):0.0;})},
-        {"measurement.localization-sigma",1,ConvertMeshArray<double>(stored->points,1,[quality](const auto& p,std::size_t){return quality(p)?double(p.estimatedLocalizationSigma):0.0;})},
-        {"measurement.normal",3,ConvertMeshArray<double>(stored->points,3,[quality,normalLength](const auto& p,std::size_t c){return quality(p)?p.normalModel[c]/normalLength(p):0.0;})},
-        {"measurement.boundary-complete",1,ConvertMeshArray<double>(stored->points,1,[completeBoundary](const auto&,std::size_t){return completeBoundary?1.0:0.0;})},
-        {"measurement.flags",1,ConvertMeshArray<double>(stored->points,1,[](const auto& p,std::size_t){return double(static_cast<std::uint32_t>(p.flags));})},
-        {"surface.interface-index",1,ConvertMeshArray<double>(stored->points,1,[](const auto& p,std::size_t){return double(p.interfaceIndex);})},
-        {"surface.override-index",1,ConvertMeshArray<double>(stored->points,1,[](const auto& p,std::size_t){return double(p.overrideIndex);})}
-    };
-    const auto validity=ConvertMeshArray<double>(stored->validity,1,[](auto value,std::size_t){if(value>1)throw std::runtime_error("Invalid surface qualification.");return double(value);});
-    stored->mesh=MeshPayloadBuilder::Build(points,triangles,std::move(fields),frame,{{"measurement.valid",1,validity,0}},cancelled);
+    SurfacePrepDetail::PreparedMeshInputs inputs;
+    std::size_t required=0;
+    const bool canMaterialize = SurfacePrepDetail::GetMaterializeBytes(
+            stored->points.size(),stored->triangles.size(),stored->validity.size(),required)
+        && (!materializeBudget.GetValue() || required<=*materializeBudget.GetValue());
+    bool isMaterialized=canMaterialize;
+    if(canMaterialize){
+        try {
+            if(!SurfacePrepDetail::BuildPreparedInputsMaterialized(*stored,result.method,completeBoundary,cancelled,inputs))return {};
+        }
+        catch(const std::bad_alloc&){isMaterialized=false;inputs=SurfacePrepDetail::PreparedMeshInputs{};}
+        catch(const std::length_error&){isMaterialized=false;inputs=SurfacePrepDetail::PreparedMeshInputs{};}
+    }
+    // 预算不足或物化分配失败时退回与改动前一致的惰性路径，不改变可完成性。
+    if(!isMaterialized)SurfacePrepDetail::BuildPreparedInputsLazy(*stored,result.method,completeBoundary,inputs);
+    stored->mesh=MeshPayloadBuilder::Build(std::move(inputs.points),std::move(inputs.triangles),std::move(inputs.fields),frame,{{"measurement.valid",1,std::move(inputs.validity),0}},cancelled);
     if(!stored->mesh || (cancelled && cancelled()))return {};
-    stored->display=MeshVtkStorage::Build(points,triangles,{}, {},cancelled);
+    stored->display=MeshVtkStorage::Build(stored->mesh->GetPointValues(),stored->mesh->GetTriangleIndices(),{}, {},cancelled);
     if(!stored->display)return {};
     }
     if(result.resolvedParams.analysisRoi){
