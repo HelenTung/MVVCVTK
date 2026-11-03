@@ -822,6 +822,7 @@ int main(int argc, char* argv[])
     parser.addOption({"cold-preview-shape", "冷启动首次预览的形状（测试钩子）", "shape", "Box"});
     parser.addOption({"part-batches", "零件/孔隙批次收纳证据（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"volume-shot", "整卷体渲染静止帧截图（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"transfer-probe", "传递函数 Auto/手动语义取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"grab-window", "截图只抓窗口自身绘制（测试钩子；无原生视窗时需要）"});
     parser.addOption({"screenshot-focus", "截图前把该 objectName 滚动到参数区可见位置（测试钩子）", "name"});
     parser.addOption({"interact", "截图前模拟一次交互（测试钩子：slice-layer/slice-invalid/iso-outside/pose-edit）", "name"});
@@ -891,6 +892,7 @@ int main(int argc, char* argv[])
         const auto coldPreviewShape = parser.value("cold-preview-shape");
         const auto partBatches = parser.value("part-batches");
         const auto volumeShot = parser.value("volume-shot");
+        const auto transferProbe = parser.value("transfer-probe");
         bool longSecondsValid = false;
         const int longBenchSeconds = std::max(1, parser.value("long-bench-seconds").toInt(&longSecondsValid));
         bool longWheelValid = false;
@@ -937,7 +939,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, renderBench, renderBenchMoves, previewRepeats, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, coldPreview, coldPreviewShape, partBatches, volumeShot, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, renderBench, renderBenchMoves, previewRepeats, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, coldPreview, coldPreviewShape, partBatches, volumeShot, transferProbe, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
@@ -946,7 +948,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !roiShapes.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !transferProbe.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -970,6 +972,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!longBench.isEmpty()) RunLongBench(window, longBench, longBenchSeconds, longWheelSeconds);
                         else if (!sliceWheelBench.isEmpty()) window.RunSliceWheelBench(sliceWheelBench);
                         else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
+                        else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe);
                         else if (!layoutProbe.isEmpty()) window.ProbeCropLayout(layoutProbe);
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
                         std::cout << "CHAIN_DONE_WAIT" << std::endl;

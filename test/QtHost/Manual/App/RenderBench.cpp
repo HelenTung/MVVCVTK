@@ -1175,6 +1175,90 @@ void RunVolumeShot(TestWindow& window, const QString& outputDir)
     context.Note("VOLUME SHOT DONE");
 }
 
+// 传递函数 Auto/手动语义取证：先切体渲染记录自动节点，再手动把最低节点移到
+// 噪声带内，随后重新加载同一数据、换一份数据，逐阶段记录实际生效的节点。
+void RunTransferProbe(TestWindow& window, const QString& outputDir)
+{
+    const auto stallWatch = BeginUiStallWatch(&window);
+    BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
+    context.stallWatch = stallWatch;
+    QDir().mkpath(outputDir);
+    const auto viewPanel = window.GetModule("View");
+    if (!viewPanel) return;
+
+    const auto describe = [&window, &context](const QString& phase) {
+        const auto state = window.GetSession()
+            ? window.GetSession()->GetRenderViewState({"primary-3d"})
+            : std::optional<HostRenderViewState>{};
+        if (!state) {
+            context.Note("TRANSFER " + phase + " state=missing");
+            return std::optional<HostRenderViewState>{};
+        }
+        QStringList nodes;
+        for (const auto& node : state->volumeTransferFunction.opacityNodes) {
+            nodes << QString("%1:%2")
+                .arg(QString::number(node.scalar, 'g', 8),
+                    QString::number(node.opacity, 'g', 4));
+        }
+        context.Note(QString("TRANSFER %1 nodes=%2")
+            .arg(phase, nodes.join(",")));
+        return state;
+    };
+
+    ActionState modeAction;
+    SendAction(viewPanel, "Set",
+        QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}},
+        modeAction, 120000);
+    context.WaitIdle(120000);
+    const auto autoState = describe("auto");
+
+    if (!autoState || autoState->volumeTransferFunction.opacityNodes.size() < 2) {
+        context.Note("TRANSFER manual-sent skipped=no-nodes");
+        context.Note("TRANSFER PROBE DONE");
+        return;
+    }
+    QJsonArray colorNodes;
+    for (const auto& node : autoState->volumeTransferFunction.colorNodes) {
+        colorNodes.append(QJsonArray{node.scalar, node.r, node.g, node.b});
+    }
+    QJsonArray opacityNodes;
+    const auto& observed = autoState->volumeTransferFunction.opacityNodes;
+    const double manualScalar = observed[0].scalar
+        + 0.5 * (observed[1].scalar - observed[0].scalar);
+    for (std::size_t index = 0; index < observed.size(); ++index) {
+        const double scalar = index == 0 ? manualScalar : observed[index].scalar;
+        const double opacity = index == 0 ? 0.0 : observed[index].opacity;
+        opacityNodes.append(QJsonArray{scalar, opacity});
+    }
+    ActionState manualAction;
+    const bool isManualSent = SendAction(viewPanel, "Set",
+        QJsonObject{
+            {"viewId", "primary-3d"},
+            {"transfer", QJsonObject{{"colorNodes", colorNodes},
+                {"opacityNodes", opacityNodes}}}},
+        manualAction, 120000);
+    context.Note(QString("TRANSFER manual-sent ok=%1 status=%2 target=%3")
+        .arg(isManualSent ? 1 : 0).arg(manualAction.status)
+        .arg(QString::number(manualScalar, 'g', 8)));
+    context.WaitIdle(120000);
+    describe("manual");
+
+    // 同一数据重新加载：模拟晚到的自动默认值重新提交。
+    window.OpenRaw("E:/ctdata/paper/temp/runs/repo0905_bottle/bottle_f32.raw",
+        QJsonArray{384, 380, 741}, QJsonArray{0.2, 0.2, 0.2});
+    Pump(3000);
+    context.WaitIdle(300000);
+    describe("reload-same");
+
+    // 换数据：手动传递函数是否保留还是回到新数据的自动值。
+    window.OpenRaw("E:/feature-qt/test-data/wrench-sub-f32-150x150x275.raw",
+        QJsonArray{150, 150, 275}, QJsonArray{0.19, 0.19, 0.19});
+    Pump(3000);
+    context.WaitIdle(300000);
+    describe("data-change");
+    context.Note("TRANSFER PROBE DONE");
+}
+
 void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds, int wheelSeconds)
 {
     const auto stallWatch = BeginUiStallWatch(&window);

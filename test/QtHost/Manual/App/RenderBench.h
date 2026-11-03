@@ -26,4 +26,6 @@ void RunColdPreview(TestWindow& window, const QString& outputDir, const QString&
 
 // 体渲染静止帧取证：整卷切到体渲染、等静止帧收口后按默认相机截取 3D 视图。
 void RunVolumeShot(TestWindow& window, const QString& outputDir);
+// 传递函数 Auto/手动语义取证：手动调最低节点后重新加载同一数据与换数据。
+void RunTransferProbe(TestWindow& window, const QString& outputDir);
 }
