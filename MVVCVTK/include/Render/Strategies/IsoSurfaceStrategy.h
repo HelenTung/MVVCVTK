@@ -5,6 +5,7 @@
 #include <vtkActor.h>
 #include <vtkPolyData.h>
 #include <vtkRenderer.h>
+#include <vtkWeakPointer.h>
 #include <vtkType.h>
 
 #include <array>
@@ -28,6 +29,7 @@ public:
     void SetInputMask(
         vtkSmartPointer<vtkImageData> validityMask) override;
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer);
+    void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
     bool SetVisualState(
         const RenderParams& params,
         UpdateFlags flags) override;
@@ -101,4 +103,7 @@ private:
     VolumeQuality m_appliedQuality = VolumeQuality::Auto;
     RenderInteractionPhase m_interactionPhase =
         RenderInteractionPhase::Still;
+    // 交互期临时减少深度剥离层数以控制半透明帧时间；静止后恢复完整质量。
+    vtkWeakPointer<vtkRenderer> m_renderer;
+    void SetInteractionPeeling(bool isInteracting);
 };

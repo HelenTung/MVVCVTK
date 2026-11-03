@@ -769,7 +769,27 @@ unsigned int IsoSurfaceStrategy::GetCpuThreadCount() const noexcept
 void IsoSurfaceStrategy::AttachRenderer(
     vtkSmartPointer<vtkRenderer> renderer)
 {
+    m_renderer = renderer;
     BaseVisualStrategy::AttachRenderer(renderer);
+}
+
+void IsoSurfaceStrategy::SetInteractionPeeling(const bool isInteracting)
+{
+    auto* renderer = m_renderer.GetPointer();
+    if (!renderer || !renderer->GetUseDepthPeeling()) return;
+    // 半透明等值面每层剥离都要再栅格化整个网格；交互期降到两层，
+    // 静止后恢复四层。只改剥离层数，不关闭深度剥离、不改几何或透明度。
+    renderer->SetMaximumNumberOfPeels(isInteracting ? 2 : 4);
+    renderer->SetOcclusionRatio(isInteracting ? 0.5 : 0.0);
+}
+
+void IsoSurfaceStrategy::DetachRenderer(
+    vtkSmartPointer<vtkRenderer> renderer)
+{
+    // 切走时恢复产品默认剥离层数，避免把交互档留在别的显示路径上。
+    SetInteractionPeeling(false);
+    m_renderer = nullptr;
+    BaseVisualStrategy::DetachRenderer(std::move(renderer));
 }
 
 bool IsoSurfaceStrategy::SetVisualState(
@@ -866,6 +886,10 @@ bool IsoSurfaceStrategy::SetVisualState(
                 || m_transition.stats.isPreview
                 ? RenderInteractionPhase::Settling
                 : RenderInteractionPhase::Still;
+    }
+    if (hasRenderRate) {
+        // 交互期只保留两层深度剥离，静止后恢复产品默认四层（静止画质不变）。
+        SetInteractionPeeling(nextPhase == RenderInteractionPhase::Interactive);
     }
     const bool needsFinalProduct = hasRenderRate
         && !params.isInteracting
