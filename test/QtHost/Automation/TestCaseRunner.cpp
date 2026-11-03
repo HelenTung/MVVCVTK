@@ -3668,10 +3668,16 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
             Check(file.open(QIODevice::WriteOnly|QIODevice::NewOnly)
                 &&file.write(reinterpret_cast<const char*>(values.data()),sizeof(values))==qint64(sizeof(values)),"capture guard writes its independent 4 cubed fixture");
             file.close();
-            GetComplete(window,Send(window,"Data","Load",{{"filePath",path},{"dimensions",QJsonArray{4,4,4}},
+            // Load 动作处理函数要求 valueType；该字段不在 SetParameterPatch 的表单模式里，
+            // 与手动测试台 OpenRaw 相同，先在面板上应用其余参数，再直接带上 valueType 发送。
+            auto* panel=window.GetModule("Data");
+            panel->SetParameterPatch("Load",{{"filePath",path},{"dimensions",QJsonArray{4,4,4}},
                 {"spacingLPS",QJsonArray{1.,1.,1.}},{"originLPS",QJsonArray{0.,0.,0.}},
                 {"directionLPS",QJsonArray{1.,0.,0.,0.,1.,0.,0.,0.,1.}},
-                {"datasetId",second?"capture-b":"capture-a"},{"sourceDigest",""},{"evidenceKind","synthetic-capture-guard"}}),"Succeeded",timeoutMs);
+                {"datasetId",second?"capture-b":"capture-a"},{"sourceDigest",""},{"evidenceKind","synthetic-capture-guard"}});
+            auto loadParams=panel->GetParameters();
+            loadParams["valueType"]="Float32";
+            GetComplete(window,panel->SendAction("Load",loadParams),"Succeeded",timeoutMs);
             return window.GetSession()->GetImageDescriptor()->dataRevision;
         };
         const auto first=load(false),second=load(true);
