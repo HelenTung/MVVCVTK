@@ -139,8 +139,10 @@ HostLoadRequest GetFeatureLoadRequest(const FeatureTestOptions& options, bool is
         sourceValueType = ImageValueType::Float32;
     else if (options.inputFormat == "uint16-le-xfastest")
         sourceValueType = ImageValueType::UInt16;
+    else if (options.inputFormat == "float16-le-xfastest")
+        sourceValueType = ImageValueType::Float16;
     else
-        throw std::invalid_argument("当前RAW入口仅支持 float32/uint16 单分量无头数据");
+        throw std::invalid_argument("当前RAW入口仅支持 float32/uint16/float16 单分量无头数据");
     if (options.datasetId.empty() || options.datasetId.size() > imageDatasetIdByteLimit)
         throw std::invalid_argument("真实输入需要有效dataset-id");
     if ((isAudit || !options.inputDigest.empty())

@@ -109,9 +109,9 @@ ProtoPageSpec BuildImportSpec()
     auto& input = AddGroup(spec.groups, {});
     // 参考实现：文件输入、选择…按钮、数据类型、字节序同属一个无标题分组。
     AddField(input, "import-file", "输入文件", "file", "", {}).placeholder = "选择或输入 RAW 数据文件";
-    // 宿主支持 float32/uint16 小端 X 最快；未实现的类型不展示。
+    // 宿主支持 float32/uint16/float16 小端 X 最快；未实现的类型不展示。
     Options(AddField(input, "import-value-type", "数据类型", "combo", "Float32"),
-        {{"Float32", "Float32"}, {"UInt16", "UInt16"}});
+        {{"Float32", "Float32"}, {"UInt16", "UInt16"}, {"Float16", "Float16"}});
     auto& order = AddField(input, "import-byte-order", "字节序", "modes", "LittleEndian");
     Options(order, {{"LittleEndian", "小端"}, {"BigEndian", "大端"}});
     order.columns = 2;

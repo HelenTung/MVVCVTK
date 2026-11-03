@@ -26,7 +26,10 @@ enum class ImageValueType : std::uint8_t {
     Int64,
     UInt64,
     Float32,
-    Float64
+    Float64,
+    // 仅用于声明源文件类型（ImageMetadata::sourceValueType）；加载后内部统一为 Float32，
+    // 载荷/算法不接受 Float16 作为存储类型。追加在末尾以保持既有枚举数值不变。
+    Float16
 };
 
 inline std::size_t GetImageValueBytes(
@@ -38,6 +41,7 @@ inline std::size_t GetImageValueBytes(
         return 1;
     case ImageValueType::Int16:
     case ImageValueType::UInt16:
+    case ImageValueType::Float16:
         return 2;
     case ImageValueType::Int32:
     case ImageValueType::UInt32:

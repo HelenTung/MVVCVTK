@@ -44,10 +44,10 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
             FeatureTestOptions options;
             const auto path = GetText(params, "filePath");
             if (!QFileInfo::exists(path)) throw std::invalid_argument("输入文件不存在");
-            QString format = GetText(params, "valueType");
-            if (format == "Float32") format = "float32-le-xfastest";
-            else if (format == "UInt16") format = "uint16-le-xfastest";
-            else if (format == "Float16") format = "float16-le-xfastest";
+            QString format = GetText(params, "valueType").trimmed().toLower();
+            if (format == "float32") format = "float32-le-xfastest";
+            else if (format == "uint16") format = "uint16-le-xfastest";
+            else if (format == "float16") format = "float16-le-xfastest";
             if (format.isEmpty()) format = "float32-le-xfastest";
             const int valueBytes = format.startsWith("uint16") || format.startsWith("float16") ? 2 : 4;
             options.inputPath = path.toUtf8().toStdString();

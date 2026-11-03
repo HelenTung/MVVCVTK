@@ -75,6 +75,42 @@ void CopyFlippedRow(unsigned char* target, const unsigned char* source, int widt
                 source + static_cast<std::size_t>(x)*pixelBytes,pixelBytes);
     }
 }
+// IEEE binary16 -> binary32 的精确映射（含 NaN 载荷、Inf、非规格数与 ±0）；
+// 65536 项查表在首次使用时构建，线程安全。仅用于 float16 源文件加载。
+float HalfBitsToFloat(std::uint16_t h)
+{
+    const std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1fu;
+    std::uint32_t mant = h & 0x03ffu;
+    std::uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            int e = -14;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; --e; }
+            mant &= 0x03ffu;
+            out = sign | (std::uint32_t(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float value = 0;
+    std::memcpy(&value, &out, sizeof value);
+    return value;
+}
+const float* GetHalfToFloatTable()
+{
+    static const std::vector<float> table = [] {
+        std::vector<float> values(65536);
+        for (std::size_t i = 0; i < values.size(); ++i)
+            values[i] = HalfBitsToFloat(static_cast<std::uint16_t>(i));
+        return values;
+    }();
+    return table.data();
+}
 }
 
 class BaseDataManager::Impl final {
@@ -763,6 +799,56 @@ public:
                 auto* out = dst + z * sliceSize;
                 for (std::size_t i = 0; i < sliceSize; ++i)
                     out[i] = static_cast<float>(begin[sliceSize - 1 - i]);
+            }
+            return !stopToken.GetIsStopped();
+        };
+        const auto workers = totalCount < 4U * 1024U * 1024U ? std::size_t{1}
+            : std::min({nz, std::size_t{4},
+                static_cast<std::size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+        std::vector<std::future<bool>> work;
+        for (std::size_t i = 1; i < workers; ++i)
+            work.push_back(std::async(std::launch::async, convert, nz * i / workers, nz * (i + 1) / workers));
+        bool isSucceeded = convert(0, nz / workers);
+        for (auto& task : work) isSucceeded = task.get() && isSucceeded;
+        return isSucceeded;
+    }
+
+    // float16 源：逐体素查表转 float32；翻转与分块同 uint16/float32 路径。
+    bool SetRasScalarsF16(
+        const std::uint16_t* src,
+        float* dst,
+        const int dims[3],
+        size_t availableCount,
+        const TaskStopToken& stopToken) const
+    {
+        const auto voxelCount = GetVoxelCount(dims);
+        if (!voxelCount) {
+            return false;
+        }
+        const size_t nx = static_cast<size_t>(dims[0]);
+        const size_t ny = static_cast<size_t>(dims[1]);
+        const size_t nz = static_cast<size_t>(dims[2]);
+        const size_t sliceSize = nx * ny;
+        const size_t totalCount = *voxelCount;
+        if (!dst || totalCount == 0 || availableCount > totalCount
+            || stopToken.GetIsStopped()) {
+            return false;
+        }
+        if (!src || availableCount == 0) {
+            std::fill(dst, dst + totalCount, 0.0f);
+            return !stopToken.GetIsStopped();
+        }
+        if (availableCount != totalCount) {
+            return false;
+        }
+        const float* const table = GetHalfToFloatTable();
+        const auto convert = [&](std::size_t first, std::size_t last) {
+            for (auto z = first; z < last; ++z) {
+                if (stopToken.GetIsStopped()) return false;
+                const auto* begin = src + z * sliceSize;
+                auto* out = dst + z * sliceSize;
+                for (std::size_t i = 0; i < sliceSize; ++i)
+                    out[i] = table[begin[sliceSize - 1 - i]];
             }
             return !stopToken.GetIsStopped();
         };
@@ -2419,10 +2505,11 @@ bool RawVolumeDataManager::SetDataLoaded(
         bytesPerVoxel = sizeof(float);
         break;
     case ImageValueType::UInt16:
+    case ImageValueType::Float16:
         bytesPerVoxel = sizeof(std::uint16_t);
         break;
     default:
-        return false; // RAW 只接受显式声明的 float32/uint16（float16 后续提交加入）。
+        return false; // RAW 只接受显式声明的 float32/uint16/float16。
     }
     const auto voxelCount = layout.GetVoxelCount();
     if (voxelCount == 0
@@ -2459,7 +2546,11 @@ bool RawVolumeDataManager::SetDataLoaded(
         || static_cast<std::uint64_t>(mmf.GetSize()) != expectedBytes) {
         return false;
     }
-    const bool isLoaded = sourceType == ImageValueType::UInt16
+    const bool isLoaded = sourceType == ImageValueType::Float16
+        ? m_impl->SetRasScalarsF16(
+            static_cast<const std::uint16_t*>(mmf.GetData()), dst,
+            rasDims, voxelCount, stopToken)
+        : sourceType == ImageValueType::UInt16
         ? m_impl->SetRasScalarsU16(
             static_cast<const std::uint16_t*>(mmf.GetData()), dst,
             rasDims, voxelCount, stopToken)
