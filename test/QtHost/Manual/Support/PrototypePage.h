@@ -3,6 +3,7 @@
 #include <QPointer>
 #include "Modules/ModulePanel.h"
 #include <array>
+#include <optional>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QHash>
@@ -25,6 +26,7 @@ class QToolButton;
 class QVBoxLayout;
 class QButtonGroup;
 class QHBoxLayout;
+struct HostRenderViewState;
 namespace Manual {
 class ModulePanel;
 // 字段类型沿用原型 layout-schema：text/combo/modes/vector/matrix/reference/label/button/check。
@@ -87,6 +89,11 @@ struct ProtoField {
     bool block = false;
     // 控件最大宽度（像素），0 表示铺满。
     int widthHint = 0;
+    // 统一联动：字段已应用值来源。为空表示不参与 Host 回填。
+    // 支持 view:<viewId|current>:<path>、input:<dims|spacing|origin|scalarRange>.<n>、observed:<dot.path>。
+    QString syncSource;
+    // 整数类数值框保留整数显示；其余数值统一固定 5 位小数。
+    bool isIntegerValue = false;
 };
 struct ProtoGroup {
     QString title;
@@ -138,6 +145,20 @@ public:
     QString GetPageId() const { return m_spec.id; }
     QString GetTitle() const { return m_spec.title; }
     void Refresh();
+    // 统一联动入口：Host 修订签名变化时，按 syncSource 把所有已映射字段回填为已应用值。
+    void SyncFromHost();
+    // 统一映射表：本页参与 Host 回填的字段（fieldId, source）。
+    QVector<QPair<QString, QString>> GetHostBindings() const;
+    // 刷新前同步本页几何/量程等 UI 配置（不写 Host 值）；页面尚未构建完成时返回 false。
+    bool PrepareHostSync();
+    // 已应用显示值（iso / window.0 / window.1）：刷新口与 3eda83fb 的默认值共用此唯一读取。
+    // 带视图实参的重载供一次刷新内复用同一视图快照，避免重复查询。
+    std::optional<double> GetAppliedDisplayValue(const QString& key) const;
+    std::optional<double> GetAppliedDisplayValue(const QString& key,
+        const std::optional<HostRenderViewState>& isoView,
+        const std::optional<HostRenderViewState>& windowView) const;
+    // 把 Host 原始值写入一个字段：控件只做显示投影，m_values 保存原始值。
+    void ApplyHostModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
     // 姿态页：仅编辑态允许改参数，确认/取消后回到禁用态。
@@ -243,6 +264,13 @@ private:
     // 数据派生初值随几何更新；用户编辑的字段保留其值。
     QString m_dataDefaultsSignature;
     QSet<QString> m_userEdited;
+    // 本轮编辑（自上次提交以来）的字段：只有用户真正改过才回发，失焦/回车/联动刷新不重发。
+    QSet<QString> m_dirtyFields;
+    // 滑杆/层号换算出的完整精度值；显示文本仍固定 5 位小数，提交时用这里的 double。
+    QHash<QString, double> m_exactValues;
+    // 统一联动：Host 修订签名与回填防回环标记。
+    QString m_hostSyncSignature;
+    bool m_syncingHost = false;
     void RefreshDataDefaults();
     // ROI 编辑/运算：目标选择、后端编辑会话与新建结果的业务顺序编号。
     QString m_roiEditTarget;

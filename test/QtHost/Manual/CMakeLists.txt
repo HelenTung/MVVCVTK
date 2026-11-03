@@ -1,8 +1,9 @@
 add_library(qt_feature_test_support STATIC
     App/TestWindow.cpp App/TestSession.cpp App/QtHostPump.cpp App/FeatureSetup.cpp App/TestWorkflow.cpp
+    App/SyncProbe.cpp
     App/PartBatchEvidence.cpp
     App/RenderBench.cpp App/RenderBench.h App/SurfaceBench.cpp App/SurfaceBench.h App/UiStallSampler.cpp App/UiStallSampler.h
-    App/PrototypePages.cpp Support/PrototypePage.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
+    App/PrototypePages.cpp Support/PrototypePage.cpp Support/HostFieldSync.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
     Support/TransferEditor.cpp Support/TransferEditor.h
     "${PROJECT_SOURCE_DIR}/test/Host/FeatureInput.cpp"
     Modules/ModulePanel.cpp Modules/ModuleBusiness.cpp Modules/DataTest.cpp Modules/ViewTest.cpp

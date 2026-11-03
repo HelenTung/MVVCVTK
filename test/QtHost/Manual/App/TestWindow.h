@@ -4,6 +4,7 @@
 #include "TestWorkflow.h"
 #include "QtHostPump.h"
 #include "Support/TestRecordWriter.h"
+#include "Support/HostFieldSync.h"
 #include "Modules/ModulePanel.h"
 #include <QMainWindow>
 #include <QLabel>
@@ -97,6 +98,8 @@ public:
     void RunRoiParamsShots(const QString& outputDir);
     // 测试钩子：核实对象适用性只按当前任务/运算输入解析，且档位不改写编辑目标形状。
     void RunRoiShapeResolution(const QString& outputDir);
+    // 测试钩子：统一联动探针（控件→Host→关联控件）。
+    void RunSyncProbe(const QString& outputDir);
     // 测试钩子：ROI 遮挡证据；内部/包裹盒 + 相机方位 + 三维呈现方式截图。
     void RunOcclusionEvidence(const QString& outputDir);
     bool IsStateReady() const { return m_stateReady; }
@@ -206,6 +209,8 @@ private:
     TestSession m_runtime;
     TestWorkflow m_workflow;
     TestRecordWriter m_records;
+    // 统一联动刷新口：一次快照/一次签名，按页面映射回填 Host 原始值。
+    HostFieldSync m_hostSync;
     QtHostPump m_pump;
     std::vector<View> m_views;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。

@@ -48,6 +48,15 @@ void Bind(QVector<ProtoGroup>& groups, const QString& id, const QString& action,
 {
     if (auto* field = FindField(groups, id)) Bind(*field, action, path, kind);
 }
+// 统一联动：字段的已应用值来源（view:/input:/observed:）。页面只加映射，不实现同步逻辑。
+void Sync(QVector<ProtoGroup>& groups, const QString& id, const QString& source)
+{
+    if (auto* field = FindField(groups, id)) field->syncSource = source;
+}
+void IntegerValue(QVector<ProtoGroup>& groups, const QString& id)
+{
+    if (auto* field = FindField(groups, id)) field->isIntegerValue = true;
+}
 void Disable(QVector<ProtoGroup>& groups, const QString& id, const QString& reason)
 {
     if (auto* field = FindField(groups, id)) {
@@ -128,6 +137,7 @@ ProtoPageSpec BuildImportSpec()
     auto& groups = spec.groups;
     Bind(groups, "import-file", "Load", "filePath");
     Bind(groups, "import-dimension", "Load", "dimensions", "numbers3");
+    IntegerValue(groups, "import-dimension");
     Bind(groups, "import-spacing", "Load", "spacingLPS", "numbers3");
     Bind(groups, "import-origin", "Load", "originLPS", "numbers3");
     Bind(groups, "import-direction", "Load", "directionLPS", "matrix");
@@ -261,6 +271,16 @@ ProtoPageSpec BuildDisplaySpec()
         field->bindAction = "Cursor";
         field->bindKind = "resetCursor";
     }
+    // 统一联动示例映射：显示页字段的已应用值从 Host 读回。
+    // 执行者15 可在此继续补全本页条目（ISO/WW/WC/切片/不透明度/传递函数）。
+    for (int index = 0; index < axes.size(); ++index)
+        Sync(groups, "display-slice-" + axes[index],
+            "view:current:cursorWorld." + QString::number(index));
+    Sync(groups, "display-iso", "applied:iso");
+    // 窗宽窗位是切片视图的灰度映射；三个切片视图提交同一值，读回取其一即可。
+    Sync(groups, "display-ww", "applied:window.0");
+    Sync(groups, "display-wc", "applied:window.1");
+    Sync(groups, "display-opacity", "view:current:material.opacity");
     return spec;
 }
 ProtoPageSpec BuildPoseSpec()
@@ -402,6 +422,11 @@ ProtoPageSpec BuildArtifactSpec()
     // 环中心留空时后端按数据截面中心自动估计，不作为必填门禁。
     run.tooltip = "参数须为有限数值；环中心留空时按数据截面中心自动估计。";
     run.when = WhenAny("artifact-methods", {"ring", "smooth"});
+    // 整数类控件：体素索引、迭代次数、分块深度不带小数。
+    IntegerValue(groups, "artifact-index");
+    IntegerValue(groups, "artifact-index-v");
+    IntegerValue(groups, "artifact-iterations");
+    IntegerValue(groups, "artifact-slab");
     return spec;
 }
 ProtoPageSpec BuildRoiSpec()
@@ -856,6 +881,10 @@ ProtoPageSpec BuildRoiSpec()
     applyDomain.when = WhenIs("roi-task", "edit");
     auto& present = AddFooter(spec.footer, "roi-present", "应用显示设置", true);
     present.when = WhenIs("roi-task", "display");
+    // 整数类控件：源索引切片、边界搜索迭代次数、裂纹索引框。
+    IntegerValue(groups, "roi-grow-slice");
+    IntegerValue(groups, "roi-adaptive-iterations");
+    IntegerValue(groups, "roi-crack-bounds");
     return spec;
 }
 ProtoPageSpec BuildCropSpec()
@@ -989,6 +1018,8 @@ ProtoPageSpec BuildSurfaceSpec()
     auto& run = AddFooter(spec.footer, "surface-run", "生成表面", true);
     run.action = "GlobalAutomatic";
     run.business = true;
+    // 整数类控件：最小封闭部分按体素计数。
+    IntegerValue(groups, "surface-minimum");
     return spec;
 }
 ProtoPageSpec BuildPartSpec()
@@ -1079,6 +1110,10 @@ ProtoPageSpec BuildPartSpec()
     cancel.action = "Discard";
     cancel.business = false;
     cancel.when = WhenIs("part-tabs", "edit");
+    // 整数类控件：最小体素数、最小连通块体素数、填充种子体素索引。
+    IntegerValue(groups, "part-minimum");
+    IntegerValue(groups, "part-island-min");
+    IntegerValue(groups, "part-fill-seed");
     return spec;
 }
 ProtoPageSpec BuildWallSpec()
@@ -1164,6 +1199,8 @@ ProtoPageSpec BuildWallSpec()
     evaluateButton.action = "SetEvaluation";
     evaluateButton.business = false;
     evaluateButton.when = WhenIs("wall-tabs", "evaluate");
+    // 整数类控件：直方图区间数。
+    IntegerValue(groups, "wall-bins");
     return spec;
 }
 ProtoPageSpec BuildGapSpec()
@@ -1276,6 +1313,8 @@ ProtoPageSpec BuildGapSpec()
     evaluateButton.action = "Evaluate";
     evaluateButton.business = false;
     evaluateButton.when = WhenIs("gap-tabs", "results");
+    // 整数类控件：孔隙编号。
+    IntegerValue(groups, "gap-defect");
     return spec;
 }
 ProtoPageSpec BuildAlignmentSpec()

@@ -2001,8 +2001,9 @@ void TestWindow::QueueObserve()
         UpdateInputIdentity();
         const TestTiming timing(m_records, "UI.ObserveAll");
         QElapsedTimer observeClock;observeClock.start();
+        const auto activePanel = ActivePage() ? ActivePage()->GetPanel() : nullptr;
         for (auto* panel : m_modules) {
-            const bool active = panel == m_pages->currentWidget();
+            const bool active = panel == activePanel;
             if (!active && !panel->GetHasPending() && !panel->observeInBackground) continue;
             const TestTiming moduleTiming(m_records, "Observe." + panel->GetName());
             if (active) panel->Observe(true);
@@ -2010,6 +2011,16 @@ void TestWindow::QueueObserve()
         }
         QElapsedTimer refreshClock;refreshClock.start();
         RefreshObjects();
+        // 统一联动：观察完成后，由统一刷新口按 Host 修订签名回填所有页面控件。
+        // 启动阶段页面尚未构建完成，等就绪后再接入刷新口。
+        if (m_isReady) {
+            // 第 1 步保持既有行为：只刷新当前页；第 3 步页面模型化后再扩到全部页面。
+            QVector<PrototypePage*> pages;
+            if (auto* page = ActivePage()) pages.append(page);
+            auto* syncPanel = ActivePanel();
+            if (!syncPanel) syncPanel = GetModule("View");
+            m_hostSync.Refresh(syncPanel, pages);
+        }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
     }, Qt::QueuedConnection);

@@ -11,6 +11,7 @@
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -20,6 +21,7 @@
 #include <QLabel>
 #include <QCursor>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
@@ -51,6 +53,14 @@ bool ToNumber(const QString& raw, double& value)
     bool ok = false;
     value = QLocale::c().toDouble(raw.trimmed(), &ok);
     return ok && std::isfinite(value);
+}
+// 页面数值框统一格式：普通数值固定 5 位小数；整数类控件保留整数。
+QString FormatFieldNumber(double value, bool integer)
+{
+    if (integer) return QString::number(qRound64(value));
+    if (!std::isfinite(value)) return QString();
+    const double rounded = std::round(value * 100000.0) / 100000.0;
+    return QString::number(qFuzzyIsNull(rounded) ? 0.0 : rounded, 'f', 5);
 }
 // 自动换行的流式布局：窄面板下按钮组按可用宽度换行，不再被水平截断。
 class FlowLayout final : public QLayout {
@@ -593,11 +603,18 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
 }
 void PrototypePage::SetVectorValue(const QString& fieldId, const QJsonArray& values)
 {
+    const auto isIntegerField = [this](const QString& id) {
+        for (const auto& group : m_spec.groups)
+            for (const auto& field : group.fields)
+                if (field.id == id) return field.isIntegerValue;
+        return false;
+    };
     m_building = true;
     for (auto& widgets : m_fields) {
         if (widgets.fieldId != fieldId) continue;
+        const bool integer = isIntegerField(fieldId);
         for (int index = 0; index < widgets.vector.size(); ++index)
-            widgets.vector[index]->setText(QString::number(values.at(index).toDouble(), 'g', 12));
+            widgets.vector[index]->setText(FormatFieldNumber(values.at(index).toDouble(), integer));
         m_values.insert(fieldId, values);
     }
     m_building = false;
@@ -879,7 +896,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             auto* edit = new QLineEdit(holder);
             edit->setObjectName(field.id);
             edit->setText(field.text);
-            edit->setMaximumWidth(126);
+            // 数值框宽度由内容与最小宽度决定，不再写死上限截断 5 位小数。
             double initial = 0.0;
             if (ToNumber(field.text, initial) && field.maximum > field.minimum) {
                 // 初值只定位滑块，不回写文本，避免精度量化改写参考实现的精确默认值。
@@ -913,11 +930,12 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 line->addWidget(edit);
                 column->addWidget(holder);
             }
-            connect(slider, &QSlider::valueChanged, this, [edit, slider](int position) {
+            const bool integerText = field.isIntegerValue;
+            connect(slider, &QSlider::valueChanged, this, [edit, slider, integerText](int position) {
                 const double minimum = slider->property("rangeMin").toDouble();
                 const double maximum = slider->property("rangeMax").toDouble();
                 if (maximum <= minimum) return;
-                const auto text = QString::number(minimum + position / 10000.0 * (maximum - minimum), 'g', 12);
+                const auto text = FormatFieldNumber(minimum + position / 10000.0 * (maximum - minimum), integerText);
                 if (edit->text() == text) return;
                 edit->setText(text);
             });
@@ -940,11 +958,10 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             edit->setObjectName(field.id);
             edit->setText(field.text);
             edit->setPlaceholderText("未载入");
-            edit->setMaximumWidth(96);
             auto* aux = new QLineEdit(holder);
             aux->setObjectName(field.id + "-aux");
             aux->setText(field.auxText);
-            aux->setMaximumWidth(56);
+            aux->setMaximumWidth(80);
             aux->setReadOnly(field.auxReadOnly);
             auto* suffix = new QLabel(holder);
             suffix->setObjectName(field.id + "-total");
@@ -959,6 +976,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 // 层号 1 基，世界位置 = 原点 + (层号-1)×间距×方向余弦。
                 connect(aux, &QLineEdit::editingFinished, this, [this, axis, aux] {
                     if (m_building) return;
+                    // 未真正改过层号（失焦/回车/联动回填）不重算，避免把显示值回写 Host。
+                    if (!m_dirtyFields.contains(m_sliceFieldIds[qBound(0, axis, 2)])) return;
                     bool ok = false;
                     const int index = aux->text().trimmed().toInt(&ok);
                     if (ok) { SetSliceIndex(axis, index); return; }
@@ -966,7 +985,9 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     if (state.valid) aux->setText(QString::number(qBound(1, index, state.count)));
                 });
                 connect(edit, &QLineEdit::editingFinished, this, [this, axis, edit] {
-                    if (!m_building) SetSliceWorld(axis, edit->text());
+                    if (m_building) return;
+                    if (!m_dirtyFields.contains(m_sliceFieldIds[qBound(0, axis, 2)])) return;
+                    SetSliceWorld(axis, edit->text());
                 });
             }
             connect(slider, &QSlider::valueChanged, this, [this, axis](int index) {
@@ -1059,11 +1080,12 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 }
                 column->addWidget(slider);
                 out.inputs.append(slider);
-                connect(slider, &QSlider::valueChanged, this, [edit, slider](int position) {
+                const bool integerText = field.isIntegerValue;
+                connect(slider, &QSlider::valueChanged, this, [edit, slider, integerText](int position) {
                     const double minimum = slider->property("rangeMin").toDouble();
                     const double maximum = slider->property("rangeMax").toDouble();
                     if (maximum <= minimum) return;
-                    const auto text = QString::number(minimum + position / 10000.0 * (maximum - minimum), 'g', 12);
+                    const auto text = FormatFieldNumber(minimum + position / 10000.0 * (maximum - minimum), integerText);
                     if (edit->text() == text) return;
                     edit->setText(text);
                 });
@@ -1273,9 +1295,14 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
     }
     if (field.type == "vector") {
         const auto values = value.toArray();
-        for (int index = 0; index < widgets.vector.size(); ++index)
+        for (int index = 0; index < widgets.vector.size(); ++index) {
             widgets.vector[index]->setText(values.at(index).isDouble()
-                ? QString::number(values[index].toDouble(), 'g', 12) : values.at(index).toString());
+                ? FormatFieldNumber(values[index].toDouble(), field.isIntegerValue) : values.at(index).toString());
+            // 数值完整显示：按当前文本给最小宽度并按需提示全值。
+            const auto text = widgets.vector[index]->text();
+            widgets.vector[index]->setMinimumWidth(qMin(140, widgets.vector[index]->fontMetrics().horizontalAdvance(text) + 18));
+            widgets.vector[index]->setToolTip(text);
+        }
         return;
     }
     if (field.type == "matrix") {
@@ -1285,7 +1312,7 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         // 4×4 姿态矩阵每行 4 项，3×3 方向矩阵每行 3 项。
         const int perRow = values.size() == 16 ? 4 : 3;
         for (int index = 0; index < values.size(); ++index) {
-            current.append(QString::number(values[index].toDouble(), 'g', 12));
+            current.append(FormatFieldNumber(values[index].toDouble(), field.isIntegerValue));
             if ((index + 1) % perRow == 0 || index + 1 == values.size()) {
                 rows.append(current.join(' '));
                 current.clear();
@@ -1295,23 +1322,49 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         return;
     }
     if (widgets.text) {
-        // 数值回填按 9 位有效数字，避免拖动后把双精度原样铺满输入框。
-        if (value.isDouble()) widgets.text->setText(QString::number(value.toDouble(), 'g', 9));
+        // 统一按字段格式回填：普通数值固定 5 位小数，整数类控件保留整数。
+        if (value.isDouble()) widgets.text->setText(FormatFieldNumber(value.toDouble(), field.isIntegerValue));
         else widgets.text->setText(value.isString() ? value.toString() : value.toVariant().toString());
+        widgets.text->setMinimumWidth(qMin(180, widgets.text->fontMetrics().horizontalAdvance(widgets.text->text()) + 20));
+        widgets.text->setToolTip(widgets.text->text());
     }
 }
 void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
 {
     // textEdited 只由用户输入产生，未失焦的手动输入也应跨数据切换保留。
     const auto edited = [this, id = field.id] {
-        if (!m_building) m_userEdited.insert(id);
+        if (m_building) return;
+        m_userEdited.insert(id);
+        // 只有用户真正改写过的字段才允许提交；联动回填不进入此集合。
+        m_dirtyFields.insert(id);
+        m_exactValues.remove(id);
     };
     if (widgets.text) connect(widgets.text, &QLineEdit::textEdited, this, edited);
+    // 数值/文本完整显示：宽度随内容增长，封顶避免撑破窄面板；悬停给出全值。
+    if (widgets.text) connect(widgets.text, &QLineEdit::textChanged, this, [edit = widgets.text](const QString& text) {
+        edit->setMinimumWidth(qMin(240, edit->fontMetrics().horizontalAdvance(text) + 20));
+        edit->setToolTip(text);
+    });
     if (widgets.aux) connect(widgets.aux, &QLineEdit::textEdited, this, edited);
     for (auto* edit : widgets.vector) connect(edit, &QLineEdit::textEdited, this, edited);
     const auto commit = [this, field, widgets] {
         if (m_building) return;
-        const auto value = FieldValue(field, widgets);
+        // 失焦/回车/联动刷新等“文本没变”的提交不得把 5 位小数显示解析后回发，
+        // 否则会把 Host 的真实值截断写回后端；只有用户真正编辑或滑杆/层号动作才提交。
+        const bool choiceField = field.type == "combo" || field.type == "modes"
+            || field.type == "partselect" || field.type == "check" || field.type == "matrix";
+        const bool exact = m_exactValues.contains(field.id);
+        const bool dirty = m_dirtyFields.contains(field.id);
+        if (!choiceField && !dirty && !exact) return;
+        QJsonValue value;
+        if (exact) value = QJsonValue(m_exactValues.take(field.id));
+        else value = FieldValue(field, widgets);
+        // 数值字段：把用户输入文本解析成完整精度 double 存入 m_values，不是 5 位显示值。
+        if (!exact && value.isString() && (field.type == "range" || field.type == "text")) {
+            double parsed = 0.0;
+            if (ToNumber(value.toString(), parsed)) value = QJsonValue(parsed);
+        }
+        m_dirtyFields.remove(field.id);
         if (value != m_values.value(field.id)) m_userEdited.insert(field.id);
         m_values.insert(field.id, value);
         if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
@@ -1435,7 +1488,18 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         if (field.type == "slice" && widgets.aux && !widgets.aux->isReadOnly())
             connect(widgets.aux, &QLineEdit::editingFinished, this, [this, field, widgets] {
                 if (m_building) return;
-                m_values.insert(field.id, FieldValue(field, widgets));
+                if (!m_dirtyFields.contains(field.id)) return;
+                m_dirtyFields.remove(field.id);
+                m_userEdited.insert(field.id);
+                // 世界位置按层号与当前几何用 double 计算，m_values 不存 5 位小数显示文本。
+                double world = 0.0;
+                const int axis = field.axisIndex;
+                if (axis >= 0 && axis < 3 && m_sliceAxes[axis].valid) {
+                    const auto& state = m_sliceAxes[axis];
+                    const int index = qBound(1, widgets.aux ? widgets.aux->text().toInt() : 1, state.count);
+                    world = state.origin + (index - 1) * state.spacing * state.cosine;
+                }
+                m_values.insert(field.id, world);
                 UpdateFooterState();
                 if (field.applyOnChange) ApplyField(field, true);
             });
@@ -1451,6 +1515,34 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                         handle->setValue(qBound(0, qRound((value - minimum)
                             / (maximum - minimum) * 10000.0), 10000));
                     });
+            }
+            // 滑杆与文本框走同一提交：释放即 commit；随动字段拖动中 150ms 去抖提交。
+            for (auto* input : widgets.inputs) {
+                auto* handle = qobject_cast<QSlider*>(input);
+                if (!handle) continue;
+                connect(handle, &QSlider::sliderReleased, this, [this, commit] {
+                    if (!m_building && !m_syncingHost) commit();
+                });
+                // 滑杆位置换算成 double 另存；提交用它而不是解析 5 位小数显示文本。
+                connect(handle, &QSlider::valueChanged, this, [this, field, handle](int position) {
+                    if (m_building || m_syncingHost) return;
+                    const double minimum = handle->property("rangeMin").toDouble();
+                    const double maximum = handle->property("rangeMax").toDouble();
+                    if (maximum <= minimum) return;
+                    m_exactValues.insert(field.id,
+                        minimum + position / 10000.0 * (maximum - minimum));
+                    m_dirtyFields.insert(field.id);
+                });
+                if (!field.applyOnChange) continue;
+                auto* debounce = new QTimer(this);
+                debounce->setSingleShot(true);
+                debounce->setInterval(150);
+                connect(handle, &QSlider::valueChanged, this, [this, debounce](int) {
+                    if (!m_building && !m_syncingHost) debounce->start();
+                });
+                connect(debounce, &QTimer::timeout, this, [this, commit] {
+                    if (!m_building && !m_syncingHost) commit();
+                });
             }
         }
         // 姿态滑杆拖动时实时刷新本地矩阵预览；未确认前不向后端提交。
@@ -1512,14 +1604,21 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 if (!descriptor) { SetStatus("自动窗宽窗位需要已载入的数据。", true); return; }
                 const double low = descriptor->scalarRange[0], high = descriptor->scalarRange[1];
                 if (!(high > low)) { SetStatus("当前灰度范围无效，无法计算窗宽窗位。", true); return; }
+                const double width = high - low;
+                const double center = (low + high) * 0.5;
                 for (auto& other : m_fields) {
-                    if (other.fieldId == "display-ww" && other.text)
-                        other.text->setText(QString::number(high - low, 'g', 9));
-                    else if (other.fieldId == "display-wc" && other.text)
-                        other.text->setText(QString::number((low + high) * 0.5, 'g', 9));
+                    const QSignalBlocker blocker(other.text);
+                    if (other.fieldId == "display-ww" && other.text) {
+                        other.text->setText(FormatFieldNumber(width, false));
+                        m_values.insert(other.fieldId, width);
+                    } else if (other.fieldId == "display-wc" && other.text) {
+                        other.text->setText(FormatFieldNumber(center, false));
+                        m_values.insert(other.fieldId, center);
+                    }
                 }
                 UpdateDynamicRanges();
-                SendAction("Set", true);
+                // 提交用完整精度 double；显示文本的 5 位小数不参与发送。
+                SendAction("Set", true, QJsonObject{{"windowLevel", QJsonArray{width, center}}});
                 return;
             }
             if (field.bindKind == "openFile") {
@@ -1589,14 +1688,20 @@ void PrototypePage::UpdateSliceGeometry()
                     // 保留用户实际编辑的表示，另一表示按新的几何重新投影。
                     const QSignalBlocker worldBlock(widgets.text), indexBlock(widgets.aux);
                     if (widgets.text && widgets.aux) {
+                        double world = 0.0;
                         if (m_sliceIndexEdited[axis]) {
-                            const double world = state.origin + (widgets.aux->text().toInt() - 1) * state.spacing * state.cosine;
-                            widgets.text->setText(QString::number(world, 'g', 10));
+                            const int layer = widgets.aux->text().toInt();
+                            world = state.origin + (layer - 1) * state.spacing * state.cosine;
+                            widgets.text->setText(FormatFieldNumber(world, false));
                         } else {
                             const double index = (widgets.text->text().toDouble() - state.origin) / (state.spacing * state.cosine);
                             widgets.aux->setText(QString::number(std::floor(index + 0.5) + 1, 'f', 0));
+                            // 优先沿用已保存的 double，避免从 5 位显示文本重新解析造成截断。
+                            const auto existing = m_values.value(widgets.fieldId);
+                            world = existing.isDouble() ? existing.toDouble() : widgets.text->text().toDouble();
                         }
-                        m_values.insert(widgets.fieldId, widgets.text->text());
+                        // m_values 存世界坐标原始 double，不存显示文本。
+                        m_values.insert(widgets.fieldId, world);
                     }
                     if (widgets.row) widgets.row->setEnabled(true);
                     if (widgets.suffix) widgets.suffix->setText("/" + QString::number(state.count));
@@ -1638,7 +1743,8 @@ void PrototypePage::SetSliceIndex(int axis, int index)
     if (!state.valid) return;
     index = qBound(1, index, state.count);
     const double world = state.origin + (index - 1) * state.spacing * state.cosine;
-    const auto worldText = QString::number(world, 'g', 10);
+    // 显示文本固定 5 位小数；m_values 保存完整精度的世界坐标。
+    const auto worldText = FormatFieldNumber(world, false);
     for (auto& widgets : m_fields) {
         if (widgets.fieldId != m_sliceFieldIds[axis]) continue;
         const QSignalBlocker b1(widgets.text), b2(widgets.aux);
@@ -1653,7 +1759,7 @@ void PrototypePage::SetSliceIndex(int axis, int index)
         if (widgets.text) widgets.text->setText(worldText);
         if (widgets.aux) widgets.aux->setText(QString::number(index));
         if (widgets.suffix) widgets.suffix->setText("/" + QString::number(state.count));
-        m_values.insert(widgets.fieldId, worldText);
+        m_values.insert(widgets.fieldId, world);
     }
 }
 void PrototypePage::SetSliceWorld(int axis, const QString& text)
@@ -1753,19 +1859,16 @@ void PrototypePage::UpdateDynamicRanges()
     if (!hasData) { m_scalarSignature.clear(); m_appliedDisplaySignature.clear(); return; }
     const double low = descriptor->scalarRange[0], high = descriptor->scalarRange[1];
     const auto signature = QString("%1|%2").arg(low, 0, 'g', 17).arg(high, 0, 'g', 17);
-    // 默认 ISO/窗宽窗位以后端已应用值为准；后端尚无结果时才回退到范围推导。
-    const auto appliedIso = session->GetRenderViewState({"primary-3d"});
-    const auto appliedSlice = session->GetRenderViewState({"slice-top-down"});
-    const bool hasAppliedIso = appliedIso && std::isfinite(appliedIso->isoThreshold);
-    const bool hasAppliedWindow = appliedSlice
-        && std::isfinite(appliedSlice->windowLevel.windowWidth)
-        && appliedSlice->windowLevel.windowWidth > 0.0
-        && std::isfinite(appliedSlice->windowLevel.windowCenter);
-    const double isoValue = hasAppliedIso ? appliedIso->isoThreshold : (low + high) * 0.5;
-    const double windowWidth = hasAppliedWindow
-        ? appliedSlice->windowLevel.windowWidth : high - low;
-    const double windowCenter = hasAppliedWindow
-        ? appliedSlice->windowLevel.windowCenter : (low + high) * 0.5;
+    // 默认 ISO/窗宽窗位以后端已应用值为准；本次只取一次视图快照。
+    const auto isoView = session->GetRenderViewState({"primary-3d"});
+    const auto windowView = session->GetRenderViewState({"slice-top-down"});
+    const auto appliedIso = GetAppliedDisplayValue("iso", isoView, windowView);
+    const auto appliedWidth = GetAppliedDisplayValue("window.0", isoView, windowView);
+    const auto appliedCenter = GetAppliedDisplayValue("window.1", isoView, windowView);
+    const bool hasAppliedWindow = appliedWidth && appliedCenter;
+    const double isoValue = appliedIso ? *appliedIso : (low + high) * 0.5;
+    const double windowWidth = hasAppliedWindow ? *appliedWidth : high - low;
+    const double windowCenter = hasAppliedWindow ? *appliedCenter : (low + high) * 0.5;
     const auto appliedSignature = QString("%1|%2|%3")
         .arg(isoValue, 0, 'g', 17).arg(windowWidth, 0, 'g', 17)
         .arg(windowCenter, 0, 'g', 17);
@@ -1777,8 +1880,9 @@ void PrototypePage::UpdateDynamicRanges()
             for (auto& widgets : m_fields) {
                 if (widgets.fieldId != id || !widgets.text) continue;
                 const QSignalBlocker blocker(widgets.text);
-                widgets.text->setText(QString::number(value, 'g', 9));
-                m_values.insert(id, widgets.text->text());
+                widgets.text->setText(FormatFieldNumber(value, false));
+                // 显示截断只作用于文本；m_values 保留由灰度范围推导的完整精度值。
+                m_values.insert(id, value);
             }
         };
         // 已应用值优先；只有后端尚未给出该字段时才用灰度范围推导。
@@ -2288,24 +2392,45 @@ void PrototypePage::ApplyField(const ProtoField& field, bool dispatch)
         return;
     }
     if (field.bindKind == "viewOpacity") {
-        double value = 0.0;
-        if (number(field.id, value)) SendViewSet({{"viewId", "primary-3d"}, {"opacity", value}});
+        // 优先用完整精度值（滑杆/读回），显示文本仅作兜底。
+        if (m_values.value(field.id).isDouble())
+            SendViewSet({{"viewId", "primary-3d"}, {"opacity", m_values.value(field.id).toDouble()}});
+        else {
+            double value = 0.0;
+            if (number(field.id, value)) SendViewSet({{"viewId", "primary-3d"}, {"opacity", value}});
+        }
         return;
     }
     if (field.bindKind == "viewIso") {
-        double value = 0.0;
-        if (number(field.id, value)) SendViewSet({{"viewId", "primary-3d"}, {"iso", value}});
+        if (m_values.value(field.id).isDouble())
+            SendViewSet({{"viewId", "primary-3d"}, {"iso", m_values.value(field.id).toDouble()}});
+        else {
+            double value = 0.0;
+            if (number(field.id, value)) SendViewSet({{"viewId", "primary-3d"}, {"iso", value}});
+        }
         return;
     }
     if (field.bindKind == "viewWindow") {
-        double width = 0.0, center = 0.0;
-        if (!number("display-ww", width) || !number("display-wc", center)) {
-            SetStatus("窗宽与窗位需为有限数值。", true);
+        const auto rawWindow = [this](const QString& id) -> std::optional<double> {
+            const auto value = m_values.value(id);
+            if (value.isDouble()) return value.toDouble();
+            return std::nullopt;
+        };
+        const auto width = rawWindow("display-ww");
+        const auto center = rawWindow("display-wc");
+        if (!width || !center) {
+            double widthFallback = 0.0, centerFallback = 0.0;
+            if (!number("display-ww", widthFallback) || !number("display-wc", centerFallback)) {
+                SetStatus("窗宽与窗位需为有限数值。", true);
+                return;
+            }
+            for (const auto* viewId : {"slice-top-down", "slice-front-back", "slice-left-right"})
+                SendViewSet({{"viewId", viewId}, {"windowLevel", QJsonArray{widthFallback, centerFallback}}});
             return;
         }
         // 窗宽窗位是切片灰度映射：后端只接受切片视图，三维等值面视图不适用。
         for (const auto* viewId : {"slice-top-down", "slice-front-back", "slice-left-right"})
-            SendViewSet({{"viewId", viewId}, {"windowLevel", QJsonArray{width, center}}});
+            SendViewSet({{"viewId", viewId}, {"windowLevel", QJsonArray{*width, *center}}});
         return;
     }
     if (field.bindKind == "viewAxes") {
@@ -2510,7 +2635,7 @@ void PrototypePage::SyncGapThresholdFromSlider(int position)
         if (widgets.fieldId != "gap-ratio" || !widgets.text) continue;
         {
             const QSignalBlocker blocker(widgets.text);
-            widgets.text->setText(QString::number(qBound(0, position, 10000) / 10000.0, 'g', 9));
+            widgets.text->setText(FormatFieldNumber(qBound(0, position, 10000) / 10000.0, false));
         }
         break;
     }
@@ -5012,6 +5137,254 @@ void PrototypePage::Refresh()
     if (m_spec.id == "roi") UpdateConditions();
     // 场景树/外部步骤可能只写了后端参数；页面观察时把编辑目标同步成后端会话。
     QueueRoiSync();
+    // 统一联动由 HostFieldSync::Refresh 统一执行；旧入口保留但不再调用（第 3 步删除）。
+}
+void PrototypePage::SyncFromHost()
+{
+    if (!m_panel || m_building || m_syncingHost) return;
+    // 请求在途时以用户草稿为先，完成后由下一次观察按 Host 读回值统一回填。
+    if (m_panel->GetHasPending()) return;
+    const auto session = m_panel->GetSession();
+    if (!session) return;
+    const auto descriptor = session->GetImageDescriptor();
+    const auto snapshot = session->GetStateSnapshot();
+    const auto observed = m_panel->GetObservedState();
+    QString signature = descriptor ? GetRefText(descriptor->dataRevision) : QString();
+    if (descriptor) signature += QString("|%1").arg(descriptor->bindingRevision);
+    if (snapshot) {
+        signature += QString("|%1").arg(snapshot->graphCommitId);
+        for (const auto& scene : snapshot->scenes)
+            signature += QString("|%1:%2:%3").arg(QString::fromStdString(scene.id))
+                .arg(scene.presentationRevision).arg(scene.sceneEpoch);
+    }
+    signature += "|" + observed.value("syncRevision").toString();
+    if (signature == m_hostSyncSignature) return;
+    m_hostSyncSignature = signature;
+    // 轻量性证据：同步只做快照读取/控件刷新；超过 25 ms 时打印，便于区分直方图等重路径。
+    QElapsedTimer syncClock;
+    syncClock.start();
+
+    QString viewId = "primary-3d";
+    const auto setParams = m_panel->GetActionParameters("Set");
+    if (!setParams.value("viewId").toString().isEmpty())
+        viewId = setParams.value("viewId").toString();
+
+    const auto findField = [this](const QString& id) -> const ProtoField* {
+        for (const auto& group : m_spec.groups)
+            for (const auto& field : group.fields)
+                if (field.id == id) return &field;
+        return nullptr;
+    };
+    const auto jsonPath = [](const QJsonObject& object, const QStringList& parts) {
+        QJsonValue current(object);
+        for (const auto& part : parts) {
+            if (!current.isObject()) return QJsonValue();
+            current = current.toObject().value(part);
+        }
+        return current;
+    };
+    const auto resolve = [&](const QString& source) -> QJsonValue {
+        const auto parts = source.split(':');
+        if (parts.size() >= 3 && parts[0] == "view") {
+            const auto id = parts[1] == "current" ? viewId : parts[1];
+            const auto state = session->GetRenderViewState({id.toStdString()});
+            if (!state) return {};
+            const auto path = parts.mid(2).join(':');
+            if (path == "isoThreshold") return state->isoThreshold;
+            if (path == "material.opacity") return state->material.opacity;
+            if (path == "windowLevel.0") return state->windowLevel.windowWidth;
+            if (path == "windowLevel.1") return state->windowLevel.windowCenter;
+            if (path.startsWith("cursorWorld.")) {
+                const int axis = path.mid(12).toInt();
+                if (axis >= 0 && axis < 3) return state->cursorWorld[axis];
+            }
+            if (path == "visibilityMask") return static_cast<double>(state->visibilityMask);
+            if (path == "isAxesVisible") return state->isAxesVisible;
+            if (path == "viewMode") return static_cast<int>(state->viewMode);
+            if (path == "volumeQuality") return static_cast<int>(state->volumeQuality);
+            return {};
+        }
+        if (parts.size() == 2 && parts[0] == "input" && descriptor) {
+            const auto key = parts[1];
+            const auto indexOf = [&key](const QString& prefix, int& index) {
+                if (!key.startsWith(prefix)) return false;
+                index = key.mid(prefix.size()).toInt();
+                return index >= 0 && index < 3;
+            };
+            int index = -1;
+            if (indexOf("dims.", index)) return descriptor->dims[index];
+            if (indexOf("spacing.", index)) return descriptor->spacing[index];
+            if (indexOf("origin.", index)) return descriptor->origin[index];
+            if (indexOf("scalarRange.", index)) return descriptor->scalarRange[index];
+            return {};
+        }
+        if (parts.size() >= 2 && parts[0] == "observed")
+            return jsonPath(observed, parts.mid(1).join(':').split('.'));
+        return {};
+    };
+
+    m_syncingHost = true;
+    for (auto& widgets : m_fields) {
+        const auto* field = findField(widgets.fieldId);
+        if (!field || field->syncSource.isEmpty()) continue;
+        // 用户草稿优先：正在编辑（本轮已标脏）或持有焦点的控件不被 Host 回填覆盖。
+        bool focused = (widgets.text && widgets.text->hasFocus())
+            || (widgets.aux && widgets.aux->hasFocus())
+            || (widgets.matrix && widgets.matrix->hasFocus());
+        for (auto* edit : widgets.vector) if (edit && edit->hasFocus()) focused = true;
+        if (m_dirtyFields.contains(field->id) || focused) continue;
+        const auto value = resolve(field->syncSource);
+        if (!value.isDouble() && !value.isBool()) continue;
+        // 切片行：mm 为 Host 读回值；层号与滑杆按当前几何同步投影。
+        if (field->type == "slice" && value.isDouble() && field->axisIndex >= 0 && field->axisIndex < 3) {
+            const auto& slice = m_sliceAxes[field->axisIndex];
+            if (slice.valid && slice.spacing > 0 && std::abs(slice.cosine) > 1e-9) {
+                const double raw = (value.toDouble() - slice.origin) / (slice.spacing * slice.cosine);
+                const int index = qBound(1, static_cast<int>(std::floor(raw + 0.5)) + 1, slice.count);
+                const QSignalBlocker worldBlock(widgets.text), indexBlock(widgets.aux);
+                if (widgets.text) widgets.text->setText(FormatFieldNumber(value.toDouble(), false));
+                if (widgets.aux) widgets.aux->setText(QString::number(index));
+                if (widgets.suffix) widgets.suffix->setText("/" + QString::number(slice.count));
+                for (auto* input : widgets.inputs) {
+                    auto* slider = qobject_cast<QSlider*>(input);
+                    if (!slider) continue;
+                    const QSignalBlocker blocker(slider);
+                    slider->setRange(1, slice.count);
+                    slider->setValue(index);
+                }
+                m_values.insert(field->id, value.toDouble());
+                continue;
+            }
+        }
+        std::vector<std::unique_ptr<QSignalBlocker>> blockers;
+        if (widgets.text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.text));
+        if (widgets.aux) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.aux));
+        if (widgets.matrix) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.matrix));
+        for (auto* edit : widgets.vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(edit));
+        if (widgets.combo) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.combo));
+        if (widgets.check) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.check));
+        SetFieldValue(*field, widgets, value);
+        // m_values 保存 Host 读回的原始值；显示文本只是 5 位小数投影。
+        m_values.insert(field->id, value);
+        if (value.isDouble() && (field->type == "range" || field->sliderBelow)) {
+            for (auto* input : widgets.inputs) {
+                auto* slider = qobject_cast<QSlider*>(input);
+                if (!slider) continue;
+                const double minimum = slider->property("rangeMin").toDouble();
+                const double maximum = slider->property("rangeMax").toDouble();
+                if (maximum <= minimum) continue;
+                const QSignalBlocker blocker(slider);
+                slider->setValue(qBound(0, qRound((value.toDouble() - minimum)
+                    / (maximum - minimum) * 10000.0), 10000));
+            }
+        }
+    }
+    m_syncingHost = false;
+    if (syncClock.elapsed() > 25)
+        std::cout << "SYNC_HOST_SLOW ms=" << syncClock.elapsed()
+                  << " page=" << m_spec.id.toStdString() << std::endl;
+}
+QVector<QPair<QString, QString>> PrototypePage::GetHostBindings() const
+{
+    QVector<QPair<QString, QString>> bindings;
+    for (const auto& group : m_spec.groups)
+        for (const auto& field : group.fields)
+            if (!field.syncSource.isEmpty()) bindings.append({field.id, field.syncSource});
+    return bindings;
+}
+std::optional<double> PrototypePage::GetAppliedDisplayValue(const QString& key) const
+{
+    const auto session = m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{};
+    if (!session) return std::nullopt;
+    return GetAppliedDisplayValue(key,
+        session->GetRenderViewState({"primary-3d"}),
+        session->GetRenderViewState({"slice-top-down"}));
+}
+std::optional<double> PrototypePage::GetAppliedDisplayValue(const QString& key,
+    const std::optional<HostRenderViewState>& isoView,
+    const std::optional<HostRenderViewState>& windowView) const
+{
+    if (key == "iso") {
+        if (isoView && std::isfinite(isoView->isoThreshold)) return isoView->isoThreshold;
+        return std::nullopt;
+    }
+    if (key == "window.0" || key == "window.1") {
+        if (!windowView) return std::nullopt;
+        // 与 3eda83fb 的“已应用窗宽窗位”判定一致：宽 > 0 且中心有限才视为已应用。
+        if (!std::isfinite(windowView->windowLevel.windowWidth) || windowView->windowLevel.windowWidth <= 0.0)
+            return std::nullopt;
+        if (!std::isfinite(windowView->windowLevel.windowCenter)) return std::nullopt;
+        return key == "window.0" ? windowView->windowLevel.windowWidth : windowView->windowLevel.windowCenter;
+    }
+    return std::nullopt;
+}
+bool PrototypePage::PrepareHostSync()
+{
+    if (m_building) return false;
+    // 层数/间距/原点/方向余弦与导入几何是控件配置，回填前先与当前输入对齐。
+    UpdateSliceGeometry();
+    UpdateImportGeometry();
+    return true;
+}
+void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue& value)
+{
+    const ProtoField* field = nullptr;
+    for (const auto& group : m_spec.groups)
+        for (const auto& candidate : group.fields)
+            if (candidate.id == fieldId) { field = &candidate; break; }
+    if (!field || (!value.isDouble() && !value.isBool())) return;
+    FieldWidgets* widgets = nullptr;
+    for (auto& candidate : m_fields)
+        if (candidate.fieldId == fieldId) { widgets = &candidate; break; }
+    if (!widgets) return;
+    // 用户草稿优先：本轮已编辑或有焦点的控件不被回填覆盖。
+    bool focused = (widgets->text && widgets->text->hasFocus())
+        || (widgets->aux && widgets->aux->hasFocus())
+        || (widgets->matrix && widgets->matrix->hasFocus());
+    for (auto* edit : widgets->vector) if (edit && edit->hasFocus()) focused = true;
+    if (m_dirtyFields.contains(fieldId) || focused) return;
+    // 切片行：mm 为 Host 读回值；层号与滑杆按当前几何同步投影。
+    if (field->type == "slice" && value.isDouble() && field->axisIndex >= 0 && field->axisIndex < 3) {
+        const auto& slice = m_sliceAxes[field->axisIndex];
+        if (slice.valid && slice.spacing > 0 && std::abs(slice.cosine) > 1e-9) {
+            const double raw = (value.toDouble() - slice.origin) / (slice.spacing * slice.cosine);
+            const int index = qBound(1, static_cast<int>(std::floor(raw + 0.5)) + 1, slice.count);
+            const QSignalBlocker worldBlock(widgets->text), indexBlock(widgets->aux);
+            if (widgets->text) widgets->text->setText(FormatFieldNumber(value.toDouble(), false));
+            if (widgets->aux) widgets->aux->setText(QString::number(index));
+            if (widgets->suffix) widgets->suffix->setText("/" + QString::number(slice.count));
+            for (auto* input : widgets->inputs) {
+                auto* slider = qobject_cast<QSlider*>(input);
+                if (!slider) continue;
+                const QSignalBlocker blocker(slider);
+                slider->setRange(1, slice.count);
+                slider->setValue(index);
+            }
+            m_values.insert(fieldId, value.toDouble());
+            return;
+        }
+    }
+    std::vector<std::unique_ptr<QSignalBlocker>> blockers;
+    if (widgets->text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->text));
+    if (widgets->aux) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->aux));
+    if (widgets->matrix) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->matrix));
+    for (auto* edit : widgets->vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(edit));
+    if (widgets->combo) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->combo));
+    if (widgets->check) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->check));
+    SetFieldValue(*field, *widgets, value);
+    m_values.insert(fieldId, value);
+    if (value.isDouble() && (field->type == "range" || field->sliderBelow)) {
+        for (auto* input : widgets->inputs) {
+            auto* slider = qobject_cast<QSlider*>(input);
+            if (!slider) continue;
+            const double minimum = slider->property("rangeMin").toDouble();
+            const double maximum = slider->property("rangeMax").toDouble();
+            if (maximum <= minimum) continue;
+            const QSignalBlocker blocker(slider);
+            slider->setValue(qBound(0, qRound((value.toDouble() - minimum)
+                / (maximum - minimum) * 10000.0), 10000));
+        }
+    }
 }
 void PrototypePage::showEvent(QShowEvent* event)
 {
