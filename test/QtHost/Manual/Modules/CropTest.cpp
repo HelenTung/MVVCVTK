@@ -65,10 +65,6 @@ struct CropFlow {
     CropNodeId historyAfter=0;
     std::optional<CropNodeId> expectedNode;
     CropRemovalMode preferredMode=CropRemovalMode::KeepInside;
-    // 视图渲染标记偶尔不会清除（如收到未完成的重绘信号）；等待超过阈值后仍允许提交，
-    // 避免裁剪整条业务被一个陈旧标记永久阻塞。
-    std::chrono::steady_clock::time_point framesBlockedSince{};
-    bool framesStaleLogged=false;
 };
 }
 ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature> feature,QWidget* parent)
@@ -312,18 +308,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         const auto input=panel->GetSession()->GetImageDescriptor();const auto current=input?input->dataRevision:DataRevisionRef{};
         if(current!=flow->input){flow->input=current;flow->isConfirmed=false;}
         const auto state=feature->GetState();const auto history=feature->GetHistory(0,flow->historyAfter);const bool framesReady=GetFramesReady(panel);
-        const auto now=std::chrono::steady_clock::now();
-        if(!framesReady){ if(flow->framesBlockedSince==std::chrono::steady_clock::time_point{})flow->framesBlockedSince=now; }
-        else { flow->framesBlockedSince={}; flow->framesStaleLogged=false; }
-        const bool framesStale=!framesReady && flow->framesBlockedSince!=std::chrono::steady_clock::time_point{}
-            && std::chrono::duration<double>(now-flow->framesBlockedSince).count()>15.0;
-        if(framesStale && !flow->framesStaleLogged){
-            std::cout<<"CROP_FRAMES_STALE proceed-after-15s busy="<<(flow->pending?1:0)
-                     <<" publishing="<<(state.isPublishing?1:0)
-                     <<" pendingRequests="<<state.history.pendingRequestCount
-                     <<" dragging="<<(state.history.isDragging?1:0)<<std::endl;
-            flow->framesStaleLogged=true;
-        }
+        // 只等真实渲染完成事件：帧未就绪时保持禁用，不用固定超时放行。
         if(flow->isConfirmed && (history.documentId!=flow->confirmedDocument || history.appliedHead!=flow->confirmedNode
             || history.stateRevision!=flow->confirmedRevision || panel->GetActionParameters("BuildResult")["inputRoi"].toString()!=flow->confirmedInputRoi)) flow->isConfirmed=false;
         if(flow->pending&&flow->expectedNode&&framesReady&&state.history.appliedHead==*flow->expectedNode&&state.history.renderedHead==*flow->expectedNode){
@@ -337,9 +322,9 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         // 单飞/发布中/拖动只拦所有动作；视图帧就绪只约束“所见即所确认”的 FinishEditing，
         // 发布与保存基于已提交历史，不再等全部视图呈现。
         if(busy)for(const auto* action:{"Start","Previous","Next","Node","ResetPreview","FinishEditing","PruneSubtree","PruneDescendants","PruneOutsidePaths","BuildResult","SaveRoi"})disabled[action]="请等待当前操作与视图完成。";
-        else if(!framesReady && !framesStale)disabled["FinishEditing"]="请等待当前操作与视图完成。";
+        else if(!framesReady)disabled["FinishEditing"]="请等待当前操作与视图完成。";
         // 新历史可先提交、后呈现；此时旧视图的就绪位不能让确认按钮提前可点。
-        if(state.history.appliedHead!=state.history.renderedHead && !framesStale)
+        if(state.history.appliedHead!=state.history.renderedHead)
             disabled["FinishEditing"]="请等待当前裁剪预览在所有视图中更新完成。";
         if(!history.documentId)for(const auto* action:{"Box","Plane","Sphere","Cylinder","Previous","Next","Node","BuildResult","SaveRoi","CloseDocument","RestoreSource"})disabled[action]="请先创建裁剪文档。";
         if(!GetDataRevisionRefValid(state.outputRevision) && !GetDataRevisionRefValid(flow->viewedOutput))disabled["SelectOutput"]="当前文档没有已发布结果。";
