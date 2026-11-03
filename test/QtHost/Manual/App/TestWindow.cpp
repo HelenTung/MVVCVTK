@@ -6868,7 +6868,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         }
         if (roiCount() <= before) note("G1_TIMEOUT_OR_STUCK");
         logData("END"); shot("G1");
-    } else if (chainId == "L1") {
+    } else if (chainId == "LEAK1") {
         // 泄漏专项：裁切→使用结果→表面→关闭文档并释放结果→恢复原卷，循环 5 次。
         const auto currentInput = [&]() {
             const auto session = GetSession();
@@ -8636,7 +8636,7 @@ void TestWindow::RunSliceWheelBench(const QString& outputDir)
         auto* view = findChild<QWidget*>(id);
         if (!view) { out << "MISSING view=" << id << "\n"; continue; }
         QElapsedTimer clock; clock.start();
-        qint64 last = 0;
+        qint64 last = 0, maxDt = 0; int dtOver100 = 0;
         QVector<QVector<double>> samples;
         for (int i = 0; i < 50; ++i) {
             const QPoint pos = view->rect().center();
@@ -8651,13 +8651,16 @@ void TestWindow::RunSliceWheelBench(const QString& outputDir)
                 values.push_back(edit ? QLocale::c().toDouble(edit->text().trimmed()) : 0.0);
             }
             samples.push_back(values);
+            if (now - last > maxDt) maxDt = now - last;
+            if (now - last > 100) ++dtOver100;
             out << QString("WHEEL view=%1 i=%2 dt_ms=%3 slice=%4,%5,%6\n")
                 .arg(id).arg(i).arg(now - last)
                 .arg(values[0], 0, 'g', 8).arg(values[1], 0, 'g', 8).arg(values[2], 0, 'g', 8);
             last = now;
         }
         int changedAxis = -1, anomalies = 0;
-        double prevStep = 0;
+        double prevStep = 0, prevIndexStep = 0;
+        const auto descriptor = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
         for (int i = 1; i < samples.size(); ++i) {
             int changed = -1, count = 0;
             double step = 0;
@@ -8666,11 +8669,16 @@ void TestWindow::RunSliceWheelBench(const QString& outputDir)
                 if (std::abs(d) > 1e-9) { ++count; changed = a; step = d; }
             }
             if (count != 1) { ++anomalies; continue; }
-            if (changedAxis < 0) { changedAxis = changed; prevStep = step; }
-            else if (changed != changedAxis || std::abs(step - prevStep) > 1e-6) ++anomalies;
+            const double spacing = descriptor ? descriptor->spacing[changed] : 1.0;
+            const double indexStep = spacing > 0.0 ? step / spacing : 0.0;
+            if (std::abs(std::abs(indexStep) - 1.0) > 1e-6) ++anomalies;
+            if (changedAxis < 0) { changedAxis = changed; prevStep = step; prevIndexStep = indexStep; }
+            else if (changed != changedAxis || std::abs(step - prevStep) > 1e-6
+                || std::abs(indexStep - prevIndexStep) > 1e-6) ++anomalies;
         }
-        out << QString("SUMMARY view=%1 events=50 axis=%2 anomalies=%3 total_ms=%4\n")
-            .arg(id).arg(changedAxis).arg(anomalies).arg(clock.elapsed());
+        out << QString("SUMMARY view=%1 events=50 axis=%2 anomalies=%3 index_step=%4 dt_max_ms=%5 dt_over_100=%6 total_ms=%7\n")
+            .arg(id).arg(changedAxis).arg(anomalies).arg(prevIndexStep, 0, 'g', 8)
+            .arg(maxDt).arg(dtOver100).arg(clock.elapsed());
     }
     out.flush();
 }
