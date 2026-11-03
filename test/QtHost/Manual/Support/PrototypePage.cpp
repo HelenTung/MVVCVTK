@@ -44,6 +44,12 @@
 #include <vector>
 namespace Manual {
 namespace {
+// ROI 档位是测试工作台偏好：共用同一 QSettings，写入留在内存，避免界面线程同步落盘。
+QSettings& RoiTierSettings()
+{
+    static QSettings settings("MVVCVTK", "QtFeatureManual");
+    return settings;
+}
 QString DisabledText(const ProtoField& field)
 {
     return field.disabledReason.isEmpty() ? QString("当前构建未接入此字段。") : field.disabledReason;
@@ -385,8 +391,7 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     m_body->setEnabled(m_spec.bodyEnabled);
     // ROI 模式沿用上次选择；必须在首次条件计算前回填，避免先以基础档出现。
     if (m_spec.id == "roi") {
-        QSettings settings("MVVCVTK", "QtFeatureManual");
-        const auto saved = settings.value("roi/tier", "basic").toString();
+        const auto saved = RoiTierSettings().value("roi/tier", "basic").toString();
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != "roi-tier" || !widgets.modes) continue;
             for (auto* button : widgets.modes->buttons())
@@ -1385,9 +1390,8 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
     if (m_spec.id == "roi") {
         if (field.id == "roi-tier") {
-            QSettings settings("MVVCVTK", "QtFeatureManual");
-            settings.setValue("roi/tier", m_values.value(field.id).toString());
-            settings.sync();
+            // 只更新共用内存值；界面线程不同步写盘，进程退出时由 QSettings 落盘。
+            RoiTierSettings().setValue("roi/tier", m_values.value(field.id).toString());
         }
         if (field.id == "roi-output-mode") m_roiOutputExplicit = true;
         if (field.id == "roi-task") {
