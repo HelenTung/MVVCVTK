@@ -60,6 +60,8 @@ public:
     void AddSurface(vtkPolyData*);
     void BeginVoxelSolid(const GridGeometry3D&,const std::array<int,6>&);
     void AddSelectedVoxel(const std::array<int,3>&);
+    // 同一行上按升序追加一段连续体素；与逐体素 AddSelectedVoxel 的 run 结果一致。
+    void AddSelectedRun(int x0,int x1,int y,int z);
     GeometrySnapshot Finish(bool empty,bool sheet=false);
 private:
     class Impl;std::unique_ptr<Impl> m_impl;

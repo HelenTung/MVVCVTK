@@ -415,8 +415,21 @@ void GeometryBuilder::AddSelectedVoxel(const std::array<int,3>& index){
     if(runs.size()==runs.capacity()){const auto old=runs.capacity(),next=old?Product(old,2):1,bytes=Product(next-old,sizeof(VoxelSolid::Run));solid.buffers->Resize(Sum(solid.cpuBytes,Product(bytes,3)),0);runs.reserve(next);solid.runBytes=Sum(solid.runBytes,Product(runs.capacity()-old,sizeof(VoxelSolid::Run)));solid.cpuBytes=Sum(Product(solid.rows.capacity(),sizeof(std::vector<VoxelSolid::Run>)),solid.runBytes);solid.buffers->Resize(solid.cpuBytes,0);}
     runs.push_back({index[0],index[0]});
 }
+void GeometryBuilder::AddSelectedRun(int x0,int x1,int y,int z){
+    auto& s=*m_impl;if(!s.result || !s.voxelSolid)throw RoiError::InvalidRequest;s.Tick();
+    if(x1<x0)return;auto& solid=*s.voxelSolid;
+    const std::array<int,3> first{x0,y,z},last{x1,y,z};
+    for(int a=0;a<3;++a){if(first[a]<solid.extent[a*2] || first[a]>solid.extent[a*2+1])throw RoiError::InvalidGeometry;if(last[a]<solid.extent[a*2] || last[a]>solid.extent[a*2+1])throw RoiError::InvalidGeometry;}
+    const auto height=std::size_t(std::int64_t(solid.extent[3])-solid.extent[2]+1),row=std::size_t(std::int64_t(z)-solid.extent[4])*height+std::size_t(std::int64_t(y)-solid.extent[2]);auto& runs=solid.rows[row];
+    if(!runs.empty()){if(x0<runs.back().first)throw RoiError::InvalidGeometry;
+        if(x0<=runs.back().last){if(x1>runs.back().last)runs.back().last=x1;return;}
+        if(std::int64_t(runs.back().last)+1==x0){runs.back().last=x1;return;}}
+    if(runs.size()==runs.capacity()){const auto old=runs.capacity(),next=old?Product(old,2):1,bytes=Product(next-old,sizeof(VoxelSolid::Run));solid.buffers->Resize(Sum(solid.cpuBytes,Product(bytes,3)),0);runs.reserve(next);solid.runBytes=Sum(solid.runBytes,Product(runs.capacity()-old,sizeof(VoxelSolid::Run)));solid.cpuBytes=Sum(Product(solid.rows.capacity(),sizeof(std::vector<VoxelSolid::Run>)),solid.runBytes);solid.buffers->Resize(solid.cpuBytes,0);}
+    runs.push_back({x0,x1});
+}
 GeometrySnapshot GeometryBuilder::Finish(bool empty,bool sheet){
-    auto& s=*m_impl;if(!s.result)throw RoiError::InvalidRequest;if(s.checkpoint)s.checkpoint();s.result->surface=vtkSmartPointer<vtkPolyData>::New();s.result->surface->SetPoints(s.points);s.result->surface->SetPolys(s.cells);s.result->isEmpty=empty;bool forceSheet=sheet;if(s.voxelSolid){if(NumericalMode()!=s.voxelSolid->floatingMode)throw RoiError::Unavailable;s.result->voxelSolid=s.voxelSolid;for(int a=0;a<3;++a)forceSheet=forceSheet || s.voxelSolid->grid.extent[a*2]==s.voxelSolid->grid.extent[a*2+1];}
+    auto& s=*m_impl;if(!s.result)throw RoiError::InvalidRequest;if(s.checkpoint)s.checkpoint();
+    s.result->surface=vtkSmartPointer<vtkPolyData>::New();s.result->surface->SetPoints(s.points);s.result->surface->SetPolys(s.cells);s.result->isEmpty=empty;bool forceSheet=sheet;if(s.voxelSolid){if(NumericalMode()!=s.voxelSolid->floatingMode)throw RoiError::Unavailable;s.result->voxelSolid=s.voxelSolid;for(int a=0;a<3;++a)forceSheet=forceSheet || s.voxelSolid->grid.extent[a*2]==s.voxelSolid->grid.extent[a*2+1];}
     std::size_t solidFaces=0;for(auto& kind:s.sheetFaces){s.Tick();if(forceSheet)kind=1;s.result->hasSheets=s.result->hasSheets || kind!=0;solidFaces+=kind==0;}s.result->isSheet=forceSheet || (s.result->hasSheets && solidFaces==0);
     s.result->cpuBytes=Sum(Product(std::size_t(s.points->GetData()->GetSize()),sizeof(double)),Sum(Product(std::size_t(s.cells->GetConnectivityArray()->GetSize()),sizeof(vtkIdType)),Product(std::size_t(s.cells->GetOffsetsArray()->GetSize()),sizeof(vtkIdType))));
     s.result->buffers->Resize(std::max(s.result->cpuBytes,Product(std::size_t(s.result->surface->GetActualMemorySize()),1024)),0);

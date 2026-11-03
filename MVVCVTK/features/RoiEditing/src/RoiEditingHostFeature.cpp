@@ -62,6 +62,8 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <unordered_map>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -945,6 +947,66 @@ public:
         // 共边非流形的全部邻接；不假设每条边恰好关联两个面。
         using Vertex=std::array<std::int64_t,3>;using Key=std::pair<Vertex,Vertex>;
         std::map<Key,unsigned> edges;
+        // 单一 VoxelSet 定义（生长/阈值结果）：成员判定就是 run 覆盖，可直接按行段
+        // 生成边界，不必对整个包围盒逐体素调用 GetContains。仅在没有有效性掩膜、
+        // 没有标签筛选和局部域时走快路；其余定义保持逐体素语义。
+        const RoiVoxelSet* fastVoxels=nullptr;
+        if(image && !image->GetValidityMask() && nodes.size()==1 && nodes[0].kind==RoiNodeKind::Primitive
+            && nodes[0].primitive.shape==RoiShape::VoxelSet && nodes[0].primitive.voxels
+            && nodes[0].primitive.labels.empty() && nodes[0].domainConstraints.empty())
+            fastVoxels=nodes[0].primitive.voxels.get();
+        if(fastVoxels){
+            const auto& allRuns=fastVoxels->GetRuns();
+            std::unordered_map<std::uint64_t,std::pair<std::size_t,std::size_t>> rowIndex;
+            rowIndex.reserve(allRuns.size()/4+16);
+            const auto rowKey=[](std::int64_t y,std::int64_t z){return (std::uint64_t(std::uint32_t(z))<<32)|std::uint64_t(std::uint32_t(y));};
+            for(std::size_t i=0;i<allRuns.size();++i){
+                const auto key=rowKey(allRuns[i].first[1],allRuns[i].first[2]);
+                const auto found=rowIndex.find(key);if(found==rowIndex.end())rowIndex.emplace(key,std::make_pair(i,i+1));else found->second.second=i+1;}
+            const auto isMember=[&](std::int64_t x,std::int64_t y,std::int64_t z){
+                const auto& g=grid.extent;
+                if(x<g[0] || x>g[1] || y<g[2] || y>g[3] || z<g[4] || z>g[5])return false;
+                const auto found=rowIndex.find(rowKey(y,z));if(found==rowIndex.end())return false;
+                const auto first=allRuns.begin()+std::ptrdiff_t(found->second.first);
+                const auto last=allRuns.begin()+std::ptrdiff_t(found->second.second);
+                const auto it=std::upper_bound(first,last,x,[](std::int64_t value,const RoiVoxelRun& run){return value<run.first[0];});
+                return it!=first && x<=(it-1)->last;};
+            const auto emitFace=[&](std::int64_t x,std::int64_t y,std::int64_t z,int axis,int side){
+                const std::array<double,3> index{static_cast<double>(x),static_cast<double>(y),static_cast<double>(z)};
+                std::array<Vertex,4> vertices{};const int a=(axis+1)%3,b=(axis+2)%3;
+                for(int corner=0;corner<4;++corner){auto vertex=index;vertex[axis]+=side?.5:-.5;vertex[a]+=(corner==1 || corner==2)?.5:-.5;vertex[b]+=corner>=2?.5:-.5;
+                    for(int n=0;n<3;++n)vertex[n]=std::clamp(vertex[n],double(grid.extent[n*2]),double(grid.extent[n*2+1]));
+                    for(int n=0;n<3;++n)vertices[corner][n]=static_cast<std::int64_t>(vertex[n]*2);}
+                if(faceBuilder){std::array<RoiSparse::Point,4> quad;for(int k=0;k<4;++k){RoiSparse::Point qi{};for(int d=0;d<3;++d)qi[d]=vertices[k][d]*.5;quad[k]=point(qi);}if((side==0)!=reflectedGrid)std::swap(quad[1],quad[3]);faceBuilder->AddQuad(quad);}
+                for(int k=0;k<4;++k){auto first=vertices[k],last=vertices[(k+1)%4];if(first==last)continue;if(last<first)std::swap(first,last);const Key key{first,last};auto& mask=edges[key];mask^=1u<<(axis*2+side);if(!mask)edges.erase(key);}
+                isEmpty=false;};
+            for(std::int64_t z=extent[4];z<=extent[5];++z){
+                for(std::int64_t y=extent[2];y<=extent[3];++y){
+                    const auto found=rowIndex.find(rowKey(y,z));if(found==rowIndex.end())continue;
+                    for(std::size_t i=found->second.first;i<found->second.second;++i){
+                        const auto& run=allRuns[i];
+                        const std::int64_t x0=std::max<std::int64_t>(run.first[0],extent[0]);
+                        const std::int64_t x1=std::min<std::int64_t>(run.last,extent[1]);
+                        if(x0>x1)continue;
+                        if(faceBuilder)faceBuilder->AddSelectedRun(int(x0),int(x1),int(y),int(z));
+                        if(!isMember(x0-1,y,z))emitFace(x0,y,z,0,0);
+                        if(!isMember(x1+1,y,z))emitFace(x1,y,z,0,1);
+                        for(int axis=1;axis<=2;++axis)for(int side=0;side<2;++side){
+                            const std::int64_t ny=axis==1?y+(side?1:-1):y,nz=axis==2?z+(side?1:-1):z;
+                            std::int64_t cursor=x0;
+                            const auto neighbour=rowIndex.find(rowKey(ny,nz));
+                            if(neighbour!=rowIndex.end())for(std::size_t j=neighbour->second.first;j<neighbour->second.second && cursor<=x1;++j){
+                                const auto& other=allRuns[j];if(other.last<cursor)continue;if(other.first[0]>x1)break;
+                                const std::int64_t left=std::max<std::int64_t>(cursor,other.first[0]);
+                                for(std::int64_t x=cursor;x<left;++x)emitFace(x,y,z,axis,side);
+                                cursor=std::max<std::int64_t>(cursor,std::int64_t(other.last)+1);}
+                            for(std::int64_t x=cursor;x<=x1;++x)emitFace(x,y,z,axis,side);}
+                    }
+                }
+                if(((z-extent[4])&15)==15)onBlockComplete();
+            }
+            onBlockComplete();
+        } else
         for(std::int64_t bz=extent[4];bz<=extent[5];bz+=16)for(std::int64_t by=extent[2];by<=extent[3];by+=16)for(std::int64_t bx=extent[0];bx<=extent[1];bx+=16){
         for(std::int64_t z=bz;z<=std::min<std::int64_t>(bz+15,extent[5]);++z)for(std::int64_t y=by;y<=std::min<std::int64_t>(by+15,extent[3]);++y)for(std::int64_t x=bx;x<=std::min<std::int64_t>(bx+15,extent[1]);++x) {
             if(cancel->load())throw RoiError::Cancelled;
