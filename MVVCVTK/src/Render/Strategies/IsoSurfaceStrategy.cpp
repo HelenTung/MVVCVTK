@@ -770,6 +770,15 @@ unsigned int IsoSurfaceStrategy::GetCpuThreadCount() const noexcept
 void IsoSurfaceStrategy::AttachRenderer(
     vtkSmartPointer<vtkRenderer> renderer)
 {
+    auto* previous = m_renderer.GetPointer();
+    auto* next = renderer.GetPointer();
+    if (previous && previous != next) {
+        // 换 renderer 前先按旧 renderer 的快照恢复，避免把交互档留在旧视图上。
+        SetInteractionPeeling(false);
+    }
+    if (previous != next) {
+        m_hasPeelingSnapshot = false;
+    }
     m_renderer = renderer;
     BaseVisualStrategy::AttachRenderer(renderer);
 }
@@ -777,17 +786,37 @@ void IsoSurfaceStrategy::AttachRenderer(
 void IsoSurfaceStrategy::SetInteractionPeeling(const bool isInteracting)
 {
     auto* renderer = m_renderer.GetPointer();
-    if (!renderer || !renderer->GetUseDepthPeeling()) return;
+    if (!renderer) return;
     // 半透明等值面每层剥离都要再栅格化整个网格；交互期降到两层，
-    // 静止后恢复四层。只改剥离层数，不关闭深度剥离、不改几何或透明度。
-    renderer->SetMaximumNumberOfPeels(isInteracting ? 2 : 4);
-    renderer->SetOcclusionRatio(isInteracting ? 0.5 : 0.0);
+    // 静止后恢复进入交互前的设置。只改剥离层数/占用率，不关闭深度剥离、
+    // 不改几何或透明度。
+    if (isInteracting) {
+        // 未启用深度剥离时无需降层，也不建立快照。
+        if (!renderer->GetUseDepthPeeling()) return;
+        if (!m_hasPeelingSnapshot) {
+            // 第一次降层前记下渲染器当前设置，静止/换绑时按原值恢复，
+            // 不硬编码产品默认值（避免与视图初始化的 4/0 重复）。
+            m_stillMaximumNumberOfPeels =
+                renderer->GetMaximumNumberOfPeels();
+            m_stillOcclusionRatio = renderer->GetOcclusionRatio();
+            m_hasPeelingSnapshot = true;
+        }
+        renderer->SetMaximumNumberOfPeels(2);
+        renderer->SetOcclusionRatio(0.5);
+        return;
+    }
+    // 恢复不依赖当前 GetUseDepthPeeling()：交互期间可能被关闭，
+    // 仍需把层数/占用率还原到交互前的值。
+    if (!m_hasPeelingSnapshot) return;
+    renderer->SetMaximumNumberOfPeels(m_stillMaximumNumberOfPeels);
+    renderer->SetOcclusionRatio(m_stillOcclusionRatio);
+    m_hasPeelingSnapshot = false;
 }
 
 void IsoSurfaceStrategy::DetachRenderer(
     vtkSmartPointer<vtkRenderer> renderer)
 {
-    // 切走时恢复产品默认剥离层数，避免把交互档留在别的显示路径上。
+    // 切走时恢复进入交互前的设置，避免把交互档留在别的显示路径上。
     SetInteractionPeeling(false);
     m_renderer = nullptr;
     BaseVisualStrategy::DetachRenderer(std::move(renderer));

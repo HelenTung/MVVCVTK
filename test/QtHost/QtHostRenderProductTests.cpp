@@ -21,6 +21,7 @@
 #include <vtkCommand.h>
 #include <vtkCallbackCommand.h>
 #include <vtkRenderWindow.h>
+#include <vtkRenderer.h>
 #include <stdexcept>
 
 #include <algorithm>
@@ -2658,6 +2659,98 @@ int GetSliceAndPlaneCacheFailCount()
     return failureCount;
 }
 
+int GetInteractionPeelingSnapshotFailCount()
+{
+    int failureCount = 0;
+    const auto isClose = [](double left, double right) {
+        return std::abs(left - right) < 1.0e-9;
+    };
+    const auto isPeeling = [&](vtkRenderer* renderer, int peels, double occlusion) {
+        return renderer && renderer->GetMaximumNumberOfPeels() == peels
+            && isClose(renderer->GetOcclusionRatio(), occlusion);
+    };
+    // 1) 自定义非 4/0 值：交互期 2/0.5，静止恢复 7/0.2。
+    {
+        IsoSurfaceStrategy strategy;
+        vtkSmartPointer<vtkRenderer> renderer = vtkSmartPointer<vtkRenderer>::New();
+        renderer->SetUseDepthPeeling(1);
+        renderer->SetMaximumNumberOfPeels(7);
+        renderer->SetOcclusionRatio(0.2);
+        strategy.AttachRenderer(renderer);
+        RenderParams params;
+        params.isInteracting = true;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        const bool lowered = isPeeling(renderer, 2, 0.5);
+        params.isInteracting = false;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        failureCount += GetCaseResult(lowered && isPeeling(renderer, 7, 0.2),
+            "Interaction peeling restores custom renderer peels/occlusion") ? 0 : 1;
+    }
+    // 2) 交互中关闭深度剥离，静止仍按快照恢复参数。
+    {
+        IsoSurfaceStrategy strategy;
+        vtkSmartPointer<vtkRenderer> renderer = vtkSmartPointer<vtkRenderer>::New();
+        renderer->SetUseDepthPeeling(1);
+        renderer->SetMaximumNumberOfPeels(7);
+        renderer->SetOcclusionRatio(0.2);
+        strategy.AttachRenderer(renderer);
+        RenderParams params;
+        params.isInteracting = true;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        const bool lowered = isPeeling(renderer, 2, 0.5);
+        renderer->SetUseDepthPeeling(0);
+        params.isInteracting = false;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        failureCount += GetCaseResult(lowered && isPeeling(renderer, 7, 0.2),
+            "Interaction peeling restores snapshot after depth peeling is disabled") ? 0 : 1;
+    }
+    // 3) 重复 Attach 同一 renderer 不能清掉已有快照。
+    {
+        IsoSurfaceStrategy strategy;
+        vtkSmartPointer<vtkRenderer> renderer = vtkSmartPointer<vtkRenderer>::New();
+        renderer->SetUseDepthPeeling(1);
+        renderer->SetMaximumNumberOfPeels(7);
+        renderer->SetOcclusionRatio(0.2);
+        strategy.AttachRenderer(renderer);
+        RenderParams params;
+        params.isInteracting = true;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        strategy.AttachRenderer(renderer);
+        params.isInteracting = false;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        failureCount += GetCaseResult(isPeeling(renderer, 7, 0.2),
+            "Repeated attach with the same renderer keeps the peeling snapshot") ? 0 : 1;
+    }
+    // 4) 换 renderer 前先恢复旧 renderer，新 renderer 按自己的值快照。
+    {
+        IsoSurfaceStrategy strategy;
+        vtkSmartPointer<vtkRenderer> first = vtkSmartPointer<vtkRenderer>::New();
+        first->SetUseDepthPeeling(1);
+        first->SetMaximumNumberOfPeels(7);
+        first->SetOcclusionRatio(0.2);
+        vtkSmartPointer<vtkRenderer> second = vtkSmartPointer<vtkRenderer>::New();
+        second->SetUseDepthPeeling(1);
+        second->SetMaximumNumberOfPeels(9);
+        second->SetOcclusionRatio(0.1);
+        strategy.AttachRenderer(first);
+        RenderParams params;
+        params.isInteracting = true;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        const bool firstLowered = isPeeling(first, 2, 0.5);
+        strategy.AttachRenderer(second);
+        const bool oldRestored = isPeeling(first, 7, 0.2);
+        const bool secondUntouched = isPeeling(second, 9, 0.1);
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        const bool secondLowered = isPeeling(second, 2, 0.5);
+        params.isInteracting = false;
+        (void)strategy.SetVisualState(params, UpdateFlags::RenderRate);
+        failureCount += GetCaseResult(firstLowered && oldRestored && secondUntouched
+            && secondLowered && isPeeling(second, 9, 0.1),
+            "Switching renderer restores the previous snapshot and snapshots the new one") ? 0 : 1;
+    }
+    return failureCount;
+}
+
 } // namespace
 
 int GetRenderProductFailCount()
@@ -2668,6 +2761,7 @@ int GetRenderProductFailCount()
         + GetWorkingSetFailCount()
         + GetTransitionValueFailCount()
         + GetDefaultStrategyFailCount()
+        + GetInteractionPeelingSnapshotFailCount()
         + GetRenderLaneFailCount()
         + GetRenderStopFailCount()
         + GetOptionalCpuBudgetFailCount()

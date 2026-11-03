@@ -103,7 +103,11 @@ private:
     VolumeQuality m_appliedQuality = VolumeQuality::Auto;
     RenderInteractionPhase m_interactionPhase =
         RenderInteractionPhase::Still;
-    // 交互期临时减少深度剥离层数以控制半透明帧时间；静止后恢复完整质量。
+    // 交互期临时减少深度剥离层数以控制半透明帧时间；静止后恢复进入交互前的
+    // 渲染器设置（不硬编码产品默认值，避免与视图初始化重复）。
     vtkWeakPointer<vtkRenderer> m_renderer;
+    int m_stillMaximumNumberOfPeels = 0;
+    double m_stillOcclusionRatio = 0.0;
+    bool m_hasPeelingSnapshot = false;
     void SetInteractionPeeling(bool isInteracting);
 };
