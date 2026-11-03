@@ -610,7 +610,7 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* info)
         exceptionInfo.ExceptionPointers = info;
         exceptionInfo.ClientPointers = FALSE;
         MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
-            MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory,
+            static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory),
             info ? &exceptionInfo : nullptr, nullptr, nullptr);
         CloseHandle(file);
     }
