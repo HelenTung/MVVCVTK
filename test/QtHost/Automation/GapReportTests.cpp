@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -308,8 +309,18 @@ void CheckDocument(const QJsonObject& record, const ReportDocument& document,
             formalIds.push_back(id);
         }
     }
+    // 合成场景用精确和；真实数据的行值经 17 位有效数字序列化往返，逐行值仍精确，
+    // 仅求和顺序与产品统计可能不同，因此按 ulp 量级的舍入上界核对，而不是放宽业务值。
+    const auto getSumEqual = [&](const double actual, const double wanted) {
+        if (expected.exactObjects) return actual == wanted;
+        const double scale = std::max({1.0, std::abs(actual), std::abs(wanted)});
+        const double items = std::max(1, expected.formal + expected.boundary);
+        return std::abs(actual - wanted)
+            <= 64.0 * std::numeric_limits<double>::epsilon() * scale * items;
+    };
     Require(uncertain == expected.boundary && included == expected.formal
-        && formalSum == expected.formalVolume && boundarySum == expected.boundaryVolume,
+        && getSumEqual(formalSum, expected.formalVolume)
+        && getSumEqual(boundarySum, expected.boundaryVolume),
         "Gap report population and formal sum follow independently derived geometry");
     for (ReportRowId row = 0; row < document.table->GetCount(); ++row) {
         const auto cells = document.table->Read(row);
@@ -555,11 +566,18 @@ void CheckGapBoundaryReport(const GapRealReportInput& realInput)
 {
     CheckSyntheticScenario(false);
     CheckSyntheticScenario(true);
-    if (realInput.GetComplete()) {
+    if (!realInput.path.isEmpty()) {
+        if (!realInput.GetProvided()) {
+            throw std::runtime_error("real ROI report input is missing one of "
+                "spacing/iso/background/material parameters");
+        }
+        if (!realInput.GetValid()) {
+            throw std::runtime_error("real ROI report input parameters are invalid: "
+                "spacing must be positive and finite; gray means must be finite");
+        }
         CheckRealInput(realInput);
-    } else if (!realInput.path.isEmpty()) {
-        // 参数不完整就明确标未验证，不猜测数据契约，也不声称真实输入通过。
-        std::cout << "SKIP: real ROI report check needs explicit spacing/iso/background/material"
+    } else {
+        std::cout << "SKIP: real ROI report input not provided; synthetic scenarios only"
             << std::endl;
     }
     std::cout << "PASS: Gap boundary report, historical paging identity and CSV cells" << std::endl;

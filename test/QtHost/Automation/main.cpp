@@ -131,11 +131,20 @@ int main(int argc, char* argv[])
     if(parser.isSet("gap-report-contract")){
         Manual::GapRealReportInput real;
         real.path=parser.value("gap-report-real-input");
-        bool valid=false;
-        real.spacingMM=parser.value("gap-report-real-spacing").toDouble(&valid);real.hasSpacing=valid;
-        real.isoValue=parser.value("gap-report-real-iso").toDouble(&valid);real.hasIso=valid;
-        real.backgroundMean=parser.value("gap-report-real-background").toDouble(&valid);real.hasBackground=valid;
-        real.materialMean=parser.value("gap-report-real-material").toDouble(&valid);real.hasMaterial=valid;
+        const auto readNumber=[&](const char* name,double& value) {
+            if(!parser.isSet(name)) return true;
+            bool valid=false;value=parser.value(name).toDouble(&valid);
+            if(!valid){std::cerr<<"invalid numeric value for --"<<name<<std::endl;return false;}
+            return true;
+        };
+        if(!readNumber("gap-report-real-spacing",real.spacingMM)
+            || !readNumber("gap-report-real-iso",real.isoValue)
+            || !readNumber("gap-report-real-background",real.backgroundMean)
+            || !readNumber("gap-report-real-material",real.materialMean)) return 2;
+        real.spacingProvided=parser.isSet("gap-report-real-spacing");
+        real.isoProvided=parser.isSet("gap-report-real-iso");
+        real.backgroundProvided=parser.isSet("gap-report-real-background");
+        real.materialProvided=parser.isSet("gap-report-real-material");
         Manual::CheckGapBoundaryReport(real);
         return 0;
     }

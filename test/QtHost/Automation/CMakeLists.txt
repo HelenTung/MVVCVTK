@@ -33,8 +33,10 @@ if(TARGET MVVCVTK::GapAnalysis)
         set(MVVCVTK_GAP_REAL_SMALL_ISO "" CACHE STRING "真实孔隙报告输入的绝对 ISO 阈值")
         set(MVVCVTK_GAP_REAL_SMALL_BACKGROUND "" CACHE STRING "真实孔隙报告输入的背景灰度均值")
         set(MVVCVTK_GAP_REAL_SMALL_MATERIAL "" CACHE STRING "真实孔隙报告输入的材料灰度均值")
-        if(MVVCVTK_GAP_REAL_SMALL_SPACING_MM AND MVVCVTK_GAP_REAL_SMALL_ISO
-                AND MVVCVTK_GAP_REAL_SMALL_BACKGROUND AND MVVCVTK_GAP_REAL_SMALL_MATERIAL)
+        if(NOT MVVCVTK_GAP_REAL_SMALL_SPACING_MM STREQUAL ""
+                AND NOT MVVCVTK_GAP_REAL_SMALL_ISO STREQUAL ""
+                AND NOT MVVCVTK_GAP_REAL_SMALL_BACKGROUND STREQUAL ""
+                AND NOT MVVCVTK_GAP_REAL_SMALL_MATERIAL STREQUAL "")
             add_test(NAME QtFeature.GapReportContractReal COMMAND qt_feature_tests --background
                 --gap-report-contract --gap-report-real-input "${MVVCVTK_GAP_REAL_SMALL_INPUT}"
                 --gap-report-real-spacing "${MVVCVTK_GAP_REAL_SMALL_SPACING_MM}"
