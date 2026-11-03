@@ -1,0 +1,528 @@
+// 测试用途：表面测定工作台端到端基准。
+// 计时对象是“点击生成表面 → 业务终态 → 显示就绪”，并单独采样 UI 线程停顿。
+#include "SurfaceBench.h"
+#include "App/TestWindow.h"
+#include "Modules/ModulePanel.h"
+#include "Support/PrototypePage.h"
+#include "UiStallSampler.h"
+#include "RenderBench.h"
+
+#include <QAbstractButton>
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QTextStream>
+#include <QThread>
+
+#include <Windows.h>
+#include <Psapi.h>
+#include <TlHelp32.h>
+
+#include <algorithm>
+#include <array>
+#include <cwchar>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace Manual {
+namespace {
+
+struct CpuTimes final { unsigned long long idle = 0, kernel = 0, user = 0; };
+
+CpuTimes ReadCpuTimes()
+{
+    FILETIME idle{}, kernel{}, user{};
+    GetSystemTimes(&idle, &kernel, &user);
+    const auto toU64 = [](const FILETIME& value) {
+        ULARGE_INTEGER number{};
+        number.LowPart = value.dwLowDateTime;
+        number.HighPart = value.dwHighDateTime;
+        return static_cast<unsigned long long>(number.QuadPart);
+    };
+    return { toU64(idle), toU64(kernel), toU64(user) };
+}
+
+int CountProcess(const wchar_t* name)
+{
+    int count = 0;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, name) == 0) ++count;
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return count;
+}
+
+struct NoiseSample final
+{
+    double systemCpuPct = 0.0;
+    int clCount = 0;
+    int msbuildCount = 0;
+    int qtCount = 0;
+};
+
+// 一次测量窗口内的全机 CPU 占用与并发实例/编译进程数量，用于标注噪声。
+class NoiseWindow final
+{
+public:
+    NoiseWindow() : m_start(ReadCpuTimes()), m_cl(CountProcess(L"cl.exe")),
+        m_msbuild(CountProcess(L"MSBuild.exe")), m_qt(CountProcess(L"QtFeatureManual.exe")) {}
+    NoiseSample Close()
+    {
+        const auto end = ReadCpuTimes();
+        const auto idle = end.idle - m_start.idle;
+        const auto total = (end.kernel - m_start.kernel) + (end.user - m_start.user);
+        NoiseSample sample;
+        sample.systemCpuPct = total > 0 ? 100.0 * (1.0 - static_cast<double>(idle) / static_cast<double>(total)) : 0.0;
+        sample.clCount = std::max(m_cl, CountProcess(L"cl.exe"));
+        sample.msbuildCount = std::max(m_msbuild, CountProcess(L"MSBuild.exe"));
+        sample.qtCount = std::max(m_qt, CountProcess(L"QtFeatureManual.exe"));
+        return sample;
+    }
+private:
+    CpuTimes m_start;
+    int m_cl = 0, m_msbuild = 0, m_qt = 0;
+};
+
+struct MemPeak final
+{
+    unsigned long long workingSet = 0;
+    unsigned long long privateBytes = 0;
+};
+
+void SampleMemory(MemPeak& peak)
+{
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+            sizeof(counters))) {
+        peak.workingSet = std::max(peak.workingSet, static_cast<unsigned long long>(counters.WorkingSetSize));
+        peak.privateBytes = std::max(peak.privateBytes, static_cast<unsigned long long>(counters.PrivateUsage));
+    }
+}
+
+struct UiGap final
+{
+    qint64 maxMs = 0;
+    qint64 blockedMs = 0;   // 超过 20 ms 的部分累计
+    qint64 over50 = 0;
+    qint64 over100 = 0;
+};
+
+void AccountGap(UiGap& gap, qint64 durationMs)
+{
+    gap.maxMs = std::max(gap.maxMs, durationMs);
+    if (durationMs > 20) gap.blockedMs += durationMs - 20;
+    if (durationMs > 50) ++gap.over50;
+    if (durationMs > 100) ++gap.over100;
+}
+
+struct RunOutcome final
+{
+    bool settled = false;
+    bool displayReady = false;
+    QString status;
+    qint64 businessMs = -1;
+    qint64 displayMs = -1;
+    qint64 recordElapsedMs = -1;
+    UiGap ui;
+    MemPeak mem;
+    QJsonObject state;
+};
+
+int RecordCount(TestWindow& window)
+{
+    return window.GetRecords().GetRecords()["records"].toArray().size();
+}
+
+QJsonObject NewTerminalRecord(TestWindow& window, int before, const QString& action)
+{
+    const auto records = window.GetRecords().GetRecords()["records"].toArray();
+    for (int index = before; index < records.size(); ++index) {
+        const auto record = records[index].toObject();
+        if (!action.isEmpty() && record["action"].toString() != action) continue;
+        if (record["isTerminal"].toBool()) return record;
+    }
+    return {};
+}
+
+bool WaitForPage(TestWindow& window, int timeoutMs)
+{
+    QElapsedTimer clock;
+    clock.start();
+    while (clock.elapsed() < timeoutMs) {
+        auto* page = window.findChild<PrototypePage*>("prototypePage_surface");
+        auto* panel = window.ActivePanel();
+        if (page && panel && panel->GetName() == "Surface" && page->isVisible()) return true;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(5);
+    }
+    return false;
+}
+
+bool SetMode(TestWindow& window, PrototypePage* page, const QString& mode,
+    const QString& iso, const QString& low, const QString& high)
+{
+    if (!page) return false;
+    if (mode == "auto") {
+        if (auto* button = window.findChild<QAbstractButton*>("surface-source-auto")) {
+            if (!button->isChecked()) button->click();
+        }
+        return true;
+    }
+    if (auto* button = window.findChild<QAbstractButton*>("surface-source-manual")) {
+        if (!button->isChecked()) button->click();
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    if (!iso.isEmpty()) page->SetFieldText("surface-iso", iso);
+    page->SetFieldText("surface-low", mode == "range" ? low : QString());
+    page->SetFieldText("surface-high", mode == "range" ? high : QString());
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    return true;
+}
+
+RunOutcome RunOnceAttempt(TestWindow& window, const QString& mode,
+    const QString& iso, const QString& low, const QString& high)
+{
+    RunOutcome outcome;
+    auto* page = window.findChild<PrototypePage*>("prototypePage_surface");
+    auto* panel = window.GetModule("Surface");
+    if (!page || !panel) return outcome;
+    SetMode(window, page, mode, iso, low, high);
+    auto* run = window.findChild<QAbstractButton*>("surface-run");
+    if (!run) return outcome;
+    {
+        // 数据加载完成后面板仍可能短暂没有输入；等到当前输入出现再点，避免被策略拒绝。
+        QElapsedTimer inputClock;
+        inputClock.start();
+        bool hasInput = false;
+        while (inputClock.elapsed() < 30000) {
+            panel->Observe();
+            hasInput = !panel->GetObservedState()["source"].toString().isEmpty();
+            if (hasInput) break;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+        if (!hasInput) { outcome.status = QStringLiteral("NoInput"); return outcome; }
+    }
+    {
+        QElapsedTimer enableClock;
+        enableClock.start();
+        while (!run->isEnabled() && enableClock.elapsed() < 30000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        if (!run->isEnabled()) { outcome.status = QStringLiteral("RunDisabled"); return outcome; }
+    }
+    const int before = RecordCount(window);
+    NoiseWindow noise;
+    QElapsedTimer clock;
+    clock.start();
+    run->click();
+    SampleMemory(outcome.mem);
+    qint64 last = clock.elapsed();
+    qint64 lastReport = clock.elapsed();
+    int memCounter = 0;
+    while (clock.elapsed() < 1800000) {
+        const auto record = NewTerminalRecord(window, before, QStringLiteral("GlobalAutomatic"));
+        if (!record.isEmpty()) {
+            outcome.settled = true;
+            outcome.status = record["status"].toString();
+            outcome.state["__message"] = record["result"].toObject()["message"].toString();
+            outcome.recordElapsedMs = record["elapsedMs"].toString().toLongLong();
+            outcome.businessMs = clock.elapsed();
+            break;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(2);
+        if ((++memCounter & 63) == 0) SampleMemory(outcome.mem);
+        const auto now = clock.elapsed();
+        AccountGap(outcome.ui, now - last);
+        last = now;
+        if (now - lastReport >= 10000) {
+            lastReport = now;
+            panel->Observe();
+            const auto state = panel->GetObservedState();
+            std::cout << "SURFACE_BENCH_PROGRESS mode=" << mode.toStdString()
+                      << " elapsedMs=" << now
+                      << " stage=" << state["stage"].toInt()
+                      << " progress=" << state["progress"].toDouble()
+                      << " points=" << state["points"].toString().toStdString() << std::endl;
+        }
+    }
+    if (!outcome.settled) outcome.businessMs = clock.elapsed();
+    // 结果出现：正式结果与显示批次都就绪；显示准备在 worker 侧完成，这里只等观察状态。
+    last = clock.elapsed();
+    const bool expectDisplay = outcome.status == "Succeeded";
+    qint64 displayReport = clock.elapsed();
+    while (expectDisplay && clock.elapsed() < outcome.businessMs + 30000) {
+        panel->Observe();
+        const auto state = panel->GetObservedState();
+        if (state["isDisplayComplete"].toBool() || state["hasDisplayFailure"].toBool()) {
+            outcome.displayReady = state["isDisplayComplete"].toBool();
+            outcome.displayMs = clock.elapsed();
+            outcome.state = state;
+            break;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(2);
+        if ((++memCounter & 63) == 0) SampleMemory(outcome.mem);
+        const auto now = clock.elapsed();
+        AccountGap(outcome.ui, now - last);
+        last = now;
+        if (now - displayReport >= 10000) {
+            displayReport = now;
+            std::cout << "SURFACE_BENCH_PROGRESS mode=" << mode.toStdString()
+                      << " phase=display elapsedMs=" << now
+                      << " requested=" << state["displayRequestedBatches"].toString().toStdString()
+                      << " loaded=" << state["displayLoadedBatches"].toString().toStdString() << std::endl;
+        }
+    }
+    if (outcome.displayMs < 0) {
+        panel->Observe();
+        outcome.state = panel->GetObservedState();
+        outcome.displayMs = outcome.businessMs;
+    }
+    const auto noiseSample = noise.Close();
+    SampleMemory(outcome.mem);
+    outcome.state["__cpuPct"] = noiseSample.systemCpuPct;
+    outcome.state["__clCount"] = noiseSample.clCount;
+    outcome.state["__msbuildCount"] = noiseSample.msbuildCount;
+    outcome.state["__qtCount"] = noiseSample.qtCount;
+    return outcome;
+}
+
+// 首次提交可能因面板尚未观察到输入被策略拒绝；重试只丢弃被拒绝的尝试，不重复计数。
+RunOutcome RunOnce(TestWindow& window, const QString& mode,
+    const QString& iso, const QString& low, const QString& high)
+{
+    RunOutcome outcome;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        outcome = RunOnceAttempt(window, mode, iso, low, high);
+        if (outcome.status != QStringLiteral("Rejected")) break;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(1500);
+    }
+    return outcome;
+}
+
+QString GetRefText(const QJsonObject& state, const char* key)
+{
+    return state.value(key).toString();
+}
+
+QString FormatLine(const QString& mode, int iteration, const RunOutcome& outcome)
+{
+    const auto& state = outcome.state;
+    const auto isoEstimate = state["isoEstimate"].toObject();
+    QString line;
+    QTextStream stream(&line);
+    stream << "SURFACE_BENCH mode=" << mode
+           << " iter=" << iteration
+           << " status=" << outcome.status
+           << " displayReady=" << (outcome.displayReady ? 1 : 0)
+           << " businessMs=" << outcome.businessMs
+           << " displayMs=" << outcome.displayMs
+           << " recordMs=" << outcome.recordElapsedMs
+           << " uiMaxGapMs=" << outcome.ui.maxMs
+           << " uiBlockedMs=" << outcome.ui.blockedMs
+           << " uiOver50=" << outcome.ui.over50
+           << " uiOver100=" << outcome.ui.over100
+           << " memPeakMB=" << (outcome.mem.workingSet / (1024.0 * 1024.0))
+           << " memPrivateMB=" << (outcome.mem.privateBytes / (1024.0 * 1024.0))
+           << " points=" << GetRefText(state, "points")
+           << " objects=" << state["objectCount"].toVariant().toString()
+           << " areaMM2=" << QString::number(state["surfaceAreaMM2"].toDouble(), 'g', 17)
+           << " volumeMM3=" << QString::number(state["surfaceVolumeMM3"].toDouble(), 'g', 17)
+           << " totalAreaMM2=" << QString::number(state["totalSurfaceAreaMM2"].toDouble(), 'g', 17)
+           << " totalVolumeMM3=" << QString::number(state["totalSurfaceVolumeMM3"].toDouble(), 'g', 17)
+           << " areaObjects=" << GetRefText(state, "surfaceAreaObjectCount")
+           << " volumeObjects=" << GetRefText(state, "surfaceVolumeObjectCount")
+           << " truncatedObjects=" << GetRefText(state, "truncatedSurfaceObjectCount")
+           << " closedObjects=" << GetRefText(state, "closedSurfaceVolumeObjectCount")
+           << " iso=" << QString::number(isoEstimate["iso"].toDouble(), 'g', 17)
+           << " background=" << QString::number(isoEstimate["background"].toDouble(), 'g', 17)
+           << " material=" << QString::number(isoEstimate["material"].toDouble(), 'g', 17)
+           << " sysCpuPct=" << QString::number(state["__cpuPct"].toDouble(), 'f', 1)
+           << " cl=" << state["__clCount"].toInt()
+           << " msbuild=" << state["__msbuildCount"].toInt()
+           << " qtInstances=" << state["__qtCount"].toInt()
+           << " error=\"" << state["error"].toString() << "\""
+           << " message=\"" << state["__message"].toString() << "\"";
+    stream.flush();
+    return line;
+}
+
+class Emitter final
+{
+public:
+    explicit Emitter(QFile& file) : m_file(file) {}
+    void Line(const QString& text)
+    {
+        std::cout << text.toStdString() << std::endl;
+        if (m_file.isOpen()) {
+            QTextStream stream(&m_file);
+            stream.setCodec("UTF-8");
+            stream << text << '\n';
+            stream.flush();
+        }
+    }
+private:
+    QFile& m_file;
+};
+
+void RunCancel(Emitter& emitter, TestWindow& window)
+{
+    auto* panel = window.GetModule("Surface");
+    if (!panel) return;
+    auto* page = window.findChild<PrototypePage*>("prototypePage_surface");
+    if (!page) return;
+    auto* run = window.findChild<QAbstractButton*>("surface-run");
+    if (!run || !run->isEnabled()) { emitter.Line(QStringLiteral("SURFACE_BENCH_CANCEL skipped run_disabled")); return; }
+    {
+        QElapsedTimer inputClock;
+        inputClock.start();
+        while (inputClock.elapsed() < 30000) {
+            panel->Observe();
+            if (!panel->GetObservedState()["source"].toString().isEmpty()) break;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    }
+    SetMode(window, page, "auto", {}, {}, {});
+    const int before = RecordCount(window);
+    UiGap ui;
+    QElapsedTimer clock;
+    clock.start();
+    run->click();
+    // 只等 400 ms 让 worker 进入计算，不判断业务状态。
+    qint64 last = clock.elapsed();
+    while (clock.elapsed() < 400) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(2);
+        const auto now = clock.elapsed();
+        AccountGap(ui, now - last);
+        last = now;
+    }
+    const auto startMs = clock.elapsed();
+    auto params = QJsonObject{};
+    try { params = panel->GetActionParameters("Stop"); } catch (...) {}
+    QElapsedTimer cancelClock;
+    cancelClock.start();
+    bool settled = false;
+    QString status;
+    try {
+        panel->SendAction("Stop", params, [&](const QString& value, const QJsonObject&) {
+            settled = true;
+            status = value;
+        });
+    } catch (const std::exception& error) {
+        status = QString::fromUtf8(error.what());
+    }
+    last = cancelClock.elapsed();
+    while (cancelClock.elapsed() < 30000 && !settled) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(2);
+        const auto now = cancelClock.elapsed();
+        AccountGap(ui, now - last);
+        last = now;
+    }
+    const auto cancelMs = cancelClock.elapsed();
+    // 等待本次测定的终态记录，确认取消已落到测定请求本身。
+    QJsonObject record;
+    while (clock.elapsed() < startMs + 30000 && record.isEmpty()) {
+        record = NewTerminalRecord(window, before, QStringLiteral("GlobalAutomatic"));
+        if (record.isEmpty()) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+    }
+    QString line;
+    QTextStream stream(&line);
+    stream << "SURFACE_BENCH_CANCEL stopStatus=" << status
+           << " cancelMs=" << cancelMs
+           << " settled=" << (settled ? 1 : 0)
+           << " runStatus=" << record["status"].toString()
+           << " runMs=" << record["elapsedMs"].toString()
+           << " uiMaxGapMs=" << ui.maxMs
+           << " uiBlockedMs=" << ui.blockedMs;
+    stream.flush();
+    emitter.Line(line);
+}
+
+} // namespace
+
+void RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, const QString& modes)
+{
+    const auto stallWatch = BeginUiStallWatch(&window, 100);
+    (void)stallWatch;
+    QDir().mkpath(outputDir);
+    QFile log(QDir(outputDir).filePath("surface-bench.log"));
+    log.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    Emitter emitter(log);
+    emitter.Line(QStringLiteral("SURFACE_BENCH_LOG version=1"));
+    if (auto* mode = window.findChild<QAbstractButton*>("mode-Surface")) mode->click();
+    if (!WaitForPage(window, 8000)) {
+        emitter.Line(QStringLiteral("SURFACE_BENCH failed: surface page not active"));
+        return;
+    }
+    const auto descriptor = window.GetSession() ? window.GetSession()->GetImageDescriptor()
+                                                 : std::optional<ImageDescriptor>{};
+    const auto dims = descriptor ? descriptor->dims : std::array<int, 3>{};
+    emitter.Line(QString("SURFACE_BENCH_START dims=%1,%2,%3 repeats=%4")
+        .arg(dims[0]).arg(dims[1]).arg(dims[2]).arg(repeats));
+
+    QString iso, low, high;
+    // 数据加载完成后先让页面/面板完成一次观测，避免首个提交被策略拒绝。
+    for (int settle = 0; settle < 10; ++settle) {
+        if (auto* panel = window.GetModule("Surface")) panel->Observe();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(100);
+    }
+    const bool allModes = modes.isEmpty() || modes == QStringLiteral("all");
+    const bool runAuto = allModes || modes.contains(QStringLiteral("auto"));
+    const bool runIso = allModes || modes.contains(QStringLiteral("iso"));
+    const bool runRange = allModes || modes.contains(QStringLiteral("range"));
+    // 预热：数据加载后的首次提交可能被策略拒绝；先跑一次自动并丢弃，避免计入基线。
+    if (runAuto) (void)RunOnce(window, "auto", {}, {}, {});
+    for (int iteration = 0; iteration < repeats; ++iteration) {
+        // 第一轮先跑全局自动，用其估计值固定后续 ISO/范围路径，保证同一构建内可比。
+        const auto autoOutcome = runAuto ? RunOnce(window, "auto", {}, {}, {}) : RunOutcome{};
+        if (runAuto) emitter.Line(FormatLine("auto", iteration, autoOutcome));
+        const auto estimate = autoOutcome.state["isoEstimate"].toObject();
+        if (iso.isEmpty() && estimate.contains("iso")) {
+            iso = QString::number(estimate["iso"].toDouble(), 'g', 17);
+            low = QString::number(estimate["background"].toDouble(), 'g', 17);
+            high = QString::number(estimate["material"].toDouble(), 'g', 17);
+        }
+        if (runIso) {
+            const auto isoOutcome = RunOnce(window, "iso", iso, {}, {});
+            emitter.Line(FormatLine("iso", iteration, isoOutcome));
+        }
+        if (runRange) {
+            const auto rangeOutcome = RunOnce(window, "range", iso, low, high);
+            emitter.Line(FormatLine("range", iteration, rangeOutcome));
+        }
+    }
+    RunCancel(emitter, window);
+    emitter.Line(QStringLiteral("SURFACE_BENCH_DONE"));
+}
+
+void RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int moves)
+{
+    QDir().mkpath(outputDir);
+    RunSurfaceBench(window, outputDir, 1, QStringLiteral("auto"));
+    RunCameraBench(window, QDir(outputDir).filePath("camera"), moves);
+    std::cout << "SURFACE_INTERACT_DONE" << std::endl;
+}
+}
