@@ -8566,7 +8566,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 if (!pickReference("roi-edit-target", targetRef)) continue;
                 pump(900);
                 scrollTo("roi-center");
-                setVector("roi-center", cx + 1.0, cy, cz);
+                setVector("roi-center", cx + editStep, cy, cz);
                 clickWidget(findChild<QPushButton*>("roi-save-edit"));
                 pump(2600);
                 if (const auto edited = findRoiByEntity(targetEntity))
@@ -8583,7 +8583,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             if (!pickReference("roi-edit-target", roundRef)) break;
             pump(900);
             scrollTo("roi-center");
-            setVector("roi-center", cx + 2.0 + round, cy, cz);
+            setVector("roi-center", cx + editStep * (2.0 + round), cy, cz);
             clickWidget(findChild<QPushButton*>("roi-save-edit"));
             pump(2600);
             if (const auto edited = findRoiByEntity(entity))
@@ -8696,7 +8696,8 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             if (pickReference("roi-edit-target", currentRef(entity))) {
                 pump(800);
                 scrollTo("roi-domain-extent");
-                typeInto("roi-domain-extent", QStringLiteral("0,31,0,31,0,31"));
+                typeInto("roi-domain-extent", QStringLiteral("0,%1,0,%2,0,%3")
+                    .arg(descriptor->dims[0] - 1).arg(descriptor->dims[1] - 1).arg(descriptor->dims[2] - 1));
                 scrollTo("roi-domain-apply");
                 clickWidget(findChild<QPushButton*>("roi-domain-apply"));
                 pump(2000);
