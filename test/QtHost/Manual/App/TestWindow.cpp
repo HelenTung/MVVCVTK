@@ -42,6 +42,7 @@
 #include <QDialog>
 #include <QDir>
 #include <QDockWidget>
+#include <QTimer>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -4384,7 +4385,18 @@ bool TestWindow::StopSession()
 }
 void TestWindow::closeEvent(QCloseEvent* event)
 {
-    if (StopSession()) event->accept();
+    if (StopSession()) {
+        // 布局已在 StopSession 中按浮动状态入队保存；随后关闭浮动 dock 顶层窗口，
+        // 避免主窗隐藏后仍有可见顶层窗口导致事件循环不退出。不改变布局保存语义。
+        for (auto* dock : findChildren<QDockWidget*>(QString(), Qt::FindDirectChildrenOnly))
+            if (dock->isFloating()) dock->close();
+        event->accept();
+        // 兜底：若关闭后仍有其它可见顶层窗口，显式退出事件循环。
+        QTimer::singleShot(0, qApp, [] {
+            for (auto* widget : QApplication::topLevelWidgets())
+                if (widget->isVisible()) { QCoreApplication::quit(); break; }
+        });
+    }
     else {
         event->ignore();
         if (!m_closeRetryQueued) {
