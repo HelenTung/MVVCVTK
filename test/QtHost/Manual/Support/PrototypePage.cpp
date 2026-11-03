@@ -591,6 +591,9 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
                     m_roiEditSettled = false;
                     m_roiEditFailed = false;
                 }
+                // 菜单选择也是用户改动：标记脏字段，让随后的 editingFinished 走统一提交链，
+                // 不依赖下一次页面刷新才生效（CommitField 的脏字段判断本身不放宽）。
+                m_dirtyFields.insert(constant);
                 QMetaObject::invokeMethod(widgets.text, "editingFinished");
                 break;
             }
