@@ -7828,6 +7828,175 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
               << " invert=" << visible("roi-family-invert") << std::endl;
     std::cout << "ROI_PARAM_SHOTS_DONE" << std::endl;
 }
+void TestWindow::RunRoiShapeResolution(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    const auto pump = [](int ms) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    ShowPage("roi");
+    pump(900);
+    if (isMaximized() || isFullScreen()) showNormal();
+    resize(1600, 1000);
+    ResetLayout();
+    pump(300);
+    if (m_parameterDock) resizeDocks({m_parameterDock}, {600}, Qt::Horizontal);
+    pump(300);
+    {
+        QElapsedTimer wait;
+        wait.start();
+        while (!IsGrayHistogramReady() && wait.elapsed() < 30000) pump(200);
+    }
+    const auto press = [&](const QString& name) {
+        if (auto* button = findChild<QAbstractButton*>(name)) { button->click(); pump(250); return true; }
+        return false;
+    };
+    const auto typeInto = [&](const QString& name, const QString& text) {
+        auto* edit = findChild<QLineEdit*>(name);
+        if (!edit) return false;
+        edit->setText(text);
+        if (edit->property("refId").isValid() || text.contains(':')) edit->setProperty("refId", text);
+        QMetaObject::invokeMethod(edit, "editingFinished");
+        pump(350);
+        return true;
+    };
+    const auto visible = [&](const QString& name) {
+        auto* button = findChild<QAbstractButton*>(name);
+        return button && button->isVisible();
+    };
+    const QStringList shapeNames{"Box", "RoundedRectangle", "Cone", "Sphere", "Cylinder",
+        "Ellipsoid", "HalfSpace", "EllipticCylinder", "Contour", "ProjectedContour",
+        "Brush", "MaskReference"};
+    const auto checkedShape = [&]() {
+        for (const auto& name : shapeNames)
+            if (auto* button = findChild<QAbstractButton*>("roi-shape-" + name); button && button->isChecked())
+                return name;
+        return QString();
+    };
+    const auto visibleShapes = [&]() {
+        int count = 0;
+        for (const auto& name : shapeNames)
+            if (visible("roi-shape-" + name)) ++count;
+        return count;
+    };
+    const auto checkedFamily = [&]() {
+        for (const auto& name : QStringList{"set", "morphology", "components", "threshold", "grow",
+                 "adaptive", "crack", "invert", "transform"})
+            if (auto* button = findChild<QAbstractButton*>("roi-family-" + name); button && button->isChecked())
+                return name;
+        return QString();
+    };
+    const auto refOfShape = [&](RoiShape shape) {
+        QString ref;
+        if (const auto session = GetSession())
+            for (const auto& roi : session->GetRoiDescriptors(true)) {
+                if (roi.definition.nodes.empty()) continue;
+                if (roi.definition.nodes.back().primitive.shape != shape) continue;
+                const auto candidate = GetRefText(roi.revision);
+                if (!candidate.isEmpty()) ref = candidate;
+            }
+        return ref;
+    };
+    const auto createRoi = [&](const QString& tier, const QString& shape, const QString& name) {
+        press("roi-tier-" + tier);
+        press("roi-task-create");
+        press("roi-shape-" + shape);
+        typeInto("roi-name", name);
+        if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    };
+    createRoi("basic", "Box", "Box-ROI");
+    createRoi("intermediate", "HalfSpace", "HalfSpace-ROI");
+    createRoi("basic", "Sphere", "Sphere-ROI");
+    createRoi("basic", "EllipticCylinder", "EllipticCylinder-ROI");
+    const auto boxRef = refOfShape(RoiShape::Box);
+    const auto halfRef = refOfShape(RoiShape::HalfSpace);
+    const auto sphereRef = refOfShape(RoiShape::Sphere);
+    const auto ellipticRef = refOfShape(RoiShape::EllipticCylinder);
+    std::cout << "ROI_SHAPE_REFS box=" << !boxRef.isEmpty() << " half=" << !halfRef.isEmpty()
+              << " sphere=" << !sphereRef.isEmpty() << " elliptic=" << !ellipticRef.isEmpty() << std::endl;
+
+    // 场景1：自适应输入残留 Box，当前形态学输入改选 HalfSpace；不得按残留引用误判为 Box。
+    press("roi-tier-expert");
+    press("roi-task-operation");
+    press("roi-family-adaptive");
+    typeInto("roi-adaptive-input", boxRef);
+    press("roi-family-morphology");
+    std::cout << "ROI_SHAPE_RESULT scenario=stale-adaptive family-before="
+              << checkedFamily().toStdString() << std::endl;
+    typeInto("roi-morph-input", halfRef);
+    pump(800);
+    std::cout << "ROI_SHAPE_RESULT scenario=stale-adaptive family-after=" << checkedFamily().toStdString()
+              << " morphology=" << visible("roi-family-morphology")
+              << " components=" << visible("roi-family-components")
+              << " invert=" << visible("roi-family-invert") << std::endl;
+    if (auto* page = ActivePage()) page->ScrollToField("roi-family");
+    pump(400);
+    grab().save(dir.filePath("shape-resolution-stale-ref.png"));
+
+    // 场景2：多个已保存对象，集合运算只看当前操作数 A。
+    press("roi-task-operation");
+    press("roi-family-set");
+    typeInto("roi-operand-a", halfRef);
+    typeInto("roi-operand-b", boxRef);
+    pump(600);
+    std::cout << "ROI_SHAPE_RESULT scenario=operand-a-half morphology="
+              << visible("roi-family-morphology") << " components="
+              << visible("roi-family-components") << " invert="
+              << visible("roi-family-invert") << std::endl;
+    typeInto("roi-operand-a", boxRef);
+    typeInto("roi-operand-b", halfRef);
+    pump(600);
+    std::cout << "ROI_SHAPE_RESULT scenario=operand-a-box morphology="
+              << visible("roi-family-morphology") << " components="
+              << visible("roi-family-components") << " invert="
+              << visible("roi-family-invert") << std::endl;
+
+    // 场景3：创建表单停在 Box、基础档；编辑目标改为 HalfSpace。形状值保持目标形状，
+    // 形状行不按基础档收敛，控制点入口按目标形状隐藏。
+    press("roi-tier-basic");
+    press("roi-task-create");
+    press("roi-shape-Box");
+    press("roi-task-edit");
+    typeInto("roi-edit-target", halfRef);
+    pump(2500);
+    std::cout << "ROI_SHAPE_RESULT scenario=edit-target-half shape=" << checkedShape().toStdString()
+              << " shapeButtons=" << visibleShapes()
+              << " controlPoint=" << visible("roi-tool-EditControlPoint") << std::endl;
+    if (auto* page = ActivePage()) page->ScrollToField("roi-edit-target");
+    pump(400);
+    grab().save(dir.filePath("shape-resolution-edit-target.png"));
+
+    // 场景3b：表单改到 HalfSpace，编辑目标改为 Box；形状值跟目标、形状行不收敛。
+    if (auto* page = ActivePage()) page->ScrollToField("roi-shape");
+    press("roi-tier-intermediate");
+    press("roi-task-create");
+    press("roi-shape-HalfSpace");
+    press("roi-task-edit");
+    typeInto("roi-edit-target", boxRef);
+    pump(2500);
+    std::cout << "ROI_SHAPE_RESULT scenario=edit-target-box shape=" << checkedShape().toStdString()
+              << " shapeButtons=" << visibleShapes()
+              << " controlPoint=" << visible("roi-tool-EditControlPoint") << std::endl;
+
+    // 场景3c：表单停在 Box，编辑目标改为椭圆柱（无控制点）。控制点必须按目标隐藏，
+    // 旧实现按创建表单的 Box 判断会错误保留入口。
+    press("roi-tier-basic");
+    press("roi-task-create");
+    press("roi-shape-Box");
+    press("roi-task-edit");
+    typeInto("roi-edit-target", ellipticRef);
+    pump(2500);
+    std::cout << "ROI_SHAPE_RESULT scenario=edit-target-elliptic shape=" << checkedShape().toStdString()
+              << " shapeButtons=" << visibleShapes()
+              << " controlPoint=" << visible("roi-tool-EditControlPoint") << std::endl;
+    std::cout << "ROI_SHAPE_RESOLUTION_DONE" << std::endl;
+}
 void TestWindow::RunRoiEditOp(const QString& outputDir)
 {
     QDir dir(outputDir);

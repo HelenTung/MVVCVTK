@@ -1908,19 +1908,33 @@ QString PrototypePage::ResolveRoiRefShape(const QString& text) const
 QString PrototypePage::CurrentRoiObjectShape() const
 {
     if (!m_panel) return {};
-    // 有草稿时草稿形状就是表单当前形状；否则按运算页各输入引用解析，解析不到视为未选对象。
-    if (m_panel->GetObservedState().value("hasDraft").toBool())
+    const auto task = m_values.value("roi-task").toString("create");
+    if (task == "create")
+        // 新建：表单形状就是将要创建的对象形状。
         return m_values.value("roi-shape").toString("Box");
-    const QStringList inputs{"roi-adaptive-input", "roi-morph-input", "roi-component-input",
-        "roi-invert-input", "roi-transform-input", "roi-edit-target", "roi-operand-a", "roi-operand-b"};
-    for (const auto& id : inputs) {
-        const auto shape = ResolveRoiRefShape(RoiFieldRef(id));
-        if (!shape.isEmpty()) return shape;
+    if (task == "edit")
+        // 编辑：以实际编辑目标为准，不能沿用创建表单里残留的形状。
+        return ResolveRoiRefShape(RoiFieldRef("roi-edit-target"));
+    if (task == "operation") {
+        // 运算：只解析当前运算类型的输入；其他运算类型的残留引用即使未清空也不能参与判断。
+        const auto family = m_values.value("roi-family").toString("set");
+        QStringList inputs;
+        if (family == "set") inputs = QStringList{"roi-operand-a", "roi-operand-b"};
+        else if (family == "morphology") inputs = QStringList{"roi-morph-input"};
+        else if (family == "components") inputs = QStringList{"roi-component-input"};
+        else if (family == "invert") inputs = QStringList{"roi-invert-input"};
+        else if (family == "transform") inputs = QStringList{"roi-transform-input"};
+        else if (family == "adaptive") inputs = QStringList{"roi-adaptive-input"};
+        for (const auto& id : inputs) {
+            const auto shape = ResolveRoiRefShape(RoiFieldRef(id));
+            if (!shape.isEmpty()) return shape;
+        }
+        return {};
     }
     return {};
 }
 bool PrototypePage::RoiModeVisible(const QString& fieldId, const QString& value,
-    const QString& formShape, const QString& objectShape, int rank, bool hasObject) const
+    const QString& objectShape, int rank, bool hasObject) const
 {
     const int required = RoiTierRequirement(fieldId, value);
     if (required >= 0) {
@@ -1931,8 +1945,9 @@ bool PrototypePage::RoiModeVisible(const QString& fieldId, const QString& value,
     }
     if (fieldId == "roi-tool") {
         if (value == "EditControlPoint")
-            // 控制点编辑只在有可编辑对象且形状提供控制点时出现；椭圆柱/掩膜引用没有控制点。
-            return hasObject && formShape != "EllipticCylinder" && formShape != "MaskReference";
+            // 控制点编辑按实际对象判断；椭圆柱/掩膜引用没有控制点，未选目标也不显示。
+            return hasObject && !objectShape.isEmpty()
+                && objectShape != "EllipticCylinder" && objectShape != "MaskReference";
         if (value == "PickSeed") {
             const auto family = m_values.value("roi-family").toString();
             return family == "threshold" || family == "grow"
@@ -1969,22 +1984,24 @@ bool PrototypePage::NormalizeRoiModeSelections()
     if (!hasObject && m_panel)
         if (const auto session = m_panel->GetSession())
             hasObject = !session->GetRoiDescriptors(true).empty();
+    // 档位只筛新建模式；编辑目标/运算输入的形状不能按创建档位归一化，否则会改写实际对象形状。
+    const bool creating = m_values.value("roi-task").toString("create") == "create";
     // 形状先归一化，后续模式按新形状判断适用性。
     const QStringList order{"roi-shape", "roi-tool", "roi-family", "roi-grow-mode", "roi-adaptive-mode"};
     bool changed = false;
     for (const auto& fieldId : order) {
+        if (fieldId == "roi-shape" && !creating) continue;
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != fieldId || !widgets.modes) continue;
-            const auto formShape = m_values.value("roi-shape").toString("Box");
             const auto objectShape = CurrentRoiObjectShape();
             auto* current = widgets.modes->checkedButton();
             if (current && RoiModeVisible(fieldId, current->property("fieldValue").toString(),
-                formShape, objectShape, rank, hasObject))
+                objectShape, rank, hasObject))
                 break;
             QAbstractButton* replacement = nullptr;
             for (auto* button : widgets.modes->buttons())
                 if (RoiModeVisible(fieldId, button->property("fieldValue").toString(),
-                    formShape, objectShape, rank, hasObject)) {
+                    objectShape, rank, hasObject)) {
                     replacement = button;
                     break;
                 }
@@ -2010,21 +2027,23 @@ void PrototypePage::ApplyRoiTier()
     if (m_spec.id != "roi") return;
     const auto tier = m_values.value("roi-tier").toString("basic");
     const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : 0;
-    const auto formShape = m_values.value("roi-shape").toString("Box");
     const auto objectShape = CurrentRoiObjectShape();
     const bool hasDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
     bool hasObject = hasDraft;
     if (!hasObject && m_panel)
         if (const auto session = m_panel->GetSession())
             hasObject = !session->GetRoiDescriptors(true).empty();
+    // 档位只筛新建模式；编辑目标/运算输入的形状不受创建档位隐藏。
+    const bool creating = m_values.value("roi-task").toString("create") == "create";
     for (auto& widgets : m_fields) {
         if (!widgets.modes) continue;
         const auto fieldId = widgets.fieldId;
         if (fieldId != "roi-shape" && fieldId != "roi-tool" && fieldId != "roi-family"
             && fieldId != "roi-grow-mode" && fieldId != "roi-adaptive-mode") continue;
         for (auto* button : widgets.modes->buttons())
-            button->setVisible(RoiModeVisible(fieldId,
-                button->property("fieldValue").toString(), formShape, objectShape, rank, hasObject));
+            button->setVisible(fieldId == "roi-shape" && !creating ? true
+                : RoiModeVisible(fieldId, button->property("fieldValue").toString(),
+                    objectShape, rank, hasObject));
         // FlowLayout 缓存了行高；切换档位/模式后必须失效并重新计算，否则按钮行会塌成 0 高或溢出。
         QWidget* container = nullptr;
         for (auto* button : widgets.modes->buttons())
