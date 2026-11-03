@@ -1,5 +1,6 @@
 // 测试用途：解析零件稳定绑定和编辑参数，并生成目录与结果摘要。
 #include "PartInput.h"
+#include <QJsonDocument>
 #include <QMap>
 #include <QSet>
 namespace Manual {
@@ -9,6 +10,14 @@ QJsonObject GetPartRef(const PartBindingRef& part)
         {"objectHigh", QString::number(part.object.objectId.high)}, {"objectLow", QString::number(part.object.objectId.low)},
         {"resultRevision", QString::number(part.resultRevision)}};
 }
+QString GetPartStableKey(const QJsonObject& binding)
+{
+    auto key = binding;
+    // 目录修订随每次编辑变化，不能进入成员身份。
+    key.remove("resultRevision");
+    return QString::fromUtf8(QJsonDocument(key).toJson(QJsonDocument::Compact));
+}
+QString GetPartStableKey(const PartBindingRef& part) { return GetPartStableKey(GetPartRef(part)); }
 PartBindingRef GetPart(const QJsonValue& value, const PartSetSnapshot& catalog)
 {
     if (value.isString() && value.toString() == "selected") {
@@ -48,7 +57,7 @@ QJsonObject GetPartJson(const PartSnapshot& part)
         {"opacity", part.presentation.opacity}, {"reviewed", part.userState.isReviewed}};
 }
 namespace {
-QString PartKey(QJsonObject binding) { binding.remove("resultRevision"); return GetJsonText(binding); }
+QString PartKey(const QJsonObject& binding) { return GetPartStableKey(binding); }
 }
 QJsonArray GetEditingParts(const QJsonObject& context, const PartSetSnapshot& catalog)
 {
@@ -94,6 +103,37 @@ QJsonObject GetCatalog(const PartSegmentationHostFeature& feature)
     result["parts"] = parts;
     result["relations"] = relations;
     result["partCount"] = parts.size();
+    if (snapshot) {
+        // 批次归属由前端稳定键比对，需要当前零件集身份。
+        result["setHigh"] = QString::number(snapshot->partSetId.high);
+        result["setLow"] = QString::number(snapshot->partSetId.low);
+    }
     return result;
+}
+QString GetPartBatchKindName(const QString& kind)
+{
+    if (kind == "split") return "零件拆分结果";
+    if (kind == "segmentation") return "零件分割结果";
+    return "零件结果";
+}
+QJsonObject CreatePartBatch(const QString& kind, int sequence, const QString& source,
+    const PartSetId& set, const QStringList& members)
+{
+    QJsonArray values;
+    for (const auto& member : members) values.append(member);
+    return {{"id", QString("%1|%2|%3|%4|%5").arg(kind).arg(source)
+                .arg(QString::number(set.high)).arg(QString::number(set.low)).arg(sequence)},
+        {"name", GetPartBatchKindName(kind) + QString::number(sequence)},
+        {"kind", kind}, {"sequence", sequence},
+        {"source", source}, {"setHigh", QString::number(set.high)}, {"setLow", QString::number(set.low)},
+        {"members", values}};
+}
+void AppendPartBatch(QJsonArray& batches, QMap<QString, int>& counters, const QString& kind,
+    const QString& source, const PartSetId& set, const QStringList& members)
+{
+    if (members.isEmpty()) return;
+    // 序号按“模式 + 当前数据”递增；换数据重新从 1 开始，旧批次仍按来源隐藏。
+    const auto sequence = ++counters[kind + "|" + source];
+    batches.append(CreatePartBatch(kind, sequence, source, set, members));
 }
 }

@@ -3,6 +3,7 @@
 #include "PartInput.h"
 #include "Support/ParameterEditor.h"
 #include <QPointer>
+#include <QSet>
 #include <algorithm>
 namespace Manual {
 namespace {
@@ -75,13 +76,16 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
 {
     auto* panel = new ModulePanel(context, "Part", parent);
     auto partListLimit=std::make_shared<unsigned>(100);
+    // 批次只在本会话保存：一次多输出运行一个节点，成员按稳定键记录，换数据后按来源隐藏。
+    auto partBatches=std::make_shared<QJsonArray>();
+    auto partBatchCounters=std::make_shared<QMap<QString,int>>();
     panel->AttachAction("ShowMoreParts",{},[panel,partListLimit](auto id,const auto&){
         *partListLimit+=100;panel->Observe();panel->SetComplete(id,"Observed",{{"limit",QString::number(*partListLimit)}});
     },TestPolicy::View);
     panel->observeInBackground = true;
     auto preview = std::make_shared<PartPreviewDisplay>();
     auto segmentationParameters=std::make_shared<QJsonObject>();
-    panel->AttachAction("Start", GetJson(R"({"threshold":null,"minPartVoxels":"1"})"), [panel, feature, preview,segmentationParameters](auto id, const auto& params) {
+    panel->AttachAction("Start", GetJson(R"({"threshold":null,"minPartVoxels":"1"})"), [panel, feature, preview,segmentationParameters,partBatches,partBatchCounters](auto id, const auto& params) {
         const auto source = panel->GetSession()->GetImageDescriptor();
         if (!source) throw std::invalid_argument("请先选择体数据输入");
         const auto threshold = GetInputNumber(params, "threshold", GetScalarMidpoint(*source));
@@ -89,10 +93,19 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
         request.start = PartSegmentationStartParams{GetPartViews(), threshold, GetId(params["minPartVoxels"])};
         const QPointer<ModulePanel> owner(panel);
         const auto normalized=QJsonObject{{"source",GetRefText(source->dataRevision)},{"threshold",threshold},{"minPartVoxels",QString::number(GetId(params["minPartVoxels"]))}};
-        const auto admission = feature->SendRequest(std::move(request), [owner, id, preview, threshold,segmentationParameters,normalized](PartSegmentationResult result) {
+        const auto admission = feature->SendRequest(std::move(request), [owner, id, preview, threshold,segmentationParameters,normalized,feature,partBatches,partBatchCounters](PartSegmentationResult result) {
             if (owner) {
                 if(result.status==PartResultStatus::Succeeded || result.status==PartResultStatus::SucceededWithDisplayFailure)*segmentationParameters=normalized;
                 if (result.status == PartResultStatus::Succeeded) preview->RetryFailed();
+                // 分割一次即一个批次；Start 会替换整个零件集，旧批次按目录身份自然隐藏。
+                if ((result.status == PartResultStatus::Succeeded || result.status == PartResultStatus::SucceededWithDisplayFailure)) {
+                    if (const auto catalog = feature->GetPartSetSnapshot()) {
+                        QStringList members;
+                        for (const auto& part : catalog->parts) members.append(GetPartStableKey(part.binding));
+                        AppendPartBatch(*partBatches, *partBatchCounters, "segmentation",
+                            GetRefText(catalog->sourceRevision), catalog->partSetId, members);
+                    }
+                }
                 auto detail = GetPartResult(result);
                 detail["threshold"] = threshold;
                 owner->SetComplete(id, result.status == PartResultStatus::Succeeded ? "Succeeded"
@@ -132,6 +145,66 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
         panel->SetComplete(id, result.status == PartMutationStatus::Succeeded ? "Succeeded" : "Failed", {
             {"status", static_cast<int>(result.status)}, {"binding", GetPartRef(target)},
             {"expectedCatalogRevision", QString::number(expected)}, {"catalogRevision", QString::number(result.catalogRevision)}});
+    });
+    panel->AttachAction("SetPartVisible", {{"target", "selected"}, {"expectedCatalogRevision", "current"}, {"isVisible", true}},
+        [panel, feature](auto id, const auto& params) {
+            const auto catalog = feature->GetPartSetSnapshot();
+            if (!catalog || catalog->isStale) throw std::invalid_argument("请先生成有效零件目录");
+            const auto target = GetPart(params["target"], *catalog);
+            PartStatePatch patch; patch.isVisible = GetBool(params, "isVisible");
+            const auto expected = GetText(params, "expectedCatalogRevision") == "current" ? catalog->catalogRevision : GetId(params["expectedCatalogRevision"]);
+            const auto result = feature->SetPartState(target, patch, expected);
+            panel->SetComplete(id, result.status == PartMutationStatus::Succeeded ? "Succeeded" : "Failed", {
+                {"status", static_cast<int>(result.status)}, {"binding", GetPartRef(target)}, {"isVisible", *patch.isVisible},
+                {"catalogRevision", QString::number(result.catalogRevision)}});
+        });
+    panel->AttachAction("RenameBatch", {{"batchId", ""}, {"name", ""}}, [panel, partBatches](auto id, const auto& params) {
+        const auto batchId = GetText(params, "batchId");
+        const auto name = GetText(params, "name").trimmed();
+        bool found = false;
+        for (int index = 0; index < partBatches->size(); ++index) {
+            auto batch = (*partBatches)[index].toObject();
+            if (batch["id"].toString() != batchId) continue;
+            if (!name.isEmpty()) batch["name"] = name;
+            (*partBatches)[index] = batch; found = true; break;
+        }
+        panel->SetComplete(id, found ? "Renamed" : "Failed", {{"batchId", batchId}, {"name", name}});
+        panel->Observe();
+    }, TestPolicy::View);
+    panel->AttachAction("SetBatchVisible", {{"batchId", ""}, {"isVisible", true}}, [panel, feature, partBatches](auto id, const auto& params) {
+        const auto catalog = feature->GetPartSetSnapshot();
+        if (!catalog || catalog->isStale) throw std::invalid_argument("请先生成有效零件目录");
+        const auto batchId = GetText(params, "batchId");
+        const bool visible = GetBool(params, "isVisible");
+        QSet<QString> members;
+        bool found = false;
+        for (const auto value : *partBatches) {
+            const auto batch = value.toObject();
+            if (batch["id"].toString() != batchId) continue;
+            found = true;
+            for (const auto member : batch["members"].toArray()) members.insert(member.toString());
+            break;
+        }
+        if (!found) {
+            panel->SetComplete(id, "Failed", {{"batchId", batchId}, {"message", "批次已不存在"}});
+            return;
+        }
+        int changed = 0; QStringList failures;
+        for (const auto& part : catalog->parts) {
+            if (!members.contains(GetPartStableKey(part.binding))) continue;
+            // 已是目标状态的成员跳过，避免无变化提交。
+            if (part.presentation.isVisible == visible) continue;
+            PartStatePatch patch; patch.isVisible = visible;
+            const auto current = feature->GetPartSetSnapshot();
+            if (!current) { failures << "Unavailable"; break; }
+            const auto result = feature->SetPartState(part.binding, patch, current->catalogRevision);
+            if (result.status == PartMutationStatus::Succeeded) ++changed;
+            else { failures << QString::number(static_cast<int>(result.status)); break; }
+        }
+        // 合法批次但已无当前成员或全部已是目标状态，与“批次不存在”区分。
+        const auto status = !failures.isEmpty() ? "Failed" : changed ? "Succeeded" : "Unchanged";
+        panel->SetComplete(id, status,
+            {{"batchId", batchId}, {"isVisible", visible}, {"changed", changed}, {"failures", QJsonArray::fromStringList(failures)}});
     });
     panel->AttachAction("Catalog", {}, [panel, feature](auto id, const auto&) { panel->SetComplete(id, "Observed", GetCatalog(*feature)); }, TestPolicy::Read);
     for (const auto& action : {QString("Highlight"), QString("ClearHighlight")}) {
@@ -176,7 +249,7 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
         if (panel->GetContext().workflow.onNavigate) panel->GetContext().workflow.onNavigate("Part", "Paint", {{"target", GetPartRef(target)}});
         panel->SetComplete(id, "ParametersCopied", {{"message", "已选择唯一编辑目标并进入零件编辑"}, {"binding", GetPartRef(target)}});
     });
-    AttachPartEditActions(panel, feature);
+    AttachPartEditActions(panel, feature, partBatches, partBatchCounters);
     panel->onStatistics=[panel,feature] {
         if(panel->GetObservedState()["parametersChanged"].toBool())return false;
         const auto catalog=feature->GetPartSetSnapshot();if(!catalog)return false;
@@ -189,9 +262,10 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
             "来源 "+GetRefText(catalog->sourceRevision)+" · 标签目录修订 "+QString::number(catalog->catalogRevision)+" · 全量正式零件；不替换灰度输入","体积 / mm³","零件数量"));
         return true;
     };
-    panel->onObserve = [panel, feature, preview,segmentationParameters,partListLimit] {
+    panel->onObserve = [panel, feature, preview,segmentationParameters,partListLimit,partBatches] {
         auto summary = GetCatalog(*feature);
         summary["partListLimit"]=QString::number(*partListLimit);
+        summary["batches"]=*partBatches;
         const auto input = panel->GetSession()->GetImageDescriptor();
         try {const auto p=panel->GetActionParameters("Start");summary["parametersChanged"]=input && !segmentationParameters->isEmpty() && QJsonObject{{"source",GetRefText(input->dataRevision)},{"threshold",GetInputNumber(p,"threshold",GetScalarMidpoint(*input))},{"minPartVoxels",QString::number(GetId(p["minPartVoxels"]))}}!=*segmentationParameters;}
         catch(const std::exception&){summary["parametersChanged"]=true;}

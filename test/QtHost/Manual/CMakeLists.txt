@@ -1,5 +1,6 @@
 add_library(qt_feature_test_support STATIC
     App/TestWindow.cpp App/TestSession.cpp App/QtHostPump.cpp App/FeatureSetup.cpp App/TestWorkflow.cpp
+    App/PartBatchEvidence.cpp
     App/RenderBench.cpp App/RenderBench.h App/UiStallSampler.cpp App/UiStallSampler.h
     App/PrototypePages.cpp Support/PrototypePage.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
     Support/TransferEditor.cpp Support/TransferEditor.h

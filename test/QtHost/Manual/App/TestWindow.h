@@ -80,7 +80,8 @@ public:
     void RunChainCombo(const QString& outputDir, const QString& chainId);
     // 测试钩子：逐形状保存 ROI（含特殊形状修复验证）。
     void RunRoiShapes(const QString& outputDir);
-    void RunRoiColorStates(const QString& outputDir);
+    // 测试钩子：零件/孔隙批次收纳证据（分割、两次拆分、显隐耗时、重命名、截图）。
+    void RunPartBatches(const QString& outputDir);    void RunRoiColorStates(const QString& outputDir);
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
     // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。

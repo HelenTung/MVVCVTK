@@ -192,13 +192,12 @@ QString RoiErrorText(int code)
     default: return QStringLiteral("ROI 运算失败");
     }
 }
-// 零件目录的统一显示名：有名称用名称，无名称显示“零件 N”，并带上标签编号。
+// 零件目录的统一显示名：有名称用名称，无名称显示“零件 N”；标签编号只作内部绑定。
 QString PartDisplayName(const QJsonObject& part)
 {
     const auto labelId = part["labelId"].toString();
     const auto name = part["name"].toString();
-    const auto base = name.isEmpty() ? QString("零件 %1").arg(labelId) : name;
-    return labelId.isEmpty() ? base : QString("%1 · 标签 %2").arg(base, labelId);
+    return name.isEmpty() ? QString("零件 %1").arg(labelId) : name;
 }
 // 种子行序列化：每行 x,y,z（拆分再加子对象序号），行间用分号，供既有 seedList/splitSeeds 解析。
 QString SeedRowValue(const QWidget* row, bool split)

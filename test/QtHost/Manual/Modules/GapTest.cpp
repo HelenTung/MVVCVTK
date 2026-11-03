@@ -5,6 +5,7 @@
 #include "Support/RoiSelection.h"
 #include "Host/GapHostFeature.h"
 #include <QPointer>
+#include <QMap>
 #include <limits>
 #include <cmath>
 namespace Manual {
@@ -22,10 +23,13 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
 {
     auto* panel = new ModulePanel(context, "Gap", parent);
     auto runParameters=std::make_shared<QJsonObject>();
+    // 每轮分析一个批次壳；只记录当前会话内各结果集的默认名，逐对象仍走缺陷表。
+    auto batchNames=std::make_shared<QMap<QString,QString>>();
+    auto batchCounters=std::make_shared<QMap<QString,int>>();
     auto listRange=std::make_shared<std::optional<std::array<double,2>>>();
     auto listedReader=std::make_shared<std::shared_ptr<const GapResultReader>>();
     for(const auto& action:QStringList{"Start","Evaluate"})panel->AttachAction(action, GetJson(R"({"isoMode":"DataRangeRatio","dataRangeRatio":0.5,"absoluteIsoValue":null,"backgroundMean":null,"materialMean":null,"filter":false,"minVolumeMM3":0,"parentResult":"","evaluationRoi":"","detectionRoi":"","roiPolicy":"WholeIfIntersects"})"),
-        [panel, feature,runParameters,action](auto id, const auto& params) {
+        [panel, feature,runParameters,action,batchNames,batchCounters](auto id, const auto& params) {
             const auto input = panel->GetSession()->GetImageDescriptor();
             if (!input) throw std::invalid_argument("请先选择体数据输入");
             GapHostStartParams start;
@@ -44,9 +48,17 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
             start.roiPolicy=GetEnum<GapRoiPolicy>(params,"roiPolicy",{{"InsideOnly",GapRoiPolicy::InsideOnly},{"WholeIfIntersects",GapRoiPolicy::WholeIfIntersects}});
             GapHostRequest request; request.action = action=="Evaluate"?GapHostAction::Evaluate:GapHostAction::Start; request.start = start;
             const QPointer<ModulePanel> owner(panel);
-            const auto accepted = (feature->SendRequest(std::move(request), [owner, id, requestedSurface,runParameters,params](GapHostResult result) {
+            const auto accepted = (feature->SendRequest(std::move(request), [owner, id, requestedSurface,runParameters,params,batchNames,batchCounters](GapHostResult result) {
                 if (!owner) return;
                 if(result.status==GapResultStatus::Succeeded || result.status==GapResultStatus::SucceededWithDisplayFailure)*runParameters=params;
+                // 每个新结果集一个批次名；同一来源按运行顺序递增。
+                if(result.status==GapResultStatus::Succeeded || result.status==GapResultStatus::SucceededWithDisplayFailure){
+                    const auto resultRef=GetRefText(result.resultSet);
+                    if(!resultRef.isEmpty() && !batchNames->contains(resultRef)){
+                        const auto source=GetRefText(result.sourceRevision);
+                        (*batchNames)[resultRef]="孔隙分析结果"+QString::number(++(*batchCounters)[source]);
+                    }
+                }
                 auto summary = GetStatistics(result.statistics);
                 summary["isoMode"] = requestedSurface.isoMode == GapIsoMode::AbsoluteValue ? "AbsoluteValue" : "DataRangeRatio";
                 if (requestedSurface.isoMode == GapIsoMode::AbsoluteValue) summary["absoluteIsoValue"] = requestedSurface.absoluteIsoValue;
@@ -258,7 +270,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         panel->GetStatisticsWidget()->SetInteractionModes({"筛选缺陷列表"});
         return true;
     };
-    panel->onObserve = [panel, feature,runParameters,listRange] {
+    panel->onObserve = [panel, feature,runParameters,listRange,batchNames] {
         const auto state = feature->GetState();
         auto summary = GetStatistics(state.statistics);
         summary["analysisState"] = static_cast<int>(state.analysisState);
@@ -277,6 +289,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         summary["palette"] = static_cast<int>(state.display.mode);
         summary["source"] = GetRefText(state.sourceRevision);
         summary["resultSet"] = GetRefText(state.resultSet);
+        summary["gapBatchName"] = batchNames->value(summary["resultSet"].toString(), "孔隙分析结果");
         summary["voidTable"] = GetRefText(state.voidTable);
         summary["isListFiltered"]=listRange->has_value();
         summary["hasNextDefectPage"]=panel->GetStatisticsWidget()->property("defectNext").toJsonValue().toString().toULongLong()<panel->GetStatisticsWidget()->property("defectTotal").toJsonValue().toString().toULongLong();

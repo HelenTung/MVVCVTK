@@ -5,11 +5,16 @@
 #include "Support/RoiSelection.h"
 #include <iostream>
 #include <QPointer>
+#include <QSet>
 #include <type_traits>
 namespace Manual {
-void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationHostFeature> feature)
+void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationHostFeature> feature,
+    std::shared_ptr<QJsonArray> batches, std::shared_ptr<QMap<QString, int>> batchCounters)
 {
-    const auto complete = [owner = QPointer<ModulePanel>(panel), feature](std::uint64_t id, PartSegmentationResult result) {
+    // 提交前的成员稳定键：只有提交成功后差异出的新零件才属于本次运行。
+    auto commitBefore = std::make_shared<QSet<QString>>();
+    auto commitOperation = std::make_shared<QString>();
+    const auto complete = [owner = QPointer<ModulePanel>(panel), feature, batches, batchCounters, commitBefore, commitOperation](std::uint64_t id, PartSegmentationResult result) {
         if (!owner) return;
         auto summary = GetPartResult(result);
         // 原始失败原因只进日志，界面保持中文摘要（与状态行策略一致）。
@@ -36,6 +41,21 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
             for (const auto value : currentParts) targets.append(value.toObject()["binding"]);
             editContext["targets"] = targets;
             editContext.remove("candidateTargets");
+        }
+        // 提交后差异出新零件：拆分且至少两件才构成一个“零件拆分结果”批次。
+        if ((result.status == PartResultStatus::Succeeded || result.status == PartResultStatus::SucceededWithDisplayFailure)
+            && owner->GetContext().records.GetRecord(id)["action"] == "Commit") {
+            if (const auto catalog = feature->GetPartSetSnapshot()) {
+                QStringList added;
+                for (const auto& part : catalog->parts) {
+                    const auto key = GetPartStableKey(part.binding);
+                    if (!commitBefore->contains(key)) added.append(key);
+                }
+                if (*commitOperation == "Split" && added.size() >= 2)
+                    AppendPartBatch(*batches, *batchCounters, "split",
+                        GetRefText(catalog->sourceRevision), catalog->partSetId, added);
+            }
+            commitBefore->clear(); commitOperation->clear();
         }
         if (unchanged) summary["message"] = "没有标签发生变化：区域可能已属于目标零件，或没有符合操作条件的体素。正式结果保持不变。";
         owner->SetComplete(id, unchanged ? "Unchanged" : result.status == PartResultStatus::PreviewReady ? "PreviewReady"
@@ -126,10 +146,15 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
         }, TestPolicy::Compute, true);
     }
     for (const bool commit : {true, false}) panel->AttachAction(commit ? "Commit" : "Discard", {{"previewId", "current"}},
-        [panel, feature, complete, commit](auto id, const auto& p) {
+        [panel, feature, complete, commit, commitBefore, commitOperation](auto id, const auto& p) {
             const auto preview = feature->GetEditPreview();
             const auto previewId = GetText(p, "previewId") == "current" ? (preview ? preview->previewId : 0) : GetId(p["previewId"]);
             if (commit) {
+                // 提交成功后才可判定新零件；先冻结当前目录成员与本轮操作名。
+                commitBefore->clear();
+                if (const auto current = feature->GetPartSetSnapshot())
+                    for (const auto& part : current->parts) commitBefore->insert(GetPartStableKey(part.binding));
+                *commitOperation = panel->GetContext().workflow.partEditContext["operation"].toString();
                 const auto admission = feature->SetEditCommit(previewId, [complete, id](auto result) { complete(id, result); });
                 panel->SetAdmission(id, admission.status == PartAdmissionStatus::Accepted,
                     {{"status", static_cast<int>(admission.status)}, {"previewId", QString::number(previewId)}});

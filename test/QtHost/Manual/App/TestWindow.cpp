@@ -1238,7 +1238,7 @@ void TestWindow::BuildSceneDock()
             const auto expected=module=="Surface"?objectId.startsWith("surface-preview:")?state["previewRequestId"]:state["mesh"]:module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);
             if(!expected.isUndefined()&&expected.toString()!=ref){ShowMessage("所选对象已经变化，请刷新目录后操作。");return;}
         }
-        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||(action=="Visibility"&&patch.contains("isVisible"))){
+        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||(action=="Visibility"&&patch.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。

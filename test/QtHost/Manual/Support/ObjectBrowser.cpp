@@ -10,6 +10,7 @@
 #include <QSignalBlocker>
 #include <QScrollBar>
 #include <QSet>
+#include <QRegularExpression>
 #include <iostream>
 #include <QStyle>
 namespace Manual {
@@ -83,6 +84,35 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     connect(m_tree,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
         if(column!=0)return;
         const auto node=item->data(0,Qt::UserRole).toJsonObject();
+        if(node["kind"]=="part-batch"){
+            // 批次名只在当前会话保存；改名走 Part.RenameBatch，不触碰零件实体。
+            // 显示标题带“ · N 件”，写回前剥掉计数后缀，存储永远只保存纯名称。
+            if(node["actions"].toArray().contains("RenameBatch") && item->text(0)!=node["title"].toString()){
+                auto name=item->text(0);
+                static const QRegularExpression suffix("\\s*·\\s*\\d+\\s*件\\s*$");
+                name.remove(suffix);
+                SendObjectAction(node["id"].toString(),"RenameBatch",{{"name",name.trimmed()}});
+                return;
+            }
+            if(!node["isVisible"].isBool())return;
+            const bool visible=item->checkState(0)==Qt::Checked;
+            const QSignalBlocker blocker(m_tree);
+            // 有批次身份时一次提交整批，减少逐件观察/记录；未分批组仍逐件。
+            if(node["actions"].toArray().contains("SetBatchVisible") && !node["batchId"].toString().isEmpty()){
+                SendObjectAction(node["id"].toString(),"SetBatchVisible",{{"isVisible",visible}});
+                return;
+            }
+            // 已处于目标状态的成员跳过，减少逐件提交与观察。
+            QStringList targets;
+            for(int index=0;index<item->childCount();++index){
+                const auto leaf=item->child(index)->data(0,Qt::UserRole).toJsonObject();
+                if(!leaf["id"].toString().startsWith("part:"))continue;
+                if(leaf["partVisible"].isBool() && leaf["partVisible"].toBool()==visible)continue;
+                targets.append(leaf["id"].toString());
+            }
+            for(const auto& id:targets)SendObjectAction(id,"SetPartVisible",{{"isVisible",visible}});
+            return;
+        }
         if(!node["isVisible"].isBool())return;
         const bool visible=item->checkState(0)==Qt::Checked;
         if(node["kind"]=="group"){
@@ -118,6 +148,11 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         auto* item=m_tree->itemAt(point); if(!item) return; m_tree->setCurrentItem(item);
         const auto node=item->data(0,Qt::UserRole).toJsonObject(); QMenu menu(this);
         const auto ref=node["ref"].toString();
+        if(node["kind"]=="part-batch"){
+            if(node["actions"].toArray().contains("RenameBatch"))
+                menu.addAction("重命名批次",this,[this,item]{m_tree->editItem(item,0);});
+            menu.addSeparator();
+        }
         if(node["kind"]=="group"){
             menu.addSeparator();
             menu.addAction("删除分组",this,[this,item]{DeleteGroup(item);});
@@ -220,14 +255,37 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             }
             if(!present)AppendToCategory(root,"ROI",GroupNode(local,QJsonArray{}));
         }
+        QSet<QString> nested;
+        for(const auto value:moduleNodes) {
+            const auto node=value.toObject(); const auto id=node["id"].toString();
+            if(!id.startsWith("part-batch:") && id!="parts-unbatched") continue;
+            for(const auto child:node["children"].toArray()) nested.insert(child.toObject()["id"].toString());
+        }
         for(const auto value:moduleNodes) {
             auto node=value.toObject(); const auto id=node["id"].toString(); const auto module=node["module"].toString();
+            if(nested.contains(id)) continue;
             const bool reference=id.startsWith("alignment-reference:") || id.startsWith("alignment-recipe:");
             const bool surface=id.startsWith("surface:");
             const bool result=id.startsWith("wall-result:") || id.startsWith("gap-result:") || id.startsWith("alignment-result:");
             const bool candidate=id.startsWith("artifact-candidate:") || id.startsWith("edit-preview:") || id.startsWith("surface-preview:");
             const bool part=id.startsWith("part:");
-            if(!reference && !surface && !result && !candidate && !part) continue;
+            const bool partGroup=id.startsWith("part-batch:") || id=="parts-unbatched";
+            if(!reference && !surface && !result && !candidate && !part && !partGroup) continue;
+            if(partGroup){
+                // 批次保持自身 id 与子项；成员已收在批次下，不再平铺重复。
+                node["kind"]="part-batch";
+                // 摊平列表只给顶层节点补了模块名；嵌套成员必须带上同一模块名，
+                // 否则批次眼提交会因模块为空被工作台丢弃。
+                auto children=node["children"].toArray();
+                for(int index=0;index<children.size();++index){
+                    auto child=children[index].toObject();
+                    if(child["module"].toString().isEmpty())child["module"]=module;
+                    children[index]=child;
+                }
+                node["children"]=children;
+                AppendToCategory(root,"零件目录",node);
+                continue;
+            }
             const auto ref=id.section(':',1);represented.insert(ref);node["ref"]=ref;
             node["id"]="published:"+ref;
             if(node["actions"].toArray().contains("Visibility"))node["isVisible"]=node["status"]=="显示"?true:node["status"]=="隐藏"?false:true;
@@ -278,19 +336,30 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         for(int i=0;i<parent->childCount();++i) old[parent->child(i)->data(0,Qt::UserRole).toJsonObject()["id"].toString()]=parent->child(i);
         for(int i=0;i<nodes.size();++i) {
             const auto node=nodes[i].toObject(); auto* item=old.take(node["id"].toString()); const bool created=!item;
-            if(created){item=new QTreeWidgetItem;parent->insertChild(i,item);item->setExpanded(true);}
+            if(created){item=new QTreeWidgetItem;parent->insertChild(i,item);
+                // 批次默认收起：成员多时仍能一眼看到各批次节点与件数。
+                item->setExpanded(node["kind"]!="part-batch");}
             else if(parent->indexOfChild(item)!=i){parent->takeChild(parent->indexOfChild(item));parent->insertChild(i,item);}
             if(item->data(0,Qt::UserRole).toJsonObject()!=node) {
                 item->setData(0,Qt::UserRole,node);item->setText(0,node["title"].toString());
-                item->setText(1,node["kind"]=="group"?QString("%1 个 ROI").arg(node["count"].toInt()):QString());
+                item->setText(1,node["kind"]=="group"?QString("%1 个 ROI").arg(node["count"].toInt())
+                    :node["kind"]=="part-batch"?QString("%1 件").arg(node["childCount"].toInt()):QString());
                 item->setTextAlignment(1,Qt::AlignRight|Qt::AlignVCenter);
                 auto flags=item->flags();
                 if(node["kind"]=="empty")flags&=~Qt::ItemIsSelectable;else flags|=Qt::ItemIsSelectable;
+                if(node["kind"]=="part-batch" && node["actions"].toArray().contains("RenameBatch"))flags|=Qt::ItemIsEditable;
+                else flags&=~Qt::ItemIsEditable;
                 item->setFlags(flags);
-                if(node["isVisible"].isBool()){item->setFlags(item->flags()|Qt::ItemIsUserCheckable);item->setCheckState(0,node["isVisible"].toBool()?Qt::Checked:Qt::Unchecked);}
+                if(node["isVisible"].isBool()){
+                    item->setFlags(item->flags()|Qt::ItemIsUserCheckable);
+                    const int state=node.contains("checkState")?node["checkState"].toInt():(node["isVisible"].toBool()?2:0);
+                    item->setCheckState(0,static_cast<Qt::CheckState>(state));
+                }
                 else {item->setFlags(item->flags()&~Qt::ItemIsUserCheckable);item->setData(0,Qt::CheckStateRole,QVariant());}
-                item->setToolTip(0,node["title"].toString()+(node["ref"].toString().isEmpty()?QString():"\n修订："+node["ref"].toString())+
-                    (node["status"].toString().isEmpty()?QString():"\n"+node["status"].toString()));
+                item->setToolTip(0,node["tooltip"].toString().isEmpty()
+                    ? node["title"].toString()+(node["ref"].toString().isEmpty()?QString():"\n修订："+node["ref"].toString())+
+                        (node["status"].toString().isEmpty()?QString():"\n"+node["status"].toString())
+                    : node["tooltip"].toString());
                 item->setData(0,Qt::AccessibleTextRole,node["title"].toString());
             }
             reconcile(item,node["children"].toArray()); if(node["id"]==selected)m_tree->setCurrentItem(item);
