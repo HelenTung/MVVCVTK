@@ -78,7 +78,7 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
         m_noticeLabel->setVisible((visible || m_entries.empty()) && !m_notice.isEmpty());
         m_hasRefreshed=false;RefreshWorkflow();
     });
-    if(m_name=="Data"){auto* format=new QLabel("RAW · Float32 · 小端 · X 轴最快",this);format->setObjectName("inputFormat");format->setWordWrap(true);layout->addWidget(format);}
+    if(m_name=="Data"){auto* format=new QLabel("RAW · Float32 / UInt16 / Float16 · 小端 · X 轴最快",this);format->setObjectName("inputFormat");format->setWordWrap(true);layout->addWidget(format);}
     m_businessStage = new QLabel(this); m_businessStage->setObjectName("businessStage"); m_businessStage->setWordWrap(true); m_businessStage->hide();
     m_feedback=new QLabel(this);m_feedback->setObjectName("moduleFeedback");m_feedback->setWordWrap(true);
     m_feedback->setTextFormat(Qt::PlainText);m_feedback->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);

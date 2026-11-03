@@ -113,8 +113,9 @@ ProtoPageSpec BuildImportSpec()
     Options(AddField(input, "import-value-type", "数据类型", "combo", "Float32"),
         {{"Float32", "Float32"}, {"UInt16", "UInt16"}, {"Float16", "Float16"}});
     auto& order = AddField(input, "import-byte-order", "字节序", "modes", "LittleEndian");
-    Options(order, {{"LittleEndian", "小端"}, {"BigEndian", "大端"}});
-    order.columns = 2;
+    // 宿主读取器只接受小端；不展示无法生效的“大端”。
+    Options(order, {{"LittleEndian", "小端"}});
+    order.columns = 1;
     auto& geometry = AddGroup(spec.groups, {});
     AddField(geometry, "import-dimension-title", "体素数量", "heading");
     // 参考实现的初值来自演示数据集；载入数据后由绑定值覆盖。
@@ -134,7 +135,7 @@ ProtoPageSpec BuildImportSpec()
     auto& reset = AddField(info, "reset-import-direction", "单位矩阵", "button");
     reset.bindKind = "localIdentity";
     reset.bindConstant = "import-direction";
-    // 字段接入既有 Load 请求；类型写入 valueType，字节序按钮保持展示但不写请求。
+    // 字段接入既有 Load 请求；类型写入 valueType，值类型已隐含小端，字节序不重复下发。
     auto& groups = spec.groups;
     Bind(groups, "import-file", "Load", "filePath");
     Bind(groups, "import-value-type", "Load", "valueType");

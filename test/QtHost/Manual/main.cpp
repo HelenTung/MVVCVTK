@@ -802,7 +802,7 @@ int main(int argc, char* argv[])
     parser.addOption({"raw-spacing", "加载 RAW 的体素间距 mm X,Y,Z（测试钩子；缺省 1,1,1）", "X,Y,Z"});
     parser.addOption({"raw-origin", "加载 RAW 的物理原点 mm X,Y,Z（测试钩子；缺省 0,0,0）", "X,Y,Z"});
     parser.addOption({"raw-direction", "加载 RAW 的 3×3 方向余弦行主序（测试钩子；缺省单位矩阵）", "9 个数"});
-    parser.addOption({"raw-type", "加载 RAW 的标量类型 Float32/UInt16（测试钩子；缺省 Float32）", "type"});
+    parser.addOption({"raw-type", "加载 RAW 的标量类型 Float32/UInt16/Float16（测试钩子；缺省 Float32）", "type"});
     parser.addOption({"state", "就绪后切到图册状态（测试钩子）", "id"});
     parser.addOption({"click-chain", "载入数据后以进程内鼠标事件跑通 12 页点击链（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"click-chain2", "第二轮点击调查与修复验证（测试钩子，参数为证据目录）", "dir"});

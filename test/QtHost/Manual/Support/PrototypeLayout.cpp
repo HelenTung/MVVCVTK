@@ -33,44 +33,16 @@ const char* GetPrototypeLayoutSchema()
               "type": "combo",
               "options": [
                 [
-                  "Int8",
-                  "Int8"
-                ],
-                [
-                  "UInt8",
-                  "UInt8"
-                ],
-                [
-                  "Int16",
-                  "Int16"
+                  "Float32",
+                  "Float32"
                 ],
                 [
                   "UInt16",
                   "UInt16"
                 ],
                 [
-                  "Int32",
-                  "Int32"
-                ],
-                [
-                  "UInt32",
-                  "UInt32"
-                ],
-                [
-                  "Int64",
-                  "Int64"
-                ],
-                [
-                  "UInt64",
-                  "UInt64"
-                ],
-                [
-                  "Float32",
-                  "Float32"
-                ],
-                [
-                  "Float64",
-                  "Float64"
+                  "Float16",
+                  "Float16"
                 ]
               ]
             },
@@ -83,13 +55,9 @@ const char* GetPrototypeLayoutSchema()
                 [
                   "LittleEndian",
                   "小端"
-                ],
-                [
-                  "BigEndian",
-                  "大端"
                 ]
               ],
-              "columns": 2
+              "columns": 1
             }
           ]
         },
