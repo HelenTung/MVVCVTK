@@ -443,11 +443,12 @@ protected:
     {
         this->SliceMapper->Delete();
         this->SliceMapper = EffectImageSliceMapper::New();
-        // 显示始终从体数据按屏幕像素全分辨率重采样，不做固定分辨率纹理放大；
-        // 只允许 VTK 在交互帧自动降采样，静止帧恢复 1:1 采样。
+        // 显示始终从体数据按屏幕像素全分辨率重采样，不做固定分辨率纹理放大。
+        // 自动降质只在交互帧打开（见 SetVisualState 的 RenderRate 分支）；
+        // 静止帧关闭自动调整，避免宿主持续请求高帧率时把降质永久保留。
         this->ResampleToScreenPixelsOn();
         this->SetImageSampleFactor(1);
-        this->SetAutoAdjustImageQuality(1);
+        this->SetAutoAdjustImageQuality(0);
         m_maskReslice = vtkSmartPointer<vtkImageReslice>::New();
         m_maskReslice->SetInterpolationModeToNearestNeighbor();
         m_maskReslice->SetOutputScalarType(VTK_UNSIGNED_CHAR);
@@ -777,6 +778,16 @@ bool SliceStrategy::SetVisualState(
     const RenderParams& params,
     const UpdateFlags flags)
 {
+    if ((flags & UpdateFlags::RenderRate) != UpdateFlags::None
+        && m_mapper) {
+        // 交互帧允许 VTK 自动降质；静止帧关闭自动调整并还原全分辨率采样。
+        // 不能只依赖宿主下发的帧率：宿主可能始终按交互帧率请求渲染。
+        m_mapper->SetAutoAdjustImageQuality(params.isInteracting ? 1 : 0);
+        if (!params.isInteracting) {
+            m_mapper->ResampleToScreenPixelsOn();
+            m_mapper->SetImageSampleFactor(1);
+        }
+    }
     if ((flags & UpdateFlags::WindowLevel) != UpdateFlags::None
         || (flags & UpdateFlags::Material) != UpdateFlags::None) {
         if (m_slice && m_slice->GetProperty()) {
