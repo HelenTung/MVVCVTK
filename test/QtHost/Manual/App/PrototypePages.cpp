@@ -154,27 +154,30 @@ ProtoPageSpec BuildDisplaySpec()
     auto& quality = AddField(view, "display-quality", "", "modes", "High");
     Options(quality, {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra"}});
     quality.columns = 5;
-    AddField(view, "display-slices", "切片", "check", "true");
-    // 图册中切片子项整体缩进在“切片”复选框之下。
-    auto& sliceBody = AddGroup(spec.groups, {});
-    sliceBody.indent = true;
-    auto& opacityLabel = AddField(sliceBody, "display-opacity-label", "3D不透明度", "label");
-    opacityLabel.indent = true;
-    auto& opacity = AddField(sliceBody, "display-opacity", "", "range", "1");
-    opacity.indent = true;
+    // 3D 与 2D 是显示页的同级分组，不再套“切片”外壳；切片显隐放进 2D 组。
+    auto& group3d = AddGroup(spec.groups, "3D");
+    auto& opacityLabel = AddField(group3d, "display-opacity-label", "3D不透明度", "label");
+    auto& opacity = AddField(group3d, "display-opacity", "", "range", "1");
     opacity.minimum = 0;
     opacity.maximum = 1;
-    auto& planes = AddField(sliceBody, "display-planes", "三维参考平面", "check", "false");
-    planes.indent = true;
-    auto& ruler = AddField(sliceBody, "display-ruler", "显示 3D 比例尺", "check", "true");
-    ruler.indent = true;
-    auto& ruler2d = AddField(sliceBody, "display-ruler-2d", "显示 2D 比例尺", "check", "true");
-    ruler2d.indent = true;
-    auto& axes3d = AddField(sliceBody, "display-axes", "显示三维坐标轴", "check", "false");
-    axes3d.indent = true;
-    auto& fit = AddField(sliceBody, "display-fit", "适配三维视图", "button");
-    fit.indent = true;
+    auto& planes = AddField(group3d, "display-planes", "三维参考平面", "check", "false");
+    auto& ruler = AddField(group3d, "display-ruler", "显示 3D 比例尺", "check", "true");
+    auto& axes3d = AddField(group3d, "display-axes", "显示三维坐标轴", "check", "false");
+    auto& fit = AddField(group3d, "display-fit", "适配三维视图", "button");
     fit.alignLeft = true;
+
+    auto& group2d = AddGroup(spec.groups, "2D");
+    AddField(group2d, "display-slices", "显示切片", "check", "true");
+    auto& ruler2d = AddField(group2d, "display-ruler-2d", "显示 2D 比例尺", "check", "true");
+    auto& sliceAxes = AddField(group2d, "display-slice-axes", "显示切片坐标轴", "check", "false");
+    // 窗宽/窗位与 3D 不透明度同版式：滑杆在左、数值框在右，一项一行。
+    AddField(group2d, "display-gray-slices", "切片灰度", "heading");
+    auto& ww = AddField(group2d, "display-ww", "窗宽 WW", "range", "");
+    ww.rangeMode = "width";
+    auto& wc = AddField(group2d, "display-wc", "窗位 WC", "range", "");
+    wc.rangeMode = "center";
+    auto& autoWindow = AddField(group2d, "display-auto-window", "自动窗宽窗位", "button");
+    autoWindow.alignLeft = true;
     // 梯度不透明度：简洁版（开关 + 下限/上限两点斜坡），点坐标由前端按数据值域
     // 计算，未填时保持自动值；用户填写后以用户输入为准。
     auto& gradient = AddGroup(spec.groups, "梯度不透明度");
@@ -193,18 +196,6 @@ ProtoPageSpec BuildDisplaySpec()
     // ISO 的控件域与初值在运行时取自当前输入数据的灰度范围；无数据时留空并禁用。
     iso.rangeMode = "value";
     iso.sliderCaption = "范围外";
-    AddField(gray, "display-gray-slices", "切片灰度", "heading");
-    auto& ww = AddField(gray, "display-ww", "窗宽 WW", "text", "");
-    ww.row = "display-window";
-    // 参考实现的窗宽/窗位各有滑杆，数值与滑杆双向投影。
-    ww.sliderBelow = true;
-    ww.rangeMode = "width";
-    auto& wc = AddField(gray, "display-wc", "窗位 WC", "text", "");
-    wc.row = "display-window";
-    wc.sliderBelow = true;
-    wc.rangeMode = "center";
-    auto& autoWindow = AddField(gray, "display-auto-window", "自动窗宽窗位", "button");
-    autoWindow.alignLeft = true;
     // 显示图层：2D 灰度/轮廓与 3D 体/表面各自独立，可组合成只看轮廓或只看灰度。
     auto& layers = AddGroup(spec.groups, "显示图层");
     AddField(layers, "layer-gray", "切片灰度图像", "check", "true");
@@ -227,7 +218,6 @@ ProtoPageSpec BuildDisplaySpec()
     crosshair.row = "display-crosshair-row";
     auto& reset = AddField(position, "display-reset", "重置", "button");
     reset.row = "display-crosshair-row";
-    AddField(position, "display-slice-axes", "显示切片坐标轴", "check", "false");
     auto& groups = spec.groups;
     if (auto* field = FindField(groups, "show-3d")) {
         field->bindKind = "viewVisible";
