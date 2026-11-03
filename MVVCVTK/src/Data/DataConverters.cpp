@@ -189,48 +189,6 @@ std::uint64_t HistogramConverter::GetPeakBuildCount() const
     return m_peakCache ? m_peakCache->builds : 0;
 }
 
-std::optional<AutoIsoResult> HistogramConverter::BuildSamplePeaks(
-    const std::shared_ptr<const ImageGrid3DPayload>& source,
-    const std::size_t maxSamples) const
-{
-    if (!source || !source->GetValues()
-        || source->GetComponentCount() != 1) {
-        return std::nullopt;
-    }
-    ImagePeakInput input;
-    input.dimensions = source->GetGeometry().dimensions;
-    input.values = source->GetValues()->data();
-    input.readScalar = GetPeakReader(source->GetValueType());
-    const auto validity = source->GetValidityMask();
-    input.validity = validity ? validity->data() : nullptr;
-    if (!input.readScalar) return std::nullopt;
-    std::size_t count = 1;
-    for (const int dimension : input.dimensions) {
-        if (dimension < 2
-            || count > (std::numeric_limits<std::size_t>::max)()
-                / static_cast<std::size_t>(dimension)) {
-            return std::nullopt;
-        }
-        count *= static_cast<std::size_t>(dimension);
-    }
-    const std::size_t stride = maxSamples == 0 ? 1
-        : std::max<std::size_t>(1, count / maxSamples);
-    std::optional<ImagePeakEstimate> estimate;
-    std::string message;
-    const auto failure = ImagePeakEstimator::BuildEstimate(
-        input, {}, estimate, message, nullptr, 1,
-        ImagePeakDispatch{}, std::function<unsigned()>{}, stride);
-    if (failure != ImagePeakFailure::None || !estimate
-        || !std::isfinite(estimate->isoValue)) {
-        return std::nullopt;
-    }
-    AutoIsoResult result;
-    result.isoValue = estimate->isoValue;
-    result.backgroundValue = estimate->backgroundValue;
-    result.materialValue = estimate->materialValue;
-    return result;
-}
-
 bool HistogramConverter::SetBinCount(int binCount)
 {
     std::lock_guard<std::mutex> lock(m_mutex);

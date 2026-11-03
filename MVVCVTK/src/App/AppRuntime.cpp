@@ -2888,28 +2888,6 @@ std::optional<double> AppRuntime::GetAutoDisplayIso(const VtkRenderInputSnapshot
         ? m_autoDisplayDefaults->isoValue : std::nullopt;
 }
 
-void AppRuntime::EnsureAutoDisplayDefaults(
-    const VtkRenderInputSnapshot& snapshot)
-{
-    if (!m_histogram || !snapshot || !snapshot->data) return;
-    if (!m_autoDisplayDefaults
-        || !GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
-        || !GetSameSource(m_autoDisplayDefaults->snapshot, snapshot)) {
-        m_autoDisplayDefaults = AutoDisplayDefaults{snapshot};
-    }
-    if (m_autoDisplayDefaults->hasResult) return;
-    const auto payload = std::dynamic_pointer_cast<const ImageGrid3DPayload>(
-        snapshot->data->payload);
-    const auto result = m_histogram->BuildSamplePeaks(payload, 1000000);
-    if (!result || !result->isoValue) return;
-    m_autoDisplayDefaults->isoValue = result->isoValue;
-    m_autoDisplayDefaults->backgroundValue = result->backgroundValue;
-    m_autoDisplayDefaults->materialValue = result->materialValue;
-    m_autoDisplayDefaults->hasResult = true;
-    // 峰值已在本次数据阶段计入参数；提交后无需再走迟到的二次应用。
-    m_autoDisplayDefaults->needsApply = false;
-}
-
 void AppRuntime::StartAutoDisplayDefaults() noexcept
 {
     if (!m_isAccepting.load() || !m_autoDisplayDefaults
@@ -2942,10 +2920,6 @@ void AppRuntime::SendAutoDisplayDefaults()
     const auto sharedSource = m_sharedState->GetDataRevision();
     if (!GetSameInput(snapshot, m_renderSnapshot)
         || (GetDataRevisionRefValid(sharedSource) && sharedSource != snapshot->data->self)) {
-        // 数据阶段进行中的快照就是待提交输入：保留已同步算出的默认值，
-        // 不能因尚未提交（renderSnapshot 还是旧值）把它销毁。
-        if (m_dataStage && GetSameInput(snapshot, m_dataStage->nextSnapshot))
-            return;
         m_autoDisplayDefaults.reset();
         return;
     }
@@ -3033,11 +3007,6 @@ DataStageStatus AppRuntime::StartDataStage(
         int dimensions[3]={};snapshot->image->GetDimensions(dimensions);
         if(dimensions[0]<=0||dimensions[1]<=0||dimensions[2]<=0||!snapshot->imageView)return DataStageStatus::Failed;
     } else if(!snapshot->meshView||snapshot->mesh->GetNumberOfPoints()==0)return DataStageStatus::Failed;
-
-    // 默认显示参数必须在阶段参数计算前就绪：否则首帧会按全范围/中点提交，
-    // 相机也按空等值面适配，迟到的峰值无法纠正已提交的呈现。
-    if (snapshot->image && snapshot->data)
-        EnsureAutoDisplayDefaults(snapshot);
 
     DataStage stage;
     stage.isRefresh = isRefresh;
