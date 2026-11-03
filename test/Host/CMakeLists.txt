@@ -98,6 +98,18 @@ set_target_properties(atomic_file_output_tests PROPERTIES
 add_test(NAME Host.AtomicFileOutput COMMAND atomic_file_output_tests)
 SetTestRuntime(Host.AtomicFileOutput atomic_file_output_tests)
 
+# 真实数据最终展示默认值逐位对比探针；不注册为 CTest，运行时显式提供 RAW 路径。
+add_executable(mvvcvtk_robust_range_parity_probe RobustRangeParityProbe.cpp)
+target_link_libraries(mvvcvtk_robust_range_parity_probe PRIVATE
+    mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTKInternal::FeatureSupport
+    ${MVVCVTK_VTK_TARGETS})
+SetTargetDefaults(mvvcvtk_robust_range_parity_probe)
+set_target_properties(mvvcvtk_robust_range_parity_probe PROPERTIES
+    OUTPUT_NAME RobustRangeParityProbe
+    PROJECT_LABEL RobustRangeParityProbe
+    FOLDER "MVVCVTK/test/Automation")
+vtk_module_autoinit(TARGETS mvvcvtk_robust_range_parity_probe MODULES ${MVVCVTK_VTK_TARGETS})
+
 # 不补 vtk_module_autoinit，验证 Host 静态库的最小消费路径。
 add_executable(host_unload_tests HostUnloadTests.cpp)
 target_link_libraries(host_unload_tests PRIVATE MVVCVTK::Host MVVCVTK::FeatureSPI)
