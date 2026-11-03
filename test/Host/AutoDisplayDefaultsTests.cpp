@@ -1540,6 +1540,7 @@ void TestProductReplacementRefreshesClip(int& failures)
     }
     Check(isCameraUnchanged,
         "product replacement only refreshes the clip, not the camera", failures);
+}
 
 // 稳健值域不得在界面线程扫描：提交先写完整值域默认，后台结果迟到后只替换
 // 仍为默认派生的传递函数；显式节点与 WW/WC/ISO 不受影响。

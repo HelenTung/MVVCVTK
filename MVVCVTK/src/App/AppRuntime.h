@@ -360,7 +360,14 @@ private:
     void SendAutoDisplayDefaults();
     // 稳健值域的后台估计与迟到应用：只替换提交时仍是默认派生、且未被
     // 用户/调用方改写的默认传递函数；窗口与 ISO 仍由 AutoDisplayDefaults 负责。
-    void StartRobustRangeEstimatorLocked(const VtkRenderInputSnapshot&) noexcept;
+    // 后台估计准入结果：QueueFull 可等现有任务完成通知后重试，其余失败计数。
+    enum class RobustRangeStart : std::uint8_t {
+        Started,
+        RetryLater,
+        Unavailable
+    };
+    RobustRangeStart StartRobustRangeEstimatorLocked(
+        const VtkRenderInputSnapshot&) noexcept;
     void SendRobustRangeDefaults();
     void ResetRobustRangeDefaults() noexcept;
     void ResetRobustRangeDefaultsLocked() noexcept;
@@ -392,7 +399,12 @@ private:
         std::optional<RobustScalarRange> result;
         bool hasResult = false;
         bool isApplied = false;
+        // 非 QueueFull 的准入失败/异常对同一修订最多重试固定次数，耗尽后
+        // 永久沿用完整值域；不在界面线程反复写日志。
+        int admissionFailures = 0;
     };
+    // 只记录状态不写 I/O；供测试/诊断读取。
+    std::string m_robustRangeDiagnostic;
     // 结果只含四个标量；按数据修订保留少量历史，切回同一输入可直接复用。
     struct CachedRobustRange final {
         DataRevisionRef data;

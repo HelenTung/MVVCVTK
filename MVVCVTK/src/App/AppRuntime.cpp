@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -65,6 +66,37 @@ bool GetTransferEqual(
     }
     const auto isSame = [](const double a, const double b) {
         return std::abs(a - b) <= 1e-9;
+    };
+    for (std::size_t index = 0; index < left.colorNodes.size(); ++index) {
+        const auto& a = left.colorNodes[index];
+        const auto& b = right.colorNodes[index];
+        if (!isSame(a.scalar, b.scalar) || !isSame(a.r, b.r)
+            || !isSame(a.g, b.g) || !isSame(a.b, b.b)) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0; index < left.opacityNodes.size(); ++index) {
+        if (!isSame(left.opacityNodes[index].scalar,
+                right.opacityNodes[index].scalar)
+            || !isSame(left.opacityNodes[index].opacity,
+                right.opacityNodes[index].opacity)) {
+            return false;
+        }
+    }
+    return true;
+}
+// 浮点元素的逐位相等（按 IEEE 位模式比较，不做容差）。用于判断“仍是提交时写入的
+// 默认传递函数”，来源（自动/显式）另行校验；数值近似相等不能替代来源判断。
+bool GetTransferBitsEqual(
+    const VolumeTransferFunction& left,
+    const VolumeTransferFunction& right)
+{
+    if (left.colorNodes.size() != right.colorNodes.size()
+        || left.opacityNodes.size() != right.opacityNodes.size()) {
+        return false;
+    }
+    const auto isSame = [](const double a, const double b) {
+        return std::memcmp(&a, &b, sizeof(double)) == 0;
     };
     for (std::size_t index = 0; index < left.colorNodes.size(); ++index) {
         const auto& a = left.colorNodes[index];
@@ -3099,8 +3131,9 @@ void AppRuntime::ResetRobustRangeDefaults() noexcept
 {
     const std::lock_guard<std::mutex> lock(m_robustRangeMutex);
     ResetRobustRangeDefaultsLocked();
-    // 停止或清空显示输入后不再保留历史结果。
+    // 停止或清空显示输入后不再保留历史结果与诊断。
     m_robustRangeCache.clear();
+    m_robustRangeDiagnostic.clear();
 }
 
 void AppRuntime::ResetRobustRangeDefaultsLocked() noexcept
@@ -3111,34 +3144,34 @@ void AppRuntime::ResetRobustRangeDefaultsLocked() noexcept
     m_robustRange.reset();
 }
 
-void AppRuntime::StartRobustRangeEstimatorLocked(
+AppRuntime::RobustRangeStart AppRuntime::StartRobustRangeEstimatorLocked(
     const VtkRenderInputSnapshot& snapshot) noexcept
 {
     if (!m_isAccepting.load() || !m_robustRange || m_robustRange->hasResult
-        || m_robustRange->state) return;
+        || m_robustRange->state) return RobustRangeStart::Unavailable;
     if (!snapshot || !snapshot->data || !snapshot->image
         || m_robustRange->data != snapshot->data->self
-        || !m_taskExecutor) return;
+        || !m_taskExecutor) return RobustRangeStart::Unavailable;
     const auto payload = std::dynamic_pointer_cast<const ImageGrid3DPayload>(
         snapshot->data->payload);
     const auto values = payload ? payload->GetValues() : ImageScalarBytes{};
-    if (!values || !values->data()) return;
+    if (!values || !values->data()) return RobustRangeStart::Unavailable;
     const auto type = payload->GetValueType();
     // RAW Float16 在加载边界统一转成 float32 载荷（RawVolumeDataManager::
     // SetDataLoaded 分配 VTK_FLOAT 并由 SetRasScalarsF16 转换，CreateImagePayload
     // 记录 Float32），此处只防御异常载荷，避免用错误宽度读出 NaN 采样。
     if (type == ImageValueType::Unknown
-        || type == ImageValueType::Float16) return;
+        || type == ImageValueType::Float16) return RobustRangeStart::Unavailable;
     const auto components = payload->GetComponentCount();
     const auto scalarBytes = GetImageValueBytes(type);
     const auto* scalars = snapshot->image->GetPointData()
         ? snapshot->image->GetPointData()->GetScalars() : nullptr;
-    if (!scalars) return;
+    if (!scalars) return RobustRangeStart::Unavailable;
     const auto tupleCount = static_cast<std::size_t>(
         scalars->GetNumberOfTuples());
     if (components == 0 || scalarBytes == 0 || tupleCount == 0
         || tupleCount > values->size() / scalarBytes / components) {
-        return;
+        return RobustRangeStart::Unavailable;
     }
     try {
         // 状态分配与任务构造都纳入异常回退：本函数标 noexcept，分配失败
@@ -3170,8 +3203,7 @@ void AppRuntime::StartRobustRangeEstimatorLocked(
                 catch (...) {
                     message = "robust scalar range estimation failed";
                 }
-                // 诊断只随结果带回，由 owner 线程按需输出；worker 不直接写
-                // 共享流对象，避免与调用方的流缓冲替换竞争。
+                // 诊断只随结果带回；worker 与 owner 都不在界面线程写日志。
                 {
                     const std::lock_guard<std::mutex> lock(state->mutex);
                     state->result = std::move(result);
@@ -3184,16 +3216,16 @@ void AppRuntime::StartRobustRangeEstimatorLocked(
             std::move(work), LoadEventKind::None);
         if (admission == TaskAdmissionResult::Accepted) {
             m_robustRange->state = std::move(state);
-            return;
+            return RobustRangeStart::Started;
         }
         // QueueFull 不保留请求：等现有任务完成通知后按同一输入重试。
-        if (admission == TaskAdmissionResult::QueueFull) return;
+        if (admission == TaskAdmissionResult::QueueFull)
+            return RobustRangeStart::RetryLater;
     }
     catch (...) {
     }
     // 后台 lane 不可用时不回退到界面线程扫描，保持完整值域默认。
-    std::cerr << "[RobustRange] 默认传递函数沿用完整值域: "
-        "statistics task unavailable\n";
+    return RobustRangeStart::Unavailable;
 }
 
 void AppRuntime::SendRobustRangeDefaults()
@@ -3219,8 +3251,22 @@ void AppRuntime::SendRobustRangeDefaults()
     }
     auto& range = *m_robustRange;
     if (!range.hasResult) {
-        if (!range.state) StartRobustRangeEstimatorLocked(committed);
-        if (!range.state) return;
+        if (!range.state) {
+            const auto start = StartRobustRangeEstimatorLocked(committed);
+            if (start == RobustRangeStart::RetryLater) return;
+            if (start == RobustRangeStart::Unavailable) {
+                // 同一修订的非 QueueFull 失败最多重试固定次数，耗尽后永久沿用
+                // 完整值域；只在状态里记录诊断，不在界面线程写同步日志。
+                constexpr int admissionFailureLimit = 3;
+                if (++range.admissionFailures >= admissionFailureLimit) {
+                    range.hasResult = true;
+                    m_robustRangeDiagnostic =
+                        "RobustRange: statistics task unavailable";
+                }
+                return;
+            }
+            if (!range.state) return;
+        }
         bool isFinished = false;
         std::optional<RobustScalarRange> result;
         std::string message;
@@ -3235,27 +3281,24 @@ void AppRuntime::SendRobustRangeDefaults()
         range.hasResult = true;
         range.result = std::move(result);
         if (range.result) CacheRobustRangeLocked(range.data, *range.result);
-        // 仅在真正失败（异常/框架错误）时提示；值域不可分辨属于正常回退。
+        // 值域不可分辨属于正常回退；真正失败只记录状态，不写同步日志。
         if (!range.result && !message.empty())
-            std::cerr << "[RobustRange] 默认传递函数沿用完整值域: "
-                << message << '\n';
+            m_robustRangeDiagnostic = "RobustRange: " + message;
     }
     // 数据事务期间不改展示真源；下一轮本函数会在同一输入上继续尝试。
     if (range.isApplied || !range.result || m_dataStage) return;
     if (!GetSameInput(committed, m_renderSnapshot)) return;
-    // 显式来源（用户/调用方写入的节点）永不覆盖，即使数值恰好等于回退默认；
-    // 只在仍为自动来源且当前值仍为提交时写入的回退值时替换。SetAutoTransfer
-    // 内部再次核验自动来源，避免检查与写入之间被显式设置穿透。
+    // 来源标记是首要条件；数值按 IEEE 位模式精确比较，不使用 1e-9 近似。
     if (!m_viewState->GetTransferAuto()
-        || !GetTransferEqual(
+        || !GetTransferBitsEqual(
             m_viewState->GetVolumeTransferFunction(), plan->function)) {
         return;
     }
     const auto function = GetDefaultVolumeTransfer(committed, &*range.result);
     if (!function) return;
-    range.isApplied = true;
-    // 窗口宽/中心与 ISO 的迟到语义由 AutoDisplayDefaults 单独负责。
-    (void)m_viewState->SetAutoTransfer(*function);
+    // 只有实际写入成功才记为已应用；SetAutoTransfer 内部对来源的拒绝不吞掉
+    // 将来的自动恢复（届时仍可再次应用），也不提前结束本修订的迟到窗口。
+    if (m_viewState->SetAutoTransfer(*function)) range.isApplied = true;
 }
 
 DataStageStatus AppRuntime::StartDataStage(
