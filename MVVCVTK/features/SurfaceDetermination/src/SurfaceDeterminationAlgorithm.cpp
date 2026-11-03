@@ -67,6 +67,30 @@ void CheckCancellation(std::size_t &count, const SurfaceCancelCheck &cancelled)
         throw SurfaceCancelled{};
 }
 
+// P5：按连续下标区间并行。段内只写各自下标，合并按段序进行，
+// 整数计数与 min/max 与串行结果逐位一致；浮点累加仍在调用方串行完成。
+template<class Body> void RunPointRanges(std::size_t count, unsigned threadLimit, Body&& body)
+{
+    const auto limit=std::max(1U,threadLimit);
+    const auto threads=static_cast<unsigned>(std::max<std::size_t>(1,std::min<std::size_t>(limit,count/65536)));
+    if(threads<=1){body(std::size_t(0),count,0u);return;}
+    std::vector<std::pair<std::size_t,std::size_t>> ranges;ranges.reserve(threads);
+    const auto width=count/threads,extra=count%threads;std::size_t begin=0;
+    for(unsigned worker=0;worker<threads;++worker){const auto length=width+(worker<extra?1:0);ranges.emplace_back(begin,begin+length);begin+=length;}
+    std::vector<std::thread> workers;workers.reserve(threads-1);
+    std::vector<std::exception_ptr> failures(threads);
+    const auto run=[&](unsigned worker) noexcept {
+        try{body(ranges[worker].first,ranges[worker].second,worker);}
+        catch(...){failures[worker]=std::current_exception();}
+    };
+    unsigned started=1;
+    for(;started<threads;++started){try{workers.emplace_back(run,started);}catch(...){break;}}
+    run(0);
+    for(;started<threads;++started)run(started);
+    for(auto& worker:workers)if(worker.joinable())worker.join();
+    for(auto& failure:failures)if(failure)std::rethrow_exception(failure);
+}
+
 using SurfaceCpu::CpuSamplingPlan;
 using SurfaceCpu::CpuSamplingLease;
 using SurfaceCpu::GetCpuSamplingPlan;
@@ -1756,41 +1780,65 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
         std::numeric_limits<double>::max(),
         std::numeric_limits<double>::lowest()
     };
-    std::size_t pointIndex=0;
-    for (SurfacePointRecord& record : records) {
-        CheckCancellation(cancellationBatch, cancelled);
-        // 风险已在三角面准备时判定；恢复仍在采样后执行，使用采样完成的 seedNormalModel。
-        if (GetSurfaceFlag(record.flags,SurfacePointFlags::TriangleFlipRisk)) {
-            record.positionModel=originalPoints[pointIndex];
-            record.offsetFromSeed=0;
-            record.normalModel={GetFiniteFloat(record.seedNormalModel[0]),
-                                GetFiniteFloat(record.seedNormalModel[1]),
-                                GetFiniteFloat(record.seedNormalModel[2])};
+    struct PointRangeTotals final {
+        std::uint64_t accepted=0, lowContrast=0, truncated=0;
+        bool isTruncated=false;
+        std::array<double,6> bounds{
+            std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest(),
+            std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest(),
+            std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()};
+    };
+    const auto pointCount = records.size();
+    // 固定 24 个槽位：未使用的槽保持中性值，按区间顺序合并不会改变结果。
+    std::vector<PointRangeTotals> rangeTotals(24);
+    const auto outputThreads=GetCpuSamplingPlan().threadLimit;
+    RunPointRanges(pointCount,outputThreads,[&](std::size_t first,std::size_t last,unsigned worker){
+        std::size_t localBatch=0;
+        auto& acc=rangeTotals[worker];
+        for(std::size_t pointIndex=first;pointIndex<last;++pointIndex){
+            CheckCancellation(localBatch,cancelled);
+            SurfacePointRecord& record=records[pointIndex];
+            // 风险已在三角面准备时判定；恢复仍在采样后执行，使用采样完成的 seedNormalModel。
+            if (GetSurfaceFlag(record.flags,SurfacePointFlags::TriangleFlipRisk)) {
+                record.positionModel=originalPoints[pointIndex];
+                record.offsetFromSeed=0;
+                record.normalModel={GetFiniteFloat(record.seedNormalModel[0]),
+                                    GetFiniteFloat(record.seedNormalModel[1]),
+                                    GetFiniteFloat(record.seedNormalModel[2])};
+            }
+            record.objectIndex = objectIndex;
+            const bool roiBoundary = GetPointAtRoiBoundary(volume, record.positionModel);
+            auto& classified=classifications[pointIndex];
+            classified={SurfaceContract::GetPointValid(record,params.method)?1.:0.,
+                GetPointAtDataBoundary(volume.geometry,record.positionModel,boundaryTolerance)?1.:0.,
+                roiBoundary?1.:0.};
+            if (classified[0]!=0) ++acc.accepted;
+            if (GetSurfaceFlag(
+                    record.flags, SurfacePointFlags::LowContrast)) {
+                ++acc.lowContrast;
+            }
+            if (GetSurfaceFlag(record.flags, SurfacePointFlags::ProfileClipped) ||
+                GetSurfaceFlag(record.flags, SurfacePointFlags::RoiBoundary) ||
+                classified[1]!=0 || classified[2]!=0)
+            {
+                acc.isTruncated = true;
+                ++acc.truncated;
+            }
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                acc.bounds[axis * 2] = std::min(acc.bounds[axis * 2], record.positionModel[axis]);
+                acc.bounds[axis * 2 + 1] = std::max(acc.bounds[axis * 2 + 1], record.positionModel[axis]);
+            }
         }
-        record.objectIndex = objectIndex;
-        const bool roiBoundary = GetPointAtRoiBoundary(volume, record.positionModel);
-        auto& classified=classifications[pointIndex++];
-        classified={SurfaceContract::GetPointValid(record,params.method)?1.:0.,
-            GetPointAtDataBoundary(volume.geometry,record.positionModel,boundaryTolerance)?1.:0.,
-            roiBoundary?1.:0.};
-        if (classified[0]!=0) ++acceptedCount;
-        if (GetSurfaceFlag(
-                record.flags, SurfacePointFlags::LowContrast)) {
-            ++lowContrastCount;
-        }
-        if (GetSurfaceFlag(record.flags, SurfacePointFlags::ProfileClipped) ||
-            GetSurfaceFlag(record.flags, SurfacePointFlags::RoiBoundary) ||
-            classified[1]!=0 || classified[2]!=0)
-        {
-            isTruncated = true;
-            ++totals.truncated;
-        }
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            CheckCancellation(cancellationBatch, cancelled);
-            bounds[axis * 2] = std::min(
-                bounds[axis * 2], record.positionModel[axis]);
-            bounds[axis * 2 + 1] = std::max(
-                bounds[axis * 2 + 1], record.positionModel[axis]);
+    });
+    // 合并严格按区间顺序：整数求和与 min/max 均与串行逐位一致。
+    for(const auto& acc:rangeTotals){
+        acceptedCount+=acc.accepted;
+        lowContrastCount+=acc.lowContrast;
+        totals.truncated+=acc.truncated;
+        isTruncated=isTruncated||acc.isTruncated;
+        for(std::size_t axis=0;axis<3;++axis){
+            bounds[axis*2]=std::min(bounds[axis*2],acc.bounds[axis*2]);
+            bounds[axis*2+1]=std::max(bounds[axis*2+1],acc.bounds[axis*2+1]);
         }
     }
     double validArea = 0.0;
@@ -1861,14 +1909,19 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
     totals.lowContrast+=lowContrastCount;
     totals.rejected+=records.size()-acceptedCount;
     const auto pointOffset=static_cast<std::uint32_t>(firstPoint);
-    auto indexOffset=std::size_t(firstTriangle)*3;
-    for (const auto &triangle : triangles) {
-        CheckCancellation(cancellationBatch,cancelled);
-        for (const auto pointId : triangle.vertices) {
-            CheckCancellation(cancellationBatch,cancelled);
-            result.triangleIndices[indexOffset++]=pointOffset+pointId;
+    const auto indexBase=std::size_t(firstTriangle)*3;
+    const auto triangleCount=triangles.size();
+    RunPointRanges(triangleCount,outputThreads,[&](std::size_t first,std::size_t last,unsigned){
+        std::size_t localBatch=0;
+        for(std::size_t triangleIndex=first;triangleIndex<last;++triangleIndex){
+            CheckCancellation(localBatch,cancelled);
+            const auto& triangle=triangles[triangleIndex];
+            for(unsigned corner=0;corner<3;++corner){
+                CheckCancellation(localBatch,cancelled);
+                result.triangleIndices[indexBase+triangleIndex*3+corner]=pointOffset+triangle.vertices[corner];
+            }
         }
-    }
+    });
     result.objects[objectIndex]=std::move(object);
 }
 
