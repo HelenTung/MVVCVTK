@@ -93,6 +93,8 @@ struct AppViewUpdate final {
     std::optional<RulerParams> ruler;
     // 视图重置：除窗宽窗位回 Auto 外，把传递函数恢复为按当前数据计算的默认节点。
     bool resetTransfer = false;
+    // 把 ISO 恢复为按当前数据自动推导的默认值；清除“用户显式阈值”来源。
+    bool resetIso = false;
 };
 
 struct AppViewState final {
@@ -103,6 +105,10 @@ struct AppViewState final {
     double isoThreshold = 0.0;
     // 私有补偿快照保留阈值来源，避免回滚把默认值变成显式输入。
     bool hasExplicitIso = false;
+    // 当前输入自动推导的展示默认值；未计算或输入不匹配时为空。只读，不参与写入。
+    std::optional<double> autoIsoThreshold;
+    std::optional<double> autoBackgroundValue;
+    std::optional<double> autoMaterialValue;
     BackgroundColor background;
     std::array<double, 3> spacing{};
     WindowLevelParams windowLevel;

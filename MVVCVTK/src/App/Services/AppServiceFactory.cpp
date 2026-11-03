@@ -428,6 +428,7 @@ private:
         if (update.isoThreshold) {
             m_service->SetIsoThreshold(*update.isoThreshold);
         }
+        if (update.resetIso && !m_service->ResetIsoToAuto()) return false;
         if (update.background) m_service->SetBackground(*update.background);
         if (update.visibility) {
             const auto& visibility = *update.visibility;
@@ -506,6 +507,12 @@ private:
             m_service->GetVolumeTransferFunction();
         state.isTransferAuto = m_service->GetTransferAuto();
         state.isoThreshold = m_service->GetIsoThreshold();
+        {
+            const auto autoValues = m_service->GetAutoDisplayValues();
+            state.autoIsoThreshold = autoValues.isoValue;
+            state.autoBackgroundValue = autoValues.backgroundValue;
+            state.autoMaterialValue = autoValues.materialValue;
+        }
         {
             std::lock_guard<std::mutex> lock(m_service->m_transitionMutex);
             state.hasExplicitIso = m_service->m_hasExplicitIso;

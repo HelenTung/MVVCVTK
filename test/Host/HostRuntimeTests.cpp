@@ -67,6 +67,7 @@ public:
         return hasCamera ? std::optional<ViewCameraState>{camera} : std::nullopt;
     }
     bool SetCameraStyle(VizMode) override { return true; }
+    bool ResetCamera() override { return true; }
     bool SetInteractorReady() override { return true; }
     bool GetIsInputIdle() const override { return true; }
     bool SetInputEnabled(bool) override { return true; }
@@ -599,6 +600,96 @@ struct RealCandidateFixture final {
     ~RealCandidateFixture() { if (!Stop()) std::cerr << "Real candidate fixture did not stop its workers\n"; }
 };
 
+bool GetAutoIsoRequestValid()
+{
+    const auto check = [](const bool value, const char* reason) {
+        if (!value) std::cerr << "Auto ISO request: " << reason << '\n';
+        return value;
+    };
+    // 公开 DTO 映射：自动默认值只读字段必须原样投影，缺失时保持空。
+    {
+        HostRenderViewRuntime mappingView;
+        AppViewState appState;
+        appState.autoIsoThreshold = 1.5;
+        appState.autoBackgroundValue = -2.0;
+        appState.autoMaterialValue = 3.0;
+        const auto mapped = mappingView.BuildViewState(appState);
+        if (!check(mapped.autoIsoThreshold == std::optional<double>{1.5}
+            && mapped.autoBackgroundValue == std::optional<double>{-2.0}
+            && mapped.autoMaterialValue == std::optional<double>{3.0},
+            "Host presentation maps the automatic defaults")) return false;
+        const auto emptyMapped = mappingView.BuildViewState(AppViewState{});
+        if (!check(!emptyMapped.autoIsoThreshold && !emptyMapped.autoBackgroundValue
+            && !emptyMapped.autoMaterialValue,
+            "Host presentation keeps uncomputed automatic defaults empty")) return false;
+    }
+    RealCandidateFixture f;
+    if (!check(f.Build(true), "fixture construction")) return false;
+    const auto display = [&](auto applied, auto complete) {
+        return f.coordinator->SendDisplayComplete(std::move(applied), std::move(complete));
+    };
+    const auto dispatch = [&](HostRequest&& request) {
+        int completions = 0;
+        bool succeeded = false;
+        const bool admitted = f.router->Dispatch(std::move(request), [&](const bool success) {
+            ++completions;
+            succeeded = success;
+        }, display);
+        const auto status = f.coordinator->SendUpdates();
+        return admitted && status == HostFrameCoordinator::FlushStatus::Completed
+            && completions == 1 && succeeded;
+    };
+    const auto initial = f.ports[0].app.view->GetViewState();
+    if (!check(initial.isoThreshold == 0.5 && initial.hasExplicitIso,
+        "explicit ISO precondition")) return false;
+    // 无峰值时自动重置使用共享范围的回退（与 A1 自动窗宽窗位口径一致）。
+    const double expectedAutoIso = 0.5 * (initial.scalarRange[0] + initial.scalarRange[1]);
+    HostViewSetRequest autoRequest;
+    autoRequest.targetView.viewId = "0";
+    autoRequest.isoAuto = true;
+    if (!check(dispatch(std::move(autoRequest)), "isoAuto request completes")) return false;
+    const auto autoState = f.ports[0].app.view->GetViewState();
+    if (!check(!autoState.hasExplicitIso
+        && autoState.isoThreshold == expectedAutoIso,
+        "isoAuto restores the automatic ISO and clears the explicit source")) return false;
+    HostViewSetRequest repeatAuto;
+    repeatAuto.targetView.viewId = "0";
+    repeatAuto.isoAuto = true;
+    if (!check(dispatch(std::move(repeatAuto)), "repeated isoAuto request completes")) return false;
+    if (!check(f.ports[0].app.view->GetViewState().isoThreshold == autoState.isoThreshold,
+        "repeated isoAuto resolves to the same shared automatic value")) return false;
+    const auto autoScene = f.frames.GetSceneState(0);
+    if (!check(autoScene && autoScene->presentation
+        && autoScene->presentation->isoThreshold == autoState.isoThreshold,
+        "isoAuto result is published to the Host presentation")) return false;
+
+    HostViewSetRequest manual;
+    manual.targetView.viewId = "0";
+    manual.iso = 1.25;
+    if (!check(dispatch(std::move(manual)), "manual ISO request completes")) return false;
+    HostViewResetRequest reset;
+    reset.targetView.viewId = "0";
+    reset.resetIso = true;
+    if (!check(dispatch(std::move(reset)), "resetIso request completes")) return false;
+    const auto resetState = f.ports[0].app.view->GetViewState();
+    if (!check(resetState.isoThreshold == autoState.isoThreshold && !resetState.hasExplicitIso,
+        "ResetView.resetIso restores the automatic ISO")) return false;
+
+    HostViewSetRequest conflict;
+    conflict.targetView.viewId = "0";
+    conflict.iso = 1.0;
+    conflict.isoAuto = true;
+    int completions = 0;
+    bool succeeded = true;
+    const bool admitted = f.router->Dispatch(std::move(conflict), [&](const bool success) {
+        ++completions;
+        succeeded = success;
+    }, display);
+    (void)f.coordinator->SendUpdates();
+    return check(admitted && completions == 1 && !succeeded,
+        "iso plus isoAuto is rejected without changing the view");
+}
+
 bool GetInvalidAutoIsoRangeValid(const HostRenderMode mode)
 {
     const auto check = [](const bool value, const char* reason) {
@@ -1039,6 +1130,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "transition") return GetDataTransitionTests() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "resources") return GetResourceLifetimeTests() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "defaults") return GetAutoDisplayDefaultsFailCount() == 0 ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "auto-iso") return GetAutoIsoRequestValid() ? 0 : 1;
     int failures = 0;
     const auto check = [&](bool value, const char* name) {
         std::cout << (value ? "[PASS] " : "[FAIL] ") << name << '\n';

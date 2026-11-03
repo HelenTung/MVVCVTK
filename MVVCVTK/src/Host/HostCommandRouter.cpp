@@ -697,6 +697,8 @@ bool HostCommandRouter::Impl::SetSession(
 bool HostCommandRouter::Impl::SetView(
     const HostViewSetRequest& request) const
 {
+    // iso 与 isoAuto 同时提供时无法判断用户意图，整次请求拒绝。
+    if (request.isoAuto && *request.isoAuto && request.iso) return false;
     // 1. 先在局部候选中解析目标并完成所有字段校验。
     // 2. 将已解析的更新交给私有跨组件事务。
     auto candidate = BuildViewCandidate(request);
@@ -710,6 +712,7 @@ bool HostCommandRouter::Impl::SetView(
         candidate->volumeTransferFunction;
     update.gradientOpacity = candidate->gradientOpacity;
     update.isoThreshold = candidate->iso;
+    update.resetIso = request.isoAuto.value_or(false);
     update.background = candidate->background;
     update.windowLevel = candidate->windowLevel;
     update.volumeQuality = candidate->volumeQuality;
@@ -743,7 +746,7 @@ bool HostCommandRouter::Impl::ResetView(
         return false;
     }
 
-    return HostViewTransaction(view, update, context, route->stopView).ResetView();
+    return HostViewTransaction(view, update, context, route->stopView).ResetView(request.resetIso);
 }
 
 bool HostCommandRouter::Impl::SetTool(

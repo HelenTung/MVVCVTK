@@ -87,6 +87,15 @@ public:
     bool GetTransferAuto() const;
     void SetIsoThreshold(double val);
     double GetIsoThreshold() const;
+    // 按当前输入把 ISO 恢复为自动来源；峰值未就绪时先用范围中点，晚到峰值仍可覆盖。
+    bool ResetIsoToAuto();
+    struct AutoDisplayValues final {
+        std::optional<double> isoValue;
+        std::optional<double> backgroundValue;
+        std::optional<double> materialValue;
+    };
+    // 仅当自动峰值属于当前已提交输入时返回，逾期/未计算返回空。
+    AutoDisplayValues GetAutoDisplayValues() const;
     void SetBackground(const BackgroundColor& bg);
     BackgroundColor GetBackground() const;
     bool SetSpacing(double sx, double sy, double sz);
@@ -349,6 +358,13 @@ private:
     void StartAutoDisplayDefaults() noexcept;
     void SendAutoDisplayDefaults();
     std::optional<double> GetAutoDisplayIso(const VtkRenderInputSnapshot&) const;
+    // 自动 ISO 默认值的唯一来源：优先同输入已完成的峰值，否则使用共享回退规则。
+    // 数据提交路径与“自动 ISO”请求都从这里取值，禁止各自再写一套回退。
+    std::optional<double> GetAutomaticIsoDefault(const VtkRenderInputSnapshot&,
+        const std::array<double, 2>& scalarRange) const;
+    // 数据提交阶段实际采用的默认 ISO（无峰值时的回退值），供自动重置复用同一来源。
+    std::optional<double> m_stageDefaultIso;
+    DataRevisionRef m_stageDefaultIsoSource;
     bool GetStageCurrent(const DataStage& stage) const;
     static bool GetSameInput(
         const VtkRenderInputSnapshot& left,

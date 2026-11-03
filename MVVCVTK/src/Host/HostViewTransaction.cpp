@@ -65,7 +65,7 @@ bool HostViewTransaction::SetView(const AppViewUpdate& update,
     return true;
 }
 
-bool HostViewTransaction::ResetView() const
+bool HostViewTransaction::ResetView(const bool resetIso) const
 {
     if (!m_view || !m_update || !m_context) return false;
     const AppViewState oldState = m_view->GetViewState();
@@ -76,6 +76,8 @@ bool HostViewTransaction::ResetView() const
     viewUpdate.windowLevelMode = WindowLevelMode::Auto;
     // 视图重置同时把传递函数恢复为按当前数据计算的默认节点（不新增按钮）。
     viewUpdate.resetTransfer = true;
+    // 仅在调用方明确要求时把 ISO 恢复为自动来源；默认保持现有阈值语义。
+    viewUpdate.resetIso = resetIso;
     if (!m_view->SendViewUpdate(viewUpdate)) return false;
     const AppViewState nextState = m_view->GetViewState();
     if (nextState.revision <= oldState.revision) {

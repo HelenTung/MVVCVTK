@@ -1383,6 +1383,53 @@ double AppRuntime::GetIsoThreshold() const
     return m_viewState->GetIsoValue();
 }
 
+bool AppRuntime::ResetIsoToAuto()
+{
+    if (!m_viewState) return false;
+    std::optional<double> isoValue;
+    {
+        std::lock_guard<std::mutex> lock(m_transitionMutex);
+        // 清除“用户显式阈值”，并把来源锚定到当前已提交输入；同一数据的晚到峰值
+        // 因此可以继续覆盖，而不会把自动值当成新的显式输入。
+        if (m_renderSnapshot && m_renderSnapshot->data)
+            m_isoSource = m_renderSnapshot->data->self;
+        m_hasExplicitIso = false;
+        // 与数据提交路径共用同一自动默认值来源（峰值优先；无峰时由该函数统一回退）。
+        // 自动重置使用当前共享范围（Data.Select/换源后即为新范围），与 A1 的自动窗宽窗位口径一致。
+        if (m_renderSnapshot && m_renderSnapshot->data) {
+            if (const auto peak = GetAutoDisplayIso(m_renderSnapshot)) {
+                isoValue = peak;
+            } else if (m_stageDefaultIso
+                && m_stageDefaultIsoSource == m_renderSnapshot->data->self) {
+                // 复用数据提交阶段实际采用的默认 ISO：与提交路径同一来源，
+                // 即使共享范围尚未推进或与 readyState 不一致也不会得到不同数值。
+                isoValue = m_stageDefaultIso;
+            } else if (m_sharedState) {
+                isoValue = GetAutomaticIsoDefault(m_renderSnapshot, m_sharedState->GetScalarRange());
+            }
+        }
+    }
+    if (!isoValue) return false;
+    m_viewState->SetIsoValue(*isoValue);
+    SetDirty();
+    return true;
+}
+
+AppRuntime::AutoDisplayValues AppRuntime::GetAutoDisplayValues() const
+{
+    AutoDisplayValues values;
+    const std::lock_guard<std::mutex> lock(m_transitionMutex);
+    if (!m_autoDisplayDefaults || !m_autoDisplayDefaults->hasResult
+        || !m_renderSnapshot
+        || !GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)) {
+        return values;
+    }
+    values.isoValue = m_autoDisplayDefaults->isoValue;
+    values.backgroundValue = m_autoDisplayDefaults->backgroundValue;
+    values.materialValue = m_autoDisplayDefaults->materialValue;
+    return values;
+}
+
 void AppRuntime::SetBackground(const BackgroundColor& bg)
 {
     m_viewState->SetBackground(bg);
@@ -2860,6 +2907,20 @@ std::optional<double> AppRuntime::GetAutoDisplayIso(const VtkRenderInputSnapshot
         ? m_autoDisplayDefaults->isoValue : std::nullopt;
 }
 
+std::optional<double> AppRuntime::GetAutomaticIsoDefault(
+    const VtkRenderInputSnapshot& snapshot,
+    const std::array<double, 2>& scalarRange) const
+{
+    if (const auto iso = GetAutoDisplayIso(snapshot)) return iso;
+    if (!std::isfinite(scalarRange[0]) || !std::isfinite(scalarRange[1])
+        || scalarRange[1] < scalarRange[0]) {
+        return std::nullopt;
+    }
+    // 无可靠双峰时的共享回退；执行者17 的单峰/无峰中位数规则在此统一生效，
+    // 数据提交与“自动 ISO”请求自动跟随同一来源。
+    return scalarRange[0] * 0.5 + scalarRange[1] * 0.5;
+}
+
 void AppRuntime::StartAutoDisplayDefaults() noexcept
 {
     if (!m_isAccepting.load() || !m_autoDisplayDefaults
@@ -3041,8 +3102,14 @@ DataStageStatus AppRuntime::StartDataStage(
                 return finish(DataStageStatus::Failed);
             }
             // 统计尚未完成时保持原同步默认；后台结果不进入数据准备关键路径。
+            // 自动默认值与“自动 ISO”请求共用 GetAutomaticIsoDefault 的同一回退。
             stage.previousIso = stage.nextParams.isoValue;
-            stage.nextParams.isoValue = GetAutoDisplayIso(snapshot).value_or(low * 0.5 + high * 0.5);
+            const auto automaticIso = GetAutomaticIsoDefault(snapshot, {low, high});
+            if (!automaticIso) {
+                lock.unlock();
+                return finish(DataStageStatus::Failed);
+            }
+            stage.nextParams.isoValue = *automaticIso;
             stage.hasDefaultIso = true;
         }
     }
@@ -3459,6 +3526,10 @@ void AppRuntime::SetDataStageComplete(
     }
     if (m_dataStage->hasDefaultIso) {
         std::lock_guard<std::mutex> lock(m_transitionMutex);
+        // 记录本次提交采用的默认 ISO（与 StartDataStage 的 GetAutomaticIsoDefault 同源），
+        // 供之后的“自动 ISO”重置复用，不按可能滞后的共享范围重新计算。
+        m_stageDefaultIso = m_dataStage->nextParams.isoValue;
+        m_stageDefaultIsoSource = m_dataStage->nextSnapshot->data->self;
         if (!m_hasExplicitIso && GetIsoThreshold() == m_dataStage->previousIso) {
             m_isoSource = m_dataStage->nextSnapshot->data->self;
             m_viewState->SetIsoValue(m_dataStage->nextParams.isoValue);

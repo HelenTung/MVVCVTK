@@ -58,6 +58,10 @@ HostRenderViewState HostRenderViewRuntime::BuildViewState(
         HostTransferCodec::GetHostVolumeTransfer(
             appState.volumeTransferFunction);
     state.isoThreshold = appState.isoThreshold;
+    // 自动默认值是数据级只读投影；显式阈值不会覆盖它，前端据此恢复“自动”。
+    state.autoIsoThreshold = appState.autoIsoThreshold;
+    state.autoBackgroundValue = appState.autoBackgroundValue;
+    state.autoMaterialValue = appState.autoMaterialValue;
     state.background = {
         appState.background.r,
         appState.background.g,
@@ -133,6 +137,9 @@ bool HostRenderViewRuntime::GetPresentationEqual(
         && material.opacity == previous.material.opacity
         && material.isShadeOn == previous.material.isShadeOn
         && appState.isoThreshold == previous.isoThreshold
+        && appState.autoIsoThreshold == previous.autoIsoThreshold
+        && appState.autoBackgroundValue == previous.autoBackgroundValue
+        && appState.autoMaterialValue == previous.autoMaterialValue
         && appState.background.r == previous.background.r
         && appState.background.g == previous.background.g
         && appState.background.b == previous.background.b

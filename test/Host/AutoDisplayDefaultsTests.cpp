@@ -585,6 +585,12 @@ void TestPeakFallbacks(int& failures)
             "fallback completion wake drains before inspecting its diagnostic", failures);
         Check(CheckAutomaticValues(fixture, midpoint, std::max(0.01, high - low), midpoint),
             label, failures);
+        const auto fallbackState = fixture.ports.app.view->GetViewState();
+        Check(!fallbackState.autoIsoThreshold.has_value()
+            && !fallbackState.autoBackgroundValue.has_value()
+            && !fallbackState.autoMaterialValue.has_value(),
+            "unreliable peaks leave the automatic ISO and background/material readback empty "
+            "instead of publishing the range midpoint", failures);
         Check(diagnostic.Text().find("自动峰值不可用，沿用范围中点") != std::string::npos,
             "peak fallback emits its diagnostic", failures);
         Check(fixture.window->renderCount == 0, "fallback path never calls Render", failures);
@@ -646,8 +652,10 @@ void TestExplicitAndInFlightOverride(int& failures)
         && finalState.windowLevel.windowCenter == 44.0
         && !finalState.isTransferAuto
         && finalState.volumeTransferFunction.colorNodes.size() == 2
-        && finalState.volumeTransferFunction.colorNodes[0].scalar == -900.0,
-        "late automatic result preserves user ISO/window and explicit TF", failures);
+        && finalState.volumeTransferFunction.colorNodes[0].scalar == -900.0
+        && finalState.autoIsoThreshold.has_value()
+        && *finalState.autoIsoThreshold == 500.0,
+        "late automatic result preserves user ISO/window and explicit TF, while the automatic default stays readable", failures);
     Check(pending.window->renderCount == 0, "in-flight override path never calls Render", failures);
 
     RuntimeFixture readyEdit(data, std::make_shared<HistogramConverter>());
@@ -1072,6 +1080,74 @@ void TestLoadTimeEditSurvivesNewSource(int& failures)
         failures);
 }
 
+void TestAutoIsoResetAndReadback(int& failures)
+{
+    auto data = std::make_shared<TestData>();
+    Check(SetBimodalSource(*data), "auto reset source publication", failures);
+    RuntimeFixture fixture(data, std::make_shared<HistogramConverter>());
+    const auto source = data->GetPrimaryImage();
+    Check(fixture.BeginCandidate(source, 501)
+        && fixture.CommitCandidate(source, 501),
+        "auto reset source commits while the peak worker is held", failures);
+    const auto pendingState = fixture.ports.app.view->GetViewState();
+    Check(!pendingState.autoIsoThreshold.has_value(),
+        "automatic ISO readback stays empty until the estimate completes", failures);
+    // 无峰值时的回退由共享自动默认值来源决定；这里只要求“自动重置”等于数据路径已应用值，
+    // 不写死中点（执行者17 的单峰/无峰中位数规则合入后自动跟随）。
+    const double fallbackIso = pendingState.isoThreshold;
+    // 峰值未就绪时重置为自动：清显式来源，沿用同一自动默认值，晚到峰值仍可覆盖。
+    AppViewUpdate pendingReset;
+    pendingReset.resetIso = true;
+    const bool isResetSent = fixture.ports.app.view->SendViewUpdate(pendingReset);
+    Check(isResetSent
+        && !fixture.ports.app.view->GetViewState().hasExplicitIso
+        && fixture.ports.app.view->GetViewState().isoThreshold == fallbackIso,
+        "automatic reset before the estimate reuses the shared fallback ISO", failures);
+    fixture.gate->Release();
+    Check(fixture.WaitForValues(source->data->self, 500.0, (1000.0 / (0.8 - 0.1)), 500.0),
+        "a late automatic peak fills ISO after an automatic reset", failures);
+    const auto autoState = fixture.ports.app.view->GetViewState();
+    Check(autoState.autoIsoThreshold.has_value()
+        && *autoState.autoIsoThreshold == 500.0
+        && autoState.autoBackgroundValue.has_value()
+        && autoState.autoMaterialValue.has_value()
+        && *autoState.autoBackgroundValue < *autoState.autoMaterialValue
+        && autoState.isoThreshold == 500.0,
+        "automatic ISO and background/material defaults are readable", failures);
+
+    // 手动 ISO 不覆盖自动默认值读回，便于前端继续提供“自动”入口。
+    AppViewUpdate manual;
+    manual.isoThreshold = 321.0;
+    Check(fixture.ports.app.view->SendViewUpdate(manual),
+        "manual ISO update is accepted", failures);
+    const auto manualState = fixture.ports.app.view->GetViewState();
+    Check(manualState.isoThreshold == 321.0
+        && manualState.autoIsoThreshold.has_value()
+        && *manualState.autoIsoThreshold == 500.0,
+        "manual ISO does not overwrite the automatic default", failures);
+    AppViewUpdate reset;
+    reset.resetIso = true;
+    Check(fixture.ports.app.view->SendViewUpdate(reset)
+        && fixture.ports.app.view->GetViewState().isoThreshold == 500.0
+        && !fixture.ports.app.view->GetViewState().hasExplicitIso,
+        "automatic reset restores the automatic ISO value", failures);
+
+    // 换数据：自动来源下按新数据重算自动 ISO。
+    Check(SetShiftedBimodalSource(*data),
+        "auto reset shifted source publication", failures);
+    const auto shifted = data->GetPrimaryImage();
+    Check(fixture.BeginCandidate(shifted, 502)
+        && fixture.CommitCandidate(shifted, 502),
+        "shifted source commits after an automatic reset", failures);
+    Check(fixture.WaitForValues(shifted->data->self, 600.0, (1000.0 / (0.8 - 0.1)), 600.0),
+        "a new source recomputes automatic ISO after an automatic reset", failures);
+    const auto shiftedState = fixture.ports.app.view->GetViewState();
+    Check(shiftedState.autoIsoThreshold.has_value()
+        && *shiftedState.autoIsoThreshold == 600.0
+        && shiftedState.isoThreshold == 600.0,
+        "the shifted source exposes its own automatic ISO default", failures);
+}
+
 int GetAutoDisplayDefaultsFailCount()
 {
     int failures = 0;
@@ -1086,5 +1162,6 @@ int GetAutoDisplayDefaultsFailCount()
     TestCancelledCacheRetry(failures);
     TestPreparationOwnership(failures);
     TestLoadTimeEditSurvivesNewSource(failures);
+    TestAutoIsoResetAndReadback(failures);
     return failures;
 }

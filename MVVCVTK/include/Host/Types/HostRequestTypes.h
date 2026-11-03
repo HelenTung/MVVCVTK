@@ -156,6 +156,9 @@ struct HostViewSetRequest final : HostRequest {
     std::optional<std::vector<HostGradientOpacityNode>>
         gradientOpacity;
     std::optional<double> iso;
+    // true 表示把 ISO 恢复为按当前数据自动推导的默认值（可被同数据晚到峰值更新）；
+    // 缺省/false 保持当前 ISO。与 iso 同时提供视为歧义，整次请求拒绝。
+    std::optional<bool> isoAuto;
     std::optional<HostBackgroundColor> background;
     std::optional<HostWindowLevelParams> windowLevel;
     std::optional<HostVolumeQuality> volumeQuality;
@@ -172,6 +175,8 @@ struct HostSessionSetRequest final : HostRequest {
 
 struct HostViewResetRequest final : HostRequest {
     HostViewTarget targetView;
+    // true 时同时把 ISO 恢复为按当前数据自动推导的默认值；缺省只重置窗口级别与传递函数/相机。
+    bool resetIso = false;
 };
 
 struct HostToolSetRequest final : HostRequest {

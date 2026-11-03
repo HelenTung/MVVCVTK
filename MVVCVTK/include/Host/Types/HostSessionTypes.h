@@ -84,6 +84,11 @@ struct HostRenderViewState final {
     HostMaterialParams material;
     HostVolumeTransferFunction volumeTransferFunction;
     double isoThreshold = 0.0;
+    // 后端按当前输入自动推导的默认值（只读）；自动峰值尚未计算或输入不匹配时为空。
+    // 仅供宿主恢复“自动”语义与绘制背景/材料标线，不改变已应用的 isoThreshold/transfer。
+    std::optional<double> autoIsoThreshold;
+    std::optional<double> autoBackgroundValue;
+    std::optional<double> autoMaterialValue;
     HostBackgroundColor background;
     std::array<double, 3> spacing{ 1.0, 1.0, 1.0 };
     HostWindowLevelParams windowLevel;
