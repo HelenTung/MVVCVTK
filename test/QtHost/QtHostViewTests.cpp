@@ -2064,9 +2064,11 @@ int GetRenderContractFailCount()
     isoImage->GetPointData()->GetScalars()->Modified();
     const bool isSamePointerRebuilt =
         isoQualityStrategy.SetInputData(isoImage, isoMask);
+    // 稳定显示对象：同一输入指针的更新也要经过策略自己的显示 polydata，
+    // mapper 输入既不是原始 image，也不能为空（不再要求新建输入连接身份）。
     const bool hasSamePointerNewPipeline = isoMapper
-        && isoMapper->GetInputConnection(0, 0)
-            != ultraIsoInput.GetPointer();
+        && isoMapper->GetInputDataObject(0, 0) != nullptr
+        && isoMapper->GetInputDataObject(0, 0) != isoImage;
     // 空等值面的渲染锚点必须仍存在（3 点/1 三角形、零面积、体界框），
     // 否则 RenderEffect 的帧完成事务会失去可绘制 prop。
     const auto getEmptyAnchorValid = [&] {

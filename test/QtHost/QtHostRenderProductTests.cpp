@@ -1006,6 +1006,17 @@ int GetIsoBuilderFailCount()
     return failureCount;
 }
 
+// 稳定显示对象只做 ShallowCopy，输入与产品共享同一份点/面数组。
+// 内容身份：数组指针相同且点数、单元数一致。
+bool SameIsoDisplayContent(vtkPolyData* input, vtkPolyData* surface)
+{
+    return input && surface
+        && input->GetPoints() == surface->GetPoints()
+        && input->GetPolys() == surface->GetPolys()
+        && input->GetNumberOfPoints() == surface->GetNumberOfPoints()
+        && input->GetNumberOfCells() == surface->GetNumberOfCells();
+}
+
 int GetIsoStrategyTaskFailCount()
 {
     int failureCount = 0;
@@ -1032,6 +1043,7 @@ int GetIsoStrategyTaskFailCount()
         ? vtkPolyDataMapper::SafeDownCast(actor->GetMapper())
         : nullptr;
     vtkPolyData* oldSurface = mapper ? mapper->GetInput() : nullptr;
+    vtkPoints* oldPoints = oldSurface ? oldSurface->GetPoints() : nullptr;
 
     RenderParams params;
     params.isoValue = 0.0;
@@ -1041,6 +1053,8 @@ int GetIsoStrategyTaskFailCount()
     const auto preparing = strategy.GetTransitionState();
     vtkPolyData* surfaceDuringPrepare =
         mapper ? mapper->GetInput() : nullptr;
+    vtkPoints* preparePoints =
+        surfaceDuringPrepare ? surfaceDuringPrepare->GetPoints() : nullptr;
     params.volumeQuality = VolumeQuality::Ultra;
     const bool isUltraAccepted = strategy.SetVisualState(
         params, UpdateFlags::Quality);
@@ -1052,6 +1066,9 @@ int GetIsoStrategyTaskFailCount()
     const bool isLatestSent = lane->SendOne();
     const bool isCommitted = strategy.SetProductCommit();
     strategy.SetFirstRenderDuration(17);
+    // 第一次产品提交后的 mapper 时间戳；第二次不同 ISO 产品提交不应改变它，
+    // 否则会触发 UpdateShaders 的着色器重建判据。
+    const vtkMTimeType mapperTimeAfterFirstCommit = mapper ? mapper->GetMTime() : 0;
     const auto active = strategy.GetTransitionState();
     vtkPolyData* newSurface = mapper ? mapper->GetInput() : nullptr;
     failureCount += GetCaseResult(
@@ -1059,10 +1076,12 @@ int GetIsoStrategyTaskFailCount()
             && isInitialSent && isInitialCommitted && oldSurface
             && isLowAccepted && isUltraAccepted && isHighAccepted
             && preparing.status == RenderProductStatus::Preparing
-            && surfaceDuringPrepare == oldSurface
+            && surfaceDuringPrepare && preparePoints
+            && preparePoints != newSurface->GetPoints()
             && mapper && mapper->GetInput() == newSurface
             && isOldSent && isLatestStarted && isLatestSent
-            && isCommitted && newSurface && newSurface != oldSurface
+            && isCommitted && newSurface
+            && newSurface->GetPoints() != oldPoints
             && active.status == RenderProductStatus::Active
             && active.requestedQuality == VolumeQuality::High
             && active.appliedQuality == VolumeQuality::High
@@ -1091,9 +1110,27 @@ int GetIsoStrategyTaskFailCount()
     const auto finalProduct = resources->GetIsoSurfaceProduct(latest.key);
     failureCount += GetCaseResult(allAccepted && oneQueued && latestCommitted
         && finalState.status == RenderProductStatus::Active && finalProduct && finalProduct->isoValue == .99
-        && finalProduct->surface == mapper->GetInput()
+        && SameIsoDisplayContent(mapper ? mapper->GetInput() : nullptr, finalProduct->surface.GetPointer())
         && resources->GetResourceState().productBuildCount == buildsBeforeDrag + 1,
         "One hundred ISO updates admit and commit the final threshold with one actual build") ? 0 : 1;
+    // 两个不同 ISO 产品连续提交：第二次提交不得使 mapper 变脏（不着色器重建）。
+    failureCount += GetCaseResult(
+        mapper && mapper->GetMTime() == mapperTimeAfterFirstCommit,
+        "Second iso product commit keeps the mapper shader state unchanged") ? 0 : 1;
+    // 稳定显示对象不能吞掉真正的着色状态变化：明暗切换必须改变 property MTime，
+    // 该时间正是 vtkOpenGLPolyDataMapper 的重建判据之一。
+    const vtkMTimeType propertyTimeBeforeShading = actor && actor->GetProperty()
+        ? actor->GetProperty()->GetMTime() : 0;
+    if (actor && actor->GetProperty()) {
+        actor->GetProperty()->SetInterpolationToFlat();
+    }
+    const bool shadingTriggersRebuild = actor && actor->GetProperty()
+        && actor->GetProperty()->GetMTime() > propertyTimeBeforeShading;
+    if (actor && actor->GetProperty()) {
+        actor->GetProperty()->SetInterpolationToPhong();
+    }
+    failureCount += GetCaseResult(shadingTriggersRebuild,
+        "Stable display still marks the shader rebuild condition on shading change") ? 0 : 1;
     (void)resources->StartStop();
     (void)lane->SendOne();
     (void)resources->Stop(
@@ -1540,26 +1577,28 @@ int GetIsoIndexFailCount()
             valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
                 && strategy.SetProductCommit() && valid;
             auto* lowSurface = vtkPolyDataMapper::SafeDownCast(optimized)->GetInput();
+            vtkPoints* lowPoints = lowSurface ? lowSurface->GetPoints() : nullptr;
+            const vtkIdType lowCells = lowSurface ? lowSurface->GetNumberOfCells() : 0;
             (void)pixels(); // 消耗Low索引，随后回到已释放CPU缓存的原生产品。
             const auto beforeReturn = lane->GetStartCount();
             const auto buildsBeforeReturn = resources->GetResourceState().productBuildCount;
             params.volumeQuality = VolumeQuality::Ultra;
             const bool accepted = strategy.SetVisualState(params, UpdateFlags::Quality);
             valid = accepted && strategy.GetTransitionState().status == RenderProductStatus::Preparing
-                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput() == lowSurface
+                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPoints() == lowPoints
                 && lane->GetStartCount() == beforeReturn + 1 && lane->SendOne()
                 && resources->GetResourceState().pendingBytes > 0 && valid;
             // 就绪但未提交的索引被新缓存请求取代，应立即丢弃邮箱缓冲。
             params.volumeQuality = VolumeQuality::Low;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality)
                 && resources->GetResourceState().pendingBytes == 0
-                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput() == lowSurface && valid;
+                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPoints() == lowPoints && valid;
             params.volumeQuality = VolumeQuality::Ultra;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality)
                 && strategy.GetTransitionState().status == RenderProductStatus::Preparing
                 && lane->GetStartCount() == beforeReturn + 2 && lane->SendOne()
                 && strategy.SetProductCommit()
-                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput() == product->surface
+                && SameIsoDisplayContent(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput(), product->surface.GetPointer())
                 && resources->GetResourceState().productBuildCount == buildsBeforeReturn
                 && product->triangleIndices->GetHasIndices() && valid;
             valid = samePixels("quality-return") && resources->GetResourceState().pendingBytes == 0 && valid;
@@ -1575,7 +1614,7 @@ int GetIsoIndexFailCount()
                 && strategy.SetVisualState(params, UpdateFlags::Quality)
                 && strategy.GetTransitionState().status == RenderProductStatus::Active
                 && lane->GetStartCount() == startsBeforeFallback
-                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput() == product->surface && valid;
+                && SameIsoDisplayContent(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput(), product->surface.GetPointer()) && valid;
             valid = samePixels("quality-budget-fallback") && resources->GetResourceState().pendingBytes == 0 && valid;
         }
         strategy.DetachRenderer(renderer);

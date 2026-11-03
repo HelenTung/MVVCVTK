@@ -109,5 +109,8 @@ private:
     int m_stillMaximumNumberOfPeels = 0;
     double m_stillOcclusionRatio = 0.0;
     bool m_hasPeelingSnapshot = false;
+    // 稳定显示对象：只浅拷贝产品数组，不替换 mapper 输入对象，
+    // 避免几何更新顺带把 mapper 标脏而触发不必要的着色器重建。
+    vtkSmartPointer<vtkPolyData> m_displaySurface;
     void SetInteractionPeeling(bool isInteracting);
 };

@@ -42,7 +42,8 @@ public:
         m_preparedProduct = std::move(product);
         m_uploadedProduct.reset();
         m_uploadedIndexCount = 0;
-        this->Modified();
+        // 几何内容变化由稳定输入对象的 MTime 驱动 VBO 更新；不在这里
+        // Modified()，否则会触发 UpdateShaders 的无谓重建。
     }
     bool GetHasUploadedProduct(const std::shared_ptr<const IsoSurfaceProduct>& product) const
     {
@@ -69,10 +70,12 @@ protected:
         auto* context = vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow());
         auto* property = actor->GetProperty();
         const auto product = m_preparedProduct;
-        const bool isPrepared = product && context
-            && product->surface.GetPointer() == surface
+        // 显示输入是稳定的浅拷贝对象，不能用 surface 指针判断产品身份；
+        // m_preparedProduct 与拷贝到显示对象的数组在同一提交路径更新，
+        // 索引时间按产品源表面校验。
+        const bool isPrepared = product && context && product->surface
             && product->triangleIndicesTime != 0
-            && product->triangleIndicesTime == surface->GetMeshMTime()
+            && product->triangleIndicesTime == product->surface->GetMeshMTime()
             && property->GetRepresentation() == VTK_SURFACE
             && !property->GetEdgeVisibility() && !property->GetVertexVisibility()
             && !renderer->GetSelector()
@@ -322,8 +325,15 @@ bool IsoSurfaceStrategy::SetPolyInput(
     if (!poly || !m_mapper || !m_lodController) return false;
 
     // 上游 mesh 没有可降采样的体数据输入；质量意图保留，但不改写几何。
+    if (!m_displaySurface) {
+        m_displaySurface = vtkSmartPointer<vtkPolyData>::New();
+    }
+    m_displaySurface->ShallowCopy(poly);
+    m_displaySurface->Modified();
     m_mapper->SetPreparedProduct(nullptr);
-    m_mapper->SetInputData(poly);
+    if (m_mapper->GetInputDataObject(0, 0) != m_displaySurface) {
+        m_mapper->SetInputData(m_displaySurface);
+    }
     m_mapper->ScalarVisibilityOff();
     m_activeProduct.reset();
     (void)m_lodController->Reset();
@@ -603,9 +613,10 @@ bool IsoSurfaceStrategy::SetProduct(
     }
     const bool isEmptySurface = !result.product->surface
         || result.product->surface->GetNumberOfPolys() <= 0;
-    // 锚点只保持渲染事务；每次提交给 mapper 独立浅拷贝，保证输入连接随产品提交
-    // 变化，而不是复用同一个 vtkPolyData 对象（VTK 对同一数据对象重复设置输入
-    // 不会产生新的管线身份）。
+    // 锚点只保持渲染事务；所有产品都浅拷贝进同一个稳定显示对象，
+    // 几何变化由该对象（mapper 输入）的 MTime 驱动 VBO 更新，不替换
+    // mapper 输入对象，避免每次 ISO 变化都把 mapper 标脏并触发
+    // UpdateShaders 的 VAO 释放/重绑与驱动校验。
     vtkSmartPointer<vtkPolyData> surface;
     if (isEmptySurface) {
         // 三个共线点（体最小角、中心、最大角）组成零面积三角形：栅格化不产生
@@ -635,8 +646,14 @@ bool IsoSurfaceStrategy::SetProduct(
     } else {
         surface = result.product->surface;
     }
-    if (!m_activeProduct || m_activeProduct->surface != surface)
-        m_mapper->SetInputData(surface);
+    if (!m_displaySurface) {
+        m_displaySurface = vtkSmartPointer<vtkPolyData>::New();
+    }
+    if (m_mapper->GetInputDataObject(0, 0) != m_displaySurface) {
+        m_mapper->SetInputData(m_displaySurface);
+    }
+    m_displaySurface->ShallowCopy(surface);
+    m_displaySurface->Modified();
     m_mapper->SetPreparedProduct(result.product);
     m_mapper->ScalarVisibilityOff();
     const auto gpuUploadUs = std::max(std::uint64_t{ 1 },
