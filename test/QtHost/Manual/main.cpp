@@ -13,6 +13,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QDialog>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -167,10 +168,62 @@ void RealHover(QWidget*) {}
 void RealDrag(QWidget*, const QPoint&) {}
 void RealEscape(QWidget*) {}
 #endif
-void LogReal(const char* name, bool ok, const QString& detail)
-{
+void LogReal(const char* name, bool ok, const QString& detail){
     std::cout << "REAL " << name << " ok=" << (ok ? 1 : 0)
               << " " << detail.toStdString() << '\n';
+}
+// 加载阶段弹窗取证：发起一次真实加载，按 150ms 抓主窗口与弹窗，记录阶段与出现延迟。
+void StartLoadDialogShots(Manual::TestWindow& window, const QString& dirPath,
+    const QString& path, const QJsonArray& dims, const QJsonArray& spacing,
+    const QJsonArray& origin, const QJsonArray& direction)
+{
+    QDir dir(dirPath);
+    QDir().mkpath(dirPath);
+    auto* clock = new QElapsedTimer;
+    clock->start();
+    auto frame = std::make_shared<int>(0);
+    auto seenDialog = std::make_shared<bool>(false);
+    auto quiet = std::make_shared<int>(0);
+    auto* log = new QFile(dir.filePath("load-dialog.log"));
+    if (!log->open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    auto* timer = new QTimer(&window);
+    timer->setInterval(80);
+    const auto grab = [&window, dir, clock, frame, seenDialog, quiet, timer, log] {
+        const int index = (*frame)++;
+        const auto elapsed = clock->elapsed();
+        const bool active = window.HasActiveData();
+        auto* dialog = window.findChild<QDialog*>("loadStageDialog");
+        const bool visible = dialog && dialog->isVisible();
+        if (visible && !*seenDialog) {
+            *seenDialog = true;
+            log->write(QString("DIALOG_FIRST_MS %1\n").arg(elapsed).toUtf8());
+        }
+        QString stage;
+        if (visible) {
+            if (auto* label = dialog->findChild<QLabel*>("loadStageLabel")) stage = label->text();
+            dialog->grab().save(dir.filePath(QString("frame_%1_dialog.png").arg(index, 3, 10, QChar('0'))));
+        }
+        window.grab().save(dir.filePath(QString("frame_%1_main.png").arg(index, 3, 10, QChar('0'))));
+        log->write(QString("FRAME %1 ms=%2 active=%3 dialog=%4 stage=%5\n")
+            .arg(index).arg(elapsed).arg(active ? 1 : 0).arg(visible ? 1 : 0).arg(stage).toUtf8());
+        log->flush();
+        std::cout << "LOAD_DIALOG_FRAME " << index << " ms=" << elapsed
+                  << " active=" << (active ? 1 : 0) << " dialog=" << (visible ? 1 : 0)
+                  << " stage=" << stage.toStdString() << std::endl;
+        if (active && !visible) ++*quiet; else *quiet = 0;
+        if ((active && *quiet >= 3) || elapsed > 120000) {
+            timer->stop();
+            log->write(QString("LOAD_DIALOG_DONE ms=%1\n").arg(clock->elapsed()).toUtf8());
+            log->close();
+            std::cout << "LOAD_DIALOG_DONE ms=" << clock->elapsed() << std::endl;
+            QCoreApplication::quit();
+        }
+    };
+    QObject::connect(timer, &QTimer::timeout, &window, grab);
+    timer->start();
+    window.OpenRaw(path, dims, spacing, origin, direction);
+    // OpenRaw 返回时加载已发起；立即抓一帧，保证捕获“读取文件”阶段（小数据可能几十毫秒内完成）。
+    grab();
 }
 // 四种以上布局逐条真拖动：记录分隔条命中窗口类、拖动前后 splitter sizes 和视图几何。
 // 遮挡分析 + 进程内命中测试：不抢前台、不注入系统输入。
@@ -841,6 +894,7 @@ int main(int argc, char* argv[])
     parser.addOption({"layout-probe", "裁切页按钮/直方图几何与命中取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"cold-preview", "冷启动首次预览（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"cold-preview-shape", "冷启动首次预览的形状（测试钩子）", "shape", "Box"});
+    parser.addOption({"load-dialog-shots", "加载阶段弹窗取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"part-batches", "零件/孔隙批次收纳证据（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"volume-shot", "整卷体渲染静止帧截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"view-shot", "显示画质取证：默认视角与 3D 近距离截图（测试钩子，参数为证据目录）", "dir"});
@@ -924,6 +978,7 @@ int main(int argc, char* argv[])
         const auto syncProbe = parser.value("sync-probe");
         // 只在联动探针下输出刷新计时，避免界面线程无谓刷盘。
         if (!syncProbe.isEmpty()) qputenv("MVVCVTK_SYNC_PROBE", "1");
+        const auto loadDialogShots = parser.value("load-dialog-shots");
         const auto occlusionEvidence = parser.value("occlusion-evidence");
         const auto perfSweep = parser.value("perf-sweep");
         const auto renderBench = parser.value("render-bench");
@@ -992,10 +1047,18 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
+                // 加载阶段弹窗取证：自行发起加载并按固定间隔抓帧，完成后退出。
+                if (!loadDialogShots.isEmpty()) {
+                    if (!*opened) {
+                        *opened = true;
+                        StartLoadDialogShots(window, loadDialogShots, openRaw, rawDims, rawSpacing, rawOrigin, rawDirection);
+                    }
+                    return;
+                }
                 // 测试体数据先按既有加载协议装载，激活完成后再切页/切状态。
                 if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType); *opened = true; return; }
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
