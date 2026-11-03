@@ -209,15 +209,19 @@ void TestRender() {
         Check(perspectiveState.status==RulerStatus::Visible
             && Near(perspectiveState.lengthMm/perspectiveState.lengthPixels,focalRatio,1e-6),
             "perspective ruler uses focal-plane physical scale");
+        // 显式投影必须用真实透视矩阵：手工写 w=-z 且第 4 列为 0 的矩阵是奇异的，
+        // DisplayToWorld 无法唯一反投影，不能作为“显式透视”的前提。
+        auto explicitPerspective=vtkSmartPointer<vtkMatrix4x4>::New();
+        explicitPerspective->DeepCopy(
+            camera->GetProjectionTransformMatrix(view->GetTiledAspectRatio(),0.0,1.0));
         camera->ParallelProjectionOn(); window->Render();
         const double parallelRatio=ruler.GetState().lengthMm/ruler.GetState().lengthPixels;
-        auto projection=vtkSmartPointer<vtkMatrix4x4>::New(); projection->Identity();
-        projection->SetElement(3,2,-1);projection->SetElement(3,3,0);
-        camera->SetExplicitProjectionTransformMatrix(projection);
+        camera->SetExplicitProjectionTransformMatrix(explicitPerspective);
         camera->UseExplicitProjectionTransformMatrixOn(); window->Render();
         auto explicitState=ruler.GetState();
         Check(explicitState.status==RulerStatus::Visible && explicitState.lengthPixels>0
             && !explicitState.label.empty()
+            && Near(explicitState.lengthMm/explicitState.lengthPixels,focalRatio,1e-6)
             && !Near(explicitState.lengthMm/explicitState.lengthPixels,parallelRatio,1e-6),
             "explicit perspective recomputes focal-plane ruler instead of keeping the parallel value");
         camera->UseExplicitProjectionTransformMatrixOff();
