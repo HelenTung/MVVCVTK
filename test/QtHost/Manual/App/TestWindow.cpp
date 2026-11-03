@@ -185,6 +185,14 @@ QPixmap CaptureWindowPixmap(QWidget* widget)
 #include <cstdlib>
 #include <set>
 namespace Manual {
+// 测试钩子：程序写入文本后按“用户编辑”提交（textEdited + editingFinished）。
+// 统一提交链只接受用户真正改过的字段；证据钩子必须模拟 textEdited，否则会被脏字段门挡掉。
+void EmitEditingFinished(QLineEdit* edit)
+{
+    if (!edit) return;
+    QMetaObject::invokeMethod(edit, "textEdited", Q_ARG(QString, edit->text()));
+    QMetaObject::invokeMethod(edit, "editingFinished");
+}
 namespace {
 // 测试夹具/产物根目录：由 --test-data-root 给出；缺省由 exe 所在目录推导。
 QString TestDataPath(const QString& relative)
@@ -1154,7 +1162,7 @@ void TestWindow::CaptureSliceZoomShots(const QString& directory,const QString& i
     // 切换 X 切片后复查表面截线是否跟随更新、是否残留旧线段。
     if(auto* edit=findChild<QLineEdit*>("display-slice-x-aux")){
         edit->setText("500");
-        QMetaObject::invokeMethod(edit,"editingFinished");
+        EmitEditingFinished(edit);
         capture("slice-zoom-4x-slice-switched.png");
     }
 }
@@ -4642,7 +4650,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
         if (!edit) { note("TYPE missing " + id); return false; }
         clickWidget(edit);
         edit->setText(text);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         QCoreApplication::processEvents();
         note(QString("TYPE id=%1 text=%2").arg(id).arg(text));
         return true;
@@ -5233,7 +5241,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         if (!edit) { note("TYPE missing " + id); return false; }
         clickWidget(edit);
         edit->setText(text);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         QCoreApplication::processEvents();
         note(QString("TYPE id=%1 text=%2").arg(id).arg(text));
         return true;
@@ -5683,7 +5691,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         // 焦点点击会同步驱动一次重绘，在无响应渲染时把整条链卡死。
         edit->setFocus(Qt::OtherFocusReason);
         edit->setText(text);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         QCoreApplication::processEvents();
         note(QString("TYPE %1=%2").arg(id, text));
         return true;
@@ -7066,7 +7074,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         if (auto* edit = ActivePage() ? ActivePage()->findChild<QLineEdit*>("surface-region") : nullptr) {
             edit->setText(roiRef);
             edit->setProperty("refId", roiRef);
-            QMetaObject::invokeMethod(edit, "editingFinished");
+            EmitEditingFinished(edit);
             note("ROI_AUDIT_FIELD roi=" + edit->property("refId").toString());
         } else {
             note("ROI_AUDIT_NO_FIELD");
@@ -7357,7 +7365,7 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
         if (!edit) { note("TYPE missing " + id); return; }
         clickWidget(edit);
         edit->setText(text);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         QCoreApplication::processEvents();
         note(QString("TYPE %1=%2").arg(id, text));
     };
@@ -7765,10 +7773,10 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         ShowPage("crop");pump(900);
         const auto setVector=[&](const QString& id,const std::array<double,3>& values){
             for(int axis=0;axis<3;++axis)if(auto* edit=page->findChild<QLineEdit*>(QString("%1-%2").arg(id).arg(axis))){
-                edit->setText(QString::number(values[axis],'g',10));QMetaObject::invokeMethod(edit,"editingFinished");}
+                edit->setText(QString::number(values[axis],'g',10));EmitEditingFinished(edit);}
         };
         const auto setText=[&](const QString& id,const QString& value){
-            if(auto* edit=page->findChild<QLineEdit*>(id)){edit->setText(value);QMetaObject::invokeMethod(edit,"editingFinished");}
+            if(auto* edit=page->findChild<QLineEdit*>(id)){edit->setText(value);EmitEditingFinished(edit);}
         };
         const auto clickButton=[&](const QString& id){
             if(auto* button=page->findChild<QAbstractButton*>(id)){button->click();return true;}return false;
@@ -7929,7 +7937,7 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
         const auto ref = GetRefText(rois.back().revision);
         edit->setProperty("refId", ref);
         edit->setText(ref);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         pump(700);
     }
     const auto visible = [&](const QString& name) {
@@ -7953,7 +7961,7 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     if (auto* edit = findChild<QLineEdit*>("roi-morph-input"); edit && !boxRef.isEmpty()) {
         edit->setProperty("refId", boxRef);
         edit->setText(boxRef);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         pump(700);
     }
     std::cout << "ROI_TIER_BASIC_COMMON visible set=" << visible("roi-family-set")
@@ -8047,7 +8055,7 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     const auto typeInto = [&](const QString& name, const QString& text) {
         if (auto* edit = findChild<QLineEdit*>(name)) {
             edit->setText(text);
-            QMetaObject::invokeMethod(edit, "editingFinished");
+            EmitEditingFinished(edit);
             pump(250);
         }
     };
@@ -8075,7 +8083,7 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     if (auto* edit = findChild<QLineEdit*>("roi-operand-a"); edit && !halfSpaceRef.isEmpty()) {
         edit->setProperty("refId", halfSpaceRef);
         edit->setText(halfSpaceRef);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         pump(700);
         operandText = edit->text();
     }
@@ -8128,7 +8136,7 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
         if (!edit) return false;
         edit->setText(text);
         if (edit->property("refId").isValid() || text.contains(':')) edit->setProperty("refId", text);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         pump(350);
         return true;
     };
@@ -8223,6 +8231,15 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
               << visible("roi-family-components") << " invert="
               << visible("roi-family-invert") << '\n';
 
+    // 编辑目标切换后先等编辑会话把形状带回控件，再读结果；固定 pump 会在会话完成前读到旧值。
+    const auto waitShape = [&](const QString& expected) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < 8000) {
+            if (checkedShape() == expected) return timer.elapsed();
+            pump(100);
+        }
+        return qint64(-1);
+    };
     // 场景3：创建表单停在 Box、基础档；编辑目标改为 HalfSpace。形状值保持目标形状，
     // 形状行不按基础档收敛，控制点入口按目标形状隐藏。
     press("roi-tier-basic");
@@ -8230,8 +8247,9 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     press("roi-shape-Box");
     press("roi-task-edit");
     typeInto("roi-edit-target", halfRef);
-    pump(2500);
+    const auto halfWait = waitShape("HalfSpace");
     std::cout << "ROI_SHAPE_RESULT scenario=edit-target-half shape=" << checkedShape().toStdString()
+              << " waited=" << halfWait
               << " shapeButtons=" << visibleShapes()
               << " controlPoint=" << visible("roi-tool-EditControlPoint") << '\n';
     if (auto* page = ActivePage()) page->ScrollToField("roi-edit-target");
@@ -8245,8 +8263,9 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     press("roi-shape-HalfSpace");
     press("roi-task-edit");
     typeInto("roi-edit-target", boxRef);
-    pump(2500);
+    const auto boxWait = waitShape("Box");
     std::cout << "ROI_SHAPE_RESULT scenario=edit-target-box shape=" << checkedShape().toStdString()
+              << " waited=" << boxWait
               << " shapeButtons=" << visibleShapes()
               << " controlPoint=" << visible("roi-tool-EditControlPoint") << '\n';
 
@@ -8257,10 +8276,47 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     press("roi-shape-Box");
     press("roi-task-edit");
     typeInto("roi-edit-target", ellipticRef);
-    pump(2500);
+    const auto ellipticWait = waitShape("EllipticCylinder");
     std::cout << "ROI_SHAPE_RESULT scenario=edit-target-elliptic shape=" << checkedShape().toStdString()
+              << " waited=" << ellipticWait
               << " shapeButtons=" << visibleShapes()
               << " controlPoint=" << visible("roi-tool-EditControlPoint") << '\n';
+
+    // 场景3d：走产品菜单选择路径（不是 setText）：选菜单里的 HalfSpace 目标后，
+    // 不额外触发页面刷新，编辑会话应立即打开并带回形状。
+    press("roi-task-create");
+    press("roi-shape-Box");
+    press("roi-task-edit");
+    auto* row = findChild<QWidget*>("prototypeField_roi-edit-target");
+    auto* pick = row ? row->findChild<QAbstractButton*>("prototypeTrailingButton") : nullptr;
+    bool picked = false;
+    if (pick) {
+        QTimer::singleShot(200, [&picked] {
+            if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+                for (auto* action : menu->actions()) {
+                    if (!action->text().contains("HalfSpace")) continue;
+                    // 用真实鼠标事件点选菜单项，让 QMenu::exec 返回该 action；
+                    // 仅 action->trigger() 不会让 exec 带回选择结果。
+                    const QPoint local = menu->actionGeometry(action).center();
+                    const QPoint global = menu->mapToGlobal(local);
+                    QMouseEvent press(QEvent::MouseButtonPress, local, global,
+                        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                    QApplication::sendEvent(menu, &press);
+                    QMouseEvent release(QEvent::MouseButtonRelease, local, global,
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                    QApplication::sendEvent(menu, &release);
+                    picked = true;
+                    break;
+                }
+            }
+        });
+        pick->click();
+    }
+    const auto pickWait = waitShape("HalfSpace");
+    std::cout << "ROI_SHAPE_RESULT scenario=edit-target-menu-pick shape=" << checkedShape().toStdString()
+              << " waited=" << pickWait << " picked=" << picked
+              << " name=" << ([&] { auto* edit = findChild<QLineEdit*>("roi-name"); return edit ? edit->text() : QString(); }()).toStdString()
+              << '\n';
     std::cout << "ROI_SHAPE_RESOLUTION_DONE" << '\n';
 }
 void TestWindow::RunRoiEditOp(const QString& outputDir)
@@ -8348,7 +8404,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         if (!edit) { note("TYPE missing " + id); return; }
         clickWidget(edit);
         edit->setText(text);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         QCoreApplication::processEvents();
         note(QString("TYPE %1=%2").arg(id, text));
     };
@@ -8559,7 +8615,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         note("PICK direct " + fieldId + " index=" + QString::number(index));
         edit->setText(ref);
         edit->setProperty("refId", ref);
-        QMetaObject::invokeMethod(edit, "editingFinished");
+        EmitEditingFinished(edit);
         pump(400);
         const auto got = edit->property("refId").toString();
         note(QString("PICK %1 menuIndex=%2 expected=%3 got=%4").arg(fieldId).arg(index).arg(ref, got));
@@ -8707,7 +8763,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         if (operandB) {
             operandB->setText(QString());
             operandB->setProperty("refId", QString());
-            QMetaObject::invokeMethod(operandB, "editingFinished");
+            EmitEditingFinished(operandB);
             pump(200);
         }
         clickWidget(run);
@@ -8717,7 +8773,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         if (operandB) {
             operandB->setText("not-a-revision");
             operandB->setProperty("refId", QString());
-            QMetaObject::invokeMethod(operandB, "editingFinished");
+            EmitEditingFinished(operandB);
             pump(200);
         }
         clickWidget(run);
@@ -8729,7 +8785,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         if (operandB) {
             operandB->setText(GetRefText(cylinderB->revision));
             operandB->setProperty("refId", GetRefText(cylinderB->revision));
-            QMetaObject::invokeMethod(operandB, "editingFinished");
+            EmitEditingFinished(operandB);
             pump(300);
         }
     }
@@ -9198,7 +9254,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             pump(900);
             if (auto* name = findChild<QLineEdit*>("roi-name")) {
                 name->setText(QStringLiteral("ROI改名A"));
-                QMetaObject::invokeMethod(name, "editingFinished");
+                EmitEditingFinished(name);
             }
             pump(300);
             clickWidget(findChild<QPushButton*>("roi-save-edit"));
@@ -9219,11 +9275,11 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 pump(900);
                 if (auto* group = findChild<QLineEdit*>("roi-group")) {
                     group->setText(QStringLiteral("测试组"));
-                    QMetaObject::invokeMethod(group, "editingFinished");
+                    EmitEditingFinished(group);
                 }
                 if (auto* description = findChild<QLineEdit*>("roi-description")) {
                     description->setText(QStringLiteral("编辑矩阵覆盖"));
-                    QMetaObject::invokeMethod(description, "editingFinished");
+                    EmitEditingFinished(description);
                 }
                 pump(300);
                 clickWidget(findChild<QPushButton*>("roi-save-edit"));
@@ -9544,3 +9600,4 @@ void TestWindow::ProbeCropLayout(const QString& outputDir)
     for (const auto& line : lines) std::cout << "LAYOUT " << line.toStdString() << '\n';
 }
 }
+
