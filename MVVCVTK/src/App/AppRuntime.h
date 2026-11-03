@@ -250,6 +250,8 @@ private:
         bool isPrepared = false;
         bool hasDefaultTransfer = false;
         bool hasDefaultIso = false;
+        // 数据准备开始时的传递函数快照：区分换源前的旧值与加载期间的新编辑。
+        VolumeTransferFunction startTransfer;
         double previousIso = 0.0;
         bool isCommitted = false;
         std::uint64_t transactionRevision = 0;

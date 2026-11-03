@@ -1,6 +1,7 @@
 // 测试用途：整卷交互渲染基准；按场景注入真实鼠标拖动并等待帧收口。
 #pragma once
 
+#include <QJsonArray>
 #include <QString>
 
 namespace Manual {
@@ -26,6 +27,10 @@ void RunColdPreview(TestWindow& window, const QString& outputDir, const QString&
 
 // 体渲染静止帧取证：整卷切到体渲染、等静止帧收口后按默认相机截取 3D 视图。
 void RunVolumeShot(TestWindow& window, const QString& outputDir);
-// 传递函数 Auto/手动语义取证：手动调最低节点后重新加载同一数据与换数据。
-void RunTransferProbe(TestWindow& window, const QString& outputDir);
+// 传递函数 Auto/手动语义取证：手动调最低节点后按实际输入参数重载同一数据，
+// 再按显式测试参数换一份数据；未提供对应参数时跳过该步并记日志。
+void RunTransferProbe(TestWindow& window, const QString& outputDir,
+    const QString& samePath, const QJsonArray& sameDimensions,
+    const QJsonArray& sameSpacing, const QString& altPath,
+    const QJsonArray& altDimensions, const QJsonArray& altSpacing);
 }

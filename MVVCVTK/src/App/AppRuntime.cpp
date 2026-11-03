@@ -172,7 +172,9 @@ std::optional<RobustScalarRange> GetRobustScalarRange(vtkImageData* image)
     return range;
 }
 
-// 同一来源（相同 URI）视为“同一数据重新加载”；换 URI 视为换源/新数据。
+// 同一来源：路径、数据集身份与载荷几何/值域都一致才视为“同一数据重新加载”。
+// 同路径但换了 datasetId（或摘要/字节数/几何）视为换源，按新数据重置默认节点。
+// 有内容摘要时以摘要为准；RAW 导入未提供摘要时退到字节数 + 几何/值域。
 bool GetSameSource(
     const VtkRenderInputSnapshot& left,
     const VtkRenderInputSnapshot& right)
@@ -183,9 +185,93 @@ bool GetSameSource(
     const auto* rightPayload = dynamic_cast<const ImageGrid3DPayload*>(
         right->data->payload.get());
     if (!leftPayload || !rightPayload) return false;
-    const auto& leftUri = leftPayload->GetMetadata().source.uri;
-    const auto& rightUri = rightPayload->GetMetadata().source.uri;
-    return !leftUri.empty() && leftUri == rightUri;
+    const auto& leftMetadata = leftPayload->GetMetadata();
+    const auto& rightMetadata = rightPayload->GetMetadata();
+    if (leftMetadata.source.uri.empty()
+        || leftMetadata.source.uri != rightMetadata.source.uri) {
+        return false;
+    }
+    if (leftMetadata.identity.datasetId != rightMetadata.identity.datasetId
+        || leftMetadata.identity.inspectionId
+            != rightMetadata.identity.inspectionId
+        || leftMetadata.identity.objectId
+            != rightMetadata.identity.objectId
+        || leftMetadata.identity.batchId
+            != rightMetadata.identity.batchId) {
+        return false;
+    }
+    if (leftMetadata.source.digest.has_value()
+        != rightMetadata.source.digest.has_value()) {
+        return false;
+    }
+    if (leftMetadata.source.digest) {
+        return *leftMetadata.source.digest
+            == *rightMetadata.source.digest;
+    }
+    if (leftMetadata.source.byteSize != 0
+        && rightMetadata.source.byteSize != 0
+        && leftMetadata.source.byteSize
+            != rightMetadata.source.byteSize) {
+        return false;
+    }
+    auto* leftImage = left->image.GetPointer();
+    auto* rightImage = right->image.GetPointer();
+    if (!leftImage || !rightImage) return false;
+    int leftDimensions[3] = {};
+    int rightDimensions[3] = {};
+    leftImage->GetDimensions(leftDimensions);
+    rightImage->GetDimensions(rightDimensions);
+    if (leftDimensions[0] != rightDimensions[0]
+        || leftDimensions[1] != rightDimensions[1]
+        || leftDimensions[2] != rightDimensions[2]) {
+        return false;
+    }
+    const auto isSameRange = [](const double* a, const double* b,
+                                 const std::size_t count) {
+        for (std::size_t index = 0; index < count; ++index) {
+            const double scale = std::max(1.0, std::max(
+                std::abs(a[index]), std::abs(b[index])));
+            if (std::abs(a[index] - b[index]) > 1e-9 * scale) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return isSameRange(leftImage->GetSpacing(), rightImage->GetSpacing(), 3)
+        && isSameRange(leftImage->GetOrigin(), rightImage->GetOrigin(), 3)
+        && isSameRange(leftImage->GetScalarRange(),
+            rightImage->GetScalarRange(), 2);
+}
+
+// 传递函数节点逐项比较，用于判断加载期间用户是否又改过节点。
+bool GetTransferEqual(
+    const VolumeTransferFunction& left,
+    const VolumeTransferFunction& right)
+{
+    if (left.colorNodes.size() != right.colorNodes.size()
+        || left.opacityNodes.size() != right.opacityNodes.size()) {
+        return false;
+    }
+    const auto isSame = [](const double a, const double b) {
+        return std::abs(a - b) <= 1e-9;
+    };
+    for (std::size_t index = 0; index < left.colorNodes.size(); ++index) {
+        const auto& a = left.colorNodes[index];
+        const auto& b = right.colorNodes[index];
+        if (!isSame(a.scalar, b.scalar) || !isSame(a.r, b.r)
+            || !isSame(a.g, b.g) || !isSame(a.b, b.b)) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0; index < left.opacityNodes.size(); ++index) {
+        if (!isSame(left.opacityNodes[index].scalar,
+                right.opacityNodes[index].scalar)
+            || !isSame(left.opacityNodes[index].opacity,
+                right.opacityNodes[index].opacity)) {
+            return false;
+        }
+    }
+    return true;
 }
 } // namespace
 
@@ -1268,9 +1354,12 @@ bool AppRuntime::ResetTransfer(
 
 bool AppRuntime::ResetTransferToDefault()
 {
-    if (!m_viewState || !m_renderSnapshot) return false;
+    if (!m_viewState) return false;
+    // 空载或暂时算不出默认节点时保持原值，不阻断视图 Reset 原有语义。
+    if (!m_renderSnapshot) return true;
     const auto function = GetDefaultVolumeTransfer(m_renderSnapshot);
-    return function && m_viewState->ResetTransfer(*function);
+    if (!function) return true;
+    return m_viewState->ResetTransfer(*function);
 }
 
 VolumeTransferFunction AppRuntime::GetVolumeTransferFunction() const
@@ -2930,6 +3019,7 @@ DataStageStatus AppRuntime::StartDataStage(
         stage.mode = static_cast<VizMode>(m_pendingVizModeInt.load());
         stage.transitionRevision = m_transitionRevision;
         stage.nextParams = GetRenderParams(UpdateFlags::All);
+        stage.startTransfer = stage.nextParams.volumeTransferFunction;
         if (m_dataStageIdentity
             && m_dataStageIdentity->serial == (std::numeric_limits<std::uint64_t>::max)())
             return DataStageStatus::Failed;
@@ -3430,8 +3520,17 @@ void AppRuntime::SetDataStageComplete(
                 m_dataStage->nextParams.volumeTransferFunction);
         }
         else {
-            (void)m_viewState->ResetTransfer(
-                m_dataStage->nextParams.volumeTransferFunction);
+            // 换源时若用户在本次加载期间又改过节点，保留这次新编辑；否则把
+            // 旧来源的节点重置为新数据算出的默认节点。
+            const bool wasEditedDuringLoad =
+                !m_viewState->GetTransferAuto()
+                && !GetTransferEqual(
+                    m_viewState->GetVolumeTransferFunction(),
+                    m_dataStage->startTransfer);
+            if (!wasEditedDuringLoad) {
+                (void)m_viewState->ResetTransfer(
+                    m_dataStage->nextParams.volumeTransferFunction);
+            }
         }
     }
     const auto committed = m_dataStage->nextSnapshot;

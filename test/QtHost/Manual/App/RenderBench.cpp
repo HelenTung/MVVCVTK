@@ -1176,8 +1176,11 @@ void RunVolumeShot(TestWindow& window, const QString& outputDir)
 }
 
 // 传递函数 Auto/手动语义取证：先切体渲染记录自动节点，再手动把最低节点移到
-// 噪声带内，随后重新加载同一数据、换一份数据，逐阶段记录实际生效的节点。
-void RunTransferProbe(TestWindow& window, const QString& outputDir)
+// 噪声带内，随后按实际输入参数重载同一数据、按显式测试参数换一份数据。
+void RunTransferProbe(TestWindow& window, const QString& outputDir,
+    const QString& samePath, const QJsonArray& sameDimensions,
+    const QJsonArray& sameSpacing, const QString& altPath,
+    const QJsonArray& altDimensions, const QJsonArray& altSpacing)
 {
     const auto stallWatch = BeginUiStallWatch(&window);
     BenchContext context{window, FindViewWidget(window), nullptr, QDir(outputDir), {}, 0, 1, false};
@@ -1262,19 +1265,47 @@ void RunTransferProbe(TestWindow& window, const QString& outputDir)
     context.WaitIdle(120000);
     describe("manual-again");
 
-    // 同一数据重新加载：模拟晚到的自动默认值重新提交。
-    window.OpenRaw("E:/ctdata/paper/temp/runs/repo0905_bottle/bottle_f32.raw",
-        QJsonArray{384, 380, 741}, QJsonArray{0.2, 0.2, 0.2});
-    Pump(3000);
-    context.WaitIdle(300000);
-    describe("reload-same");
+    // 同一数据重新加载：使用启动本进程时的实际输入参数，模拟晚到的默认值重提。
+    if (samePath.isEmpty()) {
+        context.Note("TRANSFER reload-same skipped=no-input");
+    }
+    else {
+        context.Note("TRANSFER reload-same path=" + samePath);
+        window.OpenRaw(samePath, sameDimensions, sameSpacing);
+        Pump(3000);
+        context.WaitIdle(300000);
+        describe("reload-same");
+    }
 
-    // 换数据：传递函数来源回到按新数据计算的默认节点。
-    window.OpenRaw("E:/feature-qt/test-data/wrench-sub-f32-150x150x275.raw",
-        QJsonArray{150, 150, 275}, QJsonArray{0.19, 0.19, 0.19});
-    Pump(3000);
-    context.WaitIdle(300000);
-    describe("data-change");
+    // 换数据：使用显式测试参数；未提供时不臆造数据。
+    if (altPath.isEmpty()) {
+        context.Note("TRANSFER data-change skipped=no-alt");
+    }
+    else {
+        context.Note("TRANSFER data-change path=" + altPath);
+        window.OpenRaw(altPath, altDimensions, altSpacing);
+        Pump(3000);
+        context.WaitIdle(300000);
+        describe("data-change");
+    }
+    // 竞态：换源载入后、提交前用户再改节点，提交不得覆盖这次新编辑。
+    if (!samePath.isEmpty()) {
+        context.Note("TRANSFER race-load path=" + samePath);
+        window.OpenRaw(samePath, sameDimensions, sameSpacing);
+        Pump(300);
+        ActionState raceAction;
+        const bool isRaceSent = SendAction(viewPanel, "Set",
+            QJsonObject{
+                {"viewId", "primary-3d"},
+                {"transfer", QJsonObject{{"colorNodes", colorNodes},
+                    {"opacityNodes", opacityNodes}}}},
+            raceAction, 120000);
+        context.Note(QString("TRANSFER race-manual-sent ok=%1 status=%2")
+            .arg(isRaceSent ? 1 : 0).arg(raceAction.status));
+        Pump(3000);
+        context.WaitIdle(300000);
+        describe("race-new-source-with-edit");
+    }
     context.Note("TRANSFER PROBE DONE");
 }
 

@@ -823,6 +823,9 @@ int main(int argc, char* argv[])
     parser.addOption({"part-batches", "零件/孔隙批次收纳证据（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"volume-shot", "整卷体渲染静止帧截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"transfer-probe", "传递函数 Auto/手动语义取证（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"transfer-probe-alt", "传递函数探针换数据用的显式输入文件", "path"});
+    parser.addOption({"transfer-probe-alt-dims", "换数据输入的体素数量 X,Y,Z", "X,Y,Z"});
+    parser.addOption({"transfer-probe-alt-spacing", "换数据输入的间距 mm X,Y,Z", "X,Y,Z"});
     parser.addOption({"grab-window", "截图只抓窗口自身绘制（测试钩子；无原生视窗时需要）"});
     parser.addOption({"screenshot-focus", "截图前把该 objectName 滚动到参数区可见位置（测试钩子）", "name"});
     parser.addOption({"interact", "截图前模拟一次交互（测试钩子：slice-layer/slice-invalid/iso-outside/pose-edit）", "name"});
@@ -893,6 +896,7 @@ int main(int argc, char* argv[])
         const auto partBatches = parser.value("part-batches");
         const auto volumeShot = parser.value("volume-shot");
         const auto transferProbe = parser.value("transfer-probe");
+        const auto transferProbeAlt = parser.value("transfer-probe-alt");
         bool longSecondsValid = false;
         const int longBenchSeconds = std::max(1, parser.value("long-bench-seconds").toInt(&longSecondsValid));
         bool longWheelValid = false;
@@ -920,6 +924,8 @@ int main(int argc, char* argv[])
         const auto rawSpacing = numberList(parser.value("raw-spacing"));
         const auto rawOrigin = numberList(parser.value("raw-origin"));
         const auto rawDirection = numberList(parser.value("raw-direction"));
+        const auto transferProbeAltDims = numberList(parser.value("transfer-probe-alt-dims"));
+        const auto transferProbeAltSpacing = numberList(parser.value("transfer-probe-alt-spacing"));
         if (!screenshot.isEmpty()) {
             const auto minimumDelay = std::max(0, parser.value("screenshot-delay").toInt());
             auto* poll = new QTimer(&window);
@@ -939,7 +945,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, renderBench, renderBenchMoves, previewRepeats, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, coldPreview, coldPreviewShape, partBatches, volumeShot, transferProbe, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, roiShapes, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, renderBench, renderBenchMoves, previewRepeats, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, coldPreview, coldPreviewShape, partBatches, volumeShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
@@ -972,7 +978,9 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!longBench.isEmpty()) RunLongBench(window, longBench, longBenchSeconds, longWheelSeconds);
                         else if (!sliceWheelBench.isEmpty()) window.RunSliceWheelBench(sliceWheelBench);
                         else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
-                        else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe);
+                        else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe,
+                            openRaw, rawDims, rawSpacing, transferProbeAlt,
+                            transferProbeAltDims, transferProbeAltSpacing);
                         else if (!layoutProbe.isEmpty()) window.ProbeCropLayout(layoutProbe);
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
                         std::cout << "CHAIN_DONE_WAIT" << std::endl;
