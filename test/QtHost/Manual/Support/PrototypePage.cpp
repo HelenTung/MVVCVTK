@@ -818,7 +818,11 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 button->setCheckable(true);
                 button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
                 button->setProperty("fieldValue", field.options[index].first);
-                if (field.options[index].first == field.text) button->setChecked(true);
+                if (field.disabledOptions.contains(field.options[index].first)) {
+                    // 保留可见入口但不可选；原因放 tooltip，避免静默按小端读取。
+                    button->setEnabled(false);
+                    if (!field.disabledOptionReason.isEmpty()) button->setToolTip(field.disabledOptionReason);
+                } else if (field.options[index].first == field.text) button->setChecked(true);
                 group->addButton(button, index);
                 // 图册末行不满时，最后一个按钮跨满剩余列（ROI 形状矩阵的“掩膜引用”）。
                 const bool last = index + 1 == field.options.size();
@@ -1268,7 +1272,9 @@ QJsonValue PrototypePage::FieldValue(const ProtoField& field, const FieldWidgets
         return ref.isEmpty() ? QJsonValue(widgets.text->text().trimmed()) : QJsonValue(ref);
     }    if (field.type == "modes") {
         if (!widgets.modes) return QJsonValue(field.text);
-        if (auto* button = widgets.modes->checkedButton()) return button->property("fieldValue").toString();
+        // 禁用选项不可作为实际值下发；若被程序置为选中，退回声明默认值（导入页即小端）。
+        if (auto* button = widgets.modes->checkedButton())
+            if (button->isEnabled()) return button->property("fieldValue").toString();
         return QJsonValue(field.text);
     }
     if (field.type == "vector") {
@@ -1323,8 +1329,13 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
     }
     if (field.type == "modes") {
         if (!widgets.modes) return;
-        for (auto* button : widgets.modes->buttons())
-            button->setChecked(button->property("fieldValue").toString() == value.toString());
+        // 联动/回填不能把禁用选项置为选中；匹配到禁用值时不改变当前选择。
+        for (auto* button : widgets.modes->buttons()) {
+            const auto option = button->property("fieldValue").toString();
+            if (option != value.toString()) continue;
+            if (button->isEnabled()) button->setChecked(true);
+            return;
+        }
         return;
     }
     if (field.type == "vector") {

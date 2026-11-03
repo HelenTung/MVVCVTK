@@ -113,9 +113,11 @@ ProtoPageSpec BuildImportSpec()
     Options(AddField(input, "import-value-type", "数据类型", "combo", "Float32"),
         {{"Float32", "Float32"}, {"UInt16", "UInt16"}, {"Float16", "Float16"}});
     auto& order = AddField(input, "import-byte-order", "字节序", "modes", "LittleEndian");
-    // 宿主读取器只接受小端；不展示无法生效的“大端”。
-    Options(order, {{"LittleEndian", "小端"}});
-    order.columns = 1;
+    // 大端保留入口但暂未支持：可见、禁用、不可选，避免选了大端却按小端读成错数据。
+    Options(order, {{"LittleEndian", "小端"}, {"BigEndian", "大端"}});
+    order.columns = 2;
+    order.disabledOptions = QStringList{"BigEndian"};
+    order.disabledOptionReason = "大端暂未支持，后续版本提供";
     auto& geometry = AddGroup(spec.groups, {});
     AddField(geometry, "import-dimension-title", "体素数量", "heading");
     // 参考实现的初值来自演示数据集；载入数据后由绑定值覆盖。

@@ -40,6 +40,9 @@ struct ProtoField {
     QString text;
     QStringList values;
     QList<QPair<QString, QString>> options;
+    // 保留展示但当前不可用的选项（按 option 值匹配），如宿主尚未支持的大端。
+    QStringList disabledOptions;
+    QString disabledOptionReason;
     int columns = 0;
     QJsonObject when;
     bool primary = false;

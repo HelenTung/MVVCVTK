@@ -55,9 +55,13 @@ const char* GetPrototypeLayoutSchema()
                 [
                   "LittleEndian",
                   "小端"
+                ],
+                [
+                  "BigEndian",
+                  "大端"
                 ]
               ],
-              "columns": 1
+              "columns": 2
             }
           ]
         },
