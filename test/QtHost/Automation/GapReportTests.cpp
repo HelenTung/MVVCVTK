@@ -317,11 +317,18 @@ void CheckDocument(const QJsonObject& record, const ReportDocument& document,
         for (const auto& cell : cells) std::cout << "[" << cell.toStdString() << "]";
         std::cout << '\n';
     }
-    if (expected.formal > 1) {
+    if (expected.exactObjects && expected.formal > 1) {
         std::sort(formalIds.begin(), formalIds.end());
         Require(formalIds.size() == std::size_t(expected.formal)
             && formalIds[1] > formalIds[0] + 1,
             "filtered formal object IDs preserve original non-contiguous identities");
+    }
+    {
+        // 任意输入只要求对象编号合法且唯一；连续/不连续由具体几何决定。
+        auto sortedIds = formalIds;
+        std::sort(sortedIds.begin(), sortedIds.end());
+        Require(std::adjacent_find(sortedIds.begin(), sortedIds.end()) == sortedIds.end(),
+            "formal report object IDs are unique");
     }
     // CSV 导出/导入必须保留每个原生单元格；使用实际报告窗口而非另建格式化路径。
     ResultReport view;
@@ -456,16 +463,18 @@ void CheckSyntheticScenario(const bool mixed)
 }
 
 // 可选真实 32^3 输入：只验证统计、原生对象和报告行数互相一致，以及 CSV 往返。
-void CheckRealInput(const QString& rawPath)
+// 间距与 ISO/背景/材料均值必须由调用方显式给出；没有数据契约就不猜默认值。
+void CheckRealInput(const GapRealReportInput& params)
 {
     constexpr int side = 32, count = side * side * side;
     std::vector<float> values(count);
-    std::ifstream input(rawPath.toStdString(), std::ios::binary);
+    std::ifstream input(params.path.toStdString(), std::ios::binary);
     Require(bool(input.read(reinterpret_cast<char*>(values.data()), count * sizeof(float)))
         && input.peek() == std::char_traits<char>::eof(), "real ROI must be exactly 32^3 float32 values");
     auto image = vtkSmartPointer<vtkImageData>::New();
     image->SetDimensions(side, side, side);
-    image->SetSpacing(0.1537, 0.1537, 0.1537);
+    image->SetSpacing(params.spacingMM, params.spacingMM, params.spacingMM);
+    // 世界原点不进入本用例的统计/报告断言；只消费调用方给出的物理间距与灰度参数。
     image->SetOrigin(0.0, 0.0, 0.0);
     image->AllocateScalars(VTK_FLOAT, 1);
     std::copy(values.begin(), values.end(), static_cast<float*>(image->GetScalarPointer()));
@@ -488,9 +497,9 @@ void CheckRealInput(const QString& rawPath)
         return reference->ReadRecordPage(ref, offset, count, range);
     };
     auto start = GetStartParams(false, 0.0);
-    start.surface.absoluteIsoValue = 0.172;
-    start.surface.backgroundMean = -1.617f;
-    start.surface.materialMean = 0.453f;
+    start.surface.absoluteIsoValue = params.isoValue;
+    start.surface.backgroundMean = static_cast<float>(params.backgroundMean);
+    start.surface.materialMean = static_cast<float>(params.materialMean);
     GapHostResult completed;
     Require(RunGap(feature, start, *control, completed), "real ROI Gap Start completes exactly once");
     const auto& stats = completed.statistics;
@@ -498,11 +507,30 @@ void CheckRealInput(const QString& rawPath)
     Require(bool(reader), "real ROI object reader is available");
     Require(reader->GetMetadata().objectCount == stats.voidCount + stats.boundaryUncertainCount,
         "real ROI object page population agrees with formal and boundary statistics");
+    // 报告行必须与原生读取器逐对象一致，不能只核总数。
+    std::vector<std::uint64_t> readerIds;
+    for (std::uint64_t offset = 0; readerIds.size() < reader->GetMetadata().objectCount;) {
+        const auto page = reader->GetObjects(offset, 4096);
+        Require(page.error == GapReadError::None && page.next > offset,
+            "real ROI object page is readable");
+        for (const auto& object : page.objects) readerIds.push_back(object.id);
+        offset = page.next;
+    }
     const auto record = GetRecord(3, completed);
     const auto documents = BuildGapReportDocuments(feature, record, {}, read);
     Require(documents.size() == 1, "real ROI Gap provider exposes exactly one document");
     CheckDocument(record, documents.front(), {int(reader->GetMetadata().objectCount), int(stats.voidCount),
         stats.voidVolumeMM3, int(stats.boundaryUncertainCount), stats.boundaryUncertainVolumeMM3});
+    std::vector<std::uint64_t> reportIds;
+    for (ReportRowId row = 0; row < documents.front().table->GetCount(); ++row) {
+        bool idValid = false;
+        const auto id = documents.front().table->Read(row)[0].toULongLong(&idValid);
+        Require(idValid, "real ROI report object ID is malformed");
+        reportIds.push_back(id);
+    }
+    std::sort(readerIds.begin(), readerIds.end());
+    std::sort(reportIds.begin(), reportIds.end());
+    Require(reportIds == readerIds, "real ROI report rows match the native reader object identities exactly");
     std::cout << "GAP_REPORT_REAL formal=" << stats.voidCount << " boundary=" << stats.boundaryUncertainCount
         << " visible=" << reader->GetMetadata().objectCount << '\n';
     GapHostRequest exit;
@@ -523,11 +551,17 @@ void CheckRealInput(const QString& rawPath)
 
 } // namespace
 
-void CheckGapBoundaryReport(const QString& realInput)
+void CheckGapBoundaryReport(const GapRealReportInput& realInput)
 {
     CheckSyntheticScenario(false);
     CheckSyntheticScenario(true);
-    if (!realInput.isEmpty()) CheckRealInput(realInput);
+    if (realInput.GetComplete()) {
+        CheckRealInput(realInput);
+    } else if (!realInput.path.isEmpty()) {
+        // 参数不完整就明确标未验证，不猜测数据契约，也不声称真实输入通过。
+        std::cout << "SKIP: real ROI report check needs explicit spacing/iso/background/material"
+            << std::endl;
+    }
     std::cout << "PASS: Gap boundary report, historical paging identity and CSV cells" << std::endl;
 }
 

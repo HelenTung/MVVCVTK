@@ -113,6 +113,10 @@ int main(int argc, char* argv[])
     parser.addOption({"reports-only", "仅执行独立报告导入、比较、分页与选择回归，不创建业务会话"});
     parser.addOption({"gap-report-contract", "仅验证孔隙边界/混合报告、历史分页身份与 CSV 单元格，不创建旧工作台窗口"});
     parser.addOption({"gap-report-real-input", "孔隙报告契约使用的真实 32^3 float32 输入", "path"});
+    parser.addOption({"gap-report-real-spacing", "真实输入的等距体素间距 mm（必须与数据契约一致）", "mm"});
+    parser.addOption({"gap-report-real-iso", "真实输入的绝对 ISO 阈值", "value"});
+    parser.addOption({"gap-report-real-background", "真实输入使用的背景灰度均值", "value"});
+    parser.addOption({"gap-report-real-material", "真实输入使用的材料灰度均值", "value"});
     parser.addOption({"layout-config", "自动化独立布局配置文件", "path"});
     parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在用户桌面"});
     parser.addOption({"background-child", "内部测试子进程桌面标识", "name"});
@@ -124,7 +128,17 @@ int main(int argc, char* argv[])
     if(parser.isSet("report-csv")){Manual::CheckSavedReportComparisons(parser.value("report-csv"),parser.isSet("report-spatial-only"));return 0;}
     if(parser.isSet("reports-only")){Manual::CheckReportWorkflow();return 0;}
 #if defined(MANUAL_GAP)
-    if(parser.isSet("gap-report-contract")){Manual::CheckGapBoundaryReport(parser.value("gap-report-real-input"));return 0;}
+    if(parser.isSet("gap-report-contract")){
+        Manual::GapRealReportInput real;
+        real.path=parser.value("gap-report-real-input");
+        bool valid=false;
+        real.spacingMM=parser.value("gap-report-real-spacing").toDouble(&valid);real.hasSpacing=valid;
+        real.isoValue=parser.value("gap-report-real-iso").toDouble(&valid);real.hasIso=valid;
+        real.backgroundMean=parser.value("gap-report-real-background").toDouble(&valid);real.hasBackground=valid;
+        real.materialMean=parser.value("gap-report-real-material").toDouble(&valid);real.hasMaterial=valid;
+        Manual::CheckGapBoundaryReport(real);
+        return 0;
+    }
 #endif
     QTemporaryDir layoutDirectory(QDir::tempPath()+"/qt-workbench-XXXXXX");
     if(!layoutDirectory.isValid())throw std::runtime_error("cannot isolate workbench layout");

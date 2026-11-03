@@ -28,10 +28,22 @@ if(TARGET MVVCVTK::GapAnalysis)
     SetTestRuntime(QtFeature.GapReportContract qt_feature_tests)
     set_tests_properties(QtFeature.GapReportContract PROPERTIES RUN_SERIAL TRUE TIMEOUT 0 LABELS "Reports;Gap")
     if(MVVCVTK_GAP_REAL_SMALL_INPUT)
-        add_test(NAME QtFeature.GapReportContractReal COMMAND qt_feature_tests --background
-            --gap-report-contract --gap-report-real-input "${MVVCVTK_GAP_REAL_SMALL_INPUT}")
-        SetTestRuntime(QtFeature.GapReportContractReal qt_feature_tests)
-        set_tests_properties(QtFeature.GapReportContractReal PROPERTIES RUN_SERIAL TRUE TIMEOUT 0 LABELS "real-data;Reports;Gap")
+        # 真实输入的统计参数必须显式配置，不在测试里猜数据契约。
+        set(MVVCVTK_GAP_REAL_SMALL_SPACING_MM "" CACHE STRING "真实孔隙报告输入的等距体素间距 mm")
+        set(MVVCVTK_GAP_REAL_SMALL_ISO "" CACHE STRING "真实孔隙报告输入的绝对 ISO 阈值")
+        set(MVVCVTK_GAP_REAL_SMALL_BACKGROUND "" CACHE STRING "真实孔隙报告输入的背景灰度均值")
+        set(MVVCVTK_GAP_REAL_SMALL_MATERIAL "" CACHE STRING "真实孔隙报告输入的材料灰度均值")
+        if(MVVCVTK_GAP_REAL_SMALL_SPACING_MM AND MVVCVTK_GAP_REAL_SMALL_ISO
+                AND MVVCVTK_GAP_REAL_SMALL_BACKGROUND AND MVVCVTK_GAP_REAL_SMALL_MATERIAL)
+            add_test(NAME QtFeature.GapReportContractReal COMMAND qt_feature_tests --background
+                --gap-report-contract --gap-report-real-input "${MVVCVTK_GAP_REAL_SMALL_INPUT}"
+                --gap-report-real-spacing "${MVVCVTK_GAP_REAL_SMALL_SPACING_MM}"
+                --gap-report-real-iso "${MVVCVTK_GAP_REAL_SMALL_ISO}"
+                --gap-report-real-background "${MVVCVTK_GAP_REAL_SMALL_BACKGROUND}"
+                --gap-report-real-material "${MVVCVTK_GAP_REAL_SMALL_MATERIAL}")
+            SetTestRuntime(QtFeature.GapReportContractReal qt_feature_tests)
+            set_tests_properties(QtFeature.GapReportContractReal PROPERTIES RUN_SERIAL TRUE TIMEOUT 0 LABELS "real-data;Reports;Gap")
+        endif()
     endif()
 endif()
 # 大报告专项完整读取真实 600 整卷；不裁 ROI、不截取结果行。
