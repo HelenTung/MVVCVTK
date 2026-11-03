@@ -170,7 +170,7 @@ void RealEscape(QWidget*) {}
 void LogReal(const char* name, bool ok, const QString& detail)
 {
     std::cout << "REAL " << name << " ok=" << (ok ? 1 : 0)
-              << " " << detail.toStdString() << std::endl;
+              << " " << detail.toStdString() << '\n';
 }
 // 四种以上布局逐条真拖动：记录分隔条命中窗口类、拖动前后 splitter sizes 和视图几何。
 // 遮挡分析 + 进程内命中测试：不抢前台、不注入系统输入。
@@ -203,7 +203,7 @@ void DragInjectAllLayouts(Manual::TestWindow& window)
                               << " vtk=" << vtk->objectName().toStdString() << ":" << vtkRect.x() << "," << vtkRect.y()
                               << "," << vtkRect.width() << "x" << vtkRect.height()
                               << " overlap=" << (overlap.isEmpty() ? 0 : overlap.width() * overlap.height())
-                              << " vtkWinId=" << vtk->winId() << std::endl;
+                              << " vtkWinId=" << vtk->winId() << '\n';
                 }
             }
         }
@@ -236,7 +236,7 @@ void DragInjectAllLayouts(Manual::TestWindow& window)
                           << " handle=" << index << " at=" << center.x() << "," << center.y()
                           << " before=" << beforeText.join(',').toStdString()
                           << " after=" << afterText.join(',').toStdString()
-                          << " changed=" << (changed ? 1 : 0) << std::endl;
+                          << " changed=" << (changed ? 1 : 0) << '\n';
                 if (!evidenceDir.isEmpty())
                     CaptureWindowScreen(window, QDir(evidenceDir).filePath("drag-" + tag + "-after.png"));
             }
@@ -469,7 +469,7 @@ void RunRealInteraction(Manual::TestWindow& window, const QString& name)
             std::cout << "REALDRAG splitter visible=" << (splitter->isVisible() ? 1 : 0)
                       << " count=" << splitter->count()
                       << " orientation=" << (splitter->orientation() == Qt::Horizontal ? "H" : "V")
-                      << " size=" << splitter->width() << "x" << splitter->height() << std::endl;
+                      << " size=" << splitter->width() << "x" << splitter->height() << '\n';
             if (!splitter->isVisible()) continue;
             const auto initial = splitter->sizes();
             if (std::all_of(initial.cbegin(), initial.cend(), [](int value) { return value == 0; })) continue;
@@ -478,7 +478,7 @@ void RunRealInteraction(Manual::TestWindow& window, const QString& name)
                 std::cout << "REALDRAG handle=" << index
                           << " exists=" << (handle ? 1 : 0)
                           << " visible=" << (handle && handle->isVisible() ? 1 : 0)
-                          << " enabled=" << (handle && handle->isEnabled() ? 1 : 0) << std::endl;
+                          << " enabled=" << (handle && handle->isEnabled() ? 1 : 0) << '\n';
                 if (!handle || !handle->isVisible() || !handle->isEnabled()) continue;
                 const auto before = splitter->sizes();
                 const auto offset = handle->orientation() == Qt::Horizontal ? QPoint(45, 0) : QPoint(0, 45);
@@ -493,7 +493,7 @@ void RunRealInteraction(Manual::TestWindow& window, const QString& name)
                 std::cout << "REALDRAG layout=" << layout
                           << " orientation=" << (handle->orientation() == Qt::Horizontal ? "H" : "V")
                           << " before=" << log.section("->", 0, 0).toStdString()
-                          << " after=" << log.section("->", 1, 1).toStdString() << std::endl;
+                          << " after=" << log.section("->", 1, 1).toStdString() << '\n';
             }
         }
         LogReal("drag-layout", dragged > 0 && changed,
@@ -569,19 +569,19 @@ int RunOnBackgroundDesktop()
 {
     auto name=L"MVVCVTK-QtManualTest-"+std::to_wstring(GetCurrentProcessId());
     DesktopHandle desktop{CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr)};
-    if(!desktop.value){std::cerr<<"Cannot create Qt test desktop: "<<GetLastError()<<std::endl;return 2;}
+    if(!desktop.value){std::cerr<<"Cannot create Qt test desktop: "<<GetLastError()<<'\n';return 2;}
     wchar_t image[32768]{};const auto length=GetModuleFileNameW(nullptr,image,32768);
-    if(!length || length>=32768){std::cerr<<"Cannot resolve Qt test executable."<<std::endl;return 2;}
+    if(!length || length>=32768){std::cerr<<"Cannot resolve Qt test executable."<<'\n';return 2;}
     auto command=std::wstring(GetCommandLineW())+L" --background-child="+name;
     STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.lpDesktop=name.data();
     startup.dwFlags=STARTF_USESTDHANDLES;startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
     startup.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE);startup.hStdError=GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION child{};
     if(!CreateProcessW(image,command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&child)){
-        std::cerr<<"Cannot launch background Qt test: "<<GetLastError()<<std::endl;return 2;
+        std::cerr<<"Cannot launch background Qt test: "<<GetLastError()<<'\n';return 2;
     }
     CloseHandle(child.hThread);
-    std::cout<<"BACKGROUND_DESKTOP: MVVCVTK-QtManualTest-"<<GetCurrentProcessId()<<" child="<<child.dwProcessId<<std::endl;
+    std::cout<<"BACKGROUND_DESKTOP: MVVCVTK-QtManualTest-"<<GetCurrentProcessId()<<" child="<<child.dwProcessId<<'\n';
     DWORD result=2;
     if(WaitForSingleObject(child.hProcess,INFINITE)==WAIT_OBJECT_0)GetExitCodeProcess(child.hProcess,&result);
     else{TerminateProcess(child.hProcess,2);WaitForSingleObject(child.hProcess,5000);}
@@ -605,6 +605,8 @@ namespace {
 // std::terminate 都落一个 MiniDump 并在 stdout/stderr 留标记，便于统计。
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* info)
 {
+    std::cout.flush();
+    std::cerr.flush();
     const auto path = QDir(QCoreApplication::applicationDirPath()).filePath(
         QString("crash-%1-%2.dmp").arg(GetCurrentProcessId())
             .arg(QDateTime::currentMSecsSinceEpoch()));
@@ -620,20 +622,20 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* info)
             info ? &exceptionInfo : nullptr, nullptr, nullptr);
         CloseHandle(file);
     }
-    std::cerr << "CRASH_DUMP " << path.toStdString() << std::endl;
+    std::cerr << "CRASH_DUMP " << path.toStdString() << '\n';
     return EXCEPTION_EXECUTE_HANDLER;
 }
 void OnInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t)
-{ std::cerr << "CRASH invalid_parameter" << std::endl; WriteCrashDump(nullptr); }
-void OnPureCall() { std::cerr << "CRASH purecall" << std::endl; WriteCrashDump(nullptr); }
-void OnAbort(int) { std::cerr << "CRASH SIGABRT" << std::endl; WriteCrashDump(nullptr); std::_Exit(3); }
+{ std::cerr << "CRASH invalid_parameter" << '\n'; WriteCrashDump(nullptr); }
+void OnPureCall() { std::cerr << "CRASH purecall" << '\n'; WriteCrashDump(nullptr); }
+void OnAbort(int) { std::cerr << "CRASH SIGABRT" << '\n'; WriteCrashDump(nullptr); std::_Exit(3); }
 void InstallCrashCapture()
 {
     SetUnhandledExceptionFilter(WriteCrashDump);
     _set_invalid_parameter_handler(OnInvalidParameter);
     _set_purecall_handler(OnPureCall);
     signal(SIGABRT, OnAbort);
-    std::set_terminate([] { std::cerr << "CRASH terminate" << std::endl; WriteCrashDump(nullptr); std::_Exit(4); });
+    std::set_terminate([] { std::cerr << "CRASH terminate" << '\n'; WriteCrashDump(nullptr); std::_Exit(4); });
 }
 }
 #endif
@@ -741,7 +743,7 @@ void CaptureDataDefaults(Manual::TestWindow& window, const QString& outputDir,
     if (file.open(QIODevice::WriteOnly))
         file.write(QJsonDocument(QJsonObject{{"data", data}, {"pages", values}, {"switch", switching}, {"ok", ok}}).toJson());
     else ok = false;
-    std::cout << "DATA_DEFAULTS ok=" << ok << " output=" << outputDir.toStdString() << std::endl;
+    std::cout << "DATA_DEFAULTS ok=" << ok << " output=" << outputDir.toStdString() << '\n';
 }
 
 int main(int argc, char* argv[])
@@ -758,21 +760,26 @@ int main(int argc, char* argv[])
     if(background){
 #ifdef Q_OS_WIN
         if(childDesktop.empty())return RunOnBackgroundDesktop();
-        if(!IsBackgroundDesktop(childDesktop)){std::cerr<<"Qt test desktop isolation mismatch."<<std::endl;return 2;}
-        std::cout<<"BACKGROUND_CHILD_DESKTOP: "<<childDesktop<<std::endl;
+        if(!IsBackgroundDesktop(childDesktop)){std::cerr<<"Qt test desktop isolation mismatch."<<'\n';return 2;}
+        std::cout<<"BACKGROUND_CHILD_DESKTOP: "<<childDesktop<<'\n';
 #else
-        std::cerr<<"Background Qt tests require Windows desktop isolation."<<std::endl;return 2;
+        std::cerr<<"Background Qt tests require Windows desktop isolation."<<'\n';return 2;
 #endif
-    }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<std::endl;return 2;}
+    }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<'\n';return 2;}
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
     auto format = QVTKOpenGLNativeWidget::defaultFormat(); format.setSamples(0); format.setAlphaBufferSize(8);
     QSurfaceFormat::setDefaultFormat(format);
     QApplication app(argc, argv);
+    // 标准输出改为按周期落盘：避免每行 std::endl 在界面线程同步刷新文件；
+    // 退出与崩溃路径另行 flush，保证异常时尽量不丢最近输出。
+    QTimer stdoutFlushTimer;
+    QObject::connect(&stdoutFlushTimer, &QTimer::timeout, [] { std::cout.flush(); });
+    stdoutFlushTimer.start(1000);
     QCoreApplication::setApplicationName(Manual::kApplicationName);
     QCoreApplication::setApplicationVersion(Manual::kApplicationVersion);
-    std::cout << "APP name=" << Manual::kApplicationName << " version=" << Manual::kApplicationVersion << std::endl;
+    std::cout << "APP name=" << Manual::kApplicationName << " version=" << Manual::kApplicationVersion << '\n';
     // 原型字体由 token 决定；先设置 QFont，QSS 只负责尺寸/颜色/粗细。
     app.setFont(Manual::GetWorkbenchFont());
     app.setStyleSheet(Manual::GetWorkbenchStyle());
@@ -988,7 +995,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
                         std::cout << "CHAIN_START ready=" << (ready ? 1 : 0)
                                   << " data=" << (window.HasActiveData() ? 1 : 0)
-                                  << " elapsed_ms=" << elapsed << std::endl;
+                                  << " elapsed_ms=" << elapsed << '\n';
                         if (!clickChain.isEmpty()) window.RunClickChain(clickChain);
                         else if (!clickChain2.isEmpty()) window.RunClickChain2(clickChain2);
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
@@ -1015,7 +1022,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                             transferProbeAltDims, transferProbeAltSpacing);
                         else if (!layoutProbe.isEmpty()) window.ProbeCropLayout(layoutProbe);
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
-                        std::cout << "CHAIN_DONE_WAIT" << std::endl;
+                        std::cout << "CHAIN_DONE_WAIT" << '\n';
                         QCoreApplication::quit();
                     }
                     return;
@@ -1149,7 +1156,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                           << " offset=" << offset
                                           << " value=" << scroll->verticalScrollBar()->value()
                                           << " max=" << scroll->verticalScrollBar()->maximum()
-                                          << std::endl;
+                                          << '\n';
                                 break;
                             }
                         }
@@ -1218,14 +1225,14 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                           << " data=" << (window.HasActiveData() ? 1 : 0)
                           << " histogram=" << (window.IsGrayHistogramReady() ? 1 : 0)
                           << " failure=\"" << window.GetFailure().toStdString() << "\""
-                          << " feedback=\"" << window.GetFeedback().toStdString() << "\"" << std::endl;
+                          << " feedback=\"" << window.GetFeedback().toStdString() << "\"" << '\n';
                 const auto dump = [&window](const char* name) {
                     auto* widget = window.findChild<QWidget*>(QString::fromLatin1(name));
                     if (!widget) return;
                     const auto origin = widget->mapTo(&window, QPoint(0, 0));
                     std::cout << "GEOMETRY " << name << "=" << origin.x() << "," << origin.y()
                               << "," << widget->width() << "x" << widget->height()
-                              << " visible=" << (widget->isVisible() ? 1 : 0) << std::endl;
+                              << " visible=" << (widget->isVisible() ? 1 : 0) << '\n';
                 };
                 // 证据：输出后端实际发布的几何，区分“界面显示值”和“数据真源”。
                 if (const auto session = window.GetSession()) {
@@ -1241,7 +1248,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                   << descriptor->scalarRange[1] << " direction=";
                         for (std::size_t i = 0; i < descriptor->direction.size(); ++i)
                             std::cout << (i ? "," : "") << descriptor->direction[i];
-                        std::cout << std::endl;
+                        std::cout << '\n';
                     }
                     // 证据：已发布 ROI 的后端几何（世界坐标矩阵/形状参数），核对 UI 数值与落库结果。
                     for (const auto& roi : session->GetRoiDescriptors(true)) {
@@ -1279,7 +1286,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                           << ".." << high[0] << "," << high[1] << "," << high[2];
                             }
                         }
-                        std::cout << std::endl;
+                        std::cout << '\n';
                     }
                 }
                 // 证据：模式1 页面控件的实际显示值（切片分母、世界位置、灰度值），
@@ -1295,7 +1302,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                               << "=\"" << edit->text().toStdString() << "\""
                               << " enabled=" << (edit->isEnabled() ? 1 : 0)
                               << " readonly=" << (edit->isReadOnly() ? 1 : 0)
-                              << std::endl;
+                              << '\n';
                 }
                 for (auto* label : window.findChildren<QLabel*>()) {
                     const auto name = label->objectName();
@@ -1303,7 +1310,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     std::cout << "FIELD " << name.toStdString()
                               << "=\"" << label->text().toStdString() << "\""
                               << " enabled=" << (label->isEnabled() ? 1 : 0)
-                              << std::endl;
+                              << '\n';
                 }
                 // 证据：ROI 页“使用数据范围”紧凑按钮的 tooltip 与实际语义一致。
                 if (auto* roiPage = window.findChild<QWidget*>("prototypePage_roi"))
@@ -1312,7 +1319,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                   << " visible=" << (button->isVisible() ? 1 : 0)
                                   << " enabled=" << (button->isEnabled() ? 1 : 0)
                                   << " tooltip=\"" << button->toolTip().toStdString() << "\""
-                                  << std::endl;
+                                  << '\n';
                 // 证据：ROI 页按钮/矩阵控件的显隐、可用态与 tooltip，核对禁用原因是否只在 tooltip。
                 for (auto* button : window.findChildren<QAbstractButton*>()) {
                     const auto name = button->objectName();
@@ -1323,7 +1330,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                               << " enabled=" << (button->isEnabled() ? 1 : 0)
                               << " checked=" << (button->isChecked() ? 1 : 0)
                               << " tooltip=\"" << button->toolTip().toStdString() << "\""
-                              << std::endl;
+                              << '\n';
                 }
                 for (auto* edit : window.findChildren<QPlainTextEdit*>()) {
                     const auto name = edit->objectName();
@@ -1334,7 +1341,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                               << " visible=" << (edit->isVisible() ? 1 : 0)
                               << " enabled=" << (edit->isEnabled() ? 1 : 0)
                               << " tooltip=\"" << edit->toolTip().toStdString() << "\""
-                              << std::endl;
+                              << '\n';
                 }
                 for (auto* row : window.findChildren<QWidget*>()) {
                     const auto name = row->objectName();
@@ -1343,7 +1350,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                               << " visible=" << (row->isVisible() ? 1 : 0)
                               << " enabled=" << (row->isEnabled() ? 1 : 0)
                               << " tooltip=\"" << row->toolTip().toStdString() << "\""
-                              << std::endl;
+                              << '\n';
                 }
                 // 证据：实际请求/解析的字体族与字重，以及中文字形是否来自请求字族。
                 for (const auto* name : {"openVolume", "histogramToggle", "mode-Data", "mode-Surface",
@@ -1365,7 +1372,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                               << " styleStrategy=" << static_cast<int>(font.styleStrategy())
                               << " exactMatch=" << (info.exactMatch() ? 1 : 0)
                               << " cjkInRequested=" << (metrics.inFontUcs4(0x6253) ? 1 : 0)
-                              << std::endl;
+                              << '\n';
                 }
                 // 证据：直方图实际绘制的分箱范围/样本数和主峰，区分数据真源与固定演示轴。
                 if (auto* page = window.ActivePanel()) {
@@ -1386,7 +1393,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                       << edges.last().toDouble() << " bins=" << counts.size()
                                       << " nonzero=" << nonzero << " samples=" << total
                                       << " peakBin=" << peakBin << " peakCount=" << peak
-                                      << std::endl;
+                                      << '\n';
                         }
                     }
                 }
@@ -1400,7 +1407,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                          "import-origin-0", "import-origin-1", "import-origin-2"}) {
                     auto* edit = window.findChild<QLineEdit*>(QString::fromLatin1(name));
                     if (!edit) continue;
-                    std::cout << "INVALUE " << name << "=" << edit->text().toStdString() << std::endl;
+                    std::cout << "INVALUE " << name << "=" << edit->text().toStdString() << '\n';
                 }
                 // 证据：场景树节点路径/类型/显隐/计数，供与原型逐节点对照。
                 if (auto* tree = window.findChild<QTreeWidget*>("workbenchObjects")) {
@@ -1416,7 +1423,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                       << " expanded=" << (item->isExpanded() ? 1 : 0)
                                       << " actions=" << QJsonDocument(node["actions"].toArray())
                                           .toJson(QJsonDocument::Compact).toStdString()
-                                      << " group=" << node["group"].toString().toStdString() << std::endl;
+                                      << " group=" << node["group"].toString().toStdString() << '\n';
                             for (int index = 0; index < item->childCount(); ++index)
                                 walk(item->child(index), path);
                         };
@@ -1430,7 +1437,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     std::cout << "SCROLL " << name.toStdString() << " viewport=" << area->viewport()->width()
                               << " vbar=" << (area->verticalScrollBar()->isVisible() ? 1 : 0)
                               << " hbar=" << (area->horizontalScrollBar()->isVisible() ? 1 : 0)
-                              << " policy=" << static_cast<int>(area->verticalScrollBarPolicy()) << std::endl;
+                              << " policy=" << static_cast<int>(area->verticalScrollBarPolicy()) << '\n';
                 }
                 // 测试钩子：核对 dock 标题按钮是否按原型显示（诊断用）。
                 for (auto* dock : window.findChildren<QDockWidget*>())
@@ -1444,7 +1451,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                       << " visible=" << (button->isVisible() ? 1 : 0)
                                       << " hidden=" << (button->isHidden() ? 1 : 0)
                                       << " enabled=" << (button->isEnabled() ? 1 : 0)
-                                      << " iconNull=" << (button->icon().isNull() ? 1 : 0) << std::endl;
+                                      << " iconNull=" << (button->icon().isNull() ? 1 : 0) << '\n';
                         }
                 QCoreApplication::quit();
             });
@@ -1469,14 +1476,16 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 if (*started) return;
                 *started = true;
                 poll->stop();
-                std::cout << "PERF_START elapsed_ms=" << elapsed << " actions=" << perfActions.size() << std::endl;
+                std::cout << "PERF_START elapsed_ms=" << elapsed << " actions=" << perfActions.size() << '\n';
                 window.RunPerfSweep(perfSweep, perfActions);
-                std::cout << "PERF_DONE elapsed_ms=" << clock->elapsed() << std::endl;
+                std::cout << "PERF_DONE elapsed_ms=" << clock->elapsed() << '\n';
                 QCoreApplication::quit();
             });
             poll->start();
         }
-        return app.exec();
+        const int exitCode = app.exec();
+        std::cout.flush();
+        return exitCode;
     }
-    catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 2; }
+    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
 }

@@ -401,13 +401,13 @@ void ObjectBrowser::DeleteGroup(QTreeWidgetItem* item)
     if(node["id"].toString().startsWith("local-group:")){DeleteLocalGroup(node["title"].toString());return;}
     // 后端分组：删除分组语义为清空成员 ROI 的 group 元信息，ROI 保留并回到 ROI 分类，不删除实体。
     std::cout<<"DELETEGROUP title="<<node["title"].toString().toStdString()
-             <<" members="<<item->childCount()<<std::endl;
+             <<" members="<<item->childCount()<<'\n';
     for(int index=0;index<item->childCount();++index){
         const auto leaf=item->child(index)->data(0,Qt::UserRole).toJsonObject();
         const bool can=leaf["actions"].toArray().contains("SetMetadata");
         std::cout<<"DELETEGROUP member="<<leaf["id"].toString().toStdString()
                  <<" setMetadata="<<(can?1:0)
-                 <<" nodes="<<leaf["actions"].toArray().size()<<std::endl;
+                 <<" nodes="<<leaf["actions"].toArray().size()<<'\n';
         if(!can)continue;
         SendObjectAction(leaf["id"].toString(),"SetMetadata",{{"group",""}});
     }

@@ -94,7 +94,7 @@ void QtHostPump::SendUpdates()
                   << " wall_us=" << (updateEndUs - updateStartUs)
                   << " status=" << static_cast<int>(update.status)
                   << " dirty_views=" << update.renderViewIds.size()
-                  << " interacting=" << interactingMask << std::endl;
+                  << " interacting=" << interactingMask << '\n';
     }
     ++m_updateCount;
     if (update.status == HostUpdateStatus::Failed) {
@@ -172,7 +172,7 @@ void QtHostPump::SendRender()
             std::cout << " " << view.viewId << ':' << static_cast<int>(view.status)
                       << ':' << view.durationUs;
         }
-        std::cout << std::endl;
+        std::cout << '\n';
         s_lastFrameEndUs = frameEndUs;
     }
     ++m_renderCount;

@@ -48,11 +48,11 @@ void TestWindow::RunPartBatches(const QString& outputDir)
     QDir().mkpath(outputDir);
     QDir dir(outputDir);
     QFile file(dir.filePath("part-batches.log"));
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) { std::cout << "PARTBATCH no-log" << std::endl; return; }
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) { std::cout << "PARTBATCH no-log" << '\n'; return; }
     QTextStream log(&file); log.setCodec("UTF-8");
     const auto note = [&](const QString& text) {
         log << text << '\n'; log.flush();
-        std::cout << text.toStdString() << std::endl;
+        std::cout << text.toStdString() << '\n';
     };
     const auto shot = [&](const QString& name) {
         QCoreApplication::processEvents();

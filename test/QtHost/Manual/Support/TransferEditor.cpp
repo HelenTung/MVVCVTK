@@ -306,7 +306,7 @@ void TransferEditor::BuildUi()
                     if (status == "Succeeded" || status == "Observed") return;
                     ShowBackendError("后端未接受整体不透明度。");
                     std::cout << "TRANSFER opacity status=" << status.toStdString()
-                              << " message=" << result.value("message").toString().toStdString() << std::endl;
+                              << " message=" << result.value("message").toString().toStdString() << '\n';
                 });
         } catch (const std::exception&) {
         }
@@ -800,7 +800,7 @@ void TransferEditor::Publish(bool final)
     try {
         std::cout << "TRANSFER publish final=" << (final ? 1 : 0)
                   << " quality=" << params.value("quality").toString().toStdString()
-                  << " nodes=" << m_nodes.size() << std::endl;
+                  << " nodes=" << m_nodes.size() << '\n';
         m_viewPanel->SendAction("Set", params,
             [this, final](const QString& status, const QJsonObject& result) {
                 m_publishInFlight = false;
@@ -813,7 +813,7 @@ void TransferEditor::Publish(bool final)
                 } else {
                     ShowBackendError("后端未接受当前传递函数。");
                     std::cout << "TRANSFER backend status=" << status.toStdString()
-                              << " message=" << result.value("message").toString().toStdString() << std::endl;
+                              << " message=" << result.value("message").toString().toStdString() << '\n';
                 }
                 if (m_pendingPublish) {
                     m_pendingPublish = false;
@@ -825,7 +825,7 @@ void TransferEditor::Publish(bool final)
     } catch (const std::exception& exception) {
         m_publishInFlight = false;
         ShowBackendError("后端未接受当前传递函数。");
-        std::cout << "TRANSFER backend exception=" << exception.what() << std::endl;
+        std::cout << "TRANSFER backend exception=" << exception.what() << '\n';
         if (m_pendingPublish) {
             m_pendingPublish = false;
             const bool again = m_pendingFinal;

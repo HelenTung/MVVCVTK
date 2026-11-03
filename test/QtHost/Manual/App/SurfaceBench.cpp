@@ -257,7 +257,7 @@ RunOutcome RunOnceAttempt(TestWindow& window, const QString& mode,
                       << " elapsedMs=" << now
                       << " stage=" << state["stage"].toInt()
                       << " progress=" << state["progress"].toDouble()
-                      << " points=" << state["points"].toString().toStdString() << std::endl;
+                      << " points=" << state["points"].toString().toStdString() << '\n';
         }
     }
     if (!outcome.settled) outcome.businessMs = clock.elapsed();
@@ -285,7 +285,7 @@ RunOutcome RunOnceAttempt(TestWindow& window, const QString& mode,
             std::cout << "SURFACE_BENCH_PROGRESS mode=" << mode.toStdString()
                       << " phase=display elapsedMs=" << now
                       << " requested=" << state["displayRequestedBatches"].toString().toStdString()
-                      << " loaded=" << state["displayLoadedBatches"].toString().toStdString() << std::endl;
+                      << " loaded=" << state["displayLoadedBatches"].toString().toStdString() << '\n';
         }
     }
     if (outcome.displayMs < 0) {
@@ -369,7 +369,7 @@ public:
     explicit Emitter(QFile& file) : m_file(file) {}
     void Line(const QString& text)
     {
-        std::cout << text.toStdString() << std::endl;
+        std::cout << text.toStdString() << '\n';
         if (m_file.isOpen()) {
             QTextStream stream(&m_file);
             stream.setCodec("UTF-8");
@@ -523,6 +523,6 @@ void RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int m
     QDir().mkpath(outputDir);
     RunSurfaceBench(window, outputDir, 1, QStringLiteral("auto"));
     RunCameraBench(window, QDir(outputDir).filePath("camera"), moves);
-    std::cout << "SURFACE_INTERACT_DONE" << std::endl;
+    std::cout << "SURFACE_INTERACT_DONE" << '\n';
 }
 }

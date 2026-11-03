@@ -2747,7 +2747,7 @@ bool PrototypePage::SendCropPreview()
     QStringList matrixText;
     for (const auto& value : matrix) matrixText << QString::number(value.toDouble(), 'g', 8);
     std::cout<<"CROP exact shape="<<shape.toStdString()<<" removal="<<removal.toStdString()
-             <<" matrix="<<matrixText.join(',').toStdString()<<std::endl;
+             <<" matrix="<<matrixText.join(',').toStdString()<<'\n';
     // 预览：先确保裁剪文档存在（Start 内部按源修订重建），再追加精确操作生成历史节点。
     // Start/AppendExact 在视图收口期间会被拒绝（“请等待当前操作与视图完成”）；保持按钮
     // 置灰并自动重试，避免把一次“未就绪”当成终态。
@@ -2776,7 +2776,7 @@ bool PrototypePage::SendCropPreview()
                 std::cout<<"CROP_START status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()
                          <<" failureReason="<<result.value("failureReason").toInt()
-                         <<" ms="<<previewClock->elapsed()<<std::endl;
+                         <<" ms="<<previewClock->elapsed()<<'\n';
                 if (status != "Succeeded") {
                     const auto message = result.value("message").toString();
                     if (busy(message)) {
@@ -2799,13 +2799,13 @@ bool PrototypePage::SendCropPreview()
                             [this, generation, appendGate, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
                             if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
                             std::cout<<"CROP_APPEND_DONE status="<<appendStatus.toStdString()
-                                     <<" ms="<<previewClock->elapsed()<<std::endl;
+                                     <<" ms="<<previewClock->elapsed()<<'\n';
                             if (appendStatus != "Succeeded") {
                                 const auto message = appendResult.value("message").toString();
                                 std::cout<<"CROP_APPEND status="<<appendStatus.toStdString()
                                          <<" message="<<message.toStdString()
                                          <<" failureReason="<<appendResult.value("failureReason").toInt()
-                                         <<" nodeId="<<appendResult.value("nodeId").toString().toStdString()<<std::endl;
+                                         <<" nodeId="<<appendResult.value("nodeId").toString().toStdString()<<'\n';
                                 if (busy(message)) {
                                     ScheduleCropRetry(this, m_panel, appendGate, tryAppend, [this](qint64 waitedMs) {
                                         SetStatus(QString("仍在等待裁切预览…（已等 %1 分钟）").arg(waitedMs / 60000), false);
@@ -2876,7 +2876,7 @@ void PrototypePage::SendCropConfirm()
         }
         m_panel->SendAction("FinishEditing", {}, [this, finishGate, tryFinish](const QString& status, const QJsonObject& result) {
             std::cout<<"CROP confirm finish status="<<status.toStdString()
-                     <<" message="<<result.value("message").toString().toStdString()<<std::endl;
+                     <<" message="<<result.value("message").toString().toStdString()<<'\n';
             if (status != "PreviewConfirmed") {
                 const auto message = result.value("message").toString();
                 if (message.contains("请等待") || message.contains("收口") || message.contains("尚未")) {
@@ -2910,7 +2910,7 @@ void PrototypePage::SendCropConfirm()
                     m_panel->SendAction("BuildResult", buildParams,
                         [this, buildGate, tryBuild](const QString& buildStatus, const QJsonObject& buildResult) {
                         std::cout<<"CROP build status="<<buildStatus.toStdString()
-                                 <<" message="<<buildResult.value("message").toString().toStdString()<<std::endl;
+                                 <<" message="<<buildResult.value("message").toString().toStdString()<<'\n';
                         if (buildStatus == "Published") {
                             m_cropConfirmed = true;
                             m_cropConfirming = false;
@@ -2946,7 +2946,7 @@ void PrototypePage::SendCropSaveRoi()
         m_panel->SendAction("SaveRoi", QJsonObject{{"name", "crop-roi"}},
             [this](const QString& status, const QJsonObject& result) {
                 std::cout<<"CROP save-roi status="<<status.toStdString()
-                         <<" message="<<result.value("message").toString().toStdString()<<std::endl;
+                         <<" message="<<result.value("message").toString().toStdString()<<'\n';
                 if (status != "Succeeded") {
                     const auto message = result.value("message").toString();
                     SetStatus(message.isEmpty() ? QStringLiteral("保存 ROI 失败") : message, true);
@@ -3008,7 +3008,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             matrix.append(value);
             matrixText << QString::number(value, 'g', 12);
         }
-        std::cout << "POSEMATRIX submit=" << matrixText.join(',').toStdString() << std::endl;
+        std::cout << "POSEMATRIX submit=" << matrixText.join(',').toStdString() << '\n';
         if (m_panel) {
             try {
                 m_panel->SendAction("SetMatrix", QJsonObject{{"modelToWorld", matrix}},
@@ -3318,13 +3318,13 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         // 同一保存动作在短时间内的重复触发只处理一次（定位/屏蔽重复 Begin）。
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         if (now - m_lastRoiSaveMs < 600) {
-            std::cout<<"ROI_SAVE_DEDUPE delta="<<(now - m_lastRoiSaveMs)<<std::endl;
+            std::cout<<"ROI_SAVE_DEDUPE delta="<<(now - m_lastRoiSaveMs)<<'\n';
             return;
         }
         m_lastRoiSaveMs = now;
         // 视图工具会先建立草稿；此时保存只提交现有草稿，不再重复 Begin。
         if (m_roiToolDraft) {
-            std::cout<<"ROI_SAVE_COMMIT_EXISTING_DRAFT"<<std::endl;
+            std::cout<<"ROI_SAVE_COMMIT_EXISTING_DRAFT"<<'\n';
             m_roiToolDraft = false;
             m_roiDraftOpen = false;
             m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}});
@@ -3337,17 +3337,17 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
         std::cout<<"ROI_SAVE_CHECK invalid="<<(m_collectInvalid ? 1 : 0)
                  <<" shape="<<params.value("shape").toString().toStdString()
-                 <<" mask="<<params.value("mask").toString().toStdString()<<std::endl;
+                 <<" mask="<<params.value("mask").toString().toStdString()<<'\n';
         if (m_collectInvalid) {
-            std::cout<<"ROI_SAVE_BLOCKED collect-invalid"<<std::endl;
+            std::cout<<"ROI_SAVE_BLOCKED collect-invalid"<<'\n';
             return;
         }
         std::cout<<"ROI_SAVE_ENTER shape="<<params.value("shape").toString().toStdString()
-                 <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<std::endl;
+                 <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
         try {
             m_panel->SetParameters("SetDraft", params);
             params = m_panel->GetActionParameters("SetDraft");
-            std::cout<<"ROI_SAVE_ROUNDTRIP params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<std::endl;
+            std::cout<<"ROI_SAVE_ROUNDTRIP params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
             // Begin 同步建立草稿；以完成回执为事件立即提交，不再固定等待 1200 ms。
             QPointer<PrototypePage> self(this);
             m_panel->SendAction("Begin", params, [self](const QString& status, const QJsonObject& result) {
@@ -3395,7 +3395,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                 self->SetLabelText("surface-selection-summary", text);
                 std::cout<<"SURFACE_SELECTION roi="<<roi.toStdString()
                          <<" mesh="<<mesh.toStdString()
-                         <<" areaMM2="<<QString::number(area, 'g', 8).toStdString()<<std::endl;
+                         <<" areaMM2="<<QString::number(area, 'g', 8).toStdString()<<'\n';
             });
         } catch (const std::exception& error) {
             SetStatus(QString::fromUtf8(error.what()), true);
@@ -3585,7 +3585,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                     expected = spec.bindKind.mid(7).toInt();
                 if (expected > 0 && array.size() != expected) {
                     std::cout<<"MATRIXVALID field="<<spec.id.toStdString()<<" expected="<<expected
-                             <<" actual="<<array.size()<<std::endl;
+                             <<" actual="<<array.size()<<'\n';
                     SetStatus(QString("%1 需要 %2 个有限数值。").arg(spec.label).arg(expected), true);
                     // 维度不符时不能只丢弃该字段继续发送，否则后端会用默认值执行。
                     m_collectInvalid = true;
@@ -3597,7 +3597,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                     if (!element.isDouble() || !std::isfinite(element.toDouble())) { allFinite = false; break; }
                 if (!allFinite) {
                     std::cout<<"MATRIXVALID field="<<spec.id.toStdString()<<" expected="<<expected
-                             <<" actual="<<array.size()<<" nonFinite=1"<<std::endl;
+                             <<" actual="<<array.size()<<" nonFinite=1"<<'\n';
                     SetStatus(QString("%1 需要 %2 个有限数值。").arg(spec.label).arg(expected), true);
                     m_collectInvalid = true;
                     continue;
@@ -3616,7 +3616,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                 }
                 if (point.size() == 1) ring.append(point);
                 QJsonArray shaped; shaped.append(ring);
-                std::cout<<"CONTOUR_FMT flat="<<flat.size()<<" ring="<<ring.size()<<" nests="<<shaped.size()<<std::endl;
+                std::cout<<"CONTOUR_FMT flat="<<flat.size()<<" ring="<<ring.size()<<" nests="<<shaped.size()<<'\n';
                 PutPath(params, spec.bindPath, shaped);
                 continue;
             }
@@ -3747,7 +3747,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                     }
                     params["depthMM"] = projectedDepth;
                     std::cout<<"PROJECTED_FMT view="<<projection.value("viewId").toString().toStdString()
-                             <<" sourceToView="<<QString::fromUtf8(QJsonDocument(sourceToView).toJson(QJsonDocument::Compact)).toStdString()<<std::endl;
+                             <<" sourceToView="<<QString::fromUtf8(QJsonDocument(sourceToView).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
                 }
             } else {
                 params["planeToSource"] = planeMatrix(1.0, 1.0, {0.0, 0.0, 0.0});
@@ -3759,7 +3759,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
             QJsonArray pathArray;
             QJsonArray pathPoint{center[0], center[1], center[2]};
             pathArray.append(pathPoint);
-            std::cout<<"BRUSH_FMT path="<<QString::fromUtf8(QJsonDocument(pathArray).toJson(QJsonDocument::Compact)).toStdString()<<std::endl;
+            std::cout<<"BRUSH_FMT path="<<QString::fromUtf8(QJsonDocument(pathArray).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
             params["pathMM"] = pathArray;
             params["isSliceBrush"] = false;
         } else if (shape == "MaskReference") {
@@ -3779,7 +3779,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                 break;
             }
             params["mask"] = mask;
-            std::cout<<"MASK_FMT value="<<mask.toStdString()<<" len="<<mask.size()<<std::endl;
+            std::cout<<"MASK_FMT value="<<mask.toStdString()<<" len="<<mask.size()<<'\n';
             // 掩膜引用必须是已发布的标签图或二值掩膜，且与当前输入同一源体；
             // 只校验格式会把源体或区域几何当成掩膜送给后端，导致必然失败的请求。
             const auto graph = m_panel && m_panel->GetContext().workflow.getPublishedGraph
@@ -3822,7 +3822,7 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
     if (m_collectInvalid) return;
     for (auto it = extra.begin(); it != extra.end(); ++it) params[it.key()] = it.value();
     std::cout<<"SEND "<<m_spec.id.toStdString()<<" "<<action.toStdString()
-             <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<std::endl;
+             <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
     // 既有表单能接受的参数先落到草稿，业务主按钮再从草稿发出；未建模字段直接随动作发送。
     try {
         m_panel->SetParameters(action, params);
@@ -3888,7 +3888,7 @@ void PrototypePage::SetRoiTool(const QString& tool)
                     std::cout << "ROI_TOOL_FAIL action=" << selected.toStdString()
                               << " status=" << status.toStdString()
                               << " error=" << result.value("error").toInt()
-                              << " message=" << result.value("message").toString().toStdString() << std::endl;
+                              << " message=" << result.value("message").toString().toStdString() << '\n';
                     m_roiTool.clear();
                     SyncRoiToolField();
                 });
@@ -3914,7 +3914,7 @@ void PrototypePage::SetRoiTool(const QString& tool)
                     if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
                         std::cout << "ROI_BEGIN_FAIL status=" << status.toStdString()
                                   << " error=" << result.value("error").toInt()
-                                  << " message=" << result.value("message").toString().toStdString() << std::endl;
+                                  << " message=" << result.value("message").toString().toStdString() << '\n';
                         const auto message = result.value("message").toString();
                         self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
                         self->m_roiTool.clear();
@@ -4067,7 +4067,7 @@ void PrototypePage::SyncRoiEditTarget()
     }
     if (m_roiEditActive || m_roiEditRequested || m_roiEditSettled || m_roiEditFailed) return;
     m_roiEditRequested = true;
-    std::cout << "ROI_EDIT_SELECT ref=" << ref.toStdString() << std::endl;
+    std::cout << "ROI_EDIT_SELECT ref=" << ref.toStdString() << '\n';
     UpdateFooterState();
     if (m_panel->GetObservedState().value("hasDraft").toBool()) {
         try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
@@ -4088,14 +4088,14 @@ void PrototypePage::SendRoiEdit(const QString& ref)
                 m_roiEditFailed = false;
                 m_roiDraftOpen = true;
                 ReloadFromPanel();
-                std::cout << "ROI_EDIT_OPEN ref=" << ref.toStdString() << " status=" << status.toStdString() << std::endl;
+                std::cout << "ROI_EDIT_OPEN ref=" << ref.toStdString() << " status=" << status.toStdString() << '\n';
             } else {
                 m_roiEditActive = false;
                 m_roiEditFailed = true;
                 const auto message = result.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
                 std::cout << "ROI_EDIT_OPEN_FAILED ref=" << ref.toStdString() << " status=" << status.toStdString()
-                          << " error=" << result.value("error").toInt() << std::endl;
+                          << " error=" << result.value("error").toInt() << '\n';
             }
             UpdateFooterState();
         });
@@ -4123,12 +4123,12 @@ void PrototypePage::SaveRoiEdit()
                 const auto message = commitResult.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);
                 std::cout << "ROI_EDIT_COMMIT_FAILED status=" << commitStatus.toStdString()
-                          << " error=" << commitResult.value("error").toInt() << std::endl;
+                          << " error=" << commitResult.value("error").toInt() << '\n';
                 UpdateFooterState();
                 return;
             }
             const auto roi = commitResult.value("roi").toString();
-            std::cout << "ROI_EDIT_COMMIT roi=" << roi.toStdString() << std::endl;
+            std::cout << "ROI_EDIT_COMMIT roi=" << roi.toStdString() << '\n';
             m_roiEditActive = false;
             m_roiDraftOpen = false;
             if (!roi.isEmpty()) {
@@ -4155,7 +4155,7 @@ void PrototypePage::SaveRoiEdit()
     // 视图工具已把几何写进草稿；表单控件仍是开始工具前的快照，再发 SetDraft 会把草稿覆盖回旧几何。
     if (m_roiToolDraft) {
         m_roiToolDraft = false;
-        std::cout << "ROI_EDIT_COMMIT_DRAFT_ONLY" << std::endl;
+        std::cout << "ROI_EDIT_COMMIT_DRAFT_ONLY" << '\n';
         try { commitDraft(); } catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
         return;
     }
@@ -4169,13 +4169,13 @@ void PrototypePage::SaveRoiEdit()
         m_panel->SetParameters("SetDraft", params);
         params = m_panel->GetActionParameters("SetDraft");
         std::cout << "ROI_EDIT_SAVE target=" << m_roiEditTarget.toStdString()
-                  << " params=" << QJsonDocument(params).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+                  << " params=" << QJsonDocument(params).toJson(QJsonDocument::Compact).toStdString() << '\n';
         m_panel->SendAction("SetDraft", params, [this, commitDraft](const QString& status, const QJsonObject& result) {
             if (status != "Succeeded") {
                 const auto message = result.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
                 std::cout << "ROI_EDIT_SAVE_FAILED status=" << status.toStdString()
-                          << " error=" << result.value("error").toInt() << std::endl;
+                          << " error=" << result.value("error").toInt() << '\n';
                 return;
             }
             commitDraft();
@@ -4469,7 +4469,7 @@ bool PrototypePage::RunRoiOperation()
         UpdateFooterState();
         std::cout << "ROI_OP_START family=" << family.toStdString() << " action=" << action.toStdString()
                   << " name=" << resultName.toStdString()
-                  << " params=" << QJsonDocument(full).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+                  << " params=" << QJsonDocument(full).toJson(QJsonDocument::Compact).toStdString() << '\n';
         StartRoiOperation(action, full, resultName, editRef, startDraft);
     } catch (const std::exception& error) {
         m_roiOperationPending = false;
@@ -4531,11 +4531,11 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
                         : QString("ROI 运算未完成（%1）。").arg(opStatus), true);
                     std::cout << "ROI_OP_RESULT status=" << opStatus.toStdString()
                               << " error=" << error
-                              << " message=" << opResult.value("message").toString().toStdString() << std::endl;
+                              << " message=" << opResult.value("message").toString().toStdString() << '\n';
                     return;
                 }
                 std::cout << "ROI_OP_RESULT status=PreviewReady outputs="
-                          << opResult.value("outputCount").toInt() << std::endl;
+                          << opResult.value("outputCount").toInt() << '\n';
                 CommitRoiOperation(resultName);
             });
         } catch (const std::exception& error) {
@@ -4562,7 +4562,7 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
             SetStatus(message.isEmpty() ? QString("ROI 运算无法开始（%1）。").arg(status) : message, true);
             std::cout << "ROI_OP_BEGIN_FAILED status=" << status.toStdString()
                       << " error=" << result.value("error").toInt()
-                      << " message=" << result.value("message").toString().toStdString() << std::endl;
+                      << " message=" << result.value("message").toString().toStdString() << '\n';
             return;
         }
         try {
@@ -4575,11 +4575,11 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
                         : QString("ROI 运算未完成（%1）。").arg(opStatus), true);
                     std::cout << "ROI_OP_RESULT status=" << opStatus.toStdString()
                               << " error=" << error
-                              << " message=" << opResult.value("message").toString().toStdString() << std::endl;
+                              << " message=" << opResult.value("message").toString().toStdString() << '\n';
                     return;
                 }
                 std::cout << "ROI_OP_RESULT status=PreviewReady outputs="
-                          << opResult.value("outputCount").toInt() << std::endl;
+                          << opResult.value("outputCount").toInt() << '\n';
                 CommitRoiOperation(resultName);
             });
         } catch (const std::exception& error) {
@@ -4629,11 +4629,11 @@ void PrototypePage::CommitRoiOperation(const QString& resultName)
                 const auto message = result.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(error) : message, true);
                 std::cout << "ROI_OP_COMMIT_FAILED status=" << status.toStdString()
-                          << " error=" << error << std::endl;
+                          << " error=" << error << '\n';
                 return;
             }
             std::cout << "ROI_OP_COMMIT name=" << resultName.toStdString()
-                      << " roi=" << roi.toStdString() << std::endl;
+                      << " roi=" << roi.toStdString() << '\n';
             Refresh();
         });
     } catch (const std::exception& error) {
@@ -5291,7 +5291,7 @@ void PrototypePage::SyncFromHost()
     m_syncingHost = false;
     if (syncClock.elapsed() > 25)
         std::cout << "SYNC_HOST_SLOW ms=" << syncClock.elapsed()
-                  << " page=" << m_spec.id.toStdString() << std::endl;
+                  << " page=" << m_spec.id.toStdString() << '\n';
 }
 QVector<QPair<QString, QString>> PrototypePage::GetHostBindings() const
 {
@@ -5420,7 +5420,7 @@ void PrototypePage::showEvent(QShowEvent* event)
                     [this, tries, tryWarm](const QString& status, const QJsonObject& result) {
                         std::cout << "CROP_WARM try=" << *tries << " status=" << status.toStdString()
                                   << " message=" << result.value("message").toString().toStdString()
-                                  << std::endl;
+                                  << '\n';
                         if (status == "Succeeded") {
                             m_cropWarmDone = true;
                             UpdateFooterState();

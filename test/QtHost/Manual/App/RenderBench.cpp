@@ -165,7 +165,7 @@ void LogBench(const QString& scenario, const QString& stage,
               << " stage=" << stage.toStdString()
               << " t_us=" << NowUs();
     if (!extra.isEmpty()) std::cout << ' ' << extra.toStdString();
-    std::cout << std::endl;
+    std::cout << '\n';
 }
 
 // 拖动一次：按下后沿给定屏幕方向正弦移动，最后松开。
@@ -199,13 +199,13 @@ void DragOnce(QWidget* widget, const QPoint& start, int moveCount, const QPoint&
         if (onMidDrag && index == std::max(1, moveCount / 2)) onMidDrag();
         std::cout << "RT_BENCH move i=" << index
                   << " send_us=" << (pumpStartUs - sendStartUs)
-                  << " pump_us=" << (NowUs() - pumpStartUs) << std::endl;
+                  << " pump_us=" << (NowUs() - pumpStartUs) << '\n';
     }
     SendMouse(widget, QEvent::MouseButtonRelease, last, Qt::NoButton, Qt::LeftButton, modifiers);
     Pump(10);
     if (sent < moveCount) {
         std::cout << "RT_BENCH move-capped sent=" << sent
-                  << " wall_ms=" << dragClock.elapsed() << std::endl;
+                  << " wall_ms=" << dragClock.elapsed() << '\n';
     }
 }
 
@@ -309,7 +309,7 @@ struct BenchContext final {
             stream.setCodec("UTF-8");
             stream << lines.join('\n') << '\n';
         }
-        std::cout << "BENCH " << text.toStdString() << std::endl;
+        std::cout << "BENCH " << text.toStdString() << '\n';
         if (stallWatch) stallWatch->SetPaused(false);
     }
 
@@ -700,7 +700,7 @@ void RunCameraScenario(BenchContext& context, const QString& mode, const QString
         else if (eventId == vtkCommand::EndEvent && state.startUs != 0) {
             const auto endUs = NowUs();
             std::cout << "RT_CAMERA end_us=" << endUs
-                      << " dur_us=" << (endUs - state.startUs) << std::endl;
+                      << " dur_us=" << (endUs - state.startUs) << '\n';
             state.startUs = 0;
         }
     });
@@ -802,7 +802,7 @@ void RunLongScenario(BenchContext& context, const QString& name, const QString& 
         else if (eventId == vtkCommand::EndEvent && state.startUs != 0) {
             const auto endUs = NowUs();
             std::cout << "RT_CAMERA end_us=" << endUs
-                      << " dur_us=" << (endUs - state.startUs) << std::endl;
+                      << " dur_us=" << (endUs - state.startUs) << '\n';
             state.startUs = 0;
         }
     });
@@ -933,12 +933,12 @@ void RunRenderBench(TestWindow& window, const QString& outputDir, int moveCount,
     context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
-        std::cerr << "RT_BENCH failed: primary3D view not found" << std::endl;
+        std::cerr << "RT_BENCH failed: primary3D view not found" << '\n';
         return;
     }
     context.renderer = GetPrimaryRenderer(context.view);
     if (!context.renderer) {
-        std::cerr << "RT_BENCH failed: primary3D renderer not found" << std::endl;
+        std::cerr << "RT_BENCH failed: primary3D renderer not found" << '\n';
         return;
     }
     context.Note(QString("START moves=%1 view=%2").arg(moveCount).arg(context.view->objectName()));
@@ -974,12 +974,12 @@ void RunCameraBench(TestWindow& window, const QString& outputDir, int moveCount)
     context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
-        std::cerr << "RT_CAMERA failed: primary3D view not found" << std::endl;
+        std::cerr << "RT_CAMERA failed: primary3D view not found" << '\n';
         return;
     }
     context.renderer = GetPrimaryRenderer(context.view);
     if (!context.renderer) {
-        std::cerr << "RT_CAMERA failed: primary3D renderer not found" << std::endl;
+        std::cerr << "RT_CAMERA failed: primary3D renderer not found" << '\n';
         return;
     }
     context.Note(QString("CAMERA START moves=%1").arg(moveCount));
@@ -1184,7 +1184,7 @@ void RunViewShot(TestWindow& window, const QString& outputDir)
     context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
-        std::cerr << "VIEW_SHOT failed: primary3D view not found" << std::endl;
+        std::cerr << "VIEW_SHOT failed: primary3D view not found" << '\n';
         return;
     }
     context.renderer = GetPrimaryRenderer(context.view);
@@ -1409,12 +1409,12 @@ void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds,
     context.stallWatch = stallWatch;
     QDir().mkpath(outputDir);
     if (!context.view) {
-        std::cerr << "RT_LONG failed: primary3D view not found" << std::endl;
+        std::cerr << "RT_LONG failed: primary3D view not found" << '\n';
         return;
     }
     context.renderer = GetPrimaryRenderer(context.view);
     if (!context.renderer) {
-        std::cerr << "RT_LONG failed: primary3D renderer not found" << std::endl;
+        std::cerr << "RT_LONG failed: primary3D renderer not found" << '\n';
         return;
     }
     QWidget* slice = window.findChild<QVTKOpenGLNativeWidget*>("slice-top-down");

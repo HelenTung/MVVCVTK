@@ -246,7 +246,7 @@ public:
         if (!m_enabled) return;
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - m_start).count();
-        std::cout << "STAGE_APP name=" << m_name.toStdString() << " ms=" << elapsed << std::endl;
+        std::cout << "STAGE_APP name=" << m_name.toStdString() << " ms=" << elapsed << '\n';
     }
     StopStageTiming(const StopStageTiming&) = delete;
     StopStageTiming& operator=(const StopStageTiming&) = delete;
@@ -878,14 +878,14 @@ void TestWindow::SetViewLayout(int layout)
     }
     std::cout<<"VIEWLAYOUT id="<<layout<<" active="<<m_activeView
              <<" widgets="<<m_views[0].widget<<","<<m_views[1].widget
-             <<","<<m_views[2].widget<<","<<m_views[3].widget<<std::endl;
+             <<","<<m_views[2].widget<<","<<m_views[3].widget<<'\n';
     UpdateActiveLines();
 }
 void TestWindow::SetActiveView(int index)
 {
     if(index<0 || index>=m_views.size())return;
     m_activeView=index;
-    std::cout<<"ACTIVEVIEW id="<<m_views[index].id.toStdString()<<std::endl;
+    std::cout<<"ACTIVEVIEW id="<<m_views[index].id.toStdString()<<'\n';
     UpdateActiveLines();
 }
 void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
@@ -906,7 +906,7 @@ void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
         std::cout<<"SLICEZOOM view="<<m_views[index].id.toStdString()
                  <<" pixels_per_voxel="<<pixelsPerVoxel
                  <<" parallelScale="<<camera->GetParallelScale()
-                 <<" size="<<size[0]<<"x"<<size[1]<<std::endl;
+                 <<" size="<<size[0]<<"x"<<size[1]<<'\n';
     }
 }
 void TestWindow::ApplySurfaceDisplayDefault()
@@ -932,7 +932,7 @@ void TestWindow::ApplySurfaceDisplayDefault()
 void TestWindow::MeasureDisplayModeToggles()
 {
     auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
-    if (!display) { std::cout << "DISPLAYMODES no-page" << std::endl; return; }
+    if (!display) { std::cout << "DISPLAYMODES no-page" << '\n'; return; }
     const std::array<std::pair<const char*, bool>, 6> steps{{
         {"layer-surface-slice", false}, {"layer-surface-slice", true},
         {"layer-gray", false}, {"layer-gray", true},
@@ -941,7 +941,7 @@ void TestWindow::MeasureDisplayModeToggles()
         QElapsedTimer timer; timer.start();
         const bool fieldFound = display->SetFieldChecked(step.first, step.second);
         std::cout << "DISPLAYMODEFIELD id=" << step.first
-                  << " found=" << (fieldFound ? 1 : 0) << std::endl;
+                  << " found=" << (fieldFound ? 1 : 0) << '\n';
         while (timer.elapsed() < 2000) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
             bool busy = false;
@@ -952,12 +952,12 @@ void TestWindow::MeasureDisplayModeToggles()
         }
         std::cout << "DISPLAYMODE id=" << step.first
                   << " value=" << step.second
-                  << " ms=" << timer.elapsed() << std::endl;
+                  << " ms=" << timer.elapsed() << '\n';
         if (const auto session = GetSession())
             for (const auto& view : session->GetRenderViewStates())
                 std::cout << "VIEWMASK id=" << view.id
                           << " mask=" << view.visibilityMask
-                          << " mode=" << static_cast<int>(view.viewMode) << std::endl;
+                          << " mode=" << static_cast<int>(view.viewMode) << '\n';
     }
 }
 void TestWindow::CaptureDisplayModeShots(const QString& directory)
@@ -992,7 +992,7 @@ void TestWindow::CaptureDisplayModeShots(const QString& directory)
         QPixmap pixels = CaptureWindowPixmap(this);
         const bool saved = !pixels.isNull() && pixels.save(path);
         std::cout << "DISPLAYSHOT path=" << path.toStdString() << " saved=" << (saved ? 1 : 0)
-                  << " size=" << pixels.width() << "x" << pixels.height() << std::endl;
+                  << " size=" << pixels.width() << "x" << pixels.height() << '\n';
     };
     const auto set = [display](const char* id, bool value) {
         display->SetFieldChecked(id, value);
@@ -1019,7 +1019,7 @@ void TestWindow::CaptureDisplayModeShots(const QString& directory)
 void TestWindow::ProbeGrayVisibility()
 {
     const auto session = GetSession();
-    if (!session) { std::cout << "PROBE no-session" << std::endl; return; }
+    if (!session) { std::cout << "PROBE no-session" << '\n'; return; }
     HostViewSetRequest request;
     request.targetView.viewId = "slice-top-down";
     HostVisibilityParams visibility;
@@ -1028,10 +1028,10 @@ void TestWindow::ProbeGrayVisibility()
     const auto admission = session->SendRequest(std::move(request),
         [](HostResult result) {
             std::cout << "PROBE result ok=" << result.isSucceeded
-                      << " msg=" << result.message << std::endl;
+                      << " msg=" << result.message << '\n';
         });
     std::cout << "PROBE admission=" << static_cast<int>(admission.status)
-              << " msg=" << admission.message << std::endl;
+              << " msg=" << admission.message << '\n';
     QElapsedTimer timer; timer.start();
     while (timer.elapsed() < 800) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
@@ -1039,12 +1039,12 @@ void TestWindow::ProbeGrayVisibility()
     }
     for (const auto& view : session->GetRenderViewStates())
         if (view.id == "slice-top-down")
-            std::cout << "PROBE mask=" << view.visibilityMask << std::endl;
+            std::cout << "PROBE mask=" << view.visibilityMask << '\n';
     // 再走 View 模块动作，确认参数合并/动作分派是否把 gray 送达。
     if (auto* view = GetModule("View")) {
         const auto id = view->SendAction("Visibility",
             {{"viewScope", "slices"}, {"gray", true}});
-        std::cout << "PROBE action-id=" << id << std::endl;
+        std::cout << "PROBE action-id=" << id << '\n';
         QElapsedTimer settle; settle.start();
         while (settle.elapsed() < 1200) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
@@ -1053,7 +1053,7 @@ void TestWindow::ProbeGrayVisibility()
     }
     for (const auto& view : session->GetRenderViewStates())
         if (view.id == "slice-top-down")
-            std::cout << "PROBE mask-after-action=" << view.visibilityMask << std::endl;
+            std::cout << "PROBE mask-after-action=" << view.visibilityMask << '\n';
 }
 void TestWindow::StartRotationMeasurement(const int durationMs)
 {
@@ -1061,7 +1061,7 @@ void TestWindow::StartRotationMeasurement(const int durationMs)
     auto* widget=m_views[0].widget;
     // 驱动 MSAA 能力与当前窗口采样数：FXAA/MSAA 取舍的依据。
     std::cout<<"MSAA max_global="<<vtkOpenGLRenderWindow::GetGlobalMaximumNumberOfMultiSamples()
-             <<" multisamples="<<m_views[0].window->GetMultiSamples()<<std::endl;
+             <<" multisamples="<<m_views[0].window->GetMultiSamples()<<'\n';
     m_rotationTimes.clear();
     m_rotationClock.start();
     m_isMeasuringRotation=true;
@@ -1086,7 +1086,7 @@ void TestWindow::StartRotationMeasurement(const int durationMs)
     sendMouse(QEvent::MouseButtonRelease,center,Qt::LeftButton,Qt::NoButton);
     m_isMeasuringRotation=false;
     if(m_rotationTimes.size()<2){
-        std::cout<<"ROTATE_P95 samples="<<m_rotationTimes.size()<<" p50=- p95=- max=-"<<std::endl;
+        std::cout<<"ROTATE_P95 samples="<<m_rotationTimes.size()<<" p50=- p95=- max=-"<<'\n';
         return;
     }
     std::vector<qint64> intervals;
@@ -1100,7 +1100,7 @@ void TestWindow::StartRotationMeasurement(const int durationMs)
     };
     std::cout<<"ROTATE_P95 samples="<<m_rotationTimes.size()
         <<" p50="<<percentile(0.50)<<" p95="<<percentile(0.95)
-        <<" max="<<intervals.back()<<std::endl;
+        <<" max="<<intervals.back()<<'\n';
 }
 void TestWindow::SetSliceInterpolation(const QString& mode)
 {
@@ -1121,7 +1121,7 @@ void TestWindow::SetSliceInterpolation(const QString& mode)
         }
         m_views[index].window->Render();
     }
-    std::cout<<"SLICEINTERP mode="<<mode.toStdString()<<std::endl;
+    std::cout<<"SLICEINTERP mode="<<mode.toStdString()<<'\n';
 }
 void TestWindow::CaptureSliceZoomShots(const QString& directory,const QString& interp)
 {
@@ -1147,7 +1147,7 @@ void TestWindow::CaptureSliceZoomShots(const QString& directory,const QString& i
         QPixmap pixels=CaptureWindowPixmap(this);
         const bool saved=!pixels.isNull()&&pixels.save(path);
         std::cout<<"ZOOMSHOT path="<<path.toStdString()<<" saved="<<(saved?1:0)
-                 <<" size="<<pixels.width()<<"x"<<pixels.height()<<std::endl;
+                 <<" size="<<pixels.width()<<"x"<<pixels.height()<<'\n';
     };
     SetSliceZoomPixelsPerVoxel(1.0);capture("slice-zoom-1x.png");
     SetSliceZoomPixelsPerVoxel(4.0);capture("slice-zoom-4x.png");
@@ -1162,13 +1162,13 @@ void TestWindow::DragViewSplitters()
 {
     if(!m_viewGrid)return;
     const auto splitters=m_viewGrid->findChildren<QSplitter*>();
-    std::cout<<"SPLITTERDRAG splitters="<<splitters.size()<<std::endl;
+    std::cout<<"SPLITTERDRAG splitters="<<splitters.size()<<'\n';
     for(auto* splitter:splitters){
         if(!splitter->isVisible()){std::cout<<"SPLITTERDRAG skip invisible\n";continue;}
-        std::cout<<"SPLITTERDRAG count="<<splitter->count()<<" orientation="<<(splitter->orientation()==Qt::Horizontal?"H":"V")<<std::endl;
+        std::cout<<"SPLITTERDRAG count="<<splitter->count()<<" orientation="<<(splitter->orientation()==Qt::Horizontal?"H":"V")<<'\n';
         for(int index=1;index<splitter->count();++index){
             auto* handle=splitter->handle(index);
-            std::cout<<"SPLITTERDRAG handle="<<index<<" ptr="<<(handle?1:0)<<" visible="<<(handle&&handle->isVisible()?1:0)<<" enabled="<<(handle&&handle->isEnabled()?1:0)<<std::endl;
+            std::cout<<"SPLITTERDRAG handle="<<index<<" ptr="<<(handle?1:0)<<" visible="<<(handle&&handle->isVisible()?1:0)<<" enabled="<<(handle&&handle->isEnabled()?1:0)<<'\n';
             if(!handle || !handle->isVisible() || !handle->isEnabled())continue;
             const auto before=splitter->sizes();
             const auto start=handle->rect().center();
@@ -1187,7 +1187,7 @@ void TestWindow::DragViewSplitters()
             for(const int value:before)std::cout<<value<<",";
             std::cout<<" after=";
             for(const int value:after)std::cout<<value<<",";
-            std::cout<<std::endl;
+            std::cout<<'\n';
         }
     }
     UpdateActiveLines();
@@ -1275,7 +1275,7 @@ void TestWindow::BuildSceneDock()
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
-                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<std::endl;});
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
             if(action=="GraphInfo")if(auto* active=ActivePanel()){
                 active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();
                 if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);
@@ -1286,7 +1286,7 @@ void TestWindow::BuildSceneDock()
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
-                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<std::endl;});
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
         }else{
             page->SetParameterPatch(action,values);NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();m_parameterDock->show();m_parameterDock->raise();
         }
@@ -1644,10 +1644,10 @@ bool TestWindow::ExportSelectedReport(const QString& path, const QString& format
     if(!info.exists() || info.size()<=0){error="报告文件未生成或为空。";return false;}
     std::cout<<"REPORTEXPORT path="<<path.toStdString()<<" format="<<format.toStdString()
              <<" bytes="<<info.size()
-             <<" exists="<<(info.exists()?1:0)<<" selection="<<m_reportSelection.toStdString()<<std::endl;
+             <<" exists="<<(info.exists()?1:0)<<" selection="<<m_reportSelection.toStdString()<<'\n';
     // 原始键值与英文枚举只进日志，供追溯；报告正文只保留中文名称。
     std::cout<<"REPORTRAW parameters="<<QJsonDocument(record["parameters"].toObject()).toJson(QJsonDocument::Compact).toStdString()
-             <<" source="<<QJsonDocument(record["source"].toObject()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+             <<" source="<<QJsonDocument(record["source"].toObject()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
     return true;
 }
 bool TestWindow::ExportTestRecords(const QString& path, const QString& format, QString& error)
@@ -1694,7 +1694,7 @@ void TestWindow::WriteExportNow(const QString& path,const QString& format,QJsonO
             QSaveFile file(path);
             if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())
                 throw std::runtime_error("测试记录 CSV 保存失败。");
-            std::cout<<"RECORDEXPORT format=csv rows="<<rows.size()<<" path="<<path.toStdString()<<std::endl;
+            std::cout<<"RECORDEXPORT format=csv rows="<<rows.size()<<" path="<<path.toStdString()<<'\n';
         }
     }catch(const std::exception& e){error=QString::fromUtf8(e.what());}
     QMetaObject::invokeMethod(this,[this,path,error]{FinishExport(error.isEmpty(),path,error);},Qt::QueuedConnection);
@@ -1745,7 +1745,7 @@ void TestWindow::WireReportPage()
                     name->setText((stem.isEmpty()?QString("报告"):stem)+suffix);
                 }
                 std::cout<<"REPORTFORMAT switched id="<<format.toStdString()
-                         <<" name="<<name->text().toStdString()<<std::endl;
+                         <<" name="<<name->text().toStdString()<<'\n';
             }
             UpdateReportExportState();
         });
@@ -1759,7 +1759,7 @@ void TestWindow::WireReportPage()
         const QString formatId=format?format->currentData().toString():QString();
         const QString filter=ReportFormatFilter(formatId);
         std::cout<<"REPORTFORMAT id="<<formatId.toStdString()<<" supported="<<(filter.isEmpty()?0:1)
-                 <<" filter="<<filter.toStdString()<<std::endl;
+                 <<" filter="<<filter.toStdString()<<'\n';
         // 下拉值必须真正参与导出；未支持的格式直接拒绝，不能按 HTML 假装成功。
         if(filter.isEmpty()){m_resultsPage->SetPanelFeedback("不支持的报告格式："+formatId,true);return;}
         QString raw=name?name->text().trimmed():QString();
@@ -1830,7 +1830,7 @@ void TestWindow::ShowPage(const QString& pageId)
     std::cout<<"SHOWPAGE id="<<pageId.toStdString()
              <<" found="<<(GetPageWidget(pageId)?1:0)
              <<" current="<<(ActivePage()?ActivePage()->GetPageId().toStdString():"")
-             <<std::endl;
+             <<'\n';
     // 同一页已在前台时不会再有 showEvent；数据刚激活也要刷新绑定值。
     if(auto* page=ActivePage())page->Refresh();
 }
@@ -2409,7 +2409,7 @@ void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& acti
                   << " applied=" << (applied ? 1 : 0)
                   << " dispatch_ms=" << dispatchMs
                   << " total_ms=" << totalMs
-                  << " timeout=" << (settleMs < 0 ? 1 : 0) << std::endl;
+                  << " timeout=" << (settleMs < 0 ? 1 : 0) << '\n';
     }
     m_records.StopTiming();
     QJsonObject document{{"actions", results}, {"timings", m_records.GetTimings()}, {"diagnostics", GetDiagnostics()}};
@@ -2417,9 +2417,9 @@ void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& acti
     if (file.open(QIODevice::WriteOnly)) {
         file.write(QJsonDocument(document).toJson(QJsonDocument::Indented));
         file.commit();
-        std::cout << "PERF report=" << outputPath.toStdString() << std::endl;
+        std::cout << "PERF report=" << outputPath.toStdString() << '\n';
     }
-    else std::cerr << "PERF cannot write " << outputPath.toStdString() << std::endl;
+    else std::cerr << "PERF cannot write " << outputPath.toStdString() << '\n';
 }
 QJsonObject TestWindow::GetDiagnostics() const
 {
@@ -2759,11 +2759,11 @@ bool TestWindow::ApplyState(const QString& state)
             const auto session=GetSession();
             if(!session){timer->stop();timer->deleteLater();m_stateReady=true;return;}
             const auto rois=session->GetRoiDescriptors(true);
-            if(*step==0){roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
-            if(*step==1){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
+            if(*step==0){roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+            if(*step==1){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
             if(*step==2){
                 if(rois.size()<1)return;
-                roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;
+                roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;
             }
             if(*step==3){
                 double seedRadius = 15.0;
@@ -2772,12 +2772,12 @@ bool TestWindow::ApplyState(const QString& state)
                         (image->dims[1] - 1) * image->spacing[1], (image->dims[2] - 1) * image->spacing[2]});
                     seedRadius = std::max(image->spacing[0], span * 0.1);
                 }
-                roi->SendAction("SetDraft",QJsonObject{{"shape","Sphere"},{"radius",seedRadius},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI SetDraft2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
-            if(*step==4){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<std::endl;});++*step;return;}
+                roi->SendAction("SetDraft",QJsonObject{{"shape","Sphere"},{"radius",seedRadius},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI SetDraft2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+            if(*step==4){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
             if(rois.size()>=2){
                 if(removeGroup && !*removed){
                     *removed=true;
-                    if(m_objects)std::cout<<"ROI DeleteGroup status="<<(m_objects->DeleteGroupByTitle("分组1")?1:0)<<std::endl;
+                    if(m_objects)std::cout<<"ROI DeleteGroup status="<<(m_objects->DeleteGroupByTitle("分组1")?1:0)<<'\n';
                     timer->stop();timer->deleteLater();
                     // 等目录刷新完成后再允许截图。
                     QTimer::singleShot(1600,this,[this]{if(auto* panel=ActivePanel())panel->Observe();RefreshObjects();m_stateReady=true;});
@@ -2890,10 +2890,10 @@ bool TestWindow::ApplyState(const QString& state)
             page->SetGroupExpanded("变换矩阵",true);page->ScrollToField("pose-target-matrix");
             auto* toggle=page->findChild<QToolButton*>("prototypeGroupToggle");
             std::cout<<"POSESTATE id=pose-matrices page="<<page->GetPageId().toStdString()
-                     <<" expanded="<<(toggle&&toggle->isChecked()?1:0)<<std::endl;
+                     <<" expanded="<<(toggle&&toggle->isChecked()?1:0)<<'\n';
             return true;
         }
-        std::cout<<"POSESTATE id=pose-matrices page=null"<<std::endl;
+        std::cout<<"POSESTATE id=pose-matrices page=null"<<'\n';
         return false;
     }
     if(state=="pose-rotate"){
@@ -2999,7 +2999,7 @@ bool TestWindow::ApplyState(const QString& state)
                 <<" background="<<QString::number(estimate["background"].toDouble(),'g',17).toStdString()
                 <<" material="<<QString::number(estimate["material"].toDouble(),'g',17).toStdString()
                 <<" error=\""<<s["error"].toString().toStdString()<<"\""
-                <<" params=\""<<s["canonicalParameters"].toString().toStdString()<<"\""<<std::endl;
+                <<" params=\""<<s["canonicalParameters"].toString().toStdString()<<"\""<<'\n';
             // 取证截图必须等到表面真正显示后再做；目录由启动环境显式给出。
             const auto shots=qEnvironmentVariable("MVVCVTK_SURFACE_SHOTS");
             if(!shots.isEmpty())CaptureSliceZoomShots(shots);
@@ -3261,23 +3261,23 @@ bool TestWindow::ApplyState(const QString& state)
             auto* save=findChild<QPushButton*>("crop-save-roi");
             if(*stage==0){
                 if(auto* preview=findChild<QPushButton*>("crop-preview"))preview->click();
-                std::cout<<"BCLASSCROP preview-clicked"<<std::endl;
+                std::cout<<"BCLASSCROP preview-clicked"<<'\n';
                 *stage=1;return;
             }
             if(*stage==1){
                 if(!build||!build->isEnabled())return;
-                std::cout<<"BCLASSCROP build-enabled"<<std::endl;
+                std::cout<<"BCLASSCROP build-enabled"<<'\n';
                 if(state=="bclass-crop-preview"){timer->stop();timer->deleteLater();m_stateReady=true;return;}
                 build->click();*stage=2;return;
             }
             if(*stage==2){
                 if(!save||!save->isEnabled())return;
-                std::cout<<"BCLASSCROP save-enabled"<<std::endl;
+                std::cout<<"BCLASSCROP save-enabled"<<'\n';
                 if(state=="bclass-crop-confirm"){timer->stop();timer->deleteLater();m_stateReady=true;return;}
                 save->click();*stage=3;return;
             }
             if(*stage==3){timer->stop();timer->deleteLater();m_stateReady=true;
-                std::cout<<"BCLASSCROP ready"<<std::endl;}
+                std::cout<<"BCLASSCROP ready"<<'\n';}
         });
         timer->start();
         QTimer::singleShot(420000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();m_stateReady=true;}});
@@ -3323,11 +3323,11 @@ bool TestWindow::ApplyState(const QString& state)
                         for(const auto& value:views){const auto o=value.toObject();
                             if(o.value("view").toString()!="primary-3d")continue;
                             std::cout<<label<<"="<<QJsonDocument(o.value("modelToWorld").toArray())
-                                .toJson(QJsonDocument::Compact).toStdString()<<std::endl;return;}};
+                                .toJson(QJsonDocument::Compact).toStdString()<<'\n';return;}};
                     logObserved("POSEOBS modelToWorld");
                     if(auto* p=ActivePage())if(auto* view=p->findChild<QPlainTextEdit*>("pose-target-matrix")){
                         auto text=view->toPlainText();text.replace('\n',' ');
-                        std::cout<<"POSEUI target="<<text.toStdString()<<std::endl;}
+                        std::cout<<"POSEUI target="<<text.toStdString()<<'\n';}
                     if(state=="fix-pose-undo"){
                         if(auto* undo=findChild<QPushButton*>("pose-undo"))undo->click();
                         QTimer::singleShot(900,this,[this,panel,logObserved]{
@@ -3389,7 +3389,7 @@ bool TestWindow::ApplyState(const QString& state)
                 if(panel->GetHasPending())return;
                 if(!observed["hasResult"].toBool()){
                     if(!*started){*started=true;if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
-                        std::cout<<"FIXGAP start-clicked"<<std::endl;}
+                        std::cout<<"FIXGAP start-clicked"<<'\n';}
                     return;
                 }
                 if(auto* button=findChild<QAbstractButton*>("gap-tabs-results"))button->click();
@@ -3400,13 +3400,13 @@ bool TestWindow::ApplyState(const QString& state)
                 auto* combo=page?page->findChild<QComboBox*>("gap-policy"):nullptr;
                 const int index=combo?combo->findData("WholeIfIntersects"):-1;
                 if(combo&&index>=0)combo->setCurrentIndex(index);
-                std::cout<<"FIXGAP policy="<<(combo?combo->currentData().toString().toStdString():std::string())<<std::endl;
+                std::cout<<"FIXGAP policy="<<(combo?combo->currentData().toString().toStdString():std::string())<<'\n';
                 if(auto* evaluate=findChild<QPushButton*>("gap-evaluate"))evaluate->click();
                 ++*stage;return;
             }
             if(panel->GetHasPending())return;
             timer->stop();timer->deleteLater();m_stateReady=true;
-            std::cout<<"FIXGAP evaluate-ready"<<std::endl;
+            std::cout<<"FIXGAP evaluate-ready"<<'\n';
         });
         timer->start();
         QTimer::singleShot(300000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
@@ -3453,7 +3453,7 @@ bool TestWindow::ApplyState(const QString& state)
             if(*stage==0){
                 if(!observed["hasCurrentParts"].toBool()){
                     if(!*started){*started=true;if(auto* run=findChild<QPushButton*>("part-start"))run->click();
-                        std::cout<<"BCLASSPART start-clicked"<<std::endl;}
+                        std::cout<<"BCLASSPART start-clicked"<<'\n';}
                     return;
                 }
                 if(parts.isEmpty())return;
@@ -3464,7 +3464,7 @@ bool TestWindow::ApplyState(const QString& state)
                     page->ScrollToField("part-target");
                     timer->stop();timer->deleteLater();m_stateReady=true;
                     std::cout<<"BCLASSPART target-ready options="
-                             <<(page->findChild<QComboBox*>("part-target")?page->findChild<QComboBox*>("part-target")->count():-1)<<std::endl;
+                             <<(page->findChild<QComboBox*>("part-target")?page->findChild<QComboBox*>("part-target")->count():-1)<<'\n';
                     return;
                 }
                 if(state=="bclass-part-split"){
@@ -3478,7 +3478,7 @@ bool TestWindow::ApplyState(const QString& state)
                     }
                     page->ScrollToField("part-split-seeds");
                     timer->stop();timer->deleteLater();m_stateReady=true;
-                    std::cout<<"BCLASSPART split-rows-ready"<<std::endl;
+                    std::cout<<"BCLASSPART split-rows-ready"<<'\n';
                     return;
                 }
                 if(state=="bclass-part-commit"){
@@ -3490,7 +3490,7 @@ bool TestWindow::ApplyState(const QString& state)
                             if(checked>=2)break;
                             check->setChecked(true);++checked;
                         }
-                        std::cout<<"BCLASSPART merge-checks="<<checked<<std::endl;
+                        std::cout<<"BCLASSPART merge-checks="<<checked<<'\n';
                     }
                     page->ScrollToField("part-tools-merge");
                     *stage=1;
@@ -3518,7 +3518,7 @@ bool TestWindow::ApplyState(const QString& state)
                 page->SetFieldText("part-grow-seeds",seed.join(','));
                 page->ScrollToField("part-grow-seeds");
                 std::cout<<"BCLASSPART edit-target seed="<<seed.join(',').toStdString()
-                         <<" parts="<<parts.size()<<std::endl;
+                         <<" parts="<<parts.size()<<'\n';
                 *stage=1;
                 if(state=="bclass-part-edit"){timer->stop();timer->deleteLater();m_stateReady=true;}
                 return;
@@ -3527,9 +3527,9 @@ bool TestWindow::ApplyState(const QString& state)
                 auto* preview=findChild<QPushButton*>("part-preview");
                 std::cout<<"BCLASSPART preview btn="<<(preview?1:0)
                          <<" enabled="<<(preview&&preview->isEnabled()?1:0)
-                         <<" visible="<<(preview&&preview->isVisible()?1:0)<<std::endl;
+                         <<" visible="<<(preview&&preview->isVisible()?1:0)<<'\n';
                 if(preview)preview->click();
-                std::cout<<"BCLASSPART preview-clicked"<<std::endl;
+                std::cout<<"BCLASSPART preview-clicked"<<'\n';
                 *stage=2;return;
             }
             if(*stage==2){
@@ -3542,17 +3542,17 @@ bool TestWindow::ApplyState(const QString& state)
                              <<" hasPreview="<<(observed["hasPreview"].toBool()?1:0)
                              <<" editing="<<observed["editingStatus"].toString().toStdString()
                              <<" status="<<(status?status->text().toStdString():std::string())
-                             <<std::endl;
+                             <<'\n';
                 }
                 if(!commit||!commit->isEnabled())return;
                 commit->click();*stage=3;
-                std::cout<<"BCLASSPART commit-clicked"<<std::endl;
+                std::cout<<"BCLASSPART commit-clicked"<<'\n';
                 return;
             }
             if(*stage==3){
                 if(panel->GetHasPending())return;
                 timer->stop();timer->deleteLater();m_stateReady=true;
-                std::cout<<"BCLASSPART ready"<<std::endl;
+                std::cout<<"BCLASSPART ready"<<'\n';
             }
         });
         timer->start();
@@ -3573,11 +3573,11 @@ bool TestWindow::ApplyState(const QString& state)
                 if(panel->GetHasPending())return;
                 if(!observed["hasResult"].toBool()){
                     if(!*started){*started=true;if(auto* run=findChild<QPushButton*>("gap-start"))run->click();
-                        std::cout<<"BCLASSGAP start-clicked"<<std::endl;}
+                        std::cout<<"BCLASSGAP start-clicked"<<'\n';}
                     return;
                 }
                 if(auto* button=findChild<QAbstractButton*>("gap-tabs-results"))button->click();
-                std::cout<<"BCLASSGAP results-tab"<<std::endl;
+                std::cout<<"BCLASSGAP results-tab"<<'\n';
                 *stage=1;return;
             }
             auto* page=ActivePage();
@@ -3589,14 +3589,14 @@ bool TestWindow::ApplyState(const QString& state)
                 auto* combo=page->findChild<QComboBox*>("gap-result-dir");
                 std::cout<<"BCLASSGAP wait label="<<(label?label->text().toStdString():std::string())
                          <<" combo="<<(combo?combo->count():-1)
-                         <<" status="<<(status?status->text().toStdString():std::string())<<std::endl;
+                         <<" status="<<(status?status->text().toStdString():std::string())<<'\n';
             }
             if(!label||label->text()=="第 0 / 0 页")return;
             if(state=="bclass-gap-next" && label->text().startsWith("第 1")){
                 if(*stage<2){
                     if(auto* next=findChild<QPushButton*>("gap-next-page"))next->click();
                     *stage=2;
-                    std::cout<<"BCLASSGAP next-clicked"<<std::endl;
+                    std::cout<<"BCLASSGAP next-clicked"<<'\n';
                 }
                 return;
             }
@@ -3604,7 +3604,7 @@ bool TestWindow::ApplyState(const QString& state)
             // 1280 高窗口容纳不下结果选择与分页，pager 状态滚动到分页行；其余保持顶部。
             if(state=="bclass-gap-pager" || state=="bclass-gap-next")page->ScrollToField("gap-page-label");
             m_stateReady=true;
-            std::cout<<"BCLASSGAP ready "<<label->text().toStdString()<<std::endl;
+            std::cout<<"BCLASSGAP ready "<<label->text().toStdString()<<'\n';
         });
         timer->start();
         QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();m_stateReady=true;}});
@@ -3809,8 +3809,8 @@ bool TestWindow::ApplyState(const QString& state)
         QTimer::singleShot(1500,this,[this,panel,path]{
             try{
                 const bool ok=panel->ExportParameters("GlobalAutomatic",path,"csv");
-                std::cout<<"PARAMEXPORT ok="<<(ok?1:0)<<" exist="<<(QFileInfo::exists(path)?1:0)<<std::endl;
-            }catch(const std::exception& e){std::cout<<"PARAMEXPORT error="<<e.what()<<std::endl;}
+                std::cout<<"PARAMEXPORT ok="<<(ok?1:0)<<" exist="<<(QFileInfo::exists(path)?1:0)<<'\n';
+            }catch(const std::exception& e){std::cout<<"PARAMEXPORT error="<<e.what()<<'\n';}
             m_stateReady=true;
         });
         return true;
@@ -3835,7 +3835,7 @@ bool TestWindow::ApplyState(const QString& state)
             // 导出已改为后台写盘，测试钩子改为轮询完成（最多 30 s）。
             timer->stop();timer->deleteLater();
             if(!accepted){
-                std::cout<<"RECORDEXPORT case ok=0 exist=0 error="<<error.toStdString()<<std::endl;
+                std::cout<<"RECORDEXPORT case ok=0 exist=0 error="<<error.toStdString()<<'\n';
                 m_stateReady=true;
             }else{
                 auto* wait=new QTimer(this);auto* elapsed=new QElapsedTimer;elapsed->start();wait->setInterval(200);
@@ -3843,7 +3843,7 @@ bool TestWindow::ApplyState(const QString& state)
                     const bool exists=QFileInfo::exists(path);
                     if(!exists && elapsed->elapsed()<30000)return;
                     std::cout<<"RECORDEXPORT case ok="<<(exists?1:0)<<" exist="<<(exists?1:0)
-                             <<" path="<<path.toStdString()<<std::endl;
+                             <<" path="<<path.toStdString()<<'\n';
                     wait->stop();wait->deleteLater();delete elapsed;m_stateReady=true;
                 });
                 wait->start();
@@ -3904,7 +3904,7 @@ bool TestWindow::ApplyState(const QString& state)
                         const int index=formatCombo?formatCombo->findData(id):-1;
                         if(formatCombo&&index>=0)formatCombo->setCurrentIndex(index);
                         std::cout<<"FIXREPORT format="<<(formatCombo?formatCombo->currentData().toString().toStdString():std::string())
-                                 <<" name="<<(name?name->text().toStdString():std::string())<<std::endl;
+                                 <<" name="<<(name?name->text().toStdString():std::string())<<'\n';
                     };
                     if(key=="fix-report-format-switch"){
                         setFormat("csv");
@@ -3926,7 +3926,7 @@ bool TestWindow::ApplyState(const QString& state)
                         UpdateReportExportState();
                         if(auto* button=m_resultsPage->findChild<QPushButton*>("report-export"))button->click();
                         std::cout<<"FIXREPORT export exist="<<(QFileInfo::exists(exportPath)?1:0)
-                                 <<" path="<<exportPath.toStdString()<<std::endl;
+                                 <<" path="<<exportPath.toStdString()<<'\n';
                     }
                 }
                 if(key=="report-export" || key=="report-export-fail" || key=="report-export-no-source"
@@ -3954,7 +3954,7 @@ bool TestWindow::ApplyState(const QString& state)
                     if(auto* button=m_resultsPage->findChild<QPushButton*>("report-export"))button->click();
                     if(key=="fix-report-format-invalid"){
                         std::cout<<"FIXREPORT invalid-format file-exists="
-                                 <<(QFileInfo::exists(path)?1:0)<<std::endl;
+                                 <<(QFileInfo::exists(path)?1:0)<<'\n';
                     }
                 }
                 if(key=="report-collapse"){
@@ -3992,11 +3992,11 @@ bool TestWindow::ApplyState(const QString& state)
             if(state=="tf-add"){
                 // 统一节点模型：每次添加一个同时带颜色和不透明度的节点。
                 if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-node")){button->click();button->click();}
-                std::cout<<"TFADD model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                std::cout<<"TFADD model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
             }else if(state=="tf-delete"){
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
                 if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-delete-node"))button->click();
-                std::cout<<"TFDELETE model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                std::cout<<"TFDELETE model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
             }else if(state=="tf-color"){
                 const auto setColor=[this](int index,const char* r,const char* g,const char* b){
                     m_transferEditor->SelectNodeByKey(QString("transfer:opacity:%1").arg(index));
@@ -4008,7 +4008,7 @@ bool TestWindow::ApplyState(const QString& state)
                 setColor(2,"0.9","0.2","0.1");
                 setColor(3,"0.2","0.9","0.3");
                 m_transferEditor->SelectNodeByKey("transfer:opacity:2");
-                std::cout<<"TFCOLOR model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                std::cout<<"TFCOLOR model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
             }else if(state=="tf-drag"){
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
                 const auto model=m_transferEditor->GetModel();
@@ -4036,7 +4036,7 @@ bool TestWindow::ApplyState(const QString& state)
                 const double newAlpha=after.size()>1?after[1].toArray()[1].toDouble():0.0;
                 std::cout<<"TFDRAG key=transfer:opacity:1 old="<<oldScalar<<" new="<<newScalar
                          <<" alphaBefore="<<oldAlpha<<" alphaAfter="<<newAlpha
-                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
             }else if(state=="tf-ops"){
                 // 一次运行依次取证：加节点、拖动、改颜色、删节点。
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
@@ -4054,7 +4054,7 @@ bool TestWindow::ApplyState(const QString& state)
                         const int phase=(*step)++;
                         if(phase==0){
                             if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-add-node"))button->click();
-                            std::cout<<"TFOP add model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                            std::cout<<"TFOP add model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
                         }else if(phase==1){
                             const auto start=stats->GetTransferNodePosition(m_transferEditor->GetSelectedIndex());
                             const QPointF target(start.x()+35,start.y()-30);
@@ -4064,15 +4064,15 @@ bool TestWindow::ApplyState(const QString& state)
                             QCoreApplication::sendEvent(plot,&move);
                             QMouseEvent release(QEvent::MouseButtonRelease,target,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
                             QCoreApplication::sendEvent(plot,&release);
-                            std::cout<<"TFOP drag model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                            std::cout<<"TFOP drag model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
                         }else if(phase==2){
                             if(auto* red=m_transferEditor->findChild<QLineEdit*>("tf-rgb-0"))red->setText("0.9");
                             if(auto* green=m_transferEditor->findChild<QLineEdit*>("tf-rgb-1"))green->setText("0.3");
                             if(auto* blue=m_transferEditor->findChild<QLineEdit*>("tf-rgb-2"))blue->setText("0.1");
-                            std::cout<<"TFOP color model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                            std::cout<<"TFOP color model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
                         }else if(phase==3){
                             if(auto* button=m_transferEditor->findChild<QPushButton*>("tf-delete-node"))button->click();
-                            std::cout<<"TFOP delete model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                            std::cout<<"TFOP delete model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
                         }else{
                             timer->stop();timer->deleteLater();
                             QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
@@ -4103,7 +4103,7 @@ bool TestWindow::ApplyState(const QString& state)
                             *start=stats->GetTransferNodePosition(1);
                             QMouseEvent press(QEvent::MouseButtonPress,*start,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
                             QCoreApplication::sendEvent(plot,&press);
-                            std::cout<<"TFDRAGLONG begin t_ms="<<QDateTime::currentMSecsSinceEpoch()<<std::endl;
+                            std::cout<<"TFDRAGLONG begin t_ms="<<QDateTime::currentMSecsSinceEpoch()<<'\n';
                         }
                         const double t=double(*step)/count;
                         const QPointF point(start->x()+std::sin(t*6.283185307179586)*40.0,
@@ -4116,7 +4116,7 @@ bool TestWindow::ApplyState(const QString& state)
                             timer->stop();timer->deleteLater();
                             std::cout<<"TFDRAGLONG end t_ms="<<QDateTime::currentMSecsSinceEpoch()
                                 <<" model="
-                                <<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                                <<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
                             QTimer::singleShot(1200,this,[this]{m_stateReady=true;});
                         }
                     });
@@ -4127,7 +4127,7 @@ bool TestWindow::ApplyState(const QString& state)
                         QCoreApplication::sendEvent(plot,&press);
                         QMouseEvent move(QEvent::MouseMove,warm+QPointF(6,-6),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
                         QCoreApplication::sendEvent(plot,&move);
-                        std::cout<<"TFDRAGLONG warmup"<<std::endl;
+                        std::cout<<"TFDRAGLONG warmup"<<'\n';
                         QTimer::singleShot(2500,this,[timer]{timer->start();});
                     });
                     return;
@@ -4135,7 +4135,7 @@ bool TestWindow::ApplyState(const QString& state)
                 m_stateReady=true;
             }else if(state=="tf-invalid"){
                 if(auto* scalar=m_transferEditor->findChild<QLineEdit*>("tf-node-scalar"))scalar->setText("abc");
-                std::cout<<"TFINVALID model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                std::cout<<"TFINVALID model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
             }else if(state=="tf-reopen"){
                 auto* instance=m_transferEditor;
                 const auto before=QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact);
@@ -4143,12 +4143,12 @@ bool TestWindow::ApplyState(const QString& state)
                 OpenTransferEditor();
                 const auto after=QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact);
                 std::cout<<"TFREOPEN same="<<(before==after?1:0)
-                         <<" sameInstance="<<(m_transferEditor==instance?1:0)<<" model="<<after.toStdString()<<std::endl;
+                         <<" sameInstance="<<(m_transferEditor==instance?1:0)<<" model="<<after.toStdString()<<'\n';
             }else if(state=="tf-histogram"){
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
                 ShowHistogram();
                 if(auto* viewPanel=GetModule("View"))viewPanel->RefreshGrayStatistics();
-                std::cout<<"TFHIST selected="<<m_transferEditor->SelectedKey().toStdString()<<std::endl;
+                std::cout<<"TFHIST selected="<<m_transferEditor->SelectedKey().toStdString()<<'\n';
             }else if(state=="tf-keys"){
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
                 auto* viewPanel=GetModule("View");
@@ -4164,9 +4164,9 @@ bool TestWindow::ApplyState(const QString& state)
                     }
                 }
                 std::cout<<"TFKEYS selected="<<m_transferEditor->SelectedKey().toStdString()
-                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
             }else if(state=="tf-histogram-drag"){
-                std::cout<<"TFHISTDRAG begin"<<std::endl;
+                std::cout<<"TFHISTDRAG begin"<<'\n';
                 m_transferEditor->SelectNodeByKey("transfer:opacity:1");
                 ShowHistogram();
                 auto* viewPanel=GetModule("View");
@@ -4180,7 +4180,7 @@ bool TestWindow::ApplyState(const QString& state)
                     viewPanel->RefreshGrayStatistics();
                 }
                 std::cout<<"TFHISTDRAG selected="<<m_transferEditor->SelectedKey().toStdString()
-                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                         <<" model="<<QJsonDocument(m_transferEditor->GetModel()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
                 // 等直方图按新值重算后再截图，并保持窗口在最前。
                 QTimer::singleShot(1500,this,[this]{
                     if(m_transferEditor){m_transferEditor->show();m_transferEditor->raise();m_transferEditor->activateWindow();}
@@ -4326,7 +4326,7 @@ void TestWindow::BuildSession()
                             std::cout<<"LAYERACTION gray visible="<<visible
                                      <<" status="<<status.toStdString()
                                      <<" ms="<<result.value("ms").toInt()
-                                     <<" msg="<<result.value("message").toString().toStdString()<<std::endl;
+                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
                         });
             };            prototype->onContentVisible=[this](bool visible){
                 if(auto* view=GetModule("View"))
@@ -4338,7 +4338,7 @@ void TestWindow::BuildSession()
                         [visible](const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface3d visible="<<visible
                                      <<" status="<<status.toStdString()
-                                     <<" msg="<<result.value("message").toString().toStdString()<<std::endl;
+                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
                         });
             };
             prototype->onSurfaceSliceVisible=[this](bool visible){
@@ -4347,7 +4347,7 @@ void TestWindow::BuildSession()
                         [visible](const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface-slice visible="<<visible
                                      <<" status="<<status.toStdString()
-                                     <<" msg="<<result.value("message").toString().toStdString()<<std::endl;
+                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
                         });
             };
             m_pageById.insert(pageId,prototype);
@@ -4571,7 +4571,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
             QTextStream stream(&file); stream.setCodec("UTF-8");
             stream << stepLines.join('\n') << '\n';
         }
-        std::cout << "STEP " << stepName.toStdString() << '\n' << stepLines.join('\n').toStdString() << std::endl;
+        std::cout << "STEP " << stepName.toStdString() << '\n' << stepLines.join('\n').toStdString() << '\n';
         stepLines.clear();
         stepName.clear();
     };
@@ -4582,7 +4582,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
         const auto path = dir.filePath(name + "--1830x980.png");
         const bool saved = pixmap.save(path);
         note(QString("SHOT path=%1 saved=%2 size=%3x%4").arg(path).arg(saved ? 1 : 0).arg(pixmap.width()).arg(pixmap.height()));
-        std::cout << "CHAIN_SHOT " << path.toStdString() << " saved=" << (saved ? 1 : 0) << std::endl;
+        std::cout << "CHAIN_SHOT " << path.toStdString() << " saved=" << (saved ? 1 : 0) << '\n';
     };
     const auto finishStep = [&](const QString& shotName) {
         if (!shotName.isEmpty()) shot(shotName);
@@ -5128,7 +5128,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
         }
     }
     finishStep("");
-    std::cout << "CHAIN_DONE" << std::endl;
+    std::cout << "CHAIN_DONE" << '\n';
 }
 
 // 测试钩子：第二轮调查（孔隙目录/ROI 编辑目标/零件目标）并验证测厚与表面报告修复。
@@ -5163,7 +5163,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
             QTextStream stream(&file); stream.setCodec("UTF-8");
             stream << stepLines.join('\n') << '\n';
         }
-        std::cout << "STEP " << stepName.toStdString() << '\n' << stepLines.join('\n').toStdString() << std::endl;
+        std::cout << "STEP " << stepName.toStdString() << '\n' << stepLines.join('\n').toStdString() << '\n';
         stepLines.clear();
         stepName.clear();
     };
@@ -5526,7 +5526,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         }
     }
     finishStep("05-surface-report");
-    std::cout << "CHAIN2_DONE" << std::endl;
+    std::cout << "CHAIN2_DONE" << '\n';
 }
 
 // 测试钩子：10 条业务组合链（整卷、点击驱动、形状轮换、重复稳定性）。
@@ -5582,7 +5582,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             QTextStream stream(&file); stream.setCodec("UTF-8");
             stream << stepLines.join('\n') << '\n';
         }
-        std::cout << "COMBO " << chainId.toStdString() << '\n' << stepLines.join('\n').toStdString() << std::endl;
+        std::cout << "COMBO " << chainId.toStdString() << '\n' << stepLines.join('\n').toStdString() << '\n';
         stepLines.clear();
     };
     const auto shot = [&](const QString& name) {
@@ -5905,7 +5905,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             std::cout<<"PICK_MENU";
             for (auto* action : actions)
                 std::cout<<" ["<<action->text().toStdString()<<" -> "<<action->data().toString().toStdString()<<"]";
-            std::cout<<std::endl;
+            std::cout<<'\n';
             const auto target = menu->mapToGlobal(menu->actionGeometry(actions.first()).center());
             QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target,
                 Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -5936,7 +5936,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             std::cout << "REF_MENU " << fieldId.toStdString();
             for (auto* action : actions)
                 std::cout << " [" << action->text().toStdString() << " -> " << action->data().toString().toStdString() << "]";
-            std::cout << std::endl;
+            std::cout << '\n';
             QAction* target = nullptr;
             if (!preferred.isEmpty())
                 for (auto* action : actions)
@@ -6376,7 +6376,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         clickWidget(findChild<QAbstractButton*>("roi-shape-MaskReference"));
         pump(200);
         auto* edit = findChild<QLineEdit*>("roi-mask-reference");
-        std::cout << "MASK_CASE_BEGIN " << label.toStdString() << std::endl;
+        std::cout << "MASK_CASE_BEGIN " << label.toStdString() << '\n';
         if (edit) {
             // 保留旧 refId 用于验证“引用残留不能绕过文本校验”的分支。
             edit->setProperty("refId", keepRef);
@@ -6394,7 +6394,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         note(QString("MASK_CASE %1 text=%2 refId=%3 status=%4 lastHost=%5")
             .arg(label, edit ? edit->text() : QString(), edit ? edit->property("refId").toString() : QString(),
                  status ? status->text() : QString(), GetFeedback()));
-        std::cout << "MASK_CASE_END " << label.toStdString() << std::endl;
+        std::cout << "MASK_CASE_END " << label.toStdString() << '\n';
     };
 
     note("CHAIN " + chainId);
@@ -6748,7 +6748,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             std::cout << "C13_OP " << label.toStdString() << " family=" << family.toStdString()
                       << " mode=" << mode.toStdString() << " count=" << roiCount()
                       << " grew=" << (grew ? 1 : 0)
-                      << " feedback=" << GetFeedback().toStdString() << std::endl;
+                      << " feedback=" << GetFeedback().toStdString() << '\n';
             QCoreApplication::processEvents();
         };
         // 目录顺序不保证是创建顺序，按形状取最后一条匹配的正式 ROI。
@@ -6863,7 +6863,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             note(QString("PRESENT boundary=AllOnTop count=%1 feedback=%2")
                 .arg(roiCount()).arg(GetFeedback()));
             std::cout << "C13_PRESENT count=" << roiCount()
-                      << " feedback=" << GetFeedback().toStdString() << std::endl;
+                      << " feedback=" << GetFeedback().toStdString() << '\n';
         }
         logRois("END");
         logData("END"); shot("C13");
@@ -7042,7 +7042,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             pump(800);grab().save(dir.filePath("scale-no2d.png"));
             note("SCALE_SHOT no2d " + rulerStates());
         }
-        std::cout << "SCALE_SHOT_DONE" << std::endl;
+        std::cout << "SCALE_SHOT_DONE" << '\n';
     } else if (chainId == "S3") {
         // ROI 约束 → 表面：按用户方式在表面页选择 ROI，核对请求修订与选区结果。
         const auto session = GetSession();
@@ -7283,7 +7283,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
     if (businessSourceMismatch) note("RESULT item=CHAIN status=fail reason=business-source-mismatch");
     note(QString("CHAIN_SECONDS %1").arg(clock.elapsed() / 1000.0, 0, 'f', 1));
     flush();
-    std::cout << "COMBO_DONE " << chainId.toStdString() << std::endl;
+    std::cout << "COMBO_DONE " << chainId.toStdString() << '\n';
 }
 
 // 测试钩子：逐形状保存 ROI（含修复后的特殊形状），记录请求回执与几何。
@@ -7299,7 +7299,7 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
             QTextStream stream(&file); stream.setCodec("UTF-8");
             stream << lines.join('\n') << '\n';
         }
-        std::cout << "ROISHAPES\n" << lines.join('\n').toStdString() << std::endl;
+        std::cout << "ROISHAPES\n" << lines.join('\n').toStdString() << '\n';
         lines.clear();
     };
     const auto pump = [](int ms) {
@@ -7544,7 +7544,7 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
     saveShape("MaskReference", 0);
     saveShape("MaskReference", 1); // 第二例：非法修订串，验证本地格式校验
     flush();
-    std::cout << "ROISHAPES_DONE" << std::endl;
+    std::cout << "ROISHAPES_DONE" << '\n';
 }
 
 // 测试钩子：两个 ROI 同屏，依次截取未选中、选中、交互（拖动草稿）三态。
@@ -7559,7 +7559,7 @@ void TestWindow::RunRoiColorStates(const QString& outputDir)
             QThread::msleep(10);
         }
     };
-    const auto note = [](const QString& text) { std::cout << text.toStdString() << std::endl; };
+    const auto note = [](const QString& text) { std::cout << text.toStdString() << '\n'; };
     const auto shot = [&](const QString& name) {
         QCoreApplication::processEvents();
         grab().save(dir.filePath(name + ".png"));
@@ -7606,7 +7606,7 @@ void TestWindow::RunRoiColorStates(const QString& outputDir)
     pump(1200); shot("states-interactive-drag");
     note(QString("ROI_COLOR_STATE hasDraft=%1 isDragging=%2")
         .arg(feature->GetState().hasDraft?1:0).arg(feature->GetState().isDragging?1:0));
-    std::cout << "ROI_COLOR_STATES_DONE" << std::endl;
+    std::cout << "ROI_COLOR_STATES_DONE" << '\n';
 }
 // 测试钩子：ROI 遮挡证据。经既有 Begin/SetDraft/Commit 动作建立内部盒与包裹盒，
 // 再按相机方位切换等值面/体渲染并导出三维视图、切片视图与整窗截图。
@@ -7617,7 +7617,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
     QDir().mkpath(outputDir);
     QStringList lines;
     const auto note=[&](const QString& text){
-        lines<<text;std::cout<<"OCCLUSION "<<text.toStdString()<<std::endl;
+        lines<<text;std::cout<<"OCCLUSION "<<text.toStdString()<<'\n';
     };
     const auto flush=[&]{
         QFile file(dir.filePath("occlusion.log"));
@@ -7647,7 +7647,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
     const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
     if(!roi||!session||!input){
         note("SETUP failed module/session/input");flush();m_stateReady=true;
-        std::cout<<"OCCLUSION_DONE"<<std::endl;return;
+        std::cout<<"OCCLUSION_DONE"<<'\n';return;
     }
     // 四视图布局：三维遮挡证据与二维截面同时可见。
     SetViewLayout(0);pump(800);
@@ -7796,7 +7796,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
     if(m_transferEditor)m_transferEditor->hide();
     flush();
     m_stateReady=true;
-    std::cout<<"OCCLUSION_DONE"<<std::endl;
+    std::cout<<"OCCLUSION_DONE"<<'\n';
 }
 
 // 测试钩子：ROI 编辑保存、并/交/差、形态学膨胀/腐蚀的进程内点击闭环。
@@ -7842,12 +7842,12 @@ void TestWindow::RunRoiLayoutSweep(const QString& outputDir)
                 const QString name = QString("roi_%1_%2px_%3")
                     .arg(tier).arg(width).arg(tab);
                 grab().save(dir.filePath(name + ".png"));
-                std::cout << "ROI_LAYOUT " << name.toStdString() << std::endl;
+                std::cout << "ROI_LAYOUT " << name.toStdString() << '\n';
                 ++count;
             }
         }
     }
-    std::cout << "ROI_LAYOUT_DONE " << count << std::endl;
+    std::cout << "ROI_LAYOUT_DONE " << count << '\n';
 }
 
 void TestWindow::RunRoiTierModeShots(const QString& outputDir)
@@ -7876,7 +7876,7 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     };
     const auto shot = [&](const QString& name) {
         grab().save(dir.filePath(name + ".png"));
-        std::cout << "ROI_TIER_SHOT " << name.toStdString() << std::endl;
+        std::cout << "ROI_TIER_SHOT " << name.toStdString() << '\n';
     };
     const auto checked = [&](const QString& prefix) {
         for (auto* button : findChildren<QAbstractButton*>())
@@ -7910,7 +7910,7 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     press("roi-tier-basic");
     const auto afterSwitch = checked("roi-shape-");
     std::cout << "ROI_TIER_AUTOSWITCH before=" << beforeSwitch.toStdString()
-              << " after=" << afterSwitch.toStdString() << std::endl;
+              << " after=" << afterSwitch.toStdString() << '\n';
     shot("autoswitch_after_basic");
     // HalfSpace：先保存一个 Box 供基础档通用操作验证，再保存半空间 ROI 作对照片段。
     press("roi-tier-basic");
@@ -7924,7 +7924,7 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
     const auto rois = GetSession() ? GetSession()->GetRoiDescriptors(true) : std::vector<RoiDescriptor>{};
     std::cout << "ROI_TIER_HALFSPACE saved_before=" << beforeCount
-              << " saved_after=" << rois.size() << std::endl;
+              << " saved_after=" << rois.size() << '\n';
     press("roi-task-operation");
     press("roi-family-morphology");
     if (auto* edit = findChild<QLineEdit*>("roi-morph-input"); edit && !rois.empty()) {
@@ -7941,7 +7941,7 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     std::cout << "ROI_TIER_HALFSPACE visible morphology=" << visible("roi-family-morphology")
               << " components=" << visible("roi-family-components")
               << " invert=" << visible("roi-family-invert")
-              << " adaptive=" << visible("roi-family-adaptive") << std::endl;
+              << " adaptive=" << visible("roi-family-adaptive") << '\n';
     shot("halfspace_operation");
     // 基础档通用操作：把非半空间对象选为形态学输入，形态学/分量/反选/变换应显示。
     QString boxRef;
@@ -7963,9 +7963,9 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
               << " components=" << visible("roi-family-components")
               << " invert=" << visible("roi-family-invert")
               << " transform=" << visible("roi-family-transform")
-              << " adaptive=" << visible("roi-family-adaptive") << std::endl;
+              << " adaptive=" << visible("roi-family-adaptive") << '\n';
     shot("basic_common_ops");
-    std::cout << "ROI_TIER_SHOTS_DONE" << std::endl;
+    std::cout << "ROI_TIER_SHOTS_DONE" << '\n';
 }
 void TestWindow::RunRoiParamsShots(const QString& outputDir)
 {
@@ -8007,7 +8007,7 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     };
     const auto shot = [&](const QString& name) {
         grab().save(dir.filePath(name + ".png"));
-        std::cout << "ROI_PARAM_SHOT " << name.toStdString() << std::endl;
+        std::cout << "ROI_PARAM_SHOT " << name.toStdString() << '\n';
     };
     const auto shapeShot = [&](const QString& tier, const QString& shape, const QString& field,
         const QString& name) {
@@ -8093,8 +8093,8 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     std::cout << "ROI_PARAM_HALFSPACE input=" << operandText.toStdString()
               << " visible morphology=" << visible("roi-family-morphology")
               << " components=" << visible("roi-family-components")
-              << " invert=" << visible("roi-family-invert") << std::endl;
-    std::cout << "ROI_PARAM_SHOTS_DONE" << std::endl;
+              << " invert=" << visible("roi-family-invert") << '\n';
+    std::cout << "ROI_PARAM_SHOTS_DONE" << '\n';
 }
 void TestWindow::RunRoiShapeResolution(const QString& outputDir)
 {
@@ -8187,7 +8187,7 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     const auto sphereRef = refOfShape(RoiShape::Sphere);
     const auto ellipticRef = refOfShape(RoiShape::EllipticCylinder);
     std::cout << "ROI_SHAPE_REFS box=" << !boxRef.isEmpty() << " half=" << !halfRef.isEmpty()
-              << " sphere=" << !sphereRef.isEmpty() << " elliptic=" << !ellipticRef.isEmpty() << std::endl;
+              << " sphere=" << !sphereRef.isEmpty() << " elliptic=" << !ellipticRef.isEmpty() << '\n';
 
     // 场景1：自适应输入残留 Box，当前形态学输入改选 HalfSpace；不得按残留引用误判为 Box。
     press("roi-tier-expert");
@@ -8196,13 +8196,13 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     typeInto("roi-adaptive-input", boxRef);
     press("roi-family-morphology");
     std::cout << "ROI_SHAPE_RESULT scenario=stale-adaptive family-before="
-              << checkedFamily().toStdString() << std::endl;
+              << checkedFamily().toStdString() << '\n';
     typeInto("roi-morph-input", halfRef);
     pump(800);
     std::cout << "ROI_SHAPE_RESULT scenario=stale-adaptive family-after=" << checkedFamily().toStdString()
               << " morphology=" << visible("roi-family-morphology")
               << " components=" << visible("roi-family-components")
-              << " invert=" << visible("roi-family-invert") << std::endl;
+              << " invert=" << visible("roi-family-invert") << '\n';
     if (auto* page = ActivePage()) page->ScrollToField("roi-family");
     pump(400);
     grab().save(dir.filePath("shape-resolution-stale-ref.png"));
@@ -8216,14 +8216,14 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     std::cout << "ROI_SHAPE_RESULT scenario=operand-a-half morphology="
               << visible("roi-family-morphology") << " components="
               << visible("roi-family-components") << " invert="
-              << visible("roi-family-invert") << std::endl;
+              << visible("roi-family-invert") << '\n';
     typeInto("roi-operand-a", boxRef);
     typeInto("roi-operand-b", halfRef);
     pump(600);
     std::cout << "ROI_SHAPE_RESULT scenario=operand-a-box morphology="
               << visible("roi-family-morphology") << " components="
               << visible("roi-family-components") << " invert="
-              << visible("roi-family-invert") << std::endl;
+              << visible("roi-family-invert") << '\n';
 
     // 场景3：创建表单停在 Box、基础档；编辑目标改为 HalfSpace。形状值保持目标形状，
     // 形状行不按基础档收敛，控制点入口按目标形状隐藏。
@@ -8235,7 +8235,7 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     pump(2500);
     std::cout << "ROI_SHAPE_RESULT scenario=edit-target-half shape=" << checkedShape().toStdString()
               << " shapeButtons=" << visibleShapes()
-              << " controlPoint=" << visible("roi-tool-EditControlPoint") << std::endl;
+              << " controlPoint=" << visible("roi-tool-EditControlPoint") << '\n';
     if (auto* page = ActivePage()) page->ScrollToField("roi-edit-target");
     pump(400);
     grab().save(dir.filePath("shape-resolution-edit-target.png"));
@@ -8250,7 +8250,7 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     pump(2500);
     std::cout << "ROI_SHAPE_RESULT scenario=edit-target-box shape=" << checkedShape().toStdString()
               << " shapeButtons=" << visibleShapes()
-              << " controlPoint=" << visible("roi-tool-EditControlPoint") << std::endl;
+              << " controlPoint=" << visible("roi-tool-EditControlPoint") << '\n';
 
     // 场景3c：表单停在 Box，编辑目标改为椭圆柱（无控制点）。控制点必须按目标隐藏，
     // 旧实现按创建表单的 Box 判断会错误保留入口。
@@ -8262,8 +8262,8 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     pump(2500);
     std::cout << "ROI_SHAPE_RESULT scenario=edit-target-elliptic shape=" << checkedShape().toStdString()
               << " shapeButtons=" << visibleShapes()
-              << " controlPoint=" << visible("roi-tool-EditControlPoint") << std::endl;
-    std::cout << "ROI_SHAPE_RESOLUTION_DONE" << std::endl;
+              << " controlPoint=" << visible("roi-tool-EditControlPoint") << '\n';
+    std::cout << "ROI_SHAPE_RESOLUTION_DONE" << '\n';
 }
 void TestWindow::RunRoiEditOp(const QString& outputDir)
 {
@@ -8282,7 +8282,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     // 逐步写 stdout，阻塞时也能从日志定位停在哪个交互。
     const auto note = [&](const QString& text) {
         lines << text;
-        std::cout << "ROIEDITOP_STEP " << text.toStdString() << std::endl;
+        std::cout << "ROIEDITOP_STEP " << text.toStdString() << '\n';
     };
     const auto flush = [&]() {
         QFile file(dir.filePath("roi-editop.log"));
@@ -8290,7 +8290,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             QTextStream stream(&file); stream.setCodec("UTF-8");
             stream << lines.join('\n') << '\n';
         }
-        std::cout << "ROIEDITOP\n" << lines.join('\n').toStdString() << std::endl;
+        std::cout << "ROIEDITOP\n" << lines.join('\n').toStdString() << '\n';
     };
     const auto pump = [](int ms) {
         QElapsedTimer timer; timer.start();
@@ -8412,7 +8412,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         grab().save(dir.filePath(name + ".png"));
         note("SHOT " + name);
     };
-    if (!GetSession()) { note("NO SESSION"); flush(); std::cout << "ROIEDITOP_NO_SESSION" << std::endl; return; }
+    if (!GetSession()) { note("NO SESSION"); flush(); std::cout << "ROIEDITOP_NO_SESSION" << '\n'; return; }
     const auto rois = [&]() {
         const auto current = GetSession();
         return current ? current->GetRoiDescriptors(true) : std::vector<RoiDescriptor>{};
@@ -9407,7 +9407,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     for (const auto& roi : rois()) note("FINAL_ROI " + QString::fromStdString(roi.metadata.name) + " " + GetRefText(roi.revision));
     shot("final");
     flush();
-    std::cout << "ROIEDITOP_DONE" << std::endl;
+    std::cout << "ROIEDITOP_DONE" << '\n';
 }
 
 // 测试钩子：三个切片视图各连续滚轮 50 次，记录帧间隔与切片号连续性。
@@ -9543,6 +9543,6 @@ void TestWindow::ProbeCropLayout(const QString& outputDir)
         out.setCodec("UTF-8");
         out << lines.join('\n') << '\n';
     }
-    for (const auto& line : lines) std::cout << "LAYOUT " << line.toStdString() << std::endl;
+    for (const auto& line : lines) std::cout << "LAYOUT " << line.toStdString() << '\n';
 }
 }

@@ -296,7 +296,7 @@ protected:
             if(m_dragSource!=GetSourceStamp() || !m_owner.onMarker){CancelInteraction();return;}
             m_candidate=ValueAt(event->pos().x());static_cast<MarkerInput*>(m_owner.m_markerValue)->SetNumber(m_candidate);
             setCursor(Qt::SizeHorCursor);
-            std::cout<<"MARKERDRAG move key="<<m_dragKey.toStdString()<<" candidate="<<m_candidate<<std::endl;
+            std::cout<<"MARKERDRAG move key="<<m_dragKey.toStdString()<<" candidate="<<m_candidate<<'\n';
             update();return;
         }
         if(TransferActive()){
@@ -355,7 +355,7 @@ protected:
             if(area.width()>0 && std::abs(event->pos().x()-x)<=10 && area.top()<=event->pos().y() && event->pos().y()<=area.bottom()) {
                 m_dragKey=marker["key"].toString(marker["label"].toString());m_candidate=marker["value"].toDouble();m_dragSource=GetSourceStamp();m_dragMode=m_owner.GetInteractionMode();
                 setCursor(Qt::SizeHorCursor);
-                std::cout<<"MARKERDRAG press key="<<m_dragKey.toStdString()<<" value="<<m_candidate<<" mode="<<m_dragMode.toStdString()<<std::endl;
+                std::cout<<"MARKERDRAG press key="<<m_dragKey.toStdString()<<" value="<<m_candidate<<" mode="<<m_dragMode.toStdString()<<'\n';
                 return;
             }
         }
@@ -394,7 +394,7 @@ protected:
             const auto key=m_dragKey;const auto value=m_candidate;const auto source=m_dragSource;const auto mode=m_dragMode;CancelInteraction();const auto callback=m_owner.onMarker;
             setCursor(Qt::ArrowCursor);
             const bool submitted=source==GetSourceStamp() && m_owner.GetInteractionMode()==mode && callback;
-            std::cout<<"MARKERDRAG release key="<<key.toStdString()<<" value="<<value<<" submitted="<<(submitted?1:0)<<std::endl;
+            std::cout<<"MARKERDRAG release key="<<key.toStdString()<<" value="<<value<<" submitted="<<(submitted?1:0)<<'\n';
             if(submitted)callback(key,value);
             return;
         }

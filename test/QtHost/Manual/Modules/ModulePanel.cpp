@@ -1132,7 +1132,7 @@ bool ModulePanel::ExportParameters(const QString& action, const QString& path, c
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
         throw std::runtime_error("参数 CSV 保存失败");
     std::cout << "PARAMEXPORT action=" << action.toStdString() << " format=csv rows="
-              << rows.size() << " path=" << path.toStdString() << std::endl;
+              << rows.size() << " path=" << path.toStdString() << '\n';
     return true;
 }
 void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result){

@@ -55,7 +55,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     QTextStream log(&file); log.setCodec("UTF-8");
     const auto note = [&](const QString& text) {
         log << text << '\n'; log.flush();
-        std::cout << text.toStdString() << std::endl;
+        std::cout << text.toStdString() << '\n';
     };
     auto* panel = GetModule("View");
     const auto session = GetSession();

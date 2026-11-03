@@ -69,13 +69,13 @@ private:
 #if defined(_WIN32)
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
         if (!SymInitialize(GetCurrentProcess(), nullptr, TRUE)) {
-            std::cerr << "RT_STALL sampler: SymInitialize failed " << GetLastError() << std::endl;
+            std::cerr << "RT_STALL sampler: SymInitialize failed " << GetLastError() << '\n';
             return;
         }
         HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
             | THREAD_QUERY_INFORMATION, FALSE, m_uiThreadId);
         if (!thread) {
-            std::cerr << "RT_STALL sampler: OpenThread failed " << GetLastError() << std::endl;
+            std::cerr << "RT_STALL sampler: OpenThread failed " << GetLastError() << '\n';
             return;
         }
         bool isReported = false;
@@ -160,7 +160,7 @@ private:
             }
             std::cout << (index == 0 ? "" : "|") << text;
         }
-        std::cout << std::endl;
+        std::cout << '\n';
     }
 #endif
 

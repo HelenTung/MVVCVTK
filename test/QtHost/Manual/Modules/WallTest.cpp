@@ -148,14 +148,14 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
                 if(!result.isSucceeded) {
                     std::cerr<<"[Wall] View restore failed action="<<saved->action<<" error="<<static_cast<int>(result.errorCode)
                         <<" message="<<result.message<<" targetMode="<<static_cast<int>(saved->original)
-                        <<" source="<<GetRefText(saved->source).toStdString()<<std::endl;
+                        <<" source="<<GetRefText(saved->source).toStdString()<<'\n';
                     if(wallOwner)if(const auto session=wallOwner->GetSession())for(const auto& view:session->GetSceneViewStates())if(view.id=="primary-3d") {
                         std::cerr<<"[Wall] Restore scene presentationRevision="<<view.presentationRevision<<" sceneEpoch="<<view.sceneEpoch
                             <<" renderedEpoch="<<view.renderedEpoch<<" command="<<wallOwner->GetContext().workflow.primaryPresentationCommand
                             <<" expectedCommand="<<saved->presentationCommand;
                         if(view.presentation)std::cerr<<" mode="<<static_cast<int>(view.presentation->viewMode)
                             <<" source="<<GetRefText(view.presentation->dataRevision).toStdString();
-                        std::cerr<<std::endl;
+                        std::cerr<<'\n';
                     }
                 }
                 finish(result.isSucceeded);
@@ -163,7 +163,7 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
         });
         if(admission.status!=HostAdmissionStatus::Accepted) {
             std::cerr<<"[Wall] View restore rejected action="<<saved->action<<" error="<<static_cast<int>(admission.errorCode)
-                <<" message="<<admission.message<<std::endl;
+                <<" message="<<admission.message<<'\n';
             finish(false);
         }
         });
