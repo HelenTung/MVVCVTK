@@ -55,6 +55,11 @@ SetTestRuntime(Host.AutoDisplayDefaults mvvcvtk_host_runtime_tests)
 add_test(NAME Host.AutoIso COMMAND mvvcvtk_host_runtime_tests auto-iso)
 SetTestRuntime(Host.AutoIso mvvcvtk_host_runtime_tests)
 
+# 自动窗宽窗位：windowLevelAuto 只回到自动（双峰或范围回退），不重置传递函数/相机，
+# 且与显式 windowLevel 冲突时整次拒绝。
+add_test(NAME Host.AutoWindow COMMAND mvvcvtk_host_runtime_tests auto-window)
+SetTestRuntime(Host.AutoWindow mvvcvtk_host_runtime_tests)
+
 # 显式真实数据审计；仅依赖 Host，不随 Part Feature 开关消失，不安装。
 # 运行：HostLoadAudit raw sourceSide [Low|High|Ultra] [--range-audit] [--quality-audit]
 #       [--geometry spacingMm originX originY originZ] [--output directory]

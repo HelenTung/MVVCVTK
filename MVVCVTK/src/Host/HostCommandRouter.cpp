@@ -699,6 +699,8 @@ bool HostCommandRouter::Impl::SetView(
 {
     // iso 与 isoAuto 同时提供时无法判断用户意图，整次请求拒绝。
     if (request.isoAuto && *request.isoAuto && request.iso) return false;
+    // windowLevel 与 windowLevelAuto 同时提供同样视为歧义。
+    if (request.windowLevelAuto && *request.windowLevelAuto && request.windowLevel) return false;
     // 1. 先在局部候选中解析目标并完成所有字段校验。
     // 2. 将已解析的更新交给私有跨组件事务。
     auto candidate = BuildViewCandidate(request);
@@ -715,6 +717,8 @@ bool HostCommandRouter::Impl::SetView(
     update.resetIso = request.isoAuto.value_or(false);
     update.background = candidate->background;
     update.windowLevel = candidate->windowLevel;
+    if (request.windowLevelAuto && *request.windowLevelAuto)
+        update.windowLevelMode = WindowLevelMode::Auto;
     update.volumeQuality = candidate->volumeQuality;
     update.ruler = candidate->ruler;
     if (candidate->visibility) {

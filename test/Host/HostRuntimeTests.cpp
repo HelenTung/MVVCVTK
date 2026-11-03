@@ -690,6 +690,75 @@ bool GetAutoIsoRequestValid()
         "iso plus isoAuto is rejected without changing the view");
 }
 
+bool GetWindowLevelAutoValid()
+{
+    const auto check = [](const bool value, const char* reason) {
+        if (!value) std::cerr << "Auto window level: " << reason << '\n';
+        return value;
+    };
+    RealCandidateFixture f;
+    if (!check(f.Build(true), "fixture construction")) return false;
+    const auto display = [&](auto applied, auto complete) {
+        return f.coordinator->SendDisplayComplete(std::move(applied), std::move(complete));
+    };
+    const auto dispatch = [&](HostRequest&& request) {
+        int completions = 0;
+        bool succeeded = false;
+        const bool admitted = f.router->Dispatch(std::move(request), [&](const bool success) {
+            ++completions;
+            succeeded = success;
+        }, display);
+        const auto status = f.coordinator->SendUpdates();
+        return admitted && status == HostFrameCoordinator::FlushStatus::Completed
+            && completions == 1 && succeeded;
+    };
+    // A1 口径：无参自动窗宽窗位从共享范围选择宽度与中点（Data.Select 后即为新范围）。
+    const auto initial = f.ports[0].app.view->GetViewState();
+    const double expectedWidth = std::max(
+        initial.scalarRange[1] - initial.scalarRange[0], 0.01);
+    const double expectedCenter =
+        initial.scalarRange[0] * 0.5 + initial.scalarRange[1] * 0.5;
+
+    HostViewSetRequest manual;
+    manual.targetView.viewId = "0";
+    manual.windowLevel = HostWindowLevelParams{12.5, 3.0};
+    if (!check(dispatch(std::move(manual)), "explicit window level request completes")) return false;
+    const auto manualState = f.ports[0].app.view->GetViewState();
+    if (!check(manualState.windowLevel.windowWidth == 12.5
+        && manualState.windowLevel.windowCenter == 3.0,
+        "explicit window level is applied")) return false;
+
+    HostViewSetRequest autoWindow;
+    autoWindow.targetView.viewId = "0";
+    autoWindow.windowLevelAuto = true;
+    if (!check(dispatch(std::move(autoWindow)), "windowLevelAuto request completes")) return false;
+    const auto autoState = f.ports[0].app.view->GetViewState();
+    if (!check(autoState.windowLevelMode == WindowLevelMode::Auto
+        && autoState.windowLevel.windowWidth == expectedWidth
+        && autoState.windowLevel.windowCenter == expectedCenter,
+        "windowLevelAuto restores the automatic window level without explicit values")) return false;
+    if (!check(autoState.isTransferAuto == manualState.isTransferAuto
+        && autoState.isoThreshold == manualState.isoThreshold,
+        "windowLevelAuto does not reset the transfer function or ISO")) return false;
+
+    HostViewSetRequest conflict;
+    conflict.targetView.viewId = "0";
+    conflict.windowLevel = HostWindowLevelParams{8.0, 2.0};
+    conflict.windowLevelAuto = true;
+    int completions = 0;
+    bool succeeded = true;
+    const bool admitted = f.router->Dispatch(std::move(conflict), [&](const bool success) {
+        ++completions;
+        succeeded = success;
+    }, display);
+    (void)f.coordinator->SendUpdates();
+    const auto afterConflict = f.ports[0].app.view->GetViewState();
+    return check(admitted && completions == 1 && !succeeded
+        && afterConflict.windowLevel.windowWidth == expectedWidth
+        && afterConflict.windowLevel.windowCenter == expectedCenter,
+        "windowLevel plus windowLevelAuto is rejected without changing the view");
+}
+
 bool GetInvalidAutoIsoRangeValid(const HostRenderMode mode)
 {
     const auto check = [](const bool value, const char* reason) {
@@ -1131,6 +1200,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "resources") return GetResourceLifetimeTests() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "defaults") return GetAutoDisplayDefaultsFailCount() == 0 ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "auto-iso") return GetAutoIsoRequestValid() ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "auto-window") return GetWindowLevelAutoValid() ? 0 : 1;
     int failures = 0;
     const auto check = [&](bool value, const char* name) {
         std::cout << (value ? "[PASS] " : "[FAIL] ") << name << '\n';

@@ -161,6 +161,9 @@ struct HostViewSetRequest final : HostRequest {
     std::optional<bool> isoAuto;
     std::optional<HostBackgroundColor> background;
     std::optional<HostWindowLevelParams> windowLevel;
+    // true 表示只把窗宽窗位恢复为自动（按当前数据的背景/材料峰计算，或范围回退），
+    // 不重置传递函数与相机；与显式 windowLevel 同时提供视为歧义，整次请求拒绝。
+    std::optional<bool> windowLevelAuto;
     std::optional<HostVolumeQuality> volumeQuality;
     std::optional<HostVisibilityParams> visibility;
     std::optional<HostRulerParams> ruler; // 缺省保留配置；非法字段使整个请求失败。
