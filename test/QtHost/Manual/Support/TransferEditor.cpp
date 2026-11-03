@@ -1,5 +1,6 @@
 #include "TransferEditor.h"
 #include "Modules/ModulePanel.h"
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QColorDialog>
 #include <QGroupBox>
@@ -220,6 +221,29 @@ void TransferEditor::BuildUi()
     overallLayout->addWidget(m_overallSlider, 1);
     overallLayout->addWidget(m_overall);
     rightLayout->addWidget(overall);
+    // 梯度不透明度：沿用既有 Set.gradient* 两阈值契约，留空表示按数据自动取值。
+    auto* gradient = new QGroupBox("梯度不透明度", right);
+    auto* gradientLayout = new QVBoxLayout(gradient);
+    gradientLayout->setContentsMargins(8, 16, 8, 8);
+    gradientLayout->setSpacing(4);
+    m_gradientOn = new QCheckBox("启用", gradient);
+    m_gradientOn->setObjectName("tf-gradient-on");
+    m_gradientOn->setChecked(true);
+    auto* gradientFields = new QWidget(gradient);
+    auto* gradientFieldsLayout = new QHBoxLayout(gradientFields);
+    gradientFieldsLayout->setContentsMargins(0, 0, 0, 0);
+    gradientFieldsLayout->setSpacing(6);
+    m_gradientLow = new QLineEdit(gradientFields);
+    m_gradientLow->setObjectName("tf-gradient-low");
+    m_gradientLow->setPlaceholderText("下限（自动）");
+    m_gradientHigh = new QLineEdit(gradientFields);
+    m_gradientHigh->setObjectName("tf-gradient-high");
+    m_gradientHigh->setPlaceholderText("上限（自动）");
+    gradientFieldsLayout->addWidget(m_gradientLow, 1);
+    gradientFieldsLayout->addWidget(m_gradientHigh, 1);
+    gradientLayout->addWidget(m_gradientOn);
+    gradientLayout->addWidget(gradientFields);
+    rightLayout->addWidget(gradient);
     rightLayout->addStretch(1);
     m_error = new QLabel(this);
     m_error->setObjectName("tf-error");
@@ -691,6 +715,14 @@ void TransferEditor::Publish(bool final)
     }
     // 拖动预览走现有 Set 的 Low 质量档；松手恢复用户原档位。数值编辑只在末尾提交一次。
     QJsonObject params{{"viewId", "primary-3d"}, {"transfer", BuildTransfer()}};
+    // 梯度不透明度作用于梯度幅值，与灰度 opacityNodes 分开下发；空值保持自动。
+    if (m_gradientOn) params["gradientEnabled"] = m_gradientOn->isChecked();
+    if (m_gradientLow && !m_gradientLow->text().trimmed().isEmpty()) {
+        params["gradientLower"] = m_gradientLow->text().trimmed();
+    }
+    if (m_gradientHigh && !m_gradientHigh->text().trimmed().isEmpty()) {
+        params["gradientUpper"] = m_gradientHigh->text().trimmed();
+    }
     if (!final && !m_restoreQuality.isEmpty() && m_restoreQuality != "Low") {
         params["quality"] = "Low";
         m_degraded = true;

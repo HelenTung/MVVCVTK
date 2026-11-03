@@ -9,6 +9,7 @@ class QSlider;
 class QLabel;
 class QListWidget;
 class QPushButton;
+class QCheckBox;
 class QToolButton;
 class QWidget;
 class QTimer;
@@ -77,6 +78,10 @@ private:
     QSlider* m_alphaSlider = nullptr;
     QLineEdit* m_overall = nullptr;
     QSlider* m_overallSlider = nullptr;
+    // 梯度不透明度单独一组：它作用于梯度幅值，不是灰度 opacityNodes 的一部分。
+    QCheckBox* m_gradientOn = nullptr;
+    QLineEdit* m_gradientLow = nullptr;
+    QLineEdit* m_gradientHigh = nullptr;
     QLabel* m_nodeTitle = nullptr;
     QLabel* m_error = nullptr;
     QLabel* m_header = nullptr;

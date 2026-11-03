@@ -178,17 +178,8 @@ ProtoPageSpec BuildDisplaySpec()
     wc.rangeMode = "center";
     auto& autoWindow = AddField(group2d, "display-auto-window", "自动窗宽窗位", "button");
     autoWindow.alignLeft = true;
-    // 梯度不透明度：简洁版（开关 + 下限/上限两点斜坡），点坐标由前端按数据值域
-    // 计算，未填时保持自动值；用户填写后以用户输入为准。
-    auto& gradient = AddGroup(spec.groups, "梯度不透明度");
-    auto& gradientOn = AddField(gradient, "display-gradient-on", "启用", "check", "true");
-    gradientOn.row = "display-gradient";
-    auto& gradientLow = AddField(gradient, "display-gradient-low", "下限", "text", "");
-    gradientLow.row = "display-gradient";
-    gradientLow.placeholder = "自动";
-    auto& gradientHigh = AddField(gradient, "display-gradient-high", "上限", "text", "");
-    gradientHigh.row = "display-gradient";
-    gradientHigh.placeholder = "自动";
+    // 梯度不透明度不在这里单独成组：它是梯度幅值曲线，不是灰度 opacityNodes；
+    // 入口收敛到“体渲染节点”编辑窗口的“梯度不透明度”分组，沿既有 Set.gradient*。
     auto& gray = AddGroup(spec.groups, "灰度");
     auto& isoLabel = AddField(gray, "display-iso-label", "三维等值面 ISO", "label");
     isoLabel.leadingMark = "◆";
@@ -231,10 +222,6 @@ ProtoPageSpec BuildDisplaySpec()
     Bind(groups, "display-opacity", "Set", "opacity", "number");
     if (auto* field = FindField(groups, "display-opacity")) { field->applyOnChange = true; field->bindKind = "viewOpacity"; }
     Range(groups, "display-opacity", 0, 1, 0.001);
-    // 梯度不透明度按两点斜坡下发 [{下限,0},{上限,1}]；开关关闭时下发空数组。
-    Bind(groups, "display-gradient-on", "Set", "gradientEnabled", "check");
-    Bind(groups, "display-gradient-low", "Set", "gradientLower", "number");
-    Bind(groups, "display-gradient-high", "Set", "gradientUpper", "number");
     if (auto* field = FindField(groups, "display-planes")) Bind(*field, "Visibility", "planes", "boolAction");
     if (auto* field = FindField(groups, "display-ruler")) {
         Bind(*field, "Visibility", "ruler", "rulerScope");
