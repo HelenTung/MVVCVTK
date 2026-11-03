@@ -2067,6 +2067,39 @@ int GetRenderContractFailCount()
     const bool hasSamePointerNewPipeline = isoMapper
         && isoMapper->GetInputConnection(0, 0)
             != ultraIsoInput.GetPointer();
+    // 空等值面的渲染锚点必须仍存在（3 点/1 三角形、零面积、体界框），
+    // 否则 RenderEffect 的帧完成事务会失去可绘制 prop。
+    const auto getEmptyAnchorValid = [&] {
+        auto* anchor = isoMapper
+            ? vtkPolyData::SafeDownCast(isoMapper->GetInputDataObject(0, 0))
+            : nullptr;
+        if (!anchor || anchor->GetNumberOfPoints() != 3
+            || anchor->GetNumberOfPolys() != 1 || !anchor->GetPoints()) {
+            return false;
+        }
+        double bounds[6] = {}, imageBounds[6] = {};
+        anchor->GetBounds(bounds);
+        isoImage->GetBounds(imageBounds);
+        for (int axis = 0; axis < 6; ++axis) {
+            if (std::abs(bounds[axis] - imageBounds[axis])
+                > 1e-9 * std::max(1.0, std::abs(imageBounds[axis]))) {
+                return false;
+            }
+        }
+        double p0[3] = {}, p1[3] = {}, p2[3] = {};
+        anchor->GetPoints()->GetPoint(0, p0);
+        anchor->GetPoints()->GetPoint(1, p1);
+        anchor->GetPoints()->GetPoint(2, p2);
+        const std::array<double, 3> a{ p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+        const std::array<double, 3> b{ p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+        const std::array<double, 3> cross{
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0] };
+        return cross[0] == 0.0 && cross[1] == 0.0 && cross[2] == 0.0;
+    };
+    failureCount += GetCaseResult(getEmptyAnchorValid(),
+        "empty iso keeps a zero-area render anchor with volume bounds") ? 0 : 1;
     std::cout << "ISO_TIER_DIAG profiles=" << areIsoProfilesValid
         << " auto=" << isAutoIsoBounded
         << " invalidQuality=" << isInvalidIsoRejected
