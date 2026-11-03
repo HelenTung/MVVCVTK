@@ -266,8 +266,8 @@ private:
     QSet<QString> m_userEdited;
     // 本轮编辑（自上次提交以来）的字段：只有用户真正改过才回发，失焦/回车/联动刷新不重发。
     QSet<QString> m_dirtyFields;
-    // 滑杆/层号换算出的完整精度值；显示文本仍固定 5 位小数，提交时用这里的 double。
-    QHash<QString, double> m_exactValues;
+    // 统一写路径：用户改动 → 模型值（原始 double）→ Host；exact 为空时从控件解析。
+    void CommitField(const ProtoField& field, const FieldWidgets& widgets, std::optional<double> exact);
     // 统一联动：Host 修订签名与回填防回环标记。
     QString m_hostSyncSignature;
     bool m_syncingHost = false;

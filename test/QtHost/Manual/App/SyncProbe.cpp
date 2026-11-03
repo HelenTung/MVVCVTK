@@ -105,6 +105,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     const auto report = [&](const QString& name, bool pass, const QString& detail) {
         note(QString("SYNC_PROBE case=%1 pass=%2 %3").arg(name).arg(pass ? 1 : 0).arg(detail));
     };
+    const auto step = [&](const char* name) { uiStallStep = QString::fromLatin1(name); };
     const auto setTextAndCommit = [&](const QString& name, const QString& value) {
         auto* edit = findChild<QLineEdit*>(name);
         if (!edit) return false;
@@ -115,7 +116,48 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
         return true;
     };
 
+    // 0) 加载完成且自动值到达：直方图标线与 ISO 文本等于 Host 已应用值，不停在回退中点。
+    step("auto-applied");
+    {
+        const auto descriptor = session->GetImageDescriptor();
+        bool pass = false; QString detail;
+        if (descriptor) {
+            const double midpoint = (descriptor->scalarRange[0] + descriptor->scalarRange[1]) * 0.5;
+            QElapsedTimer wait; wait.start();
+            while (wait.elapsed() < 15000) {
+                const auto state = hostState();
+                if (state && std::isfinite(state->isoThreshold)
+                    && std::abs(state->isoThreshold - midpoint) > 1e-6) break;
+                PumpFor(200);
+            }
+            PumpFor(700);
+            const auto state = hostState();
+            const auto markers = panel->GetObservedState().value("displayMarkers").toArray();
+            double marker = std::numeric_limits<double>::quiet_NaN();
+            bool found = false;
+            for (const auto value : markers) {
+                const auto item = value.toObject();
+                if (!item["label"].toString().contains("显示 ISO")) continue;
+                marker = item["value"].toDouble();
+                found = true;
+                break;
+            }
+            // 真实数据要求自动值确实不是回退中点；小合成数据只校验一致性。
+            const bool requireApplied = descriptor->dims[0] > 64;
+            const bool applied = state && std::isfinite(state->isoThreshold)
+                && (!requireApplied || std::abs(state->isoThreshold - midpoint) > 1e-6);
+            pass = applied && found && state && Close(marker, state->isoThreshold, 1e-4)
+                && text("display-iso") == Format(state->isoThreshold);
+            detail = QString("iso=%1 marker=%2 text=%3 midpoint=%4 applied=%5 found=%6")
+                .arg(state ? QString::number(state->isoThreshold, 'g', 17) : QString("-"),
+                    Format(marker), text("display-iso"), Format(midpoint))
+                .arg(applied ? 1 : 0).arg(found ? 1 : 0);
+        } else detail = "no descriptor";
+        report("auto_applied_iso", pass, detail);
+    }
+
     // 1) 滑杆→Host→文本框（ISO）：滑杆释放/去抖后提交，Host 读回值与文本一致。
+    step("slider-iso");
     {
         auto* handle = slider("display-iso-slider");
         const auto state = hostState();
@@ -140,6 +182,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 2) 文本框→Host→滑杆（ISO）。
+    step("text-iso");
     {
         auto* handle = slider("display-iso-slider");
         const auto state = hostState();
@@ -162,6 +205,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 3) 层号→mm→Host（切片 X）。
+    step("layer-slice");
     {
         auto* aux = findChild<QLineEdit*>("display-slice-x-aux");
         bool pass = false; QString detail;
@@ -183,6 +227,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 3b) 切片滑杆→mm/层号/Host 三者一致。
+    step("slice-slider");
     {
         auto* handle = slider("display-slice-x-slider");
         auto* aux = findChild<QLineEdit*>("display-slice-x-aux");
@@ -205,6 +250,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 3c) 大数值完整显示（不省略、不截断）。
+    step("long-width");
     {
         auto* edit = findChild<QLineEdit*>("display-iso");
         bool pass = false; QStringList detail;
@@ -224,6 +270,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
         report("long_value_width", pass, detail.join(" "));
     }
     // 4) Host 外部改动→页面控件同步（ISO 由 Set 直接写入，绕开页面字段）。
+    step("host-iso");
     {
         auto* handle = slider("display-iso-slider");
         bool pass = false; QString detail;
@@ -250,6 +297,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 5) 窗宽滑杆→Host→文本框（窗宽窗位属于切片视图）。
+    step("slider-ww");
     {
         auto* handle = slider("display-ww-slider");
         const QString windowView = "slice-top-down";
@@ -273,6 +321,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 6) 直方图 ISO 标线随 Host 读回值移动（活动模块必须真正 Observe）。
+    step("histogram");
     {
         const auto state = hostState();
         const auto markers = panel->GetObservedState().value("displayMarkers").toArray();
@@ -292,6 +341,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 7) Host 中非 5 位可表示的值：读回→显示→失焦/回车/切页后 Host 逐位不变。
+    step("iso-noresend");
     {
         auto* handle = slider("display-iso-slider");
         auto* edit = findChild<QLineEdit*>("display-iso");
@@ -331,6 +381,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 8) 用户输入多位小数：提交值保持输入精度，不经 5 位显示文本回发。
+    step("typed-precision");
     {
         auto* handle = slider("display-iso-slider");
         auto* edit = findChild<QLineEdit*>("display-iso");
@@ -360,6 +411,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 8b) 在途请求期间跳过刷新；完成后控件跟上最新 Host 值。
+    step("pending-catchup");
     {
         auto* handle = slider("display-iso-slider");
         bool pass = false; QString detail;
@@ -393,6 +445,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 9) 切片世界坐标（含 0.1537 类间距尺度）：读回→失焦不重发，Host 逐位不变。
+    step("slice-noresend");
     {
         const auto descriptor = session->GetImageDescriptor();
         auto* edit = findChild<QLineEdit*>("display-slice-x");
@@ -429,6 +482,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 9b) WW/WC 与 ISO 相同：Host 非 5 位值经失焦/回车/切页不回写。
+    step("window-noresend");
     {
         auto* wwEdit = findChild<QLineEdit*>("display-ww");
         auto* wcEdit = findChild<QLineEdit*>("display-wc");
@@ -485,6 +539,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 9c) 重置后 mm / 层号 / 滑杆按 Host 游标刷新。
+    step("reset-slice");
     {
         auto* reset = findChild<QPushButton*>("display-reset");
         const auto descriptor = session->GetImageDescriptor();
@@ -512,6 +567,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     }
 
     // 9d) 键入未提交的草稿在无关 Host 修订后不丢（脏字段/焦点字段跳过回填）。
+    step("draft");
     {
         auto* edit = findChild<QLineEdit*>("display-iso");
         bool pass = false; QString detail;
@@ -548,7 +604,39 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
         report("draft_survives_host_revision", pass, detail);
     }
 
+    // 9e) 直接键入切片 mm：按最近层换算，Host 等于该层几何值。
+    step("typed-mm");
+    {
+        auto* mm = findChild<QLineEdit*>("display-slice-x");
+        auto* aux = findChild<QLineEdit*>("display-slice-x-aux");
+        const auto descriptor = session->GetImageDescriptor();
+        bool pass = false; QString detail;
+        if (mm && aux && descriptor) {
+            const double spacing = descriptor->spacing[0];
+            const double origin = descriptor->origin[0];
+            const double cosine = descriptor->direction[0];
+            const int layer = qMax(3, descriptor->dims[0] / 4);
+            const double typedWorld = origin + (layer - 1 + 0.3) * spacing * cosine;
+            const auto typedText = QString::number(typedWorld, 'g', 17);
+            mm->setText(typedText);
+            QMetaObject::invokeMethod(mm, "textEdited", Q_ARG(QString, typedText));
+            QMetaObject::invokeMethod(mm, "editingFinished");
+            WaitFor([&] { return !panel->GetHasPending(); }, 30000);
+            PumpFor(700);
+            const double expected = origin + (layer - 1) * spacing * cosine;
+            const auto state = hostState();
+            pass = state && state->cursorWorld[0] == expected
+                && aux->text() == QString::number(layer);
+            detail = QString("typed=%1 layer=%2 aux=%3 host=%4 expected=%5")
+                .arg(Format(typedWorld)).arg(layer).arg(aux->text())
+                .arg(state ? QString::number(state->cursorWorld[0], 'g', 17) : QString("-"),
+                    QString::number(expected, 'g', 17));
+        } else detail = "missing slice mm/aux";
+        report("typed_mm_snap_layer", pass, detail);
+    }
+
     // 10) 整数类控件不带小数点；实数类固定 5 位小数（同页对照，按字段类型而非数值判断）。
+    step("integer-format");
     {
         uiStallStep = "show-import";
         ShowPage("import");

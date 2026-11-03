@@ -1329,6 +1329,96 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         widgets.text->setToolTip(widgets.text->text());
     }
 }
+void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& widgets,
+    std::optional<double> exactValue)
+{
+    if (m_building) return;
+    // 失焦/回车/联动刷新等“文本没变”的提交不得把 5 位小数显示解析后回发；
+    // 只有用户真正编辑或滑杆/层号动作才提交。
+    const bool choiceField = field.type == "combo" || field.type == "modes"
+        || field.type == "partselect" || field.type == "check" || field.type == "matrix";
+    const bool dirty = m_dirtyFields.contains(field.id);
+    if (!choiceField && !dirty && !exactValue) return;
+    // 切片模型值恒由层号与几何换算，不采信显示文本。
+    if (field.type == "slice" && field.axisIndex >= 0 && field.axisIndex < 3 && widgets.aux) {
+        const auto& state = m_sliceAxes[field.axisIndex];
+        if (state.valid) {
+            const int index = qBound(1, widgets.aux->text().toInt(), state.count);
+            exactValue = state.origin + (index - 1) * state.spacing * state.cosine;
+        }
+    }
+    const bool exact = exactValue.has_value();
+    QJsonValue value;
+    if (exact) value = QJsonValue(*exactValue);
+    else value = FieldValue(field, widgets);
+    // 数值字段：把用户输入文本解析成完整精度 double 存入 m_values，不是 5 位显示值。
+    if (!exact && value.isString() && (field.type == "range" || field.type == "text")) {
+        double parsed = 0.0;
+        if (ToNumber(value.toString(), parsed)) value = QJsonValue(parsed);
+    }
+    m_dirtyFields.remove(field.id);
+    // 同一滑杆值的去抖/释放重复提交不重复发 Host。
+    const auto current = m_values.value(field.id);
+    if (!choiceField && !dirty && exact && current.isDouble() && value == current) return;
+    if (value != m_values.value(field.id)) m_userEdited.insert(field.id);
+    m_values.insert(field.id, value);
+    if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
+    UpdateConditions();
+    UpdateFooterState();
+    if (m_spec.id == "pose") { UpdatePoseScalarRange(); UpdatePosePreview(); }
+    // 切到孔隙结果页时补一次目录读取（Refresh 内按签名去重）。
+    if (m_spec.id == "gap" && field.id == "gap-tabs")
+        QTimer::singleShot(0, this, [this] { if (m_panel) m_panel->Observe(); Refresh(); });
+    // 零件页切换页签后重新观察并读取目录/目标，避免使用切页前的旧状态。
+    if (m_spec.id == "part" && field.id == "part-tabs")
+        QTimer::singleShot(0, this, [this] { if (m_panel) m_panel->Observe(); Refresh(); });
+    if (m_spec.id == "crop" && (field.id.startsWith("crop-") || field.id == "crop-keep"))
+        InvalidateCropStage();
+    // 零件编辑参数变化后候选失效，应用修改重新置灰。
+    if (m_spec.id == "part" && m_partPreviewReady) {
+        m_partPreviewReady = false;
+        UpdateFooterState();
+    }
+    // 图册要求控件可切换但后端尚未提供对应能力时，明确说明而不是静默吞掉。
+    if (field.bindKind == "unsupported" && !field.disabledReason.isEmpty()) SetStatus(field.disabledReason, true);
+    if (field.applyOnChange) ApplyField(field, true);
+    // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
+    if (m_spec.id == "roi") {
+        if (field.id == "roi-tier") {
+            QSettings settings("MVVCVTK", "QtFeatureManual");
+            settings.setValue("roi/tier", m_values.value(field.id).toString());
+            settings.sync();
+        }
+        if (field.id == "roi-output-mode") m_roiOutputExplicit = true;
+        if (field.id == "roi-task") {
+            ResetRoiSession();
+            // 切到运算页时把未显式选择的输出方式复位为新建，显示与默认语义一致。
+            if (m_values.value(field.id).toString() == "operation" && !m_roiOutputExplicit) {
+                for (auto& other : m_fields)
+                    if (other.fieldId == "roi-output-mode" && other.modes)
+                        for (auto* button : other.modes->buttons())
+                            if (button->property("fieldValue").toString() == "CreateNew") {
+                                const QSignalBlocker blocker(other.modes);
+                                button->setChecked(true);
+                                m_values.insert("roi-output-mode", "CreateNew");
+                                break;
+                            }
+            }
+            if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
+        } else if (field.id == "roi-edit-target") {
+            QueueRoiSync();
+        } else if (field.id == "roi-family" || field.id == "roi-set-operation"
+            || field.id == "roi-operand-a" || field.id == "roi-operand-b"
+            || field.id == "roi-expression") {
+            SyncRoiExpression();
+        } else if (field.id == "roi-tool") {
+            SetRoiTool(m_values.value(field.id).toString());
+        } else if (field.id == "roi-brush-radius" || field.id == "roi-brush-erase") {
+            if (m_roiTool == "DrawBrush2D" || m_roiTool == "DrawBrush3D")
+                ApplyRoiBrushParameters();
+        }
+    }
+}
 void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
 {
     // textEdited 只由用户输入产生，未失焦的手动输入也应跨数据切换保留。
@@ -1337,7 +1427,6 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         m_userEdited.insert(id);
         // 只有用户真正改写过的字段才允许提交；联动回填不进入此集合。
         m_dirtyFields.insert(id);
-        m_exactValues.remove(id);
     };
     if (widgets.text) connect(widgets.text, &QLineEdit::textEdited, this, edited);
     // 数值/文本完整显示：宽度随内容增长，封顶避免撑破窄面板；悬停给出全值。
@@ -1347,83 +1436,8 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
     });
     if (widgets.aux) connect(widgets.aux, &QLineEdit::textEdited, this, edited);
     for (auto* edit : widgets.vector) connect(edit, &QLineEdit::textEdited, this, edited);
-    const auto commit = [this, field, widgets] {
-        if (m_building) return;
-        // 失焦/回车/联动刷新等“文本没变”的提交不得把 5 位小数显示解析后回发，
-        // 否则会把 Host 的真实值截断写回后端；只有用户真正编辑或滑杆/层号动作才提交。
-        const bool choiceField = field.type == "combo" || field.type == "modes"
-            || field.type == "partselect" || field.type == "check" || field.type == "matrix";
-        const bool exact = m_exactValues.contains(field.id);
-        const bool dirty = m_dirtyFields.contains(field.id);
-        if (!choiceField && !dirty && !exact) return;
-        QJsonValue value;
-        if (exact) value = QJsonValue(m_exactValues.take(field.id));
-        else value = FieldValue(field, widgets);
-        // 数值字段：把用户输入文本解析成完整精度 double 存入 m_values，不是 5 位显示值。
-        if (!exact && value.isString() && (field.type == "range" || field.type == "text")) {
-            double parsed = 0.0;
-            if (ToNumber(value.toString(), parsed)) value = QJsonValue(parsed);
-        }
-        m_dirtyFields.remove(field.id);
-        if (value != m_values.value(field.id)) m_userEdited.insert(field.id);
-        m_values.insert(field.id, value);
-        if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
-        UpdateConditions();
-        UpdateFooterState();
-        if (m_spec.id == "pose") { UpdatePoseScalarRange(); UpdatePosePreview(); }
-        // 切到孔隙结果页时补一次目录读取（Refresh 内按签名去重）。
-        if (m_spec.id == "gap" && field.id == "gap-tabs")
-            QTimer::singleShot(0, this, [this] { if (m_panel) m_panel->Observe(); Refresh(); });
-        // 零件页切换页签后重新观察并读取目录/目标，避免使用切页前的旧状态。
-        if (m_spec.id == "part" && field.id == "part-tabs")
-            QTimer::singleShot(0, this, [this] { if (m_panel) m_panel->Observe(); Refresh(); });
-        if (m_spec.id == "crop" && (field.id.startsWith("crop-") || field.id == "crop-keep"))
-            InvalidateCropStage();
-        // 零件编辑参数变化后候选失效，应用修改重新置灰。
-        if (m_spec.id == "part" && m_partPreviewReady) {
-            m_partPreviewReady = false;
-            UpdateFooterState();
-        }
-        // 图册要求控件可切换但后端尚未提供对应能力时，明确说明而不是静默吞掉。
-        if (field.bindKind == "unsupported" && !field.disabledReason.isEmpty()) SetStatus(field.disabledReason, true);
-        if (field.applyOnChange) ApplyField(field, true);
-        // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
-        if (m_spec.id == "roi") {
-            if (field.id == "roi-tier") {
-                QSettings settings("MVVCVTK", "QtFeatureManual");
-                settings.setValue("roi/tier", m_values.value(field.id).toString());
-                settings.sync();
-            }
-            if (field.id == "roi-output-mode") m_roiOutputExplicit = true;
-            if (field.id == "roi-task") {
-                ResetRoiSession();
-                // 切到运算页时把未显式选择的输出方式复位为新建，显示与默认语义一致。
-                if (m_values.value(field.id).toString() == "operation" && !m_roiOutputExplicit) {
-                    for (auto& widgets : m_fields)
-                        if (widgets.fieldId == "roi-output-mode" && widgets.modes)
-                            for (auto* button : widgets.modes->buttons())
-                                if (button->property("fieldValue").toString() == "CreateNew") {
-                                    const QSignalBlocker blocker(widgets.modes);
-                                    button->setChecked(true);
-                                    m_values.insert("roi-output-mode", "CreateNew");
-                                    break;
-                                }
-                }
-                if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
-            } else if (field.id == "roi-edit-target") {
-                QueueRoiSync();
-            } else if (field.id == "roi-family" || field.id == "roi-set-operation"
-                || field.id == "roi-operand-a" || field.id == "roi-operand-b"
-                || field.id == "roi-expression") {
-                SyncRoiExpression();
-            } else if (field.id == "roi-tool") {
-                SetRoiTool(m_values.value(field.id).toString());
-            } else if (field.id == "roi-brush-radius" || field.id == "roi-brush-erase") {
-                if (m_roiTool == "DrawBrush2D" || m_roiTool == "DrawBrush3D")
-                    ApplyRoiBrushParameters();
-            }
-        }
-    };
+    // 统一写路径：文本/滑杆/层号都汇到 CommitField，这里只做信号适配。
+    const auto commit = [this, field, widgets] { CommitField(field, widgets, std::nullopt); };
     if (field.type == "check" && widgets.check) {
         connect(widgets.check, &QCheckBox::toggled, this, [this, field, commit](bool checked) {
             if (m_building) return;
@@ -1484,24 +1498,12 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             connect(widgets.text, &QLineEdit::textEdited, this, [this, id](const QString&) { SyncGapThreshold(id); });
         }
         connect(widgets.text, &QLineEdit::editingFinished, this, commit);
-        // 层号输入同样提交世界位置；文本已由层号回写后再走一次 commit。
+        // 层号输入同样走统一提交；世界位置由 CommitField 按几何换算。
         if (field.type == "slice" && widgets.aux && !widgets.aux->isReadOnly())
             connect(widgets.aux, &QLineEdit::editingFinished, this, [this, field, widgets] {
-                if (m_building) return;
+                if (m_building || m_syncingHost) return;
                 if (!m_dirtyFields.contains(field.id)) return;
-                m_dirtyFields.remove(field.id);
-                m_userEdited.insert(field.id);
-                // 世界位置按层号与当前几何用 double 计算，m_values 不存 5 位小数显示文本。
-                double world = 0.0;
-                const int axis = field.axisIndex;
-                if (axis >= 0 && axis < 3 && m_sliceAxes[axis].valid) {
-                    const auto& state = m_sliceAxes[axis];
-                    const int index = qBound(1, widgets.aux ? widgets.aux->text().toInt() : 1, state.count);
-                    world = state.origin + (index - 1) * state.spacing * state.cosine;
-                }
-                m_values.insert(field.id, world);
-                UpdateFooterState();
-                if (field.applyOnChange) ApplyField(field, true);
+                CommitField(field, widgets, std::nullopt);
             });
         if (field.type == "range" || field.sliderBelow) {
             for (auto* slider : widgets.inputs) {
@@ -1516,22 +1518,24 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                             / (maximum - minimum) * 10000.0), 10000));
                     });
             }
-            // 滑杆与文本框走同一提交：释放即 commit；随动字段拖动中 150ms 去抖提交。
+            // 滑杆与文本框走同一提交：释放即提交；随动字段拖动中 150ms 去抖提交。
             for (auto* input : widgets.inputs) {
                 auto* handle = qobject_cast<QSlider*>(input);
                 if (!handle) continue;
-                connect(handle, &QSlider::sliderReleased, this, [this, commit] {
-                    if (!m_building && !m_syncingHost) commit();
-                });
-                // 滑杆位置换算成 double 另存；提交用它而不是解析 5 位小数显示文本。
-                connect(handle, &QSlider::valueChanged, this, [this, field, handle](int position) {
-                    if (m_building || m_syncingHost) return;
+                // 提交时按当前位置换算完整精度 double，不解析 5 位小数显示文本。
+                const auto exactNow = [handle]() -> std::optional<double> {
                     const double minimum = handle->property("rangeMin").toDouble();
                     const double maximum = handle->property("rangeMax").toDouble();
-                    if (maximum <= minimum) return;
-                    m_exactValues.insert(field.id,
-                        minimum + position / 10000.0 * (maximum - minimum));
-                    m_dirtyFields.insert(field.id);
+                    if (maximum <= minimum) return std::nullopt;
+                    return minimum + handle->value() / 10000.0 * (maximum - minimum);
+                };
+                connect(handle, &QSlider::sliderReleased, this, [this, field, widgets, exactNow] {
+                    if (m_building || m_syncingHost) return;
+                    CommitField(field, widgets, exactNow());
+                });
+                connect(handle, &QSlider::valueChanged, this, [this, id = field.id](int) {
+                    if (m_building || m_syncingHost) return;
+                    m_dirtyFields.insert(id);
                 });
                 if (!field.applyOnChange) continue;
                 auto* debounce = new QTimer(this);
@@ -1540,8 +1544,9 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 connect(handle, &QSlider::valueChanged, this, [this, debounce](int) {
                     if (!m_building && !m_syncingHost) debounce->start();
                 });
-                connect(debounce, &QTimer::timeout, this, [this, commit] {
-                    if (!m_building && !m_syncingHost) commit();
+                connect(debounce, &QTimer::timeout, this, [this, field, widgets, exactNow] {
+                    if (m_building || m_syncingHost) return;
+                    CommitField(field, widgets, exactNow());
                 });
             }
         }
