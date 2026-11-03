@@ -419,9 +419,14 @@ void ResultReport::SetRecord(const QJsonObject& record)
     if(m_records.value(id)==record)return;
     m_records[id] = record;
     ReportDocument doc;doc.id="operation:"+id;doc.title=GetModuleText(record["module"].toString())+" · "+GetActionText(record["module"].toString(),record["action"].toString())+" · "+record["status"].toString();
-    doc.category="运行记录";doc.source=record["source"].toObject()["dataRevision"].toString();doc.table=std::make_shared<ReportTable>();
+    doc.category="运行记录";doc.source=record["source"].toObject()["dataRevision"].toString();
     doc.columns={{"分组",{},{},false},{"字段",{},{},false},{"类型",{},{},false},{"值",{},{},false}};
-    for(const auto& row:GetReportRows(record))doc.table->Append({row.section,row.field,row.type,row.value});
+    // 运行记录只在内存保留，避免在界面线程创建并刷新 QTemporaryFile；
+    // 单条最大约数千行、MB 级，读取/导出口径不变。
+    QVector<QStringList> rows;
+    for(const auto& row:GetReportRows(record))rows.append({row.section,row.field,row.type,row.value});
+    doc.table=std::make_shared<ReportTable>(static_cast<quint64>(rows.size()),
+        [rows](ReportRowId row){return rows.value(static_cast<int>(row));});
     AddReport(std::move(doc));
 }
 QJsonObject ResultReport::GetSelectedRecord() const { return m_records.value(m_selected.id.startsWith("operation:")?m_selected.id.mid(10):QString()); }
