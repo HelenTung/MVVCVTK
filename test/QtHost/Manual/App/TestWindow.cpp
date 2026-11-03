@@ -17,7 +17,9 @@
 #include "Support/PrototypePage.h"
 #include "Support/TransferEditor.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <QAction>
 #include <QActionGroup>
@@ -212,6 +214,38 @@ private:
     }
 };
 namespace {
+// 诊断计时：MVVCVTK_INTERACTION_TIMING 置位时输出 STAGE_APP，未置位零开销。
+class StopStageTiming final {
+public:
+    explicit StopStageTiming(const char* name)
+        : StopStageTiming(QString::fromLatin1(name)) {}
+    explicit StopStageTiming(const QString& name)
+        : m_name(name)
+    {
+        static const bool enabled = [] {
+            char* value = nullptr;
+            std::size_t size = 0;
+            const bool isSet = _dupenv_s(&value, &size, "MVVCVTK_INTERACTION_TIMING") == 0 && value != nullptr;
+            std::free(value);
+            return isSet;
+        }();
+        m_enabled = enabled;
+        if (m_enabled) m_start = std::chrono::steady_clock::now();
+    }
+    ~StopStageTiming()
+    {
+        if (!m_enabled) return;
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - m_start).count();
+        std::cout << "STAGE_APP name=" << m_name.toStdString() << " ms=" << elapsed << std::endl;
+    }
+    StopStageTiming(const StopStageTiming&) = delete;
+    StopStageTiming& operator=(const StopStageTiming&) = delete;
+private:
+    QString m_name;
+    bool m_enabled = false;
+    std::chrono::steady_clock::time_point m_start{};
+};
 // 原型 dock 标题栏的浮动/关闭图形；原生按钮图标在深色主题下不可见，这里自绘浅色描边。
 QIcon DockButtonIcon(bool close)
 {
@@ -4180,25 +4214,38 @@ ModulePanel* TestWindow::GetModule(const QString& name) const
 void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);m_pump.SetVisible();}
 bool TestWindow::StopSession()
 {
+    StopStageTiming totalTiming("StopSession.Total");
     m_responseStep="Session.Stop";
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
-    if(!m_isClosing)SaveLayout();m_layoutTimer.stop();
-    m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false); m_workflow.Stop(); m_pump.Stop();
-    if(!m_report->CancelTasks(true)) { ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。"); return false; }
-    for(const auto& id:m_report->GetReportIds())m_report->RemoveReport(id);
+    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); SaveLayout(); }m_layoutTimer.stop();
+    m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
+    { StopStageTiming timing("StopSession.WorkflowStop"); m_workflow.Stop(); }
+    { StopStageTiming timing("StopSession.PumpStop"); m_pump.Stop(); }
+    bool isReportsCancelled = false;
+    { StopStageTiming timing("StopSession.ReportCancel"); isReportsCancelled = m_report->CancelTasks(true); }
+    if(!isReportsCancelled) { ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。"); return false; }
+    { StopStageTiming timing("StopSession.ReportRemove"); for(const auto& id:m_report->GetReportIds())m_report->RemoveReport(id); }
     bool readsPending=false;
-    for(auto* module:m_modules) {
-        module->CancelReadTasks();module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();
-        if(module->onSessionClosing)module->onSessionClosing();
-        readsPending=readsPending || module->property("readTasksBusy").toBool();
+    {
+        StopStageTiming timing("StopSession.ModuleCancel");
+        for(auto* module:m_modules) {
+            module->CancelReadTasks();module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();
+            if(module->onSessionClosing)module->onSessionClosing();
+            readsPending=readsPending || module->property("readTasksBusy").toBool();
+        }
     }
     if(readsPending) { ShowMessage("正在结束读取任务，请稍候再关闭。"); return false; }
     const auto session = m_runtime.GetSession();
     const auto current = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
-    if (!m_runtime.Stop()) { ShowMessage("正在结束当前任务，请稍候再关闭。"); return false; }
-    m_records.StopPending(current);
-    for (auto& view : m_views) view.widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
-    if (m_isReady) AppendLog("测试会话已停止。");
+    bool isRuntimeStopped = false;
+    { StopStageTiming timing("StopSession.RuntimeStop"); isRuntimeStopped = m_runtime.Stop(); }
+    if (!isRuntimeStopped) { ShowMessage("正在结束当前任务，请稍候再关闭。"); return false; }
+    { StopStageTiming timing("StopSession.RecordsStopPending"); m_records.StopPending(current); }
+    for (std::size_t index = 0; index < m_views.size(); ++index) {
+        StopStageTiming timing(QString("StopSession.ViewDetach.%1").arg(index));
+        m_views[index].widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
+    }
+    { StopStageTiming timing("StopSession.Done"); if (m_isReady) AppendLog("测试会话已停止。"); }
     m_isReady = false;m_renderMode->setEnabled(false);
     SampleResponse();m_responseTimer.stop();
     return true;
