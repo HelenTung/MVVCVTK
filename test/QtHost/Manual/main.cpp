@@ -782,6 +782,7 @@ int main(int argc, char* argv[])
     parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在当前桌面（测试钩子）"});
     parser.addOption({"background-child", "内部测试子进程桌面标识", "name"});
     parser.addOption({"layout-config", "测试使用独立布局文件（测试钩子）", "path"});
+    parser.addOption({"test-data-root", "测试夹具/产物根目录（测试钩子；缺省为 exe 所在目录）", "dir"});
     // 测试钩子：就绪后截图并退出，不参与业务界面。
     parser.addOption({"screenshot", "就绪后保存初始界面截图（测试钩子）", "path"});
     parser.addOption({"screenshot-delay", "启动到截图的最短等待毫秒数（测试钩子）", "ms", "1500"});
@@ -839,6 +840,7 @@ int main(int argc, char* argv[])
     parser.process(app);
     // 测试钩子：独立布局文件，避免复用上次手工退出时保存的工作台状态。
     if (parser.isSet("layout-config")) app.setProperty("workbenchLayoutPath", parser.value("layout-config"));
+    if (parser.isSet("test-data-root")) app.setProperty("testDataRoot", parser.value("test-data-root"));
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
     // 性能普查需要现有 UI 响应探针记录超过 1 s 的事件循环停顿。

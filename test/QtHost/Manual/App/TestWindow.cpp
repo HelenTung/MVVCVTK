@@ -185,6 +185,14 @@ QPixmap CaptureWindowPixmap(QWidget* widget)
 #include <cstdlib>
 #include <set>
 namespace Manual {
+namespace {
+// 测试夹具/产物根目录：由 --test-data-root 给出；缺省由 exe 所在目录推导。
+QString TestDataPath(const QString& relative)
+{
+    const auto root=qApp->property("testDataRoot").toString();
+    return QDir(root.isEmpty()?QCoreApplication::applicationDirPath():root).filePath(relative);
+}
+}  // namespace
 class InputIdentityLabel final : public QLabel {
 public:
     explicit InputIdentityLabel(QWidget* parent) : QLabel(parent)
@@ -3127,7 +3135,7 @@ bool TestWindow::ApplyState(const QString& state)
         // 正常导入页路径：导入整卷后导航到 ROI，验证同样自动绑定。
         auto* page=ActivePage();
         if(!page)return false;
-        page->SetFieldText("import-file","E:/qt-ui/temp/600x1800x600.raw");
+        page->SetFieldText("import-file",TestDataPath("600x1800x600.raw"));
         m_stateReady=false;
         QTimer::singleShot(1200,this,[this]{
             if(auto* run=findChild<QPushButton*>("import-action"))run->click();
@@ -3719,7 +3727,7 @@ bool TestWindow::ApplyState(const QString& state)
         auto* page=ActivePage();
         if(!page)return false;
         page->SetFieldText("import-file", state=="import-invalid"
-            ? QString("E:/qt-ui/temp/missing.raw") : QString("E:/qt-ui/temp/600x1800x600.raw"));
+            ? TestDataPath("missing.raw") : TestDataPath("600x1800x600.raw"));
         if(state=="import-matrix8"){page->SetGroupExpanded("空间信息 · LPS",true);page->SetFieldText("import-direction","1 0 0\n0 1 0\n0 0");}
         if(state=="import-matrix-bad"){page->SetGroupExpanded("空间信息 · LPS",true);page->SetFieldText("import-direction","1 0 0\n0 1 0\n0 0 abc");}
         if(state=="import-matrix-nan"){page->SetGroupExpanded("空间信息 · LPS",true);page->SetFieldText("import-direction","1 0 0\n0 1 0\n0 0 NaN");}
@@ -3746,7 +3754,7 @@ bool TestWindow::ApplyState(const QString& state)
     if(state=="fix-csv-params"){
         auto* panel=GetModule("Surface");
         if(!panel)return false;
-        const auto path=QString("E:/qt-ui/temp/screenshots/modes/fix-posecsv/fix-csv-params.csv");
+        const auto path=TestDataPath("screenshots/modes/fix-posecsv/fix-csv-params.csv");
         QDir().mkpath(QFileInfo(path).absolutePath());
         QFile::remove(path);
         m_stateReady=false;
@@ -3762,7 +3770,7 @@ bool TestWindow::ApplyState(const QString& state)
     if(state=="fix-csv-records"){
         auto* panel=GetModule("Gap");
         if(!panel)return false;
-        const auto path=QString("E:/qt-ui/temp/screenshots/modes/fix-posecsv/fix-csv-records.csv");
+        const auto path=TestDataPath("screenshots/modes/fix-posecsv/fix-csv-records.csv");
         QDir().mkpath(QFileInfo(path).absolutePath());
         QFile::remove(path);
         m_stateReady=false;
@@ -3849,7 +3857,7 @@ bool TestWindow::ApplyState(const QString& state)
                         }
                         if(key=="fix-report-csv-results-params")
                             if(auto* check=m_resultsPage->findChild<QCheckBox*>("report-include-view"))check->setChecked(false);
-                        const auto dirPath=QString("E:/qt-ui/temp/screenshots/modes/fix-posecsv");
+                        const auto dirPath=TestDataPath("screenshots/modes/fix-posecsv");
                         QDir().mkpath(dirPath);
                         const auto exportPath=QString("%1/%2.%3").arg(dirPath).arg(key).arg(csv?"csv":"html");
                         QFile::remove(exportPath);
@@ -3864,7 +3872,7 @@ bool TestWindow::ApplyState(const QString& state)
                     || key=="fix-report-format-invalid"){
                     if(key=="report-export-no-source")
                         if(auto* check=m_resultsPage->findChild<QCheckBox*>("report-include-view"))check->setChecked(false);
-                    const auto dirPath=QString("E:/qt-ui/temp/screenshots/modes/mode5/export");
+                    const auto dirPath=TestDataPath("screenshots/modes/mode5/export");
                     QDir().mkpath(dirPath);
                     const auto path=key=="report-export"
                         ? QString("%1/report-%2x%3.html").arg(dirPath).arg(width()).arg(height())
