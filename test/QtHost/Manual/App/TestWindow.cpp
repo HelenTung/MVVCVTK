@@ -6927,6 +6927,31 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             logData("LEAK");
         }
         logData("END"); shot("L2");
+    } else if (chainId == "SW20") {
+        // 换源稳定性：裁剪结果 ↔ 原卷来回切换 20 次，每次后接一个 ROI 业务并核对业务源。
+        const auto originalLabel = [&] {
+            const auto session = GetSession();
+            const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+            if (!input) return QString("原卷");
+            const auto path = QString::fromStdString(input->metadata.source.uri);
+            return QFileInfo(path).completeBaseName();
+        }();
+        for (int i = 0; i < 20; ++i) {
+            cropOnce(i % 5 == 0 ? "Box" : (i % 5 == 1 ? "Sphere" : (i % 5 == 2 ? "Cylinder" : "Box")), i, 10 + i);
+            const bool toCrop = selectInput("裁切");
+            note(QString("SW20 SWITCH index=%1 to=crop ok=%2").arg(i).arg(toCrop ? 1 : 0));
+            roiOnce("Box", i % 5);
+            checkBusinessSource(QString("SW20-%1-crop").arg(i));
+            const bool toOriginal = !originalLabel.isEmpty() && selectInput(originalLabel);
+            note(QString("SW20 SWITCH index=%1 to=original ok=%2").arg(i).arg(toOriginal ? 1 : 0));
+            roiOnce("Box", i % 5);
+            checkBusinessSource(QString("SW20-%1-original").arg(i));
+            if (!toCrop || !toOriginal) {
+                note("SW20 RESULT status=fail reason=switch-missing");
+                break;
+            }
+        }
+        logData("END"); shot("SW20");
     } else {
         note("UNKNOWN CHAIN " + chainId);
     }
