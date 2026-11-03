@@ -2986,11 +2986,11 @@ DataStageStatus AppRuntime::StartDataStage(
         !stage.nextParams.volumeTransferFunction.colorNodes.empty();
     const bool hasOpacityTransfer =
         !stage.nextParams.volumeTransferFunction.opacityNodes.empty();
-    // 换源/新数据时要算出新数据的默认节点（提交后据此重置来源）；同一来源且
-    // 用户已修改过时保持用户节点，不重复计算。
-    const bool isSameSource = m_autoDisplayDefaults
-        && GetSameSource(m_autoDisplayDefaults->snapshot, snapshot);
-    if (m_viewState->GetTransferAuto() || !isSameSource) {
+    // 换源/新数据时要算出新数据的默认节点（提交后据此重置来源）；同一来源
+    // （含首次载入）保持现有来源：用户已修改过时不重复计算、也不覆盖。
+    const bool isNewSource = m_autoDisplayDefaults
+        && !GetSameSource(m_autoDisplayDefaults->snapshot, snapshot);
+    if (m_viewState->GetTransferAuto() || isNewSource) {
         const auto function = GetDefaultVolumeTransfer(snapshot);
         if (!function) return finish(DataStageStatus::Failed);
         stage.nextParams.volumeTransferFunction = *function;
