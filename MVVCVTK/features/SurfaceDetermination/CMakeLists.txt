@@ -7,6 +7,7 @@ set(MVVCVTK_SURFACE_SOURCES
     src/SurfaceSeedBuilder.h
     src/SurfaceSeedBuilder.cpp
     src/SurfaceEdgeTopology.h
+    src/SurfaceEdgeKey.h
     src/SurfaceCudaTypes.h
     src/SurfaceCudaCompute.h
     src/SurfaceCudaCompute.cpp

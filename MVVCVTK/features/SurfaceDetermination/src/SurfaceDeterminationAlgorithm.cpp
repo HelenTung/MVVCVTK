@@ -2,6 +2,7 @@
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceContracts.h"
 #include "SurfaceSeedBuilder.h"
+#include "SurfaceEdgeKey.h"
 #include "SurfaceHistogramEstimator.h"
 #include "SurfaceCpuSampling.h"
 #include "SurfaceEdgeTopology.h"
@@ -928,44 +929,123 @@ std::uint64_t GetEdgeKey(
 }
 
 
+// 64 位键的 LSD 基数排序；稳定排序，同键元素相对次序不影响后续聚合。
+// 仅在键数量足够大时启用，避免小分量为 65536 个桶付出固定清零代价。
+void SortPackedEdgeKeys(std::vector<std::uint64_t>& values,const SurfaceCancelCheck& cancelled)
+{
+    constexpr unsigned bits=16;
+    constexpr std::size_t bucketCount=std::size_t{1}<<bits;
+    constexpr std::uint64_t bucketMask=bucketCount-1;
+    if(values.size()<65536){
+        std::sort(values.begin(),values.end());
+        return;
+    }
+    std::vector<std::uint64_t> buffer(values.size());
+    std::vector<std::size_t> counts(bucketCount);
+    for(unsigned pass=0;pass<4;++pass){
+        const unsigned shift=pass*bits;
+        std::fill(counts.begin(),counts.end(),std::size_t{0});
+        for(std::size_t i=0;i<values.size();++i){
+            if((i&((std::size_t{1}<<20)-1))==0 && cancelled && cancelled())throw SurfaceCancelled{};
+            ++counts[(values[i]>>shift)&bucketMask];
+        }
+        std::size_t offset=0;
+        for(auto& count:counts){const auto size=count;count=offset;offset+=size;}
+        for(std::size_t i=0;i<values.size();++i){
+            if((i&((std::size_t{1}<<20)-1))==0 && cancelled && cancelled())throw SurfaceCancelled{};
+            buffer[counts[(values[i]>>shift)&bucketMask]++]=values[i];
+        }
+        values.swap(buffer);
+    }
+}
+
 template<class PointArray,class TriangleArray>
 TopologyMetrics GetTopologyMetrics(const PointArray& points,const TriangleArray& triangles,
                                    const SurfaceCancelCheck& cancelled={})
 {
     std::size_t cancellationBatch=0;
-    struct Edge final {std::uint64_t key=0;int direction=0;};
-    PagedArray<Edge> edges;
-    if(triangles.size()>edges.max_size()/3U)throw std::bad_alloc{};
-    edges.reserve(triangles.size()*3U);
     TopologyMetrics metrics;
-    for(const Triangle& triangle:triangles){
-        CheckCancellation(cancellationBatch,cancelled);
+    // 退化三角形只统计，不产生边；点编号越界时整条三角形跳过。
+    const auto accumulateTriangle=[&](const Triangle& triangle) {
         const auto& ids=triangle.vertices;
         if(ids[0]>=points.size() || ids[1]>=points.size() || ids[2]>=points.size()){
-            ++metrics.degenerateTriangleCount;metrics.isOrientationValid=false;continue;
+            ++metrics.degenerateTriangleCount;metrics.isOrientationValid=false;return false;
         }
         const Point3 edge01=Subtract(points[ids[1]],points[ids[0]]);
         const Point3 edge02=Subtract(points[ids[2]],points[ids[0]]);
         const double doubleArea=GetLength(Cross(edge01,edge02));
         if(!std::isfinite(doubleArea) || doubleArea<=geometryEpsilon)++metrics.degenerateTriangleCount;
         else metrics.signedVolume+=Dot(points[ids[0]],Cross(points[ids[1]],points[ids[2]]))/6.0;
-        for(std::size_t i=0;i<3;++i){
+        return true;
+    };
+    const auto checkpoint=[&]{if(cancelled && cancelled())throw SurfaceCancelled{};};
+    bool packedCompleted=false;
+    if(SurfaceEdgeKey::UsesPacked(points.size())) {
+        try {
+        // 每条无向边压成 8 字节：低位为 (min<<32|max)<<1，最低位保存方向（from<to 为 0，否则 1）。
+        // 聚合只看同一键的条数与方向总和，元素内部顺序不影响结果。
+        std::vector<std::uint64_t> edges;
+        if(triangles.size()>edges.max_size()/3U)throw std::bad_alloc{};
+        edges.reserve(triangles.size()*3U);
+        for(const Triangle& triangle:triangles){
             CheckCancellation(cancellationBatch,cancelled);
-            const auto from=ids[i],to=ids[(i+1)%3];
-            edges.push_back({GetEdgeKey(from,to),from<to?1:-1});
+            if(!accumulateTriangle(triangle))continue;
+            const auto& ids=triangle.vertices;
+            for(std::size_t i=0;i<3;++i){
+                CheckCancellation(cancellationBatch,cancelled);
+                const std::uint32_t from=ids[i],to=ids[(i+1)%3];
+                // 方向放在最低位，保证同一无向键的所有边在排序后相邻。
+                edges.push_back(SurfaceEdgeKey::Pack(from,to));
+            }
+        }
+        SortPackedEdgeKeys(edges,cancelled);
+        for(std::size_t first=0;first<edges.size();){
+            CheckCancellation(cancellationBatch,cancelled);
+            const auto key=SurfaceEdgeKey::UnpackKey(edges[first]);
+            auto end=first;std::int64_t direction=0;
+            while(end<edges.size() && SurfaceEdgeKey::UnpackKey(edges[end])==key){
+                CheckCancellation(cancellationBatch,cancelled);
+                direction+=SurfaceEdgeKey::UnpackDirection(edges[end]);++end;
+            }
+            const auto count=end-first;
+            if(count==1)++metrics.boundaryEdgeCount;
+            if(count>2){++metrics.nonManifoldEdgeCount;metrics.isOrientationValid=false;}
+            if(count==2 && direction!=0)metrics.isOrientationValid=false;
+            first=end;
+        }
+            packedCompleted=true;
+        } catch (const std::bad_alloc&) {
+            // 连续分配失败时回退到文件后备的 16 字节路径；度量从零重算，结果与打包路径一致。
+            metrics=TopologyMetrics{};
         }
     }
-    const auto checkpoint=[&]{if(cancelled && cancelled())throw SurfaceCancelled{};};
-    SortPagedArray(edges,[](const Edge& a,const Edge& b){return a.key<b.key || (a.key==b.key && a.direction<b.direction);},checkpoint);
-    for(std::size_t first=0;first<edges.size();){
-        CheckCancellation(cancellationBatch,cancelled);
-        auto end=first;std::int64_t direction=0;
-        while(end<edges.size() && edges[end].key==edges[first].key){CheckCancellation(cancellationBatch,cancelled);direction+=edges[end++].direction;}
-        const auto count=end-first;
-        if(count==1)++metrics.boundaryEdgeCount;
-        if(count>2){++metrics.nonManifoldEdgeCount;metrics.isOrientationValid=false;}
-        if(count==2 && direction!=0)metrics.isOrientationValid=false;
-        first=end;
+    if(!packedCompleted) {
+        struct Edge final {std::uint64_t key=0;int direction=0;};
+        PagedArray<Edge> edges;
+        if(triangles.size()>edges.max_size()/3U)throw std::bad_alloc{};
+        edges.reserve(triangles.size()*3U);
+        for(const Triangle& triangle:triangles){
+            CheckCancellation(cancellationBatch,cancelled);
+            if(!accumulateTriangle(triangle))continue;
+            const auto& ids=triangle.vertices;
+            for(std::size_t i=0;i<3;++i){
+                CheckCancellation(cancellationBatch,cancelled);
+                const auto from=ids[i],to=ids[(i+1)%3];
+                edges.push_back({GetEdgeKey(from,to),from<to?1:-1});
+            }
+        }
+        SortPagedArray(edges,[](const Edge& a,const Edge& b){return a.key<b.key || (a.key==b.key && a.direction<b.direction);},checkpoint,
+            64U*1024U*1024U);
+        for(std::size_t first=0;first<edges.size();){
+            CheckCancellation(cancellationBatch,cancelled);
+            auto end=first;std::int64_t direction=0;
+            while(end<edges.size() && edges[end].key==edges[first].key){CheckCancellation(cancellationBatch,cancelled);direction+=edges[end++].direction;}
+            const auto count=end-first;
+            if(count==1)++metrics.boundaryEdgeCount;
+            if(count>2){++metrics.nonManifoldEdgeCount;metrics.isOrientationValid=false;}
+            if(count==2 && direction!=0)metrics.isOrientationValid=false;
+            first=end;
+        }
     }
     if(metrics.degenerateTriangleCount)metrics.isOrientationValid=false;
     return metrics;
@@ -1002,14 +1082,10 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         MeshComponent component;
         component.sourcePointIds={components.pointIds.get(),components.pointIds->size(),ids.size()};
         component.minimumPointId=ids.front();
-        const bool hasAllPoints=ids.size()==points.size();
-        PagedArray<Point3> localPoints;
-        if(!hasAllPoints)localPoints.reserve(ids.size());
         for(std::size_t i=0;i<ids.size();++i){
             CheckCancellation(cancellationBatch,cancelled);
             const auto id=ids[i];localIds[id]=static_cast<std::uint32_t>(i);
             components.pointIds->push_back(id);
-            if(!hasAllPoints)localPoints.push_back(points[id]);
         }
         component.triangles={components.triangleStore.get(),components.triangleStore->size(),end-first};
         for(auto i=first;i<end;++i){
@@ -1018,15 +1094,42 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
             for(auto& id:triangle.vertices)id=localIds[id];
             components.triangleStore->push_back(triangle);
         }
-        component.topology=GetTopologyMetrics(hasAllPoints?points:localPoints,component.triangles,cancelled);
-        const auto& topology=component.topology;
-        component.isClosed=topology.boundaryEdgeCount==0 && topology.nonManifoldEdgeCount==0;
-        if(component.isClosed && voxelVolume>geometryEpsilon){
-            const double voxelCount=std::abs(topology.signedVolume)/voxelVolume;
-            if(std::isfinite(voxelCount) && voxelCount>=1.0)component.estimatedVoxelCount=voxelCount>=static_cast<double>(std::numeric_limits<long long>::max())?
-                std::numeric_limits<std::uint64_t>::max():static_cast<std::uint64_t>(std::llround(voxelCount));
-        }
         components.records.push_back(component);first=end;
+    }
+    // 拓扑度量按组件独立且只读输入/只写本组件：并行计算后按原顺序回填，结果与串行逐位一致。
+    if(!components.records.empty()){
+        const auto plan=GetCpuSamplingPlan();
+        const auto requested=std::max<unsigned>(1,std::min<unsigned>(plan.threadLimit,
+            static_cast<unsigned>(std::min<std::size_t>(components.records.size(),std::numeric_limits<unsigned>::max()))));
+        std::vector<TopologyMetrics> metrics(components.records.size());
+        const auto measure=[&](std::size_t position,unsigned){
+            auto& component=components.records[position];
+            if(component.sourcePointIds.size()==points.size()){
+                metrics[position]=GetTopologyMetrics(points,component.triangles,cancelled);
+                return;
+            }
+            std::vector<Point3> localPoints(component.sourcePointIds.size());
+            for(std::size_t i=0;i<component.sourcePointIds.size();++i)
+                localPoints[i]=points[component.sourcePointIds[i]];
+            metrics[position]=GetTopologyMetrics(localPoints,component.triangles,cancelled);
+        };
+        if(requested>1)
+            RunComponentJobs(0,components.records.size(),requested,cancelled,
+                [&](std::size_t position,unsigned worker){measure(position,worker);});
+        else
+            for(std::size_t position=0;position<components.records.size();++position)measure(position,0);
+        CheckCancellation(cancellationBatch,cancelled);
+        for(std::size_t position=0;position<components.records.size();++position){
+            auto& component=components.records[position];
+            component.topology=std::move(metrics[position]);
+            const auto& topology=component.topology;
+            component.isClosed=topology.boundaryEdgeCount==0 && topology.nonManifoldEdgeCount==0;
+            if(component.isClosed && voxelVolume>geometryEpsilon){
+                const double voxelCount=std::abs(topology.signedVolume)/voxelVolume;
+                if(std::isfinite(voxelCount) && voxelCount>=1.0)component.estimatedVoxelCount=voxelCount>=static_cast<double>(std::numeric_limits<long long>::max())?
+                    std::numeric_limits<std::uint64_t>::max():static_cast<std::uint64_t>(std::llround(voxelCount));
+            }
+        }
     }
     components.pointIds->ReleasePages();components.triangleStore->ReleasePages();components.records.ReleasePages();
     return components;

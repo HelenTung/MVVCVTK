@@ -3,6 +3,7 @@
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceSeedBuilder.h"
 #include "SurfaceEdgeTopology.h"
+#include "SurfaceEdgeKey.h"
 #include "SurfaceGpuFinalizer.h"
 #include "SurfaceBackendCost.h"
 #include "SurfaceMeasurementSerialization.h"
@@ -577,6 +578,47 @@ void TestSparseTopology(Checks &checks)
         "early local topology estimates still select the independently largest component");
 }
 
+void TestEdgeKeyLimit(Checks &checks)
+{
+    // 打包键要求点编号 < 2^31；上界处必须退回 16 字节键+方向路径。
+    checks.Get(SurfaceEdgeKey::UsesPacked(SurfaceEdgeKey::PackedPointLimit - 1),
+        "packed edge keys cover every id below 2^31");
+    checks.Get(!SurfaceEdgeKey::UsesPacked(SurfaceEdgeKey::PackedPointLimit),
+        "ids at 2^31 fall back to the wide edge path");
+    const auto high = static_cast<std::uint32_t>(SurfaceEdgeKey::PackedPointLimit - 2);
+    const auto lower = static_cast<std::uint32_t>(SurfaceEdgeKey::PackedPointLimit - 3);
+    const auto nearLimit = SurfaceEdgeKey::Pack(high, lower);
+    checks.Get(SurfaceEdgeKey::UnpackKey(nearLimit) == SurfaceEdgeKey::Key(high, lower) &&
+            SurfaceEdgeKey::UnpackKey(nearLimit) < (std::uint64_t{1} << 63U) &&
+            SurfaceEdgeKey::UnpackDirection(nearLimit) == -1 &&
+            SurfaceEdgeKey::UnpackDirection(SurfaceEdgeKey::Pack(lower, high)) == 1,
+        "max-id edge keeps bit 63 free and preserves direction");
+    // 打包分组与独立参考分组（键+有向边逐条聚合）在最大编号附近一致。
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> directed{
+        {high, lower}, {lower, high}, {high, lower}, {0, 1}, {1, 0}, {0, 1}, {lower, lower}, {high, 7}, {7, high}};
+    std::map<std::uint64_t, std::pair<std::size_t, std::int64_t>> reference;
+    for (const auto& edge : directed) {
+        ++reference[SurfaceEdgeKey::Key(edge.first, edge.second)].first;
+        reference[SurfaceEdgeKey::Key(edge.first, edge.second)].second += edge.first < edge.second ? 1 : -1;
+    }
+    std::vector<std::uint64_t> packed;
+    for (const auto& edge : directed) packed.push_back(SurfaceEdgeKey::Pack(edge.first, edge.second));
+    std::sort(packed.begin(), packed.end());
+    std::map<std::uint64_t, std::pair<std::size_t, std::int64_t>> grouped;
+    for (std::size_t first = 0; first < packed.size();) {
+        const auto key = SurfaceEdgeKey::UnpackKey(packed[first]);
+        std::int64_t direction = 0;
+        auto end = first;
+        while (end < packed.size() && SurfaceEdgeKey::UnpackKey(packed[end]) == key) {
+            direction += SurfaceEdgeKey::UnpackDirection(packed[end]);
+            ++end;
+        }
+        grouped[key] = {end - first, direction};
+        first = end;
+    }
+    checks.Get(grouped == reference, "packed grouping near the id limit matches the reference aggregation");
+}
+
 void TestBackendCostChoice(Checks &checks)
 {
     SurfaceBackendProbe probe{100,100,1000,1000,100,100,10,5,40};
@@ -923,6 +965,7 @@ int GetSurfaceOptimizationFailCount()
     TestEdgeAxes(checks); TestSortedTopology(checks); TestParallelSampling(checks);
     TestPointSupportRules(checks); TestManyComponents(checks); TestMaterialTriangleQuality(checks); TestComponentPool(checks);
     TestSingleRoiDistance(checks); TestDiagonalRoiSeedClip(checks); TestSparseTopology(checks);
+    TestEdgeKeyLimit(checks);
     TestGpuFinalizerOwnership(checks);
     TestBackendCostChoice(checks);
     TestBackendCalibrationCache(checks);
