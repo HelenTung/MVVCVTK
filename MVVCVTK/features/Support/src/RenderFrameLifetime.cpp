@@ -248,7 +248,10 @@ public:
             record->fence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
             if(!record->fence){record->complete=true;throw std::bad_alloc{};}
             record->resources=std::move(owned);record->callbacks=std::move(completions);
-            record->Observe();(void)record->Poll();
+            // 本帧的完成回调（会释放已提交帧的读取器/资源）必须晚于当前
+            // EndEvent 派发；刚登记的 fence 交给下一次 PollAll（下一帧或外部
+            // 轮询）完成，避免同一帧在结束回调里就释放仍在使用的读取器。
+            record->Observe();
         } catch(...) {
             if(SetCurrentContext(context,creation)) {
                 glFinish();
