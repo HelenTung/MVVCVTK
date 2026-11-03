@@ -1025,6 +1025,53 @@ void TestPreparationOwnership(int& failures)
 }
 } // namespace
 
+// 新来源加载期间用户再改传递函数：提交不得用新数据默认值覆盖这次编辑；
+// 未编辑时换源仍回到新数据的默认节点。
+void TestLoadTimeEditSurvivesNewSource(int& failures)
+{
+    auto data = std::make_shared<TestData>();
+    Check(SetBimodalSource(*data), "load-time edit source A publication", failures);
+    auto histogram = std::make_shared<HistogramConverter>();
+    RuntimeFixture fixture(data, histogram);
+    const auto sourceA = data->GetPrimaryImage();
+    Check(fixture.BeginCandidate(sourceA, 401)
+        && fixture.CommitCandidate(sourceA, 401),
+        "source A commits before the load-time edit case", failures);
+
+    Check(SetShiftedBimodalSource(*data),
+        "load-time edit source B publication", failures);
+    const auto sourceB = data->GetPrimaryImage();
+    const bool isBegan = fixture.BeginCandidate(sourceB, 402);
+    AppViewUpdate edit;
+    edit.volumeTransferFunction =
+        RuntimeFixture::MakeExplicitTransferFunction();
+    const bool isEdited = fixture.ports.app.view->SendViewUpdate(edit);
+    const bool isCommitted = isBegan
+        && fixture.CommitCandidate(sourceB, 402);
+    const auto editedState = fixture.ports.app.view->GetViewState();
+    const auto& editedNodes = editedState.volumeTransferFunction.opacityNodes;
+    Check(isBegan && isEdited && isCommitted
+        && !editedState.isTransferAuto
+        && editedNodes.size() == 2
+        && editedNodes[0].scalar == -900.0
+        && editedNodes[1].scalar == 1000.0,
+        "an explicit transfer function set while a new source loads survives its commit",
+        failures);
+
+    // 再换回来源 A 且加载期间不再编辑：应回到 A 的默认节点。
+    Check(SetBimodalSource(*data),
+        "load-time edit source A republish", failures);
+    const auto sourceA2 = data->GetPrimaryImage();
+    Check(fixture.BeginCandidate(sourceA2, 403)
+        && fixture.CommitCandidate(sourceA2, 403),
+        "source A recommits without a load-time edit", failures);
+    const auto resetState = fixture.ports.app.view->GetViewState();
+    Check(resetState.isTransferAuto
+        && resetState.volumeTransferFunction.opacityNodes.size() == 4,
+        "a new source without a load-time edit resets to its computed default",
+        failures);
+}
+
 int GetAutoDisplayDefaultsFailCount()
 {
     int failures = 0;
@@ -1038,5 +1085,6 @@ int GetAutoDisplayDefaultsFailCount()
     TestCancellationAndStop(failures);
     TestCancelledCacheRetry(failures);
     TestPreparationOwnership(failures);
+    TestLoadTimeEditSurvivesNewSource(failures);
     return failures;
 }
