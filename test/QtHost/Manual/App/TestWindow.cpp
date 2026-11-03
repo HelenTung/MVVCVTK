@@ -1979,7 +1979,9 @@ void TestWindow::RefreshObjects()
 void TestWindow::AppendLog(const QString& message,const QString& module)
 {
     if(m_log.fileName().isEmpty()) {
-        QDir directory(QCoreApplication::applicationDirPath());
+        const auto logDirOverride = qEnvironmentVariable("MVVCVTK_WORKBENCH_LOG_DIR");
+        QDir directory(logDirOverride.isEmpty() ? QCoreApplication::applicationDirPath() : logDirOverride);
+        if (!directory.exists()) directory.mkpath(".");
         const auto previous=directory.entryInfoList({"QtFeatureWorkbench-*.txt"},QDir::Files,QDir::Time);
         for(int i=7;i<previous.size();++i)QFile::remove(previous[i].absoluteFilePath());
         m_log.setFileName(directory.filePath("QtFeatureWorkbench-"+QLocale::c().toString(QDateTime::currentDateTime(),"yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+".txt"));
