@@ -2702,8 +2702,26 @@ void PrototypePage::SendCropConfirm()
     UpdateFooterState();
     auto finishGate = std::make_shared<CropRetryGate>();
     auto tryFinish = std::make_shared<std::function<void()>>();
-    *tryFinish = [this, finishGate, tryFinish] {
-        if (!m_panel || !m_cropPreviewReady) { m_cropConfirming = false; UpdateFooterState(); return; }
+    auto refreshTries = std::make_shared<int>(0);
+    *tryFinish = [this, finishGate, tryFinish, refreshTries] {
+        if (!m_panel) { m_cropConfirming = false; UpdateFooterState(); return; }
+        if (!m_cropPreviewReady) {
+            // 确认等待期间参数/换源刷新会清掉预览态（InvalidateCropStage）。若在这里
+            // 静默返回，确认链中断且 crop-build 永久不可用；重新预览后继续确认。
+            if (*refreshTries < 3) {
+                ++(*refreshTries);
+                if (!m_cropPreviewing) SendCropPreview();
+                ScheduleCropRetry(this, m_panel, finishGate, tryFinish, [this](qint64 waitedMs) {
+                    SetStatus(QString("确认期间预览已刷新，正在重新预览…（已等 %1 分钟）").arg(waitedMs / 60000), false);
+                });
+                return;
+            }
+            // 多次重预览仍不可用：显式失败，不留“无提示的永久禁用”。
+            m_cropConfirming = false;
+            UpdateFooterState();
+            SetStatus("裁切预览在确认期间失效，已停止自动确认；请重新预览后再提交。", true);
+            return;
+        }
         m_panel->SendAction("FinishEditing", {}, [this, finishGate, tryFinish](const QString& status, const QJsonObject& result) {
             std::cout<<"CROP confirm finish status="<<status.toStdString()
                      <<" message="<<result.value("message").toString().toStdString()<<std::endl;
