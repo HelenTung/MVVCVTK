@@ -89,7 +89,7 @@ int GetRoiControlPointWidgetFailures()
     if(first) {
         widget.StartGesture();
         first->InvokeEvent(vtkCommand::StartInteractionEvent);
-        const Point moved{dense.front()[0]+1,dense.front()[1],dense.front()[2]};
+        Point moved{dense.front()[0]+1,dense.front()[1],dense.front()[2]};
         first->GetHandleRepresentation()->SetWorldPosition(moved.data());
         first->InvokeEvent(vtkCommand::InteractionEvent);
         check(!moves.empty() && moves.back().first==0,"dense callback reports the real first index");
@@ -105,7 +105,7 @@ int GetRoiControlPointWidgetFailures()
     if(last) {
         moves.clear();
         last->InvokeEvent(vtkCommand::StartInteractionEvent);
-        const Point moved{dense.back()[0],dense.back()[1]+1,dense.back()[2]};
+        Point moved{dense.back()[0],dense.back()[1]+1,dense.back()[2]};
         last->GetHandleRepresentation()->SetWorldPosition(moved.data());
         last->InvokeEvent(vtkCommand::InteractionEvent);
         check(!moves.empty() && moves.back().first==299,"dense callback reports the real last index");
@@ -116,7 +116,7 @@ int GetRoiControlPointWidgetFailures()
     if(second) {
         moves.clear();
         second->InvokeEvent(vtkCommand::StartInteractionEvent);
-        const Point moved{dense[2][0],dense[2][1],dense[2][2]};
+        Point moved{dense[2][0],dense[2][1],dense[2][2]};
         second->GetHandleRepresentation()->SetWorldPosition(moved.data());
         second->InvokeEvent(vtkCommand::InteractionEvent);
         check(!moves.empty() && moves.back().first==2,"sampled handle reports its stride index");
@@ -130,7 +130,7 @@ int GetRoiControlPointWidgetFailures()
         widget.StartGesture();
         rejected->InvokeEvent(vtkCommand::StartInteractionEvent);
         const auto accepted=GetWorld(rejected);
-        const Point moved{accepted[0]+5,accepted[1],accepted[2]};
+        Point moved{accepted[0]+5,accepted[1],accepted[2]};
         rejected->GetHandleRepresentation()->SetWorldPosition(moved.data());
         rejected->InvokeEvent(vtkCommand::InteractionEvent);
         check(Near(GetWorld(rejected),accepted),"rejected move resets the handle");
@@ -144,7 +144,7 @@ int GetRoiControlPointWidgetFailures()
         const auto before=GetWorld(cancelled);
         widget.StartGesture();
         cancelled->InvokeEvent(vtkCommand::StartInteractionEvent);
-        const Point moved{before[0]+2,before[1],before[2]};
+        Point moved{before[0]+2,before[1],before[2]};
         cancelled->GetHandleRepresentation()->SetWorldPosition(moved.data());
         cancelled->InvokeEvent(vtkCommand::InteractionEvent);
         widget.CancelGesture();
