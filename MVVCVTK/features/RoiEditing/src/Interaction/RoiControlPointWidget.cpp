@@ -259,7 +259,11 @@ public:
         for(auto& handle:handles) {
             if(handle->visibleIndex==skipVisible || handle->controlIndex>=points.size())continue;
             const auto world=MapPoint(modelToWorld,points[handle->controlIndex]);
-            if(GetFinite(world))handle->representation->SetWorldPosition(world.data());
+            if(GetFinite(world))
+            {
+                double position[3]{world[0],world[1],world[2]};
+                handle->representation->SetWorldPosition(position);
+            }
         }
     }
 
