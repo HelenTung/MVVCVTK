@@ -1437,6 +1437,22 @@ void TestWindow::BuildSceneDock()
             });
             return;
         }
+        // 历史零件结果激活：切到指定 result-set，旧结果先隐藏；失败保留旧显示。
+        if(action=="ActivateResult"){
+            auto* part=GetModule("Part");
+            if(!part){ShowMessage(QStringLiteral("当前构建未启用零件模块。"));return;}
+            auto params=part->GetActionParameters("ActivateResult");
+            params["resultSet"]=values.value("resultSet");
+            part->SendAction("ActivateResult",params,[this,module,objectId](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION Part ActivateResult "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()
+                         <<" resultSet="<<result["resultSet"].toString().toStdString()
+                         <<" message="<<result["message"].toString().toStdString()<<'\n';
+                if(status!="Succeeded" && status!="SucceededWithDisplayFailure")
+                    ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("显示结果失败"):result["message"].toString());
+            });
+            return;
+        }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&patch.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){

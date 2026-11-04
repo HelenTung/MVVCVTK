@@ -541,8 +541,8 @@ int GetPartSceneFailCount()
         });
     const auto replacementResult = replacementPumped ? *replacement : std::nullopt;
     const auto replacementSnapshot = feature->GetPartSetSnapshot();
-    const auto* replacementPart = replacementSnapshot
-        ? GetPartByObject(*replacementSnapshot, firstObject) : nullptr;
+    const auto* replacementPart = replacementSnapshot && !replacementSnapshot->parts.empty()
+        ? &replacementSnapshot->parts.front() : nullptr;
     failureCount += GetCaseResult(replacementSnapshot
         && feature->SetPartState(oldTarget, PartStatePatch{}, replacementSnapshot->catalogRevision).status
             == PartMutationStatus::StaleReference,
@@ -552,15 +552,13 @@ int GetPartSceneFailCount()
             && replacementResult->status == PartResultStatus::Succeeded
             && mutatedSnapshot
             && replacementSnapshot
-            && replacementSnapshot->partSetId == firstSnapshot->partSetId
-            && replacementSnapshot->resultRevision
-                == firstSnapshot->resultRevision + 1
-            && replacementSnapshot->catalogRevision
-                == mutatedSnapshot->catalogRevision + 1
+            && replacementSnapshot->partSetId != firstSnapshot->partSetId
+            && replacementSnapshot->resultRevision == 1
+            && replacementSnapshot->catalogRevision == 1
             && replacementPart
-            && replacementPart->userState.name == *patch.name
-            && !replacementPart->presentation.isVisible,
-        "Exact replacement preserves PartSet and Part object identity") ? 0 : 1;
+            && replacementPart->userState.name.empty()
+            && replacementPart->presentation.isVisible,
+        "New Start publishes an independent PartSet") ? 0 : 1;
 
     {
         const auto beforeEdit = feature->GetState();
@@ -635,7 +633,7 @@ int GetPartSceneFailCount()
     failureCount += GetCaseResult(
         isStaleObserved
             && staleSnapshot
-            && staleSnapshot->partSetId == firstSnapshot->partSetId
+            && staleSnapshot->partSetId == replacementSnapshot->partSetId
             && staleSnapshot->isStale
             && staleMutation.status == PartMutationStatus::StaleReference
             && staleScene

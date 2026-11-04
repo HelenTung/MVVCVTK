@@ -207,6 +207,19 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
             {{"batchId", batchId}, {"isVisible", visible}, {"changed", changed}, {"failures", QJsonArray::fromStringList(failures)}});
     });
     panel->AttachAction("Catalog", {}, [panel, feature](auto id, const auto&) { panel->SetComplete(id, "Observed", GetCatalog(*feature)); }, TestPolicy::Read);
+    // 历史零件结果激活：只切换当前结果与显示，不新建/合并结果。
+    panel->AttachAction("ActivateResult", {{"resultSet", ""}}, [panel, feature](auto id, const auto& params) {
+        const auto ref = GetRef(params["resultSet"]);
+        const auto admission = feature->SendActivateResult(ref, [panel, id](PartSegmentationResult result) {
+            panel->SetComplete(id, result.status == PartResultStatus::Succeeded ? "Succeeded" : "Failed",
+                {{"resultSet", GetRefText(result.resultSet)}, {"labelMap", GetRefText(result.labelMap)},
+                 {"catalogRevision", QString::number(result.catalogRevision)},
+                 {"partCount", QString::number(result.partCount)},
+                 {"message", QString::fromStdString(result.message)}});
+        });
+        panel->SetAdmission(id, admission.status == PartAdmissionStatus::Accepted,
+            {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
+    }, TestPolicy::View);
     for (const auto& action : {QString("Highlight"), QString("ClearHighlight")}) {
         panel->AttachAction(action, {{"target", "selected"}}, [panel, feature, action](auto id, const auto& params) {
             const auto catalog = feature->GetPartSetSnapshot();

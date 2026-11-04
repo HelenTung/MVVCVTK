@@ -38,6 +38,11 @@ public:
     PartSegmentationAdmission SendRequest(
         PartSegmentationRequest request,
         PartSegmentationCallback onComplete = nullptr);
+    // 激活历史零件结果集并重建显示；同一时刻只显示一个结果，切换时先移除旧叠加层。
+    // 失败保持旧显示并回调失败；不改变 PartSegmentationRequest/枚举布局。
+    PartSegmentationAdmission SendActivateResult(
+        DataRevisionRef resultSet,
+        PartSegmentationCallback onComplete = nullptr);
     PartSegmentationState GetState() const;
     // owner thread：Accepted 后由 OnHostTick/owner dispatcher 恰好完成一次。
     // 计算只产生 PreviewReady；确认才发布正式标签和目录。拒绝不保留 callback。

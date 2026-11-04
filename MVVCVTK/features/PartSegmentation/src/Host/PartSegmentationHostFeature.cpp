@@ -266,6 +266,9 @@ public:
     PartSegmentationAdmission SendRequest(
         PartSegmentationRequest request,
         PartSegmentationCallback onComplete);
+    PartSegmentationAdmission ActivateResult(
+        DataRevisionRef resultSet,
+        PartSegmentationCallback onComplete);
     PartSegmentationState GetState() const;
     std::vector<FeatureOperationState> GetOperationStates() const;
     PartSegmentationAdmission SendEditRequest(PartEditRequest request,
@@ -828,15 +831,11 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendRequest(
         parameters << std::setprecision(std::numeric_limits<double>::max_digits10)
             << "threshold=" << params.threshold << ";minPartVoxels=" << params.minPartVoxels;
         auto canonicalParameters = parameters.str();
+        // 普通 Start 每次生成独立结果：不继承上次目录/PartSetId；重复运行是独立结果，
+        // 不再隐式延续。编辑/撤销路径仍由 SendEditRequest 携带 previous 保留身份。
         PartHistorySnapshot previous;
-        std::uint64_t expectedResultRevision = 0;
-        std::uint64_t expectedCatalogRevision = 0;
-        if (GetHistorySourceSame(source)) {
-            previous.labels = m_labelValues;
-            previous.catalog = m_catalogView;
-            expectedResultRevision = m_catalogView->resultRevision;
-            expectedCatalogRevision = m_catalogView->catalogRevision;
-        }
+        const std::uint64_t expectedResultRevision = 0;
+        const std::uint64_t expectedCatalogRevision = 0;
         const auto status = m_service->Start(
             source,
             params,
@@ -1218,6 +1217,194 @@ DataProvenance PartSegmentationHostFeature::Impl::BuildEditProvenance(const Part
     return result;
 }
 
+PartSegmentationAdmission PartSegmentationHostFeature::Impl::ActivateResult(
+    DataRevisionRef resultSet,
+    PartSegmentationCallback onComplete)
+{
+    PartSegmentationAdmission admission;
+    if (!m_isAttached || !GetIsOwnerThread() || m_isClosing
+        || !m_data || !m_service || !m_host) {
+        admission.status = PartAdmissionStatus::Unavailable;
+        return admission;
+    }
+    // 激活只切换显示/当前结果，不打断运行中的分割或候选确认。
+    if (m_service->GetIsBusy() || m_activeRequestId != 0 || m_editCandidate
+        || m_isPublishing.load(std::memory_order_acquire)) {
+        admission.status = PartAdmissionStatus::Busy;
+        return admission;
+    }
+    if (!GetDataRevisionRefValid(resultSet)) {
+        admission.status = PartAdmissionStatus::InvalidRequest;
+        return admission;
+    }
+    const auto graph = m_data->GetDataGraph();
+    const auto resultData = m_data->GetData(graph, resultSet);
+    const auto collection = resultData
+        ? std::dynamic_pointer_cast<const DataCollectionPayload>(resultData->payload)
+        : nullptr;
+    if (!resultData || resultData->type != partResultSetType || !collection) {
+        admission.status = PartAdmissionStatus::InvalidRequest;
+        return admission;
+    }
+    const auto item = [&](std::string_view role) -> std::optional<DataRevisionRef> {
+        for (const auto& entry : collection->GetItems())
+            if (std::string_view(entry.role) == role && GetDataRevisionRefValid(entry.data)) return entry.data;
+        return std::nullopt;
+    };
+    const auto labelRef = item("labels");
+    const auto tableRef = item("parts");
+    const auto catalogRef = item("catalog");
+    const auto labelData = labelRef ? m_data->GetData(graph, *labelRef) : DataSnapshot{};
+    const auto tableData = tableRef ? m_data->GetData(graph, *tableRef) : DataSnapshot{};
+    const auto catalogData = catalogRef ? m_data->GetData(graph, *catalogRef) : DataSnapshot{};
+    const auto labels = labelRef ? m_data->GetLabelMap(graph, *labelRef) : VtkLabelMapSnapshot{};
+    const auto* labelPayload = labelData
+        ? dynamic_cast<const LabelMap3DPayload*>(labelData->payload.get()) : nullptr;
+    const auto* catalogPayload = catalogData
+        ? dynamic_cast<const PartCatalogPayload*>(catalogData->payload.get()) : nullptr;
+    const auto catalog = catalogPayload ? catalogPayload->GetCatalog() : nullptr;
+    const auto source = m_data->GetPrimaryImage();
+    if (!labelData || labelData->type != DataTypes::labelMap3D
+        || !tableData || tableData->type != partTableType
+        || !catalogData || catalogData->type != partCatalogType
+        || !labels || !labels->data || !labels->labels
+        || !labelPayload || !labelPayload->GetLabels()
+        || !catalog || !GetPartSetIdValid(catalog->partSetId)
+        || !catalog->resultRevision || !catalog->catalogRevision
+        || !source || !source->data) {
+        admission.status = PartAdmissionStatus::InvalidRequest;
+        return admission;
+    }
+    // 只允许当前输入来源的结果；跨源历史结果不能直接叠加到当前视图。
+    bool sameSource = false;
+    for (const auto& input : resultData->inputs)
+        if (input.role == "source-volume" && input.source == source->data->self) {
+            sameSource = true;
+            break;
+        }
+    if (!sameSource) {
+        admission.status = PartAdmissionStatus::InvalidRequest;
+        return admission;
+    }
+    const auto requestId = GetNextRequestId();
+    admission.status = PartAdmissionStatus::Accepted;
+    admission.requestId = requestId;
+
+    const auto oldState = GetState();
+    const auto oldCatalog = m_catalogView;
+    const auto oldLabelValues = m_labelValues;
+    const auto oldActiveLabels = m_activeLabels;
+    const auto oldLabelImage = m_labelImage;
+    const auto oldSurfaceProduct = m_surfaceProduct;
+    const auto oldDisplayLabels = m_displayLabels;
+    const auto oldDisplayResultSet = m_displayResultSet;
+    const auto oldBinding = GetResultBinding(graph);
+    const auto oldSnapshot = m_publicSnapshot;
+    const auto oldResultOperation = m_resultOperation;
+    const auto oldResultBinding = m_resultBinding;
+    const auto oldActiveViews = m_activeViews;
+    const auto restoreOld = [&] {
+        m_catalogView = oldCatalog;
+        m_labelValues = oldLabelValues;
+        m_activeLabels = oldActiveLabels;
+        m_labelImage = oldLabelImage;
+        m_surfaceProduct = oldSurfaceProduct;
+        m_displayLabels = oldDisplayLabels;
+        m_displayResultSet = oldDisplayResultSet;
+        m_resultOperation = oldResultOperation;
+        m_resultBinding = oldResultBinding;
+        m_activeViews = oldActiveViews;
+        SetPublishedState(oldState, oldSnapshot);
+        if (oldState.isOverlayVisible) (void)SetDisplay(GetNextRequestId());
+    };
+
+    auto next = oldState;
+    next.resultSet = resultSet;
+    next.labelMap = *labelRef;
+    next.partTable = *tableRef;
+    next.sourceRevision = source->data->self;
+    next.partSetId = catalog->partSetId;
+    next.resultRevision = catalog->resultRevision;
+    next.catalogRevision = catalog->catalogRevision;
+    next.partCount = catalog->partsByLabel.size() > 0
+        ? catalog->partsByLabel.size() - 1U : 0;
+    next.status = PartSegmentationStatus::Succeeded;
+    next.failureReason = PartFailureReason::None;
+    next.requestId = requestId;
+    next.progress = 1.0;
+    next.isOverlayVisible = true;
+    next.isDisplayPreparing = true;
+    next.isDisplayReady = false;
+    next.displayPartCount = 0;
+    next.isDisplayPartial = false;
+    auto snapshot = BuildPartSetSnapshot(*catalog, source->data->self, false);
+    if (!snapshot) {
+        admission.status = PartAdmissionStatus::InvalidRequest;
+        return admission;
+    }
+    // 首次激活尚未建立视图时，用默认目标视图重建显示。
+    auto activeViews = m_activeViews;
+    if (activeViews.empty()) activeViews = GetTargetViews(m_config.defaultStart.targetViews);
+    if (activeViews.empty()) {
+        admission.status = PartAdmissionStatus::InvalidRequest;
+        return admission;
+    }
+
+    // 先隐藏旧结果，保证同一时刻只有一个叠加层；失败时恢复旧显示。
+    m_service->StopSurface();
+    m_surfaceRequestId = 0;
+    m_pendingSurfacePartIds.clear();
+    (void)RemoveDisplay();
+    DataTransaction bindingCommit;
+    bindingCommit.bindings.push_back({std::string(partResultBinding),
+        oldBinding ? oldBinding->revision : 0, true,
+        oldBinding ? oldBinding->target : std::optional<DataRevisionRef>{},
+        std::optional<DataRevisionRef>{resultSet}});
+    if (m_data->SetDataCommit(std::move(bindingCommit)).status != DataCommitStatus::Succeeded) {
+        restoreOld();
+        if (onComplete) onComplete(BuildResult(oldState, requestId,
+            PartResultStatus::Failed, PartFailureReason::RevisionConflict,
+            oldState.partCount, "Part result binding changed before activation."));
+        return admission;
+    }
+    m_catalogView = catalog;
+    m_labelValues = labelPayload->GetLabels();
+    m_activeLabels = labels;
+    m_labelImage = labels->labels;
+    m_surfaceProduct.reset();
+    m_surfaceCatalogRevision = 0;
+    m_activeSource = source;
+    m_activeViews = activeViews;
+    m_resultBinding = DataBinding{std::string(partResultBinding), resultSet,
+        oldBinding ? oldBinding->revision + 1 : 1};
+    m_operation = {};
+    m_operation.operation = {std::string(featureId), m_host->GetAttachmentId(), requestId};
+    m_operation.stateRevision = 1;
+    m_operation.status = FeatureRunStatus::Succeeded;
+    m_operation.progress = 1.0;
+    m_operation.inputs = {{"source-volume", source->data->self}, {"labels", *labelRef},
+        {"parts", *tableRef}, {"catalog", *catalogRef}, {"result-set", resultSet}};
+    m_resultOperation = m_operation;
+    SetPublishedState(next, snapshot);
+    if (!SetDisplay(requestId)) {
+        // 显示失败：恢复旧结果与旧绑定目标，保持旧显示可用。
+        DataTransaction rollback;
+        rollback.bindings.push_back({std::string(partResultBinding),
+            oldBinding ? oldBinding->revision + 1 : 0, true,
+            std::optional<DataRevisionRef>{resultSet},
+            oldBinding ? oldBinding->target : std::optional<DataRevisionRef>{}});
+        (void)m_data->SetDataCommit(std::move(rollback));
+        restoreOld();
+        if (onComplete) onComplete(BuildResult(oldState, requestId,
+            PartResultStatus::Failed, PartFailureReason::DisplayFailed,
+            oldState.partCount, "Part result activated but display failed; previous display kept."));
+        return admission;
+    }
+    if (onComplete) onComplete(BuildResult(next, requestId,
+        PartResultStatus::Succeeded, PartFailureReason::None,
+        next.partCount, "Part result activated."));
+    return admission;
+}
 PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendEditRequest(
     PartEditRequest request, PartSegmentationCallback onComplete)
 {
@@ -2696,6 +2883,16 @@ PartSegmentationAdmission PartSegmentationHostFeature::SendRequest(
     return m_impl
         ? m_impl->SendRequest(
             std::move(request), std::move(onComplete))
+        : PartSegmentationAdmission{
+            PartAdmissionStatus::Unavailable, 0 };
+}
+PartSegmentationAdmission PartSegmentationHostFeature::SendActivateResult(
+    DataRevisionRef resultSet,
+    PartSegmentationCallback onComplete)
+{
+    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
+    return m_impl
+        ? m_impl->ActivateResult(resultSet, std::move(onComplete))
         : PartSegmentationAdmission{
             PartAdmissionStatus::Unavailable, 0 };
 }

@@ -220,6 +220,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const auto kind=node["kind"].toString();
             const auto text = action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
                 : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
+                : action=="ActivateResult" && (kind=="labels" || kind=="result") ? QStringLiteral("显示此结果")
                 : GetActionText(module,action);
             menu.addAction(text,this,[this,id=node["id"].toString(),action] {
                 SendObjectAction(id,action);
@@ -378,6 +379,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
                 actions.append("UnloadResult");
             }
+            if(labelResult || partResult) actions.append("ActivateResult");
             QJsonObject unloadPatch{{"graphRevision",ref}};
             if(labelResult || partResult){
                 // 结果节点删除会先释放长期保留，并把依赖占用者原样带回界面。
@@ -385,7 +387,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 unloadPatch["isResult"]=true;
             }
             QJsonObject patches{{"GraphInfo",target},{"UseData",target},{"KeepResult",target},
-                {"ReleaseResult",target},{"UnloadResult",unloadPatch}};
+                {"ReleaseResult",target},{"UnloadResult",unloadPatch},
+                {"ActivateResult",QJsonObject{{"resultSet",ref}}}};
             QJsonObject node{{"id","published:"+ref},{"title",title+" "+QString::number(++groupOrdinals[category])},
                 {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":partResult?"result":"labels"},
                 {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"已发布结果":"标签目录"},{"ref",ref},{"module","Data"},

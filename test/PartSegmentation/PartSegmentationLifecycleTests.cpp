@@ -1617,10 +1617,10 @@ int GetPartLifecycleFailCount()
                 && replaceResult->status == PartResultStatus::Succeeded
                 && restored.failureReason == PartFailureReason::DisplayFailed
                 && restored.status == PartSegmentationStatus::Succeeded
-                && restored.resultRevision == 2
-                && restored.catalogRevision == 2
+                && restored.resultRevision == 1
+                && restored.catalogRevision == 1
                 && restoredSnapshot && restoredSnapshot != firstSnapshot
-                && restoredSnapshot->partSetId == firstSnapshot->partSetId
+                && restoredSnapshot->partSetId != firstSnapshot->partSetId
                 && restored.resultSet != firstResultSet
                 && GetDataRevisionRefValid(restored.labelMap)
                 && restoredLabel == firstLabel
@@ -1688,15 +1688,11 @@ int GetPartLifecycleFailCount()
             next.status == PartAdmissionStatus::Accepted
                 && didCommitNext && nextResult
                 && nextResult->status == PartResultStatus::Succeeded
-                && nextResult->resultRevision == 3
+                && nextResult->resultRevision == 1
                 && nextSnapshot
                 && nextSnapshot != firstSnapshot
-                && nextSnapshot->partSetId == firstSnapshot->partSetId
-                && nextSnapshot->catalogRevision == 3
-                && nextSnapshot->parts[0].binding.object.objectId
-                    == firstSnapshot->parts[0].binding.object.objectId
-                && nextSnapshot->parts[1].binding.object.objectId
-                    == firstSnapshot->parts[1].binding.object.objectId
+                && nextSnapshot->partSetId != firstSnapshot->partSetId
+                && nextSnapshot->catalogRevision == 1
                 && nextResult->resultSet != restored.resultSet
                 && nextLabel != nullptr
                 && GetDataRevisionRefValid(nextResult->partTable),
@@ -1885,13 +1881,13 @@ int GetPartLifecycleFailCount()
                 && replacement.status == PartAdmissionStatus::Accepted
                 && busyMutation.status == PartMutationStatus::Busy
                 && didReplace && replacementResult && replacedSnapshot
-                && replacedSnapshot->resultRevision == 2
-                && replacedSnapshot->catalogRevision == 5
-                && replacedSnapshot->parts[0].userState.name
-                    == "retained name"
-                && replacedSnapshot->parts[0].userState.isReviewed
-                && replacedSnapshot->parts[1].presentation.isSelected,
-            "Exact continuation retains state and rejects concurrent mutation")
+                && replacedSnapshot->partSetId != firstSnapshot->partSetId
+                && replacedSnapshot->resultRevision == 1
+                && replacedSnapshot->catalogRevision == 1
+                && replacedSnapshot->parts[0].userState.name.empty()
+                && !replacedSnapshot->parts[0].userState.isReviewed
+                && !replacedSnapshot->parts[1].presentation.isSelected,
+            "Independent Start replaces the PartSet and rejects concurrent mutation")
             ? 0 : 1;
 
         test.data->SetPrimaryImage(BuildImage(8));
