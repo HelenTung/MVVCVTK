@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <utility>
 #include <QAction>
@@ -91,7 +92,9 @@
 #include <QVBoxLayout>
 #include <QWidgetAction>
 #include <QVTKOpenGLNativeWidget.h>
+#include <vtkActor.h>
 #include <vtkCamera.h>
+#include <vtkProperty.h>
 #include <vtkImageProperty.h>
 #include <vtkImageSlice.h>
 #include <vtkMatrix4x4.h>
@@ -2486,6 +2489,38 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
         surface->Observe();
         return surface->GetObservedState().value(QStringLiteral("hasPreview")).toBool();
     };
+    // 从渲染器回读 actor 实际颜色，按 "r,g,b*数量" 汇总；不打印期望常量。
+    const auto readColors = [this] {
+        std::map<std::string, int> counts;
+        for (const auto& view : m_views) {
+            if (!view.window || !view.window->GetRenderers()) continue;
+            auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
+            auto* props = renderer ? renderer->GetViewProps() : nullptr;
+            if (!props) continue;
+            for (int index = 0; index < props->GetNumberOfItems(); ++index) {
+                auto* actor = vtkActor::SafeDownCast(props->GetItemAsObject(index));
+                if (!actor || !actor->GetProperty()) continue;
+                double color[3] = {0.0, 0.0, 0.0};
+                actor->GetProperty()->GetColor(color);
+                char key[48];
+                std::snprintf(key, sizeof(key), "%.2f,%.2f,%.2f", color[0], color[1], color[2]);
+                ++counts[key];
+            }
+        }
+        std::string text;
+        for (const auto& item : counts) {
+            if (!text.empty()) text += ";";
+            text += item.first + "*" + std::to_string(item.second);
+        }
+        return text;
+    };
+    const auto colorCount = [&readColors](const char* key) {
+        const auto text = readColors();
+        const std::string prefix = std::string(key) + "*";
+        const auto at = text.find(prefix);
+        if (at == std::string::npos) return 0;
+        return std::atoi(text.c_str() + at + prefix.size());
+    };
     const auto waitFor = [](const std::function<bool()>& predicate, int maxMs) {
         QElapsedTimer timer; timer.start();
         while (timer.elapsed() < maxMs) {
@@ -2506,6 +2541,9 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     std::cout << "SURFACEMODE case=enter expected_preview=1 expected_actors_gt=" << baseActors
               << " actual_preview=" << (previewActive() ? 1 : 0) << " actual_actors=" << actors()
               << " pending=" << (surface->GetHasPending() ? 1 : 0)
+              << " preview_slice_yellow=" << colorCount("1.00,1.00,0.00")
+              << " preview_mesh_cyan=" << colorCount("0.15,0.85,1.00")
+              << " colors=" << readColors()
               << " ok=" << (entered ? 1 : 0) << '\n';
     capture(QStringLiteral("01-enter-preview.png"));
     if (auto* manual = page->findChild<QAbstractButton*>(QStringLiteral("surface-source-manual")))
@@ -2516,16 +2554,30 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
         page->SetFieldText(QStringLiteral("surface-iso"), value);
         EmitEditingFinished(iso);
     };
+    const int beforeRapid = m_surfacePreviewSendCount;
     setIso(QStringLiteral("15000"));
     setIso(QStringLiteral("16000"));
     setIso(QStringLiteral("17000"));
+    const bool rapidStarted = waitFor([&] { return m_surfacePreviewSendCount > beforeRapid; }, 5000);
     waitFor([&] { return previewActive() && !surface->GetHasPending(); }, 180000);
     surface->Observe();
     const auto rapidState = surface->GetObservedState();
+    const auto rapidParams = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"));
+    const auto rapidParamIso = rapidParams.value(QStringLiteral("initialIsoValue"));
+    const int rapidRequests = m_surfacePreviewSendCount - beforeRapid;
+    const bool rapidParamOk = rapidParamIso.isDouble()
+        && std::abs(rapidParamIso.toDouble() - 17000.0) < 1e-6;
+    // 防抖只保留最后阈值：允许“在途一次 + 最后阈值一次”，多于 2 次即失去防抖意义。
+    const bool rapidOk = rapidStarted && previewActive() && rapidRequests <= 2 && rapidParamOk;
     std::cout << "SURFACEMODE case=rapid expected=one_preview_last_threshold"
               << " actual_preview=" << (previewActive() ? 1 : 0) << " actual_actors=" << actors()
-              << " requests=" << m_surfacePreviewSendCount
-              << " iso=" << rapidState.value(QStringLiteral("isoEstimate")).toObject().value(QStringLiteral("iso")).toDouble()
+              << " requests=" << rapidRequests << " rapidStarted=" << (rapidStarted ? 1 : 0)
+              << " paramIso=" << (rapidParamIso.isDouble() ? std::to_string(rapidParamIso.toDouble()) : std::string("<none>"))
+              << " paramOk=" << (rapidParamOk ? 1 : 0)
+              << " manual=" << (manual && manual->isChecked() ? 1 : 0)
+              << " isoText=" << (iso ? iso->text().toStdString() : std::string("<none>"))
+              << " isoEstimate=" << rapidState.value(QStringLiteral("isoEstimate")).toObject().value(QStringLiteral("iso")).toDouble()
+              << " ok=" << (rapidOk ? 1 : 0)
               << '\n';
     capture(QStringLiteral("02-rapid-threshold.png"));
     const int beforeSwitchActors = actors();
@@ -2543,6 +2595,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
               << " actual_preview=" << (previewActive() ? 1 : 0) << " actual_actors=" << actors()
               << " pending=" << (surface->GetHasPending() ? 1 : 0)
               << " late=" << (noLate ? 0 : 1)
+              << " colors=" << readColors()
               << " ok=" << (clearedOnSwitch && noLate ? 1 : 0) << '\n';
     capture(QStringLiteral("03-switch-during-preview.png"));
     ShowPage(QStringLiteral("surface"));
@@ -2569,14 +2622,43 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
                   << " okay=" << (enteredAgain ? 1 : 0) << '\n';
     }
     capture(QStringLiteral("05-repeat.png"));
-    surface->SendAction(QStringLiteral("GlobalAutomatic"), {});
-    waitSettled(240000);
+    surface->SendAction(QStringLiteral("ClearPreview"), {});
+    waitSettled(60000);
+    QString determineStatus;
+    // 走页脚真实入口“生成表面”，让页内参数装配与人工点击一致；
+    // 直接调 panel->SendAction 会绕过 PrototypePage::Collect，退化为无参数请求。
+    const auto determineParams = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"));
+    const auto determineIso = determineParams.value(QStringLiteral("initialIsoValue"));
+    auto* runButton = page->findChild<QAbstractButton*>(QStringLiteral("surface-run"));
+    std::cout << "SURFACEMODE case=determine-input"
+              << " button=" << (runButton ? 1 : 0)
+              << " paramIso=" << (determineIso.isDouble() ? std::to_string(determineIso.toDouble()) : std::string("<none>"))
+              << " paramRange=" << (determineParams.value(QStringLiteral("materialRange")).isArray() ? 1 : 0)
+              << '\n';
+    if (runButton) runButton->click();
+    else surface->SendAction(QStringLiteral("GlobalAutomatic"), {},
+        [&determineStatus](const QString& status, const QJsonObject&) { determineStatus = status; });
+    waitFor([&] {
+        surface->Observe();
+        return surface->GetObservedState().value(QStringLiteral("hasResult")).toBool()
+            && !surface->GetHasPending();
+    }, 240000);
+    waitSettled(60000);
     surface->Observe();
     const auto observed = surface->GetObservedState();
+    const int formalMesh = colorCount("0.78,0.78,0.79");
+    const int formalSlice = colorCount("1.00,0.96,0.75");
+    const bool hasResult = observed.value(QStringLiteral("hasResult")).toBool();
+    const bool determineOk = hasResult && formalMesh > 0 && formalSlice > 0
+        && !previewActive() && !surface->GetHasPending();
     std::cout << "SURFACEMODE case=determine expected=formal_mesh_unchanged_2d_contour_changed"
               << " actual_preview=" << (previewActive() ? 1 : 0) << " actors=" << actors()
-              << " mesh_color=0.78,0.78,0.79 contour_color=1.00,0.96,0.75"
-              << " stage=" << observed.value(QStringLiteral("stage")).toInt() << '\n';
+              << " formal_mesh_actors=" << formalMesh << " formal_slice_actors=" << formalSlice
+              << " colors=" << readColors()
+              << " status=" << determineStatus.toStdString()
+              << " hasResult=" << (hasResult ? 1 : 0)
+              << " stage=" << observed.value(QStringLiteral("stage")).toInt()
+              << " ok=" << (determineOk ? 1 : 0) << '\n';
     capture(QStringLiteral("06-formal-surface.png"));
     std::cout << "SURFACEMODE result cleared_on_switch=" << (clearedOnSwitch ? 1 : 0)
               << " preview_requests=" << m_surfacePreviewSendCount << '\n';
