@@ -5751,6 +5751,36 @@ bool TestWindow::ApplyState(const QString& state)
         });
         return true;
     }
+    if(state=="f8-tier-matrix"){
+        std::cout<<"F1_HOOK_READY state=f8-tier-matrix"<<std::endl;
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                std::cout<<"MATRIX_FAIL group=roi-tier action=open reason=no-data"<<std::endl;m_stateReady=true;return;
+            }
+            ShowPage("roi"); F1F8Pump(800);
+            const auto tierChecked=[this]{
+                QStringList out;for(auto* b:findChildren<QAbstractButton*>()){const auto n=b->objectName();
+                    if(b->isCheckable()&&n.startsWith("roi-tier-")&&b->isChecked()) out<<n.mid(QString("roi-tier-").size());}
+                return out.join('|');};
+            const auto familyVisible=[this]{
+                int count=0;for(auto* b:findChildren<QAbstractButton*>()){const auto n=b->objectName();
+                    if(b->isCheckable()&&n.startsWith("roi-family-")&&b->isVisible()) ++count;}
+                return count;};
+            const auto click=[this](const QString& id){auto* b=findChild<QAbstractButton*>(id);if(!b)return false;b->click();F1F8Pump(250);return true;};
+            const auto report=[&](const char* step){
+                std::cout<<"ROI_TIER step="<<step<<" checked="<<tierChecked().toStdString()
+                         <<" familyVisible="<<familyVisible()<<std::endl;};
+            report("initial");
+            click("roi-tier-basic"); report("cancel-basic");
+            click("roi-tier-intermediate"); report("enter-intermediate");
+            click("roi-tier-expert"); report("switch-expert");
+            click("roi-tier-expert"); report("cancel-expert");
+            click("roi-tier-basic"); report("restore-basic");
+            m_stateReady=true;
+        });
+        return true;
+    }
     if(state=="f8-part-tool-matrix"){
         std::cout<<"F1_HOOK_READY state=f8-part-tool-matrix"<<std::endl;
         if(!HasActiveData()){
