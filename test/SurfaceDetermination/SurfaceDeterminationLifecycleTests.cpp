@@ -405,6 +405,34 @@ void TestSuccessVisibilityAndClear(Checks& checks)
             && shown->resultRevision == snapshot->resultRevision,
         "display changes preserve revision and parameter fingerprint");
 
+    // 图层开关只改 actor；必须同时发场景增量，让已经绘制过的视图重绘。
+    const auto hasActiveViewDelta = [&] {
+        return testHost.host->lastDelta.hasDisplayUpdate
+            && std::find(testHost.host->lastDelta.viewIds.begin(),
+                testHost.host->lastDelta.viewIds.end(), "primary")
+                != testHost.host->lastDelta.viewIds.end();
+    };
+    const auto sceneStart = testHost.host->sceneCount;
+    SurfaceDeterminationRequest hide3d;
+    hide3d = SurfaceVisibilityRequest{};
+    std::get<SurfaceVisibilityRequest>(hide3d).is3DVisible = false;
+    checks.Get(feature->SendRequest(hide3d).status == SurfaceAdmissionStatus::Accepted,
+        "3D layer toggle is accepted");
+    checks.Get(testHost.host->sceneCount > sceneStart && hasActiveViewDelta(),
+        "3D layer toggle requests a redraw for the active view");
+    SurfaceDeterminationRequest show3d = hide3d;
+    std::get<SurfaceVisibilityRequest>(show3d).is3DVisible = true;
+    checks.Get(feature->SendRequest(show3d).status == SurfaceAdmissionStatus::Accepted,
+        "3D layer restore is accepted");
+    const auto sliceSceneStart = testHost.host->sceneCount;
+    SurfaceDeterminationRequest hideSlice;
+    hideSlice = SurfaceVisibilityRequest{};
+    std::get<SurfaceVisibilityRequest>(hideSlice).isSliceVisible = false;
+    checks.Get(feature->SendRequest(hideSlice).status == SurfaceAdmissionStatus::Accepted,
+        "slice layer toggle is accepted");
+    checks.Get(testHost.host->sceneCount > sliceSceneStart && hasActiveViewDelta(),
+        "slice layer toggle requests a redraw for the active view");
+
     SurfaceDeterminationRequest clear;
     clear = SurfaceClearRequest{};
     checks.Get(

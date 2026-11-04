@@ -1529,12 +1529,11 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
     if (layerChanged) {
         // 只切 actor 可见性：不重建 5.8M 点叠加，也不重新准备显示几何。
         ApplyLayerVisibility();
-        if (m_host) {
-            (void)m_host->SetActiveViews(GetViewIds(m_activeViews));
-            (void)m_host->SendWorkAvailable();
-        }
+        if (m_host) (void)m_host->SetActiveViews(GetViewIds(m_activeViews));
         m_isDisplayPending = false;
-        return true;
+        // 图层开关同样属于可见性写入：必须发场景增量让目标视图重绘，
+        // 否则 actor 已隐藏但画面仍是上一帧。
+        return SendDisplayDelta();
     }
     m_isDisplayPending = !SetDisplayProjection();
     return !m_isDisplayPending;
