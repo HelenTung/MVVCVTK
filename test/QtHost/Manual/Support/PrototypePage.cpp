@@ -3626,10 +3626,14 @@ void PrototypePage::SyncSurfaceParametersToPanel()
 {
     if (!m_panel || m_spec.id != "surface") return;
     try {
-        // Collect 只收集可见字段，自动估计时不会把手动值带回来；
-        // SetParameters 以动作默认值为底，因此切回自动会恢复 auto 语义。
-        m_panel->SetParameters(QStringLiteral("GlobalAutomatic"),
-            Collect(QStringLiteral("GlobalAutomatic"), true));
+        auto params = Collect(QStringLiteral("GlobalAutomatic"), true);
+        // 切回自动估计时必须显式清空手动值：Collect 以面板当前参数为底，
+        // 否则隐藏字段的旧手动 ISO/灰度会一直留在草稿里。
+        if (m_values.value(QStringLiteral("surface-source")).toString() != QStringLiteral("manual")) {
+            params[QStringLiteral("initialIsoValue")] = QJsonValue();
+            params[QStringLiteral("materialRange")] = QJsonValue();
+        }
+        m_panel->SetParameters(QStringLiteral("GlobalAutomatic"), params);
     } catch (const std::exception&) {
         // 参数尚未合法时不阻塞输入，页脚提交仍会做完整校验。
     }
