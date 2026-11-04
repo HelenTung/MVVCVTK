@@ -1896,7 +1896,21 @@ void StartCandidateParams(int& failureCount)
         }
         return bottleOpacity.back().opacity;
     };
-    const bool hasBottleMaterial = capture->setCount > oldBottleCount
+    // 提交阶段按完整值域回退，后台稳健值域完成后迟到替换（见 Host.AutoDisplayDefaults）。
+    // 这里走真实发布/完成事务并驱动 owner tick，验证最终默认传递函数仍让瓶体材料可见。
+    const bool isBottlePublished = ports.dataStage
+        && ports.dataStage->SetViewStage(bottleSnapshot, 4);
+    if (isBottlePublished) ports.dataStage->SetDataStageComplete(4);
+    const auto bottleDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (isBottlePublished
+        && (opacityAt(5000.0) <= 0.5 || opacityAt(0.0) >= 1e-9)
+        && std::chrono::steady_clock::now() < bottleDeadline) {
+        (void)ports.interaction.update->SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool hasBottleMaterial = isBottlePublished
+        && capture->setCount > oldBottleCount
         && opacityAt(5000.0) > 0.5
         && opacityAt(0.0) < 1e-9;
     const bool isBottleCleared = ports.dataStage
