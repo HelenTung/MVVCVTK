@@ -1293,6 +1293,12 @@ void TestWindow::BuildSceneDock()
                 active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();
                 if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);
             }
+        }else if(module=="Surface"&&action=="SurfaceProperties"){
+            // 对象树通用兜底只填参数不执行；表面属性是只读界面动作，必须显式发送。
+            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
             // 只填参数不发送会让分组在下次刷新时原样回来。
