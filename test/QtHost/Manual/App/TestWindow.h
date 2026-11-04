@@ -86,6 +86,8 @@ public:
     void RunChainCombo(const QString& outputDir, const QString& chainId);
     // 真实数据表面结果删除：测定→删除→等待 Released，输出目录/内存/修订状态与截图。
     void RunSurfaceDeleteProbe(const QString& outputDir);
+    // 反向探针：先真实生成壁厚派生，再删除表面，断言被阻止且节点保留；alignment 需夹具，未启用。
+    void RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode);
     // 测试钩子：逐形状保存 ROI（含特殊形状修复验证）。
     void RunRoiShapes(const QString& outputDir);
     // 测试钩子：零件/孔隙批次收纳证据（分割、两次拆分、显隐耗时、重命名、截图）。

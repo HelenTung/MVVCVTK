@@ -7732,6 +7732,138 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     flush();
     std::cout<<"SURFACEDELETE_PROBE_DONE pass="<<(deleted&&released?1:0)<<'\n';
 }
+void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode)
+{
+    QDir dir(outputDir);
+    const bool isDirReady=!outputDir.isEmpty() && QDir().mkpath(outputDir);
+    QStringList lines;
+    const auto note=[&](const QString& text){
+        lines.append(text);
+        std::cout<<"SURFACEDELETE_PROBE "<<text.toStdString()<<'\n';
+    };
+    const auto pump=[](int ms){
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}
+    };
+    const auto flush=[&]{
+        QFile file(dir.filePath("surface-delete-negative.log"));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");stream<<lines.join('\n')<<'\n';
+        }
+    };
+    const auto shot=[&](const QString& name){
+        pump(300);const auto path=dir.filePath(name+".png");
+        note(QString("SHOT %1 saved=%2").arg(name).arg(grab().save(path)?1:0));
+    };
+    const auto finish=[&](int pass){
+        flush();
+        std::cout<<"SURFACEDELETE_PROBE_DONE mode=negative pass="<<pass<<'\n';
+    };
+    note(QString("START mode=%1 dir=%2 mkdir=%3 data=%4")
+        .arg(mode).arg(outputDir).arg(isDirReady?1:0).arg(HasActiveData()?1:0));
+    if(mode!="wall" && mode!="alignment"){
+        note("RESULT status=fail reason=unknown-mode");finish(0);return;
+    }
+    if(mode=="alignment"){
+        // 对齐派生需要名义参考/配方夹具；本轮没有可自动生成的有效夹具，明确不冒充通过。
+        note("RESULT status=unsupported reason=alignment-fixture-unavailable");finish(0);return;
+    }
+    if(!isDirReady){note("RESULT status=fail reason=evidence-dir-unwritable");finish(0);return;}
+    if(!HasActiveData()){note("RESULT status=fail reason=no-data");finish(0);return;}
+    // 1. 真实生成零件标签；限制最小体素数，避免整卷产生海量目录。
+    auto* part=GetModule("Part");
+    if(!part||!part->GetActions().contains("Start")){
+        note("RESULT status=fail reason=no-part");finish(0);return;
+    }
+    auto partParams=part->GetActionParameters("Start");
+    partParams["minPartVoxels"]=QStringLiteral("1000");
+    part->SendAction("Start",partParams);
+    bool partReady=false;
+    QElapsedTimer partWait;partWait.start();
+    while(partWait.elapsed()<1800000){
+        pump(300);part->Observe(false);
+        if(part->GetObservedState().value("hasCurrentParts").toBool()){partReady=true;break;}
+        if(!part->GetHasPending() && partWait.elapsed()>5000)break;
+    }
+    note(QString("PART ready=%1 pending=%2 feedback=%3")
+        .arg(partReady?1:0).arg(part->GetHasPending()?1:0).arg(GetFeedback()));
+    if(!partReady){note("RESULT status=fail reason=part-result-missing");finish(0);return;}
+    // 2. 真实生成正式测量表面。
+    auto* surface=GetModule("Surface");
+    if(!surface||!surface->GetActions().contains("GlobalAutomatic")){
+        note("RESULT status=fail reason=no-surface");finish(0);return;
+    }
+    surface->SendAction("GlobalAutomatic",surface->GetActionParameters("GlobalAutomatic"));
+    QString mesh;int stage=-1;
+    QElapsedTimer surfaceWait;surfaceWait.start();
+    while(surfaceWait.elapsed()<1800000){
+        pump(200);surface->Observe(false);
+        const auto state=surface->GetObservedState();
+        mesh=state.value("mesh").toString();stage=state.value("stage").toInt(-1);
+        if(!mesh.isEmpty() && stage==7)break;
+        if(stage==8 || stage==10)break;
+    }
+    if(mesh.isEmpty() || stage!=7){
+        note(QString("RESULT status=fail reason=surface-stage-%1").arg(stage));finish(0);return;
+    }
+    surface->Observe(false);
+    const auto surfaceState=surface->GetObservedState();
+    const auto generation=surfaceState.value("generation").toString();
+    // 3. 用同一表面与零件标签真实生成壁厚派生结果。
+    auto* wall=GetModule("Wall");
+    if(!wall||!wall->GetActions().contains("Start")){
+        note("RESULT status=fail reason=no-wall");finish(0);return;
+    }
+    auto wallParams=wall->GetActionParameters("Start");
+    wallParams["maxDistance"]=2.0;
+    wall->SendAction("Start",wallParams);
+    bool wallReady=false;
+    QElapsedTimer wallWait;wallWait.start();
+    while(wallWait.elapsed()<1800000){
+        pump(300);wall->Observe(false);
+        const auto state=wall->GetObservedState();
+        if(state.value("hasResult").toBool() || state.value("hasReadableResult").toBool()){wallReady=true;break;}
+        if(!wall->GetHasPending() && wallWait.elapsed()>5000)break;
+    }
+    note(QString("WALL ready=%1 pending=%2 feedback=%3")
+        .arg(wallReady?1:0).arg(wall->GetHasPending()?1:0).arg(GetFeedback()));
+    if(!wallReady){note("RESULT status=fail reason=wall-result-missing");finish(0);return;}
+    // 4. 从同一表面节点执行删除；应被派生依赖阻止并保留节点。
+    QJsonObject before;
+    if(m_workflow.getResultLifetime){
+        try{before=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    }
+    const auto scope=before.value("scope").toString();
+    note(QString("BEFORE mesh=%1 generation=%2 scope=%3 memory=%4")
+        .arg(mesh).arg(generation).arg(scope).arg(GetDeleteMemoryText()));
+    note("BEFORE_LIFETIME "+GetDeleteJsonText(before));
+    shot("negative-before");
+    DeleteSurfaceResult(surface,QJsonObject{{"graphRevision",mesh}},"published:"+mesh,true);
+    pump(2500);
+    surface->Observe(false);
+    const auto afterState=surface->GetObservedState();
+    QJsonObject after;
+    if(m_workflow.getResultLifetime){
+        try{after=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    }
+    QJsonObject afterScope;
+    if(m_workflow.getScopeLifetime && !scope.isEmpty())afterScope=m_workflow.getScopeLifetime(scope);
+    const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    bool present=false;
+    for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==mesh){present=true;break;}
+    const bool retained=present && after.value("exists").toBool()
+        && afterState.value("mesh").toString()==mesh;
+    note(QString("AFTER catalogPresent=%1 treeMesh=%2 revisionExists=%3 scopeStatus=%4 memory=%5")
+        .arg(present?1:0).arg(afterState.value("mesh").toString())
+        .arg(after.value("exists").toBool()?1:0)
+        .arg(afterScope.value("lifetime").toObject().value("status").toInt(-1))
+        .arg(GetDeleteMemoryText()));
+    note("AFTER_REVISION "+GetDeleteJsonText(after));
+    note("AFTER_SCOPE "+GetDeleteJsonText(afterScope));
+    note(QString("RESULT status=%1").arg(retained?"pass":"fail"));
+    shot("negative-after");
+    finish(retained?1:0);
+}
 void TestWindow::RunRoiShapes(const QString& outputDir)
 {
     QDir dir(outputDir);
