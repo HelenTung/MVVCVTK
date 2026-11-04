@@ -79,6 +79,7 @@ public:
     bool WaitModalAutoAnswerResolved(int timeoutMs = 10500);
     bool FinalizeModalAutoAnswer(const QString& context);
     bool GetModalAutoAnswerResult(QString& title, QString& answer) const;
+    QString GetModalText() const { return m_modalText; }
     // 测试钩子：在已加载数据上顺序执行显示开关，记录每次提交与稳定耗时并写出 JSON。
     // 动作格式见 ApplyPerfAction：state:/page:/layout:/view:/check:/text:/mode:/button:/action:/slice:。
     void RunPerfSweep(const QString& outputPath, const QStringList& actions);
@@ -330,6 +331,8 @@ private:
     int m_graySavedHeight = 0;
     bool m_rawActivating = false;
     bool m_stateReady = true;
+    // F1 钩子：Part Remove 自动提交成功的时间戳，用于测 Commit 回调→树刷新时延。
+    qint64 m_f1CommitMs = 0;
     QMenu* m_statePopup = nullptr;
     bool m_layoutReady = false;
     int m_panelWidth = 0;
@@ -397,6 +400,7 @@ private:
     QTimer* m_modalWatchdog = nullptr;
     QString m_modalContext;
     QString m_modalTitle;
+    QString m_modalText;
     QString m_modalAnswer;
     bool m_modalSeen = false;
     bool m_modalAnswered = false;

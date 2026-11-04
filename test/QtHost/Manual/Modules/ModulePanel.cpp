@@ -1099,6 +1099,13 @@ std::uint64_t ModulePanel::SendAction(const QString& name, const QJsonObject& pa
     catch (const std::exception& error) { SetComplete(id, "InvalidInput", {{"message", QString::fromUtf8(error.what())}}); return id; }
     if (!reason.isEmpty()) { SetComplete(id, "Rejected", {{"message", reason}}); return id; }
     if (!m_context.workflow.StartOperation(id, entry.policy, entry.exitTools, m_name)) {
+        const auto busy=m_context.workflow.GetBusyOperation();
+        const auto record=busy?m_context.records.GetRecord(busy):QJsonObject{};
+        std::cout<<"ACTION_REJECT module="<<m_name.toStdString()<<" action="<<name.toStdString()
+                 <<" busy="<<QString::number(busy).toStdString()
+                 <<" busyModule="<<record["module"].toString().toStdString()
+                 <<" busyAction="<<record["action"].toString().toStdString()
+                 <<" closing="<<(m_context.workflow.GetIsClosing()?1:0)<<std::endl;
         SetComplete(id, "Rejected", {{"message", "正在关闭、计算占用或交互尚未收口"}});
         return id;
     }

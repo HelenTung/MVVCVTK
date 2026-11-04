@@ -543,9 +543,29 @@ int GetPartSceneFailCount()
     const auto replacementSnapshot = feature->GetPartSetSnapshot();
     const auto* replacementPart = replacementSnapshot && !replacementSnapshot->parts.empty()
         ? &replacementSnapshot->parts.front() : nullptr;
+    const auto staleResult = replacementSnapshot
+        ? feature->SetPartState(oldTarget, PartStatePatch{}, replacementSnapshot->catalogRevision)
+        : PartMutationResult{};
+    std::cerr << "DIAG replacement admission=" << static_cast<int>(replacementAdmission.status)
+              << " result=" << (replacementResult ? static_cast<int>(replacementResult->status) : -1)
+              << " failure=" << (replacementResult ? static_cast<int>(replacementResult->failureReason) : -1)
+              << " message=\"" << (replacementResult ? replacementResult->message : std::string("<none>")) << "\""
+              << " snapshot=" << (replacementSnapshot ? 1 : 0);
+    if (replacementSnapshot) {
+        std::cerr << " set=" << replacementSnapshot->partSetId.high << ":" << replacementSnapshot->partSetId.low
+                  << " rev=" << replacementSnapshot->resultRevision
+                  << " cat=" << replacementSnapshot->catalogRevision
+                  << " parts=" << replacementSnapshot->parts.size();
+    }
+    std::cerr << " firstSet=" << firstSnapshot->partSetId.high << ":" << firstSnapshot->partSetId.low
+              << " firstRev=" << firstSnapshot->resultRevision
+              << " staleStatus=" << static_cast<int>(staleResult.status)
+              << " stateRev=" << feature->GetState().resultRevision
+              << " stateCat=" << feature->GetState().catalogRevision
+              << " overlay=" << (feature->GetState().isOverlayVisible ? 1 : 0)
+              << " failure=" << static_cast<int>(feature->GetState().failureReason) << '\n';
     failureCount += GetCaseResult(replacementSnapshot
-        && feature->SetPartState(oldTarget, PartStatePatch{}, replacementSnapshot->catalogRevision).status
-            == PartMutationStatus::StaleReference,
+        && staleResult.status == PartMutationStatus::StaleReference,
         "Semantic target from result A cannot mutate replacement B with the same stable object") ? 0 : 1;
     failureCount += GetCaseResult(
         replacementResult

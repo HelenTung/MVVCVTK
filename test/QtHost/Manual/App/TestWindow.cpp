@@ -1329,6 +1329,24 @@ void TestWindow::BuildSceneDock()
     m_browsers=new QStackedWidget(this);m_browsers->setObjectName("browserStack");m_browsers->hide();
     m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel,Qt::LeftDockWidgetArea);
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
+        // 历史结果激活由 Part 模块承载；结果节点挂在 Data 模块下，Data 动作表不含
+        // ActivateResult，必须在模块动作早退检查之前分流。
+        if(action=="ActivateResult"){
+            auto* part=GetModule("Part");
+            if(!part){ShowMessage(QStringLiteral("当前构建未启用零件模块。"));return;}
+            const auto objectId=patch.value("$objectId").toString();
+            auto params=part->GetActionParameters("ActivateResult");
+            params["resultSet"]=patch.value("resultSet");
+            part->SendAction("ActivateResult",params,[this,module,objectId](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION Part ActivateResult "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()
+                         <<" resultSet="<<result["resultSet"].toString().toStdString()
+                         <<" message="<<result["message"].toString().toStdString()<<'\n';
+                if(status!="Succeeded" && status!="SucceededWithDisplayFailure")
+                    ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("显示结果失败"):result["message"].toString());
+            });
+            return;
+        }
         auto* page=GetModule(module);
         auto values=patch;const auto objectId=values.take("$objectId").toString();
         // 表面结果删除由测试宿主编排：预检 → 取消保留 → 停止使用 → 兜底图级卸载。
@@ -1370,7 +1388,37 @@ void TestWindow::BuildSceneDock()
                     ShowMessage("切换当前数据失败，未卸载原数据。");
                     return;
                 }
-                sendUnload();
+                // 切源后显示/观察仍可能占用 workflow；等真正空闲再卸载，避免自己刚切源就被 Busy 拒绝。
+                auto* timer=new QTimer(this);timer->setInterval(100);
+                auto idleSince=std::make_shared<QElapsedTimer>();idleSince->start();
+                auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+                connect(timer,&QTimer::timeout,this,[this,timer,idleSince,elapsed,switchTo,sendUnload]() mutable {
+                    const auto busy=m_workflow.GetBusyOperation();
+                    const auto session=GetSession();
+                    const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+                    const auto current=input?GetRefText(input->dataRevision):QString();
+                    // Host 卸载要求输入与主视图都不再指向前一份数据；
+                    // UseData 回执不等于渲染侧已切完，必须等 primary-3d 的 dataRevision 同步。
+                    QString viewRef;
+                    if(session) if(const auto view=session->GetRenderViewState({"primary-3d"})) viewRef=GetRefText(view->dataRevision);
+                    const bool ready=busy==0 && current==switchTo && viewRef==switchTo;
+                    if(!ready) idleSince->restart();
+                    if(ready && idleSince->elapsed()>=300){
+                        timer->stop();timer->deleteLater();sendUnload();return;
+                    }
+                    if(elapsed->elapsed()>=30000){
+                        // 不再超时强发：Busy/切换未收口时卸载必被拒；打印占用源与输入/视图供定位。
+                        const auto record=busy?m_records.GetRecord(busy):QJsonObject{};
+                        std::cout<<"CLOSE_IDLE_TIMEOUT busy="<<QString::number(busy).toStdString()
+                                 <<" module="<<record["module"].toString().toStdString()
+                                 <<" action="<<record["action"].toString().toStdString()
+                                 <<" current="<<current.toStdString()
+                                 <<" view="<<viewRef.toStdString()
+                                 <<" switchTo="<<switchTo.toStdString()<<std::endl;
+                        timer->stop();timer->deleteLater();
+                    }
+                });
+                timer->start();
             });
             return;
         }
@@ -1425,6 +1473,8 @@ void TestWindow::BuildSceneDock()
                     auto commit=page->GetActionParameters("Commit");
                     commit["previewId"]=result["previewId"].toString().isEmpty()?QStringLiteral("current"):result["previewId"];
                     page->SendAction("Commit",commit,[this,module,objectId](const QString& commitStatus,const QJsonObject& commitResult){
+                        if(commitStatus=="Succeeded" || commitStatus=="SucceededWithDisplayFailure")
+                            m_f1CommitMs=QDateTime::currentMSecsSinceEpoch();
                         std::cout<<"OBJECTACTION "<<module.toStdString()<<" Commit "<<objectId.toStdString()
                                  <<" status="<<commitStatus.toStdString()<<" message="<<commitResult["message"].toString().toStdString()<<'\n';
                         if(commitStatus!="Succeeded" && commitStatus!="SucceededWithDisplayFailure")
@@ -1437,20 +1487,13 @@ void TestWindow::BuildSceneDock()
             });
             return;
         }
-        // 历史零件结果激活：切到指定 result-set，旧结果先隐藏；失败保留旧显示。
-        if(action=="ActivateResult"){
-            auto* part=GetModule("Part");
-            if(!part){ShowMessage(QStringLiteral("当前构建未启用零件模块。"));return;}
-            auto params=part->GetActionParameters("ActivateResult");
-            params["resultSet"]=values.value("resultSet");
-            part->SendAction("ActivateResult",params,[this,module,objectId](const QString& status,const QJsonObject& result){
-                std::cout<<"OBJECTACTION Part ActivateResult "<<objectId.toStdString()
-                         <<" status="<<status.toStdString()
-                         <<" resultSet="<<result["resultSet"].toString().toStdString()
-                         <<" message="<<result["message"].toString().toStdString()<<'\n';
-                if(status!="Succeeded" && status!="SucceededWithDisplayFailure")
-                    ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("显示结果失败"):result["message"].toString());
-            });
+        // 零件高亮/编辑目标：必须进入 Part 模块处理器，不能只改参数草稿。
+        if(module=="Part" && (action=="Highlight"||action=="ClearHighlight"||action=="EditSelected")){
+            auto params=page->GetActionParameters(action);
+            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
             return;
         }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&patch.contains("isVisible"))){
@@ -3274,6 +3317,7 @@ void TestWindow::ArmModalAutoAnswer(const QString& context)
     }
     m_modalContext = context;
     m_modalTitle.clear();
+    m_modalText.clear();
     m_modalAnswer.clear();
     m_modalSeen = false;
     m_modalAnswered = false;
@@ -3289,6 +3333,7 @@ void TestWindow::ArmModalAutoAnswer(const QString& context)
         if (box) {
             m_modalSeen = true;
             m_modalTitle = box->windowTitle();
+            m_modalText = box->text();
             QAbstractButton* target = box->button(QMessageBox::Yes);
             if (!target) target = box->button(QMessageBox::Ok);
             if (!target)
@@ -3365,9 +3410,103 @@ bool TestWindow::GetModalAutoAnswerResult(QString& title, QString& answer) const
     answer = m_modalAnswer;
     return m_modalSeen && m_modalAnswered;
 }
+namespace {
+void F1F8Pump(int milliseconds)
+{
+    QElapsedTimer timer; timer.start();
+    while (timer.elapsed() < milliseconds) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(10);
+    }
+}
+bool F1F8Wait(const std::function<bool()>& predicate, int timeoutMs)
+{
+    QElapsedTimer timer; timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        if (predicate()) return true;
+        F1F8Pump(50);
+    }
+    return predicate();
+}
+QTreeWidgetItem* F1F8FindItem(QTreeWidget* tree, const std::function<bool(const QJsonObject&)>& predicate)
+{
+    if (!tree) return nullptr;
+    QTreeWidgetItem* found = nullptr;
+    std::function<void(QTreeWidgetItem*)> walk = [&](QTreeWidgetItem* item) {
+        if (!item || found) return;
+        if (predicate(item->data(0, Qt::UserRole).toJsonObject())) { found = item; return; }
+        for (int index = 0; index < item->childCount() && !found; ++index) walk(item->child(index));
+    };
+    for (int index = 0; index < tree->topLevelItemCount() && !found; ++index) walk(tree->topLevelItem(index));
+    return found;
+}
+bool F1F8TriggerMenu(TestWindow* window, QTreeWidget* tree, QTreeWidgetItem* item,
+    const QString& actionText, const QString& modalContext)
+{
+    if (!window || !tree || !item) return false;
+    for (auto* parent = item->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+    tree->setCurrentItem(item); tree->scrollToItem(item); F1F8Pump(200);
+    const QPoint local = tree->visualItemRect(item).center();
+    const QPoint global = tree->viewport()->mapToGlobal(local);
+    if (!modalContext.isEmpty()) window->ArmModalAutoAnswer(modalContext);
+    auto clicked = std::make_shared<bool>(false);
+    QTimer::singleShot(300, window, [actionText, clicked] {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!menu) return;
+        for (auto* action : menu->actions()) {
+            if (action->text() != actionText) continue;
+            const QPoint actionLocal = menu->actionGeometry(action).center();
+            const QPoint actionGlobal = menu->mapToGlobal(actionLocal);
+            QMouseEvent press(QEvent::MouseButtonPress, actionLocal, actionGlobal,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, actionLocal, actionGlobal,
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &release);
+            *clicked = true;
+            return;
+        }
+        menu->hide();
+    });
+    QCoreApplication::postEvent(tree->viewport(),
+        new QContextMenuEvent(QContextMenuEvent::Mouse, local, global));
+    F1F8Pump(1800);
+    if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) menu->hide();
+    bool answered = true;
+    if (!modalContext.isEmpty()) {
+        window->WaitModalAutoAnswerResolved(10500);
+        answered = window->FinalizeModalAutoAnswer(modalContext);
+    }
+    std::cout << "F1F8_MENU text=" << actionText.toStdString()
+              << " clicked=" << (*clicked ? 1 : 0)
+              << " modal=" << (answered ? 1 : 0) << '\n';
+    return *clicked;
+}
+bool F1F8RunPartStart(TestWindow* window, int minVoxels, int threshold, const QString& previousResultSet, int timeoutMs)
+{
+    auto* part = window ? window->GetModule("Part") : nullptr;
+    if (!part) return false;
+    auto params = part->GetActionParameters("Start");
+    params["minPartVoxels"] = QString::number(minVoxels);
+    if (threshold >= 0) params["threshold"] = threshold;
+    part->SendAction("Start", params);
+    return F1F8Wait([part, previousResultSet] {
+        const auto state = part->GetObservedState();
+        const auto resultSet = state["resultSet"].toString();
+        return state["hasCurrentParts"].toBool() && state["partCount"].toInt() > 0
+            && !resultSet.isEmpty()
+            && (previousResultSet.isEmpty() || resultSet != previousResultSet);
+    }, timeoutMs);
+}
+}
+
 bool TestWindow::ApplyState(const QString& state)
 {
     if(state.isEmpty())return true;
+    // 主程序只把 fix-/roi- 等前缀视为长状态；F1/F8 钩子用 fix- 前缀进入 420 s 等待，
+    // 实际逻辑仍按 f1-/f8- 名称分派，避免截图早于异步分割完成。
+    if(state.startsWith("fix-f1-") || state.startsWith("fix-f8-"))
+        return ApplyState(state.mid(QString("fix-").size()));
     // 菜单弹层需要前台焦点，否则 QMenu 会在截图前自动关闭。
     if(state.contains("-menu")){activateWindow();QCoreApplication::processEvents();}
     m_statePopup=nullptr;m_stateSubmenu=nullptr;m_stateReady=true;
@@ -4863,6 +5002,442 @@ bool TestWindow::ApplyState(const QString& state)
         return true;
     }
     if(state.startsWith("active-view-")){SetActiveView(state.mid(QString("active-view-").size()).toInt());return true;}
+    if(state=="f1-delete-label-result"){
+        std::cout<<"F1_HOOK_READY state=f1-delete-label-result"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            F1F8Pump(300);
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            auto* part=GetModule("Part");
+            if(!tree||!part){std::cout<<"F1_HOOK_FAIL no-part-or-tree"<<std::endl;m_stateReady=true;return;}
+            if(!F1F8RunPartStart(this,100,10000,QString(),240000)){
+                std::cout<<"F1_HOOK_FAIL start1"<<std::endl;m_stateReady=true;return;
+            }
+            const auto first=part->GetObservedState()["labelMap"].toString();
+            const auto firstResultSet=part->GetObservedState()["resultSet"].toString();
+            if(!F1F8RunPartStart(this,50,10000,firstResultSet,240000)){
+                std::cout<<"F1_HOOK_FAIL start2"<<std::endl;m_stateReady=true;return;
+            }
+            part->Observe(); F1F8Pump(1500);
+            const auto second=part->GetObservedState()["labelMap"].toString();
+            auto* item=F1F8FindItem(tree,[first](const QJsonObject& node){
+                return node["kind"].toString()=="labels" && node["ref"].toString()==first;});
+            const bool ok=F1F8TriggerMenu(this,tree,item,QStringLiteral("删除结果"),QStringLiteral("f1-delete-label-result"));
+            std::cout<<"F1_HOOK_RESULT state=f1-delete-label-result first="<<first.toStdString()
+                     <<" second="<<second.toStdString()<<" delete="<<(ok?1:0)<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="f1-delete-part-result"){
+        std::cout<<"F1_HOOK_READY state=f1-delete-part-result"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            F1F8Pump(300);
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            auto* part=GetModule("Part");
+            if(!tree||!part){std::cout<<"F1_HOOK_FAIL no-part-or-tree"<<std::endl;m_stateReady=true;return;}
+            if(!F1F8RunPartStart(this,100,-1,QString(),240000)){
+                std::cout<<"F1_HOOK_FAIL start1"<<std::endl;m_stateReady=true;return;
+            }
+            const auto first=part->GetObservedState()["resultSet"].toString();
+            if(!F1F8RunPartStart(this,50,-1,first,240000)){
+                std::cout<<"F1_HOOK_FAIL start2"<<std::endl;m_stateReady=true;return;
+            }
+            part->Observe(); F1F8Pump(1500);
+            auto* resultItem=F1F8FindItem(tree,[first](const QJsonObject& node){
+                return node["kind"].toString()=="result" && node["ref"].toString()==first;});
+            const bool resultOk=F1F8TriggerMenu(this,tree,resultItem,QStringLiteral("删除结果"),QStringLiteral("f1-delete-part-result"));
+            F1F8Pump(800);
+            auto* partItem=F1F8FindItem(tree,[](const QJsonObject& node){
+                return node["id"].toString().startsWith("part:") && node["actions"].toArray().contains("Remove");});
+            const int beforeCount=part->GetObservedState()["partCount"].toInt();
+            m_f1CommitMs=0;
+            const bool partOk=F1F8TriggerMenu(this,tree,partItem,QStringLiteral("删除零件"),QStringLiteral("f1-delete-part"));
+            // 只测 Commit 成功回调到树刷新完成（编辑候选消失且零件数减一）的真实耗时。
+            const auto hasCandidate=[tree]{
+                return F1F8FindItem(tree,[](const QJsonObject& node){
+                    return node["id"].toString().startsWith("edit-preview:");})!=nullptr;
+            };
+            qint64 treeMs=0; int afterCount=beforeCount;
+            for(int poll=0;poll<400 && treeMs==0;++poll){
+                F1F8Pump(50);
+                afterCount=part->GetObservedState()["partCount"].toInt();
+                if(m_f1CommitMs!=0 && !hasCandidate() && afterCount<beforeCount)
+                    treeMs=QDateTime::currentMSecsSinceEpoch();
+            }
+            std::cout<<"F1_SETTLE commitMs="<<m_f1CommitMs<<" treeMs="<<treeMs
+                     <<" deltaMs="<<(treeMs&&m_f1CommitMs?treeMs-m_f1CommitMs:-1)
+                     <<" before="<<beforeCount<<" after="<<afterCount
+                     <<" candidate="<<(hasCandidate()?1:0)<<std::endl;
+            std::cout<<"F1_HOOK_RESULT state=f1-delete-part-result resultDelete="<<(resultOk?1:0)
+                     <<" partDelete="<<(partOk?1:0)<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="f1-activate-history"){
+        std::cout<<"F1_HOOK_READY state=f1-activate-history"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            F1F8Pump(300);
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            auto* part=GetModule("Part");
+            if(!tree||!part){std::cout<<"F1_HOOK_FAIL no-part-or-tree"<<std::endl;m_stateReady=true;return;}
+            if(!F1F8RunPartStart(this,100,-1,QString(),240000)){
+                std::cout<<"F1_HOOK_FAIL start1"<<std::endl;m_stateReady=true;return;
+            }
+            const auto first=part->GetObservedState()["resultSet"].toString();
+            if(!F1F8RunPartStart(this,50,-1,first,240000)){
+                std::cout<<"F1_HOOK_FAIL start2"<<std::endl;m_stateReady=true;return;
+            }
+            part->Observe(); F1F8Pump(1500);
+            const auto second=part->GetObservedState()["resultSet"].toString();
+            auto* firstItem=F1F8FindItem(tree,[first](const QJsonObject& node){
+                return node["kind"].toString()=="result" && node["ref"].toString()==first;});
+            auto* secondItem=F1F8FindItem(tree,[second](const QJsonObject& node){
+                return node["kind"].toString()=="result" && node["ref"].toString()==second;});
+            const bool activatedFirst=F1F8TriggerMenu(this,tree,firstItem,QStringLiteral("显示此结果"),QString());
+            part->Observe(); F1F8Pump(1200);
+            const auto stateFirst=part->GetObservedState()["resultSet"].toString();
+            const bool activatedSecond=F1F8TriggerMenu(this,tree,secondItem,QStringLiteral("显示此结果"),QString());
+            part->Observe(); F1F8Pump(1200);
+            const auto stateSecond=part->GetObservedState()["resultSet"].toString();
+            std::cout<<"F1_HOOK_RESULT state=f1-activate-history first="<<first.toStdString()
+                     <<" second="<<second.toStdString()
+                     <<" activatedFirst="<<(activatedFirst?1:0)<<" activatedSecond="<<(activatedSecond?1:0)
+                     <<" stateFirst="<<stateFirst.toStdString()<<" stateSecond="<<stateSecond.toStdString()<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="f1-close-reopen"){
+        std::cout<<"F1_HOOK_READY state=f1-close-reopen"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            const QString path=QStringLiteral("E:/ctdata/bottle_384x380x741_0.2.raw");
+            const QJsonArray dims{384,380,741}; const QJsonArray spacing{0.2,0.2,0.2};
+            const auto current=[this] {
+                const auto session=GetSession();
+                const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+                return input?GetRefText(input->dataRevision):QString();
+            };
+            const auto before=current();
+            OpenRaw(path,dims,spacing,QJsonArray{},QJsonArray{},QStringLiteral("UInt16"));
+            const bool loadedSecond=F1F8Wait([&] { return HasActiveData() && current()!=before; },180000);
+            // 关闭当前数据会走 Host 卸载；等切换/显示收口后再触发，避免被 Busy 拒绝。
+            const auto idle=[this] {
+                if(m_workflow.GetBusyOperation()) return false;
+                for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
+                return true;
+            };
+            F1F8Wait(idle,15000);
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            auto* root=F1F8FindItem(tree,[](const QJsonObject& node){return node["kind"].toString()=="root";});
+            const bool closed=F1F8TriggerMenu(this,tree,root,QStringLiteral("关闭当前数据"),QStringLiteral("f1-close-current"));
+            F1F8Pump(2000);
+            OpenRaw(path,dims,spacing,QJsonArray{},QJsonArray{},QStringLiteral("UInt16"));
+            const bool reopened=F1F8Wait([this] { return HasActiveData(); },180000);
+            std::cout<<"REOPEN status="<<(reopened?"Succeeded":"Failed")
+                     <<" loadedSecond="<<(loadedSecond?1:0)<<" closed="<<(closed?1:0)<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state.startsWith("f1-import-")){
+        const auto category=state.mid(QString("f1-import-").size());
+        std::cout<<"F1_HOOK_READY state="<<state.toStdString()<<'\n';
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this,category]{
+            ShowPage("import"); F1F8Pump(500);
+            auto* page=ActivePage();
+            if(!page){std::cout<<"F1_HOOK_FAIL no-import-page"<<std::endl;m_stateReady=true;return;}
+            const QString bottle=QStringLiteral("E:/ctdata/bottle_384x380x741_0.2.raw");
+            QString path=bottle;
+            if(category=="datatype"){
+                path=QDir(QDir::tempPath()).filePath(QStringLiteral("f1f8-bad-datatype.raw"));
+                QFile file(path); file.open(QIODevice::WriteOnly); file.write(QByteArray(3,'\0')); file.close();
+            }
+            page->SetFieldText("import-file",path);
+            if(category=="size"){
+                // 导入页默认 Float32；显式设回 UInt16，让失败只来自尺寸而不是类型。
+                if(auto* combo=findChild<QComboBox*>("import-value-type")) combo->setCurrentIndex(combo->findData(QStringLiteral("UInt16")));
+                for(int index=0;index<3;++index)
+                    if(auto* edit=findChild<QLineEdit*>(QString("import-dimension-%1").arg(index)))
+                        edit->setText(index==0?QStringLiteral("383"):QString::number(index==1?380:741));
+            }
+            if(category=="params"){
+                // 类型必须与文件一致，长度检查才会让位给方向矩阵校验；
+                // 方向字段在 LPS 分组内，必须展开才会被 Collect(visibleOnly) 采集。
+                if(auto* combo=findChild<QComboBox*>("import-value-type")) combo->setCurrentIndex(combo->findData(QStringLiteral("UInt16")));
+                page->SetGroupExpanded(QStringLiteral("空间信息 · LPS"),true);
+                page->SetFieldText("import-direction",QStringLiteral("0 0 0\n0 0 0\n0 0 0"));
+            }
+            ArmModalAutoAnswer(QStringLiteral("f1-import-")+category);
+            if(auto* run=findChild<QPushButton*>("import-action")) run->click();
+            WaitModalAutoAnswerResolved(10500);
+            const bool answered=FinalizeModalAutoAnswer(QStringLiteral("f1-import-")+category);
+            const auto text=GetModalText();
+            QString mapped=QStringLiteral("none");
+            // 尺寸弹窗的第二行会带“RAW 数据类型”提示，尺寸判定必须先于数据类型。
+            if(text.contains(QStringLiteral("尺寸"))||text.contains(QStringLiteral("间距"))) mapped=QStringLiteral("size");
+            else if(text.contains(QStringLiteral("数据类型"))) mapped=QStringLiteral("datatype");
+            else if(text.contains(QStringLiteral("参数"))||text.contains(QStringLiteral("方向"))||text.contains(QStringLiteral("矩阵"))) mapped=QStringLiteral("params");
+            else if(!text.isEmpty()) mapped=QStringLiteral("read");
+            std::cout<<"F1_IMPORT_FAIL category="<<mapped.toStdString()<<" requested="<<category.toStdString()
+                     <<" answered="<<(answered?1:0)<<" text="<<text.toStdString()<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="f1-roi-drag-delete"){
+        std::cout<<"F1_HOOK_READY state=f1-roi-drag-delete"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            auto* roi=GetModule("Roi");
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            if(!roi||!tree){std::cout<<"F1_HOOK_FAIL no-roi-or-tree"<<std::endl;m_stateReady=true;return;}
+            // ROI 的默认盒来自页面观察到的源范围；先进入 ROI 页并等切换/显示收口。
+            ShowPage("roi"); F1F8Pump(600);
+            const auto idle=[this] {
+                if(m_workflow.GetBusyOperation()) return false;
+                for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
+                return true;
+            };
+            F1F8Wait(idle,15000);
+            roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","F1ROI"},{"group",""},{"description",""},{"isArchived",false}},
+                [](const QString& status,const QJsonObject& result){
+                    std::cout<<"ROI_BEGIN status="<<status.toStdString()<<" error="<<result["error"].toInt()
+                             <<" message="<<result["message"].toString().toStdString()<<'\n';});
+            F1F8Wait([this] { const auto session=GetSession(); return session && !session->GetRoiDescriptors(true).empty(); },30000);
+            roi->SendAction("Commit",QJsonObject{},[](const QString& status,const QJsonObject& result){
+                std::cout<<"ROI_COMMIT status="<<status.toStdString()<<" error="<<result["error"].toInt()<<'\n';});
+            F1F8Wait([roi] { return !roi->GetObservedState().value("hasDraft").toBool(); },30000);
+            m_objects->AddLocalGroup(); F1F8Pump(600);
+            auto* source=F1F8FindItem(tree,[](const QJsonObject& node){return node["kind"].toString()=="roi";});
+            auto* target=F1F8FindItem(tree,[](const QJsonObject& node){return node["kind"].toString()=="group";});
+            bool dragged=false;
+            if(source&&target){
+                tree->setCurrentItem(source);
+                // 合成 QDropEvent 会被 QApplication::notify 当作“无 QDrag 的拖放”丢弃，
+                // dropEvent 不会执行；这里直接走同一条校验/SetMetadata handler。
+                dragged=m_objects&&m_objects->SimulateRoiDrop(source,target);
+                std::cout<<"ROIDROP_MODE=validate-handler accepted="<<(dragged?1:0)<<'\n';
+                F1F8Pump(1200);
+            }
+            auto* item=F1F8FindItem(tree,[](const QJsonObject& node){return node["kind"].toString()=="roi";});
+            const bool removed=F1F8TriggerMenu(this,tree,item,QStringLiteral("删除区域"),QString());
+            int count=0;
+            if(const auto session=GetSession()) count=static_cast<int>(session->GetRoiDescriptors(true).size());
+            std::cout<<"F1_HOOK_RESULT state=f1-roi-drag-delete dragged="<<(dragged?1:0)
+                     <<" removed="<<(removed?1:0)<<" roiCount="<<count<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="f8-mode-cancel"){
+        std::cout<<"F1_HOOK_READY state=f8-mode-cancel"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            ShowPage("roi"); F1F8Pump(800);
+            const auto press=[this](const QString& name){
+                if(auto* button=findChild<QAbstractButton*>(name)) button->click();
+                F1F8Pump(300);
+            };
+            press(QStringLiteral("roi-shape-Box"));
+            press(QStringLiteral("roi-shape-Box"));
+            const auto checked=[this](const QString& name){auto* b=findChild<QAbstractButton*>(name);return b&&b->isChecked();};
+            const bool anyShape=checked(QStringLiteral("roi-shape-Box"))||checked(QStringLiteral("roi-shape-Sphere"))
+                ||checked(QStringLiteral("roi-shape-Cylinder"));
+            press(QStringLiteral("roi-tool-DrawRectangle2D"));
+            press(QStringLiteral("roi-tool-DrawRectangle2D"));
+            const bool noneTool=checked(QStringLiteral("roi-tool-None"));
+            const auto* save=findChild<QPushButton*>("roi-save");
+            std::cout<<"F8_MODE_STATE shape="<<(anyShape?"checked":"none")
+                     <<" tool="<<(noneTool?"None":"other")<<" save="<<(save&&save->isEnabled()?1:0)<<""<<std::endl;
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="f8-part-tool-matrix"){
+        std::cout<<"F1_HOOK_READY state=f8-part-tool-matrix"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            ShowPage("part"); F1F8Pump(800);
+            const QStringList ids{"paint","erase","fill","island","grow","split","merge","remove"};
+            const auto btn=[this](const QString& id)->QAbstractButton*{return findChild<QAbstractButton*>("part-tools-"+id);};
+            const auto click=[this](const QString& id){auto* b=findChild<QAbstractButton*>(id);if(!b)return false;b->click();F1F8Pump(150);return true;};
+            const auto any=[&]{for(const auto& id:ids){auto* b=btn(id);if(b&&b->isChecked())return true;}return false;};
+            const auto only=[&](const QString& want){for(const auto& id:ids){auto* b=btn(id);const bool c=b&&b->isChecked();if(c!=(id==want))return false;}return true;};
+            const auto row=[this](const QString& id){auto* w=findChild<QWidget*>("prototypeField_"+id);return w&&w->isVisible();};
+            const auto needRow=[&](const QString& id)->QString{
+                if(id=="paint"||id=="erase")return "part-brush-point";
+                if(id=="fill")return "part-fill-seed";
+                if(id=="island")return "part-island-min";
+                if(id=="grow")return "part-grow-seeds";
+                if(id=="split")return "part-split-seeds";
+                if(id=="merge")return "part-merge-parts";
+                return "part-target";
+            };
+            int fails=0;
+            const auto rec=[&](const char* step,const QString& tool,bool ok,const QString& detail){
+                if(!ok)++fails;
+                std::cout<<"PARTTOOL step="<<step<<" tool="<<tool.toStdString()<<" ok="<<(ok?1:0)
+                         <<" detail="<<detail.toStdString()<<std::endl;};
+            click("part-tabs-edit");
+            // 初始若已有默认工具，先记录再归中性，进入/取消从同一起点测量。
+            rec("initial",QString(),true,any()?"tool-prechecked":"neutral");
+            for(const auto& id:ids) if(auto* b=btn(id); b&&b->isChecked()) click("part-tools-"+id);
+            rec("neutral",QString(),!any(),"any=0");
+            for(const auto& id:ids){
+                const bool pressed=click("part-tools-"+id);
+                rec("enter",id,pressed&&only(id),"only=1");
+                const auto rowId=needRow(id);
+                rec("params",id,rowId.isEmpty()?true:row(rowId),rowId.isEmpty()?"target-always":rowId);
+                const bool off=click("part-tools-"+id);
+                rec("exit",id,off&&!any(),"any=0");
+            }
+            click("part-tools-paint");
+            const bool switched=click("part-tools-merge");
+            rec("switch","paint->merge",switched&&only("merge")&&!row("part-brush-point")&&row("part-merge-parts"),"only=merge");
+            click("part-tools-merge");
+            for(int i=1;i<=3;++i){
+                click("part-tools-split");
+                const bool on=only("split");
+                click("part-tools-split");
+                rec("repeat","split",on&&!any(),QString("i=%1").arg(i));
+            }
+            const auto noResidual=[this]{
+                auto* part=GetModule("Part");
+                return part&&!part->GetObservedState()["hasPreview"].toBool();};
+            ShowPage("display"); F1F8Pump(600); ShowPage("part"); F1F8Pump(800); click("part-tabs-edit");
+            rec("pageswitch",QString(),!any()&&noResidual(),
+                QString("any=%1 hasPreview=%2").arg(any()?1:0).arg(noResidual()?0:1));
+            click("part-tabs-segment"); F1F8Pump(300);
+            rec("tabswitch",QString(),!any()&&noResidual(),
+                QString("any=%1 hasPreview=%2").arg(any()?1:0).arg(noResidual()?0:1));
+            // 关数据也必须退出工具；随后重新载入，保证截图仍有 data=1。
+            ArmModalAutoAnswer("f8-part-tool-matrix-close");
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            auto* root=F1F8FindItem(tree,[](const QJsonObject& node){return node["kind"].toString()=="root";});
+            const bool closed=F1F8TriggerMenu(this,tree,root,QStringLiteral("关闭当前数据"),QStringLiteral("f8-part-tool-matrix-close"));
+            const bool noData=F1F8Wait([this]{return !HasActiveData();},15000);
+            FinalizeModalAutoAnswer("f8-part-tool-matrix-close");
+            rec("dataclose",QString(),closed&&noData&&!any(),QString("closed=%1 nodata=%2 any=%3").arg(closed?1:0).arg(noData?1:0).arg(any()?1:0));
+            OpenRaw(QStringLiteral("E:/ctdata/bottle_384x380x741_0.2.raw"),
+                QJsonArray{384,380,741},QJsonArray{0.2,0.2,0.2},QJsonArray{},QJsonArray{},QStringLiteral("UInt16"));
+            const bool reopened=F1F8Wait([this]{return HasActiveData();},180000);
+            ShowPage("part"); F1F8Pump(600);
+            rec("reopen",QString(),reopened,"data=1");
+            std::cout<<"PARTTOOL_RESULT fails="<<fails<<std::endl;
+            m_stateReady=true;
+        });
+        return true;
+    }
     return false;
 }
 TestWindow::~TestWindow()

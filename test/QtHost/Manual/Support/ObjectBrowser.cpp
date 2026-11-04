@@ -26,8 +26,12 @@ protected:
     void dropEvent(QDropEvent* event) override {
         auto* source = currentItem();
         auto* target = itemAt(event->pos());
+        std::cout << "ROIDROP_ENTER pos=" << event->pos().x() << "," << event->pos().y()
+                  << " source=" << (source ? source->text(0).toStdString() : "none")
+                  << " target=" << (target ? target->text(0).toStdString() : "none") << '\n';
         if (!validateDrop || !validateDrop(source, target)) {
             // 非法目标不改树，也不让默认拖放把节点搬到无关父级。
+            std::cout << "ROIDROP_REJECT\n";
             event->ignore();
             return;
         }
@@ -480,6 +484,12 @@ bool ObjectBrowser::DeleteGroupByTitle(const QString& title)
         if(item->data(0,Qt::UserRole).toJsonObject()["kind"]!="group")continue;
         if(item->text(0)==title){DeleteGroup(item);return true;}}
     return false;
+}
+bool ObjectBrowser::SimulateRoiDrop(QTreeWidgetItem* source, QTreeWidgetItem* target)
+{
+    auto* tree=static_cast<ObjectTree*>(m_tree);
+    if(!tree || !tree->validateDrop) return false;
+    return tree->validateDrop(source, target);
 }
 void ObjectBrowser::DeleteGroup(QTreeWidgetItem* item)
 {

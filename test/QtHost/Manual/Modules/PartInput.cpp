@@ -92,7 +92,8 @@ QJsonObject GetCatalog(const PartSegmentationHostFeature& feature)
         {"isBusy", state.status == PartSegmentationStatus::Running || state.status == PartSegmentationStatus::Stopping || state.status == PartSegmentationStatus::Committing},
         {"hasCurrentParts", snapshot && !snapshot->isStale && !snapshot->parts.empty()},
         {"labelMap", GetRefText(state.labelMap)}, {"source", GetRefText(state.sourceRevision)},
-        {"catalogRevision", QString::number(state.catalogRevision)}, {"resultRevision", QString::number(state.resultRevision)}};
+        {"catalogRevision", QString::number(state.catalogRevision)}, {"resultRevision", QString::number(state.resultRevision)},
+        {"resultSet", GetRefText(state.resultSet)}};
     QJsonArray parts, relations;
     if (snapshot) {
         result["isStale"] = snapshot->isStale;
