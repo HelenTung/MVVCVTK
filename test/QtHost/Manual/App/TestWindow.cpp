@@ -1343,7 +1343,32 @@ void TestWindow::BuildSceneDock()
             const auto expected=module=="Surface"?(!preview.isEmpty()&&ref==preview?state["previewRequestId"]:state["mesh"]):module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);
             if(!expected.isUndefined()&&expected.toString()!=ref){ShowMessage("所选对象已经变化，请刷新目录后操作。");return;}
         }
-        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||(action=="Visibility"&&patch.contains("isVisible"))){
+        // 关闭当前数据：有后备数据集时先切源，成功后再卸载；只有一份时直接卸载回空态。
+        if(action=="UnloadResult" && objectId=="scene:root"){
+            const auto switchTo=values.value("switchTo").toString();
+            values.remove("switchTo");
+            auto sendUnload=[page,module,objectId,values]() mutable {
+                auto params=page->GetActionParameters("UnloadResult");
+                for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+                page->SendAction("UnloadResult",params,[module,objectId](const QString& status,const QJsonObject& result){
+                    std::cout<<"OBJECTACTION "<<module.toStdString()<<" UnloadResult "<<objectId.toStdString()
+                             <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
+            };
+            if(switchTo.isEmpty()){ sendUnload(); return; }
+            auto selectParams=page->GetActionParameters("UseData");
+            selectParams["graphRevision"]=switchTo;
+            page->SendAction("UseData",selectParams,[this,switchTo,sendUnload](const QString& status,const QJsonObject& result) mutable {
+                std::cout<<"OBJECTACTION Data UseData switch="<<switchTo.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
+                    ShowMessage("切换当前数据失败，未卸载原数据。");
+                    return;
+                }
+                sendUnload();
+            });
+            return;
+        }
+        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&patch.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。

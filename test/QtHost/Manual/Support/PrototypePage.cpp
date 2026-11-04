@@ -8,6 +8,7 @@
 #include "Data/DataGraphTypes.h"
 #include "Data/RoiTypes.h"
 #include <QButtonGroup>
+#include <QAbstractButton>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFileDialog>
@@ -26,6 +27,7 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -824,7 +826,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 holder->setMinimumWidth(0);
             }
             auto* group = new QButtonGroup(holder);
-            group->setExclusive(true);
+            // 可取消字段由组内逻辑保证最多一个选中，点击已选项再次取消。
+            group->setExclusive(!field.cancellable);
             const int columns = field.columns > 0 ? field.columns : std::max(1, field.options.size());
             for (int index = 0; index < field.options.size(); ++index) {
                 auto* button = new QToolButton(holder);
@@ -1303,6 +1306,12 @@ QJsonValue PrototypePage::FieldValue(const ProtoField& field, const FieldWidgets
         return ref.isEmpty() ? QJsonValue(widgets.text->text().trimmed()) : QJsonValue(ref);
     }    if (field.type == "modes") {
         if (!widgets.modes) return QJsonValue(field.text);
+        // 可取消字段：全部未选时返回空值/中性值，不再回退默认项。
+        if (field.cancellable) {
+            if (auto* button = widgets.modes->checkedButton())
+                if (button->isEnabled()) return button->property("fieldValue").toString();
+            return QJsonValue(field.emptyValue);
+        }
         // 禁用选项不可作为实际值下发；若被程序置为选中，退回声明默认值（导入页即小端）。
         if (auto* button = widgets.modes->checkedButton())
             if (button->isEnabled()) return button->property("fieldValue").toString();
@@ -1360,6 +1369,24 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
     }
     if (field.type == "modes") {
         if (!widgets.modes) return;
+        if (field.cancellable) {
+            const auto target = value.isNull() || value.isUndefined() ? field.emptyValue : value.toString();
+            if (target.isEmpty()) {
+                const QSignalBlocker blocker(widgets.modes);
+                for (auto* button : widgets.modes->buttons()) button->setChecked(false);
+                return;
+            }
+            for (auto* button : widgets.modes->buttons()) {
+                if (button->property("fieldValue").toString() != target) continue;
+                if (!button->isEnabled()) return;
+                const QSignalBlocker blocker(widgets.modes);
+                for (auto* other : widgets.modes->buttons())
+                    if (other != button && other->isChecked()) other->setChecked(false);
+                button->setChecked(true);
+                return;
+            }
+            return;
+        }
         // 联动/回填不能把禁用选项置为选中；匹配到禁用值时不改变当前选择。
         for (auto* button : widgets.modes->buttons()) {
             const auto option = button->property("fieldValue").toString();
@@ -1437,6 +1464,27 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     const auto current = m_values.value(field.id);
     if (!choiceField && !dirty && exact && current.isDouble() && value == current) return;
     if (value != m_values.value(field.id)) m_userEdited.insert(field.id);
+    const bool roiModeField = m_spec.id == "roi" && (field.id == "roi-shape" || field.id == "roi-tool");
+    // 编辑既有 ROI 不允许把形状置空：取消勾选恢复目标形状并提示，保存修改仍可用。
+    if (roiModeField && field.id == "roi-shape" && m_values.value("roi-task").toString("create") == "edit"
+        && value.toString().isEmpty()) {
+        const auto original = CurrentRoiObjectShape();
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != "roi-shape" || !widgets.modes) continue;
+            const QSignalBlocker blocker(widgets.modes);
+            for (auto* button : widgets.modes->buttons())
+                button->setChecked(button->property("fieldValue").toString() == original);
+            break;
+        }
+        m_roiModeCleared.remove("roi-shape");
+        m_values.insert("roi-shape", original);
+        SetStatus("编辑既有 ROI 时形状不能为空，已恢复原形状。", true);
+        UpdateConditions();
+        UpdateFooterState();
+        return;
+    }
+    // 切换形状或工具前结束当前工具并取消草稿，避免旧草稿留到新选择。
+    if (roiModeField && value != m_values.value(field.id)) CancelRoiDraftForModeSwitch();
     m_values.insert(field.id, value);
     if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
     UpdateConditions();
@@ -1466,6 +1514,12 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             RoiTierSettings().setValue("roi/tier", m_values.value(field.id).toString());
         }
         if (field.id == "roi-output-mode") m_roiOutputExplicit = true;
+        if (field.id == "roi-shape" || field.id == "roi-tool") {
+            // 记录用户取消状态：归一化期间不得自动勾回。
+            const bool cleared = value.toString().isEmpty() || value.toString() == field.emptyValue;
+            if (cleared) m_roiModeCleared.insert(field.id);
+            else m_roiModeCleared.remove(field.id);
+        }
         if (field.id == "roi-task") {
             ResetRoiSession();
             // 切到运算页时把未显式选择的输出方式复位为新建，显示与默认语义一致。
@@ -1573,14 +1627,28 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             widgets.text->setProperty("refId", QString());
         });
     } else if (field.type == "modes" && widgets.modes) {
-        connect(widgets.modes, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this, field, widgets, commit](int id) {
-            // 同值重复点击不改任务；roi-task 会无条件 ResetRoiSession，Cancel 草稿并重开编辑会话。
-            if (field.id == "roi-task") {
-                auto* button = widgets.modes->button(id);
-                if (button && button->property("fieldValue").toString() == m_values.value(field.id).toString()) return;
-            }
-            commit();
-        });
+        if (field.cancellable) {
+            connect(widgets.modes, QOverload<QAbstractButton*>::of(&QButtonGroup::buttonClicked), this,
+                [widgets, commit](QAbstractButton* clicked) {
+                    if (!clicked) return;
+                    // 勾选一项时手动取消同组其他项；再次点击已选项由 Qt 取消勾选。
+                    if (clicked->isChecked()) {
+                        const QSignalBlocker blocker(widgets.modes);
+                        for (auto* other : widgets.modes->buttons())
+                            if (other != clicked && other->isChecked()) other->setChecked(false);
+                    }
+                    commit();
+                });
+        } else {
+            connect(widgets.modes, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this, field, widgets, commit](int id) {
+                // 同值重复点击不改任务；roi-task 会无条件 ResetRoiSession，Cancel 草稿并重开编辑会话。
+                if (field.id == "roi-task") {
+                    auto* button = widgets.modes->button(id);
+                    if (button && button->property("fieldValue").toString() == m_values.value(field.id).toString()) return;
+                }
+                commit();
+            });
+        }
     } else if ((field.type == "text" || field.type == "range" || field.type == "slice" || field.type == "file")
         && widgets.text) {
         // 手工改写显示文本后不再沿用中文状态对应的固定协议值。
@@ -2227,6 +2295,8 @@ bool PrototypePage::NormalizeRoiModeSelections()
     const QStringList order{"roi-shape", "roi-tool", "roi-family", "roi-grow-mode", "roi-adaptive-mode"};
     bool changed = false;
     for (const auto& fieldId : order) {
+        // 用户主动取消的形状/工具保持未选；归一化只处理档位导致的不可见项。
+        if (m_roiModeCleared.contains(fieldId)) continue;
         if (fieldId == "roi-shape" && !creating) continue;
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != fieldId || !widgets.modes) continue;
@@ -2246,6 +2316,9 @@ bool PrototypePage::NormalizeRoiModeSelections()
             const auto value = replacement->property("fieldValue").toString();
             {
                 const QSignalBlocker blocker(widgets.modes);
+                if (fieldId == "roi-shape" || fieldId == "roi-tool")
+                    for (auto* button : widgets.modes->buttons())
+                        if (button != replacement && button->isChecked()) button->setChecked(false);
                 replacement->setChecked(true);
             }
             m_values.insert(fieldId, value);
@@ -2364,14 +2437,17 @@ void PrototypePage::UpdateFooterState()
     }
     // 裁切：确认按钮只在预览节点生成后可用，保存 ROI 只在结果发布后可用。
     if (m_spec.id == "crop") {
+        const bool hasShape = !m_values.value("crop-shape").toString().isEmpty();
         if (auto* item = m_footerButtons.value("crop-preview")) {
             // 预热只是后台优化：按钮始终可点，预热完成前的点击排队，不放宽也不拦截。
-            item->setEnabled(!m_cropPreviewing);
-            item->setToolTip(m_cropPreviewing ? QString("正在创建裁切预览…") : QString());
+            item->setEnabled(hasShape && !m_cropPreviewing);
+            item->setToolTip(!hasShape ? QStringLiteral("请选择形状。")
+                : m_cropPreviewing ? QString("正在创建裁切预览…") : QString());
         }
         if (auto* item = m_footerButtons.value("crop-build")) {
-            item->setEnabled(m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
-            item->setToolTip(m_cropConfirming ? QString("正在等待视图收口并确认裁切预览…")
+            item->setEnabled(hasShape && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
+            item->setToolTip(!hasShape ? QStringLiteral("请选择形状。")
+                : m_cropConfirming ? QString("正在等待视图收口并确认裁切预览…")
                 : (m_cropPreviewReady ? QString() : QString("先预览裁切结果后启用。")));
         }
         if (auto* item = m_footerButtons.value("crop-save-roi")) {
@@ -2388,6 +2464,14 @@ void PrototypePage::UpdateFooterState()
     }
     // ROI：编辑保存必须有目标且后端编辑会话已建立；运算执行只受进行中状态限制。
     if (m_spec.id == "roi") {
+        if (auto* item = m_footerButtons.value("roi-save")) {
+            // 只有创建模式允许无形状；编辑态取消勾选会恢复目标形状，保存修改不受影响。
+            const bool creating = m_values.value("roi-task").toString("create") == "create";
+            const bool hasShape = !m_values.value("roi-shape").toString().isEmpty();
+            const bool enabled = !creating || hasShape;
+            item->setEnabled(enabled);
+            item->setToolTip(enabled ? QString() : QStringLiteral("请选择形状。"));
+        }
         if (auto* item = m_footerButtons.value("roi-save-edit")) {
             const bool hasTarget = !RoiFieldRef("roi-edit-target").isEmpty();
             const bool ready = hasTarget && m_roiEditActive;
@@ -3531,6 +3615,8 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         }
         return;
     }
+    // 导入页主按钮：失败必须把可处理的原因呈现给用户，而不是只留在行内状态。
+    if (m_spec.id == "import" && button.id == "import-action") { SendImportAction(); return; }
     SendAction(action, button.business, extra);
     // 图册：空态“开始分割”，已有结果后同一按钮显示“重新分割”。
     if (button.id == "part-start")
@@ -3956,6 +4042,68 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
         return;
     }
 }
+void PrototypePage::ShowImportFailure(const QString& category, const QString& detail)
+{
+    const auto text = ImportFailureText(category);
+    SetStatus(text, true);
+    QMessageBox::warning(this, QStringLiteral("导入失败"),
+        detail.isEmpty() ? text : text + QStringLiteral("\n") + detail);
+}
+void PrototypePage::SendImportAction()
+{
+    if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
+    auto params = Collect("Load", true);
+    if (m_collectInvalid) return;
+    const auto path = params.value("filePath").toString().trimmed();
+    const QFileInfo file(path);
+    // 读取失败先于几何判定：路径不可读时后端的尺寸/类型错误没有意义。
+    if (path.isEmpty() || !file.exists() || !file.isFile() || !file.isReadable()) {
+        ShowImportFailure(QStringLiteral("read"));
+        return;
+    }
+    const auto finiteTriple = [](const QJsonValue& value, bool positive) {
+        const auto array = value.toArray();
+        if (array.size() != 3) return false;
+        for (const auto item : array) {
+            const double number = item.toDouble();
+            if (!std::isfinite(number) || (positive && !(number > 0.0))) return false;
+        }
+        return true;
+    };
+    const auto dimensions = params.value("dimensions").toArray();
+    bool dimensionsValid = dimensions.size() == 3;
+    for (const auto item : dimensions) {
+        const double number = item.toDouble();
+        if (!std::isfinite(number) || number <= 0.0 || std::trunc(number) != number) dimensionsValid = false;
+    }
+    if (!dimensionsValid) { ShowImportFailure(QStringLiteral("size")); return; }
+    if (!finiteTriple(params.value("spacingLPS"), true)) { ShowImportFailure(QStringLiteral("size")); return; }
+    if (!finiteTriple(params.value("originLPS"), false)) { ShowImportFailure(QStringLiteral("params")); return; }
+    const auto direction = params.value("directionLPS").toArray();
+    bool directionValid = direction.size() == 9;
+    for (const auto item : direction)
+        if (!std::isfinite(item.toDouble())) directionValid = false;
+    if (!directionValid) { ShowImportFailure(QStringLiteral("params")); return; }
+    try {
+        m_panel->SetParameters("Load", params);
+        params = m_panel->GetActionParameters("Load");
+    } catch (const std::exception&) {
+    }
+    QPointer<PrototypePage> self(this);
+    try {
+        m_panel->SendAction("Load", params, [self](const QString& status, const QJsonObject& result) {
+            if (!self) return;
+            if (status == "Succeeded" || status == "SucceededWithDisplayFailure") {
+                self->SetStatus(QStringLiteral("数据已载入。"), false);
+                return;
+            }
+            const auto message = result.value("message").toString();
+            self->ShowImportFailure(ImportFailureCategory(message), message);
+        });
+    } catch (const std::exception& error) {
+        ShowImportFailure(ImportFailureCategory(QString::fromUtf8(error.what())), QString::fromUtf8(error.what()));
+    }
+}
 bool PrototypePage::IsFieldActive(const ProtoField& field) const
 {
     for (const auto& item : m_fields) if (item.fieldId == field.id) return item.row && item.row->isVisible();
@@ -3986,6 +4134,7 @@ void PrototypePage::ResetRoiSession()
     m_roiDraftOpen = false;
     m_roiTool.clear();
     m_roiToolDraft = false;
+    m_roiModeCleared.clear();
     SyncRoiToolField();
     UpdateFooterState();
 }
@@ -3993,6 +4142,14 @@ void PrototypePage::SetRoiTool(const QString& tool)
 {
     if (!m_panel || m_spec.id != "roi") return;
     const auto selected = (tool.isEmpty() || tool == "None") ? QString() : tool;
+    // 创建态无形状时不得启动绘制/编辑工具：否则 SetDraft 会带空形状提交。
+    if (!selected.isEmpty() && m_values.value("roi-task").toString("create") == "create"
+        && m_values.value("roi-shape").toString().isEmpty()) {
+        SetStatus("请先选择形状，再使用编辑工具。", true);
+        m_roiTool.clear();
+        SyncRoiToolField();
+        return;
+    }
     if (selected.isEmpty()) { EndRoiTool(); return; }
     m_roiTool = selected;
     SyncRoiToolField();
@@ -4070,6 +4227,18 @@ void PrototypePage::EndRoiTool()
     if (!m_panel) return;
     try { m_panel->SendAction("EndDrawing", QJsonObject{}); } catch (const std::exception&) {}
 }
+void PrototypePage::CancelRoiDraftForModeSwitch()
+{
+    if (!m_panel || m_spec.id != "roi") return;
+    // EndRoiTool 会清掉当前工具并回到“选择”；随后取消未被提交的草稿。
+    EndRoiTool();
+    if (m_roiDraftOpen || m_panel->GetObservedState().value("hasDraft").toBool()) {
+        try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
+    }
+    m_roiDraftOpen = false;
+    m_roiToolDraft = false;
+    std::cout << "ROI_MODE_SWITCH cancel-draft" << '\n';
+}
 void PrototypePage::SyncRoiToolField()
 {
     const auto value = m_roiTool.isEmpty() ? QString("None") : m_roiTool;
@@ -4078,6 +4247,8 @@ void PrototypePage::SyncRoiToolField()
         for (auto* button : widgets.modes->buttons()) {
             if (button->property("fieldValue").toString() != value) continue;
             const QSignalBlocker blocker(widgets.modes);
+            for (auto* other : widgets.modes->buttons())
+                if (other != button && other->isChecked()) other->setChecked(false);
             button->setChecked(true);
             break;
         }
@@ -4183,6 +4354,8 @@ void PrototypePage::SyncRoiEditTarget()
         m_roiEditRequested = false;
         m_roiEditSettled = false;
         m_roiEditFailed = false;
+        // 切换编辑目标后形状回到该 ROI 的已保存值，不保留空选中态。
+        m_roiModeCleared.remove("roi-shape");
     }
     if (m_roiEditActive || m_roiEditRequested || m_roiEditSettled || m_roiEditFailed) return;
     m_roiEditRequested = true;

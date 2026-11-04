@@ -65,6 +65,9 @@ struct ProtoField {
     double step = 0.001;
     // matrix 字段的真实元素个数（3×3=9、4×4=16），由字段声明给出，不从默认文本推断。
     int matrixCount = 0;
+    // 可取消的互斥勾选：同组最多一个；再次点击已选项取消，取消值取 emptyValue。
+    bool cancellable = false;
+    QString emptyValue;
     // 图册结构：同一非空 row 的字段横向并排；axisLabels 覆盖 vector 的 X/Y/Z 标签。
     QString row;
     QStringList axisLabels;
@@ -278,6 +281,11 @@ private:
     QSet<QString> m_dirtyFields;
     // 统一写路径：用户改动 → 模型值（原始 double）→ Host；exact 为空时从控件解析。
     void CommitField(const ProtoField& field, const FieldWidgets& widgets, std::optional<double> exact);
+    // 导入页主按钮：本地先判可读与几何参数，再按四类文案弹窗；行内状态仍保留。
+    void SendImportAction();
+    void ShowImportFailure(const QString& category, const QString& detail = {});
+    // 切换 ROI 形状/工具前结束当前工具并发 Cancel，避免旧草稿留到新选择。
+    void CancelRoiDraftForModeSwitch();
     // 统一联动：Host 修订签名与回填防回环标记。
     bool m_syncingHost = false;
     void RefreshDataDefaults();
@@ -296,6 +304,8 @@ private:
     bool m_roiToolDraft = false;
     // 页面自己维护草稿是否打开：观察状态可能滞后，工具入口不能依赖它。
     bool m_roiDraftOpen = false;
+    // 用户主动取消勾选的形状/工具：归一化不得把它自动勾回。
+    QSet<QString> m_roiModeCleared;
     // 运算页输出方式：只有用户显式选过才沿用；否则运算默认新建，避免把输入对象当更新目标。
     bool m_roiOutputExplicit = false;
     void SetRoiTool(const QString& tool);

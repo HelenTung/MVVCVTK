@@ -463,6 +463,9 @@ ProtoPageSpec BuildRoiSpec()
         {"DrawBrush2D", "二维笔刷"}, {"DrawContour3D", "三维轮廓"}, {"DrawBrush3D", "三维笔刷"},
         {"PickSeed", "种子"}});
     tool.columns = 4;
+    // 工具组可取消：取消后回到中性态“选择”，不自动回退上一工具。
+    tool.cancellable = true;
+    tool.emptyValue = "None";
     auto& brushRadius = AddField(toolGroup, "roi-brush-radius", "笔刷半径 / mm", "text", "1.0");
     brushRadius.when = WhenAny("roi-tool", {"DrawBrush2D", "DrawBrush3D"});
     auto& brushErase = AddField(toolGroup, "roi-brush-erase", "笔刷擦除（扣除）", "check", "false");
@@ -488,6 +491,8 @@ ProtoPageSpec BuildRoiSpec()
         {"HalfSpace", "半空间"}, {"EllipticCylinder", "椭圆柱"}, {"Contour", "轮廓"},
         {"ProjectedContour", "投影轮廓"}, {"Brush", "笔刷"}, {"MaskReference", "掩膜引用"}});
     shape.columns = 3;
+    // 形状组可取消：取消后无形状，形状参数隐藏；创建态禁用保存，编辑态恢复目标形状。
+    shape.cancellable = true;
     // 中心只在后端实际读取 centerMM 的形状显示；圆角矩形/轮廓/投影轮廓/掩膜由
     // 各自的平面矩阵或掩膜定义，不消费中心。
     const auto centerWhen = WhenAny("roi-shape", {"Box", "Sphere", "Cylinder", "Ellipsoid",
@@ -912,6 +917,8 @@ ProtoPageSpec BuildCropSpec()
     auto& shape = AddField(shapeGroup, "crop-shape", "", "modes", "Box");
     Options(shape, {{"Box", "□ 盒形"}, {"Plane", "∕ 平面"}, {"Sphere", "○ 球形"}, {"Cylinder", "▱ 圆柱"}});
     shape.columns = 2;
+    // 裁切页与 ROI 共用可取消互斥勾选：取消后无形状，预览/确认禁用。
+    shape.cancellable = true;
     auto& exact = AddGroup(spec.groups, "精确参数", {}, true);
     auto& center = AddField(exact, "crop-center", "位置 / mm", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};

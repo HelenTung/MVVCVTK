@@ -11,10 +11,29 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QRegularExpression>
+#include <QAbstractItemView>
+#include <QDropEvent>
 #include <iostream>
 #include <QStyle>
 namespace Manual {
 namespace {
+// 只有 ROI 叶节点可以拖入分组；校验通过后把分组成员写入 ROI 元信息，树自身执行 InternalMove。
+class ObjectTree final : public QTreeWidget {
+public:
+    explicit ObjectTree(QWidget* parent = nullptr) : QTreeWidget(parent) {}
+    std::function<bool(QTreeWidgetItem*, QTreeWidgetItem*)> validateDrop;
+protected:
+    void dropEvent(QDropEvent* event) override {
+        auto* source = currentItem();
+        auto* target = itemAt(event->pos());
+        if (!validateDrop || !validateDrop(source, target)) {
+            // 非法目标不改树，也不让默认拖放把节点搬到无关父级。
+            event->ignore();
+            return;
+        }
+        QTreeWidget::dropEvent(event);
+    }
+};
 QJsonObject Category(const QString& title)
 {
     return {{"id","category:"+title},{"title",title},{"kind","category"},{"children",QJsonArray{}}};
@@ -62,7 +81,32 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     auto* layout = new QVBoxLayout(this); layout->setContentsMargins(0,0,0,0);layout->setSpacing(8);
     m_search = new QLineEdit(this); m_search->setObjectName("objectSearch");
     m_search->setPlaceholderText("搜索对象"); m_search->setAccessibleName("搜索对象"); m_search->setClearButtonEnabled(true); layout->addWidget(m_search);
-    m_tree = new QTreeWidget(this); m_tree->setObjectName("workbenchObjects");
+    auto* tree = new ObjectTree(this);
+    m_tree = tree;
+    tree->setObjectName("workbenchObjects");
+    // ROI 拖拽：只允许 ROI 叶节点在 ROI 分类与分组之间移动；落点分组写入元信息。
+    tree->setDragDropMode(QAbstractItemView::InternalMove);
+    tree->setDefaultDropAction(Qt::MoveAction);
+    tree->setDragEnabled(true);
+    tree->setAcceptDrops(true);
+    tree->setDropIndicatorShown(true);
+    tree->validateDrop = [this](QTreeWidgetItem* source, QTreeWidgetItem* target) {
+        if (!source || !target || source == target) return false;
+        const auto sourceNode = source->data(0, Qt::UserRole).toJsonObject();
+        if (sourceNode["kind"].toString() != "roi") return false;
+        const auto targetNode = target->data(0, Qt::UserRole).toJsonObject();
+        const auto kind = targetNode["kind"].toString();
+        QString group;
+        if (kind == "group") group = targetNode["title"].toString().trimmed();
+        else if (kind == "root" || (kind == "category" && targetNode["title"].toString() == "ROI")) group.clear();
+        else return false;
+        // 空组只是本地占位；首次拖入同一名字才通过 SetMetadata 落成正式分组。
+        if (!group.isEmpty()) m_localGroups.removeAll(group);
+        SendObjectAction(sourceNode["id"].toString(), "SetMetadata", {{"group", group}});
+        std::cout << "ROIDROP ref=" << sourceNode["ref"].toString().toStdString()
+                  << " group=" << group.toStdString() << '\n';
+        return true;
+    };
     // 图册为无表头两列：第一列层级名称，第二列右对齐显示分组计数。
     m_tree->setHeaderHidden(true);m_tree->setColumnCount(2);m_tree->setUniformRowHeights(true);
     m_tree->header()->setStretchLastSection(false);
@@ -173,7 +217,9 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 });
                 continue;
             }
-            menu.addAction(GetActionText(module,action),this,[this,id=node["id"].toString(),action] {
+            const auto text = node["kind"].toString()=="root" && action=="UnloadResult"
+                ? QStringLiteral("关闭当前数据") : GetActionText(module,action);
+            menu.addAction(text,this,[this,id=node["id"].toString(),action] {
                 SendObjectAction(id,action);
             });
         }
@@ -198,10 +244,19 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         root["title"]=hasCurrent?(currentName.isEmpty()?"当前输入":currentName):"尚未载入体数据";
         if(hasCurrent){
             root["ref"]=current;root["isVolume"]=true;root["module"]="Data";
-            QJsonArray actions{"UseData","GraphInfo"};
+            // 关闭当前数据：有另一份体数据时先切到它再卸载；只有一份时卸载回空态。
+            QString otherVolume;
+            for(const auto value:graph["nodes"].toArray()){
+                const auto data=value.toObject();
+                if(!data["isVolume"].toBool())continue;
+                const auto ref=data["ref"].toString();
+                if(!ref.isEmpty() && ref!=current){otherVolume=ref;break;}
+            }
+            QJsonArray actions{"UseData","GraphInfo","UnloadResult"};
             if(currentOpacity)actions.append("SetVolumeVisible");
             root["actions"]=actions;
             root["patches"]=QJsonObject{{"GraphInfo",QJsonObject{{"graphRevision",current}}},{"UseData",QJsonObject{{"graphRevision",current}}},
+                {"UnloadResult",QJsonObject{{"graphRevision",current},{"switchTo",otherVolume}}},
                 {"SetVolumeVisible",QJsonObject{{"graphRevision",current}}}};
             if(currentOpacity)root["isVisible"]=*currentOpacity>0;
         }
@@ -209,7 +264,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         for(const auto value:regions) {
             const auto roi=value.toObject(); const auto ref=roi["roi"].toString(); represented.insert(ref);
             QJsonArray actions;
-            for(const auto* action:{"Edit","Visibility","Copy","SetMetadata","OpenCrop","OpenGap"}) {
+            for(const auto* action:{"Edit","Visibility","Copy","SetMetadata","Remove","OpenCrop","OpenGap"}) {
                 if(!roiActions.contains(action))continue;
                 if((QString(action)=="OpenCrop" || QString(action)=="OpenGap") && (roi["isArchived"].toBool() || roi["source"]!=current))continue;
                 actions.append(QString(action));
@@ -220,6 +275,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"ref",ref},{"module","Roi"},{"source",roi["source"]},{"actions",actions},
                 {"patches",QJsonObject{{"Edit",QJsonObject{{"roi",ref}}},{"Visibility",QJsonObject{{"roi",ref}}},{"Copy",QJsonObject{{"roi",ref}}},
                     {"SetMetadata",QJsonObject{{"roi",ref},{"name",roi["name"]},{"group",roi["group"]},{"description",roi["description"]},{"isArchived",roi["isArchived"]}}},
+                    {"Remove",QJsonObject{{"roi",ref}}},
                     {"OpenCrop",QJsonObject{{"roi",ref}}},{"OpenGap",QJsonObject{{"roi",ref}}}}}};
             if(actions.contains("Visibility"))leaf["isVisible"]=true;
             const auto group=roi["group"].toString().trimmed();
@@ -253,7 +309,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     if(node["kind"]=="group" && node["title"].toString()==local){present=true;break;}
                 }
             }
-            if(!present)AppendToCategory(root,"ROI",GroupNode(local,QJsonArray{}));
+            if(!present){
+                auto localNode=GroupNode(local,QJsonArray{});
+                // 本地空组只存在于当前会话；首次拖入 ROI 后由后端元信息接管。
+                localNode["id"]="local-group:"+local;
+                localNode["isLocal"]=true;
+                AppendToCategory(root,"ROI",localNode);
+            }
         }
         QSet<QString> nested;
         for(const auto value:moduleNodes) {
@@ -307,11 +369,18 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const QString category=volume?"数据":type=="org.mvvcvtk.surface-mesh"?"表面与参考":"标签结果";
             const QJsonObject target{{"graphRevision",ref}}; QJsonArray actions{"GraphInfo"};
             if(volume)actions.prepend("UseData");
+            if(volume){
+                // 体数据节点沿用 Data 模块的长期保留/释放与卸载动作；卸载后可由导入页重新打开。
+                actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
+                actions.append("UnloadResult");
+            }
+            QJsonObject patches{{"GraphInfo",target},{"UseData",target},{"KeepResult",target},
+                {"ReleaseResult",target},{"UnloadResult",target}};
             QJsonObject node{{"id","published:"+ref},{"title",title+" "+QString::number(++groupOrdinals[category])},
                 {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":"labels"},
                 {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":"标签目录"},{"ref",ref},{"module","Data"},
                 {"isVolume",volume},{"source",data["parents"]},{"actions",actions},
-                {"patches",QJsonObject{{"GraphInfo",target},{"UseData",target}}}};
+                {"patches",patches}};
             AppendToCategory(root,category,node);
         }
         // 分类顺序按原型固定，空分类不显示；数据分类只在存在其他体数据时出现。
@@ -398,7 +467,7 @@ void ObjectBrowser::DeleteGroup(QTreeWidgetItem* item)
 {
     if(!item)return;
     const auto node=item->data(0,Qt::UserRole).toJsonObject();
-    if(node["id"].toString().startsWith("local-group:")){DeleteLocalGroup(node["title"].toString());return;}
+    if(node["isLocal"].toBool() || node["id"].toString().startsWith("local-group:")){DeleteLocalGroup(node["title"].toString());return;}
     // 后端分组：删除分组语义为清空成员 ROI 的 group 元信息，ROI 保留并回到 ROI 分类，不删除实体。
     std::cout<<"DELETEGROUP title="<<node["title"].toString().toStdString()
              <<" members="<<item->childCount()<<'\n';
