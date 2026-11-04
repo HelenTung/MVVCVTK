@@ -11800,6 +11800,16 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     pump(300);
     mark("baseline", "none");
     dumpState();
+    // 默认半径/高度覆盖整个体数据，RemoveInside 会合法地删空；改用体数据内部的安全圆柱。
+    if (auto* page = qobject_cast<PrototypePage*>(GetPageWidget("crop"))) {
+        if (const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+            const double sx = (input->dims[0] - 1) * input->spacing[0];
+            const double sy = (input->dims[1] - 1) * input->spacing[1];
+            const double sz = (input->dims[2] - 1) * input->spacing[2];
+            page->SetFieldText("crop-radius", QString::number(std::min({sx, sy, sz}) * 0.15, 'g', 8));
+            page->SetFieldText("crop-height", QString::number(sz * 0.4, 'g', 8));
+        }
+    }
     // 勾选即进入：切到 Cylinder 触发自动 Start+AppendExact。
     mark("enter", "enter");
     click("crop-shape-Cylinder");
