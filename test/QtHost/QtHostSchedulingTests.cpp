@@ -74,6 +74,9 @@ struct ScheduleState final {
     std::chrono::steady_clock::time_point nextFrame{};
     std::vector<std::chrono::steady_clock::time_point> renderStarts;
     std::vector<std::string> pendingDrawIds;
+    // 最近一次自动绘制的返回状态，仅用于失败诊断。
+    HostRenderStatus lastRenderStatus = HostRenderStatus::Failed;
+    std::vector<HostViewRenderResult> lastRenderViews;
 };
 
 class WorkFeature final : public HostFeature {
@@ -105,6 +108,67 @@ bool Check(bool value, const char* message)
 {
     if (!value) std::cerr << "FAIL: " << message << '\n';
     return value;
+}
+
+void DumpSchedulingState(
+    const char* tag,
+    ScheduleState& state,
+    vtkGenericOpenGLRenderWindow* windowA,
+    vtkGenericOpenGLRenderWindow* windowB,
+    const QVTKOpenGLNativeWidget& widgetA,
+    const QVTKOpenGLNativeWidget& widgetB,
+    const HostRenderResult* render)
+{
+    std::cerr << "[SchedulingDiag] " << tag << '\n';
+    if (render) {
+        std::cerr << "  render.status=" << static_cast<int>(render->status)
+                  << " views=" << render->views.size() << '\n';
+        for (const auto& view : render->views) {
+            std::cerr << "  render.view=" << view.viewId
+                      << " status=" << static_cast<int>(view.status)
+                      << " sceneEpoch=" << view.sceneEpoch
+                      << " durationUs=" << view.durationUs << '\n';
+        }
+    } else {
+        std::cerr << "  render=<none>\n";
+    }
+    std::cerr << "  frames=" << state.frames[0] << ',' << state.frames[1]
+              << " updates=" << state.updates
+              << " deferredUpdates=" << state.deferredUpdates
+              << " notifications=" << state.notifications.load()
+              << " hasUnexpectedRender=" << state.hasUnexpectedRender << '\n';
+    std::cerr << "  renderStarts=" << state.renderStarts.size();
+    for (std::size_t index = state.renderStarts.size() > 5
+             ? state.renderStarts.size() - 5 : 0;
+         index < state.renderStarts.size(); ++index) {
+        std::cerr << " [" << index << "]"
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         state.renderStarts[index] - state.renderStarts.front()).count()
+                  << "ms";
+    }
+    std::cerr << '\n';
+    std::cerr << "  pendingDrawIds=" << state.pendingDrawIds.size();
+    for (const auto& id : state.pendingDrawIds) std::cerr << ' ' << id;
+    std::cerr << " lastRender.status=" << static_cast<int>(state.lastRenderStatus)
+              << " lastRender.views=" << state.lastRenderViews.size() << '\n';
+    std::cerr << "  windowA.ready=" << windowA->GetReadyForRendering()
+              << " windowA.visible=" << widgetA.isVisible()
+              << " windowB.ready=" << windowB->GetReadyForRendering()
+              << " windowB.visible=" << widgetB.isVisible() << '\n';
+    if (const auto session = state.session.lock()) {
+        const auto scenes = session->GetSceneViewStates();
+        std::cerr << "  scenes=" << scenes.size() << '\n';
+        for (const auto& scene : scenes) {
+            std::cerr << "  scene=" << scene.id
+                      << " available=" << scene.isAvailable
+                      << " sceneEpoch=" << scene.sceneEpoch
+                      << " renderedEpoch=" << scene.renderedEpoch
+                      << " presentationRevision=" << scene.presentationRevision
+                      << '\n';
+        }
+    } else {
+        std::cerr << "  session=<expired>\n";
+    }
 }
 
 bool TestScheduling()
@@ -199,6 +263,8 @@ bool TestScheduling()
         if (request.viewIds.empty()) return;
         state->nextFrame = now + std::chrono::milliseconds(20);
         const auto result = session->SendRender(request);
+        state->lastRenderStatus = result.status;
+        state->lastRenderViews = result.views;
         if (result.status == HostRenderStatus::Rendered)
             state->renderStarts.push_back(now);
         // Deferred 留待窗口恢复/新工作通知；不以立即重试制造忙循环。
@@ -238,9 +304,31 @@ bool TestScheduling()
         "load completes without render");
     valid &= Check(!state->hasUnexpectedRender, "updates never render");
     const auto beforeA = state->frames[0];
-    const auto renderA = session->SendRender({{"a"}, 42.0});
-    valid &= Check(renderA.status == HostRenderStatus::Rendered
-        && state->frames[0] == beforeA + 1, "selected view renders");
+    auto renderA = session->SendRender({{"a"}, 42.0});
+    auto hasSelectedRender = renderA.status == HostRenderStatus::Rendered
+        && state->frames[0] == beforeA + 1;
+    // 契约允许 Deferred；有界泵送更新并重试，最终仍要求 Rendered 且帧计数增加。
+    const auto renderDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(15);
+    int renderRetries = 0;
+    while (!hasSelectedRender && renderA.status == HostRenderStatus::Deferred
+        && std::chrono::steady_clock::now() < renderDeadline) {
+        ++renderRetries;
+        (void)Wait([] { return false; }, 20); // 驱动 owner 任务与事件循环。
+        (void)session->SendUpdates();
+        renderA = session->SendRender({{"a"}, 42.0});
+        hasSelectedRender = renderA.status == HostRenderStatus::Rendered
+            && state->frames[0] == beforeA + 1;
+    }
+    if (renderRetries > 0) {
+        std::cerr << "[SchedulingDiag] selected render recovered after retries="
+                  << renderRetries << '\n';
+    }
+    if (!hasSelectedRender) {
+        DumpSchedulingState("selected view renders", *state, windowA, windowB,
+            widgetA, widgetB, &renderA);
+    }
+    valid &= Check(hasSelectedRender, "selected view renders");
     auto scenes = session->GetSceneViewStates();
     valid &= Check(scenes.size() == 2 && scenes[1].renderedEpoch < scenes[1].sceneEpoch,
         "unselected view remains pending");
@@ -463,7 +551,12 @@ bool TestScheduling()
         endpointA->interactor->Render();
     });
     inputTimer.start(1);
-    valid &= Check(Wait([&] { return state->renderStarts.size() >= 4; }),
+    const bool isContinuousDrawn = Wait([&] { return state->renderStarts.size() >= 4; });
+    if (!isContinuousDrawn) {
+        DumpSchedulingState("Qt single-shot scheduler draws continuous input", *state,
+            windowA, windowB, widgetA, widgetB, nullptr);
+    }
+    valid &= Check(isContinuousDrawn,
         "Qt single-shot scheduler draws continuous input");
     inputTimer.stop();
     bool hasSettled = false;
