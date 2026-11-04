@@ -1072,6 +1072,9 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     } else if (interact.startsWith("roi-shape-")) {
                         const auto shape = interact.mid(QString("roi-shape-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-shape-" + shape)) button->click();
+                    } else if (interact.startsWith("crop-keep-")) {
+                        // 测试钩子：只点击裁切页已有的保留方式按钮，不绕过业务动作。
+                        if (auto* button = window.findChild<QAbstractButton*>(interact)) button->click();
                     } else if (interact.startsWith("roi-tab-")) {
                         const auto mode = interact.mid(QString("roi-tab-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-task-" + mode)) button->click();

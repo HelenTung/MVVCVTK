@@ -8363,6 +8363,132 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         roiMaskNegative("source-volume", sourceRef, labelRef);
         exportReports("C12");
         logData("END"); shot("C12");
+    } else if (chainId == "C13") {
+        // 裁切进入/退出矩阵与圆柱保留方向（真实数据；只驱动现有页面与动作，不改业务逻辑）。
+        const auto cropState = [this]() {
+            auto* panel = GetModule("Crop");
+            if (!panel) return QJsonObject{};
+            panel->Observe();
+            return panel->GetObservedState();
+        };
+        const auto noteCrop = [&](const QString& tag) {
+            const auto state = cropState();
+            note(QString("CROP_STATE %1 doc=%2 applied=%3 rendered=%4 active=%5 editMode=%6 source=%7")
+                .arg(tag, state["documentId"].toString(), state["appliedHead"].toString(),
+                     state["renderedHead"].toString())
+                .arg(state["isActive"].toBool() ? 1 : 0).arg(state["editMode"].toInt())
+                .arg(state["source"].toString()));
+            note(QString("CROP_NODES %1 %2").arg(tag,
+                QString::fromUtf8(QJsonDocument(state["nodes"].toArray()).toJson(QJsonDocument::Compact))));
+            note(QString("CROP_RESULTS %1 %2").arg(tag,
+                QString::fromUtf8(QJsonDocument(state["results"].toArray()).toJson(QJsonDocument::Compact))));
+            return state;
+        };
+        const auto clickNamed = [&](const QString& name) {
+            auto* widget = findChild<QWidget*>(name);
+            if (!widget) { note("CROP_MISSING " + name); return false; }
+            if (auto* button = qobject_cast<QAbstractButton*>(widget); button && !button->isEnabled()) {
+                note("CROP_DISABLED " + name);
+                return false;
+            }
+            clickWidget(widget);
+            pump(300);
+            return true;
+        };
+        // 固定同一几何：只切换保留方向时，两侧输出可直接比较。
+        const auto setGeometry = [&](const QString& shape) {
+            clickNamed("crop-shape-" + shape);
+            clickGroupToggle("crop", "精确参数");
+            const auto data = descriptor();
+            if (!data) return;
+            for (int axis = 0; axis < 3; ++axis) {
+                const double center = data->origin[axis] + (data->dims[axis] - 1) * 0.5 * data->spacing[axis];
+                typeInto(QString("crop-center-%1").arg(axis), QString::number(center, 'g', 10));
+                typeInto(QString("crop-angles-%1").arg(axis), "0");
+                typeInto(QString("crop-size-%1").arg(axis),
+                    QString::number(std::max(1.0, (data->dims[axis] - 1) * data->spacing[axis] / 3.0), 'g', 10));
+            }
+            typeInto("crop-radius", QString::number(std::max(1.0,
+                std::min({data->dims[0], data->dims[1], data->dims[2]}) * data->spacing[0] / 6.0), 'g', 10));
+            typeInto("crop-height", QString::number(std::max(1.0, (data->dims[2] - 1) * data->spacing[2] / 3.0), 'g', 10));
+        };
+        const auto previewNode = [&](const QString& tag) {
+            const bool clicked = clickNamed("crop-preview");
+            const auto buildEnabled = [this]() {
+                auto* button = findChild<QPushButton*>("crop-build");
+                return button && button->isEnabled();
+            };
+            const bool ready = clicked && waitUntilProgress(buildEnabled, 900000, "C13-" + tag);
+            note(QString("CROP_PREVIEW %1 clicked=%2 ready=%3 feedback=%4")
+                .arg(tag).arg(clicked ? 1 : 0).arg(ready ? 1 : 0).arg(GetFeedback()));
+            noteCrop("preview-" + tag);
+            shot("C13-" + tag + "-preview");
+            return ready;
+        };
+        const auto confirmNode = [&](const QString& tag) {
+            const bool clicked = clickNamed("crop-build");
+            const auto saveEnabled = [this]() {
+                auto* button = findChild<QPushButton*>("crop-save-roi");
+                return button && button->isEnabled();
+            };
+            const bool ready = clicked && waitUntilProgress(saveEnabled, 900000, "C13-confirm-" + tag);
+            note(QString("CROP_CONFIRM %1 clicked=%2 ready=%3 feedback=%4")
+                .arg(tag).arg(clicked ? 1 : 0).arg(ready ? 1 : 0).arg(GetFeedback()));
+            noteCrop("confirm-" + tag);
+            shot("C13-" + tag + "-confirm");
+            return ready;
+        };
+        const auto exitCrop = [&](const QString& tag) {
+            auto* panel = GetModule("Crop");
+            const bool sent = panel && panel->SendAction("Exit", QJsonObject{}) != 0;
+            waitUntil([&]() { return !cropState()["isActive"].toBool(); }, 30000);
+            pump(400);
+            note(QString("CROP_EXIT %1 sent=%2 feedback=%3").arg(tag).arg(sent ? 1 : 0).arg(GetFeedback()));
+            noteCrop("exit-" + tag);
+            shot("C13-" + tag + "-exit");
+        };
+        navigate("mode-Roi", "nav-Crop");
+        waitPage("crop");
+        pump(600);
+        // 1) 盒：保留内部→保留外部（同一几何，检验勾选是否立即改变预览）。
+        setGeometry("Box");
+        clickNamed("crop-keep-KeepInside");
+        previewNode("box-keep");
+        clickNamed("crop-keep-RemoveInside");
+        previewNode("box-remove");
+        // 2) 圆柱两方向（报告项单列）：同一几何只看保留方向。
+        setGeometry("Cylinder");
+        clickNamed("crop-keep-KeepInside");
+        previewNode("cyl-keep");
+        confirmNode("cyl-keep");
+        clickNamed("crop-keep-RemoveInside");
+        previewNode("cyl-remove");
+        confirmNode("cyl-remove");
+        // 3) 退出后重进：确认节点保留，预览节点由 appliedHead/results 判定。
+        exitCrop("after-cyl");
+        setGeometry("Cylinder");
+        clickNamed("crop-keep-KeepInside");
+        previewNode("cyl-reenter");
+        // 4) 图元两两切换：同一时刻只允许一个工具。
+        for (const auto& shape : {QString("Plane"), QString("Sphere"), QString("Box"), QString("Cylinder")}) {
+            setGeometry(shape);
+            previewNode("switch-" + shape);
+        }
+        // 5) 重复进出三次 + 切页回读。
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            exitCrop(QString("cycle%1").arg(cycle));
+            setGeometry("Box");
+            previewNode(QString("cycle%1").arg(cycle));
+        }
+        ShowPage("roi");
+        pump(500);
+        navigate("mode-Roi", "nav-Crop");
+        waitPage("crop");
+        pump(600);
+        noteCrop("after-page-switch");
+        logData("END");
+        logTree("C13");
+        shot("C13-final");
     } else if (chainId == "M1") {
         // 零件分割 → 表面测定 → 测厚：壁厚页显式选择本轮同源标签与正式表面，
         // 再点“开始测厚”；评价后回归孔隙并导出报告。
