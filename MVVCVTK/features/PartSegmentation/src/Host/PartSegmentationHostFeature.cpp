@@ -1303,6 +1303,13 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::ActivateResult(
     const auto oldResultOperation = m_resultOperation;
     const auto oldResultBinding = m_resultBinding;
     const auto oldActiveViews = m_activeViews;
+    const auto oldOperation = m_operation;
+    const auto oldActiveSource = m_activeSource;
+    const auto oldSurfaceCatalogRevision = m_surfaceCatalogRevision;
+    const auto oldSurfaceRequestId = m_surfaceRequestId;
+    const auto oldPendingSurfacePartIds = m_pendingSurfacePartIds;
+    const auto oldDisplaySurfaceIdentity = m_displaySurfaceIdentity;
+    const auto oldHasDisplayPending = m_hasDisplayPending;
     const auto restoreOld = [&] {
         m_catalogView = oldCatalog;
         m_labelValues = oldLabelValues;
@@ -1314,6 +1321,13 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::ActivateResult(
         m_resultOperation = oldResultOperation;
         m_resultBinding = oldResultBinding;
         m_activeViews = oldActiveViews;
+        m_operation = oldOperation;
+        m_activeSource = oldActiveSource;
+        m_surfaceCatalogRevision = oldSurfaceCatalogRevision;
+        m_surfaceRequestId = oldSurfaceRequestId;
+        m_pendingSurfacePartIds = oldPendingSurfacePartIds;
+        m_displaySurfaceIdentity = oldDisplaySurfaceIdentity;
+        m_hasDisplayPending = oldHasDisplayPending;
         SetPublishedState(oldState, oldSnapshot);
         if (oldState.isOverlayVisible) (void)SetDisplay(GetNextRequestId());
     };
@@ -1362,9 +1376,11 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::ActivateResult(
         std::optional<DataRevisionRef>{resultSet}});
     if (m_data->SetDataCommit(std::move(bindingCommit)).status != DataCommitStatus::Succeeded) {
         restoreOld();
-        if (onComplete) onComplete(BuildResult(oldState, requestId,
-            PartResultStatus::Failed, PartFailureReason::RevisionConflict,
-            oldState.partCount, "Part result binding changed before activation."));
+        // 与 SendRequest 契约一致：Accepted 后由 OnHostTick 恰好回调一次。
+        QueueComplete(std::move(onComplete),
+            BuildResult(oldState, requestId, PartResultStatus::Failed,
+                PartFailureReason::RevisionConflict, oldState.partCount,
+                "Part result binding changed before activation."));
         return admission;
     }
     m_catalogView = catalog;
@@ -1395,14 +1411,17 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::ActivateResult(
             oldBinding ? oldBinding->target : std::optional<DataRevisionRef>{}});
         (void)m_data->SetDataCommit(std::move(rollback));
         restoreOld();
-        if (onComplete) onComplete(BuildResult(oldState, requestId,
-            PartResultStatus::Failed, PartFailureReason::DisplayFailed,
-            oldState.partCount, "Part result activated but display failed; previous display kept."));
+        QueueComplete(std::move(onComplete),
+            BuildResult(oldState, requestId, PartResultStatus::Failed,
+                PartFailureReason::DisplayFailed, oldState.partCount,
+                "Part result activated but display failed; previous display kept."));
         return admission;
     }
-    if (onComplete) onComplete(BuildResult(next, requestId,
-        PartResultStatus::Succeeded, PartFailureReason::None,
-        next.partCount, "Part result activated."));
+    // Accepted 后由 OnHostTick 回调一次；QueueComplete 内部 isSent 原子保证不双完成。
+    QueueComplete(std::move(onComplete),
+        BuildResult(next, requestId, PartResultStatus::Succeeded,
+            PartFailureReason::None, next.partCount, "Part result activated."),
+        RenderInputStamp{source->data->self}, GetViewIds(activeViews));
     return admission;
 }
 PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendEditRequest(
