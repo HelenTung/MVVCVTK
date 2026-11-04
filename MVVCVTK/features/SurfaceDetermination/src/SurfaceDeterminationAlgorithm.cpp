@@ -69,10 +69,11 @@ void CheckCancellation(std::size_t &count, const SurfaceCancelCheck &cancelled)
 
 // P5：按连续下标区间并行。段内只写各自下标，合并按段序进行，
 // 整数计数与 min/max 与串行结果逐位一致；浮点累加仍在调用方串行完成。
+// 调用方按固定槽位收集每 worker 的统计；线程数由共享配额函数钳制在槽位数内，
+// 否则 worker 下标会越过调用方数组。
 template<class Body> void RunPointRanges(std::size_t count, unsigned threadLimit, Body&& body)
 {
-    const auto limit=std::max(1U,threadLimit);
-    const auto threads=static_cast<unsigned>(std::max<std::size_t>(1,std::min<std::size_t>(limit,count/65536)));
+    const auto threads=SurfaceCpu::GetPointRangeThreadCount(count,threadLimit);
     if(threads<=1){body(std::size_t(0),count,0u);return;}
     std::vector<std::pair<std::size_t,std::size_t>> ranges;ranges.reserve(threads);
     const auto width=count/threads,extra=count%threads;std::size_t begin=0;
@@ -1789,8 +1790,9 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
             std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()};
     };
     const auto pointCount = records.size();
-    // 固定 24 个槽位：未使用的槽保持中性值，按区间顺序合并不会改变结果。
-    std::vector<PointRangeTotals> rangeTotals(24);
+    // 固定 SurfaceCpu::kPointRangeSlotCount 个槽位：RunPointRanges 保证 worker 下标不越界，
+    // 未使用的槽保持中性值，按区间顺序合并不会改变结果。
+    std::vector<PointRangeTotals> rangeTotals(SurfaceCpu::kPointRangeSlotCount);
     const auto outputThreads=GetCpuSamplingPlan().threadLimit;
     RunPointRanges(pointCount,outputThreads,[&](std::size_t first,std::size_t last,unsigned worker){
         std::size_t localBatch=0;

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <climits>
 #include <condition_variable>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <mutex>
@@ -16,6 +17,9 @@
 #include <system_error>
 #include <thread>
 #include <xmmintrin.h>
+#ifndef MVVCVTK_SURFACE_DIAGNOSTIC_THREADS
+#define MVVCVTK_SURFACE_DIAGNOSTIC_THREADS 0
+#endif
 namespace SurfaceCpu {
 struct SurfaceCancelled final {};
 using SurfaceCancelCheck = std::function<bool()>;
@@ -24,6 +28,17 @@ struct CpuSamplingPlan final {
     unsigned logicalThreads = 0;
     unsigned threadLimit = 1;
 };
+
+// 逐对象点区间并行的固定统计槽位。调用方按 worker 下标写槽，
+// 因此线程数必须与槽位数共用同一上界，避免未来提高 threadLimit 时越界。
+inline constexpr std::size_t kPointRangeSlotCount = 24;
+inline unsigned GetPointRangeThreadCount(std::size_t count, unsigned threadLimit)
+{
+    const auto limit = std::max(1U, threadLimit);
+    return static_cast<unsigned>(std::max<std::size_t>(1,
+        std::min<std::size_t>(std::size_t(limit),
+            std::min<std::size_t>(kPointRangeSlotCount, count / 65536))));
+}
 
 inline CpuSamplingPlan GetCpuSamplingPlan()
 {
@@ -78,6 +93,16 @@ inline CpuSamplingPlan GetCpuSamplingPlan()
         (_mm_getcsr() & 0xffc0U) != 0x1f80U ||
         (GetEnvironmentVariableA("MVVCVTK_SURFACE_CPU_PARALLEL", setting, sizeof(setting)) == 1 && setting[0] == '0'))
         plan.threadLimit = 1;
+#if MVVCVTK_SURFACE_DIAGNOSTIC_THREADS
+    // 仅测试构建：显式 1/12/24 覆盖；默认构建不编译此分支，不进入产品行为。
+    char diagnosticSetting[8]{};
+    if (GetEnvironmentVariableA("MVVCVTK_SURFACE_PERF_THREADS",
+            diagnosticSetting, sizeof(diagnosticSetting)) != 0) {
+        const int requested = std::atoi(diagnosticSetting);
+        if (requested == 1 || requested == 12 || requested == 24)
+            plan.threadLimit = static_cast<unsigned>(requested);
+    }
+#endif
     return plan;
 }
 

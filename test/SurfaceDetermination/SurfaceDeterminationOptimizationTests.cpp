@@ -5,6 +5,7 @@
 #include "SurfaceEdgeTopology.h"
 #include "SurfaceEdgeKey.h"
 #include "SurfaceGpuFinalizer.h"
+#include "SurfaceCpuSampling.h"
 #include "SurfaceBackendCost.h"
 #include "SurfaceMeasurementSerialization.h"
 #include <sstream>
@@ -950,6 +951,20 @@ void TestSortedTopology(Checks &checks)
     catch(const std::runtime_error&){interrupted=true;}
     checks.Get(interrupted,"edge sort propagates cancellation before returning partial statistics");
 }
+
+void TestPointRangeSlots(Checks &checks)
+{
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(1, 64) == 1,
+               "point-range workers stay single-threaded below 65536 points");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(24) * 65536, 64) == 24,
+               "point-range workers reach but never exceed the 24 fixed slots");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(25) * 65536, 64) == 24,
+               "point-range workers clamp a CPU plan above the fixed slots");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(100) * 65536, 12) == 12,
+               "point-range workers still honor a lower CPU plan");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(100) * 65536, 0) == 1,
+               "an empty CPU plan degrades point-range dispatch to one worker");
+}
 } // namespace
 
 int GetSurfaceOptimizationFailCount()
@@ -963,6 +978,7 @@ int GetSurfaceOptimizationFailCount()
     TestTypedSeed<unsigned long long>(checks,VTK_UNSIGNED_LONG_LONG);
     TestTypedSeed<float>(checks,VTK_FLOAT); TestTypedSeed<double>(checks,VTK_DOUBLE);
     TestEdgeAxes(checks); TestSortedTopology(checks); TestParallelSampling(checks);
+    TestPointRangeSlots(checks);
     TestPointSupportRules(checks); TestManyComponents(checks); TestMaterialTriangleQuality(checks); TestComponentPool(checks);
     TestSingleRoiDistance(checks); TestDiagonalRoiSeedClip(checks); TestSparseTopology(checks);
     TestEdgeKeyLimit(checks);

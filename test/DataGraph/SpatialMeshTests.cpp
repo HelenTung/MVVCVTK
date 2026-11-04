@@ -1,6 +1,7 @@
 #include "FeatureSupport/SpatialMeshCache.h"
 #include "MeshPayloadBuilder.h"
 #include <iostream>
+#include <exception>
 #include <thread>
 #include <chrono>
 #include <Psapi.h>
@@ -250,6 +251,40 @@ int main(int argc,char** argv)
         const auto extreme=Source::Build(std::make_shared<const SurfaceMeshPayload>(
             DataArray<double>{maximum,0,0,maximum*(1-1e-15),1,0,maximum*(1-2e-15),0,1},DataArray<std::uint64_t>{0,1,2}));
         Require(extreme->Find({},1).batches.size()==1&&extreme->Read(0).sourceFacesRead==1,"finite extreme coordinates produce no invalid Morton conversion");
+        {
+            // 两个显示构建并发：SpatialFaceOrder 的构建锁应串行化排序，两个结果都必须完整且逐面一致。
+            constexpr std::size_t concurrentFaces=24*Source::facesPerBatch;
+            PagedArray<double> concurrentPoints;
+            PagedArray<std::uint64_t> concurrentTriangles;
+            for(std::size_t face=0;face<concurrentFaces;++face)for(unsigned corner=0;corner<3;++corner) {
+                concurrentPoints.push_back(double(face*2)+(corner==1));
+                concurrentPoints.push_back(double(corner==2));
+                concurrentPoints.push_back(0);
+                concurrentTriangles.push_back(face*3+corner);
+            }
+            const auto concurrentMesh=MeshPayloadBuilder::Build(
+                concurrentPoints.Finish(),concurrentTriangles.Finish(),{},"RAS");
+            std::shared_ptr<const Source> concurrentA,concurrentB;
+            std::exception_ptr failureA,failureB;
+            std::thread threadA([&]{try{concurrentA=Source::Build(concurrentMesh);}catch(...){failureA=std::current_exception();}});
+            std::thread threadB([&]{try{concurrentB=Source::Build(concurrentMesh);}catch(...){failureB=std::current_exception();}});
+            threadA.join();threadB.join();
+            if(failureA)std::rethrow_exception(failureA);
+            if(failureB)std::rethrow_exception(failureB);
+            Require(concurrentA&&concurrentB,"concurrent display builds both complete");
+            Require(concurrentA->GetBatchCount()==concurrentB->GetBatchCount(),"concurrent display builds keep the same batch directory");
+            for(std::uint64_t id=0;id<concurrentA->GetBatchCount();++id) {
+                const auto first=concurrentA->Read(id);
+                const auto second=concurrentB->Read(id);
+                auto* firstFaces=vtkIdTypeArray::SafeDownCast(first.mesh->GetCellData()->GetArray(Source::faceIds));
+                auto* secondFaces=vtkIdTypeArray::SafeDownCast(second.mesh->GetCellData()->GetArray(Source::faceIds));
+                Require(firstFaces&&secondFaces&&firstFaces->GetNumberOfValues()==secondFaces->GetNumberOfValues(),
+                    "concurrent display builds keep batch sizes");
+                for(vtkIdType i=0;i<firstFaces->GetNumberOfValues();++i)
+                    Require(firstFaces->GetValue(i)==secondFaces->GetValue(i),
+                        "concurrent display builds produce identical formal face order");
+            }
+        }
         std::cout<<"Spatial display: faces="<<batches*Source::facesPerBatch<<" queryNodes="<<query.visitedNodes<<" readFaces="<<batch.sourceFacesRead<<" readPoints="<<batch.sourcePointsRead<<'\n';
         return 0;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

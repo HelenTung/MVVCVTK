@@ -8,6 +8,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -46,12 +47,24 @@ public:
 private:
     template<class Index> struct Entry final {std::uint32_t key=0;Index face=0;};
     static void Check(const Cancel& cancel){if(cancel&&cancel())throw std::runtime_error("Display spatial ordering cancelled.");}
-    // P1：显示源并行分派。线程上限与全机配额一致（<=24），
-    // 元素区间按线程连续切分、输出位置固定，取消与异常按原语义上报。
+    // P1：显示源并行分派。线程上限沿用 Data 层显示路径的既有配额
+    // min(6, 逻辑线程/4)（ImagePeakParallelDispatch.h），元素区间按线程连续切分、
+    // 输出位置固定，取消与异常按原语义上报。
+    // 不叠线程的显式依据：
+    // 1) 唯一调用链是 SpatialMeshSource::Build（SpatialMeshSource.h:61），
+    //    其调用点为 SurfaceDeterminationHostFeature.cpp:613（显示准备）、
+    //    SurfaceMeshPreparation.cpp:20（PrepareSurfaceDisplay）和
+    //    GapDisplayData.h:155（Gap 显示准备）；均不在 SurfaceCpu 的
+    //    RunPointSampling/RunComponentJobs 线程内，也不在 CpuSamplingLease 持有期内。
+    // 2) 本分派自身最多 6 个 worker；SurfaceCpu 上限 12（24 核的一半）。
+    //    即使两者并发，最坏 18/32 逻辑线程，仍保留一半以上核心。
+    // 3) Support 层不能依赖 SurfaceDetermination 的私有 CpuSamplingLease；
+    //    因此这里使用独立、上界固定的显示配额，而不是无上限的裸线程。
+    // 显示源构建可能被多个 feature（Surface/Gap）并发触发；串行化后同一时刻最多
+    // 一个显示构建的 6 个 worker，SurfaceCpu 独立上限 12，最坏 18/32 逻辑线程。
+    static std::mutex& GetDisplayBuildMutex() { static std::mutex mutex; return mutex; }
     static unsigned GetParallelThreads(std::size_t work)
     {
-        // 与 Data 层显示路径既有配额一致（ImagePeakParallelDispatch.h：min(6, 逻辑线程/4)），
-        // 不引入新的公共线程框架，也不占用表面测定的 SurfaceCpu 配额。
         const auto logical=std::max(1U,std::thread::hardware_concurrency());
         const auto limit=std::max(1U,std::min(6U,logical/4));
         const auto byWork=static_cast<unsigned>(std::max<std::size_t>(1,work/131072));
@@ -106,6 +119,7 @@ private:
         if(ExceedsBudget(mesh.GetPointValues().size(),count,sizeof(Entry<Index>)*2+sizeof(Index)*2))
             return SetDirect<Index>(mesh,cancel,page);
         // 可选加速只在内存成功分配时生效；取消与读取错误原样上抛，不当作内存失败吞掉。
+        std::lock_guard<std::mutex> displayBuildLock(GetDisplayBuildMutex());
         try{return SetBuffered<Index>(mesh,cancel,page);}
         catch(const std::bad_alloc&){}
         catch(const std::length_error&){}
