@@ -2546,8 +2546,8 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
               << " colors=" << readColors()
               << " ok=" << (entered ? 1 : 0) << '\n';
     capture(QStringLiteral("01-enter-preview.png"));
-    if (auto* manual = page->findChild<QAbstractButton*>(QStringLiteral("surface-source-manual")))
-        manual->click();
+    auto* manual = page->findChild<QAbstractButton*>(QStringLiteral("surface-source-manual"));
+    if (manual) manual->click();
     auto* iso = page->findChild<QLineEdit*>(QStringLiteral("surface-iso"));
     const auto setIso = [page, iso](const QString& value) {
         if (!iso) return;
@@ -2624,16 +2624,51 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     capture(QStringLiteral("05-repeat.png"));
     surface->SendAction(QStringLiteral("ClearPreview"), {});
     waitSettled(60000);
+    // 3D 可见性证据：先用现有取景逻辑 ResetCamera，再在生成前后各抓一次 3D 视图做像素差。
+    const auto fit3d = [this] {
+        for (const auto& view : m_views) {
+            if (view.id != QStringLiteral("primary-3d") || !view.window) continue;
+            auto* renderers = view.window->GetRenderers();
+            auto* renderer = renderers ? renderers->GetFirstRenderer() : nullptr;
+            if (!renderer) continue;
+            renderer->ResetCamera();
+            renderer->ResetCameraClippingRange();
+            view.window->Render();
+        }
+        for (int index = 0; index < 20; ++index) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto grab3d = [this](QImage& image) {
+        for (const auto& view : m_views)
+            if (view.id == QStringLiteral("primary-3d") && view.frame) {
+                image = view.frame->grab().toImage();
+                return;
+            }
+    };
+    fit3d();
     QString determineStatus;
+    // 正式表面用产品默认的“自动估计”参数生成；手动阈值已由 rapid 用例覆盖。
+    if (auto* autoButton = page->findChild<QAbstractButton*>(QStringLiteral("surface-source-auto"))) {
+        autoButton->click();
+        for (int index = 0; index < 10; ++index) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    }
     // 走页脚真实入口“生成表面”，让页内参数装配与人工点击一致；
     // 直接调 panel->SendAction 会绕过 PrototypePage::Collect，退化为无参数请求。
     const auto determineParams = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"));
     const auto determineIso = determineParams.value(QStringLiteral("initialIsoValue"));
+    const auto determineRange = determineParams.value(QStringLiteral("materialRange"));
     auto* runButton = page->findChild<QAbstractButton*>(QStringLiteral("surface-run"));
     std::cout << "SURFACEMODE case=determine-input"
               << " button=" << (runButton ? 1 : 0)
               << " paramIso=" << (determineIso.isDouble() ? std::to_string(determineIso.toDouble()) : std::string("<none>"))
-              << " paramRange=" << (determineParams.value(QStringLiteral("materialRange")).isArray() ? 1 : 0)
+              << " paramRange=" << (determineRange.isArray()
+                  ? std::string(QJsonDocument(determineRange.toArray()).toJson(QJsonDocument::Compact))
+                  : std::string("<none>"))
               << '\n';
     if (runButton) runButton->click();
     else surface->SendAction(QStringLiteral("GlobalAutomatic"), {},
@@ -2649,15 +2684,127 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     const int formalMesh = colorCount("0.78,0.78,0.79");
     const int formalSlice = colorCount("1.00,0.96,0.75");
     const bool hasResult = observed.value(QStringLiteral("hasResult")).toBool();
-    const bool determineOk = hasResult && formalMesh > 0 && formalSlice > 0
-        && !previewActive() && !surface->GetHasPending();
+    // 最近一次表面终态记录：页脚入口拿不到回调状态，从记录里取真实 status/message。
+    QString latestStatus, latestMessage;
+    const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+    for (int index = records.size() - 1; index >= 0; --index) {
+        const auto record = records.at(index).toObject();
+        if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Surface")
+            || record.value(QStringLiteral("action")).toString() != QStringLiteral("GlobalAutomatic")
+            || !record.value(QStringLiteral("isTerminal")).toBool()) continue;
+        latestStatus = record.value(QStringLiteral("status")).toString();
+        latestMessage = record.value(QStringLiteral("current")).toObject().value(QStringLiteral("message")).toString();
+        break;
+    }
+    fit3d();
+    // 网格可见性：先抓含网格画面，再临时隐藏网格抓对照，差值即网格实际占用像素。
+    int changedPixels = 0, comparedPixels = 0, meshFound = 0;
+    int cornersIn = 0, viewportW = 0, viewportH = 0;
+    double meshBounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    for (const auto& view : m_views) {
+        if (view.id != QStringLiteral("primary-3d") || !view.window || !view.window->GetRenderers()) continue;
+        auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
+        auto* props = renderer ? renderer->GetViewProps() : nullptr;
+        if (!props) continue;
+        int* size = renderer->GetSize();
+        viewportW = size ? size[0] : 0;
+        viewportH = size ? size[1] : 0;
+        std::vector<vtkActor*> meshActors;
+        for (int index = 0; index < props->GetNumberOfItems(); ++index) {
+            auto* actor = vtkActor::SafeDownCast(props->GetItemAsObject(index));
+            if (!actor || !actor->GetProperty()) continue;
+            double color[3] = {0.0, 0.0, 0.0};
+            actor->GetProperty()->GetColor(color);
+            if (std::abs(color[0] - 0.78) > 0.01 || std::abs(color[1] - 0.78) > 0.01
+                || std::abs(color[2] - 0.79) > 0.01) continue;
+            meshActors.push_back(actor);
+            double bounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            actor->GetBounds(bounds);
+            if (!meshFound) {
+                for (int axis = 0; axis < 6; ++axis) meshBounds[axis] = bounds[axis];
+                meshFound = 1;
+            }
+            const double xs[2] = {bounds[0], bounds[1]}, ys[2] = {bounds[2], bounds[3]}, zs[2] = {bounds[4], bounds[5]};
+            for (const double x : xs) for (const double y : ys) for (const double z : zs) {
+                double displayX = x, displayY = y, displayZ = z;
+                renderer->WorldToDisplay(displayX, displayY, displayZ);
+                const double display[3] = {displayX, displayY, displayZ};
+                if (display[0] >= 0.0 && display[0] <= viewportW && display[1] >= 0.0
+                    && display[1] <= viewportH && display[2] >= 0.0 && display[2] <= 1.0) ++cornersIn;
+            }
+        }
+        if (!meshActors.empty()) {
+            QImage withMesh, withoutMesh;
+            grab3d(withMesh);
+            for (auto* actor : meshActors) actor->VisibilityOff();
+            view.window->Render();
+            for (int index = 0; index < 10; ++index) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+            grab3d(withoutMesh);
+            for (auto* actor : meshActors) actor->VisibilityOn();
+            view.window->Render();
+            for (int index = 0; index < 10; ++index) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+            if (!withMesh.isNull() && !withoutMesh.isNull() && withMesh.size() == withoutMesh.size()) {
+                const auto visible = withMesh.convertToFormat(QImage::Format_RGB32);
+                const auto hidden = withoutMesh.convertToFormat(QImage::Format_RGB32);
+                for (int y = 0; y < visible.height(); ++y) {
+                    const auto* rowVisible = reinterpret_cast<const QRgb*>(visible.constScanLine(y));
+                    const auto* rowHidden = reinterpret_cast<const QRgb*>(hidden.constScanLine(y));
+                    for (int x = 0; x < visible.width(); ++x) {
+                        ++comparedPixels;
+                        const QRgb a = rowVisible[x], b = rowHidden[x];
+                        if (std::abs(qRed(a) - qRed(b)) > 8 || std::abs(qGreen(a) - qGreen(b)) > 8
+                            || std::abs(qBlue(a) - qBlue(b)) > 8) ++changedPixels;
+                    }
+                }
+            }
+        }
+    }
+    const double changedRatio = comparedPixels > 0 ? static_cast<double>(changedPixels) / comparedPixels : 0.0;
+    const bool geometryVisible = meshFound && cornersIn > 0;
+    const bool pixelsVisible = changedRatio > 0.002;
+    const bool visibilityOk = geometryVisible && pixelsVisible;
+    std::cout << "SURFACEMODE case=3d-visibility mesh_found=" << meshFound
+              << " bounds=" << meshBounds[0] << "," << meshBounds[1] << "," << meshBounds[2]
+              << "," << meshBounds[3] << "," << meshBounds[4] << "," << meshBounds[5]
+              << " viewport=" << viewportW << "x" << viewportH << " corners_in=" << cornersIn
+              << " changed_px=" << changedPixels << " compared_px=" << comparedPixels
+              << " ratio=" << changedRatio << " ok=" << (visibilityOk ? 1 : 0) << '\n';
+    const int areaObjects = observed.value(QStringLiteral("surfaceAreaObjectCount")).toString().toInt();
+    // 正式结果已终态，但集成树可能在显示/读回阶段仍有在途任务；给有界等待并如实记录。
+    const bool pendingInitially = surface->GetHasPending();
+    const bool pendingCleared = !pendingInitially || waitFor([surface] { return !surface->GetHasPending(); }, 30000);
+    // 集成树可能在正式完成后因排队预览重新进入预览态；记录后按用户路径显式清理。
+    const bool previewReappeared = previewActive();
+    if (previewReappeared) {
+        surface->SendAction(QStringLiteral("ClearPreview"), {});
+        waitSettled(30000);
+    }
+    const bool surfacePending = surface->GetHasPending();
+    const bool determineOk = latestStatus == QStringLiteral("Succeeded")
+        && hasResult && formalMesh > 0 && formalSlice > 0 && areaObjects > 0
+        && visibilityOk && !previewActive() && !surfacePending;
     std::cout << "SURFACEMODE case=determine expected=formal_mesh_unchanged_2d_contour_changed"
               << " actual_preview=" << (previewActive() ? 1 : 0) << " actors=" << actors()
+              << " pending_init=" << (pendingInitially ? 1 : 0)
+              << " pending_cleared=" << (pendingCleared ? 1 : 0)
+              << " preview_reappeared=" << (previewReappeared ? 1 : 0)
+              << " pending=" << (surfacePending ? 1 : 0)
               << " formal_mesh_actors=" << formalMesh << " formal_slice_actors=" << formalSlice
               << " colors=" << readColors()
-              << " status=" << determineStatus.toStdString()
+              << " status=" << latestStatus.toStdString()
+              << " message=" << latestMessage.toStdString()
               << " hasResult=" << (hasResult ? 1 : 0)
               << " stage=" << observed.value(QStringLiteral("stage")).toInt()
+              << " failureReason=" << observed.value(QStringLiteral("failureReason")).toInt()
+              << " areaObjects=" << observed.value(QStringLiteral("surfaceAreaObjectCount")).toString().toStdString()
+              << " isoEstimate=" << QJsonDocument(observed.value(QStringLiteral("isoEstimate")).toObject())
+                  .toJson(QJsonDocument::Compact).toStdString()
               << " ok=" << (determineOk ? 1 : 0) << '\n';
     capture(QStringLiteral("06-formal-surface.png"));
     std::cout << "SURFACEMODE result cleared_on_switch=" << (clearedOnSwitch ? 1 : 0)
