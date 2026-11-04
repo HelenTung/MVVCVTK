@@ -8423,6 +8423,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(tag).arg(clicked ? 1 : 0).arg(ready ? 1 : 0).arg(GetFeedback()));
             noteCrop("preview-" + tag);
             shot("C13-" + tag + "-preview");
+            flush();
             return ready;
         };
         const auto confirmNode = [&](const QString& tag) {
@@ -8436,6 +8437,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 .arg(tag).arg(clicked ? 1 : 0).arg(ready ? 1 : 0).arg(GetFeedback()));
             noteCrop("confirm-" + tag);
             shot("C13-" + tag + "-confirm");
+            flush();
             return ready;
         };
         const auto exitCrop = [&](const QString& tag) {
@@ -8446,10 +8448,13 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             note(QString("CROP_EXIT %1 sent=%2 feedback=%3").arg(tag).arg(sent ? 1 : 0).arg(GetFeedback()));
             noteCrop("exit-" + tag);
             shot("C13-" + tag + "-exit");
+            flush();
         };
         navigate("mode-Roi", "nav-Crop");
         waitPage("crop");
         pump(600);
+        note("C13_STAGE crop-page-ready");
+        flush();
         // 1) 盒：保留内部→保留外部（同一几何，检验勾选是否立即改变预览）。
         setGeometry("Box");
         clickNamed("crop-keep-KeepInside");
