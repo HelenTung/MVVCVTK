@@ -641,10 +641,51 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
                 const std::uint64_t spatial=order.GetSpatial(i);
                 inverseHash.addData(reinterpret_cast<const char*>(&spatial),int(sizeof(spatial)));
             }
+            // 测试侧校验：严格逆排列 inverse[order[i]]==i 与 order[inverse[f]]==f。
+            bool permutationOk=true;std::uint64_t permutationFail=UINT64_MAX;
+            for(std::size_t i=0;i<faces;++i){
+                if(i%4096==0)context.checkpoint();
+                const auto face=order.GetFace(i);
+                if(face>=faces || order.GetSpatial(face)!=static_cast<std::uint64_t>(i)){
+                    permutationOk=false;permutationFail=i;break;
+                }
+            }
+            if(permutationOk)for(std::size_t f=0;f<faces;++f){
+                if(f%4096==0)context.checkpoint();
+                const auto spatial=order.GetSpatial(f);
+                if(spatial>=faces || order.GetFace(spatial)!=static_cast<std::uint64_t>(f)){
+                    permutationOk=false;permutationFail=f;break;
+                }
+            }
+            // 测试侧校验：GetRange 窗口与 order 顺序一致（整页覆盖与中点分割两种）。
+            bool rangeOk=true;std::uint64_t rangeFail=UINT64_MAX;
+            const auto page=FeatureInternal::SpatialFaceOrder::pageFaces;
+            for(std::size_t begin=0;begin<faces;begin+=page){
+                const auto end=std::min<std::size_t>(faces,begin+page);
+                std::uint64_t low=UINT64_MAX,high=0;
+                for(auto i=begin;i<end;++i){
+                    if(i%4096==0)context.checkpoint();
+                    const auto face=order.GetFace(i);
+                    low=std::min(low,face);high=std::max(high,face);
+                }
+                const auto all=order.GetRange(begin,end,low,high+1);
+                if(all.first!=begin||all.second!=end){rangeOk=false;rangeFail=begin;break;}
+                if(low<high){
+                    const auto middle=low+(high-low)/2;
+                    auto expect=begin;
+                    while(expect<end&&order.GetFace(expect)<middle)++expect;
+                    const auto part=order.GetRange(begin,end,middle,high+1);
+                    if(part.first!=expect||part.second!=end){rangeOk=false;rangeFail=begin;break;}
+                }
+            }
             QString body;
             QTextStream out(&body);out.setLocale(QLocale::c());
             out<<"order_sha256="<<QString::fromLatin1(orderHash.result().toHex())<<'\n';
             out<<"inverse_sha256="<<QString::fromLatin1(inverseHash.result().toHex())<<'\n';
+            out<<"permutation_ok="<<(permutationOk?1:0)<<'\n';
+            out<<"permutation_fail="<<qulonglong(permutationFail)<<'\n';
+            out<<"range_ok="<<(rangeOk?1:0)<<'\n';
+            out<<"range_fail="<<qulonglong(rangeFail)<<'\n';
             out<<"faces="<<qulonglong(faces)<<'\n';
             out<<"points="<<qulonglong(pointCount)<<'\n';
             out.flush();
@@ -653,7 +694,8 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             if(file.write(body.toUtf8())<0)throw std::runtime_error("显示序摘要写入失败");
             context.commit([&file]{ if(!file.commit())throw std::runtime_error("显示序摘要提交失败"); });
             return QJsonObject{{"orderSha256",QString::fromLatin1(orderHash.result().toHex())},
-                {"inverseSha256",QString::fromLatin1(inverseHash.result().toHex())},{"faces",QString::number(faces)}};
+                {"inverseSha256",QString::fromLatin1(inverseHash.result().toHex())},
+                {"permutationOk",permutationOk},{"rangeOk",rangeOk},{"faces",QString::number(faces)}};
         });
     },TestPolicy::Read);
 #if defined(MANUAL_ALIGNMENT)
