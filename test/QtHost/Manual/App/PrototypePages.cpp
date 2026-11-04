@@ -917,12 +917,18 @@ ProtoPageSpec BuildCropSpec()
     auto& keep = AddField(keepGroup, "crop-keep", "", "modes", "KeepInside");
     Options(keep, {{"KeepInside", "保留内部"}, {"RemoveInside", "保留外部"}});
     keep.columns = 2;
+    // 裁切保留方式：可取消互斥勾选，取消后为中性（不发送保留方式，退出预览）。
+    keep.cancellable = true;
+    keep.checkStyle = true;
+    keep.emptyValue = "";
     auto& shapeGroup = AddGroup(spec.groups, "裁切形状");
     auto& shape = AddField(shapeGroup, "crop-shape", "", "modes", "Box");
     Options(shape, {{"Box", "□ 盒形"}, {"Plane", "∕ 平面"}, {"Sphere", "○ 球形"}, {"Cylinder", "▱ 圆柱"}});
     shape.columns = 2;
-    // 裁切页与 ROI 共用可取消互斥勾选：取消后无形状，预览/确认禁用。
+    // 裁切页与 ROI 共用可取消互斥勾选；勾选即进入自动预览，取消退出并清理未确认预览。
     shape.cancellable = true;
+    shape.checkStyle = true;
+    shape.emptyValue = "";
     auto& exact = AddGroup(spec.groups, "精确参数", {}, true);
     auto& center = AddField(exact, "crop-center", "位置 / mm", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};

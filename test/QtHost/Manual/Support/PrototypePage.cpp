@@ -38,6 +38,7 @@
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QTimer>
+#include <QHideEvent>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -842,6 +843,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 if (field.checkStyle) {
                     // 勾选框外观：只换控件，互斥/可取消/提交仍复用 modes 的同一套逻辑。
                     button = new QCheckBox(label, holder);
+                    button->setProperty("uiCheck", true);
                 } else {
                     auto* tool = new QToolButton(holder);
                     tool->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -865,6 +867,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     button = tool;
                 }
                 button->setObjectName(field.id + "-" + field.options[index].first);
+                button->setCheckable(true);
+                button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
                 button->setProperty("fieldValue", field.options[index].first);
                 if (field.disabledOptions.contains(field.options[index].first)) {
                     // 保留可见入口但不可选；原因放 tooltip，避免静默按小端读取。
@@ -1510,8 +1514,31 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // 零件页切换页签后重新观察并读取目录/目标，避免使用切页前的旧状态。
     if (m_spec.id == "part" && field.id == "part-tabs")
         QTimer::singleShot(0, this, [this] { if (m_panel) m_panel->Observe(); Refresh(); });
-    if (m_spec.id == "crop" && (field.id.startsWith("crop-") || field.id == "crop-keep"))
-        InvalidateCropStage();
+    if (m_spec.id == "crop") {
+        // 几何参数变化都影响预览；crop-region 只影响正式 BuildResult，不重建预览。
+        static const QStringList previewFields{"crop-shape", "crop-keep", "crop-center", "crop-size",
+            "crop-radius", "crop-height", "crop-angles"};
+        if (previewFields.contains(field.id)) {
+            const bool modeField = field.id == "crop-shape" || field.id == "crop-keep";
+            if (!CropInputsReady()) {
+                // 取消勾选 = 中性态：结束工具并清理本次未确认预览，已确认结果保留。
+                CancelCropPreview();
+            } else if (modeField) {
+                // 勾选/切换：先结束当前工具与草稿，再防抖重建预览。
+                m_cropEntered = true;
+                m_cropPreviewReady = false;
+                m_cropConfirmed = false;
+                if (m_panel) {
+                    try { m_panel->SendAction("Exit", QJsonObject{}); } catch (const std::exception&) {}
+                }
+                ScheduleCropPreview();
+            } else if (m_cropEntered) {
+                ScheduleCropPreview();
+            } else {
+                InvalidateCropStage();
+            }
+        }
+    }
     // 零件编辑参数变化后候选失效，应用修改重新置灰。
     if (m_spec.id == "part" && m_partPreviewReady) {
         m_partPreviewReady = false;
@@ -2451,18 +2478,18 @@ void PrototypePage::UpdateFooterState()
     }
     // 裁切：确认按钮只在预览节点生成后可用，保存 ROI 只在结果发布后可用。
     if (m_spec.id == "crop") {
-        const bool hasShape = !m_values.value("crop-shape").toString().isEmpty();
+        // 形状或保留方式为中性时不生成预览；勾选变化会自动触发预览，按钮仅作手动重试。
+        const bool hasShape = CropInputsReady();
         if (auto* item = m_footerButtons.value("crop-preview")) {
-            // 预热只是后台优化：按钮始终可点，预热完成前的点击排队，不放宽也不拦截。
             item->setEnabled(hasShape && !m_cropPreviewing);
-            item->setToolTip(!hasShape ? QStringLiteral("请选择形状。")
+            item->setToolTip(!hasShape ? QStringLiteral("请勾选形状和保留方式。")
                 : m_cropPreviewing ? QString("正在创建裁切预览…") : QString());
         }
         if (auto* item = m_footerButtons.value("crop-build")) {
             item->setEnabled(hasShape && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
-            item->setToolTip(!hasShape ? QStringLiteral("请选择形状。")
+            item->setToolTip(!hasShape ? QStringLiteral("请勾选形状和保留方式。")
                 : m_cropConfirming ? QString("正在等待视图收口并确认裁切预览…")
-                : (m_cropPreviewReady ? QString() : QString("先预览裁切结果后启用。")));
+                : (m_cropPreviewReady ? QString() : QString("正在生成预览，稍后自动启用。")));
         }
         if (auto* item = m_footerButtons.value("crop-save-roi")) {
             item->setEnabled(m_cropConfirmed);
@@ -2863,6 +2890,90 @@ void PrototypePage::InvalidateCropStage()
     m_cropConfirmed = false;
     UpdateFooterState();
 }
+bool PrototypePage::CropInputsReady() const
+{
+    return !m_values.value("crop-shape").toString().isEmpty()
+        && !m_values.value("crop-keep").toString().isEmpty();
+}
+void PrototypePage::ResetCropTracking()
+{
+    if (m_cropAutoTimer) m_cropAutoTimer->stop();
+    ++m_cropPreviewGeneration;
+    m_cropEntered = false;
+    m_cropHasPublishedBase = false;
+    m_cropPreviewNode.clear();
+    m_cropParentNode.clear();
+    m_cropPreviewing = false;
+    m_cropPreviewReady = false;
+    m_cropConfirming = false;
+    m_cropConfirmed = false;
+    UpdateFooterState();
+}
+void PrototypePage::ScheduleCropPreview()
+{
+    if (m_spec.id != "crop" || !m_panel) return;
+    // 页面参数连续变化时只保留最后一次：250 ms 防抖，避免每敲一位就追加历史。
+    if (!m_cropAutoTimer) {
+        m_cropAutoTimer = new QTimer(this);
+        m_cropAutoTimer->setSingleShot(true);
+        m_cropAutoTimer->setInterval(250);
+        connect(m_cropAutoTimer, &QTimer::timeout, this, [this] { OnCropAutoPreview(); });
+    }
+    m_cropAutoTimer->start();
+}
+void PrototypePage::OnCropAutoPreview()
+{
+    if (m_spec.id != "crop" || !m_panel || !m_cropEntered || !CropInputsReady()) return;
+    // 预览链进行中：等它结束再按最新参数重建，不并发追加历史。
+    if (m_cropPreviewing || m_cropConfirming) { ScheduleCropPreview(); return; }
+    if (m_cropPreviewNode.isEmpty()) { SendCropPreview(); return; }
+    // 先删除本次未确认预览，回到同一父节点后重新追加；已确认节点不在此跟踪范围。
+    const auto previous = m_cropPreviewNode;
+    m_cropPreviewNode.clear();
+    m_cropPreviewing = true;
+    UpdateFooterState();
+    try {
+        m_panel->SendAction("PruneSubtree", QJsonObject{{"nodeId", previous}},
+            [this](const QString& status, const QJsonObject& result) {
+                m_cropPreviewing = false;
+                if (status != "Succeeded" && status != "Observed") {
+                    const auto message = result.value("message").toString();
+                    SetStatus(message.isEmpty() ? QStringLiteral("清理上一次裁切预览失败") : message, true);
+                }
+                if (m_cropEntered && CropInputsReady()) SendCropPreview();
+                else UpdateFooterState();
+            });
+    } catch (const std::exception& error) {
+        m_cropPreviewing = false;
+        SetStatus(QString::fromUtf8(error.what()), true);
+    }
+}
+void PrototypePage::CancelCropPreview()
+{
+    if (m_cropAutoTimer) m_cropAutoTimer->stop();
+    ++m_cropPreviewGeneration;
+    m_cropEntered = false;
+    m_cropPreviewing = false;
+    m_cropPreviewReady = false;
+    m_cropConfirming = false;
+    m_cropConfirmed = false;
+    m_cropParentNode.clear();
+    const auto preview = m_cropPreviewNode;
+    m_cropPreviewNode.clear();
+    UpdateFooterState();
+    if (!m_panel) return;
+    // 先结束交互工具；随后只清理本次未确认预览节点，已确认节点与结果保留。
+    const auto prune = [this](const QString& node) {
+        if (node.isEmpty() || !m_panel) return;
+        try { m_panel->SendAction("PruneSubtree", QJsonObject{{"nodeId", node}}); }
+        catch (const std::exception&) {}
+    };
+    try {
+        m_panel->SendAction("Exit", QJsonObject{}, [prune, preview](const QString&, const QJsonObject&) { prune(preview); });
+    } catch (const std::exception&) {
+        prune(preview);
+    }
+}
 bool PrototypePage::SendCropPreview()
 {
     if (!m_panel) return false;
@@ -2944,7 +3055,10 @@ bool PrototypePage::SendCropPreview()
     matrix.append(0.0);
     matrix.append(1.0);
     QJsonArray axis{rotation[2], rotation[5], rotation[8]};
-    QJsonObject exact{{"parentNodeId", "Root"}, {"shape", shape}, {"removalMode", removal},
+    // 首次从 Root 追加；已有确认结果时在上一次已应用节点上继续（Applied 由适配层解析）。
+    if (m_cropParentNode.isEmpty())
+        m_cropParentNode = m_cropHasPublishedBase ? QStringLiteral("Applied") : QStringLiteral("Root");
+    QJsonObject exact{{"parentNodeId", m_cropParentNode}, {"shape", shape}, {"removalMode", removal},
         {"matrix", matrix}, {"center", center}, {"axis", axis},
         {"radius", shape == "Sphere" || shape == "Cylinder" ? radius : 1.0},
         {"height", shape == "Cylinder" ? height : 1.0}};
@@ -3021,6 +3135,7 @@ bool PrototypePage::SendCropPreview()
                                 SetStatus(message.isEmpty() ? QStringLiteral("精确裁切预览失败") : message, true);
                                 return;
                             }
+                            m_cropPreviewNode = appendResult.value("nodeId").toString();
                             m_cropPreviewing = false;
                             m_cropPreviewReady = true;
                             m_cropConfirmed = false;
@@ -3119,6 +3234,10 @@ void PrototypePage::SendCropConfirm()
                         if (buildStatus == "Published") {
                             m_cropConfirmed = true;
                             m_cropConfirming = false;
+                            // 本次预览已转为确认节点：后续追加改在上一次已应用节点上继续。
+                            m_cropHasPublishedBase = true;
+                            m_cropPreviewNode.clear();
+                            m_cropParentNode.clear();
                             UpdateFooterState();
                             return;
                         }
@@ -5305,7 +5424,7 @@ void PrototypePage::RefreshDataDefaults()
     if (!m_panel) return;
     const auto session = m_panel->GetSession();
     const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-    if (!input) { m_dataDefaultsSignature.clear(); return; }
+    if (!input) { m_dataDefaultsSignature.clear(); if (m_spec.id == "crop") ResetCropTracking(); return; }
     QString signature = GetRefText(input->dataRevision);
     for (int axis = 0; axis < 3; ++axis)
         signature += QString("|%1,%2,%3").arg(input->dims[axis])
@@ -5315,6 +5434,8 @@ void PrototypePage::RefreshDataDefaults()
     if (m_spec.id == "artifact") signature += "|" + m_values.value("artifact-axis").toString();
     if (signature == m_dataDefaultsSignature) return;
     m_dataDefaultsSignature = signature;
+    // 换源/换数据：裁切文档随源重建，本轮预览跟踪失效；确认结果属于旧源，不再作为增量基线。
+    if (m_spec.id == "crop") ResetCropTracking();
 
     std::array<double, 3> extent{};
     for (int axis = 0; axis < 3; ++axis)
@@ -5560,6 +5681,12 @@ void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue
                 / (maximum - minimum) * 10000.0), 10000));
         }
     }
+}
+void PrototypePage::hideEvent(QHideEvent* event)
+{
+    // 离开裁切页：结束交互工具并清理本轮未确认预览；确认节点与历史结果保留。
+    if (m_spec.id == "crop" && m_cropEntered) CancelCropPreview();
+    QWidget::hideEvent(event);
 }
 void PrototypePage::showEvent(QShowEvent* event)
 {
