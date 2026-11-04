@@ -251,6 +251,46 @@ bool SendRequest(VtkAppHostSession& session,HostRequest&& request,bool expected=
     }
     return Check(completion->done && completion->success==expected,"Host request outcome");
 }
+const char* RenderStatusName(HostRenderStatus status) {
+    switch(status){
+    case HostRenderStatus::Unchanged:return "Unchanged";
+    case HostRenderStatus::Rendered:return "Rendered";
+    case HostRenderStatus::Deferred:return "Deferred";
+    case HostRenderStatus::Failed:return "Failed";
+    case HostRenderStatus::Stopped:return "Stopped";
+    }
+    return "Unknown";
+}
+HostRenderResult RenderUntilRendered(VtkAppHostSession& session,
+    const std::vector<std::string>& viewIds) {
+    // Deferred 是契约内的正常返回态：调用方先 SendUpdates 再重试，直到实际绘制。
+    HostRenderRequest request;
+    request.viewIds=viewIds;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    HostRenderResult result;
+    int attempts=0;
+    for(;;){
+        result=session.SendRender(request);
+        ++attempts;
+        if(result.status!=HostRenderStatus::Deferred)break;
+        if(std::chrono::steady_clock::now()>=deadline){
+            std::cerr<<"FAIL: SendRender stayed Deferred after "<<attempts<<" attempts\n";
+            break;
+        }
+        session.SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return result;
+}
+bool CheckRendered(const HostRenderResult& result,const char* message) {
+    if(result.status!=HostRenderStatus::Rendered){
+        std::cerr<<"  render status="<<RenderStatusName(result.status)<<" views:";
+        for(const auto& view:result.views)
+            std::cerr<<' '<<view.viewId<<'='<<RenderStatusName(view.status);
+        std::cerr<<'\n';
+    }
+    return Check(result.status==HostRenderStatus::Rendered,message);
+}
 HostReloadRequest GetReload(float spacing) {
     HostReloadRequest request;
     request.geometry.dimensions={12,16,20};
@@ -279,7 +319,7 @@ void TestHost() {
     VtkAppHostSession session(std::move(config));
     if(!Check(session.BuildSession(),"Host build"))return;
     if(!SendRequest(session,GetReload(0.02f)))return;
-    session.SendUpdates(); session.SendRender({{"primary","slice"}});
+    session.SendUpdates(); CheckRendered(RenderUntilRendered(session,{"primary","slice"}),"initial draw rendered");
     HostViewTarget target; target.viewId="primary";
     auto state=session.GetRenderViewState(target);
     if(!Check(state && state->rulerState.status==HostRulerStatus::Visible,"Host physical ruler drawn")) {session.Stop();return;}
@@ -294,11 +334,31 @@ void TestHost() {
     auto descriptor=session.GetImageDescriptor();
     Check(descriptor && descriptor->dataRevision==state->rulerState.dataRevision,"ruler committed input identity");
     const auto originalRevision=state->rulerState.dataRevision;
+    // 确定性 Deferred：直接 SendRequest 不泵 SendUpdates，下一次 SendRender 必须延后而非吞掉绘制。
+    const auto beforeScene=session.GetSceneViewState(target);
+    const auto renderedBefore=beforeScene?beforeScene->renderedEpoch:0;
+    HostViewSetRequest direct;
+    direct.targetView=target; direct.ruler=HostRulerParams{};
+    direct.ruler->unit=HostRulerUnit::Millimeter;
+    Check(session.SendRequest(std::move(direct)).status==HostAdmissionStatus::Accepted,
+        "direct view request accepted");
+    const auto deferredRender=session.SendRender({{"primary"}});
+    Check(deferredRender.status==HostRenderStatus::Deferred,
+        "uncommitted view change defers the next draw");
+    CheckRendered(RenderUntilRendered(session,{"primary"}),"deferred draw completes after SendUpdates");
+    const auto renderedScene=session.GetSceneViewState(target);
+    auto liveState=session.GetRenderViewState(target);
+    Check(beforeScene && renderedScene && renderedScene->renderedEpoch>renderedBefore,
+        "retry advances renderedEpoch");
+    Check(renderedScene && renderedScene->presentation && liveState
+        && renderedScene->presentation->rulerState.status==HostRulerStatus::Visible
+        && renderedScene->presentation->rulerState.dataRevision==liveState->rulerState.dataRevision,
+        "deferred retry refreshes the scene snapshot");
     HostViewSetRequest unit;
     unit.targetView=target; unit.ruler=HostRulerParams{};
     unit.ruler->unit=HostRulerUnit::Micrometer;
     unit.ruler->position=HostRulerPosition::TopLeft;
-    SendRequest(session,std::move(unit)); session.SendRender({{"primary"}});
+    SendRequest(session,std::move(unit)); CheckRendered(RenderUntilRendered(session,{"primary"}),"unit change drawn");
     state=session.GetRenderViewState(target);
     Check(state->rulerState.label.find(" um")!=std::string::npos,"Host micrometer display");
     Check(session.GetImageDescriptor()->dataRevision==originalRevision && session.GetImageDescriptor()->spacing==descriptor->spacing,"unit change does not recalibrate data");
@@ -314,7 +374,7 @@ void TestHost() {
     // SendUpdates 提交新主图后，未绘制的标尺不能对外保留旧的 Visible 结果。
     state=session.GetRenderViewState(target);
     Check(state->dataRevision!=before && state->rulerState.status==HostRulerStatus::Pending,"new committed input awaits draw");
-    session.SendRender({{"primary","slice"}});
+    CheckRendered(RenderUntilRendered(session,{"primary","slice"}),"A/B draw rendered");
     state=session.GetRenderViewState(target);
     Check(state->rulerState.dataRevision==state->dataRevision,"A/B switch same draw identity");
     scene=session.GetSceneViewState(target);
@@ -324,10 +384,10 @@ void TestHost() {
     HostSessionSetRequest calibration;calibration.spacing=std::array<double,3>{0.2,0.3,0.4};
     SendRequest(session,std::move(calibration));
     for(int i=0;i<10;++i)session.SendUpdates();
-    session.SendRender({{"primary","slice"}});
+    CheckRendered(RenderUntilRendered(session,{"primary","slice"}),"spacing calibration drawn");
     Check(session.GetRenderViewState(target)->rulerState.dataRevision==session.GetImageDescriptor()->dataRevision,"spacing calibration follows geometry revision");
     HostViewSetRequest hide;hide.targetView=target;hide.visibility=HostVisibilityParams{};hide.visibility->isRulerVisible=false;
-    SendRequest(session,std::move(hide));session.SendRender({{"primary"}});
+    SendRequest(session,std::move(hide));CheckRendered(RenderUntilRendered(session,{"primary"}),"visibility change drawn");
     Check(session.GetRenderViewState(target)->rulerState.status==HostRulerStatus::Hidden,"legacy visibility controls unified ruler");
     HostViewTarget other;other.viewId="slice";
     Check(session.GetRenderViewState(other)->rulerState.status==HostRulerStatus::Visible,"other view unaffected");
