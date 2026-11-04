@@ -5399,7 +5399,7 @@ bool TestWindow::ApplyState(const QString& state)
                 const auto rowId=needRow(id);
                 rec("params",id,rowId.isEmpty()?true:row(rowId),rowId.isEmpty()?"target-always":rowId);
                 const bool off=click("part-tools-"+id);
-                rec("exit",id,off&&!any(),"any=0");
+                rec("exit",id,off&&!any(),QString("any=%1 off=%2").arg(any()?1:0).arg(off?1:0));
             }
             click("part-tools-paint");
             const bool switched=click("part-tools-merge");
