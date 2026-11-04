@@ -7078,6 +7078,34 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             pump(800);grab().save(dir.filePath("scale-no2d.png"));
             note("SCALE_SHOT no2d " + rulerStates());
         }
+        // 关→开→再关：可见性开关必须让每个视图的 rulerState 在 Visible/Hidden
+        // 之间实际翻转；只改掩码而不重算重绘时该状态保持不变。
+        const auto rulerStatus=[&](const char* id) {
+            const auto state=GetSession()?GetSession()->GetRenderViewState({std::string(id)}):std::optional<HostRenderViewState>{};
+            return state?static_cast<int>(state->rulerState.status):-1;
+        };
+        const std::vector<const char*> sliceIds{"slice-top-down","slice-front-back","slice-left-right"};
+        const auto checkToggle=[&](QCheckBox* box,bool checked,const char* tag,
+            const std::vector<const char*>& ids,bool expectVisible,bool& isOk) {
+            if(box&&box->isChecked()!=checked)box->click();
+            pump(800);
+            note(QString("SCALE_SHOT %1 %2").arg(QString::fromLatin1(tag)).arg(rulerStates()));
+            const int expected=static_cast<int>(expectVisible?HostRulerStatus::Visible:HostRulerStatus::Hidden);
+            bool isStepOk=box!=nullptr;
+            for(const auto* id:ids)isStepOk=isStepOk&&rulerStatus(id)==expected;
+            std::cout<<"SCALE_TOGGLE "<<tag<<" expected="<<expected<<" ok="<<(isStepOk?1:0)<<'\n';
+            isOk=isOk&&isStepOk;
+        };
+        bool isToggleOk=true;
+        auto* toggle3d=visibleCheck(ActivePage(),"display-ruler",true);
+        auto* toggle2d=visibleCheck(ActivePage(),"display-ruler-2d",true);
+        checkToggle(toggle3d,false,"off3d",{"primary-3d"},false,isToggleOk);
+        checkToggle(toggle3d,true,"on3d",{"primary-3d"},true,isToggleOk);
+        checkToggle(toggle3d,false,"off3d-again",{"primary-3d"},false,isToggleOk);
+        checkToggle(toggle2d,false,"off2d",sliceIds,false,isToggleOk);
+        checkToggle(toggle2d,true,"on2d",sliceIds,true,isToggleOk);
+        checkToggle(toggle2d,false,"off2d-again",sliceIds,false,isToggleOk);
+        std::cout<<"SCALE_TOGGLE_RESULT "<<(isToggleOk?"pass":"fail")<<'\n';
         std::cout << "SCALE_SHOT_DONE" << '\n';
     } else if (chainId == "S3") {
         // ROI 约束 → 表面：按用户方式在表面页选择 ROI，核对请求修订与选区结果。

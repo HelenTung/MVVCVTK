@@ -432,6 +432,10 @@ private:
         if (update.background) m_service->SetBackground(*update.background);
         if (update.visibility) {
             const auto& visibility = *update.visibility;
+            const bool hasVisibilityChange = visibility.isPlanes3DVisible.has_value()
+                || visibility.isCrosshairVisible.has_value()
+                || visibility.isRulerVisible.has_value()
+                || visibility.isGrayImageVisible.has_value();
             if (visibility.isPlanes3DVisible) {
                 m_service->SetElementVisible(
                     VisFlags::Planes3D,
@@ -451,6 +455,11 @@ private:
                 m_service->SetElementVisible(
                     VisFlags::GrayImage,
                     *visibility.isGrayImageVisible);
+            }
+            // 可见性写入在视图事务里只落状态；必须显式发布本帧增量，否则
+            // 比例尺/平面等叠加层不会重算，界面开关看起来无效。
+            if (hasVisibilityChange) {
+                m_service->SendViewUpdateFlags(UpdateFlags::Visibility);
             }
         }
         return true;

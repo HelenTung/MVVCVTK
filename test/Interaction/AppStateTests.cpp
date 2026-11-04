@@ -334,5 +334,29 @@ int AppStateSuite::GetFailCount() const
         std::cerr << "An auto refresh must not overwrite explicit TF intent.\n";
         ++failureCount;
     }
+
+    // 可见性开关必须逐次发布 Visibility 事件；比例尺、参考平面等叠加层靠该
+    // 增量重算并重绘，重复写同值不得重复广播。
+    const auto visibilitySink = std::make_shared<StateEventSink>();
+    ViewPresentationState visibilityState(visibilitySink);
+    const std::size_t visibilityBase = visibilitySink->GetEvents().size();
+    visibilityState.SetElementVisible(VisFlags::Ruler, false);
+    const bool isOff1 = (visibilityState.GetVisibilityMask() & VisFlags::Ruler) == 0
+        && visibilitySink->GetEvents().size() == visibilityBase + 1
+        && visibilitySink->GetEvents().back() == UpdateFlags::Visibility;
+    visibilityState.SetElementVisible(VisFlags::Ruler, false);
+    const bool isOffRepeatSilent = visibilitySink->GetEvents().size() == visibilityBase + 1;
+    visibilityState.SetElementVisible(VisFlags::Ruler, true);
+    const bool isOn = (visibilityState.GetVisibilityMask() & VisFlags::Ruler) != 0
+        && visibilitySink->GetEvents().size() == visibilityBase + 2
+        && visibilitySink->GetEvents().back() == UpdateFlags::Visibility;
+    visibilityState.SetElementVisible(VisFlags::Ruler, false);
+    const bool isOff2 = (visibilityState.GetVisibilityMask() & VisFlags::Ruler) == 0
+        && visibilitySink->GetEvents().size() == visibilityBase + 3
+        && visibilitySink->GetEvents().back() == UpdateFlags::Visibility;
+    if (!isOff1 || !isOffRepeatSilent || !isOn || !isOff2) {
+        std::cerr << "Visibility toggles must publish exactly one Visibility event per change.\n";
+        ++failureCount;
+    }
     return failureCount;
 }
