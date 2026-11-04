@@ -6,6 +6,7 @@
 #include "Support/RoiSelection.h"
 #include "Support/ReportDocument.h"
 #include "Support/SurfaceRead.h"
+#include "Support/SurfaceProperties.h"
 #include <QPointer>
 #include <QComboBox>
 #include <QFile>
@@ -457,6 +458,35 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         panel->SetComplete(id, "Observed", {{"mesh", GetRefText(snapshot->meshRevision)}, {"source", GetRefText(snapshot->sourceRevision)},
             {"generation",GetRefText(snapshot->dataRevision)},{"canonicalParameters",QString::fromStdString(snapshot->canonicalParameters)},{"inputs",inputs},
             {"samples", samples}, {"totalPoints", QString::number(points.size())}});
+    }, TestPolicy::Read);
+    // 表面节点右键“属性”：摘要一次读取，对象明细按页读取，避免为大量对象一次创建全部行控件。
+    const auto surfaceProperties = std::make_shared<QPointer<SurfacePropertiesDialog>>();
+    panel->AttachAction("SurfaceProperties", {}, [panel, feature, formalStatistics, surfaceProperties](auto id, const auto&) {
+        if (!*surfaceProperties) *surfaceProperties = new SurfacePropertiesDialog(panel);
+        auto* dialog = surfaceProperties->data();
+        const auto current = panel->GetSession()->GetImageDescriptor();
+        const auto read = [feature, formalStatistics, current](std::uint64_t offset, std::size_t count) {
+            auto summary = GetSurface(feature, *formalStatistics, static_cast<std::size_t>(offset), count);
+            const auto snapshot = feature->GetSurfaceSnapshot();
+            if (!snapshot) return summary;
+            summary["purpose"] = static_cast<int>(snapshot->purpose);
+            summary["source"] = GetRefText(snapshot->sourceRevision);
+            summary["formalSource"] = GetRefText(snapshot->sourceRevision);
+            summary["generation"] = GetRefText(snapshot->dataRevision);
+            summary["mesh"] = GetRefText(snapshot->meshRevision);
+            summary["resultRevision"] = QString::number(snapshot->resultRevision);
+            summary["requestId"] = QString::number(snapshot->requestId);
+            summary["modelUnit"] = QString::fromStdString(snapshot->modelUnit);
+            summary["coordinateFrame"] = QString::fromStdString(snapshot->coordinateFrame);
+            summary["resultScope"] = QString::fromStdString(snapshot->resultScope);
+            summary["algorithmRevision"] = QString::number(snapshot->algorithmRevision);
+            summary["parameterFingerprint"] = QString::number(snapshot->parameterFingerprint);
+            summary["isCurrentInput"] = current && snapshot->sourceRevision == current->dataRevision;
+            return summary;
+        };
+        dialog->ShowProperties(read);
+        const auto snapshot = feature->GetSurfaceSnapshot();
+        panel->SetComplete(id, "Observed", snapshot ? QJsonObject{{"mesh", GetRefText(snapshot->meshRevision)}, {"source", GetRefText(snapshot->sourceRevision)}} : QJsonObject{});
     }, TestPolicy::Read);
     panel->AttachAction("ExportNominalMeshFixture", {{"outputPath", ""}, {"transform", GetValues(roiIdentityMatrix)}, {"selectionOnly", true}},
         [panel, feature](auto id, const auto& p) {

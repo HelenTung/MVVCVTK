@@ -297,17 +297,9 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
     if (module == "Surface" && s["hasPreview"].toBool()) children.append(Node("surface-preview:" + s["previewRequestId"].toString(),
         "等值面预览 · "+s["previewPoints"].toString()+" 点", s["isOverlayVisible"].toBool() ? "显示" : "隐藏", {"Visibility", "ClearPreview"}));
     if (module == "Surface" && !Ref(s["mesh"]).isEmpty()) {
-        QJsonArray objects{Node("surface-accepted", "有效测量点", s["acceptedPoints"].toString()), Node("surface-rejected", "无效点", s["rejectedPoints"].toString())};
-        for (const auto value : s["objects"].toArray()) { const auto object = value.toObject(); objects.append(Node("surface-object:" + Ref(s["mesh"]) + ":" + QString::number(object["objectIndex"].toInt()),
-            "表面对象 " + QString::number(object["objectIndex"].toInt()), object["closed"].toBool() ? "闭合" : "开放")); }
-        if (result["mesh"] == s["mesh"] && result["samples"].isArray()) {
-            QJsonArray samples; const auto values = result["samples"].toArray();
-            for (int i = 0; i < qMin(128, values.size()); ++i) { const auto point = values[i].toObject(); samples.append(Node("sample:" + Ref(s["mesh"]) + ":" + point["vertexId"].toString(),
-                "采样点 " + point["vertexId"].toString(), Values(point["sourcePoint"]).replace(" × ", ", "))); }
-            objects.append(Node("samples:" + Ref(s["mesh"]), QString("采样点 · 显示 %1 / %2").arg(samples.size()).arg(values.size()), "源坐标", {"SamplePoints"}, {}, samples));
-        }
+        // 计数、对象状态与量值由右键“属性”按需读取；目录树只保留表面节点与操作，避免逐对象展开。
         children.append(Node("surface:" + Ref(s["mesh"]), (s["hasPreview"].toBool()?"保留的正式表面 · ":"正式表面网格 · ") + s["points"].toString() + " 点", !s["isFormalCurrent"].toBool() ? "旧来源的正式网格" : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
-            {"SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"}, {}, objects));
+            {"SurfaceProperties", "SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"}));
     }
     if (module == "Surface" && s["hasIso"].toBool()) children.append(Node("surface-iso", "材料阈值 · " + QString::number(s["isoEstimate"].toObject()["iso"].toDouble()), "当前结果", {"GlobalAutomatic", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"},
         {{"GlobalAutomatic", QJsonObject{{"initialIsoValue", s["isoEstimate"].toObject()["iso"]},
