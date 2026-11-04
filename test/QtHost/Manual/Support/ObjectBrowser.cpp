@@ -219,7 +219,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             }
             const auto kind=node["kind"].toString();
             const auto text = action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
-                : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果…")
+                : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
                 : GetActionText(module,action);
             menu.addAction(text,this,[this,id=node["id"].toString(),action] {
                 SendObjectAction(id,action);

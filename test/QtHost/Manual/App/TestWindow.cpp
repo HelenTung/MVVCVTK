@@ -1347,6 +1347,11 @@ void TestWindow::BuildSceneDock()
         if(action=="UnloadResult" && objectId=="scene:root"){
             const auto switchTo=values.value("switchTo").toString();
             values.remove("switchTo");
+            // 与删除结果/删除零件共用同一确认样式；不新造对话框。
+            if(QMessageBox::question(this,QStringLiteral("关闭当前数据"),
+                switchTo.isEmpty()?QStringLiteral("关闭后当前输入回到空态，可从导入页重新打开。")
+                    :QStringLiteral("将先切换到另一份体数据，再卸载当前数据。"),
+                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
             auto sendUnload=[page,module,objectId,values]() mutable {
                 auto params=page->GetActionParameters("UnloadResult");
                 for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
