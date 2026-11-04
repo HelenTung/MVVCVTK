@@ -69,6 +69,11 @@ public:
     std::function<bool(DataRevisionRef)> getResultRetained;
     std::function<DataCommitResult(DataRevisionRef,bool)> setResultRetained;
     std::function<DataCommitResult(DataRevisionRef)> unloadResult;
+    // 仅删除失败补偿：恢复表面结果绑定；正常删除路径不得调用。
+    std::function<DataCommitResult(const std::string&,DataRevisionRef)> restoreResultBinding;
+    // 只读诊断：用于删除前后断言修订与作用域的 lifetime 状态，不改变业务状态。
+    std::function<QJsonObject(DataRevisionRef)> getResultLifetime;
+    std::function<QJsonObject(const QString&)> getScopeLifetime;
     std::function<std::optional<ImageDescriptor>(DataRevisionRef)> getImageInput;
     std::function<QJsonObject()> getViewTransforms;
     // 当前视图相机矩阵：sourceToView/viewToClip（行主序 16 个数），供投影轮廓 ROI 使用。

@@ -44,6 +44,11 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     context.workflow.getResultRetained = [retention](DataRevisionRef ref) { return retention->GetRetained(ref); };
     context.workflow.setResultRetained = [retention](DataRevisionRef ref, bool retained) { return retention->SetRetained(ref,retained); };
     context.workflow.unloadResult = [retention](DataRevisionRef ref) { return retention->UnloadResult(ref); };
+    context.workflow.restoreResultBinding = [retention](const std::string& name, DataRevisionRef target) {
+        return retention->RestoreBinding(name,target);
+    };
+    context.workflow.getResultLifetime = [retention](DataRevisionRef ref) { return retention->GetRevisionLifetime(ref); };
+    context.workflow.getScopeLifetime = [retention](const QString& scope) { return retention->GetScopeLifetime(scope); };
     context.workflow.getPublishedGraph = [session, &workflow = context.workflow] {
         const auto host = session.lock();
         return host ? workflow.GetPublishedGraph(*host) : QJsonObject{};

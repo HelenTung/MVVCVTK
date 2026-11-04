@@ -26,6 +26,7 @@ QString GetActionDescription(const QString& module, const QString& action)
         if(action=="DrawContour3D")return "基于冻结投影视角和有限深度进行体积圈选；不是任意三维折线闭合成体。";
     }
     if (action == "UseData") return "将所选已发布体数据设为当前输入，再执行所需业务；需要长期保留的旧结果请先选择保留。";
+    if (module == "Surface" && action == "UnloadResult") return "删除当前正式表面结果并释放显示缓存与数据图内存；壁厚、对齐等下游结果或长期保留仍依赖时拒绝并保留。";
     if (action == "KeepResult") return "长期保留所选结果及其输入依赖，重复计算不会自动回收它。";
     if (action == "ReleaseResult") return "取消长期保留；当前结果和仍被业务依赖的结果继续保留，其余旧结果可以回收。";
     if (action == "UnloadResult") return "卸载所选数据或结果。若当前显示、下游业务、读取任务或长期保留仍依赖它，将拒绝卸载。";
@@ -133,6 +134,7 @@ QString GetActionText(const QString& module, const QString& action)
         {"Alignment.ApplyModelPose", "应用模型显示姿态"}, {"Alignment.SetSceneDisplay", "显示检测场景"},
         {"Alignment.EvaluateVoxelVolume", "统计体素体积"}, {"Alignment.VoxelVolumeResult", "查看体素体积"}, {"Alignment.ExportReport", "导出计量报告"},
         {"Wall.ExportComparison", "导出壁厚明细"},
+        {"Surface.UnloadResult", "删除结果…"},
         {"Wall.Start", "计算局部壁厚"}, {"Wall.Result", "查看壁厚结果"}, {"Wall.SetEvaluation", "更新壁厚公差"},
         {"Wall.SetDisplay", "应用壁厚显示"}, {"Wall.SetActive", "激活壁厚结果"}, {"Wall.SelectSample", "定位壁厚采样"},
         {"Crop.Start", "开始裁剪"}, {"Gap.Start", "开始孔隙分析"}, {"Part.Start", "开始分割"},

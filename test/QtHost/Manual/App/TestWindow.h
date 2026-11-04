@@ -84,6 +84,8 @@ public:
     void RunClickChain2(const QString& outputDir);
     // 测试钩子：10 条业务组合链（整卷、点击驱动、形状轮换、重复稳定性）。
     void RunChainCombo(const QString& outputDir, const QString& chainId);
+    // 真实数据表面结果删除：测定→删除→等待 Released，输出目录/内存/修订状态与截图。
+    void RunSurfaceDeleteProbe(const QString& outputDir);
     // 测试钩子：逐形状保存 ROI（含特殊形状修复验证）。
     void RunRoiShapes(const QString& outputDir);
     // 测试钩子：零件/孔隙批次收纳证据（分割、两次拆分、显隐耗时、重命名、截图）。
@@ -189,6 +191,9 @@ private:
     void UpdateStopCommand();
     void UpdateInputIdentity();
     void RefreshObjects();
+    // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
+    void DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed);
+    void LogSurfaceDeleteSettled(const QString& mesh,const QString& scope);
     // 视图显隐：隐藏时把窗口收缩到 0 尺寸而不是 hide，避免 QOpenGLWidget 释放 GL 上下文后
     // 重新显示时重传整卷纹理（整卷实测单次可达 9 s/视窗）。
     void SetViewFrameDisplayed(int index, bool displayed);

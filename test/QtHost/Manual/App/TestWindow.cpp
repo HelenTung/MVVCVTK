@@ -13,6 +13,7 @@
 #include "Support/ResultReport.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/ObjectBrowser.h"
+#include "Support/ProcessMeasurements.h"
 #include "Support/ParameterEditor.h"
 #include "Support/PrototypePage.h"
 #include "Support/TransferEditor.h"
@@ -67,6 +68,7 @@
 #include <QMouseEvent>
 #include <QMetaObject>
 #include <QMimeData>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
@@ -1257,6 +1259,54 @@ void TestWindow::BuildReportWorkspace()
     layout->addWidget(planBody);
     layout->addStretch(1);
 }
+namespace {
+QString GetDeleteProducerLabel(const QString& producer)
+{
+    static const QHash<QString,QString> labels{
+        {"wall-thickness","壁厚结果"},{"metrology-alignment","对齐结果"},
+        {"gap-analysis","孔隙结果"},{"part-segmentation","零件结果"},
+        {"surface-determination","表面结果"},{"artifact-reduction","校正数据"},
+        {"orthogonal-crop","裁剪数据"},{"org.mvvcvtk.host","导入数据"}};
+    return labels.value(producer,producer.isEmpty()?QStringLiteral("下游结果"):producer);
+}
+QString GetDeleteMemoryText()
+{
+    const auto memory=GetProcessMeasurements();
+    if(!memory["available"].toBool())return QStringLiteral("memory=unavailable");
+    return QStringLiteral("workingSet=%1 private=%2")
+        .arg(memory["workingSetBytes"].toString(),memory["privateBytes"].toString());
+}
+QString GetDeleteJsonText(const QJsonObject& value)
+{
+    return QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact));
+}
+QString GetDeleteBlockerText(const QString& owner)
+{
+    if(owner=="analysis.surface-determination.active")return QStringLiteral("表面结果仍在使用（请先停止当前计算）");
+    if(owner=="DerivedRevision")return QStringLiteral("下游结果仍在引用");
+    if(owner.startsWith("manual.retained."))return QStringLiteral("结果仍被长期保留");
+    if(owner.startsWith("LegacyOwner:"))return QStringLiteral("仍有任务持有结果内存");
+    return owner;
+}
+QStringList GetDeleteDependencyTexts(const QJsonObject& revision,const QHash<QString,QString>& producers,
+    const QString& surfaceBinding,const QString& generation)
+{
+    QStringList result;
+    for(const auto value:revision.value("bindings").toArray()){
+        const auto binding=value.toObject();const auto name=binding.value("name").toString();
+        if(name.startsWith("manual.retained."))continue;
+        if(name==surfaceBinding && binding.value("target").toString()==generation)continue;
+        result.append(QStringLiteral("仍被绑定：%1").arg(name));
+    }
+    for(const auto value:revision.value("lifetime").toObject().value("blockers").toArray())
+        result.append(QStringLiteral("仍被占用：%1").arg(GetDeleteBlockerText(value.toObject().value("owner").toString())));
+    for(const auto value:revision.value("derived").toArray()){
+        const auto ref=value.toString();
+        result.append(QStringLiteral("%1 %2").arg(GetDeleteProducerLabel(producers.value(ref)),ref));
+    }
+    return result;
+}
+}
 void TestWindow::BuildSceneDock()
 {
     auto* scenePanel=new QWidget(this);scenePanel->setMinimumWidth(180);
@@ -1277,8 +1327,13 @@ void TestWindow::BuildSceneDock()
     m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel,Qt::LeftDockWidgetArea);
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
         auto* page=GetModule(module);
-        if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}
         auto values=patch;const auto objectId=values.take("$objectId").toString();
+        // 表面结果删除由测试宿主编排：预检 → 取消保留 → 停止使用 → 兜底图级卸载。
+        if(action=="UnloadResult" && module=="Surface" && objectId.startsWith("published:")){
+            DeleteSurfaceResult(page,values,objectId,false);
+            return;
+        }
+        if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}
         if(module!="Data"&&module!="Roi"&&!objectId.isEmpty()){
             page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);
             // 对象树把 surface-preview:<id> 改写为 published:<id>；按修订值区分预览与正式网格。
@@ -1327,6 +1382,210 @@ void TestWindow::BuildSceneDock()
             page->SetParameterPatch(action,values);NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();m_parameterDock->show();m_parameterDock->raise();
         }
     };
+}
+void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed)
+{
+    if(!page){ShowMessage(QStringLiteral("当前构建未启用表面页。"));return;}
+    const auto meshText=values.value("graphRevision").toString();
+    DataRevisionRef mesh;
+    try{mesh=GetRef(meshText);}
+    catch(...){ShowMessage(QStringLiteral("表面结果修订无效，请刷新目录后重试。"));return;}
+    if(!GetDataRevisionRefValid(mesh)){ShowMessage(QStringLiteral("表面结果修订无效，请刷新目录后重试。"));return;}
+    if(!isConfirmed && QMessageBox::question(this,QStringLiteral("删除结果"),
+        QStringLiteral("删除该表面结果并释放其占用的内存？\n被壁厚、对齐等下游结果或长期保留依赖时会保留结果。"),
+        QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+    page->Observe(false);
+    const auto state=page->GetObservedState();
+    const auto currentMesh=state.value("mesh").toString();
+    if(!currentMesh.isEmpty() && currentMesh!=meshText){
+        ShowMessage(QStringLiteral("所选表面结果已变化，请刷新目录后重试。"));return;
+    }
+    // 同一结果 scope 的三类修订一起退役；state 只投影当前正式结果。
+    QStringList refs{meshText};
+    for(const auto* key:{"generation","selectionMesh"}){
+        const auto text=state.value(key).toString();
+        if(!text.isEmpty() && !refs.contains(text))refs.append(text);
+    }
+    QSet<QString> scopeRefs;
+    for(const auto& text:refs)scopeRefs.insert(text);
+    const auto generationText=state.value("generation").toString();
+    QJsonObject revisionLifetime;
+    if(m_workflow.getResultLifetime)revisionLifetime=m_workflow.getResultLifetime(mesh);
+    const auto scopeText=revisionLifetime.value("scope").toString();
+    const auto graphBefore=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    QHash<QString,QString> producers;
+    for(const auto value:graphBefore["nodes"].toArray()){
+        const auto node=value.toObject();producers[node["ref"].toString()]=node["producer"].toString();
+    }
+    // 删除失败补偿需要恢复原名/目标；目标必须在 Clear 清绑定之前抓取。
+    QString surfaceBindingName;
+    for(const auto value:revisionLifetime.value("bindings").toArray()){
+        const auto binding=value.toObject();
+        if(!generationText.isEmpty() && binding.value("target").toString()==generationText
+            && binding.value("name").toString().startsWith("analysis.surface-determination.")){
+            surfaceBindingName=binding.value("name").toString();break;
+        }
+    }
+    if(surfaceBindingName.isEmpty())surfaceBindingName=QStringLiteral("analysis.surface-determination.active");
+    std::cout<<"SURFACEDELETE stage=before object="<<objectId.toStdString()<<" mesh="<<meshText.toStdString()
+             <<" scope="<<scopeText.toStdString()<<" catalogNodes="<<graphBefore["nodes"].toArray().size()
+             <<' '<<GetDeleteMemoryText().toStdString()
+             <<" lifetime="<<GetDeleteJsonText(revisionLifetime).toStdString()<<'\n';
+    // 1. A1 只读预检：计算占用、数据图绑定、scope 租约、派生活跃；命中只提示并保留。
+    QStringList blockers,retained;
+    QSet<QString> blockerSet;
+    const auto addBlocker=[&](const QString& text){
+        if(text.isEmpty()||blockerSet.contains(text))return;
+        blockerSet.insert(text);blockers.append(text);
+    };
+    if(m_workflow.getResultRetained)for(const auto& text:refs){
+        DataRevisionRef ref;
+        try{ref=GetRef(text);}catch(...){continue;}
+        if(m_workflow.getResultRetained(ref))retained.append(text);
+    }
+    const int surfaceStage=state.value("stage").toInt(-1);
+    if(page->GetHasPending() || (surfaceStage>=1 && surfaceStage<=6) || surfaceStage==11)
+        addBlocker(QStringLiteral("表面计算仍在进行，请先停止当前计算"));
+    if(!revisionLifetime.value("exists").toBool()){
+        ShowMessage(QStringLiteral("所选表面结果已不可用，请刷新目录后重试。"));return;
+    }
+    if(revisionLifetime.value("lifetime").toObject().value("status").toInt(1)!=1)
+        addBlocker(QStringLiteral("结果正在释放或已卸载，请刷新目录后重试"));
+    for(const auto& text:GetDeleteDependencyTexts(revisionLifetime,producers,surfaceBindingName,generationText))
+        addBlocker(text);
+    // 目录父关系兜底：诊断未覆盖的派生修订仍按活节点阻止。
+    for(const auto value:graphBefore["nodes"].toArray()){
+        const auto node=value.toObject();const auto ref=node["ref"].toString();
+        if(ref.isEmpty()||scopeRefs.contains(ref))continue;
+        for(const auto parent:node["parents"].toArray())if(scopeRefs.contains(parent.toString())){
+            addBlocker(QStringLiteral("%1 %2").arg(GetDeleteProducerLabel(node["producer"].toString()),ref));
+            break;
+        }
+    }
+    if(!blockers.isEmpty()){
+        std::cout<<"SURFACEDELETE stage=blocked mesh="<<meshText.toStdString()
+                 <<" blockers="<<blockers.join('|').toStdString()<<'\n';
+        ShowMessage(QStringLiteral("删除被以下依赖阻止：")+blockers.join(QStringLiteral("、")));
+        return;
+    }
+    // 2. 取消长期保留；自动取消只针对本次明确删除意图，失败则保留结果。
+    if(m_workflow.setResultRetained)for(const auto& text:retained){
+        const auto released=m_workflow.setResultRetained(GetRef(text),false);
+        std::cout<<"SURFACEDELETE stage=release_retention ref="<<text.toStdString()
+                 <<" status="<<static_cast<int>(released.status)<<" message="<<released.message<<'\n';
+        if(released.status!=DataCommitStatus::Succeeded){
+            ShowMessage(released.message.empty()?QStringLiteral("取消长期保留失败，未删除结果。"):QString::fromStdString(released.message));
+            return;
+        }
+    }
+    // 失败补偿：删除未生效时恢复长期保留与表面绑定，使结果与节点保留。
+    const auto restoreSurface=[this,mesh,meshText,scopeText,surfaceBindingName,generationText,retained]
+        (const QString& blockedText){
+        const auto revision=m_workflow.getResultLifetime?m_workflow.getResultLifetime(mesh):QJsonObject{};
+        const bool exists=revision.value("exists").toBool();
+        const int scopeStatus=revision.value("lifetime").toObject().value("status").toInt(1);
+        if(!exists || scopeStatus!=1){
+            std::cout<<"SURFACEDELETE stage=restore skipped exists="<<(exists?1:0)
+                     <<" scopeStatus="<<scopeStatus<<'\n';
+            LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
+        }
+        const auto restoreRetention=[this,retained]{
+            if(!m_workflow.setResultRetained)return;
+            for(const auto& text:retained){
+                DataRevisionRef ref;
+                try{ref=GetRef(text);}catch(...){continue;}
+                const auto kept=m_workflow.setResultRetained(ref,true);
+                std::cout<<"SURFACEDELETE stage=restore_retention ref="<<text.toStdString()
+                         <<" status="<<static_cast<int>(kept.status)<<" message="<<kept.message<<'\n';
+            }
+        };
+        bool bindingIntact=false;
+        for(const auto value:revision.value("bindings").toArray()){
+            const auto binding=value.toObject();
+            if(binding.value("name").toString()==surfaceBindingName
+                && binding.value("target").toString()==generationText){bindingIntact=true;break;}
+        }
+        bool restored=bindingIntact;
+        if(!bindingIntact){
+            DataCommitResult restore;
+            DataRevisionRef target;
+            try{target=GetRef(generationText);}catch(...){}
+            if(m_workflow.restoreResultBinding && GetDataRevisionRefValid(target))
+                restore=m_workflow.restoreResultBinding(surfaceBindingName.toStdString(),target);
+            restored=restore.status==DataCommitStatus::Succeeded;
+            std::cout<<"SURFACEDELETE stage=restore binding="<<surfaceBindingName.toStdString()
+                     <<" target="<<generationText.toStdString()<<" status="<<static_cast<int>(restore.status)
+                     <<" message="<<restore.message<<'\n';
+        }
+        else std::cout<<"SURFACEDELETE stage=restore already=1 binding="<<surfaceBindingName.toStdString()<<'\n';
+        restoreRetention();
+        const auto statusText=restored
+            ?(bindingIntact?QStringLiteral("表面结果与显示保持不变。"):QStringLiteral("表面结果与显示已恢复。"))
+            :QStringLiteral("恢复绑定失败，请刷新目录后重试。");
+        ShowMessage((blockedText.isEmpty()?QString():blockedText+QStringLiteral("；"))+statusText);
+        LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();
+    };
+    // 4. 兜底：恢复/外部激活结果不在 Feature 账本内，需图级退役；失败时补偿恢复。
+    const auto unloadRemaining=[this,mesh,meshText,scopeText,restoreSurface]{
+        if(!m_workflow.unloadResult){
+            ShowMessage(QStringLiteral("表面结果已停止使用，但当前构建不能卸载数据图结果。"));
+            LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
+        }
+        const auto unloaded=m_workflow.unloadResult(mesh);
+        QStringList owners;
+        for(const auto& blocker:unloaded.blockers)owners.append(GetDeleteBlockerText(QString::fromStdString(blocker.owner)));
+        std::cout<<"SURFACEDELETE stage=unload mesh="<<meshText.toStdString()<<" status="<<static_cast<int>(unloaded.status)
+                 <<" message="<<unloaded.message<<" blockers="<<owners.join('|').toStdString()<<'\n';
+        if(unloaded.status!=DataCommitStatus::Succeeded){
+            const auto text=owners.isEmpty()
+                ?(unloaded.message.empty()?QStringLiteral("删除结果失败，请刷新目录后重试。"):QString::fromStdString(unloaded.message))
+                :QStringLiteral("删除被以下依赖阻止：")+owners.join(QStringLiteral("、"));
+            restoreSurface(text);
+            return;
+        }
+        LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();
+    };
+    // 3. 停止使用：清显示绑定、显示缓存与 Feature store；会话内创建的结果在此退役。
+    auto clearParams=page->GetActionParameters("Clear");
+    page->SendAction("Clear",clearParams,[this,mesh,meshText,scopeText,restoreSurface,unloadRemaining]
+        (const QString& status,const QJsonObject& result){
+        if(m_isClosing)return;
+        std::cout<<"SURFACEDELETE stage=clear mesh="<<meshText.toStdString()<<" status="<<status.toStdString()
+                 <<" message="<<result["message"].toString().toStdString()<<'\n';
+        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        bool present=false;
+        for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==meshText){present=true;break;}
+        const bool succeeded=status=="Succeeded"||status=="SucceededWithDisplayFailure";
+        if(succeeded){
+            if(!present){LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;}
+            unloadRemaining();return;
+        }
+        // A2 补偿：Clear 失败但修订仍 Published 时恢复原绑定并重建显示；Releasing/Released 不恢复。
+        restoreSurface(QString());
+    });
+}
+void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& scopeText)
+{
+    const auto log=[this,meshText,scopeText]{
+        if(m_isClosing)return;
+        DataRevisionRef mesh;
+        try{mesh=GetRef(meshText);}catch(...){return;}
+        QJsonObject revision;
+        if(m_workflow.getResultLifetime)revision=m_workflow.getResultLifetime(mesh);
+        QJsonObject scope;
+        if(m_workflow.getScopeLifetime && !scopeText.isEmpty())scope=m_workflow.getScopeLifetime(scopeText);
+        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        bool present=false;
+        for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==meshText){present=true;break;}
+        std::cout<<"SURFACEDELETE stage=settled mesh="<<meshText.toStdString()<<" catalogPresent="<<present
+                 <<" catalogNodes="<<graph["nodes"].toArray().size()
+                 <<' '<<GetDeleteMemoryText().toStdString()
+                 <<" revision="<<GetDeleteJsonText(revision).toStdString()
+                 <<" scope="<<GetDeleteJsonText(scope).toStdString()<<'\n';
+    };
+    log();
+    // 释放由 Host tick 的 SetDataRelease 收敛；3 秒后补一条断言记录。
+    QTimer::singleShot(3000,this,log);
 }
 void TestWindow::BuildParameterDock()
 {
@@ -7374,6 +7633,105 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
 }
 
 // 测试钩子：逐形状保存 ROI（含修复后的特殊形状），记录请求回执与几何。
+void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    const bool isDirReady=QDir().mkpath(outputDir);
+    QStringList lines;
+    const auto note=[&](const QString& text){
+        lines.append(text);
+        std::cout<<"SURFACEDELETE_PROBE "<<text.toStdString()<<'\n';
+    };
+    const auto pump=[](int ms){
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}
+    };
+    const auto flush=[&]{
+        QFile file(dir.filePath("surface-delete.log"));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");stream<<lines.join('\n')<<'\n';
+        }
+    };
+    const auto shot=[&](const QString& name){
+        pump(300);const auto path=dir.filePath(name+".png");
+        note(QString("SHOT %1 saved=%2").arg(name).arg(grab().save(path)?1:0));
+    };
+    note(QString("START dir=%1 mkdir=%2 data=%3").arg(outputDir).arg(isDirReady?1:0).arg(HasActiveData()?1:0));
+    if(!isDirReady){note("RESULT status=fail reason=evidence-dir-unwritable");flush();return;}
+    if(!HasActiveData()){note("RESULT status=fail reason=no-data");flush();return;}
+    auto* page=GetModule("Surface");
+    if(!page || !page->GetActions().contains("GlobalAutomatic")){
+        note("RESULT status=fail reason=no-surface");flush();return;
+    }
+    pump(500);
+    page->SendAction("GlobalAutomatic",page->GetActionParameters("GlobalAutomatic"));
+    QString mesh;
+    QElapsedTimer wait;wait.start();
+    int stage=-1;
+    while(wait.elapsed()<1800000){
+        pump(200);
+        page->Observe(false);
+        const auto state=page->GetObservedState();
+        mesh=state.value("mesh").toString();stage=state.value("stage").toInt(-1);
+        if(!mesh.isEmpty() && stage==7)break;
+        if(stage==8 || stage==10)break;
+    }
+    page->Observe(false);
+    const auto state=page->GetObservedState();
+    mesh=state.value("mesh").toString();
+    const auto generation=state.value("generation").toString();
+    const auto selection=state.value("selectionMesh").toString();
+    if(mesh.isEmpty() || stage!=7){
+        note(QString("RESULT status=fail reason=surface-stage-%1").arg(stage));flush();return;
+    }
+    QJsonObject before;
+    if(m_workflow.getResultLifetime){
+        try{before=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    }
+    const auto scope=before.value("scope").toString();
+    note(QString("BEFORE mesh=%1 generation=%2 selection=%3 scope=%4 memory=%5")
+        .arg(mesh).arg(generation).arg(selection).arg(scope).arg(GetDeleteMemoryText()));
+    note("BEFORE_LIFETIME "+GetDeleteJsonText(before));
+    shot("delete-before");
+    // 与用户右键“删除结果…”走同一入口；确认弹窗由探针代替，真实路径仍弹窗。
+    DeleteSurfaceResult(page,QJsonObject{{"graphRevision",mesh}},"published:"+mesh,true);
+    pump(1500);
+    bool released=false;
+    QElapsedTimer poll;poll.start();
+    while(poll.elapsed()<30000){
+        QJsonObject revision;
+        if(m_workflow.getResultLifetime){
+            try{revision=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+        }
+        QJsonObject lifetime;
+        if(m_workflow.getScopeLifetime && !scope.isEmpty())lifetime=m_workflow.getScopeLifetime(scope);
+        const bool exists=revision.value("exists").toBool();
+        const int status=lifetime.value("lifetime").toObject().value("status").toInt(-1);
+        if(!exists && status==3){released=true;break;}
+        pump(500);
+    }
+    page->Observe(false);
+    const auto afterState=page->GetObservedState();
+    QJsonObject after;
+    if(m_workflow.getResultLifetime){
+        try{after=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    }
+    QJsonObject afterScope;
+    if(m_workflow.getScopeLifetime && !scope.isEmpty())afterScope=m_workflow.getScopeLifetime(scope);
+    const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    bool present=false;
+    for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==mesh){present=true;break;}
+    const bool deleted=!present && !after.value("exists").toBool();
+    note(QString("AFTER catalogPresent=%1 treeMesh=%2 released=%3 memory=%4")
+        .arg(present?1:0).arg(afterState.value("mesh").toString())
+        .arg(released?1:0).arg(GetDeleteMemoryText()));
+    note("AFTER_REVISION "+GetDeleteJsonText(after));
+    note("AFTER_SCOPE "+GetDeleteJsonText(afterScope));
+    note(QString("RESULT status=%1").arg(deleted&&released?"pass":"fail"));
+    shot("delete-after");
+    flush();
+    std::cout<<"SURFACEDELETE_PROBE_DONE pass="<<(deleted&&released?1:0)<<'\n';
+}
 void TestWindow::RunRoiShapes(const QString& outputDir)
 {
     QDir dir(outputDir);
