@@ -29,9 +29,14 @@ QJsonObject PartNode(const QJsonObject& part, bool current, const QString& prefi
     const auto binding = part["binding"].toObject();
     const auto id = QString::fromUtf8(QJsonDocument(binding).toJson(QJsonDocument::Compact));
     QJsonObject patches;
-    const QStringList actions{"Highlight", "ClearHighlight", "EditSelected", "SetState", "SetPartVisible", "Catalog", "Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Undo", "Redo"};
+    QStringList actions{"Highlight", "ClearHighlight", "EditSelected", "SetState", "SetPartVisible", "Catalog", "Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Undo", "Redo"};
     const QStringList targeted{"Highlight", "ClearHighlight", "EditSelected", "SetState", "SetPartVisible", "Paint", "Erase", "Fill", "Island", "Grow", "Split"};
     for (const auto& action : targeted) patches[action] = QJsonObject{{"target", binding}};
+    // 只有正式零件支持从目录删除；高亮/编辑目标/候选节点不提供删除入口。
+    if (prefix == "part:") {
+        actions.append("Remove");
+        patches["Remove"] = QJsonObject{{"target", binding}};
+    }
     const auto name = part["name"].toString().isEmpty() ? "零件 " + part["labelId"].toString() : part["name"].toString();
     const auto volume=part["volumeMM3"].toDouble();
     const auto measure=volume>0.0?QString("%1 mm³").arg(volume,0,'f',2):part["voxelCount"].toString()+" 体素";

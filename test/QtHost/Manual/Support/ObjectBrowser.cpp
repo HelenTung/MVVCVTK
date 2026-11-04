@@ -217,8 +217,10 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 });
                 continue;
             }
-            const auto text = node["kind"].toString()=="root" && action=="UnloadResult"
-                ? QStringLiteral("关闭当前数据") : GetActionText(module,action);
+            const auto kind=node["kind"].toString();
+            const auto text = action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
+                : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果…")
+                : GetActionText(module,action);
             menu.addAction(text,this,[this,id=node["id"].toString(),action] {
                 SendObjectAction(id,action);
             });
@@ -361,25 +363,33 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         for(const auto value:graph["nodes"].toArray()) {
             const auto data=value.toObject();const auto ref=data["ref"].toString(),type=data["type"].toString();
             const bool volume=data["isVolume"].toBool();
-            if(!volume && (represented.contains(ref) || (type!="org.mvvcvtk.surface-mesh" && !type.contains("label",Qt::CaseInsensitive)))) continue;
+            const bool labelResult=type.contains("label",Qt::CaseInsensitive);
+            const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
+            if(!volume && (represented.contains(ref) || (type!="org.mvvcvtk.surface-mesh" && !labelResult && !partResult))) continue;
             if(volume && ref==current) continue;
             const auto producer=data["producer"].toString();
             QString title=volume?(producer.contains("crop",Qt::CaseInsensitive)?"裁切体":producer.contains("artifact",Qt::CaseInsensitive)?"校正体":"原始体"):
-                type=="org.mvvcvtk.surface-mesh"?"正式表面":"标签";
-            const QString category=volume?"数据":type=="org.mvvcvtk.surface-mesh"?"表面与参考":"标签结果";
+                type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"零件分割结果":"标签";
+            const QString category=volume?"数据":type=="org.mvvcvtk.surface-mesh"?"表面与参考":partResult?"分析结果":"标签结果";
             const QJsonObject target{{"graphRevision",ref}}; QJsonArray actions{"GraphInfo"};
             if(volume)actions.prepend("UseData");
-            if(volume){
-                // 体数据节点沿用 Data 模块的长期保留/释放与卸载动作；卸载后可由导入页重新打开。
+            if(volume || labelResult || partResult){
+                // 体数据沿用 Data 的长期保留/释放与卸载；标签与零件结果集同样可释放整组资源。
                 actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
                 actions.append("UnloadResult");
             }
+            QJsonObject unloadPatch{{"graphRevision",ref}};
+            if(labelResult || partResult){
+                // 结果节点删除会先释放长期保留，并把依赖占用者原样带回界面。
+                unloadPatch["isRetained"]=data["isRetained"].toBool();
+                unloadPatch["isResult"]=true;
+            }
             QJsonObject patches{{"GraphInfo",target},{"UseData",target},{"KeepResult",target},
-                {"ReleaseResult",target},{"UnloadResult",target}};
+                {"ReleaseResult",target},{"UnloadResult",unloadPatch}};
             QJsonObject node{{"id","published:"+ref},{"title",title+" "+QString::number(++groupOrdinals[category])},
-                {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":"labels"},
-                {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":"标签目录"},{"ref",ref},{"module","Data"},
-                {"isVolume",volume},{"source",data["parents"]},{"actions",actions},
+                {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":partResult?"result":"labels"},
+                {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"已发布结果":"标签目录"},{"ref",ref},{"module","Data"},
+                {"isVolume",volume},{"isRetained",data["isRetained"].toBool()},{"source",data["parents"]},{"actions",actions},
                 {"patches",patches}};
             AppendToCategory(root,category,node);
         }
@@ -436,6 +446,11 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         for(auto* item:old) delete item;
     };
     reconcile(m_tree->invisibleRootItem(),groups);m_tree->verticalScrollBar()->setValue(scroll);FilterObjects();
+    // 结果被删除后不保留悬空选择；节点仍在时由 reconcile 原位恢复。
+    if(!selected.isEmpty()){
+        QJsonObject found;
+        if(!FindNode(groups,selected,found)){m_tree->clearSelection();m_tree->setCurrentItem(nullptr);}
+    }
 }
 void ObjectBrowser::AddLocalGroup()
 {

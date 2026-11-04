@@ -1368,6 +1368,69 @@ void TestWindow::BuildSceneDock()
             });
             return;
         }
+        // 结果节点删除：确认后先释放长期保留再卸载；blocker 原样提示并保留节点。
+        if(action=="UnloadResult" && objectId.startsWith("published:") && values.value("isResult").toBool()){
+            const bool retained=values.value("isRetained").toBool();
+            values.remove("isRetained");
+            values.remove("isResult");
+            if(QMessageBox::question(this,QStringLiteral("删除结果"),
+                QStringLiteral("删除该结果并释放其占用的资源？"),
+                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
+            auto sendUnload=[this,page,module,objectId,values] {
+                auto params=page->GetActionParameters("UnloadResult");
+                for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+                page->SendAction("UnloadResult",params,[this,module,objectId](const QString& status,const QJsonObject& result){
+                    QStringList blockers;
+                    for(const auto value:result["blockers"].toArray())blockers.append(value.toString());
+                    const auto message=result["message"].toString();
+                    std::cout<<"OBJECTACTION "<<module.toStdString()<<" UnloadResult "<<objectId.toStdString()
+                             <<" status="<<status.toStdString()<<" blockers="<<blockers.join('|').toStdString()
+                             <<" message="<<message.toStdString()<<'\n';
+                    if(status!="Succeeded" && status!="SucceededWithDisplayFailure")
+                        ShowMessage(!blockers.isEmpty()?QStringLiteral("删除被以下依赖阻止：")+blockers.join(QStringLiteral("、"))
+                            : message.isEmpty()?QStringLiteral("删除结果失败"):message);
+                });
+            };
+            if(!retained){ sendUnload(); return; }
+            auto release=page->GetActionParameters("ReleaseResult");
+            release["graphRevision"]=values.value("graphRevision");
+            page->SendAction("ReleaseResult",release,[this,sendUnload](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION Data ReleaseResult status="<<status.toStdString()
+                         <<" message="<<result["message"].toString().toStdString()<<'\n';
+                if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
+                    ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("释放长期保留失败，未删除结果。"):result["message"].toString());
+                    return;
+                }
+                sendUnload();
+            });
+            return;
+        }
+        // 正式零件删除：确认后走 Remove 预览并自动提交；失败保留节点。
+        if(action=="Remove" && module=="Part" && objectId.startsWith("part:")){
+            if(QMessageBox::question(this,QStringLiteral("删除零件"),
+                QStringLiteral("从零件目录删除该零件？其体素将归背景；可使用撤销恢复。"),
+                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
+            auto params=page->GetActionParameters("Remove");
+            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction("Remove",params,[this,page,module,objectId](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" Remove "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                if(status=="PreviewReady"){
+                    auto commit=page->GetActionParameters("Commit");
+                    commit["previewId"]=result["previewId"].toString().isEmpty()?QStringLiteral("current"):result["previewId"];
+                    page->SendAction("Commit",commit,[this,module,objectId](const QString& commitStatus,const QJsonObject& commitResult){
+                        std::cout<<"OBJECTACTION "<<module.toStdString()<<" Commit "<<objectId.toStdString()
+                                 <<" status="<<commitStatus.toStdString()<<" message="<<commitResult["message"].toString().toStdString()<<'\n';
+                        if(commitStatus!="Succeeded" && commitStatus!="SucceededWithDisplayFailure")
+                            ShowMessage(commitResult["message"].toString().isEmpty()?QStringLiteral("删除零件失败"):commitResult["message"].toString());
+                    });
+                    return;
+                }
+                if(status!="Succeeded" && status!="SucceededWithDisplayFailure")
+                    ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("删除零件失败"):result["message"].toString());
+            });
+            return;
+        }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&patch.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
