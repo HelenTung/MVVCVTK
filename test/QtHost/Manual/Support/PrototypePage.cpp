@@ -61,6 +61,32 @@ bool ToNumber(const QString& raw, double& value)
     value = QLocale::c().toDouble(raw.trimmed(), &ok);
     return ok && std::isfinite(value);
 }
+// 导入失败按用户可处理的四类归并；后端原文只作第二行补充，不作为唯一提示。
+QString ImportFailureCategory(const QString& message)
+{
+    // 尺寸类原文会附带“RAW 数据类型”提示，必须先判尺寸，否则被数据类型分支抢走。
+    if (message.contains("尺寸") || message.contains("间距") || message.contains("立方体")
+        || message.contains("体素数量"))
+        return QStringLiteral("size");
+    if (message.contains("数据类型") || message.contains("字节序") || message.contains("RAW 数据类型")
+        || message.contains("文件长度不符合") || message.contains("valueType", Qt::CaseInsensitive))
+        return QStringLiteral("datatype");
+    if (message.contains("参数") || message.contains("原点") || message.contains("方向")
+        || message.contains("矩阵") || message.contains("有限") || message.contains("正数")
+        || message.contains("溢出"))
+        return QStringLiteral("params");
+    return QStringLiteral("read");
+}
+QString ImportFailureText(const QString& category)
+{
+    if (category == "datatype")
+        return QStringLiteral("数据类型不匹配：所选数据类型或字节序与文件内容不符，请核对后重试。");
+    if (category == "size")
+        return QStringLiteral("尺寸/间距无效：X、Y、Z 尺寸或体素间距与文件长度不一致，请核对后重试。");
+    if (category == "params")
+        return QStringLiteral("参数无效：原点、方向矩阵或数值参数无效，请修正后重试。");
+    return QStringLiteral("读取失败：无法读取所选文件，请检查路径、权限与文件完整性。");
+}
 // 页面数值框统一格式：普通数值固定 5 位小数；整数类控件保留整数。
 QString FormatFieldNumber(double value, bool integer)
 {
