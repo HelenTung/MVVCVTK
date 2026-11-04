@@ -1527,6 +1527,12 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
         return true;
     }
     if (layerChanged) {
+        // 显示可能因总可见性关闭或视图变化被清空；此时图层开关也要能重建投影，
+        // 否则“先关闭总可见性，再改图层”会一直停在无叠加状态。
+        if (m_bindings.empty() && m_objectBindings.empty()) {
+            m_isDisplayPending = !SetDisplayProjection();
+            return !m_isDisplayPending;
+        }
         // 只切 actor 可见性：不重建 5.8M 点叠加，也不重新准备显示几何。
         ApplyLayerVisibility();
         if (m_host) (void)m_host->SetActiveViews(GetViewIds(m_activeViews));

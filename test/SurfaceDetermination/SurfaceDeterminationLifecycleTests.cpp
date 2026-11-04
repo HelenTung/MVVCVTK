@@ -63,6 +63,9 @@ public:
     ViewDirectoryStub()
     {
         views.push_back({ "primary", HostRenderViewRole::Primary3D });
+        views.push_back({ "slice-top-down", HostRenderViewRole::TopDownSlice });
+        views.push_back({ "slice-front-back", HostRenderViewRole::FrontBackSlice });
+        views.push_back({ "slice-left-right", HostRenderViewRole::LeftRightSlice });
     }
 
     std::vector<HostFeatureView> GetViews(
@@ -90,7 +93,9 @@ public:
     std::shared_ptr<OverlayService> GetOverlayPort(
         const std::string& viewId) const override
     {
-        return viewId == "primary" ? overlay : nullptr;
+        if (viewId == "primary") return overlay;
+        if (viewId.rfind("slice-", 0) == 0) return sliceOverlay;
+        return nullptr;
     }
 
     std::optional<HostInputView> GetInputView(
@@ -101,6 +106,7 @@ public:
 
     std::vector<HostFeatureView> views;
     std::shared_ptr<OverlayStub> overlay = std::make_shared<OverlayStub>();
+    std::shared_ptr<OverlayStub> sliceOverlay = std::make_shared<OverlayStub>();
 };
 
 class DataPortStub final : public TestDataPort {
@@ -433,6 +439,69 @@ void TestSuccessVisibilityAndClear(Checks& checks)
     checks.Get(testHost.host->sceneCount > sliceSceneStart && hasActiveViewDelta(),
         "slice layer toggle requests a redraw for the active view");
 
+    // 产品加固：总可见性关闭清空绑定后，再改图层也必须重建显示，而不是永远无叠加。
+    const auto layerVisibility = [&] {
+        bool mesh = false, slice = false;
+        for (const auto& overlay : testHost.views->overlay->overlays) {
+            if (auto item = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay))
+                mesh = mesh || item->IsLayerVisible();
+            else if (auto item = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay))
+                slice = slice || item->IsLayerVisible();
+        }
+        return std::make_pair(mesh, slice);
+    };
+    SurfaceDeterminationRequest hideAll;
+    hideAll = SurfaceVisibilityRequest{};
+    std::get<SurfaceVisibilityRequest>(hideAll).isVisible = false;
+    checks.Get(feature->SendRequest(hideAll).status == SurfaceAdmissionStatus::Accepted,
+        "overlay hide before layer rebuild is accepted");
+    checks.Get(testHost.views->overlay->overlays.empty(),
+        "overlay hide removes all display bindings");
+    const auto rebuildSceneStart = testHost.host->sceneCount;
+    SurfaceDeterminationRequest rebuildLayer;
+    rebuildLayer = SurfaceVisibilityRequest{};
+    std::get<SurfaceVisibilityRequest>(rebuildLayer).isVisible = true;
+    std::get<SurfaceVisibilityRequest>(rebuildLayer).is3DVisible = false;
+    std::get<SurfaceVisibilityRequest>(rebuildLayer).isSliceVisible = true;
+    checks.Get(feature->SendRequest(rebuildLayer).status == SurfaceAdmissionStatus::Accepted,
+        "layer toggle after overlay hide is accepted");
+    checks.Get(!testHost.views->overlay->overlays.empty()
+            && testHost.host->sceneCount > rebuildSceneStart,
+        "layer toggle after overlay hide rebuilds display and requests redraw");
+    const auto rebuiltLayers = layerVisibility();
+    checks.Get(!rebuiltLayers.first,
+        "rebuilt display applies the requested 3D layer off");
+
+    // 图层全关再开：总可见性保持 true，绑定必须一直存在。
+    SurfaceDeterminationRequest allOn;
+    allOn = SurfaceVisibilityRequest{};
+    std::get<SurfaceVisibilityRequest>(allOn).isVisible = true;
+    std::get<SurfaceVisibilityRequest>(allOn).is3DVisible = true;
+    std::get<SurfaceVisibilityRequest>(allOn).isSliceVisible = true;
+    checks.Get(feature->SendRequest(allOn).status == SurfaceAdmissionStatus::Accepted,
+        "turning both layers on after rebuild is accepted");
+    checks.Get(!testHost.views->overlay->overlays.empty(),
+        "turning both layers on keeps display bindings attached");
+    const auto onLayers = layerVisibility();
+    checks.Get(onLayers.first,
+        "turning 3D on makes the mesh overlay visible");
+    SurfaceDeterminationRequest allOff = allOn;
+    std::get<SurfaceVisibilityRequest>(allOff).is3DVisible = false;
+    std::get<SurfaceVisibilityRequest>(allOff).isSliceVisible = false;
+    checks.Get(feature->SendRequest(allOff).status == SurfaceAdmissionStatus::Accepted,
+        "turning both layers off is accepted");
+    checks.Get(!testHost.views->overlay->overlays.empty(),
+        "turning both layers off keeps display bindings attached");
+    const auto offLayers = layerVisibility();
+    checks.Get(!offLayers.first,
+        "turning 3D off hides the mesh overlay");
+    checks.Get(feature->SendRequest(allOn).status == SurfaceAdmissionStatus::Accepted
+            && !testHost.views->overlay->overlays.empty(),
+        "turning both layers back on keeps display bindings attached");
+    const auto onAgain = layerVisibility();
+    checks.Get(onAgain.first,
+        "turning 3D back on restores mesh visibility");
+
     SurfaceDeterminationRequest clear;
     clear = SurfaceClearRequest{};
     checks.Get(
@@ -447,6 +516,84 @@ void TestSuccessVisibilityAndClear(Checks& checks)
 }
 
 
+
+void TestLayerRebuildAppliesSliceVisibility(Checks& checks)
+{
+    TestHost testHost(BuildSphere());
+    auto config = GetConfig();
+    SurfaceDeterminationHostFeature feature(config);
+    checks.Get(feature.AttachHost(testHost.context), "multi-view layer fixture attaches");
+    bool done = false;
+    SurfaceDeterminationResult result;
+    auto request = GetStartRequest();
+    request.start->targetViews = {
+        { "primary", "slice-top-down", "slice-front-back", "slice-left-right" }, {} };
+    const auto admission = feature.SendRequest(std::move(request), [&](auto value) {
+        result = std::move(value);
+        done = true;
+    });
+    checks.Get(admission.status == SurfaceAdmissionStatus::Accepted
+            && WaitUntil(feature, [&] { return done; })
+            && result.status == SurfaceResultStatus::Succeeded,
+        "multi-view layer fixture generates a displayable surface");
+
+    struct LayerState { bool mesh = false; bool slice = false; int meshCount = 0; int sliceCount = 0; };
+    const auto layers = [&] {
+        LayerState state;
+        for (const auto* stub : {testHost.views->overlay.get(), testHost.views->sliceOverlay.get()}) {
+            for (const auto& overlay : stub->overlays) {
+                if (auto item = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay)) {
+                    state.mesh = state.mesh || item->IsLayerVisible();
+                    ++state.meshCount;
+                } else if (auto item = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay)) {
+                    state.slice = state.slice || item->IsLayerVisible();
+                    ++state.sliceCount;
+                }
+            }
+        }
+        return state;
+    };
+    const auto initial = layers();
+    checks.Get(initial.meshCount == 1 && initial.sliceCount == 3,
+        "display binds one mesh and all three slice views");
+
+    SurfaceDeterminationRequest hideAll;
+    hideAll = SurfaceVisibilityRequest{};
+    std::get<SurfaceVisibilityRequest>(hideAll).isVisible = false;
+    checks.Get(feature.SendRequest(hideAll).status == SurfaceAdmissionStatus::Accepted
+            && testHost.views->overlay->overlays.empty()
+            && testHost.views->sliceOverlay->overlays.empty(),
+        "overlay hide clears mesh and slice bindings");
+    SurfaceDeterminationRequest rebuild;
+    rebuild = SurfaceVisibilityRequest{};
+    std::get<SurfaceVisibilityRequest>(rebuild).isVisible = true;
+    std::get<SurfaceVisibilityRequest>(rebuild).is3DVisible = false;
+    std::get<SurfaceVisibilityRequest>(rebuild).isSliceVisible = true;
+    checks.Get(feature.SendRequest(rebuild).status == SurfaceAdmissionStatus::Accepted,
+        "layer request after overlay hide rebuilds the multi-view display");
+    const auto rebuilt = layers();
+    checks.Get(rebuilt.meshCount == 1 && !rebuilt.mesh
+            && rebuilt.sliceCount == 3 && rebuilt.slice,
+        "rebuilt display keeps 3D off and slice overlays visible");
+
+    SurfaceDeterminationRequest allOff = rebuild;
+    std::get<SurfaceVisibilityRequest>(allOff).is3DVisible = false;
+    std::get<SurfaceVisibilityRequest>(allOff).isSliceVisible = false;
+    checks.Get(feature.SendRequest(allOff).status == SurfaceAdmissionStatus::Accepted,
+        "turning both layers off after rebuild is accepted");
+    const auto off = layers();
+    checks.Get(off.meshCount == 1 && !off.mesh && off.sliceCount == 3 && !off.slice,
+        "turning both layers off hides mesh and slice overlays");
+    SurfaceDeterminationRequest allOn = rebuild;
+    std::get<SurfaceVisibilityRequest>(allOn).is3DVisible = true;
+    std::get<SurfaceVisibilityRequest>(allOn).isSliceVisible = true;
+    checks.Get(feature.SendRequest(allOn).status == SurfaceAdmissionStatus::Accepted,
+        "turning both layers on after rebuild is accepted");
+    const auto on = layers();
+    checks.Get(on.meshCount == 1 && on.mesh && on.sliceCount == 3 && on.slice,
+        "turning both layers on restores mesh and slice visibility");
+    checks.Get(feature.DetachHost(), "multi-view layer fixture detaches");
+}
 
 void TestCacheTargetDoesNotLimitResults(Checks& checks)
 {
@@ -1316,6 +1463,7 @@ int GetSurfaceLifecycleFailCount()
     TestBusinessInputLifecycle(checks);
     TestAttachAndOwnerThread(checks);
     TestSuccessVisibilityAndClear(checks);
+    TestLayerRebuildAppliesSliceVisibility(checks);
     TestObjectSelection(checks);
     TestCacheTargetDoesNotLimitResults(checks);
     TestCancelAndSupersede(checks);
