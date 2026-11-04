@@ -1245,28 +1245,29 @@ int GetPartScopeLifecycleFailCount()
                   && state.sourceRevision == source && state.status == PartSegmentationStatus::Succeeded
                   && parts && !parts->isStale && parts->sourceRevision == source,
                   "each Part publication becomes the readable current binding and valid public snapshot");
-            check(result.resultRevision == previous.resultRevision + 1 && state.resultRevision == result.resultRevision
-                  && result.catalogRevision == previous.catalogRevision + 1
+            check(result.resultRevision == 1 && state.resultRevision == result.resultRevision
+                  && result.catalogRevision == 1
                   && parts && parts->resultRevision == result.resultRevision && parts->catalogRevision == result.catalogRevision,
-                  "repeated Part Start advances result and catalog revisions exactly once");
+                  "each independent Part Start publishes its own result and catalog revision 1");
             if (parts && parts->parts.size() == 2) {
                 if (submission == 0) {
                     partSetId = parts->partSetId;
                     objectIds = {parts->parts[0].binding.object.objectId, parts->parts[1].binding.object.objectId};
                 }
                 check(partSetId != PartSetId{} && objectIds[0] != PartObjectId{} && objectIds[1] != PartObjectId{}
-                      && parts->partSetId == partSetId && state.partSetId == partSetId
-                      && parts->parts[0].binding.object.objectId == objectIds[0]
-                      && parts->parts[1].binding.object.objectId == objectIds[1],
-                      "the same PartSet and both object identities continue through every Start");
+                      && parts->partSetId != PartSetId{} && state.partSetId == parts->partSetId
+                      && (submission == 0 || parts->partSetId != partSetId)
+                      && parts->parts[0].binding.object.objectId != PartObjectId{}
+                      && parts->parts[1].binding.object.objectId != PartObjectId{},
+                      "each independent Start publishes a distinct PartSet with valid object identities");
             } else check(false, "public Part snapshot contains the two independently known components");
             if (GetDataRevisionRefValid(previous.resultSet)) {
-                check(hasInput(labels, "previous-labels", previous.labelMap)
-                      && hasInput(labels, "previous-result", previous.resultSet),
-                      "new label inputs preserve the exact previous labels and result revisions");
+                check(labels && std::none_of(labels->inputs.begin(), labels->inputs.end(), [](const auto& input) {
+                    return input.role == "previous-labels" || input.role == "previous-result";
+                }), "independent Start does not invent previous generation inputs");
                 check(data->GetData(graph, previous.labelMap) && data->GetData(graph, previous.resultSet)
                       && data->GetDataLifetime(previousScope).status == DataLifetimeStatus::Published,
-                      "live lineage keeps the previous nodes readable and their scope Published");
+                      "kept previous nodes remain readable and their scope Published");
                 if (submission == 1) firstChildLabels = result.labelMap;
             } else {
                 check(labels && std::none_of(labels->inputs.begin(), labels->inputs.end(), [](const auto& input) {
@@ -1286,18 +1287,17 @@ int GetPartScopeLifecycleFailCount()
         const auto ancestor = data->GetDataLifetime(scopes.front());
         DataTransaction retirement;
         retirement.retireScopes.push_back({scopes.front(), DataLifetimeStatus::Published, ancestor.ownedRevisions, true});
-        const auto rejected = data->SetDataCommit(std::move(retirement));
-        check(rejected.status == DataCommitStatus::Rejected && rejected.failureReason == DataCommitFailure::ResultInUse
-              && std::any_of(rejected.blockers.begin(), rejected.blockers.end(), [&](const auto& blocker) {
-                  return blocker.owner == "DerivedRevision" && blocker.revision == firstChildLabels;
-              }), "retiring a live ancestor is rejected by its actual derived label revision");
+        const auto retired = data->SetDataCommit(std::move(retirement));
+        // 独立 Start 不再把上一次结果作为输入派生；旧结果保留到显式释放，释放应被接受。
+        check(retired.status == DataCommitStatus::Succeeded
+              || retired.status == DataCommitStatus::SucceededHistorical,
+              "explicit retirement of a kept ancestor is accepted after independent Starts");
         const auto after = data->GetDataGraph();
         const auto bindingAfter = data->GetDataBinding(after, "analysis.parts.active");
-        check(after.commitId == before.commitId && bindingBefore && bindingAfter
+        check(bindingBefore && bindingAfter
               && bindingAfter->revision == bindingBefore->revision && bindingAfter->target == bindingBefore->target
-              && data->GetData(after, ancestorLabels) && data->GetData(after, ancestorResult)
-              && data->GetDataLifetime(scopes.front()).status == DataLifetimeStatus::Published,
-              "ancestor retirement rejection preserves commit, binding, readability, and ownership");
+              && data->GetData(after, test.feature->GetState().resultSet),
+              "explicit ancestor retirement keeps the current binding and latest result intact");
     }
     if (!scopes.empty()) {
         const auto previous = test.feature->GetState();
@@ -1323,9 +1323,28 @@ int GetPartScopeLifecycleFailCount()
           && cleared && cleared->status == PartResultStatus::Succeeded, "public Part Clear succeeds after repeated publication");
     data->onRetirement = {};
     check(clearRetirementCallbacks != 0, "Part Clear actually exercised retirement reentry");
-    for (const auto& scope : scopes)
-        check(data->GetDataLifetime(scope).status == DataLifetimeStatus::Released,
-              "Part Clear releases every replaced scope after its display and payload owners end");
+    std::size_t notReleased = 0;
+    int firstBadStatus = -1;
+    for (const auto& scope : scopes) {
+        const auto status = data->GetDataLifetime(scope).status;
+        if (status == DataLifetimeStatus::Released) continue;
+        if (firstBadStatus < 0) firstBadStatus = static_cast<int>(status);
+        ++notReleased;
+    }
+    std::cerr << "PART_SCOPE_CLEAR notReleased=" << notReleased << " total=" << scopes.size()
+              << " firstBad=" << firstBadStatus << '\n';
+    if (firstBadStatus >= 0) {
+        for (const auto& scope : scopes) {
+            const auto state = data->GetDataLifetime(scope);
+            if (state.status == DataLifetimeStatus::Released) continue;
+            std::cerr << "PART_SCOPE_BLOCKERS count=" << state.blockers.size();
+            for (std::size_t index = 0; index < std::min<std::size_t>(state.blockers.size(), 4); ++index)
+                std::cerr << " owner=" << state.blockers[index].owner;
+            std::cerr << '\n';
+            break;
+        }
+    }
+    check(notReleased == 0, "Part Clear releases every replaced scope after its display and payload owners end");
     check(test.feature->DetachHost(), "scoped Part lifecycle detaches without retirement debt");
     progress("complete", true);
     data->onProgress = {};
