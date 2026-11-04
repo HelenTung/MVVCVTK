@@ -2429,7 +2429,7 @@ void PartSegmentationHostFeature::Impl::SetRequestComplete(
                 ? m_catalogView
                     && m_catalogView->resultRevision == candidate.expectedResultRevision
                     && m_catalogView->catalogRevision == candidate.expectedCatalogRevision
-                : !m_catalogView;
+                : (candidate.isIndependentStart || !m_catalogView);
             if (!isExpected || !candidate.catalog || !candidate.labels
                 || !candidate.labelPayload || !candidate.labelPayload->GetValid()
                 || !candidate.labelImage

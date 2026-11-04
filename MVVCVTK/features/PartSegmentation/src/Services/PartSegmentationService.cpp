@@ -270,6 +270,7 @@ PartAdmissionStatus PartSegmentationService::Start(
     m_cancelRequested.store(false, std::memory_order_release);
     m_progressPermille.store(0, std::memory_order_relaxed);
     m_progressRequestId.store(requestId, std::memory_order_release);
+    const bool isIndependentStart = !previous.catalog;
     m_job = Job{
         std::move(source),
         std::move(params),
@@ -278,6 +279,7 @@ PartAdmissionStatus PartSegmentationService::Start(
         std::move(previous),
         expectedResultRevision,
         expectedCatalogRevision,
+        isIndependentStart,
         retainedSurfaceBytes
     };
     m_workReady.notify_one();
@@ -530,6 +532,7 @@ PartLabelCandidate PartSegmentationService::BuildCandidate(
     candidate.requestId = job.requestId;
     candidate.expectedResultRevision = job.expectedResultRevision;
     candidate.expectedCatalogRevision = job.expectedCatalogRevision;
+    candidate.isIndependentStart = job.isIndependentStart;
     candidate.sourceRevision = job.source && job.source->data
         ? job.source->data->self : DataRevisionRef{};
     candidate.sourceBindingRevision = job.source && job.source->binding

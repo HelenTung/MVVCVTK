@@ -1627,6 +1627,14 @@ int GetPartLifecycleFailCount()
                 && test.views->GetOverlayCount() == 4
                 && test.host->GetActiveViews().size() == 4,
             "Display failure preserves new committed data and the previous display") ? 0 : 1;
+        failureCount += GetCaseResult(
+            startResult && startResult->status == PartResultStatus::Succeeded
+                && replaceResult
+                && (replaceResult->status == PartResultStatus::Succeeded
+                    || replaceResult->status == PartResultStatus::SucceededWithDisplayFailure)
+                && restoredSnapshot
+                && restoredSnapshot->partSetId != firstSnapshot->partSetId,
+            "Two consecutive Starts each succeed with distinct PartSet ids") ? 0 : 1;
 
         auto hide = GetRequest(PartSegmentationAction::SetVisibility);
         hide.isVisible = false;

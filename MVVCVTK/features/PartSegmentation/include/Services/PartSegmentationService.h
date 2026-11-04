@@ -46,6 +46,9 @@ struct PartLabelCandidate final {
     std::shared_ptr<const PartCatalog> catalog;
     std::uint64_t expectedResultRevision = 0;
     std::uint64_t expectedCatalogRevision = 0;
+    // 独立 Start（无 previous）允许在已有 catalog 上发布新 PartSet；
+    // 编辑/撤销仍走 expected 版本校验。
+    bool isIndependentStart = false;
     std::shared_ptr<const PartSurfaceProduct> surface;
     std::size_t surfaceBytes = 0;
     std::size_t requiredBytes = 0;
@@ -112,6 +115,7 @@ private:
         PartHistorySnapshot previous;
         std::uint64_t expectedResultRevision = 0;
         std::uint64_t expectedCatalogRevision = 0;
+        bool isIndependentStart = false;
         std::size_t retainedSurfaceBytes = 0;
         std::optional<PartEditJob> edit;
     };
