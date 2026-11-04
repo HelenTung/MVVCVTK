@@ -550,7 +550,8 @@ SurfaceSeedStatus BuildSeedMesh(
             const auto blockCount = std::size_t(
                 (range[5] - range[4] + std::int64_t(effectiveBlockDepth) - 1) /
                 std::int64_t(effectiveBlockDepth));
-            if (blockCount < 2) return false;
+            // 仅无缓存、无预算回退压力且块数足够大的路径走并行；其余保持原串行语义。
+            if (blockCount < 8) return false;
             std::vector<ParallelBlockResult> results(blockCount);
             std::atomic<bool> failed{false};
             const auto countUniformParallel = [&](ParallelBlockResult &result, std::size_t count) {
@@ -796,7 +797,7 @@ SurfaceSeedStatus BuildSeedMesh(
             return true;
         };
         bool parallelScanDone = false;
-        if (cpuPlan.threadLimit > 1) {
+        if (cpuPlan.threadLimit > 1 && cacheBytes == 0) {
             parallelScanDone = runParallelBlockScan();
         }
         if (!parallelScanDone) {
