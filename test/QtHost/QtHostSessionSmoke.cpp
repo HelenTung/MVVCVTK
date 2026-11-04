@@ -737,6 +737,8 @@ bool BuildSharedUploadProviderLifecycleTest()
     const bool isBuilt = isFirstAttached && session.BuildSession();
     const bool isStopped = isBuilt && session.Stop();
     const bool isProviderStopped = first->stops == 1 && !first->IsAvailable();
+    // Stop 成功后策略、视图注册表与会话都不能再持有 provider 引用。
+    const bool isProviderReleased = first.use_count() == 1;
 
     // 契约：Stop 可重复；重复 Stop 不得再次触达 provider。
     const bool isRepeatedStop =
@@ -749,7 +751,8 @@ bool BuildSharedUploadProviderLifecycleTest()
         && AttachSharedUploadContext(session, viewId, second);
     const bool isRebuilt = isSecondAttached && session.BuildSession();
     const bool isSecondStopped = isRebuilt && session.Stop()
-        && second->stops == 1 && first->stops == 1;
+        && second->stops == 1 && first->stops == 1
+        && second.use_count() == 1;
 
     // 失败重建回滚也必须清空 provider 与停止标记：同一 viewId 允许重新注入
     // 并重试；重试失败同样只停止新 provider，会话仍可干净停止。
@@ -767,16 +770,18 @@ bool BuildSharedUploadProviderLifecycleTest()
     const bool isThirdAttached =
         AttachSharedUploadContext(failing, duplicateA.id, third);
     const bool isBadBuildRejected = !failing.BuildSession();
-    const bool isRollbackStopped = third->stops == 1;
+    const bool isRollbackStopped = third->stops == 1 && third.use_count() == 1;
     auto fourth = std::make_shared<SharedUploadStopProbe>();
     const bool isRetryAttachAccepted =
         AttachSharedUploadContext(failing, duplicateA.id, fourth);
     const bool isRetryRejectedAgain = !failing.BuildSession();
-    const bool isRetryStoppedOnce = fourth->stops == 1 && third->stops == 1;
+    const bool isRetryStoppedOnce = fourth->stops == 1 && third->stops == 1
+        && fourth.use_count() == 1;
     const bool isFailingSessionStopped =
         failing.GetIsStopped() && failing.Stop();
 
     return isFirstAttached && isBuilt && isStopped && isProviderStopped
+        && isProviderReleased
         && isRepeatedStop && isSecondAttached && isRebuilt && isSecondStopped
         && isThirdAttached && isBadBuildRejected && isRollbackStopped
         && isRetryAttachAccepted && isRetryRejectedAgain && isRetryStoppedOnce

@@ -2022,6 +2022,9 @@ bool HostViewRuntimeRegistry::Impl::StopLease()
         m_loadCommit.reset();
         m_renderServices.reset();
         m_taskExecutor.reset();
+        // 没有 lease 时注入的 provider 仍属于上一次失败的构建；会话已放弃
+        // 对应策略，注册表不能继续持有 provider 引用。
+        m_uploadContexts.clear();
         return true;
     }
     if (!m_featureViews.empty()
@@ -2090,6 +2093,9 @@ bool HostViewRuntimeRegistry::Impl::StopLease()
     m_loadCommit.reset();
     m_renderServices.reset();
     m_taskExecutor.reset();
+    // 视图策略已全部销毁；释放注册表持有的 provider 引用。下一个会话必须
+    // 重新 SetSharedUploadContexts/Attach，才能再次启用共享上传。
+    m_uploadContexts.clear();
 
     return true;
 }

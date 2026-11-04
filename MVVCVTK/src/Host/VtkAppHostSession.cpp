@@ -1227,7 +1227,8 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         inputRegistry.reset();
         commandRouter.reset();
         frameCoordinator.reset();
-        // 策略已随 StopLease 销毁；此时才释放 provider 的最后一个会话引用。
+        // 策略与视图注册表均已随 StopLease 释放 provider 引用；这里清空
+        // 会话自身持有的最后一份，Stop 返回后 provider 可由宿主回收。
         sharedUploadContexts.clear();
         stoppedSharedUploads.clear();
         imageReadRuntime.reset();
