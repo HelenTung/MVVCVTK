@@ -11677,5 +11677,128 @@ void TestWindow::ProbeCropLayout(const QString& outputDir)
     }
     for (const auto& line : lines) std::cout << "LAYOUT " << line.toStdString() << '\n';
 }
+
+void TestWindow::RunCropCheckMatrix(const QString& outputDir)
+{
+    QDir root(outputDir);
+    QDir().mkpath(root.path());
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto note = [](const QString& text) {
+        std::cout << text.toStdString() << '\n';
+        std::cout.flush();
+    };
+    const auto waitUntil = [&](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(100);
+        }
+        return predicate();
+    };
+    auto* panel = GetModule("Crop");
+    if (!panel) { note("CROP CASE name=setup phase=none"); note("CROP EXIT code=2"); return; }
+    ShowPage("crop");
+    pump(500);
+    const auto state = [&]() { panel->Observe(); return panel->GetObservedState(); };
+    const auto dump = [&](const QString& caseName, const QString& phase) {
+        note(QString("CROP CASE name=%1 phase=%2").arg(caseName, phase));
+        panel->Observe();
+        pump(200);
+        note("CROP STATE " + QString::fromUtf8(QJsonDocument(panel->GetObservedState()).toJson(QJsonDocument::Compact)));
+        if (auto* widget = findChild<QTreeWidget*>("workbenchObjects")) {
+            std::function<void(QTreeWidgetItem*, const QString&)> walk;
+            walk = [&](QTreeWidgetItem* item, const QString& prefix) {
+                if (!item) return;
+                note(QString("CROP TREE %1%2").arg(prefix, item->text(0)));
+                for (int index = 0; index < item->childCount(); ++index) walk(item->child(index), prefix + "  ");
+            };
+            for (int index = 0; index < widget->topLevelItemCount(); ++index) walk(widget->topLevelItem(index), "");
+        } else {
+            note("CROP TREE missing");
+        }
+    };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        const auto path = root.filePath(name + ".png");
+        note(QString("CROP SHOT path=%1 saved=%2").arg(path).arg(grab().save(path) ? 1 : 0));
+    };
+    const auto button = [&](const QString& name) { return findChild<QAbstractButton*>(name); };
+    const auto checked = [&](const QString& name) {
+        auto* target = button(name);
+        return target && target->isChecked();
+    };
+    const auto click = [&](const QString& name) {
+        auto* target = button(name);
+        if (!target) { note(QString("CROP CLICK name=%1 found=0").arg(name)); return false; }
+        target->click();
+        pump(250);
+        note(QString("CROP CLICK name=%1 checked=%2 enabled=%3")
+            .arg(name).arg(target->isChecked() ? 1 : 0).arg(target->isEnabled() ? 1 : 0));
+        return true;
+    };
+    // 预览就绪：历史与画面头一致、无进行中请求，且已有预览路径。
+    const auto previewSettled = [&]() {
+        const auto value = state();
+        return value["hasCurrentPreview"].toBool()
+            && value["appliedHead"].toString() == value["renderedHead"].toString()
+            && !value["isBusy"].toBool();
+    };
+    const auto waitPreview = [&](const QString& label) {
+        if (waitUntil(previewSettled, 600000)) return true;
+        note(QString("CROP WAIT name=%1 result=timeout").arg(label));
+        return false;
+    };
+    // 默认勾选 Box + KeepInside；进页不自动预览。
+    if (!checked("crop-shape-Box")) click("crop-shape-Box");
+    if (!checked("crop-keep-KeepInside")) click("crop-keep-KeepInside");
+    pump(300);
+    dump("baseline", "none");
+    // 勾选即进入：切到 Cylinder 触发自动 Start+AppendExact。
+    click("crop-shape-Cylinder");
+    waitPreview("enter");
+    dump("enter", "enter");
+    shot("enter-cylinder");
+    // 圆柱两方向：RemoveInside / KeepInside。
+    click("crop-keep-RemoveInside");
+    waitPreview("remove");
+    dump("remove", "remove");
+    shot("remove-inside");
+    click("crop-keep-KeepInside");
+    waitPreview("keep");
+    dump("keep", "keep");
+    shot("keep-inside");
+    // A→B 切换。
+    click("crop-shape-Sphere");
+    waitPreview("switch-sphere");
+    dump("switch-sphere", "switch");
+    click("crop-shape-Cylinder");
+    waitPreview("switch-cylinder");
+    dump("switch-cylinder", "switch");
+    // 取消勾选与重复进出 3 次；取消后必须无预览节点/pending。
+    for (int index = 0; index < 3; ++index) {
+        click("crop-shape-Cylinder");
+        waitUntil([&]() { const auto value = state(); return !value["isActive"].toBool(); }, 120000);
+        pump(300);
+        dump(QString("cancel-%1").arg(index + 1), "cancel");
+        shot(QString("cancel-%1").arg(index + 1));
+        click("crop-shape-Cylinder");
+        waitPreview(QString("repeat-%1").arg(index + 1));
+        dump(QString("repeat-%1").arg(index + 1), "repeat");
+    }
+    // 切页再回：离开裁切页应结束工具并清理未确认预览。
+    ShowPage("roi");
+    pump(700);
+    dump("page-roi", "page");
+    ShowPage("crop");
+    pump(700);
+    dump("page-crop", "page");
+    note("CROP EXIT code=0");
+}
 }
 
