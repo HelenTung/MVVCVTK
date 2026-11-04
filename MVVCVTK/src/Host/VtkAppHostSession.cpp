@@ -217,6 +217,7 @@ public:
     ~Impl();
 
     bool BuildSession();
+    void StopSharedUploadContexts() noexcept;
     HostUpdateResult SendUpdates();
     HostRenderResult SendRender(const HostRenderRequest& request);
     bool DispatchRequest(
@@ -275,6 +276,7 @@ public:
     // 仅 BuildSession 前有效；按 HostRenderViewConfig::id 保存宿主注入的 provider。
     std::map<std::string, std::shared_ptr<SharedUploadContext>>
         sharedUploadContexts;
+    std::set<std::string> stoppedSharedUploads;
     std::shared_ptr<HostFrameCoordinator> frameCoordinator;
     std::shared_ptr<HostCommandRouter> commandRouter;
     std::vector<HostRenderViewEndpoint> endpoints;
@@ -430,6 +432,8 @@ bool VtkAppHostSession::Impl::BuildSession()
             }
             inputRegistry.reset();
             commandRouter.reset();
+            // 先排空共享上传任务，再销毁策略；返回后后台线程不再触碰缓冲/产品。
+            StopSharedUploadContexts();
             isStopped = renderViews.StopLease();
             if (isStopped) frameCoordinator.reset();
         }
@@ -1125,6 +1129,23 @@ void VtkAppHostSession::Impl::SendStopRetry(std::weak_ptr<OwnerCompleteState> we
     state->isStopRetryQueued = false;
 }
 
+void VtkAppHostSession::Impl::StopSharedUploadContexts() noexcept
+{
+    // 契约：Stop 有界返回并排空所有已提交任务（含已放弃的 fence）；
+    // 重复 Stop 不应产生新任务。这里只在 owner thread 调用。
+    for (auto& entry : sharedUploadContexts) {
+        if (!entry.second || stoppedSharedUploads.count(entry.first)) continue;
+        try {
+            entry.second->Stop();
+        }
+        catch (...) {
+            // 宿主实现违反“不得抛异常”；保留未标记状态，下一次 Stop 重试。
+            continue;
+        }
+        stoppedSharedUploads.insert(entry.first);
+    }
+}
+
 bool VtkAppHostSession::Impl::Stop() noexcept
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
@@ -1173,6 +1194,8 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             stopState = HostStopState::StopPending;
             return false;
         }
+        // 绘制/更新入口已关闭；先排空共享上传任务，再销毁视图策略。
+        StopSharedUploadContexts();
         if (!renderViews.StopLease()) {
             SendDiagnostic("[Host] Stop pending at render view lease.");
             stopState = HostStopState::StopPending;
@@ -1201,6 +1224,9 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         inputRegistry.reset();
         commandRouter.reset();
         frameCoordinator.reset();
+        // 策略已随 StopLease 销毁；此时才释放 provider 的最后一个会话引用。
+        sharedUploadContexts.clear();
+        stoppedSharedUploads.clear();
         imageReadRuntime.reset();
         core = {};
         isBuilt = false;
