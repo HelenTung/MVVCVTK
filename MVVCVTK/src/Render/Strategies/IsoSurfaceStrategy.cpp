@@ -113,13 +113,14 @@ public:
     }
     void RenderPiece(vtkRenderer* renderer, vtkActor* actor) override
     {
+        CheckSharedUploadContext(renderer);
         ProcessSharedUploads();
         if (m_binding) {
             (void)m_binding->OnRenderStart(renderer);
         }
         this->Superclass::RenderPiece(renderer, actor);
         if (!m_customInitialized && !m_fallback) {
-            InitializeSharedUpload();
+            InitializeSharedUpload(renderer);
         }
         if (m_binding) {
             (void)m_binding->OnRenderStop();
@@ -127,6 +128,12 @@ public:
     }
     void ReleaseGraphicsResources(vtkWindow* window) override
     {
+        // 上下文释放前有界等待在途 fence；超时则保留 B 组 GL 对象直到析构，
+        // 避免后台线程仍在写时主线程先释放同名 buffer。
+        if (!WaitPendingFence(100)) {
+            m_orphanedSets.push_back(std::move(m_sets[1]));
+            m_sets[1] = BufferSet{};
+        }
         ResetSharedUpload();
         this->Superclass::ReleaseGraphicsResources(window);
     }
@@ -265,6 +272,8 @@ private:
         m_aIndex = nullptr;
         m_customInitialized = false;
         m_activeSet = 0;
+        m_uploadContextIdentity = nullptr;
+        m_uploadContextCreationTime = 0;
     }
 
     void MarkFallback(const char* reason)
@@ -277,6 +286,54 @@ private:
         m_queuedProduct.reset();
         std::cerr << "[IsoSurfaceStrategy] shared upload disabled: "
             << reason << '\n';
+    }
+
+    bool WaitPendingFence(int timeoutMs)
+    {
+        if (!m_pending || !m_pending->fence) return true;
+        try {
+            return m_pending->fence->Wait(timeoutMs);
+        }
+        catch (...) {
+            return false;
+        }
+    }
+
+    // 渲染窗口/上下文被重绑或重建：旧 A 组随旧上下文失效，B 组可能仍有
+    // 后台写入。此处只做有界等待并永久回退，不再复用旧缓冲；若等待超时，
+    // B 组对象保留到策略析构，避免后台写入已被释放的 buffer 名称。
+    void CheckSharedUploadContext(vtkRenderer* renderer)
+    {
+        if (!m_customInitialized || m_fallback) return;
+        auto* window = renderer
+            ? vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow())
+            : nullptr;
+        if (!window || window != m_uploadContextIdentity
+            || window->GetContextCreationTime()
+                != m_uploadContextCreationTime) {
+            AbandonSharedUpload("render context changed");
+        }
+    }
+
+    void AbandonSharedUpload(const char* reason)
+    {
+        const bool isDrained = WaitPendingFence(100);
+        m_fallback = true;
+        RestoreNativeIndexPointer();
+        m_aIndex = nullptr;
+        m_sets[0] = BufferSet{};
+        if (isDrained) {
+            // 后台已结束，可安全丢弃 B 组；否则保留到析构（见上）。
+            m_sets[1] = BufferSet{};
+        }
+        m_customInitialized = false;
+        m_pending.reset();
+        m_queuedProduct.reset();
+        m_uploadContextIdentity = nullptr;
+        m_uploadContextCreationTime = 0;
+        std::cerr << "[IsoSurfaceStrategy] shared upload disabled: "
+            << reason << (isDrained ? "" : " (fence not drained)")
+            << '\n';
     }
 
     void RestoreNativeIndexPointer()
@@ -503,9 +560,13 @@ private:
         cellBO.VAO->Release();
     }
 
-    void InitializeSharedUpload()
+    void InitializeSharedUpload(vtkRenderer* renderer)
     {
         if (!m_uploadContext || m_fallback) return;
+        auto* window = renderer
+            ? vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow())
+            : nullptr;
+        if (!window) return;
         bool isAvailable = false;
         try {
             isAvailable = m_uploadContext->IsAvailable();
@@ -600,6 +661,8 @@ private:
         m_activeSet = 0;
         m_customInitialized = true;
         m_pendingFrames = 0;
+        m_uploadContextIdentity = window;
+        m_uploadContextCreationTime = window->GetContextCreationTime();
     }
 
     RenderEffectBinding* m_binding = nullptr;
@@ -612,6 +675,10 @@ private:
 
     std::shared_ptr<SharedUploadContext> m_uploadContext;
     BufferSet m_sets[2];
+    // 上下文重绑/释放时若 fence 未能排空，保留旧 B 组直到析构。
+    std::vector<BufferSet> m_orphanedSets;
+    vtkOpenGLRenderWindow* m_uploadContextIdentity = nullptr;
+    vtkMTimeType m_uploadContextCreationTime = 0;
     vtkOpenGLIndexBufferObject* m_aIndex = nullptr;
     std::shared_ptr<const IsoSurfaceProduct> m_queuedProduct;
     PendingUpload m_pending;

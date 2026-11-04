@@ -16,6 +16,7 @@
 #include "Interaction/ViewContextFactory.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/RenderBindPort.h"
+#include "Render/Contracts/SharedUploadContext.h"
 
 #include <vtkRenderer.h>
 #include <vtkPolyData.h>
@@ -791,6 +792,21 @@ bool HostViewRuntimeRegistry::Impl::Build(
     }
     if (m_lease && !m_featureViews.empty()) {
         return false;
+    }
+    // 运行中重建拓扑会先销毁旧视图策略。provider 必须在旧策略销毁前排空，
+    // 否则后台线程可能继续写旧缓冲。Stop 有界返回；重建后的新视图不再获得
+    // provider（本次重建走原主线程上传），宿主需在新会话中重新 Attach。
+    if (m_lease) {
+        for (auto& entry : m_uploadContexts) {
+            if (!entry.second) continue;
+            try {
+                entry.second->Stop();
+            }
+            catch (...) {
+                // 宿主实现违反“不得抛异常”；保留其余流程可继续构建。
+            }
+        }
+        m_uploadContexts.clear();
     }
 
     auto nextLease = std::make_shared<FeatureViewLease>(
