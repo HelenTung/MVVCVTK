@@ -116,7 +116,7 @@ public:
     ~View() override {live.erase(std::remove(live.begin(),live.end(),this),live.end());ClearOverlays();window->Finalize();}
     bool SetInteracting(const InteractionSource&,bool value) override
     {
-        if(!value && rejectInteractingRelease)return false;
+        if(!value && rejectInteractingRelease){++releaseRejections;return false;}
         isInteracting=value;return true;
     }
     std::optional<std::array<double,16>> GetModelToWorld() const override {return matrix;}
@@ -141,6 +141,7 @@ public:
     std::array<double,16> matrix=roiIdentityMatrix;
     std::array<double,3> cursor{};
     bool isRejected=false,isInteracting=false,rejectInteractingRelease=false;
+    unsigned releaseRejections=0;
     int renders=0;bool dirty=false;inline static std::vector<View*> live;
     std::vector<std::shared_ptr<FeatureOverlay>> overlays;
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
@@ -1871,16 +1872,21 @@ void TestControlPointEditing()
         main->window->Render();
         const std::array<double,3> handle{3,2,2};
         const auto start=displayIn(*main,handle);
+        main->releaseRejections=0;
         main->rejectInteractingRelease=true;
         InteractionEvent press;press.viewId="main";press.x=start[0];press.y=start[1];press.eventKind=InteractionEventKind::PrimaryPress;
         Require(host->binding.onAction("roi.control.edit",press,{}).isHandled,"release rejection press not handled");
+        Require(editor->GetState().isDragging,"release rejection press did not start a drag");
         main->interactor->SetEventInformation(start[0],start[1]);
         main->interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
         main->interactor->SetEventInformation(start[0]+12,start[1]);
         main->interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+        Require(editor->GetState().draft->nodes[0].primitive.radius!=primitive.radius,
+            "release rejection move did not change the radius");
         main->interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
         InteractionEvent release;release.viewId="main";release.x=start[0]+12;release.y=start[1];release.eventKind=InteractionEventKind::PrimaryRelease;
         (void)host->binding.onAction("roi.control.edit",release,{});
+        Require(main->releaseRejections>0,"release rejection did not reach the port");
         Require(!editor->GetState().isDragging,"rejected release left isDragging");
         Require(editor->GetState().draft->nodes[0].primitive.radius==primitive.radius,
             "rejected release did not restore the gesture snapshot");

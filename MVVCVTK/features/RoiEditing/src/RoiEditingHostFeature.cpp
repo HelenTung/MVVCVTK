@@ -1782,6 +1782,7 @@ public:
         m_controlWidgets.clear();
         if(!m_views)return;
         // Primary3D/Composite3D 都挂 3D 控制点；同一 viewId 只建一份，避免重复 observer。
+        // Composite3D 控制点拖动未测：现有单元/手动夹具只有 Primary3D 视图，代码路径与 Primary3D 相同。
         std::set<std::string> seen;
         for(const auto& view:m_views->GetViews(m_config.targetViews)){
             if(!seen.insert(view.id).second)continue;
