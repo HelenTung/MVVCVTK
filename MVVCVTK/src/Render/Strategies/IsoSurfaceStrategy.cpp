@@ -345,6 +345,8 @@ private:
     // 渲染窗口/上下文被重绑或重建：旧 A 组随旧上下文失效，在途目标组可能仍有
     // 后台写入。此处只做有界等待并永久回退，不再复用旧缓冲；若等待超时，
     // 目标组对象保留到策略析构，避免后台写入已被释放的 buffer 名称。
+    // 注意：上下文一旦重建，该 mapper 就永久回退；要恢复共享上传必须重建
+    // 策略（新 mapper）并由宿主重新注入 provider。
     void CheckSharedUploadContext(vtkRenderer* renderer)
     {
         // 只按已建立的上下文身份判断：m_customInitialized 可能已被
