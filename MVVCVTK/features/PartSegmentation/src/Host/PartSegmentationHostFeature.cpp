@@ -329,7 +329,8 @@ private:
         const std::vector<DataExpectation>& editExpected = {},
         const DataProvenance* editProvenance = nullptr,
         DataSnapshot* publishedLabels = nullptr,
-        DataPreparedResource resource = {});
+        DataPreparedResource resource = {},
+        bool keepPreviousScopes = false);
     bool GetHistoryBytes(std::size_t& bytes,
         const std::shared_ptr<const std::vector<PartLabelId>>& additionalLabels = {});
     std::optional<HistoryEntry> GetHistoryEntry() const;
@@ -1779,7 +1780,8 @@ bool PartSegmentationHostFeature::Impl::SetCatalogCommit(
     const std::vector<DataExpectation>& editExpected,
     const DataProvenance* editProvenance,
     DataSnapshot* publishedLabels,
-    DataPreparedResource resource)
+    DataPreparedResource resource,
+    bool keepPreviousScopes)
 {
     if (!m_data || !source || !source->data || !source->binding) return false;
     const auto table = CreatePartTable(catalog);
@@ -1836,7 +1838,8 @@ bool PartSegmentationHostFeature::Impl::SetCatalogCommit(
     } guard(m_isPublishing);
     auto batch = m_data->StartDataChanges();
     if (!batch) return false;
-    const auto committed = m_resultScopes.Commit(*m_data, std::move(transaction), source->data);
+    const auto committed = m_resultScopes.Commit(*m_data, std::move(transaction), source->data,
+        keepPreviousScopes);
     if (committed.status != DataCommitStatus::Succeeded) return false;
     m_resultBinding = committed.bindings.back();
     if (publishedLabels) {
@@ -2485,7 +2488,8 @@ void PartSegmentationHostFeature::Impl::SetRequestComplete(
                 || !SetCatalogCommit(*candidate.catalog, m_requestSource,
                     m_requestResultBinding, labels, nextState,
                     m_editInputs, m_editExpected,
-                    m_editProvenance ? &*m_editProvenance : nullptr, &labelData, std::move(resource))) {
+                    m_editProvenance ? &*m_editProvenance : nullptr, &labelData, std::move(resource),
+                    candidate.isIndependentStart)) {
                 reason = m_editRequest ? PartFailureReason::RevisionConflict : PartFailureReason::SourceChanged;
                 throw std::runtime_error("Part graph transaction was rejected.");
             }
