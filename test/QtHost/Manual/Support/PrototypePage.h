@@ -408,6 +408,8 @@ private:
     void SendFooter(const ProtoFooter& button);
     void SendAction(const QString& action, bool business, const QJsonObject& extra = {});
     QJsonObject Collect(const QString& action, bool visibleOnly) const;
+    // 把手动灰度/阈值同步到面板草稿；预览等旁路请求从面板取参，不能只留在页内。
+    void SyncSurfaceParametersToPanel();
     bool IsFieldActive(const ProtoField& field) const;
     void SetStatus(const QString& text, bool error = false) const;
     QString ResolveReferenceOptions(const ProtoField& field, QList<QPair<QString, QString>>& options);

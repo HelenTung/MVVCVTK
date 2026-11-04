@@ -1431,6 +1431,7 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     }
     // 图册要求控件可切换但后端尚未提供对应能力时，明确说明而不是静默吞掉。
     if (field.bindKind == "unsupported" && !field.disabledReason.isEmpty()) SetStatus(field.disabledReason, true);
+    if (m_spec.id == "surface") SyncSurfaceParametersToPanel();
     if (field.applyOnChange) ApplyField(field, true);
     // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
     if (m_spec.id == "roi") {
@@ -3509,6 +3510,18 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     if (button.id == "part-start")
         if (auto* item = m_footerButtons.value(button.id)) item->setText("重新分割");
 }
+void PrototypePage::SyncSurfaceParametersToPanel()
+{
+    if (!m_panel || m_spec.id != "surface") return;
+    try {
+        // Collect 只收集可见字段，自动估计时不会把手动值带回来；
+        // SetParameters 以动作默认值为底，因此切回自动会恢复 auto 语义。
+        m_panel->SetParameters(QStringLiteral("GlobalAutomatic"),
+            Collect(QStringLiteral("GlobalAutomatic"), true));
+    } catch (const std::exception&) {
+        // 参数尚未合法时不阻塞输入，页脚提交仍会做完整校验。
+    }
+}
 QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) const
 {
     QJsonObject params;
@@ -4869,6 +4882,7 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
             for (const auto& field : group.fields) {
                 if (field.id != fieldId) continue;
                 m_values.insert(fieldId, FieldValue(field, widgets));
+                if (m_spec.id == "surface") SyncSurfaceParametersToPanel();
                 // 证据钩子与手工输入走同一换算：改比例/绝对值时同步另一种表示。
                 if (m_spec.id == "gap" && (fieldId == "gap-ratio" || fieldId == "gap-absolute"))
                     SyncGapThreshold(fieldId);
