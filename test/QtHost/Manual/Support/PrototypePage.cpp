@@ -1522,10 +1522,12 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             const bool modeField = field.id == "crop-shape" || field.id == "crop-keep";
             if (!CropInputsReady()) {
                 // 取消勾选 = 中性态：结束工具并清理本次未确认预览，已确认结果保留。
-                CancelCropPreview();
+                if (m_cropEntered || !m_cropPreviewNode.isEmpty() || m_cropPreviewing) CancelCropPreview();
+                else InvalidateCropStage();
             } else if (modeField) {
                 // 勾选/切换：先结束当前工具与草稿，再防抖重建预览。
                 m_cropEntered = true;
+                m_cropCancelRequested = false;
                 m_cropPreviewReady = false;
                 m_cropConfirmed = false;
                 if (m_panel) {
@@ -2900,6 +2902,7 @@ void PrototypePage::ResetCropTracking()
     if (m_cropAutoTimer) m_cropAutoTimer->stop();
     ++m_cropPreviewGeneration;
     m_cropEntered = false;
+    m_cropCancelRequested = true;
     m_cropHasPublishedBase = false;
     m_cropPreviewNode.clear();
     m_cropParentNode.clear();
@@ -2953,6 +2956,7 @@ void PrototypePage::CancelCropPreview()
     if (m_cropAutoTimer) m_cropAutoTimer->stop();
     ++m_cropPreviewGeneration;
     m_cropEntered = false;
+    m_cropCancelRequested = true;
     m_cropPreviewing = false;
     m_cropPreviewReady = false;
     m_cropConfirming = false;
@@ -3116,7 +3120,16 @@ bool PrototypePage::SendCropPreview()
                     try {
                         m_panel->SendAction("AppendExact", exact,
                             [this, generation, appendGate, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
-                            if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
+                            const auto appendedNode = appendResult.value("nodeId").toString();
+                            // 取消可能发生在追加在途：代次已失效时仍要清理本次刚生成的预览节点。
+                            if (generation != m_cropPreviewGeneration) {
+                                if (m_cropCancelRequested && !appendedNode.isEmpty() && m_panel) {
+                                    try { m_panel->SendAction("PruneSubtree", QJsonObject{{"nodeId", appendedNode}}); }
+                                    catch (const std::exception&) {}
+                                }
+                                return;
+                            }
+                            if (!m_cropPreviewing) return;
                             std::cout<<"CROP_APPEND_DONE status="<<appendStatus.toStdString()
                                      <<" ms="<<previewClock->elapsed()<<'\n';
                             if (appendStatus != "Succeeded") {
@@ -3135,7 +3148,8 @@ bool PrototypePage::SendCropPreview()
                                 SetStatus(message.isEmpty() ? QStringLiteral("精确裁切预览失败") : message, true);
                                 return;
                             }
-                            m_cropPreviewNode = appendResult.value("nodeId").toString();
+                            m_cropPreviewNode = appendedNode;
+                            m_cropCancelRequested = false;
                             m_cropPreviewing = false;
                             m_cropPreviewReady = true;
                             m_cropConfirmed = false;

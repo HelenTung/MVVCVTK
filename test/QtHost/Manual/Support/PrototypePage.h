@@ -369,6 +369,8 @@ private:
     // 本次未确认预览节点与追加父节点（Root/Applied）。
     QString m_cropPreviewNode;
     QString m_cropParentNode;
+    // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
+    bool m_cropCancelRequested = false;
     QTimer* m_cropAutoTimer = nullptr;
     void ScheduleCropPreview();
     void OnCropAutoPreview();
