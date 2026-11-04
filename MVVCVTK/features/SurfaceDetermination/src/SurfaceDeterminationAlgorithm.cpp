@@ -1121,33 +1121,63 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         return packedOrder?static_cast<std::size_t>(packed[position]&UINT64_C(0xffffffff)):static_cast<std::size_t>(order[position].index);
     };
     auto localIds=sets.ReleaseParents();auto seen=sets.ReleaseRanks();
-    for(auto& marker:seen){CheckCancellation(cancellationBatch,cancelled);marker=0;}
-    ComponentSet components;components.triangleStore->reserve(triangles.size());
+    // F4：组件物化改为按组件并行（点去重、局部编号、三角形重编号），再按 root 顺序串行拼接。
+    // 每个组件的产物只依赖自身三角形；拼接顺序就是原 root 顺序，点/面数组与编号逐位不变。
+    std::vector<std::pair<std::size_t,std::size_t>> componentRanges;
     for(std::size_t first=0;first<orderSize;){
         auto end=first+1;
         while(end<orderSize && rootAt(end)==rootAt(first)){CheckCancellation(cancellationBatch,cancelled);++end;}
-        PagedArray<std::uint32_t> ids;
+        componentRanges.emplace_back(first,end);first=end;
+    }
+    const auto materializePlan=GetCpuSamplingPlan();
+    const auto materializeThreads=static_cast<unsigned>(std::max<std::size_t>(1,
+        std::min<std::size_t>(materializePlan.threadLimit,componentRanges.size())));
+    std::vector<std::vector<std::uint32_t>> componentIds(componentRanges.size());
+    std::vector<std::vector<Triangle>> componentTriangles(componentRanges.size());
+    std::vector<std::uint32_t> componentMinimum(componentRanges.size(),UINT32_MAX);
+    // 每 worker 一份点去重标记；只清本组件写过的编号，避免每组都整表清零。
+    std::vector<std::vector<std::uint8_t>> workerMarkers(materializeThreads);
+    for(auto& markers:workerMarkers)markers.assign(points.size(),0);
+    const auto materialize=[&](std::size_t position,unsigned worker){
+        std::size_t localBatch=0;
+        auto& markers=workerMarkers[worker];
+        auto& ids=componentIds[position];
+        auto& localTriangles=componentTriangles[position];
+        const auto first=componentRanges[position].first;
+        const auto end=componentRanges[position].second;
+        ids.reserve((end-first)*2);
         for(auto i=first;i<end;++i){
-            CheckCancellation(cancellationBatch,cancelled);
-            for(auto id:triangles[faceAt(i)].vertices)if(!seen[id]){seen[id]=1;ids.push_back(id);}
+            CheckCancellation(localBatch,cancelled);
+            for(auto id:triangles[faceAt(i)].vertices)if(!markers[id]){markers[id]=1;ids.push_back(id);}
         }
-        SortPagedArray(ids,std::less<std::uint32_t>{},checkpoint);
-        MeshComponent component;
-        component.sourcePointIds={components.pointIds.get(),components.pointIds->size(),ids.size()};
-        component.minimumPointId=ids.front();
-        for(std::size_t i=0;i<ids.size();++i){
-            CheckCancellation(cancellationBatch,cancelled);
-            const auto id=ids[i];localIds[id]=static_cast<std::uint32_t>(i);
-            components.pointIds->push_back(id);
-        }
-        component.triangles={components.triangleStore.get(),components.triangleStore->size(),end-first};
+        std::sort(ids.begin(),ids.end());
+        ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+        componentMinimum[position]=ids.front();
+        localTriangles.resize(end-first);
         for(auto i=first;i<end;++i){
-            CheckCancellation(cancellationBatch,cancelled);
+            CheckCancellation(localBatch,cancelled);
             auto triangle=triangles[faceAt(i)];
-            for(auto& id:triangle.vertices)id=localIds[id];
-            components.triangleStore->push_back(triangle);
+            for(auto& id:triangle.vertices)
+                id=static_cast<std::uint32_t>(std::lower_bound(ids.begin(),ids.end(),id)-ids.begin());
+            localTriangles[i-first]=triangle;
         }
-        components.records.push_back(component);first=end;
+        for(const auto id:ids)markers[id]=0;
+    };
+    if(materializeThreads>1)
+        RunComponentJobs(0,componentRanges.size(),materializeThreads,cancelled,materialize);
+    else
+        for(std::size_t position=0;position<componentRanges.size();++position)materialize(position,0);
+    (void)localIds;(void)seen;
+    ComponentSet components;components.triangleStore->reserve(triangles.size());
+    for(std::size_t position=0;position<componentRanges.size();++position){
+        CheckCancellation(cancellationBatch,cancelled);
+        MeshComponent component;
+        component.sourcePointIds={components.pointIds.get(),components.pointIds->size(),componentIds[position].size()};
+        component.minimumPointId=componentMinimum[position];
+        for(const auto id:componentIds[position])components.pointIds->push_back(id);
+        component.triangles={components.triangleStore.get(),components.triangleStore->size(),componentTriangles[position].size()};
+        for(const auto& triangle:componentTriangles[position])components.triangleStore->push_back(triangle);
+        components.records.push_back(component);
     }
     // 拓扑度量按组件独立且只读输入/只写本组件：并行计算后按原顺序回填，结果与串行逐位一致。
     if(!components.records.empty()){
