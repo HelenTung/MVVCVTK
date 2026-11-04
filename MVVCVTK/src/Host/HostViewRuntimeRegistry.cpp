@@ -45,6 +45,8 @@ public:
         const HostCoreServices& core,
         const std::vector<HostRenderViewConfig>& configs,
         const NavigationBindings* bindings);
+    bool SetSharedUploadContexts(
+        std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts);
     const std::vector<HostRenderViewRuntime>& GetViews() const;
     const HostRenderViewRuntime* GetViewById(
         const std::string& id) const;
@@ -287,6 +289,8 @@ private:
     std::weak_ptr<SharedInteractionState> m_transitionState;
     std::shared_ptr<AppTaskExecutor> m_taskExecutor;
     std::shared_ptr<RenderStrategyServices> m_renderServices;
+    std::map<std::string, std::shared_ptr<SharedUploadContext>>
+        m_uploadContexts;
     std::unique_ptr<HostFrameRuntime> m_frameRuntime;
 };
 
@@ -821,12 +825,23 @@ bool HostViewRuntimeRegistry::Impl::Build(
 
     for (const auto& requestedConfig : configs) {
         auto config = requestedConfig;
+        const auto uploadContext = m_uploadContexts.find(config.id);
+        std::shared_ptr<RenderStrategyServices> viewRenderServices =
+            nextRenderServices;
+        if (uploadContext != m_uploadContexts.end()
+            && uploadContext->second) {
+            // 每个视图持有自己的 provider 副本，但共享同一资源协调器；
+            // 只有注入的视图启用共享上下文上传，其余视图行为不变。
+            viewRenderServices =
+                std::make_shared<RenderStrategyServices>(*nextRenderServices);
+            viewRenderServices->uploadContext = uploadContext->second;
+        }
         auto view = BuildView(
             core,
             std::move(config),
             nextTaskExecutor,
             nextHistogram,
-            nextRenderServices,
+            viewRenderServices,
             bindings);
         if (!view) return false;
         nextViews.push_back(std::move(*view));
@@ -859,6 +874,15 @@ bool HostViewRuntimeRegistry::Impl::Build(
     m_transitionState = core.sharedState;
     m_frameRuntime->BuildSceneStates();
     m_frameRuntime->SetDataRead(core.sharedDataMgr);
+    return true;
+}
+
+bool HostViewRuntimeRegistry::Impl::SetSharedUploadContexts(
+    std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts)
+{
+    // Build 之后拓扑已固定，不再接受注入，避免影响已创建的策略。
+    if (m_renderServices) return false;
+    m_uploadContexts = std::move(contexts);
     return true;
 }
 
@@ -2180,6 +2204,12 @@ bool HostViewRuntimeRegistry::Build(
     const NavigationBindings* bindings)
 {
     return m_impl && m_impl->Build(core, configs, bindings);
+}
+
+bool HostViewRuntimeRegistry::SetSharedUploadContexts(
+    std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts)
+{
+    return m_impl && m_impl->SetSharedUploadContexts(std::move(contexts));
 }
 
 std::optional<HostRenderViewState>

@@ -14,6 +14,7 @@
 #include <vtkSmartPointer.h>
 
 class HostFeature;
+class SharedUploadContext;
 
 // 一次 VTK 宿主会话的顶层 owner：惰性组装共享数据/状态服务、窗口拓扑、feature 注册、
 // 命令路由和 standalone 输入适配。外部只通过 HostRequest/Endpoint 交互，不直接依赖 AppService。
@@ -122,4 +123,8 @@ public:
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
+    friend bool AttachSharedUploadContext(
+        VtkAppHostSession& session,
+        const std::string& viewId,
+        std::shared_ptr<SharedUploadContext> context);
 };

@@ -1,10 +1,16 @@
 #include "IsoSurfaceStrategy.h"
+#include "Render/Contracts/SharedUploadContext.h"
 #include <vtkImageData.h>
 #include <vtkCellArray.h>
 #include <vtkObjectFactory.h>
 #include <vtkOpenGLIndexBufferObject.h>
+#include <vtkOpenGLHelper.h>
 #include <vtkOpenGLPolyDataMapper.h>
 #include <vtkOpenGLRenderWindow.h>
+#include <vtkOpenGLVertexArrayObject.h>
+#include <vtkOpenGLVertexBufferObject.h>
+#include <vtkOpenGLVertexBufferObjectGroup.h>
+#include <vtkDataArray.h>
 #include <vtkPolyData.h>
 #include <vtkPoints.h>
 #include <vtkPointData.h>
@@ -30,12 +36,43 @@
 #endif
 
 
+// 仅用于共享上下文上传的 VBO：元数据由我们自己配置，VAO 重绑定时
+// VTK 通过 vtkOpenGLVertexBufferObject 的公开重载读取这些值。
+class IsoSurfaceUploadVbo final : public vtkOpenGLVertexBufferObject {
+public:
+    static IsoSurfaceUploadVbo* New();
+    vtkTypeMacro(IsoSurfaceUploadVbo, vtkOpenGLVertexBufferObject);
+    IsoSurfaceUploadVbo() = default;
+
+    void Configure(
+        unsigned int tuples,
+        unsigned int components,
+        unsigned int stride,
+        int dataType)
+    {
+        this->NumberOfTuples = tuples;
+        this->NumberOfComponents = components;
+        this->Stride = stride;
+        this->SetDataType(dataType);
+    }
+};
+vtkStandardNewMacro(IsoSurfaceUploadVbo);
+
 class IsoSurfaceStrategy::Mapper final : public vtkOpenGLPolyDataMapper {
 public:
     static Mapper* New();
     vtkTypeMacro(Mapper, vtkOpenGLPolyDataMapper);
 
+    ~Mapper() override
+    {
+        ResetSharedUpload();
+    }
+
     void SetEffectBinding(RenderEffectBinding* binding) { m_binding = binding; }
+    void SetSharedUploadContext(std::shared_ptr<SharedUploadContext> context)
+    {
+        m_uploadContext = std::move(context);
+    }
     void SetPreparedProduct(std::shared_ptr<const IsoSurfaceProduct> product)
     {
         if (m_preparedProduct == product) return;
@@ -53,18 +90,69 @@ public:
             && indices->IndexCount == m_uploadedIndexCount
             && (m_uploadedIndexCount == 0 || (indices->IsReady() && indices->GetHandle() != 0));
     }
+    // 提交路径调用；返回 true 表示该产品由共享上传接管（已排队或已提交），
+    // 调用方不要再依赖 VTK 主线程上传。返回 false 时该提交走原有路径。
+    bool QueueSharedUpload(std::shared_ptr<const IsoSurfaceProduct> product)
+    {
+        if (!m_uploadContext || m_fallback) return false;
+        if (!m_customInitialized) return false;
+        bool isAvailable = false;
+        try {
+            isAvailable = m_uploadContext->IsAvailable();
+        }
+        catch (...) {
+            MarkFallback("IsAvailable threw");
+            return false;
+        }
+        if (!isAvailable) {
+            MarkFallback("context unavailable");
+            return false;
+        }
+        m_queuedProduct = std::move(product);
+        return true;
+    }
     void RenderPiece(vtkRenderer* renderer, vtkActor* actor) override
     {
+        ProcessSharedUploads();
         if (m_binding) {
             (void)m_binding->OnRenderStart(renderer);
         }
         this->Superclass::RenderPiece(renderer, actor);
+        if (!m_customInitialized && !m_fallback) {
+            InitializeSharedUpload();
+        }
         if (m_binding) {
             (void)m_binding->OnRenderStop();
         }
     }
+    void ReleaseGraphicsResources(vtkWindow* window) override
+    {
+        ResetSharedUpload();
+        this->Superclass::ReleaseGraphicsResources(window);
+    }
 
 protected:
+    bool GetNeedToRebuildBufferObjects(
+        vtkRenderer* renderer, vtkActor* actor) override
+    {
+        // 共享上传接管后，VTK 不再从输入数组重建/上传 VBO/IBO；
+        // 几何更新由后台 fence 完成后再在主线程切换缓冲。
+        if (m_customInitialized && !m_fallback) return false;
+        return this->Superclass::GetNeedToRebuildBufferObjects(
+            renderer, actor);
+    }
+    void UpdateShaders(
+        vtkOpenGLHelper& cellBO,
+        vtkRenderer* renderer,
+        vtkActor* actor) override
+    {
+        this->Superclass::UpdateShaders(cellBO, renderer, actor);
+        // 着色器重建会按 VTK 的 VBO 组重新装配 VAO；若当前显示的是
+        // 第二组缓冲，必须在同一次绘制前重新绑定。
+        if (m_customInitialized && !m_fallback && m_activeSet == 1) {
+            BindUploadSet(cellBO);
+        }
+    }
     void BuildIBO(vtkRenderer* renderer, vtkActor* actor, vtkPolyData* surface) override
     {
         auto* context = vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow());
@@ -125,6 +213,395 @@ protected:
     }
 
 private:
+    struct BufferSet final {
+        std::uint32_t vertex = 0;
+        std::uint32_t normal = 0;
+        std::uint32_t index = 0;
+        std::size_t vertexCapacity = 0;
+        std::size_t normalCapacity = 0;
+        std::size_t indexCapacity = 0;
+        vtkOpenGLVertexBufferObject* vertexObject = nullptr;
+        vtkOpenGLVertexBufferObject* normalObject = nullptr;
+        vtkOpenGLIndexBufferObject* indexObject = nullptr;
+        vtkSmartPointer<IsoSurfaceUploadVbo> ownedVertex;
+        vtkSmartPointer<IsoSurfaceUploadVbo> ownedNormal;
+        vtkSmartPointer<vtkOpenGLIndexBufferObject> ownedIndex;
+    };
+    struct PendingUpload final {
+        std::shared_ptr<SharedUploadContext::Fence> fence;
+        std::shared_ptr<const IsoSurfaceProduct> product;
+        std::size_t indexCount = 0;
+        std::chrono::steady_clock::time_point start;
+    };
+    enum class UploadResult {
+        Submitted,
+        Retry,
+        Native,
+    };
+
+    static void ReleaseIndexResources(BufferSet& set)
+    {
+        if (set.ownedIndex) {
+            set.ownedIndex->ReleaseGraphicsResources();
+        }
+        set.ownedIndex = nullptr;
+        set.indexObject = nullptr;
+    }
+
+    void ResetSharedUpload()
+    {
+        // helper 的 IBO 是裸指针且只在 ReleaseGraphicsResources/析构时 Delete；
+        // 在交给基类前先把指针换回 VTK 自己的 A 组，避免双重释放。
+        if (m_sets[1].ownedIndex
+            && this->Primitives[PrimitiveTris].IBO == m_sets[1].ownedIndex.Get()) {
+            this->Primitives[PrimitiveTris].IBO = m_aIndex;
+        }
+        m_pending.reset();
+        m_queuedProduct.reset();
+        for (auto& set : m_sets) {
+            ReleaseIndexResources(set);
+            set = BufferSet{};
+        }
+        m_aIndex = nullptr;
+        m_customInitialized = false;
+        m_activeSet = 0;
+    }
+
+    void MarkFallback(const char* reason)
+    {
+        if (m_fallback) return;
+        m_fallback = true;
+        RestoreNativeIndexPointer();
+        m_customInitialized = false;
+        m_pending.reset();
+        m_queuedProduct.reset();
+        std::cerr << "[IsoSurfaceStrategy] shared upload disabled: "
+            << reason << '\n';
+    }
+
+    void RestoreNativeIndexPointer()
+    {
+        if (m_activeSet == 1 && m_aIndex) {
+            this->Primitives[PrimitiveTris].IBO = m_aIndex;
+            m_activeSet = 0;
+        }
+    }
+
+    // 当前产品无法由共享上下文表达时，仅本次提交回退到 VTK 主线程上传。
+    void UseNativeForCommit()
+    {
+        RestoreNativeIndexPointer();
+        m_customInitialized = false;
+        m_pending.reset();
+    }
+
+    bool EnsureCapacity(
+        BufferSet& set,
+        std::size_t vertexBytes,
+        std::size_t normalBytes,
+        std::size_t indexBytes)
+    {
+        const auto grow = [](vtkOpenGLBufferObject* object,
+                              std::size_t& capacity,
+                              std::size_t bytes,
+                              vtkOpenGLBufferObject::ObjectType type) {
+            if (!object || bytes <= capacity) return true;
+            const std::size_t next = bytes + bytes / 2;
+            if (!object->Allocate(
+                    next, type, vtkOpenGLBufferObject::DynamicDraw)) {
+                return false;
+            }
+            capacity = next;
+            return true;
+        };
+        return grow(set.vertexObject, set.vertexCapacity, vertexBytes,
+                   vtkOpenGLBufferObject::ArrayBuffer)
+            && grow(set.normalObject, set.normalCapacity, normalBytes,
+                   vtkOpenGLBufferObject::ArrayBuffer)
+            && grow(set.indexObject, set.indexCapacity, indexBytes,
+                   vtkOpenGLBufferObject::ElementArrayBuffer);
+    }
+
+    UploadResult SubmitProduct(
+        const std::shared_ptr<const IsoSurfaceProduct>& product)
+    {
+        if (!product || !product->surface
+            || product->surface->GetNumberOfPolys() <= 0
+            || !product->surface->GetPoints()
+            || !product->surface->GetPointData()) {
+            return UploadResult::Native;
+        }
+        vtkDataArray* points = product->surface->GetPoints()->GetData();
+        vtkDataArray* normals = product->surface->GetPointData()->GetNormals();
+        // 后台只做原样字节写入；VTK 的 VBO 存放 float。类型/分量/步长
+        // 不匹配时交回 VTK 转换，避免显示错误数据。
+        if (!points || !normals
+            || points->GetDataType() != VTK_FLOAT
+            || normals->GetDataType() != VTK_FLOAT
+            || points->GetNumberOfComponents() != 3
+            || normals->GetNumberOfComponents() != 3
+            || points->GetNumberOfTuples() != normals->GetNumberOfTuples()) {
+            return UploadResult::Native;
+        }
+        auto values = product->triangleIndices
+            ? product->triangleIndices->TakeIndices()
+            : nullptr;
+        if (!values || values->empty()) return UploadResult::Native;
+
+        const std::size_t indexCount = values->size();
+        const std::size_t vertexBytes =
+            static_cast<std::size_t>(points->GetNumberOfTuples()) * 3u
+            * sizeof(float);
+        const std::size_t normalBytes =
+            static_cast<std::size_t>(normals->GetNumberOfTuples()) * 3u
+            * sizeof(float);
+        const std::size_t indexBytes =
+            indexCount * sizeof(unsigned int);
+
+        const int setIndex = 1 - m_activeSet;
+        BufferSet& set = m_sets[setIndex];
+        if (!set.vertexObject || !set.normalObject || !set.indexObject
+            || !EnsureCapacity(set, vertexBytes, normalBytes, indexBytes)) {
+            return UploadResult::Native;
+        }
+
+        const std::shared_ptr<const void> pointKeep(product,
+            static_cast<const void*>(points->GetVoidPointer(0)));
+        const std::shared_ptr<const void> normalKeep(product,
+            static_cast<const void*>(normals->GetVoidPointer(0)));
+        const std::shared_ptr<const void> indexKeep(values,
+            static_cast<const void*>(values->data()));
+        std::vector<SharedUploadContext::BufferUpload> uploads;
+        uploads.reserve(3);
+        uploads.push_back({ SharedUploadContext::BufferKind::Vertex,
+            set.vertex, 0, pointKeep.get(), vertexBytes, pointKeep });
+        uploads.push_back({ SharedUploadContext::BufferKind::Vertex,
+            set.normal, 0, normalKeep.get(), normalBytes, normalKeep });
+        uploads.push_back({ SharedUploadContext::BufferKind::Index,
+            set.index, 0, indexKeep.get(), indexBytes, indexKeep });
+
+        std::shared_ptr<SharedUploadContext::Fence> fence;
+        try {
+            fence = m_uploadContext->Submit(std::move(uploads));
+        }
+        catch (...) {
+            MarkFallback("Submit threw");
+            return UploadResult::Native;
+        }
+        if (!fence) {
+            bool isAvailable = false;
+            try {
+                isAvailable = m_uploadContext->IsAvailable();
+            }
+            catch (...) {
+                isAvailable = false;
+            }
+            if (!isAvailable) {
+                MarkFallback("Submit rejected");
+                return UploadResult::Native;
+            }
+            // 队列满属于临时拒绝：保留最新产品，下一帧重投。
+            return UploadResult::Retry;
+        }
+        m_pending = PendingUpload{ std::move(fence), product,
+            indexCount, std::chrono::steady_clock::now() };
+        return UploadResult::Submitted;
+    }
+
+    void ProcessSharedUploads()
+    {
+        if (m_fallback || !m_customInitialized || !m_uploadContext) return;
+        if (m_pending) {
+            bool isSignaled = false;
+            try {
+                isSignaled = m_pending->fence->IsSignaled();
+            }
+            catch (...) {
+                MarkFallback("fence check threw");
+                return;
+            }
+            if (!isSignaled) {
+                ++m_pendingFrames;
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - m_pending->start)
+                        .count();
+                if (m_pendingFrames > 120 || elapsed > 2000) {
+                    MarkFallback("fence timed out");
+                }
+                return;
+            }
+            CommitPendingUpload();
+            return;
+        }
+        if (!m_queuedProduct) return;
+        auto product = std::move(m_queuedProduct);
+        m_queuedProduct.reset();
+        const UploadResult result = SubmitProduct(product);
+        if (result == UploadResult::Retry) {
+            m_queuedProduct = std::move(product);
+        }
+        else if (result == UploadResult::Native) {
+            UseNativeForCommit();
+        }
+    }
+
+    void CommitPendingUpload()
+    {
+        if (!m_pending) return;
+        const int setIndex = 1 - m_activeSet;
+        SetActiveSet(setIndex, m_pending->indexCount);
+        m_uploadedProduct = m_pending->product;
+        m_uploadedIndexCount = m_pending->indexCount;
+        m_isUsingPreparedIndices = true;
+        m_pending.reset();
+        m_pendingFrames = 0;
+    }
+
+    void SetActiveSet(int setIndex, std::size_t indexCount)
+    {
+        BufferSet& set = m_sets[setIndex];
+        auto& cellBO = this->Primitives[PrimitiveTris];
+        if (setIndex == 0) {
+            if (m_aIndex) cellBO.IBO = m_aIndex;
+            m_activeSet = 0;
+        }
+        else {
+            if (set.ownedIndex) cellBO.IBO = set.ownedIndex.Get();
+            m_activeSet = 1;
+        }
+        if (cellBO.IBO) cellBO.IBO->IndexCount = indexCount;
+        for (int primitive = PrimitiveStart; primitive < PrimitiveEnd;
+             ++primitive) {
+            if (primitive != PrimitiveTris && this->Primitives[primitive].IBO) {
+                this->Primitives[primitive].IBO->IndexCount = 0;
+            }
+        }
+        if (!cellBO.Program || !cellBO.VAO || !this->GetVBOs()) return;
+        if (setIndex == 0) {
+            cellBO.VAO->Bind();
+            this->GetVBOs()->AddAllAttributesToVAO(cellBO.Program, cellBO.VAO);
+            cellBO.VAO->Release();
+        }
+        else {
+            BindUploadSet(cellBO);
+        }
+    }
+
+    void BindUploadSet(vtkOpenGLHelper& cellBO)
+    {
+        BufferSet& set = m_sets[1];
+        if (!cellBO.Program || !cellBO.VAO
+            || !set.ownedVertex || !set.ownedNormal) {
+            return;
+        }
+        cellBO.VAO->Bind();
+        cellBO.VAO->AddAttributeArray(
+            cellBO.Program, set.ownedVertex, "vertexMC", 0, false);
+        cellBO.VAO->AddAttributeArray(
+            cellBO.Program, set.ownedNormal, "normalMC", 0, false);
+        cellBO.VAO->Release();
+    }
+
+    void InitializeSharedUpload()
+    {
+        if (!m_uploadContext || m_fallback) return;
+        bool isAvailable = false;
+        try {
+            isAvailable = m_uploadContext->IsAvailable();
+        }
+        catch (...) {
+            MarkFallback("IsAvailable threw");
+            return;
+        }
+        if (!isAvailable) return;
+        auto* indices = this->Primitives[PrimitiveTris].IBO;
+        auto* vertex = this->GetVBOs() ? this->GetVBOs()->GetVBO("vertexMC") : nullptr;
+        auto* normal = this->GetVBOs() ? this->GetVBOs()->GetVBO("normalMC") : nullptr;
+        if (!indices || !vertex || !normal
+            || indices->GetHandle() == 0 || indices->IndexCount == 0
+            || vertex->GetHandle() == 0 || normal->GetHandle() == 0
+            || vertex->GetStride() != 12 || normal->GetStride() != 12
+            || vertex->GetNumberOfComponents() != 3
+            || normal->GetNumberOfComponents() != 3) {
+            return;
+        }
+
+        m_aIndex = indices;
+        m_sets[0] = BufferSet{};
+        m_sets[0].vertex = static_cast<std::uint32_t>(vertex->GetHandle());
+        m_sets[0].normal = static_cast<std::uint32_t>(normal->GetHandle());
+        m_sets[0].index = static_cast<std::uint32_t>(indices->GetHandle());
+        m_sets[0].vertexCapacity = vertex->GetSize();
+        m_sets[0].normalCapacity = normal->GetSize();
+        m_sets[0].indexCapacity = indices->GetSize();
+        m_sets[0].vertexObject = vertex;
+        m_sets[0].normalObject = normal;
+        m_sets[0].indexObject = indices;
+
+        const auto allocate = [](IsoSurfaceUploadVbo* object,
+                                  std::size_t capacity,
+                                  unsigned int tuples,
+                                  unsigned int components,
+                                  unsigned int stride,
+                                  int dataType) {
+            if (!object) return false;
+            object->Configure(tuples, components, stride, dataType);
+            return object->GenerateBuffer(
+                       vtkOpenGLBufferObject::ArrayBuffer)
+                && object->Allocate(capacity,
+                    vtkOpenGLBufferObject::ArrayBuffer,
+                    vtkOpenGLBufferObject::DynamicDraw);
+        };
+        const std::size_t vertexCapacity =
+            std::max<std::size_t>(m_sets[0].vertexCapacity
+                    + m_sets[0].vertexCapacity / 2,
+                static_cast<std::size_t>(vertex->GetNumberOfTuples()) * 3u
+                    * sizeof(float));
+        const std::size_t normalCapacity =
+            std::max<std::size_t>(m_sets[0].normalCapacity
+                    + m_sets[0].normalCapacity / 2,
+                static_cast<std::size_t>(normal->GetNumberOfTuples()) * 3u
+                    * sizeof(float));
+        auto ownedVertex = vtkSmartPointer<IsoSurfaceUploadVbo>::New();
+        auto ownedNormal = vtkSmartPointer<IsoSurfaceUploadVbo>::New();
+        auto ownedIndex = vtkSmartPointer<vtkOpenGLIndexBufferObject>::New();
+        const std::size_t indexCapacity =
+            std::max<std::size_t>(m_sets[0].indexCapacity
+                    + m_sets[0].indexCapacity / 2,
+                indices->IndexCount * sizeof(unsigned int));
+        if (!allocate(ownedVertex, vertexCapacity,
+                vertex->GetNumberOfTuples(), 3, 12, vertex->GetDataType())
+            || !allocate(ownedNormal, normalCapacity,
+                normal->GetNumberOfTuples(), 3, 12, normal->GetDataType())
+            || !ownedIndex->GenerateBuffer(
+                vtkOpenGLBufferObject::ElementArrayBuffer)
+            || !ownedIndex->Allocate(indexCapacity,
+                vtkOpenGLBufferObject::ElementArrayBuffer,
+                vtkOpenGLBufferObject::DynamicDraw)) {
+            return;
+        }
+
+        BufferSet& second = m_sets[1];
+        second = BufferSet{};
+        second.ownedVertex = ownedVertex;
+        second.ownedNormal = ownedNormal;
+        second.ownedIndex = ownedIndex;
+        second.vertexObject = ownedVertex.Get();
+        second.normalObject = ownedNormal.Get();
+        second.indexObject = ownedIndex.Get();
+        second.vertex = static_cast<std::uint32_t>(ownedVertex->GetHandle());
+        second.normal = static_cast<std::uint32_t>(ownedNormal->GetHandle());
+        second.index = static_cast<std::uint32_t>(ownedIndex->GetHandle());
+        second.vertexCapacity = vertexCapacity;
+        second.normalCapacity = normalCapacity;
+        second.indexCapacity = indexCapacity;
+
+        m_activeSet = 0;
+        m_customInitialized = true;
+        m_pendingFrames = 0;
+    }
+
     RenderEffectBinding* m_binding = nullptr;
     std::shared_ptr<const IsoSurfaceProduct> m_preparedProduct;
     std::weak_ptr<const IsoSurfaceProduct> m_uploadedProduct;
@@ -132,6 +609,16 @@ private:
     const void* m_uploadedContext = nullptr;
     vtkMTimeType m_uploadedContextTime = 0;
     bool m_isUsingPreparedIndices = false;
+
+    std::shared_ptr<SharedUploadContext> m_uploadContext;
+    BufferSet m_sets[2];
+    vtkOpenGLIndexBufferObject* m_aIndex = nullptr;
+    std::shared_ptr<const IsoSurfaceProduct> m_queuedProduct;
+    PendingUpload m_pending;
+    int m_activeSet = 0;
+    int m_pendingFrames = 0;
+    bool m_customInitialized = false;
+    bool m_fallback = false;
 };
 
 vtkStandardNewMacro(IsoSurfaceStrategy::Mapper);
@@ -174,8 +661,12 @@ IsoSurfaceStrategy::IsoSurfaceStrategy(
         m_taskChannel = m_resources->CreateTaskChannel(
             RenderProductKind::IsoSurface);
     }
+    if (services) {
+        m_uploadContext = services->uploadContext;
+    }
     m_actor = vtkSmartPointer<vtkActor>::New();
     m_mapper = vtkSmartPointer<Mapper>::New();
+    m_mapper->SetSharedUploadContext(m_uploadContext);
 
     // predicate 直接读取 vertexMC；禁用 VBO Shift/Scale 才能保持 input-model 坐标。
     m_mapper->SetVBOShiftScaleMethod(
@@ -655,6 +1146,9 @@ bool IsoSurfaceStrategy::SetProduct(
     m_displaySurface->ShallowCopy(surface);
     m_displaySurface->Modified();
     m_mapper->SetPreparedProduct(result.product);
+    // 若宿主注入了共享上传上下文且第一帧已经建立 A/B 缓冲，本次几何更新
+    // 交给后台 fence 完成；否则 Queue 返回 false，仍走上面的 VTK 主线程上传。
+    (void)m_mapper->QueueSharedUpload(result.product);
     m_mapper->ScalarVisibilityOff();
     const auto gpuUploadUs = std::max(std::uint64_t{ 1 },
         static_cast<std::uint64_t>(

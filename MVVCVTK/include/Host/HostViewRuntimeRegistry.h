@@ -7,6 +7,7 @@
 #include "Interaction/NavigationBindings.h"
 
 #include <array>
+#include <map>
 #include <memory>
 #include <functional>
 #include <optional>
@@ -22,6 +23,7 @@ class AppViewPort;
 class FeatureViewService;
 class OverlayService;
 class RenderUpdatePort;
+class SharedUploadContext;
 
 struct HostDataRoute final {
     std::string id;
@@ -86,6 +88,11 @@ public:
         const HostCoreServices& core,
         const std::vector<HostRenderViewConfig>& configs,
         const NavigationBindings* bindings = nullptr);
+
+    // 仅供 VtkAppHostSession::BuildSession 在构建前注入；viewId 取
+    // HostRenderViewConfig::id。构建开始后调用无效。
+    bool SetSharedUploadContexts(
+        std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts);
 
     // 返回目标视图的独立业务状态快照；调用方不获得 runtime/service 所有权。
     std::optional<HostRenderViewState> GetViewState(

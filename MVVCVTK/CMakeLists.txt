@@ -117,6 +117,7 @@ SetSdkHeaderMap(
     "include/Host/HostFeature.h|MVVCVTK/SPI/Host/HostFeature.h"
     "include/App/Services/FeatureViewService.h|MVVCVTK/SPI/App/Services/FeatureViewService.h"
     "include/Render/Contracts/FeatureOverlay.h|MVVCVTK/SPI/Render/Contracts/FeatureOverlay.h"
+    "include/Render/Contracts/SharedUploadContext.h|MVVCVTK/API/Render/Contracts/SharedUploadContext.h"
     "include/Render/Contracts/OverlayService.h|MVVCVTK/SPI/Render/Contracts/OverlayService.h"
     "include/Render/Contracts/RenderEffect.h|MVVCVTK/SPI/Render/Contracts/RenderEffect.h"
     "include/App/FeatureTypes.h|MVVCVTK/SPI/App/FeatureTypes.h"
@@ -547,6 +548,7 @@ SetHeaderSurface(
     MVVCVTK_HOST_PUBLIC_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}"
     include/Host/VtkAppHostSession.h
+    include/Render/Contracts/SharedUploadContext.h
     include/Interaction/InputBindings.h
     include/Interaction/InteractionController.h
     include/Interaction/ViewNavigation.h

@@ -10,6 +10,7 @@
 #include "Host/HostInputRegistry.h"
 #include "Interaction/InteractionControllerAccess.h"
 #include "Host/HostViewRuntimeRegistry.h"
+#include "Render/Contracts/SharedUploadContext.h"
 
 #include "App/AppState.h"
 #include "App/Services/AppServiceFactory.h"
@@ -271,6 +272,9 @@ public:
     HostCoreServices core;
     std::vector<DataEntityId> roiReleasingScopes;
     HostViewRuntimeRegistry renderViews;
+    // 仅 BuildSession 前有效；按 HostRenderViewConfig::id 保存宿主注入的 provider。
+    std::map<std::string, std::shared_ptr<SharedUploadContext>>
+        sharedUploadContexts;
     std::shared_ptr<HostFrameCoordinator> frameCoordinator;
     std::shared_ptr<HostCommandRouter> commandRouter;
     std::vector<HostRenderViewEndpoint> endpoints;
@@ -461,6 +465,9 @@ bool VtkAppHostSession::Impl::BuildSession()
                 if (const auto signal = weakSignal.lock())
                     (void)signal->SendWorkAvailable();
             };
+        }
+        if (!renderViews.SetSharedUploadContexts(sharedUploadContexts)) {
+            return false;
         }
         if (!renderViews.Build(core, config.renderViews)) {
             (void)clearBuild();
@@ -1868,3 +1875,21 @@ RoiArchiveReadResult VtkAppHostSession::GetRoiArchiveReader(const std::vector<Ro
 {return m_impl?m_impl->GetRoiArchiveReader(selection):RoiArchiveReadResult{};}
 RoiArchiveRestoreResult VtkAppHostSession::LoadRoiArchiveReader(const RoiArchiveReader& reader,const std::vector<RoiSourceMapping>& mappings,const RoiArchiveRestoreOptions& options)
 {return m_impl?m_impl->LoadRoiArchiveReader(reader,mappings,options):RoiArchiveRestoreResult{};}
+
+bool AttachSharedUploadContext(
+    VtkAppHostSession& session,
+    const std::string& viewId,
+    std::shared_ptr<SharedUploadContext> context)
+{
+    if (!session.m_impl || viewId.empty() || !context) return false;
+    auto& impl = *session.m_impl;
+    const std::lock_guard<std::recursive_mutex> lock(impl.m_sessionMutex);
+    if (impl.isBuilt || impl.stopState.load() != HostStopState::Stopped) {
+        return false;
+    }
+    if (impl.ownerThread != std::thread::id{}
+        && impl.ownerThread != std::this_thread::get_id()) {
+        return false;
+    }
+    return impl.sharedUploadContexts.emplace(viewId, std::move(context)).second;
+}

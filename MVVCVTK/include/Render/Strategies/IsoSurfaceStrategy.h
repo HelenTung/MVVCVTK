@@ -83,6 +83,8 @@ private:
     std::unique_ptr<IsoLodController> m_lodController;
     std::shared_ptr<RenderResourceCoordinator> m_resources;
     std::shared_ptr<RenderTaskChannel> m_taskChannel;
+    // 宿主注入的可选共享上传上下文；为空时完全走原有主线程上传路径。
+    std::shared_ptr<SharedUploadContext> m_uploadContext;
     std::shared_ptr<AsyncState> m_asyncState;
     std::shared_ptr<const IsoSurfaceProduct> m_activeProduct;
     // 最近一次已经完整物化并提交的输入；失败候选不得覆盖这些强引用。
