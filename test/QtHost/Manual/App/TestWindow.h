@@ -106,6 +106,9 @@ public:
     void RunPartBatches(const QString& outputDir);    void RunRoiColorStates(const QString& outputDir);
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
+    // 测试钩子：ROI 三维控制点逐形状真实拖动、截图与断言。
+    void RunRoiControl3D(const QString& outputDir);
+    int GetAutomationExitCode() const noexcept { return m_automationExitCode; }
     // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。
     void RunRoiLayoutSweep(const QString& outputDir);
     // 测试钩子：ROI 三档逐模式截图、切档自动切换与 HalfSpace 通用操作隐藏证据。
@@ -426,5 +429,6 @@ private:
     std::uint64_t m_surfacePreviewRequestId = 0;
     int m_surfacePreviewSendCount = 0;
     QTimer* m_surfacePreviewDebounce = nullptr;
+    int m_automationExitCode=0;
 };
 }

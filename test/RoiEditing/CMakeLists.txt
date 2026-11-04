@@ -1,5 +1,6 @@
-add_executable(mvvcvtk_roi_editing_tests RoiEditingTests.cpp)
-target_include_directories(mvvcvtk_roi_editing_tests PRIVATE "${PROJECT_SOURCE_DIR}/test")
+add_executable(mvvcvtk_roi_editing_tests RoiEditingTests.cpp RoiControlPointWidgetTests.cpp)
+target_include_directories(mvvcvtk_roi_editing_tests PRIVATE "${PROJECT_SOURCE_DIR}/test"
+    "${PROJECT_SOURCE_DIR}/MVVCVTK/features/RoiEditing/include")
 target_link_libraries(mvvcvtk_roi_editing_tests PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::RoiEditing ${MVVCVTK_VTK_TARGETS})
 SetTargetDefaults(mvvcvtk_roi_editing_tests)
 set_target_properties(mvvcvtk_roi_editing_tests PROPERTIES
@@ -7,6 +8,10 @@ set_target_properties(mvvcvtk_roi_editing_tests PROPERTIES
 vtk_module_autoinit(TARGETS mvvcvtk_roi_editing_tests MODULES ${MVVCVTK_VTK_TARGETS})
 add_test(NAME RoiEditing.All COMMAND mvvcvtk_roi_editing_tests)
 SetTestRuntime(RoiEditing.All mvvcvtk_roi_editing_tests)
+add_test(NAME RoiEditing.ControlPointWidget COMMAND mvvcvtk_roi_editing_tests control-point-widget)
+SetTestRuntime(RoiEditing.ControlPointWidget mvvcvtk_roi_editing_tests)
+add_test(NAME RoiEditing.ControlPoints COMMAND mvvcvtk_roi_editing_tests control-points)
+SetTestRuntime(RoiEditing.ControlPoints mvvcvtk_roi_editing_tests)
 add_test(NAME RoiEditing.WorkerDestruction COMMAND mvvcvtk_roi_editing_tests worker-destruction)
 SetTestRuntime(RoiEditing.WorkerDestruction mvvcvtk_roi_editing_tests)
 add_test(NAME RoiEditing.WorkerCancellation COMMAND mvvcvtk_roi_editing_tests worker-cancellation)

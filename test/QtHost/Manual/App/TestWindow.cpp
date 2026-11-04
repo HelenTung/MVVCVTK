@@ -11722,6 +11722,372 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     std::cout << "ROIEDITOP_DONE" << '\n';
 }
 
+void TestWindow::RunRoiControl3D(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    int failures=0;
+    const auto note=[&](const QString& text){lines<<text;std::cout<<"ROICONTROL3D_STEP "<<text.toStdString()<<'\n';};
+    const auto fail=[&](const QString& text){++failures;note("FAIL "+text);};
+    const auto flush=[&](){
+        QFile file(dir.filePath("roi-control3d.log"));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");stream<<lines.join('\n')<<'\n';
+        }
+        std::cout<<"ROICONTROL3D\n"<<lines.join('\n').toStdString()<<'\n';
+    };
+    const auto pump=[](int ms){QElapsedTimer timer;timer.start();while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}};
+    const auto sendMouse=[](QWidget* receiver,QEvent::Type type,const QPoint& global,Qt::MouseButtons buttons,Qt::MouseButton button){
+        if(!receiver)return;
+        QMouseEvent event(type,receiver->mapFromGlobal(global),global,button,buttons,Qt::NoModifier);
+        QApplication::sendEvent(receiver,&event);QCoreApplication::processEvents();
+    };
+    const auto clickGlobal=[&](QWidget* top,const QPoint& global){
+        auto* topWindow=top?top->window():nullptr;if(!topWindow)return;
+        QWidget* hit=topWindow->childAt(topWindow->mapFromGlobal(global));
+        note(QString("CLICK global=%1,%2 hit=%3").arg(global.x()).arg(global.y())
+            .arg(hit?(hit->objectName().isEmpty()?QString(hit->metaObject()->className()):hit->objectName()):QString("none")));
+        QWidget* receiver=hit?hit:topWindow;
+        sendMouse(receiver,QEvent::MouseButtonPress,global,Qt::LeftButton,Qt::LeftButton);
+        sendMouse(receiver,QEvent::MouseButtonRelease,global,Qt::NoButton,Qt::LeftButton);
+    };
+    const auto clickWidget=[&](QWidget* target){
+        if(!target){note("CLICK target=null");return;}
+        note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
+            .arg(target->isEnabled()?1:0).arg(target->isVisible()?1:0));
+        QWidget* viewport=nullptr;QScrollArea* scroll=nullptr;
+        for(auto* ancestor=target->parentWidget();ancestor;ancestor=ancestor->parentWidget()){
+            if(!scroll)scroll=qobject_cast<QScrollArea*>(ancestor);
+            if(!viewport)if(auto* area=qobject_cast<QAbstractScrollArea*>(ancestor))viewport=area->viewport();
+        }
+        if(scroll&&viewport){scroll->ensureWidgetVisible(target,12,12);QCoreApplication::processEvents();}
+        auto local=target->rect().center();
+        if(viewport){
+            const auto visibleRect=target->rect().intersected(QRect(target->mapFrom(viewport,QPoint(0,0)),viewport->size()));
+            if(visibleRect.isEmpty()){note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));return;}
+            local=visibleRect.center();
+        }
+        if(auto* hit=QApplication::widgetAt(target->mapToGlobal(local))){
+            if(hit!=target&&!target->isAncestorOf(hit)&&!hit->isAncestorOf(target)){
+                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2").arg(target->objectName(),hit->objectName()));
+                return;
+            }
+        }
+        clickGlobal(target,target->mapToGlobal(local));
+    };
+    const auto typeInto=[&](const QString& id,const QString& text){
+        auto* edit=findChild<QLineEdit*>(id);
+        if(!edit){note("TYPE missing "+id);return;}
+        clickWidget(edit);edit->setText(text);EmitEditingFinished(edit);QCoreApplication::processEvents();
+        note(QString("TYPE %1=%2").arg(id,text));
+    };
+    const auto setVector=[&](const QString& id,double x,double y,double z){
+        typeInto(id+"-0",QString::number(x,'g',8));
+        typeInto(id+"-1",QString::number(y,'g',8));
+        typeInto(id+"-2",QString::number(z,'g',8));
+    };
+    const auto scrollTo=[&](const QString& id){if(auto* page=ActivePage())page->ScrollToField(id);pump(350);};
+    const auto navigate=[&](const QString& modeObject,const QString& navObject){
+        auto* button=findChild<QToolButton*>(modeObject);
+        if(!button)return;
+        auto* menu=button->menu();
+        if(!menu){clickWidget(button);pump(700);return;}
+        QAction* action=nullptr;
+        for(auto* candidate:menu->actions())if(candidate->objectName()==navObject){action=candidate;break;}
+        if(!action)return;
+        const QPoint center=button->mapToGlobal(button->rect().center());
+        QCoreApplication::postEvent(button,new QMouseEvent(QEvent::MouseButtonPress,
+            button->rect().center(),center,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier));
+        QTimer::singleShot(300,this,[menu,action]{
+            if(!menu->isVisible()){action->trigger();return;}
+            const QPoint global=menu->mapToGlobal(menu->actionGeometry(action).center());
+            QWidget* receiver=menu->childAt(menu->mapFromGlobal(global));
+            if(!receiver)receiver=menu;
+            QMouseEvent press(QEvent::MouseButtonPress,receiver->mapFromGlobal(global),global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(receiver,&press);
+            QMouseEvent release(QEvent::MouseButtonRelease,receiver->mapFromGlobal(global),global,Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(receiver,&release);
+        });
+        pump(1200);
+        if(menu->isVisible())menu->hide();
+    };
+    const auto shot=[&](const QString& name){QCoreApplication::processEvents();grab().save(dir.filePath(name+".png"));note("SHOT "+name);};
+    if(!GetSession()){fail("no-session");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
+    if(!HasActiveData()){fail("no-data");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
+    const auto descriptor=GetSession()->GetImageDescriptor();
+    if(!descriptor){fail("no-image-descriptor");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
+    const auto rois=[&](){const auto current=GetSession();return current?current->GetRoiDescriptors(true):std::vector<RoiDescriptor>{};};
+    const auto refSet=[&](){std::set<QString> ids;for(const auto& roi:rois())ids.insert(GetRefText(roi.revision));return ids;};
+    const auto findRoiByEntity=[&](const QString& entity)->std::optional<RoiDescriptor>{
+        for(const auto& roi:rois())if(GetRefText(roi.revision).section(':',0,0)==entity)return roi;
+        return {};
+    };
+    const auto hasDraft=[&](){auto* panel=GetModule("Roi");return panel&&panel->GetObservedState().value("hasDraft").toBool();};
+    const auto moduleButton=[&](const QString& name)->QAbstractButton*{auto* panel=GetModule("Roi");return panel?panel->findChild<QAbstractButton*>("action_"+name):nullptr;};
+    const auto viewWidget=[&](int index)->QVTKOpenGLNativeWidget*{return index>=0&&index<static_cast<int>(m_views.size())?m_views[index].widget:nullptr;};
+    const auto selectTier=[&](const QString& tier){if(auto* button=findChild<QAbstractButton*>("roi-tier-"+tier)){button->click();QCoreApplication::processEvents();}};
+    const auto projectSourcePoint=[&](const std::array<double,3>& source,int viewIndex)->QPoint{
+        auto* view=viewWidget(viewIndex);
+        vtkRenderer* renderer=nullptr;
+        if(view&&viewIndex>=0&&viewIndex<static_cast<int>(m_views.size())&&m_views[viewIndex].window){
+            auto* renderers=m_views[viewIndex].window->GetRenderers();
+            int best=0;
+            for(int index=0;index<renderers->GetNumberOfItems();++index){
+                auto* candidate=vtkRenderer::SafeDownCast(renderers->GetItemAsObject(index));
+                if(!candidate)continue;
+                const int* size=candidate->GetSize();
+                if(size&&size[0]*size[1]>best){best=size[0]*size[1];renderer=candidate;}
+            }
+        }
+        if(!view||!renderer)return {};
+        std::array<double,4> world{source[0],source[1],source[2],1.0};
+        const auto findModel=[&](int index)->vtkMatrix4x4*{
+            auto* target=index>=0&&index<static_cast<int>(m_views.size())&&m_views[index].window
+                ?m_views[index].window->GetRenderers()->GetFirstRenderer():nullptr;
+            if(!target)return nullptr;
+            auto* props=target->GetViewProps();props->InitTraversal();
+            for(auto* prop=props->GetNextProp();prop;prop=props->GetNextProp()){
+                auto* prop3D=vtkProp3D::SafeDownCast(prop);
+                if(prop3D&&prop3D->GetUserMatrix()&&(vtkVolume::SafeDownCast(prop)||vtkImageSlice::SafeDownCast(prop)))return prop3D->GetUserMatrix();
+            }
+            return nullptr;
+        };
+        vtkMatrix4x4* modelToWorld=findModel(0);
+        if(!modelToWorld)modelToWorld=findModel(viewIndex);
+        if(modelToWorld){double out[4]{};modelToWorld->MultiplyPoint(world.data(),out);world={out[0]/out[3],out[1]/out[3],out[2]/out[3],1.0};}
+        renderer->SetWorldPoint(world[0],world[1],world[2],1.0);renderer->WorldToDisplay();
+        const double* display=renderer->GetDisplayPoint();
+        const int* renderSize=renderer->GetSize();
+        const int rw=renderSize?renderSize[0]:0,rh=renderSize?renderSize[1]:0;
+        const double scaleX=rw>0?static_cast<double>(view->width())/rw:1.0;
+        const double scaleY=rh>0?static_cast<double>(view->height())/rh:1.0;
+        return QPoint(qRound(display[0]*scaleX),qRound((rh-display[1])*scaleY));
+    };
+    const auto dragInView=[&](QVTKOpenGLNativeWidget* view,const QPoint& from,const QPoint& to,int steps,const char* tag){
+        if(!view){fail(QString("missing-view-%1").arg(QString::fromLatin1(tag)));return;}
+        note(QString("DRAG %1 start=%2,%3 end=%4,%5 view=%6x%7").arg(QString::fromLatin1(tag))
+            .arg(from.x()).arg(from.y()).arg(to.x()).arg(to.y()).arg(view->width()).arg(view->height()));
+        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,from);
+        QCoreApplication::processEvents(QEventLoop::AllEvents,20);
+        for(int step=1;step<=steps;++step){
+            const QPoint point=from+QPoint((to.x()-from.x())*step/steps,(to.y()-from.y())*step/steps);
+            QMouseEvent move(QEvent::MouseMove,point,view->mapToGlobal(point),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(view,&move);
+            QCoreApplication::processEvents(QEventLoop::AllEvents,20);
+            QThread::msleep(20);
+        }
+        QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,to);
+        QCoreApplication::processEvents();
+    };
+    const auto mapPoint=[&](vtkMatrix4x4* matrix,const std::array<double,3>& point){
+        double input[4]{point[0],point[1],point[2],1},output[4]{};
+        matrix->MultiplyPoint(input,output);
+        return std::array<double,3>{output[0]/output[3],output[1]/output[3],output[2]/output[3]};
+    };
+    const auto normalize=[](std::array<double,3> value){
+        const double length=std::hypot(value[0],value[1],value[2]);
+        if(!(length>1e-12))return std::array<double,3>{0,0,1};
+        for(auto& item:value)item/=length;
+        return value;
+    };
+    const auto perpendicular=[&](std::array<double,3> axis){
+        axis=normalize(axis);
+        const std::array<double,3> reference=std::abs(axis[0])<0.9?std::array<double,3>{1,0,0}:std::array<double,3>{0,1,0};
+        std::array<double,3> value{axis[1]*reference[2]-axis[2]*reference[1],
+            axis[2]*reference[0]-axis[0]*reference[2],axis[0]*reference[1]-axis[1]*reference[0]};
+        return normalize(value);
+    };
+    const auto controlPoint=[&](const RoiPrimitive& primitive)->std::optional<std::array<double,3>>{
+        vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(primitive.localToSource.data());
+        switch(primitive.shape){
+        case RoiShape::Box: case RoiShape::Ellipsoid:
+            return mapPoint(plane,{1,1,1});
+        case RoiShape::Sphere:
+            return std::array<double,3>{primitive.origin[0]+primitive.radius,primitive.origin[1],primitive.origin[2]};
+        case RoiShape::Cylinder: case RoiShape::Cone: {
+            const auto axis=normalize(primitive.normal);const auto u=perpendicular(axis);
+            const double half=primitive.height*.5;
+            std::array<double,3> point{};
+            for(int k=0;k<3;++k)point[k]=primitive.origin[k]+(primitive.shape==RoiShape::Cone?-1.:1.)*axis[k]*half+u[k]*primitive.radius;
+            return point;
+        }
+        case RoiShape::HalfSpace: {
+            const auto normal=normalize(primitive.normal);std::array<double,3> point{};
+            for(int k=0;k<3;++k)point[k]=primitive.origin[k]+normal[k]*std::max(1.,primitive.radius);
+            return point;
+        }
+        case RoiShape::RoundedRectangle: {
+            const auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
+            return mapPoint(plane,{rounded.halfSize[0],rounded.halfSize[1],(primitive.depth[0]+primitive.depth[1])*.5});
+        }
+        case RoiShape::EllipticCylinder:
+            return std::array<double,3>{primitive.localToSource[3]+primitive.localToSource[0],
+                primitive.localToSource[7]+primitive.localToSource[4],primitive.localToSource[11]+primitive.localToSource[8]};
+        case RoiShape::Contour: {
+            if(primitive.contours.empty()||primitive.contours.front().empty())return std::nullopt;
+            const auto& ring=primitive.contours.front();const auto& point=ring[ring.size()/2];
+            return mapPoint(plane,{point[0],point[1],(primitive.depth[0]+primitive.depth[1])*.5});
+        }
+        case RoiShape::ProjectedContour: {
+            if(primitive.contours.empty()||primitive.contours.front().empty())return std::nullopt;
+            vtkNew<vtkMatrix4x4> inverseView;inverseView->DeepCopy(primitive.sourceToView.data());inverseView->Invert();
+            vtkNew<vtkMatrix4x4> inverseClip;inverseClip->DeepCopy(primitive.viewToClip.data());inverseClip->Invert();
+            const auto& ring=primitive.contours.front();const auto& point=ring[ring.size()/2];
+            const auto a=mapPoint(inverseClip,{point[0],point[1],-1}),b=mapPoint(inverseClip,{point[0],point[1],1});
+            const double depth=(primitive.depth[0]+primitive.depth[1])*.5*std::hypot(primitive.sourceToView[8],primitive.sourceToView[9],primitive.sourceToView[10]);
+            const double t=(-depth-a[2])/(b[2]-a[2]);
+            std::array<double,3> view{};
+            for(int k=0;k<3;++k)view[k]=a[k]+t*(b[k]-a[k]);
+            return mapPoint(inverseView,view);
+        }
+        case RoiShape::Brush:
+            if(primitive.path.empty())return std::nullopt;
+            return primitive.path[primitive.path.size()/2];
+        default: return std::nullopt;
+        }
+    };
+    const auto changed=[](const RoiPrimitive& before,const RoiPrimitive& after){
+        return before.localToSource!=after.localToSource||before.origin!=after.origin||before.normal!=after.normal
+            ||before.radius!=after.radius||before.height!=after.height||before.depth!=after.depth
+            ||before.contours!=after.contours||before.path!=after.path;
+    };
+    const auto describe=[&](const RoiPrimitive& primitive){
+        QString text=QString("shape=%1 origin=%2,%3,%4 radius=%5 height=%6 depth=%7,%8 matrix=%9,%10,%11,%12 contours=%13 path=%14")
+            .arg(static_cast<int>(primitive.shape)).arg(primitive.origin[0],0,'g',8).arg(primitive.origin[1],0,'g',8)
+            .arg(primitive.origin[2],0,'g',8).arg(primitive.radius,0,'g',8).arg(primitive.height,0,'g',8)
+            .arg(primitive.depth[0],0,'g',8).arg(primitive.depth[1],0,'g',8)
+            .arg(primitive.localToSource[0],0,'g',8).arg(primitive.localToSource[5],0,'g',8)
+            .arg(primitive.localToSource[10],0,'g',8).arg(primitive.localToSource[11],0,'g',8)
+            .arg(static_cast<int>(primitive.contours.empty()?0:primitive.contours.front().size()))
+            .arg(static_cast<int>(primitive.path.size()));
+        return text;
+    };
+    const auto pickReference=[&](const QString& fieldId,const QString& ref)->bool{
+        auto* edit=findChild<QLineEdit*>(fieldId);
+        if(!edit){note("PICK missing "+fieldId);return false;}
+        auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
+        if(!pick){note("PICK button missing "+fieldId);return false;}
+        note("PICK direct "+fieldId+" "+ref);
+        edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
+        return edit->property("refId").toString()==ref;
+    };
+
+    navigate("mode-Roi","nav-Roi");
+    pump(800);
+    const double cx=descriptor->origin[0]+(descriptor->dims[0]-1)*.5*descriptor->spacing[0];
+    const double cy=descriptor->origin[1]+(descriptor->dims[1]-1)*.5*descriptor->spacing[1];
+    const double cz=descriptor->origin[2]+(descriptor->dims[2]-1)*.5*descriptor->spacing[2];
+    const double sx=(descriptor->dims[0]-1)*descriptor->spacing[0];
+    const double sy=(descriptor->dims[1]-1)*descriptor->spacing[1];
+    const double sz=(descriptor->dims[2]-1)*descriptor->spacing[2];
+    const double radius=std::max(0.5,std::min({sx,sy,sz})*.1);
+
+    const auto createShape=[&](const QString& shape)->std::optional<RoiDescriptor>{
+        if(hasDraft()){if(auto* cancel=moduleButton("Cancel")){clickWidget(cancel);pump(500);}}
+        scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-create"));pump(500);
+        const auto tier=shape=="ProjectedContour"?QStringLiteral("expert")
+            :(shape=="RoundedRectangle"||shape=="Cone"||shape=="HalfSpace"||shape=="Contour"||shape=="Brush")?QStringLiteral("intermediate"):QStringLiteral("basic");
+        selectTier(tier);
+        auto* shapeButton=findChild<QAbstractButton*>("roi-shape-"+shape);
+        if(!shapeButton){fail("missing-shape-"+shape);return {};}
+        clickWidget(shapeButton);pump(300);
+        setVector("roi-center",cx,cy,cz);
+        if(shape=="Box"||shape=="Ellipsoid")setVector("roi-size",sx/4,sy/4,sz/4);
+        if(shape=="Sphere"||shape=="Brush")typeInto("roi-radius",QString::number(radius,'g',8));
+        if(shape=="Cylinder"||shape=="Cone"){typeInto("roi-radius",QString::number(radius,'g',8));typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
+        if(shape=="RoundedRectangle"){typeInto("roi-rounded-size-0",QString::number(sx/4,'g',8));typeInto("roi-rounded-size-1",QString::number(sy/4,'g',8));typeInto("roi-corner-radius",QString::number(radius*.25,'g',8));}
+        if(shape=="EllipticCylinder"){setVector("roi-size",sx/4,sy/4,sz/4);typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
+        if(shape=="HalfSpace")setVector("roi-normal",0,0,1);
+        if(shape=="Contour"||shape=="ProjectedContour"){
+            if(auto* contour=findChild<QPlainTextEdit*>("roi-contour")){
+                const int count=shape=="Contour"?300:3;
+                QString text;
+                for(int i=0;i<count;++i){
+                    const double angle=6.283185307179586*double(i)/count;
+                    text+=QString("%1 %2\n").arg(cx+1.5*std::cos(angle),0,'g',8).arg(cy+1.5*std::sin(angle),0,'g',8);
+                }
+                clickWidget(contour);contour->setPlainText(text);
+            }
+        }
+        if(shape=="Brush"){
+            if(auto* slice=findChild<QCheckBox*>("roi-slice-brush"))if(slice->isChecked())slice->setChecked(false);
+            QString text;
+            const int count=300;
+            for(int i=0;i<count;++i){const double x=cx-1.5+3.0*double(i)/(count-1);text+=QString("%1,%2,%3;").arg(x,0,'g',8).arg(cy,0,'g',8).arg(cz,0,'g',8);}
+            typeInto("roi-brush-path",text);
+        }
+        const auto before=refSet();
+        clickWidget(findChild<QPushButton*>("roi-save"));pump(3000);
+        note("CREATE "+shape+" feedback="+GetFeedback());
+        for(const auto& roi:rois())if(!before.count(GetRefText(roi.revision)))return roi;
+        fail("create-failed-"+shape);
+        return {};
+    };
+    const auto editAndDrag=[&](const QString& shape,const RoiDescriptor& created)->bool{
+        const auto primitive=created.definition.nodes.empty()?RoiPrimitive{}:created.definition.nodes.front().primitive;
+        const auto point=controlPoint(primitive);
+        if(!point){fail("no-control-point-"+shape);return false;}
+        const auto entity=GetRefText(created.revision).section(':',0,0);
+        scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
+        scrollTo("roi-edit-target");
+        if(!pickReference("roi-edit-target",GetRefText(created.revision))){fail("pick-failed-"+shape);return false;}
+        pump(1200);
+        scrollTo("roi-tool");
+        auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
+        if(!tool||!tool->isVisible()){fail("control-point-tool-hidden-"+shape);return false;}
+        tool->click();pump(700);
+        shot("control3d-"+shape+"-before");
+        auto* view=viewWidget(0);
+        if(!view){fail("missing-3d-view-"+shape);return false;}
+        const auto start=projectSourcePoint(*point,0);
+        note(QString("POINT %1 start=%2,%3").arg(shape).arg(start.x()).arg(start.y()));
+        dragInView(view,start,start+QPoint(24,0),4,shape.toUtf8().constData());
+        clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
+        clickWidget(findChild<QPushButton*>("roi-save-edit"));pump(3400);
+        note("SAVE "+shape+" feedback="+GetFeedback());
+        const auto updated=findRoiByEntity(entity);
+        if(!updated){fail("updated-missing-"+shape);return false;}
+        const auto after=updated->definition.nodes.front().primitive;
+        if(!changed(primitive,after)){fail("geometry-unchanged-"+shape);return false;}
+        note(QString("PASS %1 %2 -> %3").arg(shape).arg(describe(primitive)).arg(describe(after)));
+        shot("control3d-"+shape+"-after");
+        return true;
+    };
+
+    const QStringList shapes{"Box","Ellipsoid","Sphere","Cylinder","Cone","HalfSpace","RoundedRectangle","EllipticCylinder","Contour","ProjectedContour","Brush"};
+    for(const auto& shape:shapes){
+        const auto created=createShape(shape);
+        if(created)editAndDrag(shape,*created);
+    }
+    {
+        const auto created=createShape("Sphere");
+        if(created){
+            const auto entity=GetRefText(created->revision).section(':',0,0);
+            const auto primitive=created->definition.nodes.front().primitive;
+            scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
+            scrollTo("roi-edit-target");
+            if(pickReference("roi-edit-target",GetRefText(created->revision))){
+                pump(1200);scrollTo("roi-tool");
+                if(auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint")){
+                    tool->click();pump(700);
+                    const auto point=controlPoint(primitive);
+                    if(point){const auto start=projectSourcePoint(*point,0);dragInView(viewWidget(0),start,start+QPoint(20,0),4,"cancel");}
+                }
+                auto* cancel=moduleButton("Cancel");
+                if(cancel){clickWidget(cancel);pump(900);}else fail("cancel-button-missing");
+                const auto after=findRoiByEntity(entity);
+                if(!after||changed(primitive,after->definition.nodes.front().primitive))fail("cancel-changed-geometry");
+                else note("PASS cancel unchanged");
+            }else fail("cancel-pick-failed");
+        }
+    }
+    note(QString("RESULT failures=%1").arg(failures));
+    flush();
+    m_automationExitCode=failures?2:0;
+    std::cout<<"ROICONTROL3D_DONE exit="<<m_automationExitCode<<'\n';
+}
+
 // 测试钩子：三个切片视图各连续滚轮 50 次，记录帧间隔与切片号连续性。
 void TestWindow::RunSliceWheelBench(const QString& outputDir)
 {

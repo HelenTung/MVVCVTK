@@ -1660,6 +1660,156 @@ void TestAdaptiveImplicitBegin()
     std::cout<<"ImplicitBegin: canonical [3,5]^3=27 exact, translation invariant, fixed-world outside=0, rotated and sphere rejected by backend\n";
 }
 
+int GetRoiControlPointWidgetFailures();
+
+void TestControlPointEditing()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),729,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    auto top=std::make_shared<View>("top",HostRenderViewRole::TopDownSlice);
+    auto side=std::make_shared<View>("side",HostRenderViewRole::FrontBackSlice);
+    main->source=top->source=side->source=source;
+    views->views={{"main",main},{"top",top},{"side",side}};
+    auto host=std::make_shared<Controller>();
+    auto editor=std::make_shared<RoiEditingHostFeature>(RoiEditingConfig{{"main"},{{"main","top","side"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;context.host=host;
+    Require(editor->AttachHost(context) && bool(host->binding.onAction),"control point editor attach failed");
+
+    const auto configure=[&]{
+        FeatureOverlayState state;state.cursor={2,2,2};
+        for(auto& overlay:top->overlays)overlay->SetOverlayState(state);
+        for(auto& overlay:side->overlays)overlay->SetOverlayState(state);
+        for(auto* view:{top.get(),side.get()}){
+            view->renderer->GetActiveCamera()->SetFocalPoint(2,2,2);
+            view->renderer->GetActiveCamera()->ParallelProjectionOn();
+            view->renderer->GetActiveCamera()->SetParallelScale(6);
+            view->renderer->GetActiveCamera()->SetClippingRange(.1,100);
+        }
+        top->renderer->GetActiveCamera()->SetPosition(2,2,20);
+        top->renderer->GetActiveCamera()->SetViewUp(0,1,0);
+        side->renderer->GetActiveCamera()->SetPosition(2,-20,2);
+        side->renderer->GetActiveCamera()->SetViewUp(0,0,1);
+        top->window->Render();side->window->Render();
+    };
+    const auto displayIn=[&](const View& view,const std::array<double,3>& point){
+        view.renderer->SetWorldPoint(point[0],point[1],point[2],1);
+        view.renderer->WorldToDisplay();
+        const auto* display=view.renderer->GetDisplayPoint();
+        return std::array<int,2>{int(std::lround(display[0])),int(std::lround(display[1]))};
+    };
+    const auto drag=[&](const View& view,const std::array<double,3>& point,int dx,int dy,const std::string& what){
+        const auto start=displayIn(view,point);
+        InteractionEvent event;event.viewId=view.view.id;event.x=start[0];event.y=start[1];event.eventKind=InteractionEventKind::PrimaryPress;
+        Require(host->binding.onAction("roi.draw",event,{}).isHandled,(what+" press not handled").c_str());
+        event.x=start[0]+dx;event.y=start[1]+dy;event.eventKind=InteractionEventKind::PointerMove;
+        Require(host->binding.onAction("roi.draw",event,{}).isSucceeded,(what+" move failed").c_str());
+        event.eventKind=InteractionEventKind::PrimaryRelease;
+        Require(host->binding.onAction("roi.draw",event,{}).isSucceeded,(what+" release failed").c_str());
+    };
+    const auto beginDraft=[&](const char* name,const RoiPrimitive& primitive){
+        RoiRequest draft;draft.metadata.name=name;draft.definition={source,{{RoiNodeKind::Primitive,primitive}}};
+        Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,(std::string(name)+" draft failed").c_str());
+        configure();
+        RoiEditingRequest drawing;drawing.action=RoiEditingAction::BeginDrawing;drawing.drawing=RoiDrawingMode::EditControlPoint;
+        Require(editor->SendRequest(drawing).error==RoiError::None,(std::string(name)+" control points not enabled").c_str());
+    };
+    const auto cancelDraft=[&]{
+        Require(editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"control point draft cancel failed");
+    };
+
+    {
+        RoiPrimitive primitive;primitive.shape=RoiShape::EllipticCylinder;
+        primitive.localToSource={1.5,0,0,2, 0,1.2,0,2, 0,0,1,2, 0,0,0,1};
+        primitive.depth={-.5,.5};
+        beginDraft("elliptic cylinder",primitive);
+        drag(*top,{3.5,2,2},20,0,"elliptic radial");
+        const auto radial=editor->GetState().draft->nodes[0].primitive;
+        const auto first=std::hypot(radial.localToSource[0],radial.localToSource[4],radial.localToSource[8]);
+        const auto second=std::hypot(radial.localToSource[1],radial.localToSource[5],radial.localToSource[9]);
+        Require(std::abs(first-1.5)>0.1,"elliptic radial drag did not change the +X semi-axis");
+        Require(std::abs(second-1.2)<1e-9,"elliptic radial drag changed the +Y semi-axis");
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"elliptic radial undo failed");
+        const auto restored=editor->GetState().draft->nodes[0].primitive;
+        Require(std::abs(std::hypot(restored.localToSource[0],restored.localToSource[4],restored.localToSource[8])-1.5)<1e-9,
+            "elliptic radial undo did not restore the semi-axis");
+        drag(*side,{2,2,2.5},0,20,"elliptic depth");
+        const auto depth=editor->GetState().draft->nodes[0].primitive;
+        Require(std::abs(depth.depth[1]-.5)>0.1,"elliptic depth drag did not change depth[1]");
+        Require(std::abs(depth.depth[0]+.5)<1e-9,"elliptic depth drag changed depth[0]");
+        Require(editor->SendRequest({RoiEditingAction::EndDrawing}).error==RoiError::None,"control point end drawing failed");
+        Require(editor->GetState().hasDraft,"end drawing cleared the control point draft");
+        RoiEditingRequest resume;resume.action=RoiEditingAction::BeginDrawing;resume.drawing=RoiDrawingMode::EditControlPoint;
+        Require(editor->SendRequest(resume).error==RoiError::None,"control points did not resume after end drawing");
+        cancelDraft();
+    }
+    {
+        RoiPrimitive primitive;primitive.shape=RoiShape::Contour;
+        primitive.localToSource={1,0,0,2, 0,1,0,2, 0,0,1,2, 0,0,0,1};
+        primitive.depth={-.5,.5};
+        primitive.contours.resize(1);
+        std::vector<std::array<double,3>> controls;
+        for(int i=0;i<300;++i){
+            const double angle=6.283185307179586*double(i)/300.0;
+            const double x=2+1.5*std::cos(angle),y=2+1.5*std::sin(angle);
+            primitive.contours[0].push_back({x-2,y-2});
+            controls.push_back({x,y,2});
+        }
+        beginDraft("dense contour",primitive);
+        const auto start=displayIn(*top,controls[250]);
+        std::size_t picked=0;double best=1e300;
+        for(std::size_t i=0;i<controls.size();++i){
+            const auto display=displayIn(*top,controls[i]);
+            const double distance=double(display[0]-start[0])*double(display[0]-start[0])
+                +double(display[1]-start[1])*double(display[1]-start[1]);
+            if(distance<best){best=distance;picked=i;}
+        }
+        drag(*top,controls[picked],12,0,"dense contour");
+        const auto changed=editor->GetState().draft->nodes[0].primitive.contours[0];
+        bool moved=false;
+        for(std::size_t i=0;i<changed.size();++i)
+            if(std::abs(changed[i][0]-primitive.contours[0][i][0])>1e-9
+                || std::abs(changed[i][1]-primitive.contours[0][i][1])>1e-9)moved=true;
+        Require(moved,"dense contour drag did not write back a ring point");
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"dense contour undo failed");
+        Require(editor->GetState().draft->nodes[0].primitive.contours[0]==primitive.contours[0],"dense contour undo did not restore the ring");
+        cancelDraft();
+    }
+    {
+        RoiPrimitive primitive;primitive.shape=RoiShape::Brush;primitive.radius=.3;primitive.height=1;
+        primitive.depth={1.5,2.5};
+        std::vector<std::array<double,3>> controls;
+        for(int i=0;i<300;++i){
+            const double x=1.0+4.0*double(i)/299.0;
+            primitive.path.push_back({x,2,2});
+            controls.push_back({x,2,2});
+        }
+        beginDraft("dense brush",primitive);
+        const auto start=displayIn(*top,controls[250]);
+        std::size_t picked=0;double best=1e300;
+        for(std::size_t i=0;i<controls.size();++i){
+            const auto display=displayIn(*top,controls[i]);
+            const double distance=double(display[0]-start[0])*double(display[0]-start[0])
+                +double(display[1]-start[1])*double(display[1]-start[1]);
+            if(distance<best){best=distance;picked=i;}
+        }
+        drag(*top,controls[picked],12,0,"dense brush");
+        const auto changed=editor->GetState().draft->nodes[0].primitive.path;
+        bool moved=false;
+        for(std::size_t i=0;i<changed.size();++i)if(changed[i]!=primitive.path[i])moved=true;
+        Require(moved,"dense brush drag did not write back a path point");
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"dense brush undo failed");
+        Require(editor->GetState().draft->nodes[0].primitive.path==primitive.path,"dense brush undo did not restore the path");
+        cancelDraft();
+    }
+    Require(DetachEditor(*editor) && top->overlays.empty() && side->overlays.empty(),"control point detach leaked resources");
+    const int widgetFailures=GetRoiControlPointWidgetFailures();
+    Require(widgetFailures==0,"3D control point widget unit failures");
+}
+
 int main(int argc,char** argv)
 {
 #ifdef _MSC_VER
@@ -1694,7 +1844,9 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
         if(argc==2&&std::string(argv[1])=="implicit-begin"){TestAdaptiveImplicitBegin();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        if(argc==2&&std::string(argv[1])=="control-points"){TestControlPointEditing();return 0;}
+        if(argc==2&&std::string(argv[1])=="control-point-widget"){return GetRoiControlPointWidgetFailures();}
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();TestControlPointEditing();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
