@@ -256,7 +256,7 @@ void ModulePanel::RefreshGrayStatistics()
         auto markers=m_grayStatistics->GetHistogram()["markers"].toArray();
         QJsonArray next;
         for(const auto value:markers)if(value.toObject()["key"].toString()!="iso")next.append(value);
-        next.append(QJsonObject{{"label","显示 ISO"},{"key","iso"},{"editable",true},{"value",*displayIso}});
+        next.append(QJsonObject{{"label","ISO"},{"key","iso"},{"editable",true},{"value",*displayIso}});
         m_grayStatistics->SetMarkers(next);
         // ROI 的灰度上下限拖动仍由上面的分支处理；其余页面在这里补 ISO 的拖动与键盘提交。
         if(!(m_name=="Roi" && QStringList{"Threshold","Grow"}.contains(m_parameterAction)))

@@ -370,8 +370,8 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             const QJsonObject transfer{{"colorNodes",colors},{"opacityNodes",opacities}};if(specified("transfer"))dirty=dirty || p["transfer"].toObject()!=transfer;
             appliedValues={{"mode",ModeName(applied->viewMode)},{"iso",applied->isoThreshold},{"windowLevel",QJsonArray{applied->windowLevel.windowWidth,applied->windowLevel.windowCenter}},{"transfer",transfer}};
             if(ModeName(effectiveMode).contains("IsoSurface")){
-                markers.append(QJsonObject{{"label","已应用 ISO · 只读参照"},{"value",applied->isoThreshold},{"style","dashed"}});
-                markers.append(QJsonObject{{"label","显示 ISO"},{"key","iso"},{"editable",true},{"value",specified("iso")?p["iso"]:QJsonValue(applied->isoThreshold)}});
+                markers.append(QJsonObject{{"label","已应用 ISO"},{"value",applied->isoThreshold},{"style","dashed"}});
+                markers.append(QJsonObject{{"label","ISO"},{"key","iso"},{"editable",true},{"value",specified("iso")?p["iso"]:QJsonValue(applied->isoThreshold)}});
             }
             else if(ModeName(effectiveMode).startsWith("Slice")){const auto width=applied->windowLevel.windowWidth,center=applied->windowLevel.windowCenter;markers.append(QJsonObject{{"label","窗口下界"},{"value",center-width*0.5}});markers.append(QJsonObject{{"label","窗口上界"},{"value",center+width*0.5}});}
             else {

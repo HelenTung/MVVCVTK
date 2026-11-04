@@ -171,7 +171,7 @@ ProtoPageSpec BuildDisplaySpec()
     quality.columns = 5;
     // 3D 与 2D 是显示页的同级分组，不再套“切片”外壳；切片显隐放进 2D 组。
     auto& group3d = AddGroup(spec.groups, "3D");
-    auto& opacityLabel = AddField(group3d, "display-opacity-label", "3D不透明度", "label");
+    auto& opacityLabel = AddField(group3d, "display-opacity-label", "不透明度", "label");
     auto& opacity = AddField(group3d, "display-opacity", "", "range", "1");
     opacity.minimum = 0;
     opacity.maximum = 1;
@@ -195,7 +195,6 @@ ProtoPageSpec BuildDisplaySpec()
     // 入口收敛到“体渲染节点”编辑窗口的“梯度不透明度”分组，沿既有 Set.gradient*。
     auto& gray = AddGroup(spec.groups, "灰度");
     auto& isoLabel = AddField(gray, "display-iso-label", "三维等值面 ISO", "label");
-    isoLabel.leadingMark = "◆";
     auto& iso = AddField(gray, "display-iso", "", "range", "");
     // ISO 的控件域与初值在运行时取自当前输入数据的灰度范围；无数据时留空并禁用。
     iso.rangeMode = "value";
