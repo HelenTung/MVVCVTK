@@ -88,6 +88,9 @@ public:
     void RunSurfaceDeleteProbe(const QString& outputDir);
     // 反向探针：先真实生成壁厚派生，再删除表面，断言被阻止且节点保留；alignment 需夹具，未启用。
     void RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode);
+    // 探针只读计数：VTK 场景对象与 ObjectBrowser 树项，用于删除前后对比。
+    QJsonObject GetSceneObjectCounts() const;
+    int GetObjectBrowserItemCount() const;
     // 测试钩子：逐形状保存 ROI（含特殊形状修复验证）。
     void RunRoiShapes(const QString& outputDir);
     // 测试钩子：零件/孔隙批次收纳证据（分割、两次拆分、显隐耗时、重命名、截图）。

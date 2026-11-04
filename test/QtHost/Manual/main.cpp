@@ -809,7 +809,7 @@ int main(int argc, char* argv[])
     parser.addOption({"chain-combo", "10 条业务组合链（测试钩子，参数为证据根目录）", "dir"});
     parser.addOption({"chain-id", "组合链编号 C1..C12", "id"});
     parser.addOption({"surface-delete-probe", "真实数据表面结果删除与内存/目录断言（测试钩子，参数为证据目录）", "dir"});
-    parser.addOption({"surface-delete-probe-negative", "表面删除反向探针：wall|alignment（测试钩子，配合 --surface-delete-probe 目录）", "mode"});
+    parser.addOption({"surface-delete-probe-negative", "表面删除反向探针：wall|alignment|invalid-id|duplicate（测试钩子，配合 --surface-delete-probe 目录）", "mode"});
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});

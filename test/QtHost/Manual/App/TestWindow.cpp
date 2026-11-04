@@ -95,6 +95,7 @@
 #include <vtkImageSlice.h>
 #include <vtkMatrix4x4.h>
 #include <vtkOpenGLRenderWindow.h>
+#include <vtkActorCollection.h>
 #include <vtkProp3D.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
@@ -7633,6 +7634,37 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
 }
 
 // 测试钩子：逐形状保存 ROI（含修复后的特殊形状），记录请求回执与几何。
+QJsonObject TestWindow::GetSceneObjectCounts() const
+{
+    int renderers=0,actors=0,props2D=0;
+    for(const auto& view:m_views){
+        if(!view.window)continue;
+        auto* collection=view.window->GetRenderers();
+        if(!collection)continue;
+        collection->InitTraversal();
+        while(auto* renderer=collection->GetNextItem()){
+            ++renderers;
+            if(auto* value=renderer->GetActors())actors+=value->GetNumberOfItems();
+            if(auto* value=renderer->GetActors2D())props2D+=value->GetNumberOfItems();
+        }
+    }
+    return {{"renderers",renderers},{"actors",actors},{"props2D",props2D}};
+}
+int TestWindow::GetObjectBrowserItemCount() const
+{
+    if(!m_objects)return 0;
+    auto* tree=m_objects->findChild<QTreeWidget*>();
+    if(!tree)return 0;
+    int count=0;
+    const std::function<void(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* parent){
+        const int size=parent?parent->childCount():tree->topLevelItemCount();
+        for(int index=0;index<size;++index){
+            ++count;walk(parent?parent->child(index):tree->topLevelItem(index));
+        }
+    };
+    walk(nullptr);
+    return count;
+}
 void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
 {
     QDir dir(outputDir);
@@ -7658,7 +7690,18 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     };
     note(QString("START dir=%1 mkdir=%2 data=%3").arg(outputDir).arg(isDirReady?1:0).arg(HasActiveData()?1:0));
     if(!isDirReady){note("RESULT status=fail reason=evidence-dir-unwritable");flush();return;}
-    if(!HasActiveData()){note("RESULT status=fail reason=no-data");flush();return;}
+    pump(800);RefreshObjects();
+    const auto dataGate=[&]{
+        const auto session=GetSession();
+        const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+        const bool hasRevision=input && GetDataRevisionRefValid(input->dataRevision) && input->dataRevision.generation>0;
+        const int treeItems=GetObjectBrowserItemCount();
+        note(QString("GATE data=%1 loadOk=%2 dataRevision=%3 treeItems=%4")
+            .arg(hasRevision&&HasActiveData()?1:0).arg(HasActiveData()?1:0)
+            .arg(input?GetRefText(input->dataRevision):QString("<none>")).arg(treeItems));
+        return hasRevision && HasActiveData() && treeItems>0;
+    };
+    if(!dataGate()){note("RESULT status=fail reason=FAIL_LOAD");flush();return;}
     auto* page=GetModule("Surface");
     if(!page || !page->GetActions().contains("GlobalAutomatic")){
         note("RESULT status=fail reason=no-surface");flush();return;
@@ -7692,6 +7735,10 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     note(QString("BEFORE mesh=%1 generation=%2 selection=%3 scope=%4 memory=%5")
         .arg(mesh).arg(generation).arg(selection).arg(scope).arg(GetDeleteMemoryText()));
     note("BEFORE_LIFETIME "+GetDeleteJsonText(before));
+    const auto beforeMemory=GetProcessMeasurements();
+    const auto beforeVtk=GetSceneObjectCounts();
+    note("MEMORY_BEFORE "+GetDeleteJsonText(beforeMemory));
+    note("VTK_BEFORE "+GetDeleteJsonText(beforeVtk));
     shot("delete-before");
     // 与用户右键“删除结果…”走同一入口；确认弹窗由探针代替，真实路径仍弹窗。
     DeleteSurfaceResult(page,QJsonObject{{"graphRevision",mesh}},"published:"+mesh,true);
@@ -7722,15 +7769,28 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     bool present=false;
     for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==mesh){present=true;break;}
     const bool deleted=!present && !after.value("exists").toBool();
+    pump(2000);
+    const auto afterMemory=GetProcessMeasurements();
+    const auto afterVtk=GetSceneObjectCounts();
+    const qint64 privateBefore=beforeMemory.value("privateBytes").toString().toLongLong();
+    const qint64 privateAfter=afterMemory.value("privateBytes").toString().toLongLong();
+    const qint64 workingBefore=beforeMemory.value("workingSetBytes").toString().toLongLong();
+    const qint64 workingAfter=afterMemory.value("workingSetBytes").toString().toLongLong();
+    const bool memoryDropped=privateAfter<privateBefore;
     note(QString("AFTER catalogPresent=%1 treeMesh=%2 released=%3 memory=%4")
         .arg(present?1:0).arg(afterState.value("mesh").toString())
         .arg(released?1:0).arg(GetDeleteMemoryText()));
     note("AFTER_REVISION "+GetDeleteJsonText(after));
     note("AFTER_SCOPE "+GetDeleteJsonText(afterScope));
-    note(QString("RESULT status=%1").arg(deleted&&released?"pass":"fail"));
+    note("MEMORY_AFTER "+GetDeleteJsonText(afterMemory));
+    note("VTK_AFTER "+GetDeleteJsonText(afterVtk));
+    note(QString("MEMORY_DELTA privateBefore=%1 privateAfter=%2 workingSetBefore=%3 workingSetAfter=%4 dropped=%5")
+        .arg(privateBefore).arg(privateAfter).arg(workingBefore).arg(workingAfter).arg(memoryDropped?1:0));
+    const bool passed=deleted&&released&&memoryDropped;
+    note(QString("RESULT status=%1").arg(passed?"pass":"fail"));
     shot("delete-after");
     flush();
-    std::cout<<"SURFACEDELETE_PROBE_DONE pass="<<(deleted&&released?1:0)<<'\n';
+    std::cout<<"SURFACEDELETE_PROBE_DONE pass="<<(passed?1:0)<<'\n';
 }
 void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode)
 {
@@ -7761,7 +7821,7 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
     };
     note(QString("START mode=%1 dir=%2 mkdir=%3 data=%4")
         .arg(mode).arg(outputDir).arg(isDirReady?1:0).arg(HasActiveData()?1:0));
-    if(mode!="wall" && mode!="alignment"){
+    if(mode!="wall" && mode!="alignment" && mode!="invalid-id" && mode!="duplicate"){
         note("RESULT status=fail reason=unknown-mode");finish(0);return;
     }
     if(mode=="alignment"){
@@ -7769,8 +7829,126 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         note("RESULT status=unsupported reason=alignment-fixture-unavailable");finish(0);return;
     }
     if(!isDirReady){note("RESULT status=fail reason=evidence-dir-unwritable");finish(0);return;}
-    if(!HasActiveData()){note("RESULT status=fail reason=no-data");finish(0);return;}
-    // 1. 真实生成零件标签；限制最小体素数，避免整卷产生海量目录。
+    pump(800);RefreshObjects();
+    const auto dataGate=[&]{
+        const auto session=GetSession();
+        const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+        const bool hasRevision=input && GetDataRevisionRefValid(input->dataRevision) && input->dataRevision.generation>0;
+        const int treeItems=GetObjectBrowserItemCount();
+        note(QString("GATE data=%1 loadOk=%2 dataRevision=%3 treeItems=%4")
+            .arg(hasRevision&&HasActiveData()?1:0).arg(HasActiveData()?1:0)
+            .arg(input?GetRefText(input->dataRevision):QString("<none>")).arg(treeItems));
+        return hasRevision && HasActiveData() && treeItems>0;
+    };
+    if(!dataGate()){note("RESULT status=fail reason=FAIL_LOAD");finish(0);return;}
+    auto* surface=GetModule("Surface");
+    if(!surface||!surface->GetActions().contains("GlobalAutomatic")){
+        note("RESULT status=fail reason=no-surface");finish(0);return;
+    }
+    const auto ensureSurface=[&]()->QString{
+        surface->SendAction("GlobalAutomatic",surface->GetActionParameters("GlobalAutomatic"));
+        QString mesh;int stage=-1;
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<1800000){
+            pump(200);surface->Observe(false);
+            const auto state=surface->GetObservedState();
+            mesh=state.value("mesh").toString();stage=state.value("stage").toInt(-1);
+            if(!mesh.isEmpty() && stage==7)break;
+            if(stage==8 || stage==10)break;
+        }
+        if(mesh.isEmpty() || stage!=7){
+            note(QString("SURFACE status=fail reason=surface-stage-%1").arg(stage));
+            return {};
+        }
+        surface->Observe(false);
+        return mesh;
+    };
+    const auto currentMesh=[&]{
+        surface->Observe(false);return surface->GetObservedState().value("mesh").toString();
+    };
+    const auto graphNodes=[&]{
+        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        return graph["nodes"].toArray();
+    };
+    const auto catalogHas=[&](const QJsonArray& nodes,const QString& mesh){
+        for(const auto value:nodes)if(value.toObject().value("ref").toString()==mesh)return true;
+        return false;
+    };
+    if(mode=="invalid-id"){
+        // 无效但格式合法的修订：必须被拒且不改变目录、树与显示。
+        const auto nodesBefore=graphNodes();
+        const int itemsBefore=GetObjectBrowserItemCount();
+        const auto meshBefore=currentMesh();
+        const auto memoryBefore=GetProcessMeasurements();
+        const auto vtkBefore=GetSceneObjectCounts();
+        note(QString("BEFORE nodes=%1 treeItems=%2 treeMesh=%3 memory=%4")
+            .arg(nodesBefore.size()).arg(itemsBefore).arg(meshBefore).arg(GetDeleteMemoryText()));
+        note("VTK_BEFORE "+GetDeleteJsonText(vtkBefore));
+        shot("negative-invalid-before");
+        const auto bogus=QStringLiteral("0123456789abcdef0123456789abcdef:1");
+        DeleteSurfaceResult(surface,QJsonObject{{"graphRevision",bogus}},"published:"+bogus,true);
+        pump(1500);
+        const auto nodesAfter=graphNodes();
+        const int itemsAfter=GetObjectBrowserItemCount();
+        const auto meshAfter=currentMesh();
+        const auto memoryAfter=GetProcessMeasurements();
+        const auto vtkAfter=GetSceneObjectCounts();
+        const bool unchanged=nodesAfter.size()==nodesBefore.size()
+            && itemsAfter==itemsBefore && meshAfter==meshBefore;
+        note(QString("AFTER nodes=%1 treeItems=%2 treeMesh=%3 memory=%4")
+            .arg(nodesAfter.size()).arg(itemsAfter).arg(meshAfter).arg(GetDeleteMemoryText()));
+        note("VTK_AFTER "+GetDeleteJsonText(vtkAfter));
+        note(QString("ASSERTIONS unchanged_catalog=%1 unchanged_tree=%2 unchanged_mesh=%3 crashed=0")
+            .arg(nodesAfter.size()==nodesBefore.size()?1:0).arg(itemsAfter==itemsBefore?1:0)
+            .arg(meshAfter==meshBefore?1:0));
+        note(QString("RESULT status=%1").arg(unchanged?"pass":"fail"));
+        shot("negative-invalid-after");
+        finish(unchanged?1:0);return;
+    }
+    if(mode=="duplicate"){
+        // 第一次删除成功；第二次删除同一修订必须被拒且不崩溃。
+        auto mesh=ensureSurface();
+        if(mesh.isEmpty()){note("RESULT status=fail reason=surface-result-missing");finish(0);return;}
+        const auto nodesBefore=graphNodes();
+        const auto memoryBefore=GetProcessMeasurements();
+        const auto vtkBefore=GetSceneObjectCounts();
+        note(QString("BEFORE mesh=%1 nodes=%2 memory=%3")
+            .arg(mesh).arg(nodesBefore.size()).arg(GetDeleteMemoryText()));
+        note("VTK_BEFORE "+GetDeleteJsonText(vtkBefore));
+        shot("negative-duplicate-before");
+        DeleteSurfaceResult(surface,QJsonObject{{"graphRevision",mesh}},"published:"+mesh,true);
+        pump(1500);
+        bool firstDeleted=false;
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<30000){
+            const auto nodes=graphNodes();
+            QJsonObject revision;
+            if(m_workflow.getResultLifetime){
+                try{revision=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+            }
+            if(!catalogHas(nodes,mesh) && !revision.value("exists").toBool()){firstDeleted=true;break;}
+            pump(500);
+        }
+        // 第二次同一修订：当前实现应在读图前拒绝，不得崩溃或改写目录。
+        DeleteSurfaceResult(surface,QJsonObject{{"graphRevision",mesh}},"published:"+mesh,true);
+        pump(1500);
+        const auto nodesAfter=graphNodes();
+        const auto meshAfter=currentMesh();
+        const auto memoryAfter=GetProcessMeasurements();
+        const auto vtkAfter=GetSceneObjectCounts();
+        const bool secondRejected=!catalogHas(nodesAfter,mesh) && meshAfter.isEmpty();
+        note(QString("AFTER firstDeleted=%1 catalogPresent=%2 treeMesh=%3 memory=%4")
+            .arg(firstDeleted?1:0).arg(catalogHas(nodesAfter,mesh)?1:0)
+            .arg(meshAfter).arg(GetDeleteMemoryText()));
+        note("VTK_AFTER "+GetDeleteJsonText(vtkAfter));
+        note(QString("ASSERTIONS first_deleted=%1 second_rejected=%2 crashed=0")
+            .arg(firstDeleted?1:0).arg(secondRejected?1:0));
+        const bool passed=firstDeleted&&secondRejected;
+        note(QString("RESULT status=%1").arg(passed?"pass":"fail"));
+        shot("negative-duplicate-after");
+        finish(passed?1:0);return;
+    }
+    // wall 模式：先真实生成零件标签与壁厚派生，再删除表面；应被依赖阻止并保留节点。
     auto* part=GetModule("Part");
     if(!part||!part->GetActions().contains("Start")){
         note("RESULT status=fail reason=no-part");finish(0);return;
@@ -7788,28 +7966,9 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
     note(QString("PART ready=%1 pending=%2 feedback=%3")
         .arg(partReady?1:0).arg(part->GetHasPending()?1:0).arg(GetFeedback()));
     if(!partReady){note("RESULT status=fail reason=part-result-missing");finish(0);return;}
-    // 2. 真实生成正式测量表面。
-    auto* surface=GetModule("Surface");
-    if(!surface||!surface->GetActions().contains("GlobalAutomatic")){
-        note("RESULT status=fail reason=no-surface");finish(0);return;
-    }
-    surface->SendAction("GlobalAutomatic",surface->GetActionParameters("GlobalAutomatic"));
-    QString mesh;int stage=-1;
-    QElapsedTimer surfaceWait;surfaceWait.start();
-    while(surfaceWait.elapsed()<1800000){
-        pump(200);surface->Observe(false);
-        const auto state=surface->GetObservedState();
-        mesh=state.value("mesh").toString();stage=state.value("stage").toInt(-1);
-        if(!mesh.isEmpty() && stage==7)break;
-        if(stage==8 || stage==10)break;
-    }
-    if(mesh.isEmpty() || stage!=7){
-        note(QString("RESULT status=fail reason=surface-stage-%1").arg(stage));finish(0);return;
-    }
-    surface->Observe(false);
-    const auto surfaceState=surface->GetObservedState();
-    const auto generation=surfaceState.value("generation").toString();
-    // 3. 用同一表面与零件标签真实生成壁厚派生结果。
+    const auto mesh=ensureSurface();
+    if(mesh.isEmpty()){note("RESULT status=fail reason=surface-result-missing");finish(0);return;}
+    const auto generation=surface->GetObservedState().value("generation").toString();
     auto* wall=GetModule("Wall");
     if(!wall||!wall->GetActions().contains("Start")){
         note("RESULT status=fail reason=no-wall");finish(0);return;
@@ -7828,15 +7987,17 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
     note(QString("WALL ready=%1 pending=%2 feedback=%3")
         .arg(wallReady?1:0).arg(wall->GetHasPending()?1:0).arg(GetFeedback()));
     if(!wallReady){note("RESULT status=fail reason=wall-result-missing");finish(0);return;}
-    // 4. 从同一表面节点执行删除；应被派生依赖阻止并保留节点。
     QJsonObject before;
     if(m_workflow.getResultLifetime){
         try{before=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     const auto scope=before.value("scope").toString();
+    const auto memoryBefore=GetProcessMeasurements();
+    const auto vtkBefore=GetSceneObjectCounts();
     note(QString("BEFORE mesh=%1 generation=%2 scope=%3 memory=%4")
         .arg(mesh).arg(generation).arg(scope).arg(GetDeleteMemoryText()));
     note("BEFORE_LIFETIME "+GetDeleteJsonText(before));
+    note("VTK_BEFORE "+GetDeleteJsonText(vtkBefore));
     shot("negative-before");
     DeleteSurfaceResult(surface,QJsonObject{{"graphRevision",mesh}},"published:"+mesh,true);
     pump(2500);
@@ -7848,9 +8009,10 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
     }
     QJsonObject afterScope;
     if(m_workflow.getScopeLifetime && !scope.isEmpty())afterScope=m_workflow.getScopeLifetime(scope);
-    const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
-    bool present=false;
-    for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==mesh){present=true;break;}
+    const auto nodesAfter=graphNodes();
+    const auto memoryAfter=GetProcessMeasurements();
+    const auto vtkAfter=GetSceneObjectCounts();
+    const bool present=catalogHas(nodesAfter,mesh);
     const bool retained=present && after.value("exists").toBool()
         && afterState.value("mesh").toString()==mesh;
     note(QString("AFTER catalogPresent=%1 treeMesh=%2 revisionExists=%3 scopeStatus=%4 memory=%5")
@@ -7860,6 +8022,7 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         .arg(GetDeleteMemoryText()));
     note("AFTER_REVISION "+GetDeleteJsonText(after));
     note("AFTER_SCOPE "+GetDeleteJsonText(afterScope));
+    note("VTK_AFTER "+GetDeleteJsonText(vtkAfter));
     note(QString("RESULT status=%1").arg(retained?"pass":"fail"));
     shot("negative-after");
     finish(retained?1:0);
