@@ -11801,7 +11801,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     mark("baseline", "none");
     dumpState();
     // 默认半径/高度覆盖整个体数据，RemoveInside 会合法地删空；改用体数据内部的安全圆柱。
-    if (auto* page = qobject_cast<PrototypePage*>(GetPageWidget("crop"))) {
+    if (auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"))) {
         if (const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
             const double sx = (input->dims[0] - 1) * input->spacing[0];
             const double sy = (input->dims[1] - 1) * input->spacing[1];
