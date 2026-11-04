@@ -5710,6 +5710,41 @@ bool TestWindow::ApplyState(const QString& state)
         });
         return true;
     }
+    if(state=="f8-roi-handles"){
+        std::cout<<"F1_HOOK_READY state=f8-roi-handles"<<std::endl;
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                std::cout<<"MATRIX_FAIL group=roi action=open reason=no-data"<<std::endl;m_stateReady=true;return;
+            }
+            ShowPage("roi"); F1F8Pump(800);
+            auto* roi=GetModule("Roi");
+            if(!roi){std::cout<<"MATRIX_FAIL group=roi action=open reason=no-module"<<std::endl;m_stateReady=true;return;}
+            roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","HANDLE_ROI"},{"group",""},{"description",""},{"isArchived",false}});
+            F1F8Wait([this]{const auto s=GetSession();return s&&!s->GetRoiDescriptors(true).empty();},30000);
+            roi->SendAction("Commit",QJsonObject{});
+            F1F8Wait([roi]{return !roi->GetObservedState().value("hasDraft").toBool();},30000);
+            // 切到编辑并选中刚建的 ROI；控制点应在不进入“控制点”工具时显示。
+            if(auto* edit=findChild<QAbstractButton*>("roi-task-edit")) edit->click();
+            F1F8Pump(500);
+            QString target;
+            if(const auto session=GetSession()){
+                const auto rois=session->GetRoiDescriptors(true);
+                if(!rois.empty()) target=GetRefText(rois.back().revision);
+            }
+            if(!target.isEmpty()) if(auto* page=ActivePage()) page->SetFieldText("roi-edit-target",target);
+            F1F8Pump(2000);
+            QStringList checked;
+            for(auto* b:findChildren<QAbstractButton*>()){
+                const auto name=b->objectName();
+                if(b->isCheckable()&&name.startsWith("roi-tool-")&&b->isChecked()) checked<<name.mid(QString("roi-tool-").size());
+            }
+            std::cout<<"ROI_HANDLES target="<<target.toStdString()<<" tool="<<checked.join('|').toStdString()
+                     <<" hasDraft="<<(roi->GetObservedState().value("hasDraft").toBool()?1:0)<<std::endl;
+            m_stateReady=true;
+        });
+        return true;
+    }
     if(state=="f8-part-tool-matrix"){
         std::cout<<"F1_HOOK_READY state=f8-part-tool-matrix"<<std::endl;
         if(!HasActiveData()){
