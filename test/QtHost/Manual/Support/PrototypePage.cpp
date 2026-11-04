@@ -47,6 +47,13 @@
 #include <vector>
 namespace Manual {
 namespace {
+// Qt5 的非独占 QButtonGroup::checkedButton() 不保证返回已勾选项；统一按按钮状态扫描。
+QAbstractButton* GetCheckedModeButton(const QButtonGroup* group)
+{
+    if (!group) return nullptr;
+    for (auto* button : group->buttons()) if (button->isChecked()) return button;
+    return nullptr;
+}
 // ROI 档位是测试工作台偏好：共用同一 QSettings，写入留在内存，避免界面线程同步落盘。
 QSettings& RoiTierSettings()
 {
@@ -1315,12 +1322,12 @@ QJsonValue PrototypePage::FieldValue(const ProtoField& field, const FieldWidgets
         if (!widgets.modes) return QJsonValue(field.text);
         // 可取消字段：全部未选时返回空值/中性值，不再回退默认项。
         if (field.cancellable) {
-            if (auto* button = widgets.modes->checkedButton())
+            if (auto* button = GetCheckedModeButton(widgets.modes))
                 if (button->isEnabled()) return button->property("fieldValue").toString();
             return QJsonValue(field.emptyValue);
         }
         // 禁用选项不可作为实际值下发；若被程序置为选中，退回声明默认值（导入页即小端）。
-        if (auto* button = widgets.modes->checkedButton())
+        if (auto* button = GetCheckedModeButton(widgets.modes))
             if (button->isEnabled()) return button->property("fieldValue").toString();
         return QJsonValue(field.text);
     }
@@ -2308,7 +2315,7 @@ bool PrototypePage::NormalizeRoiModeSelections()
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != fieldId || !widgets.modes) continue;
             const auto objectShape = CurrentRoiObjectShape();
-            auto* current = widgets.modes->checkedButton();
+            auto* current = GetCheckedModeButton(widgets.modes);
             if (current && RoiModeVisible(fieldId, current->property("fieldValue").toString(),
                 objectShape, rank, hasObject))
                 break;
