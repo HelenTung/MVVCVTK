@@ -194,6 +194,8 @@ private:
     void SendSurfacePreview();
     void StopSurfacePreview(std::function<void()> onStopped = {});
     void ClearSurfacePreviewDisplay();
+    // 正式表面计算在途时不得补发自动预览，否则正式结果落地后会被排队预览覆盖。
+    bool SurfaceFormalBusy() const;
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     // 声明在 public 区，供 main.cpp 的交互入口调用。
     PrototypePage* ActivePage() const;
@@ -220,6 +222,8 @@ private:
     // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
     void DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed);
     void LogSurfaceDeleteSettled(const QString& mesh,const QString& scope);
+    // 预览节点右键“创建 ROI（包围盒）”：按预览点集包围盒走 Begin/SetDraft/Commit。
+    void CreateRoiFromSurfacePreview(const QJsonObject& values);
     // 视图显隐：隐藏时把窗口收缩到 0 尺寸而不是 hide，避免 QOpenGLWidget 释放 GL 上下文后
     // 重新显示时重传整卷纹理（整卷实测单次可达 9 s/视窗）。
     void SetViewFrameDisplayed(int index, bool displayed);

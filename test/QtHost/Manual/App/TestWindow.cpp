@@ -1,6 +1,9 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
 #include "Host/RoiEditingHostFeature.h"
+#if defined(MANUAL_SURFACE)
+#include "Host/SurfaceDeterminationHostFeature.h"
+#endif
 #include "Support/Version.h"
 #include <iostream>
 #include <limits>
@@ -477,6 +480,14 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     m_records.onChanged = [this](const QJsonObject& record) {
         m_responseStep=record["module"].toString()+"."+record["action"].toString();
         m_responseOperation=record["operationId"].toString();
+        // 正式测定一开始就取消自动预览的补发意图：两者共用同一 Surface 会话，
+        // 正式完成后补发的预览会把“正式结果”重新压回预览态。
+        if(record["module"].toString()==QStringLiteral("Surface") && !record["isTerminal"].toBool()
+            && (record["action"].toString()==QStringLiteral("GlobalAutomatic")
+                || record["action"].toString()==QStringLiteral("Determine"))){
+            m_surfacePreviewRestart=false;
+            if(m_surfacePreviewDebounce)m_surfacePreviewDebounce->stop();
+        }
         if(qApp->property("measureUiResponsiveness").toBool()&&!record["isTerminal"].toBool()){std::fprintf(stdout,"UI_PHASE operation=%s phase=%s\n",m_responseOperation.toUtf8().constData(),m_responseStep.toUtf8().constData());std::fflush(stdout);}
         AppendLog(GetFlowText(record),GetModuleText(record["module"].toString()));
         const auto status = record["status"].toString();
@@ -1352,6 +1363,8 @@ void TestWindow::BuildSceneDock()
         }
         auto* page=GetModule(module);
         auto values=patch;const auto objectId=values.take("$objectId").toString();
+        // 预览节点右键：按预览点集包围盒生成 ROI；Surface 模块不提供该动作，宿主直接编排。
+        if(action=="CreateRoiFromPreview"){CreateRoiFromSurfacePreview(values);return;}
         // 表面结果删除由测试宿主编排：预检 → 取消保留 → 停止使用 → 兜底图级卸载。
         if(action=="UnloadResult" && module=="Surface" && objectId.startsWith("published:")){
             DeleteSurfaceResult(page,values,objectId,false);
@@ -2389,6 +2402,12 @@ void TestWindow::LeaveSurfaceMode()
 void TestWindow::RequestSurfacePreview()
 {
     if (!m_surfaceModeActive) return;
+    // 正式测定在途：不预览、不补发；结束也不自动补一次。
+    if (SurfaceFormalBusy()) {
+        m_surfacePreviewRestart = false;
+        if (m_surfacePreviewDebounce) m_surfacePreviewDebounce->stop();
+        return;
+    }
     if (m_surfacePreviewBusy || m_surfacePreviewStopping) {
         m_surfacePreviewRestart = true;
         StopSurfacePreview({});
@@ -2401,10 +2420,15 @@ void TestWindow::SendSurfacePreview()
     if (!m_surfaceModeActive) return;
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!surface) return;
+    if (SurfaceFormalBusy()) {
+        m_surfacePreviewBusy = false;
+        m_surfacePreviewRestart = false;
+        return;
+    }
     if (!HasActiveData()) {
         m_surfacePreviewBusy = false;
         QTimer::singleShot(1000, this, [this] {
-            if (m_surfaceModeActive && !m_surfacePreviewBusy) SendSurfacePreview();
+            if (m_surfaceModeActive && !m_surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
         });
         return;
     }
@@ -2418,7 +2442,7 @@ void TestWindow::SendSurfacePreview()
             if (!m_surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
             if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
                 QTimer::singleShot(800, this, [this] {
-                    if (m_surfaceModeActive && !m_surfacePreviewBusy) SendSurfacePreview();
+                    if (m_surfaceModeActive && !m_surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
                 });
                 return;
             }
@@ -2453,6 +2477,112 @@ void TestWindow::ClearSurfacePreviewDisplay()
     m_surfacePreviewBusy = false;
     m_surfacePreviewStopping = false;
     m_surfacePreviewRequestId = 0;
+}
+bool TestWindow::SurfaceFormalBusy() const
+{
+    // 只把正式测定算作占用：自动预览自身的记录不能挡住预览补发。
+    const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+    for (int index = records.size() - 1; index >= 0; --index) {
+        const auto record = records.at(index).toObject();
+        if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Surface")) continue;
+        if (record.value(QStringLiteral("isTerminal")).toBool()) continue;
+        const auto action = record.value(QStringLiteral("action")).toString();
+        if (action == QStringLiteral("GlobalAutomatic") || action == QStringLiteral("Determine")) return true;
+    }
+    return false;
+}
+void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
+{
+#if defined(MANUAL_SURFACE) && defined(MANUAL_ROI)
+    const QPointer<ModulePanel> roiPanel(GetModule(QStringLiteral("Roi")));
+    if (!roiPanel) { ShowMessage(QStringLiteral("当前构建未启用区域模块。")); return; }
+    const auto previewId = values.value(QStringLiteral("previewRequestId")).toString();
+    const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+        GetTestFeature("surface-determination"));
+    const auto snapshot = feature ? feature->GetPreviewSnapshot() : nullptr;
+    if (!snapshot || !snapshot->points || snapshot->points->empty()) {
+        std::cout << "ROI_FROM_PREVIEW ok=0 reason=no-preview preview=" << previewId.toStdString() << '\n';
+        ShowMessage(QStringLiteral("当前没有可用的表面预览。"));
+        return;
+    }
+    // 预览点保存模型坐标，与 ROI 同一坐标空间；直接取其包围盒作为 Box 区域。
+    double low[3] = {std::numeric_limits<double>::max(), std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::max()};
+    double high[3] = {std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest(),
+        std::numeric_limits<double>::lowest()};
+    bool any = false;
+    for (std::size_t offset = 0; offset < snapshot->points->GetCount();) {
+        const auto chunk = snapshot->points->GetChunk(offset, 65536);
+        if (chunk.values.empty()) break;
+        for (const auto& point : chunk.values) {
+            for (int axis = 0; axis < 3; ++axis) {
+                low[axis] = std::min(low[axis], point.positionModel[axis]);
+                high[axis] = std::max(high[axis], point.positionModel[axis]);
+            }
+            any = true;
+        }
+        if (chunk.nextOffset <= offset) break;
+        offset = chunk.nextOffset;
+    }
+    if (!any) {
+        std::cout << "ROI_FROM_PREVIEW ok=0 reason=empty-points preview=" << previewId.toStdString() << '\n';
+        ShowMessage(QStringLiteral("表面预览没有可用的点。"));
+        return;
+    }
+    QJsonArray center, size;
+    for (int axis = 0; axis < 3; ++axis) {
+        center.append((low[axis] + high[axis]) * 0.5);
+        // 平面预览在某个轴上可能退化，给极小正厚度，避免零尺寸区域被拒绝。
+        size.append(std::max(high[axis] - low[axis], 1e-3));
+    }
+    const QJsonObject patch{{QStringLiteral("shape"), QStringLiteral("Box")},
+        {QStringLiteral("centerMM"), center}, {QStringLiteral("sizeMM"), size},
+        {QStringLiteral("direction3D"), QJsonArray{1, 0, 0, 0, 1, 0, 0, 0, 1}},
+        {QStringLiteral("selectionMode"), QStringLiteral("Replace")},
+        {QStringLiteral("outputMode"), QStringLiteral("CreateNew")},
+        {QStringLiteral("name"), QStringLiteral("预览包围盒")},
+        {QStringLiteral("group"), QString()},
+        {QStringLiteral("description"), QStringLiteral("来自表面预览 %1 的点集包围盒").arg(previewId)}};
+    std::cout << "ROI_FROM_PREVIEW ok=1 preview=" << previewId.toStdString()
+              << " center=" << center[0].toDouble() << "," << center[1].toDouble() << "," << center[2].toDouble()
+              << " size=" << size[0].toDouble() << "," << size[1].toDouble() << "," << size[2].toDouble() << '\n';
+    // 用户在正式任务期间点了预览菜单：正式任务优先，不再补发自动预览。
+    m_surfacePreviewRestart = false;
+    roiPanel->SetParameterPatch(QStringLiteral("SetDraft"), patch);
+    roiPanel->SendAction(QStringLiteral("Begin"), patch,
+        [this, roiPanel, patch, previewId](const QString& status, const QJsonObject& result) {
+            std::cout << "ROI_FROM_PREVIEW step=begin status=" << status.toStdString() << '\n';
+            if (!roiPanel || status != QStringLiteral("Succeeded")) {
+                const auto message = result.value(QStringLiteral("message")).toString();
+                ShowMessage(message.isEmpty() ? QStringLiteral("创建区域失败。") : message);
+                return;
+            }
+            roiPanel->SetParameterPatch(QStringLiteral("SetDraft"), patch);
+            roiPanel->SendAction(QStringLiteral("SetDraft"), patch,
+                [this, roiPanel, patch, previewId](const QString& draftStatus, const QJsonObject& draftResult) {
+                    std::cout << "ROI_FROM_PREVIEW step=draft status=" << draftStatus.toStdString() << '\n';
+                    if (!roiPanel || draftStatus != QStringLiteral("Succeeded")) {
+                        const auto message = draftResult.value(QStringLiteral("message")).toString();
+                        ShowMessage(message.isEmpty() ? QStringLiteral("设置区域范围失败。") : message);
+                        return;
+                    }
+                    roiPanel->SendAction(QStringLiteral("Commit"), {},
+                        [this, roiPanel, previewId](const QString& commitStatus, const QJsonObject& commitResult) {
+                            const auto ref = commitResult.value(QStringLiteral("roi")).toString();
+                            std::cout << "ROI_FROM_PREVIEW step=commit status=" << commitStatus.toStdString()
+                                      << " roi=" << ref.toStdString()
+                                      << " preview=" << previewId.toStdString() << '\n';
+                            if (!roiPanel || commitStatus != QStringLiteral("Succeeded")) {
+                                const auto message = commitResult.value(QStringLiteral("message")).toString();
+                                ShowMessage(message.isEmpty() ? QStringLiteral("保存区域失败。") : message);
+                            }
+                        });
+                });
+        });
+#else
+    Q_UNUSED(values);
+    ShowMessage(QStringLiteral("当前构建未启用表面测定或区域模块。"));
+#endif
 }
 void TestWindow::VerifySurfaceMode(const QString& directory)
 {
@@ -5669,6 +5799,53 @@ bool TestWindow::ApplyState(const QString& state)
             if(const auto session=GetSession()) count=static_cast<int>(session->GetRoiDescriptors(true).size());
             std::cout<<"F1_HOOK_RESULT state=f1-roi-drag-delete dragged="<<(dragged?1:0)
                      <<" removed="<<(removed?1:0)<<" roiCount="<<count<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="fix-verify-preview-roi"){
+        std::cout<<"F1_HOOK_READY state=fix-verify-preview-roi"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"F1_HOOK_FAIL no-data "<<state.toStdString()<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+            if(!tree){std::cout<<"F1_HOOK_FAIL no-tree"<<std::endl;m_stateReady=true;return;}
+            // 与用户一致：进入表面页等待预览节点，再在对象树右键选“创建 ROI（包围盒）”。
+            ShowPage("surface");
+            const auto previewReady=[this]{
+                auto* surface=GetModule("Surface");
+                if(!surface)return false;
+                surface->Observe();
+                return surface->GetObservedState().value("hasPreview").toBool() && !surface->GetHasPending();
+            };
+            const bool ready=F1F8Wait(previewReady,240000);
+            F1F8Pump(800);
+            int before=0;
+            if(const auto session=GetSession())before=static_cast<int>(session->GetRoiDescriptors(true).size());
+            auto* item=F1F8FindItem(tree,[](const QJsonObject& node){
+                return node["actions"].toArray().contains(QJsonValue(QStringLiteral("CreateRoiFromPreview")));});
+            std::cout<<"F1_HOOK step=find-preview-node found="<<(item?1:0)<<'\n';
+            const bool clicked=F1F8TriggerMenu(this,tree,item,QStringLiteral("创建 ROI（包围盒）"),QString());
+            const auto grown=[this,before]{const auto session=GetSession();
+                return session && static_cast<int>(session->GetRoiDescriptors(true).size())>before;};
+            F1F8Wait(grown,60000);
+            int after=before;
+            if(const auto session=GetSession())after=static_cast<int>(session->GetRoiDescriptors(true).size());
+            std::cout<<"F1_HOOK_RESULT state=fix-verify-preview-roi preview_ready="<<(ready?1:0)
+                     <<" clicked="<<(clicked?1:0)<<" roi_before="<<before<<" roi_after="<<after
+                     <<" ok="<<(ready&&clicked&&after>before?1:0)<<'\n';
             m_stateReady=true;
         });
         return true;

@@ -222,7 +222,8 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 continue;
             }
             const auto kind=node["kind"].toString();
-            const auto text = action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
+            const auto text = action=="CreateRoiFromPreview" ? QStringLiteral("创建 ROI（包围盒）")
+                : action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
                 : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
                 : action=="ActivateResult" && (kind=="labels" || kind=="result") ? QStringLiteral("显示此结果")
                 : GetActionText(module,action);
