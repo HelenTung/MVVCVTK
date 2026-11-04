@@ -587,7 +587,8 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
                 m_values.insert(constant, picked->data().toString());
                 // 重新选择目标后允许重开编辑会话，并走引用字段既有的提交链。
                 if (constant == "roi-edit-target") {
-                    m_roiEditTarget.clear();
+                    // 重选同一目标不重建会话；换目标才清空，失败/保存后仍可重试。
+                    if (picked->data().toString() != m_roiEditTarget) m_roiEditTarget.clear();
                     m_roiEditSettled = false;
                     m_roiEditFailed = false;
                 }
@@ -1532,7 +1533,14 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             widgets.text->setProperty("refId", QString());
         });
     } else if (field.type == "modes" && widgets.modes) {
-        connect(widgets.modes, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [commit](int) { commit(); });
+        connect(widgets.modes, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this, field, widgets, commit](int id) {
+            // 同值重复点击不改任务；roi-task 会无条件 ResetRoiSession，Cancel 草稿并重开编辑会话。
+            if (field.id == "roi-task") {
+                auto* button = widgets.modes->button(id);
+                if (button && button->property("fieldValue").toString() == m_values.value(field.id).toString()) return;
+            }
+            commit();
+        });
     } else if ((field.type == "text" || field.type == "range" || field.type == "slice" || field.type == "file")
         && widgets.text) {
         // 手工改写显示文本后不再沿用中文状态对应的固定协议值。
