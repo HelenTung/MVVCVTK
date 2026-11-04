@@ -81,7 +81,7 @@ target_compile_definitions(surface_determination PRIVATE
     MVVCVTK_SURFACE_ADAPTIVE_BACKEND=$<BOOL:${MVVCVTK_SURFACE_ADAPTIVE_BACKEND}>
     MVVCVTK_SURFACE_DIAGNOSTIC_THREADS=$<BOOL:${MVVCVTK_SURFACE_DIAGNOSTIC_THREADS}>)
 
-set(MVVCVTK_SURFACE_SEED_CACHE_MIB 16 CACHE STRING "Bound for optional seed classification workspace in MiB; 0 disables")
+set(MVVCVTK_SURFACE_SEED_CACHE_MIB 256 CACHE STRING "Bound for optional seed classification workspace in MiB; 0 disables")
 if(NOT MVVCVTK_SURFACE_SEED_CACHE_MIB MATCHES "^(0|[1-9][0-9]*)$")
     message(FATAL_ERROR "MVVCVTK_SURFACE_SEED_CACHE_MIB must be a non-negative integer")
 endif()

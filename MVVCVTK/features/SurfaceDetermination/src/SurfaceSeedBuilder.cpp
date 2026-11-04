@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
 #include <map>
 #include <tuple>
 #include <type_traits>
@@ -302,9 +303,18 @@ SurfaceSeedStatus BuildSeedMesh(
     const auto cacheLimit = std::min<std::size_t>(MVVCVTK_SURFACE_SEED_CACHE_BYTES,
                                                  grid.classificationCacheLimit);
     // 批量路径：一次线程池调用算完 blockDepth+1 个平面；放不下时回退两层滚动缓存。
-    const std::size_t blockPlanes = std::size_t(blockDepth) + 1;
+    // 按缓存预算自适应块深：块缓冲 blockDepth+1 层 + 边界平面 1 层，共 blockDepth+2 层。
+    // 用户目标 min(seedBlockDepth, budget/planeBytes-1)；现有布局多一个边界平面，
+    // 因此取 planesFit-2，保证 totalBytes <= cacheLimit 后再分配。
+    const std::size_t planeBytes = planeNodes; // 每节点 1 字节 tag
+    const auto planesFit = planeBytes ? cacheLimit / planeBytes : 0;
+    const auto adaptiveDepth = planesFit > 2 ? planesFit - 2 : 0;
+    // 块循环必须以正步长推进；预算为 0 时退化为 1 层块，仍由下面的 totalBytes 检查决定是否批量。
+    const auto effectiveBlockDepth = static_cast<std::uint32_t>(
+        std::max<std::size_t>(1, std::min<std::size_t>(blockDepth, adaptiveDepth)));
+    const std::size_t blockPlanes = std::size_t(effectiveBlockDepth) + 1;
     // 常驻 = 块缓冲(blockPlanes) + 边界平面(1)；资格、限额、估算与审计都按总数计。
-    const bool batchSizeValid = planeNodes && blockPlanes < SIZE_MAX &&
+    const bool batchSizeValid = effectiveBlockDepth >= 1 && planeNodes && blockPlanes < SIZE_MAX &&
         blockPlanes + 1 <= SIZE_MAX / planeNodes;
     const auto totalPlanes = blockPlanes + 1;
     const auto totalBytes = batchSizeValid ? totalPlanes * planeNodes : 0;
@@ -323,6 +333,11 @@ SurfaceSeedStatus BuildSeedMesh(
                 stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);
                 if (grid.audit) grid.audit->classificationCacheBytes = totalBytes;
             } catch (const std::bad_alloc &) {
+                std::vector<unsigned char>().swap(blockTags);
+                std::vector<unsigned char>().swap(carryPlane);
+                cacheBytes = 0;
+            } catch (const std::length_error &) {
+                // 极端尺寸的 resize 可能抛 length_error；与 bad_alloc 同样放弃缓存、回退原读取窗口。
                 std::vector<unsigned char>().swap(blockTags);
                 std::vector<unsigned char>().swap(carryPlane);
                 cacheBytes = 0;
@@ -345,6 +360,9 @@ SurfaceSeedStatus BuildSeedMesh(
                 stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);
                 if (grid.audit) grid.audit->classificationCacheBytes = bytes;
             } catch (const std::bad_alloc &) {
+                std::vector<unsigned char>().swap(nodeTags[0]);
+                std::vector<unsigned char>().swap(nodeTags[1]);
+            } catch (const std::length_error &) {
                 std::vector<unsigned char>().swap(nodeTags[0]);
                 std::vector<unsigned char>().swap(nodeTags[1]);
             }
@@ -505,10 +523,10 @@ SurfaceSeedStatus BuildSeedMesh(
         // 临时计时探针（仅本地定位，不合入）。
         double totalFillMs = 0, totalScanMs = 0;
         std::uint64_t batchBlocks = 0;
-        for (std::int64_t block = range[4]; block < range[5]; block += blockDepth)
+        for (std::int64_t block = range[4]; block < range[5]; block += effectiveBlockDepth)
         {
             ++stats.blockCount;
-            const auto end = std::min<std::int64_t>(range[5], block + blockDepth);
+            const auto end = std::min<std::int64_t>(range[5], block + effectiveBlockDepth);
             const auto fillStart = std::chrono::steady_clock::now();
             // 批量路径：本 block 的 depth+1 个平面一次算完；块边界平面沿用上一块的分类结果。
             if (!blockTags.empty()) {
@@ -736,10 +754,10 @@ SurfaceSeedStatus BuildSeedMesh(
         }
         // 临时计时探针（仅本地定位，不合入）。
         std::fprintf(stdout,
-            "SEED_SPLIT fillTagsMs=%.1f scanMs=%.1f blocks=%llu batchBlocks=%llu blockDepth=%u "
+            "SEED_SPLIT fillTagsMs=%.1f scanMs=%.1f blocks=%llu batchBlocks=%llu requestedBlockDepth=%u effectiveBlockDepth=%u "
             "threads=%u cacheMB=%.1f classified=%llu uniformCells=%llu budgetFallback=%llu\n",
             totalFillMs, totalScanMs, (unsigned long long)stats.blockCount,
-            (unsigned long long)batchBlocks, (unsigned)blockDepth,
+            (unsigned long long)batchBlocks, (unsigned)blockDepth, (unsigned)effectiveBlockDepth,
             (unsigned)(grid.audit ? grid.audit->maxClassificationThreadsUsed : 0),
             (double)cacheBytes / 1048576.0,
             (unsigned long long)(grid.audit ? grid.audit->classifiedNodeCount : 0),
