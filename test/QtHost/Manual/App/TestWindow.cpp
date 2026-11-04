@@ -2183,6 +2183,119 @@ void TestWindow::SyncNavigation()
             RefreshObjects();
         }
     }
+    const auto currentPageId = prototype ? prototype->GetPageId() : QString();
+    if (currentPageId != m_lastPageId) {
+        const bool wasSurface = m_lastPageId == QStringLiteral("surface");
+        const bool isSurface = currentPageId == QStringLiteral("surface");
+        m_lastPageId = currentPageId;
+        if (isSurface && !wasSurface) EnterSurfaceMode();
+        else if (wasSurface && !isSurface) LeaveSurfaceMode();
+    }
+}
+void TestWindow::ConnectSurfacePreviewInputs()
+{
+    if (m_surfacePreviewInputsConnected) return;
+    auto* page = m_pageById.value(QStringLiteral("surface"), nullptr);
+    if (!page) return;
+    if (!m_surfacePreviewDebounce) {
+        m_surfacePreviewDebounce = new QTimer(this);
+        m_surfacePreviewDebounce->setSingleShot(true);
+        m_surfacePreviewDebounce->setInterval(500);
+        connect(m_surfacePreviewDebounce, &QTimer::timeout, this, &TestWindow::RequestSurfacePreview);
+    }
+    const auto startDebounce = [this] {
+        if (m_surfaceModeActive && m_surfacePreviewDebounce) m_surfacePreviewDebounce->start();
+    };
+    for (const char* id : {"surface-iso", "surface-low", "surface-high"})
+        if (auto* edit = page->findChild<QLineEdit*>(QString::fromLatin1(id)))
+            connect(edit, &QLineEdit::editingFinished, this, startDebounce);
+    for (const char* id : {"surface-source-auto", "surface-source-manual"})
+        if (auto* button = page->findChild<QAbstractButton*>(QString::fromLatin1(id)))
+            connect(button, &QAbstractButton::toggled, this, [startDebounce](bool) { startDebounce(); });
+    m_surfacePreviewInputsConnected = true;
+}
+void TestWindow::EnterSurfaceMode()
+{
+    if (m_surfaceModeActive) return;
+    m_surfaceModeActive = true;
+    ConnectSurfacePreviewInputs();
+    RequestSurfacePreview();
+}
+void TestWindow::LeaveSurfaceMode()
+{
+    if (!m_surfaceModeActive) return;
+    m_surfaceModeActive = false;
+    m_surfacePreviewRestart = false;
+    if (m_surfacePreviewDebounce) m_surfacePreviewDebounce->stop();
+    StopSurfacePreview([this] { ClearSurfacePreviewDisplay(); });
+    ClearSurfacePreviewDisplay();
+}
+void TestWindow::RequestSurfacePreview()
+{
+    if (!m_surfaceModeActive) return;
+    if (m_surfacePreviewBusy || m_surfacePreviewStopping) {
+        m_surfacePreviewRestart = true;
+        StopSurfacePreview({});
+        return;
+    }
+    SendSurfacePreview();
+}
+void TestWindow::SendSurfacePreview()
+{
+    if (!m_surfaceModeActive) return;
+    auto* surface = GetModule(QStringLiteral("Surface"));
+    if (!surface) return;
+    if (!HasActiveData()) {
+        m_surfacePreviewBusy = false;
+        QTimer::singleShot(1000, this, [this] {
+            if (m_surfaceModeActive && !m_surfacePreviewBusy) SendSurfacePreview();
+        });
+        return;
+    }
+    m_surfacePreviewRestart = false;
+    m_surfacePreviewBusy = true;
+    const auto actionId = surface->SendAction(QStringLiteral("Preview"), {},
+        [this](const QString& status, const QJsonObject&) {
+            m_surfacePreviewBusy = false;
+            if (m_surfacePreviewStopping) return;
+            if (!m_surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
+            if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
+                QTimer::singleShot(800, this, [this] {
+                    if (m_surfaceModeActive && !m_surfacePreviewBusy) SendSurfacePreview();
+                });
+                return;
+            }
+            if (m_surfacePreviewRestart) SendSurfacePreview();
+        });
+    const auto record = surface->GetRecord(actionId);
+    m_surfacePreviewRequestId = record.value(QStringLiteral("requestId")).toString().toULongLong();
+}
+void TestWindow::StopSurfacePreview(std::function<void()> onStopped)
+{
+    auto* surface = GetModule(QStringLiteral("Surface"));
+    if (!surface || m_surfacePreviewRequestId == 0 || m_surfacePreviewStopping) {
+        if (onStopped) onStopped();
+        return;
+    }
+    m_surfacePreviewStopping = true;
+    const auto requestId = m_surfacePreviewRequestId;
+    surface->SendAction(QStringLiteral("Stop"),
+        {{QStringLiteral("targetRequestId"), QString::number(requestId)}},
+        [this, onStopped](const QString&, const QJsonObject&) {
+            m_surfacePreviewStopping = false;
+            m_surfacePreviewBusy = false;
+            m_surfacePreviewRequestId = 0;
+            if (onStopped) onStopped();
+            if (m_surfaceModeActive && m_surfacePreviewRestart) SendSurfacePreview();
+        });
+}
+void TestWindow::ClearSurfacePreviewDisplay()
+{
+    if (auto* surface = GetModule(QStringLiteral("Surface")))
+        surface->SendAction(QStringLiteral("ClearPreview"), {});
+    m_surfacePreviewBusy = false;
+    m_surfacePreviewStopping = false;
+    m_surfacePreviewRequestId = 0;
 }
 void TestWindow::UpdateStopCommand()
 {

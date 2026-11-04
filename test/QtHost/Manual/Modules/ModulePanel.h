@@ -62,6 +62,8 @@ public:
         TestPolicy policy = TestPolicy::Change, bool exitTools = false);
     using Completion = std::function<void(const QString&, const QJsonObject&)>;
     std::uint64_t SendAction(const QString& name, const QJsonObject& params, Completion onComplete = {});
+    // 测试侧读取动作记录（含 admission 的 requestId），用于取消失败/在途预览。
+    QJsonObject GetRecord(std::uint64_t id) const { return m_context.records.GetRecord(id); }
     // 参数清单导出：json 保持既有结构，csv 由前端把参数对象扁平化为表格。
     bool ExportParameters(const QString& action, const QString& path, const QString& format);
     void SetComplete(std::uint64_t id, const QString& status, QJsonObject result = {});

@@ -1547,6 +1547,12 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
 
 bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
 {
+    // 取消所有在途预览，避免 ClearPreview 之后迟到的预览结果重新显示。
+    std::vector<std::uint64_t> pendingPreviews;
+    for (const auto& item : m_requests)
+        if (item.second.params.purpose == SurfaceTaskPurpose::Preview)
+            pendingPreviews.push_back(item.first);
+    for (const auto id : pendingPreviews) (void)m_service->StopRequest(id);
     { const std::lock_guard<std::mutex> lock(m_stateMutex); m_preview.reset(); }
     m_previewDisplay.reset();
     m_previewSource.reset(); m_previewViews.clear();

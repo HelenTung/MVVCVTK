@@ -15,6 +15,21 @@
 
 namespace {
 
+// 3D 网格保持原有银灰；只有 2D 切片截线用浅暖白高亮当前阈值，
+// 预览仍用黄色区分。正式网格颜色不随模式变化。
+constexpr double kFormalMeshRed = 0.78;
+constexpr double kFormalMeshGreen = 0.78;
+constexpr double kFormalMeshBlue = 0.79;
+constexpr double kFormalSliceRed = 1.0;
+constexpr double kFormalSliceGreen = 0.96;
+constexpr double kFormalSliceBlue = 0.75;
+constexpr double kPreviewMeshRed = 0.15;
+constexpr double kPreviewMeshGreen = 0.85;
+constexpr double kPreviewMeshBlue = 1.0;
+constexpr double kPreviewSliceRed = 1.0;
+constexpr double kPreviewSliceGreen = 1.0;
+constexpr double kPreviewSliceBlue = 0.0;
+
 bool SetNormalized(std::array<double, 3>& normal)
 {
     const double length = std::sqrt(
@@ -31,11 +46,15 @@ bool SetNormalized(std::array<double, 3>& normal)
 
 void SetActorStyle(vtkActor& actor, bool isSlice, bool isPreview)
 {
-    // 正式表面按 VGMAX 的银灰、不透明、带柔和明暗层次显示；切片截线保持纯白。
-    actor.GetProperty()->SetColor(isPreview ? 0.15 : isSlice ? 1.0 : 0.78,
-        isPreview ? 0.85 : isSlice ? 1.0 : 0.78, isPreview ? 1.0 : isSlice ? 1.0 : 0.79);
-    // 直接参考的稳定切片预览为黄色；正式轮廓仍为白色。
-    if (isPreview && isSlice) actor.GetProperty()->SetColor(1.0, 1.0, 0.0);
+    // 3D 网格保持银灰不变；2D 截线用浅暖白高亮阈值，预览线仍为黄色。
+    if (isPreview && isSlice)
+        actor.GetProperty()->SetColor(kPreviewSliceRed, kPreviewSliceGreen, kPreviewSliceBlue);
+    else if (isPreview)
+        actor.GetProperty()->SetColor(kPreviewMeshRed, kPreviewMeshGreen, kPreviewMeshBlue);
+    else if (isSlice)
+        actor.GetProperty()->SetColor(kFormalSliceRed, kFormalSliceGreen, kFormalSliceBlue);
+    else
+        actor.GetProperty()->SetColor(kFormalMeshRed, kFormalMeshGreen, kFormalMeshBlue);
     actor.GetProperty()->SetOpacity(isSlice ? 1.0 : isPreview ? 0.35 : 1.0);
     actor.GetProperty()->SetLighting(!isSlice && !isPreview);
     actor.GetProperty()->SetAmbient(0.30);

@@ -21,6 +21,7 @@
 #include <vector>
 #include <vtkGenericOpenGLRenderWindow.h>
 class QVTKOpenGLNativeWidget;
+class QTimer;
 class QAction;
 class QActionGroup;
 class QComboBox;
@@ -175,6 +176,14 @@ private:
     void QueueObserve();
     void NavigateTo(const QString& pageId);
     void SyncNavigation();
+    // 表面测定模式：进入异步预览当前阈值，离开停止在途预览并清理显示。
+    void EnterSurfaceMode();
+    void LeaveSurfaceMode();
+    void ConnectSurfacePreviewInputs();
+    void RequestSurfacePreview();
+    void SendSurfacePreview();
+    void StopSurfacePreview(std::function<void()> onStopped = {});
+    void ClearSurfacePreviewDisplay();
     PrototypePage* ActivePage() const;
     QWidget* GetPageWidget(const QString& pageId) const;
     void BuildTopBar();
@@ -380,5 +389,14 @@ private:
     int m_buildPhase=0;
     bool m_isClosing = false;
     QString m_failure;
+    // 表面测定模式与预览生命周期。
+    QString m_lastPageId;
+    bool m_surfaceModeActive = false;
+    bool m_surfacePreviewBusy = false;
+    bool m_surfacePreviewStopping = false;
+    bool m_surfacePreviewRestart = false;
+    bool m_surfacePreviewInputsConnected = false;
+    std::uint64_t m_surfacePreviewRequestId = 0;
+    QTimer* m_surfacePreviewDebounce = nullptr;
 };
 }
