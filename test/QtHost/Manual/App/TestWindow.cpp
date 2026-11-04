@@ -11742,17 +11742,21 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         panel->Observe();
         pump(200);
         note("CROP STATE " + QString::fromUtf8(QJsonDocument(panel->GetObservedState()).toJson(QJsonDocument::Compact)));
-        if (auto* widget = findChild<QTreeWidget*>("workbenchObjects")) {
+        bool dumped = false;
+        // 结果目录是 resultCatalog；sceneNodes 是场景对象树，分别核对目录标识与场景项。
+        for (const auto& name : {QStringLiteral("resultCatalog"), QStringLiteral("sceneNodes")}) {
+            auto* widget = findChild<QTreeWidget*>(name);
+            if (!widget) continue;
+            dumped = true;
             std::function<void(QTreeWidgetItem*, const QString&)> walk;
             walk = [&](QTreeWidgetItem* item, const QString& prefix) {
                 if (!item) return;
-                note(QString("CROP TREE %1%2").arg(prefix, item->text(0)));
+                note(QString("CROP TREE[%1] %2%3").arg(name, prefix, item->text(0)));
                 for (int index = 0; index < item->childCount(); ++index) walk(item->child(index), prefix + "  ");
             };
             for (int index = 0; index < widget->topLevelItemCount(); ++index) walk(widget->topLevelItem(index), "");
-        } else {
-            note("CROP TREE missing");
         }
+        if (!dumped) note("CROP TREE missing");
     };
     const auto shot = [&](const QString& name) {
         QCoreApplication::processEvents();
@@ -11823,16 +11827,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     waitUntil([&]() { return state()["isConfirmed"].toBool(); }, 600000);
     dumpState();
     shot("keep-confirmed");
-    // 增量：确认后改半径，必须在上一次已应用节点上追加，不能清空已有结果。
+    // 增量：确认后切换保留方式，必须在上一次已应用节点上追加，不能清空已有结果。
     mark("increment", "increment");
     const auto confirmedHead = state()["appliedHead"].toString();
-    if (auto* radius = findChild<QLineEdit*>("crop-radius")) {
-        const auto text = QString::number(radius->text().toDouble() * 0.8, 'g', 8);
-        radius->setText(text);
-        QMetaObject::invokeMethod(radius, "textEdited", Qt::DirectConnection, Q_ARG(QString, text));
-        QMetaObject::invokeMethod(radius, "editingFinished", Qt::DirectConnection);
-    }
-    waitPreview("increment", "Cylinder", 1);
+    click("crop-keep-RemoveInside");
+    waitPreview("increment", "Cylinder", 2);
     dumpState();
     {
         const auto value = state();
