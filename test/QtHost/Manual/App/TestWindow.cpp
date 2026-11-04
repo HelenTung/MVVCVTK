@@ -11947,11 +11947,34 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         default: return std::nullopt;
         }
     };
-    const auto changed=[](const RoiPrimitive& before,const RoiPrimitive& after){
-        return before.localToSource!=after.localToSource||before.origin!=after.origin||before.normal!=after.normal
-            ||before.radius!=after.radius||before.height!=after.height||before.depth!=after.depth
-            ||before.contours!=after.contours||before.path!=after.path;
+    // 几何断言只用 Host 返回的 double 值，按 double 精度比较，不用界面/日志格式化值。
+    const auto near=[](double first,double second){return std::abs(first-second)<=1e-12;};
+    const auto sameGeometry=[&](const RoiPrimitive& before,const RoiPrimitive& after){
+        for(std::size_t i=0;i<before.localToSource.size();++i)if(!near(before.localToSource[i],after.localToSource[i]))return false;
+        for(std::size_t i=0;i<before.sourceToView.size();++i)if(!near(before.sourceToView[i],after.sourceToView[i]))return false;
+        for(std::size_t i=0;i<before.viewToClip.size();++i)if(!near(before.viewToClip[i],after.viewToClip[i]))return false;
+        for(std::size_t i=0;i<before.origin.size();++i)if(!near(before.origin[i],after.origin[i]))return false;
+        for(std::size_t i=0;i<before.normal.size();++i)if(!near(before.normal[i],after.normal[i]))return false;
+        if(!near(before.radius,after.radius)||!near(before.height,after.height))return false;
+        for(std::size_t i=0;i<before.depth.size();++i)if(!near(before.depth[i],after.depth[i]))return false;
+        if(before.roundedRectangle.has_value()!=after.roundedRectangle.has_value())return false;
+        if(before.roundedRectangle){
+            for(std::size_t i=0;i<before.roundedRectangle->halfSize.size();++i)
+                if(!near(before.roundedRectangle->halfSize[i],after.roundedRectangle->halfSize[i]))return false;
+            if(!near(before.roundedRectangle->radius,after.roundedRectangle->radius))return false;
+        }
+        if(before.contours.size()!=after.contours.size())return false;
+        for(std::size_t ring=0;ring<before.contours.size();++ring){
+            if(before.contours[ring].size()!=after.contours[ring].size())return false;
+            for(std::size_t i=0;i<before.contours[ring].size();++i)
+                for(int k=0;k<2;++k)if(!near(before.contours[ring][i][k],after.contours[ring][i][k]))return false;
+        }
+        if(before.path.size()!=after.path.size())return false;
+        for(std::size_t i=0;i<before.path.size();++i)
+            for(int k=0;k<3;++k)if(!near(before.path[i][k],after.path[i][k]))return false;
+        return true;
     };
+    const auto changed=[&](const RoiPrimitive& before,const RoiPrimitive& after){return !sameGeometry(before,after);};
     const auto describe=[&](const RoiPrimitive& primitive){
         QString text=QString("shape=%1 origin=%2,%3,%4 radius=%5 height=%6 depth=%7,%8 matrix=%9,%10,%11,%12 contours=%13 path=%14")
             .arg(static_cast<int>(primitive.shape)).arg(primitive.origin[0],0,'g',8).arg(primitive.origin[1],0,'g',8)

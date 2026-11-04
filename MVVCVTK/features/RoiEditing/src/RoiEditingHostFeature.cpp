@@ -1874,6 +1874,7 @@ public:
     bool ApplyControlPoint(std::size_t index,const std::array<double,3>& point)
     {
         if(!m_controlDragActive || m_toolNodeIndex>=m_controlDragDefinition.nodes.size())return false;
+        // 控制点使用 double 源坐标直接写回；不经过界面显示值或日志格式化值。
         auto next=m_controlDragPrimitive;
         if(!MovePrimitiveControlPoint(next,index,point) || !GetPrimitiveFinite(next))return false;
         if((next.shape==RoiShape::Box || next.shape==RoiShape::Ellipsoid) && !GetMatrixValid(next.localToSource))return false;

@@ -265,6 +265,7 @@ public:
 
     Point SourcePosition(const Handle& handle) const
     {
+        // 世界坐标→源坐标全程 double；不读取界面显示值或日志格式化值。
         Point world{};
         if(handle.representation)handle.representation->GetWorldPosition(world.data());
         return MapPoint(worldToModel,world);
