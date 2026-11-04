@@ -18,6 +18,8 @@ struct SurfaceSeedAudit final {
     std::uint64_t classifiedNodeCount = 0;
     std::uint64_t uniformCellCount = 0;
     std::size_t budgetFallbackCount = 0;
+    // 本次 BuildMesh 实际用过的最大分类线程数（内部审计，仅测试侧读取）。
+    std::uint32_t maxClassificationThreadsUsed = 0;
 };
 
 struct SurfaceSeedGrid final
