@@ -63,6 +63,7 @@
 #include <QLocale>
 #include <QWheelEvent>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QMetaObject>
 #include <QMimeData>
@@ -1280,7 +1281,9 @@ void TestWindow::BuildSceneDock()
         auto values=patch;const auto objectId=values.take("$objectId").toString();
         if(module!="Data"&&module!="Roi"&&!objectId.isEmpty()){
             page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);
-            const auto expected=module=="Surface"?objectId.startsWith("surface-preview:")?state["previewRequestId"]:state["mesh"]:module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);
+            // 对象树把 surface-preview:<id> 改写为 published:<id>；按修订值区分预览与正式网格。
+            const auto preview=module=="Surface"?state["previewRequestId"].toString():QString();
+            const auto expected=module=="Surface"?(!preview.isEmpty()&&ref==preview?state["previewRequestId"]:state["mesh"]):module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);
             if(!expected.isUndefined()&&expected.toString()!=ref){ShowMessage("所选对象已经变化，请刷新目录后操作。");return;}
         }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||(action=="Visibility"&&patch.contains("isVisible"))){
@@ -1293,9 +1296,23 @@ void TestWindow::BuildSceneDock()
                 active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();
                 if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);
             }
-        }else if(module=="Surface"&&action=="SurfaceProperties"){
-            // 对象树通用兜底只填参数不执行；表面属性是只读界面动作，必须显式发送。
+        }else if(module=="Surface"&&(action=="SurfaceProperties"||action=="SamplePoints"||action=="OpenAlignment"
+            ||action=="CopyIsoToDisplay"||action=="CopyIsoToGap"||action=="CopyIsoToPart"||action=="Clear"||action=="ClearPreview")){
+            // 对象树通用兜底只填参数不执行；这些表面节点动作必须显式发送。
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            if(action=="OpenAlignment"){
+                // 节点参数记录与处理器同源的正式来源和网格；处理器仍以当前正式快照为准。
+                const auto state=page->GetObservedState();
+                const auto mesh=objectId.section(':',1);
+                const auto source=state["formalSource"].toString().isEmpty()?state["source"].toString():state["formalSource"].toString();
+                if(!source.isEmpty())params["source"]=source;
+                if(!mesh.isEmpty())params["mesh"]=mesh;
+            }
+            if(action=="Clear"||action=="ClearPreview"){
+                const auto title=action=="Clear"?QStringLiteral("清除正式表面"):QStringLiteral("清除表面预览");
+                const auto text=action=="Clear"?QStringLiteral("清除后将移除当前正式表面结果，是否继续？"):QStringLiteral("清除后将移除当前等值面预览，是否继续？");
+                if(QMessageBox::question(this,title,text,QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+            }
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
