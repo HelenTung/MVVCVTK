@@ -25,6 +25,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -79,6 +80,12 @@ public:
         m_preparedProduct = std::move(product);
         m_uploadedProduct.reset();
         m_uploadedIndexCount = 0;
+        if (!m_preparedProduct) {
+            // 切换到无索引的快照/非等值面几何：丢弃尚未投递的旧产品，
+            // 避免重投把旧索引重新绑定到新几何上。
+            m_queuedProduct.reset();
+            m_preparedUpload.reset();
+        }
         // 几何内容变化由稳定输入对象的 MTime 驱动 VBO 更新；不在这里
         // Modified()，否则会触发 UpdateShaders 的无谓重建。
     }
@@ -108,6 +115,13 @@ public:
             MarkFallback("context unavailable");
             return false;
         }
+        // 同一产品已在等待队列重投：保留已 take 的索引与 keepAlive，
+        // 重复提交不应把它替换掉后再次 take（那会退化为 Native）。
+        if (m_preparedUpload && m_preparedUpload->product == product) {
+            return true;
+        }
+        // 新提交取代尚未成功投递的旧 prepared；旧的索引 keepAlive 随之释放。
+        m_preparedUpload.reset();
         m_queuedProduct = std::move(product);
         return true;
     }
@@ -128,11 +142,15 @@ public:
     }
     void ReleaseGraphicsResources(vtkWindow* window) override
     {
-        // 上下文释放前有界等待在途 fence；超时则保留 B 组 GL 对象直到析构，
-        // 避免后台线程仍在写时主线程先释放同名 buffer。
+        // 上下文释放前有界等待在途 fence；超时则保留真正在途的那一组
+        // （targetSet，可能是 A 组）直到析构，避免后台线程仍在写时主线程
+        // 先释放同名 buffer。移动前必须先把 helper 的 IBO 裸指针归还
+        // VTK 的 A 组，否则 Reset 找不到自有索引对象，基类会 Delete 仍在
+        // 使用的裸指针。
+        const int inFlightSet = m_pending ? m_pending->targetSet : -1;
         if (!WaitPendingFence(100)) {
-            m_orphanedSets.push_back(std::move(m_sets[1]));
-            m_sets[1] = BufferSet{};
+            RestoreNativeIndexPointer();
+            OrphanTargetSet(inFlightSet);
         }
         ResetSharedUpload();
         this->Superclass::ReleaseGraphicsResources(window);
@@ -155,9 +173,9 @@ protected:
     {
         this->Superclass::UpdateShaders(cellBO, renderer, actor);
         // 着色器重建会按 VTK 的 VBO 组重新装配 VAO；若当前显示的是
-        // 第二组缓冲，必须在同一次绘制前重新绑定。
-        if (m_customInitialized && !m_fallback && m_activeSet == 1) {
-            BindUploadSet(cellBO);
+        // 共享上传接管的那一组（A 或 B），必须在同一次绘制前重新绑定。
+        if (m_customInitialized && !m_fallback) {
+            BindUploadSet(cellBO, m_activeSet);
         }
     }
     void BuildIBO(vtkRenderer* renderer, vtkActor* actor, vtkPolyData* surface) override
@@ -238,7 +256,16 @@ private:
         std::shared_ptr<SharedUploadContext::Fence> fence;
         std::shared_ptr<const IsoSurfaceProduct> product;
         std::size_t indexCount = 0;
+        int targetSet = 0;
         std::chrono::steady_clock::time_point start;
+    };
+    // 队列满时已备好的上传：索引已 take，必须保留到提交成功或明确回退，
+    // 否则重投时 triangleIndices 已被消耗，只能退化为 Native。
+    struct PreparedUpload final {
+        std::shared_ptr<const IsoSurfaceProduct> product;
+        std::vector<SharedUploadContext::BufferUpload> uploads;
+        std::size_t indexCount = 0;
+        int targetSet = 0;
     };
     enum class UploadResult {
         Submitted,
@@ -259,11 +286,15 @@ private:
     {
         // helper 的 IBO 是裸指针且只在 ReleaseGraphicsResources/析构时 Delete；
         // 在交给基类前先把指针换回 VTK 自己的 A 组，避免双重释放。
-        if (m_sets[1].ownedIndex
-            && this->Primitives[PrimitiveTris].IBO == m_sets[1].ownedIndex.Get()) {
-            this->Primitives[PrimitiveTris].IBO = m_aIndex;
+        auto& ibo = this->Primitives[PrimitiveTris].IBO;
+        for (const auto& set : m_sets) {
+            if (set.ownedIndex && ibo == set.ownedIndex.Get()) {
+                ibo = m_aIndex;
+                break;
+            }
         }
         m_pending.reset();
+        m_preparedUpload.reset();
         m_queuedProduct.reset();
         for (auto& set : m_sets) {
             ReleaseIndexResources(set);
@@ -272,6 +303,11 @@ private:
         m_aIndex = nullptr;
         m_customInitialized = false;
         m_activeSet = 0;
+        m_pendingFrames = 0;
+        // 缓冲已随上下文释放，旧的“已上传产品”状态不再成立。
+        m_uploadedProduct.reset();
+        m_uploadedIndexCount = 0;
+        m_isUsingPreparedIndices = false;
         m_uploadContextIdentity = nullptr;
         m_uploadContextCreationTime = 0;
     }
@@ -280,10 +316,17 @@ private:
     {
         (void)reason;
         if (m_fallback) return;
+        // 进入永久回退前有界等待在途 fence；超时说明后台可能仍在写目标组，
+        // 该组必须保留到析构，不能随策略状态一起释放。
+        const int inFlightSet = m_pending ? m_pending->targetSet : -1;
+        const bool isDrained = WaitPendingFence(100);
         m_fallback = true;
         RestoreNativeIndexPointer();
+        if (!isDrained) OrphanTargetSet(inFlightSet);
         m_customInitialized = false;
         m_pending.reset();
+        m_pendingFrames = 0;
+        m_preparedUpload.reset();
         m_queuedProduct.reset();
     }
 
@@ -298,9 +341,9 @@ private:
         }
     }
 
-    // 渲染窗口/上下文被重绑或重建：旧 A 组随旧上下文失效，B 组可能仍有
+    // 渲染窗口/上下文被重绑或重建：旧 A 组随旧上下文失效，在途目标组可能仍有
     // 后台写入。此处只做有界等待并永久回退，不再复用旧缓冲；若等待超时，
-    // B 组对象保留到策略析构，避免后台写入已被释放的 buffer 名称。
+    // 目标组对象保留到策略析构，避免后台写入已被释放的 buffer 名称。
     void CheckSharedUploadContext(vtkRenderer* renderer)
     {
         if (!m_customInitialized || m_fallback) return;
@@ -317,17 +360,19 @@ private:
     void AbandonSharedUpload(const char* reason)
     {
         (void)reason;
+        const int inFlightSet = m_pending ? m_pending->targetSet : -1;
         const bool isDrained = WaitPendingFence(100);
         m_fallback = true;
         RestoreNativeIndexPointer();
         m_aIndex = nullptr;
+        // 超时未能排空时只保留在途目标组；另一组没有后台写入，可立即释放。
+        if (!isDrained) OrphanTargetSet(inFlightSet);
         m_sets[0] = BufferSet{};
-        if (isDrained) {
-            // 后台已结束，可安全丢弃 B 组；否则保留到析构（见上）。
-            m_sets[1] = BufferSet{};
-        }
+        m_sets[1] = BufferSet{};
         m_customInitialized = false;
         m_pending.reset();
+        m_pendingFrames = 0;
+        m_preparedUpload.reset();
         m_queuedProduct.reset();
         m_uploadContextIdentity = nullptr;
         m_uploadContextCreationTime = 0;
@@ -335,10 +380,10 @@ private:
 
     void RestoreNativeIndexPointer()
     {
-        if (m_activeSet == 1 && m_aIndex) {
+        if (m_aIndex) {
             this->Primitives[PrimitiveTris].IBO = m_aIndex;
-            m_activeSet = 0;
         }
+        m_activeSet = 0;
     }
 
     // 当前产品无法由共享上下文表达时，仅本次提交回退到 VTK 主线程上传。
@@ -347,6 +392,7 @@ private:
         RestoreNativeIndexPointer();
         m_customInitialized = false;
         m_pending.reset();
+        m_preparedUpload.reset();
     }
 
     bool EnsureCapacity(
@@ -376,14 +422,82 @@ private:
                    vtkOpenGLBufferObject::ElementArrayBuffer);
     }
 
-    UploadResult SubmitProduct(
+    // fence 未排空时，把后台可能仍在写的这一组移到孤儿列表，策略其余状态
+    // 照常清理。只有自有对象才需要（也才能）这样保留；VTK 自有的 A 组由
+    // VTK 自己释放，不能在这里接管。
+    void OrphanTargetSet(int setIndex)
+    {
+        if (setIndex < 0 || setIndex >= 2) return;
+        BufferSet& set = m_sets[setIndex];
+        if (!set.ownedVertex && !set.ownedNormal && !set.ownedIndex) return;
+        m_orphanedSets.push_back(std::move(set));
+        set = BufferSet{};
+    }
+
+    // 后台写入目标必须是自有 GL 对象：A 组初始是 VTK 的缓冲，上下文释放
+    // 超时时无法单独保留它。首次把 A 组作为上传目标前换成自有对象；
+    // 之后两组都由策略持有，可安全双缓冲切换。
+    bool EnsureOwnedTarget(
+        BufferSet& set,
+        unsigned int tuples,
+        std::size_t vertexBytes,
+        std::size_t normalBytes,
+        std::size_t indexBytes)
+    {
+        if (set.ownedVertex && set.ownedNormal && set.ownedIndex) {
+            return EnsureCapacity(set, vertexBytes, normalBytes, indexBytes);
+        }
+        const std::size_t vertexCapacity =
+            vertexBytes + vertexBytes / 2;
+        const std::size_t normalCapacity =
+            normalBytes + normalBytes / 2;
+        const std::size_t indexCapacity =
+            indexBytes + indexBytes / 2;
+        auto ownedVertex = vtkSmartPointer<IsoSurfaceUploadVbo>::New();
+        auto ownedNormal = vtkSmartPointer<IsoSurfaceUploadVbo>::New();
+        auto ownedIndex = vtkSmartPointer<vtkOpenGLIndexBufferObject>::New();
+        ownedVertex->Configure(tuples, 3, 12, VTK_FLOAT);
+        ownedNormal->Configure(tuples, 3, 12, VTK_FLOAT);
+        if (!ownedVertex->GenerateBuffer(
+                vtkOpenGLBufferObject::ArrayBuffer)
+            || !ownedVertex->Allocate(vertexCapacity,
+                vtkOpenGLBufferObject::ArrayBuffer,
+                vtkOpenGLBufferObject::DynamicDraw)
+            || !ownedNormal->GenerateBuffer(
+                vtkOpenGLBufferObject::ArrayBuffer)
+            || !ownedNormal->Allocate(normalCapacity,
+                vtkOpenGLBufferObject::ArrayBuffer,
+                vtkOpenGLBufferObject::DynamicDraw)
+            || !ownedIndex->GenerateBuffer(
+                vtkOpenGLBufferObject::ElementArrayBuffer)
+            || !ownedIndex->Allocate(indexCapacity,
+                vtkOpenGLBufferObject::ElementArrayBuffer,
+                vtkOpenGLBufferObject::DynamicDraw)) {
+            return false;
+        }
+        set.ownedVertex = ownedVertex;
+        set.ownedNormal = ownedNormal;
+        set.ownedIndex = ownedIndex;
+        set.vertexObject = ownedVertex.Get();
+        set.normalObject = ownedNormal.Get();
+        set.indexObject = ownedIndex.Get();
+        set.vertex = static_cast<std::uint32_t>(ownedVertex->GetHandle());
+        set.normal = static_cast<std::uint32_t>(ownedNormal->GetHandle());
+        set.index = static_cast<std::uint32_t>(ownedIndex->GetHandle());
+        set.vertexCapacity = vertexCapacity;
+        set.normalCapacity = normalCapacity;
+        set.indexCapacity = indexCapacity;
+        return true;
+    }
+
+    std::optional<PreparedUpload> PrepareUpload(
         const std::shared_ptr<const IsoSurfaceProduct>& product)
     {
         if (!product || !product->surface
             || product->surface->GetNumberOfPolys() <= 0
             || !product->surface->GetPoints()
             || !product->surface->GetPointData()) {
-            return UploadResult::Native;
+            return std::nullopt;
         }
         vtkDataArray* points = product->surface->GetPoints()->GetData();
         vtkDataArray* normals = product->surface->GetPointData()->GetNormals();
@@ -395,30 +509,30 @@ private:
             || points->GetNumberOfComponents() != 3
             || normals->GetNumberOfComponents() != 3
             || points->GetNumberOfTuples() != normals->GetNumberOfTuples()) {
-            return UploadResult::Native;
+            return std::nullopt;
         }
-        auto values = product->triangleIndices
-            ? product->triangleIndices->TakeIndices()
-            : nullptr;
-        if (!values || values->empty()) return UploadResult::Native;
-
-        const std::size_t indexCount = values->size();
+        // 只有容量检查通过后才 take 索引；此后 PreparedUpload 持有其
+        // keepAlive，队列满重投不会再次 take。
+        const int setIndex = 1 - m_activeSet;
+        BufferSet& set = m_sets[setIndex];
         const std::size_t vertexBytes =
             static_cast<std::size_t>(points->GetNumberOfTuples()) * 3u
             * sizeof(float);
         const std::size_t normalBytes =
             static_cast<std::size_t>(normals->GetNumberOfTuples()) * 3u
             * sizeof(float);
-        const std::size_t indexBytes =
-            indexCount * sizeof(unsigned int);
-
-        const int setIndex = 1 - m_activeSet;
-        BufferSet& set = m_sets[setIndex];
-        if (!set.vertexObject || !set.normalObject || !set.indexObject
-            || !EnsureCapacity(set, vertexBytes, normalBytes, indexBytes)) {
-            return UploadResult::Native;
+        const std::size_t indexBytes = product->triangleIndices
+            ? product->triangleIndices->GetExpectedBytes() : 0;
+        if (indexBytes == 0
+            || !EnsureOwnedTarget(set,
+                static_cast<unsigned int>(points->GetNumberOfTuples()),
+                vertexBytes, normalBytes, indexBytes)) {
+            return std::nullopt;
         }
+        auto values = product->triangleIndices->TakeIndices();
+        if (!values || values->empty()) return std::nullopt;
 
+        const std::size_t indexCount = values->size();
         const std::shared_ptr<const void> pointKeep(product,
             static_cast<const void*>(points->GetVoidPointer(0)));
         const std::shared_ptr<const void> normalKeep(product,
@@ -432,11 +546,25 @@ private:
         uploads.push_back({ SharedUploadContext::BufferKind::Vertex,
             set.normal, 0, normalKeep.get(), normalBytes, normalKeep });
         uploads.push_back({ SharedUploadContext::BufferKind::Index,
-            set.index, 0, indexKeep.get(), indexBytes, indexKeep });
+            set.index, 0, indexKeep.get(), indexCount * sizeof(unsigned int),
+            indexKeep });
 
+        PreparedUpload prepared;
+        prepared.product = product;
+        prepared.uploads = std::move(uploads);
+        prepared.indexCount = indexCount;
+        prepared.targetSet = setIndex;
+        return prepared;
+    }
+
+    UploadResult SubmitPrepared(PreparedUpload& prepared)
+    {
+        // Submit 按值接收：复制一份尝试，队列满时保留 prepared 供下一帧重投。
+        std::vector<SharedUploadContext::BufferUpload> attempt =
+            prepared.uploads;
         std::shared_ptr<SharedUploadContext::Fence> fence;
         try {
-            fence = m_uploadContext->Submit(std::move(uploads));
+            fence = m_uploadContext->Submit(std::move(attempt));
         }
         catch (...) {
             MarkFallback("Submit threw");
@@ -454,11 +582,12 @@ private:
                 MarkFallback("Submit rejected");
                 return UploadResult::Native;
             }
-            // 队列满属于临时拒绝：保留最新产品，下一帧重投。
+            // 队列满属于临时拒绝：保留已备好的上传（含索引 keepAlive）下一帧重投。
             return UploadResult::Retry;
         }
-        m_pending = PendingUpload{ std::move(fence), product,
-            indexCount, std::chrono::steady_clock::now() };
+        m_pending = PendingUpload{ std::move(fence), prepared.product,
+            prepared.indexCount, prepared.targetSet,
+            std::chrono::steady_clock::now() };
         return UploadResult::Submitted;
     }
 
@@ -488,12 +617,32 @@ private:
             CommitPendingUpload();
             return;
         }
+        // 队列满的保留项优先重投；不重新 take 索引。先移出成员再提交：
+        // SubmitPrepared 内部的 MarkFallback 会清空成员，保留本地副本可避免
+        // 悬空引用，并能在 Retry 时原样放回。
+        if (m_preparedUpload) {
+            PreparedUpload prepared = std::move(*m_preparedUpload);
+            m_preparedUpload.reset();
+            const UploadResult result = SubmitPrepared(prepared);
+            if (result == UploadResult::Retry) {
+                m_preparedUpload = std::move(prepared);
+            }
+            else if (result == UploadResult::Native) {
+                UseNativeForCommit();
+            }
+            return;
+        }
         if (!m_queuedProduct) return;
         auto product = std::move(m_queuedProduct);
         m_queuedProduct.reset();
-        const UploadResult result = SubmitProduct(product);
+        auto prepared = PrepareUpload(product);
+        if (!prepared) {
+            UseNativeForCommit();
+            return;
+        }
+        const UploadResult result = SubmitPrepared(*prepared);
         if (result == UploadResult::Retry) {
-            m_queuedProduct = std::move(product);
+            m_preparedUpload = std::move(prepared);
         }
         else if (result == UploadResult::Native) {
             UseNativeForCommit();
@@ -503,8 +652,14 @@ private:
     void CommitPendingUpload()
     {
         if (!m_pending) return;
-        const int setIndex = 1 - m_activeSet;
-        SetActiveSet(setIndex, m_pending->indexCount);
+        if (m_preparedProduct != m_pending->product) {
+            // 提交后输入已切换：旧产品的 fence 结果不得再改当前显示，
+            // 下一份提交会覆盖同一目标组。
+            m_pending.reset();
+            m_pendingFrames = 0;
+            return;
+        }
+        SetActiveSet(m_pending->targetSet, m_pending->indexCount);
         m_uploadedProduct = m_pending->product;
         m_uploadedIndexCount = m_pending->indexCount;
         m_isUsingPreparedIndices = true;
@@ -516,14 +671,13 @@ private:
     {
         BufferSet& set = m_sets[setIndex];
         auto& cellBO = this->Primitives[PrimitiveTris];
-        if (setIndex == 0) {
-            if (m_aIndex) cellBO.IBO = m_aIndex;
-            m_activeSet = 0;
+        if (set.ownedIndex) {
+            cellBO.IBO = set.ownedIndex.Get();
         }
-        else {
-            if (set.ownedIndex) cellBO.IBO = set.ownedIndex.Get();
-            m_activeSet = 1;
+        else if (m_aIndex) {
+            cellBO.IBO = m_aIndex;
         }
+        m_activeSet = setIndex;
         if (cellBO.IBO) cellBO.IBO->IndexCount = indexCount;
         for (int primitive = PrimitiveStart; primitive < PrimitiveEnd;
              ++primitive) {
@@ -531,20 +685,13 @@ private:
                 this->Primitives[primitive].IBO->IndexCount = 0;
             }
         }
-        if (!cellBO.Program || !cellBO.VAO || !this->GetVBOs()) return;
-        if (setIndex == 0) {
-            cellBO.VAO->Bind();
-            this->GetVBOs()->AddAllAttributesToVAO(cellBO.Program, cellBO.VAO);
-            cellBO.VAO->Release();
-        }
-        else {
-            BindUploadSet(cellBO);
-        }
+        if (!cellBO.Program || !cellBO.VAO) return;
+        BindUploadSet(cellBO, setIndex);
     }
 
-    void BindUploadSet(vtkOpenGLHelper& cellBO)
+    void BindUploadSet(vtkOpenGLHelper& cellBO, int setIndex)
     {
-        BufferSet& set = m_sets[1];
+        BufferSet& set = m_sets[setIndex];
         if (!cellBO.Program || !cellBO.VAO
             || !set.ownedVertex || !set.ownedNormal) {
             return;
@@ -672,12 +819,13 @@ private:
 
     std::shared_ptr<SharedUploadContext> m_uploadContext;
     BufferSet m_sets[2];
-    // 上下文重绑/释放时若 fence 未能排空，保留旧 B 组直到析构。
+    // 上下文重绑/释放时若 fence 未能排空，保留在途目标组直到析构。
     std::vector<BufferSet> m_orphanedSets;
     vtkOpenGLRenderWindow* m_uploadContextIdentity = nullptr;
     vtkMTimeType m_uploadContextCreationTime = 0;
     vtkOpenGLIndexBufferObject* m_aIndex = nullptr;
     std::shared_ptr<const IsoSurfaceProduct> m_queuedProduct;
+    std::optional<PreparedUpload> m_preparedUpload;
     PendingUpload m_pending;
     int m_activeSet = 0;
     int m_pendingFrames = 0;

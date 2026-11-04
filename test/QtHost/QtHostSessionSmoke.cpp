@@ -5,6 +5,7 @@
 #include "Host/HostFeature.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
+#include "Render/Contracts/SharedUploadContext.h"
 #include "App/AppState.h"
 #include "App/AppStateEvents.h"
 #include "App/Services/FeatureViewService.h"
@@ -691,6 +692,95 @@ bool BuildTickStopTest()
     // Start 中的第一个 tick 停止会话，不能继续启用输入或访问已释放的帧协调器。
     return !session.Start() && wasStopped && session.GetIsStopped()
         && feature->detachCount == 1 && session.Stop();
+}
+
+class SharedUploadStopProbe final : public SharedUploadContext {
+public:
+    bool IsAvailable() const override { return !stopped; }
+    bool Start() override { return !stopped; }
+    std::shared_ptr<Fence> Submit(std::vector<BufferUpload>) override
+    {
+        return nullptr;
+    }
+    void Stop() override
+    {
+        ++stops;
+        stopped = true;
+    }
+
+    bool stopped = false;
+    int stops = 0;
+};
+
+bool BuildSharedUploadProviderLifecycleTest()
+{
+    const char* viewId = "shared-upload-provider";
+    const auto makeWindow = []() {
+        auto window = vtkSmartPointer<RenderProbeWindow>::New();
+        auto interactor = vtkSmartPointer<RenderProbeInteractor>::New();
+        window->SetInteractor(interactor);
+        interactor->SetRenderWindow(window);
+        return window;
+    };
+
+    HostRenderViewConfig view;
+    view.id = viewId;
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = makeWindow();
+    HostSessionConfig config;
+    config.renderViews = { view };
+    VtkAppHostSession session(std::move(config));
+
+    auto first = std::make_shared<SharedUploadStopProbe>();
+    const bool isFirstAttached =
+        AttachSharedUploadContext(session, viewId, first);
+    const bool isBuilt = isFirstAttached && session.BuildSession();
+    const bool isStopped = isBuilt && session.Stop();
+    const bool isProviderStopped = first->stops == 1 && !first->IsAvailable();
+
+    // 契约：Stop 可重复；重复 Stop 不得再次触达 provider。
+    const bool isRepeatedStop =
+        isStopped && session.Stop() && first->stops == 1;
+
+    // 成功 Stop 后同一 viewId 可重新注入；新的 provider 必须参与下一轮 Stop，
+    // 证明旧的 stopped 标记已清除。
+    auto second = std::make_shared<SharedUploadStopProbe>();
+    const bool isSecondAttached = isRepeatedStop
+        && AttachSharedUploadContext(session, viewId, second);
+    const bool isRebuilt = isSecondAttached && session.BuildSession();
+    const bool isSecondStopped = isRebuilt && session.Stop()
+        && second->stops == 1 && first->stops == 1;
+
+    // 失败重建回滚也必须清空 provider 与停止标记：同一 viewId 允许重新注入
+    // 并重试；重试失败同样只停止新 provider，会话仍可干净停止。
+    HostRenderViewConfig duplicateA;
+    duplicateA.id = "shared-upload-duplicate";
+    duplicateA.role = HostRenderViewRole::Primary3D;
+    duplicateA.renderWindow = makeWindow();
+    HostRenderViewConfig duplicateB = duplicateA;
+    duplicateB.renderWindow = makeWindow();
+    HostSessionConfig failingConfig;
+    failingConfig.renderViews = { duplicateA, duplicateB };
+    VtkAppHostSession failing(std::move(failingConfig));
+
+    auto third = std::make_shared<SharedUploadStopProbe>();
+    const bool isThirdAttached =
+        AttachSharedUploadContext(failing, duplicateA.id, third);
+    const bool isBadBuildRejected = !failing.BuildSession();
+    const bool isRollbackStopped = third->stops == 1;
+    auto fourth = std::make_shared<SharedUploadStopProbe>();
+    const bool isRetryAttachAccepted =
+        AttachSharedUploadContext(failing, duplicateA.id, fourth);
+    const bool isRetryRejectedAgain = !failing.BuildSession();
+    const bool isRetryStoppedOnce = fourth->stops == 1 && third->stops == 1;
+    const bool isFailingSessionStopped =
+        failing.GetIsStopped() && failing.Stop();
+
+    return isFirstAttached && isBuilt && isStopped && isProviderStopped
+        && isRepeatedStop && isSecondAttached && isRebuilt && isSecondStopped
+        && isThirdAttached && isBadBuildRejected && isRollbackStopped
+        && isRetryAttachAccepted && isRetryRejectedAgain && isRetryStoppedOnce
+        && isFailingSessionStopped;
 }
 
 bool BuildSessionInputEndpointTest()
@@ -4264,6 +4354,11 @@ int main(int argc, char* argv[])
         std::cerr
             << "FAIL: Session input endpoint lifecycle or Feature routing changed\n";
         return 19;
+    }
+    if (!BuildSharedUploadProviderLifecycleTest()) {
+        std::cerr
+            << "FAIL: Shared upload provider Stop/reattach contract regressed\n";
+        return 20;
     }
     if (!BuildStyleQualityTest()) {
         std::cerr

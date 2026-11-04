@@ -43,7 +43,7 @@ public:
     virtual ~SharedUploadContext() = default;
 
     // const 且线程安全（实现使用原子标志）。
-    // Start 成功前必须返回 false；Start 失败或进入永久回退后保持 false。
+    // Start 成功前必须返回 false；Start 失败、永久回退或 Stop 返回后恒为 false。
     virtual bool IsAvailable() const = 0;
 
     // 只在宿主 GL owner 线程、目标上下文已创建且 current 时由宿主调用一次；
@@ -63,6 +63,7 @@ public:
     // 只在宿主 GL owner 线程调用；必须有界、不得死锁，并排空所有已提交任务
     // （含已超时放弃的 fence）。返回后不得再有后台线程触碰 session 或产品数据；
     // 之后宿主才能销毁共享上下文/线程。这是宿主实现的责任。实现不得抛异常。
+    // 可重复调用：重复 Stop 不得死锁或抛异常；Stop 返回后 IsAvailable() 恒为 false。
     virtual void Stop() = 0;
 };
 
@@ -74,7 +75,8 @@ class VtkAppHostSession;
 // GL 上下文处于同一 share group；多 3D 视图需各自 Attach，或由宿主显式把它们的
 // 上下文放入同一 share group 后共享同一 provider。
 // - BuildSession 之后调用返回 false；
-// - 同一 viewId 重复调用返回 false；
+// - 同一 viewId 重复调用返回 false（会话成功 Stop 后允许重新注入）；
+// - 会话成功 Stop 或构建回滚完成后清空 provider，重试需重新 Attach；
 // - 失败不改变会话现状（核心保持当前主线程上传路径）。
 bool AttachSharedUploadContext(
     VtkAppHostSession& session,

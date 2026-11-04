@@ -445,6 +445,9 @@ bool VtkAppHostSession::Impl::BuildSession()
             return false;
         }
         imageReadRuntime.reset();
+        // 回滚已完整完成，旧 provider 不再属于本会话；重试需宿主重新 Attach。
+        sharedUploadContexts.clear();
+        stoppedSharedUploads.clear();
         core = {};
         isBuilt = false;
         isStarted = false;

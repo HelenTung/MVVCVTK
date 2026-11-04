@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -2809,19 +2810,41 @@ public:
 
 class UploadContextProbe final : public SharedUploadContext {
 public:
-    bool IsAvailable() const override { return available; }
-    bool Start() override { return available; }
-    std::shared_ptr<Fence> Submit(std::vector<BufferUpload>) override
+    bool IsAvailable() const override { return available && !stopped; }
+    bool Start() override { return available && !stopped; }
+    std::shared_ptr<Fence> Submit(std::vector<BufferUpload> uploads) override
     {
         ++submits;
+        for (const auto& upload : uploads) {
+            if (upload.kind == BufferKind::Index) {
+                lastIndexHandle = upload.handle;
+                lastIndexData = upload.data;
+                lastIndexSize = upload.size;
+            }
+        }
+        if (rejectSubmits > 0) {
+            --rejectSubmits;
+            ++rejectedSubmits;
+            return nullptr;
+        }
         lastFence = std::make_shared<UploadFenceProbe>();
         return lastFence;
     }
-    void Stop() override { ++stops; }
+    void Stop() override
+    {
+        ++stops;
+        stopped = true;
+    }
 
     bool available = true;
+    bool stopped = false;
     int submits = 0;
+    int rejectSubmits = 0;
+    int rejectedSubmits = 0;
     int stops = 0;
+    std::uint32_t lastIndexHandle = 0;
+    const void* lastIndexData = nullptr;
+    std::size_t lastIndexSize = 0;
     std::shared_ptr<UploadFenceProbe> lastFence;
 };
 
@@ -2910,6 +2933,177 @@ int GetSharedUploadContextFailCount()
     return failures;
 }
 
+int GetSharedUploadRetryFailCount()
+{
+    int failures = 0;
+    auto image = BuildIsoImage();
+    const auto request1 = GetIsoRequest(image, 1, VolumeQuality::Ultra, 0.0);
+    const auto request2 = GetIsoRequest(image, 2, VolumeQuality::Ultra, 0.5);
+    const auto request3 = GetIsoRequest(image, 3, VolumeQuality::Ultra, 0.8);
+    const auto product1 = IsoSurfaceProductBuilder().BuildProduct(
+        request1, RenderTaskToken{}).product;
+    const auto product2 = IsoSurfaceProductBuilder().BuildProduct(
+        request2, RenderTaskToken{}).product;
+    const auto product3 = IsoSurfaceProductBuilder().BuildProduct(
+        request3, RenderTaskToken{}).product;
+    if (!product1 || !product2 || !product3) {
+        return GetCaseResult(false,
+            "Shared upload retry fixture builds three iso products") ? 0 : 1;
+    }
+
+    auto lane = std::make_shared<ManualRenderLane>();
+    auto resources = std::make_shared<RenderResourceCoordinator>(
+        [lane](RenderLaneWork work) { return lane->Start(std::move(work)); });
+    auto provider = std::make_shared<UploadContextProbe>();
+    auto services = std::make_shared<RenderStrategyServices>();
+    services->resources = resources;
+    services->uploadContext = provider;
+    IsoSurfaceStrategy strategy(services);
+    RenderParams params;
+    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoValue = 0.0;
+    const auto commit = [&](const IsoSurfaceBuildRequest& request,
+                            const std::shared_ptr<const IsoSurfaceProduct>& product) {
+        return resources->SetIsoSurfaceProduct(request.key, product)
+            && strategy.SetRenderInputStamp(request.key.inputStamp)
+            && strategy.SetVisualState(params,
+                UpdateFlags::Quality | UpdateFlags::IsoValue)
+            && strategy.SetInputData(image, nullptr)
+            && strategy.SetProductCommit();
+    };
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetSize(64, 64);
+    window->SetMultiSamples(0);
+    window->AddRenderer(renderer);
+    bool valid = commit(request1, product1);
+    strategy.AttachRenderer(renderer);
+    renderer->GetActiveCamera()->SetPosition(20, 18, 22);
+    renderer->ResetCamera();
+    window->Render();
+    window->Render();
+    const int submitsAfterInit = provider->submits;
+
+    params.isoValue = 0.5;
+    valid = commit(request2, product2) && valid;
+    // 队列满：第一次 Submit 返回 nullptr，但索引已被 take，必须保留重投。
+    provider->rejectSubmits = 1;
+    window->Render();
+    const bool isRejected = provider->submits == submitsAfterInit + 1
+        && provider->rejectedSubmits == 1;
+    const auto rejectedData = provider->lastIndexData;
+    const auto rejectedSize = provider->lastIndexSize;
+    window->Render();
+    const bool isRetried = provider->submits == submitsAfterInit + 2
+        && provider->lastIndexData == rejectedData
+        && provider->lastIndexSize == rejectedSize;
+    auto* retryFence = provider->lastFence.get();
+    const bool isPendingAfterRetry = retryFence != nullptr;
+    if (retryFence) retryFence->signaled = true;
+    window->Render();
+    params.isoValue = 0.8;
+    valid = commit(request3, product3) && valid;
+    window->Render();
+    const bool isStillShared = provider->submits == submitsAfterInit + 3;
+    failures += GetCaseResult(valid && isRejected && isRetried
+            && isPendingAfterRetry && isStillShared,
+        "Shared upload retries a queue-full submit with the retained index buffer") ? 0 : 1;
+    return failures;
+}
+
+int GetSharedUploadInFlightReleaseFailCount()
+{
+    int failures = 0;
+    auto image = BuildIsoImage();
+    const auto request1 = GetIsoRequest(image, 1, VolumeQuality::Ultra, 0.0);
+    const auto request2 = GetIsoRequest(image, 2, VolumeQuality::Ultra, 0.5);
+    const auto request3 = GetIsoRequest(image, 3, VolumeQuality::Ultra, 0.8);
+    const auto request4 = GetIsoRequest(image, 4, VolumeQuality::Ultra, 0.2);
+    const auto product1 = IsoSurfaceProductBuilder().BuildProduct(
+        request1, RenderTaskToken{}).product;
+    const auto product2 = IsoSurfaceProductBuilder().BuildProduct(
+        request2, RenderTaskToken{}).product;
+    const auto product3 = IsoSurfaceProductBuilder().BuildProduct(
+        request3, RenderTaskToken{}).product;
+    const auto product4 = IsoSurfaceProductBuilder().BuildProduct(
+        request4, RenderTaskToken{}).product;
+    if (!product1 || !product2 || !product3 || !product4) {
+        return GetCaseResult(false,
+            "Shared upload in-flight release fixture builds four iso products") ? 0 : 1;
+    }
+
+    auto lane = std::make_shared<ManualRenderLane>();
+    auto resources = std::make_shared<RenderResourceCoordinator>(
+        [lane](RenderLaneWork work) { return lane->Start(std::move(work)); });
+    auto provider = std::make_shared<UploadContextProbe>();
+    auto services = std::make_shared<RenderStrategyServices>();
+    services->resources = resources;
+    services->uploadContext = provider;
+    IsoSurfaceStrategy strategy(services);
+    RenderParams params;
+    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoValue = 0.0;
+    const auto commit = [&](const IsoSurfaceBuildRequest& request,
+                            const std::shared_ptr<const IsoSurfaceProduct>& product) {
+        return resources->SetIsoSurfaceProduct(request.key, product)
+            && strategy.SetRenderInputStamp(request.key.inputStamp)
+            && strategy.SetVisualState(params,
+                UpdateFlags::Quality | UpdateFlags::IsoValue)
+            && strategy.SetInputData(image, nullptr)
+            && strategy.SetProductCommit();
+    };
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetSize(64, 64);
+    window->SetMultiSamples(0);
+    window->AddRenderer(renderer);
+    bool valid = commit(request1, product1);
+    strategy.AttachRenderer(renderer);
+    renderer->GetActiveCamera()->SetPosition(20, 18, 22);
+    renderer->ResetCamera();
+    window->Render();
+    window->Render();
+    const int submitsAfterInit = provider->submits;
+
+    // 第一次后台提交完成：activeSet 切到 1，下一份上传目标变成 A 组。
+    params.isoValue = 0.5;
+    valid = commit(request2, product2) && valid;
+    window->Render();
+    const bool isFirstSubmitted = provider->submits == submitsAfterInit + 1;
+    auto* firstFence = provider->lastFence.get();
+    if (firstFence) firstFence->signaled = true;
+    window->Render();
+    params.isoValue = 0.8;
+    valid = commit(request3, product3) && valid;
+    window->Render();
+    const bool isASetInFlight = provider->submits == submitsAfterInit + 2;
+    auto* inFlightFence = provider->lastFence.get();
+
+    // activeSet=1 时在途目标是 A 组：释放图形资源必须等待 fence 超时后
+    // 保留真正的在途组（A 组此时必须已是自有对象），不能先 move 固定 B 组。
+    auto* actor = vtkActor::SafeDownCast(strategy.GetMainProp());
+    auto* mapper = actor ? actor->GetMapper() : nullptr;
+    const auto releaseStart = std::chrono::steady_clock::now();
+    if (mapper) mapper->ReleaseGraphicsResources(window);
+    const auto releaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - releaseStart).count();
+    const bool isBounded = mapper && inFlightFence
+        && inFlightFence->lastTimeoutMs == 100 && releaseMs < 1000;
+
+    // 释放后策略状态完整复位：重新初始化并继续走共享上传。
+    window->Render();
+    params.isoValue = 0.2;
+    valid = commit(request4, product4) && valid;
+    window->Render();
+    const bool isReinitialized = provider->submits == submitsAfterInit + 3;
+    failures += GetCaseResult(valid && isFirstSubmitted && isASetInFlight
+            && isBounded && isReinitialized,
+        "Shared upload releases in-flight A-set safely and reinitializes") ? 0 : 1;
+    return failures;
+}
+
 int GetSharedUploadTopologyFailCount()
 {
     HostCoreServices core;
@@ -2965,6 +3159,8 @@ int GetRenderProductFailCount()
         + GetIsoStrategyTaskFailCount()
         + GetIsoIndexFailCount()
         + GetSharedUploadContextFailCount()
+        + GetSharedUploadRetryFailCount()
+        + GetSharedUploadInFlightReleaseFailCount()
         + GetSharedUploadTopologyFailCount()
         + GetVolumeBuilderFailCount()
         + GetVolumeRangeFailCount()
