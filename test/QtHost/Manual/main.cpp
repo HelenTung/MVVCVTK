@@ -1091,6 +1091,9 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     } else if (interact.startsWith("display-mode-shots:")) {
                         // 显示组合取证：灰度/轮廓/体/表面各组合四视图截图。
                         window.CaptureDisplayModeShots(interact.mid(QString("display-mode-shots:").size()));
+                    } else if (interact.startsWith("surface-mode-verify:")) {
+                        // 表面模式进入预览、切页清理、重复进出与正式网格取证。
+                        window.VerifySurfaceMode(interact.mid(QString("surface-mode-verify:").size()));
                     } else if (interact.startsWith("histogram-drag-")) {
                         // 直方图标线：进程内窗口事件路径，命中测试与真实鼠标一致，不触碰桌面。
                         const auto key = interact.mid(QString("histogram-drag-").size());

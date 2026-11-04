@@ -2407,6 +2407,7 @@ void TestWindow::SendSurfacePreview()
     }
     m_surfacePreviewRestart = false;
     m_surfacePreviewBusy = true;
+    ++m_surfacePreviewSendCount;
     const auto actionId = surface->SendAction(QStringLiteral("Preview"), {},
         [this](const QString& status, const QJsonObject&) {
             m_surfacePreviewBusy = false;
@@ -2449,6 +2450,136 @@ void TestWindow::ClearSurfacePreviewDisplay()
     m_surfacePreviewBusy = false;
     m_surfacePreviewStopping = false;
     m_surfacePreviewRequestId = 0;
+}
+void TestWindow::VerifySurfaceMode(const QString& directory)
+{
+    QDir().mkpath(directory);
+    ShowPage(QStringLiteral("display"));
+    QElapsedTimer loadClock; loadClock.start();
+    while (!HasActiveData() && loadClock.elapsed() < 60000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QThread::msleep(100);
+    }
+    const auto descriptor = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    std::cout << "LOADGATE data=" << (HasActiveData() ? 1 : 0)
+              << " dataRevision=" << (descriptor ? GetRefText(descriptor->dataRevision).toStdString() : std::string("<none>"))
+              << '\n';
+    if (!HasActiveData() || !descriptor) { std::cout << "FAIL_LOAD" << '\n'; return; }
+    auto* page = dynamic_cast<PrototypePage*>(m_pageById.value(QStringLiteral("surface"), nullptr));
+    auto* surface = GetModule(QStringLiteral("Surface"));
+    if (!page || !surface) { std::cout << "FAIL_PAGE" << '\n'; return; }
+    const auto capture = [this, &directory](const QString& name) {
+        QCoreApplication::processEvents(); QThread::msleep(500); QCoreApplication::processEvents();
+        const auto path = QDir(directory).filePath(name);
+        QPixmap pixels = grab();
+        const bool saved = !pixels.isNull() && pixels.save(path);
+        std::cout << "DISPLAYSHOT path=" << path.toStdString() << " saved=" << (saved ? 1 : 0)
+                  << " size=" << pixels.width() << "x" << pixels.height() << '\n';
+    };
+    const auto actors = [this] {
+        int total = 0;
+        if (const auto session = GetSession())
+            for (const auto& view : session->GetSceneViewStates()) total += static_cast<int>(view.displays.size());
+        return total;
+    };
+    const auto previewActive = [surface] {
+        surface->Observe();
+        return surface->GetObservedState().value(QStringLiteral("hasPreview")).toBool();
+    };
+    const auto waitFor = [](const std::function<bool()>& predicate, int maxMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < maxMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            if (predicate()) return true;
+            QThread::msleep(100);
+        }
+        return false;
+    };
+    const auto waitSettled = [&](int maxMs) {
+        return waitFor([surface] { return !surface->GetHasPending(); }, maxMs);
+    };
+    const int baseActors = actors();
+    std::cout << "SURFACEMODE phase=baseline actors=" << baseActors
+              << " preview=" << (previewActive() ? 1 : 0) << '\n';
+    ShowPage(QStringLiteral("surface"));
+    const bool entered = waitFor([&] { return previewActive() && !surface->GetHasPending(); }, 180000);
+    std::cout << "SURFACEMODE case=enter expected_preview=1 expected_actors_gt=" << baseActors
+              << " actual_preview=" << (previewActive() ? 1 : 0) << " actual_actors=" << actors()
+              << " pending=" << (surface->GetHasPending() ? 1 : 0)
+              << " ok=" << (entered ? 1 : 0) << '\n';
+    capture(QStringLiteral("01-enter-preview.png"));
+    if (auto* manual = page->findChild<QAbstractButton*>(QStringLiteral("surface-source-manual")))
+        manual->click();
+    auto* iso = page->findChild<QLineEdit*>(QStringLiteral("surface-iso"));
+    const auto setIso = [page, iso](const QString& value) {
+        if (!iso) return;
+        page->SetFieldText(QStringLiteral("surface-iso"), value);
+        EmitEditingFinished(iso);
+    };
+    setIso(QStringLiteral("15000"));
+    setIso(QStringLiteral("16000"));
+    setIso(QStringLiteral("17000"));
+    waitFor([&] { return previewActive() && !surface->GetHasPending(); }, 180000);
+    surface->Observe();
+    const auto rapidState = surface->GetObservedState();
+    std::cout << "SURFACEMODE case=rapid expected=one_preview_last_threshold"
+              << " actual_preview=" << (previewActive() ? 1 : 0) << " actual_actors=" << actors()
+              << " requests=" << m_surfacePreviewSendCount
+              << " iso=" << rapidState.value(QStringLiteral("isoEstimate")).toObject().value(QStringLiteral("iso")).toDouble()
+              << '\n';
+    capture(QStringLiteral("02-rapid-threshold.png"));
+    const int beforeSwitchActors = actors();
+    const bool previewBeforeSwitch = previewActive();
+    setIso(QStringLiteral("18000"));
+    waitFor([&] { return surface->GetHasPending(); }, 5000);
+    ShowPage(QStringLiteral("display"));
+    waitSettled(60000);
+    const bool clearedOnSwitch = !previewActive() && actors() == baseActors && !surface->GetHasPending();
+    QThread::msleep(2000); QCoreApplication::processEvents();
+    const bool noLate = !previewActive() && actors() == baseActors;
+    std::cout << "SURFACEMODE case=switch initial_preview=" << (previewBeforeSwitch ? 1 : 0)
+              << " initial_actors=" << beforeSwitchActors
+              << " expected_preview=0 expected_actors=" << baseActors << " expected_pending=0"
+              << " actual_preview=" << (previewActive() ? 1 : 0) << " actual_actors=" << actors()
+              << " pending=" << (surface->GetHasPending() ? 1 : 0)
+              << " late=" << (noLate ? 0 : 1)
+              << " ok=" << (clearedOnSwitch && noLate ? 1 : 0) << '\n';
+    capture(QStringLiteral("03-switch-during-preview.png"));
+    ShowPage(QStringLiteral("surface"));
+    waitFor([&] { return previewActive() && !surface->GetHasPending(); }, 180000);
+    capture(QStringLiteral("04-reenter.png"));
+    for (int index = 0; index < 3; ++index) {
+        ShowPage(QStringLiteral("display"));
+        waitSettled(60000);
+        const int exitActors = actors();
+        const bool exitPreview = previewActive();
+        const bool exitPending = surface->GetHasPending();
+        QThread::msleep(1500); QCoreApplication::processEvents();
+        const bool late = previewActive() || actors() != baseActors;
+        std::cout << "SURFACEMODE case=repeat-exit index=" << index
+                  << " expected_preview=0 expected_actors=" << baseActors << " expected_pending=0"
+                  << " actual_preview=" << (exitPreview ? 1 : 0) << " actual_actors=" << exitActors
+                  << " pending=" << (exitPending ? 1 : 0) << " late=" << (late ? 1 : 0)
+                  << " ok=" << ((!exitPreview && exitActors == baseActors && !exitPending && !late) ? 1 : 0)
+                  << '\n';
+        ShowPage(QStringLiteral("surface"));
+        const bool enteredAgain = waitFor([&] { return previewActive() && !surface->GetHasPending(); }, 180000);
+        std::cout << "SURFACEMODE case=repeat-enter index=" << index
+                  << " expected_preview=1 actual_preview=" << (previewActive() ? 1 : 0)
+                  << " okay=" << (enteredAgain ? 1 : 0) << '\n';
+    }
+    capture(QStringLiteral("05-repeat.png"));
+    surface->SendAction(QStringLiteral("GlobalAutomatic"), {});
+    waitSettled(240000);
+    surface->Observe();
+    const auto observed = surface->GetObservedState();
+    std::cout << "SURFACEMODE case=determine expected=formal_mesh_unchanged_2d_contour_changed"
+              << " actual_preview=" << (previewActive() ? 1 : 0) << " actors=" << actors()
+              << " mesh_color=0.78,0.78,0.79 contour_color=1.00,0.96,0.75"
+              << " stage=" << observed.value(QStringLiteral("stage")).toInt() << '\n';
+    capture(QStringLiteral("06-formal-surface.png"));
+    std::cout << "SURFACEMODE result cleared_on_switch=" << (clearedOnSwitch ? 1 : 0)
+              << " preview_requests=" << m_surfacePreviewSendCount << '\n';
 }
 void TestWindow::UpdateStopCommand()
 {

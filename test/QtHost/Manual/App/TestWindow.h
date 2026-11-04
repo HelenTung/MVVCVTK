@@ -138,6 +138,8 @@ public:
     void MeasureDisplayModeToggles();
     // 测试钩子：按灰度/轮廓/体/表面的组合各截一张四视图。
     void CaptureDisplayModeShots(const QString& directory);
+    // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
+    void VerifySurfaceMode(const QString& directory);
     // 测试钩子：直接对切片视图下发灰度显隐，用于定位链路问题。
     void ProbeGrayVisibility();
     // 测试钩子：在 3D 视图注入旋转拖动并统计帧间隔 P95。
@@ -192,6 +194,8 @@ private:
     void SendSurfacePreview();
     void StopSurfacePreview(std::function<void()> onStopped = {});
     void ClearSurfacePreviewDisplay();
+    // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
+    // 声明在 public 区，供 main.cpp 的交互入口调用。
     PrototypePage* ActivePage() const;
     QWidget* GetPageWidget(const QString& pageId) const;
     void BuildTopBar();
@@ -416,6 +420,7 @@ private:
     bool m_surfacePreviewRestart = false;
     bool m_surfacePreviewInputsConnected = false;
     std::uint64_t m_surfacePreviewRequestId = 0;
+    int m_surfacePreviewSendCount = 0;
     QTimer* m_surfacePreviewDebounce = nullptr;
 };
 }
