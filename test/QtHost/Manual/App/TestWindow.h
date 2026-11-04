@@ -73,9 +73,11 @@ public:
     // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。
     bool ApplyState(const QString& state);
     // 测试侧模态自动应答：仅测试代码调用；产品 QMessageBox 保持无条件弹出。
-    // 3 秒看门狗：出现模态记录 MODAL_AUTO 并点 Yes/Ok；未出现记录 MODAL_MISSING；
-    // 无法应答则点 No/reject 并记录 MODAL_TIMEOUT。
+    // 3 秒未出现打印 MODAL_MISSING 并转为 200 ms 轮询至 10 秒；期间出现则 MODAL_LATE 并应答。
+    // 10 秒仍无模态停止；设置 stateReady 前用 Finalize 再查一次未应答模态。
     void ArmModalAutoAnswer(const QString& context);
+    bool WaitModalAutoAnswerResolved(int timeoutMs = 10500);
+    bool FinalizeModalAutoAnswer(const QString& context);
     bool GetModalAutoAnswerResult(QString& title, QString& answer) const;
     // 测试钩子：在已加载数据上顺序执行显示开关，记录每次提交与稳定耗时并写出 JSON。
     // 动作格式见 ApplyPerfAction：state:/page:/layout:/view:/check:/text:/mode:/button:/action:/slice:。
@@ -398,6 +400,7 @@ private:
     QString m_modalAnswer;
     bool m_modalSeen = false;
     bool m_modalAnswered = false;
+    bool m_modalLate = false;
     int m_buildPhase=0;
     bool m_isClosing = false;
     QString m_failure;

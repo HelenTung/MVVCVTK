@@ -3261,12 +3261,14 @@ void TestWindow::ArmModalAutoAnswer(const QString& context)
     m_modalAnswer.clear();
     m_modalSeen = false;
     m_modalAnswered = false;
+    m_modalLate = false;
     auto* timer = new QTimer(this);
     m_modalWatchdog = timer;
     timer->setInterval(50);
     auto elapsed = std::make_shared<QElapsedTimer>();
     elapsed->start();
-    connect(timer, &QTimer::timeout, this, [this, timer, elapsed, context] {
+    auto missingLogged = std::make_shared<bool>(false);
+    connect(timer, &QTimer::timeout, this, [this, timer, elapsed, context, missingLogged] {
         auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
         if (box) {
             m_modalSeen = true;
@@ -3279,7 +3281,9 @@ void TestWindow::ArmModalAutoAnswer(const QString& context)
             if (target) {
                 m_modalAnswer = target->text();
                 m_modalAnswered = true;
-                std::cout << "MODAL_AUTO context=" << context.toStdString()
+                m_modalLate = *missingLogged;
+                std::cout << (*missingLogged ? "MODAL_LATE" : "MODAL_AUTO")
+                          << " context=" << context.toStdString()
                           << " title=" << m_modalTitle.toStdString()
                           << " answer=" << m_modalAnswer.toStdString() << '\n';
                 target->click();
@@ -3294,14 +3298,50 @@ void TestWindow::ArmModalAutoAnswer(const QString& context)
             if (m_modalWatchdog == timer) m_modalWatchdog = nullptr;
             return;
         }
-        if (elapsed->elapsed() >= 3000) {
-            std::cout << "MODAL_MISSING context=" << context.toStdString() << '\n';
+        const qint64 waitMs = elapsed->elapsed();
+        if (waitMs >= 10000) {
+            std::cout << "MODAL_MISSING_FINAL context=" << context.toStdString() << '\n';
             timer->stop();
             timer->deleteLater();
             if (m_modalWatchdog == timer) m_modalWatchdog = nullptr;
+            return;
+        }
+        if (waitMs >= 3000 && !*missingLogged) {
+            *missingLogged = true;
+            std::cout << "MODAL_MISSING context=" << context.toStdString() << '\n';
+            // 迟到的模态仍要应答；后段降低轮询频率，避免长时间空转。
+            timer->setInterval(200);
         }
     });
     timer->start();
+}
+bool TestWindow::WaitModalAutoAnswerResolved(int timeoutMs)
+{
+    QElapsedTimer clock;
+    clock.start();
+    while (m_modalWatchdog && clock.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QThread::msleep(10);
+    }
+    return !m_modalWatchdog;
+}
+bool TestWindow::FinalizeModalAutoAnswer(const QString& context)
+{
+    if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+        m_modalSeen = true;
+        if (m_modalTitle.isEmpty()) m_modalTitle = box->windowTitle();
+        m_modalAnswer = QStringLiteral("No");
+        m_modalAnswered = false;
+        std::cout << "MODAL_PENDING context=" << context.toStdString()
+                  << " title=" << m_modalTitle.toStdString() << '\n';
+        box->reject();
+        return false;
+    }
+    if (m_modalWatchdog) {
+        // 仍未到 10 秒：让看门狗继续等迟到模态；本次不判通过也不提前放行。
+        return false;
+    }
+    return m_modalSeen && m_modalAnswered;
 }
 bool TestWindow::GetModalAutoAnswerResult(QString& title, QString& answer) const
 {
@@ -4366,15 +4406,15 @@ bool TestWindow::ApplyState(const QString& state)
                 timer->start();
                 QTimer::singleShot(180000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
             }else if(state=="import-invalid"){
-                // 等自动应答看门狗得出结论再判：有模态且应答成功才算通过。
-                QTimer::singleShot(3300,this,[this]{
-                    QString title,answer;
-                    const bool answered=GetModalAutoAnswerResult(title,answer);
-                    std::cout<<"IMPORT_INVALID_MODAL status="<<(answered?"pass":"fail")
-                             <<" title="<<title.toStdString()
-                             <<" answer="<<answer.toStdString()<<'\n';
-                    m_stateReady=true;
-                });
+                // 等到看门狗彻底结束（含 10 秒迟到模态窗口），再在放行前复查未应答模态。
+                WaitModalAutoAnswerResolved(10500);
+                QString title,answer;
+                const bool answered=FinalizeModalAutoAnswer(QStringLiteral("import-invalid"));
+                GetModalAutoAnswerResult(title,answer);
+                std::cout<<"IMPORT_INVALID_MODAL status="<<(answered?"pass":"fail")
+                         <<" title="<<title.toStdString()
+                         <<" answer="<<answer.toStdString()<<'\n';
+                m_stateReady=true;
             }else{
                 QTimer::singleShot(2500,this,[this]{m_stateReady=true;});
             }
