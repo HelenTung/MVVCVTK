@@ -1797,8 +1797,14 @@ bool PartSegmentationHostFeature::Impl::SetCatalogCommit(
     if (!GetDataRevisionRefValid(labelRef)) return false;
     const DataInputRef sourceInput{ "source-volume", source->data->self };
     const DataInputRef labelInput{ "labels", labelRef };
+    // 数据图按“生产者+操作+类型”判定可替换结果；独立 Start 每次是不同操作实例，
+    // 用 PartSet 身份区分操作，旧结果才能作为历史结果保留到显式删除。
+    const std::string operation = labels
+        ? "segment:" + std::to_string(catalog.partSetId.high)
+            + ":" + std::to_string(catalog.partSetId.low)
+        : std::string("edit-catalog");
     const DataProvenance provenance = editProvenance ? *editProvenance : DataProvenance{
-        std::string(featureId), labels ? "segment" : "edit-catalog", "1",
+        std::string(featureId), operation, "1",
         labels ? m_requestParameters : "catalogRevision=" + std::to_string(catalog.catalogRevision) };
     DataTransaction transaction;
     transaction.expectations = editExpected;
