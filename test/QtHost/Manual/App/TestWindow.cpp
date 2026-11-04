@@ -1,5 +1,6 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
 #if defined(MANUAL_SURFACE)
 #include "Host/SurfaceDeterminationHostFeature.h"
@@ -6114,7 +6115,16 @@ void TestWindow::BuildSession()
             config.renderViews.push_back(std::move(view));
         }
         m_pump.SetConfig(config);
-        if (!m_runtime.BuildSession(std::move(config))) throw std::runtime_error("测试会话创建失败");
+        // 阶段 1：默认经 DatasetSessionManager 建单会话；MVVCVTK_DATASET_SESSIONS=0
+        // 时走 A 之前的直连路径，两条路径共享同一份 config 与后续流程。
+        if (m_sessionManager.GetIsEnabled()) {
+            auto session = m_sessionManager.BuildOrReuse(std::move(config), "default");
+            if (!session || !m_runtime.AdoptSession(session))
+                throw std::runtime_error("测试会话创建失败");
+        }
+        else if (!m_runtime.BuildSession(std::move(config))) {
+            throw std::runtime_error("测试会话创建失败");
+        }
         m_pump.SetSession(m_runtime.GetSession());
         m_startupTimings["hostSessionMs"]=startup.elapsed();m_buildPhase=1;QTimer::singleShot(10,this,[this]{BuildSession();});return;
         }

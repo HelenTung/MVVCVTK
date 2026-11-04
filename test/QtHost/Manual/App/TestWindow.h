@@ -1,6 +1,7 @@
 // 测试用途：组合场景、一个三维与三个切片视窗和功能参数，管理测试会话生命周期。
 #pragma once
 #include "TestSession.h"
+#include "DatasetSessionManager.h"
 #include "TestWorkflow.h"
 #include "QtHostPump.h"
 #include "Support/TestRecordWriter.h"
@@ -246,6 +247,7 @@ private:
     };
     struct View { QString id; QVTKOpenGLNativeWidget* widget; vtkSmartPointer<vtkGenericOpenGLRenderWindow> window; QWidget* frame; };
     TestSession m_runtime;
+    DatasetSessionManager m_sessionManager;
     TestWorkflow m_workflow;
     TestRecordWriter m_records;
     // 统一联动刷新口：一次快照/一次签名，按页面映射回填 Host 原始值。

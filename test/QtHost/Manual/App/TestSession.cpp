@@ -6,6 +6,12 @@ bool TestSession::BuildSession(HostSessionConfig config)
     m_session = std::make_shared<VtkAppHostSession>(std::move(config));
     return m_session->BuildSession();
 }
+bool TestSession::AdoptSession(std::shared_ptr<VtkAppHostSession> session)
+{
+    if (!session || m_session) return false;
+    m_session = std::move(session);
+    return true;
+}
 bool TestSession::AttachFeature(const std::shared_ptr<HostFeature>& feature)
 {
     if (!m_session || !m_session->AttachFeature(feature)) return false;

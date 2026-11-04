@@ -8,6 +8,8 @@ namespace Manual {
 class TestSession final {
 public:
     bool BuildSession(HostSessionConfig config);
+    // 阶段 1：会话由 DatasetSessionManager 构建后交给既有调用方继续使用。
+    bool AdoptSession(std::shared_ptr<VtkAppHostSession> session);
     bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
     bool Stop();
     // Owner-thread automation only: borrow the already attached test feature.
