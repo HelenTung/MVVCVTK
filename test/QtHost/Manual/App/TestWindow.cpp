@@ -65,6 +65,7 @@
 #include <QWheelEvent>
 #include <QMenu>
 #include <QMessageBox>
+#include <QAbstractButton>
 #include <QMouseEvent>
 #include <QMetaObject>
 #include <QMimeData>
@@ -3248,6 +3249,66 @@ void TestWindow::SeedRoiDemo(std::function<void()> done)
     });
     timer->start();
 }
+void TestWindow::ArmModalAutoAnswer(const QString& context)
+{
+    if (m_modalWatchdog) {
+        m_modalWatchdog->stop();
+        m_modalWatchdog->deleteLater();
+        m_modalWatchdog = nullptr;
+    }
+    m_modalContext = context;
+    m_modalTitle.clear();
+    m_modalAnswer.clear();
+    m_modalSeen = false;
+    m_modalAnswered = false;
+    auto* timer = new QTimer(this);
+    m_modalWatchdog = timer;
+    timer->setInterval(50);
+    auto elapsed = std::make_shared<QElapsedTimer>();
+    elapsed->start();
+    connect(timer, &QTimer::timeout, this, [this, timer, elapsed, context] {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box) {
+            m_modalSeen = true;
+            m_modalTitle = box->windowTitle();
+            QAbstractButton* target = box->button(QMessageBox::Yes);
+            if (!target) target = box->button(QMessageBox::Ok);
+            if (!target)
+                for (auto* button : box->buttons())
+                    if (box->buttonRole(button) == QMessageBox::AcceptRole) { target = button; break; }
+            if (target) {
+                m_modalAnswer = target->text();
+                m_modalAnswered = true;
+                std::cout << "MODAL_AUTO context=" << context.toStdString()
+                          << " title=" << m_modalTitle.toStdString()
+                          << " answer=" << m_modalAnswer.toStdString() << '\n';
+                target->click();
+            } else {
+                m_modalAnswer = QStringLiteral("No");
+                std::cout << "MODAL_TIMEOUT context=" << context.toStdString()
+                          << " title=" << m_modalTitle.toStdString() << '\n';
+                box->reject();
+            }
+            timer->stop();
+            timer->deleteLater();
+            if (m_modalWatchdog == timer) m_modalWatchdog = nullptr;
+            return;
+        }
+        if (elapsed->elapsed() >= 3000) {
+            std::cout << "MODAL_MISSING context=" << context.toStdString() << '\n';
+            timer->stop();
+            timer->deleteLater();
+            if (m_modalWatchdog == timer) m_modalWatchdog = nullptr;
+        }
+    });
+    timer->start();
+}
+bool TestWindow::GetModalAutoAnswerResult(QString& title, QString& answer) const
+{
+    title = m_modalTitle;
+    answer = m_modalAnswer;
+    return m_modalSeen && m_modalAnswered;
+}
 bool TestWindow::ApplyState(const QString& state)
 {
     if(state.isEmpty())return true;
@@ -4293,6 +4354,7 @@ bool TestWindow::ApplyState(const QString& state)
         if(state=="import-matrix-nan"){page->SetGroupExpanded("空间信息 · LPS",true);page->SetFieldText("import-direction","1 0 0\n0 1 0\n0 0 NaN");}
         m_stateReady=false;
         QTimer::singleShot(1200,this,[this,state]{
+            if(state=="import-invalid") ArmModalAutoAnswer(QStringLiteral("import-invalid"));
             if(auto* run=findChild<QPushButton*>("import-action"))run->click();
             if(state=="import-run"){
                 auto* timer=new QTimer(this);timer->setObjectName("importActivatePoll");timer->setInterval(500);
@@ -4303,6 +4365,16 @@ bool TestWindow::ApplyState(const QString& state)
                 });
                 timer->start();
                 QTimer::singleShot(180000,this,[this,timer]{timer->stop();timer->deleteLater();m_stateReady=true;});
+            }else if(state=="import-invalid"){
+                // 等自动应答看门狗得出结论再判：有模态且应答成功才算通过。
+                QTimer::singleShot(3300,this,[this]{
+                    QString title,answer;
+                    const bool answered=GetModalAutoAnswerResult(title,answer);
+                    std::cout<<"IMPORT_INVALID_MODAL status="<<(answered?"pass":"fail")
+                             <<" title="<<title.toStdString()
+                             <<" answer="<<answer.toStdString()<<'\n';
+                    m_stateReady=true;
+                });
             }else{
                 QTimer::singleShot(2500,this,[this]{m_stateReady=true;});
             }

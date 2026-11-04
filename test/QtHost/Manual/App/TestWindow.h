@@ -72,6 +72,11 @@ public:
     bool IsGrayHistogramReady() const;
     // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。
     bool ApplyState(const QString& state);
+    // 测试侧模态自动应答：仅测试代码调用；产品 QMessageBox 保持无条件弹出。
+    // 3 秒看门狗：出现模态记录 MODAL_AUTO 并点 Yes/Ok；未出现记录 MODAL_MISSING；
+    // 无法应答则点 No/reject 并记录 MODAL_TIMEOUT。
+    void ArmModalAutoAnswer(const QString& context);
+    bool GetModalAutoAnswerResult(QString& title, QString& answer) const;
     // 测试钩子：在已加载数据上顺序执行显示开关，记录每次提交与稳定耗时并写出 JSON。
     // 动作格式见 ApplyPerfAction：state:/page:/layout:/view:/check:/text:/mode:/button:/action:/slice:。
     void RunPerfSweep(const QString& outputPath, const QStringList& actions);
@@ -386,6 +391,13 @@ private:
     bool m_visibilityQueued = false;
     bool m_closeRetryQueued = false;
     bool m_isReady = false;
+    // 测试侧模态自动应答状态；未武装时产品弹窗照常阻塞真实 UI。
+    QTimer* m_modalWatchdog = nullptr;
+    QString m_modalContext;
+    QString m_modalTitle;
+    QString m_modalAnswer;
+    bool m_modalSeen = false;
+    bool m_modalAnswered = false;
     int m_buildPhase=0;
     bool m_isClosing = false;
     QString m_failure;
