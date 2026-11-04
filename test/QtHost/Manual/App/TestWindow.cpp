@@ -2803,6 +2803,10 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
                   ? std::string(QJsonDocument(determineRange.toArray()).toJson(QJsonDocument::Compact))
                   : std::string("<none>"))
               << '\n';
+    // 重复进出后的自动预览可能仍在收口；正式入口只在会话空闲时点击，
+    // 否则 Surface 会以 Busy 拒绝正式请求（占用来源由 ACTION_REJECT 打印）。
+    const bool determineIdle = waitFor([this] { return m_workflow.GetBusyOperation() == 0; }, 60000);
+    std::cout << "SURFACEMODE case=determine-gate idle=" << (determineIdle ? 1 : 0) << '\n';
     if (runButton) runButton->click();
     else surface->SendAction(QStringLiteral("GlobalAutomatic"), {},
         [&determineStatus](const QString& status, const QJsonObject&) { determineStatus = status; });
