@@ -943,7 +943,16 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendRequest(
         const bool hadVisibleDisplay = !m_bindings.empty();
         const auto deltaSource = m_activeSource;
         const auto deltaViews = m_activeViews;
+        // 历史作用域释放会同步触发数据图回调；整段 Clear 期间必须拒绝重入 Start/Detach。
+        struct ClearRequestGuard final {
+            explicit ClearRequestGuard(std::atomic<bool>& value) : flag(value), previous(value.exchange(true, std::memory_order_acq_rel)) {}
+            ~ClearRequestGuard() { flag.store(previous, std::memory_order_release); }
+            std::atomic<bool>& flag;
+            bool previous;
+        } clearGuard(m_isPublishing);
         bool isSucceeded = ClearResult();
+        // 独立 Start 的旧结果保留到显式释放；Clear 是显式清理，必须连同历史作用域一起释放。
+        if (isSucceeded) isSucceeded = ClearResultScopes();
         if (isSucceeded && hadVisibleDisplay) {
             isSucceeded = SendSceneDelta(
                 requestId,
