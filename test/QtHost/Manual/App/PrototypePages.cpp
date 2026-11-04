@@ -451,6 +451,10 @@ ProtoPageSpec BuildRoiSpec()
     auto& tier = AddField(tierGroup, "roi-tier", "", "modes", "basic");
     Options(tier, {{"basic", "基础"}, {"intermediate", "进阶"}, {"expert", "高级"}});
     tier.columns = 3;
+    // 档位作可取消互斥勾选标题：取消后不显示任何档位专属模式，保留状态持久化。
+    tier.cancellable = true;
+    tier.checkStyle = true;
+    tier.emptyValue = "";
     auto& taskGroup = AddGroup(spec.groups, {});
     auto& task = AddField(taskGroup, "roi-task", "", "modes", "create");
     Options(task, {{"create", "新建"}, {"edit", "编辑"}, {"operation", "运算"}, {"display", "显示"}});

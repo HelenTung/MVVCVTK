@@ -2290,7 +2290,7 @@ bool PrototypePage::NormalizeRoiModeSelections()
 {
     if (m_spec.id != "roi") return false;
     const auto tier = m_values.value("roi-tier").toString("basic");
-    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : 0;
+    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : tier == "basic" ? 0 : -1;
     const bool hasDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
     bool hasObject = hasDraft;
     if (!hasObject && m_panel)
@@ -2343,7 +2343,7 @@ void PrototypePage::ApplyRoiTier()
 {
     if (m_spec.id != "roi") return;
     const auto tier = m_values.value("roi-tier").toString("basic");
-    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : 0;
+    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : tier == "basic" ? 0 : -1;
     const auto objectShape = CurrentRoiObjectShape();
     const bool hasDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
     bool hasObject = hasDraft;
