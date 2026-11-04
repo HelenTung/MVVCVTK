@@ -389,14 +389,18 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         }, action == "Stop" ? TestPolicy::Stop : TestPolicy::Change);
     }
     // 表面图层显隐：3D 网格与 2D 截线独立开关，走同一 SurfaceVisibilityRequest。
-    for (const auto& layer : {std::make_pair(QString("Set3DVisible"), false),
-                              std::make_pair(QString("SetSliceVisible"), true)}) {
+    // 验证树修正：Set3DVisible 必须驱动 is3DVisible，SetSliceVisible 驱动 isSliceVisible；
+    // 图层开关不得把叠加层总可见性 isVisible 置 false（否则会整体 RemoveDisplay）。
+    for (const auto& layer : {std::make_pair(QString("Set3DVisible"), true),
+                              std::make_pair(QString("SetSliceVisible"), false)}) {
         panel->AttachAction(layer.first, {{"isVisible", true}},
             [panel, feature, is3D = layer.second](auto id, const auto& params) {
                 SurfaceVisibilityRequest visibility;
-                visibility.isVisible = GetBool(params, "isVisible");
-                if (is3D) visibility.is3DVisible = visibility.isVisible;
-                else visibility.isSliceVisible = visibility.isVisible;
+                const bool layerVisible = params.contains("layerVisible")
+                    ? GetBool(params, "layerVisible") : GetBool(params, "isVisible");
+                visibility.isVisible = true;
+                if (is3D) visibility.is3DVisible = layerVisible;
+                else visibility.isSliceVisible = layerVisible;
                 const QPointer<ModulePanel> owner(panel);
                 const auto admission = feature->SendRequest(std::move(visibility),
                     [owner, id](SurfaceDeterminationResult result) {

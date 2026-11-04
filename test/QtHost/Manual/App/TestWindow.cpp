@@ -4370,7 +4370,7 @@ void TestWindow::BuildSession()
             };
             prototype->onSurface3DVisible=[this](bool visible){
                 if(auto* surface=GetModule("Surface"))
-                    surface->SendAction("Set3DVisible",{{"isVisible",visible}},
+                    surface->SendAction("Set3DVisible",{{"isVisible",true},{"layerVisible",visible}},
                         [visible](const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface3d visible="<<visible
                                      <<" status="<<status.toStdString()
@@ -4379,7 +4379,7 @@ void TestWindow::BuildSession()
             };
             prototype->onSurfaceSliceVisible=[this](bool visible){
                 if(auto* surface=GetModule("Surface"))
-                    surface->SendAction("SetSliceVisible",{{"isVisible",visible}},
+                    surface->SendAction("SetSliceVisible",{{"isVisible",true},{"layerVisible",visible}},
                         [visible](const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface-slice visible="<<visible
                                      <<" status="<<status.toStdString()
