@@ -278,14 +278,13 @@ private:
 
     void MarkFallback(const char* reason)
     {
+        (void)reason;
         if (m_fallback) return;
         m_fallback = true;
         RestoreNativeIndexPointer();
         m_customInitialized = false;
         m_pending.reset();
         m_queuedProduct.reset();
-        std::cerr << "[IsoSurfaceStrategy] shared upload disabled: "
-            << reason << '\n';
     }
 
     bool WaitPendingFence(int timeoutMs)
@@ -317,6 +316,7 @@ private:
 
     void AbandonSharedUpload(const char* reason)
     {
+        (void)reason;
         const bool isDrained = WaitPendingFence(100);
         m_fallback = true;
         RestoreNativeIndexPointer();
@@ -331,9 +331,6 @@ private:
         m_queuedProduct.reset();
         m_uploadContextIdentity = nullptr;
         m_uploadContextCreationTime = 0;
-        std::cerr << "[IsoSurfaceStrategy] shared upload disabled: "
-            << reason << (isDrained ? "" : " (fence not drained)")
-            << '\n';
     }
 
     void RestoreNativeIndexPointer()

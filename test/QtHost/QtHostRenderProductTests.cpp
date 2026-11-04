@@ -17,7 +17,11 @@
 #include "Data/DataManager.h"
 #include "Interaction/ViewContextFactory.h"
 #include "Render/Internal/RenderWorkBudget.h"
+#include "Render/Contracts/SharedUploadContext.h"
+#include "Host/HostCoreServices.h"
+#include "Host/HostViewRuntimeRegistry.h"
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkRenderWindowInteractor.h>
 #include <vtkCommand.h>
 #include <vtkCallbackCommand.h>
 #include <vtkRenderWindow.h>
@@ -2790,6 +2794,157 @@ int GetInteractionPeelingSnapshotFailCount()
     return failureCount;
 }
 
+class UploadFenceProbe final : public SharedUploadContext::Fence {
+public:
+    bool IsSignaled() const override { return signaled; }
+    bool Wait(int timeoutMs) override
+    {
+        lastTimeoutMs = timeoutMs;
+        return signaled;
+    }
+
+    bool signaled = false;
+    int lastTimeoutMs = -1;
+};
+
+class UploadContextProbe final : public SharedUploadContext {
+public:
+    bool IsAvailable() const override { return available; }
+    bool Start() override { return available; }
+    std::shared_ptr<Fence> Submit(std::vector<BufferUpload>) override
+    {
+        ++submits;
+        lastFence = std::make_shared<UploadFenceProbe>();
+        return lastFence;
+    }
+    void Stop() override { ++stops; }
+
+    bool available = true;
+    int submits = 0;
+    int stops = 0;
+    std::shared_ptr<UploadFenceProbe> lastFence;
+};
+
+int GetSharedUploadContextFailCount()
+{
+    int failures = 0;
+    auto image = BuildIsoImage();
+    const auto request1 = GetIsoRequest(image, 1, VolumeQuality::Ultra, 0.0);
+    const auto request2 = GetIsoRequest(image, 2, VolumeQuality::Ultra, 0.5);
+    const auto request3 = GetIsoRequest(image, 3, VolumeQuality::Ultra, 0.8);
+    const auto product1 = IsoSurfaceProductBuilder().BuildProduct(
+        request1, RenderTaskToken{}).product;
+    const auto product2 = IsoSurfaceProductBuilder().BuildProduct(
+        request2, RenderTaskToken{}).product;
+    const auto product3 = IsoSurfaceProductBuilder().BuildProduct(
+        request3, RenderTaskToken{}).product;
+    if (!product1 || !product2 || !product3) {
+        return GetCaseResult(false,
+            "Shared upload fixture builds three iso products") ? 0 : 1;
+    }
+
+    auto lane = std::make_shared<ManualRenderLane>();
+    auto resources = std::make_shared<RenderResourceCoordinator>(
+        [lane](RenderLaneWork work) { return lane->Start(std::move(work)); });
+    auto provider = std::make_shared<UploadContextProbe>();
+    auto services = std::make_shared<RenderStrategyServices>();
+    services->resources = resources;
+    services->uploadContext = provider;
+    IsoSurfaceStrategy strategy(services);
+    RenderParams params;
+    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoValue = 0.0;
+    const auto commit = [&](const IsoSurfaceBuildRequest& request,
+                            const std::shared_ptr<const IsoSurfaceProduct>& product) {
+        return resources->SetIsoSurfaceProduct(request.key, product)
+            && strategy.SetRenderInputStamp(request.key.inputStamp)
+            && strategy.SetVisualState(params,
+                UpdateFlags::Quality | UpdateFlags::IsoValue)
+            && strategy.SetInputData(image, nullptr)
+            && strategy.SetProductCommit();
+    };
+    auto renderer1 = vtkSmartPointer<vtkRenderer>::New();
+    auto window1 = vtkSmartPointer<vtkRenderWindow>::New();
+    window1->SetOffScreenRendering(1);
+    window1->SetSize(64, 64);
+    window1->SetMultiSamples(0);
+    window1->AddRenderer(renderer1);
+    bool valid = commit(request1, product1);
+    strategy.AttachRenderer(renderer1);
+    renderer1->GetActiveCamera()->SetPosition(20, 18, 22);
+    renderer1->ResetCamera();
+    window1->Render();
+    // 首帧由 VTK 建立 A 组；共享上传应在下一帧初始化。
+    window1->Render();
+    const int submitsAfterInit = provider->submits;
+    params.isoValue = 0.5;
+    valid = commit(request2, product2) && valid;
+    window1->Render();
+    const bool didSubmit = provider->submits == submitsAfterInit + 1;
+    auto* pendingFence = provider->lastFence.get();
+
+    auto renderer2 = vtkSmartPointer<vtkRenderer>::New();
+    auto window2 = vtkSmartPointer<vtkRenderWindow>::New();
+    window2->SetOffScreenRendering(1);
+    window2->SetSize(64, 64);
+    window2->SetMultiSamples(0);
+    window2->AddRenderer(renderer2);
+    strategy.AttachRenderer(renderer2);
+    renderer2->GetActiveCamera()->SetPosition(20, 18, 22);
+    renderer2->ResetCamera();
+    const auto rebindStart = std::chrono::steady_clock::now();
+    window2->Render();
+    const auto rebindMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - rebindStart).count();
+    const bool isBounded = pendingFence
+        && pendingFence->lastTimeoutMs == 100 && rebindMs < 1000;
+
+    params.isoValue = 0.8;
+    const int submitsAfterFallback = provider->submits;
+    valid = commit(request3, product3) && valid;
+    window2->Render();
+    const bool isNoResubmit = provider->submits == submitsAfterFallback;
+    failures += GetCaseResult(valid && didSubmit && isBounded && isNoResubmit,
+        "Shared upload waits boundedly on context rebind, falls back and stops submitting") ? 0 : 1;
+    return failures;
+}
+
+int GetSharedUploadTopologyFailCount()
+{
+    HostCoreServices core;
+    core.sharedDataMgr = std::make_shared<RawVolumeDataManager>();
+    core.sharedStateBroadcaster =
+        std::make_shared<SharedStateBroadcaster>();
+    core.sharedState = std::make_shared<SharedInteractionState>(
+        core.sharedStateBroadcaster);
+    const auto makeView = [](const char* id) {
+        auto window = vtkSmartPointer<vtkRenderWindow>::New();
+        auto interactor = vtkSmartPointer<vtkRenderWindowInteractor>::New();
+        window->SetInteractor(interactor);
+        interactor->SetRenderWindow(window);
+        HostRenderViewConfig view;
+        view.id = id;
+        view.role = HostRenderViewRole::Primary3D;
+        view.renderWindow = window;
+        return view;
+    };
+    HostViewRuntimeRegistry views;
+    auto provider = std::make_shared<UploadContextProbe>();
+    const bool isInjected = views.SetSharedUploadContexts(
+        { { "shared-upload-topology", provider } });
+    const bool isBuilt = views.Build(
+        core, { makeView("shared-upload-topology") });
+    const bool isRebuilt = isBuilt && views.Build(
+        core, { makeView("shared-upload-topology-rebuilt") });
+    const bool isRejectedAfterBuild = !views.SetSharedUploadContexts(
+        std::map<std::string, std::shared_ptr<SharedUploadContext>>{});
+    const bool isStoppedOnce = provider->stops == 1;
+    return GetCaseResult(isInjected && isBuilt && isRebuilt
+            && isStoppedOnce && isRejectedAfterBuild,
+        "Topology rebuild stops the shared upload provider before replacing views") ? 0 : 1;
+}
+
 } // namespace
 
 int GetRenderProductFailCount()
@@ -2809,6 +2964,8 @@ int GetRenderProductFailCount()
         + GetIsoBuilderFailCount()
         + GetIsoStrategyTaskFailCount()
         + GetIsoIndexFailCount()
+        + GetSharedUploadContextFailCount()
+        + GetSharedUploadTopologyFailCount()
         + GetVolumeBuilderFailCount()
         + GetVolumeRangeFailCount()
         + GetVolumeStrategyTaskFailCount()
