@@ -25,6 +25,8 @@ class ResultScopes final {
         bool hasBoundResult = false;
         bool isSuperseded = false;
         bool isPublicationPending = false;
+        // 独立结果：不再被后续发布自动退役，保留到显式卸载/Clear。
+        bool keepUntilExplicitRelease = false;
     };
     struct Guard final {
         bool& flag;
@@ -215,6 +217,7 @@ class ResultScopes final {
             auto& scope = m_scopes[--index];
             if (scope.isPublicationPending) continue;
             try {
+                if (scope.keepUntilExplicitRelease) continue;
                 auto state = data.GetDataLifetime(scope.retirement.scopeId);
                 if (state.status == DataLifetimeStatus::Published) {
                     const auto graph = data.GetDataGraph();
@@ -252,7 +255,8 @@ public:
         } catch (...) {}
     }
 
-    DataCommitResult Commit(TrustedDataPort& data, DataTransaction transaction, const DataSnapshot& policySource = {}) {
+    DataCommitResult Commit(TrustedDataPort& data, DataTransaction transaction,
+        const DataSnapshot& policySource = {}, const bool keepPreviousScopes = false) {
         if (m_busy) return {};
         bool scoped = false, explicitRetirement = false;
         const auto graph = data.GetDataGraph();
@@ -318,6 +322,9 @@ public:
         if (committed.status == DataCommitStatus::Succeeded || committed.status == DataCommitStatus::SucceededHistorical) {
             if (scoped) next.back().isPublicationPending = false;
             if (committed.status == DataCommitStatus::Succeeded && committed.isActivated) {
+                if (keepPreviousScopes)
+                    for (std::size_t index = 0; index + (scoped ? 1 : 0) < next.size(); ++index)
+                        next[index].keepUntilExplicitRelease = true;
                 SetSuperseded(next, next.size() - (scoped ? 1 : 0), resultKey);
                 AcceptBindings(next, committed.bindings);
             }
