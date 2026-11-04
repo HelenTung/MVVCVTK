@@ -1824,7 +1824,9 @@ public:
             const bool valid=m_state.hasDraft && edits && toolMatches && m_state.isVisible && !m_state.isComputing
                 && !points.empty() && matrix && GetMatrixValid(*matrix);
             if(valid && binding.widget->SetGeometry(points,*matrix)) {
+                const bool wasEnabled=binding.widget->GetEnabled();
                 binding.widget->SetEnabled(true);
+                if(!wasEnabled && m_host)binding.widget->SetInputBindings(m_host->GetInputBindings(binding.viewId));
                 binding.widget->SetActiveIndex(m_controlDragActive && binding.viewId==m_controlDragView
                     ? m_controlIndex : RoiControlPointWidget::kNoIndex);
             }else binding.widget->SetEnabled(false);

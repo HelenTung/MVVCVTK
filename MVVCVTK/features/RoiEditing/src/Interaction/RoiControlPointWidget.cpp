@@ -179,6 +179,7 @@ public:
 
     void SetInputBindings(const std::vector<EffectiveBinding>& values)
     {
+        inputBindings=values;
         for(auto& handle:handles)if(handle->widget)
             FeatureSupport::SetWidgetBindings(handle->widget,values,{{"roi.control.select.drag",vtkWidgetEvent::Select}});
     }
@@ -242,6 +243,7 @@ public:
                 handle->widget->SetDefaultRenderer(renderer);
                 handle->widget->SetCurrentRenderer(renderer);
             }
+            FeatureSupport::SetWidgetBindings(handle->widget,inputBindings,{{"roi.control.select.drag",vtkWidgetEvent::Select}});
             handles.push_back(std::move(handle));
         }
         SyncPositions();
@@ -349,6 +351,7 @@ public:
     std::vector<Point> gesturePoints;
     std::vector<std::size_t> visibleIndices;
     std::vector<std::unique_ptr<Handle>> handles;
+    std::vector<EffectiveBinding> inputBindings;
     std::size_t active=kNoIndex;
     std::size_t activeControlIndex=kNoIndex;
     bool ready=false,enabled=false;
