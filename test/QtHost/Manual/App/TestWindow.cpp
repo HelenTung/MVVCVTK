@@ -5733,6 +5733,12 @@ bool TestWindow::ApplyState(const QString& state)
                 if(!rois.empty()) target=GetRefText(rois.back().revision);
             }
             if(!target.isEmpty()) if(auto* page=ActivePage()) page->SetFieldText("roi-edit-target",target);
+            // SetFieldText 不触发 reference 字段提交；直接走与页面相同的 Edit 动作打开编辑会话。
+            if(!target.isEmpty()){
+                roi->SendAction("Edit",QJsonObject{{"roi",target}},[](const QString& status,const QJsonObject& result){
+                    std::cout<<"ROI_EDIT_OPEN status="<<status.toStdString()
+                             <<" message="<<result["message"].toString().toStdString()<<std::endl;});
+            }
             F1F8Pump(2000);
             QStringList checked;
             for(auto* b:findChildren<QAbstractButton*>()){
