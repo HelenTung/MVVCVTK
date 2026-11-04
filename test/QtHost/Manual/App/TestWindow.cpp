@@ -11948,30 +11948,30 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         }
     };
     // 几何断言只用 Host 返回的 double 值，按 double 精度比较，不用界面/日志格式化值。
-    const auto near=[](double first,double second){return std::abs(first-second)<=1e-12;};
+    const auto nearlyEqual=[](double first,double second){return std::abs(first-second)<=1e-12;};
     const auto sameGeometry=[&](const RoiPrimitive& before,const RoiPrimitive& after){
-        for(std::size_t i=0;i<before.localToSource.size();++i)if(!near(before.localToSource[i],after.localToSource[i]))return false;
-        for(std::size_t i=0;i<before.sourceToView.size();++i)if(!near(before.sourceToView[i],after.sourceToView[i]))return false;
-        for(std::size_t i=0;i<before.viewToClip.size();++i)if(!near(before.viewToClip[i],after.viewToClip[i]))return false;
-        for(std::size_t i=0;i<before.origin.size();++i)if(!near(before.origin[i],after.origin[i]))return false;
-        for(std::size_t i=0;i<before.normal.size();++i)if(!near(before.normal[i],after.normal[i]))return false;
-        if(!near(before.radius,after.radius)||!near(before.height,after.height))return false;
-        for(std::size_t i=0;i<before.depth.size();++i)if(!near(before.depth[i],after.depth[i]))return false;
+        for(std::size_t i=0;i<before.localToSource.size();++i)if(!nearlyEqual(before.localToSource[i],after.localToSource[i]))return false;
+        for(std::size_t i=0;i<before.sourceToView.size();++i)if(!nearlyEqual(before.sourceToView[i],after.sourceToView[i]))return false;
+        for(std::size_t i=0;i<before.viewToClip.size();++i)if(!nearlyEqual(before.viewToClip[i],after.viewToClip[i]))return false;
+        for(std::size_t i=0;i<before.origin.size();++i)if(!nearlyEqual(before.origin[i],after.origin[i]))return false;
+        for(std::size_t i=0;i<before.normal.size();++i)if(!nearlyEqual(before.normal[i],after.normal[i]))return false;
+        if(!nearlyEqual(before.radius,after.radius)||!nearlyEqual(before.height,after.height))return false;
+        for(std::size_t i=0;i<before.depth.size();++i)if(!nearlyEqual(before.depth[i],after.depth[i]))return false;
         if(before.roundedRectangle.has_value()!=after.roundedRectangle.has_value())return false;
         if(before.roundedRectangle){
             for(std::size_t i=0;i<before.roundedRectangle->halfSize.size();++i)
-                if(!near(before.roundedRectangle->halfSize[i],after.roundedRectangle->halfSize[i]))return false;
-            if(!near(before.roundedRectangle->radius,after.roundedRectangle->radius))return false;
+                if(!nearlyEqual(before.roundedRectangle->halfSize[i],after.roundedRectangle->halfSize[i]))return false;
+            if(!nearlyEqual(before.roundedRectangle->radius,after.roundedRectangle->radius))return false;
         }
         if(before.contours.size()!=after.contours.size())return false;
         for(std::size_t ring=0;ring<before.contours.size();++ring){
             if(before.contours[ring].size()!=after.contours[ring].size())return false;
             for(std::size_t i=0;i<before.contours[ring].size();++i)
-                for(int k=0;k<2;++k)if(!near(before.contours[ring][i][k],after.contours[ring][i][k]))return false;
+                for(int k=0;k<2;++k)if(!nearlyEqual(before.contours[ring][i][k],after.contours[ring][i][k]))return false;
         }
         if(before.path.size()!=after.path.size())return false;
         for(std::size_t i=0;i<before.path.size();++i)
-            for(int k=0;k<3;++k)if(!near(before.path[i][k],after.path[i][k]))return false;
+            for(int k=0;k<3;++k)if(!nearlyEqual(before.path[i][k],after.path[i][k]))return false;
         return true;
     };
     const auto changed=[&](const RoiPrimitive& before,const RoiPrimitive& after){return !sameGeometry(before,after);};

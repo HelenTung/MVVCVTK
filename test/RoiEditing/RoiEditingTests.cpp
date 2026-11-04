@@ -1824,11 +1824,14 @@ void TestControlPointEditing()
         RoiPrimitive primitive;primitive.shape=RoiShape::Brush;primitive.radius=.3;primitive.height=1;
         primitive.depth={1.5,2.5};
         std::vector<std::array<double,3>> controls;
-        for(int i=0;i<300;++i){
-            const double x=1.0+4.0*double(i)/299.0;
+        for(int i=0;i<299;++i){
+            const double x=1.0+2.0*double(i)/298.0;
             primitive.path.push_back({x,2,2});
             controls.push_back({x,2,2});
         }
+        // 末手柄与前一可见手柄拉开距离，避免密集路径上 VTK 命中先命中相邻点。
+        primitive.path.push_back({5,2,2});
+        controls.push_back({5,2,2});
         EffectiveBinding control;
         control.bindingKey="roi.control.select.drag";
         control.actionId="roi.control.edit";
@@ -1846,7 +1849,8 @@ void TestControlPointEditing()
         const auto original=editor->GetState().draft->nodes[0].primitive;
         const auto start=displayIn(*main,controls.back());
         InteractionEvent press;press.viewId="main";press.x=start[0];press.y=start[1];press.eventKind=InteractionEventKind::PrimaryPress;
-        Require(host->binding.onAction("roi.control.edit",press,{}).isHandled,"3D control host press not handled");
+        const auto pressResult=host->binding.onAction("roi.control.edit",press,{});
+        Require(pressResult.isHandled && pressResult.isSucceeded,"3D control host press not handled");
         main->interactor->SetEventInformation(start[0],start[1]);
         main->interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
         main->interactor->SetEventInformation(start[0]+12,start[1]);
@@ -1855,12 +1859,17 @@ void TestControlPointEditing()
         InteractionEvent release;release.viewId="main";release.x=start[0]+12;release.y=start[1];release.eventKind=InteractionEventKind::PrimaryRelease;
         (void)host->binding.onAction("roi.control.edit",release,{});
         const auto moved=editor->GetState().draft->nodes[0].primitive.path;
-        const bool lastChanged=std::abs(moved[299][0]-original.path[299][0])>1e-9
-            || std::abs(moved[299][1]-original.path[299][1])>1e-9
-            || std::abs(moved[299][2]-original.path[299][2])>1e-9;
+        std::size_t changedIndex=static_cast<std::size_t>(-1);
+        for(std::size_t i=0;i<moved.size() && i<original.path.size() && changedIndex==static_cast<std::size_t>(-1);++i)
+            if(moved[i][0]!=original.path[i][0]||moved[i][1]!=original.path[i][1]||moved[i][2]!=original.path[i][2])changedIndex=i;
         bool othersSame=moved.size()==original.path.size();
-        for(std::size_t i=0;othersSame && i+1<moved.size();++i)if(moved[i]!=original.path[i])othersSame=false;
-        Require(lastChanged && othersSame,"3D widget drag did not change exactly the last dense control point");
+        for(std::size_t i=0;othersSame && i<moved.size();++i)
+            if(i!=changedIndex && moved[i]!=original.path[i])othersSame=false;
+        Require(changedIndex!=static_cast<std::size_t>(-1),
+            "3D widget dense drag did not change any control point");
+        Require(changedIndex==299 && othersSame,
+            ("3D widget drag did not change exactly the last dense control point (changed index "
+             +std::to_string(changedIndex)+")").c_str());
         Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"3D widget dense undo failed");
         Require(editor->GetState().draft->nodes[0].primitive.path==original.path,"3D widget dense undo did not restore exactly");
         cancelDraft();
