@@ -11814,7 +11814,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     shot("remove-inside");
     mark("remove-confirmed", "remove");
     if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
-    waitUntil([&]() { return state()["isConfirmed"].toBool(); }, 600000);
+    // FinishEditing 只表示确认开始；必须等 BuildResult 发布完成（保存 ROI 可用）再继续。
+    waitUntil([&]() {
+        auto* save = findChild<QPushButton*>("crop-save-roi");
+        return save && save->isEnabled() && state()["isConfirmed"].toBool();
+    }, 900000);
     dumpState();
     shot("remove-confirmed");
     mark("keep", "keep");
@@ -11824,7 +11828,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     shot("keep-inside");
     mark("keep-confirmed", "keep");
     if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
-    waitUntil([&]() { return state()["isConfirmed"].toBool(); }, 600000);
+    waitUntil([&]() {
+        auto* save = findChild<QPushButton*>("crop-save-roi");
+        return save && save->isEnabled() && state()["isConfirmed"].toBool();
+    }, 900000);
     dumpState();
     shot("keep-confirmed");
     // 增量：确认后切换保留方式，必须在上一次已应用节点上追加，不能清空已有结果。
