@@ -661,6 +661,7 @@ void PrototypePage::SetVectorValue(const QString& fieldId, const QJsonArray& val
 void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, const QJsonObject& groupWhen, FieldWidgets& out)
 {
     out.fieldId = field.id;
+    out.bindKind = field.bindKind;
     // 字段自身的 when 优先于所在分组；两者都不满足时由 UpdateConditions 隐藏。
     out.when = field.when.isEmpty() ? groupWhen : field.when;
     auto* row = new QWidget(m_body);
@@ -1493,7 +1494,19 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             m_values.insert(field.id, checked);
             if (field.bindKind == "viewVisible" && onViewVisible) onViewVisible(field.bindConstant.toString(), checked);
             else if (field.bindKind == "sliceVisible" && onSliceViewsVisible) onSliceViewsVisible(checked);
-            else if (field.bindKind == "grayImageVisible" && onGrayImageVisible) onGrayImageVisible(checked);
+            else if (field.bindKind == "grayImageVisible") {
+                // 2D“显示切片”与“切片灰度图像”共用同一 Host 灰度状态：
+                // 先镜像同 bindKind 的复选框（阻断信号，避免二次下发），再只发一次请求。
+                for (auto& other : m_fields) {
+                    if (other.fieldId == field.id || other.bindKind != "grayImageVisible"
+                        || !other.check) continue;
+                    const QSignalBlocker blocker(other.check);
+                    other.check->setChecked(checked);
+                    m_values.insert(other.fieldId, checked);
+                    m_userEdited.insert(other.fieldId);
+                }
+                if (onGrayImageVisible) onGrayImageVisible(checked);
+            }
             else if (field.bindKind == "contentVisible" && onContentVisible) onContentVisible(checked);
             else if (field.bindKind == "surface3DVisible" && onSurface3DVisible) onSurface3DVisible(checked);
             else if (field.bindKind == "surfaceSliceVisible" && onSurfaceSliceVisible) onSurfaceSliceVisible(checked);

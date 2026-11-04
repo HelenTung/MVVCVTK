@@ -236,7 +236,9 @@ ProtoPageSpec BuildDisplaySpec()
     if (auto* field = FindField(groups, "display-mode")) { field->applyOnChange = true; field->bindKind = "viewMode"; }
     Bind(groups, "display-quality", "Set", "quality", "string");
     if (auto* field = FindField(groups, "display-quality")) { field->applyOnChange = true; field->bindKind = "viewQuality"; }
-    if (auto* field = FindField(groups, "display-slices")) field->bindKind = "sliceVisible";
+    // 2D“显示切片”只控制切片视窗内的灰度图像，不再切换三视图/仅三维布局；
+    // 与“切片灰度图像”共用 Host VisFlags::GrayImage 状态，两控件互相镜像。
+    if (auto* field = FindField(groups, "display-slices")) field->bindKind = "grayImageVisible";
     Bind(groups, "display-opacity", "Set", "opacity", "number");
     if (auto* field = FindField(groups, "display-opacity")) { field->applyOnChange = true; field->bindKind = "viewOpacity"; }
     Range(groups, "display-opacity", 0, 1, 0.001);

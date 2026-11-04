@@ -236,6 +236,7 @@ private:
         QToolButton* groupToggle = nullptr;
         QJsonObject when;
         QString fieldId;
+        QString bindKind;
     };
     QVector<FieldWidgets> m_fields;
     QVector<FieldWidgets> m_groups;
