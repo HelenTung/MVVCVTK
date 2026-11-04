@@ -2541,7 +2541,8 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
         {QStringLiteral("selectionMode"), QStringLiteral("Replace")},
         {QStringLiteral("outputMode"), QStringLiteral("CreateNew")},
         {QStringLiteral("name"), QStringLiteral("预览包围盒")},
-        {QStringLiteral("group"), QString()},
+        {QStringLiteral("group"), QStringLiteral("")},
+        {QStringLiteral("isArchived"), false},
         {QStringLiteral("description"), QStringLiteral("来自表面预览 %1 的点集包围盒").arg(previewId)}};
     std::cout << "ROI_FROM_PREVIEW ok=1 preview=" << previewId.toStdString()
               << " center=" << center[0].toDouble() << "," << center[1].toDouble() << "," << center[2].toDouble()
@@ -2551,7 +2552,8 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
     roiPanel->SetParameterPatch(QStringLiteral("SetDraft"), patch);
     roiPanel->SendAction(QStringLiteral("Begin"), patch,
         [this, roiPanel, patch, previewId](const QString& status, const QJsonObject& result) {
-            std::cout << "ROI_FROM_PREVIEW step=begin status=" << status.toStdString() << '\n';
+            std::cout << "ROI_FROM_PREVIEW step=begin status=" << status.toStdString()
+                      << " message=" << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
             if (!roiPanel || status != QStringLiteral("Succeeded")) {
                 const auto message = result.value(QStringLiteral("message")).toString();
                 ShowMessage(message.isEmpty() ? QStringLiteral("创建区域失败。") : message);
@@ -2560,7 +2562,8 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
             roiPanel->SetParameterPatch(QStringLiteral("SetDraft"), patch);
             roiPanel->SendAction(QStringLiteral("SetDraft"), patch,
                 [this, roiPanel, patch, previewId](const QString& draftStatus, const QJsonObject& draftResult) {
-                    std::cout << "ROI_FROM_PREVIEW step=draft status=" << draftStatus.toStdString() << '\n';
+                    std::cout << "ROI_FROM_PREVIEW step=draft status=" << draftStatus.toStdString()
+                              << " message=" << draftResult.value(QStringLiteral("message")).toString().toStdString() << '\n';
                     if (!roiPanel || draftStatus != QStringLiteral("Succeeded")) {
                         const auto message = draftResult.value(QStringLiteral("message")).toString();
                         ShowMessage(message.isEmpty() ? QStringLiteral("设置区域范围失败。") : message);
@@ -2909,12 +2912,8 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     // 正式结果已终态，但集成树可能在显示/读回阶段仍有在途任务；给有界等待并如实记录。
     const bool pendingInitially = surface->GetHasPending();
     const bool pendingCleared = !pendingInitially || waitFor([surface] { return !surface->GetHasPending(); }, 30000);
-    // 集成树可能在正式完成后因排队预览重新进入预览态；记录后按用户路径显式清理。
+    // 正式任务结束后预览不应再出现；这里只测量，不再代为清理，出现即判失败。
     const bool previewReappeared = previewActive();
-    if (previewReappeared) {
-        surface->SendAction(QStringLiteral("ClearPreview"), {});
-        waitSettled(30000);
-    }
     const bool surfacePending = surface->GetHasPending();
     const bool determineOk = latestStatus == QStringLiteral("Succeeded")
         && hasResult && formalMesh > 0 && formalSlice > 0 && areaObjects > 0
