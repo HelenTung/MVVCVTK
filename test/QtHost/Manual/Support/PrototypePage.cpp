@@ -1187,6 +1187,14 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         row->setToolTip(DisabledText(field));
     }
     m_values.insert(field.id, FieldValue(field, out));
+    if (field.id == "crop-keep" || field.id == "crop-shape") {
+        QString states;
+        if (out.modes) for (auto* b : out.modes->buttons())
+            states += b->property("fieldValue").toString() + (b->isChecked() ? "=1;" : "=0;");
+        std::cout << "CROP_UI build id=" << field.id.toStdString()
+                  << " value=" << FieldValue(field, out).toVariant().toString().toStdString()
+                  << " states=" << states.toStdString() << '\n';
+    }
     ConnectField(field, out);
     layout->addWidget(row);
 }
@@ -1520,6 +1528,12 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             "crop-radius", "crop-height", "crop-angles"};
         if (previewFields.contains(field.id)) {
             const bool modeField = field.id == "crop-shape" || field.id == "crop-keep";
+            std::cout << "CROP_UI commit id=" << field.id.toStdString()
+                      << " value=" << value.toVariant().toString().toStdString()
+                      << " shapeVal=" << m_values.value("crop-shape").toString().toStdString()
+                      << " keepVal=" << m_values.value("crop-keep").toString().toStdString()
+                      << " ready=" << (CropInputsReady() ? 1 : 0)
+                      << " entered=" << (m_cropEntered ? 1 : 0) << '\n';
             if (!CropInputsReady()) {
                 // 取消勾选 = 中性态：结束工具并清理本次未确认预览，已确认结果保留。
                 if (m_cropEntered || !m_cropPreviewNode.isEmpty() || m_cropPreviewing) CancelCropPreview();
@@ -2915,6 +2929,7 @@ void PrototypePage::ResetCropTracking()
 void PrototypePage::ScheduleCropPreview()
 {
     if (m_spec.id != "crop" || !m_panel) return;
+    std::cout << "CROP_UI schedule" << std::endl;
     // 页面参数连续变化时只保留最后一次：250 ms 防抖，避免每敲一位就追加历史。
     if (!m_cropAutoTimer) {
         m_cropAutoTimer = new QTimer(this);
@@ -2926,6 +2941,10 @@ void PrototypePage::ScheduleCropPreview()
 }
 void PrototypePage::OnCropAutoPreview()
 {
+    std::cout << "CROP_UI auto entered=" << (m_cropEntered ? 1 : 0)
+              << " ready=" << (CropInputsReady() ? 1 : 0)
+              << " previewing=" << (m_cropPreviewing ? 1 : 0)
+              << " node=" << m_cropPreviewNode.toStdString() << std::endl;
     if (m_spec.id != "crop" || !m_panel || !m_cropEntered || !CropInputsReady()) return;
     // 预览链进行中：等它结束再按最新参数重建，不并发追加历史。
     if (m_cropPreviewing || m_cropConfirming) { ScheduleCropPreview(); return; }
@@ -2981,6 +3000,10 @@ void PrototypePage::CancelCropPreview()
 bool PrototypePage::SendCropPreview()
 {
     if (!m_panel) return false;
+    std::cout << "CROP_UI preview entry previewing=" << (m_cropPreviewing ? 1 : 0)
+              << " warmDone=" << (m_cropWarmDone ? 1 : 0)
+              << " shape=" << m_values.value("crop-shape").toString().toStdString()
+              << " keep=" << m_values.value("crop-keep").toString().toStdString() << std::endl;
     // 预热未完成时用户点了预览：把这次点击排到预热之后，按钮始终可点，
     // 预热本身只是后台优化，失败也会在放弃时立即放行。
     if (GetPageId() == "crop" && !m_cropWarmDone) {

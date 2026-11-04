@@ -11764,15 +11764,42 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     waitPreview("enter");
     dump("enter", "enter");
     shot("enter-cylinder");
-    // 圆柱两方向：RemoveInside / KeepInside。
+    // 圆柱两方向：RemoveInside / KeepInside；预览后确认，形成确认节点。
     click("crop-keep-RemoveInside");
     waitPreview("remove");
     dump("remove", "remove");
     shot("remove-inside");
+    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    waitUntil([&]() { return state()["isConfirmed"].toBool(); }, 600000);
+    dump("remove-confirmed", "remove");
+    shot("remove-confirmed");
     click("crop-keep-KeepInside");
     waitPreview("keep");
     dump("keep", "keep");
     shot("keep-inside");
+    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    waitUntil([&]() { return state()["isConfirmed"].toBool(); }, 600000);
+    dump("keep-confirmed", "keep");
+    shot("keep-confirmed");
+    // 增量：确认后改半径，必须在上一次已应用节点上追加，不能清空已有结果。
+    const auto confirmedHead = state()["appliedHead"].toString();
+    if (auto* radius = findChild<QLineEdit*>("crop-radius")) {
+        radius->setText(QString::number(radius->text().toDouble() * 0.8, 'g', 8));
+        QMetaObject::invokeMethod(radius, "editingFinished", Qt::DirectConnection);
+    }
+    waitPreview("increment");
+    dump("increment", "increment");
+    {
+        const auto value = state();
+        const auto head = value["appliedHead"].toString();
+        QString parent;
+        for (const auto& node : value["nodes"].toArray()) {
+            const auto object = node.toObject();
+            if (object["nodeId"].toString() == head) parent = object["parentNodeId"].toString();
+        }
+        note(QString("CROP CHECK name=increment previousHead=%1 head=%2 parentOfHead=%3 ok=%4")
+            .arg(confirmedHead, head, parent).arg(parent == confirmedHead ? 1 : 0));
+    }
     // A→B 切换。
     click("crop-shape-Sphere");
     waitPreview("switch-sphere");
