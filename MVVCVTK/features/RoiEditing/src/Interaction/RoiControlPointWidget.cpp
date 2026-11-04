@@ -224,7 +224,9 @@ public:
                 InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
             handle->representation->GetSelectedProperty()->SetColor(
                 InteractionTheme::selected[0],InteractionTheme::selected[1],InteractionTheme::selected[2]);
-            handle->representation->SetHandleSize(8);
+            // 与 ROI 2D 控制点的 SetPointSize(7) 保持一致；裁切手柄为 8，
+            // 这里取同一 ROI 编辑会话的 2D 值，不引入新的手柄尺寸。
+            handle->representation->SetHandleSize(7);
             handle->widget->AllowHandleResizeOff();
             handle->widget->EnableAxisConstraintOff();
             handle->widget->SetRepresentation(handle->representation);
