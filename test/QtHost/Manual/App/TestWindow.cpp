@@ -95,6 +95,7 @@
 #include <vtkImageSlice.h>
 #include <vtkMatrix4x4.h>
 #include <vtkOpenGLRenderWindow.h>
+#include <vtkActor2DCollection.h>
 #include <vtkActorCollection.h>
 #include <vtkProp3D.h>
 #include <vtkPropCollection.h>
