@@ -16,6 +16,7 @@
 #include <tuple>
 #include <type_traits>
 #include <cstring>
+#include <unordered_map>
 #include <Windows.h>
 
 #ifndef MVVCVTK_SURFACE_SEED_CACHE_BYTES
@@ -477,7 +478,7 @@ SurfaceSeedStatus BuildSeedMesh(
         unsigned usedThreads = 1;
         if (cpuPlan.threadLimit > 1) {
             try {
-                usedThreads = SurfaceCpu::RunPointSampling(totalNodes, cpuPlan.threadLimit, cancelled,
+                usedThreads = SurfaceCpu::RunPooledPointSampling(totalNodes, cpuPlan.threadLimit, cancelled,
                     [&](std::size_t begin, std::size_t finish) {
                         if (failed.load()) return;
                         const auto slot = nextBlock.fetch_add(1);
@@ -523,6 +524,282 @@ SurfaceSeedStatus BuildSeedMesh(
         // 临时计时探针（仅本地定位，不合入）。
         double totalFillMs = 0, totalScanMs = 0;
         std::uint64_t batchBlocks = 0;
+        // F1：块级并行扫描。每块使用局部标签/edge map/输出，按块序用全局 edge→vertex
+        // 重映射合并；边界重复顶点在合并时复用先出现块的 ID，保持串行创建顺序。
+        struct ParallelEdgeKey final {
+            std::int64_t z = 0;
+            std::uint64_t key = 0;
+            bool operator==(const ParallelEdgeKey &other) const noexcept {
+                return z == other.z && key == other.key;
+            }
+        };
+        struct ParallelEdgeKeyHash final {
+            std::size_t operator()(const ParallelEdgeKey &value) const noexcept {
+                return std::hash<std::int64_t>{}(value.z) ^
+                    (std::hash<std::uint64_t>{}(value.key) << 1);
+            }
+        };
+        struct ParallelBlockResult final {
+            bool isOk = false;
+            std::vector<Point> points;
+            std::vector<SurfaceSeedTriangle> triangles;
+            std::vector<ParallelEdgeKey> pointKeys;
+            std::uint64_t scanned = 0, skipped = 0, uniform = 0;
+        };
+        const auto runParallelBlockScan = [&]() -> bool {
+            const auto blockCount = std::size_t(
+                (range[5] - range[4] + std::int64_t(effectiveBlockDepth) - 1) /
+                std::int64_t(effectiveBlockDepth));
+            if (blockCount < 2) return false;
+            std::vector<ParallelBlockResult> results(blockCount);
+            std::atomic<bool> failed{false};
+            const auto countUniformParallel = [&](ParallelBlockResult &result, std::size_t count) {
+                while (count) {
+                    const auto offset = result.scanned & 1023U;
+                    if (!offset) {
+                        ++result.scanned;
+                        --count;
+                        if (cancelled && cancelled()) return false;
+                    } else {
+                        const auto step = std::min<std::size_t>(count, 1024U - offset);
+                        result.scanned += step;
+                        count -= step;
+                    }
+                }
+                return true;
+            };
+            const auto scanParallelBlock = [&](ParallelBlockResult &result,
+                                               const std::int64_t block, const std::int64_t end) {
+                const auto planeCount = std::size_t(end - block) + 1;
+                std::vector<unsigned char> tags(planeCount * planeNodes);
+                for (std::size_t plane = 0; plane < planeCount; ++plane) {
+                    const auto z = block + static_cast<std::int64_t>(plane);
+                    for (std::int64_t y = range[2]; y <= range[3]; ++y) {
+                        for (std::int64_t x = range[0]; x <= range[1]; ++x) {
+                            if (cancelled && cancelled()) return false;
+                            const auto index = GetIndex(grid, static_cast<int>(x),
+                                static_cast<int>(y), static_cast<int>(z));
+                            const auto value = readScalar(index);
+                            const bool invalid = (HasMask && !grid.validity[index]) ||
+                                !std::isfinite(value);
+                            tags[plane * planeNodes +
+                                 std::size_t(y - range[2]) * nodeWidth +
+                                 std::size_t(x - range[0])] =
+                                static_cast<unsigned char>((value >= iso ? 1U : 0U) |
+                                    (invalid ? 2U : 0U));
+                        }
+                    }
+                }
+                std::unordered_map<ParallelEdgeKey, std::uint32_t, ParallelEdgeKeyHash> edgeMap;
+                for (std::int64_t zz = block; zz < end; ++zz) {
+                    const auto *lowerTags = tags.data() +
+                        std::size_t(zz - block) * planeNodes;
+                    const auto *upperTags = lowerTags + planeNodes;
+                    for (std::int64_t yy = range[2]; yy < range[3]; ++yy) {
+                        if (cancelled && cancelled()) return false;
+                        std::array<double, 8> scalar{};
+                        unsigned invalidCorners = 0, code = 0;
+                        bool scalarReady = false;
+                        for (std::int64_t xx = range[0]; xx < range[1]; ++xx) {
+                            const bool shifted = xx != range[0];
+                            const auto x = std::size_t(xx - range[0]);
+                            const auto y = std::size_t(yy - range[2]);
+                            const auto base = y * nodeWidth + x;
+                            constexpr auto runCells = sizeof(std::uint64_t);
+                            if (std::uint64_t(range[1] - xx) >= runCells) {
+                                const auto *a = lowerTags + base;
+                                const auto *b = a + nodeWidth;
+                                const auto *c = upperTags + base;
+                                const auto *d = c + nodeWidth;
+                                const auto tag = a[0];
+                                bool uniform = tag <= 1;
+                                const auto pattern = tag ? UINT64_C(0x0101010101010101) : UINT64_C(0);
+                                for (const auto *row : {a,b,c,d}) {
+                                    std::uint64_t word = 0;
+                                    std::memcpy(&word, row, sizeof(word));
+                                    uniform = uniform && word == pattern && row[runCells] == tag;
+                                }
+                                if (uniform) {
+                                    const auto before = result.scanned;
+                                    if (!countUniformParallel(result, runCells)) return false;
+                                    if (grid.audit)
+                                        result.uniform += result.scanned - before;
+                                    code = tag ? 255U : 0U;
+                                    invalidCorners = 0;
+                                    scalarReady = false;
+                                    xx += runCells - 1;
+                                    continue;
+                                }
+                            }
+                            if ((result.scanned++ & 1023U) == 0 && cancelled && cancelled())
+                                return false;
+                            if (shifted) {
+                                invalidCorners = ((invalidCorners & 0x22U) >> 1) |
+                                                 ((invalidCorners & 0x44U) << 1);
+                                code = ((code & 0x22U) >> 1) | ((code & 0x44U) << 1);
+                            } else { invalidCorners = 0; code = 0; }
+                            for (unsigned corner = 0; corner < 8; ++corner) {
+                                if (shifted && (corner == 0 || corner == 3 || corner == 4 || corner == 7))
+                                    continue;
+                                const auto tag = (corners[corner][2] ? upperTags : lowerTags)[
+                                    base + corners[corner][1] * nodeWidth + corners[corner][0]];
+                                if (tag & 2U) invalidCorners |= 1U << corner;
+                                if (tag & 1U) code |= 1U << corner;
+                            }
+                            if (invalidCorners || cases[code].edges[0] < 0) {
+                                scalarReady = false;
+                                if (invalidCorners) ++result.skipped;
+                                continue;
+                            }
+                            const bool reuse = scalarReady && shifted;
+                            if (reuse) {
+                                scalar[0]=scalar[1];scalar[3]=scalar[2];
+                                scalar[4]=scalar[5];scalar[7]=scalar[6];
+                            }
+                            for (unsigned corner = 0; corner < 8; ++corner) {
+                                if (reuse && (corner == 0 || corner == 3 || corner == 4 || corner == 7))
+                                    continue;
+                                scalar[corner] = readScalar(GetIndex(grid,
+                                    static_cast<int>(xx) + corners[corner][0],
+                                    static_cast<int>(yy) + corners[corner][1],
+                                    static_cast<int>(zz) + corners[corner][2]));
+                            }
+                            scalarReady = true;
+                            const auto *entries = cases[code].edges;
+                            if (entries[0] < 0) continue;
+                            std::array<std::uint32_t, 12> cellIds;
+                            cellIds.fill(UINT32_MAX);
+                            for (unsigned t = 0; t < 15 && entries[t] >= 0; t += 3) {
+                                SurfaceSeedTriangle triangle;
+                                for (unsigned v = 0; v < 3; ++v) {
+                                    const auto edgeId = entries[t + v];
+                                    if (cellIds[edgeId] != UINT32_MAX) {
+                                        triangle.vertices[v] = cellIds[edgeId];
+                                        continue;
+                                    }
+                                    const int a = edges[edgeId][0], b = edges[edgeId][1];
+                                    Point indexA{double(xx + corners[a][0]), double(yy + corners[a][1]),
+                                                 double(zz + corners[a][2])};
+                                    Point indexB{double(xx + corners[b][0]), double(yy + corners[b][1]),
+                                                 double(zz + corners[b][2])};
+                                    double fraction = (iso - scalar[a]) / (scalar[b] - scalar[a]);
+                                    fraction = std::clamp(fraction, 0.0, 1.0);
+                                    std::array<std::int64_t, 3> edgeOrigin{};
+                                    unsigned axis = 0;
+                                    for (unsigned d = 0; d < 3; ++d) {
+                                        edgeOrigin[d] = static_cast<std::int64_t>(
+                                            std::min(indexA[d], indexB[d]));
+                                        if (indexA[d] != indexB[d]) axis = d;
+                                    }
+                                    if (fraction == 0 || fraction == 1) {
+                                        const auto &corner = fraction == 0 ? indexA : indexB;
+                                        for (unsigned d = 0; d < 3; ++d)
+                                            edgeOrigin[d] = static_cast<std::int64_t>(corner[d]);
+                                        axis = 3;
+                                    }
+                                    const auto edgeX = std::uint64_t(edgeOrigin[0] - range[0]);
+                                    const auto edgeY = std::uint64_t(edgeOrigin[1] - range[2]);
+                                    const auto key = (edgeY * std::uint64_t(nodeWidth) + edgeX) * 4U + axis;
+                                    const ParallelEdgeKey edgeKey{edgeOrigin[2], key};
+                                    const auto found = edgeMap.find(edgeKey);
+                                    std::uint32_t foundId = 0;
+                                    if (found != edgeMap.end()) {
+                                        foundId = found->second;
+                                    } else {
+                                        Point index{};
+                                        for (unsigned d = 0; d < 3; ++d)
+                                            index[d] = indexA[d] + fraction * (indexB[d] - indexA[d]);
+                                        const auto point = ToModel(grid, index);
+                                        if (!std::all_of(point.begin(), point.end(),
+                                                         [](double value) { return std::isfinite(value); }))
+                                            return false;
+                                        foundId = static_cast<std::uint32_t>(result.points.size());
+                                        result.points.push_back(point);
+                                        result.pointKeys.push_back(edgeKey);
+                                        edgeMap.emplace(edgeKey, foundId);
+                                    }
+                                    cellIds[edgeId] = triangle.vertices[v] = foundId;
+                                }
+                                if (triangle.vertices[0] != triangle.vertices[1] &&
+                                    triangle.vertices[1] != triangle.vertices[2] &&
+                                    triangle.vertices[0] != triangle.vertices[2])
+                                    result.triangles.push_back(triangle);
+                            }
+                        }
+                    }
+                }
+                return true;
+            };
+            const auto job = [&](std::size_t begin, std::size_t finish, unsigned) {
+                for (auto index = begin; index < finish; ++index) {
+                    if (failed.load()) return;
+                    if (cancelled && cancelled()) { failed.store(true); return; }
+                    const auto block = range[4] + static_cast<std::int64_t>(index) *
+                        std::int64_t(effectiveBlockDepth);
+                    const auto end = std::min<std::int64_t>(range[5],
+                        block + std::int64_t(effectiveBlockDepth));
+                    if (!scanParallelBlock(results[index], block, end)) {
+                        failed.store(true);
+                        return;
+                    }
+                    results[index].isOk = true;
+                }
+            };
+            unsigned usedThreads = 1;
+            try {
+                usedThreads = SurfaceCpu::RunPooledTasks(blockCount, cpuPlan.threadLimit,
+                    cancelled, job);
+            } catch (...) {
+                return false;
+            }
+            if (failed.load()) return false;
+            std::size_t totalPoints = 0, totalTriangles = 0;
+            for (const auto &result : results) {
+                if (!result.isOk) return false;
+                totalPoints += result.points.size();
+                totalTriangles += result.triangles.size();
+            }
+            if (!meshBudget(totalPoints, totalTriangles)) return false;
+            std::unordered_map<ParallelEdgeKey, std::uint32_t, ParallelEdgeKeyHash> globalEdgeMap;
+            for (auto &result : results) {
+                std::vector<std::uint32_t> localToGlobal(result.points.size());
+                for (std::size_t i = 0; i < result.points.size(); ++i) {
+                    const auto found = globalEdgeMap.find(result.pointKeys[i]);
+                    if (found != globalEdgeMap.end()) {
+                        localToGlobal[i] = found->second;
+                        continue;
+                    }
+                    const auto id = static_cast<std::uint32_t>(points.size());
+                    points.push_back(result.points[i]);
+                    globalEdgeMap.emplace(result.pointKeys[i], id);
+                    localToGlobal[i] = id;
+                }
+                for (const auto &triangle : result.triangles) {
+                    SurfaceSeedTriangle output = triangle;
+                    for (auto &vertex : output.vertices)
+                        vertex = localToGlobal[vertex];
+                    triangles.push_back(output);
+                }
+                stats.scannedCellCount += result.scanned;
+                stats.skippedCellCount += result.skipped;
+                ++stats.blockCount;
+                if (grid.audit) grid.audit->uniformCellCount += result.uniform;
+            }
+            stats.processedExtent = range;
+            if (grid.audit) {
+                grid.audit->classifiedNodeCount =
+                    static_cast<std::uint64_t>(range[5] - range[4] + 1) * planeNodes;
+                grid.audit->maxClassificationThreadsUsed = std::max(
+                    grid.audit->maxClassificationThreadsUsed,
+                    static_cast<std::uint32_t>(usedThreads));
+            }
+            return true;
+        };
+        bool parallelScanDone = false;
+        if (cpuPlan.threadLimit > 1) {
+            parallelScanDone = runParallelBlockScan();
+        }
+        if (!parallelScanDone) {
         for (std::int64_t block = range[4]; block < range[5]; block += effectiveBlockDepth)
         {
             ++stats.blockCount;
@@ -751,6 +1028,7 @@ SurfaceSeedStatus BuildSeedMesh(
                 releaseBatchAfterBlock = false;
                 if (grid.audit) ++grid.audit->budgetFallbackCount;
             }
+        }
         }
         // 临时计时探针（仅本地定位，不合入）。
         std::fprintf(stdout,
