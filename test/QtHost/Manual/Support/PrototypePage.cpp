@@ -830,27 +830,34 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             group->setExclusive(!field.cancellable);
             const int columns = field.columns > 0 ? field.columns : std::max(1, field.options.size());
             for (int index = 0; index < field.options.size(); ++index) {
-                auto* button = new QToolButton(holder);
-                button->setObjectName(field.id + "-" + field.options[index].first);
                 const auto label = field.options[index].second;
-                if (label.contains('\n')) {
-                    // QToolButton 不自动换行；图册把长标签折成两行，这里用内部标签呈现。
-                    auto* inner = new QLabel(label, button);
-                    inner->setAlignment(Qt::AlignCenter);
-                    inner->setAttribute(Qt::WA_TransparentForMouseEvents);
-                    auto* innerLayout = new QVBoxLayout(button);
-                    innerLayout->setContentsMargins(6, 4, 6, 4);
-                    innerLayout->addWidget(inner);
-                    // 样式表的字号在 polish 之后才生效，初始 sizeHint 偏小；等样式就位再定高。
-                    QTimer::singleShot(0, button, [button, inner]() {
-                        button->setFixedHeight(inner->sizeHint().height() + 10);
-                    });
+                QAbstractButton* button = nullptr;
+                if (field.checkStyle) {
+                    // 勾选框外观：只换控件，互斥/可取消/提交仍复用 modes 的同一套逻辑。
+                    button = new QCheckBox(label, holder);
                 } else {
-                    button->setText(label);
+                    auto* tool = new QToolButton(holder);
+                    tool->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+                    tool->setCheckable(true);
+                    if (label.contains('\n')) {
+                        // QToolButton 不自动换行；图册把长标签折成两行，这里用内部标签呈现。
+                        auto* inner = new QLabel(label, tool);
+                        inner->setAlignment(Qt::AlignCenter);
+                        inner->setAttribute(Qt::WA_TransparentForMouseEvents);
+                        auto* innerLayout = new QVBoxLayout(tool);
+                        innerLayout->setContentsMargins(6, 4, 6, 4);
+                        innerLayout->addWidget(inner);
+                        // 样式表的字号在 polish 之后才生效，初始 sizeHint 偏小；等样式就位再定高。
+                        QTimer::singleShot(0, tool, [tool, inner]() {
+                            tool->setFixedHeight(inner->sizeHint().height() + 10);
+                        });
+                    } else {
+                        tool->setText(label);
+                    }
+                    tool->setProperty("uiMode", true);
+                    button = tool;
                 }
-                button->setProperty("uiMode", true);
-                button->setCheckable(true);
-                button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+                button->setObjectName(field.id + "-" + field.options[index].first);
                 button->setProperty("fieldValue", field.options[index].first);
                 if (field.disabledOptions.contains(field.options[index].first)) {
                     // 保留可见入口但不可选；原因放 tooltip，避免静默按小端读取。

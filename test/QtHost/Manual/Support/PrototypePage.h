@@ -68,6 +68,8 @@ struct ProtoField {
     // 可取消的互斥勾选：同组最多一个；再次点击已选项取消，取消值取 emptyValue。
     bool cancellable = false;
     QString emptyValue;
+    // 勾选框外观：modes 字段用 QCheckBox 呈现，仍复用同一互斥/可取消/提交逻辑。
+    bool checkStyle = false;
     // 图册结构：同一非空 row 的字段横向并排；axisLabels 覆盖 vector 的 X/Y/Z 标签。
     QString row;
     QStringList axisLabels;

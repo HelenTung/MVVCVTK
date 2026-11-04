@@ -465,6 +465,7 @@ ProtoPageSpec BuildRoiSpec()
     tool.columns = 4;
     // 工具组可取消：取消后回到中性态“选择”，不自动回退上一工具。
     tool.cancellable = true;
+    tool.checkStyle = true;
     tool.emptyValue = "None";
     auto& brushRadius = AddField(toolGroup, "roi-brush-radius", "笔刷半径 / mm", "text", "1.0");
     brushRadius.when = WhenAny("roi-tool", {"DrawBrush2D", "DrawBrush3D"});
@@ -479,7 +480,6 @@ ProtoPageSpec BuildRoiSpec()
     auto& identityGroup = AddGroup(spec.groups, "区域");
     AddField(identityGroup, "roi-name", "名称", "text", "区域");
     auto& metaGroup = AddGroup(spec.groups, "元信息");
-    AddField(metaGroup, "roi-group", "分组", "text");
     AddField(metaGroup, "roi-description", "描述", "text");
     auto& roiArchived = AddField(metaGroup, "roi-archived", "归档", "check", "false");
     roiArchived.when = WhenAny("roi-task", {"edit"});
@@ -493,6 +493,7 @@ ProtoPageSpec BuildRoiSpec()
     shape.columns = 3;
     // 形状组可取消：取消后无形状，形状参数隐藏；创建态禁用保存，编辑态恢复目标形状。
     shape.cancellable = true;
+    shape.checkStyle = true;
     // 中心只在后端实际读取 centerMM 的形状显示；圆角矩形/轮廓/投影轮廓/掩膜由
     // 各自的平面矩阵或掩膜定义，不消费中心。
     const auto centerWhen = WhenAny("roi-shape", {"Box", "Sphere", "Cylinder", "Ellipsoid",
@@ -867,7 +868,6 @@ ProtoPageSpec BuildRoiSpec()
     if (auto* field = FindField(groups, "roi-selection-mode")) field->applyOnChange = true;
     Bind(groups, "roi-output-mode", draft, "outputMode", "string");
     Bind(groups, "roi-name", draft, "name", "string");
-    Bind(groups, "roi-group", draft, "group", "string");
     Bind(groups, "roi-description", draft, "description", "string");
     Bind(groups, "roi-archived", draft, "isArchived", "bool");
     if (auto* field = FindField(groups, "roi-edit-target")) {
