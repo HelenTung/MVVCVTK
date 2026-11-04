@@ -1050,6 +1050,8 @@ ProtoPageSpec BuildPartSpec()
     auto& tab = AddField(tabs, "part-tabs", "", "modes", "segment");
     Options(tab, {{"segment", "分割"}, {"edit", "零件编辑"}});
     tab.columns = 2;
+    // 与 ROI/裁切同一套可取消互斥勾选：再次点击已选项回到中性，不自动回退上一项。
+    tab.cancellable = true;
     auto& segment = AddGroup(spec.groups, {}, WhenIs("part-tabs", "segment"));
     AddField(segment, "part-threshold", "分割灰度阈值", "text");
     AddField(segment, "part-minimum", "最小零件体素数", "text", "1");
@@ -1062,6 +1064,8 @@ ProtoPageSpec BuildPartSpec()
     Options(tools, {{"paint", "涂绘"}, {"erase", "擦除"}, {"fill", "填充"}, {"island", "孤岛"},
         {"grow", "生长"}, {"split", "拆分"}, {"merge", "合并"}, {"remove", "删除"}});
     tools.columns = 3;
+    // 工具组可取消：再次点击已选工具退出到中性，切换工具由互斥勾选保证只留一个。
+    tools.cancellable = true;
     const auto editTool = [](const QJsonArray& tools) { return QJsonObject{{"part-tabs", "edit"}, {"part-tools", tools}}; };
     auto& brush = AddGroup(spec.groups, {}, editTool(QJsonArray{"paint", "erase"}));
     auto& radius = AddField(brush, "part-brush-radius", "笔刷半径 / mm", "text", "1");
