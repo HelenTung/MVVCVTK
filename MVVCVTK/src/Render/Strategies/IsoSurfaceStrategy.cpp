@@ -826,7 +826,7 @@ private:
     vtkOpenGLIndexBufferObject* m_aIndex = nullptr;
     std::shared_ptr<const IsoSurfaceProduct> m_queuedProduct;
     std::optional<PreparedUpload> m_preparedUpload;
-    PendingUpload m_pending;
+    std::optional<PendingUpload> m_pending;
     int m_activeSet = 0;
     int m_pendingFrames = 0;
     bool m_customInitialized = false;
