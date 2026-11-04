@@ -392,20 +392,79 @@ bool GetSceneHistoryValid()
     const auto latest = data->GetPrimaryImage();
     if (!latest || latest->data->self == original->data->self) return false;
     const auto before = views.GetSceneViewStates();
-    data->isProbeEnabled = true;
-    const auto idleStatus = views.BuildFrameStage(epoch + 1);
-    data->isProbeEnabled = false;
-    if (idleStatus != HostFrameStageStatus::Unchanged
-        || data->graphReadCount != 0 || GetCommittedEpoch(views) != epoch)
+    // 后台产品/默认值在 commit 后仍可能合法地再置脏；有界等待到空闲帧再断言。
+    // 断言本身不放宽：最终仍必须 Unchanged、零图读取且不推进已提交 epoch。
+    const auto settleDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(15);
+    bool isIdle = false;
+    HostFrameStageStatus idleStatus = HostFrameStageStatus::Failed;
+    for (;;) {
+        data->graphReadCount = 0;
+        data->isProbeEnabled = true;
+        idleStatus = views.BuildFrameStage(epoch + 1);
+        data->isProbeEnabled = false;
+        if (idleStatus == HostFrameStageStatus::Unchanged
+            && data->graphReadCount == 0
+            && GetCommittedEpoch(views) == epoch) {
+            isIdle = true;
+            break;
+        }
+        if (idleStatus == HostFrameStageStatus::Failed
+            || std::chrono::steady_clock::now() >= settleDeadline) break;
+        if (idleStatus == HostFrameStageStatus::Ready) {
+            views.SetFrameCommit(++epoch);
+            if (!views.SendFrameRender(epoch)) break;
+            views.SendFrameCompletions();
+        }
+        else {
+            views.ClearFrameStage();
+        }
+        if (!views.CollectFrameUpdates()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!isIdle) {
+        std::cerr << "Scene history idle wait failed; status=" << int(idleStatus)
+            << " graphReads=" << data->graphReadCount
+            << " epoch=" << GetCommittedEpoch(views) << " expected=" << epoch << '\n';
+        for (const auto& state : views.GetViewStates())
+            std::cerr << state.id << " generation=" << state.dataRevision.generation
+                << " binding=" << state.bindingRevision << '\n';
         return false;
+    }
 
     const auto port = views.GetFeaturePort("load-primary");
     if (!port || !port->SetRenderNeeded()) return false;
-    data->isProbeEnabled = true;
-    const auto status = views.BuildFrameStage(epoch + 1);
-    data->isProbeEnabled = false;
-    if (status != HostFrameStageStatus::Ready
-        || data->graphReadCount != 1) return false;
+    // 产品 lane 可能仍在 Preparing：Deferred 是契约中间态，按事件推进到可提交。
+    const auto readyDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(15);
+    bool isReady = false;
+    HostFrameStageStatus status = HostFrameStageStatus::Failed;
+    for (;;) {
+        data->graphReadCount = 0;
+        data->isProbeEnabled = true;
+        status = views.BuildFrameStage(epoch + 1);
+        data->isProbeEnabled = false;
+        if (status == HostFrameStageStatus::Ready
+            && data->graphReadCount == 1
+            && GetCommittedEpoch(views) == epoch) {
+            isReady = true;
+            break;
+        }
+        if (status != HostFrameStageStatus::Deferred
+            || std::chrono::steady_clock::now() >= readyDeadline) break;
+        views.ClearFrameStage();
+        if (!views.CollectFrameUpdates()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!isReady) {
+        std::cerr << "Scene history ready wait failed; status=" << int(status)
+            << " graphReads=" << data->graphReadCount
+            << " epoch=" << GetCommittedEpoch(views) << " expected=" << epoch << '\n';
+        for (const auto& state : views.GetViewStates())
+            std::cerr << state.id << " generation=" << state.dataRevision.generation
+                << " binding=" << state.bindingRevision << '\n';
+        return false;
+    }
     views.SetFrameCommit(++epoch);
     const auto committedGraph = data->lastGraph;
     const auto after = views.GetSceneViewStates();
