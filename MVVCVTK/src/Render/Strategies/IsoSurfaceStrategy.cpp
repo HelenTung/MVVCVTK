@@ -308,8 +308,9 @@ private:
         m_uploadedProduct.reset();
         m_uploadedIndexCount = 0;
         m_isUsingPreparedIndices = false;
-        m_uploadContextIdentity = nullptr;
-        m_uploadContextCreationTime = 0;
+        // 保留 m_uploadContextIdentity/CreationTime：资源释放可能来自上下文
+        // 重建，下一次 RenderPiece 必须据此识别变化并永久回退，而不是把
+        // 旧 provider 重新挂到新窗口上继续提交。
     }
 
     void MarkFallback(const char* reason)
@@ -346,7 +347,10 @@ private:
     // 目标组对象保留到策略析构，避免后台写入已被释放的 buffer 名称。
     void CheckSharedUploadContext(vtkRenderer* renderer)
     {
-        if (!m_customInitialized || m_fallback) return;
+        // 只按已建立的上下文身份判断：m_customInitialized 可能已被
+        // ReleaseGraphicsResources 复位，但身份仍记录着旧窗口，必须继续
+        // 检测窗口/上下文变化并永久回退。
+        if (m_fallback || !m_uploadContextIdentity) return;
         auto* window = renderer
             ? vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow())
             : nullptr;

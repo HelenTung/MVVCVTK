@@ -2933,6 +2933,99 @@ int GetSharedUploadContextFailCount()
     return failures;
 }
 
+int GetSharedUploadContextSwitchFailCount()
+{
+    int failures = 0;
+    auto image = BuildIsoImage();
+    const auto request1 = GetIsoRequest(image, 1, VolumeQuality::Ultra, 0.0);
+    const auto request2 = GetIsoRequest(image, 2, VolumeQuality::Ultra, 0.5);
+    const auto request3 = GetIsoRequest(image, 3, VolumeQuality::Ultra, 0.8);
+    const auto product1 = IsoSurfaceProductBuilder().BuildProduct(
+        request1, RenderTaskToken{}).product;
+    const auto product2 = IsoSurfaceProductBuilder().BuildProduct(
+        request2, RenderTaskToken{}).product;
+    const auto product3 = IsoSurfaceProductBuilder().BuildProduct(
+        request3, RenderTaskToken{}).product;
+    if (!product1 || !product2 || !product3) {
+        return GetCaseResult(false,
+            "Shared upload context-switch fixture builds three iso products") ? 0 : 1;
+    }
+
+    auto lane = std::make_shared<ManualRenderLane>();
+    auto resources = std::make_shared<RenderResourceCoordinator>(
+        [lane](RenderLaneWork work) { return lane->Start(std::move(work)); });
+    auto provider = std::make_shared<UploadContextProbe>();
+    auto services = std::make_shared<RenderStrategyServices>();
+    services->resources = resources;
+    services->uploadContext = provider;
+    IsoSurfaceStrategy strategy(services);
+    RenderParams params;
+    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoValue = 0.0;
+    const auto commit = [&](const IsoSurfaceBuildRequest& request,
+                            const std::shared_ptr<const IsoSurfaceProduct>& product) {
+        return resources->SetIsoSurfaceProduct(request.key, product)
+            && strategy.SetRenderInputStamp(request.key.inputStamp)
+            && strategy.SetVisualState(params,
+                UpdateFlags::Quality | UpdateFlags::IsoValue)
+            && strategy.SetInputData(image, nullptr)
+            && strategy.SetProductCommit();
+    };
+    auto renderer1 = vtkSmartPointer<vtkRenderer>::New();
+    auto window1 = vtkSmartPointer<vtkRenderWindow>::New();
+    window1->SetOffScreenRendering(1);
+    window1->SetSize(64, 64);
+    window1->SetMultiSamples(0);
+    window1->AddRenderer(renderer1);
+    bool valid = commit(request1, product1);
+    strategy.AttachRenderer(renderer1);
+    renderer1->GetActiveCamera()->SetPosition(20, 18, 22);
+    renderer1->ResetCamera();
+    window1->Render();
+    window1->Render();
+    const int submitsAfterInit = provider->submits;
+
+    // 让一份上传在途，再切换 render window：CheckSharedUploadContext 必须
+    // 识别上下文变化并永久回退（先有界等待 fence，再停止提交）。
+    params.isoValue = 0.5;
+    valid = commit(request2, product2) && valid;
+    window1->Render();
+    const bool didSubmit = provider->submits == submitsAfterInit + 1;
+    auto* pendingFence = provider->lastFence.get();
+
+    auto renderer2 = vtkSmartPointer<vtkRenderer>::New();
+    auto window2 = vtkSmartPointer<vtkRenderWindow>::New();
+    window2->SetOffScreenRendering(1);
+    window2->SetSize(64, 64);
+    window2->SetMultiSamples(0);
+    window2->AddRenderer(renderer2);
+    strategy.AttachRenderer(renderer2);
+    renderer2->GetActiveCamera()->SetPosition(20, 18, 22);
+    renderer2->ResetCamera();
+    window2->Render();
+    const bool isSwitchDetected = pendingFence
+        && pendingFence->lastTimeoutMs == 100;
+    const int submitsAfterSwitch = provider->submits;
+
+    // 新窗口上继续提交不得恢复共享上传。
+    params.isoValue = 0.8;
+    valid = commit(request3, product3) && valid;
+    window2->Render();
+    window2->Render();
+    const bool isStoppedOnNewWindow = provider->submits == submitsAfterSwitch;
+
+    // 切回旧窗口也不得恢复：回退是永久的，不是按窗口临时禁用。
+    strategy.AttachRenderer(renderer1);
+    window1->Render();
+    window1->Render();
+    const bool isStoppedOnOldWindow = provider->submits == submitsAfterSwitch;
+
+    failures += GetCaseResult(valid && didSubmit && isSwitchDetected
+            && isStoppedOnNewWindow && isStoppedOnOldWindow,
+        "Context switch permanently falls back and never resumes shared upload") ? 0 : 1;
+    return failures;
+}
+
 int GetSharedUploadRetryFailCount()
 {
     int failures = 0;
@@ -3159,6 +3252,7 @@ int GetRenderProductFailCount()
         + GetIsoStrategyTaskFailCount()
         + GetIsoIndexFailCount()
         + GetSharedUploadContextFailCount()
+        + GetSharedUploadContextSwitchFailCount()
         + GetSharedUploadRetryFailCount()
         + GetSharedUploadInFlightReleaseFailCount()
         + GetSharedUploadTopologyFailCount()
