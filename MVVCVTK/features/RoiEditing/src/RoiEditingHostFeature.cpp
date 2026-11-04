@@ -1622,8 +1622,9 @@ public:
             }
         }
         for (auto& binding:m_bindings) {
-            // 控制点只在有绘制/编辑会话时显示；被动草稿只画投影边界，避免退化成视口边缘或内部的散点。
-            binding.overlay->SetHandles(m_tool,m_drawing.has_value() && m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
+            // 控制点默认显示（条件 B）：选中且有可编辑图元时显示 handles，不要求先进入 EditControlPoint；
+            // 活动点仍只在拖动且工具为控制点时生效。被动草稿仍只画投影边界。
+            binding.overlay->SetHandles(m_tool,m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
             if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
             else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
             else binding.overlay->SetRegionVisible(false);
