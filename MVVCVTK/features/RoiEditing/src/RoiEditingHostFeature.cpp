@@ -1781,7 +1781,10 @@ public:
     {
         m_controlWidgets.clear();
         if(!m_views)return;
+        // Primary3D/Composite3D 都挂 3D 控制点；同一 viewId 只建一份，避免重复 observer。
+        std::set<std::string> seen;
         for(const auto& view:m_views->GetViews(m_config.targetViews)){
+            if(!seen.insert(view.id).second)continue;
             const auto input=m_views->GetInputView({view.id});
             if(!input || !input->interactor || !input->renderer)continue;
             if(input->view.role!=HostRenderViewRole::Primary3D && input->view.role!=HostRenderViewRole::Composite3D)continue;
@@ -1889,7 +1892,11 @@ public:
         if(!m_controlDragActive)return false;
         const auto viewId=m_controlDragView;
         const auto port=m_views?m_views->GetFeaturePort(viewId):nullptr;
-        if(!port || !port->SetInteracting({"roi-editing","control"},false))return false;
+        if(!port || !port->SetInteracting({"roi-editing","control"},false)){
+            // 结束交互被拒：统一取消收尾并恢复手势快照，避免留下 active/isDragging 半截状态。
+            CancelControlGesture(true);
+            return false;
+        }
         const bool changed=m_controlDragChanged;
         m_controlDragActive=false;
         m_state.isDragging=false;
@@ -1951,9 +1958,7 @@ public:
         }
         if(event.eventKind==InteractionEventKind::PrimaryRelease || event.eventKind==InteractionEventKind::SecondaryRelease
             || event.eventKind==InteractionEventKind::MiddleRelease){
-            if(m_controlDragActive && event.viewId==m_controlDragView){
-                if(!FinishControlGesture(true))CancelControlGesture(true);
-            }
+            if(m_controlDragActive && event.viewId==m_controlDragView)(void)FinishControlGesture(true);
             return {true,true,true};
         }
         const bool press=event.eventKind==InteractionEventKind::PrimaryPress

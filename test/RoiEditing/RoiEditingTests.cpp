@@ -44,6 +44,7 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkWeakPointer.h>
 #include <vtkCallbackCommand.h>
+#include <vtkCommand.h>
 #include <future>
 #include <cstdlib>
 #ifdef _MSC_VER
@@ -113,7 +114,11 @@ public:
         window->SetShowWindow(false);interactor->SetRenderWindow(window);live.push_back(this);
     }
     ~View() override {live.erase(std::remove(live.begin(),live.end(),this),live.end());ClearOverlays();window->Finalize();}
-    bool SetInteracting(const InteractionSource&,bool value) override {isInteracting=value; return true;}
+    bool SetInteracting(const InteractionSource&,bool value) override
+    {
+        if(!value && rejectInteractingRelease)return false;
+        isInteracting=value;return true;
+    }
     std::optional<std::array<double,16>> GetModelToWorld() const override {return matrix;}
     std::optional<std::array<double,3>> GetWorldPosition(const std::array<double,3>& p) const override {return p;}
     std::optional<RenderInputStamp> GetRenderInputStamp() const override {return RenderInputStamp{source};}
@@ -135,7 +140,7 @@ public:
     DataRevisionRef source;
     std::array<double,16> matrix=roiIdentityMatrix;
     std::array<double,3> cursor{};
-    bool isRejected=false,isInteracting=false;
+    bool isRejected=false,isInteracting=false,rejectInteractingRelease=false;
     int renders=0;bool dirty=false;inline static std::vector<View*> live;
     std::vector<std::shared_ptr<FeatureOverlay>> overlays;
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
@@ -564,6 +569,8 @@ void TestCurves()
 class Controller final:public FeatureHostControl {
 public:
     HostInputBinding binding;std::shared_ptr<std::atomic<unsigned>> signals=std::make_shared<std::atomic<unsigned>>(0);
+    std::vector<EffectiveBinding> inputBindingsForViews;
+    std::vector<EffectiveBinding> GetInputBindings(const std::string&) const override {return inputBindingsForViews;}
     bool AttachInput(HostInputBinding value)override{binding=std::move(value);return true;}
     unsigned detachFailures=0,detachCalls=0;
     bool DetachInput(std::string_view)override{++detachCalls;if(detachFailures){--detachFailures;return false;}binding={};return true;}
@@ -1693,7 +1700,13 @@ void TestControlPointEditing()
         top->renderer->GetActiveCamera()->SetViewUp(0,1,0);
         side->renderer->GetActiveCamera()->SetPosition(2,-20,2);
         side->renderer->GetActiveCamera()->SetViewUp(0,0,1);
-        top->window->Render();side->window->Render();
+        main->renderer->GetActiveCamera()->SetFocalPoint(2,2,2);
+        main->renderer->GetActiveCamera()->SetPosition(2,2,20);
+        main->renderer->GetActiveCamera()->SetViewUp(0,1,0);
+        main->renderer->GetActiveCamera()->ParallelProjectionOn();
+        main->renderer->GetActiveCamera()->SetParallelScale(8);
+        main->renderer->GetActiveCamera()->SetClippingRange(.1,100);
+        top->window->Render();side->window->Render();main->window->Render();
     };
     const auto displayIn=[&](const View& view,const std::array<double,3>& point){
         view.renderer->SetWorldPoint(point[0],point[1],point[2],1);
@@ -1803,6 +1816,75 @@ void TestControlPointEditing()
         Require(moved,"dense brush drag did not write back a path point");
         Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"dense brush undo failed");
         Require(editor->GetState().draft->nodes[0].primitive.path==primitive.path,"dense brush undo did not restore the path");
+        cancelDraft();
+    }
+    {
+        // 3D widget → 特征回调 → 写回：稠密 Brush 的末手柄必须报告原始索引 299。
+        RoiPrimitive primitive;primitive.shape=RoiShape::Brush;primitive.radius=.3;primitive.height=1;
+        primitive.depth={1.5,2.5};
+        std::vector<std::array<double,3>> controls;
+        for(int i=0;i<300;++i){
+            const double x=1.0+4.0*double(i)/299.0;
+            primitive.path.push_back({x,2,2});
+            controls.push_back({x,2,2});
+        }
+        EffectiveBinding control;
+        control.bindingKey="roi.control.select.drag";
+        control.actionId="roi.control.edit";
+        control.ownerId="roi-editing";
+        control.binding={InputTriggerKind::Drag,InputMouseButton::Primary,0,0};
+        control.origin=BindingOrigin::Default;
+        control.isEnabled=true;
+        control.isAvailable=true;
+        control.hasConflict=false;
+        control.viewId="main";
+        control.status=InputBindingStatus::Applied;
+        host->inputBindingsForViews={control};
+        beginDraft("3d dense brush",primitive);
+        main->window->Render();
+        const auto original=editor->GetState().draft->nodes[0].primitive;
+        const auto start=displayIn(*main,controls.back());
+        InteractionEvent press;press.viewId="main";press.x=start[0];press.y=start[1];press.eventKind=InteractionEventKind::PrimaryPress;
+        Require(host->binding.onAction("roi.control.edit",press,{}).isHandled,"3D control host press not handled");
+        main->interactor->SetEventInformation(start[0],start[1]);
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+        main->interactor->SetEventInformation(start[0]+12,start[1]);
+        main->interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+        InteractionEvent release;release.viewId="main";release.x=start[0]+12;release.y=start[1];release.eventKind=InteractionEventKind::PrimaryRelease;
+        (void)host->binding.onAction("roi.control.edit",release,{});
+        const auto moved=editor->GetState().draft->nodes[0].primitive.path;
+        const bool lastChanged=std::abs(moved[299][0]-original.path[299][0])>1e-9
+            || std::abs(moved[299][1]-original.path[299][1])>1e-9
+            || std::abs(moved[299][2]-original.path[299][2])>1e-9;
+        bool othersSame=moved.size()==original.path.size();
+        for(std::size_t i=0;othersSame && i+1<moved.size();++i)if(moved[i]!=original.path[i])othersSame=false;
+        Require(lastChanged && othersSame,"3D widget drag did not change exactly the last dense control point");
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"3D widget dense undo failed");
+        Require(editor->GetState().draft->nodes[0].primitive.path==original.path,"3D widget dense undo did not restore exactly");
+        cancelDraft();
+    }
+    {
+        // 端口拒绝结束交互：FinishControlGesture 必须统一取消收尾，不留下 isDragging。
+        RoiPrimitive primitive;primitive.shape=RoiShape::Sphere;primitive.origin={2,2,2};primitive.radius=1;
+        beginDraft("release rejection",primitive);
+        main->window->Render();
+        const std::array<double,3> handle{3,2,2};
+        const auto start=displayIn(*main,handle);
+        main->rejectInteractingRelease=true;
+        InteractionEvent press;press.viewId="main";press.x=start[0];press.y=start[1];press.eventKind=InteractionEventKind::PrimaryPress;
+        Require(host->binding.onAction("roi.control.edit",press,{}).isHandled,"release rejection press not handled");
+        main->interactor->SetEventInformation(start[0],start[1]);
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+        main->interactor->SetEventInformation(start[0]+12,start[1]);
+        main->interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+        InteractionEvent release;release.viewId="main";release.x=start[0]+12;release.y=start[1];release.eventKind=InteractionEventKind::PrimaryRelease;
+        (void)host->binding.onAction("roi.control.edit",release,{});
+        Require(!editor->GetState().isDragging,"rejected release left isDragging");
+        Require(editor->GetState().draft->nodes[0].primitive.radius==primitive.radius,
+            "rejected release did not restore the gesture snapshot");
+        main->rejectInteractingRelease=false;
         cancelDraft();
     }
     Require(DetachEditor(*editor) && top->overlays.empty() && side->overlays.empty(),"control point detach leaked resources");
