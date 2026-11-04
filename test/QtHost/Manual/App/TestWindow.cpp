@@ -9034,8 +9034,69 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 try { crop->SendAction("CloseDocument", QJsonObject{}); } catch (...) {}
             }
             pump(2000);
+            // 数据节点右键释放：先核对树节点暴露的动作，再走真实菜单触发一次 Unload。
+            bool treeTriggered = false;
+            if (!outputs.isEmpty() && m_objects) {
+                m_objects->ExpandSourceRoot();
+                auto* tree = m_objects->findChild<QTreeWidget*>();
+                QTreeWidgetItem* targetItem = nullptr;
+                std::function<void(QTreeWidgetItem*)> visit = [&](QTreeWidgetItem* item) {
+                    if (!item || targetItem) return;
+                    const auto node = item->data(0, Qt::UserRole).toJsonObject();
+                    if (node["id"].toString() == "published:" + outputs.first()) { targetItem = item; return; }
+                    for (int index = 0; index < item->childCount() && !targetItem; ++index)
+                        visit(item->child(index));
+                };
+                if (tree) for (int index = 0; index < tree->topLevelItemCount() && !targetItem; ++index)
+                    visit(tree->topLevelItem(index));
+                const auto node = targetItem ? targetItem->data(0, Qt::UserRole).toJsonObject() : QJsonObject{};
+                const auto actions = node["actions"].toArray();
+                const bool hasUnload = actions.contains(QStringLiteral("UnloadResult"));
+                const bool hasKeep = actions.contains(QStringLiteral("KeepResult"))
+                    || actions.contains(QStringLiteral("ReleaseResult"));
+                note(QString("DATA_TREE_ACTIONS ref=%1 found=%2 unload=%3 keep=%4")
+                    .arg(outputs.first()).arg(targetItem ? 1 : 0).arg(hasUnload ? 1 : 0).arg(hasKeep ? 1 : 0));
+                if (targetItem && hasUnload && tree) {
+                    for (auto* parent = targetItem->parent(); parent; parent = parent->parent())
+                        parent->setExpanded(true);
+                    const QPoint pos = tree->visualItemRect(targetItem).center();
+                    QTimer::singleShot(200, [this] {
+                        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                        if (!menu) return;
+                        for (auto* action : menu->actions()) {
+                            if (!action->text().contains(QStringLiteral("卸载"))) continue;
+                            const QPoint local = menu->actionGeometry(action).center();
+                            const QPoint global = menu->mapToGlobal(local);
+                            QMouseEvent press(QEvent::MouseButtonPress, local, global,
+                                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                            QApplication::sendEvent(menu, &press);
+                            QMouseEvent release(QEvent::MouseButtonRelease, local, global,
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                            QApplication::sendEvent(menu, &release);
+                            break;
+                        }
+                    });
+                    QMetaObject::invokeMethod(tree, "customContextMenuRequested", Q_ARG(QPoint, pos));
+                    pump(1500);
+                    const auto records = m_records.GetRecords()["records"].toArray();
+                    QString status, message;
+                    for (int index = records.size() - 1; index >= 0; --index) {
+                        const auto record = records[index].toObject();
+                        if (record["module"].toString() != QStringLiteral("Data")
+                            || record["action"].toString() != QStringLiteral("UnloadResult")) continue;
+                        status = record["status"].toString();
+                        message = record["result"].toObject()["message"].toString();
+                        break;
+                    }
+                    treeTriggered = !status.isEmpty();
+                    note(QString("DATA_TREE_UNLOAD ref=%1 status=%2 message=%3")
+                        .arg(outputs.first(), status, message));
+                }
+            }
             if (auto* data = GetModule("Data")) {
-                for (const auto& output : outputs) {
+                for (int index = 0; index < outputs.size(); ++index) {
+                    if (treeTriggered && index == 0) continue;
+                    const auto& output = outputs[index];
                     if (output.isEmpty()) continue;
                     try { data->SendAction("ReleaseResult", QJsonObject{{"graphRevision", output}}); } catch (...) {}
                     try { data->SendAction("UnloadResult", QJsonObject{{"graphRevision", output}}); } catch (...) {}
