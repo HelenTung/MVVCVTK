@@ -11815,9 +11815,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     mark("remove-confirmed", "remove");
     if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
     // FinishEditing 只表示确认开始；必须等 BuildResult 发布完成（保存 ROI 可用）再继续。
+    // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
     waitUntil([&]() {
         auto* save = findChild<QPushButton*>("crop-save-roi");
-        return save && save->isEnabled() && state()["isConfirmed"].toBool();
+        return save && save->isEnabled();
     }, 900000);
     dumpState();
     shot("remove-confirmed");
@@ -11828,9 +11829,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     shot("keep-inside");
     mark("keep-confirmed", "keep");
     if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
     waitUntil([&]() {
         auto* save = findChild<QPushButton*>("crop-save-roi");
-        return save && save->isEnabled() && state()["isConfirmed"].toBool();
+        return save && save->isEnabled();
     }, 900000);
     dumpState();
     shot("keep-confirmed");
