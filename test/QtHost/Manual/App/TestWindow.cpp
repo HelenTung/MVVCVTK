@@ -5759,6 +5759,9 @@ bool TestWindow::ApplyState(const QString& state)
                 std::cout<<"MATRIX_FAIL group=roi-tier action=open reason=no-data"<<std::endl;m_stateReady=true;return;
             }
             ShowPage("roi"); F1F8Pump(800);
+            // 三档只约束运算页的模式；切到“运算”才能观察到档位可见性差异。
+            if(auto* operation=findChild<QAbstractButton*>("roi-task-operation")) operation->click();
+            F1F8Pump(600);
             const auto tierChecked=[this]{
                 QStringList out;for(auto* b:findChildren<QAbstractButton*>()){const auto n=b->objectName();
                     if(b->isCheckable()&&n.startsWith("roi-tier-")&&b->isChecked()) out<<n.mid(QString("roi-tier-").size());}
