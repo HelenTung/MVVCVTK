@@ -12193,11 +12193,14 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(shape=="HalfSpace")setVector("roi-normal",0,0,1);
         if(shape=="Contour"||shape=="ProjectedContour"){
             if(auto* contour=findChild<QPlainTextEdit*>("roi-contour")){
-                const int count=shape=="Contour"?300:3;
+                // Contour 用源坐标 mm；ProjectedContour 用视图 NDC（-1..1），不能混用。
+                const bool projected=shape=="ProjectedContour";
+                const int count=projected?32:300;
+                const double centerX=projected?0.0:cx,centerY=projected?0.0:cy,radius=projected?0.4:1.5;
                 QString text;
                 for(int i=0;i<count;++i){
                     const double angle=6.283185307179586*double(i)/count;
-                    text+=QString("%1 %2\n").arg(cx+1.5*std::cos(angle),0,'g',8).arg(cy+1.5*std::sin(angle),0,'g',8);
+                    text+=QString("%1 %2\n").arg(centerX+radius*std::cos(angle),0,'g',8).arg(centerY+radius*std::sin(angle),0,'g',8);
                 }
                 clickWidget(contour);contour->setPlainText(text);
             }
