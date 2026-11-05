@@ -969,7 +969,9 @@ int main(int argc, char* argv[])
         const auto rawType = parser.value("raw-type");
         const auto transferProbeAltDims = numberList(parser.value("transfer-probe-alt-dims"));
         const auto transferProbeAltSpacing = numberList(parser.value("transfer-probe-alt-spacing"));
-        if (!screenshot.isEmpty()) {
+        // 启动轮询无条件创建：--open-raw/--page/--state/链等不依赖截图；
+        // --screenshot 只控制截图与证据输出，未传时完成载入/切页后退出。
+        if (!screenshot.isEmpty() || perfSweep.isEmpty()) {
             const auto minimumDelay = std::max(0, parser.value("screenshot-delay").toInt());
             auto* poll = new QTimer(&window);
             auto* clock = new QElapsedTimer;
@@ -991,7 +993,7 @@ int main(int argc, char* argv[])
 QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
-                if (elapsed < minimumDelay || (!ready && elapsed < 120000)) return;
+                if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
                 // 测试体数据先按既有加载协议装载，激活完成后再切页/切状态。
                 if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType); *opened = true; return; }
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
@@ -1176,6 +1178,15 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                             }
                         }
                     }
+                }
+                // 未传 --screenshot：有启动任务（载入/切页/状态/交互）时完成后退出；
+                // 普通交互启动不自动退出，只停轮询。
+                if (screenshot.isEmpty()) {
+                    if (!openRaw.isEmpty() || !page.isEmpty() || !state.isEmpty() || !interact.isEmpty())
+                        QCoreApplication::quit();
+                    else
+                        poll->stop();
+                    return;
                 }
                 const bool onScreen = window.screen()
                     && window.screen()->availableGeometry().contains(window.geometry());
