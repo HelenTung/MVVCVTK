@@ -2632,7 +2632,7 @@ void PrototypePage::ApplyField(const ProtoField& field, bool dispatch)
         return;
     }
     if (field.bindKind == "viewQuality") {
-        SendViewSet({{"viewId", "primary-3d"}, {"quality", m_values.value(field.id).toString()}});
+        SendViewSet({{"viewId", "primary-3d"}, {field.bindPath, m_values.value(field.id).toString()}});
         return;
     }
     if (field.bindKind == "viewOpacity") {
@@ -5712,12 +5712,7 @@ void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue
         }
         SetFieldValue(*field, *widgets, modeValue);
         m_values.insert(fieldId, modeValue);
-        if (fieldId == "display-mode") {
-            const bool isVolume = modeValue == QLatin1String("Volume")
-                || modeValue == QLatin1String("CompositeVolume");
-            SetLabelText(QStringLiteral("display-quality-label"),
-                isVolume ? QStringLiteral("体渲染质量") : QStringLiteral("等值面质量"));
-        }
+        // 质量挡位已拆成等值面/体渲染两个独立控件，标签固定，不再随模式改名。
         return;
     }
     SetFieldValue(*field, *widgets, value);

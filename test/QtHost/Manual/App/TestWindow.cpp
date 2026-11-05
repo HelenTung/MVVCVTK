@@ -7022,8 +7022,66 @@ void TestWindow::RunClickChain(const QString& outputDir)
     clickWidget(findChild<QAbstractButton*>("display-mode-Volume"));
     pump(1500);
     note("FEEDBACK " + GetFeedback());
-    clickWidget(findChild<QAbstractButton*>("display-quality-XHigh"));
+    clickWidget(findChild<QAbstractButton*>("display-volume-quality-XHigh"));
     pump(800);
+    // I-09 挡位拆分：两组独立控件与 Host 状态直接回读。
+    // 期望：Volume 设 Ultra → Iso 缺省 Auto → 显式设 Iso High 不影响 Volume → 回 Volume 仍 Ultra。
+    auto readQualityState = [this]() -> std::optional<HostRenderViewState> {
+        const auto session = GetSession();
+        return session ? session->GetRenderViewState({"primary-3d"})
+            : std::optional<HostRenderViewState>{};
+    };
+    auto isQualityChecked = [this](const char* id) {
+        auto* button = findChild<QAbstractButton*>(QString::fromLatin1(id));
+        return button && button->isChecked();
+    };
+    clickWidget(findChild<QAbstractButton*>("display-volume-quality-Ultra"));
+    pump(800);
+    {
+        const auto state = readQualityState();
+        note(QString("QUALITY_SPLIT volume_set host_volume=%1 host_iso=%2 page_volume_ultra=%3 page_iso=%4")
+            .arg(state ? static_cast<int>(state->volumeQuality) : -1)
+            .arg(state ? static_cast<int>(state->isoQuality) : -1)
+            .arg(isQualityChecked("display-volume-quality-Ultra") ? 1 : 0)
+            .arg(isQualityChecked("display-quality-High") ? 1 : 0));
+    }
+    clickWidget(findChild<QAbstractButton*>("display-mode-IsoSurface"));
+    pump(600);
+    {
+        const auto state = readQualityState();
+        note(QString("QUALITY_SPLIT iso_default host_iso=%1 page_iso_auto=%2")
+            .arg(state ? static_cast<int>(state->isoQuality) : -1)
+            .arg(isQualityChecked("display-quality-Auto") ? 1 : 0));
+    }
+    clickWidget(findChild<QAbstractButton*>("display-quality-High"));
+    pump(600);
+    {
+        const auto state = readQualityState();
+        note(QString("QUALITY_SPLIT iso_set host_iso=%1 host_volume=%2 page_iso_high=%3")
+            .arg(state ? static_cast<int>(state->isoQuality) : -1)
+            .arg(state ? static_cast<int>(state->volumeQuality) : -1)
+            .arg(isQualityChecked("display-quality-High") ? 1 : 0));
+    }
+    clickWidget(findChild<QAbstractButton*>("display-mode-Volume"));
+    pump(600);
+    {
+        const auto state = readQualityState();
+        note(QString("QUALITY_SPLIT volume_back host_volume=%1 host_iso=%2 page_volume_ultra=%3")
+            .arg(state ? static_cast<int>(state->volumeQuality) : -1)
+            .arg(state ? static_cast<int>(state->isoQuality) : -1)
+            .arg(isQualityChecked("display-volume-quality-Ultra") ? 1 : 0));
+    }
+    clickWidget(findChild<QAbstractButton*>("display-mode-IsoSurface"));
+    pump(600);
+    {
+        const auto state = readQualityState();
+        note(QString("QUALITY_SPLIT iso_back host_iso=%1 host_volume=%2 page_iso_high=%3")
+            .arg(state ? static_cast<int>(state->isoQuality) : -1)
+            .arg(state ? static_cast<int>(state->volumeQuality) : -1)
+            .arg(isQualityChecked("display-quality-High") ? 1 : 0));
+    }
+    clickWidget(findChild<QAbstractButton*>("display-mode-Volume"));
+    pump(600);
     dragRange("display-opacity", 0.5);
     pump(300);
     if (auto* slider = findChild<QSlider*>("display-iso-slider")) {

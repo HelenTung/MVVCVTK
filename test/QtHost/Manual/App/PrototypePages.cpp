@@ -169,6 +169,10 @@ ProtoPageSpec BuildDisplaySpec()
     auto& quality = AddField(view, "display-quality", "", "modes", "High");
     Options(quality, {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra"}});
     quality.columns = 5;
+    AddField(view, "display-volume-quality-label", "体渲染质量", "label");
+    auto& volumeQuality = AddField(view, "display-volume-quality", "", "modes", "High");
+    Options(volumeQuality, {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra"}});
+    volumeQuality.columns = 5;
     // 3D 与 2D 是显示页的同级分组，不再套“切片”外壳；切片显隐放进 2D 组。
     auto& group3d = AddGroup(spec.groups, "3D");
     auto& opacityLabel = AddField(group3d, "display-opacity-label", "不透明度", "label");
@@ -231,11 +235,14 @@ ProtoPageSpec BuildDisplaySpec()
     }
     Bind(groups, "display-mode", "Set", "mode", "string");
     if (auto* field = FindField(groups, "display-mode")) { field->applyOnChange = true; field->bindKind = "viewMode"; }
-    Bind(groups, "display-quality", "Set", "quality", "string");
+    Bind(groups, "display-quality", "Set", "qualityIso", "string");
     if (auto* field = FindField(groups, "display-quality")) { field->applyOnChange = true; field->bindKind = "viewQuality"; }
+    Bind(groups, "display-volume-quality", "Set", "qualityVolume", "string");
+    if (auto* field = FindField(groups, "display-volume-quality")) { field->applyOnChange = true; field->bindKind = "viewQuality"; }
     // 显示模式/质量挡位来自 Host 视图状态（整数枚举），刷新时由 HostFieldSync 回填控件。
     Sync(groups, "display-mode", "view:primary-3d:viewMode");
-    Sync(groups, "display-quality", "view:primary-3d:volumeQuality");
+    Sync(groups, "display-quality", "view:primary-3d:isoQuality");
+    Sync(groups, "display-volume-quality", "view:primary-3d:volumeQuality");
     // 2D“显示切片”只控制切片视窗内的灰度图像，不再切换三视图/仅三维布局；
     // 与“切片灰度图像”共用 Host VisFlags::GrayImage 状态，两控件互相镜像。
     if (auto* field = FindField(groups, "display-slices")) field->bindKind = "grayImageVisible";

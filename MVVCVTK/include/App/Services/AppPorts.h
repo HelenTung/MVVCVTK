@@ -85,6 +85,7 @@ struct AppViewUpdate final {
     std::optional<WindowLevelParams> windowLevel;
     std::optional<WindowLevelMode> windowLevelMode;
     std::optional<VolumeQuality> volumeQuality;
+    std::optional<VolumeQuality> isoQuality;
     std::optional<std::vector<GradientOpacityNode>> gradientOpacity;
     std::optional<bool> isDenoiseOn;
     std::optional<AppVisibilityUpdate> visibility;
@@ -112,6 +113,7 @@ struct AppViewState final {
     WindowLevelMode windowLevelMode = WindowLevelMode::Auto;
     std::array<double, 2> scalarRange{};
     VolumeQuality volumeQuality = VolumeQuality::Low;
+    VolumeQuality isoQuality = VolumeQuality::Low;
     std::vector<GradientOpacityNode> gradientOpacity;
     bool isFeatureActive = false;
     bool isDenoiseOn = false;

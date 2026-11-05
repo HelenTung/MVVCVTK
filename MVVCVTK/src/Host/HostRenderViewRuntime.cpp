@@ -72,23 +72,18 @@ HostRenderViewState HostRenderViewRuntime::BuildViewState(
         appState.windowLevel.windowCenter
     };
     state.scalarRange = appState.scalarRange;
-    switch (appState.volumeQuality) {
-    case VolumeQuality::Auto:
-        state.volumeQuality = HostVolumeQuality::Auto;
-        break;
-    case VolumeQuality::Low:
-        state.volumeQuality = HostVolumeQuality::Low;
-        break;
-    case VolumeQuality::High:
-        state.volumeQuality = HostVolumeQuality::High;
-        break;
-    case VolumeQuality::XHigh:
-        state.volumeQuality = HostVolumeQuality::XHigh;
-        break;
-    case VolumeQuality::Ultra:
-        state.volumeQuality = HostVolumeQuality::Ultra;
-        break;
-    }
+    const auto toHostQuality = [](const VolumeQuality quality) {
+        switch (quality) {
+        case VolumeQuality::Auto: return HostVolumeQuality::Auto;
+        case VolumeQuality::Low: return HostVolumeQuality::Low;
+        case VolumeQuality::High: return HostVolumeQuality::High;
+        case VolumeQuality::XHigh: return HostVolumeQuality::XHigh;
+        case VolumeQuality::Ultra: return HostVolumeQuality::Ultra;
+        }
+        return HostVolumeQuality::Low;
+    };
+    state.volumeQuality = toHostQuality(appState.volumeQuality);
+    state.isoQuality = toHostQuality(appState.isoQuality);
     state.isFeatureActive = appState.isFeatureActive;
     state.isInteracting = appState.isInteracting;
     state.cursorWorld = appState.cursorWorld;
@@ -145,6 +140,7 @@ bool HostRenderViewRuntime::GetPresentationEqual(
         && appState.windowLevel.windowCenter == previous.windowLevel.windowCenter
         && appState.scalarRange == previous.scalarRange
         && static_cast<int>(appState.volumeQuality) == static_cast<int>(previous.volumeQuality)
+        && static_cast<int>(appState.isoQuality) == static_cast<int>(previous.isoQuality)
         && appState.isFeatureActive == previous.isFeatureActive
         && appState.isInteracting == previous.isInteracting
         && appState.cursorWorld == previous.cursorWorld

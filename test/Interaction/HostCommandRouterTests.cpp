@@ -286,6 +286,47 @@ void StartViewCases(int& failureCount)
         std::move(request),
         "Slice 目标不得接收 Volume quality。");
 
+    request = HostViewSetRequest{};
+    request.targetView.viewId = "primary";
+    request.mode = HostRenderMode::IsoSurface;
+    request.isoQuality = static_cast<HostVolumeQuality>(99);
+    getIsRejected(std::move(request), "非法 isoQuality 枚举必须整笔拒绝。");
+
+    request = HostViewSetRequest{};
+    request.targetView.viewId = "slice";
+    request.mode = HostRenderMode::SliceTopDown;
+    request.isoQuality = HostVolumeQuality::High;
+    getIsRejected(std::move(request), "Slice 目标不得接收 isoQuality。");
+
+    Fixture qualitySplit;
+    HostViewSetRequest isoOnly;
+    isoOnly.targetView.viewId = "primary";
+    isoOnly.mode = HostRenderMode::IsoSurface;
+    isoOnly.isoQuality = HostVolumeQuality::Ultra;
+    SetExpect(SendView(qualitySplit, std::move(isoOnly))
+            && qualitySplit.GetService()->GetIsoQuality() == VolumeQuality::Ultra
+            && qualitySplit.GetService()->GetVolumeQuality() == VolumeQuality::Auto,
+        "isoQuality 只写等值面槽，体渲染质量不变。", failureCount);
+    HostViewSetRequest volumeOnly;
+    volumeOnly.targetView.viewId = "primary";
+    volumeOnly.mode = HostRenderMode::Volume;
+    volumeOnly.volumeQuality = HostVolumeQuality::Low;
+    SetExpect(SendView(qualitySplit, std::move(volumeOnly))
+            && qualitySplit.GetService()->GetVolumeQuality() == VolumeQuality::Low
+            && qualitySplit.GetService()->GetIsoQuality() == VolumeQuality::Ultra,
+        "volumeQuality 只写体渲染槽，等值面质量不变。", failureCount);
+    // 迁移/行为差异验证（按 A 完全分离，不隐式回退）：Iso 模式下只发 volumeQuality 时，
+    // 方案 B 只写体渲染槽，等值面槽保持当前值；旧单槽语义下会改写等值面，
+    // 此差异列入兼容说明交协调者/用户裁决。
+    HostViewSetRequest legacyIso;
+    legacyIso.targetView.viewId = "primary";
+    legacyIso.mode = HostRenderMode::IsoSurface;
+    legacyIso.volumeQuality = HostVolumeQuality::High;
+    SetExpect(SendView(qualitySplit, std::move(legacyIso))
+            && qualitySplit.GetService()->GetVolumeQuality() == VolumeQuality::High
+            && qualitySplit.GetService()->GetIsoQuality() == VolumeQuality::Ultra,
+        "迁移差异：Iso 模式只发 volumeQuality 只写体渲染槽，等值面槽保持。", failureCount);
+
     Fixture fixture;
     SetExpect(SendView(fixture, BuildViewRequest()),
         "全量合法 View 请求应被接收。", failureCount);

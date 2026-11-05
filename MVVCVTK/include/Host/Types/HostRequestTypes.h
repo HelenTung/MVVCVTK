@@ -165,6 +165,8 @@ struct HostViewSetRequest final : HostRequest {
     // 不重置传递函数与相机；与显式 windowLevel 同时提供视为歧义，整次请求拒绝。
     std::optional<bool> windowLevelAuto;
     std::optional<HostVolumeQuality> volumeQuality;
+    // 等值面质量与体渲染质量独立；缺省保留当前值。
+    std::optional<HostVolumeQuality> isoQuality;
     std::optional<HostVisibilityParams> visibility;
     std::optional<bool> isAxesVisible; // 目标 context 的世界方向轴 marker。
 };

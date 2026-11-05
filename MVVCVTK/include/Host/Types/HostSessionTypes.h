@@ -84,6 +84,7 @@ struct HostRenderViewState final {
     HostWindowLevelParams windowLevel;
     std::array<double, 2> scalarRange{ 0.0, 0.0 };
     HostVolumeQuality volumeQuality = HostVolumeQuality::Low;
+    HostVolumeQuality isoQuality = HostVolumeQuality::Low;
     bool isFeatureActive = false;
     bool isInteracting = false;
     std::array<double, 3> cursorWorld{ 0.0, 0.0, 0.0 };

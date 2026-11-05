@@ -143,7 +143,8 @@ struct RenderParams {
     VolumeTransferFunction volumeTransferFunction;
     double                 scalarRange[2] = { 0.0, 255.0 }; // 当前数据标量范围 [min, max]
     MaterialParams         material; // 当前材质快照；默认值来自 MaterialParams
-    VolumeQuality          volumeQuality = VolumeQuality::Low;
+    VolumeQuality          volumeQuality = VolumeQuality::Low; // 体渲染 LOD 质量
+    VolumeQuality          isoQuality = VolumeQuality::Low; // 等值面 LOD 质量，与体渲染独立
     std::vector<GradientOpacityNode> gradientOpacity; // 空数组表示使用 VTK 默认梯度不透明度
     bool                   isDenoiseOn = false; // true 仅在 Volume 显示 producer 前启用降噪
     double                 isoValue = 0.0; // 等值面阈值，单位与 scalarRange 相同

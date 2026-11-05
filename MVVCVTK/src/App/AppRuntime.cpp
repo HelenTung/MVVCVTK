@@ -1574,6 +1574,42 @@ VolumeQuality AppRuntime::GetTargetQuality() const
     return m_requestedQuality;
 }
 
+bool AppRuntime::SetIsoQuality(const VolumeQuality quality)
+{
+    std::lock_guard<std::mutex> transitionLock(m_transitionMutex);
+    switch (quality) {
+    case VolumeQuality::Auto:
+    case VolumeQuality::Low:
+    case VolumeQuality::High:
+    case VolumeQuality::XHigh:
+    case VolumeQuality::Ultra:
+        break;
+    default:
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+        if (m_requestedIsoQuality == quality
+            && quality != VolumeQuality::Auto) return true;
+        m_requestedIsoQuality = quality;
+    }
+    SetPendingFlags(UpdateFlags::Quality);
+    SetSyncNeeded();
+    return true;
+}
+
+VolumeQuality AppRuntime::GetIsoQuality() const
+{
+    std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+    return m_appliedIsoQuality;
+}
+
+VolumeQuality AppRuntime::GetTargetIsoQuality() const
+{
+    std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+    return m_requestedIsoQuality;
+}
+
 bool AppRuntime::SetFeatureActive(
     const FeatureSource& source,
     bool isActive)
@@ -2738,7 +2774,11 @@ bool AppRuntime::GetStageCurrent(const DataStage& stage) const
     if (stage.transitionRevision != m_transitionRevision
         || stage.mode != static_cast<VizMode>(m_pendingVizModeInt.load())) return false;
     // 只比较候选实际依赖的生产参数；颜色、游标等增量不会取消 CPU 产品。
-    return stage.nextParams.volumeQuality == GetTargetQuality()
+    const bool isIsoMode = stage.mode == VizMode::IsoSurface
+        || stage.mode == VizMode::CompositeIsoSurface;
+    return (isIsoMode
+            ? stage.nextParams.isoQuality == GetTargetIsoQuality()
+            : stage.nextParams.volumeQuality == GetTargetQuality())
         && stage.nextParams.isDenoiseOn == GetDenoiseOn()
         && (stage.hasDefaultIso
             ? !m_hasExplicitIso && stage.previousIso == GetIsoThreshold()
@@ -3696,9 +3736,20 @@ bool AppRuntime::SetViewStage(
         m_renderEffect=m_dataStage->nextEffect;
         m_renderModelMatrix=m_dataStage->nextParams.modelMatrix;
         {
+            // 只确认本 stage 对应模式的 applied 槽；另一模式的 applied
+            // 必须由该模式自己的产品提交更新，不能被这里的请求值提前写入。
+            const bool isIsoStage =
+                m_dataStage->mode == VizMode::IsoSurface
+                || m_dataStage->mode == VizMode::CompositeIsoSurface;
             std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-            m_appliedQuality =
-                m_dataStage->nextParams.volumeQuality;
+            if (isIsoStage) {
+                m_appliedIsoQuality =
+                    m_dataStage->nextParams.isoQuality;
+            }
+            else {
+                m_appliedQuality =
+                    m_dataStage->nextParams.volumeQuality;
+            }
         }
         SetRendererBg();
         SetPendingFlags(UpdateFlags::All);
@@ -4140,7 +4191,18 @@ bool AppRuntime::SetStrategyState()
         if ((strategyFlags & UpdateFlags::Quality)
             != UpdateFlags::None) {
             std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-            if (m_requestedQuality == params.volumeQuality) {
+            const bool isIsoMode = m_currentMode
+                && (*m_currentMode == VizMode::IsoSurface
+                    || *m_currentMode == VizMode::CompositeIsoSurface);
+            if (isIsoMode) {
+                if (m_requestedIsoQuality == params.isoQuality) {
+                    m_requestedIsoQuality = m_appliedIsoQuality;
+                }
+                else {
+                    hasNewQuality = true;
+                }
+            }
+            else if (m_requestedQuality == params.volumeQuality) {
                 m_requestedQuality = m_appliedQuality;
             }
             else {
@@ -4168,13 +4230,20 @@ bool AppRuntime::SetStrategyState()
             || transition.status == RenderProductStatus::Active) {
             bool hasNewQuality = false;
             std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+            const bool isIsoMode = m_currentMode
+                && (*m_currentMode == VizMode::IsoSurface
+                    || *m_currentMode == VizMode::CompositeIsoSurface);
             // 同步策略立即更新；异步策略的 Preparing 只接纳 requested，
-            // applied 由后续 owner commit 更新。
-            m_appliedQuality = transition.status
+            // applied 由后续 owner commit 更新。两组质量各写各的槽。
+            const VolumeQuality appliedQuality = transition.status
                 == RenderProductStatus::Active
                 ? transition.appliedQuality
-                : params.volumeQuality;
-            hasNewQuality = m_requestedQuality != m_appliedQuality;
+                : (isIsoMode ? params.isoQuality : params.volumeQuality);
+            if (isIsoMode) m_appliedIsoQuality = appliedQuality;
+            else m_appliedQuality = appliedQuality;
+            hasNewQuality = isIsoMode
+                ? m_requestedIsoQuality != m_appliedIsoQuality
+                : m_requestedQuality != m_appliedQuality;
             if (hasNewQuality) {
                 m_pendingFlags.fetch_or(
                     static_cast<int>(UpdateFlags::Quality));
@@ -4300,8 +4369,15 @@ bool AppRuntime::SetProductState()
             SetDirty();
         }
         std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-        m_appliedQuality = transition.appliedQuality;
-        if (m_requestedQuality != m_appliedQuality) {
+        const bool isIsoMode = m_currentMode
+            && (*m_currentMode == VizMode::IsoSurface
+                || *m_currentMode == VizMode::CompositeIsoSurface);
+        if (isIsoMode) m_appliedIsoQuality = transition.appliedQuality;
+        else m_appliedQuality = transition.appliedQuality;
+        const bool hasQualityMismatch = isIsoMode
+            ? m_requestedIsoQuality != m_appliedIsoQuality
+            : m_requestedQuality != m_appliedQuality;
+        if (hasQualityMismatch) {
             m_pendingFlags.fetch_or(
                 static_cast<int>(UpdateFlags::Quality));
             m_hasSyncNeed = true;
@@ -4322,8 +4398,14 @@ bool AppRuntime::SetProductState()
     if (transition.status == RenderProductStatus::Failed
         || transition.status == RenderProductStatus::Cancelled) {
         std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-        if (m_requestedQuality == transition.requestedQuality) {
-            m_requestedQuality = m_appliedQuality;
+        const bool isIsoMode = m_currentMode
+            && (*m_currentMode == VizMode::IsoSurface
+                || *m_currentMode == VizMode::CompositeIsoSurface);
+        if (isIsoMode
+            ? m_requestedIsoQuality == transition.requestedQuality
+            : m_requestedQuality == transition.requestedQuality) {
+            if (isIsoMode) m_requestedIsoQuality = m_appliedIsoQuality;
+            else m_requestedQuality = m_appliedQuality;
         }
         return transition.status != RenderProductStatus::Failed;
     }
@@ -4398,6 +4480,7 @@ RenderParams AppRuntime::GetRenderParams(UpdateFlags flags) const
         p.isFeatureActive = GetIsFeatureActive();
         p.isInteracting = m_sharedState->GetIsInteracting();
         p.volumeQuality = GetTargetQuality();
+        p.isoQuality = GetTargetIsoQuality();
     }
 
     if ((flags & UpdateFlags::GradientOpacity) != UpdateFlags::None) {

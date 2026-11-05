@@ -109,6 +109,8 @@ public:
     std::array<double, 2> GetScalarRange() const;
     bool SetVolumeQuality(VolumeQuality quality);
     VolumeQuality GetVolumeQuality() const;
+    bool SetIsoQuality(VolumeQuality quality);
+    VolumeQuality GetIsoQuality() const;
     bool SetFeatureActive(
         const FeatureSource& source,
         bool isActive);
@@ -450,6 +452,7 @@ private:
         const std::array<double, 2>& scalarRange) const;
     double GetRenderRate(bool isInteracting) const noexcept;
     VolumeQuality GetTargetQuality() const;
+    VolumeQuality GetTargetIsoQuality() const;
     bool SetProductState();
     bool SetStrategyState();
     void ClearLoadFail(LoadEventKind loadEventKind);
@@ -538,6 +541,8 @@ private:
     mutable std::mutex m_viewConfigMutex;
     VolumeQuality m_requestedQuality = VolumeQuality::Auto;
     VolumeQuality m_appliedQuality = VolumeQuality::Auto;
+    VolumeQuality m_requestedIsoQuality = VolumeQuality::Auto;
+    VolumeQuality m_appliedIsoQuality = VolumeQuality::Auto;
     std::vector<ActiveFeature> m_activeFeatures;
     std::vector<GradientOpacityNode> m_gradientOpacity;
     bool m_isDenoiseOn = false;

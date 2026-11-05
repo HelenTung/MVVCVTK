@@ -858,9 +858,14 @@ int GetInitialIsoStageFailCount()
         config.hasIso = hasExplicitIso;
         config.isoThreshold = 0.25;
         AppViewUpdate quality;
-        quality.volumeQuality = VolumeQuality::Ultra;
+        quality.isoQuality = VolumeQuality::Ultra;
+        // 非当前模式的 volumeQuality 只进入 requested；Iso stage 提交时
+        // 不得把 Volume 的 applied 槽写成请求值。
+        AppViewUpdate pendingVolumeQuality;
+        pendingVolumeQuality.volumeQuality = VolumeQuality::Ultra;
         valid = ports.app.view->SetViewConfig(config)
-            && ports.app.view->SendViewUpdate(quality) && valid;
+            && ports.app.view->SendViewUpdate(quality)
+            && ports.app.view->SendViewUpdate(pendingVolumeQuality) && valid;
         double range[2] = {};
         snapshot->image->GetScalarRange(range);
         const auto expected = hasExplicitIso ? config.isoThreshold : range[0] * 0.5 + range[1] * 0.5;
@@ -892,6 +897,8 @@ int GetInitialIsoStageFailCount()
         }
         valid = ports.app.view->GetViewState().isoThreshold == expected
             && ports.app.view->GetViewState().hasExplicitIso == hasExplicitIso
+            && ports.app.view->GetViewState().isoQuality == VolumeQuality::Ultra
+            && ports.app.view->GetViewState().volumeQuality == VolumeQuality::Auto
             && lane->GetStartCount() == 1
             && resources->GetResourceState().productBuildCount == 1 && valid;
         if (!hasExplicitIso) {
@@ -926,6 +933,156 @@ int GetInitialIsoStageFailCount()
             : "First ISO product uses native midpoint without a zero-ISO cache; rollback preserves automatic intent") ? 0 : 1;
     }
     return failures;
+}
+
+// 测试侧假策略：建立可提交的产品状态，用于模式切换身份屏障用例。
+// 仅测试文件内使用，不新增生产/SDK 接口。
+class HoldCompletionStrategy final : public VolumeStrategy {
+public:
+    HoldCompletionStrategy(
+        std::shared_ptr<RenderStrategyServices> services,
+        const VizMode mode)
+        : VolumeStrategy(std::move(services)), m_mode(mode)
+    {
+    }
+    void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
+    bool SetInputData(
+        vtkSmartPointer<vtkDataObject>,
+        vtkSmartPointer<vtkImageData>) override
+    {
+        return true;
+    }
+    void AttachRenderer(vtkSmartPointer<vtkRenderer>) override {}
+    void DetachRenderer(vtkSmartPointer<vtkRenderer>) override {}
+    bool SetVisualState(
+        const RenderParams& params, UpdateFlags flags) override
+    {
+        if ((flags & UpdateFlags::Quality) != UpdateFlags::None) {
+            m_state.requestedQuality = m_mode == VizMode::IsoSurface
+                ? params.isoQuality : params.volumeQuality;
+            if (m_state.status == RenderProductStatus::Idle) {
+                m_state.status = RenderProductStatus::Preparing;
+            }
+        }
+        return true;
+    }
+    bool SetProductCommit() override { return true; }
+    RenderTransitionState GetTransitionState() const override
+    {
+        return m_state;
+    }
+    void SetCompletion(
+        const VolumeQuality quality, const RenderProductStatus status)
+    {
+        m_state.appliedQuality = quality;
+        m_state.status = status;
+    }
+
+private:
+    VizMode m_mode = VizMode::Volume;
+    RenderTransitionState m_state;
+};
+
+int GetStrategyReuseBarrierFailCount()
+{
+    // 同一夹具跑两次：不同实例应切换成功；复用旧实例必须被
+    // StartDataStage 的身份屏障拒绝，状态保持切换前不变。本用例只证明
+    // 实例身份屏障，不执行、不声称异步迟到 completion。
+    const auto runSwitch = [](const bool reuseInstance) -> bool {
+        auto data = std::make_shared<TransitionData>();
+        const bool seeded = data->SetOwnedImage(BuildIsoImage());
+        const auto snapshot = data->GetPrimaryImage();
+        auto services = std::make_shared<RenderStrategyServices>();
+        auto volumeProbe = std::make_shared<HoldCompletionStrategy>(
+            services, VizMode::Volume);
+        auto isoProbe = std::make_shared<HoldCompletionStrategy>(
+            services, VizMode::IsoSurface);
+        auto events = std::make_shared<SharedStateBroadcaster>();
+        AppServiceArgs args;
+        args.dataManager = data;
+        args.interactionState = std::make_shared<SharedInteractionState>(events);
+        args.eventSource = events;
+        args.renderServices = services;
+        args.strategyCreate = [volumeProbe, isoProbe, reuseInstance](
+            const VizMode mode) -> std::shared_ptr<AbstractVisualStrategy> {
+            if (mode == VizMode::IsoSurface) {
+                return reuseInstance ? volumeProbe : isoProbe;
+            }
+            return volumeProbe;
+        };
+        auto ports = CreateAppPorts(std::move(args));
+        auto window = vtkSmartPointer<vtkRenderWindow>::New();
+        auto renderer = vtkSmartPointer<vtkRenderer>::New();
+        window->SetOffScreenRendering(1);
+        window->SetSize(64, 64);
+        window->AddRenderer(renderer);
+        bool valid = seeded && snapshot && ports.renderBind
+            && ports.app.view && ports.interaction.update
+            && ports.dataStage
+            && ports.renderBind->SetRenderTarget(window, renderer);
+        const auto settle = [&]() {
+            for (int index = 0; index < 6; ++index) {
+                (void)ports.interaction.update->SendUpdates();
+            }
+        };
+        AppViewUpdate volumeUpdate;
+        volumeUpdate.mode = VizMode::Volume;
+        volumeUpdate.volumeQuality = VolumeQuality::Low;
+        // 只建立 Volume 已提交状态，供后续复用/切换判定；不模拟异步迟到完成。
+        volumeProbe->SetCompletion(
+            VolumeQuality::Low, RenderProductStatus::Active);
+        valid = ports.app.view->SendViewUpdate(volumeUpdate)
+            && ports.dataStage->StartDataStage(snapshot, 71)
+                == DataStageStatus::Preparing
+            && ports.dataStage->SetDataStageReady(snapshot, 71)
+                == DataStageStatus::Ready
+            && ports.dataStage->SetViewStage(snapshot, 71) && valid;
+        if (!valid) return false;
+        ports.dataStage->SetDataStageComplete(71);
+        settle();
+        auto state = ports.app.view->GetViewState();
+        valid = state.mode == VizMode::Volume
+            && state.volumeQuality == VolumeQuality::Low
+            && state.isoQuality == VolumeQuality::Auto;
+        if (!valid) return false;
+
+        AppViewUpdate isoUpdate;
+        isoUpdate.mode = VizMode::IsoSurface;
+        isoUpdate.isoQuality = VolumeQuality::High;
+        valid = ports.app.view->SendViewUpdate(isoUpdate);
+        if (!valid) return false;
+        if (reuseInstance) {
+            // 复用旧实例：身份屏障必须在候选建立前拒绝，mode/质量槽保持。
+            const auto status = ports.dataStage->StartDataStage(snapshot, 72);
+            settle();
+            state = ports.app.view->GetViewState();
+            return status == DataStageStatus::Failed
+                && state.mode == VizMode::Volume
+                && state.volumeQuality == VolumeQuality::Low
+                && state.isoQuality == VolumeQuality::Auto;
+        }
+        // 对照：不同实例可正常切换，旧 Volume 槽保持。
+        isoProbe->SetCompletion(
+            VolumeQuality::High, RenderProductStatus::Active);
+        valid = ports.dataStage->StartDataStage(snapshot, 72)
+                == DataStageStatus::Preparing
+            && ports.dataStage->SetDataStageReady(snapshot, 72)
+                == DataStageStatus::Ready
+            && ports.dataStage->SetViewStage(snapshot, 72);
+        if (!valid) return false;
+        ports.dataStage->SetDataStageComplete(72);
+        settle();
+        state = ports.app.view->GetViewState();
+        return state.mode == VizMode::IsoSurface
+            && state.isoQuality == VolumeQuality::High
+            && state.volumeQuality == VolumeQuality::Low;
+    };
+
+    const bool distinctSwitch = runSwitch(false);
+    const bool reuseRejected = runSwitch(true);
+    return GetCaseResult(distinctSwitch && reuseRejected,
+        "Distinct strategy instances switch modes; reusing the previous instance is rejected by the stage identity barrier")
+        ? 0 : 1;
 }
 
 int GetIsoBuilderFailCount()
@@ -1034,7 +1191,7 @@ int GetIsoStrategyTaskFailCount()
     services->resources = resources;
     IsoSurfaceStrategy strategy(services);
     RenderParams initialParams;
-    initialParams.volumeQuality = VolumeQuality::Auto;
+    initialParams.isoQuality = VolumeQuality::Auto;
     const bool isInitialQualitySet = strategy.SetVisualState(
         initialParams, UpdateFlags::Quality);
     auto image = BuildIsoImage();
@@ -1052,7 +1209,7 @@ int GetIsoStrategyTaskFailCount()
 
     RenderParams params;
     params.isoValue = 0.0;
-    params.volumeQuality = VolumeQuality::Low;
+    params.isoQuality = VolumeQuality::Low;
     const bool isLowAccepted = strategy.SetVisualState(
         params, UpdateFlags::Quality);
     const auto preparing = strategy.GetTransitionState();
@@ -1060,10 +1217,10 @@ int GetIsoStrategyTaskFailCount()
         mapper ? mapper->GetInput() : nullptr;
     vtkPoints* preparePoints =
         surfaceDuringPrepare ? surfaceDuringPrepare->GetPoints() : nullptr;
-    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoQuality = VolumeQuality::Ultra;
     const bool isUltraAccepted = strategy.SetVisualState(
         params, UpdateFlags::Quality);
-    params.volumeQuality = VolumeQuality::High;
+    params.isoQuality = VolumeQuality::High;
     const bool isHighAccepted = strategy.SetVisualState(
         params, UpdateFlags::Quality);
     const bool isOldSent = lane->SendOne();
@@ -1494,7 +1651,7 @@ int GetIsoIndexFailCount()
         auto resources = std::make_shared<RenderResourceCoordinator>([lane](RenderLaneWork work) {return lane->Start(std::move(work));});
         auto services = std::make_shared<RenderStrategyServices>(); services->resources = resources;
         IsoSurfaceStrategy strategy(services);
-        RenderParams params; params.volumeQuality = VolumeQuality::Ultra; params.isoValue = 0.0;
+        RenderParams params; params.isoQuality = VolumeQuality::Ultra; params.isoValue = 0.0;
         bool valid = resources->SetIsoSurfaceProduct(request.key, product)
             && strategy.SetRenderInputStamp(request.key.inputStamp)
             && strategy.SetVisualState(params, UpdateFlags::Quality | UpdateFlags::IsoValue)
@@ -1578,7 +1735,7 @@ int GetIsoIndexFailCount()
             actor->GetProperty()->VertexVisibilityOff(); valid = samePixels("surface-return") && valid;
             // GPU 资源被释放后，同一不可变 CPU 产品必须重新上传，不能沿用旧 handle。
             optimized->ReleaseGraphicsResources(window); valid = samePixels("resource-reset") && valid;
-            params.volumeQuality = VolumeQuality::Low;
+            params.isoQuality = VolumeQuality::Low;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
                 && strategy.SetProductCommit() && valid;
             auto* lowSurface = vtkPolyDataMapper::SafeDownCast(optimized)->GetInput();
@@ -1587,18 +1744,18 @@ int GetIsoIndexFailCount()
             (void)pixels(); // 消耗Low索引，随后回到已释放CPU缓存的原生产品。
             const auto beforeReturn = lane->GetStartCount();
             const auto buildsBeforeReturn = resources->GetResourceState().productBuildCount;
-            params.volumeQuality = VolumeQuality::Ultra;
+            params.isoQuality = VolumeQuality::Ultra;
             const bool accepted = strategy.SetVisualState(params, UpdateFlags::Quality);
             valid = accepted && strategy.GetTransitionState().status == RenderProductStatus::Preparing
                 && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPoints() == lowPoints
                 && lane->GetStartCount() == beforeReturn + 1 && lane->SendOne()
                 && resources->GetResourceState().pendingBytes > 0 && valid;
             // 就绪但未提交的索引被新缓存请求取代，应立即丢弃邮箱缓冲。
-            params.volumeQuality = VolumeQuality::Low;
+            params.isoQuality = VolumeQuality::Low;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality)
                 && resources->GetResourceState().pendingBytes == 0
                 && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPoints() == lowPoints && valid;
-            params.volumeQuality = VolumeQuality::Ultra;
+            params.isoQuality = VolumeQuality::Ultra;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality)
                 && strategy.GetTransitionState().status == RenderProductStatus::Preparing
                 && lane->GetStartCount() == beforeReturn + 2 && lane->SendOne()
@@ -1607,14 +1764,14 @@ int GetIsoIndexFailCount()
                 && resources->GetResourceState().productBuildCount == buildsBeforeReturn
                 && product->triangleIndices->GetHasIndices() && valid;
             valid = samePixels("quality-return") && resources->GetResourceState().pendingBytes == 0 && valid;
-            params.volumeQuality = VolumeQuality::Low;
+            params.isoQuality = VolumeQuality::Low;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
                 && strategy.SetProductCommit() && valid;
             (void)pixels();
             const auto used = resources->GetResourceState();
             const auto startsBeforeFallback = lane->GetStartCount();
             // 恰好容纳现存产品，拒绝可选重装配；原几何与原VTK绘制仍成功。
-            params.volumeQuality = VolumeQuality::Ultra;
+            params.isoQuality = VolumeQuality::Ultra;
             valid = resources->SetCpuBudgetBytes(used.activeBytes + used.cacheBytes + used.pendingBytes + used.runningBytes)
                 && strategy.SetVisualState(params, UpdateFlags::Quality)
                 && strategy.GetTransitionState().status == RenderProductStatus::Active
@@ -1688,7 +1845,7 @@ int GetIsoIndexFailCount()
     auto leaseResources = std::make_shared<RenderResourceCoordinator>([leaseLane](RenderLaneWork work) {return leaseLane->Start(std::move(work));});
     auto leaseServices = std::make_shared<RenderStrategyServices>(); leaseServices->resources = leaseResources;
     auto strategy = std::make_unique<IsoSurfaceStrategy>(leaseServices);
-    RenderParams params; params.volumeQuality = VolumeQuality::Ultra; params.isoValue = 0.0;
+    RenderParams params; params.isoQuality = VolumeQuality::Ultra; params.isoValue = 0.0;
     bool validLease = strategy->SetRenderInputStamp(request.key.inputStamp)
         && strategy->SetVisualState(params, UpdateFlags::Quality | UpdateFlags::IsoValue)
         && strategy->SetInputData(image, nullptr) && leaseLane->SendOne() && strategy->SetProductCommit();
@@ -2875,7 +3032,7 @@ int GetSharedUploadContextFailCount()
     services->uploadContext = provider;
     IsoSurfaceStrategy strategy(services);
     RenderParams params;
-    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoQuality = VolumeQuality::Ultra;
     params.isoValue = 0.0;
     const auto commit = [&](const IsoSurfaceBuildRequest& request,
                             const std::shared_ptr<const IsoSurfaceProduct>& product) {
@@ -2960,7 +3117,7 @@ int GetSharedUploadContextSwitchFailCount()
     services->uploadContext = provider;
     IsoSurfaceStrategy strategy(services);
     RenderParams params;
-    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoQuality = VolumeQuality::Ultra;
     params.isoValue = 0.0;
     const auto commit = [&](const IsoSurfaceBuildRequest& request,
                             const std::shared_ptr<const IsoSurfaceProduct>& product) {
@@ -3053,7 +3210,7 @@ int GetSharedUploadRetryFailCount()
     services->uploadContext = provider;
     IsoSurfaceStrategy strategy(services);
     RenderParams params;
-    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoQuality = VolumeQuality::Ultra;
     params.isoValue = 0.0;
     const auto commit = [&](const IsoSurfaceBuildRequest& request,
                             const std::shared_ptr<const IsoSurfaceProduct>& product) {
@@ -3135,7 +3292,7 @@ int GetSharedUploadInFlightReleaseFailCount()
     services->uploadContext = provider;
     IsoSurfaceStrategy strategy(services);
     RenderParams params;
-    params.volumeQuality = VolumeQuality::Ultra;
+    params.isoQuality = VolumeQuality::Ultra;
     params.isoValue = 0.0;
     const auto commit = [&](const IsoSurfaceBuildRequest& request,
                             const std::shared_ptr<const IsoSurfaceProduct>& product) {
@@ -3248,6 +3405,7 @@ int GetRenderProductFailCount()
         + GetOptionalCpuBudgetFailCount()
         + GetExecutorLaneFailCount()
         + GetInitialIsoStageFailCount()
+        + GetStrategyReuseBarrierFailCount()
         + GetIsoBuilderFailCount()
         + GetIsoStrategyTaskFailCount()
         + GetIsoIndexFailCount()

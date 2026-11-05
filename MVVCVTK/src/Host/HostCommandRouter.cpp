@@ -55,6 +55,7 @@ private:
         std::optional<BackgroundColor> background;
         std::optional<WindowLevelParams> windowLevel;
         std::optional<VolumeQuality> volumeQuality;
+        std::optional<VolumeQuality> isoQuality;
         std::optional<HostVisibilityParams> visibility;
         std::optional<bool> isAxesVisible;
     };
@@ -90,7 +91,8 @@ private:
     bool GetUnitValid(double value) const;
     DisplayCheck BuildDisplayCheck(
         const HostViewTarget* target,
-        std::optional<VolumeQuality> quality = std::nullopt) const;
+        std::optional<VolumeQuality> volumeQuality = std::nullopt,
+        std::optional<VolumeQuality> isoQuality = std::nullopt) const;
 
     std::weak_ptr<IHostViewDirectory> m_directory;
 };
@@ -110,10 +112,11 @@ bool HostCommandRouter::Impl::Dispatch(
     };
     const auto sendDisplay = [&](const bool isSucceeded,
         const HostViewTarget* target,
-        const std::optional<VolumeQuality> quality = std::nullopt) {
+        const std::optional<VolumeQuality> volumeQuality = std::nullopt,
+        const std::optional<VolumeQuality> isoQuality = std::nullopt) {
         if (!isSucceeded || !onComplete || !onDisplay) return sendSync(isSucceeded);
         try {
-            if (onDisplay(BuildDisplayCheck(target, quality), onComplete)) return true;
+            if (onDisplay(BuildDisplayCheck(target, volumeQuality, isoQuality), onComplete)) return true;
         }
         catch (...) {}
         // 状态事务已经接纳；完成队列拒绝不能丢弃终态或反报 admission。
@@ -153,7 +156,8 @@ bool HostCommandRouter::Impl::Dispatch(
     if (const auto* value = dynamic_cast<const HostViewSetRequest*>(
         &request)) {
         return sendDisplay(SetView(*value), &value->targetView,
-            value->volumeQuality ? GetAppQuality(*value->volumeQuality) : std::nullopt);
+            value->volumeQuality ? GetAppQuality(*value->volumeQuality) : std::nullopt,
+            value->isoQuality ? GetAppQuality(*value->isoQuality) : std::nullopt);
     }
     if (const auto* value = dynamic_cast<const HostSessionSetRequest*>(
         &request)) {
@@ -180,7 +184,8 @@ bool HostCommandRouter::Impl::Dispatch(
 
 HostCommandRouter::DisplayCheck HostCommandRouter::Impl::BuildDisplayCheck(
     const HostViewTarget* target,
-    const std::optional<VolumeQuality> quality) const
+    const std::optional<VolumeQuality> volumeQuality,
+    const std::optional<VolumeQuality> isoQuality) const
 {
     const auto directory = m_directory.lock();
     if (!directory) return []() -> std::optional<bool> { return false; };
@@ -210,7 +215,7 @@ HostCommandRouter::DisplayCheck HostCommandRouter::Impl::BuildDisplayCheck(
     }
     const bool isSession = target == nullptr;
     return [weakDirectory = m_directory, expected = std::move(expected),
-        quality, isSession]() -> std::optional<bool> {
+        volumeQuality, isoQuality, isSession]() -> std::optional<bool> {
         const auto current = weakDirectory.lock();
         if (!current || expected.empty()) return false;
         bool isPending = false;
@@ -225,8 +230,10 @@ HostCommandRouter::DisplayCheck HostCommandRouter::Impl::BuildDisplayCheck(
                 || state.cursorAxis != item.second.cursorAxis)) return false;
             isPending = isPending || state.isPresentationPending;
             if (!state.isPresentationPending && state.hasPresentationFailed) return false;
-            if (!state.isPresentationPending && quality && *quality != VolumeQuality::Auto
-                && state.volumeQuality != *quality) return false;
+            if (!state.isPresentationPending && volumeQuality && *volumeQuality != VolumeQuality::Auto
+                && state.volumeQuality != *volumeQuality) return false;
+            if (!state.isPresentationPending && isoQuality && *isoQuality != VolumeQuality::Auto
+                && state.isoQuality != *isoQuality) return false;
         }
         return isPending ? std::nullopt : std::optional<bool>{ true };
     };
@@ -606,6 +613,9 @@ HostCommandRouter::Impl::BuildViewCandidate(
     candidate.volumeQuality = request.volumeQuality
         ? GetAppQuality(*request.volumeQuality)
         : std::optional<VolumeQuality>{};
+    candidate.isoQuality = request.isoQuality
+        ? GetAppQuality(*request.isoQuality)
+        : std::optional<VolumeQuality>{};
     candidate.visibility = request.visibility;
     candidate.isAxesVisible = request.isAxesVisible;
 
@@ -619,6 +629,7 @@ HostCommandRouter::Impl::BuildViewCandidate(
         || (request.background && !candidate.background)
         || (request.windowLevel && !candidate.windowLevel)
         || (request.volumeQuality && !candidate.volumeQuality)
+        || (request.isoQuality && !candidate.isoQuality)
         || (request.isAxesVisible && !candidate.context)) {
         return std::nullopt;
     }
@@ -640,7 +651,7 @@ HostCommandRouter::Impl::BuildViewCandidate(
         || effectiveMode == VizMode::IsoSurface
         || effectiveMode == VizMode::CompositeIsoSurface;
     if (!isQualityMode
-        && candidate.volumeQuality) {
+        && (candidate.volumeQuality || candidate.isoQuality)) {
         return std::nullopt;
     }
 
@@ -725,6 +736,7 @@ bool HostCommandRouter::Impl::SetView(
     if (request.windowLevelAuto && *request.windowLevelAuto)
         update.windowLevelMode = WindowLevelMode::Auto;
     update.volumeQuality = candidate->volumeQuality;
+    update.isoQuality = candidate->isoQuality;
     if (candidate->visibility) {
         const auto& visibility = *candidate->visibility;
         AppVisibilityUpdate appVisibility;

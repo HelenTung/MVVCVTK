@@ -80,6 +80,7 @@ bool HostFieldSync::Refresh(ModulePanel* panel, const QVector<QPointer<Prototype
             if (path == "isAxesVisible") return state->isAxesVisible;
             if (path == "viewMode") return static_cast<int>(state->viewMode);
             if (path == "volumeQuality") return static_cast<int>(state->volumeQuality);
+            if (path == "isoQuality") return static_cast<int>(state->isoQuality);
             return {};
         }
         if (parts.size() == 2 && parts[0] == "input" && descriptor) {

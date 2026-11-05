@@ -1997,7 +1997,7 @@ int GetRenderContractFailCount()
         static_cast<unsigned char>(255));
     IsoSurfaceStrategy isoQualityStrategy;
     RenderParams isoQualityParams;
-    isoQualityParams.volumeQuality = VolumeQuality::Low;
+    isoQualityParams.isoQuality = VolumeQuality::Low;
     const bool isIsoLowSet = isoQualityStrategy.SetVisualState(
         isoQualityParams, UpdateFlags::Quality);
     const bool isIsoInputSet = isoQualityStrategy.SetInputData(
@@ -2025,7 +2025,7 @@ int GetRenderContractFailCount()
     };
     bool areIsoProfilesValid = isIsoLowSet && isIsoInputSet;
     for (const auto& [quality, expectedDimensions] : isoProfiles) {
-        isoQualityParams.volumeQuality = quality;
+        isoQualityParams.isoQuality = quality;
         const bool isQualitySet = isoQualityStrategy.SetVisualState(
             isoQualityParams, UpdateFlags::Quality);
         areIsoProfilesValid = areIsoProfilesValid
@@ -2038,15 +2038,30 @@ int GetRenderContractFailCount()
                 == expectedDimensions
             && isoQualityActor->GetMapper() == isoMapperIdentity;
     }
+    // 体渲染质量与等值面质量独立：只改 volumeQuality 不应改变等值面 LOD。
+    RenderParams splitQualityParams;
+    splitQualityParams.isoQuality = VolumeQuality::High;
+    splitQualityParams.volumeQuality = VolumeQuality::Ultra;
+    const bool isSplitQualitySet = isoQualityStrategy.SetVisualState(
+        splitQualityParams, UpdateFlags::Quality);
+    failureCount += GetCaseResult(
+        isSplitQualitySet
+            && isoQualityStrategy.GetInputDimensions()
+                == std::array<int, 3>{ 600, 20, 20 },
+        "Iso quality ignores the volume quality slot") ? 0 : 1;
+    // split 用例把 iso 挡位改成 High；恢复 Ultra 供后续失败回滚与
+    // 最终 applied 挡位断言使用。
+    isoQualityParams.isoQuality = VolumeQuality::Ultra;
+    const bool isUltraRestored = isoQualityStrategy.SetVisualState(
+        isoQualityParams, UpdateFlags::Quality);
     const auto autoDimensions =
-        isoQualityStrategy.GetLodDimensions(VolumeQuality::Auto);
-    const bool isAutoIsoBounded =
+        isoQualityStrategy.GetLodDimensions(VolumeQuality::Auto);    const bool isAutoIsoBounded =
         autoDimensions[0] >= 300 && autoDimensions[0] <= 1200
         && autoDimensions[1] >= 10 && autoDimensions[1] <= 40
         && autoDimensions[2] >= 10 && autoDimensions[2] <= 40;
     vtkSmartPointer<vtkAlgorithmOutput> ultraIsoInput =
         isoMapper ? isoMapper->GetInputConnection(0, 0) : nullptr;
-    isoQualityParams.volumeQuality =
+    isoQualityParams.isoQuality =
         static_cast<VolumeQuality>(99);
     const bool isInvalidIsoRejected =
         !isoQualityStrategy.SetVisualState(
@@ -2122,6 +2137,7 @@ int GetRenderContractFailCount()
             && isMisalignedRollbackValid
             && isSamePointerRebuilt
             && hasSamePointerNewPipeline
+            && isUltraRestored
             && isoQualityStrategy.GetQuality()
                 == VolumeQuality::Ultra
             && isoQualityActor->GetMapper() == isoMapperIdentity,

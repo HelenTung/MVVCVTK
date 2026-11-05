@@ -1581,19 +1581,19 @@ bool IsoSurfaceStrategy::SetVisualState(
 
     IsoLodController nextController = *m_lodController;
     if (hasQuality
-        && !nextController.SetQuality(params.volumeQuality)) {
+        && !nextController.SetQuality(params.isoQuality)) {
         return false;
     }
     const bool hasQualityChanged = hasQuality
         && (nextController.GetQuality()
                 != m_lodController->GetQuality()
-            || params.volumeQuality == VolumeQuality::Auto);
+            || params.isoQuality == VolumeQuality::Auto);
     const std::uint64_t topologyRevision = m_resources
         ? m_resources->GetTopologyRevision() : 0;
     const bool hasAutoRefresh =
         nextController.GetQuality() == VolumeQuality::Auto
         && ((hasQualityChanged
-                && params.volumeQuality == VolumeQuality::Auto)
+                && params.isoQuality == VolumeQuality::Auto)
             || topologyRevision != m_autoTopologyRevision);
     if (hasAutoRefresh) {
         auto* currentImage = vtkImageData::SafeDownCast(m_lastInput);

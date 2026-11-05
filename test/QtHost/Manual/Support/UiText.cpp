@@ -276,6 +276,7 @@ QString GetParameterText(const QString& key)
         {"offset", "区域起始偏移（体素）"}, {"size", "区域尺寸（体素）"}, {"defaultValue", "掩码默认值"},
         {"boxValue", "盒内掩码值"}, {"indexBoxes", "体素索引盒列表"}, {"purpose", "用途"},
         {"mode", "显示模式"}, {"iso", "显示等值阈值"}, {"opacity", "不透明度（0～1）"}, {"quality", "显示质量"},
+        {"qualityIso", "等值面质量"}, {"qualityVolume", "体渲染质量"},
         {"legendPosition","视窗内色标位置"},{"isReversed","反转色带"}, {"palette", "色带类型"}, {"rangeMode", "色标范围来源"}, {"constantColor", "恒定颜色"},
         {"segments","分段色带（按值域从低到高）"},{"segmentFrom","从值（不提供为负无穷）"},
         {"segmentTo","至值（不提供为正无穷）"},{"displayStyle","叠加显示方式"},{"opacityRange","渐变叠加强度范围"},
@@ -444,7 +445,7 @@ ParameterChoices GetParameterChoices(const QString& module, const QString& key)
     if (key == "removalMode") return {{"None", "不移除"}, {"KeepInside", "保留内部"}, {"RemoveInside", "移除内部"}};
     if (key == "format") return {{"Raw", "原始体数据（RAW）"}, {"Ply", "多边形网格（PLY）"}, {"Stl", "三角网格（STL）"}, {"Obj", "网格模型（OBJ）"}};
     if (key == "evidenceKind") return {{"real-data", "真实数据"}, {"synthetic-regression", "合成回归数据"}};
-    if (module == "View" && key == "quality") return {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra（既有最高质量档）"}};
+    if (module == "View" && (key == "quality" || key == "qualityIso" || key == "qualityVolume")) return {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra（既有最高质量档）"}};
     if (module == "View" && key == "mode") return {{"CompositeIsoSurface", "等值面"}, {"CompositeVolume", "体渲染"},
         {"IsoSurface", "等值面（无参考平面）"}, {"Volume", "体渲染（无参考平面）"}};
     return {};
@@ -475,7 +476,7 @@ QString GetParameterGroup(const QString& module, const QString& key)
         if(key=="viewId" || key=="viewScope")return "目标视图";
         if(key=="mode")return "呈现模式";
         if(QStringList{"iso","windowLevel","transfer"}.contains(key))return "阈值与灰度";
-        if(key=="quality" || key=="opacity")return "显示质量";
+        if(key=="quality" || key=="qualityIso" || key=="qualityVolume" || key=="opacity")return "显示质量";
         return "显示辅助";
     }
     if(module=="Roi" && key=="name")return "输出命名";
@@ -510,7 +511,7 @@ QString GetParameterGroup(const QString& module, const QString& key)
     if (key == "diffusion") return "扩散校正";
     if (key == "filter" || key == "minVolumeMM3") return "孔隙筛选";
     if (key == "outputPath" || key == "outputDir" || key == "plyPath" || key == "count" || key.endsWith("RequestId")) return "导出与诊断";
-    if (QStringList{"palette", "range", "rangeMode", "displayStyle", "opacity", "opacityRange", "segments", "constantColor", "lowColor", "highColor", "belowColor", "aboveColor", "visibility", "isVisible", "axes", "viewId", "viewScope", "planes", "crosshair", "windowLevel", "transfer", "hasLegend", "quality"}.contains(key)
+    if (QStringList{"palette", "range", "rangeMode", "displayStyle", "opacity", "opacityRange", "segments", "constantColor", "lowColor", "highColor", "belowColor", "aboveColor", "visibility", "isVisible", "axes", "viewId", "viewScope", "planes", "crosshair", "windowLevel", "transfer", "hasLegend", "quality", "qualityIso", "qualityVolume"}.contains(key)
         || (key == "mode" && (module == "Wall" || module == "View" || module == "Gap")))
         return "显示设置";
     if (module == "Part" && QStringList{"name", "colorRGBA", "isSelected", "isReviewed"}.contains(key)) return "零件属性";

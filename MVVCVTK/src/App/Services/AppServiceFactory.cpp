@@ -359,6 +359,18 @@ private:
                 return false;
             }
         }
+        if (update.isoQuality) {
+            switch (*update.isoQuality) {
+            case VolumeQuality::Auto:
+            case VolumeQuality::Low:
+            case VolumeQuality::High:
+            case VolumeQuality::XHigh:
+            case VolumeQuality::Ultra:
+                break;
+            default:
+                return false;
+            }
+        }
         return true;
     }
 
@@ -367,6 +379,10 @@ private:
         // 先执行可能拒绝输入的写入；调用方持有完整快照并负责失败补偿。
         if (update.volumeQuality
             && !m_service->SetVolumeQuality(*update.volumeQuality)) {
+            return false;
+        }
+        if (update.isoQuality
+            && !m_service->SetIsoQuality(*update.isoQuality)) {
             return false;
         }
         if (update.gradientOpacity
@@ -463,6 +479,7 @@ private:
         update.windowLevel = state.windowLevel;
         update.windowLevelMode = state.windowLevelMode;
         update.volumeQuality = state.volumeQuality;
+        update.isoQuality = state.isoQuality;
         update.gradientOpacity = state.gradientOpacity;
         update.isDenoiseOn = state.isDenoiseOn;
         AppVisibilityUpdate visibility;
@@ -511,6 +528,7 @@ private:
         state.windowLevelMode = m_service->GetWindowLevelMode();
         state.scalarRange = m_service->GetScalarRange();
         state.volumeQuality = m_service->GetVolumeQuality();
+        state.isoQuality = m_service->GetIsoQuality();
         state.gradientOpacity = m_service->GetGradientOpacity();
         state.isFeatureActive = m_service->GetIsFeatureActive();
         state.isDenoiseOn = m_service->GetDenoiseOn();
