@@ -9,6 +9,7 @@ class QTreeWidget;
 class QTreeWidgetItem;
 class QLineEdit;
 class QPushButton;
+class QLabel;
 namespace Manual {
 // 只保存目录投影与选择，不持有体素、网格或业务状态。
 // 界面按原型：单列场景树、source 根、分类折叠、可见性眼睛、ROI 分组与新建分组入口。
@@ -20,6 +21,8 @@ public:
         std::optional<double> currentOpacity = {},const QString& currentName = {});
     std::function<void(const QString&, const QString&, const QJsonObject&)> onAction;
     std::function<void(const QString&,const QString&)> onReport;
+    // 树选中投影：只传当前选中的对象节点（分组/批次展开为成员），不写业务状态。
+    std::function<void(const QJsonArray&)> onSelection;
     // 测试钩子与窗口菜单共用同一场景树对象；不复制模型。
     void SetSearchText(const QString& text);
     void CollapseSourceRoot();
@@ -43,9 +46,14 @@ private:
     bool FindNode(const QJsonArray& nodes,const QString& id,QJsonObject& found) const;
     void DeleteGroup(QTreeWidgetItem* item);
     void Rebuild();
+    void UpdateSelectionSummary();
+    QJsonArray SelectedRoiNodes() const;
+    bool CheckboxHit(QTreeWidgetItem* item, const QPoint& viewportPos) const;
     QTreeWidget* m_tree = nullptr;
     QLineEdit* m_search = nullptr;
     QPushButton* m_addGroup = nullptr;
+    QLabel* m_selectionFooter = nullptr;
+    QLabel* m_treeStatus = nullptr;
     QJsonArray m_objects;
     int m_localGroupCount = 0;
     // 本地分组只改变当前会话的组织；刷新目录时保留，不伪造 ROI 实体。

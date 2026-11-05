@@ -441,10 +441,15 @@ ProtoPageSpec BuildRoiSpec()
     auto& tier = AddField(tierGroup, "roi-tier", "", "modes", "basic");
     Options(tier, {{"basic", "基础"}, {"intermediate", "进阶"}, {"expert", "高级"}});
     tier.columns = 3;
+    // 原型三档是互斥小方框（radio 外观），默认基础；不是蓝色分段按钮。
+    tier.checkStyle = true;
+    // 参数栏顶部只保留“当前选中：ROIxx”一行。
+    auto& summaryGroup = AddGroup(spec.groups, {});
+    AddField(summaryGroup, "roi-selection-summary", "", "selection-summary");
     // 三档互斥分段：始终有且只有一个档位，默认基础；切档即切换下方创建模式列表。
     auto& modeGroup = AddGroup(spec.groups, {});
     auto& shape = AddField(modeGroup, "roi-shape", "", "modes", "Box");
-    Options(shape, {{"Box", "ROI盒"}, {"RoundedRectangle", "圆角矩形"}, {"Cone", "圆锥"},
+    Options(shape, {{"Box", "Box"}, {"RoundedRectangle", "圆角矩形"}, {"Cone", "圆锥"},
         {"Sphere", "球"}, {"Cylinder", "圆柱"}, {"Ellipsoid", "椭球"},
         {"HalfSpace", "半空间"}, {"EllipticCylinder", "椭圆柱"}, {"Contour", "轮廓"},
         {"ProjectedContour", "投影轮廓"}, {"Brush", "笔刷"}, {"MaskReference", "掩膜引用"}});
@@ -485,16 +490,15 @@ ProtoPageSpec BuildRoiSpec()
     auto& roiArchived = AddField(metaGroup, "roi-archived", "归档", "check", "false");
     roiArchived.when = WhenAny("roi-task", {"edit"});
     roiArchived.hidden = true;
-    auto& world = AddGroup(spec.groups, {}, WhenAny("roi-task", {"create", "edit"}));
+    // 几何参数只在“形状/绘制工具”创建模式下显示；灰度选区/生长/自适应/裂纹有自己的参数块。
+    auto& world = AddGroup(spec.groups, {}, QJsonObject{{"roi-family", QString()}});
     // 形状主列表已移到档位下方；这里只保留当前形状的参数。
     // 中心只在后端实际读取 centerMM 的形状显示；圆角矩形/轮廓/投影轮廓/掩膜由
     // 各自的平面矩阵或掩膜定义，不消费中心。
     const auto centerWhen = WhenAny("roi-shape", {"Box", "Sphere", "Cylinder", "Ellipsoid",
         "EllipticCylinder", "Cone", "HalfSpace", "Brush"});
     auto& centerTitle = AddField(world, "roi-center-title", "中心 / mm", "heading");
-    centerTitle.trailingButton = "使用数据范围";
-    centerTitle.trailingAction = "dataRangeCenter";
-    centerTitle.trailingConstant = "roi-center";
+    // batch-11 79/90 的中心行没有右侧“使用数据范围”紧凑按钮。
     centerTitle.when = centerWhen;
     auto& center = AddField(world, "roi-center", "", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};
@@ -503,7 +507,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& sizeTitle = AddField(world, "roi-size-title", "全尺寸 / mm", "heading");
     sizeTitle.when = sizeWhen;
     auto& size = AddField(world, "roi-size", "", "vector", "", {"80", "120", "60"});
-    size.axisLabels = QStringList{"长X", "宽Y", "高Z"};
+    size.axisLabels = QStringList{"X", "Y", "Z"};
     size.when = sizeWhen;
     auto& radius = AddField(world, "roi-radius", "半径 / mm", "text", "30");
     radius.when = WhenAny("roi-shape", {"Sphere", "Cylinder", "Brush", "Cone"});
@@ -524,8 +528,8 @@ ProtoPageSpec BuildRoiSpec()
     mask.trailingConstant = "roi-mask-reference";
     mask.kinds = "mask";
     // 圆角矩形：尺寸与圆角半径在局部平面内给出，平面位置由 4×4 矩阵确定。
-    auto& roundedSize = AddField(world, "roi-rounded-size", "圆角矩形尺寸 / mm", "vector", "", {"20", "20"});
-    roundedSize.axisLabels = QStringList{"长X", "宽Y"};
+    auto& roundedSize = AddField(world, "roi-rounded-size", "尺寸 / mm", "vector", "", {"20", "20"});
+    roundedSize.axisLabels = QStringList{"X", "Y"};
     roundedSize.when = WhenIs("roi-shape", "RoundedRectangle");
     auto& cornerRadius = AddField(world, "roi-corner-radius", "圆角半径 / mm", "text", "0.25");
     cornerRadius.when = WhenIs("roi-shape", "RoundedRectangle");
@@ -534,8 +538,8 @@ ProtoPageSpec BuildRoiSpec()
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     planeToSource.matrixCount = 16;
     planeToSource.when = WhenAny("roi-shape", {"RoundedRectangle", "EllipticCylinder", "Contour", "Brush"});
-    auto& depth = AddField(world, "roi-depth", "厚度 / mm", "vector", "", {"-0.5", "0.5"});
-    depth.axisLabels = QStringList{"内", "外"};
+    auto& depth = AddField(world, "roi-depth", "深度 / mm", "vector", "", {"-0.5", "0.5"});
+    depth.axisLabels = QStringList{"", ""};
     depth.when = WhenAny("roi-shape", {"RoundedRectangle", "EllipticCylinder", "Contour",
         "ProjectedContour", "Brush"});
     auto& sourceToView = AddField(world, "roi-source-to-view", "源到视图 4 × 4", "matrix",
@@ -606,31 +610,31 @@ ProtoPageSpec BuildRoiSpec()
     morphInput.trailingAction = "pickReference";
     morphInput.trailingConstant = "roi-morph-input";
     morphInput.when = WhenIs("roi-family", "morphology");
-    auto& morphOperation = AddField(operation, "roi-morph-operation", "形态学", "modes", "dilate");
-    Options(morphOperation, {{"dilate", "膨胀"}, {"erode", "腐蚀"}, {"open", "开运算"},
-        {"close", "闭运算"}, {"refinement", "边界精修"}, {"smoothing", "区域平滑"}});
+    auto& morphOperation = AddField(operation, "roi-morph-operation", "", "modes", "dilate");
+    Options(morphOperation, {{"dilate", "膨胀"}, {"erode", "腐蚀"}, {"open", "开"},
+        {"close", "闭"}, {"refinement", "细化"}, {"smoothing", "平滑"}});
     morphOperation.columns = 6;
     morphOperation.when = WhenIs("roi-family", "morphology");
     // 形态学核参数只对集合型形态学生效；精修/平滑使用各自的物理量。
     const auto morphKernelWhen = QJsonObject{{"roi-family", "morphology"},
         {"roi-morph-operation", QJsonArray{"dilate", "erode", "open", "close"}}};
-    auto& morphRadius = AddField(operation, "roi-morph-radius", "半径", "text", "1.0");
+    auto& morphRadius = AddField(operation, "roi-morph-radius", "半径 / mm", "text", "1.0");
     morphRadius.when = morphKernelWhen;
-    auto& morphUnit = AddField(operation, "roi-morph-unit", "单位", "modes", "Millimetres");
+    auto& morphUnit = AddField(operation, "roi-morph-unit", "半径单位", "modes", "Millimetres");
     Options(morphUnit, {{"Millimetres", "毫米"}, {"Voxels", "体素"}});
     morphUnit.columns = 2;
     morphUnit.when = morphKernelWhen;
-    auto& morphKernel = AddField(operation, "roi-morph-kernel", "结构元形状", "modes", "Sphere");
+    auto& morphKernel = AddField(operation, "roi-morph-kernel", "结构元", "modes", "Sphere");
     Options(morphKernel, {{"Sphere", "球 / 物理椭球核"}, {"Box", "立方体核"}});
     morphKernel.columns = 2;
     morphKernel.when = morphKernelWhen;
     const auto refinementWhen = QJsonObject{{"roi-family", "morphology"},
         {"roi-morph-operation", "refinement"}};
-    auto& refineSearch = AddField(operation, "roi-refine-search", "边缘搜索距离 / mm", "text", "1.0");
+    auto& refineSearch = AddField(operation, "roi-refine-search", "细化搜索距离 / mm", "text", "1.0");
     refineSearch.when = refinementWhen;
-    auto& refineEdge = AddField(operation, "roi-refine-edge", "物理灰度梯度阈值", "text", "0");
+    auto& refineEdge = AddField(operation, "roi-refine-edge", "梯度阈值", "text", "0");
     refineEdge.when = refinementWhen;
-    auto& smoothStrength = AddField(operation, "roi-smooth-strength", "平滑强度（σ 体素）", "text", "1.0");
+    auto& smoothStrength = AddField(operation, "roi-smooth-strength", "平滑强度", "text", "1.0");
     smoothStrength.when = QJsonObject{{"roi-family", "morphology"}, {"roi-morph-operation", "smoothing"}};
     // 分量处理：输入区域按连通性与体积/标签筛选或拆分。
     const auto componentWhen = WhenIs("roi-family", "components");
@@ -654,7 +658,7 @@ ProtoPageSpec BuildRoiSpec()
     componentMinimum.when = QJsonObject{{"roi-family", "components"}, {"roi-component-operation", "removeSmall"}};
     auto& componentHole = AddField(operation, "roi-component-hole", "最大填孔体积 / mm³", "text", "0");
     componentHole.when = QJsonObject{{"roi-family", "components"}, {"roi-component-operation", "fillHoles"}};
-    auto& componentLabels = AddField(operation, "roi-component-labels", "保留的分量标签（逗号分隔）", "text");
+    auto& componentLabels = AddField(operation, "roi-component-labels", "保留的分量标签", "text");
     componentLabels.when = QJsonObject{{"roi-family", "components"}, {"roi-component-operation", "keepSelected"}};
     auto& componentKeepInput = AddField(operation, "roi-component-keep-input", "保留原区域", "check", "true");
     componentKeepInput.when = QJsonObject{{"roi-family", "components"}, {"roi-component-operation", "split"}};
@@ -677,10 +681,12 @@ ProtoPageSpec BuildRoiSpec()
     growRange.when = growWhen;
     auto& growUseVg = AddField(operation, "roi-grow-use-vg", "启用参考灰度生长", "check", "false");
     growUseVg.when = growWhen;
-    auto& growMode = AddField(operation, "roi-grow-mode", "参考灰度模式", "modes", "Static");
-    Options(growMode, {{"Static", "种子灰度"}, {"Dynamic", "当前区域均值"}, {"Adaptive", "局部区域均值"}});
+    // 连通生长的三个子模式在 batch-11 中属于创建模式表（进阶 Static/Dynamic，高级 Adaptive），
+    // 不再是参数区的一行下拉；值仍写 roi-grow-mode，family 由模式表联动为 grow。
+    auto& growMode = AddField(operation, "roi-grow-mode", "", "modes", "");
+    Options(growMode, {{"Static", "连通生长 Static"}, {"Dynamic", "连通生长 Dynamic"},
+        {"Adaptive", "Adaptive"}});
     growMode.columns = 3;
-    growMode.when = growWhen;
     auto& growTolerance = AddField(operation, "roi-grow-tolerance", "数据集灰度范围容差 / %", "text", "25");
     growTolerance.when = growWhen;
     auto& growLimitRadius = AddField(operation, "roi-grow-limit-radius", "限制种子球半径", "check", "false");
@@ -772,7 +778,7 @@ ProtoPageSpec BuildRoiSpec()
     invertInput.trailingAction = "pickReference";
     invertInput.trailingConstant = "roi-invert-input";
     invertInput.when = invertWhen;
-    auto& invertDomain = AddField(operation, "roi-invert-domain", "反选允许域", "reference");
+    auto& invertDomain = AddField(operation, "roi-invert-domain", "允许域 ROI", "reference");
     invertDomain.placeholder = "可选 ROI";
     invertDomain.kinds = "roi";
     invertDomain.trailingButton = "从场景选取";
@@ -801,15 +807,15 @@ ProtoPageSpec BuildRoiSpec()
     auto& transformRasterize = AddField(operation, "roi-transform-rasterize", "显式按目标网格重采样", "check", "false");
     transformRasterize.when = transformWhen;
     auto& transformLabelPolicy = AddField(operation, "roi-transform-label-policy", "标签策略", "modes", "BinaryOne");
-    Options(transformLabelPolicy, {{"BinaryOne", "二值 1"}, {"PreserveSourceLabels", "保留源标签"}});
+    Options(transformLabelPolicy, {{"BinaryOne", "二值"}, {"PreserveSourceLabels", "保留源标签"}});
     transformLabelPolicy.columns = 2;
     transformLabelPolicy.when = transformWhen;
     auto& transformGeometryPolicy = AddField(operation, "roi-transform-geometry-policy", "几何策略", "modes", "Legacy");
-    Options(transformGeometryPolicy, {{"Legacy", "旧版"}, {"ReencodeRepresentableV1", "可表示重编码"}});
+    Options(transformGeometryPolicy, {{"Legacy", "Legacy"}, {"ReencodeRepresentableV1", "Reencode"}});
     transformGeometryPolicy.columns = 2;
     transformGeometryPolicy.when = transformWhen;
     auto& transformDomainPolicy = AddField(operation, "roi-transform-domain-policy", "域策略", "modes", "Legacy");
-    Options(transformDomainPolicy, {{"Legacy", "旧版"}, {"InverseMappedSourceV1", "逆映射源域"}});
+    Options(transformDomainPolicy, {{"Legacy", "Legacy"}, {"InverseMappedSourceV1", "InverseMapped"}});
     transformDomainPolicy.columns = 2;
     transformDomainPolicy.when = transformWhen;
     // 区域显示：独立体渲染开关/颜色/采样不透明度与边界显示方式。
@@ -853,6 +859,222 @@ ProtoPageSpec BuildRoiSpec()
     domainMatrix.matrixCount = 16;
     domainMatrix.when = WhenAny("roi-task", {"edit"});
     domainMatrix.hidden = true;
+    // ---- batch-11 面板顺序 ----
+    // 79/90/101 与 77：三档 → 创建模式表（形状 → 绘制工具 → 生成方式，9/11/5）
+    // → 当前创建模式参数 → ROI 运算（一级 5 项 + 二级子操作）→ 只读输入 ROI
+    // → 输出方式 → 编辑目标 → 几何参数。仅重排/显隐，不新增后端协议。
+    const QStringList operationIds{
+        "roi-set-operation", "roi-operand-a", "roi-operand-b", "roi-expression",
+        "roi-morph-input", "roi-morph-operation", "roi-morph-radius", "roi-morph-unit",
+        "roi-morph-kernel", "roi-refine-search", "roi-refine-edge", "roi-smooth-strength",
+        "roi-component-input", "roi-component-operation", "roi-component-connectivity",
+        "roi-component-minimum", "roi-component-hole", "roi-component-labels",
+        "roi-component-keep-input", "roi-invert-input", "roi-invert-domain",
+        "roi-transform-input", "roi-transform-matrix", "roi-transform-target",
+        "roi-transform-rasterize", "roi-transform-label-policy",
+        "roi-transform-geometry-policy", "roi-transform-domain-policy"};
+    const auto takeField = [&spec](const QString& id) -> ProtoField {
+        for (auto& group : spec.groups)
+            for (int index = 0; index < group.fields.size(); ++index)
+                if (group.fields[index].id == id) return group.fields.takeAt(index);
+        return ProtoField{};
+    };
+    auto shapeField = takeField("roi-shape");
+    shapeField.label.clear();
+    shapeField.checkMark = true;
+    shapeField.columns = 3;
+    auto toolField = takeField("roi-tool");
+    toolField.label.clear();
+    toolField.checkMark = true;
+    toolField.columns = 3;
+    if (!toolField.hiddenOptions.contains("None")) toolField.hiddenOptions.append("None");
+    auto familyField = takeField("roi-family");
+    // 连通生长不再显示单个“连通生长”按钮，由进阶 Static/Dynamic 与高级 Adaptive 三个模式表达。
+    if (!familyField.hiddenOptions.contains("grow")) familyField.hiddenOptions.append("grow");
+    auto growModeField = takeField("roi-grow-mode");
+    growModeField.when = {};
+    // 四个内部字段保留控件与绑定，但不在页面单独成行；可见模式表是一张统一流式按钮表。
+    shapeField.hidden = true;
+    toolField.hidden = true;
+    growModeField.hidden = true;
+    familyField.hidden = true;
+    ProtoField modeGridField;
+    modeGridField.id = "roi-mode-grid";
+    modeGridField.type = "roi-modes";
+    modeGridField.columns = 3;
+    // 顺序与 batch-11 三档一致：形状 → 绘制工具 → 连通生长子模式 → 生成方式。
+    for (const auto& option : shapeField.options)
+        modeGridField.options.append({QStringLiteral("shape:") + option.first, option.second});
+    for (const auto& option : toolField.options) {
+        if (option.first == "None" || option.first == "PickSeed") continue;
+        modeGridField.options.append({QStringLiteral("tool:") + option.first, option.second});
+    }
+    for (const auto& option : growModeField.options)
+        modeGridField.options.append({QStringLiteral("grow:") + option.first, option.second});
+    for (const auto& option : familyField.options) {
+        if (option.first != "threshold" && option.first != "adaptive" && option.first != "crack")
+            continue;
+        modeGridField.options.append({QStringLiteral("family:") + option.first, option.second});
+    }
+    ProtoGroup modeGrid;
+    modeGrid.fields << modeGridField << shapeField << toolField << growModeField << familyField;
+
+    // 输出方式在旧运算组内，必须在拆分前取出；否则会被当作创建参数留在模式表下。
+    auto outputField = takeField("roi-output-mode");
+    outputField.hidden = false;
+    outputField.checkMark = true;
+    // 拆分运算组：创建类生成参数留在模式表下方，运算参数挂到 ROI 运算入口下。
+    QVector<ProtoField> creationParams;
+    QVector<ProtoField> operationParams;
+    for (int index = 0; index < spec.groups.size(); ++index) {
+        auto& group = spec.groups[index];
+        bool hasOperation = false;
+        for (const auto& field : group.fields)
+            if (field.id == "roi-set-operation") hasOperation = true;
+        if (!hasOperation) continue;
+        for (auto& field : group.fields) {
+            if (operationIds.contains(field.id)) {
+                if (field.when.contains("roi-family")) {
+                    const auto value = field.when.take("roi-family");
+                    field.when.insert("roi-op-family", value);
+                }
+                if (field.id == "roi-set-operation") {
+                    // 合并固定新建，原型二级行只显示并集/交集/差集。
+                    if (!field.hiddenOptions.contains("merge")) field.hiddenOptions.append("merge");
+                    field.label.clear();
+                    field.checkMark = true;
+                    field.subMode = true;
+                } else if (field.id == "roi-morph-operation"
+                    || field.id == "roi-component-operation") {
+                    field.label.clear();
+                    field.checkMark = true;
+                    field.subMode = true;
+                }
+                // 输入 ROI 统一由上方只读 chips 提供；旧单行输入框保留控件但不出现在页面。
+                if (field.id == "roi-operand-a" || field.id == "roi-operand-b"
+                    || field.id == "roi-expression" || field.id == "roi-morph-input"
+                    || field.id == "roi-component-input" || field.id == "roi-invert-input"
+                    || field.id == "roi-transform-input" || field.id == "roi-adaptive-input")
+                    field.hidden = true;
+                operationParams.append(field);
+            } else {
+                // 自适应选区的输入 ROI 也由统一只读 chips 提供，参数区不再单列输入框。
+                if (field.id == "roi-adaptive-input") field.hidden = true;
+                creationParams.append(field);
+            }
+        }
+        spec.groups.removeAt(index);
+        --index;
+    }
+    auto editTargetField = takeField("roi-edit-target");
+    editTargetField.hidden = false;
+    editTargetField.readOnly = true;
+    editTargetField.trailingButton.clear();
+    editTargetField.trailingAction.clear();
+    editTargetField.trailingConstant.clear();
+    editTargetField.row = "roi-target-row";
+
+    ProtoGroup summaryGroupCopy, tierGroupCopy, worldGroup, toolParamsGroup;
+    for (const auto& group : spec.groups) {
+        bool summary = false, tier = false, world = false, toolParams = false;
+        for (const auto& field : group.fields) {
+            if (field.id == "roi-selection-summary") summary = true;
+            if (field.id == "roi-tier") tier = true;
+            if (field.id == "roi-center") world = true;
+            if (field.id == "roi-brush-radius") toolParams = true;
+        }
+        if (summary) summaryGroupCopy = group;
+        if (tier) tierGroupCopy = group;
+        if (world) worldGroup = group;
+        if (toolParams) toolParamsGroup = group;
+    }
+
+    ProtoGroup operationGrid;
+    ProtoField opCaption;
+    opCaption.id = "roi-op-caption";
+    opCaption.label = QStringLiteral("ROI 运算");
+    opCaption.type = "label";
+    operationGrid.fields << opCaption;
+    ProtoField opFamily;
+    opFamily.id = "roi-op-family";
+    opFamily.type = "modes";
+    opFamily.options = {{"set", "集合"}, {"morphology", "形态学"}, {"components", "分量"},
+        {"invert", "反选"}, {"transform", "变换"}};
+    opFamily.columns = 5;
+    opFamily.cancellable = true;
+    opFamily.checkMark = true;
+    operationGrid.fields << opFamily;
+    ProtoField invertOp;
+    invertOp.id = "roi-invert-operation";
+    invertOp.type = "modes";
+    invertOp.text = "invert";
+    invertOp.options = {{"invert", "反选"}};
+    invertOp.columns = 1;
+    invertOp.when = WhenIs("roi-op-family", "invert");
+    invertOp.checkMark = true;
+    invertOp.subMode = true;
+    operationGrid.fields << invertOp;
+    ProtoField transformOp;
+    transformOp.id = "roi-transform-operation";
+    transformOp.type = "modes";
+    transformOp.text = "transform";
+    transformOp.options = {{"transform", "变换"}};
+    transformOp.columns = 1;
+    transformOp.when = WhenIs("roi-op-family", "transform");
+    transformOp.checkMark = true;
+    transformOp.subMode = true;
+    operationGrid.fields << transformOp;
+    operationGrid.fields << operationParams;
+
+    ProtoGroup creationGroup;
+    creationGroup.fields = creationParams;
+    ProtoGroup inputGroup;
+    AddField(inputGroup, "roi-inputs", "", "roi-inputs");
+    ProtoGroup outputGroup;
+    outputGroup.fields << outputField;
+    ProtoGroup targetGroup;
+    ProtoField targetBadge;
+    targetBadge.id = "roi-target-current";
+    targetBadge.label = QStringLiteral("当前选中");
+    targetBadge.type = "label";
+    targetBadge.row = "roi-target-row";
+    ProtoField targetEdit;
+    targetEdit.id = "roi-target-edit";
+    targetEdit.label = QStringLiteral("编辑");
+    targetEdit.type = "button";
+    targetEdit.bindKind = "roiTargetEdit";
+    targetEdit.row = "roi-target-row";
+    ProtoField targetDerive;
+    targetDerive.id = "roi-target-derive";
+    targetDerive.label = QStringLiteral("派生");
+    targetDerive.type = "button";
+    targetDerive.bindKind = "roiTargetDerive";
+    targetDerive.row = "roi-target-row";
+    targetGroup.fields << editTargetField << targetBadge << targetEdit << targetDerive;
+
+    // 内部/未展示字段保留控件与测试入口，但不再出现在页面；避免测试钩子失去字段。
+    QVector<ProtoGroup> leftovers;
+    for (const auto& group : spec.groups) {
+        bool used = false;
+        bool hasField = false;
+        for (const auto& field : group.fields) {
+            hasField = true;
+            if (field.id == "roi-selection-summary" || field.id == "roi-tier"
+                || field.id == "roi-mode-grid" || field.id == "roi-center"
+                || field.id == "roi-brush-radius")
+                used = true;
+        }
+        if (used || !hasField) continue;
+        ProtoGroup hiddenGroup = group;
+        for (auto& field : hiddenGroup.fields) field.hidden = true;
+        leftovers << hiddenGroup;
+    }
+    spec.groups.clear();
+    spec.groups << summaryGroupCopy << tierGroupCopy << modeGrid << creationGroup
+                << operationGrid << inputGroup << outputGroup << targetGroup << worldGroup;
+    if (!toolParamsGroup.fields.isEmpty()) spec.groups << toolParamsGroup;
+    spec.groups << leftovers;
+
     auto& groups = spec.groups;
     const QString draft = "SetDraft";
     Bind(groups, "roi-shape", draft, "shape", "string");
@@ -884,8 +1106,11 @@ ProtoPageSpec BuildRoiSpec()
         field->bindPath = "roi";
         field->bindKind = "presence";
     }
-    // 页脚动作全部移除：保存/丢弃走场景树草稿节点，删除/复制/显示走树右键，
-    // 运算走树右键“ROI 运算”；页面只保留创建模式与参数。
+    // 参数栏底部固定同一行“确认 / 取消”：确认生成/更新 ROI 或执行当前运算，取消恢复原值。
+    auto& confirm = AddFooter(spec.footer, "roi-confirm", "确认", true, "roi-draft-row");
+    confirm.tooltip = "按当前参数生成 ROI；选中运算时执行运算。";
+    auto& cancel = AddFooter(spec.footer, "roi-cancel", "取消", false, "roi-draft-row");
+    cancel.tooltip = "取消本次草稿并恢复原值。";
     // 整数类控件：源索引切片、边界搜索迭代次数、裂纹索引框。
     IntegerValue(groups, "roi-grow-slice");
     IntegerValue(groups, "roi-adaptive-iterations");
@@ -901,18 +1126,13 @@ ProtoPageSpec BuildCropSpec()
     auto& keep = AddField(keepGroup, "crop-keep", "", "modes", "KeepInside");
     Options(keep, {{"KeepInside", "保留内部"}, {"RemoveInside", "保留外部"}});
     keep.columns = 2;
-    // 裁切保留方式：可取消互斥勾选，取消后为中性（不发送保留方式，退出预览）。
-    keep.cancellable = true;
-    keep.checkStyle = true;
-    keep.emptyValue = "";
+    // batch-09 73：保留方式是两格分段按钮，始终有且只有一个选中。
+    keep.checkMark = true;
     auto& shapeGroup = AddGroup(spec.groups, "裁切形状");
     auto& shape = AddField(shapeGroup, "crop-shape", "", "modes", "Box");
-    Options(shape, {{"Box", "□ 盒形"}, {"Plane", "∕ 平面"}, {"Sphere", "○ 球形"}, {"Cylinder", "▱ 圆柱"}});
-    shape.columns = 2;
-    // 裁切页与 ROI 共用可取消互斥勾选；勾选即进入自动预览，取消退出并清理未确认预览。
-    shape.cancellable = true;
-    shape.checkStyle = true;
-    shape.emptyValue = "";
+    Options(shape, {{"Box", "盒形"}, {"Plane", "平面"}, {"Sphere", "球形"}, {"Cylinder", "圆柱"}});
+    shape.columns = 4;
+    shape.checkMark = true;
     auto& exact = AddGroup(spec.groups, {});
     auto& center = AddField(exact, "crop-center", "位置 / mm", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};
@@ -946,7 +1166,11 @@ ProtoPageSpec BuildCropSpec()
     Bind(groups, "crop-radius", "AppendExact", "radius", "positive");
     Bind(groups, "crop-height", "AppendExact", "height", "positive");
     Bind(groups, "crop-region", "BuildResult", "inputRoi", "string");
-    // 页脚动作移除：预览随保留方式/形状勾选自动触发；确认与保存为ROI走裁剪历史/结果节点。
+    // batch-09 73：底部固定“确认 / 取消”；预览由保留方式/形状选择自动触发。
+    auto& confirm = AddFooter(spec.footer, "crop-confirm", "确认", true, "crop-draft-row");
+    confirm.tooltip = "确认当前裁切预览并生成结果。";
+    auto& cancel = AddFooter(spec.footer, "crop-cancel", "取消", false, "crop-draft-row");
+    cancel.tooltip = "取消当前未确认的裁切预览。";
     return spec;
 }
 ProtoPageSpec BuildSurfaceSpec()

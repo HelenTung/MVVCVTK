@@ -16,6 +16,7 @@
 #include <QVector>
 #include <QWidget>
 #include <functional>
+class QAbstractButton;
 class QCheckBox;
 class QComboBox;
 class QKeyEvent;
@@ -76,6 +77,12 @@ struct ProtoField {
     QString emptyValue;
     // 勾选框外观：modes 字段用 QCheckBox 呈现，仍复用同一互斥/可取消/提交逻辑。
     bool checkStyle = false;
+    // 原型模式/运算按钮选中时显示“✓”前缀；勾选框自身已有指示器。
+    bool checkMark = false;
+    // 二级子操作按钮（并集/膨胀/…）使用更紧凑的 sub-button 外观。
+    bool subMode = false;
+    // 对象引用只读：只显示名称/状态，不提供手输，也不弹“从场景选取”。
+    bool readOnly = false;
     // 图册结构：同一非空 row 的字段横向并排；axisLabels 覆盖 vector 的 X/Y/Z 标签。
     QString row;
     QStringList axisLabels;
@@ -181,6 +188,11 @@ public:
     void ApplyHostModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
+    // 场景树选中投影：顶部“当前选中”与编辑目标行只读显示，不写对象身份。
+    void SetRoiSelection(const QString& name, const QString& ref, int count);
+    // 树端“设为 ROI 区域输入源”的只读输入列表；集合/形态学/分量/反选/变换共用。
+    void SetRoiInputs(const QStringList& names, const QStringList& refs);
+    QStringList GetRoiInputRefs() const { return m_roiInputRefs; }
     // ROI 草稿由场景树“草稿”节点保存/丢弃；页面不再保留页脚按钮。
     bool HasRoiDraft() const;
     void SaveRoiDraft();
@@ -262,6 +274,34 @@ private:
     QVector<FieldWidgets> m_groups;
     QHash<QString, QWidget*> m_groupByTitle;
     QHash<QString, QJsonValue> m_values;
+    // ROI 页只读投影：场景树选中、输入源列表与编辑目标行。
+    QLabel* m_selectionSummary = nullptr;
+    QWidget* m_roiInputSection = nullptr;
+    QLabel* m_roiInputBadge = nullptr;
+    QWidget* m_roiChipsHost = nullptr;
+    QHBoxLayout* m_roiChipsLayout = nullptr;
+    QLabel* m_roiTargetBadge = nullptr;
+    QPushButton* m_roiTargetEdit = nullptr;
+    QPushButton* m_roiTargetDerive = nullptr;
+    QLineEdit* m_roiTargetEditField = nullptr;
+    QStringList m_roiInputNames;
+    QStringList m_roiInputRefs;
+    QString m_selectedRoiName;
+    QString m_selectedRoiRef;
+    int m_selectedRoiCount = 0;
+    void RefreshRoiChips();
+    void SyncRoiTargetRow();
+    // batch-11 创建模式表：一张流式按钮表映射到 shape/tool/grow-mode/family 四个内部字段。
+    QHash<QString, QAbstractButton*> m_roiModeButtons;
+    QStringList m_roiModeOrder;
+    bool m_roiGridTierSyncing = false;
+    void SelectRoiModeGrid(const QString& encoded);
+    void RefreshRoiModeGrid();
+    void SyncRoiModeFieldButton(const QString& fieldId, const QString& value);
+    bool RoiGridOptionActive(const QString& encoded) const;
+    bool RoiGridOptionVisible(const QString& encoded, int rank) const;
+    // 当前可见运算族；旧 roi-family 测试入口仍按运算值兼容。
+    QString OperationFamily() const;
     QHash<QString, QPushButton*> m_footerButtons;
     QHash<QString, QLabel*> m_footerLabels;
     QHash<QString, QVector<QPair<QString, QString>>> m_referenceChoices;
@@ -453,6 +493,8 @@ private:
     void SyncSurfaceParametersToPanel();
     bool IsFieldActive(const ProtoField& field) const;
     void SetStatus(const QString& text, bool error = false) const;
+    // 原型确认/取消后的短时反馈（“已生成 ROIxx / 已取消”），与错误行复用同一状态位。
+    void ShowFeedback(const QString& text) const;
     QString ResolveReferenceOptions(const ProtoField& field, QList<QPair<QString, QString>>& options);
 };
 }

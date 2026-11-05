@@ -21,6 +21,10 @@
 #include <QDropEvent>
 #include <iostream>
 #include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QLabel>
+#include <QCursor>
+#include <QTimer>
 namespace Manual {
 namespace {
 // 只有 ROI 叶节点可以拖入分组；校验通过后把分组成员写入 ROI 元信息，树自身执行 InternalMove。
@@ -102,6 +106,8 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     invert->setObjectName("scene-invert-selection"); invert->setText("反选");
     invert->setProperty("uiCompact", true); invert->setToolTip("反转场景树当前选择。");
     selectionLine->addWidget(selectAll); selectionLine->addWidget(invert); selectionLine->addStretch(1);
+    // batch-11 原型树上方只有搜索框；全选/反选保留控件供测试，不在页面上占位。
+    selectionRow->hide();
     layout->addWidget(selectionRow);
     connect(selectAll, &QToolButton::clicked, this, [this] {
         QTreeWidgetItemIterator it(m_tree);
@@ -150,14 +156,41 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     layout->addWidget(m_tree,1);
     m_addGroup=new QPushButton("＋ 新建分组",this);m_addGroup->setObjectName("scene-add-group");
     m_addGroup->setToolTip("新建的分组只改变当前场景树的组织；持久化分组需 ROI 元信息提交。");
+    // 原型通过选中对象右键“建立分组”；底部不再常驻新建按钮。
+    m_addGroup->hide();
     layout->addWidget(m_addGroup);
     connect(m_addGroup,&QPushButton::clicked,this,&ObjectBrowser::AddLocalGroup);
+    // 树底：左侧“已选 N 项”，与原型 tree-footer 一致。
+    auto* treeFooter = new QWidget(this);
+    auto* treeFooterLine = new QHBoxLayout(treeFooter);
+    treeFooterLine->setContentsMargins(0, 0, 0, 0);
+    treeFooterLine->setSpacing(6);
+    m_selectionFooter = new QLabel(QStringLiteral("已选 0 项"), treeFooter);
+    m_selectionFooter->setObjectName("sceneSelectionCount");
+    treeFooterLine->addWidget(m_selectionFooter, 1);
+    layout->addWidget(treeFooter);
+    m_treeStatus = new QLabel(this);
+    m_treeStatus->setObjectName("sceneStatus");
+    m_treeStatus->setProperty("feedbackTone", "success");
+    m_treeStatus->setWordWrap(true);
+    m_treeStatus->hide();
+    layout->addWidget(m_treeStatus);
+    // 选中驱动：分组行单击=选中组内全部成员；勾选框只切显隐，不改选中。
     connect(m_tree,&QTreeWidget::itemClicked,this,[this](QTreeWidgetItem* item,int){
         if(!item)return;
         const auto node=item->data(0,Qt::UserRole).toJsonObject();
+        const auto viewportPos=m_tree->viewport()->mapFromGlobal(QCursor::pos());
+        if(node["kind"].toString()=="group" && !CheckboxHit(item,viewportPos)){
+            m_tree->clearSelection();
+            item->setSelected(true);
+            for(int index=0;index<item->childCount();++index)
+                item->child(index)->setSelected(true);
+            m_tree->setCurrentItem(item);
+        }
         if(node["id"].toString()=="parts-show-more"&&node["actions"].toArray().contains("ShowMoreParts"))
             SendObjectAction(node["id"].toString(),"ShowMoreParts");
     });
+    connect(m_tree,&QTreeWidget::itemSelectionChanged,this,[this]{UpdateSelectionSummary();});
     connect(m_tree,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
         if(column!=0)return;
         const auto node=item->data(0,Qt::UserRole).toJsonObject();
@@ -244,6 +277,139 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         const auto selected=m_tree->selectedItems();
         const auto node=item->data(0,Qt::UserRole).toJsonObject(); const auto ref=node["ref"].toString();
         const auto id=node["id"].toString();
+        const bool isRoi=node["kind"].toString()=="roi";
+        const bool isGroup=node["kind"].toString()=="group";
+        // 右键分组行时先展开选中成员，菜单动作作用于成员集合（组行不计入已选数）。
+        if(isGroup){
+            item->setSelected(true);
+            for(int index=0;index<item->childCount();++index)
+                item->child(index)->setSelected(true);
+        }
+        if(isRoi || isGroup){
+            // batch-11 110：菜单顺序/分组语义与图册一致；分组行展开为成员，不计入已选数。
+            const auto leaves=SelectedRoiNodes();
+            const auto showTreeStatus=[this](const QString& text){
+                if(!m_treeStatus)return;
+                m_treeStatus->setText(text);
+                m_treeStatus->show();
+                QTimer::singleShot(6000,m_treeStatus,[this]{if(m_treeStatus)m_treeStatus->hide();});
+            };
+            auto* header=menu.addAction(QStringLiteral("已选 %1 个 ROI · 右键动作").arg(leaves.size()));
+            header->setEnabled(false);
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("定位所选"),this,[this,item]{
+                if(!item)return;
+                m_tree->scrollToItem(item);
+                m_tree->setCurrentItem(item);
+            });
+            if(!leaves.isEmpty())
+                menu.addAction(QStringLiteral("设为 ROI 区域输入源"),this,[this,leaves]{
+                    QJsonArray refs,names;
+                    for(const auto& value:leaves){
+                        const auto leaf=value.toObject();
+                        refs.append(leaf["ref"].toString());
+                        names.append(leaf["title"].toString());
+                    }
+                    if(onAction)onAction("Roi","SetRoiInputs",{{"refs",refs},{"names",names}});
+                });
+            if(!isGroup && !leaves.isEmpty())
+                menu.addAction(QStringLiteral("建立分组"),this,[this,leaves,showTreeStatus]{
+                    bool ok=false;
+                    const auto group=QInputDialog::getText(m_tree,QStringLiteral("建立分组"),
+                        QStringLiteral("分组名称"),QLineEdit::Normal,QString(),&ok).trimmed();
+                    if(!ok || group.isEmpty())return;
+                    for(const auto& value:leaves)
+                        SendObjectAction(value.toObject()["id"].toString(),"SetMetadata",{{"group",group}});
+                    showTreeStatus(QStringLiteral("已建立分组 %1（%2 个节点）").arg(group).arg(leaves.size()));
+                });
+            const bool singleRoi=isRoi && leaves.size()==1;
+            if(isGroup || singleRoi){
+                menu.addAction(QStringLiteral("重命名…"),this,[this,item,isGroup]{
+                    if(!item)return;
+                    bool ok=false;
+                    QString current=item->text(0);
+                    if(!isGroup){
+                        const auto metadata=item->data(0,Qt::UserRole).toJsonObject()["patches"].toObject()["SetMetadata"].toObject();
+                        current=metadata["name"].toString(current);
+                    }
+                    const auto name=QInputDialog::getText(m_tree,
+                        isGroup?QStringLiteral("重命名分组"):QStringLiteral("重命名 ROI"),
+                        QStringLiteral("名称"),QLineEdit::Normal,current,&ok).trimmed();
+                    if(!ok || name.isEmpty())return;
+                    if(isGroup){
+                        for(int index=0;index<item->childCount();++index){
+                            const auto leaf=item->child(index)->data(0,Qt::UserRole).toJsonObject();
+                            SendObjectAction(leaf["id"].toString(),"SetMetadata",{{"group",name}});
+                        }
+                    }else{
+                        SendObjectAction(item->data(0,Qt::UserRole).toJsonObject()["id"].toString(),
+                            "SetMetadata",{{"name",name}});
+                    }
+                });
+            }
+            if(singleRoi && node["actions"].toArray().contains("Edit"))
+                menu.addAction(QStringLiteral("编辑"),this,[this,id]{SendObjectAction(id,"Edit");});
+            if(!leaves.isEmpty())
+                menu.addAction(QStringLiteral("删除"),this,[this,leaves]{
+                    if(QMessageBox::question(m_tree,QStringLiteral("删除 ROI"),
+                        QStringLiteral("删除选中的 %1 个 ROI？").arg(leaves.size()),
+                        QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+                    for(const auto& value:leaves)
+                        SendObjectAction(value.toObject()["id"].toString(),"Remove");
+                });
+            menu.addAction(QStringLiteral("移动分组"),this,[this,item,leaves,isGroup,showTreeStatus]{
+                if(isGroup){
+                    // 组节点换父需要后端支持；这里列出数据源父节点并明确阻止跨源误写。
+                    bool ok=false;
+                    const auto parent=QInputDialog::getItem(m_tree,QStringLiteral("移动分组"),
+                        QStringLiteral("将分组 [%1] 移动到父节点：").arg(item?item->text(0):QString()),
+                        QStringList{QStringLiteral("当前数据源 · ROI")},0,false,&ok);
+                    if(!ok)return;
+                    Q_UNUSED(parent);
+                    showTreeStatus(QStringLiteral("组节点换父需要后端支持；当前请移动成员 ROI。"));
+                    return;
+                }
+                bool ok=false;
+                const auto group=QInputDialog::getText(m_tree,QStringLiteral("移动分组"),
+                    QStringLiteral("目标分组名称（留空移出分组）"),QLineEdit::Normal,QString(),&ok).trimmed();
+                if(!ok)return;
+                for(const auto& value:leaves)
+                    SendObjectAction(value.toObject()["id"].toString(),"SetMetadata",{{"group",group}});
+                showTreeStatus(group.isEmpty()?QStringLiteral("已移出分组"):QStringLiteral("已移动到分组 %1").arg(group));
+            });
+            if(isGroup)
+                menu.addAction(QStringLiteral("删除分组"),this,[this,item,showTreeStatus]{
+                    if(!item)return;
+                    if(QMessageBox::question(m_tree,QStringLiteral("删除分组"),
+                        QStringLiteral("删除分组并保留组内节点？"),
+                        QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+                    DeleteGroup(item);
+                    showTreeStatus(QStringLiteral("已删除分组，组内节点已保留。"));
+                });
+            if(leaves.size()>1 || isGroup){
+                menu.addAction(QStringLiteral("批量显示"),this,[this,leaves]{
+                    for(const auto& value:leaves){
+                        const auto leaf=value.toObject();
+                        if(!leaf["isVisible"].isBool())continue;
+                        SendObjectAction(leaf["id"].toString(),leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",true}});
+                    }
+                });
+                menu.addAction(QStringLiteral("批量隐藏"),this,[this,leaves]{
+                    for(const auto& value:leaves){
+                        const auto leaf=value.toObject();
+                        if(!leaf["isVisible"].isBool())continue;
+                        SendObjectAction(leaf["id"].toString(),leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",false}});
+                    }
+                });
+            }else if(singleRoi){
+                for(const bool visible:{true,false})
+                    menu.addAction(visible?QStringLiteral("显示"):QStringLiteral("隐藏"),this,[this,id,visible]{
+                        SendObjectAction(id,"Visibility",{{"isVisible",visible}});
+                    });
+            }
+            menu.exec(m_tree->viewport()->mapToGlobal(point));
+            return;
+        }
         // 多选批量操作：显隐、删除 ROI、移动到分组。
         if(selected.size()>1){
             menu.addAction("批量显示",this,[this,selected] {
@@ -623,6 +789,55 @@ bool ObjectBrowser::SimulateRoiDrop(QTreeWidgetItem* source, QTreeWidgetItem* ta
     auto* tree=static_cast<ObjectTree*>(m_tree);
     if(!tree || !tree->validateDrop) return false;
     return tree->validateDrop(source, target);
+}
+QJsonArray ObjectBrowser::SelectedRoiNodes() const
+{
+    QJsonArray selected;
+    QSet<QString> seen;
+    const auto append = [&selected, &seen](const QJsonObject& node) {
+        if (node["kind"].toString() != "roi") return;
+        const auto id = node["id"].toString();
+        if (id.isEmpty() || seen.contains(id)) return;
+        seen.insert(id);
+        selected.append(node);
+    };
+    for (auto* item : m_tree->selectedItems()) {
+        if (!item) continue;
+        const auto node = item->data(0, Qt::UserRole).toJsonObject();
+        const auto kind = node["kind"].toString();
+        if (kind == "roi") {
+            append(node);
+            continue;
+        }
+        // 分组/批次行不计入已选对象；展开为成员后只保留真正 ROI 叶节点。
+        if (kind == "group" || kind == "part-batch") {
+            for (int index = 0; index < item->childCount(); ++index)
+                append(item->child(index)->data(0, Qt::UserRole).toJsonObject());
+        }
+    }
+    return selected;
+}
+void ObjectBrowser::UpdateSelectionSummary()
+{
+    const auto selected = SelectedRoiNodes();
+    if (m_selectionFooter)
+        m_selectionFooter->setText(QStringLiteral("已选 %1 项").arg(selected.size()));
+    if (onSelection) onSelection(selected);
+}
+bool ObjectBrowser::CheckboxHit(QTreeWidgetItem* item, const QPoint& viewportPos) const
+{
+    if (!item || !m_tree) return false;
+    const QRect itemRect = m_tree->visualItemRect(item);
+    if (!itemRect.contains(viewportPos)) return false;
+    QStyleOptionViewItem option;
+    option.initFrom(m_tree);
+    option.widget = m_tree;
+    option.rect = itemRect;
+    option.features |= QStyleOptionViewItem::HasCheckIndicator;
+    option.checkState = item->checkState(0);
+    const QRect check = m_tree->style()->subElementRect(
+        QStyle::SE_ItemViewItemCheckIndicator, &option, m_tree);
+    return check.contains(viewportPos);
 }
 void ObjectBrowser::DeleteGroup(QTreeWidgetItem* item)
 {

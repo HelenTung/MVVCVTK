@@ -1342,6 +1342,17 @@ void TestWindow::BuildSceneDock()
     }
     m_browsers=new QStackedWidget(this);m_browsers->setObjectName("browserStack");m_browsers->hide();
     m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel,Qt::LeftDockWidgetArea);
+    // 场景树选中只投影到参数栏顶部/编辑目标，不写对象身份、不自动切动作页。
+    m_objects->onSelection=[this](const QJsonArray& selected){
+        auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+        if(!roiPage)return;
+        if(selected.size()==1){
+            const auto node=selected.at(0).toObject();
+            roiPage->SetRoiSelection(node["title"].toString(),node["ref"].toString(),1);
+        }else{
+            roiPage->SetRoiSelection(QString(),QString(),selected.size());
+        }
+    };
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
         // 历史结果激活由 Part 模块承载；结果节点挂在 Data 模块下，Data 动作表不含
         // ActivateResult，必须在模块动作早退检查之前分流。
@@ -1375,6 +1386,17 @@ void TestWindow::BuildSceneDock()
             return;
         }
         // ROI 草稿节点：保存/丢弃直接调用页面草稿接口，不经过参数表单。
+        // 树端“设为 ROI 区域输入源”：只读输入列表进入参数栏，运算共用。
+        if(module=="Roi" && action=="SetRoiInputs"){
+            auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+            if(!roiPage)return;
+            QStringList refs,names;
+            for(const auto& value:patch.value("refs").toArray())refs.append(value.toString());
+            for(const auto& value:patch.value("names").toArray())names.append(value.toString());
+            roiPage->SetRoiInputs(names,refs);
+            NavigateTo("Roi");
+            return;
+        }
         if(module=="Roi" && (action=="SaveRoiDraft" || action=="DiscardRoiDraft")){
             auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
             if(!roiPage)return;

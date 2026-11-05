@@ -147,6 +147,22 @@ QTreeWidget#workbenchObjects::item { padding: 3px 2px; font-size: @bodyPtpt; }
 QTreeWidget#workbenchObjects::item:selected { background: @selected; color: @text; font-size: @bodyPtpt; }
 QWidget#prototypePageFooter { border-top: 1px solid @divider; background: @surface; }
 QLabel#prototypeStatus { color: @muted; }
+/* batch-11：参数栏顶部选中条、只读输入 chips、编辑目标与树底计数。 */
+QLabel[roiSelectionSummary="true"] {
+    background: @selected; color: @text; border: 1px solid @divider;
+    padding: 6px 8px;
+}
+QWidget[readonlyRef="true"] {
+    background: @surface; border: 1px solid @divider;
+}
+QLabel[roiChip="true"] {
+    background: @inputSurface; color: @text; border: 1px solid @controlLine;
+    border-radius: 3px; padding: 3px 10px;
+}
+QLabel[readonlyBadge="true"], QLabel#sceneSelectionCount { color: @muted; }
+QLabel[feedbackTone="success"], QLabel#sceneStatus[feedbackTone="success"] {
+    color: @text; background: @selected; border-left: 2px solid @primary; padding: 4px 6px;
+}
 QLabel#prototypeGroupTitle { font-weight: @groupTitleWeight; padding: 2px 0; }
 /* 报告工作区标题按 design-spec 页面标题规格渲染。 */
 QLabel#reportWorkspaceTitle { font-size: @pageTitlePtpt; font-weight: @pageTitleWeight; }
@@ -187,6 +203,7 @@ QToolButton[uiMode="true"] {
 }
 QToolButton[uiMode="true"]:hover { background: @hoverSurface; }
 QToolButton[uiMode="true"]:checked { background: @primary; color: #ffffff; }
+QToolButton[uiMode="true"][uiSubMode="true"] { padding: 2px 6px; min-height: 20px; }
 QToolButton[uiMode="true"] QLabel { background: transparent; color: @text; }
 QToolButton[uiMode="true"]:checked QLabel { background: transparent; color: #ffffff; }
 QToolButton[uiMode="true"]:disabled {

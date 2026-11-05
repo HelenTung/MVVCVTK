@@ -432,6 +432,12 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     m_building = false;
     // 图册中显示页没有 footer；仅在需要反馈时临时显示状态行。
     if (m_spec.footer.isEmpty()) m_footer->hide();
+    if (m_spec.id == "roi") {
+        // 初始没有树选中/输入源：编辑目标按钮隐藏，输入列表显示“—”。
+        SyncRoiTargetRow();
+        RefreshRoiChips();
+        RefreshRoiModeGrid();
+    }
     m_body->setEnabled(m_spec.bodyEnabled);
     // ROI 模式沿用上次选择；必须在首次条件计算前回填，避免先以基础档出现。
     if (m_spec.id == "roi") {
@@ -736,6 +742,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 .arg(field.leadingMark, (field.text.isEmpty() ? field.label : field.text).toHtmlEscaped()));
         }
         column->addWidget(label);
+        if (field.id == "roi-target-current") m_roiTargetBadge = label;
         out.label = label;
         out.control = label;
     } else if (field.type == "file") {
@@ -771,6 +778,77 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         column->addWidget(check);
         out.check = check;
         out.control = check;
+    } else if (field.type == "roi-modes") {
+        // batch-11 创建模式表：一张流式按钮表，映射到四个内部字段（形状/工具/生长子模式/生成方式）。
+        auto* holder = new QWidget(row);
+        auto policy = holder->sizePolicy();
+        policy.setHeightForWidth(true);
+        holder->setSizePolicy(policy);
+        holder->setMinimumWidth(0);
+        auto* flowing = new FlowLayout(holder, 0, 4, 4);
+        auto* group = new QButtonGroup(holder);
+        group->setExclusive(true);
+        for (const auto& option : field.options) {
+            auto* tool = new QToolButton(holder);
+            auto objectName = option.first;
+            objectName.replace(':', '-');
+            tool->setObjectName(QStringLiteral("roi-mode-") + objectName);
+            tool->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            tool->setCheckable(true);
+            tool->setText(option.second);
+            tool->setProperty("uiMode", true);
+            tool->setProperty("fieldValue", option.first);
+            tool->setProperty("plainLabel", option.second);
+            group->addButton(tool);
+            flowing->addWidget(tool);
+            m_roiModeButtons.insert(option.first, tool);
+            m_roiModeOrder.append(option.first);
+            connect(tool, &QAbstractButton::clicked, this, [this, encoded = option.first] {
+                SelectRoiModeGrid(encoded);
+            });
+        }
+        column->addWidget(holder);
+        out.modes = group;
+        out.control = holder;
+    } else if (field.type == "selection-summary") {
+        // 参数栏顶部只保留一行“当前选中：ROIxx”，不显示模块/模式小标题。
+        auto* label = new QLabel(row);
+        label->setObjectName(field.id);
+        label->setProperty("roiSelectionSummary", true);
+        label->setText(field.text.isEmpty() ? QStringLiteral("当前选中：—") : field.text);
+        column->addWidget(label);
+        m_selectionSummary = label;
+        out.label = label;
+        out.control = label;
+    } else if (field.type == "roi-inputs") {
+        // 只读输入列表：树端“设为 ROI 区域输入源”填充；不在参数栏提供选择入口。
+        auto* section = new QWidget(row);
+        section->setObjectName("roiInputSection");
+        section->setProperty("readonlyRef", true);
+        auto* box = new QVBoxLayout(section);
+        box->setContentsMargins(8, 6, 8, 6);
+        box->setSpacing(4);
+        auto* head = new QWidget(section);
+        auto* headLine = new QHBoxLayout(head);
+        headLine->setContentsMargins(0, 0, 0, 0);
+        headLine->setSpacing(6);
+        auto* caption = new QLabel(QStringLiteral("输入 ROI"), head);
+        caption->setProperty("prototypeFieldLabel", true);
+        m_roiInputBadge = new QLabel(QStringLiteral("已选 0"), head);
+        m_roiInputBadge->setProperty("readonlyBadge", true);
+        m_roiInputBadge->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        headLine->addWidget(caption, 1);
+        headLine->addWidget(m_roiInputBadge, 0);
+        m_roiChipsHost = new QWidget(section);
+        m_roiChipsLayout = new QHBoxLayout(m_roiChipsHost);
+        m_roiChipsLayout->setContentsMargins(0, 0, 0, 0);
+        m_roiChipsLayout->setSpacing(4);
+        m_roiChipsLayout->addStretch(1);
+        box->addWidget(head);
+        box->addWidget(m_roiChipsHost);
+        column->addWidget(section);
+        m_roiInputSection = section;
+        out.control = section;
     } else {
         if (!field.label.isEmpty() && field.type != "button" && field.type != "slider") {
             auto* label = new QLabel(field.label, row);
@@ -798,8 +876,15 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             edit->setPlaceholderText(field.placeholder);
             edit->setProperty("refId", field.text);
             edit->setMinimumWidth(0);
+            // 对象引用只读：显示名称/状态，不手输、不弹场景选择；对象身份只由树选中写入。
+            if (field.readOnly) {
+                edit->setReadOnly(true);
+                edit->setFocusPolicy(Qt::NoFocus);
+            }
+            if (field.id == "roi-edit-target") m_roiTargetEditField = edit;
             if (field.widthHint > 0) edit->setMaximumWidth(field.widthHint);
-            const bool hasTrailing = !field.trailingButton.isEmpty() || !field.trailingAction.isEmpty();
+            const bool hasTrailing = !field.readOnly
+                && (!field.trailingButton.isEmpty() || !field.trailingAction.isEmpty());
             {
                 auto* box = new QVBoxLayout(holder);
                 box->setContentsMargins(0, 0, 0, 0);
@@ -865,6 +950,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                         tool->setText(label);
                     }
                     tool->setProperty("uiMode", true);
+                    if (field.subMode) tool->setProperty("uiSubMode", true);
                     button = tool;
                 }
                 button->setObjectName(field.id + "-" + field.options[index].first);
@@ -881,6 +967,17 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     if (!field.disabledOptionReason.isEmpty()) button->setToolTip(field.disabledOptionReason);
                 } else if (field.options[index].first == field.text) button->setChecked(true);
                 group->addButton(button, index);
+                // 原型模式/运算按钮用“✓”标出当前选中项；勾选框自身已有指示器。
+                if (field.checkMark && !field.checkStyle) {
+                    const auto plain = label;
+                    const auto refreshMark = [button, plain](bool checked) {
+                        auto* tool = qobject_cast<QToolButton*>(button);
+                        if (!tool || plain.contains('\n')) return;
+                        tool->setText(checked ? QStringLiteral("✓") + plain : plain);
+                    };
+                    connect(button, &QAbstractButton::toggled, this, refreshMark);
+                    refreshMark(button->isChecked());
+                }
                 // 图册末行不满时，最后一个按钮跨满剩余列（ROI 形状矩阵的“掩膜引用”）。
                 const bool last = index + 1 == field.options.size();
                 const int span = last ? columns - index % columns : 1;
@@ -1143,6 +1240,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 push->setMaximumWidth(180);
                 column->addWidget(push, 0, field.alignLeft ? Qt::AlignLeft : Qt::AlignRight);
             }
+            if (field.id == "roi-target-edit") m_roiTargetEdit = push;
+            if (field.id == "roi-target-derive") m_roiTargetDerive = push;
             out.button = push;
             out.control = push;
         } else {
@@ -1587,7 +1686,8 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
         } else if (field.id == "roi-edit-target") {
             QueueRoiSync();
-        } else if (field.id == "roi-family" || field.id == "roi-set-operation"
+        } else if (field.id == "roi-family" || field.id == "roi-op-family"
+            || field.id == "roi-set-operation"
             || field.id == "roi-operand-a" || field.id == "roi-operand-b"
             || field.id == "roi-expression") {
             SyncRoiExpression();
@@ -1693,6 +1793,42 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 commit();
             });
         }
+        // 内部模式字段仍可被既有测试钩子点击；点击后把统一模式表刷新到同一状态。
+        if (m_spec.id == "roi" && (field.id == "roi-shape" || field.id == "roi-tool"
+            || field.id == "roi-family" || field.id == "roi-grow-mode")) {
+            connect(widgets.modes, QOverload<int>::of(&QButtonGroup::buttonClicked), this,
+                [this](int) { RefreshRoiModeGrid(); });
+        }
+        // batch-11 创建模式表：形状/绘制工具/连通生长子模式/生成方式视觉上是一张表，
+        // 任意时刻只允许一个选中；连通生长子模式同时把 family 置为 grow。
+        if (m_spec.id == "roi" && (field.id == "roi-shape" || field.id == "roi-tool"
+            || field.id == "roi-family" || field.id == "roi-grow-mode")) {
+            connect(widgets.modes, QOverload<QAbstractButton*>::of(&QButtonGroup::buttonClicked), this,
+                [this, field](QAbstractButton* clicked) {
+                    if (!clicked || !clicked->isChecked() || m_building) return;
+                    m_roiModeCleared.remove(field.id);
+                    for (auto& other : m_fields) {
+                        if (other.fieldId == field.id || !other.modes) continue;
+                        if (other.fieldId != "roi-shape" && other.fieldId != "roi-tool"
+                            && other.fieldId != "roi-family"
+                            && other.fieldId != "roi-grow-mode") continue;
+                        const QSignalBlocker blocker(other.modes);
+                        for (auto* button : other.modes->buttons())
+                            if (button->isChecked()) button->setChecked(false);
+                        // 保留原值供既有提交链使用；归一化不得再把隐藏行自动勾回。
+                        m_roiModeCleared.insert(other.fieldId);
+                    }
+                    if (field.id == "roi-grow-mode") {
+                        m_values.insert("roi-family", QStringLiteral("grow"));
+                        m_roiModeCleared.insert("roi-family");
+                    } else {
+                        if (field.id != "roi-family") m_values.insert("roi-family", QString());
+                        m_values.insert("roi-grow-mode", QString());
+                        m_roiModeCleared.insert("roi-grow-mode");
+                    }
+                    UpdateConditions();
+                });
+        }
     } else if ((field.type == "text" || field.type == "range" || field.type == "slice" || field.type == "file")
         && widgets.text) {
         // 手工改写显示文本后不再沿用中文状态对应的固定协议值。
@@ -1779,6 +1915,19 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         connect(widgets.button, &QPushButton::clicked, this, [this, field] {
             // 报告导出由宿主 TestWindow 接线；原型页不伪造默认动作。
             if (field.bindKind == "hostReport") return;
+            // 编辑目标行：编辑打开树上当前选中对象；派生切到共用运算入口。
+            if (field.bindKind == "roiTargetEdit") {
+                if (m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要编辑的 ROI。", true); return; }
+                SendRoiEdit(m_selectedRoiRef);
+                return;
+            }
+            if (field.bindKind == "roiTargetDerive") {
+                if (m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要派生的 ROI。", true); return; }
+                m_values.insert("roi-task", QStringLiteral("operation"));
+                UpdateConditions();
+                ShowFeedback(QStringLiteral("已进入派生运算，请选择 ROI 运算。"));
+                return;
+            }
             if (field.bindKind == "gapPagePrev") {
                 RefreshGapDefects(std::max(0, m_gapPageOffset - 128));
                 return;
@@ -2266,7 +2415,8 @@ QString PrototypePage::CurrentRoiObjectShape() const
         return ResolveRoiRefShape(RoiFieldRef("roi-edit-target"));
     if (task == "operation") {
         // 运算：只解析当前运算类型的输入；其他运算类型的残留引用即使未清空也不能参与判断。
-        const auto family = m_values.value("roi-family").toString("set");
+        auto family = OperationFamily();
+        if (family.isEmpty()) family = QStringLiteral("set");
         QStringList inputs;
         if (family == "set") inputs = QStringList{"roi-operand-a", "roi-operand-b"};
         else if (family == "morphology") inputs = QStringList{"roi-morph-input"};
@@ -2339,6 +2489,11 @@ bool PrototypePage::NormalizeRoiModeSelections()
     const QStringList order{"roi-shape", "roi-tool", "roi-family", "roi-grow-mode", "roi-adaptive-mode"};
     bool changed = false;
     for (const auto& fieldId : order) {
+        // 统一模式表存在时，四个内部字段只承接值；档位可见性由模式表统一处理。
+        if (!m_roiModeButtons.isEmpty()
+            && (fieldId == "roi-shape" || fieldId == "roi-tool"
+                || fieldId == "roi-family" || fieldId == "roi-grow-mode"))
+            continue;
         // 用户主动取消的形状/工具保持未选；归一化只处理档位导致的不可见项。
         if (m_roiModeCleared.contains(fieldId)) continue;
         if (fieldId == "roi-shape" && !creating) continue;
@@ -2393,6 +2548,45 @@ void PrototypePage::ApplyRoiTier()
     for (auto& widgets : m_fields) {
         if (!widgets.modes) continue;
         const auto fieldId = widgets.fieldId;
+        // 统一模式表：按编码选项过滤，并在当前选中项被档位隐藏时切到第一个可见模式。
+        if (fieldId == "roi-mode-grid") {
+            QAbstractButton* firstVisible = nullptr;
+            QAbstractButton* activeVisible = nullptr;
+            for (const auto& encoded : m_roiModeOrder) {
+                auto* button = m_roiModeButtons.value(encoded);
+                if (!button) continue;
+                const bool visible = RoiGridOptionVisible(encoded, rank);
+                button->setVisible(visible);
+                if (!visible) continue;
+                if (!firstVisible) firstVisible = button;
+                if (button->isChecked()) activeVisible = button;
+            }
+            if (!activeVisible && firstVisible) {
+                for (const auto& encoded : m_roiModeOrder)
+                    if (m_roiModeButtons.value(encoded) == firstVisible) {
+                        m_roiGridTierSyncing = true;
+                        SelectRoiModeGrid(encoded);
+                        m_roiGridTierSyncing = false;
+                        break;
+                    }
+            } else {
+                RefreshRoiModeGrid();
+            }
+            QWidget* container = firstVisible ? firstVisible->parentWidget() : widgets.row;
+            if (container) {
+                const int available = m_scroll && m_scroll->viewport() ? m_scroll->viewport()->width() : 0;
+                if (available > 0) container->setMaximumWidth(std::max(80, available - 10));
+                if (auto* layout = container->layout()) { layout->invalidate(); layout->activate(); }
+                const int layoutWidth = available > 0 ? std::max(80, available - 10) : container->width();
+                if (layoutWidth > 0) container->setMinimumHeight(container->heightForWidth(layoutWidth));
+                container->updateGeometry();
+            }
+            continue;
+        }
+        if (!m_roiModeButtons.isEmpty()
+            && (fieldId == "roi-shape" || fieldId == "roi-tool"
+                || fieldId == "roi-family" || fieldId == "roi-grow-mode"))
+            continue;
         if (fieldId != "roi-shape" && fieldId != "roi-tool" && fieldId != "roi-family"
             && fieldId != "roi-grow-mode" && fieldId != "roi-adaptive-mode") continue;
         for (auto* button : widgets.modes->buttons()) {
@@ -2500,6 +2694,13 @@ void PrototypePage::UpdateFooterState()
             item->setEnabled(m_cropConfirmed);
             item->setToolTip(m_cropConfirmed ? QString() : QString("先确认裁切结果后启用。"));
         }
+        if (auto* item = m_footerButtons.value("crop-confirm")) {
+            item->setEnabled(hasShape && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
+            item->setToolTip(m_cropConfirming ? QStringLiteral("正在确认裁切预览…")
+                : (m_cropPreviewReady ? QString() : QStringLiteral("正在生成预览，稍后自动启用。")));
+        }
+        if (auto* item = m_footerButtons.value("crop-cancel"))
+            item->setEnabled(!m_cropConfirming);
     }
     // 零件编辑：预览候选就绪后才允许应用；切工具/改参数会重新置为未就绪。
     if (m_spec.id == "part") {
@@ -2510,6 +2711,20 @@ void PrototypePage::UpdateFooterState()
     }
     // ROI：编辑保存必须有目标且后端编辑会话已建立；运算执行只受进行中状态限制。
     if (m_spec.id == "roi") {
+        // 固定“确认 / 取消”：确认按当前任务保存草稿或执行运算；取消始终可用。
+        if (auto* item = m_footerButtons.value("roi-confirm")) {
+            const bool operating = !OperationFamily().isEmpty();
+            const bool creating = m_values.value("roi-task").toString("create") == "create";
+            const bool hasShape = !m_values.value("roi-shape").toString().isEmpty();
+            const bool enabled = operating ? !m_roiOperationPending
+                : (!creating || hasShape);
+            item->setEnabled(enabled);
+            item->setToolTip(enabled ? QString()
+                : operating ? QStringLiteral("运算进行中，请等待结果。")
+                : QStringLiteral("请选择创建模式。"));
+        }
+        if (auto* item = m_footerButtons.value("roi-cancel"))
+            item->setEnabled(!m_roiOperationPending);
         if (auto* item = m_footerButtons.value("roi-save")) {
             // 只有创建模式允许无形状；编辑态取消勾选会恢复目标形状，保存修改不受影响。
             const bool creating = m_values.value("roi-task").toString("create") == "create";
@@ -3312,6 +3527,28 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         SendAction("Undo", false);
         return;
     }
+    // ROI 页脚固定“确认 / 取消”：确认按当前任务保存草稿或执行运算，取消恢复原值。
+    if (button.id == "roi-confirm") {
+        if (!OperationFamily().isEmpty()) RunRoiOperation();
+        else if (m_roiEditActive) SaveRoiEdit();
+        else SaveRoiDraft();
+        return;
+    }
+    if (button.id == "roi-cancel") {
+        DiscardRoiDraft();
+        ShowFeedback(QStringLiteral("已取消"));
+        return;
+    }
+    // 裁切页固定确认/取消：确认发布当前预览，取消清理未确认预览。
+    if (button.id == "crop-confirm") {
+        SendCropConfirm();
+        return;
+    }
+    if (button.id == "crop-cancel") {
+        CancelCropPreview();
+        ShowFeedback(QStringLiteral("已取消"));
+        return;
+    }
     if (!button.disabledReason.isEmpty()) { SetStatus(button.disabledReason, true); return; }
     // 姿态页：编辑后才出现确认/取消，退出编辑恢复编辑/撤销；只有确认提交一次旋转。
     if (button.id == "pose-begin") {
@@ -3802,7 +4039,13 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
             const FieldWidgets* widgets = nullptr;
             for (const auto& candidate : m_fields) if (candidate.fieldId == spec.id) { widgets = &candidate; break; }
             if (!widgets) continue;
-            if (visibleOnly && (!widgets->row || !widgets->row->isVisible())) continue;
+            // batch-11 创建模式表把 shape/tool/family/grow-mode 四个绑定字段隐藏成内部值；
+            // 它们必须继续参与 SetDraft 提交，不能按“行不可见”跳过。
+            const bool roiModeValue = m_spec.id == "roi"
+                && (spec.id == "roi-shape" || spec.id == "roi-tool"
+                    || spec.id == "roi-family" || spec.id == "roi-grow-mode");
+            if (visibleOnly && !roiModeValue
+                && (!widgets->row || !widgets->row->isVisible())) continue;
             const auto value = FieldValue(spec, *widgets);
             if (spec.bindKind == "partTarget") {
                 const auto binding = value.toObject();
@@ -4636,6 +4879,188 @@ void PrototypePage::SaveRoiEdit()
         SetStatus(QString::fromUtf8(error.what()), true);
     }
 }
+void PrototypePage::SetRoiSelection(const QString& name, const QString& ref, int count)
+{
+    m_selectedRoiName = name;
+    m_selectedRoiRef = ref;
+    m_selectedRoiCount = count;
+    if (m_selectionSummary) {
+        if (count <= 0) m_selectionSummary->setText(QStringLiteral("当前选中：—"));
+        else if (count == 1 && !name.isEmpty())
+            m_selectionSummary->setText(QStringLiteral("当前选中：%1").arg(name));
+        else m_selectionSummary->setText(QStringLiteral("当前选中：%1 项").arg(count));
+    }
+    if (m_roiTargetEditField) {
+        const QSignalBlocker blocker(m_roiTargetEditField);
+        const bool single = count == 1 && !ref.isEmpty();
+        m_roiTargetEditField->setProperty("refId", single ? ref : QString());
+        m_roiTargetEditField->setText(single ? name : QString());
+    }
+    SyncRoiTargetRow();
+}
+void PrototypePage::SyncRoiTargetRow()
+{
+    const bool single = m_selectedRoiCount == 1 && !m_selectedRoiRef.isEmpty();
+    if (m_roiTargetBadge) m_roiTargetBadge->setVisible(single);
+    if (m_roiTargetEdit) m_roiTargetEdit->setVisible(single);
+    if (m_roiTargetDerive) m_roiTargetDerive->setVisible(single);
+}
+void PrototypePage::RefreshRoiChips()
+{
+    if (!m_roiChipsLayout) return;
+    while (auto* item = m_roiChipsLayout->takeAt(0)) {
+        if (auto* widget = item->widget()) widget->deleteLater();
+        delete item;
+    }
+    for (int index = 0; index < m_roiInputRefs.size(); ++index) {
+        auto* chip = new QLabel(m_roiInputNames.value(index, m_roiInputRefs.at(index)), m_roiChipsHost);
+        chip->setObjectName(QStringLiteral("roiInputChip%1").arg(index + 1));
+        chip->setProperty("roiChip", true);
+        chip->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        m_roiChipsLayout->addWidget(chip);
+    }
+    if (m_roiInputRefs.isEmpty()) {
+        auto* empty = new QLabel(QStringLiteral("—"), m_roiChipsHost);
+        empty->setObjectName("roiInputEmpty");
+        empty->setProperty("mutedText", true);
+        m_roiChipsLayout->addWidget(empty);
+    }
+    m_roiChipsLayout->addStretch(1);
+    if (m_roiInputBadge)
+        m_roiInputBadge->setText(QStringLiteral("已选 %1").arg(m_roiInputRefs.size()));
+}
+void PrototypePage::SetRoiInputs(const QStringList& names, const QStringList& refs)
+{
+    m_roiInputNames = names;
+    m_roiInputRefs = refs;
+    // 输入列表是共用运算输入：同步到所有运算族的只读输入字段显示名。
+    for (const auto& id : {"roi-operand-a", "roi-operand-b", "roi-morph-input",
+             "roi-component-input", "roi-invert-input",
+             "roi-transform-input", "roi-adaptive-input"}) {
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != id || !widgets.text) continue;
+            const QSignalBlocker blocker(widgets.text);
+            const int index = widgets.fieldId == "roi-operand-b" ? 1 : 0;
+            const bool present = index < refs.size();
+            widgets.text->setProperty("refId", present ? refs.at(index) : QString());
+            widgets.text->setText(present ? names.value(index, refs.at(index)) : QString());
+            break;
+        }
+    }
+    RefreshRoiChips();
+}
+bool PrototypePage::RoiGridOptionVisible(const QString& encoded, int rank) const
+{
+    const auto parts = encoded.split(':');
+    if (parts.size() != 2) return false;
+    int required = -1;
+    if (parts[0] == "shape") required = RoiTierRequirement("roi-shape", parts[1]);
+    else if (parts[0] == "tool") required = RoiTierRequirement("roi-tool", parts[1]);
+    else if (parts[0] == "grow") required = RoiTierRequirement("roi-grow-mode", parts[1]);
+    else if (parts[0] == "family")
+        required = parts[1] == "threshold" ? 0 : (parts[1] == "adaptive" || parts[1] == "crack" ? 2 : -1);
+    return required >= 0 && required == rank;
+}
+bool PrototypePage::RoiGridOptionActive(const QString& encoded) const
+{
+    const auto parts = encoded.split(':');
+    if (parts.size() != 2) return false;
+    const auto kind = parts[0];
+    const auto value = parts[1];
+    const auto family = m_values.value("roi-family").toString();
+    const auto tool = m_values.value("roi-tool").toString();
+    if (kind == "grow")
+        return family == "grow" && m_values.value("roi-grow-mode").toString() == value;
+    if (family == "grow") return false;
+    if (kind == "family") return family == value;
+    if (!family.isEmpty()) return false;
+    if (kind == "tool")
+        return tool == value && tool != "None";
+    if (kind == "shape")
+        return (tool.isEmpty() || tool == "None") && m_values.value("roi-shape").toString() == value;
+    return false;
+}
+void PrototypePage::RefreshRoiModeGrid()
+{
+    for (auto it = m_roiModeButtons.begin(); it != m_roiModeButtons.end(); ++it) {
+        auto* button = it.value();
+        if (!button) continue;
+        const bool active = RoiGridOptionActive(it.key());
+        const auto plain = button->property("plainLabel").toString();
+        const QSignalBlocker blocker(button);
+        button->setChecked(active);
+        button->setText(active ? QStringLiteral("✓") + plain : plain);
+    }
+}
+void PrototypePage::SyncRoiModeFieldButton(const QString& fieldId, const QString& value)
+{
+    for (auto& widgets : m_fields) {
+        if (widgets.fieldId != fieldId || !widgets.modes) continue;
+        const QSignalBlocker blocker(widgets.modes);
+        for (auto* button : widgets.modes->buttons())
+            button->setChecked(!value.isEmpty()
+                && button->property("fieldValue").toString() == value);
+        break;
+    }
+}
+void PrototypePage::SelectRoiModeGrid(const QString& encoded)
+{
+    const auto parts = encoded.split(':');
+    if (parts.size() != 2) return;
+    const auto kind = parts[0];
+    const auto value = parts[1];
+    const auto previousShape = m_values.value("roi-shape").toString();
+    const auto previousTool = m_values.value("roi-tool").toString();
+    // 模式表是唯一创建模式入口；内部四字段只承接值，不参与归一化勾选。
+    m_roiModeCleared.clear();
+    if (kind == "shape") {
+        m_values.insert("roi-shape", value);
+        m_values.insert("roi-tool", QStringLiteral("None"));
+        m_values.insert("roi-family", QString());
+        m_values.insert("roi-grow-mode", QString());
+    } else if (kind == "tool") {
+        m_values.insert("roi-tool", value);
+        m_values.insert("roi-family", QString());
+        m_values.insert("roi-grow-mode", QString());
+    } else if (kind == "grow") {
+        m_values.insert("roi-grow-mode", value);
+        m_values.insert("roi-family", QStringLiteral("grow"));
+    } else if (kind == "family") {
+        m_values.insert("roi-family", value);
+        m_values.insert("roi-grow-mode", QString());
+        m_values.insert("roi-tool", QStringLiteral("None"));
+    } else {
+        return;
+    }
+    SyncRoiModeFieldButton("roi-shape", m_values.value("roi-shape").toString());
+    SyncRoiModeFieldButton("roi-tool", m_values.value("roi-tool").toString());
+    SyncRoiModeFieldButton("roi-family", m_values.value("roi-family").toString());
+    SyncRoiModeFieldButton("roi-grow-mode", m_values.value("roi-grow-mode").toString());
+    if (!m_roiGridTierSyncing
+        && (m_values.value("roi-shape").toString() != previousShape
+            || m_values.value("roi-tool").toString() != previousTool))
+        CancelRoiDraftForModeSwitch();
+    // 与旧 modes 提交链保持同一副作用：绘制工具立即进入 BeginDrawing，选形状时退出绘制。
+    // 档位切换自动补选模式时不启动绘制，避免用户没点工具却进入绘制态。
+    if (!m_roiGridTierSyncing && kind == "tool") SetRoiTool(value);
+    else if (!m_roiGridTierSyncing && kind == "shape" && !m_roiTool.isEmpty()) EndRoiTool();
+    RefreshRoiModeGrid();
+    UpdateConditions();
+    UpdateFooterState();
+}
+QString PrototypePage::OperationFamily() const
+{
+    auto family = m_values.value("roi-op-family").toString();
+    if (!family.isEmpty()) return family;
+    // roi-family 同时承载“生成方式”（灰度选区/连通生长/自适应/裂纹）与旧测试的运算值。
+    // 两者都走 RunRoiOperation；只有形状/绘制工具才走 SetDraft。
+    family = m_values.value("roi-family").toString();
+    if (family == "set" || family == "morphology" || family == "components"
+        || family == "invert" || family == "transform" || family == "threshold"
+        || family == "grow" || family == "adaptive" || family == "crack")
+        return family;
+    return {};
+}
 bool PrototypePage::HasRoiDraft() const
 {
     if (m_spec.id != "roi" || !m_panel) return false;
@@ -4670,6 +5095,10 @@ void PrototypePage::SaveRoiDraft()
     if (params["direction3D"].isNull())
         params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     if (m_collectInvalid) return;
+    QString draftName;
+    for (const auto& widgets : m_fields)
+        if (widgets.fieldId == "roi-name" && widgets.text)
+            draftName = widgets.text->text().trimmed();
     try {
         m_panel->SetParameters("SetDraft", params);
         params = m_panel->GetActionParameters("SetDraft");
@@ -4692,6 +5121,15 @@ void PrototypePage::SaveRoiDraft()
                     }
                     self->m_roiDraftOpen = false;
                     self->m_roiEditSettled = true;
+                    auto created = commitResult.value("name").toString();
+                    if (created.isEmpty() && !self->m_roiEditActive && self->m_panel)
+                        if (const auto session = self->m_panel->GetSession()) {
+                            const auto rois = session->GetRoiDescriptors(true);
+                            if (!rois.empty())
+                                created = QString::fromStdString(rois.back().metadata.name);
+                        }
+                    self->ShowFeedback(created.isEmpty()
+                        ? QStringLiteral("已生成 ROI") : QStringLiteral("已生成 %1").arg(created));
                     self->Refresh();
                     self->UpdateFooterState();
                 });
@@ -4727,12 +5165,21 @@ bool PrototypePage::InvokePageAction(const QString& id)
 }
 bool PrototypePage::IsPageActionEnabled(const QString& id) const
 {
+    if (id == "roi-confirm") {
+        if (!OperationFamily().isEmpty()) return !m_roiOperationPending;
+        const bool creating = m_values.value("roi-task").toString("create") == "create";
+        return !creating || !m_values.value("roi-shape").toString().isEmpty();
+    }
+    if (id == "roi-cancel") return !m_roiOperationPending;
     if (id == "roi-save") {
         const bool creating = m_values.value("roi-task").toString("create") == "create";
         return !creating || !m_values.value("roi-shape").toString().isEmpty();
     }
     if (id == "roi-save-edit") return !RoiFieldRef("roi-edit-target").isEmpty() && m_roiEditActive;
     if (id == "roi-run") return !m_roiOperationPending;
+    if (id == "crop-confirm")
+        return CropInputsReady() && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming;
+    if (id == "crop-cancel") return !m_cropConfirming;
     if (id == "crop-preview") return CropInputsReady() && !m_cropPreviewing;
     if (id == "crop-build")
         return CropInputsReady() && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming;
@@ -4768,7 +5215,8 @@ bool PrototypePage::RunRoiOperation()
     QJsonObject params;
     // 源域运算由适配层隐式建立草稿，前端不再先建 1 mm 盒草稿。
     bool startDraft = true;
-    const auto family = m_values.value("roi-family").toString("set");
+    auto family = OperationFamily();
+    if (family.isEmpty()) family = QStringLiteral("set");
     // 运算参数直接从当前控件取值；运算字段不参与 SetDraft 绑定。
     const auto textValue = [this](const QString& id, const QString& fallback = {}) -> QString {
         for (const auto& widgets : m_fields)
@@ -5200,7 +5648,7 @@ void PrototypePage::CommitRoiOperation(const QString& resultName)
 void PrototypePage::SyncRoiExpression()
 {
     if (m_spec.id != "roi") return;
-    if (m_values.value("roi-family").toString() != "set") return;
+    if (OperationFamily() != "set") return;
     const auto operation = m_values.value("roi-set-operation").toString("union");
     const auto text = operation == "intersection" ? QStringLiteral("A ∩ B")
         : operation == "difference" ? QStringLiteral("A − B") : QStringLiteral("A ∪ B");
@@ -5247,6 +5695,20 @@ void PrototypePage::SetStatus(const QString& text, bool error) const
     m_status->style()->polish(m_status);
     m_status->setVisible(true);
     // 无页脚按钮的页（报告）默认隐藏 footer；错误仍需可见。
+    if (m_footer) m_footer->setVisible(true);
+    const int generation = ++const_cast<PrototypePage*>(this)->m_statusGeneration;
+    QTimer::singleShot(6000, const_cast<PrototypePage*>(this), [this, generation] {
+        if (m_status && generation == m_statusGeneration) { m_status->clear(); m_status->hide(); }
+    });
+}
+void PrototypePage::ShowFeedback(const QString& text) const
+{
+    if (!m_status || text.isEmpty()) return;
+    m_status->setText(text);
+    m_status->setProperty("feedbackTone", "success");
+    m_status->style()->unpolish(m_status);
+    m_status->style()->polish(m_status);
+    m_status->setVisible(true);
     if (m_footer) m_footer->setVisible(true);
     const int generation = ++const_cast<PrototypePage*>(this)->m_statusGeneration;
     QTimer::singleShot(6000, const_cast<PrototypePage*>(this), [this, generation] {
