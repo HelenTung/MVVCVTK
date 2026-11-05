@@ -2427,7 +2427,7 @@ void TestWindow::SendSurfacePreview()
     QTimer::singleShot(2000, this, [this] {
         if (!GetRuntime().surfaceContourFramePending) return;
         std::cout << "SURFACE_CONTOUR_VISIBLE timeout ms="
-                  << GetRuntime().surfaceContourFrameClock.elapsed() << '\n';
+                  << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
         GetRuntime().surfaceContourFramePending = false;
     });
     const auto actionId = surface->SendAction(QStringLiteral("ContourPreview"),
@@ -13150,7 +13150,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         if (GetRuntime().surfaceContourFramePending) {
-            std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << '\n';
+            std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
             GetRuntime().surfaceContourFramePending = false;
         }
         UpdateMeasurements();
