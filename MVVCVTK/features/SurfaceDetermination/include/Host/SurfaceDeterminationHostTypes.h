@@ -164,6 +164,8 @@ struct SurfaceVisibilityRequest final {
     std::optional<bool> isSliceVisible;
 };
 struct SurfaceClearRequest final {};
+// 契约：仅清除瞬态预览。无预览时必须成功返回且不改变正式结果的 state/显示；
+// 页面或模式控件退出只允许使用本请求，不得借此销毁正式算法结果。
 struct SurfaceClearPreviewRequest final {};
 struct SurfaceObjectSelectionRequest final {
     DataRevisionRef generation;

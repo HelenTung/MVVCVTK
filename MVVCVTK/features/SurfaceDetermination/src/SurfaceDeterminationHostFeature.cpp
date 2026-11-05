@@ -1547,22 +1547,75 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
 
 bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
 {
-    // 取消所有在途预览，避免 ClearPreview 之后迟到的预览结果重新显示。
+    // 契约：ClearPreview 只终止并移除“预览”。没有预览时必须是无副作用的空操作，
+    // 不得移除正式显示、改写正式状态或清空也用于正式结果的成员。
+    // 页面/模式退出只会走到本函数；正式结果生命周期必须完全独立。
     std::vector<std::uint64_t> pendingPreviews;
     for (const auto& item : m_requests)
         if (item.second.params.purpose == SurfaceTaskPurpose::Preview)
             pendingPreviews.push_back(item.first);
     for (const auto id : pendingPreviews) (void)m_service->StopRequest(id);
+
+    bool hadPreview = false;
+    {
+        const std::lock_guard<std::mutex> lock(m_stateMutex);
+        hadPreview = m_preview != nullptr || m_previewSource != nullptr || !m_previewViews.empty();
+    }
+    // 幂等：无预览直接成功返回，正式显示与 state 保持原样。
+    if (!hadPreview) return true;
+
+    const auto before = GetState();
+    // 只有当前投影确实属于预览时才允许拆显示；正式投影不得被预览清理波及。
+    const auto displayed = GetDisplayGeneration();
+    const bool previewDisplayed = displayed
+        && displayed->purpose == SurfaceTaskPurpose::Preview && !m_bindings.empty();
+
     { const std::lock_guard<std::mutex> lock(m_stateMutex); m_preview.reset(); }
     m_previewDisplay.reset();
     m_previewSource.reset(); m_previewViews.clear();
-    if (!RemoveDisplay()) return false;
-    m_isDisplayPending = !SetDisplayProjection();
-    const bool visible = GetState().isOverlayVisible;
-    auto restored = m_store.GetGeneration() ? m_stateBeforeRequest : SurfaceDeterminationState{};
-    restored.isOverlayVisible = visible;
-    restored.is3DVisible = GetState().is3DVisible;
-    restored.isSliceVisible = GetState().isSliceVisible;
+    if (previewDisplayed) {
+        if (!RemoveDisplay()) return false;
+        m_displayData.reset();
+        m_isDisplayPending = !SetDisplayProjection();
+    }
+
+    // 恢复正式状态：有正式 generation 时以 generation 为准重建 Ready 投影，
+    // 不依赖可能过期的 m_stateBeforeRequest；没有正式结果时才回到请求前状态。
+    SurfaceDeterminationState restored;
+    const auto generation = m_store.GetGeneration();
+    if (generation) {
+        restored = m_stateBeforeRequest;
+        restored.stage = SurfaceDeterminationStage::Ready;
+        restored.failureReason = SurfaceFailureReason::None;
+        restored.errorMessage.clear();
+        restored.purpose = SurfaceTaskPurpose::Determine;
+        restored.sourceRevision = generation->sourceRevision;
+        restored.resultRevision = generation->resultRevision;
+        restored.isoEstimate = generation->isoEstimate;
+        restored.pointCount = generation->points ? generation->points->size() : 0;
+        restored.objectCount = generation->objects
+            ? static_cast<std::uint32_t>(generation->objects->size()) : 0;
+        try {
+            const auto snapshot = m_data
+                ? m_data->GetData(m_data->GetDataGraph(), generation->dataRevision)
+                : DataSnapshot{};
+            const auto* payload = snapshot
+                ? dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()) : nullptr;
+            if (payload) {
+                const auto& statistics = payload->GetStatistics();
+                restored.acceptedPointCount = statistics.acceptedPointCount;
+                restored.lowContrastPointCount = statistics.lowContrastPointCount;
+                restored.rejectedPointCount = statistics.rejectedPointCount;
+                restored.truncatedPointCount = statistics.truncatedPointCount;
+                restored.nonManifoldObjectCount = statistics.nonManifoldObjectCount;
+            }
+        } catch (...) {}
+    } else {
+        restored = m_stateBeforeRequest;
+    }
+    restored.isOverlayVisible = before.isOverlayVisible;
+    restored.is3DVisible = before.is3DVisible;
+    restored.isSliceVisible = before.isSliceVisible;
     SetState(std::move(restored));
     if (m_isDisplayPending) SetDisplayFailure();
     return !m_isDisplayPending;
