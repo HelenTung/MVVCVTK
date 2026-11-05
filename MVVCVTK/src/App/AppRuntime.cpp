@@ -8,7 +8,6 @@
 #include <cmath>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -138,16 +137,11 @@ namespace {
 // 默认灰度映射：背景峰落到视口背景亮度，材料峰落到 80% 亮度，
 // 材料以上的高值留出余量，避免纯黑框和材料饱和截断。
 constexpr double kMaterialDisplayFraction = 0.80;
-// 稳健 99.5% 上界自适应放宽窗宽时，材料峰显示灰度的统一下限。
-// 这是本规则唯一新增的经验显示阈值；对所有数据集一致，不按数据分支。
-constexpr double kMaterialGrayFloor = 0.75;
 
 std::optional<WindowLevelParams> MakePeakWindowLevel(
     const double background,
     const double material,
-    const double backgroundFraction,
-    const double iso,
-    const std::optional<double>& robustUpper)
+    const double backgroundFraction)
 {
     const double span = material - background;
     const double lowFraction =
@@ -156,30 +150,8 @@ std::optional<WindowLevelParams> MakePeakWindowLevel(
         || lowFraction >= kMaterialDisplayFraction) {
         return std::nullopt;
     }
-    const double baseWidth =
+    const double width =
         span / (kMaterialDisplayFraction - lowFraction);
-    double width = baseWidth;
-    // 稳健上界高于默认白点时，只在材料峰灰度仍不低于统一下限的前提下放宽窗宽，
-    // 把高值尾部纳入显示；上界缺失或低于默认白点时保持现行默认（只放宽不收紧）。
-    if (std::isfinite(iso) && robustUpper && std::isfinite(*robustUpper)
-        && *robustUpper > iso + width * 0.5
-        && kMaterialGrayFloor > 0.5) {
-        const double upperWidth = 2.0 * (*robustUpper - iso);
-        const double floorWidth =
-            span / (2.0 * (kMaterialGrayFloor - 0.5));
-        if (std::isfinite(upperWidth) && std::isfinite(floorWidth)
-            && upperWidth > width && floorWidth > 0.0) {
-            width = std::min(upperWidth, floorWidth);
-            // 诊断：只在实际放宽时记录，供取证核对是否触发材料峰下限。
-            char line[256]{};
-            std::snprintf(line, sizeof(line),
-                "[AutoWindow] background=%.17g material=%.17g iso=%.17g upper=%.17g "
-                "base_ww=%.17g rule_ww=%.17g floorHit=%d\n",
-                background, material, iso, *robustUpper, baseWidth, width,
-                floorWidth < upperWidth ? 1 : 0);
-            std::cerr << line;
-        }
-    }
     const double center = background + width * (0.5 - lowFraction);
     if (!std::isfinite(width) || !std::isfinite(center)) {
         return std::nullopt;
@@ -1471,18 +1443,10 @@ bool AppRuntime::ResetWindowLevel()
         && m_autoDisplayDefaults->backgroundValue
         && m_autoDisplayDefaults->materialValue;
     if (peakBased) {
-        std::optional<double> robustUpper;
-        if (const auto robust = GetReadyRobustRange(m_renderSnapshot))
-            robustUpper = robust->upper;
-        const double isoForWidth = m_autoDisplayDefaults->isoValue
-            ? *m_autoDisplayDefaults->isoValue
-            : std::numeric_limits<double>::quiet_NaN();
         if (const auto peakLevel = MakePeakWindowLevel(
                 *m_autoDisplayDefaults->backgroundValue,
                 *m_autoDisplayDefaults->materialValue,
-                GetViewportBackgroundFraction(),
-                isoForWidth,
-                robustUpper)) {
+                GetViewportBackgroundFraction())) {
             windowLevel->windowWidth = peakLevel->windowWidth;
         }
     }
@@ -2180,18 +2144,10 @@ std::optional<WindowLevelParams> AppRuntime::GetAutoDisplayWindowLevel(
         && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
         && m_autoDisplayDefaults->backgroundValue
         && m_autoDisplayDefaults->materialValue) {
-        std::optional<double> robustUpper;
-        if (const auto robust = GetReadyRobustRange(snapshot))
-            robustUpper = robust->upper;
-        const double isoForWidth = m_autoDisplayDefaults->isoValue
-            ? *m_autoDisplayDefaults->isoValue
-            : std::numeric_limits<double>::quiet_NaN();
         if (const auto peakLevel = MakePeakWindowLevel(
                 *m_autoDisplayDefaults->backgroundValue,
                 *m_autoDisplayDefaults->materialValue,
-                GetViewportBackgroundFraction(),
-                isoForWidth,
-                robustUpper)) {
+                GetViewportBackgroundFraction())) {
             return peakLevel;
         }
     }
@@ -3038,15 +2994,10 @@ void AppRuntime::SendAutoDisplayDefaults()
     if (m_viewState->GetWindowLevelMode() == WindowLevelMode::Auto) {
         if (m_autoDisplayDefaults->backgroundValue
             && m_autoDisplayDefaults->materialValue) {
-            std::optional<double> robustUpper;
-            if (const auto robust = GetReadyRobustRange(snapshot))
-                robustUpper = robust->upper;
             if (const auto peakLevel = MakePeakWindowLevel(
                     *m_autoDisplayDefaults->backgroundValue,
                     *m_autoDisplayDefaults->materialValue,
-                    GetViewportBackgroundFraction(),
-                    *iso,
-                    robustUpper)) {
+                    GetViewportBackgroundFraction())) {
                 auto windowLevel = m_viewState->GetWindowLevel();
                 bool changed = false;
                 if (m_viewState->GetWindowWidthSource() == WindowFieldSource::Auto) {
@@ -3337,12 +3288,7 @@ void AppRuntime::SendRobustRangeDefaults()
         range.state.reset();
         range.hasResult = true;
         range.result = std::move(result);
-        if (range.result) {
-            CacheRobustRangeLocked(range.data, *range.result);
-            // 稳健上界迟到：置一次重算请求，由下一轮自动默认值按统一规则重算窗宽。
-            // 此处持有 m_robustRangeMutex，不能回调 GetReadyRobustRange（同一互斥量）。
-            m_hasAutoWindowReset.store(true);
-        }
+        if (range.result) CacheRobustRangeLocked(range.data, *range.result);
         // 值域不可分辨属于正常回退；真正失败只记录状态，不写同步日志。
         if (!range.result && !message.empty())
             m_robustRangeDiagnostic = "RobustRange: " + message;
