@@ -11957,7 +11957,14 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
     const auto hasDraft=[&](){auto* panel=GetModule("Roi");return panel&&panel->GetObservedState().value("hasDraft").toBool();};
     const auto moduleButton=[&](const QString& name)->QAbstractButton*{auto* panel=GetModule("Roi");return panel?panel->findChild<QAbstractButton*>("action_"+name):nullptr;};
     const auto viewWidget=[&](int index)->QVTKOpenGLNativeWidget*{return index>=0&&index<static_cast<int>(m_views.size())?m_views[index].widget:nullptr;};
-    const auto selectTier=[&](const QString& tier){if(auto* button=findChild<QAbstractButton*>("roi-tier-"+tier)){button->click();QCoreApplication::processEvents();}};
+    // 档位改为可取消勾选：已选中的目标档不能再点，否则会取消并隐藏该档模式。
+    const auto selectTier=[&](const QString& tier){
+        auto* button=findChild<QAbstractButton*>("roi-tier-"+tier);
+        if(!button)return;
+        if(!button->isChecked())button->click();
+        QCoreApplication::processEvents();
+        note(QString("TIER %1 checked=%2").arg(tier).arg(button->isChecked()?1:0));
+    };
     const auto projectSourcePoint=[&](const std::array<double,3>& source,int viewIndex)->QPoint{
         auto* view=viewWidget(viewIndex);
         vtkRenderer* renderer=nullptr;
