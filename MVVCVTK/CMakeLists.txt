@@ -113,6 +113,7 @@ SetSdkHeaderMap(
     "include/Data/DataGraphTypes.h|MVVCVTK/API/Data/DataGraphTypes.h"
     "include/Data/ImageReadTypes.h|MVVCVTK/API/Data/ImageReadTypes.h"
     "include/Data/RoiTypes.h|MVVCVTK/API/Data/RoiTypes.h"
+    "include/Data/RoiSourceTypes.h|MVVCVTK/API/Data/RoiSourceTypes.h"
     "include/Host/RoiReadTypes.h|MVVCVTK/SPI/Host/RoiReadTypes.h"
     "include/Host/HostFeature.h|MVVCVTK/SPI/Host/HostFeature.h"
     "include/App/Services/FeatureViewService.h|MVVCVTK/SPI/App/Services/FeatureViewService.h"
@@ -562,6 +563,7 @@ SetHeaderSurface(
     include/Data/DataGraphTypes.h
     include/Data/ImageReadTypes.h
     include/Data/RoiTypes.h
+    include/Data/RoiSourceTypes.h
     include/Host/Types/HostSessionTypes.h
     include/Host/Types/HostViewTypes.h
     include/Host/Types/HostValueTypes.h
