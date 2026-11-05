@@ -80,6 +80,9 @@ public:
     // 预览请求→首帧可见的端到端计时（仅测试取证）。
     bool surfaceContourFramePending = false;
     QElapsedTimer surfaceContourFrameClock;
+    // contour worker 完成后主动轮询 owner tick，避免 Host 空闲时挂接延迟到下一次被动更新。
+    QTimer* surfaceContourPoll = nullptr;
+    QElapsedTimer surfaceContourPollClock;
     QString lastSurfaceDefaultMesh;
     bool surfaceDefaultApplying = false;
     QString cropInputRevision;
