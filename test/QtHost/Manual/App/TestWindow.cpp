@@ -2610,6 +2610,8 @@ void TestWindow::ClearSurfacePreviewDisplay()
 {
     // 只有预览实际显示过才发 ClearPreview；正式结果的生命周期不经过这里。
     const bool hadPreview = m_surfacePreviewDisplayed;
+    // 正式计算在途时不发 ClearPreview（Host 会以 Busy 拒绝）；保留标记，正式终态回调再清。
+    if (hadPreview && SurfaceFormalBusy()) return;
     m_surfacePreviewDisplayed = false;
     if (hadPreview)
         if (auto* surface = GetModule(QStringLiteral("Surface")))
