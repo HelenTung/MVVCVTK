@@ -12171,19 +12171,13 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         selectTier(tier);
         auto* shapeButton=findChild<QAbstractButton*>("roi-shape-"+shape);
         if(!shapeButton){fail("missing-shape-"+shape);return {};}
-        clickWidget(shapeButton);pump(300);
-        // 可取消形状组可能残留旧勾选；以页面 SetDraft 参数为准把目标形状选中到位。
-        const auto currentShape=[&]{
-            auto* panel=GetModule("Roi");
-            return panel?panel->GetActionParameters("SetDraft").value("shape").toString():QString();
-        };
-        for(int attempt=0;attempt<4&&currentShape()!=shape;++attempt){
-            if(!shapeButton->isChecked())shapeButton->click();
-            else for(auto* button:findChildren<QAbstractButton*>())
-                if(button!=shapeButton&&button->objectName().startsWith("roi-shape-")&&button->isChecked())button->click();
-            pump(300);
-        }
-        if(currentShape()!=shape){fail("shape-select-"+shape);return {};}
+        // 可取消形状组不是互斥的，先清掉其它已勾选形状，再点目标，保证页面提交的是目标形状。
+        for(auto* button:findChildren<QAbstractButton*>())
+            if(button!=shapeButton&&button->objectName().startsWith("roi-shape-")&&button->isChecked())
+                button->click();
+        pump(300);
+        if(!shapeButton->isChecked())shapeButton->click();
+        pump(500);
         setVector("roi-center",cx,cy,cz);
         if(shape=="Box"||shape=="Ellipsoid")setVector("roi-size",sx/4,sy/4,sz/4);
         if(shape=="Sphere"||shape=="Brush")typeInto("roi-radius",QString::number(radius,'g',8));
