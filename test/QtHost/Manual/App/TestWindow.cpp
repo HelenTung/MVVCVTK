@@ -2286,8 +2286,13 @@ void TestWindow::LeaveSurfaceMode()
     GetRuntime().surfaceModeActive = false;
     GetRuntime().surfacePreviewRestart = false;
     if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->stop();
-    StopSurfacePreview([this] { ClearSurfacePreviewDisplay(); });
-    ClearSurfacePreviewDisplay();
+    // 控件/模式会话退出只清理预览；正式结果由 Host/Data 持有，不在这里触碰。
+    // 只有确实存在预览时才发 Stop/Clear，且只发一次，避免重复清理与 Busy 拒绝。
+    if (GetRuntime().surfacePreviewBusy || GetRuntime().surfacePreviewStopping) {
+        StopSurfacePreview([this] { ClearSurfacePreviewDisplay(); });
+    } else if (GetRuntime().surfacePreviewDisplayed) {
+        ClearSurfacePreviewDisplay();
+    }
 }
 void TestWindow::RequestSurfacePreview()
 {
@@ -2328,6 +2333,9 @@ void TestWindow::SendSurfacePreview()
     const auto actionId = surface->SendAction(QStringLiteral("Preview"), {},
         [this](const QString& status, const QJsonObject&) {
             GetRuntime().surfacePreviewBusy = false;
+            if (status == QStringLiteral("Succeeded")
+                || status == QStringLiteral("SucceededWithDisplayFailure"))
+                GetRuntime().surfacePreviewDisplayed = true;
             if (GetRuntime().surfacePreviewStopping) return;
             if (!GetRuntime().surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
             if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
@@ -2362,8 +2370,12 @@ void TestWindow::StopSurfacePreview(std::function<void()> onStopped)
 }
 void TestWindow::ClearSurfacePreviewDisplay()
 {
-    if (auto* surface = GetModule(QStringLiteral("Surface")))
-        surface->SendAction(QStringLiteral("ClearPreview"), {});
+    // 只有预览实际显示过才发 ClearPreview；正式结果的生命周期不经过这里。
+    const bool hadPreview = GetRuntime().surfacePreviewDisplayed;
+    GetRuntime().surfacePreviewDisplayed = false;
+    if (hadPreview)
+        if (auto* surface = GetModule(QStringLiteral("Surface")))
+            surface->SendAction(QStringLiteral("ClearPreview"), {});
     GetRuntime().surfacePreviewBusy = false;
     GetRuntime().surfacePreviewStopping = false;
     GetRuntime().surfacePreviewRequestId = 0;

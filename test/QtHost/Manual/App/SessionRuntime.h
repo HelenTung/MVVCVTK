@@ -64,6 +64,9 @@ public:
     bool surfacePreviewBusy = false;
     bool surfacePreviewStopping = false;
     bool surfacePreviewRestart = false;
+    // 预览显示是否可能仍在场景中：成功完成置真，ClearPreview 发出后置假。
+    // 页面退出只据此清理预览，不得因控件退出触碰正式结果。
+    bool surfacePreviewDisplayed = false;
     bool surfacePreviewInputsConnected = false;
     std::uint64_t surfacePreviewRequestId = 0;
     int surfacePreviewSendCount = 0;
