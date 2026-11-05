@@ -332,7 +332,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if (s["hasReference"].toBool()) children.append(Node("alignment-reference:" + Ref(s["nominal"]), "名义参考", s["isReferenceCurrent"].toBool() ? "当前输入" : "已过期", {"ImportReference", "SaveRecipe", "Restore"}));
         if (s["hasRecipe"].toBool()) children.append(Node("alignment-recipe:" + Ref(s["savedRecipe"]), "对齐方案", s["isReferenceCurrent"].toBool() ? "已保存" : "源输入已变化", {"Start", "SaveRecipe", "Restore", "Cancel"}));
         if (s["hasResult"].toBool()) children.append(Node("alignment-result:" + Ref(s["lastResult"]), "对齐结果", !s["isResultCurrent"].toBool() ? "已过期" : s["isApplied"].toBool() ? "已应用" : "待应用",
-            {"Result", "InspectSection", "InspectGeometry", "EvaluateSurface", "ApplyModelPose", "SetSceneDisplay", "ExportReport", "Activate", "Deactivate", "ExportArchive", "Visibility"},
+            {"Result", "InspectSection", "InspectGeometry", "EvaluateSurface", "ApplyModelPose", "SetSceneDisplay", "SetDeviationDisplay", "ExportReport", "Activate", "Deactivate", "ExportArchive", "Visibility"},
             {{"Result", QJsonObject{{"result", s["lastResult"]}}}, {"Activate", QJsonObject{{"result", s["lastResult"]}}}, {"ExportArchive", QJsonObject{{"result", s["lastResult"]}}},
              {"InspectSection", QJsonObject{{"result", s["lastResult"]}}}, {"InspectGeometry", QJsonObject{{"result", s["lastResult"]}}},
              {"EvaluateSurface", QJsonObject{{"result", s["lastResult"]}}}, {"ApplyModelPose", QJsonObject{{"result", s["lastResult"]}}}}, details));
