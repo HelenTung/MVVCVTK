@@ -102,6 +102,8 @@ public:
     int GetObjectBrowserItemCount() const;
     // 测试钩子：逐形状保存 ROI（含特殊形状修复验证）。
     void RunRoiShapes(const QString& outputDir);
+    // 测试钩子：真实数据 ROI 来源查询（手动 ROI 与裁切产出后 ROI）与树文本取证。
+    void RunRoiSourceMatrix(const QString& outputDir);
     // 测试钩子：零件/孔隙批次收纳证据（分割、两次拆分、显隐耗时、重命名、截图）。
     void RunPartBatches(const QString& outputDir);    void RunRoiColorStates(const QString& outputDir);
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。

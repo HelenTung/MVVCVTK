@@ -11857,5 +11857,130 @@ void TestWindow::ProbeCropLayout(const QString& outputDir)
     }
     for (const auto& line : lines) std::cout << "LAYOUT " << line.toStdString() << '\n';
 }
+
+void TestWindow::RunRoiSourceMatrix(const QString& outputDir)
+{
+    QDir root(outputDir);
+    QDir().mkpath(root.path());
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto note = [](const QString& text) {
+        std::cout << text.toStdString() << '\n';
+        std::cout.flush();
+    };
+    const auto waitUntil = [](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+        return predicate();
+    };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        const auto path = root.filePath(name + ".png");
+        note(QString("ROI_SOURCE SHOT path=%1 saved=%2").arg(path).arg(grab().save(path) ? 1 : 0));
+    };
+    const auto dumpSourceNodes = [&](const char* tag) {
+        auto* tree = findChild<QTreeWidget*>("workbenchObjects");
+        if (!tree) { note(QString("ROI_SOURCE TREE[%1] missing").arg(tag)); return; }
+        std::function<void(QTreeWidgetItem*)> walk;
+        walk = [&](QTreeWidgetItem* item) {
+            if (!item) return;
+            if (item->text(0).contains(QStringLiteral("来源：")) || item->text(0).contains(QStringLiteral("SOURCE_")))
+                note(QString("ROI_SOURCE TREE[%1] %2 | %3").arg(tag, item->text(0), item->text(1)));
+            for (int index = 0; index < item->childCount(); ++index) walk(item->child(index));
+        };
+        for (int index = 0; index < tree->topLevelItemCount(); ++index) walk(tree->topLevelItem(index));
+    };
+    auto* session = GetSession();
+    auto* roi = GetModule("Roi");
+    auto* crop = GetModule("Crop");
+    if (!session || !roi || !crop) {
+        note("ROI_SOURCE EXIT code=1 reason=no-module");
+        std::exit(1);
+    }
+    if (!waitUntil([this] { return HasActiveData(); }, 180000)) {
+        note("ROI_SOURCE EXIT code=1 reason=no-data");
+        std::exit(1);
+    }
+    int failures = 0;
+    const auto query = [&](const QString& caseName, const QString& roiRef) {
+        const auto info = session->GetRoiSource(GetRef(roiRef));
+        note(QString("ROI_SOURCE case=%1 kind=%2 text=%3 producer=%4 operation=%5 revision=%6")
+            .arg(caseName).arg(static_cast<int>(info.kind))
+            .arg(GetRoiSourceKindText(static_cast<int>(info.kind)))
+            .arg(QString::fromStdString(info.producerId))
+            .arg(QString::fromStdString(info.operationId))
+            .arg(GetRefText(info.sourceRevision)));
+        return static_cast<int>(info.kind);
+    };
+    // 来源一：在当前输入上手动创建 ROI。
+    ShowPage("roi"); pump(600);
+    const int beforeManual = static_cast<int>(session->GetRoiDescriptors(true).size());
+    roi->SendAction("Begin", QJsonObject{{"shape", "Box"}, {"name", "SOURCE_MANUAL"}, {"group", ""},
+        {"description", ""}, {"isArchived", false}});
+    waitUntil([roi] { roi->Observe(false); return roi->GetObservedState().value("hasDraft").toBool(); }, 30000);
+    roi->SendAction("Commit", QJsonObject{});
+    waitUntil([&] { return static_cast<int>(session->GetRoiDescriptors(true).size()) > beforeManual; }, 60000);
+    QString manualRef;
+    for (const auto& descriptor : session->GetRoiDescriptors(true))
+        if (descriptor.metadata.name == "SOURCE_MANUAL") manualRef = GetRefText(descriptor.revision);
+    if (query("manual", manualRef) != static_cast<int>(RoiSourceKind::Manual)) ++failures;
+    dumpSourceNodes("manual"); shot("manual-roi");
+
+    // 来源二：先发布裁切结果，切换为当前输入后再建 ROI。
+    ShowPage("crop"); pump(800);
+    if (auto* plane = findChild<QAbstractButton*>("crop-shape-Plane")) { plane->click(); pump(300); }
+    if (auto* box = findChild<QAbstractButton*>("crop-shape-Box")) { box->click(); pump(300); }
+    const auto cropSettled = [crop] {
+        crop->Observe(false);
+        const auto value = crop->GetObservedState();
+        return !value.value("appliedOperation").toObject().isEmpty()
+            && value.value("appliedHead").toString() == value.value("renderedHead").toString()
+            && !value.value("isBusy").toBool();
+    };
+    if (!waitUntil([&] { return cropSettled(); }, 180000)) {
+        note("ROI_SOURCE case=crop preview_timeout"); ++failures;
+    }
+    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    if (!waitUntil([&] {
+            auto* save = findChild<QPushButton*>("crop-save-roi");
+            return save && save->isEnabled();
+        }, 900000)) {
+        note("ROI_SOURCE case=crop publish_timeout"); ++failures;
+    }
+    crop->Observe(false);
+    const auto cropState = crop->GetObservedState();
+    const auto output = cropState.value("output").toString();
+    note(QString("ROI_SOURCE case=crop output=%1").arg(output));
+    if (!output.isEmpty()) {
+        if (auto* data = GetModule("Data")) data->SendAction("UseData", QJsonObject{{"graphRevision", output}});
+        waitUntil([&] {
+            const auto descriptor = session->GetImageDescriptor();
+            return descriptor && GetRefText(descriptor->dataRevision) == output;
+        }, 120000);
+    }
+    const int beforeCropRoi = static_cast<int>(session->GetRoiDescriptors(true).size());
+    roi->SendAction("Begin", QJsonObject{{"shape", "Box"}, {"name", "SOURCE_CROP"}, {"group", ""},
+        {"description", ""}, {"isArchived", false}});
+    waitUntil([roi] { roi->Observe(false); return roi->GetObservedState().value("hasDraft").toBool(); }, 30000);
+    roi->SendAction("Commit", QJsonObject{});
+    waitUntil([&] { return static_cast<int>(session->GetRoiDescriptors(true).size()) > beforeCropRoi; }, 60000);
+    QString cropRef;
+    for (const auto& descriptor : session->GetRoiDescriptors(true))
+        if (descriptor.metadata.name == "SOURCE_CROP") cropRef = GetRefText(descriptor.revision);
+    if (query("crop", cropRef) != static_cast<int>(RoiSourceKind::Crop)) ++failures;
+    dumpSourceNodes("crop"); shot("crop-roi");
+    note(QString("ROI_SOURCE EXIT code=%1").arg(failures ? 1 : 0));
+    std::cout.flush();
+    std::exit(failures ? 1 : 0);
+}
 }
 
