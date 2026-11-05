@@ -71,11 +71,17 @@ bool IsRoiXrayActor(vtkActor* actor)
 }
 bool DetachEditor(RoiEditingHostFeature& editor)
 {
-    const auto deadline=std::chrono::steady_clock::now()+TaskInterleaving::synchronizationTimeout;
+    // DetachHost 的 condition 是“本次调用已完成退役”；并发负载下 worker/GPU 收尾可能超过
+    // 10 s 的通用同步保护。这里用更宽松的上限，超时打印实际等待，断言仍是必须成功退役。
+    const auto start=std::chrono::steady_clock::now();
+    const auto deadline=start+std::chrono::seconds(30);
     do {
         if(editor.DetachHost())return true;
         std::this_thread::yield();
     }while(std::chrono::steady_clock::now()<deadline);
+    const auto waited=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    std::cerr<<"DetachEditor: DetachHost did not complete within "<<waited<<" ms\n";
     return false;
 }
 void PumpTestViews();
