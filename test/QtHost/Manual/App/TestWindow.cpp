@@ -1238,9 +1238,7 @@ void TestWindow::BuildSceneDock()
         if(!roiPage)return;
         // 冻结语义仍是“单 ROI 名称/引用、多选计数”；但停车数据源的选中不能写进
         // 活动源参数栏，避免把另一个数据集的编辑目标显示成当前目标。
-        QString activeSource;
-        if(const auto session=GetSession())if(const auto input=session->GetImageDescriptor())
-            activeSource=QString::fromStdString(input->metadata.identity.datasetId);
+        const auto activeSource=SourceIdForRuntime(m_activeRuntime);
         for(const auto value:selected){
             const auto source=value.toObject()["sourceDatasetId"].toString();
             if(!source.isEmpty() && source!=activeSource){roiPage->SetRoiSelection(QString(),QString(),0);return;}
@@ -1255,9 +1253,7 @@ void TestWindow::BuildSceneDock()
     // 通用选择上下文与模块结果目录双向镜像；只改选中，不触发任何业务动作。
     m_objects->onSelectionContextChanged=[this](const ObjectSelectionContext& context){
         if(m_syncingTreeSelection || !m_activeRuntime)return;
-        QString activeSource;
-        if(const auto session=GetSession())if(const auto input=session->GetImageDescriptor())
-            activeSource=QString::fromStdString(input->metadata.identity.datasetId);
+        const auto activeSource=SourceIdForRuntime(m_activeRuntime);
         QSet<QString> ids,refs;
         const auto refOf=[](const QString& id){
             const int colon=id.indexOf(':');return colon>=0?id.mid(colon+1):QString();};
@@ -3831,6 +3827,8 @@ void TestWindow::RefreshObjects()
         // 只有已载入体数据的运行时才是数据源；空运行时不伪造源根。
         if(!input)continue;
         const auto datasetId=QString::fromStdString(input->metadata.identity.datasetId);
+        const auto sourceId=SourceIdForRuntime(runtime);
+        if(sourceId.isEmpty())continue;
         const auto revision=GetRefText(input->dataRevision);
         const bool isCurrent=runtime==m_activeRuntime;
         const auto presentation=session->GetRenderViewState({"primary-3d"});
@@ -3849,20 +3847,20 @@ void TestWindow::RefreshObjects()
         const QJsonObject volume{{"ref",revision},{"actions",volumeActions},{"patches",volumePatches},
             {"isVisible",visibleValue},
             {"status",isCurrent?QStringLiteral("当前输入"):QStringLiteral("其他体数据")}};
-        sources.append(QJsonObject{{"datasetId",datasetId},{"displayName",datasetId},
+        sources.append(QJsonObject{{"datasetId",sourceId},{"displayName",datasetId},
             {"isCurrent",isCurrent},{"volume",volume}});
         for(const auto& roi:session->GetRoiDescriptors(true))regions.append(QJsonObject{
             {"roi",GetRefText(roi.revision)},{"name",QString::fromStdString(roi.metadata.name)},
             {"group",QString::fromStdString(roi.metadata.group)},{"description",QString::fromStdString(roi.metadata.description)},
             {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)},
             {"sourceRevision",GetRefText(roi.definition.source)},
-            {"sourceDatasetId",datasetId},
+            {"sourceDatasetId",sourceId},
             {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
         if(runtime->workflow.getPublishedGraph){
             const auto graph=runtime->workflow.getPublishedGraph();
             for(const auto value:graph["nodes"].toArray()){
                 auto node=value.toObject();
-                node["sourceDatasetId"]=datasetId;
+                node["sourceDatasetId"]=sourceId;
                 const auto parentKey=parentKeyForGraphNode(node);
                 if(!parentKey.isEmpty())node["parentKey"]=parentKey;
                 graphNodes.append(node);
@@ -3874,7 +3872,7 @@ void TestWindow::RefreshObjects()
             const auto parentKey=parentKeyForModule(module->GetName());
             // 节点身份随运行时不复制，只补来源/分类归属；嵌套成员继承同一来源。
             const std::function<void(QJsonObject&)> tag=[&](QJsonObject& node){
-                if(node["sourceDatasetId"].toString().isEmpty())node["sourceDatasetId"]=datasetId;
+                if(node["sourceDatasetId"].toString().isEmpty())node["sourceDatasetId"]=sourceId;
                 if(!parentKey.isEmpty() && node["parentKey"].toString().isEmpty())node["parentKey"]=parentKey;
                 auto children=node["children"].toArray();
                 for(int index=0;index<children.size();++index){
@@ -4528,6 +4526,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
     m_dataEvidence.isValid=true;
     m_dataEvidence.runtime=m_activeRuntime;
     m_dataEvidence.datasetId=QFileInfo(path).completeBaseName();
+    m_dataEvidence.sourceId=SourceIdForRuntime(m_activeRuntime);
     m_dataEvidence.previousActiveRevision=previousActiveRevision;
     try {
         NavigateTo("Data");
@@ -4630,6 +4629,8 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
         return fail(QStringLiteral("descriptor 绑定与本次激活不一致"));
     if(QString::fromStdString(input->metadata.identity.datasetId)!=m_dataEvidence.datasetId)
         return fail(QStringLiteral("数据源与本次 OpenRaw 不一致"));
+    if(SourceIdForRuntime(m_activeRuntime)!=m_dataEvidence.sourceId)
+        return fail(QStringLiteral("runtime 源身份与本次 OpenRaw 不一致"));
     if(GetRuntime().workflow.GetBusyOperation()!=0)
         return fail(QStringLiteral("工作流仍忙"));
     if(reason)reason->clear();
@@ -7084,6 +7085,17 @@ ModulePanel* TestWindow::GetModule(const QString& name) const
 {
     return GetModuleForRuntime(m_activeRuntime, name);
 }
+QString TestWindow::SourceIdForRuntime(SessionRuntime* runtime) const
+{
+    if (!runtime) return {};
+    const auto session = runtime->runtime.GetSession();
+    if (!session) return {};
+    const auto input = session->GetImageDescriptor();
+    if (!input) return {};
+    const auto datasetId = QString::fromStdString(input->metadata.identity.datasetId);
+    const auto runtimeKey = m_sessionManager.GetRuntimeKey(runtime);
+    return runtimeKey.isEmpty() ? datasetId : datasetId + QStringLiteral("@") + runtimeKey;
+}
 SessionRuntime* TestWindow::RuntimeForSource(const QString& sourceDatasetId) const
 {
     if (sourceDatasetId.isEmpty()) return m_activeRuntime;
@@ -7091,12 +7103,7 @@ SessionRuntime* TestWindow::RuntimeForSource(const QString& sourceDatasetId) con
     if (runtimes.empty() && m_activeRuntime) runtimes.push_back(m_activeRuntime);
     for (auto* runtime : runtimes) {
         if (!runtime) continue;
-        const auto session = runtime->runtime.GetSession();
-        if (!session) continue;
-        const auto input = session->GetImageDescriptor();
-        if (!input) continue;
-        if (QString::fromStdString(input->metadata.identity.datasetId) == sourceDatasetId)
-            return runtime;
+        if (SourceIdForRuntime(runtime) == sourceDatasetId) return runtime;
     }
     return nullptr;
 }
@@ -14031,9 +14038,7 @@ void TestWindow::BuildRuntimePages()
                     }
                 }
                 if (ids.isEmpty() && !tree->selectedItems().isEmpty()) return;
-                QString activeSource;
-                if (const auto session = GetSession()) if (const auto input = session->GetImageDescriptor())
-                    activeSource = QString::fromStdString(input->metadata.identity.datasetId);
+                const auto activeSource=SourceIdForRuntime(m_activeRuntime);
                 m_syncingTreeSelection = true;
                 m_objects->ApplyExternalSelection(ids, primaryId, activeSource);
                 m_syncingTreeSelection = false;
@@ -14404,20 +14409,23 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     if(!bReady){QString reason;GetIsDataEvidenceReady(&reason);note(QStringLiteral("TREE_SOURCES B_READY reason=%1").arg(reason));}
     check(datasetInfo(bRuntime,&bDataset,&bRevision),"B dataset/revision");
     check(createRoi(bRuntime,&bRoi),"B ROI create");
+    const auto aSource=SourceIdForRuntime(aRuntime);
+    const auto bSource=SourceIdForRuntime(bRuntime);
     check(aDataset!=bDataset,"distinct dataset ids");
+    check(!aSource.isEmpty()&&!bSource.isEmpty()&&aSource!=bSource,"distinct source ids");
     // A 源树：两源根 + 八类父节点均可见；A 选中不被 B 同名 ROI 串中。
     check(ActivateRuntime("default",&error),"activate A");
     RefreshObjects();pump(800);
     const auto treeA=GetObjectTreeDump();
     {QFile file(root.filePath("tree-A.txt"));if(file.open(QIODevice::WriteOnly|QIODevice::Text))file.write(treeA.toUtf8());}
-    check(treeA.contains(QStringLiteral("{source:")+aDataset),"tree A source root");
-    check(treeA.contains(QStringLiteral("{source:")+bDataset),"tree A shows B source root");
+    check(treeA.contains(QStringLiteral("{source:")+aSource),"tree A source root");
+    check(treeA.contains(QStringLiteral("{source:")+bSource),"tree A shows B source root");
     check(treeA.count(QStringLiteral("{key:"))>=16,"tree A eight categories per source");
-    m_objects->ApplyExternalSelection(QJsonArray{aRoi},QStringLiteral("roi:")+aRoi,aDataset);
+    m_objects->ApplyExternalSelection(QJsonArray{aRoi},QStringLiteral("roi:")+aRoi,aSource);
     pump(300);
     auto context=m_objects->GetSelectionContext();
-    check(context.count==1&&context.primaryRef==aRoi&&context.source==aDataset,"A selection source-qualified");
-    m_objects->SetNodeChecked(QStringLiteral("comparison-half-box"),false,aDataset);
+    check(context.count==1&&context.primaryRef==aRoi&&context.source==aSource,"A selection source-qualified");
+    m_objects->SetNodeChecked(QStringLiteral("comparison-half-box"),false,aSource);
     pump(500);
     context=m_objects->GetSelectionContext();
     check(context.count==1&&context.primaryRef==aRoi,"checkbox does not change A selection");
@@ -14428,10 +14436,10 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     RefreshObjects();pump(800);
     const auto treeB=GetObjectTreeDump();
     {QFile file(root.filePath("tree-B.txt"));if(file.open(QIODevice::WriteOnly|QIODevice::Text))file.write(treeB.toUtf8());}
-    m_objects->ApplyExternalSelection(QJsonArray{bRoi},QStringLiteral("roi:")+bRoi,bDataset);
+    m_objects->ApplyExternalSelection(QJsonArray{bRoi},QStringLiteral("roi:")+bRoi,bSource);
     pump(300);
     context=m_objects->GetSelectionContext();
-    check(context.count==1&&context.primaryRef==bRoi&&context.source==bDataset,"B selection source-qualified");
+    check(context.count==1&&context.primaryRef==bRoi&&context.source==bSource,"B selection source-qualified");
     check(context.primaryRef!=aRoi,"duplicate title not mixed across sources");
     note(QStringLiteral("TREE_SOURCES TREE_B\n")+treeB);
     note(QString("TREE_SOURCES SHOT B saved=%1").arg(grab().save(root.filePath("tree-B.png"))?1:0));
@@ -14440,7 +14448,7 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     RefreshObjects();pump(400);
     const auto aBefore=recordCount(aRuntime);
     const auto bBefore=recordCount(bRuntime);
-    m_objects->onAction("View","SetVolumeVisible",QJsonObject{{"$sourceDatasetId",bDataset},{"graphRevision",bRevision},{"isVisible",true}});
+    m_objects->onAction("View","SetVolumeVisible",QJsonObject{{"$sourceDatasetId",bSource},{"graphRevision",bRevision},{"isVisible",true}});
     pump(1200);
     const auto aAfter=recordCount(aRuntime);
     const auto bAfter=recordCount(bRuntime);

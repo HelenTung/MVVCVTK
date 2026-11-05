@@ -66,6 +66,9 @@ public:
     ModulePanel* GetModule(const QString& name) const;
     // 树端动作按 $sourceDatasetId 精确路由；空 ID 才走活动运行时。
     SessionRuntime* RuntimeForSource(const QString& sourceDatasetId) const;
+    // 多源树 sourceDatasetId：dataset 身份 + 会话内唯一 runtime key，避免同一文件
+    // 被两个 runtime 加载时 source 冲突；displayName 仍用 datasetId。
+    QString SourceIdForRuntime(SessionRuntime* runtime) const;
     ModulePanel* GetModuleForRuntime(SessionRuntime* runtime, const QString& name) const;
     PrototypePage* GetPageForRuntime(SessionRuntime* runtime, const QString& pageId) const;
     // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
@@ -303,6 +306,7 @@ private:
         bool isValid = false;
         SessionRuntime* runtime = nullptr;
         QString datasetId;
+        QString sourceId;
         QString previousActiveRevision;
         std::uint64_t loadOperationId = 0;
         std::uint64_t activationOperationId = 0;

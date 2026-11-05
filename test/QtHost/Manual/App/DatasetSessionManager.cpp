@@ -58,6 +58,13 @@ std::vector<SessionRuntime*> DatasetSessionManager::GetRuntimes() const
         if (entry.second) runtimes.push_back(entry.second.get());
     return runtimes;
 }
+QString DatasetSessionManager::GetRuntimeKey(const SessionRuntime* runtime) const
+{
+    if (!runtime) return {};
+    for (const auto& entry : m_runtimes)
+        if (entry.second.get() == runtime) return QString::fromStdString(entry.first);
+    return {};
+}
 
 bool DatasetSessionManager::SetActive(const std::string& datasetKey)
 {
