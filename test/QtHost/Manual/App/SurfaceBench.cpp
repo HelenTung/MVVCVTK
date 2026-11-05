@@ -483,6 +483,21 @@ void RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, 
     emitter.Line(QString("SURFACE_BENCH_START dims=%1,%2,%3 repeats=%4")
         .arg(dims[0]).arg(dims[1]).arg(dims[2]).arg(repeats));
 
+    // 683d0cb4 起测试工作台进入 Surface 页会自动预览并在整卷上计算；等它收口再测正式路径，
+    // 否则首个 GlobalAutomatic 会被 busy=Preview 拒绝（RunOnce 只重试 5×1.5s）。
+    // 仅测试入口等待，产品代码不变；与 VerifySurfaceMode 的 enter 等待口径一致。
+    if (auto* panel = window.GetModule("Surface")) {
+        QElapsedTimer previewClock;
+        previewClock.start();
+        while (previewClock.elapsed() < 180000) {
+            panel->Observe();
+            if (panel->GetObservedState().value(QStringLiteral("hasPreview")).toBool()
+                && !panel->GetHasPending()) break;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            QThread::msleep(100);
+        }
+    }
+
     QString iso, low, high;
     // 数据加载完成后先让页面/面板完成一次观测，避免首个提交被策略拒绝。
     for (int settle = 0; settle < 10; ++settle) {
