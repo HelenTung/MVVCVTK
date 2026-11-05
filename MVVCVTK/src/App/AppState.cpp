@@ -963,21 +963,28 @@ bool SharedInteractionState::GetTransformFrameValid() const
 
 bool SharedInteractionState::SetTransformFrameCommit() noexcept
 {
-    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
-    if (!m_impl->m_transformFrozen) return true;
-    if (!m_impl->m_isTransformFrameValid) return false;
-    const auto candidate = *m_impl->m_transformFrozen;
-    if (m_impl->m_modelMatrix != candidate.matrix) ++m_impl->m_transformRevision;
-    m_impl->m_modelMatrix = candidate.matrix;
-    m_impl->m_modelInverse = candidate.inverse;
-    m_impl->m_transformFrozen.reset();
-    m_impl->m_transformPending.reset();
-    if (candidate.boundary == ModelTransformStatus::Committed) {
-        m_impl->m_committedMatrix = candidate.matrix;
-        m_impl->m_committedInverse = candidate.inverse;
+    bool hasCommittedTransform = false;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        if (!m_impl->m_transformFrozen) return true;
+        if (!m_impl->m_isTransformFrameValid) return false;
+        const auto candidate = *m_impl->m_transformFrozen;
+        if (m_impl->m_modelMatrix != candidate.matrix) ++m_impl->m_transformRevision;
+        m_impl->m_modelMatrix = candidate.matrix;
+        m_impl->m_modelInverse = candidate.inverse;
+        m_impl->m_transformFrozen.reset();
+        m_impl->m_transformPending.reset();
+        if (candidate.boundary == ModelTransformStatus::Committed) {
+            m_impl->m_committedMatrix = candidate.matrix;
+            m_impl->m_committedInverse = candidate.inverse;
+            hasCommittedTransform = true;
+        }
+        if (candidate.boundary != ModelTransformStatus::None)
+            m_impl->ClearTransformEdit(candidate.boundary);
     }
-    if (candidate.boundary != ModelTransformStatus::None)
-        m_impl->ClearTransformEdit(candidate.boundary);
+    // 提交帧之后 modelToWorld 才成为 committed；补一次 Transform 刷新，
+    // 让策略在新快照上重建 actor，而不是只渲染上一帧的旧矩阵。
+    if (hasCommittedTransform) m_impl->SendFlags(UpdateFlags::Transform);
     return true;
 }
 
