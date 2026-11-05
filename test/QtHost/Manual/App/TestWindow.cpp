@@ -11899,7 +11899,7 @@ void TestWindow::RunRoiSourceMatrix(const QString& outputDir)
         };
         for (int index = 0; index < tree->topLevelItemCount(); ++index) walk(tree->topLevelItem(index));
     };
-    auto* session = GetSession();
+    const auto session = GetSession();
     auto* roi = GetModule("Roi");
     auto* crop = GetModule("Crop");
     if (!session || !roi || !crop) {
