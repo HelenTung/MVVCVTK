@@ -66,6 +66,7 @@
 #include <iostream>
 #include <iterator>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -800,6 +801,19 @@ void CaptureDataDefaults(Manual::TestWindow& window, const QString& outputDir,
     std::cout << "DATA_DEFAULTS ok=" << ok << " output=" << outputDir.toStdString() << '\n';
 }
 
+// busy 负例：OpenRaw 之前记录当前 operationId 上界，只让 hook 认本次 Load/Activate 记录。
+std::uint64_t GetRecordBoundary(Manual::TestWindow& window)
+{
+    const auto records = window.GetRecords().GetRecords()["records"].toArray();
+    std::uint64_t boundary = 0;
+    for (const auto& value : records) {
+        bool valid = false;
+        const auto id = value.toObject()["operationId"].toString().toULongLong(&valid);
+        if (valid && id > boundary) boundary = id;
+    }
+    return boundary;
+}
+
 int main(int argc, char* argv[])
 {
 #ifdef Q_OS_WIN
@@ -1080,6 +1094,7 @@ int main(int argc, char* argv[])
             auto realInteracted = std::make_shared<bool>(false);
             auto chainDone = std::make_shared<bool>(false);
             auto chainExitCode = std::make_shared<int>(0);
+            auto busyRecordBoundary = std::make_shared<std::uint64_t>(0);
             auto stateAt = std::make_shared<qint64>(0);
             const auto focusName = parser.value("screenshot-focus");
             const auto interact = parser.value("interact");
@@ -1088,9 +1103,11 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-        if(parser.isSet("open-raw-early") && !openRaw.isEmpty())
+        if(parser.isSet("open-raw-early") && !openRaw.isEmpty()) {
+            if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+        }
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
@@ -1103,7 +1120,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     return;
                 }
                 // 测试体数据先按既有加载协议装载，激活完成后再切页/切状态。
-                if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType); *opened = true; return; }
+                if (!openRaw.isEmpty() && !*opened) {
+                    if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
+                    window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
+                    *opened = true; return;
+                }
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
@@ -1137,7 +1158,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!benchBusyNegative.isEmpty()) {
                             // 负例预期就是真实 busy 下的 WaitForWorkflowIdle 超时/bench 失败；
                             // 覆盖与未覆盖都必须非零退出，covered 由 stdout/日志显式区分。
-                            const bool covered = RunBenchBusyNegative(window, benchBusyNegative);
+                            const bool covered = RunBenchBusyNegative(window, benchBusyNegative, *busyRecordBoundary);
                             std::cout << "BENCH_BUSY_NEGATIVE covered=" << (covered ? 1 : 0) << '\n';
                             *chainExitCode = 1;
                         }

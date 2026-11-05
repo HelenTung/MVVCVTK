@@ -2,6 +2,7 @@
 #pragma once
 
 #include <QString>
+#include <cstdint>
 
 namespace Manual {
 class TestWindow;
@@ -17,12 +18,16 @@ class TestWindow;
 bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats = 3,
     const QString& modes = QStringLiteral("all"), bool skipPreviewWait = false);
 
-// 测试专用负例：在真实加载数据上发起真实 Part Start，确认请求已接纳且 workflow busy 非 0，
-// 再用 1ms 预算触发现有 WaitForWorkflowIdle 超时并跑一次 bench；只有该负例跳过 preview 等待。
-// 返回 true 表示已覆盖“真实 busy→等待超时→bench 失败”；未构造出 busy 或未观察到超时
+// 测试专用负例：先等本次记录边界之后的 Load/ActivateAccepted 真实终态 Succeeded、admission 接纳、
+// admission.target 与当前 active descriptor 修订非空相等且 workflow 空闲，再发起真实 Part Start；
+// 确认 Part 请求已接纳且 busy==actionId 后，才用 1ms 预算触发现有 WaitForWorkflowIdle 超时并跑一次 bench。
+// 只有该负例跳过 preview 等待；setup 使用独立有界预算（沿 open-raw 约定），1ms 仅用于 Part 在途后的 WAIT。
+// 返回 true 表示已覆盖“真实 busy→等待超时→bench 失败”；setup 失败/未构造出 busy/未观察到超时
 // 返回 false（uncovered）。调用方无论覆盖与否都必须给非零退出码。
+// recordBoundary 为 OpenRaw 前记录的 operationId 上界，用于只认本次 Load/Activate 记录。
 // 结束会 Stop 自己发起的 Part 任务并 StopSession，不伪造 busy、不改产品语义。
-bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir);
+bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir,
+    std::uint64_t recordBoundary = 0);
 
 // 先完成一次自动表面测定，再对完整表面做旋转/缩放/平移帧时间测量（复用相机基准）。
 // 返回自动表面测定的成功性；相机测量仍照旧执行。

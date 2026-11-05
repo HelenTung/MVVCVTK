@@ -3,6 +3,7 @@
 #include "SurfaceBench.h"
 #include "App/TestWindow.h"
 #include "Modules/ModulePanel.h"
+#include "Support/JsonInput.h"
 #include "Support/PrototypePage.h"
 #include "UiStallSampler.h"
 #include "RenderBench.h"
@@ -199,6 +200,72 @@ bool WaitForWorkflowIdle(TestWindow& window, QString& busyDetail)
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(5);
     }
+}
+
+// busy 负例专用 setup：只认 OpenRaw 之前记录边界之后的本次 Data Load / ActivateAccepted。
+QJsonObject LatestDataRecord(const QJsonArray& records, std::uint64_t boundary, const QString& action)
+{
+    QJsonObject latest;
+    std::uint64_t latestId = boundary;
+    for (const auto& value : records) {
+        const auto record = value.toObject();
+        if (record["module"].toString() != QStringLiteral("Data")
+            || record["action"].toString() != action) continue;
+        bool valid = false;
+        const auto id = record["operationId"].toString().toULongLong(&valid);
+        if (valid && id > latestId) {
+            latestId = id;
+            latest = record;
+        }
+    }
+    return latest;
+}
+
+// 有界等待本次 Load 与 Activate 真实收口；任何一项未达成都算 setup 失败（uncovered）。
+bool WaitForBusyNegativeSetup(TestWindow& window, std::uint64_t boundary, QString& detail)
+{
+    constexpr int kSetupTimeoutMs = 420000;
+    QElapsedTimer clock;
+    clock.start();
+    QString loadStatus, activateStatus, target, activeRef;
+    bool loadAccepted = false, activateAccepted = false;
+    std::uint64_t busy = 0;
+    std::uint64_t loadId = 0, activateId = 0;
+    for (;;) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        const auto records = window.GetRecords().GetRecords()["records"].toArray();
+        const auto load = LatestDataRecord(records, boundary, QStringLiteral("Load"));
+        const auto activate = LatestDataRecord(records, boundary, QStringLiteral("ActivateAccepted"));
+        bool loadIdValid = false, activateIdValid = false;
+        loadId = load["operationId"].toString().toULongLong(&loadIdValid);
+        activateId = activate["operationId"].toString().toULongLong(&activateIdValid);
+        loadStatus = load["status"].toString();
+        activateStatus = activate["status"].toString();
+        loadAccepted = load["admission"].toObject().value("isAccepted").toBool();
+        activateAccepted = activate["admission"].toObject().value("isAccepted").toBool();
+        target = activate["admission"].toObject().value("target").toString();
+        const auto descriptor = window.GetSession() ? window.GetSession()->GetImageDescriptor()
+                                                    : std::optional<ImageDescriptor>{};
+        activeRef = descriptor ? GetRefText(descriptor->dataRevision) : QString();
+        busy = window.GetWorkflow().GetBusyOperation();
+        const bool loadOk = loadIdValid && load["isTerminal"].toBool()
+            && loadStatus == QStringLiteral("Succeeded") && loadAccepted;
+        const bool activateOk = activateIdValid && activate["isTerminal"].toBool()
+            && activateStatus == QStringLiteral("Succeeded") && activateAccepted;
+        if (busy == 0 && loadOk && activateOk && !target.isEmpty() && !activeRef.isEmpty()
+            && target == activeRef) {
+            detail = QString("load=%1 activate=%2 target=%3 active=%4 busy=0")
+                .arg(loadId).arg(activateId).arg(target, activeRef);
+            return true;
+        }
+        if (clock.elapsed() >= kSetupTimeoutMs) break;
+        QThread::msleep(20);
+    }
+    detail = QString("busy=%1 load=%2/%3/%4 activate=%5/%6/%7 target=%8 active=%9")
+        .arg(busy).arg(loadId).arg(loadStatus).arg(loadAccepted ? 1 : 0)
+        .arg(activateId).arg(activateStatus).arg(activateAccepted ? 1 : 0)
+        .arg(target, activeRef);
+    return false;
 }
 
 bool SetMode(TestWindow& window, PrototypePage* page, const QString& mode,
@@ -869,7 +936,7 @@ bool RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int m
     return benchOk;
 }
 
-bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir)
+bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir, std::uint64_t recordBoundary)
 {
     QDir().mkpath(outputDir);
     QFile log(QDir(outputDir).filePath("surface-bench-busy-negative.log"));
@@ -885,6 +952,15 @@ bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir)
         line(QStringLiteral("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=part_module_unavailable"));
         return false;
     }
+    // setup：先等本次 Load/Activate 真实收口且 workflow 空闲，再发 Part Start；
+    // 这段不使用 1ms 预算，也不改正式测定判据；失败按 uncovered 收口。
+    QString setupDetail;
+    if (!WaitForBusyNegativeSetup(window, recordBoundary, setupDetail)) {
+        line(QString("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=setup_timeout %1").arg(setupDetail));
+        (void)window.StopSession();
+        return false;
+    }
+    line(QString("SURFACE_BENCH_BUSY_NEGATIVE setup %1").arg(setupDetail));
     QJsonObject params;
     try {
         params = part->GetActionParameters("Start");
