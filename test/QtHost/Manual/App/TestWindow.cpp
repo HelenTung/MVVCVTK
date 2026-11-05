@@ -2410,7 +2410,7 @@ void TestWindow::MaybeRequestContourForSliceChange()
 }
 void TestWindow::UpdateSurfacePreviewRoiButton()
 {
-    auto* page = m_pageById.value(QStringLiteral("surface"), nullptr);
+    auto* page = dynamic_cast<PrototypePage*>(m_pageById.value(QStringLiteral("surface"), nullptr));
     if (!page) return;
     bool available = m_surfacePreviewDisplayed;
     if (auto* surface = GetModule(QStringLiteral("Surface")))
