@@ -11981,7 +11981,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
     };
     const auto hasDraft=[&](){auto* panel=GetModule("Roi");if(!panel)return false;panel->Observe();return panel->GetObservedState().value("hasDraft").toBool();};
     const auto moduleButton=[&](const QString& name)->QAbstractButton*{auto* panel=GetModule("Roi");return panel?panel->findChild<QAbstractButton*>("action_"+name):nullptr;};
-    const auto viewWidget=[&](int index)->QVTKOpenGLNativeWidget*{return index>=0&&index<static_cast<int>(m_views.size())?m_views[index].widget:nullptr;};
+    const auto viewWidget=[&](int index)->QVTKOpenGLNativeWidget*{return index>=0&&index<static_cast<int>(GetRuntime().views.size())?GetRuntime().views[index].widget:nullptr;};
     // 档位改为可取消勾选：已选中的目标档不能再点，否则会取消并隐藏该档模式。
     const auto selectTier=[&](const QString& tier){
         auto* button=findChild<QAbstractButton*>("roi-tier-"+tier);
@@ -11993,8 +11993,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
     const auto projectSourcePoint=[&](const std::array<double,3>& source,int viewIndex)->QPoint{
         auto* view=viewWidget(viewIndex);
         vtkRenderer* renderer=nullptr;
-        if(view&&viewIndex>=0&&viewIndex<static_cast<int>(m_views.size())&&m_views[viewIndex].window){
-            auto* renderers=m_views[viewIndex].window->GetRenderers();
+        if(view&&viewIndex>=0&&viewIndex<static_cast<int>(GetRuntime().views.size())&&GetRuntime().views[viewIndex].window){
+            auto* renderers=GetRuntime().views[viewIndex].window->GetRenderers();
             int best=0;
             for(int index=0;index<renderers->GetNumberOfItems();++index){
                 auto* candidate=vtkRenderer::SafeDownCast(renderers->GetItemAsObject(index));
@@ -12006,8 +12006,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(!view||!renderer)return {};
         std::array<double,4> world{source[0],source[1],source[2],1.0};
         const auto findModel=[&](int index)->vtkMatrix4x4*{
-            auto* target=index>=0&&index<static_cast<int>(m_views.size())&&m_views[index].window
-                ?m_views[index].window->GetRenderers()->GetFirstRenderer():nullptr;
+            auto* target=index>=0&&index<static_cast<int>(GetRuntime().views.size())&&GetRuntime().views[index].window
+                ?GetRuntime().views[index].window->GetRenderers()->GetFirstRenderer():nullptr;
             if(!target)return nullptr;
             auto* props=target->GetViewProps();props->InitTraversal();
             for(auto* prop=props->GetNextProp();prop;prop=props->GetNextProp()){
@@ -12172,8 +12172,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
     const auto cameraPose=[&](int viewIndex){
         std::array<double,9> pose{};
         auto* view=viewWidget(viewIndex);
-        if(!view||viewIndex<0||viewIndex>=static_cast<int>(m_views.size())||!m_views[viewIndex].window)return pose;
-        auto* renderer=m_views[viewIndex].window->GetRenderers()->GetFirstRenderer();
+        if(!view||viewIndex<0||viewIndex>=static_cast<int>(GetRuntime().views.size())||!GetRuntime().views[viewIndex].window)return pose;
+        auto* renderer=GetRuntime().views[viewIndex].window->GetRenderers()->GetFirstRenderer();
         auto* camera=renderer?renderer->GetActiveCamera():nullptr;
         if(!camera)return pose;
         camera->GetPosition(&pose[0]);camera->GetFocalPoint(&pose[3]);camera->GetViewUp(&pose[6]);
@@ -12388,12 +12388,12 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         int changed2DViews=0;
         const auto countMoved2D=[&](const std::array<double,3>& beforePoint,const std::array<double,3>& afterPoint){
             int moved=0;
-            for(int index=1;index<static_cast<int>(m_views.size());++index){
+            for(int index=1;index<static_cast<int>(GetRuntime().views.size());++index){
                 const auto before2D=projectSourcePoint(beforePoint,index);
                 const auto after2D=projectSourcePoint(afterPoint,index);
                 if(before2D!=after2D)++moved;
                 note(QString("SLICE2D %1 view=%2 before=%3,%4 after=%5,%6 moved=%7")
-                    .arg(shape).arg(m_views[index].id).arg(before2D.x()).arg(before2D.y())
+                    .arg(shape).arg(GetRuntime().views[index].id).arg(before2D.x()).arg(before2D.y())
                     .arg(after2D.x()).arg(after2D.y()).arg(before2D!=after2D?1:0));
             }
             return moved;
