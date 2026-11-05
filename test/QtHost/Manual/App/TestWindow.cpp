@@ -12129,7 +12129,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(!pick){note("PICK button missing "+fieldId);return false;}
         note("PICK direct "+fieldId+" "+ref);
         edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
-        return edit->property("refId").toString()==ref;
+        // 页面可能在选中后把目标归一化成新修订；只要求已落一个有效引用，形状由后续草稿断言核对。
+        return !edit->property("refId").toString().isEmpty();
     };
     // 拖动验收状态钩子：只读 Roi 面板观测值，不动产品状态。
     // 拖动中强制同步一次 Roi 面板观测，避免只依赖渲染节拍导致状态钩子滞后。
@@ -12213,10 +12214,18 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
         scrollTo("roi-edit-target");
         if(!pickReference("roi-edit-target",GetRefText(created.revision))){fail("pick-failed-"+shape);return false;}
-        // 集成后的编辑目标选择异步打开 Edit 会话；必须等草稿就绪再进控制点工具。
-        for(int wait=0;wait<40&&!hasDraft();++wait)pump(200);
+        // 集成后的编辑目标选择异步打开 Edit 会话；必须等草稿和目标形状都对上再进控制点工具。
+        bool targetReady=false;
+        for(int wait=0;wait<100;++wait){
+            if(hasDraft()){
+                const auto draftShape=observed().value("draftGeometry").toObject().value("shape").toString();
+                if(draftShape==shape){targetReady=true;break;}
+            }
+            pump(200);
+        }
         if(!hasDraft()){fail("edit-session-not-open-"+shape);return false;}
-        pump(500);
+        if(!targetReady){fail("edit-target-shape-"+shape);return false;}
+        pump(300);
         scrollTo("roi-tool");
         auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
         if(!tool||!tool->isVisible()){fail("control-point-tool-hidden-"+shape);return false;}
@@ -12325,11 +12334,19 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
             scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
             scrollTo("roi-edit-target");
             if(pickReference("roi-edit-target",GetRefText(created->revision))){
-                for(int wait=0;wait<40&&!hasDraft();++wait)pump(200);
+                bool targetReady=false;
+                for(int wait=0;wait<100;++wait){
+                    if(hasDraft()&&observed().value("draftGeometry").toObject().value("shape").toString()==QStringLiteral("Sphere")){
+                        targetReady=true;break;
+                    }
+                    pump(200);
+                }
                 if(!hasDraft()){
                     fail("cancel-edit-session-not-open");
+                }else if(!targetReady){
+                    fail("cancel-edit-target-shape");
                 }else{
-                    pump(500);scrollTo("roi-tool");
+                    pump(300);scrollTo("roi-tool");
                     const auto observedBefore=observed();
                     bool dragged=false;
                     if(auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint")){
