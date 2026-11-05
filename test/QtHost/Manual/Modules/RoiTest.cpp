@@ -459,10 +459,18 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                 dirty=RoiMetadataParameters(p)!=*appliedMetadata || RoiToolParameters(p)!=*appliedToolParameters;
             }catch(const std::exception&){dirty=true;}
         }
-        QJsonArray regions;for(const auto& item:panel->GetSession()->GetRoiDescriptors(true))regions.append(QJsonObject{
-            {"roi",GetRefText(item.revision)},{"name",QString::fromStdString(item.metadata.name)},
-            {"group",QString::fromStdString(item.metadata.group)},{"isArchived",item.metadata.isArchived},
-            {"description",QString::fromStdString(item.metadata.description)},{"source",GetRefText(item.definition.source)}});
+        QJsonArray regions;
+        for(const auto& item:panel->GetSession()->GetRoiDescriptors(true)) {
+            const auto sourceInfo=panel->GetSession()->GetRoiSource(item.revision);
+            regions.append(QJsonObject{
+                {"roi",GetRefText(item.revision)},{"name",QString::fromStdString(item.metadata.name)},
+                {"group",QString::fromStdString(item.metadata.group)},{"isArchived",item.metadata.isArchived},
+                {"description",QString::fromStdString(item.metadata.description)},{"source",GetRefText(item.definition.source)},
+                {"sourceKind",static_cast<int>(sourceInfo.kind)},
+                {"sourceRevision",GetRefText(sourceInfo.sourceRevision)},
+                {"sourceProducer",QString::fromStdString(sourceInfo.producerId)},
+                {"sourceOperation",QString::fromStdString(sourceInfo.operationId)}});
+        }
         QJsonArray displayFailures;for(const auto& failure:state.displayFailures)displayFailures.append(QJsonObject{{"roi",GetRefText(failure.first)},{"error",int(failure.second)}});
         const auto volume=state.volumeDisplay.value_or(RenderEffectState{});
         panel->SetState({{"volumeStatus",int(volume.status)},{"volumeFailure",QString::fromStdString(volume.message)},{"volumeRenderedRevision",QString::number(volume.renderedRevision)},{"volumePending",volume.isRenderPending},{"isInputReady",inputReady},{"disabled",disabled},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
