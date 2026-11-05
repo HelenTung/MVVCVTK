@@ -9230,7 +9230,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                     });
                     QMetaObject::invokeMethod(tree, "customContextMenuRequested", Q_ARG(QPoint, pos));
                     pump(1500);
-                    const auto records = m_records.GetRecords()["records"].toArray();
+                    const auto records = GetRecords().GetRecords()["records"].toArray();
                     QString status, message;
                     for (int index = records.size() - 1; index >= 0; --index) {
                         const auto record = records[index].toObject();
