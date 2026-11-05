@@ -4541,6 +4541,11 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
         AppendLog("加载测试体数据失败："+QString::fromUtf8(error.what()));return;
     }
     m_rawActivating=false;
+    // 上一次 OpenRaw 的轮询必须失效，避免新旧意图共用成员时重复发 Activate。
+    for (auto* previous : findChildren<QTimer*>("rawLoadPoll")) {
+        previous->stop();
+        previous->deleteLater();
+    }
     auto* timer=new QTimer(this);timer->setObjectName("rawLoadPoll");timer->setInterval(100);
     connect(timer,&QTimer::timeout,this,[this,panel,timer]{
         // 切换活动运行时后本次意图不再适用，停止旧轮询，避免把别源状态当成本次证据。
@@ -14024,8 +14029,10 @@ void TestWindow::BuildRuntimePages()
                     if (item == tree->currentItem() && !id.isEmpty()) {
                         // 场景树节点 id 是模块目录 id（如 surface:<mesh>），ObjectBrowser
                         // 发布节点统一为 published:<mesh>；批次保持原 id。
-                        primaryId = (id.startsWith("part-batch:") || id == "parts-unbatched" || ref.isEmpty())
-                            ? id : QStringLiteral("published:") + ref;
+                        if (id.startsWith("roi:")) primaryId = QStringLiteral("roi:") + ref;
+                        else if (id.startsWith("part-batch:") || id == "parts-unbatched" || ref.isEmpty())
+                            primaryId = id;
+                        else primaryId = QStringLiteral("published:") + ref;
                     }
                 }
                 if (ids.isEmpty() && !tree->selectedItems().isEmpty()) return;
