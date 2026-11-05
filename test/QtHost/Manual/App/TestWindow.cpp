@@ -12058,8 +12058,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
             return mapPoint(plane,{rounded.halfSize[0],rounded.halfSize[1],(primitive.depth[0]+primitive.depth[1])*.5});
         }
         case RoiShape::EllipticCylinder:
-            return std::array<double,3>{primitive.localToSource[3]+primitive.localToSource[0],
-                primitive.localToSource[7]+primitive.localToSource[4],primitive.localToSource[11]+primitive.localToSource[8]};
+            // 选 +Y 局部径向点（第 2 半轴）：当前 3D 相机沿源 Y 看，+X 局部轴投影在视深方向，
+            // 水平拖动改不了它的长度；+Y 局部轴对应屏幕水平方向，才可验证半轴伸缩。
+            return std::array<double,3>{primitive.localToSource[3]+primitive.localToSource[1],
+                primitive.localToSource[7]+primitive.localToSource[5],primitive.localToSource[11]+primitive.localToSource[9]};
         case RoiShape::Contour: {
             if(primitive.contours.empty()||primitive.contours.front().empty())return std::nullopt;
             const auto& ring=primitive.contours.front();const auto& point=ring[ring.size()/2];
