@@ -426,6 +426,9 @@ private:
     bool m_surfacePreviewBusy = false;
     bool m_surfacePreviewStopping = false;
     bool m_surfacePreviewRestart = false;
+    // 预览显示是否可能仍在场景中：成功完成置真，ClearPreview 发出后置假。
+    // 页面退出只据此清理预览，不得因控件退出触碰正式结果。
+    bool m_surfacePreviewDisplayed = false;
     bool m_surfacePreviewInputsConnected = false;
     std::uint64_t m_surfacePreviewRequestId = 0;
     int m_surfacePreviewSendCount = 0;
