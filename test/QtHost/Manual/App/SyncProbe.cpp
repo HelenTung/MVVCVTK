@@ -85,6 +85,30 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
     uiStartupStallStep = uiMaxStallStep;
     uiMaxStallMs = 0; uiMaxStallStep = "after-ready"; uiStallStep = "after-ready";
     heartbeatSince.restart();
+    // 默认显示读数必须在本轮动作前采集：后续用例会改 WW/WC 与 ISO。
+    // 先等自动峰值与稳健值重算落到视图，保证前后两套 exe 在同一稳态读数/截图。
+    WaitFor([&] {
+        const auto primary = session->GetRenderViewState({"primary-3d"});
+        return primary && primary->autoBackgroundValue && primary->autoMaterialValue;
+    }, 60000);
+    PumpFor(800);
+    {
+        const auto primary = session->GetRenderViewState({"primary-3d"});
+        const auto slice = session->GetRenderViewState({"slice-top-down"});
+        note(QString("DISPLAY_DEFAULT primary_iso=%1 auto_iso=%2 auto_background=%3 auto_material=%4 slice_ww=%5 slice_wc=%6")
+            .arg(primary ? QString::number(primary->isoThreshold, 'g', 17) : QString("-"),
+                primary && primary->autoIsoThreshold
+                    ? QString::number(*primary->autoIsoThreshold, 'g', 17) : QString("-"),
+                primary && primary->autoBackgroundValue
+                    ? QString::number(*primary->autoBackgroundValue, 'g', 17) : QString("-"),
+                primary && primary->autoMaterialValue
+                    ? QString::number(*primary->autoMaterialValue, 'g', 17) : QString("-"),
+                slice ? QString::number(slice->windowLevel.windowWidth, 'g', 17) : QString("-"),
+                slice ? QString::number(slice->windowLevel.windowCenter, 'g', 17) : QString("-")));
+        // 默认显示截图：动作序列前保存，供基线/新规则两套 exe 同视口对照。
+        const bool shotSaved = grab().save(dir.filePath("default.png"));
+        note(QString("DISPLAY_DEFAULT_SHOT saved=%1").arg(shotSaved ? 1 : 0));
+    }
     const auto viewId = [&] {
         const auto params = panel->GetActionParameters("Set");
         const auto id = params.value("viewId").toString();
@@ -794,6 +818,44 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
                     QString::number(expected, 'g', 17));
         } else detail = "missing slice mm/aux";
         report("typed_mm_snap_layer", pass, detail);
+    }
+
+    // 9f) 显示灰度窗位分档取证：只改三个切片视图的 WW/WC，不动测量与面积/体积口径。
+    //     档位由外部按同一 Host 读数计算，经 MVVCVTK_DISPLAY_WW_ARMS 传入
+    //     （name:ww:wc;...）；探针只负责逐档下发、读回并截图，不在这里另造显示映射。
+    step("display-ww-arms");
+    {
+        QDir armDir(dir.filePath("arms"));
+        armDir.mkpath(".");
+        const auto arms = qEnvironmentVariable("MVVCVTK_DISPLAY_WW_ARMS");
+        for (const auto& entry : arms.split(';', Qt::SkipEmptyParts)) {
+            const auto parts = entry.split(':');
+            if (parts.size() != 3) { note(QString("DISPLAY_ARM invalid=%1").arg(entry)); continue; }
+            bool isWidthValid = false, isCenterValid = false;
+            const double width = parts[1].toDouble(&isWidthValid);
+            const double center = parts[2].toDouble(&isCenterValid);
+            if (!isWidthValid || !isCenterValid || !(width > 0.0)) {
+                note(QString("DISPLAY_ARM invalid=%1").arg(entry)); continue;
+            }
+            bool isApplied = true;
+            for (const auto* viewId : {"slice-top-down", "slice-front-back", "slice-left-right"}) {
+                auto params = panel->GetActionParameters("Set");
+                params["viewId"] = viewId;
+                params["windowLevel"] = QJsonArray{width, center};
+                panel->SendAction("Set", params);
+                WaitFor([&] { return !panel->GetHasPending(); }, 30000);
+                PumpFor(400);
+                const auto state = session->GetRenderViewState({viewId});
+                isApplied = isApplied && state
+                    && state->windowLevel.windowWidth == width
+                    && state->windowLevel.windowCenter == center;
+            }
+            PumpFor(500);
+            const auto saved = grab().save(armDir.filePath(parts[0] + ".png"));
+            note(QString("DISPLAY_ARM name=%1 ww=%2 wc=%3 applied=%4 saved=%5")
+                .arg(parts[0], QString::number(width, 'g', 17), QString::number(center, 'g', 17))
+                .arg(isApplied ? 1 : 0).arg(saved ? 1 : 0));
+        }
     }
 
     // 10) 整数类控件不带小数点；实数类固定 5 位小数（同页对照，按字段类型而非数值判断）。

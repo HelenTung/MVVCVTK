@@ -129,7 +129,7 @@ inline UpdateFlags& operator|=(UpdateFlags& a, UpdateFlags b) {
 namespace VisFlags {
     constexpr uint32_t Planes3D = 1 << 0;   // 3D 彩色切平面
     constexpr uint32_t Crosshair = 1 << 1;  // 2D 十字线
-    constexpr uint32_t Ruler = 1 << 2;      // 单 View 物理比例尺
+    // 1 << 2 保留未用：比例尺已移除，保持 GrayImage 位不变以免历史掩码漂移。
     constexpr uint32_t GrayImage = 1 << 3;  // 2D 切片灰度图像（表面轮廓独立叠加）
 }
 
@@ -153,11 +153,10 @@ struct RenderParams {
     std::array<double, 16> modelMatrix = {
         1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
     };
-    // VisFlags 位掩码，可按位组合；默认 Planes3D/Crosshair/Ruler 全部可见。
+    // VisFlags 位掩码，可按位组合；默认 Planes3D/Crosshair/GrayImage 全部可见。
     uint32_t visibilityMask =
         VisFlags::Planes3D
         | VisFlags::Crosshair
-        | VisFlags::Ruler
         | VisFlags::GrayImage; // 默认全部显示
 };
 

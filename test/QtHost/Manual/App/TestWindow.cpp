@@ -2940,6 +2940,21 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
                   .toJson(QJsonDocument::Compact).toStdString()
               << " ok=" << (determineOk ? 1 : 0) << '\n';
     capture(QStringLiteral("06-formal-surface.png"));
+    // 高亮态取证（仅测试）：正式表面生成后按产品动作高亮第 0 个对象，单独截一张
+    // 与 1px 正式截线区分；不改变任何产品默认值。
+    {
+        auto highlightParams = surface->GetActionParameters(QStringLiteral("HighlightObject"));
+        highlightParams[QStringLiteral("generation")] = QString();
+        highlightParams[QStringLiteral("objectIndex")] = QStringLiteral("0");
+        (void)surface->SendAction(QStringLiteral("HighlightObject"), highlightParams);
+        waitSettled(60000);
+        QThread::msleep(800); QCoreApplication::processEvents();
+        std::cout << "SURFACEMODE case=highlight colors=" << readColors() << '\n';
+        capture(QStringLiteral("07-highlight.png"));
+        (void)surface->SendAction(QStringLiteral("ClearObjectHighlight"),
+            surface->GetActionParameters(QStringLiteral("ClearObjectHighlight")));
+        waitSettled(60000);
+    }
     std::cout << "SURFACEMODE result cleared_on_switch=" << (clearedOnSwitch ? 1 : 0)
               << " preview_requests=" << m_surfacePreviewSendCount << '\n';
 }
@@ -6663,7 +6678,6 @@ void TestWindow::RunClickChain(const QString& outputDir)
     clickWidget(findChild<QAbstractButton*>("display-quality-XHigh"));
     pump(800);
     dragRange("display-opacity", 0.5);
-    toggleCheck(findChild<QCheckBox*>("display-ruler"), false);
     pump(300);
     if (auto* slider = findChild<QSlider*>("display-iso-slider")) {
         const double low = slider->property("rangeMin").toDouble();
@@ -8847,73 +8861,6 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             shot("surface-list");
         }
         note(QString("SURFACE_LIST surfaceMs=%1").arg(surfaceMs));
-    } else if (chainId == "SC") {
-        // 比例尺截图：显示页默认四视图，抓取窗口自身绘制用于像素测量。
-        ShowPage("display");
-        pump(1500);
-        QElapsedTimer clock; clock.start();
-        while (clock.elapsed() < 1200) pump(50);
-        const auto rulerStates=[&]{
-            QStringList parts;
-            if(auto session=GetSession())for(const auto& state:session->GetRenderViewStates()){
-                parts<<QString("%1=%2/%3px").arg(QString::fromStdString(state.id))
-                    .arg(static_cast<int>(state.rulerState.status)).arg(state.rulerState.lengthPixels,0,'g',5);
-            }
-            return parts.join(",");
-        };
-        grab().save(dir.filePath("scale-display.png"));
-        note("SCALE_SHOT base " + rulerStates());
-        const auto visibleCheck=[](QWidget* root,const QString& name,bool preferChecked)->QCheckBox*{
-            if(!root)return nullptr;
-            QCheckBox* firstVisible=nullptr;
-            for(auto* candidate:root->findChildren<QCheckBox*>(name)){
-                if(!candidate->isVisible())continue;
-                if(!firstVisible)firstVisible=candidate;
-                if(candidate->isChecked()==preferChecked)return candidate;
-            }
-            return firstVisible?firstVisible:root->findChild<QCheckBox*>(name);
-        };
-        if(auto* toggle3d=visibleCheck(ActivePage(),"display-ruler",true)){
-            if(toggle3d->isChecked())toggle3d->click();
-            pump(800);grab().save(dir.filePath("scale-no3d.png"));
-            note("SCALE_SHOT no3d " + rulerStates());
-            if(!toggle3d->isChecked())toggle3d->click();
-            pump(600);
-        }
-        if(auto* toggle2d=visibleCheck(ActivePage(),"display-ruler-2d",true)){
-            if(toggle2d->isChecked())toggle2d->click();
-            pump(800);grab().save(dir.filePath("scale-no2d.png"));
-            note("SCALE_SHOT no2d " + rulerStates());
-        }
-        // 关→开→再关：可见性开关必须让每个视图的 rulerState 在 Visible/Hidden
-        // 之间实际翻转；只改掩码而不重算重绘时该状态保持不变。
-        const auto rulerStatus=[&](const char* id) {
-            const auto state=GetSession()?GetSession()->GetRenderViewState({std::string(id)}):std::optional<HostRenderViewState>{};
-            return state?static_cast<int>(state->rulerState.status):-1;
-        };
-        const std::vector<const char*> sliceIds{"slice-top-down","slice-front-back","slice-left-right"};
-        const auto checkToggle=[&](QCheckBox* box,bool checked,const char* tag,
-            const std::vector<const char*>& ids,bool expectVisible,bool& isOk) {
-            if(box&&box->isChecked()!=checked)box->click();
-            pump(800);
-            note(QString("SCALE_SHOT %1 %2").arg(QString::fromLatin1(tag)).arg(rulerStates()));
-            const int expected=static_cast<int>(expectVisible?HostRulerStatus::Visible:HostRulerStatus::Hidden);
-            bool isStepOk=box!=nullptr;
-            for(const auto* id:ids)isStepOk=isStepOk&&rulerStatus(id)==expected;
-            std::cout<<"SCALE_TOGGLE "<<tag<<" expected="<<expected<<" ok="<<(isStepOk?1:0)<<'\n';
-            isOk=isOk&&isStepOk;
-        };
-        bool isToggleOk=true;
-        auto* toggle3d=visibleCheck(ActivePage(),"display-ruler",true);
-        auto* toggle2d=visibleCheck(ActivePage(),"display-ruler-2d",true);
-        checkToggle(toggle3d,false,"off3d",{"primary-3d"},false,isToggleOk);
-        checkToggle(toggle3d,true,"on3d",{"primary-3d"},true,isToggleOk);
-        checkToggle(toggle3d,false,"off3d-again",{"primary-3d"},false,isToggleOk);
-        checkToggle(toggle2d,false,"off2d",sliceIds,false,isToggleOk);
-        checkToggle(toggle2d,true,"on2d",sliceIds,true,isToggleOk);
-        checkToggle(toggle2d,false,"off2d-again",sliceIds,false,isToggleOk);
-        std::cout<<"SCALE_TOGGLE_RESULT "<<(isToggleOk?"pass":"fail")<<'\n';
-        std::cout << "SCALE_SHOT_DONE" << '\n';
     } else if (chainId == "S3") {
         // ROI 约束 → 表面：按用户方式在表面页选择 ROI，核对请求修订与选区结果。
         const auto session = GetSession();

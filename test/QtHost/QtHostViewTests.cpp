@@ -3351,9 +3351,10 @@ int GetViewFailCount()
     value.iso = 0.42;
     value.background = HostBackgroundColor{ 0.2, 0.3, 0.4 };
     value.windowLevel = HostWindowLevelParams{ 120.0, 60.0 };
-    value.visibility = HostVisibilityParams{
-        true, false, true
-    };
+    HostVisibilityParams visibility;
+    visibility.isPlanes3DVisible = true;
+    visibility.isCrosshairVisible = false;
+    value.visibility = visibility;
     value.isAxesVisible = true;
     value.volumeQuality = HostVolumeQuality::XHigh;
     const bool isViewSet = (session.SendRequest(std::move(value)).status == HostAdmissionStatus::Accepted);
@@ -3421,7 +3422,7 @@ int GetViewFailCount()
         // spacing 需要正式 ImageGrid；独立 cursor 是值状态，仍可完整传播。
         && state->cursorWorld == std::array<double, 3>{ 1.0, 2.0, 3.0 }
         && state->visibilityMask
-            == (VisFlags::Planes3D | VisFlags::Ruler | VisFlags::GrayImage)
+            == (VisFlags::Planes3D | VisFlags::GrayImage)
         && state->isAxesVisible
         && allStates.size() == 2
         && linkedState != allStates.end()
@@ -3439,8 +3440,7 @@ int GetViewFailCount()
         && std::abs(linkedState->spacing[2] - 1.0) < 1e-12
         && linkedState->cursorWorld
             == std::array<double, 3>{ 1.0, 2.0, 3.0 }
-        // 统一物理比例尺在各 View 默认启用；设置另一 View 不改变此默认位。
-        && linkedState->visibilityMask == (VisFlags::Crosshair | VisFlags::Ruler | VisFlags::GrayImage)
+        && linkedState->visibilityMask == (VisFlags::Crosshair | VisFlags::GrayImage)
         && !linkedState->isAxesVisible;
     failureCount += GetCaseResult(
         isStateReadBack,

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "App/AppTypes.h"
-#include "Render/Internal/RulerMetrics.h"
 #include "App/Services/DataCommitTypes.h"
 #include "Host/TrustedDataPort.h"
 #include "Data/VolumeTypes.h"
@@ -63,7 +62,6 @@ public:
 struct AppVisibilityUpdate final {
     std::optional<bool> isPlanes3DVisible;
     std::optional<bool> isCrosshairVisible;
-    std::optional<bool> isRulerVisible;
     std::optional<bool> isGrayImageVisible;
 };
 
@@ -90,7 +88,6 @@ struct AppViewUpdate final {
     std::optional<std::vector<GradientOpacityNode>> gradientOpacity;
     std::optional<bool> isDenoiseOn;
     std::optional<AppVisibilityUpdate> visibility;
-    std::optional<RulerParams> ruler;
     // 视图重置：除窗宽窗位回 Auto 外，把传递函数恢复为按当前数据计算的默认节点。
     bool resetTransfer = false;
     // 把 ISO 恢复为按当前数据自动推导的默认值；清除“用户显式阈值”来源。
@@ -122,8 +119,6 @@ struct AppViewState final {
     std::array<double, 3> cursorWorld{};
     AppCursorAxis cursorAxis = AppCursorAxis::Free;
     std::uint32_t visibilityMask = 0;
-    RulerParams ruler;
-    RulerState rulerState;
     // 当前 View 已提交 Strategy 使用的数据版本；允许 Host 诊断发布顺序，不暴露 Strategy 对象。
     DataRevisionRef dataRevision;
     DataBindingRevision bindingRevision = 0;
@@ -162,9 +157,6 @@ public:
         const AppViewState& state,
         std::uint64_t expectedRevision) = 0;
     virtual AppViewState GetViewState() const = 0;
-    // draw 完成阶段只读取有界标尺值，避免为标尺复制整组传输函数。
-    // 未提供标尺的内部 View 实现返回 NoData。
-    virtual RulerState GetRulerState() const { return {}; }
 };
 
 class AppFeaturePort {

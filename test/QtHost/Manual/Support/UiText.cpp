@@ -32,7 +32,7 @@ QString GetActionDescription(const QString& module, const QString& action)
     if (action == "ReleaseResult") return "取消长期保留；当前结果和仍被业务依赖的结果继续保留，其余旧结果可以回收。";
     if (action == "UnloadResult") return "卸载所选数据或结果。若当前显示、下游业务、读取任务或长期保留仍依赖它，将拒绝卸载。";
     if (action == "GraphInfo") return "读取所选发布修订的真实类型、来源和业务记录；该记录不修改数据。";
-    if (module == "View" && action == "Visibility") return "按辅助显示作用范围更新十字线、三维切片平面和标尺；所有视图会逐个接收请求，完成后回读实际状态。";
+    if (module == "View" && action == "Visibility") return "按辅助显示作用范围更新十字线、三维切片平面和切片灰度；所有视图会逐个接收请求，完成后回读实际状态。";
     static const QHash<QString, QString> descriptions{
         {"Data.Load", "加载路径指向的体数据。RAW 的尺寸、间距和方向须与文件相符；可直接拖入文件填路径。"},
         {"Crop.Box", "直接启用盒裁剪。拖动主三维中的盒面或控制点调整范围，松开后生成历史节点。"},
@@ -309,7 +309,7 @@ QString GetParameterText(const QString& key)
         {"reference", "名义参考与约束模板"}, {"mesh", "测量网格修订"}, {"recipe", "对齐方案"},
         {"initialPoses", "初始位姿矩阵列表"}, {"result", "业务结果修订"},
         {"imageIndex", "种子体素索引"}, {"origin", "原点"}, {"normal", "法向"}, {"thicknessMM", "厚度（mm）"},
-        {"colorNodes", "颜色节点"}, {"opacityNodes", "透明度节点"}, {"planes", "三维切片平面"}, {"crosshair", "十字线"}, {"ruler", "标尺"},
+        {"colorNodes", "颜色节点"}, {"opacityNodes", "透明度节点"}, {"planes", "三维切片平面"}, {"crosshair", "十字线"},
         {"setHigh", "零件集标识高位"}, {"setLow", "零件集标识低位"}, {"objectHigh", "零件标识高位"}, {"objectLow", "零件标识低位"}, {"resultRevision", "结果修订"},
         {"centerIndex", "截面中心索引"}, {"threshMin", "灰度下限"}, {"threshMax", "灰度上限"}, {"angularMin", "最小角度"}, {"ringWidth", "环宽"},
         {"strength", "校正强度"}, {"maxCorrection", "最大校正量"}, {"iterations", "迭代次数"}, {"factor", "扩散系数"}, {"slabDepth", "分块层数"},
@@ -355,7 +355,7 @@ QString GetParameterHelp(const QString& key)
         {"worldAxis", "分别填写旋转轴方向的 X、Y、Z 分量，不能全部为零。"},
         {"windowLevel", "分别填写窗宽和窗位；不勾选“指定”时不修改。"},
         {"transfer", "颜色节点逐行填写灰度及红、绿、蓝分量；透明度节点逐行填写灰度和透明度。"},
-        {"visibility", "分别指定是否修改三维切片平面、十字线和标尺，再设置启用状态。"},
+        {"visibility", "分别指定是否修改三维切片平面、十字线和切片灰度，再设置启用状态。"},
         {"indexBoxes", "每行定义一个索引盒，分别填写三个轴的最小与最大索引。"},
         {"extent", "分别填写各轴最小与最大索引；不勾选“指定”时不额外限制。"},
         {"target", "selected 表示当前选中零件；也可填零件目录返回的完整绑定对象。"},
@@ -510,7 +510,7 @@ QString GetParameterGroup(const QString& module, const QString& key)
     if (key == "diffusion") return "扩散校正";
     if (key == "filter" || key == "minVolumeMM3") return "孔隙筛选";
     if (key == "outputPath" || key == "outputDir" || key == "plyPath" || key == "count" || key.endsWith("RequestId")) return "导出与诊断";
-    if (QStringList{"palette", "range", "rangeMode", "displayStyle", "opacity", "opacityRange", "segments", "constantColor", "lowColor", "highColor", "belowColor", "aboveColor", "visibility", "isVisible", "axes", "viewId", "viewScope", "planes", "crosshair", "ruler", "windowLevel", "transfer", "hasLegend", "quality"}.contains(key)
+    if (QStringList{"palette", "range", "rangeMode", "displayStyle", "opacity", "opacityRange", "segments", "constantColor", "lowColor", "highColor", "belowColor", "aboveColor", "visibility", "isVisible", "axes", "viewId", "viewScope", "planes", "crosshair", "windowLevel", "transfer", "hasLegend", "quality"}.contains(key)
         || (key == "mode" && (module == "Wall" || module == "View" || module == "Gap")))
         return "显示设置";
     if (module == "Part" && QStringList{"name", "colorRGBA", "isSelected", "isReviewed"}.contains(key)) return "零件属性";

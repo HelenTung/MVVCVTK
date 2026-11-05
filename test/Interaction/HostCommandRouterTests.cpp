@@ -180,9 +180,10 @@ HostViewSetRequest BuildViewRequest()
     request.iso = 0.5;
     request.background = HostBackgroundColor{};
     request.windowLevel = HostWindowLevelParams{};
-    request.visibility = HostVisibilityParams{
-        true, false, true
-    };
+    HostVisibilityParams visibility;
+    visibility.isPlanes3DVisible = true;
+    visibility.isCrosshairVisible = false;
+    request.visibility = visibility;
     request.isAxesVisible = true;
     return request;
 }
@@ -288,7 +289,7 @@ void StartViewCases(int& failureCount)
     Fixture fixture;
     SetExpect(SendView(fixture, BuildViewRequest()),
         "全量合法 View 请求应被接收。", failureCount);
-    SetExpect(fixture.GetService()->GetViewSetCount() == 9
+    SetExpect(fixture.GetService()->GetViewSetCount() == 8
             && fixture.context->GetCameraStyleSetCount() == 1
             && fixture.context->GetAxesSetCount() == 1,
         "合法 View 请求应按完整字段一次提交。", failureCount);
@@ -308,9 +309,9 @@ void StartViewCases(int& failureCount)
             && fixture.GetService()->GetCursorWorld()
                 == std::array<double, 3>{ 4.0, 5.0, 6.0 }
             && fixture.GetService()->GetCursorAxis() == 2
-            && fixture.GetService()->GetVisibilitySetCount() == 3
+            && fixture.GetService()->GetVisibilitySetCount() == 2
             && fixture.GetService()->GetVisibilityMask()
-                == (VisFlags::Planes3D | VisFlags::Ruler)
+                == (VisFlags::Planes3D)
             && fixture.context->GetAxesVisible()
             && fixture.GetService()->GetDirtySetCount() == 1,
         "Session cursor 与 View 显隐/方向轴必须进入各自端口。",

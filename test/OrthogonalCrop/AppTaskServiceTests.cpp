@@ -3269,7 +3269,7 @@ void StartVisualConfigGetters(int& failureCount)
     const InteractionSource source{ "getter-test", "view" };
     AppViewUpdate update;
     AppVisibilityUpdate visibility;
-    visibility.isRulerVisible = false;
+    visibility.isCrosshairVisible = false;
     update.visibility = visibility;
     const bool isStateSet =
         ports.interaction.state->SetInteracting(source, true)
@@ -3277,7 +3277,7 @@ void StartVisualConfigGetters(int& failureCount)
     viewState = ports.app.view->GetViewState();
     SetExpect(isStateSet
             && viewState.isInteracting
-            && (viewState.visibilityMask & VisFlags::Ruler) == 0,
+            && (viewState.visibilityMask & VisFlags::Crosshair) == 0,
         "narrow state and view ports must mirror interaction visibility",
         failureCount);
     update = {};

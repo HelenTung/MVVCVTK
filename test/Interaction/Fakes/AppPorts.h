@@ -338,9 +338,6 @@ public:
             setVisibility(
                 update.visibility->isCrosshairVisible,
                 VisFlags::Crosshair);
-            setVisibility(
-                update.visibility->isRulerVisible,
-                VisFlags::Ruler);
         }
         // AppViewPort 自身的内部 dirty 不属于 Router 显式 RenderUpdatePort
         // 调用次数；测试只统计跨端口补帧（方向轴、相机复位）。

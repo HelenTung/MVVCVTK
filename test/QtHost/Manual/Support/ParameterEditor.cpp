@@ -176,7 +176,7 @@ QJsonValue Shape(const QString& key)
     if (key == "transfer") return QJsonObject{{"colorNodes", QJsonArray{}}, {"opacityNodes", QJsonArray{}}};
     if (key == "grayPair") return QJsonObject{{"sideA", QJsonArray{-1.0, 0.0}}, {"sideB", QJsonArray{1.0, 2.0}}};
     if (key == "slice") return QJsonObject{{"origin", QJsonArray{0,0,0}}, {"normal", QJsonArray{0,0,1}}, {"thicknessMM", 1.0}};
-    if (key == "axes" || (key.startsWith("is") && key.size() > 2 && key[2].isUpper()) || key == "planes" || key == "crosshair" || key == "ruler") return false;
+    if (key == "axes" || (key.startsWith("is") && key.size() > 2 && key[2].isUpper()) || key == "planes" || key == "crosshair") return false;
     if (key == "iso" || key == "threshold" || key == "absoluteIsoValue" || key == "backgroundMean" || key == "materialMean" || key == "materialThreshold"
         || key == "sampleSpacing" || key == "maxBoundaryError" || key == "maxDistance"
         || key == "lower" || key == "upper"

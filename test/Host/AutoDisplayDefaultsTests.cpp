@@ -4,6 +4,7 @@
 #include "App/AppStateEvents.h"
 #include "Data/DataConverters.h"
 #include "Data/DataManager.h"
+#include "Data/DataPayloads.h"
 #include "Host/LoadCommitCoordinator.h"
 #include "Render/Support/BaseVisualStrategy.h"
 #include "../../MVVCVTK/src/Data/Support/RobustScalarRangeEstimator.h"

@@ -82,18 +82,6 @@ set_target_properties(host_load_audit PROPERTIES
     OUTPUT_NAME HostLoadAudit PROJECT_LABEL HostLoadAudit FOLDER "MVVCVTK/test/Automation")
 vtk_module_autoinit(TARGETS host_load_audit MODULES ${MVVCVTK_VTK_TARGETS})
 
-add_executable(mvvcvtk_ruler_tests RulerTests.cpp RulerStateTests.cpp)
-target_link_libraries(mvvcvtk_ruler_tests PRIVATE
-    mvvcvtk_host_test_internal MVVCVTK::Host ${MVVCVTK_VTK_TARGETS})
-SetTargetDefaults(mvvcvtk_ruler_tests)
-set_target_properties(mvvcvtk_ruler_tests PROPERTIES
-    PROJECT_LABEL RulerTests FOLDER "MVVCVTK/test/Automation")
-vtk_module_autoinit(TARGETS mvvcvtk_ruler_tests MODULES ${MVVCVTK_VTK_TARGETS})
-foreach(ruler_case IN ITEMS metrics render host state)
-    add_test(NAME Ruler.${ruler_case} COMMAND mvvcvtk_ruler_tests ${ruler_case})
-    SetTestRuntime(Ruler.${ruler_case} mvvcvtk_ruler_tests)
-endforeach()
-
 add_executable(atomic_file_output_tests AtomicFileOutputTests.cpp "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Internal/AtomicFileOutput.cpp")
 target_link_libraries(atomic_file_output_tests PRIVATE mvvcvtk_host_test_internal)
 SetTargetDefaults(atomic_file_output_tests)
