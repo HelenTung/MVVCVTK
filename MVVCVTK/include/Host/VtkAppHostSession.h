@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Data/ImageReadTypes.h"
+#include "Data/RoiSourceTypes.h"
 #include "Data/RoiTypes.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/Types/HostSessionTypes.h"
@@ -105,6 +106,9 @@ public:
     RoiOperationResult SetRoiOperation(const RoiOperationRequest& request);
     std::vector<RoiDescriptor> GetRoiDescriptors(bool includeArchived = false);
     std::optional<RoiDescriptor> GetRoiDescriptor(const DataRevisionRef& ref);
+    // 只读来源查询：按 ROI 修订读取 definition.source 的数据图 provenance。
+    // 缺失 ROI、无 source 或无 provenance 时返回 Unknown/空，不报错、不改变会话状态。
+    RoiSourceInfo GetRoiSource(const DataRevisionRef& roiRef);
     // 纯值持久化契约；应用负责文件 I/O 和 sourceKey 到精确来源的可靠映射。
     // 元数据与分块载荷分离；恢复完成且未取消时一次发布。
     RoiArchiveReadResult GetRoiArchiveReader(const std::vector<RoiArchiveSelection>& selection);
