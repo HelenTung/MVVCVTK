@@ -12484,8 +12484,7 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
                  <<" enabled="<<(state.isEnabled?1:0)
                  <<" admission="<<static_cast<int>(admission.status)
                  <<" status="<<static_cast<int>(state.status)
-                 <<" target="<<x<<","<<y<<","<<z<<'
-';
+                 <<" target="<<x<<","<<y<<","<<z<<'\n';
         return enableAdmission.status==ModelRotationAdmissionStatus::Accepted
             && admission.status==ModelRotationAdmissionStatus::Accepted;
     };
