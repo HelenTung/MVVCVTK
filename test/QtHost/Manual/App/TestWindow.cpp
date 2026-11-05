@@ -12214,7 +12214,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
         scrollTo("roi-edit-target");
         if(!pickReference("roi-edit-target",GetRefText(created.revision))){fail("pick-failed-"+shape);return false;}
-        pump(1200);
+        // 集成后的编辑目标选择异步打开 Edit 会话；必须等草稿就绪再进控制点工具。
+        for(int wait=0;wait<40&&!hasDraft();++wait)pump(200);
+        if(!hasDraft()){fail("edit-session-not-open-"+shape);return false;}
+        pump(500);
         scrollTo("roi-tool");
         auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
         if(!tool||!tool->isVisible()){fail("control-point-tool-hidden-"+shape);return false;}
