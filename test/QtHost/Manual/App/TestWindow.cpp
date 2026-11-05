@@ -11740,21 +11740,22 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     };
     const auto dumpState = [&]() {
         panel->Observe();
-        pump(200);
+        pump(400);
         note("CROP STATE " + QString::fromUtf8(QJsonDocument(panel->GetObservedState()).toJson(QJsonDocument::Compact)));
         bool dumped = false;
-        // 结果目录是 resultCatalog；sceneNodes 是场景对象树，分别核对目录标识与场景项。
-        for (const auto& name : {QStringLiteral("resultCatalog"), QStringLiteral("sceneNodes")}) {
-            auto* widget = findChild<QTreeWidget*>(name);
-            if (!widget) continue;
-            dumped = true;
-            std::function<void(QTreeWidgetItem*, const QString&)> walk;
-            walk = [&](QTreeWidgetItem* item, const QString& prefix) {
-                if (!item) return;
-                note(QString("CROP TREE[%1] %2%3").arg(name, prefix, item->text(0)));
-                for (int index = 0; index < item->childCount(); ++index) walk(item->child(index), prefix + "  ");
-            };
-            for (int index = 0; index < widget->topLevelItemCount(); ++index) walk(widget->topLevelItem(index), "");
+        // 每个模块面板都有自己的结果目录树；遍历所有同名树，避免命中其它模块的空目录。
+        for (const auto& name : {QStringLiteral("resultCatalog"), QStringLiteral("sceneNodes"), QStringLiteral("workbenchObjects")}) {
+            const auto widgets = findChildren<QTreeWidget*>(name);
+            for (auto* widget : widgets) {
+                dumped = true;
+                std::function<void(QTreeWidgetItem*, const QString&)> walk;
+                walk = [&](QTreeWidgetItem* item, const QString& prefix) {
+                    if (!item) return;
+                    note(QString("CROP TREE[%1] %2%3").arg(name, prefix, item->text(0)));
+                    for (int index = 0; index < item->childCount(); ++index) walk(item->child(index), prefix + "  ");
+                };
+                for (int index = 0; index < widget->topLevelItemCount(); ++index) walk(widget->topLevelItem(index), "");
+            }
         }
         if (!dumped) note("CROP TREE missing");
     };
