@@ -1666,6 +1666,17 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     std::sort(active.begin(), active.end());
     active.erase(std::unique(active.begin(), active.end()), active.end());
     if (!m_host->SetActiveViews(active)) { RemoveContourPreview(); return false; }
+    // 轮廓 actor 已挂到切片渲染器；显式提交一次场景增量让 Host 立即重绘，
+    // 否则 SetActiveViews/SendWorkAvailable 不保证产生新帧。
+    FeatureSceneDelta delta;
+    delta.requestId = GetNextRequestId();
+    delta.priority = FeatureScenePriority::Scene;
+    delta.scope = FeatureSceneScope::RequiredAllViews;
+    delta.inputStamp = { source->data->self };
+    delta.viewIds = active;
+    delta.hasDisplayUpdate = true;
+    delta.inputs = { { "source-volume", source->data->self } };
+    if (!m_host->SendSceneDelta(std::move(delta))) { RemoveContourPreview(); return false; }
     (void)m_host->SendWorkAvailable();
     const auto finish = std::chrono::steady_clock::now();
     std::cout << "SURFACE_CONTOUR plane=" << static_cast<int>(view.role)
@@ -1697,10 +1708,22 @@ bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
     // 幂等：无预览（完整预览与轻量轮廓都没有）直接成功返回，正式显示与 state 保持原样。
     if (!hadPreview && !hadContour) return true;
     if (hadContour) {
+        std::vector<std::string> contourViews;
+        for (const auto& binding : m_contourBindings) contourViews.push_back(binding.viewId);
         RemoveContourPreview();
-        // 移除 actor 后主动触发一帧，确保旧轮廓从画面消失；不触碰正式显示。
-        if (m_host) {
-            (void)m_host->SetActiveViews(GetViewIds(m_activeViews));
+        // 移除 actor 后显式提交一次场景增量，确保旧轮廓从画面消失；不触碰正式显示。
+        if (m_host && !contourViews.empty()) {
+            FeatureSceneDelta delta;
+            delta.requestId = GetNextRequestId();
+            delta.priority = FeatureScenePriority::Scene;
+            delta.scope = FeatureSceneScope::RequiredAllViews;
+            delta.viewIds = std::move(contourViews);
+            delta.hasDisplayUpdate = true;
+            if (m_data) {
+                const auto primary = m_data->GetPrimaryImage();
+                if (primary && primary->data) delta.inputStamp = { primary->data->self };
+            }
+            (void)m_host->SendSceneDelta(std::move(delta));
             (void)m_host->SendWorkAvailable();
         }
     }
