@@ -19,5 +19,6 @@ using ParameterChoices = QVector<std::pair<QString, QString>>;
 ParameterChoices GetParameterChoices(const QString& module, const QString& key);
 QStringList GetBoundParameters(const QString& module, const QString& action);
 QString GetRoiErrorText(int error);
+QString GetRoiSourceKindText(int kind);
 QString GetFlowText(const QJsonObject& record,bool detailed=true);
 }

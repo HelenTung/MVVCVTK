@@ -1,5 +1,6 @@
 // 测试用途：为功能测试界面提供中文业务名称、操作和参数说明，并格式化业务流程日志。
 #include "UiText.h"
+#include "Data/RoiSourceTypes.h"
 #include "Data/RoiTypes.h"
 #include <QHash>
 #include <QJsonArray>
@@ -550,6 +551,19 @@ QString GetRoiErrorText(int error)
     case RoiError::DeadlineExceeded:return "区域操作超过截止时间";
     }
     return QString("未知区域错误（%1）").arg(error);
+}
+QString GetRoiSourceKindText(int kind)
+{
+    switch(static_cast<RoiSourceKind>(kind)){
+    case RoiSourceKind::Manual:return QStringLiteral("手动");
+    case RoiSourceKind::Crop:return QStringLiteral("裁切");
+    case RoiSourceKind::Surface:return QStringLiteral("表面");
+    case RoiSourceKind::Part:return QStringLiteral("零件");
+    case RoiSourceKind::Alignment:return QStringLiteral("配准/测量");
+    case RoiSourceKind::Gap:return QStringLiteral("孔隙");
+    case RoiSourceKind::Unknown:return QStringLiteral("未知");
+    }
+    return QStringLiteral("未知");
 }
 QString GetFlowText(const QJsonObject& record,bool detailed)
 {
