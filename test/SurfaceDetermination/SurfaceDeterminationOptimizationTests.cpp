@@ -1242,8 +1242,13 @@ void TestSeedScanParallelMatches(Checks& checks)
     const auto concurrent=build();
     bool same = serial.status==SurfaceSeedStatus::Succeeded && concurrent.status==serial.status
         && serial.points.size()==concurrent.points.size()
-        && serial.triangles.size()==concurrent.triangles.size()
-        && serial.audit.classifiedNodeCount==concurrent.audit.classifiedNodeCount;
+        && serial.triangles.size()==concurrent.triangles.size();
+    // 审计口径不同：串行无缓存路径逐格读值、不分类节点；并行扫描把整块标签分类计入。
+    const auto expectedClassified=static_cast<std::uint64_t>(depth)*width*height;
+    checks.Get(serial.audit.classifiedNodeCount==0,
+        "cache-off serial block scan does not classify nodes");
+    checks.Get(concurrent.audit.classifiedNodeCount==expectedClassified,
+        "parallel cache-off block scan classifies every node");
     for(std::size_t i=0;same && i<serial.triangles.size();++i)
         same = serial.triangles[i].vertices==concurrent.triangles[i].vertices;
     for(std::size_t i=0;same && i<serial.points.size();++i)
@@ -1251,7 +1256,7 @@ void TestSeedScanParallelMatches(Checks& checks)
     checks.Get(serial.audit.classificationCacheBytes==0 && concurrent.audit.classificationCacheBytes==0,
         "cache-off seed block scan runs without classification cache");
     checks.Get(same,
-        "cache-off seed block scan serial and parallel paths publish identical meshes and audit counts");
+        "cache-off seed block scan serial and parallel paths publish identical meshes");
     checks.Get(serial.audit.maxClassificationThreadsUsed<=1,
         "serial cache-off block scan reports at most one thread");
     const auto expectedMinimum=std::thread::hardware_concurrency()>=2?2U:1U;
