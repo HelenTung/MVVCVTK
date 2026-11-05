@@ -12509,8 +12509,7 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
                         std::cout<<"POSE_PROP actor="<<prop->GetClassName()
                                  <<" tx="<<prop3D->GetUserMatrix()->GetElement(0,3)
                                  <<" ty="<<prop3D->GetUserMatrix()->GetElement(1,3)
-                                 <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'
-';
+                                 <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'\n';
                 }
             }
             if(renderer&&renderer->GetVolumes()){
@@ -12521,8 +12520,7 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
                         std::cout<<"POSE_PROP volume="<<volume->GetClassName()
                                  <<" tx="<<prop3D->GetUserMatrix()->GetElement(0,3)
                                  <<" ty="<<prop3D->GetUserMatrix()->GetElement(1,3)
-                                 <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'
-';
+                                 <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'\n';
                 }
             }
         }
