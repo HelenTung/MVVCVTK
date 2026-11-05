@@ -25,6 +25,8 @@ class QPlainTextEdit;
 class QPushButton;
 class QScrollArea;
 class QToolButton;
+class QTimer;
+class QHideEvent;
 class QVBoxLayout;
 class QButtonGroup;
 class QHBoxLayout;
@@ -203,6 +205,7 @@ public:
     void InsertHeaderWidget(QWidget* widget);
 protected:
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     // 面板宽度变化后按新的可用宽度重排 ROI 的流式按钮行。
     void resizeEvent(QResizeEvent* event) override;
@@ -360,6 +363,20 @@ private:
     // 预览的 Start/AppendExact 在视图收口期间同样会被拒绝；自动重试并阻止重复点击。
     bool m_cropPreviewing = false;
     bool m_cropWarmed = false;
+    // 勾选即进入：用户勾选形状/保留方式后自动预览；取消勾选退出并清理本次未确认预览。
+    bool m_cropEntered = false;
+    bool m_cropHasPublishedBase = false;
+    // 本次未确认预览节点与追加父节点（Root/Applied）。
+    QString m_cropPreviewNode;
+    QString m_cropParentNode;
+    // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
+    bool m_cropCancelRequested = false;
+    QTimer* m_cropAutoTimer = nullptr;
+    void ScheduleCropPreview();
+    void OnCropAutoPreview();
+    void CancelCropPreview();
+    void ResetCropTracking();
+    bool CropInputsReady() const;
     // 预热完成前到来的预览点击只排队一次，预热成功或放弃后立即放行。
     bool m_cropPreviewWarmPending = false;
     // 预热建立裁切文档前预览按钮保持禁用，避免用户（或基准）在应用尚未就绪时

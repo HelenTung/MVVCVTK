@@ -141,13 +141,22 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         }
         children.append(Node("crop-documents","裁剪文档",QString::number(documents.size()),{"CreateDocument","CloseDocument"},{},documents));
         QJsonArray history;const auto prefix="crop-history:"+s["documentId"].toString()+":";
+        // 结果记录归属于产生它的裁切节点：有已发布结果的节点是确认节点，
+        // 当前节点尚无结果时是预览节点。两者用文本/状态区分，不新增节点类型。
+        QSet<QString> publishedNodes;
+        for(const auto value:s["results"].toArray())publishedNodes.insert(value.toObject()["node"].toString());
         for(const auto value:s["nodes"].toArray()) {
             const auto item=value.toObject();const auto id=item["nodeId"].toString();const auto parent=item["parentNodeId"].toString();
             const bool root=parent=="0",current=id==s["appliedHead"].toString();
+            const bool confirmed=!root&&publishedNodes.contains(id);
             QStringList nodeActions{"Node","BuildResult","PruneDescendants","PruneOutsidePaths"};
             if(!root)nodeActions.append("PruneSubtree");
             QJsonObject patches;for(const auto& action:nodeActions)patches[action]=QJsonObject{{"nodeId",id}};
-            auto node=Node(prefix+id,root?"原始状态":"裁剪节点 "+id,current?"当前节点":"历史分支",nodeActions,patches);
+            const auto title=root?QString("原始状态")
+                :confirmed?QString("确认节点 ")+id:current?QString("预览节点 ")+id:QString("裁剪节点 ")+id;
+            const auto status=root?(current?QString("当前节点"):QString("原始状态"))
+                :confirmed?QString("确认节点 · 已发布"):current?QString("预览节点 · 未确认"):QString("历史分支");
+            auto node=Node(prefix+id,title,status,nodeActions,patches);
             node["parents"]=root?QJsonArray{}:QJsonArray{prefix+parent};node["current"]=current;
             node["pending"]=current&&id!=s["renderedHead"].toString();
             node["description"]="节点和父关系保持不变；从历史节点继续编辑会形成独立分支。";

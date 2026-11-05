@@ -11982,5 +11982,260 @@ void TestWindow::RunRoiSourceMatrix(const QString& outputDir)
     std::cout.flush();
     std::exit(failures ? 1 : 0);
 }
+
+void TestWindow::RunCropCheckMatrix(const QString& outputDir)
+{
+    QDir root(outputDir);
+    QDir().mkpath(root.path());
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto note = [](const QString& text) {
+        std::cout << text.toStdString() << '\n';
+        std::cout.flush();
+    };
+    const auto waitUntil = [&](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(100);
+        }
+        return predicate();
+    };
+    auto* panel = GetModule("Crop");
+    if (!panel) { note("CROP CASE name=setup phase=none"); note("CROP EXIT code=2"); return; }
+    // 用顶栏真实导航切页：对象目录跟随当前模块，ShowPage 只切参数页不切换目录。
+    const auto navigate = [&](const QString& modeObject, const QString& navObject) {
+        auto* button = findChild<QToolButton*>(modeObject);
+        if (!button) { note("NAV missing button " + modeObject); return false; }
+        auto* menu = button->menu();
+        if (!menu) { button->click(); pump(800); return true; }
+        QAction* action = nullptr;
+        for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
+        if (!action) { note("NAV missing action " + navObject); return false; }
+        const QPoint center = button->mapToGlobal(button->rect().center());
+        QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
+            button->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+        QTimer::singleShot(300, this, [menu, action] {
+            if (!menu->isVisible()) { action->trigger(); return; }
+            const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+            QWidget* hit = menu->childAt(menu->mapFromGlobal(global));
+            QWidget* receiver = hit ? hit : menu;
+            QMouseEvent pressEvent(QEvent::MouseButtonPress, receiver->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &pressEvent);
+            QMouseEvent releaseEvent(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &releaseEvent);
+        });
+        pump(1200);
+        if (menu->isVisible()) menu->hide();
+        pump(800);
+        return true;
+    };
+    navigate("mode-Roi", "nav-Crop");
+    pump(700);
+    const auto state = [&]() { panel->Observe(); return panel->GetObservedState(); };
+    const auto mark = [&](const QString& caseName, const QString& phase) {
+        note(QString("CROP CASE name=%1 phase=%2").arg(caseName, phase));
+    };
+    const auto dumpState = [&]() {
+        panel->Observe();
+        pump(400);
+        note("CROP STATE " + QString::fromUtf8(QJsonDocument(panel->GetObservedState()).toJson(QJsonDocument::Compact)));
+        bool dumped = false;
+        // 每个模块面板都有自己的结果目录树；遍历所有同名树，避免命中其它模块的空目录。
+        for (const auto& name : {QStringLiteral("resultCatalog"), QStringLiteral("sceneNodes"), QStringLiteral("workbenchObjects")}) {
+            const auto widgets = findChildren<QTreeWidget*>(name);
+            for (auto* widget : widgets) {
+                dumped = true;
+                std::function<void(QTreeWidgetItem*, const QString&)> walk;
+                walk = [&](QTreeWidgetItem* item, const QString& prefix) {
+                    if (!item) return;
+                    note(QString("CROP TREE[%1] %2%3").arg(name, prefix, item->text(0)));
+                    for (int index = 0; index < item->childCount(); ++index) walk(item->child(index), prefix + "  ");
+                };
+                for (int index = 0; index < widget->topLevelItemCount(); ++index) walk(widget->topLevelItem(index), "");
+            }
+        }
+        if (!dumped) note("CROP TREE missing");
+    };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        const auto path = root.filePath(name + ".png");
+        note(QString("CROP SHOT path=%1 saved=%2").arg(path).arg(grab().save(path) ? 1 : 0));
+    };
+    const auto button = [&](const QString& name) { return findChild<QAbstractButton*>(name); };
+    const auto checked = [&](const QString& name) {
+        auto* target = button(name);
+        return target && target->isChecked();
+    };
+    const auto checkedShape = [&]() -> QString {
+        for (const auto& shape : {QStringLiteral("Box"), QStringLiteral("Plane"), QStringLiteral("Sphere"), QStringLiteral("Cylinder")})
+            if (checked("crop-shape-" + shape)) return shape;
+        return {};
+    };
+    const auto click = [&](const QString& name) {
+        auto* target = button(name);
+        if (!target) { note(QString("CROP CLICK name=%1 found=0").arg(name)); return false; }
+        target->click();
+        pump(250);
+        note(QString("CROP CLICK name=%1 checked=%2 enabled=%3")
+            .arg(name).arg(target->isChecked() ? 1 : 0).arg(target->isEnabled() ? 1 : 0));
+        return true;
+    };
+    int failures = 0;
+    // 预览就绪：必须读到本次期望的形状/保留方式（避免 prune 后的过期状态提前放行），
+    // 且历史与画面头一致、无进行中请求。
+    const auto previewSettled = [&](const QString& shape, int removal) {
+        const auto value = state();
+        const auto operation = value["appliedOperation"].toObject();
+        return !operation.isEmpty()
+            && (shape.isEmpty() || operation["shape"].toString() == shape)
+            && (removal < 0 || operation["removalMode"].toInt() == removal)
+            && value["hasCurrentPreview"].toBool()
+            && value["appliedHead"].toString() == value["renderedHead"].toString()
+            && !value["isBusy"].toBool();
+    };
+    const auto waitPreview = [&](const QString& label, const QString& shape = QStringLiteral("Cylinder"), int removal = 1) {
+        if (waitUntil([&]() { return previewSettled(shape, removal); }, 600000)) return true;
+        ++failures;
+        note(QString("CROP WAIT name=%1 result=timeout").arg(label));
+        return false;
+    };
+    // 回到 Root：Keep/Remove 两方向分别从源路径验证，避免累计历史互相抵消。
+    const auto resetToRoot = [&]() {
+        if (panel) panel->SendAction("ResetPreview", QJsonObject{});
+        waitUntil([&]() {
+            const auto value = state();
+            QString root;
+            for (const auto& node : value["nodes"].toArray()) {
+                const auto object = node.toObject();
+                if (object["parentNodeId"].toString() == "0") root = object["nodeId"].toString();
+            }
+            return !root.isEmpty() && value["appliedHead"].toString() == root
+                && value["renderedHead"].toString() == root;
+        }, 120000);
+        pump(300);
+    };
+    // 默认勾选 Box + KeepInside；进页不自动预览。
+    if (!checked("crop-shape-Box")) click("crop-shape-Box");
+    if (!checked("crop-keep-KeepInside")) click("crop-keep-KeepInside");
+    pump(300);
+    mark("baseline", "none");
+    dumpState();
+    // 默认半径/高度覆盖整个体数据，RemoveInside 会合法地删空；改用体数据内部的安全圆柱。
+    if (auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"))) {
+        if (const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+            const double sx = (input->dims[0] - 1) * input->spacing[0];
+            const double sy = (input->dims[1] - 1) * input->spacing[1];
+            const double sz = (input->dims[2] - 1) * input->spacing[2];
+            page->SetFieldText("crop-radius", QString::number(std::min({sx, sy, sz}) * 0.15, 'g', 8));
+            page->SetFieldText("crop-height", QString::number(sz * 0.4, 'g', 8));
+        }
+    }
+    // 勾选即进入：切到 Cylinder 触发自动 Start+AppendExact。
+    mark("enter", "enter");
+    click("crop-shape-Cylinder");
+    waitPreview("enter", "Cylinder", 1);
+    dumpState();
+    shot("enter-cylinder");
+    // 圆柱两方向：RemoveInside / KeepInside；预览后确认，形成确认节点。
+    mark("remove", "remove");
+    click("crop-keep-RemoveInside");
+    waitPreview("remove", "Cylinder", 2);
+    dumpState();
+    shot("remove-inside");
+    mark("remove-confirmed", "remove");
+    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
+    if (!waitUntil([&]() {
+        auto* save = findChild<QPushButton*>("crop-save-roi");
+        return save && save->isEnabled();
+    }, 900000)) ++failures;
+    dumpState();
+    shot("remove-confirmed");
+    resetToRoot();
+    mark("keep", "keep");
+    click("crop-keep-KeepInside");
+    waitPreview("keep", "Cylinder", 1);
+    dumpState();
+    shot("keep-inside");
+    mark("keep-confirmed", "keep");
+    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
+    if (!waitUntil([&]() {
+        auto* save = findChild<QPushButton*>("crop-save-roi");
+        return save && save->isEnabled();
+    }, 900000)) ++failures;
+    dumpState();
+    shot("keep-confirmed");
+    // 增量：确认后换形状继续，必须在上一次已应用节点上追加，不能清空已有结果。
+    mark("increment", "increment");
+    const auto confirmedHead = state()["appliedHead"].toString();
+    if (auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"))) {
+        if (auto* radius = findChild<QLineEdit*>("crop-radius")) {
+            page->SetFieldText("crop-radius", QString::number(radius->text().toDouble() * 0.8, 'g', 8));
+        }
+    }
+    click("crop-shape-Sphere");
+    waitPreview("increment", "Sphere", 1);
+    dumpState();
+    {
+        const auto value = state();
+        const auto head = value["appliedHead"].toString();
+        QString parent;
+        for (const auto& node : value["nodes"].toArray()) {
+            const auto object = node.toObject();
+            if (object["nodeId"].toString() == head) parent = object["parentNodeId"].toString();
+        }
+        const bool ok = parent == confirmedHead;
+        if (!ok) ++failures;
+        note(QString("CROP CHECK name=increment previousHead=%1 head=%2 parentOfHead=%3 ok=%4")
+            .arg(confirmedHead, head, parent).arg(ok ? 1 : 0));
+    }
+    // A→B 切换：增量用例已切到 Sphere，先切 Cylinder 再切回 Sphere。
+    mark("switch-cylinder", "switch");
+    click("crop-shape-Cylinder");
+    waitPreview("switch-cylinder", "Cylinder", 1);
+    dumpState();
+    mark("switch-sphere", "switch");
+    click("crop-shape-Sphere");
+    waitPreview("switch-sphere", "Sphere", 1);
+    dumpState();
+    // 取消勾选与重复进出 3 次；取消后必须无预览节点/pending。
+    for (int index = 0; index < 3; ++index) {
+        const auto shape = checkedShape();
+        mark(QString("cancel-%1").arg(index + 1), "cancel");
+        click("crop-shape-" + shape);
+        if (!waitUntil([&]() { const auto value = state(); return !value["isActive"].toBool(); }, 120000)) {
+            ++failures;
+            note(QString("CROP WAIT name=cancel-%1 result=timeout").arg(index + 1));
+        }
+        pump(300);
+        dumpState();
+        shot(QString("cancel-%1").arg(index + 1));
+        mark(QString("repeat-%1").arg(index + 1), "repeat");
+        click("crop-shape-" + shape);
+        waitPreview(QString("repeat-%1").arg(index + 1), shape, 1);
+        dumpState();
+    }
+    // 切页再回：离开裁切页应结束工具并清理未确认预览。
+    mark("page-roi", "page");
+    navigate("mode-Roi", "nav-Roi");
+    pump(700);
+    dumpState();
+    mark("page-crop", "page");
+    navigate("mode-Roi", "nav-Crop");
+    pump(700);
+    dumpState();
+    note(QString("CROP FAILURES n=%1").arg(failures));
+    note(QString("CROP EXIT code=%1").arg(failures ? 1 : 0));
+}
+}
 }
 

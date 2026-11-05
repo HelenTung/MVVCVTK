@@ -192,6 +192,11 @@ QToolButton[uiMode="true"]:checked QLabel { background: transparent; color: #fff
 QToolButton[uiMode="true"]:disabled {
     background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
 }
+/* 可取消互斥勾选：勾选框外观与右侧文字保持同一基调，选中只改文字色。 */
+QCheckBox[uiCheck="true"] { spacing: 6px; padding: 2px 6px; color: @text; }
+QCheckBox[uiCheck="true"]:hover { color: @primary; }
+QCheckBox[uiCheck="true"]:checked { color: @primary; }
+QCheckBox[uiCheck="true"]:disabled { color: @disabledText; }
 /* 顶栏一级按钮：QToolButton[uiMode] + 子 QLabel 统一字体/绘制路径；状态只改底色。 */
 QToolButton[uiMode="true"] QLabel#topBarButtonText { color: @text; background: transparent; }
 QToolButton[uiMode="true"]:checked QLabel#topBarButtonText,
