@@ -12315,17 +12315,32 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
             scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
             scrollTo("roi-edit-target");
             if(pickReference("roi-edit-target",GetRefText(created->revision))){
-                pump(1200);scrollTo("roi-tool");
-                if(auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint")){
-                    tool->click();pump(700);
-                    const auto point=controlPoint(primitive);
-                    if(point){const auto start=projectSourcePoint(*point,0);dragInView(viewWidget(0),start,start+QPoint(20,0),4,"cancel");}
+                for(int wait=0;wait<40&&!hasDraft();++wait)pump(200);
+                if(!hasDraft()){
+                    fail("cancel-edit-session-not-open");
+                }else{
+                    pump(500);scrollTo("roi-tool");
+                    const auto observedBefore=observed();
+                    bool dragged=false;
+                    if(auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint")){
+                        tool->click();pump(700);
+                        const auto point=controlPoint(primitive);
+                        if(point){
+                            const auto start=projectSourcePoint(*point,0);
+                            dragInView(viewWidget(0),start,start+QPoint(20,0),4,"cancel");
+                            pump(300);
+                            dragged=observed().value("draftGeometry").toObject()
+                                !=observedBefore.value("draftGeometry").toObject();
+                        }
+                    }
+                    // 取消前必须已真实改变草稿，否则“取消未改几何”是空过断言。
+                    if(!dragged)fail("cancel-drag-no-change");
+                    auto* cancel=moduleButton("Cancel");
+                    if(cancel){clickWidget(cancel);pump(900);}else fail("cancel-button-missing");
+                    const auto after=findRoiByEntity(entity);
+                    if(!after||changed(primitive,after->definition.nodes.front().primitive))fail("cancel-changed-geometry");
+                    else note(QString("PASS cancel unchanged dragged=%1").arg(dragged?1:0));
                 }
-                auto* cancel=moduleButton("Cancel");
-                if(cancel){clickWidget(cancel);pump(900);}else fail("cancel-button-missing");
-                const auto after=findRoiByEntity(entity);
-                if(!after||changed(primitive,after->definition.nodes.front().primitive))fail("cancel-changed-geometry");
-                else note("PASS cancel unchanged");
             }else fail("cancel-pick-failed");
         }
     }
