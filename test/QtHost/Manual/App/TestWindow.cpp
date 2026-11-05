@@ -12475,10 +12475,10 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
     const auto poseB=readPose();
     if(!ActivateRuntime("default",&error)){fail("姿态测试切回 A 失败："+error);return;}
     const auto poseAAgain=readPose();
-    const auto near=[&](double a,double b){return std::abs(a-b)<1e-6;};
-    const bool pass=poseSet&&near(poseA[3],5)&&near(poseA[7],-3)&&near(poseA[11],2)
-        &&near(poseB[3],0)&&near(poseB[7],0)&&near(poseB[11],0)
-        &&near(poseAAgain[3],5)&&near(poseAAgain[7],-3)&&near(poseAAgain[11],2);
+    const auto isNear=[&](double a,double b){return std::abs(a-b)<1e-6;};
+    const bool pass=poseSet&&isNear(poseA[3],5)&&isNear(poseA[7],-3)&&isNear(poseA[11],2)
+        &&isNear(poseB[3],0)&&isNear(poseB[7],0)&&isNear(poseB[11],0)
+        &&isNear(poseAAgain[3],5)&&isNear(poseAAgain[7],-3)&&isNear(poseAAgain[11],2);
     out<<"pose_result,"<<(pass?1:0)<<",A="<<poseA[3]<<','<<poseA[7]<<','<<poseA[11]
        <<",B="<<poseB[3]<<','<<poseB[7]<<','<<poseB[11]
        <<",A2="<<poseAAgain[3]<<','<<poseAAgain[7]<<','<<poseAAgain[11]<<'\n';
