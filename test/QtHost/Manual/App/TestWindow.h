@@ -152,6 +152,13 @@ public:
     void CaptureDisplayModeShots(const QString& directory);
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     void VerifySurfaceMode(const QString& directory);
+    // 测试钩子：跨页矩阵、预览/正式优先级、相机接口三态帧时间与 actor 稳定性。
+    void RunSurfaceLifecycleBench(const QString& directory);
+    // 47 提供的相机接口拖拽钩子：逐帧 Azimuth/Elevation + Render，EndEvent 统计帧间隔。
+    void RunCameraDragBench(const QString& outputDir, const QString& mode, int frames,
+        const QString& label = QString());
+    QString GetObjectTreeDump() const;
+    bool IsSurfacePreviewShown() const { return GetRuntime().surfacePreviewDisplayed; }
     // 测试钩子：直接对切片视图下发灰度显隐，用于定位链路问题。
     void ProbeGrayVisibility();
     // 测试钩子：在 3D 视图注入旋转拖动并统计帧间隔 P95。
@@ -209,6 +216,8 @@ private:
     void LeaveModeSession(const QString& pageId);
     // 当前切片平面/游标变化时重算 contour 预览。
     void MaybeRequestContourForSliceChange();
+    // 预览是否可用时同步页脚 ROI 按钮显隐。
+    void UpdateSurfacePreviewRoiButton();
     void ConnectSurfacePreviewInputs();
     void RequestSurfacePreview();
     void SendSurfacePreview();

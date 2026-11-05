@@ -41,6 +41,10 @@ public:
         GetSurfaceSnapshot(DataRevisionRef revision) const;
     std::shared_ptr<const SurfaceGenerationSnapshot>
         GetPreviewSnapshot() const;
+    // 测试/宿主查询：当前是否有 contour-only 预览（不进数据图、不产生结果）。
+    bool GetHasContourPreview() const;
+    // 当前轮廓的三维包围盒（xmin,xmax,ymin,ymax,zmin,zmax）；无轮廓时为零。
+    std::array<double, 6> GetContourPreviewBounds() const;
     SurfacePointDiagnostic GetPointDiagnostic(DataRevisionRef generation, std::uint64_t pointIndex) const;
     SurfaceRestoreState GetResultValidity(DataRevisionRef generation) const;
 

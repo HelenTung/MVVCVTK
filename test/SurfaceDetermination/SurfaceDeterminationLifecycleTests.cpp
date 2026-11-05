@@ -1107,6 +1107,57 @@ void TestCompletionCapacity(Checks& checks)
 }
 
 
+void TestPreviewClearDuringFormalBusy(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "busy clear fixture attaches");
+    std::optional<SurfaceDeterminationResult> previewDone;
+    auto preview = GetStartRequest();
+    preview.start->purpose = SurfaceTaskPurpose::Preview;
+    checks.Get(feature.SendRequest(preview, [&](auto result) { previewDone = std::move(result); }).status
+        == SurfaceAdmissionStatus::Accepted && WaitUntil(feature, [&] { return previewDone.has_value(); })
+        && feature.GetPreviewSnapshot() != nullptr, "busy clear preview baseline is displayed");
+    std::optional<SurfaceDeterminationResult> formalDone;
+    checks.Get(feature.SendRequest(GetStartRequest(), [&](auto result) { formalDone = std::move(result); }).status
+        == SurfaceAdmissionStatus::Accepted, "formal request starts and owns the busy gate");
+    SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
+    checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
+        && feature.GetPreviewSnapshot() == nullptr,
+        "clearing preview is admitted ahead of the formal busy gate");
+    checks.Get(WaitUntil(feature, [&] { return formalDone.has_value(); })
+        && formalDone->isPublished && feature.GetSurfaceSnapshot() != nullptr,
+        "formal result still publishes after preview is cleared during busy");
+    checks.Get(feature.DetachHost(), "busy clear fixture detaches");
+}
+
+void TestContourVisibilityPriority(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "contour priority fixture attaches");
+    std::optional<SurfaceDeterminationResult> formal;
+    checks.Get(feature.SendRequest(GetStartRequest(), [&](auto result) { formal = std::move(result); }).status
+        == SurfaceAdmissionStatus::Accepted && WaitUntil(feature, [&] { return formal.has_value(); })
+        && formal->isPublished, "contour priority formal baseline publishes");
+    SurfaceDeterminationRequest hide; hide = SurfaceVisibilityRequest{ false, std::nullopt, std::nullopt };
+    checks.Get(feature.SendRequest(hide).status == SurfaceAdmissionStatus::Accepted,
+        "formal display can be hidden before contour preview");
+    SurfaceContourPreviewRequest contour;
+    contour.source = host.data->GetPrimaryImage()->data->self;
+    contour.iso = 500.0;
+    contour.planeRole = HostRenderViewRole::TopDownSlice;
+    contour.cursorWorld = { 15.5, 15.5, 15.5 };
+    checks.Get(feature.SendRequest(contour).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(feature, [&] { return feature.GetHasContourPreview(); }),
+        "contour appears while formal display is hidden");
+    SurfaceDeterminationRequest show; show = SurfaceVisibilityRequest{ true, std::nullopt, std::nullopt };
+    checks.Get(feature.SendRequest(show).status == SurfaceAdmissionStatus::Accepted
+        && !feature.GetHasContourPreview() && feature.GetSurfaceSnapshot() != nullptr,
+        "re-enabling formal display removes contour and keeps formal result");
+    checks.Get(feature.DetachHost(), "contour priority fixture detaches");
+}
+
 void TestContourPreviewLifecycle(Checks& checks)
 {
     TestHost host(BuildSphere());
@@ -1130,6 +1181,7 @@ void TestContourPreviewLifecycle(Checks& checks)
     SurfaceContourPreviewRequest switchPlane = request;
     switchPlane.planeRole = HostRenderViewRole::FrontBackSlice;
     checks.Get(feature.SendRequest(switchPlane).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(feature, [&] { return feature.GetHasContourPreview(); })
         && host.views->sliceOverlay->overlays.size() == 1,
         "switching contour plane replaces the previous plane instead of accumulating overlays");
     SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
@@ -1156,12 +1208,15 @@ void TestContourLatency(Checks& checks)
         request.iso = 500.0;
         request.planeRole = HostRenderViewRole::TopDownSlice;
         request.cursorWorld = { 15.5, 15.5, static_cast<double>(index % 2) };
+        SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
+        (void)feature.SendRequest(clear);
         const auto started = std::chrono::steady_clock::now();
         const auto admission = feature.SendRequest(request);
+        const bool attached = WaitUntil(feature, [&] { return feature.GetHasContourPreview(); });
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
-        checks.Get(admission.status == SurfaceAdmissionStatus::Accepted,
-            "contour latency request is accepted");
+        checks.Get(admission.status == SurfaceAdmissionStatus::Accepted && attached,
+            "contour latency request is accepted and attached");
         times.push_back(elapsed);
     }
     std::sort(times.begin(), times.end());
@@ -1554,6 +1609,8 @@ int GetSurfaceLifecycleFailCount()
     TestCommitObserverReentry(checks);
     TestCompletionCapacity(checks);
     TestContourPreviewLifecycle(checks);
+    TestContourVisibilityPriority(checks);
+    TestPreviewClearDuringFormalBusy(checks);
     TestContourLatency(checks);
     TestPurposeIsolation(checks);
     TestExplicitScopesAndHistory(checks);

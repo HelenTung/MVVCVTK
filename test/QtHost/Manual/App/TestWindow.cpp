@@ -108,6 +108,7 @@
 #include <vtkProp3D.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
+#include <vtkCallbackCommand.h>
 #include <vtkVolume.h>
 #include <vtkRendererCollection.h>
 #include <vtkVolume.h>
@@ -2276,6 +2277,17 @@ void TestWindow::MaybeRequestContourForSliceChange()
     GetRuntime().surfaceContourCursorValid = true;
     if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->start();
 }
+void TestWindow::UpdateSurfacePreviewRoiButton()
+{
+    auto* page = GetRuntime().pageById.value(QStringLiteral("surface"), nullptr);
+    if (!page) return;
+    auto* button = page->findChild<QAbstractButton*>(QStringLiteral("surface-preview-roi"));
+    if (!button) return;
+    bool available = GetRuntime().surfacePreviewDisplayed;
+    if (auto* surface = GetModule(QStringLiteral("Surface")))
+        available = available || surface->GetObservedState().value(QStringLiteral("hasPreview")).toBool();
+    button->setVisible(available);
+}
 void TestWindow::ConnectSurfacePreviewInputs()
 {
     if (GetRuntime().surfacePreviewInputsConnected) return;
@@ -2453,6 +2465,7 @@ void TestWindow::SendSurfacePreview()
             if (status == QStringLiteral("Succeeded")
                 || status == QStringLiteral("SucceededWithDisplayFailure"))
                 GetRuntime().surfacePreviewDisplayed = true;
+            UpdateSurfacePreviewRoiButton();
             if (GetRuntime().surfacePreviewStopping) return;
             if (!GetRuntime().surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
             if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
@@ -2498,6 +2511,7 @@ void TestWindow::ClearSurfacePreviewDisplay()
     GetRuntime().surfacePreviewBusy = false;
     GetRuntime().surfacePreviewStopping = false;
     GetRuntime().surfacePreviewRequestId = 0;
+    UpdateSurfacePreviewRoiButton();
 }
 bool TestWindow::SurfaceFormalDisplayEnabled() const
 {
@@ -2531,29 +2545,40 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
     const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
         GetTestFeature("surface-determination"));
     const auto snapshot = feature ? feature->GetPreviewSnapshot() : nullptr;
-    if (!snapshot || !snapshot->points || snapshot->points->empty()) {
+    const bool hasContour = feature && feature->GetHasContourPreview();
+    if ((!snapshot || !snapshot->points || snapshot->points->empty()) && !hasContour) {
         std::cout << "ROI_FROM_PREVIEW ok=0 reason=no-preview preview=" << previewId.toStdString() << '\n';
         ShowMessage(QStringLiteral("当前没有可用的表面预览。"));
         return;
     }
     // 预览点保存模型坐标，与 ROI 同一坐标空间；直接取其包围盒作为 Box 区域。
+    // contour 预览没有完整表面点集，使用其单平面等值线的三维包围盒，厚度方向给极小正值。
     double low[3] = {std::numeric_limits<double>::max(), std::numeric_limits<double>::max(),
         std::numeric_limits<double>::max()};
     double high[3] = {std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest(),
         std::numeric_limits<double>::lowest()};
     bool any = false;
-    for (std::size_t offset = 0; offset < snapshot->points->GetCount();) {
-        const auto chunk = snapshot->points->GetChunk(offset, 65536);
-        if (chunk.values.empty()) break;
-        for (const auto& point : chunk.values) {
-            for (int axis = 0; axis < 3; ++axis) {
-                low[axis] = std::min(low[axis], point.positionModel[axis]);
-                high[axis] = std::max(high[axis], point.positionModel[axis]);
+    if (snapshot && snapshot->points && !snapshot->points->empty()) {
+        for (std::size_t offset = 0; offset < snapshot->points->GetCount();) {
+            const auto chunk = snapshot->points->GetChunk(offset, 65536);
+            if (chunk.values.empty()) break;
+            for (const auto& point : chunk.values) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    low[axis] = std::min(low[axis], point.positionModel[axis]);
+                    high[axis] = std::max(high[axis], point.positionModel[axis]);
+                }
+                any = true;
             }
-            any = true;
+            if (chunk.nextOffset <= offset) break;
+            offset = chunk.nextOffset;
         }
-        if (chunk.nextOffset <= offset) break;
-        offset = chunk.nextOffset;
+    } else if (hasContour) {
+        const auto bounds = feature->GetContourPreviewBounds();
+        for (int axis = 0; axis < 3; ++axis) {
+            low[axis] = bounds[axis * 2];
+            high[axis] = bounds[axis * 2 + 1];
+        }
+        any = std::isfinite(low[0]) && std::isfinite(high[0]);
     }
     if (!any) {
         std::cout << "ROI_FROM_PREVIEW ok=0 reason=empty-points preview=" << previewId.toStdString() << '\n';
@@ -2988,6 +3013,292 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     }
     std::cout << "SURFACEMODE result cleared_on_switch=" << (clearedOnSwitch ? 1 : 0)
               << " preview_requests=" << GetRuntime().surfacePreviewSendCount << '\n';
+}
+void TestWindow::RunCameraDragBench(const QString& outputDir, const QString& mode, int frames, const QString& label)
+{
+    const QString dragLabel = label.isEmpty() ? mode : label;
+    if (m_views.empty() || !m_views[0].window) return;
+    auto* renderWindow = m_views[0].window.GetPointer();
+    auto* renderers = renderWindow->GetRenderers();
+    auto* renderer = renderers ? renderers->GetFirstRenderer() : nullptr;
+    auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+    if (!camera) return;
+    if (auto* viewPanel = GetModule("View")) {
+        auto params = viewPanel->GetActionParameters("Set");
+        params.insert("viewId", "primary-3d");
+        params.insert("mode", mode);
+        viewPanel->SendAction("Set", params);
+    }
+    auto pumpUntilIdle = [this] {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < 120000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            if (!GetModule("View") || !GetModule("View")->GetHasPending()) break;
+            QThread::msleep(5);
+        }
+    };
+    pumpUntilIdle();
+    std::vector<qint64> ends;
+    ends.reserve(static_cast<std::size_t>(std::max(0, frames)) + 1);
+    auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+    callback->SetClientData(&ends);
+    callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+        if (eventId != vtkCommand::EndEvent) return;
+        static_cast<std::vector<qint64>*>(data)->push_back(
+            static_cast<qint64>(QDateTime::currentMSecsSinceEpoch()));
+    });
+    const auto tag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+    for (int index = 0; index < frames; ++index) {
+        camera->Azimuth(2.0);
+        camera->Elevation(index % 2 == 0 ? 0.4 : -0.4);
+        renderer->ResetCameraClippingRange();
+        renderWindow->Render();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    }
+    renderWindow->RemoveObserver(tag);
+    callback->SetClientData(nullptr);
+    pumpUntilIdle();
+    std::vector<qint64> intervals;
+    for (std::size_t index = 1; index < ends.size(); ++index)
+        intervals.push_back(ends[index] - ends[index - 1]);
+    std::sort(intervals.begin(), intervals.end());
+    const auto percentile = [&intervals](double fraction) {
+        if (intervals.empty()) return qint64{-1};
+        const auto position = std::min(intervals.size() - 1,
+            static_cast<std::size_t>(fraction * intervals.size()));
+        return intervals[position];
+    };
+    const auto p50 = percentile(0.50);
+    const auto p95 = percentile(0.95);
+    const auto maxInterval = intervals.empty() ? -1 : intervals.back();
+    const QString line = QString("VSB_DRAG mode=%1 frames=%2 renders=%3 p50=%4 p95=%5 max=%6")
+        .arg(dragLabel).arg(frames).arg(static_cast<qint64>(ends.size()))
+        .arg(p50).arg(p95).arg(maxInterval);
+    std::cout << line.toStdString() << std::endl;
+    if (!outputDir.isEmpty()) {
+        QDir().mkpath(outputDir);
+        QFile file(QDir(outputDir).filePath("drag-" + dragLabel + ".txt"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            QTextStream stream(&file);
+            stream << line << '\n';
+        }
+    }
+}
+QString TestWindow::GetObjectTreeDump() const
+{
+    return m_objects ? m_objects->DumpTree() : QString();
+}
+
+void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
+{
+    QDir dir(directory);
+    QDir().mkpath(dir.path());
+    QFile logFile(dir.filePath(QStringLiteral("surface-lifecycle.log")));
+    logFile.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    const auto note = [&](const QString& text) {
+        std::cout << "SURFACE_LIFECYCLE " << text.toStdString() << '\n';
+        if (logFile.isOpen()) logFile.write((text + '\n').toUtf8());
+    };
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+    };
+    const auto waitFor = [&](const std::function<bool()>& predicate, int maxMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < maxMs) {
+            if (predicate()) return true;
+            pump(50);
+        }
+        return predicate();
+    };
+    const auto capture = [&](const QString& name) {
+        pump(300);
+        const auto pixels = grab();
+        const auto path = dir.filePath(name + QStringLiteral(".png"));
+        note(QStringLiteral("SHOT path=%1 saved=%2 size=%3x%4")
+            .arg(path).arg(pixels.save(path) ? 1 : 0).arg(pixels.width()).arg(pixels.height()));
+    };
+    const auto surface = [this] { return GetModule(QStringLiteral("Surface")); };
+    const auto dumpState = [&](const QString& tag) {
+        auto* panel = surface();
+        if (panel) panel->Observe();
+        const auto state = panel ? panel->GetObservedState() : QJsonObject{};
+        note(QStringLiteral("STATE tag=%1 mesh=%2 stage=%3 preview=%4 tree={%5}")
+            .arg(tag, state.value(QStringLiteral("mesh")).toString())
+            .arg(state.value(QStringLiteral("stage")).toInt())
+            .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
+            .arg(GetObjectTreeDump()));
+    };
+    const auto countContourActors = [this] {
+        int count = 0;
+        for (const auto& view : m_views) {
+            if (!view.window || !view.window->GetRenderers()) continue;
+            auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
+            auto* props = renderer ? renderer->GetViewProps() : nullptr;
+            if (!props) continue;
+            for (int index = 0; index < props->GetNumberOfItems(); ++index) {
+                auto* actor = vtkActor::SafeDownCast(props->GetItemAsObject(index));
+                if (!actor || !actor->GetProperty()) continue;
+                double color[3] = {0.0, 0.0, 0.0};
+                actor->GetProperty()->GetColor(color);
+                if (std::abs(color[0] - 1.0) < 0.02 && std::abs(color[1] - 1.0) < 0.02
+                    && std::abs(color[2]) < 0.02) ++count;
+            }
+        }
+        return count;
+    };
+    const auto measure = [&](const QString& tag, int steps) {
+        QVTKOpenGLNativeWidget* view = nullptr;
+        for (const auto& item : m_views)
+            if (item.id == QStringLiteral("primary-3d"))
+                view = qobject_cast<QVTKOpenGLNativeWidget*>(item.widget);
+        auto* renderWindow = view ? view->renderWindow() : nullptr;
+        auto* renderer = renderWindow && renderWindow->GetRenderers()
+            ? renderWindow->GetRenderers()->GetFirstRenderer() : nullptr;
+        auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+        if (!renderWindow || !renderer || !camera) { note(QStringLiteral("RT_CAMERA_API tag=%1 failed=no-renderer").arg(tag)); return; }
+        for (int warmup = 0; warmup < 5; ++warmup) {
+            camera->Azimuth(0.5);
+            renderer->ResetCameraClippingRange();
+            renderWindow->Render();
+        }
+        renderer->GetActors()->InitTraversal();
+        std::vector<vtkActor*> before;
+        int actorCountBefore = 0;
+        renderer->GetActors()->InitTraversal();
+        while (auto* actor = renderer->GetActors()->GetNextActor()) { ++actorCountBefore; before.push_back(actor); }
+        std::vector<double> frameUs;
+        frameUs.reserve(static_cast<std::size_t>(steps));
+        for (int index = 0; index < steps; ++index) {
+            camera->Azimuth(1.5);
+            camera->Elevation(0.3);
+            renderer->ResetCameraClippingRange();
+            QElapsedTimer timer; timer.start();
+            renderWindow->Render();
+            frameUs.push_back(timer.nsecsElapsed() / 1000.0);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        std::vector<vtkActor*> after;
+        int actorCountAfter = 0;
+        renderer->GetActors()->InitTraversal();
+        while (auto* actor = renderer->GetActors()->GetNextActor()) { ++actorCountAfter; after.push_back(actor); }
+        const bool stable = actorCountBefore == actorCountAfter && before == after;
+        std::sort(frameUs.begin(), frameUs.end());
+        const auto percentile = [&](double p) {
+            if (frameUs.empty()) return 0.0;
+            return frameUs[std::min(frameUs.size() - 1, static_cast<std::size_t>(frameUs.size() * p))];
+        };
+        note(QStringLiteral("RT_CAMERA_API tag=%1 frames=%2 p50_us=%3 p95_us=%4 max_us=%5 actors_before=%6 actors_after=%7 actor_stable=%8 contour_actors=%9")
+            .arg(tag).arg(frameUs.size())
+            .arg(percentile(0.5), 0, 'f', 1).arg(percentile(0.95), 0, 'f', 1)
+            .arg(frameUs.empty() ? 0.0 : frameUs.back(), 0, 'f', 1)
+            .arg(actorCountBefore).arg(actorCountAfter).arg(stable ? 1 : 0)
+            .arg(countContourActors()));
+    };
+    if (!HasActiveData()) { note(QStringLiteral("FAIL no active data")); return; }
+
+    // 1) 无叠加
+    ShowPage(QStringLiteral("display"));
+    pump(1200);
+    note(QStringLiteral("PHASE none preview=%1 tree={%2}").arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0).arg(GetObjectTreeDump()));
+    RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-none"));
+    measure(QStringLiteral("none"), 20);
+    capture(QStringLiteral("01-none"));
+
+    // 2) 预览（contour）
+    ShowPage(QStringLiteral("surface"));
+    const bool previewShown = waitFor([this] { return GetRuntime().surfacePreviewDisplayed; }, 5000);
+    pump(500);
+    note(QStringLiteral("PHASE preview shown=%1 contourActors=%2 tree={%3}")
+        .arg(previewShown ? 1 : 0).arg(countContourActors()).arg(GetObjectTreeDump()));
+    RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-preview"));
+    measure(QStringLiteral("preview"), 20);
+    dumpState(QStringLiteral("PREVIEW"));
+    capture(QStringLiteral("02-preview"));
+
+    // 3) 正式
+    const int beforeRecords = m_records.GetRecords().value(QStringLiteral("records")).toArray().size();
+    if (auto* run = findChild<QAbstractButton*>(QStringLiteral("surface-run"))) run->click();
+    const bool formalDone = waitFor([&] {
+        const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+        for (int index = beforeRecords; index < records.size(); ++index) {
+            const auto record = records[index].toObject();
+            if (record.value(QStringLiteral("action")).toString() != QStringLiteral("GlobalAutomatic")) continue;
+            if (record.value(QStringLiteral("isTerminal")).toBool()) return true;
+        }
+        return false;
+    }, 300000);
+    pump(1500);
+    note(QStringLiteral("PHASE formal done=%1 preview=%2 contourActors=%3")
+        .arg(formalDone ? 1 : 0).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0).arg(countContourActors()));
+    RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-formal"));
+    measure(QStringLiteral("formal"), 20);
+    dumpState(QStringLiteral("FORMAL"));
+    capture(QStringLiteral("03-formal"));
+
+    // 4) 跨页矩阵：控件/面板退出，正式结果与树保留
+    const auto cross = [&](const QString& page, const QString& tag) {
+        ShowPage(page);
+        pump(1000);
+        dumpState(tag);
+        capture(tag.toLower());
+    };
+    cross(QStringLiteral("display"), QStringLiteral("DISPLAY"));
+    cross(QStringLiteral("crop"), QStringLiteral("CROP"));
+    cross(QStringLiteral("part"), QStringLiteral("PART"));
+    cross(QStringLiteral("surface"), QStringLiteral("BACK_SURFACE"));
+
+    // 5) 显示优先级：正式显示开启时再进表面页，预览不得覆盖正式
+    ShowPage(QStringLiteral("display"));
+    pump(500);
+    ShowPage(QStringLiteral("surface"));
+    pump(1500);
+    const bool formalExists = surface()
+        && !surface()->GetObservedState().value(QStringLiteral("mesh")).toString().isEmpty();
+    note(QStringLiteral("PRIORITY formal_display_on preview=%1 formal=%2 tree={%3}")
+        .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
+        .arg(formalExists ? 1 : 0)
+        .arg(GetObjectTreeDump()));
+    capture(QStringLiteral("04-formal-on-reenter"));
+
+    // 6) 关闭正式显示后，预览应出现；平面切换应替换旧轮廓而非累加
+    if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), false}});
+    pump(600);
+    RequestSurfacePreview();
+    const bool previewAgain = waitFor([this] { return GetRuntime().surfacePreviewDisplayed; }, 5000);
+    const int contourBefore = countContourActors();
+    note(QStringLiteral("PRIORITY formal_display_off preview=%1 contourActors=%2").arg(previewAgain ? 1 : 0).arg(contourBefore));
+    SetActiveView(3);
+    pump(1500);
+    const int contourAfter = countContourActors();
+    note(QStringLiteral("PLANE_SWITCH contourActors_before=%1 after=%2 preview=%3")
+        .arg(contourBefore).arg(contourAfter).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0));
+    capture(QStringLiteral("05-plane-switch"));
+    if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), true}});
+    ClearSurfacePreviewDisplay();
+    pump(500);
+    // ObjectBrowser 级顺序/重编号：order 是字符串，必须按发布顺序而不是 0 解析。
+    const auto browserProbe = [](const QJsonArray& nodes) {
+        ObjectBrowser browser;
+        browser.SetObjects(QJsonObject{{QStringLiteral("nodes"), nodes}}, {}, {}, {}, {}, {}, {});
+        return browser.DumpTree();
+    };
+    const auto surfaceNode = [](const QString& ref, const QString& order) {
+        return QJsonObject{{QStringLiteral("ref"), ref},
+            {QStringLiteral("type"), QStringLiteral("org.mvvcvtk.surface-mesh")},
+            {QStringLiteral("order"), order}, {QStringLiteral("parents"), QJsonArray{}},
+            {QStringLiteral("producer"), QStringLiteral("surface-determination")},
+            {QStringLiteral("isVolume"), false}, {QStringLiteral("isRetained"), false}};
+    };
+    note(QStringLiteral("OBJECTBROWSER order=%1")
+        .arg(browserProbe(QJsonArray{surfaceNode(QStringLiteral("a:1"), QStringLiteral("2")),
+                                     surfaceNode(QStringLiteral("b:1"), QStringLiteral("1"))})));
+    note(QStringLiteral("OBJECTBROWSER renumber_after_delete=%1")
+        .arg(browserProbe(QJsonArray{surfaceNode(QStringLiteral("a:1"), QStringLiteral("2"))})));
+    note(QStringLiteral("DONE tree={%1}").arg(GetObjectTreeDump()));
 }
 void TestWindow::UpdateStopCommand()
 {
@@ -6253,6 +6564,14 @@ void TestWindow::BuildSession()
                         });
             };
             GetRuntime().pageById.insert(pageId,prototype);
+            if(pageId==QStringLiteral("surface")){
+                if(auto* previewRoi=prototype->findChild<QAbstractButton*>(QStringLiteral("surface-preview-roi"))){
+                    previewRoi->setVisible(false);
+                    connect(previewRoi,&QAbstractButton::clicked,this,[this]{
+                        CreateRoiFromSurfacePreview({{QStringLiteral("previewRequestId"),QStringLiteral("contour")}});
+                    });
+                }
+            }
             m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
             if(page->GetActions().contains(firstTools.value(page->GetName())))page->SetInitialAction(firstTools.value(page->GetName()));
