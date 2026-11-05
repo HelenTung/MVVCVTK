@@ -1109,32 +1109,55 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     const auto descriptor = window.GetSession() ? window.GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
                     const auto activeRef = descriptor ? Manual::GetRefText(descriptor->dataRevision) : QString();
                     bool dataActivated = false;
+                    bool dataPending = false;
+                    bool dataTargetInvalid = false;
                     bool dataFailed = false;
                     QString failure;
+                    QString invalidTarget;
                     for (int index = static_cast<int>(*loadRecordBase); index < records.size(); ++index) {
                         const auto record = records.at(index).toObject();
                         if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Data")
                             || record.value(QStringLiteral("action")).toString() != QStringLiteral("ActivateAccepted")) continue;
-                        if (!record.value(QStringLiteral("isTerminal")).toBool()) continue;
+                        if (!record.value(QStringLiteral("isTerminal")).toBool()) { dataPending = true; continue; }
                         const auto status = record.value(QStringLiteral("status")).toString();
                         if (status == QStringLiteral("Succeeded")) {
                             const auto target = record.value(QStringLiteral("admission")).toObject()
                                 .value(QStringLiteral("target")).toString();
-                            if (!activeRef.isEmpty() && !target.isEmpty() && target != activeRef) continue;
-                            dataActivated = true;
-                            break;
+                            // activeRef 与 target 必须均非空且相等；缺 target 不得回退放行。
+                            if (!activeRef.isEmpty() && !target.isEmpty() && target == activeRef) {
+                                dataActivated = true;
+                            } else {
+                                dataTargetInvalid = true;
+                                invalidTarget = target;
+                            }
+                            continue;
                         }
                         dataFailed = true;
                         failure = status + QStringLiteral(" ")
                             + record.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString();
-                        break;
                     }
-                    if (dataFailed) {
-                        std::cout << "DATA_ACTIVATION_FAILED " << failure.toStdString() << std::endl;
+                    if (!dataActivated) {
+                        if (dataPending) {
+                            if (elapsed < 420000) return;
+                        } else if (dataFailed) {
+                            std::cout << "DATA_ACTIVATION_FAILED " << failure.toStdString() << std::endl;
+                            QCoreApplication::exit(2);
+                            return;
+                        } else if (dataTargetInvalid) {
+                            std::cout << "DATA_ACTIVATION_TARGET_INVALID activeRef=" << activeRef.toStdString()
+                                      << " target=" << invalidTarget.toStdString()
+                                      << " load_record_base=" << *loadRecordBase << std::endl;
+                            QCoreApplication::exit(2);
+                            return;
+                        } else if (elapsed < 420000) {
+                            return;
+                        }
+                        std::cout << "DATA_ACTIVATION_TIMEOUT elapsed_ms=" << elapsed
+                                  << " load_record_base=" << *loadRecordBase << std::endl;
                         QCoreApplication::exit(2);
                         return;
                     }
-                    if (!dataActivated || window.GetWorkflow().GetBusyOperation() != 0) {
+                    if (window.GetWorkflow().GetBusyOperation() != 0) {
                         if (elapsed < 420000) return;
                         std::cout << "DATA_ACTIVATION_TIMEOUT elapsed_ms=" << elapsed
                                   << " load_record_base=" << *loadRecordBase << std::endl;
