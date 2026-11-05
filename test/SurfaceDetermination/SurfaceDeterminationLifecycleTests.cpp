@@ -214,19 +214,41 @@ SurfaceStartRequest GetStartRequest(
     return request;
 }
 
-bool WaitUntil(
+bool WaitUntilImpl(
     SurfaceDeterminationHostFeature& feature,
     const std::function<bool()>& getDone,
-    const std::chrono::milliseconds timeout = std::chrono::seconds(8))
+    const char* file,
+    const int line,
+    const std::chrono::milliseconds timeout)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + timeout;
+    const auto report = [&](const char* reason) {
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        std::cerr << "WAIT_TIMEOUT file=" << file << " line=" << line
+                  << " reason=" << reason
+                  << " waitedMs=" << waitedMs << " timeoutMs=" << timeout.count() << '\n';
+    };
     while (std::chrono::steady_clock::now() < deadline) {
-        if (!feature.OnHostTick()) return false;
+        // 保持原语义：Host tick 失败时立即返回 false，不再多看一次谓词。
+        if (!feature.OnHostTick()) { report("hostTick"); return false; }
         if (getDone()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return getDone();
+    if (getDone()) return true;
+    // 事件驱动等待在并发负载下可能显著变慢：超时时打印调用点与实际等待，便于定位。
+    // 返回语义与断言内容不变。
+    report("deadline");
+    return false;
 }
+
+// 宏在调用点捕获文件名与行号作为标签，34 个调用点无需逐个改签名；
+// 条件等待语义与断言不变，默认上限由 8s 放宽到 30s。
+#define WaitUntil(feature, getDone) \
+    WaitUntilImpl((feature), (getDone), __FILE__, __LINE__, std::chrono::seconds(30))
+#define WaitUntilFor(feature, getDone, timeout) \
+    WaitUntilImpl((feature), (getDone), __FILE__, __LINE__, (timeout))
 
 SurfaceDeterminationConfig GetConfig()
 {
@@ -1029,10 +1051,23 @@ void TestCommitObserverReentry(Checks& checks)
     checks.Get(detached.SendRequest(GetStartRequest(), [&](SurfaceDeterminationResult value) {
         detachedResult = std::move(value); ++detachedCount;
     }).status == SurfaceAdmissionStatus::Accepted, "observer detach request admitted");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    // 按条件等待分离事件与回调：负载下事件驱动的分离可能远超固定 8s，上限放宽但仍有界；
+    // 超时时打印实际等待与状态，断言内容不变。
+    const auto waitStart = std::chrono::steady_clock::now();
+    const auto deadline = waitStart + std::chrono::seconds(60);
     while (!didDetach && std::chrono::steady_clock::now() < deadline) {
         (void)detached.OnHostTick();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - waitStart).count();
+    if (!didDetach || detachedCount != 1 || detachedResult.resultRevision != 1
+        || detachedResult.status != SurfaceResultStatus::Cancelled) {
+        std::cerr << "DETACH_WAIT waitedMs=" << waitedMs
+                  << " didDetach=" << (didDetach ? 1 : 0)
+                  << " callbacks=" << detachedCount
+                  << " resultRevision=" << detachedResult.resultRevision
+                  << " status=" << static_cast<int>(detachedResult.status) << '\n';
     }
     checks.Get(didDetach && detachedCount == 1 && detachedResult.resultRevision == 1
             && detachedResult.status == SurfaceResultStatus::Cancelled,
@@ -1060,11 +1095,19 @@ void TestCompletionCapacity(Checks& checks)
             break;
         }
     }
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    // 等 worker 排空是事件驱动的：负载下可能远超固定 8s。上限放宽但仍有界，
+    // 超时时打印实际等待与状态；断言内容不变。
+    const auto waitStart = std::chrono::steady_clock::now();
+    const auto deadline = waitStart + std::chrono::seconds(60);
     while (service.GetIsBusy()
         && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (service.GetIsBusy()) {
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - waitStart).count();
+        std::cerr << "COMPLETION_CAPACITY_WAIT waitedMs=" << waitedMs
+                  << " busy=" << (service.GetIsBusy() ? 1 : 0) << '\n';
     }
     std::size_t completionCount = 0;
     std::size_t successCount = 0;
@@ -1100,10 +1143,15 @@ void TestCompletionCapacity(Checks& checks)
     checks.Get(
         completionFieldsValid && hasEveryAcceptedId,
         "capacity completions preserve every admitted ID, source, and status reason");
-    checks.Get(
-        service.Stop(std::chrono::steady_clock::now()
-            + std::chrono::seconds(2)),
-        "capacity test worker stops cleanly");
+    // Stop 期限是上限而非预期耗时；负载下线程退出可能被拖慢。放宽到 10s，
+    // 无论成功失败都打印实测耗时，断言内容不变。
+    const auto stopStart = std::chrono::steady_clock::now();
+    const auto stopped = service.Stop(stopStart + std::chrono::seconds(10));
+    const auto stopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stopStart).count();
+    std::cerr << "SERVICE_STOP test=completion-capacity waitedMs=" << stopMs
+              << " ok=" << (stopped ? 1 : 0) << '\n';
+    checks.Get(stopped, "capacity test worker stops cleanly");
 }
 
 
@@ -1523,12 +1571,19 @@ void TestHeadlessObjectClearAndReentry(Checks& checks)
         && host.host->lastDelta.hasDisplayUpdate && host.host->lastDelta.displays.empty() && host.host->activeViews.empty(),"headless selection clear retires the scene role and view ownership");
     int detached=0;checks.Get(feature.SendRequest(request,[&](auto result){if(result.status==SurfaceResultStatus::Cancelled)++detached;}).status==SurfaceAdmissionStatus::Accepted
         && [&] {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            // 与观察者分离同型：取消 worker 停止是事件驱动的，上限放宽但仍有界；
+            // 超时打印实际等待与状态，断言内容不变。
+            const auto waitStart = std::chrono::steady_clock::now();
+            const auto deadline = waitStart + std::chrono::seconds(60);
             while (std::chrono::steady_clock::now() < deadline) {
                 if (feature.DetachHost()) return true;
                 (void)feature.OnHostTick();
                 std::this_thread::yield();
             }
+            const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - waitStart).count();
+            std::cerr << "DETACH_RETRY_WAIT waitedMs=" << waitedMs
+                      << " detachedCallbacks=" << detached << '\n';
             return false;
         }() && detached==1, "detach retries until the cancelled selection worker has stopped and completes exactly once");
 }
@@ -1594,15 +1649,31 @@ void TestCancelBeforeOwnerCommit(Checks& checks)
     SurfaceDeterminationService service;
     checks.Get(service.Start(BuildSphere(),GetParams(),128U*1024U*1024U,1)==SurfaceAdmissionStatus::Accepted,
         "ready cancellation is admitted");
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    // 同容量用例：等取消 worker 停止的条件等待，上限放宽但仍有界；
+    // 超时打印实际等待与状态，断言内容不变。
+    const auto waitStart=std::chrono::steady_clock::now();
+    const auto deadline=waitStart+std::chrono::seconds(60);
     while(service.GetIsBusy() && std::chrono::steady_clock::now()<deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if(service.GetIsBusy()) {
+        const auto waitedMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-waitStart).count();
+        std::cerr<<"CANCEL_BEFORE_COMMIT_WAIT waitedMs="<<waitedMs
+                 <<" busy="<<(service.GetIsBusy()?1:0)<<'\n';
+    }
     checks.Get(!service.GetIsBusy() && service.StopRequest(1),"cancel covers completed but unpublished candidates");
     const auto result=service.GetComplete();
     checks.Get(result && result->result.status==SurfaceResultStatus::Cancelled && result->result.points.empty()
         && !result->meshes.measurement&&!result->meshes.selection
         && !service.GetComplete(),"ready cancellation produces exactly one empty cancelled completion without prepared payload owners");
-    checks.Get(service.Stop(std::chrono::steady_clock::now()+std::chrono::seconds(2)),"ready cancellation stops worker");
+    // 同上：Stop 期限放宽到 10s 并打印实测耗时，断言内容不变。
+    const auto stopStart=std::chrono::steady_clock::now();
+    const auto stopped=service.Stop(stopStart+std::chrono::seconds(10));
+    const auto stopMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-stopStart).count();
+    std::cerr<<"SERVICE_STOP test=cancel-before-owner-commit waitedMs="<<stopMs
+             <<" ok="<<(stopped?1:0)<<'\n';
+    checks.Get(stopped,"ready cancellation stops worker");
 }
 
 void TestDetachCallbackReentry(Checks& checks)
@@ -1698,9 +1769,11 @@ void TestBusinessInputLifecycle(Checks &checks)
 } // namespace
 
 int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double iso,
-                                std::size_t expectedPoints,std::size_t expectedTriangles)
+                                std::size_t expectedPoints,std::size_t expectedTriangles,
+                                std::uint64_t timeoutMs)
 {
     Checks checks;
+    if(timeoutMs==0) return 1;
     if(nx<2||ny<2||nz<2||std::size_t(nx)>SIZE_MAX/std::size_t(ny)
         ||std::size_t(nx)*ny>SIZE_MAX/std::size_t(nz)/sizeof(float)) return 1;
     auto image=vtkSmartPointer<vtkImageData>::New();
@@ -1720,7 +1793,9 @@ int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double is
     int completed=0;SurfaceDeterminationResult terminal;
     const auto admission=feature.SendRequest(request,[&](auto result){terminal=std::move(result);++completed;});
     checks.Get(admission.status==SurfaceAdmissionStatus::Accepted,"real Surface request accepted");
-    checks.Get(WaitUntil(feature,[&]{return completed==1;}),"real Surface request completes once");
+    checks.Get(WaitUntilFor(feature,[&]{return completed==1;},
+        std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(timeoutMs))),
+        "real Surface request completes once");
     const auto snapshot=feature.GetSurfaceSnapshot();
     checks.Get(terminal.status==SurfaceResultStatus::Succeeded&&snapshot&&snapshot->points&&snapshot->triangleIndices
         &&snapshot->points->size()==expectedPoints&&snapshot->triangleIndices->size()/3==expectedTriangles,

@@ -13,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QTextStream>
 #include <QThread>
@@ -482,6 +483,21 @@ void RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, 
     emitter.Line(QString("SURFACE_BENCH_START dims=%1,%2,%3 repeats=%4")
         .arg(dims[0]).arg(dims[1]).arg(dims[2]).arg(repeats));
 
+    // 683d0cb4 起测试工作台进入 Surface 页会自动预览并在整卷上计算；等它收口再测正式路径，
+    // 否则首个 GlobalAutomatic 会被 busy=Preview 拒绝（RunOnce 只重试 5×1.5s）。
+    // 仅测试入口等待，产品代码不变；与 VerifySurfaceMode 的 enter 等待口径一致。
+    if (auto* panel = window.GetModule("Surface")) {
+        QElapsedTimer previewClock;
+        previewClock.start();
+        while (previewClock.elapsed() < 180000) {
+            panel->Observe();
+            if (panel->GetObservedState().value(QStringLiteral("hasPreview")).toBool()
+                && !panel->GetHasPending()) break;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            QThread::msleep(100);
+        }
+    }
+
     QString iso, low, high;
     // 数据加载完成后先让页面/面板完成一次观测，避免首个提交被策略拒绝。
     for (int settle = 0; settle < 10; ++settle) {
@@ -516,6 +532,237 @@ void RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, 
     }
     RunCancel(emitter, window);
     emitter.Line(QStringLiteral("SURFACE_BENCH_DONE"));
+}
+
+bool RunSurfaceExport(TestWindow& window, const QString& outputDir)
+{
+    // 测试用途：跑一次全局自动表面测定，再按 ExportComparison / ExportNominalMeshFixture
+    // 既有动作导出逐点 CSV 与全网格 PLY，作为逐位比对的证据；不改变产品行为。
+    // 任一环节失败都返回 false（调用方据此给非零退出码），不打印“完成”冒充成功。
+    QDir().mkpath(outputDir);
+    if (auto* mode = window.findChild<QAbstractButton*>("mode-Surface")) mode->click();
+    if (!WaitForPage(window, 8000)) {
+        std::cout << "SURFACE_EXPORT failed: surface page not active\n";
+        return false;
+    }
+    for (int settle = 0; settle < 10; ++settle) {
+        if (auto* panel = window.GetModule("Surface")) panel->Observe();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(100);
+    }
+    const auto outcome = RunOnce(window, "auto", {}, {}, {});
+    const auto points = GetRefText(outcome.state, "points");
+    const bool runOk = outcome.status == QStringLiteral("Succeeded") && !points.isEmpty() && points != QStringLiteral("0");
+    std::cout << "SURFACE_EXPORT run status=" << outcome.status.toStdString()
+              << " businessMs=" << outcome.businessMs
+              << " displayMs=" << outcome.displayMs
+              << " points=" << points.toStdString()
+              << " objects=" << outcome.state["objectCount"].toVariant().toString().toStdString()
+              << " usable=" << (runOk ? 1 : 0) << static_cast<char>(10);
+    if (!runOk) {
+        std::cout << "SURFACE_EXPORT failed: current surface determination is not usable\n";
+        return false;
+    }
+    auto* panel = window.GetModule("Surface");
+    if (!panel) {
+        std::cout << "SURFACE_EXPORT failed: surface module missing\n";
+        return false;
+    }
+    // 完成状态由 shared_ptr 持有：动作超时后迟到的回调只会写这块所有权内存，不会触碰已离栈局部变量。
+    struct Completion final { bool settled = false; QString status; QJsonObject result; };
+    const auto exportOne = [&](const QString& action, const QString& fileName, const QString& label,
+                               QJsonObject overrides) {
+        auto params = panel->GetActionParameters(action);
+        for (auto it = overrides.begin(); it != overrides.end(); ++it) params[it.key()] = it.value();
+        const auto path = QDir(outputDir).filePath(fileName);
+        params["outputPath"] = path;
+        const auto completion = std::make_shared<Completion>();
+        try {
+            panel->SendAction(action, params, [completion](const QString& value, const QJsonObject& payload) {
+                completion->settled = true;
+                completion->status = value;
+                completion->result = payload;
+            });
+        } catch (const std::exception& error) {
+            std::cout << "SURFACE_EXPORT " << label.toStdString() << " failed action="
+                      << action.toStdString() << " error=" << error.what() << static_cast<char>(10);
+            return false;
+        }
+        QElapsedTimer clock;
+        clock.start();
+        while (clock.elapsed() < 300000 && !completion->settled) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(2);
+        }
+        const QFileInfo file(path);
+        const bool fileOk = file.exists() && file.size() > 0;
+        const bool ok = completion->settled && completion->status == QStringLiteral("Exported") && fileOk;
+        std::cout << "SURFACE_EXPORT " << label.toStdString()
+                  << " action=" << action.toStdString()
+                  << " status=" << completion->status.toStdString()
+                  << " settled=" << (completion->settled ? 1 : 0)
+                  << " exists=" << (file.exists() ? 1 : 0)
+                  << " bytes=" << file.size()
+                  << " path=" << path.toStdString()
+                  << " result=" << QJsonDocument(completion->result).toJson(QJsonDocument::Compact).toStdString()
+                  << static_cast<char>(10);
+        return ok;
+    };
+    const bool csvOk = exportOne(QStringLiteral("ExportComparison"), QStringLiteral("surface-export.csv"),
+                                 QStringLiteral("csv"), {});
+    const bool plyOk = exportOne(QStringLiteral("ExportNominalMeshFixture"), QStringLiteral("surface-fixture.ply"),
+                                 QStringLiteral("ply"), QJsonObject{{"selectionOnly", false}});
+    if (!csvOk || !plyOk) {
+        std::cout << "SURFACE_EXPORT failed: export incomplete csv=" << (csvOk ? 1 : 0)
+                  << " ply=" << (plyOk ? 1 : 0) << static_cast<char>(10);
+        return false;
+    }
+    std::cout << "SURFACE_EXPORT_DONE" << static_cast<char>(10);
+    return true;
+}
+
+bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
+{
+    // 方案 B：与文件导出相同的列/顺序/17 位精度，但流式哈希、不落大文件。
+    QDir().mkpath(outputDir);
+    if (auto* mode = window.findChild<QAbstractButton*>("mode-Surface")) mode->click();
+    if (!WaitForPage(window, 8000)) {
+        std::cout << "SURFACE_EXPORT_HASH failed: surface page not active\n";
+        return false;
+    }
+    for (int settle = 0; settle < 10; ++settle) {
+        if (auto* panel = window.GetModule("Surface")) panel->Observe();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(100);
+    }
+    const auto outcome = RunOnce(window, "auto", {}, {}, {});
+    const auto points = GetRefText(outcome.state, "points");
+    const bool runOk = outcome.status == QStringLiteral("Succeeded") && !points.isEmpty() && points != QStringLiteral("0");
+    std::cout << "SURFACE_EXPORT_HASH run status=" << outcome.status.toStdString()
+              << " businessMs=" << outcome.businessMs
+              << " displayMs=" << outcome.displayMs
+              << " points=" << points.toStdString()
+              << " objects=" << outcome.state["objectCount"].toVariant().toString().toStdString()
+              << " usable=" << (runOk ? 1 : 0) << '\n';
+    if (!runOk) {
+        std::cout << "SURFACE_EXPORT_HASH failed: current surface determination is not usable\n";
+        return false;
+    }
+    auto* panel = window.GetModule("Surface");
+    if (!panel) {
+        std::cout << "SURFACE_EXPORT_HASH failed: surface module missing\n";
+        return false;
+    }
+    struct Completion final { bool settled = false; QString status; QJsonObject result; };
+    auto params = panel->GetActionParameters("ExportComparisonDigest");
+    const auto path = QDir(outputDir).filePath("surface-digest.txt");
+    params["outputPath"] = path;
+    const auto completion = std::make_shared<Completion>();
+    try {
+        panel->SendAction("ExportComparisonDigest", params, [completion](const QString& value, const QJsonObject& payload) {
+            completion->settled = true;
+            completion->status = value;
+            completion->result = payload;
+        });
+    } catch (const std::exception& error) {
+        std::cout << "SURFACE_EXPORT_HASH failed action=ExportComparisonDigest error=" << error.what() << '\n';
+        return false;
+    }
+    QElapsedTimer clock;
+    clock.start();
+    qint64 nextReport = 30000;
+    while (clock.elapsed() < 1800000 && !completion->settled) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(2);
+        if (clock.elapsed() >= nextReport) {
+            std::cout << "SURFACE_EXPORT_HASH_PROGRESS elapsedMs=" << clock.elapsed() << '\n';
+            nextReport += 30000;
+        }
+    }
+    const QFileInfo file(path);
+    const bool ok = completion->settled && completion->status == QStringLiteral("Exported") && file.exists() && file.size() > 0;
+    std::cout << "SURFACE_EXPORT_HASH status=" << completion->status.toStdString()
+              << " settled=" << (completion->settled ? 1 : 0)
+              << " bytes=" << file.size()
+              << " path=" << path.toStdString()
+              << " result=" << QJsonDocument(completion->result).toJson(QJsonDocument::Compact).toStdString()
+              << '\n';
+    if (!ok) {
+        std::cout << "SURFACE_EXPORT_HASH failed: digest not produced\n";
+        return false;
+    }
+    QFile digest(path);
+    if (digest.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const auto body = QString::fromUtf8(digest.readAll()).trimmed();
+        std::cout << "SURFACE_EXPORT_HASH_DIGEST " << body.toStdString() << '\n';
+    }
+    std::cout << "SURFACE_EXPORT_HASH_DONE" << '\n';
+    return true;
+}
+
+bool RunSurfaceOrderHash(TestWindow& window, const QString& outputDir)
+{
+    QDir().mkpath(outputDir);
+    if (auto* mode = window.findChild<QAbstractButton*>("mode-Surface")) mode->click();
+    if (!WaitForPage(window, 8000)) {
+        std::cout << "SURFACE_ORDER_HASH failed: surface page not active\n";
+        return false;
+    }
+    for (int settle = 0; settle < 10; ++settle) {
+        if (auto* panel = window.GetModule("Surface")) panel->Observe();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(100);
+    }
+    const auto outcome = RunOnce(window, "auto", {}, {}, {});
+    const auto points = GetRefText(outcome.state, "points");
+    const bool runOk = outcome.status == QStringLiteral("Succeeded") && !points.isEmpty() && points != QStringLiteral("0");
+    std::cout << "SURFACE_ORDER_HASH run status=" << outcome.status.toStdString()
+              << " businessMs=" << outcome.businessMs << " points=" << points.toStdString() << '\n';
+    if (!runOk) {
+        std::cout << "SURFACE_ORDER_HASH failed: current surface determination is not usable\n";
+        return false;
+    }
+    auto* panel = window.GetModule("Surface");
+    if (!panel) {
+        std::cout << "SURFACE_ORDER_HASH failed: surface module missing\n";
+        return false;
+    }
+    struct Completion final { bool settled = false; QString status; QJsonObject result; };
+    auto params = panel->GetActionParameters("ExportOrderDigest");
+    const auto path = QDir(outputDir).filePath("surface-order-digest.txt");
+    params["outputPath"] = path;
+    const auto completion = std::make_shared<Completion>();
+    try {
+        panel->SendAction("ExportOrderDigest", params, [completion](const QString& value, const QJsonObject& payload) {
+            completion->settled = true;
+            completion->status = value;
+            completion->result = payload;
+        });
+    } catch (const std::exception& error) {
+        std::cout << "SURFACE_ORDER_HASH failed action=ExportOrderDigest error=" << error.what() << '\n';
+        return false;
+    }
+    QElapsedTimer clock;
+    clock.start();
+    while (clock.elapsed() < 1800000 && !completion->settled) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(2);
+    }
+    const QFileInfo file(path);
+    const bool ok = completion->settled && completion->status == QStringLiteral("Exported") && file.exists() && file.size() > 0;
+    std::cout << "SURFACE_ORDER_HASH status=" << completion->status.toStdString()
+              << " settled=" << (completion->settled ? 1 : 0)
+              << " result=" << QJsonDocument(completion->result).toJson(QJsonDocument::Compact).toStdString() << '\n';
+    if (!ok) {
+        std::cout << "SURFACE_ORDER_HASH failed: digest not produced\n";
+        return false;
+    }
+    QFile digest(path);
+    if (digest.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        std::cout << "SURFACE_ORDER_HASH_DIGEST " << QString::fromUtf8(digest.readAll()).trimmed().toStdString() << '\n';
+    }
+    std::cout << "SURFACE_ORDER_HASH_DONE" << '\n';
+    return true;
 }
 
 void RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int moves)

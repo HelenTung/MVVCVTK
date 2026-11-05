@@ -73,13 +73,15 @@ option(MVVCVTK_SURFACE_CPU_PARALLEL "Plan request-local CPU sampling from availa
 option(MVVCVTK_SURFACE_COMPONENT_PARALLEL "Dynamically schedule bounded Surface components within the shared CPU quota" ON)
 option(MVVCVTK_SURFACE_GPU_FINALIZE_PARALLEL "Overlap bounded CPU sample finalization with the Surface CUDA owner" OFF)
 option(MVVCVTK_SURFACE_ADAPTIVE_BACKEND "Experiment with bounded CPU/GPU cost probes and reuse computed records" OFF)
+option(MVVCVTK_SURFACE_DIAGNOSTIC_THREADS "Test-only explicit Surface thread override (1/12/24); never a product default" OFF)
 target_compile_definitions(surface_determination PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN MVVCVTK_SURFACE_CPU_PARALLEL=$<BOOL:${MVVCVTK_SURFACE_CPU_PARALLEL}>
     MVVCVTK_SURFACE_COMPONENT_PARALLEL=$<BOOL:${MVVCVTK_SURFACE_COMPONENT_PARALLEL}>
     MVVCVTK_SURFACE_GPU_FINALIZE_PARALLEL=$<BOOL:${MVVCVTK_SURFACE_GPU_FINALIZE_PARALLEL}>
-    MVVCVTK_SURFACE_ADAPTIVE_BACKEND=$<BOOL:${MVVCVTK_SURFACE_ADAPTIVE_BACKEND}>)
+    MVVCVTK_SURFACE_ADAPTIVE_BACKEND=$<BOOL:${MVVCVTK_SURFACE_ADAPTIVE_BACKEND}>
+    MVVCVTK_SURFACE_DIAGNOSTIC_THREADS=$<BOOL:${MVVCVTK_SURFACE_DIAGNOSTIC_THREADS}>)
 
-set(MVVCVTK_SURFACE_SEED_CACHE_MIB 16 CACHE STRING "Bound for optional seed classification workspace in MiB; 0 disables")
+set(MVVCVTK_SURFACE_SEED_CACHE_MIB 256 CACHE STRING "Bound for optional seed classification workspace in MiB; 0 disables")
 if(NOT MVVCVTK_SURFACE_SEED_CACHE_MIB MATCHES "^(0|[1-9][0-9]*)$")
     message(FATAL_ERROR "MVVCVTK_SURFACE_SEED_CACHE_MIB must be a non-negative integer")
 endif()
