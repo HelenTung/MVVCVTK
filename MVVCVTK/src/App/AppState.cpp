@@ -364,6 +364,8 @@ public:
     std::optional<TransformCandidate> m_transformFrozen;
     std::thread::id m_transformThread;
     bool m_isTransformFrameValid = true;
+    // 提交帧产生的 Transform 刷新延后到下一帧 collect 之前广播。
+    bool m_transformRefreshPending = false;
 };
 
 // 展示状态复用同一套值比较与 shadow/revision 事务实现，但持有独立存储和独立事件出口。
@@ -963,7 +965,6 @@ bool SharedInteractionState::GetTransformFrameValid() const
 
 bool SharedInteractionState::SetTransformFrameCommit() noexcept
 {
-    bool hasCommittedTransform = false;
     {
         const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
         if (!m_impl->m_transformFrozen) return true;
@@ -977,15 +978,34 @@ bool SharedInteractionState::SetTransformFrameCommit() noexcept
         if (candidate.boundary == ModelTransformStatus::Committed) {
             m_impl->m_committedMatrix = candidate.matrix;
             m_impl->m_committedInverse = candidate.inverse;
-            hasCommittedTransform = true;
+            m_impl->m_transformRefreshPending = true;
         }
         if (candidate.boundary != ModelTransformStatus::None)
             m_impl->ClearTransformEdit(candidate.boundary);
     }
-    // 提交帧之后 modelToWorld 才成为 committed；补一次 Transform 刷新，
-    // 让策略在新快照上重建 actor，而不是只渲染上一帧的旧矩阵。
-    if (hasCommittedTransform) m_impl->SendFlags(UpdateFlags::Transform);
+    // 提交帧之后 modelToWorld 才成为 committed；刷新不能在本帧末尾直接广播，
+    // 否则调用方紧随的 SendRender 会先看到未消费的 dirty 而 Deferred。
+    // 改由宿主在下一帧 collect 之前 ConsumeTransformRefresh() 发出：
+    // 策略仍会在下一帧用新快照重建 actor，最终画面不变。
     return true;
+}
+
+bool SharedInteractionState::ConsumeTransformRefresh()
+{
+    bool isPending = false;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        isPending = std::exchange(m_impl->m_transformRefreshPending, false);
+    }
+    // 观察者可能回读状态，刷新事件必须在状态锁外广播。
+    if (isPending) m_impl->SendFlags(UpdateFlags::Transform);
+    return isPending;
+}
+
+bool SharedInteractionState::HasTransformRefreshPending() const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->m_transformRefreshPending;
 }
 
 bool SharedInteractionState::ClearTransformFrame() noexcept
