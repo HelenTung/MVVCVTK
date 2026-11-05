@@ -12246,6 +12246,20 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
                 pump(200);
             }
             if(!geometryReady){fail("edit-geometry-mismatch-EllipticCylinder");return false;}
+            // 手工台对椭圆柱的 center/radius 表单无法还原平面矩阵；直接按正式 ROI 矩阵回填，
+            // 避免点控制点工具时 SetDraft 用错误表单把几何覆盖成零平移。
+            if(auto* page=ActivePage()){
+                QStringList rows;
+                for(int row=0;row<4;++row){
+                    QStringList values;
+                    for(int column=0;column<4;++column)values<<QString::number(primitive.localToSource[row*4+column],'g',12);
+                    rows<<values.join(' ');
+                }
+                page->SetFieldText("roi-plane-to-source",rows.join('\n'));
+                typeInto("roi-depth-0",QString::number(primitive.depth[0],'g',12));
+                typeInto("roi-depth-1",QString::number(primitive.depth[1],'g',12));
+                pump(300);
+            }
         }
         scrollTo("roi-tool");
         auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
