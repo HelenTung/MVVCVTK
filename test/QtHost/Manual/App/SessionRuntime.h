@@ -8,7 +8,9 @@
 #include "Support/HostFieldSync.h"
 
 #include <QHash>
+#include <QJsonObject>
 #include <QString>
+#include <cstdint>
 #include <vector>
 
 #include <vtkGenericOpenGLRenderWindow.h>
@@ -17,6 +19,7 @@
 class QVTKOpenGLNativeWidget;
 class QWidget;
 class QStackedWidget;
+class QTimer;
 
 namespace Manual {
 class ModulePanel;
@@ -54,5 +57,21 @@ public:
     QStackedWidget* grayPages = nullptr;
     QHash<QString, QWidget*> pageById;
     bool pendingUiRefresh = false;
+
+    // 显示/预览/裁切状态按运行时隔离；页面字段与姿态草稿在各自 PrototypePage 内。
+    QString lastPageId;
+    bool surfaceModeActive = false;
+    bool surfacePreviewBusy = false;
+    bool surfacePreviewStopping = false;
+    bool surfacePreviewRestart = false;
+    bool surfacePreviewInputsConnected = false;
+    std::uint64_t surfacePreviewRequestId = 0;
+    int surfacePreviewSendCount = 0;
+    QTimer* surfacePreviewDebounce = nullptr;
+    QString lastSurfaceDefaultMesh;
+    bool surfaceDefaultApplying = false;
+    QString cropInputRevision;
+    QString colorModule;
+    QJsonObject colorParameters;
 };
 }
