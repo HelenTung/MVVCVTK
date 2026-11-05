@@ -1577,6 +1577,11 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     if (!m_data || !m_host || !m_views || !std::isfinite(request.iso)) return false;
     // 完整预览/正式计算在途时不允许再建轻量轮廓，避免两套预览叠加。
     if (GetPreviewSnapshot() || !m_requests.empty()) return false;
+    // 正式结果显示已启用时，正式显示优先，轮廓预览不得覆盖。
+    const auto currentState = GetState();
+    if (m_store.GetGeneration() && currentState.isOverlayVisible
+        && (currentState.is3DVisible || currentState.isSliceVisible))
+        return false;
     const auto graph = m_data->GetDataGraph();
     const auto source = m_data->GetImageGrid(graph, request.source);
     if (!source || !source->image
@@ -1691,7 +1696,14 @@ bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
     const bool hadContour = m_hasContourPreview;
     // 幂等：无预览（完整预览与轻量轮廓都没有）直接成功返回，正式显示与 state 保持原样。
     if (!hadPreview && !hadContour) return true;
-    if (hadContour) RemoveContourPreview();
+    if (hadContour) {
+        RemoveContourPreview();
+        // 移除 actor 后主动触发一帧，确保旧轮廓从画面消失；不触碰正式显示。
+        if (m_host) {
+            (void)m_host->SetActiveViews(GetViewIds(m_activeViews));
+            (void)m_host->SendWorkAvailable();
+        }
+    }
     // 只有轻量轮廓时，正式 state/显示从未被改写，清理后直接成功。
     if (!hadPreview) return true;
 
