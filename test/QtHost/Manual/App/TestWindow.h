@@ -196,6 +196,10 @@ private:
     void ConfigureDockTitleButtons(QDockWidget* dock);
     void UpdateMeasurements();
     void QueueObserve();
+    // 每运行时记录/泵/工作流回调；非活动运行时只写自身状态并置脏。
+    void WireRuntimeCallbacks(SessionRuntime& runtime);
+    // 把外层堆栈与活动指针重绑到当前运行时；C2-3b 切换时复用。
+    void BindActiveRuntimeUi();
     void NavigateTo(const QString& pageId);
     void SyncNavigation();
     // 表面测定模式：进入异步预览当前阈值，离开停止在途预览并清理显示。
@@ -262,22 +266,21 @@ private:
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
     bool m_dragCapture = false;
     std::vector<qint64> m_dragFrames;
-    // 表面结果默认显示只对新正式网格应用一次；用户之后的开关改动优先。
-    QString m_lastSurfaceDefaultMesh;
-    bool m_surfaceDefaultApplying = false;
     // 旋转帧间隔采样（仅测试钩子）。
     bool m_isMeasuringRotation = false;
     QElapsedTimer m_rotationClock;
     std::vector<qint64> m_rotationTimes;
-    // 最近一次工作输入修订；变化时关闭旧裁剪文档（产品退役路径修好前的临时处理）。
-    QString m_cropInputRevision;
-    std::vector<ModulePanel*> m_modules;
     std::vector<Mode> m_modes;
-    QString m_colorModule;QJsonObject m_colorParameters;
+    // 外层只承载每运行时容器；m_pages 等指针始终指向活动运行时。
+    QStackedWidget* m_pageOuter = nullptr;
+    QStackedWidget* m_browserOuter = nullptr;
+    QStackedWidget* m_statisticsOuter = nullptr;
+    QStackedWidget* m_grayOuter = nullptr;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_browsers = nullptr;
     QStackedWidget* m_statisticsPages = nullptr;
     QStackedWidget* m_grayPages = nullptr;
+    QMetaObject::Connection m_pageCurrentConnection;
     ObjectBrowser* m_objects = nullptr;
     QToolButton* m_showStatistics = nullptr;
     QComboBox* m_renderMode = nullptr;
@@ -330,7 +333,6 @@ private:
     QString BuildReportHtml(const QJsonObject& record) const;
     QString BuildReportCsv(const QJsonObject& record) const;
     void WireReportPage();
-    QHash<QString,QWidget*> m_pageById;
     QTimer m_layoutTimer;
     QTimer m_responseTimer;
     QElapsedTimer m_responseClock;
@@ -427,16 +429,6 @@ private:
     int m_buildPhase=0;
     bool m_isClosing = false;
     QString m_failure;
-    // 表面测定模式与预览生命周期。
-    QString m_lastPageId;
-    bool m_surfaceModeActive = false;
-    bool m_surfacePreviewBusy = false;
-    bool m_surfacePreviewStopping = false;
-    bool m_surfacePreviewRestart = false;
-    bool m_surfacePreviewInputsConnected = false;
-    std::uint64_t m_surfacePreviewRequestId = 0;
-    int m_surfacePreviewSendCount = 0;
-    QTimer* m_surfacePreviewDebounce = nullptr;
     int m_automationExitCode=0;
 };
 }
