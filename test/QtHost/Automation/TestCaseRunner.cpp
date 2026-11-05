@@ -1442,14 +1442,14 @@ void CheckBooleanControls(TestWindow& window)
     auto* view = window.GetModule("View");
     auto* visibility = view->GetParameterEditor("Visibility");
     Check(!view->GetParameterEditor("Set")->GetField("visibility") && visibility->GetField("viewScope"), "auxiliary switches have an explicit scope and are separate from single-view display settings");
-    view->SetParameters("Visibility", {{"viewScope", "all"}, {"planes", false}, {"ruler", true}});
-    Check(visibility->GetValue().toObject()["planes"] == QJsonValue(false) && visibility->GetValue().toObject()["ruler"] == QJsonValue(true), "imported Boolean changes survive applied-state synchronization");
+    view->SetParameters("Visibility", {{"viewScope", "all"}, {"planes", false}, {"gray", true}});
+    Check(visibility->GetValue().toObject()["planes"] == QJsonValue(false) && visibility->GetValue().toObject()["gray"] == QJsonValue(true), "imported Boolean changes survive applied-state synchronization");
     view->SetParameterPatch("Set", {{"axes", false}});
     Check(visibility->GetValue().toObject()["planes"] == QJsonValue(false), "unrelated card edits preserve auxiliary drafts");
     const auto exported = visibility->GetValue().toObject(); view->SetParameters("Visibility", exported);
     Check(visibility->GetValue().toObject() == exported, "Boolean import and export retain exact current and draft values");
     view->SetParameterPatch("Set", {{"axes", QJsonValue()}});
-    view->SetParameterPatch("Visibility", {{"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"ruler", QJsonValue()}});
+    view->SetParameterPatch("Visibility", {{"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"gray", QJsonValue()}});
 }
 void CheckBooleanRequests(TestWindow& window)
 {
@@ -1464,15 +1464,15 @@ void CheckBooleanRequests(TestWindow& window)
         const auto display = GetComplete(window, Click(window, "View", "Set"), "Succeeded");
         Check(display["parameters"].toObject()["axes"] == QJsonValue(enabled) && window.GetSession()->GetRenderViewState({"primary-3d"})->isAxesVisible == enabled,
             "axes checkbox and applied Host state agree after execution");
-        for (const auto* key : {"planes", "crosshair", "ruler"}) SetBoolean(auxiliary->GetField(key), enabled);
+        for (const auto* key : {"planes", "crosshair", "gray"}) SetBoolean(auxiliary->GetField(key), enabled);
         const auto record = GetComplete(window, Click(window, "View", "Visibility"), "Succeeded");
         Check(record["result"].toObject()["views"].toArray().size() == 4, "auxiliary action completes all four target requests once");
         for (const auto& view : window.GetSession()->GetRenderViewStates()) {
             const bool slice = view.viewMode == HostRenderMode::SliceTopDown || view.viewMode == HostRenderMode::SliceFrontBack || view.viewMode == HostRenderMode::SliceLeftRight;
-            for (const auto bit : slice ? std::vector<unsigned>{2U} : std::vector<unsigned>{1U, 4U})
+            for (const auto bit : slice ? std::vector<unsigned>{2U, 8U} : std::vector<unsigned>{1U})
                 Check(((view.visibilityMask & bit) != 0) == enabled, "each actual view has the requested applicable auxiliary state");
         }
-        for (const auto* key : {"planes", "crosshair", "ruler"}) Check(auxiliary->GetField(key)->GetAppliedBoolean() == QJsonValue(enabled), "auxiliary checkbox reads back its effective scope");
+        for (const auto* key : {"planes", "crosshair", "gray"}) Check(auxiliary->GetField(key)->GetAppliedBoolean() == QJsonValue(enabled), "auxiliary checkbox reads back its effective scope");
     }
     GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "slice-top-down"}, {"crosshair", true}}), "Succeeded");
     panel->SetParameterPatch("Visibility", {{"viewScope", "all"}});
@@ -1481,17 +1481,17 @@ void CheckBooleanRequests(TestWindow& window)
     for (const auto& view : window.GetSession()->GetRenderViewStates()) if (view.id.find("slice-") == 0)
         Check(((view.visibilityMask & 2U) != 0) == (view.id == "slice-top-down"), "3D plane changes preserve independent slice crosshairs");
     GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "slices"}, {"crosshair", true}}), "Succeeded");
-    for (const auto* key : {"planes", "ruler"}) Check(!auxiliary->GetField(key)->findChild<QCheckBox*>("value")->isEnabled(), "slice scope disables inapplicable 3D controls");
-    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", false}, {"crosshair", false}, {"ruler", false}}), "Succeeded");
+    for (const auto* key : {"planes"}) Check(!auxiliary->GetField(key)->findChild<QCheckBox*>("value")->isEnabled(), "slice scope disables inapplicable 3D controls");
+    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", false}, {"crosshair", false}, {"gray", false}}), "Succeeded");
     panel->SetParameterPatch("Set", {{"viewId", "slice-top-down"}, {"windowLevel", QJsonArray{100.,50.}}});
     Check(form->GetField("mode")->isHidden() && form->GetField("quality")->isHidden(), "slice parameters exclude 3D rendering modes and quality");
     GetComplete(window, Click(window, "View", "Set"), "Succeeded");
     Check(window.GetSession()->GetRenderViewState({"slice-top-down"})->viewMode == HostRenderMode::SliceTopDown, "editing slice window level preserves the slice direction");
     panel->SetParameterPatch("Set", {{"viewId", "primary-3d"}, {"windowLevel", QJsonValue()}});
-    SetBoolean(auxiliary->GetField("ruler"), true);
-    Check(auxiliary->GetField("ruler")->findChild<QLabel*>("booleanState")->text().contains("待应用"), "pending edits are distinguished from applied display state");
-    auxiliary->GetField("ruler")->findChild<QPushButton*>("unsetBoolean")->click();
-    Check(auxiliary->GetField("ruler")->GetValue() == QJsonValue(false), "retracting a draft restores the applied state");
+    SetBoolean(auxiliary->GetField("gray"), true);
+    Check(auxiliary->GetField("gray")->findChild<QLabel*>("booleanState")->text().contains("待应用"), "pending edits are distinguished from applied display state");
+    auxiliary->GetField("gray")->findChild<QPushButton*>("unsetBoolean")->click();
+    Check(auxiliary->GetField("gray")->GetValue() == QJsonValue(false), "retracting a draft restores the applied state");
     panel->SetParameterPatch("Visibility", {{"viewScope", "primary-3d"}});
     Check(auxiliary->GetField("crosshair")->GetValue().isNull() && !auxiliary->GetField("crosshair")->findChild<QCheckBox*>("value")->isEnabled(), "3D view never claims to display a slice crosshair");
     GetComplete(window, Click(window, "View", "Set", {{"viewId", "primary-3d"}, {"mode", "IsoSurface"}}), "Succeeded");
@@ -1500,7 +1500,7 @@ void CheckBooleanRequests(TestWindow& window)
     panel->SetParameterPatch("Set", {{"mode", QJsonValue()}});
     panel->SetParameterPatch("Visibility", {{"viewScope", "primary-3d"}});
     window.GetWorkflow().onNavigate("View", "Visibility", {}); QCoreApplication::processEvents(); GrabWindow(window).save("applied-state-view.png");
-    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", true}, {"crosshair", true}, {"ruler", true}}), "Succeeded");
+    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", true}, {"crosshair", true}, {"gray", true}}), "Succeeded");
     panel->SetParameters("Set", original);
 }
 QJsonObject CheckPartDisplay(TestWindow& window);

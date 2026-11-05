@@ -20,7 +20,6 @@
 #include "Render/Support/RenderFrameLifetime.h"
 #include "Render/Contracts/RenderStrategyFactory.h"
 #include "Render/Contracts/VisualStrategy.h"
-#include "Render/Internal/RulerOverlay.h"
 #include <vtkActor.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCamera.h>
@@ -246,7 +245,6 @@ private:
         std::array<double,16> oldModelMatrix{};
         VtkRenderInputSnapshot oldSnapshot;
         VtkRenderInputSnapshot nextSnapshot;
-        RulerInput oldRulerInput;
         std::shared_ptr<AbstractVisualStrategy> oldStrategy;
         std::shared_ptr<AbstractVisualStrategy> nextStrategy;
         std::optional<VizMode> oldMode;
@@ -453,7 +451,6 @@ private:
     double GetRenderRate(bool isInteracting) const noexcept;
     VolumeQuality GetTargetQuality() const;
     bool SetProductState();
-    void SetRulerInput(const RenderParams& params, UpdateFlags flags);
     bool SetStrategyState();
     void ClearLoadFail(LoadEventKind loadEventKind);
     RenderParams GetRenderParams(UpdateFlags flags) const;
@@ -520,9 +517,6 @@ private:
     // 本 service 持有 DataManager 当前批次 owner；各 view 共享只读 image/scalars，旧批次随最后一个 owner 释放。
     VtkRenderInputSnapshot m_renderSnapshot;
     std::array<double,16> m_renderModelMatrix{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
-    RulerOverlay m_ruler;
-    RulerInput m_rulerInput;
-    RulerParams m_rulerParams;
     // observer 把 kind/result 作为一个完整终态 payload 入队；锁只保护队列，不覆盖 VTK 或 callback 调用。
     std::deque<LoadNotice> m_loadNotices;
     mutable std::mutex m_loadNoticeMutex;

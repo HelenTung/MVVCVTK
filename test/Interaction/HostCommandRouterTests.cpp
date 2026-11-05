@@ -310,7 +310,7 @@ void StartViewCases(int& failureCount)
             && fixture.GetService()->GetCursorAxis() == 2
             && fixture.GetService()->GetVisibilitySetCount() == 3
             && fixture.GetService()->GetVisibilityMask()
-                == (VisFlags::Planes3D | VisFlags::Ruler)
+                == (VisFlags::Planes3D)
             && fixture.context->GetAxesVisible()
             && fixture.GetService()->GetDirtySetCount() == 1,
         "Session cursor 与 View 显隐/方向轴必须进入各自端口。",

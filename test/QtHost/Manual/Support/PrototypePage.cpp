@@ -1607,12 +1607,6 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             else if (field.bindKind == "surfaceSliceVisible" && onSurfaceSliceVisible) onSurfaceSliceVisible(checked);
             else if (field.bindKind == "viewAxes") SendViewSet({{"viewId", "primary-3d"}, {"axes", checked}});
             else if (field.bindKind == "sliceAxes") SendSliceAxes(checked);
-            else if (field.bindKind == "rulerScope" && !field.bindAction.isEmpty()) {
-                // 两个比例尺开关共享 Visibility.ruler；按各自作用范围直接提交，避免同路径互相覆盖。
-                m_panel->SendAction(field.bindAction, QJsonObject{
-                    {"viewScope", field.bindConstant.toString()}, {"ruler", checked},
-                    {"planes", QJsonValue::Null}, {"crosshair", QJsonValue::Null}});
-            }
             else if (field.bindKind == "boolAction" && !field.bindAction.isEmpty())
                 SendAction(field.bindAction, false, field.bindConstant.toString().isEmpty()
                     ? QJsonObject{} : QJsonObject{{"viewScope", field.bindConstant.toString()}});
@@ -5016,8 +5010,6 @@ void PrototypePage::ReloadFromPanel()
     for (const auto& group : m_spec.groups) {
         for (const auto& field : group.fields) {
             if (field.bindAction.isEmpty() || field.bindPath.isEmpty()) continue;
-            // 两个比例尺开关共用 Visibility.ruler，但作用视图不同；不互相回填。
-            if (field.id == "display-ruler" || field.id == "display-ruler-2d") continue;
             const auto bindAction = field.bindAction.section('|', 0, 0);
             if (!drafts.contains(bindAction))
                 drafts.insert(bindAction, m_panel->GetActionParameters(bindAction));

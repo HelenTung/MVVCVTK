@@ -288,16 +288,9 @@ public:
         return GetState();
     }
 
-    RulerState GetRulerState() const override
-    {
-        const std::lock_guard<std::mutex> lock(m_mutex);
-        return m_service ? m_service->m_ruler.GetState() : RulerState{};
-    }
-
 private:
     bool GetUpdateValid(const AppViewUpdate& update) const
     {
-        if (update.ruler && !RulerMetrics::GetParamsValid(*update.ruler)) return false;
         const auto isUnit = [](const double value) {
             return std::isfinite(value) && value >= 0.0 && value <= 1.0;
         };
@@ -406,11 +399,6 @@ private:
                 update.windowLevel->windowCenter);
         }
 
-        if (update.ruler) {
-            m_service->m_rulerParams = *update.ruler;
-            m_service->SendViewUpdateFlags(UpdateFlags::Visibility);
-        }
-
         // 其余写入只在所有可失败字段通过后提交；optional 缺省保持当前状态。
         if (update.mode) m_service->SetVizMode(*update.mode);
         if (update.material) m_service->SetMaterial(*update.material);
@@ -434,7 +422,6 @@ private:
             const auto& visibility = *update.visibility;
             const bool hasVisibilityChange = visibility.isPlanes3DVisible.has_value()
                 || visibility.isCrosshairVisible.has_value()
-                || visibility.isRulerVisible.has_value()
                 || visibility.isGrayImageVisible.has_value();
             if (visibility.isPlanes3DVisible) {
                 m_service->SetElementVisible(
@@ -446,18 +433,13 @@ private:
                     VisFlags::Crosshair,
                     *visibility.isCrosshairVisible);
             }
-            if (visibility.isRulerVisible) {
-                m_service->SetElementVisible(
-                    VisFlags::Ruler,
-                    *visibility.isRulerVisible);
-            }
             if (visibility.isGrayImageVisible) {
                 m_service->SetElementVisible(
                     VisFlags::GrayImage,
                     *visibility.isGrayImageVisible);
             }
             // 可见性写入在视图事务里只落状态；必须显式发布本帧增量，否则
-            // 比例尺/平面等叠加层不会重算，界面开关看起来无效。
+            // 平面/十字线等叠加层不会重算，界面开关看起来无效。
             if (hasVisibilityChange) {
                 m_service->SendViewUpdateFlags(UpdateFlags::Visibility);
             }
@@ -483,14 +465,11 @@ private:
         update.volumeQuality = state.volumeQuality;
         update.gradientOpacity = state.gradientOpacity;
         update.isDenoiseOn = state.isDenoiseOn;
-        update.ruler = state.ruler;
         AppVisibilityUpdate visibility;
         visibility.isPlanes3DVisible =
             (state.visibilityMask & VisFlags::Planes3D) != 0;
         visibility.isCrosshairVisible =
             (state.visibilityMask & VisFlags::Crosshair) != 0;
-        visibility.isRulerVisible =
-            (state.visibilityMask & VisFlags::Ruler) != 0;
         visibility.isGrayImageVisible =
             (state.visibilityMask & VisFlags::GrayImage) != 0;
         update.visibility = visibility;
@@ -539,8 +518,6 @@ private:
         state.cursorWorld = m_service->GetCursorWorld();
         state.cursorAxis = m_service->GetCursorAxis();
         state.visibilityMask = m_service->GetVisibilityMask();
-        state.ruler = m_service->m_rulerParams;
-        state.rulerState = m_service->m_ruler.GetState();
         state.dataRevision = m_service->GetRenderInputStamp().dataRevision;
         state.bindingRevision = m_service->m_renderSnapshot
             && m_service->m_renderSnapshot->binding

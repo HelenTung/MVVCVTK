@@ -11,7 +11,7 @@
 namespace Manual {
 namespace {
 // HostRenderViewState 的可见性位，分别对应 HostVisibilityParams 的各字段。
-constexpr std::uint32_t planesBit = 1U, crosshairBit = 2U, rulerBit = 4U, grayImageBit = 8U;
+constexpr std::uint32_t planesBit = 1U, crosshairBit = 2U, grayImageBit = 8U;
 HostRenderMode GetMode(const QJsonObject& params)
 {
     return GetEnum<HostRenderMode>(params, "mode", {
@@ -39,8 +39,6 @@ bool IsApplicable(HostRenderMode mode, std::uint32_t bit)
     const bool slice = mode == HostRenderMode::SliceTopDown || mode == HostRenderMode::SliceFrontBack || mode == HostRenderMode::SliceLeftRight;
     if (bit == crosshairBit || bit == grayImageBit) return slice;
     if (bit == planesBit) return mode == HostRenderMode::CompositeVolume || mode == HostRenderMode::CompositeIsoSurface;
-    // 比例尺同时适用于三维与三个切片视图。
-    if (bit == rulerBit) return true;
     return !slice;
 }
 std::vector<HostRenderViewState> GetScope(ModulePanel* panel, const QString& scope)
@@ -236,24 +234,22 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             }
             panel->SendHost(id, std::move(request));
         }, TestPolicy::View);
-    panel->AttachAction("Visibility", {{"viewScope", "all"}, {"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"ruler", QJsonValue()}, {"gray", QJsonValue()}},
+    panel->AttachAction("Visibility", {{"viewScope", "all"}, {"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"gray", QJsonValue()}},
         [panel](auto id, const auto& params) {
             const auto views = GetScope(panel, GetText(params, "viewScope"));
             if (views.empty()) throw std::invalid_argument("辅助显示作用范围没有可用视图");
             HostVisibilityParams visibility;
             if (!params["planes"].isNull()) visibility.isPlanes3DVisible = GetBool(params, "planes");
             if (!params["crosshair"].isNull()) visibility.isCrosshairVisible = GetBool(params, "crosshair");
-            if (!params["ruler"].isNull()) visibility.isRulerVisible = GetBool(params, "ruler");
             if (!params["gray"].isNull()) visibility.isGrayImageVisible = GetBool(params, "gray");
             std::vector<HostViewSetRequest> requests;
             for (const auto& view : views) {
                 auto applicable = visibility;
                 if (!IsApplicable(view.viewMode, planesBit)) applicable.isPlanes3DVisible.reset();
                 if (!IsApplicable(view.viewMode, crosshairBit)) applicable.isCrosshairVisible.reset();
-                if (!IsApplicable(view.viewMode, rulerBit)) applicable.isRulerVisible.reset();
                 if (!IsApplicable(view.viewMode, grayImageBit)) applicable.isGrayImageVisible.reset();
                 if (!applicable.isPlanes3DVisible.has_value() && !applicable.isCrosshairVisible.has_value()
-                    && !applicable.isRulerVisible.has_value() && !applicable.isGrayImageVisible.has_value()) continue;
+                    && !applicable.isGrayImageVisible.has_value()) continue;
                 HostViewSetRequest request; request.targetView.viewId = view.id; request.visibility = applicable;
                 requests.push_back(std::move(request));
             }
@@ -320,8 +316,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             views.append(QJsonObject{{"viewId", id}, {"name", name}, {"isCurrent", scene.isAvailable && (!pending || !pending(scene.id))},
                 {"axes", applied ? QJsonValue(applied->isAxesVisible) : QJsonValue()},
                 {"planes", applied && IsApplicable(applied->viewMode, planesBit) ? QJsonValue((applied->visibilityMask & planesBit) != 0) : QJsonValue()},
-                {"crosshair", applied && IsApplicable(applied->viewMode, crosshairBit) ? QJsonValue((applied->visibilityMask & crosshairBit) != 0) : QJsonValue()},
-                {"ruler", applied && IsApplicable(applied->viewMode, rulerBit) ? QJsonValue((applied->visibilityMask & rulerBit) != 0) : QJsonValue()}});
+                {"crosshair", applied && IsApplicable(applied->viewMode, crosshairBit) ? QJsonValue((applied->visibilityMask & crosshairBit) != 0) : QJsonValue()}});
         }
         auto* display = panel->GetParameterEditor("Set");
         const auto viewId = display->GetField("viewId")->GetValue().toString();
@@ -357,7 +352,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         const auto targets = GetScope(panel, scope);
         QString context = scope;
         for (const auto& target : targets) context += QString("/%1:%2").arg(QString::fromStdString(target.id)).arg(static_cast<int>(target.viewMode));
-        for (const auto& entry : {std::make_pair("planes", planesBit), std::make_pair("crosshair", crosshairBit), std::make_pair("ruler", rulerBit), std::make_pair("gray", grayImageBit)}) {
+        for (const auto& entry : {std::make_pair("planes", planesBit), std::make_pair("crosshair", crosshairBit), std::make_pair("gray", grayImageBit)}) {
             const bool available = std::any_of(targets.begin(), targets.end(), [&](const auto& target) { return IsApplicable(target.viewMode, entry.second); });
             visibility->GetField(entry.first)->SetAppliedBoolean(GetVisibility(targets, entry.second), context, available ? QString() : "当前视图模式不支持此项");
         }

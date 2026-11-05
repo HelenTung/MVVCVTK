@@ -385,7 +385,6 @@ bool AppRuntime::StopTasks(
         sendCancelled(std::move(completion.callback));
     }
     sendCancelled(std::move(ownedCallback));
-    m_ruler.DetachRenderer();
     return true;
 }
 
@@ -934,8 +933,6 @@ void AppRuntime::ClearStrategies()
     m_currentStrategy.reset();
     m_renderNeededProductRevision = 0;
     m_currentMode.reset();
-    m_rulerInput = {};
-    m_ruler.ClearInput();
 
     ClearOverlays();
 }
@@ -1025,7 +1022,6 @@ bool AppRuntime::SetRenderBinding(
                     "Renderer rebind mode camera initialization failed.");
             }
         }
-        m_ruler.AttachRenderer(m_renderer);
         SetDirty();
         return true;
     }
@@ -3742,8 +3738,6 @@ bool AppRuntime::SetViewStage(
         return false;
     }
 
-    // 候选准备期间旧主图仍可接受展示变换；回滚值必须在真正切换前冻结。
-    m_dataStage->oldRulerInput = m_rulerInput;
     try {
         if (!m_dataStage->nextStrategy->SetRenderInputStamp({
                 snapshot->data->self })) {
@@ -3764,7 +3758,6 @@ bool AppRuntime::SetViewStage(
         SetPendingFlags(UpdateFlags::All);
         SetSyncNeeded();
         m_dataStage->isCommitted = true;
-        SetRulerInput(m_dataStage->nextParams, UpdateFlags::All);
         return true;
     }
     catch (const std::exception& error) {
@@ -3823,9 +3816,6 @@ bool AppRuntime::ResetViewStage(
         isReset = false;
     }
     stage.isCommitted = false;
-    if (isCandidateCurrent) m_rulerInput = stage.oldRulerInput;
-    if (!isReset) m_rulerInput.hasData = false;
-    m_ruler.SetInput(m_rulerInput, m_rulerParams);
     SetDirty();
     return isReset;
 }
@@ -4187,8 +4177,6 @@ bool AppRuntime::SetStrategyState()
         isVisualSet = false;
     }
     if (!isVisualSet) {
-        // 自定义策略可能已部分应用状态，无法证明匹配时隐藏比例尺。
-        m_ruler.ClearInput();
         if (m_renderWindow && !m_renderServices->isHostDriven) {
             m_renderWindow->SetDesiredUpdateRate(oldDesiredRate);
         }
@@ -4257,37 +4245,9 @@ bool AppRuntime::SetStrategyState()
         }
     }
 
-    // 三维等值面策略可能不消费 Visibility；比例尺仍需在勾选变化时立即更新显隐。
-    auto rulerFlags = strategyFlags;
-    const bool rulerVisibilityChanged = m_viewState
-        && m_rulerInput.isVisible != ((m_viewState->GetVisibilityMask() & VisFlags::Ruler) != 0);
-    if (rulerVisibilityChanged) rulerFlags |= UpdateFlags::Visibility;
-    if (rulerFlags != UpdateFlags::None) SetRulerInput(params, rulerFlags);
-
     // Strategy 已消费本次快照，发布本帧 Render 请求；Timer 随后用 ResetDirty() 领取。
     SetDirty();
     return true;
-}
-
-void AppRuntime::SetRulerInput(const RenderParams& params, const UpdateFlags flags)
-{
-    // snapshot 只从本 View 已提交输入读取；绝不使用 DataManager 的最新 primary。
-    const auto payload = m_renderSnapshot && m_renderSnapshot->data
-        ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(m_renderSnapshot->data->payload)
-        : nullptr;
-    m_rulerInput.hasData = payload && m_currentStrategy && m_currentMode.has_value();
-    if (payload) m_rulerInput.geometry = payload->GetGeometry();
-    m_rulerInput.dataRevision = GetRenderInputStamp().dataRevision;
-    m_rulerInput.bindingRevision = m_renderSnapshot && m_renderSnapshot->binding
-        ? m_renderSnapshot->binding->revision : 0;
-    if (m_currentMode) m_rulerInput.mode = *m_currentMode;
-    // RenderParams 是增量快照，未携带的字段不能用默认值覆盖已应用的变换/显隐。
-    if ((flags & UpdateFlags::Transform) != UpdateFlags::None) {
-        m_rulerInput.modelToWorld = params.modelMatrix;
-    }
-    // 以视图状态为准；三维策略可能不把最新 visibilityMask 带入本帧参数。
-    if (m_viewState) m_rulerInput.isVisible = (m_viewState->GetVisibilityMask() & VisFlags::Ruler) != 0;
-    m_ruler.SetInput(m_rulerInput, m_rulerParams);
 }
 
 void AppRuntime::RefreshCameraClippingRange()
