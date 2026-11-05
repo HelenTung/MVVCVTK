@@ -12421,8 +12421,8 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
         std::array<double,16> matrix{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
         auto& runtime=GetRuntime();
         if(runtime.views.empty()||!runtime.views[0].window)return matrix;
-        auto* renderer=runtime.views[0].window->GetRenderers()->GetFirstRenderer();
-        if(!renderer||!renderer->GetActors())return matrix;
+        auto* renderers=runtime.views[0].window->GetRenderers();
+        if(!renderers)return matrix;
         bool hasFallback=false;
         const auto scanProp=[&](vtkProp* prop){
             auto* prop3D=vtkProp3D::SafeDownCast(prop);
@@ -12439,11 +12439,16 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
             if(!hasFallback){matrix=values;hasFallback=true;}
             return false;
         };
-        renderer->GetActors()->InitTraversal();
-        while(auto* prop=renderer->GetActors()->GetNextProp())if(scanProp(prop))break;
-        if(auto* volumes=renderer->GetVolumes()){
-            volumes->InitTraversal();
-            while(auto* volume=volumes->GetNextVolume())if(scanProp(volume))break;
+        renderers->InitTraversal();
+        while(auto* renderer=renderers->GetNextRenderer()){
+            if(renderer->GetActors()){
+                renderer->GetActors()->InitTraversal();
+                while(auto* prop=renderer->GetActors()->GetNextProp())if(scanProp(prop))break;
+            }
+            if(renderer->GetVolumes()){
+                renderer->GetVolumes()->InitTraversal();
+                while(auto* volume=renderer->GetVolumes()->GetNextVolume())if(scanProp(volume))break;
+            }
         }
         return matrix;
     };
