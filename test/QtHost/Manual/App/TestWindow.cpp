@@ -12234,7 +12234,19 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         }
         if(!hasDraft()){fail("edit-session-not-open-"+shape);return false;}
         if(!targetReady){fail("edit-target-shape-"+shape);return false;}
+        // 字段回填可能只带形状、几何尚未载入；再走页面 Edit 动作按正式 ROI 定义打开一次。
+        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("Edit",QJsonObject{{"roi",GetRefText(created.revision)}});
         pump(300);
+        if(shape=="EllipticCylinder"){
+            QJsonArray expected;
+            for(double value:primitive.localToSource)expected.append(value);
+            bool geometryReady=false;
+            for(int wait=0;wait<50;++wait){
+                if(observed().value("draftGeometry").toObject().value("planeToSource").toArray()==expected){geometryReady=true;break;}
+                pump(200);
+            }
+            if(!geometryReady){fail("edit-geometry-mismatch-EllipticCylinder");return false;}
+        }
         scrollTo("roi-tool");
         auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
         if(!tool||!tool->isVisible()){fail("control-point-tool-hidden-"+shape);return false;}
