@@ -2940,6 +2940,21 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
                   .toJson(QJsonDocument::Compact).toStdString()
               << " ok=" << (determineOk ? 1 : 0) << '\n';
     capture(QStringLiteral("06-formal-surface.png"));
+    // 高亮态取证（仅测试）：正式表面生成后按产品动作高亮第 0 个对象，单独截一张
+    // 与 1px 正式截线区分；不改变任何产品默认值。
+    {
+        auto highlightParams = surface->GetActionParameters(QStringLiteral("HighlightObject"));
+        highlightParams[QStringLiteral("generation")] = QString();
+        highlightParams[QStringLiteral("objectIndex")] = QStringLiteral("0");
+        (void)surface->SendAction(QStringLiteral("HighlightObject"), highlightParams);
+        waitSettled(60000);
+        QThread::msleep(800); QCoreApplication::processEvents();
+        std::cout << "SURFACEMODE case=highlight colors=" << readColors() << '\n';
+        capture(QStringLiteral("07-highlight.png"));
+        (void)surface->SendAction(QStringLiteral("ClearObjectHighlight"),
+            surface->GetActionParameters(QStringLiteral("ClearObjectHighlight")));
+        waitSettled(60000);
+    }
     std::cout << "SURFACEMODE result cleared_on_switch=" << (clearedOnSwitch ? 1 : 0)
               << " preview_requests=" << m_surfacePreviewSendCount << '\n';
 }
