@@ -14428,6 +14428,11 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     pump(300);
     auto context=m_objects->GetSelectionContext();
     check(context.count==1&&context.primaryRef==aRoi&&context.source==aSource,"A selection source-qualified");
+    // 先把选中切到 B ROI（A 仍为活动源），随后点 A 复选框；若勾选偷走行选中，context 会变 A。
+    m_objects->ApplyExternalSelection(QJsonArray{bRoi},QStringLiteral("roi:")+bRoi,bSource);
+    pump(300);
+    context=m_objects->GetSelectionContext();
+    check(context.count==1&&context.primaryRef==bRoi&&context.source==bSource,"cross-source selection while A active");
     // 真实鼠标命中复选框：只切勾选，不改当前/选中；样式路径不命中时退回模型勾选并记录。
     auto* objectTree=m_objects->findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
     QTreeWidgetItem* checkboxItem=nullptr;
@@ -14466,7 +14471,7 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     }
     note(QString("TREE_SOURCES CHECKBOX mouse_hit=%1").arg(mouseHit?1:0));
     context=m_objects->GetSelectionContext();
-    check(context.count==1&&context.primaryRef==aRoi,"checkbox does not change A selection");
+    check(context.count==1&&context.primaryRef==bRoi&&context.source==bSource,"checkbox does not steal selection");
     note(QStringLiteral("TREE_SOURCES TREE_A\n")+treeA);
     note(QString("TREE_SOURCES SHOT A saved=%1").arg(grab().save(root.filePath("tree-A.png"))?1:0));
     // B 源树：同名 ROI 必须按 source 命中 B，不命中 A。
