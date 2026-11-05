@@ -451,6 +451,9 @@ private:
     // 预览请求→首帧可见的端到端计时（仅测试取证）。
     bool m_surfaceContourFramePending = false;
     QElapsedTimer m_surfaceContourFrameClock;
+    // contour worker 完成后主动轮询 owner tick，避免 Host 空闲时挂接延迟到下一次被动更新。
+    QTimer* m_surfaceContourPoll = nullptr;
+    QElapsedTimer m_surfaceContourPollClock;
     void MaybeRequestContourForSliceChange();
     void UpdateSurfacePreviewRoiButton();
 };

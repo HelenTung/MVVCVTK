@@ -2579,6 +2579,25 @@ void TestWindow::SendSurfacePreview()
     m_surfaceContourCursorValid = true;
     m_surfaceContourFramePending = true;
     m_surfaceContourFrameClock.start();
+    if (!m_surfaceContourPoll) {
+        m_surfaceContourPoll = new QTimer(this);
+        m_surfaceContourPoll->setInterval(8);
+        connect(m_surfaceContourPoll, &QTimer::timeout, this, [this] {
+            const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"));
+            if (!feature) { m_surfaceContourPoll->stop(); return; }
+            (void)feature->OnHostTick();
+            if (feature->GetHasContourPreview()) {
+                m_surfacePreviewDisplayed = true;
+                UpdateSurfacePreviewRoiButton();
+                m_surfaceContourPoll->stop();
+                return;
+            }
+            if (m_surfaceContourPollClock.elapsed() > 2000) m_surfaceContourPoll->stop();
+        });
+    }
+    m_surfaceContourPollClock.restart();
+    m_surfaceContourPoll->start();
     QTimer::singleShot(2000, this, [this] {
         if (!m_surfaceContourFramePending) return;
         std::cout << "SURFACE_CONTOUR_VISIBLE timeout ms="
