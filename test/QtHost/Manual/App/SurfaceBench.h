@@ -12,8 +12,17 @@ class TestWindow;
 // 另做一次“测定中取消”，记录取消响应时间。
 // 返回 false 表示页面未进入或任一测得路径不是成功终态（含 BusyTimeout/Rejected/空点）；
 // 调用方应据此给非零退出码，不能因 EXIT=0 判成功。
+// skipPreviewWait 仅供测试负例 --bench-busy-negative：入场时已有真实在途操作，
+// 不再等 Surface 自动预览收口；正常 bench 保持默认 false。
 bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats = 3,
-    const QString& modes = QStringLiteral("all"));
+    const QString& modes = QStringLiteral("all"), bool skipPreviewWait = false);
+
+// 测试专用负例：在真实加载数据上发起真实 Part Start，确认请求已接纳且 workflow busy 非 0，
+// 再用 1ms 预算触发现有 WaitForWorkflowIdle 超时并跑一次 bench；只有该负例跳过 preview 等待。
+// 返回 true 表示已覆盖“真实 busy→等待超时→bench 失败”；未构造出 busy 或未观察到超时
+// 返回 false（uncovered）。调用方无论覆盖与否都必须给非零退出码。
+// 结束会 Stop 自己发起的 Part 任务并 StopSession，不伪造 busy、不改产品语义。
+bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir);
 
 // 先完成一次自动表面测定，再对完整表面做旋转/缩放/平移帧时间测量（复用相机基准）。
 // 返回自动表面测定的成功性；相机测量仍照旧执行。

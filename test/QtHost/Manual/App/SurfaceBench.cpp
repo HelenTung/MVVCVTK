@@ -533,7 +533,8 @@ CancelBenchResult RunCancel(Emitter& emitter, TestWindow& window)
 
 } // namespace
 
-bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, const QString& modes)
+bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, const QString& modes,
+    bool skipPreviewWait)
 {
     const auto stallWatch = BeginUiStallWatch(&window, 100);
     (void)stallWatch;
@@ -567,15 +568,18 @@ bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, 
     // 683d0cb4 起测试工作台进入 Surface 页会自动预览并在整卷上计算；等它收口再测正式路径，
     // 否则首个 GlobalAutomatic 会被 busy=Preview 拒绝（RunOnce 只重试 5×1.5s）。
     // 仅测试入口等待，产品代码不变；与 VerifySurfaceMode 的 enter 等待口径一致。
-    if (auto* panel = window.GetModule("Surface")) {
-        QElapsedTimer previewClock;
-        previewClock.start();
-        while (previewClock.elapsed() < 180000) {
-            panel->Observe();
-            if (panel->GetObservedState().value(QStringLiteral("hasPreview")).toBool()
-                && !panel->GetHasPending()) break;
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-            QThread::msleep(100);
+    // 显式负例（skipPreviewWait）入场时已有真实 Part busy，必须直接进入 RunOnce 等待预算。
+    if (!skipPreviewWait) {
+        if (auto* panel = window.GetModule("Surface")) {
+            QElapsedTimer previewClock;
+            previewClock.start();
+            while (previewClock.elapsed() < 180000) {
+                panel->Observe();
+                if (panel->GetObservedState().value(QStringLiteral("hasPreview")).toBool()
+                    && !panel->GetHasPending()) break;
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+                QThread::msleep(100);
+            }
         }
     }
 
@@ -863,5 +867,101 @@ bool RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int m
     RunCameraBench(window, QDir(outputDir).filePath("camera"), moves);
     std::cout << "SURFACE_INTERACT_DONE" << '\n';
     return benchOk;
+}
+
+bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir)
+{
+    QDir().mkpath(outputDir);
+    QFile log(QDir(outputDir).filePath("surface-bench-busy-negative.log"));
+    log.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    QTextStream stream(&log);
+    const auto line = [&stream](const QString& text) {
+        stream << text << '\n';
+        stream.flush();
+        std::cout << text.toStdString() << '\n';
+    };
+    auto* part = window.GetModule("Part");
+    if (!part) {
+        line(QStringLiteral("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=part_module_unavailable"));
+        return false;
+    }
+    QJsonObject params;
+    try {
+        params = part->GetActionParameters("Start");
+        params["minPartVoxels"] = "1";
+    } catch (const std::exception& error) {
+        line(QString("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=start_params_unavailable detail=%1")
+            .arg(QString::fromUtf8(error.what())));
+        return false;
+    }
+    // 真实 Part Start：走既有动作、接纳与 workflow busy 路径；本函数只观察，不伪造 busy。
+    std::uint64_t actionId = 0;
+    try {
+        actionId = part->SendAction("Start", params);
+    } catch (const std::exception& error) {
+        line(QString("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=start_send_failed detail=%1")
+            .arg(QString::fromUtf8(error.what())));
+        (void)window.StopSession();
+        return false;
+    }
+    QElapsedTimer admissionClock;
+    admissionClock.start();
+    bool isAccepted = false;
+    bool isTerminal = false;
+    std::uint64_t busy = 0;
+    QString status;
+    while (admissionClock.elapsed() < 15000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(10);
+        const auto record = part->GetRecord(actionId);
+        isAccepted = record["admission"].toObject().value("isAccepted").toBool();
+        isTerminal = record["isTerminal"].toBool();
+        status = record["status"].toString();
+        busy = window.GetWorkflow().GetBusyOperation();
+        // workflow 的 busy 就是发起该动作的记录号；确认 busy 确实属于本次 Part Start。
+        if (isAccepted && busy == actionId) break;
+        if (isTerminal) break;
+    }
+    if (!isAccepted || busy != actionId) {
+        // 预操作不可达/已完成：本次未构造出可控 busy，明确 uncovered，不能当通过。
+        line(QString("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=part_start_not_busy action=%1 accepted=%2 terminal=%3 status=%4 busy=%5")
+            .arg(actionId).arg(isAccepted ? 1 : 0).arg(isTerminal ? 1 : 0).arg(status).arg(busy));
+        try { part->SendAction("Stop", {}); } catch (const std::exception&) {}
+        (void)window.StopSession();
+        return false;
+    }
+    line(QString("SURFACE_BENCH_BUSY_NEGATIVE preaction action=%1 accepted=1 busy=%2")
+        .arg(actionId).arg(busy));
+    // 只在显式负例内临时收紧既有等待预算，让真实 busy 触发 WaitForWorkflowIdle 超时分支；
+    // 不修改产品/正常 bench 的默认 120s，也不改失败判定。
+    const auto previousIdleWait = qgetenv("MVVCVTK_BENCH_IDLE_WAIT_MS");
+    qputenv("MVVCVTK_BENCH_IDLE_WAIT_MS", "1");
+    const bool benchOk = RunSurfaceBench(window, outputDir, 1, QStringLiteral("auto"), true);
+    if (previousIdleWait.isEmpty()) qunsetenv("MVVCVTK_BENCH_IDLE_WAIT_MS");
+    else qputenv("MVVCVTK_BENCH_IDLE_WAIT_MS", previousIdleWait);
+    QFile benchLog(QDir(outputDir).filePath("surface-bench.log"));
+    QString benchText;
+    if (benchLog.open(QIODevice::ReadOnly | QIODevice::Text)) benchText = QString::fromUtf8(benchLog.readAll());
+    const bool waitTimedOut = benchText.contains(QStringLiteral("SURFACE_BENCH_WAIT status=timeout"))
+        && benchText.contains(QStringLiteral("busyModule=Part"))
+        && benchText.contains(QStringLiteral("busyAction=Start"));
+    const bool benchFailed = benchText.contains(QStringLiteral("SURFACE_BENCH_FAILURES n="))
+        && !benchText.contains(QStringLiteral("SURFACE_BENCH_FAILURES n=0"));
+    // 清理自己发起的真实 Part 任务并正常收尾会话；不把 busy 清零伪装成覆盖。
+    try { part->SendAction("Stop", {}); } catch (const std::exception&) {}
+    QElapsedTimer cleanupClock;
+    cleanupClock.start();
+    while (window.GetWorkflow().GetBusyOperation() != 0 && cleanupClock.elapsed() < 30000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(20);
+    }
+    const auto busyAfter = window.GetWorkflow().GetBusyOperation();
+    const bool stopped = window.StopSession();
+    const bool covered = waitTimedOut && benchFailed && busyAfter == 0 && stopped;
+    line(QString("SURFACE_BENCH_BUSY_NEGATIVE result=%1 waitTimeout=%2 benchFailed=%3 busyAfter=%4 stopSession=%5 benchOk=%6")
+        .arg(covered ? QStringLiteral("covered") : QStringLiteral("uncovered"))
+        .arg(waitTimedOut ? 1 : 0).arg(benchFailed ? 1 : 0).arg(busyAfter)
+        .arg(stopped ? 1 : 0).arg(benchOk ? 1 : 0));
+    return covered;
 }
 }
