@@ -1918,7 +1918,7 @@ void StartCandidateParams(int& failureCount)
     const bool isBottleCleared = ports.dataStage
         && ports.dataStage->ClearDataStage(4);
 
-    SetExpect(isBound
+    const bool isCandidateParamsOk = isBound
             && isBuilt
             && isSecondBound
             && isSecondBuilt
@@ -1933,7 +1933,26 @@ void StartCandidateParams(int& failureCount)
             && isConstantCleared
             && isBottleBuilt
             && hasBottleMaterial
-            && isBottleCleared,
+            && isBottleCleared;
+    if (!isCandidateParamsOk) {
+        // 失败时给出分项，避免共享断言只报一条汇总信息、无法定位产品默认值变化。
+        std::cerr << "CANDIDATE_PARAMS_FAIL"
+                  << " bound=" << isBound << " built=" << isBuilt
+                  << " secondBound=" << isSecondBound << " secondBuilt=" << isSecondBuilt
+                  << " histSkipped=" << isHistogramSkipped << " secondCleared=" << isSecondCleared
+                  << " nextParams=" << hasNextParams << " sharedUnchanged=" << isSharedUnchanged
+                  << " cleared=" << isCleared << " constantBuilt=" << isConstantBuilt
+                  << " constantWindow=" << hasConstantWindow
+                  << " constantScanSkipped=" << isConstantScanSkipped
+                  << " constantCleared=" << isConstantCleared
+                  << " bottleBuilt=" << isBottleBuilt << " bottleMaterial=" << hasBottleMaterial
+                  << " bottleCleared=" << isBottleCleared
+                  << " opacity5000=" << opacityAt(5000.0) << " opacity0=" << opacityAt(0.0)
+                  << " setCount=" << capture->setCount << " oldBottleCount=" << oldBottleCount
+                  << " bottleOpacityNodes=" << bottleOpacity.size()
+                  << '\n';
+    }
+    SetExpect(isCandidateParamsOk,
         "candidate strategy uses a capped-sample default TF; bottle-like material is not fully transparent",
         failureCount);
 }
