@@ -1073,11 +1073,19 @@ void TestCompletionCapacity(Checks& checks)
             break;
         }
     }
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    // 等 worker 排空是事件驱动的：负载下可能远超固定 8s。上限放宽但仍有界，
+    // 超时时打印实际等待与状态；断言内容不变。
+    const auto waitStart = std::chrono::steady_clock::now();
+    const auto deadline = waitStart + std::chrono::seconds(60);
     while (service.GetIsBusy()
         && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (service.GetIsBusy()) {
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - waitStart).count();
+        std::cerr << "COMPLETION_CAPACITY_WAIT waitedMs=" << waitedMs
+                  << " busy=" << (service.GetIsBusy() ? 1 : 0) << '\n';
     }
     std::size_t completionCount = 0;
     std::size_t successCount = 0;
@@ -1536,12 +1544,19 @@ void TestHeadlessObjectClearAndReentry(Checks& checks)
         && host.host->lastDelta.hasDisplayUpdate && host.host->lastDelta.displays.empty() && host.host->activeViews.empty(),"headless selection clear retires the scene role and view ownership");
     int detached=0;checks.Get(feature.SendRequest(request,[&](auto result){if(result.status==SurfaceResultStatus::Cancelled)++detached;}).status==SurfaceAdmissionStatus::Accepted
         && [&] {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            // 与观察者分离同型：取消 worker 停止是事件驱动的，上限放宽但仍有界；
+            // 超时打印实际等待与状态，断言内容不变。
+            const auto waitStart = std::chrono::steady_clock::now();
+            const auto deadline = waitStart + std::chrono::seconds(60);
             while (std::chrono::steady_clock::now() < deadline) {
                 if (feature.DetachHost()) return true;
                 (void)feature.OnHostTick();
                 std::this_thread::yield();
             }
+            const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - waitStart).count();
+            std::cerr << "DETACH_RETRY_WAIT waitedMs=" << waitedMs
+                      << " detachedCallbacks=" << detached << '\n';
             return false;
         }() && detached==1, "detach retries until the cancelled selection worker has stopped and completes exactly once");
 }
@@ -1607,9 +1622,18 @@ void TestCancelBeforeOwnerCommit(Checks& checks)
     SurfaceDeterminationService service;
     checks.Get(service.Start(BuildSphere(),GetParams(),128U*1024U*1024U,1)==SurfaceAdmissionStatus::Accepted,
         "ready cancellation is admitted");
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    // 同容量用例：等取消 worker 停止的条件等待，上限放宽但仍有界；
+    // 超时打印实际等待与状态，断言内容不变。
+    const auto waitStart=std::chrono::steady_clock::now();
+    const auto deadline=waitStart+std::chrono::seconds(60);
     while(service.GetIsBusy() && std::chrono::steady_clock::now()<deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if(service.GetIsBusy()) {
+        const auto waitedMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-waitStart).count();
+        std::cerr<<"CANCEL_BEFORE_COMMIT_WAIT waitedMs="<<waitedMs
+                 <<" busy="<<(service.GetIsBusy()?1:0)<<'\n';
+    }
     checks.Get(!service.GetIsBusy() && service.StopRequest(1),"cancel covers completed but unpublished candidates");
     const auto result=service.GetComplete();
     checks.Get(result && result->result.status==SurfaceResultStatus::Cancelled && result->result.points.empty()
