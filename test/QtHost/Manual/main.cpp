@@ -799,6 +799,7 @@ int main(int argc, char* argv[])
     parser.addOption({"panel-width", "截图前把参数停靠面板宽度设为 px（测试钩子）", "px", "0"});
     parser.addOption({"page", "启动后切到指定原型页 id（测试钩子）", "id"});
     parser.addOption({"open-raw", "就绪后经既有协议加载 RAW 体数据（测试钩子）", "path"});
+    parser.addOption({"open-raw-early", "窗口显示后、就绪前立即调用 OpenRaw（H058 静默返回验证）"});
     parser.addOption({"raw-dims", "加载 RAW 的体素数量 X,Y,Z（测试钩子；缺省按立方体推断）", "X,Y,Z"});
     parser.addOption({"raw-spacing", "加载 RAW 的体素间距 mm X,Y,Z（测试钩子；缺省 1,1,1）", "X,Y,Z"});
     parser.addOption({"raw-origin", "加载 RAW 的物理原点 mm X,Y,Z（测试钩子；缺省 0,0,0）", "X,Y,Z"});
@@ -1008,6 +1009,8 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
+        if(parser.isSet("open-raw-early") && !openRaw.isEmpty())
+            window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
 QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
