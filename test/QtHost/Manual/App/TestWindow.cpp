@@ -11941,11 +11941,16 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
     if(!descriptor){fail("no-image-descriptor");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
     const auto rois=[&](){const auto current=GetSession();return current?current->GetRoiDescriptors(true):std::vector<RoiDescriptor>{};};
     const auto refSet=[&](){std::set<QString> ids;for(const auto& roi:rois())ids.insert(GetRefText(roi.revision));return ids;};
+    // GetRoiDescriptors(true) 含归档修订；必须取当前（非归档）而不是第一条历史修订。
     const auto findRoiByEntity=[&](const QString& entity)->std::optional<RoiDescriptor>{
-        for(const auto& roi:rois())if(GetRefText(roi.revision).section(':',0,0)==entity)return roi;
-        return {};
+        std::optional<RoiDescriptor> archived;
+        for(const auto& roi:rois())if(GetRefText(roi.revision).section(':',0,0)==entity){
+            if(!roi.metadata.isArchived)return roi;
+            if(!archived)archived=roi;
+        }
+        return archived;
     };
-    const auto hasDraft=[&](){auto* panel=GetModule("Roi");return panel&&panel->GetObservedState().value("hasDraft").toBool();};
+    const auto hasDraft=[&](){auto* panel=GetModule("Roi");if(!panel)return false;panel->Observe();return panel->GetObservedState().value("hasDraft").toBool();};
     const auto moduleButton=[&](const QString& name)->QAbstractButton*{auto* panel=GetModule("Roi");return panel?panel->findChild<QAbstractButton*>("action_"+name):nullptr;};
     const auto viewWidget=[&](int index)->QVTKOpenGLNativeWidget*{return index>=0&&index<static_cast<int>(m_views.size())?m_views[index].widget:nullptr;};
     // 档位改为可取消勾选：已选中的目标档不能再点，否则会取消并隐藏该档模式。
@@ -12127,7 +12132,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         return edit->property("refId").toString()==ref;
     };
     // 拖动验收状态钩子：只读 Roi 面板观测值，不动产品状态。
-    const auto observed=[&](){auto* panel=GetModule("Roi");return panel?panel->GetObservedState():QJsonObject{};};
+    // 拖动中强制同步一次 Roi 面板观测，避免只依赖渲染节拍导致状态钩子滞后。
+    const auto observed=[&](){auto* panel=GetModule("Roi");if(!panel)return QJsonObject{};panel->Observe();return panel->GetObservedState();};
     const auto observedGeometryText=[&](const QJsonObject& state){
         return QString::fromUtf8(QJsonDocument(state.value("draftGeometry").toObject()).toJson(QJsonDocument::Compact));
     };
