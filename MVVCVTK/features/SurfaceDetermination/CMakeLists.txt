@@ -64,6 +64,7 @@ target_link_libraries(
         VTK::CommonDataModel
         VTK::FiltersCore
         VTK::FiltersGeneral
+        VTK::ImagingCore
         VTK::RenderingCore
 )
 SetTargetDefaults(surface_determination)

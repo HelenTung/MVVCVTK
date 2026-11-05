@@ -363,6 +363,27 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             panel->AttachAction(action.first,{},[panel,send,action](auto id,const auto& p){
                 send(id,p.isEmpty() ? panel->GetActionParameters("GlobalAutomatic") : p,action.second);
             },TestPolicy::Compute,true);
+        // 轻量轮廓预览：只读体数据、按当前阈值提取三个切片的 2D 等值线；
+        // 不占用 Compute busy，不写数据图、不产生结果节点。
+        panel->AttachAction("ContourPreview", {{"iso",0.0},{"cursor",QJsonArray{0.0,0.0,0.0}}},
+            [panel,feature](auto id,const auto& p){
+                const auto image=panel->GetSession()->GetImageDescriptor();
+                if(!image){panel->SetComplete(id,"Rejected",{{"message","当前没有可用体数据"}});return;}
+                SurfaceContourPreviewRequest request;
+                request.source=image->dataRevision;
+                request.iso=GetNumber(p,"iso");
+                request.planeRole=static_cast<HostRenderViewRole>(p.value("planeRole").toInt(2));
+                const auto cursor=p.value("cursor").toArray();
+                for(int axis=0;axis<3 && axis<cursor.size();++axis)
+                    request.cursorWorld[axis]=cursor[axis].toDouble();
+                const auto targetView=p.value("targetView").toString();
+                if(!targetView.isEmpty()) request.targetViews.viewIds.push_back(targetView.toStdString());
+                const auto admission=feature->SendRequest(std::move(request),{});
+                if(admission.status==SurfaceAdmissionStatus::Accepted)
+                    panel->SetComplete(id,"Succeeded",{{"message","轮廓预览已更新"}});
+                else
+                    panel->SetComplete(id,"Rejected",{{"message","轮廓预览不可用，请等待当前计算结束"}});
+            },TestPolicy::View);
     }
     for (const QString action : {QString("Stop"), QString("Visibility"), QString("Clear"), QString("ClearPreview")}) {
         QJsonObject defaults;
@@ -389,7 +410,8 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             });
             panel->SetAdmission(id, admission.status == SurfaceAdmissionStatus::Accepted,
                 {{"requestId", QString::number(admission.requestId)}, {"admission", static_cast<int>(admission.status)}});
-        }, action == "Stop" ? TestPolicy::Stop : TestPolicy::Change);
+        }, action == "Stop" ? TestPolicy::Stop
+            : action == "ClearPreview" ? TestPolicy::View : TestPolicy::Change);
     }
     // 表面图层显隐：3D 网格与 2D 截线独立开关，走同一 SurfaceVisibilityRequest。
     // 验证树修正：Set3DVisible 必须驱动 is3DVisible，SetSliceVisible 驱动 isSliceVisible；

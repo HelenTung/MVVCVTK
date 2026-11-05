@@ -2441,6 +2441,12 @@ bool PrototypePage::FieldEmpty(const QString& fieldId) const
     }
     return true;
 }
+void PrototypePage::SetFooterButtonVisible(const QString& id, bool visible)
+{
+    if (visible) m_footerHostHidden.remove(id);
+    else m_footerHostHidden.insert(id);
+    if (auto* button = m_footerButtons.value(id)) button->setVisible(visible);
+}
 void PrototypePage::UpdateFooterState()
 {
     // 空态：主按钮禁用并显示红字前置条件提示；填好后提示消失、按钮恢复。
@@ -2462,6 +2468,7 @@ void PrototypePage::UpdateFooterState()
     for (auto it = m_footerButtons.begin(); it != m_footerButtons.end(); ++it) {
         for (const auto& button : m_spec.footer) {
             if (button.id != it.key()) continue;
+            if (m_footerHostHidden.contains(it.key())) { it.value()->setVisible(false); break; }
             const bool applies = button.when.isEmpty() || MatchesWhen(button.when);
             // hidden 表示仅编辑态出现（姿态页确认/取消）；默认态不占位。
             it.value()->setVisible(applies && (!button.hidden || (m_spec.id == "pose" && m_poseEditing)));
@@ -3290,6 +3297,10 @@ void PrototypePage::SendCropSaveRoi()
 }
 void PrototypePage::SendFooter(const ProtoFooter& button)
 {
+    if (button.id == "surface-preview-roi") {
+        if (onCreateRoiFromPreview) onCreateRoiFromPreview();
+        return;
+    }
     // 撤销：按钮初始禁用，确认过一次姿态后才可用；阻止逻辑放在前置原因检查之前。
     if (button.id == "pose-undo") {
         if (!m_poseHasUndo) { SetStatus("当前没有可撤销的姿态调整。", true); return; }

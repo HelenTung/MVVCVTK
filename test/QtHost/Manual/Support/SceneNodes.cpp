@@ -24,8 +24,7 @@ QJsonArray GetSceneNodes(const QString& module, const QJsonObject& s, const QJso
             node["binding"] = part["binding"]; objects.append(node);
         }
     }
-    if (module == "Surface" && s["hasPreview"].toBool())
-        objects.append(Object("surface-preview:" + s["previewRequestId"].toString(), "等值面预览", s["isOverlayVisible"].toBool() ? "显示" : "隐藏"));
+    // 表面预览是模式内瞬态显示，不进入场景树/对象树。
     if (module == "Surface" && s["hasResult"].toBool() && s["hasMesh"].toBool() && !s["mesh"].toString().isEmpty() && !s["mesh"].toString().endsWith(":0"))
         objects.append(Object("surface:" + s["mesh"].toString(), "表面网格", s["isOverlayVisible"].toBool() ? "显示" : "隐藏"));
     if (module == "Gap" && s["hasResult"].toBool() && s["isCurrent"].toBool())

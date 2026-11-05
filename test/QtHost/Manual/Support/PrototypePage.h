@@ -202,6 +202,10 @@ public:
     std::function<void(bool)> onSurface3DVisible;
     std::function<void(bool)> onSurfaceSliceVisible;
     std::function<void()> onOpenReport;
+    // 页脚“由预览创建 ROI”：宿主直连，避免与面板动作双路分发。
+    std::function<void()> onCreateRoiFromPreview;
+    // 宿主控制页脚按钮可见性；UpdateFooterState 不得覆盖。
+    void SetFooterButtonVisible(const QString& id, bool visible);
     void InsertHeaderWidget(QWidget* widget);
 protected:
     void showEvent(QShowEvent* event) override;
@@ -251,6 +255,7 @@ private:
     QHash<QString, QWidget*> m_groupByTitle;
     QHash<QString, QJsonValue> m_values;
     QHash<QString, QPushButton*> m_footerButtons;
+    QSet<QString> m_footerHostHidden;
     QHash<QString, QLabel*> m_footerLabels;
     QHash<QString, QVector<QPair<QString, QString>>> m_referenceChoices;
     bool m_building = false;

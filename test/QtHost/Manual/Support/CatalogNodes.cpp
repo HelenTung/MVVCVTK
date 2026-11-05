@@ -313,10 +313,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if (s["hasCandidate"].toBool()) children.append(Node("artifact-candidate:" + s["requestId"].toString(), "校正候选", s["isCandidateCurrent"].toBool() ? "待发布" : "源输入已变化", {"Commit", "Discard"}, {{"Commit", QJsonObject{{"requestId", s["requestId"]}}}}, Quality(s["quality"].toObject())));
         if (!Ref(s["output"]).isEmpty()) children.append(Node("artifact-output:" + Ref(s["output"]), "校正体数据", s["isOutputCurrent"].toBool() ? "当前输入" : s["canSelectOutput"].toBool() ? "已发布" : "源输入已变化", {"SelectOutput", "RestoreSource"}));
     }
-    if (module == "Surface" && s["hasPreview"].toBool()) children.append(Node("surface-preview:" + s["previewRequestId"].toString(),
-        "等值面预览", s["isOverlayVisible"].toBool() ? "显示" : "隐藏",
-        {"CreateRoiFromPreview", "Visibility", "ClearPreview"},
-        {{"CreateRoiFromPreview", QJsonObject{{"previewRequestId", s["previewRequestId"].toString()}}}}));
+    // 预览是模式内的瞬态显示，不是算法结果，不进入对象树；切页/退出即消失。
     if (module == "Surface" && !Ref(s["mesh"]).isEmpty()) {
         // 计数、对象状态与量值由右键“属性”按需读取；目录树只保留表面节点与操作，避免逐对象展开。
         children.append(Node("surface:" + Ref(s["mesh"]), s["hasPreview"].toBool()?"保留的正式表面":"正式表面网格", !s["isFormalCurrent"].toBool() ? "旧来源的正式网格" : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
