@@ -3276,30 +3276,145 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     dumpState(QStringLiteral("PREVIEW"));
     capture(QStringLiteral("02-preview"));
 
-    // 3) 正式
-    const int beforeRecords = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray().size();
-    if (auto* run = findChild<QAbstractButton*>(QStringLiteral("surface-run"))) run->click();
-    const bool formalDone = waitFor([&] {
-        const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
-        for (int index = beforeRecords; index < records.size(); ++index) {
-            const auto record = records[index].toObject();
-            if (record.value(QStringLiteral("action")).toString() != QStringLiteral("GlobalAutomatic")) continue;
-            if (record.value(QStringLiteral("isTerminal")).toBool()) return true;
+    // 3) 正式：沿用本文件既有 SURFACEMODE determine-gate 的准入检查（workflow 空闲才点击），
+    //    避免 Data 激活等占用让 Surface 以 Busy 拒绝正式请求。60 s 是该既有门禁的保护值，
+    //    不新增业务验收门槛（TESTING 16.4：保护超时只防止测试跑飞，不作为验收判据）。
+    QString admissionBusy;
+    bool admissionClosing = false;
+    QElapsedTimer admissionClock; admissionClock.start();
+    const bool admissionIdle = waitFor([&] {
+        if (GetRuntime().workflow.GetIsClosing()) { admissionClosing = true; return true; }
+        const auto busy = GetRuntime().workflow.GetBusyOperation();
+        if (busy == 0) return true;
+        const auto record = GetRuntime().records.GetRecord(busy);
+        const auto state = QStringLiteral("busy=%1 module=%2 action=%3")
+            .arg(QString::number(busy), record.value(QStringLiteral("module")).toString(),
+                 record.value(QStringLiteral("action")).toString());
+        if (state != admissionBusy) {
+            admissionBusy = state;
+            note(QStringLiteral("FORMAL admission %1").arg(state));
         }
         return false;
+    }, 60000);
+    note(QStringLiteral("FORMAL admission idle=%1 closing=%2 elapsed_ms=%3%4")
+        .arg(admissionIdle ? 1 : 0).arg(admissionClosing ? 1 : 0).arg(admissionClock.elapsed())
+        .arg(admissionBusy.isEmpty() ? QString() : QStringLiteral(" last=%1").arg(admissionBusy)));
+    const bool admissionOk = admissionIdle && !admissionClosing;
+    require(admissionOk, "formal admission idle");
+    bool runClicked = false;
+    int beforeRecords = 0;
+    if (admissionOk) {
+        // 边界放在真正 idle 之后、点击之前，只匹配本次点击新增的操作记录。
+        beforeRecords = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray().size();
+        if (auto* run = findChild<QAbstractButton*>(QStringLiteral("surface-run"))) {
+            run->click();
+            runClicked = true;
+        }
+        else require(false, "surface-run button missing");
+    }
+
+    // 终态不等于完成：只有 admission 接纳且状态为 Succeeded 才算正式完成；
+    // 拒绝/失败/取消立即停止等待并明确记失败，不能把 terminal 当 done。
+    QString formalStatus, formalMessage;
+    QJsonObject formalAdmission, formalResult;
+    std::uint64_t formalOperationId = 0;
+    bool formalAccepted = false;
+    const bool formalTerminal = runClicked && waitFor([&] {
+        if (formalOperationId == 0) {
+            const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
+            for (int index = beforeRecords; index < records.size(); ++index) {
+                const auto record = records[index].toObject();
+                if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Surface")
+                    || record.value(QStringLiteral("action")).toString() != QStringLiteral("GlobalAutomatic")) continue;
+                bool ok = false;
+                const auto id = record.value(QStringLiteral("operationId")).toString().toULongLong(&ok);
+                if (ok && id != 0) { formalOperationId = id; break; }
+            }
+            if (formalOperationId == 0) return false;
+        }
+        const auto record = GetRuntime().records.GetRecord(formalOperationId);
+        if (record.isEmpty() || !record.value(QStringLiteral("isTerminal")).toBool()) return false;
+        formalStatus = record.value(QStringLiteral("status")).toString();
+        formalMessage = record.value(QStringLiteral("current")).toObject()
+            .value(QStringLiteral("message")).toString();
+        formalAdmission = record.value(QStringLiteral("admission")).toObject();
+        formalAccepted = formalAdmission.value(QStringLiteral("isAccepted")).toBool();
+        formalResult = record.value(QStringLiteral("result")).toObject();
+        return true;
     }, 300000);
-    const bool formalDisplayReady = waitFor([&] {
+    const bool formalSuccess = formalTerminal && formalStatus == QStringLiteral("Succeeded") && formalAccepted;
+    if (runClicked && !formalTerminal) require(false, "formal terminal record missing");
+    else if (runClicked && !formalSuccess) {
+        require(false, QStringLiteral("formal status=%1 accepted=%2 message=%3")
+            .arg(formalStatus).arg(formalAccepted ? 1 : 0).arg(formalMessage));
+    }
+
+    bool formalDisplayComplete = false, formalDisplayFailure = false;
+    // 60000 为本 bench 既有显示等待保护值，不是业务性能门槛（TESTING 16.4）。
+    const bool formalDisplaySettled = formalSuccess && waitFor([&] {
         auto* panel = surface();
         if (!panel) return true;
         panel->Observe();
         const auto state = panel->GetObservedState();
-        return state.value(QStringLiteral("isDisplayComplete")).toBool()
-            || state.value(QStringLiteral("hasDisplayFailure")).toBool();
+        formalDisplayComplete = state.value(QStringLiteral("isDisplayComplete")).toBool();
+        formalDisplayFailure = state.value(QStringLiteral("hasDisplayFailure")).toBool();
+        return formalDisplayComplete || formalDisplayFailure;
     }, 60000);
     pump(1200);
+    QJsonObject formalState;
+    if (auto* panel = surface()) {
+        panel->Observe();
+        formalState = panel->GetObservedState();
+        formalDisplayComplete = formalState.value(QStringLiteral("isDisplayComplete")).toBool();
+        formalDisplayFailure = formalState.value(QStringLiteral("hasDisplayFailure")).toBool();
+    }
+    const bool formalCurrent = formalState.value(QStringLiteral("isFormalCurrent")).toBool();
+    const bool formalHasMesh = !formalState.value(QStringLiteral("mesh")).toString().isEmpty();
+    // 等待必须在保护期限内实际完成；超时后即使 pump 让状态迟到完成，也不能假绿。
+    const bool formalDisplayReady = formalDisplaySettled && formalDisplayComplete && !formalDisplayFailure;
+    const auto formalMeshRef = formalState.value(QStringLiteral("mesh")).toString();
+    const auto formalSourceRef = formalState.value(QStringLiteral("formalSource")).toString();
+    const auto admissionRequestId = formalAdmission.value(QStringLiteral("requestId")).toString();
+    const auto resultRequestId = formalResult.value(QStringLiteral("requestId")).toString();
+    const auto resultMeshRef = formalResult.value(QStringLiteral("mesh")).toString();
+    const auto resultSourceRef = formalResult.value(QStringLiteral("formalSource")).toString();
+    const bool formalRequestLinked = !admissionRequestId.isEmpty() && admissionRequestId == resultRequestId;
+    const bool formalResultLinked = !resultMeshRef.isEmpty() && resultMeshRef == formalMeshRef
+        && !formalSourceRef.isEmpty() && resultSourceRef == formalSourceRef;
+    // 树节点按本次结果 ref 绑定；同名旧节点/替换节点不能只靠标题子串命中。
+    bool formalInTree = false;
+    if (auto* tree = findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"))) {
+        std::function<void(QTreeWidgetItem*)> walk = [&](QTreeWidgetItem* item) {
+            if (!item || formalInTree) return;
+            const auto node = item->data(0, Qt::UserRole).toJsonObject();
+            if (node.value(QStringLiteral("id")).toString()
+                    == QStringLiteral("published:") + formalMeshRef
+                && node.value(QStringLiteral("ref")).toString() == formalMeshRef) formalInTree = true;
+            for (int index = 0; index < item->childCount() && !formalInTree; ++index) walk(item->child(index));
+        };
+        for (int index = 0; index < tree->topLevelItemCount() && !formalInTree; ++index) walk(tree->topLevelItem(index));
+    }
+    const bool formalPreviewCleared = !GetRuntime().surfacePreviewDisplayed && countContourActors() == 0;
+    note(QStringLiteral("FORMAL_STATE status=%1 accepted=%2 settled=%3 current=%4 hasMesh=%5 display_complete=%6 display_failure=%7 tree_result=%8 preview=%9")
+        .arg(formalStatus).arg(formalAccepted ? 1 : 0).arg(formalDisplaySettled ? 1 : 0)
+        .arg(formalCurrent ? 1 : 0).arg(formalHasMesh ? 1 : 0)
+        .arg(formalDisplayComplete ? 1 : 0).arg(formalDisplayFailure ? 1 : 0)
+        .arg(formalInTree ? 1 : 0).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0));
+    note(QStringLiteral("FORMAL_LINK request=%1 result=%2 tree_ref=%3 mesh=%4 source=%5")
+        .arg(formalRequestLinked ? 1 : 0).arg(formalResultLinked ? 1 : 0)
+        .arg(formalInTree ? 1 : 0).arg(formalMeshRef, formalSourceRef));
     note(QStringLiteral("PHASE formal done=%1 display_ready=%2 preview=%3 contourActors=%4")
-        .arg(formalDone ? 1 : 0).arg(formalDisplayReady ? 1 : 0)
+        .arg(formalSuccess ? 1 : 0).arg(formalDisplayReady ? 1 : 0)
         .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0).arg(countContourActors()));
+    if (formalSuccess) {
+        require(formalDisplaySettled, "formal display settled within protection timeout");
+        require(formalCurrent && formalHasMesh, "formal result current mesh");
+        require(formalRequestLinked, "formal admission and result request ids match");
+        require(formalResultLinked, "formal result refs linked to current state");
+        require(formalInTree, "formal result ref in tree");
+        require(formalDisplayComplete && !formalDisplayFailure, "formal display complete without failure");
+        require(formalPreviewCleared, "formal clears preview");
+    }
     RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-formal"));
     measure(QStringLiteral("formal"), 20);
     dumpState(QStringLiteral("FORMAL"));
@@ -13479,6 +13594,12 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         UpdateMeasurements();
         ApplySurfaceDisplayDefault();
         MaybeRequestContourForSliceChange();
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) {
+            GetRuntime().surfacePreviewDisplayed = feature->GetHasContourPreview()
+                || feature->GetPreviewSnapshot() != nullptr;
+        }
+        UpdateSurfacePreviewRoiButton();
         QueueObserve();
     };
     runtime.pump.onViewRendered = [this, &runtime](const HostViewRenderResult& rendered) {
@@ -13488,6 +13609,10 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     };
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) {
+            if (feature->GetHasContourPreview()) GetRuntime().surfacePreviewDisplayed = true;
+        }
         if (GetRuntime().surfaceContourFramePending) {
             std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
             GetRuntime().surfaceContourFramePending = false;
