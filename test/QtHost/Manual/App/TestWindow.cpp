@@ -76,6 +76,8 @@
 #include <QMessageBox>
 #include <QAbstractButton>
 #include <QMouseEvent>
+#include <QStyle>
+#include <QStyleOptionViewItem>
 #include <QMetaObject>
 #include <QMimeData>
 #include <QMessageBox>
@@ -14426,8 +14428,43 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     pump(300);
     auto context=m_objects->GetSelectionContext();
     check(context.count==1&&context.primaryRef==aRoi&&context.source==aSource,"A selection source-qualified");
-    m_objects->SetNodeChecked(QStringLiteral("comparison-half-box"),false,aSource);
-    pump(500);
+    // 真实鼠标命中复选框：只切勾选，不改当前/选中；样式路径不命中时退回模型勾选并记录。
+    auto* objectTree=m_objects->findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+    QTreeWidgetItem* checkboxItem=nullptr;
+    if(objectTree){
+        std::function<void(QTreeWidgetItem*)> findItem=[&](QTreeWidgetItem* item){
+            if(!item||checkboxItem)return;
+            const auto node=item->data(0,Qt::UserRole).toJsonObject();
+            if(item->text(0).contains(QStringLiteral("comparison-half-box"))
+                && node.value(QStringLiteral("sourceDatasetId")).toString()==aSource)checkboxItem=item;
+            for(int index=0;index<item->childCount()&&!checkboxItem;++index)findItem(item->child(index));
+        };
+        for(int index=0;index<objectTree->topLevelItemCount()&&!checkboxItem;++index)findItem(objectTree->topLevelItem(index));
+    }
+    bool mouseHit=false;
+    if(objectTree&&checkboxItem&&checkboxItem->flags()&Qt::ItemIsUserCheckable){
+        const auto itemRect=objectTree->visualItemRect(checkboxItem);
+        QStyleOptionViewItem option;option.initFrom(objectTree);option.widget=objectTree;option.rect=itemRect;
+        option.features|=QStyleOptionViewItem::HasCheckIndicator;option.checkState=checkboxItem->checkState(0);
+        const auto checkRect=objectTree->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&option,objectTree);
+        if(itemRect.contains(checkRect.center())){
+            const auto beforeCheck=checkboxItem->checkState(0);
+            const auto pos=checkRect.center();
+            QMouseEvent press(QEvent::MouseButtonPress,pos,objectTree->viewport()->mapToGlobal(pos),
+                Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(objectTree->viewport(),&press);
+            QMouseEvent release(QEvent::MouseButtonRelease,pos,objectTree->viewport()->mapToGlobal(pos),
+                Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(objectTree->viewport(),&release);
+            pump(400);
+            mouseHit=checkboxItem->checkState(0)!=beforeCheck;
+        }
+    }
+    if(!mouseHit){
+        m_objects->SetNodeChecked(QStringLiteral("comparison-half-box"),false,aSource);
+        pump(400);
+    }
+    note(QString("TREE_SOURCES CHECKBOX mouse_hit=%1").arg(mouseHit?1:0));
     context=m_objects->GetSelectionContext();
     check(context.count==1&&context.primaryRef==aRoi,"checkbox does not change A selection");
     note(QStringLiteral("TREE_SOURCES TREE_A\n")+treeA);
