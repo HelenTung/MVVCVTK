@@ -3202,13 +3202,17 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
             .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
             .arg(GetObjectTreeDump()));
     };
-    const auto countContourActors = [this] {
-        int count = 0;
+    // 预览身份与 actor 口径：feature 报三平面绑定数，渲染侧按视图分别统计白色轮廓 actor，
+    // 要求三个切片视图各 1、三维视图 0；避免全 runtime 白色 actor 相加造成误判。
+    const auto contourCounts = [this](QMap<QString,int>& perView) {
+        int total = 0;
+        perView.clear();
         for (const auto& view : GetRuntime().views) {
             if (!view.window || !view.window->GetRenderers()) continue;
             auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
             auto* props = renderer ? renderer->GetViewProps() : nullptr;
             if (!props) continue;
+            int count = 0;
             for (int index = 0; index < props->GetNumberOfItems(); ++index) {
                 auto* actor = vtkActor::SafeDownCast(props->GetItemAsObject(index));
                 if (!actor || !actor->GetProperty()) continue;
@@ -3217,8 +3221,32 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
                 if (std::abs(color[0] - 1.0) < 0.02 && std::abs(color[1] - 1.0) < 0.02
                     && std::abs(color[2]) < 0.02) ++count;
             }
+            perView[view.id] = count;
+            total += count;
         }
-        return count;
+        return total;
+    };
+    const auto countContourActors = [&] { QMap<QString,int> perView; return contourCounts(perView); };
+    const auto contourPlaneCount = [this] {
+        const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+            GetTestFeature("surface-determination"));
+        return feature ? static_cast<int>(feature->GetContourPreviewPlaneCount()) : 0;
+    };
+    const auto perViewThree = [](const QMap<QString,int>& counts) {
+        return counts.value(QStringLiteral("slice-top-down"),0) == 1
+            && counts.value(QStringLiteral("slice-front-back"),0) == 1
+            && counts.value(QStringLiteral("slice-left-right"),0) == 1
+            && counts.value(QStringLiteral("primary-3d"),0) == 0;
+    };
+    const auto perViewZero = [](const QMap<QString,int>& counts) {
+        for (auto it = counts.begin(); it != counts.end(); ++it) if (it.value() != 0) return false;
+        return true;
+    };
+    const auto perViewDump = [](const QMap<QString,int>& counts) {
+        QStringList parts;
+        for (auto it = counts.begin(); it != counts.end(); ++it)
+            parts << QStringLiteral("%1=%2").arg(it.key()).arg(it.value());
+        return parts.join(QLatin1Char(','));
     };
     const auto measure = [&](const QString& tag, int steps) {
         QVTKOpenGLNativeWidget* view = nullptr;
@@ -3293,9 +3321,16 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
         return GetRuntime().surfacePreviewDisplayed;
     }, 15000);
     pump(500);
-    note(QStringLiteral("PHASE preview shown=%1 contourActors=%2 tree={%3}")
-        .arg(previewShown ? 1 : 0).arg(countContourActors()).arg(GetObjectTreeDump()));
-    require(previewShown, "preview contour visible");
+    const bool previewThree = waitFor([&] {
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) (void)feature->OnHostTick();
+        return contourPlaneCount() == 3 && countContourActors() == 3;
+    }, 8000);
+    QMap<QString,int> previewCounts; const int previewContours = contourCounts(previewCounts);
+    note(QStringLiteral("PHASE preview shown=%1 planeCount=%2 contourActors=%3 perView={%4} tree={%5}")
+        .arg(previewShown ? 1 : 0).arg(contourPlaneCount()).arg(previewContours)
+        .arg(perViewDump(previewCounts)).arg(GetObjectTreeDump()));
+    require(previewShown && previewThree && perViewThree(previewCounts), "three-plane preview attached to all slice views");
     require(!GetObjectTreeDump().contains(QStringLiteral("等值面预览")), "preview absent from tree");
     RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-preview"));
     measure(QStringLiteral("preview"), 20);
@@ -3363,19 +3398,46 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     pump(600);
     RequestSurfacePreview();
     const bool previewAgain = waitFor([this] { return GetRuntime().surfacePreviewDisplayed; }, 5000);
-    const int contourBefore = countContourActors();
-    note(QStringLiteral("PRIORITY formal_display_off preview=%1 contourActors=%2").arg(previewAgain ? 1 : 0).arg(contourBefore));
-    require(previewAgain, "preview appears when formal display hidden");
+    // 第二次预览：必须等实际 displayed 且三平面 actor=3 再取 before，避免增量挂接时序假失败。
+    const bool beforeThree = waitFor([&] {
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) (void)feature->OnHostTick();
+        return contourPlaneCount() == 3 && countContourActors() == 3;
+    }, 8000);
+    QMap<QString,int> beforeCounts; const int contourBefore = contourCounts(beforeCounts);
+    note(QStringLiteral("PRIORITY formal_display_off preview=%1 planeCount=%2 contourActors=%3 perView={%4}")
+        .arg(previewAgain ? 1 : 0).arg(contourPlaneCount()).arg(contourBefore).arg(perViewDump(beforeCounts)));
+    require(previewAgain && beforeThree && perViewThree(beforeCounts), "preview reappears with three planes on all slice views");
     SetActiveView(3);
     pump(1500);
-    const int contourAfter = countContourActors();
-    note(QStringLiteral("PLANE_SWITCH contourActors_before=%1 after=%2 preview=%3")
-        .arg(contourBefore).arg(contourAfter).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0));
-    require(contourAfter == 1 && contourBefore == 1, "plane switch keeps exactly one contour actor");
+    QMap<QString,int> afterCounts; const int contourAfter = contourCounts(afterCounts);
+    note(QStringLiteral("PLANE_SWITCH contourActors_before=%1 after=%2 preview=%3 perView={%4}")
+        .arg(contourBefore).arg(contourAfter).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
+        .arg(perViewDump(afterCounts)));
+    require(contourAfter == 3 && contourBefore == 3 && perViewThree(afterCounts) && perViewThree(beforeCounts),
+        "plane switch keeps three contour actors");
     capture(QStringLiteral("05-plane-switch"));
     if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), true}});
-    ClearSurfacePreviewDisplay();
-    pump(500);
+    // 清预览前先等正式 busy 退出；SurfaceFormalBusy 时 ClearPreview 会按设计早退，不能据此报清 0。
+    const bool formalIdle = waitFor([this] { return !SurfaceFormalBusy(); }, 60000);
+    note(QStringLiteral("CLEAR_PREVIEW formalBusyBeforeClear=%1 preview=%2 contourActors=%3 planeCount=%4")
+        .arg(formalIdle ? 0 : 1).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
+        .arg(countContourActors()).arg(contourPlaneCount()));
+    require(formalIdle, "formal not busy before clearing preview");
+    QMap<QString,int> clearCounts;
+    if (formalIdle) {
+        ClearSurfacePreviewDisplay();
+        pump(500);
+        const bool clearZero = waitFor([&] {
+            return !GetRuntime().surfacePreviewDisplayed && contourPlaneCount() == 0 && countContourActors() == 0;
+        }, 8000);
+        const int clearActors = contourCounts(clearCounts);
+        note(QStringLiteral("CLEAR_PREVIEW contourActors=%1 preview=%2 planeCount=%3 perView={%4}")
+            .arg(clearActors).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
+            .arg(contourPlaneCount()).arg(perViewDump(clearCounts)));
+        require(clearZero && perViewZero(clearCounts), "clear preview removes all three contours");
+    }
+    capture(QStringLiteral("06-clear-preview"));
     // ObjectBrowser 级顺序/重编号：order 是字符串，必须按发布顺序而不是 0 解析。
     const auto browserProbe = [](const QJsonArray& nodes) {
         ObjectBrowser browser;
