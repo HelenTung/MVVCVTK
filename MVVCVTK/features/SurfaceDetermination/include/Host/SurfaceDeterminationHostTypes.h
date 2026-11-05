@@ -175,9 +175,20 @@ struct SurfaceObjectSelectionRequest final {
     HostViewTargets targetViews;
 };
 struct SurfaceObjectPickModeRequest final {bool isEnabled=false;};
+// 轻量预览：只按当前阈值提取“当前一个切片平面”的 2D 等值线；
+// 平面由 planeRole 决定（XY=TopDownSlice 等），不做完整表面提取、
+// 不写数据图、不产生结果节点。新请求直接替换旧轮廓。
+struct SurfaceContourPreviewRequest final {
+    DataRevisionRef source;
+    double iso = 0.0;
+    HostRenderViewRole planeRole = HostRenderViewRole::TopDownSlice;
+    std::array<double, 3> cursorWorld{ 0.0, 0.0, 0.0 };
+    HostViewTargets targetViews;
+};
 namespace SurfaceObjectBindingKeys {inline constexpr std::string_view Select="surface.object.select.pointer";}
 using SurfaceDeterminationRequest = std::variant<SurfaceStartRequest, SurfaceStopRequest,
     SurfaceVisibilityRequest, SurfaceClearRequest, SurfaceClearPreviewRequest,
+    SurfaceContourPreviewRequest,
     SurfaceObjectSelectionRequest,SurfaceObjectPickModeRequest>;
 
 enum class SurfaceAdmissionStatus : std::uint8_t {

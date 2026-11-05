@@ -18,6 +18,7 @@
 #include <chrono>
 #include <functional>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1106,6 +1107,74 @@ void TestCompletionCapacity(Checks& checks)
 }
 
 
+void TestContourPreviewLifecycle(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "contour fixture attaches");
+    const auto source = host.data->GetPrimaryImage();
+    const auto commit = host.data->GetDataGraph().commitId;
+    SurfaceContourPreviewRequest request;
+    request.source = source->data->self;
+    request.iso = 500.0;
+    request.planeRole = HostRenderViewRole::TopDownSlice;
+    request.cursorWorld = { 15.5, 15.5, 15.5 };
+    const auto admission = feature.SendRequest(request);
+    checks.Get(admission.status == SurfaceAdmissionStatus::Accepted
+        && host.views->sliceOverlay->overlays.size() == 1
+        && host.views->overlay->overlays.empty()
+        && !feature.GetPreviewSnapshot() && !feature.GetSurfaceSnapshot()
+        && host.data->GetDataGraph().commitId == commit,
+        "contour preview draws the current slice overlay only, without result, graph write, or 3D overlay");
+    // 切换平面：旧轮廓必须被替换，不得残留第二份 actor。
+    SurfaceContourPreviewRequest switchPlane = request;
+    switchPlane.planeRole = HostRenderViewRole::FrontBackSlice;
+    checks.Get(feature.SendRequest(switchPlane).status == SurfaceAdmissionStatus::Accepted
+        && host.views->sliceOverlay->overlays.size() == 1,
+        "switching contour plane replaces the previous plane instead of accumulating overlays");
+    SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
+    checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
+        && host.views->sliceOverlay->overlays.empty(),
+        "clearing contour preview removes every slice overlay");
+    checks.Get(feature.DetachHost(), "contour fixture detaches");
+}
+
+void TestContourLatency(Checks& checks)
+{
+    // 1000×1000 基准：单平面 contour 请求到 actor 挂接完成的耗时。
+    TestHost host(BuildSnapshot({1000, 1000, 2}, {1, 1, 1}, {0, 0, 0},
+        {1,0,0,0,1,0,0,0,1}, VTK_FLOAT, [](const Point3& p) {
+            return p[0] < 500 ? 0.0 : 1000.0;
+        }));
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "contour latency fixture attaches");
+    const auto source = host.data->GetPrimaryImage();
+    std::vector<double> times;
+    for (int index = 0; index < 10; ++index) {
+        SurfaceContourPreviewRequest request;
+        request.source = source->data->self;
+        request.iso = 500.0;
+        request.planeRole = HostRenderViewRole::TopDownSlice;
+        request.cursorWorld = { 15.5, 15.5, static_cast<double>(index % 2) };
+        const auto started = std::chrono::steady_clock::now();
+        const auto admission = feature.SendRequest(request);
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        checks.Get(admission.status == SurfaceAdmissionStatus::Accepted,
+            "contour latency request is accepted");
+        times.push_back(elapsed);
+    }
+    std::sort(times.begin(), times.end());
+    const double p50 = times[times.size() / 2];
+    const double p95 = times[std::min(times.size() - 1, static_cast<std::size_t>(times.size() * 0.95))];
+    const double maximum = times.back();
+    std::cout << "CONTOUR_LATENCY synthetic=1000x1000 n=" << times.size()
+              << " p50_ms=" << p50 << " p95_ms=" << p95 << " max_ms=" << maximum << '\n';
+    // 单元测试只做数量级兜底；100 ms 指标由验收运行报告，不在并发 CI 中硬判。
+    checks.Get(maximum < 1000.0, "contour latency stays within a sane bound");
+    checks.Get(feature.DetachHost(), "contour latency fixture detaches");
+}
+
 void TestPurposeIsolation(Checks& checks)
 {
     TestHost host(BuildSphere());
@@ -1484,6 +1553,8 @@ int GetSurfaceLifecycleFailCount()
     TestBindingAbaAndDisplayRetry(checks);
     TestCommitObserverReentry(checks);
     TestCompletionCapacity(checks);
+    TestContourPreviewLifecycle(checks);
+    TestContourLatency(checks);
     TestPurposeIsolation(checks);
     TestExplicitScopesAndHistory(checks);
     TestObjectHistoryAndSelection(checks);

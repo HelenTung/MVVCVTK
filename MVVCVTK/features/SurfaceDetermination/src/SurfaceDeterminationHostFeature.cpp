@@ -16,6 +16,7 @@
 
 #include <vtkCellArray.h>
 #include <vtkImageData.h>
+#include <vtkMarchingSquares.h>
 #include "Render/Contracts/SlicePlaneState.h"
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
@@ -33,6 +34,7 @@
 #include <future>
 #include <exception>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -252,6 +254,9 @@ private:
     void SetTransientResult(const RequestEntry& request, SurfaceAlgorithmResult& result, std::uint64_t requestId,
         SurfacePreparedMeshes display);
     bool ClearPreview();
+    // 轻量 2D 等值线预览：只读体数据，按切片位置提取三条轮廓；不产生结果。
+    bool SetContourPreview(const SurfaceContourPreviewRequest& request);
+    void RemoveContourPreview();
     std::shared_ptr<const SurfaceGenerationSnapshot> GetDisplayGeneration() const;
     bool GetRoiCurrent(const RoiReadSnapshot& roi, DataPublishPolicy policy) const;
     std::vector<HostFeatureView> GetTargetViews(
@@ -320,6 +325,10 @@ private:
     VtkImageGridSnapshot m_activeSource;
     std::vector<HostFeatureView> m_activeViews;
     std::vector<OverlayBinding> m_bindings,m_objectBindings;
+    // 预览轮廓只挂在切片视图，独立于正式表面绑定；ClearPreview 一并回收。
+    std::vector<OverlayBinding> m_contourBindings;
+    std::vector<vtkSmartPointer<vtkPolyData>> m_contourData;
+    bool m_hasContourPreview = false;
     std::unique_ptr<ObjectJob> m_objectJob;
     std::vector<std::unique_ptr<ObjectJob>> m_retiredObjectJobs;
     std::shared_ptr<const FeatureInternal::InputReads> m_objectReaders;
@@ -778,6 +787,15 @@ SurfaceDeterminationHostFeature::Impl::SendRequest(
         const auto id=GetNextRequestId();const auto state=GetState();
         SendComplete(std::move(onComplete),BuildResult(id,SurfaceResultStatus::Succeeded,SurfaceFailureReason::None,
             state.sourceRevision,state.resultRevision,state.pointCount,state.objectCount,"Surface object picking mode updated."));return {SurfaceAdmissionStatus::Accepted,id};
+    }
+    if (const auto* contour = std::get_if<SurfaceContourPreviewRequest>(&request)) {
+        const std::uint64_t contourId = GetNextRequestId();
+        if (!SetContourPreview(*contour)) return { SurfaceAdmissionStatus::InvalidRequest, 0 };
+        const auto state = GetState();
+        SendComplete(std::move(onComplete), BuildResult(contourId, SurfaceResultStatus::Succeeded,
+            SurfaceFailureReason::None, contour->source, state.resultRevision,
+            state.pointCount, state.objectCount, "Surface contour preview updated."));
+        return { SurfaceAdmissionStatus::Accepted, contourId };
     }
     if (m_service->GetIsBusy() || !m_requests.empty()) {
         admission.status = SurfaceAdmissionStatus::Busy;
@@ -1545,6 +1563,115 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
     return !m_isDisplayPending;
 }
 
+void SurfaceDeterminationHostFeature::Impl::RemoveContourPreview()
+{
+    RemoveBindings(m_contourBindings);
+    m_contourData.clear();
+    m_hasContourPreview = false;
+}
+
+bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
+    const SurfaceContourPreviewRequest& request)
+{
+    const auto started = std::chrono::steady_clock::now();
+    if (!m_data || !m_host || !m_views || !std::isfinite(request.iso)) return false;
+    // 完整预览/正式计算在途时不允许再建轻量轮廓，避免两套预览叠加。
+    if (GetPreviewSnapshot() || !m_requests.empty()) return false;
+    const auto graph = m_data->GetDataGraph();
+    const auto source = m_data->GetImageGrid(graph, request.source);
+    if (!source || !source->image
+        || !SurfaceContract::GetSourceCurrent(*m_data, graph, request.source, source->binding))
+        return false;
+    HostViewTargets targets = request.targetViews;
+    if (!GetTargetsUsed(targets)) targets.viewRoles = { request.planeRole };
+    const auto views = GetTargetViews(targets);
+    if (views.empty()) return false;
+    // 只算当前一个平面：优先 planeRole 匹配的视图，否则使用唯一目标视图。
+    HostFeatureView view = views.front();
+    for (const auto& candidate : views)
+        if (candidate.role == request.planeRole) { view = candidate; break; }
+    int axis = -1;
+    switch (view.role) {
+    case HostRenderViewRole::TopDownSlice: axis = 2; break;
+    case HostRenderViewRole::FrontBackSlice: axis = 1; break;
+    case HostRenderViewRole::LeftRightSlice: axis = 0; break;
+    default: return false;
+    }
+    auto* image = source->image.GetPointer();
+    int dims[3] = { 0, 0, 0 };
+    image->GetDimensions(dims);
+    if (axis < 0 || dims[axis] <= 0) return false;
+    double point[3] = { request.cursorWorld[0], request.cursorWorld[1], request.cursorWorld[2] };
+    double continuous[3] = { 0.0, 0.0, 0.0 };
+    image->TransformPhysicalPointToContinuousIndex(point, continuous);
+    int slice = static_cast<int>(std::lround(continuous[axis]));
+    slice = std::max(0, std::min(dims[axis] - 1, slice));
+    // 平面切换先丢弃旧平面轮廓，避免新平面计算期间旧轮廓残留；同平面则保留到新结果就绪。
+    const bool samePlane = m_contourBindings.size() == 1 && m_contourBindings.front().viewId == view.id;
+    if (!samePlane) RemoveContourPreview();
+    vtkSmartPointer<vtkPolyData> data;
+    try {
+        // 复用 VTK 现有 2D 切片等值线：直接对 3D 体数据指定单个 i-j-k 平面，
+        // 不做整卷复制、不提取 3D 表面，单平面 1000×1000 目标 ≤100 ms。
+        auto squares = vtkSmartPointer<vtkMarchingSquares>::New();
+        squares->SetInputData(image);
+        if (axis == 0) squares->SetImageRange(slice, slice, 0, dims[1] - 1, 0, dims[2] - 1);
+        else if (axis == 1) squares->SetImageRange(0, dims[0] - 1, slice, slice, 0, dims[2] - 1);
+        else squares->SetImageRange(0, dims[0] - 1, 0, dims[1] - 1, slice, slice);
+        squares->SetNumberOfContours(1);
+        squares->SetValue(0, request.iso);
+        squares->Update();
+        auto* output = squares->GetOutput();
+        if (output && output->GetNumberOfPoints() != 0) {
+            data = vtkSmartPointer<vtkPolyData>::New();
+            data->ShallowCopy(output);
+        }
+    }
+    catch (...) { RemoveContourPreview(); return false; }
+    const auto built = std::chrono::steady_clock::now();
+    // 阈值落在切片数据范围外时没有等值线：清掉旧轮廓并按成功处理，避免重试风暴。
+    if (!data) { RemoveContourPreview(); return true; }
+
+    auto service = m_views->GetOverlayPort(view.id);
+    if (!service) { RemoveContourPreview(); return false; }
+    // 同一平面/同一视图复用现有 actor 与 mapper，只更新输入几何；避免每次请求重建管线。
+    std::shared_ptr<SurfaceContourOverlayStrategy> reuse;
+    if (m_contourBindings.size() == 1 && m_contourBindings.front().viewId == view.id)
+        reuse = std::dynamic_pointer_cast<SurfaceContourOverlayStrategy>(m_contourBindings.front().overlay);
+    if (reuse) {
+        reuse->SetInputData(data);
+        m_contourData.clear();
+        m_contourData.push_back(data);
+    } else {
+        RemoveContourPreview();
+        auto overlay = std::make_shared<SurfaceContourOverlayStrategy>();
+        overlay->SetInputData(data);
+        if (!service->AttachOverlay(overlay)) {
+            service->RemoveOverlay(overlay);
+            RemoveContourPreview();
+            return false;
+        }
+        m_contourData.push_back(data);
+        m_contourBindings.push_back({ service, overlay, view.id });
+    }
+    m_hasContourPreview = true;
+    const auto attached = std::chrono::steady_clock::now();
+    auto active = GetViewIds(views);
+    for (const auto& binding : m_bindings) active.push_back(binding.viewId);
+    std::sort(active.begin(), active.end());
+    active.erase(std::unique(active.begin(), active.end()), active.end());
+    if (!m_host->SetActiveViews(active)) { RemoveContourPreview(); return false; }
+    (void)m_host->SendWorkAvailable();
+    const auto finish = std::chrono::steady_clock::now();
+    std::cout << "SURFACE_CONTOUR plane=" << static_cast<int>(view.role)
+              << " slice=" << slice << " dims=" << dims[0] << "x" << dims[1] << "x" << dims[2]
+              << " build_ms=" << std::chrono::duration<double, std::milli>(built - started).count()
+              << " attach_ms=" << std::chrono::duration<double, std::milli>(attached - built).count()
+              << " total_ms=" << std::chrono::duration<double, std::milli>(finish - started).count()
+              << " points=" << (data ? data->GetNumberOfPoints() : 0) << std::endl;
+    return true;
+}
+
 bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
 {
     // 契约：ClearPreview 只终止并移除“预览”。没有预览时必须是无副作用的空操作，
@@ -1561,7 +1688,11 @@ bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
         const std::lock_guard<std::mutex> lock(m_stateMutex);
         hadPreview = m_preview != nullptr || m_previewSource != nullptr || !m_previewViews.empty();
     }
-    // 幂等：无预览直接成功返回，正式显示与 state 保持原样。
+    const bool hadContour = m_hasContourPreview;
+    // 幂等：无预览（完整预览与轻量轮廓都没有）直接成功返回，正式显示与 state 保持原样。
+    if (!hadPreview && !hadContour) return true;
+    if (hadContour) RemoveContourPreview();
+    // 只有轻量轮廓时，正式 state/显示从未被改写，清理后直接成功。
     if (!hadPreview) return true;
 
     const auto before = GetState();
