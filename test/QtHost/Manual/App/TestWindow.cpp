@@ -12283,6 +12283,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         // 2D/3D 同源核验：同一 Host 草稿写入三张切片视图，投影位置至少有一个二维视图随拖动变化。
         int changed2DViews=0;
         if(const auto newPoint=controlPoint(after)){
+            note(QString("CONTROLPOINT %1 before=%2,%3,%4 after=%5,%6,%7")
+                .arg(shape).arg((*point)[0],0,'g',12).arg((*point)[1],0,'g',12).arg((*point)[2],0,'g',12)
+                .arg((*newPoint)[0],0,'g',12).arg((*newPoint)[1],0,'g',12).arg((*newPoint)[2],0,'g',12));
             for(int index=1;index<static_cast<int>(m_views.size());++index){
                 const auto before2D=projectSourcePoint(*point,index);
                 const auto after2D=projectSourcePoint(*newPoint,index);
