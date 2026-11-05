@@ -12533,12 +12533,14 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
             auto* renderer=vtkRenderer::SafeDownCast(renderers->GetItemAsObject(rendererIndex));
             if(!renderer)continue;
             if(renderer->GetActors()){
-                renderer->GetActors()->InitTraversal();
-                while(auto* prop=renderer->GetActors()->GetNextProp())if(scanProp(prop))break;
+                auto* actorCollection=renderer->GetActors();
+                for(int actorIndex=0;actorIndex<actorCollection->GetNumberOfItems();++actorIndex)
+                    if(scanProp(vtkProp::SafeDownCast(actorCollection->GetItemAsObject(actorIndex))))break;
             }
             if(renderer->GetVolumes()){
-                renderer->GetVolumes()->InitTraversal();
-                while(auto* volume=renderer->GetVolumes()->GetNextVolume())if(scanProp(volume))break;
+                auto* volumeCollection=renderer->GetVolumes();
+                for(int volumeIndex=0;volumeIndex<volumeCollection->GetNumberOfItems();++volumeIndex)
+                    if(scanProp(vtkVolume::SafeDownCast(volumeCollection->GetItemAsObject(volumeIndex))))break;
             }
         }
         return matrix;
