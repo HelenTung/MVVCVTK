@@ -50,6 +50,15 @@ SessionRuntime* DatasetSessionManager::GetActive() const
     return Find(m_activeKey);
 }
 
+std::vector<SessionRuntime*> DatasetSessionManager::GetRuntimes() const
+{
+    std::vector<SessionRuntime*> runtimes;
+    runtimes.reserve(m_runtimes.size());
+    for (const auto& entry : m_runtimes)
+        if (entry.second) runtimes.push_back(entry.second.get());
+    return runtimes;
+}
+
 bool DatasetSessionManager::SetActive(const std::string& datasetKey)
 {
     if (Find(datasetKey) == nullptr) return false;
