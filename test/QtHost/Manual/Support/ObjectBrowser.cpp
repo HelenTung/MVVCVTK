@@ -2,11 +2,17 @@
 #include "UiText.h"
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
+#include <QAbstractItemView>
 #include <QHeaderView>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QToolButton>
 #include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QMessageBox>
 #include <QMenu>
+#include <algorithm>
 #include <QSignalBlocker>
 #include <QScrollBar>
 #include <QSet>
@@ -85,9 +91,32 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     auto* layout = new QVBoxLayout(this); layout->setContentsMargins(0,0,0,0);layout->setSpacing(8);
     m_search = new QLineEdit(this); m_search->setObjectName("objectSearch");
     m_search->setPlaceholderText("搜索对象"); m_search->setAccessibleName("搜索对象"); m_search->setClearButtonEnabled(true); layout->addWidget(m_search);
+    // 多选与批量操作是树端能力；全选/反选放在树上方，不占参数页。
+    auto* selectionRow = new QWidget(this);
+    auto* selectionLine = new QHBoxLayout(selectionRow);
+    selectionLine->setContentsMargins(0, 0, 0, 0); selectionLine->setSpacing(6);
+    auto* selectAll = new QToolButton(selectionRow);
+    selectAll->setObjectName("scene-select-all"); selectAll->setText("全选");
+    selectAll->setProperty("uiCompact", true); selectAll->setToolTip("选择场景树中全部可选节点。");
+    auto* invert = new QToolButton(selectionRow);
+    invert->setObjectName("scene-invert-selection"); invert->setText("反选");
+    invert->setProperty("uiCompact", true); invert->setToolTip("反转场景树当前选择。");
+    selectionLine->addWidget(selectAll); selectionLine->addWidget(invert); selectionLine->addStretch(1);
+    layout->addWidget(selectionRow);
+    connect(selectAll, &QToolButton::clicked, this, [this] {
+        QTreeWidgetItemIterator it(m_tree);
+        while (*it) { auto* item = *it; ++it;
+            if (item->flags() & Qt::ItemIsSelectable) item->setSelected(true); }
+    });
+    connect(invert, &QToolButton::clicked, this, [this] {
+        QTreeWidgetItemIterator it(m_tree);
+        while (*it) { auto* item = *it; ++it;
+            if (item->flags() & Qt::ItemIsSelectable) item->setSelected(!item->isSelected()); }
+    });
     auto* tree = new ObjectTree(this);
     m_tree = tree;
     tree->setObjectName("workbenchObjects");
+    tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
     // ROI 拖拽：只允许 ROI 叶节点在 ROI 分类与分组之间移动；落点分组写入元信息。
     tree->setDragDropMode(QAbstractItemView::InternalMove);
     tree->setDefaultDropAction(Qt::MoveAction);
@@ -193,9 +222,84 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     connect(m_search,&QLineEdit::textChanged,this,[this]{FilterObjects();});
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_tree,&QTreeWidget::customContextMenuRequested,this,[this](const QPoint& point) {
-        auto* item=m_tree->itemAt(point); if(!item) return; m_tree->setCurrentItem(item);
-        const auto node=item->data(0,Qt::UserRole).toJsonObject(); QMenu menu(this);
-        const auto ref=node["ref"].toString();
+        QMenu menu(this);
+        const auto selectAll=[this] {
+            QTreeWidgetItemIterator it(m_tree);
+            while(*it){auto* entry=*it;++it;if(entry->flags()&Qt::ItemIsSelectable)entry->setSelected(true);}
+        };
+        const auto invert=[this] {
+            QTreeWidgetItemIterator it(m_tree);
+            while(*it){auto* entry=*it;++it;if(entry->flags()&Qt::ItemIsSelectable)entry->setSelected(!entry->isSelected());}
+        };
+        auto* item=m_tree->itemAt(point);
+        if(!item){
+            // 空白处右键只提供选择类操作，不伪造对象动作。
+            menu.addAction("全选",this,selectAll);
+            menu.addAction("反选",this,invert);
+            menu.exec(m_tree->viewport()->mapToGlobal(point));
+            return;
+        }
+        if(!item->isSelected()){m_tree->clearSelection();item->setSelected(true);}
+        m_tree->setCurrentItem(item);
+        const auto selected=m_tree->selectedItems();
+        const auto node=item->data(0,Qt::UserRole).toJsonObject(); const auto ref=node["ref"].toString();
+        const auto id=node["id"].toString();
+        // 多选批量操作：显隐、删除 ROI、移动到分组。
+        if(selected.size()>1){
+            menu.addAction("批量显示",this,[this,selected] {
+                for(auto* entry:selected){const auto n=entry->data(0,Qt::UserRole).toJsonObject();
+                    if(!n["isVisible"].isBool())continue;
+                    SendObjectAction(n["id"].toString(),n["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",true}});}
+            });
+            menu.addAction("批量隐藏",this,[this,selected] {
+                for(auto* entry:selected){const auto n=entry->data(0,Qt::UserRole).toJsonObject();
+                    if(!n["isVisible"].isBool())continue;
+                    SendObjectAction(n["id"].toString(),n["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",false}});}
+            });
+            const auto allRoi=std::all_of(selected.begin(),selected.end(),[](QTreeWidgetItem* entry){
+                return entry->data(0,Qt::UserRole).toJsonObject()["kind"].toString()=="roi";});
+            if(allRoi){
+                menu.addAction("批量删除 ROI…",this,[this,selected] {
+                    if(QMessageBox::question(m_tree,QStringLiteral("批量删除 ROI"),
+                        QStringLiteral("删除选中的 %1 个 ROI？").arg(selected.size()),
+                        QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+                    for(auto* entry:selected)SendObjectAction(entry->data(0,Qt::UserRole).toJsonObject()["id"].toString(),"Remove");
+                });
+                menu.addAction("批量移动到分组…",this,[this,selected] {
+                    bool ok=false;
+                    const auto group=QInputDialog::getText(m_tree,QStringLiteral("移动到分组"),
+                        QStringLiteral("分组名称（留空移出分组）"),QLineEdit::Normal,QString(),&ok);
+                    if(!ok)return;
+                    for(auto* entry:selected)SendObjectAction(entry->data(0,Qt::UserRole).toJsonObject()["id"].toString(),
+                        "SetMetadata",{{"group",group.trimmed()}});
+                });
+            }
+            menu.addSeparator();
+        }
+        if(node["kind"]=="roi-draft"){
+            menu.addAction("保存为 ROI",this,[this,id]{SendObjectAction(id,"SaveRoiDraft");});
+            menu.addAction("丢弃草稿",this,[this,id]{SendObjectAction(id,"DiscardRoiDraft");});
+            menu.addSeparator();
+        }
+        if(node["kind"]=="roi" && node["actions"].toArray().contains("SetMetadata")){
+            const auto metadata=node["patches"].toObject()["SetMetadata"].toObject();
+            const auto currentName=metadata["name"].toString();
+            menu.addAction("重命名…",this,[this,id,currentName] {
+                bool ok=false;
+                const auto name=QInputDialog::getText(m_tree,QStringLiteral("重命名 ROI"),
+                    QStringLiteral("名称"),QLineEdit::Normal,currentName,&ok);
+                if(ok && !name.trimmed().isEmpty())SendObjectAction(id,"SetMetadata",{{"name",name.trimmed()}});
+            });
+            const bool archived=node["status"].toString().startsWith(QStringLiteral("已归档"));
+            menu.addAction(archived?QStringLiteral("恢复归档"):QStringLiteral("归档"),this,[this,id,archived] {
+                SendObjectAction(id,"SetMetadata",{{"isArchived",!archived}});
+            });
+            if(!ref.isEmpty() && onAction){
+                menu.addAction("用作裁切范围",this,[this,ref]{onAction("Crop","SetCropRegion",{{"roi",ref}});});
+                menu.addAction("用作表面选区",this,[this,ref]{onAction("Surface","SetSurfaceRegion",{{"roi",ref}});});
+            }
+            menu.addSeparator();
+        }
         if(node["kind"]=="part-batch"){
             if(node["actions"].toArray().contains("RenameBatch"))
                 menu.addAction("重命名批次",this,[this,item]{m_tree->editItem(item,0);});
@@ -211,12 +315,13 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 onReport(target["isVolume"].toBool()?target["ref"].toString():QString(),target["isVolume"].toBool()?QString():target["ref"].toString());
         });
         if(node["isVolume"].toBool() && node["actions"].toArray().contains("SetVolumeVisible"))for(const bool visible:{true,false})
-            menu.addAction(visible?"显示当前三维体数据":"隐藏当前三维体数据",this,[this,id=node["id"].toString(),visible]{SendObjectAction(id,"SetVolumeVisible",{{"isVisible",visible}});});
+            menu.addAction(visible?"显示当前三维体数据":"隐藏当前三维体数据",this,[this,id,visible]{SendObjectAction(id,"SetVolumeVisible",{{"isVisible",visible}});});
         for(const auto value:node["actions"].toArray()) {
             const auto action=value.toString(),module=node["module"].toString();
             if(action=="SetVolumeVisible")continue;
+            if(action=="SaveRoiDraft"||action=="DiscardRoiDraft")continue;
             if(action=="Visibility") {
-                for(const bool visible:{true,false})menu.addAction(visible?"显示此对象":"隐藏此对象",this,[this,id=node["id"].toString(),visible] {
+                for(const bool visible:{true,false})menu.addAction(visible?"显示此对象":"隐藏此对象",this,[this,id,visible] {
                     SendObjectAction(id,"Visibility",{{"isVisible",visible}});
                 });
                 continue;
@@ -227,7 +332,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
                 : action=="ActivateResult" && (kind=="labels" || kind=="result") ? QStringLiteral("显示此结果")
                 : GetActionText(module,action);
-            menu.addAction(text,this,[this,id=node["id"].toString(),action] {
+            menu.addAction(text,this,[this,id,action] {
                 SendObjectAction(id,action);
             });
         }
@@ -310,6 +415,22 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 }
                 if(!merged)AppendToCategory(root,"ROI",GroupNode(group,QJsonArray{leaf}));
             }
+        }
+        // ROI 草稿节点：页面有未提交草稿时置于 ROI 分类顶部；保存/丢弃走页面动作。
+        if(m_roiDraft){
+            QJsonObject draft{{"id","roi-draft"},{"title","草稿"},{"kind","roi-draft"},
+                {"status","未保存"},{"actions",QJsonArray{QStringLiteral("SaveRoiDraft"),QStringLiteral("DiscardRoiDraft")}},
+                {"patches",QJsonObject{{"SaveRoiDraft",QJsonObject{}},{"DiscardRoiDraft",QJsonObject{}}}}};
+            auto children=root["children"].toArray();
+            bool placed=false;
+            for(int index=0;index<children.size();++index){
+                auto category=children[index].toObject();
+                if(category["title"]!="ROI")continue;
+                auto categoryChildren=category["children"].toArray();
+                categoryChildren.prepend(draft);
+                category["children"]=categoryChildren;children[index]=category;root["children"]=children;placed=true;break;
+            }
+            if(!placed)AppendToCategory(root,"ROI",draft);
         }
         // 本地新建分组归 ROI 分类；无子项时计数为 0，刷新目录后仍保留。
         for(const auto& local : m_localGroups) {
@@ -464,6 +585,12 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         QJsonObject found;
         if(!FindNode(groups,selected,found)){m_tree->clearSelection();m_tree->setCurrentItem(nullptr);}
     }
+}
+void ObjectBrowser::SetRoiDraft(bool hasDraft)
+{
+    if(m_roiDraft==hasDraft)return;
+    m_roiDraft=hasDraft;
+    Rebuild();
 }
 void ObjectBrowser::AddLocalGroup()
 {

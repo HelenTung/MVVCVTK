@@ -57,6 +57,9 @@ public:
     TestRecordWriter& GetRecords() { return m_records; }
     TestWorkflow& GetWorkflow() { return m_workflow; }
     std::shared_ptr<VtkAppHostSession> GetSession() const { return m_runtime.GetSession(); }
+    // 页脚按钮移除后，测试与树端共用页面动作入口。
+    bool InvokePageAction(const QString& pageId, const QString& actionId);
+    bool IsPageActionEnabled(const QString& pageId, const QString& actionId) const;
     std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const { return m_runtime.GetTestFeature(id); }
     bool GetIsReady() const { return m_isReady; }
     QString GetFailure() const { return m_failure; }

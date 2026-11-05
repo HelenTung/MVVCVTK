@@ -44,6 +44,8 @@ struct ProtoField {
     QList<QPair<QString, QString>> options;
     // 保留展示但当前不可用的选项（按 option 值匹配），如宿主尚未支持的大端。
     QStringList disabledOptions;
+    // 仅供既有测试/内部流程点击的隐藏选项；页面不显示，但控件仍可编程触发。
+    QStringList hiddenOptions;
     QString disabledOptionReason;
     int columns = 0;
     QJsonObject when;
@@ -57,6 +59,8 @@ struct ProtoField {
     QString protocolValue;
     bool applyOnChange = false;
     bool disabled = false;
+    // 内部状态字段（任务/编辑目标/元信息）不参与页面排版，只保留控件与提交链。
+    bool hidden = false;
     QString disabledReason;
     QString placeholder;
     QString kinds;
@@ -177,6 +181,13 @@ public:
     void ApplyHostModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
+    // ROI 草稿由场景树“草稿”节点保存/丢弃；页面不再保留页脚按钮。
+    bool HasRoiDraft() const;
+    void SaveRoiDraft();
+    void DiscardRoiDraft();
+    // 测试与树端共用页面动作入口：页脚按钮已移除，动作仍走原提交链。
+    bool InvokePageAction(const QString& id);
+    bool IsPageActionEnabled(const QString& id) const;
     // 姿态页：仅编辑态允许改参数，确认/取消后回到禁用态。
     void SetBodyEnabled(bool enabled);
     void SetGroupVisible(const QString& title, bool visible);
@@ -245,6 +256,7 @@ private:
         QJsonObject when;
         QString fieldId;
         QString bindKind;
+        bool hidden = false;
     };
     QVector<FieldWidgets> m_fields;
     QVector<FieldWidgets> m_groups;

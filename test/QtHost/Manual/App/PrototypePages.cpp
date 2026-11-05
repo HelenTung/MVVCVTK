@@ -441,53 +441,52 @@ ProtoPageSpec BuildRoiSpec()
     auto& tier = AddField(tierGroup, "roi-tier", "", "modes", "basic");
     Options(tier, {{"basic", "基础"}, {"intermediate", "进阶"}, {"expert", "高级"}});
     tier.columns = 3;
-    // 档位作可取消互斥勾选标题：取消后不显示任何档位专属模式，保留状态持久化。
-    tier.cancellable = true;
-    tier.checkStyle = true;
-    tier.emptyValue = "";
+    // 三档互斥分段：始终有且只有一个档位，默认基础；切档即切换下方创建模式列表。
+    auto& modeGroup = AddGroup(spec.groups, {});
+    auto& shape = AddField(modeGroup, "roi-shape", "", "modes", "Box");
+    Options(shape, {{"Box", "ROI盒"}, {"RoundedRectangle", "圆角矩形"}, {"Cone", "圆锥"},
+        {"Sphere", "球"}, {"Cylinder", "圆柱"}, {"Ellipsoid", "椭球"},
+        {"HalfSpace", "半空间"}, {"EllipticCylinder", "椭圆柱"}, {"Contour", "轮廓"},
+        {"ProjectedContour", "投影轮廓"}, {"Brush", "笔刷"}, {"MaskReference", "掩膜引用"}});
+    shape.columns = 3;
     auto& taskGroup = AddGroup(spec.groups, {});
     auto& task = AddField(taskGroup, "roi-task", "", "modes", "create");
     Options(task, {{"create", "新建"}, {"edit", "编辑"}, {"operation", "运算"}, {"display", "显示"}});
     task.columns = 4;
-    // 视图编辑工具：复用模块已有的 BeginDrawing 动作；按钮即工具，结束绘制或 Esc 退出。
-    auto& toolGroup = AddGroup(spec.groups, "编辑工具", WhenAny("roi-task", {"create", "edit"}));
+    // 任务/编辑目标是内部状态，不再占页面；树的选中/编辑动作驱动它们。
+    task.hidden = true;
+    // 视图编辑工具：复用模块已有的 BeginDrawing 动作；控制点改为选中 ROI 后自动进入。
+    auto& toolGroup = AddGroup(spec.groups, {});
     auto& tool = AddField(toolGroup, "roi-tool", "", "modes", "None");
-    Options(tool, {{"None", "选择"}, {"EditControlPoint", "控制点"}, {"DrawRectangle2D", "矩形"},
+    Options(tool, {{"None", "选择"}, {"DrawRectangle2D", "矩形"},
         {"DrawCircle2D", "圆"}, {"DrawEllipse2D", "椭圆"}, {"DrawContour2D", "二维轮廓"},
         {"DrawBrush2D", "二维笔刷"}, {"DrawContour3D", "三维轮廓"}, {"DrawBrush3D", "三维笔刷"},
         {"PickSeed", "种子"}});
     tool.columns = 4;
     // 工具组可取消：取消后回到中性态“选择”，不自动回退上一工具。
     tool.cancellable = true;
-    tool.checkStyle = true;
     tool.emptyValue = "None";
     auto& brushRadius = AddField(toolGroup, "roi-brush-radius", "笔刷半径 / mm", "text", "1.0");
     brushRadius.when = WhenAny("roi-tool", {"DrawBrush2D", "DrawBrush3D"});
     auto& brushErase = AddField(toolGroup, "roi-brush-erase", "笔刷擦除（扣除）", "check", "false");
     brushErase.when = WhenAny("roi-tool", {"DrawBrush2D", "DrawBrush3D"});
     // 通用组合方式：新建/编辑草稿与运算提交共用，默认替换。
-    auto& combineGroup = AddGroup(spec.groups, "选择模式", WhenAny("roi-task", {"create", "edit", "operation"}));
+    auto& combineGroup = AddGroup(spec.groups, {}, WhenAny("roi-task", {"create", "edit", "operation"}));
     auto& selectionMode = AddField(combineGroup, "roi-selection-mode", "", "modes", "Replace");
     Options(selectionMode, {{"Replace", "替换"}, {"Add", "并入"}, {"Subtract", "扣除"}, {"Intersect", "相交"}});
     selectionMode.columns = 4;
-    // 公共区域名称：三档都显示，固定在世界坐标分组之前。
-    auto& identityGroup = AddGroup(spec.groups, "区域");
-    AddField(identityGroup, "roi-name", "名称", "text", "区域");
-    auto& metaGroup = AddGroup(spec.groups, "元信息");
-    AddField(metaGroup, "roi-description", "描述", "text");
+    // 名称/描述/归档由树端属性与 SetMetadata 管理；页面只保留内部字段供草稿提交。
+    auto& identityGroup = AddGroup(spec.groups, {});
+    auto& roiName = AddField(identityGroup, "roi-name", "名称", "text", "区域");
+    roiName.hidden = true;
+    auto& metaGroup = AddGroup(spec.groups, {});
+    auto& roiDescription = AddField(metaGroup, "roi-description", "描述", "text");
+    roiDescription.hidden = true;
     auto& roiArchived = AddField(metaGroup, "roi-archived", "归档", "check", "false");
     roiArchived.when = WhenAny("roi-task", {"edit"});
-    auto& world = AddGroup(spec.groups, "世界 RAS / mm", WhenAny("roi-task", {"create", "edit"}));
-    AddField(world, "roi-shape-title", "形状", "heading");
-    auto& shape = AddField(world, "roi-shape", "", "modes", "Box");
-    Options(shape, {{"Box", "ROI盒"}, {"RoundedRectangle", "圆角矩形"}, {"Cone", "圆锥"},
-        {"Sphere", "球"}, {"Cylinder", "圆柱"}, {"Ellipsoid", "椭球"},
-        {"HalfSpace", "半空间"}, {"EllipticCylinder", "椭圆柱"}, {"Contour", "轮廓"},
-        {"ProjectedContour", "投影轮廓"}, {"Brush", "笔刷"}, {"MaskReference", "掩膜引用"}});
-    shape.columns = 3;
-    // 形状组可取消：取消后无形状，形状参数隐藏；创建态禁用保存，编辑态恢复目标形状。
-    shape.cancellable = true;
-    shape.checkStyle = true;
+    roiArchived.hidden = true;
+    auto& world = AddGroup(spec.groups, {}, WhenAny("roi-task", {"create", "edit"}));
+    // 形状主列表已移到档位下方；这里只保留当前形状的参数。
     // 中心只在后端实际读取 centerMM 的形状显示；圆角矩形/轮廓/投影轮廓/掩膜由
     // 各自的平面矩阵或掩膜定义，不消费中心。
     const auto centerWhen = WhenAny("roi-shape", {"Box", "Sphere", "Cylinder", "Ellipsoid",
@@ -555,7 +554,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& maskLabels = AddField(world, "roi-mask-labels", "标签（逗号分隔）", "text");
     maskLabels.placeholder = "留空表示全部标签";
     maskLabels.when = WhenIs("roi-shape", "MaskReference");
-    auto& target = AddGroup(spec.groups, "目标", WhenIs("roi-task", "edit"));
+    auto& target = AddGroup(spec.groups, {}, WhenIs("roi-task", "edit"));
     auto& editTarget = AddField(target, "roi-edit-target", "编辑目标", "reference");
     editTarget.placeholder = "选择要编辑的已保存 ROI";
     editTarget.kinds = "roi";
@@ -563,15 +562,22 @@ ProtoPageSpec BuildRoiSpec()
     editTarget.trailingButton = "从场景选取";
     editTarget.trailingAction = "pickReference";
     editTarget.trailingConstant = "roi-edit-target";
-    auto& operation = AddGroup(spec.groups, "ROI运算", WhenIs("roi-task", "operation"));
-    auto& family = AddField(operation, "roi-family", "运算类型", "modes", "set");
+    editTarget.hidden = true;
+    auto& operation = AddGroup(spec.groups, {});
+    // 页面只显示创建类生成方式；集合/形态学/分量/反选/变换迁到树右键“ROI 运算”。
+    // 旧选项保留为隐藏控件，供既有测试/内部流程点击，不再出现在页面上。
+    auto& family = AddField(operation, "roi-family", "生成方式", "modes", "");
     Options(family, {{"set", "集合运算"}, {"morphology", "形态学"}, {"components", "分量处理"},
         {"threshold", "灰度选区"}, {"grow", "连通生长"}, {"adaptive", "自适应选区"},
         {"crack", "暗裂纹"}, {"invert", "反选"}, {"transform", "变换"}});
     family.columns = 5;
+    family.cancellable = true;
+    family.emptyValue = "";
+    family.hiddenOptions = QStringList{"set", "morphology", "components", "invert", "transform"};
     auto& outputMode = AddField(operation, "roi-output-mode", "输出方式", "modes", "CreateNew");
     Options(outputMode, {{"CreateNew", "新建区域"}, {"UpdateTarget", "更新目标"}});
     outputMode.columns = 2;
+    outputMode.hidden = true;
     auto& setOperation = AddField(operation, "roi-set-operation", "集合运算", "modes", "union");
     Options(setOperation, {{"union", "并集"}, {"intersection", "交集"}, {"difference", "差集"},
         {"merge", "合并为新区域"}});
@@ -808,36 +814,45 @@ ProtoPageSpec BuildRoiSpec()
     transformDomainPolicy.when = transformWhen;
     // 区域显示：独立体渲染开关/颜色/采样不透明度与边界显示方式。
     const auto displayWhen = WhenIs("roi-task", "display");
-    auto& displayGroup = AddGroup(spec.groups, "区域显示", displayWhen);
+    auto& displayGroup = AddGroup(spec.groups, {}, displayWhen);
     auto& displayRoi = AddField(displayGroup, "roi-display-roi", "区域", "reference");
     displayRoi.placeholder = "选择要显示设置的 ROI";
     displayRoi.kinds = "roi";
     displayRoi.trailingButton = "从场景选取";
     displayRoi.trailingAction = "pickReference";
     displayRoi.trailingConstant = "roi-display-roi";
+    displayRoi.hidden = true;
     auto& volumeEnabled = AddField(displayGroup, "roi-volume-enabled", "启用独立区域体渲染", "check", "false");
     volumeEnabled.when = displayWhen;
+    volumeEnabled.hidden = true;
     auto& colourByObject = AddField(displayGroup, "roi-colour-by-object", "按对象着色（默认关闭）", "check", "false");
     colourByObject.when = displayWhen;
+    colourByObject.hidden = true;
     auto& colourCustom = AddField(displayGroup, "roi-colour-custom", "使用自定义颜色（默认关闭）", "check", "false");
     colourCustom.when = displayWhen;
+    colourCustom.hidden = true;
     auto& roiColour = AddField(displayGroup, "roi-colour", "区域体渲染颜色", "vector", "", {"0.192", "0.373", "0.616"});
     roiColour.axisLabels = QStringList{"R", "G", "B"};
+    roiColour.hidden = true;
         auto& roiOpacity = AddField(displayGroup, "roi-opacity", "区域采样不透明度倍率", "range", "1");
     roiOpacity.minimum = 0;
     roiOpacity.maximum = 1;
     roiOpacity.step = 0.001;
+    roiOpacity.hidden = true;
         auto& boundaryDisplay = AddField(displayGroup, "roi-boundary", "边界显示", "modes", "Default");
     Options(boundaryDisplay, {{"Default", "原型默认"}, {"AllOnTop", "边界始终置顶"}, {"Off", "关闭边界"}});
     boundaryDisplay.columns = 3;
+    boundaryDisplay.hidden = true;
     // 节点局部源域（高级）：范围 + 源到索引矩阵；应用按钮提交到选区根节点。
-    auto& domainGroup = AddGroup(spec.groups, "局部源域", WhenIs("roi-task", "edit"));
+    auto& domainGroup = AddGroup(spec.groups, {}, WhenIs("roi-task", "edit"));
     auto& domainExtent = AddField(domainGroup, "roi-domain-extent", "范围 [minX,maxX,minY,maxY,minZ,maxZ]", "text", "0,0,0,0,0,0");
     domainExtent.when = WhenAny("roi-task", {"edit"});
+    domainExtent.hidden = true;
     auto& domainMatrix = AddField(domainGroup, "roi-domain-source-to-index", "源到索引 4 × 4", "matrix",
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     domainMatrix.matrixCount = 16;
     domainMatrix.when = WhenAny("roi-task", {"edit"});
+    domainMatrix.hidden = true;
     auto& groups = spec.groups;
     const QString draft = "SetDraft";
     Bind(groups, "roi-shape", draft, "shape", "string");
@@ -869,29 +884,8 @@ ProtoPageSpec BuildRoiSpec()
         field->bindPath = "roi";
         field->bindKind = "presence";
     }
-    // 目标、操作数与表达式走独立的后端动作，不再禁用。
-    auto& save = AddFooter(spec.footer, "roi-save", "保存为ROI", true);
-    save.when = WhenIs("roi-task", "create");
-    save.action = "SetDraft";
-    save.business = false;
-    save.extra = QJsonObject{{"__sequence", QJsonArray{"Begin", "Commit"}}, {"__source", "SetDraft"}};
-    auto& saveEdit = AddFooter(spec.footer, "roi-save-edit", "保存修改", true);
-    saveEdit.when = WhenIs("roi-task", "edit");
-    auto& endTool = AddFooter(spec.footer, "roi-end-tool", "结束绘制", true);
-    endTool.when = WhenAny("roi-task", {"create", "edit"});
-    auto& run = AddFooter(spec.footer, "roi-run", "执行运算", true);
-    run.when = WhenIs("roi-task", "operation");
-    auto& clear = AddFooter(spec.footer, "roi-clear", "清空", true);
-    clear.when = WhenIs("roi-task", "operation");
-    clear.action = "Clear";
-    auto& copy = AddFooter(spec.footer, "roi-copy", "复制", true);
-    copy.when = WhenIs("roi-task", "edit");
-    auto& remove = AddFooter(spec.footer, "roi-delete", "删除", true);
-    remove.when = WhenIs("roi-task", "edit");
-    auto& applyDomain = AddFooter(spec.footer, "roi-domain-apply", "应用局部源域", true);
-    applyDomain.when = WhenIs("roi-task", "edit");
-    auto& present = AddFooter(spec.footer, "roi-present", "应用显示设置", true);
-    present.when = WhenIs("roi-task", "display");
+    // 页脚动作全部移除：保存/丢弃走场景树草稿节点，删除/复制/显示走树右键，
+    // 运算走树右键“ROI 运算”；页面只保留创建模式与参数。
     // 整数类控件：源索引切片、边界搜索迭代次数、裂纹索引框。
     IntegerValue(groups, "roi-grow-slice");
     IntegerValue(groups, "roi-adaptive-iterations");
@@ -919,7 +913,7 @@ ProtoPageSpec BuildCropSpec()
     shape.cancellable = true;
     shape.checkStyle = true;
     shape.emptyValue = "";
-    auto& exact = AddGroup(spec.groups, "精确参数", {}, true);
+    auto& exact = AddGroup(spec.groups, {});
     auto& center = AddField(exact, "crop-center", "位置 / mm", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};
     auto& size = AddField(exact, "crop-size", "尺寸 / mm", "vector", "", {"80", "100", "60"});
@@ -934,13 +928,15 @@ ProtoPageSpec BuildCropSpec()
     angles.when = WhenAny("crop-shape", {"Box", "Plane", "Cylinder"});
     // 显式 ROI 约束：BuildResult 携带 inputRoi 时从文档 Root 按该 ROI 构建，
     // 不消费上面的精确裁切历史（CropHostFeature.h: CropHostRequest::inputRoi）。
-    auto& regionGroup = AddGroup(spec.groups, "ROI 约束");
+    // ROI 约束由树端 ROI 节点“用作裁切范围”写入；页面不再显示这一行。
+    auto& regionGroup = AddGroup(spec.groups, {});
     auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");
     region.placeholder = "可选 ROI ID";
     region.kinds = "roi";
     region.trailingButton = "从场景选取";
     region.trailingAction = "pickReference";
     region.trailingConstant = "crop-region";
+    region.hidden = true;
     auto& groups = spec.groups;
     Bind(groups, "crop-keep", "Start|AppendExact", "removalMode", "string");
     Bind(groups, "crop-shape", "Start|AppendExact", "shape", "string");
@@ -950,15 +946,7 @@ ProtoPageSpec BuildCropSpec()
     Bind(groups, "crop-radius", "AppendExact", "radius", "positive");
     Bind(groups, "crop-height", "AppendExact", "height", "positive");
     Bind(groups, "crop-region", "BuildResult", "inputRoi", "string");
-    auto& preview = AddFooter(spec.footer, "crop-preview", "预览", false, "crop-row");
-    preview.action = "AppendExact";
-    preview.business = false;
-    auto& build = AddFooter(spec.footer, "crop-build", "确认", false, "crop-row");
-    build.action = "BuildResult";
-    build.business = false;
-    auto& save = AddFooter(spec.footer, "crop-save-roi", "保存为ROI", false, "crop-row");
-    save.action = "SaveRoi";
-    save.business = false;
+    // 页脚动作移除：预览随保留方式/形状勾选自动触发；确认与保存为ROI走裁剪历史/结果节点。
     return spec;
 }
 ProtoPageSpec BuildSurfaceSpec()

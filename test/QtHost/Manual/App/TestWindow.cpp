@@ -1361,6 +1361,27 @@ void TestWindow::BuildSceneDock()
             });
             return;
         }
+        // 树端 ROI 节点把引用写入裁切/表面页的隐藏字段；不复制业务模型。
+        if(module=="Crop" && action=="SetCropRegion"){
+            if(auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("crop")))
+                page->SetFieldText("crop-region", patch.value("roi").toString());
+            NavigateTo("Crop");
+            return;
+        }
+        if(module=="Surface" && action=="SetSurfaceRegion"){
+            if(auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("surface")))
+                page->SetFieldText("surface-region", patch.value("roi").toString());
+            NavigateTo("Surface");
+            return;
+        }
+        // ROI 草稿节点：保存/丢弃直接调用页面草稿接口，不经过参数表单。
+        if(module=="Roi" && (action=="SaveRoiDraft" || action=="DiscardRoiDraft")){
+            auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+            if(!roiPage)return;
+            if(action=="SaveRoiDraft")roiPage->SaveRoiDraft();
+            else roiPage->DiscardRoiDraft();
+            return;
+        }
         auto* page=GetModule(module);
         auto values=patch;const auto objectId=values.take("$objectId").toString();
         // 预览节点右键：按预览点集包围盒生成 ROI；Surface 模块不提供该动作，宿主直接编排。
@@ -1511,6 +1532,12 @@ void TestWindow::BuildSceneDock()
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
             return;
+        }
+        // ROI 删除与零件删除使用同一确认样式；树端批量删除也走这里。
+        if(action=="Remove" && module=="Roi" && objectId.startsWith("roi:")){
+            if(QMessageBox::question(this,QStringLiteral("删除区域"),
+                QStringLiteral("删除该 ROI？被下游结果引用时后端会保留并给出占用者。"),
+                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
         }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&patch.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
@@ -3105,6 +3132,16 @@ void TestWindow::QueueObserve()
         if (followUp) QMetaObject::invokeMethod(this, [this] { QueueObserve(); }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
+bool TestWindow::InvokePageAction(const QString& pageId, const QString& actionId)
+{
+    auto* page = dynamic_cast<PrototypePage*>(GetPageWidget(pageId));
+    return page && page->InvokePageAction(actionId);
+}
+bool TestWindow::IsPageActionEnabled(const QString& pageId, const QString& actionId) const
+{
+    auto* page = dynamic_cast<PrototypePage*>(GetPageWidget(pageId));
+    return page && page->IsPageActionEnabled(actionId);
+}
 void TestWindow::RefreshObjects()
 {
     if(!m_isReady || m_isClosing || !m_objects)return;
@@ -3120,6 +3157,9 @@ void TestWindow::RefreshObjects()
     const auto opacity=input && presentation && presentation->dataRevision==input->dataRevision?std::optional<double>(presentation->material.opacity):std::optional<double>{};
     const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
     for(auto* module:m_modules)projections.push_back(module->GetObjectNodes());
+    // 草稿状态独立于目录投影；变化时先更新草稿节点，再按需刷新其余节点。
+    if(auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi")))
+        m_objects->SetRoiDraft(roiPage->HasRoiDraft());
     if(graph==m_objectGraph && regions==m_objectRegions && current==m_objectInput && projections==m_objectModules && opacity==m_objectOpacity)return;
     m_objectGraph=graph;m_objectRegions=regions;m_objectInput=current;m_objectModules=projections;m_objectOpacity=opacity;
     const std::function<void(const QJsonArray&,const QString&)> append=[&](const QJsonArray& values,const QString& module) {
@@ -4332,7 +4372,7 @@ bool TestWindow::ApplyState(const QString& state)
     if(state=="roi-save"){
         m_stateReady=false;
         QTimer::singleShot(1500,this,[this]{
-            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            InvokePageAction("roi", "roi-save");
             QTimer::singleShot(4000,this,[this]{m_stateReady=true;});
         });
         return true;
@@ -4342,7 +4382,7 @@ bool TestWindow::ApplyState(const QString& state)
         if(auto* page=ActivePage())page->SetFieldText("roi-radius","abc");
         m_stateReady=false;
         QTimer::singleShot(1500,this,[this]{
-            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            InvokePageAction("roi", "roi-save");
             QTimer::singleShot(4000,this,[this]{m_stateReady=true;});
         });
         return true;
@@ -4399,7 +4439,7 @@ bool TestWindow::ApplyState(const QString& state)
         }
         m_stateReady=false;
         QTimer::singleShot(1200,this,[this]{
-            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            InvokePageAction("roi", "roi-save");
             // 全数据 ROI 的后端栅格化可能超过固定短等待；按目录出现且无占用收口。
             auto* timer=new QTimer(this);timer->setInterval(500);
             connect(timer,&QTimer::timeout,this,[this,timer]{
@@ -4443,7 +4483,7 @@ bool TestWindow::ApplyState(const QString& state)
         // 不手填中心/全尺寸，直接用自动绑定值保存全数据 ROI。
         m_stateReady=false;
         QTimer::singleShot(1500,this,[this]{
-            if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
+            InvokePageAction("roi", "roi-save");
             auto* timer=new QTimer(this);timer->setInterval(500);
             connect(timer,&QTimer::timeout,this,[this,timer]{
                 const auto session=m_runtime.GetSession();
@@ -4482,7 +4522,7 @@ bool TestWindow::ApplyState(const QString& state)
     if(state=="crop-preview"){
         m_stateReady=false;
         QTimer::singleShot(1500,this,[this]{
-            if(auto* preview=findChild<QPushButton*>("crop-preview"))preview->click();
+            InvokePageAction("crop","crop-preview");
             QTimer::singleShot(1500,this,[this]{m_stateReady=true;});
         });
         return true;
@@ -4533,24 +4573,22 @@ bool TestWindow::ApplyState(const QString& state)
         auto stage=std::make_shared<int>(0);
         auto* timer=new QTimer(this);timer->setObjectName("bclassCropPoll");timer->setInterval(600);
         connect(timer,&QTimer::timeout,this,[this,timer,stage,state]{
-            auto* build=findChild<QPushButton*>("crop-build");
-            auto* save=findChild<QPushButton*>("crop-save-roi");
             if(*stage==0){
-                if(auto* preview=findChild<QPushButton*>("crop-preview"))preview->click();
+                InvokePageAction("crop","crop-preview");
                 std::cout<<"BCLASSCROP preview-clicked"<<'\n';
                 *stage=1;return;
             }
             if(*stage==1){
-                if(!build||!build->isEnabled())return;
+                if(!IsPageActionEnabled("crop","crop-build"))return;
                 std::cout<<"BCLASSCROP build-enabled"<<'\n';
                 if(state=="bclass-crop-preview"){timer->stop();timer->deleteLater();m_stateReady=true;return;}
-                build->click();*stage=2;return;
+                InvokePageAction("crop","crop-build");*stage=2;return;
             }
             if(*stage==2){
-                if(!save||!save->isEnabled())return;
+                if(!IsPageActionEnabled("crop","crop-save-roi"))return;
                 std::cout<<"BCLASSCROP save-enabled"<<'\n';
                 if(state=="bclass-crop-confirm"){timer->stop();timer->deleteLater();m_stateReady=true;return;}
-                save->click();*stage=3;return;
+                InvokePageAction("crop","crop-save-roi");*stage=3;return;
             }
             if(*stage==3){timer->stop();timer->deleteLater();m_stateReady=true;
                 std::cout<<"BCLASSCROP ready"<<'\n';}
@@ -5898,9 +5936,9 @@ bool TestWindow::ApplyState(const QString& state)
             press(QStringLiteral("roi-tool-DrawRectangle2D"));
             press(QStringLiteral("roi-tool-DrawRectangle2D"));
             const bool noneTool=checked(QStringLiteral("roi-tool-None"));
-            const auto* save=findChild<QPushButton*>("roi-save");
+            const bool saveEnabled=IsPageActionEnabled("roi","roi-save");
             std::cout<<"F8_MODE_STATE shape="<<(anyShape?"checked":"none")
-                     <<" tool="<<(noneTool?"None":"other")<<" save="<<(save&&save->isEnabled()?1:0)<<""<<std::endl;
+                     <<" tool="<<(noneTool?"None":"other")<<" save="<<(saveEnabled?1:0)<<""<<std::endl;
             m_stateReady=true;
         });
         return true;
@@ -6782,7 +6820,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
     } else {
         typeInto("roi-radius", "5");
     }
-    clickWidget(findChild<QPushButton*>("roi-save"));
+    InvokePageAction("roi", "roi-save");
     pump(2500);
     note("FEEDBACK " + GetFeedback());
     if (const auto session = GetSession()) note(QString("ROI_COUNT %1").arg(session->GetRoiDescriptors(true).size()));
@@ -6797,7 +6835,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
         note(QString("FIELD roi-edit-target enabled=%1 text=%2 picker=absent")
             .arg(target->isEnabled() ? 1 : 0).arg(target->text()));
     }
-    clickWidget(findChild<QPushButton*>("roi-save"));
+    InvokePageAction("roi", "roi-save");
     pump(2500);
     note("FEEDBACK " + GetFeedback());
     finishStep("07-roi-edit");
@@ -6828,11 +6866,11 @@ void TestWindow::RunClickChain(const QString& outputDir)
             typeInto(QString("crop-angles-%1").arg(axis), QString::number(10 + axis * 10));
         }
     }
-    clickWidget(findChild<QPushButton*>("crop-preview"));
-    waitUntil([this]() { auto* button = findChild<QPushButton*>("crop-build"); return button && button->isEnabled(); }, 30000);
-    clickWidget(findChild<QPushButton*>("crop-build"));
-    waitUntil([this]() { auto* button = findChild<QPushButton*>("crop-save-roi"); return button && button->isEnabled(); }, 60000);
-    clickWidget(findChild<QPushButton*>("crop-save-roi"));
+    InvokePageAction("crop", "crop-preview");
+    waitUntil([this]() { return IsPageActionEnabled("crop", "crop-build"); }, 30000);
+    InvokePageAction("crop", "crop-build");
+    waitUntil([this]() { return IsPageActionEnabled("crop", "crop-save-roi"); }, 60000);
+    InvokePageAction("crop", "crop-save-roi");
     pump(2500);
     note("FEEDBACK " + GetFeedback());
     finishStep("09-crop");
@@ -7236,7 +7274,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
     } else {
         typeInto("roi-radius", "5");
     }
-    clickWidget(findChild<QPushButton*>("roi-save"));
+    InvokePageAction("roi", "roi-save");
     pump(2500);
     note("FEEDBACK " + GetFeedback());
     if (auto* tree = findChild<QTreeWidget*>("workbenchObjects")) {
@@ -8010,7 +8048,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             return session ? session->GetRoiDescriptors(true).size() : std::size_t(0);
         };
         const auto roiBefore = roiCountNow();
-        clickWidget(findChild<QPushButton*>("roi-save"));
+        InvokePageAction("roi", "roi-save");
         {
             qint64 lastChangeMs = QDateTime::currentMSecsSinceEpoch();
             QString lastFeedback = GetFeedback();
@@ -8084,16 +8122,16 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         }
         QElapsedTimer stageClock;
         stageClock.start();
-        clickWidget(findChild<QPushButton*>("crop-preview"));
+        InvokePageAction("crop", "crop-preview");
         // 页面内部按退避重试 Start/AppendExact；驱动侧只看“有无进展”，不看固定总时长。
-        const auto buildEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-build"); return b && b->isEnabled(); };
+        const auto buildEnabled = [this]() { return IsPageActionEnabled("crop", "crop-build"); };
         waitUntilProgress(buildEnabled, 900000, QString("CROP-PREVIEW-%1-%2").arg(shape).arg(index));
         const qint64 previewMs = stageClock.restart();
-        const auto saveEnabled = [this]() { auto* b = findChild<QPushButton*>("crop-save-roi"); return b && b->isEnabled(); };
+        const auto saveEnabled = [this]() { return IsPageActionEnabled("crop", "crop-save-roi"); };
         // 确认由页面内部按状态重试；这里只在按钮仍可点时补一次点击，最多三次。
         for (int attempt = 0; attempt < 3 && !saveEnabled(); ++attempt) {
-            if (auto* build = findChild<QPushButton*>("crop-build"); build && build->isEnabled())
-                clickWidget(build);
+            if (IsPageActionEnabled("crop", "crop-build"))
+                InvokePageAction("crop", "crop-build");
             if (waitUntilProgress(saveEnabled, 30000, QString("CROP-CONFIRM-CHUNK-%1-%2").arg(shape).arg(index), false)) break;
         }
         if (!saveEnabled() && !waitUntilProgress(saveEnabled, 900000, QString("CROP-CONFIRM-%1-%2").arg(shape).arg(index))) {
@@ -8127,7 +8165,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         }
         const qint64 confirmMs = stageClock.restart();
         const auto cropSaveBefore = recordCount();
-        clickWidget(findChild<QPushButton*>("crop-save-roi"));
+        InvokePageAction("crop", "crop-save-roi");
         // 保存后必须等到业务终态；只有长时间没有进度变化才判卡死并落现场证据（整卷发布按 15 分钟）。
         if (!waitBusinessTerminal(QString("CROP-%1-%2").arg(shape).arg(index), cropSaveBefore, 900000)) {
             note(QString("CROP %1 #%2 PUBLISH-STUCK feedback=%3").arg(shape).arg(index).arg(GetFeedback()));
@@ -8241,7 +8279,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             edit->setText(text);
         }
         QCoreApplication::processEvents();
-        clickWidget(findChild<QPushButton*>("roi-save"));
+        InvokePageAction("roi", "roi-save");
         pump(1600);
         // 每个原型页都有自己的 prototypeStatus；必须取 ROI 页内的那个，否则读到其他页的空标签。
         QLabel* status = nullptr;
@@ -8552,6 +8590,12 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         // 参数区会滚动，合成鼠标点击在控件不在视口内时落空；这里按对象名直接触发按钮，
         // 仍走同一 checked/clicked 提交链。
         const auto press = [&](const QString& name) {
+            if (name == "roi-run" || name == "roi-present") {
+                InvokePageAction("roi", name);
+                QCoreApplication::processEvents();
+                pump(150);
+                return true;
+            }
             auto* button = findChild<QAbstractButton*>(name);
             if (!button) { note("C13 BUTTON missing " + name); return false; }
             button->click();
@@ -8969,6 +9013,12 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             return session ? session->GetRoiDescriptors(true).size() : std::size_t(0);
         };
         const auto press = [&](const QString& name) {
+            if (name == "roi-run" || name == "roi-present") {
+                InvokePageAction("roi", name);
+                QCoreApplication::processEvents();
+                pump(150);
+                return true;
+            }
             auto* button = findChild<QAbstractButton*>(name);
             if (!button) { note("G1 BUTTON missing " + name); return false; }
             button->click();
@@ -9730,7 +9780,7 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
                 typeInto("roi-mask-reference", "not-a-revision");
             }
         }
-        clickWidget(findChild<QPushButton*>("roi-save"));
+        InvokePageAction("roi", "roi-save");
         pump(2600);
         auto* status = findChild<QLabel*>("prototypeStatus");
         note(QString("SHAPE %1 #%2 FEEDBACK %3 STATUS %4").arg(shape).arg(index)
@@ -9992,7 +10042,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         setText(QStringLiteral("crop-height"),QString::number(extent[2]*.9,'g',8));
         for(const auto& shape:{QStringLiteral("Sphere"),QStringLiteral("Cylinder"),QStringLiteral("Box"),QStringLiteral("Plane")}){
             const bool selected=clickButton(QStringLiteral("crop-shape-")+shape);pump(500);
-            const bool previewed=clickButton(QStringLiteral("crop-preview"));
+            InvokePageAction("crop","crop-preview"); const bool previewed=true;
             WaitForPumpQuiet(120000);pump(1500);fitCamera();
             capturePose(QStringLiteral("crop-")+shape.toLower()+QStringLiteral("-az000"),0,0);
             capturePose(QStringLiteral("crop-")+shape.toLower()+QStringLiteral("-az120"),120,15);
@@ -10127,12 +10177,12 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     press("roi-tier-basic");
     press("roi-task-create");
     press("roi-shape-Box");
-    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    InvokePageAction("roi", "roi-save"); pump(3000);
     press("roi-tier-intermediate");
     press("roi-task-create");
     press("roi-shape-HalfSpace");
     const auto beforeCount = GetSession() ? GetSession()->GetRoiDescriptors(true).size() : std::size_t(0);
-    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    InvokePageAction("roi", "roi-save"); pump(3000);
     const auto rois = GetSession() ? GetSession()->GetRoiDescriptors(true) : std::vector<RoiDescriptor>{};
     std::cout << "ROI_TIER_HALFSPACE saved_before=" << beforeCount
               << " saved_after=" << rois.size() << '\n';
@@ -10268,12 +10318,12 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     press("roi-task-create");
     press("roi-shape-Box");
     typeInto("roi-name", "Box-ROI");
-    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    InvokePageAction("roi", "roi-save"); pump(3000);
     press("roi-tier-intermediate");
     press("roi-task-create");
     press("roi-shape-HalfSpace");
     typeInto("roi-name", "HalfSpace-ROI");
-    if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+    InvokePageAction("roi", "roi-save"); pump(3000);
     // 目录顺序不保证创建顺序，按形状取半空间 ROI。
     QString halfSpaceRef;
     if (const auto session = GetSession())
@@ -10387,7 +10437,7 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
         press("roi-task-create");
         press("roi-shape-" + shape);
         typeInto("roi-name", name);
-        if (auto* save = findChild<QPushButton*>("roi-save")) { save->click(); pump(3000); }
+        InvokePageAction("roi", "roi-save"); pump(3000);
     };
     createRoi("basic", "Box", "Box-ROI");
     createRoi("intermediate", "HalfSpace", "HalfSpace-ROI");
@@ -10789,7 +10839,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             typeInto("roi-height", QString::number(height, 'g', 8));
             setVector("roi-axis", 0, 0, 1);
         }
-        clickWidget(findChild<QPushButton*>("roi-save"));
+        InvokePageAction("roi", "roi-save");
         pump(2600);
         note("CREATE " + tag + " " + shape + " feedback=" + GetFeedback());
         for (const auto& roi : rois()) {
@@ -10856,7 +10906,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         pump(300);
         shot(tag + "-before");
         const auto before = rois().size();
-        clickWidget(findChild<QPushButton*>("roi-run"));
+        InvokePageAction("roi", "roi-run");
         if (!waitCount(before + 1)) {
             note(QString("%1 TIMEOUT count=%2 feedback=%3").arg(tag).arg(rois().size()).arg(GetFeedback()));
             shot(tag + "-failed");
@@ -10913,11 +10963,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         .arg(checkedMode("roi-shape")).arg(fieldText("roi-center-0"), fieldText("roi-center-1"),
             fieldText("roi-center-2"), fieldText("roi-radius"), fieldText("roi-height"))
         .arg(fieldText("roi-edit-target")));
-    {
-        auto* save = findChild<QPushButton*>("roi-save-edit");
-        note(QString("EDIT_SAVE enabled=%1 tooltip=%2").arg(save && save->isEnabled() ? 1 : 0)
-            .arg(save ? save->toolTip() : QString("<missing>")));
-    }
+    note(QString("EDIT_SAVE enabled=%1").arg(IsPageActionEnabled("roi", "roi-save-edit") ? 1 : 0));
     shot("edit-before-change");
     scrollTo("roi-center");
     typeInto("roi-center-0", QString::number(cx + editStep * 2.0, 'g', 8));
@@ -10925,7 +10971,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     typeInto("roi-radius", QString::number(editRadius, 'g', 8));
     scrollTo("roi-height");
     typeInto("roi-height", QString::number(editHeight, 'g', 8));
-    clickWidget(findChild<QPushButton*>("roi-save-edit"));
+    InvokePageAction("roi", "roi-save-edit");
     pump(3200);
     note("EDIT feedback=" + GetFeedback());
     const auto editedEntity = GetRefText(cylinder->revision).section(':', 0, 0);
@@ -10961,7 +11007,6 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     // 3.1 本地拦截：缺操作数与非法引用都不得向宿主发请求，也不新增结果对象。
     {
         auto* operandB = findChild<QLineEdit*>("roi-operand-b");
-        auto* run = findChild<QPushButton*>("roi-run");
         // 多页各有同名的临时状态行；必须取当前 ROI 页自己的那个。
         auto* status = ActivePage() ? ActivePage()->findChild<QLabel*>("prototypeStatus") : nullptr;
         const auto beforeCount = rois().size();
@@ -10971,7 +11016,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             EmitEditingFinished(operandB);
             pump(200);
         }
-        clickWidget(run);
+        InvokePageAction("roi", "roi-run");
         pump(700);
         note(QString("NEG missing-operand count=%1 status=%2")
             .arg(rois().size()).arg(status ? status->text() : QString()));
@@ -10981,7 +11026,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             EmitEditingFinished(operandB);
             pump(200);
         }
-        clickWidget(run);
+        InvokePageAction("roi", "roi-run");
         pump(700);
         note(QString("NEG invalid-ref count=%1 status=%2")
             .arg(rois().size()).arg(status ? status->text() : QString()));
@@ -11158,9 +11203,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         const QPoint center = view ? view->rect().center() : QPoint(0, 0);
         dragInView(view, center - QPoint(24, 0), center + QPoint(24, 0), 6, "brush2d");
     }
-    clickWidget(findChild<QPushButton*>("roi-end-tool"));
+    InvokePageAction("roi", "roi-end-tool");
     pump(400);
-    clickWidget(findChild<QPushButton*>("roi-save"));
+    InvokePageAction("roi", "roi-save");
     pump(2600);
     note("TOOL brush2d save feedback=" + GetFeedback());
     const auto brushRoi = brushRoiOf();
@@ -11194,9 +11239,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 pump(600);
                 note("TOOL redo feedback=" + GetFeedback());
             }
-            clickWidget(findChild<QPushButton*>("roi-end-tool"));
+            InvokePageAction("roi", "roi-end-tool");
             pump(300);
-            clickWidget(findChild<QPushButton*>("roi-save-edit"));
+            InvokePageAction("roi", "roi-save-edit");
             pump(3000);
             note("TOOL editcp save feedback=" + GetFeedback());
             const auto entity = GetRefText(brushRoi->revision).section(':', 0, 0);
@@ -11228,7 +11273,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             setVector("roi-size", 8, 8, 8);
         }
         const auto boxBefore = refSet();
-        clickWidget(findChild<QPushButton*>("roi-save"));
+        InvokePageAction("roi", "roi-save");
         pump(2500);
         // 只取本次新建的 Box；旧运算结果里也有 Box，不能按形状取第一个。
         for (const auto& roi : rois())
@@ -11258,9 +11303,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 boxMatrix->MultiplyPoint(local, world);
                 const QPoint start = projectSourcePoint({world[0], world[1], world[2]}, 1);
                 dragInView(viewWidget(1), start, start + QPoint(18, 12), 4, "boxcorner");
-                clickWidget(findChild<QPushButton*>("roi-end-tool"));
+                InvokePageAction("roi", "roi-end-tool");
                 pump(300);
-                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                InvokePageAction("roi", "roi-save-edit");
                 pump(3000);
                 note("TOOL boxcorner save feedback=" + GetFeedback());
                 if (const auto edited = findRoiByEntity(boxEntity)) logRoi("TOOL_BOX", *edited);
@@ -11287,9 +11332,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 point[0] += sphereRoi->definition.nodes.front().primitive.radius;
                 const QPoint start = projectSourcePoint(point, 1);
                 dragInView(viewWidget(1), start, start + QPoint(16, 0), 4, "sphereradius");
-                clickWidget(findChild<QPushButton*>("roi-end-tool"));
+                InvokePageAction("roi", "roi-end-tool");
                 pump(300);
-                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                InvokePageAction("roi", "roi-save-edit");
                 pump(3000);
                 note("TOOL sphereradius save feedback=" + GetFeedback());
                 if (const auto edited = findRoiByEntity(sphereEntity)) logRoi("TOOL_SPHERE", *edited);
@@ -11384,9 +11429,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         note(QString("TOOLX %1 tool=%2 hasDraft=%3").arg(QString::fromLatin1(tag), checkedMode("roi-tool")).arg(hasDraft() ? 1 : 0));
         auto* view = viewWidget(in3d ? 0 : 1);
         dragPathInView(view, toolPath(view, triangle), 6, tag);
-        clickWidget(findChild<QPushButton*>("roi-end-tool"));
+        InvokePageAction("roi", "roi-end-tool");
         pump(600);
-        clickWidget(findChild<QPushButton*>("roi-save"));
+        InvokePageAction("roi", "roi-save");
         pump(2800);
         note(QString("TOOLX %1 save=%2").arg(QString::fromLatin1(tag), GetFeedback()));
         for (const auto& roi : rois())
@@ -11421,9 +11466,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         note(QString("TOOLX %1 tool=%2 hasDraft=%3").arg(QString::fromLatin1(tag), checkedMode("roi-tool")).arg(hasDraft() ? 1 : 0));
         auto* view = viewWidget(in3d ? 0 : 1);
         dragPathInView(view, toolPath(view, triangle), 6, tag);
-        clickWidget(findChild<QPushButton*>("roi-end-tool"));
+        InvokePageAction("roi", "roi-end-tool");
         pump(600);
-        clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        InvokePageAction("roi", "roi-save-edit");
         pump(3200);
         note(QString("TOOLX %1 save=%2").arg(QString::fromLatin1(tag), GetFeedback()));
         if (const auto edited = findRoiByEntity(entity)) { const auto label = "TOOLX_" + QString::fromLatin1(tag).toUpper(); logRoi(label.toStdString().c_str(), *edited); }
@@ -11462,7 +11507,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 EmitEditingFinished(name);
             }
             pump(300);
-            clickWidget(findChild<QPushButton*>("roi-save-edit"));
+            InvokePageAction("roi", "roi-save-edit");
             pump(2800);
             if (const auto renamed = findRoiByEntity(entity))
                 note(QString("META rename name=%1 ref=%2")
@@ -11487,7 +11532,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                     EmitEditingFinished(description);
                 }
                 pump(300);
-                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                InvokePageAction("roi", "roi-save-edit");
                 pump(2800);
                 if (const auto edited = findRoiByEntity(entity))
                     note(QString("META meta group=%1 description=%2 ref=%3")
@@ -11521,7 +11566,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 pump(900);
                 scrollTo("roi-center");
                 setVector("roi-center", cx + editStep, cy, cz);
-                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                InvokePageAction("roi", "roi-save-edit");
                 pump(2600);
                 if (const auto edited = findRoiByEntity(targetEntity))
                     note(QString("META switch target=%1 ref=%2").arg(targetRef, GetRefText(edited->revision)));
@@ -11538,7 +11583,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             pump(900);
             scrollTo("roi-center");
             setVector("roi-center", cx + editStep * (2.0 + round), cy, cz);
-            clickWidget(findChild<QPushButton*>("roi-save-edit"));
+            InvokePageAction("roi", "roi-save-edit");
             pump(2600);
             if (const auto edited = findRoiByEntity(entity))
                 note(QString("META repeat round=%1 ref=%2").arg(round).arg(GetRefText(edited->revision)));
@@ -11565,7 +11610,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             if (pickReference("roi-edit-target", currentRef(entity))) {
                 pump(700);
                 scrollTo("roi-copy");
-                clickWidget(findChild<QPushButton*>("roi-copy"));
+                InvokePageAction("roi", "roi-copy");
                 pump(1800);
                 note(QString("META copy before=%1 after=%2 feedback=%3")
                     .arg(beforeCount).arg(rois().size()).arg(GetFeedback()));
@@ -11591,9 +11636,9 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 auto* view = viewWidget(1);
                 const QPoint center = view ? view->rect().center() : QPoint(0, 0);
                 dragInView(view, center + QPoint(4, 4), center + QPoint(28, 20), 4, "seladd");
-                clickWidget(findChild<QPushButton*>("roi-end-tool"));
+                InvokePageAction("roi", "roi-end-tool");
                 pump(400);
-                clickWidget(findChild<QPushButton*>("roi-save-edit"));
+                InvokePageAction("roi", "roi-save-edit");
                 pump(2800);
                 if (const auto edited = findRoiByEntity(entityBefore))
                     note(QString("META selection=Add ref=%1 nodes=%2 feedback=%3")
@@ -11623,7 +11668,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             const auto beforeCount = rois().size();
             const auto beforeRef = currentRef(entity);
             scrollTo("roi-run");
-            clickWidget(findChild<QPushButton*>("roi-run"));
+            InvokePageAction("roi", "roi-run");
             pump(2500);
             note(QString("META output=UpdateTarget before=%1 after=%2 ref=%3 feedback=%4")
                 .arg(beforeCount).arg(rois().size()).arg(beforeRef, GetFeedback()));
@@ -11636,7 +11681,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             pump(400);
             const auto beforeCount = rois().size();
             scrollTo("roi-clear");
-            clickWidget(findChild<QPushButton*>("roi-clear"));
+            InvokePageAction("roi", "roi-clear");
             pump(2000);
             note(QString("META clear before=%1 after=%2 feedback=%3")
                 .arg(beforeCount).arg(rois().size()).arg(GetFeedback()));
@@ -11653,7 +11698,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
                 typeInto("roi-domain-extent", QStringLiteral("0,%1,0,%2,0,%3")
                     .arg(descriptor->dims[0] - 1).arg(descriptor->dims[1] - 1).arg(descriptor->dims[2] - 1));
                 scrollTo("roi-domain-apply");
-                clickWidget(findChild<QPushButton*>("roi-domain-apply"));
+                InvokePageAction("roi", "roi-domain-apply");
                 pump(2000);
                 note("META domain feedback=" + GetFeedback());
             }
@@ -11747,7 +11792,7 @@ void TestWindow::ProbeCropLayout(const QString& outputDir)
     for (const int waitMs : {0, 100, 300, 1000}) {
         QElapsedTimer settle; settle.start();
         while (settle.elapsed() < waitMs) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(5); }
-        auto* pv = findChild<QPushButton*>("crop-preview");
+        auto* pv = GetPageWidget("crop");
         auto* top = pv ? pv->window() : nullptr;
         auto* hit = (pv && top) ? top->childAt(top->mapFromGlobal(pv->mapToGlobal(pv->rect().center()))) : nullptr;
         lines << QString("SAMPLE wait_ms=%1 previewVisible=%2 dockVisible=%3 dockFloating=%4 hit=%5 isTarget=%6")
@@ -11769,7 +11814,7 @@ void TestWindow::ProbeCropLayout(const QString& outputDir)
             .arg(w->isVisible() ? 1 : 0).arg(g.x()).arg(g.y()).arg(g.width()).arg(g.height())
             .arg(p.x()).arg(p.y()).arg(parents);
     };
-    auto* preview = findChild<QPushButton*>("crop-preview");
+    auto* preview = GetPageWidget("crop");
     auto* cropPanel = GetModule("Crop");
     dump("PREVIEW", preview);
     if (cropPanel) dump("PANEL", cropPanel);
@@ -11896,10 +11941,9 @@ void TestWindow::RunRoiSourceMatrix(const QString& outputDir)
     if (!waitUntil([&] { return cropSettled(); }, 180000)) {
         note("ROI_SOURCE case=crop preview_timeout"); ++failures;
     }
-    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    InvokePageAction("crop", "crop-build");
     if (!waitUntil([&] {
-            auto* save = findChild<QPushButton*>("crop-save-roi");
-            return save && save->isEnabled();
+            return IsPageActionEnabled("crop", "crop-save-roi");
         }, 900000)) {
         note("ROI_SOURCE case=crop publish_timeout"); ++failures;
     }
@@ -12098,11 +12142,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     dumpState();
     shot("remove-inside");
     mark("remove-confirmed", "remove");
-    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    InvokePageAction("crop", "crop-build");
     // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
     if (!waitUntil([&]() {
-        auto* save = findChild<QPushButton*>("crop-save-roi");
-        return save && save->isEnabled();
+        return IsPageActionEnabled("crop", "crop-save-roi");
     }, 900000)) ++failures;
     dumpState();
     shot("remove-confirmed");
@@ -12113,11 +12156,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     dumpState();
     shot("keep-inside");
     mark("keep-confirmed", "keep");
-    if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
+    InvokePageAction("crop", "crop-build");
     // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
     if (!waitUntil([&]() {
-        auto* save = findChild<QPushButton*>("crop-save-roi");
-        return save && save->isEnabled();
+        return IsPageActionEnabled("crop", "crop-save-roi");
     }, 900000)) ++failures;
     dumpState();
     shot("keep-confirmed");

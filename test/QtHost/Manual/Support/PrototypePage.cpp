@@ -484,8 +484,8 @@ QWidget* PrototypePage::BuildGroup(QVBoxLayout* layout, const ProtoGroup& group)
 {
     auto* container = new QWidget(m_body);
     container->setObjectName("prototypeGroup");
-    // 图册在分组之间画一条分隔线；缩进子块与首个分组不画。
-    if (!group.indent && layout->count() > 0) {
+    // 图册在分组之间画一条分隔线；无标题的扁平组、缩进子块与首个分组不画。
+    if (!group.indent && !group.title.isEmpty() && layout->count() > 0) {
         container->setAttribute(Qt::WA_StyledBackground, true);
         container->setProperty("prototypeGroupDivider", true);
     }
@@ -698,6 +698,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
 {
     out.fieldId = field.id;
     out.bindKind = field.bindKind;
+    out.hidden = field.hidden;
     // 字段自身的 when 优先于所在分组；两者都不满足时由 UpdateConditions 隐藏。
     out.when = field.when.isEmpty() ? groupWhen : field.when;
     auto* row = new QWidget(m_body);
@@ -867,6 +868,10 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     button = tool;
                 }
                 button->setObjectName(field.id + "-" + field.options[index].first);
+                if (field.hiddenOptions.contains(field.options[index].first)) {
+                    button->setProperty("forceHidden", true);
+                    button->hide();
+                }
                 button->setCheckable(true);
                 button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
                 button->setProperty("fieldValue", field.options[index].first);
@@ -1189,6 +1194,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
     m_values.insert(field.id, FieldValue(field, out));
     ConnectField(field, out);
     layout->addWidget(row);
+    // 内部状态字段保留控件与提交链，但不占页面版面。
+    if (field.hidden) row->hide();
 }
 void PrototypePage::AddSeedRow(const QString& fieldId, QWidget* body, QLineEdit* hidden, bool split,
     const QStringList& values)
@@ -2175,7 +2182,7 @@ void PrototypePage::UpdateConditions()
     }
     for (const auto& field : m_fields) {
         if (!field.row) continue;
-        bool visible = matches(field.when);
+        bool visible = !field.hidden && matches(field.when);
         for (const auto& group : m_groups) {
             if (group.row && group.groupBody && group.row->isAncestorOf(field.row)
                 && group.groupToggle && !group.groupToggle->isChecked())
@@ -2335,6 +2342,8 @@ bool PrototypePage::NormalizeRoiModeSelections()
         // 用户主动取消的形状/工具保持未选；归一化只处理档位导致的不可见项。
         if (m_roiModeCleared.contains(fieldId)) continue;
         if (fieldId == "roi-shape" && !creating) continue;
+        // 生成方式是可选创建模式，空值保持未选，避免默认把灰度选区参数铺满页面。
+        if (fieldId == "roi-family" && m_values.value(fieldId).toString().isEmpty()) continue;
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != fieldId || !widgets.modes) continue;
             const auto objectShape = CurrentRoiObjectShape();
@@ -2380,17 +2389,17 @@ void PrototypePage::ApplyRoiTier()
     if (!hasObject && m_panel)
         if (const auto session = m_panel->GetSession())
             hasObject = !session->GetRoiDescriptors(true).empty();
-    // 档位只筛新建模式；编辑目标/运算输入的形状不受创建档位隐藏。
-    const bool creating = m_values.value("roi-task").toString("create") == "create";
+    // 三档始终约束创建模式；编辑目标只影响控制点，不再让形状行回退成全量列表。
     for (auto& widgets : m_fields) {
         if (!widgets.modes) continue;
         const auto fieldId = widgets.fieldId;
         if (fieldId != "roi-shape" && fieldId != "roi-tool" && fieldId != "roi-family"
             && fieldId != "roi-grow-mode" && fieldId != "roi-adaptive-mode") continue;
-        for (auto* button : widgets.modes->buttons())
-            button->setVisible(fieldId == "roi-shape" && !creating ? true
-                : RoiModeVisible(fieldId, button->property("fieldValue").toString(),
+        for (auto* button : widgets.modes->buttons()) {
+            if (button->property("forceHidden").toBool()) { button->setVisible(false); continue; }
+            button->setVisible(RoiModeVisible(fieldId, button->property("fieldValue").toString(),
                     objectShape, rank, hasObject));
+        }
         // FlowLayout 缓存了行高；切换档位/模式后必须失效并重新计算，否则按钮行会塌成 0 高或溢出。
         QWidget* container = nullptr;
         for (auto* button : widgets.modes->buttons())
@@ -4525,7 +4534,13 @@ void PrototypePage::SendRoiEdit(const QString& ref)
                 m_roiEditFailed = false;
                 m_roiDraftOpen = true;
                 ReloadFromPanel();
-                std::cout << "ROI_EDIT_OPEN ref=" << ref.toStdString() << " status=" << status.toStdString() << '\n';
+                // 控制点不再单独占工具入口：选中受支持 ROI 即自动进入控制点拖动。
+                const auto shape = CurrentRoiObjectShape();
+                if (!shape.isEmpty() && shape != "MaskReference" && shape != "EllipticCylinder") {
+                    try { m_panel->SendAction("EditControlPoint", QJsonObject{}); } catch (const std::exception&) {}
+                }
+                std::cout << "ROI_EDIT_OPEN ref=" << ref.toStdString() << " status=" << status.toStdString()
+                          << " shape=" << shape.toStdString() << '\n';
             } else {
                 m_roiEditActive = false;
                 m_roiEditFailed = true;
@@ -4620,6 +4635,109 @@ void PrototypePage::SaveRoiEdit()
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);
     }
+}
+bool PrototypePage::HasRoiDraft() const
+{
+    if (m_spec.id != "roi" || !m_panel) return false;
+    // 表单改动也会形成待保存草稿；用户改过任一 ROI 参数后树端即出现草稿节点。
+    return m_roiDraftOpen || m_roiToolDraft || !m_userEdited.isEmpty()
+        || m_panel->GetObservedState().value("hasDraft").toBool();
+}
+void PrototypePage::SaveRoiDraft()
+{
+    if (m_spec.id != "roi" || !m_panel) return;
+    // 编辑会话或视图工具已有草稿：只提交草稿本身，不按表单重建几何。
+    if (m_roiToolDraft || m_roiEditActive) {
+        m_roiToolDraft = false;
+        m_roiDraftOpen = false;
+        QPointer<PrototypePage> self(this);
+        m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}},
+            [self](const QString& status, const QJsonObject& result) {
+                if (!self) return;
+                if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+                    const auto message = result.value("message").toString();
+                    self->SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
+                    return;
+                }
+                self->m_roiEditActive = false;
+                self->m_roiEditSettled = true;
+                self->Refresh();
+                self->UpdateFooterState();
+            });
+        return;
+    }
+    auto params = Collect("SetDraft", true);
+    if (params["direction3D"].isNull())
+        params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    if (m_collectInvalid) return;
+    try {
+        m_panel->SetParameters("SetDraft", params);
+        params = m_panel->GetActionParameters("SetDraft");
+        QPointer<PrototypePage> self(this);
+        m_panel->SendAction("Begin", params, [self](const QString& status, const QJsonObject& result) {
+            if (!self || !self->m_panel) return;
+            if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+                const auto message = result.value("message").toString();
+                self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
+                return;
+            }
+            self->m_roiDraftOpen = true;
+            try {
+                self->m_panel->SendAction("Commit", {}, [self](const QString& commitStatus, const QJsonObject& commitResult) {
+                    if (!self) return;
+                    if (commitStatus != "Succeeded" && commitStatus != "SucceededWithDisplayFailure") {
+                        const auto message = commitResult.value("message").toString();
+                        self->SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);
+                        return;
+                    }
+                    self->m_roiDraftOpen = false;
+                    self->m_roiEditSettled = true;
+                    self->Refresh();
+                    self->UpdateFooterState();
+                });
+            } catch (const std::exception& error) {
+                self->SetStatus(QString::fromUtf8(error.what()), true);
+            }
+        });
+    } catch (const std::exception& error) {
+        SetStatus(QString::fromUtf8(error.what()), true);
+    }
+}
+void PrototypePage::DiscardRoiDraft()
+{
+    if (m_spec.id != "roi" || !m_panel) return;
+    try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
+    m_roiDraftOpen = false;
+    m_roiToolDraft = false;
+    m_roiEditActive = false;
+    m_roiEditSettled = false;
+    m_roiEditRequested = false;
+    Refresh();
+    UpdateFooterState();
+}
+bool PrototypePage::InvokePageAction(const QString& id)
+{
+    if (m_spec.id != "roi" && m_spec.id != "crop") return false;
+    ProtoFooter button;
+    button.id = id;
+    button.type = "button";
+    button.primary = true;
+    SendFooter(button);
+    return true;
+}
+bool PrototypePage::IsPageActionEnabled(const QString& id) const
+{
+    if (id == "roi-save") {
+        const bool creating = m_values.value("roi-task").toString("create") == "create";
+        return !creating || !m_values.value("roi-shape").toString().isEmpty();
+    }
+    if (id == "roi-save-edit") return !RoiFieldRef("roi-edit-target").isEmpty() && m_roiEditActive;
+    if (id == "roi-run") return !m_roiOperationPending;
+    if (id == "crop-preview") return CropInputsReady() && !m_cropPreviewing;
+    if (id == "crop-build")
+        return CropInputsReady() && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming;
+    if (id == "crop-save-roi") return m_cropConfirmed;
+    return true;
 }
 bool PrototypePage::RunRoiOperation()
 {
