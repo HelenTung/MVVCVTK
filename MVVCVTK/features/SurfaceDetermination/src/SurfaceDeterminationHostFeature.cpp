@@ -35,7 +35,6 @@
 #include <future>
 #include <exception>
 #include <functional>
-#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1681,7 +1680,6 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         sliceImage->DeepCopy(voi->GetOutput());
     }
     catch (...) { return false; }
-    const auto sliceReady = std::chrono::steady_clock::now();
 
     ++m_contourJobGeneration;
     auto job = std::make_unique<ContourJob>();
@@ -1722,10 +1720,6 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     m_contourJob = std::move(job);
     // 通知 Host 立即 tick，PollContourJob 才能在 worker 完成后尽快挂接，而不是等下一次被动更新。
     (void)m_host->SendWorkAvailable();
-    std::cout << "SURFACE_CONTOUR_SUBMIT plane=" << static_cast<int>(view.role)
-              << " slice=" << slice << " dims=" << dims[0] << "x" << dims[1] << "x" << dims[2]
-              << " slice_copy_ms=" << std::chrono::duration<double, std::milli>(sliceReady - started).count()
-              << std::endl;
     return true;
 }
 
@@ -1762,11 +1756,30 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJob()
     auto data = job.data;
     const auto view = job.view;
     const auto bounds = job.bounds;
-    const auto requestedAt = job.requestedAt;
-    const auto completedAt = job.completedAt;
-    const int slice = job.slice;
     m_contourJob.reset();
-    if (cancelled || generation != m_contourJobGeneration || failed || !data) return false;
+    if (cancelled || generation != m_contourJobGeneration) return false;
+    if (failed || !data) {
+        // 同平面更新失败时不得把上一位置的旧轮廓留在画面上；直接清掉，
+        // 由下一次成功挂接或显式 ClearPreview 重新建立。
+        const bool hadContour = m_hasContourPreview;
+        const auto contourView = view.id;
+        RemoveContourPreview();
+        if (hadContour && m_host) {
+            FeatureSceneDelta delta;
+            delta.requestId = GetNextRequestId();
+            delta.priority = FeatureScenePriority::Scene;
+            delta.scope = FeatureSceneScope::RequiredAllViews;
+            delta.viewIds = { contourView };
+            delta.hasDisplayUpdate = true;
+            if (m_data) {
+                const auto primary = m_data->GetPrimaryImage();
+                if (primary && primary->data) delta.inputStamp = { primary->data->self };
+            }
+            (void)m_host->SendSceneDelta(std::move(delta));
+            (void)m_host->SendWorkAvailable();
+        }
+        return false;
+    }
     // 正式显示可能在本 job 在途时被重新打开：挂接前再次检查，正式优先。
     const auto displayState = GetState();
     if (m_store.GetGeneration() && displayState.isOverlayVisible
@@ -1813,11 +1826,6 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJob()
     }
     if (!m_host->SendSceneDelta(std::move(delta))) { RemoveContourPreview(); return false; }
     (void)m_host->SendWorkAvailable();
-    std::cout << "SURFACE_CONTOUR plane=" << static_cast<int>(view.role)
-              << " slice=" << slice << " points=" << data->GetNumberOfPoints()
-              << " work_ms=" << std::chrono::duration<double, std::milli>(completedAt - requestedAt).count()
-              << " total_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - requestedAt).count()
-              << std::endl;
     return true;
 }
 
@@ -1872,9 +1880,11 @@ bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
     { const std::lock_guard<std::mutex> lock(m_stateMutex); m_preview.reset(); }
     m_previewDisplay.reset();
     m_previewSource.reset(); m_previewViews.clear();
+    // 只要本次确实清过预览，就丢弃显示几何缓存；即使预览投影构建失败、没有 m_bindings，
+    // 后续正式投影也不得复用预览缓存，必须按正式 generation 重建。
+    m_displayData.reset();
     if (previewDisplayed) {
         if (!RemoveDisplay()) return false;
-        m_displayData.reset();
         m_isDisplayPending = !SetDisplayProjection();
     }
 
@@ -2471,6 +2481,8 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
         { const std::lock_guard<std::mutex> lock(m_stateMutex); m_preview.reset(); }
         m_previewDisplay.reset();
         m_previewSource.reset(); m_previewViews.clear();
+        // 正式结果一旦发布，轻量轮廓必须由产品主动移除，不能依赖宿主在终态回调里兜底。
+        RemoveContourPreview();
         m_resultBinding = std::move(committed.bindings.back());
         m_store.SetGeneration(published);
         m_displayOperation = request.operation;

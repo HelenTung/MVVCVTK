@@ -2264,7 +2264,7 @@ void TestWindow::MaybeRequestContourForSliceChange()
     // 预览只针对当前一个切片平面：优先当前激活的切片视图，否则用 XY（TopDown）。
     QString viewId;
     const int active = GetActiveView();
-    if (active >= 0 && active < static_cast<int>(m_views.size())) viewId = m_views[active].id;
+    if (active >= 0 && active < static_cast<int>(GetRuntime().views.size())) viewId = GetRuntime().views[active].id;
     if (!viewId.startsWith(QStringLiteral("slice-"))) viewId = QStringLiteral("slice-top-down");
     const auto state = session->GetRenderViewState({viewId.toStdString()});
     if (!state) return;
@@ -2436,9 +2436,9 @@ void TestWindow::SendSurfacePreview()
     QString targetView = QStringLiteral("slice-top-down");
     int planeRole = 2; // HostRenderViewRole::TopDownSlice
     const int activeView = GetActiveView();
-    if (activeView >= 0 && activeView < static_cast<int>(m_views.size())
-        && m_views[activeView].id.startsWith(QStringLiteral("slice-")))
-        targetView = m_views[activeView].id;
+    if (activeView >= 0 && activeView < static_cast<int>(GetRuntime().views.size())
+        && GetRuntime().views[activeView].id.startsWith(QStringLiteral("slice-")))
+        targetView = GetRuntime().views[activeView].id;
     if (targetView == QStringLiteral("slice-front-back")) planeRole = 1;
     else if (targetView == QStringLiteral("slice-left-right")) planeRole = 0;
     if (const auto session = GetSession()) {
@@ -3043,8 +3043,8 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
 void TestWindow::RunCameraDragBench(const QString& outputDir, const QString& mode, int frames, const QString& label)
 {
     const QString dragLabel = label.isEmpty() ? mode : label;
-    if (m_views.empty() || !m_views[0].window) return;
-    auto* renderWindow = m_views[0].window.GetPointer();
+    if (GetRuntime().views.empty() || !GetRuntime().views[0].window) return;
+    auto* renderWindow = GetRuntime().views[0].window.GetPointer();
     auto* renderers = renderWindow->GetRenderers();
     auto* renderer = renderers ? renderers->GetFirstRenderer() : nullptr;
     auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
@@ -3160,7 +3160,7 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     };
     const auto countContourActors = [this] {
         int count = 0;
-        for (const auto& view : m_views) {
+        for (const auto& view : GetRuntime().views) {
             if (!view.window || !view.window->GetRenderers()) continue;
             auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
             auto* props = renderer ? renderer->GetViewProps() : nullptr;
@@ -3178,7 +3178,7 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     };
     const auto measure = [&](const QString& tag, int steps) {
         QVTKOpenGLNativeWidget* view = nullptr;
-        for (const auto& item : m_views)
+        for (const auto& item : GetRuntime().views)
             if (item.id == QStringLiteral("primary-3d"))
                 view = qobject_cast<QVTKOpenGLNativeWidget*>(item.widget);
         auto* renderWindow = view ? view->renderWindow() : nullptr;
@@ -3259,10 +3259,10 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     capture(QStringLiteral("02-preview"));
 
     // 3) 正式
-    const int beforeRecords = m_records.GetRecords().value(QStringLiteral("records")).toArray().size();
+    const int beforeRecords = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray().size();
     if (auto* run = findChild<QAbstractButton*>(QStringLiteral("surface-run"))) run->click();
     const bool formalDone = waitFor([&] {
-        const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+        const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
         for (int index = beforeRecords; index < records.size(); ++index) {
             const auto record = records[index].toObject();
             if (record.value(QStringLiteral("action")).toString() != QStringLiteral("GlobalAutomatic")) continue;
