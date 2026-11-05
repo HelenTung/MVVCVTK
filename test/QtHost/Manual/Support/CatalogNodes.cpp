@@ -113,7 +113,12 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if(!roi["isArchived"].toBool() && roi["source"]==input["dataRevision"] && availableActions.contains("OpenCrop")) {
             regionActions.append("OpenCrop");patches["OpenCrop"]=QJsonObject{{"roi",ref}};
         }
-        children.append(Node("roi:"+ref,roi["name"].toString(),roi["isArchived"].toBool()?"已归档":"已保存，可用于分析",regionActions,patches));
+        const auto sourceKind=GetRoiSourceKindText(roi["sourceKind"].toInt(0));
+        const auto sourceRevision=roi["sourceRevision"].toString(roi["source"].toString());
+        QString status=roi["isArchived"].toBool()?QStringLiteral("已归档"):QStringLiteral("已保存，可用于分析");
+        status+=QStringLiteral(" · 来源：")+sourceKind;
+        if(!sourceRevision.isEmpty()) status+=QStringLiteral(" ")+sourceRevision;
+        children.append(Node("roi:"+ref,roi["name"].toString(),status,regionActions,patches));
     }
     if (input["available"].toBool()) children.append(Node("input:" + input["dataRevision"].toString(), input["datasetId"].toString("当前体数据"), "当前输入",
         module == "Data" ? QStringList{"Descriptor", "ExportData", "ExportSlices", "CreateMask", "Select"} : actions,
