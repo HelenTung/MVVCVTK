@@ -54,6 +54,12 @@ public:
     explicit TestWindow(std::uint64_t budgetMiB = 0);
     ~TestWindow() override;
     void BuildSession();
+    // C2-3b：创建/激活第二个数据集运行时；失败返回 nullptr/false 并保留现有结果。
+    SessionRuntime* CreateRuntime(const QString& key, QString* error = nullptr);
+    bool ActivateRuntime(const QString& key, QString* error = nullptr);
+    // 测试钩子：A/B 真实数据切换、姿态隔离与切换耗时矩阵。
+    void RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
+        const QJsonArray& bDims, const QJsonArray& bSpacing);
     ModulePanel* GetModule(const QString& name) const;
     // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
     void ShowPage(const QString& pageId);
@@ -197,6 +203,11 @@ private:
     void WireRuntimeCallbacks(SessionRuntime& runtime);
     // 把外层堆栈与活动指针重绑到当前运行时；C2-3b 切换时复用。
     void BindActiveRuntimeUi();
+    // 为当前活动运行时建模块页面与工作流 UI 回调；供首次启动和第二个运行时复用。
+    void BuildRuntimePages();
+    void WireRuntimeWorkflowUi();
+    void RefreshActiveRuntimeUi();
+    void PumpBackgroundRuntimes();
     void NavigateTo(const QString& pageId);
     void SyncNavigation();
     // 表面测定模式：进入异步预览当前阈值，离开停止在途预览并清理显示。
@@ -332,6 +343,8 @@ private:
     void WireReportPage();
     QTimer m_layoutTimer;
     QTimer m_responseTimer;
+    // 非活动数据集每 100 ms 推进一次 Host.Update；只更新不绘制，避免后台任务停摆。
+    QTimer m_backgroundTick;
     QElapsedTimer m_responseClock;
     qint64 m_lastResponseMs=0,m_maxResponseMs=0,m_longestSpanNs=0;
     qint64 m_readyAtMs=-1;

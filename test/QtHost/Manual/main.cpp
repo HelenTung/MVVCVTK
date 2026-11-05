@@ -817,6 +817,10 @@ int main(int argc, char* argv[])
     // C2 门禁：两个独立渲染窗口交替绑定，测切回首帧与体纹理重传；仅测试。
     parser.addOption({"window-rebind-probe", "两个独立渲染窗口交替绑定的首帧/体纹理重传探针（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"window-rebind-probe-rounds", "窗口交替绑定轮数", "count", "5"});
+    parser.addOption({"dataset-session-matrix", "A/B 数据集切换、切换耗时与姿态隔离矩阵（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"dataset-b-raw", "A/B 矩阵的 B 数据集 RAW 路径", "path"});
+    parser.addOption({"dataset-b-dims", "B 数据集体素数量 X,Y,Z", "X,Y,Z"});
+    parser.addOption({"dataset-b-spacing", "B 数据集间距 mm X,Y,Z", "X,Y,Z"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-layout", "ROI 页面布局矩阵截图（测试钩子，参数为证据目录）", "dir"});
@@ -973,6 +977,10 @@ int main(int argc, char* argv[])
             return values;
         };
         const auto rawDims = numberList(parser.value("raw-dims"));
+        const auto datasetSessionMatrix = parser.value("dataset-session-matrix");
+        const auto datasetBRaw = parser.value("dataset-b-raw");
+        const auto datasetBDims = numberList(parser.value("dataset-b-dims"));
+        const auto datasetBSpacing = numberList(parser.value("dataset-b-spacing"));
         const auto rawSpacing = numberList(parser.value("raw-spacing"));
         const auto rawOrigin = numberList(parser.value("raw-origin"));
         const auto rawDirection = numberList(parser.value("raw-direction"));
@@ -1000,7 +1008,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
@@ -1009,7 +1017,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceInteractBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceInteractBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -1041,6 +1049,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!sliceWheelBench.isEmpty()) window.RunSliceWheelBench(sliceWheelBench);
                         else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
                         else if (!viewShot.isEmpty()) RunViewShot(window, viewShot);
+                        else if (!datasetSessionMatrix.isEmpty()) window.RunDatasetSessionMatrix(datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing);
                         else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe,
                             openRaw, rawDims, rawSpacing, transferProbeAlt,
                             transferProbeAltDims, transferProbeAltSpacing);

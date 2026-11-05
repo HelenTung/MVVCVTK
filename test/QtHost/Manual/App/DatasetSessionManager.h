@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace Manual {
 class DatasetSessionManager final {
@@ -28,6 +29,8 @@ public:
 
     SessionRuntime* Find(const std::string& datasetKey) const;
     SessionRuntime* GetActive() const;
+    // 按 key 字典序返回全部运行时，供后台 pump 与测试钩子遍历。
+    std::vector<SessionRuntime*> GetRuntimes() const;
     const std::string& GetActiveKey() const noexcept { return m_activeKey; }
     bool SetActive(const std::string& datasetKey);
 
