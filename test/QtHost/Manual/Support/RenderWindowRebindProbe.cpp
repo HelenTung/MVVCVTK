@@ -242,8 +242,8 @@ int RunRenderWindowRebindProbe(const QString& outputDir, int rounds)
         WriteLine(log, QStringLiteral("REBIND_PROBE error=%1").arg(inputError));
         return 2;
     }
-    auto pipelineA = BuildPipeline(image);
-    auto pipelineB = BuildPipeline(image);
+    auto pipelineA = BuildPipeline(image.GetPointer());
+    auto pipelineB = BuildPipeline(image.GetPointer());
 
     QWidget host;
     host.setObjectName(QStringLiteral("rebindProbeHost"));
