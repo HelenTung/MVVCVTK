@@ -12237,5 +12237,4 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     note(QString("CROP EXIT code=%1").arg(failures ? 1 : 0));
 }
 }
-}
 
