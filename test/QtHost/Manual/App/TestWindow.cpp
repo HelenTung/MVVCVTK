@@ -12267,13 +12267,26 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(!samePose(cameraBefore,cameraAfter))fail("camera-changed-"+shape);
         clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
         clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        // 保存后目录会生成新实体修订；以页面回填的 roi-edit-target 为准，不能按原实体 ID 查旧修订。
+        const auto savedDescriptor=[&]()->std::optional<RoiDescriptor>{
+            auto* target=findChild<QLineEdit*>("roi-edit-target");
+            QString savedRef=target?target->property("refId").toString():QString();
+            if(savedRef.isEmpty()&&target)savedRef=target->text();
+            if(!savedRef.isEmpty()){
+                try{
+                    const auto session=GetSession();
+                    if(session)if(const auto descriptor=session->GetRoiDescriptor(GetRef(savedRef)))return descriptor;
+                }catch(...){}
+            }
+            return findRoiByEntity(entity);
+        };
         for(int wait=0;wait<150;++wait){
             pump(200);
-            const auto candidate=findRoiByEntity(entity);
+            const auto candidate=savedDescriptor();
             if(candidate&&!candidate->definition.nodes.empty()&&changed(primitive,candidate->definition.nodes.front().primitive))break;
         }
         note("SAVE "+shape+" feedback="+GetFeedback());
-        const auto updated=findRoiByEntity(entity);
+        const auto updated=savedDescriptor();
         if(!updated){fail("updated-missing-"+shape);return false;}
         const auto after=updated->definition.nodes.front().primitive;
         if(!changed(primitive,after)){fail("geometry-unchanged-"+shape);return false;}
