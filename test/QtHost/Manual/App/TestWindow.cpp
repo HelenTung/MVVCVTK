@@ -11884,14 +11884,14 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         note(QString("CROP CHECK name=increment previousHead=%1 head=%2 parentOfHead=%3 ok=%4")
             .arg(confirmedHead, head, parent).arg(parent == confirmedHead ? 1 : 0));
     }
-    // A→B 切换。
-    mark("switch-sphere", "switch");
-    click("crop-shape-Sphere");
-    waitPreview("switch-sphere", "Sphere", 1);
-    dumpState();
+    // A→B 切换：增量用例已切到 Sphere，先切 Cylinder 再切回 Sphere。
     mark("switch-cylinder", "switch");
     click("crop-shape-Cylinder");
     waitPreview("switch-cylinder", "Cylinder", 1);
+    dumpState();
+    mark("switch-sphere", "switch");
+    click("crop-shape-Sphere");
+    waitPreview("switch-sphere", "Sphere", 1);
     dumpState();
     // 取消勾选与重复进出 3 次；取消后必须无预览节点/pending。
     for (int index = 0; index < 3; ++index) {
