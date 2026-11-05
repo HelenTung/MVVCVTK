@@ -278,8 +278,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 actions.append(QString(action));
             }
             const QString shape=roi["shape"].toString();
+            const auto sourceKind=GetRoiSourceKindText(roi["sourceKind"].toInt(0));
+            const auto sourceRevision=roi["sourceRevision"].toString(roi["source"].toString());
+            QString status=roi["isArchived"].toBool()?QStringLiteral("已归档"):QStringLiteral("正式范围");
+            status+=QStringLiteral(" · 来源：")+sourceKind;
+            if(!sourceRevision.isEmpty()) status+=QStringLiteral(" ")+sourceRevision;
             QJsonObject leaf{{"id","roi:"+ref},{"title",ShapeGlyph(shape)+" "+(roi["name"].toString().isEmpty()?QString("未命名 ROI"):roi["name"].toString())},
-                {"kind","roi"},{"status",roi["isArchived"].toBool()?"已归档":"正式范围"},
+                {"kind","roi"},{"status",status},
                 {"ref",ref},{"module","Roi"},{"source",roi["source"]},{"actions",actions},
                 {"patches",QJsonObject{{"Edit",QJsonObject{{"roi",ref}}},{"Visibility",QJsonObject{{"roi",ref}}},{"Copy",QJsonObject{{"roi",ref}}},
                     {"SetMetadata",QJsonObject{{"roi",ref},{"name",roi["name"]},{"group",roi["group"]},{"description",roi["description"]},{"isArchived",roi["isArchived"]}}},
