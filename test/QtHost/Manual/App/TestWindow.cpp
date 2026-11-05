@@ -12503,11 +12503,58 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
     }
     // H037：A 平移(5,-3,2)，B 保持单位矩阵，再切回 A 验证恢复。
     if(!ActivateRuntime("default",&error)){fail("姿态测试切 A 失败："+error);return;}
+    const auto logPoseRenderers=[&](const char* tag){
+        int renderers=0,actors=0,volumes=0,withMatrix=0;
+        auto& runtime=GetRuntime();
+        if(runtime.views.empty()||!runtime.views[0].window){
+            std::cout<<"POSE_RENDERERS tag="<<tag<<" window=none"<<std::endl;return;
+        }
+        auto* collection=runtime.views[0].window->GetRenderers();
+        for(int index=0;collection&&index<collection->GetNumberOfItems();++index){
+            auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
+            if(!renderer)continue;
+            ++renderers;
+            if(renderer->GetActors()){
+                renderer->GetActors()->InitTraversal();
+                while(auto* prop=renderer->GetActors()->GetNextProp()){
+                    ++actors;
+                    auto* prop3D=vtkProp3D::SafeDownCast(prop);
+                    const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                    if(matrix)++withMatrix;
+                    std::cout<<"POSE_ACTOR tag="<<tag<<" renderer="<<index
+                             <<" class="<<prop->GetClassName()
+                             <<" visible="<<(prop->GetVisibility()?1:0)
+                             <<" hasMatrix="<<(matrix?1:0)
+                             <<" tx="<<(matrix?matrix->GetElement(0,3):0.0)
+                             <<" ty="<<(matrix?matrix->GetElement(1,3):0.0)
+                             <<" tz="<<(matrix?matrix->GetElement(2,3):0.0)<<std::endl;
+                }
+            }
+            if(renderer->GetVolumes()){
+                renderer->GetVolumes()->InitTraversal();
+                while(auto* volume=renderer->GetVolumes()->GetNextVolume()){
+                    ++volumes;
+                    auto* prop3D=vtkProp3D::SafeDownCast(volume);
+                    const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                    if(matrix)++withMatrix;
+                    std::cout<<"POSE_VOLUME tag="<<tag<<" renderer="<<index
+                             <<" class="<<volume->GetClassName()
+                             <<" visible="<<(volume->GetVisibility()?1:0)
+                             <<" hasMatrix="<<(matrix?1:0)
+                             <<" tx="<<(matrix?matrix->GetElement(0,3):0.0)
+                             <<" ty="<<(matrix?matrix->GetElement(1,3):0.0)
+                             <<" tz="<<(matrix?matrix->GetElement(2,3):0.0)<<std::endl;
+                }
+            }
+        }
+        std::cout<<"POSE_RENDERERS tag="<<tag<<" renderers="<<renderers
+                 <<" actors="<<actors<<" volumes="<<volumes
+                 <<" withMatrix="<<withMatrix<<std::endl;
+    };
     const auto setPose=[&](double x,double y,double z){
         auto feature=std::dynamic_pointer_cast<ModelRotationHostFeature>(GetTestFeature("model-rotation"));
         auto* rotation=GetModule("Rotation");
         if(!feature||!rotation)return false;
-        QString actionStatus=QStringLiteral("none");
         const auto runAction=[&](const QString& action,const QJsonObject& params){
             QElapsedTimer clock;clock.start();
             auto status=std::make_shared<QString>(QStringLiteral("timeout"));
@@ -12516,13 +12563,16 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
                 QCoreApplication::processEvents(QEventLoop::AllEvents,50);
                 if(*status!=QStringLiteral("timeout"))break;
             }
-            actionStatus=*status;
             return *status;
         };
-        (void)runAction("SetEnabled",QJsonObject{{"isEnabled",true}});
+        logPoseRenderers("before-enable");
+        const auto enableStatus=runAction("SetEnabled",QJsonObject{{"isEnabled",true}});
+        logPoseRenderers("after-enable");
         QJsonArray matrix{1,0,0,x,0,1,0,y,0,0,1,z,0,0,0,1};
-        (void)runAction("SetMatrix",QJsonObject{{"modelToWorld",matrix}});
-        // 页面动作完成后触发一次显示刷新，让 Host 帧把姿态写进策略 prop。
+        const auto matrixStatus=runAction("SetMatrix",QJsonObject{{"modelToWorld",matrix}});
+        logPoseRenderers("after-matrix");
+        const auto disableStatus=runAction("SetEnabled",QJsonObject{{"isEnabled",false}});
+        logPoseRenderers("after-disable");
         if(auto* view=GetModule("View"))view->Observe();
         if(auto* page=ActivePage())page->Refresh();
         QElapsedTimer displayClock;displayClock.start();
@@ -12534,53 +12584,15 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
             displayed=readPose();
             if(std::abs(displayed[3])>1e-6||std::abs(displayed[7])>1e-6||std::abs(displayed[11])>1e-6)break;
         }
-        auto& runtime=GetRuntime();
-        int rendererCount=0,actorCount=0,volumeCount=0,matrixCount=0;
-        if(!runtime.views.empty()&&runtime.views[0].window){
-            auto* renderers=runtime.views[0].window->GetRenderers();
-            for(int rendererIndex=0;renderers&&rendererIndex<renderers->GetNumberOfItems();++rendererIndex){
-                auto* renderer=vtkRenderer::SafeDownCast(renderers->GetItemAsObject(rendererIndex));
-                if(!renderer)continue;
-                ++rendererCount;
-                if(renderer->GetActors()){
-                    renderer->GetActors()->InitTraversal();
-                    while(auto* prop=renderer->GetActors()->GetNextProp()){
-                        ++actorCount;
-                        auto* prop3D=vtkProp3D::SafeDownCast(prop);
-                        if(prop3D&&prop3D->GetUserMatrix()){
-                            ++matrixCount;
-                            std::cout<<"POSE_PROP type=actor class="<<prop->GetClassName()
-                                     <<" tx="<<prop3D->GetUserMatrix()->GetElement(0,3)
-                                     <<" ty="<<prop3D->GetUserMatrix()->GetElement(1,3)
-                                     <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'\n';
-                        }
-                    }
-                }
-                if(renderer->GetVolumes()){
-                    renderer->GetVolumes()->InitTraversal();
-                    while(auto* volume=renderer->GetVolumes()->GetNextVolume()){
-                        ++volumeCount;
-                        auto* prop3D=vtkProp3D::SafeDownCast(volume);
-                        if(prop3D&&prop3D->GetUserMatrix()){
-                            ++matrixCount;
-                            std::cout<<"POSE_PROP type=volume class="<<volume->GetClassName()
-                                     <<" tx="<<prop3D->GetUserMatrix()->GetElement(0,3)
-                                     <<" ty="<<prop3D->GetUserMatrix()->GetElement(1,3)
-                                     <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'\n';
-                        }
-                    }
-                }
-            }
-        }
         const auto state=feature->GetState();
-        std::cout<<"POSE_RENDERERS renderers="<<rendererCount<<" actors="<<actorCount
-                 <<" volumes="<<volumeCount<<" withMatrix="<<matrixCount<<'\n';
-        std::cout<<"POSE_SET actionStatus="<<actionStatus.toStdString()
+        std::cout<<"POSE_SET enable="<<enableStatus.toStdString()
+                 <<" matrix="<<matrixStatus.toStdString()
+                 <<" disable="<<disableStatus.toStdString()
                  <<" enabled="<<(state.isEnabled?1:0)
                  <<" status="<<static_cast<int>(state.status)
                  <<" target="<<x<<","<<y<<","<<z
-                 <<" read="<<displayed[3]<<","<<displayed[7]<<","<<displayed[11]<<'\n';
-        return actionStatus==QStringLiteral("Succeeded");
+                 <<" read="<<displayed[3]<<","<<displayed[7]<<","<<displayed[11]<<std::endl;
+        return matrixStatus==QStringLiteral("Succeeded");
     };
     const bool poseSet=setPose(5,-3,2);
     const auto poseA=readPose();
