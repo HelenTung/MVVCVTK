@@ -65,15 +65,34 @@ std::array<int, 3> GetProbeDimensions()
     return { std::min(x, 4096), std::min(y, 4096), std::min(z, 4096) };
 }
 
-vtkSmartPointer<vtkImageData> BuildVolumeImage(const std::array<int, 3>& dims)
+vtkSmartPointer<vtkImageData> BuildVolumeImage(const std::array<int, 3>& dims, int scalarType,
+    const QString& rawPath, QString& error)
 {
     auto image = vtkSmartPointer<vtkImageData>::New();
     image->SetDimensions(dims[0], dims[1], dims[2]);
     image->SetSpacing(1.0, 1.0, 1.0);
     image->SetOrigin(0.0, 0.0, 0.0);
-    image->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+    image->AllocateScalars(scalarType, 1);
     auto* voxels = static_cast<unsigned char*>(image->GetScalarPointer());
+    if (!voxels) { error = QStringLiteral("image-allocation"); return {}; }
     const std::uint64_t count = static_cast<std::uint64_t>(dims[0]) * dims[1] * dims[2];
+    if (!rawPath.isEmpty()) {
+        // 真实 RAW：调用方给出尺寸与类型；文件必须与体素字节数一致。
+        QFile raw(rawPath);
+        const qint64 expected = static_cast<qint64>(count) * image->GetScalarSize();
+        if (!raw.open(QIODevice::ReadOnly) || raw.size() != expected) {
+            error = QStringLiteral("raw-size-mismatch expected=%1 actual=%2")
+                .arg(expected).arg(raw.size());
+            return {};
+        }
+        qint64 read = 0;
+        while (read < expected) {
+            const qint64 chunk = raw.read(reinterpret_cast<char*>(voxels) + read, expected - read);
+            if (chunk <= 0) { error = QStringLiteral("raw-read-failed"); return {}; }
+            read += chunk;
+        }
+        return image;
+    }
     // 确定性纹理：中心球体高值，外部低值；只用于触发真实体纹理上传。
     const double cx = (dims[0] - 1) * 0.5, cy = (dims[1] - 1) * 0.5, cz = (dims[2] - 1) * 0.5;
     const double rx = std::max(1.0, dims[0] * 0.42), ry = std::max(1.0, dims[1] * 0.42), rz = std::max(1.0, dims[2] * 0.42);
@@ -84,7 +103,14 @@ vtkSmartPointer<vtkImageData> BuildVolumeImage(const std::array<int, 3>& dims)
         const int x = rem % dims[0];
         const double nx = (x - cx) / rx, ny = (y - cy) / ry, nz = (z - cz) / rz;
         const double radius = nx * nx + ny * ny + nz * nz;
-        voxels[index] = radius <= 1.0 ? 220 : static_cast<unsigned char>(20 + ((index * 2654435761ULL) >> 24) % 40);
+        const unsigned char value = radius <= 1.0 ? 220 : static_cast<unsigned char>(20 + ((index * 2654435761ULL) >> 24) % 40);
+        if (image->GetScalarSize() == 1) {
+            voxels[index] = value;
+        } else if (image->GetScalarSize() == 2) {
+            reinterpret_cast<unsigned short*>(voxels)[index] = static_cast<unsigned short>(value) * 257;
+        } else {
+            reinterpret_cast<float*>(voxels)[index] = static_cast<float>(value);
+        }
     }
     return image;
 }
@@ -101,14 +127,19 @@ Pipeline BuildPipeline(vtkImageData* image)
     pipeline.mapper = vtkSmartPointer<vtkSmartVolumeMapper>::New();
     pipeline.mapper->SetInputData(image);
     pipeline.mapper->SetBlendModeToComposite();
+    double range[2] = { 0.0, 255.0 };
+    image->GetScalarRange(range);
+    const double low = range[0];
+    const double high = std::max(range[1], low + 1.0);
+    const double mid = low + (high - low) * 0.35;
     vtkNew<vtkColorTransferFunction> color;
-    color->AddRGBPoint(0.0, 0.05, 0.05, 0.05);
-    color->AddRGBPoint(80.0, 0.35, 0.35, 0.35);
-    color->AddRGBPoint(220.0, 0.95, 0.95, 0.85);
+    color->AddRGBPoint(low, 0.05, 0.05, 0.05);
+    color->AddRGBPoint(mid, 0.35, 0.35, 0.35);
+    color->AddRGBPoint(high, 0.95, 0.95, 0.85);
     vtkNew<vtkPiecewiseFunction> opacity;
-    opacity->AddPoint(0.0, 0.0);
-    opacity->AddPoint(40.0, 0.05);
-    opacity->AddPoint(220.0, 0.65);
+    opacity->AddPoint(low, 0.0);
+    opacity->AddPoint(low + (high - low) * 0.15, 0.05);
+    opacity->AddPoint(high, 0.65);
     vtkNew<vtkVolumeProperty> property;
     property->SetColor(color);
     property->SetScalarOpacity(opacity);
@@ -195,11 +226,20 @@ int RunRenderWindowRebindProbe(const QString& outputDir, int rounds)
     QTextStream log(&logFile);
     csv << "round,step,render_us,sync_us,context_creation,ready,size\n";
     const auto dims = GetProbeDimensions();
-    WriteLine(log, QStringLiteral("REBIND_PROBE start dims=%1x%2x%3 rounds=%4")
-        .arg(dims[0]).arg(dims[1]).arg(dims[2]).arg(rounds));
-    const auto image = BuildVolumeImage(dims);
-    if (!image->GetScalarPointer()) {
-        WriteLine(log, QStringLiteral("REBIND_PROBE error=image-allocation"));
+    const QString rawPath = qEnvironmentVariable("MVVCVTK_REBIND_RAW");
+    int scalarType = VTK_UNSIGNED_CHAR;
+    const QByteArray typeName = qgetenv("MVVCVTK_REBIND_TYPE");
+    if (typeName.compare("Float32", Qt::CaseInsensitive) == 0) scalarType = VTK_FLOAT;
+    else if (typeName.compare("UInt16", Qt::CaseInsensitive) == 0) scalarType = VTK_UNSIGNED_SHORT;
+    WriteLine(log, QStringLiteral("REBIND_PROBE start dims=%1x%2x%3 rounds=%4 source=%5 type=%6")
+        .arg(dims[0]).arg(dims[1]).arg(dims[2]).arg(rounds)
+        .arg(rawPath.isEmpty() ? QStringLiteral("synthetic") : rawPath)
+        .arg(scalarType == VTK_FLOAT ? QStringLiteral("Float32")
+            : scalarType == VTK_UNSIGNED_SHORT ? QStringLiteral("UInt16") : QStringLiteral("UInt8")));
+    QString inputError;
+    const auto image = BuildVolumeImage(dims, scalarType, rawPath, inputError);
+    if (!image) {
+        WriteLine(log, QStringLiteral("REBIND_PROBE error=%1").arg(inputError));
         return 2;
     }
     auto pipelineA = BuildPipeline(image);
