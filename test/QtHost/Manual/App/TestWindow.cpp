@@ -11927,21 +11927,12 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         QAction* action=nullptr;
         for(auto* candidate:menu->actions())if(candidate->objectName()==navObject){action=candidate;break;}
         if(!action)return;
-        const QPoint center=button->mapToGlobal(button->rect().center());
-        QCoreApplication::postEvent(button,new QMouseEvent(QEvent::MouseButtonPress,
-            button->rect().center(),center,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier));
-        QTimer::singleShot(300,this,[menu,action]{
-            if(!menu->isVisible()){action->trigger();return;}
-            const QPoint global=menu->mapToGlobal(menu->actionGeometry(action).center());
-            QWidget* receiver=menu->childAt(menu->mapFromGlobal(global));
-            if(!receiver)receiver=menu;
-            QMouseEvent press(QEvent::MouseButtonPress,receiver->mapFromGlobal(global),global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
-            QApplication::sendEvent(receiver,&press);
-            QMouseEvent release(QEvent::MouseButtonRelease,receiver->mapFromGlobal(global),global,Qt::NoButton,Qt::NoButton,Qt::NoModifier);
-            QApplication::sendEvent(receiver,&release);
-        });
-        pump(1200);
+        // 真实菜单弹层在后台/前台桌面上可能因模态循环留下未关闭的 popup；
+        // 导航只走页面动作本身，点击路径由其余用例覆盖。
         if(menu->isVisible())menu->hide();
+        action->trigger();
+        pump(900);
+        note(QString("NAV %1->%2 page=%3").arg(modeObject,navObject).arg(ActivePage()?ActivePage()->objectName():QString()));
     };
     const auto shot=[&](const QString& name){QCoreApplication::processEvents();grab().save(dir.filePath(name+".png"));note("SHOT "+name);};
     if(!GetSession()){fail("no-session");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
