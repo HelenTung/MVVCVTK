@@ -929,6 +929,15 @@ int main(int argc, char* argv[])
     if (parser.isSet("test-data-root")) app.setProperty("testDataRoot", parser.value("test-data-root"));
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
+    // 两个 bench 共用“证据目录”语义且都会独占链退出；同时使用会让链分支静默忽略后者。
+    // 在任何加载/Part Start/bench 链之前直接拒绝并非零退出，不依赖分支先后。
+    if (parser.isSet("surface-bench") && parser.isSet("bench-busy-negative")) {
+        std::cerr << "CONFLICT --surface-bench and --bench-busy-negative are mutually exclusive"
+                  << " surface-bench=" << parser.value("surface-bench").toStdString()
+                  << " bench-busy-negative=" << parser.value("bench-busy-negative").toStdString()
+                  << '\n';
+        return 2;
+    }
     // C2 硬门禁：独立渲染窗口绑定的首帧/体纹理不重传探针；不进入主工作台流程。
     if (parser.isSet("window-rebind-probe")) {
         bool roundsValid = false;
