@@ -12423,18 +12423,27 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
         if(runtime.views.empty()||!runtime.views[0].window)return matrix;
         auto* renderer=runtime.views[0].window->GetRenderers()->GetFirstRenderer();
         if(!renderer||!renderer->GetActors())return matrix;
-        const auto useProp=[&](vtkProp* prop){
+        bool hasFallback=false;
+        const auto scanProp=[&](vtkProp* prop){
             auto* prop3D=vtkProp3D::SafeDownCast(prop);
-            if(!prop3D||!prop3D->GetUserMatrix())return false;
-            for(int row=0;row<4;++row)for(int column=0;column<4;++column)
-                matrix[row*4+column]=prop3D->GetUserMatrix()->GetElement(row,column);
-            return true;
+            auto* userMatrix=prop3D?prop3D->GetUserMatrix():nullptr;
+            if(!userMatrix)return false;
+            std::array<double,16> values{};
+            bool isIdentity=true;
+            for(int row=0;row<4;++row)for(int column=0;column<4;++column){
+                values[row*4+column]=userMatrix->GetElement(row,column);
+                const double expected=row==column?1.0:0.0;
+                if(std::abs(values[row*4+column]-expected)>1e-9)isIdentity=false;
+            }
+            if(!isIdentity){matrix=values;return true;}
+            if(!hasFallback){matrix=values;hasFallback=true;}
+            return false;
         };
         renderer->GetActors()->InitTraversal();
-        while(auto* prop=renderer->GetActors()->GetNextProp())if(useProp(prop))break;
+        while(auto* prop=renderer->GetActors()->GetNextProp())if(scanProp(prop))break;
         if(auto* volumes=renderer->GetVolumes()){
             volumes->InitTraversal();
-            while(auto* volume=volumes->GetNextVolume())if(useProp(volume))break;
+            while(auto* volume=volumes->GetNextVolume())if(scanProp(volume))break;
         }
         return matrix;
     };
