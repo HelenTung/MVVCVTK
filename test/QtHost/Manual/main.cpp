@@ -175,7 +175,7 @@ void LogReal(const char* name, bool ok, const QString& detail){
 // 加载阶段弹窗取证：发起一次真实加载，按 150ms 抓主窗口与弹窗，记录阶段与出现延迟。
 void StartLoadDialogShots(Manual::TestWindow& window, const QString& dirPath,
     const QString& path, const QJsonArray& dims, const QJsonArray& spacing,
-    const QJsonArray& origin, const QJsonArray& direction)
+    const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
 {
     QDir dir(dirPath);
     QDir().mkpath(dirPath);
@@ -221,7 +221,7 @@ void StartLoadDialogShots(Manual::TestWindow& window, const QString& dirPath,
     };
     QObject::connect(timer, &QTimer::timeout, &window, grab);
     timer->start();
-    window.OpenRaw(path, dims, spacing, origin, direction);
+    window.OpenRaw(path, dims, spacing, origin, direction, valueType);
     // OpenRaw 返回时加载已发起；立即抓一帧，保证捕获“读取文件”阶段（小数据可能几十毫秒内完成）。
     grab();
 }
@@ -1055,7 +1055,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 if (!loadDialogShots.isEmpty()) {
                     if (!*opened) {
                         *opened = true;
-                        StartLoadDialogShots(window, loadDialogShots, openRaw, rawDims, rawSpacing, rawOrigin, rawDirection);
+                        StartLoadDialogShots(window, loadDialogShots, openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
                     }
                     return;
                 }
