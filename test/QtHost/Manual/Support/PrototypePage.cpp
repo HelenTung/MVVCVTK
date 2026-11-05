@@ -5673,6 +5673,42 @@ void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue
     for (auto* edit : widgets->vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(edit));
     if (widgets->combo) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->combo));
     if (widgets->check) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->check));
+    // 模式类字段（显示模式/质量挡位）Host 以枚举整数读回，控件选项是字符串；
+    // 直接 SetFieldValue 整数会匹配不到按钮，页面保持陈旧状态。
+    if (field->type == "modes") {
+        QString modeValue;
+        if (field->bindKind == "viewMode" && value.isDouble()) {
+            switch (static_cast<int>(value.toDouble())) {
+            case 0: modeValue = QStringLiteral("Volume"); break;
+            case 1: modeValue = QStringLiteral("IsoSurface"); break;
+            case 5: modeValue = QStringLiteral("CompositeVolume"); break;
+            case 6: modeValue = QStringLiteral("CompositeIsoSurface"); break;
+            default: return; // 切片模式不属于本页选项，保持当前显示。
+            }
+        }
+        else if (field->bindKind == "viewQuality" && value.isDouble()) {
+            static const char* const qualityNames[] = {
+                "Auto", "Low", "High", "XHigh", "Ultra" };
+            const int quality = static_cast<int>(value.toDouble());
+            if (quality < 0 || quality > 4) return;
+            modeValue = QString::fromLatin1(qualityNames[quality]);
+        }
+        else if (value.isString()) {
+            modeValue = value.toString();
+        }
+        else {
+            return;
+        }
+        SetFieldValue(*field, *widgets, modeValue);
+        m_values.insert(fieldId, modeValue);
+        if (fieldId == "display-mode") {
+            const bool isVolume = modeValue == QLatin1String("Volume")
+                || modeValue == QLatin1String("CompositeVolume");
+            SetLabelText(QStringLiteral("display-quality-label"),
+                isVolume ? QStringLiteral("体渲染质量") : QStringLiteral("等值面质量"));
+        }
+        return;
+    }
     SetFieldValue(*field, *widgets, value);
     m_values.insert(fieldId, value);
     if (value.isDouble() && (field->type == "range" || field->sliderBelow)) {

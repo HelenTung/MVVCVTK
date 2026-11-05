@@ -233,6 +233,9 @@ ProtoPageSpec BuildDisplaySpec()
     if (auto* field = FindField(groups, "display-mode")) { field->applyOnChange = true; field->bindKind = "viewMode"; }
     Bind(groups, "display-quality", "Set", "quality", "string");
     if (auto* field = FindField(groups, "display-quality")) { field->applyOnChange = true; field->bindKind = "viewQuality"; }
+    // 显示模式/质量挡位来自 Host 视图状态（整数枚举），刷新时由 HostFieldSync 回填控件。
+    Sync(groups, "display-mode", "view:primary-3d:viewMode");
+    Sync(groups, "display-quality", "view:primary-3d:volumeQuality");
     // 2D“显示切片”只控制切片视窗内的灰度图像，不再切换三视图/仅三维布局；
     // 与“切片灰度图像”共用 Host VisFlags::GrayImage 状态，两控件互相镜像。
     if (auto* field = FindField(groups, "display-slices")) field->bindKind = "grayImageVisible";
