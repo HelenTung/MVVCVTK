@@ -207,6 +207,8 @@ private:
     void BuildRuntimePages();
     void WireRuntimeWorkflowUi();
     void RefreshActiveRuntimeUi();
+    // 测试诊断：打印活动运行时全部 renderer 的 actor/volume 数量、名称、可见性与 UserMatrix。
+    void LogPoseProps(const QString& tag);
     void PumpBackgroundRuntimes();
     void NavigateTo(const QString& pageId);
     void SyncNavigation();

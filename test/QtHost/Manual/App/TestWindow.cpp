@@ -46,6 +46,7 @@
 #include <QJsonDocument>
 #include <QTextStream>
 #include <QCoreApplication>
+#include <QStringList>
 #include <QDateTime>
 #include <QtTest/QTest>
 #include <QDesktopServices>
@@ -12393,15 +12394,70 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     return true;
 }
 
+void TestWindow::LogPoseProps(const QString& tag)
+{
+    int renderers=0,actors=0,volumes=0,withMatrix=0;
+    QStringList props;
+    auto& runtime=GetRuntime();
+    if(runtime.views.empty()||!runtime.views[0].window){
+        std::cout<<"POSE_PROPS tag="<<tag.toStdString()<<" window=none"<<std::endl;return;
+    }
+    auto* collection=runtime.views[0].window->GetRenderers();
+    for(int index=0;collection&&index<collection->GetNumberOfItems();++index){
+        auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
+        if(!renderer)continue;
+        ++renderers;
+        if(renderer->GetActors()){
+            renderer->GetActors()->InitTraversal();
+            while(auto* prop=renderer->GetActors()->GetNextProp()){
+                ++actors;
+                auto* prop3D=vtkProp3D::SafeDownCast(prop);
+                const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                if(matrix)++withMatrix;
+                const auto name=prop->GetObjectName();
+                props<<QString("A:%1:%2:vis%3:m%4")
+                    .arg(QString::fromLatin1(prop->GetClassName()))
+                    .arg(QString::fromStdString(name))
+                    .arg(prop->GetVisibility()?1:0).arg(matrix?1:0);
+            }
+        }
+        if(renderer->GetVolumes()){
+            renderer->GetVolumes()->InitTraversal();
+            while(auto* volume=renderer->GetVolumes()->GetNextVolume()){
+                ++volumes;
+                auto* prop3D=vtkProp3D::SafeDownCast(volume);
+                const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                if(matrix)++withMatrix;
+                const auto name=volume->GetObjectName();
+                props<<QString("V:%1:%2:vis%3:m%4")
+                    .arg(QString::fromLatin1(volume->GetClassName()))
+                    .arg(QString::fromStdString(name))
+                    .arg(volume->GetVisibility()?1:0).arg(matrix?1:0);
+            }
+        }
+    }
+    std::cout<<"POSE_PROPS tag="<<tag.toStdString()<<" renderers="<<renderers
+             <<" actors="<<actors<<" volumes="<<volumes<<" withMatrix="<<withMatrix
+             <<" props=["<<props.join(';').toStdString()<<"]"<<std::endl;
+}
+
 void TestWindow::RefreshActiveRuntimeUi()
 {
     auto& runtime=GetRuntime();
-    if(!runtime.lastPageId.isEmpty())NavigateTo(runtime.lastPageId);
-    RefreshObjects();
-    UpdateInputIdentity();
-    UpdateMeasurements();
-    UpdateStopCommand();
-    QueueObserve();
+    const auto step=[&](const char* name,auto&& action){
+        LogPoseProps(QString("%1-before").arg(name));
+        action();
+        LogPoseProps(QString("%1-after").arg(name));
+        QElapsedTimer settle;settle.start();
+        while(settle.elapsed()<500)QCoreApplication::processEvents(QEventLoop::AllEvents,50);
+        LogPoseProps(QString("%1-settled").arg(name));
+    };
+    step("navigate",[&]{if(!runtime.lastPageId.isEmpty())NavigateTo(runtime.lastPageId);});
+    step("objects",[&]{RefreshObjects();});
+    step("input",[&]{UpdateInputIdentity();});
+    step("measure",[&]{UpdateMeasurements();});
+    step("stop",[&]{UpdateStopCommand();});
+    step("observe",[&]{QueueObserve();});
 }
 
 void TestWindow::PumpBackgroundRuntimes()
