@@ -12345,7 +12345,32 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     if(!target)return fail("数据集未打开");
     if(target==m_activeRuntime){if(error)error->clear();return true;}
     if(!target->runtime.GetSession())return fail("目标数据集会话未就绪");
+    const auto logViewDiagnostics=[&](const char* tag,SessionRuntime* runtime){
+        if(!runtime||runtime->views.empty()||!runtime->views[0].window){
+            std::cout<<"SESSION_VIEW_DIAG tag="<<tag<<" runtime=none\n";return;
+        }
+        auto* window=runtime->views[0].window.GetPointer();
+        auto* widget=runtime->views[0].widget;
+        auto* boundWindow=widget?widget->renderWindow():nullptr;
+        int renderers=0,actors=0,volumes=0;
+        if(auto* collection=window->GetRenderers()){
+            renderers=collection->GetNumberOfItems();
+            for(int index=0;index<renderers;++index){
+                auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
+                if(!renderer)continue;
+                if(renderer->GetActors())actors+=renderer->GetActors()->GetNumberOfItems();
+                if(renderer->GetVolumes())volumes+=renderer->GetVolumes()->GetNumberOfItems();
+            }
+        }
+        std::cout<<"SESSION_VIEW_DIAG tag="<<tag
+                 <<" runtime="<<(runtime==m_activeRuntime?"active":"parked")
+                 <<" window=0x"<<std::hex<<reinterpret_cast<quintptr>(window)<<std::dec
+                 <<" boundWindow=0x"<<std::hex<<reinterpret_cast<quintptr>(boundWindow)<<std::dec
+                 <<" bound="<<(window==boundWindow?1:0)
+                 <<" renderers="<<renderers<<" actors="<<actors<<" volumes="<<volumes<<'\n';
+    };
     SessionRuntime* previous=m_activeRuntime;
+    logViewDiagnostics("before",previous);
     if(previous){
         if(previous->surfacePreviewDebounce)previous->surfacePreviewDebounce->stop();
         if(auto* page=ActivePage())previous->lastPageId=page->GetPageId();
@@ -12356,6 +12381,7 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     BindActiveRuntimeUi();
     for(std::size_t index=0;index<target->views.size()&&index<m_viewSlots.size();++index)
         target->views[index].widget->setRenderWindow(target->views[index].window);
+    logViewDiagnostics("after",target);
     RefreshActiveRuntimeUi();
     target->pump.SendUpdates();
     target->pump.SendRender();
