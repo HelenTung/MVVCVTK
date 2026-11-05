@@ -59,7 +59,7 @@ public:
     bool ActivateRuntime(const QString& key, QString* error = nullptr);
     // 测试钩子：A/B 真实数据切换、姿态隔离与切换耗时矩阵。
     void RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
-        const QJsonArray& bDims, const QJsonArray& bSpacing);
+        const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
     ModulePanel* GetModule(const QString& name) const;
     // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
     void ShowPage(const QString& pageId);

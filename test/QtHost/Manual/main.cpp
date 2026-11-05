@@ -822,6 +822,7 @@ int main(int argc, char* argv[])
     parser.addOption({"dataset-b-raw", "A/B 矩阵的 B 数据集 RAW 路径", "path"});
     parser.addOption({"dataset-b-dims", "B 数据集体素数量 X,Y,Z", "X,Y,Z"});
     parser.addOption({"dataset-b-spacing", "B 数据集间距 mm X,Y,Z", "X,Y,Z"});
+    parser.addOption({"dataset-b-type", "B 数据集标量类型 UInt16/Float32", "type", "UInt16"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-layout", "ROI 页面布局矩阵截图（测试钩子，参数为证据目录）", "dir"});
@@ -982,6 +983,7 @@ int main(int argc, char* argv[])
         const auto datasetBRaw = parser.value("dataset-b-raw");
         const auto datasetBDims = numberList(parser.value("dataset-b-dims"));
         const auto datasetBSpacing = numberList(parser.value("dataset-b-spacing"));
+        const auto datasetBType = parser.value("dataset-b-type");
         const auto rawSpacing = numberList(parser.value("raw-spacing"));
         const auto rawOrigin = numberList(parser.value("raw-origin"));
         const auto rawDirection = numberList(parser.value("raw-direction"));
@@ -1011,7 +1013,7 @@ int main(int argc, char* argv[])
             poll->setInterval(100);
         if(parser.isSet("open-raw-early") && !openRaw.isEmpty())
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
@@ -1052,7 +1054,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!sliceWheelBench.isEmpty()) window.RunSliceWheelBench(sliceWheelBench);
                         else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
                         else if (!viewShot.isEmpty()) RunViewShot(window, viewShot);
-                        else if (!datasetSessionMatrix.isEmpty()) window.RunDatasetSessionMatrix(datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing);
+                        else if (!datasetSessionMatrix.isEmpty()) window.RunDatasetSessionMatrix(datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
                         else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe,
                             openRaw, rawDims, rawSpacing, transferProbeAlt,
                             transferProbeAltDims, transferProbeAltSpacing);

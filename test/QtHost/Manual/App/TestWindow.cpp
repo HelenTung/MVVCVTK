@@ -12393,7 +12393,7 @@ void TestWindow::PumpBackgroundRuntimes()
 
 
 void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
-    const QJsonArray& bDims, const QJsonArray& bSpacing)
+    const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType)
 {
 #if defined(MANUAL_ROTATION)
     QDir().mkpath(dir);
@@ -12409,7 +12409,7 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
     auto* bRuntime=CreateRuntime("B",&error);
     if(!bRuntime){fail("创建 B 失败："+error);return;}
     if(!ActivateRuntime("B",&error)){fail("激活 B 失败："+error);return;}
-    OpenRaw(bRaw,bDims,bSpacing);
+    OpenRaw(bRaw,bDims,bSpacing,QJsonArray{},QJsonArray{},bType);
     QElapsedTimer loadClock;loadClock.start();
     while(loadClock.elapsed()<120000){
         QCoreApplication::processEvents(QEventLoop::AllEvents,50);
@@ -12487,7 +12487,7 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
              <<" B="<<poseB[3]<<","<<poseB[7]<<","<<poseB[11]
              <<" A2="<<poseAAgain[3]<<","<<poseAAgain[7]<<","<<poseAAgain[11]<<'\n';
 #else
-    (void)dir;(void)bRaw;(void)bDims;(void)bSpacing;
+    (void)dir;(void)bRaw;(void)bDims;(void)bSpacing;(void)bType;
 #endif
 }
 
