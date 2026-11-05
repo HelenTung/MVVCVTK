@@ -1,5 +1,6 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
 #if defined(MANUAL_SURFACE)
 #include "Host/SurfaceDeterminationHostFeature.h"
@@ -419,7 +420,10 @@ QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QStrin
 }
 TestWindow::TestWindow(std::uint64_t budgetMiB)
 {
-    m_workflow.resources = GetTestResources(budgetMiB);
+    // 启动期先创建一个运行时承载回调与视图；BuildSession 时按管理器开关移交或保留。
+    m_bootstrapRuntime = std::make_unique<SessionRuntime>();
+    m_activeRuntime = m_bootstrapRuntime.get();
+    GetRuntime().workflow.resources = GetTestResources(budgetMiB);
     setWindowTitle(QString("%1 %2").arg(Manual::kApplicationName, Manual::kApplicationVersion));
     setAcceptDrops(true);
     // 原型默认客户区 1830×980、最小 1000×620；屏幕不足时按可用工作区收缩。
@@ -477,7 +481,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         }
     }
     // 旧模块标识仍供请求与场景脚本定位；界面只按原型模式页导航。
-    m_records.onChanged = [this](const QJsonObject& record) {
+    GetRuntime().records.onChanged = [this](const QJsonObject& record) {
         m_responseStep=record["module"].toString()+"."+record["action"].toString();
         m_responseOperation=record["operationId"].toString();
         // 正式测定一开始就取消自动预览的补发意图：两者共用同一 Surface 会话，
@@ -502,8 +506,8 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         // 业务操作状态/说明不再写入原型页页脚小字；动作结果与拒绝原因保留在业务记录和日志中。
         m_report->SetRecord(record);
         if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
-            const auto found=m_workflow.readReports.find(record["module"].toString());
-            if(!m_isClosing && found!=m_workflow.readReports.end())m_report->QueueReport(record);
+            const auto found=GetRuntime().workflow.readReports.find(record["module"].toString());
+            if(!m_isClosing && found!=GetRuntime().workflow.readReports.end())m_report->QueueReport(record);
         }
         if(record["isTerminal"].toBool() && m_resultsPage) {
             m_resultsPage->SetLabelText("report-summary",GetFlowText(record,false));
@@ -530,14 +534,14 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     };
     AppendLog("正在初始化一个三维与三个切片视窗。");
     ShowMessage("打开体数据，核对输入参数后开始业务。");
-    m_pump.getVisible = [this](const std::string& id) {
-        for (const auto& view : m_views)
+    GetRuntime().pump.getVisible = [this](const std::string& id) {
+        for (const auto& view : GetRuntime().views)
             if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
         return false;
     };
-    m_workflow.getViewProjection = [this](const QString& viewId) {
+    GetRuntime().workflow.getViewProjection = [this](const QString& viewId) {
         QJsonObject result;
-        for (const auto& view : m_views) {
+        for (const auto& view : GetRuntime().views) {
             if (view.id != viewId || !view.window) continue;
             auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
             auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
@@ -576,8 +580,8 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         }
         return result;
     };
-    m_pump.onUpdated = [this] {
-        const auto session = m_runtime.GetSession(); if (!session) return;
+    GetRuntime().pump.onUpdated = [this] {
+        const auto session = GetRuntime().runtime.GetSession(); if (!session) return;
         const auto applied = session->GetRenderViewState({"primary-3d"});
         if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
             applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
@@ -595,29 +599,29 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         ApplySurfaceDisplayDefault();
         QueueObserve();
     };
-    m_pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
-        const auto session = m_runtime.GetSession();
+    GetRuntime().pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
+        const auto session = GetRuntime().runtime.GetSession();
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
-        if (state) m_records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
+        if (state) GetRuntime().records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
     };
-    m_pump.onRendered = [this] {
+    GetRuntime().pump.onRendered = [this] {
         UpdateMeasurements();
         QueueObserve();
     };
-    m_pump.onTiming = [this](const QString& name, qint64 ns) {m_records.AddTiming(name,ns);SetSynchronousSpan(name,ns);
+    GetRuntime().pump.onTiming = [this](const QString& name, qint64 ns) {GetRuntime().records.AddTiming(name,ns);SetSynchronousSpan(name,ns);
         if (m_dragCapture && name.startsWith("Render.")) m_dragFrames.push_back(QDateTime::currentMSecsSinceEpoch());};
-    m_pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
-    m_workflow.getRenderPending = [this](const std::string& id) { return m_pump.GetIsRenderPending(id); };
-    m_workflow.getViewRenderPending = [this](const std::string& id) { return m_pump.GetIsViewPending(id); };
-    m_pump.onError = [this](const QString& message) { AppendLog(message); };
+    GetRuntime().pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
+    GetRuntime().workflow.getRenderPending = [this](const std::string& id) { return GetRuntime().pump.GetIsRenderPending(id); };
+    GetRuntime().workflow.getViewRenderPending = [this](const std::string& id) { return GetRuntime().pump.GetIsViewPending(id); };
+    GetRuntime().pump.onError = [this](const QString& message) { AppendLog(message); };
     if (auto* performance=findChild<QAction*>("performanceCapture")) connect(performance, &QAction::toggled, this, [this, performance, tools= m_testTools](bool enabled) {
         performance->setText(enabled ? "结束性能采样" : "开始性能采样");
         if(tools)tools->setText(enabled ? "测试工具 · 采样中" : "测试工具");
         if (enabled) {
-            m_records.StartTiming(); AppendLog("性能采样已开始，请复现卡顿后点击结束；计时不会触发刷新或绘制。"); return;
+            GetRuntime().records.StartTiming(); AppendLog("性能采样已开始，请复现卡顿后点击结束；计时不会触发刷新或绘制。"); return;
         }
-        m_records.StopTiming();
-        const auto timings = m_records.GetTimings();
+        GetRuntime().records.StopTiming();
+        const auto timings = GetRuntime().records.GetTimings();
         const std::pair<QString, QString> labels[]{{"UI.ObserveAll", "界面观察（包含页面刷新）"}, {"Host.Update", "Host 更新"},
             {"Host.Render", "绘制请求"}, {"Render.primary-3d", "三维视窗绘制"}, {"Render.slice-top-down", "上下切片绘制"},
             {"Render.slice-front-back", "前后切片绘制"}, {"Render.slice-left-right", "左右切片绘制"}};
@@ -630,9 +634,9 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         AppendLog("性能采样已结束；分项存在包含关系，请勿相加。导出测试记录可保存本次计时与各页面明细。");
     });
     connect(m_stop, &QPushButton::clicked, this, [this] {
-        const auto id = m_workflow.GetBusyOperation();
+        const auto id = GetRuntime().workflow.GetBusyOperation();
         if (!id) { AppendLog("当前没有正在执行的计算；交互工具可在对应业务页退出。"); return; }
-        const auto record = m_records.GetRecord(id);
+        const auto record = GetRuntime().records.GetRecord(id);
         auto* module = GetModule(record["module"].toString());
         if (module && module->onStop) { AppendLog("请求停止：" + module->GetDisplayName()); module->onStop(); }
         else AppendLog("当前操作没有独立取消入口，请等待完成或关闭测试会话。");
@@ -800,16 +804,20 @@ void TestWindow::BuildViewGrid()
         auto* frame=new ViewFrame;frame->setObjectName("viewFrame_"+ids[i]);frame->setMinimumSize(160,120);
         frame->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         auto* fields=new QVBoxLayout(frame);fields->setContentsMargins(2,2,2,2);fields->setSpacing(0);
-        auto window=vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();window->SetAlphaBitPlanes(1);window->SetMultiSamples(0);
         auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);
-        widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);widget->setRenderWindow(window);
+        widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         fields->addWidget(widget,1);widget->installEventFilter(this);frame->installEventFilter(this);
         // 诊断：记录每次 Qt 合成（paint）耗时；整卷视图收缩/展开时的长停顿需要区分到具体视窗。
         auto* paintClock=new QElapsedTimer;
         QObject::connect(widget,&QOpenGLWidget::aboutToCompose,widget,[paintClock]{paintClock->start();});
         QObject::connect(widget,&QOpenGLWidget::frameSwapped,widget,[this,id=ids[i],paintClock]{SetSynchronousSpan("View.Paint."+id,paintClock->nsecsElapsed());});
-        m_views.push_back({ids[i],widget,window,frame});
+        m_viewSlots.push_back({ids[i],widget,frame});
     }
+    // 启动运行时按视图槽创建自己的 4 个渲染窗口；窗口按运行时隔离，控件只绑定活动窗口。
+    if (!GetRuntime().BuildViews(m_viewSlots) || GetRuntime().views.size()!=m_viewSlots.size())
+        throw std::runtime_error("测试视图运行时创建失败");
+    for(std::size_t index=0;index<GetRuntime().views.size();++index)
+        GetRuntime().views[index].widget->setRenderWindow(GetRuntime().views[index].window);
     SetViewLayout(0);
     m_center=new QStackedWidget(this);m_center->setObjectName("centerStack");
     m_center->addWidget(m_viewGrid);
@@ -819,19 +827,19 @@ void TestWindow::BuildViewGrid()
 }
 void TestWindow::SetViewFrameDisplayed(int index, bool displayed)
 {
-    if(index<0 || index>=static_cast<int>(m_views.size())) return;
-    auto* frame=m_views[index].frame;
+    if(index<0 || index>=static_cast<int>(GetRuntime().views.size())) return;
+    auto* frame=GetRuntime().views[index].frame;
     frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
     frame->setMinimumSize(160,120);
     frame->setVisible(displayed);
 }
 void TestWindow::SetViewLayout(int layout)
 {
-    if(!m_viewGrid || !m_viewHostLayout || m_views.size()<4) return;
+    if(!m_viewGrid || !m_viewHostLayout || GetRuntime().views.size()<4) return;
     layout=qBound(0,layout,5);m_viewLayout=layout;
     // 新层级先把视图直接迁入，避免“旧 splitter→网格→新 splitter”两次原生窗口重挂。
     // 并恢复上一次布局里可能被隐藏的窗口，后续由当前布局决定实际显隐。
-    for(const auto& view:m_views){
+    for(const auto& view:GetRuntime().views){
         view.frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
         view.frame->setMinimumSize(160,120);
         view.frame->setVisible(true);
@@ -848,7 +856,7 @@ void TestWindow::SetViewLayout(int layout)
     const auto removeOldLayout=[this] {
         while(auto* item=m_viewHostLayout->takeAt(0)){
             if(auto* widget=item->widget()){
-                const bool isView=std::any_of(m_views.cbegin(),m_views.cend(),
+                const bool isView=std::any_of(GetRuntime().views.cbegin(),GetRuntime().views.cend(),
                     [widget](const View& view){return view.frame==widget;});
                 if(!isView)widget->deleteLater();
             }
@@ -857,16 +865,16 @@ void TestWindow::SetViewLayout(int layout)
     };
     const auto add=[this](QSplitter* splitter,std::initializer_list<int> order,std::initializer_list<int> sizes){
         QList<int> values;
-        for(const int index:order){splitter->addWidget(m_views[index].frame);m_views[index].frame->show();}
+        for(const int index:order){splitter->addWidget(GetRuntime().views[index].frame);GetRuntime().views[index].frame->show();}
         for(const int value:sizes)values.append(value);
         splitter->setSizes(values);
     };
     if(layout==1){
         // 仅 3D：隐藏其余三个视图但不销毁；活动视图只能是 3D。
         m_activeView=0;
-        for(int i=0;i<4;++i){m_views[i].frame->setParent(m_viewGrid);SetViewFrameDisplayed(i,i==0);}
+        for(int i=0;i<4;++i){GetRuntime().views[i].frame->setParent(m_viewGrid);SetViewFrameDisplayed(i,i==0);}
         removeOldLayout();
-        m_viewHostLayout->addWidget(m_views[0].frame,1);
+        m_viewHostLayout->addWidget(GetRuntime().views[0].frame,1);
         m_viewRoot=nullptr;
     }else if(layout==0){
         auto* root=newSplit(Qt::Horizontal);auto* left=newSplit(Qt::Vertical);auto* right=newSplit(Qt::Vertical);
@@ -875,19 +883,19 @@ void TestWindow::SetViewLayout(int layout)
         removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==2){ // 大在左，右侧三小竖排
         auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
-        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
+        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(GetRuntime().views[0].frame);root->addWidget(minorSplit);
         root->setSizes({900,400});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==3){ // 大在右，左侧三小竖排
         auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
-        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
+        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(minorSplit);root->addWidget(GetRuntime().views[0].frame);
         root->setSizes({400,900});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==4){ // 大在上，下排三小横排
         auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
-        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
+        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(GetRuntime().views[0].frame);root->addWidget(minorSplit);
         root->setSizes({700,300});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else{ // 大在下，上排三小横排
         auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
-        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
+        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(minorSplit);root->addWidget(GetRuntime().views[0].frame);
         root->setSizes({300,700});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }
     if(m_viewLayoutGroup)
@@ -910,15 +918,15 @@ void TestWindow::SetViewLayout(int layout)
         }
     }
     std::cout<<"VIEWLAYOUT id="<<layout<<" active="<<m_activeView
-             <<" widgets="<<m_views[0].widget<<","<<m_views[1].widget
-             <<","<<m_views[2].widget<<","<<m_views[3].widget<<'\n';
+             <<" widgets="<<GetRuntime().views[0].widget<<","<<GetRuntime().views[1].widget
+             <<","<<GetRuntime().views[2].widget<<","<<GetRuntime().views[3].widget<<'\n';
     UpdateActiveLines();
 }
 void TestWindow::SetActiveView(int index)
 {
-    if(index<0 || index>=m_views.size())return;
+    if(index<0 || index>=GetRuntime().views.size())return;
     m_activeView=index;
-    std::cout<<"ACTIVEVIEW id="<<m_views[index].id.toStdString()<<'\n';
+    std::cout<<"ACTIVEVIEW id="<<GetRuntime().views[index].id.toStdString()<<'\n';
     UpdateActiveLines();
 }
 void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
@@ -928,15 +936,15 @@ void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
     if(!(pixelsPerVoxel>0.0)||!descriptor)return;
     // 三个正交切片在当前样本中等间距；用该间距把切片相机换算为指定屏幕像素/体素。
     const double spacing=descriptor->spacing[0];
-    for(std::size_t index=1;index<m_views.size();++index){
-        auto* renderer=m_views[index].window->GetRenderers()->GetFirstRenderer();
+    for(std::size_t index=1;index<GetRuntime().views.size();++index){
+        auto* renderer=GetRuntime().views[index].window->GetRenderers()->GetFirstRenderer();
         auto* camera=renderer?renderer->GetActiveCamera():nullptr;
-        const int* size=m_views[index].window->GetSize();
+        const int* size=GetRuntime().views[index].window->GetSize();
         if(!renderer||!camera||!size||size[1]<=0)continue;
         camera->ParallelProjectionOn();
         camera->SetParallelScale(double(size[1])*spacing/(2.0*pixelsPerVoxel));
-        m_views[index].window->Render();
-        std::cout<<"SLICEZOOM view="<<m_views[index].id.toStdString()
+        GetRuntime().views[index].window->Render();
+        std::cout<<"SLICEZOOM view="<<GetRuntime().views[index].id.toStdString()
                  <<" pixels_per_voxel="<<pixelsPerVoxel
                  <<" parallelScale="<<camera->GetParallelScale()
                  <<" size="<<size[0]<<"x"<<size[1]<<'\n';
@@ -1090,11 +1098,11 @@ void TestWindow::ProbeGrayVisibility()
 }
 void TestWindow::StartRotationMeasurement(const int durationMs)
 {
-    if(m_views.empty()||!m_views[0].widget)return;
-    auto* widget=m_views[0].widget;
+    if(GetRuntime().views.empty()||!GetRuntime().views[0].widget)return;
+    auto* widget=GetRuntime().views[0].widget;
     // 驱动 MSAA 能力与当前窗口采样数：FXAA/MSAA 取舍的依据。
     std::cout<<"MSAA max_global="<<vtkOpenGLRenderWindow::GetGlobalMaximumNumberOfMultiSamples()
-             <<" multisamples="<<m_views[0].window->GetMultiSamples()<<'\n';
+             <<" multisamples="<<GetRuntime().views[0].window->GetMultiSamples()<<'\n';
     m_rotationTimes.clear();
     m_rotationClock.start();
     m_isMeasuringRotation=true;
@@ -1140,9 +1148,9 @@ void TestWindow::SetSliceInterpolation(const QString& mode)
     int type=VTK_LINEAR_INTERPOLATION;
     if(mode=="cubic")type=VTK_CUBIC_INTERPOLATION;
     else if(mode=="nearest")type=VTK_NEAREST_INTERPOLATION;
-    for(std::size_t index=1;index<m_views.size();++index){
-        if(!m_views[index].window)continue;
-        auto* renderers=m_views[index].window->GetRenderers();
+    for(std::size_t index=1;index<GetRuntime().views.size();++index){
+        if(!GetRuntime().views[index].window)continue;
+        auto* renderers=GetRuntime().views[index].window->GetRenderers();
         renderers->InitTraversal();
         while(auto* renderer=renderers->GetNextItem()){
             auto* props=renderer->GetViewProps();
@@ -1152,7 +1160,7 @@ void TestWindow::SetSliceInterpolation(const QString& mode)
                     slice->GetProperty()->SetInterpolationType(type);
             }
         }
-        m_views[index].window->Render();
+        GetRuntime().views[index].window->Render();
     }
     std::cout<<"SLICEINTERP mode="<<mode.toStdString()<<'\n';
 }
@@ -1228,8 +1236,8 @@ void TestWindow::DragViewSplitters()
 void TestWindow::UpdateActiveLines(){
     // 边框由 ViewFrame 自绘：非活动 1px divider，活动 2px 蓝线；不移动子视窗。
     // 不按当前可见性判断，避免重建/显示前调用时把活动态丢掉。
-    for(int i=0;i<m_views.size();++i){
-        if(auto* frame=dynamic_cast<ViewFrame*>(m_views[i].frame))
+    for(int i=0;i<GetRuntime().views.size();++i){
+        if(auto* frame=dynamic_cast<ViewFrame*>(GetRuntime().views[i].frame))
             frame->SetActive(i==m_activeView);
     }
 }
@@ -1409,7 +1417,7 @@ void TestWindow::BuildSceneDock()
                 auto idleSince=std::make_shared<QElapsedTimer>();idleSince->start();
                 auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
                 connect(timer,&QTimer::timeout,this,[this,timer,idleSince,elapsed,switchTo,sendUnload]() mutable {
-                    const auto busy=m_workflow.GetBusyOperation();
+                    const auto busy=GetRuntime().workflow.GetBusyOperation();
                     const auto session=GetSession();
                     const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
                     const auto current=input?GetRefText(input->dataRevision):QString();
@@ -1424,7 +1432,7 @@ void TestWindow::BuildSceneDock()
                     }
                     if(elapsed->elapsed()>=30000){
                         // 不再超时强发：Busy/切换未收口时卸载必被拒；打印占用源与输入/视图供定位。
-                        const auto record=busy?m_records.GetRecord(busy):QJsonObject{};
+                        const auto record=busy?GetRuntime().records.GetRecord(busy):QJsonObject{};
                         std::cout<<"CLOSE_IDLE_TIMEOUT busy="<<QString::number(busy).toStdString()
                                  <<" module="<<record["module"].toString().toStdString()
                                  <<" action="<<record["action"].toString().toStdString()
@@ -1581,9 +1589,9 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
     for(const auto& text:refs)scopeRefs.insert(text);
     const auto generationText=state.value("generation").toString();
     QJsonObject revisionLifetime;
-    if(m_workflow.getResultLifetime)revisionLifetime=m_workflow.getResultLifetime(mesh);
+    if(GetRuntime().workflow.getResultLifetime)revisionLifetime=GetRuntime().workflow.getResultLifetime(mesh);
     const auto scopeText=revisionLifetime.value("scope").toString();
-    const auto graphBefore=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    const auto graphBefore=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
     QHash<QString,QString> producers;
     for(const auto value:graphBefore["nodes"].toArray()){
         const auto node=value.toObject();producers[node["ref"].toString()]=node["producer"].toString();
@@ -1609,10 +1617,10 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
         if(text.isEmpty()||blockerSet.contains(text))return;
         blockerSet.insert(text);blockers.append(text);
     };
-    if(m_workflow.getResultRetained)for(const auto& text:refs){
+    if(GetRuntime().workflow.getResultRetained)for(const auto& text:refs){
         DataRevisionRef ref;
         try{ref=GetRef(text);}catch(...){continue;}
-        if(m_workflow.getResultRetained(ref))retained.append(text);
+        if(GetRuntime().workflow.getResultRetained(ref))retained.append(text);
     }
     const int surfaceStage=state.value("stage").toInt(-1);
     if(page->GetHasPending() || (surfaceStage>=1 && surfaceStage<=6) || surfaceStage==11)
@@ -1640,8 +1648,8 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
         return;
     }
     // 2. 取消长期保留；自动取消只针对本次明确删除意图，失败则保留结果。
-    if(m_workflow.setResultRetained)for(const auto& text:retained){
-        const auto released=m_workflow.setResultRetained(GetRef(text),false);
+    if(GetRuntime().workflow.setResultRetained)for(const auto& text:retained){
+        const auto released=GetRuntime().workflow.setResultRetained(GetRef(text),false);
         std::cout<<"SURFACEDELETE stage=release_retention ref="<<text.toStdString()
                  <<" status="<<static_cast<int>(released.status)<<" message="<<released.message<<'\n';
         if(released.status!=DataCommitStatus::Succeeded){
@@ -1652,7 +1660,7 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
     // 失败补偿：删除未生效时恢复长期保留与表面绑定，使结果与节点保留。
     const auto restoreSurface=[this,mesh,meshText,scopeText,surfaceBindingName,generationText,retained]
         (const QString& blockedText){
-        const auto revision=m_workflow.getResultLifetime?m_workflow.getResultLifetime(mesh):QJsonObject{};
+        const auto revision=GetRuntime().workflow.getResultLifetime?GetRuntime().workflow.getResultLifetime(mesh):QJsonObject{};
         const bool exists=revision.value("exists").toBool();
         const int scopeStatus=revision.value("lifetime").toObject().value("status").toInt(1);
         if(!exists || scopeStatus!=1){
@@ -1661,11 +1669,11 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
             LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
         }
         const auto restoreRetention=[this,retained]{
-            if(!m_workflow.setResultRetained)return;
+            if(!GetRuntime().workflow.setResultRetained)return;
             for(const auto& text:retained){
                 DataRevisionRef ref;
                 try{ref=GetRef(text);}catch(...){continue;}
-                const auto kept=m_workflow.setResultRetained(ref,true);
+                const auto kept=GetRuntime().workflow.setResultRetained(ref,true);
                 std::cout<<"SURFACEDELETE stage=restore_retention ref="<<text.toStdString()
                          <<" status="<<static_cast<int>(kept.status)<<" message="<<kept.message<<'\n';
             }
@@ -1681,8 +1689,8 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
             DataCommitResult restore;
             DataRevisionRef target;
             try{target=GetRef(generationText);}catch(...){}
-            if(m_workflow.restoreResultBinding && GetDataRevisionRefValid(target))
-                restore=m_workflow.restoreResultBinding(surfaceBindingName.toStdString(),target);
+            if(GetRuntime().workflow.restoreResultBinding && GetDataRevisionRefValid(target))
+                restore=GetRuntime().workflow.restoreResultBinding(surfaceBindingName.toStdString(),target);
             restored=restore.status==DataCommitStatus::Succeeded;
             std::cout<<"SURFACEDELETE stage=restore binding="<<surfaceBindingName.toStdString()
                      <<" target="<<generationText.toStdString()<<" status="<<static_cast<int>(restore.status)
@@ -1698,11 +1706,11 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
     };
     // 4. 兜底：恢复/外部激活结果不在 Feature 账本内，需图级退役；失败时补偿恢复。
     const auto unloadRemaining=[this,mesh,meshText,scopeText,restoreSurface]{
-        if(!m_workflow.unloadResult){
+        if(!GetRuntime().workflow.unloadResult){
             ShowMessage(QStringLiteral("表面结果已停止使用，但当前构建不能卸载数据图结果。"));
             LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
         }
-        const auto unloaded=m_workflow.unloadResult(mesh);
+        const auto unloaded=GetRuntime().workflow.unloadResult(mesh);
         QStringList owners;
         for(const auto& blocker:unloaded.blockers)owners.append(GetDeleteBlockerText(QString::fromStdString(blocker.owner)));
         std::cout<<"SURFACEDELETE stage=unload mesh="<<meshText.toStdString()<<" status="<<static_cast<int>(unloaded.status)
@@ -1723,7 +1731,7 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
         if(m_isClosing)return;
         std::cout<<"SURFACEDELETE stage=clear mesh="<<meshText.toStdString()<<" status="<<status.toStdString()
                  <<" message="<<result["message"].toString().toStdString()<<'\n';
-        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
         bool present=false;
         for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==meshText){present=true;break;}
         const bool succeeded=status=="Succeeded"||status=="SucceededWithDisplayFailure";
@@ -1742,10 +1750,10 @@ void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& 
         DataRevisionRef mesh;
         try{mesh=GetRef(meshText);}catch(...){return;}
         QJsonObject revision;
-        if(m_workflow.getResultLifetime)revision=m_workflow.getResultLifetime(mesh);
+        if(GetRuntime().workflow.getResultLifetime)revision=GetRuntime().workflow.getResultLifetime(mesh);
         QJsonObject scope;
-        if(m_workflow.getScopeLifetime && !scopeText.isEmpty())scope=m_workflow.getScopeLifetime(scopeText);
-        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        if(GetRuntime().workflow.getScopeLifetime && !scopeText.isEmpty())scope=GetRuntime().workflow.getScopeLifetime(scopeText);
+        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
         bool present=false;
         for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==meshText){present=true;break;}
         std::cout<<"SURFACEDELETE stage=settled mesh="<<meshText.toStdString()<<" catalogPresent="<<present
@@ -1795,30 +1803,30 @@ void TestWindow::BuildReportWindows()
         if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(false);}
         for(auto* module:m_modules)module->GetStatisticsWidget()->Cancel();
     });
-    m_workflow.onShowReports=[this](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);ShowReportWindow();};    m_workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
-    m_workflow.onShowBusinessReport=[this](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);ShowReportWindow();};
-    m_objects->onReport=m_workflow.onShowReports;
+    GetRuntime().workflow.onShowReports=[this](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);ShowReportWindow();};    GetRuntime().workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
+    GetRuntime().workflow.onShowBusinessReport=[this](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);ShowReportWindow();};
+    m_objects->onReport=GetRuntime().workflow.onShowReports;
     m_report->onReadReports=[this](const QJsonObject& record,const QSet<QString>& known){
         if(m_isClosing)return QVector<ReportDocument>{};
-        const auto provider=m_workflow.readReports.find(record["module"].toString());
-        return provider==m_workflow.readReports.end()?QVector<ReportDocument>{}:provider->second(record,known);
+        const auto provider=GetRuntime().workflow.readReports.find(record["module"].toString());
+        return provider==GetRuntime().workflow.readReports.end()?QVector<ReportDocument>{}:provider->second(record,known);
     };
     m_report->onPrepareReports=[this](const QJsonObject& record,const QSet<QString>& known)->ReportPreparation {
-        if(m_isClosing)return {};const auto provider=m_workflow.prepareReports.find(record["module"].toString());
-        return provider==m_workflow.prepareReports.end()?ReportPreparation{}:provider->second(record,known);
+        if(m_isClosing)return {};const auto provider=GetRuntime().workflow.prepareReports.find(record["module"].toString());
+        return provider==GetRuntime().workflow.prepareReports.end()?ReportPreparation{}:provider->second(record,known);
     };
-    m_report->getSources=[this]{QMap<QString,QString> sources;if(m_workflow.getPublishedGraph)
-        for(const auto value:m_workflow.getPublishedGraph()["nodes"].toArray()) {const auto node=value.toObject();sources[node["ref"].toString()]=node["type"].toString();}return sources;};
+    m_report->getSources=[this]{QMap<QString,QString> sources;if(GetRuntime().workflow.getPublishedGraph)
+        for(const auto value:GetRuntime().workflow.getPublishedGraph()["nodes"].toArray()) {const auto node=value.toObject();sources[node["ref"].toString()]=node["type"].toString();}return sources;};
     m_report->onLocate=[this](const ReportDocument& doc,ReportRowId row){
         const auto session=GetSession();const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
         if(!input || GetRefText(input->dataRevision)!=doc.source)throw std::runtime_error("报告来源与当前输入不同，请明确选择正确数据后再定位。");
         if(doc.module=="Surface" && doc.id.startsWith("surface:")) {
             const auto object=GetId(GetReportCell(doc.table->Read(row),doc.identityColumn));
-            if(object>std::numeric_limits<std::uint32_t>::max() || !m_workflow.highlightSurfaceObject
-                || !m_workflow.highlightSurfaceObject(GetRef(doc.id.mid(8)),static_cast<std::uint32_t>(object)))throw std::runtime_error("视图未接纳指定历史对象的高亮请求");
+            if(object>std::numeric_limits<std::uint32_t>::max() || !GetRuntime().workflow.highlightSurfaceObject
+                || !GetRuntime().workflow.highlightSurfaceObject(GetRef(doc.id.mid(8)),static_cast<std::uint32_t>(object)))throw std::runtime_error("视图未接纳指定历史对象的高亮请求");
             return;
         }
-        const auto point=m_workflow.getRecordLocation(GetRef(doc.id.mid(4)),static_cast<std::size_t>(row),input->dataRevision);
+        const auto point=GetRuntime().workflow.getRecordLocation(GetRef(doc.id.mid(4)),static_cast<std::size_t>(row),input->dataRevision);
         HostSessionSetRequest request;request.cursor=HostCursorParams{point,-1};
         const auto admission=session->SendRequest(std::move(request));if(admission.status!=HostAdmissionStatus::Accepted)throw std::runtime_error("视图未接纳定位请求");
     };
@@ -1876,7 +1884,7 @@ void TestWindow::RefreshReportEntries(){
     const QSignalBlocker blocker(combo);
     combo->clear();
     combo->addItem("（未选择结果）", QString());
-    const auto records=m_records.GetRecords()["records"].toArray();
+    const auto records=GetRuntime().records.GetRecords()["records"].toArray();
     for(const auto& value:records){
         const auto record=value.toObject();
         if(!record["isTerminal"].toBool())continue;
@@ -1900,7 +1908,7 @@ void TestWindow::RefreshReportEntries(){
 QJsonObject TestWindow::SelectedReportRecord() const
 {
     if(m_reportSelection.isEmpty())return {};
-    return m_records.GetRecord(m_reportSelection.toULongLong());
+    return GetRuntime().records.GetRecord(m_reportSelection.toULongLong());
 }
 void TestWindow::UpdateReportWorkspace()
 {
@@ -2121,8 +2129,8 @@ bool TestWindow::ExportTestRecords(const QString& path, const QString& format, Q
     if(path.trimmed().isEmpty()){error="导出路径为空。";return false;}
     try{
         // 界面线程只做记录快照；序列化与 QSaveFile commit 在日志写线程完成。
-        QJsonObject records=m_records.GetRecords();
-        records["resources"]=m_workflow.resources.GetJson();
+        QJsonObject records=GetRuntime().records.GetRecords();
+        records["resources"]=GetRuntime().workflow.resources.GetJson();
         records["hostDiagnostics"]=GetDiagnostics();
         bool startWriter=false;
         {
@@ -2250,7 +2258,7 @@ void TestWindow::BuildResultsPage()
 {
     // 报告页与其余 11 页同源渲染；导出由宿主按真实记录生成 HTML。
     m_resultsPage=BuildPrototypePage("results",nullptr,m_pages);
-    m_resultsPage->onOpenReport=[this]{m_workflow.onShowReports({},{});};
+    m_resultsPage->onOpenReport=[this]{GetRuntime().workflow.onShowReports({},{});};
     m_pageById.insert("results",m_resultsPage);
     m_pages->addWidget(m_resultsPage);
     WireReportPage();
@@ -2339,7 +2347,7 @@ void TestWindow::SyncNavigation()
             for(auto* module:m_modules)if(module!=page){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
             if(m_statisticsWindow->isVisible())page->RefreshStatistics();else page->GetStatisticsWidget()->Cancel();
             if(m_grayDock->isVisible())page->RefreshGrayStatistics();else page->GetGrayStatisticsWidget()->Cancel();
-            if(page->GetName()=="Crop" && m_workflow.ensureCropViews)m_workflow.ensureCropViews();
+            if(page->GetName()=="Crop" && GetRuntime().workflow.ensureCropViews)GetRuntime().workflow.ensureCropViews();
         }else{
             m_grayPages->setCurrentIndex(-1);
             for(auto* module:m_modules){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
@@ -2481,7 +2489,7 @@ void TestWindow::ClearSurfacePreviewDisplay()
 bool TestWindow::SurfaceFormalBusy() const
 {
     // 只把正式测定算作占用：自动预览自身的记录不能挡住预览补发。
-    const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+    const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
     for (int index = records.size() - 1; index >= 0; --index) {
         const auto record = records.at(index).toObject();
         if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Surface")) continue;
@@ -2625,7 +2633,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     // 从渲染器回读 actor 实际颜色，按 "r,g,b*数量" 汇总；不打印期望常量。
     const auto readColors = [this] {
         std::map<std::string, int> counts;
-        for (const auto& view : m_views) {
+        for (const auto& view : GetRuntime().views) {
             if (!view.window || !view.window->GetRenderers()) continue;
             auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
             auto* props = renderer ? renderer->GetViewProps() : nullptr;
@@ -2759,7 +2767,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     waitSettled(60000);
     // 3D 可见性证据：先用现有取景逻辑 ResetCamera，再在生成前后各抓一次 3D 视图做像素差。
     const auto fit3d = [this] {
-        for (const auto& view : m_views) {
+        for (const auto& view : GetRuntime().views) {
             if (view.id != QStringLiteral("primary-3d") || !view.window) continue;
             auto* renderers = view.window->GetRenderers();
             auto* renderer = renderers ? renderers->GetFirstRenderer() : nullptr;
@@ -2774,7 +2782,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
         }
     };
     const auto grab3d = [this](QImage& image) {
-        for (const auto& view : m_views)
+        for (const auto& view : GetRuntime().views)
             if (view.id == QStringLiteral("primary-3d") && view.frame) {
                 image = view.frame->grab().toImage();
                 return;
@@ -2805,7 +2813,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
               << '\n';
     // 重复进出后的自动预览可能仍在收口；正式入口只在会话空闲时点击，
     // 否则 Surface 会以 Busy 拒绝正式请求（占用来源由 ACTION_REJECT 打印）。
-    const bool determineIdle = waitFor([this] { return m_workflow.GetBusyOperation() == 0; }, 60000);
+    const bool determineIdle = waitFor([this] { return GetRuntime().workflow.GetBusyOperation() == 0; }, 60000);
     std::cout << "SURFACEMODE case=determine-gate idle=" << (determineIdle ? 1 : 0) << '\n';
     if (runButton) runButton->click();
     else surface->SendAction(QStringLiteral("GlobalAutomatic"), {},
@@ -2823,7 +2831,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     const bool hasResult = observed.value(QStringLiteral("hasResult")).toBool();
     // 最近一次表面终态记录：页脚入口拿不到回调状态，从记录里取真实 status/message。
     QString latestStatus, latestMessage;
-    const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+    const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
     for (int index = records.size() - 1; index >= 0; --index) {
         const auto record = records.at(index).toObject();
         if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Surface")
@@ -2838,7 +2846,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     int changedPixels = 0, comparedPixels = 0, meshFound = 0;
     int cornersIn = 0, viewportW = 0, viewportH = 0;
     double meshBounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    for (const auto& view : m_views) {
+    for (const auto& view : GetRuntime().views) {
         if (view.id != QStringLiteral("primary-3d") || !view.window || !view.window->GetRenderers()) continue;
         auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
         auto* props = renderer ? renderer->GetViewProps() : nullptr;
@@ -2960,11 +2968,11 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
 }
 void TestWindow::UpdateStopCommand()
 {
-    const auto id = m_workflow.GetBusyOperation();
-    const auto* module = id ? GetModule(m_records.GetRecord(id)["module"].toString()) : nullptr;
-    const bool available = m_isReady && !m_isClosing && module && module->onStop && !m_records.GetRecord(id)["isTerminal"].toBool();
+    const auto id = GetRuntime().workflow.GetBusyOperation();
+    const auto* module = id ? GetModule(GetRuntime().records.GetRecord(id)["module"].toString()) : nullptr;
+    const bool available = m_isReady && !m_isClosing && module && module->onStop && !GetRuntime().records.GetRecord(id)["isTerminal"].toBool();
     const auto state = m_isClosing ? QString("正在结束会话") : !m_isReady ? QString(m_failure.isEmpty()?"初始化中":"初始化失败")
-        : module && !m_records.GetRecord(id)["isTerminal"].toBool() ? QString("处理中 · ")+module->GetDisplayName() : m_lastOutcome.isEmpty()?QString("就绪"):m_lastOutcome;
+        : module && !GetRuntime().records.GetRecord(id)["isTerminal"].toBool() ? QString("处理中 · ")+module->GetDisplayName() : m_lastOutcome.isEmpty()?QString("就绪"):m_lastOutcome;
     auto shown=state;
     if(m_isClosing)shown="关闭中";
     else if(!m_isReady)shown=m_failure.isEmpty()?"初始化":"失败";
@@ -2984,7 +2992,7 @@ void TestWindow::UpdateMeasurements()
         const auto parameters=color->getColorParameters();
         if(!parameters.isEmpty()&&(m_colorModule!=color->GetName()||m_colorParameters!=parameters)){
             m_colorModule=color->GetName();m_colorParameters=parameters;
-            for(auto* other:m_modules)if(other->setViewLegend)for(const auto& view:m_views){
+            for(auto* other:m_modules)if(other->setViewLegend)for(const auto& view:GetRuntime().views){
                 if(other->GetName()=="Alignment"&&view.id!="primary-3d")continue;
                 other->setViewLegend(view.id,other==color&&parameters["hasLegend"].toBool()&&parameters["isVisible"].toBool(),-1);
             }
@@ -2994,11 +3002,11 @@ void TestWindow::UpdateMeasurements()
             }
         }
     }
-    const auto measured = m_records.GetMeasurements();
+    const auto measured = GetRuntime().records.GetMeasurements();
     const auto memory = measured["memory"].toObject();
     const auto load = measured["load"].toObject();
     const auto first = load["firstRenderedViews"].toObject()["primary-3d"].toObject();
-    const auto render = m_records.GetTimings()["Render.primary-3d"].toObject();
+    const auto render = GetRuntime().records.GetTimings()["Render.primary-3d"].toObject();
     const auto mib = [&](const char* key) { return memory["available"].toBool()
         ? QString::number(memory[key].toString().toULongLong() / 1048576.0, 'f', 1) : QString("不可用"); };
     const auto elapsed = load["status"] == "Succeeded" ? load["requestToCompleteMs"].toString() + " ms" : QString("等待成功加载");
@@ -3010,13 +3018,13 @@ void TestWindow::UpdateMeasurements()
 }
 void TestWindow::UpdateInputIdentity()
 {
-    const auto session=m_runtime.GetSession();
+    const auto session=GetRuntime().runtime.GetSession();
     const auto input=session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     m_sourceAction->setEnabled(input.has_value());
     if(!input){m_inputIdentity->SetIdentity("当前输入 · 尚未加载体数据");m_inputGeometry->clear();m_inputSummary.clear();m_originalRevision.clear();m_originalInputAction->setEnabled(false);return;}
     const auto ref=GetRefText(input->dataRevision);
     QString kind="原始体数据", domain="源图像有效域"; QStringList parents;
-    const auto graph=m_workflow.getPublishedGraph ? m_workflow.getPublishedGraph() : QJsonObject{};
+    const auto graph=GetRuntime().workflow.getPublishedGraph ? GetRuntime().workflow.getPublishedGraph() : QJsonObject{};
     QMap<QString,QJsonObject> volumes;for(const auto value:graph["nodes"].toArray())if(value.toObject()["isVolume"].toBool())volumes[value.toObject()["ref"].toString()]=value.toObject();
     QSet<QString> visited,originals;QStringList pending{ref};
     for(int i=0;i<pending.size();++i) {
@@ -3080,13 +3088,13 @@ void TestWindow::QueueObserve()
         setProperty("lastObserveMs", nowMs);
         UpdateStopCommand();
         UpdateInputIdentity();
-        const TestTiming timing(m_records, "UI.ObserveAll");
+        const TestTiming timing(GetRuntime().records, "UI.ObserveAll");
         QElapsedTimer observeClock;observeClock.start();
         const auto activePanel = ActivePage() ? ActivePage()->GetPanel() : nullptr;
         for (auto* panel : m_modules) {
             const bool active = panel == activePanel;
             if (!active && !panel->GetHasPending() && !panel->observeInBackground) continue;
-            const TestTiming moduleTiming(m_records, "Observe." + panel->GetName());
+            const TestTiming moduleTiming(GetRuntime().records, "Observe." + panel->GetName());
             if (active) panel->Observe(true);
             else panel->ObserveIfChanged();
         }
@@ -3098,7 +3106,7 @@ void TestWindow::QueueObserve()
             // 统一刷新：只遍历登记过映射的页面；QPointer 自动跳过已销毁页面。
             auto* syncPanel = ActivePanel();
             if (!syncPanel) syncPanel = GetModule("View");
-            m_hostSync.Refresh(syncPanel, PrototypePage::GetSyncPages());
+            GetRuntime().hostSync.Refresh(syncPanel, PrototypePage::GetSyncPages());
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
@@ -3118,7 +3126,7 @@ void TestWindow::RefreshObjects()
     const auto current=input?GetRefText(input->dataRevision):QString();
     const auto presentation=session->GetRenderViewState({"primary-3d"});
     const auto opacity=input && presentation && presentation->dataRevision==input->dataRevision?std::optional<double>(presentation->material.opacity):std::optional<double>{};
-    const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
     for(auto* module:m_modules)projections.push_back(module->GetObjectNodes());
     if(graph==m_objectGraph && regions==m_objectRegions && current==m_objectInput && projections==m_objectModules && opacity==m_objectOpacity)return;
     m_objectGraph=graph;m_objectRegions=regions;m_objectInput=current;m_objectModules=projections;m_objectOpacity=opacity;
@@ -3306,10 +3314,10 @@ QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWi
             if(!visible)for(auto* page:m_modules)page->GetGrayStatisticsWidget()->Cancel();
             else if(auto* page=ActivePanel())page->RefreshGrayStatistics();
         }
-        if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();m_pump.SetVisible();
+        if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();GetRuntime().pump.SetVisible();
     });
     connect(dock,&QDockWidget::dockLocationChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();});
-    connect(dock,&QDockWidget::topLevelChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();m_pump.SetVisible();});
+    connect(dock,&QDockWidget::topLevelChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();GetRuntime().pump.SetVisible();});
     return dock;
 }
 void TestWindow::ConfigureDockTitleButtons(QDockWidget* dock)
@@ -3371,15 +3379,15 @@ qint64 TestWindow::WaitForPumpQuiet(const int timeoutMs)
 {
     QElapsedTimer clock;
     clock.start();
-    auto lastUpdates = m_pump.GetUpdateCount();
-    auto lastRenders = m_pump.GetRenderCount();
+    auto lastUpdates = GetRuntime().pump.GetUpdateCount();
+    auto lastRenders = GetRuntime().pump.GetRenderCount();
     qint64 quietSince = -1;
     while (clock.elapsed() < timeoutMs) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         QThread::msleep(1);
         const auto now = clock.elapsed();
-        const auto updates = m_pump.GetUpdateCount();
-        const auto renders = m_pump.GetRenderCount();
+        const auto updates = GetRuntime().pump.GetUpdateCount();
+        const auto renders = GetRuntime().pump.GetRenderCount();
         if (updates == lastUpdates && renders == lastRenders) {
             if (quietSince < 0) quietSince = now;
             else if (now - quietSince >= 400) return quietSince;
@@ -3456,7 +3464,7 @@ bool TestWindow::ApplyPerfAction(const QString& action)
         while (clock.elapsed() < 300000) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
             QThread::msleep(1);
-            bool busy = m_workflow.GetBusyOperation() != 0;
+            bool busy = GetRuntime().workflow.GetBusyOperation() != 0;
             for (auto* panel : m_modules) busy = busy || panel->GetHasPending();
             if (!busy) {
                 if (idleSince < 0) idleSince = clock.elapsed();
@@ -3470,7 +3478,7 @@ bool TestWindow::ApplyPerfAction(const QString& action)
 }
 void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& actions)
 {
-    m_records.StartTiming();
+    GetRuntime().records.StartTiming();
     QJsonArray results;
     for (const auto& action : actions) {
         const auto preIdleMs = WaitForPumpQuiet(60000);
@@ -3491,8 +3499,8 @@ void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& acti
                   << " total_ms=" << totalMs
                   << " timeout=" << (settleMs < 0 ? 1 : 0) << '\n';
     }
-    m_records.StopTiming();
-    QJsonObject document{{"actions", results}, {"timings", m_records.GetTimings()}, {"diagnostics", GetDiagnostics()}};
+    GetRuntime().records.StopTiming();
+    QJsonObject document{{"actions", results}, {"timings", GetRuntime().records.GetTimings()}, {"diagnostics", GetDiagnostics()}};
     QSaveFile file(outputPath);
     if (file.open(QIODevice::WriteOnly)) {
         file.write(QJsonDocument(document).toJson(QJsonDocument::Indented));
@@ -3503,7 +3511,7 @@ void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& acti
 }
 QJsonObject TestWindow::GetDiagnostics() const
 {
-    auto diagnostics=m_pump.GetDiagnostics();auto delays=m_responseDelays;QJsonValue p95,maximum;
+    auto diagnostics=GetRuntime().pump.GetDiagnostics();auto delays=m_responseDelays;QJsonValue p95,maximum;
     if(!delays.empty()){const auto rank=(delays.size()*95+99)/100-1;std::nth_element(delays.begin(),delays.begin()+rank,delays.end());p95=static_cast<double>(delays[rank]);maximum=static_cast<double>(m_maxResponseMs);}
     diagnostics["uiResponsiveness"]=QJsonObject{{"enabled",m_responseClock.isValid()},{"periodMs",50},{"directFeedbackLimitMs",100},{"progressLimitMs",1000},
         {"samples",static_cast<double>(m_responseDelays.size())},{"droppedSamples",static_cast<double>(m_droppedSamples)},{"maximumDelayMs",maximum},{"p95DelayMs",p95},
@@ -3595,7 +3603,7 @@ void TestWindow::ResetLayout()
     if(m_panelWidth>0)resizeDocks({m_parameterDock},{m_panelWidth},Qt::Horizontal);
     // 恢复默认布局：四视图回到默认四宫格。
     SetViewLayout(0);
-    m_restoringLayout=old;if(m_isReady)SyncNavigation();if(!m_restoringLayout)SaveLayout();m_pump.SetVisible();
+    m_restoringLayout=old;if(m_isReady)SyncNavigation();if(!m_restoringLayout)SaveLayout();GetRuntime().pump.SetVisible();
 }
 void TestWindow::OpenTransferEditor()
 {
@@ -3744,7 +3752,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
     m_rawActivating=false;
     auto* timer=new QTimer(this);timer->setObjectName("rawLoadPoll");timer->setInterval(100);
     connect(timer,&QTimer::timeout,this,[this,panel,timer]{
-        const auto session=m_runtime.GetSession();
+        const auto session=GetRuntime().runtime.GetSession();
         if(!session){timer->stop();timer->deleteLater();return;}
         const auto snapshot=session->GetStateSnapshot();
         if(!snapshot)return;
@@ -3761,7 +3769,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
 }
 bool TestWindow::HasActiveData() const
 {
-    const auto session=m_runtime.GetSession();
+    const auto session=GetRuntime().runtime.GetSession();
     return session && session->GetImageDescriptor().has_value();
 }
 bool TestWindow::IsGrayHistogramReady() const
@@ -3792,7 +3800,7 @@ void TestWindow::SeedRoiDemo(std::function<void()> done)
     // 直接调用编辑器并提交单位矩阵盒（Data.EditRoiBox 快捷路径）会让后续
     // SetMetadata/目录刷新留下不一致状态，退出期在 Qt posted event 分发中崩溃。
     connect(timer,&QTimer::timeout,this,[this,roi,timer,seed,finish]{
-        const auto session=m_runtime.GetSession();if(!session){finish();return;}
+        const auto session=GetRuntime().runtime.GetSession();if(!session){finish();return;}
         const auto rois=session->GetRoiDescriptors();
         if(seed->step==0){
             roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}});
@@ -4403,9 +4411,9 @@ bool TestWindow::ApplyState(const QString& state)
             // 全数据 ROI 的后端栅格化可能超过固定短等待；按目录出现且无占用收口。
             auto* timer=new QTimer(this);timer->setInterval(500);
             connect(timer,&QTimer::timeout,this,[this,timer]{
-                const auto session=m_runtime.GetSession();
+                const auto session=GetRuntime().runtime.GetSession();
                 const bool hasRoi=session && !session->GetRoiDescriptors(true).empty();
-                if(hasRoi && m_workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
+                if(hasRoi && GetRuntime().workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
             });
             timer->start();
             QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();}m_stateReady=true;});
@@ -4446,9 +4454,9 @@ bool TestWindow::ApplyState(const QString& state)
             if(auto* save=findChild<QPushButton*>("roi-save"))save->click();
             auto* timer=new QTimer(this);timer->setInterval(500);
             connect(timer,&QTimer::timeout,this,[this,timer]{
-                const auto session=m_runtime.GetSession();
+                const auto session=GetRuntime().runtime.GetSession();
                 const bool hasRoi=session && !session->GetRoiDescriptors(true).empty();
-                if(hasRoi && m_workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
+                if(hasRoi && GetRuntime().workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
             });
             timer->start();
             QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();}m_stateReady=true;});
@@ -5152,7 +5160,7 @@ bool TestWindow::ApplyState(const QString& state)
         auto partSent=std::make_shared<bool>(false);
         auto* timer=new QTimer(this);timer->setObjectName("reportEvidencePoll");timer->setInterval(700);
         connect(timer,&QTimer::timeout,this,[this,gap,part,timer,phase,partSent,key,twoResults]{
-            const auto records=m_records.GetRecords()["records"].toArray();
+            const auto records=GetRuntime().records.GetRecords()["records"].toArray();
             const auto done=[&](const char* module){
                 for(const auto& value:records){const auto r=value.toObject();if(r["module"]==module&&r["action"]=="Start"
                         &&r["isTerminal"].toBool()&&!r["result"].toObject().isEmpty())return true;}
@@ -5687,7 +5695,7 @@ bool TestWindow::ApplyState(const QString& state)
             const bool loadedSecond=F1F8Wait([&] { return HasActiveData() && current()!=before; },180000);
             // 关闭当前数据会走 Host 卸载；等切换/显示收口后再触发，避免被 Busy 拒绝。
             const auto idle=[this] {
-                if(m_workflow.GetBusyOperation()) return false;
+                if(GetRuntime().workflow.GetBusyOperation()) return false;
                 for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
                 return true;
             };
@@ -5786,7 +5794,7 @@ bool TestWindow::ApplyState(const QString& state)
             // ROI 的默认盒来自页面观察到的源范围；先进入 ROI 页并等切换/显示收口。
             ShowPage("roi"); F1F8Pump(600);
             const auto idle=[this] {
-                if(m_workflow.GetBusyOperation()) return false;
+                if(GetRuntime().workflow.GetBusyOperation()) return false;
                 for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
                 return true;
             };
@@ -6096,8 +6104,8 @@ void TestWindow::BuildSession()
         HostSessionConfig config;
         const HostRenderViewRole roles[]{HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice, HostRenderViewRole::FrontBackSlice, HostRenderViewRole::LeftRightSlice};
         const HostRenderMode modes[]{HostRenderMode::CompositeIsoSurface, HostRenderMode::SliceTopDown, HostRenderMode::SliceFrontBack, HostRenderMode::SliceLeftRight};
-        for (std::size_t index = 0; index < m_views.size(); ++index) {
-            const auto& target = m_views[index];
+        for (std::size_t index = 0; index < GetRuntime().views.size(); ++index) {
+            const auto& target = GetRuntime().views[index];
             HostRenderViewConfig view; view.id = target.id.toStdString(); view.role = roles[index];
             view.renderWindow = target.window; view.window.viewInit.viewMode = modes[index];
             if (index == 0) {
@@ -6113,13 +6121,26 @@ void TestWindow::BuildSession()
             view.window.isAxesVisible = false;
             config.renderViews.push_back(std::move(view));
         }
-        m_pump.SetConfig(config);
-        if (!m_runtime.BuildSession(std::move(config))) throw std::runtime_error("测试会话创建失败");
-        m_pump.SetSession(m_runtime.GetSession());
+        GetRuntime().pump.SetConfig(config);
+        // 阶段 2：启用管理器时把启动运行时移交为 "default"；禁用时保持由本对象持有。
+        if (m_sessionManager.GetIsEnabled()) {
+            if (m_bootstrapRuntime) {
+                auto* adopted = m_sessionManager.AdoptRuntime("default", m_bootstrapRuntime);
+                if (!adopted) throw std::runtime_error("测试会话运行时接管失败");
+                m_activeRuntime = adopted;
+            }
+            if (!GetRuntime().runtime.GetSession()
+                && !GetRuntime().runtime.BuildSession(std::move(config)))
+                throw std::runtime_error("测试会话创建失败");
+        }
+        else if (!GetRuntime().runtime.BuildSession(std::move(config))) {
+            throw std::runtime_error("测试会话创建失败");
+        }
+        GetRuntime().pump.SetSession(GetRuntime().runtime.GetSession());
         m_startupTimings["hostSessionMs"]=startup.elapsed();m_buildPhase=1;QTimer::singleShot(10,this,[this]{BuildSession();});return;
         }
         if(m_buildPhase==1){
-        m_modules = BuildModules({m_runtime, m_workflow, m_records}, m_pages);
+        m_modules = BuildModules({GetRuntime().runtime, GetRuntime().workflow, GetRuntime().records}, m_pages);
         // 在途请求全部结束后补一次观察：Host 应用值可能在 pending 期间被刷新口整轮跳过，
         // 若恰好没有后续渲染，回读将一直停在旧值。这里复用既有 QueueObserve 的合并/尾随。
         for (auto* module : m_modules) {
@@ -6135,7 +6156,7 @@ void TestWindow::BuildSession()
             };
         }
         // 其它页的直方图“显示 ISO”标线复用显示页当前视图的已应用阈值和 Set 链。
-        m_workflow.getDisplayIso=[this]() -> std::optional<double> {
+        GetRuntime().workflow.getDisplayIso=[this]() -> std::optional<double> {
             const auto session=GetSession();
             auto* view=GetModule("View");
             if(!session || !view)return std::nullopt;
@@ -6146,11 +6167,11 @@ void TestWindow::BuildSession()
             if(!state || (state->viewMode!=HostRenderMode::IsoSurface && state->viewMode!=HostRenderMode::CompositeIsoSurface))return std::nullopt;
             return state->isoThreshold;
         };
-        m_workflow.applyDisplayIso=[this](double value){if(auto* view=GetModule("View"))view->ApplyDisplayIso(value);};
+        GetRuntime().workflow.applyDisplayIso=[this](double value){if(auto* view=GetModule("View"))view->ApplyDisplayIso(value);};
         m_startupTimings["modulesMs"]=startup.elapsed();m_buildPhase=2;QTimer::singleShot(10,this,[this]{BuildSession();});return;
         }
-        if (m_workflow.resources.hasExplicitWorkingLimit)
-            AppendLog(QString("显式工作集上限 %1 GiB；伪影单次发布上限 %2 GiB。").arg(m_workflow.resources.workingBytes / (1024.*1024.*1024.), 0, 'f', 2).arg(m_workflow.resources.publishBytes / (1024.*1024.*1024.), 0, 'f', 2));
+        if (GetRuntime().workflow.resources.hasExplicitWorkingLimit)
+            AppendLog(QString("显式工作集上限 %1 GiB；伪影单次发布上限 %2 GiB。").arg(GetRuntime().workflow.resources.workingBytes / (1024.*1024.*1024.), 0, 'f', 2).arg(GetRuntime().workflow.resources.publishBytes / (1024.*1024.*1024.), 0, 'f', 2));
         else
             AppendLog("未设置算法工作集硬上限；内存快照仅用于诊断和可选缓存保留。");
         for (auto* page : m_modules) {
@@ -6161,21 +6182,21 @@ void TestWindow::BuildSession()
             const auto pageId=PrototypePageId(page->GetName());
             auto* prototype=BuildPrototypePage(pageId,page,m_pages);
             prototype->onViewVisible=[this](const QString& viewId,bool visible){
-                for(int index=0;index<static_cast<int>(m_views.size());++index)
-                    if(m_views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
-                m_pump.SetVisible();
+                for(int index=0;index<static_cast<int>(GetRuntime().views.size());++index)
+                    if(GetRuntime().views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
+                GetRuntime().pump.SetVisible();
             };
             prototype->onSliceViewsVisible=[this](bool visible){
                 // 仅有三视图与三维两种状态：复用布局 1/0 的成熟路径（视图迁出/迁回，
                 // 不把切片窗留在 splitter 内做 0/1 尺寸收缩，后者整卷会触发秒级重绘）。
                 if(m_viewLayout==0 || m_viewLayout==1){
                     SetViewLayout(visible?0:1);
-                    m_pump.SetVisible();
+                    GetRuntime().pump.SetVisible();
                     return;
                 }
-                for(int index=0;index<static_cast<int>(m_views.size());++index)
-                    if(m_views[index].id!="primary-3d")SetViewFrameDisplayed(index,visible);
-                m_pump.SetVisible();
+                for(int index=0;index<static_cast<int>(GetRuntime().views.size());++index)
+                    if(GetRuntime().views[index].id!="primary-3d")SetViewFrameDisplayed(index,visible);
+                GetRuntime().pump.SetVisible();
             };
             prototype->onGrayImageVisible=[this](bool visible){
                 if(auto* view=GetModule("View"))
@@ -6227,12 +6248,12 @@ void TestWindow::BuildSession()
                 if(auto* run=prototype->findChild<QPushButton*>("import-action"))
                     connect(run,&QPushButton::clicked,this,[this]{m_importAutoActivate=true;});
         }
-        m_workflow.onCopyParameters = [this](const QString& module, const QString& action, const QJsonObject& patch) {
+        GetRuntime().workflow.onCopyParameters = [this](const QString& module, const QString& action, const QJsonObject& patch) {
             auto* page = GetModule(module);
             if (!page || !page->GetActions().contains(action)) throw std::invalid_argument("当前构建未启用目标模块");
             page->SetParameterPatch(action, patch);
         };
-        m_workflow.onNavigate = [this](const QString& module, const QString& action, const QJsonObject& patch) {
+        GetRuntime().workflow.onNavigate = [this](const QString& module, const QString& action, const QJsonObject& patch) {
             auto* page = GetModule(module);
             if (!page || !page->GetActions().contains(action)) { AppendLog("当前构建未启用目标步骤：" + GetModuleText(module)); return; }
             try {
@@ -6244,15 +6265,15 @@ void TestWindow::BuildSession()
             }
             catch (const std::exception& error) { AppendLog("切换步骤失败：" + QString::fromUtf8(error.what())); }
         };
-        m_workflow.getActionAvailable = [this](const QString& module, const QString& action) {
+        GetRuntime().workflow.getActionAvailable = [this](const QString& module, const QString& action) {
             const auto* page = GetModule(module); return page && page->GetActions().contains(action);
         };
-        m_workflow.onShowStatistics=[this](const QString& module) {
+        GetRuntime().workflow.onShowStatistics=[this](const QString& module) {
             NavigateTo(module);
             ShowStatisticsWindow();
         };
-        m_workflow.onShowHistogram=[this](const QString& module){NavigateTo(module);ShowHistogram();};
-        m_workflow.ensureCropViews=[this]{m_viewsVisible=true;if(m_viewGrid)m_viewGrid->show();m_pump.SetVisible();};
+        GetRuntime().workflow.onShowHistogram=[this](const QString& module){NavigateTo(module);ShowHistogram();};
+        GetRuntime().workflow.ensureCropViews=[this]{m_viewsVisible=true;if(m_viewGrid)m_viewGrid->show();GetRuntime().pump.SetVisible();};
         if(m_hadSavedLayout){
             NavigateTo(m_savedModule);
         }
@@ -6267,7 +6288,7 @@ void TestWindow::BuildSession()
         AppendLog("业务入口：" + enabled.join("、"));
         StartResponseProbe();m_readyAtMs=m_responseClock.isValid()?m_responseClock.elapsed():-1;m_startupTimings["registerAndNavigateMs"]=startup.elapsed();
         if(m_responseClock.isValid()){std::fprintf(stdout,"UI_READY elapsed_ms=%lld\n",static_cast<long long>(m_readyAtMs));std::fflush(stdout);}
-        m_pump.SendUpdates();
+        GetRuntime().pump.SendUpdates();
     } catch (const std::exception& error) {
         m_failure = QString::fromUtf8(error.what());AppendLog("初始化失败：" + m_failure);ShowMessage("初始化失败："+m_failure);
     }
@@ -6278,7 +6299,7 @@ ModulePanel* TestWindow::GetModule(const QString& name) const
     for (auto* module : m_modules) if (module->GetName() == resolved) return module;
     return nullptr;
 }
-void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);m_pump.SetVisible();}
+void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);GetRuntime().pump.SetVisible();}
 bool TestWindow::StopSession()
 {
     StopStageTiming totalTiming("StopSession.Total");
@@ -6286,8 +6307,8 @@ bool TestWindow::StopSession()
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
     if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
-    { StopStageTiming timing("StopSession.WorkflowStop"); m_workflow.Stop(); }
-    { StopStageTiming timing("StopSession.PumpStop"); m_pump.Stop(); }
+    { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
+    { StopStageTiming timing("StopSession.PumpStop"); GetRuntime().pump.Stop(); }
     bool isReportsCancelled = false;
     { StopStageTiming timing("StopSession.ReportCancel"); isReportsCancelled = m_report->CancelTasks(true); }
     if(!isReportsCancelled) { ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。"); return false; }
@@ -6302,15 +6323,15 @@ bool TestWindow::StopSession()
         }
     }
     if(readsPending) { ShowMessage("正在结束读取任务，请稍候再关闭。"); return false; }
-    const auto session = m_runtime.GetSession();
+    const auto session = GetRuntime().runtime.GetSession();
     const auto current = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
     bool isRuntimeStopped = false;
-    { StopStageTiming timing("StopSession.RuntimeStop"); isRuntimeStopped = m_runtime.Stop(); }
+    { StopStageTiming timing("StopSession.RuntimeStop"); isRuntimeStopped = GetRuntime().runtime.Stop(); }
     if (!isRuntimeStopped) { ShowMessage("正在结束当前任务，请稍候再关闭。"); return false; }
-    { StopStageTiming timing("StopSession.RecordsStopPending"); m_records.StopPending(current); }
-    for (std::size_t index = 0; index < m_views.size(); ++index) {
+    { StopStageTiming timing("StopSession.RecordsStopPending"); GetRuntime().records.StopPending(current); }
+    for (std::size_t index = 0; index < GetRuntime().views.size(); ++index) {
         StopStageTiming timing(QString("StopSession.ViewDetach.%1").arg(index));
-        m_views[index].widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
+        GetRuntime().views[index].widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
     }
     { StopStageTiming timing("StopSession.Done"); if (m_isReady) AppendLog("测试会话已停止。"); }
     { StopStageTiming timing("StopSession.LogFlush"); StopLogWriter(); }
@@ -6344,7 +6365,7 @@ void TestWindow::closeEvent(QCloseEvent* event)
         }
     }
 }
-void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);m_pump.SetVisible();UpdateActiveLines();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
+void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);GetRuntime().pump.SetVisible();UpdateActiveLines();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
 void TestWindow::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
@@ -6353,18 +6374,18 @@ void TestWindow::resizeEvent(QResizeEvent* event)
 bool TestWindow::eventFilter(QObject* watched, QEvent* event)
 {
     // 点击/聚焦视图切换活动视图蓝线；视图尺寸变化时同步边框绘制。
-    for(int index=0;index<m_views.size();++index){
-        if((watched==m_views[index].widget || watched==m_views[index].frame)
+    for(int index=0;index<GetRuntime().views.size();++index){
+        if((watched==GetRuntime().views[index].widget || watched==GetRuntime().views[index].frame)
             && (event->type()==QEvent::MouseButtonPress || event->type()==QEvent::FocusIn))SetActiveView(index);
-        if(watched==m_views[index].frame && (event->type()==QEvent::Resize || event->type()==QEvent::Show || event->type()==QEvent::Paint))UpdateActiveLines();
+        if(watched==GetRuntime().views[index].frame && (event->type()==QEvent::Resize || event->type()==QEvent::Show || event->type()==QEvent::Paint))UpdateActiveLines();
     }
     if(auto* dock=qobject_cast<QDockWidget*>(watched))
         if(event->type()==QEvent::Show||event->type()==QEvent::Polish)ConfigureDockTitleButtons(dock);
     if(m_layoutReady&&!m_restoringLayout&&!m_isClosing&&(event->type()==QEvent::Move||event->type()==QEvent::Resize))m_layoutTimer.start();
     if (m_isReady && !m_isClosing && (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide)) {
-        const auto session = m_runtime.GetSession();
+        const auto session = GetRuntime().runtime.GetSession();
         const auto endpoint = session ? session->GetInputEndpoint() : nullptr;
-        if (endpoint) for (const auto& view : m_views) if (view.widget == watched) {
+        if (endpoint) for (const auto& view : GetRuntime().views) if (view.widget == watched) {
             HostInputEvent cancel; cancel.viewId = view.id.toStdString(); cancel.kind = HostInputKind::Cancel;
             (void)endpoint->SendInput(cancel);
             break;
@@ -6372,7 +6393,7 @@ bool TestWindow::eventFilter(QObject* watched, QEvent* event)
     }
     if (!m_visibilityQueued && (event->type() == QEvent::Show || event->type() == QEvent::Resize || event->type() == QEvent::WindowStateChange || event->type() == QEvent::Paint)) {
         m_visibilityQueued = true;
-        QMetaObject::invokeMethod(&m_pump, [this] { m_visibilityQueued = false; m_pump.SetVisible(); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(&GetRuntime().pump, [this] { m_visibilityQueued = false; GetRuntime().pump.SetVisible(); }, Qt::QueuedConnection);
     }
     return QMainWindow::eventFilter(watched, event);
 }
@@ -7181,7 +7202,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
     note("FEEDBACK " + GetFeedback());
     {
-        const auto records = m_records.GetRecords()["records"].toArray();
+        const auto records = GetRuntime().records.GetRecords()["records"].toArray();
         for (const auto& value : records) {
             const auto record = value.toObject();
             if (record["module"].toString() != "Gap" || record["action"].toString() != "Start") continue;
@@ -7212,7 +7233,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
     pump(1200);
     logGapState("AFTER-NEXT");
     {
-        const auto records = m_records.GetRecords()["records"].toArray();
+        const auto records = GetRuntime().records.GetRecords()["records"].toArray();
         for (const auto& value : records) {
             const auto record = value.toObject();
             if (record["module"].toString() != "Gap" || record["action"].toString() != "Defects") continue;
@@ -7313,7 +7334,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         note(QString("FIELD wall-distance after=%1").arg(distance->text()));
     const auto wallStartCount = [this]() {
         int count = 0;
-        const auto records = m_records.GetRecords()["records"].toArray();
+        const auto records = GetRuntime().records.GetRecords()["records"].toArray();
         for (const auto& value : records) {
             const auto record = value.toObject();
             if (record["module"].toString() == "Wall" && record["action"].toString() == "Start") ++count;
@@ -8116,7 +8137,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                             .arg(scene && scene->presentation ? 1 : 0)
                             .arg(scene && scene->presentation ? GetRefText(scene->presentation->dataRevision) : QString("<none>"))
                             .arg(scene && scene->presentation && scene->presentation->isInteracting ? 1 : 0)
-                            .arg(m_workflow.getRenderPending && m_workflow.getRenderPending(view.id) ? 1 : 0));
+                            .arg(GetRuntime().workflow.getRenderPending && GetRuntime().workflow.getRenderPending(view.id) ? 1 : 0));
                     }
                 }
                 noteStatus("CROP_STUCK");
@@ -9300,7 +9321,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
 QJsonObject TestWindow::GetSceneObjectCounts() const
 {
     int renderers=0,actors=0,props2D=0;
-    for(const auto& view:m_views){
+    for(const auto& view:GetRuntime().views){
         if(!view.window)continue;
         auto* collection=view.window->GetRenderers();
         if(!collection)continue;
@@ -9391,8 +9412,8 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
         note(QString("RESULT status=fail reason=surface-stage-%1").arg(stage));flush();return;
     }
     QJsonObject before;
-    if(m_workflow.getResultLifetime){
-        try{before=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{before=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     const auto scope=before.value("scope").toString();
     note(QString("BEFORE mesh=%1 generation=%2 selection=%3 scope=%4 memory=%5")
@@ -9410,11 +9431,11 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     QElapsedTimer poll;poll.start();
     while(poll.elapsed()<30000){
         QJsonObject revision;
-        if(m_workflow.getResultLifetime){
-            try{revision=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+        if(GetRuntime().workflow.getResultLifetime){
+            try{revision=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
         }
         QJsonObject lifetime;
-        if(m_workflow.getScopeLifetime && !scope.isEmpty())lifetime=m_workflow.getScopeLifetime(scope);
+        if(GetRuntime().workflow.getScopeLifetime && !scope.isEmpty())lifetime=GetRuntime().workflow.getScopeLifetime(scope);
         const bool exists=revision.value("exists").toBool();
         const int status=lifetime.value("lifetime").toObject().value("status").toInt(-1);
         if(!exists && status==3){released=true;break;}
@@ -9423,12 +9444,12 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     page->Observe(false);
     const auto afterState=page->GetObservedState();
     QJsonObject after;
-    if(m_workflow.getResultLifetime){
-        try{after=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{after=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     QJsonObject afterScope;
-    if(m_workflow.getScopeLifetime && !scope.isEmpty())afterScope=m_workflow.getScopeLifetime(scope);
-    const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    if(GetRuntime().workflow.getScopeLifetime && !scope.isEmpty())afterScope=GetRuntime().workflow.getScopeLifetime(scope);
+    const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
     bool present=false;
     for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==mesh){present=true;break;}
     const bool deleted=!present && !after.value("exists").toBool();
@@ -9530,7 +9551,7 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         surface->Observe(false);return surface->GetObservedState().value("mesh").toString();
     };
     const auto graphNodes=[&]{
-        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
         return graph["nodes"].toArray();
     };
     const auto catalogHas=[&](const QJsonArray& nodes,const QString& mesh){
@@ -9586,8 +9607,8 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         while(wait.elapsed()<30000){
             const auto nodes=graphNodes();
             QJsonObject revision;
-            if(m_workflow.getResultLifetime){
-                try{revision=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+            if(GetRuntime().workflow.getResultLifetime){
+                try{revision=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
             }
             if(!catalogHas(nodes,mesh) && !revision.value("exists").toBool()){firstDeleted=true;break;}
             pump(500);
@@ -9651,8 +9672,8 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         .arg(wallReady?1:0).arg(wall->GetHasPending()?1:0).arg(GetFeedback()));
     if(!wallReady){note("RESULT status=fail reason=wall-result-missing");finish(0);return;}
     QJsonObject before;
-    if(m_workflow.getResultLifetime){
-        try{before=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{before=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     const auto scope=before.value("scope").toString();
     const auto memoryBefore=GetProcessMeasurements();
@@ -9667,11 +9688,11 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
     surface->Observe(false);
     const auto afterState=surface->GetObservedState();
     QJsonObject after;
-    if(m_workflow.getResultLifetime){
-        try{after=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{after=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     QJsonObject afterScope;
-    if(m_workflow.getScopeLifetime && !scope.isEmpty())afterScope=m_workflow.getScopeLifetime(scope);
+    if(GetRuntime().workflow.getScopeLifetime && !scope.isEmpty())afterScope=GetRuntime().workflow.getScopeLifetime(scope);
     const auto nodesAfter=graphNodes();
     const auto memoryAfter=GetProcessMeasurements();
     const auto vtkAfter=GetSceneObjectCounts();
@@ -10094,7 +10115,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
             {"roiColour",QJsonArray{1.,.7,.15}},{"roiOpacity",1.},{"boundaryDisplay","Default"}});
         pump(400);
     }
-    auto* renderer=m_views.empty()?nullptr:m_views[0].window->GetRenderers()->GetFirstRenderer();
+    auto* renderer=GetRuntime().views.empty()?nullptr:GetRuntime().views[0].window->GetRenderers()->GetFirstRenderer();
     auto* camera=renderer?renderer->GetActiveCamera():nullptr;
     vtkSmartPointer<vtkCamera> saved=vtkSmartPointer<vtkCamera>::New();
     if(camera)saved->DeepCopy(camera);
@@ -10106,15 +10127,15 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         }
         if(renderer){
             renderer->ResetCameraClippingRange();
-            m_views[0].window->Render();
+            GetRuntime().views[0].window->Render();
         }
         // 不在取景后继续泵事件：宿主的下一次视图事务会重置相机。
-        const QImage view=m_views[0].widget->grabFramebuffer();
+        const QImage view=GetRuntime().views[0].widget->grabFramebuffer();
         view.save(dir.filePath(name+".png"));
         const QImage window=grab().toImage();
         window.save(dir.filePath(name+"-window.png"));
-        for(int index=1;index<static_cast<int>(m_views.size());++index){
-            const QImage slice=m_views[index].widget->grabFramebuffer();
+        for(int index=1;index<static_cast<int>(GetRuntime().views.size());++index){
+            const QImage slice=GetRuntime().views[index].widget->grabFramebuffer();
             slice.save(dir.filePath(name+"-slice"+QString::number(index)+".png"));
         }
         double position[3]{},focal[3]{};
@@ -10145,7 +10166,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         camera->OrthogonalizeViewUp();
         saved->DeepCopy(camera);
         renderer->ResetCameraClippingRange();
-        m_views[0].window->Render();
+        GetRuntime().views[0].window->Render();
         pump(200);
     };
     note(QString("MODE isosurface=%1").arg(setMode(QStringLiteral("display-mode-IsoSurface"))?1:0));
@@ -10938,14 +10959,14 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             .arg(GetRefText(roi.revision)).arg(roi.definition.nodes.size()).arg(structure));
     };
     const auto sampledCells = [&](const DataRevisionRef& roiRef) -> QPair<std::size_t, std::size_t> {
-        if (!m_workflow.readGraySamples) { note("SAMPLE unavailable"); return {0, 0}; }
+        if (!GetRuntime().workflow.readGraySamples) { note("SAMPLE unavailable"); return {0, 0}; }
         const auto current = GetSession();
         const auto input = current ? current->GetImageDescriptor() : std::optional<ImageDescriptor>{};
         if (!input) { note("SAMPLE no-data"); return {0, 0}; }
         std::size_t total = 0, members = 0, offset = 0;
         try {
             for (int guard = 0; guard < 4096; ++guard) {
-                const auto samples = m_workflow.readGraySamples(input->dataRevision, roiRef, offset, {});
+                const auto samples = GetRuntime().workflow.readGraySamples(input->dataRevision, roiRef, offset, {});
                 total = samples.total;
                 members += samples.values.size();
                 if (samples.next <= offset || samples.next >= samples.total) break;
@@ -11223,7 +11244,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
 
     // 6. 视图工具：真实鼠标按下/拖动/松开驱动 ROI 绘制与编辑。
     const auto viewWidget = [&](int index) -> QVTKOpenGLNativeWidget* {
-        return index >= 0 && index < static_cast<int>(m_views.size()) ? m_views[index].widget : nullptr;
+        return index >= 0 && index < static_cast<int>(GetRuntime().views.size()) ? GetRuntime().views[index].widget : nullptr;
     };
     const auto dragInView = [&](QVTKOpenGLNativeWidget* view, const QPoint& from,
         const QPoint& to, int steps, const char* tag) {
@@ -11286,8 +11307,8 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         auto* view = viewWidget(viewIndex);
         // 取像素面积最大的渲染器：视窗里可能还有叠加/坐标轴渲染器，第一个未必是主视图。
         vtkRenderer* renderer = nullptr;
-        if (view && viewIndex >= 0 && viewIndex < static_cast<int>(m_views.size()) && m_views[viewIndex].window) {
-            auto* renderers = m_views[viewIndex].window->GetRenderers();
+        if (view && viewIndex >= 0 && viewIndex < static_cast<int>(GetRuntime().views.size()) && GetRuntime().views[viewIndex].window) {
+            auto* renderers = GetRuntime().views[viewIndex].window->GetRenderers();
             int best = 0;
             for (int index = 0; index < renderers->GetNumberOfItems(); ++index) {
                 auto* candidate = vtkRenderer::SafeDownCast(renderers->GetItemAsObject(index));
@@ -11300,8 +11321,8 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         std::array<double,4> world{source[0], source[1], source[2], 1.0};
         // 产品用共享的 model-to-world（三维视窗的体 actor）；切片 actor 的矩阵可能带切片专用变换。
         const auto findModel = [&](int index) -> vtkMatrix4x4* {
-            auto* target = index >= 0 && index < static_cast<int>(m_views.size()) && m_views[index].window
-                ? m_views[index].window->GetRenderers()->GetFirstRenderer() : nullptr;
+            auto* target = index >= 0 && index < static_cast<int>(GetRuntime().views.size()) && GetRuntime().views[index].window
+                ? GetRuntime().views[index].window->GetRenderers()->GetFirstRenderer() : nullptr;
             if (!target) return nullptr;
             auto* targetProps = target->GetViewProps();
             targetProps->InitTraversal();
