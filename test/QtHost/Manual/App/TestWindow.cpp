@@ -12403,13 +12403,16 @@ void TestWindow::LogPoseProps(const QString& tag)
         std::cout<<"POSE_PROPS tag="<<tag.toStdString()<<" window=none"<<std::endl;return;
     }
     auto* collection=runtime.views[0].window->GetRenderers();
+    const auto window=runtime.views[0].window.GetPointer();
     for(int index=0;collection&&index<collection->GetNumberOfItems();++index){
         auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
         if(!renderer)continue;
         ++renderers;
         if(renderer->GetActors()){
-            renderer->GetActors()->InitTraversal();
-            while(auto* prop=renderer->GetActors()->GetNextProp()){
+            auto* actorCollection=renderer->GetActors();
+            for(int actorIndex=0;actorIndex<actorCollection->GetNumberOfItems();++actorIndex){
+                auto* prop=vtkProp::SafeDownCast(actorCollection->GetItemAsObject(actorIndex));
+                if(!prop)continue;
                 ++actors;
                 auto* prop3D=vtkProp3D::SafeDownCast(prop);
                 const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
@@ -12422,8 +12425,10 @@ void TestWindow::LogPoseProps(const QString& tag)
             }
         }
         if(renderer->GetVolumes()){
-            renderer->GetVolumes()->InitTraversal();
-            while(auto* volume=renderer->GetVolumes()->GetNextVolume()){
+            auto* volumeCollection=renderer->GetVolumes();
+            for(int volumeIndex=0;volumeIndex<volumeCollection->GetNumberOfItems();++volumeIndex){
+                auto* volume=vtkVolume::SafeDownCast(volumeCollection->GetItemAsObject(volumeIndex));
+                if(!volume)continue;
                 ++volumes;
                 auto* prop3D=vtkProp3D::SafeDownCast(volume);
                 const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
@@ -12436,7 +12441,10 @@ void TestWindow::LogPoseProps(const QString& tag)
             }
         }
     }
-    std::cout<<"POSE_PROPS tag="<<tag.toStdString()<<" renderers="<<renderers
+    std::cout<<"POSE_PROPS tag="<<tag.toStdString()
+             <<" key="<<m_sessionManager.GetActiveKey()
+             <<" window=0x"<<std::hex<<reinterpret_cast<quintptr>(window)<<std::dec
+             <<" renderers="<<renderers
              <<" actors="<<actors<<" volumes="<<volumes<<" withMatrix="<<withMatrix
              <<" props=["<<props.join(';').toStdString()<<"]"<<std::endl;
 }
@@ -12571,8 +12579,10 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
             if(!renderer)continue;
             ++renderers;
             if(renderer->GetActors()){
-                renderer->GetActors()->InitTraversal();
-                while(auto* prop=renderer->GetActors()->GetNextProp()){
+                auto* actorCollection=renderer->GetActors();
+                for(int actorIndex=0;actorIndex<actorCollection->GetNumberOfItems();++actorIndex){
+                    auto* prop=vtkProp::SafeDownCast(actorCollection->GetItemAsObject(actorIndex));
+                    if(!prop)continue;
                     ++actors;
                     auto* prop3D=vtkProp3D::SafeDownCast(prop);
                     const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
@@ -12587,8 +12597,10 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
                 }
             }
             if(renderer->GetVolumes()){
-                renderer->GetVolumes()->InitTraversal();
-                while(auto* volume=renderer->GetVolumes()->GetNextVolume()){
+                auto* volumeCollection=renderer->GetVolumes();
+                for(int volumeIndex=0;volumeIndex<volumeCollection->GetNumberOfItems();++volumeIndex){
+                    auto* volume=vtkVolume::SafeDownCast(volumeCollection->GetItemAsObject(volumeIndex));
+                    if(!volume)continue;
                     ++volumes;
                     auto* prop3D=vtkProp3D::SafeDownCast(volume);
                     const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
