@@ -4525,8 +4525,11 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
     m_dataEvidence=DataEvidenceIntent{};
     m_dataEvidence.isValid=true;
     m_dataEvidence.runtime=m_activeRuntime;
+    // 期望源身份来自本次请求的 datasetId + 已知 runtime key；加载前 descriptor 可能为空/旧，
+    // 不能用当前 active 反推。
     m_dataEvidence.datasetId=QFileInfo(path).completeBaseName();
-    m_dataEvidence.sourceId=SourceIdForRuntime(m_activeRuntime);
+    m_dataEvidence.sourceId=MakeSourceId(m_dataEvidence.datasetId,
+        m_runtimeKeys.value(m_activeRuntime));
     try {
         NavigateTo("Data");
         panel->SetParameterPatch("Load",{{"filePath",path}});
@@ -4568,6 +4571,14 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
                          <<" message="<<loadRecord.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString().toStdString()<<'\n';
                 timer->stop();timer->deleteLater();return;
             }
+            // 本次 Load 的 acceptedRevision 必须在 Load 成功后固定，后续 ready 不再
+            // 用任意当前 active 反推。
+            const auto loadCurrent=loadRecord.value(QStringLiteral("current")).toObject();
+            auto acceptedRevision=loadCurrent.value(QStringLiteral("dataRevision")).toString();
+            if(acceptedRevision.isEmpty())acceptedRevision=GetRefText(snapshot->load.acceptedRevision);
+            m_dataEvidence.acceptedRevision=acceptedRevision;
+            if(acceptedRevision.isEmpty())
+                std::cout<<"OPENRAW_ACCEPTED_MISSING load="<<m_dataEvidence.loadOperationId<<'\n';
             if(snapshot->load.status!=DataLoadStatus::Accepted && snapshot->load.status!=DataLoadStatus::Active)return;
             m_dataEvidence.activationOperationId=panel->SendAction("ActivateAccepted",{});
             m_rawActivating=true;return;
@@ -4620,12 +4631,16 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
         return fail(QStringLiteral("没有有效激活修订"));
     const auto input=session->GetImageDescriptor();
     if(!input)return fail(QStringLiteral("没有当前 descriptor"));
+    const auto acceptedRevision=m_dataEvidence.acceptedRevision;
     const auto activeRevision=GetRefText(snapshot->load.activeRevision);
     const auto descriptorRevision=GetRefText(input->dataRevision);
+    if(acceptedRevision.isEmpty())
+        return fail(QStringLiteral("本次 Load 未捕获 acceptedRevision"));
     if(activeRevision.isEmpty() || descriptorRevision.isEmpty())
-        return fail(QStringLiteral("target/descriptor/active 存在空值"));
-    if(activationTarget!=activeRevision || descriptorRevision!=activationTarget)
-        return fail(QStringLiteral("target/descriptor/active 不一致"));
+        return fail(QStringLiteral("target/accepted/descriptor/active 存在空值"));
+    if(activationTarget!=acceptedRevision || activeRevision!=acceptedRevision
+        || descriptorRevision!=acceptedRevision)
+        return fail(QStringLiteral("target/accepted/descriptor/active 不一致"));
     if(input->bindingRevision!=snapshot->load.activeBindingRevision)
         return fail(QStringLiteral("descriptor 绑定与本次激活不一致"));
     if(QString::fromStdString(input->metadata.identity.datasetId)!=m_dataEvidence.datasetId)
@@ -7012,6 +7027,7 @@ void TestWindow::BuildSession()
                 auto* adopted = m_sessionManager.AdoptRuntime("default", m_bootstrapRuntime);
                 if (!adopted) throw std::runtime_error("测试会话运行时接管失败");
                 m_activeRuntime = adopted;
+                m_runtimeKeys.insert(adopted, QStringLiteral("default"));
             }
             if (!GetRuntime().runtime.GetSession()
                 && !GetRuntime().runtime.BuildSession(std::move(config)))
@@ -7083,6 +7099,10 @@ ModulePanel* TestWindow::GetModule(const QString& name) const
 {
     return GetModuleForRuntime(m_activeRuntime, name);
 }
+QString TestWindow::MakeSourceId(const QString& datasetId, const QString& runtimeKey)
+{
+    return runtimeKey.isEmpty() ? datasetId : datasetId + QStringLiteral("@") + runtimeKey;
+}
 QString TestWindow::SourceIdForRuntime(SessionRuntime* runtime) const
 {
     if (!runtime) return {};
@@ -7090,9 +7110,8 @@ QString TestWindow::SourceIdForRuntime(SessionRuntime* runtime) const
     if (!session) return {};
     const auto input = session->GetImageDescriptor();
     if (!input) return {};
-    const auto datasetId = QString::fromStdString(input->metadata.identity.datasetId);
-    const auto runtimeKey = m_sessionManager.GetRuntimeKey(runtime);
-    return runtimeKey.isEmpty() ? datasetId : datasetId + QStringLiteral("@") + runtimeKey;
+    return MakeSourceId(QString::fromStdString(input->metadata.identity.datasetId),
+        m_runtimeKeys.value(runtime));
 }
 SessionRuntime* TestWindow::RuntimeForSource(const QString& sourceDatasetId) const
 {
@@ -14210,6 +14229,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
         m_activeRuntime=previous;if(previous)BindActiveRuntimeUi();
         discard();return fail("运行时限额或 key 冲突");
     }
+    m_runtimeKeys.insert(adopted,key);
     if(previous){m_activeRuntime=previous;BindActiveRuntimeUi();}
     AppendLog(QString("已创建数据集运行时 %1；当前打开 %2 个").arg(key).arg(static_cast<qulonglong>(m_sessionManager.GetCount())));
     return adopted;
@@ -14414,7 +14434,8 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     check(createRoi(bRuntime,&bRoi),"B ROI create");
     const auto aSource=SourceIdForRuntime(aRuntime);
     const auto bSource=SourceIdForRuntime(bRuntime);
-    check(aDataset!=bDataset,"distinct dataset ids");
+    note(QString("TREE_SOURCES DATASETS same_id=%1 a=%2 b=%3")
+        .arg(aDataset==bDataset?1:0).arg(aDataset,bDataset));
     check(!aSource.isEmpty()&&!bSource.isEmpty()&&aSource!=bSource,"distinct source ids");
     // A 源树：两源根 + 八类父节点均可见；A 选中不被 B 同名 ROI 串中。
     check(ActivateRuntime("default",&error),"activate A");

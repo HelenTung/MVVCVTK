@@ -68,6 +68,7 @@ public:
     SessionRuntime* RuntimeForSource(const QString& sourceDatasetId) const;
     // 多源树 sourceDatasetId：dataset 身份 + 会话内唯一 runtime key，避免同一文件
     // 被两个 runtime 加载时 source 冲突；displayName 仍用 datasetId。
+    static QString MakeSourceId(const QString& datasetId, const QString& runtimeKey);
     QString SourceIdForRuntime(SessionRuntime* runtime) const;
     ModulePanel* GetModuleForRuntime(SessionRuntime* runtime, const QString& name) const;
     PrototypePage* GetPageForRuntime(SessionRuntime* runtime, const QString& pageId) const;
@@ -307,6 +308,7 @@ private:
         SessionRuntime* runtime = nullptr;
         QString datasetId;
         QString sourceId;
+        QString acceptedRevision;
         std::uint64_t loadOperationId = 0;
         std::uint64_t activationOperationId = 0;
     };
@@ -316,6 +318,8 @@ private:
     // 首次启动的运行时在 BuildSession 时移交给管理器；禁用管理器时由本对象持有。
     std::unique_ptr<SessionRuntime> m_bootstrapRuntime;
     SessionRuntime* m_activeRuntime = nullptr;
+    // 测试侧 runtime key（default/B），供 sourceDatasetId 无碰撞组合；不扩 Manager。
+    QHash<SessionRuntime*, QString> m_runtimeKeys;
     // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。
     std::vector<ViewSlot> m_viewSlots;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。

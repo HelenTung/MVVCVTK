@@ -31,9 +31,6 @@ public:
     SessionRuntime* GetActive() const;
     // 按 key 字典序返回全部运行时，供后台 pump 与测试钩子遍历。
     std::vector<SessionRuntime*> GetRuntimes() const;
-    // 测试侧源身份：同一数据文件可被两个 runtime 分别加载，datasetId 会重复；
-    // runtime key 在会话内唯一，供多源树的 sourceDatasetId 组合出无碰撞身份。
-    QString GetRuntimeKey(const SessionRuntime* runtime) const;
     const std::string& GetActiveKey() const noexcept { return m_activeKey; }
     bool SetActive(const std::string& datasetKey);
 
