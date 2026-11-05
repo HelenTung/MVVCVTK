@@ -3612,7 +3612,24 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
     const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
 {
     auto* panel=GetModule("Data");
-    if(!m_isReady || m_isClosing || !panel)return;
+    if(m_isClosing) return;
+    if(!m_isReady || !panel){
+        // 启动/模块尚未就绪时不能静默丢弃加载；有界等待后报明确失败。
+        if(m_openRawPendingAttempts++ >= 150){
+            const QString reason=QString("OPENRAW_GIVEUP ready=%1 panel=%2 attempts=%3")
+                .arg(m_isReady?1:0).arg(panel?1:0).arg(m_openRawPendingAttempts-1);
+            std::cout<<reason.toStdString()<<'\n';AppendLog(reason);
+            m_openRawPendingAttempts=0;
+            return;
+        }
+        std::cout<<"OPENRAW_WAIT ready="<<(m_isReady?1:0)<<" panel="<<(panel?1:0)
+                 <<" attempt="<<m_openRawPendingAttempts<<'\n';
+        QTimer::singleShot(200,this,[this,path,dimensions,spacing,origin,direction,valueType]{
+            if(!m_isClosing)OpenRaw(path,dimensions,spacing,origin,direction,valueType);
+        });
+        return;
+    }
+    m_openRawPendingAttempts=0;
     const QJsonArray identity{1,0,0,0,1,0,0,0,1};
     const auto array3=[&](const QJsonArray& values,const QJsonArray& fallback) {
         return values.size()==3 ? values : fallback;

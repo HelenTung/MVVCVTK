@@ -426,5 +426,7 @@ private:
     int m_buildPhase=0;
     bool m_isClosing = false;
     QString m_failure;
+    // OpenRaw 在窗口未就绪/Data 模块未建时等待重试；避免静默 return 导致启动加载丢失。
+    int m_openRawPendingAttempts = 0;
 };
 }
