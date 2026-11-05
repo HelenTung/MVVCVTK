@@ -26,6 +26,7 @@
 #include <thread>
 
 int GetAutoDisplayDefaultsFailCount();
+int GetRoiSourceFailCount();
 
 namespace {
 class ViewProbe final : public AppViewPort {
@@ -1201,6 +1202,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "defaults") return GetAutoDisplayDefaultsFailCount() == 0 ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "auto-iso") return GetAutoIsoRequestValid() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "auto-window") return GetWindowLevelAutoValid() ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "roi-source") return GetRoiSourceFailCount() ? 1 : 0;
     int failures = 0;
     const auto check = [&](bool value, const char* name) {
         std::cout << (value ? "[PASS] " : "[FAIL] ") << name << '\n';

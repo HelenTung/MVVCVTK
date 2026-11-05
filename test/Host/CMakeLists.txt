@@ -32,7 +32,7 @@ add_test(
 )
 SetTestRuntime(Host.FrameCoordinator mvvcvtk_host_frame_tests)
 
-add_executable(mvvcvtk_host_runtime_tests HostRuntimeTests.cpp DataTransitionTests.cpp ResourceLifetimeTests.cpp AutoDisplayDefaultsTests.cpp)
+add_executable(mvvcvtk_host_runtime_tests HostRuntimeTests.cpp DataTransitionTests.cpp ResourceLifetimeTests.cpp AutoDisplayDefaultsTests.cpp RoiSourceTests.cpp)
 target_link_libraries(mvvcvtk_host_runtime_tests PRIVATE
     mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTKInternal::FeatureSupport ${MVVCVTK_VTK_TARGETS})
 SetTargetDefaults(mvvcvtk_host_runtime_tests)
@@ -59,6 +59,10 @@ SetTestRuntime(Host.AutoIso mvvcvtk_host_runtime_tests)
 # 且与显式 windowLevel 冲突时整次拒绝。
 add_test(NAME Host.AutoWindow COMMAND mvvcvtk_host_runtime_tests auto-window)
 SetTestRuntime(Host.AutoWindow mvvcvtk_host_runtime_tests)
+
+# ROI 来源只读查询：缺失返回 Unknown、手动来源映射、查询不改变 ROI 目录，并校验既有结构 ABI 基线。
+add_test(NAME Host.RoiSource COMMAND mvvcvtk_host_runtime_tests roi-source)
+SetTestRuntime(Host.RoiSource mvvcvtk_host_runtime_tests)
 
 # 显式真实数据审计；仅依赖 Host，不随 Part Feature 开关消失，不安装。
 # 运行：HostLoadAudit raw sourceSide [Low|High|Ultra] [--range-audit] [--quality-audit]
