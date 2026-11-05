@@ -342,13 +342,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         }
         // 正式表面结果统一收进“表面测定”父节点，按发布顺序编号；
         // 预览是模式内瞬态显示，不进入对象树。
-        QHash<QString,int> surfaceOrder;
+        QHash<QString,qulonglong> surfaceOrder;
         for(const auto value:graph["nodes"].toArray()) {
             const auto data=value.toObject();
             if(data["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-mesh"))continue;
-            surfaceOrder.insert(data["ref"].toString(),data["order"].toInt());
+            surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
         }
-        std::vector<std::pair<int,QJsonObject>> surfaceResults;
+        std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
         for(const auto value:moduleNodes) {
             auto node=value.toObject(); const auto id=node["id"].toString(); const auto module=node["module"].toString();
             if(nested.contains(id)) continue;
@@ -379,7 +379,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(node["actions"].toArray().contains("Visibility"))node["isVisible"]=node["status"]=="显示"?true:node["status"]=="隐藏"?false:true;
             if(surface){
                 // 当前正式结果也参与统一编号；预览节点已在 CatalogNodes 移除。
-                const int order=surfaceOrder.value(ref,std::numeric_limits<int>::max());
+                const qulonglong order=surfaceOrder.value(ref,std::numeric_limits<qulonglong>::max());
                 surfaceResults.emplace_back(order,node);
             }else if(reference)AppendToCategory(root,"表面与参考",node);
             else if(part)AppendToCategory(root,"零件目录",node);
@@ -422,7 +422,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"已发布结果":"标签目录"},{"ref",ref},{"module","Data"},
                 {"isVolume",volume},{"isRetained",data["isRetained"].toBool()},{"source",data["parents"]},{"actions",actions},
                 {"patches",patches}};
-            if(surfaceMesh) surfaceResults.emplace_back(data["order"].toInt(),node);
+            if(surfaceMesh) surfaceResults.emplace_back(data["order"].toString().toULongLong(),node);
             else AppendToCategory(root,category,node);
         }
         // “表面测定 → 表面测定结果1..N”：正式结果按发布顺序并列，旧结果仍保留在树中。
@@ -606,5 +606,16 @@ void ObjectBrowser::FilterObjects()
 {
     const auto text=m_search->text().trimmed();
     for(int index=0;index<m_tree->topLevelItemCount();++index)FilterItem(m_tree->topLevelItem(index),text);
+}
+QString ObjectBrowser::DumpTree() const
+{
+    QStringList lines;
+    std::function<void(QTreeWidgetItem*,int)> walk=[&](QTreeWidgetItem* item,int depth){
+        if(!item)return;
+        lines.append(QString(depth*2,' ')+item->text(0)+(item->text(1).isEmpty()?QString():QStringLiteral(" [")+item->text(1)+QStringLiteral("]")));
+        for(int index=0;index<item->childCount();++index)walk(item->child(index),depth+1);
+    };
+    for(int index=0;index<m_tree->topLevelItemCount();++index)walk(m_tree->topLevelItem(index),0);
+    return lines.join('\n');
 }
 }
