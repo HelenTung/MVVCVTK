@@ -12314,7 +12314,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(undoAfter-undoBefore!=1)fail(QString("submit-count-%1-delta-%2").arg(shape).arg(undoAfter-undoBefore));
         if(!samePose(cameraBefore,cameraAfter))fail("camera-changed-"+shape);
         clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
-        clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        // 直接 BeginDrawing 不经过按钮，页面不知道有工具草稿；保存也直接走 __draftOnly Commit，
+        // 避免 SaveRoiEdit 的普通路径用表单 SetDraft 覆盖拖动结果。
+        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("Commit",QJsonObject{{"__draftOnly",true}});
+        else clickWidget(findChild<QPushButton*>("roi-save-edit"));
         // 保存后目录会生成新实体修订；以页面回填的 roi-edit-target 为准，不能按原实体 ID 查旧修订。
         const auto savedDescriptor=[&]()->std::optional<RoiDescriptor>{
             auto* target=findChild<QLineEdit*>("roi-edit-target");
