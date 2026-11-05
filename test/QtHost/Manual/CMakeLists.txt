@@ -21,6 +21,10 @@ target_include_directories(qt_feature_test_support PRIVATE "${PROJECT_SOURCE_DIR
 target_link_libraries(qt_feature_test_support PUBLIC MVVCVTK::Host MVVCVTK::FeatureSPI
     Qt5::Core Qt5::Gui Qt5::Widgets Qt5::OpenGL VTK::GUISupportQt ${MVVCVTK_VTK_TARGETS})
 target_link_libraries(qt_feature_test_support PRIVATE MVVCVTKInternal::FeatureSupport)
+# C2-3a 后 TestWindow.cpp 的对象节数超过 MSVC 默认 /bigobj 上限；该支持库必须显式开启。
+if(MSVC)
+    target_compile_options(qt_feature_test_support PRIVATE /bigobj)
+endif()
 # TestWindow 的 ROI 视图工具矩阵用 QTest 注入真实鼠标事件；支持库把 Test 模块
 # 传给所有最终可执行目标，避免 Automation 目标缺 QTest 符号。
 if(NOT TARGET Qt5::Test)
