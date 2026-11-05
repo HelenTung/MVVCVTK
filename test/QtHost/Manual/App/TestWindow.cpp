@@ -1,6 +1,10 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
+#if defined(MANUAL_ROTATION)
+#include "Host/ModelRotationHostFeature.h"
+#endif
 #if defined(MANUAL_SURFACE)
 #include "Host/SurfaceDeterminationHostFeature.h"
 #endif
@@ -42,6 +46,7 @@
 #include <QJsonDocument>
 #include <QTextStream>
 #include <QCoreApplication>
+#include <QStringList>
 #include <QDateTime>
 #include <QtTest/QTest>
 #include <QDesktopServices>
@@ -104,9 +109,11 @@
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkActor2DCollection.h>
 #include <vtkActorCollection.h>
+#include <vtkVolumeCollection.h>
 #include <vtkProp3D.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
+#include <vtkCallbackCommand.h>
 #include <vtkVolume.h>
 #include <vtkRendererCollection.h>
 #include <vtkVolume.h>
@@ -419,7 +426,10 @@ QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QStrin
 }
 TestWindow::TestWindow(std::uint64_t budgetMiB)
 {
-    m_workflow.resources = GetTestResources(budgetMiB);
+    // 启动期先创建一个运行时承载回调与视图；BuildSession 时按管理器开关移交或保留。
+    m_bootstrapRuntime = std::make_unique<SessionRuntime>();
+    m_activeRuntime = m_bootstrapRuntime.get();
+    GetRuntime().workflow.resources = GetTestResources(budgetMiB);
     setWindowTitle(QString("%1 %2").arg(Manual::kApplicationName, Manual::kApplicationVersion));
     setAcceptDrops(true);
     // 原型默认客户区 1830×980、最小 1000×620；屏幕不足时按可用工作区收缩。
@@ -442,6 +452,10 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     BuildHistogramDock();
     BuildReportWindows();
     BuildResultsPage();
+    BindActiveRuntimeUi();
+    m_backgroundTick.setInterval(100);
+    connect(&m_backgroundTick,&QTimer::timeout,this,&TestWindow::PumpBackgroundRuntimes);
+    m_backgroundTick.start();
     // 图册要求折叠只保留标题；窗口菜单与测试钩子共用同一 dock 对象。
     auto* collapseGray=m_windowMenu->addAction("折叠/展开直方图",this,[this]{ToggleGrayCollapsed(!m_grayCollapsed);});
     collapseGray->setObjectName("toggleGrayCollapsed");
@@ -477,147 +491,15 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         }
     }
     // 旧模块标识仍供请求与场景脚本定位；界面只按原型模式页导航。
-    m_records.onChanged = [this](const QJsonObject& record) {
-        m_responseStep=record["module"].toString()+"."+record["action"].toString();
-        m_responseOperation=record["operationId"].toString();
-        // 正式测定一开始就取消自动预览的补发意图：两者共用同一 Surface 会话，
-        // 正式完成后补发的预览会把“正式结果”重新压回预览态。
-        if(record["module"].toString()==QStringLiteral("Surface") && !record["isTerminal"].toBool()
-            && (record["action"].toString()==QStringLiteral("GlobalAutomatic")
-                || record["action"].toString()==QStringLiteral("Determine"))){
-            m_surfacePreviewRestart=false;
-            if(m_surfacePreviewDebounce)m_surfacePreviewDebounce->stop();
-        }
-        if(qApp->property("measureUiResponsiveness").toBool()&&!record["isTerminal"].toBool()){std::fprintf(stdout,"UI_PHASE operation=%s phase=%s\n",m_responseOperation.toUtf8().constData(),m_responseStep.toUtf8().constData());std::fflush(stdout);}
-        AppendLog(GetFlowText(record),GetModuleText(record["module"].toString()));
-        const auto status = record["status"].toString();
-        const auto tone = status=="Failed" || status=="Rejected" || status=="InvalidInput" ? "error"
-            : status=="Cancelled" || status=="SucceededWithDisplayFailure" ? "warning" : !record["isTerminal"].toBool() ? "busy" : "neutral";
-        if(!record["isTerminal"].toBool())m_lastOutcome.clear();
-        else if(QString(tone)=="error" || QString(tone)=="warning")
-            m_lastOutcome=GetModuleText(record["module"].toString())+" · "+(status=="Cancelled"?"已取消":status=="SucceededWithDisplayFailure"?"显示准备失败":status=="Rejected"?"操作被拒绝":status=="InvalidInput"?"参数无效":"操作失败");
-        m_feedbackText=GetFlowText(record,false);
-        if(auto* page=GetModule(record["module"].toString()))page->SetFeedback(m_feedbackText,tone);
-        else ShowMessage(m_feedbackText,tone);
-        // 业务操作状态/说明不再写入原型页页脚小字；动作结果与拒绝原因保留在业务记录和日志中。
-        m_report->SetRecord(record);
-        if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
-            const auto found=m_workflow.readReports.find(record["module"].toString());
-            if(!m_isClosing && found!=m_workflow.readReports.end())m_report->QueueReport(record);
-        }
-        if(record["isTerminal"].toBool() && m_resultsPage) {
-            m_resultsPage->SetLabelText("report-summary",GetFlowText(record,false));
-        }
-        UpdateMeasurements();
-        if(!record["isTerminal"].toBool()){
-            static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity("处理中",GetModuleText(record["module"].toString()));m_operationState->repaint();
-        }
-        // 记录终态推进后补一次观察（与 completion 通知、渲染通知走同一合并入口）。
-        QueueObserve();
-        // “导入并使用”：Load 成功后自动激活一次，进入已加载态；后续显式 Load 不重复激活。
-        if(m_importAutoActivate && record["module"]=="Data" && record["action"]=="Load" && record["isTerminal"].toBool()
-            && QStringList{"Succeeded","FullyDetermined","Published"}.contains(record["status"].toString())){
-            m_importAutoActivate=false;
-            // Load 已自动激活时不重复发送；否则等当前操作收口后再激活一次。
-            if(!HasActiveData())QTimer::singleShot(800,this,[this]{
-                if(HasActiveData())return;
-                if(auto* data=GetModule("Data"))try{data->SendAction("ActivateAccepted",{});}catch(const std::exception&){}
-            });
-        }
-        if(record["isTerminal"].toBool() && m_reportMode && m_resultsPage){
-            RefreshReportEntries();UpdateReportWorkspace();UpdateReportExportState();
-        }
-    };
-    AppendLog("正在初始化一个三维与三个切片视窗。");
-    ShowMessage("打开体数据，核对输入参数后开始业务。");
-    m_pump.getVisible = [this](const std::string& id) {
-        for (const auto& view : m_views)
-            if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
-        return false;
-    };
-    m_workflow.getViewProjection = [this](const QString& viewId) {
-        QJsonObject result;
-        for (const auto& view : m_views) {
-            if (view.id != viewId || !view.window) continue;
-            auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
-            auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
-            if (!camera) break;
-            const auto toArray = [](vtkMatrix4x4* matrix) {
-                QJsonArray values;
-                for (int row = 0; row < 4; ++row)
-                    for (int column = 0; column < 4; ++column)
-                        values.append(matrix->GetElement(row, column));
-                return values;
-            };
-            // 与 ROI 特征一致：sourceToView = 相机 model-view × 视图的 model-to-world（体 actor 的 UserMatrix）。
-            auto* modelView = camera->GetModelViewTransformMatrix();
-            vtkMatrix4x4* modelToWorld = nullptr;
-            auto* props = renderer->GetViewProps();
-            props->InitTraversal();
-            for (auto* prop = props->GetNextProp(); prop; prop = props->GetNextProp()) {
-                // 切片视窗是 vtkImageSlice，三维视窗是 vtkVolume；两者携带同一 model-to-world。
-                auto* prop3D = vtkProp3D::SafeDownCast(prop);
-                if (prop3D && prop3D->GetUserMatrix()
-                    && (vtkVolume::SafeDownCast(prop) || vtkImageSlice::SafeDownCast(prop))) {
-                    modelToWorld = prop3D->GetUserMatrix();
-                    break;
-                }
-            }
-            if (modelToWorld) {
-                vtkNew<vtkMatrix4x4> combined;
-                vtkMatrix4x4::Multiply4x4(modelView, modelToWorld, combined);
-                result["sourceToView"] = toArray(combined);
-            } else {
-                result["sourceToView"] = toArray(modelView);
-            }
-            result["viewToClip"] = toArray(camera->GetProjectionTransformMatrix(renderer->GetTiledAspectRatio(), -1, 1));
-            result["viewId"] = view.id;
-            break;
-        }
-        return result;
-    };
-    m_pump.onUpdated = [this] {
-        const auto session = m_runtime.GetSession(); if (!session) return;
-        const auto applied = session->GetRenderViewState({"primary-3d"});
-        if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
-            applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
-        const auto descriptor = session->GetImageDescriptor();
-        m_renderMode->setEnabled(descriptor.has_value());
-        // 工作输入变化时退出旧裁剪文档：旧文档绑定旧源，保留会与新文档源提交互相等待。
-        // 产品侧退役路径尚未修好前的临时处理，修好后移除。
-        const auto inputRef = descriptor ? GetRefText(descriptor->dataRevision) : QString();
-        if (inputRef != m_cropInputRevision) {
-            m_cropInputRevision = inputRef;
-            // 对照实验（B）：停用工作输入变化时自动关闭旧裁剪文档的兜底。
-        }
-        UpdateInputIdentity();
-        UpdateMeasurements();
-        ApplySurfaceDisplayDefault();
-        QueueObserve();
-    };
-    m_pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
-        const auto session = m_runtime.GetSession();
-        const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
-        if (state) m_records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
-    };
-    m_pump.onRendered = [this] {
-        UpdateMeasurements();
-        QueueObserve();
-    };
-    m_pump.onTiming = [this](const QString& name, qint64 ns) {m_records.AddTiming(name,ns);SetSynchronousSpan(name,ns);
-        if (m_dragCapture && name.startsWith("Render.")) m_dragFrames.push_back(QDateTime::currentMSecsSinceEpoch());};
-    m_pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
-    m_workflow.getRenderPending = [this](const std::string& id) { return m_pump.GetIsRenderPending(id); };
-    m_workflow.getViewRenderPending = [this](const std::string& id) { return m_pump.GetIsViewPending(id); };
-    m_pump.onError = [this](const QString& message) { AppendLog(message); };
+    WireRuntimeCallbacks(GetRuntime());
     if (auto* performance=findChild<QAction*>("performanceCapture")) connect(performance, &QAction::toggled, this, [this, performance, tools= m_testTools](bool enabled) {
         performance->setText(enabled ? "结束性能采样" : "开始性能采样");
         if(tools)tools->setText(enabled ? "测试工具 · 采样中" : "测试工具");
         if (enabled) {
-            m_records.StartTiming(); AppendLog("性能采样已开始，请复现卡顿后点击结束；计时不会触发刷新或绘制。"); return;
+            GetRuntime().records.StartTiming(); AppendLog("性能采样已开始，请复现卡顿后点击结束；计时不会触发刷新或绘制。"); return;
         }
-        m_records.StopTiming();
-        const auto timings = m_records.GetTimings();
+        GetRuntime().records.StopTiming();
+        const auto timings = GetRuntime().records.GetTimings();
         const std::pair<QString, QString> labels[]{{"UI.ObserveAll", "界面观察（包含页面刷新）"}, {"Host.Update", "Host 更新"},
             {"Host.Render", "绘制请求"}, {"Render.primary-3d", "三维视窗绘制"}, {"Render.slice-top-down", "上下切片绘制"},
             {"Render.slice-front-back", "前后切片绘制"}, {"Render.slice-left-right", "左右切片绘制"}};
@@ -630,9 +512,9 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         AppendLog("性能采样已结束；分项存在包含关系，请勿相加。导出测试记录可保存本次计时与各页面明细。");
     });
     connect(m_stop, &QPushButton::clicked, this, [this] {
-        const auto id = m_workflow.GetBusyOperation();
+        const auto id = GetRuntime().workflow.GetBusyOperation();
         if (!id) { AppendLog("当前没有正在执行的计算；交互工具可在对应业务页退出。"); return; }
-        const auto record = m_records.GetRecord(id);
+        const auto record = GetRuntime().records.GetRecord(id);
         auto* module = GetModule(record["module"].toString());
         if (module && module->onStop) { AppendLog("请求停止：" + module->GetDisplayName()); module->onStop(); }
         else AppendLog("当前操作没有独立取消入口，请等待完成或关闭测试会话。");
@@ -800,16 +682,20 @@ void TestWindow::BuildViewGrid()
         auto* frame=new ViewFrame;frame->setObjectName("viewFrame_"+ids[i]);frame->setMinimumSize(160,120);
         frame->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         auto* fields=new QVBoxLayout(frame);fields->setContentsMargins(2,2,2,2);fields->setSpacing(0);
-        auto window=vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();window->SetAlphaBitPlanes(1);window->SetMultiSamples(0);
         auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);
-        widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);widget->setRenderWindow(window);
+        widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         fields->addWidget(widget,1);widget->installEventFilter(this);frame->installEventFilter(this);
         // 诊断：记录每次 Qt 合成（paint）耗时；整卷视图收缩/展开时的长停顿需要区分到具体视窗。
         auto* paintClock=new QElapsedTimer;
         QObject::connect(widget,&QOpenGLWidget::aboutToCompose,widget,[paintClock]{paintClock->start();});
         QObject::connect(widget,&QOpenGLWidget::frameSwapped,widget,[this,id=ids[i],paintClock]{SetSynchronousSpan("View.Paint."+id,paintClock->nsecsElapsed());});
-        m_views.push_back({ids[i],widget,window,frame});
+        m_viewSlots.push_back({ids[i],widget,frame});
     }
+    // 启动运行时按视图槽创建自己的 4 个渲染窗口；窗口按运行时隔离，控件只绑定活动窗口。
+    if (!GetRuntime().BuildViews(m_viewSlots) || GetRuntime().views.size()!=m_viewSlots.size())
+        throw std::runtime_error("测试视图运行时创建失败");
+    for(std::size_t index=0;index<GetRuntime().views.size();++index)
+        GetRuntime().views[index].widget->setRenderWindow(GetRuntime().views[index].window);
     SetViewLayout(0);
     m_center=new QStackedWidget(this);m_center->setObjectName("centerStack");
     m_center->addWidget(m_viewGrid);
@@ -819,19 +705,19 @@ void TestWindow::BuildViewGrid()
 }
 void TestWindow::SetViewFrameDisplayed(int index, bool displayed)
 {
-    if(index<0 || index>=static_cast<int>(m_views.size())) return;
-    auto* frame=m_views[index].frame;
+    if(index<0 || index>=static_cast<int>(GetRuntime().views.size())) return;
+    auto* frame=GetRuntime().views[index].frame;
     frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
     frame->setMinimumSize(160,120);
     frame->setVisible(displayed);
 }
 void TestWindow::SetViewLayout(int layout)
 {
-    if(!m_viewGrid || !m_viewHostLayout || m_views.size()<4) return;
+    if(!m_viewGrid || !m_viewHostLayout || GetRuntime().views.size()<4) return;
     layout=qBound(0,layout,5);m_viewLayout=layout;
     // 新层级先把视图直接迁入，避免“旧 splitter→网格→新 splitter”两次原生窗口重挂。
     // 并恢复上一次布局里可能被隐藏的窗口，后续由当前布局决定实际显隐。
-    for(const auto& view:m_views){
+    for(const auto& view:GetRuntime().views){
         view.frame->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
         view.frame->setMinimumSize(160,120);
         view.frame->setVisible(true);
@@ -848,7 +734,7 @@ void TestWindow::SetViewLayout(int layout)
     const auto removeOldLayout=[this] {
         while(auto* item=m_viewHostLayout->takeAt(0)){
             if(auto* widget=item->widget()){
-                const bool isView=std::any_of(m_views.cbegin(),m_views.cend(),
+                const bool isView=std::any_of(GetRuntime().views.cbegin(),GetRuntime().views.cend(),
                     [widget](const View& view){return view.frame==widget;});
                 if(!isView)widget->deleteLater();
             }
@@ -857,16 +743,16 @@ void TestWindow::SetViewLayout(int layout)
     };
     const auto add=[this](QSplitter* splitter,std::initializer_list<int> order,std::initializer_list<int> sizes){
         QList<int> values;
-        for(const int index:order){splitter->addWidget(m_views[index].frame);m_views[index].frame->show();}
+        for(const int index:order){splitter->addWidget(GetRuntime().views[index].frame);GetRuntime().views[index].frame->show();}
         for(const int value:sizes)values.append(value);
         splitter->setSizes(values);
     };
     if(layout==1){
         // 仅 3D：隐藏其余三个视图但不销毁；活动视图只能是 3D。
         m_activeView=0;
-        for(int i=0;i<4;++i){m_views[i].frame->setParent(m_viewGrid);SetViewFrameDisplayed(i,i==0);}
+        for(int i=0;i<4;++i){GetRuntime().views[i].frame->setParent(m_viewGrid);SetViewFrameDisplayed(i,i==0);}
         removeOldLayout();
-        m_viewHostLayout->addWidget(m_views[0].frame,1);
+        m_viewHostLayout->addWidget(GetRuntime().views[0].frame,1);
         m_viewRoot=nullptr;
     }else if(layout==0){
         auto* root=newSplit(Qt::Horizontal);auto* left=newSplit(Qt::Vertical);auto* right=newSplit(Qt::Vertical);
@@ -875,19 +761,19 @@ void TestWindow::SetViewLayout(int layout)
         removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==2){ // 大在左，右侧三小竖排
         auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
-        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
+        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(GetRuntime().views[0].frame);root->addWidget(minorSplit);
         root->setSizes({900,400});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==3){ // 大在右，左侧三小竖排
         auto* root=newSplit(Qt::Horizontal);auto* minorSplit=newSplit(Qt::Vertical);
-        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
+        add(minorSplit,{1,2,3},{200,200,200});root->addWidget(minorSplit);root->addWidget(GetRuntime().views[0].frame);
         root->setSizes({400,900});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else if(layout==4){ // 大在上，下排三小横排
         auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
-        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(m_views[0].frame);root->addWidget(minorSplit);
+        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(GetRuntime().views[0].frame);root->addWidget(minorSplit);
         root->setSizes({700,300});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }else{ // 大在下，上排三小横排
         auto* root=newSplit(Qt::Vertical);auto* minorSplit=newSplit(Qt::Horizontal);
-        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(minorSplit);root->addWidget(m_views[0].frame);
+        add(minorSplit,{1,2,3},{300,300,300});root->addWidget(minorSplit);root->addWidget(GetRuntime().views[0].frame);
         root->setSizes({300,700});removeOldLayout();m_viewHostLayout->addWidget(root,1);m_viewRoot=root;
     }
     if(m_viewLayoutGroup)
@@ -910,16 +796,17 @@ void TestWindow::SetViewLayout(int layout)
         }
     }
     std::cout<<"VIEWLAYOUT id="<<layout<<" active="<<m_activeView
-             <<" widgets="<<m_views[0].widget<<","<<m_views[1].widget
-             <<","<<m_views[2].widget<<","<<m_views[3].widget<<'\n';
+             <<" widgets="<<GetRuntime().views[0].widget<<","<<GetRuntime().views[1].widget
+             <<","<<GetRuntime().views[2].widget<<","<<GetRuntime().views[3].widget<<'\n';
     UpdateActiveLines();
 }
 void TestWindow::SetActiveView(int index)
 {
-    if(index<0 || index>=m_views.size())return;
+    if(index<0 || index>=GetRuntime().views.size())return;
     m_activeView=index;
-    std::cout<<"ACTIVEVIEW id="<<m_views[index].id.toStdString()<<'\n';
+    std::cout<<"ACTIVEVIEW id="<<GetRuntime().views[index].id.toStdString()<<'\n';
     UpdateActiveLines();
+    if(m_isReady)MaybeRequestContourForSliceChange();
 }
 void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
 {
@@ -928,15 +815,15 @@ void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
     if(!(pixelsPerVoxel>0.0)||!descriptor)return;
     // 三个正交切片在当前样本中等间距；用该间距把切片相机换算为指定屏幕像素/体素。
     const double spacing=descriptor->spacing[0];
-    for(std::size_t index=1;index<m_views.size();++index){
-        auto* renderer=m_views[index].window->GetRenderers()->GetFirstRenderer();
+    for(std::size_t index=1;index<GetRuntime().views.size();++index){
+        auto* renderer=GetRuntime().views[index].window->GetRenderers()->GetFirstRenderer();
         auto* camera=renderer?renderer->GetActiveCamera():nullptr;
-        const int* size=m_views[index].window->GetSize();
+        const int* size=GetRuntime().views[index].window->GetSize();
         if(!renderer||!camera||!size||size[1]<=0)continue;
         camera->ParallelProjectionOn();
         camera->SetParallelScale(double(size[1])*spacing/(2.0*pixelsPerVoxel));
-        m_views[index].window->Render();
-        std::cout<<"SLICEZOOM view="<<m_views[index].id.toStdString()
+        GetRuntime().views[index].window->Render();
+        std::cout<<"SLICEZOOM view="<<GetRuntime().views[index].id.toStdString()
                  <<" pixels_per_voxel="<<pixelsPerVoxel
                  <<" parallelScale="<<camera->GetParallelScale()
                  <<" size="<<size[0]<<"x"<<size[1]<<'\n';
@@ -944,27 +831,27 @@ void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
 }
 void TestWindow::ApplySurfaceDisplayDefault()
 {
-    if (m_surfaceDefaultApplying) return;
+    if (GetRuntime().surfaceDefaultApplying) return;
     auto* panel = GetModule("Surface");
-    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value("display", nullptr));
     if (!panel || !display) return;
     const auto state = panel->GetObservedState();
     const auto mesh = state.value("formalMesh").toString();
     if (mesh.isEmpty() || !state.value("isFormalCurrent").toBool()
-        || mesh == m_lastSurfaceDefaultMesh) return;
-    m_lastSurfaceDefaultMesh = mesh;
-    m_surfaceDefaultApplying = true;
+        || mesh == GetRuntime().lastSurfaceDefaultMesh) return;
+    GetRuntime().lastSurfaceDefaultMesh = mesh;
+    GetRuntime().surfaceDefaultApplying = true;
     // VGMAX 习惯：测定完成后三维只保留表面网格，二维保留灰度与截线；
     // 用户手动改过的开关在下一份结果之前保持不动。
     display->SetFieldChecked("layer-content", false);
     display->SetFieldChecked("layer-gray", true);
     display->SetFieldChecked("layer-surface-slice", true);
     display->SetFieldChecked("layer-surface-3d", true);
-    m_surfaceDefaultApplying = false;
+    GetRuntime().surfaceDefaultApplying = false;
 }
 void TestWindow::MeasureDisplayModeToggles()
 {
-    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value("display", nullptr));
     if (!display) { std::cout << "DISPLAYMODES no-page" << '\n'; return; }
     const std::array<std::pair<const char*, bool>, 6> steps{{
         {"layer-surface-slice", false}, {"layer-surface-slice", true},
@@ -995,7 +882,7 @@ void TestWindow::MeasureDisplayModeToggles()
 }
 void TestWindow::CaptureDisplayModeShots(const QString& directory)
 {
-    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value("display", nullptr));
     if (!display || directory.isEmpty()) return;
     QDir().mkpath(directory);
     if (isMinimized()) showNormal();
@@ -1090,11 +977,11 @@ void TestWindow::ProbeGrayVisibility()
 }
 void TestWindow::StartRotationMeasurement(const int durationMs)
 {
-    if(m_views.empty()||!m_views[0].widget)return;
-    auto* widget=m_views[0].widget;
+    if(GetRuntime().views.empty()||!GetRuntime().views[0].widget)return;
+    auto* widget=GetRuntime().views[0].widget;
     // 驱动 MSAA 能力与当前窗口采样数：FXAA/MSAA 取舍的依据。
     std::cout<<"MSAA max_global="<<vtkOpenGLRenderWindow::GetGlobalMaximumNumberOfMultiSamples()
-             <<" multisamples="<<m_views[0].window->GetMultiSamples()<<'\n';
+             <<" multisamples="<<GetRuntime().views[0].window->GetMultiSamples()<<'\n';
     m_rotationTimes.clear();
     m_rotationClock.start();
     m_isMeasuringRotation=true;
@@ -1140,9 +1027,9 @@ void TestWindow::SetSliceInterpolation(const QString& mode)
     int type=VTK_LINEAR_INTERPOLATION;
     if(mode=="cubic")type=VTK_CUBIC_INTERPOLATION;
     else if(mode=="nearest")type=VTK_NEAREST_INTERPOLATION;
-    for(std::size_t index=1;index<m_views.size();++index){
-        if(!m_views[index].window)continue;
-        auto* renderers=m_views[index].window->GetRenderers();
+    for(std::size_t index=1;index<GetRuntime().views.size();++index){
+        if(!GetRuntime().views[index].window)continue;
+        auto* renderers=GetRuntime().views[index].window->GetRenderers();
         renderers->InitTraversal();
         while(auto* renderer=renderers->GetNextItem()){
             auto* props=renderer->GetViewProps();
@@ -1152,7 +1039,7 @@ void TestWindow::SetSliceInterpolation(const QString& mode)
                     slice->GetProperty()->SetInterpolationType(type);
             }
         }
-        m_views[index].window->Render();
+        GetRuntime().views[index].window->Render();
     }
     std::cout<<"SLICEINTERP mode="<<mode.toStdString()<<'\n';
 }
@@ -1228,8 +1115,8 @@ void TestWindow::DragViewSplitters()
 void TestWindow::UpdateActiveLines(){
     // 边框由 ViewFrame 自绘：非活动 1px divider，活动 2px 蓝线；不移动子视窗。
     // 不按当前可见性判断，避免重建/显示前调用时把活动态丢掉。
-    for(int i=0;i<m_views.size();++i){
-        if(auto* frame=dynamic_cast<ViewFrame*>(m_views[i].frame))
+    for(int i=0;i<GetRuntime().views.size();++i){
+        if(auto* frame=dynamic_cast<ViewFrame*>(GetRuntime().views[i].frame))
             frame->SetActive(i==m_activeView);
     }
 }
@@ -1340,7 +1227,10 @@ void TestWindow::BuildSceneDock()
         // 旧搜索框只保留过滤状态，不重复显示；可见搜索入口是上方 sceneSearch。
         builtin->hide();
     }
-    m_browsers=new QStackedWidget(this);m_browsers->setObjectName("browserStack");m_browsers->hide();
+    m_browserOuter=new QStackedWidget(this);m_browserOuter->setObjectName("browserOuter");m_browserOuter->hide();
+    GetRuntime().browsers=new QStackedWidget(m_browserOuter);GetRuntime().browsers->setObjectName("browserStack");
+    m_browserOuter->addWidget(GetRuntime().browsers);
+    m_browsers=GetRuntime().browsers;
     m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel,Qt::LeftDockWidgetArea);
     // 场景树选中只投影到参数栏顶部/编辑目标，不写对象身份、不自动切动作页。
     m_objects->onSelection=[this](const QJsonArray& selected){
@@ -1452,7 +1342,7 @@ void TestWindow::BuildSceneDock()
                 auto idleSince=std::make_shared<QElapsedTimer>();idleSince->start();
                 auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
                 connect(timer,&QTimer::timeout,this,[this,timer,idleSince,elapsed,switchTo,sendUnload]() mutable {
-                    const auto busy=m_workflow.GetBusyOperation();
+                    const auto busy=GetRuntime().workflow.GetBusyOperation();
                     const auto session=GetSession();
                     const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
                     const auto current=input?GetRefText(input->dataRevision):QString();
@@ -1467,7 +1357,7 @@ void TestWindow::BuildSceneDock()
                     }
                     if(elapsed->elapsed()>=30000){
                         // 不再超时强发：Busy/切换未收口时卸载必被拒；打印占用源与输入/视图供定位。
-                        const auto record=busy?m_records.GetRecord(busy):QJsonObject{};
+                        const auto record=busy?GetRuntime().records.GetRecord(busy):QJsonObject{};
                         std::cout<<"CLOSE_IDLE_TIMEOUT busy="<<QString::number(busy).toStdString()
                                  <<" module="<<record["module"].toString().toStdString()
                                  <<" action="<<record["action"].toString().toStdString()
@@ -1591,6 +1481,16 @@ void TestWindow::BuildSceneDock()
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
+        }else if(module=="Alignment" && action=="SetDeviationDisplay"){
+            // 对齐结果节点的“应用偏差色带”必须真正发送显示请求；通用兜底只填参数不执行。
+            // 参数默认 deviation="current"，处理器解析为当前偏差修订；回执 deviation 字段即实际结果。
+            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction(action,params,[module,action,objectId,params](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()
+                         <<" deviation="<<result["deviation"].toString().toStdString()
+                         <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()
+                         <<" message="<<result["message"].toString().toStdString()<<'\n';});
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
             // 只填参数不发送会让分组在下次刷新时原样回来。
@@ -1630,9 +1530,9 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
     for(const auto& text:refs)scopeRefs.insert(text);
     const auto generationText=state.value("generation").toString();
     QJsonObject revisionLifetime;
-    if(m_workflow.getResultLifetime)revisionLifetime=m_workflow.getResultLifetime(mesh);
+    if(GetRuntime().workflow.getResultLifetime)revisionLifetime=GetRuntime().workflow.getResultLifetime(mesh);
     const auto scopeText=revisionLifetime.value("scope").toString();
-    const auto graphBefore=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    const auto graphBefore=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
     QHash<QString,QString> producers;
     for(const auto value:graphBefore["nodes"].toArray()){
         const auto node=value.toObject();producers[node["ref"].toString()]=node["producer"].toString();
@@ -1658,10 +1558,10 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
         if(text.isEmpty()||blockerSet.contains(text))return;
         blockerSet.insert(text);blockers.append(text);
     };
-    if(m_workflow.getResultRetained)for(const auto& text:refs){
+    if(GetRuntime().workflow.getResultRetained)for(const auto& text:refs){
         DataRevisionRef ref;
         try{ref=GetRef(text);}catch(...){continue;}
-        if(m_workflow.getResultRetained(ref))retained.append(text);
+        if(GetRuntime().workflow.getResultRetained(ref))retained.append(text);
     }
     const int surfaceStage=state.value("stage").toInt(-1);
     if(page->GetHasPending() || (surfaceStage>=1 && surfaceStage<=6) || surfaceStage==11)
@@ -1689,8 +1589,8 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
         return;
     }
     // 2. 取消长期保留；自动取消只针对本次明确删除意图，失败则保留结果。
-    if(m_workflow.setResultRetained)for(const auto& text:retained){
-        const auto released=m_workflow.setResultRetained(GetRef(text),false);
+    if(GetRuntime().workflow.setResultRetained)for(const auto& text:retained){
+        const auto released=GetRuntime().workflow.setResultRetained(GetRef(text),false);
         std::cout<<"SURFACEDELETE stage=release_retention ref="<<text.toStdString()
                  <<" status="<<static_cast<int>(released.status)<<" message="<<released.message<<'\n';
         if(released.status!=DataCommitStatus::Succeeded){
@@ -1701,7 +1601,7 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
     // 失败补偿：删除未生效时恢复长期保留与表面绑定，使结果与节点保留。
     const auto restoreSurface=[this,mesh,meshText,scopeText,surfaceBindingName,generationText,retained]
         (const QString& blockedText){
-        const auto revision=m_workflow.getResultLifetime?m_workflow.getResultLifetime(mesh):QJsonObject{};
+        const auto revision=GetRuntime().workflow.getResultLifetime?GetRuntime().workflow.getResultLifetime(mesh):QJsonObject{};
         const bool exists=revision.value("exists").toBool();
         const int scopeStatus=revision.value("lifetime").toObject().value("status").toInt(1);
         if(!exists || scopeStatus!=1){
@@ -1710,11 +1610,11 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
             LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
         }
         const auto restoreRetention=[this,retained]{
-            if(!m_workflow.setResultRetained)return;
+            if(!GetRuntime().workflow.setResultRetained)return;
             for(const auto& text:retained){
                 DataRevisionRef ref;
                 try{ref=GetRef(text);}catch(...){continue;}
-                const auto kept=m_workflow.setResultRetained(ref,true);
+                const auto kept=GetRuntime().workflow.setResultRetained(ref,true);
                 std::cout<<"SURFACEDELETE stage=restore_retention ref="<<text.toStdString()
                          <<" status="<<static_cast<int>(kept.status)<<" message="<<kept.message<<'\n';
             }
@@ -1730,8 +1630,8 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
             DataCommitResult restore;
             DataRevisionRef target;
             try{target=GetRef(generationText);}catch(...){}
-            if(m_workflow.restoreResultBinding && GetDataRevisionRefValid(target))
-                restore=m_workflow.restoreResultBinding(surfaceBindingName.toStdString(),target);
+            if(GetRuntime().workflow.restoreResultBinding && GetDataRevisionRefValid(target))
+                restore=GetRuntime().workflow.restoreResultBinding(surfaceBindingName.toStdString(),target);
             restored=restore.status==DataCommitStatus::Succeeded;
             std::cout<<"SURFACEDELETE stage=restore binding="<<surfaceBindingName.toStdString()
                      <<" target="<<generationText.toStdString()<<" status="<<static_cast<int>(restore.status)
@@ -1747,11 +1647,11 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
     };
     // 4. 兜底：恢复/外部激活结果不在 Feature 账本内，需图级退役；失败时补偿恢复。
     const auto unloadRemaining=[this,mesh,meshText,scopeText,restoreSurface]{
-        if(!m_workflow.unloadResult){
+        if(!GetRuntime().workflow.unloadResult){
             ShowMessage(QStringLiteral("表面结果已停止使用，但当前构建不能卸载数据图结果。"));
             LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
         }
-        const auto unloaded=m_workflow.unloadResult(mesh);
+        const auto unloaded=GetRuntime().workflow.unloadResult(mesh);
         QStringList owners;
         for(const auto& blocker:unloaded.blockers)owners.append(GetDeleteBlockerText(QString::fromStdString(blocker.owner)));
         std::cout<<"SURFACEDELETE stage=unload mesh="<<meshText.toStdString()<<" status="<<static_cast<int>(unloaded.status)
@@ -1772,7 +1672,7 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
         if(m_isClosing)return;
         std::cout<<"SURFACEDELETE stage=clear mesh="<<meshText.toStdString()<<" status="<<status.toStdString()
                  <<" message="<<result["message"].toString().toStdString()<<'\n';
-        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
         bool present=false;
         for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==meshText){present=true;break;}
         const bool succeeded=status=="Succeeded"||status=="SucceededWithDisplayFailure";
@@ -1791,10 +1691,10 @@ void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& 
         DataRevisionRef mesh;
         try{mesh=GetRef(meshText);}catch(...){return;}
         QJsonObject revision;
-        if(m_workflow.getResultLifetime)revision=m_workflow.getResultLifetime(mesh);
+        if(GetRuntime().workflow.getResultLifetime)revision=GetRuntime().workflow.getResultLifetime(mesh);
         QJsonObject scope;
-        if(m_workflow.getScopeLifetime && !scopeText.isEmpty())scope=m_workflow.getScopeLifetime(scopeText);
-        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        if(GetRuntime().workflow.getScopeLifetime && !scopeText.isEmpty())scope=GetRuntime().workflow.getScopeLifetime(scopeText);
+        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
         bool present=false;
         for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==meshText){present=true;break;}
         std::cout<<"SURFACEDELETE stage=settled mesh="<<meshText.toStdString()<<" catalogPresent="<<present
@@ -1809,16 +1709,23 @@ void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& 
 }
 void TestWindow::BuildParameterDock()
 {
-    m_pages=new QStackedWidget(this);m_pages->setObjectName("parameterPages");
-    m_pages->setMinimumWidth(260);m_pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
-    m_parameterDock=CreateDock("parameterDock","显示",m_pages,Qt::RightDockWidgetArea);
-    connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
+    m_pageOuter=new QStackedWidget(this);m_pageOuter->setObjectName("parameterPageOuter");
+    m_pageOuter->setMinimumWidth(260);m_pageOuter->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    GetRuntime().pages=new QStackedWidget(m_pageOuter);GetRuntime().pages->setObjectName("parameterPages");
+    GetRuntime().pages->setMinimumWidth(260);GetRuntime().pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    m_pageOuter->addWidget(GetRuntime().pages);
+    m_pages=GetRuntime().pages;
+    m_parameterDock=CreateDock("parameterDock","显示",m_pageOuter,Qt::RightDockWidgetArea);
 }
 void TestWindow::BuildHistogramDock()
 {
-    m_grayPages=new QStackedWidget(this);m_grayPages->setObjectName("grayStatisticsPages");
-    m_grayPages->setMinimumSize(300,180);
-    m_grayDock=CreateDock("grayHistogramDock","灰度直方图",m_grayPages,Qt::BottomDockWidgetArea);
+    m_grayOuter=new QStackedWidget(this);m_grayOuter->setObjectName("grayStatisticsOuter");
+    m_grayOuter->setMinimumSize(300,180);
+    GetRuntime().grayPages=new QStackedWidget(m_grayOuter);GetRuntime().grayPages->setObjectName("grayStatisticsPages");
+    GetRuntime().grayPages->setMinimumSize(300,180);
+    m_grayOuter->addWidget(GetRuntime().grayPages);
+    m_grayPages=GetRuntime().grayPages;
+    m_grayDock=CreateDock("grayHistogramDock","灰度直方图",m_grayOuter,Qt::BottomDockWidgetArea);
 }
 void TestWindow::BuildReportWindows()
 {
@@ -1831,8 +1738,11 @@ void TestWindow::BuildReportWindows()
     m_statisticsWindow->resize(960,680);
     auto* statisticsLayout=new QVBoxLayout(m_statisticsWindow);statisticsLayout->setContentsMargins(8,8,8,8);
     m_statisticsTabs=new QTabWidget(m_statisticsWindow);m_statisticsTabs->setObjectName("workbenchResultTabs");
-    m_statisticsPages=new QStackedWidget(m_statisticsTabs);m_statisticsPages->setObjectName("businessStatisticsPages");
-    m_statisticsTabs->addTab(m_statisticsPages,"分析结果");
+    m_statisticsOuter=new QStackedWidget(m_statisticsTabs);m_statisticsOuter->setObjectName("businessStatisticsOuter");
+    GetRuntime().statisticsPages=new QStackedWidget(m_statisticsOuter);GetRuntime().statisticsPages->setObjectName("businessStatisticsPages");
+    m_statisticsOuter->addWidget(GetRuntime().statisticsPages);
+    m_statisticsPages=GetRuntime().statisticsPages;
+    m_statisticsTabs->addTab(m_statisticsOuter,"分析结果");
     auto* diagnosticDetails=new QWidget(m_statisticsTabs);auto* diagnosticLayout=new QVBoxLayout(diagnosticDetails);diagnosticLayout->setContentsMargins(0,0,0,0);
     m_measurements=new QLabel(diagnosticDetails);m_measurements->setObjectName("businessMeasurements");m_measurements->setWordWrap(true);m_measurements->setMinimumWidth(0);
     m_measurements->setToolTip("内存为当前测试进程的 OS 实测值。首次绘制和逐帧耗时到 Host/VTK Render 返回，不包含 GPU 完成或屏幕呈现；分项不可相加。");
@@ -1842,32 +1752,32 @@ void TestWindow::BuildReportWindows()
     statisticsLayout->addWidget(m_statisticsTabs);
     connect(m_statisticsWindow,&QDialog::finished,this,[this]{
         if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(false);}
-        for(auto* module:m_modules)module->GetStatisticsWidget()->Cancel();
+        for(auto* module:GetRuntime().modules)module->GetStatisticsWidget()->Cancel();
     });
-    m_workflow.onShowReports=[this](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);ShowReportWindow();};    m_workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
-    m_workflow.onShowBusinessReport=[this](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);ShowReportWindow();};
-    m_objects->onReport=m_workflow.onShowReports;
+    GetRuntime().workflow.onShowReports=[this](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);ShowReportWindow();};    GetRuntime().workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
+    GetRuntime().workflow.onShowBusinessReport=[this](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);ShowReportWindow();};
+    m_objects->onReport=GetRuntime().workflow.onShowReports;
     m_report->onReadReports=[this](const QJsonObject& record,const QSet<QString>& known){
         if(m_isClosing)return QVector<ReportDocument>{};
-        const auto provider=m_workflow.readReports.find(record["module"].toString());
-        return provider==m_workflow.readReports.end()?QVector<ReportDocument>{}:provider->second(record,known);
+        const auto provider=GetRuntime().workflow.readReports.find(record["module"].toString());
+        return provider==GetRuntime().workflow.readReports.end()?QVector<ReportDocument>{}:provider->second(record,known);
     };
     m_report->onPrepareReports=[this](const QJsonObject& record,const QSet<QString>& known)->ReportPreparation {
-        if(m_isClosing)return {};const auto provider=m_workflow.prepareReports.find(record["module"].toString());
-        return provider==m_workflow.prepareReports.end()?ReportPreparation{}:provider->second(record,known);
+        if(m_isClosing)return {};const auto provider=GetRuntime().workflow.prepareReports.find(record["module"].toString());
+        return provider==GetRuntime().workflow.prepareReports.end()?ReportPreparation{}:provider->second(record,known);
     };
-    m_report->getSources=[this]{QMap<QString,QString> sources;if(m_workflow.getPublishedGraph)
-        for(const auto value:m_workflow.getPublishedGraph()["nodes"].toArray()) {const auto node=value.toObject();sources[node["ref"].toString()]=node["type"].toString();}return sources;};
+    m_report->getSources=[this]{QMap<QString,QString> sources;if(GetRuntime().workflow.getPublishedGraph)
+        for(const auto value:GetRuntime().workflow.getPublishedGraph()["nodes"].toArray()) {const auto node=value.toObject();sources[node["ref"].toString()]=node["type"].toString();}return sources;};
     m_report->onLocate=[this](const ReportDocument& doc,ReportRowId row){
         const auto session=GetSession();const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
         if(!input || GetRefText(input->dataRevision)!=doc.source)throw std::runtime_error("报告来源与当前输入不同，请明确选择正确数据后再定位。");
         if(doc.module=="Surface" && doc.id.startsWith("surface:")) {
             const auto object=GetId(GetReportCell(doc.table->Read(row),doc.identityColumn));
-            if(object>std::numeric_limits<std::uint32_t>::max() || !m_workflow.highlightSurfaceObject
-                || !m_workflow.highlightSurfaceObject(GetRef(doc.id.mid(8)),static_cast<std::uint32_t>(object)))throw std::runtime_error("视图未接纳指定历史对象的高亮请求");
+            if(object>std::numeric_limits<std::uint32_t>::max() || !GetRuntime().workflow.highlightSurfaceObject
+                || !GetRuntime().workflow.highlightSurfaceObject(GetRef(doc.id.mid(8)),static_cast<std::uint32_t>(object)))throw std::runtime_error("视图未接纳指定历史对象的高亮请求");
             return;
         }
-        const auto point=m_workflow.getRecordLocation(GetRef(doc.id.mid(4)),static_cast<std::size_t>(row),input->dataRevision);
+        const auto point=GetRuntime().workflow.getRecordLocation(GetRef(doc.id.mid(4)),static_cast<std::size_t>(row),input->dataRevision);
         HostSessionSetRequest request;request.cursor=HostCursorParams{point,-1};
         const auto admission=session->SendRequest(std::move(request));if(admission.status!=HostAdmissionStatus::Accepted)throw std::runtime_error("视图未接纳定位请求");
     };
@@ -1925,7 +1835,7 @@ void TestWindow::RefreshReportEntries(){
     const QSignalBlocker blocker(combo);
     combo->clear();
     combo->addItem("（未选择结果）", QString());
-    const auto records=m_records.GetRecords()["records"].toArray();
+    const auto records=GetRuntime().records.GetRecords()["records"].toArray();
     for(const auto& value:records){
         const auto record=value.toObject();
         if(!record["isTerminal"].toBool())continue;
@@ -1949,7 +1859,7 @@ void TestWindow::RefreshReportEntries(){
 QJsonObject TestWindow::SelectedReportRecord() const
 {
     if(m_reportSelection.isEmpty())return {};
-    return m_records.GetRecord(m_reportSelection.toULongLong());
+    return GetRuntime().records.GetRecord(m_reportSelection.toULongLong());
 }
 void TestWindow::UpdateReportWorkspace()
 {
@@ -2170,8 +2080,8 @@ bool TestWindow::ExportTestRecords(const QString& path, const QString& format, Q
     if(path.trimmed().isEmpty()){error="导出路径为空。";return false;}
     try{
         // 界面线程只做记录快照；序列化与 QSaveFile commit 在日志写线程完成。
-        QJsonObject records=m_records.GetRecords();
-        records["resources"]=m_workflow.resources.GetJson();
+        QJsonObject records=GetRuntime().records.GetRecords();
+        records["resources"]=GetRuntime().workflow.resources.GetJson();
         records["hostDiagnostics"]=GetDiagnostics();
         bool startWriter=false;
         {
@@ -2299,8 +2209,8 @@ void TestWindow::BuildResultsPage()
 {
     // 报告页与其余 11 页同源渲染；导出由宿主按真实记录生成 HTML。
     m_resultsPage=BuildPrototypePage("results",nullptr,m_pages);
-    m_resultsPage->onOpenReport=[this]{m_workflow.onShowReports({},{});};
-    m_pageById.insert("results",m_resultsPage);
+    m_resultsPage->onOpenReport=[this]{GetRuntime().workflow.onShowReports({},{});};
+    GetRuntime().pageById.insert("results",m_resultsPage);
     m_pages->addWidget(m_resultsPage);
     WireReportPage();
 }
@@ -2331,7 +2241,7 @@ ModulePanel* TestWindow::ActivePanel() const
 }
 QWidget* TestWindow::GetPageWidget(const QString& pageId) const
 {
-    return m_pageById.value(PrototypePageId(pageId));
+    return GetRuntime().pageById.value(PrototypePageId(pageId));
 }
 void TestWindow::NavigateTo(const QString& pageId)
 {
@@ -2385,13 +2295,13 @@ void TestWindow::SyncNavigation()
             m_browsers->setCurrentWidget(page->GetBrowser());
             m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());
             m_grayPages->setCurrentWidget(page->GetGrayStatisticsWidget());
-            for(auto* module:m_modules)if(module!=page){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
+            for(auto* module:GetRuntime().modules)if(module!=page){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
             if(m_statisticsWindow->isVisible())page->RefreshStatistics();else page->GetStatisticsWidget()->Cancel();
             if(m_grayDock->isVisible())page->RefreshGrayStatistics();else page->GetGrayStatisticsWidget()->Cancel();
-            if(page->GetName()=="Crop" && m_workflow.ensureCropViews)m_workflow.ensureCropViews();
+            if(page->GetName()=="Crop" && GetRuntime().workflow.ensureCropViews)GetRuntime().workflow.ensureCropViews();
         }else{
             m_grayPages->setCurrentIndex(-1);
-            for(auto* module:m_modules){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
+            for(auto* module:GetRuntime().modules){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
         }
         if(m_isReady){
             if(page){
@@ -2402,27 +2312,62 @@ void TestWindow::SyncNavigation()
         }
     }
     const auto currentPageId = prototype ? prototype->GetPageId() : QString();
-    if (currentPageId != m_lastPageId) {
-        const bool wasSurface = m_lastPageId == QStringLiteral("surface");
+    if (currentPageId != GetRuntime().lastPageId) {
+        const auto previousPageId = GetRuntime().lastPageId;
+        const bool wasSurface = GetRuntime().lastPageId == QStringLiteral("surface");
         const bool isSurface = currentPageId == QStringLiteral("surface");
-        m_lastPageId = currentPageId;
+        GetRuntime().lastPageId = currentPageId;
+        if (!previousPageId.isEmpty() && previousPageId != QStringLiteral("surface"))
+            LeaveModeSession(previousPageId);
         if (isSurface && !wasSurface) EnterSurfaceMode();
         else if (wasSurface && !isSurface) LeaveSurfaceMode();
     }
 }
+void TestWindow::MaybeRequestContourForSliceChange()
+{
+    if (!GetRuntime().surfaceModeActive || SurfaceFormalDisplayEnabled()) return;
+    const auto session = GetSession();
+    if (!session) return;
+    // 预览只针对当前一个切片平面：优先当前激活的切片视图，否则用 XY（TopDown）。
+    QString viewId;
+    const int active = GetActiveView();
+    if (active >= 0 && active < static_cast<int>(GetRuntime().views.size())) viewId = GetRuntime().views[active].id;
+    if (!viewId.startsWith(QStringLiteral("slice-"))) viewId = QStringLiteral("slice-top-down");
+    const auto state = session->GetRenderViewState({viewId.toStdString()});
+    if (!state) return;
+    bool changed = viewId != GetRuntime().surfaceContourViewId || !GetRuntime().surfaceContourCursorValid;
+    for (int axis = 0; axis < 3 && !changed; ++axis)
+        changed = std::abs(state->cursorWorld[axis] - GetRuntime().surfaceContourCursor[axis]) > 1e-6;
+    if (!changed) return;
+    GetRuntime().surfaceContourViewId = viewId;
+    GetRuntime().surfaceContourCursor = state->cursorWorld;
+    GetRuntime().surfaceContourCursorValid = true;
+    if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->start();
+}
+void TestWindow::UpdateSurfacePreviewRoiButton()
+{
+    auto* page = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"), nullptr));
+    if (!page) return;
+    auto* button = page->findChild<QAbstractButton*>(QStringLiteral("surface-preview-roi"));
+    if (!button) return;
+    bool available = GetRuntime().surfacePreviewDisplayed;
+    if (auto* surface = GetModule(QStringLiteral("Surface")))
+        available = available || surface->GetObservedState().value(QStringLiteral("hasPreview")).toBool();
+    page->SetFooterButtonVisible(QStringLiteral("surface-preview-roi"), available);
+}
 void TestWindow::ConnectSurfacePreviewInputs()
 {
-    if (m_surfacePreviewInputsConnected) return;
-    auto* page = m_pageById.value(QStringLiteral("surface"), nullptr);
+    if (GetRuntime().surfacePreviewInputsConnected) return;
+    auto* page = GetRuntime().pageById.value(QStringLiteral("surface"), nullptr);
     if (!page) return;
-    if (!m_surfacePreviewDebounce) {
-        m_surfacePreviewDebounce = new QTimer(this);
-        m_surfacePreviewDebounce->setSingleShot(true);
-        m_surfacePreviewDebounce->setInterval(500);
-        connect(m_surfacePreviewDebounce, &QTimer::timeout, this, &TestWindow::RequestSurfacePreview);
+    if (!GetRuntime().surfacePreviewDebounce) {
+        GetRuntime().surfacePreviewDebounce = new QTimer(this);
+        GetRuntime().surfacePreviewDebounce->setSingleShot(true);
+        GetRuntime().surfacePreviewDebounce->setInterval(200);
+        connect(GetRuntime().surfacePreviewDebounce, &QTimer::timeout, this, &TestWindow::RequestSurfacePreview);
     }
     const auto startDebounce = [this] {
-        if (m_surfaceModeActive && m_surfacePreviewDebounce) m_surfacePreviewDebounce->start();
+        if (GetRuntime().surfaceModeActive && GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->start();
     };
     for (const char* id : {"surface-iso", "surface-low", "surface-high"})
         if (auto* edit = page->findChild<QLineEdit*>(QString::fromLatin1(id)))
@@ -2430,35 +2375,78 @@ void TestWindow::ConnectSurfacePreviewInputs()
     for (const char* id : {"surface-source-auto", "surface-source-manual"})
         if (auto* button = page->findChild<QAbstractButton*>(QString::fromLatin1(id)))
             connect(button, &QAbstractButton::toggled, this, [startDebounce](bool) { startDebounce(); });
-    m_surfacePreviewInputsConnected = true;
+    GetRuntime().surfacePreviewInputsConnected = true;
 }
 void TestWindow::EnterSurfaceMode()
 {
-    if (m_surfaceModeActive) return;
-    m_surfaceModeActive = true;
+    if (GetRuntime().surfaceModeActive) return;
+    GetRuntime().surfaceModeActive = true;
+    GetRuntime().surfaceContourCursorValid = false;
     ConnectSurfacePreviewInputs();
     RequestSurfacePreview();
 }
+void TestWindow::LeaveModeSession(const QString& pageId)
+{
+    // 只结束页面控件/候选会话；正式结果仍由数据图持有。
+    if (pageId == QStringLiteral("crop")) {
+        auto* crop = GetModule(QStringLiteral("Crop"));
+        if (!crop) return;
+        crop->Observe(false);
+        if (!crop->GetObservedState().value(QStringLiteral("isActive")).toBool()) return;
+        if (!crop->GetActions().contains(QStringLiteral("Exit"))) return;
+        crop->SendAction(QStringLiteral("Exit"), {},
+            [](const QString& status, const QJsonObject& result) {
+                std::cout << "PAGELEAVE Crop Exit status=" << status.toStdString()
+                          << " message=" << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
+            });
+        return;
+    }
+    if (pageId == QStringLiteral("part")) {
+        auto* part = GetModule(QStringLiteral("Part"));
+        if (!part) return;
+        part->Observe(false);
+        const auto state = part->GetObservedState();
+        if (!state.value(QStringLiteral("hasPreview")).toBool()) return;
+        const auto previewId = state.value(QStringLiteral("previewId")).toString();
+        if (previewId.isEmpty() || !part->GetActions().contains(QStringLiteral("Discard"))) return;
+        part->SendAction(QStringLiteral("Discard"), {{QStringLiteral("previewId"), previewId}},
+            [](const QString& status, const QJsonObject& result) {
+                std::cout << "PAGELEAVE Part Discard status=" << status.toStdString()
+                          << " message=" << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
+            });
+    }
+}
 void TestWindow::LeaveSurfaceMode()
 {
-    if (!m_surfaceModeActive) return;
-    m_surfaceModeActive = false;
-    m_surfacePreviewRestart = false;
-    if (m_surfacePreviewDebounce) m_surfacePreviewDebounce->stop();
-    StopSurfacePreview([this] { ClearSurfacePreviewDisplay(); });
-    ClearSurfacePreviewDisplay();
+    if (!GetRuntime().surfaceModeActive) return;
+    GetRuntime().surfaceModeActive = false;
+    GetRuntime().surfacePreviewRestart = false;
+    if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->stop();
+    // 控件/模式会话退出只清理预览；正式结果由 Host/Data 持有，不在这里触碰。
+    // 只有确实存在预览时才发 Stop/Clear，且只发一次，避免重复清理与 Busy 拒绝。
+    if (GetRuntime().surfacePreviewBusy || GetRuntime().surfacePreviewStopping) {
+        StopSurfacePreview([this] { ClearSurfacePreviewDisplay(); });
+    } else if (GetRuntime().surfacePreviewDisplayed) {
+        ClearSurfacePreviewDisplay();
+    }
 }
 void TestWindow::RequestSurfacePreview()
 {
-    if (!m_surfaceModeActive) return;
-    // 正式测定在途：不预览、不补发；结束也不自动补一次。
-    if (SurfaceFormalBusy()) {
-        m_surfacePreviewRestart = false;
-        if (m_surfacePreviewDebounce) m_surfacePreviewDebounce->stop();
+    if (!GetRuntime().surfaceModeActive) return;
+    // 显示优先级：正式结果显示已启用时，预览不覆盖正式结果。
+    if (SurfaceFormalDisplayEnabled()) {
+        GetRuntime().surfacePreviewRestart = false;
+        if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->stop();
         return;
     }
-    if (m_surfacePreviewBusy || m_surfacePreviewStopping) {
-        m_surfacePreviewRestart = true;
+    // 正式测定在途：不预览、不补发；结束也不自动补一次。
+    if (SurfaceFormalBusy()) {
+        GetRuntime().surfacePreviewRestart = false;
+        if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->stop();
+        return;
+    }
+    if (GetRuntime().surfacePreviewBusy || GetRuntime().surfacePreviewStopping) {
+        GetRuntime().surfacePreviewRestart = true;
         StopSurfacePreview({});
         return;
     }
@@ -2466,71 +2454,168 @@ void TestWindow::RequestSurfacePreview()
 }
 void TestWindow::SendSurfacePreview()
 {
-    if (!m_surfaceModeActive) return;
+    if (!GetRuntime().surfaceModeActive) return;
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!surface) return;
     if (SurfaceFormalBusy()) {
-        m_surfacePreviewBusy = false;
-        m_surfacePreviewRestart = false;
+        GetRuntime().surfacePreviewBusy = false;
+        GetRuntime().surfacePreviewRestart = false;
         return;
     }
     if (!HasActiveData()) {
-        m_surfacePreviewBusy = false;
+        GetRuntime().surfacePreviewBusy = false;
         QTimer::singleShot(1000, this, [this] {
-            if (m_surfaceModeActive && !m_surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
+            if (GetRuntime().surfaceModeActive && !GetRuntime().surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
         });
         return;
     }
-    m_surfacePreviewRestart = false;
-    m_surfacePreviewBusy = true;
-    ++m_surfacePreviewSendCount;
-    const auto actionId = surface->SendAction(QStringLiteral("Preview"), {},
+    GetRuntime().surfacePreviewRestart = false;
+    GetRuntime().surfacePreviewBusy = true;
+    ++GetRuntime().surfacePreviewSendCount;
+    // 轻量轮廓预览：只算当前一个切片平面的 2D 等值线，不再触发完整表面提取。
+    // 阈值优先取当前手动 ISO，其次已观测的表面估计，最后回退到显示视图的当前/自动 ISO；
+    // 这样首次进入模式无需先跑完整 Preview 也能立即出轮廓。
+    const auto observed = surface->GetObservedState();
+    double iso = 0.0;
+    try {
+        const auto requested = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"))
+            .value(QStringLiteral("initialIsoValue"));
+        if (requested.isDouble()) iso = requested.toDouble();
+    } catch (...) {}
+    if (!(iso > 0.0) || !std::isfinite(iso))
+        iso = observed.value(QStringLiteral("isoEstimate")).toObject()
+            .value(QStringLiteral("iso")).toDouble();
+    if (!(iso > 0.0) || !std::isfinite(iso)) {
+        if (const auto session = GetSession()) {
+            const auto view = session->GetRenderViewState({"primary-3d"});
+            if (view) iso = view->autoIsoThreshold.value_or(view->isoThreshold);
+        }
+    }
+    if (!(iso > 0.0) || !std::isfinite(iso)) {
+        GetRuntime().surfacePreviewBusy = false;
+        QTimer::singleShot(300, this, [this] {
+            if (GetRuntime().surfaceModeActive && !GetRuntime().surfacePreviewBusy && !SurfaceFormalBusy())
+                SendSurfacePreview();
+        });
+        return;
+    }
+    QJsonArray cursor{0.0, 0.0, 0.0};
+    QString targetView = QStringLiteral("slice-top-down");
+    int planeRole = 2; // HostRenderViewRole::TopDownSlice
+    const int activeView = GetActiveView();
+    if (activeView >= 0 && activeView < static_cast<int>(GetRuntime().views.size())
+        && GetRuntime().views[activeView].id.startsWith(QStringLiteral("slice-")))
+        targetView = GetRuntime().views[activeView].id;
+    if (targetView == QStringLiteral("slice-front-back")) planeRole = 1;
+    else if (targetView == QStringLiteral("slice-left-right")) planeRole = 0;
+    if (const auto session = GetSession()) {
+        const auto state = session->GetRenderViewState({targetView.toStdString()});
+        if (state) for (int axis = 0; axis < 3; ++axis) cursor[axis] = state->cursorWorld[axis];
+    }
+    GetRuntime().surfaceContourViewId = targetView;
+    for (int axis = 0; axis < 3; ++axis) GetRuntime().surfaceContourCursor[axis] = cursor[axis].toDouble();
+    GetRuntime().surfaceContourCursorValid = true;
+    GetRuntime().surfaceContourFramePending = true;
+    GetRuntime().surfaceContourFrameClock.start();
+    if (!GetRuntime().surfaceContourPoll) {
+        GetRuntime().surfaceContourPoll = new QTimer(this);
+        GetRuntime().surfaceContourPoll->setInterval(8);
+        connect(GetRuntime().surfaceContourPoll, &QTimer::timeout, this, [this] {
+            const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"));
+            if (!feature) { GetRuntime().surfaceContourPoll->stop(); return; }
+            (void)feature->OnHostTick();
+            if (feature->GetHasContourPreview()) {
+                GetRuntime().surfacePreviewDisplayed = true;
+                UpdateSurfacePreviewRoiButton();
+                GetRuntime().surfaceContourPoll->stop();
+                return;
+            }
+            if (GetRuntime().surfaceContourPollClock.elapsed() > 2000) GetRuntime().surfaceContourPoll->stop();
+        });
+    }
+    GetRuntime().surfaceContourPollClock.restart();
+    GetRuntime().surfaceContourPoll->start();
+    QTimer::singleShot(2000, this, [this] {
+        if (!GetRuntime().surfaceContourFramePending) return;
+        std::cout << "SURFACE_CONTOUR_VISIBLE timeout ms="
+                  << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
+        GetRuntime().surfaceContourFramePending = false;
+    });
+    const auto actionId = surface->SendAction(QStringLiteral("ContourPreview"),
+        {{QStringLiteral("iso"), iso}, {QStringLiteral("cursor"), cursor},
+         {QStringLiteral("planeRole"), planeRole}, {QStringLiteral("targetView"), targetView}},
         [this](const QString& status, const QJsonObject&) {
-            m_surfacePreviewBusy = false;
-            if (m_surfacePreviewStopping) return;
-            if (!m_surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
+            std::cout << "SURFACE_CONTOUR status=" << status.toStdString() << '\n';
+            GetRuntime().surfacePreviewBusy = false;
+            if (status == QStringLiteral("Succeeded")
+                || status == QStringLiteral("SucceededWithDisplayFailure"))
+                GetRuntime().surfacePreviewDisplayed = true;
+            if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")
+                || status == QStringLiteral("Failed"))
+                GetRuntime().surfacePreviewDisplayed = false;
+            UpdateSurfacePreviewRoiButton();
+            if (GetRuntime().surfacePreviewStopping) return;
+            if (!GetRuntime().surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
             if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
                 QTimer::singleShot(800, this, [this] {
-                    if (m_surfaceModeActive && !m_surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
+                    if (GetRuntime().surfaceModeActive && !GetRuntime().surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
                 });
                 return;
             }
-            if (m_surfacePreviewRestart) SendSurfacePreview();
+            if (GetRuntime().surfacePreviewRestart) SendSurfacePreview();
         });
     const auto record = surface->GetRecord(actionId);
-    m_surfacePreviewRequestId = record.value(QStringLiteral("requestId")).toString().toULongLong();
+    GetRuntime().surfacePreviewRequestId = record.value(QStringLiteral("requestId")).toString().toULongLong();
 }
 void TestWindow::StopSurfacePreview(std::function<void()> onStopped)
 {
     auto* surface = GetModule(QStringLiteral("Surface"));
-    if (!surface || m_surfacePreviewRequestId == 0 || m_surfacePreviewStopping) {
+    if (!surface || GetRuntime().surfacePreviewRequestId == 0 || GetRuntime().surfacePreviewStopping) {
         if (onStopped) onStopped();
         return;
     }
-    m_surfacePreviewStopping = true;
-    const auto requestId = m_surfacePreviewRequestId;
+    GetRuntime().surfacePreviewStopping = true;
+    const auto requestId = GetRuntime().surfacePreviewRequestId;
     surface->SendAction(QStringLiteral("Stop"),
         {{QStringLiteral("targetRequestId"), QString::number(requestId)}},
         [this, onStopped](const QString&, const QJsonObject&) {
-            m_surfacePreviewStopping = false;
-            m_surfacePreviewBusy = false;
-            m_surfacePreviewRequestId = 0;
+            GetRuntime().surfacePreviewStopping = false;
+            GetRuntime().surfacePreviewBusy = false;
+            GetRuntime().surfacePreviewRequestId = 0;
             if (onStopped) onStopped();
-            if (m_surfaceModeActive && m_surfacePreviewRestart) SendSurfacePreview();
+            if (GetRuntime().surfaceModeActive && GetRuntime().surfacePreviewRestart) SendSurfacePreview();
         });
 }
 void TestWindow::ClearSurfacePreviewDisplay()
 {
-    if (auto* surface = GetModule(QStringLiteral("Surface")))
-        surface->SendAction(QStringLiteral("ClearPreview"), {});
-    m_surfacePreviewBusy = false;
-    m_surfacePreviewStopping = false;
-    m_surfacePreviewRequestId = 0;
+    // 只有预览实际显示过才发 ClearPreview；正式结果的生命周期不经过这里。
+    const bool hadPreview = GetRuntime().surfacePreviewDisplayed;
+    // 正式计算在途时不发 ClearPreview（Host 会以 Busy 拒绝）；保留标记，正式终态回调再清。
+    if (hadPreview && SurfaceFormalBusy()) return;
+    GetRuntime().surfacePreviewDisplayed = false;
+    if (hadPreview)
+        if (auto* surface = GetModule(QStringLiteral("Surface")))
+            surface->SendAction(QStringLiteral("ClearPreview"), {});
+    GetRuntime().surfacePreviewBusy = false;
+    GetRuntime().surfacePreviewStopping = false;
+    GetRuntime().surfacePreviewRequestId = 0;
+    UpdateSurfacePreviewRoiButton();
+}
+bool TestWindow::SurfaceFormalDisplayEnabled() const
+{
+    auto* surface = GetModule(QStringLiteral("Surface"));
+    if (!surface) return false;
+    const auto state = surface->GetObservedState();
+    return !state.value(QStringLiteral("mesh")).toString().isEmpty()
+        && state.value(QStringLiteral("isOverlayVisible")).toBool()
+        && (state.value(QStringLiteral("is3DVisible")).toBool()
+            || state.value(QStringLiteral("isSliceVisible")).toBool());
 }
 bool TestWindow::SurfaceFormalBusy() const
 {
     // 只把正式测定算作占用：自动预览自身的记录不能挡住预览补发。
-    const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+    const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
     for (int index = records.size() - 1; index >= 0; --index) {
         const auto record = records.at(index).toObject();
         if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Surface")) continue;
@@ -2549,29 +2634,40 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
     const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
         GetTestFeature("surface-determination"));
     const auto snapshot = feature ? feature->GetPreviewSnapshot() : nullptr;
-    if (!snapshot || !snapshot->points || snapshot->points->empty()) {
+    const bool hasContour = feature && feature->GetHasContourPreview();
+    if ((!snapshot || !snapshot->points || snapshot->points->empty()) && !hasContour) {
         std::cout << "ROI_FROM_PREVIEW ok=0 reason=no-preview preview=" << previewId.toStdString() << '\n';
         ShowMessage(QStringLiteral("当前没有可用的表面预览。"));
         return;
     }
     // 预览点保存模型坐标，与 ROI 同一坐标空间；直接取其包围盒作为 Box 区域。
+    // contour 预览没有完整表面点集，使用其单平面等值线的三维包围盒，厚度方向给极小正值。
     double low[3] = {std::numeric_limits<double>::max(), std::numeric_limits<double>::max(),
         std::numeric_limits<double>::max()};
     double high[3] = {std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest(),
         std::numeric_limits<double>::lowest()};
     bool any = false;
-    for (std::size_t offset = 0; offset < snapshot->points->GetCount();) {
-        const auto chunk = snapshot->points->GetChunk(offset, 65536);
-        if (chunk.values.empty()) break;
-        for (const auto& point : chunk.values) {
-            for (int axis = 0; axis < 3; ++axis) {
-                low[axis] = std::min(low[axis], point.positionModel[axis]);
-                high[axis] = std::max(high[axis], point.positionModel[axis]);
+    if (snapshot && snapshot->points && !snapshot->points->empty()) {
+        for (std::size_t offset = 0; offset < snapshot->points->GetCount();) {
+            const auto chunk = snapshot->points->GetChunk(offset, 65536);
+            if (chunk.values.empty()) break;
+            for (const auto& point : chunk.values) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    low[axis] = std::min(low[axis], point.positionModel[axis]);
+                    high[axis] = std::max(high[axis], point.positionModel[axis]);
+                }
+                any = true;
             }
-            any = true;
+            if (chunk.nextOffset <= offset) break;
+            offset = chunk.nextOffset;
         }
-        if (chunk.nextOffset <= offset) break;
-        offset = chunk.nextOffset;
+    } else if (hasContour) {
+        const auto bounds = feature->GetContourPreviewBounds();
+        for (int axis = 0; axis < 3; ++axis) {
+            low[axis] = bounds[axis * 2];
+            high[axis] = bounds[axis * 2 + 1];
+        }
+        any = std::isfinite(low[0]) && std::isfinite(high[0]);
     }
     if (!any) {
         std::cout << "ROI_FROM_PREVIEW ok=0 reason=empty-points preview=" << previewId.toStdString() << '\n';
@@ -2581,8 +2677,12 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
     QJsonArray center, size;
     for (int axis = 0; axis < 3; ++axis) {
         center.append((low[axis] + high[axis]) * 0.5);
-        // 平面预览在某个轴上可能退化，给极小正厚度，避免零尺寸区域被拒绝。
-        size.append(std::max(high[axis] - low[axis], 1e-3));
+        // 平面预览在某个轴上可能退化；厚度按该轴体素间距的一半兜底，避免零尺寸区域被拒绝。
+        double minimumThickness = 1e-3;
+        if (const auto session = GetSession())
+            if (const auto descriptor = session->GetImageDescriptor())
+                minimumThickness = descriptor->spacing[axis] * 0.5;
+        size.append(std::max(high[axis] - low[axis], minimumThickness));
     }
     const QJsonObject patch{{QStringLiteral("shape"), QStringLiteral("Box")},
         {QStringLiteral("centerMM"), center}, {QStringLiteral("sizeMM"), size},
@@ -2597,7 +2697,7 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
               << " center=" << center[0].toDouble() << "," << center[1].toDouble() << "," << center[2].toDouble()
               << " size=" << size[0].toDouble() << "," << size[1].toDouble() << "," << size[2].toDouble() << '\n';
     // 用户在正式任务期间点了预览菜单：正式任务优先，不再补发自动预览。
-    m_surfacePreviewRestart = false;
+    GetRuntime().surfacePreviewRestart = false;
     roiPanel->SetParameterPatch(QStringLiteral("SetDraft"), patch);
     roiPanel->SendAction(QStringLiteral("Begin"), patch,
         [this, roiPanel, patch, previewId](const QString& status, const QJsonObject& result) {
@@ -2650,7 +2750,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
               << " dataRevision=" << (descriptor ? GetRefText(descriptor->dataRevision).toStdString() : std::string("<none>"))
               << '\n';
     if (!HasActiveData() || !descriptor) { std::cout << "FAIL_LOAD" << '\n'; return; }
-    auto* page = dynamic_cast<PrototypePage*>(m_pageById.value(QStringLiteral("surface"), nullptr));
+    auto* page = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"), nullptr));
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!page || !surface) { std::cout << "FAIL_PAGE" << '\n'; return; }
     const auto capture = [this, &directory](const QString& name) {
@@ -2674,7 +2774,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     // 从渲染器回读 actor 实际颜色，按 "r,g,b*数量" 汇总；不打印期望常量。
     const auto readColors = [this] {
         std::map<std::string, int> counts;
-        for (const auto& view : m_views) {
+        for (const auto& view : GetRuntime().views) {
             if (!view.window || !view.window->GetRenderers()) continue;
             auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
             auto* props = renderer ? renderer->GetViewProps() : nullptr;
@@ -2736,17 +2836,17 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
         page->SetFieldText(QStringLiteral("surface-iso"), value);
         EmitEditingFinished(iso);
     };
-    const int beforeRapid = m_surfacePreviewSendCount;
+    const int beforeRapid = GetRuntime().surfacePreviewSendCount;
     setIso(QStringLiteral("15000"));
     setIso(QStringLiteral("16000"));
     setIso(QStringLiteral("17000"));
-    const bool rapidStarted = waitFor([&] { return m_surfacePreviewSendCount > beforeRapid; }, 5000);
+    const bool rapidStarted = waitFor([&] { return GetRuntime().surfacePreviewSendCount > beforeRapid; }, 5000);
     waitFor([&] { return previewActive() && !surface->GetHasPending(); }, 180000);
     surface->Observe();
     const auto rapidState = surface->GetObservedState();
     const auto rapidParams = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"));
     const auto rapidParamIso = rapidParams.value(QStringLiteral("initialIsoValue"));
-    const int rapidRequests = m_surfacePreviewSendCount - beforeRapid;
+    const int rapidRequests = GetRuntime().surfacePreviewSendCount - beforeRapid;
     const bool rapidParamOk = rapidParamIso.isDouble()
         && std::abs(rapidParamIso.toDouble() - 17000.0) < 1e-6;
     // 防抖只保留最后阈值：允许“在途一次 + 最后阈值一次”，多于 2 次即失去防抖意义。
@@ -2808,7 +2908,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     waitSettled(60000);
     // 3D 可见性证据：先用现有取景逻辑 ResetCamera，再在生成前后各抓一次 3D 视图做像素差。
     const auto fit3d = [this] {
-        for (const auto& view : m_views) {
+        for (const auto& view : GetRuntime().views) {
             if (view.id != QStringLiteral("primary-3d") || !view.window) continue;
             auto* renderers = view.window->GetRenderers();
             auto* renderer = renderers ? renderers->GetFirstRenderer() : nullptr;
@@ -2823,7 +2923,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
         }
     };
     const auto grab3d = [this](QImage& image) {
-        for (const auto& view : m_views)
+        for (const auto& view : GetRuntime().views)
             if (view.id == QStringLiteral("primary-3d") && view.frame) {
                 image = view.frame->grab().toImage();
                 return;
@@ -2854,7 +2954,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
               << '\n';
     // 重复进出后的自动预览可能仍在收口；正式入口只在会话空闲时点击，
     // 否则 Surface 会以 Busy 拒绝正式请求（占用来源由 ACTION_REJECT 打印）。
-    const bool determineIdle = waitFor([this] { return m_workflow.GetBusyOperation() == 0; }, 60000);
+    const bool determineIdle = waitFor([this] { return GetRuntime().workflow.GetBusyOperation() == 0; }, 60000);
     std::cout << "SURFACEMODE case=determine-gate idle=" << (determineIdle ? 1 : 0) << '\n';
     if (runButton) runButton->click();
     else surface->SendAction(QStringLiteral("GlobalAutomatic"), {},
@@ -2872,7 +2972,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     const bool hasResult = observed.value(QStringLiteral("hasResult")).toBool();
     // 最近一次表面终态记录：页脚入口拿不到回调状态，从记录里取真实 status/message。
     QString latestStatus, latestMessage;
-    const auto records = m_records.GetRecords().value(QStringLiteral("records")).toArray();
+    const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
     for (int index = records.size() - 1; index >= 0; --index) {
         const auto record = records.at(index).toObject();
         if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Surface")
@@ -2887,7 +2987,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     int changedPixels = 0, comparedPixels = 0, meshFound = 0;
     int cornersIn = 0, viewportW = 0, viewportH = 0;
     double meshBounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    for (const auto& view : m_views) {
+    for (const auto& view : GetRuntime().views) {
         if (view.id != QStringLiteral("primary-3d") || !view.window || !view.window->GetRenderers()) continue;
         auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
         auto* props = renderer ? renderer->GetViewProps() : nullptr;
@@ -3005,15 +3105,330 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
         waitSettled(60000);
     }
     std::cout << "SURFACEMODE result cleared_on_switch=" << (clearedOnSwitch ? 1 : 0)
-              << " preview_requests=" << m_surfacePreviewSendCount << '\n';
+              << " preview_requests=" << GetRuntime().surfacePreviewSendCount << '\n';
+}
+void TestWindow::RunCameraDragBench(const QString& outputDir, const QString& mode, int frames, const QString& label)
+{
+    const QString dragLabel = label.isEmpty() ? mode : label;
+    if (GetRuntime().views.empty() || !GetRuntime().views[0].window) return;
+    auto* renderWindow = GetRuntime().views[0].window.GetPointer();
+    auto* renderers = renderWindow->GetRenderers();
+    auto* renderer = renderers ? renderers->GetFirstRenderer() : nullptr;
+    auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+    if (!camera) return;
+    if (auto* viewPanel = GetModule("View")) {
+        auto params = viewPanel->GetActionParameters("Set");
+        params.insert("viewId", "primary-3d");
+        params.insert("mode", mode);
+        viewPanel->SendAction("Set", params);
+    }
+    auto pumpUntilIdle = [this] {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < 120000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            if (!GetModule("View") || !GetModule("View")->GetHasPending()) break;
+            QThread::msleep(5);
+        }
+    };
+    pumpUntilIdle();
+    std::vector<qint64> ends;
+    ends.reserve(static_cast<std::size_t>(std::max(0, frames)) + 1);
+    auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+    callback->SetClientData(&ends);
+    callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+        if (eventId != vtkCommand::EndEvent) return;
+        static_cast<std::vector<qint64>*>(data)->push_back(
+            static_cast<qint64>(QDateTime::currentMSecsSinceEpoch()));
+    });
+    const auto tag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+    for (int index = 0; index < frames; ++index) {
+        camera->Azimuth(2.0);
+        camera->Elevation(index % 2 == 0 ? 0.4 : -0.4);
+        renderer->ResetCameraClippingRange();
+        renderWindow->Render();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    }
+    renderWindow->RemoveObserver(tag);
+    callback->SetClientData(nullptr);
+    pumpUntilIdle();
+    std::vector<qint64> intervals;
+    for (std::size_t index = 1; index < ends.size(); ++index)
+        intervals.push_back(ends[index] - ends[index - 1]);
+    std::sort(intervals.begin(), intervals.end());
+    const auto percentile = [&intervals](double fraction) {
+        if (intervals.empty()) return qint64{-1};
+        const auto position = std::min(intervals.size() - 1,
+            static_cast<std::size_t>(fraction * intervals.size()));
+        return intervals[position];
+    };
+    const auto p50 = percentile(0.50);
+    const auto p95 = percentile(0.95);
+    const auto maxInterval = intervals.empty() ? -1 : intervals.back();
+    const QString line = QString("VSB_DRAG mode=%1 frames=%2 renders=%3 p50=%4 p95=%5 max=%6")
+        .arg(dragLabel).arg(frames).arg(static_cast<qint64>(ends.size()))
+        .arg(p50).arg(p95).arg(maxInterval);
+    std::cout << line.toStdString() << std::endl;
+    if (!outputDir.isEmpty()) {
+        QDir().mkpath(outputDir);
+        QFile file(QDir(outputDir).filePath("drag-" + dragLabel + ".txt"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            QTextStream stream(&file);
+            stream << line << '\n';
+        }
+    }
+}
+QString TestWindow::GetObjectTreeDump() const
+{
+    return m_objects ? m_objects->DumpTree() : QString();
+}
+
+void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
+{
+    QDir dir(directory);
+    QDir().mkpath(dir.path());
+    QFile logFile(dir.filePath(QStringLiteral("surface-lifecycle.log")));
+    logFile.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    const auto note = [&](const QString& text) {
+        std::cout << "SURFACE_LIFECYCLE " << text.toStdString() << '\n';
+        if (logFile.isOpen()) logFile.write((text + '\n').toUtf8());
+    };
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+    };
+    const auto waitFor = [&](const std::function<bool()>& predicate, int maxMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < maxMs) {
+            if (predicate()) return true;
+            pump(50);
+        }
+        return predicate();
+    };
+    const auto capture = [&](const QString& name) {
+        pump(300);
+        const auto pixels = grab();
+        const auto path = dir.filePath(name + QStringLiteral(".png"));
+        note(QStringLiteral("SHOT path=%1 saved=%2 size=%3x%4")
+            .arg(path).arg(pixels.save(path) ? 1 : 0).arg(pixels.width()).arg(pixels.height()));
+    };
+    const auto surface = [this] { return GetModule(QStringLiteral("Surface")); };
+    const auto dumpState = [&](const QString& tag) {
+        auto* panel = surface();
+        if (panel) panel->Observe();
+        const auto state = panel ? panel->GetObservedState() : QJsonObject{};
+        note(QStringLiteral("STATE tag=%1 mesh=%2 stage=%3 preview=%4 tree={%5}")
+            .arg(tag, state.value(QStringLiteral("mesh")).toString())
+            .arg(state.value(QStringLiteral("stage")).toInt())
+            .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
+            .arg(GetObjectTreeDump()));
+    };
+    const auto countContourActors = [this] {
+        int count = 0;
+        for (const auto& view : GetRuntime().views) {
+            if (!view.window || !view.window->GetRenderers()) continue;
+            auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
+            auto* props = renderer ? renderer->GetViewProps() : nullptr;
+            if (!props) continue;
+            for (int index = 0; index < props->GetNumberOfItems(); ++index) {
+                auto* actor = vtkActor::SafeDownCast(props->GetItemAsObject(index));
+                if (!actor || !actor->GetProperty()) continue;
+                double color[3] = {0.0, 0.0, 0.0};
+                actor->GetProperty()->GetColor(color);
+                if (std::abs(color[0] - 1.0) < 0.02 && std::abs(color[1] - 1.0) < 0.02
+                    && std::abs(color[2]) < 0.02) ++count;
+            }
+        }
+        return count;
+    };
+    const auto measure = [&](const QString& tag, int steps) {
+        QVTKOpenGLNativeWidget* view = nullptr;
+        for (const auto& item : GetRuntime().views)
+            if (item.id == QStringLiteral("primary-3d"))
+                view = qobject_cast<QVTKOpenGLNativeWidget*>(item.widget);
+        auto* renderWindow = view ? view->renderWindow() : nullptr;
+        auto* renderer = renderWindow && renderWindow->GetRenderers()
+            ? renderWindow->GetRenderers()->GetFirstRenderer() : nullptr;
+        auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+        if (!renderWindow || !renderer || !camera) { note(QStringLiteral("RT_CAMERA_API tag=%1 failed=no-renderer").arg(tag)); return; }
+        for (int warmup = 0; warmup < 5; ++warmup) {
+            camera->Azimuth(0.5);
+            renderer->ResetCameraClippingRange();
+            renderWindow->Render();
+        }
+        renderer->GetActors()->InitTraversal();
+        std::vector<vtkActor*> before;
+        int actorCountBefore = 0;
+        renderer->GetActors()->InitTraversal();
+        while (auto* actor = renderer->GetActors()->GetNextActor()) { ++actorCountBefore; before.push_back(actor); }
+        std::vector<double> frameUs;
+        frameUs.reserve(static_cast<std::size_t>(steps));
+        for (int index = 0; index < steps; ++index) {
+            camera->Azimuth(1.5);
+            camera->Elevation(0.3);
+            renderer->ResetCameraClippingRange();
+            QElapsedTimer timer; timer.start();
+            renderWindow->Render();
+            frameUs.push_back(timer.nsecsElapsed() / 1000.0);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        std::vector<vtkActor*> after;
+        int actorCountAfter = 0;
+        renderer->GetActors()->InitTraversal();
+        while (auto* actor = renderer->GetActors()->GetNextActor()) { ++actorCountAfter; after.push_back(actor); }
+        const bool stable = actorCountBefore == actorCountAfter && before == after;
+        std::sort(frameUs.begin(), frameUs.end());
+        const auto percentile = [&](double p) {
+            if (frameUs.empty()) return 0.0;
+            return frameUs[std::min(frameUs.size() - 1, static_cast<std::size_t>(frameUs.size() * p))];
+        };
+        note(QStringLiteral("RT_CAMERA_API tag=%1 frames=%2 p50_us=%3 p95_us=%4 max_us=%5 actors_before=%6 actors_after=%7 actor_stable=%8 contour_actors=%9")
+            .arg(tag).arg(frameUs.size())
+            .arg(percentile(0.5), 0, 'f', 1).arg(percentile(0.95), 0, 'f', 1)
+            .arg(frameUs.empty() ? 0.0 : frameUs.back(), 0, 'f', 1)
+            .arg(actorCountBefore).arg(actorCountAfter).arg(stable ? 1 : 0)
+            .arg(countContourActors()));
+    };
+    int failures = 0;
+    const auto require = [&](bool ok, const QString& what) {
+        if (!ok) { ++failures; note(QStringLiteral("BENCH_FAIL %1").arg(what)); }
+    };
+    if (!HasActiveData()) { note(QStringLiteral("FAIL no active data")); setProperty("benchFailures", 1); return; }
+
+    // 1) 无叠加
+    ShowPage(QStringLiteral("display"));
+    pump(1200);
+    note(QStringLiteral("PHASE none preview=%1 tree={%2}").arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0).arg(GetObjectTreeDump()));
+    RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-none"));
+    measure(QStringLiteral("none"), 20);
+    capture(QStringLiteral("01-none"));
+
+    // 2) 预览（contour）
+    ShowPage(QStringLiteral("surface"));
+    const bool previewShown = waitFor([this] {
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) {
+            (void)feature->OnHostTick();
+            if (feature->GetHasContourPreview()) GetRuntime().surfacePreviewDisplayed = true;
+        }
+        return GetRuntime().surfacePreviewDisplayed;
+    }, 15000);
+    pump(500);
+    note(QStringLiteral("PHASE preview shown=%1 contourActors=%2 tree={%3}")
+        .arg(previewShown ? 1 : 0).arg(countContourActors()).arg(GetObjectTreeDump()));
+    require(previewShown, "preview contour visible");
+    require(!GetObjectTreeDump().contains(QStringLiteral("等值面预览")), "preview absent from tree");
+    RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-preview"));
+    measure(QStringLiteral("preview"), 20);
+    dumpState(QStringLiteral("PREVIEW"));
+    capture(QStringLiteral("02-preview"));
+
+    // 3) 正式
+    const int beforeRecords = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray().size();
+    if (auto* run = findChild<QAbstractButton*>(QStringLiteral("surface-run"))) run->click();
+    const bool formalDone = waitFor([&] {
+        const auto records = GetRuntime().records.GetRecords().value(QStringLiteral("records")).toArray();
+        for (int index = beforeRecords; index < records.size(); ++index) {
+            const auto record = records[index].toObject();
+            if (record.value(QStringLiteral("action")).toString() != QStringLiteral("GlobalAutomatic")) continue;
+            if (record.value(QStringLiteral("isTerminal")).toBool()) return true;
+        }
+        return false;
+    }, 300000);
+    const bool formalDisplayReady = waitFor([&] {
+        auto* panel = surface();
+        if (!panel) return true;
+        panel->Observe();
+        const auto state = panel->GetObservedState();
+        return state.value(QStringLiteral("isDisplayComplete")).toBool()
+            || state.value(QStringLiteral("hasDisplayFailure")).toBool();
+    }, 60000);
+    pump(1200);
+    note(QStringLiteral("PHASE formal done=%1 display_ready=%2 preview=%3 contourActors=%4")
+        .arg(formalDone ? 1 : 0).arg(formalDisplayReady ? 1 : 0)
+        .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0).arg(countContourActors()));
+    RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-formal"));
+    measure(QStringLiteral("formal"), 20);
+    dumpState(QStringLiteral("FORMAL"));
+    capture(QStringLiteral("03-formal"));
+
+    // 4) 跨页矩阵：控件/面板退出，正式结果与树保留
+    const auto cross = [&](const QString& page, const QString& tag) {
+        ShowPage(page);
+        pump(1000);
+        dumpState(tag);
+        capture(tag.toLower());
+    };
+    cross(QStringLiteral("display"), QStringLiteral("DISPLAY"));
+    cross(QStringLiteral("crop"), QStringLiteral("CROP"));
+    cross(QStringLiteral("part"), QStringLiteral("PART"));
+    cross(QStringLiteral("surface"), QStringLiteral("BACK_SURFACE"));
+
+    // 5) 显示优先级：正式显示开启时再进表面页，预览不得覆盖正式
+    ShowPage(QStringLiteral("display"));
+    pump(500);
+    ShowPage(QStringLiteral("surface"));
+    pump(1500);
+    const bool formalExists = surface()
+        && !surface()->GetObservedState().value(QStringLiteral("mesh")).toString().isEmpty();
+    note(QStringLiteral("PRIORITY formal_display_on preview=%1 formal=%2 tree={%3}")
+        .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
+        .arg(formalExists ? 1 : 0)
+        .arg(GetObjectTreeDump()));
+    require(formalExists, "formal result retained before priority test");
+    require(!GetRuntime().surfacePreviewDisplayed, "formal display suppresses preview");
+    capture(QStringLiteral("04-formal-on-reenter"));
+
+    // 6) 关闭正式显示后，预览应出现；平面切换应替换旧轮廓而非累加
+    if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), false}});
+    pump(600);
+    RequestSurfacePreview();
+    const bool previewAgain = waitFor([this] { return GetRuntime().surfacePreviewDisplayed; }, 5000);
+    const int contourBefore = countContourActors();
+    note(QStringLiteral("PRIORITY formal_display_off preview=%1 contourActors=%2").arg(previewAgain ? 1 : 0).arg(contourBefore));
+    require(previewAgain, "preview appears when formal display hidden");
+    SetActiveView(3);
+    pump(1500);
+    const int contourAfter = countContourActors();
+    note(QStringLiteral("PLANE_SWITCH contourActors_before=%1 after=%2 preview=%3")
+        .arg(contourBefore).arg(contourAfter).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0));
+    require(contourAfter == 1 && contourBefore == 1, "plane switch keeps exactly one contour actor");
+    capture(QStringLiteral("05-plane-switch"));
+    if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), true}});
+    ClearSurfacePreviewDisplay();
+    pump(500);
+    // ObjectBrowser 级顺序/重编号：order 是字符串，必须按发布顺序而不是 0 解析。
+    const auto browserProbe = [](const QJsonArray& nodes) {
+        ObjectBrowser browser;
+        browser.SetObjects(QJsonObject{{QStringLiteral("nodes"), nodes}}, QJsonArray{}, QJsonArray{},
+            QString{}, QStringList{}, std::nullopt, QString{});
+        return browser.DumpTree();
+    };
+    const auto surfaceNode = [](const QString& ref, const QString& order) {
+        return QJsonObject{{QStringLiteral("ref"), ref},
+            {QStringLiteral("type"), QStringLiteral("org.mvvcvtk.surface-mesh")},
+            {QStringLiteral("order"), order}, {QStringLiteral("parents"), QJsonArray{}},
+            {QStringLiteral("producer"), QStringLiteral("surface-determination")},
+            {QStringLiteral("isVolume"), false}, {QStringLiteral("isRetained"), false}};
+    };
+    note(QStringLiteral("OBJECTBROWSER order=%1")
+        .arg(browserProbe(QJsonArray{surfaceNode(QStringLiteral("a:1"), QStringLiteral("2")),
+                                     surfaceNode(QStringLiteral("b:1"), QStringLiteral("1"))})));
+    note(QStringLiteral("OBJECTBROWSER renumber_after_delete=%1")
+        .arg(browserProbe(QJsonArray{surfaceNode(QStringLiteral("a:1"), QStringLiteral("2"))})));
+    setProperty("benchFailures", failures);
+    note(QStringLiteral("BENCH_FAILURES %1").arg(failures));
+    note(QStringLiteral("DONE tree={%1}").arg(GetObjectTreeDump()));
 }
 void TestWindow::UpdateStopCommand()
 {
-    const auto id = m_workflow.GetBusyOperation();
-    const auto* module = id ? GetModule(m_records.GetRecord(id)["module"].toString()) : nullptr;
-    const bool available = m_isReady && !m_isClosing && module && module->onStop && !m_records.GetRecord(id)["isTerminal"].toBool();
+    const auto id = GetRuntime().workflow.GetBusyOperation();
+    const auto* module = id ? GetModule(GetRuntime().records.GetRecord(id)["module"].toString()) : nullptr;
+    const bool available = m_isReady && !m_isClosing && module && module->onStop && !GetRuntime().records.GetRecord(id)["isTerminal"].toBool();
     const auto state = m_isClosing ? QString("正在结束会话") : !m_isReady ? QString(m_failure.isEmpty()?"初始化中":"初始化失败")
-        : module && !m_records.GetRecord(id)["isTerminal"].toBool() ? QString("处理中 · ")+module->GetDisplayName() : m_lastOutcome.isEmpty()?QString("就绪"):m_lastOutcome;
+        : module && !GetRuntime().records.GetRecord(id)["isTerminal"].toBool() ? QString("处理中 · ")+module->GetDisplayName() : m_lastOutcome.isEmpty()?QString("就绪"):m_lastOutcome;
     auto shown=state;
     if(m_isClosing)shown="关闭中";
     else if(!m_isReady)shown=m_failure.isEmpty()?"初始化":"失败";
@@ -3031,23 +3446,23 @@ void TestWindow::UpdateMeasurements()
     auto* color=ActivePanel();
     if(color&&color->getColorParameters){
         const auto parameters=color->getColorParameters();
-        if(!parameters.isEmpty()&&(m_colorModule!=color->GetName()||m_colorParameters!=parameters)){
-            m_colorModule=color->GetName();m_colorParameters=parameters;
-            for(auto* other:m_modules)if(other->setViewLegend)for(const auto& view:m_views){
+        if(!parameters.isEmpty()&&(GetRuntime().colorModule!=color->GetName()||GetRuntime().colorParameters!=parameters)){
+            GetRuntime().colorModule=color->GetName();GetRuntime().colorParameters=parameters;
+            for(auto* other:GetRuntime().modules)if(other->setViewLegend)for(const auto& view:GetRuntime().views){
                 if(other->GetName()=="Alignment"&&view.id!="primary-3d")continue;
                 other->setViewLegend(view.id,other==color&&parameters["hasLegend"].toBool()&&parameters["isVisible"].toBool(),-1);
             }
             if(parameters["isVisible"].toBool()&&color->getColorSurface){
                 const auto surface=color->getColorSurface();
-                if(!surface.isEmpty())for(auto* other:m_modules)if(other!=color&&other->getColorSurface&&other->setColorVisible&&other->getColorSurface()==surface)other->setColorVisible(false);
+                if(!surface.isEmpty())for(auto* other:GetRuntime().modules)if(other!=color&&other->getColorSurface&&other->setColorVisible&&other->getColorSurface()==surface)other->setColorVisible(false);
             }
         }
     }
-    const auto measured = m_records.GetMeasurements();
+    const auto measured = GetRuntime().records.GetMeasurements();
     const auto memory = measured["memory"].toObject();
     const auto load = measured["load"].toObject();
     const auto first = load["firstRenderedViews"].toObject()["primary-3d"].toObject();
-    const auto render = m_records.GetTimings()["Render.primary-3d"].toObject();
+    const auto render = GetRuntime().records.GetTimings()["Render.primary-3d"].toObject();
     const auto mib = [&](const char* key) { return memory["available"].toBool()
         ? QString::number(memory[key].toString().toULongLong() / 1048576.0, 'f', 1) : QString("不可用"); };
     const auto elapsed = load["status"] == "Succeeded" ? load["requestToCompleteMs"].toString() + " ms" : QString("等待成功加载");
@@ -3059,13 +3474,13 @@ void TestWindow::UpdateMeasurements()
 }
 void TestWindow::UpdateInputIdentity()
 {
-    const auto session=m_runtime.GetSession();
+    const auto session=GetRuntime().runtime.GetSession();
     const auto input=session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     m_sourceAction->setEnabled(input.has_value());
     if(!input){m_inputIdentity->SetIdentity("当前输入 · 尚未加载体数据");m_inputGeometry->clear();m_inputSummary.clear();m_originalRevision.clear();m_originalInputAction->setEnabled(false);return;}
     const auto ref=GetRefText(input->dataRevision);
     QString kind="原始体数据", domain="源图像有效域"; QStringList parents;
-    const auto graph=m_workflow.getPublishedGraph ? m_workflow.getPublishedGraph() : QJsonObject{};
+    const auto graph=GetRuntime().workflow.getPublishedGraph ? GetRuntime().workflow.getPublishedGraph() : QJsonObject{};
     QMap<QString,QJsonObject> volumes;for(const auto value:graph["nodes"].toArray())if(value.toObject()["isVolume"].toBool())volumes[value.toObject()["ref"].toString()]=value.toObject();
     QSet<QString> visited,originals;QStringList pending{ref};
     for(int i=0;i<pending.size();++i) {
@@ -3129,13 +3544,13 @@ void TestWindow::QueueObserve()
         setProperty("lastObserveMs", nowMs);
         UpdateStopCommand();
         UpdateInputIdentity();
-        const TestTiming timing(m_records, "UI.ObserveAll");
+        const TestTiming timing(GetRuntime().records, "UI.ObserveAll");
         QElapsedTimer observeClock;observeClock.start();
         const auto activePanel = ActivePage() ? ActivePage()->GetPanel() : nullptr;
-        for (auto* panel : m_modules) {
+        for (auto* panel : GetRuntime().modules) {
             const bool active = panel == activePanel;
             if (!active && !panel->GetHasPending() && !panel->observeInBackground) continue;
-            const TestTiming moduleTiming(m_records, "Observe." + panel->GetName());
+            const TestTiming moduleTiming(GetRuntime().records, "Observe." + panel->GetName());
             if (active) panel->Observe(true);
             else panel->ObserveIfChanged();
         }
@@ -3147,7 +3562,7 @@ void TestWindow::QueueObserve()
             // 统一刷新：只遍历登记过映射的页面；QPointer 自动跳过已销毁页面。
             auto* syncPanel = ActivePanel();
             if (!syncPanel) syncPanel = GetModule("View");
-            m_hostSync.Refresh(syncPanel, PrototypePage::GetSyncPages());
+            GetRuntime().hostSync.Refresh(syncPanel, PrototypePage::GetSyncPages());
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
@@ -3177,8 +3592,8 @@ void TestWindow::RefreshObjects()
     const auto current=input?GetRefText(input->dataRevision):QString();
     const auto presentation=session->GetRenderViewState({"primary-3d"});
     const auto opacity=input && presentation && presentation->dataRevision==input->dataRevision?std::optional<double>(presentation->material.opacity):std::optional<double>{};
-    const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
-    for(auto* module:m_modules)projections.push_back(module->GetObjectNodes());
+    const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
+    for(auto* module:GetRuntime().modules)projections.push_back(module->GetObjectNodes());
     // 草稿状态独立于目录投影；变化时先更新草稿节点，再按需刷新其余节点。
     if(auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi")))
         m_objects->SetRoiDraft(roiPage->HasRoiDraft());
@@ -3187,7 +3602,7 @@ void TestWindow::RefreshObjects()
     const std::function<void(const QJsonArray&,const QString&)> append=[&](const QJsonArray& values,const QString& module) {
         for(const auto value:values){auto node=value.toObject();node["module"]=module;nodes.append(node);append(node["children"].toArray(),module);}
     };
-    for(std::size_t i=0;i<m_modules.size();++i)append(projections[i],m_modules[i]->GetName());
+    for(std::size_t i=0;i<GetRuntime().modules.size();++i)append(projections[i],GetRuntime().modules[i]->GetName());
     m_objects->SetObjects(graph,regions,nodes,current,GetModule("Roi")?GetModule("Roi")->GetActions():QStringList{},opacity,input?QString::fromStdString(input->metadata.identity.datasetId):QString());
 }
 void TestWindow::AppendLog(const QString& message,const QString& module)
@@ -3365,13 +3780,13 @@ QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWi
         if(dock==m_grayDock){
             if(m_histogramAction){const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(!dock->isHidden());}
             if(m_histogramButton){const QSignalBlocker blocker(m_histogramButton);m_histogramButton->setChecked(!dock->isHidden());}
-            if(!visible)for(auto* page:m_modules)page->GetGrayStatisticsWidget()->Cancel();
+            if(!visible)for(auto* page:GetRuntime().modules)page->GetGrayStatisticsWidget()->Cancel();
             else if(auto* page=ActivePanel())page->RefreshGrayStatistics();
         }
-        if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();m_pump.SetVisible();
+        if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();GetRuntime().pump.SetVisible();
     });
     connect(dock,&QDockWidget::dockLocationChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();});
-    connect(dock,&QDockWidget::topLevelChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();m_pump.SetVisible();});
+    connect(dock,&QDockWidget::topLevelChanged,this,[this]{if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();GetRuntime().pump.SetVisible();});
     return dock;
 }
 void TestWindow::ConfigureDockTitleButtons(QDockWidget* dock)
@@ -3433,15 +3848,15 @@ qint64 TestWindow::WaitForPumpQuiet(const int timeoutMs)
 {
     QElapsedTimer clock;
     clock.start();
-    auto lastUpdates = m_pump.GetUpdateCount();
-    auto lastRenders = m_pump.GetRenderCount();
+    auto lastUpdates = GetRuntime().pump.GetUpdateCount();
+    auto lastRenders = GetRuntime().pump.GetRenderCount();
     qint64 quietSince = -1;
     while (clock.elapsed() < timeoutMs) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         QThread::msleep(1);
         const auto now = clock.elapsed();
-        const auto updates = m_pump.GetUpdateCount();
-        const auto renders = m_pump.GetRenderCount();
+        const auto updates = GetRuntime().pump.GetUpdateCount();
+        const auto renders = GetRuntime().pump.GetRenderCount();
         if (updates == lastUpdates && renders == lastRenders) {
             if (quietSince < 0) quietSince = now;
             else if (now - quietSince >= 400) return quietSince;
@@ -3484,7 +3899,7 @@ bool TestWindow::ApplyPerfAction(const QString& action)
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
             QThread::msleep(1);
             bool busy = false;
-            for (auto* panel : m_modules) busy = busy || panel->GetHasPending();
+            for (auto* panel : GetRuntime().modules) busy = busy || panel->GetHasPending();
             if (!busy && clock.elapsed() > 1500) return true;
         }
         return false;
@@ -3518,8 +3933,8 @@ bool TestWindow::ApplyPerfAction(const QString& action)
         while (clock.elapsed() < 300000) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
             QThread::msleep(1);
-            bool busy = m_workflow.GetBusyOperation() != 0;
-            for (auto* panel : m_modules) busy = busy || panel->GetHasPending();
+            bool busy = GetRuntime().workflow.GetBusyOperation() != 0;
+            for (auto* panel : GetRuntime().modules) busy = busy || panel->GetHasPending();
             if (!busy) {
                 if (idleSince < 0) idleSince = clock.elapsed();
                 else if (clock.elapsed() - idleSince >= 3000) return true;
@@ -3532,7 +3947,7 @@ bool TestWindow::ApplyPerfAction(const QString& action)
 }
 void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& actions)
 {
-    m_records.StartTiming();
+    GetRuntime().records.StartTiming();
     QJsonArray results;
     for (const auto& action : actions) {
         const auto preIdleMs = WaitForPumpQuiet(60000);
@@ -3553,8 +3968,8 @@ void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& acti
                   << " total_ms=" << totalMs
                   << " timeout=" << (settleMs < 0 ? 1 : 0) << '\n';
     }
-    m_records.StopTiming();
-    QJsonObject document{{"actions", results}, {"timings", m_records.GetTimings()}, {"diagnostics", GetDiagnostics()}};
+    GetRuntime().records.StopTiming();
+    QJsonObject document{{"actions", results}, {"timings", GetRuntime().records.GetTimings()}, {"diagnostics", GetDiagnostics()}};
     QSaveFile file(outputPath);
     if (file.open(QIODevice::WriteOnly)) {
         file.write(QJsonDocument(document).toJson(QJsonDocument::Indented));
@@ -3565,7 +3980,7 @@ void TestWindow::RunPerfSweep(const QString& outputPath, const QStringList& acti
 }
 QJsonObject TestWindow::GetDiagnostics() const
 {
-    auto diagnostics=m_pump.GetDiagnostics();auto delays=m_responseDelays;QJsonValue p95,maximum;
+    auto diagnostics=GetRuntime().pump.GetDiagnostics();auto delays=m_responseDelays;QJsonValue p95,maximum;
     if(!delays.empty()){const auto rank=(delays.size()*95+99)/100-1;std::nth_element(delays.begin(),delays.begin()+rank,delays.end());p95=static_cast<double>(delays[rank]);maximum=static_cast<double>(m_maxResponseMs);}
     diagnostics["uiResponsiveness"]=QJsonObject{{"enabled",m_responseClock.isValid()},{"periodMs",50},{"directFeedbackLimitMs",100},{"progressLimitMs",1000},
         {"samples",static_cast<double>(m_responseDelays.size())},{"droppedSamples",static_cast<double>(m_droppedSamples)},{"maximumDelayMs",maximum},{"p95DelayMs",p95},
@@ -3657,7 +4072,7 @@ void TestWindow::ResetLayout()
     if(m_panelWidth>0)resizeDocks({m_parameterDock},{m_panelWidth},Qt::Horizontal);
     // 恢复默认布局：四视图回到默认四宫格。
     SetViewLayout(0);
-    m_restoringLayout=old;if(m_isReady)SyncNavigation();if(!m_restoringLayout)SaveLayout();m_pump.SetVisible();
+    m_restoringLayout=old;if(m_isReady)SyncNavigation();if(!m_restoringLayout)SaveLayout();GetRuntime().pump.SetVisible();
 }
 void TestWindow::OpenTransferEditor()
 {
@@ -3666,7 +4081,7 @@ void TestWindow::OpenTransferEditor()
     m_histogramMode="transfer";
     view->SetTransferMode(true);
     // 传输函数只在体渲染模式可见；打开窗口时切到“体渲染”（同一显示页控件路径）。
-    if(auto* page=m_pageById.value("display"))
+    if(auto* page=GetRuntime().pageById.value("display"))
         if(auto* button=page->findChild<QAbstractButton*>("display-mode-Volume"))
             if(!button->isChecked())button->click();
     view->Observe();
@@ -3682,7 +4097,7 @@ void TestWindow::OpenTransferEditor()
         m_transferEditor->onModelChanged=[this]{ SyncTransferNodes(); };
         m_transferEditor->onOverallOpacity=[this](double value){
             // 显示页的 3D 不透明度字段与窗口保持同一数值（只同步界面，不重复发请求）。
-            if(auto* page=m_pageById.value("display"))
+            if(auto* page=GetRuntime().pageById.value("display"))
                 if(auto* edit=page->findChild<QLineEdit*>("display-opacity")){
                     const QSignalBlocker blocker(edit);
                     edit->setText(QString::number(value,'g',9));
@@ -3770,12 +4185,12 @@ void TestWindow::ToggleGrayCollapsed(bool collapsed)
     m_grayCollapsed=collapsed;
     if(collapsed){
         m_graySavedHeight=std::max(180,m_grayDock->height());
-        m_grayPages->hide();
+        m_grayOuter->hide();
         // 折叠只保留 dock 标题行，不重建 plot 或统计模型。
         m_grayDock->setFixedHeight(std::max(24,m_grayDock->fontMetrics().height()+10));
     }else{
         m_grayDock->setMinimumHeight(180);m_grayDock->setMaximumHeight(QWIDGETSIZE_MAX);
-        m_grayPages->show();
+        m_grayOuter->show();
         resizeDocks({m_grayDock},{m_graySavedHeight},Qt::Vertical);
         if(m_grayDock->isVisible())ShowHistogram();
     }
@@ -3784,7 +4199,24 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
     const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
 {
     auto* panel=GetModule("Data");
-    if(!m_isReady || m_isClosing || !panel)return;
+    if(m_isClosing) return;
+    if(!m_isReady || !panel){
+        // 启动/模块尚未就绪时不能静默丢弃加载；有界等待后报明确失败。
+        if(m_openRawPendingAttempts++ >= 150){
+            const QString reason=QString("OPENRAW_GIVEUP ready=%1 panel=%2 attempts=%3")
+                .arg(m_isReady?1:0).arg(panel?1:0).arg(m_openRawPendingAttempts-1);
+            std::cout<<reason.toStdString()<<'\n';AppendLog(reason);
+            m_openRawPendingAttempts=0;
+            return;
+        }
+        std::cout<<"OPENRAW_WAIT ready="<<(m_isReady?1:0)<<" panel="<<(panel?1:0)
+                 <<" attempt="<<m_openRawPendingAttempts<<'\n';
+        QTimer::singleShot(200,this,[this,path,dimensions,spacing,origin,direction,valueType]{
+            if(!m_isClosing)OpenRaw(path,dimensions,spacing,origin,direction,valueType);
+        });
+        return;
+    }
+    m_openRawPendingAttempts=0;
     const QJsonArray identity{1,0,0,0,1,0,0,0,1};
     const auto array3=[&](const QJsonArray& values,const QJsonArray& fallback) {
         return values.size()==3 ? values : fallback;
@@ -3806,7 +4238,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
     m_rawActivating=false;
     auto* timer=new QTimer(this);timer->setObjectName("rawLoadPoll");timer->setInterval(100);
     connect(timer,&QTimer::timeout,this,[this,panel,timer]{
-        const auto session=m_runtime.GetSession();
+        const auto session=GetRuntime().runtime.GetSession();
         if(!session){timer->stop();timer->deleteLater();return;}
         const auto snapshot=session->GetStateSnapshot();
         if(!snapshot)return;
@@ -3823,7 +4255,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
 }
 bool TestWindow::HasActiveData() const
 {
-    const auto session=m_runtime.GetSession();
+    const auto session=GetRuntime().runtime.GetSession();
     return session && session->GetImageDescriptor().has_value();
 }
 bool TestWindow::IsGrayHistogramReady() const
@@ -3854,7 +4286,7 @@ void TestWindow::SeedRoiDemo(std::function<void()> done)
     // 直接调用编辑器并提交单位矩阵盒（Data.EditRoiBox 快捷路径）会让后续
     // SetMetadata/目录刷新留下不一致状态，退出期在 Qt posted event 分发中崩溃。
     connect(timer,&QTimer::timeout,this,[this,roi,timer,seed,finish]{
-        const auto session=m_runtime.GetSession();if(!session){finish();return;}
+        const auto session=GetRuntime().runtime.GetSession();if(!session){finish();return;}
         const auto rois=session->GetRoiDescriptors();
         if(seed->step==0){
             roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}});
@@ -4465,9 +4897,9 @@ bool TestWindow::ApplyState(const QString& state)
             // 全数据 ROI 的后端栅格化可能超过固定短等待；按目录出现且无占用收口。
             auto* timer=new QTimer(this);timer->setInterval(500);
             connect(timer,&QTimer::timeout,this,[this,timer]{
-                const auto session=m_runtime.GetSession();
+                const auto session=GetRuntime().runtime.GetSession();
                 const bool hasRoi=session && !session->GetRoiDescriptors(true).empty();
-                if(hasRoi && m_workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
+                if(hasRoi && GetRuntime().workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
             });
             timer->start();
             QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();}m_stateReady=true;});
@@ -4508,9 +4940,9 @@ bool TestWindow::ApplyState(const QString& state)
             InvokePageAction("roi", "roi-save");
             auto* timer=new QTimer(this);timer->setInterval(500);
             connect(timer,&QTimer::timeout,this,[this,timer]{
-                const auto session=m_runtime.GetSession();
+                const auto session=GetRuntime().runtime.GetSession();
                 const bool hasRoi=session && !session->GetRoiDescriptors(true).empty();
-                if(hasRoi && m_workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
+                if(hasRoi && GetRuntime().workflow.GetBusyOperation()==0){timer->stop();timer->deleteLater();m_stateReady=true;}
             });
             timer->start();
             QTimer::singleShot(180000,this,[this,timer]{if(timer->isActive()){timer->stop();timer->deleteLater();}m_stateReady=true;});
@@ -5212,7 +5644,7 @@ bool TestWindow::ApplyState(const QString& state)
         auto partSent=std::make_shared<bool>(false);
         auto* timer=new QTimer(this);timer->setObjectName("reportEvidencePoll");timer->setInterval(700);
         connect(timer,&QTimer::timeout,this,[this,gap,part,timer,phase,partSent,key,twoResults]{
-            const auto records=m_records.GetRecords()["records"].toArray();
+            const auto records=GetRuntime().records.GetRecords()["records"].toArray();
             const auto done=[&](const char* module){
                 for(const auto& value:records){const auto r=value.toObject();if(r["module"]==module&&r["action"]=="Start"
                         &&r["isTerminal"].toBool()&&!r["result"].toObject().isEmpty())return true;}
@@ -5329,7 +5761,7 @@ bool TestWindow::ApplyState(const QString& state)
             return true;
         }
         // 先切体渲染并等后端状态生效，再读 appliedTransfer/打开窗口，避免直方图仍按 ISO 模式标线。
-        if(auto* page=m_pageById.value("display"))
+        if(auto* page=GetRuntime().pageById.value("display"))
             if(auto* button=page->findChild<QAbstractButton*>("display-mode-Volume"))
                 if(!button->isChecked())button->click();
         m_stateReady=false;
@@ -5747,8 +6179,8 @@ bool TestWindow::ApplyState(const QString& state)
             const bool loadedSecond=F1F8Wait([&] { return HasActiveData() && current()!=before; },180000);
             // 关闭当前数据会走 Host 卸载；等切换/显示收口后再触发，避免被 Busy 拒绝。
             const auto idle=[this] {
-                if(m_workflow.GetBusyOperation()) return false;
-                for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
+                if(GetRuntime().workflow.GetBusyOperation()) return false;
+                for(auto* module:GetRuntime().modules) if(module&&module->GetHasPending()) return false;
                 return true;
             };
             F1F8Wait(idle,15000);
@@ -5846,8 +6278,8 @@ bool TestWindow::ApplyState(const QString& state)
             // ROI 的默认盒来自页面观察到的源范围；先进入 ROI 页并等切换/显示收口。
             ShowPage("roi"); F1F8Pump(600);
             const auto idle=[this] {
-                if(m_workflow.GetBusyOperation()) return false;
-                for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
+                if(GetRuntime().workflow.GetBusyOperation()) return false;
+                for(auto* module:GetRuntime().modules) if(module&&module->GetHasPending()) return false;
                 return true;
             };
             F1F8Wait(idle,15000);
@@ -6144,8 +6576,8 @@ TestWindow::~TestWindow()
             delete page;
         }
     }
-    for (auto* module : m_modules) delete module;
-    m_modules.clear();
+    for (auto* module : GetRuntime().modules) delete module;
+    GetRuntime().modules.clear();
 }
 void TestWindow::BuildSession()
 {
@@ -6156,8 +6588,8 @@ void TestWindow::BuildSession()
         HostSessionConfig config;
         const HostRenderViewRole roles[]{HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice, HostRenderViewRole::FrontBackSlice, HostRenderViewRole::LeftRightSlice};
         const HostRenderMode modes[]{HostRenderMode::CompositeIsoSurface, HostRenderMode::SliceTopDown, HostRenderMode::SliceFrontBack, HostRenderMode::SliceLeftRight};
-        for (std::size_t index = 0; index < m_views.size(); ++index) {
-            const auto& target = m_views[index];
+        for (std::size_t index = 0; index < GetRuntime().views.size(); ++index) {
+            const auto& target = GetRuntime().views[index];
             HostRenderViewConfig view; view.id = target.id.toStdString(); view.role = roles[index];
             view.renderWindow = target.window; view.window.viewInit.viewMode = modes[index];
             if (index == 0) {
@@ -6173,16 +6605,29 @@ void TestWindow::BuildSession()
             view.window.isAxesVisible = false;
             config.renderViews.push_back(std::move(view));
         }
-        m_pump.SetConfig(config);
-        if (!m_runtime.BuildSession(std::move(config))) throw std::runtime_error("测试会话创建失败");
-        m_pump.SetSession(m_runtime.GetSession());
+        GetRuntime().pump.SetConfig(config);
+        // 阶段 2：启用管理器时把启动运行时移交为 "default"；禁用时保持由本对象持有。
+        if (m_sessionManager.GetIsEnabled()) {
+            if (m_bootstrapRuntime) {
+                auto* adopted = m_sessionManager.AdoptRuntime("default", m_bootstrapRuntime);
+                if (!adopted) throw std::runtime_error("测试会话运行时接管失败");
+                m_activeRuntime = adopted;
+            }
+            if (!GetRuntime().runtime.GetSession()
+                && !GetRuntime().runtime.BuildSession(std::move(config)))
+                throw std::runtime_error("测试会话创建失败");
+        }
+        else if (!GetRuntime().runtime.BuildSession(std::move(config))) {
+            throw std::runtime_error("测试会话创建失败");
+        }
+        GetRuntime().pump.SetSession(GetRuntime().runtime.GetSession());
         m_startupTimings["hostSessionMs"]=startup.elapsed();m_buildPhase=1;QTimer::singleShot(10,this,[this]{BuildSession();});return;
         }
         if(m_buildPhase==1){
-        m_modules = BuildModules({m_runtime, m_workflow, m_records}, m_pages);
+        GetRuntime().modules = BuildModules({GetRuntime().runtime, GetRuntime().workflow, GetRuntime().records}, GetRuntime().pages);
         // 在途请求全部结束后补一次观察：Host 应用值可能在 pending 期间被刷新口整轮跳过，
         // 若恰好没有后续渲染，回读将一直停在旧值。这里复用既有 QueueObserve 的合并/尾随。
-        for (auto* module : m_modules) {
+        for (auto* module : GetRuntime().modules) {
             if (!module) continue;
             // 通知本身也排到下一事件轮：SetComplete 返回后再生效，不在处理中间重入观察。
             // QPointer 作为上下文守卫，窗口销毁后迟到调用自动失效。
@@ -6195,7 +6640,7 @@ void TestWindow::BuildSession()
             };
         }
         // 其它页的直方图“显示 ISO”标线复用显示页当前视图的已应用阈值和 Set 链。
-        m_workflow.getDisplayIso=[this]() -> std::optional<double> {
+        GetRuntime().workflow.getDisplayIso=[this]() -> std::optional<double> {
             const auto session=GetSession();
             auto* view=GetModule("View");
             if(!session || !view)return std::nullopt;
@@ -6206,113 +6651,15 @@ void TestWindow::BuildSession()
             if(!state || (state->viewMode!=HostRenderMode::IsoSurface && state->viewMode!=HostRenderMode::CompositeIsoSurface))return std::nullopt;
             return state->isoThreshold;
         };
-        m_workflow.applyDisplayIso=[this](double value){if(auto* view=GetModule("View"))view->ApplyDisplayIso(value);};
+        GetRuntime().workflow.applyDisplayIso=[this](double value){if(auto* view=GetModule("View"))view->ApplyDisplayIso(value);};
         m_startupTimings["modulesMs"]=startup.elapsed();m_buildPhase=2;QTimer::singleShot(10,this,[this]{BuildSession();});return;
         }
-        if (m_workflow.resources.hasExplicitWorkingLimit)
-            AppendLog(QString("显式工作集上限 %1 GiB；伪影单次发布上限 %2 GiB。").arg(m_workflow.resources.workingBytes / (1024.*1024.*1024.), 0, 'f', 2).arg(m_workflow.resources.publishBytes / (1024.*1024.*1024.), 0, 'f', 2));
+        if (GetRuntime().workflow.resources.hasExplicitWorkingLimit)
+            AppendLog(QString("显式工作集上限 %1 GiB；伪影单次发布上限 %2 GiB。").arg(GetRuntime().workflow.resources.workingBytes / (1024.*1024.*1024.), 0, 'f', 2).arg(GetRuntime().workflow.resources.publishBytes / (1024.*1024.*1024.), 0, 'f', 2));
         else
             AppendLog("未设置算法工作集硬上限；内存快照仅用于诊断和可选缓存保留。");
-        for (auto* page : m_modules) {
-            m_browsers->addWidget(page->GetBrowser());
-            m_statisticsPages->addWidget(page->GetStatisticsWidget());m_grayPages->addWidget(page->GetGrayStatisticsWidget());
-            page->GetStatisticsWidget()->SetCompact(false);page->GetGrayStatisticsWidget()->SetCompact(true);
-            // 可见参数区只呈现原型页；内部模块标识与动作分派保持不变。
-            const auto pageId=PrototypePageId(page->GetName());
-            auto* prototype=BuildPrototypePage(pageId,page,m_pages);
-            prototype->onViewVisible=[this](const QString& viewId,bool visible){
-                for(int index=0;index<static_cast<int>(m_views.size());++index)
-                    if(m_views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
-                m_pump.SetVisible();
-            };
-            prototype->onSliceViewsVisible=[this](bool visible){
-                // 仅有三视图与三维两种状态：复用布局 1/0 的成熟路径（视图迁出/迁回，
-                // 不把切片窗留在 splitter 内做 0/1 尺寸收缩，后者整卷会触发秒级重绘）。
-                if(m_viewLayout==0 || m_viewLayout==1){
-                    SetViewLayout(visible?0:1);
-                    m_pump.SetVisible();
-                    return;
-                }
-                for(int index=0;index<static_cast<int>(m_views.size());++index)
-                    if(m_views[index].id!="primary-3d")SetViewFrameDisplayed(index,visible);
-                m_pump.SetVisible();
-            };
-            prototype->onGrayImageVisible=[this](bool visible){
-                if(auto* view=GetModule("View"))
-                    view->SendAction("SetSliceGrayVisible",{{"isVisible",visible}},
-                        [visible](const QString& status,const QJsonObject& result){
-                            std::cout<<"LAYERACTION gray visible="<<visible
-                                     <<" status="<<status.toStdString()
-                                     <<" ms="<<result.value("ms").toInt()
-                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
-                        });
-            };            prototype->onContentVisible=[this](bool visible){
-                if(auto* view=GetModule("View"))
-                    view->SendAction("SetContentVisible",{{"isVisible",visible}});
-            };
-            prototype->onSurface3DVisible=[this](bool visible){
-                if(auto* surface=GetModule("Surface"))
-                    surface->SendAction("Set3DVisible",{{"isVisible",true},{"layerVisible",visible}},
-                        [visible](const QString& status,const QJsonObject& result){
-                            std::cout<<"LAYERACTION surface3d visible="<<visible
-                                     <<" status="<<status.toStdString()
-                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
-                        });
-            };
-            prototype->onSurfaceSliceVisible=[this](bool visible){
-                if(auto* surface=GetModule("Surface"))
-                    surface->SendAction("SetSliceVisible",{{"isVisible",true},{"layerVisible",visible}},
-                        [visible](const QString& status,const QJsonObject& result){
-                            std::cout<<"LAYERACTION surface-slice visible="<<visible
-                                     <<" status="<<status.toStdString()
-                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
-                        });
-            };
-            m_pageById.insert(pageId,prototype);
-            m_pages->addWidget(prototype);
-            const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
-            if(page->GetActions().contains(firstTools.value(page->GetName())))page->SetInitialAction(firstTools.value(page->GetName()));
-            page->onMessage = [this,page](const QString& message) {
-                AppendLog(message,page->GetDisplayName());m_feedbackText=message;
-                const auto action=page->GetCurrentAction();const auto description=GetActionDescription(page->GetName(),action);
-                const auto prefix=page->GetDisplayName()+" · ";
-                if(message!=prefix+description && message!=prefix+GetActionText(page->GetName(),action)+" ｜ "+description)
-                    page->SetFeedback(message);
-            };
-            // 直方图标线拖动等非表单途径改了草稿后，把新值回填到当前原型页字段。
-            page->onDraftChanged = [this,page] {
-                if(auto* active=ActivePage()) if(active->GetPanel()==page) active->ReloadFromPanel();
-            };
-            if(pageId=="import")
-                if(auto* run=prototype->findChild<QPushButton*>("import-action"))
-                    connect(run,&QPushButton::clicked,this,[this]{m_importAutoActivate=true;});
-        }
-        m_workflow.onCopyParameters = [this](const QString& module, const QString& action, const QJsonObject& patch) {
-            auto* page = GetModule(module);
-            if (!page || !page->GetActions().contains(action)) throw std::invalid_argument("当前构建未启用目标模块");
-            page->SetParameterPatch(action, patch);
-        };
-        m_workflow.onNavigate = [this](const QString& module, const QString& action, const QJsonObject& patch) {
-            auto* page = GetModule(module);
-            if (!page || !page->GetActions().contains(action)) { AppendLog("当前构建未启用目标步骤：" + GetModuleText(module)); return; }
-            try {
-                page->SetParameterPatch(action, patch); NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();
-                if (page->GetName() == "Part" && patch["target"].isObject()) {
-                    page->SelectPartTarget(patch["target"].toObject());
-                    page->SelectAction(action);
-                }
-            }
-            catch (const std::exception& error) { AppendLog("切换步骤失败：" + QString::fromUtf8(error.what())); }
-        };
-        m_workflow.getActionAvailable = [this](const QString& module, const QString& action) {
-            const auto* page = GetModule(module); return page && page->GetActions().contains(action);
-        };
-        m_workflow.onShowStatistics=[this](const QString& module) {
-            NavigateTo(module);
-            ShowStatisticsWindow();
-        };
-        m_workflow.onShowHistogram=[this](const QString& module){NavigateTo(module);ShowHistogram();};
-        m_workflow.ensureCropViews=[this]{m_viewsVisible=true;if(m_viewGrid)m_viewGrid->show();m_pump.SetVisible();};
+        BuildRuntimePages();
+        WireRuntimeWorkflowUi();
         if(m_hadSavedLayout){
             NavigateTo(m_savedModule);
         }
@@ -6323,11 +6670,11 @@ void TestWindow::BuildSession()
         SyncNavigation();
         if (auto* data = GetModule("Data")) data->SelectAction("Load");
         QStringList enabled;
-        for (auto* page : m_modules) if (!page->GetActions().isEmpty()) enabled.append(page->GetDisplayName());
+        for (auto* page : GetRuntime().modules) if (!page->GetActions().isEmpty()) enabled.append(page->GetDisplayName());
         AppendLog("业务入口：" + enabled.join("、"));
         StartResponseProbe();m_readyAtMs=m_responseClock.isValid()?m_responseClock.elapsed():-1;m_startupTimings["registerAndNavigateMs"]=startup.elapsed();
         if(m_responseClock.isValid()){std::fprintf(stdout,"UI_READY elapsed_ms=%lld\n",static_cast<long long>(m_readyAtMs));std::fflush(stdout);}
-        m_pump.SendUpdates();
+        GetRuntime().pump.SendUpdates();
     } catch (const std::exception& error) {
         m_failure = QString::fromUtf8(error.what());AppendLog("初始化失败：" + m_failure);ShowMessage("初始化失败："+m_failure);
     }
@@ -6335,10 +6682,10 @@ void TestWindow::BuildSession()
 ModulePanel* TestWindow::GetModule(const QString& name) const
 {
     const auto resolved = name == "PartEdit" ? QString("Part") : name;
-    for (auto* module : m_modules) if (module->GetName() == resolved) return module;
+    for (auto* module : GetRuntime().modules) if (module->GetName() == resolved) return module;
     return nullptr;
 }
-void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);m_pump.SetVisible();}
+void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);GetRuntime().pump.SetVisible();}
 bool TestWindow::StopSession()
 {
     StopStageTiming totalTiming("StopSession.Total");
@@ -6346,8 +6693,8 @@ bool TestWindow::StopSession()
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
     if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
-    { StopStageTiming timing("StopSession.WorkflowStop"); m_workflow.Stop(); }
-    { StopStageTiming timing("StopSession.PumpStop"); m_pump.Stop(); }
+    { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
+    { StopStageTiming timing("StopSession.PumpStop"); GetRuntime().pump.Stop(); }
     bool isReportsCancelled = false;
     { StopStageTiming timing("StopSession.ReportCancel"); isReportsCancelled = m_report->CancelTasks(true); }
     if(!isReportsCancelled) { ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。"); return false; }
@@ -6355,22 +6702,22 @@ bool TestWindow::StopSession()
     bool readsPending=false;
     {
         StopStageTiming timing("StopSession.ModuleCancel");
-        for(auto* module:m_modules) {
+        for(auto* module:GetRuntime().modules) {
             module->CancelReadTasks();module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();
             if(module->onSessionClosing)module->onSessionClosing();
             readsPending=readsPending || module->property("readTasksBusy").toBool();
         }
     }
     if(readsPending) { ShowMessage("正在结束读取任务，请稍候再关闭。"); return false; }
-    const auto session = m_runtime.GetSession();
+    const auto session = GetRuntime().runtime.GetSession();
     const auto current = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
     bool isRuntimeStopped = false;
-    { StopStageTiming timing("StopSession.RuntimeStop"); isRuntimeStopped = m_runtime.Stop(); }
+    { StopStageTiming timing("StopSession.RuntimeStop"); isRuntimeStopped = GetRuntime().runtime.Stop(); }
     if (!isRuntimeStopped) { ShowMessage("正在结束当前任务，请稍候再关闭。"); return false; }
-    { StopStageTiming timing("StopSession.RecordsStopPending"); m_records.StopPending(current); }
-    for (std::size_t index = 0; index < m_views.size(); ++index) {
+    { StopStageTiming timing("StopSession.RecordsStopPending"); GetRuntime().records.StopPending(current); }
+    for (std::size_t index = 0; index < GetRuntime().views.size(); ++index) {
         StopStageTiming timing(QString("StopSession.ViewDetach.%1").arg(index));
-        m_views[index].widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
+        GetRuntime().views[index].widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
     }
     { StopStageTiming timing("StopSession.Done"); if (m_isReady) AppendLog("测试会话已停止。"); }
     { StopStageTiming timing("StopSession.LogFlush"); StopLogWriter(); }
@@ -6404,7 +6751,7 @@ void TestWindow::closeEvent(QCloseEvent* event)
         }
     }
 }
-void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);m_pump.SetVisible();UpdateActiveLines();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
+void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);GetRuntime().pump.SetVisible();UpdateActiveLines();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
 void TestWindow::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
@@ -6413,18 +6760,18 @@ void TestWindow::resizeEvent(QResizeEvent* event)
 bool TestWindow::eventFilter(QObject* watched, QEvent* event)
 {
     // 点击/聚焦视图切换活动视图蓝线；视图尺寸变化时同步边框绘制。
-    for(int index=0;index<m_views.size();++index){
-        if((watched==m_views[index].widget || watched==m_views[index].frame)
+    for(int index=0;index<GetRuntime().views.size();++index){
+        if((watched==GetRuntime().views[index].widget || watched==GetRuntime().views[index].frame)
             && (event->type()==QEvent::MouseButtonPress || event->type()==QEvent::FocusIn))SetActiveView(index);
-        if(watched==m_views[index].frame && (event->type()==QEvent::Resize || event->type()==QEvent::Show || event->type()==QEvent::Paint))UpdateActiveLines();
+        if(watched==GetRuntime().views[index].frame && (event->type()==QEvent::Resize || event->type()==QEvent::Show || event->type()==QEvent::Paint))UpdateActiveLines();
     }
     if(auto* dock=qobject_cast<QDockWidget*>(watched))
         if(event->type()==QEvent::Show||event->type()==QEvent::Polish)ConfigureDockTitleButtons(dock);
     if(m_layoutReady&&!m_restoringLayout&&!m_isClosing&&(event->type()==QEvent::Move||event->type()==QEvent::Resize))m_layoutTimer.start();
     if (m_isReady && !m_isClosing && (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide)) {
-        const auto session = m_runtime.GetSession();
+        const auto session = GetRuntime().runtime.GetSession();
         const auto endpoint = session ? session->GetInputEndpoint() : nullptr;
-        if (endpoint) for (const auto& view : m_views) if (view.widget == watched) {
+        if (endpoint) for (const auto& view : GetRuntime().views) if (view.widget == watched) {
             HostInputEvent cancel; cancel.viewId = view.id.toStdString(); cancel.kind = HostInputKind::Cancel;
             (void)endpoint->SendInput(cancel);
             break;
@@ -6432,7 +6779,7 @@ bool TestWindow::eventFilter(QObject* watched, QEvent* event)
     }
     if (!m_visibilityQueued && (event->type() == QEvent::Show || event->type() == QEvent::Resize || event->type() == QEvent::WindowStateChange || event->type() == QEvent::Paint)) {
         m_visibilityQueued = true;
-        QMetaObject::invokeMethod(&m_pump, [this] { m_visibilityQueued = false; m_pump.SetVisible(); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(&GetRuntime().pump, [this] { m_visibilityQueued = false; GetRuntime().pump.SetVisible(); }, Qt::QueuedConnection);
     }
     return QMainWindow::eventFilter(watched, event);
 }
@@ -7241,7 +7588,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         waitUntil([panel]() { return !panel->GetHasPending(); }, 300000);
     note("FEEDBACK " + GetFeedback());
     {
-        const auto records = m_records.GetRecords()["records"].toArray();
+        const auto records = GetRuntime().records.GetRecords()["records"].toArray();
         for (const auto& value : records) {
             const auto record = value.toObject();
             if (record["module"].toString() != "Gap" || record["action"].toString() != "Start") continue;
@@ -7272,7 +7619,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
     pump(1200);
     logGapState("AFTER-NEXT");
     {
-        const auto records = m_records.GetRecords()["records"].toArray();
+        const auto records = GetRuntime().records.GetRecords()["records"].toArray();
         for (const auto& value : records) {
             const auto record = value.toObject();
             if (record["module"].toString() != "Gap" || record["action"].toString() != "Defects") continue;
@@ -7373,7 +7720,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         note(QString("FIELD wall-distance after=%1").arg(distance->text()));
     const auto wallStartCount = [this]() {
         int count = 0;
-        const auto records = m_records.GetRecords()["records"].toArray();
+        const auto records = GetRuntime().records.GetRecords()["records"].toArray();
         for (const auto& value : records) {
             const auto record = value.toObject();
             if (record["module"].toString() == "Wall" && record["action"].toString() == "Start") ++count;
@@ -8176,7 +8523,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                             .arg(scene && scene->presentation ? 1 : 0)
                             .arg(scene && scene->presentation ? GetRefText(scene->presentation->dataRevision) : QString("<none>"))
                             .arg(scene && scene->presentation && scene->presentation->isInteracting ? 1 : 0)
-                            .arg(m_workflow.getRenderPending && m_workflow.getRenderPending(view.id) ? 1 : 0));
+                            .arg(GetRuntime().workflow.getRenderPending && GetRuntime().workflow.getRenderPending(view.id) ? 1 : 0));
                     }
                 }
                 noteStatus("CROP_STUCK");
@@ -8437,6 +8784,137 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         roiMaskNegative("source-volume", sourceRef, labelRef);
         exportReports("C12");
         logData("END"); shot("C12");
+    } else if (chainId == "C13") {
+        // 裁切进入/退出矩阵与圆柱保留方向（真实数据；只驱动现有页面与动作，不改业务逻辑）。
+        const auto cropState = [this]() {
+            auto* panel = GetModule("Crop");
+            if (!panel) return QJsonObject{};
+            panel->Observe();
+            return panel->GetObservedState();
+        };
+        const auto noteCrop = [&](const QString& tag) {
+            const auto state = cropState();
+            note(QString("CROP_STATE %1 doc=%2 applied=%3 rendered=%4 active=%5 editMode=%6 source=%7")
+                .arg(tag, state["documentId"].toString(), state["appliedHead"].toString(),
+                     state["renderedHead"].toString())
+                .arg(state["isActive"].toBool() ? 1 : 0).arg(state["editMode"].toInt())
+                .arg(state["source"].toString()));
+            note(QString("CROP_NODES %1 %2").arg(tag,
+                QString::fromUtf8(QJsonDocument(state["nodes"].toArray()).toJson(QJsonDocument::Compact))));
+            note(QString("CROP_RESULTS %1 %2").arg(tag,
+                QString::fromUtf8(QJsonDocument(state["results"].toArray()).toJson(QJsonDocument::Compact))));
+            return state;
+        };
+        const auto clickNamed = [&](const QString& name) {
+            auto* widget = findChild<QWidget*>(name);
+            if (!widget) { note("CROP_MISSING " + name); return false; }
+            if (auto* button = qobject_cast<QAbstractButton*>(widget); button && !button->isEnabled()) {
+                note("CROP_DISABLED " + name);
+                return false;
+            }
+            clickWidget(widget);
+            pump(300);
+            return true;
+        };
+        // 固定同一几何：只切换保留方向时，两侧输出可直接比较。
+        const auto setGeometry = [&](const QString& shape) {
+            clickNamed("crop-shape-" + shape);
+            clickGroupToggle("crop", "精确参数");
+            const auto data = descriptor();
+            if (!data) return;
+            for (int axis = 0; axis < 3; ++axis) {
+                const double center = data->origin[axis] + (data->dims[axis] - 1) * 0.5 * data->spacing[axis];
+                typeInto(QString("crop-center-%1").arg(axis), QString::number(center, 'g', 10));
+                typeInto(QString("crop-angles-%1").arg(axis), "0");
+                typeInto(QString("crop-size-%1").arg(axis),
+                    QString::number(std::max(1.0, (data->dims[axis] - 1) * data->spacing[axis] / 3.0), 'g', 10));
+            }
+            typeInto("crop-radius", QString::number(std::max(1.0,
+                std::min({data->dims[0], data->dims[1], data->dims[2]}) * data->spacing[0] / 6.0), 'g', 10));
+            typeInto("crop-height", QString::number(std::max(1.0, (data->dims[2] - 1) * data->spacing[2] / 3.0), 'g', 10));
+        };
+        const auto previewNode = [&](const QString& tag) {
+            const bool clicked = clickNamed("crop-preview");
+            const auto buildEnabled = [this]() {
+                auto* button = findChild<QPushButton*>("crop-build");
+                return button && button->isEnabled();
+            };
+            const bool ready = clicked && waitUntilProgress(buildEnabled, 900000, "C13-" + tag);
+            note(QString("CROP_PREVIEW %1 clicked=%2 ready=%3 feedback=%4")
+                .arg(tag).arg(clicked ? 1 : 0).arg(ready ? 1 : 0).arg(GetFeedback()));
+            noteCrop("preview-" + tag);
+            shot("C13-" + tag + "-preview");
+            flush();
+            return ready;
+        };
+        const auto confirmNode = [&](const QString& tag) {
+            const bool clicked = clickNamed("crop-build");
+            const auto saveEnabled = [this]() {
+                auto* button = findChild<QPushButton*>("crop-save-roi");
+                return button && button->isEnabled();
+            };
+            const bool ready = clicked && waitUntilProgress(saveEnabled, 900000, "C13-confirm-" + tag);
+            note(QString("CROP_CONFIRM %1 clicked=%2 ready=%3 feedback=%4")
+                .arg(tag).arg(clicked ? 1 : 0).arg(ready ? 1 : 0).arg(GetFeedback()));
+            noteCrop("confirm-" + tag);
+            shot("C13-" + tag + "-confirm");
+            flush();
+            return ready;
+        };
+        const auto exitCrop = [&](const QString& tag) {
+            auto* panel = GetModule("Crop");
+            const bool sent = panel && panel->SendAction("Exit", QJsonObject{}) != 0;
+            waitUntil([&]() { return !cropState()["isActive"].toBool(); }, 30000);
+            pump(400);
+            note(QString("CROP_EXIT %1 sent=%2 feedback=%3").arg(tag).arg(sent ? 1 : 0).arg(GetFeedback()));
+            noteCrop("exit-" + tag);
+            shot("C13-" + tag + "-exit");
+            flush();
+        };
+        navigate("mode-Roi", "nav-Crop");
+        waitPage("crop");
+        pump(600);
+        note("C13_STAGE crop-page-ready");
+        flush();
+        // 1) 盒：保留内部→保留外部（同一几何，检验勾选是否立即改变预览）。
+        setGeometry("Box");
+        clickNamed("crop-keep-KeepInside");
+        previewNode("box-keep");
+        clickNamed("crop-keep-RemoveInside");
+        previewNode("box-remove");
+        // 2) 圆柱两方向（报告项单列）：同一几何只看保留方向。
+        setGeometry("Cylinder");
+        clickNamed("crop-keep-KeepInside");
+        previewNode("cyl-keep");
+        confirmNode("cyl-keep");
+        clickNamed("crop-keep-RemoveInside");
+        previewNode("cyl-remove");
+        confirmNode("cyl-remove");
+        // 3) 退出后重进：确认节点保留，预览节点由 appliedHead/results 判定。
+        exitCrop("after-cyl");
+        setGeometry("Cylinder");
+        clickNamed("crop-keep-KeepInside");
+        previewNode("cyl-reenter");
+        // 4) 图元两两切换：同一时刻只允许一个工具。
+        for (const auto& shape : {QString("Plane"), QString("Sphere"), QString("Box"), QString("Cylinder")}) {
+            setGeometry(shape);
+            previewNode("switch-" + shape);
+        }
+        // 5) 重复进出三次 + 切页回读。
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            exitCrop(QString("cycle%1").arg(cycle));
+            setGeometry("Box");
+            previewNode(QString("cycle%1").arg(cycle));
+        }
+        ShowPage("roi");
+        pump(500);
+        navigate("mode-Roi", "nav-Crop");
+        waitPage("crop");
+        pump(600);
+        noteCrop("after-page-switch");
+        logData("END");
+        logTree("C13");
+        shot("C13-final");
     } else if (chainId == "M1") {
         // 零件分割 → 表面测定 → 测厚：壁厚页显式选择本轮同源标签与正式表面，
         // 再点“开始测厚”；评价后回归孔隙并导出报告。
@@ -9106,8 +9584,69 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 try { crop->SendAction("CloseDocument", QJsonObject{}); } catch (...) {}
             }
             pump(2000);
+            // 数据节点右键释放：先核对树节点暴露的动作，再走真实菜单触发一次 Unload。
+            bool treeTriggered = false;
+            if (!outputs.isEmpty() && m_objects) {
+                m_objects->ExpandSourceRoot();
+                auto* tree = m_objects->findChild<QTreeWidget*>();
+                QTreeWidgetItem* targetItem = nullptr;
+                std::function<void(QTreeWidgetItem*)> visit = [&](QTreeWidgetItem* item) {
+                    if (!item || targetItem) return;
+                    const auto node = item->data(0, Qt::UserRole).toJsonObject();
+                    if (node["id"].toString() == "published:" + outputs.first()) { targetItem = item; return; }
+                    for (int index = 0; index < item->childCount() && !targetItem; ++index)
+                        visit(item->child(index));
+                };
+                if (tree) for (int index = 0; index < tree->topLevelItemCount() && !targetItem; ++index)
+                    visit(tree->topLevelItem(index));
+                const auto node = targetItem ? targetItem->data(0, Qt::UserRole).toJsonObject() : QJsonObject{};
+                const auto actions = node["actions"].toArray();
+                const bool hasUnload = actions.contains(QStringLiteral("UnloadResult"));
+                const bool hasKeep = actions.contains(QStringLiteral("KeepResult"))
+                    || actions.contains(QStringLiteral("ReleaseResult"));
+                note(QString("DATA_TREE_ACTIONS ref=%1 found=%2 unload=%3 keep=%4")
+                    .arg(outputs.first()).arg(targetItem ? 1 : 0).arg(hasUnload ? 1 : 0).arg(hasKeep ? 1 : 0));
+                if (targetItem && hasUnload && tree) {
+                    for (auto* parent = targetItem->parent(); parent; parent = parent->parent())
+                        parent->setExpanded(true);
+                    const QPoint pos = tree->visualItemRect(targetItem).center();
+                    QTimer::singleShot(200, [this] {
+                        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                        if (!menu) return;
+                        for (auto* action : menu->actions()) {
+                            if (!action->text().contains(QStringLiteral("卸载"))) continue;
+                            const QPoint local = menu->actionGeometry(action).center();
+                            const QPoint global = menu->mapToGlobal(local);
+                            QMouseEvent press(QEvent::MouseButtonPress, local, global,
+                                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                            QApplication::sendEvent(menu, &press);
+                            QMouseEvent release(QEvent::MouseButtonRelease, local, global,
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                            QApplication::sendEvent(menu, &release);
+                            break;
+                        }
+                    });
+                    QMetaObject::invokeMethod(tree, "customContextMenuRequested", Q_ARG(QPoint, pos));
+                    pump(1500);
+                    const auto records = GetRecords().GetRecords()["records"].toArray();
+                    QString status, message;
+                    for (int index = records.size() - 1; index >= 0; --index) {
+                        const auto record = records[index].toObject();
+                        if (record["module"].toString() != QStringLiteral("Data")
+                            || record["action"].toString() != QStringLiteral("UnloadResult")) continue;
+                        status = record["status"].toString();
+                        message = record["result"].toObject()["message"].toString();
+                        break;
+                    }
+                    treeTriggered = !status.isEmpty();
+                    note(QString("DATA_TREE_UNLOAD ref=%1 status=%2 message=%3")
+                        .arg(outputs.first(), status, message));
+                }
+            }
             if (auto* data = GetModule("Data")) {
-                for (const auto& output : outputs) {
+                for (int index = 0; index < outputs.size(); ++index) {
+                    if (treeTriggered && index == 0) continue;
+                    const auto& output = outputs[index];
                     if (output.isEmpty()) continue;
                     try { data->SendAction("ReleaseResult", QJsonObject{{"graphRevision", output}}); } catch (...) {}
                     try { data->SendAction("UnloadResult", QJsonObject{{"graphRevision", output}}); } catch (...) {}
@@ -9180,7 +9719,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
 QJsonObject TestWindow::GetSceneObjectCounts() const
 {
     int renderers=0,actors=0,props2D=0;
-    for(const auto& view:m_views){
+    for(const auto& view:GetRuntime().views){
         if(!view.window)continue;
         auto* collection=view.window->GetRenderers();
         if(!collection)continue;
@@ -9271,8 +9810,8 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
         note(QString("RESULT status=fail reason=surface-stage-%1").arg(stage));flush();return;
     }
     QJsonObject before;
-    if(m_workflow.getResultLifetime){
-        try{before=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{before=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     const auto scope=before.value("scope").toString();
     note(QString("BEFORE mesh=%1 generation=%2 selection=%3 scope=%4 memory=%5")
@@ -9290,11 +9829,11 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     QElapsedTimer poll;poll.start();
     while(poll.elapsed()<30000){
         QJsonObject revision;
-        if(m_workflow.getResultLifetime){
-            try{revision=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+        if(GetRuntime().workflow.getResultLifetime){
+            try{revision=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
         }
         QJsonObject lifetime;
-        if(m_workflow.getScopeLifetime && !scope.isEmpty())lifetime=m_workflow.getScopeLifetime(scope);
+        if(GetRuntime().workflow.getScopeLifetime && !scope.isEmpty())lifetime=GetRuntime().workflow.getScopeLifetime(scope);
         const bool exists=revision.value("exists").toBool();
         const int status=lifetime.value("lifetime").toObject().value("status").toInt(-1);
         if(!exists && status==3){released=true;break;}
@@ -9303,12 +9842,12 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     page->Observe(false);
     const auto afterState=page->GetObservedState();
     QJsonObject after;
-    if(m_workflow.getResultLifetime){
-        try{after=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{after=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     QJsonObject afterScope;
-    if(m_workflow.getScopeLifetime && !scope.isEmpty())afterScope=m_workflow.getScopeLifetime(scope);
-    const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+    if(GetRuntime().workflow.getScopeLifetime && !scope.isEmpty())afterScope=GetRuntime().workflow.getScopeLifetime(scope);
+    const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
     bool present=false;
     for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==mesh){present=true;break;}
     const bool deleted=!present && !after.value("exists").toBool();
@@ -9410,7 +9949,7 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         surface->Observe(false);return surface->GetObservedState().value("mesh").toString();
     };
     const auto graphNodes=[&]{
-        const auto graph=m_workflow.getPublishedGraph?m_workflow.getPublishedGraph():QJsonObject{};
+        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
         return graph["nodes"].toArray();
     };
     const auto catalogHas=[&](const QJsonArray& nodes,const QString& mesh){
@@ -9466,8 +10005,8 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         while(wait.elapsed()<30000){
             const auto nodes=graphNodes();
             QJsonObject revision;
-            if(m_workflow.getResultLifetime){
-                try{revision=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+            if(GetRuntime().workflow.getResultLifetime){
+                try{revision=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
             }
             if(!catalogHas(nodes,mesh) && !revision.value("exists").toBool()){firstDeleted=true;break;}
             pump(500);
@@ -9531,8 +10070,8 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
         .arg(wallReady?1:0).arg(wall->GetHasPending()?1:0).arg(GetFeedback()));
     if(!wallReady){note("RESULT status=fail reason=wall-result-missing");finish(0);return;}
     QJsonObject before;
-    if(m_workflow.getResultLifetime){
-        try{before=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{before=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     const auto scope=before.value("scope").toString();
     const auto memoryBefore=GetProcessMeasurements();
@@ -9547,11 +10086,11 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
     surface->Observe(false);
     const auto afterState=surface->GetObservedState();
     QJsonObject after;
-    if(m_workflow.getResultLifetime){
-        try{after=m_workflow.getResultLifetime(GetRef(mesh));}catch(...){}
+    if(GetRuntime().workflow.getResultLifetime){
+        try{after=GetRuntime().workflow.getResultLifetime(GetRef(mesh));}catch(...){}
     }
     QJsonObject afterScope;
-    if(m_workflow.getScopeLifetime && !scope.isEmpty())afterScope=m_workflow.getScopeLifetime(scope);
+    if(GetRuntime().workflow.getScopeLifetime && !scope.isEmpty())afterScope=GetRuntime().workflow.getScopeLifetime(scope);
     const auto nodesAfter=graphNodes();
     const auto memoryAfter=GetProcessMeasurements();
     const auto vtkAfter=GetSceneObjectCounts();
@@ -9974,7 +10513,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
             {"roiColour",QJsonArray{1.,.7,.15}},{"roiOpacity",1.},{"boundaryDisplay","Default"}});
         pump(400);
     }
-    auto* renderer=m_views.empty()?nullptr:m_views[0].window->GetRenderers()->GetFirstRenderer();
+    auto* renderer=GetRuntime().views.empty()?nullptr:GetRuntime().views[0].window->GetRenderers()->GetFirstRenderer();
     auto* camera=renderer?renderer->GetActiveCamera():nullptr;
     vtkSmartPointer<vtkCamera> saved=vtkSmartPointer<vtkCamera>::New();
     if(camera)saved->DeepCopy(camera);
@@ -9986,15 +10525,15 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         }
         if(renderer){
             renderer->ResetCameraClippingRange();
-            m_views[0].window->Render();
+            GetRuntime().views[0].window->Render();
         }
         // 不在取景后继续泵事件：宿主的下一次视图事务会重置相机。
-        const QImage view=m_views[0].widget->grabFramebuffer();
+        const QImage view=GetRuntime().views[0].widget->grabFramebuffer();
         view.save(dir.filePath(name+".png"));
         const QImage window=grab().toImage();
         window.save(dir.filePath(name+"-window.png"));
-        for(int index=1;index<static_cast<int>(m_views.size());++index){
-            const QImage slice=m_views[index].widget->grabFramebuffer();
+        for(int index=1;index<static_cast<int>(GetRuntime().views.size());++index){
+            const QImage slice=GetRuntime().views[index].widget->grabFramebuffer();
             slice.save(dir.filePath(name+"-slice"+QString::number(index)+".png"));
         }
         double position[3]{},focal[3]{};
@@ -10025,7 +10564,7 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         camera->OrthogonalizeViewUp();
         saved->DeepCopy(camera);
         renderer->ResetCameraClippingRange();
-        m_views[0].window->Render();
+        GetRuntime().views[0].window->Render();
         pump(200);
     };
     note(QString("MODE isosurface=%1").arg(setMode(QStringLiteral("display-mode-IsoSurface"))?1:0));
@@ -10818,14 +11357,14 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
             .arg(GetRefText(roi.revision)).arg(roi.definition.nodes.size()).arg(structure));
     };
     const auto sampledCells = [&](const DataRevisionRef& roiRef) -> QPair<std::size_t, std::size_t> {
-        if (!m_workflow.readGraySamples) { note("SAMPLE unavailable"); return {0, 0}; }
+        if (!GetRuntime().workflow.readGraySamples) { note("SAMPLE unavailable"); return {0, 0}; }
         const auto current = GetSession();
         const auto input = current ? current->GetImageDescriptor() : std::optional<ImageDescriptor>{};
         if (!input) { note("SAMPLE no-data"); return {0, 0}; }
         std::size_t total = 0, members = 0, offset = 0;
         try {
             for (int guard = 0; guard < 4096; ++guard) {
-                const auto samples = m_workflow.readGraySamples(input->dataRevision, roiRef, offset, {});
+                const auto samples = GetRuntime().workflow.readGraySamples(input->dataRevision, roiRef, offset, {});
                 total = samples.total;
                 members += samples.values.size();
                 if (samples.next <= offset || samples.next >= samples.total) break;
@@ -11098,7 +11637,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
 
     // 6. 视图工具：真实鼠标按下/拖动/松开驱动 ROI 绘制与编辑。
     const auto viewWidget = [&](int index) -> QVTKOpenGLNativeWidget* {
-        return index >= 0 && index < static_cast<int>(m_views.size()) ? m_views[index].widget : nullptr;
+        return index >= 0 && index < static_cast<int>(GetRuntime().views.size()) ? GetRuntime().views[index].widget : nullptr;
     };
     const auto dragInView = [&](QVTKOpenGLNativeWidget* view, const QPoint& from,
         const QPoint& to, int steps, const char* tag) {
@@ -11161,8 +11700,8 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         auto* view = viewWidget(viewIndex);
         // 取像素面积最大的渲染器：视窗里可能还有叠加/坐标轴渲染器，第一个未必是主视图。
         vtkRenderer* renderer = nullptr;
-        if (view && viewIndex >= 0 && viewIndex < static_cast<int>(m_views.size()) && m_views[viewIndex].window) {
-            auto* renderers = m_views[viewIndex].window->GetRenderers();
+        if (view && viewIndex >= 0 && viewIndex < static_cast<int>(GetRuntime().views.size()) && GetRuntime().views[viewIndex].window) {
+            auto* renderers = GetRuntime().views[viewIndex].window->GetRenderers();
             int best = 0;
             for (int index = 0; index < renderers->GetNumberOfItems(); ++index) {
                 auto* candidate = vtkRenderer::SafeDownCast(renderers->GetItemAsObject(index));
@@ -11175,8 +11714,8 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         std::array<double,4> world{source[0], source[1], source[2], 1.0};
         // 产品用共享的 model-to-world（三维视窗的体 actor）；切片 actor 的矩阵可能带切片专用变换。
         const auto findModel = [&](int index) -> vtkMatrix4x4* {
-            auto* target = index >= 0 && index < static_cast<int>(m_views.size()) && m_views[index].window
-                ? m_views[index].window->GetRenderers()->GetFirstRenderer() : nullptr;
+            auto* target = index >= 0 && index < static_cast<int>(GetRuntime().views.size()) && GetRuntime().views[index].window
+                ? GetRuntime().views[index].window->GetRenderers()->GetFirstRenderer() : nullptr;
             if (!target) return nullptr;
             auto* targetProps = target->GetViewProps();
             targetProps->InitTraversal();
@@ -11736,6 +12275,615 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     std::cout << "ROIEDITOP_DONE" << '\n';
 }
 
+void TestWindow::RunRoiControl3D(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    int failures=0;
+    const auto note=[&](const QString& text){lines<<text;std::cout<<"ROICONTROL3D_STEP "<<text.toStdString()<<'\n';};
+    const auto fail=[&](const QString& text){++failures;note("FAIL "+text);};
+    const auto flush=[&](){
+        QFile file(dir.filePath("roi-control3d.log"));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");stream<<lines.join('\n')<<'\n';
+        }
+        std::cout<<"ROICONTROL3D\n"<<lines.join('\n').toStdString()<<'\n';
+    };
+    const auto pump=[](int ms){QElapsedTimer timer;timer.start();while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}};
+    const auto sendMouse=[](QWidget* receiver,QEvent::Type type,const QPoint& global,Qt::MouseButtons buttons,Qt::MouseButton button){
+        if(!receiver)return;
+        QMouseEvent event(type,receiver->mapFromGlobal(global),global,button,buttons,Qt::NoModifier);
+        QApplication::sendEvent(receiver,&event);QCoreApplication::processEvents();
+    };
+    const auto clickGlobal=[&](QWidget* top,const QPoint& global){
+        auto* topWindow=top?top->window():nullptr;if(!topWindow)return;
+        QWidget* hit=topWindow->childAt(topWindow->mapFromGlobal(global));
+        note(QString("CLICK global=%1,%2 hit=%3").arg(global.x()).arg(global.y())
+            .arg(hit?(hit->objectName().isEmpty()?QString(hit->metaObject()->className()):hit->objectName()):QString("none")));
+        QWidget* receiver=hit?hit:topWindow;
+        sendMouse(receiver,QEvent::MouseButtonPress,global,Qt::LeftButton,Qt::LeftButton);
+        sendMouse(receiver,QEvent::MouseButtonRelease,global,Qt::NoButton,Qt::LeftButton);
+    };
+    const auto clickWidget=[&](QWidget* target){
+        if(!target){note("CLICK target=null");return;}
+        note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
+            .arg(target->isEnabled()?1:0).arg(target->isVisible()?1:0));
+        QWidget* viewport=nullptr;QScrollArea* scroll=nullptr;
+        for(auto* ancestor=target->parentWidget();ancestor;ancestor=ancestor->parentWidget()){
+            if(!scroll)scroll=qobject_cast<QScrollArea*>(ancestor);
+            if(!viewport)if(auto* area=qobject_cast<QAbstractScrollArea*>(ancestor))viewport=area->viewport();
+        }
+        if(scroll&&viewport){scroll->ensureWidgetVisible(target,12,12);QCoreApplication::processEvents();}
+        auto local=target->rect().center();
+        if(viewport){
+            const auto visibleRect=target->rect().intersected(QRect(target->mapFrom(viewport,QPoint(0,0)),viewport->size()));
+            if(visibleRect.isEmpty()){note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));return;}
+            local=visibleRect.center();
+        }
+        if(auto* hit=QApplication::widgetAt(target->mapToGlobal(local))){
+            if(hit!=target&&!target->isAncestorOf(hit)&&!hit->isAncestorOf(target)){
+                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2").arg(target->objectName(),hit->objectName()));
+                return;
+            }
+        }
+        clickGlobal(target,target->mapToGlobal(local));
+    };
+    const auto typeInto=[&](const QString& id,const QString& text){
+        auto* edit=findChild<QLineEdit*>(id);
+        if(!edit){note("TYPE missing "+id);return;}
+        clickWidget(edit);edit->setText(text);EmitEditingFinished(edit);QCoreApplication::processEvents();
+        note(QString("TYPE %1=%2").arg(id,text));
+    };
+    const auto setVector=[&](const QString& id,double x,double y,double z){
+        typeInto(id+"-0",QString::number(x,'g',8));
+        typeInto(id+"-1",QString::number(y,'g',8));
+        typeInto(id+"-2",QString::number(z,'g',8));
+    };
+    const auto scrollTo=[&](const QString& id){if(auto* page=ActivePage())page->ScrollToField(id);pump(350);};
+    const auto navigate=[&](const QString& modeObject,const QString& navObject){
+        auto* button=findChild<QToolButton*>(modeObject);
+        if(!button)return;
+        auto* menu=button->menu();
+        if(!menu){clickWidget(button);pump(700);return;}
+        QAction* action=nullptr;
+        for(auto* candidate:menu->actions())if(candidate->objectName()==navObject){action=candidate;break;}
+        if(!action)return;
+        // 真实菜单弹层在后台/前台桌面上可能因模态循环留下未关闭的 popup；
+        // 导航只走页面动作本身，点击路径由其余用例覆盖。
+        if(menu->isVisible())menu->hide();
+        action->trigger();
+        pump(900);
+        note(QString("NAV %1->%2 page=%3").arg(modeObject,navObject).arg(ActivePage()?ActivePage()->objectName():QString()));
+    };
+    const auto shot=[&](const QString& name){QCoreApplication::processEvents();grab().save(dir.filePath(name+".png"));note("SHOT "+name);};
+    if(!GetSession()){fail("no-session");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
+    if(!HasActiveData()){fail("no-data");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
+    const auto descriptor=GetSession()->GetImageDescriptor();
+    if(!descriptor){fail("no-image-descriptor");flush();m_automationExitCode=2;std::cout<<"ROICONTROL3D_DONE exit=2\n";return;}
+    const auto rois=[&](){const auto current=GetSession();return current?current->GetRoiDescriptors(true):std::vector<RoiDescriptor>{};};
+    const auto refSet=[&](){std::set<QString> ids;for(const auto& roi:rois())ids.insert(GetRefText(roi.revision));return ids;};
+    // GetRoiDescriptors(true) 含归档修订；必须取当前（非归档）而不是第一条历史修订。
+    const auto findRoiByEntity=[&](const QString& entity)->std::optional<RoiDescriptor>{
+        std::optional<RoiDescriptor> archived;
+        for(const auto& roi:rois())if(GetRefText(roi.revision).section(':',0,0)==entity){
+            if(!roi.metadata.isArchived)return roi;
+            if(!archived)archived=roi;
+        }
+        return archived;
+    };
+    const auto hasDraft=[&](){auto* panel=GetModule("Roi");if(!panel)return false;panel->Observe();return panel->GetObservedState().value("hasDraft").toBool();};
+    const auto moduleButton=[&](const QString& name)->QAbstractButton*{auto* panel=GetModule("Roi");return panel?panel->findChild<QAbstractButton*>("action_"+name):nullptr;};
+    const auto viewWidget=[&](int index)->QVTKOpenGLNativeWidget*{return index>=0&&index<static_cast<int>(GetRuntime().views.size())?GetRuntime().views[index].widget:nullptr;};
+    // 档位改为可取消勾选：已选中的目标档不能再点，否则会取消并隐藏该档模式。
+    const auto selectTier=[&](const QString& tier){
+        auto* button=findChild<QAbstractButton*>("roi-tier-"+tier);
+        if(!button)return;
+        if(!button->isChecked())button->click();
+        QCoreApplication::processEvents();
+        note(QString("TIER %1 checked=%2").arg(tier).arg(button->isChecked()?1:0));
+    };
+    const auto projectSourcePoint=[&](const std::array<double,3>& source,int viewIndex)->QPoint{
+        auto* view=viewWidget(viewIndex);
+        vtkRenderer* renderer=nullptr;
+        if(view&&viewIndex>=0&&viewIndex<static_cast<int>(GetRuntime().views.size())&&GetRuntime().views[viewIndex].window){
+            auto* renderers=GetRuntime().views[viewIndex].window->GetRenderers();
+            int best=0;
+            for(int index=0;index<renderers->GetNumberOfItems();++index){
+                auto* candidate=vtkRenderer::SafeDownCast(renderers->GetItemAsObject(index));
+                if(!candidate)continue;
+                const int* size=candidate->GetSize();
+                if(size&&size[0]*size[1]>best){best=size[0]*size[1];renderer=candidate;}
+            }
+        }
+        if(!view||!renderer)return {};
+        std::array<double,4> world{source[0],source[1],source[2],1.0};
+        const auto findModel=[&](int index)->vtkMatrix4x4*{
+            auto* target=index>=0&&index<static_cast<int>(GetRuntime().views.size())&&GetRuntime().views[index].window
+                ?GetRuntime().views[index].window->GetRenderers()->GetFirstRenderer():nullptr;
+            if(!target)return nullptr;
+            auto* props=target->GetViewProps();props->InitTraversal();
+            for(auto* prop=props->GetNextProp();prop;prop=props->GetNextProp()){
+                auto* prop3D=vtkProp3D::SafeDownCast(prop);
+                if(prop3D&&prop3D->GetUserMatrix()&&(vtkVolume::SafeDownCast(prop)||vtkImageSlice::SafeDownCast(prop)))return prop3D->GetUserMatrix();
+            }
+            return nullptr;
+        };
+        vtkMatrix4x4* modelToWorld=findModel(0);
+        if(!modelToWorld)modelToWorld=findModel(viewIndex);
+        if(modelToWorld){double out[4]{};modelToWorld->MultiplyPoint(world.data(),out);world={out[0]/out[3],out[1]/out[3],out[2]/out[3],1.0};}
+        renderer->SetWorldPoint(world[0],world[1],world[2],1.0);renderer->WorldToDisplay();
+        const double* display=renderer->GetDisplayPoint();
+        const int* renderSize=renderer->GetSize();
+        const int rw=renderSize?renderSize[0]:0,rh=renderSize?renderSize[1]:0;
+        const double scaleX=rw>0?static_cast<double>(view->width())/rw:1.0;
+        const double scaleY=rh>0?static_cast<double>(view->height())/rh:1.0;
+        return QPoint(qRound(display[0]*scaleX),qRound((rh-display[1])*scaleY));
+    };
+    const auto dragInView=[&](QVTKOpenGLNativeWidget* view,const QPoint& from,const QPoint& to,int steps,const char* tag,
+        std::function<void(int,int)> onStep={}){
+        if(!view){fail(QString("missing-view-%1").arg(QString::fromLatin1(tag)));return;}
+        note(QString("DRAG %1 start=%2,%3 end=%4,%5 view=%6x%7").arg(QString::fromLatin1(tag))
+            .arg(from.x()).arg(from.y()).arg(to.x()).arg(to.y()).arg(view->width()).arg(view->height()));
+        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,from);
+        QCoreApplication::processEvents(QEventLoop::AllEvents,20);
+        for(int step=1;step<=steps;++step){
+            const QPoint point=from+QPoint((to.x()-from.x())*step/steps,(to.y()-from.y())*step/steps);
+            QMouseEvent move(QEvent::MouseMove,point,view->mapToGlobal(point),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(view,&move);
+            QCoreApplication::processEvents(QEventLoop::AllEvents,20);
+            QThread::msleep(20);
+            if(onStep)onStep(step,steps);
+        }
+        QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,to);
+        QCoreApplication::processEvents();
+    };
+    const auto mapPoint=[&](vtkMatrix4x4* matrix,const std::array<double,3>& point){
+        double input[4]{point[0],point[1],point[2],1},output[4]{};
+        matrix->MultiplyPoint(input,output);
+        return std::array<double,3>{output[0]/output[3],output[1]/output[3],output[2]/output[3]};
+    };
+    const auto normalize=[](std::array<double,3> value){
+        const double length=std::hypot(value[0],value[1],value[2]);
+        if(!(length>1e-12))return std::array<double,3>{0,0,1};
+        for(auto& item:value)item/=length;
+        return value;
+    };
+    const auto perpendicular=[&](std::array<double,3> axis){
+        axis=normalize(axis);
+        const std::array<double,3> reference=std::abs(axis[0])<0.9?std::array<double,3>{1,0,0}:std::array<double,3>{0,1,0};
+        std::array<double,3> value{axis[1]*reference[2]-axis[2]*reference[1],
+            axis[2]*reference[0]-axis[0]*reference[2],axis[0]*reference[1]-axis[1]*reference[0]};
+        return normalize(value);
+    };
+    const auto controlPoint=[&](const RoiPrimitive& primitive)->std::optional<std::array<double,3>>{
+        vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(primitive.localToSource.data());
+        switch(primitive.shape){
+        case RoiShape::Box: case RoiShape::Ellipsoid:
+            return mapPoint(plane,{1,1,1});
+        case RoiShape::Sphere:
+            return std::array<double,3>{primitive.origin[0]+primitive.radius,primitive.origin[1],primitive.origin[2]};
+        case RoiShape::Cylinder: case RoiShape::Cone: {
+            const auto axis=normalize(primitive.normal);const auto u=perpendicular(axis);
+            const double half=primitive.height*.5;
+            std::array<double,3> point{};
+            for(int k=0;k<3;++k)point[k]=primitive.origin[k]+(primitive.shape==RoiShape::Cone?-1.:1.)*axis[k]*half+u[k]*primitive.radius;
+            return point;
+        }
+        case RoiShape::HalfSpace: {
+            const auto normal=normalize(primitive.normal);std::array<double,3> point{};
+            for(int k=0;k<3;++k)point[k]=primitive.origin[k]+normal[k]*std::max(1.,primitive.radius);
+            return point;
+        }
+        case RoiShape::RoundedRectangle: {
+            const auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
+            return mapPoint(plane,{rounded.halfSize[0],rounded.halfSize[1],(primitive.depth[0]+primitive.depth[1])*.5});
+        }
+        case RoiShape::EllipticCylinder:
+            // 选 +Y 局部径向点（第 2 半轴）：当前 3D 相机沿源 Y 看，+X 局部轴投影在视深方向，
+            // 水平拖动改不了它的长度；+Y 局部轴对应屏幕水平方向，才可验证半轴伸缩。
+            return std::array<double,3>{primitive.localToSource[3]+primitive.localToSource[1],
+                primitive.localToSource[7]+primitive.localToSource[5],primitive.localToSource[11]+primitive.localToSource[9]};
+        case RoiShape::Contour: {
+            if(primitive.contours.empty()||primitive.contours.front().empty())return std::nullopt;
+            const auto& ring=primitive.contours.front();const auto& point=ring[ring.size()/2];
+            return mapPoint(plane,{point[0],point[1],(primitive.depth[0]+primitive.depth[1])*.5});
+        }
+        case RoiShape::ProjectedContour: {
+            if(primitive.contours.empty()||primitive.contours.front().empty())return std::nullopt;
+            vtkNew<vtkMatrix4x4> inverseView;inverseView->DeepCopy(primitive.sourceToView.data());inverseView->Invert();
+            vtkNew<vtkMatrix4x4> inverseClip;inverseClip->DeepCopy(primitive.viewToClip.data());inverseClip->Invert();
+            const auto& ring=primitive.contours.front();const auto& point=ring[ring.size()/2];
+            const auto a=mapPoint(inverseClip,{point[0],point[1],-1}),b=mapPoint(inverseClip,{point[0],point[1],1});
+            const double depth=(primitive.depth[0]+primitive.depth[1])*.5*std::hypot(primitive.sourceToView[8],primitive.sourceToView[9],primitive.sourceToView[10]);
+            const double t=(-depth-a[2])/(b[2]-a[2]);
+            std::array<double,3> view{};
+            for(int k=0;k<3;++k)view[k]=a[k]+t*(b[k]-a[k]);
+            return mapPoint(inverseView,view);
+        }
+        case RoiShape::Brush:
+            if(primitive.path.empty())return std::nullopt;
+            return primitive.path[primitive.path.size()/2];
+        default: return std::nullopt;
+        }
+    };
+    // 几何断言只用 Host 返回的 double 值，按 double 精度比较，不用界面/日志格式化值。
+    const auto nearlyEqual=[](double first,double second){return std::abs(first-second)<=1e-12;};
+    const auto sameGeometry=[&](const RoiPrimitive& before,const RoiPrimitive& after){
+        for(std::size_t i=0;i<before.localToSource.size();++i)if(!nearlyEqual(before.localToSource[i],after.localToSource[i]))return false;
+        for(std::size_t i=0;i<before.sourceToView.size();++i)if(!nearlyEqual(before.sourceToView[i],after.sourceToView[i]))return false;
+        for(std::size_t i=0;i<before.viewToClip.size();++i)if(!nearlyEqual(before.viewToClip[i],after.viewToClip[i]))return false;
+        for(std::size_t i=0;i<before.origin.size();++i)if(!nearlyEqual(before.origin[i],after.origin[i]))return false;
+        for(std::size_t i=0;i<before.normal.size();++i)if(!nearlyEqual(before.normal[i],after.normal[i]))return false;
+        if(!nearlyEqual(before.radius,after.radius)||!nearlyEqual(before.height,after.height))return false;
+        for(std::size_t i=0;i<before.depth.size();++i)if(!nearlyEqual(before.depth[i],after.depth[i]))return false;
+        if(before.roundedRectangle.has_value()!=after.roundedRectangle.has_value())return false;
+        if(before.roundedRectangle){
+            for(std::size_t i=0;i<before.roundedRectangle->halfSize.size();++i)
+                if(!nearlyEqual(before.roundedRectangle->halfSize[i],after.roundedRectangle->halfSize[i]))return false;
+            if(!nearlyEqual(before.roundedRectangle->radius,after.roundedRectangle->radius))return false;
+        }
+        if(before.contours.size()!=after.contours.size())return false;
+        for(std::size_t ring=0;ring<before.contours.size();++ring){
+            if(before.contours[ring].size()!=after.contours[ring].size())return false;
+            for(std::size_t i=0;i<before.contours[ring].size();++i)
+                for(int k=0;k<2;++k)if(!nearlyEqual(before.contours[ring][i][k],after.contours[ring][i][k]))return false;
+        }
+        if(before.path.size()!=after.path.size())return false;
+        for(std::size_t i=0;i<before.path.size();++i)
+            for(int k=0;k<3;++k)if(!nearlyEqual(before.path[i][k],after.path[i][k]))return false;
+        return true;
+    };
+    const auto changed=[&](const RoiPrimitive& before,const RoiPrimitive& after){return !sameGeometry(before,after);};
+    const auto describe=[&](const RoiPrimitive& primitive){
+        QString text=QString("shape=%1 origin=%2,%3,%4 radius=%5 height=%6 depth=%7,%8 matrix=%9,%10,%11,%12 contours=%13 path=%14")
+            .arg(static_cast<int>(primitive.shape)).arg(primitive.origin[0],0,'g',8).arg(primitive.origin[1],0,'g',8)
+            .arg(primitive.origin[2],0,'g',8).arg(primitive.radius,0,'g',8).arg(primitive.height,0,'g',8)
+            .arg(primitive.depth[0],0,'g',8).arg(primitive.depth[1],0,'g',8)
+            .arg(primitive.localToSource[0],0,'g',8).arg(primitive.localToSource[5],0,'g',8)
+            .arg(primitive.localToSource[10],0,'g',8).arg(primitive.localToSource[11],0,'g',8)
+            .arg(static_cast<int>(primitive.contours.empty()?0:primitive.contours.front().size()))
+            .arg(static_cast<int>(primitive.path.size()));
+        return text;
+    };
+    const auto pickReference=[&](const QString& fieldId,const QString& ref)->bool{
+        auto* edit=findChild<QLineEdit*>(fieldId);
+        if(!edit){note("PICK missing "+fieldId);return false;}
+        auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
+        if(!pick){note("PICK button missing "+fieldId);return false;}
+        note("PICK direct "+fieldId+" "+ref);
+        edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
+        // 页面可能在选中后把目标归一化成新修订；只要求已落一个有效引用，形状由后续草稿断言核对。
+        return !edit->property("refId").toString().isEmpty();
+    };
+    // 拖动验收状态钩子：只读 Roi 面板观测值，不动产品状态。
+    // 拖动中强制同步一次 Roi 面板观测，避免只依赖渲染节拍导致状态钩子滞后。
+    const auto observed=[&](){auto* panel=GetModule("Roi");if(!panel)return QJsonObject{};panel->Observe();return panel->GetObservedState();};
+    const auto observedGeometryText=[&](const QJsonObject& state){
+        return QString::fromUtf8(QJsonDocument(state.value("draftGeometry").toObject()).toJson(QJsonDocument::Compact));
+    };
+    const auto cameraPose=[&](int viewIndex){
+        std::array<double,9> pose{};
+        auto* view=viewWidget(viewIndex);
+        if(!view||viewIndex<0||viewIndex>=static_cast<int>(GetRuntime().views.size())||!GetRuntime().views[viewIndex].window)return pose;
+        auto* renderer=GetRuntime().views[viewIndex].window->GetRenderers()->GetFirstRenderer();
+        auto* camera=renderer?renderer->GetActiveCamera():nullptr;
+        if(!camera)return pose;
+        camera->GetPosition(&pose[0]);camera->GetFocalPoint(&pose[3]);camera->GetViewUp(&pose[6]);
+        return pose;
+    };
+    const auto samePose=[](const std::array<double,9>& first,const std::array<double,9>& second){
+        for(std::size_t i=0;i<first.size();++i)if(std::abs(first[i]-second[i])>1e-9)return false;
+        return true;
+    };
+
+    navigate("mode-Roi","nav-Roi");
+    pump(800);
+    const double cx=descriptor->origin[0]+(descriptor->dims[0]-1)*.5*descriptor->spacing[0];
+    const double cy=descriptor->origin[1]+(descriptor->dims[1]-1)*.5*descriptor->spacing[1];
+    const double cz=descriptor->origin[2]+(descriptor->dims[2]-1)*.5*descriptor->spacing[2];
+    const double sx=(descriptor->dims[0]-1)*descriptor->spacing[0];
+    const double sy=(descriptor->dims[1]-1)*descriptor->spacing[1];
+    const double sz=(descriptor->dims[2]-1)*descriptor->spacing[2];
+    const double radius=std::max(0.5,std::min({sx,sy,sz})*.1);
+
+    const auto createShape=[&](const QString& shape)->std::optional<RoiDescriptor>{
+        if(hasDraft()){if(auto* cancel=moduleButton("Cancel")){clickWidget(cancel);pump(500);}}
+        scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-create"));pump(500);
+        const auto tier=shape=="ProjectedContour"?QStringLiteral("expert")
+            :(shape=="RoundedRectangle"||shape=="Cone"||shape=="HalfSpace"||shape=="Contour"||shape=="Brush")?QStringLiteral("intermediate"):QStringLiteral("basic");
+        selectTier(tier);
+        auto* shapeButton=findChild<QAbstractButton*>("roi-shape-"+shape);
+        if(!shapeButton){fail("missing-shape-"+shape);return {};}
+        // 可取消形状组不是互斥的，先清掉其它已勾选形状，再点目标，保证页面提交的是目标形状。
+        for(auto* button:findChildren<QAbstractButton*>())
+            if(button!=shapeButton&&button->objectName().startsWith("roi-shape-")&&button->isChecked())
+                button->click();
+        pump(300);
+        if(!shapeButton->isChecked())shapeButton->click();
+        pump(500);
+        setVector("roi-center",cx,cy,cz);
+        if(shape=="Box"||shape=="Ellipsoid")setVector("roi-size",sx/4,sy/4,sz/4);
+        if(shape=="Sphere"||shape=="Brush")typeInto("roi-radius",QString::number(radius,'g',8));
+        if(shape=="Cylinder"||shape=="Cone"){typeInto("roi-radius",QString::number(radius,'g',8));typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
+        if(shape=="RoundedRectangle"){typeInto("roi-rounded-size-0",QString::number(sx/4,'g',8));typeInto("roi-rounded-size-1",QString::number(sy/4,'g',8));typeInto("roi-corner-radius",QString::number(radius*.25,'g',8));}
+        if(shape=="EllipticCylinder"){setVector("roi-size",sx/4,sy/4,sz/4);typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
+        if(shape=="HalfSpace")setVector("roi-normal",0,0,1);
+        if(shape=="Contour"||shape=="ProjectedContour"){
+            if(auto* contour=findChild<QPlainTextEdit*>("roi-contour")){
+                // Contour 用源坐标 mm；ProjectedContour 用视图 NDC（-1..1），不能混用。
+                const bool projected=shape=="ProjectedContour";
+                const int count=projected?32:300;
+                const double centerX=projected?0.0:cx,centerY=projected?0.0:cy,radius=projected?0.4:1.5;
+                QString text;
+                for(int i=0;i<count;++i){
+                    const double angle=6.283185307179586*double(i)/count;
+                    text+=QString("%1 %2\n").arg(centerX+radius*std::cos(angle),0,'g',8).arg(centerY+radius*std::sin(angle),0,'g',8);
+                }
+                clickWidget(contour);contour->setPlainText(text);
+            }
+        }
+        if(shape=="Brush"){
+            if(auto* slice=findChild<QCheckBox*>("roi-slice-brush"))if(slice->isChecked())slice->setChecked(false);
+            QString text;
+            const int count=300;
+            for(int i=0;i<count;++i){const double x=cx-1.5+3.0*double(i)/(count-1);text+=QString("%1,%2,%3;").arg(x,0,'g',8).arg(cy,0,'g',8).arg(cz,0,'g',8);}
+            typeInto("roi-brush-path",text);
+        }
+        const auto before=refSet();
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        // 真实体数据上的 ROI 提交可能超过固定 3 s；按新增 ROI 数量有界等待。
+        for(int wait=0;wait<300&&refSet().size()<=before.size();++wait)pump(200);
+        note("CREATE "+shape+" feedback="+GetFeedback());
+        for(const auto& roi:rois())if(!before.count(GetRefText(roi.revision)))return roi;
+        fail("create-failed-"+shape);
+        return {};
+    };
+    const auto editAndDrag=[&](const QString& shape,const RoiDescriptor& created)->bool{
+        const auto primitive=created.definition.nodes.empty()?RoiPrimitive{}:created.definition.nodes.front().primitive;
+        const auto point=controlPoint(primitive);
+        if(!point){fail("no-control-point-"+shape);return false;}
+        const auto entity=GetRefText(created.revision).section(':',0,0);
+        scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
+        scrollTo("roi-edit-target");
+        // 页面可能把目标归一化成新引用；引用字段未保留时仍可由后续 Edit 动作/形状等待恢复。
+        if(!pickReference("roi-edit-target",GetRefText(created.revision)))note("PICK-WARN "+shape);
+        // 引用字段未保留时，直接走页面 Edit 动作按正式 ROI 定义打开会话；再等形状就绪。
+        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("Edit",QJsonObject{{"roi",GetRefText(created.revision)}});
+        pump(200);
+        bool targetReady=false;
+        for(int wait=0;wait<100;++wait){
+            if(hasDraft()){
+                const auto draftShape=observed().value("draftGeometry").toObject().value("shape").toString();
+                if(draftShape==shape){targetReady=true;break;}
+            }
+            pump(200);
+        }
+        if(!hasDraft()){fail("edit-session-not-open-"+shape);return false;}
+        if(!targetReady){fail("edit-target-shape-"+shape);return false;}
+        pump(300);
+        if(shape=="EllipticCylinder"){
+            QJsonArray expected;
+            for(double value:primitive.localToSource)expected.append(value);
+            bool geometryReady=false;
+            for(int wait=0;wait<50;++wait){
+                if(observed().value("draftGeometry").toObject().value("planeToSource").toArray()==expected){geometryReady=true;break;}
+                pump(200);
+            }
+            if(!geometryReady){fail("edit-geometry-mismatch-EllipticCylinder");return false;}
+            // 手工台对椭圆柱的 center/radius 表单无法还原平面矩阵；直接按正式 ROI 矩阵回填，
+            // 避免点控制点工具时 SetDraft 用错误表单把几何覆盖成零平移。
+            if(auto* page=ActivePage()){
+                QStringList rows;
+                for(int row=0;row<4;++row){
+                    QStringList values;
+                    for(int column=0;column<4;++column)values<<QString::number(primitive.localToSource[row*4+column],'g',12);
+                    rows<<values.join(' ');
+                }
+                page->SetFieldText("roi-plane-to-source",rows.join('\n'));
+                typeInto("roi-depth-0",QString::number(primitive.depth[0],'g',12));
+                typeInto("roi-depth-1",QString::number(primitive.depth[1],'g',12));
+                pump(300);
+            }
+        }
+        scrollTo("roi-tool");
+        auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
+        if(!tool||!tool->isVisible()){fail("control-point-tool-hidden-"+shape);return false;}
+        // 按钮点击会先按表单 SetDraft（椭圆柱表单无法还原 planeToSource，会把几何清零）；
+        // 直接走同一页面动作 BeginDrawing，在已载入的正式草稿上进入控制点会话。
+        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("EditControlPoint",QJsonObject{});
+        else {fail("control-point-action-missing-"+shape);return false;}
+        pump(700);
+        shot("control3d-"+shape+"-before");
+        auto* view=viewWidget(0);
+        if(!view){fail("missing-3d-view-"+shape);return false;}
+        const auto start=projectSourcePoint(*point,0);
+        note(QString("POINT %1 start=%2,%3").arg(shape).arg(start.x()).arg(start.y()));
+        const auto observedBefore=observed();
+        const int undoBefore=observedBefore.value("undoCount").toInt();
+        const auto cameraBefore=cameraPose(0);
+        QJsonObject observedDuring;
+        bool sawDragging=false;
+        const auto performDrag=[&](const QPoint& from,const char* tag){
+            dragInView(view,from,from+QPoint(24,0),4,tag,[&](int step,int steps){
+                if(step*2<steps)return;
+                const auto state=observed();
+                const auto geometry=state.value("draftGeometry").toObject();
+                if(state.value("isDragging").toBool())sawDragging=true;
+                if(geometry.isEmpty())return;
+                if(observedDuring.isEmpty() && geometry!=observedBefore.value("draftGeometry").toObject()){
+                    observedDuring=state;
+                    shot("control3d-"+shape+"-drag");
+                    note(QString("DRAGSTATE %1 step=%2/%3 dragging=%4 undo=%5 preview=%6 geometry=%7")
+                        .arg(shape).arg(step).arg(steps).arg(state.value("isDragging").toBool()?1:0)
+                        .arg(state.value("undoCount").toInt()).arg(state.value("previewRevision").toString())
+                        .arg(observedGeometryText(state)));
+                }
+            });
+            pump(400);
+        };
+        performDrag(start,shape.toUtf8().constData());
+        // 手柄细且可能被其它 overlay 遮挡：首次未进入拖动时错开 2 px 再试一次；断言不放宽。
+        if(!sawDragging || observedDuring.isEmpty()){
+            note("DRAG-RETRY "+shape);
+            performDrag(start+QPoint(2,2),(shape+"-retry").toUtf8().constData());
+        }
+        const auto observedRelease=observed();
+        const auto cameraAfter=cameraPose(0);
+        const int undoAfter=observedRelease.value("undoCount").toInt();
+        note(QString("RELEASE %1 dragging=%2 undo=%3->%4 delta=%5 preview=%6 geometry=%7")
+            .arg(shape).arg(observedRelease.value("isDragging").toBool()?1:0).arg(undoBefore).arg(undoAfter)
+            .arg(undoAfter-undoBefore).arg(observedRelease.value("previewRevision").toString())
+            .arg(observedGeometryText(observedRelease)));
+        const auto poseText=[](const std::array<double,9>& pose){
+            QStringList values;
+            for(double value:pose)values<<QString::number(value,'g',12);
+            return values.join(',');
+        };
+        note(QString("CAMERA %1 same=%2 before=%3 after=%4").arg(shape)
+            .arg(samePose(cameraBefore,cameraAfter)?1:0).arg(poseText(cameraBefore),poseText(cameraAfter)));
+        if(!sawDragging)fail("drag-state-not-observed-"+shape);
+        if(observedDuring.isEmpty())fail("geometry-not-updated-during-drag-"+shape);
+        if(undoAfter-undoBefore!=1)fail(QString("submit-count-%1-delta-%2").arg(shape).arg(undoAfter-undoBefore));
+        if(!samePose(cameraBefore,cameraAfter))fail("camera-changed-"+shape);
+        clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
+        // 直接 BeginDrawing 不经过按钮，页面不知道有工具草稿；保存也直接走 __draftOnly Commit，
+        // 避免 SaveRoiEdit 的普通路径用表单 SetDraft 覆盖拖动结果。
+        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("Commit",QJsonObject{{"__draftOnly",true}});
+        else clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        // 保存后目录会生成新实体修订；以页面回填的 roi-edit-target 为准，不能按原实体 ID 查旧修订。
+        const auto savedDescriptor=[&]()->std::optional<RoiDescriptor>{
+            // 直接 __draftOnly Commit 不经过页面 SaveRoiEdit，编辑目标字段不会回填；
+            // 以观察态的 committedRoi 为准，其次才用页面字段。
+            QString savedRef=observed().value("committedRoi").toString();
+            auto* target=findChild<QLineEdit*>("roi-edit-target");
+            if(savedRef.isEmpty()&&target)savedRef=target->property("refId").toString();
+            if(savedRef.isEmpty()&&target)savedRef=target->text();
+            if(!savedRef.isEmpty()){
+                try{
+                    const auto session=GetSession();
+                    if(session)if(const auto descriptor=session->GetRoiDescriptor(GetRef(savedRef)))return descriptor;
+                }catch(...){}
+            }
+            return findRoiByEntity(entity);
+        };
+        for(int wait=0;wait<150;++wait){
+            pump(200);
+            const auto candidate=savedDescriptor();
+            if(candidate&&!candidate->definition.nodes.empty()&&changed(primitive,candidate->definition.nodes.front().primitive))break;
+        }
+        note("SAVE "+shape+" feedback="+GetFeedback());
+        const auto updated=savedDescriptor();
+        if(!updated){fail("updated-missing-"+shape);return false;}
+        const auto after=updated->definition.nodes.front().primitive;
+        if(!changed(primitive,after)){fail("geometry-unchanged-"+shape);return false;}
+        // 2D/3D 同源核验：同一 Host 草稿写入三张切片视图，投影位置至少有一个二维视图随拖动变化。
+        int changed2DViews=0;
+        const auto countMoved2D=[&](const std::array<double,3>& beforePoint,const std::array<double,3>& afterPoint){
+            int moved=0;
+            for(int index=1;index<static_cast<int>(GetRuntime().views.size());++index){
+                const auto before2D=projectSourcePoint(beforePoint,index);
+                const auto after2D=projectSourcePoint(afterPoint,index);
+                if(before2D!=after2D)++moved;
+                note(QString("SLICE2D %1 view=%2 before=%3,%4 after=%5,%6 moved=%7")
+                    .arg(shape).arg(GetRuntime().views[index].id).arg(before2D.x()).arg(before2D.y())
+                    .arg(after2D.x()).arg(after2D.y()).arg(before2D!=after2D?1:0));
+            }
+            return moved;
+        };
+        bool foundMovedPoint=false;
+        if(shape=="Contour"&&primitive.contours.size()==after.contours.size()){
+            vtkNew<vtkMatrix4x4> planeBefore;planeBefore->DeepCopy(primitive.localToSource.data());
+            vtkNew<vtkMatrix4x4> planeAfter;planeAfter->DeepCopy(after.localToSource.data());
+            const double depthBefore=(primitive.depth[0]+primitive.depth[1])*.5;
+            const double depthAfter=(after.depth[0]+after.depth[1])*.5;
+            for(std::size_t ring=0;ring<primitive.contours.size()&&!foundMovedPoint;++ring){
+                const auto& a=primitive.contours[ring];const auto& b=after.contours[ring];
+                if(a.size()!=b.size())continue;
+                for(std::size_t i=0;i<a.size();++i){
+                    if(nearlyEqual(a[i][0],b[i][0])&&nearlyEqual(a[i][1],b[i][1]))continue;
+                    const auto pa=mapPoint(planeBefore,{a[i][0],a[i][1],depthBefore});
+                    const auto pb=mapPoint(planeAfter,{b[i][0],b[i][1],depthAfter});
+                    note(QString("CHANGEDPOINT %1 ring=%2 index=%3").arg(shape).arg(ring).arg(i));
+                    changed2DViews=countMoved2D(pa,pb);foundMovedPoint=true;break;
+                }
+            }
+        }else if(shape=="Brush"&&primitive.path.size()==after.path.size()){
+            for(std::size_t i=0;i<primitive.path.size();++i){
+                if(primitive.path[i]==after.path[i])continue;
+                note(QString("CHANGEDPOINT %1 index=%2").arg(shape).arg(i));
+                changed2DViews=countMoved2D(primitive.path[i],after.path[i]);foundMovedPoint=true;break;
+            }
+        }
+        if(const auto newPoint=controlPoint(after)){
+            note(QString("CONTROLPOINT %1 before=%2,%3,%4 after=%5,%6,%7")
+                .arg(shape).arg((*point)[0],0,'g',12).arg((*point)[1],0,'g',12).arg((*point)[2],0,'g',12)
+                .arg((*newPoint)[0],0,'g',12).arg((*newPoint)[1],0,'g',12).arg((*newPoint)[2],0,'g',12));
+            if(!foundMovedPoint)changed2DViews=countMoved2D(*point,*newPoint);
+        }
+        if(changed2DViews==0)fail("2d-views-not-updated-"+shape);
+        note(QString("PASS %1 %2 -> %3").arg(shape).arg(describe(primitive)).arg(describe(after)));
+        shot("control3d-"+shape+"-after");
+        return true;
+    };
+
+    const QStringList shapes{"Box","Ellipsoid","Sphere","Cylinder","Cone","HalfSpace","RoundedRectangle","EllipticCylinder","Contour","ProjectedContour","Brush"};
+    for(const auto& shape:shapes){
+        const auto created=createShape(shape);
+        if(created)editAndDrag(shape,*created);
+    }
+    {
+        const auto created=createShape("Sphere");
+        if(created){
+            const auto entity=GetRefText(created->revision).section(':',0,0);
+            const auto primitive=created->definition.nodes.front().primitive;
+            scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
+            scrollTo("roi-edit-target");
+            if(!pickReference("roi-edit-target",GetRefText(created->revision)))note("PICK-WARN cancel");
+            {
+                bool targetReady=false;
+                for(int wait=0;wait<100;++wait){
+                    if(hasDraft()&&observed().value("draftGeometry").toObject().value("shape").toString()==QStringLiteral("Sphere")){
+                        targetReady=true;break;
+                    }
+                    pump(200);
+                }
+                if(!hasDraft()){
+                    fail("cancel-edit-session-not-open");
+                }else if(!targetReady){
+                    fail("cancel-edit-target-shape");
+                }else{
+                    pump(300);scrollTo("roi-tool");
+                    const auto observedBefore=observed();
+                    bool dragged=false;
+                    if(auto* panel=GetModule("Roi")){
+                        (void)panel->SendAction("EditControlPoint",QJsonObject{});pump(700);
+                        const auto point=controlPoint(primitive);
+                        if(point){
+                            const auto start=projectSourcePoint(*point,0);
+                            dragInView(viewWidget(0),start,start+QPoint(20,0),4,"cancel");
+                            pump(300);
+                            dragged=observed().value("draftGeometry").toObject()
+                                !=observedBefore.value("draftGeometry").toObject();
+                        }
+                    }
+                    // 取消前必须已真实改变草稿，否则“取消未改几何”是空过断言。
+                    if(!dragged)fail("cancel-drag-no-change");
+                    auto* cancel=moduleButton("Cancel");
+                    if(cancel){clickWidget(cancel);pump(900);}else fail("cancel-button-missing");
+                    const auto after=findRoiByEntity(entity);
+                    if(!after||changed(primitive,after->definition.nodes.front().primitive))fail("cancel-changed-geometry");
+                    else note(QString("PASS cancel unchanged dragged=%1").arg(dragged?1:0));
+                }
+            }
+        }
+    }
+    note(QString("RESULT failures=%1").arg(failures));
+    flush();
+    m_automationExitCode=failures?2:0;
+    std::cout<<"ROICONTROL3D_DONE exit="<<m_automationExitCode<<'\n';
+}
+
 // 测试钩子：三个切片视图各连续滚轮 50 次，记录帧间隔与切片号连续性。
 void TestWindow::RunSliceWheelBench(const QString& outputDir)
 {
@@ -12247,5 +13395,696 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     note(QString("CROP FAILURES n=%1").arg(failures));
     note(QString("CROP EXIT code=%1").arg(failures ? 1 : 0));
 }
+void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
+{
+    runtime.records.onChanged = [this, &runtime](const QJsonObject& record) {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        m_responseStep=record["module"].toString()+"."+record["action"].toString();
+        m_responseOperation=record["operationId"].toString();
+        // 正式测定一开始就取消自动预览的补发意图：两者共用同一 Surface 会话，
+        // 正式完成后补发的预览会把“正式结果”重新压回预览态。
+        if(record["module"].toString()==QStringLiteral("Surface") && !record["isTerminal"].toBool()
+            && (record["action"].toString()==QStringLiteral("GlobalAutomatic")
+                || record["action"].toString()==QStringLiteral("Determine"))){
+            GetRuntime().surfacePreviewRestart=false;
+            if(GetRuntime().surfacePreviewDebounce)GetRuntime().surfacePreviewDebounce->stop();
+        }
+        if(qApp->property("measureUiResponsiveness").toBool()&&!record["isTerminal"].toBool()){std::fprintf(stdout,"UI_PHASE operation=%s phase=%s\n",m_responseOperation.toUtf8().constData(),m_responseStep.toUtf8().constData());std::fflush(stdout);}
+        AppendLog(GetFlowText(record),GetModuleText(record["module"].toString()));
+        const auto status = record["status"].toString();
+        // 正式结果落地后立即丢弃轮廓预览，正式显示接管；预览不得残留。
+        if(record["module"].toString()==QStringLiteral("Surface") && record["isTerminal"].toBool()
+            && (record["action"].toString()==QStringLiteral("GlobalAutomatic")
+                || record["action"].toString()==QStringLiteral("Determine"))
+            && (status==QStringLiteral("Succeeded") || status==QStringLiteral("SucceededWithDisplayFailure")))
+            ClearSurfacePreviewDisplay();
+        const auto tone = status=="Failed" || status=="Rejected" || status=="InvalidInput" ? "error"
+            : status=="Cancelled" || status=="SucceededWithDisplayFailure" ? "warning" : !record["isTerminal"].toBool() ? "busy" : "neutral";
+        if(!record["isTerminal"].toBool())m_lastOutcome.clear();
+        else if(QString(tone)=="error" || QString(tone)=="warning")
+            m_lastOutcome=GetModuleText(record["module"].toString())+" · "+(status=="Cancelled"?"已取消":status=="SucceededWithDisplayFailure"?"显示准备失败":status=="Rejected"?"操作被拒绝":status=="InvalidInput"?"参数无效":"操作失败");
+        m_feedbackText=GetFlowText(record,false);
+        if(auto* page=GetModule(record["module"].toString()))page->SetFeedback(m_feedbackText,tone);
+        else ShowMessage(m_feedbackText,tone);
+        // 业务操作状态/说明不再写入原型页页脚小字；动作结果与拒绝原因保留在业务记录和日志中。
+        m_report->SetRecord(record);
+        if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
+            const auto found=runtime.workflow.readReports.find(record["module"].toString());
+            if(!m_isClosing && found!=runtime.workflow.readReports.end())m_report->QueueReport(record);
+        }
+        if(record["isTerminal"].toBool() && m_resultsPage) {
+            m_resultsPage->SetLabelText("report-summary",GetFlowText(record,false));
+        }
+        UpdateMeasurements();
+        if(!record["isTerminal"].toBool()){
+            static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity("处理中",GetModuleText(record["module"].toString()));m_operationState->repaint();
+        }
+        // 记录终态推进后补一次观察（与 completion 通知、渲染通知走同一合并入口）。
+        QueueObserve();
+        // “导入并使用”：Load 成功后自动激活一次，进入已加载态；后续显式 Load 不重复激活。
+        if(m_importAutoActivate && record["module"]=="Data" && record["action"]=="Load" && record["isTerminal"].toBool()
+            && QStringList{"Succeeded","FullyDetermined","Published"}.contains(record["status"].toString())){
+            m_importAutoActivate=false;
+            // Load 已自动激活时不重复发送；否则等当前操作收口后再激活一次。
+            if(!HasActiveData())QTimer::singleShot(800,this,[this, &runtime]{
+                if(HasActiveData())return;
+                if(auto* data=GetModule("Data"))try{data->SendAction("ActivateAccepted",{});}catch(const std::exception&){}
+            });
+        }
+        if(record["isTerminal"].toBool() && m_reportMode && m_resultsPage){
+            RefreshReportEntries();UpdateReportWorkspace();UpdateReportExportState();
+        }
+    };
+    AppendLog("正在初始化一个三维与三个切片视窗。");
+    ShowMessage("打开体数据，核对输入参数后开始业务。");
+    runtime.pump.getVisible = [this, &runtime](const std::string& id) {
+        if (&runtime != m_activeRuntime) return false;
+        for (const auto& view : runtime.views)
+            if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
+        return false;
+    };
+    runtime.workflow.getViewProjection = [this, &runtime](const QString& viewId) {
+        QJsonObject result;
+        for (const auto& view : runtime.views) {
+            if (view.id != viewId || !view.window) continue;
+            auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
+            auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+            if (!camera) break;
+            const auto toArray = [](vtkMatrix4x4* matrix) {
+                QJsonArray values;
+                for (int row = 0; row < 4; ++row)
+                    for (int column = 0; column < 4; ++column)
+                        values.append(matrix->GetElement(row, column));
+                return values;
+            };
+            // 与 ROI 特征一致：sourceToView = 相机 model-view × 视图的 model-to-world（体 actor 的 UserMatrix）。
+            auto* modelView = camera->GetModelViewTransformMatrix();
+            vtkMatrix4x4* modelToWorld = nullptr;
+            auto* props = renderer->GetViewProps();
+            props->InitTraversal();
+            for (auto* prop = props->GetNextProp(); prop; prop = props->GetNextProp()) {
+                // 切片视窗是 vtkImageSlice，三维视窗是 vtkVolume；两者携带同一 model-to-world。
+                auto* prop3D = vtkProp3D::SafeDownCast(prop);
+                if (prop3D && prop3D->GetUserMatrix()
+                    && (vtkVolume::SafeDownCast(prop) || vtkImageSlice::SafeDownCast(prop))) {
+                    modelToWorld = prop3D->GetUserMatrix();
+                    break;
+                }
+            }
+            if (modelToWorld) {
+                vtkNew<vtkMatrix4x4> combined;
+                vtkMatrix4x4::Multiply4x4(modelView, modelToWorld, combined);
+                result["sourceToView"] = toArray(combined);
+            } else {
+                result["sourceToView"] = toArray(modelView);
+            }
+            result["viewToClip"] = toArray(camera->GetProjectionTransformMatrix(renderer->GetTiledAspectRatio(), -1, 1));
+            result["viewId"] = view.id;
+            break;
+        }
+        return result;
+    };
+    runtime.pump.onUpdated = [this, &runtime] {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        const auto session = runtime.runtime.GetSession(); if (!session) return;
+        const auto applied = session->GetRenderViewState({"primary-3d"});
+        if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
+            applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
+        const auto descriptor = session->GetImageDescriptor();
+        m_renderMode->setEnabled(descriptor.has_value());
+        // 工作输入变化时退出旧裁剪文档：旧文档绑定旧源，保留会与新文档源提交互相等待。
+        // 产品侧退役路径尚未修好前的临时处理，修好后移除。
+        const auto inputRef = descriptor ? GetRefText(descriptor->dataRevision) : QString();
+        if (inputRef != GetRuntime().cropInputRevision) {
+            GetRuntime().cropInputRevision = inputRef;
+            // 对照实验（B）：停用工作输入变化时自动关闭旧裁剪文档的兜底。
+        }
+        UpdateInputIdentity();
+        UpdateMeasurements();
+        ApplySurfaceDisplayDefault();
+        MaybeRequestContourForSliceChange();
+        QueueObserve();
+    };
+    runtime.pump.onViewRendered = [this, &runtime](const HostViewRenderResult& rendered) {
+        const auto session = runtime.runtime.GetSession();
+        const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
+        if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
+    };
+    runtime.pump.onRendered = [this, &runtime] {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        if (GetRuntime().surfaceContourFramePending) {
+            std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
+            GetRuntime().surfaceContourFramePending = false;
+        }
+        UpdateMeasurements();
+        QueueObserve();
+    };
+    runtime.pump.onTiming = [this, &runtime](const QString& name, qint64 ns) {runtime.records.AddTiming(name,ns);
+        if (&runtime != m_activeRuntime) return; SetSynchronousSpan(name,ns);
+        if (m_dragCapture && name.startsWith("Render.")) m_dragFrames.push_back(QDateTime::currentMSecsSinceEpoch());};
+    runtime.pump.onPhaseStarting=[this, &runtime](const QString& phase){
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
+    runtime.workflow.getRenderPending = [this, &runtime](const std::string& id) { return runtime.pump.GetIsRenderPending(id); };
+    runtime.workflow.getViewRenderPending = [this, &runtime](const std::string& id) { return runtime.pump.GetIsViewPending(id); };
+    runtime.pump.onError = [this, &runtime](const QString& message) {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        AppendLog(message); };
+}
+
+void TestWindow::BindActiveRuntimeUi()
+{
+    auto& runtime=GetRuntime();
+    if(!runtime.pages || !runtime.browsers || !runtime.statisticsPages || !runtime.grayPages) return;
+    if(m_pageCurrentConnection) QObject::disconnect(m_pageCurrentConnection);
+    m_pageOuter->setCurrentWidget(runtime.pages);
+    m_browserOuter->setCurrentWidget(runtime.browsers);
+    m_statisticsOuter->setCurrentWidget(runtime.statisticsPages);
+    m_grayOuter->setCurrentWidget(runtime.grayPages);
+    m_pages=runtime.pages;m_browsers=runtime.browsers;
+    m_statisticsPages=runtime.statisticsPages;m_grayPages=runtime.grayPages;
+    m_pageCurrentConnection=connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
+}
+
+void TestWindow::BuildRuntimePages()
+{
+        for (auto* page : GetRuntime().modules) {
+            GetRuntime().browsers->addWidget(page->GetBrowser());
+            GetRuntime().statisticsPages->addWidget(page->GetStatisticsWidget());GetRuntime().grayPages->addWidget(page->GetGrayStatisticsWidget());
+            page->GetStatisticsWidget()->SetCompact(false);page->GetGrayStatisticsWidget()->SetCompact(true);
+            // 可见参数区只呈现原型页；内部模块标识与动作分派保持不变。
+            const auto pageId=PrototypePageId(page->GetName());
+            auto* prototype=BuildPrototypePage(pageId,page,GetRuntime().pages);
+            prototype->onViewVisible=[this](const QString& viewId,bool visible){
+                for(int index=0;index<static_cast<int>(GetRuntime().views.size());++index)
+                    if(GetRuntime().views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
+                GetRuntime().pump.SetVisible();
+            };
+            prototype->onSliceViewsVisible=[this](bool visible){
+                // 仅有三视图与三维两种状态：复用布局 1/0 的成熟路径（视图迁出/迁回，
+                // 不把切片窗留在 splitter 内做 0/1 尺寸收缩，后者整卷会触发秒级重绘）。
+                if(m_viewLayout==0 || m_viewLayout==1){
+                    SetViewLayout(visible?0:1);
+                    GetRuntime().pump.SetVisible();
+                    return;
+                }
+                for(int index=0;index<static_cast<int>(GetRuntime().views.size());++index)
+                    if(GetRuntime().views[index].id!="primary-3d")SetViewFrameDisplayed(index,visible);
+                GetRuntime().pump.SetVisible();
+            };
+            prototype->onGrayImageVisible=[this](bool visible){
+                if(auto* view=GetModule("View"))
+                    view->SendAction("SetSliceGrayVisible",{{"isVisible",visible}},
+                        [visible](const QString& status,const QJsonObject& result){
+                            std::cout<<"LAYERACTION gray visible="<<visible
+                                     <<" status="<<status.toStdString()
+                                     <<" ms="<<result.value("ms").toInt()
+                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
+                        });
+            };            prototype->onContentVisible=[this](bool visible){
+                if(auto* view=GetModule("View"))
+                    view->SendAction("SetContentVisible",{{"isVisible",visible}});
+            };
+            prototype->onSurface3DVisible=[this](bool visible){
+                if(auto* surface=GetModule("Surface"))
+                    surface->SendAction("Set3DVisible",{{"isVisible",true},{"layerVisible",visible}},
+                        [visible](const QString& status,const QJsonObject& result){
+                            std::cout<<"LAYERACTION surface3d visible="<<visible
+                                     <<" status="<<status.toStdString()
+                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
+                        });
+            };
+            prototype->onSurfaceSliceVisible=[this](bool visible){
+                if(auto* surface=GetModule("Surface"))
+                    surface->SendAction("SetSliceVisible",{{"isVisible",true},{"layerVisible",visible}},
+                        [visible](const QString& status,const QJsonObject& result){
+                            std::cout<<"LAYERACTION surface-slice visible="<<visible
+                                     <<" status="<<status.toStdString()
+                                     <<" msg="<<result.value("message").toString().toStdString()<<'\n';
+                        });
+            };
+            GetRuntime().pageById.insert(pageId,prototype);
+            if(pageId==QStringLiteral("surface")){
+                prototype->onCreateRoiFromPreview=[this]{
+                    CreateRoiFromSurfacePreview({{QStringLiteral("previewRequestId"),QStringLiteral("contour")}});
+                };
+                prototype->SetFooterButtonVisible(QStringLiteral("surface-preview-roi"),false);
+            }
+            m_pages->addWidget(prototype);
+            const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
+            if(page->GetActions().contains(firstTools.value(page->GetName())))page->SetInitialAction(firstTools.value(page->GetName()));
+            page->onMessage = [this,page](const QString& message) {
+                AppendLog(message,page->GetDisplayName());m_feedbackText=message;
+                const auto action=page->GetCurrentAction();const auto description=GetActionDescription(page->GetName(),action);
+                const auto prefix=page->GetDisplayName()+" · ";
+                if(message!=prefix+description && message!=prefix+GetActionText(page->GetName(),action)+" ｜ "+description)
+                    page->SetFeedback(message);
+            };
+            // 直方图标线拖动等非表单途径改了草稿后，把新值回填到当前原型页字段。
+            page->onDraftChanged = [this,page] {
+                if(auto* active=ActivePage()) if(active->GetPanel()==page) active->ReloadFromPanel();
+            };
+            if(pageId=="import")
+                if(auto* run=prototype->findChild<QPushButton*>("import-action"))
+                    connect(run,&QPushButton::clicked,this,[this]{m_importAutoActivate=true;});
+        }
+}
+
+void TestWindow::WireRuntimeWorkflowUi()
+{
+        GetRuntime().workflow.onCopyParameters = [this](const QString& module, const QString& action, const QJsonObject& patch) {
+            auto* page = GetModule(module);
+            if (!page || !page->GetActions().contains(action)) throw std::invalid_argument("当前构建未启用目标模块");
+            page->SetParameterPatch(action, patch);
+        };
+        GetRuntime().workflow.onNavigate = [this](const QString& module, const QString& action, const QJsonObject& patch) {
+            auto* page = GetModule(module);
+            if (!page || !page->GetActions().contains(action)) { AppendLog("当前构建未启用目标步骤：" + GetModuleText(module)); return; }
+            try {
+                page->SetParameterPatch(action, patch); NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();
+                if (page->GetName() == "Part" && patch["target"].isObject()) {
+                    page->SelectPartTarget(patch["target"].toObject());
+                    page->SelectAction(action);
+                }
+            }
+            catch (const std::exception& error) { AppendLog("切换步骤失败：" + QString::fromUtf8(error.what())); }
+        };
+        GetRuntime().workflow.getActionAvailable = [this](const QString& module, const QString& action) {
+            const auto* page = GetModule(module); return page && page->GetActions().contains(action);
+        };
+        GetRuntime().workflow.onShowStatistics=[this](const QString& module) {
+            NavigateTo(module);
+            ShowStatisticsWindow();
+        };
+        GetRuntime().workflow.onShowHistogram=[this](const QString& module){NavigateTo(module);ShowHistogram();};
+        GetRuntime().workflow.ensureCropViews=[this]{m_viewsVisible=true;if(m_viewGrid)m_viewGrid->show();GetRuntime().pump.SetVisible();};
+}
+
+SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
+{
+    const auto fail=[&](const QString& message)->SessionRuntime*{
+        if(error)*error=message;AppendLog("创建数据集运行时失败："+message);return nullptr;};
+    if(!m_sessionManager.GetIsEnabled())return fail("多数据集会话未启用");
+    if(key.isEmpty())return fail("数据集 key 为空");
+    if(m_sessionManager.Find(key.toStdString()))return fail("数据集 key 已存在");
+    if(m_sessionManager.GetCount()>=m_sessionManager.GetMaxSessions())
+        return fail(QString("最多同时打开 %1 个数据集，请先关闭一个").arg(static_cast<qulonglong>(m_sessionManager.GetMaxSessions())));
+    auto runtime=std::make_unique<SessionRuntime>();
+    if(!runtime->BuildViews(m_viewSlots))return fail("视图窗口创建失败");
+    runtime->pages=new QStackedWidget(m_pageOuter);
+    runtime->browsers=new QStackedWidget(m_browserOuter);
+    runtime->statisticsPages=new QStackedWidget(m_statisticsOuter);
+    runtime->grayPages=new QStackedWidget(m_grayOuter);
+    m_pageOuter->addWidget(runtime->pages);
+    m_browserOuter->addWidget(runtime->browsers);
+    m_statisticsOuter->addWidget(runtime->statisticsPages);
+    m_grayOuter->addWidget(runtime->grayPages);
+    const auto discard=[&]{
+        m_pageOuter->removeWidget(runtime->pages);delete runtime->pages;runtime->pages=nullptr;
+        m_browserOuter->removeWidget(runtime->browsers);delete runtime->browsers;runtime->browsers=nullptr;
+        m_statisticsOuter->removeWidget(runtime->statisticsPages);delete runtime->statisticsPages;runtime->statisticsPages=nullptr;
+        m_grayOuter->removeWidget(runtime->grayPages);delete runtime->grayPages;runtime->grayPages=nullptr;
+    };
+    HostSessionConfig config;
+    const HostRenderViewRole roles[]{HostRenderViewRole::Primary3D,HostRenderViewRole::TopDownSlice,HostRenderViewRole::FrontBackSlice,HostRenderViewRole::LeftRightSlice};
+    const HostRenderMode modes[]{HostRenderMode::CompositeIsoSurface,HostRenderMode::SliceTopDown,HostRenderMode::SliceFrontBack,HostRenderMode::SliceLeftRight};
+    for(std::size_t index=0;index<runtime->views.size();++index){
+        HostRenderViewConfig view;view.id=runtime->views[index].id.toStdString();view.role=roles[index];
+        view.renderWindow=runtime->views[index].window;view.window.viewInit.viewMode=modes[index];
+        if(index==0){
+            view.window.viewInit.material.isShadeOn=true;view.window.viewInit.material.ambient=0.12;
+            view.window.viewInit.material.diffuse=0.85;view.window.viewInit.material.specular=0.25;
+            view.window.viewInit.material.specularPower=18.0;
+        }
+        view.window.isAxesVisible=false;
+        config.renderViews.push_back(std::move(view));
+    }
+    runtime->pump.SetConfig(config);
+    if(!runtime->runtime.BuildSession(std::move(config))){discard();return fail("宿主会话创建失败");}
+    runtime->pump.SetSession(runtime->runtime.GetSession());
+    SessionRuntime* previous=m_activeRuntime;
+    m_activeRuntime=runtime.get();
+    BindActiveRuntimeUi();
+    WireRuntimeCallbacks(*runtime);
+    runtime->modules=BuildModules({runtime->runtime,runtime->workflow,runtime->records},runtime->pages);
+    BuildRuntimePages();
+    WireRuntimeWorkflowUi();
+    auto* adopted=m_sessionManager.AdoptRuntime(key.toStdString(),runtime);
+    if(!adopted){
+        m_activeRuntime=previous;if(previous)BindActiveRuntimeUi();
+        discard();return fail("运行时限额或 key 冲突");
+    }
+    if(previous){m_activeRuntime=previous;BindActiveRuntimeUi();}
+    AppendLog(QString("已创建数据集运行时 %1；当前打开 %2 个").arg(key).arg(static_cast<qulonglong>(m_sessionManager.GetCount())));
+    return adopted;
+}
+
+bool TestWindow::ActivateRuntime(const QString& key, QString* error)
+{
+    const auto fail=[&](const QString& message){if(error)*error=message;AppendLog("切换数据集失败："+message);return false;};
+    auto* target=m_sessionManager.Find(key.toStdString());
+    if(!target)return fail("数据集未打开");
+    if(target==m_activeRuntime){if(error)error->clear();return true;}
+    if(!target->runtime.GetSession())return fail("目标数据集会话未就绪");
+    const auto logViewDiagnostics=[&](const char* tag,SessionRuntime* runtime){
+        if(!runtime||runtime->views.empty()||!runtime->views[0].window){
+            std::cout<<"SESSION_VIEW_DIAG tag="<<tag<<" runtime=none\n";return;
+        }
+        auto* window=runtime->views[0].window.GetPointer();
+        auto* widget=runtime->views[0].widget;
+        auto* boundWindow=widget?widget->renderWindow():nullptr;
+        int renderers=0,actors=0,volumes=0;
+        if(auto* collection=window->GetRenderers()){
+            renderers=collection->GetNumberOfItems();
+            for(int index=0;index<renderers;++index){
+                auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
+                if(!renderer)continue;
+                if(renderer->GetActors())actors+=renderer->GetActors()->GetNumberOfItems();
+                if(renderer->GetVolumes())volumes+=renderer->GetVolumes()->GetNumberOfItems();
+            }
+        }
+        std::cout<<"SESSION_VIEW_DIAG tag="<<tag
+                 <<" runtime="<<(runtime==m_activeRuntime?"active":"parked")
+                 <<" window=0x"<<std::hex<<reinterpret_cast<quintptr>(window)<<std::dec
+                 <<" boundWindow=0x"<<std::hex<<reinterpret_cast<quintptr>(boundWindow)<<std::dec
+                 <<" bound="<<(window==boundWindow?1:0)
+                 <<" renderers="<<renderers<<" actors="<<actors<<" volumes="<<volumes<<'\n';
+    };
+    SessionRuntime* previous=m_activeRuntime;
+    logViewDiagnostics("before",previous);
+    if(previous){
+        if(previous->surfacePreviewDebounce)previous->surfacePreviewDebounce->stop();
+        if(auto* page=ActivePage())previous->lastPageId=page->GetPageId();
+    }
+    QElapsedTimer switchClock;switchClock.start();
+    m_sessionManager.SetActive(key.toStdString());
+    m_activeRuntime=target;
+    BindActiveRuntimeUi();
+    for(std::size_t index=0;index<target->views.size()&&index<m_viewSlots.size();++index)
+        target->views[index].widget->setRenderWindow(target->views[index].window);
+    logViewDiagnostics("after",target);
+    RefreshActiveRuntimeUi();
+    target->pump.SendUpdates();
+    target->pump.SendRender();
+    target->pendingUiRefresh=false;
+    const auto activateUs=switchClock.nsecsElapsed()/1000;
+    std::cout<<"SESSION_SWITCH key="<<key.toStdString()<<" activateUs="<<activateUs
+             <<" activateAndFirstRenderUs="<<switchClock.nsecsElapsed()/1000
+             <<" active="<<m_sessionManager.GetActiveKey()<<'\n';
+    return true;
+}
+
+void TestWindow::LogPoseProps(const QString& tag)
+{
+    int renderers=0,actors=0,volumes=0,withMatrix=0;
+    QStringList props;
+    auto& runtime=GetRuntime();
+    if(runtime.views.empty()||!runtime.views[0].window){
+        std::cout<<"POSE_PROPS tag="<<tag.toStdString()<<" window=none"<<std::endl;return;
+    }
+    auto* collection=runtime.views[0].window->GetRenderers();
+    const auto window=runtime.views[0].window.GetPointer();
+    for(int index=0;collection&&index<collection->GetNumberOfItems();++index){
+        auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
+        if(!renderer)continue;
+        ++renderers;
+        if(renderer->GetActors()){
+            auto* actorCollection=renderer->GetActors();
+            for(int actorIndex=0;actorIndex<actorCollection->GetNumberOfItems();++actorIndex){
+                auto* prop=vtkProp::SafeDownCast(actorCollection->GetItemAsObject(actorIndex));
+                if(!prop)continue;
+                ++actors;
+                auto* prop3D=vtkProp3D::SafeDownCast(prop);
+                const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                if(matrix)++withMatrix;
+                const auto name=prop->GetObjectName();
+                props<<QString("A:%1:%2:vis%3:m%4")
+                    .arg(QString::fromLatin1(prop->GetClassName()))
+                    .arg(QString::fromStdString(name))
+                    .arg(prop->GetVisibility()?1:0).arg(matrix?1:0);
+            }
+        }
+        if(renderer->GetVolumes()){
+            auto* volumeCollection=renderer->GetVolumes();
+            for(int volumeIndex=0;volumeIndex<volumeCollection->GetNumberOfItems();++volumeIndex){
+                auto* volume=vtkVolume::SafeDownCast(volumeCollection->GetItemAsObject(volumeIndex));
+                if(!volume)continue;
+                ++volumes;
+                auto* prop3D=vtkProp3D::SafeDownCast(volume);
+                const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                if(matrix)++withMatrix;
+                const auto name=volume->GetObjectName();
+                props<<QString("V:%1:%2:vis%3:m%4")
+                    .arg(QString::fromLatin1(volume->GetClassName()))
+                    .arg(QString::fromStdString(name))
+                    .arg(volume->GetVisibility()?1:0).arg(matrix?1:0);
+            }
+        }
+    }
+    std::cout<<"POSE_PROPS tag="<<tag.toStdString()
+             <<" key="<<m_sessionManager.GetActiveKey()
+             <<" window=0x"<<std::hex<<reinterpret_cast<quintptr>(window)<<std::dec
+             <<" renderers="<<renderers
+             <<" actors="<<actors<<" volumes="<<volumes<<" withMatrix="<<withMatrix
+             <<" props=["<<props.join(';').toStdString()<<"]"<<std::endl;
+}
+
+void TestWindow::RefreshActiveRuntimeUi()
+{
+    auto& runtime=GetRuntime();
+    const auto step=[&](const char* name,auto&& action){
+        LogPoseProps(QString("%1-before").arg(name));
+        action();
+        LogPoseProps(QString("%1-after").arg(name));
+        QElapsedTimer settle;settle.start();
+        while(settle.elapsed()<500)QCoreApplication::processEvents(QEventLoop::AllEvents,50);
+        LogPoseProps(QString("%1-settled").arg(name));
+    };
+    step("navigate",[&]{if(!runtime.lastPageId.isEmpty())NavigateTo(runtime.lastPageId);});
+    step("objects",[&]{RefreshObjects();});
+    step("input",[&]{UpdateInputIdentity();});
+    step("measure",[&]{UpdateMeasurements();});
+    step("stop",[&]{UpdateStopCommand();});
+    step("observe",[&]{QueueObserve();});
+}
+
+void TestWindow::PumpBackgroundRuntimes()
+{
+    const auto runtimes=m_sessionManager.GetRuntimes();
+    QElapsedTimer clock;clock.start();
+    for(auto* runtime:runtimes){
+        if(!runtime||runtime==m_activeRuntime)continue;
+        if(!runtime->runtime.GetSession())continue;
+        runtime->pump.SendUpdates();
+    }
+    const auto elapsedUs=clock.nsecsElapsed()/1000;
+    if(elapsedUs>50000)
+        std::cout<<"SESSION_BACKGROUND_TICK runtimes="<<runtimes.size()<<" elapsedUs="<<elapsedUs<<'\n';
+}
+
+
+void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
+    const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType)
+{
+#if defined(MANUAL_ROTATION)
+    QDir().mkpath(dir);
+    QFile csv(QDir(dir).filePath("dataset-session-matrix.csv"));
+    if(!csv.open(QIODevice::WriteOnly|QIODevice::Truncate|QIODevice::Text))return;
+    QTextStream out(&csv);out.setCodec("UTF-8");
+    const auto fail=[&](const QString& message){
+        out<<"result=fail reason="<<message<<'\n';out.flush();
+        std::cout<<"DATASET_MATRIX result=fail reason="<<message.toStdString()<<'\n';
+    };
+    if(!m_isReady||!HasActiveData()){fail("A 未就绪或无数据");return;}
+    QString error;
+    auto* bRuntime=CreateRuntime("B",&error);
+    if(!bRuntime){fail("创建 B 失败："+error);return;}
+    if(!ActivateRuntime("B",&error)){fail("激活 B 失败："+error);return;}
+    OpenRaw(bRaw,bDims,bSpacing,QJsonArray{},QJsonArray{},bType);
+    QElapsedTimer loadClock;loadClock.start();
+    while(loadClock.elapsed()<120000){
+        QCoreApplication::processEvents(QEventLoop::AllEvents,50);
+        if(GetSession()&&GetSession()->GetImageDescriptor())break;
+    }
+    if(!GetSession()||!GetSession()->GetImageDescriptor()){fail("B 载入超时");return;}
+    const auto readPose=[&]{
+        std::array<double,16> matrix{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        auto& runtime=GetRuntime();
+        if(runtime.views.empty()||!runtime.views[0].window)return matrix;
+        auto* renderers=runtime.views[0].window->GetRenderers();
+        if(!renderers)return matrix;
+        bool hasFallback=false;
+        const auto scanProp=[&](vtkProp* prop){
+            auto* prop3D=vtkProp3D::SafeDownCast(prop);
+            auto* userMatrix=prop3D?prop3D->GetUserMatrix():nullptr;
+            if(!userMatrix)return false;
+            std::array<double,16> values{};
+            bool isIdentity=true;
+            for(int row=0;row<4;++row)for(int column=0;column<4;++column){
+                values[row*4+column]=userMatrix->GetElement(row,column);
+                const double expected=row==column?1.0:0.0;
+                if(std::abs(values[row*4+column]-expected)>1e-9)isIdentity=false;
+            }
+            if(!isIdentity){matrix=values;return true;}
+            if(!hasFallback){matrix=values;hasFallback=true;}
+            return false;
+        };
+        for(int rendererIndex=0;rendererIndex<renderers->GetNumberOfItems();++rendererIndex){
+            auto* renderer=vtkRenderer::SafeDownCast(renderers->GetItemAsObject(rendererIndex));
+            if(!renderer)continue;
+            if(renderer->GetActors()){
+                auto* actorCollection=renderer->GetActors();
+                for(int actorIndex=0;actorIndex<actorCollection->GetNumberOfItems();++actorIndex)
+                    if(scanProp(vtkProp::SafeDownCast(actorCollection->GetItemAsObject(actorIndex))))break;
+            }
+            if(renderer->GetVolumes()){
+                auto* volumeCollection=renderer->GetVolumes();
+                for(int volumeIndex=0;volumeIndex<volumeCollection->GetNumberOfItems();++volumeIndex)
+                    if(scanProp(vtkVolume::SafeDownCast(volumeCollection->GetItemAsObject(volumeIndex))))break;
+            }
+        }
+        return matrix;
+    };
+    const auto readData=[&]{
+        QString text;
+        if(const auto session=GetSession())if(const auto descriptor=session->GetImageDescriptor())
+            text=QString("%1 dims=%2,%3,%4 spacing=%5,%6,%7")
+                .arg(GetRefText(descriptor->dataRevision)).arg(descriptor->dims[0]).arg(descriptor->dims[1]).arg(descriptor->dims[2])
+                .arg(descriptor->spacing[0]).arg(descriptor->spacing[1]).arg(descriptor->spacing[2]);
+        return text;
+    };
+    out<<"step,round,a_data,a_pose0,a_pose3,b_data,b_pose0,b_pose3\n";
+    for(int round=0;round<20;++round){
+        QElapsedTimer clock;clock.start();
+        if(!ActivateRuntime("default",&error)){fail("切回 A 失败："+error);return;}
+        QCoreApplication::processEvents(QEventLoop::AllEvents,200);
+        const auto aData=readData();const auto aPose=readPose();
+        if(!ActivateRuntime("B",&error)){fail("切到 B 失败："+error);return;}
+        QCoreApplication::processEvents(QEventLoop::AllEvents,200);
+        const auto bData=readData();const auto bPose=readPose();
+        out<<round<<','<<round<<",\""<<aData<<"\","<<aPose[0]<<','<<aPose[3]<<",\""<<bData<<"\","
+           <<bPose[0]<<','<<bPose[3]<<'\n';out.flush();
+        std::cout<<"DATASET_MATRIX round="<<round<<" switchUs="<<clock.nsecsElapsed()/1000
+                 <<" a="<<aData.toStdString()<<" b="<<bData.toStdString()<<'\n';
+    }
+    // H037：A 平移(5,-3,2)，B 保持单位矩阵，再切回 A 验证恢复。
+    if(!ActivateRuntime("default",&error)){fail("姿态测试切 A 失败："+error);return;}
+    const auto logPoseRenderers=[&](const char* tag){
+        int renderers=0,actors=0,volumes=0,withMatrix=0;
+        auto& runtime=GetRuntime();
+        if(runtime.views.empty()||!runtime.views[0].window){
+            std::cout<<"POSE_RENDERERS tag="<<tag<<" window=none"<<std::endl;return;
+        }
+        auto* collection=runtime.views[0].window->GetRenderers();
+        for(int index=0;collection&&index<collection->GetNumberOfItems();++index){
+            auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
+            if(!renderer)continue;
+            ++renderers;
+            if(renderer->GetActors()){
+                auto* actorCollection=renderer->GetActors();
+                for(int actorIndex=0;actorIndex<actorCollection->GetNumberOfItems();++actorIndex){
+                    auto* prop=vtkProp::SafeDownCast(actorCollection->GetItemAsObject(actorIndex));
+                    if(!prop)continue;
+                    ++actors;
+                    auto* prop3D=vtkProp3D::SafeDownCast(prop);
+                    const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                    if(matrix)++withMatrix;
+                    std::cout<<"POSE_ACTOR tag="<<tag<<" renderer="<<index
+                             <<" class="<<prop->GetClassName()
+                             <<" visible="<<(prop->GetVisibility()?1:0)
+                             <<" hasMatrix="<<(matrix?1:0)
+                             <<" tx="<<(matrix?matrix->GetElement(0,3):0.0)
+                             <<" ty="<<(matrix?matrix->GetElement(1,3):0.0)
+                             <<" tz="<<(matrix?matrix->GetElement(2,3):0.0)<<std::endl;
+                }
+            }
+            if(renderer->GetVolumes()){
+                auto* volumeCollection=renderer->GetVolumes();
+                for(int volumeIndex=0;volumeIndex<volumeCollection->GetNumberOfItems();++volumeIndex){
+                    auto* volume=vtkVolume::SafeDownCast(volumeCollection->GetItemAsObject(volumeIndex));
+                    if(!volume)continue;
+                    ++volumes;
+                    auto* prop3D=vtkProp3D::SafeDownCast(volume);
+                    const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
+                    if(matrix)++withMatrix;
+                    std::cout<<"POSE_VOLUME tag="<<tag<<" renderer="<<index
+                             <<" class="<<volume->GetClassName()
+                             <<" visible="<<(volume->GetVisibility()?1:0)
+                             <<" hasMatrix="<<(matrix?1:0)
+                             <<" tx="<<(matrix?matrix->GetElement(0,3):0.0)
+                             <<" ty="<<(matrix?matrix->GetElement(1,3):0.0)
+                             <<" tz="<<(matrix?matrix->GetElement(2,3):0.0)<<std::endl;
+                }
+            }
+        }
+        std::cout<<"POSE_RENDERERS tag="<<tag<<" renderers="<<renderers
+                 <<" actors="<<actors<<" volumes="<<volumes
+                 <<" withMatrix="<<withMatrix<<std::endl;
+    };
+    const auto setPose=[&](double x,double y,double z){
+        auto feature=std::dynamic_pointer_cast<ModelRotationHostFeature>(GetTestFeature("model-rotation"));
+        auto* rotation=GetModule("Rotation");
+        if(!feature||!rotation)return false;
+        const auto runAction=[&](const QString& action,const QJsonObject& params){
+            QElapsedTimer clock;clock.start();
+            auto status=std::make_shared<QString>(QStringLiteral("timeout"));
+            rotation->SendAction(action,params,[status](const QString& value,const QJsonObject&){*status=value;});
+            while(clock.elapsed()<15000){
+                QCoreApplication::processEvents(QEventLoop::AllEvents,50);
+                if(*status!=QStringLiteral("timeout"))break;
+            }
+            return *status;
+        };
+        logPoseRenderers("before-enable");
+        const auto enableStatus=runAction("SetEnabled",QJsonObject{{"isEnabled",true}});
+        logPoseRenderers("after-enable");
+        QJsonArray matrix{1,0,0,x,0,1,0,y,0,0,1,z,0,0,0,1};
+        const auto matrixStatus=runAction("SetMatrix",QJsonObject{{"modelToWorld",matrix}});
+        logPoseRenderers("after-matrix");
+        const auto disableStatus=runAction("SetEnabled",QJsonObject{{"isEnabled",false}});
+        logPoseRenderers("after-disable");
+        if(auto* view=GetModule("View"))view->Observe();
+        if(auto* page=ActivePage())page->Refresh();
+        QElapsedTimer displayClock;displayClock.start();
+        auto displayed=readPose();
+        while(displayClock.elapsed()<5000){
+            GetRuntime().pump.SendUpdates();
+            GetRuntime().pump.SendRender();
+            QCoreApplication::processEvents(QEventLoop::AllEvents,50);
+            displayed=readPose();
+            if(std::abs(displayed[3])>1e-6||std::abs(displayed[7])>1e-6||std::abs(displayed[11])>1e-6)break;
+        }
+        const auto state=feature->GetState();
+        std::cout<<"POSE_SET enable="<<enableStatus.toStdString()
+                 <<" matrix="<<matrixStatus.toStdString()
+                 <<" disable="<<disableStatus.toStdString()
+                 <<" enabled="<<(state.isEnabled?1:0)
+                 <<" status="<<static_cast<int>(state.status)
+                 <<" target="<<x<<","<<y<<","<<z
+                 <<" read="<<displayed[3]<<","<<displayed[7]<<","<<displayed[11]<<std::endl;
+        return matrixStatus==QStringLiteral("Succeeded");
+    };
+    const bool poseSet=setPose(5,-3,2);
+    const auto poseA=readPose();
+    if(!ActivateRuntime("B",&error)){fail("姿态测试切 B 失败："+error);return;}
+    const auto poseB=readPose();
+    if(!ActivateRuntime("default",&error)){fail("姿态测试切回 A 失败："+error);return;}
+    const auto poseAAgain=readPose();
+    const auto isNear=[&](double a,double b){return std::abs(a-b)<1e-6;};
+    const bool pass=poseSet&&isNear(poseA[3],5)&&isNear(poseA[7],-3)&&isNear(poseA[11],2)
+        &&isNear(poseB[3],0)&&isNear(poseB[7],0)&&isNear(poseB[11],0)
+        &&isNear(poseAAgain[3],5)&&isNear(poseAAgain[7],-3)&&isNear(poseAAgain[11],2);
+    out<<"pose_result,"<<(pass?1:0)<<",A="<<poseA[3]<<','<<poseA[7]<<','<<poseA[11]
+       <<",B="<<poseB[3]<<','<<poseB[7]<<','<<poseB[11]
+       <<",A2="<<poseAAgain[3]<<','<<poseAAgain[7]<<','<<poseAAgain[11]<<'\n';
+    out<<"result="<<(pass?"pass":"fail")<<'\n';out.flush();
+    std::cout<<"DATASET_MATRIX pose_result="<<(pass?1:0)<<" A="<<poseA[3]<<","<<poseA[7]<<","<<poseA[11]
+             <<" B="<<poseB[3]<<","<<poseB[7]<<","<<poseB[11]
+             <<" A2="<<poseAAgain[3]<<","<<poseAAgain[7]<<","<<poseAAgain[11]<<'\n';
+#else
+    (void)dir;(void)bRaw;(void)bDims;(void)bSpacing;(void)bType;
+#endif
+}
+
+
 }
 

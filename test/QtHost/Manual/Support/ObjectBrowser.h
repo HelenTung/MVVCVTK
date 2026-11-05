@@ -36,6 +36,8 @@ public:
     bool DeleteLocalGroup(const QString& title);
     // 测试钩子：按标题删除分组（后端分组会清成员 ROI 的 group 元信息）。
     bool DeleteGroupByTitle(const QString& title);
+    // 测试钩子：按树层级导出节点标题/状态，供跨页矩阵取证。
+    QString DumpTree() const;
     // 测试钩子：直接执行 drop 校验/SetMetadata 路径。合成 QDropEvent 会被
     // QApplication::notify 当无 QDrag 的拖放丢弃，无法覆盖真实 handler。
     bool SimulateRoiDrop(QTreeWidgetItem* source, QTreeWidgetItem* target);

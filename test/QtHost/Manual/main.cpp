@@ -4,6 +4,7 @@
 #include "App/RenderBench.h"
 #include "App/SurfaceBench.h"
 #include "Support/PrototypePage.h"
+#include "Support/RenderWindowRebindProbe.h"
 #include "Host/VtkAppHostSession.h"
 #include "Support/BusinessStatistics.h"
 #include "Support/Version.h"
@@ -13,6 +14,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QDialog>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -167,10 +169,62 @@ void RealHover(QWidget*) {}
 void RealDrag(QWidget*, const QPoint&) {}
 void RealEscape(QWidget*) {}
 #endif
-void LogReal(const char* name, bool ok, const QString& detail)
-{
+void LogReal(const char* name, bool ok, const QString& detail){
     std::cout << "REAL " << name << " ok=" << (ok ? 1 : 0)
               << " " << detail.toStdString() << '\n';
+}
+// 加载阶段弹窗取证：发起一次真实加载，按 150ms 抓主窗口与弹窗，记录阶段与出现延迟。
+void StartLoadDialogShots(Manual::TestWindow& window, const QString& dirPath,
+    const QString& path, const QJsonArray& dims, const QJsonArray& spacing,
+    const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
+{
+    QDir dir(dirPath);
+    QDir().mkpath(dirPath);
+    auto* clock = new QElapsedTimer;
+    clock->start();
+    auto frame = std::make_shared<int>(0);
+    auto seenDialog = std::make_shared<bool>(false);
+    auto quiet = std::make_shared<int>(0);
+    auto* log = new QFile(dir.filePath("load-dialog.log"));
+    if (!log->open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    auto* timer = new QTimer(&window);
+    timer->setInterval(80);
+    const auto grab = [&window, dir, clock, frame, seenDialog, quiet, timer, log] {
+        const int index = (*frame)++;
+        const auto elapsed = clock->elapsed();
+        const bool active = window.HasActiveData();
+        auto* dialog = window.findChild<QDialog*>("loadStageDialog");
+        const bool visible = dialog && dialog->isVisible();
+        if (visible && !*seenDialog) {
+            *seenDialog = true;
+            log->write(QString("DIALOG_FIRST_MS %1\n").arg(elapsed).toUtf8());
+        }
+        QString stage;
+        if (visible) {
+            if (auto* label = dialog->findChild<QLabel*>("loadStageLabel")) stage = label->text();
+            dialog->grab().save(dir.filePath(QString("frame_%1_dialog.png").arg(index, 3, 10, QChar('0'))));
+        }
+        window.grab().save(dir.filePath(QString("frame_%1_main.png").arg(index, 3, 10, QChar('0'))));
+        log->write(QString("FRAME %1 ms=%2 active=%3 dialog=%4 stage=%5\n")
+            .arg(index).arg(elapsed).arg(active ? 1 : 0).arg(visible ? 1 : 0).arg(stage).toUtf8());
+        log->flush();
+        std::cout << "LOAD_DIALOG_FRAME " << index << " ms=" << elapsed
+                  << " active=" << (active ? 1 : 0) << " dialog=" << (visible ? 1 : 0)
+                  << " stage=" << stage.toStdString() << std::endl;
+        if (active && !visible) ++*quiet; else *quiet = 0;
+        if ((active && *quiet >= 3) || elapsed > 120000) {
+            timer->stop();
+            log->write(QString("LOAD_DIALOG_DONE ms=%1\n").arg(clock->elapsed()).toUtf8());
+            log->close();
+            std::cout << "LOAD_DIALOG_DONE ms=" << clock->elapsed() << std::endl;
+            QCoreApplication::quit();
+        }
+    };
+    QObject::connect(timer, &QTimer::timeout, &window, grab);
+    timer->start();
+    window.OpenRaw(path, dims, spacing, origin, direction, valueType);
+    // OpenRaw 返回时加载已发起；立即抓一帧，保证捕获“读取文件”阶段（小数据可能几十毫秒内完成）。
+    grab();
 }
 // 四种以上布局逐条真拖动：记录分隔条命中窗口类、拖动前后 splitter sizes 和视图几何。
 // 遮挡分析 + 进程内命中测试：不抢前台、不注入系统输入。
@@ -798,6 +852,7 @@ int main(int argc, char* argv[])
     parser.addOption({"panel-width", "截图前把参数停靠面板宽度设为 px（测试钩子）", "px", "0"});
     parser.addOption({"page", "启动后切到指定原型页 id（测试钩子）", "id"});
     parser.addOption({"open-raw", "就绪后经既有协议加载 RAW 体数据（测试钩子）", "path"});
+    parser.addOption({"open-raw-early", "窗口显示后、就绪前立即调用 OpenRaw（H058 静默返回验证）"});
     parser.addOption({"raw-dims", "加载 RAW 的体素数量 X,Y,Z（测试钩子；缺省按立方体推断）", "X,Y,Z"});
     parser.addOption({"raw-spacing", "加载 RAW 的体素间距 mm X,Y,Z（测试钩子；缺省 1,1,1）", "X,Y,Z"});
     parser.addOption({"raw-origin", "加载 RAW 的物理原点 mm X,Y,Z（测试钩子；缺省 0,0,0）", "X,Y,Z"});
@@ -813,8 +868,17 @@ int main(int argc, char* argv[])
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-source-matrix", "真实数据 ROI 来源查询（手动/裁切后）与树文本取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"crop-check-matrix", "裁切勾选进入/取消/切换/重复/切页与圆柱两方向证据（测试钩子，参数为证据目录）", "dir"});
+    // C2 门禁：两个独立渲染窗口交替绑定，测切回首帧与体纹理重传；仅测试。
+    parser.addOption({"window-rebind-probe", "两个独立渲染窗口交替绑定的首帧/体纹理重传探针（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"window-rebind-probe-rounds", "窗口交替绑定轮数", "count", "5"});
+    parser.addOption({"dataset-session-matrix", "A/B 数据集切换、切换耗时与姿态隔离矩阵（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"dataset-b-raw", "A/B 矩阵的 B 数据集 RAW 路径", "path"});
+    parser.addOption({"dataset-b-dims", "B 数据集体素数量 X,Y,Z", "X,Y,Z"});
+    parser.addOption({"dataset-b-spacing", "B 数据集间距 mm X,Y,Z", "X,Y,Z"});
+    parser.addOption({"dataset-b-type", "B 数据集标量类型 UInt16/Float32", "type", "UInt16"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"roi-control3d", "ROI 三维控制点逐形状真实拖动验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-layout", "ROI 页面布局矩阵截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-tiers-shots", "ROI 三档逐模式截图与切档自动切换/HalfSpace 隐藏证据（测试钩子）", "dir"});
     parser.addOption({"roi-params-shots", "ROI 每个模式连同参数区一起截图（测试钩子）", "dir"});
@@ -826,9 +890,13 @@ int main(int argc, char* argv[])
     parser.addOption({"perf-actions", "分号分隔的显示开关动作（配合 --perf-sweep）", "list"});
     parser.addOption({"render-bench", "整卷裁切/ROI 拖动渲染基准（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"surface-bench", "表面测定工作台端到端耗时基准（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"surface-export", "跑一次自动表面测定并导出逐点 CSV 与全网格 PLY（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"surface-export-hash", "跑一次自动表面测定并流式计算 CSV 正文/PLY 的 SHA-256（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"surface-order-hash", "导出显示空间索引 order/inverse 的全量 SHA-256（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"surface-bench-repeats", "表面测速每种路径的重复次数", "count", "3"});
     parser.addOption({"surface-bench-modes", "表面测速路径：all/auto/iso/range", "modes", "all"});
     parser.addOption({"surface-interact-bench", "先完成表面测定再测完整表面相机交互帧时间（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"surface-lifecycle-bench", "表面生命周期/优先级/三态相机帧时间矩阵（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"render-bench-moves", "每个拖动场景的移动事件数（测试钩子）", "count", "100"});
     parser.addOption({"preview-repeats", "每种裁切形状的页面预览重复次数（测试钩子）", "count", "1"});
     parser.addOption({"camera-bench", "整卷 3D 相机交互基准（测试钩子，参数为证据目录）", "dir"});
@@ -840,6 +908,7 @@ int main(int argc, char* argv[])
     parser.addOption({"layout-probe", "裁切页按钮/直方图几何与命中取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"cold-preview", "冷启动首次预览（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"cold-preview-shape", "冷启动首次预览的形状（测试钩子）", "shape", "Box"});
+    parser.addOption({"load-dialog-shots", "加载阶段弹窗取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"part-batches", "零件/孔隙批次收纳证据（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"volume-shot", "整卷体渲染静止帧截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"view-shot", "显示画质取证：默认视角与 3D 近距离截图（测试钩子，参数为证据目录）", "dir"});
@@ -859,6 +928,12 @@ int main(int argc, char* argv[])
     if (parser.isSet("test-data-root")) app.setProperty("testDataRoot", parser.value("test-data-root"));
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
+    // C2 硬门禁：独立渲染窗口绑定的首帧/体纹理不重传探针；不进入主工作台流程。
+    if (parser.isSet("window-rebind-probe")) {
+        bool roundsValid = false;
+        const int rounds = std::max(1, parser.value("window-rebind-probe-rounds").toInt(&roundsValid));
+        return Manual::RunRenderWindowRebindProbe(parser.value("window-rebind-probe"), rounds);
+    }
     // 性能普查需要现有 UI 响应探针记录超过 1 s 的事件循环停顿。
     if (parser.isSet("perf-sweep")) app.setProperty("measureUiResponsiveness", true);
     try {
@@ -915,6 +990,7 @@ int main(int argc, char* argv[])
         const auto cropCheckMatrix = parser.value("crop-check-matrix");
         const auto roiColorStates = parser.value("roi-color-states");
         const auto roiEditOp = parser.value("roi-editop");
+        const auto roiControl3D = parser.value("roi-control3d");
         const auto roiLayout = parser.value("roi-layout");
         const auto roiTiersShots = parser.value("roi-tiers-shots");
         const auto roiParamsShots = parser.value("roi-params-shots");
@@ -922,11 +998,16 @@ int main(int argc, char* argv[])
         const auto syncProbe = parser.value("sync-probe");
         // 只在联动探针下输出刷新计时，避免界面线程无谓刷盘。
         if (!syncProbe.isEmpty()) qputenv("MVVCVTK_SYNC_PROBE", "1");
+        const auto loadDialogShots = parser.value("load-dialog-shots");
         const auto occlusionEvidence = parser.value("occlusion-evidence");
         const auto perfSweep = parser.value("perf-sweep");
         const auto renderBench = parser.value("render-bench");
         const auto surfaceBench = parser.value("surface-bench");
+        const auto surfaceExport = parser.value("surface-export");
+        const auto surfaceExportHash = parser.value("surface-export-hash");
+        const auto surfaceOrderHash = parser.value("surface-order-hash");
         const auto surfaceInteractBench = parser.value("surface-interact-bench");
+        const auto surfaceLifecycleBench = parser.value("surface-lifecycle-bench");
         const auto surfaceBenchModes = parser.value("surface-bench-modes");
         bool surfaceBenchRepeatsValid = false;
         const int surfaceBenchRepeats = std::max(1, parser.value("surface-bench-repeats").toInt(&surfaceBenchRepeatsValid));
@@ -963,6 +1044,11 @@ int main(int argc, char* argv[])
             return values;
         };
         const auto rawDims = numberList(parser.value("raw-dims"));
+        const auto datasetSessionMatrix = parser.value("dataset-session-matrix");
+        const auto datasetBRaw = parser.value("dataset-b-raw");
+        const auto datasetBDims = numberList(parser.value("dataset-b-dims"));
+        const auto datasetBSpacing = numberList(parser.value("dataset-b-spacing"));
+        const auto datasetBType = parser.value("dataset-b-type");
         const auto rawSpacing = numberList(parser.value("raw-spacing"));
         const auto rawOrigin = numberList(parser.value("raw-origin"));
         const auto rawDirection = numberList(parser.value("raw-direction"));
@@ -982,6 +1068,7 @@ int main(int argc, char* argv[])
             auto interacted = std::make_shared<bool>(false);
             auto realInteracted = std::make_shared<bool>(false);
             auto chainDone = std::make_shared<bool>(false);
+            auto chainExitCode = std::make_shared<int>(0);
             auto stateAt = std::make_shared<qint64>(0);
             const auto focusName = parser.value("screenshot-focus");
             const auto interact = parser.value("interact");
@@ -990,16 +1077,26 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+        if(parser.isSet("open-raw-early") && !openRaw.isEmpty())
+            window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
+                // 加载阶段弹窗取证：自行发起加载并按固定间隔抓帧，完成后退出。
+                if (!loadDialogShots.isEmpty()) {
+                    if (!*opened) {
+                        *opened = true;
+                        StartLoadDialogShots(window, loadDialogShots, openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
+                    }
+                    return;
+                }
                 // 测试体数据先按既有加载协议装载，激活完成后再切页/切状态。
                 if (!openRaw.isEmpty() && !*opened) { window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType); *opened = true; return; }
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceInteractBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -1021,23 +1118,31 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!roiShapeResolution.isEmpty()) window.RunRoiShapeResolution(roiShapeResolution);
                         else if (!syncProbe.isEmpty()) window.RunSyncProbe(syncProbe);
                         else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
+                        else if (!roiControl3D.isEmpty()) window.RunRoiControl3D(roiControl3D);
                         else if (!partBatches.isEmpty()) window.RunPartBatches(partBatches);
                         else if (!occlusionEvidence.isEmpty()) window.RunOcclusionEvidence(occlusionEvidence);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
                         else if (!surfaceBench.isEmpty()) RunSurfaceBench(window, surfaceBench, surfaceBenchRepeats, surfaceBenchModes);
+                        else if (!surfaceExport.isEmpty()) { if (!RunSurfaceExport(window, surfaceExport)) *chainExitCode = 1; }
+                        else if (!surfaceExportHash.isEmpty()) { if (!RunSurfaceExportHash(window, surfaceExportHash)) *chainExitCode = 1; }
+                        else if (!surfaceOrderHash.isEmpty()) { if (!RunSurfaceOrderHash(window, surfaceOrderHash)) *chainExitCode = 1; }
                         else if (!surfaceInteractBench.isEmpty()) RunSurfaceInteractBench(window, surfaceInteractBench, cameraBenchMoves);
+                        else if (!surfaceLifecycleBench.isEmpty()) window.RunSurfaceLifecycleBench(surfaceLifecycleBench);
                         else if (!cameraBench.isEmpty()) RunCameraBench(window, cameraBench, cameraBenchMoves);
                         else if (!longBench.isEmpty()) RunLongBench(window, longBench, longBenchSeconds, longWheelSeconds);
                         else if (!sliceWheelBench.isEmpty()) window.RunSliceWheelBench(sliceWheelBench);
                         else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
                         else if (!viewShot.isEmpty()) RunViewShot(window, viewShot);
+                        else if (!datasetSessionMatrix.isEmpty()) window.RunDatasetSessionMatrix(datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
                         else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe,
                             openRaw, rawDims, rawSpacing, transferProbeAlt,
                             transferProbeAltDims, transferProbeAltSpacing);
                         else if (!layoutProbe.isEmpty()) window.ProbeCropLayout(layoutProbe);
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
-                        std::cout << "CHAIN_DONE_WAIT" << '\n';
-                        QCoreApplication::quit();
+                        int chainResult = *chainExitCode;
+                        if (!roiControl3D.isEmpty()) chainResult = window.GetAutomationExitCode();
+                        std::cout << "CHAIN_DONE_WAIT exit=" << chainResult << static_cast<char>(10);
+                        QCoreApplication::exit(chainResult);
                     }
                     return;
                 }
@@ -1077,6 +1182,9 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     } else if (interact.startsWith("roi-shape-")) {
                         const auto shape = interact.mid(QString("roi-shape-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-shape-" + shape)) button->click();
+                    } else if (interact.startsWith("crop-keep-")) {
+                        // 测试钩子：只点击裁切页已有的保留方式按钮，不绕过业务动作。
+                        if (auto* button = window.findChild<QAbstractButton*>(interact)) button->click();
                     } else if (interact.startsWith("roi-tab-")) {
                         const auto mode = interact.mid(QString("roi-tab-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-task-" + mode)) button->click();
@@ -1511,6 +1619,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         }
         const int exitCode = app.exec();
         std::cout.flush();
+        if (window.property("benchFailures").toInt() > 0) return 1;
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }

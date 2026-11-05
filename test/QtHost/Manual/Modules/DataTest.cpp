@@ -2,9 +2,18 @@
 #include "ModuleFactories.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/ParameterEditor.h"
+#include "Support/ThemeTokens.h"
+#include <QAbstractButton>
+#include <QCoreApplication>
+#include <QDialog>
 #include <QFileInfo>
 #include <array>
 #include <QElapsedTimer>
+#include <QLabel>
+#include <QPointer>
+#include <QProgressBar>
+#include <QTimer>
+#include <QVBoxLayout>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -13,10 +22,77 @@
 #endif
 #include "../../../Host/FeatureInput.h"
 namespace Manual {
+namespace {
+// 文件加载阶段弹窗：只显示真实阶段名，进度条为不确定态；是否有百分比由后端进度信号决定。
+struct LoadStageDialog final {
+    QPointer<QDialog> dialog;
+    QPointer<QLabel> label;
+    QPointer<QProgressBar> bar;
+    QPointer<QAbstractButton> importButton;
+
+    void Show(QWidget* owner, const QString& stage, const QString& detail)
+    {
+        if (!dialog) {
+            const auto& tokens = IndustrialDarkTokens();
+            dialog = new QDialog(owner);
+            dialog->setObjectName("loadStageDialog");
+            dialog->setWindowTitle("文件加载");
+            dialog->setWindowModality(Qt::WindowModal);
+            dialog->setAttribute(Qt::WA_StyledBackground, true);
+            dialog->setStyleSheet(QString(
+                "QDialog#loadStageDialog{background:%1;} QLabel{color:%2;}"
+                "QProgressBar{border:1px solid %3;border-radius:2px;background:%4;min-height:10px;max-height:10px;}"
+                "QProgressBar::chunk{background:%5;}")
+                .arg(tokens.surface.name(), tokens.text.name(), tokens.controlLine.name(),
+                    tokens.inputSurface.name(), tokens.primary.name()));
+            auto* layout = new QVBoxLayout(dialog);
+            layout->setContentsMargins(18, 16, 18, 16);
+            layout->setSpacing(10);
+            label = new QLabel(dialog);
+            label->setObjectName("loadStageLabel");
+            label->setWordWrap(true);
+            layout->addWidget(label);
+            bar = new QProgressBar(dialog);
+            bar->setObjectName("loadStageBar");
+            bar->setRange(0, 0);
+            bar->setTextVisible(false);
+            bar->setMinimumWidth(320);
+            layout->addWidget(bar);
+            dialog->adjustSize();
+        }
+        label->setText(detail.isEmpty() ? stage : stage + "\n" + detail);
+        bar->setRange(0, 0);
+        importButton = owner->window()->findChild<QAbstractButton*>("import-action");
+        if (importButton) importButton->setEnabled(false);
+        if (!dialog->isVisible()) dialog->show();
+        dialog->raise();
+        dialog->repaint();
+        // 准备显示阶段会在 UI 线程同步执行，先让弹窗绘制一帧再进入阻塞调用。
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+    void Close()
+    {
+        if (dialog) dialog->hide();
+        if (importButton) importButton->setEnabled(true);
+        importButton = nullptr;
+    }
+    bool GetIsVisible() const { return dialog && dialog->isVisible(); }
+};
+}
 ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSource> reference, QWidget* parent,
     std::shared_ptr<RoiEditingHostFeature> editor)
 {
     auto* panel = new ModulePanel(context, "Data", parent);
+    auto loadStage = std::make_shared<LoadStageDialog>();
+    // Host 只回终点状态；弹窗在动作收口后关闭，失败信息由面板既有状态行显示。
+    auto* loadStagePoll = new QTimer(panel);
+    loadStagePoll->setInterval(150);
+    QObject::connect(loadStagePoll, &QTimer::timeout, panel, [panel, loadStage, loadStagePoll] {
+        if (!loadStage->GetIsVisible()) { loadStagePoll->stop(); return; }
+        if (panel->GetHasPending()) return;
+        loadStage->Close();
+        loadStagePoll->stop();
+    });
     struct Activation { std::uint64_t event=0,binding=0; DataRevisionRef target,acceptedBeforeLoad; };
     auto activation=std::make_shared<Activation>();
 #if defined(MANUAL_ROI)
@@ -37,7 +113,7 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
     (void)editor;
 #endif
     panel->AttachAction("Load", GetJson(R"({"filePath":"","datasetId":"","dimensions":null,"spacingLPS":[1,1,1],"originLPS":[0,0,0],"directionLPS":[1,0,0,0,1,0,0,0,1],"sourceDigest":"","evidenceKind":"unconfigured"})"),
-        [panel,activation](auto id, const auto& params) {
+        [panel,activation,loadStage,loadStagePoll](auto id, const auto& params) {
             activation->event=id;activation->target={};
             const auto before=panel->GetSession()->GetStateSnapshot();activation->acceptedBeforeLoad=before?before->load.acceptedRevision:DataRevisionRef{};
             const auto input=panel->GetSession()->GetImageDescriptor();activation->binding=input?input->bindingRevision:0;
@@ -64,9 +140,11 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
             options.inputFormat = format.toStdString();
             auto request = GetFeatureLoadRequest(options, false);
             request.metadata.attributes.push_back({"manual.evidence", GetText(params, "evidenceKind").toStdString()});
+            loadStage->Show(panel, "读取文件", QFileInfo(path).fileName());
+            loadStagePoll->start();
             panel->SendHost(id, std::move(request));
         }, TestPolicy::Input, true);
-    panel->AttachAction("ActivateAccepted", {}, [panel,activation](auto id, const auto&) {
+    panel->AttachAction("ActivateAccepted", {}, [panel,activation,loadStage,loadStagePoll](auto id, const auto&) {
         const auto snapshot = panel->GetSession()->GetStateSnapshot();
         if (!snapshot || !GetDataRevisionRefValid(snapshot->load.acceptedRevision))
             throw std::invalid_argument("没有已接纳的数据可激活");
@@ -75,6 +153,8 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
         request.expectedBindingRevision = snapshot->load.activeBindingRevision;
         activation->event=id;activation->target=request.dataRevision;
         const auto input=panel->GetSession()->GetImageDescriptor();activation->binding=input?input->bindingRevision:0;
+        loadStage->Show(panel, "准备显示", input?QString::fromStdString(input->metadata.identity.datasetId):QString());
+        loadStagePoll->start();
         panel->SendHost(id, std::move(request));
     }, TestPolicy::Input, true);
     panel->AttachAction("Descriptor", {}, [panel](auto id, const auto&) {

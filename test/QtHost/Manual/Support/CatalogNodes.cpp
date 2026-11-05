@@ -313,10 +313,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if (s["hasCandidate"].toBool()) children.append(Node("artifact-candidate:" + s["requestId"].toString(), "校正候选", s["isCandidateCurrent"].toBool() ? "待发布" : "源输入已变化", {"Commit", "Discard"}, {{"Commit", QJsonObject{{"requestId", s["requestId"]}}}}, Quality(s["quality"].toObject())));
         if (!Ref(s["output"]).isEmpty()) children.append(Node("artifact-output:" + Ref(s["output"]), "校正体数据", s["isOutputCurrent"].toBool() ? "当前输入" : s["canSelectOutput"].toBool() ? "已发布" : "源输入已变化", {"SelectOutput", "RestoreSource"}));
     }
-    if (module == "Surface" && s["hasPreview"].toBool()) children.append(Node("surface-preview:" + s["previewRequestId"].toString(),
-        "等值面预览", s["isOverlayVisible"].toBool() ? "显示" : "隐藏",
-        {"CreateRoiFromPreview", "Visibility", "ClearPreview"},
-        {{"CreateRoiFromPreview", QJsonObject{{"previewRequestId", s["previewRequestId"].toString()}}}}));
+    // 预览是模式内的瞬态显示，不是算法结果，不进入对象树；切页/退出即消失。
     if (module == "Surface" && !Ref(s["mesh"]).isEmpty()) {
         // 计数、对象状态与量值由右键“属性”按需读取；目录树只保留表面节点与操作，避免逐对象展开。
         children.append(Node("surface:" + Ref(s["mesh"]), s["hasPreview"].toBool()?"保留的正式表面":"正式表面网格", !s["isFormalCurrent"].toBool() ? "旧来源的正式网格" : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
@@ -335,7 +332,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if (s["hasReference"].toBool()) children.append(Node("alignment-reference:" + Ref(s["nominal"]), "名义参考", s["isReferenceCurrent"].toBool() ? "当前输入" : "已过期", {"ImportReference", "SaveRecipe", "Restore"}));
         if (s["hasRecipe"].toBool()) children.append(Node("alignment-recipe:" + Ref(s["savedRecipe"]), "对齐方案", s["isReferenceCurrent"].toBool() ? "已保存" : "源输入已变化", {"Start", "SaveRecipe", "Restore", "Cancel"}));
         if (s["hasResult"].toBool()) children.append(Node("alignment-result:" + Ref(s["lastResult"]), "对齐结果", !s["isResultCurrent"].toBool() ? "已过期" : s["isApplied"].toBool() ? "已应用" : "待应用",
-            {"Result", "InspectSection", "InspectGeometry", "EvaluateSurface", "ApplyModelPose", "SetSceneDisplay", "ExportReport", "Activate", "Deactivate", "ExportArchive", "Visibility"},
+            {"Result", "InspectSection", "InspectGeometry", "EvaluateSurface", "ApplyModelPose", "SetSceneDisplay", "SetDeviationDisplay", "ExportReport", "Activate", "Deactivate", "ExportArchive", "Visibility"},
             {{"Result", QJsonObject{{"result", s["lastResult"]}}}, {"Activate", QJsonObject{{"result", s["lastResult"]}}}, {"ExportArchive", QJsonObject{{"result", s["lastResult"]}}},
              {"InspectSection", QJsonObject{{"result", s["lastResult"]}}}, {"InspectGeometry", QJsonObject{{"result", s["lastResult"]}}},
              {"EvaluateSurface", QJsonObject{{"result", s["lastResult"]}}}, {"ApplyModelPose", QJsonObject{{"result", s["lastResult"]}}}}, details));

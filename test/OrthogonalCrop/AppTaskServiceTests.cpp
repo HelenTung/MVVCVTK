@@ -1791,7 +1791,8 @@ void StartCandidateParams(int& failureCount)
     const bool isSecondCleared = secondPorts.dataStage
         && secondPorts.dataStage->ClearDataStage(2);
     // 默认传递函数已改为“按分布估计材料区间 + 固定折点”，不再按 min/max 映射；
-    // 这里校验结构不变量：四个折点、严格递增、落在数据值域内、不透明度斜坡固定。
+    // H051 后默认不透明度为 {0,0.35,0.65,0.8}。这里校验结构不变量：四个折点、
+    // 严格递增、落在数据值域内、不透明度斜坡固定。
     const auto& defaultTf = capture->params.volumeTransferFunction;
     bool isRampedDefault = defaultTf.colorNodes.size() == 4
         && defaultTf.opacityNodes.size() == 4;
@@ -1805,9 +1806,9 @@ void StartCandidateParams(int& failureCount)
     }
     isRampedDefault = isRampedDefault
         && defaultTf.opacityNodes[0].opacity == 0.0
-        && defaultTf.opacityNodes[1].opacity == 0.5
-        && defaultTf.opacityNodes[2].opacity == 0.9
-        && defaultTf.opacityNodes[3].opacity == 1.0;
+        && defaultTf.opacityNodes[1].opacity == 0.35
+        && defaultTf.opacityNodes[2].opacity == 0.65
+        && defaultTf.opacityNodes[3].opacity == 0.8;
     const bool hasNextParams = capture->setCount > 0
         && capture->flags != UpdateFlags::None
         && capture->params.scalarRange[0] == -3.0
@@ -1904,19 +1905,21 @@ void StartCandidateParams(int& failureCount)
     const auto bottleDeadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(10);
     while (isBottlePublished
-        && (opacityAt(5000.0) <= 0.5 || opacityAt(0.0) >= 1e-9)
+        && (opacityAt(5000.0) <= 0.3 || opacityAt(0.0) >= 1e-9)
         && std::chrono::steady_clock::now() < bottleDeadline) {
         (void)ports.interaction.update->SendUpdates();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    // H051 默认 ramp 已改为 {0,0.35,0.65,0.8}，材料点约 0.42；阈值仍只证明
+    // “材料非全透明”（背景仍须近零），不因产品默认值下调而放宽到 0。
     const bool hasBottleMaterial = isBottlePublished
         && capture->setCount > oldBottleCount
-        && opacityAt(5000.0) > 0.5
+        && opacityAt(5000.0) > 0.3
         && opacityAt(0.0) < 1e-9;
     const bool isBottleCleared = ports.dataStage
         && ports.dataStage->ClearDataStage(4);
 
-    SetExpect(isBound
+    const bool isCandidateParamsOk = isBound
             && isBuilt
             && isSecondBound
             && isSecondBuilt
@@ -1931,7 +1934,26 @@ void StartCandidateParams(int& failureCount)
             && isConstantCleared
             && isBottleBuilt
             && hasBottleMaterial
-            && isBottleCleared,
+            && isBottleCleared;
+    if (!isCandidateParamsOk) {
+        // 失败时给出分项，避免共享断言只报一条汇总信息、无法定位产品默认值变化。
+        std::cerr << "CANDIDATE_PARAMS_FAIL"
+                  << " bound=" << isBound << " built=" << isBuilt
+                  << " secondBound=" << isSecondBound << " secondBuilt=" << isSecondBuilt
+                  << " histSkipped=" << isHistogramSkipped << " secondCleared=" << isSecondCleared
+                  << " nextParams=" << hasNextParams << " sharedUnchanged=" << isSharedUnchanged
+                  << " cleared=" << isCleared << " constantBuilt=" << isConstantBuilt
+                  << " constantWindow=" << hasConstantWindow
+                  << " constantScanSkipped=" << isConstantScanSkipped
+                  << " constantCleared=" << isConstantCleared
+                  << " bottleBuilt=" << isBottleBuilt << " bottleMaterial=" << hasBottleMaterial
+                  << " bottleCleared=" << isBottleCleared
+                  << " opacity5000=" << opacityAt(5000.0) << " opacity0=" << opacityAt(0.0)
+                  << " setCount=" << capture->setCount << " oldBottleCount=" << oldBottleCount
+                  << " bottleOpacityNodes=" << bottleOpacity.size()
+                  << '\n';
+    }
+    SetExpect(isCandidateParamsOk,
         "candidate strategy uses a capped-sample default TF; bottle-like material is not fully transparent",
         failureCount);
 }

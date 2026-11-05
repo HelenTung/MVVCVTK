@@ -42,6 +42,21 @@ private:
     bool m_isLayerVisible = true;
 };
 
+class SurfaceContourOverlayStrategy final : public FeatureOverlayBase {
+public:
+    SurfaceContourOverlayStrategy();
+    void SetInputData(vtkSmartPointer<vtkDataObject> data) override;
+    void SetOverlayState(const FeatureOverlayState& state) override;
+    void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
+    void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
+
+private:
+    vtkSmartPointer<vtkActor> m_actor;
+    vtkSmartPointer<vtkPolyDataMapper> m_mapper;
+    vtkWeakPointer<vtkRenderer> m_fxaaRenderer;
+    bool m_previousFxaa = false;
+};
+
 class SurfaceSliceOverlayStrategy final : public FeatureOverlayBase {
 public:
     explicit SurfaceSliceOverlayStrategy(

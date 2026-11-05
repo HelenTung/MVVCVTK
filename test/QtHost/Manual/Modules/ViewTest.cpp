@@ -4,6 +4,7 @@
 #include "Support/ParameterEditor.h"
 #include <QPointer>
 #include <QCheckBox>
+#include <QHash>
 #include <QLocale>
 #include <QLineEdit>
 #include <algorithm>
@@ -30,6 +31,13 @@ bool IsDisplayFieldApplicable(HostRenderMode mode, const QString& key, bool prim
     if (key == "windowLevel") return !volume && !iso;
     return true;
 }
+// 挡位按模式分开缓存（方案B，不改核心单字段契约）：前端为体渲染与等值面各存
+// 一份质量挡位，每次 Set（含切模式）只下发当前模式的那一份，避免两模式串挡。
+struct ViewQualityCache final {
+    QHash<QString, HostVolumeQuality> volume;
+    QHash<QString, HostVolumeQuality> iso;
+};
+constexpr HostVolumeQuality defaultModeQuality = HostVolumeQuality::Auto;
 QString ModeName(HostRenderMode mode)
 {
     switch(mode){case HostRenderMode::Volume:return "Volume";case HostRenderMode::CompositeVolume:return "CompositeVolume";case HostRenderMode::IsoSurface:return "IsoSurface";case HostRenderMode::CompositeIsoSurface:return "CompositeIsoSurface";case HostRenderMode::SliceTopDown:return "SliceTopDown";case HostRenderMode::SliceFrontBack:return "SliceFrontBack";case HostRenderMode::SliceLeftRight:return "SliceLeftRight";}return {};
@@ -117,8 +125,9 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         panel->SetAdmission(id,accepted);
     },TestPolicy::View);
     auto gradientChosen = std::make_shared<bool>(false);
+    auto qualityCache = std::make_shared<ViewQualityCache>();
     panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"isoAuto":null,"opacity":null,"quality":null,"axes":null,"windowLevel":null,"windowLevelAuto":null,"transfer":null,"gradientEnabled":null,"gradientLower":null,"gradientUpper":null})"),
-        [panel, gradientChosen](auto id, const auto& params) {
+        [panel, gradientChosen, qualityCache](auto id, const auto& params) {
             HostViewSetRequest request;
             request.targetView.viewId = GetText(params, "viewId").toStdString();
             const auto current = panel->GetSession()->GetRenderViewState(request.targetView);
@@ -145,9 +154,24 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             }
             if (params.contains("opacity") && !params["opacity"].isNull()) request.opacity = GetNumber(params, "opacity");
             if (params.contains("axes") && !params["axes"].isNull()) request.isAxesVisible = GetBool(params, "axes");
-            if (params.contains("quality") && !params["quality"].isNull()) request.volumeQuality = GetEnum<HostVolumeQuality>(params, "quality", {
-                {"Auto", HostVolumeQuality::Auto}, {"Low", HostVolumeQuality::Low}, {"High", HostVolumeQuality::High},
-                {"XHigh", HostVolumeQuality::XHigh}, {"Ultra", HostVolumeQuality::Ultra}});
+            // 方案B：质量挡位按模式分别缓存。显式 quality 记入当前模式；
+            // 切模式时显式下发目标模式缓存的挡位（缺省 Auto），不让另一模式串过来。
+            {
+                const bool isVolumeLike = effectiveMode == HostRenderMode::Volume
+                    || effectiveMode == HostRenderMode::CompositeVolume;
+                auto& cache = isVolumeLike ? qualityCache->volume : qualityCache->iso;
+                const auto viewId = QString::fromStdString(request.targetView.viewId);
+                if (params.contains("quality") && !params["quality"].isNull()) {
+                    const auto quality = GetEnum<HostVolumeQuality>(params, "quality", {
+                        {"Auto", HostVolumeQuality::Auto}, {"Low", HostVolumeQuality::Low}, {"High", HostVolumeQuality::High},
+                        {"XHigh", HostVolumeQuality::XHigh}, {"Ultra", HostVolumeQuality::Ultra}});
+                    cache.insert(viewId, quality);
+                    request.volumeQuality = quality;
+                }
+                else if (request.mode) {
+                    request.volumeQuality = cache.value(viewId, defaultModeQuality);
+                }
+            }
             if (params.contains("windowLevel") && !params["windowLevel"].isNull()) {
                 const auto value = GetArray<double, 2>(params["windowLevel"]);
                 request.windowLevel = HostWindowLevelParams{value[0], value[1]};
@@ -370,8 +394,8 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             const QJsonObject transfer{{"colorNodes",colors},{"opacityNodes",opacities}};if(specified("transfer"))dirty=dirty || p["transfer"].toObject()!=transfer;
             appliedValues={{"mode",ModeName(applied->viewMode)},{"iso",applied->isoThreshold},{"windowLevel",QJsonArray{applied->windowLevel.windowWidth,applied->windowLevel.windowCenter}},{"transfer",transfer}};
             if(ModeName(effectiveMode).contains("IsoSurface")){
-                markers.append(QJsonObject{{"label","已应用 ISO · 只读参照"},{"value",applied->isoThreshold},{"style","dashed"}});
-                markers.append(QJsonObject{{"label","显示 ISO"},{"key","iso"},{"editable",true},{"value",specified("iso")?p["iso"]:QJsonValue(applied->isoThreshold)}});
+                markers.append(QJsonObject{{"label","已应用 ISO"},{"value",applied->isoThreshold},{"style","dashed"}});
+                markers.append(QJsonObject{{"label","ISO"},{"key","iso"},{"editable",true},{"value",specified("iso")?p["iso"]:QJsonValue(applied->isoThreshold)}});
             }
             else if(ModeName(effectiveMode).startsWith("Slice")){const auto width=applied->windowLevel.windowWidth,center=applied->windowLevel.windowCenter;markers.append(QJsonObject{{"label","窗口下界"},{"value",center-width*0.5}});markers.append(QJsonObject{{"label","窗口上界"},{"value",center+width*0.5}});}
             else {

@@ -109,6 +109,52 @@ void SurfaceOverlayStrategy::SetOverlayState(
     m_stream.SetState(state);
 }
 
+SurfaceContourOverlayStrategy::SurfaceContourOverlayStrategy()
+    : m_actor(vtkSmartPointer<vtkActor>::New())
+    , m_mapper(vtkSmartPointer<vtkPolyDataMapper>::New())
+{
+    m_mapper->ScalarVisibilityOff();
+    // 与切片图像共面：线偏移拉向相机，避免深度竞争造成闪烁或断续。
+    m_mapper->SetResolveCoincidentTopologyToPolygonOffset();
+    m_mapper->SetRelativeCoincidentTopologyLineOffsetParameters(-1.0, -1.0);
+    m_actor->SetMapper(m_mapper);
+    // 预览阈值轮廓：黄色细线；正式表面仍用浅暖白截线，便于区分预览/正式。
+    m_actor->GetProperty()->SetColor(kPreviewSliceRed, kPreviewSliceGreen, kPreviewSliceBlue);
+    m_actor->GetProperty()->SetLineWidth(1.0F);
+    m_actor->GetProperty()->SetLighting(false);
+    m_actor->SetPickable(false);
+    AttachProp(m_actor);
+}
+void SurfaceContourOverlayStrategy::SetInputData(vtkSmartPointer<vtkDataObject> data)
+{
+    auto* contour = vtkPolyData::SafeDownCast(data);
+    if (!contour) return;
+    m_mapper->SetInputData(contour);
+}
+void SurfaceContourOverlayStrategy::SetOverlayState(const FeatureOverlayState& state)
+{
+    Set3DPropsTransform(state.modelToWorld);
+}
+void SurfaceContourOverlayStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> renderer)
+{
+    FeatureOverlayBase::AttachRenderer(renderer);
+    if (renderer) {
+        m_previousFxaa = renderer->GetUseFXAA();
+        renderer->UseFXAAOn();
+        m_fxaaRenderer = renderer;
+    }
+}
+void SurfaceContourOverlayStrategy::DetachRenderer(vtkSmartPointer<vtkRenderer> renderer)
+{
+    FeatureOverlayBase::DetachRenderer(renderer);
+    if (auto* previous = m_fxaaRenderer.GetPointer()) {
+        if (!renderer || previous == renderer.GetPointer()) {
+            previous->SetUseFXAA(m_previousFxaa);
+            m_fxaaRenderer = nullptr;
+        }
+    }
+}
+
 SurfaceSliceOverlayStrategy::SurfaceSliceOverlayStrategy(
     std::array<double, 3> normalModel, bool isPreview)
     : m_actor(m_stream.GetActor())

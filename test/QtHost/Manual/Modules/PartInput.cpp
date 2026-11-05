@@ -113,8 +113,8 @@ QJsonObject GetCatalog(const PartSegmentationHostFeature& feature)
 }
 QString GetPartBatchKindName(const QString& kind)
 {
-    if (kind == "split") return "零件拆分结果";
-    if (kind == "segmentation") return "零件分割结果";
+    if (kind == "split") return "零件拆分批次";
+    if (kind == "segmentation") return "零件分割批次";
     return "零件结果";
 }
 QJsonObject CreatePartBatch(const QString& kind, int sequence, const QString& source,

@@ -171,7 +171,7 @@ ProtoPageSpec BuildDisplaySpec()
     quality.columns = 5;
     // 3D 与 2D 是显示页的同级分组，不再套“切片”外壳；切片显隐放进 2D 组。
     auto& group3d = AddGroup(spec.groups, "3D");
-    auto& opacityLabel = AddField(group3d, "display-opacity-label", "3D不透明度", "label");
+    auto& opacityLabel = AddField(group3d, "display-opacity-label", "不透明度", "label");
     auto& opacity = AddField(group3d, "display-opacity", "", "range", "1");
     opacity.minimum = 0;
     opacity.maximum = 1;
@@ -195,7 +195,6 @@ ProtoPageSpec BuildDisplaySpec()
     // 入口收敛到“体渲染节点”编辑窗口的“梯度不透明度”分组，沿既有 Set.gradient*。
     auto& gray = AddGroup(spec.groups, "灰度");
     auto& isoLabel = AddField(gray, "display-iso-label", "三维等值面 ISO", "label");
-    isoLabel.leadingMark = "◆";
     auto& iso = AddField(gray, "display-iso", "", "range", "");
     // ISO 的控件域与初值在运行时取自当前输入数据的灰度范围；无数据时留空并禁用。
     iso.rangeMode = "value";
@@ -234,6 +233,9 @@ ProtoPageSpec BuildDisplaySpec()
     if (auto* field = FindField(groups, "display-mode")) { field->applyOnChange = true; field->bindKind = "viewMode"; }
     Bind(groups, "display-quality", "Set", "quality", "string");
     if (auto* field = FindField(groups, "display-quality")) { field->applyOnChange = true; field->bindKind = "viewQuality"; }
+    // 显示模式/质量挡位来自 Host 视图状态（整数枚举），刷新时由 HostFieldSync 回填控件。
+    Sync(groups, "display-mode", "view:primary-3d:viewMode");
+    Sync(groups, "display-quality", "view:primary-3d:volumeQuality");
     // 2D“显示切片”只控制切片视窗内的灰度图像，不再切换三视图/仅三维布局；
     // 与“切片灰度图像”共用 Host VisFlags::GrayImage 状态，两控件互相镜像。
     if (auto* field = FindField(groups, "display-slices")) field->bindKind = "grayImageVisible";
@@ -1249,6 +1251,8 @@ ProtoPageSpec BuildSurfaceSpec()
     auto& run = AddFooter(spec.footer, "surface-run", "生成表面", true);
     run.action = "GlobalAutomatic";
     run.business = true;
+    // 预览建 ROI：功能保留但不进树；无预览时由宿主隐藏。
+    AddFooter(spec.footer, "surface-preview-roi", "由预览创建 ROI", false);
     // 整数类控件：最小封闭部分按体素计数。
     IntegerValue(groups, "surface-minimum");
     return spec;
@@ -1399,6 +1403,8 @@ ProtoPageSpec BuildWallSpec()
     auto& result = AddField(evaluate, "wall-current-result", "壁厚结果", "reference", "current");
     result.placeholder = "当前业务结果";
     result.kinds = "analysis";
+    // 图例开关是显示参数；勾选/取消即发送 SetDisplay.hasLegend，不改变结果生成流程。
+    AddField(evaluate, "wall-has-legend", "显示图例", "check", "true");
     AddField(evaluate, "wall-locate", "定位最薄处", "button");
     auto& tolerance = AddGroup(spec.groups, "公差评价", WhenIs("wall-tabs", "evaluate"));
     AddField(tolerance, "wall-lower", "合格厚度下限 / mm", "text", "0");
@@ -1419,6 +1425,8 @@ ProtoPageSpec BuildWallSpec()
     // 结果引用接既有 Result 观察动作；显式选择后评价/定位都针对该结果。
     Bind(groups, "wall-current-result", "Result", "result", "string");
     if (auto* field = FindField(groups, "wall-current-result")) field->applyOnChange = true;
+    Bind(groups, "wall-has-legend", "SetDisplay", "hasLegend", "bool");
+    if (auto* field = FindField(groups, "wall-has-legend")) field->applyOnChange = true;
     Bind(groups, "wall-lower", "SetEvaluation", "lower", "number");
     Bind(groups, "wall-upper", "SetEvaluation", "upper", "presenceNumber");
     Bind(groups, "wall-hist-low", "SetEvaluation", "histogramRange", "rangeLow");
@@ -1482,6 +1490,8 @@ ProtoPageSpec BuildGapSpec()
     auto& resultDir = AddField(results, "gap-result-dir", "孔隙结果", "combo");
     resultDir.placeholder = "当前结果";
     AddField(results, "gap-result-count", "0 个目录对象", "label");
+    // 图例开关是显示参数；勾选/取消即发送 SetDisplay.hasLegend，不改变检测流程。
+    AddField(results, "gap-has-legend", "显示图例", "check", "true");
     auto& defectRow = AddField(results, "gap-defect-label", "本页孔隙编号", "label");
     defectRow.row = "gap-defect-row";
     auto& defect = AddField(results, "gap-defect", "孔隙编号", "text", "1");
@@ -1514,6 +1524,8 @@ ProtoPageSpec BuildGapSpec()
     Options(policy, {{"WholeIfIntersects", "相交则整个孔隙"}, {"InsideOnly", "仅计算 ROI 内交集"}});
     auto& groups = spec.groups;
     Bind(groups, "gap-source", "Start", "source", "string");
+    Bind(groups, "gap-has-legend", "SetDisplay", "hasLegend", "bool");
+    if (auto* field = FindField(groups, "gap-has-legend")) field->applyOnChange = true;
     Bind(groups, "gap-detection-roi", "Start", "detectionRoi", "string");
     Bind(groups, "gap-ratio", "Start", "dataRangeRatio", "ratio");
     Bind(groups, "gap-absolute", "Start", "absoluteIsoValue", "number");

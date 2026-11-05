@@ -12,6 +12,7 @@
 #include "RoiSparseContour.h"
 #include "RoiSparseProjectionView.h"
 #include "RoiVolumeEffect.h"
+#include "Interaction/RoiControlPointWidget.h"
 
 #include <vtkActor.h>
 #include <vtkShaderProperty.h>
@@ -97,6 +98,23 @@ bool GetMatrixValid(const std::array<double,16>& m)
     return std::isfinite(determinant) && determinant!=0;
 }
 
+bool GetPrimitiveFinite(const RoiPrimitive& primitive)
+{
+    const auto finite=[](double value){return std::isfinite(value);};
+    if(!std::all_of(primitive.localToSource.begin(),primitive.localToSource.end(),finite))return false;
+    if(!std::all_of(primitive.origin.begin(),primitive.origin.end(),finite))return false;
+    if(!std::all_of(primitive.normal.begin(),primitive.normal.end(),finite))return false;
+    if(!finite(primitive.radius) || !finite(primitive.height))return false;
+    if(!std::all_of(primitive.depth.begin(),primitive.depth.end(),finite))return false;
+    if(!std::all_of(primitive.sourceToView.begin(),primitive.sourceToView.end(),finite))return false;
+    if(!std::all_of(primitive.viewToClip.begin(),primitive.viewToClip.end(),finite))return false;
+    for(const auto& ring:primitive.contours)for(const auto& point:ring)
+        if(!finite(point[0]) || !finite(point[1]))return false;
+    for(const auto& point:primitive.path)
+        if(!finite(point[0]) || !finite(point[1]) || !finite(point[2]))return false;
+    return true;
+}
+
 bool SameDefinition(const RoiDefinition& a,const RoiDefinition& b)
 {
     if(a.source!=b.source || a.nodes.size()!=b.nodes.size())return false;
@@ -169,6 +187,16 @@ std::vector<std::array<double,3>> GetControlPoints(const RoiPrimitive& primitive
         }
         return points;
     }
+    case RoiShape::EllipticCylinder: {
+        // 局部单位圆：+X/+Y 两颗径向点改两半轴长度，±Z 两端改 depth 区间。
+        points.push_back(MapRoiPoint(plane,{-1.,0.,0.}));
+        points.push_back(MapRoiPoint(plane,{ 1.,0.,0.}));
+        points.push_back(MapRoiPoint(plane,{0.,-1.,0.}));
+        points.push_back(MapRoiPoint(plane,{0., 1.,0.}));
+        points.push_back(MapRoiPoint(plane,{0.,0.,primitive.depth[0]}));
+        points.push_back(MapRoiPoint(plane,{0.,0.,primitive.depth[1]}));
+        return points;
+    }
     default: break;
     }
     for(const auto& ring:primitive.contours)for(const auto& point:ring){
@@ -184,6 +212,27 @@ bool MovePrimitiveControlPoint(RoiPrimitive& primitive,const std::size_t index,
     const auto length=[](const std::array<double,3>& v){return std::hypot(v[0],v[1],v[2]);};
     const auto normalized=[&](std::array<double,3> v,std::array<double,3>& out){
         const auto size=length(v);if(!(size>1e-12)||!std::isfinite(size))return false;for(auto& value:v)value/=size;out=v;return true;};
+    if(primitive.shape==RoiShape::Brush){
+        if(index>=primitive.path.size())return false;
+        primitive.path[index]=point;return true;
+    }
+    if(primitive.shape==RoiShape::Contour||primitive.shape==RoiShape::ProjectedContour){
+        auto remaining=index;
+        for(auto& ring:primitive.contours){
+            if(remaining>=ring.size()){remaining-=ring.size();continue;}
+            std::array<double,2> value{};
+            if(primitive.shape==RoiShape::Contour){
+                vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(primitive.localToSource.data());inverse->Invert();
+                const auto local=MapRoiPoint(inverse,point);value={local[0],local[1]};
+            }else{
+                vtkNew<vtkMatrix4x4> view;view->DeepCopy(primitive.sourceToView.data());const auto projected=MapRoiPoint(view,point);
+                vtkNew<vtkMatrix4x4> clip;clip->DeepCopy(primitive.viewToClip.data());const auto ndc=MapRoiPoint(clip,projected);value={ndc[0],ndc[1]};
+            }
+            if(!std::isfinite(value[0])||!std::isfinite(value[1]))return false;
+            ring[remaining]=value;return true;
+        }
+        return false;
+    }
     if(primitive.shape==RoiShape::Box||primitive.shape==RoiShape::Ellipsoid){
         if(index>=8)return false;
         vtkNew<vtkMatrix4x4> matrix;matrix->DeepCopy(primitive.localToSource.data());
@@ -280,6 +329,30 @@ bool MovePrimitiveControlPoint(RoiPrimitive& primitive,const std::size_t index,
         auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
         rounded.halfSize={std::max(1e-6,std::abs(local[0])),std::max(1e-6,std::abs(local[1]))};
         primitive.roundedRectangle=rounded;return true;
+    }
+    if(primitive.shape==RoiShape::EllipticCylinder){
+        if(index>=6)return false;
+        const std::array<double,3> center{primitive.localToSource[3],primitive.localToSource[7],primitive.localToSource[11]};
+        if(index<4){
+            const int axis=index<2?0:1;
+            std::array<double,3> column{primitive.localToSource[axis],primitive.localToSource[4+axis],primitive.localToSource[8+axis]};
+            std::array<double,3> direction{};
+            if(!normalized(column,direction))return false;
+            double projection=0;
+            for(int k=0;k<3;++k)projection+=(point[k]-center[k])*direction[k];
+            const double half=std::max(1e-6,std::abs(projection));
+            for(int row=0;row<3;++row)primitive.localToSource[row*4+axis]=direction[row]*half;
+            return true;
+        }
+        std::array<double,3> column{primitive.localToSource[2],primitive.localToSource[6],primitive.localToSource[10]};
+        std::array<double,3> direction{};
+        if(!normalized(column,direction))return false;
+        double projection=0;
+        for(int k=0;k<3;++k)projection+=(point[k]-center[k])*direction[k];
+        const double minimum=1e-6;
+        if(index==4)primitive.depth[0]=std::min(projection,primitive.depth[1]-minimum);
+        else primitive.depth[1]=std::max(projection,primitive.depth[0]+minimum);
+        return true;
     }
     return false;
 }
@@ -823,6 +896,11 @@ public:
         std::shared_ptr<RoiOverlay> overlay;
         std::string viewId;
     };
+    struct ControlBinding final {
+        std::string viewId;
+        std::shared_ptr<FeatureViewService> view;
+        std::unique_ptr<RoiControlPointWidget> widget;
+    };
     struct Shown final {DataRevisionRef source;RoiReadSnapshot read;std::vector<Binding> bindings;RegionMesh mesh;RoiPresentationSettings presentation;bool hasCustomPresentation=false;bool isVisible=true;RoiError displayError=RoiError::None;};
     static std::array<double,3> GetObjectColour(const DataRevisionRef& ref)
     {
@@ -1132,6 +1210,7 @@ public:
     }
     RoiError StartOperation(const RoiOperationRequest& request,bool begins)
     {
+        if(m_controlDragActive)CancelControlGesture(true);
         if (!m_state.hasDraft || m_state.isDragging || (!begins && m_operationApplied)) return RoiError::InvalidRequest;
         if (begins || !m_operation){m_operationStart=m_request.definition;m_operationOrigin=GetEditState();}
         auto operation=request;operation.source=m_request.definition.source;operation.input=m_operationStart;
@@ -1139,6 +1218,7 @@ public:
         if (!operation.target) operation.output=RoiOutputMode::CreateNew;
         ++m_serial;if (m_cancel) m_cancel->store(true);m_pending=operation;m_operation=std::move(operation);m_operationApplied=false;
         m_saveSerial.reset();m_state.isComputing=true;m_state.isSaving=false;m_state.operation={};m_state.operation.error=RoiError::Pending;
+        UpdateControlWidgets();
         if(m_displayFuture.valid())CancelDisplay();
         StartPendingOperation();return m_state.isComputing?RoiError::Pending:m_state.error;
     }
@@ -1511,6 +1591,7 @@ public:
     bool ClearDraft()
     {
         if (m_owner!=std::thread::id{} && m_owner!=std::this_thread::get_id()) return false;
+        CancelControlGesture(false);
         CancelDrawing(false);m_drawing.reset();
         ++m_serial;if (m_cancel) m_cancel->store(true);
         if(m_displayRunning && m_displayRunning->volume)m_volumeDirty=true;
@@ -1522,6 +1603,8 @@ public:
             m_widget->RemoveAllObservers(); m_widget->Off(); m_widget->SetInteractor(nullptr);
             m_widget=nullptr; m_representation=nullptr;
         }
+        for(auto& binding:m_controlWidgets)if(binding.widget){binding.widget->SetEnabled(false);binding.widget.reset();}
+        m_controlWidgets.clear();
         try { if (m_reference) (void)m_reference->SetInteracting({"roi-editing","box"},false); } catch (...) {}
         m_state.isDragging=false; m_nativeInputActive=false; m_isDragCancelled=false;
         for (auto& binding:m_bindings) {
@@ -1577,20 +1660,28 @@ public:
     }
     bool SetProjection()
     {
-        if (!m_state.hasDraft || !m_reference) return false;
+        if (!m_state.hasDraft || !m_reference) {
+            for(auto& binding:m_controlWidgets)if(binding.widget)binding.widget->SetEnabled(false);
+            return false;
+        }
         const auto lease=m_lease.lock();
         if (!lease || !lease->GetIsActive() || !lease->GetIsOwnerThread()) return false;
         const auto matrix=m_reference->GetModelToWorld();
         if (!matrix || !GetMatrixValid(*matrix)) {
+            CancelControlGesture(true);
             m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;
             if(m_widget)m_widget->SetEnabled(0);
+            for(auto& binding:m_controlWidgets)if(binding.widget)binding.widget->SetEnabled(false);
             for(auto& binding:m_bindings){binding.overlay->SetHandles(m_tool,false);binding.overlay->SetRegionVisible(false);(void)binding.view->SetRenderNeeded();}
             return false;
         }
         if (m_state.isDragging && *matrix!=m_displayMatrix) {
-            m_state.isDragging=false; m_isDragCancelled=true;
-            m_tool.localToSource=m_dragStart;(void)SetDefinition(m_dragDefinition);
-            (void)m_reference->SetInteracting({"roi-editing","box"},false);
+            if(m_controlDragActive) CancelControlGesture(true);
+            else {
+                m_state.isDragging=false; m_isDragCancelled=true;
+                m_tool.localToSource=m_dragStart;(void)SetDefinition(m_dragDefinition);
+                (void)m_reference->SetInteracting({"roi-editing","box"},false);
+            }
         }
         if(m_state.displayError==RoiError::Unavailable)m_geometryDirty=true;
         m_displayMatrix=*matrix;
@@ -1601,7 +1692,7 @@ public:
         if (m_widget) {
             SetWidgetBindings();
             if (!m_state.isDragging) m_representation->SetTransform(transform);
-            m_widget->SetEnabled(m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape && (m_tool.shape==RoiShape::Box || m_tool.shape==RoiShape::Ellipsoid) ? 1:0);
+            m_widget->SetEnabled(m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape && (m_tool.shape==RoiShape::Box || m_tool.shape==RoiShape::Ellipsoid) && !(m_drawing.has_value() && *m_drawing==RoiDrawingMode::EditControlPoint) ? 1:0);
         }
         if (m_geometryDirty) {
             m_state.displayError=RoiError::None;
@@ -1624,13 +1715,20 @@ public:
         for (auto& binding:m_bindings) {
             // 控制点默认显示（条件 B）：选中且有可编辑图元时显示 handles，不要求先进入 EditControlPoint；
             // 活动点仍只在拖动且工具为控制点时生效。被动草稿仍只画投影边界。
-            binding.overlay->SetHandles(m_tool,m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size() && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
+            // 3D 编辑会话由专门手柄绘制，覆盖层点集在对应 3D 视图不重复显示。
+            const bool showHandles=m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size()
+                && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive
+                && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape;
+            const bool useWidgetHandles=showHandles && m_drawing==RoiDrawingMode::EditControlPoint
+                && !binding.overlay->GetIsSlice() && HasControlWidget(binding.viewId);
+            binding.overlay->SetHandles(m_tool,showHandles && !useWidgetHandles,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
             if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
             else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
             else binding.overlay->SetRegionVisible(false);
             binding.overlay->SetHighlightState(RoiHighlightState::Interactive);
             (void)binding.view->SetRenderNeeded();
         }
+        UpdateControlWidgets();
         RefreshSelectedSections();
         return true;
     }
@@ -1667,6 +1765,215 @@ public:
         if(active&&m_widget)static_cast<FeatureSupport::RoutedBoxWidget*>(m_widget.GetPointer())->StopGesture();
         if((m_state.isDragging||m_nativeInputActive)&&!FinishBoxGesture())return {true,true,false,InteractionFailureReason::CleanupRejected};
         SetWidgetBindings();return {true,true,true};
+    }
+    RoiControlPointWidget* GetControlWidget(const std::string& viewId) const
+    {
+        for(const auto& binding:m_controlWidgets)if(binding.viewId==viewId && binding.widget)return binding.widget.get();
+        return nullptr;
+    }
+    bool HasControlWidget(const std::string& viewId) const {return GetControlWidget(viewId)!=nullptr;}
+    void SetControlWidgetBindings()
+    {
+        if(!m_host)return;
+        for(auto& binding:m_controlWidgets)if(binding.widget)binding.widget->SetInputBindings(m_host->GetInputBindings(binding.viewId));
+    }
+    void SetupControlWidgets()
+    {
+        m_controlWidgets.clear();
+        if(!m_views)return;
+        // Primary3D/Composite3D 都挂 3D 控制点；同一 viewId 只建一份，避免重复 observer。
+        // Composite3D 控制点拖动未测：现有单元/手动夹具只有 Primary3D 视图，代码路径与 Primary3D 相同。
+        std::set<std::string> seen;
+        for(const auto& view:m_views->GetViews(m_config.targetViews)){
+            if(!seen.insert(view.id).second)continue;
+            const auto input=m_views->GetInputView({view.id});
+            if(!input || !input->interactor || !input->renderer)continue;
+            if(input->view.role!=HostRenderViewRole::Primary3D && input->view.role!=HostRenderViewRole::Composite3D)continue;
+            const auto port=m_views->GetFeaturePort(view.id);
+            if(!port)continue;
+            auto widget=std::make_unique<RoiControlPointWidget>();
+            widget->SetContext(input->interactor,input->renderer);
+            widget->SetContextGate([this]{
+                return GetAccessError()==RoiError::None && m_state.hasDraft && m_drawing.has_value()
+                    && *m_drawing==RoiDrawingMode::EditControlPoint && !m_state.isComputing && m_state.isVisible;
+            });
+            widget->SetCallback([this,viewId=view.id](RoiControlPointWidget::Phase phase,std::size_t index,const std::array<double,3>& point){
+                return OnControlPhase(viewId,phase,index,point);
+            });
+            widget->SetRenderCallback([this,viewId=view.id]{
+                try{if(m_views){if(const auto port=m_views->GetFeaturePort(viewId))(void)port->SetRenderNeeded();}}catch(...){}
+            });
+            if(m_host)widget->SetInputBindings(m_host->GetInputBindings(view.id));
+            m_controlWidgets.push_back({view.id,port,std::move(widget)});
+        }
+    }
+    void UpdateControlWidgets()
+    {
+        if(m_controlUpdating)return;
+        m_controlUpdating=true;
+        struct Guard{bool& flag;~Guard(){flag=false;}} guard{m_controlUpdating};
+        const bool edits=m_drawing.has_value() && *m_drawing==RoiDrawingMode::EditControlPoint;
+        const bool toolMatches=m_toolNodeIndex<m_request.definition.nodes.size()
+            && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive
+            && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape;
+        auto points=(m_state.hasDraft && edits && toolMatches)?GetControlPoints(m_tool):std::vector<std::array<double,3>>{};
+        if(m_controlDragActive && points.size()!=m_controlDragPointCount) {
+            CancelControlGesture(true);
+            points=(m_state.hasDraft && edits && toolMatches)?GetControlPoints(m_tool):std::vector<std::array<double,3>>{};
+        }
+        for(auto& binding:m_controlWidgets){
+            if(!binding.widget)continue;
+            const auto port=m_views?m_views->GetFeaturePort(binding.viewId):nullptr;
+            const auto matrix=port?port->GetModelToWorld():std::nullopt;
+            const bool valid=m_state.hasDraft && edits && toolMatches && m_state.isVisible && !m_state.isComputing
+                && !points.empty() && matrix && GetMatrixValid(*matrix);
+            if(valid && binding.widget->SetGeometry(points,*matrix)) {
+                const bool wasEnabled=binding.widget->GetEnabled();
+                binding.widget->SetEnabled(true);
+                if(!wasEnabled && m_host)binding.widget->SetInputBindings(m_host->GetInputBindings(binding.viewId));
+                binding.widget->SetActiveIndex(m_controlDragActive && binding.viewId==m_controlDragView
+                    ? m_controlIndex : RoiControlPointWidget::kNoIndex);
+            }else binding.widget->SetEnabled(false);
+        }
+    }
+    bool GetControlSourceCurrent(const std::string& viewId) const
+    {
+        if(!m_views || !m_state.hasDraft)return false;
+        const auto input=m_views->GetInputView({viewId});
+        if(!input)return false;
+        const auto lease=input->lease.lock();
+        if(!lease || !lease->GetIsActive() || !lease->GetIsOwnerThread())return false;
+        const auto port=m_views->GetFeaturePort(viewId);
+        const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
+        return stamp && stamp->dataRevision==m_request.definition.source;
+    }
+    bool BeginControlGesture(const std::string& viewId,std::size_t index)
+    {
+        if(m_controlDragActive)return true;
+        if(GetAccessError()!=RoiError::None || !m_state.hasDraft || !m_drawing || *m_drawing!=RoiDrawingMode::EditControlPoint
+            || m_state.isComputing || !m_state.isVisible || !GetControlSourceCurrent(viewId))return false;
+        if(m_toolNodeIndex>=m_request.definition.nodes.size()
+            || m_request.definition.nodes[m_toolNodeIndex].kind!=RoiNodeKind::Primitive)return false;
+        const auto port=m_views?m_views->GetFeaturePort(viewId):nullptr;
+        const auto matrix=port?port->GetModelToWorld():std::nullopt;
+        if(!matrix || !GetMatrixValid(*matrix))return false;
+        if(!port->SetInteracting({"roi-editing","control"},true))return false;
+        m_controlDragView=viewId;
+        m_controlDragStartPrimitive=m_tool;
+        m_controlDragPrimitive=m_tool;
+        m_controlDragDefinition=m_request.definition;
+        m_controlDragModel=*matrix;
+        m_controlDragPointCount=GetControlPoints(m_tool).size();
+        m_controlDragActive=true;
+        m_controlDragChanged=false;
+        m_controlIndex=index;
+        m_state.isDragging=true;
+        if(auto* widget=GetControlWidget(viewId))widget->StartGesture();
+        return true;
+    }
+    bool ApplyControlPoint(std::size_t index,const std::array<double,3>& point)
+    {
+        if(!m_controlDragActive || m_toolNodeIndex>=m_controlDragDefinition.nodes.size())return false;
+        // 控制点使用 double 源坐标直接写回；不经过界面显示值或日志格式化值。
+        auto next=m_controlDragPrimitive;
+        if(!MovePrimitiveControlPoint(next,index,point) || !GetPrimitiveFinite(next))return false;
+        if((next.shape==RoiShape::Box || next.shape==RoiShape::Ellipsoid) && !GetMatrixValid(next.localToSource))return false;
+        auto definition=m_controlDragDefinition;
+        definition.nodes[m_toolNodeIndex].primitive=next;
+        const auto error=SetDefinition(std::move(definition));
+        if(error!=RoiError::None){m_state.error=error;return false;}
+        m_controlDragPrimitive=next;
+        m_tool=next;
+        m_controlIndex=index;
+        m_controlDragChanged=true;
+        if(auto* widget=GetControlWidget(m_controlDragView))widget->SetGeometry(GetControlPoints(next),m_controlDragModel);
+        return true;
+    }
+    bool FinishControlGesture(bool applied)
+    {
+        if(!m_controlDragActive)return false;
+        const auto viewId=m_controlDragView;
+        const auto port=m_views?m_views->GetFeaturePort(viewId):nullptr;
+        if(!port || !port->SetInteracting({"roi-editing","control"},false)){
+            // 结束交互被拒：统一取消收尾并恢复手势快照，避免留下 active/isDragging 半截状态。
+            CancelControlGesture(true);
+            return false;
+        }
+        const bool changed=m_controlDragChanged;
+        m_controlDragActive=false;
+        m_state.isDragging=false;
+        m_controlIndex=SIZE_MAX;
+        m_controlDragView.clear();
+        if(applied && changed){SetHistory();m_geometryDirty=true;}
+        try{(void)SetProjection();}catch(...){}
+        return true;
+    }
+    void CancelControlGesture(bool restore)
+    {
+        const bool wasActive=m_controlDragActive;
+        const auto viewId=m_controlDragView;
+        m_controlDragActive=false;
+        m_controlDragChanged=false;
+        m_controlIndex=SIZE_MAX;
+        m_controlDragView.clear();
+        for(auto& binding:m_controlWidgets)if(binding.widget)binding.widget->CancelGesture();
+        if(!viewId.empty() && m_views){
+            const auto port=m_views->GetFeaturePort(viewId);
+            if(port)(void)port->SetInteracting({"roi-editing","control"},false);
+        }
+        if(wasActive){
+            m_state.isDragging=false;
+            if(restore && m_state.hasDraft && m_toolNodeIndex<m_controlDragDefinition.nodes.size()){
+                m_tool=m_controlDragStartPrimitive;
+                const auto error=SetDefinition(m_controlDragDefinition);
+                if(error!=RoiError::None)m_state.error=error;
+            }
+            m_geometryDirty=true;
+        }
+    }
+    bool OnControlPhase(const std::string& viewId,RoiControlPointWidget::Phase phase,
+        std::size_t index,const std::array<double,3>& point)
+    {
+        if(phase==RoiControlPointWidget::Phase::Started){
+            if(m_controlDragActive)return true;
+            return BeginControlGesture(viewId,index);
+        }
+        if(phase==RoiControlPointWidget::Phase::Moved){
+            if(!m_controlDragActive || viewId!=m_controlDragView)return false;
+            if(!GetControlSourceCurrent(viewId)){CancelControlGesture(true);return false;}
+            return ApplyControlPoint(index,point);
+        }
+        if(phase==RoiControlPointWidget::Phase::Released){
+            if(!m_controlDragActive || viewId!=m_controlDragView)return false;
+            if(!GetControlSourceCurrent(viewId)){CancelControlGesture(true);return true;}
+            return FinishControlGesture(true);
+        }
+        if(m_controlDragActive && viewId==m_controlDragView)CancelControlGesture(true);
+        return true;
+    }
+    InteractionResult OnControlInput(const InteractionEvent& event)
+    {
+        if(event.eventKind==InteractionEventKind::Cancel){
+            if(m_controlDragActive)CancelControlGesture(true);
+            else for(auto& binding:m_controlWidgets)if(binding.widget)binding.widget->CancelGesture();
+            return {true,true,true};
+        }
+        if(event.eventKind==InteractionEventKind::PrimaryRelease || event.eventKind==InteractionEventKind::SecondaryRelease
+            || event.eventKind==InteractionEventKind::MiddleRelease){
+            if(m_controlDragActive && event.viewId==m_controlDragView)(void)FinishControlGesture(true);
+            return {true,true,true};
+        }
+        const bool press=event.eventKind==InteractionEventKind::PrimaryPress
+            || event.eventKind==InteractionEventKind::SecondaryPress
+            || event.eventKind==InteractionEventKind::MiddlePress;
+        if(!press)return {true,false,true};
+        if(GetAccessError()!=RoiError::None || !m_state.hasDraft || !m_drawing
+            || *m_drawing!=RoiDrawingMode::EditControlPoint)return {true,true,false,InteractionFailureReason::StateRejected};
+        auto* widget=GetControlWidget(event.viewId);
+        if(!widget || !widget->GetInputAccepted(event.x,event.y))return {};
+        if(m_controlDragActive)return {true,false,true};
+        if(!BeginControlGesture(event.viewId,RoiControlPointWidget::kNoIndex))return {true,true,false,InteractionFailureReason::StateRejected};
+        return {true,false,true};
     }
     void OnWidget(unsigned long event)
     {
@@ -1838,15 +2145,13 @@ public:
             const auto point=GetDrawingPoint(event,*input);
             if(point){
                 if(edits){
-                    const bool movedPrimitive=MovePrimitiveControlPoint(m_drawPrimitive,m_controlIndex,*point);
-                    if(!movedPrimitive){
-                    if(m_drawPrimitive.shape==RoiShape::Brush)m_drawPrimitive.path[m_controlIndex]=*point;
-                    else{std::array<double,2> value{};if(m_drawPrimitive.shape==RoiShape::Contour){vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawPrimitive.localToSource.data());inverse->Invert();const auto local=MapPoint(inverse,*point);value={local[0],local[1]};}
-                        else{vtkNew<vtkMatrix4x4> view;view->DeepCopy(m_drawPrimitive.sourceToView.data());const auto p=MapPoint(view,*point);vtkNew<vtkMatrix4x4> clip;clip->DeepCopy(m_drawPrimitive.viewToClip.data());const auto q=MapPoint(clip,p);value={q[0],q[1]};}
-                        auto index=m_controlIndex;for(auto& ring:m_drawPrimitive.contours){if(index<ring.size()){ring[index]=value;break;}index-=ring.size();}
+                    // 2D 与 3D 手柄共用同一写回函数；拒绝时保留原几何但仍刷新草稿状态。
+                    if(!MovePrimitiveControlPoint(m_drawPrimitive,m_controlIndex,*point)){
+                        auto definition=m_drawStart;definition.nodes[m_toolNodeIndex].primitive=m_drawPrimitive;
+                        m_state.error=SetDefinition(std::move(definition));
+                    }else{
+                        auto definition=m_drawStart;definition.nodes[m_toolNodeIndex].primitive=m_drawPrimitive;m_state.error=SetDefinition(std::move(definition));if(m_state.error==RoiError::None)m_tool=m_drawPrimitive;
                     }
-                    }
-                    auto definition=m_drawStart;definition.nodes[m_toolNodeIndex].primitive=m_drawPrimitive;m_state.error=SetDefinition(std::move(definition));if(m_state.error==RoiError::None)m_tool=m_drawPrimitive;
                 }else if(*m_drawing==RoiDrawingMode::Seed){
                     if(event.phase==InputPhase::Begin && m_operation){auto request=*m_operation;auto* threshold=std::get_if<RoiThresholdParams>(&request.params);if(threshold){threshold->seeds.push_back(*point);CancelDrawing(false);m_state.error=StartOperation(request,false);return {true,true,true};}}
                 }else if(planarShape){
@@ -1935,6 +2240,7 @@ public:
         }
         m_state.hasDraft=true; m_state.draft=request.definition;
         m_history={GetEditState()};
+        SetupControlWidgets();
         if(!SetProjection()){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}
         return RoiError::None;
     }
@@ -1951,6 +2257,13 @@ public:
     std::weak_ptr<const FeatureViewLease> m_lease;
     std::shared_ptr<const FeatureInternal::InputReads> m_draftReaders;
     std::vector<Binding> m_bindings;
+    std::vector<ControlBinding> m_controlWidgets;
+    std::string m_controlDragView;
+    RoiPrimitive m_controlDragStartPrimitive,m_controlDragPrimitive;
+    RoiDefinition m_controlDragDefinition;
+    std::array<double,16> m_controlDragModel=roiIdentityMatrix;
+    std::size_t m_controlDragPointCount=0;
+    bool m_controlDragActive=false,m_controlDragChanged=false,m_controlUpdating=false;
     std::map<DataRevisionRef,Shown> m_shown;
     std::optional<DataRevisionRef> m_highlightedRoi;
     RoiPrimitive m_tool;
@@ -2018,22 +2331,48 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
         addBox("roi.box.scale.drag",InputMouseButton::Secondary,0,0);
         addBox("roi.box.translate.ctrl",InputMouseButton::Primary,2,1);
         binding.actions.push_back(std::move(box));
+        InteractionActionInfo control;control.actionId="roi.control.edit";control.ownerId=binding.featureId;
+        {
+            BindingScope scope;scope.viewClass=InteractionViewClass::ThreeD;
+            control.bindings.push_back({"roi.control.select.drag",
+                {InputTriggerKind::Drag,InputMouseButton::Primary},true,scope,"widget:roi-control",{InputTriggerKind::Drag}});
+        }
+        binding.actions.push_back(std::move(control));
         binding.getIsActionAvailable=[weak](std::string_view id,const InteractionEvent& e){
             const auto f=weak.lock();if(!f)return false;
-            if(id=="roi.draw")return f->m_impl->m_drawing.has_value();
+            if(id=="roi.control.edit"){
+                const auto& p=*f->m_impl;
+                if(!p.m_drawing || *p.m_drawing!=RoiDrawingMode::EditControlPoint)return false;
+                const auto* widget=p.GetControlWidget(e.viewId);
+                return widget && widget->GetInputAccepted(e.x,e.y);
+            }
+            if(id=="roi.draw"){
+                const auto& p=*f->m_impl;
+                if(!p.m_drawing.has_value())return false;
+                if(*p.m_drawing==RoiDrawingMode::EditControlPoint){
+                    const auto* widget=p.GetControlWidget(e.viewId);
+                    if(widget && widget->GetInputAccepted(e.x,e.y))return false;
+                }
+                return true;
+            }
             if(id!="roi.box.edit")return true;
             const auto& p=*f->m_impl;const auto input=p.m_views->GetInputView({e.viewId});
             return !p.m_drawing&&p.m_widget&&p.m_widget->GetEnabled()&&input&&input->interactor==p.m_widget->GetInteractor()
                 &&p.m_representation->ComputeInteractionState(e.x,e.y)!=vtkBoxRepresentation::Outside;
         };
-        binding.getIsCaptureActive=[weak](std::string_view){const auto f=weak.lock();return f&&(f->m_impl->m_state.isDragging||f->m_impl->m_nativeInputActive);};
-        binding.onBindingsChanged=[weak](const std::vector<EffectiveBinding>&){if(const auto f=weak.lock())f->m_impl->SetWidgetBindings();};
+        binding.getIsCaptureActive=[weak](std::string_view){const auto f=weak.lock();return f&&(f->m_impl->m_state.isDragging||f->m_impl->m_nativeInputActive||f->m_impl->m_controlDragActive);};
+        binding.onBindingsChanged=[weak](const std::vector<EffectiveBinding>&){if(const auto f=weak.lock()){f->m_impl->SetWidgetBindings();f->m_impl->SetControlWidgetBindings();}};
         for(const auto* id:{"interaction.confirm","interaction.cancel","interaction.undo","interaction.redo","roi.commit"}) {
             InteractionActionInfo info;info.actionId=id;info.ownerId=binding.featureId;info.isTriggerable=true;info.isCurrentToolCommand=info.actionId.substr(0,12)=="interaction.";binding.actions.push_back(std::move(info));
         }
         binding.onAction=[weak](std::string_view action,const InteractionEvent& event,const std::optional<HostSemanticTarget>&){
             const auto f=weak.lock();if(!f)return InteractionResult{};
             if(action=="roi.box.edit")return f->m_impl->OnBoxInput(event);
+            if(action=="roi.control.edit")return f->m_impl->OnControlInput(event);
+            if(event.eventKind==InteractionEventKind::Cancel && f->m_impl->m_controlDragActive){
+                f->m_impl->CancelControlGesture(true);
+                return InteractionResult{true,true,true};
+            }
             if(action=="roi.draw"||event.eventKind==InteractionEventKind::Cancel) {
                 auto routed=event;
                 routed.phase=event.eventKind==InteractionEventKind::PointerMove?InputPhase::Update
@@ -2045,6 +2384,7 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
             else if(action=="interaction.undo")request.action=RoiEditingAction::Undo;
             else if(action=="interaction.redo")request.action=RoiEditingAction::Redo;
             else if(action=="interaction.cancel") {
+                if(f->m_impl->m_controlDragActive){f->m_impl->CancelControlGesture(true);return InteractionResult{true,true};}
                 if(f->m_impl->m_drawing){f->m_impl->CancelDrawing(true);f->m_impl->m_drawing.reset();return InteractionResult{true,true};}
                 request.action=RoiEditingAction::Cancel;
             } else return InteractionResult{};
@@ -2063,6 +2403,7 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
             if(id=="interaction.undo")request.action=RoiEditingAction::Undo;
             else if(id=="interaction.redo")request.action=RoiEditingAction::Redo;
             else if(id=="interaction.cancel") {
+                if(f->m_impl->m_controlDragActive){f->m_impl->CancelControlGesture(true);return ActionTriggerResult{ActionTriggerStatus::Completed,0};}
                 if(f->m_impl->m_drawing){f->m_impl->CancelDrawing(true);f->m_impl->m_drawing.reset();return ActionTriggerResult{ActionTriggerStatus::Completed,0};}
                 request.action=RoiEditingAction::Cancel;
             } else return ActionTriggerResult{};
@@ -2139,8 +2480,13 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
         switch (request.action) {
         case RoiEditingAction::Begin: result.error=state.Begin(*request.draft); break;
         case RoiEditingAction::BeginDrawing:
-            if(!state.m_state.hasDraft || !request.drawing || (*request.drawing==RoiDrawingMode::EditControlPoint && (state.m_toolNodeIndex>=state.m_request.definition.nodes.size() || state.m_request.definition.nodes[state.m_toolNodeIndex].primitive.shape!=state.m_tool.shape || GetControlPoints(state.m_tool).empty())) || (*request.drawing==RoiDrawingMode::Seed && (!state.m_operation || !std::holds_alternative<RoiThresholdParams>(state.m_operation->params)))){result.error=RoiError::InvalidRequest;break;}state.CancelDrawing(true);state.m_drawing=request.drawing;result.error=RoiError::None;break;
-        case RoiEditingAction::EndDrawing:state.CancelDrawing(true);state.m_drawing.reset();result.error=RoiError::None;break;
+            if(!state.m_state.hasDraft || !request.drawing || (*request.drawing==RoiDrawingMode::EditControlPoint && (state.m_toolNodeIndex>=state.m_request.definition.nodes.size() || state.m_request.definition.nodes[state.m_toolNodeIndex].primitive.shape!=state.m_tool.shape || GetControlPoints(state.m_tool).empty())) || (*request.drawing==RoiDrawingMode::Seed && (!state.m_operation || !std::holds_alternative<RoiThresholdParams>(state.m_operation->params)))){result.error=RoiError::InvalidRequest;break;}state.CancelDrawing(true);state.m_drawing=request.drawing;
+            if(state.m_widget && *request.drawing==RoiDrawingMode::EditControlPoint)state.m_widget->SetEnabled(0);
+            state.UpdateControlWidgets();result.error=RoiError::None;break;
+        case RoiEditingAction::EndDrawing:
+            state.CancelControlGesture(true);state.CancelDrawing(true);state.m_drawing.reset();
+            try{(void)state.SetProjection();}catch(...){}
+            state.UpdateControlWidgets();result.error=RoiError::None;break;
         case RoiEditingAction::SetDraft:
             if (!state.m_state.hasDraft || state.m_state.isDragging) {result.error=RoiError::InvalidRequest; break;}
             {
@@ -2191,16 +2537,19 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             ++state.m_serial;if (state.m_cancel) state.m_cancel->store(true);state.m_pending.reset();state.m_operation.reset();
             state.m_state.isComputing=false;state.m_state.isSaving=false;state.m_state.operation={};result.error=state.SetEditState(state.m_operationOrigin);break;
         case RoiEditingAction::Undo:
+            if(state.m_controlDragActive)state.CancelControlGesture(true);
             if (!state.m_state.hasDraft || state.m_state.isComputing || state.m_history.size()<2) {result.error=RoiError::InvalidRequest;break;}
             state.m_redo.push_back(state.m_history.back());state.m_history.pop_back();result.error=state.SetEditState(state.m_history.back());
             state.m_state.undoCount=state.m_history.size()-1;state.m_state.redoCount=state.m_redo.size();break;
         case RoiEditingAction::Redo:
+            if(state.m_controlDragActive)state.CancelControlGesture(true);
             if (!state.m_state.hasDraft || state.m_state.isComputing || state.m_redo.empty()) {result.error=RoiError::InvalidRequest;break;}
             result.error=state.SetEditState(state.m_redo.back());if(result.error==RoiError::None){state.m_history.push_back(state.m_redo.back());state.m_redo.pop_back();}
             state.m_state.undoCount=state.m_history.size()-1;state.m_state.redoCount=state.m_redo.size();break;
         case RoiEditingAction::Cancel: result.error=state.ClearDraft() ? RoiError::None:RoiError::Unavailable; break;
         case RoiEditingAction::SetVisible:
             {
+                if(state.m_controlDragActive)state.CancelControlGesture(true);
                 if (request.roi || (!state.m_state.hasDraft && state.m_state.committedRoi)) {
                     result.error=state.ShowRoi(request.roi ? *request.roi:*state.m_state.committedRoi,*request.isVisible);break;
                 }

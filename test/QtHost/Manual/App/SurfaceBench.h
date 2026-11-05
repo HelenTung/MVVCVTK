@@ -15,4 +15,13 @@ void RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats =
 
 // 先完成一次自动表面测定，再对完整表面做旋转/缩放/平移帧时间测量（复用相机基准）。
 void RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int moves = 400);
+
+// 跑一次全局自动表面测定，导出 surface-export.csv（逐点）与 surface-fixture.ply（全网格），
+// 作为“优化前后逐位一致”的证据；复用 ExportComparison / ExportNominalMeshFixture 的列与 17 位精度。
+// 返回 false 表示本次测定不可用、导出失败或超时，调用方应给非零退出码。
+bool RunSurfaceExport(TestWindow& window, const QString& outputDir);
+// 方案 B：同样的列/顺序/17 位精度，流式 SHA-256，不落大文件；返回 false 表示失败。
+bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir);
+// 显示空间索引全量哈希（order/inverse 逐项），用于 P1 新旧实现等价性验收。
+bool RunSurfaceOrderHash(TestWindow& window, const QString& outputDir);
 }

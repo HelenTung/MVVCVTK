@@ -1,6 +1,7 @@
 #pragma once
 #include "Host/SurfaceDeterminationHostTypes.h"
 #include "ReportDocument.h"
+#include <QByteArray>
 #include <QString>
 namespace Manual {
 struct SurfaceMeasurementCriteria final { double support=.5, sigma=.5, residual=1.; };
@@ -16,4 +17,7 @@ using SurfaceFileCommit = std::function<void(const std::function<void()>&)>;
 void ExportSurfaceComparison(const QString&,const SurfaceGenerationSnapshot&,const ReportCheckpoint& = {},const SurfaceFileCommit& = {});
 std::uint64_t ExportSurfaceFixture(const QString&,const SurfaceGenerationSnapshot&,
     const std::array<double,16>&,bool selectionOnly,const ReportCheckpoint& = {},const SurfaceFileCommit& = {});
+// 逐位校验：与文件导出相同的列/顺序/17 位精度，流式 SHA-256；CSV 为正文（不含 metadata 表头）。
+QByteArray DigestSurfaceComparisonBody(const SurfaceGenerationSnapshot&,const ReportCheckpoint& = {});
+QByteArray DigestSurfaceFixture(const SurfaceGenerationSnapshot&,const std::array<double,16>&,bool selectionOnly,const ReportCheckpoint& = {});
 }

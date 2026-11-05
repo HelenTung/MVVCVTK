@@ -517,6 +517,9 @@ bool VtkAppHostSession::Impl::BuildSession()
         core.sharedState->SetTransformGeneration(sessionGeneration);
         HostFrameCoordinator::Callbacks frameCallbacks;
         frameCallbacks.collectUpdates = [this]() {
+            // 提交后的 Transform 刷新延迟到下一帧 collect 之前广播：提交帧结束
+            // 时不残留 dirty，调用方紧随的 SendRender 才能返回 Rendered。
+            (void)core.sharedState->ConsumeTransformRefresh();
             return renderViews.CollectFrameUpdates();
         };
         frameCallbacks.sendFeatureTicks = [this]() {
@@ -538,12 +541,20 @@ bool VtkAppHostSession::Impl::BuildSession()
             if (status == HostFrameStageStatus::Unchanged
                 && !core.sharedState->SetTransformFrameCommit())
                 return HostFrameStageStatus::Failed;
+            // 提交只登记待刷新；host-driven 显式排下一帧，非 host-driven 由既有 Timer 驱动。
+            if (core.sharedState->HasTransformRefreshPending()
+                && core.isHostDriven && workSignal)
+                (void)workSignal->SendWorkAvailable();
             return status;
         };
         frameCallbacks.setCommit = [this](const std::uint64_t epoch) {
             if (!core.sharedState->SetTransformFrameCommit())
                 throw std::runtime_error("Model transform input changed before frame commit");
             renderViews.SetFrameCommit(epoch);
+            // 同上：host-driven 显式排下一帧消费刷新；非 host-driven 由既有 Timer 驱动。
+            if (core.sharedState->HasTransformRefreshPending()
+                && core.isHostDriven && workSignal)
+                (void)workSignal->SendWorkAvailable();
         };
         frameCallbacks.sendRender = [this](const std::uint64_t epoch) {
             return renderViews.SendFrameRender(epoch);

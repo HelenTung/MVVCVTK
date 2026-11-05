@@ -7,6 +7,9 @@
 #include "Support/ReportDocument.h"
 #include "Support/SurfaceRead.h"
 #include "Support/SurfaceProperties.h"
+#include "FeatureSupport/SpatialFaceOrder.h"
+#include "MeshPayloadBuilder.h"
+#include "MappedArrayStorage.h"
 #include <QPointer>
 #include <QComboBox>
 #include <QFile>
@@ -363,6 +366,27 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             panel->AttachAction(action.first,{},[panel,send,action](auto id,const auto& p){
                 send(id,p.isEmpty() ? panel->GetActionParameters("GlobalAutomatic") : p,action.second);
             },TestPolicy::Compute,true);
+        // 轻量轮廓预览：只读体数据、按当前阈值提取三个切片的 2D 等值线；
+        // 不占用 Compute busy，不写数据图、不产生结果节点。
+        panel->AttachAction("ContourPreview", {{"iso",0.0},{"cursor",QJsonArray{0.0,0.0,0.0}}},
+            [panel,feature](auto id,const auto& p){
+                const auto image=panel->GetSession()->GetImageDescriptor();
+                if(!image){panel->SetComplete(id,"Rejected",{{"message","当前没有可用体数据"}});return;}
+                SurfaceContourPreviewRequest request;
+                request.source=image->dataRevision;
+                request.iso=GetNumber(p,"iso");
+                request.planeRole=static_cast<HostRenderViewRole>(p.value("planeRole").toInt(2));
+                const auto cursor=p.value("cursor").toArray();
+                for(int axis=0;axis<3 && axis<cursor.size();++axis)
+                    request.cursorWorld[axis]=cursor[axis].toDouble();
+                const auto targetView=p.value("targetView").toString();
+                if(!targetView.isEmpty()) request.targetViews.viewIds.push_back(targetView.toStdString());
+                const auto admission=feature->SendRequest(std::move(request),{});
+                if(admission.status==SurfaceAdmissionStatus::Accepted)
+                    panel->SetComplete(id,"Succeeded",{{"message","轮廓预览已更新"}});
+                else
+                    panel->SetComplete(id,"Rejected",{{"message","轮廓预览不可用，请等待当前计算结束"}});
+            },TestPolicy::View);
     }
     for (const QString action : {QString("Stop"), QString("Visibility"), QString("Clear"), QString("ClearPreview")}) {
         QJsonObject defaults;
@@ -389,7 +413,8 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             });
             panel->SetAdmission(id, admission.status == SurfaceAdmissionStatus::Accepted,
                 {{"requestId", QString::number(admission.requestId)}, {"admission", static_cast<int>(admission.status)}});
-        }, action == "Stop" ? TestPolicy::Stop : TestPolicy::Change);
+        }, action == "Stop" ? TestPolicy::Stop
+            : action == "ClearPreview" ? TestPolicy::View : TestPolicy::Change);
     }
     // 表面图层显隐：3D 网格与 2D 截线独立开关，走同一 SurfaceVisibilityRequest。
     // 验证树修正：Set3DVisible 必须驱动 is3DVisible，SetSliceVisible 驱动 isSliceVisible；
@@ -558,6 +583,119 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             return QJsonObject{{"points",QString::number(snapshot->points->size())},{"triangles",QString::number(snapshot->triangleIndices?snapshot->triangleIndices->size()/3:0)},
                 {"canonicalParameters",QString::fromStdString(snapshot->canonicalParameters)},{"objectCount",QString::number(snapshot->objects?snapshot->objects->size():0)},
                 {"generation",GetRefText(snapshot->dataRevision)},{"coordinateFrame",QString::fromStdString(snapshot->coordinateFrame)}};
+        });
+    },TestPolicy::Read);
+
+    // 方案 B：不落大文件，按与文件导出相同的列/顺序/17 位精度流式计算 SHA-256。
+    panel->AttachAction("ExportComparisonDigest", {{"outputPath",""}, {"transform", GetValues(roiIdentityMatrix)}}, [panel,feature](auto id,const auto& p){
+        const auto input=panel->GetSession()->GetImageDescriptor();
+        const auto snapshot=feature->GetSurfaceSnapshot();
+        if(!snapshot||!input||snapshot->sourceRevision!=input->dataRevision||!snapshot->points||!snapshot->triangleIndices)
+            throw std::invalid_argument("当前输入没有正式测量表面");
+        const auto path=GetText(p,"outputPath");
+        const auto transform=GetAffineMatrix(p["transform"], true);
+        panel->StartReadTask(id,"Exported",[snapshot,path,transform](const ReadTaskContext& context){
+            const auto csv=DigestSurfaceComparisonBody(*snapshot,context.checkpoint);
+            const auto ply=DigestSurfaceFixture(*snapshot,transform,false,context.checkpoint);
+            QString body;
+            QTextStream out(&body);out.setLocale(QLocale::c());
+            out<<"csv_body_sha256="<<QString::fromLatin1(csv)<<'\n';
+            out<<"ply_sha256="<<QString::fromLatin1(ply)<<'\n';
+            out<<"points="<<qulonglong(snapshot->points->size())<<'\n';
+            out<<"triangles="<<qulonglong(snapshot->triangleIndices->size()/3)<<'\n';
+            out<<"objects="<<qulonglong(snapshot->objects?snapshot->objects->size():0)<<'\n';
+            out.flush();
+            QSaveFile file(path);
+            if(!file.open(QIODevice::WriteOnly|QIODevice::Text))throw std::runtime_error("无法写表面摘要文件");
+            if(file.write(body.toUtf8())<0)throw std::runtime_error("表面摘要写入失败");
+            context.commit([&file]{ if(!file.commit())throw std::runtime_error("表面摘要提交失败"); });
+            return QJsonObject{{"csvBodySha256",QString::fromLatin1(csv)},{"plySha256",QString::fromLatin1(ply)},
+                {"points",QString::number(snapshot->points->size())},{"triangles",QString::number(snapshot->triangleIndices->size()/3)}};
+        });
+    },TestPolicy::Read);
+
+    // P1 验收：旧/新实现都要给出显示空间索引的全量哈希（order 与 inverse 逐项），
+    // 只读正式测量网格，不改变产品行为。
+    panel->AttachAction("ExportOrderDigest", {{"outputPath",""}}, [panel,feature](auto id,const auto& p){
+        const auto snapshot=feature->GetSurfaceSnapshot();
+        if(!snapshot||!snapshot->points||!snapshot->triangleIndices)throw std::invalid_argument("没有正式测量表面");
+        const auto path=GetText(p,"outputPath");
+        panel->StartReadTask(id,"Exported",[snapshot,path](const ReadTaskContext& context){
+            const auto pointCount=snapshot->points->size();
+            const auto& triangles=*snapshot->triangleIndices;
+            auto positions=std::make_shared<DataArray<double>>(pointCount*3);
+            for(std::size_t i=0;i<pointCount;++i){if(i%4096==0)context.checkpoint();
+                const auto& position=(*snapshot->points)[i].positionModel;
+                (*positions)[3*i]=position[0];(*positions)[3*i+1]=position[1];(*positions)[3*i+2]=position[2];}
+            auto indices=std::make_shared<DataArray<std::uint64_t>>(triangles.size());
+            for(std::size_t i=0;i<triangles.size();++i){if(i%4096==0)context.checkpoint();(*indices)[i]=triangles[i];}
+            const auto mesh=MeshPayloadBuilder::Build(std::move(positions),std::move(indices));
+            if(!mesh)throw std::runtime_error("显示网格重建失败");
+            const auto order=FeatureInternal::SpatialFaceOrder::Build(*mesh,[&]{return context.getCancelled && context.getCancelled();});
+            const auto faces=mesh->GetTriangleIndices().size()/3;
+            QCryptographicHash orderHash(QCryptographicHash::Sha256),inverseHash(QCryptographicHash::Sha256);
+            for(std::size_t i=0;i<faces;++i){
+                if(i%4096==0)context.checkpoint();
+                const std::uint64_t face=order.GetFace(i);
+                orderHash.addData(reinterpret_cast<const char*>(&face),int(sizeof(face)));
+                const std::uint64_t spatial=order.GetSpatial(i);
+                inverseHash.addData(reinterpret_cast<const char*>(&spatial),int(sizeof(spatial)));
+            }
+            // 测试侧校验：严格逆排列 inverse[order[i]]==i 与 order[inverse[f]]==f。
+            bool permutationOk=true;std::uint64_t permutationFail=UINT64_MAX;
+            for(std::size_t i=0;i<faces;++i){
+                if(i%4096==0)context.checkpoint();
+                const auto face=order.GetFace(i);
+                if(face>=faces || order.GetSpatial(face)!=static_cast<std::uint64_t>(i)){
+                    permutationOk=false;permutationFail=i;break;
+                }
+            }
+            if(permutationOk)for(std::size_t f=0;f<faces;++f){
+                if(f%4096==0)context.checkpoint();
+                const auto spatial=order.GetSpatial(f);
+                if(spatial>=faces || order.GetFace(spatial)!=static_cast<std::uint64_t>(f)){
+                    permutationOk=false;permutationFail=f;break;
+                }
+            }
+            // 测试侧校验：GetRange 窗口与 order 顺序一致（整页覆盖与中点分割两种）。
+            bool rangeOk=true;std::uint64_t rangeFail=UINT64_MAX;
+            const auto page=FeatureInternal::SpatialFaceOrder::pageFaces;
+            for(std::size_t begin=0;begin<faces;begin+=page){
+                const auto end=std::min<std::size_t>(faces,begin+page);
+                std::uint64_t low=UINT64_MAX,high=0;
+                for(auto i=begin;i<end;++i){
+                    if(i%4096==0)context.checkpoint();
+                    const auto face=order.GetFace(i);
+                    low=std::min(low,face);high=std::max(high,face);
+                }
+                const auto all=order.GetRange(begin,end,low,high+1);
+                if(all.first!=begin||all.second!=end){rangeOk=false;rangeFail=begin;break;}
+                if(low<high){
+                    const auto middle=low+(high-low)/2;
+                    auto expect=begin;
+                    while(expect<end&&order.GetFace(expect)<middle)++expect;
+                    const auto part=order.GetRange(begin,end,middle,high+1);
+                    if(part.first!=expect||part.second!=end){rangeOk=false;rangeFail=begin;break;}
+                }
+            }
+            QString body;
+            QTextStream out(&body);out.setLocale(QLocale::c());
+            out<<"order_sha256="<<QString::fromLatin1(orderHash.result().toHex())<<'\n';
+            out<<"inverse_sha256="<<QString::fromLatin1(inverseHash.result().toHex())<<'\n';
+            out<<"permutation_ok="<<(permutationOk?1:0)<<'\n';
+            out<<"permutation_fail="<<qulonglong(permutationFail)<<'\n';
+            out<<"range_ok="<<(rangeOk?1:0)<<'\n';
+            out<<"range_fail="<<qulonglong(rangeFail)<<'\n';
+            out<<"faces="<<qulonglong(faces)<<'\n';
+            out<<"points="<<qulonglong(pointCount)<<'\n';
+            out.flush();
+            QSaveFile file(path);
+            if(!file.open(QIODevice::WriteOnly|QIODevice::Text))throw std::runtime_error("无法写显示序摘要文件");
+            if(file.write(body.toUtf8())<0)throw std::runtime_error("显示序摘要写入失败");
+            context.commit([&file]{ if(!file.commit())throw std::runtime_error("显示序摘要提交失败"); });
+            return QJsonObject{{"orderSha256",QString::fromLatin1(orderHash.result().toHex())},
+                {"inverseSha256",QString::fromLatin1(inverseHash.result().toHex())},
+                {"permutationOk",permutationOk},{"rangeOk",rangeOk},{"faces",QString::number(faces)}};
         });
     },TestPolicy::Read);
 #if defined(MANUAL_ALIGNMENT)

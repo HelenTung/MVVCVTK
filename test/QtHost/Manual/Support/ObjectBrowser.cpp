@@ -25,6 +25,9 @@
 #include <QLabel>
 #include <QCursor>
 #include <QTimer>
+#include <limits>
+#include <utility>
+#include <vector>
 namespace Manual {
 namespace {
 // 只有 ROI 叶节点可以拖入分组；校验通过后把分组成员写入 ROI 元信息，树自身执行 InternalMove。
@@ -623,13 +626,22 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(!id.startsWith("part-batch:") && id!="parts-unbatched") continue;
             for(const auto child:node["children"].toArray()) nested.insert(child.toObject()["id"].toString());
         }
+        // 正式表面结果统一收进“表面测定”父节点，按发布顺序编号；
+        // 预览是模式内瞬态显示，不进入对象树。
+        QHash<QString,qulonglong> surfaceOrder;
+        for(const auto value:graph["nodes"].toArray()) {
+            const auto data=value.toObject();
+            if(data["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-mesh"))continue;
+            surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
+        }
+        std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
         for(const auto value:moduleNodes) {
             auto node=value.toObject(); const auto id=node["id"].toString(); const auto module=node["module"].toString();
             if(nested.contains(id)) continue;
             const bool reference=id.startsWith("alignment-reference:") || id.startsWith("alignment-recipe:");
             const bool surface=id.startsWith("surface:");
             const bool result=id.startsWith("wall-result:") || id.startsWith("gap-result:") || id.startsWith("alignment-result:");
-            const bool candidate=id.startsWith("artifact-candidate:") || id.startsWith("edit-preview:") || id.startsWith("surface-preview:");
+            const bool candidate=id.startsWith("artifact-candidate:") || id.startsWith("edit-preview:");
             const bool part=id.startsWith("part:");
             const bool partGroup=id.startsWith("part-batch:") || id=="parts-unbatched";
             if(!reference && !surface && !result && !candidate && !part && !partGroup) continue;
@@ -651,7 +663,11 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const auto ref=id.section(':',1);represented.insert(ref);node["ref"]=ref;
             node["id"]="published:"+ref;
             if(node["actions"].toArray().contains("Visibility"))node["isVisible"]=node["status"]=="显示"?true:node["status"]=="隐藏"?false:true;
-            if(reference || surface)AppendToCategory(root,"表面与参考",node);
+            if(surface){
+                // 当前正式结果也参与统一编号；预览节点已在 CatalogNodes 移除。
+                const qulonglong order=surfaceOrder.value(ref,std::numeric_limits<qulonglong>::max());
+                surfaceResults.emplace_back(order,node);
+            }else if(reference)AppendToCategory(root,"表面与参考",node);
             else if(part)AppendToCategory(root,"零件目录",node);
             else AppendToCategory(root,"分析结果",node);
         }
@@ -663,12 +679,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool volume=data["isVolume"].toBool();
             const bool labelResult=type.contains("label",Qt::CaseInsensitive);
             const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
-            if(!volume && (represented.contains(ref) || (type!="org.mvvcvtk.surface-mesh" && !labelResult && !partResult))) continue;
+            const bool surfaceMesh=type==QStringLiteral("org.mvvcvtk.surface-mesh");
+            if(!volume && (represented.contains(ref) || (!surfaceMesh && !labelResult && !partResult))) continue;
             if(volume && ref==current) continue;
             const auto producer=data["producer"].toString();
             QString title=volume?(producer.contains("crop",Qt::CaseInsensitive)?"裁切体":producer.contains("artifact",Qt::CaseInsensitive)?"校正体":"原始体"):
-                type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"零件分割结果":"标签";
-            const QString category=volume?"数据":type=="org.mvvcvtk.surface-mesh"?"表面与参考":partResult?"分析结果":"标签结果";
+                surfaceMesh?"正式表面":partResult?"零件分割结果":"标签";
+            const QString category=volume?"数据":surfaceMesh?"表面测定":partResult?"分析结果":"标签结果";
             const QJsonObject target{{"graphRevision",ref}}; QJsonArray actions{"GraphInfo"};
             if(volume)actions.prepend("UseData");
             if(volume || labelResult || partResult){
@@ -691,11 +708,23 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"已发布结果":"标签目录"},{"ref",ref},{"module","Data"},
                 {"isVolume",volume},{"isRetained",data["isRetained"].toBool()},{"source",data["parents"]},{"actions",actions},
                 {"patches",patches}};
-            AppendToCategory(root,category,node);
+            if(surfaceMesh) surfaceResults.emplace_back(data["order"].toString().toULongLong(),node);
+            else AppendToCategory(root,category,node);
+        }
+        // “表面测定 → 表面测定结果1..N”：正式结果按发布顺序并列，旧结果仍保留在树中。
+        std::stable_sort(surfaceResults.begin(),surfaceResults.end(),
+            [](const auto& left,const auto& right){
+                if(left.first!=right.first)return left.first<right.first;
+                return left.second.value("ref").toString()<right.second.value("ref").toString();
+            });
+        for(std::size_t index=0;index<surfaceResults.size();++index){
+            auto node=surfaceResults[index].second;
+            node["title"]=QStringLiteral("表面测定结果%1").arg(index+1);
+            AppendToCategory(root,"表面测定",node);
         }
         // 分类顺序按原型固定，空分类不显示；数据分类只在存在其他体数据时出现。
         QJsonArray ordered;
-        const QStringList order{"数据","ROI","表面与参考","标签结果","零件目录","分析结果"};
+        const QStringList order{"数据","ROI","表面测定","表面与参考","标签结果","零件目录","分析结果"};
         for(const auto& title:order){
             for(const auto value:root["children"].toArray()){
                 const auto category=value.toObject();
@@ -918,5 +947,16 @@ void ObjectBrowser::FilterObjects()
 {
     const auto text=m_search->text().trimmed();
     for(int index=0;index<m_tree->topLevelItemCount();++index)FilterItem(m_tree->topLevelItem(index),text);
+}
+QString ObjectBrowser::DumpTree() const
+{
+    QStringList lines;
+    std::function<void(QTreeWidgetItem*,int)> walk=[&](QTreeWidgetItem* item,int depth){
+        if(!item)return;
+        lines.append(QString(depth*2,' ')+item->text(0)+(item->text(1).isEmpty()?QString():QStringLiteral(" [")+item->text(1)+QStringLiteral("]")));
+        for(int index=0;index<item->childCount();++index)walk(item->child(index),depth+1);
+    };
+    for(int index=0;index<m_tree->topLevelItemCount();++index)walk(m_tree->topLevelItem(index),0);
+    return lines.join('\n');
 }
 }

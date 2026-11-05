@@ -1,6 +1,8 @@
 // 测试用途：组合场景、一个三维与三个切片视窗和功能参数，管理测试会话生命周期。
 #pragma once
 #include "TestSession.h"
+#include "DatasetSessionManager.h"
+#include "SessionRuntime.h"
 #include "TestWorkflow.h"
 #include "QtHostPump.h"
 #include "Support/TestRecordWriter.h"
@@ -16,6 +18,7 @@
 #include <QVector>
 #include <condition_variable>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -45,22 +48,30 @@ class InputIdentityLabel;
 class PrototypePage;
 class TransferEditor;
 class TestWindow final : public QMainWindow {
+    using View = SessionView;
+    SessionRuntime& GetRuntime() const { return *m_activeRuntime; }
 public:
     explicit TestWindow(std::uint64_t budgetMiB = 0);
     ~TestWindow() override;
     void BuildSession();
+    // C2-3b：创建/激活第二个数据集运行时；失败返回 nullptr/false 并保留现有结果。
+    SessionRuntime* CreateRuntime(const QString& key, QString* error = nullptr);
+    bool ActivateRuntime(const QString& key, QString* error = nullptr);
+    // 测试钩子：A/B 真实数据切换、姿态隔离与切换耗时矩阵。
+    void RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
+        const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
     ModulePanel* GetModule(const QString& name) const;
     // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
     void ShowPage(const QString& pageId);
     // 当前可见页对应的后端模块；报告页没有模块。
     ModulePanel* ActivePanel() const;
-    TestRecordWriter& GetRecords() { return m_records; }
-    TestWorkflow& GetWorkflow() { return m_workflow; }
-    std::shared_ptr<VtkAppHostSession> GetSession() const { return m_runtime.GetSession(); }
+    TestRecordWriter& GetRecords() { return GetRuntime().records; }
+    TestWorkflow& GetWorkflow() { return GetRuntime().workflow; }
+    std::shared_ptr<VtkAppHostSession> GetSession() const { return GetRuntime().runtime.GetSession(); }
     // 页脚按钮移除后，测试与树端共用页面动作入口。
     bool InvokePageAction(const QString& pageId, const QString& actionId);
     bool IsPageActionEnabled(const QString& pageId, const QString& actionId) const;
-    std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const { return m_runtime.GetTestFeature(id); }
+    std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const { return GetRuntime().runtime.GetTestFeature(id); }
     bool GetIsReady() const { return m_isReady; }
     QString GetFailure() const { return m_failure; }
     QString GetLogPath() const { return m_log.fileName(); }
@@ -113,6 +124,9 @@ public:
     void RunPartBatches(const QString& outputDir);    void RunRoiColorStates(const QString& outputDir);
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
+    // 测试钩子：ROI 三维控制点逐形状真实拖动、截图与断言。
+    void RunRoiControl3D(const QString& outputDir);
+    int GetAutomationExitCode() const noexcept { return m_automationExitCode; }
     // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。
     void RunRoiLayoutSweep(const QString& outputDir);
     // 测试钩子：ROI 三档逐模式截图、切档自动切换与 HalfSpace 通用操作隐藏证据。
@@ -147,6 +161,13 @@ public:
     void CaptureDisplayModeShots(const QString& directory);
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     void VerifySurfaceMode(const QString& directory);
+    // 测试钩子：跨页矩阵、预览/正式优先级、相机接口三态帧时间与 actor 稳定性。
+    void RunSurfaceLifecycleBench(const QString& directory);
+    // 47 提供的相机接口拖拽钩子：逐帧 Azimuth/Elevation + Render，EndEvent 统计帧间隔。
+    void RunCameraDragBench(const QString& outputDir, const QString& mode, int frames,
+        const QString& label = QString());
+    QString GetObjectTreeDump() const;
+    bool IsSurfacePreviewShown() const { return GetRuntime().surfacePreviewDisplayed; }
     // 测试钩子：直接对切片视图下发灰度显隐，用于定位链路问题。
     void ProbeGrayVisibility();
     // 测试钩子：在 3D 视图注入旋转拖动并统计帧间隔 P95。
@@ -159,8 +180,8 @@ public:
     // 测试钩子：向所有可见分隔条发送真实鼠标拖动事件（非 setSizes）。
     void DragViewSplitters();
     QString GetLayoutPath() const;
-    std::uint64_t GetUpdateCount() const { return m_pump.GetUpdateCount(); }
-    std::uint64_t GetRenderCount() const { return m_pump.GetRenderCount(); }
+    std::uint64_t GetUpdateCount() const { return GetRuntime().pump.GetUpdateCount(); }
+    std::uint64_t GetRenderCount() const { return GetRuntime().pump.GetRenderCount(); }
     QJsonObject GetDiagnostics() const;
     void SetSynchronousSpan(const QString& phase,qint64 ns);
     // 测试钩子：固定参数停靠面板宽度，用于窄面板布局取证。
@@ -191,11 +212,28 @@ private:
     void ConfigureDockTitleButtons(QDockWidget* dock);
     void UpdateMeasurements();
     void QueueObserve();
+    // 每运行时记录/泵/工作流回调；非活动运行时只写自身状态并置脏。
+    void WireRuntimeCallbacks(SessionRuntime& runtime);
+    // 把外层堆栈与活动指针重绑到当前运行时；C2-3b 切换时复用。
+    void BindActiveRuntimeUi();
+    // 为当前活动运行时建模块页面与工作流 UI 回调；供首次启动和第二个运行时复用。
+    void BuildRuntimePages();
+    void WireRuntimeWorkflowUi();
+    void RefreshActiveRuntimeUi();
+    // 测试诊断：打印活动运行时全部 renderer 的 actor/volume 数量、名称、可见性与 UserMatrix。
+    void LogPoseProps(const QString& tag);
+    void PumpBackgroundRuntimes();
     void NavigateTo(const QString& pageId);
     void SyncNavigation();
     // 表面测定模式：进入异步预览当前阈值，离开停止在途预览并清理显示。
     void EnterSurfaceMode();
     void LeaveSurfaceMode();
+    // 页面退出只结束该页的控件/候选会话，不删除正式算法结果。
+    void LeaveModeSession(const QString& pageId);
+    // 当前切片平面/游标变化时重算 contour 预览。
+    void MaybeRequestContourForSliceChange();
+    // 预览是否可用时同步页脚 ROI 按钮显隐。
+    void UpdateSurfacePreviewRoiButton();
     void ConnectSurfacePreviewInputs();
     void RequestSurfacePreview();
     void SendSurfacePreview();
@@ -203,6 +241,8 @@ private:
     void ClearSurfacePreviewDisplay();
     // 正式表面计算在途时不得补发自动预览，否则正式结果落地后会被排队预览覆盖。
     bool SurfaceFormalBusy() const;
+    // 正式结果显示已启用（有正式网格且总显隐/图层至少一层可见）时，预览不得覆盖正式。
+    bool SurfaceFormalDisplayEnabled() const;
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     // 声明在 public 区，供 main.cpp 的交互入口调用。
     PrototypePage* ActivePage() const;
@@ -247,33 +287,31 @@ private:
         QMenu* menu = nullptr;
         QActionGroup* group = nullptr;
     };
-    struct View { QString id; QVTKOpenGLNativeWidget* widget; vtkSmartPointer<vtkGenericOpenGLRenderWindow> window; QWidget* frame; };
-    TestSession m_runtime;
-    TestWorkflow m_workflow;
-    TestRecordWriter m_records;
-    // 统一联动刷新口：一次快照/一次签名，按页面映射回填 Host 原始值。
-    HostFieldSync m_hostSync;
-    QtHostPump m_pump;
-    std::vector<View> m_views;
+    // 当前活动数据集运行时；阶段 2 由管理器按 key 持有多份并切换活动指针。
+    DatasetSessionManager m_sessionManager;
+    // 首次启动的运行时在 BuildSession 时移交给管理器；禁用管理器时由本对象持有。
+    std::unique_ptr<SessionRuntime> m_bootstrapRuntime;
+    SessionRuntime* m_activeRuntime = nullptr;
+    // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。
+    std::vector<ViewSlot> m_viewSlots;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
     bool m_dragCapture = false;
     std::vector<qint64> m_dragFrames;
-    // 表面结果默认显示只对新正式网格应用一次；用户之后的开关改动优先。
-    QString m_lastSurfaceDefaultMesh;
-    bool m_surfaceDefaultApplying = false;
     // 旋转帧间隔采样（仅测试钩子）。
     bool m_isMeasuringRotation = false;
     QElapsedTimer m_rotationClock;
     std::vector<qint64> m_rotationTimes;
-    // 最近一次工作输入修订；变化时关闭旧裁剪文档（产品退役路径修好前的临时处理）。
-    QString m_cropInputRevision;
-    std::vector<ModulePanel*> m_modules;
     std::vector<Mode> m_modes;
-    QString m_colorModule;QJsonObject m_colorParameters;
+    // 外层只承载每运行时容器；m_pages 等指针始终指向活动运行时。
+    QStackedWidget* m_pageOuter = nullptr;
+    QStackedWidget* m_browserOuter = nullptr;
+    QStackedWidget* m_statisticsOuter = nullptr;
+    QStackedWidget* m_grayOuter = nullptr;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_browsers = nullptr;
     QStackedWidget* m_statisticsPages = nullptr;
     QStackedWidget* m_grayPages = nullptr;
+    QMetaObject::Connection m_pageCurrentConnection;
     ObjectBrowser* m_objects = nullptr;
     QToolButton* m_showStatistics = nullptr;
     QComboBox* m_renderMode = nullptr;
@@ -326,9 +364,10 @@ private:
     QString BuildReportHtml(const QJsonObject& record) const;
     QString BuildReportCsv(const QJsonObject& record) const;
     void WireReportPage();
-    QHash<QString,QWidget*> m_pageById;
     QTimer m_layoutTimer;
     QTimer m_responseTimer;
+    // 非活动数据集每 100 ms 推进一次 Host.Update；只更新不绘制，避免后台任务停摆。
+    QTimer m_backgroundTick;
     QElapsedTimer m_responseClock;
     qint64 m_lastResponseMs=0,m_maxResponseMs=0,m_longestSpanNs=0;
     qint64 m_readyAtMs=-1;
@@ -423,15 +462,8 @@ private:
     int m_buildPhase=0;
     bool m_isClosing = false;
     QString m_failure;
-    // 表面测定模式与预览生命周期。
-    QString m_lastPageId;
-    bool m_surfaceModeActive = false;
-    bool m_surfacePreviewBusy = false;
-    bool m_surfacePreviewStopping = false;
-    bool m_surfacePreviewRestart = false;
-    bool m_surfacePreviewInputsConnected = false;
-    std::uint64_t m_surfacePreviewRequestId = 0;
-    int m_surfacePreviewSendCount = 0;
-    QTimer* m_surfacePreviewDebounce = nullptr;
+    int m_automationExitCode=0;
+    // OpenRaw 在窗口未就绪/Data 模块未建时等待重试；避免静默 return 导致启动加载丢失。
+    int m_openRawPendingAttempts = 0;
 };
 }
