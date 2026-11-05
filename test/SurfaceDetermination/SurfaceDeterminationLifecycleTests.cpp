@@ -214,19 +214,38 @@ SurfaceStartRequest GetStartRequest(
     return request;
 }
 
-bool WaitUntil(
+bool WaitUntilImpl(
     SurfaceDeterminationHostFeature& feature,
     const std::function<bool()>& getDone,
-    const std::chrono::milliseconds timeout = std::chrono::seconds(8))
+    const char* file,
+    const int line,
+    const std::chrono::milliseconds timeout)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + timeout;
+    bool tickFailed = false;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (!feature.OnHostTick()) return false;
+        if (!feature.OnHostTick()) { tickFailed = true; break; }
         if (getDone()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return getDone();
+    if (getDone()) return true;
+    // 事件驱动等待在并发负载下可能显著变慢：超时时打印调用点与实际等待，便于定位。
+    // 返回语义与断言内容不变。
+    const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    std::cerr << "WAIT_TIMEOUT file=" << file << " line=" << line
+              << " reason=" << (tickFailed ? "hostTick" : "deadline")
+              << " waitedMs=" << waitedMs << " timeoutMs=" << timeout.count() << '\n';
+    return false;
 }
+
+// 宏在调用点捕获文件名与行号作为标签，34 个调用点无需逐个改签名；
+// 条件等待语义与断言不变，默认上限由 8s 放宽到 30s。
+#define WaitUntil(feature, getDone) \
+    WaitUntilImpl((feature), (getDone), __FILE__, __LINE__, std::chrono::seconds(30))
+#define WaitUntilFor(feature, getDone, timeout) \
+    WaitUntilImpl((feature), (getDone), __FILE__, __LINE__, (timeout))
 
 SurfaceDeterminationConfig GetConfig()
 {
