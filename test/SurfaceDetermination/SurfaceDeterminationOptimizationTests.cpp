@@ -1205,6 +1205,59 @@ void TestSeedTagParallelMatches(Checks& checks)
     checks.Get(concurrent.audit.maxClassificationThreadsUsed>=expectedMinimum,
         "parallel seed classification uses the requested workers");
 }
+
+// 无缓存（cacheBytes==0）且块数≥8 时启用 F1 块并行扫描；串行/并行必须发布相同点/面与审计计数。
+void TestSeedScanParallelMatches(Checks& checks)
+{
+    constexpr std::size_t width=64,height=64,depth=33;
+    std::vector<float> values(width*height*depth);
+    std::vector<unsigned char> mask(values.size(),1);
+    for(std::size_t z=0;z<depth;++z)for(std::size_t y=0;y<height;++y)for(std::size_t x=0;x<width;++x)
+        values[(z*height+y)*width+x]=x<32?0.F:4.F;
+    SurfaceSeedGrid grid;
+    grid.extent={0,63,0,63,0,32};grid.dimensions={64,64,33};
+    grid.indexToModel=grid.modelToIndex={1,0,0,0,1,0,0,0,1};
+    grid.scalarType=VTK_FLOAT;
+    grid.scalarValues=values.data();
+    grid.validity=mask.data();
+    // 0 使缓存不可用（cacheBytes==0），从而进入 F1 块并行扫描路径。
+    grid.classificationCacheLimit=0;
+    struct Mesh final {
+        SurfaceSeedStatus status;
+        PagedArray<Point3> points;
+        PagedArray<SurfaceSeedTriangle> triangles;
+        SurfaceExecutionStats stats;
+        SurfaceSeedAudit audit;
+    };
+    const auto build=[&]{
+        Mesh mesh;grid.audit=&mesh.audit;
+        mesh.status=SurfaceSeedBuilder::BuildMesh(grid,1.5,{},0,2,WorkLimit{},
+            []{return false;},mesh.points,mesh.triangles,mesh.stats);
+        return mesh;
+    };
+    EnvironmentSwitch parallel("MVVCVTK_SURFACE_CPU_PARALLEL");
+    parallel.Set(false);
+    const auto serial=build();
+    parallel.Set(true);
+    const auto concurrent=build();
+    bool same = serial.status==SurfaceSeedStatus::Succeeded && concurrent.status==serial.status
+        && serial.points.size()==concurrent.points.size()
+        && serial.triangles.size()==concurrent.triangles.size()
+        && serial.audit.classifiedNodeCount==concurrent.audit.classifiedNodeCount;
+    for(std::size_t i=0;same && i<serial.triangles.size();++i)
+        same = serial.triangles[i].vertices==concurrent.triangles[i].vertices;
+    for(std::size_t i=0;same && i<serial.points.size();++i)
+        same = std::memcmp(serial.points[i].data(),concurrent.points[i].data(),sizeof(Point3))==0;
+    checks.Get(serial.audit.classificationCacheBytes==0 && concurrent.audit.classificationCacheBytes==0,
+        "cache-off seed block scan runs without classification cache");
+    checks.Get(same,
+        "cache-off seed block scan serial and parallel paths publish identical meshes and audit counts");
+    checks.Get(serial.audit.maxClassificationThreadsUsed<=1,
+        "serial cache-off block scan reports at most one thread");
+    const auto expectedMinimum=std::thread::hardware_concurrency()>=2?2U:1U;
+    checks.Get(concurrent.audit.maxClassificationThreadsUsed>=expectedMinimum,
+        "parallel cache-off block scan uses the requested workers");
+}
 } // namespace
 
 int GetSurfaceOptimizationFailCount()
@@ -1231,5 +1284,6 @@ int GetSurfaceOptimizationFailCount()
     TestSeedCacheTails<float>(checks,VTK_FLOAT); TestSeedCacheTails<double>(checks,VTK_DOUBLE);
     TestSeedCacheTails<unsigned short>(checks,VTK_UNSIGNED_SHORT);
     TestSeedTagParallelMatches(checks);
+    TestSeedScanParallelMatches(checks);
     return checks.failureCount;
 }
