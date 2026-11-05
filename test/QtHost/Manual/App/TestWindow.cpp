@@ -2515,10 +2515,24 @@ void TestWindow::SendSurfacePreview()
     m_surfacePreviewBusy = true;
     ++m_surfacePreviewSendCount;
     // 轻量轮廓预览：只算当前一个切片平面的 2D 等值线，不再触发完整表面提取。
-    // 自动阈值尚未就绪时短延时重试，不占用 Compute busy，也不阻塞正式测定入口。
+    // 阈值优先取当前手动 ISO，其次已观测的表面估计，最后回退到显示视图的当前/自动 ISO；
+    // 这样首次进入模式无需先跑完整 Preview 也能立即出轮廓。
     const auto observed = surface->GetObservedState();
-    const double iso = observed.value(QStringLiteral("isoEstimate")).toObject()
-        .value(QStringLiteral("iso")).toDouble();
+    double iso = 0.0;
+    try {
+        const auto requested = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"))
+            .value(QStringLiteral("initialIsoValue"));
+        if (requested.isDouble()) iso = requested.toDouble();
+    } catch (...) {}
+    if (!(iso > 0.0) || !std::isfinite(iso))
+        iso = observed.value(QStringLiteral("isoEstimate")).toObject()
+            .value(QStringLiteral("iso")).toDouble();
+    if (!(iso > 0.0) || !std::isfinite(iso)) {
+        if (const auto session = GetSession()) {
+            const auto view = session->GetRenderViewState({"primary-3d"});
+            if (view) iso = view->autoIsoThreshold.value_or(view->isoThreshold);
+        }
+    }
     if (!(iso > 0.0) || !std::isfinite(iso)) {
         m_surfacePreviewBusy = false;
         QTimer::singleShot(300, this, [this] {
