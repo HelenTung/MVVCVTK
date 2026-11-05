@@ -4574,8 +4574,10 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
             // 本次 Load 的 acceptedRevision 必须在 Load 成功后固定，后续 ready 不再
             // 用任意当前 active 反推。
             const auto loadCurrent=loadRecord.value(QStringLiteral("current")).toObject();
-            auto acceptedRevision=loadCurrent.value(QStringLiteral("dataRevision")).toString();
-            if(acceptedRevision.isEmpty())acceptedRevision=GetRefText(snapshot->load.acceptedRevision);
+            // acceptedRevision 以本次 Load 成功后快照的 acceptedRevision 为准；记录 current
+            // 可能仍是旧 descriptor，只作最后回退。
+            auto acceptedRevision=GetRefText(snapshot->load.acceptedRevision);
+            if(acceptedRevision.isEmpty())acceptedRevision=loadCurrent.value(QStringLiteral("dataRevision")).toString();
             m_dataEvidence.acceptedRevision=acceptedRevision;
             if(acceptedRevision.isEmpty())
                 std::cout<<"OPENRAW_ACCEPTED_MISSING load="<<m_dataEvidence.loadOperationId<<'\n';
