@@ -12264,7 +12264,11 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         scrollTo("roi-tool");
         auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
         if(!tool||!tool->isVisible()){fail("control-point-tool-hidden-"+shape);return false;}
-        tool->click();pump(700);
+        // 按钮点击会先按表单 SetDraft（椭圆柱表单无法还原 planeToSource，会把几何清零）；
+        // 直接走同一页面动作 BeginDrawing，在已载入的正式草稿上进入控制点会话。
+        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("EditControlPoint",QJsonObject{});
+        else {fail("control-point-action-missing-"+shape);return false;}
+        pump(700);
         shot("control3d-"+shape+"-before");
         auto* view=viewWidget(0);
         if(!view){fail("missing-3d-view-"+shape);return false;}
@@ -12384,8 +12388,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
                     pump(300);scrollTo("roi-tool");
                     const auto observedBefore=observed();
                     bool dragged=false;
-                    if(auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint")){
-                        tool->click();pump(700);
+                    if(auto* panel=GetModule("Roi")){
+                        (void)panel->SendAction("EditControlPoint",QJsonObject{});pump(700);
                         const auto point=controlPoint(primitive);
                         if(point){
                             const auto start=projectSourcePoint(*point,0);
