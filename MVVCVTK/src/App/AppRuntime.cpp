@@ -3922,7 +3922,16 @@ AppRuntime::GetDefaultVolumeTransfer(
     // 优先使用按分布估计的稳健值域，避免孤立极大值把材料推到透明区。
     // 估计由后台完成；未就绪时先用完整值域，结果迟到后再替换。
     const double rangeMin = robustRange ? robustRange->lower : scalarRange[0];
-    const double rangeMax = robustRange ? robustRange->upper : scalarRange[1];
+    double rangeMax = robustRange ? robustRange->upper : scalarRange[1];
+    // 与 2D 窗宽窗位对齐：传递函数顶部取材料峰，而不是稳健上界。
+    // 稳健上界常高于材料峰（pedal 21178 vs 62207），整段被抬到饱和后 3D 呈白色块。
+    if (m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
+        && m_autoDisplayDefaults->materialValue) {
+        const double materialPeak = *m_autoDisplayDefaults->materialValue;
+        if (std::isfinite(materialPeak) && materialPeak > rangeMin)
+            rangeMax = materialPeak;
+    }
     const double rangeWidth = rangeMax - rangeMin;
     if (!std::isfinite(rangeWidth) || rangeWidth < 0.0) {
         return std::nullopt;
@@ -3955,12 +3964,13 @@ AppRuntime::GetDefaultVolumeTransfer(
     }
 
     // 稳健值域已经裁到材料区间，这里只需在材料内部做透明->不透明的过渡：
-    // 最暗材料接近全透明，亮部饱和，保留内部结构同时不产生雾状颗粒。
+    // 最暗材料接近全透明，亮部保留层次；顶部不再压到全不透明，
+    // 避免材料峰以上整段饱和成白色块（用户反馈的 3D 过曝）。
     constexpr std::array<double, 4> positions{
         0.0, 0.3, 0.7, 1.0
     };
     constexpr std::array<double, 4> opacities{
-        0.0, 0.5, 0.9, 1.0
+        0.0, 0.35, 0.65, 0.8
     };
     constexpr double defaultColor = 0.75;
     std::array<double, 4> scalars{};
