@@ -1904,14 +1904,16 @@ void StartCandidateParams(int& failureCount)
     const auto bottleDeadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(10);
     while (isBottlePublished
-        && (opacityAt(5000.0) <= 0.5 || opacityAt(0.0) >= 1e-9)
+        && (opacityAt(5000.0) <= 0.3 || opacityAt(0.0) >= 1e-9)
         && std::chrono::steady_clock::now() < bottleDeadline) {
         (void)ports.interaction.update->SendUpdates();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    // H051 默认 ramp 已改为 {0,0.35,0.65,0.8}，材料点约 0.42；阈值仍只证明
+    // “材料非全透明”（背景仍须近零），不因产品默认值下调而放宽到 0。
     const bool hasBottleMaterial = isBottlePublished
         && capture->setCount > oldBottleCount
-        && opacityAt(5000.0) > 0.5
+        && opacityAt(5000.0) > 0.3
         && opacityAt(0.0) < 1e-9;
     const bool isBottleCleared = ports.dataStage
         && ports.dataStage->ClearDataStage(4);
