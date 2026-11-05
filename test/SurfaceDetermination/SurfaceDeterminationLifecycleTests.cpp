@@ -1131,6 +1131,18 @@ void TestPurposeIsolation(Checks& checks)
         && !feature.GetPreviewSnapshot() && feature.GetSurfaceSnapshot() == formal
         && host.host->lastDelta.displays.size() == 1 && host.data->GetDataGraph().commitId == commit,
         "clearing preview restores formal display without graph writes");
+    // P0-b 契约：无预览时 ClearPreview 必须幂等且无副作用，不得重建正式显示或改写正式状态。
+    const int scenesAfterClear = host.host->sceneCount;
+    const auto stateAfterClear = feature.GetState();
+    SurfaceDeterminationRequest clearAgain; clearAgain = SurfaceClearPreviewRequest{};
+    checks.Get(feature.SendRequest(clearAgain).status == SurfaceAdmissionStatus::Accepted
+        && host.host->sceneCount == scenesAfterClear
+        && feature.GetState().stage == stateAfterClear.stage
+        && feature.GetState().purpose == SurfaceTaskPurpose::Determine
+        && feature.GetState().pointCount == formal->points->size()
+        && feature.GetState().objectCount == formal->objects->size()
+        && feature.GetSurfaceSnapshot() == formal,
+        "clearing absent preview is side-effect free and keeps formal state and display");
     checks.Get(run(preview) && run(preview), "repeated previews complete");
     checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
         && feature.GetState().pointCount == formal->points->size()
