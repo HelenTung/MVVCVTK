@@ -12320,8 +12320,11 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         else clickWidget(findChild<QPushButton*>("roi-save-edit"));
         // 保存后目录会生成新实体修订；以页面回填的 roi-edit-target 为准，不能按原实体 ID 查旧修订。
         const auto savedDescriptor=[&]()->std::optional<RoiDescriptor>{
+            // 直接 __draftOnly Commit 不经过页面 SaveRoiEdit，编辑目标字段不会回填；
+            // 以观察态的 committedRoi 为准，其次才用页面字段。
+            QString savedRef=observed().value("committedRoi").toString();
             auto* target=findChild<QLineEdit*>("roi-edit-target");
-            QString savedRef=target?target->property("refId").toString():QString();
+            if(savedRef.isEmpty()&&target)savedRef=target->property("refId").toString();
             if(savedRef.isEmpty()&&target)savedRef=target->text();
             if(!savedRef.isEmpty()){
                 try{
