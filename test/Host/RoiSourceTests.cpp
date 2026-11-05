@@ -1,5 +1,6 @@
 // 测试用途：公开 ROI 来源查询（A′）：只读、缺失返回 Unknown、手动来源映射与结构 ABI 基线。
 #include "Host/VtkAppHostSession.h"
+#include "Data/DataPayloads.h"
 
 #include <chrono>
 #include <iostream>
@@ -64,10 +65,10 @@ int GetRoiSourceFailCount()
         const auto image = host.GetImageDescriptor();
         if (!image) return Fail("loaded descriptor");
 
-        const auto unknown = host.GetRoiSource({999, 1});
+        const auto unknown = host.GetRoiSource(DataRevisionRef{});
         check(unknown.kind == RoiSourceKind::Unknown
             && unknown.producerId.empty() && unknown.operationId.empty()
-            && unknown.sourceRevision.entityId == 0,
+            && !GetDataEntityIdValid(unknown.sourceRevision.entityId),
             "missing ROI returns Unknown without error");
 
         RoiRequest create;
