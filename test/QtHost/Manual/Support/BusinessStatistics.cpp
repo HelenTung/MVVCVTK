@@ -257,7 +257,10 @@ protected:
                 painter.setBrush(Qt::NoBrush);painter.drawRect(QRectF(x-5,area.top(),10,10));painter.setPen(pen);}
             if(windowMark){painter.setBrush(colors.comparison);painter.setPen(Qt::NoPen);painter.drawEllipse(QPointF(x,area.top()+6),4,4);painter.setPen(pen);}
             // ISO 等可编辑标线只保留细竖线与文字，不再绘制顶端方块；窗口上下限仍用圆手柄。
-            const auto legend=item["label"].toString()+" "+locale.toString(value,'g',5);
+            // 标签与数值分开排：宽度不足时只省略冗余标签，数值始终完整显示。
+            const auto labelText=item["label"].toString();
+            const auto valueText=locale.toString(value,'g',5);
+            const auto legend=labelText.isEmpty()?valueText:labelText+" "+valueText;
             const auto legendWidth=fontMetrics().horizontalAdvance(legend);
             // 靠右边缘的标线把文字画在左侧，避免“材料”等右端标记的标签被裁掉。
             double labelX=legendWidth+8<=area.right()-x ? x+4 : std::max<double>(area.left(),x-4-legendWidth);
@@ -272,8 +275,24 @@ protected:
                 if(!overlaps){labelLanes[lane].push_back(candidate);labelRect=candidate;break;}
             }
             if(labelRect.isNull())labelRect=QRectF(labelX,area.top()+2,std::max(1.0,std::min<double>(legendWidth,area.right()-labelX)),textHeight);
-            const auto clipped=fontMetrics().elidedText(legend,Qt::ElideRight,std::max(1,int(labelRect.width())));
-            painter.setPen(tone);painter.drawText(labelRect,Qt::AlignLeft|Qt::AlignTop,clipped);
+            const auto valueWidth=fontMetrics().horizontalAdvance(valueText);
+            const auto spaceWidth=fontMetrics().horizontalAdvance(QStringLiteral(" "));
+            painter.setPen(tone);
+            if(valueWidth>labelRect.width()){
+                // 极窄时数值也要完整：允许文字越过预留矩形，但保持在绘图区内。
+                painter.drawText(QRectF(std::max<double>(area.left(),area.right()-valueWidth),labelRect.top(),valueWidth,textHeight),
+                    Qt::AlignLeft|Qt::AlignTop,valueText);
+            }else{
+                const double valueLeft=labelRect.left()+labelRect.width()-valueWidth;
+                if(!labelText.isEmpty()){
+                    const double labelWidth=std::max(0.0,valueLeft-labelRect.left()-spaceWidth);
+                    if(labelWidth>=fontMetrics().horizontalAdvance(QStringLiteral("…")))
+                        painter.drawText(QRectF(labelRect.left(),labelRect.top(),labelWidth,textHeight),
+                            Qt::AlignLeft|Qt::AlignTop,
+                            fontMetrics().elidedText(labelText,Qt::ElideRight,std::max(1,int(labelWidth))));
+                }
+                painter.drawText(QRectF(valueLeft,labelRect.top(),valueWidth,textHeight),Qt::AlignLeft|Qt::AlignTop,valueText);
+            }
             if(candidate){painter.setPen(colors.marker);painter.drawText(QRectF(area.left(),area.top()+4,area.width(),textHeight),Qt::AlignCenter,locale.toString(value,'g',6));}
         }
     }

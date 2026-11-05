@@ -163,7 +163,7 @@ void TestWindow::RunSyncProbe(const QString& dirPath)
             bool found = false;
             for (const auto value : markers) {
                 const auto item = value.toObject();
-                if (!item["label"].toString().contains("显示 ISO")) continue;
+                if (item["key"].toString() != "iso") continue;
                 marker = item["value"].toDouble();
                 found = true;
                 break;
