@@ -46,7 +46,13 @@ struct Pipeline final {
 struct Sample final {
     std::int64_t renderUs = 0;
     std::int64_t syncUs = 0;
-    unsigned long contextCreationTime = 0;
+    // vtkTimeStamp 单调递增，是“最近一次上下文初始化时间”，不是窗口身份；
+    // 只记录事实，不参与门禁。
+    unsigned long contextInitTime = 0;
+    // 可靠身份：VTK 窗口指针由探针持有；Qt 上下文与共享组在窗口重绑期间应保持不变。
+    const void* renderWindow = nullptr;
+    QOpenGLContext* qtContext = nullptr;
+    QOpenGLContextGroup* shareGroup = nullptr;
     bool isReady = false;
     int width = 0;
     int height = 0;
@@ -171,7 +177,10 @@ Sample RenderOnce(QVTKOpenGLNativeWidget* widget, Pipeline& pipeline)
         if (auto* functions = context->functions()) functions->glFinish();
     }
     sample.syncUs = clock.nsecsElapsed() / 1000;
-    sample.contextCreationTime = pipeline.window->GetContextCreationTime();
+    sample.contextInitTime = pipeline.window->GetContextCreationTime();
+    sample.renderWindow = pipeline.window.GetPointer();
+    sample.qtContext = widget->context();
+    sample.shareGroup = sample.qtContext ? sample.qtContext->shareGroup() : nullptr;
     sample.isReady = pipeline.window->GetReadyForRendering() != 0;
     int* size = pipeline.window->GetSize();
     sample.width = size ? size[0] : 0;
@@ -189,13 +198,19 @@ void WriteLine(QTextStream& log, const QString& line)
 
 void WriteSample(QTextStream& csv, QTextStream& log, const QString& step, int round, const Sample& sample)
 {
+    const auto ptr = [](const void* value) {
+        return QStringLiteral("0x") + QString::number(
+            static_cast<qulonglong>(reinterpret_cast<quintptr>(value)), 16);
+    };
     csv << round << ',' << step << ',' << sample.renderUs << ',' << sample.syncUs << ','
-        << sample.contextCreationTime << ',' << (sample.isReady ? 1 : 0) << ','
-        << sample.width << 'x' << sample.height << '\n';
-    const QString line = QStringLiteral("REBIND_PROBE step=%1 round=%2 renderUs=%3 syncUs=%4 contextCreation=%5 ready=%6 size=%7x%8")
+        << sample.contextInitTime << ',' << (sample.isReady ? 1 : 0) << ','
+        << sample.width << 'x' << sample.height << ',' << ptr(sample.renderWindow) << ','
+        << ptr(sample.qtContext) << ',' << ptr(sample.shareGroup) << '\n';
+    const QString line = QStringLiteral("REBIND_PROBE step=%1 round=%2 renderUs=%3 syncUs=%4 contextInit=%5 ready=%6 size=%7x%8 renderWindow=%9 qtContext=%10 shareGroup=%11")
         .arg(step).arg(round).arg(sample.renderUs).arg(sample.syncUs)
-        .arg(sample.contextCreationTime).arg(sample.isReady ? 1 : 0)
-        .arg(sample.width).arg(sample.height);
+        .arg(sample.contextInitTime).arg(sample.isReady ? 1 : 0)
+        .arg(sample.width).arg(sample.height)
+        .arg(ptr(sample.renderWindow)).arg(ptr(sample.qtContext)).arg(ptr(sample.shareGroup));
     WriteLine(log, line);
 }
 
@@ -224,7 +239,7 @@ int RunRenderWindowRebindProbe(const QString& outputDir, int rounds)
         return 2;
     QTextStream csv(&csvFile);
     QTextStream log(&logFile);
-    csv << "round,step,render_us,sync_us,context_creation,ready,size\n";
+    csv << "round,step,render_us,sync_us,context_init,ready,size,render_window,qt_context,share_group\n";
     const auto dims = GetProbeDimensions();
     const QString rawPath = qEnvironmentVariable("MVVCVTK_REBIND_RAW");
     int scalarType = VTK_UNSIGNED_CHAR;
@@ -265,7 +280,6 @@ int RunRenderWindowRebindProbe(const QString& outputDir, int rounds)
     const auto steadyB = RenderOnce(widget, pipelineB);
     WriteSample(csv, log, QStringLiteral("steady_b"), -1, steadyB);
 
-    const bool hasContextTime = coldA.contextCreationTime != 0;
     std::vector<Sample> warmA;
     warmA.push_back(RenderOnce(widget, pipelineA));
     WriteSample(csv, log, QStringLiteral("warm_a"), 0, warmA.back());
@@ -277,15 +291,23 @@ int RunRenderWindowRebindProbe(const QString& outputDir, int rounds)
     }
 
     bool isGatePassed = coldA.isReady && coldB.isReady && steadyA.isReady && steadyB.isReady;
-    bool isContextStable = true;
+    bool isContextInitChanged = false;
+    bool isQtContextStable = true;
+    bool isShareGroupStable = true;
+    bool isRenderWindowStable = true;
     for (const auto& sample : warmA) {
         isGatePassed = isGatePassed && IsWarmFrameWithinGate(sample, steadyA, coldA);
-        isContextStable = isContextStable && sample.contextCreationTime == coldA.contextCreationTime;
+        isContextInitChanged = isContextInitChanged || sample.contextInitTime != coldA.contextInitTime;
+        isQtContextStable = isQtContextStable && sample.qtContext == coldA.qtContext;
+        isShareGroupStable = isShareGroupStable && sample.shareGroup == coldA.shareGroup;
+        isRenderWindowStable = isRenderWindowStable && sample.renderWindow == coldA.renderWindow;
     }
-    // 上下文创建时间不可用时无法做重建检测，只报事实，不因此判失败。
-    isGatePassed = isGatePassed && (!hasContextTime || isContextStable);
-    WriteLine(log, QStringLiteral("REBIND_PROBE contextTimeAvailable=%1 contextStable=%2 gate=%3")
-        .arg(hasContextTime ? 1 : 0).arg(isContextStable ? 1 : 0).arg(isGatePassed ? 1 : 0));
+    // GetContextCreationTime 是 vtkTimeStamp（单调递增的最近初始化时间），只记录事实；
+    // 门禁仅使用首帧耗时。Qt 上下文/共享组/VTK 窗口指针的稳定性作为可靠身份证据记录。
+    WriteLine(log, QStringLiteral("REBIND_PROBE contextInitChanged=%1 qtContextStable=%2 shareGroupStable=%3 renderWindowStable=%4 gate=%5")
+        .arg(isContextInitChanged ? 1 : 0).arg(isQtContextStable ? 1 : 0)
+        .arg(isShareGroupStable ? 1 : 0).arg(isRenderWindowStable ? 1 : 0)
+        .arg(isGatePassed ? 1 : 0));
 
     widget->setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
     host.hide();

@@ -1,5 +1,7 @@
 // 测试用途：验证两个独立渲染窗口在同一 Qt OpenGL 上下文内交替绑定后，
 // 切回已渲染窗口的首帧不会重传体纹理；仅用于 C2 会话切换门禁，不进入产品路径。
+// GetContextCreationTime 是 vtkTimeStamp，只作事实记录；门禁用切换帧/静置帧/冷帧耗时，
+// 并记录 Qt 上下文、共享组与 VTK 窗口指针作为身份证据。
 // MVVCVTK_REBIND_DIMS=X,Y,Z 指定体素尺寸；MVVCVTK_REBIND_RAW 指向真实 RAW 时
 // MVVCVTK_REBIND_TYPE 可取 UInt8/UInt16/Float32；未给 RAW 时按同尺寸合成体数据。
 #pragma once
