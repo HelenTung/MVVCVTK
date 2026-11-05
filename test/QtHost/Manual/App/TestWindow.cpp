@@ -12488,12 +12488,51 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
             QCoreApplication::processEvents(QEventLoop::AllEvents,50);
             if(feature->GetState().status!=ModelRotationStatus::Pending)break;
         }
+        // Host 状态提交后，显示策略在后续 tick 才把 modelToWorld 写进 prop UserMatrix。
+        QElapsedTimer displayClock;displayClock.start();
+        auto displayed=readPose();
+        while(displayClock.elapsed()<5000){
+            GetRuntime().pump.SendUpdates();
+            GetRuntime().pump.SendRender();
+            QCoreApplication::processEvents(QEventLoop::AllEvents,50);
+            displayed=readPose();
+            if(std::abs(displayed[3])>1e-6||std::abs(displayed[7])>1e-6||std::abs(displayed[11])>1e-6)break;
+        }
+        auto& runtime=GetRuntime();
+        if(!runtime.views.empty()&&runtime.views[0].window){
+            auto* renderer=runtime.views[0].window->GetRenderers()->GetFirstRenderer();
+            if(renderer&&renderer->GetActors()){
+                renderer->GetActors()->InitTraversal();
+                while(auto* prop=renderer->GetActors()->GetNextProp()){
+                    auto* prop3D=vtkProp3D::SafeDownCast(prop);
+                    if(prop3D&&prop3D->GetUserMatrix())
+                        std::cout<<"POSE_PROP actor="<<prop->GetClassName()
+                                 <<" tx="<<prop3D->GetUserMatrix()->GetElement(0,3)
+                                 <<" ty="<<prop3D->GetUserMatrix()->GetElement(1,3)
+                                 <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'
+';
+                }
+            }
+            if(renderer&&renderer->GetVolumes()){
+                renderer->GetVolumes()->InitTraversal();
+                while(auto* volume=renderer->GetVolumes()->GetNextVolume()){
+                    auto* prop3D=vtkProp3D::SafeDownCast(volume);
+                    if(prop3D&&prop3D->GetUserMatrix())
+                        std::cout<<"POSE_PROP volume="<<volume->GetClassName()
+                                 <<" tx="<<prop3D->GetUserMatrix()->GetElement(0,3)
+                                 <<" ty="<<prop3D->GetUserMatrix()->GetElement(1,3)
+                                 <<" tz="<<prop3D->GetUserMatrix()->GetElement(2,3)<<'
+';
+                }
+            }
+        }
         const auto state=feature->GetState();
         std::cout<<"POSE_SET enableAdmission="<<static_cast<int>(enableAdmission.status)
                  <<" enabled="<<(state.isEnabled?1:0)
                  <<" admission="<<static_cast<int>(admission.status)
                  <<" status="<<static_cast<int>(state.status)
-                 <<" target="<<x<<","<<y<<","<<z<<'\n';
+                 <<" target="<<x<<","<<y<<","<<z
+                 <<" read="<<displayed[3]<<","<<displayed[7]<<","<<displayed[11]<<'\n';
         return enableAdmission.status==ModelRotationAdmissionStatus::Accepted
             && admission.status==ModelRotationAdmissionStatus::Accepted;
     };
