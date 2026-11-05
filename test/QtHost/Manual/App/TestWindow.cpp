@@ -2279,7 +2279,7 @@ void TestWindow::MaybeRequestContourForSliceChange()
 }
 void TestWindow::UpdateSurfacePreviewRoiButton()
 {
-    auto* page = GetRuntime().pageById.value(QStringLiteral("surface"), nullptr);
+    auto* page = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"), nullptr));
     if (!page) return;
     auto* button = page->findChild<QAbstractButton*>(QStringLiteral("surface-preview-roi"));
     if (!button) return;
