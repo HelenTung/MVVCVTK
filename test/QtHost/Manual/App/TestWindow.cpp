@@ -108,6 +108,7 @@
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkActor2DCollection.h>
 #include <vtkActorCollection.h>
+#include <vtkVolumeCollection.h>
 #include <vtkProp3D.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
@@ -12422,13 +12423,18 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
         if(runtime.views.empty()||!runtime.views[0].window)return matrix;
         auto* renderer=runtime.views[0].window->GetRenderers()->GetFirstRenderer();
         if(!renderer||!renderer->GetActors())return matrix;
-        renderer->GetActors()->InitTraversal();
-        while(auto* prop=renderer->GetActors()->GetNextProp()){
+        const auto useProp=[&](vtkProp* prop){
             auto* prop3D=vtkProp3D::SafeDownCast(prop);
-            if(!prop3D||!prop3D->GetUserMatrix())continue;
+            if(!prop3D||!prop3D->GetUserMatrix())return false;
             for(int row=0;row<4;++row)for(int column=0;column<4;++column)
                 matrix[row*4+column]=prop3D->GetUserMatrix()->GetElement(row,column);
-            break;
+            return true;
+        };
+        renderer->GetActors()->InitTraversal();
+        while(auto* prop=renderer->GetActors()->GetNextProp())if(useProp(prop))break;
+        if(auto* volumes=renderer->GetVolumes()){
+            volumes->InitTraversal();
+            while(auto* volume=volumes->GetNextVolume())if(useProp(volume))break;
         }
         return matrix;
     };
@@ -12459,15 +12465,29 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
     const auto setPose=[&](double x,double y,double z){
         auto feature=std::dynamic_pointer_cast<ModelRotationHostFeature>(GetTestFeature("model-rotation"));
         if(!feature)return false;
-        ModelRotationRequest request;request.action=ModelRotationAction::SetMatrix;
-        request.modelToWorld=std::array<double,16>{1,0,0,x,0,1,0,y,0,0,1,z,0,0,0,1};
-        const auto admission=feature->SendRequest(request);
+        ModelRotationRequest enable;enable.action=ModelRotationAction::SetEnabled;enable.isEnabled=true;
+        const auto enableAdmission=feature->SendRequest(enable);
         QElapsedTimer clock;clock.start();
         while(clock.elapsed()<15000){
             QCoreApplication::processEvents(QEventLoop::AllEvents,50);
-            if(admission.status==ModelRotationAdmissionStatus::Accepted&&feature->GetState().status!=ModelRotationStatus::Pending)break;
+            if(feature->GetState().isEnabled)break;
         }
-        return admission.status==ModelRotationAdmissionStatus::Accepted;
+        ModelRotationRequest request;request.action=ModelRotationAction::SetMatrix;
+        request.modelToWorld=std::array<double,16>{1,0,0,x,0,1,0,y,0,0,1,z,0,0,0,1};
+        const auto admission=feature->SendRequest(request);
+        while(clock.elapsed()<30000){
+            QCoreApplication::processEvents(QEventLoop::AllEvents,50);
+            if(feature->GetState().status!=ModelRotationStatus::Pending)break;
+        }
+        const auto state=feature->GetState();
+        std::cout<<"POSE_SET enableAdmission="<<static_cast<int>(enableAdmission.status)
+                 <<" enabled="<<(state.isEnabled?1:0)
+                 <<" admission="<<static_cast<int>(admission.status)
+                 <<" status="<<static_cast<int>(state.status)
+                 <<" target="<<x<<","<<y<<","<<z<<'
+';
+        return enableAdmission.status==ModelRotationAdmissionStatus::Accepted
+            && admission.status==ModelRotationAdmissionStatus::Accepted;
     };
     const bool poseSet=setPose(5,-3,2);
     const auto poseA=readPose();
