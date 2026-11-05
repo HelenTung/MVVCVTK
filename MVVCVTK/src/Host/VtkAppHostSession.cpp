@@ -175,6 +175,27 @@ bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
     return scopes.size() == scopeCount && releasingScopes.empty();
 }
 
+namespace {
+// 数据图 provenance → 来源类型。producerId/operationId 出处：
+// OrthogonalCrop：features/OrthogonalCrop/src/Host/CropHostFeature.cpp:33,816
+// surface-determination：SurfaceDeterminationHostFeature.cpp:50,2062
+// part-segmentation：PartSegmentationHostFeature.cpp:46,2021
+// metrology-alignment：AlignmentDeviationData.cpp:76
+// GapAnalysis：GapHostFeature.cpp:32,1105
+// 加载输入：VtkAppHostSession.cpp:63 / RoiService.cpp:54
+RoiSourceKind GetRoiSourceKind(const std::string& producerId, const std::string& operationId)
+{
+    if (producerId == "org.mvvcvtk.host") return RoiSourceKind::Manual;
+    if (producerId == "OrthogonalCrop") return RoiSourceKind::Crop;
+    if (producerId == "surface-determination" && operationId == "global-automatic-surface")
+        return RoiSourceKind::Surface;
+    if (producerId == "part-segmentation") return RoiSourceKind::Part;
+    if (producerId == "metrology-alignment") return RoiSourceKind::Alignment;
+    if (producerId == "GapAnalysis") return RoiSourceKind::Gap;
+    return RoiSourceKind::Unknown;
+}
+}
+
 class VtkAppHostSession::Impl final {
 public:
     using StopToken = std::uint64_t;
@@ -241,6 +262,7 @@ public:
     RoiArchiveRestoreResult LoadRoiArchiveReader(const RoiArchiveReader&,const std::vector<RoiSourceMapping>&,const RoiArchiveRestoreOptions& options);
     std::vector<RoiDescriptor> GetRoiDescriptors(bool includeArchived);
     std::optional<RoiDescriptor> GetRoiDescriptor(const DataRevisionRef& ref);
+    RoiSourceInfo GetRoiSource(const DataRevisionRef& ref);
     std::vector<LabelMapDescriptor> GetLabelMapDescriptors();
     std::optional<LabelMapDescriptor> GetLabelMapDescriptor(const std::string& id);
     LabelMapReadResult GetLabelMapReadResult(const LabelMapReadRequest& request);
@@ -789,6 +811,24 @@ std::optional<RoiDescriptor> VtkAppHostSession::Impl::GetRoiDescriptor(const Dat
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
     if (!GetIsReady() || !core.sharedDataMgr) return {};
     return RoiService::GetDescriptor(core.sharedDataMgr->GetDataGraph(), ref);
+}
+
+RoiSourceInfo VtkAppHostSession::Impl::GetRoiSource(const DataRevisionRef& ref)
+{
+    RoiSourceInfo info;
+    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+    if (!GetIsReady() || !core.sharedDataMgr) return info;
+    const auto graph = core.sharedDataMgr->GetDataGraph();
+    if (!graph.view) return info;
+    const auto descriptor = RoiService::GetDescriptor(graph, ref);
+    if (!descriptor || !GetDataRevisionRefValid(descriptor->definition.source)) return info;
+    info.sourceRevision = descriptor->definition.source;
+    const auto source = graph.view->GetData(info.sourceRevision);
+    if (!source || !source->provenance) return info;
+    info.producerId = source->provenance->producerId;
+    info.operationId = source->provenance->operationId;
+    info.kind = GetRoiSourceKind(info.producerId, info.operationId);
+    return info;
 }
 
 std::vector<LabelMapDescriptor> VtkAppHostSession::Impl::GetLabelMapDescriptors()
@@ -1770,6 +1810,11 @@ std::vector<RoiDescriptor> VtkAppHostSession::GetRoiDescriptors(bool includeArch
 std::optional<RoiDescriptor> VtkAppHostSession::GetRoiDescriptor(const DataRevisionRef& ref)
 {
     return m_impl ? m_impl->GetRoiDescriptor(ref) : std::optional<RoiDescriptor>{};
+}
+
+RoiSourceInfo VtkAppHostSession::GetRoiSource(const DataRevisionRef& ref)
+{
+    return m_impl ? m_impl->GetRoiSource(ref) : RoiSourceInfo{};
 }
 
 std::vector<LabelMapDescriptor> VtkAppHostSession::GetLabelMapDescriptors()
