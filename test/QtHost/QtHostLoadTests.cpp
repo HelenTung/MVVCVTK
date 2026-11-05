@@ -1639,7 +1639,7 @@ bool GetPublishLastValid()
         || !views.SetInteractorsReady()) {
         return false;
     }
-    // 基线必须已经实际显示，才能验证发布失败后旧主图与标尺共同恢复。
+    // 基线必须已经实际显示，才能验证发布失败后旧主图恢复。
     HostCommandRouter baselineRouter(views.GetViewDirectory());
     if (!SendReload(baselineRouter, views, GetReload())) return false;
     auto committedEpoch = GetCommittedEpoch(views);

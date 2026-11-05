@@ -3351,9 +3351,10 @@ int GetViewFailCount()
     value.iso = 0.42;
     value.background = HostBackgroundColor{ 0.2, 0.3, 0.4 };
     value.windowLevel = HostWindowLevelParams{ 120.0, 60.0 };
-    value.visibility = HostVisibilityParams{
-        true, false, true
-    };
+    HostVisibilityParams visibility;
+    visibility.isPlanes3DVisible = true;
+    visibility.isCrosshairVisible = false;
+    value.visibility = visibility;
     value.isAxesVisible = true;
     value.volumeQuality = HostVolumeQuality::XHigh;
     const bool isViewSet = (session.SendRequest(std::move(value)).status == HostAdmissionStatus::Accepted);

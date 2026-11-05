@@ -31,7 +31,7 @@ QString GetActionDescription(const QString& module, const QString& action)
     if (action == "ReleaseResult") return "取消长期保留；当前结果和仍被业务依赖的结果继续保留，其余旧结果可以回收。";
     if (action == "UnloadResult") return "卸载所选数据或结果。若当前显示、下游业务、读取任务或长期保留仍依赖它，将拒绝卸载。";
     if (action == "GraphInfo") return "读取所选发布修订的真实类型、来源和业务记录；该记录不修改数据。";
-    if (module == "View" && action == "Visibility") return "按辅助显示作用范围更新十字线、三维切片平面和标尺；所有视图会逐个接收请求，完成后回读实际状态。";
+    if (module == "View" && action == "Visibility") return "按辅助显示作用范围更新十字线、三维切片平面和切片灰度；所有视图会逐个接收请求，完成后回读实际状态。";
     static const QHash<QString, QString> descriptions{
         {"Data.Load", "加载路径指向的体数据。RAW 的尺寸、间距和方向须与文件相符；可直接拖入文件填路径。"},
         {"Crop.Box", "直接启用盒裁剪。拖动主三维中的盒面或控制点调整范围，松开后生成历史节点。"},
@@ -354,7 +354,7 @@ QString GetParameterHelp(const QString& key)
         {"worldAxis", "分别填写旋转轴方向的 X、Y、Z 分量，不能全部为零。"},
         {"windowLevel", "分别填写窗宽和窗位；不勾选“指定”时不修改。"},
         {"transfer", "颜色节点逐行填写灰度及红、绿、蓝分量；透明度节点逐行填写灰度和透明度。"},
-        {"visibility", "分别指定是否修改三维切片平面、十字线和标尺，再设置启用状态。"},
+        {"visibility", "分别指定是否修改三维切片平面、十字线和切片灰度，再设置启用状态。"},
         {"indexBoxes", "每行定义一个索引盒，分别填写三个轴的最小与最大索引。"},
         {"extent", "分别填写各轴最小与最大索引；不勾选“指定”时不额外限制。"},
         {"target", "selected 表示当前选中零件；也可填零件目录返回的完整绑定对象。"},
