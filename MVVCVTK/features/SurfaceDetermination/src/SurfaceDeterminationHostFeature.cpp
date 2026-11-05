@@ -1698,6 +1698,7 @@ void SurfaceDeterminationHostFeature::Impl::SyncContourActiveViews()
     for (const auto& plane : m_contourPlanes)
         if (plane.binding) active.push_back(plane.binding->viewId);
     for (const auto& binding : m_bindings) active.push_back(binding.viewId);
+    for (const auto& binding : m_objectBindings) active.push_back(binding.viewId);
     std::sort(active.begin(), active.end());
     active.erase(std::unique(active.begin(), active.end()), active.end());
     (void)m_host->SetActiveViews(active);
@@ -1948,6 +1949,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
     for (const auto& plane : m_contourPlanes)
         if (plane.binding) active.push_back(plane.binding->viewId);
     for (const auto& binding : m_bindings) active.push_back(binding.viewId);
+    for (const auto& binding : m_objectBindings) active.push_back(binding.viewId);
     std::sort(active.begin(), active.end());
     active.erase(std::unique(active.begin(), active.end()), active.end());
     if (!m_host || !m_host->SetActiveViews(active)) {
