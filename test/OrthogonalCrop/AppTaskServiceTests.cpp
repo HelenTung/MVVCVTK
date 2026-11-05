@@ -1791,7 +1791,8 @@ void StartCandidateParams(int& failureCount)
     const bool isSecondCleared = secondPorts.dataStage
         && secondPorts.dataStage->ClearDataStage(2);
     // 默认传递函数已改为“按分布估计材料区间 + 固定折点”，不再按 min/max 映射；
-    // 这里校验结构不变量：四个折点、严格递增、落在数据值域内、不透明度斜坡固定。
+    // H051 后默认不透明度为 {0,0.35,0.65,0.8}。这里校验结构不变量：四个折点、
+    // 严格递增、落在数据值域内、不透明度斜坡固定。
     const auto& defaultTf = capture->params.volumeTransferFunction;
     bool isRampedDefault = defaultTf.colorNodes.size() == 4
         && defaultTf.opacityNodes.size() == 4;
@@ -1805,9 +1806,9 @@ void StartCandidateParams(int& failureCount)
     }
     isRampedDefault = isRampedDefault
         && defaultTf.opacityNodes[0].opacity == 0.0
-        && defaultTf.opacityNodes[1].opacity == 0.5
-        && defaultTf.opacityNodes[2].opacity == 0.9
-        && defaultTf.opacityNodes[3].opacity == 1.0;
+        && defaultTf.opacityNodes[1].opacity == 0.35
+        && defaultTf.opacityNodes[2].opacity == 0.65
+        && defaultTf.opacityNodes[3].opacity == 0.8;
     const bool hasNextParams = capture->setCount > 0
         && capture->flags != UpdateFlags::None
         && capture->params.scalarRange[0] == -3.0
