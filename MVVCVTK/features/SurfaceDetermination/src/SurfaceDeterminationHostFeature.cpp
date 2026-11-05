@@ -224,6 +224,7 @@ private:
         std::atomic<bool> ready{ false };
         std::atomic<bool> failed{ false };
         std::chrono::steady_clock::time_point requestedAt = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point completedAt = std::chrono::steady_clock::now();
         std::thread worker;
     };
     struct ObjectJob final {
@@ -1702,11 +1703,12 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         squares->SetNumberOfContours(1);
         squares->SetValue(0, iso);
         try { squares->Update(); }
-        catch (...) { rawJob->failed.store(true, std::memory_order_release); rawJob->ready.store(true, std::memory_order_release); return; }
+        catch (...) { rawJob->failed.store(true, std::memory_order_release); rawJob->completedAt = std::chrono::steady_clock::now(); rawJob->ready.store(true, std::memory_order_release); return; }
         auto* output = squares->GetOutput();
         if (cancelled->load(std::memory_order_acquire)) return;
         if (!output || output->GetNumberOfPoints() == 0) {
             rawJob->failed.store(true, std::memory_order_release);
+            rawJob->completedAt = std::chrono::steady_clock::now();
             rawJob->ready.store(true, std::memory_order_release);
             return;
         }
@@ -1714,9 +1716,12 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         data->ShallowCopy(output);
         rawJob->data = data;
         output->GetBounds(rawJob->bounds.data());
+        rawJob->completedAt = std::chrono::steady_clock::now();
         rawJob->ready.store(true, std::memory_order_release);
     });
     m_contourJob = std::move(job);
+    // 通知 Host 立即 tick，PollContourJob 才能在 worker 完成后尽快挂接，而不是等下一次被动更新。
+    (void)m_host->SendWorkAvailable();
     std::cout << "SURFACE_CONTOUR_SUBMIT plane=" << static_cast<int>(view.role)
               << " slice=" << slice << " dims=" << dims[0] << "x" << dims[1] << "x" << dims[2]
               << " slice_copy_ms=" << std::chrono::duration<double, std::milli>(sliceReady - started).count()
@@ -1758,6 +1763,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJob()
     const auto view = job.view;
     const auto bounds = job.bounds;
     const auto requestedAt = job.requestedAt;
+    const auto completedAt = job.completedAt;
     const int slice = job.slice;
     m_contourJob.reset();
     if (cancelled || generation != m_contourJobGeneration || failed || !data) return false;
@@ -1809,6 +1815,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJob()
     (void)m_host->SendWorkAvailable();
     std::cout << "SURFACE_CONTOUR plane=" << static_cast<int>(view.role)
               << " slice=" << slice << " points=" << data->GetNumberOfPoints()
+              << " work_ms=" << std::chrono::duration<double, std::milli>(completedAt - requestedAt).count()
               << " total_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - requestedAt).count()
               << std::endl;
     return true;

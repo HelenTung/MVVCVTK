@@ -410,7 +410,8 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             });
             panel->SetAdmission(id, admission.status == SurfaceAdmissionStatus::Accepted,
                 {{"requestId", QString::number(admission.requestId)}, {"admission", static_cast<int>(admission.status)}});
-        }, action == "Stop" ? TestPolicy::Stop : TestPolicy::Change);
+        }, action == "Stop" ? TestPolicy::Stop
+            : action == "ClearPreview" ? TestPolicy::View : TestPolicy::Change);
     }
     // 表面图层显隐：3D 网格与 2D 截线独立开关，走同一 SurfaceVisibilityRequest。
     // 验证树修正：Set3DVisible 必须驱动 is3DVisible，SetSliceVisible 驱动 isSliceVisible；

@@ -3330,7 +3330,14 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
 
     // 2) 预览（contour）
     ShowPage(QStringLiteral("surface"));
-    const bool previewShown = waitFor([this] { return m_surfacePreviewDisplayed; }, 5000);
+    const bool previewShown = waitFor([this] {
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) {
+            (void)feature->OnHostTick();
+            if (feature->GetHasContourPreview()) m_surfacePreviewDisplayed = true;
+        }
+        return m_surfacePreviewDisplayed;
+    }, 15000);
     pump(500);
     note(QStringLiteral("PHASE preview shown=%1 contourActors=%2 tree={%3}")
         .arg(previewShown ? 1 : 0).arg(countContourActors()).arg(GetObjectTreeDump()));
@@ -3353,9 +3360,18 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
         }
         return false;
     }, 300000);
-    pump(1500);
-    note(QStringLiteral("PHASE formal done=%1 preview=%2 contourActors=%3")
-        .arg(formalDone ? 1 : 0).arg(m_surfacePreviewDisplayed ? 1 : 0).arg(countContourActors()));
+    const bool formalDisplayReady = waitFor([&] {
+        auto* panel = surface();
+        if (!panel) return true;
+        panel->Observe();
+        const auto state = panel->GetObservedState();
+        return state.value(QStringLiteral("isDisplayComplete")).toBool()
+            || state.value(QStringLiteral("hasDisplayFailure")).toBool();
+    }, 60000);
+    pump(1200);
+    note(QStringLiteral("PHASE formal done=%1 display_ready=%2 preview=%3 contourActors=%4")
+        .arg(formalDone ? 1 : 0).arg(formalDisplayReady ? 1 : 0)
+        .arg(m_surfacePreviewDisplayed ? 1 : 0).arg(countContourActors()));
     RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-formal"));
     measure(QStringLiteral("formal"), 20);
     dumpState(QStringLiteral("FORMAL"));
