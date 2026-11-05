@@ -12439,8 +12439,9 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
             if(!hasFallback){matrix=values;hasFallback=true;}
             return false;
         };
-        renderers->InitTraversal();
-        while(auto* renderer=renderers->GetNextRenderer()){
+        for(int rendererIndex=0;rendererIndex<renderers->GetNumberOfItems();++rendererIndex){
+            auto* renderer=vtkRenderer::SafeDownCast(renderers->GetItemAsObject(rendererIndex));
+            if(!renderer)continue;
             if(renderer->GetActors()){
                 renderer->GetActors()->InitTraversal();
                 while(auto* prop=renderer->GetActors()->GetNextProp())if(scanProp(prop))break;
