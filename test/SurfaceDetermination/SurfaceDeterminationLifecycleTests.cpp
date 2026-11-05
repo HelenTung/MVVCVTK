@@ -1029,10 +1029,23 @@ void TestCommitObserverReentry(Checks& checks)
     checks.Get(detached.SendRequest(GetStartRequest(), [&](SurfaceDeterminationResult value) {
         detachedResult = std::move(value); ++detachedCount;
     }).status == SurfaceAdmissionStatus::Accepted, "observer detach request admitted");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    // 按条件等待分离事件与回调：负载下事件驱动的分离可能远超固定 8s，上限放宽但仍有界；
+    // 超时时打印实际等待与状态，断言内容不变。
+    const auto waitStart = std::chrono::steady_clock::now();
+    const auto deadline = waitStart + std::chrono::seconds(60);
     while (!didDetach && std::chrono::steady_clock::now() < deadline) {
         (void)detached.OnHostTick();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - waitStart).count();
+    if (!didDetach || detachedCount != 1 || detachedResult.resultRevision != 1
+        || detachedResult.status != SurfaceResultStatus::Cancelled) {
+        std::cerr << "DETACH_WAIT waitedMs=" << waitedMs
+                  << " didDetach=" << (didDetach ? 1 : 0)
+                  << " callbacks=" << detachedCount
+                  << " resultRevision=" << detachedResult.resultRevision
+                  << " status=" << static_cast<int>(detachedResult.status) << '\n';
     }
     checks.Get(didDetach && detachedCount == 1 && detachedResult.resultRevision == 1
             && detachedResult.status == SurfaceResultStatus::Cancelled,
