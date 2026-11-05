@@ -18,8 +18,15 @@ namespace Manual {
 struct ObjectSelectionContext final {
     QStringList selectedIds;
     QStringList selectedRefs;
+    // 与 selectedIds 对齐的来源；旧单根树为空串。用于外部镜像按源过滤。
+    QStringList selectedSources;
+    // 源限定键：多源模式下为 (sourceDatasetId, raw id) 的无碰撞组合；无 source 的
+    // 旧单根树仍等于 raw id。外部镜像/回传优先用本字段，避免跨源同 id 串选。
+    QStringList selectedKeys;
     QString primaryId;
     QString primaryRef;
+    // primaryId 的源限定键；与 selectedKeys 同格式。
+    QString primaryKey;
     QString type;
     QString source;
     int count = 0;
@@ -41,13 +48,19 @@ public:
     std::function<void(const ObjectSelectionContext&)> onSelectionContextChanged;
     ObjectSelectionContext GetSelectionContext() const;
     // 65 的组合根可把模块场景树选择镜像进来；只改树选中并更新上下文，不触发动作。
-    void ApplyExternalSelection(const QJsonArray& ids, const QString& primaryId = {});
+    // ids 为 raw id/ref；sourceDatasetId 非空时只在该源内匹配。多源模式下 source
+    // 为空只接受源限定键（selectedKeys 的值），不再按 raw id/ref 全局匹配；无
+    // graph.sources 的旧单根树仍按 raw id/ref 匹配。primaryId 语义同上。
+    void ApplyExternalSelection(const QJsonArray& ids, const QString& primaryId = {},
+        const QString& sourceDatasetId = {});
     // 测试钩子与窗口菜单共用同一场景树对象；不复制模型。
     void SetSearchText(const QString& text);
     void CollapseSourceRoot();
     void ExpandSourceRoot();
     // 按标题前缀勾选/取消；走既有 itemChanged → Visibility/SetVolumeVisible 协议。
-    void SetNodeChecked(const QString& titlePrefix, bool checked);
+    // sourceDatasetId 非空时只在该源内匹配，避免跨源同名标题勾错对象。
+    void SetNodeChecked(const QString& titlePrefix, bool checked,
+        const QString& sourceDatasetId = {});
     void AddLocalGroup();
     // ROI 草稿节点由页面草稿状态驱动；保存/丢弃走页面动作。
     void SetRoiDraft(bool hasDraft);
@@ -63,8 +76,11 @@ public:
 private:
     void FilterObjects();
     bool FilterItem(QTreeWidgetItem* item, const QString& text);
-    void SendObjectAction(const QString& id,const QString& action,const QJsonObject& overrides = {});
-    bool FindNode(const QJsonArray& nodes,const QString& id,QJsonObject& found) const;
+    void SendObjectAction(const QString& sourceDatasetId,const QString& id,
+        const QString& action,const QJsonObject& overrides = {});
+    bool FindNode(const QJsonArray& nodes,const QString& sourceDatasetId,
+        const QString& id,QJsonObject& found) const;
+    bool FindNodeByKey(const QJsonArray& nodes,const QString& key,QJsonObject& found) const;
     void DeleteGroup(QTreeWidgetItem* item);
     void Rebuild();
     void UpdateSelectionSummary();

@@ -60,6 +60,9 @@ public:
     // 测试钩子：A/B 真实数据切换、姿态隔离与切换耗时矩阵。
     void RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
         const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
+    // 测试钩子：双 runtime 源根/归属、选择镜像、未知/空源拒绝与跨源动作路由证据。
+    void RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
+        const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
     ModulePanel* GetModule(const QString& name) const;
     // 树端动作按 $sourceDatasetId 精确路由；空 ID 才走活动运行时。
     SessionRuntime* RuntimeForSource(const QString& sourceDatasetId) const;
@@ -89,6 +92,8 @@ public:
     bool HasActiveData() const;
     // 取证链入口：本次加载/激活已到真实终态且 descriptor 与该激活匹配、工作流空闲。
     bool GetIsDataEvidenceReady(QString* reason = nullptr) const;
+    // 本次意图的 Load/Activate 已明确失败/被拒；用于链入口快速失败，不盲等超时。
+    bool GetIsDataEvidenceFailed(QString* reason = nullptr) const;
     bool IsGrayHistogramReady() const;
     // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。
     bool ApplyState(const QString& state);
@@ -293,6 +298,16 @@ private:
         QMenu* menu = nullptr;
         QActionGroup* group = nullptr;
     };
+    // 本次 OpenRaw 的证据意图：只认本次 Load/Activate 记录，不靠全局最新记录。
+    struct DataEvidenceIntent final {
+        bool isValid = false;
+        SessionRuntime* runtime = nullptr;
+        QString datasetId;
+        QString previousActiveRevision;
+        std::uint64_t loadOperationId = 0;
+        std::uint64_t activationOperationId = 0;
+    };
+    DataEvidenceIntent m_dataEvidence;
     // 当前活动数据集运行时；阶段 2 由管理器按 key 持有多份并切换活动指针。
     DatasetSessionManager m_sessionManager;
     // 首次启动的运行时在 BuildSession 时移交给管理器；禁用管理器时由本对象持有。

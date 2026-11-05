@@ -151,11 +151,13 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
         HostLoadActivationRequest request;
         request.dataRevision = GetDataRevisionRefValid(activation->target)?activation->target:snapshot->load.acceptedRevision;
         request.expectedBindingRevision = snapshot->load.activeBindingRevision;
+        // move 之前保存真实目标修订，随 admission 写入供证据链精确绑定本次激活。
+        const auto admissionTarget = GetRefText(request.dataRevision);
         activation->event=id;activation->target=request.dataRevision;
         const auto input=panel->GetSession()->GetImageDescriptor();activation->binding=input?input->bindingRevision:0;
         loadStage->Show(panel, "准备显示", input?QString::fromStdString(input->metadata.identity.datasetId):QString());
         loadStagePoll->start();
-        panel->SendHost(id, std::move(request));
+        panel->SendHost(id, std::move(request), admissionTarget);
     }, TestPolicy::Input, true);
     panel->AttachAction("Descriptor", {}, [panel](auto id, const auto&) {
         panel->SetComplete(id, "Observed", GetDescriptor(panel->GetSession()->GetImageDescriptor()));

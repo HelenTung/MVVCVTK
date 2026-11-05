@@ -1255,11 +1255,24 @@ void TestWindow::BuildSceneDock()
     // 通用选择上下文与模块结果目录双向镜像；只改选中，不触发任何业务动作。
     m_objects->onSelectionContextChanged=[this](const ObjectSelectionContext& context){
         if(m_syncingTreeSelection || !m_activeRuntime)return;
+        QString activeSource;
+        if(const auto session=GetSession())if(const auto input=session->GetImageDescriptor())
+            activeSource=QString::fromStdString(input->metadata.identity.datasetId);
         QSet<QString> ids,refs;
-        for(const auto& id:context.selectedIds)ids.insert(id);
-        for(const auto& ref:context.selectedRefs)refs.insert(ref);
         const auto refOf=[](const QString& id){
             const int colon=id.indexOf(':');return colon>=0?id.mid(colon+1):QString();};
+        // selectedSources 与 selectedIds 对齐；只把活动源的条目镜像到活动模块树，
+        // 停车源/空源条目不得串到当前源。
+        for(int index=0;index<context.selectedIds.size();++index){
+            const auto source=index<context.selectedSources.size()
+                ?context.selectedSources.at(index):QString();
+            if(source!=activeSource)continue;
+            const auto id=context.selectedIds.at(index);
+            ids.insert(id);
+            const auto ref=refOf(id);
+            if(!ref.isEmpty())refs.insert(ref);
+        }
+        const bool primaryAllowed=context.source==activeSource;
         m_syncingTreeSelection=true;
         for(auto* module:GetRuntime().modules){
             auto* tree=module?module->GetCatalogTree():nullptr;
@@ -1277,7 +1290,7 @@ void TestWindow::BuildSceneDock()
                     ||(!ref.isEmpty()&&ids.contains(QStringLiteral("published:")+ref));
                 if(hit){
                     item->setSelected(true);
-                    if(!primary && (id==context.primaryId
+                    if(!primary && primaryAllowed && (id==context.primaryId
                         ||(!context.primaryRef.isEmpty()&&ref==context.primaryRef)))primary=item;
                 }
                 for(int index=0;index<item->childCount();++index)walk(item->child(index));
@@ -1295,8 +1308,14 @@ void TestWindow::BuildSceneDock()
         // $sourceDatasetId/$objectId 只给测试客户端路由，先剥除再进任何模块/Host；
         // 未知数据源严拒不回活动源，避免把停车源的节点动作发到当前输入。
         QJsonObject values=patch;
+        const bool hasExplicitSource=values.contains("$sourceDatasetId");
         const auto requestedSource=values.take("$sourceDatasetId").toString();
         const auto objectId=values.take("$objectId").toString();
+        // 缺省字段才代表活动源；显式空 source 与未知 source 一样拒绝，不回落当前源。
+        if(hasExplicitSource && requestedSource.isEmpty()){
+            ShowMessage(QStringLiteral("数据源为空，动作未发送。"));
+            return;
+        }
         SessionRuntime* targetRuntime=RuntimeForSource(requestedSource);
         if(!targetRuntime){
             ShowMessage(QStringLiteral("未知数据源 %1，动作未发送。").arg(requestedSource));
@@ -4500,31 +4519,55 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
     const auto array3=[&](const QJsonArray& values,const QJsonArray& fallback) {
         return values.size()==3 ? values : fallback;
     };
+    // 入口先使上次证据失效；本次只认下面记录的 runtime/source 与 Load/Activate 记录。
+    QString previousActiveRevision;
+    if(m_activeRuntime)if(const auto previousSession=m_activeRuntime->runtime.GetSession())
+        if(const auto previousSnapshot=previousSession->GetStateSnapshot())
+            previousActiveRevision=GetRefText(previousSnapshot->load.activeRevision);
+    m_dataEvidence=DataEvidenceIntent{};
+    m_dataEvidence.isValid=true;
+    m_dataEvidence.runtime=m_activeRuntime;
+    m_dataEvidence.datasetId=QFileInfo(path).completeBaseName();
+    m_dataEvidence.previousActiveRevision=previousActiveRevision;
     try {
         NavigateTo("Data");
         panel->SetParameterPatch("Load",{{"filePath",path}});
         if(auto* active=ActivePage())if(active->GetPanel()==panel)active->ReloadFromPanel();
         // 只走既有加载协议；无显式几何时由读取器按立方体推断、间距 1 mm。
-        panel->SendAction("Load",{{"filePath",path},{"datasetId",""},
+        m_dataEvidence.loadOperationId=panel->SendAction("Load",{{"filePath",path},{"datasetId",""},
             {"dimensions",dimensions.size()==3 ? dimensions : QJsonValue()},
             {"spacingLPS",array3(spacing,QJsonArray{1,1,1})},
             {"originLPS",array3(origin,QJsonArray{0,0,0})},
             {"directionLPS",direction.size()==9 ? direction : identity},{"sourceDigest",""},{"evidenceKind","unconfigured"},
             {"valueType",valueType}});
     } catch(const std::exception& error) {
+        m_dataEvidence=DataEvidenceIntent{};
         AppendLog("加载测试体数据失败："+QString::fromUtf8(error.what()));return;
     }
     m_rawActivating=false;
     auto* timer=new QTimer(this);timer->setObjectName("rawLoadPoll");timer->setInterval(100);
     connect(timer,&QTimer::timeout,this,[this,panel,timer]{
+        // 切换活动运行时后本次意图不再适用，停止旧轮询，避免把别源状态当成本次证据。
+        if(!m_dataEvidence.isValid || !m_dataEvidence.runtime || m_dataEvidence.runtime!=m_activeRuntime){
+            timer->stop();timer->deleteLater();return;
+        }
         const auto session=GetRuntime().runtime.GetSession();
         if(!session){timer->stop();timer->deleteLater();return;}
         const auto snapshot=session->GetStateSnapshot();
         if(!snapshot)return;
         if(!m_rawActivating){
-            // 加载先形成不可变修订，激活走既有 ActivateAccepted。
+            // 必须先等本次 Load 真实终态成功；旧 active 仍为 Active 时不能提前激活旧数据。
+            const auto loadRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.loadOperationId);
+            if(loadRecord.isEmpty() || !loadRecord.value(QStringLiteral("isTerminal")).toBool())return;
+            if(loadRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded")
+                || !loadRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("isAccepted")).toBool()){
+                std::cout<<"OPENRAW_LOAD_TERMINAL status="<<loadRecord.value(QStringLiteral("status")).toString().toStdString()
+                         <<" message="<<loadRecord.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString().toStdString()<<'\n';
+                timer->stop();timer->deleteLater();return;
+            }
             if(snapshot->load.status!=DataLoadStatus::Accepted && snapshot->load.status!=DataLoadStatus::Active)return;
-            panel->SendAction("ActivateAccepted",{});m_rawActivating=true;return;
+            m_dataEvidence.activationOperationId=panel->SendAction("ActivateAccepted",{});
+            m_rawActivating=true;return;
         }
         if(session->GetImageDescriptor().has_value()){timer->stop();timer->deleteLater();
             // 数据激活后刷新当前原型页：切片分母、导入几何与灰度范围都绑定 descriptor。
@@ -4541,24 +4584,80 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
 {
     const auto fail=[reason](const QString& text){if(reason)*reason=text;return false;};
     if(!m_activeRuntime)return fail(QStringLiteral("没有活动运行时"));
+    if(!m_dataEvidence.isValid)return fail(QStringLiteral("没有本次 OpenRaw 意图"));
+    if(m_dataEvidence.runtime!=m_activeRuntime)
+        return fail(QStringLiteral("活动运行时已切换，本次证据失效"));
+    if(m_dataEvidence.loadOperationId==0)return fail(QStringLiteral("本次 Load 未发出"));
+    if(m_dataEvidence.activationOperationId==0)return fail(QStringLiteral("本次 Activate 未发出"));
     const auto session=m_activeRuntime->runtime.GetSession();
     if(!session)return fail(QStringLiteral("会话未就绪"));
     const auto snapshot=session->GetStateSnapshot();
     if(!snapshot)return fail(QStringLiteral("没有数据状态快照"));
+    const auto loadRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.loadOperationId);
+    if(loadRecord.isEmpty() || !loadRecord.value(QStringLiteral("isTerminal")).toBool())
+        return fail(QStringLiteral("本次 Load 未终态"));
+    if(loadRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded"))
+        return fail(QStringLiteral("本次 Load 未成功（%1）").arg(loadRecord.value(QStringLiteral("status")).toString()));
+    if(!loadRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("isAccepted")).toBool())
+        return fail(QStringLiteral("本次 Load 未被接纳"));
+    const auto activateRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.activationOperationId);
+    if(activateRecord.isEmpty() || !activateRecord.value(QStringLiteral("isTerminal")).toBool())
+        return fail(QStringLiteral("本次 Activate 未终态"));
+    if(activateRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded"))
+        return fail(QStringLiteral("本次 Activate 未成功（%1）").arg(activateRecord.value(QStringLiteral("status")).toString()));
+    const auto activationAdmission=activateRecord.value(QStringLiteral("admission")).toObject();
+    if(!activationAdmission.value(QStringLiteral("isAccepted")).toBool())
+        return fail(QStringLiteral("本次 Activate 未被接纳"));
+    const auto activationTarget=activationAdmission.value(QStringLiteral("target")).toString();
+    if(activationTarget.isEmpty())
+        return fail(QStringLiteral("本次 Activate 没有真实 target"));
     if(snapshot->load.status!=DataLoadStatus::Active)
         return fail(QStringLiteral("加载/激活未到 Active（status=%1）").arg(static_cast<int>(snapshot->load.status)));
     if(!GetDataRevisionRefValid(snapshot->load.activeRevision))
         return fail(QStringLiteral("没有有效激活修订"));
     const auto input=session->GetImageDescriptor();
     if(!input)return fail(QStringLiteral("没有当前 descriptor"));
-    if(input->dataRevision!=snapshot->load.activeRevision)
-        return fail(QStringLiteral("descriptor 修订与本次激活不一致"));
+    const auto activeRevision=GetRefText(snapshot->load.activeRevision);
+    const auto descriptorRevision=GetRefText(input->dataRevision);
+    if(activeRevision.isEmpty() || descriptorRevision.isEmpty())
+        return fail(QStringLiteral("target/descriptor/active 存在空值"));
+    if(activationTarget!=activeRevision || descriptorRevision!=activationTarget)
+        return fail(QStringLiteral("target/descriptor/active 不一致"));
+    if(!m_dataEvidence.previousActiveRevision.isEmpty()
+        && activationTarget==m_dataEvidence.previousActiveRevision)
+        return fail(QStringLiteral("激活仍指向旧 active"));
     if(input->bindingRevision!=snapshot->load.activeBindingRevision)
         return fail(QStringLiteral("descriptor 绑定与本次激活不一致"));
+    if(QString::fromStdString(input->metadata.identity.datasetId)!=m_dataEvidence.datasetId)
+        return fail(QStringLiteral("数据源与本次 OpenRaw 不一致"));
     if(GetRuntime().workflow.GetBusyOperation()!=0)
         return fail(QStringLiteral("工作流仍忙"));
     if(reason)reason->clear();
     return true;
+}
+bool TestWindow::GetIsDataEvidenceFailed(QString* reason) const
+{
+    const auto fail=[reason](const QString& text){if(reason)*reason=text;return true;};
+    if(reason)reason->clear();
+    if(!m_dataEvidence.isValid || m_dataEvidence.runtime!=m_activeRuntime)return false;
+    const auto loadRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.loadOperationId);
+    if(!loadRecord.isEmpty() && loadRecord.value(QStringLiteral("isTerminal")).toBool()){
+        if(loadRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded"))
+            return fail(QStringLiteral("本次 Load 失败（%1）").arg(loadRecord.value(QStringLiteral("status")).toString()));
+        if(!loadRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("isAccepted")).toBool())
+            return fail(QStringLiteral("本次 Load 未被接纳"));
+    }
+    const auto activateRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.activationOperationId);
+    if(!activateRecord.isEmpty() && activateRecord.value(QStringLiteral("isTerminal")).toBool()){
+        if(activateRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded"))
+            return fail(QStringLiteral("本次 Activate 失败（%1）").arg(activateRecord.value(QStringLiteral("status")).toString()));
+        if(!activateRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("isAccepted")).toBool())
+            return fail(QStringLiteral("本次 Activate 未被接纳"));
+        const auto target=activateRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("target")).toString();
+        if(!m_dataEvidence.previousActiveRevision.isEmpty() && target==m_dataEvidence.previousActiveRevision)
+            return fail(QStringLiteral("激活仍指向旧 active"));
+    }
+    return false;
 }
 bool TestWindow::IsGrayHistogramReady() const
 {
@@ -13932,8 +14031,11 @@ void TestWindow::BuildRuntimePages()
                     }
                 }
                 if (ids.isEmpty() && !tree->selectedItems().isEmpty()) return;
+                QString activeSource;
+                if (const auto session = GetSession()) if (const auto input = session->GetImageDescriptor())
+                    activeSource = QString::fromStdString(input->metadata.identity.datasetId);
                 m_syncingTreeSelection = true;
-                m_objects->ApplyExternalSelection(ids, primaryId);
+                m_objects->ApplyExternalSelection(ids, primaryId, activeSource);
                 m_syncingTreeSelection = false;
             });
         }
@@ -14252,6 +14354,116 @@ void TestWindow::PumpBackgroundRuntimes()
 }
 
 
+void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
+    const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType)
+{
+    QDir root(dir); QDir().mkpath(root.path());
+    const auto pump=[&](int ms){QElapsedTimer timer;timer.start();while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}};
+    const auto waitUntil=[&](const std::function<bool()>& predicate,int timeoutMs){
+        QElapsedTimer timer;timer.start();while(timer.elapsed()<timeoutMs){if(predicate())return true;pump(100);}return predicate();};
+    const auto note=[&](const QString& text){std::cout<<text.toStdString()<<'\n';};
+    int failures=0;
+    const auto check=[&](bool ok,const QString& name){
+        if(!ok)++failures;note(QString("TREE_SOURCES CHECK name=%1 ok=%2").arg(name).arg(ok?1:0));};
+    const auto datasetInfo=[&](SessionRuntime* runtime,QString* datasetId,QString* revision)->bool{
+        if(!runtime)return false;
+        const auto session=runtime->runtime.GetSession();if(!session)return false;
+        const auto input=session->GetImageDescriptor();if(!input)return false;
+        *datasetId=QString::fromStdString(input->metadata.identity.datasetId);
+        *revision=GetRefText(input->dataRevision);
+        return !datasetId->isEmpty()&&!revision->isEmpty();};
+    const auto recordCount=[&](SessionRuntime* runtime){
+        return runtime?runtime->records.GetRecords().value(QStringLiteral("records")).toArray().size():0;};
+    const auto createRoi=[&](SessionRuntime* runtime,QString* roiRef)->bool{
+        auto* data=GetModuleForRuntime(runtime,"Data");
+        if(!data)return false;
+        const auto operation=data->SendAction("EditRoiBox",data->GetActionParameters("EditRoiBox"));
+        if(!waitUntil([&]{return runtime->records.GetRecord(operation).value(QStringLiteral("isTerminal")).toBool();},60000))return false;
+        const auto record=runtime->records.GetRecord(operation);
+        note(QString("TREE_SOURCES ROI_CREATE status=%1 message=%2")
+            .arg(record.value(QStringLiteral("status")).toString(),
+                 record.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString()));
+        if(record.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded"))return false;
+        const auto session=runtime->runtime.GetSession();
+        for(const auto& roi:session->GetRoiDescriptors(true))
+            if(QString::fromStdString(roi.metadata.name)==QStringLiteral("comparison-half-box")){
+                *roiRef=GetRefText(roi.revision);return !roiRef->isEmpty();}
+        return false;};
+    if(!GetIsDataEvidenceReady()){note(QStringLiteral("TREE_SOURCES FAIL A_READY"));setProperty("benchFailures",1);m_automationExitCode=1;return;}
+    SessionRuntime* aRuntime=m_activeRuntime;
+    QString aDataset,aRevision,bDataset,bRevision,aRoi,bRoi;
+    check(datasetInfo(aRuntime,&aDataset,&aRevision),"A dataset/revision");
+    check(createRoi(aRuntime,&aRoi),"A ROI create");
+    QString error;
+    auto* bRuntime=CreateRuntime("B",&error);
+    if(!bRuntime){note(QStringLiteral("TREE_SOURCES FAIL B_CREATE %1").arg(error));setProperty("benchFailures",1);m_automationExitCode=1;return;}
+    if(!ActivateRuntime("B",&error)){note(QStringLiteral("TREE_SOURCES FAIL B_ACTIVATE %1").arg(error));setProperty("benchFailures",1);m_automationExitCode=1;return;}
+    OpenRaw(bRaw,bDims,bSpacing,QJsonArray{},QJsonArray{},bType);
+    const bool bReady=waitUntil([&]{return GetIsDataEvidenceReady();},180000);
+    check(bReady,"B data evidence ready");
+    if(!bReady){QString reason;GetIsDataEvidenceReady(&reason);note(QStringLiteral("TREE_SOURCES B_READY reason=%1").arg(reason));}
+    check(datasetInfo(bRuntime,&bDataset,&bRevision),"B dataset/revision");
+    check(createRoi(bRuntime,&bRoi),"B ROI create");
+    check(aDataset!=bDataset,"distinct dataset ids");
+    // A 源树：两源根 + 八类父节点均可见；A 选中不被 B 同名 ROI 串中。
+    check(ActivateRuntime("default",&error),"activate A");
+    RefreshObjects();pump(800);
+    const auto treeA=GetObjectTreeDump();
+    {QFile file(root.filePath("tree-A.txt"));if(file.open(QIODevice::WriteOnly|QIODevice::Text))file.write(treeA.toUtf8());}
+    check(treeA.contains(QStringLiteral("{source:")+aDataset),"tree A source root");
+    check(treeA.contains(QStringLiteral("{source:")+bDataset),"tree A shows B source root");
+    check(treeA.count(QStringLiteral("{key:"))>=16,"tree A eight categories per source");
+    m_objects->ApplyExternalSelection(QJsonArray{aRoi},QStringLiteral("roi:")+aRoi,aDataset);
+    pump(300);
+    auto context=m_objects->GetSelectionContext();
+    check(context.count==1&&context.primaryRef==aRoi&&context.source==aDataset,"A selection source-qualified");
+    m_objects->SetNodeChecked(QStringLiteral("comparison-half-box"),false,aDataset);
+    pump(500);
+    context=m_objects->GetSelectionContext();
+    check(context.count==1&&context.primaryRef==aRoi,"checkbox does not change A selection");
+    note(QStringLiteral("TREE_SOURCES TREE_A\n")+treeA);
+    note(QString("TREE_SOURCES SHOT A saved=%1").arg(grab().save(root.filePath("tree-A.png"))?1:0));
+    // B 源树：同名 ROI 必须按 source 命中 B，不命中 A。
+    check(ActivateRuntime("B",&error),"activate B");
+    RefreshObjects();pump(800);
+    const auto treeB=GetObjectTreeDump();
+    {QFile file(root.filePath("tree-B.txt"));if(file.open(QIODevice::WriteOnly|QIODevice::Text))file.write(treeB.toUtf8());}
+    m_objects->ApplyExternalSelection(QJsonArray{bRoi},QStringLiteral("roi:")+bRoi,bDataset);
+    pump(300);
+    context=m_objects->GetSelectionContext();
+    check(context.count==1&&context.primaryRef==bRoi&&context.source==bDataset,"B selection source-qualified");
+    check(context.primaryRef!=aRoi,"duplicate title not mixed across sources");
+    note(QStringLiteral("TREE_SOURCES TREE_B\n")+treeB);
+    note(QString("TREE_SOURCES SHOT B saved=%1").arg(grab().save(root.filePath("tree-B.png"))?1:0));
+    // 跨源动作：A 活动时显式 B source 必须落 B runtime 记录，且路由字段被剥除。
+    check(ActivateRuntime("default",&error),"activate A for route test");
+    RefreshObjects();pump(400);
+    const auto aBefore=recordCount(aRuntime);
+    const auto bBefore=recordCount(bRuntime);
+    m_objects->onAction("View","SetVolumeVisible",QJsonObject{{"$sourceDatasetId",bDataset},{"graphRevision",bRevision},{"isVisible",true}});
+    pump(1200);
+    const auto aAfter=recordCount(aRuntime);
+    const auto bAfter=recordCount(bRuntime);
+    check(bAfter>bBefore,"B action routed to B runtime");
+    check(aAfter==aBefore,"A runtime not touched by B action");
+    bool stripped=false;
+    const auto bRecords=bRuntime->records.GetRecords().value(QStringLiteral("records")).toArray();
+    for(int index=static_cast<int>(bBefore);index<bRecords.size();++index){
+        const auto record=bRecords[index].toObject();
+        if(record.value(QStringLiteral("action")).toString()!=QStringLiteral("SetVolumeVisible"))continue;
+        const auto parameters=record.value(QStringLiteral("parameters")).toObject();
+        stripped=!parameters.contains(QStringLiteral("$sourceDatasetId"))&&!parameters.contains(QStringLiteral("$objectId"));
+        break;}
+    check(stripped,"route fields stripped before module");
+    const auto aCountBeforeUnknown=recordCount(aRuntime);
+    const auto bCountBeforeUnknown=recordCount(bRuntime);
+    m_objects->onAction("View","SetVolumeVisible",QJsonObject{{"$sourceDatasetId","missing-source"},{"graphRevision",bRevision},{"isVisible",true}});
+    m_objects->onAction("View","SetVolumeVisible",QJsonObject{{"$sourceDatasetId",""},{"graphRevision",bRevision},{"isVisible",true}});
+    pump(800);
+    check(recordCount(aRuntime)==aCountBeforeUnknown&&recordCount(bRuntime)==bCountBeforeUnknown,"unknown/empty source rejected");
+    note(QString("TREE_SOURCES FAILURES n=%1").arg(failures));
+    m_automationExitCode=failures?1:0;
+}
 void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
     const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType)
 {
