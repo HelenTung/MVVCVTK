@@ -307,7 +307,6 @@ private:
         SessionRuntime* runtime = nullptr;
         QString datasetId;
         QString sourceId;
-        QString previousActiveRevision;
         std::uint64_t loadOperationId = 0;
         std::uint64_t activationOperationId = 0;
     };

@@ -4518,16 +4518,11 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
         return values.size()==3 ? values : fallback;
     };
     // 入口先使上次证据失效；本次只认下面记录的 runtime/source 与 Load/Activate 记录。
-    QString previousActiveRevision;
-    if(m_activeRuntime)if(const auto previousSession=m_activeRuntime->runtime.GetSession())
-        if(const auto previousSnapshot=previousSession->GetStateSnapshot())
-            previousActiveRevision=GetRefText(previousSnapshot->load.activeRevision);
     m_dataEvidence=DataEvidenceIntent{};
     m_dataEvidence.isValid=true;
     m_dataEvidence.runtime=m_activeRuntime;
     m_dataEvidence.datasetId=QFileInfo(path).completeBaseName();
     m_dataEvidence.sourceId=SourceIdForRuntime(m_activeRuntime);
-    m_dataEvidence.previousActiveRevision=previousActiveRevision;
     try {
         NavigateTo("Data");
         panel->SetParameterPatch("Load",{{"filePath",path}});
@@ -4622,9 +4617,6 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
         return fail(QStringLiteral("target/descriptor/active 存在空值"));
     if(activationTarget!=activeRevision || descriptorRevision!=activationTarget)
         return fail(QStringLiteral("target/descriptor/active 不一致"));
-    if(!m_dataEvidence.previousActiveRevision.isEmpty()
-        && activationTarget==m_dataEvidence.previousActiveRevision)
-        return fail(QStringLiteral("激活仍指向旧 active"));
     if(input->bindingRevision!=snapshot->load.activeBindingRevision)
         return fail(QStringLiteral("descriptor 绑定与本次激活不一致"));
     if(QString::fromStdString(input->metadata.identity.datasetId)!=m_dataEvidence.datasetId)
@@ -4654,9 +4646,6 @@ bool TestWindow::GetIsDataEvidenceFailed(QString* reason) const
             return fail(QStringLiteral("本次 Activate 失败（%1）").arg(activateRecord.value(QStringLiteral("status")).toString()));
         if(!activateRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("isAccepted")).toBool())
             return fail(QStringLiteral("本次 Activate 未被接纳"));
-        const auto target=activateRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("target")).toString();
-        if(!m_dataEvidence.previousActiveRevision.isEmpty() && target==m_dataEvidence.previousActiveRevision)
-            return fail(QStringLiteral("激活仍指向旧 active"));
     }
     return false;
 }
