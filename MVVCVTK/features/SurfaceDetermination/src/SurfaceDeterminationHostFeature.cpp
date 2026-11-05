@@ -169,6 +169,21 @@ public:
         m_state.isOverlayVisible = m_config.isOverlayVisible;
         m_stateBeforeRequest = m_state;
     }
+    ~Impl()
+    {
+        // 兜底回收：工作线程不得在 joinable 状态析构。
+        if (m_contourJob) {
+            m_contourJob->cancelled->store(true, std::memory_order_release);
+            if (m_contourJob->worker.joinable()) m_contourJob->worker.join();
+            m_contourJob.reset();
+        }
+        for (auto& job : m_retiredContourJobs) {
+            if (!job) continue;
+            job->cancelled->store(true, std::memory_order_release);
+            if (job->worker.joinable()) job->worker.join();
+        }
+        m_retiredContourJobs.clear();
+    }
 
     bool AttachHost(const HostFeatureContext& context);
     bool DetachHost();
@@ -275,6 +290,7 @@ private:
     void RemoveContourPreview();
     void CancelContourJob();
     bool PollContourJob();
+    void ReapContourJobs();
     std::shared_ptr<const SurfaceGenerationSnapshot> GetDisplayGeneration() const;
     bool GetRoiCurrent(const RoiReadSnapshot& roi, DataPublishPolicy policy) const;
     std::vector<HostFeatureView> GetTargetViews(
@@ -349,6 +365,7 @@ private:
     bool m_hasContourPreview = false;
     std::array<double, 6> m_contourBounds{ 0, 0, 0, 0, 0, 0 };
     std::unique_ptr<ContourJob> m_contourJob;
+    std::vector<std::unique_ptr<ContourJob>> m_retiredContourJobs;
     std::uint64_t m_contourJobGeneration = 0;
     std::unique_ptr<ObjectJob> m_objectJob;
     std::vector<std::unique_ptr<ObjectJob>> m_retiredObjectJobs;
@@ -454,11 +471,13 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     const bool inputStopped=SetObjectPicking(false);
     // 仍在途时保留端口、读取租约和挂载身份，调用方可继续 tick 或重试 Detach。
     if (!stopped || !inputStopped || !objectCleared || !m_retiredObjectJobs.empty() || !ClearResult()) {
+        RemoveContourPreview();
         m_isDetaching = false;
         return false;
     }
-    if(m_isInputAttached&&!m_host->DetachInput(featureId)){m_isDetaching=false;return false;}
+    if(m_isInputAttached&&!m_host->DetachInput(featureId)){RemoveContourPreview();m_isDetaching=false;return false;}
     m_isInputAttached=false;
+    RemoveContourPreview();
     // 先完成解绑并取走回调，用户代码才可重入 Detach/Attach；不迭代可重入的成员 map。
     auto requests = std::move(m_requests);
     m_requests.clear();
@@ -1573,7 +1592,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(
         return true;
     }
     // 重新打开正式显示时，预览不得与正式叠加：先移除轮廓，再由后续投影重建正式显示。
-    if (m_store.GetGeneration() && m_hasContourPreview) RemoveContourPreview();
+    if (m_store.GetGeneration()) RemoveContourPreview();
     if (layerChanged) {
         // 显示可能因总可见性关闭或视图变化被清空；此时图层开关也要能重建投影，
         // 否则“先关闭总可见性，再改图层”会一直停在无叠加状态。
@@ -1709,13 +1728,25 @@ void SurfaceDeterminationHostFeature::Impl::CancelContourJob()
 {
     if (!m_contourJob) return;
     m_contourJob->cancelled->store(true, std::memory_order_release);
-    if (m_contourJob->worker.joinable()) m_contourJob->worker.join();
-    m_contourJob.reset();
+    // 不在 UI 线程 join；移入 retired，由 OnHostTick 回收已退出的线程。
+    m_retiredContourJobs.push_back(std::move(m_contourJob));
     ++m_contourJobGeneration;
+}
+
+void SurfaceDeterminationHostFeature::Impl::ReapContourJobs()
+{
+    for (auto item = m_retiredContourJobs.begin(); item != m_retiredContourJobs.end();) {
+        auto& job = **item;
+        if (!job.worker.joinable()) { item = m_retiredContourJobs.erase(item); continue; }
+        if (WaitForSingleObject(job.worker.native_handle(), 0) != WAIT_OBJECT_0) { ++item; continue; }
+        job.worker.join();
+        item = m_retiredContourJobs.erase(item);
+    }
 }
 
 bool SurfaceDeterminationHostFeature::Impl::PollContourJob()
 {
+    ReapContourJobs();
     if (!m_contourJob) return false;
     auto& job = *m_contourJob;
     if (!job.ready.load(std::memory_order_acquire)) return false;
@@ -1730,6 +1761,11 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJob()
     const int slice = job.slice;
     m_contourJob.reset();
     if (cancelled || generation != m_contourJobGeneration || failed || !data) return false;
+    // 正式显示可能在本 job 在途时被重新打开：挂接前再次检查，正式优先。
+    const auto displayState = GetState();
+    if (m_store.GetGeneration() && displayState.isOverlayVisible
+        && (displayState.is3DVisible || displayState.isSliceVisible))
+        return false;
 
     auto service = m_views ? m_views->GetOverlayPort(view.id) : nullptr;
     if (!service) return false;

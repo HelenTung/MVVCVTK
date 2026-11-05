@@ -2286,7 +2286,7 @@ void TestWindow::UpdateSurfacePreviewRoiButton()
     bool available = GetRuntime().surfacePreviewDisplayed;
     if (auto* surface = GetModule(QStringLiteral("Surface")))
         available = available || surface->GetObservedState().value(QStringLiteral("hasPreview")).toBool();
-    button->setVisible(available);
+    page->SetFooterButtonVisible(QStringLiteral("surface-preview-roi"), available);
 }
 void TestWindow::ConnectSurfacePreviewInputs()
 {
@@ -2465,6 +2465,9 @@ void TestWindow::SendSurfacePreview()
             if (status == QStringLiteral("Succeeded")
                 || status == QStringLiteral("SucceededWithDisplayFailure"))
                 GetRuntime().surfacePreviewDisplayed = true;
+            if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")
+                || status == QStringLiteral("Failed"))
+                GetRuntime().surfacePreviewDisplayed = false;
             UpdateSurfacePreviewRoiButton();
             if (GetRuntime().surfacePreviewStopping) return;
             if (!GetRuntime().surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
@@ -2588,8 +2591,12 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
     QJsonArray center, size;
     for (int axis = 0; axis < 3; ++axis) {
         center.append((low[axis] + high[axis]) * 0.5);
-        // 平面预览在某个轴上可能退化，给极小正厚度，避免零尺寸区域被拒绝。
-        size.append(std::max(high[axis] - low[axis], 1e-3));
+        // 平面预览在某个轴上可能退化；厚度按该轴体素间距的一半兜底，避免零尺寸区域被拒绝。
+        double minimumThickness = 1e-3;
+        if (const auto session = GetSession())
+            if (const auto descriptor = session->GetImageDescriptor())
+                minimumThickness = descriptor->spacing[axis] * 0.5;
+        size.append(std::max(high[axis] - low[axis], minimumThickness));
     }
     const QJsonObject patch{{QStringLiteral("shape"), QStringLiteral("Box")},
         {QStringLiteral("centerMM"), center}, {QStringLiteral("sizeMM"), size},
@@ -3198,7 +3205,11 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
             .arg(actorCountBefore).arg(actorCountAfter).arg(stable ? 1 : 0)
             .arg(countContourActors()));
     };
-    if (!HasActiveData()) { note(QStringLiteral("FAIL no active data")); return; }
+    int failures = 0;
+    const auto require = [&](bool ok, const QString& what) {
+        if (!ok) { ++failures; note(QStringLiteral("BENCH_FAIL %1").arg(what)); }
+    };
+    if (!HasActiveData()) { note(QStringLiteral("FAIL no active data")); setProperty("benchFailures", 1); return; }
 
     // 1) 无叠加
     ShowPage(QStringLiteral("display"));
@@ -3214,6 +3225,8 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     pump(500);
     note(QStringLiteral("PHASE preview shown=%1 contourActors=%2 tree={%3}")
         .arg(previewShown ? 1 : 0).arg(countContourActors()).arg(GetObjectTreeDump()));
+    require(previewShown, "preview contour visible");
+    require(!GetObjectTreeDump().contains(QStringLiteral("等值面预览")), "preview absent from tree");
     RunCameraDragBench(dir.filePath(QStringLiteral("drag")), QStringLiteral("IsoSurface"), 120, QStringLiteral("Surface-preview"));
     measure(QStringLiteral("preview"), 20);
     dumpState(QStringLiteral("PREVIEW"));
@@ -3262,6 +3275,8 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
         .arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
         .arg(formalExists ? 1 : 0)
         .arg(GetObjectTreeDump()));
+    require(formalExists, "formal result retained before priority test");
+    require(!GetRuntime().surfacePreviewDisplayed, "formal display suppresses preview");
     capture(QStringLiteral("04-formal-on-reenter"));
 
     // 6) 关闭正式显示后，预览应出现；平面切换应替换旧轮廓而非累加
@@ -3271,11 +3286,13 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     const bool previewAgain = waitFor([this] { return GetRuntime().surfacePreviewDisplayed; }, 5000);
     const int contourBefore = countContourActors();
     note(QStringLiteral("PRIORITY formal_display_off preview=%1 contourActors=%2").arg(previewAgain ? 1 : 0).arg(contourBefore));
+    require(previewAgain, "preview appears when formal display hidden");
     SetActiveView(3);
     pump(1500);
     const int contourAfter = countContourActors();
     note(QStringLiteral("PLANE_SWITCH contourActors_before=%1 after=%2 preview=%3")
         .arg(contourBefore).arg(contourAfter).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0));
+    require(contourAfter == 1 && contourBefore == 1, "plane switch keeps exactly one contour actor");
     capture(QStringLiteral("05-plane-switch"));
     if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), true}});
     ClearSurfacePreviewDisplay();
@@ -3283,7 +3300,8 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     // ObjectBrowser 级顺序/重编号：order 是字符串，必须按发布顺序而不是 0 解析。
     const auto browserProbe = [](const QJsonArray& nodes) {
         ObjectBrowser browser;
-        browser.SetObjects(QJsonObject{{QStringLiteral("nodes"), nodes}}, {}, {}, {}, {}, {}, {});
+        browser.SetObjects(QJsonObject{{QStringLiteral("nodes"), nodes}}, QJsonArray{}, QJsonArray{},
+            QString{}, QStringList{}, std::nullopt, QString{});
         return browser.DumpTree();
     };
     const auto surfaceNode = [](const QString& ref, const QString& order) {
@@ -3298,6 +3316,8 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
                                      surfaceNode(QStringLiteral("b:1"), QStringLiteral("1"))})));
     note(QStringLiteral("OBJECTBROWSER renumber_after_delete=%1")
         .arg(browserProbe(QJsonArray{surfaceNode(QStringLiteral("a:1"), QStringLiteral("2"))})));
+    setProperty("benchFailures", failures);
+    note(QStringLiteral("BENCH_FAILURES %1").arg(failures));
     note(QStringLiteral("DONE tree={%1}").arg(GetObjectTreeDump()));
 }
 void TestWindow::UpdateStopCommand()
@@ -6565,12 +6585,10 @@ void TestWindow::BuildSession()
             };
             GetRuntime().pageById.insert(pageId,prototype);
             if(pageId==QStringLiteral("surface")){
-                if(auto* previewRoi=prototype->findChild<QAbstractButton*>(QStringLiteral("surface-preview-roi"))){
-                    previewRoi->setVisible(false);
-                    connect(previewRoi,&QAbstractButton::clicked,this,[this]{
-                        CreateRoiFromSurfacePreview({{QStringLiteral("previewRequestId"),QStringLiteral("contour")}});
-                    });
-                }
+                prototype->onCreateRoiFromPreview=[this]{
+                    CreateRoiFromSurfacePreview({{QStringLiteral("previewRequestId"),QStringLiteral("contour")}});
+                };
+                prototype->SetFooterButtonVisible(QStringLiteral("surface-preview-roi"),false);
             }
             m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
