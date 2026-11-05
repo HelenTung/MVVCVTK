@@ -1503,6 +1503,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         }
         const int exitCode = app.exec();
         std::cout.flush();
+        if (window.property("benchFailures").toInt() > 0) return 1;
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
