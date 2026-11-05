@@ -10,11 +10,14 @@ class TestWindow;
 // modes 为 all/auto/iso/range，用于大数据的单路径测量。
 // 输出 SURFACE_BENCH 行与输出目录下的 surface-bench.log。
 // 另做一次“测定中取消”，记录取消响应时间。
-void RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats = 3,
+// 返回 false 表示页面未进入或任一测得路径不是成功终态（含 BusyTimeout/Rejected/空点）；
+// 调用方应据此给非零退出码，不能因 EXIT=0 判成功。
+bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats = 3,
     const QString& modes = QStringLiteral("all"));
 
 // 先完成一次自动表面测定，再对完整表面做旋转/缩放/平移帧时间测量（复用相机基准）。
-void RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int moves = 400);
+// 返回自动表面测定的成功性；相机测量仍照旧执行。
+bool RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int moves = 400);
 
 // 跑一次全局自动表面测定，导出 surface-export.csv（逐点）与 surface-fixture.ply（全网格），
 // 作为“优化前后逐位一致”的证据；复用 ExportComparison / ExportNominalMeshFixture 的列与 17 位精度。

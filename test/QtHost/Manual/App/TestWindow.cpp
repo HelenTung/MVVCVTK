@@ -13333,7 +13333,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
 }
 void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
 {
-    runtime.records.onChanged = [this, &runtime](const QJsonObject& record) {
+    auto applyRecord = [this, &runtime](const QJsonObject& record) {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         m_responseStep=record["module"].toString()+"."+record["action"].toString();
         m_responseOperation=record["operationId"].toString();
@@ -13390,6 +13390,26 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         if(record["isTerminal"].toBool() && m_reportMode && m_resultsPage){
             RefreshReportEntries();UpdateReportWorkspace();UpdateReportExportState();
         }
+    };
+    // 记录写入可能发生在非 owner 线程；观察者只在 owner 线程触碰界面。
+    // 写者传的是锁内值快照，排队期间不引用写者内部状态。
+    // 生命周期：SessionRuntime 由 DatasetSessionManager 持有；当前树内 Remove/StopAll 无调用点，
+    // 运行时活到 TestWindow 销毁；queued 事件以 this 为上下文，窗口销毁时随接收者丢弃。
+    runtime.records.onChanged = [this, &runtime, ownerThread = QThread::currentThread(), applyRecord](QJsonObject record) {
+        if (QThread::currentThread() != ownerThread) {
+            const bool queued = QMetaObject::invokeMethod(this, [&runtime, applyRecord, record = std::move(record)] {
+                // 该操作若在写者中已是终态，迟到的非终态快照不得把 UI 回退到“处理中”。
+                if (!record["isTerminal"].toBool()) {
+                    bool valid = false;
+                    const auto id = record["operationId"].toString().toULongLong(&valid);
+                    if (valid && runtime.records.GetRecord(id)["isTerminal"].toBool()) return;
+                }
+                applyRecord(record);
+            }, Qt::QueuedConnection);
+            if (!queued) std::fputs("Qt record observer delivery failed\n", stderr);
+            return;
+        }
+        applyRecord(record);
     };
     AppendLog("正在初始化一个三维与三个切片视窗。");
     ShowMessage("打开体数据，核对输入参数后开始业务。");

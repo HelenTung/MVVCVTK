@@ -4,6 +4,7 @@
 #include "Support/UiText.h"
 #include "Data/RoiTypes.h"
 #include "TestCaseRunner.h"
+#include "RecordWriterStress.h"
 #if defined(MANUAL_GAP)
 #include "GapReportTests.h"
 #endif
@@ -78,6 +79,16 @@ int main(int argc, char* argv[])
             if(!Manual::GetRoiErrorText(0).isEmpty() || !Manual::GetRoiErrorText(255).contains("255"))throw std::runtime_error("ROI success/unknown mapping is misleading");
             std::cout<<"RoiUiText: 14 error mappings, success and unknown passed\n";return 0;
         }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    // 并发记录分发压力：同样不需要 QApplication，只用 QtCore 与记录写入器。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--record-writer-stress")==0){
+        try{return Manual::RunRecordWriterStress();}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    // 回调重入契约：onChanged 内查询/新增/StopPending 不持锁死锁，终态身份稳定。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--record-writer-reentry")==0){
+        try{return Manual::RunRecordWriterReentry();}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     }
     bool background=false;std::string childDesktop;
     for(int i=1;i<argc;++i){

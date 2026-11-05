@@ -1122,11 +1122,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!partBatches.isEmpty()) window.RunPartBatches(partBatches);
                         else if (!occlusionEvidence.isEmpty()) window.RunOcclusionEvidence(occlusionEvidence);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
-                        else if (!surfaceBench.isEmpty()) RunSurfaceBench(window, surfaceBench, surfaceBenchRepeats, surfaceBenchModes);
+                        else if (!surfaceBench.isEmpty()) { if (!RunSurfaceBench(window, surfaceBench, surfaceBenchRepeats, surfaceBenchModes)) *chainExitCode = 1; }
                         else if (!surfaceExport.isEmpty()) { if (!RunSurfaceExport(window, surfaceExport)) *chainExitCode = 1; }
                         else if (!surfaceExportHash.isEmpty()) { if (!RunSurfaceExportHash(window, surfaceExportHash)) *chainExitCode = 1; }
                         else if (!surfaceOrderHash.isEmpty()) { if (!RunSurfaceOrderHash(window, surfaceOrderHash)) *chainExitCode = 1; }
-                        else if (!surfaceInteractBench.isEmpty()) RunSurfaceInteractBench(window, surfaceInteractBench, cameraBenchMoves);
+                        else if (!surfaceInteractBench.isEmpty()) { if (!RunSurfaceInteractBench(window, surfaceInteractBench, cameraBenchMoves)) *chainExitCode = 1; }
                         else if (!surfaceLifecycleBench.isEmpty()) window.RunSurfaceLifecycleBench(surfaceLifecycleBench);
                         else if (!cameraBench.isEmpty()) RunCameraBench(window, cameraBench, cameraBenchMoves);
                         else if (!longBench.isEmpty()) RunLongBench(window, longBench, longBenchSeconds, longWheelSeconds);

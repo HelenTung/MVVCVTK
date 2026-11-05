@@ -1,4 +1,5 @@
 add_executable(qt_feature_tests main.cpp TestCaseRunner.cpp
+    RecordWriterStress.cpp RecordWriterStress.h
     ReportWorkflowTests.cpp ReportWorkflowTests.h ReportRepairTests.cpp ReportLargeTests.cpp ReportLargeTests.h
     RoiContinuousRegression.py ReportLargeRegression.py)
 if(TARGET MVVCVTK::GapAnalysis)
@@ -99,4 +100,14 @@ endif()
 
 add_test(NAME QtFeature.RoiUiText COMMAND qt_feature_tests --roi-ui-text-only)
 SetTestRuntime(QtFeature.RoiUiText qt_feature_tests)
+
+# 记录分发生命周期压力：多写者并发 StartRecord/SetProgress/SetComplete + 并发读者。
+add_test(NAME QtFeature.RecordWriterStress COMMAND qt_feature_tests --record-writer-stress)
+SetTestRuntime(QtFeature.RecordWriterStress qt_feature_tests)
+set_tests_properties(QtFeature.RecordWriterStress PROPERTIES LABELS "stress" TIMEOUT 600)
+
+# 回调重入契约：onChanged 内查询/新增/StopPending 不持锁死锁，终态身份保持稳定。
+add_test(NAME QtFeature.RecordWriterReentry COMMAND qt_feature_tests --record-writer-reentry)
+SetTestRuntime(QtFeature.RecordWriterReentry qt_feature_tests)
+set_tests_properties(QtFeature.RecordWriterReentry PROPERTIES LABELS "unit" TIMEOUT 60)
 
