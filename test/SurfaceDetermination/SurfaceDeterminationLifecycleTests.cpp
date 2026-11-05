@@ -223,20 +223,23 @@ bool WaitUntilImpl(
 {
     const auto started = std::chrono::steady_clock::now();
     const auto deadline = started + timeout;
-    bool tickFailed = false;
+    const auto report = [&](const char* reason) {
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        std::cerr << "WAIT_TIMEOUT file=" << file << " line=" << line
+                  << " reason=" << reason
+                  << " waitedMs=" << waitedMs << " timeoutMs=" << timeout.count() << '\n';
+    };
     while (std::chrono::steady_clock::now() < deadline) {
-        if (!feature.OnHostTick()) { tickFailed = true; break; }
+        // 保持原语义：Host tick 失败时立即返回 false，不再多看一次谓词。
+        if (!feature.OnHostTick()) { report("hostTick"); return false; }
         if (getDone()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (getDone()) return true;
     // 事件驱动等待在并发负载下可能显著变慢：超时时打印调用点与实际等待，便于定位。
     // 返回语义与断言内容不变。
-    const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started).count();
-    std::cerr << "WAIT_TIMEOUT file=" << file << " line=" << line
-              << " reason=" << (tickFailed ? "hostTick" : "deadline")
-              << " waitedMs=" << waitedMs << " timeoutMs=" << timeout.count() << '\n';
+    report("deadline");
     return false;
 }
 
