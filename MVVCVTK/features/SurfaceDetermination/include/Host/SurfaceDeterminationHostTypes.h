@@ -178,8 +178,8 @@ struct SurfaceObjectPickModeRequest final {bool isEnabled=false;};
 // 轻量预览：只按当前阈值提取切片平面的 2D 等值线；
 // 不做完整表面提取、不写数据图、不产生结果节点。
 // targetViews 可含 1–3 个切片视图：单视图只更新该轴，多视图只更新所列轴，
-// 均不清除未列轴；清空三轴只由 ClearPreview/正式发布/正式显示打开/Detach 触发。
-// planeRole 仅作为 targetViews 为空时的单平面回退。
+// 均不清除未列轴；清空三轴由 ClearPreview/正式发布/正式显示打开/外部绑定重新激活/
+// 源失效/Detach 触发。planeRole 仅作为 targetViews 为空时的单平面回退。
 struct SurfaceContourPreviewRequest final {
     DataRevisionRef source;
     double iso = 0.0;

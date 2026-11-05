@@ -306,6 +306,8 @@ private:
     bool SetContourPreview(const SurfaceContourPreviewRequest& request);
     void RemoveContourPreview();
     void RemoveContourPlane(int axis);
+    // 按当前仍挂接的轮廓轴 + 正式/对象绑定重算 Feature 活动视图，避免漏登记或残留登记。
+    void SyncContourActiveViews();
     void CancelContourJob(int axis);
     bool PollContourJobs();
     void ReapContourJobs();
@@ -1648,6 +1650,7 @@ void SurfaceDeterminationHostFeature::Impl::RemoveContourPreview()
         plane.bounds = { 0, 0, 0, 0, 0, 0 };
     }
     RecomputeContourSummary();
+    SyncContourActiveViews();
 }
 
 void SurfaceDeterminationHostFeature::Impl::RemoveContourPlane(const int axis)
@@ -1664,6 +1667,7 @@ void SurfaceDeterminationHostFeature::Impl::RemoveContourPlane(const int axis)
     plane.data = nullptr;
     plane.bounds = { 0, 0, 0, 0, 0, 0 };
     RecomputeContourSummary();
+    SyncContourActiveViews();
 }
 
 void SurfaceDeterminationHostFeature::Impl::RecomputeContourSummary()
@@ -1685,6 +1689,18 @@ void SurfaceDeterminationHostFeature::Impl::RecomputeContourSummary()
     }
     m_hasContourPreview = any;
     m_contourBounds = any ? bounds : std::array<double, 6>{ 0, 0, 0, 0, 0, 0 };
+}
+
+void SurfaceDeterminationHostFeature::Impl::SyncContourActiveViews()
+{
+    if (!m_host) return;
+    std::vector<std::string> active;
+    for (const auto& plane : m_contourPlanes)
+        if (plane.binding) active.push_back(plane.binding->viewId);
+    for (const auto& binding : m_bindings) active.push_back(binding.viewId);
+    std::sort(active.begin(), active.end());
+    active.erase(std::unique(active.begin(), active.end()), active.end());
+    (void)m_host->SetActiveViews(active);
 }
 
 bool SurfaceDeterminationHostFeature::Impl::SendContourDelta(const std::vector<std::string>& viewIds)
@@ -1926,7 +1942,11 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         attachedViews.push_back(view.id);
     }
     if (attachedViews.empty()) return false;
-    auto active = attachedViews;
+    // 活动集合必须覆盖所有仍挂接的轮廓轴 + 正式/对象绑定；仅用本轮 attachedViews
+    // 会把先前 tick 已挂接的轴挤掉，导致宿主允许该视图 rebind。
+    std::vector<std::string> active;
+    for (const auto& plane : m_contourPlanes)
+        if (plane.binding) active.push_back(plane.binding->viewId);
     for (const auto& binding : m_bindings) active.push_back(binding.viewId);
     std::sort(active.begin(), active.end());
     active.erase(std::unique(active.begin(), active.end()), active.end());
@@ -2142,6 +2162,8 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
             // 外部重新激活（包括 ABA）是新的业务意图；退休旧展示但不写图。
             m_resultBinding = binding;
             if (!RemoveDisplay()) m_isStaleCleanupPending = true;
+            // 外部重新激活是新的业务意图：旧源的轻量轮廓必须退休，避免与正式显示叠加。
+            RemoveContourPreview();
             // 取消高亮的完成端口可能同步回调并解绑或再次改变绑定；先重新核验再投影。
             if (!m_isAttached || m_isClosing || m_isDetaching || !m_data || !m_host) return;
             const auto currentBinding = GetResultBinding();
@@ -2246,6 +2268,8 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
 
 void SurfaceDeterminationHostFeature::Impl::SetSourceStale()
 {
+    // 源已失效时旧源轮廓不可继续显示；即使正式清理待重试也先退休轮廓。
+    RemoveContourPreview();
     if (!ClearResultBinding()) {
         m_isStaleCleanupPending = true;
         return;
