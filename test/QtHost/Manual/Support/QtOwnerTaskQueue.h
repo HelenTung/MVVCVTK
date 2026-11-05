@@ -48,7 +48,8 @@ public:
     }
     // 停止接收 owner 任务并清空未执行任务。当前只在析构走这里；会话 Stop 不停队列，
     // 因为 Host 的 SendOwnerStop 仍需要通过 sendOwnerTask 投递 owner 收尾任务。
-    // 停止后 post 必须返回 false，调用方不得把 stopped 当成“已排队”。
+    // 停止后 post 必须返回 false；post 成功也只表示已入队，不保证已执行——析构清空
+    // 未执行任务属应用收尾语义，调用方不应在会话已停止后继续投递。
     void Stop()
     {
         const std::lock_guard<std::mutex> lock(m_state->mutex);

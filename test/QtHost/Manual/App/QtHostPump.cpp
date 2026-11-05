@@ -54,6 +54,10 @@ void QtHostPump::SetConfig(HostSessionConfig& config)
     // Stop 重试不再重发；因此 stopped/队列销毁必须返回 false，不能改投 QMetaObject
     // 假装已派发。仅当队列仍存活且非 stopped（典型是 SetEvent 唤醒失败）才用 owner
     // queued meta 调用兜底；两种投递都失败则返回 false，绝不内联执行。
+    // 停止语义：stopped 只由队列析构置位（应用收尾）；正常会话 Stop 不停队列（Host
+    // 收尾仍需投递）。post 成功后在队列析构时被清空、或 post 失败→isStopped→meta
+    // 兜底与析构 Stop 的窄窗口，都属应用收尾；调用方不应在会话已停止后继续投递，
+    // 当前正常路径不会并发进入该窗口，不为窄窗口扩大产品语义。
     config.sendOwnerTask=[receiver,post,isStopped](std::function<void()> task) {
         if(!task)return false;
         if(post(task))return true;

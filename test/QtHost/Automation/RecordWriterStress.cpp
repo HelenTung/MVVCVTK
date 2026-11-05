@@ -148,15 +148,26 @@ int RunRecordWriterReentry()
         --callbackDepth;
     };
     parentId = writer.StartRecord(QStringLiteral("Reentry"), QStringLiteral("Parent"), {}, {});
-    const auto records = writer.GetRecords()["records"].toArray();
     const auto parent = writer.GetRecord(parentId);
     const auto child = writer.GetRecord(childId);
-    if (records.size() != 2) {
-        std::cerr << "reentry record count mismatch: " << records.size() << " != 2\n";
-        ++failures;
-    }
     if (parent["status"].toString() != QStringLiteral("Stopped") || !parent["isTerminal"].toBool()) ++failures;
     if (child["status"].toString() != QStringLiteral("Stopped") || !child["isTerminal"].toBool()) ++failures;
+    // 首终态稳定：迟到 completion 只增加 completeCount/duplicateCompletion，不改写首终态。
+    writer.SetComplete(parentId, QStringLiteral("Failed"), {{"message", "late duplicate"}}, {});
+    const auto parentAfterDuplicate = writer.GetRecord(parentId);
+    if (parentAfterDuplicate["status"].toString() != QStringLiteral("Stopped")
+        || !parentAfterDuplicate["isTerminal"].toBool()) ++failures;
+    if (parentAfterDuplicate["completeCount"].toInt() != 2
+        || !parentAfterDuplicate["duplicateCompletion"].toBool()) ++failures;
+    // StopPending 的收集快照只含调用时已存在记录；之后新增的记录不在本次收口范围。
+    const auto lateId = writer.StartRecord(QStringLiteral("Reentry"), QStringLiteral("Late"), {}, {});
+    const auto late = writer.GetRecord(lateId);
+    if (late["isTerminal"].toBool() || late["status"].toString() != QStringLiteral("Sending")) ++failures;
+    const auto records = writer.GetRecords()["records"].toArray();
+    if (records.size() != 3) {
+        std::cerr << "reentry record count mismatch: " << records.size() << " != 3\n";
+        ++failures;
+    }
     std::cout << "RECORD_WRITER_REENTRY callbacks=" << callbacks
               << " records=" << records.size() << " failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;

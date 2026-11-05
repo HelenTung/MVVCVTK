@@ -513,7 +513,9 @@ CancelBenchResult RunCancel(Emitter& emitter, TestWindow& window)
     if (!settled) {
         result = CancelBenchResult::Fail;
         reason = QStringLiteral("stop_callback_unsettled");
-    } else if (status != QStringLiteral("Succeeded") && status != QStringLiteral("Observed")) {
+    } else if (status != QStringLiteral("Succeeded")) {
+        // Surface Test 的 Stop 动作只以 Succeeded/Cancelled/Failed 收口（SurfaceTest.cpp:409-412）；
+        // Observed 属 CancelRead（SurfaceTest.cpp:539），不在 RunCancel 的 Stop 调用路径。
         result = CancelBenchResult::Fail;
         reason = QStringLiteral("stop_status_%1").arg(status);
     } else if (record.isEmpty()) {
