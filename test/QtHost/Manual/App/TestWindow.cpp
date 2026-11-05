@@ -4494,6 +4494,8 @@ void TestWindow::ToggleGrayCollapsed(bool collapsed)
 void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, const QJsonArray& spacing,
     const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
 {
+    // 入口即失效旧证据，覆盖未就绪重试/提前退出路径。
+    m_dataEvidence=DataEvidenceIntent{};
     auto* panel=GetModule("Data");
     if(m_isClosing) return;
     if(!m_isReady || !panel){
