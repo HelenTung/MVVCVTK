@@ -1542,6 +1542,16 @@ void TestWindow::BuildSceneDock()
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
+        }else if(module=="Alignment" && action=="SetDeviationDisplay"){
+            // 对齐结果节点的“应用偏差色带”必须真正发送显示请求；通用兜底只填参数不执行。
+            // 参数默认 deviation="current"，处理器解析为当前偏差修订；回执 deviation 字段即实际结果。
+            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction(action,params,[module,action,objectId,params](const QString& status,const QJsonObject& result){
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()
+                         <<" deviation="<<result["deviation"].toString().toStdString()
+                         <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()
+                         <<" message="<<result["message"].toString().toStdString()<<'\n';});
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
             // 只填参数不发送会让分组在下次刷新时原样回来。
