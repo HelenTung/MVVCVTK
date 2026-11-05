@@ -12257,6 +12257,13 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
             .arg(shape).arg(observedRelease.value("isDragging").toBool()?1:0).arg(undoBefore).arg(undoAfter)
             .arg(undoAfter-undoBefore).arg(observedRelease.value("previewRevision").toString())
             .arg(observedGeometryText(observedRelease)));
+        const auto poseText=[](const std::array<double,9>& pose){
+            QStringList values;
+            for(double value:pose)values<<QString::number(value,'g',12);
+            return values.join(',');
+        };
+        note(QString("CAMERA %1 same=%2 before=%3 after=%4").arg(shape)
+            .arg(samePose(cameraBefore,cameraAfter)?1:0).arg(poseText(cameraBefore),poseText(cameraAfter)));
         if(!sawDragging)fail("drag-state-not-observed-"+shape);
         if(observedDuring.isEmpty())fail("geometry-not-updated-during-drag-"+shape);
         if(undoAfter-undoBefore!=1)fail(QString("submit-count-%1-delta-%2").arg(shape).arg(undoAfter-undoBefore));
