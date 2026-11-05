@@ -4,6 +4,7 @@
 #include "App/RenderBench.h"
 #include "App/SurfaceBench.h"
 #include "Support/PrototypePage.h"
+#include "Support/RenderWindowRebindProbe.h"
 #include "Host/VtkAppHostSession.h"
 #include "Support/BusinessStatistics.h"
 #include "Support/Version.h"
@@ -813,6 +814,9 @@ int main(int argc, char* argv[])
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-source-matrix", "真实数据 ROI 来源查询（手动/裁切后）与树文本取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"crop-check-matrix", "裁切勾选进入/取消/切换/重复/切页与圆柱两方向证据（测试钩子，参数为证据目录）", "dir"});
+    // C2 门禁：两个独立渲染窗口交替绑定，测切回首帧与体纹理重传；仅测试。
+    parser.addOption({"window-rebind-probe", "两个独立渲染窗口交替绑定的首帧/体纹理重传探针（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"window-rebind-probe-rounds", "窗口交替绑定轮数", "count", "5"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-layout", "ROI 页面布局矩阵截图（测试钩子，参数为证据目录）", "dir"});
@@ -859,6 +863,12 @@ int main(int argc, char* argv[])
     if (parser.isSet("test-data-root")) app.setProperty("testDataRoot", parser.value("test-data-root"));
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
+    // C2 硬门禁：独立渲染窗口绑定的首帧/体纹理不重传探针；不进入主工作台流程。
+    if (parser.isSet("window-rebind-probe")) {
+        bool roundsValid = false;
+        const int rounds = std::max(1, parser.value("window-rebind-probe-rounds").toInt(&roundsValid));
+        return Manual::RunRenderWindowRebindProbe(parser.value("window-rebind-probe"), rounds);
+    }
     // 性能普查需要现有 UI 响应探针记录超过 1 s 的事件循环停顿。
     if (parser.isSet("perf-sweep")) app.setProperty("measureUiResponsiveness", true);
     try {
