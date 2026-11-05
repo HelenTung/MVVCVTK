@@ -11995,7 +11995,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         const double scaleY=rh>0?static_cast<double>(view->height())/rh:1.0;
         return QPoint(qRound(display[0]*scaleX),qRound((rh-display[1])*scaleY));
     };
-    const auto dragInView=[&](QVTKOpenGLNativeWidget* view,const QPoint& from,const QPoint& to,int steps,const char* tag){
+    const auto dragInView=[&](QVTKOpenGLNativeWidget* view,const QPoint& from,const QPoint& to,int steps,const char* tag,
+        std::function<void(int,int)> onStep={}){
         if(!view){fail(QString("missing-view-%1").arg(QString::fromLatin1(tag)));return;}
         note(QString("DRAG %1 start=%2,%3 end=%4,%5 view=%6x%7").arg(QString::fromLatin1(tag))
             .arg(from.x()).arg(from.y()).arg(to.x()).arg(to.y()).arg(view->width()).arg(view->height()));
@@ -12007,6 +12008,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
             QApplication::sendEvent(view,&move);
             QCoreApplication::processEvents(QEventLoop::AllEvents,20);
             QThread::msleep(20);
+            if(onStep)onStep(step,steps);
         }
         QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,to);
         QCoreApplication::processEvents();
@@ -12126,6 +12128,25 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
         return edit->property("refId").toString()==ref;
     };
+    // 拖动验收状态钩子：只读 Roi 面板观测值，不动产品状态。
+    const auto observed=[&](){auto* panel=GetModule("Roi");return panel?panel->GetObservedState():QJsonObject{};};
+    const auto observedGeometryText=[&](const QJsonObject& state){
+        return QString::fromUtf8(QJsonDocument(state.value("draftGeometry").toObject()).toJson(QJsonDocument::Compact));
+    };
+    const auto cameraPose=[&](int viewIndex){
+        std::array<double,9> pose{};
+        auto* view=viewWidget(viewIndex);
+        if(!view||viewIndex<0||viewIndex>=static_cast<int>(m_views.size())||!m_views[viewIndex].window)return pose;
+        auto* renderer=m_views[viewIndex].window->GetRenderers()->GetFirstRenderer();
+        auto* camera=renderer?renderer->GetActiveCamera():nullptr;
+        if(!camera)return pose;
+        camera->GetPosition(&pose[0]);camera->GetFocalPoint(&pose[3]);camera->GetViewUp(&pose[6]);
+        return pose;
+    };
+    const auto samePose=[](const std::array<double,9>& first,const std::array<double,9>& second){
+        for(std::size_t i=0;i<first.size();++i)if(std::abs(first[i]-second[i])>1e-9)return false;
+        return true;
+    };
 
     navigate("mode-Roi","nav-Roi");
     pump(800);
@@ -12196,7 +12217,38 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(!view){fail("missing-3d-view-"+shape);return false;}
         const auto start=projectSourcePoint(*point,0);
         note(QString("POINT %1 start=%2,%3").arg(shape).arg(start.x()).arg(start.y()));
-        dragInView(view,start,start+QPoint(24,0),4,shape.toUtf8().constData());
+        const auto observedBefore=observed();
+        const int undoBefore=observedBefore.value("undoCount").toInt();
+        const auto cameraBefore=cameraPose(0);
+        QJsonObject observedDuring;
+        bool sawDragging=false;
+        dragInView(view,start,start+QPoint(24,0),4,shape.toUtf8().constData(),[&](int step,int steps){
+            if(step*2<steps)return;
+            const auto state=observed();
+            const auto geometry=state.value("draftGeometry").toObject();
+            if(state.value("isDragging").toBool())sawDragging=true;
+            if(geometry.isEmpty())return;
+            if(observedDuring.isEmpty() && geometry!=observedBefore.value("draftGeometry").toObject()){
+                observedDuring=state;
+                shot("control3d-"+shape+"-drag");
+                note(QString("DRAGSTATE %1 step=%2/%3 dragging=%4 undo=%5 preview=%6 geometry=%7")
+                    .arg(shape).arg(step).arg(steps).arg(state.value("isDragging").toBool()?1:0)
+                    .arg(state.value("undoCount").toInt()).arg(state.value("previewRevision").toString())
+                    .arg(observedGeometryText(state)));
+            }
+        });
+        pump(400);
+        const auto observedRelease=observed();
+        const auto cameraAfter=cameraPose(0);
+        const int undoAfter=observedRelease.value("undoCount").toInt();
+        note(QString("RELEASE %1 dragging=%2 undo=%3->%4 delta=%5 preview=%6 geometry=%7")
+            .arg(shape).arg(observedRelease.value("isDragging").toBool()?1:0).arg(undoBefore).arg(undoAfter)
+            .arg(undoAfter-undoBefore).arg(observedRelease.value("previewRevision").toString())
+            .arg(observedGeometryText(observedRelease)));
+        if(!sawDragging)fail("drag-state-not-observed-"+shape);
+        if(observedDuring.isEmpty())fail("geometry-not-updated-during-drag-"+shape);
+        if(undoAfter-undoBefore!=1)fail(QString("submit-count-%1-delta-%2").arg(shape).arg(undoAfter-undoBefore));
+        if(!samePose(cameraBefore,cameraAfter))fail("camera-changed-"+shape);
         clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
         clickWidget(findChild<QPushButton*>("roi-save-edit"));pump(3400);
         note("SAVE "+shape+" feedback="+GetFeedback());
@@ -12204,6 +12256,20 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(!updated){fail("updated-missing-"+shape);return false;}
         const auto after=updated->definition.nodes.front().primitive;
         if(!changed(primitive,after)){fail("geometry-unchanged-"+shape);return false;}
+        // 2D/3D 同源核验：同一 Host 草稿写入三张切片视图，投影位置至少有一个二维视图随拖动变化。
+        int changed2DViews=0;
+        if(const auto newPoint=controlPoint(after)){
+            for(int index=1;index<static_cast<int>(m_views.size());++index){
+                const auto before2D=projectSourcePoint(*point,index);
+                const auto after2D=projectSourcePoint(*newPoint,index);
+                const bool moved=before2D!=after2D;
+                if(moved)++changed2DViews;
+                note(QString("SLICE2D %1 view=%2 before=%3,%4 after=%5,%6 moved=%7")
+                    .arg(shape).arg(m_views[index].id).arg(before2D.x()).arg(before2D.y())
+                    .arg(after2D.x()).arg(after2D.y()).arg(moved?1:0));
+            }
+        }
+        if(changed2DViews==0)fail("2d-views-not-updated-"+shape);
         note(QString("PASS %1 %2 -> %3").arg(shape).arg(describe(primitive)).arg(describe(after)));
         shot("control3d-"+shape+"-after");
         return true;
