@@ -11794,6 +11794,21 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         note(QString("CROP WAIT name=%1 result=timeout").arg(label));
         return false;
     };
+    // 回到 Root：Keep/Remove 两方向分别从源路径验证，避免累计历史互相抵消。
+    const auto resetToRoot = [&]() {
+        if (panel) panel->SendAction("ResetPreview", QJsonObject{});
+        waitUntil([&]() {
+            const auto value = state();
+            QString root;
+            for (const auto& node : value["nodes"].toArray()) {
+                const auto object = node.toObject();
+                if (object["parentNodeId"].toString() == "0") root = object["nodeId"].toString();
+            }
+            return !root.isEmpty() && value["appliedHead"].toString() == root
+                && value["renderedHead"].toString() == root;
+        }, 120000);
+        pump(300);
+    };
     // 默认勾选 Box + KeepInside；进页不自动预览。
     if (!checked("crop-shape-Box")) click("crop-shape-Box");
     if (!checked("crop-keep-KeepInside")) click("crop-keep-KeepInside");
@@ -11832,6 +11847,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     }, 900000);
     dumpState();
     shot("remove-confirmed");
+    resetToRoot();
     mark("keep", "keep");
     click("crop-keep-KeepInside");
     waitPreview("keep", "Cylinder", 1);
@@ -11846,11 +11862,16 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     }, 900000);
     dumpState();
     shot("keep-confirmed");
-    // 增量：确认后切换保留方式，必须在上一次已应用节点上追加，不能清空已有结果。
+    // 增量：确认后换形状继续，必须在上一次已应用节点上追加，不能清空已有结果。
     mark("increment", "increment");
     const auto confirmedHead = state()["appliedHead"].toString();
-    click("crop-keep-RemoveInside");
-    waitPreview("increment", "Cylinder", 2);
+    if (auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"))) {
+        if (auto* radius = findChild<QLineEdit*>("crop-radius")) {
+            page->SetFieldText("crop-radius", QString::number(radius->text().toDouble() * 0.8, 'g', 8));
+        }
+    }
+    click("crop-shape-Sphere");
+    waitPreview("increment", "Sphere", 1);
     dumpState();
     {
         const auto value = state();
