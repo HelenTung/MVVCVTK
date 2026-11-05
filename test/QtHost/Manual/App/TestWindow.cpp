@@ -11782,6 +11782,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             .arg(name).arg(target->isChecked() ? 1 : 0).arg(target->isEnabled() ? 1 : 0));
         return true;
     };
+    int failures = 0;
     // 预览就绪：必须读到本次期望的形状/保留方式（避免 prune 后的过期状态提前放行），
     // 且历史与画面头一致、无进行中请求。
     const auto previewSettled = [&](const QString& shape, int removal) {
@@ -11796,6 +11797,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     };
     const auto waitPreview = [&](const QString& label, const QString& shape = QStringLiteral("Cylinder"), int removal = 1) {
         if (waitUntil([&]() { return previewSettled(shape, removal); }, 600000)) return true;
+        ++failures;
         note(QString("CROP WAIT name=%1 result=timeout").arg(label));
         return false;
     };
@@ -11844,12 +11846,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     shot("remove-inside");
     mark("remove-confirmed", "remove");
     if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
-    // FinishEditing 只表示确认开始；必须等 BuildResult 发布完成（保存 ROI 可用）再继续。
     // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
-    waitUntil([&]() {
+    if (!waitUntil([&]() {
         auto* save = findChild<QPushButton*>("crop-save-roi");
         return save && save->isEnabled();
-    }, 900000);
+    }, 900000)) ++failures;
     dumpState();
     shot("remove-confirmed");
     resetToRoot();
@@ -11861,10 +11862,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     mark("keep-confirmed", "keep");
     if (auto* build = findChild<QPushButton*>("crop-build")) build->click();
     // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
-    waitUntil([&]() {
+    if (!waitUntil([&]() {
         auto* save = findChild<QPushButton*>("crop-save-roi");
         return save && save->isEnabled();
-    }, 900000);
+    }, 900000)) ++failures;
     dumpState();
     shot("keep-confirmed");
     // 增量：确认后换形状继续，必须在上一次已应用节点上追加，不能清空已有结果。
@@ -11886,8 +11887,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             const auto object = node.toObject();
             if (object["nodeId"].toString() == head) parent = object["parentNodeId"].toString();
         }
+        const bool ok = parent == confirmedHead;
+        if (!ok) ++failures;
         note(QString("CROP CHECK name=increment previousHead=%1 head=%2 parentOfHead=%3 ok=%4")
-            .arg(confirmedHead, head, parent).arg(parent == confirmedHead ? 1 : 0));
+            .arg(confirmedHead, head, parent).arg(ok ? 1 : 0));
     }
     // A→B 切换：增量用例已切到 Sphere，先切 Cylinder 再切回 Sphere。
     mark("switch-cylinder", "switch");
@@ -11903,7 +11906,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         const auto shape = checkedShape();
         mark(QString("cancel-%1").arg(index + 1), "cancel");
         click("crop-shape-" + shape);
-        waitUntil([&]() { const auto value = state(); return !value["isActive"].toBool(); }, 120000);
+        if (!waitUntil([&]() { const auto value = state(); return !value["isActive"].toBool(); }, 120000)) {
+            ++failures;
+            note(QString("CROP WAIT name=cancel-%1 result=timeout").arg(index + 1));
+        }
         pump(300);
         dumpState();
         shot(QString("cancel-%1").arg(index + 1));
@@ -11921,7 +11927,8 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     navigate("mode-Roi", "nav-Crop");
     pump(700);
     dumpState();
-    note("CROP EXIT code=0");
+    note(QString("CROP FAILURES n=%1").arg(failures));
+    note(QString("CROP EXIT code=%1").arg(failures ? 1 : 0));
 }
 }
 
