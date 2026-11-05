@@ -12200,7 +12200,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
             typeInto("roi-brush-path",text);
         }
         const auto before=refSet();
-        clickWidget(findChild<QPushButton*>("roi-save"));pump(3000);
+        clickWidget(findChild<QPushButton*>("roi-save"));
+        // 真实体数据上的 ROI 提交可能超过固定 3 s；按新增 ROI 数量有界等待。
+        for(int wait=0;wait<300&&refSet().size()<=before.size();++wait)pump(200);
         note("CREATE "+shape+" feedback="+GetFeedback());
         for(const auto& roi:rois())if(!before.count(GetRefText(roi.revision)))return roi;
         fail("create-failed-"+shape);
@@ -12260,7 +12262,12 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         if(undoAfter-undoBefore!=1)fail(QString("submit-count-%1-delta-%2").arg(shape).arg(undoAfter-undoBefore));
         if(!samePose(cameraBefore,cameraAfter))fail("camera-changed-"+shape);
         clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
-        clickWidget(findChild<QPushButton*>("roi-save-edit"));pump(3400);
+        clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        for(int wait=0;wait<150;++wait){
+            pump(200);
+            const auto candidate=findRoiByEntity(entity);
+            if(candidate&&!candidate->definition.nodes.empty()&&changed(primitive,candidate->definition.nodes.front().primitive))break;
+        }
         note("SAVE "+shape+" feedback="+GetFeedback());
         const auto updated=findRoiByEntity(entity);
         if(!updated){fail("updated-missing-"+shape);return false;}
