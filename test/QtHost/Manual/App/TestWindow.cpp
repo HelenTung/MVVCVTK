@@ -2463,6 +2463,15 @@ void TestWindow::SendSurfacePreview()
         const auto state = session->GetRenderViewState({targetView.toStdString()});
         if (state) for (int axis = 0; axis < 3; ++axis) cursor[axis] = state->cursorWorld[axis];
     }
+    // 三平面预览：一次请求列出三个切片视图；单视图请求只更新该轴，不清其他轴。
+    QJsonArray targetViews;
+    for (const auto& view : GetRuntime().views) {
+        if (!view.id.startsWith(QStringLiteral("slice-"))) continue;
+        targetViews.append(view.id);
+        if (targetViews.size() == 3) break;
+    }
+    if (targetViews.isEmpty()) targetViews.append(targetView);
+    setProperty("surfaceContourExpectedPlanes", std::max(1, targetViews.size()));
     GetRuntime().surfaceContourViewId = targetView;
     for (int axis = 0; axis < 3; ++axis) GetRuntime().surfaceContourCursor[axis] = cursor[axis].toDouble();
     GetRuntime().surfaceContourCursorValid = true;
@@ -2476,9 +2485,18 @@ void TestWindow::SendSurfacePreview()
                 GetTestFeature("surface-determination"));
             if (!feature) { GetRuntime().surfaceContourPoll->stop(); return; }
             (void)feature->OnHostTick();
-            if (feature->GetHasContourPreview()) {
+            const int attached = static_cast<int>(feature->GetContourPreviewPlaneCount());
+            if (attached > 0) {
                 GetRuntime().surfacePreviewDisplayed = true;
                 UpdateSurfacePreviewRoiButton();
+            }
+            // 等待本次请求列出的轴全部挂接；已挂接的轴先显示，不阻塞 UI。
+            const int expected = std::max(1, property("surfaceContourExpectedPlanes").toInt());
+            if (attached >= expected) {
+                std::cout << "SURFACE_CONTOUR_VISIBLE ms="
+                          << GetRuntime().surfaceContourFrameClock.elapsed()
+                          << " planes=" << attached << std::endl;
+                GetRuntime().surfaceContourFramePending = false;
                 GetRuntime().surfaceContourPoll->stop();
                 return;
             }
@@ -2489,13 +2507,21 @@ void TestWindow::SendSurfacePreview()
     GetRuntime().surfaceContourPoll->start();
     QTimer::singleShot(2000, this, [this] {
         if (!GetRuntime().surfaceContourFramePending) return;
+        const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+            GetTestFeature("surface-determination"));
+        const int attached = feature ? static_cast<int>(feature->GetContourPreviewPlaneCount()) : 0;
+        const int expected = std::max(1, property("surfaceContourExpectedPlanes").toInt());
         std::cout << "SURFACE_CONTOUR_VISIBLE timeout ms="
-                  << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
+                  << GetRuntime().surfaceContourFrameClock.elapsed()
+                  << " attached=" << attached
+                  << " missing_count=" << std::max(0, expected - attached) << std::endl;
         GetRuntime().surfaceContourFramePending = false;
+        if (GetRuntime().surfaceContourPoll) GetRuntime().surfaceContourPoll->stop();
     });
     const auto actionId = surface->SendAction(QStringLiteral("ContourPreview"),
         {{QStringLiteral("iso"), iso}, {QStringLiteral("cursor"), cursor},
-         {QStringLiteral("planeRole"), planeRole}, {QStringLiteral("targetView"), targetView}},
+         {QStringLiteral("planeRole"), planeRole}, {QStringLiteral("targetView"), targetView},
+         {QStringLiteral("targetViews"), targetViews}},
         [this](const QString& status, const QJsonObject&) {
             std::cout << "SURFACE_CONTOUR status=" << status.toStdString() << '\n';
             GetRuntime().surfacePreviewBusy = false;

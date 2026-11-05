@@ -1259,22 +1259,24 @@ void TestContourPreviewLifecycle(Checks& checks)
         && !feature.GetPreviewSnapshot() && !feature.GetSurfaceSnapshot()
         && host.data->GetDataGraph().commitId == commit,
         "contour preview draws the current slice overlay only, without result, graph write, or 3D overlay");
-    // 切换平面：旧轮廓必须被替换，不得残留第二份 actor。
+    // 切换平面：只更新目标轴，其他轴保持；不再累积同一轴的旧轮廓。
     SurfaceContourPreviewRequest switchPlane = request;
     switchPlane.planeRole = HostRenderViewRole::FrontBackSlice;
     checks.Get(feature.SendRequest(switchPlane).status == SurfaceAdmissionStatus::Accepted
-        && WaitUntil(feature, [&] { return feature.GetHasContourPreview(); })
-        && host.views->sliceOverlay->overlays.size() == 1,
-        "switching contour plane replaces the previous plane instead of accumulating overlays");
-    // 同平面新轮廓失败时，上一位置的旧轮廓必须被清掉，不能继续显示过期位置。
+        && WaitUntil(feature, [&] {
+            return feature.GetContourPreviewPlaneCount() == 2
+                && host.views->sliceOverlay->overlays.size() == 2;
+        }),
+        "switching contour plane updates only the target axis and keeps the other plane");
+    // 同平面新轮廓失败时只清该轴，另外一轴继续显示。
     SurfaceContourPreviewRequest failedPlane = switchPlane;
     failedPlane.iso = 1.0e9;
     checks.Get(feature.SendRequest(failedPlane).status == SurfaceAdmissionStatus::Accepted
         && WaitUntil(feature, [&] {
-            return !feature.GetHasContourPreview()
-                && host.views->sliceOverlay->overlays.empty();
+            return feature.GetContourPreviewPlaneCount() == 1
+                && host.views->sliceOverlay->overlays.size() == 1;
         }),
-        "failed same-plane contour update clears the stale contour");
+        "failed same-plane contour update clears only the stale axis");
     SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
     checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
         && host.views->sliceOverlay->overlays.empty(),
@@ -1377,6 +1379,36 @@ void TestContourPlaneSwitchOnlyOne(Checks& checks)
             "consecutive contour plane switches keep exactly one overlay");
     }
     checks.Get(feature.DetachHost(), "plane switch fixture detaches");
+}
+
+void TestContourThreePlanes(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "three-plane fixture attaches");
+    SurfaceContourPreviewRequest request;
+    request.source = host.data->GetPrimaryImage()->data->self;
+    request.iso = 500.0;
+    request.cursorWorld = { 15.5, 15.5, 15.5 };
+    request.targetViews.viewIds = { "slice-top-down", "slice-front-back", "slice-left-right" };
+    checks.Get(feature.SendRequest(request).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(feature, [&] {
+            return feature.GetContourPreviewPlaneCount() == 3
+                && host.views->sliceOverlay->overlays.size() == 3;
+        }),
+        "three-plane contour attaches one overlay per slice axis");
+    // 单轴更新（只列一个 viewId）不得清除其他两轴。
+    SurfaceContourPreviewRequest single = request;
+    single.targetViews.viewIds = { "slice-top-down" };
+    checks.Get(feature.SendRequest(single).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(feature, [&] { return feature.GetContourPreviewPlaneCount() == 3; }),
+        "single-axis update keeps the other two planes attached");
+    SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
+    checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
+        && feature.GetContourPreviewPlaneCount() == 0
+        && host.views->sliceOverlay->overlays.empty(),
+        "clear preview removes all three planes");
+    checks.Get(feature.DetachHost(), "three-plane fixture detaches");
 }
 
 void TestContourLatency(Checks& checks)
@@ -1826,6 +1858,7 @@ int GetSurfaceLifecycleFailCount()
     TestContourAsyncSafety(checks);
     TestContourPendingVisibility(checks);
     TestContourPlaneSwitchOnlyOne(checks);
+    TestContourThreePlanes(checks);
     TestContourVisibilityPriority(checks);
     TestFormalPublicationClearsContour(checks);
     TestPreviewClearDuringFormalBusy(checks);
