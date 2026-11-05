@@ -17,6 +17,7 @@
 #include <QVector>
 #include <condition_variable>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -46,6 +47,17 @@ class InputIdentityLabel;
 class PrototypePage;
 class TransferEditor;
 class TestWindow final : public QMainWindow {
+    struct View { QString id; QVTKOpenGLNativeWidget* widget; vtkSmartPointer<vtkGenericOpenGLRenderWindow> window; QWidget* frame; };
+    // 每个数据集一份运行时；当前只有一份，阶段 2 由 DatasetSessionManager 持有并切换活动指针。
+    struct SessionRuntime {
+        TestSession runtime;
+        TestWorkflow workflow;
+        TestRecordWriter records;
+        HostFieldSync hostSync;
+        QtHostPump pump;
+        std::vector<View> views;
+    };
+    SessionRuntime& GetRuntime() const { return *m_activeRuntime; }
 public:
     explicit TestWindow(std::uint64_t budgetMiB = 0);
     ~TestWindow() override;
@@ -55,10 +67,10 @@ public:
     void ShowPage(const QString& pageId);
     // 当前可见页对应的后端模块；报告页没有模块。
     ModulePanel* ActivePanel() const;
-    TestRecordWriter& GetRecords() { return m_records; }
-    TestWorkflow& GetWorkflow() { return m_workflow; }
-    std::shared_ptr<VtkAppHostSession> GetSession() const { return m_runtime.GetSession(); }
-    std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const { return m_runtime.GetTestFeature(id); }
+    TestRecordWriter& GetRecords() { return GetRuntime().records; }
+    TestWorkflow& GetWorkflow() { return GetRuntime().workflow; }
+    std::shared_ptr<VtkAppHostSession> GetSession() const { return GetRuntime().runtime.GetSession(); }
+    std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const { return GetRuntime().runtime.GetTestFeature(id); }
     bool GetIsReady() const { return m_isReady; }
     QString GetFailure() const { return m_failure; }
     QString GetLogPath() const { return m_log.fileName(); }
@@ -157,8 +169,8 @@ public:
     // 测试钩子：向所有可见分隔条发送真实鼠标拖动事件（非 setSizes）。
     void DragViewSplitters();
     QString GetLayoutPath() const;
-    std::uint64_t GetUpdateCount() const { return m_pump.GetUpdateCount(); }
-    std::uint64_t GetRenderCount() const { return m_pump.GetRenderCount(); }
+    std::uint64_t GetUpdateCount() const { return GetRuntime().pump.GetUpdateCount(); }
+    std::uint64_t GetRenderCount() const { return GetRuntime().pump.GetRenderCount(); }
     QJsonObject GetDiagnostics() const;
     void SetSynchronousSpan(const QString& phase,qint64 ns);
     // 测试钩子：固定参数停靠面板宽度，用于窄面板布局取证。
@@ -245,15 +257,9 @@ private:
         QMenu* menu = nullptr;
         QActionGroup* group = nullptr;
     };
-    struct View { QString id; QVTKOpenGLNativeWidget* widget; vtkSmartPointer<vtkGenericOpenGLRenderWindow> window; QWidget* frame; };
-    TestSession m_runtime;
+    // 当前活动数据集运行时；阶段 2 由管理器按 key 持有多份并切换活动指针。
     DatasetSessionManager m_sessionManager;
-    TestWorkflow m_workflow;
-    TestRecordWriter m_records;
-    // 统一联动刷新口：一次快照/一次签名，按页面映射回填 Host 原始值。
-    HostFieldSync m_hostSync;
-    QtHostPump m_pump;
-    std::vector<View> m_views;
+    std::unique_ptr<SessionRuntime> m_activeRuntime = std::make_unique<SessionRuntime>();
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
     bool m_dragCapture = false;
     std::vector<qint64> m_dragFrames;
