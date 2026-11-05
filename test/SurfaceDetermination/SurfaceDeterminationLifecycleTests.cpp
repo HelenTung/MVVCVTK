@@ -1766,9 +1766,11 @@ void TestBusinessInputLifecycle(Checks &checks)
 } // namespace
 
 int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double iso,
-                                std::size_t expectedPoints,std::size_t expectedTriangles)
+                                std::size_t expectedPoints,std::size_t expectedTriangles,
+                                std::uint64_t timeoutMs)
 {
     Checks checks;
+    if(timeoutMs==0) return 1;
     if(nx<2||ny<2||nz<2||std::size_t(nx)>SIZE_MAX/std::size_t(ny)
         ||std::size_t(nx)*ny>SIZE_MAX/std::size_t(nz)/sizeof(float)) return 1;
     auto image=vtkSmartPointer<vtkImageData>::New();
@@ -1788,7 +1790,9 @@ int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double is
     int completed=0;SurfaceDeterminationResult terminal;
     const auto admission=feature.SendRequest(request,[&](auto result){terminal=std::move(result);++completed;});
     checks.Get(admission.status==SurfaceAdmissionStatus::Accepted,"real Surface request accepted");
-    checks.Get(WaitUntil(feature,[&]{return completed==1;}),"real Surface request completes once");
+    checks.Get(WaitUntilFor(feature,[&]{return completed==1;},
+        std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(timeoutMs))),
+        "real Surface request completes once");
     const auto snapshot=feature.GetSurfaceSnapshot();
     checks.Get(terminal.status==SurfaceResultStatus::Succeeded&&snapshot&&snapshot->points&&snapshot->triangleIndices
         &&snapshot->points->size()==expectedPoints&&snapshot->triangleIndices->size()/3==expectedTriangles,

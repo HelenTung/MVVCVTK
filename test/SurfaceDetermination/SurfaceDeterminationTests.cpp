@@ -57,10 +57,13 @@ int main(int argc, char* argv[])
         try { return GetSurfaceHistogramSessionResult(argc,argv); }
         catch (const std::exception& error) { std::cerr<<error.what()<<'\n'; return 1; }
     }
-    if(argc==9&&std::string_view(argv[1])=="--real-entry") {
+    if((argc==9||argc==10)&&std::string_view(argv[1])=="--real-entry") {
         try {
+            // 第 10 个参数为可选等待期限（ms）；缺省保持原 8s 行为。
+            const auto timeoutMs=argc==10?std::stoull(argv[9]):std::uint64_t{8000};
             return GetSurfaceRealInputFailCount(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),
-                std::stoi(argv[5]),std::stod(argv[6]),std::stoull(argv[7]),std::stoull(argv[8]))?1:0;
+                std::stoi(argv[5]),std::stod(argv[6]),std::stoull(argv[7]),std::stoull(argv[8]),
+                timeoutMs)?1:0;
         } catch(const std::exception& error) {std::cerr<<error.what()<<'\n';return 2;}
     }
     // 对外部原始体按生产步长提取的 128^3 float32 样本运行同一算法，
