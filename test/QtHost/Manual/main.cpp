@@ -815,6 +815,7 @@ int main(int argc, char* argv[])
     parser.addOption({"crop-check-matrix", "裁切勾选进入/取消/切换/重复/切页与圆柱两方向证据（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"roi-control3d", "ROI 三维控制点逐形状真实拖动验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-layout", "ROI 页面布局矩阵截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-tiers-shots", "ROI 三档逐模式截图与切档自动切换/HalfSpace 隐藏证据（测试钩子）", "dir"});
     parser.addOption({"roi-params-shots", "ROI 每个模式连同参数区一起截图（测试钩子）", "dir"});
@@ -915,6 +916,7 @@ int main(int argc, char* argv[])
         const auto cropCheckMatrix = parser.value("crop-check-matrix");
         const auto roiColorStates = parser.value("roi-color-states");
         const auto roiEditOp = parser.value("roi-editop");
+        const auto roiControl3D = parser.value("roi-control3d");
         const auto roiLayout = parser.value("roi-layout");
         const auto roiTiersShots = parser.value("roi-tiers-shots");
         const auto roiParamsShots = parser.value("roi-params-shots");
@@ -990,7 +992,7 @@ int main(int argc, char* argv[])
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
@@ -999,7 +1001,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceInteractBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiControl3D.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceInteractBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty()) {
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -1021,6 +1023,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!roiShapeResolution.isEmpty()) window.RunRoiShapeResolution(roiShapeResolution);
                         else if (!syncProbe.isEmpty()) window.RunSyncProbe(syncProbe);
                         else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
+                        else if (!roiControl3D.isEmpty()) window.RunRoiControl3D(roiControl3D);
                         else if (!partBatches.isEmpty()) window.RunPartBatches(partBatches);
                         else if (!occlusionEvidence.isEmpty()) window.RunOcclusionEvidence(occlusionEvidence);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
@@ -1037,7 +1040,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!layoutProbe.isEmpty()) window.ProbeCropLayout(layoutProbe);
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
                         std::cout << "CHAIN_DONE_WAIT" << '\n';
-                        QCoreApplication::quit();
+                        QCoreApplication::exit(roiControl3D.isEmpty() ? 0 : window.GetAutomationExitCode());
                     }
                     return;
                 }
@@ -1077,6 +1080,9 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     } else if (interact.startsWith("roi-shape-")) {
                         const auto shape = interact.mid(QString("roi-shape-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-shape-" + shape)) button->click();
+                    } else if (interact.startsWith("crop-keep-")) {
+                        // 测试钩子：只点击裁切页已有的保留方式按钮，不绕过业务动作。
+                        if (auto* button = window.findChild<QAbstractButton*>(interact)) button->click();
                     } else if (interact.startsWith("roi-tab-")) {
                         const auto mode = interact.mid(QString("roi-tab-").size());
                         if (auto* button = window.findChild<QAbstractButton*>("roi-task-" + mode)) button->click();

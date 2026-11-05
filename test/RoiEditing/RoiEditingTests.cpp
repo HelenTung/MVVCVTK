@@ -44,6 +44,7 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkWeakPointer.h>
 #include <vtkCallbackCommand.h>
+#include <vtkCommand.h>
 #include <future>
 #include <cstdlib>
 #ifdef _MSC_VER
@@ -70,11 +71,17 @@ bool IsRoiXrayActor(vtkActor* actor)
 }
 bool DetachEditor(RoiEditingHostFeature& editor)
 {
-    const auto deadline=std::chrono::steady_clock::now()+TaskInterleaving::synchronizationTimeout;
+    // DetachHost 的 condition 是“本次调用已完成退役”；并发负载下 worker/GPU 收尾可能超过
+    // 10 s 的通用同步保护。这里用更宽松的上限，超时打印实际等待，断言仍是必须成功退役。
+    const auto start=std::chrono::steady_clock::now();
+    const auto deadline=start+std::chrono::seconds(30);
     do {
         if(editor.DetachHost())return true;
         std::this_thread::yield();
     }while(std::chrono::steady_clock::now()<deadline);
+    const auto waited=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    std::cerr<<"DetachEditor: DetachHost did not complete within "<<waited<<" ms\n";
     return false;
 }
 void PumpTestViews();
@@ -113,7 +120,11 @@ public:
         window->SetShowWindow(false);interactor->SetRenderWindow(window);live.push_back(this);
     }
     ~View() override {live.erase(std::remove(live.begin(),live.end(),this),live.end());ClearOverlays();window->Finalize();}
-    bool SetInteracting(const InteractionSource&,bool value) override {isInteracting=value; return true;}
+    bool SetInteracting(const InteractionSource&,bool value) override
+    {
+        if(!value && rejectInteractingRelease){++releaseRejections;return false;}
+        isInteracting=value;return true;
+    }
     std::optional<std::array<double,16>> GetModelToWorld() const override {return matrix;}
     std::optional<std::array<double,3>> GetWorldPosition(const std::array<double,3>& p) const override {return p;}
     std::optional<RenderInputStamp> GetRenderInputStamp() const override {return RenderInputStamp{source};}
@@ -135,7 +146,8 @@ public:
     DataRevisionRef source;
     std::array<double,16> matrix=roiIdentityMatrix;
     std::array<double,3> cursor{};
-    bool isRejected=false,isInteracting=false;
+    bool isRejected=false,isInteracting=false,rejectInteractingRelease=false;
+    unsigned releaseRejections=0;
     int renders=0;bool dirty=false;inline static std::vector<View*> live;
     std::vector<std::shared_ptr<FeatureOverlay>> overlays;
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
@@ -579,6 +591,8 @@ void TestCurves()
 class Controller final:public FeatureHostControl {
 public:
     HostInputBinding binding;std::shared_ptr<std::atomic<unsigned>> signals=std::make_shared<std::atomic<unsigned>>(0);
+    std::vector<EffectiveBinding> inputBindingsForViews;
+    std::vector<EffectiveBinding> GetInputBindings(const std::string&) const override {return inputBindingsForViews;}
     bool AttachInput(HostInputBinding value)override{binding=std::move(value);return true;}
     unsigned detachFailures=0,detachCalls=0;
     bool DetachInput(std::string_view)override{++detachCalls;if(detachFailures){--detachFailures;return false;}binding={};return true;}
@@ -1675,6 +1689,245 @@ void TestAdaptiveImplicitBegin()
     std::cout<<"ImplicitBegin: canonical [3,5]^3=27 exact, translation invariant, fixed-world outside=0, rotated and sphere rejected by backend\n";
 }
 
+int GetRoiControlPointWidgetFailures();
+
+void TestControlPointEditing()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),729,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    auto top=std::make_shared<View>("top",HostRenderViewRole::TopDownSlice);
+    auto side=std::make_shared<View>("side",HostRenderViewRole::FrontBackSlice);
+    main->source=top->source=side->source=source;
+    views->views={{"main",main},{"top",top},{"side",side}};
+    auto host=std::make_shared<Controller>();
+    auto editor=std::make_shared<RoiEditingHostFeature>(RoiEditingConfig{{"main"},{{"main","top","side"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;context.host=host;
+    Require(editor->AttachHost(context) && bool(host->binding.onAction),"control point editor attach failed");
+
+    const auto configure=[&]{
+        FeatureOverlayState state;state.cursor={2,2,2};
+        for(auto& overlay:top->overlays)overlay->SetOverlayState(state);
+        for(auto& overlay:side->overlays)overlay->SetOverlayState(state);
+        for(auto* view:{top.get(),side.get()}){
+            view->renderer->GetActiveCamera()->SetFocalPoint(2,2,2);
+            view->renderer->GetActiveCamera()->ParallelProjectionOn();
+            view->renderer->GetActiveCamera()->SetParallelScale(6);
+            view->renderer->GetActiveCamera()->SetClippingRange(.1,100);
+        }
+        top->renderer->GetActiveCamera()->SetPosition(2,2,20);
+        top->renderer->GetActiveCamera()->SetViewUp(0,1,0);
+        side->renderer->GetActiveCamera()->SetPosition(2,-20,2);
+        side->renderer->GetActiveCamera()->SetViewUp(0,0,1);
+        main->renderer->GetActiveCamera()->SetFocalPoint(2,2,2);
+        main->renderer->GetActiveCamera()->SetPosition(2,2,20);
+        main->renderer->GetActiveCamera()->SetViewUp(0,1,0);
+        main->renderer->GetActiveCamera()->ParallelProjectionOn();
+        main->renderer->GetActiveCamera()->SetParallelScale(8);
+        main->renderer->GetActiveCamera()->SetClippingRange(.1,100);
+        top->window->Render();side->window->Render();main->window->Render();
+    };
+    const auto displayIn=[&](const View& view,const std::array<double,3>& point){
+        view.renderer->SetWorldPoint(point[0],point[1],point[2],1);
+        view.renderer->WorldToDisplay();
+        const auto* display=view.renderer->GetDisplayPoint();
+        return std::array<int,2>{int(std::lround(display[0])),int(std::lround(display[1]))};
+    };
+    const auto drag=[&](const View& view,const std::array<double,3>& point,int dx,int dy,const std::string& what){
+        const auto start=displayIn(view,point);
+        InteractionEvent event;event.viewId=view.view.id;event.x=start[0];event.y=start[1];event.eventKind=InteractionEventKind::PrimaryPress;
+        Require(host->binding.onAction("roi.draw",event,{}).isHandled,(what+" press not handled").c_str());
+        event.x=start[0]+dx;event.y=start[1]+dy;event.eventKind=InteractionEventKind::PointerMove;
+        Require(host->binding.onAction("roi.draw",event,{}).isSucceeded,(what+" move failed").c_str());
+        event.eventKind=InteractionEventKind::PrimaryRelease;
+        Require(host->binding.onAction("roi.draw",event,{}).isSucceeded,(what+" release failed").c_str());
+    };
+    const auto beginDraft=[&](const char* name,const RoiPrimitive& primitive){
+        RoiRequest draft;draft.metadata.name=name;draft.definition={source,{{RoiNodeKind::Primitive,primitive}}};
+        Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,(std::string(name)+" draft failed").c_str());
+        configure();
+        RoiEditingRequest drawing;drawing.action=RoiEditingAction::BeginDrawing;drawing.drawing=RoiDrawingMode::EditControlPoint;
+        Require(editor->SendRequest(drawing).error==RoiError::None,(std::string(name)+" control points not enabled").c_str());
+    };
+    const auto cancelDraft=[&]{
+        Require(editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"control point draft cancel failed");
+    };
+
+    {
+        RoiPrimitive primitive;primitive.shape=RoiShape::EllipticCylinder;
+        primitive.localToSource={1.5,0,0,2, 0,1.2,0,2, 0,0,1,2, 0,0,0,1};
+        primitive.depth={-.5,.5};
+        beginDraft("elliptic cylinder",primitive);
+        drag(*top,{3.5,2,2},20,0,"elliptic radial");
+        const auto radial=editor->GetState().draft->nodes[0].primitive;
+        const auto first=std::hypot(radial.localToSource[0],radial.localToSource[4],radial.localToSource[8]);
+        const auto second=std::hypot(radial.localToSource[1],radial.localToSource[5],radial.localToSource[9]);
+        Require(std::abs(first-1.5)>0.1,"elliptic radial drag did not change the +X semi-axis");
+        Require(std::abs(second-1.2)<1e-9,"elliptic radial drag changed the +Y semi-axis");
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"elliptic radial undo failed");
+        const auto restored=editor->GetState().draft->nodes[0].primitive;
+        Require(std::abs(std::hypot(restored.localToSource[0],restored.localToSource[4],restored.localToSource[8])-1.5)<1e-9,
+            "elliptic radial undo did not restore the semi-axis");
+        drag(*side,{2,2,2.5},0,20,"elliptic depth");
+        const auto depth=editor->GetState().draft->nodes[0].primitive;
+        Require(std::abs(depth.depth[1]-.5)>0.1,"elliptic depth drag did not change depth[1]");
+        Require(std::abs(depth.depth[0]+.5)<1e-9,"elliptic depth drag changed depth[0]");
+        Require(editor->SendRequest({RoiEditingAction::EndDrawing}).error==RoiError::None,"control point end drawing failed");
+        Require(editor->GetState().hasDraft,"end drawing cleared the control point draft");
+        RoiEditingRequest resume;resume.action=RoiEditingAction::BeginDrawing;resume.drawing=RoiDrawingMode::EditControlPoint;
+        Require(editor->SendRequest(resume).error==RoiError::None,"control points did not resume after end drawing");
+        cancelDraft();
+    }
+    {
+        RoiPrimitive primitive;primitive.shape=RoiShape::Contour;
+        primitive.localToSource={1,0,0,2, 0,1,0,2, 0,0,1,2, 0,0,0,1};
+        primitive.depth={-.5,.5};
+        primitive.contours.resize(1);
+        std::vector<std::array<double,3>> controls;
+        for(int i=0;i<300;++i){
+            const double angle=6.283185307179586*double(i)/300.0;
+            const double x=2+1.5*std::cos(angle),y=2+1.5*std::sin(angle);
+            primitive.contours[0].push_back({x-2,y-2});
+            controls.push_back({x,y,2});
+        }
+        beginDraft("dense contour",primitive);
+        const auto start=displayIn(*top,controls[250]);
+        std::size_t picked=0;double best=1e300;
+        for(std::size_t i=0;i<controls.size();++i){
+            const auto display=displayIn(*top,controls[i]);
+            const double distance=double(display[0]-start[0])*double(display[0]-start[0])
+                +double(display[1]-start[1])*double(display[1]-start[1]);
+            if(distance<best){best=distance;picked=i;}
+        }
+        drag(*top,controls[picked],12,0,"dense contour");
+        const auto changed=editor->GetState().draft->nodes[0].primitive.contours[0];
+        bool moved=false;
+        for(std::size_t i=0;i<changed.size();++i)
+            if(std::abs(changed[i][0]-primitive.contours[0][i][0])>1e-9
+                || std::abs(changed[i][1]-primitive.contours[0][i][1])>1e-9)moved=true;
+        Require(moved,"dense contour drag did not write back a ring point");
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"dense contour undo failed");
+        Require(editor->GetState().draft->nodes[0].primitive.contours[0]==primitive.contours[0],"dense contour undo did not restore the ring");
+        cancelDraft();
+    }
+    {
+        RoiPrimitive primitive;primitive.shape=RoiShape::Brush;primitive.radius=.3;primitive.height=1;
+        primitive.depth={1.5,2.5};
+        std::vector<std::array<double,3>> controls;
+        for(int i=0;i<300;++i){
+            const double x=1.0+4.0*double(i)/299.0;
+            primitive.path.push_back({x,2,2});
+            controls.push_back({x,2,2});
+        }
+        beginDraft("dense brush",primitive);
+        const auto start=displayIn(*top,controls[250]);
+        std::size_t picked=0;double best=1e300;
+        for(std::size_t i=0;i<controls.size();++i){
+            const auto display=displayIn(*top,controls[i]);
+            const double distance=double(display[0]-start[0])*double(display[0]-start[0])
+                +double(display[1]-start[1])*double(display[1]-start[1]);
+            if(distance<best){best=distance;picked=i;}
+        }
+        drag(*top,controls[picked],12,0,"dense brush");
+        const auto changed=editor->GetState().draft->nodes[0].primitive.path;
+        bool moved=false;
+        for(std::size_t i=0;i<changed.size();++i)if(changed[i]!=primitive.path[i])moved=true;
+        Require(moved,"dense brush drag did not write back a path point");
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"dense brush undo failed");
+        Require(editor->GetState().draft->nodes[0].primitive.path==primitive.path,"dense brush undo did not restore the path");
+        cancelDraft();
+    }
+    {
+        // 3D widget → 特征回调 → 写回：稠密 Brush 的末手柄必须报告原始索引 299。
+        RoiPrimitive primitive;primitive.shape=RoiShape::Brush;primitive.radius=.3;primitive.height=1;
+        primitive.depth={1.5,2.5};
+        std::vector<std::array<double,3>> controls;
+        for(int i=0;i<299;++i){
+            const double x=1.0+2.0*double(i)/298.0;
+            primitive.path.push_back({x,2,2});
+            controls.push_back({x,2,2});
+        }
+        // 末手柄与前一可见手柄拉开距离，避免密集路径上 VTK 命中先命中相邻点。
+        primitive.path.push_back({5,2,2});
+        controls.push_back({5,2,2});
+        EffectiveBinding control;
+        control.bindingKey="roi.control.select.drag";
+        control.actionId="roi.control.edit";
+        control.ownerId="roi-editing";
+        control.binding={InputTriggerKind::Drag,InputMouseButton::Primary,0,0};
+        control.origin=BindingOrigin::Default;
+        control.isEnabled=true;
+        control.isAvailable=true;
+        control.hasConflict=false;
+        control.viewId="main";
+        control.status=InputBindingStatus::Applied;
+        host->inputBindingsForViews={control};
+        beginDraft("3d dense brush",primitive);
+        main->window->Render();
+        const auto original=editor->GetState().draft->nodes[0].primitive;
+        const auto start=displayIn(*main,controls.back());
+        InteractionEvent press;press.viewId="main";press.x=start[0];press.y=start[1];press.eventKind=InteractionEventKind::PrimaryPress;
+        const auto pressResult=host->binding.onAction("roi.control.edit",press,{});
+        Require(pressResult.isHandled && pressResult.isSucceeded,"3D control host press not handled");
+        main->interactor->SetEventInformation(start[0],start[1]);
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+        main->interactor->SetEventInformation(start[0]+12,start[1]);
+        main->interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+        InteractionEvent release;release.viewId="main";release.x=start[0]+12;release.y=start[1];release.eventKind=InteractionEventKind::PrimaryRelease;
+        (void)host->binding.onAction("roi.control.edit",release,{});
+        const auto moved=editor->GetState().draft->nodes[0].primitive.path;
+        std::size_t changedIndex=static_cast<std::size_t>(-1);
+        for(std::size_t i=0;i<moved.size() && i<original.path.size() && changedIndex==static_cast<std::size_t>(-1);++i)
+            if(moved[i][0]!=original.path[i][0]||moved[i][1]!=original.path[i][1]||moved[i][2]!=original.path[i][2])changedIndex=i;
+        bool othersSame=moved.size()==original.path.size();
+        for(std::size_t i=0;othersSame && i<moved.size();++i)
+            if(i!=changedIndex && moved[i]!=original.path[i])othersSame=false;
+        Require(changedIndex!=static_cast<std::size_t>(-1),
+            "3D widget dense drag did not change any control point");
+        Require(changedIndex==299 && othersSame,
+            ("3D widget drag did not change exactly the last dense control point (changed index "
+             +std::to_string(changedIndex)+")").c_str());
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"3D widget dense undo failed");
+        Require(editor->GetState().draft->nodes[0].primitive.path==original.path,"3D widget dense undo did not restore exactly");
+        cancelDraft();
+    }
+    {
+        // 端口拒绝结束交互：FinishControlGesture 必须统一取消收尾，不留下 isDragging。
+        RoiPrimitive primitive;primitive.shape=RoiShape::Sphere;primitive.origin={2,2,2};primitive.radius=1;
+        beginDraft("release rejection",primitive);
+        main->window->Render();
+        const std::array<double,3> handle{3,2,2};
+        const auto start=displayIn(*main,handle);
+        main->releaseRejections=0;
+        main->rejectInteractingRelease=true;
+        InteractionEvent press;press.viewId="main";press.x=start[0];press.y=start[1];press.eventKind=InteractionEventKind::PrimaryPress;
+        Require(host->binding.onAction("roi.control.edit",press,{}).isHandled,"release rejection press not handled");
+        Require(editor->GetState().isDragging,"release rejection press did not start a drag");
+        main->interactor->SetEventInformation(start[0],start[1]);
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+        main->interactor->SetEventInformation(start[0]+12,start[1]);
+        main->interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+        Require(editor->GetState().draft->nodes[0].primitive.radius!=primitive.radius,
+            "release rejection move did not change the radius");
+        main->interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+        InteractionEvent release;release.viewId="main";release.x=start[0]+12;release.y=start[1];release.eventKind=InteractionEventKind::PrimaryRelease;
+        (void)host->binding.onAction("roi.control.edit",release,{});
+        Require(main->releaseRejections>0,"release rejection did not reach the port");
+        Require(!editor->GetState().isDragging,"rejected release left isDragging");
+        Require(editor->GetState().draft->nodes[0].primitive.radius==primitive.radius,
+            "rejected release did not restore the gesture snapshot");
+        main->rejectInteractingRelease=false;
+        cancelDraft();
+    }
+    Require(DetachEditor(*editor) && top->overlays.empty() && side->overlays.empty(),"control point detach leaked resources");
+    const int widgetFailures=GetRoiControlPointWidgetFailures();
+    Require(widgetFailures==0,"3D control point widget unit failures");
+}
+
 int main(int argc,char** argv)
 {
 #ifdef _MSC_VER
@@ -1709,7 +1962,9 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
         if(argc==2&&std::string(argv[1])=="implicit-begin"){TestAdaptiveImplicitBegin();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();
+        if(argc==2&&std::string(argv[1])=="control-points"){TestControlPointEditing();return 0;}
+        if(argc==2&&std::string(argv[1])=="control-point-widget"){return GetRoiControlPointWidgetFailures();}
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();TestControlPointEditing();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

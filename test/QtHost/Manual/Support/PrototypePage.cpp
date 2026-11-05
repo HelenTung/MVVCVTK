@@ -2287,9 +2287,9 @@ bool PrototypePage::RoiModeVisible(const QString& fieldId, const QString& value,
     }
     if (fieldId == "roi-tool") {
         if (value == "EditControlPoint")
-            // 控制点编辑按实际对象判断；椭圆柱/掩膜引用没有控制点，未选目标也不显示。
+            // 控制点编辑按实际对象判断；掩膜引用没有控制点，未选目标也不显示。
             return hasObject && !objectShape.isEmpty()
-                && objectShape != "EllipticCylinder" && objectShape != "MaskReference";
+                && objectShape != "MaskReference";
         if (value == "PickSeed") {
             const auto family = m_values.value("roi-family").toString();
             return family == "threshold" || family == "grow"

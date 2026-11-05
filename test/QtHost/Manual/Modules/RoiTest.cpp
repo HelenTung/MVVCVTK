@@ -477,6 +477,9 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             {"referenceBindingRevision",reference?QString::number(reference->bindingRevision):QString()},
             {"displayFailures",displayFailures},{"regions",regions},{"hasDraft",state.hasDraft},{"isVisible",state.isVisible},{"isDragging",state.isDragging},
             {"isComputing",state.isComputing},{"isSaving",state.isSaving},{"undoCount",int(state.undoCount)},{"redoCount",int(state.redoCount)},{"displayError",int(state.displayError)},{"displayStatus",int(state.displayStatus)},{"previewAccuracy","复杂区域为源体素边界近似预览"},
+            // 测试观测：拖动中/松手后的草稿几何与预览修订，供 3D 控制点验收断言。
+            {"previewRevision",QString::number(state.previewRevision)},
+            {"draftGeometry",state.tool?RoiGeometryParameters(*state.tool):QJsonObject{}},
             {"source",state.draft?GetRefText(state.draft->source):roi?GetRefText(roi->definition.source):QString()},
             {"isRoiCurrent",input && roi && roi->definition.source==input->dataRevision},
             {"committedRoi",state.committedRoi?GetRefText(*state.committedRoi):QString()},{"draftParametersChanged",dirty}});
