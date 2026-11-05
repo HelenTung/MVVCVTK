@@ -10,6 +10,8 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QString>
+#include <QElapsedTimer>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -71,6 +73,13 @@ public:
     std::uint64_t surfacePreviewRequestId = 0;
     int surfacePreviewSendCount = 0;
     QTimer* surfacePreviewDebounce = nullptr;
+    // 当前预览平面：只保留一个切片的轮廓；平面/位置变化时丢弃旧轮廓并重算。
+    QString surfaceContourViewId;
+    std::array<double, 3> surfaceContourCursor{ 0.0, 0.0, 0.0 };
+    bool surfaceContourCursorValid = false;
+    // 预览请求→首帧可见的端到端计时（仅测试取证）。
+    bool surfaceContourFramePending = false;
+    QElapsedTimer surfaceContourFrameClock;
     QString lastSurfaceDefaultMesh;
     bool surfaceDefaultApplying = false;
     QString cropInputRevision;
