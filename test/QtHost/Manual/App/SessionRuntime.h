@@ -7,6 +7,7 @@
 #include "Support/TestRecordWriter.h"
 #include "Support/HostFieldSync.h"
 
+#include <QHash>
 #include <QString>
 #include <vector>
 
@@ -15,8 +16,11 @@
 
 class QVTKOpenGLNativeWidget;
 class QWidget;
+class QStackedWidget;
 
 namespace Manual {
+class ModulePanel;
+class PrototypePage;
 // 视图槽由 TestWindow 拥有（QVTK 控件与布局 frame 只有一套）；window 每运行时一份。
 struct ViewSlot final {
     QString id;
@@ -42,5 +46,13 @@ public:
     HostFieldSync hostSync;
     QtHostPump pump;
     std::vector<SessionView> views;
+    // 每运行时的模块、页面与参数/浏览器/统计容器；外层 QStackedWidget 只负责按活动项切换。
+    std::vector<ModulePanel*> modules;
+    QStackedWidget* pages = nullptr;
+    QStackedWidget* browsers = nullptr;
+    QStackedWidget* statisticsPages = nullptr;
+    QStackedWidget* grayPages = nullptr;
+    QHash<QString, QWidget*> pageById;
+    bool pendingUiRefresh = false;
 };
 }

@@ -268,9 +268,13 @@ private:
     std::vector<qint64> m_rotationTimes;
     // 最近一次工作输入修订；变化时关闭旧裁剪文档（产品退役路径修好前的临时处理）。
     QString m_cropInputRevision;
-    std::vector<ModulePanel*> m_modules;
     std::vector<Mode> m_modes;
     QString m_colorModule;QJsonObject m_colorParameters;
+    // 外层只承载每运行时容器；m_pages 等指针始终指向活动运行时。
+    QStackedWidget* m_pageOuter = nullptr;
+    QStackedWidget* m_browserOuter = nullptr;
+    QStackedWidget* m_statisticsOuter = nullptr;
+    QStackedWidget* m_grayOuter = nullptr;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_browsers = nullptr;
     QStackedWidget* m_statisticsPages = nullptr;
@@ -327,7 +331,6 @@ private:
     QString BuildReportHtml(const QJsonObject& record) const;
     QString BuildReportCsv(const QJsonObject& record) const;
     void WireReportPage();
-    QHash<QString,QWidget*> m_pageById;
     QTimer m_layoutTimer;
     QTimer m_responseTimer;
     QElapsedTimer m_responseClock;

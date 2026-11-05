@@ -481,7 +481,10 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         }
     }
     // 旧模块标识仍供请求与场景脚本定位；界面只按原型模式页导航。
-    GetRuntime().records.onChanged = [this](const QJsonObject& record) {
+    // 每运行时绑定自己的记录/泵/工作流回调；非活动运行时只更新自身记录并置脏。
+    auto wireRuntimeCallbacks = [this](SessionRuntime& runtime) {
+    runtime.records.onChanged = [this, &runtime](const QJsonObject& record) {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         m_responseStep=record["module"].toString()+"."+record["action"].toString();
         m_responseOperation=record["operationId"].toString();
         // 正式测定一开始就取消自动预览的补发意图：两者共用同一 Surface 会话，
@@ -506,8 +509,8 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         // 业务操作状态/说明不再写入原型页页脚小字；动作结果与拒绝原因保留在业务记录和日志中。
         m_report->SetRecord(record);
         if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
-            const auto found=GetRuntime().workflow.readReports.find(record["module"].toString());
-            if(!m_isClosing && found!=GetRuntime().workflow.readReports.end())m_report->QueueReport(record);
+            const auto found=runtime.workflow.readReports.find(record["module"].toString());
+            if(!m_isClosing && found!=runtime.workflow.readReports.end())m_report->QueueReport(record);
         }
         if(record["isTerminal"].toBool() && m_resultsPage) {
             m_resultsPage->SetLabelText("report-summary",GetFlowText(record,false));
@@ -523,7 +526,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             && QStringList{"Succeeded","FullyDetermined","Published"}.contains(record["status"].toString())){
             m_importAutoActivate=false;
             // Load 已自动激活时不重复发送；否则等当前操作收口后再激活一次。
-            if(!HasActiveData())QTimer::singleShot(800,this,[this]{
+            if(!HasActiveData())QTimer::singleShot(800,this,[this, &runtime]{
                 if(HasActiveData())return;
                 if(auto* data=GetModule("Data"))try{data->SendAction("ActivateAccepted",{});}catch(const std::exception&){}
             });
@@ -534,14 +537,15 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     };
     AppendLog("正在初始化一个三维与三个切片视窗。");
     ShowMessage("打开体数据，核对输入参数后开始业务。");
-    GetRuntime().pump.getVisible = [this](const std::string& id) {
-        for (const auto& view : GetRuntime().views)
+    runtime.pump.getVisible = [this, &runtime](const std::string& id) {
+        if (&runtime != m_activeRuntime) return false;
+        for (const auto& view : runtime.views)
             if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
         return false;
     };
-    GetRuntime().workflow.getViewProjection = [this](const QString& viewId) {
+    runtime.workflow.getViewProjection = [this, &runtime](const QString& viewId) {
         QJsonObject result;
-        for (const auto& view : GetRuntime().views) {
+        for (const auto& view : runtime.views) {
             if (view.id != viewId || !view.window) continue;
             auto* renderer = view.window->GetRenderers()->GetFirstRenderer();
             auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
@@ -580,8 +584,9 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         }
         return result;
     };
-    GetRuntime().pump.onUpdated = [this] {
-        const auto session = GetRuntime().runtime.GetSession(); if (!session) return;
+    runtime.pump.onUpdated = [this, &runtime] {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        const auto session = runtime.runtime.GetSession(); if (!session) return;
         const auto applied = session->GetRenderViewState({"primary-3d"});
         if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
             applied->viewMode == HostRenderMode::Volume || applied->viewMode == HostRenderMode::CompositeVolume ? 1 : 0); }
@@ -599,21 +604,28 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         ApplySurfaceDisplayDefault();
         QueueObserve();
     };
-    GetRuntime().pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
-        const auto session = GetRuntime().runtime.GetSession();
+    runtime.pump.onViewRendered = [this, &runtime](const HostViewRenderResult& rendered) {
+        const auto session = runtime.runtime.GetSession();
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
-        if (state) GetRuntime().records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
+        if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
     };
-    GetRuntime().pump.onRendered = [this] {
+    runtime.pump.onRendered = [this, &runtime] {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         UpdateMeasurements();
         QueueObserve();
     };
-    GetRuntime().pump.onTiming = [this](const QString& name, qint64 ns) {GetRuntime().records.AddTiming(name,ns);SetSynchronousSpan(name,ns);
+    runtime.pump.onTiming = [this, &runtime](const QString& name, qint64 ns) {runtime.records.AddTiming(name,ns);
+        if (&runtime != m_activeRuntime) return; SetSynchronousSpan(name,ns);
         if (m_dragCapture && name.startsWith("Render.")) m_dragFrames.push_back(QDateTime::currentMSecsSinceEpoch());};
-    GetRuntime().pump.onPhaseStarting=[this](const QString& phase){const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
-    GetRuntime().workflow.getRenderPending = [this](const std::string& id) { return GetRuntime().pump.GetIsRenderPending(id); };
-    GetRuntime().workflow.getViewRenderPending = [this](const std::string& id) { return GetRuntime().pump.GetIsViewPending(id); };
-    GetRuntime().pump.onError = [this](const QString& message) { AppendLog(message); };
+    runtime.pump.onPhaseStarting=[this, &runtime](const QString& phase){
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
+    runtime.workflow.getRenderPending = [this, &runtime](const std::string& id) { return runtime.pump.GetIsRenderPending(id); };
+    runtime.workflow.getViewRenderPending = [this, &runtime](const std::string& id) { return runtime.pump.GetIsViewPending(id); };
+    runtime.pump.onError = [this, &runtime](const QString& message) {
+        if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        AppendLog(message); };
+    };
+    wireRuntimeCallbacks(GetRuntime());
     if (auto* performance=findChild<QAction*>("performanceCapture")) connect(performance, &QAction::toggled, this, [this, performance, tools= m_testTools](bool enabled) {
         performance->setText(enabled ? "结束性能采样" : "开始性能采样");
         if(tools)tools->setText(enabled ? "测试工具 · 采样中" : "测试工具");
@@ -954,7 +966,7 @@ void TestWindow::ApplySurfaceDisplayDefault()
 {
     if (m_surfaceDefaultApplying) return;
     auto* panel = GetModule("Surface");
-    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value("display", nullptr));
     if (!panel || !display) return;
     const auto state = panel->GetObservedState();
     const auto mesh = state.value("formalMesh").toString();
@@ -972,7 +984,7 @@ void TestWindow::ApplySurfaceDisplayDefault()
 }
 void TestWindow::MeasureDisplayModeToggles()
 {
-    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value("display", nullptr));
     if (!display) { std::cout << "DISPLAYMODES no-page" << '\n'; return; }
     const std::array<std::pair<const char*, bool>, 6> steps{{
         {"layer-surface-slice", false}, {"layer-surface-slice", true},
@@ -1003,7 +1015,7 @@ void TestWindow::MeasureDisplayModeToggles()
 }
 void TestWindow::CaptureDisplayModeShots(const QString& directory)
 {
-    auto* display = dynamic_cast<PrototypePage*>(m_pageById.value("display", nullptr));
+    auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value("display", nullptr));
     if (!display || directory.isEmpty()) return;
     QDir().mkpath(directory);
     if (isMinimized()) showNormal();
@@ -1348,7 +1360,10 @@ void TestWindow::BuildSceneDock()
         // 旧搜索框只保留过滤状态，不重复显示；可见搜索入口是上方 sceneSearch。
         builtin->hide();
     }
-    m_browsers=new QStackedWidget(this);m_browsers->setObjectName("browserStack");m_browsers->hide();
+    m_browserOuter=new QStackedWidget(this);m_browserOuter->setObjectName("browserOuter");m_browserOuter->hide();
+    GetRuntime().browsers=new QStackedWidget(m_browserOuter);GetRuntime().browsers->setObjectName("browserStack");
+    m_browserOuter->addWidget(GetRuntime().browsers);
+    m_browsers=GetRuntime().browsers;
     m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel,Qt::LeftDockWidgetArea);
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
         // 历史结果激活由 Part 模块承载；结果节点挂在 Data 模块下，Data 动作表不含
@@ -1768,16 +1783,24 @@ void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& 
 }
 void TestWindow::BuildParameterDock()
 {
-    m_pages=new QStackedWidget(this);m_pages->setObjectName("parameterPages");
-    m_pages->setMinimumWidth(260);m_pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
-    m_parameterDock=CreateDock("parameterDock","显示",m_pages,Qt::RightDockWidgetArea);
+    m_pageOuter=new QStackedWidget(this);m_pageOuter->setObjectName("parameterPageOuter");
+    m_pageOuter->setMinimumWidth(260);m_pageOuter->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    GetRuntime().pages=new QStackedWidget(m_pageOuter);GetRuntime().pages->setObjectName("parameterPages");
+    GetRuntime().pages->setMinimumWidth(260);GetRuntime().pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    m_pageOuter->addWidget(GetRuntime().pages);
+    m_pages=GetRuntime().pages;
+    m_parameterDock=CreateDock("parameterDock","显示",m_pageOuter,Qt::RightDockWidgetArea);
     connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
 }
 void TestWindow::BuildHistogramDock()
 {
-    m_grayPages=new QStackedWidget(this);m_grayPages->setObjectName("grayStatisticsPages");
-    m_grayPages->setMinimumSize(300,180);
-    m_grayDock=CreateDock("grayHistogramDock","灰度直方图",m_grayPages,Qt::BottomDockWidgetArea);
+    m_grayOuter=new QStackedWidget(this);m_grayOuter->setObjectName("grayStatisticsOuter");
+    m_grayOuter->setMinimumSize(300,180);
+    GetRuntime().grayPages=new QStackedWidget(m_grayOuter);GetRuntime().grayPages->setObjectName("grayStatisticsPages");
+    GetRuntime().grayPages->setMinimumSize(300,180);
+    m_grayOuter->addWidget(GetRuntime().grayPages);
+    m_grayPages=GetRuntime().grayPages;
+    m_grayDock=CreateDock("grayHistogramDock","灰度直方图",m_grayOuter,Qt::BottomDockWidgetArea);
 }
 void TestWindow::BuildReportWindows()
 {
@@ -1790,8 +1813,11 @@ void TestWindow::BuildReportWindows()
     m_statisticsWindow->resize(960,680);
     auto* statisticsLayout=new QVBoxLayout(m_statisticsWindow);statisticsLayout->setContentsMargins(8,8,8,8);
     m_statisticsTabs=new QTabWidget(m_statisticsWindow);m_statisticsTabs->setObjectName("workbenchResultTabs");
-    m_statisticsPages=new QStackedWidget(m_statisticsTabs);m_statisticsPages->setObjectName("businessStatisticsPages");
-    m_statisticsTabs->addTab(m_statisticsPages,"分析结果");
+    m_statisticsOuter=new QStackedWidget(m_statisticsTabs);m_statisticsOuter->setObjectName("businessStatisticsOuter");
+    GetRuntime().statisticsPages=new QStackedWidget(m_statisticsOuter);GetRuntime().statisticsPages->setObjectName("businessStatisticsPages");
+    m_statisticsOuter->addWidget(GetRuntime().statisticsPages);
+    m_statisticsPages=GetRuntime().statisticsPages;
+    m_statisticsTabs->addTab(m_statisticsOuter,"分析结果");
     auto* diagnosticDetails=new QWidget(m_statisticsTabs);auto* diagnosticLayout=new QVBoxLayout(diagnosticDetails);diagnosticLayout->setContentsMargins(0,0,0,0);
     m_measurements=new QLabel(diagnosticDetails);m_measurements->setObjectName("businessMeasurements");m_measurements->setWordWrap(true);m_measurements->setMinimumWidth(0);
     m_measurements->setToolTip("内存为当前测试进程的 OS 实测值。首次绘制和逐帧耗时到 Host/VTK Render 返回，不包含 GPU 完成或屏幕呈现；分项不可相加。");
@@ -1801,7 +1827,7 @@ void TestWindow::BuildReportWindows()
     statisticsLayout->addWidget(m_statisticsTabs);
     connect(m_statisticsWindow,&QDialog::finished,this,[this]{
         if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(false);}
-        for(auto* module:m_modules)module->GetStatisticsWidget()->Cancel();
+        for(auto* module:GetRuntime().modules)module->GetStatisticsWidget()->Cancel();
     });
     GetRuntime().workflow.onShowReports=[this](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);ShowReportWindow();};    GetRuntime().workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
     GetRuntime().workflow.onShowBusinessReport=[this](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);ShowReportWindow();};
@@ -2259,7 +2285,7 @@ void TestWindow::BuildResultsPage()
     // 报告页与其余 11 页同源渲染；导出由宿主按真实记录生成 HTML。
     m_resultsPage=BuildPrototypePage("results",nullptr,m_pages);
     m_resultsPage->onOpenReport=[this]{GetRuntime().workflow.onShowReports({},{});};
-    m_pageById.insert("results",m_resultsPage);
+    GetRuntime().pageById.insert("results",m_resultsPage);
     m_pages->addWidget(m_resultsPage);
     WireReportPage();
 }
@@ -2290,7 +2316,7 @@ ModulePanel* TestWindow::ActivePanel() const
 }
 QWidget* TestWindow::GetPageWidget(const QString& pageId) const
 {
-    return m_pageById.value(PrototypePageId(pageId));
+    return GetRuntime().pageById.value(PrototypePageId(pageId));
 }
 void TestWindow::NavigateTo(const QString& pageId)
 {
@@ -2344,13 +2370,13 @@ void TestWindow::SyncNavigation()
             m_browsers->setCurrentWidget(page->GetBrowser());
             m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());
             m_grayPages->setCurrentWidget(page->GetGrayStatisticsWidget());
-            for(auto* module:m_modules)if(module!=page){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
+            for(auto* module:GetRuntime().modules)if(module!=page){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
             if(m_statisticsWindow->isVisible())page->RefreshStatistics();else page->GetStatisticsWidget()->Cancel();
             if(m_grayDock->isVisible())page->RefreshGrayStatistics();else page->GetGrayStatisticsWidget()->Cancel();
             if(page->GetName()=="Crop" && GetRuntime().workflow.ensureCropViews)GetRuntime().workflow.ensureCropViews();
         }else{
             m_grayPages->setCurrentIndex(-1);
-            for(auto* module:m_modules){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
+            for(auto* module:GetRuntime().modules){module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();}
         }
         if(m_isReady){
             if(page){
@@ -2372,7 +2398,7 @@ void TestWindow::SyncNavigation()
 void TestWindow::ConnectSurfacePreviewInputs()
 {
     if (m_surfacePreviewInputsConnected) return;
-    auto* page = m_pageById.value(QStringLiteral("surface"), nullptr);
+    auto* page = GetRuntime().pageById.value(QStringLiteral("surface"), nullptr);
     if (!page) return;
     if (!m_surfacePreviewDebounce) {
         m_surfacePreviewDebounce = new QTimer(this);
@@ -2609,7 +2635,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
               << " dataRevision=" << (descriptor ? GetRefText(descriptor->dataRevision).toStdString() : std::string("<none>"))
               << '\n';
     if (!HasActiveData() || !descriptor) { std::cout << "FAIL_LOAD" << '\n'; return; }
-    auto* page = dynamic_cast<PrototypePage*>(m_pageById.value(QStringLiteral("surface"), nullptr));
+    auto* page = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"), nullptr));
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!page || !surface) { std::cout << "FAIL_PAGE" << '\n'; return; }
     const auto capture = [this, &directory](const QString& name) {
@@ -2992,13 +3018,13 @@ void TestWindow::UpdateMeasurements()
         const auto parameters=color->getColorParameters();
         if(!parameters.isEmpty()&&(m_colorModule!=color->GetName()||m_colorParameters!=parameters)){
             m_colorModule=color->GetName();m_colorParameters=parameters;
-            for(auto* other:m_modules)if(other->setViewLegend)for(const auto& view:GetRuntime().views){
+            for(auto* other:GetRuntime().modules)if(other->setViewLegend)for(const auto& view:GetRuntime().views){
                 if(other->GetName()=="Alignment"&&view.id!="primary-3d")continue;
                 other->setViewLegend(view.id,other==color&&parameters["hasLegend"].toBool()&&parameters["isVisible"].toBool(),-1);
             }
             if(parameters["isVisible"].toBool()&&color->getColorSurface){
                 const auto surface=color->getColorSurface();
-                if(!surface.isEmpty())for(auto* other:m_modules)if(other!=color&&other->getColorSurface&&other->setColorVisible&&other->getColorSurface()==surface)other->setColorVisible(false);
+                if(!surface.isEmpty())for(auto* other:GetRuntime().modules)if(other!=color&&other->getColorSurface&&other->setColorVisible&&other->getColorSurface()==surface)other->setColorVisible(false);
             }
         }
     }
@@ -3091,7 +3117,7 @@ void TestWindow::QueueObserve()
         const TestTiming timing(GetRuntime().records, "UI.ObserveAll");
         QElapsedTimer observeClock;observeClock.start();
         const auto activePanel = ActivePage() ? ActivePage()->GetPanel() : nullptr;
-        for (auto* panel : m_modules) {
+        for (auto* panel : GetRuntime().modules) {
             const bool active = panel == activePanel;
             if (!active && !panel->GetHasPending() && !panel->observeInBackground) continue;
             const TestTiming moduleTiming(GetRuntime().records, "Observe." + panel->GetName());
@@ -3127,13 +3153,13 @@ void TestWindow::RefreshObjects()
     const auto presentation=session->GetRenderViewState({"primary-3d"});
     const auto opacity=input && presentation && presentation->dataRevision==input->dataRevision?std::optional<double>(presentation->material.opacity):std::optional<double>{};
     const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-    for(auto* module:m_modules)projections.push_back(module->GetObjectNodes());
+    for(auto* module:GetRuntime().modules)projections.push_back(module->GetObjectNodes());
     if(graph==m_objectGraph && regions==m_objectRegions && current==m_objectInput && projections==m_objectModules && opacity==m_objectOpacity)return;
     m_objectGraph=graph;m_objectRegions=regions;m_objectInput=current;m_objectModules=projections;m_objectOpacity=opacity;
     const std::function<void(const QJsonArray&,const QString&)> append=[&](const QJsonArray& values,const QString& module) {
         for(const auto value:values){auto node=value.toObject();node["module"]=module;nodes.append(node);append(node["children"].toArray(),module);}
     };
-    for(std::size_t i=0;i<m_modules.size();++i)append(projections[i],m_modules[i]->GetName());
+    for(std::size_t i=0;i<GetRuntime().modules.size();++i)append(projections[i],GetRuntime().modules[i]->GetName());
     m_objects->SetObjects(graph,regions,nodes,current,GetModule("Roi")?GetModule("Roi")->GetActions():QStringList{},opacity,input?QString::fromStdString(input->metadata.identity.datasetId):QString());
 }
 void TestWindow::AppendLog(const QString& message,const QString& module)
@@ -3311,7 +3337,7 @@ QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWi
         if(dock==m_grayDock){
             if(m_histogramAction){const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(!dock->isHidden());}
             if(m_histogramButton){const QSignalBlocker blocker(m_histogramButton);m_histogramButton->setChecked(!dock->isHidden());}
-            if(!visible)for(auto* page:m_modules)page->GetGrayStatisticsWidget()->Cancel();
+            if(!visible)for(auto* page:GetRuntime().modules)page->GetGrayStatisticsWidget()->Cancel();
             else if(auto* page=ActivePanel())page->RefreshGrayStatistics();
         }
         if(!m_restoringLayout&&!m_isClosing)m_layoutTimer.start();GetRuntime().pump.SetVisible();
@@ -3430,7 +3456,7 @@ bool TestWindow::ApplyPerfAction(const QString& action)
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
             QThread::msleep(1);
             bool busy = false;
-            for (auto* panel : m_modules) busy = busy || panel->GetHasPending();
+            for (auto* panel : GetRuntime().modules) busy = busy || panel->GetHasPending();
             if (!busy && clock.elapsed() > 1500) return true;
         }
         return false;
@@ -3465,7 +3491,7 @@ bool TestWindow::ApplyPerfAction(const QString& action)
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
             QThread::msleep(1);
             bool busy = GetRuntime().workflow.GetBusyOperation() != 0;
-            for (auto* panel : m_modules) busy = busy || panel->GetHasPending();
+            for (auto* panel : GetRuntime().modules) busy = busy || panel->GetHasPending();
             if (!busy) {
                 if (idleSince < 0) idleSince = clock.elapsed();
                 else if (clock.elapsed() - idleSince >= 3000) return true;
@@ -3612,7 +3638,7 @@ void TestWindow::OpenTransferEditor()
     m_histogramMode="transfer";
     view->SetTransferMode(true);
     // 传输函数只在体渲染模式可见；打开窗口时切到“体渲染”（同一显示页控件路径）。
-    if(auto* page=m_pageById.value("display"))
+    if(auto* page=GetRuntime().pageById.value("display"))
         if(auto* button=page->findChild<QAbstractButton*>("display-mode-Volume"))
             if(!button->isChecked())button->click();
     view->Observe();
@@ -3628,7 +3654,7 @@ void TestWindow::OpenTransferEditor()
         m_transferEditor->onModelChanged=[this]{ SyncTransferNodes(); };
         m_transferEditor->onOverallOpacity=[this](double value){
             // 显示页的 3D 不透明度字段与窗口保持同一数值（只同步界面，不重复发请求）。
-            if(auto* page=m_pageById.value("display"))
+            if(auto* page=GetRuntime().pageById.value("display"))
                 if(auto* edit=page->findChild<QLineEdit*>("display-opacity")){
                     const QSignalBlocker blocker(edit);
                     edit->setText(QString::number(value,'g',9));
@@ -3716,12 +3742,12 @@ void TestWindow::ToggleGrayCollapsed(bool collapsed)
     m_grayCollapsed=collapsed;
     if(collapsed){
         m_graySavedHeight=std::max(180,m_grayDock->height());
-        m_grayPages->hide();
+        m_grayOuter->hide();
         // 折叠只保留 dock 标题行，不重建 plot 或统计模型。
         m_grayDock->setFixedHeight(std::max(24,m_grayDock->fontMetrics().height()+10));
     }else{
         m_grayDock->setMinimumHeight(180);m_grayDock->setMaximumHeight(QWIDGETSIZE_MAX);
-        m_grayPages->show();
+        m_grayOuter->show();
         resizeDocks({m_grayDock},{m_graySavedHeight},Qt::Vertical);
         if(m_grayDock->isVisible())ShowHistogram();
     }
@@ -5277,7 +5303,7 @@ bool TestWindow::ApplyState(const QString& state)
             return true;
         }
         // 先切体渲染并等后端状态生效，再读 appliedTransfer/打开窗口，避免直方图仍按 ISO 模式标线。
-        if(auto* page=m_pageById.value("display"))
+        if(auto* page=GetRuntime().pageById.value("display"))
             if(auto* button=page->findChild<QAbstractButton*>("display-mode-Volume"))
                 if(!button->isChecked())button->click();
         m_stateReady=false;
@@ -5696,7 +5722,7 @@ bool TestWindow::ApplyState(const QString& state)
             // 关闭当前数据会走 Host 卸载；等切换/显示收口后再触发，避免被 Busy 拒绝。
             const auto idle=[this] {
                 if(GetRuntime().workflow.GetBusyOperation()) return false;
-                for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
+                for(auto* module:GetRuntime().modules) if(module&&module->GetHasPending()) return false;
                 return true;
             };
             F1F8Wait(idle,15000);
@@ -5795,7 +5821,7 @@ bool TestWindow::ApplyState(const QString& state)
             ShowPage("roi"); F1F8Pump(600);
             const auto idle=[this] {
                 if(GetRuntime().workflow.GetBusyOperation()) return false;
-                for(auto* module:m_modules) if(module&&module->GetHasPending()) return false;
+                for(auto* module:GetRuntime().modules) if(module&&module->GetHasPending()) return false;
                 return true;
             };
             F1F8Wait(idle,15000);
@@ -6092,8 +6118,8 @@ TestWindow::~TestWindow()
             delete page;
         }
     }
-    for (auto* module : m_modules) delete module;
-    m_modules.clear();
+    for (auto* module : GetRuntime().modules) delete module;
+    GetRuntime().modules.clear();
 }
 void TestWindow::BuildSession()
 {
@@ -6140,10 +6166,10 @@ void TestWindow::BuildSession()
         m_startupTimings["hostSessionMs"]=startup.elapsed();m_buildPhase=1;QTimer::singleShot(10,this,[this]{BuildSession();});return;
         }
         if(m_buildPhase==1){
-        m_modules = BuildModules({GetRuntime().runtime, GetRuntime().workflow, GetRuntime().records}, m_pages);
+        GetRuntime().modules = BuildModules({GetRuntime().runtime, GetRuntime().workflow, GetRuntime().records}, GetRuntime().pages);
         // 在途请求全部结束后补一次观察：Host 应用值可能在 pending 期间被刷新口整轮跳过，
         // 若恰好没有后续渲染，回读将一直停在旧值。这里复用既有 QueueObserve 的合并/尾随。
-        for (auto* module : m_modules) {
+        for (auto* module : GetRuntime().modules) {
             if (!module) continue;
             // 通知本身也排到下一事件轮：SetComplete 返回后再生效，不在处理中间重入观察。
             // QPointer 作为上下文守卫，窗口销毁后迟到调用自动失效。
@@ -6174,13 +6200,13 @@ void TestWindow::BuildSession()
             AppendLog(QString("显式工作集上限 %1 GiB；伪影单次发布上限 %2 GiB。").arg(GetRuntime().workflow.resources.workingBytes / (1024.*1024.*1024.), 0, 'f', 2).arg(GetRuntime().workflow.resources.publishBytes / (1024.*1024.*1024.), 0, 'f', 2));
         else
             AppendLog("未设置算法工作集硬上限；内存快照仅用于诊断和可选缓存保留。");
-        for (auto* page : m_modules) {
-            m_browsers->addWidget(page->GetBrowser());
-            m_statisticsPages->addWidget(page->GetStatisticsWidget());m_grayPages->addWidget(page->GetGrayStatisticsWidget());
+        for (auto* page : GetRuntime().modules) {
+            GetRuntime().browsers->addWidget(page->GetBrowser());
+            GetRuntime().statisticsPages->addWidget(page->GetStatisticsWidget());GetRuntime().grayPages->addWidget(page->GetGrayStatisticsWidget());
             page->GetStatisticsWidget()->SetCompact(false);page->GetGrayStatisticsWidget()->SetCompact(true);
             // 可见参数区只呈现原型页；内部模块标识与动作分派保持不变。
             const auto pageId=PrototypePageId(page->GetName());
-            auto* prototype=BuildPrototypePage(pageId,page,m_pages);
+            auto* prototype=BuildPrototypePage(pageId,page,GetRuntime().pages);
             prototype->onViewVisible=[this](const QString& viewId,bool visible){
                 for(int index=0;index<static_cast<int>(GetRuntime().views.size());++index)
                     if(GetRuntime().views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
@@ -6229,7 +6255,7 @@ void TestWindow::BuildSession()
                                      <<" msg="<<result.value("message").toString().toStdString()<<'\n';
                         });
             };
-            m_pageById.insert(pageId,prototype);
+            GetRuntime().pageById.insert(pageId,prototype);
             m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
             if(page->GetActions().contains(firstTools.value(page->GetName())))page->SetInitialAction(firstTools.value(page->GetName()));
@@ -6284,7 +6310,7 @@ void TestWindow::BuildSession()
         SyncNavigation();
         if (auto* data = GetModule("Data")) data->SelectAction("Load");
         QStringList enabled;
-        for (auto* page : m_modules) if (!page->GetActions().isEmpty()) enabled.append(page->GetDisplayName());
+        for (auto* page : GetRuntime().modules) if (!page->GetActions().isEmpty()) enabled.append(page->GetDisplayName());
         AppendLog("业务入口：" + enabled.join("、"));
         StartResponseProbe();m_readyAtMs=m_responseClock.isValid()?m_responseClock.elapsed():-1;m_startupTimings["registerAndNavigateMs"]=startup.elapsed();
         if(m_responseClock.isValid()){std::fprintf(stdout,"UI_READY elapsed_ms=%lld\n",static_cast<long long>(m_readyAtMs));std::fflush(stdout);}
@@ -6296,7 +6322,7 @@ void TestWindow::BuildSession()
 ModulePanel* TestWindow::GetModule(const QString& name) const
 {
     const auto resolved = name == "PartEdit" ? QString("Part") : name;
-    for (auto* module : m_modules) if (module->GetName() == resolved) return module;
+    for (auto* module : GetRuntime().modules) if (module->GetName() == resolved) return module;
     return nullptr;
 }
 void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);GetRuntime().pump.SetVisible();}
@@ -6316,7 +6342,7 @@ bool TestWindow::StopSession()
     bool readsPending=false;
     {
         StopStageTiming timing("StopSession.ModuleCancel");
-        for(auto* module:m_modules) {
+        for(auto* module:GetRuntime().modules) {
             module->CancelReadTasks();module->GetStatisticsWidget()->Cancel();module->GetGrayStatisticsWidget()->Cancel();
             if(module->onSessionClosing)module->onSessionClosing();
             readsPending=readsPending || module->property("readTasksBusy").toBool();
