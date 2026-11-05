@@ -67,8 +67,8 @@ struct LoadStageDialog final {
         if (!dialog->isVisible()) dialog->show();
         dialog->raise();
         dialog->repaint();
-        // 准备显示阶段会在 UI 线程同步执行，先让弹窗绘制一帧再进入阻塞调用。
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        // repaint() 已同步绘制一帧；此处不得泵事件：操作已标记忙但尚未 dispatch，
+        // 嵌套定时器工作会把 SendHost 推迟到事件泵返回之后。
     }
     void Close()
     {
