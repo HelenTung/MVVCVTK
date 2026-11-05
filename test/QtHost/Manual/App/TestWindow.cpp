@@ -1236,6 +1236,15 @@ void TestWindow::BuildSceneDock()
     m_objects->onSelection=[this](const QJsonArray& selected){
         auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
         if(!roiPage)return;
+        // 冻结语义仍是“单 ROI 名称/引用、多选计数”；但停车数据源的选中不能写进
+        // 活动源参数栏，避免把另一个数据集的编辑目标显示成当前目标。
+        QString activeSource;
+        if(const auto session=GetSession())if(const auto input=session->GetImageDescriptor())
+            activeSource=QString::fromStdString(input->metadata.identity.datasetId);
+        for(const auto value:selected){
+            const auto source=value.toObject()["sourceDatasetId"].toString();
+            if(!source.isEmpty() && source!=activeSource){roiPage->SetRoiSelection(QString(),QString(),0);return;}
+        }
         if(selected.size()==1){
             const auto node=selected.at(0).toObject();
             roiPage->SetRoiSelection(node["title"].toString(),node["ref"].toString(),1);
@@ -1243,15 +1252,77 @@ void TestWindow::BuildSceneDock()
             roiPage->SetRoiSelection(QString(),QString(),selected.size());
         }
     };
+    // 通用选择上下文与模块结果目录双向镜像；只改选中，不触发任何业务动作。
+    m_objects->onSelectionContextChanged=[this](const ObjectSelectionContext& context){
+        if(m_syncingTreeSelection || !m_activeRuntime)return;
+        QSet<QString> ids,refs;
+        for(const auto& id:context.selectedIds)ids.insert(id);
+        for(const auto& ref:context.selectedRefs)refs.insert(ref);
+        const auto refOf=[](const QString& id){
+            const int colon=id.indexOf(':');return colon>=0?id.mid(colon+1):QString();};
+        m_syncingTreeSelection=true;
+        for(auto* module:GetRuntime().modules){
+            auto* tree=module?module->GetCatalogTree():nullptr;
+            if(!tree)continue;
+            QTreeWidgetItem* primary=nullptr;
+            const QSignalBlocker blocker(tree);
+            tree->clearSelection();
+            std::function<void(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* item){
+                if(!item)return;
+                const auto node=item->data(0,Qt::UserRole).toJsonObject();
+                const auto id=node["id"].toString();
+                auto ref=node["ref"].toString();
+                if(ref.isEmpty())ref=refOf(id);
+                const bool hit=ids.contains(id)||(!ref.isEmpty()&&refs.contains(ref))
+                    ||(!ref.isEmpty()&&ids.contains(QStringLiteral("published:")+ref));
+                if(hit){
+                    item->setSelected(true);
+                    if(!primary && (id==context.primaryId
+                        ||(!context.primaryRef.isEmpty()&&ref==context.primaryRef)))primary=item;
+                }
+                for(int index=0;index<item->childCount();++index)walk(item->child(index));
+            };
+            for(int index=0;index<tree->topLevelItemCount();++index)walk(tree->topLevelItem(index));
+            if(primary){
+                for(auto* parent=primary->parent();parent;parent=parent->parent())parent->setExpanded(true);
+                tree->setCurrentItem(primary);
+                primary->setSelected(true);
+            }
+        }
+        m_syncingTreeSelection=false;
+    };
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
+        // $sourceDatasetId/$objectId 只给测试客户端路由，先剥除再进任何模块/Host；
+        // 未知数据源严拒不回活动源，避免把停车源的节点动作发到当前输入。
+        QJsonObject values=patch;
+        const auto requestedSource=values.take("$sourceDatasetId").toString();
+        const auto objectId=values.take("$objectId").toString();
+        SessionRuntime* targetRuntime=RuntimeForSource(requestedSource);
+        if(!targetRuntime){
+            ShowMessage(QStringLiteral("未知数据源 %1，动作未发送。").arg(requestedSource));
+            return;
+        }
+        const bool targetIsActive=targetRuntime==m_activeRuntime;
+        // 停车源只允许纯模块动作；需要活动页/工作流回跳的操作先切数据集，
+        // 不把停车源动作错误地落到当前界面。
+        if(!targetIsActive && !QStringList{QStringLiteral("Visibility"),QStringLiteral("SetVolumeVisible"),
+            QStringLiteral("SetMetadata"),QStringLiteral("Remove"),QStringLiteral("UseData"),
+            QStringLiteral("GraphInfo"),QStringLiteral("KeepResult"),QStringLiteral("ReleaseResult"),
+            QStringLiteral("SetPartVisible"),QStringLiteral("SetBatchVisible"),
+            QStringLiteral("Highlight"),QStringLiteral("ClearHighlight")}.contains(action)){
+            ShowMessage(QStringLiteral("该操作只支持当前数据源；请先切换到该数据集。"));
+            return;
+        }
+        const auto navigateIfActive=[this,targetIsActive](const QString& pageId){
+            if(targetIsActive)NavigateTo(pageId);
+        };
         // 历史结果激活由 Part 模块承载；结果节点挂在 Data 模块下，Data 动作表不含
         // ActivateResult，必须在模块动作早退检查之前分流。
         if(action=="ActivateResult"){
-            auto* part=GetModule("Part");
+            auto* part=GetModuleForRuntime(targetRuntime,"Part");
             if(!part){ShowMessage(QStringLiteral("当前构建未启用零件模块。"));return;}
-            const auto objectId=patch.value("$objectId").toString();
             auto params=part->GetActionParameters("ActivateResult");
-            params["resultSet"]=patch.value("resultSet");
+            params["resultSet"]=values.value("resultSet");
             part->SendAction("ActivateResult",params,[this,module,objectId](const QString& status,const QJsonObject& result){
                 std::cout<<"OBJECTACTION Part ActivateResult "<<objectId.toStdString()
                          <<" status="<<status.toStdString()
@@ -1264,38 +1335,37 @@ void TestWindow::BuildSceneDock()
         }
         // 树端 ROI 节点把引用写入裁切/表面页的隐藏字段；不复制业务模型。
         if(module=="Crop" && action=="SetCropRegion"){
-            if(auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("crop")))
-                page->SetFieldText("crop-region", patch.value("roi").toString());
-            NavigateTo("Crop");
+            if(auto* page=GetPageForRuntime(targetRuntime,"crop"))
+                page->SetFieldText("crop-region", values.value("roi").toString());
+            navigateIfActive("Crop");
             return;
         }
         if(module=="Surface" && action=="SetSurfaceRegion"){
-            if(auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("surface")))
-                page->SetFieldText("surface-region", patch.value("roi").toString());
-            NavigateTo("Surface");
+            if(auto* page=GetPageForRuntime(targetRuntime,"surface"))
+                page->SetFieldText("surface-region", values.value("roi").toString());
+            navigateIfActive("Surface");
             return;
         }
         // ROI 草稿节点：保存/丢弃直接调用页面草稿接口，不经过参数表单。
         // 树端“设为 ROI 区域输入源”：只读输入列表进入参数栏，运算共用。
         if(module=="Roi" && action=="SetRoiInputs"){
-            auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+            auto* roiPage=GetPageForRuntime(targetRuntime,"roi");
             if(!roiPage)return;
             QStringList refs,names;
-            for(const auto& value:patch.value("refs").toArray())refs.append(value.toString());
-            for(const auto& value:patch.value("names").toArray())names.append(value.toString());
+            for(const auto& value:values.value("refs").toArray())refs.append(value.toString());
+            for(const auto& value:values.value("names").toArray())names.append(value.toString());
             roiPage->SetRoiInputs(names,refs);
-            NavigateTo("Roi");
+            navigateIfActive("Roi");
             return;
         }
         if(module=="Roi" && (action=="SaveRoiDraft" || action=="DiscardRoiDraft")){
-            auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+            auto* roiPage=GetPageForRuntime(targetRuntime,"roi");
             if(!roiPage)return;
             if(action=="SaveRoiDraft")roiPage->SaveRoiDraft();
             else roiPage->DiscardRoiDraft();
             return;
         }
-        auto* page=GetModule(module);
-        auto values=patch;const auto objectId=values.take("$objectId").toString();
+        auto* page=GetModuleForRuntime(targetRuntime,module);
         // 预览节点右键：按预览点集包围盒生成 ROI；Surface 模块不提供该动作，宿主直接编排。
         if(action=="CreateRoiFromPreview"){CreateRoiFromSurfacePreview(values);return;}
         // 表面结果删除由测试宿主编排：预检 → 取消保留 → 停止使用 → 兜底图级卸载。
@@ -1451,13 +1521,13 @@ void TestWindow::BuildSceneDock()
                 QStringLiteral("删除该 ROI？被下游结果引用时后端会保留并给出占用者。"),
                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
         }
-        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&patch.contains("isVisible"))){
+        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&values.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
-            if(action=="GraphInfo")if(auto* active=ActivePanel()){
+            if(action=="GraphInfo"&&targetIsActive)if(auto* active=ActivePanel()){
                 active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();
                 if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);
             }
@@ -1499,7 +1569,11 @@ void TestWindow::BuildSceneDock()
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
         }else{
-            page->SetParameterPatch(action,values);NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();m_parameterDock->show();m_parameterDock->raise();
+            page->SetParameterPatch(action,values);
+            if(targetIsActive){
+                NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();
+                m_parameterDock->show();m_parameterDock->raise();
+            }
         }
     };
 }
@@ -3582,18 +3656,107 @@ bool TestWindow::IsPageActionEnabled(const QString& pageId, const QString& actio
 void TestWindow::RefreshObjects()
 {
     if(!m_isReady || m_isClosing || !m_objects)return;
-    QJsonArray regions,nodes;std::vector<QJsonArray> projections;
-    const auto session=GetSession();const auto input=session->GetImageDescriptor();
-    for(const auto& roi:session->GetRoiDescriptors(true))regions.append(QJsonObject{
-        {"roi",GetRefText(roi.revision)},{"name",QString::fromStdString(roi.metadata.name)},
-        {"group",QString::fromStdString(roi.metadata.group)},{"description",QString::fromStdString(roi.metadata.description)},
-        {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)},
-        {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
-    const auto current=input?GetRefText(input->dataRevision):QString();
-    const auto presentation=session->GetRenderViewState({"primary-3d"});
-    const auto opacity=input && presentation && presentation->dataRevision==input->dataRevision?std::optional<double>(presentation->material.opacity):std::optional<double>{};
-    const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-    for(auto* module:GetRuntime().modules)projections.push_back(module->GetObjectNodes());
+    QJsonArray regions,nodes,sources,graphNodes;
+    std::vector<QJsonArray> projections;
+    QStringList projectionModules;
+    QString current,currentName;std::optional<double> opacity;
+    // 每源根/八类父节点需要真实数据源归属：聚合管理器持有的全部运行时，
+    // 而不是只投影活动会话。无运行时（降级开关）时退回活动运行时。
+    std::vector<SessionRuntime*> runtimes=m_sessionManager.GetRuntimes();
+    if(runtimes.empty() && m_activeRuntime)runtimes.push_back(m_activeRuntime);
+    const auto parentKeyForModule=[](const QString& name)->QString{
+        if(name==QStringLiteral("Crop"))return QStringLiteral("crop");
+        if(name==QStringLiteral("Roi"))return QStringLiteral("roi");
+        if(name==QStringLiteral("Gap"))return QStringLiteral("gap");
+        if(name==QStringLiteral("Wall"))return QStringLiteral("wall");
+        if(name==QStringLiteral("Part"))return QStringLiteral("part");
+        if(name==QStringLiteral("Artifact")||name==QStringLiteral("Alignment"))return QStringLiteral("calibration");
+        if(name==QStringLiteral("Surface"))return QStringLiteral("surface");
+        return {};
+    };
+    const auto parentKeyForGraphNode=[](const QJsonObject& node)->QString{
+        const auto type=node["type"].toString();
+        if(type==QStringLiteral("org.mvvcvtk.surface-mesh"))return QStringLiteral("surface");
+        if(type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set"))return QStringLiteral("part");
+        const auto producer=node["producer"].toString().toLower();
+        if(producer.contains(QStringLiteral("crop")))return QStringLiteral("crop");
+        if(producer.contains(QStringLiteral("wall")))return QStringLiteral("wall");
+        if(producer.contains(QStringLiteral("gap")))return QStringLiteral("gap");
+        if(producer.contains(QStringLiteral("part")))return QStringLiteral("part");
+        if(producer.contains(QStringLiteral("artifact"))||producer.contains(QStringLiteral("alignment")))
+            return QStringLiteral("calibration");
+        if(producer.contains(QStringLiteral("surface")))return QStringLiteral("surface");
+        if(producer.contains(QStringLiteral("roi")))return QStringLiteral("roi");
+        return {};
+    };
+    for(auto* runtime:runtimes){
+        if(!runtime)continue;
+        const auto session=runtime->runtime.GetSession();
+        if(!session)continue;
+        const auto input=session->GetImageDescriptor();
+        // 只有已载入体数据的运行时才是数据源；空运行时不伪造源根。
+        if(!input)continue;
+        const auto datasetId=QString::fromStdString(input->metadata.identity.datasetId);
+        const auto revision=GetRefText(input->dataRevision);
+        const bool isCurrent=runtime==m_activeRuntime;
+        const auto presentation=session->GetRenderViewState({"primary-3d"});
+        const auto sourceOpacity=input && presentation && presentation->dataRevision==input->dataRevision
+            ?std::optional<double>(presentation->material.opacity):std::optional<double>{};
+        // 源根体数据行：动作/补丁仍由该运行时的 Data/View 模块真实执行。
+        QJsonArray volumeActions{"UseData","GraphInfo","UnloadResult"};
+        QJsonObject volumePatches{{"GraphInfo",QJsonObject{{"graphRevision",revision}}},
+            {"UseData",QJsonObject{{"graphRevision",revision}}},
+            {"UnloadResult",QJsonObject{{"graphRevision",revision}}}};
+        if(sourceOpacity){
+            volumeActions.append("SetVolumeVisible");
+            volumePatches["SetVolumeVisible"]=QJsonObject{{"graphRevision",revision}};
+        }
+        const QJsonValue visibleValue=sourceOpacity?QJsonValue(*sourceOpacity>0):QJsonValue();
+        const QJsonObject volume{{"ref",revision},{"actions",volumeActions},{"patches",volumePatches},
+            {"isVisible",visibleValue},
+            {"status",isCurrent?QStringLiteral("当前输入"):QStringLiteral("其他体数据")}};
+        sources.append(QJsonObject{{"datasetId",datasetId},{"displayName",datasetId},
+            {"isCurrent",isCurrent},{"volume",volume}});
+        for(const auto& roi:session->GetRoiDescriptors(true))regions.append(QJsonObject{
+            {"roi",GetRefText(roi.revision)},{"name",QString::fromStdString(roi.metadata.name)},
+            {"group",QString::fromStdString(roi.metadata.group)},{"description",QString::fromStdString(roi.metadata.description)},
+            {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)},
+            {"sourceRevision",GetRefText(roi.definition.source)},
+            {"sourceDatasetId",datasetId},
+            {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
+        if(runtime->workflow.getPublishedGraph){
+            const auto graph=runtime->workflow.getPublishedGraph();
+            for(const auto value:graph["nodes"].toArray()){
+                auto node=value.toObject();
+                node["sourceDatasetId"]=datasetId;
+                const auto parentKey=parentKeyForGraphNode(node);
+                if(!parentKey.isEmpty())node["parentKey"]=parentKey;
+                graphNodes.append(node);
+            }
+        }
+        for(auto* module:runtime->modules){
+            if(!module)continue;
+            auto projection=module->GetObjectNodes();
+            const auto parentKey=parentKeyForModule(module->GetName());
+            // 节点身份随运行时不复制，只补来源/分类归属；嵌套成员继承同一来源。
+            const std::function<void(QJsonObject&)> tag=[&](QJsonObject& node){
+                if(node["sourceDatasetId"].toString().isEmpty())node["sourceDatasetId"]=datasetId;
+                if(!parentKey.isEmpty() && node["parentKey"].toString().isEmpty())node["parentKey"]=parentKey;
+                auto children=node["children"].toArray();
+                for(int index=0;index<children.size();++index){
+                    auto child=children[index].toObject();tag(child);children[index]=child;
+                }
+                node["children"]=children;
+            };
+            for(int index=0;index<projection.size();++index){
+                auto node=projection[index].toObject();tag(node);projection[index]=node;
+            }
+            projections.push_back(projection);
+            projectionModules.append(module->GetName());
+        }
+        if(isCurrent){current=revision;opacity=sourceOpacity;currentName=datasetId;}
+    }
+    const QJsonObject graph{{"nodes",graphNodes},{"sources",sources}};
     // 草稿状态独立于目录投影；变化时先更新草稿节点，再按需刷新其余节点。
     if(auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi")))
         m_objects->SetRoiDraft(roiPage->HasRoiDraft());
@@ -3602,8 +3765,9 @@ void TestWindow::RefreshObjects()
     const std::function<void(const QJsonArray&,const QString&)> append=[&](const QJsonArray& values,const QString& module) {
         for(const auto value:values){auto node=value.toObject();node["module"]=module;nodes.append(node);append(node["children"].toArray(),module);}
     };
-    for(std::size_t i=0;i<GetRuntime().modules.size();++i)append(projections[i],GetRuntime().modules[i]->GetName());
-    m_objects->SetObjects(graph,regions,nodes,current,GetModule("Roi")?GetModule("Roi")->GetActions():QStringList{},opacity,input?QString::fromStdString(input->metadata.identity.datasetId):QString());
+    for(std::size_t i=0;i<projections.size()&&i<static_cast<std::size_t>(projectionModules.size());++i)
+        append(projections[i],projectionModules.at(static_cast<int>(i)));
+    m_objects->SetObjects(graph,regions,nodes,current,GetModule("Roi")?GetModule("Roi")->GetActions():QStringList{},opacity,currentName);
 }
 void TestWindow::AppendLog(const QString& message,const QString& module)
 {
@@ -4257,6 +4421,29 @@ bool TestWindow::HasActiveData() const
 {
     const auto session=GetRuntime().runtime.GetSession();
     return session && session->GetImageDescriptor().has_value();
+}
+bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
+{
+    const auto fail=[reason](const QString& text){if(reason)*reason=text;return false;};
+    if(!m_activeRuntime)return fail(QStringLiteral("没有活动运行时"));
+    const auto session=m_activeRuntime->runtime.GetSession();
+    if(!session)return fail(QStringLiteral("会话未就绪"));
+    const auto snapshot=session->GetStateSnapshot();
+    if(!snapshot)return fail(QStringLiteral("没有数据状态快照"));
+    if(snapshot->load.status!=DataLoadStatus::Active)
+        return fail(QStringLiteral("加载/激活未到 Active（status=%1）").arg(static_cast<int>(snapshot->load.status)));
+    if(!GetDataRevisionRefValid(snapshot->load.activeRevision))
+        return fail(QStringLiteral("没有有效激活修订"));
+    const auto input=session->GetImageDescriptor();
+    if(!input)return fail(QStringLiteral("没有当前 descriptor"));
+    if(input->dataRevision!=snapshot->load.activeRevision)
+        return fail(QStringLiteral("descriptor 修订与本次激活不一致"));
+    if(input->bindingRevision!=snapshot->load.activeBindingRevision)
+        return fail(QStringLiteral("descriptor 绑定与本次激活不一致"));
+    if(GetRuntime().workflow.GetBusyOperation()!=0)
+        return fail(QStringLiteral("工作流仍忙"));
+    if(reason)reason->clear();
+    return true;
 }
 bool TestWindow::IsGrayHistogramReady() const
 {
@@ -6681,9 +6868,36 @@ void TestWindow::BuildSession()
 }
 ModulePanel* TestWindow::GetModule(const QString& name) const
 {
-    const auto resolved = name == "PartEdit" ? QString("Part") : name;
-    for (auto* module : GetRuntime().modules) if (module->GetName() == resolved) return module;
+    return GetModuleForRuntime(m_activeRuntime, name);
+}
+SessionRuntime* TestWindow::RuntimeForSource(const QString& sourceDatasetId) const
+{
+    if (sourceDatasetId.isEmpty()) return m_activeRuntime;
+    auto runtimes = m_sessionManager.GetRuntimes();
+    if (runtimes.empty() && m_activeRuntime) runtimes.push_back(m_activeRuntime);
+    for (auto* runtime : runtimes) {
+        if (!runtime) continue;
+        const auto session = runtime->runtime.GetSession();
+        if (!session) continue;
+        const auto input = session->GetImageDescriptor();
+        if (!input) continue;
+        if (QString::fromStdString(input->metadata.identity.datasetId) == sourceDatasetId)
+            return runtime;
+    }
     return nullptr;
+}
+ModulePanel* TestWindow::GetModuleForRuntime(SessionRuntime* runtime, const QString& name) const
+{
+    if (!runtime) return nullptr;
+    const auto resolved = name == "PartEdit" ? QString("Part") : name;
+    for (auto* module : runtime->modules)
+        if (module && module->GetName() == resolved) return module;
+    return nullptr;
+}
+PrototypePage* TestWindow::GetPageForRuntime(SessionRuntime* runtime, const QString& pageId) const
+{
+    if (!runtime) return nullptr;
+    return dynamic_cast<PrototypePage*>(runtime->pageById.value(PrototypePageId(pageId)));
 }
 void TestWindow::SetViewsVisible(bool visible) {m_viewsVisible=visible;if(m_viewGrid)m_viewGrid->setVisible(visible);GetRuntime().pump.SetVisible();}
 bool TestWindow::StopSession()
@@ -13567,6 +13781,37 @@ void TestWindow::BindActiveRuntimeUi()
 
 void TestWindow::BuildRuntimePages()
 {
+        // 模块结果目录（m_nodes）与场景树双向镜像选择：只改选中，不触发 SetNode/业务动作。
+        for (auto* module : GetRuntime().modules) {
+            auto* tree = module ? module->GetCatalogTree() : nullptr;
+            if (!tree || tree->property("selectionMirrored").toBool()) continue;
+            tree->setProperty("selectionMirrored", true);
+            SessionRuntime* owner = &GetRuntime();
+            connect(tree, &QTreeWidget::itemSelectionChanged, this, [this, tree, owner] {
+                if (m_syncingTreeSelection || owner != m_activeRuntime || !m_objects) return;
+                QJsonArray ids;
+                QString primaryId;
+                for (auto* item : tree->selectedItems()) {
+                    if (!item) continue;
+                    const auto node = item->data(0, Qt::UserRole).toJsonObject();
+                    const auto id = node["id"].toString();
+                    auto ref = node["ref"].toString();
+                    if (ref.isEmpty()) { const int colon = id.indexOf(':'); if (colon >= 0) ref = id.mid(colon + 1); }
+                    if (!id.isEmpty()) ids.append(id);
+                    if (!ref.isEmpty()) ids.append(ref);
+                    if (item == tree->currentItem() && !id.isEmpty()) {
+                        // 场景树节点 id 是模块目录 id（如 surface:<mesh>），ObjectBrowser
+                        // 发布节点统一为 published:<mesh>；批次保持原 id。
+                        primaryId = (id.startsWith("part-batch:") || id == "parts-unbatched" || ref.isEmpty())
+                            ? id : QStringLiteral("published:") + ref;
+                    }
+                }
+                if (ids.isEmpty() && !tree->selectedItems().isEmpty()) return;
+                m_syncingTreeSelection = true;
+                m_objects->ApplyExternalSelection(ids, primaryId);
+                m_syncingTreeSelection = false;
+            });
+        }
         for (auto* page : GetRuntime().modules) {
             GetRuntime().browsers->addWidget(page->GetBrowser());
             GetRuntime().statisticsPages->addWidget(page->GetStatisticsWidget());GetRuntime().grayPages->addWidget(page->GetGrayStatisticsWidget());

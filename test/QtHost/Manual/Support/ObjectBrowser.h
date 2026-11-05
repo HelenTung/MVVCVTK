@@ -3,6 +3,8 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QStringList>
+#include <QHash>
+#include <QSet>
 #include <functional>
 #include <optional>
 class QTreeWidget;
@@ -11,6 +13,18 @@ class QLineEdit;
 class QPushButton;
 class QLabel;
 namespace Manual {
+// 本地选择上下文：只投影当前选中对象，不写业务状态、不扩 Host/SDK。
+// 冻结的 onSelection 仍只发 ROI 叶；非 ROI 对象只进本上下文，不伪装成 ROI。
+struct ObjectSelectionContext final {
+    QStringList selectedIds;
+    QStringList selectedRefs;
+    QString primaryId;
+    QString primaryRef;
+    QString type;
+    QString source;
+    int count = 0;
+    QString batchId;
+};
 // 只保存目录投影与选择，不持有体素、网格或业务状态。
 // 界面按原型：单列场景树、source 根、分类折叠、可见性眼睛、ROI 分组与新建分组入口。
 class ObjectBrowser final : public QWidget {
@@ -23,6 +37,11 @@ public:
     std::function<void(const QString&,const QString&)> onReport;
     // 树选中投影：只传当前选中的对象节点（分组/批次展开为成员），不写业务状态。
     std::function<void(const QJsonArray&)> onSelection;
+    // 通用选择上下文：ROI 与非 ROI 对象都投影；冻结的 onSelection 仍只发 ROI 叶。
+    std::function<void(const ObjectSelectionContext&)> onSelectionContextChanged;
+    ObjectSelectionContext GetSelectionContext() const;
+    // 65 的组合根可把模块场景树选择镜像进来；只改树选中并更新上下文，不触发动作。
+    void ApplyExternalSelection(const QJsonArray& ids, const QString& primaryId = {});
     // 测试钩子与窗口菜单共用同一场景树对象；不复制模型。
     void SetSearchText(const QString& text);
     void CollapseSourceRoot();
@@ -50,7 +69,14 @@ private:
     void Rebuild();
     void UpdateSelectionSummary();
     QJsonArray SelectedRoiNodes() const;
+    QJsonArray SelectedObjectNodes() const;
     bool CheckboxHit(QTreeWidgetItem* item, const QPoint& viewportPos) const;
+    // 每源根投影：legacyRoot 复用既有叶/组构造，只做来源归属与八类父节点归位。
+    QJsonArray BuildSourceRoots(const QJsonObject& legacyRoot, const QJsonArray& sources,
+        const QJsonObject& graph, const QString& current);
+    bool IsKnownSource(const QString& sourceDatasetId) const;
+    QString CurrentSourceId() const;
+    void ShowTreeStatus(const QString& text);
     QTreeWidget* m_tree = nullptr;
     QLineEdit* m_search = nullptr;
     QPushButton* m_addGroup = nullptr;
@@ -69,5 +95,12 @@ private:
     QStringList m_lastRoiActions;
     std::optional<double> m_lastOpacity;
     QString m_lastCurrentName;
+    // 每源模式输入；为空时保持既有单根行为，兼容既有探针/测试调用。
+    QJsonArray m_lastSources;
+    QSet<QString> m_knownSourceIds;
+    // 本地空组归属的数据源；切换活动源后不把组搬到别的源下。
+    QHash<QString, QString> m_localGroupSource;
+    int m_unattributedCount = 0;
+    ObjectSelectionContext m_selectionContext;
 };
 }

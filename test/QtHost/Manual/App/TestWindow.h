@@ -61,6 +61,10 @@ public:
     void RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
         const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
     ModulePanel* GetModule(const QString& name) const;
+    // 树端动作按 $sourceDatasetId 精确路由；空 ID 才走活动运行时。
+    SessionRuntime* RuntimeForSource(const QString& sourceDatasetId) const;
+    ModulePanel* GetModuleForRuntime(SessionRuntime* runtime, const QString& name) const;
+    PrototypePage* GetPageForRuntime(SessionRuntime* runtime, const QString& pageId) const;
     // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
     void ShowPage(const QString& pageId);
     // 当前可见页对应的后端模块；报告页没有模块。
@@ -83,6 +87,8 @@ public:
     void OpenRaw(const QString& path, const QJsonArray& dimensions = {}, const QJsonArray& spacing = {},
         const QJsonArray& origin = {}, const QJsonArray& direction = {}, const QString& valueType = {});
     bool HasActiveData() const;
+    // 取证链入口：本次加载/激活已到真实终态且 descriptor 与该激活匹配、工作流空闲。
+    bool GetIsDataEvidenceReady(QString* reason = nullptr) const;
     bool IsGrayHistogramReady() const;
     // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。
     bool ApplyState(const QString& state);
@@ -405,6 +411,8 @@ private:
     QJsonObject m_objectGraph;
     QJsonArray m_objectRegions;
     std::vector<QJsonArray> m_objectModules;
+    // 场景树与模块结果目录双向镜像选择时的重入保护；不写业务状态。
+    bool m_syncingTreeSelection = false;
     QString m_objectInput;
     std::optional<double> m_objectOpacity;
     QLabel* m_measurements = nullptr;
