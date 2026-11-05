@@ -13459,6 +13459,12 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         UpdateMeasurements();
         ApplySurfaceDisplayDefault();
         MaybeRequestContourForSliceChange();
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) {
+            GetRuntime().surfacePreviewDisplayed = feature->GetHasContourPreview()
+                || feature->GetPreviewSnapshot() != nullptr;
+        }
+        UpdateSurfacePreviewRoiButton();
         QueueObserve();
     };
     runtime.pump.onViewRendered = [this, &runtime](const HostViewRenderResult& rendered) {
@@ -13468,6 +13474,10 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     };
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"))) {
+            if (feature->GetHasContourPreview()) GetRuntime().surfacePreviewDisplayed = true;
+        }
         if (GetRuntime().surfaceContourFramePending) {
             std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
             GetRuntime().surfaceContourFramePending = false;
