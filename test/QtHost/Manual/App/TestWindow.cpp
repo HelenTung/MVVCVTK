@@ -4640,7 +4640,7 @@ bool TestWindow::GetIsDataEvidenceFailed(QString* reason) const
 {
     const auto fail=[reason](const QString& text){if(reason)*reason=text;return true;};
     if(reason)reason->clear();
-    if(!m_dataEvidence.isValid || m_dataEvidence.runtime!=m_activeRuntime)return false;
+    if(!m_dataEvidence.isValid || !m_dataEvidence.runtime || m_dataEvidence.runtime!=m_activeRuntime)return false;
     const auto loadRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.loadOperationId);
     if(!loadRecord.isEmpty() && loadRecord.value(QStringLiteral("isTerminal")).toBool()){
         if(loadRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded"))
@@ -14382,7 +14382,10 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     const auto createRoi=[&](SessionRuntime* runtime,QString* roiRef)->bool{
         auto* data=GetModuleForRuntime(runtime,"Data");
         if(!data)return false;
-        const auto operation=data->SendAction("EditRoiBox",data->GetActionParameters("EditRoiBox"));
+        std::uint64_t operation=0;
+        try{operation=data->SendAction("EditRoiBox",data->GetActionParameters("EditRoiBox"));}
+        catch(const std::exception& error){
+            note(QStringLiteral("TREE_SOURCES ROI_CREATE exception=%1").arg(QString::fromUtf8(error.what())));return false;}
         if(!waitUntil([&]{return runtime->records.GetRecord(operation).value(QStringLiteral("isTerminal")).toBool();},60000))return false;
         const auto record=runtime->records.GetRecord(operation);
         note(QString("TREE_SOURCES ROI_CREATE status=%1 message=%2")
