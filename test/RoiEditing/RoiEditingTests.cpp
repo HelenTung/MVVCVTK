@@ -508,7 +508,22 @@ void TestCurves()
         camera->SetParallelProjection(true);camera->SetParallelScale(2);camera->SetClippingRange(.1,100);
         Require(main->window->GetSize()[0]==128 && main->window->GetSize()[1]==128,"shape frame fixture viewport changed");
         main->window->Render();main->window->WaitForCompletion();
+        // 默认控制点（d7521f57）是独立 handle actor；形状边界读回只临时排除该 actor，
+        // 边界断言与阈值保持不变。handle 的 mapper 输入只有 verts，边界 actor 含 lines/polys。
+        std::vector<vtkActor*> handleActors;
+        if(auto* actors=main->renderer->GetActors()){
+            actors->InitTraversal();
+            while(auto* actor=actors->GetNextActor()){
+                if(!actor->GetVisibility() || !actor->GetMapper())continue;
+                auto* poly=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+                if(poly && poly->GetNumberOfVerts()>0 && poly->GetNumberOfLines()==0 && poly->GetNumberOfPolys()==0){
+                    handleActors.push_back(actor);actor->SetVisibility(false);
+                }
+            }
+        }
+        main->window->Render();main->window->WaitForCompletion();
         std::unique_ptr<unsigned char[]> on(main->window->GetRGBACharPixelData(0,0,127,127,0));
+        for(auto* actor:handleActors)actor->SetVisibility(true);
         RoiEditingRequest visible;visible.action=RoiEditingAction::SetVisible;visible.isVisible=false;
         Require(editor.SendRequest(visible).error==RoiError::None,"shape Hide failed");
         main->window->Render();main->window->WaitForCompletion();
@@ -522,7 +537,7 @@ void TestCurves()
             else distance=std::hypot(u,v)-radius*32;
             unsupported+=std::abs(distance)>4;
         }
-        std::cout<<"vg-shape-observed rounded="<<rounded<<" changed="<<changed<<" quadrants="<<quadrants<<" unsupported="<<unsupported<<std::endl;
+        std::cout<<"vg-shape-observed rounded="<<rounded<<" changed="<<changed<<" quadrants="<<quadrants<<" unsupported="<<unsupported<<" handles="<<handleActors.size()<<std::endl;
         Require(changed>=40 && quadrants==15 && unsupported==0,"new shape draw does not match its independent projected boundary");
         visible.isVisible=true;Require(editor.SendRequest(visible).error==RoiError::None,"shape Show failed");
         std::cout<<"vg-shape-frame rounded="<<rounded<<" supported_pixels="<<changed<<" quadrants="<<quadrants<<" unsupported="<<unsupported<<'\n';
