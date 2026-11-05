@@ -4571,17 +4571,22 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
                          <<" message="<<loadRecord.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString().toStdString()<<'\n';
                 timer->stop();timer->deleteLater();return;
             }
-            // 本次 Load 的 acceptedRevision 必须在 Load 成功后固定，后续 ready 不再
-            // 用任意当前 active 反推。
-            const auto loadCurrent=loadRecord.value(QStringLiteral("current")).toObject();
-            // acceptedRevision 以本次 Load 成功后快照的 acceptedRevision 为准；记录 current
-            // 可能仍是旧 descriptor，只作最后回退。
-            auto acceptedRevision=GetRefText(snapshot->load.acceptedRevision);
-            if(acceptedRevision.isEmpty())acceptedRevision=loadCurrent.value(QStringLiteral("dataRevision")).toString();
-            m_dataEvidence.acceptedRevision=acceptedRevision;
-            if(acceptedRevision.isEmpty())
-                std::cout<<"OPENRAW_ACCEPTED_MISSING load="<<m_dataEvidence.loadOperationId<<'\n';
+            // 先等本次 Load 在快照中到达获接纳/激活状态：状态与 acceptedRevision 由 Host
+            // 同一次赋值，避免用尚未刷新的旧快照判定 accepted 缺失。
             if(snapshot->load.status!=DataLoadStatus::Accepted && snapshot->load.status!=DataLoadStatus::Active)return;
+            // 本次 Load 的 acceptedRevision 只认 Load 成功后的快照；Load 记录的 current
+            // 可能仍是旧 descriptor，不得作为 accepted 的替代。
+            const auto acceptedRevision=GetRefText(snapshot->load.acceptedRevision);
+            m_dataEvidence.acceptedRevision=acceptedRevision;
+            if(acceptedRevision.isEmpty()){
+                const auto reason=QString("OPENRAW_ACCEPTED_MISSING load=%1 status=%2")
+                    .arg(static_cast<qulonglong>(m_dataEvidence.loadOperationId))
+                    .arg(static_cast<int>(snapshot->load.status));
+                std::cout<<reason.toStdString()<<'\n';
+                // accepted 缺失时不能发激活（否则会沿用旧 active），有界失败并保留明确原因。
+                m_dataEvidence.failureReason=reason;
+                timer->stop();timer->deleteLater();return;
+            }
             m_dataEvidence.activationOperationId=panel->SendAction("ActivateAccepted",{});
             m_rawActivating=true;return;
         }
@@ -4659,6 +4664,7 @@ bool TestWindow::GetIsDataEvidenceFailed(QString* reason) const
     const auto fail=[reason](const QString& text){if(reason)*reason=text;return true;};
     if(reason)reason->clear();
     if(!m_dataEvidence.isValid || !m_dataEvidence.runtime || m_dataEvidence.runtime!=m_activeRuntime)return false;
+    if(!m_dataEvidence.failureReason.isEmpty())return fail(m_dataEvidence.failureReason);
     const auto loadRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.loadOperationId);
     if(!loadRecord.isEmpty() && loadRecord.value(QStringLiteral("isTerminal")).toBool()){
         if(loadRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded"))

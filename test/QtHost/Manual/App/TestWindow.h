@@ -309,6 +309,8 @@ private:
         QString datasetId;
         QString sourceId;
         QString acceptedRevision;
+        // 本次意图的确定性失败原因（如有），供证据门禁有界失败；不参与 ready 判定。
+        QString failureReason;
         std::uint64_t loadOperationId = 0;
         std::uint64_t activationOperationId = 0;
     };
