@@ -491,6 +491,12 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         if(qApp->property("measureUiResponsiveness").toBool()&&!record["isTerminal"].toBool()){std::fprintf(stdout,"UI_PHASE operation=%s phase=%s\n",m_responseOperation.toUtf8().constData(),m_responseStep.toUtf8().constData());std::fflush(stdout);}
         AppendLog(GetFlowText(record),GetModuleText(record["module"].toString()));
         const auto status = record["status"].toString();
+        // 正式结果落地后立即丢弃轮廓预览，正式显示接管；预览不得残留。
+        if(record["module"].toString()==QStringLiteral("Surface") && record["isTerminal"].toBool()
+            && (record["action"].toString()==QStringLiteral("GlobalAutomatic")
+                || record["action"].toString()==QStringLiteral("Determine"))
+            && (status==QStringLiteral("Succeeded") || status==QStringLiteral("SucceededWithDisplayFailure")))
+            ClearSurfacePreviewDisplay();
         const auto tone = status=="Failed" || status=="Rejected" || status=="InvalidInput" ? "error"
             : status=="Cancelled" || status=="SucceededWithDisplayFailure" ? "warning" : !record["isTerminal"].toBool() ? "busy" : "neutral";
         if(!record["isTerminal"].toBool())m_lastOutcome.clear();
@@ -593,6 +599,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         UpdateInputIdentity();
         UpdateMeasurements();
         ApplySurfaceDisplayDefault();
+        MaybeRequestContourForSliceChange();
         QueueObserve();
     };
     m_pump.onViewRendered = [this](const HostViewRenderResult& rendered) {
@@ -601,6 +608,10 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         if (state) m_records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
     };
     m_pump.onRendered = [this] {
+        if (m_surfaceContourFramePending) {
+            std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << m_surfaceContourFrameClock.elapsed() << '\n';
+            m_surfaceContourFramePending = false;
+        }
         UpdateMeasurements();
         QueueObserve();
     };
@@ -920,6 +931,7 @@ void TestWindow::SetActiveView(int index)
     m_activeView=index;
     std::cout<<"ACTIVEVIEW id="<<m_views[index].id.toStdString()<<'\n';
     UpdateActiveLines();
+    if(m_isReady)MaybeRequestContourForSliceChange();
 }
 void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
 {
@@ -2354,12 +2366,36 @@ void TestWindow::SyncNavigation()
     }
     const auto currentPageId = prototype ? prototype->GetPageId() : QString();
     if (currentPageId != m_lastPageId) {
+        const auto previousPageId = m_lastPageId;
         const bool wasSurface = m_lastPageId == QStringLiteral("surface");
         const bool isSurface = currentPageId == QStringLiteral("surface");
         m_lastPageId = currentPageId;
+        if (!previousPageId.isEmpty() && previousPageId != QStringLiteral("surface"))
+            LeaveModeSession(previousPageId);
         if (isSurface && !wasSurface) EnterSurfaceMode();
         else if (wasSurface && !isSurface) LeaveSurfaceMode();
     }
+}
+void TestWindow::MaybeRequestContourForSliceChange()
+{
+    if (!m_surfaceModeActive || SurfaceFormalDisplayEnabled()) return;
+    const auto session = GetSession();
+    if (!session) return;
+    // 预览只针对当前一个切片平面：优先当前激活的切片视图，否则用 XY（TopDown）。
+    QString viewId;
+    const int active = GetActiveView();
+    if (active >= 0 && active < static_cast<int>(m_views.size())) viewId = m_views[active].id;
+    if (!viewId.startsWith(QStringLiteral("slice-"))) viewId = QStringLiteral("slice-top-down");
+    const auto state = session->GetRenderViewState({viewId.toStdString()});
+    if (!state) return;
+    bool changed = viewId != m_surfaceContourViewId || !m_surfaceContourCursorValid;
+    for (int axis = 0; axis < 3 && !changed; ++axis)
+        changed = std::abs(state->cursorWorld[axis] - m_surfaceContourCursor[axis]) > 1e-6;
+    if (!changed) return;
+    m_surfaceContourViewId = viewId;
+    m_surfaceContourCursor = state->cursorWorld;
+    m_surfaceContourCursorValid = true;
+    if (m_surfacePreviewDebounce) m_surfacePreviewDebounce->start();
 }
 void TestWindow::ConnectSurfacePreviewInputs()
 {
@@ -2369,7 +2405,7 @@ void TestWindow::ConnectSurfacePreviewInputs()
     if (!m_surfacePreviewDebounce) {
         m_surfacePreviewDebounce = new QTimer(this);
         m_surfacePreviewDebounce->setSingleShot(true);
-        m_surfacePreviewDebounce->setInterval(500);
+        m_surfacePreviewDebounce->setInterval(200);
         connect(m_surfacePreviewDebounce, &QTimer::timeout, this, &TestWindow::RequestSurfacePreview);
     }
     const auto startDebounce = [this] {
@@ -2387,8 +2423,40 @@ void TestWindow::EnterSurfaceMode()
 {
     if (m_surfaceModeActive) return;
     m_surfaceModeActive = true;
+    m_surfaceContourCursorValid = false;
     ConnectSurfacePreviewInputs();
     RequestSurfacePreview();
+}
+void TestWindow::LeaveModeSession(const QString& pageId)
+{
+    // 只结束页面控件/候选会话；正式结果仍由数据图持有。
+    if (pageId == QStringLiteral("crop")) {
+        auto* crop = GetModule(QStringLiteral("Crop"));
+        if (!crop) return;
+        crop->Observe(false);
+        if (!crop->GetObservedState().value(QStringLiteral("isActive")).toBool()) return;
+        if (!crop->GetActions().contains(QStringLiteral("Exit"))) return;
+        crop->SendAction(QStringLiteral("Exit"), {},
+            [](const QString& status, const QJsonObject& result) {
+                std::cout << "PAGELEAVE Crop Exit status=" << status.toStdString()
+                          << " message=" << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
+            });
+        return;
+    }
+    if (pageId == QStringLiteral("part")) {
+        auto* part = GetModule(QStringLiteral("Part"));
+        if (!part) return;
+        part->Observe(false);
+        const auto state = part->GetObservedState();
+        if (!state.value(QStringLiteral("hasPreview")).toBool()) return;
+        const auto previewId = state.value(QStringLiteral("previewId")).toString();
+        if (previewId.isEmpty() || !part->GetActions().contains(QStringLiteral("Discard"))) return;
+        part->SendAction(QStringLiteral("Discard"), {{QStringLiteral("previewId"), previewId}},
+            [](const QString& status, const QJsonObject& result) {
+                std::cout << "PAGELEAVE Part Discard status=" << status.toStdString()
+                          << " message=" << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
+            });
+    }
 }
 void TestWindow::LeaveSurfaceMode()
 {
@@ -2407,6 +2475,12 @@ void TestWindow::LeaveSurfaceMode()
 void TestWindow::RequestSurfacePreview()
 {
     if (!m_surfaceModeActive) return;
+    // 显示优先级：正式结果显示已启用时，预览不覆盖正式结果。
+    if (SurfaceFormalDisplayEnabled()) {
+        m_surfacePreviewRestart = false;
+        if (m_surfacePreviewDebounce) m_surfacePreviewDebounce->stop();
+        return;
+    }
     // 正式测定在途：不预览、不补发；结束也不自动补一次。
     if (SurfaceFormalBusy()) {
         m_surfacePreviewRestart = false;
@@ -2440,8 +2514,48 @@ void TestWindow::SendSurfacePreview()
     m_surfacePreviewRestart = false;
     m_surfacePreviewBusy = true;
     ++m_surfacePreviewSendCount;
-    const auto actionId = surface->SendAction(QStringLiteral("Preview"), {},
+    // 轻量轮廓预览：只算当前一个切片平面的 2D 等值线，不再触发完整表面提取。
+    // 自动阈值尚未就绪时短延时重试，不占用 Compute busy，也不阻塞正式测定入口。
+    const auto observed = surface->GetObservedState();
+    const double iso = observed.value(QStringLiteral("isoEstimate")).toObject()
+        .value(QStringLiteral("iso")).toDouble();
+    if (!(iso > 0.0) || !std::isfinite(iso)) {
+        m_surfacePreviewBusy = false;
+        QTimer::singleShot(300, this, [this] {
+            if (m_surfaceModeActive && !m_surfacePreviewBusy && !SurfaceFormalBusy())
+                SendSurfacePreview();
+        });
+        return;
+    }
+    QJsonArray cursor{0.0, 0.0, 0.0};
+    QString targetView = QStringLiteral("slice-top-down");
+    int planeRole = 2; // HostRenderViewRole::TopDownSlice
+    const int activeView = GetActiveView();
+    if (activeView >= 0 && activeView < static_cast<int>(m_views.size())
+        && m_views[activeView].id.startsWith(QStringLiteral("slice-")))
+        targetView = m_views[activeView].id;
+    if (targetView == QStringLiteral("slice-front-back")) planeRole = 1;
+    else if (targetView == QStringLiteral("slice-left-right")) planeRole = 0;
+    if (const auto session = GetSession()) {
+        const auto state = session->GetRenderViewState({targetView.toStdString()});
+        if (state) for (int axis = 0; axis < 3; ++axis) cursor[axis] = state->cursorWorld[axis];
+    }
+    m_surfaceContourViewId = targetView;
+    for (int axis = 0; axis < 3; ++axis) m_surfaceContourCursor[axis] = cursor[axis].toDouble();
+    m_surfaceContourCursorValid = true;
+    m_surfaceContourFramePending = true;
+    m_surfaceContourFrameClock.start();
+    QTimer::singleShot(2000, this, [this] {
+        if (!m_surfaceContourFramePending) return;
+        std::cout << "SURFACE_CONTOUR_VISIBLE timeout ms="
+                  << m_surfaceContourFrameClock.elapsed() << '\n';
+        m_surfaceContourFramePending = false;
+    });
+    const auto actionId = surface->SendAction(QStringLiteral("ContourPreview"),
+        {{QStringLiteral("iso"), iso}, {QStringLiteral("cursor"), cursor},
+         {QStringLiteral("planeRole"), planeRole}, {QStringLiteral("targetView"), targetView}},
         [this](const QString& status, const QJsonObject&) {
+            std::cout << "SURFACE_CONTOUR status=" << status.toStdString() << '\n';
             m_surfacePreviewBusy = false;
             if (status == QStringLiteral("Succeeded")
                 || status == QStringLiteral("SucceededWithDisplayFailure"))
@@ -2489,6 +2603,16 @@ void TestWindow::ClearSurfacePreviewDisplay()
     m_surfacePreviewBusy = false;
     m_surfacePreviewStopping = false;
     m_surfacePreviewRequestId = 0;
+}
+bool TestWindow::SurfaceFormalDisplayEnabled() const
+{
+    auto* surface = GetModule(QStringLiteral("Surface"));
+    if (!surface) return false;
+    const auto state = surface->GetObservedState();
+    return !state.value(QStringLiteral("mesh")).toString().isEmpty()
+        && state.value(QStringLiteral("isOverlayVisible")).toBool()
+        && (state.value(QStringLiteral("is3DVisible")).toBool()
+            || state.value(QStringLiteral("isSliceVisible")).toBool());
 }
 bool TestWindow::SurfaceFormalBusy() const
 {

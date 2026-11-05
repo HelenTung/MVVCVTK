@@ -193,6 +193,8 @@ private:
     // 表面测定模式：进入异步预览当前阈值，离开停止在途预览并清理显示。
     void EnterSurfaceMode();
     void LeaveSurfaceMode();
+    // 页面退出只结束该页的控件/候选会话，不删除正式算法结果。
+    void LeaveModeSession(const QString& pageId);
     void ConnectSurfacePreviewInputs();
     void RequestSurfacePreview();
     void SendSurfacePreview();
@@ -200,6 +202,8 @@ private:
     void ClearSurfacePreviewDisplay();
     // 正式表面计算在途时不得补发自动预览，否则正式结果落地后会被排队预览覆盖。
     bool SurfaceFormalBusy() const;
+    // 正式结果显示已启用（有正式网格且总显隐/图层至少一层可见）时，预览不得覆盖正式。
+    bool SurfaceFormalDisplayEnabled() const;
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     // 声明在 public 区，供 main.cpp 的交互入口调用。
     PrototypePage* ActivePage() const;
@@ -433,5 +437,13 @@ private:
     std::uint64_t m_surfacePreviewRequestId = 0;
     int m_surfacePreviewSendCount = 0;
     QTimer* m_surfacePreviewDebounce = nullptr;
+    // 当前预览平面：只保留一个切片的轮廓；平面/位置变化时丢弃旧轮廓并重算。
+    QString m_surfaceContourViewId;
+    std::array<double, 3> m_surfaceContourCursor{ 0.0, 0.0, 0.0 };
+    bool m_surfaceContourCursorValid = false;
+    // 预览请求→首帧可见的端到端计时（仅测试取证）。
+    bool m_surfaceContourFramePending = false;
+    QElapsedTimer m_surfaceContourFrameClock;
+    void MaybeRequestContourForSliceChange();
 };
 }
