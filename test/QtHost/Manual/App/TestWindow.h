@@ -2,6 +2,7 @@
 #pragma once
 #include "TestSession.h"
 #include "DatasetSessionManager.h"
+#include "SessionRuntime.h"
 #include "TestWorkflow.h"
 #include "QtHostPump.h"
 #include "Support/TestRecordWriter.h"
@@ -47,16 +48,7 @@ class InputIdentityLabel;
 class PrototypePage;
 class TransferEditor;
 class TestWindow final : public QMainWindow {
-    struct View { QString id; QVTKOpenGLNativeWidget* widget; vtkSmartPointer<vtkGenericOpenGLRenderWindow> window; QWidget* frame; };
-    // 每个数据集一份运行时；当前只有一份，阶段 2 由 DatasetSessionManager 持有并切换活动指针。
-    struct SessionRuntime {
-        TestSession runtime;
-        TestWorkflow workflow;
-        TestRecordWriter records;
-        HostFieldSync hostSync;
-        QtHostPump pump;
-        std::vector<View> views;
-    };
+    using View = SessionView;
     SessionRuntime& GetRuntime() const { return *m_activeRuntime; }
 public:
     explicit TestWindow(std::uint64_t budgetMiB = 0);
@@ -259,7 +251,11 @@ private:
     };
     // 当前活动数据集运行时；阶段 2 由管理器按 key 持有多份并切换活动指针。
     DatasetSessionManager m_sessionManager;
-    std::unique_ptr<SessionRuntime> m_activeRuntime = std::make_unique<SessionRuntime>();
+    // 首次启动的运行时在 BuildSession 时移交给管理器；禁用管理器时由本对象持有。
+    std::unique_ptr<SessionRuntime> m_bootstrapRuntime;
+    SessionRuntime* m_activeRuntime = nullptr;
+    // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。
+    std::vector<ViewSlot> m_viewSlots;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
     bool m_dragCapture = false;
     std::vector<qint64> m_dragFrames;

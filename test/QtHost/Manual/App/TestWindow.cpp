@@ -420,6 +420,9 @@ QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QStrin
 }
 TestWindow::TestWindow(std::uint64_t budgetMiB)
 {
+    // 启动期先创建一个运行时承载回调与视图；BuildSession 时按管理器开关移交或保留。
+    m_bootstrapRuntime = std::make_unique<SessionRuntime>();
+    m_activeRuntime = m_bootstrapRuntime.get();
     GetRuntime().workflow.resources = GetTestResources(budgetMiB);
     setWindowTitle(QString("%1 %2").arg(Manual::kApplicationName, Manual::kApplicationVersion));
     setAcceptDrops(true);
@@ -801,16 +804,20 @@ void TestWindow::BuildViewGrid()
         auto* frame=new ViewFrame;frame->setObjectName("viewFrame_"+ids[i]);frame->setMinimumSize(160,120);
         frame->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         auto* fields=new QVBoxLayout(frame);fields->setContentsMargins(2,2,2,2);fields->setSpacing(0);
-        auto window=vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();window->SetAlphaBitPlanes(1);window->SetMultiSamples(0);
         auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);
-        widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);widget->setRenderWindow(window);
+        widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         fields->addWidget(widget,1);widget->installEventFilter(this);frame->installEventFilter(this);
         // 诊断：记录每次 Qt 合成（paint）耗时；整卷视图收缩/展开时的长停顿需要区分到具体视窗。
         auto* paintClock=new QElapsedTimer;
         QObject::connect(widget,&QOpenGLWidget::aboutToCompose,widget,[paintClock]{paintClock->start();});
         QObject::connect(widget,&QOpenGLWidget::frameSwapped,widget,[this,id=ids[i],paintClock]{SetSynchronousSpan("View.Paint."+id,paintClock->nsecsElapsed());});
-        GetRuntime().views.push_back({ids[i],widget,window,frame});
+        m_viewSlots.push_back({ids[i],widget,frame});
     }
+    // 启动运行时按视图槽创建自己的 4 个渲染窗口；窗口按运行时隔离，控件只绑定活动窗口。
+    if (!GetRuntime().BuildViews(m_viewSlots) || GetRuntime().views.size()!=m_viewSlots.size())
+        throw std::runtime_error("测试视图运行时创建失败");
+    for(std::size_t index=0;index<GetRuntime().views.size();++index)
+        GetRuntime().views[index].widget->setRenderWindow(GetRuntime().views[index].window);
     SetViewLayout(0);
     m_center=new QStackedWidget(this);m_center->setObjectName("centerStack");
     m_center->addWidget(m_viewGrid);
@@ -6115,11 +6122,15 @@ void TestWindow::BuildSession()
             config.renderViews.push_back(std::move(view));
         }
         GetRuntime().pump.SetConfig(config);
-        // 阶段 1：默认经 DatasetSessionManager 建单会话；MVVCVTK_DATASET_SESSIONS=0
-        // 时走 A 之前的直连路径，两条路径共享同一份 config 与后续流程。
+        // 阶段 2：启用管理器时把启动运行时移交为 "default"；禁用时保持由本对象持有。
         if (m_sessionManager.GetIsEnabled()) {
-            auto session = m_sessionManager.BuildOrReuse(std::move(config), "default");
-            if (!session || !GetRuntime().runtime.AdoptSession(session))
+            if (m_bootstrapRuntime) {
+                auto* adopted = m_sessionManager.AdoptRuntime("default", m_bootstrapRuntime);
+                if (!adopted) throw std::runtime_error("测试会话运行时接管失败");
+                m_activeRuntime = adopted;
+            }
+            if (!GetRuntime().runtime.GetSession()
+                && !GetRuntime().runtime.BuildSession(std::move(config)))
                 throw std::runtime_error("测试会话创建失败");
         }
         else if (!GetRuntime().runtime.BuildSession(std::move(config))) {

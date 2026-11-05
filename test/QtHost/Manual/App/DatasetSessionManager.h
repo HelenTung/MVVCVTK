@@ -1,12 +1,13 @@
 // 测试用途：按数据集归属宿主会话的薄管理器。
-// 阶段 1 只建立“单会话经管理器创建”的等价路径，并提供所有绑定到会话的
-// 状态（显示参数/相机/特性结果）以后按数据集隔离的落点；多数据集切换在
-// 阶段 2 才启用。降级开关 MVVCVTK_DATASET_SESSIONS=0 时调用方走旧路径。
+// 阶段 2：按 key 持有多个 SessionRuntime（默认上限 2），活动 key 由调用方切换；
+// 本类只做归属、上限与停止，不触碰 UI。降级开关 MVVCVTK_DATASET_SESSIONS=0
+// 时调用方保持单运行时直连路径。
 #pragma once
 
-#include "Host/VtkAppHostSession.h"
+#include "SessionRuntime.h"
 
-#include <cstdint>
+#include <cstddef>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -15,36 +16,37 @@ class DatasetSessionManager final {
 public:
     DatasetSessionManager();
 
-    // 环境变量只影响“是否经管理器创建会话”，不改任何核心契约。
+    // 环境变量只影响调用方是否经管理器持有运行时，不改任何核心契约。
     static bool GetIsEnabledByEnvironment();
     bool GetIsEnabled() const noexcept { return m_isEnabled; }
     void SetEnabled(const bool isEnabled) noexcept { m_isEnabled = isEnabled; }
 
-    // 阶段 1：同一 key 复用；不同 key 返回 nullptr（多数据集在阶段 2 接管）。
-    std::shared_ptr<VtkAppHostSession> BuildOrReuse(
-        HostSessionConfig config, const std::string& datasetKey);
+    // 接管一个已创建好的运行时。成功时 runtime 被移入管理器并返回裸指针；
+    // 失败（key 重复、上限已满、未启用）时保持调用方所有权，不做静默销毁。
+    SessionRuntime* AdoptRuntime(
+        const std::string& datasetKey, std::unique_ptr<SessionRuntime>& runtime);
 
-    std::shared_ptr<VtkAppHostSession> GetSession() const noexcept
+    SessionRuntime* Find(const std::string& datasetKey) const;
+    SessionRuntime* GetActive() const;
+    const std::string& GetActiveKey() const noexcept { return m_activeKey; }
+    bool SetActive(const std::string& datasetKey);
+
+    std::size_t GetCount() const noexcept { return m_runtimes.size(); }
+    std::size_t GetMaxSessions() const noexcept { return m_maxSessions; }
+    void SetMaxSessions(const std::size_t maxSessions) noexcept
     {
-        return m_session;
+        m_maxSessions = maxSessions == 0 ? 1 : maxSessions;
     }
-    const std::string& GetDatasetKey() const noexcept { return m_key; }
 
-    // 只关闭自己创建过的会话；不重复 Stop 外部已停止的对象。
-    bool Stop();
-
-    struct BuildTiming final {
-        std::int64_t createUs = 0;
-        std::int64_t buildUs = 0;
-        std::int64_t totalUs = 0;
-        bool isBuilt = false;
-    };
-    // 测试证据：构造与 BuildSession 各自耗时；失败也返回已测得的部分。
-    static BuildTiming MeasureBuild(HostSessionConfig config);
+    // 停止并移除一个运行时；若移除的是活动项，活动 key 清空。
+    bool Remove(const std::string& datasetKey);
+    // 停止所有运行时的泵与宿主会话，保留对象本身以便窗口收尾。
+    void StopAll();
 
 private:
     bool m_isEnabled = true;
-    std::shared_ptr<VtkAppHostSession> m_session;
-    std::string m_key;
+    std::size_t m_maxSessions = 2;
+    std::map<std::string, std::unique_ptr<SessionRuntime>> m_runtimes;
+    std::string m_activeKey;
 };
 }

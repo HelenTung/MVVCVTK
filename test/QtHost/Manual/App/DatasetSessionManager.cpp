@@ -1,19 +1,10 @@
-// 测试用途：按数据集归属宿主会话的薄管理器；阶段 1 仅单会话等价路径。
+// 测试用途：按数据集归属宿主会话的薄管理器；阶段 2 支持多 key 运行时。
 #include "DatasetSessionManager.h"
 
-#include <chrono>
 #include <cstdlib>
 #include <iostream>
 
 namespace Manual {
-namespace {
-std::int64_t NowUs()
-{
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-}
-
 DatasetSessionManager::DatasetSessionManager()
     : m_isEnabled(GetIsEnabledByEnvironment())
 {
@@ -33,54 +24,62 @@ bool DatasetSessionManager::GetIsEnabledByEnvironment()
     return !setting || std::string(setting) != "0";
 }
 
-std::shared_ptr<VtkAppHostSession> DatasetSessionManager::BuildOrReuse(
-    HostSessionConfig config, const std::string& datasetKey)
+SessionRuntime* DatasetSessionManager::AdoptRuntime(
+    const std::string& datasetKey, std::unique_ptr<SessionRuntime>& runtime)
 {
-    if (!m_isEnabled) return nullptr;
-    if (m_session) {
-        // 阶段 1 只有一个数据集；不同 key 由阶段 2 的切换逻辑接管。
-        return datasetKey == m_key ? m_session : nullptr;
-    }
-    const auto createStart = NowUs();
-    auto session = std::make_shared<VtkAppHostSession>(std::move(config));
-    const auto buildStart = NowUs();
-    const bool isBuilt = session->BuildSession();
-    const auto end = NowUs();
-    std::cerr << "DATASET_SESSIONS enabled=1 key=" << datasetKey
-        << " createUs=" << (buildStart - createStart)
-        << " buildUs=" << (end - buildStart)
-        << " totalUs=" << (end - createStart)
-        << " built=" << (isBuilt ? 1 : 0) << '\n';
-    if (!isBuilt) return nullptr;
-    m_session = std::move(session);
-    m_key = datasetKey;
-    return m_session;
+    if (!m_isEnabled || datasetKey.empty() || !runtime) return nullptr;
+    if (m_runtimes.count(datasetKey) != 0 || m_runtimes.size() >= m_maxSessions) return nullptr;
+    auto* raw = runtime.get();
+    m_runtimes.emplace(datasetKey, std::move(runtime));
+    if (m_activeKey.empty()) m_activeKey = datasetKey;
+    std::cerr << "DATASET_SESSIONS adopt key=" << datasetKey
+              << " count=" << m_runtimes.size()
+              << " max=" << m_maxSessions
+              << " active=" << m_activeKey << '\n';
+    return raw;
 }
 
-bool DatasetSessionManager::Stop()
+SessionRuntime* DatasetSessionManager::Find(const std::string& datasetKey) const
 {
-    if (!m_session) return true;
-    const bool isStopped = m_session->Stop();
-    if (isStopped) {
-        m_session.reset();
-        m_key.clear();
-    }
-    return isStopped;
+    const auto found = m_runtimes.find(datasetKey);
+    return found == m_runtimes.end() ? nullptr : found->second.get();
 }
 
-DatasetSessionManager::BuildTiming DatasetSessionManager::MeasureBuild(
-    HostSessionConfig config)
+SessionRuntime* DatasetSessionManager::GetActive() const
 {
-    BuildTiming timing;
-    const auto createStart = NowUs();
-    auto session = std::make_shared<VtkAppHostSession>(std::move(config));
-    const auto buildStart = NowUs();
-    timing.isBuilt = session && session->BuildSession();
-    const auto end = NowUs();
-    timing.createUs = buildStart - createStart;
-    timing.buildUs = end - buildStart;
-    timing.totalUs = end - createStart;
-    if (session) (void)session->Stop();
-    return timing;
+    return Find(m_activeKey);
+}
+
+bool DatasetSessionManager::SetActive(const std::string& datasetKey)
+{
+    if (Find(datasetKey) == nullptr) return false;
+    m_activeKey = datasetKey;
+    return true;
+}
+
+bool DatasetSessionManager::Remove(const std::string& datasetKey)
+{
+    const auto found = m_runtimes.find(datasetKey);
+    if (found == m_runtimes.end()) return false;
+    if (auto* runtime = found->second.get()) {
+        runtime->pump.Stop();
+        (void)runtime->runtime.Stop();
+    }
+    const bool wasActive = m_activeKey == datasetKey;
+    m_runtimes.erase(found);
+    if (wasActive) {
+        m_activeKey.clear();
+        if (!m_runtimes.empty()) m_activeKey = m_runtimes.begin()->first;
+    }
+    return true;
+}
+
+void DatasetSessionManager::StopAll()
+{
+    for (auto& entry : m_runtimes) {
+        if (!entry.second) continue;
+        entry.second->pump.Stop();
+        (void)entry.second->runtime.Stop();
+    }
 }
 }
