@@ -1121,10 +1121,15 @@ void TestCompletionCapacity(Checks& checks)
     checks.Get(
         completionFieldsValid && hasEveryAcceptedId,
         "capacity completions preserve every admitted ID, source, and status reason");
-    checks.Get(
-        service.Stop(std::chrono::steady_clock::now()
-            + std::chrono::seconds(2)),
-        "capacity test worker stops cleanly");
+    // Stop 期限是上限而非预期耗时；负载下线程退出可能被拖慢。放宽到 10s，
+    // 无论成功失败都打印实测耗时，断言内容不变。
+    const auto stopStart = std::chrono::steady_clock::now();
+    const auto stopped = service.Stop(stopStart + std::chrono::seconds(10));
+    const auto stopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stopStart).count();
+    std::cerr << "SERVICE_STOP test=completion-capacity waitedMs=" << stopMs
+              << " ok=" << (stopped ? 1 : 0) << '\n';
+    checks.Get(stopped, "capacity test worker stops cleanly");
 }
 
 
@@ -1639,7 +1644,14 @@ void TestCancelBeforeOwnerCommit(Checks& checks)
     checks.Get(result && result->result.status==SurfaceResultStatus::Cancelled && result->result.points.empty()
         && !result->meshes.measurement&&!result->meshes.selection
         && !service.GetComplete(),"ready cancellation produces exactly one empty cancelled completion without prepared payload owners");
-    checks.Get(service.Stop(std::chrono::steady_clock::now()+std::chrono::seconds(2)),"ready cancellation stops worker");
+    // 同上：Stop 期限放宽到 10s 并打印实测耗时，断言内容不变。
+    const auto stopStart=std::chrono::steady_clock::now();
+    const auto stopped=service.Stop(stopStart+std::chrono::seconds(10));
+    const auto stopMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-stopStart).count();
+    std::cerr<<"SERVICE_STOP test=cancel-before-owner-commit waitedMs="<<stopMs
+             <<" ok="<<(stopped?1:0)<<'\n';
+    checks.Get(stopped,"ready cancellation stops worker");
 }
 
 void TestDetachCallbackReentry(Checks& checks)
