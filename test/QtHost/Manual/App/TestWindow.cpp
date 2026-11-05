@@ -11768,6 +11768,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         auto* target = button(name);
         return target && target->isChecked();
     };
+    const auto checkedShape = [&]() -> QString {
+        for (const auto& shape : {QStringLiteral("Box"), QStringLiteral("Plane"), QStringLiteral("Sphere"), QStringLiteral("Cylinder")})
+            if (checked("crop-shape-" + shape)) return shape;
+        return {};
+    };
     const auto click = [&](const QString& name) {
         auto* target = button(name);
         if (!target) { note(QString("CROP CLICK name=%1 found=0").arg(name)); return false; }
@@ -11895,15 +11900,16 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     dumpState();
     // 取消勾选与重复进出 3 次；取消后必须无预览节点/pending。
     for (int index = 0; index < 3; ++index) {
+        const auto shape = checkedShape();
         mark(QString("cancel-%1").arg(index + 1), "cancel");
-        click("crop-shape-Cylinder");
+        click("crop-shape-" + shape);
         waitUntil([&]() { const auto value = state(); return !value["isActive"].toBool(); }, 120000);
         pump(300);
         dumpState();
         shot(QString("cancel-%1").arg(index + 1));
         mark(QString("repeat-%1").arg(index + 1), "repeat");
-        click("crop-shape-Cylinder");
-        waitPreview(QString("repeat-%1").arg(index + 1), "Cylinder", 1);
+        click("crop-shape-" + shape);
+        waitPreview(QString("repeat-%1").arg(index + 1), shape, 1);
         dumpState();
     }
     // 切页再回：离开裁切页应结束工具并清理未确认预览。
