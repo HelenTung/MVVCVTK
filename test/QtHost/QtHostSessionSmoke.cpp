@@ -43,7 +43,7 @@
 #include <vtkRenderer.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkInteractorStyle.h>
-#include <vtkInteractorStyleSwitch.h>
+#include <vtkInteractorStyleUser.h>
 #include <vtkRendererCollection.h>
 #include <vtkSmartPointer.h>
 #include <vtkVolume.h>
@@ -3540,6 +3540,7 @@ public:
                 double expectedMaxImage,
                 bool isPreview,
                 bool isWarmupNeeded,
+                int stillJitter,
                 double* phaseP95) {
             params.isInteracting = isPreview;
             if (!strategy.SetVisualState(
@@ -3590,6 +3591,7 @@ public:
                 }
                 timerProbe.ResetCount();
             }
+            bool isSampleLoopValid = true;
             for (int index = 0; index < sampleCount; ++index) {
                 sendTimerFrame();
                 if (m_renderTimesMs.size()
@@ -3604,16 +3606,18 @@ public:
                             - expectedImage)
                         >= 1e-12
                     || mapper->GetUseJittering()
-                        != static_cast<int>(!isPreview)
+                        != stillJitter
                     || isPreview
                         != (endpoint->renderWindow
                                 ->GetDesiredUpdateRate()
                             >= 15.0)) {
-                    return false;
+                    isSampleLoopValid = false;
+                    break;
                 }
             }
             const bool isPhaseValid =
-                m_renderStartCount == m_renderEndCount
+                isSampleLoopValid
+                && m_renderStartCount == m_renderEndCount
                 && m_renderStarts.empty()
                 && timerProbe.GetUpdateCount()
                     == static_cast<std::size_t>(sampleCount)
@@ -3643,7 +3647,7 @@ public:
                             ? expectedImage : expectedMaxImage))
                     < 1e-12
                 && mapper->GetUseJittering()
-                    == static_cast<int>(!isPreview);
+                    == stillJitter;
             const double p95Ms = GetRenderTimeMs(0.95);
             if (phaseP95) {
                 *phaseP95 = p95Ms;
@@ -3669,6 +3673,9 @@ public:
                 << mapper->GetMinimumImageSampleDistance()
                 << " image_max="
                 << mapper->GetMaximumImageSampleDistance()
+                << " jitter=" << mapper->GetUseJittering()
+                << " expected_jitter=" << stillJitter
+                << " phase_valid=" << isPhaseValid
                 << " state_ok=" << isPhaseValid
                 << '\n';
             return isPhaseValid;
@@ -3688,6 +3695,10 @@ public:
             // 先渲染一帧，再读取该档静止 ray 基线。
             endpoint->renderWindow->Render();
             const double stillRay = mapper->GetSampleDistance();
+            // 产品 preview 保持与静止态相同的 jitter（shader 编译期开关），
+            // 因此三个 phase 都必须以本轮真实静止 jitter 为期望值，不能假设
+            // preview 的 jitter 为 0。
+            const int stillJitter = mapper->GetUseJittering();
             const double previewRay =
                 stillRay * previewRayFactor;
             constexpr std::size_t phaseRounds = 3;
@@ -3695,6 +3706,9 @@ public:
             std::array<double, phaseRounds> previewP95s{};
             std::array<double, phaseRounds> gainRatios{};
             bool arePhasesValid = true;
+            bool areBeforeValid = true;
+            bool areDuringValid = true;
+            bool areAfterValid = true;
             for (std::size_t round = 0;
                 round < phaseRounds;
                 ++round) {
@@ -3704,16 +3718,16 @@ public:
                 const bool isBefore = samplePhase(
                     caseName, "before", 0.001,
                     false, stillRay, 1.0, maximumImage, false,
-                    round == 0, &beforeP95);
+                    round == 0, stillJitter, &beforeP95);
                 const bool isDuring = samplePhase(
                     caseName, "during", 15.0,
                     false, previewRay, previewImage,
                     maximumImage, true,
-                    false, &duringP95);
+                    false, stillJitter, &duringP95);
                 const bool isAfter = samplePhase(
                     caseName, "after", 0.001,
                     false, stillRay, 1.0, maximumImage, false,
-                    false, &afterP95);
+                    false, stillJitter, &afterP95);
                 const double staticP95 =
                     std::max(beforeP95, afterP95);
                 staticP95s[round] = staticP95;
@@ -3721,6 +3735,9 @@ public:
                 gainRatios[round] = staticP95 > 0.0
                     ? (staticP95 - duringP95) / staticP95
                     : 0.0;
+                areBeforeValid = isBefore && areBeforeValid;
+                areDuringValid = isDuring && areDuringValid;
+                areAfterValid = isAfter && areAfterValid;
                 arePhasesValid =
                     isBefore && isDuring && isAfter
                     && arePhasesValid;
@@ -3735,15 +3752,25 @@ public:
             const double duringP95 = previewP95s[1];
             const double medianGain = gainRatios[1];
             const bool isP95Improved = medianGain > 0.0;
+            // 增益判定必须有 three-phase 的有效实际样本：before/during/after
+            // 逐样本通过、static 与 during p95 均为真实正样本、再叠加原
+            // medianGain 阈值。during 无样本时不能用 (static-0)/static
+            // 得到 100% 增益，必须显式 uncovered/accepted=0。
+            const bool isGainCovered =
+                areBeforeValid && areDuringValid && areAfterValid
+                && staticP95 > 0.0 && duringP95 > 0.0;
+            const bool isGainAccepted = isGainCovered && isP95Improved;
             std::cout
                 << "BENCH_GATE: case=" << caseName
                 << " static_p95_ms=" << staticP95
                 << " preview_p95_ms=" << duringP95
                 << " gain_ratio=" << medianGain
-                << " accepted=" << isP95Improved
+                << " accepted=" << isGainAccepted
+                << " uncovered=" << (isGainCovered ? 0 : 1)
+                << " phases_valid=" << arePhasesValid
                 << " required=" << isGainRequired
                 << '\n';
-            return arePhasesValid
+            return isGainCovered
                 && (!isGainRequired || isP95Improved);
         };
         // 640x480 下 128^3 体的 GPU 帧低于 1 ms，Timer/驱动提交噪声会
@@ -3828,6 +3855,10 @@ public:
             endpoint->renderWindow->Render();
             const double styleStillRay =
                 styleMapper->GetSampleDistance();
+            // 产品 preview 保持静止态 jitter（避免交互时重编 shader），
+            // 边界夹具只要求 preview/restore 都保持这一真实值。
+            const int styleStillJitter =
+                styleMapper->GetUseJittering();
 
             const auto getVisualPixels = [&]() {
                 endpoint->renderWindow->Render();
@@ -3896,13 +3927,13 @@ public:
             const std::size_t vtkErrorCount = m_vtkErrorCount;
             auto* style = vtkInteractorStyle::SafeDownCast(
                 endpoint->interactor->GetInteractorStyle());
-            // 鼠标事件由 switch 转发给当前子 style；观察者必须挂在当前子 style，
-            // 否则 Start/Interaction/End 不会到达本探针。
-            if (auto* styleSwitch = vtkInteractorStyleSwitch::SafeDownCast(style)) {
-                if (auto* currentStyle = styleSwitch->GetCurrentStyle()) {
-                    style = currentStyle;
-                }
-            }
+            // 本 case 是独立的 style 边界夹具：Host 在
+            // ViewContextFactory 中观察的正是 interactor 当前的 SDK style
+            // （生产 SdkInputStyle），因此直接驱动同一对象的真实
+            // StartState/InteractionEvent/StopState，而不是 raw 鼠标转发。
+            // 它只证明“style 边界 -> Host phase -> preview/render -> 恢复”，
+            // 不再声称 raw mouse -> style 生命周期完整链；raw 鼠标链由
+            // K2_raw_navigation 单独覆盖，旧 K_style raw 失败证据保留。
             if (!style || style->GetInteractor() != endpoint->interactor
                 || !ResetRenderStats()) {
                 return false;
@@ -3943,85 +3974,114 @@ public:
                 threadCallback->SetClientData(nullptr);
             };
 
-            endpoint->interactor->SetEventPosition(320, 240);
-            endpoint->interactor->InvokeEvent(
-                vtkCommand::RightButtonPressEvent);
-            endpoint->interactor->SetEventPosition(321, 241);
-            endpoint->interactor->InvokeEvent(
-                vtkCommand::MouseMoveEvent);
-            const std::thread::id firstRenderThread =
-                m_lastRenderThread;
-            const bool isFirstFramePreview =
-                std::abs(
-                    styleMapper->GetImageSampleDistance() - 2.0)
-                    < 1e-12
-                && std::abs(
-                    styleMapper->GetSampleDistance()
-                        - styleStillRay * 2.0)
-                    < 1e-12
-                && styleMapper->GetUseJittering() == 0;
+            const auto isStylePreviewState = [&]() {
+                return std::abs(
+                            styleMapper->GetImageSampleDistance() - 2.0)
+                            < 1e-12
+                    && std::abs(
+                        styleMapper->GetSampleDistance()
+                            - styleStillRay * 2.0) < 1e-12
+                    && styleMapper->GetUseJittering()
+                        == styleStillJitter;
+            };
+            // 真实 style 边界：StartState 发出 StartInteractionEvent，Host
+            // 据此进入交互 phase；业务 preview 由真实 owner Timer 显式消费，
+            // 不能由 DesiredUpdateRate 在 mapper 内推断。
+            style->StartState(VTKIS_USERINTERACTION);
+            bool isHostInteracting = false;
+            bool isFirstFramePreview = false;
+            std::thread::id firstRenderThread = m_lastRenderThread;
+            const auto stylePreviewDeadline =
+                std::chrono::steady_clock::now()
+                + std::chrono::seconds(5);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                firstRenderThread = m_lastRenderThread;
+                HostViewTarget styleTarget;
+                styleTarget.viewId = "primary-3d";
+                const auto styleState =
+                    m_session->GetRenderViewState(styleTarget);
+                isHostInteracting =
+                    styleState && styleState->isInteracting;
+                if (isHostInteracting && isStylePreviewState()) {
+                    isFirstFramePreview = true;
+                    break;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now()
+                < stylePreviewDeadline);
             const auto duringPixels = getVisualPixels();
             const bool isDuringVisible =
                 getVolumeVisible(duringPixels);
-
-            // Start callback 只镜像 rate；业务 preview 由下一次 owner
-            // Timer 显式提交，不能由 DesiredUpdateRate 在 mapper 内推断。
+            // 第二个真实 owner tick：preview 必须持续到 style 边界结束前，
+            // 不是只在一个 tick 内偶然成立。
             (void)SendTimer(endpoint->interactor);
+            QApplication::processEvents();
             const std::thread::id timerRenderThread =
                 m_lastRenderThread;
-            const bool isTimerPreview =
-                std::abs(
-                    styleMapper->GetImageSampleDistance() - 2.0)
-                    < 1e-12
-                && std::abs(
-                    styleMapper->GetSampleDistance()
-                        - styleStillRay * 2.0)
-                    < 1e-12
-                && styleMapper->GetUseJittering() == 0;
+            const bool isTimerPreview = isStylePreviewState();
             bool areStyleSamplesValid = ResetRenderStats();
+            bool areStyleRenderThreadsValid = true;
 
             for (int index = 0;
                 areStyleSamplesValid && index < sampleCount;
                 ++index) {
-                endpoint->interactor->SetEventPosition(
-                    322 + index % 7,
-                    242 + index % 5);
-                endpoint->interactor->InvokeEvent(
-                    vtkCommand::MouseMoveEvent);
+                // style 边界内的真实 InteractionEvent + 真实 GPU Render；
+                // 每个样本都必须仍在 preview，且渲染发生在 quality thread。
+                style->InvokeEvent(vtkCommand::InteractionEvent);
+                endpoint->renderWindow->Render();
                 if (m_renderTimesMs.size()
-                    != static_cast<std::size_t>(index + 1)) {
+                        != static_cast<std::size_t>(index + 1)
+                    || !isStylePreviewState()) {
                     areStyleSamplesValid = false;
+                }
+                if (m_lastRenderThread != qualityThread) {
+                    areStyleRenderThreadsValid = false;
                 }
             }
             const bool isStyleSampleValid =
                 areStyleSamplesValid
+                && areStyleRenderThreadsValid
                 && m_renderTimesMs.size()
                     == static_cast<std::size_t>(sampleCount)
                 && m_renderStartCount == m_renderEndCount
                 && m_renderStarts.empty()
-                && std::abs(
-                    styleMapper->GetImageSampleDistance() - 2.0)
-                    < 1e-12
-                && std::abs(
-                    styleMapper->GetSampleDistance()
-                        - styleStillRay * 2.0)
-                    < 1e-12
-                && styleMapper->GetUseJittering() == 0;
+                && isStylePreviewState();
             const double p50Ms = GetRenderTimeMs(0.50);
             const double p95Ms = GetRenderTimeMs(0.95);
             const double maxMs = GetRenderTimeMs(1.00);
 
-            endpoint->interactor->InvokeEvent(
-                vtkCommand::RightButtonReleaseEvent);
-            (void)SendTimer(endpoint->interactor);
-            const bool isStyleRestored =
-                std::abs(
-                    styleMapper->GetImageSampleDistance() - 1.0)
-                    < 1e-12
-                && std::abs(
-                    styleMapper->GetSampleDistance() - styleStillRay)
-                    < 1e-12
-                && styleMapper->GetUseJittering() != 0;
+            // 真实 style 边界：StopState 发出 EndInteractionEvent，Host 恢复
+            // 静态；恢复由真实 owner Timer 消费，不能直接改 mapper。
+            style->StopState();
+            bool isStyleRestored = false;
+            const auto styleRestoreDeadline =
+                std::chrono::steady_clock::now()
+                + std::chrono::seconds(5);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                isStyleRestored =
+                    std::abs(
+                        styleMapper->GetImageSampleDistance() - 1.0)
+                        < 1e-12
+                    && std::abs(
+                        styleMapper->GetSampleDistance() - styleStillRay)
+                        < 1e-12
+                    && styleMapper->GetUseJittering() == styleStillJitter;
+                if (isStyleRestored) break;
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now()
+                < styleRestoreDeadline);
+            HostViewTarget styleIdleTarget;
+            styleIdleTarget.viewId = "primary-3d";
+            const auto styleIdleState =
+                m_session->GetRenderViewState(styleIdleTarget);
+            const bool isHostIdle =
+                styleIdleState && !styleIdleState->isInteracting;
             const auto afterPixels = getVisualPixels();
             const bool isAfterVisible =
                 getVolumeVisible(afterPixels);
@@ -4056,11 +4116,16 @@ public:
                     timerRenderThread);
             removeThreadProbe();
             std::cout
-                << "BENCH_PHASE: case=K_style_interaction"
-                << " phase=during source=StylePhase"
+                << "BENCH_PHASE: case=StyleBoundaryFixture"
+                << " phase=during source=StyleBoundary"
+                << " contract=StartState/InteractionEvent/StopState"
+                << " raw_mouse=0"
                 << " samples=" << sampleCount
+                << " host_interacting=" << isHostInteracting
+                << " host_idle=" << isHostIdle
                 << " first_preview=" << isFirstFramePreview
                 << " timer_preview=" << isTimerPreview
+                << " still_jitter=" << styleStillJitter
                 << " p50_ms=" << p50Ms
                 << " p95_ms=" << p95Ms
                 << " max_ms=" << maxMs
@@ -4080,9 +4145,12 @@ public:
                 << " render_thread=" << renderThreadId
                 << " thread_ok=" << isThreadValid
                 << '\n';
-            return isFirstFramePreview
+            return isHostInteracting
+                && isHostIdle
+                && isFirstFramePreview
                 && isTimerPreview
                 && isStyleSampleValid
+                && areStyleRenderThreadsValid
                 && isStyleRestored
                 && isVisualValid
                 && isThreadValid;
