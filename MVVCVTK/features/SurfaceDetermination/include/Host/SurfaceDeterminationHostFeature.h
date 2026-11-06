@@ -44,8 +44,11 @@ public:
     // 测试/宿主查询：当前是否有 contour-only 预览（不进数据图、不产生结果）。
     // 仅允许在 Host owner 线程调用；内部状态无跨线程同步。
     bool GetHasContourPreview() const;
+    // 当前已挂接的轮廓平面数（0–3；按轴独立挂接）。
+    // 仅允许在 Host owner 线程调用；仅统计已挂接 actor 的轴。
+    std::size_t GetContourPreviewPlaneCount() const;
     // 当前轮廓的三维包围盒（xmin,xmax,ymin,ymax,zmin,zmax）；无轮廓时为零。
-    // 仅允许在 Host owner 线程调用。
+    // 仅允许在 Host owner 线程调用；多平面时为已挂接轴的并集。
     std::array<double, 6> GetContourPreviewBounds() const;
     SurfacePointDiagnostic GetPointDiagnostic(DataRevisionRef generation, std::uint64_t pointIndex) const;
     SurfaceRestoreState GetResultValidity(DataRevisionRef generation) const;

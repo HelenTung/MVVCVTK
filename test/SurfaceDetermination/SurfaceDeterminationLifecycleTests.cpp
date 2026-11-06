@@ -825,6 +825,19 @@ void TestSourceStaleAndRollback(Checks& checks)
             [&] { return activeReady.load() == 1; }),
         "active stale baseline generation completes");
     const auto readyState = activeStaleFeature->GetState();
+    // 源失效前挂一条轮廓：stale 入口必须退休旧轮廓并清掉活动登记。
+    SurfaceDeterminationRequest hideFormal; hideFormal = SurfaceVisibilityRequest{ false, std::nullopt, std::nullopt };
+    checks.Get(activeStaleFeature->SendRequest(hideFormal).status == SurfaceAdmissionStatus::Accepted,
+        "active stale hides formal display before contour");
+    SurfaceContourPreviewRequest staleContour;
+    staleContour.source = activeStaleHost.data->GetPrimaryImage()->data->self;
+    staleContour.iso = 500.0;
+    staleContour.planeRole = HostRenderViewRole::TopDownSlice;
+    staleContour.cursorWorld = { 15.5, 15.5, 15.5 };
+    checks.Get(activeStaleFeature->SendRequest(staleContour).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(*activeStaleFeature, [&] { return activeStaleFeature->GetHasContourPreview(); })
+        && activeStaleHost.host->activeViews.size() == 1,
+        "active stale contour attaches before source change");
     auto nextState = *BuildSphere();
     activeStaleHost.data->SetCurrent(
         std::make_shared<const VtkImageGridView>(std::move(nextState)));
@@ -837,6 +850,11 @@ void TestSourceStaleAndRollback(Checks& checks)
             && !activeStaleFeature->GetSurfaceSnapshot()
             && activeStaleHost.views->overlay->overlays.empty(),
         "source change retires an already active generation and display");
+    checks.Get(
+        !activeStaleFeature->GetHasContourPreview()
+            && activeStaleHost.views->sliceOverlay->overlays.empty()
+            && activeStaleHost.host->activeViews.empty(),
+        "source stale retires old contour and its active view registration");
     checks.Get(
         activeStaleFeature->DetachHost(),
         "active stale test detaches");
@@ -1259,22 +1277,24 @@ void TestContourPreviewLifecycle(Checks& checks)
         && !feature.GetPreviewSnapshot() && !feature.GetSurfaceSnapshot()
         && host.data->GetDataGraph().commitId == commit,
         "contour preview draws the current slice overlay only, without result, graph write, or 3D overlay");
-    // 切换平面：旧轮廓必须被替换，不得残留第二份 actor。
+    // 切换平面：只更新目标轴，其他轴保持；不再累积同一轴的旧轮廓。
     SurfaceContourPreviewRequest switchPlane = request;
     switchPlane.planeRole = HostRenderViewRole::FrontBackSlice;
     checks.Get(feature.SendRequest(switchPlane).status == SurfaceAdmissionStatus::Accepted
-        && WaitUntil(feature, [&] { return feature.GetHasContourPreview(); })
-        && host.views->sliceOverlay->overlays.size() == 1,
-        "switching contour plane replaces the previous plane instead of accumulating overlays");
-    // 同平面新轮廓失败时，上一位置的旧轮廓必须被清掉，不能继续显示过期位置。
+        && WaitUntil(feature, [&] {
+            return feature.GetContourPreviewPlaneCount() == 2
+                && host.views->sliceOverlay->overlays.size() == 2;
+        }),
+        "switching contour plane updates only the target axis and keeps the other plane");
+    // 同平面新轮廓失败时只清该轴，另外一轴继续显示。
     SurfaceContourPreviewRequest failedPlane = switchPlane;
     failedPlane.iso = 1.0e9;
     checks.Get(feature.SendRequest(failedPlane).status == SurfaceAdmissionStatus::Accepted
         && WaitUntil(feature, [&] {
-            return !feature.GetHasContourPreview()
-                && host.views->sliceOverlay->overlays.empty();
+            return feature.GetContourPreviewPlaneCount() == 1
+                && host.views->sliceOverlay->overlays.size() == 1;
         }),
-        "failed same-plane contour update clears the stale contour");
+        "failed same-plane contour update clears only the stale axis");
     SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
     checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
         && host.views->sliceOverlay->overlays.empty(),
@@ -1377,6 +1397,97 @@ void TestContourPlaneSwitchOnlyOne(Checks& checks)
             "consecutive contour plane switches keep exactly one overlay");
     }
     checks.Get(feature.DetachHost(), "plane switch fixture detaches");
+}
+
+void TestContourThreePlanes(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "three-plane fixture attaches");
+    // 分次单轴挂接 1→2→3：每次挂接后活动视图必须累计包含所有已挂接轴。
+    const std::vector<std::string> axes{ "slice-top-down", "slice-front-back", "slice-left-right" };
+    std::vector<std::string> expected;
+    for (std::size_t index = 0; index < axes.size(); ++index) {
+        SurfaceContourPreviewRequest request;
+        request.source = host.data->GetPrimaryImage()->data->self;
+        request.iso = 500.0;
+        request.cursorWorld = { 15.5, 15.5, 15.5 };
+        request.targetViews.viewIds = { axes[index] };
+        checks.Get(feature.SendRequest(request).status == SurfaceAdmissionStatus::Accepted
+            && WaitUntil(feature, [&] {
+                return feature.GetContourPreviewPlaneCount() == static_cast<int>(index + 1);
+            }),
+            "sequential contour axis attaches");
+        expected.push_back(axes[index]);
+        std::sort(expected.begin(), expected.end());
+        checks.Get(host.host->activeViews == expected,
+            "sequential contour attach keeps every prior axis registered active");
+    }
+    checks.Get(host.views->sliceOverlay->overlays.size() == 3,
+        "three-plane contour keeps one overlay per slice axis");
+    // 单轴更新（只列一个 viewId）不得清除其他两轴。
+    SurfaceContourPreviewRequest single;
+    single.source = host.data->GetPrimaryImage()->data->self;
+    single.iso = 500.0;
+    single.cursorWorld = { 15.5, 15.5, 15.5 };
+    single.targetViews.viewIds = { "slice-top-down" };
+    checks.Get(feature.SendRequest(single).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(feature, [&] { return feature.GetContourPreviewPlaneCount() == 3; }),
+        "single-axis update keeps the other two planes attached");
+    checks.Get(host.host->activeViews == expected,
+        "single-axis update keeps all three axes registered active");
+    // 失败轴只清该轴，其它两轴仍登记活动。
+    SurfaceContourPreviewRequest failed = single;
+    failed.iso = 1.0e9;
+    failed.targetViews.viewIds = { "slice-front-back" };
+    checks.Get(feature.SendRequest(failed).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(feature, [&] { return feature.GetContourPreviewPlaneCount() == 2; }),
+        "failed single-axis contour clears only that axis");
+    const std::vector<std::string> remaining{ "slice-left-right", "slice-top-down" };
+    checks.Get(host.host->activeViews == remaining,
+        "clearing one axis keeps the other axes registered active");
+    SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
+    checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
+        && feature.GetContourPreviewPlaneCount() == 0
+        && host.views->sliceOverlay->overlays.empty(),
+        "clear preview removes all three planes");
+    checks.Get(host.host->activeViews.empty(),
+        "clear preview removes every contour view registration");
+    checks.Get(feature.DetachHost(), "three-plane fixture detaches");
+}
+
+void TestContourClearedByExternalBinding(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "external binding contour fixture attaches");
+    int completed = 0;
+    checks.Get(feature.SendRequest(GetStartRequest(), [&](SurfaceDeterminationResult) { ++completed; }).status
+        == SurfaceAdmissionStatus::Accepted && WaitUntil(feature, [&] { return completed == 1; }),
+        "external binding baseline publishes");
+    const auto baseline = feature.GetSurfaceSnapshot();
+    if (!baseline) { checks.Get(false, "external binding baseline snapshot exists"); return; }
+    SurfaceDeterminationRequest hide; hide = SurfaceVisibilityRequest{ false, std::nullopt, std::nullopt };
+    checks.Get(feature.SendRequest(hide).status == SurfaceAdmissionStatus::Accepted,
+        "external binding hides formal display");
+    SurfaceContourPreviewRequest contour;
+    contour.source = host.data->GetPrimaryImage()->data->self;
+    contour.iso = 500.0;
+    contour.planeRole = HostRenderViewRole::TopDownSlice;
+    contour.cursorWorld = { 15.5, 15.5, 15.5 };
+    checks.Get(feature.SendRequest(contour).status == SurfaceAdmissionStatus::Accepted
+        && WaitUntil(feature, [&] { return feature.GetHasContourPreview(); })
+        && host.host->activeViews.size() == 1,
+        "contour attaches before external binding reactivation");
+    checks.Get(SetBinding(*host.data, surfaceResultBinding, {})
+        && SetBinding(*host.data, surfaceResultBinding, baseline->dataRevision)
+        && feature.OnHostTick(),
+        "external binding ABA reactivation ticks");
+    checks.Get(!feature.GetHasContourPreview()
+        && host.views->sliceOverlay->overlays.empty()
+        && host.host->activeViews.empty(),
+        "external binding reactivation retires old contour and its registration");
+    checks.Get(feature.DetachHost(), "external binding contour fixture detaches");
 }
 
 void TestContourLatency(Checks& checks)
@@ -1820,12 +1931,14 @@ int GetSurfaceLifecycleFailCount()
     TestSourceStaleAndRollback(checks);
     TestBindingProjection(checks);
     TestBindingAbaAndDisplayRetry(checks);
+    TestContourClearedByExternalBinding(checks);
     TestCommitObserverReentry(checks);
     TestCompletionCapacity(checks);
     TestContourPreviewLifecycle(checks);
     TestContourAsyncSafety(checks);
     TestContourPendingVisibility(checks);
     TestContourPlaneSwitchOnlyOne(checks);
+    TestContourThreePlanes(checks);
     TestContourVisibilityPriority(checks);
     TestFormalPublicationClearsContour(checks);
     TestPreviewClearDuringFormalBusy(checks);

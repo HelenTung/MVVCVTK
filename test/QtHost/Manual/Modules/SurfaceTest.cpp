@@ -366,7 +366,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             panel->AttachAction(action.first,{},[panel,send,action](auto id,const auto& p){
                 send(id,p.isEmpty() ? panel->GetActionParameters("GlobalAutomatic") : p,action.second);
             },TestPolicy::Compute,true);
-        // 轻量轮廓预览：只读体数据、按当前阈值提取三个切片的 2D 等值线；
+        // 轻量轮廓预览：只读体数据、按当前阈值提取一至三个切片平面的 2D 等值线；
         // 不占用 Compute busy，不写数据图、不产生结果节点。
         panel->AttachAction("ContourPreview", {{"iso",0.0},{"cursor",QJsonArray{0.0,0.0,0.0}}},
             [panel,feature](auto id,const auto& p){
@@ -379,8 +379,17 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
                 const auto cursor=p.value("cursor").toArray();
                 for(int axis=0;axis<3 && axis<cursor.size();++axis)
                     request.cursorWorld[axis]=cursor[axis].toDouble();
-                const auto targetView=p.value("targetView").toString();
-                if(!targetView.isEmpty()) request.targetViews.viewIds.push_back(targetView.toStdString());
+                const auto targetViews=p.value("targetViews").toArray();
+                if(!targetViews.isEmpty()) {
+                    for(const auto& value:targetViews) {
+                        const auto id=value.toString();
+                        if(!id.isEmpty()) request.targetViews.viewIds.push_back(id.toStdString());
+                        if(request.targetViews.viewIds.size()==3) break;
+                    }
+                } else {
+                    const auto targetView=p.value("targetView").toString();
+                    if(!targetView.isEmpty()) request.targetViews.viewIds.push_back(targetView.toStdString());
+                }
                 const auto admission=feature->SendRequest(std::move(request),{});
                 if(admission.status==SurfaceAdmissionStatus::Accepted)
                     panel->SetComplete(id,"Succeeded",{{"message","轮廓预览已更新"}});
