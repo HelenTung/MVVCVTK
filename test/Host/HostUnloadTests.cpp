@@ -1,11 +1,11 @@
 // 测试用途：普通消费者无 autoinit 创建/绘制，卸载历史卷及当前卷，再次加载。
 #include "Host/VtkAppHostSession.h"
 #include "Host/HostFeature.h"
+#include "../HostRenderWait.h"
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <chrono>
 #include <iostream>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -44,45 +44,13 @@ int main()
             check(image->spacing[0]==.153712345678 && image->origin[0]==-100000.003-.153712345678,"layout and VTK preserve double geometry");
             return image->dataRevision;
         };
-        // 负载下 SendRender 可能先返回 Deferred：有界泵送并重试，最终仍要求
-        // Rendered；Failed/Stopped 立即失败，超时打印 HostRenderStatus/views。
-        // Unchanged 也不当作成功，持续泵送直到超时后失败。
+        // 首帧必须真正绘制：公共 helper 在 Deferred 时有界泵送；Unchanged
+        // （没有 pending）和 Failed/Stopped 立即诊断失败，不空转 20 s。
         const auto waitRendered=[&](const char* message) {
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
-            HostRenderResult last;
-            int attempts=0;
-            while(std::chrono::steady_clock::now()<deadline) {
-                host.SendUpdates();
-                last=host.SendRender({{view.id}});
-                ++attempts;
-                if(last.status==HostRenderStatus::Rendered) {
-                    std::cout<<"PASS "<<message<<" attempts="<<attempts<<'\n';
-                    return;
-                }
-                if(last.status==HostRenderStatus::Failed || last.status==HostRenderStatus::Stopped) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            const auto statusName=[](HostRenderStatus status) -> const char* {
-                switch(status) {
-                case HostRenderStatus::Unchanged: return "Unchanged";
-                case HostRenderStatus::Rendered: return "Rendered";
-                case HostRenderStatus::Deferred: return "Deferred";
-                case HostRenderStatus::Failed: return "Failed";
-                case HostRenderStatus::Stopped: return "Stopped";
-                }
-                return "Unknown";
-            };
-            std::ostringstream detail;
-            detail<<message<<" status="<<statusName(last.status)
-                <<" ("<<static_cast<int>(last.status)<<") attempts="<<attempts
-                <<" views="<<last.views.size();
-            for(const auto& item:last.views)
-                detail<<" [view="<<item.viewId
-                    <<" status="<<statusName(item.status)
-                    <<" ("<<static_cast<int>(item.status)<<")"
-                    <<" epoch="<<item.sceneEpoch<<"]";
-            const auto text=detail.str();
-            check(false,text.c_str());
+            const auto renderWait=TestHostRenderWait::Wait(
+                host,{view.id},TestHostRenderWait::Mode::RequireRendered);
+            const auto detail=TestHostRenderWait::Describe(message,renderWait);
+            check(renderWait.ok,detail.c_str());
         };
         const auto first=load("first"), second=load("second");
         waitRendered("first render without autoinit");

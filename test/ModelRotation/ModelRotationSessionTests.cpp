@@ -2,6 +2,7 @@
 #include "Host/ModelRotationHostFeature.h"
 #include "Host/FeatureModelTransformPort.h"
 #include "Host/VtkAppHostSession.h"
+#include "../HostRenderWait.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/FeatureOverlay.h"
@@ -464,8 +465,15 @@ void TestRotationHostDriven()
     const auto update = [&] {
         const auto result = session.SendUpdates();
         VERIFY(result.status == HostUpdateStatus::Completed);
-        if (!result.renderViewIds.empty())
-            VERIFY(session.SendRender({result.renderViewIds, 0.001}).status == HostRenderStatus::Rendered);
+        if (!result.renderViewIds.empty()) {
+            // renderViewIds 非空即表示这些 view 有 pending；若仍返回 Unchanged，
+            // 说明 pending 丢失，RequireRendered 立即失败而不是空转等待。
+            const auto renderWait=TestHostRenderWait::Wait(
+                session,result.renderViewIds,TestHostRenderWait::Mode::RequireRendered);
+            if (!renderWait.ok)
+                throw std::runtime_error(
+                    TestHostRenderWait::Describe("pending render after SendUpdates",renderWait));
+        }
     };
     const auto drain = [&] {
         for (int attempt = 0; attempt < 100; ++attempt) {
