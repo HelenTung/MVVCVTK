@@ -80,6 +80,7 @@ QJsonObject GetFormalParameters(const SurfaceGenerationSnapshot& snapshot)
 {
     const auto& p=snapshot.requestedParams;
     QJsonObject formal;
+    formal["source"]=(p.initialIsoValue.has_value()||p.materialRange.has_value())?QStringLiteral("manual"):QStringLiteral("auto");
     formal["componentSelection"]=p.componentSelection==SurfaceComponentSelection::Largest?"Largest":p.componentSelection==SurfaceComponentSelection::Seeded?"Seeded":"All";
     formal["initialIsoValue"]=p.initialIsoValue?QJsonValue(*p.initialIsoValue):QJsonValue();
     formal["materialRange"]=p.materialRange?QJsonValue(GetValues(*p.materialRange)):QJsonValue();

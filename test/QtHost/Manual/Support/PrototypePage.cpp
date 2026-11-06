@@ -7819,11 +7819,18 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
     if (value.isNull() || value.isUndefined()) {
         if (widgets->text) widgets->text->clear();
         if (widgets->combo) widgets->combo->setCurrentIndex(0);
+        for (auto* edit : widgets->vector) edit->clear();
+        if (widgets->matrix) widgets->matrix->clear();
         m_values.insert(fieldId, QJsonValue());
+        UpdateConditions();
+        UpdateFooterState();
         return true;
     }
     SetFieldValue(*field, *widgets, value);
     m_values.insert(fieldId, value);
+    // 只读投影可能改变 components 条件字段（seed/pick）与 Run 可用性，立即重算，避免滞后。
+    UpdateConditions();
+    UpdateFooterState();
     return true;
 }
 void PrototypePage::hideEvent(QHideEvent* event)

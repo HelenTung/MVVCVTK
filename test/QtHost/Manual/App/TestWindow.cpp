@@ -15594,6 +15594,7 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
             const auto applyValue=[page](const char* id,const QJsonValue& value){
                 page->ApplyReadOnlyModelValue(QString::fromLatin1(id),value);
             };
+            applyValue("surface-source",selectedParams.value("source"));
             applyValue("surface-components",selectedParams.value("componentSelection"));
             applyValue("surface-iso",selectedParams.value("initialIsoValue"));
             const auto range=selectedParams.value("materialRange").toArray();
@@ -15601,8 +15602,11 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
             applyValue("surface-high",range.size()>1?range.at(1):QJsonValue());
             applyValue("surface-minimum",selectedParams.value("minimumObjectVoxels"));
             applyValue("surface-region",selectedParams.value("analysisRoi"));
+            // 非 Seeded 历史结果不得残留当前/上次的 seed 值；无 seed 时显式清空。
             if(selectedParams.contains("seedModelPoint"))
                 applyValue("surface-seed-point",selectedParams.value("seedModelPoint"));
+            else
+                applyValue("surface-seed-point",QJsonValue());
             page->setProperty("surfaceHistoricalGeneration",selectedGeneration);
         }
     }else if(selectedIsActive&&!page->property("surfaceHistoricalGeneration").toString().isEmpty()){
@@ -15625,8 +15629,12 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
         QStringLiteral("surface-export-matrix"),QStringLiteral("surface-selection-only"),
         QStringLiteral("surface-export")},readReady,readReason);
     if(auto* run=page->findChild<QAbstractButton*>(QStringLiteral("surface-run"))){
-        run->setEnabled(hasInput&&!busy);
-        run->setToolTip(!hasInput?QStringLiteral("请先载入体数据"):busy?QStringLiteral("表面计算进行中"):QString());
+        // 历史选择只读：在当前用户口径确认前，不允许用投影的历史参数发起新计算。
+        const bool runReady=hasInput&&!busy&&(!hasFormal||selectedActive);
+        run->setEnabled(runReady);
+        run->setToolTip(!hasInput?QStringLiteral("请先载入体数据")
+            :busy?QStringLiteral("表面计算进行中")
+            :(hasFormal&&!selectedActive)?QStringLiteral("历史表面只读，不能按历史参数重算"):QString());
     }
     QString status;
     if(!hasInput)status=QStringLiteral("未载入体数据");
