@@ -2300,7 +2300,22 @@ bool BuildSceneCameraTest()
         && !stoppedPeerInList->presentation
         && !stoppedPeerInList->camera;
     const bool isUnavailableGateClosed = views.SetInputsEnabled(false);
-    const bool isLeaseStopped = views.StopLease();
+    // StopLease 是同一 owner thread 可重试的清理后置条件（见
+    // HostViewRuntimeRegistry.cpp:2072-2074）；异步任务/feature 清理可能
+    // 在首次调用时尚未收口。一次 false 不能当永久失败，也不能跳过该门：
+    // 有界重试同一 StopLease，超过期限仍硬失败。
+    bool isLeaseStopped = false;
+    int leaseAttempts = 0;
+    const auto leaseDeadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        ++leaseAttempts;
+        isLeaseStopped = views.StopLease();
+        if (isLeaseStopped) break;
+        // owner thread 上排空已完成的 frame/feature 清理回调，再重试。
+        views.SendFrameCompletions();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < leaseDeadline);
 
     const bool isValid = isCameraProjectionValid
         && isRebindStable
@@ -2321,6 +2336,7 @@ bool BuildSceneCameraTest()
             << " unavailable=" << isUnavailableTopologyValid
             << " gate_closed=" << isUnavailableGateClosed
             << " lease_stopped=" << isLeaseStopped
+            << " lease_attempts=" << leaseAttempts
             << " errors=" << vtkErrorCount
             << " clip_before="
             << (sceneBeforeRebind && sceneBeforeRebind->camera
