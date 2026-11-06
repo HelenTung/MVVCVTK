@@ -1263,6 +1263,11 @@ ProtoPageSpec BuildSurfaceSpec()
     auto& components = AddField(componentsGroup, "surface-components", "", "modes", "All");
     Options(components, {{"All", "全部"}, {"Largest", "最大部分"}, {"Seeded", "点选部分"}});
     components.columns = 3;
+    // F2：后端有 Seeded + seedModelPoint，但当前 UI 无 3D 模型点拾取；入口保留但不可选，
+    // 不呈现为已选中；种子/拾取字段继续禁用（见下方 Disable），原因只放 tooltip。
+    components.disabledOptions = QStringList{"Seeded"};
+    components.disabledOptionReason =
+        QStringLiteral("后端支持点选部分（Seeded + seedModelPoint），但当前 UI 没有 3D 模型点拾取；该模式暂不可用。");
     AddField(componentsGroup, "surface-minimum", "最小封闭部分 / 体素", "text", "0");
     auto& seed = AddField(componentsGroup, "surface-seed-point", "拾取位置 / 模型长度单位", "vector",
         "", {"", "", ""});
