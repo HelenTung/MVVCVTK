@@ -14297,7 +14297,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             typeInto("roi-brush-path",text);
         }
         const auto before=refSet();
-        clickWidget(findChild<QPushButton*>("roi-save"));
+        // 新 UI 已无 legacy roi-save 按钮：存在则真实点击，否则走页面同一 roi-save 动作提交草稿。
+        if(auto* save=findChild<QPushButton*>("roi-save"))clickWidget(save);
+        else InvokePageAction("roi", "roi-save");
         // 真实体数据上的 ROI 提交可能超过固定 3 s；按新增 ROI 数量有界等待。
         for(int wait=0;wait<300&&refSet().size()<=before.size();++wait)pump(200);
         note("CREATE "+shape+" feedback="+GetFeedback());
