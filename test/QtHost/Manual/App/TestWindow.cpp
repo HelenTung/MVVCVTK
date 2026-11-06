@@ -5550,6 +5550,96 @@ bool TestWindow::ApplyState(const QString& state)
         m_stateReady=true;
         return true;
     }
+    // 3+ refs 并集：右键绑定 1/2/3（primary=1）→ union → 真实运行与结果。
+    if(state=="roi-input-union-menu"){
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"UNION_INPUT_FAIL no-data\n";m_automationExitCode=1;m_stateReady=true;return;}
+                m_stateReady=false;ApplyState(state);
+            });
+            return true;
+        }
+        auto* roi=GetModule("Roi");
+        auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+        if(!roi||!tree){
+            std::cout<<"UNION_INPUT_FAIL no-roi-or-tree\n";m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        ShowPage("roi");F1F8Pump(600);
+        const auto roiCount=[this]{
+            const auto session=GetSession();
+            return session?static_cast<int>(session->GetRoiDescriptors(true).size()):0;
+        };
+        for(int index=1;index<=3;++index){
+            const auto name=QStringLiteral("并集ROI%1").arg(index);
+            const int before=roiCount();
+            auto beginStatus=std::make_shared<QString>();
+            roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name",name},
+                {"group","并集联动"},{"description",""},{"isArchived",false}},
+                [beginStatus](const QString& status,const QJsonObject&){*beginStatus=status;});
+            if(!F1F8Wait([beginStatus]{return !beginStatus->isEmpty();},30000)
+                ||*beginStatus!="Succeeded"){
+                std::cout<<"UNION_INPUT_FAIL begin name="<<name.toStdString()
+                         <<" status="<<beginStatus->toStdString()<<'\n';
+                m_automationExitCode=1;m_stateReady=true;return false;
+            }
+            auto commitStatus=std::make_shared<QString>();
+            roi->SendAction("Commit",QJsonObject{},
+                [commitStatus](const QString& status,const QJsonObject&){*commitStatus=status;});
+            if(!F1F8Wait([roiCount,before]{return roiCount()>before;},90000)){
+                std::cout<<"UNION_INPUT_FAIL commit-timeout name="<<name.toStdString()
+                         <<" status="<<commitStatus->toStdString()<<'\n';
+                m_automationExitCode=1;m_stateReady=true;return false;
+            }
+            F1F8Pump(300);
+        }
+        QTreeWidgetItem* items[3]{nullptr,nullptr,nullptr};
+        for(int attempt=0;attempt<8;++attempt){
+            if(auto* panel=ActivePanel())panel->Observe();
+            RefreshObjects();F1F8Pump(1200);
+            items[0]=findRoiItemByRefName(tree,QStringLiteral("并集ROI1"));
+            items[1]=findRoiItemByRefName(tree,QStringLiteral("并集ROI2"));
+            items[2]=findRoiItemByRefName(tree,QStringLiteral("并集ROI3"));
+            if(items[0]&&items[1]&&items[2])break;
+        }
+        auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+        if(!items[0]||!items[1]||!items[2]||!page){
+            std::cout<<"UNION_INPUT_FAIL missing-tree-items\n";
+            m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        const auto ref1=items[0]->data(0,Qt::UserRole).toJsonObject()["ref"].toString();
+        tree->clearSelection();
+        items[0]->setSelected(true);items[1]->setSelected(true);items[2]->setSelected(true);
+        tree->setCurrentItem(items[0],0,QItemSelectionModel::NoUpdate);
+        for(auto* ancestor=items[0];ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
+        F1F8Pump(400);
+        const bool menuBound=F1F8TriggerMenu(this,tree,items[0],QStringLiteral("设置为 ROI 输入"),QString());
+        const auto boundRefs=page->GetRoiInputRefs();
+        std::cout<<"UNION_INPUT BIND menuClicked="<<(menuBound?1:0)
+                 <<" count="<<boundRefs.size()
+                 <<" expectedPrimary="<<ref1.toStdString()<<'\n';
+        if(auto* family=page->findChild<QAbstractButton*>(QStringLiteral("roi-family-set")))
+            family->click();
+        F1F8Pump(500);
+        if(auto* unionButton=page->findChild<QAbstractButton*>(QStringLiteral("roi-set-operation-union")))
+            unionButton->click();
+        F1F8Pump(500);
+        const int beforeRun=roiCount();
+        InvokePageAction("roi","roi-run");
+        const bool ran=F1F8Wait([this,roiCount,beforeRun]{return roiCount()>beforeRun;},120000);
+        F1F8Pump(800);
+        std::cout<<"UNION_INPUT RUN run="<<(ran?1:0)<<" count="<<roiCount()
+                 <<" feedback="<<GetFeedback().toStdString()<<'\n';
+        if(!menuBound||boundRefs.size()!=3||!boundRefs.contains(ref1)||!ran){
+            std::cout<<"UNION_INPUT_ASSERT FAIL\n";
+            m_automationExitCode=1;
+        }else{
+            std::cout<<"UNION_INPUT_ASSERT PASS\n";
+        }
+        m_stateReady=true;
+        return true;
+    }
     // 圆角复合可见控件 → 隐藏规范字段 → 真实保存 observed 回读；含非有限值拒绝。
     if(state=="roi-rounded-save-probe"){
         if(!HasActiveData()){
