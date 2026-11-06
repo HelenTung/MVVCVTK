@@ -4043,6 +4043,7 @@ void TestWindow::QueueObserve()
             auto* syncPanel = ActivePanel();
             if (!syncPanel) syncPanel = GetModule("View");
             GetRuntime().hostSync.Refresh(syncPanel, PrototypePage::GetSyncPages());
+            if (auto* partPage = dynamic_cast<PrototypePage*>(GetPageWidget("part"))) partPage->ApplyPartAutoIsoThreshold();
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
