@@ -12445,8 +12445,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         sendMouse(receiver,QEvent::MouseButtonPress,global,Qt::LeftButton,Qt::LeftButton);
         sendMouse(receiver,QEvent::MouseButtonRelease,global,Qt::NoButton,Qt::LeftButton);
     };
-    const auto clickWidget=[&](QWidget* target){
-        if(!target){note("CLICK target=null");return;}
+    const auto clickWidget=[&](QWidget* target)->bool{
+        if(!target){note("CLICK target=null");return false;}
         note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
             .arg(target->isEnabled()?1:0).arg(target->isVisible()?1:0));
         QWidget* viewport=nullptr;QScrollArea* scroll=nullptr;
@@ -12458,16 +12458,16 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         auto local=target->rect().center();
         if(viewport){
             const auto visibleRect=target->rect().intersected(QRect(target->mapFrom(viewport,QPoint(0,0)),viewport->size()));
-            if(visibleRect.isEmpty()){note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));return;}
+            if(visibleRect.isEmpty()){note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));return false;}
             local=visibleRect.center();
         }
         if(auto* hit=QApplication::widgetAt(target->mapToGlobal(local))){
             if(hit!=target&&!target->isAncestorOf(hit)&&!hit->isAncestorOf(target)){
                 note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2").arg(target->objectName(),hit->objectName()));
-                return;
+                return false;
             }
         }
-        clickGlobal(target,target->mapToGlobal(local));
+        clickGlobal(target,target->mapToGlobal(local));return true;
     };
     const auto typeInto=[&](const QString& id,const QString& text){
         auto* edit=findChild<QLineEdit*>(id);
@@ -13009,11 +13009,60 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
                     }
                     // 取消前必须已真实改变草稿，否则“取消未改几何”是空过断言。
                     if(!dragged)fail("cancel-drag-no-change");
-                    auto* cancel=moduleButton("Cancel");
-                    if(cancel){clickWidget(cancel);pump(900);}else fail("cancel-button-missing");
+                    // 取消：优先当前可见原型页的真实 Cancel 控件；隐藏的 legacy action_Cancel 不再作为主路径。
+                    auto* activePage=ActivePage();
+                    QAbstractButton* visibleCancel=nullptr;
+                    if(activePage){
+                        for(auto* button:activePage->findChildren<QAbstractButton*>()){
+                            if(!button||!button->isVisible())continue;
+                            const auto text=button->text().trimmed();
+                            if(text==QStringLiteral("取消")||text.compare(QStringLiteral("Cancel"),Qt::CaseInsensitive)==0
+                                ||button->objectName().contains(QStringLiteral("cancel"),Qt::CaseInsensitive)){
+                                visibleCancel=button;break;
+                            }
+                        }
+                    }
+                    const int cancelRecordsBefore=GetRecords().GetRecords().value(QStringLiteral("records")).toArray().size();
+                    const bool uiDelivered=visibleCancel && clickWidget(visibleCancel);
+                    // UI 未送达必须进入聚合；API 只作 cleanup/单列 business_cancel，不能抹掉 UI 未覆盖。
+                    if(!uiDelivered)fail("cancel-click-not-delivered");
+                    // 操作终态绑定本次记录：UI 点击按本次新增记录，API fallback 按本次返回 id。
+                    QString cancelStatus;
+                    std::uint64_t cancelApiId=0;
+                    if(!uiDelivered){
+                        if(auto* panel=GetModule("Roi")){
+                            try { cancelApiId=panel->SendAction("Cancel",QJsonObject{}); }
+                            catch(const std::exception&){}
+                        }
+                    }
+                    pump(900);
+                    for(int wait=0;wait<50;++wait){
+                        const auto records=GetRecords().GetRecords().value(QStringLiteral("records")).toArray();
+                        for(int index=static_cast<int>(records.size())-1;index>=cancelRecordsBefore;--index){
+                            const auto record=records.at(index).toObject();
+                            if(record.value(QStringLiteral("module")).toString()!=QStringLiteral("Roi")
+                                || record.value(QStringLiteral("action")).toString()!=QStringLiteral("Cancel")
+                                || !record.value(QStringLiteral("isTerminal")).toBool())continue;
+                            if(cancelApiId!=0 && record.value(QStringLiteral("operationId")).toString()!=QString::number(cancelApiId))continue;
+                            cancelStatus=record.value(QStringLiteral("status")).toString();
+                            break;
+                        }
+                        if(!cancelStatus.isEmpty())break;
+                        pump(100);
+                    }
+                    if(cancelStatus.isEmpty())fail("cancel-terminal-missing");
+                    else if(cancelStatus!=QStringLiteral("Succeeded"))fail("cancel-terminal-"+cancelStatus);
+                    const bool draftClosed=!hasDraft();
+                    if(!draftClosed)fail("cancel-draft-still-open");
                     const auto after=findRoiByEntity(entity);
-                    if(!after||changed(primitive,after->definition.nodes.front().primitive))fail("cancel-changed-geometry");
-                    else note(QString("PASS cancel unchanged dragged=%1").arg(dragged?1:0));
+                    const bool geometryUnchanged=after&&!changed(primitive,after->definition.nodes.front().primitive);
+                    if(!geometryUnchanged)fail("cancel-changed-geometry");
+                    if(uiDelivered&&cancelStatus==QStringLiteral("Succeeded")&&draftClosed&&geometryUnchanged)
+                        note(QString("PASS cancel unchanged dragged=%1 source=UI").arg(dragged?1:0));
+                    else if(cancelApiId!=0)
+                        note(QString("BUSINESS_CANCEL source=API_fallback status=%1 draftClosed=%2 geometryUnchanged=%3")
+                            .arg(cancelStatus.isEmpty()?QStringLiteral("<none>"):cancelStatus)
+                            .arg(draftClosed?1:0).arg(geometryUnchanged?1:0));
                 }
             }
         }
