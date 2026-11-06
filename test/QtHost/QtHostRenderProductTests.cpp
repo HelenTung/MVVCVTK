@@ -2737,19 +2737,37 @@ int GetVolumeUpgradeTeardownFailCount()
                     GetTestDataRef(2) })
                 && strategy->SetInputData(secondImage, nullptr)
                 && WaitForRenderActive(*strategy, *resources, 5000);
-            int changedDimensions[3] = {};
-            auto* volume = vtkVolume::SafeDownCast(
-                strategy->GetMainProp());
-            auto* mapper = volume
-                ? vtkGPUVolumeRayCastMapper::SafeDownCast(
-                    volume->GetMapper()) : nullptr;
-            auto* input = mapper
-                ? vtkImageData::SafeDownCast(mapper->GetInput())
-                : nullptr;
-            if (input) input->GetDimensions(changedDimensions);
-            isScenarioValid = std::equal(
-                changedDimensions, changedDimensions + 3,
-                std::array<int, 3>{ 8, 8, 8 }.begin());
+            // 新预览 Active 后继续推进，让旧 64³ 目标 completion 在 revision
+            // 淘汰路径上收口；逐轮断言旧目标从未写回 active dims/applied。
+            bool isOldTargetStable = true;
+            for (int index = 0; index < 8; ++index) {
+                (void)resources->SendTasks();
+                (void)strategy->SetProductCommit();
+                int changedDimensions[3] = {};
+                auto* volume = vtkVolume::SafeDownCast(
+                    strategy->GetMainProp());
+                auto* mapper = volume
+                    ? vtkGPUVolumeRayCastMapper::SafeDownCast(
+                        volume->GetMapper()) : nullptr;
+                auto* input = mapper
+                    ? vtkImageData::SafeDownCast(mapper->GetInput())
+                    : nullptr;
+                if (input) input->GetDimensions(changedDimensions);
+                const auto changed = strategy->GetTransitionState();
+                if (!std::equal(
+                        changedDimensions, changedDimensions + 3,
+                        std::array<int, 3>{ 8, 8, 8 }.begin())
+                    || changed.appliedQuality != VolumeQuality::Auto
+                    || changed.requestedQuality != VolumeQuality::High
+                    || changed.stats.resolvedDimensions
+                        != std::array<int, 3>{ 8, 8, 8 }) {
+                    isOldTargetStable = false;
+                    break;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(5));
+            }
+            isScenarioValid = isOldTargetStable;
             strategy.reset();
         }
         const auto stopStart = std::chrono::steady_clock::now();
