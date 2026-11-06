@@ -662,8 +662,17 @@ bool GetOwnedPrimaryStopValid()
         if(!stopped) {
             if(protection==2)(void)bind("test.external-consumer",{});
             (void)bind(std::string(primaryVolumeBinding),{});
-            const bool cleaned=session.Stop();passed=Check(cleaned,"owned primary Stop fixture cleanup")&&passed;
-            // 红测保留失败结论后放弃仅属于本 fixture 的 scope 退休，令 Host 能销毁现场。
+            // 已授权 B（仅 cleanup）：先保持 outputs 不动，有界重试 Stop 直至同一后置条件。
+            // 不改变主断言 passed（646 主红保留），不触碰 1/2/4 外部阻塞判定。
+            // 2 s 有界、10 ms 间隔：layer-b 必然阻塞，仅给 layer-a 在途产品留释放窗口并降噪。
+            const auto cleanupDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            bool cleaned=session.Stop();
+            while(!cleaned&&std::chrono::steady_clock::now()<cleanupDeadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                cleaned=session.Stop();
+            }
+            passed=Check(cleaned,"owned primary Stop fixture cleanup")&&passed;
+            // 强重试仍失败：保留原弱 fallback，消息区分；不得把弱路径计入强 Check。
             if(!cleaned){feature->outputs.clear();passed=Check(session.Stop(),"failed fixture releases its private runtime")&&passed;}
         }
     }
