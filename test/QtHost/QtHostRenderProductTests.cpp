@@ -2747,7 +2747,7 @@ int GetSliceTextFailCount()
     const std::array<Orientation, 3> orientations{
         Orientation::Top_down, Orientation::Front_back, Orientation::Left_right};
     const std::array<const char*, 3> labels{
-        u8"33.789012 mm", u8"22.456789 mm", u8"11.123456 mm"};
+        u8"场景坐标系 33.789012 mm", u8"场景坐标系 22.456789 mm", u8"场景坐标系 11.123456 mm"};
     for (std::size_t index = 0; index < orientations.size(); ++index) {
         SliceStrategy slice(orientations[index]);
         auto renderer = vtkSmartPointer<vtkRenderer>::New();
