@@ -1700,8 +1700,11 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 edit->setToolTip(edit->text());
                 axisLine->addWidget(axis, 0);
                 axisLine->addWidget(edit, 1);
-                connect(edit, &QLineEdit::textChanged, this, [edit](const QString& text) {
+                connect(edit, &QLineEdit::textChanged, this, [this, edit](const QString& text) {
                     edit->setToolTip(text);
+                    double parsed = 0.0;
+                    if (ToNumber(text, parsed))
+                        ClearGuardStatus(QStringLiteral("尺寸分量必须为有限数值。"));
                 });
                 connect(edit, &QLineEdit::editingFinished, this, [this, index, edit] {
                     // 隐藏规范字段不再走可见性校验；复合控件必须保持“有限数值”合同。
@@ -1710,6 +1713,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                         SetStatus(QStringLiteral("尺寸分量必须为有限数值。"), true);
                         return;
                     }
+                    ClearGuardStatus(QStringLiteral("尺寸分量必须为有限数值。"));
                     for (auto& widgets : m_fields) {
                         if (widgets.fieldId != "roi-rounded-size"
                             || index >= widgets.vector.size()) continue;
@@ -1723,8 +1727,12 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 });
             }
             box->addWidget(axes);
-            connect(radiusEdit, &QLineEdit::textChanged, this, [radiusEdit](const QString& text) {
+            connect(radiusEdit, &QLineEdit::textChanged, this, [this, radiusEdit](const QString& text) {
                 radiusEdit->setToolTip(text);
+                const auto trimmed = text.trimmed();
+                double parsed = 0.0;
+                if (trimmed.isEmpty() || ToNumber(trimmed, parsed))
+                    ClearGuardStatus(QStringLiteral("圆角半径必须为有限数值。"));
             });
             connect(radiusEdit, &QLineEdit::editingFinished, this, [this, radiusEdit] {
                 // 与可见 number 字段一致：留空允许，非空必须是有限数值，不能静默丢弃参数。
@@ -1734,6 +1742,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     SetStatus(QStringLiteral("圆角半径必须为有限数值。"), true);
                     return;
                 }
+                ClearGuardStatus(QStringLiteral("圆角半径必须为有限数值。"));
                 for (auto& widgets : m_fields) {
                     if (widgets.fieldId != "roi-corner-radius" || !widgets.text) continue;
                     const QSignalBlocker blocker(widgets.text);
@@ -6845,6 +6854,13 @@ QString PrototypePage::NextRoiResultName(const QString& base) const
         }
     }
     return base + QString::number(maximum + 1);
+}
+void PrototypePage::ClearGuardStatus(const QString& guardText)
+{
+    // 只清除当前仍显示的同一条 guard 错误；合法输入后不等待 6 秒自动隐藏，
+    // 也不误清其它字段/后端的合法错误提示。
+    if (m_status && m_status->text() == guardText)
+        SetStatus(QString(), false);
 }
 void PrototypePage::SetStatus(const QString& text, bool error) const
 {

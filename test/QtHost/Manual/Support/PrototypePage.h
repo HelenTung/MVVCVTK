@@ -562,6 +562,8 @@ private:
     // 裁切 3×3 输入表与预览/结果批次、属性投影都只读现有 observed/catalog 数据。
     void RefreshCropGrid();
     void RefreshRoundedGrid();
+    // 合法输入后只清除对应字段的 guard 错误文案，不吞并其它错误状态。
+    void ClearGuardStatus(const QString& guardText);
     void RefreshCropProjection();
     void ApplyField(const ProtoField& field, bool dispatch);
     // 单个显示字段直接下发目标视图，避免把互斥的 Set 字段一起提交。
