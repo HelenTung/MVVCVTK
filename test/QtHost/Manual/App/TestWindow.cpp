@@ -4378,6 +4378,9 @@ void TestWindow::ApplyPrototypeGeometry()
     // 中央四视图占其余宽度（1300x773），直方图高 244。仅调整框架几何，不改页面表单布局。
     if(isMaximized() || isFullScreen())showNormal();
     if(width()!=1924 || height()!=1061)resize(1924,1061);
+    // Windows 可能按屏幕工作区钳制首次 resize；处理事件后再请求一次，实测值写入日志。
+    QCoreApplication::processEvents();
+    if(width()!=1924 || height()!=1061)resize(1924,1061);
     ResetLayout();
     if(m_objectDock)resizeDocks({m_objectDock},{240},Qt::Horizontal);
     if(m_parameterDock){
@@ -11411,6 +11414,11 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     familyShot("basic", "threshold", QString(), QString(), "roi-threshold-range", "threshold");
     familyShot("intermediate", "grow", "roi-grow-mode", "Static", "roi-grow-max-radius", "grow_Static");
     familyShot("expert", "grow", "roi-grow-mode", "Adaptive", "roi-grow-local-radius", "grow_Adaptive");
+    // 101 同态：原型勾选“启用参考灰度生长”。
+    press("roi-grow-use-vg");
+    if (auto* page = ActivePage()) page->ScrollToField("roi-grow-use-vg");
+    pump(450);
+    shot("params_grow_Adaptive_vg");
     // 裂纹参数行较多；滚到“运算类型”让裂纹选中按钮与操作数/种子/邻接同框。
     familyShot("expert", "crack", QString(), QString(), "roi-family", "crack");
     // 半空间选为形态学输入：运算类型只剩适用项。
@@ -11462,6 +11470,24 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
               << " visible morphology=" << visible("roi-family-morphology")
               << " components=" << visible("roi-family-components")
               << " invert=" << visible("roi-family-invert") << '\n';
+    // 77 同态：已有 ROI4 选中、输入 ROI1/ROI3（真实对象、真实 ref）。
+    QString roi3Ref, roi4Ref;
+    const bool roi77Ready = createRoiBox(QStringLiteral("ROI3"), &roi3Ref)
+        && createRoiBox(QStringLiteral("ROI4"), &roi4Ref);
+    if (!roi77Ready) m_automationExitCode = 1;
+    press("roi-tier-basic"); press("roi-task-create"); press("roi-shape-Box");
+    if (auto* page = ActivePage()) {
+        if (roi77Ready) {
+            page->SetRoiSelection(QStringLiteral("ROI4"), roi4Ref, 1);
+            page->SetRoiInputs({QStringLiteral("ROI1"), QStringLiteral("ROI3")}, {roi1Ref, roi3Ref});
+        }
+        page->ScrollToField(QStringLiteral("roi-center"));
+    }
+    if (m_objects && roi77Ready)
+        m_objects->ApplyExternalSelection(QJsonArray{roi4Ref}, QStringLiteral("roi:") + roi4Ref,
+            SourceIdForRuntime(m_activeRuntime));
+    pump(600);
+    shot("params_77_selected");
     std::cout << "ROI_PARAM_SHOTS_DONE" << '\n';
 }
 void TestWindow::RunRoiShapeResolution(const QString& outputDir)
@@ -13863,6 +13889,8 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     if (!waitUntil([&]() {
         return IsPageActionEnabled("crop", "crop-save-roi");
     }, 900000)) ++failures;
+    // 确认发布后的树/反馈/视图可能晚一帧刷新，先静默再取证。
+    pump(1200);
     dumpState();
     shot("remove-confirmed");
     resetToRoot();
@@ -13877,6 +13905,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     if (!waitUntil([&]() {
         return IsPageActionEnabled("crop", "crop-save-roi");
     }, 900000)) ++failures;
+    pump(1200);
     dumpState();
     shot("keep-confirmed");
     // 增量：确认后换形状继续，必须在上一次已应用节点上追加，不能清空已有结果。
