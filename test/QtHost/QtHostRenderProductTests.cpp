@@ -2536,6 +2536,10 @@ int GetVolumePreviewCancelFailCount()
     const bool isUpgradeQueued = strategy.SetProductCommit();
     const auto buildCount = strategy.GetResampleBuildCount();
     (void)resources->StartStop();
+    // ManualRenderLane 不会自行执行已排队 work；Stop 后必须驱动一次，
+    // 让被取消的升级 work 走完 SetTaskComplete，否则 coordinator 析构
+    // 的 Stop(max) 会等待永远不清空的 running。
+    (void)lane->SendOne();
     (void)resources->Stop(
         std::chrono::steady_clock::now()
             + std::chrono::seconds(1));
