@@ -895,6 +895,7 @@ int main(int argc, char* argv[])
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-control3d", "ROI 三维控制点逐形状真实拖动验证（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"roi-control3d-cancel-only", "只跑 ROI 可见 Cancel 专项（配合 --roi-control3d，跳过 11 形状拖动）"});
     parser.addOption({"roi-layout", "ROI 页面布局矩阵截图（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-tiers-shots", "ROI 三档逐模式截图与切档自动切换/HalfSpace 隐藏证据（测试钩子）", "dir"});
     parser.addOption({"roi-params-shots", "ROI 每个模式连同参数区一起截图（测试钩子）", "dir"});
@@ -1017,6 +1018,7 @@ int main(int argc, char* argv[])
         const auto roiColorStates = parser.value("roi-color-states");
         const auto roiEditOp = parser.value("roi-editop");
         const auto roiControl3D = parser.value("roi-control3d");
+        const bool roiControl3DCancelOnly = parser.isSet("roi-control3d-cancel-only");
         const auto roiLayout = parser.value("roi-layout");
         const auto roiTiersShots = parser.value("roi-tiers-shots");
         const auto roiParamsShots = parser.value("roi-params-shots");
@@ -1107,10 +1109,11 @@ int main(int argc, char* argv[])
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
         if(parser.isSet("open-raw-early") && !openRaw.isEmpty()) {
+            *loadRecordBase = window.GetRecords().GetRecords().value(QStringLiteral("records")).toArray().size();
             if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
         }
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
@@ -1218,7 +1221,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!roiShapeResolution.isEmpty()) window.RunRoiShapeResolution(roiShapeResolution);
                         else if (!syncProbe.isEmpty()) window.RunSyncProbe(syncProbe);
                         else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
-                        else if (!roiControl3D.isEmpty()) window.RunRoiControl3D(roiControl3D);
+                        else if (!roiControl3D.isEmpty()) window.RunRoiControl3D(roiControl3D, roiControl3DCancelOnly);
                         else if (!partBatches.isEmpty()) window.RunPartBatches(partBatches);
                         else if (!occlusionEvidence.isEmpty()) window.RunOcclusionEvidence(occlusionEvidence);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);

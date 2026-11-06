@@ -12415,7 +12415,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     std::cout << "ROIEDITOP_DONE" << '\n';
 }
 
-void TestWindow::RunRoiControl3D(const QString& outputDir)
+void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
 {
     QDir dir(outputDir);
     QDir().mkpath(outputDir);
@@ -12968,14 +12968,20 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
     };
 
     const QStringList shapes{"Box","Ellipsoid","Sphere","Cylinder","Cone","HalfSpace","RoundedRectangle","EllipticCylinder","Contour","ProjectedContour","Brush"};
-    for(const auto& shape:shapes){
-        const auto created=createShape(shape);
-        if(created)editAndDrag(shape,*created);
+    if(cancelOnly){
+        note("MODE cancel-only=1");
+    }else{
+        for(const auto& shape:shapes){
+            const auto created=createShape(shape);
+            if(created)editAndDrag(shape,*created);
+        }
     }
     {
         const auto created=createShape("Sphere");
         if(created){
             const auto entity=GetRefText(created->revision).section(':',0,0);
+            const auto revisionBeforeEdit=GetRefText(created->revision);
+            const auto refsBeforeEdit=refSet();
             const auto primitive=created->definition.nodes.front().primitive;
             scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
             scrollTo("roi-edit-target");
@@ -13057,12 +13063,20 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
                     const auto after=findRoiByEntity(entity);
                     const bool geometryUnchanged=after&&!changed(primitive,after->definition.nodes.front().primitive);
                     if(!geometryUnchanged)fail("cancel-changed-geometry");
-                    if(uiDelivered&&cancelStatus==QStringLiteral("Succeeded")&&draftClosed&&geometryUnchanged)
-                        note(QString("PASS cancel unchanged dragged=%1 source=UI").arg(dragged?1:0));
+                    // 存储未改：全部 ROI 修订集合（含归档）与取消前一致，且原实体修订引用未被替换。
+                    const bool storageUnchanged=refSet()==refsBeforeEdit;
+                    if(!storageUnchanged)fail("cancel-changed-storage");
+                    const bool revisionUnchanged=after&&GetRefText(after->revision)==revisionBeforeEdit;
+                    if(!revisionUnchanged)fail("cancel-changed-revision");
+                    if(uiDelivered&&cancelStatus==QStringLiteral("Succeeded")&&draftClosed&&geometryUnchanged
+                        &&storageUnchanged&&revisionUnchanged)
+                        note(QString("PASS cancel unchanged dragged=%1 source=UI storage=%2 revision=%3")
+                            .arg(dragged?1:0).arg(storageUnchanged?1:0).arg(revisionUnchanged?1:0));
                     else if(cancelApiId!=0)
-                        note(QString("BUSINESS_CANCEL source=API_fallback status=%1 draftClosed=%2 geometryUnchanged=%3")
+                        note(QString("BUSINESS_CANCEL source=API_fallback status=%1 draftClosed=%2 geometryUnchanged=%3 storageUnchanged=%4 revisionUnchanged=%5")
                             .arg(cancelStatus.isEmpty()?QStringLiteral("<none>"):cancelStatus)
-                            .arg(draftClosed?1:0).arg(geometryUnchanged?1:0));
+                            .arg(draftClosed?1:0).arg(geometryUnchanged?1:0)
+                            .arg(storageUnchanged?1:0).arg(revisionUnchanged?1:0));
                 }
             }
         }
