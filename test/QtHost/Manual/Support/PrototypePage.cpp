@@ -5716,6 +5716,18 @@ void PrototypePage::SetRoiSelection(const QString& name, const QString& ref, int
     }
     SyncRoiTargetRow();
 }
+void PrototypePage::SetCropSelection(const QString& name, const QString& ref, int count)
+{
+    m_selectedCropName = name;
+    m_selectedCropRef = ref;
+    m_selectedCropCount = count;
+    m_cropSelectionFromContext = true;
+    if (!m_selectionSummary) return;
+    if (count <= 0) m_selectionSummary->setText(QStringLiteral("当前选中：—"));
+    else if (count == 1 && !name.isEmpty())
+        m_selectionSummary->setText(QStringLiteral("当前选中：%1").arg(name));
+    else m_selectionSummary->setText(QStringLiteral("当前选中：%1 项").arg(count));
+}
 void PrototypePage::SyncRoiTargetRow()
 {
     const bool single = m_selectedRoiCount == 1 && !m_selectedRoiRef.isEmpty();
@@ -6848,7 +6860,8 @@ void PrototypePage::RefreshCropProjection()
     if (signature == m_cropProjectionSignature) return;
     m_cropProjectionSignature = signature;
 
-    if (m_selectionSummary) {
+    if (m_selectionSummary && !m_cropSelectionFromContext) {
+        // 唯一场景树上下文未提供选中时的只读回退；提供后由 SetCropSelection 保持。
         QString text = QStringLiteral("当前选中：—");
         if (!viewedOutput.isEmpty())
             text = QStringLiteral("当前选中：裁切结果 %1").arg(viewedOutput.right(8));

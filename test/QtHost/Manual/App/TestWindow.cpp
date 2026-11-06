@@ -1237,19 +1237,26 @@ void TestWindow::BuildSceneDock()
     // 场景树选中只投影到参数栏顶部/编辑目标，不写对象身份、不自动切动作页。
     m_objects->onSelection=[this](const QJsonArray& selected){
         auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+        auto* cropPage=dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
         if(!roiPage)return;
         // 冻结语义仍是“单 ROI 名称/引用、多选计数”；但停车数据源的选中不能写进
         // 活动源参数栏，避免把另一个数据集的编辑目标显示成当前目标。
         const auto activeSource=SourceIdForRuntime(m_activeRuntime);
         for(const auto value:selected){
             const auto source=value.toObject()["sourceDatasetId"].toString();
-            if(!source.isEmpty() && source!=activeSource){roiPage->SetRoiSelection(QString(),QString(),0);return;}
+            if(!source.isEmpty() && source!=activeSource){
+                roiPage->SetRoiSelection(QString(),QString(),0);
+                if(cropPage)cropPage->SetCropSelection(QString(),QString(),0);
+                return;
+            }
         }
         if(selected.size()==1){
             const auto node=selected.at(0).toObject();
             roiPage->SetRoiSelection(node["title"].toString(),node["ref"].toString(),1);
+            if(cropPage)cropPage->SetCropSelection(node["title"].toString(),node["ref"].toString(),1);
         }else{
             roiPage->SetRoiSelection(QString(),QString(),selected.size());
+            if(cropPage)cropPage->SetCropSelection(QString(),QString(),selected.size());
         }
     };
     // 通用选择上下文与模块结果目录双向镜像；只改选中，不触发任何业务动作。

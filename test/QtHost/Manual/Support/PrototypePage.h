@@ -203,6 +203,8 @@ public:
     void ReloadFromPanel();
     // 场景树选中投影：顶部“当前选中”与编辑目标行只读显示，不写对象身份。
     void SetRoiSelection(const QString& name, const QString& ref, int count);
+    // 裁切页同源投影入口：72 从统一 SelectionContext/树胶水调用，参数栏不内嵌场景树。
+    void SetCropSelection(const QString& name, const QString& ref, int count);
     // 树端“设为 ROI 区域输入源”的只读输入列表；集合/形态学/分量/反选/变换共用。
     void SetRoiInputs(const QStringList& names, const QStringList& refs);
     QStringList GetRoiInputRefs() const { return m_roiInputRefs; }
@@ -324,6 +326,11 @@ private:
     QString m_selectedRoiName;
     QString m_selectedRoiRef;
     int m_selectedRoiCount = 0;
+    // 裁切页当前选中来自唯一场景树上下文；未提供时页面才退回 observed 节点。
+    QString m_selectedCropName;
+    QString m_selectedCropRef;
+    int m_selectedCropCount = 0;
+    bool m_cropSelectionFromContext = false;
     void RefreshRoiChips();
     void SyncRoiTargetRow();
     // batch-11 创建模式表：一张流式按钮表映射到 shape/tool/grow-mode/family 四个内部字段。
