@@ -6317,20 +6317,22 @@ void PrototypePage::SaveRoiDraft()
 void PrototypePage::DiscardRoiDraft(bool showFeedback)
 {
     if (m_spec.id != "roi" || !m_panel) return;
+    QPointer<PrototypePage> self(this);
     try {
         m_panel->SendAction("Cancel", QJsonObject{},
-            [this, showFeedback](const QString& status, const QJsonObject& result) {
+            [self, showFeedback](const QString& status, const QJsonObject& result) {
+                if (!self || !self->m_panel) return;
                 // 取消失败时保留页面编辑与草稿标记，避免后端草稿仍在而页面先丢输入。
                 if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
                     if (status == "Cancelled") return;
                     const auto message = result.value("message").toString();
-                    SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
+                    self->SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
                     return;
                 }
-                ClearRoiPageDraftState();
-                Refresh();
-                UpdateFooterState();
-                if (showFeedback) ShowFeedback(QStringLiteral("已取消"));
+                self->ClearRoiPageDraftState();
+                self->Refresh();
+                self->UpdateFooterState();
+                if (showFeedback) self->ShowFeedback(QStringLiteral("已取消"));
             });
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);
