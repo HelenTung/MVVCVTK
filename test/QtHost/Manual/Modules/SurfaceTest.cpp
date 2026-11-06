@@ -12,6 +12,7 @@
 #include "MappedArrayStorage.h"
 #include <QPointer>
 #include <QComboBox>
+#include <QHash>
 #include <QFile>
 #include <QSaveFile>
 #include <QTextStream>
@@ -73,6 +74,19 @@ SurfaceObjectTotals SumSurfaceObjects(const SurfaceGenerationSnapshot& snapshot)
         }
     }
     return totals;
+}
+// 正式快照的请求参数回填：历史选择与 active 结果共用同一口径，只读展示。
+QJsonObject GetFormalParameters(const SurfaceGenerationSnapshot& snapshot)
+{
+    const auto& p=snapshot.requestedParams;
+    QJsonObject formal;
+    formal["componentSelection"]=p.componentSelection==SurfaceComponentSelection::Largest?"Largest":p.componentSelection==SurfaceComponentSelection::Seeded?"Seeded":"All";
+    formal["initialIsoValue"]=p.initialIsoValue?QJsonValue(*p.initialIsoValue):QJsonValue();
+    formal["materialRange"]=p.materialRange?QJsonValue(GetValues(*p.materialRange)):QJsonValue();
+    if(p.componentSelection==SurfaceComponentSelection::Seeded)formal["seedModelPoint"]=p.seedModelPoint?QJsonValue(GetValues(*p.seedModelPoint)):QJsonValue();
+    formal["minimumObjectVoxels"]=QString::number(p.minimumObjectVoxels);
+    formal["analysisRoi"]=p.analysisRoi?GetRefText(*p.analysisRoi):QString();
+    return formal;
 }
 QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& feature,QJsonObject& formalStatistics,
     std::size_t objectOffset=0,std::size_t objectLimit=256,std::shared_ptr<const SurfaceGenerationSnapshot> anchored={})
@@ -172,6 +186,69 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     auto requestedParameters=std::make_shared<QJsonObject>();
     auto formalStatistics=std::make_shared<QJsonObject>();
     auto listedSurface=std::make_shared<std::shared_ptr<const SurfaceGenerationSnapshot>>();
+    // I-16 阶段 A：正式结果按 dataRevision 选择；历史选择只读，不改 active 绑定。
+    auto selectedSurface=std::make_shared<DataRevisionRef>();
+    auto selectedPinned=std::make_shared<bool>(false);
+    auto lastCurrentSurface=std::make_shared<DataRevisionRef>();
+    const auto getPublishedGraph=context.workflow.getPublishedGraph;
+    struct SurfaceResultEntry final { QString generation; QString mesh; qulonglong order=0; };
+    const auto listSurfaceResults=[getPublishedGraph]() {
+        std::vector<SurfaceResultEntry> results;
+        if(!getPublishedGraph)return results;
+        const auto graph=getPublishedGraph();
+        QHash<QString,QJsonObject> nodes;
+        for(const auto& value:graph["nodes"].toArray()){const auto node=value.toObject();nodes.insert(node["ref"].toString(),node);}
+        for(auto it=nodes.cbegin();it!=nodes.cend();++it){
+            const auto node=it.value();
+            if(node["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))continue;
+            QString mesh;qulonglong order=node["order"].toString().toULongLong();
+            for(const auto& parent:node["parents"].toArray()){
+                const auto meshNode=nodes.value(parent.toString());
+                if(meshNode["type"].toString()==QStringLiteral("org.mvvcvtk.surface-mesh")){
+                    mesh=parent.toString();order=meshNode["order"].toString().toULongLong();break;
+                }
+            }
+            if(!mesh.isEmpty())results.push_back({it.key(),mesh,order});
+        }
+        std::sort(results.begin(),results.end(),[](const auto& a,const auto& b){return a.order!=b.order?a.order<b.order:a.generation<b.generation;});
+        return results;
+    };
+    const auto describeSelection=[panel,feature,selectedSurface,selectedPinned,lastCurrentSurface,listSurfaceResults](QJsonObject& summary) {
+        const auto input=panel->GetSession()->GetImageDescriptor();
+        const auto current=feature->GetSurfaceSnapshot();
+        // 新 active 正式结果落地时自动选最新；显式历史选择只在仍可读时保留。
+        if(current&&current->dataRevision!=*lastCurrentSurface){
+            *lastCurrentSurface=current->dataRevision;
+            *selectedSurface=current->dataRevision;
+            *selectedPinned=false;
+        }
+        if(!GetDataRevisionRefValid(*selectedSurface)&&current)*selectedSurface=current->dataRevision;
+        const auto results=listSurfaceResults();
+        QJsonArray items;int selectedIndex=-1;
+        for(std::size_t index=0;index<results.size();++index){
+            const auto snapshot=feature->GetSurfaceSnapshot(GetRef(results[index].generation));
+            if(!snapshot)continue;
+            items.append(QJsonObject{{"generation",GetRefText(snapshot->dataRevision)},{"mesh",GetRefText(snapshot->meshRevision)},
+                {"index",static_cast<int>(index)+1},{"isActive",current&&current->dataRevision==snapshot->dataRevision},
+                {"isStale",!input||snapshot->sourceRevision!=input->dataRevision},
+                {"hasMeasurement",feature->GetResultValidity(snapshot->dataRevision).canMeasure}});
+            if(snapshot->dataRevision==*selectedSurface)selectedIndex=static_cast<int>(index);
+        }
+        summary["surfaceResults"]=items;
+        // 选择不存在时回落到 active 正式结果；预览不作为正式选择。
+        auto selected=GetDataRevisionRefValid(*selectedSurface)?feature->GetSurfaceSnapshot(*selectedSurface):std::shared_ptr<const SurfaceGenerationSnapshot>{};
+        if(!selected)selected=current;
+        if(!selected)return;
+        *selectedSurface=selected->dataRevision;
+        summary["selectedGeneration"]=GetRefText(selected->dataRevision);
+        summary["selectedMesh"]=GetRefText(selected->meshRevision);
+        summary["selectedIndex"]=selectedIndex>=0?selectedIndex+1:std::max(1,items.size());
+        summary["selectedIsActive"]=current&&current->dataRevision==selected->dataRevision;
+        summary["selectedHasMeasurement"]=feature->GetResultValidity(selected->dataRevision).canMeasure;
+        summary["selectedIsStale"]=!input||selected->sourceRevision!=input->dataRevision;
+        summary["selectedParameters"]=GetFormalParameters(*selected);
+        summary["selectedPinned"]=*selectedPinned;
+    };
     struct SortedObjects final {
         DataRevisionRef revision;
         std::vector<SurfaceObjectRecord> objects;
@@ -192,13 +269,30 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         if(const auto roi=GetSelectedRoi(*panel->GetSession(),value,input->dataRevision)){scope.roi=*roi;scope.key=GetRefText(*roi);scope.title="当前表面分析范围的灰度分布";scope.description="按当前表面分析 ROI 统计；预览前不使用其他范围的旧估计。";}
         return scope;
     };
+    // 选择只改页面读取目标；不启动计算、不写 DataGraph、不改 active 绑定。
+    panel->AttachAction("SelectSurfaceResult",{{"generation",""}},[panel,feature,selectedSurface,selectedPinned](auto id,const auto& p){
+        const auto text=p["generation"].toString();
+        if(text.isEmpty()){*selectedSurface={};*selectedPinned=false;panel->SetComplete(id,"Observed",{{"generation",QString()}});return;}
+        const auto revision=GetRef(text);
+        const auto snapshot=feature->GetSurfaceSnapshot(revision);
+        if(!snapshot)throw std::invalid_argument("所选正式表面修订不可读");
+        *selectedSurface=revision;
+        const auto current=feature->GetSurfaceSnapshot();
+        *selectedPinned=!(current&&current->dataRevision==revision);
+        const auto input=panel->GetSession()->GetImageDescriptor();
+        panel->SetComplete(id,"Observed",{{"generation",GetRefText(revision)},{"mesh",GetRefText(snapshot->meshRevision)},
+            {"isActive",current&&current->dataRevision==revision},
+            {"isStale",!input||snapshot->sourceRevision!=input->dataRevision},
+            {"isPinned",*selectedPinned}});
+    },TestPolicy::Read);
     panel->AttachAction("ReadObjects",{{"pageOffset","0"},{"pageSize","256"},{"generation","current"}},
-        [panel,feature,formalStatistics,listedSurface,sortedObjects](auto id,const auto& p) {
+        [panel,feature,formalStatistics,listedSurface,sortedObjects,selectedSurface](auto id,const auto& p) {
             const auto offset=GetId(p["pageOffset"]),count=GetId(p["pageSize"]);
             if(!count||count>4096)throw std::invalid_argument("对象分页大小必须为 1～4096");
             DataRevisionRef revision;
             if(!p["generation"].toString().isEmpty()&&p["generation"]!="current")revision=GetRef(p["generation"]);
             else if(offset)revision=GetRef(panel->property("surfaceObjectsGeneration").toString());
+            else if(GetDataRevisionRefValid(*selectedSurface))revision=*selectedSurface;
             else { const auto snapshot=feature->GetSurfaceSnapshot();if(snapshot)revision=snapshot->dataRevision; }
             const auto snapshot=*listedSurface&&(*listedSurface)->dataRevision==revision?*listedSurface:feature->GetSurfaceSnapshot(revision);
             if(!GetDataRevisionRefValid(revision)||!snapshot)throw std::invalid_argument("正式表面修订不可读；请从第一页显式刷新");
@@ -325,7 +419,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         });panel->SetAdmission(id,admission.status==SurfaceAdmissionStatus::Accepted,{{"requestId",QString::number(admission.requestId)}});
     },TestPolicy::View);
     {
-        const auto send=[panel, feature,requestedParameters,formalStatistics](std::uint64_t id, const QJsonObject& params, SurfaceTaskPurpose purpose) {
+        const auto send=[panel, feature,requestedParameters,formalStatistics,selectedSurface,selectedPinned](std::uint64_t id, const QJsonObject& params, SurfaceTaskPurpose purpose) {
             SurfaceDeterminationStartParams start;
             start.purpose=purpose;
             start.targetViews = GetAllViews();
@@ -345,9 +439,16 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             start.minimumObjectVoxels = GetId(params["minimumObjectVoxels"]);
             SurfaceStartRequest request{start};
             const QPointer<ModulePanel> owner(panel);
-            const auto admission = feature->SendRequest(std::move(request), [owner, feature, id,requestedParameters,params,purpose,formalStatistics](SurfaceDeterminationResult result) {
+            const auto admission = feature->SendRequest(std::move(request), [owner, feature, id,requestedParameters,params,purpose,formalStatistics,selectedSurface,selectedPinned](SurfaceDeterminationResult result) {
                 if (!owner) return;
-                if(result.status==SurfaceResultStatus::Succeeded && purpose==SurfaceTaskPurpose::Determine)*requestedParameters=params;
+                if(result.status==SurfaceResultStatus::Succeeded && purpose==SurfaceTaskPurpose::Determine){
+                    *requestedParameters=params;
+                    // 正式完成后自动选中新结果；显式历史选择在下一次新结果落地时让位。
+                    if(GetDataRevisionRefValid(result.dataRevision)){
+                        *selectedSurface=result.dataRevision;
+                        *selectedPinned=false;
+                    }
+                }
                 auto summary = GetSurface(feature,*formalStatistics);
                 // 取消后可保留旧正式快照，完成记录仍须属于本次回调请求。
                 summary["requestId"] = QString::number(result.requestId);
@@ -472,14 +573,16 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
                 panel->SetComplete(id, "ParametersCopied", {{"iso", iso}});
             }
         });
-    panel->AttachAction("SamplePoints", {{"maxPoints", "128"}}, [panel, feature](auto id, const auto& p) {
+    panel->AttachAction("SamplePoints", {{"maxPoints", "128"}}, [panel, feature, selectedSurface](auto id, const auto& p) {
         const auto limit = GetId(p["maxPoints"]);
         if (limit == 0 || limit > 4096) throw std::invalid_argument("最大采样点数必须为 1～4096");
         const auto input = panel->GetSession()->GetImageDescriptor();
-        auto snapshot = feature->GetSurfaceSnapshot();
-        if (!snapshot || !input || snapshot->sourceRevision != input->dataRevision)
+        // 采样跟随页面所选正式修订；未显式选择时才回落到 active/预览。
+        const bool anchored=GetDataRevisionRefValid(*selectedSurface);
+        auto snapshot = anchored?feature->GetSurfaceSnapshot(*selectedSurface):feature->GetSurfaceSnapshot();
+        if (!anchored && (!snapshot || !input || snapshot->sourceRevision != input->dataRevision))
             snapshot = feature->GetPreviewSnapshot();
-        if (!snapshot || !snapshot->points || !input || snapshot->sourceRevision != input->dataRevision)
+        if (!snapshot || !snapshot->points || (!anchored && (!input || snapshot->sourceRevision != input->dataRevision)))
             throw std::invalid_argument("当前输入没有网格点");
         const auto& points = *snapshot->points;
         const auto stride = std::max<std::size_t>(1, (points.size() + limit - 1) / limit);
@@ -497,13 +600,19 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     }, TestPolicy::Read);
     // 表面节点右键“属性”：摘要一次读取，对象明细按页读取，避免为大量对象一次创建全部行控件。
     const auto surfaceProperties = std::make_shared<QPointer<SurfacePropertiesDialog>>();
-    panel->AttachAction("SurfaceProperties", {}, [panel, feature, formalStatistics, surfaceProperties](auto id, const auto&) {
+    panel->AttachAction("SurfaceProperties", {}, [panel, feature, formalStatistics, surfaceProperties, selectedSurface](auto id, const auto&) {
         if (!*surfaceProperties) *surfaceProperties = new SurfacePropertiesDialog(panel);
         auto* dialog = surfaceProperties->data();
         const auto current = panel->GetSession()->GetImageDescriptor();
-        const auto read = [feature, formalStatistics, current](std::uint64_t offset, std::size_t count) {
-            auto summary = GetSurface(feature, *formalStatistics, static_cast<std::size_t>(offset), count);
-            const auto snapshot = feature->GetSurfaceSnapshot();
+        // 属性读取跟随页面所选 dataRevision；历史选择只读展示，不改 active。
+        const auto target = GetDataRevisionRefValid(*selectedSurface) && feature->GetSurfaceSnapshot(*selectedSurface)
+            ? feature->GetSurfaceSnapshot(*selectedSurface) : feature->GetSurfaceSnapshot();
+        const auto active = feature->GetSurfaceSnapshot();
+        const bool anchored = target && (!active || target->dataRevision != active->dataRevision);
+        const std::shared_ptr<const SurfaceGenerationSnapshot> anchoredTarget = anchored ? target : nullptr;
+        const auto read = [feature, formalStatistics, current, target, active, anchoredTarget](std::uint64_t offset, std::size_t count) {
+            auto summary = GetSurface(feature, *formalStatistics, static_cast<std::size_t>(offset), count, anchoredTarget);
+            const auto snapshot = anchoredTarget ? target : active;
             if (!snapshot) return summary;
             summary["purpose"] = static_cast<int>(snapshot->purpose);
             summary["source"] = GetRefText(snapshot->sourceRevision);
@@ -521,15 +630,17 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             return summary;
         };
         dialog->ShowProperties(read);
-        const auto snapshot = feature->GetSurfaceSnapshot();
+        const auto snapshot = target;
         panel->SetComplete(id, "Observed", snapshot ? QJsonObject{{"mesh", GetRefText(snapshot->meshRevision)}, {"source", GetRefText(snapshot->sourceRevision)}} : QJsonObject{});
     }, TestPolicy::Read);
     panel->AttachAction("ExportNominalMeshFixture", {{"outputPath", ""}, {"transform", GetValues(roiIdentityMatrix)}, {"selectionOnly", true}},
-        [panel, feature](auto id, const auto& p) {
+        [panel, feature, selectedSurface](auto id, const auto& p) {
             const auto input = panel->GetSession()->GetImageDescriptor();
-            const auto snapshot = feature->GetSurfaceSnapshot();
-            if (!snapshot || !input || snapshot->sourceRevision != input->dataRevision
-                || !snapshot->points || !snapshot->triangleIndices || snapshot->triangleIndices->empty())
+            // 显式选中历史修订时按历史快照导出（只读）；未选择时保持 active 口径与源一致性校验。
+            const bool anchored=GetDataRevisionRefValid(*selectedSurface);
+            const auto snapshot = anchored?feature->GetSurfaceSnapshot(*selectedSurface):feature->GetSurfaceSnapshot();
+            if (!snapshot || !snapshot->points || !snapshot->triangleIndices || snapshot->triangleIndices->empty()
+                || (!anchored && (!input || snapshot->sourceRevision != input->dataRevision)))
                 throw std::invalid_argument("当前输入没有正式测量表面");
             const auto transform = GetAffineMatrix(p["transform"], true);
             const auto path = GetText(p, "outputPath");
@@ -547,9 +658,11 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     const auto measurement=std::make_shared<MeasurementState>();
     panel->AttachAction("CancelRead",{},[panel](auto id,const auto&){const auto accepted=panel->CancelReadTasks();panel->SetComplete(id,"Observed",{{"acceptedTasks",QString::number(accepted)}});},TestPolicy::Stop);
     panel->AttachAction("MeasurementSelection", {{"minSupportRatio", .5}, {"maxLocalizationSigma", .5}, {"maxSurfaceFitResidual", 1.}},
-        [panel,feature,measurement](auto id,const auto& p) {
-            const auto snapshot=feature->GetSurfaceSnapshot();const auto input=panel->GetSession()->GetImageDescriptor();
-            if(!snapshot||!input||snapshot->sourceRevision!=input->dataRevision)
+        [panel,feature,measurement,selectedSurface](auto id,const auto& p) {
+            const bool anchored=GetDataRevisionRefValid(*selectedSurface);
+            const auto snapshot=anchored?feature->GetSurfaceSnapshot(*selectedSurface):feature->GetSurfaceSnapshot();
+            const auto input=panel->GetSession()->GetImageDescriptor();
+            if(!snapshot||(!anchored&&(!input||snapshot->sourceRevision!=input->dataRevision)))
                 throw std::invalid_argument("当前输入没有正式测量表面");
             SurfaceMeasurementCriteria criteria{GetNumber(p,"minSupportRatio"),GetNumber(p,"maxLocalizationSigma"),GetNumber(p,"maxSurfaceFitResidual")};
             auto output=std::make_shared<std::shared_ptr<const SurfaceMeasurementSelection>>();
@@ -583,8 +696,10 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             panel->SetComplete(id,"Observed",{{"selectionId",QString::number(selectionId)},{"generation",GetRefText(selected->generation)},
                 {"kind",kind},{"ids",page},{"next",QString::number(end)},{"total",QString::number(ids.size())},{"complete",end==ids.size()}});
         },TestPolicy::Read);
-    panel->AttachAction("ExportComparison", {{"outputPath",""}}, [panel,feature](auto id,const auto& p){
-        auto snapshot=feature->GetSurfaceSnapshot();if(!snapshot)snapshot=feature->GetPreviewSnapshot();
+    panel->AttachAction("ExportComparison", {{"outputPath",""}}, [panel,feature,selectedSurface](auto id,const auto& p){
+        const bool anchored=GetDataRevisionRefValid(*selectedSurface);
+        auto snapshot=anchored?feature->GetSurfaceSnapshot(*selectedSurface):feature->GetSurfaceSnapshot();
+        if(!snapshot&&!anchored)snapshot=feature->GetPreviewSnapshot();
         if(!snapshot||!snapshot->points)throw std::runtime_error("表面点不可用");
         const auto path=GetText(p,"outputPath");
         panel->StartReadTask(id,"Exported",[snapshot,path](const ReadTaskContext& context){
@@ -596,10 +711,11 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     },TestPolicy::Read);
 
     // 方案 B：不落大文件，按与文件导出相同的列/顺序/17 位精度流式计算 SHA-256。
-    panel->AttachAction("ExportComparisonDigest", {{"outputPath",""}, {"transform", GetValues(roiIdentityMatrix)}}, [panel,feature](auto id,const auto& p){
+    panel->AttachAction("ExportComparisonDigest", {{"outputPath",""}, {"transform", GetValues(roiIdentityMatrix)}}, [panel,feature,selectedSurface](auto id,const auto& p){
         const auto input=panel->GetSession()->GetImageDescriptor();
-        const auto snapshot=feature->GetSurfaceSnapshot();
-        if(!snapshot||!input||snapshot->sourceRevision!=input->dataRevision||!snapshot->points||!snapshot->triangleIndices)
+        const bool anchored=GetDataRevisionRefValid(*selectedSurface);
+        const auto snapshot=anchored?feature->GetSurfaceSnapshot(*selectedSurface):feature->GetSurfaceSnapshot();
+        if(!snapshot||(!anchored&&(!input||snapshot->sourceRevision!=input->dataRevision))||!snapshot->points||!snapshot->triangleIndices)
             throw std::invalid_argument("当前输入没有正式测量表面");
         const auto path=GetText(p,"outputPath");
         const auto transform=GetAffineMatrix(p["transform"], true);
@@ -625,8 +741,9 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
 
     // P1 验收：旧/新实现都要给出显示空间索引的全量哈希（order 与 inverse 逐项），
     // 只读正式测量网格，不改变产品行为。
-    panel->AttachAction("ExportOrderDigest", {{"outputPath",""}}, [panel,feature](auto id,const auto& p){
-        const auto snapshot=feature->GetSurfaceSnapshot();
+    panel->AttachAction("ExportOrderDigest", {{"outputPath",""}}, [panel,feature,selectedSurface](auto id,const auto& p){
+        const bool anchored=GetDataRevisionRefValid(*selectedSurface);
+        const auto snapshot=anchored?feature->GetSurfaceSnapshot(*selectedSurface):feature->GetSurfaceSnapshot();
         if(!snapshot||!snapshot->points||!snapshot->triangleIndices)throw std::invalid_argument("没有正式测量表面");
         const auto path=GetText(p,"outputPath");
         panel->StartReadTask(id,"Exported",[snapshot,path](const ReadTaskContext& context){
@@ -727,7 +844,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     },TestPolicy::Read);
 #endif
     panel->observeInBackground = true;
-    panel->onObserve = [panel, feature,requestedParameters,formalStatistics,getEstimateSnapshot] {
+    panel->onObserve = [panel, feature,requestedParameters,formalStatistics,getEstimateSnapshot,describeSelection] {
         const auto image = panel->GetSession()->GetImageDescriptor();
         if (image) {
             auto* form = panel->GetParameterEditor("GlobalAutomatic");
@@ -757,6 +874,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         const auto display = panel->GetSession()->GetRenderViewState({"primary-3d"});
         summary["canApplyIsoToDisplay"] = display && (display->viewMode == HostRenderMode::IsoSurface || display->viewMode == HostRenderMode::CompositeIsoSurface);
         summary["hasPreview"] = hasPreview;
+        summary["hasInput"] = image.has_value();
         summary["hasResult"] = current || hasPreview || summary["hasIso"].toBool();
         summary["hasMesh"] = (current && GetDataRevisionRefValid(snapshot->meshRevision)) || hasPreview;
         summary["isOverlayVisible"] = state.isOverlayVisible;
@@ -788,6 +906,8 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         summary["isBusy"] = state.stage == SurfaceDeterminationStage::Preparing || state.stage == SurfaceDeterminationStage::ThresholdEstimation
             || state.stage == SurfaceDeterminationStage::SeedExtraction || state.stage == SurfaceDeterminationStage::SubvoxelRefinement
             || state.stage == SurfaceDeterminationStage::TopologyValidation || state.stage == SurfaceDeterminationStage::Committing || state.stage == SurfaceDeterminationStage::Stopping;
+        // 正式结果列表、选中身份与只读判定随观察一并落定，原型页据此启停控件。
+        describeSelection(summary);
         panel->SetState(summary);
     };
     panel->onStop = [panel] { panel->SendAction("Stop", {{"targetRequestId", "0"}}); };
@@ -833,7 +953,10 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         statistics->onInterval={};
         return true;
     };
-    panel->onSessionClosing=[listedSurface,measurement] {listedSurface->reset();measurement->selection.reset();};
+    panel->onSessionClosing=[listedSurface,measurement,selectedSurface,selectedPinned,lastCurrentSurface] {
+        listedSurface->reset();measurement->selection.reset();
+        *selectedSurface={};*selectedPinned=false;*lastCurrentSurface={};
+    };
     return panel;
 }
 }

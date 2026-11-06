@@ -1191,7 +1191,10 @@ void ModulePanel::SetState(const QJsonObject& value)
         const auto result = value["result"].toObject();
         if (result.contains("mask") || result.contains("samples") || result.contains("residuals")) m_lastResult = result;
     }
-    if (!value.contains("operationId") && !value.contains("inputError")) m_observed = value;
+    if (!value.contains("operationId") && !value.contains("inputError")) {
+        m_observed = value;
+        if (onStateChanged) onStateChanged(m_observed);
+    }
     if (value.contains("inputError")) {
         const auto message=GetDisplayName() + " ｜ 参数错误：" + value["inputError"].toString();
         if(onMessage)onMessage(message);SetFeedback(message,"error");

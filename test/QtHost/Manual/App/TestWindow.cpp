@@ -15519,6 +15519,97 @@ void TestWindow::BindActiveRuntimeUi()
     m_pageCurrentConnection=connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
 }
 
+namespace {
+// I-16 阶段 A：按观测状态启停表面页控件；字段 id 或其“id-选项”子控件一并处理。
+void SetSurfaceWidgetsEnabled(QWidget* root,const QStringList& prefixes,bool enabled,const QString& reason)
+{
+    if(!root)return;
+    for(auto* widget:root->findChildren<QWidget*>()){
+        const auto id=widget->objectName();
+        for(const auto& prefix:prefixes){
+            if(id!=prefix&&!id.startsWith(prefix+'-'))continue;
+            widget->setEnabled(enabled);
+            widget->setToolTip(enabled?QString():reason);
+            break;
+        }
+    }
+}
+// I-16 阶段 A：正式结果选择器/标签与只读启停。选择身份用 dataRevision；历史选择不切 active 显示。
+void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObject& state)
+{
+    if(!page)return;
+    const bool busy=state.value("isBusy").toBool();
+    const bool hasInput=state.value("hasInput").toBool();
+    const bool hasFormal=!state.value("selectedGeneration").toString().isEmpty();
+    const bool selectedActive=state.value("selectedIsActive").toBool();
+    const bool stale=state.value("selectedIsStale").toBool();
+    const bool displayReady=hasFormal&&selectedActive&&!stale&&!busy;
+    const bool paramsReady=hasInput&&!busy&&!stale&&(!hasFormal||selectedActive);
+    const bool readReady=hasFormal&&!busy;
+    const bool selectReady=hasInput&&!busy;
+    if(auto* combo=page->findChild<QComboBox*>(QStringLiteral("surface-result"))){
+        const auto results=state.value("surfaceResults").toArray();
+        const auto selected=state.value("selectedGeneration").toString();
+        QStringList generations,titles;
+        for(int index=0;index<results.size();++index){
+            const auto item=results[index].toObject();
+            generations<<item.value("generation").toString();
+            titles<<QStringLiteral("表面%1").arg(index+1);
+        }
+        // 无正式结果时保留占位项；图尚未枚举但已有选中 revision 时仍显示当前表面。
+        if(generations.isEmpty()&&!selected.isEmpty()){generations<<selected;titles<<QStringLiteral("表面1");}
+        else if(generations.isEmpty()){generations<<QString();titles<<QStringLiteral("（无正式表面）");}
+        bool rebuild=combo->count()!=generations.size();
+        if(!rebuild)for(int index=0;index<generations.size();++index)
+            if(combo->itemData(index).toString()!=generations[index]){rebuild=true;break;}
+        if(rebuild){
+            const QSignalBlocker blocker(combo);
+            combo->clear();
+            for(int index=0;index<generations.size();++index)combo->addItem(titles[index],generations[index]);
+        }
+        const auto pending=combo->property("surfacePendingSelection").toString();
+        const int pendingIndex=pending.isEmpty()?-1:combo->findData(pending);
+        const int selectedIndex=combo->findData(selected);
+        {
+            const QSignalBlocker blocker(combo);
+            if(pendingIndex>=0)combo->setCurrentIndex(pendingIndex);
+            else if(selectedIndex>=0)combo->setCurrentIndex(selectedIndex);
+            else if(!generations.isEmpty())combo->setCurrentIndex(0);
+        }
+        if(!pending.isEmpty()&&pending==selected)combo->setProperty("surfacePendingSelection",QString());
+        combo->setEnabled(selectReady);
+        combo->setToolTip(selectReady?QString():busy?QStringLiteral("表面计算进行中"):QStringLiteral("请先载入体数据"));
+    }
+    const QString displayReason=busy?QStringLiteral("表面计算进行中")
+        :(!hasFormal?QStringLiteral("当前没有正式表面")
+        :(stale?QStringLiteral("源输入已变化，旧表面只读"):QStringLiteral("历史表面为只读，不能切换显示")));
+    SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-visible")},displayReady,displayReason);
+    // 两个显示图层控件位于显示页；历史/无正式结果时同样禁用并给原因，防止误切 active。
+    SetSurfaceWidgetsEnabled(root,{QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")},displayReady,displayReason);
+    const QString paramsReason=busy?QStringLiteral("表面计算进行中")
+        :(stale?QStringLiteral("源输入已变化，参数仅可查看"):QStringLiteral("历史表面参数只读"));
+    SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),
+        QStringLiteral("surface-low"),QStringLiteral("surface-high"),QStringLiteral("surface-components"),
+        QStringLiteral("surface-minimum"),QStringLiteral("surface-region")},paramsReady,paramsReason);
+    const QString readReason=busy?QStringLiteral("表面计算进行中"):QStringLiteral("当前没有正式表面");
+    SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-objects"),QStringLiteral("surface-export-path"),
+        QStringLiteral("surface-export-matrix"),QStringLiteral("surface-selection-only"),
+        QStringLiteral("surface-export")},readReady,readReason);
+    if(auto* run=page->findChild<QAbstractButton*>(QStringLiteral("surface-run"))){
+        run->setEnabled(hasInput&&!busy);
+        run->setToolTip(!hasInput?QStringLiteral("请先载入体数据"):busy?QStringLiteral("表面计算进行中"):QString());
+    }
+    QString status;
+    if(!hasInput)status=QStringLiteral("未载入体数据");
+    else if(busy)status=QStringLiteral("正式计算进行中，控件已锁定");
+    else if(!hasFormal)status=QStringLiteral("尚无正式表面");
+    else if(stale)status=QStringLiteral("源输入已变化，所选表面只读");
+    else if(!selectedActive)status=QStringLiteral("历史表面（只读）");
+    else status=QStringLiteral("当前正式表面");
+    page->SetLabelText(QStringLiteral("surface-result-state"),status);
+}
+} // namespace
+
 void TestWindow::BuildRuntimePages()
 {
         // 模块结果目录（m_nodes）与场景树双向镜像选择：只改选中，不触发 SetNode/业务动作。
@@ -15622,6 +15713,22 @@ void TestWindow::BuildRuntimePages()
                     CreateRoiFromSurfacePreview({{QStringLiteral("previewRequestId"),QStringLiteral("contour")}});
                 };
                 prototype->SetFooterButtonVisible(QStringLiteral("surface-preview-roi"),false);
+                // I-16 阶段 A：选择正式表面按 dataRevision 下发；选择只改读取目标，不启动计算。
+                if(auto* combo=prototype->findChild<QComboBox*>(QStringLiteral("surface-result"))){
+                    // 只用 activated 表示用户选择；currentIndexChanged 会被观测回填触发，不能下发动作。
+                    connect(combo,QOverload<int>::of(&QComboBox::activated),this,[this,combo](int){
+                        const auto generation=combo->currentData().toString();
+                        if(generation.isEmpty())return;
+                        combo->setProperty("surfacePendingSelection",generation);
+                        if(auto* surface=GetModule("Surface"))
+                            surface->SendAction("SelectSurfaceResult",{{"generation",generation}});
+                    });
+                }
+                QPointer<PrototypePage> surfacePage(prototype);
+                page->onStateChanged=[this,surfacePage](const QJsonObject& state){
+                    if(surfacePage)SyncSurfaceResultControls(this,surfacePage,state);
+                };
+                SyncSurfaceResultControls(this,prototype,page->GetObservedState());
             }
             m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};

@@ -124,6 +124,8 @@ public:
     std::shared_ptr<VtkAppHostSession> GetSession() const { return m_context.runtime.GetSession(); }
     TestContext GetContext() const { return m_context; }
     std::function<void()> onObserve;
+    // 观测摘要变化：原型页据此同步只读选择器/标签与控件启停（I-16 阶段 A）。
+    std::function<void(const QJsonObject&)> onStateChanged;
     std::function<void(const QString&,const QJsonObject&)> onParametersEdited;
     std::function<bool()> onStatistics;
     std::function<bool()> onGrayStatistics;
