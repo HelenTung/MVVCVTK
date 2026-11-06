@@ -12513,7 +12513,9 @@ void TestWindow::DumpParamsGeometry(const QString& tag)
               << " hval=" << bar->value() << '\n';
     const auto dump = [&](const char* kind, QWidget* widget) {
         if (!widget) return;
-        const QPoint origin = widget->mapTo(viewport, QPoint(0, 0));
+        // 页脚等非滚动区控件的 parent 链不含 viewport，mapTo(viewport) 会沿 parent 走到 null 崩溃；
+        // 统一用全局坐标差取 viewport 相对位置，参数区与页脚都可安全取证。
+        const QPoint origin = widget->mapToGlobal(QPoint(0, 0)) - viewport->mapToGlobal(QPoint(0, 0));
         const int right = origin.x() + widget->width();
         const bool visible = widget->isVisible();
         const bool fully = visible && origin.x() >= 0 && right <= viewport->width();
