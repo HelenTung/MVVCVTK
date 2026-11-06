@@ -2210,11 +2210,13 @@ void TestWindow::UpdateReportExportState()
     button->setEnabled(hasResult && hasName);
     button->setToolTip(!hasResult?"请先选择结果。":!hasName?"请填写报告文件名。":QString());
 }
-QPushButton* TestWindow::PrepareReportExport(const QString& absolutePath)
+QPushButton* TestWindow::PrepareReportExport(const QString& path)
 {
-    // 统一报告导出入口：报告页控件一律从 m_resultsPage 取，文件名必须是绝对路径，
+    // 统一报告导出入口：报告页控件一律从 m_resultsPage 取；入参强制转绝对路径，
     // 避免相对名触发 QFileDialog 模态；按钮交由调用方用各自 clickWidget 真实点击。
-    if(!m_resultsPage || absolutePath.isEmpty())return nullptr;
+    if(!m_resultsPage || path.isEmpty())return nullptr;
+    const QString absolutePath = QFileInfo(path).isAbsolute() ? path : QFileInfo(path).absoluteFilePath();
+    if(absolutePath.isEmpty())return nullptr;
     auto* name=m_resultsPage->findChild<QLineEdit*>("report-name");
     if(!name)return nullptr;
     name->setToolTip(absolutePath);
@@ -8929,8 +8931,8 @@ void TestWindow::RunClickChain(const QString& outputDir)
             }
             if (index == 1) {
                 // 只勾“结果明细”再导出一次，用来比较区块差异。
-                toggleCheck(findChild<QCheckBox*>("report-include-parameters"), false);
-                toggleCheck(findChild<QCheckBox*>("report-include-view"), false);
+                toggleCheck(m_resultsPage ? m_resultsPage->findChild<QCheckBox*>("report-include-parameters") : nullptr, false);
+                toggleCheck(m_resultsPage ? m_resultsPage->findChild<QCheckBox*>("report-include-view") : nullptr, false);
                 pump(200);
                 auto* format = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("report-format") : nullptr;
                 if (format) {
@@ -8949,8 +8951,8 @@ void TestWindow::RunClickChain(const QString& outputDir)
                 const auto fullPath = dir.filePath(QString("exports/report-%1.csv").arg(label));
                 note(QString("BLOCKDIFF full=%1 reduced=%2 path=%3")
                     .arg(lineCount(fullPath)).arg(lineCount(reducedPath)).arg(reducedPath));
-                toggleCheck(findChild<QCheckBox*>("report-include-parameters"), true);
-                toggleCheck(findChild<QCheckBox*>("report-include-view"), true);
+                toggleCheck(m_resultsPage ? m_resultsPage->findChild<QCheckBox*>("report-include-parameters") : nullptr, true);
+                toggleCheck(m_resultsPage ? m_resultsPage->findChild<QCheckBox*>("report-include-view") : nullptr, true);
                 pump(200);
             }
             shot(QString("14-report-%1").arg(module));

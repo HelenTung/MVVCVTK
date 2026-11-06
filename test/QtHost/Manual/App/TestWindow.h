@@ -287,8 +287,8 @@ private:
     void UpdateStopCommand();
     void UpdateInputIdentity();
     void RefreshObjects();
-    // 统一报告导出入口：报告页控件一律从 m_resultsPage 取，文件名必须是绝对路径。
-    QPushButton* PrepareReportExport(const QString& absolutePath);
+    // 统一报告导出入口：报告页控件一律从 m_resultsPage 取，文件名强制转绝对路径。
+    QPushButton* PrepareReportExport(const QString& path);
     // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
     void DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed);
     void LogSurfaceDeleteSettled(const QString& mesh,const QString& scope);
