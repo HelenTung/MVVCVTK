@@ -240,6 +240,8 @@ public:
     // 截图钩子：按用户输入路径写入字段并走同一提交/分派逻辑。
     bool SetFieldText(const QString& fieldId, const QString& text);
     bool SetFieldChecked(const QString& fieldId, bool checked);
+    // I-16 历史/当前切换：保存/恢复 modes 当前选中值（不写 Host）。
+    QString GetModesCheckedValue(const QString& fieldId) const;
     bool SetSliceIndexValue(int axis, int index);
     // 中央视图显隐只改界面，不影响工作输入、选择或业务状态。
     std::function<void(const QString&, bool)> onViewVisible;
@@ -542,6 +544,8 @@ private:
     void ConnectField(const ProtoField& field, FieldWidgets& widgets);
     QJsonValue FieldValue(const ProtoField& field, const FieldWidgets& widgets) const;
     void SetFieldValue(const ProtoField& field, FieldWidgets& widgets, const QJsonValue& value);
+    // I-16 只读投影/Reload：历史参数组已禁用时，仍按 dataRevision 显示 modes 选中项。
+    void SetModesValueIgnoringEnabled(const ProtoField& field, FieldWidgets& widgets, const QJsonValue& value);
     void UpdateConditions();
     // ROI 创建模式分档：档位只过滤创建模式；编辑工具与通用操作按当前对象适用性显示。
     void ApplyRoiTier();

@@ -15591,6 +15591,11 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
     const auto selectedParams=state.value("selectedParameters").toObject();
     if(!selectedGeneration.isEmpty()&&!selectedIsActive){
         if(!selectedParams.isEmpty()){
+            if(page->property("surfaceHistoricalGeneration").toString().isEmpty()){
+                // 离开当前前保存 modes 的实际选中值；历史投影会禁用参数组，切回时按此恢复。
+                page->setProperty("surfaceSavedSource",page->GetModesCheckedValue(QStringLiteral("surface-source")));
+                page->setProperty("surfaceSavedComponents",page->GetModesCheckedValue(QStringLiteral("surface-components")));
+            }
             const auto applyValue=[page](const char* id,const QJsonValue& value){
                 page->ApplyReadOnlyModelValue(QString::fromLatin1(id),value);
             };
@@ -15611,6 +15616,13 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
         }
     }else if(selectedIsActive&&!page->property("surfaceHistoricalGeneration").toString().isEmpty()){
         page->ReloadFromPanel();
+        // source/components 没有 bindAction，ReloadFromPanel 不会恢复；用离开前的 modes 选中值显式恢复。
+        const auto savedSource=page->property("surfaceSavedSource").toString();
+        const auto savedComponents=page->property("surfaceSavedComponents").toString();
+        if(!savedSource.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),savedSource);
+        if(!savedComponents.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),savedComponents);
+        page->setProperty("surfaceSavedSource",QString());
+        page->setProperty("surfaceSavedComponents",QString());
         page->setProperty("surfaceHistoricalGeneration",QString());
     }
     const QString displayReason=busy?QStringLiteral("表面计算进行中")

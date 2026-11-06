@@ -2446,6 +2446,22 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         widgets.text->setToolTip(widgets.text->text());
     }
 }
+void PrototypePage::SetModesValueIgnoringEnabled(const ProtoField& field, FieldWidgets& widgets, const QJsonValue& value)
+{
+    if (!widgets.modes) return;
+    const auto target = (value.isNull() || value.isUndefined()) ? field.emptyValue : value.toString();
+    if (!target.isEmpty()) {
+        bool found = false;
+        for (auto* button : widgets.modes->buttons())
+            if (button->property("fieldValue").toString() == target) { found = true; break; }
+        if (!found) return;
+    }
+    const QSignalBlocker groupBlocker(widgets.modes);
+    for (auto* button : widgets.modes->buttons()) {
+        const QSignalBlocker buttonBlocker(button);
+        button->setChecked(!target.isEmpty() && button->property("fieldValue").toString() == target);
+    }
+}
 void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& widgets,
     std::optional<double> exactValue)
 {
@@ -6996,7 +7012,9 @@ void PrototypePage::ReloadFromPanel()
             if (value.isUndefined() || value.isNull()) continue;
             for (auto& widgets : m_fields) {
                 if (widgets.fieldId != field.id) continue;
-                SetFieldValue(field, widgets, value);
+                // 历史切回当前时字段可能仍处于禁用态；modes 必须绕过 isEnabled 恢复选中。
+                if (field.type == "modes") SetModesValueIgnoringEnabled(field, widgets, value);
+                else SetFieldValue(field, widgets, value);
                 m_values.insert(field.id, value);
                 break;
             }
@@ -7095,6 +7113,16 @@ bool PrototypePage::SetFieldChecked(const QString& fieldId, bool checked)
         return true;
     }
     return false;
+}
+QString PrototypePage::GetModesCheckedValue(const QString& fieldId) const
+{
+    for (const auto& widgets : m_fields) {
+        if (widgets.fieldId != fieldId || !widgets.modes) continue;
+        if (auto* button = widgets.modes->checkedButton())
+            return button->property("fieldValue").toString();
+        return {};
+    }
+    return {};
 }
 bool PrototypePage::SetSliceIndexValue(int axis, int index)
 {
@@ -7821,12 +7849,14 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
         if (widgets->combo) widgets->combo->setCurrentIndex(0);
         for (auto* edit : widgets->vector) edit->clear();
         if (widgets->matrix) widgets->matrix->clear();
+        if (field->type == "modes") SetModesValueIgnoringEnabled(*field, *widgets, value);
         m_values.insert(fieldId, QJsonValue());
         UpdateConditions();
         UpdateFooterState();
         return true;
     }
-    SetFieldValue(*field, *widgets, value);
+    if (field->type == "modes") SetModesValueIgnoringEnabled(*field, *widgets, value);
+    else SetFieldValue(*field, *widgets, value);
     m_values.insert(fieldId, value);
     // 只读投影可能改变 components 条件字段（seed/pick）与 Run 可用性，立即重算，避免滞后。
     UpdateConditions();
