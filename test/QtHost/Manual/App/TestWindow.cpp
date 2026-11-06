@@ -14249,7 +14249,13 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
 
     const auto createShape=[&](const QString& shape)->std::optional<RoiDescriptor>{
         if(hasDraft()){if(auto* cancel=moduleButton("Cancel")){clickWidget(cancel);pump(500);}}
-        scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-create"));pump(500);
+        // 新 UI 的 roi-task 行隐藏：可见时走真实命中；隐藏时程序化点击仍触发同一按钮信号，避免 click-invisible 中止草稿创建。
+        if(auto* createTask=findChild<QAbstractButton*>("roi-task-create")){
+            scrollTo("roi-task");
+            if(createTask->isVisible())clickWidget(createTask);
+            else createTask->click();
+            pump(500);
+        }
         const auto tier=shape=="ProjectedContour"?QStringLiteral("expert")
             :(shape=="RoundedRectangle"||shape=="Cone"||shape=="HalfSpace"||shape=="Contour"||shape=="Brush")?QStringLiteral("intermediate"):QStringLiteral("basic");
         selectTier(tier);
@@ -14539,6 +14545,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                     auto* activePage=ActivePage();
                     QAbstractButton* visibleCancel=nullptr;
                     if(activePage){
+                        // 新 UI：页脚 roi-cancel 为草稿态取消入口，优先按 objectName 命中。
+                        if(auto* footerCancel=activePage->findChild<QAbstractButton*>(QStringLiteral("roi-cancel")))
+                            if(footerCancel->isVisible())visibleCancel=footerCancel;
+                        if(!visibleCancel)
                         for(auto* button:activePage->findChildren<QAbstractButton*>()){
                             if(!button||!button->isVisible())continue;
                             const auto text=button->text().trimmed();
@@ -15764,7 +15774,30 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     {QFile file(root.filePath("tree-A.txt"));if(file.open(QIODevice::WriteOnly|QIODevice::Text))file.write(treeA.toUtf8());}
     check(treeA.contains(QStringLiteral("{source:")+aSource),"tree A source root");
     check(treeA.contains(QStringLiteral("{source:")+bSource),"tree A shows B source root");
-    check(treeA.count(QStringLiteral("{key:"))>=16,"tree A eight categories per source");
+    // 新 UI 树仅保留实际存在的类别（当前 ROI），不再假设历史八个类别；按源分组校验类别不串源/不重复。
+    {
+        QSet<QString> seenKeys;
+        QString currentSource;
+        bool uniqueKeys=true;
+        for(const auto& line:treeA.split(QLatin1Char('\n'))){
+            const int sourceAt=line.indexOf(QStringLiteral("{source:"));
+            if(sourceAt>=0){
+                const int end=line.indexOf(QLatin1Char('}'),sourceAt);
+                currentSource=end>sourceAt?line.mid(sourceAt+8,end-sourceAt-8):QString();
+                seenKeys.clear();
+                continue;
+            }
+            const int keyAt=line.indexOf(QStringLiteral("{key:"));
+            if(keyAt<0)continue;
+            const int end=line.indexOf(QLatin1Char('}'),keyAt);
+            const QString key=end>keyAt?line.mid(keyAt+5,end-keyAt-5):QString();
+            const QString qualified=currentSource+QLatin1Char('/')+key;
+            if(seenKeys.contains(qualified)){uniqueKeys=false;break;}
+            seenKeys.insert(qualified);
+        }
+        check(uniqueKeys,"tree A categories unique per source");
+        check(treeA.count(QStringLiteral("{key:roi"))>=2,"tree A roi category per source");
+    }
     m_objects->ApplyExternalSelection(QJsonArray{aRoi},QStringLiteral("roi:")+aRoi,aSource);
     pump(300);
     auto context=m_objects->GetSelectionContext();
