@@ -643,7 +643,6 @@ bool GetOwnedPrimaryStopValid()
         }
         const bool stopped=session.Stop();
         if(protection==0||protection==3||protection==5||protection==6) {
-            if(!(stopped&&feature->released))std::cerr<<"Resource lifetime diag: protection="<<protection<<" stopped="<<(stopped?1:0)<<" released="<<(feature->released?1:0)<<" failure="<<static_cast<int>(feature->failure)<<" blockerCount="<<feature->blockers.size()<<'\n';
             passed=Check(stopped&&feature->released,"Host Stop releases its adopted owner result")&&passed;
             if(protection==3)passed=Check(feature->primaryAtDetach==std::optional<DataRevisionRef>{feature->output.ref},
                 "Stop preserves an ordinary unscoped primary input")&&passed;
@@ -663,9 +662,7 @@ bool GetOwnedPrimaryStopValid()
         if(!stopped) {
             if(protection==2)(void)bind("test.external-consumer",{});
             (void)bind(std::string(primaryVolumeBinding),{});
-            const bool cleaned=session.Stop();
-            if(!cleaned)std::cerr<<"Resource lifetime diag: protection="<<protection<<" cleanup_failed=1\n";
-            passed=Check(cleaned,"owned primary Stop fixture cleanup")&&passed;
+            const bool cleaned=session.Stop();passed=Check(cleaned,"owned primary Stop fixture cleanup")&&passed;
             // 红测保留失败结论后放弃仅属于本 fixture 的 scope 退休，令 Host 能销毁现场。
             if(!cleaned){feature->outputs.clear();passed=Check(session.Stop(),"failed fixture releases its private runtime")&&passed;}
         }
