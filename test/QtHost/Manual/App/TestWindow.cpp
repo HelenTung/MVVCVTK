@@ -7932,6 +7932,8 @@ TestWindow::~TestWindow()
     StopLogWriter(true);
     SaveLayout();
     m_isClosing = true;
+    // 页面即将销毁：先清空测试窗口持有的页面出口，晚到的终态回调不得再触达已删除页面。
+    m_resultsPage = nullptr;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
     const QSignalBlocker pagesBlocker(m_pages);
     // 先销毁页面再销毁模块：页面在销毁期仍可能触发定时/槽回调，此时模块面板已释放会悬空。
@@ -15058,6 +15060,9 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
 void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
 {
     runtime.records.onChanged = [this, &runtime](const QJsonObject& record) {
+        // 关闭/析构期页面已按 m_pages 顺序删除，晚到的终态回调会触碰已删除的 m_resultsPage；
+        // 关闭后不再更新测试窗口 UI（记录与日志仍由各自容器保留），避免退出期 UAF。
+        if (m_isClosing) return;
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         m_responseStep=record["module"].toString()+"."+record["action"].toString();
         m_responseOperation=record["operationId"].toString();
