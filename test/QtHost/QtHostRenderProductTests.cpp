@@ -157,16 +157,39 @@ public:
     }
 };
 
+namespace {
+std::string GetRenderSubsetEnvironment()
+{
+    char* buffer = nullptr;
+    std::size_t count = 0;
+    if (_dupenv_s(&buffer, &count, "MVVCVTK_TEST_RENDER_SUBSET") != 0)
+        return {};
+    std::unique_ptr<char, decltype(&std::free)> value(buffer, &std::free);
+    return value ? std::string(value.get()) : std::string{};
+}
+
+bool IsRenderDiagnosticEnabled()
+{
+    return !GetRenderSubsetEnvironment().empty();
+}
+}
+
 int GetGpuHeadroomFailCount()
 {
     int failures=0;
     constexpr std::uint64_t MiB=1024ULL*1024;
+    const bool isDiag=IsRenderDiagnosticEnabled();
+    int iteration=0;
     for(const auto free: {std::optional<std::uint64_t>(128*MiB),std::optional<std::uint64_t>{},std::optional<std::uint64_t>(0)}) {
+        ++iteration;
+        const auto mark=[&](const char* phase){if(isDiag)std::cerr<<"[RenderDiag] gpu-headroom iter="<<iteration<<" phase="<<phase<<'\n';};
+        mark("begin");
         auto lane=std::make_shared<ManualRenderLane>();
         auto resources=std::make_shared<RenderResourceCoordinator>([lane](RenderLaneWork work){return lane->Start(std::move(work));});
         auto services=std::make_shared<RenderStrategyServices>();services->resources=resources;
         auto renderer=vtkSmartPointer<vtkRenderer>::New();
         auto window=vtkSmartPointer<vtkRenderWindow>::New();window->SetOffScreenRendering(1);window->SetSize(32,32);window->AddRenderer(renderer);window->Render();
+        mark("window-ready");
         GpuHeadroomProbe candidate(services);candidate.freeBytes=free;
         auto image=vtkSmartPointer<vtkImageData>::New();image->SetDimensions(32,32,32);image->AllocateScalars(VTK_FLOAT,1);image->GetPointData()->GetScalars()->FillComponent(0,128);
         RenderParams params;params.volumeQuality=VolumeQuality::Ultra;
@@ -176,9 +199,11 @@ int GetGpuHeadroomFailCount()
         bool valid=candidate.SetVisualState(params,UpdateFlags::Quality|UpdateFlags::VolumeTransfer)
             &&candidate.SetRenderInputStamp(RenderInputStamp{GetTestDataRef(1011)})
             &&candidate.SetInputData(image,nullptr)&&lane->SendOne()&&candidate.SetProductCommit();
+        mark("preview-committed");
         candidate.SetFirstRenderDuration(1);
         valid=valid&&candidate.SetProductCommit()&&lane->SendOne()
             &&candidate.SetProductCommit();
+        mark("upgrade-committed");
         // Another strategy owns the displayed result in this same context.
         // Its reservation is not removed by clearing the candidate's own lease.
         int displayedOwner=0;
@@ -187,7 +212,10 @@ int GetGpuHeadroomFailCount()
         int errors=0;auto observer=vtkSmartPointer<vtkCallbackCommand>::New();observer->SetClientData(&errors);
         observer->SetCallback([](vtkObject*,unsigned long,void* data,void*){++*static_cast<int*>(data);});
         const auto tag=window->AddObserver(vtkCommand::ErrorEvent,observer);
-        candidate.AttachRenderer(renderer);renderer->ResetCamera();window->Render();window->WaitForCompletion();
+        candidate.AttachRenderer(renderer);renderer->ResetCamera();
+        mark("attached");
+        window->Render();window->WaitForCompletion();
+        mark("render-done");
         const auto state=resources->GetGpuResourceState(window);
         auto* volume=vtkVolume::SafeDownCast(candidate.GetMainProp());
         auto* mapper=volume?vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper()):nullptr;
@@ -199,8 +227,11 @@ int GetGpuHeadroomFailCount()
         failures+=GetCaseResult(valid,hasHeadroom?
             "GPU driver headroom admits a Root candidate alongside another strategy's resident result":
             "Unknown or zero GPU headroom keeps conservative admission and the displayed reservation")?0:1;
+        mark("asserted");
         candidate.DetachRenderer(renderer);window->RemoveObserver(tag);
+        mark("detached");
         (void)resources->ClearGpuReservation(window,&displayedOwner);
+        mark("iteration-end");
     }
     return failures;
 }
@@ -3827,39 +3858,110 @@ int GetSharedUploadTopologyFailCount()
 
 int GetRenderProductFailCount()
 {
-    return GetSharedBuildAndDefaultPolicyFailCount()
-        + GetGpuHeadroomFailCount()
-        + GetLatestTransitionFailCount()
-        + GetWorkingSetFailCount()
-        + GetTransitionValueFailCount()
-        + GetDefaultStrategyFailCount()
-        + GetInteractionPeelingSnapshotFailCount()
-        + GetRenderLaneFailCount()
-        + GetRenderStopFailCount()
-        + GetOptionalCpuBudgetFailCount()
-        + GetExecutorLaneFailCount()
-        + GetInitialIsoStageFailCount()
-        + GetStrategyReuseBarrierFailCount()
-        + GetIsoBuilderFailCount()
-        + GetIsoStrategyTaskFailCount()
-        + GetIsoIndexFailCount()
-        + GetSharedUploadContextFailCount()
-        + GetSharedUploadContextSwitchFailCount()
-        + GetSharedUploadRetryFailCount()
-        + GetSharedUploadInFlightReleaseFailCount()
-        + GetSharedUploadTopologyFailCount()
-        + GetVolumeBuilderFailCount()
-        + GetVolumeRangeFailCount()
-        + GetVolumeStrategyTaskFailCount()
-        + GetVolumePreviewQualitySwitchFailCount()
-        + GetVolumePreviewQualityFailureRollbackFailCount()
-        + GetVolumePreviewRapidSwitchFailCount()
-        + GetVolumePreviewInputChangeFailCount()
-        + GetVolumePreviewCancelFailCount()
-        + GetVolumePreviewUpgradeFailureTerminalFailCount()
-        + GetResourceAccountingFailCount()
-        + GetSharedCacheAndGpuFailCount()
-        + GetCompositeAtomicFailCount()
-        + GetSliceTextFailCount()
-        + GetSliceAndPlaneCacheFailCount();
+    // test-only 精确子集：默认（环境变量为空）仍是完整 render 序列。
+    // 未知 token 必须非零失败，不能静默通过。
+    const auto subset = GetRenderSubsetEnvironment();
+    if (subset.empty()) {
+        return GetSharedBuildAndDefaultPolicyFailCount()
+            + GetGpuHeadroomFailCount()
+            + GetLatestTransitionFailCount()
+            + GetWorkingSetFailCount()
+            + GetTransitionValueFailCount()
+            + GetDefaultStrategyFailCount()
+            + GetInteractionPeelingSnapshotFailCount()
+            + GetRenderLaneFailCount()
+            + GetRenderStopFailCount()
+            + GetOptionalCpuBudgetFailCount()
+            + GetExecutorLaneFailCount()
+            + GetInitialIsoStageFailCount()
+            + GetStrategyReuseBarrierFailCount()
+            + GetIsoBuilderFailCount()
+            + GetIsoStrategyTaskFailCount()
+            + GetIsoIndexFailCount()
+            + GetSharedUploadContextFailCount()
+            + GetSharedUploadContextSwitchFailCount()
+            + GetSharedUploadRetryFailCount()
+            + GetSharedUploadInFlightReleaseFailCount()
+            + GetSharedUploadTopologyFailCount()
+            + GetVolumeBuilderFailCount()
+            + GetVolumeRangeFailCount()
+            + GetVolumeStrategyTaskFailCount()
+            + GetVolumePreviewQualitySwitchFailCount()
+            + GetVolumePreviewQualityFailureRollbackFailCount()
+            + GetVolumePreviewRapidSwitchFailCount()
+            + GetVolumePreviewInputChangeFailCount()
+            + GetVolumePreviewCancelFailCount()
+            + GetVolumePreviewUpgradeFailureTerminalFailCount()
+            + GetResourceAccountingFailCount()
+            + GetSharedCacheAndGpuFailCount()
+            + GetCompositeAtomicFailCount()
+            + GetSliceTextFailCount()
+            + GetSliceAndPlaneCacheFailCount();
+    }
+    std::cerr << "[RenderSubset] SUBSET=" << subset << '\n';
+    int failures = 0;
+    int tokenCount = 0;
+    std::size_t begin = 0;
+    while (begin <= subset.size()) {
+        const auto comma = subset.find(',', begin);
+        std::string token = subset.substr(
+            begin,
+            comma == std::string::npos
+                ? std::string::npos : comma - begin);
+        const auto first = token.find_first_not_of(" \t");
+        const auto last = token.find_last_not_of(" \t");
+        token = first == std::string::npos
+            ? std::string{} : token.substr(first, last - first + 1);
+        if (!token.empty()) {
+            ++tokenCount;
+            std::cerr << "[RenderSubset] RUN=" << token << '\n';
+            if (token == "gpu-headroom") {
+                failures += GetGpuHeadroomFailCount();
+            }
+            else if (token == "latest-transition") {
+                failures += GetLatestTransitionFailCount();
+            }
+            else if (token == "volume-strategy") {
+                failures += GetVolumeStrategyTaskFailCount();
+            }
+            else if (token == "preview") {
+                failures += GetVolumePreviewQualitySwitchFailCount();
+                failures += GetVolumePreviewQualityFailureRollbackFailCount();
+                failures += GetVolumePreviewRapidSwitchFailCount();
+                failures += GetVolumePreviewInputChangeFailCount();
+                failures += GetVolumePreviewCancelFailCount();
+                failures += GetVolumePreviewUpgradeFailureTerminalFailCount();
+            }
+            else if (token == "preview-quality-switch") {
+                failures += GetVolumePreviewQualitySwitchFailCount();
+            }
+            else if (token == "preview-rollback") {
+                failures += GetVolumePreviewQualityFailureRollbackFailCount();
+            }
+            else if (token == "preview-rapid") {
+                failures += GetVolumePreviewRapidSwitchFailCount();
+            }
+            else if (token == "preview-input") {
+                failures += GetVolumePreviewInputChangeFailCount();
+            }
+            else if (token == "preview-cancel") {
+                failures += GetVolumePreviewCancelFailCount();
+            }
+            else if (token == "preview-upgrade-fail") {
+                failures += GetVolumePreviewUpgradeFailureTerminalFailCount();
+            }
+            else {
+                std::cerr << "[RenderSubset] UNKNOWN=" << token << '\n';
+                ++failures;
+            }
+        }
+        if (comma == std::string::npos) break;
+        begin = comma + 1;
+    }
+    if (tokenCount == 0) {
+        std::cerr << "[RenderSubset] UNKNOWN=empty\n";
+        ++failures;
+    }
+    std::cerr << "[RenderSubset] DONE failures=" << failures << '\n';
+    return failures;
 }
