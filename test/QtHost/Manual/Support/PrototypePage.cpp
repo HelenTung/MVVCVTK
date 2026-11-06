@@ -5865,8 +5865,7 @@ void PrototypePage::SaveRoiEdit()
             }
             const auto roi = commitResult.value("roi").toString();
             std::cout << "ROI_EDIT_COMMIT roi=" << roi.toStdString() << '\n';
-            m_roiEditActive = false;
-            m_roiDraftOpen = false;
+            ClearRoiPageDraftState();
             if (!roi.isEmpty()) {
                 m_roiEditTarget = roi;
                 m_roiEditPanelSeen = roi;
@@ -6256,7 +6255,7 @@ void PrototypePage::SaveRoiDraft()
                     self->SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
                     return;
                 }
-                self->m_roiEditActive = false;
+                self->ClearRoiPageDraftState();
                 self->m_roiEditSettled = true;
                 self->Refresh();
                 self->UpdateFooterState();
@@ -6293,7 +6292,7 @@ void PrototypePage::SaveRoiDraft()
                         self->SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);
                         return;
                     }
-                    self->m_roiDraftOpen = false;
+                    self->ClearRoiPageDraftState();
                     self->m_roiEditSettled = true;
                     auto created = commitResult.value("name").toString();
                     if (created.isEmpty() && !self->m_roiEditActive && self->m_panel)
@@ -6855,6 +6854,7 @@ void PrototypePage::CommitRoiOperation(const QString& resultName)
             }
             std::cout << "ROI_OP_COMMIT name=" << resultName.toStdString()
                       << " roi=" << roi.toStdString() << '\n';
+            ClearRoiPageDraftState();
             Refresh();
         });
     } catch (const std::exception& error) {
