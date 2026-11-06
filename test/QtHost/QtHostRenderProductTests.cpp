@@ -2711,10 +2711,26 @@ int GetVolumeUpgradeTeardownFailCount()
                 GetTestDataRef(1) })
             && strategy->SetInputData(firstImage, nullptr)
             && WaitForRenderActive(*strategy, *resources, 5000);
+        const auto buildsBeforeUpgrade =
+            resources->GetResourceState().productBuildCount;
         strategy->SetFirstRenderDuration(1);
         const bool isUpgradeQueued = strategy->SetProductCommit();
         const auto pending = strategy->GetTransitionState();
-        valid = valid && isUpgradeQueued
+        // 条件观察：必须看到升级 build 真正在真实 worker 上启动，而不是靠固定等待。
+        bool isUpgradeBuildStarted = false;
+        const auto buildStartDeadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < buildStartDeadline) {
+            if (resources->GetResourceState().productBuildCount
+                > buildsBeforeUpgrade) {
+                isUpgradeBuildStarted = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const std::uint64_t upgradeRevision =
+            pending.stats.requestRevision;
+        valid = valid && isUpgradeQueued && isUpgradeBuildStarted
             && pending.status == RenderProductStatus::Preparing
             && pending.appliedQuality == VolumeQuality::Auto;
         bool isScenarioValid = true;
@@ -2767,7 +2783,16 @@ int GetVolumeUpgradeTeardownFailCount()
                 std::this_thread::sleep_for(
                     std::chrono::milliseconds(5));
             }
-            isScenarioValid = isOldTargetStable;
+            const auto changedRevision = strategy->GetTransitionState()
+                .stats.requestRevision;
+            const auto buildsAfter =
+                resources->GetResourceState().productBuildCount;
+            // revision 与 build 计数证据：旧升级已启动（build 计数 +1），
+            // 新预览在其后构建（再 +1）；旧 completion revision 小于新
+            // transition revision，必须在 SetProductCommit 中被淘汰。
+            isScenarioValid = isOldTargetStable
+                && changedRevision > upgradeRevision
+                && buildsAfter >= buildsBeforeUpgrade + 2;
             strategy.reset();
         }
         const auto stopStart = std::chrono::steady_clock::now();
