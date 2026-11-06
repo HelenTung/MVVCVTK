@@ -4372,6 +4372,26 @@ void TestWindow::ResetLayout()
     SetViewLayout(0);
     m_restoringLayout=old;if(m_isReady)SyncNavigation();if(!m_restoringLayout)SaveLayout();GetRuntime().pump.SetVisible();
 }
+void TestWindow::ApplyPrototypeGeometry()
+{
+    // 原型逻辑画布（html-v2/base.css）：1924x1061；左树 240、右参数栏 384（约 1/5），
+    // 中央四视图占其余宽度（1300x773），直方图高 244。仅调整框架几何，不改页面表单布局。
+    if(isMaximized() || isFullScreen())showNormal();
+    if(width()!=1924 || height()!=1061)resize(1924,1061);
+    ResetLayout();
+    if(m_objectDock)resizeDocks({m_objectDock},{240},Qt::Horizontal);
+    if(m_parameterDock){
+        m_parameterDock->setMinimumWidth(260);
+        resizeDocks({m_parameterDock},{384},Qt::Horizontal);
+    }
+    if(m_grayDock)resizeDocks({m_grayDock},{244},Qt::Vertical);
+    QCoreApplication::processEvents();
+    std::cout<<"PROTOTYPE_GEOMETRY client="<<width()<<'x'<<height()
+             <<" tree="<<(m_objectDock?m_objectDock->width():0)
+             <<" panel="<<(m_parameterDock?m_parameterDock->width():0)
+             <<" views="<<(m_viewGrid?m_viewGrid->width():0)
+             <<" hist="<<(m_grayDock?m_grayDock->height():0)<<'\n';
+}
 void TestWindow::OpenTransferEditor()
 {
     auto* view=GetModule("View");
@@ -11146,12 +11166,9 @@ void TestWindow::RunRoiTierModeShots(const QString& outputDir)
     };
     ShowPage("roi");
     pump(900);
-    if (isMaximized() || isFullScreen()) showNormal();
-    resize(1600, 1000);
-    ResetLayout();
-    pump(300);
-    if (m_parameterDock) resizeDocks({m_parameterDock}, {600}, Qt::Horizontal);
-    pump(300);
+    // 原型 batch-11/79 逻辑画布与 Dock 比例；截图按同一 client geometry 取证。
+    ApplyPrototypeGeometry();
+    pump(500);
     const auto press = [&](const QString& name) {
         if (auto* button = findChild<QAbstractButton*>(name)) { button->click(); pump(250); return true; }
         return false;
@@ -11263,12 +11280,9 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     };
     ShowPage("roi");
     pump(900);
-    if (isMaximized() || isFullScreen()) showNormal();
-    resize(1600, 1000);
-    ResetLayout();
-    pump(300);
-    if (m_parameterDock) resizeDocks({m_parameterDock}, {600}, Qt::Horizontal);
-    pump(300);
+    // 原型 batch-11/79 逻辑画布与 Dock 比例；截图按同一 client geometry 取证。
+    ApplyPrototypeGeometry();
+    pump(500);
     // 直方图晚到会让截图出现空图；先等分布就绪（最多 30 秒）。
     {
         QElapsedTimer wait;
@@ -11392,12 +11406,9 @@ void TestWindow::RunRoiShapeResolution(const QString& outputDir)
     };
     ShowPage("roi");
     pump(900);
-    if (isMaximized() || isFullScreen()) showNormal();
-    resize(1600, 1000);
-    ResetLayout();
-    pump(300);
-    if (m_parameterDock) resizeDocks({m_parameterDock}, {600}, Qt::Horizontal);
-    pump(300);
+    // 原型 batch-11/79 逻辑画布与 Dock 比例；截图按同一 client geometry 取证。
+    ApplyPrototypeGeometry();
+    pump(500);
     {
         QElapsedTimer wait;
         wait.start();
@@ -13629,6 +13640,9 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     };
     auto* panel = GetModule("Crop");
     if (!panel) { note("CROP CASE name=setup phase=none"); note("CROP EXIT code=2"); return; }
+    // 原型 batch-09/73 逻辑画布与 Dock 比例；截图按同一 client geometry 取证。
+    ApplyPrototypeGeometry();
+    pump(500);
     // 用顶栏真实导航切页：对象目录跟随当前模块，ShowPage 只切参数页不切换目录。
     const auto navigate = [&](const QString& modeObject, const QString& navObject) {
         auto* button = findChild<QToolButton*>(modeObject);

@@ -161,6 +161,8 @@ public:
     void SaveLayout();
     void RestoreLayout();
     void ResetLayout();
+    // 测试钩子：按原型逻辑画布（1924x1061；左树 240、右栏 384、直方图 244）设置客户区与 Dock 几何。
+    void ApplyPrototypeGeometry();
     // 视图布局：0 默认四宫格、1 仅3D、2 左大、3 右大、4 上大、5 下大。
     void SetViewLayout(int layout);
     void SetActiveView(int index);
