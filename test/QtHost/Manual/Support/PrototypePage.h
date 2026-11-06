@@ -216,7 +216,8 @@ public:
     // ROI 草稿由场景树“草稿”节点保存/丢弃；页面不再保留页脚按钮。
     bool HasRoiDraft() const;
     void SaveRoiDraft();
-    void DiscardRoiDraft();
+    // 仅当后端 Cancel 成功后才清页面草稿状态；失败保留编辑以便重试。
+    void DiscardRoiDraft(bool showFeedback = false);
     // 取消/清草稿后收口页面草稿状态：页面不能继续用 m_userEdited 冒充草稿。
     void ClearRoiPageDraftState();
     // 测试与树端共用页面动作入口：页脚按钮已移除，动作仍走原提交链。

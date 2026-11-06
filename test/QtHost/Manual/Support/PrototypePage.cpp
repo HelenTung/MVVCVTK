@@ -4524,8 +4524,8 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         return;
     }
     if (button.id == "roi-cancel") {
-        DiscardRoiDraft();
-        ShowFeedback(QStringLiteral("已取消"));
+        // 成功反馈由 Cancel 完成回调统一显示，失败时保留编辑并报错。
+        DiscardRoiDraft(true);
         return;
     }
     // 裁切页固定确认/取消：确认发布当前预览，取消清理未确认预览。
@@ -6314,13 +6314,27 @@ void PrototypePage::SaveRoiDraft()
         SetStatus(QString::fromUtf8(error.what()), true);
     }
 }
-void PrototypePage::DiscardRoiDraft()
+void PrototypePage::DiscardRoiDraft(bool showFeedback)
 {
     if (m_spec.id != "roi" || !m_panel) return;
-    try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
-    ClearRoiPageDraftState();
-    Refresh();
-    UpdateFooterState();
+    try {
+        m_panel->SendAction("Cancel", QJsonObject{},
+            [this, showFeedback](const QString& status, const QJsonObject& result) {
+                // 取消失败时保留页面编辑与草稿标记，避免后端草稿仍在而页面先丢输入。
+                if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+                    if (status == "Cancelled") return;
+                    const auto message = result.value("message").toString();
+                    SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
+                    return;
+                }
+                ClearRoiPageDraftState();
+                Refresh();
+                UpdateFooterState();
+                if (showFeedback) ShowFeedback(QStringLiteral("已取消"));
+            });
+    } catch (const std::exception& error) {
+        SetStatus(QString::fromUtf8(error.what()), true);
+    }
 }
 void PrototypePage::ClearRoiPageDraftState()
 {
