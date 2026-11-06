@@ -60,7 +60,18 @@ public:
     // 测试钩子：A/B 真实数据切换、姿态隔离与切换耗时矩阵。
     void RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
         const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
+    // 测试钩子：双 runtime 源根/归属、选择镜像、未知/空源拒绝与跨源动作路由证据。
+    void RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
+        const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
     ModulePanel* GetModule(const QString& name) const;
+    // 树端动作按 $sourceDatasetId 精确路由；空 ID 才走活动运行时。
+    SessionRuntime* RuntimeForSource(const QString& sourceDatasetId) const;
+    // 多源树 sourceDatasetId：dataset 身份 + 会话内唯一 runtime key，避免同一文件
+    // 被两个 runtime 加载时 source 冲突；displayName 仍用 datasetId。
+    static QString MakeSourceId(const QString& datasetId, const QString& runtimeKey);
+    QString SourceIdForRuntime(SessionRuntime* runtime) const;
+    ModulePanel* GetModuleForRuntime(SessionRuntime* runtime, const QString& name) const;
+    PrototypePage* GetPageForRuntime(SessionRuntime* runtime, const QString& pageId) const;
     // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
     void ShowPage(const QString& pageId);
     // 当前可见页对应的后端模块；报告页没有模块。
@@ -68,6 +79,9 @@ public:
     TestRecordWriter& GetRecords() { return GetRuntime().records; }
     TestWorkflow& GetWorkflow() { return GetRuntime().workflow; }
     std::shared_ptr<VtkAppHostSession> GetSession() const { return GetRuntime().runtime.GetSession(); }
+    // 页脚按钮移除后，测试与树端共用页面动作入口。
+    bool InvokePageAction(const QString& pageId, const QString& actionId);
+    bool IsPageActionEnabled(const QString& pageId, const QString& actionId) const;
     std::shared_ptr<HostFeature> GetTestFeature(std::string_view id) const { return GetRuntime().runtime.GetTestFeature(id); }
     bool GetIsReady() const { return m_isReady; }
     QString GetFailure() const { return m_failure; }
@@ -80,6 +94,10 @@ public:
     void OpenRaw(const QString& path, const QJsonArray& dimensions = {}, const QJsonArray& spacing = {},
         const QJsonArray& origin = {}, const QJsonArray& direction = {}, const QString& valueType = {});
     bool HasActiveData() const;
+    // 取证链入口：本次加载/激活已到真实终态且 descriptor 与该激活匹配、工作流空闲。
+    bool GetIsDataEvidenceReady(QString* reason = nullptr) const;
+    // 本次意图的 Load/Activate 已明确失败/被拒；用于链入口快速失败，不盲等超时。
+    bool GetIsDataEvidenceFailed(QString* reason = nullptr) const;
     bool IsGrayHistogramReady() const;
     // 测试钩子：把界面切到图册状态；只改现有界面的显隐/几何，不复制模型。
     bool ApplyState(const QString& state);
@@ -130,6 +148,8 @@ public:
     void RunRoiTierModeShots(const QString& outputDir);
     // 测试钩子：每个创建/运算模式连同参数区一起入镜（等直方图就绪后截图）。
     void RunRoiParamsShots(const QString& outputDir);
+    // 测试钩子：输出参数页真实 QScrollArea/控件矩形与横向滚动范围，供溢出验收。
+    void DumpParamsGeometry(const QString& tag);
     // 测试钩子：核实对象适用性只按当前任务/运算输入解析，且档位不改写编辑目标形状。
     void RunRoiShapeResolution(const QString& outputDir);
     // 测试钩子：统一联动探针（控件→Host→关联控件）。
@@ -143,6 +163,8 @@ public:
     void SaveLayout();
     void RestoreLayout();
     void ResetLayout();
+    // 测试钩子：按原型逻辑画布（1924x1061；左树 240、右栏 384、直方图 244）设置客户区与 Dock 几何。
+    void ApplyPrototypeGeometry();
     // 视图布局：0 默认四宫格、1 仅3D、2 左大、3 右大、4 上大、5 下大。
     void SetViewLayout(int layout);
     void SetActiveView(int index);
@@ -284,11 +306,26 @@ private:
         QMenu* menu = nullptr;
         QActionGroup* group = nullptr;
     };
+    // 本次 OpenRaw 的证据意图：只认本次 Load/Activate 记录，不靠全局最新记录。
+    struct DataEvidenceIntent final {
+        bool isValid = false;
+        SessionRuntime* runtime = nullptr;
+        QString datasetId;
+        QString sourceId;
+        QString acceptedRevision;
+        // 本次意图的确定性失败原因（如有），供证据门禁有界失败；不参与 ready 判定。
+        QString failureReason;
+        std::uint64_t loadOperationId = 0;
+        std::uint64_t activationOperationId = 0;
+    };
+    DataEvidenceIntent m_dataEvidence;
     // 当前活动数据集运行时；阶段 2 由管理器按 key 持有多份并切换活动指针。
     DatasetSessionManager m_sessionManager;
     // 首次启动的运行时在 BuildSession 时移交给管理器；禁用管理器时由本对象持有。
     std::unique_ptr<SessionRuntime> m_bootstrapRuntime;
     SessionRuntime* m_activeRuntime = nullptr;
+    // 测试侧 runtime key（default/B），供 sourceDatasetId 无碰撞组合；不扩 Manager。
+    QHash<SessionRuntime*, QString> m_runtimeKeys;
     // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。
     std::vector<ViewSlot> m_viewSlots;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
@@ -310,6 +347,12 @@ private:
     QStackedWidget* m_grayPages = nullptr;
     QMetaObject::Connection m_pageCurrentConnection;
     ObjectBrowser* m_objects = nullptr;
+    // 唯一场景树右键“设置为 ROI 输入”的显式快照（Host 侧仅用于失效事件与日志；
+    // 页面 m_roiInputRefs 仍是执行数据源）。普通选择不写这里。
+    QStringList m_boundRoiInputNames;
+    QStringList m_boundRoiInputRefs;
+    QString m_boundRoiInputPrimary;
+    QString m_boundRoiInputSource;
     QToolButton* m_showStatistics = nullptr;
     QComboBox* m_renderMode = nullptr;
     QToolButton* m_openVolume = nullptr;
@@ -402,6 +445,8 @@ private:
     QJsonObject m_objectGraph;
     QJsonArray m_objectRegions;
     std::vector<QJsonArray> m_objectModules;
+    // 场景树与模块结果目录双向镜像选择时的重入保护；不写业务状态。
+    bool m_syncingTreeSelection = false;
     QString m_objectInput;
     std::optional<double> m_objectOpacity;
     QLabel* m_measurements = nullptr;

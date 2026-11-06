@@ -80,6 +80,8 @@ public:
     void SetFeedback(const QString& text, const char* tone = "neutral");
     QString GetFeedback() const;
     QString GetNotice() const { return m_notice; }
+    // admissionTarget 只写测试记录诊断字段，供证据链精确绑定本次真实激活目标；
+    // 不改变 Host 请求/产品契约。
     void SendHost(std::uint64_t id, HostRequest&& request, const QString& admissionTarget = {});
     void SetInput(std::uint64_t id, const DataRevisionRef& revision);
     void SetParameters(const QString& action, const QJsonObject& values);

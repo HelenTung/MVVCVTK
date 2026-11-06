@@ -418,28 +418,24 @@ void RunPagePreview(BenchContext& context, const QString& shape)
     const QString scenario = "preview-" + shape.toLower();
     // 页面在裁切文档就绪前禁用预览按钮；先等按钮可用，等价于用户在页面可用后
     // 才点第一次预览，测到的就是预览链本身而不是页面初始化。
-    if (auto* preview = context.window.findChild<QPushButton*>("crop-preview");
-        preview && !preview->isEnabled()) {
+    if (!context.window.IsPageActionEnabled("crop", "crop-preview")) {
         const bool isEnabled = WaitUntil([&context] {
-            auto* button = context.window.findChild<QPushButton*>("crop-preview");
-            return button && button->isEnabled();
+            return context.window.IsPageActionEnabled("crop", "crop-preview");
         }, 120000);
         context.Note(QString("PREVIEW READY enabled=%1").arg(isEnabled ? 1 : 0));
     }
     for (int repeat = 1; repeat <= context.previewRepeats; ++repeat) {
-        auto* preview = context.window.findChild<QPushButton*>("crop-preview");
-        if (!preview || !preview->isEnabled()) {
-            context.Note(QString("PREVIEW CLICK SKIP shape=%1 repeat=%2 enabled=%3")
-                .arg(shape).arg(repeat).arg(preview && preview->isEnabled() ? 1 : 0));
+        if (!context.window.IsPageActionEnabled("crop", "crop-preview")) {
+            context.Note(QString("PREVIEW CLICK SKIP shape=%1 repeat=%2 enabled=0")
+                .arg(shape).arg(repeat));
             return;
         }
         LogBench(scenario, "begin", QString("repeat=%1").arg(repeat));
         QElapsedTimer clock;
         clock.start();
-        preview->click();
+        context.window.InvokePageAction("crop", "crop-preview");
         const bool isReady = WaitUntil([&context] {
-            auto* build = context.window.findChild<QPushButton*>("crop-build");
-            return build && build->isEnabled();
+            return context.window.IsPageActionEnabled("crop", "crop-build");
         }, 600000);
         const qint64 elapsedMs = clock.elapsed();
         LogBench(scenario, "end", QString("preview_ms=%1 ready=%2").arg(elapsedMs).arg(isReady ? 1 : 0));

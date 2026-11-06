@@ -147,10 +147,41 @@ QTreeWidget#workbenchObjects::item { padding: 3px 2px; font-size: @bodyPtpt; }
 QTreeWidget#workbenchObjects::item:selected { background: @selected; color: @text; font-size: @bodyPtpt; }
 QWidget#prototypePageFooter { border-top: 1px solid @divider; background: @surface; }
 QLabel#prototypeStatus { color: @muted; }
-QLabel#prototypeGroupTitle { font-weight: @groupTitleWeight; padding: 2px 0; }
+/* batch-11：参数栏顶部选中条、只读输入 chips、编辑目标与树底计数。 */
+QLabel[roiSelectionSummary="true"] {
+    background: @selected; color: @text; border: 1px solid @divider;
+    padding: 6px 8px;
+}
+QWidget[readonlyRef="true"] {
+    background: @surface; border: 1px solid @divider;
+}
+QLabel[roiChip="true"] {
+    background: @inputSurface; color: @text; border: 1px solid @controlLine;
+    border-radius: 3px; padding: 3px 10px;
+}
+QLabel[readonlyBadge="true"], QLabel#sceneSelectionCount { color: @muted; }
+QLabel[feedbackTone="success"], QLabel#sceneStatus[feedbackTone="success"] {
+    color: @text; background: @selected; border-left: 2px solid @primary; padding: 4px 6px;
+}
+/* 原型 .param-label：高 26、常规字重，不是加粗大标题。 */
+QLabel#prototypeGroupTitle { font-weight: @bodyWeight; min-height: 26px; padding: 0; }
 /* 报告工作区标题按 design-spec 页面标题规格渲染。 */
 QLabel#reportWorkspaceTitle { font-size: @pageTitlePtpt; font-weight: @pageTitleWeight; }
-QLabel[prototypeGroupTitle="true"] { font-weight: @groupTitleWeight; padding: 2px 0; }
+QLabel[prototypeGroupTitle="true"] { font-weight: @bodyWeight; min-height: 26px; padding: 0; }
+/* batch-11/09：只读引用、折叠矩阵、裁切批次卡与 3×3 输入表。 */
+QLineEdit[readonlyRefValue="true"] { background: @inputSurface; border: 1px solid @divider; }
+QLabel[readonlyState="true"] { color: @muted; }
+QLabel[matrixSummary="true"] { color: @muted; }
+QWidget[matrixPanel="true"] { background: @surface; border: 1px solid @divider; }
+QLineEdit[matrixCell="true"] { padding: 0 2px; }
+QLabel[matrixError="true"] { color: @error; }
+QLabel[gridHeader="true"] { color: @muted; }
+QLabel[staticValue="true"] { color: @muted; }
+QWidget[cropCard="true"] { background: @surface; border: 1px solid @divider; border-radius: 2px; }
+QLabel[cropCardTitle="true"] { font-weight: @bodyWeight; }
+QWidget#prototypePageFooter QPushButton { padding: 2px 14px; min-height: 0; }
+QToolButton[uiCompact="true"] { padding: 2px 6px; min-height: 20px; }
+QLabel[mutedText="true"] { color: @muted; }
 QLabel[feedbackTone="error"] { color: @error; }
 QLabel[feedbackTone="neutral"] { color: @muted; }
 QWidget#prototypeGroup[prototypeGroupDivider="true"] { background: transparent; border-top: 1px solid @divider; }
@@ -183,10 +214,14 @@ QPushButton[primaryCommand="true"]:disabled, QPushButton[uiPrimary="true"]:disab
 }
 QToolButton[uiMode="true"] {
     background: @inputSurface; color: @text; border: 1px solid @controlLine;
-    border-radius: @buttonRadiuspx; padding: 4px 10px;
+    /* 原型 .mode：高 32、padding 3px 7px；固定 3 列时宽度由网格等分。 */
+    border-radius: @buttonRadiuspx; padding: 3px 7px; min-height: 24px;
 }
 QToolButton[uiMode="true"]:hover { background: @hoverSurface; }
 QToolButton[uiMode="true"]:checked { background: @primary; color: #ffffff; }
+QToolButton[uiMode="true"][uiSubMode="true"] { padding: 2px 6px; min-height: 20px; }
+/* batch-10 .mode：固定列按钮用 2px 4px 内边距/29px 总高，给 5 运算完整中文标签留宽度。 */
+QToolButton[uiMode="true"][fixedGrid="true"] { padding: 2px 4px; min-height: 23px; }
 QToolButton[uiMode="true"] QLabel { background: transparent; color: @text; }
 QToolButton[uiMode="true"]:checked QLabel { background: transparent; color: #ffffff; }
 QToolButton[uiMode="true"]:disabled {

@@ -151,7 +151,7 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
         HostLoadActivationRequest request;
         request.dataRevision = GetDataRevisionRefValid(activation->target)?activation->target:snapshot->load.acceptedRevision;
         request.expectedBindingRevision = snapshot->load.activeBindingRevision;
-        // move 之前保存真实目标修订，随 admission 写入供本 bench 精确绑定。
+        // move 之前保存真实目标修订，随 admission 写入供证据链精确绑定本次激活。
         const auto admissionTarget = GetRefText(request.dataRevision);
         activation->event=id;activation->target=request.dataRevision;
         const auto input=panel->GetSession()->GetImageDescriptor();activation->binding=input?input->bindingRevision:0;

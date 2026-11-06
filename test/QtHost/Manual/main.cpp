@@ -874,6 +874,7 @@ int main(int argc, char* argv[])
     parser.addOption({"window-rebind-probe", "两个独立渲染窗口交替绑定的首帧/体纹理重传探针（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"window-rebind-probe-rounds", "窗口交替绑定轮数", "count", "5"});
     parser.addOption({"dataset-session-matrix", "A/B 数据集切换、切换耗时与姿态隔离矩阵（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"tree-sources", "双 runtime 源根/归属、选择镜像与跨源路由证据（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"dataset-b-raw", "A/B 矩阵的 B 数据集 RAW 路径", "path"});
     parser.addOption({"dataset-b-dims", "B 数据集体素数量 X,Y,Z", "X,Y,Z"});
     parser.addOption({"dataset-b-spacing", "B 数据集间距 mm X,Y,Z", "X,Y,Z"});
@@ -1047,6 +1048,7 @@ int main(int argc, char* argv[])
         };
         const auto rawDims = numberList(parser.value("raw-dims"));
         const auto datasetSessionMatrix = parser.value("dataset-session-matrix");
+        const auto treeSources = parser.value("tree-sources");
         const auto datasetBRaw = parser.value("dataset-b-raw");
         const auto datasetBDims = numberList(parser.value("dataset-b-dims"));
         const auto datasetBSpacing = numberList(parser.value("dataset-b-spacing"));
@@ -1082,7 +1084,7 @@ int main(int argc, char* argv[])
             poll->setInterval(100);
         if(parser.isSet("open-raw-early") && !openRaw.isEmpty())
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
@@ -1167,7 +1169,22 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 }
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty()) {
+                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty() || !treeSources.isEmpty()) {
+                    // 本次加载/激活必须真实到终态且 descriptor 匹配、工作流空闲，
+                    // 再进入任何数据依赖取证链；不能用 HasActiveData 提前开链。
+                    QString evidenceReason;
+                    if (!openRaw.isEmpty() && !window.GetIsDataEvidenceReady(&evidenceReason)) {
+                        QString failureReason;
+                        if (window.GetIsDataEvidenceFailed(&failureReason)) {
+                            std::cout << "CHAIN_GATE fail reason=" << failureReason.toStdString() << '\n';
+                            QCoreApplication::exit(3);
+                            return;
+                        }
+                        if (elapsed < 600000) return;
+                        std::cout << "CHAIN_GATE timeout reason=" << evidenceReason.toStdString() << '\n';
+                        QCoreApplication::exit(3);
+                        return;
+                    }
                     if (!*chainDone) {
                         *chainDone = true;
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
@@ -1204,6 +1221,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!sliceWheelBench.isEmpty()) window.RunSliceWheelBench(sliceWheelBench);
                         else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
                         else if (!viewShot.isEmpty()) RunViewShot(window, viewShot);
+                        else if (!treeSources.isEmpty()) window.RunTreeSourcesMatrix(treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
                         else if (!datasetSessionMatrix.isEmpty()) window.RunDatasetSessionMatrix(datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
                         else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe,
                             openRaw, rawDims, rawSpacing, transferProbeAlt,
@@ -1211,7 +1229,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!layoutProbe.isEmpty()) window.ProbeCropLayout(layoutProbe);
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
                         int chainResult = *chainExitCode;
-                        if (!roiControl3D.isEmpty()) chainResult = window.GetAutomationExitCode();
+                        if (!roiControl3D.isEmpty() || !treeSources.isEmpty()) chainResult = window.GetAutomationExitCode();
                         std::cout << "CHAIN_DONE_WAIT exit=" << chainResult << static_cast<char>(10);
                         QCoreApplication::exit(chainResult);
                     }
@@ -1691,6 +1709,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         const int exitCode = app.exec();
         std::cout.flush();
         if (window.property("benchFailures").toInt() > 0) return 1;
+        // 状态自动化失败必须进入进程退出码；截图照常产出，APP_RC 与日志/HARNESS 分开判读。
+        if (const int automationExit = window.GetAutomationExitCode(); automationExit != 0) return automationExit;
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
