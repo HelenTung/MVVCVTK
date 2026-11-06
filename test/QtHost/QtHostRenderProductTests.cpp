@@ -2656,6 +2656,122 @@ int GetVolumePreviewUpgradeFailureTerminalFailCount()
     return failureCount;
 }
 
+vtkSmartPointer<vtkImageData> BuildTeardownImage(const int side)
+{
+    auto image = vtkSmartPointer<vtkImageData>::New();
+    image->SetDimensions(side, side, side);
+    image->AllocateScalars(VTK_FLOAT, 1);
+    image->GetPointData()->GetScalars()->FillComponent(0, 128);
+    image->Modified();
+    return image;
+}
+
+bool WaitForRenderActive(VolumeStrategy& strategy, const int timeoutMs)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        (void)strategy.SetProductCommit();
+        if (strategy.GetTransitionState().status
+            == RenderProductStatus::Active) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+int GetVolumeUpgradeTeardownFailCount()
+{
+    int failureCount = 0;
+    for (const int scenario : { 0, 1, 2 }) {
+        // 真实 executor：默认 worker 线程 + SendRenderTask，非 ManualRenderLane。
+        auto executor = CreateAppTaskExecutor();
+        auto resources = std::make_shared<RenderResourceCoordinator>(
+            [weak = std::weak_ptr<AppTaskExecutor>(executor)](
+                RenderLaneWork work) {
+                return SendRenderTask(weak.lock(), std::move(work));
+            });
+        auto services = std::make_shared<RenderStrategyServices>();
+        services->resources = resources;
+        auto strategy = std::make_unique<VolumeStrategy>(services);
+        RenderParams params;
+        params.volumeQuality = VolumeQuality::High;
+        auto firstImage = BuildTeardownImage(128);
+        bool valid = strategy->SetVisualState(
+                params, UpdateFlags::Quality)
+            && strategy->SetRenderInputStamp(RenderInputStamp{
+                GetTestDataRef(1) })
+            && strategy->SetInputData(firstImage, nullptr)
+            && WaitForRenderActive(*strategy, 5000);
+        strategy->SetFirstRenderDuration(1);
+        const bool isUpgradeQueued = strategy->SetProductCommit();
+        const auto pending = strategy->GetTransitionState();
+        valid = valid && isUpgradeQueued
+            && pending.status == RenderProductStatus::Preparing
+            && pending.appliedQuality == VolumeQuality::Auto;
+        bool isScenarioValid = true;
+        if (scenario == 0) {
+            // UpgradePending 时直接销毁策略。
+            strategy.reset();
+        }
+        else if (scenario == 1) {
+            // UpgradePending 时脱离 renderer 再销毁策略。
+            auto renderer = vtkSmartPointer<vtkRenderer>::New();
+            strategy->AttachRenderer(renderer);
+            strategy->DetachRenderer(renderer);
+            strategy.reset();
+        }
+        else {
+            // UpgradePending 时换输入；旧目标档 completion 必须被淘汰。
+            auto secondImage = BuildTeardownImage(32);
+            valid = valid
+                && strategy->SetRenderInputStamp(RenderInputStamp{
+                    GetTestDataRef(2) })
+                && strategy->SetInputData(secondImage, nullptr)
+                && WaitForRenderActive(*strategy, 5000);
+            int changedDimensions[3] = {};
+            auto* volume = vtkVolume::SafeDownCast(
+                strategy->GetMainProp());
+            auto* mapper = volume
+                ? vtkGPUVolumeRayCastMapper::SafeDownCast(
+                    volume->GetMapper()) : nullptr;
+            auto* input = mapper
+                ? vtkImageData::SafeDownCast(mapper->GetInput())
+                : nullptr;
+            if (input) input->GetDimensions(changedDimensions);
+            isScenarioValid = std::equal(
+                changedDimensions, changedDimensions + 3,
+                std::array<int, 3>{ 8, 8, 8 }.begin());
+            strategy.reset();
+        }
+        const auto stopStart = std::chrono::steady_clock::now();
+        (void)resources->StartStop();
+        const bool isResourceStopped = resources->Stop(
+            stopStart + std::chrono::seconds(5));
+        const auto stopped = resources->GetResourceState();
+        const bool isExecutorStopped = executor->Stop(
+            stopStart + std::chrono::seconds(5));
+        const auto elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - stopStart).count();
+        valid = valid && isScenarioValid && isResourceStopped
+            && isExecutorStopped
+            && stopped.pendingBytes == 0 && stopped.runningBytes == 0
+            && elapsedMs < 5000;
+        failureCount += GetCaseResult(valid,
+            scenario == 0
+                ? "Real executor teardown of a pending upgrade is bounded"
+                : scenario == 1
+                ? "Real executor renderer detach during pending upgrade is bounded"
+                : "Real executor input change discards the stale pending upgrade")
+            ? 0 : 1;
+        resources.reset();
+        executor.reset();
+    }
+    return failureCount;
+}
+
 std::shared_ptr<VolumeLodProduct> BuildCachedVolumeProduct(
     const vtkSmartPointer<vtkImageData>& image,
     const std::uint64_t revision,
@@ -3896,6 +4012,7 @@ int GetRenderProductFailCount()
             + GetVolumePreviewInputChangeFailCount()
             + GetVolumePreviewCancelFailCount()
             + GetVolumePreviewUpgradeFailureTerminalFailCount()
+            + GetVolumeUpgradeTeardownFailCount()
             + GetResourceAccountingFailCount()
             + GetSharedCacheAndGpuFailCount()
             + GetCompositeAtomicFailCount()
@@ -3959,6 +4076,9 @@ int GetRenderProductFailCount()
             }
             else if (token == "preview-upgrade-fail") {
                 failures += GetVolumePreviewUpgradeFailureTerminalFailCount();
+            }
+            else if (token == "upgrade-teardown") {
+                failures += GetVolumeUpgradeTeardownFailCount();
             }
             else {
                 std::cerr << "[RenderSubset] UNKNOWN=" << token << '\n';
