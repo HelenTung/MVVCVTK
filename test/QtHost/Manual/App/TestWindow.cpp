@@ -15594,8 +15594,14 @@ void TestWindow::BuildRuntimePages()
                                      <<" msg="<<result.value("message").toString().toStdString()<<'\n';
                         });
             };            prototype->onContentVisible=[this](bool visible){
-                if(auto* view=GetModule("View"))
-                    view->SendAction("SetContentVisible",{{"isVisible",visible}});
+                // 纯延后到下一轮事件循环，避免在 Host onUpdated 内同步重入 View 事务。
+                // 守卫：执行时窗口已关闭或 active runtime 已切换则丢弃，避免发错目标。
+                SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
+                QTimer::singleShot(0,this,[this,visible,runtimeAtTrigger]{
+                    if(m_isClosing || m_activeRuntime != runtimeAtTrigger) return;
+                    if(auto* view=GetModule("View"))
+                        view->SendAction("SetContentVisible",{{"isVisible",visible}});
+                });
             };
             prototype->onSurface3DVisible=[this](bool visible){
                 if(auto* surface=GetModule("Surface"))
