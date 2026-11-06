@@ -205,6 +205,9 @@ public:
     void SetRoiSelection(const QString& name, const QString& ref, int count);
     // 裁切页同源投影入口：72 从统一 SelectionContext/树胶水调用，参数栏不内嵌场景树。
     void SetCropSelection(const QString& name, const QString& ref, int count);
+    // 零件分割页：优先用 HostRenderViewState.autoIsoThreshold 填 part-threshold；
+    // 只填空字段或上次自动文本，且用户未编辑/未 dirty；78 从 QueueObserve 周期触发。
+    void ApplyPartAutoIsoThreshold();
     // 树端原子选择上下文：refs 为展开后的实际 ROI，primaryRef 为显式主 ROI（差集 base）。
     // 旧两参调用按“无 primary”处理，不默认取 refs.first。
     void SetRoiInputs(const QStringList& names, const QStringList& refs,
@@ -385,6 +388,8 @@ private:
     QString m_appliedDisplaySignature;
     // 数据派生初值随几何更新；用户编辑的字段保留其值。
     QString m_dataDefaultsSignature;
+    // part-threshold 上次自动 ISO 写入的显示文本；数据签名变化时重置，用户编辑后不再写。
+    QString m_partAutoIsoText;
     QSet<QString> m_userEdited;
     // 本轮编辑（自上次提交以来）的字段：只有用户真正改过才回发，失焦/回车/联动刷新不重发。
     QSet<QString> m_dirtyFields;

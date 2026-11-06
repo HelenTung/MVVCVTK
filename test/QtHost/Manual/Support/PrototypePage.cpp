@@ -2331,6 +2331,17 @@ QJsonValue PrototypePage::FieldValue(const ProtoField& field, const FieldWidgets
         // 中文显示状态（如“未选择/零件名”）对应固定协议哨兵；用户改写字面后按输入提交。
         const auto protocol = widgets.text->property("protocolValue").toString();
         if (!protocol.isEmpty()) return protocol;
+        // part-threshold 自动 ISO：显示保持 5 位，提交取写入时的完整 double；
+        // 只有文本仍是上次自动文本才采信属性，用户改写/清空后回退到文本。
+        if (field.id == QLatin1String("part-threshold")
+            && widgets.text->text() == m_partAutoIsoText
+            && !m_userEdited.contains(QStringLiteral("part-threshold"))
+            && !m_dirtyFields.contains(QStringLiteral("part-threshold"))) {
+            const auto full = widgets.text->property("fullNumericValue");
+            bool ok = false;
+            const double value = full.toDouble(&ok);
+            if (ok && std::isfinite(value)) return QJsonValue(value);
+        }
         return widgets.text->text().trimmed();
     }
     return QJsonValue(field.text);
@@ -2425,6 +2436,12 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         // 统一按字段格式回填：普通数值固定 5 位小数，整数类控件保留整数。
         if (value.isDouble()) widgets.text->setText(FormatFieldNumber(value.toDouble(), field.isIntegerValue));
         else widgets.text->setText(value.isString() ? value.toString() : value.toVariant().toString());
+        // part-threshold 走 Host/草稿回填时清除自动 ISO 的完整值属性与自动记录，
+        // 避免旧精度/旧自动文本被复用；自动值只由 ApplyPartAutoIsoThreshold 直接 setText 写入。
+        if (field.id == QLatin1String("part-threshold")) {
+            widgets.text->setProperty("fullNumericValue", QVariant());
+            m_partAutoIsoText.clear();
+        }
         widgets.text->setMinimumWidth(qMin(180, widgets.text->fontMetrics().horizontalAdvance(widgets.text->text()) + 20));
         widgets.text->setToolTip(widgets.text->text());
     }
@@ -7367,6 +7384,32 @@ void PrototypePage::RefreshGapDefects(int offset)
     }
     UpdateGapPager();
 }
+void PrototypePage::ApplyPartAutoIsoThreshold()
+{
+    if (m_building || m_spec.id != "part" || !m_panel) return;
+    // 用户一旦编辑（textEdited/SetFieldText）永久停写；dirty 检查覆盖未失焦输入。
+    if (m_userEdited.contains(QStringLiteral("part-threshold"))
+        || m_dirtyFields.contains(QStringLiteral("part-threshold")))
+        return;
+    auto* widgets = FindFieldWidgets(QStringLiteral("part-threshold"));
+    if (!widgets || !widgets->text) return;
+    const auto current = widgets->text->text().trimmed();
+    // 只接管空字段或仍由本 helper 写入的文本；其它非空文本视为用户/宿主值。
+    if (!current.isEmpty() && current != m_partAutoIsoText) return;
+    const auto session = m_panel->GetSession();
+    if (!session) return;
+    const auto view = session->GetRenderViewState({"primary-3d"});
+    if (!view || !view->autoIsoThreshold) return;
+    const double value = *view->autoIsoThreshold;
+    if (!std::isfinite(value) || !(value > 0.0)) return;
+    const QSignalBlocker blocker(widgets->text);
+    const auto display = FormatFieldNumber(value, false);
+    widgets->text->setText(display);
+    // 显示保持 5 位；提交走 FieldValue 的完整 double，不做显示值量化。
+    widgets->text->setProperty("fullNumericValue", value);
+    m_values.insert(QStringLiteral("part-threshold"), value);
+    m_partAutoIsoText = display;
+}
 void PrototypePage::RefreshDataDefaults()
 {
     if (!m_panel) return;
@@ -7384,6 +7427,22 @@ void PrototypePage::RefreshDataDefaults()
     m_dataDefaultsSignature = signature;
     // 换源/换数据：裁切文档随源重建，本轮预览跟踪失效；确认结果属于旧源，不再作为增量基线。
     if (m_spec.id == "crop") ResetCropTracking();
+    // 数据签名变化：part-threshold 若仍是上次自动 ISO 文本且用户未编辑，清空等待新自动值；
+    // 用户手写值/未提交 dirty 保留，只重置自动记录。
+    if (m_spec.id == "part") {
+        if (!m_userEdited.contains(QStringLiteral("part-threshold"))
+            && !m_dirtyFields.contains(QStringLiteral("part-threshold"))
+            && !m_partAutoIsoText.isEmpty()) {
+            auto* widgets = FindFieldWidgets(QStringLiteral("part-threshold"));
+            if (widgets && widgets->text && widgets->text->text() == m_partAutoIsoText) {
+                const QSignalBlocker blocker(widgets->text);
+                widgets->text->clear();
+                widgets->text->setProperty("fullNumericValue", QVariant());
+                m_values.remove(QStringLiteral("part-threshold"));
+            }
+        }
+        m_partAutoIsoText.clear();
+    }
 
     std::array<double, 3> extent{};
     for (int axis = 0; axis < 3; ++axis)
@@ -7481,13 +7540,9 @@ void PrototypePage::Refresh()
         SyncRoiToolField();
     }
     RefreshDataDefaults();
-    // 零件分割的灰度阈值在载入数据后默认取 scalarRange 中点（用户未填写时）。
+    // 零件分割阈值：优先 Host 自动 ISO；无值保持空/手动，不再用 scalarRange 中点兜底。
     if (m_spec.id == "part") {
-        const auto input = m_panel->GetSession() ? m_panel->GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-        if (input) for (auto& widgets : m_fields) {
-            if (widgets.fieldId != "part-threshold" || !widgets.text || !widgets.text->text().trimmed().isEmpty()) continue;
-            widgets.text->setText(QString::number((input->scalarRange[0] + input->scalarRange[1]) * 0.5, 'g', 6));
-        }
+        ApplyPartAutoIsoThreshold();
         // 目标零件为目录选择器，多选列表也随目录换代刷新；保留当前勾选/选择。
         RefreshPartCatalog();
     }
