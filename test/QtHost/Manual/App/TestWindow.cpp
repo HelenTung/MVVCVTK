@@ -14313,9 +14313,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         auto* edit=findChild<QLineEdit*>(fieldId);
         if(!edit){note("PICK missing "+fieldId);return false;}
         auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
-        // 新 UI 已无 trailing pick 按钮：仍按 params 夹具同一方式直接写引用并提交字段，记录实际路径。
-        if(!pick)note("PICK button missing "+fieldId);
-        note("PICK_PATH "+fieldId+(pick?QStringLiteral(" button"):QStringLiteral(" direct"))+" "+ref);
+        if(!pick){note("PICK button missing "+fieldId);return false;}
+        note("PICK direct "+fieldId+" "+ref);
         edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
         // 页面可能在选中后把目标归一化成新修订；只要求已落一个有效引用，形状由后续草稿断言核对。
         return !edit->property("refId").toString().isEmpty();
@@ -14624,9 +14623,22 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             const auto revisionBeforeEdit=GetRefText(created->revision);
             const auto refsBeforeEdit=refSet();
             const auto primitive=created->definition.nodes.front().primitive;
-            scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
-            scrollTo("roi-edit-target");
-            if(!pickReference("roi-edit-target",GetRefText(created->revision)))note("PICK-WARN cancel");
+            // 真实入口：树选中 ROI → 编辑目标行“当前选中” → 点 roi-target-edit 进入编辑（不走直写 ref）。
+            const auto roiRef=GetRefText(created->revision);
+            m_objects->ApplyExternalSelection(QJsonArray{roiRef},QStringLiteral("roi:")+roiRef,SourceIdForRuntime(m_activeRuntime));
+            pump(300);
+            note("PICK_PATH tree-select "+roiRef);
+            auto* targetEdit=findChild<QAbstractButton*>(QStringLiteral("roi-target-edit"));
+            const bool targetVisible=targetEdit&&targetEdit->isVisible()&&targetEdit->isEnabled();
+            note(QString("TARGET_EDIT found=%1 visible=%2 enabled=%3").arg(targetEdit?1:0)
+                .arg(targetEdit&&targetEdit->isVisible()?1:0).arg(targetEdit&&targetEdit->isEnabled()?1:0));
+            if(!targetVisible){
+                fail("target-edit-unavailable");
+            }else{
+                clickWidget(targetEdit);
+                note("EDIT_PATH roi-target-edit");
+                pump(500);
+            }
             {
                 bool targetReady=false;
                 for(int wait=0;wait<100;++wait){
