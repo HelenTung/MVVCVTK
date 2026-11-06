@@ -14571,6 +14571,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                     }
                     const int cancelRecordsBefore=GetRecords().GetRecords().value(QStringLiteral("records")).toArray().size();
                     const bool uiDelivered=visibleCancel && clickWidget(visibleCancel);
+                    if(uiDelivered)note(QString("CLICK target=%1 cancel=1").arg(visibleCancel->objectName()));
                     // UI 未送达必须进入聚合；API 只作 cleanup/单列 business_cancel，不能抹掉 UI 未覆盖。
                     if(!uiDelivered)fail("cancel-click-not-delivered");
                     // 操作终态绑定本次记录：UI 点击按本次新增记录，API fallback 按本次返回 id。
@@ -14609,6 +14610,11 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                     if(!storageUnchanged)fail("cancel-changed-storage");
                     const bool revisionUnchanged=after&&GetRefText(after->revision)==revisionBeforeEdit;
                     if(!revisionUnchanged)fail("cancel-changed-revision");
+                    note(QString("CANCEL_VERDICT draftClosed=%1 STORAGE_CHANGED=%2 REVISION_CHANGED=%3 UI_PASS_SOURCE_UI=%4")
+                        .arg(draftClosed?1:0)
+                        .arg(storageUnchanged?QStringLiteral("False"):QStringLiteral("True"))
+                        .arg(revisionUnchanged?QStringLiteral("False"):QStringLiteral("True"))
+                        .arg(uiDelivered?QStringLiteral("True"):QStringLiteral("False")));
                     if(uiDelivered&&cancelStatus==QStringLiteral("Succeeded")&&draftClosed&&geometryUnchanged
                         &&storageUnchanged&&revisionUnchanged)
                         note(QString("PASS cancel unchanged dragged=%1 source=UI storage=%2 revision=%3")
