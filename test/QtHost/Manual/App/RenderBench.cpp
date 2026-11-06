@@ -1603,12 +1603,32 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
             .arg(loadBefore ? QString::number(loadBefore->load.activeBindingRevision) : QStringLiteral("missing")));
         switchClock.start();
         window.OpenRaw(bRaw, bDims, bSpacing, QJsonArray{}, QJsonArray{}, bType);
+        // 必须等 Host 实际接纳/激活 B Load（DataLoadState::Active 且修订相对切换前变化）；
+        // OpenRaw 返回只代表请求已发，不代表 Host 接纳。有界 120 s，超时仍 close 但按实际 scope 记录。
+        const auto isSwitchAccepted = [&] {
+            const auto snapshot = session ? session->GetStateSnapshot() : std::nullopt;
+            if (!snapshot) return false;
+            if (snapshot->load.status != DataLoadStatus::Active) return false;
+            if (!loadBefore) return true;
+            return !(snapshot->load.activeRevision == loadBefore->load.activeRevision)
+                || !(snapshot->load.requestedRevision == loadBefore->load.requestedRevision)
+                || !(snapshot->load.acceptedRevision == loadBefore->load.acceptedRevision)
+                || snapshot->load.status != loadBefore->load.status;
+        };
+        const bool switchAccepted = WaitUntil(isSwitchAccepted, 120000);
         const auto loadAfter = session ? session->GetStateSnapshot() : std::nullopt;
-        // 不等待 B Load 被接纳；日志明确 scope，不写“B 源 pending 时关窗”。
-        note(QString("SWITCH_REQUEST raw=%1 switch_ms=%2 load_status_after=%3 scope=request-sent-then-close(acceptance-not-awaited) window_scope=%4")
-            .arg(bRaw).arg(switchClock.elapsed())
+        const auto switchScope = switchAccepted
+            ? QStringLiteral("switch-accepted-then-close")
+            : QStringLiteral("switch-not-accepted-then-close");
+        note(QString("SWITCH_REQUEST raw=%1 switch_ms=%2 switch_accepted=%3 load_status_before=%4 load_status_after=%5 accepted=%6 active=%7 graph_commit=%8 session_gen=%9 scope=%10 window_scope=%11")
+            .arg(bRaw).arg(switchClock.elapsed()).arg(switchAccepted ? 1 : 0)
+            .arg(loadBefore ? static_cast<int>(loadBefore->load.status) : -1)
             .arg(loadAfter ? static_cast<int>(loadAfter->load.status) : -1)
-            .arg(windowScope));
+            .arg(loadAfter ? refText(loadAfter->load.acceptedRevision) : QStringLiteral("missing"))
+            .arg(loadAfter ? refText(loadAfter->load.activeRevision) : QStringLiteral("missing"))
+            .arg(loadAfter ? QString::number(loadAfter->graphCommitId) : QStringLiteral("missing"))
+            .arg(loadAfter ? QString::number(loadAfter->sessionGeneration) : QStringLiteral("missing"))
+            .arg(switchScope).arg(windowScope));
     }
     QElapsedTimer closeClock;
     closeClock.start();
