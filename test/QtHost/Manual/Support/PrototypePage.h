@@ -217,6 +217,8 @@ public:
     bool HasRoiDraft() const;
     void SaveRoiDraft();
     void DiscardRoiDraft();
+    // 取消/清草稿后收口页面草稿状态：页面不能继续用 m_userEdited 冒充草稿。
+    void ClearRoiPageDraftState();
     // 测试与树端共用页面动作入口：页脚按钮已移除，动作仍走原提交链。
     bool InvokePageAction(const QString& id);
     bool IsPageActionEnabled(const QString& id) const;

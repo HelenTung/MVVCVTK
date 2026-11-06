@@ -6319,13 +6319,22 @@ void PrototypePage::DiscardRoiDraft()
 {
     if (m_spec.id != "roi" || !m_panel) return;
     try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
+    ClearRoiPageDraftState();
+    Refresh();
+    UpdateFooterState();
+}
+void PrototypePage::ClearRoiPageDraftState()
+{
+    // 后端 Cancel 成功后页面仍有 m_userEdited，HasRoiDraft 会把空“草稿”组继续显示；
+    // 取消/清草稿是终态，页面本地草稿标志与本轮用户编辑记录必须一起收口。
     m_roiDraftOpen = false;
     m_roiToolDraft = false;
     m_roiEditActive = false;
     m_roiEditSettled = false;
     m_roiEditRequested = false;
-    Refresh();
-    UpdateFooterState();
+    m_roiEditFailed = false;
+    m_userEdited.clear();
+    m_dirtyFields.clear();
 }
 bool PrototypePage::InvokePageAction(const QString& id)
 {
