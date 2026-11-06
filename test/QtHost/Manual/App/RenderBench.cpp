@@ -1507,7 +1507,7 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
         return session ? session->GetRenderViewState({ "primary-3d" })
                        : std::optional<HostRenderViewState>{};
     };
-    const auto stateLine = [&](const char* tag, const std::optional<HostRenderViewState>& state) {
+    const auto stateLine = [&](const QString& tag, const std::optional<HostRenderViewState>& state) {
         note(QString("%1 applied=%2 dataRev=%3 bindingRev=%4")
             .arg(tag)
             .arg(state ? qualityName(state->volumeQuality) : QStringLiteral("none"))
@@ -1586,7 +1586,7 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
             .arg(isRenderDuringAction ? QStringLiteral("render-during-action") : QStringLiteral("post-render-update"))
             .arg(window.GetRenderCount()).arg(updateAfterCommit).arg(updateAfterCommit - updateBaseline));
     }
-    stateLine("UPGRADE_COMMIT_STATE", viewState());
+    stateLine(QStringLiteral("COMMIT_OBSERVATION_STATE window_scope=%1").arg(windowScope), viewState());
 
     QElapsedTimer switchClock;
     if (mode == QStringLiteral("switch-close")) {
