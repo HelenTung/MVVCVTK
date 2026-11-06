@@ -14623,11 +14623,61 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             const auto revisionBeforeEdit=GetRefText(created->revision);
             const auto refsBeforeEdit=refSet();
             const auto primitive=created->definition.nodes.front().primitive;
-            // 真实入口：树选中 ROI → 编辑目标行“当前选中” → 点 roi-target-edit 进入编辑（不走直写 ref）。
+            // 真实入口：先刷新对象树，再在树上真实点中本次 ROI（走 itemSelectionChanged），
+            // 让页面收到真实选中投影启用“编辑目标”；不直写 ref，也不默认树已含新 ROI。
             const auto roiRef=GetRefText(created->revision);
-            m_objects->ApplyExternalSelection(QJsonArray{roiRef},QStringLiteral("roi:")+roiRef,SourceIdForRuntime(m_activeRuntime));
-            pump(300);
-            note("PICK_PATH tree-select "+roiRef);
+            auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+            const auto findRoiItem=[&](const QString& ref)->QTreeWidgetItem*{
+                if(!tree)return nullptr;
+                const auto source=SourceIdForRuntime(m_activeRuntime);
+                QTreeWidgetItemIterator it(tree);
+                while(*it){
+                    auto* item=*it++;
+                    const auto node=item->data(0,Qt::UserRole).toJsonObject();
+                    if(node[QStringLiteral("kind")].toString()!=QStringLiteral("roi"))continue;
+                    if(node[QStringLiteral("ref")].toString()!=ref)continue;
+                    const auto nodeSource=node[QStringLiteral("sourceDatasetId")].toString();
+                    if(!source.isEmpty()&&!nodeSource.isEmpty()&&nodeSource!=source)continue;
+                    return item;
+                }
+                return nullptr;
+            };
+            QTreeWidgetItem* treeItem=nullptr;
+            for(int attempt=0;attempt<8&&!treeItem;++attempt){
+                RefreshObjects();
+                pump(600);
+                treeItem=findRoiItem(roiRef);
+            }
+            note(QString("TREE_ITEM found=%1 ref=%2").arg(treeItem?1:0).arg(roiRef));
+            bool treeClicked=false;
+            if(!treeItem){
+                note("TREE_DUMP "+GetObjectTreeDump().left(3000));
+            }else{
+                for(auto* parent=treeItem->parent();parent;parent=parent->parent())parent->setExpanded(true);
+                tree->scrollToItem(treeItem);
+                pump(200);
+                const auto itemRect=tree->visualItemRect(treeItem);
+                note(QString("TREE_RECT empty=%1 x=%2 y=%3 w=%4 h=%5").arg(itemRect.isEmpty()?1:0)
+                    .arg(itemRect.x()).arg(itemRect.y()).arg(itemRect.width()).arg(itemRect.height()));
+                if(!itemRect.isEmpty()){
+                    QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,itemRect.center());
+                    pump(400);
+                    treeClicked=true;
+                }
+            }
+            int selectedByTree=m_objects?m_objects->GetSelectionContext().count:0;
+            // 点击未被 Qt 送达（后台窗口/树被折叠等 harness 原因）时，用同一选择 API 兜底；
+            // 兜底只作 harness 未覆盖登记，不作为真实点击的验收证据。
+            bool selectionFallback=false;
+            if(treeItem&&selectedByTree<1){
+                m_objects->ApplyExternalSelection(QJsonArray{roiRef},QStringLiteral("roi:")+roiRef,SourceIdForRuntime(m_activeRuntime));
+                pump(300);
+                selectedByTree=m_objects->GetSelectionContext().count;
+                selectionFallback=true;
+            }
+            note(QString("PICK_PATH tree-select mode=click ref=%1 clicked=%2 item=%3 selected=%4 fallback=%5")
+                .arg(roiRef).arg(treeClicked?1:0).arg(treeItem?1:0).arg(selectedByTree)
+                .arg(selectionFallback?1:0));
             auto* targetEdit=findChild<QAbstractButton*>(QStringLiteral("roi-target-edit"));
             const bool targetVisible=targetEdit&&targetEdit->isVisible()&&targetEdit->isEnabled();
             note(QString("TARGET_EDIT found=%1 visible=%2 enabled=%3").arg(targetEdit?1:0)
