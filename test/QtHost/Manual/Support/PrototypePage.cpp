@@ -2448,6 +2448,8 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
 }
 void PrototypePage::SetModesValueIgnoringEnabled(const ProtoField& field, FieldWidgets& widgets, const QJsonValue& value)
 {
+    // 仅 surface-source/surface-components 使用；历史 Seeded 仅只读显示 checked，
+    // 不调用 setEnabled，用户 L3-3 未裁决前不能手工选择 Seeded。
     if (!widgets.modes) return;
     const auto target = (value.isNull() || value.isUndefined()) ? field.emptyValue : value.toString();
     if (!target.isEmpty()) {
@@ -7012,8 +7014,11 @@ void PrototypePage::ReloadFromPanel()
             if (value.isUndefined() || value.isNull()) continue;
             for (auto& widgets : m_fields) {
                 if (widgets.fieldId != field.id) continue;
-                // 历史切回当前时字段可能仍处于禁用态；modes 必须绕过 isEnabled 恢复选中。
-                if (field.type == "modes") SetModesValueIgnoringEnabled(field, widgets, value);
+                // 仅两个表面结果字段在历史切回当前时绕过 isEnabled；其他 modes 不豁免。
+                if (field.type == "modes"
+                    && (field.id == QLatin1String("surface-source")
+                        || field.id == QLatin1String("surface-components")))
+                    SetModesValueIgnoringEnabled(field, widgets, value);
                 else SetFieldValue(field, widgets, value);
                 m_values.insert(field.id, value);
                 break;
@@ -7832,6 +7837,9 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
     for (auto& candidate : m_fields)
         if (candidate.fieldId == fieldId) { widgets = &candidate; break; }
     if (!widgets) return false;
+    // 仅两个表面结果字段在历史恢复时允许 disabled modes 赋值；其余 modes 保持原语义。
+    const bool surfaceModesProjection = fieldId == QLatin1String("surface-source")
+        || fieldId == QLatin1String("surface-components");
     std::vector<std::unique_ptr<QSignalBlocker>> blockers;
     if (widgets->text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->text));
     if (widgets->aux) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->aux));
@@ -7849,13 +7857,14 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
         if (widgets->combo) widgets->combo->setCurrentIndex(0);
         for (auto* edit : widgets->vector) edit->clear();
         if (widgets->matrix) widgets->matrix->clear();
-        if (field->type == "modes") SetModesValueIgnoringEnabled(*field, *widgets, value);
+        if (field->type == "modes" && surfaceModesProjection) SetModesValueIgnoringEnabled(*field, *widgets, value);
+        else if (field->type == "modes") SetFieldValue(*field, *widgets, value);
         m_values.insert(fieldId, QJsonValue());
         UpdateConditions();
         UpdateFooterState();
         return true;
     }
-    if (field->type == "modes") SetModesValueIgnoringEnabled(*field, *widgets, value);
+    if (field->type == "modes" && surfaceModesProjection) SetModesValueIgnoringEnabled(*field, *widgets, value);
     else SetFieldValue(*field, *widgets, value);
     m_values.insert(fieldId, value);
     // 只读投影可能改变 components 条件字段（seed/pick）与 Run 可用性，立即重算，避免滞后。
