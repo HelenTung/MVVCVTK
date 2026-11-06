@@ -1381,9 +1381,28 @@ QJsonArray ObjectBrowser::SelectedObjectNodes() const
         if (item) append(item->data(0, Qt::UserRole).toJsonObject());
     return selected;
 }
+QJsonArray ObjectBrowser::SelectedCropNodes() const
+{
+    QJsonArray selected;
+    for (const auto value : SelectedObjectNodes()) {
+        const auto node = value.toObject();
+        // 权威分类：BuildSourceRoots 已写入 parentKey；module/producer/id 为旧单根兜底。
+        const auto parentKey = node["parentKey"].toString();
+        const auto module = node["module"].toString();
+        const auto producer = node["producer"].toString().toLower();
+        const auto id = node["id"].toString();
+        const bool crop = parentKey == QStringLiteral("crop")
+            || module.compare(QStringLiteral("Crop"), Qt::CaseInsensitive) == 0
+            || producer.contains(QStringLiteral("crop"))
+            || id.startsWith(QStringLiteral("crop"));
+        if (crop) selected.append(node);
+    }
+    return selected;
+}
 void ObjectBrowser::UpdateSelectionSummary()
 {
     const auto roiSelected = SelectedRoiNodes();
+    const auto cropSelected = SelectedCropNodes();
     const auto objects = SelectedObjectNodes();
     const auto isObjectNode = [](const QJsonObject& node) {
         const auto kind = node["kind"].toString();
@@ -1427,7 +1446,9 @@ void ObjectBrowser::UpdateSelectionSummary()
     if (m_selectionFooter)
         m_selectionFooter->setText(QStringLiteral("已选 %1 项").arg(context.count));
     // 冻结契约：onSelection 仍只发 ROI 叶；通用选择只走 onSelectionContextChanged。
+    // 裁切投影走独立回调，避免把 ROI 引用写进裁切页，反之亦然。
     if (onSelection) onSelection(roiSelected);
+    if (onCropSelection) onCropSelection(cropSelected);
     if (onSelectionContextChanged) onSelectionContextChanged(context);
 }
 ObjectSelectionContext ObjectBrowser::GetSelectionContext() const

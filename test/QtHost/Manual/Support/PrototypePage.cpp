@@ -34,6 +34,7 @@
 #include <QSettings>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -997,12 +998,20 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             auto objectName = option.first;
             objectName.replace(':', '-');
             tool->setObjectName(QStringLiteral("roi-mode-") + objectName);
-            tool->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            // 固定 3 列且面板 384：允许按钮收缩到列宽，长标签右侧省略并保留完整 tooltip。
+            tool->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            tool->setMinimumSize(0, 0);
             tool->setCheckable(true);
-            tool->setText(option.second);
+            // 预留 ✓ 选中前缀的宽度，避免选中后把省略文本再截断。
+            const int cellWidth = std::max(32, 354 / columns - 34);
+            const auto display = tool->fontMetrics().elidedText(
+                option.second, Qt::ElideRight, cellWidth);
+            tool->setText(display);
+            tool->setToolTip(option.second);
             tool->setProperty("uiMode", true);
             tool->setProperty("fieldValue", option.first);
             tool->setProperty("plainLabel", option.second);
+            tool->setProperty("displayLabel", display);
             group->addButton(tool);
             grid->addWidget(tool, position / columns, position % columns);
             ++position;
@@ -1428,7 +1437,26 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     button->hide();
                 }
                 button->setCheckable(true);
-                button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+                if (fixedColumns) {
+                    // 固定 384 面板：网格项必须可收缩，禁止文本最小宽把内容撑出视口。
+                    // 文本按 3/5/6 等分列宽做右侧省略，完整标签放 tooltip。
+                    button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+                    button->setMinimumSize(0, 0);
+                    button->setToolTip(label);
+                    if (!label.contains('\n')) {
+                        if (auto* tool = qobject_cast<QToolButton*>(button)) {
+                            const int reserve = field.checkMark ? 34 : 20;
+                            const int cellWidth = std::max(32,
+                                354 / std::max(1, columns) - reserve);
+                            const auto display = tool->fontMetrics().elidedText(
+                                label, Qt::ElideRight, cellWidth);
+                            tool->setText(display);
+                            tool->setProperty("displayLabel", display);
+                        }
+                    }
+                } else {
+                    button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+                }
                 button->setProperty("fieldValue", field.options[index].first);
                 if (field.disabledOptions.contains(field.options[index].first)) {
                     // 保留可见入口但不可选；原因放 tooltip，避免静默按小端读取。
@@ -1439,10 +1467,13 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 // 原型模式/运算按钮用“✓”标出当前选中项；勾选框自身已有指示器。
                 if (field.checkMark && !field.checkStyle) {
                     const auto plain = label;
-                    const auto refreshMark = [button, plain](bool checked) {
+                    const auto display = button->property("displayLabel").toString();
+                    const auto shown = display.isEmpty() ? plain : display;
+                    const auto refreshMark = [button, plain, shown](bool checked) {
                         auto* tool = qobject_cast<QToolButton*>(button);
                         if (!tool || plain.contains('\n')) return;
-                        tool->setText(checked ? QStringLiteral("✓") + plain : plain);
+                        tool->setText(checked ? QStringLiteral("✓") + shown : shown);
+                        tool->setToolTip(plain);
                     };
                     connect(button, &QAbstractButton::toggled, this, refreshMark);
                     refreshMark(button->isChecked());
@@ -1564,6 +1595,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             }
         } else if (field.type == "vector") {
             auto* holder = new QWidget(row);
+            holder->setMinimumWidth(0);
             auto* grid = new QGridLayout(holder);
             grid->setContentsMargins(0, 0, 0, 0);
             grid->setSpacing(4);
@@ -1577,8 +1609,15 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 edit->setObjectName(field.id + "-" + QString::number(index));
                 edit->setText(field.values.value(index));
                 edit->setPlaceholderText(field.placeholder);
-                // 窄面板下允许输入框收缩，避免把整页撑宽。
+                // 固定 384 面板：三个分量等分列宽，输入框允许收缩到 0；
+                // 完整值放 tooltip，避免长数值把 X/Y/Z 行撑出视口。
                 edit->setMinimumWidth(0);
+                edit->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+                edit->setToolTip(edit->text());
+                grid->setColumnStretch(index, 1);
+                connect(edit, &QLineEdit::textChanged, this, [edit](const QString& text) {
+                    edit->setToolTip(text);
+                });
                 grid->addWidget(axis, 0, index);
                 grid->addWidget(edit, 1, index);
                 out.vector.append(edit);
@@ -2206,9 +2245,9 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         for (int index = 0; index < widgets.vector.size(); ++index) {
             widgets.vector[index]->setText(values.at(index).isDouble()
                 ? FormatFieldNumber(values[index].toDouble(), field.isIntegerValue) : values.at(index).toString());
-            // 数值完整显示：按当前文本给最小宽度并按需提示全值。
+            // 固定 384 面板：向量输入不按文本最小宽撑开；完整值放 tooltip。
             const auto text = widgets.vector[index]->text();
-            widgets.vector[index]->setMinimumWidth(qMin(140, widgets.vector[index]->fontMetrics().horizontalAdvance(text) + 18));
+            widgets.vector[index]->setMinimumWidth(0);
             widgets.vector[index]->setToolTip(text);
         }
         return;
@@ -2406,11 +2445,14 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         m_dirtyFields.insert(id);
     };
     if (widgets.text) connect(widgets.text, &QLineEdit::textEdited, this, edited);
-    // 数值/文本完整显示：宽度随内容增长，封顶避免撑破窄面板；悬停给出全值。
-    if (widgets.text) connect(widgets.text, &QLineEdit::textChanged, this, [edit = widgets.text](const QString& text) {
-        edit->setMinimumWidth(qMin(240, edit->fontMetrics().horizontalAdvance(text) + 20));
-        edit->setToolTip(text);
-    });
+    // 数值/文本完整显示：普通字段宽度随内容增长并封顶；只读引用/横排字段不按文本
+    // 撑最小宽（固定 384 内必须可收缩），完整值只放 tooltip。
+    if (widgets.text) connect(widgets.text, &QLineEdit::textChanged, this,
+        [edit = widgets.text, noMinWidth = field.readOnly || field.inlineLabel](const QString& text) {
+            edit->setMinimumWidth(noMinWidth ? 0
+                : qMin(240, edit->fontMetrics().horizontalAdvance(text) + 20));
+            edit->setToolTip(text);
+        });
     if (widgets.aux) connect(widgets.aux, &QLineEdit::textEdited, this, edited);
     for (auto* edit : widgets.vector) connect(edit, &QLineEdit::textEdited, this, edited);
     // 统一写路径：文本/滑杆/层号都汇到 CommitField，这里只做信号适配。
@@ -3279,10 +3321,17 @@ void PrototypePage::ApplyRoiTier()
             }
             RelayoutRoiModeGrid();
             if (m_roiModeGridHolder && m_roiModeGrid) {
-                // 原型固定 3 列；不再按视口宽度计算流式行高。
+                // 原型固定 3 列；把网格撑宽上限锁到滚动视口，防止内容把页面顶出 384。
+                const int available = m_scroll && m_scroll->viewport()
+                    ? m_scroll->viewport()->width() : 0;
+                if (available > 0)
+                    m_roiModeGridHolder->setMaximumWidth(std::max(80, available - 10));
                 m_roiModeGrid->activate();
                 m_roiModeGridHolder->updateGeometry();
             }
+            // 隐藏横向滚动条仍可能保留偏移（ensureWidgetVisible 会改 value），强制归零。
+            if (m_scroll && m_scroll->horizontalScrollBar())
+                m_scroll->horizontalScrollBar()->setValue(0);
             continue;
         }
         if (!m_roiModeButtons.isEmpty()
@@ -5829,9 +5878,12 @@ void PrototypePage::RefreshRoiModeGrid()
         if (!button) continue;
         const bool active = RoiGridOptionActive(it.key());
         const auto plain = button->property("plainLabel").toString();
+        const auto display = button->property("displayLabel").toString();
+        const auto shown = display.isEmpty() ? plain : display;
         const QSignalBlocker blocker(button);
         button->setChecked(active);
-        button->setText(active ? QStringLiteral("✓") + plain : plain);
+        button->setText(active ? QStringLiteral("✓") + shown : shown);
+        button->setToolTip(plain);
     }
 }
 void PrototypePage::RelayoutRoiModeGrid()
@@ -6620,6 +6672,9 @@ void PrototypePage::ScrollToField(const QString& fieldId)
             if (!m_scroll || !row) return;
             if (m_body && m_body->layout()) m_body->layout()->activate();
             m_scroll->ensureWidgetVisible(row, 0, 8);
+            // ensureWidgetVisible 可能在隐藏横向滚动条上留下偏移；归零保证左标签不被裁。
+            if (m_scroll->horizontalScrollBar())
+                m_scroll->horizontalScrollBar()->setValue(0);
         });
         return;
     }

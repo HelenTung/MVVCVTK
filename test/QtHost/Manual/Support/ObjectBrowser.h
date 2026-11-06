@@ -44,6 +44,9 @@ public:
     std::function<void(const QString&,const QString&)> onReport;
     // 树选中投影：只传当前选中的对象节点（分组/批次展开为成员），不写业务状态。
     std::function<void(const QJsonArray&)> onSelection;
+    // 裁切页投影：只传权威裁切类节点（parentKey/module/producer/id 判类），
+    // 与 ROI 叶分流；ROI 等异类选中不得写入裁切引用/编辑目标。
+    std::function<void(const QJsonArray&)> onCropSelection;
     // 通用选择上下文：ROI 与非 ROI 对象都投影；冻结的 onSelection 仍只发 ROI 叶。
     std::function<void(const ObjectSelectionContext&)> onSelectionContextChanged;
     ObjectSelectionContext GetSelectionContext() const;
@@ -86,6 +89,7 @@ private:
     void UpdateSelectionSummary();
     QJsonArray SelectedRoiNodes() const;
     QJsonArray SelectedObjectNodes() const;
+    QJsonArray SelectedCropNodes() const;
     bool CheckboxHit(QTreeWidgetItem* item, const QPoint& viewportPos) const;
     // 每源根投影：legacyRoot 复用既有叶/组构造，只做来源归属与八类父节点归位。
     QJsonArray BuildSourceRoots(const QJsonObject& legacyRoot, const QJsonArray& sources,

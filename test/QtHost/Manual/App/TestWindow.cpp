@@ -37,6 +37,7 @@
 #include <QAbstractButton>
 #include <QAbstractScrollArea>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QComboBox>
@@ -1237,26 +1238,35 @@ void TestWindow::BuildSceneDock()
     // 场景树选中只投影到参数栏顶部/编辑目标，不写对象身份、不自动切动作页。
     m_objects->onSelection=[this](const QJsonArray& selected){
         auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
-        auto* cropPage=dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
         if(!roiPage)return;
         // 冻结语义仍是“单 ROI 名称/引用、多选计数”；但停车数据源的选中不能写进
         // 活动源参数栏，避免把另一个数据集的编辑目标显示成当前目标。
         const auto activeSource=SourceIdForRuntime(m_activeRuntime);
         for(const auto value:selected){
             const auto source=value.toObject()["sourceDatasetId"].toString();
-            if(!source.isEmpty() && source!=activeSource){
-                roiPage->SetRoiSelection(QString(),QString(),0);
-                if(cropPage)cropPage->SetCropSelection(QString(),QString(),0);
-                return;
-            }
+            if(!source.isEmpty() && source!=activeSource){roiPage->SetRoiSelection(QString(),QString(),0);return;}
         }
         if(selected.size()==1){
             const auto node=selected.at(0).toObject();
             roiPage->SetRoiSelection(node["title"].toString(),node["ref"].toString(),1);
-            if(cropPage)cropPage->SetCropSelection(node["title"].toString(),node["ref"].toString(),1);
         }else{
             roiPage->SetRoiSelection(QString(),QString(),selected.size());
-            if(cropPage)cropPage->SetCropSelection(QString(),QString(),selected.size());
+        }
+    };
+    // 裁切页只接收裁切类叶的权威选择；ROI/体数据等异类节点不得写入裁切引用。
+    m_objects->onCropSelection=[this](const QJsonArray& selected){
+        auto* cropPage=dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
+        if(!cropPage)return;
+        const auto activeSource=SourceIdForRuntime(m_activeRuntime);
+        for(const auto value:selected){
+            const auto source=value.toObject()["sourceDatasetId"].toString();
+            if(!source.isEmpty() && source!=activeSource){cropPage->SetCropSelection(QString(),QString(),0);return;}
+        }
+        if(selected.size()==1){
+            const auto node=selected.at(0).toObject();
+            cropPage->SetCropSelection(node["title"].toString(),node["ref"].toString(),1);
+        }else{
+            cropPage->SetCropSelection(QString(),QString(),selected.size());
         }
     };
     // 通用选择上下文与模块结果目录双向镜像；只改选中，不触发任何业务动作。
@@ -5315,6 +5325,25 @@ bool TestWindow::ApplyState(const QString& state)
             InvokePageAction("roi", "roi-save");
             QTimer::singleShot(4000,this,[this]{m_stateReady=true;});
         });
+        return true;
+    }
+    // 90 矩阵错误态：真实 RoundedRectangle 字段 + 真实 16 格校验，不伪造控件。
+    if(state=="roi-matrix-invalid"){
+        ShowPage("roi");
+        const auto click=[this](const char* name){
+            if(auto* button=findChild<QAbstractButton*>(QString::fromLatin1(name))){button->click();return true;}
+            return false;
+        };
+        click("roi-tier-intermediate");
+        click("roi-task-create");
+        click("roi-shape-RoundedRectangle");
+        for(int index=0;index<20;++index){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}
+        auto* page=ActivePage();
+        if(!page)return false;
+        page->SetFieldText("roi-plane-to-source",
+            QStringLiteral("1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 2"));
+        if(auto* toggle=page->findChild<QToolButton*>("roi-plane-to-source-toggle"))toggle->setChecked(true);
+        page->ScrollToField("roi-plane-to-source");
         return true;
     }
     // ROI 取证：形状/页签/数据范围/全数据保存与单形状保存，全部走现有控件与提交链。
@@ -11347,6 +11376,8 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
         if (auto* page = ActivePage()) page->ScrollToField(field);
         pump(450);
         shot("params_" + name);
+        if (name == QStringLiteral("Box") || name == QStringLiteral("RoundedRectangle"))
+            DumpParamsGeometry(QStringLiteral("shape_") + name);
     };
     const auto familyShot = [&](const QString& tier, const QString& family, const QString& modeField,
         const QString& mode, const QString& field, const QString& name) {
@@ -11408,6 +11439,7 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
             SourceIdForRuntime(m_activeRuntime));
     pump(600);
     shot("params_Box_top");
+    DumpParamsGeometry(QStringLiteral("box_top"));
     shapeShot("basic", "Box", "roi-size", "Box");
     shapeShot("basic", "Sphere", "roi-radius", "Sphere");
     shapeShot("basic", "EllipticCylinder", "roi-size", "EllipticCylinder");
@@ -11426,6 +11458,7 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     if (auto* page = ActivePage()) page->ScrollToField("roi-grow-use-vg");
     pump(450);
     shot("params_grow_Adaptive_vg");
+    DumpParamsGeometry(QStringLiteral("grow_Adaptive_vg"));
     // 裂纹参数行较多；滚到“运算类型”让裂纹选中按钮与操作数/种子/邻接同框。
     familyShot("expert", "crack", QString(), QString(), "roi-family", "crack");
     // 半空间选为形态学输入：运算类型只剩适用项。
@@ -11495,7 +11528,58 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
             SourceIdForRuntime(m_activeRuntime));
     pump(600);
     shot("params_77_selected");
+    DumpParamsGeometry(QStringLiteral("selected_77"));
     std::cout << "ROI_PARAM_SHOTS_DONE" << '\n';
+}
+void TestWindow::DumpParamsGeometry(const QString& tag)
+{
+    auto* page = ActivePage();
+    if (!page) { std::cout << "PARAMS_GEOM tag=" << tag.toStdString() << " page=0" << '\n'; return; }
+    auto* area = page->findChild<QScrollArea*>();
+    if (!area || !area->viewport()) {
+        std::cout << "PARAMS_GEOM tag=" << tag.toStdString() << " scrollarea=0" << '\n';
+        return;
+    }
+    auto* viewport = area->viewport();
+    auto* bar = area->horizontalScrollBar();
+    std::cout << "PARAMS_GEOM tag=" << tag.toStdString()
+              << " viewport_w=" << viewport->width()
+              << " hmin=" << bar->minimum() << " hmax=" << bar->maximum()
+              << " hval=" << bar->value() << '\n';
+    const auto dump = [&](const char* kind, QWidget* widget) {
+        if (!widget) return;
+        const QPoint origin = widget->mapTo(viewport, QPoint(0, 0));
+        const int right = origin.x() + widget->width();
+        const bool visible = widget->isVisible();
+        const bool fully = visible && origin.x() >= 0 && right <= viewport->width();
+        std::cout << "PARAMS_RECT kind=" << kind
+                  << " name=" << widget->objectName().toStdString()
+                  << " x=" << origin.x() << " y=" << origin.y()
+                  << " w=" << widget->width() << " h=" << widget->height()
+                  << " right=" << right << " visible=" << (visible ? 1 : 0)
+                  << " fully=" << (fully ? 1 : 0);
+        if (auto* edit = qobject_cast<QLineEdit*>(widget))
+            std::cout << " text=\"" << edit->text().toStdString() << "\"";
+        else if (auto* button = qobject_cast<QAbstractButton*>(widget))
+            std::cout << " label=\"" << button->text().toStdString()
+                      << "\" tooltip=\"" << button->toolTip().toStdString() << "\"";
+        else if (auto* label = qobject_cast<QLabel*>(widget))
+            std::cout << " label=\"" << label->text().toStdString() << "\"";
+        std::cout << '\n';
+    };
+    for (auto* edit : page->findChildren<QLineEdit*>()) {
+        const auto name = edit->objectName();
+        if (name.startsWith("roi-center-") || name.startsWith("roi-size-")
+            || name.startsWith("roi-rounded-size-") || name.startsWith("roi-axis-")
+            || name.startsWith("roi-grow-seeds-") || name.startsWith("roi-plane-to-source-c"))
+            dump("input", edit);
+    }
+    for (auto* label : page->findChildren<QLabel*>())
+        if (label->isVisible() && label->objectName() == QStringLiteral("prototypeUnit"))
+            dump("axisLabel", label);
+    for (auto* button : page->findChildren<QToolButton*>())
+        if (button->isVisible() && button->objectName().startsWith(QStringLiteral("roi-mode-")))
+            dump("mode", button);
 }
 void TestWindow::RunRoiShapeResolution(const QString& outputDir)
 {

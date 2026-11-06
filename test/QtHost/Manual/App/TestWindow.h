@@ -148,6 +148,8 @@ public:
     void RunRoiTierModeShots(const QString& outputDir);
     // 测试钩子：每个创建/运算模式连同参数区一起入镜（等直方图就绪后截图）。
     void RunRoiParamsShots(const QString& outputDir);
+    // 测试钩子：输出参数页真实 QScrollArea/控件矩形与横向滚动范围，供溢出验收。
+    void DumpParamsGeometry(const QString& tag);
     // 测试钩子：核实对象适用性只按当前任务/运算输入解析，且档位不改写编辑目标形状。
     void RunRoiShapeResolution(const QString& outputDir);
     // 测试钩子：统一联动探针（控件→Host→关联控件）。
