@@ -2,6 +2,7 @@
 #include "MeshPayloadBuilder.h"
 #include <iostream>
 #include <exception>
+#include <atomic>
 #include <thread>
 #include <chrono>
 #include <Psapi.h>
@@ -126,7 +127,7 @@ int main(int argc,char** argv)
         }
         auto mesh=std::make_shared<const SurfaceMeshPayload>(std::move(vertices),std::move(faces));
         storage.Finish();std::weak_ptr<const SurfaceMeshPayload> weak=mesh;
-        unsigned totalBuildChecks=0;
+        std::atomic<unsigned> totalBuildChecks{0};
         auto source=Source::Build(mesh,[&]{++totalBuildChecks;return false;});mesh.reset();
         Require(source->GetIs32BitIndex(),"display permutation and reverse lookup retain 32-bit indices when sufficient");
         Require(!weak.expired()&&source->GetBatchCount()==batches,"source shares formal owner and complete batch directory");
@@ -155,10 +156,10 @@ int main(int argc,char** argv)
         Require(cancelled,"cancelled read cannot publish a partial batch");
         unsigned partialCalls=0;cancelled=false;try{source->Read(selected,[&]{return ++partialCalls>6;});}catch(const std::runtime_error&){cancelled=true;}
         Require(cancelled&&partialCalls>6,"cancellation during batch preparation discards partial VTK objects");
-        unsigned calls=0;cancelled=false;try{Source::Build(weak.lock(),[&]{return ++calls>5;});}catch(const std::runtime_error&){cancelled=true;}
+        std::atomic<unsigned> calls{0};cancelled=false;try{Source::Build(weak.lock(),[&]{return ++calls>5;});}catch(const std::runtime_error&){cancelled=true;}
         Require(cancelled&&calls>5,"index construction checks cancellation while reading faces");
-        calls=0;cancelled=false;try{Source::Build(weak.lock(),[&]{return ++calls>totalBuildChecks-2;});}catch(const std::runtime_error&){cancelled=true;}
-        Require(cancelled&&calls>totalBuildChecks-2,"late spatial-index cancellation refuses candidate publication");
+        calls.store(0);cancelled=false;try{Source::Build(weak.lock(),[&]{return ++calls>totalBuildChecks.load()-2;});}catch(const std::runtime_error&){cancelled=true;}
+        Require(cancelled&&calls.load()>totalBuildChecks.load()-2,"late spatial-index cancellation refuses candidate publication");
         calls=0;cancelled=false;try{source->Find(Box(-1,2000),batches,0,UINT64_MAX,[&]{return ++calls>5;});}catch(const std::runtime_error&){cancelled=true;}
         Require(cancelled&&calls>5,"large visibility queries observe cancellation");
         const auto queue=std::make_shared<FeatureInternal::ReadTaskQueue>();
