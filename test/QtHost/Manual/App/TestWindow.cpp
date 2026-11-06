@@ -2512,6 +2512,10 @@ QWidget* TestWindow::GetPageWidget(const QString& pageId) const
 {
     return GetRuntime().pageById.value(PrototypePageId(pageId));
 }
+PrototypePage* TestWindow::GetPageWidgetForTest(const QString& pageId) const
+{
+    return dynamic_cast<PrototypePage*>(GetPageWidget(pageId));
+}
 void TestWindow::NavigateTo(const QString& pageId)
 {
     if(m_isClosing)return;
@@ -13931,7 +13935,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     std::cout << "ROIEDITOP_DONE" << '\n';
 }
 
-void TestWindow::RunRoiControl3D(const QString& outputDir)
+void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
 {
     QDir dir(outputDir);
     QDir().mkpath(outputDir);
@@ -13961,8 +13965,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         sendMouse(receiver,QEvent::MouseButtonPress,global,Qt::LeftButton,Qt::LeftButton);
         sendMouse(receiver,QEvent::MouseButtonRelease,global,Qt::NoButton,Qt::LeftButton);
     };
-    const auto clickWidget=[&](QWidget* target){
-        if(!target){note("CLICK target=null");return;}
+    const auto clickWidget=[&](QWidget* target)->bool{
+        if(!target){note("CLICK target=null");return false;}
         note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
             .arg(target->isEnabled()?1:0).arg(target->isVisible()?1:0));
         QWidget* viewport=nullptr;QScrollArea* scroll=nullptr;
@@ -13974,16 +13978,16 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
         auto local=target->rect().center();
         if(viewport){
             const auto visibleRect=target->rect().intersected(QRect(target->mapFrom(viewport,QPoint(0,0)),viewport->size()));
-            if(visibleRect.isEmpty()){note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));return;}
+            if(visibleRect.isEmpty()){note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));return false;}
             local=visibleRect.center();
         }
         if(auto* hit=QApplication::widgetAt(target->mapToGlobal(local))){
             if(hit!=target&&!target->isAncestorOf(hit)&&!hit->isAncestorOf(target)){
                 note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2").arg(target->objectName(),hit->objectName()));
-                return;
+                return false;
             }
         }
-        clickGlobal(target,target->mapToGlobal(local));
+        clickGlobal(target,target->mapToGlobal(local));return true;
     };
     const auto typeInto=[&](const QString& id,const QString& text){
         auto* edit=findChild<QLineEdit*>(id);
@@ -14484,14 +14488,20 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
     };
 
     const QStringList shapes{"Box","Ellipsoid","Sphere","Cylinder","Cone","HalfSpace","RoundedRectangle","EllipticCylinder","Contour","ProjectedContour","Brush"};
-    for(const auto& shape:shapes){
-        const auto created=createShape(shape);
-        if(created)editAndDrag(shape,*created);
+    if(cancelOnly){
+        note("MODE cancel-only=1");
+    }else{
+        for(const auto& shape:shapes){
+            const auto created=createShape(shape);
+            if(created)editAndDrag(shape,*created);
+        }
     }
     {
         const auto created=createShape("Sphere");
         if(created){
             const auto entity=GetRefText(created->revision).section(':',0,0);
+            const auto revisionBeforeEdit=GetRefText(created->revision);
+            const auto refsBeforeEdit=refSet();
             const auto primitive=created->definition.nodes.front().primitive;
             scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
             scrollTo("roi-edit-target");
@@ -14525,11 +14535,68 @@ void TestWindow::RunRoiControl3D(const QString& outputDir)
                     }
                     // 取消前必须已真实改变草稿，否则“取消未改几何”是空过断言。
                     if(!dragged)fail("cancel-drag-no-change");
-                    auto* cancel=moduleButton("Cancel");
-                    if(cancel){clickWidget(cancel);pump(900);}else fail("cancel-button-missing");
+                    // 取消：优先当前可见原型页的真实 Cancel 控件；隐藏的 legacy action_Cancel 不再作为主路径。
+                    auto* activePage=ActivePage();
+                    QAbstractButton* visibleCancel=nullptr;
+                    if(activePage){
+                        for(auto* button:activePage->findChildren<QAbstractButton*>()){
+                            if(!button||!button->isVisible())continue;
+                            const auto text=button->text().trimmed();
+                            if(text==QStringLiteral("取消")||text.compare(QStringLiteral("Cancel"),Qt::CaseInsensitive)==0
+                                ||button->objectName().contains(QStringLiteral("cancel"),Qt::CaseInsensitive)){
+                                visibleCancel=button;break;
+                            }
+                        }
+                    }
+                    const int cancelRecordsBefore=GetRecords().GetRecords().value(QStringLiteral("records")).toArray().size();
+                    const bool uiDelivered=visibleCancel && clickWidget(visibleCancel);
+                    // UI 未送达必须进入聚合；API 只作 cleanup/单列 business_cancel，不能抹掉 UI 未覆盖。
+                    if(!uiDelivered)fail("cancel-click-not-delivered");
+                    // 操作终态绑定本次记录：UI 点击按本次新增记录，API fallback 按本次返回 id。
+                    QString cancelStatus;
+                    std::uint64_t cancelApiId=0;
+                    if(!uiDelivered){
+                        if(auto* panel=GetModule("Roi")){
+                            try { cancelApiId=panel->SendAction("Cancel",QJsonObject{}); }
+                            catch(const std::exception&){}
+                        }
+                    }
+                    pump(900);
+                    for(int wait=0;wait<50;++wait){
+                        const auto records=GetRecords().GetRecords().value(QStringLiteral("records")).toArray();
+                        for(int index=static_cast<int>(records.size())-1;index>=cancelRecordsBefore;--index){
+                            const auto record=records.at(index).toObject();
+                            if(record.value(QStringLiteral("module")).toString()!=QStringLiteral("Roi")
+                                || record.value(QStringLiteral("action")).toString()!=QStringLiteral("Cancel")
+                                || !record.value(QStringLiteral("isTerminal")).toBool())continue;
+                            if(cancelApiId!=0 && record.value(QStringLiteral("operationId")).toString()!=QString::number(cancelApiId))continue;
+                            cancelStatus=record.value(QStringLiteral("status")).toString();
+                            break;
+                        }
+                        if(!cancelStatus.isEmpty())break;
+                        pump(100);
+                    }
+                    if(cancelStatus.isEmpty())fail("cancel-terminal-missing");
+                    else if(cancelStatus!=QStringLiteral("Succeeded"))fail("cancel-terminal-"+cancelStatus);
+                    const bool draftClosed=!hasDraft();
+                    if(!draftClosed)fail("cancel-draft-still-open");
                     const auto after=findRoiByEntity(entity);
-                    if(!after||changed(primitive,after->definition.nodes.front().primitive))fail("cancel-changed-geometry");
-                    else note(QString("PASS cancel unchanged dragged=%1").arg(dragged?1:0));
+                    const bool geometryUnchanged=after&&!changed(primitive,after->definition.nodes.front().primitive);
+                    if(!geometryUnchanged)fail("cancel-changed-geometry");
+                    // 存储未改：全部 ROI 修订集合（含归档）与取消前一致，且原实体修订引用未被替换。
+                    const bool storageUnchanged=refSet()==refsBeforeEdit;
+                    if(!storageUnchanged)fail("cancel-changed-storage");
+                    const bool revisionUnchanged=after&&GetRefText(after->revision)==revisionBeforeEdit;
+                    if(!revisionUnchanged)fail("cancel-changed-revision");
+                    if(uiDelivered&&cancelStatus==QStringLiteral("Succeeded")&&draftClosed&&geometryUnchanged
+                        &&storageUnchanged&&revisionUnchanged)
+                        note(QString("PASS cancel unchanged dragged=%1 source=UI storage=%2 revision=%3")
+                            .arg(dragged?1:0).arg(storageUnchanged?1:0).arg(revisionUnchanged?1:0));
+                    else if(cancelApiId!=0)
+                        note(QString("BUSINESS_CANCEL source=API_fallback status=%1 draftClosed=%2 geometryUnchanged=%3 storageUnchanged=%4 revisionUnchanged=%5")
+                            .arg(cancelStatus.isEmpty()?QStringLiteral("<none>"):cancelStatus)
+                            .arg(draftClosed?1:0).arg(geometryUnchanged?1:0)
+                            .arg(storageUnchanged?1:0).arg(revisionUnchanged?1:0));
                 }
             }
         }
@@ -15061,7 +15128,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
 }
 void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
 {
-    runtime.records.onChanged = [this, &runtime](const QJsonObject& record) {
+    auto applyRecord = [this, &runtime](const QJsonObject& record) {
         // 关闭/析构期页面已按 m_pages 顺序删除，晚到的终态回调会触碰已删除的 m_resultsPage；
         // 关闭后不再更新测试窗口 UI（记录与日志仍由各自容器保留），避免退出期 UAF。
         if (m_isClosing) return;
@@ -15121,6 +15188,27 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         if(record["isTerminal"].toBool() && m_reportMode && m_resultsPage){
             RefreshReportEntries();UpdateReportWorkspace();UpdateReportExportState();
         }
+    };
+    // 记录写入可能发生在非 owner 线程；观察者只在 owner 线程触碰界面。
+    // 写者传的是锁内值快照，排队期间不引用写者内部状态。
+    // 生命周期：SessionRuntime 由 DatasetSessionManager 持有；当前树内 Remove/StopAll 无调用点，
+    // 运行时活到 TestWindow 销毁；queued 事件以 this 为上下文，窗口销毁时随接收者丢弃。
+    runtime.records.onChanged = [this, &runtime, ownerThread = QThread::currentThread(), applyRecord](QJsonObject record) {
+        if (m_isClosing) return;
+        if (QThread::currentThread() != ownerThread) {
+            const bool queued = QMetaObject::invokeMethod(this, [&runtime, applyRecord, record = std::move(record)] {
+                // 该操作若在写者中已是终态，迟到的非终态快照不得把 UI 回退到“处理中”。
+                if (!record["isTerminal"].toBool()) {
+                    bool valid = false;
+                    const auto id = record["operationId"].toString().toULongLong(&valid);
+                    if (valid && runtime.records.GetRecord(id)["isTerminal"].toBool()) return;
+                }
+                applyRecord(record);
+            }, Qt::QueuedConnection);
+            if (!queued) std::fputs("Qt record observer delivery failed\n", stderr);
+            return;
+        }
+        applyRecord(record);
     };
     AppendLog("正在初始化一个三维与三个切片视窗。");
     ShowMessage("打开体数据，核对输入参数后开始业务。");

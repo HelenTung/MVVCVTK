@@ -186,14 +186,21 @@ DataRevisionRef GetRef(const QJsonValue& value)
 QJsonObject GetDescriptor(const std::optional<ImageDescriptor>& value)
 {
     if (!value) return {{"available", false}};
+    // valueType 是加载后的内部存储类型；sourceValueType 才是源文件声明类型。
+    const auto storageBytes = static_cast<std::uint64_t>(value->dims[0]) * static_cast<std::uint64_t>(value->dims[1])
+        * static_cast<std::uint64_t>(value->dims[2]) * GetImageValueBytes(value->valueType);
     return {{"available", true}, {"datasetId", QString::fromStdString(value->metadata.identity.datasetId)},
         {"uri", QString::fromStdString(value->metadata.source.uri)},
         {"digest", QString::fromStdString(value->metadata.source.digest.value_or(""))},
         {"byteSize", QString::number(value->metadata.source.byteSize)},
+        {"sourceByteSize", QString::number(value->metadata.source.byteSize)},
+        {"storageByteSize", QString::number(storageBytes)},
         {"dataRevision", GetRefText(value->dataRevision)}, {"bindingRevision", QString::number(value->bindingRevision)},
         {"dims", GetValues(value->dims)}, {"extent", GetValues(value->extent)},
         {"spacingRAS", GetValues(value->spacing)}, {"originRAS", GetValues(value->origin)},
         {"directionRAS", GetValues(value->direction)}, {"scalarRange", GetValues(value->scalarRange)},
-        {"valueType", static_cast<int>(value->valueType)}};
+        {"valueType", static_cast<int>(value->valueType)},
+        {"sourceValueType", static_cast<int>(value->metadata.sourceValueType)},
+        {"storageValueType", static_cast<int>(value->valueType)}};
 }
 }

@@ -48,7 +48,32 @@ void QtHostPump::SetConfig(HostSessionConfig& config)
     auto* receiver = QCoreApplication::instance();
     auto* tasks=new QtOwnerTaskQueue(receiver);
     const auto post=tasks->GetPoster();
-    config.sendOwnerTask=post;
+    const auto isStopped=tasks->GetStopChecker();
+    // 契约是“回调在 owner 线程执行”。本树 sendOwnerTask 的实际消费者是
+    // VtkAppHostSession::SendOwnerStop/SendStopRetry：返回 true 表示任务已排队，
+    // Stop 重试不再重发；因此 stopped/队列销毁必须返回 false，不能改投 QMetaObject
+    // 假装已派发。仅当队列仍存活且非 stopped（典型是 SetEvent 唤醒失败）才用 owner
+    // queued meta 调用兜底；两种投递都失败则返回 false，绝不内联执行。
+    // 停止语义：stopped 只由队列析构置位（应用收尾）；正常会话 Stop 不停队列（Host
+    // 收尾仍需投递）。post 成功后在队列析构时被清空、或 post 失败→isStopped→meta
+    // 兜底与析构 Stop 的窄窗口，都属应用收尾；调用方不应在会话已停止后继续投递，
+    // 当前正常路径不会并发进入该窗口，不为窄窗口扩大产品语义。
+    config.sendOwnerTask=[receiver,post,isStopped](std::function<void()> task) {
+        if(!task)return false;
+        if(post(task))return true;
+        if(isStopped && isStopped()){
+            std::fputs("Qt owner task rejected: owner task queue stopped\n",stderr);
+            return false;
+        }
+        if(!receiver)return false;
+        std::fputs("Qt owner task queue post failed; using owner meta fallback\n",stderr);
+        const bool queued=QMetaObject::invokeMethod(receiver,[task=std::move(task)]{
+            try {task();}
+            catch (...) {std::fputs("Qt owner task failed\n",stderr);}
+        },Qt::QueuedConnection);
+        if(!queued) std::fputs("Qt owner task delivery failed\n",stderr);
+        return queued;
+    };
     const std::weak_ptr<Signal> weak = m_signal;
     m_queueUpdates = [weak,post] {
         const auto signal = weak.lock();
