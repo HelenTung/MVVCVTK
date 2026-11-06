@@ -4732,7 +4732,7 @@ void TestWindow::SeedRoiDemo(std::function<void()> done)
         const auto session=GetRuntime().runtime.GetSession();if(!session){finish();return;}
         const auto rois=session->GetRoiDescriptors();
         if(seed->step==0){
-            roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}});
+            roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""},{"isArchived",false}});
             seed->step=1;return;
         }
         if(seed->step==1){
@@ -4741,7 +4741,7 @@ void TestWindow::SeedRoiDemo(std::function<void()> done)
         }
         if(seed->step==2){
             if(rois.empty())return;
-            roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒2"},{"group","分组2"},{"description",""}});
+            roi->SendAction("Begin",{{"shape","Box"},{"name","ROI盒2"},{"group","分组2"},{"description",""},{"isArchived",false}});
             seed->step=3;return;
         }
         if(seed->step==3){
@@ -4965,18 +4965,25 @@ bool TestWindow::ApplyState(const QString& state)
         const bool removeGroup=state=="scene-roi-delete";
         auto* roi=GetModule("Roi");
         if(!roi)return false;
+        ShowPage("roi");
         m_stateReady=false;
         auto step=std::make_shared<int>(0);auto removed=std::make_shared<bool>(false);
+        auto ticks=std::make_shared<int>(0);
         auto* timer=new QTimer(this);timer->setObjectName("roiModuleSeedPoll");timer->setInterval(700);
-        connect(timer,&QTimer::timeout,this,[this,roi,timer,step,removed,removeGroup]{
+        connect(timer,&QTimer::timeout,this,[this,roi,timer,step,removed,ticks,removeGroup]{
             const auto session=GetSession();
             if(!session){timer->stop();timer->deleteLater();m_stateReady=true;return;}
             const auto rois=session->GetRoiDescriptors(true);
-            if(*step==0){roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+            // 有界失败：建组失败时不能让状态永久等待，退出码与日志都要可见。
+            if(++*ticks>90&&rois.size()<2){
+                std::cout<<"ROI_STATE_TIMEOUT ticks="<<*ticks<<'\n';
+                m_automationExitCode=1;timer->stop();timer->deleteLater();m_stateReady=true;return;
+            }
+            if(*step==0){roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI盒1"},{"group","分组1"},{"description",""},{"isArchived",false}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
             if(*step==1){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit1 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
             if(*step==2){
                 if(rois.size()<1)return;
-                roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;
+                roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI球1"},{"group","分组2"},{"description",""},{"isArchived",false}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI Begin2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;
             }
             if(*step==3){
                 double seedRadius = 15.0;
@@ -4985,15 +4992,31 @@ bool TestWindow::ApplyState(const QString& state)
                         (image->dims[1] - 1) * image->spacing[1], (image->dims[2] - 1) * image->spacing[2]});
                     seedRadius = std::max(image->spacing[0], span * 0.1);
                 }
-                roi->SendAction("SetDraft",QJsonObject{{"shape","Sphere"},{"radius",seedRadius},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"name","ROI球1"},{"group","分组2"},{"description",""}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI SetDraft2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+                roi->SendAction("SetDraft",QJsonObject{{"shape","Sphere"},{"radius",seedRadius},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"name","ROI球1"},{"group","分组2"},{"description",""},{"isArchived",false}},[step](const QString& s,const QJsonObject& r){std::cout<<"ROI SetDraft2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
             if(*step==4){roi->SendAction("Commit",QJsonObject{},[](const QString& s,const QJsonObject& r){std::cout<<"ROI Commit2 status="<<s.toStdString()<<" message="<<r["message"].toString().toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
             if(rois.size()>=2){
                 if(removeGroup && !*removed){
                     *removed=true;
-                    if(m_objects)std::cout<<"ROI DeleteGroup status="<<(m_objects->DeleteGroupByTitle("分组1")?1:0)<<'\n';
+                    const bool deleted=m_objects&&m_objects->DeleteGroupByTitle("分组1");
+                    std::cout<<"ROI DeleteGroup status="<<(deleted?1:0)<<'\n';
+                    if(!deleted)m_automationExitCode=1;
                     timer->stop();timer->deleteLater();
-                    // 等目录刷新完成后再允许截图。
-                    QTimer::singleShot(1600,this,[this]{if(auto* panel=ActivePanel())panel->Observe();RefreshObjects();m_stateReady=true;});
+                    // 等目录刷新后投影保留成员的真实选中，供 110 对照截图。
+                    QTimer::singleShot(1600,this,[this]{
+                        if(auto* panel=ActivePanel())panel->Observe();
+                        RefreshObjects();
+                        if(const auto session=GetSession()){
+                            for(const auto& descriptor:session->GetRoiDescriptors(true))
+                                if(QString::fromStdString(descriptor.metadata.name)==QStringLiteral("ROI盒1")){
+                                    const auto ref=GetRefText(descriptor.revision);
+                                    if(m_objects&&!ref.isEmpty())
+                                        m_objects->ApplyExternalSelection(QJsonArray{ref},
+                                            QStringLiteral("roi:")+ref,SourceIdForRuntime(m_activeRuntime));
+                                    break;
+                                }
+                        }
+                        m_stateReady=true;
+                    });
                     return;
                 }
                 timer->stop();timer->deleteLater();m_stateReady=true;
@@ -10964,12 +10987,12 @@ void TestWindow::RunOcclusionEvidence(const QString& outputDir)
         .arg(middle[0],0,'g',8).arg(middle[1],0,'g',8).arg(middle[2],0,'g',8));
     const auto createBox=[&](const QString& name,double fraction)->bool{
         const auto before=session->GetRoiDescriptors().size();
-        roi->SendAction("Begin",{{"shape","Box"},{"name",name},{"group","遮挡证据"},{"description",""}});
+        roi->SendAction("Begin",{{"shape","Box"},{"name",name},{"group","遮挡证据"},{"description",""},{"isArchived",false}});
         pump(700);
         const std::array<double,3> size{fraction*extent[0],fraction*extent[1],fraction*extent[2]};
         const QJsonObject patch{{"shape","Box"},{"centerMM",GetValues(middle)},{"sizeMM",GetValues(size)},
             {"selectionMode","Replace"},{"outputMode","CreateNew"},
-            {"name",name},{"group","遮挡证据"},{"description",""}};
+            {"name",name},{"group","遮挡证据"},{"description",""},{"isArchived",false}};
         // Commit 读取表单当前值；先写回表单，再提交同一几何。
         roi->SetParameterPatch("SetDraft",patch);
         roi->SendAction("SetDraft",patch);
@@ -11326,6 +11349,55 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
         pump(450);
         shot("params_" + name);
     };
+    // 79/90/101 对照状态：用真实 Host Begin/Commit 创建 ROI1/ROI2，页面只投影真实 ref。
+    auto* roiModule = GetModule("Roi");
+    const auto waitRecordTerminal = [&](std::uint64_t id) {
+        QElapsedTimer wait; wait.start();
+        while (wait.elapsed() < 60000) {
+            if (GetRuntime().records.GetRecord(id).value(QStringLiteral("isTerminal")).toBool()) return true;
+            pump(100);
+        }
+        return false;
+    };
+    const auto createRoiBox = [&](const QString& name, QString* ref) -> bool {
+        if (!roiModule || !ref) return false;
+        const auto begin = roiModule->SendAction("Begin", QJsonObject{{"shape", "Box"}, {"name", name},
+            {"group", "检测区域"}, {"description", ""}, {"isArchived", false}});
+        if (!waitRecordTerminal(begin)) return false;
+        if (GetRuntime().records.GetRecord(begin).value(QStringLiteral("status")).toString() != QStringLiteral("Succeeded"))
+            return false;
+        const auto commit = roiModule->SendAction("Commit", QJsonObject{});
+        if (!waitRecordTerminal(commit)) return false;
+        const auto session = GetSession(); if (!session) return false;
+        for (const auto& descriptor : session->GetRoiDescriptors(true))
+            if (QString::fromStdString(descriptor.metadata.name) == name) {
+                *ref = GetRefText(descriptor.revision);
+                return !ref->isEmpty();
+            }
+        return false;
+    };
+    QString roi1Ref, roi2Ref;
+    const bool roiStateReady = createRoiBox(QStringLiteral("ROI1"), &roi1Ref)
+        && createRoiBox(QStringLiteral("ROI2"), &roi2Ref);
+    std::cout << "PROTOTYPE_ROI_STATE ready=" << (roiStateReady ? 1 : 0)
+              << " roi1=" << roi1Ref.toStdString() << " roi2=" << roi2Ref.toStdString() << '\n';
+    if (!roiStateReady) m_automationExitCode = 1;
+    // 79 顶部态：显式基础/Box，ROI1 编辑目标、ROI2 输入，树选中 ROI1；不滚到字段。
+    press("roi-tier-basic");
+    press("roi-task-create");
+    press("roi-shape-Box");
+    if (auto* page = ActivePage()) {
+        if (roiStateReady) {
+            page->SetRoiSelection(QStringLiteral("ROI1"), roi1Ref, 1);
+            page->SetRoiInputs({QStringLiteral("ROI2")}, {roi2Ref});
+        }
+        page->ScrollToField(QStringLiteral("roi-selection-summary"));
+    }
+    if (m_objects && roiStateReady)
+        m_objects->ApplyExternalSelection(QJsonArray{roi1Ref}, QStringLiteral("roi:") + roi1Ref,
+            SourceIdForRuntime(m_activeRuntime));
+    pump(600);
+    shot("params_Box_top");
     shapeShot("basic", "Box", "roi-size", "Box");
     shapeShot("basic", "Sphere", "roi-radius", "Sphere");
     shapeShot("basic", "EllipticCylinder", "roi-size", "EllipticCylinder");
