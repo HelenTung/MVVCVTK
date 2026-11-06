@@ -1121,7 +1121,7 @@ ProtoPageSpec BuildRoiSpec()
     Bind(groups, "roi-shape", draft, "shape", "string");
     Bind(groups, "roi-center", draft, "centerMM", "numbers3");
     Bind(groups, "roi-size", draft, "sizeMM", "numbers3");
-    Bind(groups, "roi-radius", draft, "radius", "number");
+    Bind(groups, "roi-radius", draft, "radius", "positive");
     Bind(groups, "roi-height", draft, "height", "number");
     Bind(groups, "roi-axis", draft, "axis", "numbers3");
     Bind(groups, "roi-normal", draft, "axis", "numbers3");

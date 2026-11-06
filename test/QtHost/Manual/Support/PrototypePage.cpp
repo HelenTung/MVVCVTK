@@ -2607,6 +2607,17 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         m_dirtyFields.insert(id);
     };
     if (widgets.text) connect(widgets.text, &QLineEdit::textEdited, this, edited);
+    // ROI 半径：合法输入后立即清除本地“有限正数”错误，避免文案串到下一次合法状态。
+    if (field.id == QLatin1String("roi-radius") && widgets.text) {
+        const auto clearRadiusStatus = [this, edit = widgets.text] {
+            double value = 0.0;
+            if (ToNumber(edit->text(), value) && value > 0.0)
+                ClearRoiRadiusStatus();
+        };
+        connect(widgets.text, &QLineEdit::textEdited, this,
+            [clearRadiusStatus](const QString&) { clearRadiusStatus(); });
+        connect(widgets.text, &QLineEdit::editingFinished, this, clearRadiusStatus);
+    }
     // 数值/文本完整显示：普通字段宽度随内容增长并封顶；只读引用/横排字段不按文本
     // 撑最小宽（固定 384 内必须可收缩），完整值只放 tooltip。
     if (widgets.text) connect(widgets.text, &QLineEdit::textChanged, this,
@@ -5884,6 +5895,8 @@ void PrototypePage::SaveRoiEdit()
         try { commitDraft(); } catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
         return;
     }
+    // 表单编辑保存同样拒绝空/非有限/≤0 半径，避免回退到面板旧值。
+    if (!ValidateRoiRadius()) return;
     auto params = Collect("SetDraft", true);
     if (m_collectInvalid) return;
     if (params["direction3D"].isNull())
@@ -6250,6 +6263,8 @@ void PrototypePage::SaveRoiDraft()
             });
         return;
     }
+    // 空/非有限/≤0 的半径在本地拒绝；不能先 SetParameters 再让面板残留旧 radius 顶上。
+    if (!ValidateRoiRadius()) return;
     auto params = Collect("SetDraft", true);
     if (params["direction3D"].isNull())
         params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
@@ -6871,6 +6886,30 @@ QString PrototypePage::NextRoiResultName(const QString& base) const
         }
     }
     return base + QString::number(maximum + 1);
+}
+bool PrototypePage::ValidateRoiRadius() const
+{
+    const auto shape = m_values.value(QStringLiteral("roi-shape")).toString();
+    if (shape != QLatin1String("Sphere") && shape != QLatin1String("Cylinder")
+        && shape != QLatin1String("Cone") && shape != QLatin1String("Brush"))
+        return true;
+    for (const auto& widgets : m_fields) {
+        if (widgets.fieldId != QLatin1String("roi-radius") || !widgets.text) continue;
+        const auto raw = widgets.text->text().trimmed();
+        double value = 0.0;
+        if (raw.isEmpty() || !ToNumber(raw, value) || !(value > 0.0)) {
+            SetStatus(QStringLiteral("参数无效：半径 / mm 必须为有限正数。"), true);
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+void PrototypePage::ClearRoiRadiusStatus()
+{
+    // 覆盖 positive 校验的“不能为空/必须为有限数字/必须大于 0”和本地“有限正数”文案。
+    if (m_status && m_status->text().startsWith(QStringLiteral("参数无效：半径 / mm")))
+        SetStatus(QString(), false);
 }
 void PrototypePage::ClearGuardStatus(const QString& guardText)
 {

@@ -569,6 +569,10 @@ private:
     void RefreshRoundedGrid();
     // 合法输入后只清除对应字段的 guard 错误文案，不吞并其它错误状态。
     void ClearGuardStatus(const QString& guardText);
+    // ROI 半径：Sphere/Cylinder/Cone/Brush 的 radius 必须为空以外的有限正数；
+    // 空值不得回退到面板 SetDraft 里残留的旧半径。
+    bool ValidateRoiRadius() const;
+    void ClearRoiRadiusStatus();
     void RefreshCropProjection();
     void ApplyField(const ProtoField& field, bool dispatch);
     // 单个显示字段直接下发目标视图，避免把互斥的 Set 字段一起提交。
