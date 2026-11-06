@@ -12,6 +12,7 @@
 #include "Render/Strategies/CompositeStrategy.h"
 #include "Render/Strategies/SliceStrategy.h"
 #include "App/Services/AppServiceFactory.h"
+#include "App/Services/Internal/AppTaskExecutor.h"
 #include "App/AppState.h"
 #include "App/AppStateEvents.h"
 #include "Data/DataManager.h"
@@ -2666,11 +2667,17 @@ vtkSmartPointer<vtkImageData> BuildTeardownImage(const int side)
     return image;
 }
 
-bool WaitForRenderActive(VolumeStrategy& strategy, const int timeoutMs)
+bool WaitForRenderActive(
+    VolumeStrategy& strategy,
+    RenderResourceCoordinator& resources,
+    const int timeoutMs)
 {
     const auto deadline = std::chrono::steady_clock::now()
         + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline) {
+        // 与 AppRuntime 相同：每个 tick 先推进 coordinator 队列，
+        // 否则换输入后的新预览会排在旧升级任务后永不调度。
+        (void)resources.SendTasks();
         (void)strategy.SetProductCommit();
         if (strategy.GetTransitionState().status
             == RenderProductStatus::Active) {
@@ -2703,7 +2710,7 @@ int GetVolumeUpgradeTeardownFailCount()
             && strategy->SetRenderInputStamp(RenderInputStamp{
                 GetTestDataRef(1) })
             && strategy->SetInputData(firstImage, nullptr)
-            && WaitForRenderActive(*strategy, 5000);
+            && WaitForRenderActive(*strategy, *resources, 5000);
         strategy->SetFirstRenderDuration(1);
         const bool isUpgradeQueued = strategy->SetProductCommit();
         const auto pending = strategy->GetTransitionState();
@@ -2729,7 +2736,7 @@ int GetVolumeUpgradeTeardownFailCount()
                 && strategy->SetRenderInputStamp(RenderInputStamp{
                     GetTestDataRef(2) })
                 && strategy->SetInputData(secondImage, nullptr)
-                && WaitForRenderActive(*strategy, 5000);
+                && WaitForRenderActive(*strategy, *resources, 5000);
             int changedDimensions[3] = {};
             auto* volume = vtkVolume::SafeDownCast(
                 strategy->GetMainProp());
