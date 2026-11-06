@@ -711,6 +711,20 @@ bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, 
                                  : points.toString().toLongLong() > 0;
     };
     emitter.Line(QStringLiteral("SURFACE_BENCH_LOG version=1"));
+    // 显式负例：真实 busy 操作可能短于下方页面前置 + 10×100ms settle（本次真实 Part 仅 80ms，
+    // 而入口到首个 RunOnce 的 WAIT 约 1s），若等到 RunOnce 才检查必然读到 busy=0。
+    // 只在 skipPreviewWait（负例独占）把既有 WaitForWorkflowIdle 前移到入口：同一真实预算、
+    // 同一真实 busy、不睡眠强造超时；超时按既有 BusyTimeout 语义记一次失败并收口。
+    // 该行经 Emitter 写入 surface-bench.log（旧 RunOnce 路径只写 stdout，脚本无法判定）。
+    if (skipPreviewWait) {
+        QString busyDetail;
+        if (!WaitForWorkflowIdle(window, busyDetail)) {
+            emitter.Line(QString("SURFACE_BENCH_WAIT status=timeout %1").arg(busyDetail));
+            emitter.Line(QStringLiteral("SURFACE_BENCH_FAILURES n=1"));
+            emitter.Line(QStringLiteral("SURFACE_BENCH_DONE"));
+            return false;
+        }
+    }
     if (auto* mode = window.findChild<QAbstractButton*>("mode-Surface")) mode->click();
     if (!WaitForPage(window, 8000)) {
         emitter.Line(QStringLiteral("SURFACE_BENCH failed: surface page not active"));

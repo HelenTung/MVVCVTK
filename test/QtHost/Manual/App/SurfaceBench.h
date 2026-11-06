@@ -23,7 +23,10 @@ bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats =
 // descriptor 替代），Activate 晚于该 Load 且 admission.target 与固定 accepted、snapshot active、
 // 当前 descriptor 修订非空相等（同 ref 合法，不强制变化），workflow 空闲后再发起真实 Part Start；
 // 确认 Part 请求已接纳且 busy==actionId 后，才用 1ms 预算触发现有 WaitForWorkflowIdle 超时并跑一次 bench。
-// 只有该负例跳过 preview 等待；setup 使用独立有界预算（沿 open-raw 约定），1ms 仅用于 Part 在途后的 WAIT。
+// 负例（skipPreviewWait 独占）在 RunSurfaceBench 入口先调用同一 WaitForWorkflowIdle：真实 Part 往往
+// 短于页面前置 + settle（实测 80ms vs 约 1s），若等到 RunOnce 才检查必然读到 busy=0；入口超时按既有
+// BusyTimeout 语义记一次失败，且超时行经 Emitter 写入 surface-bench.log（旧 RunOnce 路径只写 stdout）。
+// setup 使用独立有界预算（沿 open-raw 约定），1ms 仅用于 Part 在途后的 WAIT；正常 bench 路径不变。
 // 返回 true 表示已覆盖“真实 busy→等待超时→bench 失败”；setup 失败（按 load/activate 失败、拒绝、
 // 缺 accepted、target/active 不匹配、超时细分）/未构造出 busy/未观察到超时返回 false（uncovered）。
 // 调用方无论覆盖与否都必须给非零退出码。
