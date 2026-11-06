@@ -1566,18 +1566,26 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
     }
     stateLine("FIRST_FRAME_STATE", viewState());
 
-    // 渲染后 pump 自己排队的一次 owner update：>=1 次 update 视为升级提交已发生。
-    // 口径：事件顺序代理，不是产品内部 Preparing 的观测。
-    if (!isRenderDuringAction) {
-        if (!WaitUntil([&] { return window.GetUpdateCount() > updateBeforeRender; }, 30000)) {
-            note("FAIL upgrade-commit-timeout");
-            return;
-        }
-    }
+    // 渲染后 pump 自己排队的一次 owner update：必须观察到 updateCount 真实增长。
+    // render 已出 != 渲染后排队 update 已处理；两个分支统一等待，render-during-action
+    // 也不例外。口径：事件顺序代理，不是产品内部 Preparing 的观测。
+    const bool isCommitConfirmed = WaitUntil(
+        [&] { return window.GetUpdateCount() > updateBeforeRender; }, 30000);
     const auto updateAfterCommit = window.GetUpdateCount();
-    note(QString("UPGRADE_COMMIT_ORDER branch=%1 update=%2 update_delta_since_set=%3 WINDOW=event-order-proxy")
-        .arg(isRenderDuringAction ? QStringLiteral("render-during-action") : QStringLiteral("post-render-update"))
-        .arg(updateAfterCommit).arg(updateAfterCommit - updateBaseline));
+    const auto windowScope = isCommitConfirmed
+        ? QStringLiteral("commit-confirmed-event-order")
+        : QStringLiteral("commit-unconfirmed");
+    if (isCommitConfirmed) {
+        note(QString("UPGRADE_COMMIT_ORDER branch=%1 update=%2 update_delta_since_set=%3 WINDOW=event-order-proxy")
+            .arg(isRenderDuringAction ? QStringLiteral("render-during-action") : QStringLiteral("post-render-update"))
+            .arg(updateAfterCommit).arg(updateAfterCommit - updateBaseline));
+    }
+    else {
+        // 未确认提交：不按“已到升级窗口”继续；保留 close 但 scope 单列。
+        note(QString("INCONCLUSIVE commit-unconfirmed branch=%1 render=%2 update=%3 update_delta_since_set=%4 WINDOW=commit-unconfirmed")
+            .arg(isRenderDuringAction ? QStringLiteral("render-during-action") : QStringLiteral("post-render-update"))
+            .arg(window.GetRenderCount()).arg(updateAfterCommit).arg(updateAfterCommit - updateBaseline));
+    }
     stateLine("UPGRADE_COMMIT_STATE", viewState());
 
     QElapsedTimer switchClock;
@@ -1597,14 +1605,15 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
         window.OpenRaw(bRaw, bDims, bSpacing, QJsonArray{}, QJsonArray{}, bType);
         const auto loadAfter = session ? session->GetStateSnapshot() : std::nullopt;
         // 不等待 B Load 被接纳；日志明确 scope，不写“B 源 pending 时关窗”。
-        note(QString("SWITCH_REQUEST raw=%1 switch_ms=%2 load_status_after=%3 scope=request-sent-then-close(acceptance-not-awaited)")
+        note(QString("SWITCH_REQUEST raw=%1 switch_ms=%2 load_status_after=%3 scope=request-sent-then-close(acceptance-not-awaited) window_scope=%4")
             .arg(bRaw).arg(switchClock.elapsed())
-            .arg(loadAfter ? static_cast<int>(loadAfter->load.status) : -1));
+            .arg(loadAfter ? static_cast<int>(loadAfter->load.status) : -1)
+            .arg(windowScope));
     }
     QElapsedTimer closeClock;
     closeClock.start();
     window.close();
-    note(QString("CLOSE_REQUEST close_ms=%1").arg(closeClock.elapsed()));
+    note(QString("CLOSE_REQUEST close_ms=%1 window_scope=%2").arg(closeClock.elapsed()).arg(windowScope));
     if (session) {
         const bool stopped = WaitUntil([&] { return session->GetIsStopped(); }, 5000);
         note(QString("STOP stopped=%1 stopState=%2 close_ms=%3")
