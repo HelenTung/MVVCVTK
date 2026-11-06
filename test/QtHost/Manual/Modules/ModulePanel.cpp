@@ -1224,7 +1224,7 @@ QStringList ModulePanel::GetActions() const
     for (const auto& entry : m_entries) result.append(entry.first);
     return result;
 }
-void ModulePanel::SendHost(std::uint64_t id, HostRequest&& request)
+void ModulePanel::SendHost(std::uint64_t id, HostRequest&& request, const QString& admissionTarget)
 {
     const auto session = GetSession();
     if (!session) { SetComplete(id, "Rejected", {{"message", "会话已停止"}}); return; }
@@ -1233,8 +1233,9 @@ void ModulePanel::SendHost(std::uint64_t id, HostRequest&& request)
         if (owner) owner->SetComplete(id, result.isSucceeded ? "Succeeded" : "Failed",
             {{"errorCode", static_cast<int>(result.errorCode)}, {"message", QString::fromStdString(result.message)}});
     });
-    SetAdmission(id, admission.status == HostAdmissionStatus::Accepted,
-        {{"errorCode", static_cast<int>(admission.errorCode)}, {"message", QString::fromStdString(admission.message)}});
+    QJsonObject raw{{"errorCode", static_cast<int>(admission.errorCode)}, {"message", QString::fromStdString(admission.message)}};
+    if (!admissionTarget.isEmpty()) raw["target"] = admissionTarget;
+    SetAdmission(id, admission.status == HostAdmissionStatus::Accepted, raw);
 }
 void ModulePanel::SetInput(std::uint64_t id, const DataRevisionRef& revision)
 {

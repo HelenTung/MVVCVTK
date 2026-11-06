@@ -80,7 +80,7 @@ public:
     void SetFeedback(const QString& text, const char* tone = "neutral");
     QString GetFeedback() const;
     QString GetNotice() const { return m_notice; }
-    void SendHost(std::uint64_t id, HostRequest&& request);
+    void SendHost(std::uint64_t id, HostRequest&& request, const QString& admissionTarget = {});
     void SetInput(std::uint64_t id, const DataRevisionRef& revision);
     void SetParameters(const QString& action, const QJsonObject& values);
     void SetParameterPatch(const QString& action, const QJsonObject& patch);
