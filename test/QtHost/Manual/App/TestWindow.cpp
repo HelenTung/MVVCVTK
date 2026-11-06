@@ -2465,6 +2465,10 @@ void TestWindow::WireReportPage()
             path=QFileDialog::getSaveFileName(this,"导出报告",raw,filter);
             if(path.isEmpty())return;
         }
+        // 导出路径取证：raw/tooltip/是否绝对路径；M1 依赖绝对路径避免对话框。
+        std::cout<<"EXPORT_PATH raw=\""<<raw.toStdString()<<"\" tooltip=\""
+                 <<(name?name->toolTip():QString()).toStdString()<<"\" absolute="
+                 <<(QFileInfo(path).isAbsolute()?1:0)<<" path=\""<<path.toStdString()<<"\"\n";
         // 输入框只显示文件名，完整路径放 tooltip，避免长路径被截断看不清。
         if(name){name->setText(QFileInfo(path).fileName());name->setToolTip(path);}
         QString error;
@@ -10620,14 +10624,22 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                     }
                     const auto path = dir.filePath(QString("exports/M1-%1-%2.%3").arg(module, action, id));
                     QFile::remove(path);
-                    if (auto* name = findChild<QLineEdit*>("report-name")) {
-                        name->setToolTip(path); name->setText(QFileInfo(path).fileName());
+                    // 与导出 handler 同源：一律使用 m_resultsPage 下的 report-name/report-export。
+                    QString nameText,nameTooltip;
+                    if (auto* name = m_resultsPage ? m_resultsPage->findChild<QLineEdit*>("report-name") : nullptr) {
+                        // 绝对路径：handler 直接采用，避免 QFileDialog 模态等待。
+                        name->setToolTip(path);
+                        name->setText(path);
+                        nameText = name->text();
+                        nameTooltip = name->toolTip();
                     }
                     UpdateReportExportState();
-                    clickWidget(findChild<QPushButton*>("report-export"));
+                    if (auto* exportButton = m_resultsPage ? m_resultsPage->findChild<QPushButton*>("report-export") : nullptr)
+                        clickWidget(exportButton);
                     pump(600);
-                    note(QString("EXPORT module=%1 action=%2 format=%3 path=%4 exists=%5")
-                        .arg(module, action, id, path).arg(QFileInfo::exists(path) ? 1 : 0));
+                    note(QString("EXPORT module=%1 action=%2 format=%3 path=%4 exists=%5 name=\"%6\" tooltip=\"%7\" absolute=%8")
+                        .arg(module, action, id, path).arg(QFileInfo::exists(path) ? 1 : 0)
+                        .arg(nameText, nameTooltip).arg(QFileInfo(path).isAbsolute() ? 1 : 0));
                 }
             }
         }
