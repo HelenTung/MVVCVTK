@@ -3925,11 +3925,17 @@ int GetRenderProductFailCount()
                 failures += GetVolumeStrategyTaskFailCount();
             }
             else if (token == "preview") {
+                std::cerr << "[RenderSubset] RUN=preview-quality-switch\n";
                 failures += GetVolumePreviewQualitySwitchFailCount();
+                std::cerr << "[RenderSubset] RUN=preview-rollback\n";
                 failures += GetVolumePreviewQualityFailureRollbackFailCount();
+                std::cerr << "[RenderSubset] RUN=preview-rapid\n";
                 failures += GetVolumePreviewRapidSwitchFailCount();
+                std::cerr << "[RenderSubset] RUN=preview-input\n";
                 failures += GetVolumePreviewInputChangeFailCount();
+                std::cerr << "[RenderSubset] RUN=preview-cancel\n";
                 failures += GetVolumePreviewCancelFailCount();
+                std::cerr << "[RenderSubset] RUN=preview-upgrade-fail\n";
                 failures += GetVolumePreviewUpgradeFailureTerminalFailCount();
             }
             else if (token == "preview-quality-switch") {
