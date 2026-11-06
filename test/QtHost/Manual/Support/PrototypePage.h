@@ -19,6 +19,7 @@
 class QAbstractButton;
 class QCheckBox;
 class QComboBox;
+class QGridLayout;
 class QKeyEvent;
 class QLabel;
 class QLineEdit;
@@ -118,6 +119,18 @@ struct ProtoField {
     QString syncSource;
     // 整数类数值框保留整数显示；其余数值统一固定 5 位小数。
     bool isIntegerValue = false;
+    // 矩阵折叠：摘要 + 可展开的逐格编辑面板；隐藏的 QPlainTextEdit 仍保存完整文本。
+    bool matrixFold = false;
+    // 4×4 仿射校验：有限值、末行 0 0 0 1、按列归一化后的行列式非奇异。
+    bool matrixAffine = false;
+    // 只读引用字段：标签与值同排显示（原型 .field 行）。
+    bool inlineLabel = false;
+    // 投影控件编辑的规范字段 id（crop-grid 的 位置/尺寸/角度 三列）。
+    QStringList linkedFields;
+    // seedrows 的单点形态：X/Y/Z 一行，隐藏 QLineEdit 仍保存 "x,y,z" 规范文本。
+    bool singleRow = false;
+    // modes 使用固定列网格（原型 3 列模式表、ROI 运算 5 项同一行），而不是流式换行。
+    bool fixedColumns = false;
 };
 struct ProtoGroup {
     QString title;
@@ -250,6 +263,20 @@ private:
     // 错误行只在用户触发校验/后端失败时短暂显示；成功与进度不写页脚。
     int m_statusGeneration = 0;
     QVBoxLayout* m_headerSlot = nullptr;
+    // 折叠矩阵的共享状态：控件与编辑值需要在 BuildField 返回后继续同步，
+    // 用共享对象而不是引用捕获局部 FieldWidgets，避免悬空。
+    struct MatrixState {
+        QVector<double> values;
+        QVector<QLineEdit*> cells;
+        QPlainTextEdit* text = nullptr;
+        QLabel* summary = nullptr;
+        QLabel* error = nullptr;
+        QToolButton* toggle = nullptr;
+        QWidget* panel = nullptr;
+        // 最近一次逐格校验的结果；提交时据此拦截空白/非有限格，避免静默使用上一有效值。
+        bool lastValid = true;
+        QString lastMessage;
+    };
     struct FieldWidgets {
         QWidget* row = nullptr;
         QWidget* control = nullptr;
@@ -261,8 +288,12 @@ private:
         QLineEdit* aux = nullptr;
         QLabel* suffix = nullptr;
         QPlainTextEdit* matrix = nullptr;
+        // 折叠矩阵的可见控件与共享编辑值；非折叠矩阵保持 matrix 的原行为。
+        std::shared_ptr<MatrixState> matrixState;
         QVector<QLineEdit*> vector;
         QLabel* label = nullptr;
+        // 只读引用字段右侧的状态文字（可选/已选/当前选中）。
+        QLabel* referenceState = nullptr;
         QPushButton* button = nullptr;
         // 多选零件列表与可增删种子行的容器（multiparts / seedrows）。
         QWidget* listBody = nullptr;
@@ -298,7 +329,12 @@ private:
     // batch-11 创建模式表：一张流式按钮表映射到 shape/tool/grow-mode/family 四个内部字段。
     QHash<QString, QAbstractButton*> m_roiModeButtons;
     QStringList m_roiModeOrder;
+    // 原型模式表固定 3 列；隐藏项不能留空网格，档位切换时按可见项重排。
+    QGridLayout* m_roiModeGrid = nullptr;
+    QWidget* m_roiModeGridHolder = nullptr;
+    int m_roiModeGridColumns = 3;
     bool m_roiGridTierSyncing = false;
+    void RelayoutRoiModeGrid();
     void SelectRoiModeGrid(const QString& encoded);
     void RefreshRoiModeGrid();
     void SyncRoiModeFieldButton(const QString& fieldId, const QString& value);
@@ -413,6 +449,8 @@ private:
     void AddSeedRow(const QString& fieldId, QWidget* body, QLineEdit* hidden, bool split,
         const QStringList& values = {});
     void SyncSeedRows(const QString& fieldId);
+    // seedrows 的单点投影：把规范文本同步到 X/Y/Z 三个可见输入。
+    void SyncSingleSeedRow(const QString& fieldId);
     bool SetSeedRows(const QString& fieldId, const QString& text);
     // 裁切页的精确几何阶段：预览节点确认后才能发布，发布后才能保存 ROI。
     bool m_cropPreviewReady = false;
@@ -428,6 +466,16 @@ private:
     QString m_cropParentNode;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
     bool m_cropCancelRequested = false;
+    // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。
+    QLabel* m_cropInputChip = nullptr;
+    QLabel* m_cropPreviewCount = nullptr;
+    QVBoxLayout* m_cropPreviewRows = nullptr;
+    QLabel* m_cropResultCount = nullptr;
+    QVBoxLayout* m_cropResultRows = nullptr;
+    QLabel* m_cropOutputValue = nullptr;
+    QLabel* m_cropResultSizeValue = nullptr;
+    QLabel* m_cropVoxelCountValue = nullptr;
+    QString m_cropProjectionSignature;
     QTimer* m_cropAutoTimer = nullptr;
     void ScheduleCropPreview();
     void OnCropAutoPreview();
@@ -483,6 +531,23 @@ private:
     bool MatchesWhen(const QJsonObject& when) const;
     void UpdateDynamicRanges();
     void RefreshReferences();
+    struct MatrixValidation {
+        bool valid = true;
+        QSet<int> badCells;
+        QString message;
+    };
+    // 与 Support/JsonInput.cpp:101-115 的 4×4 仿射合同一致：末行精确 0,0,0,1；
+    // 列长度归一化后 |det| > 1e-12，避免把合法的小尺度矩阵误判为奇异。
+    MatrixValidation CheckAffineMatrix(const QVector<double>& values) const;
+    void ApplyMatrixValidation(const ProtoField& field, const std::shared_ptr<MatrixState>& state,
+        bool focusFirstInvalid) const;
+    void UpdateMatrixSummary(const std::shared_ptr<MatrixState>& state) const;
+    void SyncMatrixFromValues(const ProtoField& field, FieldWidgets& widgets);
+    void SetReferenceState(const QString& fieldId, const QString& text) const;
+    FieldWidgets* FindFieldWidgets(const QString& fieldId);
+    // 裁切 3×3 输入表与预览/结果批次、属性投影都只读现有 observed/catalog 数据。
+    void RefreshCropGrid();
+    void RefreshCropProjection();
     void ApplyField(const ProtoField& field, bool dispatch);
     // 单个显示字段直接下发目标视图，避免把互斥的 Set 字段一起提交。
     void SendViewSet(const QJsonObject& params);

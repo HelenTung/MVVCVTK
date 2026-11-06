@@ -445,6 +445,7 @@ ProtoPageSpec BuildRoiSpec()
     tier.columns = 3;
     // 原型三档是互斥小方框（radio 外观），默认基础；不是蓝色分段按钮。
     tier.checkStyle = true;
+    tier.fixedColumns = true;
     // 参数栏顶部只保留“当前选中：ROIxx”一行。
     auto& summaryGroup = AddGroup(spec.groups, {});
     AddField(summaryGroup, "roi-selection-summary", "", "selection-summary");
@@ -482,6 +483,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& selectionMode = AddField(combineGroup, "roi-selection-mode", "", "modes", "Replace");
     Options(selectionMode, {{"Replace", "替换"}, {"Add", "并入"}, {"Subtract", "扣除"}, {"Intersect", "相交"}});
     selectionMode.columns = 4;
+    selectionMode.fixedColumns = true;
     // 名称/描述/归档由树端属性与 SetMetadata 管理；页面只保留内部字段供草稿提交。
     auto& identityGroup = AddGroup(spec.groups, {});
     auto& roiName = AddField(identityGroup, "roi-name", "名称", "text", "区域");
@@ -529,6 +531,9 @@ ProtoPageSpec BuildRoiSpec()
     mask.trailingAction = "pickReference";
     mask.trailingConstant = "roi-mask-reference";
     mask.kinds = "mask";
+    // 掩膜引用只读显示：对象身份由场景选取写入，不再允许手输自由文本。
+    mask.readOnly = true;
+    mask.inlineLabel = true;
     // 圆角矩形：尺寸与圆角半径在局部平面内给出，平面位置由 4×4 矩阵确定。
     auto& roundedSize = AddField(world, "roi-rounded-size", "尺寸 / mm", "vector", "", {"20", "20"});
     roundedSize.axisLabels = QStringList{"X", "Y"};
@@ -536,9 +541,12 @@ ProtoPageSpec BuildRoiSpec()
     auto& cornerRadius = AddField(world, "roi-corner-radius", "圆角半径 / mm", "text", "0.25");
     cornerRadius.when = WhenIs("roi-shape", "RoundedRectangle");
     // 平面类图元需要一个平面到源的仿射矩阵；缺省单位矩阵由后端按源范围自适应。
-    auto& planeToSource = AddField(world, "roi-plane-to-source", "平面到源 4 × 4", "matrix",
+    // 参数区按 batch-10 90：折叠摘要 + 16 格可编辑，校验沿用 JsonInput 的 4×4 仿射合同。
+    auto& planeToSource = AddField(world, "roi-plane-to-source", "平面到源", "matrix",
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     planeToSource.matrixCount = 16;
+    planeToSource.matrixFold = true;
+    planeToSource.matrixAffine = true;
     planeToSource.when = WhenAny("roi-shape", {"RoundedRectangle", "EllipticCylinder", "Contour", "Brush"});
     auto& depth = AddField(world, "roi-depth", "深度 / mm", "vector", "", {"-0.5", "0.5"});
     depth.axisLabels = QStringList{"", ""};
@@ -587,7 +595,9 @@ ProtoPageSpec BuildRoiSpec()
     auto& setOperation = AddField(operation, "roi-set-operation", "集合运算", "modes", "union");
     Options(setOperation, {{"union", "并集"}, {"intersection", "交集"}, {"difference", "差集"},
         {"merge", "合并为新区域"}});
-    setOperation.columns = 4;
+    // 合并固定为新建，原型二级行只有并集/交集/差集 3 项同一行。
+    setOperation.columns = 3;
+    setOperation.fixedColumns = true;
     setOperation.when = WhenIs("roi-family", "set");
     auto& operandA = AddField(operation, "roi-operand-a", "操作数 A", "reference");
     operandA.placeholder = "选择 ROI A";
@@ -671,7 +681,10 @@ ProtoPageSpec BuildRoiSpec()
     thresholdRange.when = thresholdWhen;
     // 连通生长：既支持旧的闭区间灰度生长，也支持参考灰度（Static/Dynamic/Adaptive）模式。
     const auto growWhen = WhenIs("roi-family", "grow");
-    auto& growSeeds = AddField(operation, "roi-grow-seeds", "种子 / 源坐标 mm", "seedrows", "grow");
+    auto& growSeeds = AddField(operation, "roi-grow-seeds", "种子 / 源坐标 mm", "seedrows", "grow",
+        {"0", "0", "0"});
+    // 101 原型是单个 XYZ 种子，不是“添加/移除行”列表；规范文本仍保存在同名隐藏控件。
+    growSeeds.singleRow = true;
     growSeeds.when = growWhen;
     auto& growConnectivity = AddField(operation, "roi-grow-connectivity", "邻接方式", "modes", "Faces");
     Options(growConnectivity, {{"Faces", "6 邻接"}, {"Full", "26 邻接"}});
@@ -708,6 +721,8 @@ ProtoPageSpec BuildRoiSpec()
     growStay.trailingButton = "从场景选取";
     growStay.trailingAction = "pickReference";
     growStay.trailingConstant = "roi-grow-stay-roi";
+    growStay.readOnly = true;
+    growStay.inlineLabel = true;
     growStay.when = growWhen;
     auto& growExcluded = AddField(operation, "roi-grow-excluded", "排除区域（逗号分隔）", "text");
     growExcluded.when = growWhen;
@@ -770,6 +785,8 @@ ProtoPageSpec BuildRoiSpec()
     crackSeedRoi.trailingButton = "从场景选取";
     crackSeedRoi.trailingAction = "pickReference";
     crackSeedRoi.trailingConstant = "roi-crack-seed-roi";
+    crackSeedRoi.readOnly = true;
+    crackSeedRoi.inlineLabel = true;
     crackSeedRoi.when = crackWhen;
     // 反选：可选允许域；变换：源到目标仿射；表面：网格与内外侧薄层。
     const auto invertWhen = WhenIs("roi-family", "invert");
@@ -786,6 +803,8 @@ ProtoPageSpec BuildRoiSpec()
     invertDomain.trailingButton = "从场景选取";
     invertDomain.trailingAction = "pickReference";
     invertDomain.trailingConstant = "roi-invert-domain";
+    invertDomain.readOnly = true;
+    invertDomain.inlineLabel = true;
     invertDomain.when = invertWhen;
     const auto transformWhen = WhenIs("roi-family", "transform");
     auto& transformInput = AddField(operation, "roi-transform-input", "输入 ROI", "reference");
@@ -805,6 +824,8 @@ ProtoPageSpec BuildRoiSpec()
     transformTarget.trailingButton = "从场景选取";
     transformTarget.trailingAction = "pickReference";
     transformTarget.trailingConstant = "roi-transform-target";
+    transformTarget.readOnly = true;
+    transformTarget.inlineLabel = true;
     transformTarget.when = transformWhen;
     auto& transformRasterize = AddField(operation, "roi-transform-rasterize", "显式按目标网格重采样", "check", "false");
     transformRasterize.when = transformWhen;
@@ -971,6 +992,8 @@ ProtoPageSpec BuildRoiSpec()
     auto editTargetField = takeField("roi-edit-target");
     editTargetField.hidden = false;
     editTargetField.readOnly = true;
+    // batch-11 90：编辑目标行是一条“编辑目标 [ROI] 当前选中 [编辑] [派生]”横排。
+    editTargetField.inlineLabel = true;
     editTargetField.trailingButton.clear();
     editTargetField.trailingAction.clear();
     editTargetField.trailingConstant.clear();
@@ -1003,6 +1026,8 @@ ProtoPageSpec BuildRoiSpec()
     opFamily.options = {{"set", "集合"}, {"morphology", "形态学"}, {"components", "分量"},
         {"invert", "反选"}, {"transform", "变换"}};
     opFamily.columns = 5;
+    // 原型 ROI 运算五项同一行，不随面板宽度换行。
+    opFamily.fixedColumns = true;
     opFamily.cancellable = true;
     opFamily.checkMark = true;
     operationGrid.fields << opFamily;
@@ -1012,6 +1037,7 @@ ProtoPageSpec BuildRoiSpec()
     invertOp.text = "invert";
     invertOp.options = {{"invert", "反选"}};
     invertOp.columns = 1;
+    invertOp.fixedColumns = true;
     invertOp.when = WhenIs("roi-op-family", "invert");
     invertOp.checkMark = true;
     invertOp.subMode = true;
@@ -1022,6 +1048,7 @@ ProtoPageSpec BuildRoiSpec()
     transformOp.text = "transform";
     transformOp.options = {{"transform", "变换"}};
     transformOp.columns = 1;
+    transformOp.fixedColumns = true;
     transformOp.when = WhenIs("roi-op-family", "transform");
     transformOp.checkMark = true;
     transformOp.subMode = true;
@@ -1040,6 +1067,8 @@ ProtoPageSpec BuildRoiSpec()
     targetBadge.label = QStringLiteral("当前选中");
     targetBadge.type = "label";
     targetBadge.row = "roi-target-row";
+    // 状态文字并入只读引用控件内部，独立标签不再占一行。
+    targetBadge.hidden = true;
     ProtoField targetEdit;
     targetEdit.id = "roi-target-edit";
     targetEdit.label = QStringLiteral("编辑");
@@ -1124,33 +1153,61 @@ ProtoPageSpec BuildCropSpec()
     ProtoPageSpec spec;
     spec.id = "crop";
     spec.title = "裁切";
-    auto& keepGroup = AddGroup(spec.groups, "保留方式");
-    auto& keep = AddField(keepGroup, "crop-keep", "", "modes", "KeepInside");
+    // batch-09 73：顶部“当前选中：裁切N”与“输入体数据”只读 chip。
+    auto& summaryGroup = AddGroup(spec.groups, {});
+    AddField(summaryGroup, "crop-selection-summary", "", "selection-summary");
+    auto& inputGroup = AddGroup(spec.groups, {});
+    AddField(inputGroup, "crop-input-volume", "", "crop-input-volume");
+    auto& scopeGroup = AddGroup(spec.groups, "裁切范围");
+    auto& keep = AddField(scopeGroup, "crop-keep", "", "modes", "KeepInside");
     Options(keep, {{"KeepInside", "保留内部"}, {"RemoveInside", "保留外部"}});
     keep.columns = 2;
     // batch-09 73：保留方式是两格分段按钮，始终有且只有一个选中。
     keep.checkMark = true;
-    auto& shapeGroup = AddGroup(spec.groups, "裁切形状");
-    auto& shape = AddField(shapeGroup, "crop-shape", "", "modes", "Box");
+    keep.fixedColumns = true;
+    auto& shape = AddField(scopeGroup, "crop-shape", "", "modes", "Box");
     Options(shape, {{"Box", "盒形"}, {"Plane", "平面"}, {"Sphere", "球形"}, {"Cylinder", "圆柱"}});
     shape.columns = 4;
+    shape.fixedColumns = true;
     shape.checkMark = true;
+    // 盒形：位置/尺寸/角度 3×3 输入表。表格编辑三个规范字段，
+    // crop-size / crop-angles 只作为隐藏存储，crop-center 在非盒形时作为普通向量显示。
+    auto& boxGroup = AddGroup(spec.groups, {}, WhenIs("crop-shape", "Box"));
+    auto& grid = AddField(boxGroup, "crop-grid", "", "crop-grid");
+    grid.linkedFields = QStringList{"crop-center", "crop-size", "crop-angles"};
+    auto& boxSize = AddField(boxGroup, "crop-size", "尺寸 / mm", "vector", "", {"80", "100", "60"});
+    boxSize.axisLabels = QStringList{"X", "Y", "Z"};
+    boxSize.hidden = true;
+    auto& boxAngles = AddField(boxGroup, "crop-angles", "角度 / °", "vector", "", {"0", "0", "0"});
+    boxAngles.axisLabels = QStringList{"X", "Y", "Z"};
+    boxAngles.hidden = true;
+    // 精确参数：盒形由 3×3 表提供位置；其余形状按原型只显示有意义的字段。
+    // 平面 = 位置 + 法向；球形 = 中心 + 半径；圆柱 = 中心 + 半径/高度 + 轴向。
+    // “旋转角”仅在盒形出现，不为平面/圆柱伪造绕自身轴旋转的自由度。
     auto& exact = AddGroup(spec.groups, {});
     auto& center = AddField(exact, "crop-center", "位置 / mm", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};
-    auto& size = AddField(exact, "crop-size", "尺寸 / mm", "vector", "", {"80", "100", "60"});
-    size.axisLabels = QStringList{"X", "Y", "Z"};
-    size.when = WhenIs("crop-shape", "Box");
+    center.when = WhenAny("crop-shape", {"Plane", "Sphere", "Cylinder"});
+    auto& normal = AddField(exact, "crop-normal", "法向", "vector", "", {"0", "0", "1"});
+    normal.axisLabels = QStringList{"X", "Y", "Z"};
+    normal.when = WhenIs("crop-shape", "Plane");
     auto& radius = AddField(exact, "crop-radius", "半径 / mm", "text", "30");
     radius.when = WhenAny("crop-shape", {"Sphere", "Cylinder"});
+    radius.row = "crop-cylinder-shape-row";
     auto& height = AddField(exact, "crop-height", "高度 / mm", "text", "80");
     height.when = WhenIs("crop-shape", "Cylinder");
-    auto& angles = AddField(exact, "crop-angles", "绕 X / Y / Z 的角度 / °", "vector", "", {"0", "0", "0"});
-    angles.axisLabels = QStringList{"X", "Y", "Z"};
-    angles.when = WhenAny("crop-shape", {"Box", "Plane", "Cylinder"});
+    height.row = "crop-cylinder-shape-row";
+    // 76 的第三格“旋转角”只做只读占位：轴向已完整定义圆柱，绕自身轴旋转不改变几何，
+    // 不提供会误导用户的独立输入；矩阵第三列直接取归一化轴向，无需 Euler 转换。
+    auto& rotation = AddField(exact, "crop-rotation", "旋转角 / °", "static", "—");
+    rotation.when = WhenAny("crop-shape", {"Plane", "Cylinder"});
+    rotation.row = "crop-cylinder-shape-row";
+    auto& axis = AddField(exact, "crop-axis", "轴向", "vector", "", {"0", "0", "1"});
+    axis.axisLabels = QStringList{"X", "Y", "Z"};
+    axis.when = WhenIs("crop-shape", "Cylinder");
     // 显式 ROI 约束：BuildResult 携带 inputRoi 时从文档 Root 按该 ROI 构建，
     // 不消费上面的精确裁切历史（CropHostFeature.h: CropHostRequest::inputRoi）。
-    // ROI 约束由树端 ROI 节点“用作裁切范围”写入；页面不再显示这一行。
+    // 73b 以只读引用呈现；树端“用作裁切范围”仍是同一入口。
     auto& regionGroup = AddGroup(spec.groups, {});
     auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");
     region.placeholder = "可选 ROI ID";
@@ -1158,12 +1215,23 @@ ProtoPageSpec BuildCropSpec()
     region.trailingButton = "从场景选取";
     region.trailingAction = "pickReference";
     region.trailingConstant = "crop-region";
-    region.hidden = true;
+    region.readOnly = true;
+    region.inlineLabel = true;
+    // 预览/结果批次卡与属性区：只投影 Crop observed state 与结果目录，不新增 Host 动作。
+    auto& batchGroup = AddGroup(spec.groups, {});
+    auto& previewCard = AddField(batchGroup, "crop-preview-card", "", "crop-batch-card");
+    previewCard.text = "preview";
+    previewCard.row = "crop-batch-row";
+    auto& resultCard = AddField(batchGroup, "crop-result-card", "", "crop-batch-card");
+    resultCard.text = "result";
+    resultCard.row = "crop-batch-row";
+    auto& propsGroup = AddGroup(spec.groups, {});
+    AddField(propsGroup, "crop-props", "", "crop-props");
     auto& groups = spec.groups;
     Bind(groups, "crop-keep", "Start|AppendExact", "removalMode", "string");
     Bind(groups, "crop-shape", "Start|AppendExact", "shape", "string");
     // 精确参数按 AppendExact 契约组合：位置/尺寸/角度在页内合成 4×4 矩阵，
-    // 球/圆柱的轴由角度旋出；半径与高度必须是有限正数。
+    // 平面/圆柱的轴由法向/轴向给出；半径与高度必须是有限正数。
     Bind(groups, "crop-center", "AppendExact", "center", "numbers3");
     Bind(groups, "crop-radius", "AppendExact", "radius", "positive");
     Bind(groups, "crop-height", "AppendExact", "height", "positive");
