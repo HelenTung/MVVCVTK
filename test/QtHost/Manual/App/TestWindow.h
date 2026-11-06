@@ -347,6 +347,12 @@ private:
     QStackedWidget* m_grayPages = nullptr;
     QMetaObject::Connection m_pageCurrentConnection;
     ObjectBrowser* m_objects = nullptr;
+    // 唯一场景树右键“设置为 ROI 输入”的显式快照（Host 侧仅用于失效事件与日志；
+    // 页面 m_roiInputRefs 仍是执行数据源）。普通选择不写这里。
+    QStringList m_boundRoiInputNames;
+    QStringList m_boundRoiInputRefs;
+    QString m_boundRoiInputPrimary;
+    QString m_boundRoiInputSource;
     QToolButton* m_showStatistics = nullptr;
     QComboBox* m_renderMode = nullptr;
     QToolButton* m_openVolume = nullptr;

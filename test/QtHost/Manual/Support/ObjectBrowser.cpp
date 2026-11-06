@@ -2,6 +2,7 @@
 #include "UiText.h"
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
+#include <QItemSelectionModel>
 #include <QAbstractItemView>
 #include <QHeaderView>
 #include <QLineEdit>
@@ -24,6 +25,7 @@
 #include <iostream>
 #include <QStyle>
 #include <QStyleOptionViewItem>
+#include <QIcon>
 #include <QLabel>
 #include <QCursor>
 #include <QTimer>
@@ -206,14 +208,26 @@ void AppendToSourceCategory(QJsonArray& roots, const QString& sourceId, const QS
         return;
     }
 }
+int CountGroupLeaves(const QJsonArray& children)
+{
+    int count = 0;
+    for (const auto value : children) {
+        const auto node = value.toObject();
+        const auto kind = node["kind"].toString();
+        if (kind == "group") count += CountGroupLeaves(node["children"].toArray());
+        else if (kind != "category" && kind != "root" && kind != QStringLiteral("roi-draft")) ++count;
+    }
+    return count;
+}
 int CountCategoryItems(const QJsonObject& category)
 {
     int count = 0;
     for (const auto value : category["children"].toArray()) {
         const auto node = value.toObject();
         const auto kind = node["kind"].toString();
-        if (kind == "group") count += node["count"].toInt();
-        else if (kind != "category" && kind != "root") ++count;
+        // 用户口径：草稿不是正式产出，不计入算法目录计数；分组只计真实成员。
+        if (kind == "group") count += CountGroupLeaves(node["children"].toArray());
+        else if (kind != "category" && kind != "root" && kind != QStringLiteral("roi-draft")) ++count;
     }
     return count;
 }
@@ -290,8 +304,40 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     tree->validateDrop = [this](QTreeWidgetItem* source, QTreeWidgetItem* target) {
         if (!source || !target || source == target) return false;
         const auto sourceNode = source->data(0, Qt::UserRole).toJsonObject();
-        if (sourceNode["kind"].toString() != "roi") return false;
         const auto targetNode = target->data(0, Qt::UserRole).toJsonObject();
+        const auto sourceKind = sourceNode["kind"].toString();
+        // 分组拖动：仅本地组，可拖入组/分类；拒绝自身/后代与跨源跨算法。
+        if (sourceKind == "group") {
+            if (!sourceNode["isLocal"].toBool()) return false;
+            for (auto* ancestor = target; ancestor; ancestor = ancestor->parent())
+                if (ancestor == source) return false;
+            const auto sourceId = sourceNode["sourceDatasetId"].toString();
+            const auto targetId = targetNode["sourceDatasetId"].toString();
+            if (!sourceId.isEmpty() && !targetId.isEmpty() && sourceId != targetId) return false;
+            QString parentId, parentKey;
+            const auto targetKind = targetNode["kind"].toString();
+            if (targetKind == "group") {
+                parentId = targetNode["id"].toString();
+                parentKey = targetNode["parentKey"].toString();
+            }
+            else if (targetKind == "category") {
+                parentKey = targetNode["parentKey"].toString();
+            }
+            else return false;
+            int recordIndex = -1;
+            for (int index = 0; index < m_localGroups.size(); ++index)
+                if (m_localGroups.at(index).id == sourceNode["id"].toString()) { recordIndex = index; break; }
+            if (recordIndex < 0) return false;
+            auto& record = m_localGroups[recordIndex];
+            if (parentKey.isEmpty() || parentKey != record.parentKey) return false;
+            record.parentId = parentId;
+            // 让 Qt 先完成内部移动，再按客户端模型重建；避免在 validate 内删掉拖动项。
+            QTimer::singleShot(0, this, [this] { Rebuild(); });
+            std::cout << "GROUPDROP id=" << record.id.toStdString()
+                      << " parent=" << parentId.toStdString() << '\n';
+            return true;
+        }
+        if (sourceKind != "roi") return false;
         // 分组只允许同源移动；跨源/未知来源拒绝，不伪造归属。
         const auto sourceId = sourceNode["sourceDatasetId"].toString();
         const auto targetId = targetNode["sourceDatasetId"].toString();
@@ -301,8 +347,6 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         if (kind == "group") group = targetNode["title"].toString().trimmed();
         else if (kind == "root" || (kind == "category" && targetNode["title"].toString() == "ROI")) group.clear();
         else return false;
-        // 空组只是本地占位；首次拖入同一名字才通过 SetMetadata 落成正式分组。
-        if (!group.isEmpty()) m_localGroups.removeAll(group);
         SendObjectAction(sourceNode["sourceDatasetId"].toString(), sourceNode["id"].toString(),
             "SetMetadata", {{"group", group}});
         std::cout << "ROIDROP ref=" << sourceNode["ref"].toString().toStdString()
@@ -345,10 +389,19 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         const auto viewportPos=m_tree->viewport()->mapFromGlobal(QCursor::pos());
         const auto kind=node["kind"].toString();
         if(kind=="group" && !CheckboxHit(item,viewportPos)){
+            // 组容器不计入对象/ref；单击递归选中全部真实成员并展开成员路径。
             m_tree->clearSelection();
             item->setSelected(true);
-            for(int index=0;index<item->childCount();++index)
-                item->child(index)->setSelected(true);
+            const std::function<void(QTreeWidgetItem*)> selectRecursive = [&](QTreeWidgetItem* parent){
+                if(!parent)return;
+                parent->setExpanded(true);
+                for(int index=0;index<parent->childCount();++index){
+                    auto* child=parent->child(index);
+                    child->setSelected(true);
+                    selectRecursive(child);
+                }
+            };
+            selectRecursive(item);
             m_tree->setCurrentItem(item);
         }
         // 批次行的成员由 SelectedObjectNodes/SelectedRoiNodes 展开计数；
@@ -392,30 +445,48 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         if(!node["isVisible"].isBool())return;
         const bool visible=item->checkState(0)==Qt::Checked;
         if(node["kind"]=="group"){
-            // 分组眼睛是组内投影的批量显隐；改动子项时不再重复触发单对象菜单逻辑。
+            // 分组眼睛递归到所有真实叶子；嵌套组复选框同态，但选择仍是独立集合。
             const QSignalBlocker blocker(m_tree);
-            for(int index=0;index<item->childCount();++index){
-                auto* child=item->child(index);
-                if(child->checkState(0)!=(visible?Qt::Checked:Qt::Unchecked))
-                    child->setCheckState(0,visible?Qt::Checked:Qt::Unchecked);
-            }
+            const std::function<void(QTreeWidgetItem*)> setRecursive = [&](QTreeWidgetItem* parent) {
+                for (int index = 0; index < parent->childCount(); ++index) {
+                    auto* child = parent->child(index);
+                    if (child->flags() & Qt::ItemIsUserCheckable)
+                        child->setCheckState(0, visible ? Qt::Checked : Qt::Unchecked);
+                    setRecursive(child);
+                }
+            };
+            setRecursive(item);
             // 只下发状态确实变化的叶项；组内已一致时不再产生逐对象请求风暴。
-            for(const auto value:node["children"].toArray()){
-                const auto leaf=value.toObject();
-                if(!leaf["isVisible"].isBool() || leaf["isVisible"].toBool()==visible)continue;
-                SendObjectAction(leaf["sourceDatasetId"].toString(),leaf["id"].toString(),leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",visible}});
-            }
+            const std::function<void(const QJsonArray&)> sendLeafChanges = [&](const QJsonArray& children) {
+                for (const auto value : children) {
+                    const auto leaf = value.toObject();
+                    if (leaf["kind"].toString() == "group") {
+                        sendLeafChanges(leaf["children"].toArray());
+                        continue;
+                    }
+                    if (!leaf["isVisible"].isBool() || leaf["isVisible"].toBool() == visible) continue;
+                    SendObjectAction(leaf["sourceDatasetId"].toString(), leaf["id"].toString(),
+                        leaf["isVolume"].toBool() ? "SetVolumeVisible" : "Visibility", {{"isVisible", visible}});
+                }
+            };
+            sendLeafChanges(node["children"].toArray());
             return;
         }
         SendObjectAction(node["sourceDatasetId"].toString(),node["id"].toString(),node["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",visible}});
-        // 分组眼睛跟随成员：全选/半选/全不选，避免分组与成员状态自相矛盾。
-        if(auto* parent=item->parent()){
-            const auto node=parent->data(0,Qt::UserRole).toJsonObject();
-            if(node["kind"]=="group" && node["isVisible"].isBool()){
-                const QSignalBlocker blocker(m_tree);int checked=0;
-                for(int index=0;index<parent->childCount();++index)if(parent->child(index)->checkState(0)==Qt::Checked)++checked;
-                parent->setCheckState(0,checked==0?Qt::Unchecked:checked==parent->childCount()?Qt::Checked:Qt::PartiallyChecked);
+        // 分组眼睛递归向上：嵌套组按直接子项聚合为全选/半选/全不选。
+        for (auto* parent = item->parent(); parent; parent = parent->parent()) {
+            const auto parentNode = parent->data(0, Qt::UserRole).toJsonObject();
+            if (parentNode["kind"] != "group" || !parentNode["isVisible"].isBool()) continue;
+            int checked = 0, partial = 0;
+            for (int index = 0; index < parent->childCount(); ++index) {
+                const auto state = parent->child(index)->checkState(0);
+                if (state == Qt::Checked) ++checked;
+                else if (state == Qt::PartiallyChecked) ++partial;
             }
+            const auto aggregate = checked == parent->childCount() ? Qt::Checked
+                : (checked == 0 && partial == 0) ? Qt::Unchecked : Qt::PartiallyChecked;
+            const QSignalBlocker blocker(m_tree);
+            parent->setCheckState(0, aggregate);
         }
     });
     connect(m_search,&QLineEdit::textChanged,this,[this]{FilterObjects();});
@@ -441,7 +512,8 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         if((item->flags()&Qt::ItemIsSelectable) && !item->isSelected()){
             m_tree->clearSelection();item->setSelected(true);
         }
-        m_tree->setCurrentItem(item);
+        // 右键已选中项只更新 current，不收起 Ctrl 多选：菜单必须看到完整已选 refs。
+        m_tree->setCurrentItem(item,0,QItemSelectionModel::NoUpdate);
         const auto selected=m_tree->selectedItems();
         const auto node=item->data(0,Qt::UserRole).toJsonObject(); const auto ref=node["ref"].toString();
         const auto id=node["id"].toString();
@@ -455,6 +527,9 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             for(int index=0;index<item->childCount();++index)
                 item->child(index)->setSelected(true);
         }
+        // 右键点击只改变当前项；若 selection 未变不会触发 itemSelectionChanged，
+        // 这里显式刷新上下文，保证显式 primary 与实际当前项一致。
+        UpdateSelectionSummary();
         if(isRoi || isGroup){
             // batch-11 110：菜单顺序/分组语义与图册一致；分组行展开为成员，不计入已选数。
             const auto leaves=SelectedRoiNodes();
@@ -484,14 +559,19 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const bool sameSource=leafSources.size()<=1;
             const bool sameParent=leafParents.size()<=1;
             if(!leaves.isEmpty()){
-                auto* input=menu.addAction(QStringLiteral("设为 ROI 区域输入源"),this,[this,leaves,leafSources]{
+                auto* input=menu.addAction(QStringLiteral("设置为 ROI 输入"),this,[this,leaves,leafSources]{
                     QJsonArray refs,names;
                     for(const auto& value:leaves){
                         const auto leaf=value.toObject();
                         refs.append(leaf["ref"].toString());
                         names.append(leaf["title"].toString());
                     }
-                    QJsonObject patch{{"refs",refs},{"names",names}};
+                    // 显式 primary 只在“当前项=真实 ROI 且被选中且属于本次 refs”时随快照传入；
+                    // 组容器/无当前对象时传空，由参数页让差集明确失败而不是偷取首个。
+                    QString primaryRef=GetSelectionContext().primaryRef;
+                    if(!primaryRef.isEmpty()&&!refs.contains(QJsonValue(primaryRef)))
+                        primaryRef.clear();
+                    QJsonObject patch{{"refs",refs},{"names",names},{"primaryRef",primaryRef}};
                     if(leafSources.size()==1)patch["$sourceDatasetId"]=*leafSources.begin();
                     if(onAction)onAction("Roi","SetRoiInputs",patch);
                 });
@@ -844,23 +924,27 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             }
             if(!placed)AppendToCategory(root,"ROI",draft);
         }
-        // 本地新建分组归 ROI 分类；无子项时计数为 0，刷新目录后仍保留。
+        // 本地分组：空组可存在；顶层组归其算法分类，嵌套组由 BuildSourceRoots 递归展开。
         for(const auto& local : m_localGroups) {
+            if(!local.parentId.isEmpty()) continue;
+            const auto categoryTitle = AlgorithmParentTitle(local.parentKey);
+            if(categoryTitle.isEmpty()) continue;
             bool present=false;
             for(const auto value : root["children"].toArray()) {
                 const auto category=value.toObject();
-                if(category["title"]!="ROI")continue;
+                if(category["title"]!=categoryTitle)continue;
                 for(const auto child : category["children"].toArray()) {
                     const auto node=child.toObject();
-                    if(node["kind"]=="group" && node["title"].toString()==local){present=true;break;}
+                    if(node["kind"]=="group" && node["id"].toString()==local.id){present=true;break;}
                 }
             }
             if(!present){
-                auto localNode=GroupNode(local,QJsonArray{});
-                // 本地空组只存在于当前会话；首次拖入 ROI 后由后端元信息接管。
-                localNode["id"]="local-group:"+local;
+                auto localNode=GroupNode(local.name,QJsonArray{});
+                localNode["id"]=local.id;
                 localNode["isLocal"]=true;
-                AppendToCategory(root,"ROI",localNode);
+                localNode["parentKey"]=local.parentKey;
+                localNode["sourceDatasetId"]=local.sourceDatasetId;
+                AppendToCategory(root,categoryTitle,localNode);
             }
         }
         QSet<QString> nested;
@@ -893,7 +977,18 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool candidate=id.startsWith("artifact-candidate:") || id.startsWith("edit-preview:");
             const bool part=id.startsWith("part:");
             const bool partGroup=id.startsWith("part-batch:") || id=="parts-unbatched";
-            if(!reference && !surface && !result && !candidate && !part && !partGroup) continue;
+            // 真实裁切结果节点只在 catalog 有已发布结果时出现；无产出不预建裁切目录。
+            const bool cropOutput=id.startsWith("crop-output:");
+            if(!reference && !surface && !result && !candidate && !part && !partGroup && !cropOutput) continue;
+            if(cropOutput){
+                const auto ref=id.mid(QStringLiteral("crop-output:").size());
+                if(ref.isEmpty()) continue;
+                represented.insert(ref);
+                node["ref"]=ref;node["id"]="crop:"+ref;
+                node["kind"]="crop-result";node["parentKey"]="crop";
+                AppendToCategory(root,"裁切",node);
+                continue;
+            }
             if(partGroup){
                 // 批次保持自身 id 与子项；成员已收在批次下，不再平铺重复。
                 node["kind"]="part-batch";
@@ -976,7 +1071,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         }
         // 分类顺序按原型固定，空分类不显示；数据分类只在存在其他体数据时出现。
         QJsonArray ordered;
-        const QStringList order{"数据","ROI","表面测定","表面与参考","标签结果","零件目录","分析结果"};
+        const QStringList order{"数据","ROI","裁切","表面测定","表面与参考","标签结果","零件目录","分析结果"};
         for(const auto& title:order){
             for(const auto value:root["children"].toArray()){
                 const auto category=value.toObject();
@@ -1009,6 +1104,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                         || node["parentKey"].toString()==QStringLiteral("roi"));
                 else item->setExpanded(node["kind"]!="part-batch");}
             else if(parent->indexOfChild(item)!=i){parent->takeChild(parent->indexOfChild(item));parent->insertChild(i,item);}
+            const auto previousNode=item->data(0,Qt::UserRole).toJsonObject();
+            const int previousChildren=previousNode["children"].toArray().size();
             if(item->data(0,Qt::UserRole).toJsonObject()!=node) {
                 item->setData(0,Qt::UserRole,node);item->setText(0,node["title"].toString());
                 item->setText(1,node["kind"]=="group"?(node.contains("sourceDatasetId")
@@ -1018,6 +1115,11 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     :node["kind"]=="category" && node.contains("count")?QString::number(node["count"].toInt())
                     :QString());
                 item->setTextAlignment(1,Qt::AlignRight|Qt::AlignVCenter);
+                // 用户口径：检测区域只是 folder/group 视觉，不是真实对象。
+                if(node["kind"].toString()=="group")
+                    item->setIcon(0,style()->standardIcon(QStyle::SP_DirIcon));
+                else
+                    item->setIcon(0,QIcon());
                 auto flags=item->flags();
                 const bool selectable = node.contains("selectable")
                     ? node["selectable"].toBool() : node["kind"]!="empty";
@@ -1037,7 +1139,15 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     : node["tooltip"].toString());
                 item->setData(0,Qt::AccessibleTextRole,node["title"].toString());
             }
-            reconcile(item,node["children"].toArray()); if(NodeTreeKey(node)==selectedKey)m_tree->setCurrentItem(item);
+            reconcile(item,node["children"].toArray());
+            // 组默认展开到真实成员；用户收起后，成员数不变时保持收起。
+            const int childCount=node["children"].toArray().size();
+            if(node["kind"].toString()=="group" && childCount>0 && (created || previousChildren!=childCount)){
+                item->setExpanded(true);
+                for(auto* ancestor=item->parent();ancestor;ancestor=ancestor->parent())
+                    ancestor->setExpanded(true);
+            }
+            if(NodeTreeKey(node)==selectedKey)m_tree->setCurrentItem(item);
         }
         for(auto* item:old) delete item;
     };
@@ -1247,38 +1357,72 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             AppendToSourceCategory(roots, sourceId, key, child);
         }
     }
-    // 本地空组按创建时所属数据源归位；没有记录时退回当前源，不跨源复制。
-    for (const auto& name : m_localGroups) {
-        auto sourceId = m_localGroupSource.value(name);
-        // 多源下不把来源不明的本地组猜给当前源；单源仍可唯一回退。
-        if (sourceId.isEmpty() && sourceOrder.size() == 1) sourceId = currentSource;
-        if (sourceId.isEmpty()) continue;
-        bool present = false;
-        for (const auto value : roots) {
-            const auto root = value.toObject();
-            if (root["sourceDatasetId"].toString() != sourceId) continue;
-            const auto category = FindSourceCategory(root, QStringLiteral("roi"));
-            for (const auto child : category["children"].toArray())
-                if (child.toObject()["title"].toString() == name) { present = true; break; }
-        }
-        if (!present) {
-            auto group = SourceGroupNode(sourceId, QStringLiteral("roi"), name, QJsonArray{});
-            group["isLocal"] = true;
-            group["id"] = "local-group:" + sourceId + ":" + name;
-            AppendToSourceCategory(roots, sourceId, QStringLiteral("roi"), group);
-        }
-    }
-    // 分类收尾：组在前、对象在后；计数按成员/对象/批次计算，空父节点保留 0。
+    // 本地分组：空组保留、可嵌套；按记录 source+parentKey+parentId 递归展开。
+    const std::function<QJsonArray(const QString&, const QString&, const QString&)> buildLocalGroups =
+        [&](const QString& sourceId, const QString& parentKey, const QString& parentId) {
+            QJsonArray result;
+            for (const auto& record : m_localGroups) {
+                if (record.sourceDatasetId != sourceId || record.parentKey != parentKey
+                    || record.parentId != parentId) continue;
+                auto group = SourceGroupNode(sourceId, parentKey, record.name, QJsonArray{});
+                group["id"] = record.id;
+                group["isLocal"] = true;
+                auto nested = buildLocalGroups(sourceId, parentKey, record.id);
+                group["children"] = nested;
+                group["count"] = CountGroupLeaves(nested);
+                result.append(group);
+            }
+            return result;
+        };
     for (int rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
         auto root = roots[rootIndex].toObject();
+        const auto sourceId = root["sourceDatasetId"].toString();
         auto children = root["children"].toArray();
         for (int index = 0; index < children.size(); ++index) {
             auto category = children[index].toObject();
             if (category["kind"].toString() != "category") continue;
-            category["children"] = GroupsFirst(category["children"].toArray());
-            category["count"] = CountCategoryItems(category);
+            const auto key = category["parentKey"].toString();
+            if (key.isEmpty()) continue;
+            auto localChildren = category["children"].toArray();
+            for (const auto value : buildLocalGroups(sourceId, key, QString()))
+                localChildren.append(value);
+            category["children"] = localChildren;
             children[index] = category;
         }
+        root["children"] = children;
+        roots[rootIndex] = root;
+    }
+    // 分类收尾：组在前、对象在后；仅保留有真实产出的算法目录（空目录回收），计数不含草稿。
+    for (int rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
+        auto root = roots[rootIndex].toObject();
+        auto children = root["children"].toArray();
+        QJsonArray kept;
+        for (int index = 0; index < children.size(); ++index) {
+            auto category = children[index].toObject();
+            if (category["kind"].toString() != "category") { kept.append(category); continue; }
+            category["children"] = GroupsFirst(category["children"].toArray());
+            category["count"] = CountCategoryItems(category);
+            // 算法目录仅在“有真实产出或有用户显式分组”时生成；空算法目录仍回收。
+            bool hasOutput = false;
+            bool hasExplicitGroup = false;
+            for (const auto childValue : category["children"].toArray()) {
+                const auto child = childValue.toObject();
+                const auto kind = child["kind"].toString();
+                if (kind == "group") {
+                    if (child["isLocal"].toBool()) hasExplicitGroup = true;
+                    for (const auto memberValue : child["children"].toArray())
+                        if (memberValue.toObject()["kind"].toString() != QStringLiteral("roi-draft")) {
+                            hasOutput = true; break;
+                        }
+                }
+                else if (kind != "category" && kind != "root" && kind != QStringLiteral("roi-draft")) {
+                    hasOutput = true;
+                }
+                if (hasOutput) break;
+            }
+            if (hasOutput || hasExplicitGroup) kept.append(category);
+        }
+        children = kept;
         root["children"] = children;
         roots[rootIndex] = root;
     }
@@ -1300,20 +1444,49 @@ void ObjectBrowser::AddLocalGroup()
         ShowTreeStatus(QStringLiteral("无法确定新分组所属数据源，未创建。"));
         return;
     }
-    const auto name=QString("新分组 %1").arg(++m_localGroupCount);
-    m_localGroups.append(name);
-    m_localGroupSource.insert(name, sourceId);
+    // 选中分组时建子组；选中分类时挂到该算法；否则默认 ROI。空组也保留其算法路径。
+    QString parentKey = QStringLiteral("roi");
+    QString parentId;
+    if(auto* current=m_tree->currentItem()){
+        const auto node=current->data(0,Qt::UserRole).toJsonObject();
+        const auto kind=node["kind"].toString();
+        if(kind=="group" && node["isLocal"].toBool()){
+            parentKey=node["parentKey"].toString(QStringLiteral("roi"));
+            parentId=node["id"].toString();
+        }
+        else if(kind=="category"){
+            const auto key=node["parentKey"].toString();
+            if(!key.isEmpty()) parentKey=key;
+        }
+    }
+    LocalGroupRecord record;
+    ++m_localGroupSerial;
+    record.id=QStringLiteral("local-group:%1:%2:%3").arg(sourceId,parentKey).arg(m_localGroupSerial);
+    record.name=QStringLiteral("新分组 %1").arg(m_localGroupSerial);
+    record.sourceDatasetId=sourceId;
+    record.parentKey=parentKey;
+    record.parentId=parentId;
+    m_localGroups.append(record);
     Rebuild();
-    // 重建后定位新分组，保持“新建即选中”的原型行为。
+    // 重建后定位新分组并展开祖先，保持“新建即可见成员/子组”的交互。
     QTreeWidgetItemIterator it(m_tree);
     while(*it){auto* item=*it;++it;
-        if(item->text(0)==name && item->data(0,Qt::UserRole).toJsonObject()["kind"]=="group"){
-            m_tree->setCurrentItem(item);m_tree->scrollToItem(item);item->parent()->setExpanded(true);break;}}
+        if(item->data(0,Qt::UserRole).toJsonObject()["id"].toString()==record.id){
+            m_tree->setCurrentItem(item);m_tree->scrollToItem(item);
+            for(auto* ancestor=item;ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
+            break;}}
 }
 bool ObjectBrowser::DeleteLocalGroup(const QString& title)
 {
-    if(!m_localGroups.removeAll(title))return false;
-    m_localGroupSource.remove(title);
+    int index=-1;
+    for(int i=0;i<m_localGroups.size();++i)
+        if(m_localGroups.at(i).name==title){index=i;break;}
+    if(index<0)return false;
+    // 删除组只移除组织层：子组提升到被删组的父级，对象成员保持后端归属，不删数据。
+    const auto parentId=m_localGroups.at(index).parentId;
+    for(auto& record:m_localGroups)
+        if(record.parentId==m_localGroups.at(index).id)record.parentId=parentId;
+    m_localGroups.removeAt(index);
     Rebuild();
     return true;
 }
@@ -1335,28 +1508,26 @@ QJsonArray ObjectBrowser::SelectedRoiNodes() const
 {
     QJsonArray selected;
     QSet<QString> seen;
-    const auto append = [&selected, &seen](const QJsonObject& node) {
-        if (node["kind"].toString() != "roi") return;
+    // 组/批次行不计入已选对象；递归展开到所有真实 ROI 对象（含仍有子产出的父 ROI）。
+    std::function<void(const QJsonObject&)> append = [&](const QJsonObject& node) {
+        const auto kind = node["kind"].toString();
+        if (kind == "group" || kind == "part-batch") {
+            for (const auto child : node["children"].toArray()) append(child.toObject());
+            return;
+        }
+        if (kind != "roi") return;
         const auto id = node["id"].toString();
         const auto key = NodeTreeKey(node);
-        if (id.isEmpty() || seen.contains(key)) return;
-        seen.insert(key);
-        selected.append(node);
+        if (!id.isEmpty() && !seen.contains(key)) {
+            seen.insert(key);
+            selected.append(node);
+        }
+        // 含 derived ROI 子节点的父 ROI 也是真实对象；继续收集其 ROI 后代，排除结果/容器。
+        for (const auto child : node["children"].toArray())
+            append(child.toObject());
     };
-    for (auto* item : m_tree->selectedItems()) {
-        if (!item) continue;
-        const auto node = item->data(0, Qt::UserRole).toJsonObject();
-        const auto kind = node["kind"].toString();
-        if (kind == "roi") {
-            append(node);
-            continue;
-        }
-        // 分组/批次行不计入已选对象；展开为成员后只保留真正 ROI 叶节点。
-        if (kind == "group" || kind == "part-batch") {
-            for (int index = 0; index < item->childCount(); ++index)
-                append(item->child(index)->data(0, Qt::UserRole).toJsonObject());
-        }
-    }
+    for (auto* item : m_tree->selectedItems())
+        if (item) append(item->data(0, Qt::UserRole).toJsonObject());
     return selected;
 }
 QJsonArray ObjectBrowser::SelectedObjectNodes() const
@@ -1399,17 +1570,25 @@ QJsonArray ObjectBrowser::SelectedCropNodes() const
     }
     return selected;
 }
+QJsonObject ObjectBrowser::PrimaryNodeFromCurrent() const
+{
+    if (!m_tree) return {};
+    auto* current = m_tree->currentItem();
+    if (!current || !current->isSelected()) return {};
+    const auto node = current->data(0, Qt::UserRole).toJsonObject();
+    const auto kind = node["kind"].toString();
+    // 容器/分类/源/批次/草稿不是运算对象；当前项在这些行上时不存在显式 primary。
+    if (kind == "root" || kind == "category" || kind == "group"
+        || kind == "part-batch" || kind == "volume" || kind == "empty"
+        || kind == "roi-draft") return {};
+    if (node["ref"].toString().isEmpty()) return {};
+    return node;
+}
 void ObjectBrowser::UpdateSelectionSummary()
 {
     const auto roiSelected = SelectedRoiNodes();
     const auto cropSelected = SelectedCropNodes();
     const auto objects = SelectedObjectNodes();
-    const auto isObjectNode = [](const QJsonObject& node) {
-        const auto kind = node["kind"].toString();
-        return kind != "root" && kind != "category" && kind != "group"
-            && kind != "part-batch" && kind != "volume" && kind != "empty"
-            && kind != "roi-draft";
-    };
     ObjectSelectionContext context;
     for (const auto value : objects) {
         const auto node = value.toObject();
@@ -1420,19 +1599,21 @@ void ObjectBrowser::UpdateSelectionSummary()
         if (!ref.isEmpty()) context.selectedRefs.append(ref);
     }
     context.count = objects.size();
-    QJsonObject primary;
+    QJsonObject primary = PrimaryNodeFromCurrent();
+    // 显式 primary 只来自“当前项=真实对象且被选中”；无显式 primary 时保持空，
+    // 不从已选列表偷取首个，调用方（差集）必须据此拒绝而不是暗猜 base。
     if (auto* current = m_tree->currentItem()) {
         const auto node = current->data(0, Qt::UserRole).toJsonObject();
-        if (current->isSelected() && isObjectNode(node)) primary = node;
-        else if (node["kind"].toString() == "part-batch" && current->isSelected())
+        if (node["kind"].toString() == "part-batch" && current->isSelected())
             context.batchId = node["id"].toString();
-        else if (auto* parent = current->parent()) {
-            const auto parentNode = parent->data(0, Qt::UserRole).toJsonObject();
-            if (parentNode["kind"].toString() == "part-batch")
-                context.batchId = parentNode["id"].toString();
+        else if (primary.isEmpty()) {
+            if (auto* parent = current->parent()) {
+                const auto parentNode = parent->data(0, Qt::UserRole).toJsonObject();
+                if (parentNode["kind"].toString() == "part-batch")
+                    context.batchId = parentNode["id"].toString();
+            }
         }
     }
-    if (primary.isEmpty() && !objects.isEmpty()) primary = objects.first().toObject();
     if (!primary.isEmpty()) {
         context.primaryId = primary["id"].toString();
         context.primaryRef = primary["ref"].toString();
@@ -1647,6 +1828,10 @@ void ObjectBrowser::SetNodeChecked(const QString& titlePrefix, bool checked,
         if(!node["isVisible"].isBool())continue;
         item->setCheckState(0,checked?Qt::Checked:Qt::Unchecked);return;
     }
+}
+void ObjectBrowser::ShowSelectionStatus(const QString& text)
+{
+    ShowTreeStatus(text);
 }
 void ObjectBrowser::SetSearchText(const QString& text)
 {

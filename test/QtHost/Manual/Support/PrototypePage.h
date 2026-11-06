@@ -205,8 +205,10 @@ public:
     void SetRoiSelection(const QString& name, const QString& ref, int count);
     // 裁切页同源投影入口：72 从统一 SelectionContext/树胶水调用，参数栏不内嵌场景树。
     void SetCropSelection(const QString& name, const QString& ref, int count);
-    // 树端“设为 ROI 区域输入源”的只读输入列表；集合/形态学/分量/反选/变换共用。
-    void SetRoiInputs(const QStringList& names, const QStringList& refs);
+    // 树端原子选择上下文：refs 为展开后的实际 ROI，primaryRef 为显式主 ROI（差集 base）。
+    // 旧两参调用按“无 primary”处理，不默认取 refs.first。
+    void SetRoiInputs(const QStringList& names, const QStringList& refs,
+        const QString& primaryRef = QString());
     QStringList GetRoiInputRefs() const { return m_roiInputRefs; }
     // ROI 草稿由场景树“草稿”节点保存/丢弃；页面不再保留页脚按钮。
     bool HasRoiDraft() const;
@@ -323,6 +325,8 @@ private:
     QLineEdit* m_roiTargetEditField = nullptr;
     QStringList m_roiInputNames;
     QStringList m_roiInputRefs;
+    // 显式主 ROI（差集 base）；空表示未指定，旧两参 SetRoiInputs 不会自动填首项。
+    QString m_roiInputPrimaryRef;
     QString m_selectedRoiName;
     QString m_selectedRoiRef;
     int m_selectedRoiCount = 0;
@@ -419,6 +423,9 @@ private:
     void ApplyRoiBrushParameters();
     QString m_roiExpressionAuto;
     QString RoiFieldRef(const QString& id) const;
+    // 差集 primary 必须是显式传入的实际 ROI、在 refs 中且与所有输入同源。
+    bool RoiInputPrimaryValid(QString* reason = nullptr) const;
+    void RefreshSetOperationAvailability();
     void ResetRoiSession();
     void QueueRoiSync();
     void SyncRoiEditTarget();
@@ -554,6 +561,7 @@ private:
     FieldWidgets* FindFieldWidgets(const QString& fieldId);
     // 裁切 3×3 输入表与预览/结果批次、属性投影都只读现有 observed/catalog 数据。
     void RefreshCropGrid();
+    void RefreshRoundedGrid();
     void RefreshCropProjection();
     void ApplyField(const ProtoField& field, bool dispatch);
     // 单个显示字段直接下发目标视图，避免把互斥的 Set 字段一起提交。

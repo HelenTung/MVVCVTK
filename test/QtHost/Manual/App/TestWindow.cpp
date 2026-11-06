@@ -38,6 +38,9 @@
 #include <QAbstractScrollArea>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
+#include <QItemSelectionModel>
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QComboBox>
@@ -1239,19 +1242,45 @@ void TestWindow::BuildSceneDock()
     m_objects->onSelection=[this](const QJsonArray& selected){
         auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
         if(!roiPage)return;
-        // 冻结语义仍是“单 ROI 名称/引用、多选计数”；但停车数据源的选中不能写进
-        // 活动源参数栏，避免把另一个数据集的编辑目标显示成当前目标。
+        // 选中只投影摘要/输入列表，不触发 Edit/Activate/Commit。
+        // 停车数据源的选中不能写进活动源参数栏；跨源批选明确拒绝并清空投影。
         const auto activeSource=SourceIdForRuntime(m_activeRuntime);
+        bool foreignSource=false;
         for(const auto value:selected){
             const auto source=value.toObject()["sourceDatasetId"].toString();
-            if(!source.isEmpty() && source!=activeSource){roiPage->SetRoiSelection(QString(),QString(),0);return;}
+            if(!source.isEmpty() && source!=activeSource){foreignSource=true;break;}
         }
+        if(foreignSource){
+            roiPage->SetRoiSelection(QString(),QString(),0);
+            // 普通选择（含非法跨源）不改已显式绑定的运算输入；输入只在右键快照、
+            // 源切换或真实删除事件时失效。
+            if(m_objects)m_objects->ShowSelectionStatus(QStringLiteral("跨源选择不能作为同一运算输入。"));
+            return;
+        }
+        QStringList names,refs;
+        for(const auto value:selected){
+            const auto node=value.toObject();
+            names.append(node["title"].toString());
+            refs.append(node["ref"].toString());
+        }
+        // 普通单/多/组选只更新选择投影；已绑定 input 集合与 primary 只由树右键
+        // “设置为 ROI 输入”快照，不因后续普通换选/刷新暗改。
+        const auto primaryRef=m_objects?m_objects->GetSelectionContext().primaryRef:QString();
+        const bool primaryValid=!primaryRef.isEmpty()&&refs.contains(primaryRef);
         if(selected.size()==1){
             const auto node=selected.at(0).toObject();
             roiPage->SetRoiSelection(node["title"].toString(),node["ref"].toString(),1);
         }else{
             roiPage->SetRoiSelection(QString(),QString(),selected.size());
         }
+        std::cout<<"TREE_SELECT count="<<selected.size()
+                 <<" source="<<activeSource.toStdString()
+                 <<" primary="<<(primaryValid?primaryRef.toStdString():"none")
+                 <<" primaryMatched="<<(primaryValid?1:0)
+                 <<" inputTouched=0"
+                 <<" refs=";
+        for(const auto& ref:refs)std::cout<<ref.toStdString()<<",";
+        std::cout<<'\n';
     };
     // 裁切页只接收裁切类叶的权威选择；ROI/体数据等异类节点不得写入裁切引用。
     m_objects->onCropSelection=[this](const QJsonArray& selected){
@@ -1381,14 +1410,71 @@ void TestWindow::BuildSceneDock()
             return;
         }
         // ROI 草稿节点：保存/丢弃直接调用页面草稿接口，不经过参数表单。
-        // 树端“设为 ROI 区域输入源”：只读输入列表进入参数栏，运算共用。
+        // 树端统一“设置为 ROI 输入”：按当前算法页路由；选择本身不触发任何运算。
         if(module=="Roi" && action=="SetRoiInputs"){
-            auto* roiPage=GetPageForRuntime(targetRuntime,"roi");
-            if(!roiPage)return;
             QStringList refs,names;
             for(const auto& value:values.value("refs").toArray())refs.append(value.toString());
             for(const auto& value:values.value("names").toArray())names.append(value.toString());
-            roiPage->SetRoiInputs(names,refs);
+            if(refs.isEmpty()){
+                ShowMessage(QStringLiteral("未选择 ROI 对象，未写入输入。"));
+                return;
+            }
+            const auto activePageId=ActivePage()?ActivePage()->GetPageId():QString();
+            // 裁切页的裁切范围 ROI 只有单 ref 能力：多选明确拒绝，不静默取首个。
+            if(targetIsActive && activePageId==QStringLiteral("crop")){
+                if(refs.size()!=1){
+                    ShowMessage(QStringLiteral("裁切范围 ROI 只接受单个 ROI；当前选择了 %1 个，未写入。").arg(refs.size()));
+                    std::cout<<"CROP_INPUT_REJECT count="<<refs.size()<<'\n';
+                    return;
+                }
+                auto* cropPage=GetPageForRuntime(targetRuntime,"crop");
+                auto* edit=cropPage?cropPage->findChild<QLineEdit*>(QStringLiteral("crop-region")):nullptr;
+                if(!edit){
+                    ShowMessage(QStringLiteral("裁切页不可用，未写入裁切范围 ROI。"));
+                    return;
+                }
+                {
+                    const QSignalBlocker blocker(edit);
+                    edit->setProperty("refId",refs.at(0));
+                    edit->setText(names.value(0));
+                }
+                QMetaObject::invokeMethod(edit,"editingFinished");
+                std::cout<<"CROP_INPUT ref="<<refs.at(0).toStdString()
+                         <<" source="<<requestedSource.toStdString()<<" count=1\n";
+                ShowMessage(QStringLiteral("已设置为裁切范围 ROI。"));
+                return;
+            }
+            auto* roiPage=GetPageForRuntime(targetRuntime,"roi");
+            if(!roiPage)return;
+            // 右键快照携带树端显式 primary（当前真实 ROI）；再次校验必须属于本次 refs
+            // 且与请求源一致，否则按“无 primary”处理，让差集拒绝而不是暗猜首个。
+            const auto inputSource=SourceIdForRuntime(targetRuntime);
+            QString inputPrimary=values.value("primaryRef").toString();
+            if(!inputPrimary.isEmpty()&&!refs.contains(inputPrimary)){
+                std::cout<<"ROI_INPUT_PRIMARY_REJECT reason=not_in_refs ref="
+                         <<inputPrimary.toStdString()<<'\n';
+                inputPrimary.clear();
+            }
+            if(!inputSource.isEmpty()&&!requestedSource.isEmpty()
+                &&inputSource!=requestedSource){
+                std::cout<<"ROI_INPUT_SOURCE_REJECT input="<<inputSource.toStdString()
+                         <<" requested="<<requestedSource.toStdString()<<'\n';
+                ShowMessage(QStringLiteral("ROI 输入源与当前数据集不一致，未写入。"));
+                return;
+            }
+            roiPage->SetRoiInputs(names,refs,inputPrimary);
+            // 快照而不是每次普通选择都改输入：后续普通换选/刷新不影响这份绑定。
+            m_boundRoiInputNames=names;
+            m_boundRoiInputRefs=refs;
+            m_boundRoiInputPrimary=inputPrimary;
+            m_boundRoiInputSource=inputSource;
+            std::cout<<"ROI_INPUT count="<<refs.size()
+                     <<" source="<<inputSource.toStdString()
+                     <<" primary="<<(inputPrimary.isEmpty()?"none":inputPrimary.toStdString())
+                     <<" primaryMatched="<<(inputPrimary.isEmpty()?0:1)
+                     <<" refs=";
+            for(const auto& ref:refs)std::cout<<ref.toStdString()<<",";
+            std::cout<<'\n';
             navigateIfActive("Roi");
             return;
         }
@@ -1431,16 +1517,45 @@ void TestWindow::BuildSceneDock()
                     std::cout<<"OBJECTACTION "<<module.toStdString()<<" UnloadResult "<<objectId.toStdString()
                              <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
             };
-            if(switchTo.isEmpty()){ sendUnload(); return; }
+            // 真实卸载/成功切源才失效旧输入：只清与被卸载源一致的那份快照与页模型；
+            // 失败、被拒、取消、普通刷新/折叠不调用。
+            const auto sourceBefore=SourceIdForRuntime(targetRuntime);
+            // 回调可能晚于 runtime/page 销毁：用 QPointer，销毁后只清 Host 快照，不碰悬空页。
+            QPointer<PrototypePage> roiPageForClear=GetPageForRuntime(targetRuntime,"roi");
+            auto clearBoundInputs=[this,roiPageForClear](const QString& reason,const QString& source){
+                if(source.isEmpty()||m_boundRoiInputSource.isEmpty()||m_boundRoiInputSource!=source)
+                    return;
+                m_boundRoiInputNames.clear();
+                m_boundRoiInputRefs.clear();
+                m_boundRoiInputPrimary.clear();
+                m_boundRoiInputSource.clear();
+                if(roiPageForClear)
+                    roiPageForClear->SetRoiInputs(QStringList{},QStringList{},QString());
+                std::cout<<"ROI_INPUT_INVALIDATE reason="<<reason.toStdString()
+                         <<" source="<<source.toStdString()<<'\n';
+            };
+            if(switchTo.isEmpty()){
+                auto params=page->GetActionParameters("UnloadResult");
+                for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+                page->SendAction("UnloadResult",params,[this,module,objectId,clearBoundInputs,sourceBefore](const QString& status,const QJsonObject& result){
+                    std::cout<<"OBJECTACTION "<<module.toStdString()<<" UnloadResult "<<objectId.toStdString()
+                             <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                    if(status=="Succeeded"||status=="SucceededWithDisplayFailure")
+                        clearBoundInputs(QStringLiteral("dataset_unload"),sourceBefore);
+                });
+                return;
+            }
             auto selectParams=page->GetActionParameters("UseData");
             selectParams["graphRevision"]=switchTo;
-            page->SendAction("UseData",selectParams,[this,switchTo,sendUnload](const QString& status,const QJsonObject& result) mutable {
+            page->SendAction("UseData",selectParams,[this,switchTo,sendUnload,clearBoundInputs,sourceBefore](const QString& status,const QJsonObject& result) mutable {
                 std::cout<<"OBJECTACTION Data UseData switch="<<switchTo.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
                 if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
                     ShowMessage("切换当前数据失败，未卸载原数据。");
                     return;
                 }
+                // 切换成功即意味着旧源 ref 已失效：清旧源绑定输入，不等待随后卸载回执。
+                clearBoundInputs(QStringLiteral("data_switch"),sourceBefore);
                 // 切源后显示/观察仍可能占用 workflow；等真正空闲再卸载，避免自己刚切源就被 Busy 拒绝。
                 auto* timer=new QTimer(this);timer->setInterval(100);
                 auto idleSince=std::make_shared<QElapsedTimer>();idleSince->start();
@@ -1557,10 +1672,56 @@ void TestWindow::BuildSceneDock()
         }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&values.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
-            page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
+            const auto unloadSourceBefore=(module=="Data"&&action=="UnloadResult")
+                ?SourceIdForRuntime(targetRuntime):QString();
+            page->SendAction(action,params,[this,module,action,objectId,targetRuntime,unloadSourceBefore](const QString& status,const QJsonObject& result){
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
-                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';});
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                // ROI 真实删除事件：绑定输入里失效的 ref 立即失效（含 primary），
+                // 过滤后回写页面；不是普通换选/刷新造成的暗改。
+                if(action=="Remove"&&module=="Roi"
+                    &&(status=="Succeeded"||status=="SucceededWithDisplayFailure")){
+                    const auto removedRef=objectId.section(':',1);
+                    const auto source=SourceIdForRuntime(targetRuntime);
+                    if(!removedRef.isEmpty()&&!m_boundRoiInputSource.isEmpty()
+                        &&m_boundRoiInputSource==source&&m_boundRoiInputRefs.contains(removedRef)){
+                        QStringList keptNames,keptRefs;
+                        for(int index=0;index<m_boundRoiInputRefs.size();++index){
+                            if(m_boundRoiInputRefs.at(index)==removedRef)continue;
+                            keptRefs<<m_boundRoiInputRefs.at(index);
+                            keptNames<<m_boundRoiInputNames.value(index);
+                        }
+                        if(m_boundRoiInputPrimary==removedRef)m_boundRoiInputPrimary.clear();
+                        m_boundRoiInputRefs=keptRefs;
+                        m_boundRoiInputNames=keptNames;
+                        if(auto* roiPage=GetPageForRuntime(targetRuntime,"roi"))
+                            roiPage->SetRoiInputs(keptNames,keptRefs,m_boundRoiInputPrimary);
+                        std::cout<<"ROI_INPUT_INVALIDATE reason=object_removed source="
+                                 <<source.toStdString()<<" ref="<<removedRef.toStdString()
+                                 <<" count="<<keptRefs.size()
+                                 <<" primary="<<(m_boundRoiInputPrimary.isEmpty()?"none":m_boundRoiInputPrimary.toStdString())<<'\n';
+                    }
+                }
+                // 真实“关闭当前数据”（可见体数据节点）成功后才失效该源绑定；失败/拒绝/取消、
+                // 或卸载的是其它源/派生结果时不清。
+                if(action=="UnloadResult"&&module=="Data"
+                    &&(status=="Succeeded"||status=="SucceededWithDisplayFailure")
+                    &&objectId.startsWith(QStringLiteral("volume:"))
+                    &&!unloadSourceBefore.isEmpty()&&!m_boundRoiInputSource.isEmpty()
+                    &&m_boundRoiInputSource==unloadSourceBefore){
+                    const auto unloadedDataset=objectId.section(':',1).section('@',0,0);
+                    if(!unloadedDataset.isEmpty()
+                        &&unloadedDataset==unloadSourceBefore.section('@',0,0)){
+                        m_boundRoiInputNames.clear();m_boundRoiInputRefs.clear();
+                        m_boundRoiInputPrimary.clear();m_boundRoiInputSource.clear();
+                        if(auto* roiPage=GetPageForRuntime(targetRuntime,"roi"))
+                            roiPage->SetRoiInputs(QStringList{},QStringList{},QString());
+                        std::cout<<"ROI_INPUT_INVALIDATE reason=dataset_unload source="
+                                 <<unloadSourceBefore.toStdString()<<'\n';
+                    }
+                }
+            });
             if(action=="GraphInfo"&&targetIsActive)if(auto* active=ActivePanel()){
                 active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();
                 if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);
@@ -4910,7 +5071,7 @@ bool F1F8TriggerMenu(TestWindow* window, QTreeWidget* tree, QTreeWidgetItem* ite
 {
     if (!window || !tree || !item) return false;
     for (auto* parent = item->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
-    tree->setCurrentItem(item); tree->scrollToItem(item); F1F8Pump(200);
+    tree->setCurrentItem(item,0,QItemSelectionModel::NoUpdate); tree->scrollToItem(item); F1F8Pump(200);
     const QPoint local = tree->visualItemRect(item).center();
     const QPoint global = tree->viewport()->mapToGlobal(local);
     if (!modalContext.isEmpty()) window->ArmModalAutoAnswer(modalContext);
@@ -4972,6 +5133,28 @@ bool TestWindow::ApplyState(const QString& state)
     // 实际逻辑仍按 f1-/f8- 名称分派，避免截图早于异步分割完成。
     if(state.startsWith("fix-f1-") || state.startsWith("fix-f8-"))
         return ApplyState(state.mid(QString("fix-").size()));
+    // 测试状态按会话内真实 ROI 名称解析稳定 ref，再到场景树按 kind+ref（+当前源）找节点；
+    // 显示用类型前缀/glyph 不是业务标识，也不对重名或跨源做宽松匹配。
+    const auto findRoiItemByRefName=[this](QTreeWidget* tree,const QString& name)->QTreeWidgetItem*{
+        const auto session=GetSession();
+        if(!tree||!session)return nullptr;
+        QStringList refs;
+        for(const auto& descriptor:session->GetRoiDescriptors(true))
+            if(QString::fromStdString(descriptor.metadata.name)==name)
+                refs<<GetRefText(descriptor.revision);
+        if(refs.size()!=1)return nullptr;
+        const auto source=SourceIdForRuntime(m_activeRuntime);
+        QTreeWidgetItemIterator it(tree);
+        while(*it){
+            auto* item=*it++;
+            const auto node=item->data(0,Qt::UserRole).toJsonObject();
+            if(node["kind"].toString()!="roi"||node["ref"].toString()!=refs.first())continue;
+            const auto nodeSource=node["sourceDatasetId"].toString();
+            if(!source.isEmpty()&&!nodeSource.isEmpty()&&nodeSource!=source)continue;
+            return item;
+        }
+        return nullptr;
+    };
     // 菜单弹层需要前台焦点，否则 QMenu 会在截图前自动关闭。
     if(state.contains("-menu")){activateWindow();QCoreApplication::processEvents();}
     m_statePopup=nullptr;m_stateSubmenu=nullptr;m_stateReady=true;
@@ -5043,6 +5226,506 @@ bool TestWindow::ApplyState(const QString& state)
             }
         });
         timer->start();return true;
+    }
+    // 两级本地组：空组保留算法路径；嵌套拖动只改组织层，成员/编号不变。
+    if(state=="scene-group-nest"){
+        if(!m_objects)return false;
+        ShowPage("roi");
+        m_objects->AddLocalGroup();
+        m_objects->AddLocalGroup();
+        auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+        if(!tree)return false;
+        QTreeWidgetItem* parent=nullptr;QTreeWidgetItem* child=nullptr;
+        QTreeWidgetItemIterator it(tree);
+        while(*it){auto* item=*it++;const auto node=item->data(0,Qt::UserRole).toJsonObject();
+            if(node["kind"].toString()!="group")continue;
+            if(item->text(0)==QStringLiteral("新分组 1"))parent=item;
+            else if(item->text(0)==QStringLiteral("新分组 2"))child=item;}
+        if(!parent||!child)return false;
+        const bool nested=m_objects->SimulateRoiDrop(child,parent);
+        std::cout<<"GROUP_NEST nested="<<(nested?1:0)<<'\n';
+        for(auto* ancestor=parent;ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
+        m_stateReady=true;
+        return nested;
+    }
+    // 同组两个真实 ROI：选中组行后递归选中全部成员，验证 refs 数量与 primary。
+    if(state=="scene-group-multiselect"){
+        auto* roi=GetModule("Roi");
+        if(!roi)return false;
+        ShowPage("roi");
+        m_stateReady=false;
+        auto step=std::make_shared<int>(0);
+        auto ticks=std::make_shared<int>(0);
+        auto* timer=new QTimer(this);timer->setObjectName("roiGroupMultiSeed");timer->setInterval(700);
+        connect(timer,&QTimer::timeout,this,[this,roi,timer,step,ticks]{
+            const auto session=GetSession();
+            if(!session){timer->stop();timer->deleteLater();m_stateReady=true;return;}
+            const auto rois=session->GetRoiDescriptors(true);
+            if(++*ticks>90&&rois.size()<2){
+                std::cout<<"GROUP_MULTI_TIMEOUT ticks="<<*ticks<<'\n';
+                m_automationExitCode=1;timer->stop();timer->deleteLater();m_stateReady=true;return;
+            }
+            if(*step==0){roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI盒1"},{"group","检测区域"},{"description",""},{"isArchived",false}},[step](const QString& s,const QJsonObject& r){std::cout<<"GROUP_MULTI Begin1 status="<<s.toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+            if(*step==1){roi->SendAction("Commit",QJsonObject{},[step](const QString& s,const QJsonObject& r){std::cout<<"GROUP_MULTI Commit1 status="<<s.toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+            if(*step==2){if(rois.size()<1)return;roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","ROI盒2"},{"group","检测区域"},{"description",""},{"isArchived",false}},[step](const QString& s,const QJsonObject& r){std::cout<<"GROUP_MULTI Begin2 status="<<s.toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+            if(*step==3){roi->SendAction("Commit",QJsonObject{},[step](const QString& s,const QJsonObject& r){std::cout<<"GROUP_MULTI Commit2 status="<<s.toStdString()<<" error="<<r["error"].toInt()<<'\n';});++*step;return;}
+            if(rois.size()>=2){
+                timer->stop();timer->deleteLater();
+                QTimer::singleShot(1600,this,[this]{
+                    if(auto* panel=ActivePanel())panel->Observe();
+                    RefreshObjects();
+                    if(auto* tree=findChild<QTreeWidget*>("workbenchObjects")){
+                        QTreeWidgetItemIterator it(tree);
+                        while(*it){auto* item=*it++;const auto node=item->data(0,Qt::UserRole).toJsonObject();
+                            if(node["kind"].toString()=="group" && node["title"].toString()==QStringLiteral("检测区域")){
+                                tree->clearSelection();item->setSelected(true);tree->setCurrentItem(item);
+                                for(auto* ancestor=item;ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
+                                break;}}
+                    }
+                    m_stateReady=true;
+                });
+            }
+        });
+        timer->start();
+        return true;
+    }
+    // 显式右键 ROI 输入联动：4 个真实 ROI → 右键绑定 1/2/3（primary=1）→ 普通改选 4
+    // → 差集仍 base=1 operands=2/3 → 删除 base 后输入失效且差集禁用，不偷 base=2。
+    // 状态名以 roi- 前缀进入长状态等待，截图会等 m_stateReady 而不是固定 30s 抢拍。
+    if(state=="roi-input-primary-menu"){
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"INPUT_STATE_FAIL no-data\n";
+                    m_automationExitCode=1;m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        auto* roi=GetModule("Roi");
+        auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+        if(!roi||!tree){std::cout<<"INPUT_STATE_FAIL no-roi-or-tree\n";m_automationExitCode=1;return false;}
+        ShowPage("roi");F1F8Pump(600);
+        const auto roiCount=[this]{
+            const auto session=GetSession();
+            return session?static_cast<int>(session->GetRoiDescriptors(true).size()):0;
+        };
+        bool seeded=true;
+        for(int index=1;index<=4&&seeded;++index){
+            const auto name=QStringLiteral("输入ROI%1").arg(index);
+            const int before=roiCount();
+            roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name",name},
+                {"group","输入联动"},{"description",""},{"isArchived",false}},
+                [name](const QString& status,const QJsonObject& result){
+                    std::cout<<"INPUT_SEED Begin name="<<name.toStdString()
+                             <<" status="<<status.toStdString()
+                             <<" error="<<result["error"].toInt()<<'\n';});
+            // Begin 后留出一个事件轮次再提交；提交完成以目录计数增长为准，
+            // 不依赖可能滞后的 hasDraft 观察值。
+            F1F8Pump(900);
+            roi->SendAction("Commit",QJsonObject{},[name](const QString& status,const QJsonObject& result){
+                std::cout<<"INPUT_SEED Commit name="<<name.toStdString()
+                         <<" status="<<status.toStdString()
+                         <<" error="<<result["error"].toInt()<<'\n';});
+            if(!F1F8Wait([roiCount,before]{return roiCount()>before;},90000)){
+                std::cout<<"INPUT_STATE_FAIL commit-timeout name="<<name.toStdString()<<'\n';
+                seeded=false;break;
+            }
+            F1F8Pump(400);
+        }
+        if(!seeded){
+            m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        QTreeWidgetItem* first=nullptr;QTreeWidgetItem* second=nullptr;
+        QTreeWidgetItem* third=nullptr;QTreeWidgetItem* fourth=nullptr;
+        // 目录刷新/观察是异步的：多次 Observe+Refresh 重查，避免提交刚完成就判定缺项。
+        for(int attempt=0;attempt<8;++attempt){
+            if(auto* panel=ActivePanel())panel->Observe();
+            RefreshObjects();F1F8Pump(1200);
+            first=findRoiItemByRefName(tree,QStringLiteral("输入ROI1"));
+            second=findRoiItemByRefName(tree,QStringLiteral("输入ROI2"));
+            third=findRoiItemByRefName(tree,QStringLiteral("输入ROI3"));
+            fourth=findRoiItemByRefName(tree,QStringLiteral("输入ROI4"));
+            if(first&&second&&third&&fourth)break;
+        }
+        auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+        if(!first||!second||!third||!fourth||!page){
+            QStringList roiTitles;
+            QTreeWidgetItemIterator dumpIt(tree);
+            while(*dumpIt){auto* item=*dumpIt++;const auto node=item->data(0,Qt::UserRole).toJsonObject();
+                if(node["kind"].toString()=="roi")roiTitles<<item->text(0);}
+            std::cout<<"INPUT_STATE_FAIL missing-tree-items first="<<(first?1:0)
+                     <<" second="<<(second?1:0)<<" third="<<(third?1:0)
+                     <<" fourth="<<(fourth?1:0)<<" page="<<(page?1:0)
+                     <<" titles="<<roiTitles.join('|').toStdString()<<'\n';
+            m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        const auto nodeOf=[](QTreeWidgetItem* item){
+            return item?item->data(0,Qt::UserRole).toJsonObject():QJsonObject{};
+        };
+        const auto ref1=nodeOf(first)["ref"].toString();
+        const auto ref2=nodeOf(second)["ref"].toString();
+        const auto ref3=nodeOf(third)["ref"].toString();
+        const auto ref4=nodeOf(fourth)["ref"].toString();
+        const auto source=SourceIdForRuntime(m_activeRuntime);
+        std::cout<<"INPUT_REFS source="<<source.toStdString()
+                 <<" roi1="<<ref1.toStdString()
+                 <<" roi2="<<ref2.toStdString()
+                 <<" roi3="<<ref3.toStdString()
+                 <<" roi4="<<ref4.toStdString()<<'\n';
+        // 右键 1/2/3：当前项=ROI1，显式 primary 随菜单动作快照进入页面。
+        tree->clearSelection();
+        first->setSelected(true);second->setSelected(true);third->setSelected(true);
+        tree->setCurrentItem(first,0,QItemSelectionModel::NoUpdate);
+        for(auto* ancestor=first;ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
+        F1F8Pump(400);
+        const bool menuBound=F1F8TriggerMenu(this,tree,first,QStringLiteral("设置为 ROI 输入"),QString());
+        const auto boundRefs=page->GetRoiInputRefs();
+        const auto differenceButton=[page]()->QAbstractButton*{
+            return page?page->findChild<QAbstractButton*>(QStringLiteral("roi-set-operation-difference")):nullptr;
+        };
+        bool differenceEnabled=differenceButton()&&differenceButton()->isEnabled();
+        std::cout<<"INPUT_BIND menuClicked="<<(menuBound?1:0)<<" count="<<boundRefs.size()
+                 <<" refs="<<boundRefs.join(',').toStdString()
+                 <<" expectedPrimary="<<ref1.toStdString()
+                 <<" differenceEnabled="<<(differenceEnabled?1:0)<<'\n';
+        // 普通改选 ROI4：只改选择投影，已绑定输入集合/primary 不得被暗改。
+        tree->clearSelection();fourth->setSelected(true);tree->setCurrentItem(fourth,0,QItemSelectionModel::NoUpdate);
+        F1F8Pump(1200);
+        const auto stableRefs=page->GetRoiInputRefs();
+        // 避免在本 TU 实例化 QList<QString>::operator==（旧 Qt/MSVC 组合会触发
+        // stdext::make_checked_array_iterator 缺失）；按列表文本比较即可。
+        const bool sameAsBound=stableRefs.join(QStringLiteral("\n"))
+            ==boundRefs.join(QStringLiteral("\n"));
+        differenceEnabled=differenceButton()&&differenceButton()->isEnabled();
+        std::cout<<"INPUT_STABLE count="<<stableRefs.size()
+                 <<" refs="<<stableRefs.join(',').toStdString()
+                 <<" sameAsBound="<<(sameAsBound?1:0)
+                 <<" differenceEnabled="<<(differenceEnabled?1:0)<<'\n';
+        // 差集：primary 仍是 ROI1，operands 为 ROI2/ROI3；76 打印 ROI_SET_BASE。
+        if(auto* family=page->findChild<QAbstractButton*>(QStringLiteral("roi-family-set")))family->click();
+        F1F8Pump(500);
+        if(auto* difference=differenceButton())if(difference->isEnabled())difference->click();
+        F1F8Pump(500);
+        const int beforeRun=roiCount();
+        InvokePageAction("roi","roi-run");
+        const bool ran=F1F8Wait([this,roiCount,beforeRun]{return roiCount()>beforeRun;},120000);
+        F1F8Pump(1000);
+        std::cout<<"INPUT_DIFF run="<<(ran?1:0)<<" count="<<roiCount()
+                 <<" feedback="<<GetFeedback().toStdString()<<'\n';
+        // 真实删除 base ROI：走宿主 Remove 动作与确认框；失效事件过滤绑定输入并清 primary。
+        ArmModalAutoAnswer(QStringLiteral("roi-input-delete-base"));
+        m_objects->onAction("Roi","Remove",QJsonObject{{"roi",ref1},
+            {"$sourceDatasetId",source},{"$objectId",QStringLiteral("roi:")+ref1}});
+        WaitModalAutoAnswerResolved(15000);
+        const bool deleteAnswered=FinalizeModalAutoAnswer(QStringLiteral("roi-input-delete-base"));
+        F1F8Pump(1500);
+        const auto keptRefs=page->GetRoiInputRefs();
+        bool differenceAfter=differenceButton()&&differenceButton()->isEnabled();
+        std::cout<<"INPUT_DELETE_BASE answered="<<(deleteAnswered?1:0)
+                 <<" count="<<keptRefs.size()
+                 <<" refs="<<keptRefs.join(',').toStdString()
+                 <<" baseGone="<<(!keptRefs.contains(ref1)?1:0)
+                 <<" differenceEnabled="<<(differenceAfter?1:0)<<'\n';
+        if(!menuBound||boundRefs.size()!=3||!boundRefs.contains(ref1)
+            ||!sameAsBound||!ran||keptRefs.contains(ref1)||differenceAfter){
+            std::cout<<"INPUT_STATE_ASSERT FAIL\n";
+            m_automationExitCode=1;
+        }else{
+            std::cout<<"INPUT_STATE_ASSERT PASS\n";
+        }
+        m_stateReady=true;
+        return true;
+    }
+    // 裁切页统一右键：单 ROI → 真实 crop-region 单 ref；多选明确拒绝，不静默取首个。
+    if(state=="roi-crop-input-menu"){
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"CROP_INPUT_STATE_FAIL no-data\n";
+                    m_automationExitCode=1;m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        auto* roi=GetModule("Roi");
+        auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+        if(!roi||!tree){std::cout<<"CROP_INPUT_STATE_FAIL no-roi-or-tree\n";m_automationExitCode=1;return false;}
+        ShowPage("roi");F1F8Pump(600);
+        const auto roiCount=[this]{
+            const auto session=GetSession();
+            return session?static_cast<int>(session->GetRoiDescriptors(true).size()):0;
+        };
+        // 若裁切页已启用裁剪工具，先走真实 Exit，避免 Roi Begin 被工具退出回调拒绝。
+        if(auto* crop=GetModule("Crop")){
+            auto exitStatus=std::make_shared<QString>();
+            crop->SendAction("Exit",QJsonObject{},[exitStatus](const QString& status,const QJsonObject&){
+                *exitStatus=status;});
+            F1F8Wait([exitStatus]{return !exitStatus->isEmpty();},15000);
+            std::cout<<"CROP_SEED toolExit status="<<exitStatus->toStdString()<<'\n';
+        }
+        for(int index=1;index<=2;++index){
+            const auto name=QStringLiteral("裁切ROI%1").arg(index);
+            const int before=roiCount();
+            auto beginStatus=std::make_shared<QString>();
+            roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name",name},
+                {"group","裁切联动"},{"description",""},{"isArchived",false}},
+                [beginStatus,name](const QString& status,const QJsonObject& result){
+                    *beginStatus=status;
+                    std::cout<<"CROP_SEED Begin name="<<name.toStdString()
+                             <<" status="<<status.toStdString()<<" error="<<result["error"].toInt()<<'\n';});
+            if(!F1F8Wait([beginStatus]{return !beginStatus->isEmpty();},30000)
+                || *beginStatus!="Succeeded"){
+                std::cout<<"CROP_INPUT_STATE_FAIL begin name="<<name.toStdString()
+                         <<" status="<<beginStatus->toStdString()<<'\n';
+                m_automationExitCode=1;m_stateReady=true;return false;
+            }
+            auto commitStatus=std::make_shared<QString>();
+            roi->SendAction("Commit",QJsonObject{},
+                [commitStatus,name](const QString& status,const QJsonObject& result){
+                    *commitStatus=status;
+                    std::cout<<"CROP_SEED Commit name="<<name.toStdString()
+                             <<" status="<<status.toStdString()<<" error="<<result["error"].toInt()<<'\n';});
+            if(!F1F8Wait([roiCount,before]{return roiCount()>before;},90000)){
+                std::cout<<"CROP_INPUT_STATE_FAIL commit-timeout name="<<name.toStdString()
+                         <<" commitStatus="<<commitStatus->toStdString()<<'\n';
+                m_automationExitCode=1;m_stateReady=true;return false;
+            }
+            F1F8Pump(400);
+        }
+        auto* first=findRoiItemByRefName(tree,QStringLiteral("裁切ROI1"));
+        auto* second=findRoiItemByRefName(tree,QStringLiteral("裁切ROI2"));
+        for(int attempt=0;attempt<8&&(!first||!second);++attempt){
+            if(auto* panel=ActivePanel())panel->Observe();
+            RefreshObjects();F1F8Pump(1200);
+            first=findRoiItemByRefName(tree,QStringLiteral("裁切ROI1"));
+            second=findRoiItemByRefName(tree,QStringLiteral("裁切ROI2"));
+        }
+        ShowPage("crop");F1F8Pump(900);
+        auto* cropPage=dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
+        auto* region=cropPage?cropPage->findChild<QLineEdit*>(QStringLiteral("crop-region")):nullptr;
+        if(!first||!second||!cropPage||!region){
+            std::cout<<"CROP_INPUT_STATE_FAIL missing first="<<(first?1:0)
+                     <<" second="<<(second?1:0)<<" page="<<(cropPage?1:0)
+                     <<" region="<<(region?1:0)<<'\n';
+            m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        const auto ref1=first->data(0,Qt::UserRole).toJsonObject()["ref"].toString();
+        tree->clearSelection();first->setSelected(true);tree->setCurrentItem(first,0,QItemSelectionModel::NoUpdate);
+        F1F8Pump(400);
+        const bool singleMenu=F1F8TriggerMenu(this,tree,first,QStringLiteral("设置为 ROI 输入"),QString());
+        const auto singleRef=region->property("refId").toString();
+        const auto singleText=region->text();
+        std::cout<<"CROP_INPUT_SINGLE menuClicked="<<(singleMenu?1:0)
+                 <<" ref="<<singleRef.toStdString()
+                 <<" text="<<singleText.toStdString()
+                 <<" expected="<<ref1.toStdString()<<'\n';
+        tree->clearSelection();first->setSelected(true);second->setSelected(true);
+        tree->setCurrentItem(first,0,QItemSelectionModel::NoUpdate);
+        F1F8Pump(400);
+        const bool multiMenu=F1F8TriggerMenu(this,tree,first,QStringLiteral("设置为 ROI 输入"),QString());
+        const auto afterMultiRef=region->property("refId").toString();
+        const auto multiFeedback=GetFeedback();
+        const bool rejectObserved=multiFeedback.contains(QStringLiteral("只接受单个 ROI"));
+        std::cout<<"CROP_INPUT_MULTI menuClicked="<<(multiMenu?1:0)
+                 <<" refUnchanged="<<(afterMultiRef==singleRef?1:0)
+                 <<" text="<<region->text().toStdString()<<'\n';
+        std::cout<<"CROP_INPUT_REJECT_OBSERVED="<<(rejectObserved?1:0)
+                 <<" feedback="<<multiFeedback.toStdString()<<'\n';
+        if(!singleMenu||singleRef!=ref1||!multiMenu||afterMultiRef!=singleRef||!rejectObserved){
+            std::cout<<"CROP_INPUT_STATE_ASSERT FAIL\n";
+            m_automationExitCode=1;
+        }else{
+            std::cout<<"CROP_INPUT_STATE_ASSERT PASS\n";
+        }
+        ShowPage("crop");F1F8Pump(600);
+        m_stateReady=true;
+        return true;
+    }
+    // 圆角复合可见控件 → 隐藏规范字段 → 真实保存 observed 回读；含非有限值拒绝。
+    if(state=="roi-rounded-save-probe"){
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"ROUNDED_PROBE_FAIL no-data\n";m_automationExitCode=1;m_stateReady=true;return;}
+                m_stateReady=false;ApplyState(state);
+            });
+            return true;
+        }
+        auto* roi=GetModule("Roi");
+        const auto session=GetSession();
+        if(!roi||!session){
+            std::cout<<"ROUNDED_PROBE_FAIL no-roi-or-session\n";
+            m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        ShowPage("roi");F1F8Pump(600);
+        if(auto* button=findChild<QAbstractButton*>("roi-tier-intermediate")){button->click();F1F8Pump(200);}
+        if(auto* button=findChild<QAbstractButton*>("roi-task-create")){button->click();F1F8Pump(200);}
+        if(auto* button=findChild<QAbstractButton*>("roi-shape-RoundedRectangle")){button->click();F1F8Pump(300);}
+        const double wantSizeX=30.0,wantSizeY=20.0,wantRadius=2.5;
+        const auto descriptor=session->GetImageDescriptor();
+        bool ok=descriptor.has_value();
+        if(descriptor){
+            const auto setEdit=[&](const char* name,const QString& text){
+                if(auto* edit=findChild<QLineEdit*>(QString::fromLatin1(name))){
+                    edit->setText(text);EmitEditingFinished(edit);F1F8Pump(150);
+                }
+            };
+            const auto textOf=[&](const char* name)->QString{
+                auto* edit=findChild<QLineEdit*>(QString::fromLatin1(name));
+                return edit?edit->text():QStringLiteral("<none>");
+            };
+            setEdit("roi-rounded-grid-0","30");
+            setEdit("roi-rounded-grid-1","20");
+            setEdit("roi-rounded-grid-radius","2.5");
+            std::cout<<"ROUNDED_PROBE sync size0="<<textOf("roi-rounded-size-0").toStdString()
+                     <<" size1="<<textOf("roi-rounded-size-1").toStdString()
+                     <<" radius="<<textOf("roi-corner-radius").toStdString()<<'\n';
+            const QString canonicalBefore=textOf("roi-corner-radius");
+            setEdit("roi-rounded-grid-radius","abc");
+            QString statusText;
+            if(auto* page=ActivePage())if(auto* status=page->findChild<QLabel*>("prototypeStatus"))statusText=status->text();
+            const QString canonicalAfter=textOf("roi-corner-radius");
+            std::cout<<"ROUNDED_PROBE invalid status=\""<<statusText.toStdString()
+                     <<"\" canonicalBefore="<<canonicalBefore.toStdString()
+                     <<" canonicalAfter="<<canonicalAfter.toStdString()<<'\n';
+            ok = ok && !statusText.isEmpty() && canonicalBefore==canonicalAfter;
+            setEdit("roi-rounded-grid-radius","2.5");
+            QStringList beforeRefs;
+            for(const auto& roiDesc:session->GetRoiDescriptors(true))
+                beforeRefs<<GetRefText(roiDesc.revision);
+            InvokePageAction("roi","roi-confirm");
+            F1F8Pump(2600);
+            bool observed=false;
+            for(const auto& roiDesc:session->GetRoiDescriptors(true)){
+                const auto ref=GetRefText(roiDesc.revision);
+                if(beforeRefs.contains(ref))continue;
+                if(roiDesc.definition.nodes.empty())continue;
+                const auto& primitive=roiDesc.definition.nodes.back().primitive;
+                if(primitive.shape!=RoiShape::RoundedRectangle||!primitive.roundedRectangle)continue;
+                const auto& rounded=*primitive.roundedRectangle;
+                const double sizeX=rounded.halfSize[0]*2.0,sizeY=rounded.halfSize[1]*2.0,radius=rounded.radius;
+                const auto withinTol=[](double a,double b){return std::abs(a-b)<=1e-4;};
+                const bool match=withinTol(sizeX,wantSizeX)&&withinTol(sizeY,wantSizeY)&&withinTol(radius,wantRadius);
+                std::cout<<"ROUNDED_PROBE observed ref="<<ref.toStdString()
+                         <<" name=\""<<roiDesc.metadata.name<<"\" sizeX="<<sizeX<<" sizeY="<<sizeY
+                         <<" radius="<<radius<<" wantX="<<wantSizeX<<" wantY="<<wantSizeY
+                         <<" wantR="<<wantRadius<<" match="<<(match?1:0)<<'\n';
+                observed=true;
+                ok = ok && match;
+                break;
+            }
+            if(!observed)ok=false;
+        }
+        if(ok)std::cout<<"ROUNDED_PROBE PASS\n";
+        else {std::cout<<"ROUNDED_PROBE FAIL\n";m_automationExitCode=1;}
+        m_stateReady=true;
+        return true;
+    }
+    // 关闭当前数据（活动源真实卸载）后旧绑定输入必须失效；失败/取消路径不得清。
+    if(state=="roi-input-unload-menu"){
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"UNLOAD_INPUT_FAIL no-data\n";
+                    m_automationExitCode=1;m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        auto* roi=GetModule("Roi");
+        auto* tree=findChild<QTreeWidget*>("workbenchObjects");
+        if(!roi||!tree){std::cout<<"UNLOAD_INPUT_FAIL no-roi-or-tree\n";m_automationExitCode=1;return false;}
+        ShowPage("roi");F1F8Pump(600);
+        const auto roiCount=[this]{
+            const auto session=GetSession();
+            return session?static_cast<int>(session->GetRoiDescriptors(true).size()):0;
+        };
+        const int before=roiCount();
+        roi->SendAction("Begin",QJsonObject{{"shape","Box"},{"name","卸载ROI1"},
+            {"group","卸载联动"},{"description",""},{"isArchived",false}});
+        F1F8Pump(900);
+        roi->SendAction("Commit",QJsonObject{});
+        const bool seeded=F1F8Wait([roiCount,before]{return roiCount()>before;},90000);
+        if(!seeded){std::cout<<"UNLOAD_INPUT_FAIL seed\n";m_automationExitCode=1;m_stateReady=true;return false;}
+        QTreeWidgetItem* item=nullptr;
+        for(int attempt=0;attempt<8&&!item;++attempt){
+            if(auto* panel=ActivePanel())panel->Observe();
+            RefreshObjects();F1F8Pump(1200);
+            item=findRoiItemByRefName(tree,QStringLiteral("卸载ROI1"));
+        }
+        auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+        const auto source=SourceIdForRuntime(m_activeRuntime);
+        if(!item||!page){
+            std::cout<<"UNLOAD_INPUT_FAIL item="<<(item?1:0)<<" page="<<(page?1:0)<<'\n';
+            m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        tree->clearSelection();item->setSelected(true);tree->setCurrentItem(item,0,QItemSelectionModel::NoUpdate);
+        F1F8Pump(400);
+        const bool bound=F1F8TriggerMenu(this,tree,item,QStringLiteral("设置为 ROI 输入"),QString());
+        const int boundCount=page->GetRoiInputRefs().size();
+        std::cout<<"UNLOAD_INPUT before count="<<boundCount
+                 <<" source="<<source.toStdString()<<" menuClicked="<<(bound?1:0)<<'\n';
+        F1F8Wait([this]{return GetRuntime().workflow.GetBusyOperation()==0;},30000);
+        // 真实入口：取可见“体数据”节点自带的 UnloadResult payload 与 objectId，
+        // 原样走树右键用户路径；不用隐藏根或伪造 scene:root，也不猜其它源。
+        QJsonObject unloadValues;
+        QString volumeObjectId;
+        QTreeWidgetItemIterator volumeIt(tree);
+        while(*volumeIt){
+            auto* entry=*volumeIt++;
+            const auto node=entry->data(0,Qt::UserRole).toJsonObject();
+            if(node["kind"].toString()!="volume")continue;
+            if(!node["id"].toString().startsWith(QStringLiteral("volume:")))continue;
+            bool hasUnload=false;
+            for(const auto& action:node["actions"].toArray())
+                if(action.toString()==QStringLiteral("UnloadResult")){hasUnload=true;break;}
+            if(!hasUnload)continue;
+            const auto nodeSource=node["sourceDatasetId"].toString();
+            if(!nodeSource.isEmpty()
+                &&nodeSource.section('@',0,0)!=source.section('@',0,0))continue;
+            const auto patch=node["patches"].toObject().value("UnloadResult").toObject();
+            if(patch.value("graphRevision").toString().isEmpty())continue;
+            volumeObjectId=node["id"].toString();
+            unloadValues=QJsonObject{{"$sourceDatasetId",nodeSource},{"$objectId",volumeObjectId}};
+            for(auto patchIt=patch.constBegin();patchIt!=patch.constEnd();++patchIt)
+                unloadValues[patchIt.key()]=patchIt.value();
+            break;
+        }
+        std::cout<<"UNLOAD_INPUT graphRevision="<<unloadValues["graphRevision"].toString().toStdString()
+                 <<" source="<<source.toStdString()
+                 <<" objectId="<<volumeObjectId.toStdString()<<'\n';
+        if(volumeObjectId.isEmpty()||unloadValues["graphRevision"].toString().isEmpty()){
+            std::cout<<"UNLOAD_INPUT_FAIL no-volume-unload-node\n";
+            m_automationExitCode=1;m_stateReady=true;return false;
+        }
+        m_objects->onAction("Data","UnloadResult",unloadValues);
+        const bool unloaded=F1F8Wait([this]{return !HasActiveData();},30000);
+        F1F8Pump(800);
+        std::cout<<"UNLOAD_INPUT unloaded="<<(unloaded?1:0)
+                 <<" boundAfter="<<m_boundRoiInputRefs.size()
+                 <<" active="<<(HasActiveData()?1:0)<<'\n';
+        if(!bound||boundCount<1||!m_boundRoiInputRefs.isEmpty()||HasActiveData()){
+            std::cout<<"UNLOAD_INPUT_ASSERT FAIL\n";
+            m_automationExitCode=1;
+        }else{
+            std::cout<<"UNLOAD_INPUT_ASSERT PASS\n";
+        }
+        m_stateReady=true;
+        return true;
     }
     if(state=="scene-local-group"){if(m_objects){m_objects->AddLocalGroup();return true;}return false;}
     if(state=="scene-local-group-delete"){if(m_objects){m_objects->AddLocalGroup();m_objects->DeleteLocalGroup("新分组 1");return true;}return false;}
@@ -11364,6 +12047,24 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
         return false;
     };
     const auto shot = [&](const QString& name) {
+        // 82：切 scope/key 后统计异步生成；按当前状态就绪取图，不用固定长 sleep 代替。
+        QElapsedTimer histWait;
+        histWait.start();
+        while (!IsGrayHistogramReady() && histWait.elapsed() < 15000) pump(200);
+        const bool histReady = IsGrayHistogramReady();
+        int histBins = -1;
+        if (auto* panel = ActivePanel()) {
+            if (auto* statistics = panel->GetGrayStatisticsWidget()) {
+                const auto histogram = statistics->GetHistogram();
+                histBins = static_cast<int>(histogram["counts"].toArray().size());
+            }
+        }
+        std::cout << "PARAMS_HIST name=" << name.toStdString()
+                  << " ready=" << (histReady ? 1 : 0)
+                  << " timeout=" << (histWait.elapsed() >= 15000 ? 1 : 0)
+                  << " bins=" << histBins
+                  << " page=" << (ActivePage() ? ActivePage()->GetPageId().toStdString() : std::string("<none>"))
+                  << '\n';
         grab().save(dir.filePath(name + ".png"));
         std::cout << "ROI_PARAM_SHOT " << name.toStdString() << '\n';
     };
@@ -11372,6 +12073,27 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
         press("roi-tier-" + tier);
         press("roi-task-create");
         press("roi-shape-" + shape);
+        if (name == QStringLiteral("RoundedRectangle")) {
+            // 可见复合控件 → 隐藏规范字段同步 + 非有限值拒绝（80 guard 语义）。
+            const auto setEdit = [&](const char* field, const QString& text) {
+                if (auto* edit = findChild<QLineEdit*>(QString::fromLatin1(field))) {
+                    edit->setText(text);
+                    QMetaObject::invokeMethod(edit, "editingFinished");
+                    pump(200);
+                }
+            };
+            const auto textOf = [&](const char* field) -> QString {
+                auto* edit = findChild<QLineEdit*>(QString::fromLatin1(field));
+                return edit ? edit->text() : QStringLiteral("<none>");
+            };
+            setEdit("roi-rounded-grid-0", "30");
+            setEdit("roi-rounded-grid-1", "20");
+            setEdit("roi-rounded-grid-radius", "2.5");
+            std::cout << "ROUNDED_GRID sync size0=" << textOf("roi-rounded-size-0").toStdString()
+                      << " size1=" << textOf("roi-rounded-size-1").toStdString()
+                      << " radius=" << textOf("roi-corner-radius").toStdString() << '\n';
+            setEdit("roi-rounded-grid-radius", "0.25");
+        }
         compact();
         if (auto* page = ActivePage()) page->ScrollToField(field);
         pump(450);
@@ -11518,6 +12240,11 @@ void TestWindow::RunRoiParamsShots(const QString& outputDir)
     press("roi-tier-basic"); press("roi-task-create"); press("roi-shape-Box");
     if (auto* page = ActivePage()) {
         if (roi77Ready) {
+            // selected 原型态应无草稿：先取消本次 fixture 自造的草稿，再投影当前选择/输入。
+            if (auto* cancel = findChild<QAbstractButton*>(QStringLiteral("roi-cancel"))) {
+                cancel->click();
+                pump(300);
+            }
             page->SetRoiSelection(QStringLiteral("ROI4"), roi4Ref, 1);
             page->SetRoiInputs({QStringLiteral("ROI1"), QStringLiteral("ROI3")}, {roi1Ref, roi3Ref});
         }
@@ -11557,7 +12284,8 @@ void TestWindow::DumpParamsGeometry(const QString& tag)
                   << " x=" << origin.x() << " y=" << origin.y()
                   << " w=" << widget->width() << " h=" << widget->height()
                   << " right=" << right << " visible=" << (visible ? 1 : 0)
-                  << " fully=" << (fully ? 1 : 0);
+                  << " fully=" << (fully ? 1 : 0)
+                  << " minW=" << widget->minimumSizeHint().width();
         if (auto* edit = qobject_cast<QLineEdit*>(widget))
             std::cout << " text=\"" << edit->text().toStdString() << "\"";
         else if (auto* button = qobject_cast<QAbstractButton*>(widget))
@@ -11567,19 +12295,47 @@ void TestWindow::DumpParamsGeometry(const QString& tag)
             std::cout << " label=\"" << label->text().toStdString() << "\"";
         std::cout << '\n';
     };
+    QSet<QString> seen;
+    const auto dumpOnce = [&](const char* kind, QWidget* widget) {
+        if (!widget) return;
+        const auto key = widget->objectName();
+        if (!key.isEmpty()) {
+            if (seen.contains(key)) return;
+            seen.insert(key);
+        }
+        dump(kind, widget);
+    };
     for (auto* edit : page->findChildren<QLineEdit*>()) {
         const auto name = edit->objectName();
         if (name.startsWith("roi-center-") || name.startsWith("roi-size-")
             || name.startsWith("roi-rounded-size-") || name.startsWith("roi-axis-")
             || name.startsWith("roi-grow-seeds-") || name.startsWith("roi-plane-to-source-c"))
-            dump("input", edit);
+            dumpOnce("input", edit);
     }
-    for (auto* label : page->findChildren<QLabel*>())
-        if (label->isVisible() && label->objectName() == QStringLiteral("prototypeUnit"))
-            dump("axisLabel", label);
-    for (auto* button : page->findChildren<QToolButton*>())
-        if (button->isVisible() && button->objectName().startsWith(QStringLiteral("roi-mode-")))
-            dump("mode", button);
+    // 可见对象字段（只读引用/编辑目标/操作数/矩阵格）与裁切 3×3 都在同一 rect 口径内。
+    for (auto* edit : page->findChildren<QLineEdit*>())
+        if (edit->isVisible() && (edit->objectName().startsWith(QStringLiteral("roi-"))
+            || edit->objectName().startsWith(QStringLiteral("crop-"))))
+            dumpOnce("field", edit);
+    for (auto* label : page->findChildren<QLabel*>()) {
+        const auto name = label->objectName();
+        if (!label->isVisible()) continue;
+        if (label->property("matrixSummary").toBool())
+            dumpOnce("matrixSummary", label);
+        else if (name == QStringLiteral("prototypeUnit"))
+            dumpOnce("axisLabel", label);
+        else if (name.startsWith(QStringLiteral("roi-")) || name.startsWith(QStringLiteral("crop-")))
+            dumpOnce("label", label);
+    }
+    for (auto* button : page->findChildren<QAbstractButton*>()) {
+        const auto name = button->objectName();
+        if (!button->isVisible()) continue;
+        if (name.startsWith(QStringLiteral("roi-mode-")) || name.startsWith(QStringLiteral("roi-target-"))
+            || name.startsWith(QStringLiteral("crop-")))
+            dumpOnce("button", button);
+    }
+    if (auto* targetRow = page->findChild<QWidget*>(QStringLiteral("roi-target-row")))
+        dumpOnce("row", targetRow);
 }
 void TestWindow::RunRoiShapeResolution(const QString& outputDir)
 {
@@ -13968,12 +14724,14 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     waitPreview("enter", "Cylinder", 1);
     dumpState();
     shot("enter-cylinder");
+    DumpParamsGeometry(QStringLiteral("crop_enter_cylinder"));
     // 圆柱两方向：RemoveInside / KeepInside；预览后确认，形成确认节点。
     mark("remove", "remove");
     click("crop-keep-RemoveInside");
     waitPreview("remove", "Cylinder", 2);
     dumpState();
     shot("remove-inside");
+    DumpParamsGeometry(QStringLiteral("crop_remove_inside"));
     mark("remove-confirmed", "remove");
     InvokePageAction("crop", "crop-build");
     // 发布完成后页面才允许保存 ROI；isConfirmed 会随发布修订变化，不单独作为完成条件。
@@ -14482,6 +15240,23 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     };
     SessionRuntime* previous=m_activeRuntime;
     logViewDiagnostics("before",previous);
+    // 数据源切换是真实失效事件：离开的源上已绑定 ROI 输入/选择随源失效，
+    // 不把旧源 ref 带回或让后续运算跨源误用；普通折叠/搜索不触发该清理。
+    if(previous&&previous!=target){
+        const auto previousSource=SourceIdForRuntime(previous);
+        if(!m_boundRoiInputSource.isEmpty()&&m_boundRoiInputSource==previousSource){
+            m_boundRoiInputNames.clear();
+            m_boundRoiInputRefs.clear();
+            m_boundRoiInputPrimary.clear();
+            m_boundRoiInputSource.clear();
+        }
+        if(auto* previousRoi=GetPageForRuntime(previous,"roi")){
+            previousRoi->SetRoiSelection(QString(),QString(),0);
+            previousRoi->SetRoiInputs(QStringList{},QStringList{},QString());
+            std::cout<<"ROI_INPUT_INVALIDATE reason=source_switch source="
+                     <<previousSource.toStdString()<<'\n';
+        }
+    }
     if(previous){
         if(previous->surfacePreviewDebounce)previous->surfacePreviewDebounce->stop();
         if(auto* page=ActivePage())previous->lastPageId=page->GetPageId();

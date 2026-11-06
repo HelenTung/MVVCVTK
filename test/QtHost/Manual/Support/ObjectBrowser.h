@@ -15,6 +15,14 @@ class QLabel;
 namespace Manual {
 // 本地选择上下文：只投影当前选中对象，不写业务状态、不扩 Host/SDK。
 // 冻结的 onSelection 仍只发 ROI 叶；非 ROI 对象只进本上下文，不伪装成 ROI。
+// 客户端分组模型：空组可存在、可嵌套；id/parentId 在同一工作台会话内稳定。
+struct LocalGroupRecord final {
+    QString id;
+    QString name;
+    QString sourceDatasetId;
+    QString parentKey;
+    QString parentId;
+};
 struct ObjectSelectionContext final {
     QStringList selectedIds;
     QStringList selectedRefs;
@@ -58,6 +66,8 @@ public:
         const QString& sourceDatasetId = {});
     // 测试钩子与窗口菜单共用同一场景树对象；不复制模型。
     void SetSearchText(const QString& text);
+    // 选择上下文错误（如跨源批选）在树底给出明确原因，不静默吞掉。
+    void ShowSelectionStatus(const QString& text);
     void CollapseSourceRoot();
     void ExpandSourceRoot();
     // 按标题前缀勾选/取消；走既有 itemChanged → Visibility/SetVolumeVisible 协议。
@@ -86,6 +96,9 @@ private:
     bool FindNodeByKey(const QJsonArray& nodes,const QString& key,QJsonObject& found) const;
     void DeleteGroup(QTreeWidgetItem* item);
     void Rebuild();
+    // 只有“当前项就是真实对象且被选中”才产生显式 primary；组/分类/源/批次容器
+    // 一律不偷取成员首个，避免差集把组容器或偶然顺序当 base。
+    QJsonObject PrimaryNodeFromCurrent() const;
     void UpdateSelectionSummary();
     QJsonArray SelectedRoiNodes() const;
     QJsonArray SelectedObjectNodes() const;
@@ -105,7 +118,8 @@ private:
     QJsonArray m_objects;
     int m_localGroupCount = 0;
     // 本地分组只改变当前会话的组织；刷新目录时保留，不伪造 ROI 实体。
-    QStringList m_localGroups;
+    QList<LocalGroupRecord> m_localGroups;
+    int m_localGroupSerial = 0;
     bool m_roiDraft = false;
     // 最近一次目录输入；删除本地分组后按同一输入重建，不重新读取业务数据。
     QJsonObject m_lastGraph;
@@ -118,8 +132,6 @@ private:
     // 每源模式输入；为空时保持既有单根行为，兼容既有探针/测试调用。
     QJsonArray m_lastSources;
     QSet<QString> m_knownSourceIds;
-    // 本地空组归属的数据源；切换活动源后不把组搬到别的源下。
-    QHash<QString, QString> m_localGroupSource;
     int m_unattributedCount = 0;
     ObjectSelectionContext m_selectionContext;
 };

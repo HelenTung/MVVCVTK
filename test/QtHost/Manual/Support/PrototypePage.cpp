@@ -1,5 +1,6 @@
 #include <iostream>
 #include <cstdio>
+#include <string>
 #include "PrototypePage.h"
 #include "Modules/ModulePanel.h"
 #include "JsonInput.h"
@@ -479,6 +480,8 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
         SyncRoiTargetRow();
         RefreshRoiChips();
         RefreshRoiModeGrid();
+        // 初始无右键绑定的 input primary：差集按钮置灰，并/交仍可用。
+        RefreshSetOperationAvailability();
     }
     m_body->setEnabled(m_spec.bodyEnabled);
     // ROI 模式沿用上次选择；必须在首次条件计算前回填，避免先以基础档出现。
@@ -837,13 +840,17 @@ void PrototypePage::UpdateMatrixSummary(const std::shared_ptr<MatrixState>& stat
     if (!state || !state->summary) return;
     if (state->values.size() != 16) {
         state->summary->setText(QStringLiteral("—"));
+        state->summary->setToolTip(QString());
         return;
     }
     const auto number = [](double value) { return QString::number(value, 'g', 6); };
     const auto& v = state->values;
-    state->summary->setText(QStringLiteral("原点 %1 / %2 / %3 · 法向 %4 / %5 / %6")
+    const auto text = QStringLiteral("原点 %1 / %2 / %3 · 法向 %4 / %5 / %6")
         .arg(number(v[3]), number(v[7]), number(v[11]),
-            number(v[2]), number(v[6]), number(v[10])));
+            number(v[2]), number(v[6]), number(v[10]));
+    // 换行/省略后 tooltip 保留完整数值。
+    state->summary->setToolTip(text);
+    state->summary->setText(text);
 }
 void PrototypePage::SyncMatrixFromValues(const ProtoField& field, FieldWidgets& widgets)
 {
@@ -975,37 +982,48 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         out.check = check;
         out.control = check;
     } else if (field.type == "roi-modes") {
-        // batch-11 创建模式表：一张固定 3 列的按钮表，映射到四个内部字段
-        // （形状/工具/生长子模式/生成方式）。原型 v2.css 为 6 列 × 每项 span 2，
-        // 等效 3 等分列；档位过滤后由 RelayoutRoiModeGrid 按可见项重排，不留下空网格。
+        // batch-11 创建模式表：原型 v2.css 为 6 列 × 每项 span 2（等效 3 等分列）；
+        // “连通生长 Static/Dynamic”是 long-mode，各 span 3（半行宽、完整文字）。
+        // 档位过滤后由 RelayoutRoiModeGrid 按可见项重排，不留下空网格。
         auto* holder = new QWidget(row);
         holder->setMinimumWidth(0);
-        const int columns = std::max(1, field.columns);
+        const int logicalColumns = std::max(1, field.columns);
+        const int gridColumns = logicalColumns * 2;
         auto* grid = new QGridLayout(holder);
         grid->setContentsMargins(0, 0, 0, 0);
         grid->setHorizontalSpacing(5);
         grid->setVerticalSpacing(5);
-        for (int columnIndex = 0; columnIndex < columns; ++columnIndex)
+        for (int columnIndex = 0; columnIndex < gridColumns; ++columnIndex)
             grid->setColumnStretch(columnIndex, 1);
         m_roiModeGrid = grid;
         m_roiModeGridHolder = holder;
-        m_roiModeGridColumns = columns;
+        m_roiModeGridColumns = gridColumns;
         auto* group = new QButtonGroup(holder);
         group->setExclusive(true);
         int position = 0;
+        int modeRow = 0;
         for (const auto& option : field.options) {
             auto* tool = new QToolButton(holder);
             auto objectName = option.first;
             objectName.replace(':', '-');
             tool->setObjectName(QStringLiteral("roi-mode-") + objectName);
-            // 固定 3 列且面板 384：允许按钮收缩到列宽，长标签右侧省略并保留完整 tooltip。
+            // 面板 384：普通按钮 3 列等分；long-mode 占半行，允许收缩但不省略完整文字。
             tool->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
             tool->setMinimumSize(0, 0);
             tool->setCheckable(true);
-            // 预留 ✓ 选中前缀的宽度，避免选中后把省略文本再截断。
-            const int cellWidth = std::max(32, 354 / columns - 34);
-            const auto display = tool->fontMetrics().elidedText(
-                option.second, Qt::ElideRight, cellWidth);
+            tool->setProperty("fixedGrid", true);
+            // 原型 long-mode：仅“连通生长 Static/Dynamic”占半行；其余按 3 列。
+            const bool longMode = option.first == QLatin1String("grow:Static")
+                || option.first == QLatin1String("grow:Dynamic");
+            const int span = longMode ? 3 : 2;
+            tool->setProperty("gridSpan", span);
+            // 按 batch-10 .mode 的 2px 4px 内边距计算文本预算；long-mode 用半行宽，
+            // 保证完整文字不省略；其它按钮放不下时才省略，tooltip 始终完整。
+            const int columnWidth = std::max(1, 354 * span / gridColumns);
+            const int textBudget = std::max(24, columnWidth - 20);
+            const auto fullWidth = tool->fontMetrics().horizontalAdvance(option.second);
+            const auto display = longMode || fullWidth <= textBudget ? option.second
+                : tool->fontMetrics().elidedText(option.second, Qt::ElideRight, textBudget);
             tool->setText(display);
             tool->setToolTip(option.second);
             tool->setProperty("uiMode", true);
@@ -1013,8 +1031,10 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             tool->setProperty("plainLabel", option.second);
             tool->setProperty("displayLabel", display);
             group->addButton(tool);
-            grid->addWidget(tool, position / columns, position % columns);
-            ++position;
+            if (position + span > gridColumns) { ++modeRow; position = 0; }
+            grid->addWidget(tool, modeRow, position, 1, span);
+            position += span;
+            if (position >= gridColumns) { position = 0; ++modeRow; }
             m_roiModeButtons.insert(option.first, tool);
             m_roiModeOrder.append(option.first);
             connect(tool, &QAbstractButton::clicked, this, [this, encoded = option.first] {
@@ -1337,19 +1357,27 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     out.referenceState = state;
                 }
                 box->addWidget(valueRow);
-                const bool hasTrailing = !field.trailingButton.isEmpty()
-                    || !field.trailingAction.isEmpty();
-                if (hasTrailing) {
+                // 已有树右键替代的引用才移除 picker：裁切范围 ROI ← “用作裁切范围”。
+                // 其它 ref 暂未逐项补齐右键菜单，保留 picker，避免静默断入口；
+                // 文件浏览/矩阵拟合是不同动作，继续通过各自 trailingAction 保留。
+                const bool scenePicker = field.trailingAction == QLatin1String("pickReference");
+                const bool pickerHasTreeReplacement = field.id == QLatin1String("crop-region");
+                const bool hasTrailing = (!scenePicker || !pickerHasTreeReplacement)
+                    && (!field.trailingButton.isEmpty() || !field.trailingAction.isEmpty());
+                const bool hasClear = field.readOnly && field.id != "roi-edit-target";
+                if (hasTrailing || hasClear) {
                     auto* buttonRow = new QWidget(holder);
                     auto* line = new QHBoxLayout(buttonRow);
                     line->setContentsMargins(0, 0, 0, 0);
                     line->setSpacing(4);
                     line->addStretch(1);
-                    BuildTrailingButton(buttonRow, line,
-                        field.trailingButton.isEmpty() ? QString("从场景选取") : field.trailingButton,
-                        field.trailingAction.isEmpty() ? QString("pickReference") : field.trailingAction,
-                        field.trailingConstant.isEmpty() ? field.id : field.trailingConstant);
-                    if (field.readOnly) {
+                    if (hasTrailing) {
+                        BuildTrailingButton(buttonRow, line,
+                            field.trailingButton.isEmpty() ? QString("从场景选取") : field.trailingButton,
+                            field.trailingAction.isEmpty() ? QString("pickReference") : field.trailingAction,
+                            field.trailingConstant.isEmpty() ? field.id : field.trailingConstant);
+                    }
+                    if (hasClear) {
                         auto* clear = new QPushButton(QStringLiteral("清除"), buttonRow);
                         clear->setObjectName(field.id + "-clear");
                         clear->setProperty("uiCompact", true);
@@ -1439,17 +1467,21 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 button->setCheckable(true);
                 if (fixedColumns) {
                     // 固定 384 面板：网格项必须可收缩，禁止文本最小宽把内容撑出视口。
-                    // 文本按 3/5/6 等分列宽做右侧省略，完整标签放 tooltip。
+                    // 按 batch-10 .mode 的 2px 4px 内边距计算预算；能放下就保留完整标签，
+                    // 只有“形态学/变换”等确实放不下时才省略，完整标签始终在 tooltip。
                     button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
                     button->setMinimumSize(0, 0);
+                    button->setProperty("fixedGrid", true);
                     button->setToolTip(label);
                     if (!label.contains('\n')) {
                         if (auto* tool = qobject_cast<QToolButton*>(button)) {
-                            const int reserve = field.checkMark ? 34 : 20;
-                            const int cellWidth = std::max(32,
-                                354 / std::max(1, columns) - reserve);
-                            const auto display = tool->fontMetrics().elidedText(
-                                label, Qt::ElideRight, cellWidth);
+                            const int columnWidth = std::max(1, 354 / std::max(1, columns));
+                            const int reserve = field.checkMark ? 20 : 10;
+                            const int textBudget = std::max(24, columnWidth - reserve);
+                            const auto fullWidth = tool->fontMetrics().horizontalAdvance(label);
+                            const auto display = fullWidth <= textBudget ? label
+                                : tool->fontMetrics().elidedText(
+                                    label, Qt::ElideRight, textBudget);
                             tool->setText(display);
                             tool->setProperty("displayLabel", display);
                         }
@@ -1625,6 +1657,108 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             }
             column->addWidget(holder);
             out.control = holder;
+        } else if (field.type == "rounded-size") {
+            // 90 原型：尺寸 X/Y 与圆角半径同一紧凑横向块，半径在右。
+            // 可见控件只做布局投影；规范值仍写 roi-rounded-size / roi-corner-radius。
+            auto* holder = new QWidget(row);
+            holder->setMinimumWidth(0);
+            auto* box = new QVBoxLayout(holder);
+            box->setContentsMargins(0, 0, 0, 0);
+            box->setSpacing(4);
+            auto* top = new QWidget(holder);
+            auto* topLine = new QHBoxLayout(top);
+            topLine->setContentsMargins(0, 0, 0, 0);
+            topLine->setSpacing(6);
+            auto* sizeLabel = new QLabel(QStringLiteral("尺寸 / mm"), top);
+            sizeLabel->setObjectName("prototypeFieldLabel");
+            topLine->addWidget(sizeLabel, 0);
+            topLine->addStretch(1);
+            auto* radiusLabel = new QLabel(QStringLiteral("圆角半径 / mm"), top);
+            radiusLabel->setObjectName("prototypeFieldLabel");
+            topLine->addWidget(radiusLabel, 0);
+            auto* radiusEdit = new QLineEdit(top);
+            radiusEdit->setObjectName("roi-rounded-grid-radius");
+            radiusEdit->setText(field.text);
+            radiusEdit->setMinimumWidth(80);
+            radiusEdit->setMaximumWidth(96);
+            topLine->addWidget(radiusEdit, 0);
+            box->addWidget(top);
+            auto* axes = new QWidget(holder);
+            auto* axisLine = new QHBoxLayout(axes);
+            axisLine->setContentsMargins(0, 0, 0, 0);
+            axisLine->setSpacing(7);
+            const QStringList axisNames{"X", "Y"};
+            for (int index = 0; index < 2; ++index) {
+                auto* axis = new QLabel(axisNames.value(index), axes);
+                axis->setObjectName("prototypeUnit");
+                axis->setFixedWidth(11);
+                auto* edit = new QLineEdit(axes);
+                edit->setObjectName(QStringLiteral("roi-rounded-grid-%1").arg(index));
+                edit->setText(field.values.value(index));
+                edit->setMinimumWidth(0);
+                edit->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+                edit->setToolTip(edit->text());
+                axisLine->addWidget(axis, 0);
+                axisLine->addWidget(edit, 1);
+                connect(edit, &QLineEdit::textChanged, this, [edit](const QString& text) {
+                    edit->setToolTip(text);
+                });
+                connect(edit, &QLineEdit::editingFinished, this, [this, index, edit] {
+                    // 隐藏规范字段不再走可见性校验；复合控件必须保持“有限数值”合同。
+                    double parsed = 0.0;
+                    if (!ToNumber(edit->text(), parsed)) {
+                        SetStatus(QStringLiteral("尺寸分量必须为有限数值。"), true);
+                        return;
+                    }
+                    for (auto& widgets : m_fields) {
+                        if (widgets.fieldId != "roi-rounded-size"
+                            || index >= widgets.vector.size()) continue;
+                        const QSignalBlocker blocker(widgets.vector[index]);
+                        widgets.vector[index]->setText(edit->text());
+                        m_userEdited.insert(QStringLiteral("roi-rounded-size"));
+                        m_dirtyFields.insert(QStringLiteral("roi-rounded-size"));
+                        QMetaObject::invokeMethod(widgets.vector[index], "editingFinished");
+                        break;
+                    }
+                });
+            }
+            box->addWidget(axes);
+            connect(radiusEdit, &QLineEdit::textChanged, this, [radiusEdit](const QString& text) {
+                radiusEdit->setToolTip(text);
+            });
+            connect(radiusEdit, &QLineEdit::editingFinished, this, [this, radiusEdit] {
+                // 与可见 number 字段一致：留空允许，非空必须是有限数值，不能静默丢弃参数。
+                const auto raw = radiusEdit->text().trimmed();
+                double parsed = 0.0;
+                if (!raw.isEmpty() && !ToNumber(raw, parsed)) {
+                    SetStatus(QStringLiteral("圆角半径必须为有限数值。"), true);
+                    return;
+                }
+                for (auto& widgets : m_fields) {
+                    if (widgets.fieldId != "roi-corner-radius" || !widgets.text) continue;
+                    const QSignalBlocker blocker(widgets.text);
+                    widgets.text->setText(radiusEdit->text());
+                    m_userEdited.insert(QStringLiteral("roi-corner-radius"));
+                    m_dirtyFields.insert(QStringLiteral("roi-corner-radius"));
+                    QMetaObject::invokeMethod(widgets.text, "editingFinished");
+                    break;
+                }
+            });
+            column->addWidget(holder);
+            out.control = holder;
+            // 隐藏规范字段的任何程序化变化都回投影到可见复合控件；自身写入有信号阻断，不成环。
+            if (auto* sizeWidgets = FindFieldWidgets(QStringLiteral("roi-rounded-size"))) {
+                for (auto* source : sizeWidgets->vector)
+                    if (source)
+                        connect(source, &QLineEdit::textChanged,
+                            this, &PrototypePage::RefreshRoundedGrid);
+            }
+            if (auto* radiusWidgets = FindFieldWidgets(QStringLiteral("roi-corner-radius"));
+                radiusWidgets && radiusWidgets->text) {
+                connect(radiusWidgets->text, &QLineEdit::textChanged,
+                    this, &PrototypePage::RefreshRoundedGrid);
+            }
+            RefreshRoundedGrid();
         } else if (field.type == "matrix") {
             auto* edit = new QPlainTextEdit(row);
             edit->setObjectName(field.id);
@@ -1639,22 +1773,19 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 auto state = std::make_shared<MatrixState>();
                 state->text = edit;
                 state->values = ParseMatrixValues(field.text);
-                auto* summaryRow = new QWidget(row);
-                auto* summaryLine = new QHBoxLayout(summaryRow);
-                summaryLine->setContentsMargins(0, 0, 0, 0);
-                summaryLine->setSpacing(6);
+                // 用户最新裁决：去掉矩阵折叠的“原点/法向”摘要小字及其占位。
+                // 字段标题、矩阵真实值与“矩阵/从拾取/拟合更新”入口保持；无摘要时不建空行。
                 if (!field.label.isEmpty()) {
-                    auto* label = new QLabel(field.label, summaryRow);
+                    auto* labelRow = new QWidget(row);
+                    auto* labelLine = new QHBoxLayout(labelRow);
+                    labelLine->setContentsMargins(0, 0, 0, 0);
+                    labelLine->setSpacing(6);
+                    auto* label = new QLabel(field.label, labelRow);
                     label->setObjectName("prototypeFieldLabel");
-                    label->setMinimumWidth(126);
-                    summaryLine->addWidget(label, 0);
+                    labelLine->addWidget(label, 0);
+                    labelLine->addStretch(1);
+                    column->addWidget(labelRow);
                 }
-                state->summary = new QLabel(summaryRow);
-                state->summary->setProperty("matrixSummary", true);
-                state->summary->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                state->summary->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-                summaryLine->addWidget(state->summary, 1);
-                column->addWidget(summaryRow);
                 auto* actionRow = new QWidget(row);
                 auto* actionLine = new QHBoxLayout(actionRow);
                 actionLine->setContentsMargins(0, 0, 0, 0);
@@ -1737,7 +1868,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 });
                 state->panel->hide();
                 column->addWidget(state->panel);
-                // 外部写入规范文本（SetFieldText/默认值/回填）时同步 16 格与摘要。
+                // 外部写入规范文本（SetFieldText/默认值/回填）时同步 16 格；摘要已按用户要求移除。
                 connect(edit, &QPlainTextEdit::textChanged, this, [this, field, state] {
                     const auto values = ParseMatrixValues(state->text->toPlainText());
                     if (values.size() != 16) return;
@@ -1752,7 +1883,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 });
                 out.matrix = edit;
                 out.matrixState = state;
-                out.control = summaryRow;
+                out.control = actionRow;
                 UpdateMatrixSummary(state);
                 ApplyMatrixValidation(field, state, false);
             } else {
@@ -1921,6 +2052,11 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             auto* push = new QPushButton(field.label, row);
             push->setObjectName(field.id);
             push->setProperty("uiPrimary", field.primary);
+            if (field.row == "roi-target-row") {
+                // 目标行横排时按钮不能被 QHBoxLayout 压到只剩一个字（“派”）。
+                push->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+                push->setMinimumWidth(push->fontMetrics().horizontalAdvance(field.label) + 20);
+            }
             if (field.block) {
                 // 图册的报告“导出报告”紧跟文件名并铺满分组宽度，下面留空。
                 column->addWidget(push);
@@ -4855,12 +4991,13 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
             const FieldWidgets* widgets = nullptr;
             for (const auto& candidate : m_fields) if (candidate.fieldId == spec.id) { widgets = &candidate; break; }
             if (!widgets) continue;
-            // batch-11 创建模式表把 shape/tool/family/grow-mode 四个绑定字段隐藏成内部值；
-            // 它们必须继续参与 SetDraft 提交，不能按“行不可见”跳过。
-            const bool roiModeValue = m_spec.id == "roi"
+            // 隐藏但仍承载规范值的字段必须参与提交：四个内部模式值，以及圆角尺寸/半径的
+            // 隐藏规范字段（可见 roi-rounded-grid 只是布局投影，不能替代数据来源）。
+            const bool forceInclude = m_spec.id == "roi"
                 && (spec.id == "roi-shape" || spec.id == "roi-tool"
-                    || spec.id == "roi-family" || spec.id == "roi-grow-mode");
-            if (visibleOnly && !roiModeValue
+                    || spec.id == "roi-family" || spec.id == "roi-grow-mode"
+                    || spec.id == "roi-rounded-size" || spec.id == "roi-corner-radius");
+            if (visibleOnly && !forceInclude
                 && (!widgets->row || !widgets->row->isVisible())) continue;
             const auto value = FieldValue(spec, *widgets);
             if (spec.bindKind == "partTarget") {
@@ -5771,11 +5908,13 @@ void PrototypePage::SetCropSelection(const QString& name, const QString& ref, in
     m_selectedCropRef = ref;
     m_selectedCropCount = count;
     m_cropSelectionFromContext = true;
-    if (!m_selectionSummary) return;
-    if (count <= 0) m_selectionSummary->setText(QStringLiteral("当前选中：—"));
-    else if (count == 1 && !name.isEmpty())
-        m_selectionSummary->setText(QStringLiteral("当前选中：%1").arg(name));
-    else m_selectionSummary->setText(QStringLiteral("当前选中：%1 项").arg(count));
+    // 顶部 summary 已移除；状态先保存，不因控件不存在而 early-return。
+    if (m_selectionSummary) {
+        if (count <= 0) m_selectionSummary->setText(QStringLiteral("当前选中：—"));
+        else if (count == 1 && !name.isEmpty())
+            m_selectionSummary->setText(QStringLiteral("当前选中：%1").arg(name));
+        else m_selectionSummary->setText(QStringLiteral("当前选中：%1 项").arg(count));
+    }
 }
 void PrototypePage::SyncRoiTargetRow()
 {
@@ -5795,9 +5934,41 @@ void PrototypePage::SyncRoiTargetRow()
     };
     setButton(m_roiTargetEdit, single);
     setButton(m_roiTargetDerive, single);
+    if (!single) {
+        // 多选/空选不得保留上一轮的单目标编辑会话，避免误更新 primary。
+        m_roiEditTarget.clear();
+        m_roiEditActive = false;
+        m_roiEditRequested = false;
+        m_roiEditSettled = false;
+        m_roiEditFailed = false;
+    }
+    // 多选时“更新目标”不成立：保留入口但显式禁用并给原因，强制新建区域；
+    // 不新增多选控件，集合运算仍走 SetRoiInputs 的真实 operand 列表。
+    for (auto& widgets : m_fields) {
+        if (widgets.fieldId != "roi-output-mode" || !widgets.modes) continue;
+        for (auto* button : widgets.modes->buttons()) {
+            if (button->property("fieldValue").toString() != "UpdateTarget") continue;
+            button->setEnabled(single);
+            button->setToolTip(single ? QString()
+                : QStringLiteral("多选时不能更新单一目标，只能新建区域。"));
+            if (!single && button->isChecked()) {
+                for (auto* other : widgets.modes->buttons()) {
+                    if (other->property("fieldValue").toString() != "CreateNew") continue;
+                    const QSignalBlocker blocker(widgets.modes);
+                    other->setChecked(true);
+                    m_values.insert("roi-output-mode", QStringLiteral("CreateNew"));
+                    m_roiOutputExplicit = false;
+                    break;
+                }
+            }
+        }
+        break;
+    }
 }
 void PrototypePage::RefreshRoiChips()
 {
+    // 可见“输入 ROI”块已移除时 chips 容器为空；refs 仍保存在 m_roiInputRefs，
+    // 这里直接返回，不构造空容器/不占高度，也不清除已选输入。
     if (!m_roiChipsLayout) return;
     while (auto* item = m_roiChipsLayout->takeAt(0)) {
         if (auto* widget = item->widget()) widget->deleteLater();
@@ -5820,10 +5991,14 @@ void PrototypePage::RefreshRoiChips()
     if (m_roiInputBadge)
         m_roiInputBadge->setText(QStringLiteral("已选 %1").arg(m_roiInputRefs.size()));
 }
-void PrototypePage::SetRoiInputs(const QStringList& names, const QStringList& refs)
+void PrototypePage::SetRoiInputs(const QStringList& names, const QStringList& refs,
+    const QString& primaryRef)
 {
+    // 原子保存唯一场景树右键绑定的完整 refs 与显式 primary；旧两参调用 primary 为空。
+    // 不因 chips/summary 容器未构造而 early-return，集合运算继续可用。
     m_roiInputNames = names;
     m_roiInputRefs = refs;
+    m_roiInputPrimaryRef = primaryRef;
     // 输入列表是共用运算输入：同步到所有运算族的只读输入字段显示名。
     for (const auto& id : {"roi-operand-a", "roi-operand-b", "roi-morph-input",
              "roi-component-input", "roi-invert-input",
@@ -5839,6 +6014,50 @@ void PrototypePage::SetRoiInputs(const QStringList& names, const QStringList& re
         }
     }
     RefreshRoiChips();
+    RefreshSetOperationAvailability();
+}
+bool PrototypePage::RoiInputPrimaryValid(QString* reason) const
+{
+    const auto setReason = [reason](const QString& text) {
+        if (reason) *reason = text;
+    };
+    if (m_roiInputPrimaryRef.isEmpty()) {
+        setReason(QStringLiteral("差集需要明确主 ROI（base）；请通过场景树右键设置 ROI 输入并指定主 ROI。"));
+        return false;
+    }
+    if (!m_roiInputRefs.contains(m_roiInputPrimaryRef)) {
+        setReason(QStringLiteral("主 ROI 不在当前 ROI 输入集合中。"));
+        return false;
+    }
+    // 同源校验由 72/适配层/Host Combine 兜底；前端只校验 primary 在真实成员集合内。
+    if (reason) reason->clear();
+    return true;
+}
+void PrototypePage::RefreshSetOperationAvailability()
+{
+    QString reason;
+    const bool valid = RoiInputPrimaryValid(&reason);
+    for (auto& widgets : m_fields) {
+        if (widgets.fieldId != "roi-set-operation" || !widgets.modes) continue;
+        QAbstractButton* difference = nullptr;
+        QAbstractButton* unionButton = nullptr;
+        for (auto* button : widgets.modes->buttons()) {
+            const auto value = button->property("fieldValue").toString();
+            if (value == QLatin1String("difference")) difference = button;
+            if (value == QLatin1String("union")) unionButton = button;
+        }
+        if (difference) {
+            difference->setEnabled(valid);
+            difference->setToolTip(valid ? QString() : reason);
+        }
+        if (!valid && difference && difference->isChecked() && unionButton) {
+            // 无 primary 时差集不可选；已选中则退回并集，避免保留一个不可执行的选择。
+            const QSignalBlocker blocker(widgets.modes);
+            unionButton->setChecked(true);
+            m_values.insert("roi-set-operation", QStringLiteral("union"));
+        }
+        break;
+    }
 }
 bool PrototypePage::RoiGridOptionVisible(const QString& encoded, int rank) const
 {
@@ -5893,11 +6112,16 @@ void PrototypePage::RelayoutRoiModeGrid()
     while (QLayoutItem* item = m_roiModeGrid->takeAt(0)) delete item;
     const int columns = std::max(1, m_roiModeGridColumns);
     int position = 0;
+    int row = 0;
     for (const auto& encoded : m_roiModeOrder) {
         auto* button = m_roiModeButtons.value(encoded);
         if (!button || !button->property("tierVisible").toBool()) continue;
-        m_roiModeGrid->addWidget(button, position / columns, position % columns);
-        ++position;
+        int span = button->property("gridSpan").toInt();
+        if (span <= 0) span = 2;
+        if (position + span > columns) { ++row; position = 0; }
+        m_roiModeGrid->addWidget(button, row, position, 1, span);
+        position += span;
+        if (position >= columns) { position = 0; ++row; }
     }
     m_roiModeGrid->invalidate();
 }
@@ -6349,17 +6573,52 @@ bool PrototypePage::RunRoiOperation()
         nameBase = operation == "intersection" ? QStringLiteral("ROI交集")
             : operation == "difference" ? QStringLiteral("ROI差集")
             : operation == "merge" ? QStringLiteral("ROI合并") : QStringLiteral("ROI并集");
-        const auto a = resolve("roi-operand-a", "操作数 A");
-        if (!a) return false;
-        const auto b = resolve("roi-operand-b", "操作数 B");
-        if (!b) return false;
-        const auto aText = GetRefText(*a), bText = GetRefText(*b);
-        // 后端把草稿定义作为运算基，再与 operands 依次组合；因此基取表达式第一个操作数，
-        // operands 只放第二个，差集才是“第一个减第二个”。
-        editRef = firstIsA ? aText : bText;
-        QJsonArray operands;
-        operands.append(firstIsA ? bText : aText);
-        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}, {"operands", operands}};
+        const bool manualExpression = !expression.isEmpty() && expression != m_roiExpressionAuto;
+        if (!manualExpression && m_roiInputRefs.size() < 2) {
+            // 1 个或 0 个真实输入无法构成集合运算；显式报错，不回退到可能过期的隐藏 A/B。
+            SetStatus(QStringLiteral("集合运算至少需要 2 个 ROI 输入。"), true);
+            return false;
+        }
+        if (!manualExpression && m_roiInputRefs.size() >= 2) {
+            // primary 只来自右键“设置 ROI 输入”的 SetRoiInputs 第三参，不被普通选中改写。
+            // 差集必须有显式 primary 且在真实成员集合内；并/交/合并无 primary 时用首成员作 base。
+            QString primaryReason;
+            const bool primaryValid = RoiInputPrimaryValid(&primaryReason);
+            if (operation == "difference" && !primaryValid) {
+                SetStatus(primaryReason, true);
+                return false;
+            }
+            const auto base = primaryValid ? m_roiInputPrimaryRef : m_roiInputRefs.first();
+            QJsonArray operands;
+            QStringList operandLog;
+            for (const auto& ref : m_roiInputRefs) {
+                if (ref == base) continue; // base 只作 target，绝不重复进 subtract operands
+                operands.append(ref);
+                operandLog << ref;
+            }
+            editRef = base;
+            params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}, {"operands", operands}};
+            std::cout << "ROI_SET_BASE family=set operation=" << operation.toStdString()
+                      << " base=" << base.toStdString()
+                      << " operands=" << operandLog.join(',').toStdString()
+                      << " inputCount=" << m_roiInputRefs.size()
+                      << " primary=" << (m_roiInputPrimaryRef.isEmpty()
+                          ? std::string("-") : m_roiInputPrimaryRef.toStdString())
+                      << " primarySource=" << (m_roiInputPrimaryRef.isEmpty()
+                          ? "none" : "rightClickBinding")
+                      << " primaryValid=" << (primaryValid ? 1 : 0) << '\n';
+        } else {
+            const auto a = resolve("roi-operand-a", "操作数 A");
+            if (!a) return false;
+            const auto b = resolve("roi-operand-b", "操作数 B");
+            if (!b) return false;
+            const auto aText = GetRefText(*a), bText = GetRefText(*b);
+            // 手工表达式只认 A/B：基取表达式第一个操作数，operands 只放另一个。
+            editRef = firstIsA ? aText : bText;
+            QJsonArray operands;
+            operands.append(firstIsA ? bText : aText);
+            params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"}, {"operands", operands}};
+        }
     }
     // 输出方式：合并固定新建；其余按运算页选择。未显式选择时默认新建，避免把输入对象当更新目标。
     const auto selectedOutput = m_roiOutputExplicit
@@ -6650,6 +6909,7 @@ void PrototypePage::ReloadFromPanel()
     UpdateDynamicRanges();
     UpdateConditions();
     UpdateFooterState();
+    if (m_spec.id == "roi") RefreshRoundedGrid();
     // 孔隙阈值两字段共享同一值：草稿回填后按最后编辑源重算另一字段。
     if (m_spec.id == "gap") SyncGapThreshold(m_gapThresholdMode == "AbsoluteValue" ? "gap-absolute" : "gap-ratio");
 }
@@ -6895,6 +7155,29 @@ void PrototypePage::RefreshCropGrid()
             const QSignalBlocker blocker(cell);
             cell->setText(widgets->vector.at(axis)->text());
         }
+    }
+}
+void PrototypePage::RefreshRoundedGrid()
+{
+    if (m_spec.id != "roi") return;
+    auto* sizeWidgets = FindFieldWidgets(QStringLiteral("roi-rounded-size"));
+    if (sizeWidgets) {
+        for (int index = 0; index < 2 && index < sizeWidgets->vector.size(); ++index) {
+            auto* source = sizeWidgets->vector.at(index);
+            auto* edit = findChild<QLineEdit*>(
+                QStringLiteral("roi-rounded-grid-%1").arg(index));
+            if (!source || !edit || edit->hasFocus()) continue;
+            const QSignalBlocker blocker(edit);
+            edit->setText(source->text());
+            edit->setToolTip(source->text());
+        }
+    }
+    auto* radiusWidgets = FindFieldWidgets(QStringLiteral("roi-corner-radius"));
+    auto* radiusEdit = findChild<QLineEdit*>(QStringLiteral("roi-rounded-grid-radius"));
+    if (radiusWidgets && radiusWidgets->text && radiusEdit && !radiusEdit->hasFocus()) {
+        const QSignalBlocker blocker(radiusEdit);
+        radiusEdit->setText(radiusWidgets->text->text());
+        radiusEdit->setToolTip(radiusWidgets->text->text());
     }
 }
 void PrototypePage::RefreshCropProjection()
@@ -7231,6 +7514,7 @@ void PrototypePage::Refresh()
         RefreshCropGrid();
         RefreshCropProjection();
     }
+    if (m_spec.id == "roi") RefreshRoundedGrid();
     // 裁切形状/ROI 档位等可见性依赖当前值；观察刷新后统一重新求值一次。
     // ROI 的 ApplyRoiTier 只在本页生效，其它页面无副作用。
     UpdateConditions();
@@ -7375,6 +7659,9 @@ void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue
                 / (maximum - minimum) * 10000.0), 10000));
         }
     }
+    if (fieldId == QLatin1String("roi-rounded-size")
+        || fieldId == QLatin1String("roi-corner-radius"))
+        RefreshRoundedGrid();
 }
 void PrototypePage::hideEvent(QHideEvent* event)
 {

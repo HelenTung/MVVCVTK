@@ -689,7 +689,7 @@ void SliceStrategy::SetCoordinateText(const std::array<double, 3>& worldOrigin)
     std::ostringstream text;
     text.imbue(std::locale::classic());
     // 三个切片视图各自已有位置；只显示本视图切片平面的动态世界坐标，不重复静态标题。
-    text << std::fixed << std::setprecision(6)
+    text << "场景坐标系 " << std::fixed << std::setprecision(6)
          << worldOrigin[axis] << " mm";
     m_coordinateText->SetInput(text.str().c_str());
     m_coordinateText->VisibilityOn();

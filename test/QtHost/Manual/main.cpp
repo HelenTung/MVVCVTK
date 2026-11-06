@@ -1638,6 +1638,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         const int exitCode = app.exec();
         std::cout.flush();
         if (window.property("benchFailures").toInt() > 0) return 1;
+        // 状态自动化失败必须进入进程退出码；截图照常产出，APP_RC 与日志/HARNESS 分开判读。
+        if (const int automationExit = window.GetAutomationExitCode(); automationExit != 0) return automationExit;
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }

@@ -220,6 +220,8 @@ QToolButton[uiMode="true"] {
 QToolButton[uiMode="true"]:hover { background: @hoverSurface; }
 QToolButton[uiMode="true"]:checked { background: @primary; color: #ffffff; }
 QToolButton[uiMode="true"][uiSubMode="true"] { padding: 2px 6px; min-height: 20px; }
+/* batch-10 .mode：固定列按钮用 2px 4px 内边距/29px 总高，给 5 运算完整中文标签留宽度。 */
+QToolButton[uiMode="true"][fixedGrid="true"] { padding: 2px 4px; min-height: 23px; }
 QToolButton[uiMode="true"] QLabel { background: transparent; color: @text; }
 QToolButton[uiMode="true"]:checked QLabel { background: transparent; color: #ffffff; }
 QToolButton[uiMode="true"]:disabled {

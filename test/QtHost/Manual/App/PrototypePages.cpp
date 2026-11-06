@@ -446,9 +446,7 @@ ProtoPageSpec BuildRoiSpec()
     // 原型三档是互斥小方框（radio 外观），默认基础；不是蓝色分段按钮。
     tier.checkStyle = true;
     tier.fixedColumns = true;
-    // 参数栏顶部只保留“当前选中：ROIxx”一行。
-    auto& summaryGroup = AddGroup(spec.groups, {});
-    AddField(summaryGroup, "roi-selection-summary", "", "selection-summary");
+    // 顶部“当前选中：ROIxx”条已按用户要求移除；选择集合由唯一场景树表达。
     // 三档互斥分段：始终有且只有一个档位，默认基础；切档即切换下方创建模式列表。
     auto& modeGroup = AddGroup(spec.groups, {});
     auto& shape = AddField(modeGroup, "roi-shape", "", "modes", "Box");
@@ -538,8 +536,16 @@ ProtoPageSpec BuildRoiSpec()
     auto& roundedSize = AddField(world, "roi-rounded-size", "尺寸 / mm", "vector", "", {"20", "20"});
     roundedSize.axisLabels = QStringList{"X", "Y"};
     roundedSize.when = WhenIs("roi-shape", "RoundedRectangle");
+    roundedSize.hidden = true;
     auto& cornerRadius = AddField(world, "roi-corner-radius", "圆角半径 / mm", "text", "0.25");
     cornerRadius.when = WhenIs("roi-shape", "RoundedRectangle");
+    cornerRadius.hidden = true;
+    // batch-11 90：尺寸 X/Y 与圆角半径在同一紧凑横向块，半径在右；
+    // 规范字段仍走原绑定/提交，可见复合控件只做布局投影。
+    auto& roundedGrid = AddField(world, "roi-rounded-grid", "", "rounded-size", "", {"20", "20"});
+    roundedGrid.text = "0.25";
+    roundedGrid.when = WhenIs("roi-shape", "RoundedRectangle");
+    roundedGrid.linkedFields = QStringList{"roi-rounded-size", "roi-corner-radius"};
     // 平面类图元需要一个平面到源的仿射矩阵；缺省单位矩阵由后端按源范围自适应。
     // 参数区按 batch-10 90：折叠摘要 + 16 格可编辑，校验沿用 JsonInput 的 4×4 仿射合同。
     auto& planeToSource = AddField(world, "roi-plane-to-source", "平面到源", "matrix",
@@ -999,16 +1005,14 @@ ProtoPageSpec BuildRoiSpec()
     editTargetField.trailingConstant.clear();
     editTargetField.row = "roi-target-row";
 
-    ProtoGroup summaryGroupCopy, tierGroupCopy, worldGroup, toolParamsGroup;
+    ProtoGroup tierGroupCopy, worldGroup, toolParamsGroup;
     for (const auto& group : spec.groups) {
-        bool summary = false, tier = false, world = false, toolParams = false;
+        bool tier = false, world = false, toolParams = false;
         for (const auto& field : group.fields) {
-            if (field.id == "roi-selection-summary") summary = true;
             if (field.id == "roi-tier") tier = true;
             if (field.id == "roi-center") world = true;
             if (field.id == "roi-brush-radius") toolParams = true;
         }
-        if (summary) summaryGroupCopy = group;
         if (tier) tierGroupCopy = group;
         if (world) worldGroup = group;
         if (toolParams) toolParamsGroup = group;
@@ -1057,8 +1061,8 @@ ProtoPageSpec BuildRoiSpec()
 
     ProtoGroup creationGroup;
     creationGroup.fields = creationParams;
-    ProtoGroup inputGroup;
-    AddField(inputGroup, "roi-inputs", "", "roi-inputs");
+    // “输入 ROI”可见块已按用户要求移除；SetRoiInputs/m_roiInputRefs 仍保留，
+    // 树上下文写入的 operands 继续供集合/形态学/分量/反选/变换运算使用。
     ProtoGroup outputGroup;
     outputGroup.fields << outputField;
     ProtoGroup targetGroup;
@@ -1090,9 +1094,8 @@ ProtoPageSpec BuildRoiSpec()
         bool hasField = false;
         for (const auto& field : group.fields) {
             hasField = true;
-            if (field.id == "roi-selection-summary" || field.id == "roi-tier"
-                || field.id == "roi-mode-grid" || field.id == "roi-center"
-                || field.id == "roi-brush-radius")
+            if (field.id == "roi-tier" || field.id == "roi-mode-grid"
+                || field.id == "roi-center" || field.id == "roi-brush-radius")
                 used = true;
         }
         if (used || !hasField) continue;
@@ -1101,8 +1104,8 @@ ProtoPageSpec BuildRoiSpec()
         leftovers << hiddenGroup;
     }
     spec.groups.clear();
-    spec.groups << summaryGroupCopy << tierGroupCopy << modeGrid << creationGroup
-                << operationGrid << inputGroup << outputGroup << targetGroup << worldGroup;
+    spec.groups << tierGroupCopy << modeGrid << creationGroup
+                << operationGrid << outputGroup << targetGroup << worldGroup;
     if (!toolParamsGroup.fields.isEmpty()) spec.groups << toolParamsGroup;
     spec.groups << leftovers;
 
@@ -1153,11 +1156,7 @@ ProtoPageSpec BuildCropSpec()
     ProtoPageSpec spec;
     spec.id = "crop";
     spec.title = "裁切";
-    // batch-09 73：顶部“当前选中：裁切N”与“输入体数据”只读 chip。
-    auto& summaryGroup = AddGroup(spec.groups, {});
-    AddField(summaryGroup, "crop-selection-summary", "", "selection-summary");
-    auto& inputGroup = AddGroup(spec.groups, {});
-    AddField(inputGroup, "crop-input-volume", "", "crop-input-volume");
+    // 顶部“当前选中”条已移除；输入数据与选择集合均由唯一场景树表达。
     auto& scopeGroup = AddGroup(spec.groups, "裁切范围");
     auto& keep = AddField(scopeGroup, "crop-keep", "", "modes", "KeepInside");
     Options(keep, {{"KeepInside", "保留内部"}, {"RemoveInside", "保留外部"}});
@@ -1217,16 +1216,8 @@ ProtoPageSpec BuildCropSpec()
     region.trailingConstant = "crop-region";
     region.readOnly = true;
     region.inlineLabel = true;
-    // 预览/结果批次卡与属性区：只投影 Crop observed state 与结果目录，不新增 Host 动作。
-    auto& batchGroup = AddGroup(spec.groups, {});
-    auto& previewCard = AddField(batchGroup, "crop-preview-card", "", "crop-batch-card");
-    previewCard.text = "preview";
-    previewCard.row = "crop-batch-row";
-    auto& resultCard = AddField(batchGroup, "crop-result-card", "", "crop-batch-card");
-    resultCard.text = "result";
-    resultCard.row = "crop-batch-row";
-    auto& propsGroup = AddGroup(spec.groups, {});
-    AddField(propsGroup, "crop-props", "", "crop-props");
+    // 预览/结果批次卡与属性框已按用户要求移除：批次/节点操作由场景树承担，
+    // 属性在场景树节点预览中显示；内部 source/BuildResult 绑定保持不变。
     auto& groups = spec.groups;
     Bind(groups, "crop-keep", "Start|AppendExact", "removalMode", "string");
     Bind(groups, "crop-shape", "Start|AppendExact", "shape", "string");
