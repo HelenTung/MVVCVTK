@@ -46,6 +46,7 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QFile>
+#include <QCryptographicHash>
 #include <QSaveFile>
 #include <QJsonDocument>
 #include <QTextStream>
@@ -11439,6 +11440,220 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     shot("delete-after");
     flush();
     std::cout<<"SURFACEDELETE_PROBE_DONE pass="<<(passed?1:0)<<'\n';
+}
+// I-16 最小 GUI 探针：两次正式结果（保留第一条）后经真实 combo activated 选择历史/当前，
+// 断言历史只读、active 显示不变、切回恢复 source/components，并输出 SURFACE_HISTORY/VERDICT。
+bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    const bool isDirReady=QDir().mkpath(outputDir);
+    QStringList lines;
+    const auto note=[&](const QString& text){
+        lines.append(text);
+        std::cout<<"SURFACE_HISTORY "<<text.toStdString()<<'\n';
+    };
+    const auto pump=[](int ms){
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}
+    };
+    const auto flush=[&]{
+        QFile file(dir.filePath("surface-history.log"));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");stream<<lines.join('\n')<<'\n';
+        }
+    };
+    const auto shot=[&](const QString& name){
+        pump(300);const auto path=dir.filePath(name+".png");
+        note(QString("SHOT %1 saved=%2").arg(name).arg(grab().save(path)?1:0));
+    };
+    bool pass=true;
+    const auto expect=[&](const QString& item,const QString& wanted,const QString& actual,bool ok){
+        note(QString("EXPECT item=%1 expected=%2 actual=%3 pass=%4")
+            .arg(item).arg(wanted).arg(actual).arg(ok?1:0));
+        if(!ok)pass=false;
+        return ok;
+    };
+    // 不便在最小探针构造的分支显式留档，不冒充已覆盖。
+    const auto gap=[&](const QString& item,const QString& reason){
+        note(QString("GAP residual=%1 reason=%2").arg(item).arg(reason));
+    };
+    QString exeSha;
+    {
+        QFile exe(QCoreApplication::applicationFilePath());
+        if(exe.open(QIODevice::ReadOnly)){
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if(hash.addData(&exe))exeSha=QString::fromLatin1(hash.result().toHex());
+        }
+    }
+    const auto sourceHead=qEnvironmentVariable("MVVCVTK_SOURCE_HEAD",QStringLiteral("UNSET"));
+    note(QString("START dir=%1 exe=%2 exeSha256=%3 sourceHead=%4 data=%5")
+        .arg(outputDir).arg(QCoreApplication::applicationFilePath()).arg(exeSha).arg(sourceHead)
+        .arg(HasActiveData()?1:0));
+    note(QString("COMMAND %1").arg(QCoreApplication::arguments().join(' ')));
+    if(!isDirReady){note("RESULT status=fail reason=evidence-dir-unwritable");flush();return false;}
+    if(!HasActiveData()){note("RESULT status=fail reason=FAIL_LOAD");flush();return false;}
+    auto* page=GetModule("Surface");
+    if(!page || !page->GetActions().contains("GlobalAutomatic")){
+        note("RESULT status=fail reason=no-surface");flush();return false;
+    }
+    ShowPage(QStringLiteral("display"));pump(600);
+    ShowPage(QStringLiteral("surface"));pump(900);
+    auto* combo=page->findChild<QComboBox*>(QStringLiteral("surface-result"));
+    if(!combo){note("RESULT status=fail reason=no-combo");flush();return false;}
+    const auto runFormal=[&](const QString& tag,const QString& previousMesh){
+        page->SendAction("GlobalAutomatic",page->GetActionParameters("GlobalAutomatic"));
+        QElapsedTimer wait;wait.start();
+        int stage=-1;QString mesh;
+        while(wait.elapsed()<1800000){
+            pump(200);page->Observe(false);
+            const auto state=page->GetObservedState();
+            mesh=state.value("mesh").toString();stage=state.value("stage").toInt(-1);
+            if(stage==8||stage==10)break;
+            if(!mesh.isEmpty()&&stage==7&&(previousMesh.isEmpty()||mesh!=previousMesh))break;
+        }
+        page->Observe(false);
+        const auto state=page->GetObservedState();
+        note(QString("RUN tag=%1 stage=%2 mesh=%3 results=%4 ms=%5")
+            .arg(tag).arg(stage).arg(state.value("mesh").toString())
+            .arg(static_cast<int>(state.value("surfaceResults").toArray().size())).arg(wait.elapsed()));
+        return stage==7;
+    };
+    const bool first=runFormal(QStringLiteral("formal1"),QString());
+    if(!first){note("RESULT status=fail reason=surface1");flush();return false;}
+    const auto mesh1=page->GetObservedState().value("mesh").toString();
+    bool retained=false;
+    if(GetRuntime().workflow.setResultRetained){
+        try{
+            const auto retain=GetRuntime().workflow.setResultRetained(GetRef(mesh1),true);
+            retained=retain.status==DataCommitStatus::Succeeded;
+        }catch(const std::exception& error){
+            note(QString("RETAIN error=%1").arg(QString::fromUtf8(error.what())));
+        }
+    }
+    note(QString("RETAIN mesh=%1 ok=%2 action=KeepResult-equivalent").arg(mesh1).arg(retained?1:0));
+    if(!retained){note("RESULT status=fail reason=retain-first");flush();return false;}
+    const bool second=runFormal(QStringLiteral("formal2"),mesh1);
+    pump(1200);
+    if(!second){note("RESULT status=fail reason=surface2");flush();return false;}
+    const auto state2=page->GetObservedState();
+    const auto activeGeneration=state2.value("activeGeneration").toString();
+    const auto activeMesh=state2.value("mesh").toString();
+    const int resultCount=static_cast<int>(state2.value("surfaceResults").toArray().size());
+    QStringList texts;
+    for(int index=0;index<combo->count();++index)texts<<combo->itemText(index);
+    expect("result-count",QStringLiteral("2"),QString::number(resultCount),resultCount==2);
+    expect("combo-count",QStringLiteral("2"),QString::number(combo->count()),combo->count()==2);
+    expect("combo-options",QStringLiteral("表面1|表面2"),texts.join('|'),texts.join('|')==QStringLiteral("表面1|表面2"));
+    expect("combo-default-latest",QStringLiteral("index=1 data=%1").arg(activeGeneration),
+        QStringLiteral("index=%1 data=%2").arg(combo->currentIndex()).arg(combo->currentData().toString()),
+        combo->currentIndex()==1&&combo->currentData().toString()==activeGeneration);
+    note(QString("COMBO count=%1 index=%2 text=%3 data=%4 activeGeneration=%5 activeMesh=%6")
+        .arg(combo->count()).arg(combo->currentIndex()).arg(combo->currentText())
+        .arg(combo->currentData().toString()).arg(activeGeneration).arg(activeMesh));
+    shot("results-two");
+    const auto select=[&](int index){
+        combo->setCurrentIndex(index);
+        // 模拟用户激活：activated 才代表用户选择；程序 setCurrentIndex 只改显示。
+        QMetaObject::invokeMethod(combo,"activated",Qt::DirectConnection,Q_ARG(int,index));
+    };
+    const auto waitSelected=[&](const QString& generation,bool active,int timeout){
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<timeout){
+            pump(100);page->Observe(false);
+            const auto state=page->GetObservedState();
+            if(state.value("selectedGeneration").toString()==generation
+                &&state.value("selectedIsActive").toBool()==active)return true;
+        }
+        return false;
+    };
+    const auto widgetState=[&](const QString& id){
+        auto* widget=findChild<QWidget*>(id);
+        if(!widget)return QStringList{QStringLiteral("missing"),QString()};
+        return QStringList{widget->isEnabled()?QStringLiteral("enabled"):QStringLiteral("disabled"),widget->toolTip()};
+    };
+    const auto labelText=[&]{
+        auto* label=page->findChild<QLabel*>(QStringLiteral("surface-result-state"));
+        return label?label->text():QStringLiteral("<missing>");
+    };
+    const auto historyGeneration=combo->itemData(0).toString();
+    const auto currentGeneration=combo->itemData(1).toString();
+    const auto savedSource=page->GetModesCheckedValue(QStringLiteral("surface-source"));
+    const auto savedComponents=page->GetModesCheckedValue(QStringLiteral("surface-components"));
+    note(QString("SAVED source=%1 components=%2 activeGeneration=%3 activeMesh=%4")
+        .arg(savedSource).arg(savedComponents).arg(activeGeneration).arg(activeMesh));
+    select(0);
+    const bool historySelected=waitSelected(historyGeneration,false,15000);
+    expect("history-selected",QStringLiteral("selected=%1 isActive=0").arg(historyGeneration),
+        QStringLiteral("selected=%1 isActive=%2")
+            .arg(page->GetObservedState().value("selectedGeneration").toString())
+            .arg(page->GetObservedState().value("selectedIsActive").toBool()?1:0),historySelected);
+    const auto histState=page->GetObservedState();
+    expect("history-label",QStringLiteral("历史表面（只读）"),labelText(),
+        labelText()==QStringLiteral("历史表面（只读）"));
+    for(const auto& id:{QStringLiteral("surface-visible"),QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")}){
+        const auto state=widgetState(id);
+        expect(id+QStringLiteral("-enabled"),QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
+        expect(id+QStringLiteral("-reason"),QStringLiteral("non-empty"),state.value(1),state.value(1).isEmpty()?QStringLiteral("<empty>"):state.value(1));
+    }
+    for(const auto& id:{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),QStringLiteral("surface-low"),
+        QStringLiteral("surface-high"),QStringLiteral("surface-components"),QStringLiteral("surface-minimum"),QStringLiteral("surface-region")}){
+        const auto state=widgetState(id);
+        expect(id+QStringLiteral("-readonly"),QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
+    }
+    {
+        const auto state=widgetState(QStringLiteral("surface-run"));
+        expect("surface-run",QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
+        expect("surface-run-reason",QStringLiteral("non-empty"),state.value(1),state.value(1).isEmpty()?QStringLiteral("<empty>"):state.value(1));
+    }
+    expect("history-generation",historyGeneration,histState.value("selectedGeneration").toString(),
+        histState.value("selectedGeneration").toString()==historyGeneration);
+    expect("active-unchanged",activeGeneration,histState.value("activeGeneration").toString(),
+        histState.value("activeGeneration").toString()==activeGeneration);
+    expect("active-mesh-unchanged",activeMesh,histState.value("mesh").toString(),
+        histState.value("mesh").toString()==activeMesh);
+    shot("history-selected");
+    select(1);
+    const bool activeSelected=waitSelected(currentGeneration,true,15000);
+    expect("active-selected",QStringLiteral("selected=%1 isActive=1").arg(currentGeneration),
+        QStringLiteral("selected=%1 isActive=%2")
+            .arg(page->GetObservedState().value("selectedGeneration").toString())
+            .arg(page->GetObservedState().value("selectedIsActive").toBool()?1:0),activeSelected);
+    const auto restoredState=page->GetObservedState();
+    expect("active-label",QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
+    expect("surface-visible-restored",QStringLiteral("enabled"),widgetState(QStringLiteral("surface-visible")).value(0),
+        widgetState(QStringLiteral("surface-visible")).value(0)==QStringLiteral("enabled"));
+    expect("source-restored",savedSource,page->GetModesCheckedValue(QStringLiteral("surface-source")),
+        page->GetModesCheckedValue(QStringLiteral("surface-source"))==savedSource);
+    expect("components-restored",savedComponents,page->GetModesCheckedValue(QStringLiteral("surface-components")),
+        page->GetModesCheckedValue(QStringLiteral("surface-components"))==savedComponents);
+    expect("restored-generation",currentGeneration,restoredState.value("activeGeneration").toString(),
+        restoredState.value("activeGeneration").toString()==currentGeneration);
+    expect("restored-active-mesh",activeMesh,restoredState.value("mesh").toString(),
+        restoredState.value("mesh").toString()==activeMesh);
+    shot("active-restored");
+    // 重复 A↔history：确认恢复不是一次性状态，且 pending 清理不吞后续选择。
+    for(int round=2;round<=3;++round){
+        select(0);
+        const bool historyRound=waitSelected(historyGeneration,false,15000);
+        select(1);
+        const bool activeRound=waitSelected(currentGeneration,true,15000);
+        expect(QStringLiteral("round%1-history").arg(round),QStringLiteral("1"),historyRound?QStringLiteral("1"):QStringLiteral("0"),historyRound);
+        expect(QStringLiteral("round%1-active").arg(round),QStringLiteral("1"),activeRound?QStringLiteral("1"):QStringLiteral("0"),activeRound);
+        const auto source=page->GetModesCheckedValue(QStringLiteral("surface-source"));
+        expect(QStringLiteral("round%1-source").arg(round),savedSource,source,source==savedSource);
+    }
+    gap(QStringLiteral("busy-state"),QStringLiteral("第二次正式结果落定后才断言；构造 busy 需阻塞工作流，超出最小探针"));
+    gap(QStringLiteral("stale-state"),QStringLiteral("需在历史选择期间推进输入修订，会重建会话/结果，超出最小探针"));
+    gap(QStringLiteral("preview-no-input"),QStringLiteral("需无正式结果的全新会话，另起探针场景"));
+    gap(QStringLiteral("same-generation-param-mutation"),QStringLiteral("无测试钩子可在同一 generation 下外部改写参数快照"));
+    gap(QStringLiteral("savedActive-empty-or-currentParams-missing"),QStringLiteral("需注入合成状态，UI 路径不可构造"));
+    gap(QStringLiteral("active-retirement"),QStringLiteral("保留首条结果后 active 不会被退役；释放 active 需外部 Release 且会改变显示"));
+    note(QString("RESULT status=%1 retained=%2 results=%3").arg(pass?QStringLiteral("pass"):QStringLiteral("fail"))
+        .arg(retained?1:0).arg(resultCount));
+    note(QString("VERDICT=%1").arg(pass?QStringLiteral("PASS"):QStringLiteral("FAIL")));
+    flush();
+    std::cout<<"SURFACE_HISTORY_PROBE_DONE pass="<<(pass?1:0)<<'\n';
+    return pass;
 }
 void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode)
 {

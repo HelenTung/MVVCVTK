@@ -130,6 +130,8 @@ public:
     void RunSurfaceDeleteProbe(const QString& outputDir);
     // 反向探针：先真实生成壁厚派生，再删除表面，断言被阻止且节点保留；alignment 需夹具，未启用。
     void RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode);
+    // I-16：两次正式结果 + 真实 combo 选择，断言历史只读/切回恢复；返回 false 表示 VERDICT=FAIL。
+    bool RunSurfaceHistoryProbe(const QString& outputDir);
     // 探针只读计数：VTK 场景对象与 ObjectBrowser 树项，用于删除前后对比。
     QJsonObject GetSceneObjectCounts() const;
     int GetObjectBrowserItemCount() const;
