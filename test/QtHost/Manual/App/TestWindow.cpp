@@ -5813,6 +5813,97 @@ bool TestWindow::ApplyState(const QString& state)
         m_stateReady=true;
         return true;
     }
+    // 80 批 test-only 探针：ROI 半径前端校验矩阵 + guard 即时清除（可见 roi-confirm）。
+    if(state=="roi-radius-guard-probe"){
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"RADIUS_PROBE_FAIL no-data\n";m_automationExitCode=1;m_stateReady=true;return;}
+                m_stateReady=false;ApplyState(state);
+            });
+            return true;
+        }
+        auto* roi=GetModule("Roi");
+        const auto session=GetSession();
+        if(!roi||!session){std::cout<<"RADIUS_PROBE_FAIL no-roi-or-session\n";m_automationExitCode=1;m_stateReady=true;return false;}
+        const auto roiCount=[this]{const auto current=GetSession();return current?static_cast<int>(current->GetRoiDescriptors(true).size()):0;};
+        const auto idle=[this]{
+            if(GetRuntime().workflow.GetBusyOperation())return false;
+            for(auto* module:GetRuntime().modules)if(module&&module->GetHasPending())return false;
+            return true;
+        };
+        F1F8Wait(idle,60000);
+        const auto statusText=[this]{
+            if(auto* page=ActivePage())if(auto* status=page->findChild<QLabel*>(QStringLiteral("prototypeStatus")))return status->text();
+            return QString();
+        };
+        const auto setRadius=[this](const QString& text){
+            if(auto* edit=findChild<QLineEdit*>(QStringLiteral("roi-radius"))){edit->setText(text);EmitEditingFinished(edit);F1F8Pump(250);return true;}
+            return false;
+        };
+        const auto canonicalRadius=[this]{
+            if(auto* edit=findChild<QLineEdit*>(QStringLiteral("roi-radius")))return edit->text();
+            return QString();
+        };
+        const auto cancelDraft=[this]{
+            if(auto* cancel=findChild<QAbstractButton*>(QStringLiteral("roi-cancel")))if(cancel->isVisible())cancel->click();
+            F1F8Pump(300);
+        };
+        const auto prepareSphere=[&]{
+            cancelDraft();
+            ShowPage(QStringLiteral("roi"));F1F8Pump(400);
+            if(auto* tier=findChild<QAbstractButton*>(QStringLiteral("roi-tier-basic")))tier->click();
+            if(auto* task=findChild<QAbstractButton*>(QStringLiteral("roi-task-create")))task->click();
+            if(auto* shape=findChild<QAbstractButton*>(QStringLiteral("roi-shape-Sphere")))shape->click();
+            F1F8Pump(300);
+        };
+        const auto confirmVisible=[this]()->bool{
+            if(auto* confirm=findChild<QAbstractButton*>(QStringLiteral("roi-confirm")))if(confirm->isVisible()){confirm->click();return true;}
+            return false;
+        };
+        int failures=0;
+        const QStringList values{QString(),QStringLiteral("nan"),QStringLiteral("inf"),QStringLiteral("-1"),QStringLiteral("0"),QStringLiteral("1000000")};
+        for(const auto& value:values){
+            prepareSphere();
+            const bool set=setRadius(value);
+            const QString canonical=canonicalRadius();
+            const QString statusEdit=statusText();
+            const int before=roiCount();
+            const bool clicked=confirmVisible();
+            int after=before;
+            QElapsedTimer settle;settle.start();
+            while(settle.elapsed()<5000){F1F8Pump(200);after=roiCount();if(after>before)break;}
+            const QString statusConfirm=statusText();
+            const bool accepted=after>before;
+            const bool frontendRejected=statusEdit.contains(QStringLiteral("半径 / mm"))||statusConfirm.contains(QStringLiteral("半径 / mm"));
+            std::cout<<"RADIUS_PROBE value=\""<<value.toStdString()<<"\" set="<<(set?1:0)
+                     <<" canonical=\""<<canonical.toStdString()<<"\" statusEdit=\""<<statusEdit.toStdString()
+                     <<"\" confirm="<<(clicked?1:0)<<" statusConfirm=\""<<statusConfirm.toStdString()
+                     <<"\" countBefore="<<before<<" countAfter="<<after<<" accepted="<<(accepted?1:0)
+                     <<" frontendRejected="<<(frontendRejected?1:0)<<'\n';
+            const bool invalid=value.isEmpty()||value==QStringLiteral("nan")||value==QStringLiteral("inf")
+                ||value==QStringLiteral("-1")||value==QStringLiteral("0");
+            if(invalid){if(accepted||!frontendRejected)++failures;}
+            else if(frontendRejected)++failures;
+            if(invalid){
+                setRadius(QStringLiteral("5"));
+                const QString statusImmediate=statusText();
+                const QString canonicalImmediate=canonicalRadius();
+                const bool cleared=!statusImmediate.contains(QStringLiteral("半径 / mm"));
+                std::cout<<"GUARD_CLEAR value=\""<<value.toStdString()<<"\" statusImmediate=\""
+                         <<statusImmediate.toStdString()<<"\" cleared="<<(cleared?1:0)
+                         <<" canonical=\""<<canonicalImmediate.toStdString()<<"\"\n";
+                if(!cleared)++failures;
+            }
+            cancelDraft();
+        }
+        std::cout<<"RADIUS_PROBE failures="<<failures<<'\n';
+        if(failures==0)std::cout<<"RADIUS_PROBE PASS\n";
+        else {std::cout<<"RADIUS_PROBE FAIL\n";m_automationExitCode=1;}
+        m_stateReady=true;
+        return true;
+    }
     // 关闭当前数据（活动源真实卸载）后旧绑定输入必须失效；失败/取消路径不得清。
     if(state=="roi-input-unload-menu"){
         if(!HasActiveData()){
