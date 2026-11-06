@@ -199,6 +199,8 @@ public:
         const std::optional<HostRenderViewState>& windowView) const;
     // 把 Host 原始值写入一个字段：控件只做显示投影，m_values 保存原始值。
     void ApplyHostModelValue(const QString& fieldId, const QJsonValue& value);
+    // I-16 阶段 A：历史表面参数只读投影；不标记 userEdited/dirty、不写面板动作。
+    bool ApplyReadOnlyModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
     // 场景树选中投影：顶部“当前选中”与编辑目标行只读显示，不写对象身份。

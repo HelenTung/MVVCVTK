@@ -7793,6 +7793,39 @@ void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue
         || fieldId == QLatin1String("roi-corner-radius"))
         RefreshRoundedGrid();
 }
+bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonValue& value)
+{
+    const ProtoField* field = nullptr;
+    for (const auto& group : m_spec.groups)
+        for (const auto& candidate : group.fields)
+            if (candidate.id == fieldId) { field = &candidate; break; }
+    if (!field) return false;
+    FieldWidgets* widgets = nullptr;
+    for (auto& candidate : m_fields)
+        if (candidate.fieldId == fieldId) { widgets = &candidate; break; }
+    if (!widgets) return false;
+    std::vector<std::unique_ptr<QSignalBlocker>> blockers;
+    if (widgets->text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->text));
+    if (widgets->aux) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->aux));
+    if (widgets->matrix) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->matrix));
+    for (auto* edit : widgets->vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(edit));
+    if (widgets->combo) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->combo));
+    if (widgets->check) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->check));
+    if (widgets->modes) {
+        blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->modes));
+        for (auto* button : widgets->modes->buttons())
+            blockers.emplace_back(std::make_unique<QSignalBlocker>(button));
+    }
+    if (value.isNull() || value.isUndefined()) {
+        if (widgets->text) widgets->text->clear();
+        if (widgets->combo) widgets->combo->setCurrentIndex(0);
+        m_values.insert(fieldId, QJsonValue());
+        return true;
+    }
+    SetFieldValue(*field, *widgets, value);
+    m_values.insert(fieldId, value);
+    return true;
+}
 void PrototypePage::hideEvent(QHideEvent* event)
 {
     // 离开裁切页：结束交互工具并清理本轮未确认预览；确认节点与历史结果保留。

@@ -15567,7 +15567,12 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
             combo->clear();
             for(int index=0;index<generations.size();++index)combo->addItem(titles[index],generations[index]);
         }
-        const auto pending=combo->property("surfacePendingSelection").toString();
+        auto pending=combo->property("surfacePendingSelection").toString();
+        // 结果退役/列表重建后 pending 已不在选项内：立即丢弃，避免快速切换持续显示旧选择。
+        if(!pending.isEmpty()&&!generations.contains(pending)){
+            combo->setProperty("surfacePendingSelection",QString());
+            pending.clear();
+        }
         const int pendingIndex=pending.isEmpty()?-1:combo->findData(pending);
         const int selectedIndex=combo->findData(selected);
         {
@@ -15579,6 +15584,30 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
         if(!pending.isEmpty()&&pending==selected)combo->setProperty("surfacePendingSelection",QString());
         combo->setEnabled(selectReady);
         combo->setToolTip(selectReady?QString():busy?QStringLiteral("表面计算进行中"):QStringLiteral("请先载入体数据"));
+    }
+    // 历史选择：参数编辑器显示所选 revision 的正式参数并只读；切回当前时恢复面板草稿。
+    const auto selectedGeneration=state.value("selectedGeneration").toString();
+    const bool selectedIsActive=state.value("selectedIsActive").toBool();
+    const auto selectedParams=state.value("selectedParameters").toObject();
+    if(!selectedGeneration.isEmpty()&&!selectedIsActive){
+        if(!selectedParams.isEmpty()){
+            const auto applyValue=[page](const char* id,const QJsonValue& value){
+                page->ApplyReadOnlyModelValue(QString::fromLatin1(id),value);
+            };
+            applyValue("surface-components",selectedParams.value("componentSelection"));
+            applyValue("surface-iso",selectedParams.value("initialIsoValue"));
+            const auto range=selectedParams.value("materialRange").toArray();
+            applyValue("surface-low",range.size()>0?range.at(0):QJsonValue());
+            applyValue("surface-high",range.size()>1?range.at(1):QJsonValue());
+            applyValue("surface-minimum",selectedParams.value("minimumObjectVoxels"));
+            applyValue("surface-region",selectedParams.value("analysisRoi"));
+            if(selectedParams.contains("seedModelPoint"))
+                applyValue("surface-seed-point",selectedParams.value("seedModelPoint"));
+            page->setProperty("surfaceHistoricalGeneration",selectedGeneration);
+        }
+    }else if(selectedIsActive&&!page->property("surfaceHistoricalGeneration").toString().isEmpty()){
+        page->ReloadFromPanel();
+        page->setProperty("surfaceHistoricalGeneration",QString());
     }
     const QString displayReason=busy?QStringLiteral("表面计算进行中")
         :(!hasFormal?QStringLiteral("当前没有正式表面")
@@ -15719,9 +15748,32 @@ void TestWindow::BuildRuntimePages()
                     connect(combo,QOverload<int>::of(&QComboBox::activated),this,[this,combo](int){
                         const auto generation=combo->currentData().toString();
                         if(generation.isEmpty())return;
+                        QPointer<QComboBox> comboGuard(combo);
                         combo->setProperty("surfacePendingSelection",generation);
-                        if(auto* surface=GetModule("Surface"))
-                            surface->SendAction("SelectSurfaceResult",{{"generation",generation}});
+                        auto* surface=GetModule("Surface");
+                        if(!surface){
+                            comboGuard->setProperty("surfacePendingSelection",QString());
+                            return;
+                        }
+                        try {
+                            surface->SendAction("SelectSurfaceResult",{{"generation",generation}},
+                                [this,comboGuard,generation](const QString& status,const QJsonObject&){
+                                    if(!comboGuard||comboGuard->property("surfacePendingSelection").toString()!=generation)return;
+                                    if(status!="Observed"&&status!="Succeeded")
+                                        comboGuard->setProperty("surfacePendingSelection",QString());
+                                });
+                        } catch (const std::exception&) {
+                            comboGuard->setProperty("surfacePendingSelection",QString());
+                            return;
+                        }
+                        // 模块未在有限时间内确认（拒绝/异常/退役/忙）：丢弃过期 pending。
+                        QTimer::singleShot(2000,this,[this,comboGuard,generation]{
+                            if(!comboGuard||comboGuard->property("surfacePendingSelection").toString()!=generation)return;
+                            auto* surface=GetModule("Surface");
+                            const auto selected=surface?surface->GetObservedState().value("selectedGeneration").toString():QString();
+                            if(selected!=generation)
+                                comboGuard->setProperty("surfacePendingSelection",QString());
+                        });
                     });
                 }
                 QPointer<PrototypePage> surfacePage(prototype);
