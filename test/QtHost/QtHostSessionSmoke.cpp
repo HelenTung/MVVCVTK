@@ -4721,43 +4721,122 @@ public:
             isSliceStable && isIsoStable && isLegacyDefined
             && isExportStable && areSamplesValid;
 
-        HostViewSetRequest restoreRequest;
-        restoreRequest.targetView.viewId = "primary-3d";
-        restoreRequest.mode =
-            HostRenderMode::CompositeIsoSurface;
-        restoreRequest.volumeQuality = HostVolumeQuality::Ultra;
-        const bool isRestoreSent =
-            (m_session->SendRequest(
-                std::move(restoreRequest)).status == HostAdmissionStatus::Accepted);
-        std::optional<HostRenderViewState> restoreState;
-        const auto restoreDeadline = std::chrono::steady_clock::now()
-            + std::chrono::seconds(10);
-        do {
-            (void)SendTimer(endpoint->interactor);
-            QApplication::processEvents();
-            HostViewTarget restoreTarget;
-            restoreTarget.viewId = "primary-3d";
-            restoreState = m_session->GetRenderViewState(restoreTarget);
-            if (restoreState
-                && restoreState->viewMode
-                    == HostRenderMode::CompositeIsoSurface
-                && restoreState->volumeQuality
-                    == HostVolumeQuality::Ultra) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } while (std::chrono::steady_clock::now() < restoreDeadline);
-        areSamplesValid =
-            isRestoreSent
-            && restoreState
-            && restoreState->viewMode
-                == HostRenderMode::CompositeIsoSurface
-            && restoreState->volumeQuality
-                == HostVolumeQuality::Ultra
-            && std::abs(
-                endpoint->renderWindow->GetDesiredUpdateRate()
-                    - 0.001) < 1e-12
-            && areSamplesValid;
+        // A 完全分离后的 restore 契约：volumeQuality 只在 Volume 模式提交
+        // applied 体渲染槽；切回 CompositeIsoSurface 只改 mode，不把
+        // volumeQuality 带进 composite（Iso/composite 的 applied 质量保持
+        // 事务性，见 QtHostViewTests “Iso modes accept requested quality
+        // while applied state stays transactional”）。
+        HostViewTarget restoreTarget;
+        restoreTarget.viewId = "primary-3d";
+        const auto preRestoreState =
+            m_session->GetRenderViewState(restoreTarget);
+        const bool isPreRestoreKnown = preRestoreState.has_value();
+        const HostVolumeQuality restoreIsoExpected = preRestoreState
+            ? preRestoreState->isoQuality : HostVolumeQuality::Auto;
+        const auto waitRestoreState =
+            [&](const HostRenderMode mode,
+                const HostVolumeQuality volumeQuality,
+                const std::optional<HostVolumeQuality> isoQuality,
+                std::optional<HostRenderViewState>& state) {
+            const auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(10);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                state = m_session->GetRenderViewState(target);
+                if (state
+                    && state->viewMode == mode
+                    && state->volumeQuality == volumeQuality
+                    && (!isoQuality
+                        || state->isoQuality == *isoQuality)) {
+                    return true;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < deadline);
+            return false;
+        };
+        const auto getRestoreMode =
+            [](const std::optional<HostRenderViewState>& state) {
+                return state ? static_cast<int>(state->viewMode) : -1;
+            };
+        const auto getRestoreVolume =
+            [](const std::optional<HostRenderViewState>& state) {
+                return state ? static_cast<int>(state->volumeQuality) : -1;
+            };
+        const auto getRestoreIso =
+            [](const std::optional<HostRenderViewState>& state) {
+                return state ? static_cast<int>(state->isoQuality) : -1;
+            };
+
+        // 阶段 1：Volume + Ultra，等 applied 体渲染槽真正到 Ultra。
+        HostViewSetRequest volumeRestore;
+        volumeRestore.targetView.viewId = "primary-3d";
+        volumeRestore.mode = HostRenderMode::Volume;
+        volumeRestore.volumeQuality = HostVolumeQuality::Ultra;
+        const bool isVolumeRestoreSent =
+            (m_session->SendRequest(std::move(volumeRestore)).status
+                == HostAdmissionStatus::Accepted);
+        std::optional<HostRenderViewState> volumeRestoreState;
+        const bool isVolumeRestoreApplied = isVolumeRestoreSent
+            && waitRestoreState(
+                HostRenderMode::Volume,
+                HostVolumeQuality::Ultra,
+                std::nullopt,
+                volumeRestoreState);
+        std::cout
+            << "BENCH_RESTORE: stage=volume"
+            << " accepted=" << isVolumeRestoreSent
+            << " applied=" << isVolumeRestoreApplied
+            << " mode=" << getRestoreMode(volumeRestoreState)
+            << " volume=" << getRestoreVolume(volumeRestoreState)
+            << " iso=" << getRestoreIso(volumeRestoreState)
+            << " rate="
+            << endpoint->renderWindow->GetDesiredUpdateRate()
+            << '\n';
+
+        // 阶段 2：仅切 CompositeIsoSurface，不携带质量字段；
+        // volume 槽应保持 Ultra，iso 槽应保持切换前的 applied 值。
+        HostViewSetRequest compositeRestore;
+        compositeRestore.targetView.viewId = "primary-3d";
+        compositeRestore.mode = HostRenderMode::CompositeIsoSurface;
+        const bool isCompositeRestoreSent =
+            (m_session->SendRequest(std::move(compositeRestore)).status
+                == HostAdmissionStatus::Accepted);
+        std::optional<HostRenderViewState> compositeRestoreState;
+        const bool isCompositeRestoreApplied = isCompositeRestoreSent
+            && waitRestoreState(
+                HostRenderMode::CompositeIsoSurface,
+                HostVolumeQuality::Ultra,
+                restoreIsoExpected,
+                compositeRestoreState);
+        const bool isRestoreRateOk = std::abs(
+            endpoint->renderWindow->GetDesiredUpdateRate()
+                - 0.001) < 1e-12;
+        std::cout
+            << "BENCH_RESTORE: stage=composite"
+            << " accepted=" << isCompositeRestoreSent
+            << " applied=" << isCompositeRestoreApplied
+            << " mode=" << getRestoreMode(compositeRestoreState)
+            << " volume=" << getRestoreVolume(compositeRestoreState)
+            << " iso=" << getRestoreIso(compositeRestoreState)
+            << " rate="
+            << endpoint->renderWindow->GetDesiredUpdateRate()
+            << " rate_ok=" << isRestoreRateOk
+            << '\n';
+        const bool isRestoreValid = isPreRestoreKnown
+            && isVolumeRestoreApplied
+            && isCompositeRestoreApplied
+            && isRestoreRateOk;
+        std::cout
+            << "BENCH_RESTORE: result valid=" << isRestoreValid
+            << " pre_iso_expected="
+            << static_cast<int>(restoreIsoExpected)
+            << " rate_ok=" << isRestoreRateOk
+            << '\n';
+        areSamplesValid = isRestoreValid && areSamplesValid;
         return areSamplesValid;
     }
 
