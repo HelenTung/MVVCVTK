@@ -221,16 +221,31 @@ QJsonObject LatestDataRecord(const QJsonArray& records, std::uint64_t boundary, 
     return latest;
 }
 
-// 有界等待本次 Load 与 Activate 真实收口；任何一项未达成都算 setup 失败（uncovered）。
-bool WaitForBusyNegativeSetup(TestWindow& window, std::uint64_t boundary, QString& detail)
+// 有界等待本次 Load 与 Activate 成对收口；失败原因按 Load/Activate 的失败、拒绝、
+// 缺 acceptedRevision 与等待超时细分，供 uncovered 日志定位。
+// 绑定规则：
+// - 只认边界之后的本次 Data Load，且必须真实终态 Succeeded、admission 接纳；
+// - 本次 Load 成功当刻读取并固定 snapshot.load.acceptedRevision；不读 record.current，
+//   后者是完成瞬间的显示 descriptor，可能是旧 active 修订，不能替代 accepted；
+// - ActivateAccepted 必须晚于被固定的 Load（activateId > loadId），其 admission.target 与
+//   固定的 acceptedRevision、snapshot.load.activeRevision、当前图像 descriptor 非空相等；
+//   同 ref 是合法激活，不要求修订发生变化；
+// - workflow 空闲后才返回，供调用方发真实 Part Start。setup 使用独立 420s 预算，
+//   与负例在 Part 接纳后临时收紧的 1ms WAIT 预算无关。
+bool WaitForBusyNegativeSetup(TestWindow& window, std::uint64_t boundary,
+    QString& reason, QString& detail)
 {
     constexpr int kSetupTimeoutMs = 420000;
     QElapsedTimer clock;
     clock.start();
     QString loadStatus, activateStatus, target, activeRef;
     bool loadAccepted = false, activateAccepted = false;
+    bool loadTerminal = false, activateTerminal = false;
     std::uint64_t busy = 0;
     std::uint64_t loadId = 0, activateId = 0;
+    // 本次 Load 成功时固定的 acceptedRevision 与其 Load 记录号；固定后不再改读。
+    QString acceptedRef;
+    std::uint64_t boundLoadId = 0;
     for (;;) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         const auto records = window.GetRecords().GetRecords()["records"].toArray();
@@ -241,30 +256,105 @@ bool WaitForBusyNegativeSetup(TestWindow& window, std::uint64_t boundary, QStrin
         activateId = activate["operationId"].toString().toULongLong(&activateIdValid);
         loadStatus = load["status"].toString();
         activateStatus = activate["status"].toString();
+        loadTerminal = loadIdValid && load["isTerminal"].toBool();
+        activateTerminal = activateIdValid && activate["isTerminal"].toBool();
         loadAccepted = load["admission"].toObject().value("isAccepted").toBool();
         activateAccepted = activate["admission"].toObject().value("isAccepted").toBool();
         target = activate["admission"].toObject().value("target").toString();
-        const auto descriptor = window.GetSession() ? window.GetSession()->GetImageDescriptor()
-                                                    : std::optional<ImageDescriptor>{};
+        const auto session = window.GetSession();
+        const auto descriptor = session ? session->GetImageDescriptor()
+                                        : std::optional<ImageDescriptor>{};
         activeRef = descriptor ? GetRefText(descriptor->dataRevision) : QString();
         busy = window.GetWorkflow().GetBusyOperation();
-        const bool loadOk = loadIdValid && load["isTerminal"].toBool()
+
+        // Load 终态未成功/未接纳时继续等待不会改变绑定，立即按细因收口。
+        if (loadTerminal && (loadStatus != QStringLiteral("Succeeded") || !loadAccepted)) {
+            reason = loadStatus == QStringLiteral("Rejected") || !loadAccepted
+                ? QStringLiteral("setup_load_rejected") : QStringLiteral("setup_load_failed");
+            detail = QString("load=%1 status=%2 accepted=%3")
+                .arg(loadId).arg(loadStatus).arg(loadAccepted ? 1 : 0);
+            return false;
+        }
+        // 本次 Load 成功当刻固定 acceptedRevision（只读 snapshot；不拿 record.current 旧 descriptor）。
+        if (boundLoadId == 0 && loadTerminal && loadStatus == QStringLiteral("Succeeded")
+            && loadAccepted) {
+            const auto snapshot = session ? session->GetStateSnapshot()
+                                          : std::optional<HostStateSnapshot>{};
+            if (snapshot && GetDataRevisionRefValid(snapshot->load.acceptedRevision)) {
+                acceptedRef = GetRefText(snapshot->load.acceptedRevision);
+                boundLoadId = loadId;
+            }
+        }
+
+        // Activate 终态未成功/未接纳时立即按细因收口。
+        if (activateTerminal && (activateStatus != QStringLiteral("Succeeded") || !activateAccepted)) {
+            reason = activateStatus == QStringLiteral("Rejected") || !activateAccepted
+                ? QStringLiteral("setup_activate_rejected") : QStringLiteral("setup_activate_failed");
+            detail = QString("activate=%1 status=%2 accepted=%3")
+                .arg(activateId).arg(activateStatus).arg(activateAccepted ? 1 : 0);
+            return false;
+        }
+        if (activateTerminal && activateStatus == QStringLiteral("Succeeded") && activateAccepted) {
+            // target 由 DataTest 在 move 之前写入 admission；为空或不属于固定 accepted 即绑定失败。
+            if (target.isEmpty()) {
+                reason = QStringLiteral("setup_target_missing");
+                detail = QString("activate=%1 load=%2").arg(activateId).arg(boundLoadId);
+                return false;
+            }
+            if (boundLoadId != 0 && target != acceptedRef) {
+                reason = QStringLiteral("setup_target_mismatch");
+                detail = QString("activate=%1 load=%2 target=%3 accepted=%4")
+                    .arg(activateId).arg(boundLoadId).arg(target, acceptedRef);
+                return false;
+            }
+        }
+
+        const bool pairBound = boundLoadId != 0 && loadId == boundLoadId
+            && activateIdValid && activateId > boundLoadId;
+        const bool loadOk = pairBound && loadTerminal
             && loadStatus == QStringLiteral("Succeeded") && loadAccepted;
-        const bool activateOk = activateIdValid && activate["isTerminal"].toBool()
+        const bool activateOk = pairBound && activateTerminal
             && activateStatus == QStringLiteral("Succeeded") && activateAccepted;
-        if (busy == 0 && loadOk && activateOk && !target.isEmpty() && !activeRef.isEmpty()
-            && target == activeRef) {
-            detail = QString("load=%1 activate=%2 target=%3 active=%4 busy=0")
-                .arg(loadId).arg(activateId).arg(target, activeRef);
-            return true;
+        if (busy == 0 && loadOk && activateOk && !acceptedRef.isEmpty() && !target.isEmpty()
+            && target == acceptedRef && !activeRef.isEmpty() && target == activeRef) {
+            // 最后再核实 session 侧 active 修订与 target 相等（非空）；不重新解释 accepted。
+            const auto snapshot = session ? session->GetStateSnapshot()
+                                          : std::optional<HostStateSnapshot>{};
+            const auto snapshotActive = snapshot && GetDataRevisionRefValid(snapshot->load.activeRevision)
+                ? GetRefText(snapshot->load.activeRevision) : QString();
+            if (!snapshotActive.isEmpty() && target == snapshotActive) {
+                detail = QString("load=%1 activate=%2 target=%3 accepted=%4 active=%5 busy=0")
+                    .arg(loadId).arg(activateId).arg(target, acceptedRef, activeRef);
+                return true;
+            }
         }
         if (clock.elapsed() >= kSetupTimeoutMs) break;
         QThread::msleep(20);
     }
-    detail = QString("busy=%1 load=%2/%3/%4 activate=%5/%6/%7 target=%8 active=%9")
+    // 超时细分：缺 accepted / active 不匹配 / 记录或配对未到（含 workflow 未空闲）。
+    QString snapshotActive;
+    if (const auto session = window.GetSession()) {
+        const auto snapshot = session->GetStateSnapshot();
+        if (snapshot && GetDataRevisionRefValid(snapshot->load.activeRevision))
+            snapshotActive = GetRefText(snapshot->load.activeRevision);
+    }
+    if (boundLoadId == 0 && loadTerminal && loadStatus == QStringLiteral("Succeeded") && loadAccepted)
+        reason = QStringLiteral("setup_missing_accepted");
+    else if (boundLoadId != 0 && activateTerminal && activateStatus == QStringLiteral("Succeeded")
+        && activateAccepted && !target.isEmpty() && target == acceptedRef
+        && (!activeRef.isEmpty() || !snapshotActive.isEmpty())
+        && (target != activeRef || target != snapshotActive))
+        reason = QStringLiteral("setup_active_mismatch");
+    else
+        reason = QStringLiteral("setup_timeout");
+    detail = QString("busy=%1 load=%2/%3/%4 accepted=%5 activate=%6/%7/%8 target=%9 active=%10 activeSnapshot=%11 waitedMs=%12")
         .arg(busy).arg(loadId).arg(loadStatus).arg(loadAccepted ? 1 : 0)
+        .arg(acceptedRef.isEmpty() ? QStringLiteral("<none>") : acceptedRef)
         .arg(activateId).arg(activateStatus).arg(activateAccepted ? 1 : 0)
-        .arg(target, activeRef);
+        .arg(target.isEmpty() ? QStringLiteral("<none>") : target,
+            activeRef.isEmpty() ? QStringLiteral("<none>") : activeRef,
+            snapshotActive.isEmpty() ? QStringLiteral("<none>") : snapshotActive)
+        .arg(clock.elapsed());
     return false;
 }
 
@@ -952,11 +1042,12 @@ bool RunBenchBusyNegative(TestWindow& window, const QString& outputDir, std::uin
         line(QStringLiteral("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=part_module_unavailable"));
         return false;
     }
-    // setup：先等本次 Load/Activate 真实收口且 workflow 空闲，再发 Part Start；
-    // 这段不使用 1ms 预算，也不改正式测定判据；失败按 uncovered 收口。
-    QString setupDetail;
-    if (!WaitForBusyNegativeSetup(window, recordBoundary, setupDetail)) {
-        line(QString("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=setup_timeout %1").arg(setupDetail));
+    // setup：先等本次 Load/Activate 成对真实收口且 workflow 空闲，再发 Part Start；
+    // 这段不使用 1ms 预算，也不改正式测定判据；失败按细因 uncovered 收口。
+    QString setupReason, setupDetail;
+    if (!WaitForBusyNegativeSetup(window, recordBoundary, setupReason, setupDetail)) {
+        line(QString("SURFACE_BENCH_BUSY_NEGATIVE result=uncovered reason=%1 %2")
+            .arg(setupReason, setupDetail));
         (void)window.StopSession();
         return false;
     }
