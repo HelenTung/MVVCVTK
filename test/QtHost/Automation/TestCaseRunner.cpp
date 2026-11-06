@@ -293,16 +293,21 @@ static QDockWidget* GetColumnDock(TestWindow& window, const char* column)
     return window.findChild<QDockWidget*>(QString::fromLatin1(column)=="objects" ? "sceneDock" : "parameterDock");
 }
 // 现行导航入口是顶栏 QAction nav-<page>；触发后必须看到对应业务页，不能只发请求不验证。
+// 重设计工作台把面板控件嵌入原型页，ModulePanel 容器本身不显示，因此以“当前实际页面绑定
+// 该模块面板”判定导航结果；页面是否可见由 checkPage 随后的可见页/主入口断言继续把关。
 // quiet 供定时器轮换使用：不在定时回调里抛异常或刷屏，覆盖断言由调用方前置检查。
 static bool NavigateToModule(TestWindow& window,const QString& module,bool quiet=false)
 {
     auto* action=window.findChild<QAction*>("nav-"+module);
     if(!action){ if(quiet)return false; throw std::runtime_error("current navigation exposes the requested module"); }
     action->trigger();
+    QCoreApplication::processEvents();
     auto* panel=window.GetModule(module);
     if(!panel){ if(quiet)return false; throw std::runtime_error("navigation names a compiled module"); }
-    if(!quiet)Check(panel->isVisible(),"actual navigation control reveals the requested module page");
-    return panel->isVisible();
+    // ActivePanel() 是当前可见页对应的后端模块（公开只读）；ModulePanel 容器本身不显示。
+    const bool revealed=window.ActivePanel()==panel;
+    if(!quiet)Check(revealed,"actual navigation control reveals the requested module page");
+    return revealed;
 }
 static bool ApplyColumnVisible(TestWindow& window, const char* column, bool visible)
 {
@@ -3020,9 +3025,15 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
             NavigateToModule(window,module);QCoreApplication::processEvents();
             auto* panel=window.GetModule(module);
             if(panel)panel->Observe();
-            PrototypePage* activePage=nullptr;
-            for(auto* candidate:window.findChildren<PrototypePage*>())if(candidate->isVisible()){activePage=candidate;break;}
-            Check(activePage,"actual navigation reveals a visible prototype page");
+            // Data 等模块含多个原型页（import/display/pose）；不能取“任意第一个可见页”。
+            // 用现有稳定页映射（GetPageWidget 内部按 PrototypePageId 解析 module）；
+            // checkPage 可用可选 page 字段显式选择页面，缺省取模块的规范页。
+            const auto pageKey=step.contains("page")?GetText(step,"page"):module;
+            auto* activePage=window.GetPageWidgetForTest(pageKey);
+            const auto pageDetail=QString("actual navigation reveals the requested page key=%1 id=%2 visible=%3")
+                .arg(pageKey).arg(activePage?activePage->GetPageId():QStringLiteral("<none>"))
+                .arg(activePage&&activePage->isVisible()?1:0).toStdString();
+            Check(activePage&&activePage->isVisible(),pageDetail.c_str());
             auto* primary=FindPrototypePrimary(activePage);
             Check(primary,"the visible prototype page exposes its primary business entry");
             Check(window.size()==initialWindowSize,"module navigation preserves the current outer window size");

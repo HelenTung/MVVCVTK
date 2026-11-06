@@ -2194,6 +2194,10 @@ QWidget* TestWindow::GetPageWidget(const QString& pageId) const
 {
     return GetRuntime().pageById.value(PrototypePageId(pageId));
 }
+PrototypePage* TestWindow::GetPageWidgetForTest(const QString& pageId) const
+{
+    return dynamic_cast<PrototypePage*>(GetPageWidget(pageId));
+}
 void TestWindow::NavigateTo(const QString& pageId)
 {
     if(m_isClosing)return;
