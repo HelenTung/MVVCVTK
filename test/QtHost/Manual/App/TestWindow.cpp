@@ -14314,7 +14314,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(!edit){note("PICK missing "+fieldId);return false;}
         auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
         if(!pick){note("PICK button missing "+fieldId);return false;}
-        note("PICK direct "+fieldId+" "+ref);
+        note("PICK_PATH=direct-write "+fieldId+" "+ref);
         edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
         // 页面可能在选中后把目标归一化成新修订；只要求已落一个有效引用，形状由后续草稿断言核对。
         return !edit->property("refId").toString().isEmpty();
