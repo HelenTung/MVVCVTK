@@ -2210,6 +2210,18 @@ void TestWindow::UpdateReportExportState()
     button->setEnabled(hasResult && hasName);
     button->setToolTip(!hasResult?"请先选择结果。":!hasName?"请填写报告文件名。":QString());
 }
+QPushButton* TestWindow::PrepareReportExport(const QString& absolutePath)
+{
+    // 统一报告导出入口：报告页控件一律从 m_resultsPage 取，文件名必须是绝对路径，
+    // 避免相对名触发 QFileDialog 模态；按钮交由调用方用各自 clickWidget 真实点击。
+    if(!m_resultsPage || absolutePath.isEmpty())return nullptr;
+    auto* name=m_resultsPage->findChild<QLineEdit*>("report-name");
+    if(!name)return nullptr;
+    name->setToolTip(absolutePath);
+    name->setText(absolutePath);
+    UpdateReportExportState();
+    return m_resultsPage->findChild<QPushButton*>("report-export");
+}
 QString TestWindow::BuildReportHtml(const QJsonObject& record) const
 {
     const auto result=record["result"].toObject();
@@ -8887,7 +8899,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
     waitPage("results");
     QDir().mkpath(dir.filePath("exports"));
     RefreshReportEntries();
-    auto* results = findChild<QComboBox*>("right-show-results");
+    auto* results = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("right-show-results") : nullptr;
     note(QString("RESULTS count=%1").arg(results ? results->count() : -1));
     if (results) {
         for (int index = 1; index < results->count(); ++index) {
@@ -8900,7 +8912,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
             const auto heading = GetModuleText(module) + (dataset.isEmpty() ? QString() : " · " + dataset);
             note(QString("RESULT index=%1 module=%2 dataset=%3 label=%4")
                 .arg(index).arg(module, dataset, label));
-            auto* format = findChild<QComboBox*>("report-format");
+            auto* format = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("report-format") : nullptr;
             for (const auto& id : {QString("html"), QString("csv")}) {
                 if (format) {
                     const int formatIndex = format->findData(id);
@@ -8908,12 +8920,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
                 }
                 const auto path = dir.filePath(QString("exports/report-%1.%2").arg(label, id));
                 QFile::remove(path);
-                if (auto* name = findChild<QLineEdit*>("report-name")) {
-                    name->setToolTip(path);
-                    name->setText(QFileInfo(path).fileName());
-                }
-                UpdateReportExportState();
-                clickWidget(findChild<QPushButton*>("report-export"));
+                clickWidget(PrepareReportExport(path));
                 pump(600);
                 QString detail;
                 const bool ok = checkExport(path, id, heading, detail);
@@ -8925,19 +8932,14 @@ void TestWindow::RunClickChain(const QString& outputDir)
                 toggleCheck(findChild<QCheckBox*>("report-include-parameters"), false);
                 toggleCheck(findChild<QCheckBox*>("report-include-view"), false);
                 pump(200);
-                auto* format = findChild<QComboBox*>("report-format");
+                auto* format = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("report-format") : nullptr;
                 if (format) {
                     const int formatIndex = format->findData("csv");
                     if (formatIndex >= 0) selectComboIndex(format, formatIndex);
                 }
                 const auto reducedPath = dir.filePath(QString("exports/report-%1-仅结果.csv").arg(label));
                 QFile::remove(reducedPath);
-                if (auto* name = findChild<QLineEdit*>("report-name")) {
-                    name->setToolTip(reducedPath);
-                    name->setText(QFileInfo(reducedPath).fileName());
-                }
-                UpdateReportExportState();
-                clickWidget(findChild<QPushButton*>("report-export"));
+                clickWidget(PrepareReportExport(reducedPath));
                 pump(600);
                 const auto lineCount = [](const QString& path) {
                     QFile file(path);
@@ -9319,13 +9321,13 @@ void TestWindow::RunClickChain2(const QString& outputDir)
     waitPage("results");
     QDir().mkpath(dir.filePath("exports"));
     RefreshReportEntries();
-    auto* results = findChild<QComboBox*>("right-show-results");
+    auto* results = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("right-show-results") : nullptr;
     int surfaceIndex = -1;
     if (results) for (int index = 1; index < results->count(); ++index)
         if (results->itemText(index).contains("表面测定")) { surfaceIndex = index; break; }
     note(QString("RESULTS count=%1 surface-index=%2").arg(results ? results->count() : -1).arg(surfaceIndex));
     if (surfaceIndex > 0 && selectComboIndex(results, surfaceIndex)) {
-        auto* format = findChild<QComboBox*>("report-format");
+        auto* format = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("report-format") : nullptr;
         for (const auto& id : {QString("html"), QString("csv")}) {
             if (format) {
                 const int formatIndex = format->findData(id);
@@ -9333,12 +9335,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
             }
             const auto path = dir.filePath(QString("exports/report-surface-points.%1").arg(id));
             QFile::remove(path);
-            if (auto* name = findChild<QLineEdit*>("report-name")) {
-                name->setToolTip(path);
-                name->setText(QFileInfo(path).fileName());
-            }
-            UpdateReportExportState();
-            clickWidget(findChild<QPushButton*>("report-export"));
+            clickWidget(PrepareReportExport(path));
             pump(800);
             QFile file(path);
             QString detail = "open-failed";
@@ -10163,7 +10160,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         waitPage("results");
         QDir().mkpath(dir.filePath("exports"));
         RefreshReportEntries();
-        auto* results = findChild<QComboBox*>("right-show-results");
+        auto* results = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("right-show-results") : nullptr;
         if (!results) return false;
         for (int index = 1; index < results->count(); ++index) {
             if (!selectComboIndex(results, index)) continue;
@@ -10172,7 +10169,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             note(QString("REPORT_RECORD index=%1 module=%2 action=%3 source=%4")
                 .arg(index).arg(module, record["action"].toString(),
                     QString::fromUtf8(QJsonDocument(record["source"].toObject()).toJson(QJsonDocument::Compact))));
-            auto* format = findChild<QComboBox*>("report-format");
+            auto* format = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("report-format") : nullptr;
             for (const auto& id : {QString("html"), QString("csv")}) {
                 if (format) {
                     const int formatIndex = format->findData(id);
@@ -10180,11 +10177,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                 }
                 const auto path = dir.filePath(QString("exports/%1-%2-%3.%4").arg(QString::fromLatin1(tag)).arg(module).arg(index).arg(id));
                 QFile::remove(path);
-                if (auto* name = findChild<QLineEdit*>("report-name")) {
-                    name->setToolTip(path); name->setText(QFileInfo(path).fileName());
-                }
-                UpdateReportExportState();
-                clickWidget(findChild<QPushButton*>("report-export"));
+                clickWidget(PrepareReportExport(path));
                 pump(600);
                 note(QString("EXPORT %1 format=%2 path=%3 exists=%4").arg(QString::fromLatin1(tag), id, path)
                     .arg(QFileInfo::exists(path) ? 1 : 0));
@@ -10594,7 +10587,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         waitPage("results");
         QDir().mkpath(dir.filePath("exports"));
         RefreshReportEntries();
-        if (auto* results = findChild<QComboBox*>("right-show-results")) {
+        if (auto* results = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("right-show-results") : nullptr) {
             for (int index = 1; index < results->count(); ++index) {
                 if (!selectComboIndex(results, index)) continue;
                 const auto record = SelectedReportRecord();
@@ -10617,7 +10610,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                         .arg(r["surfaceVolumeMM3"].toDouble(), 0, 'g', 17)
                         .arg(r["surfaceAreaObjectCount"].toString(), r["surfaceVolumeObjectCount"].toString()));
                 }
-                auto* format = findChild<QComboBox*>("report-format");
+                auto* format = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("report-format") : nullptr;
                 for (const auto& id : {QString("html"), QString("csv")}) {
                     if (format) {
                         const int formatIndex = format->findData(id);
