@@ -4,6 +4,7 @@
 #include "App/RenderBench.h"
 #include "App/SurfaceBench.h"
 #include "Support/PrototypePage.h"
+#include "Support/JsonInput.h"
 #include "Support/RenderWindowRebindProbe.h"
 #include "Host/VtkAppHostSession.h"
 #include "Support/BusinessStatistics.h"
@@ -11,6 +12,7 @@
 #include "Support/WorkbenchStyle.h"
 #include <QAbstractButton>
 #include <QAction>
+#include <optional>
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
@@ -1089,6 +1091,7 @@ int main(int argc, char* argv[])
             clock->start();
             auto navigated = std::make_shared<bool>(false);
             auto opened = std::make_shared<bool>(false);
+            auto loadRecordBase = std::make_shared<qsizetype>(0);
             auto stateApplied = std::make_shared<bool>(false);
             auto interacted = std::make_shared<bool>(false);
             auto realInteracted = std::make_shared<bool>(false);
@@ -1107,7 +1110,7 @@ int main(int argc, char* argv[])
             if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
         }
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence] {
                 const auto elapsed = clock->elapsed();
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
@@ -1121,11 +1124,76 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 }
                 // 测试体数据先按既有加载协议装载，激活完成后再切页/切状态。
                 if (!openRaw.isEmpty() && !*opened) {
+                    *loadRecordBase = window.GetRecords().GetRecords().value(QStringLiteral("records")).toArray().size();
                     if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
                     window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
-                    *opened = true; return;
+                    *opened = true;
+                    return;
                 }
                 if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
+                // I15 专属 Data 成功门：只约束 surfaceLifecycleBench，绑定本次加载后的 ActivateAccepted
+                // 记录、目标输入与成功终态；不改变其他 bench，也不靠全局最新记录提前放行。
+                if (!surfaceLifecycleBench.isEmpty() && !openRaw.isEmpty() && window.HasActiveData() && !*chainDone) {
+                    const auto records = window.GetRecords().GetRecords().value(QStringLiteral("records")).toArray();
+                    const auto descriptor = window.GetSession() ? window.GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+                    const auto activeRef = descriptor ? Manual::GetRefText(descriptor->dataRevision) : QString();
+                    bool dataActivated = false;
+                    bool dataPending = false;
+                    bool dataTargetInvalid = false;
+                    bool dataFailed = false;
+                    QString failure;
+                    QString invalidTarget;
+                    for (int index = static_cast<int>(*loadRecordBase); index < records.size(); ++index) {
+                        const auto record = records.at(index).toObject();
+                        if (record.value(QStringLiteral("module")).toString() != QStringLiteral("Data")
+                            || record.value(QStringLiteral("action")).toString() != QStringLiteral("ActivateAccepted")) continue;
+                        if (!record.value(QStringLiteral("isTerminal")).toBool()) { dataPending = true; continue; }
+                        const auto status = record.value(QStringLiteral("status")).toString();
+                        if (status == QStringLiteral("Succeeded")) {
+                            const auto target = record.value(QStringLiteral("admission")).toObject()
+                                .value(QStringLiteral("target")).toString();
+                            // activeRef 与 target 必须均非空且相等；缺 target 不得回退放行。
+                            if (!activeRef.isEmpty() && !target.isEmpty() && target == activeRef) {
+                                dataActivated = true;
+                            } else {
+                                dataTargetInvalid = true;
+                                invalidTarget = target;
+                            }
+                            continue;
+                        }
+                        dataFailed = true;
+                        failure = status + QStringLiteral(" ")
+                            + record.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString();
+                    }
+                    if (!dataActivated) {
+                        if (dataPending) {
+                            if (elapsed < 420000) return;
+                        } else if (dataFailed) {
+                            std::cout << "DATA_ACTIVATION_FAILED " << failure.toStdString() << std::endl;
+                            QCoreApplication::exit(2);
+                            return;
+                        } else if (dataTargetInvalid) {
+                            std::cout << "DATA_ACTIVATION_TARGET_INVALID activeRef=" << activeRef.toStdString()
+                                      << " target=" << invalidTarget.toStdString()
+                                      << " load_record_base=" << *loadRecordBase << std::endl;
+                            QCoreApplication::exit(2);
+                            return;
+                        } else if (elapsed < 420000) {
+                            return;
+                        }
+                        std::cout << "DATA_ACTIVATION_TIMEOUT elapsed_ms=" << elapsed
+                                  << " load_record_base=" << *loadRecordBase << std::endl;
+                        QCoreApplication::exit(2);
+                        return;
+                    }
+                    if (window.GetWorkflow().GetBusyOperation() != 0) {
+                        if (elapsed < 420000) return;
+                        std::cout << "DATA_ACTIVATION_TIMEOUT elapsed_ms=" << elapsed
+                                  << " load_record_base=" << *loadRecordBase << std::endl;
+                        QCoreApplication::exit(2);
+                        return;
+                    }
+                }
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
                 if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !benchBusyNegative.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty()) {

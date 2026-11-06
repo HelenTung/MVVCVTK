@@ -23,6 +23,7 @@
 #include "Support/ReferenceDataSource.h"
 #include "ReportWorkflowTests.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/PrototypePage.h"
 #include <QTabWidget>
 #include <QDialog>
 #include <QToolButton>
@@ -275,6 +276,53 @@ void Check(bool condition, const char* message)
     if (!condition) throw std::runtime_error(message);
     std::cout << "PASS: " << message << std::endl;
 }
+// 工作台现行侧栏入口是 QDockWidget 的 toggleViewAction（窗口菜单项），旧按钮名已不存在。
+static bool SidebarControlsHidden()
+{
+    const auto value=qEnvironmentVariable("MVVCVTK_AUTOMATION_HIDE_SIDEBARS");
+    return value=="1" || value.compare("true",Qt::CaseInsensitive)==0;
+}
+static QAction* GetColumnToggle(TestWindow& window, const char* column)
+{
+    if(SidebarControlsHidden())return nullptr;
+    return window.findChild<QAction*>(QString::fromLatin1(column)=="objects" ? "toggleObjectDock" : "toggleParameterDock");
+}
+static QDockWidget* GetColumnDock(TestWindow& window, const char* column)
+{
+    if(SidebarControlsHidden())return nullptr;
+    return window.findChild<QDockWidget*>(QString::fromLatin1(column)=="objects" ? "sceneDock" : "parameterDock");
+}
+// 现行导航入口是顶栏 QAction nav-<page>；触发后必须看到对应业务页，不能只发请求不验证。
+// 重设计工作台把面板控件嵌入原型页，ModulePanel 容器本身不显示，因此以“当前实际页面绑定
+// 该模块面板”判定导航结果；页面是否可见由 checkPage 随后的可见页/主入口断言继续把关。
+// quiet 供定时器轮换使用：不在定时回调里抛异常或刷屏，覆盖断言由调用方前置检查。
+static bool NavigateToModule(TestWindow& window,const QString& module,bool quiet=false)
+{
+    auto* action=window.findChild<QAction*>("nav-"+module);
+    if(!action){ if(quiet)return false; throw std::runtime_error("current navigation exposes the requested module"); }
+    action->trigger();
+    QCoreApplication::processEvents();
+    auto* panel=window.GetModule(module);
+    if(!panel){ if(quiet)return false; throw std::runtime_error("navigation names a compiled module"); }
+    // ActivePanel() 是当前可见页对应的后端模块（公开只读）；ModulePanel 容器本身不显示。
+    const bool revealed=window.ActivePanel()==panel;
+    if(!quiet)Check(revealed,"actual navigation control reveals the requested module page");
+    return revealed;
+}
+static bool ApplyColumnVisible(TestWindow& window, const char* column, bool visible)
+{
+    auto* toggle=GetColumnToggle(window,column);
+    if(!toggle)return false;
+    if(toggle->isChecked()!=visible)toggle->trigger();
+    return true;
+}
+// 当前可见业务入口在原型页页脚：objectName 为动作 id、uiPrimary=true 的主按钮。
+static QPushButton* FindPrototypePrimary(QWidget* page)
+{
+    for(auto* button:page->findChildren<QPushButton*>())
+        if(button->isVisible() && button->property("uiPrimary").toBool())return button;
+    return nullptr;
+}
 void CheckCropPendingConfirmation(ModulePanel* panel,const QJsonObject& state)
 {
     // 正式 ROI 可在工具未激活时确认；可见主按钮的约束不能依赖 isActive。
@@ -519,8 +567,13 @@ std::uint64_t Send(TestWindow& window, const QString& module, const QString& act
 {
     auto* panel = window.GetModule(module);
     if (!panel || !panel->GetActions().contains(action)) throw std::invalid_argument("当前构建不含请求的测试入口");
-    panel->SetParameterPatch(action, patch);
-    return panel->SendAction(action, panel->GetParameters());
+    auto formPatch = patch;
+    // Load 动作需要 valueType，但参数表单不暴露该字段；脚本显式给出的类型在表单赋值后原样并入。
+    const auto valueType = formPatch.take("valueType");
+    panel->SetParameterPatch(action, formPatch);
+    auto params = panel->GetParameters();
+    if (valueType.isString() && !valueType.toString().isEmpty()) params["valueType"] = valueType;
+    return panel->SendAction(action, params);
 }
 QJsonObject GetComplete(TestWindow& window, std::uint64_t id, const QString& status = {}, int timeoutMs = 0)
 {
@@ -692,11 +745,14 @@ void CheckFourViewGeometry(TestWindow& window)
 }
 void CheckUiAndRecords(TestWindow& window)
 {
-    window.findChild<QToolButton*>("toggleObjectColumn")->setChecked(true);
-    window.findChild<QToolButton*>("toggleParameterColumn")->setChecked(true);
+    // 侧栏可见性属于可选布局初始化：走现行 toggle 动作，缺控件时不阻断本项 UI 检查。
+    ApplyColumnVisible(window,"objects",true);
+    ApplyColumnVisible(window,"parameters",true);
     QCoreApplication::processEvents();
     auto* workspaces = window.findChild<QComboBox*>("workspaceTabs");
     auto* tabs = window.findChild<QComboBox*>("featureTabs");
+    // 该旧 UI 全量检查仍依赖已移除的 workspace/feature 组合框；当前先明确失败，不再空指针崩溃。
+    Check(workspaces && tabs,"CheckUiAndRecords legacy workspace selectors are absent in the redesigned workbench");
     auto* pages = window.findChild<QStackedWidget*>("parameterPages");
     auto* browsers = window.findChild<QStackedWidget*>("browserStack");
     Check(workspaces && workspaces->count()==4 && tabs && window.findChild<QTabBar*>("workflowSteps")->isVisible(),
@@ -745,7 +801,7 @@ void CheckUiAndRecords(TestWindow& window)
     const auto compactSize=window.size();
     diagnostics->trigger();Check(Wait([&]{return details->isVisible() && window.size()==compactSize;},3000),"diagnostics expand within the unchanged outer window");
     GrabWindow(window).save("diagnostics-expanded.png");showResults->setChecked(false);Check(Wait([&]{return !details->isVisible() && window.size()==compactSize;},3000),"closing diagnostics keeps the prior outer size");
-    auto* objectToggle=window.findChild<QToolButton*>("toggleObjectColumn");auto* objects=window.findChild<QDockWidget*>("sceneDock");objectToggle->click();Check(objects->isHidden(),"object sidebar can be collapsed");objectToggle->click();Check(objects->isVisible(),"object sidebar can be restored");
+    auto* objects=GetColumnDock(window,"objects");Check(objects&&GetColumnToggle(window,"objects"),"current object sidebar and its toggle exist");ApplyColumnVisible(window,"objects",false);Check(!objects->isVisible(),"object sidebar can be collapsed");ApplyColumnVisible(window,"objects",true);Check(objects->isVisible(),"object sidebar can be restored");
     const auto resized=compactSize+QSize(40,20);window.resize(resized);
     Check(Wait([&]{return window.size()==resized;},3000),"user can resize the main window beyond its default size");
     window.resize(compactSize);QCoreApplication::processEvents();GrabWindow(window).save("workbench-default.png");
@@ -2125,29 +2181,33 @@ void CheckFeatureSwitchDuringSegmentation(TestWindow& window, const QString& dir
     const auto path = directory + "/switch-during-part.raw";
     QFile file(path); Check(file.open(QIODevice::WriteOnly), "switch regression fixture opens");
     Check(file.write(reinterpret_cast<const char*>(data.data()), static_cast<qint64>(data.size()*sizeof(float))) == static_cast<qint64>(data.size()*sizeof(float)), "switch regression fixture writes"); file.close();
-    GetComplete(window, Click(window, "Data", "Load", {{"filePath", path}, {"datasetId", "feature-switch-regression"},
-        {"dimensions", QJsonArray{n,n,n}}, {"spacingLPS", QJsonArray{1,1,1}}, {"originLPS", QJsonArray{0,0,0}}, {"sourceDigest", ""}}), "Succeeded");
-    auto* tabs = window.findChild<QComboBox*>("featureTabs");
-    auto* workspaces = window.findChild<QComboBox*>("workspaceTabs");
+    GetComplete(window, Send(window, "Data", "Load", {{"filePath", path}, {"datasetId", "feature-switch-regression"},
+        {"dimensions", QJsonArray{n,n,n}}, {"spacingLPS", QJsonArray{1,1,1}}, {"originLPS", QJsonArray{0,0,0}}, {"sourceDigest", ""},
+        {"valueType", "Float32"}}), "Succeeded");
+    QStringList pages;
+    for(const auto* id:{"Data","View","Rotation","Artifact","Surface","Roi","Crop","Part","Alignment","Wall","Gap"})
+        if(GetEnabled(window,id))pages.append(QString::fromLatin1(id));
+    Check(!pages.isEmpty(),"feature switching has at least one enabled module page");
     auto* part = window.GetModule("Part"); auto* form = part->GetParameterEditor("Start");
     const auto threshold = form->GetField("threshold");
     for (int round = 0; round < 3; ++round) {
         const auto id = Click(window, "Part", "Start", {{"threshold", 50.}, {"minPartVoxels", "1"}});
         Check(!window.GetRecords().GetRecord(id)["isTerminal"].toBool(), "feature switching begins while segmentation is pending");
         int switches = 0;
+        int switchIndex = 0;
         const auto change = [&] {
-            if (tabs->currentIndex()+1 < tabs->count()) tabs->setCurrentIndex(tabs->currentIndex()+1);
-            else { workspaces->setCurrentIndex((workspaces->currentIndex()+1) % workspaces->count()); tabs->setCurrentIndex(0); }
+            NavigateToModule(window,pages[switchIndex++ % pages.size()]);
             ++switches;
         };
-        for (int i = 0; i < (window.GetModule("Roi") ? 11 : 10); ++i) change();
+        for (int i = 0; i < pages.size()+1; ++i) change();
         QTimer switching; switching.setInterval(1); QObject::connect(&switching, &QTimer::timeout, &window, [&] {
-            if (window.GetRecords().GetRecord(id)["isTerminal"].toBool()) switching.stop(); else change();
+            if (window.GetRecords().GetRecord(id)["isTerminal"].toBool()) switching.stop();
+            else { (void)NavigateToModule(window,pages[switchIndex++ % pages.size()],true); ++switches; }
         }); switching.start();
         GetComplete(window, id, "Succeeded"); switching.stop();
         window.GetWorkflow().onNavigate("Part", "Start", {}); part->Observe();
-        Check(switches >= tabs->count() && form == part->GetParameterEditor("Start") && threshold == form->GetField("threshold"),
-            "pending segmentation survives all feature tabs and preserves parameter widgets");
+        Check(switches >= pages.size() && form == part->GetParameterEditor("Start") && threshold == form->GetField("threshold"),
+            "pending segmentation survives all module pages and preserves parameter widgets");
         Check(!part->GetObservedState()["isBusy"].toBool() && part->GetObservedState()["hasCurrentParts"].toBool(),
             "returning to Part displays the completed result exactly once");
     }
@@ -2772,11 +2832,16 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
     }
     if(script["expectColumns"].isObject()) {
         const auto expected=script["expectColumns"].toObject();
-        for(const auto& entry:{std::pair<const char*,const char*>{"objects","toggleObjectColumn"},{"parameters","toggleParameterColumn"}})
-            if(expected.contains(entry.first))Check(window.findChild<QToolButton*>(entry.second)->isChecked()==expected[entry.first].toBool(),"a new process restores the saved sidebar state");
+        for(const auto& entry:{std::pair<const char*,const char*>{"objects","sceneDock"},{"parameters","parameterDock"}}) {
+            if(!expected.contains(entry.first))continue;
+            auto* dock=window.findChild<QDockWidget*>(entry.second);
+            Check(dock,"expectColumns names an existing current sidebar dock");
+            Check(dock->isVisible()==expected[entry.first].toBool(),"a new process restores the saved sidebar state");
+        }
     }
-    window.findChild<QToolButton*>("toggleObjectColumn")->setChecked(true);
-    window.findChild<QToolButton*>("toggleParameterColumn")->setChecked(true);
+    // 可选布局初始化：侧栏可见性走现行 toggle 动作，控件缺失时不阻断后续步骤。
+    ApplyColumnVisible(window,"objects",true);
+    ApplyColumnVisible(window,"parameters",true);
     QCoreApplication::processEvents();
     const auto initialWindowSize=window.size();
     if(script["viewLayout"].isString()) {
@@ -2815,7 +2880,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
         return static_cast<int>(timeout);
     };
     for(const auto value:script["steps"].toArray())
-        if(!value.toObject()["generateKnownTransformReference"].toBool() && value.toObject()["control"]!="checkPage" && value.toObject()["control"]!="editParameters" && value.toObject()["control"]!="dockLayout" && value.toObject()["control"]!="histogramIso" && value.toObject()["control"]!="surfaceHistogramIso") {
+        if(!value.toObject()["generateKnownTransformReference"].toBool() && value.toObject()["control"]!="checkPage" && value.toObject()["control"]!="checkSidebars" && value.toObject()["control"]!="editParameters" && value.toObject()["control"]!="dockLayout" && value.toObject()["control"]!="histogramIso" && value.toObject()["control"]!="surfaceHistogramIso") {
             (void)getWaitMilliseconds(value.toObject());
             (void)GetExpectedStatuses(value.toObject());
         }
@@ -2933,33 +2998,65 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
             if(step.contains("screenshot"))Check(GrabWindow(window).save(GetText(step,"screenshot")),"display histogram captured after the actual interaction");
             continue;
         }
+        if(step["control"]=="checkSidebars") {
+            // 只验证当前侧栏真实入口：显示/隐藏/恢复，并用同一 dock 回读状态。
+            for(const char* column:{"objects","parameters"}) {
+                auto* toggle=GetColumnToggle(window,column);auto* dock=GetColumnDock(window,column);
+                Check(toggle&&dock,"sidebar check finds the current toggle and dock");
+                if(!dock->isVisible())toggle->trigger();
+                Check(dock->isVisible(),"sidebar check shows the dock");
+                toggle->trigger();
+                Check(!dock->isVisible(),"sidebar check hides the dock");
+                toggle->trigger();
+                Check(dock->isVisible(),"sidebar check restores the dock");
+            }
+            QCoreApplication::processEvents();
+            if(step.contains("screenshot"))Check(GrabWindow(window).save(GetText(step,"screenshot")),"sidebar check screenshot saved");
+            continue;
+        }
         if(step["control"]=="checkPage") {
-            window.findChild<QToolButton*>("toggleObjectColumn")->setChecked(true);
-            window.findChild<QToolButton*>("toggleParameterColumn")->setChecked(true);
-            const auto module=GetText(step,"module");auto* tabs=window.findChild<QComboBox*>("featureTabs");int index=-1;
-            const int group=QStringList{"Data","View","Rotation","Artifact"}.contains(module)?0:module=="Surface"?1:QStringList{"Roi","Crop"}.contains(module)?2:3;
-            auto* workspaces=window.findChild<QComboBox*>("workspaceTabs");Check(GetComboEnabled(workspaces,group),"planned business group is compiled");
-            SelectComboIndex(workspaces,group);QCoreApplication::processEvents();
-            for(int i=0;i<tabs->count();++i)if(tabs->itemData(i)==module)index=i;
-            Check(index>=0,"planned business module is present");
-            SelectComboIndex(tabs,index);
-            auto* page=window.GetModule(module);QCoreApplication::processEvents();page->Observe();
-            if(auto* filter=window.findChild<QComboBox*>("sceneView"))filter->setCurrentIndex(step["sceneView"].toInt(0));
-            Check(page->isVisible() && page->findChild<QPushButton*>("businessPrimary")->isVisible(),"Qt navigation key events reveal the planned stage and primary");
-            Check(window.size()==initialWindowSize,"tab clicks preserve the current outer window size");
-            if(step.contains("parameterAction")){page->SelectAction(GetText(step,"parameterAction"));QCoreApplication::processEvents();}
-            for(const auto& entry:{std::pair<const char*,const char*>{"objects","toggleObjectColumn"},{"parameters","toggleParameterColumn"}}) {
-                if(step["columns"].toObject().contains(entry.first))window.findChild<QToolButton*>(entry.second)->setChecked(step["columns"].toObject()[entry.first].toBool());
+            for(const char* column:{"objects","parameters"}) {
+                auto* toggle=GetColumnToggle(window,column);auto* dock=GetColumnDock(window,column);
+                Check(toggle&&dock,"checkPage finds the current sidebar dock control");
+                if(!toggle->isChecked())toggle->trigger();
+                Check(dock->isVisible(),"checkPage reveals the current sidebar dock");
+            }
+            const auto module=GetText(step,"module");
+            NavigateToModule(window,module);QCoreApplication::processEvents();
+            auto* panel=window.GetModule(module);
+            if(panel)panel->Observe();
+            // Data 等模块含多个原型页（import/display/pose）；不能取“任意第一个可见页”。
+            // 用现有稳定页映射（GetPageWidget 内部按 PrototypePageId 解析 module）；
+            // checkPage 可用可选 page 字段显式选择页面，缺省取模块的规范页。
+            const auto pageKey=step.contains("page")?GetText(step,"page"):module;
+            auto* activePage=window.GetPageWidgetForTest(pageKey);
+            const auto pageDetail=QString("actual navigation reveals the requested page key=%1 id=%2 visible=%3")
+                .arg(pageKey).arg(activePage?activePage->GetPageId():QStringLiteral("<none>"))
+                .arg(activePage&&activePage->isVisible()?1:0).toStdString();
+            Check(activePage&&activePage->isVisible(),pageDetail.c_str());
+            auto* primary=FindPrototypePrimary(activePage);
+            Check(primary,"the visible prototype page exposes its primary business entry");
+            Check(window.size()==initialWindowSize,"module navigation preserves the current outer window size");
+            if(step.contains("parameterAction")){Check(panel,"parameterAction names an existing business page");panel->SelectAction(GetText(step,"parameterAction"));QCoreApplication::processEvents();}
+            for(const auto& entry:{std::pair<const char*,const char*>{"objects","sceneDock"},{"parameters","parameterDock"}}) {
+                if(!step["columns"].toObject().contains(entry.first))continue;
+                auto* toggle=GetColumnToggle(window,entry.first);auto* dock=window.findChild<QDockWidget*>(entry.second);
+                Check(toggle&&dock,"steps.columns names an existing current sidebar dock");
+                const bool visible=step["columns"].toObject()[entry.first].toBool();
+                if(toggle->isChecked()!=visible)toggle->trigger();
+                Check(dock->isVisible()==visible,"steps.columns reaches the requested sidebar state");
             }
             QCoreApplication::processEvents();
             if(step["showHistogram"].toBool()){
+                Check(panel,"showHistogram names an existing business page");
                 window.GetWorkflow().onShowHistogram(module);
-                Check(Wait([&]{page->Observe();const auto data=page->GetGrayStatisticsWidget()->GetHistogram();return data["status"]=="Ready"||!data["counts"].toArray().isEmpty();},getWaitMilliseconds(step)),"the selected tool exposes its real grayscale distribution");
+                Check(Wait([&]{panel->Observe();const auto data=panel->GetGrayStatisticsWidget()->GetHistogram();return data["status"]=="Ready"||!data["counts"].toArray().isEmpty();},getWaitMilliseconds(step)),"the selected tool exposes its real grayscale distribution");
             }
             if(step.contains("expectedDpr"))Check(window.devicePixelRatioF()==GetNumber(step,"expectedDpr"),"the capture uses the requested application scale");
             QPixmap pageCapture;
             if(step.contains("toolsScreenshot")) {
-                auto* tools=page->findChild<QToolButton*>("moreOperations");auto* menu=tools->menu();
+                Check(panel,"toolsScreenshot names an existing business page");
+                auto* tools=panel->findChild<QToolButton*>("moreOperations");auto* menu=tools?tools->menu():nullptr;Check(tools&&menu,"tools menu control exists");
                 menu->popup(tools->mapToGlobal(QPoint(0,tools->height())));QCoreApplication::processEvents();
                 Check(menu->isVisible(),"the shared tools menu is visible");
                 for(auto* action:menu->actions())if(action->isVisible() && !action->isSeparator())
@@ -2974,35 +3071,25 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 Check(input && identity->accessibleName().contains(QString::fromStdString(input->metadata.identity.datasetId))
                     && identity->toolTip().contains(identity->accessibleName()),"elided input keeps its full current identity in the tooltip and accessible name");
             }
-            if(step["columns"].toObject()["parameters"].toBool(true)) {
-                const auto* scroll=page->findChild<QScrollArea*>("operationScroll");
-                Check(scroll->height()>=100,"parameter area retains usable height in every visible mode");
+            if(step["columns"].toObject().contains("parameters") && step["columns"].toObject()["parameters"].toBool()) {
+                Check(panel,"columns.parameters names an existing business page");
+                const auto* scroll=panel->findChild<QScrollArea*>("operationScroll");
+                Check(scroll && scroll->height()>=100,"parameter area retains usable height in every visible mode");
             }
-            checkObserved(step);if(step.contains("expectPrimaryAction"))Check(page->findChild<QPushButton*>("businessPrimary")->property("businessAction")==step["expectPrimaryAction"].toString(),"current page presents the expected phase without selecting a form");
+            checkObserved(step);if(step.contains("expectPrimaryAction")){auto* legacy=panel?panel->findChild<QPushButton*>("businessPrimary"):nullptr;Check(legacy&&legacy->property("businessAction")==step["expectPrimaryAction"].toString(),"current page presents the expected phase without selecting a form");}
             if(step.contains("screenshot")) {
                 if(pageCapture.isNull())pageCapture=GrabWindow(window);
                 Check(pageCapture.save(GetText(step,"screenshot")),"business page screenshot saved");
-                auto* scene=window.findChild<QDockWidget*>("sceneDock");auto* properties=window.findChild<QDockWidget*>("parameterDock");const QList<int> sizes{scene->isVisible()?scene->width():0,window.findChild<QVTKOpenGLNativeWidget*>("primary3D")->width(),properties->isVisible()?properties->width():0};
-                auto* scroll=page->findChild<QScrollArea*>("operationScroll");auto* footer=page->findChild<QWidget*>("businessCommandFooter");
-                const bool shown=properties->isVisible();
-                if(shown)Check(scroll->height()>=100 && page->rect().contains(QRect(footer->mapTo(page,QPoint()),footer->size()))
-                    && page->findChildren<QScrollArea*>().size()==1,"the complete parameter area and current footer fit without nested scrollers");
-                QJsonArray propertyGeometry;
-                for(auto* label:page->findChildren<QLabel*>("parameterTitle"))if(label->isVisible()) {
-                    auto* field=label->parentWidget();QWidget* body=nullptr;
-                    for(auto* child:field->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))if(child->property("parameterValue").toBool())body=child;
-                    propertyGeometry.append(QJsonObject{{"key",field->objectName()},{"fieldWidth",field->width()},
-                        {"label",label->text()},{"labelX",label->x()},{"labelY",label->y()},{"labelWidth",label->width()},
-                        {"labelHeight",label->height()},{"fontPixelSize",label->font().pixelSize()},{"labelRequiredWidth",label->fontMetrics().horizontalAdvance(label->text())},
-                        {"vectorBelow",field->property("vectorBelow").toBool()},
-                        {"valueX",body?body->x():-1},{"valueY",body?body->y():-1},{"valueWidth",body?body->width():-1}});
-                }
-                QJsonArray commandGeometry;
-                for(auto* child:footer->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))if(child->isVisible())
-                    commandGeometry.append(QJsonObject{{"name",child->objectName()},{"y",child->y()},{"height",child->height()},{"hint",child->sizeHint().height()}});
-                ExportJson(GetText(step,"screenshot")+".layout.json",{{"module",module},{"width",window.width()},{"height",window.height()},{"devicePixelRatio",window.devicePixelRatioF()},
-                    {"columns",QJsonArray{sizes[0],sizes[1],sizes[2]}},{"parametersVisible",shown},{"parameterHeight",scroll->height()},
-                    {"footerHeight",footer->height()},{"scrollMaximum",scroll->verticalScrollBar()->maximum()},{"properties",propertyGeometry},{"commands",commandGeometry}});
+                auto* scene=window.findChild<QDockWidget*>("sceneDock");auto* properties=window.findChild<QDockWidget*>("parameterDock");auto* primary3d=window.findChild<QVTKOpenGLNativeWidget*>("primary3D");
+                Check(scene&&properties&&primary3d,"business page screenshot finds the current docks and viewport");
+                auto* visiblePrimary=FindPrototypePrimary(activePage);
+                Check(visiblePrimary && activePage->rect().contains(QRect(visiblePrimary->mapTo(activePage,QPoint()),visiblePrimary->size())),
+                    "visible prototype page fits its primary business entry");
+                ExportJson(GetText(step,"screenshot")+".layout.json",{{"module",module},{"page",activePage->GetPageId()},{"pageTitle",activePage->GetTitle()},
+                    {"pageWidth",activePage->width()},{"pageHeight",activePage->height()},
+                    {"windowWidth",window.width()},{"windowHeight",window.height()},{"devicePixelRatio",window.devicePixelRatioF()},
+                    {"objectDockVisible",scene->isVisible()},{"parameterDockVisible",properties->isVisible()},
+                    {"primary",visiblePrimary?QJsonObject{{"id",visiblePrimary->objectName()},{"text",visiblePrimary->text()},{"x",visiblePrimary->x()},{"y",visiblePrimary->y()},{"width",visiblePrimary->width()},{"height",visiblePrimary->height()}}:QJsonObject{}}});
             }
             continue;
         }
@@ -3111,16 +3198,18 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
             id=SendUnavailable(window,module,action);
         } else if(control=="actionButton")id=Click(window,GetText(step,"module"),GetText(step,"action"),params,timeout);
         else if(control.isEmpty())id=Send(window,GetText(step,"module"),GetText(step,"action"),params);
-        else throw std::invalid_argument("control 仅支持 currentPrimary、editParameters、businessPrimary、nextButton、actionButton、catalogAction、unavailableAction、checkPage");
+        else throw std::invalid_argument("control 仅支持 currentPrimary、editParameters、businessPrimary、nextButton、actionButton、catalogAction、unavailableAction、checkPage、checkSidebars");
         QTimer switching, cancellation;
         int switchCount = 0;
         if (step["switchFeaturesWhilePending"].toBool()) {
-            auto* tabs = window.findChild<QComboBox*>("featureTabs");
-            QObject::connect(&switching, &QTimer::timeout, &window, [&, tabs] {
+            QStringList pages;
+            for(const auto* pageId:{"Data","View","Rotation","Artifact","Surface","Roi","Crop","Part","Alignment","Wall","Gap"})
+                if(GetEnabled(window,pageId))pages.append(QString::fromLatin1(pageId));
+            Check(!pages.isEmpty(),"feature switching has at least one enabled module page");
+            for(const auto& page:pages)Check(window.findChild<QAction*>("nav-"+page),"feature switching exposes current navigation for every enabled page");
+            QObject::connect(&switching, &QTimer::timeout, &window, [&, pages, switchIndex=0]() mutable {
                 if (window.GetRecords().GetRecord(id)["isTerminal"].toBool()) { switching.stop(); return; }
-                auto* workspaces = window.findChild<QComboBox*>("workspaceTabs");
-                if (tabs->currentIndex()+1 < tabs->count()) tabs->setCurrentIndex(tabs->currentIndex()+1);
-                else { workspaces->setCurrentIndex((workspaces->currentIndex()+1) % workspaces->count()); tabs->setCurrentIndex(0); }
+                (void)NavigateToModule(window,pages[switchIndex++ % pages.size()],true);
                 ++switchCount;
             });
             switching.start(20);

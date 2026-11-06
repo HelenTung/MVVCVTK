@@ -65,6 +65,8 @@ public:
     void ShowPage(const QString& pageId);
     // 当前可见页对应的后端模块；报告页没有模块。
     ModulePanel* ActivePanel() const;
+    // 测试专用窄入口：按现有稳定页映射返回请求的原型页；不改变 GetPageWidget/ActivePage 的可见性。
+    PrototypePage* GetPageWidgetForTest(const QString& pageId) const;
     TestRecordWriter& GetRecords() { return GetRuntime().records; }
     TestWorkflow& GetWorkflow() { return GetRuntime().workflow; }
     std::shared_ptr<VtkAppHostSession> GetSession() const { return GetRuntime().runtime.GetSession(); }
