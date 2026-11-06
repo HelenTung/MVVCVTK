@@ -14210,8 +14210,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         auto* edit=findChild<QLineEdit*>(fieldId);
         if(!edit){note("PICK missing "+fieldId);return false;}
         auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
-        if(!pick){note("PICK button missing "+fieldId);return false;}
-        note("PICK direct "+fieldId+" "+ref);
+        // 新 UI 已无 trailing pick 按钮：仍按 params 夹具同一方式直接写引用并提交字段，记录实际路径。
+        if(!pick)note("PICK button missing "+fieldId);
+        note("PICK_PATH "+fieldId+(pick?QStringLiteral(" button"):QStringLiteral(" direct"))+" "+ref);
         edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
         // 页面可能在选中后把目标归一化成新修订；只要求已落一个有效引用，形状由后续草稿断言核对。
         return !edit->property("refId").toString().isEmpty();
