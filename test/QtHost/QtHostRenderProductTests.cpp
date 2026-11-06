@@ -2721,6 +2721,7 @@ int GetVolumeUpgradeTeardownFailCount()
         const auto buildStartDeadline = std::chrono::steady_clock::now()
             + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < buildStartDeadline) {
+            (void)resources->SendTasks();
             if (resources->GetResourceState().productBuildCount
                 > buildsBeforeUpgrade) {
                 isUpgradeBuildStarted = true;
