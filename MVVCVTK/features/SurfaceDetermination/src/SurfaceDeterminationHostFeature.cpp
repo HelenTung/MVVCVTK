@@ -314,6 +314,7 @@ private:
     void RecomputeContourSummary();
     bool SendContourDelta(const std::vector<std::string>& viewIds);
     std::shared_ptr<const SurfaceGenerationSnapshot> GetDisplayGeneration() const;
+    bool SetDisplayedGeneration(DataRevisionRef revision);
     bool GetRoiCurrent(const RoiReadSnapshot& roi, DataPublishPolicy policy) const;
     std::vector<HostFeatureView> GetTargetViews(
         const HostViewTargets& targets) const;
@@ -395,6 +396,13 @@ private:
     FeatureOperationState m_objectOperation;
     std::uint64_t m_objectIntent=0;
     std::shared_ptr<FeatureInternal::SpatialMeshCache> m_displayData;
+    // I-16：历史显示代与按 generation 复用的显示缓存；只改显示，不改 m_store 的 active 绑定。
+    std::shared_ptr<const SurfaceGenerationSnapshot> m_displayOverride;
+    DataRevisionRef m_displayOverrideRevision;
+    std::map<DataRevisionRef, std::shared_ptr<FeatureInternal::SpatialMeshCache>> m_displayCaches;
+    std::vector<DataRevisionRef> m_displayCacheOrder;
+    bool m_pickBeforeOverride = false;
+    bool m_hasPickBeforeOverride = false;
     std::shared_ptr<const FeatureInternal::SpatialMeshSource> m_previewDisplay;
     std::string m_previewDisplayError,m_displayPrepareError;
     std::thread::id m_ownerThread;
@@ -1426,8 +1434,56 @@ bool SurfaceDeterminationHostFeature::Impl::RemoveDisplay()
 std::shared_ptr<const SurfaceGenerationSnapshot>
 SurfaceDeterminationHostFeature::Impl::GetDisplayGeneration() const
 {
+    // 历史显示代优先；预览只在其后，避免过期预览压过用户选择。
+    if (m_displayOverride) return m_displayOverride;
     const auto preview = GetPreviewSnapshot();
     return preview ? preview : m_store.GetGeneration();
+}
+
+bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRevisionRef revision)
+{
+    if (!m_isAttached || m_isDetaching || m_isClosing || !m_data) return false;
+    if (!GetDataRevisionRefValid(revision)) {
+        if (!m_displayOverride) return !m_isDisplayPending;
+        m_displayOverride.reset();
+        m_displayOverrideRevision = {};
+        (void)RemoveDisplay();
+        m_isDisplayPending = !SetDisplayProjection();
+        // 回 active：恢复进入历史前由用户开启的对象拾取；对象选择按设计清空不恢复。
+        if (m_hasPickBeforeOverride && m_pickBeforeOverride && !m_isDisplayPending)
+            (void)SetObjectPicking(true);
+        m_hasPickBeforeOverride = false;
+        m_pickBeforeOverride = false;
+        return !m_isDisplayPending;
+    }
+    // 计算/预览在途或显示准备未收口时不切换；由调用方给用户 reason。
+    if (!m_requests.empty() || m_isDisplayPending) return false;
+    const auto active = m_store.GetGeneration();
+    if (!active || active->purpose != SurfaceTaskPurpose::Determine) return false;
+    if (revision == active->dataRevision) return SetDisplayedGeneration(DataRevisionRef{});
+    const auto graph = m_data->GetDataGraph();
+    const auto snapshot = m_data->GetData(graph, revision);
+    const auto* payload = snapshot
+        ? dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()) : nullptr;
+    const auto generation = payload ? payload->GetGeneration() : nullptr;
+    if (!generation || generation->purpose != SurfaceTaskPurpose::Determine
+        || generation->resultScope != m_activeScope || !generation->triangleIndices) return false;
+    // 同源限制：跨源历史的 2D 截线缺少当前 source grid，保守拒绝。
+    if (!(generation->sourceRevision == active->sourceRevision)) return false;
+    if (!m_hasPickBeforeOverride) {
+        m_pickBeforeOverride = GetState().isObjectPickingEnabled;
+        m_hasPickBeforeOverride = true;
+    }
+    m_displayOverride = generation;
+    m_displayOverrideRevision = revision;
+    // 历史代只读：不允许对象拾取/选择写入历史代。
+    (void)ClearObjectSelection();
+    (void)SetObjectPicking(false);
+    // 只重建投影与覆盖层绑定；几何解码由 SpatialMeshCache 的异步队列按批完成，
+    // 同一 generation 的缓存复用（见 SetDisplayProjection），重复切换不重建。
+    (void)RemoveDisplay();
+    m_isDisplayPending = !SetDisplayProjection();
+    return !m_isDisplayPending;
 }
 
 bool SurfaceDeterminationHostFeature::Impl::SendDisplayDelta()
@@ -2129,15 +2185,44 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
         std::shared_ptr<const FeatureInternal::SpatialMeshSource> display=m_previewDisplay;
         m_displayPrepareError=m_previewDisplayError;
         if(!isPreview) {
-            const auto snapshot=m_data->GetData(m_data->GetDataGraph(),generation->dataRevision);
-            const auto* payload=snapshot?dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()):nullptr;
-            display=payload?payload->GetDisplaySource():nullptr;
-            m_displayPrepareError=payload?payload->GetDisplayError():"Display source metadata is unavailable.";
+            // 按 generation 复用显示缓存：重复 A↔history 不重建；几何解码始终在异步队列，
+            // 本调用栈只做缓存查找/绑定，保证点击切换不阻塞 UI。
+            const auto key=generation->dataRevision;
+            const auto found=m_displayCaches.find(key);
+            if(found!=m_displayCaches.end()){
+                m_displayData=found->second;
+                m_displayPrepareError.clear();
+            } else {
+                const auto snapshot=m_data->GetData(m_data->GetDataGraph(),generation->dataRevision);
+                const auto* payload=snapshot?dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()):nullptr;
+                display=payload?payload->GetDisplaySource():nullptr;
+                m_displayPrepareError=payload?payload->GetDisplayError():"Display source metadata is unavailable.";
+                if(!display)return false;
+                m_displayPrepareError.clear();
+                m_displayData=std::make_shared<FeatureInternal::SpatialMeshCache>(std::move(display),m_service->GetReadQueue(),
+                    128);
+                m_displayCaches.emplace(key,m_displayData);
+            }
+            m_displayCacheOrder.erase(std::remove(m_displayCacheOrder.begin(),m_displayCacheOrder.end(),key),
+                m_displayCacheOrder.end());
+            m_displayCacheOrder.push_back(key);
+            // 内存上限：最多保留 3 个 generation 的显示缓存；当前代与 active 代不淘汰。
+            const auto active=m_store.GetGeneration();
+            const auto activeKey=active?active->dataRevision:DataRevisionRef{};
+            while(m_displayCaches.size()>3){
+                bool evicted=false;
+                for(auto it=m_displayCacheOrder.begin();it!=m_displayCacheOrder.end();++it){
+                    if(*it==key||*it==activeKey)continue;
+                    m_displayCaches.erase(*it);m_displayCacheOrder.erase(it);evicted=true;break;
+                }
+                if(!evicted)break;
+            }
+        } else {
+            if(!display)return false;
+            m_displayPrepareError.clear();
+            m_displayData=std::make_shared<FeatureInternal::SpatialMeshCache>(std::move(display),m_service->GetReadQueue(),
+                128);
         }
-        if(!display)return false;
-        m_displayPrepareError.clear();
-        m_displayData=std::make_shared<FeatureInternal::SpatialMeshCache>(std::move(display),m_service->GetReadQueue(),
-            128);
     }
     if (m_bindings.empty()) {
         std::vector<OverlayBinding> bindings;
@@ -2163,6 +2248,11 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
             || binding.target != m_resultBinding.target) {
             // 外部重新激活（包括 ABA）是新的业务意图；退休旧展示但不写图。
             m_resultBinding = binding;
+            // active 绑定已变化：历史显示代失效，回到新的 active。
+            m_displayOverride.reset();
+            m_displayOverrideRevision = {};
+            m_hasPickBeforeOverride = false;
+            m_pickBeforeOverride = false;
             if (!RemoveDisplay()) m_isStaleCleanupPending = true;
             // 外部重新激活是新的业务意图：旧源的轻量轮廓必须退休，避免与正式显示叠加。
             RemoveContourPreview();
@@ -2184,6 +2274,10 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
                 !SurfaceContract::GetInputsCurrent(*m_data, graph, generation->inputs))
             {
                 m_store.ClearGeneration();
+                m_displayOverride.reset();
+                m_displayOverrideRevision = {};
+                m_hasPickBeforeOverride = false;
+                m_pickBeforeOverride = false;
                 m_activeSource.reset();
                 m_isDisplayPending = false;
                 auto state = GetState();
@@ -2754,4 +2848,8 @@ SurfacePointDiagnostic SurfaceDeterminationHostFeature::GetPointDiagnostic(
 SurfaceRestoreState SurfaceDeterminationHostFeature::GetResultValidity(const DataRevisionRef revision) const
 {
     return m_impl ? m_impl->GetResultValidity(revision) : SurfaceRestoreState{};
+}
+bool SurfaceDeterminationHostFeature::SetDisplayedGeneration(const DataRevisionRef generation)
+{
+    return m_impl ? m_impl->SetDisplayedGeneration(generation) : false;
 }

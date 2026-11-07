@@ -52,6 +52,9 @@ public:
     std::array<double, 6> GetContourPreviewBounds() const;
     SurfacePointDiagnostic GetPointDiagnostic(DataRevisionRef generation, std::uint64_t pointIndex) const;
     SurfaceRestoreState GetResultValidity(DataRevisionRef generation) const;
+    // I-16：只切换显示代（历史网格显示），不改 active 绑定；空/无效 revision 回到 active。
+    // 仅同源历史；预览/计算在途、显示准备未收口或跨源时返回 false。仅 Host owner 线程。
+    bool SetDisplayedGeneration(DataRevisionRef generation);
 
   private:
     class Impl;
