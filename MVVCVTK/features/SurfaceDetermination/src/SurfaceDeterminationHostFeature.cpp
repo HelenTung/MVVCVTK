@@ -316,8 +316,10 @@ private:
     void RecomputeContourSummary();
     bool SendContourDelta(const std::vector<std::string>& viewIds);
     std::shared_ptr<const SurfaceGenerationSnapshot> GetDisplayGeneration() const;
+public:
     bool SetDisplayedGeneration(DataRevisionRef revision);
     std::optional<std::uint64_t> GetSurfaceDisplayOrdinal(DataRevisionRef revision) const;
+private:
     bool GetRoiCurrent(const RoiReadSnapshot& roi, DataPublishPolicy policy) const;
     std::vector<HostFeatureView> GetTargetViews(
         const HostViewTargets& targets) const;
