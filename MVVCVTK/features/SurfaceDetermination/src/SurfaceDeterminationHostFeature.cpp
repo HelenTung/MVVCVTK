@@ -344,6 +344,8 @@ private:
     static void RemoveBindings(
         std::vector<OverlayBinding>& bindings) noexcept;
     bool RemoveDisplay();
+    // 实验 A：detach 前清理显示缓存/票据，避免 Stop 卡在数据任务。
+    void ClearDisplayCaches();
     bool SendDisplayDelta();
     bool SetVisibility(const SurfaceVisibilityRequest& request);
     void ApplyLayerVisibility();
@@ -482,6 +484,18 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
     return true;
 }
 
+void SurfaceDeterminationHostFeature::Impl::ClearDisplayCaches()
+{
+    for(auto& item:m_displayCaches)if(item.second)item.second->Clear();
+    m_displayCaches.clear();
+    m_displayCacheOrder.clear();
+    m_displayOverride.reset();
+    m_displayOverrideRevision={};
+    m_displayData.reset();
+    m_hasPickBeforeOverride=false;
+    m_pickBeforeOverride=false;
+}
+
 bool SurfaceDeterminationHostFeature::Impl::DetachHost()
 {
     if (!m_isAttached) return true;
@@ -495,6 +509,8 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
         m_state.stage = SurfaceDeterminationStage::Stopping;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    // 实验 A：显示缓存持有的读票据在 detach 前清掉，再停服务。
+    ClearDisplayCaches();
     // 停止已开始后保持 closing；失败只保留挂载身份供重试解绑，读队列不再接纳工作。
     const bool objectCleared = ClearObjectSelection();
     ReapObjectJobs();
