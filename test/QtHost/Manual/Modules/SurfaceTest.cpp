@@ -274,18 +274,25 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     // 选择只改页面读取目标；不启动计算、不写 DataGraph、不改 active 绑定。
     panel->AttachAction("SelectSurfaceResult",{{"generation",""}},[panel,feature,selectedSurface,selectedPinned](auto id,const auto& p){
         const auto text=p["generation"].toString();
+        std::cout<<"SURFACE_SELECT_HANDLER revision="<<text.toStdString()<<'\n';
         if(text.isEmpty()){*selectedSurface={};*selectedPinned=false;panel->SetComplete(id,"Observed",{{"generation",QString()}});return;}
-        const auto revision=GetRef(text);
-        const auto snapshot=feature->GetSurfaceSnapshot(revision);
-        if(!snapshot)throw std::invalid_argument("所选正式表面修订不可读");
-        *selectedSurface=revision;
-        const auto current=feature->GetSurfaceSnapshot();
-        *selectedPinned=!(current&&current->dataRevision==revision);
-        const auto input=panel->GetSession()->GetImageDescriptor();
-        panel->SetComplete(id,"Observed",{{"generation",GetRefText(revision)},{"mesh",GetRefText(snapshot->meshRevision)},
-            {"isActive",current&&current->dataRevision==revision},
-            {"isStale",!input||snapshot->sourceRevision!=input->dataRevision},
-            {"isPinned",*selectedPinned}});
+        try {
+            const auto revision=GetRef(text);
+            const auto snapshot=feature->GetSurfaceSnapshot(revision);
+            std::cout<<"SURFACE_SELECT_HANDLER snapshot="<<(snapshot?1:0)<<'\n';
+            if(!snapshot)throw std::invalid_argument("所选正式表面修订不可读");
+            *selectedSurface=revision;
+            const auto current=feature->GetSurfaceSnapshot();
+            *selectedPinned=!(current&&current->dataRevision==revision);
+            const auto input=panel->GetSession()->GetImageDescriptor();
+            panel->SetComplete(id,"Observed",{{"generation",GetRefText(revision)},{"mesh",GetRefText(snapshot->meshRevision)},
+                {"isActive",current&&current->dataRevision==revision},
+                {"isStale",!input||snapshot->sourceRevision!=input->dataRevision},
+                {"isPinned",*selectedPinned}});
+        } catch(const std::exception& error) {
+            std::cout<<"SURFACE_SELECT_HANDLER error="<<error.what()<<'\n';
+            throw;
+        }
     },TestPolicy::Read);
     panel->AttachAction("ReadObjects",{{"pageOffset","0"},{"pageSize","256"},{"generation","current"}},
         [panel,feature,formalStatistics,listedSurface,sortedObjects,selectedSurface](auto id,const auto& p) {

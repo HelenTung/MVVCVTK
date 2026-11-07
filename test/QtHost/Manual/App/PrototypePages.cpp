@@ -1249,7 +1249,6 @@ ProtoPageSpec BuildSurfaceSpec()
     // I-16 阶段 A：正式结果选择；选项由运行时按 DataGraph 正式表面发布顺序填充，
     // 选择身份用 dataRevision，历史选择只读，不改变 active 绑定。
     auto& resultGroup = AddGroup(spec.groups, "表面结果");
-    AddField(resultGroup, "surface-result", "当前表面", "combo", "");
     AddField(resultGroup, "surface-result-state", "", "label", "尚未生成正式表面");
     auto& gray = AddGroup(spec.groups, "灰度模式");
     AddField(gray, "surface-source-label", "阈值来源", "label");

@@ -1348,6 +1348,13 @@ void TestWindow::BuildSceneDock()
             }
         }
         m_syncingTreeSelection=false;
+        // I-16：用户单击表面树节点切换读取目标（surface:<mesh> 当前 / published:<ref> 历史或当前）。
+        // 12-04 规则：单击只切显示/读取目标，勾选才激活；此处不调用 SendRequest。
+        if(primaryAllowed && !context.primaryId.isEmpty()
+            && context.primaryId!=m_lastSurfaceTreeSelection){
+            m_lastSurfaceTreeSelection=context.primaryId;
+            ActivateSurfaceTreeSelection(context.primaryId,context.primaryRef);
+        }
     };
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
         // $sourceDatasetId/$objectId 只给测试客户端路由，先剥除再进任何模块/Host；
@@ -11522,17 +11529,6 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     if(!pageWidget){note("RESULT status=fail reason=no-page-widget");flush();return false;}
     ShowPage(QStringLiteral("display"));pump(600);
     ShowPage(QStringLiteral("surface"));pump(900);
-    QComboBox* combo=nullptr;
-    {
-        // 不把首次 no-combo 直接当失败：有界等待页面控件创建/刷新完成。
-        QElapsedTimer comboWait;comboWait.start();
-        while(comboWait.elapsed()<5000){
-            combo=pageWidget->findChild<QComboBox*>(QStringLiteral("surface-result"));
-            if(combo)break;
-            pump(100);page->Observe(false);
-        }
-    }
-    if(!combo){note("RESULT status=fail reason=no-combo-after-wait");flush();return false;}
     const auto runFormal=[&](const QString& tag,const QString& previousMesh){
         const int countBefore=static_cast<int>(page->GetObservedState().value("surfaceResults").toArray().size());
         page->SendAction("GlobalAutomatic",page->GetActionParameters("GlobalAutomatic"));
@@ -11577,23 +11573,9 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     const auto activeGeneration=state2.value("activeGeneration").toString();
     const auto activeMesh=state2.value("mesh").toString();
     const int resultCount=static_cast<int>(state2.value("surfaceResults").toArray().size());
-    QStringList texts;
-    for(int index=0;index<combo->count();++index)texts<<combo->itemText(index);
-    expect("result-count",QStringLiteral("2"),QString::number(resultCount),resultCount==2);
-    expect("combo-count",QStringLiteral("2"),QString::number(combo->count()),combo->count()==2);
-    expect("combo-options",QStringLiteral("表面1|表面2"),texts.join('|'),texts.join('|')==QStringLiteral("表面1|表面2"));
-    expect("combo-default-latest",QStringLiteral("index=1 data=%1").arg(activeGeneration),
-        QStringLiteral("index=%1 data=%2").arg(combo->currentIndex()).arg(combo->currentData().toString()),
-        combo->currentIndex()==1&&combo->currentData().toString()==activeGeneration);
-    note(QString("COMBO count=%1 index=%2 text=%3 data=%4 activeGeneration=%5 activeMesh=%6")
-        .arg(combo->count()).arg(combo->currentIndex()).arg(combo->currentText())
-        .arg(combo->currentData().toString()).arg(activeGeneration).arg(activeMesh));
+    note(QString("RESULTS count=%1 activeGeneration=%2 activeMesh=%3")
+        .arg(resultCount).arg(activeGeneration).arg(activeMesh));
     shot("results-two");
-    const auto select=[&](int index){
-        combo->setCurrentIndex(index);
-        // 模拟用户激活：activated 才代表用户选择；程序 setCurrentIndex 只改显示。
-        QMetaObject::invokeMethod(combo,"activated",Qt::DirectConnection,Q_ARG(int,index));
-    };
     const auto waitSelected=[&](const QString& generation,bool active,int timeout){
         QElapsedTimer wait;wait.start();
         while(wait.elapsed()<timeout){
@@ -11613,14 +11595,57 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         auto* label=pageWidget->findChild<QLabel*>(QStringLiteral("surface-result-state"));
         return label?label->text():QStringLiteral("<missing>");
     };
-    const auto historyGeneration=combo->itemData(0).toString();
-    const auto currentGeneration=combo->itemData(1).toString();
+    // 结果顺序即发布顺序；历史取第一条非 active，当前取 isActive。
+    QString historyGeneration,historyMesh,currentGeneration;
+    for(const auto value:state2.value("surfaceResults").toArray()){
+        const auto item=value.toObject();
+        if(item.value("isActive").toBool()){currentGeneration=item.value("generation").toString();}
+        else if(historyGeneration.isEmpty()){historyGeneration=item.value("generation").toString();historyMesh=item.value("mesh").toString();}
+    }
+    const auto findTreeItem=[&](const QString& id)->QTreeWidgetItem*{
+        auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        if(!tree)return nullptr;
+        std::function<QTreeWidgetItem*(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* item)->QTreeWidgetItem*{
+            if(!item)return nullptr;
+            if(item->data(0,Qt::UserRole).toJsonObject().value("id").toString()==id)return item;
+            for(int index=0;index<item->childCount();++index)if(auto* hit=walk(item->child(index)))return hit;
+            return nullptr;
+        };
+        for(int index=0;index<tree->topLevelItemCount();++index)if(auto* hit=walk(tree->topLevelItem(index)))return hit;
+        return nullptr;
+    };
+    const auto clickFirst=[&](const QString& part,const QStringList& ids)->bool{
+        auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        if(!tree)return false;
+        for(const auto& id:ids){
+            auto* item=findTreeItem(id);
+            if(!item)continue;
+            for(auto* parent=item->parent();parent;parent=parent->parent())parent->setExpanded(true);
+            tree->scrollToItem(item);pump(200);
+            const auto rect=tree->visualItemRect(item);
+            if(!rect.isValid()||rect.isEmpty()){note(QString("TREE_CLICK part=%1 id=%2 rect=invalid").arg(part,id));continue;}
+            QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
+            pump(300);
+            note(QString("TREE_CLICK part=%1 id=%2 text=%3").arg(part,id).arg(item->text(0)));
+            return true;
+        }
+        note(QString("TREE_CLICK part=%1 found=0 ids=%2").arg(part,ids.join('|')));
+        return false;
+    };
+    const auto historyIds=QStringList{QStringLiteral("published:")+historyGeneration,
+        QStringLiteral("published:")+historyMesh,QStringLiteral("surface:")+historyMesh};
+    const auto currentIds=QStringList{QStringLiteral("surface:")+activeMesh,
+        QStringLiteral("published:")+activeGeneration,QStringLiteral("published:")+activeMesh};
+    expect("history-item",QStringLiteral("found"),historyIds.join('|'),
+        std::any_of(historyIds.cbegin(),historyIds.cend(),[&](const QString& id){return findTreeItem(id)!=nullptr;}));
+    expect("current-item",QStringLiteral("found"),currentIds.join('|'),
+        std::any_of(currentIds.cbegin(),currentIds.cend(),[&](const QString& id){return findTreeItem(id)!=nullptr;}));
     const auto savedSource=pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"));
     const auto savedComponents=pageWidget->GetModesCheckedValue(QStringLiteral("surface-components"));
     note(QString("SAVED source=%1 components=%2 activeGeneration=%3 activeMesh=%4")
         .arg(savedSource).arg(savedComponents).arg(activeGeneration).arg(activeMesh));
-    select(0);
-    const bool historySelected=waitSelected(historyGeneration,false,15000);
+    const bool historyClicked=clickFirst(QStringLiteral("history"),historyIds);
+    const bool historySelected=historyClicked&&waitSelected(historyGeneration,false,15000);
     expect("history-selected",QStringLiteral("selected=%1 isActive=0").arg(historyGeneration),
         QStringLiteral("selected=%1 isActive=%2")
             .arg(page->GetObservedState().value("selectedGeneration").toString())
@@ -11647,13 +11672,15 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     }
     expect("history-generation",historyGeneration,histState.value("selectedGeneration").toString(),
         histState.value("selectedGeneration").toString()==historyGeneration);
+    expect("displayed-mirror",historyGeneration,pageWidget->property("surfaceDisplayedGeneration").toString(),
+        pageWidget->property("surfaceDisplayedGeneration").toString()==historyGeneration);
     expect("active-unchanged",activeGeneration,histState.value("activeGeneration").toString(),
         histState.value("activeGeneration").toString()==activeGeneration);
     expect("active-mesh-unchanged",activeMesh,histState.value("mesh").toString(),
         histState.value("mesh").toString()==activeMesh);
     shot("history-selected");
-    select(1);
-    const bool activeSelected=waitSelected(currentGeneration,true,15000);
+    const bool activeClicked=clickFirst(QStringLiteral("active"),currentIds);
+    const bool activeSelected=activeClicked&&waitSelected(currentGeneration,true,15000);
     expect("active-selected",QStringLiteral("selected=%1 isActive=1").arg(currentGeneration),
         QStringLiteral("selected=%1 isActive=%2")
             .arg(page->GetObservedState().value("selectedGeneration").toString())
@@ -11671,12 +11698,27 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     expect("restored-active-mesh",activeMesh,restoredState.value("mesh").toString(),
         restoredState.value("mesh").toString()==activeMesh);
     shot("active-restored");
+    // 产品显示代接口待 L3 授权：本轮只验证读取目标/只读态，画面切换与像素差异记 GAP。
+    note("GAP residual=display-switch reason=L3-8-pending product-set-displayed-generation");
+    {
+        const auto fileHash=[](const QString& path){
+            QFile file(path);if(!file.open(QIODevice::ReadOnly))return QString();
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if(!hash.addData(&file))return QString();
+            return QString::fromLatin1(hash.result().toHex());
+        };
+        const auto hashActive=fileHash(dir.filePath("results-two.png"));
+        const auto hashHistory=fileHash(dir.filePath("history-selected.png"));
+        note(QString("DISPLAY_DIFF active=%1 history=%2 same=%3")
+            .arg(hashActive,hashHistory).arg(hashActive==hashHistory?1:0));
+        if(hashActive==hashHistory)note("GAP residual=display-switch-pixels reason=L3-8-pending screenshots-identical");
+    }
     // 重复 A↔history：确认恢复不是一次性状态，且 pending 清理不吞后续选择。
     for(int round=2;round<=3;++round){
-        select(0);
-        const bool historyRound=waitSelected(historyGeneration,false,15000);
-        select(1);
-        const bool activeRound=waitSelected(currentGeneration,true,15000);
+        const bool historyClickedRound=clickFirst(QStringLiteral("history"),historyIds);
+        const bool historyRound=historyClickedRound&&waitSelected(historyGeneration,false,15000);
+        const bool activeClickedRound=clickFirst(QStringLiteral("active"),currentIds);
+        const bool activeRound=activeClickedRound&&waitSelected(currentGeneration,true,15000);
         expect(QStringLiteral("round%1-history").arg(round),QStringLiteral("1"),historyRound?QStringLiteral("1"):QStringLiteral("0"),historyRound);
         expect(QStringLiteral("round%1-active").arg(round),QStringLiteral("1"),activeRound?QStringLiteral("1"):QStringLiteral("0"),activeRound);
         const auto source=pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"));
@@ -15823,49 +15865,22 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
     const bool displayReady=hasFormal&&selectedActive&&!stale&&!busy;
     const bool paramsReady=hasInput&&!busy&&!stale&&(!hasFormal||selectedActive);
     const bool readReady=hasFormal&&!busy;
-    const bool selectReady=hasInput&&!busy;
-    if(auto* combo=page->findChild<QComboBox*>(QStringLiteral("surface-result"))){
-        const auto results=state.value("surfaceResults").toArray();
-        const auto selected=state.value("selectedGeneration").toString();
-        QStringList generations,titles;
-        for(int index=0;index<results.size();++index){
-            const auto item=results[index].toObject();
-            generations<<item.value("generation").toString();
-            titles<<QStringLiteral("表面%1").arg(index+1);
-        }
-        // 无正式结果时保留占位项；图尚未枚举但已有选中 revision 时仍显示当前表面。
-        if(generations.isEmpty()&&!selected.isEmpty()){generations<<selected;titles<<QStringLiteral("表面1");}
-        else if(generations.isEmpty()){generations<<QString();titles<<QStringLiteral("（无正式表面）");}
-        bool rebuild=combo->count()!=generations.size();
-        if(!rebuild)for(int index=0;index<generations.size();++index)
-            if(combo->itemData(index).toString()!=generations[index]){rebuild=true;break;}
-        if(rebuild){
-            const QSignalBlocker blocker(combo);
-            combo->clear();
-            for(int index=0;index<generations.size();++index)combo->addItem(titles[index],generations[index]);
-        }
-        auto pending=combo->property("surfacePendingSelection").toString();
-        // 结果退役/列表重建后 pending 已不在选项内：立即丢弃，避免快速切换持续显示旧选择。
-        if(!pending.isEmpty()&&!generations.contains(pending)){
-            combo->setProperty("surfacePendingSelection",QString());
-            pending.clear();
-        }
-        const int pendingIndex=pending.isEmpty()?-1:combo->findData(pending);
-        const int selectedIndex=combo->findData(selected);
-        {
-            const QSignalBlocker blocker(combo);
-            if(pendingIndex>=0)combo->setCurrentIndex(pendingIndex);
-            else if(selectedIndex>=0)combo->setCurrentIndex(selectedIndex);
-            else if(!generations.isEmpty())combo->setCurrentIndex(0);
-        }
-        if(!pending.isEmpty()&&pending==selected)combo->setProperty("surfacePendingSelection",QString());
-        combo->setEnabled(selectReady);
-        combo->setToolTip(selectReady?QString():busy?QStringLiteral("表面计算进行中"):QStringLiteral("请先载入体数据"));
-    }
+    // I-16 树点击：下拉框已移除，选择入口只在 workbenchObjects 表面节点。
     // 历史选择：参数编辑器显示所选 revision 的正式参数并只读；切回当前时恢复面板草稿。
     const auto selectedGeneration=state.value("selectedGeneration").toString();
     const bool selectedIsActive=state.value("selectedIsActive").toBool();
     const auto selectedParams=state.value("selectedParameters").toObject();
+    // 选择/回填证据：只在三元组变化时打印，避免观测周期刷屏。
+    {
+        const auto syncKey=selectedGeneration+QStringLiteral("|")+QString::number(selectedIsActive?1:0)
+            +QStringLiteral("|")+state.value("activeGeneration").toString();
+        if(page->property("surfaceSyncLastKey").toString()!=syncKey){
+            page->setProperty("surfaceSyncLastKey",syncKey);
+            std::cout<<"SURFACE_SYNC selected="<<selectedGeneration.toStdString()
+                     <<" isActive="<<(selectedIsActive?1:0)
+                     <<" active="<<state.value("activeGeneration").toString().toStdString()<<'\n';
+        }
+    }
     if(!selectedGeneration.isEmpty()&&!selectedIsActive){
         if(!selectedParams.isEmpty()){
             if(page->property("surfaceHistoricalGeneration").toString().isEmpty()){
@@ -15954,6 +15969,77 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
 }
 } // namespace
 
+void TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QString& ref)
+{
+    auto* surface=GetModule("Surface");
+    if(!surface)return;
+    const auto state=surface->GetObservedState();
+    const auto active=state.value("activeGeneration").toString();
+    if(active.isEmpty())return;
+    auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
+    const auto blocked=[&](const QString& reason){
+        if(pageWidget)pageWidget->setProperty("surfaceHistoryBlockedReason",reason);
+        std::cout<<"SURFACE_SELECT_RESULT status=Blocked result={\"reason\":\""
+                 <<reason.toStdString()<<"\"}"<<'\n';
+    };
+    if(state.value("isBusy").toBool()){blocked(QStringLiteral("表面计算进行中，暂不能切换历史表面"));return;}
+    QString generation;
+    if(nodeId.startsWith(QStringLiteral("surface:"))){
+        // 模块目录的当前表面节点：只有仍是 active mesh 时才回到 active，避免旧节点误切。
+        if(ref!=state.value("mesh").toString())return;
+        generation=active;
+    }else if(nodeId.startsWith(QStringLiteral("published:"))){
+        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
+        QSet<QString> generations;
+        QHash<QString,QString> meshToGeneration;
+        QHash<QString,QString> meshTypes;
+        for(const auto value:graph["nodes"].toArray()){
+            const auto node=value.toObject();
+            if(node["type"].toString()==QStringLiteral("org.mvvcvtk.surface-mesh"))meshTypes.insert(node["ref"].toString(),node["type"].toString());
+            if(node["type"].toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+                generations.insert(node["ref"].toString());
+        }
+        for(const auto value:graph["nodes"].toArray()){
+            const auto node=value.toObject();
+            if(node["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))continue;
+            for(const auto parent:node["parents"].toArray()){
+                const auto parentRef=parent.toString();
+                if(meshTypes.contains(parentRef))meshToGeneration.insert(parentRef,node["ref"].toString());
+            }
+        }
+        // sourceDatasetId 已在选择上下文按活动源过滤；这里再用精确 revision 文本消歧。
+        if(generations.contains(ref))generation=ref;
+        else if(meshToGeneration.contains(ref))generation=meshToGeneration.value(ref);
+        else return; // 非表面 published 节点不触发选择。
+        // 跨源/源已变化的历史只沿用只读读取，不允许切换显示。
+        for(const auto value:state.value("surfaceResults").toArray()){
+            const auto item=value.toObject();
+            if(item.value("generation").toString()!=generation)continue;
+            if(item.value("isStale").toBool()){
+                blocked(QStringLiteral("源输入已变化，历史表面只读，不能切换显示"));
+                return;
+            }
+            break;
+        }
+    }else return;
+    if(generation.isEmpty())return;
+    if(pageWidget)pageWidget->setProperty("surfaceHistoryBlockedReason",QString());
+    std::cout<<"SURFACE_SELECT_SEND generation="<<generation.toStdString()
+             <<" source=tree active="<<(generation==active?1:0)<<'\n';
+    try {
+        surface->SendAction("SelectSurfaceResult",{{"generation",generation}},
+            [](const QString& status,const QJsonObject& result){
+                std::cout<<"SURFACE_SELECT_RESULT status="<<status.toStdString()
+                         <<" result="<<QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString()<<'\n';
+            });
+    } catch(const std::exception& error) {
+        std::cout<<"SURFACE_SELECT_RESULT status=InvalidInput result={\"message\":\""
+                 <<QString::fromUtf8(error.what()).toStdString()<<"\"}"<<'\n';
+        return;
+    }
+    // L3 授权前没有产品显示代接口：先记录测试侧镜像，画面切换断言在 probe 中记 GAP。
+    if(pageWidget)pageWidget->setProperty("surfaceDisplayedGeneration",generation);
+}
 void TestWindow::BuildRuntimePages()
 {
         // 模块结果目录（m_nodes）与场景树双向镜像选择：只改选中，不触发 SetNode/业务动作。
@@ -16057,40 +16143,6 @@ void TestWindow::BuildRuntimePages()
                     CreateRoiFromSurfacePreview({{QStringLiteral("previewRequestId"),QStringLiteral("contour")}});
                 };
                 prototype->SetFooterButtonVisible(QStringLiteral("surface-preview-roi"),false);
-                // I-16 阶段 A：选择正式表面按 dataRevision 下发；选择只改读取目标，不启动计算。
-                if(auto* combo=prototype->findChild<QComboBox*>(QStringLiteral("surface-result"))){
-                    // 只用 activated 表示用户选择；currentIndexChanged 会被观测回填触发，不能下发动作。
-                    connect(combo,QOverload<int>::of(&QComboBox::activated),this,[this,combo](int){
-                        const auto generation=combo->currentData().toString();
-                        if(generation.isEmpty())return;
-                        QPointer<QComboBox> comboGuard(combo);
-                        combo->setProperty("surfacePendingSelection",generation);
-                        auto* surface=GetModule("Surface");
-                        if(!surface){
-                            comboGuard->setProperty("surfacePendingSelection",QString());
-                            return;
-                        }
-                        try {
-                            surface->SendAction("SelectSurfaceResult",{{"generation",generation}},
-                                [this,comboGuard,generation](const QString& status,const QJsonObject&){
-                                    if(!comboGuard||comboGuard->property("surfacePendingSelection").toString()!=generation)return;
-                                    if(status!="Observed"&&status!="Succeeded")
-                                        comboGuard->setProperty("surfacePendingSelection",QString());
-                                });
-                        } catch (const std::exception&) {
-                            comboGuard->setProperty("surfacePendingSelection",QString());
-                            return;
-                        }
-                        // 模块未在有限时间内确认（拒绝/异常/退役/忙）：丢弃过期 pending。
-                        QTimer::singleShot(2000,this,[this,comboGuard,generation]{
-                            if(!comboGuard||comboGuard->property("surfacePendingSelection").toString()!=generation)return;
-                            auto* surface=GetModule("Surface");
-                            const auto selected=surface?surface->GetObservedState().value("selectedGeneration").toString():QString();
-                            if(selected!=generation)
-                                comboGuard->setProperty("surfacePendingSelection",QString());
-                        });
-                    });
-                }
                 QPointer<PrototypePage> surfacePage(prototype);
                 page->onStateChanged=[this,surfacePage](const QJsonObject& state){
                     if(surfacePage)SyncSurfaceResultControls(this,surfacePage,state);

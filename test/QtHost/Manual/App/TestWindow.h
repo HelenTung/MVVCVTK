@@ -132,6 +132,8 @@ public:
     void RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode);
     // I-16：两次正式结果 + 真实 combo 选择，断言历史只读/切回恢复；返回 false 表示 VERDICT=FAIL。
     bool RunSurfaceHistoryProbe(const QString& outputDir);
+    // I-16：场景树表面节点（surface:<mesh> / published:<ref>）切换读取目标；不激活/不重算。
+    void ActivateSurfaceTreeSelection(const QString& nodeId,const QString& ref);
     // 探针只读计数：VTK 场景对象与 ObjectBrowser 树项，用于删除前后对比。
     QJsonObject GetSceneObjectCounts() const;
     int GetObjectBrowserItemCount() const;
@@ -490,6 +492,8 @@ private:
     bool m_hasSavedLayout = false;
     QString m_feedbackText;
     QString m_lastOutcome;
+    // 上一次已处理的表面树节点 id，避免观测回填/重复选中反复下发选择。
+    QString m_lastSurfaceTreeSelection;
     QLabel* m_startupFeedback = nullptr;
     bool m_settingsFailureReported = false;
     ResultReport* m_report = nullptr;
