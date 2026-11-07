@@ -11456,17 +11456,24 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         QElapsedTimer timer;timer.start();
         while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);}
     };
+    bool pass=true;
+    // 证据写入失败必须让 VERDICT 失败；不允许 dump 失败但结论 PASS。
     const auto flush=[&]{
         QFile file(dir.filePath("surface-history.log"));
-        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
-            QTextStream stream(&file);stream.setCodec("UTF-8");stream<<lines.join('\n')<<'\n';
-        }
+        if(!file.open(QIODevice::WriteOnly|QIODevice::Truncate))return false;
+        QTextStream stream(&file);stream.setCodec("UTF-8");stream<<lines.join('\n')<<'\n';
+        stream.flush();
+        const bool ok=stream.status()==QTextStream::Ok;
+        file.close();
+        return ok;
     };
     const auto shot=[&](const QString& name){
         pump(300);const auto path=dir.filePath(name+".png");
-        note(QString("SHOT %1 saved=%2").arg(name).arg(grab().save(path)?1:0));
+        const bool saved=grab().save(path);
+        note(QString("SHOT %1 saved=%2").arg(name).arg(saved?1:0));
+        if(!saved){pass=false;note(QString("GAP residual=shot-%1 reason=grab-save-failed path=%2").arg(name).arg(path));}
+        return saved;
     };
-    bool pass=true;
     const auto expect=[&](const QString& item,const QString& wanted,const QString& actual,bool ok){
         note(QString("EXPECT item=%1 expected=%2 actual=%3 pass=%4")
             .arg(item).arg(wanted).arg(actual).arg(ok?1:0));
@@ -11491,6 +11498,20 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         .arg(HasActiveData()?1:0));
     note(QString("COMMAND %1").arg(QCoreApplication::arguments().join(' ')));
     if(!isDirReady){note("RESULT status=fail reason=evidence-dir-unwritable");flush();return false;}
+    {
+        // 启动即验证证据目录真实可写；不可写必须非零退出，不能无证据仍 PASS。
+        QFile probe(dir.filePath("surface-history-write-probe.tmp"));
+        const bool writable=probe.open(QIODevice::WriteOnly|QIODevice::Truncate)&&probe.write("ok\n")==3;
+        const auto probePath=probe.fileName();
+        probe.close();
+        if(writable)QFile::remove(probePath);
+        if(!writable){
+            note("RESULT status=fail reason=evidence-dir-not-writable");
+            if(!flush())std::cout<<"SURFACE_HISTORY EVIDENCE_FAIL reason=log-open-or-write"<<'\n';
+            std::cout<<"SURFACE_HISTORY VERDICT=FAIL"<<'\n';
+            return false;
+        }
+    }
     if(!HasActiveData()){note("RESULT status=fail reason=FAIL_LOAD");flush();return false;}
     auto* page=GetModule("Surface");
     if(!page || !page->GetActions().contains("GlobalAutomatic")){
@@ -11501,22 +11522,27 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     auto* combo=page->findChild<QComboBox*>(QStringLiteral("surface-result"));
     if(!combo){note("RESULT status=fail reason=no-combo");flush();return false;}
     const auto runFormal=[&](const QString& tag,const QString& previousMesh){
+        const int countBefore=static_cast<int>(page->GetObservedState().value("surfaceResults").toArray().size());
         page->SendAction("GlobalAutomatic",page->GetActionParameters("GlobalAutomatic"));
         QElapsedTimer wait;wait.start();
-        int stage=-1;QString mesh;
+        int stage=-1;QString mesh;bool failed=false;
         while(wait.elapsed()<1800000){
             pump(200);page->Observe(false);
             const auto state=page->GetObservedState();
             mesh=state.value("mesh").toString();stage=state.value("stage").toInt(-1);
-            if(stage==8||stage==10)break;
+            if(stage==8||stage==10){failed=true;break;}
             if(!mesh.isEmpty()&&stage==7&&(previousMesh.isEmpty()||mesh!=previousMesh))break;
         }
         page->Observe(false);
         const auto state=page->GetObservedState();
-        note(QString("RUN tag=%1 stage=%2 mesh=%3 results=%4 ms=%5")
-            .arg(tag).arg(stage).arg(state.value("mesh").toString())
-            .arg(static_cast<int>(state.value("surfaceResults").toArray().size())).arg(wait.elapsed()));
-        return stage==7;
+        const int countAfter=static_cast<int>(state.value("surfaceResults").toArray().size());
+        const bool timedOut=!failed&&wait.elapsed()>=1800000&&stage!=7;
+        // 只有 Ready、mesh 非空且结果计数真实增加才算成功；空操作/旧结果不计通过。
+        const bool ok=stage==7&&!mesh.isEmpty()&&countAfter>countBefore;
+        note(QString("RUN tag=%1 stage=%2 mesh=%3 results=%4->%5 ms=%6 ok=%7 reason=%8")
+            .arg(tag).arg(stage).arg(mesh).arg(countBefore).arg(countAfter).arg(wait.elapsed()).arg(ok?1:0)
+            .arg(ok?QStringLiteral("ready"):timedOut?QStringLiteral("timeout"):failed?QStringLiteral("failed"):QStringLiteral("no-new-result")));
+        return ok;
     };
     const bool first=runFormal(QStringLiteral("formal1"),QString());
     if(!first){note("RESULT status=fail reason=surface1");flush();return false;}
@@ -11641,17 +11667,39 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         expect(QStringLiteral("round%1-active").arg(round),QStringLiteral("1"),activeRound?QStringLiteral("1"):QStringLiteral("0"),activeRound);
         const auto source=page->GetModesCheckedValue(QStringLiteral("surface-source"));
         expect(QStringLiteral("round%1-source").arg(round),savedSource,source,source==savedSource);
+        const auto components=page->GetModesCheckedValue(QStringLiteral("surface-components"));
+        expect(QStringLiteral("round%1-components").arg(round),savedComponents,components,components==savedComponents);
+        expect(QStringLiteral("round%1-label").arg(round),QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
+        expect(QStringLiteral("round%1-active-mesh").arg(round),activeMesh,page->GetObservedState().value("mesh").toString(),
+            page->GetObservedState().value("mesh").toString()==activeMesh);
     }
-    gap(QStringLiteral("busy-state"),QStringLiteral("第二次正式结果落定后才断言；构造 busy 需阻塞工作流，超出最小探针"));
-    gap(QStringLiteral("stale-state"),QStringLiteral("需在历史选择期间推进输入修订，会重建会话/结果，超出最小探针"));
-    gap(QStringLiteral("preview-no-input"),QStringLiteral("需无正式结果的全新会话，另起探针场景"));
+    // 五态完整列明：历史/当前已实际覆盖；其余逐项 GAP，不用笼统三条代替。
+    note("STATE no-input covered=0 GAP residual=no-input reason=探针在已载入数据后运行，未构造无输入会话");
+    note("STATE no-formal covered=0 GAP residual=no-formal reason=需无正式结果的独立会话或删除后状态");
+    note("STATE busy covered=0 GAP residual=busy reason=构造 busy 需阻塞工作流，超出最小探针");
+    note("STATE stale covered=0 GAP residual=stale reason=需在历史选择期间推进输入修订，会重建会话/结果");
+    note("STATE history covered=1");
+    note("STATE current covered=1");
+    gap(QStringLiteral("Seeded"),QStringLiteral("未构造也未选择 Seeded 历史结果，不冒充覆盖"));
     gap(QStringLiteral("same-generation-param-mutation"),QStringLiteral("无测试钩子可在同一 generation 下外部改写参数快照"));
-    gap(QStringLiteral("savedActive-empty-or-currentParams-missing"),QStringLiteral("需注入合成状态，UI 路径不可构造"));
+    gap(QStringLiteral("savedActive-empty"),QStringLiteral("需注入合成状态；UI 路径下保存值总已存在"));
+    gap(QStringLiteral("currentParams-missing"),QStringLiteral("需注入缺失 selectedParameters 的合成状态"));
     gap(QStringLiteral("active-retirement"),QStringLiteral("保留首条结果后 active 不会被退役；释放 active 需外部 Release 且会改变显示"));
     note(QString("RESULT status=%1 retained=%2 results=%3").arg(pass?QStringLiteral("pass"):QStringLiteral("fail"))
         .arg(retained?1:0).arg(resultCount));
-    note(QString("VERDICT=%1").arg(pass?QStringLiteral("PASS"):QStringLiteral("FAIL")));
-    flush();
+    const bool logOk=flush();
+    if(!logOk){pass=false;std::cout<<"SURFACE_HISTORY EVIDENCE_FAIL reason=log-open-or-write"<<'\n';}
+    // VERDICT 单独追加；写失败时以 stdout 的 FAIL 与非零退出为准。
+    {
+        QFile file(dir.filePath("surface-history.log"));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Append)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");
+            stream<<"VERDICT="<<(pass?QStringLiteral("PASS"):QStringLiteral("FAIL"))<<'\n';
+            stream.flush();
+            if(stream.status()!=QTextStream::Ok)pass=false;
+        }else pass=false;
+    }
+    std::cout<<"SURFACE_HISTORY VERDICT="<<(pass?"PASS":"FAIL")<<'\n';
     std::cout<<"SURFACE_HISTORY_PROBE_DONE pass="<<(pass?1:0)<<'\n';
     return pass;
 }
