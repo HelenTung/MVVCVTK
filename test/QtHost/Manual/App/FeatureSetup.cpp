@@ -3,11 +3,13 @@
 #include "Modules/ModuleFactories.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/ResultRetention.h"
+#include "Support/JsonInput.h"
 #include "Support/BusinessReport.h"
 #if defined(MANUAL_ROI)
 #include "Host/RoiEditingHostFeature.h"
 #endif
 #include <limits>
+#include <optional>
 #if defined(MANUAL_CROP)
 #include "Host/CropHostFeature.h"
 #endif
@@ -124,6 +126,11 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     SurfaceDeterminationConfig surfaceConfig; surfaceConfig.defaultStart.targetViews = GetAllViews();
     if (context.workflow.resources.hasExplicitWorkingLimit) surfaceConfig.maxWorkingBytes = context.workflow.resources.workingBytes;
     auto surface = std::make_shared<SurfaceDeterminationHostFeature>(surfaceConfig); attach(surface);
+    // I-04：图节点标题使用产品序号；查询失败时保持无序号（树回退旧标题）。
+    context.workflow.getSurfaceOrdinal = [surface](const QString& ref) {
+        try { return surface->GetSurfaceDisplayOrdinal(GetRef(ref)); }
+        catch(const std::exception&) { return std::optional<std::uint64_t>{}; }
+    };
     context.workflow.getMeasurementSurface = [surface]() -> std::optional<MeasurementSurface> {
         const auto snapshot = surface->GetSurfaceSnapshot();
         if (!snapshot || snapshot->purpose != SurfaceTaskPurpose::Determine

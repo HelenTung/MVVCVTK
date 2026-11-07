@@ -11680,8 +11680,16 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         QTreeWidgetItem* item=nullptr;
         for(const auto& id:historyIds)if((item=findTreeItem(id)))break;
         const auto text=item?item->text(0):QString();
-        note(QString("TREE_TITLE id=%1 text=%2").arg(item?historyIds.value(0):QString(),text));
-        expect("history-title",QStringLiteral("表面N"),text,text.startsWith(QStringLiteral("表面")));
+        int historyOrdinal=0;
+        for(const auto value:state2.value("surfaceResults").toArray()){
+            const auto entry=value.toObject();
+            if(entry.value("generation").toString()==historyGeneration){historyOrdinal=entry.value("ordinal").toInt();break;}
+        }
+        const auto expectedTitle=QStringLiteral("表面%1").arg(historyOrdinal);
+        note(QString("TREE_TITLE id=%1 text=%2 expected=%3 ordinal=%4")
+            .arg(item?historyIds.value(0):QString(),text,expectedTitle).arg(historyOrdinal));
+        // 精确匹配产品序号标题；startsWith("表面") 会把“表面测定结果2”判成假 PASS。
+        expect("history-title",expectedTitle,text,historyOrdinal>0&&text==expectedTitle);
     }
     expect("current-item",QStringLiteral("found"),currentIds.join('|'),
         std::any_of(currentIds.cbegin(),currentIds.cend(),[&](const QString& id){return findTreeItem(id)!=nullptr;}));
@@ -11704,8 +11712,15 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         const auto reason=state.value(1);
         expect(id+QStringLiteral("-reason"),QStringLiteral("non-empty"),reason.isEmpty()?QStringLiteral("<empty>"):reason,!reason.isEmpty());
     }
-    for(const auto& id:{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),QStringLiteral("surface-low"),
-        QStringLiteral("surface-high"),QStringLiteral("surface-components"),QStringLiteral("surface-minimum"),QStringLiteral("surface-region")}){
+    for(const auto& id:{QStringLiteral("surface-iso"),QStringLiteral("surface-low"),
+        QStringLiteral("surface-high"),QStringLiteral("surface-minimum"),QStringLiteral("surface-region")}){
+        const auto state=widgetState(id);
+        expect(id+QStringLiteral("-readonly"),QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
+    }
+    // modes 字段没有容器 objectName，实际控件是 <id>-<option>；逐个按钮判 disabled。
+    for(const auto& id:{QStringLiteral("surface-source-auto"),QStringLiteral("surface-source-manual"),
+        QStringLiteral("surface-components-All"),QStringLiteral("surface-components-Largest"),
+        QStringLiteral("surface-components-Seeded")}){
         const auto state=widgetState(id);
         expect(id+QStringLiteral("-readonly"),QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
     }

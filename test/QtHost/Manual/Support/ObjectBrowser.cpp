@@ -1053,6 +1053,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"已发布结果":"标签目录"},{"ref",ref},{"module","Data"},
                 {"isVolume",volume},{"isRetained",data["isRetained"].toBool()},{"source",data["parents"]},
                 {"sourceDatasetId",data["sourceDatasetId"]},{"producer",data["producer"].toString()},
+                {"surfaceOrdinal",data["surfaceOrdinal"]},
                 {"actions",actions},
                 {"patches",patches}};
             if(surfaceMesh) surfaceResults.emplace_back(data["order"].toString().toULongLong(),node);
@@ -1066,7 +1067,10 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             });
         for(std::size_t index=0;index<surfaceResults.size();++index){
             auto node=surfaceResults[index].second;
-            node["title"]=QStringLiteral("表面测定结果%1").arg(index+1);
+            // I-04：优先产品序号“表面N”；无序号才回退组内序号。
+            const auto ordinal=node["surfaceOrdinal"].toInt();
+            node["title"]=ordinal>0?QStringLiteral("表面%1").arg(ordinal)
+                :QStringLiteral("表面测定结果%1").arg(index+1);
             AppendToCategory(root,"表面测定",node);
         }
         // 分类顺序按原型固定，空分类不显示；数据分类只在存在其他体数据时出现。
@@ -1350,8 +1354,11 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                 };
                 inheritSource(child);
             }
-            if (title == QStringLiteral("表面测定") && !child["order"].toString().isEmpty())
-                child["title"] = QStringLiteral("表面测定结果") + child["order"].toString();
+            if (title == QStringLiteral("表面测定") && !child["order"].toString().isEmpty()) {
+                const auto ordinal=child["surfaceOrdinal"].toInt();
+                child["title"] = ordinal>0?QStringLiteral("表面%1").arg(ordinal)
+                    :QStringLiteral("表面测定结果") + child["order"].toString();
+            }
             else if (!child["baseTitle"].toString().isEmpty() && !child["order"].toString().isEmpty())
                 child["title"] = child["baseTitle"].toString() + " " + child["order"].toString();
             AppendToSourceCategory(roots, sourceId, key, child);

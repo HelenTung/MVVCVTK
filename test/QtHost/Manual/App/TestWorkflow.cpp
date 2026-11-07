@@ -30,11 +30,16 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
         QJsonArray parents;
         for (const auto& input : data.inputs)
             if (!parents.contains(GetRefText(input.source))) parents.append(GetRefText(input.source));
-        nodes.append(QJsonObject{{"ref", ref}, {"type", QString::fromStdString(data.type.name)}, {"parents", parents},
+        auto node=QJsonObject{{"ref", ref}, {"type", QString::fromStdString(data.type.name)}, {"parents", parents},
             {"producer", data.provenance ? QString::fromStdString(data.provenance->producerId) : QString()},
             {"operation", data.provenance ? QString::fromStdString(data.provenance->operationId) : QString()},
             {"isRetained", getResultRetained && getResultRetained(data.revision)},
-            {"isVolume", data.type == DataTypes::imageGrid3D}, {"order", QString::number(m_catalogOrder.at(ref))}});
+            {"isVolume", data.type == DataTypes::imageGrid3D}, {"order", QString::number(m_catalogOrder.at(ref))}};
+        // I-04：产品序号随图节点下发，树标题统一显示“表面N”。
+        if(getSurfaceOrdinal){
+            if(const auto ordinal=getSurfaceOrdinal(ref))node["surfaceOrdinal"]=static_cast<qint64>(*ordinal);
+        }
+        nodes.append(node);
     }
     return {{"commitId", QString::number(catalog->commitId)}, {"nodes", nodes}};
 }

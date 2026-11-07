@@ -4,6 +4,8 @@
 #include "Support/TestResources.h"
 #include "Support/BusinessStatistics.h"
 #include <functional>
+#include <optional>
+#include <cstdint>
 #include <QString>
 #include <QJsonObject>
 #include <vector>
@@ -66,6 +68,8 @@ public:
     std::function<bool(const std::string&)> getRenderPending;
     std::function<bool(const std::string&)> getViewRenderPending;
     std::function<QJsonObject()> getPublishedGraph;
+    // I-04：产品表面序号查询（发布节点标题用）；空表示未启用。
+    std::function<std::optional<std::uint64_t>(const QString&)> getSurfaceOrdinal;
     std::function<bool(DataRevisionRef)> getResultRetained;
     std::function<DataCommitResult(DataRevisionRef,bool)> setResultRetained;
     std::function<DataCommitResult(DataRevisionRef)> unloadResult;
