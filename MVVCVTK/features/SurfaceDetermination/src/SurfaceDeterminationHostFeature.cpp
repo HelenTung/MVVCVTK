@@ -315,6 +315,7 @@ private:
     bool SendContourDelta(const std::vector<std::string>& viewIds);
     std::shared_ptr<const SurfaceGenerationSnapshot> GetDisplayGeneration() const;
     bool SetDisplayedGeneration(DataRevisionRef revision);
+    std::optional<std::uint64_t> GetSurfaceDisplayOrdinal(DataRevisionRef revision) const;
     bool GetRoiCurrent(const RoiReadSnapshot& roi, DataPublishPolicy policy) const;
     std::vector<HostFeatureView> GetTargetViews(
         const HostViewTargets& targets) const;
@@ -403,6 +404,8 @@ private:
     std::vector<DataRevisionRef> m_displayCacheOrder;
     bool m_pickBeforeOverride = false;
     bool m_hasPickBeforeOverride = false;
+    // I-04：表面结果稳定序号；只在发布时递增，删除不回收。
+    std::uint64_t m_nextSurfaceOrdinal = 1;
     std::shared_ptr<const FeatureInternal::SpatialMeshSource> m_previewDisplay;
     std::string m_previewDisplayError,m_displayPrepareError;
     std::thread::id m_ownerThread;
@@ -1486,6 +1489,18 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
     return !m_isDisplayPending;
 }
 
+std::optional<std::uint64_t> SurfaceDeterminationHostFeature::Impl::GetSurfaceDisplayOrdinal(
+    const DataRevisionRef revision) const
+{
+    if(!m_data||!GetDataRevisionRefValid(revision))return std::nullopt;
+    const auto graph=m_data->GetDataGraph();
+    const auto snapshot=m_data->GetData(graph,revision);
+    const auto* payload=snapshot
+        ?dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()):nullptr;
+    if(!payload)return std::nullopt;
+    const auto ordinal=payload->GetSurfaceOrdinal();
+    return ordinal?std::optional<std::uint64_t>(ordinal):std::nullopt;
+}
 bool SurfaceDeterminationHostFeature::Impl::SendDisplayDelta()
 {
     if (m_bindings.empty() && m_objectBindings.empty()) return true;
@@ -2667,7 +2682,8 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
         std::move(generationInputs),
         std::make_shared<const SurfaceGenerationPayload>(stagedGeneration,
             SurfaceGenerationPayload::Statistics{result.acceptedPointCount, result.lowContrastPointCount,
-                result.rejectedPointCount, result.truncatedPointCount, result.nonManifoldObjectCount},result.prepared,std::move(prepared.display),std::move(prepared.displayError)), provenance});
+                result.rejectedPointCount, result.truncatedPointCount, result.nonManifoldObjectCount},result.prepared,std::move(prepared.display),std::move(prepared.displayError),
+                m_nextSurfaceOrdinal++), provenance});
     if (!isHistorical) transaction.bindings.push_back({ expected.name,
         expected.revision, true, expected.target, generationRef });
 
@@ -2852,4 +2868,9 @@ SurfaceRestoreState SurfaceDeterminationHostFeature::GetResultValidity(const Dat
 bool SurfaceDeterminationHostFeature::SetDisplayedGeneration(const DataRevisionRef generation)
 {
     return m_impl ? m_impl->SetDisplayedGeneration(generation) : false;
+}
+std::optional<std::uint64_t> SurfaceDeterminationHostFeature::GetSurfaceDisplayOrdinal(
+    const DataRevisionRef generation) const
+{
+    return m_impl ? m_impl->GetSurfaceDisplayOrdinal(generation) : std::nullopt;
 }

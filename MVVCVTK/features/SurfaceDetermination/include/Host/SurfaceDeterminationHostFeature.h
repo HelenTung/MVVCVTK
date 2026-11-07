@@ -4,6 +4,7 @@
 #include "Host/SurfaceDeterminationHostTypes.h"
 
 #include <memory>
+#include <optional>
 #include <string_view>
 
 class SurfaceDeterminationHostFeature final : public HostFeature {
@@ -55,6 +56,8 @@ public:
     // I-16：只切换显示代（历史网格显示），不改 active 绑定；空/无效 revision 回到 active。
     // 仅同源历史；预览/计算在途、显示准备未收口或跨源时返回 false。仅 Host owner 线程。
     bool SetDisplayedGeneration(DataRevisionRef generation);
+    // I-04：表面结果稳定序号（首次发布顺序）；删除不重排、空号不复用；无序号返回空。
+    std::optional<std::uint64_t> GetSurfaceDisplayOrdinal(DataRevisionRef generation) const;
 
   private:
     class Impl;

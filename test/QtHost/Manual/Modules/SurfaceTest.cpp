@@ -225,17 +225,27 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         }
         if(!GetDataRevisionRefValid(*selectedSurface)&&current)*selectedSurface=current->dataRevision;
         const auto results=listSurfaceResults();
-        QJsonArray items;int selectedIndex=-1;
+        QJsonArray items;int selectedIndex=-1;QJsonObject ordinals;
         for(std::size_t index=0;index<results.size();++index){
             const auto snapshot=feature->GetSurfaceSnapshot(GetRef(results[index].generation));
             if(!snapshot)continue;
-            items.append(QJsonObject{{"generation",GetRefText(snapshot->dataRevision)},{"mesh",GetRefText(snapshot->meshRevision)},
+            const auto ordinal=feature->GetSurfaceDisplayOrdinal(snapshot->dataRevision).value_or(0);
+            const auto generationText=GetRefText(snapshot->dataRevision);
+            const auto meshText=GetRefText(snapshot->meshRevision);
+            items.append(QJsonObject{{"generation",generationText},{"mesh",meshText},
+                {"ordinal",static_cast<qint64>(ordinal)},
                 {"index",static_cast<int>(index)+1},{"isActive",current&&current->dataRevision==snapshot->dataRevision},
                 {"isStale",!input||snapshot->sourceRevision!=input->dataRevision},
                 {"hasMeasurement",feature->GetResultValidity(snapshot->dataRevision).canMeasure}});
+            // 树/页面按产品序号显示“表面N”；generation 与 mesh 都可反查。
+            if(ordinal){
+                ordinals.insert(generationText,static_cast<qint64>(ordinal));
+                ordinals.insert(meshText,static_cast<qint64>(ordinal));
+            }
             if(snapshot->dataRevision==*selectedSurface)selectedIndex=static_cast<int>(index);
         }
         summary["surfaceResults"]=items;
+        summary["surfaceOrdinals"]=ordinals;
         // 选择不存在时回落到 active 正式结果；预览不作为正式选择。
         auto selected=GetDataRevisionRefValid(*selectedSurface)?feature->GetSurfaceSnapshot(*selectedSurface):std::shared_ptr<const SurfaceGenerationSnapshot>{};
         if(!selected)selected=current;

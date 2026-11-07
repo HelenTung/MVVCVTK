@@ -27,8 +27,9 @@ public:
     explicit SurfaceGenerationPayload(
         std::shared_ptr<const SurfaceGenerationSnapshot> generation,
         Statistics statistics,std::shared_ptr<const SurfacePreparedGeometry> storage={},
-        std::shared_ptr<const FeatureInternal::SpatialMeshSource> display={},std::string displayError={})
-        : m_generation(std::move(generation)), m_storage(std::move(storage)),m_statistics(statistics),m_display(std::move(display)),m_displayError(std::move(displayError)) {}
+        std::shared_ptr<const FeatureInternal::SpatialMeshSource> display={},std::string displayError={},
+        std::uint64_t surfaceOrdinal=0)
+        : m_generation(std::move(generation)), m_storage(std::move(storage)),m_statistics(statistics),m_display(std::move(display)),m_displayError(std::move(displayError)),m_surfaceOrdinal(surfaceOrdinal) {}
     DataTypeId GetDataType() const override { return surfaceGenerationType; }
     std::shared_ptr<const IDataPayload> CreateSnapshot() const override
     {
@@ -47,6 +48,8 @@ public:
     const std::shared_ptr<const FeatureInternal::SpatialMeshSource>& GetDisplaySource()const noexcept{return m_display;}
     const std::string& GetDisplayError()const noexcept{return m_displayError;}
     const Statistics& GetStatistics() const noexcept { return m_statistics; }
+    // I-04：首次发布顺序的稳定序号（0 表示未分配）；删除不重排、空号不复用。
+    std::uint64_t GetSurfaceOrdinal() const noexcept { return m_surfaceOrdinal; }
     const std::shared_ptr<const SurfacePreparedGeometry>& GetStorage()const noexcept{return m_storage;}
 private:
     std::shared_ptr<const SurfaceGenerationSnapshot> m_generation;
@@ -54,6 +57,7 @@ private:
     Statistics m_statistics;
     std::shared_ptr<const FeatureInternal::SpatialMeshSource> m_display;
     std::string m_displayError;
+    std::uint64_t m_surfaceOrdinal = 0;
 };
 
 class SurfaceGenerationStore final {

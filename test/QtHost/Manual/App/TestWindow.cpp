@@ -11675,6 +11675,14 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         QStringLiteral("published:")+activeGeneration,QStringLiteral("published:")+activeMesh};
     expect("history-item",QStringLiteral("found"),historyIds.join('|'),
         std::any_of(historyIds.cbegin(),historyIds.cend(),[&](const QString& id){return findTreeItem(id)!=nullptr;}));
+    {
+        // I-04：树标题必须带产品序号（表面N），不是 test-host 自编号。
+        QTreeWidgetItem* item=nullptr;
+        for(const auto& id:historyIds)if((item=findTreeItem(id)))break;
+        const auto text=item?item->text(0):QString();
+        note(QString("TREE_TITLE id=%1 text=%2").arg(item?historyIds.value(0):QString(),text));
+        expect("history-title",QStringLiteral("表面N"),text,text.startsWith(QStringLiteral("表面")));
+    }
     expect("current-item",QStringLiteral("found"),currentIds.join('|'),
         std::any_of(currentIds.cbegin(),currentIds.cend(),[&](const QString& id){return findTreeItem(id)!=nullptr;}));
     const auto savedSource=pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"));

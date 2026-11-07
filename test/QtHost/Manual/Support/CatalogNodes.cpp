@@ -44,7 +44,7 @@ QJsonObject PartNode(const QJsonObject& part, bool current, const QString& prefi
         current ? (part["selected"].toBool() ? "视图中高亮" : measure) : "已过期", actions, patches);
     node["binding"] = binding; node["partVisible"] = part["visible"].toBool(true); return node;
 }
-QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current)
+QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current, const QJsonObject& ordinals)
 {
     static const QMap<QString, QString> producers{{"Crop", "OrthogonalCrop"}, {"Gap", "GapAnalysis"}, {"Part", "part-segmentation"},
         {"Artifact", "artifact-reduction"}, {"Surface", "surface-determination"}, {"Alignment", "metrology-alignment"}, {"Wall", "wall-thickness"}};
@@ -85,7 +85,14 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
         actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
         actions.append("UnloadResult");
         const QJsonObject target{{"graphRevision", ref}};
-        auto row = Node("published:" + ref, QString("%1 · %2 #%3").arg(feature, kind, data["order"].toString()),
+        // I-04：产品序号优先显示“表面N”（首次发布顺序，删除不重排/不复用）。
+        const auto ordinal=ordinals.value(ref).toInt();
+        const auto title=module=="Surface"&&ordinal>0
+            &&(type==QStringLiteral("org.mvvcvtk.surface-mesh")
+                ||type==QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+            ? QStringLiteral("表面%1").arg(ordinal)
+            : QString("%1 · %2 #%3").arg(feature, kind, data["order"].toString());
+        auto row = Node("published:" + ref, title,
             (ref == current ? "当前输入" : data["isVolume"].toBool() ? "可继续处理" : "已发布")
                 + (data["isRetained"].toBool()?QString(" · 长期保留"):QString()) + (omitted ? QString(" · %1 个来源未展开").arg(omitted) : QString()),
             actions, {{"UseData", target}, {"GraphInfo", target}, {"KeepResult",target}, {"ReleaseResult",target}, {"UnloadResult",target}});
@@ -316,7 +323,11 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
     // 预览是模式内的瞬态显示，不是算法结果，不进入对象树；切页/退出即消失。
     if (module == "Surface" && !Ref(s["mesh"]).isEmpty()) {
         // 计数、对象状态与量值由右键“属性”按需读取；目录树只保留表面节点与操作，避免逐对象展开。
-        children.append(Node("surface:" + Ref(s["mesh"]), s["hasPreview"].toBool()?"保留的正式表面":"正式表面网格", !s["isFormalCurrent"].toBool() ? "旧来源的正式网格" : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
+        const auto meshRef=Ref(s["mesh"]);
+        const auto meshOrdinal=s["surfaceOrdinals"].toObject().value(meshRef).toInt();
+        const auto surfaceTitle=meshOrdinal>0?QStringLiteral("表面%1").arg(meshOrdinal)
+            :(s["hasPreview"].toBool()?"保留的正式表面":"正式表面网格");
+        children.append(Node("surface:" + meshRef, surfaceTitle, !s["isFormalCurrent"].toBool() ? "旧来源的正式网格" : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
             {"SurfaceProperties", "SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart", "UnloadResult"},
             {{"UnloadResult", QJsonObject{{"graphRevision", Ref(s["mesh"])}, {"isResult", true}, {"resultKind", "surface"}}}}));
     }
@@ -357,7 +368,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         for (const auto value : s["labels"].toArray()) { const auto label = value.toObject(); children.append(Node("label:" + Ref(label["revision"]), "标签 · " + label["id"].toString(), label["source"] == input["dataRevision"] ? "当前标签" : "旧输入标签", {"ReadLabelRegion", "LabelDescriptors"}, {{"ReadLabelRegion", QJsonObject{{"id", label["id"]}, {"revision", label["revision"]}}}})); }
         if (!Ref(result["mask"]).isEmpty() && result["source"] == input["dataRevision"]) children.append(Node("mask:" + Ref(result["mask"]), "测试掩码", "已发布", {"CreateMask"}));
     }
-    const auto published = actions.isEmpty() ? QJsonObject() : PublishedNodes(module, publishedGraph, input["dataRevision"].toString());
+    const auto published = actions.isEmpty() ? QJsonObject() : PublishedNodes(module, publishedGraph, input["dataRevision"].toString(), s["surfaceOrdinals"].toObject());
     if (!published.isEmpty()) children.append(published);
     return {Node("root", GetModuleText(module), actions.isEmpty() ? "当前构建未启用" : input["available"].toBool() ? "结果目录" : "等待输入", actions, {}, children)};
 }
