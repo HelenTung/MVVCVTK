@@ -11603,8 +11603,10 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     };
     const auto historyGeneration=combo->itemData(0).toString();
     const auto currentGeneration=combo->itemData(1).toString();
-    const auto savedSource=page->GetModesCheckedValue(QStringLiteral("surface-source"));
-    const auto savedComponents=page->GetModesCheckedValue(QStringLiteral("surface-components"));
+    auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
+    if(!pageWidget){note("RESULT status=fail reason=no-page-widget");flush();return false;}
+    const auto savedSource=pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"));
+    const auto savedComponents=pageWidget->GetModesCheckedValue(QStringLiteral("surface-components"));
     note(QString("SAVED source=%1 components=%2 activeGeneration=%3 activeMesh=%4")
         .arg(savedSource).arg(savedComponents).arg(activeGeneration).arg(activeMesh));
     select(0);
@@ -11619,7 +11621,8 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     for(const auto& id:{QStringLiteral("surface-visible"),QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")}){
         const auto state=widgetState(id);
         expect(id+QStringLiteral("-enabled"),QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
-        expect(id+QStringLiteral("-reason"),QStringLiteral("non-empty"),state.value(1),state.value(1).isEmpty()?QStringLiteral("<empty>"):state.value(1));
+        const auto reason=state.value(1);
+        expect(id+QStringLiteral("-reason"),QStringLiteral("non-empty"),reason.isEmpty()?QStringLiteral("<empty>"):reason,!reason.isEmpty());
     }
     for(const auto& id:{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),QStringLiteral("surface-low"),
         QStringLiteral("surface-high"),QStringLiteral("surface-components"),QStringLiteral("surface-minimum"),QStringLiteral("surface-region")}){
@@ -11629,7 +11632,8 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     {
         const auto state=widgetState(QStringLiteral("surface-run"));
         expect("surface-run",QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
-        expect("surface-run-reason",QStringLiteral("non-empty"),state.value(1),state.value(1).isEmpty()?QStringLiteral("<empty>"):state.value(1));
+        const auto runReason=state.value(1);
+        expect("surface-run-reason",QStringLiteral("non-empty"),runReason.isEmpty()?QStringLiteral("<empty>"):runReason,!runReason.isEmpty());
     }
     expect("history-generation",historyGeneration,histState.value("selectedGeneration").toString(),
         histState.value("selectedGeneration").toString()==historyGeneration);
@@ -11648,10 +11652,10 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     expect("active-label",QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
     expect("surface-visible-restored",QStringLiteral("enabled"),widgetState(QStringLiteral("surface-visible")).value(0),
         widgetState(QStringLiteral("surface-visible")).value(0)==QStringLiteral("enabled"));
-    expect("source-restored",savedSource,page->GetModesCheckedValue(QStringLiteral("surface-source")),
-        page->GetModesCheckedValue(QStringLiteral("surface-source"))==savedSource);
-    expect("components-restored",savedComponents,page->GetModesCheckedValue(QStringLiteral("surface-components")),
-        page->GetModesCheckedValue(QStringLiteral("surface-components"))==savedComponents);
+    expect("source-restored",savedSource,pageWidget->GetModesCheckedValue(QStringLiteral("surface-source")),
+        pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"))==savedSource);
+    expect("components-restored",savedComponents,pageWidget->GetModesCheckedValue(QStringLiteral("surface-components")),
+        pageWidget->GetModesCheckedValue(QStringLiteral("surface-components"))==savedComponents);
     expect("restored-generation",currentGeneration,restoredState.value("activeGeneration").toString(),
         restoredState.value("activeGeneration").toString()==currentGeneration);
     expect("restored-active-mesh",activeMesh,restoredState.value("mesh").toString(),
@@ -11665,9 +11669,9 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         const bool activeRound=waitSelected(currentGeneration,true,15000);
         expect(QStringLiteral("round%1-history").arg(round),QStringLiteral("1"),historyRound?QStringLiteral("1"):QStringLiteral("0"),historyRound);
         expect(QStringLiteral("round%1-active").arg(round),QStringLiteral("1"),activeRound?QStringLiteral("1"):QStringLiteral("0"),activeRound);
-        const auto source=page->GetModesCheckedValue(QStringLiteral("surface-source"));
+        const auto source=pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"));
         expect(QStringLiteral("round%1-source").arg(round),savedSource,source,source==savedSource);
-        const auto components=page->GetModesCheckedValue(QStringLiteral("surface-components"));
+        const auto components=pageWidget->GetModesCheckedValue(QStringLiteral("surface-components"));
         expect(QStringLiteral("round%1-components").arg(round),savedComponents,components,components==savedComponents);
         expect(QStringLiteral("round%1-label").arg(round),QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
         expect(QStringLiteral("round%1-active-mesh").arg(round),activeMesh,page->GetObservedState().value("mesh").toString(),
@@ -15890,14 +15894,11 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
             page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),selectedParams.value("componentSelection"));
         } else if(activeChanged){
             // 新 active 参数缺失时从当前面板草稿取，绝不回退旧 saved 快照。
-            try {
-                if(auto* surface=GetModule("Surface")){
-                    const auto params=surface->GetActionParameters("GlobalAutomatic");
-                    const bool manual=!params.value("initialIsoValue").isNull()||!params.value("materialRange").isNull();
-                    page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),manual?QStringLiteral("manual"):QStringLiteral("auto"));
-                    page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),params.value("componentSelection"));
-                }
-            } catch(const std::exception&) {}
+            // 本函数是自由函数，不能调用 TestWindow::GetModule；直接用页面控件当前 modes 选中值作草稿。
+            const auto draftSource=page->GetModesCheckedValue(QStringLiteral("surface-source"));
+            const auto draftComponents=page->GetModesCheckedValue(QStringLiteral("surface-components"));
+            if(!draftSource.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),draftSource);
+            if(!draftComponents.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),draftComponents);
         } else {
             const auto savedSource=page->property("surfaceSavedSource").toString();
             const auto savedComponents=page->property("surfaceSavedComponents").toString();
