@@ -51,6 +51,8 @@ namespace {
 
 constexpr std::string_view featureId = "surface-determination";
 constexpr std::size_t completionBatchLimit = 8;
+// I-04：进程级表面结果序号；同一运行跨 dataset 会话保留，进程重启/关闭数据集后重置。
+std::atomic<std::uint64_t> g_surfaceOrdinalNext{1};
 // 一个正在使用的候选和一个协作取消中的旧任务；积压时拒绝新增准备任务。
 constexpr std::size_t objectJobLimit = 2;
 static_assert(std::is_nothrow_move_constructible_v<SurfaceDeterminationResult>);
@@ -404,8 +406,6 @@ private:
     std::vector<DataRevisionRef> m_displayCacheOrder;
     bool m_pickBeforeOverride = false;
     bool m_hasPickBeforeOverride = false;
-    // I-04：表面结果稳定序号；只在发布时递增，删除不回收。
-    std::uint64_t m_nextSurfaceOrdinal = 1;
     std::shared_ptr<const FeatureInternal::SpatialMeshSource> m_previewDisplay;
     std::string m_previewDisplayError,m_displayPrepareError;
     std::thread::id m_ownerThread;
@@ -1446,18 +1446,43 @@ SurfaceDeterminationHostFeature::Impl::GetDisplayGeneration() const
 bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRevisionRef revision)
 {
     if (!m_isAttached || m_isDetaching || m_isClosing || !m_data) return false;
+    // 进入前快照：任何投影失败都回滚 override/拾取/对象选择，避免“调用方看到 blocked、产品显示却已清空”。
+    const auto previousOverride = m_displayOverride;
+    const auto previousOverrideRevision = m_displayOverrideRevision;
+    const bool previousHasPick = m_hasPickBeforeOverride;
+    const bool previousPick = m_pickBeforeOverride;
+    const auto previousState = GetState();
+    const auto restorePrevious=[&]{
+        m_displayOverride = previousOverride;
+        m_displayOverrideRevision = previousOverrideRevision;
+        m_hasPickBeforeOverride = previousHasPick;
+        m_pickBeforeOverride = previousPick;
+        (void)RemoveDisplay();
+        m_isDisplayPending = !SetDisplayProjection();
+        if (m_isDisplayPending) return false;
+        // 投影恢复后再恢复拾取与对象选择；对象选择仅在仍属于当前显示代时可恢复。
+        if (previousState.isObjectPickingEnabled) (void)SetObjectPicking(true);
+        if (previousState.selectedObject && GetDataRevisionRefValid(previousState.selectionGeneration))
+            (void)SetObjectSelection({previousState.selectionGeneration, previousState.selectedObject,
+                previousState.isSelectionIsolated});
+        return true;
+    };
     if (!GetDataRevisionRefValid(revision)) {
         if (!m_displayOverride) return !m_isDisplayPending;
         m_displayOverride.reset();
         m_displayOverrideRevision = {};
         (void)RemoveDisplay();
-        m_isDisplayPending = !SetDisplayProjection();
-        // 回 active：恢复进入历史前由用户开启的对象拾取；对象选择按设计清空不恢复。
-        if (m_hasPickBeforeOverride && m_pickBeforeOverride && !m_isDisplayPending)
-            (void)SetObjectPicking(true);
-        m_hasPickBeforeOverride = false;
-        m_pickBeforeOverride = false;
-        return !m_isDisplayPending;
+        if (SetDisplayProjection()) {
+            m_isDisplayPending = false;
+            // 回 active 成功后才提交拾取恢复；对象选择按设计清空，不在此恢复。
+            if (m_hasPickBeforeOverride && m_pickBeforeOverride)
+                (void)SetObjectPicking(true);
+            m_hasPickBeforeOverride = false;
+            m_pickBeforeOverride = false;
+            return true;
+        }
+        (void)restorePrevious();
+        return false;
     }
     // 计算/预览在途或显示准备未收口时不切换；由调用方给用户 reason。
     if (!m_requests.empty() || m_isDisplayPending) return false;
@@ -1485,8 +1510,12 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
     // 只重建投影与覆盖层绑定；几何解码由 SpatialMeshCache 的异步队列按批完成，
     // 同一 generation 的缓存复用（见 SetDisplayProjection），重复切换不重建。
     (void)RemoveDisplay();
-    m_isDisplayPending = !SetDisplayProjection();
-    return !m_isDisplayPending;
+    if (SetDisplayProjection()) {
+        m_isDisplayPending = false;
+        return true;
+    }
+    (void)restorePrevious();
+    return false;
 }
 
 std::optional<std::uint64_t> SurfaceDeterminationHostFeature::Impl::GetSurfaceDisplayOrdinal(
@@ -2683,7 +2712,7 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
         std::make_shared<const SurfaceGenerationPayload>(stagedGeneration,
             SurfaceGenerationPayload::Statistics{result.acceptedPointCount, result.lowContrastPointCount,
                 result.rejectedPointCount, result.truncatedPointCount, result.nonManifoldObjectCount},result.prepared,std::move(prepared.display),std::move(prepared.displayError),
-                m_nextSurfaceOrdinal++), provenance});
+                g_surfaceOrdinalNext.fetch_add(1,std::memory_order_relaxed)), provenance});
     if (!isHistorical) transaction.bindings.push_back({ expected.name,
         expected.revision, true, expected.target, generationRef });
 
