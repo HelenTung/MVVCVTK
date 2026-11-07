@@ -20,6 +20,7 @@
 #include "Support/ResultReport.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/ObjectBrowser.h"
+#include "Support/SceneNodes.h"
 #include "Support/ProcessMeasurements.h"
 #include "Support/ParameterEditor.h"
 #include "Support/PrototypePage.h"
@@ -11779,6 +11780,49 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         note(QString("TREE_TITLE phase=active id=%1 text=%2 expected=%3 ordinal=%4")
             .arg(item?currentIds.value(0):QString(),text,expectedTitle).arg(activeOrdinal));
         expect("active-title",expectedTitle,text,activeOrdinal>0&&text==expectedTitle);
+    }
+    {
+        // 对象页签（sceneNodes）与场景树是不同树；active 标题必须同为“表面N”。
+        auto* surfacePanel=GetModule("Surface");
+        auto* sceneTree=surfacePanel?surfacePanel->findChild<QTreeWidget*>(QStringLiteral("sceneNodes")):nullptr;
+        QString text;
+        if(sceneTree){
+            std::function<QTreeWidgetItem*(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* item)->QTreeWidgetItem*{
+                if(!item)return nullptr;
+                if(item->data(0,Qt::UserRole).toJsonObject().value("id").toString()==QStringLiteral("surface:")+activeMesh)return item;
+                for(int index=0;index<item->childCount();++index)if(auto* hit=walk(item->child(index)))return hit;
+                return nullptr;
+            };
+            for(int index=0;index<sceneTree->topLevelItemCount();++index)
+                if(auto* hit=walk(sceneTree->topLevelItem(index))){text=hit->text(0);break;}
+        }
+        int activeOrdinal=0;
+        for(const auto value:state2.value("surfaceResults").toArray()){
+            const auto entry=value.toObject();
+            if(entry.value("generation").toString()==activeGeneration){activeOrdinal=entry.value("ordinal").toInt();break;}
+        }
+        const auto expected=QStringLiteral("表面%1").arg(activeOrdinal);
+        note(QString("OBJECT_TITLE phase=active text=%1 expected=%2 ordinal=%3").arg(text,expected).arg(activeOrdinal));
+        expect("object-title",expected,text,activeOrdinal>0&&text==expected);
+    }
+    {
+        // GetSceneNodes 纯函数：序号分支与无序号回退都要覆盖。
+        const auto titleOf=[](const QJsonArray& nodes,const QString& id){
+            for(const auto value:nodes){const auto node=value.toObject();
+                if(node["id"].toString()==id)return node["title"].toString();
+                for(const auto child:node["children"].toArray())
+                    if(child.toObject()["id"].toString()==id)return child.toObject()["title"].toString();
+            }
+            return QString();
+        };
+        QJsonObject synthetic{{"hasResult",true},{"hasMesh",true},{"mesh","synthetic:R6"},{"isOverlayVisible",true},
+            {"surfaceOrdinals",QJsonObject{{"synthetic:R6",7}}}};
+        const auto withOrdinal=titleOf(GetSceneNodes("Surface",synthetic,QJsonObject{},{}),QStringLiteral("surface:synthetic:R6"));
+        synthetic.remove("surfaceOrdinals");
+        const auto withoutOrdinal=titleOf(GetSceneNodes("Surface",synthetic,QJsonObject{},{}),QStringLiteral("surface:synthetic:R6"));
+        note(QString("SCENENODES synthetic ordinal=%1 fallback=%2").arg(withOrdinal,withoutOrdinal));
+        expect("scenenodes-ordinal",QStringLiteral("表面7"),withOrdinal,withOrdinal==QStringLiteral("表面7"));
+        expect("scenenodes-fallback",QStringLiteral("表面网格"),withoutOrdinal,withoutOrdinal==QStringLiteral("表面网格"));
     }
     shot("active-restored");
     // 显示证据：用户要求历史表面必须真实显示；截图相同即判失败，不得用测试镜像冒充 PASS。
