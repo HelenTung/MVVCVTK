@@ -11784,7 +11784,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     {
         // 对象页签（sceneNodes）与场景树是不同树；active 标题必须同为“表面N”。
         auto* surfacePanel=GetModule("Surface");
-        auto* sceneTree=surfacePanel?surfacePanel->findChild<QTreeWidget*>(QStringLiteral("sceneNodes")):nullptr;
+        auto* sceneTree=(surfacePanel&&surfacePanel->GetBrowser())?surfacePanel->GetBrowser()->findChild<QTreeWidget*>(QStringLiteral("sceneNodes")):nullptr;
         QString text;
         {
             // 诊断：列出 sceneNodes 实际 id/text，先确认取数正确再断言。
