@@ -23,6 +23,20 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
 {
     const auto catalog = session.GetDataCatalog();
     if (!catalog) return {};
+    // I-04：先收集产品序号，并把 generation 序号映射到它的 mesh 节点（场景树只展示 surface-mesh）。
+    QHash<QString,qint64> generationOrdinals, meshOrdinals;
+    if(getSurfaceOrdinal){
+        for (const auto& data : catalog->data) {
+            const auto ref = GetRefText(data.revision);
+            const auto ordinal = getSurfaceOrdinal(ref);
+            if (!ordinal) continue;
+            generationOrdinals.insert(ref, static_cast<qint64>(*ordinal));
+            for (const auto& input : data.inputs) {
+                if (input.role != "mesh") continue;
+                meshOrdinals.insert(GetRefText(input.source), static_cast<qint64>(*ordinal));
+            }
+        }
+    }
     QJsonArray nodes;
     for (const auto& data : catalog->data) {
         const auto ref = GetRefText(data.revision);
@@ -35,10 +49,9 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
             {"operation", data.provenance ? QString::fromStdString(data.provenance->operationId) : QString()},
             {"isRetained", getResultRetained && getResultRetained(data.revision)},
             {"isVolume", data.type == DataTypes::imageGrid3D}, {"order", QString::number(m_catalogOrder.at(ref))}};
-        // I-04：产品序号随图节点下发，树标题统一显示“表面N”。
-        if(getSurfaceOrdinal){
-            if(const auto ordinal=getSurfaceOrdinal(ref))node["surfaceOrdinal"]=static_cast<qint64>(*ordinal);
-        }
+        // I-04：产品序号随图节点下发；mesh 节点用所属 generation 的序号。
+        if(generationOrdinals.contains(ref)) node["surfaceOrdinal"]=generationOrdinals.value(ref);
+        else if(meshOrdinals.contains(ref)) node["surfaceOrdinal"]=meshOrdinals.value(ref);
         nodes.append(node);
     }
     return {{"commitId", QString::number(catalog->commitId)}, {"nodes", nodes}};
