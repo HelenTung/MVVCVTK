@@ -11765,6 +11765,21 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         note(QString("DISPLAY_MESH phase=active meshes=%1").arg(meshes.join('|')));
         expect("displayed-mesh-active",activeMesh,meshes.join('|'),meshes.contains(activeMesh));
     }
+    {
+        // active 节点标题同样必须精确“表面N”，N 取产品序号；避免只验历史标题的 oracle 缺口。
+        QTreeWidgetItem* item=nullptr;
+        for(const auto& id:currentIds)if((item=findTreeItem(id)))break;
+        const auto text=item?item->text(0):QString();
+        int activeOrdinal=0;
+        for(const auto value:state2.value("surfaceResults").toArray()){
+            const auto entry=value.toObject();
+            if(entry.value("generation").toString()==activeGeneration){activeOrdinal=entry.value("ordinal").toInt();break;}
+        }
+        const auto expectedTitle=QStringLiteral("表面%1").arg(activeOrdinal);
+        note(QString("TREE_TITLE phase=active id=%1 text=%2 expected=%3 ordinal=%4")
+            .arg(item?currentIds.value(0):QString(),text,expectedTitle).arg(activeOrdinal));
+        expect("active-title",expectedTitle,text,activeOrdinal>0&&text==expectedTitle);
+    }
     shot("active-restored");
     // 显示证据：用户要求历史表面必须真实显示；截图相同即判失败，不得用测试镜像冒充 PASS。
     {
