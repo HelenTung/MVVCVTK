@@ -17,6 +17,7 @@
 #include <vtkWeakPointer.h>
 #include <functional>
 #include <array>
+#include <set>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -54,8 +55,12 @@ public:
     SpatialMeshView& operator=(SpatialMeshView&&)=delete;
     vtkActor* GetActor() const noexcept {return m_actor;}
     vtkCompositePolyDataMapper* GetMapper() const noexcept {return m_mapper;}
-    // detach/Stop 前显式取消本视图持有的显示缓存读票据（不影响正常运行期缓存复用）。
-    void ClearCache(){if(m_cache)m_cache->Clear();}
+    // detach/Stop 前收集本视图与 selection 持有的显示缓存（去重/清理由调用方统一处理）。
+    void CollectCaches(std::set<SpatialMeshCache*>& out) const
+    {
+        if(m_selection)m_selection->CollectCaches(out);
+        if(m_cache)out.insert(m_cache.get());
+    }
     Progress GetProgress() const
     {
         auto progress=m_progress;

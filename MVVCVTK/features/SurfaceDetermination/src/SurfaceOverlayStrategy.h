@@ -8,6 +8,7 @@
 #include <vtkWeakPointer.h>
 
 #include <array>
+#include <set>
 
 class vtkActor;
 class vtkCutter;
@@ -26,7 +27,7 @@ public:
     void SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,
         std::size_t capacity,std::function<void()> requestFrame);
     FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
-    void ClearDisplayCache(){m_stream.ClearCache();}
+    void CollectDisplayCaches(std::set<FeatureInternal::SpatialMeshCache*>& out) const {m_stream.CollectCaches(out);}
     // 图层显隐只切换 actor 可见性，不重建 5.8M 点叠加。
     void SetLayerVisible(bool isVisible) {
         m_isLayerVisible = isVisible;
@@ -70,7 +71,7 @@ public:
     void SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,
         std::size_t capacity,std::function<void()> requestFrame);
     FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
-    void ClearDisplayCache(){m_stream.ClearCache();}
+    void CollectDisplayCaches(std::set<FeatureInternal::SpatialMeshCache*>& out) const {m_stream.CollectCaches(out);}
     void SetLayerVisible(bool isVisible) {
         m_isLayerVisible = isVisible;
         if (m_actor) m_actor->SetVisibility(isVisible ? 1 : 0);

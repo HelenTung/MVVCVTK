@@ -487,22 +487,20 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
 
 void SurfaceDeterminationHostFeature::Impl::ClearDisplayCaches()
 {
-    // 去重后清所有仍被引用到的显示缓存：map 内、m_displayData（preview/非 map 路径）、
-    // 以及仍挂在 m_bindings/m_objectBindings 上的 overlay 持有的 object/preview 缓存。
+    // detach/Stop 前统一收集所有仍被引用到的显示缓存（map/current/preview/object/bindings，
+    // 含 slice selection 的独立高优先级 cache），按指针去重后 Clear()，再清成员引用。
     std::set<FeatureInternal::SpatialMeshCache*> seen;
-    const auto clearCache=[&](const std::shared_ptr<FeatureInternal::SpatialMeshCache>& cache){
-        if(cache&&seen.insert(cache.get()).second)cache->Clear();
-    };
-    for(auto& item:m_displayCaches)clearCache(item.second);
-    clearCache(m_displayData);
-    const auto clearBindings=[&](const std::vector<OverlayBinding>& bindings){
+    for(auto& item:m_displayCaches)if(item.second)seen.insert(item.second.get());
+    if(m_displayData)seen.insert(m_displayData.get());
+    const auto collectBindings=[&](const std::vector<OverlayBinding>& bindings){
         for(const auto& binding:bindings){
-            if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))mesh->ClearDisplayCache();
-            else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))slice->ClearDisplayCache();
+            if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))mesh->CollectDisplayCaches(seen);
+            else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))slice->CollectDisplayCaches(seen);
         }
     };
-    clearBindings(m_bindings);
-    clearBindings(m_objectBindings);
+    collectBindings(m_bindings);
+    collectBindings(m_objectBindings);
+    for(auto* cache:seen)cache->Clear();
     m_displayCaches.clear();
     m_displayCacheOrder.clear();
     m_displayOverride.reset();
