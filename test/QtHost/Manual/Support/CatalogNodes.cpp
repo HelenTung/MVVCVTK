@@ -327,9 +327,13 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         const auto meshOrdinal=s["surfaceOrdinals"].toObject().value(meshRef).toInt();
         const auto surfaceTitle=meshOrdinal>0?QStringLiteral("表面%1").arg(meshOrdinal)
             :(s["hasPreview"].toBool()?"保留的正式表面":"正式表面网格");
-        children.append(Node("surface:" + meshRef, surfaceTitle, !s["isFormalCurrent"].toBool() ? "旧来源的正式网格" : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
+        QJsonObject surfaceNode=Node("surface:" + meshRef, surfaceTitle,
+            !s["isFormalCurrent"].toBool() ? "旧来源的正式网格"
+                : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
             {"SurfaceProperties", "SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart", "UnloadResult"},
-            {{"UnloadResult", QJsonObject{{"graphRevision", Ref(s["mesh"])}, {"isResult", true}, {"resultKind", "surface"}}}}));
+            {{"UnloadResult", QJsonObject{{"graphRevision", Ref(s["mesh"])}, {"isResult", true}, {"resultKind", "surface"}}}});
+        if(meshOrdinal>0)surfaceNode["surfaceOrdinal"]=meshOrdinal;
+        children.append(surfaceNode);
     }
     if (module == "Surface" && s["hasIso"].toBool()) children.append(Node("surface-iso", "材料阈值 · " + QString::number(s["isoEstimate"].toObject()["iso"].toDouble()), "当前结果", {"GlobalAutomatic", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"},
         {{"GlobalAutomatic", QJsonObject{{"initialIsoValue", s["isoEstimate"].toObject()["iso"]},
