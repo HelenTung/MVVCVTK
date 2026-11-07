@@ -54,6 +54,8 @@ public:
     SpatialMeshView& operator=(SpatialMeshView&&)=delete;
     vtkActor* GetActor() const noexcept {return m_actor;}
     vtkCompositePolyDataMapper* GetMapper() const noexcept {return m_mapper;}
+    // detach/Stop 前显式取消本视图持有的显示缓存读票据（不影响正常运行期缓存复用）。
+    void ClearCache(){if(m_cache)m_cache->Clear();}
     Progress GetProgress() const
     {
         auto progress=m_progress;

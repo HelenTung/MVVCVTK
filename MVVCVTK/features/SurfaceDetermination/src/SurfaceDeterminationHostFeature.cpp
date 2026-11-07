@@ -37,6 +37,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -486,7 +487,22 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
 
 void SurfaceDeterminationHostFeature::Impl::ClearDisplayCaches()
 {
-    for(auto& item:m_displayCaches)if(item.second)item.second->Clear();
+    // 去重后清所有仍被引用到的显示缓存：map 内、m_displayData（preview/非 map 路径）、
+    // 以及仍挂在 m_bindings/m_objectBindings 上的 overlay 持有的 object/preview 缓存。
+    std::set<FeatureInternal::SpatialMeshCache*> seen;
+    const auto clearCache=[&](const std::shared_ptr<FeatureInternal::SpatialMeshCache>& cache){
+        if(cache&&seen.insert(cache.get()).second)cache->Clear();
+    };
+    for(auto& item:m_displayCaches)clearCache(item.second);
+    clearCache(m_displayData);
+    const auto clearBindings=[&](const std::vector<OverlayBinding>& bindings){
+        for(const auto& binding:bindings){
+            if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))mesh->ClearDisplayCache();
+            else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))slice->ClearDisplayCache();
+        }
+    };
+    clearBindings(m_bindings);
+    clearBindings(m_objectBindings);
     m_displayCaches.clear();
     m_displayCacheOrder.clear();
     m_displayOverride.reset();
