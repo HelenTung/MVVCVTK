@@ -11517,10 +11517,22 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     if(!page || !page->GetActions().contains("GlobalAutomatic")){
         note("RESULT status=fail reason=no-surface");flush();return false;
     }
+    // combo/label 属于 PrototypePage（pageById），不是 ModulePanel；必须在页面对象上查找。
+    auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
+    if(!pageWidget){note("RESULT status=fail reason=no-page-widget");flush();return false;}
     ShowPage(QStringLiteral("display"));pump(600);
     ShowPage(QStringLiteral("surface"));pump(900);
-    auto* combo=page->findChild<QComboBox*>(QStringLiteral("surface-result"));
-    if(!combo){note("RESULT status=fail reason=no-combo");flush();return false;}
+    QComboBox* combo=nullptr;
+    {
+        // 不把首次 no-combo 直接当失败：有界等待页面控件创建/刷新完成。
+        QElapsedTimer comboWait;comboWait.start();
+        while(comboWait.elapsed()<5000){
+            combo=pageWidget->findChild<QComboBox*>(QStringLiteral("surface-result"));
+            if(combo)break;
+            pump(100);page->Observe(false);
+        }
+    }
+    if(!combo){note("RESULT status=fail reason=no-combo-after-wait");flush();return false;}
     const auto runFormal=[&](const QString& tag,const QString& previousMesh){
         const int countBefore=static_cast<int>(page->GetObservedState().value("surfaceResults").toArray().size());
         page->SendAction("GlobalAutomatic",page->GetActionParameters("GlobalAutomatic"));
@@ -11598,13 +11610,11 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         return QStringList{widget->isEnabled()?QStringLiteral("enabled"):QStringLiteral("disabled"),widget->toolTip()};
     };
     const auto labelText=[&]{
-        auto* label=page->findChild<QLabel*>(QStringLiteral("surface-result-state"));
+        auto* label=pageWidget->findChild<QLabel*>(QStringLiteral("surface-result-state"));
         return label?label->text():QStringLiteral("<missing>");
     };
     const auto historyGeneration=combo->itemData(0).toString();
     const auto currentGeneration=combo->itemData(1).toString();
-    auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
-    if(!pageWidget){note("RESULT status=fail reason=no-page-widget");flush();return false;}
     const auto savedSource=pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"));
     const auto savedComponents=pageWidget->GetModesCheckedValue(QStringLiteral("surface-components"));
     note(QString("SAVED source=%1 components=%2 activeGeneration=%3 activeMesh=%4")
