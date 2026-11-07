@@ -42,6 +42,9 @@ public:
     VolumeQuality GetQuality() const noexcept;
     Profile GetProfile() const noexcept;
     Profile GetProfile(VolumeQuality quality) const noexcept;
+    // 首帧预览档：按给定降采样比例生成 Low 采样参数的 Profile，
+    // 只替换输出尺寸与比例；仅用于首帧分段提交，不改变质量挡本身。
+    Profile GetPreviewProfile(double dimensionRatio) const noexcept;
     double GetTargetRatio() const noexcept;
 
 private:

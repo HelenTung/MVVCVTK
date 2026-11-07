@@ -110,6 +110,23 @@ VolumeLodController::Profile VolumeLodController::GetProfile(
     return index ? m_profiles[*index] : Profile{};
 }
 
+VolumeLodController::Profile VolumeLodController::GetPreviewProfile(
+    const double dimensionRatio) const noexcept
+{
+    // 首帧预览沿用 Low 的采样参数，只把输出尺寸换成更低的降采样档。
+    Profile profile = GetProfile(VolumeQuality::Low);
+    if (!std::isfinite(dimensionRatio)
+        || dimensionRatio <= 0.0 || dimensionRatio >= 1.0) {
+        return profile;
+    }
+    const auto dimensions = GetScaledDimensions(
+        m_source.dimensions, dimensionRatio);
+    if (!dimensions) return profile;
+    profile.outputDimensions = *dimensions;
+    profile.dimensionRatio = dimensionRatio;
+    return profile;
+}
+
 double VolumeLodController::GetTargetRatio() const noexcept
 {
     return GetProfile().dimensionRatio;

@@ -8,6 +8,7 @@
 
 #include <QApplication>
 #include <QAbstractButton>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -1466,5 +1467,175 @@ void RunLongBench(TestWindow& window, const QString& outputDir, int dragSeconds,
     RunLongScenario(context, "long-hover-3d", "Volume", Qt::NoButton, dragSeconds, false, context.view);
     RunLongScenario(context, "long-hover-slice", "Volume", Qt::NoButton, dragSeconds, false, slice);
     context.Note("LONG BENCH DONE");
+}
+
+void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, const QString& mode,
+    const QString& bRaw, const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType)
+{
+    QDir().mkpath(outputDir);
+    QFile log(QDir(outputDir).filePath("upgrade-teardown-timing.log"));
+    if (!log.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    QTextStream out(&log);
+    out.setCodec("UTF-8");
+    const auto note = [&](const QString& text) {
+        out << QDateTime::currentDateTime().toString("HH:mm:ss.zzz") << ' ' << text << '\n';
+        out.flush();
+        std::cout << text.toStdString() << '\n';
+    };
+    const auto qualityName = [](HostVolumeQuality quality) {
+        switch (quality) {
+        case HostVolumeQuality::Auto: return QStringLiteral("Auto");
+        case HostVolumeQuality::Low: return QStringLiteral("Low");
+        case HostVolumeQuality::High: return QStringLiteral("High");
+        case HostVolumeQuality::XHigh: return QStringLiteral("XHigh");
+        case HostVolumeQuality::Ultra: return QStringLiteral("Ultra");
+        }
+        return QStringLiteral("?");
+    };
+    const auto refText = [](const DataRevisionRef& ref) {
+        QString hex;
+        for (const auto byte : ref.entityId.bytes)
+            hex += QString("%1").arg(static_cast<int>(byte), 2, 16, QChar('0'));
+        return hex + ":" + QString::number(ref.generation);
+    };
+    const auto session = window.GetSession();
+    const auto viewState = [&] {
+        return session ? session->GetRenderViewState({ "primary-3d" })
+                       : std::optional<HostRenderViewState>{};
+    };
+    const auto stateLine = [&](const QString& tag, const std::optional<HostRenderViewState>& state) {
+        note(QString("%1 applied=%2 dataRev=%3 bindingRev=%4")
+            .arg(tag)
+            .arg(state ? qualityName(state->volumeQuality) : QStringLiteral("none"))
+            .arg(state ? refText(state->dataRevision) : QStringLiteral("-"))
+            .arg(state ? QString::number(state->bindingRevision) : QStringLiteral("-")));
+    };
+    QElapsedTimer total;
+    total.start();
+    const auto pid = QCoreApplication::applicationPid();
+    note(QString("START pid=%1 mode=%2 dir=%3").arg(pid).arg(mode, outputDir));
+    if (!WaitUntil([&] { return window.GetIsReady(); }, 120000)) {
+        note("FAIL not-ready");
+        return;
+    }
+    auto* viewPanel = window.GetModule("View");
+    if (!viewPanel) {
+        note("FAIL view-panel-missing");
+        return;
+    }
+    if (!window.HasActiveData()) {
+        note("FAIL no-data");
+        return;
+    }
+    const auto renderBaseline = window.GetRenderCount();
+    const auto updateBaseline = window.GetUpdateCount();
+    note(QString("BASELINE render=%1 update=%2").arg(renderBaseline).arg(updateBaseline));
+    stateLine("BASELINE_STATE", viewState());
+
+    // 真实体渲染 + High：触发 Plan3 首帧预览。
+    ActionState setAction;
+    const bool setOk = SendAction(viewPanel, "Set",
+        QJsonObject{ { "viewId", "primary-3d" }, { "mode", "Volume" }, { "qualityVolume", "High" } },
+        setAction, 120000);
+    note(QString("SET status=%1 ms=%2 ok=%3").arg(setAction.status).arg(setAction.elapsedMs).arg(setOk ? 1 : 0));
+    if (!setOk) return;
+
+    // 等 render 前取 update 基线；若 render 已在 SendAction 内发生，直接以当前
+    // updateCount 作为提交观测（避免第二次等待永远等不到新 update 的误红）。
+    const auto renderAfterAction = window.GetRenderCount();
+    const auto updateBeforeRender = window.GetUpdateCount();
+    const bool isRenderDuringAction = renderAfterAction > renderBaseline;
+    if (isRenderDuringAction) {
+        note(QString("FIRST_FRAME branch=render-during-action render=%1 render_delta=%2 update=%3 update_delta_since_set=%4")
+            .arg(renderAfterAction).arg(renderAfterAction - renderBaseline)
+            .arg(updateBeforeRender).arg(updateBeforeRender - updateBaseline));
+    }
+    else {
+        if (!WaitUntil([&] { return window.GetRenderCount() > renderBaseline; }, 120000)) {
+            note("FAIL first-render-timeout");
+            return;
+        }
+        const auto updateAtRenderObserved = window.GetUpdateCount();
+        note(QString("FIRST_FRAME branch=render-after-action render=%1 render_delta=%2 update=%3 update_delta_since_set=%4")
+            .arg(window.GetRenderCount()).arg(window.GetRenderCount() - renderBaseline)
+            .arg(updateAtRenderObserved).arg(updateAtRenderObserved - updateBeforeRender));
+    }
+    stateLine("FIRST_FRAME_STATE", viewState());
+
+    // 渲染后 pump 自己排队的一次 owner update：必须观察到 updateCount 真实增长。
+    // render 已出 != 渲染后排队 update 已处理；两个分支统一等待，render-during-action
+    // 也不例外。口径：事件顺序代理，不是产品内部 Preparing 的观测。
+    const bool isCommitConfirmed = WaitUntil(
+        [&] { return window.GetUpdateCount() > updateBeforeRender; }, 30000);
+    const auto updateAfterCommit = window.GetUpdateCount();
+    const auto windowScope = isCommitConfirmed
+        ? QStringLiteral("commit-confirmed-event-order")
+        : QStringLiteral("commit-unconfirmed");
+    if (isCommitConfirmed) {
+        note(QString("UPGRADE_COMMIT_ORDER branch=%1 update=%2 update_delta_since_set=%3 WINDOW=event-order-proxy")
+            .arg(isRenderDuringAction ? QStringLiteral("render-during-action") : QStringLiteral("post-render-update"))
+            .arg(updateAfterCommit).arg(updateAfterCommit - updateBaseline));
+    }
+    else {
+        // 未确认提交：不按“已到升级窗口”继续；保留 close 但 scope 单列。
+        note(QString("INCONCLUSIVE commit-unconfirmed branch=%1 render=%2 update=%3 update_delta_since_set=%4 WINDOW=commit-unconfirmed")
+            .arg(isRenderDuringAction ? QStringLiteral("render-during-action") : QStringLiteral("post-render-update"))
+            .arg(window.GetRenderCount()).arg(updateAfterCommit).arg(updateAfterCommit - updateBaseline));
+    }
+    stateLine(QStringLiteral("COMMIT_OBSERVATION_STATE window_scope=%1").arg(windowScope), viewState());
+
+    QElapsedTimer switchClock;
+    if (mode == QStringLiteral("switch-close")) {
+        if (bRaw.isEmpty()) {
+            note("FAIL switch-close-without-b-raw");
+            return;
+        }
+        const auto loadBefore = session ? session->GetStateSnapshot() : std::nullopt;
+        note(QString("SWITCH_BEFORE load_status=%1 requested=%2 accepted=%3 active=%4 activeBinding=%5")
+            .arg(loadBefore ? static_cast<int>(loadBefore->load.status) : -1)
+            .arg(loadBefore ? refText(loadBefore->load.requestedRevision) : QStringLiteral("missing"))
+            .arg(loadBefore ? refText(loadBefore->load.acceptedRevision) : QStringLiteral("missing"))
+            .arg(loadBefore ? refText(loadBefore->load.activeRevision) : QStringLiteral("missing"))
+            .arg(loadBefore ? QString::number(loadBefore->load.activeBindingRevision) : QStringLiteral("missing")));
+        switchClock.start();
+        window.OpenRaw(bRaw, bDims, bSpacing, QJsonArray{}, QJsonArray{}, bType);
+        // 必须等 Host 实际接纳/激活 B Load（DataLoadState::Active 且修订相对切换前变化）；
+        // OpenRaw 返回只代表请求已发，不代表 Host 接纳。有界 120 s，超时仍 close 但按实际 scope 记录。
+        const auto isSwitchAccepted = [&] {
+            const auto snapshot = session ? session->GetStateSnapshot() : std::nullopt;
+            if (!snapshot) return false;
+            if (snapshot->load.status != DataLoadStatus::Active) return false;
+            if (!loadBefore) return true;
+            return !(snapshot->load.activeRevision == loadBefore->load.activeRevision)
+                || !(snapshot->load.requestedRevision == loadBefore->load.requestedRevision)
+                || !(snapshot->load.acceptedRevision == loadBefore->load.acceptedRevision)
+                || snapshot->load.status != loadBefore->load.status;
+        };
+        const bool switchAccepted = WaitUntil(isSwitchAccepted, 120000);
+        const auto loadAfter = session ? session->GetStateSnapshot() : std::nullopt;
+        const auto switchScope = switchAccepted
+            ? QStringLiteral("switch-accepted-then-close")
+            : QStringLiteral("switch-not-accepted-then-close");
+        note(QString("SWITCH_REQUEST raw=%1 switch_ms=%2 switch_accepted=%3 load_status_before=%4 load_status_after=%5 accepted=%6 active=%7 graph_commit=%8 session_gen=%9 scope=%10 window_scope=%11")
+            .arg(bRaw).arg(switchClock.elapsed()).arg(switchAccepted ? 1 : 0)
+            .arg(loadBefore ? static_cast<int>(loadBefore->load.status) : -1)
+            .arg(loadAfter ? static_cast<int>(loadAfter->load.status) : -1)
+            .arg(loadAfter ? refText(loadAfter->load.acceptedRevision) : QStringLiteral("missing"))
+            .arg(loadAfter ? refText(loadAfter->load.activeRevision) : QStringLiteral("missing"))
+            .arg(loadAfter ? QString::number(loadAfter->graphCommitId) : QStringLiteral("missing"))
+            .arg(loadAfter ? QString::number(loadAfter->sessionGeneration) : QStringLiteral("missing"))
+            .arg(switchScope).arg(windowScope));
+    }
+    QElapsedTimer closeClock;
+    closeClock.start();
+    window.close();
+    note(QString("CLOSE_REQUEST close_ms=%1 window_scope=%2").arg(closeClock.elapsed()).arg(windowScope));
+    if (session) {
+        const bool stopped = WaitUntil([&] { return session->GetIsStopped(); }, 5000);
+        note(QString("STOP stopped=%1 stopState=%2 close_ms=%3")
+            .arg(stopped ? 1 : 0).arg(static_cast<int>(session->GetStopState())).arg(closeClock.elapsed()));
+    }
+    note(QString("END total_ms=%1 pid=%2").arg(total.elapsed()).arg(pid));
+    QCoreApplication::quit();
 }
 }
