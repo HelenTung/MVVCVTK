@@ -16042,8 +16042,7 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
             pageWidget->setProperty("surfaceTreePendingNode",QString());
         }
         std::cout<<"SURFACE_SELECT_RESULT status=Blocked node="<<nodeId.toStdString()
-                 <<" ref="<<ref.toStdString()<<" result={\"reason\":\""<<reason.toStdString()<<"\"}"<<'
-';
+                 <<" ref="<<ref.toStdString()<<" result={\"reason\":\""<<reason.toStdString()<<"\"}"<<'\n';
         return false;
     };
     if(state.value("isBusy").toBool())return blocked(QStringLiteral("表面计算进行中，暂不能切换历史表面"));
@@ -16112,15 +16111,13 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
     }
     std::cout<<"SURFACE_SELECT_SEND node="<<nodeId.toStdString()<<" ref="<<ref.toStdString()
              <<" generation="<<generation.toStdString()<<" source=tree"
-             <<" active="<<(generation==active?1:0)<<'
-';
+             <<" active="<<(generation==active?1:0)<<'\n';
     QPointer<TestWindow> owner(this);
     try {
         surface->SendAction("SelectSurfaceResult",{{"generation",generation}},
             [owner,node=nodeId](const QString& status,const QJsonObject& result){
                 std::cout<<"SURFACE_SELECT_RESULT status="<<status.toStdString()
-                         <<" result="<<QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString()<<'
-';
+                         <<" result="<<QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString()<<'\n';
                 if(!owner)return;
                 auto* page=dynamic_cast<PrototypePage*>(owner->GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
                 if(status=="Observed"||status=="Succeeded"){
@@ -16134,8 +16131,7 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
         m_lastSurfaceTreeSelection.clear();
         if(pageWidget)pageWidget->setProperty("surfaceTreePendingNode",QString());
         std::cout<<"SURFACE_SELECT_RESULT status=InvalidInput result={\"message\":\""
-                 <<QString::fromUtf8(error.what()).toStdString()<<"\"}"<<'
-';
+                 <<QString::fromUtf8(error.what()).toStdString()<<"\"}"<<'\n';
         return false;
     }
     return true;
