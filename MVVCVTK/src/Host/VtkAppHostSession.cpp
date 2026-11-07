@@ -29,6 +29,7 @@
 #include <list>
 #include <limits>
 #include <cmath>
+#include <chrono>
 #include <memory>
 #include <map>
 #include <set>
@@ -1229,6 +1230,16 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         }
         if(inputRegistry)if(const auto c=inputRegistry->GetController())InteractionControllerAccess::Stop(*c);
         if (!renderViews.SetDataTasksStopping()) {
+            stopState = HostStopState::StopPending;
+            return false;
+        }
+        // Feature 退休需要数据租约已释放，而 render lane 的已派发请求仍持有
+        // 输入租约；因此在退休前先停 render lane。固定 2 s 与 StopLease 的
+        // 停止相同，端到端为两段固定上限，不使用与数据量相关的等待。
+        const auto taskDeadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(2);
+        if (!renderViews.StopRenderTasks(taskDeadline)) {
+            SendDiagnostic("[Host] Stop pending at render tasks.");
             stopState = HostStopState::StopPending;
             return false;
         }

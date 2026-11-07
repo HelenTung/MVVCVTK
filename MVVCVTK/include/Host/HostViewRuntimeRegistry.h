@@ -7,6 +7,7 @@
 #include "Interaction/NavigationBindings.h"
 
 #include <array>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <functional>
@@ -162,6 +163,9 @@ public:
     std::shared_ptr<AppTaskExecutor> GetTaskExecutor() const;
     // Feature 已清理全部借用对象后，由 owner thread 失效本轮 view lease。
     bool SetDataTasksStopping();
+    // Feature 退休前停止 render/data 任务 lane，释放 lane 请求持有的输入租约。
+    // 不要求 featureViews 为空；仍校验 owner thread、frame busy 与固定 deadline。
+    bool StopRenderTasks(std::chrono::steady_clock::time_point deadline);
     bool StopLease();
 
     bool SetInitialVisibility() const;

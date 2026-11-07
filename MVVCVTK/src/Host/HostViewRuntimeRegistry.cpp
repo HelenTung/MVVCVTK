@@ -131,6 +131,7 @@ public:
     bool StartStandaloneView() const;
     std::shared_ptr<AppTaskExecutor> GetTaskExecutor() const;
     bool SetDataTasksStopping();
+    bool StopRenderTasks(std::chrono::steady_clock::time_point deadline);
     bool StopLease();
     bool StopRoutes();
     bool SetInitialVisibility() const;
@@ -2011,6 +2012,42 @@ bool HostViewRuntimeRegistry::Impl::SetDataTasksStopping()
     return data->SetDataCommit(std::move(transaction)).status==DataCommitStatus::Succeeded;
 }
 
+bool HostViewRuntimeRegistry::Impl::StopRenderTasks(
+    const std::chrono::steady_clock::time_point deadline)
+{
+    if (m_lease && !m_lease->GetIsOwnerThread()) return false;
+    if (m_frameRuntime->GetIsBusy()) return false;
+    if (!m_lease) return true;
+
+    // 与 StopLease 的停止相同序：所有 lane 先同时收到取消，再与共享
+    // resources 共用同一个绝对 deadline。差异只在于不要求 Feature 已
+    // 退休，使 Feature 退休检查前 render lane 请求（含输入租约）先释放。
+    bool areTasksStopping = !m_renderServices
+        || !m_renderServices->resources
+        || m_renderServices->resources->StartStop();
+    for (auto& view : m_views) {
+        areTasksStopping = view.taskControl
+            && view.taskControl->SetTaskStopping()
+            && areTasksStopping;
+    }
+    if (!areTasksStopping) return false;
+    bool areTasksStopped = true;
+    for (auto& view : m_views) {
+        areTasksStopped = view.taskControl->StopTasks(
+            deadline) && areTasksStopped;
+    }
+    if (m_renderServices && m_renderServices->resources) {
+        areTasksStopped = m_renderServices->resources->Stop(
+            deadline) && areTasksStopped;
+    }
+    if (!areTasksStopped) return false;
+
+    // StopTasks 已把未派发 completion 降级为取消终态；Feature 退休前
+    // 完成一次 owner-thread drain，避免 completion 继续持有输入。
+    SendFrameCompletions();
+    return true;
+}
+
 bool HostViewRuntimeRegistry::Impl::StopLease()
 {
     if (m_lease && !m_lease->GetIsOwnerThread()) return false;
@@ -2464,6 +2501,12 @@ HostViewRuntimeRegistry::GetTaskExecutor() const
 bool HostViewRuntimeRegistry::SetDataTasksStopping()
 {
     return m_impl && m_impl->SetDataTasksStopping();
+}
+
+bool HostViewRuntimeRegistry::StopRenderTasks(
+    const std::chrono::steady_clock::time_point deadline)
+{
+    return m_impl && m_impl->StopRenderTasks(deadline);
 }
 
 bool HostViewRuntimeRegistry::StopLease()
