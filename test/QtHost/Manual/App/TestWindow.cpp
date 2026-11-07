@@ -1350,10 +1350,12 @@ void TestWindow::BuildSceneDock()
         m_syncingTreeSelection=false;
         // I-16：用户单击表面树节点切换读取目标（surface:<mesh> 当前 / published:<ref> 历史或当前）。
         // 12-04 规则：单击只切显示/读取目标，勾选才激活；此处不调用 SendRequest。
-        if(primaryAllowed && !context.primaryId.isEmpty()
-            && context.primaryId!=m_lastSurfaceTreeSelection){
-            m_lastSurfaceTreeSelection=context.primaryId;
-            ActivateSurfaceTreeSelection(context.primaryId,context.primaryRef);
+        if(primaryAllowed && !context.primaryId.isEmpty()){
+            auto* surfacePage=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
+            const auto pending=surfacePage?surfacePage->property("surfaceTreePendingNode").toString():QString();
+            // 只有同一节点已成功或仍在途时才跳过；blocked 由激活函数清空，便于重试。
+            if(context.primaryId!=m_lastSurfaceTreeSelection && context.primaryId!=pending)
+                (void)ActivateSurfaceTreeSelection(context.primaryId,context.primaryRef);
         }
     };
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
@@ -11624,9 +11626,13 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
             tree->scrollToItem(item);pump(200);
             const auto rect=tree->visualItemRect(item);
             if(!rect.isValid()||rect.isEmpty()){note(QString("TREE_CLICK part=%1 id=%2 rect=invalid").arg(part,id));continue;}
-            QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
+            // 明确避开左侧勾选框：点击行内文字区（左偏移 28px）。
+            const auto clickPos=QPoint(rect.left()+std::min(rect.width()-2,28),rect.center().y());
+            QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,clickPos);
             pump(300);
-            note(QString("TREE_CLICK part=%1 id=%2 text=%3").arg(part,id).arg(item->text(0)));
+            const auto ref=id.mid(id.indexOf(':')+1);
+            note(QString("TREE_CLICK part=%1 id=%2 ref=%3 source=workbenchObjects x=%4 text=%5")
+                .arg(part,id,ref).arg(clickPos.x()-rect.left()).arg(item->text(0)));
             return true;
         }
         note(QString("TREE_CLICK part=%1 found=0 ids=%2").arg(part,ids.join('|')));
@@ -11672,8 +11678,6 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     }
     expect("history-generation",historyGeneration,histState.value("selectedGeneration").toString(),
         histState.value("selectedGeneration").toString()==historyGeneration);
-    expect("displayed-mirror",historyGeneration,pageWidget->property("surfaceDisplayedGeneration").toString(),
-        pageWidget->property("surfaceDisplayedGeneration").toString()==historyGeneration);
     expect("active-unchanged",activeGeneration,histState.value("activeGeneration").toString(),
         histState.value("activeGeneration").toString()==activeGeneration);
     expect("active-mesh-unchanged",activeMesh,histState.value("mesh").toString(),
@@ -11698,8 +11702,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     expect("restored-active-mesh",activeMesh,restoredState.value("mesh").toString(),
         restoredState.value("mesh").toString()==activeMesh);
     shot("active-restored");
-    // 产品显示代接口待 L3 授权：本轮只验证读取目标/只读态，画面切换与像素差异记 GAP。
-    note("GAP residual=display-switch reason=L3-8-pending product-set-displayed-generation");
+    // 显示证据：用户要求历史表面必须真实显示；截图相同即判失败，不得用测试镜像冒充 PASS。
     {
         const auto fileHash=[](const QString& path){
             QFile file(path);if(!file.open(QIODevice::ReadOnly))return QString();
@@ -11711,7 +11714,9 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         const auto hashHistory=fileHash(dir.filePath("history-selected.png"));
         note(QString("DISPLAY_DIFF active=%1 history=%2 same=%3")
             .arg(hashActive,hashHistory).arg(hashActive==hashHistory?1:0));
-        if(hashActive==hashHistory)note("GAP residual=display-switch-pixels reason=L3-8-pending screenshots-identical");
+        expect("display-pixels-differ",QStringLiteral("different"),
+            hashActive==hashHistory?QStringLiteral("same"):QStringLiteral("different"),
+            !hashActive.isEmpty()&&!hashHistory.isEmpty()&&hashActive!=hashHistory);
     }
     // 重复 A↔history：确认恢复不是一次性状态，且 pending 清理不吞后续选择。
     for(int round=2;round<=3;++round){
@@ -15876,9 +15881,12 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
             +QStringLiteral("|")+state.value("activeGeneration").toString();
         if(page->property("surfaceSyncLastKey").toString()!=syncKey){
             page->setProperty("surfaceSyncLastKey",syncKey);
+            const auto treeId=page->property("surfaceLastTreeId").toString();
+            const auto treeRef=page->property("surfaceLastTreeRef").toString();
             std::cout<<"SURFACE_SYNC selected="<<selectedGeneration.toStdString()
                      <<" isActive="<<(selectedIsActive?1:0)
-                     <<" active="<<state.value("activeGeneration").toString().toStdString()<<'\n';
+                     <<" active="<<state.value("activeGeneration").toString().toStdString()
+                     <<" node="<<treeId.toStdString()<<" ref="<<treeRef.toStdString()<<'\n';
         }
     }
     if(!selectedGeneration.isEmpty()&&!selectedIsActive){
@@ -15969,30 +15977,38 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
 }
 } // namespace
 
-void TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QString& ref)
+bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QString& ref)
 {
     auto* surface=GetModule("Surface");
-    if(!surface)return;
+    if(!surface)return false;
     const auto state=surface->GetObservedState();
     const auto active=state.value("activeGeneration").toString();
-    if(active.isEmpty())return;
+    if(active.isEmpty())return false;
     auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
     const auto blocked=[&](const QString& reason){
-        if(pageWidget)pageWidget->setProperty("surfaceHistoryBlockedReason",reason);
-        std::cout<<"SURFACE_SELECT_RESULT status=Blocked result={\"reason\":\""
-                 <<reason.toStdString()<<"\"}"<<'\n';
+        m_lastSurfaceTreeSelection.clear();
+        if(pageWidget){
+            pageWidget->setProperty("surfaceHistoryBlockedReason",reason);
+            pageWidget->setProperty("surfaceLastTreeId",nodeId);
+            pageWidget->setProperty("surfaceLastTreeRef",ref);
+            pageWidget->setProperty("surfaceTreePendingNode",QString());
+        }
+        std::cout<<"SURFACE_SELECT_RESULT status=Blocked node="<<nodeId.toStdString()
+                 <<" ref="<<ref.toStdString()<<" result={\"reason\":\""<<reason.toStdString()<<"\"}"<<'
+';
+        return false;
     };
-    if(state.value("isBusy").toBool()){blocked(QStringLiteral("表面计算进行中，暂不能切换历史表面"));return;}
+    if(state.value("isBusy").toBool())return blocked(QStringLiteral("表面计算进行中，暂不能切换历史表面"));
     QString generation;
     if(nodeId.startsWith(QStringLiteral("surface:"))){
         // 模块目录的当前表面节点：只有仍是 active mesh 时才回到 active，避免旧节点误切。
-        if(ref!=state.value("mesh").toString())return;
+        if(ref!=state.value("mesh").toString())return false;
         generation=active;
     }else if(nodeId.startsWith(QStringLiteral("published:"))){
         const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
         QSet<QString> generations;
-        QHash<QString,QString> meshToGeneration;
-        QHash<QString,QString> meshTypes;
+        QHash<QString,QString> meshTypes,meshToGeneration;
+        QSet<QString> ambiguousMeshes;
         for(const auto value:graph["nodes"].toArray()){
             const auto node=value.toObject();
             if(node["type"].toString()==QStringLiteral("org.mvvcvtk.surface-mesh"))meshTypes.insert(node["ref"].toString(),node["type"].toString());
@@ -16004,41 +16020,64 @@ void TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
             if(node["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))continue;
             for(const auto parent:node["parents"].toArray()){
                 const auto parentRef=parent.toString();
-                if(meshTypes.contains(parentRef))meshToGeneration.insert(parentRef,node["ref"].toString());
+                if(!meshTypes.contains(parentRef))continue;
+                if(meshToGeneration.contains(parentRef)&&meshToGeneration.value(parentRef)!=node["ref"].toString())
+                    ambiguousMeshes.insert(parentRef);
+                else
+                    meshToGeneration.insert(parentRef,node["ref"].toString());
             }
         }
         // sourceDatasetId 已在选择上下文按活动源过滤；这里再用精确 revision 文本消歧。
         if(generations.contains(ref))generation=ref;
+        else if(ambiguousMeshes.contains(ref))return blocked(QStringLiteral("表面网格节点对应多个历史代，无法唯一确定"));
         else if(meshToGeneration.contains(ref))generation=meshToGeneration.value(ref);
-        else return; // 非表面 published 节点不触发选择。
-        // 跨源/源已变化的历史只沿用只读读取，不允许切换显示。
+        else return false; // 非表面 published 节点不触发选择。
+        // 跨源/源已变化的历史不允许切换显示。
         for(const auto value:state.value("surfaceResults").toArray()){
             const auto item=value.toObject();
             if(item.value("generation").toString()!=generation)continue;
             if(item.value("isStale").toBool()){
-                blocked(QStringLiteral("源输入已变化，历史表面只读，不能切换显示"));
-                return;
+                return blocked(QStringLiteral("源输入已变化，历史表面只读，不能切换显示"));
             }
             break;
         }
-    }else return;
-    if(generation.isEmpty())return;
-    if(pageWidget)pageWidget->setProperty("surfaceHistoryBlockedReason",QString());
-    std::cout<<"SURFACE_SELECT_SEND generation="<<generation.toStdString()
-             <<" source=tree active="<<(generation==active?1:0)<<'\n';
+    }else return false;
+    if(generation.isEmpty())return false;
+    if(pageWidget){
+        pageWidget->setProperty("surfaceHistoryBlockedReason",QString());
+        pageWidget->setProperty("surfaceLastTreeId",nodeId);
+        pageWidget->setProperty("surfaceLastTreeRef",ref);
+        pageWidget->setProperty("surfaceTreePendingNode",nodeId);
+    }
+    std::cout<<"SURFACE_SELECT_SEND node="<<nodeId.toStdString()<<" ref="<<ref.toStdString()
+             <<" generation="<<generation.toStdString()<<" source=tree"
+             <<" active="<<(generation==active?1:0)<<'
+';
+    QPointer<TestWindow> owner(this);
     try {
         surface->SendAction("SelectSurfaceResult",{{"generation",generation}},
-            [](const QString& status,const QJsonObject& result){
+            [owner,node=nodeId](const QString& status,const QJsonObject& result){
                 std::cout<<"SURFACE_SELECT_RESULT status="<<status.toStdString()
-                         <<" result="<<QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString()<<'\n';
+                         <<" result="<<QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString()<<'
+';
+                if(!owner)return;
+                auto* page=dynamic_cast<PrototypePage*>(owner->GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
+                if(status=="Observed"||status=="Succeeded"){
+                    owner->m_lastSurfaceTreeSelection=node;
+                } else {
+                    owner->m_lastSurfaceTreeSelection.clear();
+                }
+                if(page)page->setProperty("surfaceTreePendingNode",QString());
             });
     } catch(const std::exception& error) {
+        m_lastSurfaceTreeSelection.clear();
+        if(pageWidget)pageWidget->setProperty("surfaceTreePendingNode",QString());
         std::cout<<"SURFACE_SELECT_RESULT status=InvalidInput result={\"message\":\""
-                 <<QString::fromUtf8(error.what()).toStdString()<<"\"}"<<'\n';
-        return;
+                 <<QString::fromUtf8(error.what()).toStdString()<<"\"}"<<'
+';
+        return false;
     }
-    // L3 授权前没有产品显示代接口：先记录测试侧镜像，画面切换断言在 probe 中记 GAP。
-    if(pageWidget)pageWidget->setProperty("surfaceDisplayedGeneration",generation);
+    return true;
 }
 void TestWindow::BuildRuntimePages()
 {

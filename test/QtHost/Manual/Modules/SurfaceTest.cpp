@@ -279,9 +279,12 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         try {
             const auto revision=GetRef(text);
             const auto snapshot=feature->GetSurfaceSnapshot(revision);
-            std::cout<<"SURFACE_SELECT_HANDLER snapshot="<<(snapshot?1:0)<<'\n';
+            const auto currentForLog=feature->GetSurfaceSnapshot();
+            std::cout<<"SURFACE_SELECT_HANDLER snapshot="<<(snapshot?1:0)
+                     <<" active="<<(currentForLog?GetRefText(currentForLog->dataRevision):QString()).toStdString()<<'\n';
             if(!snapshot)throw std::invalid_argument("所选正式表面修订不可读");
             *selectedSurface=revision;
+            std::cout<<"SURFACE_SELECT_HANDLER selected="<<GetRefText(*selectedSurface).toStdString()<<'\n';
             const auto current=feature->GetSurfaceSnapshot();
             *selectedPinned=!(current&&current->dataRevision==revision);
             const auto input=panel->GetSession()->GetImageDescriptor();
