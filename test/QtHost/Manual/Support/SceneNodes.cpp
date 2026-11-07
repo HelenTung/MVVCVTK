@@ -25,8 +25,16 @@ QJsonArray GetSceneNodes(const QString& module, const QJsonObject& s, const QJso
         }
     }
     // 表面预览是模式内瞬态显示，不进入场景树/对象树。
-    if (module == "Surface" && s["hasResult"].toBool() && s["hasMesh"].toBool() && !s["mesh"].toString().isEmpty() && !s["mesh"].toString().endsWith(":0"))
-        objects.append(Object("surface:" + s["mesh"].toString(), "表面网格", s["isOverlayVisible"].toBool() ? "显示" : "隐藏"));
+    if (module == "Surface" && s["hasResult"].toBool() && s["hasMesh"].toBool() && !s["mesh"].toString().isEmpty() && !s["mesh"].toString().endsWith(":0")) {
+        // I-04：对象页签表面节点也用产品序号“表面N”；无序号回退“表面网格”。
+        const auto meshRef=s["mesh"].toString();
+        const auto meshOrdinal=s["surfaceOrdinals"].toObject().value(meshRef).toInt();
+        auto node=Object("surface:" + meshRef,
+            meshOrdinal>0?QStringLiteral("表面%1").arg(meshOrdinal):QStringLiteral("表面网格"),
+            s["isOverlayVisible"].toBool() ? "显示" : "隐藏");
+        if(meshOrdinal>0)node["surfaceOrdinal"]=meshOrdinal;
+        objects.append(node);
+    }
     if (module == "Gap" && s["hasResult"].toBool() && s["isCurrent"].toBool())
         objects.append(Object("gap-result:" + s["resultSet"].toString(), "孔隙结果", "可视对象"));
     if (module == "Alignment" && s["isResultCurrent"].toBool())
