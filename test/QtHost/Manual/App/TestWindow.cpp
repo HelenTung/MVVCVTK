@@ -11786,6 +11786,20 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         auto* surfacePanel=GetModule("Surface");
         auto* sceneTree=surfacePanel?surfacePanel->findChild<QTreeWidget*>(QStringLiteral("sceneNodes")):nullptr;
         QString text;
+        {
+            // 诊断：列出 sceneNodes 实际 id/text，先确认取数正确再断言。
+            QStringList ids;
+            if(sceneTree){
+                std::function<void(QTreeWidgetItem*,int)> collect=[&](QTreeWidgetItem* item,int depth){
+                    if(!item)return;
+                    ids<<item->data(0,Qt::UserRole).toJsonObject().value("id").toString()+QStringLiteral(":")+item->text(0);
+                    if(depth<3)for(int index=0;index<item->childCount();++index)collect(item->child(index),depth+1);
+                };
+                for(int index=0;index<sceneTree->topLevelItemCount();++index)collect(sceneTree->topLevelItem(index),0);
+            }
+            note(QString("SCENETREE found=%1 expected=%2 items=%3").arg(sceneTree?1:0)
+                .arg(QStringLiteral("surface:")+activeMesh,ids.mid(0,12).join('|')));
+        }
         if(sceneTree){
             std::function<QTreeWidgetItem*(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* item)->QTreeWidgetItem*{
                 if(!item)return nullptr;
