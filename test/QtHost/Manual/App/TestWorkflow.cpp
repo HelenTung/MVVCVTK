@@ -23,7 +23,11 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
 {
     const auto catalog = session.GetDataCatalog();
     if (!catalog) return {};
-    // I-04：先收集产品序号，并把 generation 序号映射到它的 mesh 节点（场景树只展示 surface-mesh）。
+    // I-04：先收集产品序号，并把 generation 序号映射到它的 surface-mesh 父节点
+    //（场景树只展示 mesh 节点；不依赖输入 role 名称）。
+    QHash<QString,QString> types;
+    for (const auto& data : catalog->data)
+        types.insert(GetRefText(data.revision), QString::fromStdString(data.type.name));
     QHash<QString,qint64> generationOrdinals, meshOrdinals;
     if(getSurfaceOrdinal){
         for (const auto& data : catalog->data) {
@@ -32,8 +36,9 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
             if (!ordinal) continue;
             generationOrdinals.insert(ref, static_cast<qint64>(*ordinal));
             for (const auto& input : data.inputs) {
-                if (input.role != "mesh") continue;
-                meshOrdinals.insert(GetRefText(input.source), static_cast<qint64>(*ordinal));
+                const auto parentRef = GetRefText(input.source);
+                if (types.value(parentRef) == QStringLiteral("org.mvvcvtk.surface-mesh"))
+                    meshOrdinals.insert(parentRef, static_cast<qint64>(*ordinal));
             }
         }
     }
