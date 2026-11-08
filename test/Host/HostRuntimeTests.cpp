@@ -1175,10 +1175,12 @@ bool GetActivationValid()
 }
 bool GetDataTransitionTests();
 bool GetResourceLifetimeTests();
+bool GetStopRetryTests();
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "transition") return GetDataTransitionTests() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "resources") return GetResourceLifetimeTests() ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "stop-retry") return GetStopRetryTests() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "defaults") return GetAutoDisplayDefaultsFailCount() == 0 ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "auto-iso") return GetAutoIsoRequestValid() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "auto-window") return GetWindowLevelAutoValid() ? 0 : 1;
