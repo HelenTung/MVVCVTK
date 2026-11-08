@@ -13,13 +13,6 @@
 
 namespace TestHostRenderWait {
 
-enum class Mode {
-    // 调用点要求本帧必须真正绘制；Unchanged（没有 pending）立即诊断失败，不空转。
-    RequireRendered,
-    // 调用点只要求“没有待绘制工作”；Unchanged 是合法成功，但不当作已绘制。
-    AllowUnchangedIfNoPending
-};
-
 struct Result final {
     bool ok = false;
     bool timedOut = false;
@@ -40,13 +33,12 @@ inline const char* StatusName(HostRenderStatus status)
     return "Unknown";
 }
 
-// 有界上限按安静窗口 Host.Unload 15 跑的实测耗时收紧：当前观测 0.53–3.62 s
-// （3.62 s 为并发构建下的上界，安静窗口应更低），取 5 s（约 1.4× 观测最大、
-// 高于 p99）与 1 ms 退避；不再使用 20 s 长等。超时仍按失败处理，不吞断言。
+// 有界上限按安静窗口 Host.Unload 15 跑的实测耗时收紧：严格版观测 0.505–1.769 s，
+// 取 5 s（约 2.8× 观测最大、明显高于 p99）与 1 ms 退避；不再使用 20 s 长等。
+// 超时/Unchanged/Failed/Stopped 均按失败返回，不吞断言。
 inline Result Wait(
     VtkAppHostSession& session,
     const std::vector<std::string>& viewIds,
-    const Mode mode,
     const std::chrono::milliseconds timeout = std::chrono::milliseconds(5000),
     const std::chrono::milliseconds retryDelay = std::chrono::milliseconds(1))
 {
@@ -65,7 +57,7 @@ inline Result Wait(
             return result;
         }
         if (result.status == HostRenderStatus::Unchanged) {
-            result.ok = mode == Mode::AllowUnchangedIfNoPending;
+            // 必须真正绘制：Unchanged 表示没有 pending/未实际绘制，直接按失败返回。
             return result;
         }
         if (result.status == HostRenderStatus::Failed
@@ -84,10 +76,6 @@ inline std::string Describe(const char* message, const Result& result)
     std::ostringstream detail;
     if (result.ok && result.status == HostRenderStatus::Rendered) {
         detail << message << " attempts=" << result.attempts;
-        return detail.str();
-    }
-    if (result.ok && result.status == HostRenderStatus::Unchanged) {
-        detail << message << " status=Unchanged attempts=" << result.attempts;
         return detail.str();
     }
     detail << message << " status=" << StatusName(result.status)

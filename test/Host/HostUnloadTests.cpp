@@ -45,10 +45,10 @@ int main()
             return image->dataRevision;
         };
         // 首帧必须真正绘制：公共 helper 在 Deferred 时有界泵送；Unchanged
-        // （没有 pending）和 Failed/Stopped 立即诊断失败，不空转 20 s。
+        // （没有 pending）和 Failed/Stopped 立即诊断失败，不空转至 5 s 上限。
         const auto waitRendered=[&](const char* message) {
             const auto renderWait=TestHostRenderWait::Wait(
-                host,{view.id},TestHostRenderWait::Mode::RequireRendered);
+                host,{view.id});
             const auto detail=TestHostRenderWait::Describe(message,renderWait);
             check(renderWait.ok,detail.c_str());
         };

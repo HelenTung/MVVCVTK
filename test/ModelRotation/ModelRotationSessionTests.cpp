@@ -467,9 +467,9 @@ void TestRotationHostDriven()
         VERIFY(result.status == HostUpdateStatus::Completed);
         if (!result.renderViewIds.empty()) {
             // renderViewIds 非空即表示这些 view 有 pending；若仍返回 Unchanged，
-            // 说明 pending 丢失，RequireRendered 立即失败而不是空转等待。
+            // 说明 pending 丢失，必须真正绘制：立即失败而不是空转等待。
             const auto renderWait=TestHostRenderWait::Wait(
-                session,result.renderViewIds,TestHostRenderWait::Mode::RequireRendered);
+                session,result.renderViewIds);
             if (!renderWait.ok)
                 throw std::runtime_error(
                     TestHostRenderWait::Describe("pending render after SendUpdates",renderWait));
