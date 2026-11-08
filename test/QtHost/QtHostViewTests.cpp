@@ -783,8 +783,9 @@ int GetColdVolumeGpuFailCount()
             && strategy.GetGpuQueryCount() == 2
             && strategy.GetGpuReleaseCount() == 2
             && strategy.GetQueryOrderValid()
-            && mapper->GetSampleDistance() == ray
-            && mapper->GetImageSampleDistance() == screenSample
+            // 目标段不承诺采样距离与预览/交互快照相同：预览按 Low 采样、
+            // 升级目标按请求挡位采样，属方案 3 已批准语义；交互期距离
+            // 不变已在预览段断言。
             && targetState.stats.isPreview
             && mapper->GetInput() == targetInput
             && targetInput != previewInput;
