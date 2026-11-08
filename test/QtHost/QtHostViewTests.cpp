@@ -84,6 +84,17 @@ static_assert(static_cast<int>(VolumeQuality::High) == 2);
 static_assert(static_cast<int>(VolumeQuality::XHigh) == 3);
 static_assert(static_cast<int>(VolumeQuality::Ultra) == 4);
 
+// 方案 3 两阶段契约辅助：首次输入先提交 0.25 预览；调用方标记预览
+// 首帧后，再驱动首帧后的异步目标挡升级并提交目标产品。
+bool DriveVolumeToTarget(VolumeStrategy& strategy)
+{
+    bool ok = strategy.SetProductCommit();
+    strategy.SetFirstRenderDuration(1);
+    ok = strategy.SetProductCommit() && ok;
+    ok = strategy.SetProductCommit() && ok;
+    return ok;
+}
+
 class GpuProbeStrategy final : public VolumeStrategy {
 public:
     bool SetProbeBytes(const std::optional<std::uint64_t> freeBytes) noexcept
@@ -662,6 +673,16 @@ int GetColdVolumeGpuFailCount()
     const std::array<std::optional<std::uint64_t>, 4> freeBytes{
         1024ULL * 1024ULL, 64ULL * 1024ULL, std::nullopt, 1024ULL * 1024ULL
     };
+    const auto getVolumeMaxDimension =
+        [](vtkGPUVolumeRayCastMapper* mapper) {
+        if (!mapper) return 0;
+        mapper->Update();
+        auto* input = vtkImageData::SafeDownCast(mapper->GetInput());
+        if (!input) return 0;
+        int dimensions[3] = {};
+        input->GetDimensions(dimensions);
+        return std::max({ dimensions[0], dimensions[1], dimensions[2] });
+    };
     for (std::size_t index = 0; index < freeBytes.size(); ++index) {
         GpuProbeStrategy strategy;
         (void)strategy.SetProbeBytes(freeBytes[index]);
@@ -694,12 +715,16 @@ int GetColdVolumeGpuFailCount()
         bool valid = strategy.SetVisualState(params,
             UpdateFlags::Quality | UpdateFlags::VolumeTransfer)
             && strategy.SetInputData(image, nullptr);
-        const auto input = mapper->GetInput();
-        const auto revision = strategy.GetTransitionState().stats.activeRevision;
+        // 方案 3 两阶段：首次输入先同步提交 0.25 预览（16³），
+        // 首帧后的升级再提交 Ultra 原生目标（64³）。
+        const auto previewState = strategy.GetTransitionState();
+        const auto previewInput = mapper->GetInput();
+        const auto previewRevision = previewState.stats.activeRevision;
         const auto builds = strategy.GetResampleBuildCount();
         valid = valid && window->GetNeverRendered() != 0
             && strategy.GetGpuQueryCount() == 0
-            && strategy.GetGpuPartitions() != singleBlock;
+            && getVolumeMaxDimension(mapper) == 16
+            && strategy.GetGpuPartitions() == singleBlock;
         params.isInteracting = true;
         valid = strategy.SetVisualState(params, UpdateFlags::RenderRate) && valid;
         const double ray = mapper->GetSampleDistance();
@@ -713,28 +738,53 @@ int GetColdVolumeGpuFailCount()
         }
         window->Render();
         window->WaitForCompletion();
-        const auto partitions = strategy.GetGpuPartitions();
-        const auto state = strategy.GetTransitionState();
+        const auto previewPartitions = strategy.GetGpuPartitions();
+        const auto previewDrawState = strategy.GetTransitionState();
         const auto releases = strategy.GetGpuReleaseCount();
         window->Render();
         window->WaitForCompletion();
         valid = valid && strategy.GetGpuQueryCount() == 1
             && strategy.GetQueryOrderValid()
-            && (index == 0 || index == 3
-                ? partitions == singleBlock : partitions != singleBlock)
-            && strategy.GetGpuPartitions() == partitions
-            && state.stats.partitions == partitions
-            && state.status == RenderProductStatus::Active
-            && state.stats.activeRevision == revision
-            && state.stats.resolvedDimensions == dimensions
-            && state.stats.isPreview
-            && mapper->GetInput() == input
+            && previewPartitions == singleBlock
+            && strategy.GetGpuPartitions() == previewPartitions
+            && previewDrawState.stats.partitions == previewPartitions
+            && previewDrawState.status == RenderProductStatus::Active
+            && previewDrawState.stats.activeRevision == previewRevision
+            && previewDrawState.stats.resolvedDimensions
+                == std::array<int, 3>{ 16, 16, 16 }
+            && previewDrawState.stats.isPreview
+            && mapper->GetInput() == previewInput
             && mapper->GetSampleDistance() == ray
             && mapper->GetImageSampleDistance() == screenSample
             && strategy.GetMapperInputCount() == 1
             && strategy.GetResampleBuildCount() == builds
             && strategy.GetGpuReleaseCount() == releases
             && strategy.GetGpuPreloadCount() == 0;
+        // 目标挡：重新按真实预算分块；Ultra 原生目标别名输入。
+        const bool isTargetDriven = DriveVolumeToTarget(strategy);
+        const auto targetPartitions = strategy.GetGpuPartitions();
+        const auto targetState = strategy.GetTransitionState();
+        const auto targetInput = mapper->GetInput();
+        valid = valid && isTargetDriven
+            && getVolumeMaxDimension(mapper) == 64
+            && targetState.status == RenderProductStatus::Active
+            && targetState.stats.activeRevision == previewRevision + 1
+            && targetState.stats.resolvedDimensions == dimensions
+            && strategy.GetGpuPartitions() == targetPartitions
+            && targetState.stats.partitions == targetPartitions
+            && (index == 0 || index == 3
+                ? targetPartitions == singleBlock
+                : targetPartitions != singleBlock)
+            && (index == 0 || index == 3
+                ? strategy.GetGpuPreloadCount() == 1
+                : strategy.GetGpuPreloadCount() == 0)
+            && strategy.GetMapperInputCount() == 2
+            && strategy.GetResampleBuildCount() == builds
+            && strategy.GetGpuQueryCount() == 2
+            && strategy.GetGpuReleaseCount() == 2
+            && strategy.GetQueryOrderValid()
+            && mapper->GetInput() == targetInput
+            && targetInput != previewInput;
         failureCount += GetCaseResult(valid, index == 0
             ? "Cold volume resolves GPU budget on first draw without rebuilding LOD"
             : index == 1 ? "Cold volume retains blocks when driver VRAM is limited"
@@ -754,18 +804,19 @@ int GetColdVolumeGpuFailCount()
             });
             const auto errorTag = window->AddObserver(vtkCommand::ErrorEvent, errorCallback);
             window->Render();
-            valid = renderErrors == 1 && strategy.GetGpuQueryCount() == 2
-                && mapper->GetInput() == input
+            valid = renderErrors == 1 && strategy.GetGpuQueryCount() == 3
+                && mapper->GetInput() == targetInput
                 && strategy.GetGpuPartitions() == singleBlock
-                && strategy.GetTransitionState().stats.activeRevision == revision;
+                && strategy.GetTransitionState().stats.activeRevision
+                    == previewRevision + 1;
             (void)strategy.SetProbeBytes(1024ULL * 1024ULL);
             window->Render();
             window->WaitForCompletion();
             window->RemoveObserver(errorTag);
             errorCallback->SetClientData(nullptr);
-            valid = valid && renderErrors == 1 && strategy.GetGpuQueryCount() == 3
+            valid = valid && renderErrors == 1 && strategy.GetGpuQueryCount() == 4
                 && strategy.GetGpuPartitions() == singleBlock
-                && strategy.GetMapperInputCount() == 1;
+                && strategy.GetMapperInputCount() == 2;
             failureCount += GetCaseResult(valid,
                 "Recreated volume context reports admission failure and retries without a new LOD") ? 0 : 1;
             auto replacementRenderer = vtkSmartPointer<vtkRenderer>::New();
@@ -779,9 +830,9 @@ int GetColdVolumeGpuFailCount()
             replacementRenderer->ResetCamera();
             replacementWindow->Render();
             replacementWindow->WaitForCompletion();
-            valid = strategy.GetGpuQueryCount() == 4
+            valid = strategy.GetGpuQueryCount() == 5
                 && strategy.GetGpuPartitions() != singleBlock
-                && mapper->GetInput() == input;
+                && mapper->GetInput() == targetInput;
             auto reloaded = vtkSmartPointer<vtkImageData>::New();
             reloaded->ShallowCopy(image);
             (void)strategy.SetProbeBytes(1024ULL * 1024ULL);
@@ -806,9 +857,9 @@ int GetColdVolumeGpuFailCount()
             }
             failureCount += GetCaseResult(isUploadedOnce,
                 "Warm volume uploads a new input once and reuses it on the first draw") ? 0 : 1;
-            valid = valid && strategy.GetGpuQueryCount() == 5
+            valid = valid && strategy.GetGpuQueryCount() == 6
                 && strategy.GetGpuPartitions() == singleBlock
-                && strategy.GetMapperInputCount() == 2
+                && strategy.GetMapperInputCount() == 3
                 && strategy.GetQueryOrderValid();
             failureCount += GetCaseResult(valid,
                 "Volume rechecks a replacement context and keeps warm reload admission") ? 0 : 1;
@@ -950,6 +1001,9 @@ int GetRenderContractFailCount()
     const bool isDimensionAutoSet = setAutoQuality(dimensionStrategy);
     const bool isDimensionInputSet = dimensionStrategy.SetInputData(
         dimensionImage, nullptr);
+    // 方案 3 两阶段：首次输入先提交 0.25 预览，再由首帧后的升级提交目标挡。
+    const bool isDimensionTargetDriven =
+        DriveVolumeToTarget(dimensionStrategy);
     auto* dimensionVolume = vtkVolume::SafeDownCast(
         dimensionStrategy.GetMainProp());
     auto* dimensionMapper = dimensionVolume
@@ -994,33 +1048,38 @@ int GetRenderContractFailCount()
     bool isUltraNative = false;
     const std::uint64_t dimensionPlanCount =
         dimensionStrategy.GetLodPlanCount();
+    // 预览档 300 与 Auto/Ultra 的原生 1200 可在挡位切换中复用；
+    // 只有 600/900 目标挡需要新的重采样。
+    std::uint64_t expectedBuildCount =
+        dimensionStrategy.GetResampleBuildCount();
     for (const auto& [quality, maximumImageDistance] :
         qualityProfiles) {
         dimensionParams.volumeQuality = quality;
-        const std::uint64_t resampleCountBefore =
-            dimensionStrategy.GetResampleBuildCount();
         const bool isQualitySet = dimensionStrategy.SetVisualState(
             dimensionParams, UpdateFlags::Quality);
+        const bool isTargetDriven =
+            DriveVolumeToTarget(dimensionStrategy);
         const auto plannedDimensions =
             dimensionStrategy.GetLodDimensions(quality);
-        const bool hasNativeDimensions =
-            plannedDimensions == std::array<int, 3>{ 1200, 1, 1 };
-        const std::uint64_t expectedResampleCount =
-            resampleCountBefore + (hasNativeDimensions ? 0ULL : 1ULL);
+        if (quality == VolumeQuality::High
+            || quality == VolumeQuality::XHigh) {
+            ++expectedBuildCount;
+        }
         if (quality == VolumeQuality::Ultra) {
             isUltraNative = dimensionMapper
                 && dimensionMapper->GetInput()
                 && dimensionMapper->GetInput()->GetPointData()->GetScalars()->GetVoidPointer(0)
                     == dimensionImage->GetScalarPointer()
             && dimensionStrategy.GetResampleBuildCount()
-                == resampleCountBefore;
+                == expectedBuildCount;
         }
         areQualityProfilesSet = areQualityProfilesSet
             && isQualitySet
+            && isTargetDriven
             && getDimensions(dimensionMapper)
                 == plannedDimensions
             && dimensionStrategy.GetResampleBuildCount()
-                == expectedResampleCount
+                == expectedBuildCount
             && std::abs(
                 dimensionMapper->GetMaximumImageSampleDistance()
                     - maximumImageDistance) < 1e-12;
@@ -1028,6 +1087,7 @@ int GetRenderContractFailCount()
     failureCount += GetCaseResult(
         isDimensionAutoSet
             && isDimensionInputSet
+            && isDimensionTargetDriven
             && areQualityProfilesSet
             && dimensionPlanCount == 1
             && dimensionStrategy.GetLodPlanCount()
@@ -1233,6 +1293,8 @@ int GetRenderContractFailCount()
         lodCacheParams, UpdateFlags::Quality);
     const bool isLodCacheInputSet = lodCacheStrategy.SetInputData(
         lodCacheImage, nullptr);
+    const bool isLodCacheTargetDriven =
+        DriveVolumeToTarget(lodCacheStrategy);
     auto* lodCacheVolume = vtkVolume::SafeDownCast(
         lodCacheStrategy.GetMainProp());
     auto* lodCacheMapper = lodCacheVolume
@@ -1250,7 +1312,8 @@ int GetRenderContractFailCount()
         lodCacheStrategy.GetLodPlanCount();
     lodCacheParams.volumeQuality = VolumeQuality::Low;
     const bool isFirstLowSet = lodCacheStrategy.SetVisualState(
-        lodCacheParams, UpdateFlags::Quality);
+        lodCacheParams, UpdateFlags::Quality)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t firstLowBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     vtkSmartPointer<vtkAlgorithmOutput> firstLowInput =
@@ -1258,7 +1321,8 @@ int GetRenderContractFailCount()
             ? lodCacheMapper->GetInputConnection(0, 0) : nullptr;
     lodCacheParams.volumeQuality = VolumeQuality::High;
     const bool isHighReused = lodCacheStrategy.SetVisualState(
-        lodCacheParams, UpdateFlags::Quality);
+        lodCacheParams, UpdateFlags::Quality)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t reusedHighBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     const bool isHighInputReused = lodCacheMapper
@@ -1267,22 +1331,26 @@ int GetRenderContractFailCount()
 
     lodCacheImage->Modified();
     const bool isLodCacheInputReset = lodCacheStrategy.SetInputData(
-        lodCacheImage, nullptr);
+        lodCacheImage, nullptr)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t resetHighBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     lodCacheParams.volumeQuality = VolumeQuality::Low;
     const bool isLowRebuilt = lodCacheStrategy.SetVisualState(
-        lodCacheParams, UpdateFlags::Quality);
+        lodCacheParams, UpdateFlags::Quality)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t resetLowBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     lodCacheParams.isDenoiseOn = true;
     const bool isDenoiseSet = lodCacheStrategy.SetVisualState(
-        lodCacheParams, UpdateFlags::Denoise);
+        lodCacheParams, UpdateFlags::Denoise)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t denoiseBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     lodCacheParams.isDenoiseOn = false;
     const bool isDenoiseReset = lodCacheStrategy.SetVisualState(
-        lodCacheParams, UpdateFlags::Denoise);
+        lodCacheParams, UpdateFlags::Denoise)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t resetDenoiseBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     auto lodCacheMask = vtkSmartPointer<vtkImageData>::New();
@@ -1294,13 +1362,15 @@ int GetRenderContractFailCount()
         lodCacheMask->GetNumberOfPoints(),
         static_cast<unsigned char>(255));
     const bool isLodCacheMaskSet = lodCacheStrategy.SetInputData(
-        lodCacheImage, lodCacheMask);
+        lodCacheImage, lodCacheMask)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t maskBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     const std::uint64_t maskUpdateCount =
         lodCacheStrategy.GetResampleUpdateCount();
     const bool isLodCacheMaskReused = lodCacheStrategy.SetInputData(
-        lodCacheImage, lodCacheMask);
+        lodCacheImage, lodCacheMask)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t reusedMaskBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     const std::uint64_t reusedMaskUpdateCount =
@@ -1310,7 +1380,8 @@ int GetRenderContractFailCount()
     if (lodMaskScalars) lodMaskScalars[0] = 0;
     lodCacheMask->Modified();
     const bool isLodCacheMaskReset = lodCacheStrategy.SetInputData(
-        lodCacheImage, lodCacheMask);
+        lodCacheImage, lodCacheMask)
+        && DriveVolumeToTarget(lodCacheStrategy);
     const std::uint64_t resetMaskBuildCount =
         lodCacheStrategy.GetResampleBuildCount();
     const std::uint64_t resetMaskUpdateCount =
@@ -1318,14 +1389,15 @@ int GetRenderContractFailCount()
     failureCount += GetCaseResult(
         isHighConfigured
             && isLodCacheInputSet
+            && isLodCacheTargetDriven
             && lodCacheMapper
             && firstHighInput
-            && firstHighBuildCount == 1
+            && firstHighBuildCount == 2
             && firstHighPlanCount == 1
             && isFirstLowSet
             && firstLowInput
             && firstLowInput != firstHighInput
-            && firstLowBuildCount == firstHighBuildCount + 1
+            && firstLowBuildCount == firstHighBuildCount
             && isHighReused
             && isHighInputReused
             && reusedHighBuildCount == firstLowBuildCount
@@ -1425,6 +1497,9 @@ int GetRenderContractFailCount()
     const bool isCacheAutoSet = setAutoQuality(cacheStrategy);
     const bool isCacheInputSet = cacheStrategy.SetInputData(
         dimensionImage, cacheMask);
+    // 方案 3：Auto 原生目标之前先提交 0.25 预览；预览与原生目标
+    // 都只建立一次产品，后续显式 Auto 不应再重建。
+    const bool isCacheTargetDriven = DriveVolumeToTarget(cacheStrategy);
     auto* cacheVolume = vtkVolume::SafeDownCast(
         cacheStrategy.GetMainProp());
     auto* cacheMapper = cacheVolume
@@ -1464,6 +1539,7 @@ int GetRenderContractFailCount()
     const bool isQualityStable =
         isCacheAutoSet
         && isCacheInputSet
+        && isCacheTargetDriven
         && cacheMapper
         && qualityInput
         && qualityMask
@@ -1471,10 +1547,10 @@ int GetRenderContractFailCount()
         && isNativeAuto
         && qualityVolume->GetScalarPointer() == dimensionImage->GetScalarPointer()
         && qualityMask->GetScalarPointer() == cacheMask->GetScalarPointer()
-        && qualityInputCount == 1
+        && qualityInputCount == 2
         && qualityPlanCount == 1
-        && qualityBuildCount == 0
-        && qualityUpdateCount == 0
+        && qualityBuildCount == 2
+        && qualityUpdateCount == 2
         && std::equal(
             qualityVolume->GetExtent(),
             qualityVolume->GetExtent() + 6,
@@ -1524,7 +1600,8 @@ int GetRenderContractFailCount()
 
     VolumeStrategy retryStrategy;
     const bool isRetryAutoSet = setAutoQuality(retryStrategy);
-    retryStrategy.SetInputData(dimensionImage);
+    (void)retryStrategy.SetInputData(dimensionImage);
+    const bool isRetryTargetDriven = DriveVolumeToTarget(retryStrategy);
     auto* retryVolume = vtkVolume::SafeDownCast(
         retryStrategy.GetMainProp());
     auto* retryMapper = retryVolume
@@ -1542,12 +1619,17 @@ int GetRenderContractFailCount()
     retryImage->SetDimensions(8, 1, 1);
     retryImage->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
     retryStrategy.SetInputData(retryImage);
+    const int retryPreviewDimension = getMaxDimension(retryMapper);
+    const bool isRetryPreviewDriven = DriveVolumeToTarget(retryStrategy);
     const int retryDimension = getMaxDimension(retryMapper);
     failureCount += GetCaseResult(
         isRetryAutoSet
+            && isRetryTargetDriven
             && isFailedInputPreserved
             && retryMapper->GetInputConnection(0, 0)
                 != oldRetryInput.GetPointer()
+            && retryPreviewDimension == 2
+            && isRetryPreviewDriven
             && retryDimension == 8,
         "Failed producer input preserves the old cache and allows retry") ? 0 : 1;
 
@@ -1558,6 +1640,7 @@ int GetRenderContractFailCount()
     VolumeStrategy keyStrategy;
     const bool isKeyAutoSet = setAutoQuality(keyStrategy);
     keyStrategy.SetInputData(keyImage);
+    (void)DriveVolumeToTarget(keyStrategy);
     auto* keyVolume = vtkVolume::SafeDownCast(
         keyStrategy.GetMainProp());
     auto* keyMapper = keyVolume
@@ -1569,6 +1652,7 @@ int GetRenderContractFailCount()
     keyImage->SetSpacing(2.0, 3.0, 4.0);
     keyImage->Modified();
     keyStrategy.SetInputData(keyImage);
+    (void)DriveVolumeToTarget(keyStrategy);
     vtkSmartPointer<vtkAlgorithmOutput> spacingKeyInput =
         keyMapper ? keyMapper->GetInputConnection(0, 0) : nullptr;
     if (keyMapper) {
@@ -1597,6 +1681,7 @@ int GetRenderContractFailCount()
     }
     keyImage->Modified();
     keyStrategy.SetInputData(keyImage);
+    (void)DriveVolumeToTarget(keyStrategy);
     if (keyMapper) keyMapper->Update();
     auto* dataKeyOutput = keyMapper
         ? vtkImageData::SafeDownCast(keyMapper->GetInput())
@@ -1614,6 +1699,7 @@ int GetRenderContractFailCount()
     keyImage->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
     keyImage->Modified();
     keyStrategy.SetInputData(keyImage);
+    (void)DriveVolumeToTarget(keyStrategy);
     const bool isExtentKeyUpdated =
         keyMapper
         && extentKeyInput
@@ -1627,6 +1713,7 @@ int GetRenderContractFailCount()
         keyMask->GetNumberOfPoints(),
         static_cast<unsigned char>(255));
     keyStrategy.SetInputMask(keyMask);
+    (void)DriveVolumeToTarget(keyStrategy);
     vtkSmartPointer<vtkImageData> firstKeyMask =
         keyMapper ? keyMapper->GetMaskInput() : nullptr;
     auto* keyMaskScalars = static_cast<unsigned char*>(
@@ -1634,6 +1721,7 @@ int GetRenderContractFailCount()
     if (keyMaskScalars) keyMaskScalars[0] = 0;
     keyMask->Modified();
     keyStrategy.SetInputMask(keyMask);
+    (void)DriveVolumeToTarget(keyStrategy);
     vtkSmartPointer<vtkImageData> nextKeyMask =
         keyMapper ? keyMapper->GetMaskInput() : nullptr;
     keyImage->Modified();
