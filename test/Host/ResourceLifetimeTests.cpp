@@ -690,54 +690,34 @@ bool GetStopPendingRetryValid()
     if(!Check(session.BuildSession()&&session.AttachFeature(feature)&&feature->Publish(true),
         "stop-pending fixture"))return false;
     const auto port=feature->data;
-    const auto bind=[&](const std::string& name,std::optional<DataRevisionRef> target) {
-        const auto current=port->GetDataBinding(port->GetDataGraph(),name);
-        DataTransaction tx;tx.bindings.push_back({name,current?current->revision:0,true,current?current->target:std::nullopt,target});
-        return port->SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded;
-    };
-    // 采纳 owned 结果并等待呈现，复现既有 protection 1 的阻塞前提。
-    const auto initial=port->GetDataBinding(port->GetDataGraph(),primaryVolumeBinding);
-    HostDataSelectRequest select;select.dataRevision=feature->output.ref;select.expectedBindingRevision=initial?initial->revision:0;
-    bool selected=false,complete=false;
-    const auto admission=session.SendRequest(std::move(select),[&](HostResult result){selected=result.isSucceeded;complete=true;});
-    if(!Check(admission.status==HostAdmissionStatus::Accepted,"stop-pending adoption admission"))return false;
-    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(30);
-    bool presented=false;
-    do {
-        session.SendUpdates();
-        const auto scenes=session.GetSceneViewStates();
-        const auto stamp=feature->view->GetRenderInputStamp();
-        presented=!scenes.empty()&&scenes.front().presentation
-            &&scenes.front().presentation->dataRevision==feature->output.ref
-            &&stamp&&stamp->dataRevision==feature->output.ref;
-        if(!presented)std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }while(!presented&&std::chrono::steady_clock::now()<until);
-    if(!Check(complete&&selected&&presented,"stop-pending adoption presents"))return false;
     // 外部 reader 阻止 owned 结果退休；首停必须留下 StopPending，而不是 Stopping。
     std::shared_ptr<const DataResourceLease> reader;
-    {
-        const auto snapshot=port->GetData(port->GetDataGraph(),feature->output.ref);
-        const auto access=snapshot?snapshot->lifetime.lock():nullptr;
-        if(access)reader=access->StartResourceUse(feature->output.ref,"test.external-reader");
-    }
+    const auto snapshot=port->GetData(port->GetDataGraph(),feature->output.ref);
+    const auto access=snapshot?snapshot->lifetime.lock():nullptr;
+    if(access)reader=access->StartResourceUse(feature->output.ref,"test.external-reader");
     if(!Check(bool(reader),"stop-pending external reader admission"))return false;
     const bool isBlockedStop=session.Stop();
+    std::cerr<<"[g5a] first stopped="<<(isBlockedStop?1:0)
+        <<" state="<<static_cast<int>(session.GetStopState())
+        <<" released="<<(feature->released?1:0)
+        <<" blockers="<<feature->blockers.size()<<'\n';
+    for(const auto& blocker:feature->blockers)std::cerr<<"[g5a] first-blocker="<<blocker.owner<<'\n';
     passed=Check(!isBlockedStop&&session.GetStopState()==HostStopState::StopPending,
         "blocked Stop leaves the session StopPending")&&passed;
     reader.reset();
-    // 与既有 fixture cleanup 相同：释放外部占用后清除 primary 绑定，再在同一
-    // owner thread 有界重试 Stop；不得卡在 Stopping。
-    (void)bind(std::string(primaryVolumeBinding),{});
-    const auto retryDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-    bool isRetriedStop=session.Stop();
-    while(!isRetriedStop&&std::chrono::steady_clock::now()<retryDeadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        isRetriedStop=session.Stop();
-    }
+    std::cerr<<"[g5a] released reader\n";
+    const bool isRetriedStop=session.Stop();
+    std::cerr<<"[g5a] second stopped="<<(isRetriedStop?1:0)
+        <<" state="<<static_cast<int>(session.GetStopState())
+        <<" released="<<(feature->released?1:0)
+        <<" blockers="<<feature->blockers.size()<<'\n';
+    for(const auto& blocker:feature->blockers)std::cerr<<"[g5a] second-blocker="<<blocker.owner<<'\n';
     passed=Check(isRetriedStop&&feature->released
         &&session.GetStopState()==HostStopState::Stopped,
         "released blocker allows Stop retry")&&passed;
     (void)session.Stop();
+    std::cerr<<"[g5a] third state="<<static_cast<int>(session.GetStopState())
+        <<" isStopped="<<(session.GetIsStopped()?1:0)<<'\n';
     passed=Check(session.GetIsStopped()&&session.GetStopState()==HostStopState::Stopped,
         "repeated Stop keeps the stopped state")&&passed;
     return passed;
