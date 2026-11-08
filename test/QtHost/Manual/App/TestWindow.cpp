@@ -4305,20 +4305,11 @@ void TestWindow::StopLogWriter(bool waitForever)
     }
     m_logCondition.notify_all();
     if(neverStarted){m_logDoneCondition.notify_all();return;}
+    // 关闭路径（closeEvent→StopSession.LogFlush）只发停止信号：写线程在后台继续 drain，
+    // 不在界面线程等待落盘；析构函数以 waitForever=true 在窗口销毁前 join，保证不丢日志。
+    if(!waitForever) return;
     std::unique_lock<std::mutex> lock(m_logMutex);
-    if(!m_logWriterDone){
-        if(waitForever)m_logDoneCondition.wait(lock,[this]{return m_logWriterDone;});
-        else m_logDoneCondition.wait_for(lock,std::chrono::milliseconds(2000),[this]{return m_logWriterDone;});
-    }
-    if(!m_logWriterDone){
-        // 关闭路径上限 2 s：不长时间阻塞界面线程；说明入队，写线程恢复后落盘，
-        // 进程退出前析构函数会以 waitForever=true 再 join 一次完成最终写盘。
-        const auto timestamp=QLocale::c().toString(QDateTime::currentDateTime(),"[yyyy-MM-dd HH:mm:ss.zzz] ");
-        m_logQueue.push_back((timestamp+"[工作台] 关闭等待写盘超过 2000 ms，后台继续写入。\n").toUtf8());
-        lock.unlock();
-        m_logCondition.notify_one();
-        return;
-    }
+    if(!m_logWriterDone)m_logDoneCondition.wait(lock,[this]{return m_logWriterDone;});
     lock.unlock();
     if(m_logWriter.joinable())m_logWriter.join();
     m_logWriterRunning=false;
