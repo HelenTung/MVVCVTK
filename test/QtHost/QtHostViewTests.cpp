@@ -783,6 +783,9 @@ int GetColdVolumeGpuFailCount()
             && strategy.GetGpuQueryCount() == 2
             && strategy.GetGpuReleaseCount() == 2
             && strategy.GetQueryOrderValid()
+            && mapper->GetSampleDistance() == ray
+            && mapper->GetImageSampleDistance() == screenSample
+            && targetState.stats.isPreview
             && mapper->GetInput() == targetInput
             && targetInput != previewInput;
         failureCount += GetCaseResult(valid, index == 0
@@ -1048,10 +1051,20 @@ int GetRenderContractFailCount()
     bool isUltraNative = false;
     const std::uint64_t dimensionPlanCount =
         dimensionStrategy.GetLodPlanCount();
-    // 预览档 300 与 Auto/Ultra 的原生 1200 可在挡位切换中复用；
-    // 只有 600/900 目标挡需要新的重采样。
+    // 预览档与原生目标可在挡位切换中复用；其余目标只有未在预览/缓存
+    // 中出现过时才新增一次重采样。尺寸按产品同一 0.25 ceil 规则推导。
     std::uint64_t expectedBuildCount =
         dimensionStrategy.GetResampleBuildCount();
+    const int* sourceDimensions = dimensionImage->GetDimensions();
+    const std::array<int, 3> nativeDimensions{
+        sourceDimensions[0], sourceDimensions[1], sourceDimensions[2]
+    };
+    std::array<int, 3> previewDimensions = nativeDimensions;
+    for (auto& dimension : previewDimensions) {
+        dimension = std::max(
+            1, static_cast<int>(std::ceil(dimension * 0.25)));
+    }
+    std::vector<std::array<int, 3>> builtTargets{ previewDimensions };
     for (const auto& [quality, maximumImageDistance] :
         qualityProfiles) {
         dimensionParams.volumeQuality = quality;
@@ -1061,9 +1074,14 @@ int GetRenderContractFailCount()
             DriveVolumeToTarget(dimensionStrategy);
         const auto plannedDimensions =
             dimensionStrategy.GetLodDimensions(quality);
-        if (quality == VolumeQuality::High
-            || quality == VolumeQuality::XHigh) {
+        const bool isNativeTarget =
+            plannedDimensions == nativeDimensions;
+        const bool isAlreadyBuilt = std::find(
+            builtTargets.begin(), builtTargets.end(), plannedDimensions)
+            != builtTargets.end();
+        if (!isNativeTarget && !isAlreadyBuilt) {
             ++expectedBuildCount;
+            builtTargets.push_back(plannedDimensions);
         }
         if (quality == VolumeQuality::Ultra) {
             isUltraNative = dimensionMapper
