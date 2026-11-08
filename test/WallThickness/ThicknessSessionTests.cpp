@@ -2,7 +2,6 @@
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "Host/PartSegmentationHostFeature.h"
 #include "Host/VtkAppHostSession.h"
-#include "../HostRenderWait.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Host/TrustedDataPort.h"
@@ -536,12 +535,9 @@ void TestSession(Acceptance c, bool useRoi = false)
             "Cursor request rejected.");
     wait([&] { return positioned; });
     session.SendUpdates();
-    // 硬编码 viewIds 没有“pending 非空”前置；Unchanged 是合法的“已无待绘制”，
-    // 按 AllowUnchangedIfNoPending 接受；Deferred 仍由 helper 有界重试。
-    const auto renderWait=TestHostRenderWait::Wait(
-        session,display.targetViews.viewIds,TestHostRenderWait::Mode::AllowUnchangedIfNoPending);
-    const auto renderDetail=TestHostRenderWait::Describe("Actual OpenGL render",renderWait);
-    Require(renderWait.ok,renderDetail.c_str());
+    Require(session.SendRender({display.targetViews.viewIds, 0.001}).status ==
+                HostRenderStatus::Rendered,
+            "Actual OpenGL render failed.");
     const auto before = wall->GetResult(completed->result)->samples;
     const auto nodesBefore = wall->GetResult(completed->result)->nodes;
     const auto valueBefore = wall->GetThicknessValue(completed->result, sample.source);

@@ -40,12 +40,15 @@ inline const char* StatusName(HostRenderStatus status)
     return "Unknown";
 }
 
+// 有界上限按安静窗口 Host.Unload 15 跑的实测耗时收紧：当前观测 0.53–3.62 s
+// （3.62 s 为并发构建下的上界，安静窗口应更低），取 5 s（约 1.4× 观测最大、
+// 高于 p99）与 1 ms 退避；不再使用 20 s 长等。超时仍按失败处理，不吞断言。
 inline Result Wait(
     VtkAppHostSession& session,
     const std::vector<std::string>& viewIds,
     const Mode mode,
-    const std::chrono::milliseconds timeout = std::chrono::seconds(20),
-    const std::chrono::milliseconds retryDelay = std::chrono::milliseconds(2))
+    const std::chrono::milliseconds timeout = std::chrono::milliseconds(5000),
+    const std::chrono::milliseconds retryDelay = std::chrono::milliseconds(1))
 {
     Result result;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
