@@ -679,6 +679,62 @@ bool GetOwnedPrimaryStopValid()
     return passed;
 }
 
+bool GetStopPendingRetryValid()
+{
+    bool passed=true;
+    HostRenderViewConfig view;view.id="primary";view.role=HostRenderViewRole::Primary3D;
+    view.window.viewInit.viewMode=HostRenderMode::Volume;view.inputMode=HostInputMode::HostInjected;
+    view.renderWindow=vtkSmartPointer<vtkRenderWindow>::New();view.renderWindow->SetOffScreenRendering(1);view.renderWindow->SetSize(64,64);
+    HostSessionConfig config;config.renderViews={view};config.driveMode=HostDriveMode::HostDriven;config.onWorkAvailable=[]{};
+    VtkAppHostSession session(config);auto feature=std::make_shared<OwnedStopFeature>();
+    if(!Check(session.BuildSession()&&session.AttachFeature(feature)&&feature->Publish(true),
+        "stop-pending fixture"))return false;
+    const auto port=feature->data;
+    // 外部 reader 阻止 owned 结果退休；首停必须留下 StopPending，而不是 Stopping。
+    std::shared_ptr<const DataResourceLease> reader;
+    const auto snapshot=port->GetData(port->GetDataGraph(),feature->output.ref);
+    const auto access=snapshot?snapshot->lifetime.lock():nullptr;
+    if(access)reader=access->StartResourceUse(feature->output.ref,"test.external-reader");
+    if(!Check(bool(reader),"stop-pending external reader admission"))return false;
+    const bool isBlockedStop=session.Stop();
+    passed=Check(!isBlockedStop&&session.GetStopState()==HostStopState::StopPending,
+        "blocked Stop leaves the session StopPending")&&passed;
+    reader.reset();
+    const bool isRetriedStop=session.Stop();
+    passed=Check(isRetriedStop&&feature->released
+        &&session.GetStopState()==HostStopState::Stopped,
+        "released blocker allows Stop retry")&&passed;
+    (void)session.Stop();
+    passed=Check(session.GetIsStopped()&&session.GetStopState()==HostStopState::Stopped,
+        "repeated Stop keeps the stopped state")&&passed;
+    return passed;
+}
+
+bool GetBuildFailureRollbackValid()
+{
+    bool passed=true;
+    HostRenderViewConfig view;view.id="primary";view.role=HostRenderViewRole::Primary3D;
+    view.window.viewInit.viewMode=HostRenderMode::Volume;
+    // 非单位材质由 BuildAppInit 拒绝，BuildView 失败后必须走 clearBuild 回滚。
+    view.window.viewInit.material.ambient=2.0;
+    view.inputMode=HostInputMode::HostInjected;
+    view.renderWindow=vtkSmartPointer<vtkRenderWindow>::New();view.renderWindow->SetOffScreenRendering(1);view.renderWindow->SetSize(64,64);
+    HostSessionConfig invalidConfig;invalidConfig.renderViews={view};invalidConfig.driveMode=HostDriveMode::HostDriven;invalidConfig.onWorkAvailable=[]{};
+    {
+        VtkAppHostSession session(invalidConfig);
+        passed=Check(!session.BuildSession(),"invalid view config rejects BuildSession")&&passed;
+        passed=Check(session.GetIsStopped()&&session.GetStopState()==HostStopState::Stopped,
+            "failed BuildSession rolls back to Stopped")&&passed;
+    }
+    // 回滚后另建有效 Session，证明失败构建未污染后续构建/停止。
+    view.window.viewInit.material.ambient=0.1;
+    HostSessionConfig validConfig;validConfig.renderViews={view};validConfig.driveMode=HostDriveMode::HostDriven;validConfig.onWorkAvailable=[]{};
+    VtkAppHostSession session(validConfig);
+    passed=Check(session.BuildSession(),"valid session builds after rollback")&&passed;
+    passed=Check(session.Stop(),"valid session stops after rollback")&&passed;
+    return passed;
+}
+
 }
 
 bool GetResourceLifetimeTests()
@@ -687,6 +743,8 @@ bool GetResourceLifetimeTests()
     passed=GetScopedConsumerChainReleased()&&passed;
     passed=GetRoiExplicitClosureReleased()&&passed;
     passed=GetOwnedPrimaryStopValid()&&passed;
+    passed=GetStopPendingRetryValid()&&passed;
+    passed=GetBuildFailureRollbackValid()&&passed;
     passed=GetQueuedExportsProtected()&&passed;
     passed=GetFrozenReadsProtected()&&passed;
     passed=GetQueuedReadProtected()&&passed;
