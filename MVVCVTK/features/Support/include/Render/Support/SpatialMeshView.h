@@ -98,12 +98,16 @@ public:
     void SetRange(std::uint64_t firstFace=0,std::uint64_t endFace=UINT64_MAX)
     {
         if(firstFace!=m_firstFace||endFace!=m_endFace){m_firstFace=firstFace;m_endFace=endFace;m_dirty=true;m_blocks->Initialize();m_current.clear();m_styles.clear();m_tickets.clear();m_visible.clear();
-            if(m_snapshotState)++m_snapshotState->generation;m_adoptCursor=0;m_adoptedRevision=0;m_needRequery=true;}
+            if(m_snapshotState){++m_snapshotState->generation;m_snapshotState->inFlightToken.store(0,std::memory_order_release);
+                const std::lock_guard<std::mutex> lock(m_snapshotState->mutex);m_snapshotState->latest.reset();}
+            m_adoptCursor=0;m_adoptedRevision=0;m_needRequery=true;}
     }
     void SetState(const FeatureOverlayState& state)
     {
         if(state.modelToWorld!=m_state.modelToWorld||state.cursor!=m_state.cursor){m_dirty=true;m_planeDirty=true;
-            if(m_snapshotState)++m_snapshotState->generation;m_needRequery=true;}
+            if(m_snapshotState){++m_snapshotState->generation;m_snapshotState->inFlightToken.store(0,std::memory_order_release);
+                const std::lock_guard<std::mutex> lock(m_snapshotState->mutex);m_snapshotState->latest.reset();}
+            m_needRequery=true;}
         if(state.modelToWorld!=m_state.modelToWorld) {
             vtkNew<vtkMatrix4x4> matrix;matrix->DeepCopy(state.modelToWorld.data());m_actor->SetUserMatrix(matrix);
         }
@@ -162,7 +166,7 @@ public:
     bool NeedsRefresh()
     {
         if(m_dirty||m_needRequery)return true;
-        if(m_snapshotState&&m_snapshotState->inFlightGeneration.load(std::memory_order_acquire)!=0)return true;
+        if(m_snapshotState&&m_snapshotState->inFlightToken.load(std::memory_order_acquire)!=0)return true;
         if(m_renderer){
             if(auto* camera=m_renderer->GetActiveCamera()){
                 if(camera->GetMTime()!=m_lastQueryCameraTime||m_renderer->GetTiledAspectRatio()!=m_lastQueryAspect)return true;
@@ -170,7 +174,7 @@ public:
         }
         std::shared_ptr<const Snapshot> snapshot;
         {const std::lock_guard<std::mutex> lock(m_snapshotState->mutex);snapshot=m_snapshotState->latest;}
-        if(!snapshot)return m_cache!=nullptr;
+        if(!snapshot||snapshot->generation!=m_snapshotState->generation.load(std::memory_order_acquire))return m_cache!=nullptr;
         if(snapshot->revision!=m_adoptedRevision)return true;
         if(!snapshot->progress.isComplete||snapshot->hasDeferredReads)return true;
         if(m_cache&&snapshot->cacheRevision!=m_cache->GetRevision())return true;
@@ -195,19 +199,22 @@ private:
         std::mutex mutex;
         std::shared_ptr<const Snapshot> latest;
         std::atomic<std::uint64_t> generation{1};
-        std::atomic<std::uint64_t> inFlightGeneration{0};
+        // 每次准入唯一 token；旧 job 的 Lifetime 只清自己的 token，不清新 job。
+        std::atomic<std::uint64_t> inFlightToken{0};
+        std::atomic<std::uint64_t> nextToken{1};
         std::atomic<std::uint64_t> nextRevision{1};
     };
     // job 未执行即被队列销毁时也要清 inFlight；仅清自己这一代的。
     struct QueryLifetime final {
-        QueryLifetime(std::shared_ptr<SnapshotState> snapshotState,const std::uint64_t queryGeneration)
-            :state(std::move(snapshotState)),generation(queryGeneration){}
-        std::shared_ptr<SnapshotState> state;std::uint64_t generation=0;
+        QueryLifetime(std::shared_ptr<SnapshotState> snapshotState,const std::uint64_t queryToken)
+            :state(std::move(snapshotState)),token(queryToken){}
+        std::shared_ptr<SnapshotState> state;std::uint64_t token=0;
         ~QueryLifetime()
         {
             if(!state)return;
-            if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
-                state->inFlightGeneration.store(0,std::memory_order_release);
+            std::uint64_t expected=token;
+            (void)state->inFlightToken.compare_exchange_strong(expected,0,
+                std::memory_order_acq_rel,std::memory_order_acquire);
         }
     };
     void ResetSnapshotState()
@@ -229,7 +236,9 @@ private:
     {
         std::shared_ptr<const Snapshot> snapshot;
         {const std::lock_guard<std::mutex> lock(m_snapshotState->mutex);snapshot=m_snapshotState->latest;}
-        if(!snapshot||snapshot->revision==m_adoptedRevision)return false;
+        const auto generation=m_snapshotState->generation.load(std::memory_order_acquire);
+        if(!snapshot||snapshot->generation!=generation
+            ||snapshot->revision==m_adoptedRevision)return false;
         bool changed=false;
         if(snapshot->visible!=m_visible) {
             m_blocks->SetNumberOfBlocks(static_cast<unsigned>(snapshot->visible.size()));
@@ -271,7 +280,7 @@ private:
         const auto cacheRevision=m_cache->GetRevision();
         if(!m_dirty&&!m_needRequery&&cameraTime==m_lastQueryCameraTime
             &&aspect==m_lastQueryAspect&&cacheRevision==m_lastQueryCacheRevision)return;
-        if(m_snapshotState->inFlightGeneration.load(std::memory_order_acquire)!=0)return;
+        if(m_snapshotState->inFlightToken.load(std::memory_order_acquire)!=0)return;
         double world[24];camera->GetFrustumPlanes(aspect,world);
         SpatialMeshSource::Planes model{};
         for(unsigned p=0;p<6;++p)for(unsigned col=0;col<4;++col)for(unsigned row=0;row<4;++row)
@@ -290,33 +299,29 @@ private:
         m_dirty=false;m_planeDirty=false;m_needRequery=false;
         const auto state=m_snapshotState;
         const auto generation=state->generation.load(std::memory_order_acquire);
-        const auto lifetime=std::make_shared<QueryLifetime>(state,generation);
-        state->inFlightGeneration.store(generation,std::memory_order_release);
+        const auto token=state->nextToken.fetch_add(1,std::memory_order_acq_rel);
+        const auto lifetime=std::make_shared<QueryLifetime>(state,token);
+        state->inFlightToken.store(token,std::memory_order_release);
         const auto cache=m_cache;const auto queue=cache->GetQueue();
         const auto firstFace=m_firstFace;const auto endFace=m_endFace;
-        const auto token=queue->SubmitQuery([cache,state,lifetime,generation,model,firstFace,endFace,section,sectionTag](const ReadTaskQueue::Cancel& cancel){
+        const auto admitted=queue->SubmitQuery([cache,state,lifetime,generation,model,firstFace,endFace,section,sectionTag](const ReadTaskQueue::Cancel& cancel){
             RunQuery(cache,state,generation,model,firstFace,endFace,section,sectionTag,cancel);
         },false);
-        if(!token) {
-            state->inFlightGeneration.store(0,std::memory_order_release);
+        if(!admitted) {
+            // 被拒：lifetime 在函数作用域结束析构并按 token 清标记；下一 tick 重试。
             m_needRequery=true;
         }
     }
     // worker：Find + Get（锁/LRU/Submit）→ 不可变快照；不触碰任何 VTK 渲染对象。
-    // 成功/异常/取消均由 QueryLifetime 与这里共同清 inFlight（只清本代）。
+    // inFlight 只由任务寿命 QueryLifetime 按唯一 token 收口，本函数不提前清。
     static void RunQuery(const std::shared_ptr<SpatialMeshCache>& cache,
         const std::shared_ptr<SnapshotState>& state,const std::uint64_t generation,
         const SpatialMeshSource::Planes& model,const std::uint64_t firstFace,
         const std::uint64_t endFace,const std::optional<std::array<double,4>>& section,
         const std::uint64_t sectionTag,const ReadTaskQueue::Cancel& cancel)
     {
-        const auto clearInFlight=[&]{
-            const std::lock_guard<std::mutex> lock(state->mutex);
-            if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
-                state->inFlightGeneration.store(0,std::memory_order_release);
-        };
         try {
-            if(cancel&&cancel()){clearInFlight();return;}
+            if(cancel&&cancel())return;
             // 复用同一 query identity 的已发布快照，累计已就绪页；只对缺页限 32。
             std::shared_ptr<const Snapshot> previous;
             {
@@ -352,7 +357,7 @@ private:
             for(std::size_t i=0;i<count;++i) {
                 if(snapshot->meshes[i])continue;
                 if(requests>=requestLimit){snapshot->hasDeferredReads=true;continue;}
-                if(cancel&&cancel()){clearInFlight();return;}
+                if(cancel&&cancel())return;
                 ++requests;
                 const SpatialMeshCache::Key key{snapshot->visible[i],firstFace,endFace};
                 const auto read=sectionTag
@@ -372,11 +377,8 @@ private:
                     snapshot->revision=state->nextRevision.fetch_add(1,std::memory_order_acq_rel);
                     state->latest=snapshot;
                 }
-                if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
-                    state->inFlightGeneration.store(0,std::memory_order_release);
             }
         } catch(...) {
-            clearInFlight();
         }
     }
     // 切面 -> 稳定键：模型坐标量化到 1e-6（远小于体素），同一层号每次得到同一键。

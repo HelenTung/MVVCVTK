@@ -2373,7 +2373,6 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
 
 void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
 {
-    m_displayGateDirty = true;
     if (!m_isAttached || m_isDetaching || m_isClosing || !m_data) return;
     try {
         const auto binding = GetResultBinding();
@@ -2381,6 +2380,7 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
             || binding.target != m_resultBinding.target) {
             // 外部重新激活（包括 ABA）是新的业务意图；退休旧展示但不写图。
             m_resultBinding = binding;
+            m_displayGateDirty = true;
             // active 绑定已变化：历史显示代失效，回到新的 active。
             m_displayOverride.reset();
             m_displayOverrideRevision = {};
