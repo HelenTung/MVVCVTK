@@ -4954,13 +4954,48 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     // 表面测定：选区 ROI 的结果是完整表面上的选片（selectedAreaMM2/selectionMesh），
     // 选中 ROI 后单独显示选区摘要；网格点数仍是完整表面点数。
     if (button.id == "surface-run" && m_panel) {
-        auto params = Collect("GlobalAutomatic", true);
-        if (m_collectInvalid) return;
+        const auto observed = m_panel->GetObservedState();
+        const auto selectedParameters = observed.value("selectedParameters").toObject();
+        // 无 active 的历史重算：以所选正式代的规范参数构造完整请求快照，不继承面板旧草稿。
+        const bool historyOnly = !observed.value("selectedGeneration").toString().isEmpty()
+            && !observed.value("selectedIsActive").toBool()
+            && observed.value("activeGeneration").toString().isEmpty()
+            && !selectedParameters.isEmpty();
+        QJsonObject params;
+        if (historyOnly) {
+            const auto valueOrNull = [&selectedParameters](const char* key) {
+                const QLatin1String name(key);
+                return selectedParameters.contains(name)
+                    ? selectedParameters.value(name) : QJsonValue();
+            };
+            params = QJsonObject{
+                {QStringLiteral("componentSelection"), valueOrNull("componentSelection")},
+                {QStringLiteral("initialIsoValue"), valueOrNull("initialIsoValue")},
+                {QStringLiteral("materialRange"), valueOrNull("materialRange")},
+                {QStringLiteral("seedModelPoint"), valueOrNull("seedModelPoint")},
+                {QStringLiteral("minimumObjectVoxels"), valueOrNull("minimumObjectVoxels")},
+                {QStringLiteral("analysisRoi"), valueOrNull("analysisRoi")},
+                {QStringLiteral("parentGeneration"), valueOrNull("parentGeneration")}};
+        } else {
+            params = Collect("GlobalAutomatic", true);
+            if (m_collectInvalid) return;
+        }
         const auto roi = params.value("analysisRoi").toString();
-        try {
-            m_panel->SetParameters("GlobalAutomatic", params);
-            params = m_panel->GetActionParameters("GlobalAutomatic");
-        } catch (const std::exception&) {
+        if (historyOnly) {
+            // 历史重算必须落到规范快照；落参数失败时不得回退到旧面板值继续发送。
+            try {
+                m_panel->SetParameters("GlobalAutomatic", params);
+                params = m_panel->GetActionParameters("GlobalAutomatic");
+            } catch (const std::exception& error) {
+                SetStatus(QString::fromUtf8(error.what()), true);
+                return;
+            }
+        } else {
+            try {
+                m_panel->SetParameters("GlobalAutomatic", params);
+                params = m_panel->GetActionParameters("GlobalAutomatic");
+            } catch (const std::exception&) {
+            }
         }
         if (roi.isEmpty()) { SendAction("GlobalAutomatic", true); return; }
         QPointer<PrototypePage> self(this);

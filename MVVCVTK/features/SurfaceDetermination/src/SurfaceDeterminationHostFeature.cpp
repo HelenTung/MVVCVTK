@@ -1483,12 +1483,19 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
     const auto previousOverrideRevision = m_displayOverrideRevision;
     const bool previousHasPick = m_hasPickBeforeOverride;
     const bool previousPick = m_pickBeforeOverride;
+    const auto previousActiveSource = m_activeSource;
+    const auto previousActiveViews = m_activeViews;
+    const auto previousResultBinding = m_resultBinding;
     const auto previousState = GetState();
     const auto restorePrevious=[&]{
         m_displayOverride = previousOverride;
         m_displayOverrideRevision = previousOverrideRevision;
         m_hasPickBeforeOverride = previousHasPick;
         m_pickBeforeOverride = previousPick;
+        // 无 active 分支会重建投影源/视图/绑定；拒绝时必须回到调用前状态。
+        m_activeSource = previousActiveSource;
+        m_activeViews = previousActiveViews;
+        m_resultBinding = previousResultBinding;
         (void)RemoveDisplay();
         m_isDisplayPending = !SetDisplayProjection();
         if (m_isDisplayPending) return false;
@@ -1519,8 +1526,8 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
     // 计算/预览在途或显示准备未收口时不切换；由调用方给用户 reason。
     if (!m_requests.empty() || m_isDisplayPending) return false;
     const auto active = m_store.GetGeneration();
-    if (!active || active->purpose != SurfaceTaskPurpose::Determine) return false;
-    if (revision == active->dataRevision) return SetDisplayedGeneration(DataRevisionRef{});
+    if (active && active->purpose != SurfaceTaskPurpose::Determine) return false;
+    if (active && revision == active->dataRevision) return SetDisplayedGeneration(DataRevisionRef{});
     const auto graph = m_data->GetDataGraph();
     const auto snapshot = m_data->GetData(graph, revision);
     const auto* payload = snapshot
@@ -1528,8 +1535,33 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
     const auto generation = payload ? payload->GetGeneration() : nullptr;
     if (!generation || generation->purpose != SurfaceTaskPurpose::Determine
         || generation->resultScope != m_activeScope || !generation->triangleIndices) return false;
-    // 同源限制：跨源历史的 2D 截线缺少当前 source grid，保守拒绝。
-    if (!(generation->sourceRevision == active->sourceRevision)) return false;
+    if (active) {
+        // 同源限制：跨源历史的 2D 截线缺少当前 source grid，保守拒绝。
+        if (!(generation->sourceRevision == active->sourceRevision)) return false;
+    } else {
+        // L3：清除正式表面后仍可切换历史显示。没有 active 代时按“历史源是否仍是当前输入”
+        // 校验（与 active 存在时比较 sourceRevision 同口径），并重建显示投影所需的活动源与视图；
+        // active 绑定保持为空，重新生成仍走正常请求路径。
+        const auto currentSource = m_data->GetPrimaryImage();
+        if (!currentSource || !currentSource->data
+            || currentSource->data->self != generation->sourceRevision) return false;
+        auto views = m_activeViews;
+        if (views.empty()) {
+            auto targets = m_config.defaultStart.targetViews;
+            if (!GetTargetsUsed(targets)) targets.viewRoles = { HostRenderViewRole::Primary3D };
+            views = GetTargetViews(targets);
+            if (views.empty()) return false;
+        }
+        // m_resultBinding 是“已投影业务意图”的比较基准。只有确认业务绑定为空（清除墓碑）
+        // 才能同步；若外部已激活新 target 而 OnHostTick 尚未投影，先拒绝本次历史切换，
+        // 由既有 SetBindingProjection 接管，不能把未应用 target 记成已应用。
+        const auto binding = GetResultBinding();
+        if (binding.target) return false;
+        // active 已清空：用当前输入重建投影源，后续 tick 的同源性检查也用它。
+        m_activeSource = currentSource;
+        m_activeViews = std::move(views);
+        m_resultBinding = binding;
+    }
     if (!m_hasPickBeforeOverride) {
         m_pickBeforeOverride = GetState().isObjectPickingEnabled;
         m_hasPickBeforeOverride = true;
@@ -2196,6 +2228,11 @@ bool SurfaceDeterminationHostFeature::Impl::ClearResult()
     m_previewSource.reset(); m_previewViews.clear();
     RemoveContourPreview();
     m_store.ClearGeneration();
+    // 清除结果同时退出历史显示覆盖，避免后续 tick/投影再次复用旧覆盖。
+    m_displayOverride.reset();
+    m_displayOverrideRevision = {};
+    m_hasPickBeforeOverride = false;
+    m_pickBeforeOverride = false;
     m_activeSource.reset(); m_activeViews.clear();
     m_isDisplayPending = false;
     SurfaceDeterminationState idle;
@@ -2785,6 +2822,11 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
         RemoveContourPreview();
         m_resultBinding = std::move(committed.bindings.back());
         m_store.SetGeneration(published);
+        // 新正式结果即成为当前代：退出历史显示覆盖，重新生成后显示新结果而非旧历史。
+        m_displayOverride.reset();
+        m_displayOverrideRevision = {};
+        m_hasPickBeforeOverride = false;
+        m_pickBeforeOverride = false;
         m_displayOperation = request.operation;
         m_displayOperation.status = FeatureRunStatus::Succeeded;
         m_displayOperation.progress = 1.0;

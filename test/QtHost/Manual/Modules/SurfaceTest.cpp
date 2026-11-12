@@ -87,6 +87,8 @@ QJsonObject GetFormalParameters(const SurfaceGenerationSnapshot& snapshot)
     if(p.componentSelection==SurfaceComponentSelection::Seeded)formal["seedModelPoint"]=p.seedModelPoint?QJsonValue(GetValues(*p.seedModelPoint)):QJsonValue();
     formal["minimumObjectVoxels"]=QString::number(p.minimumObjectVoxels);
     formal["analysisRoi"]=p.analysisRoi?GetRefText(*p.analysisRoi):QString();
+    // 完整请求快照：历史重算按该代当时的父结果重建，不能混入当前草稿。
+    formal["parentGeneration"]=p.parentGeneration?GetRefText(*p.parentGeneration):QString();
     return formal;
 }
 QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& feature,QJsonObject& formalStatistics,
@@ -524,7 +526,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         QJsonObject defaults;
         if (action == "Visibility") defaults = {{"isVisible", true}};
         if (action == "Stop") defaults = {{"targetRequestId", "0"}};
-        panel->AttachAction(action, defaults, [panel, feature, action](auto id, const auto& params) {
+        panel->AttachAction(action, defaults, [panel, feature, action, selectedSurface, selectedPinned, lastCurrentSurface](auto id, const auto& params) {
             SurfaceDeterminationRequest request = SurfaceClearRequest{};
             if (action == "Visibility") {
                 SurfaceVisibilityRequest visibility;
@@ -538,7 +540,14 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             else if (action == "Stop") { panel->CancelReadTasks();request = SurfaceStopRequest{GetId(params["targetRequestId"])}; }
             else if (action == "ClearPreview") request = SurfaceClearPreviewRequest{};
             const QPointer<ModulePanel> owner(panel);
-            const auto admission = feature->SendRequest(std::move(request), [owner, id](SurfaceDeterminationResult result) {
+            const auto admission = feature->SendRequest(std::move(request), [owner, id, action, selectedSurface, selectedPinned, lastCurrentSurface](SurfaceDeterminationResult result) {
+                // 清除正式表面成功后回到“无正式结果”态：旧代仍留在图历史里可浏览/整删，
+                // 但不能继续充当历史选中，否则 run 会被“历史表面只读”永久禁用。
+                if (action == "Clear" && result.status == SurfaceResultStatus::Succeeded) {
+                    *selectedSurface = DataRevisionRef{};
+                    *selectedPinned = false;
+                    *lastCurrentSurface = DataRevisionRef{};
+                }
                 if (owner) owner->SetComplete(id, result.status == SurfaceResultStatus::Succeeded ? "Succeeded"
                     : result.status == SurfaceResultStatus::Cancelled ? "Cancelled" : "Failed",
                     {{"requestId", QString::number(result.requestId)}, {"message", QString::fromStdString(result.message)}});
