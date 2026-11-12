@@ -222,6 +222,20 @@ public:
     void DiscardRoiDraft(bool showFeedback = false);
     // 取消/清草稿后收口页面草稿状态：页面不能继续用 m_userEdited 冒充草稿。
     void ClearRoiPageDraftState();
+    // ④ ROI 自动命名：取创建模式按钮的实际文案（如 Box/球/矩形），
+    // 进程内按 source+模式单调分配序号；草稿/取消不占号，编辑不重命名。
+    QString CurrentRoiCreationModeLabel() const;
+    QString RoiCreationModeLabel(const QString& encoded) const;
+    // 预览包围盒等外部入口在创建时固定源键，成功结算按该键入账，跨源不串号。
+    QString RoiAutoNameSourceKey() const;
+    QString PeekRoiCreationName(const QString& sourceKey, const QString& modeLabel, int& ordinal) const;
+    void CommitRoiCreationName(const QString& sourceKey, const QString& modeLabel, int ordinal);
+    // 成功结算前核对实际保存的 ROI 名称/源与创建上下文；描述符不可读时返回 true 并记录未核。
+    bool RoiSavedMatchesCreation(const QString& roiRef, const QString& sourceKey,
+        const QString& expectedName) const;
+    // 外部预览等入口在 Begin 前登记草稿意图；后续 SetDraft/Commit 前核验仍持有该意图。
+    quint64 BeginRoiDraftIntent();
+    bool IsRoiDraftIntentCurrent(quint64 serial) const;
     // 测试与树端共用页面动作入口：页脚按钮已移除，动作仍走原提交链。
     bool InvokePageAction(const QString& id);
     bool IsPageActionEnabled(const QString& id) const;
@@ -446,12 +460,40 @@ private:
     // startDraft 为 false 时直接发送运算动作，由适配层按源域隐式建立草稿。
     void StartRoiOperation(const QString& action, const QJsonObject& params,
         const QString& resultName, const QString& editRef, bool startDraft = true);
-    void CommitRoiOperation(const QString& resultName);
+    void CommitRoiOperation(const QString& resultName, quint64 operationSerial, quint64 formSerial);
+    // 仅当 operationSerial 仍是当前运算代际时清 pending；返回 false 表示已有新运算接管。
+    bool EndRoiOperation(quint64 operationSerial);
     bool RunRoiOperation();
     // 区域显示：把“显示”页签的体渲染/边界设置下发到 SetPresentation。
     void SendRoiPresentation();
     void SyncRoiExpression();
     QString NextRoiResultName(const QString& base) const;
+    // 自动命名的页面侧状态：候选只在创建成功后计入序号；失败/取消保留原默认名。
+    QString RoiDraftNameText() const;
+    void SetRoiDraftNameText(const QString& name);
+    QString RoiSourceDatasetId() const;
+    // 本次创建上下文：source 键/表单代际在分配候选时固定，异步成功结算按该上下文入账。
+    struct RoiCreationAttempt final {
+        QString sourceKey;
+        QString modeLabel;
+        int ordinal = 0;
+        QString name;
+    };
+    bool IsAutoRoiName(const QString& name) const;
+    // 把任意源修订解析为与 RoiSourceDatasetId 同口径的源键（datasetId 优先、否则修订文本）。
+    // resolvedDatasetId 用于区分“已核 datasetId”与“仅按修订文本回退”。
+    QString RoiSourceKeyForRevision(const DataRevisionRef& revision,
+        bool* resolvedDatasetId = nullptr) const;
+    void AssignRoiCreationName(const QString& modeLabel);
+    // 按请求上下文结算；返回 false 表示本次提交已被新表单代际取代，不再改页面状态。
+    bool SettleRoiCreationName(const std::shared_ptr<RoiCreationAttempt>& attempt, quint64 formSerial,
+        bool succeeded, const QString& savedRoi = QString());
+    // 只复位表单候选/代际，不撤销已提交请求稍后的成功结算（请求回调持有自己的 attempt）。
+    void ResetRoiCreationForm();
+    std::shared_ptr<RoiCreationAttempt> m_roiCreationAttempt; // 表单候选（尚未提交）
+    QString m_roiAutoNameText;                                 // 最近一次自动候选名
+    quint64 m_roiFormSerial = 0;                               // 表单/请求代际
+    quint64 m_roiOperationSerial = 0;                          // 运算代际
     // 对齐页“打开参考文件…”选中的参考文档路径；开始对齐时先导入该文档。
     QString m_referenceDocumentPath;
     // 孔隙检测阈值的三种表示（比例/绝对值/滑杆）共享同一取值；记录最后编辑源。

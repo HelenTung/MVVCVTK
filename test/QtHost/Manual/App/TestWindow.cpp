@@ -3028,12 +3028,23 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
                 minimumThickness = descriptor->spacing[axis] * 0.5;
         size.append(std::max(high[axis] - low[axis], minimumThickness));
     }
+    // ④ 命名：预览包围盒按 Box 模式按钮的实际文案生成“Box模式ROI N”，不硬编码“预览包围盒”。
+    QPointer<PrototypePage> roiAutoPage(dynamic_cast<PrototypePage*>(GetPageWidget(QStringLiteral("roi"))));
+    auto roiModeLabel = roiAutoPage ? roiAutoPage->RoiCreationModeLabel(QStringLiteral("shape:Box")) : QString();
+    if (roiModeLabel.isEmpty()) roiModeLabel = QStringLiteral("Box");
+    // 创建时固定源键：产品终态与页面 completion 之间切源也不会把序号记到新源。
+    const auto roiSourceKey = roiAutoPage ? roiAutoPage->RoiAutoNameSourceKey() : QString();
+    // 预览链登记草稿意图：页面新提交/模式重置/其它预览链会推进代际，本链在写草稿前失效。
+    const quint64 roiDraftSerial = roiAutoPage ? roiAutoPage->BeginRoiDraftIntent() : 0;
+    int roiOrdinal = 0;
+    const auto roiName = roiAutoPage ? roiAutoPage->PeekRoiCreationName(roiSourceKey, roiModeLabel, roiOrdinal)
+        : QStringLiteral("预览包围盒");
     const QJsonObject patch{{QStringLiteral("shape"), QStringLiteral("Box")},
         {QStringLiteral("centerMM"), center}, {QStringLiteral("sizeMM"), size},
         {QStringLiteral("direction3D"), QJsonArray{1, 0, 0, 0, 1, 0, 0, 0, 1}},
         {QStringLiteral("selectionMode"), QStringLiteral("Replace")},
         {QStringLiteral("outputMode"), QStringLiteral("CreateNew")},
-        {QStringLiteral("name"), QStringLiteral("预览包围盒")},
+        {QStringLiteral("name"), roiName.isEmpty() ? QStringLiteral("预览包围盒") : roiName},
         {QStringLiteral("group"), QStringLiteral("")},
         {QStringLiteral("isArchived"), false},
         {QStringLiteral("description"), QStringLiteral("来自表面预览 %1 的点集包围盒").arg(previewId)}};
@@ -3044,7 +3055,7 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
     GetRuntime().surfacePreviewRestart = false;
     roiPanel->SetParameterPatch(QStringLiteral("SetDraft"), patch);
     roiPanel->SendAction(QStringLiteral("Begin"), patch,
-        [this, roiPanel, patch, previewId](const QString& status, const QJsonObject& result) {
+        [this, roiPanel, roiAutoPage, roiSourceKey, roiModeLabel, roiOrdinal, roiName, roiDraftSerial, patch, previewId](const QString& status, const QJsonObject& result) {
             std::cout << "ROI_FROM_PREVIEW step=begin status=" << status.toStdString()
                       << " message=" << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
             if (!roiPanel || status != QStringLiteral("Succeeded")) {
@@ -3052,9 +3063,14 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
                 ShowMessage(message.isEmpty() ? QStringLiteral("创建区域失败。") : message);
                 return;
             }
+            // 旧预览链不再向已接管的新草稿写 patch。
+            if (roiAutoPage && !roiAutoPage->IsRoiDraftIntentCurrent(roiDraftSerial)) {
+                std::cout << "ROI_FROM_PREVIEW_STALE step=draft serial=" << roiDraftSerial << '\n';
+                return;
+            }
             roiPanel->SetParameterPatch(QStringLiteral("SetDraft"), patch);
             roiPanel->SendAction(QStringLiteral("SetDraft"), patch,
-                [this, roiPanel, patch, previewId](const QString& draftStatus, const QJsonObject& draftResult) {
+                [this, roiPanel, roiAutoPage, roiSourceKey, roiModeLabel, roiOrdinal, roiName, roiDraftSerial, patch, previewId](const QString& draftStatus, const QJsonObject& draftResult) {
                     std::cout << "ROI_FROM_PREVIEW step=draft status=" << draftStatus.toStdString()
                               << " message=" << draftResult.value(QStringLiteral("message")).toString().toStdString() << '\n';
                     if (!roiPanel || draftStatus != QStringLiteral("Succeeded")) {
@@ -3062,8 +3078,13 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
                         ShowMessage(message.isEmpty() ? QStringLiteral("设置区域范围失败。") : message);
                         return;
                     }
+                    // 旧预览链不得 Commit 已接管的新草稿。
+                    if (roiAutoPage && !roiAutoPage->IsRoiDraftIntentCurrent(roiDraftSerial)) {
+                        std::cout << "ROI_FROM_PREVIEW_STALE step=commit serial=" << roiDraftSerial << '\n';
+                        return;
+                    }
                     roiPanel->SendAction(QStringLiteral("Commit"), {},
-                        [this, roiPanel, previewId](const QString& commitStatus, const QJsonObject& commitResult) {
+                        [this, roiPanel, roiAutoPage, roiSourceKey, roiModeLabel, roiOrdinal, roiName, previewId](const QString& commitStatus, const QJsonObject& commitResult) {
                             const auto ref = commitResult.value(QStringLiteral("roi")).toString();
                             std::cout << "ROI_FROM_PREVIEW step=commit status=" << commitStatus.toStdString()
                                       << " roi=" << ref.toStdString()
@@ -3071,7 +3092,11 @@ void TestWindow::CreateRoiFromSurfacePreview(const QJsonObject& values)
                             if (!roiPanel || commitStatus != QStringLiteral("Succeeded")) {
                                 const auto message = commitResult.value(QStringLiteral("message")).toString();
                                 ShowMessage(message.isEmpty() ? QStringLiteral("保存区域失败。") : message);
+                                return;
                             }
+                            // 只有创建成功且实际保存的名称/源与创建上下文一致时才占号。
+                            if (roiAutoPage && roiAutoPage->RoiSavedMatchesCreation(ref, roiSourceKey, roiName))
+                                roiAutoPage->CommitRoiCreationName(roiSourceKey, roiModeLabel, roiOrdinal);
                         });
                 });
         });
