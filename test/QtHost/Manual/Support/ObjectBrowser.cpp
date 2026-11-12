@@ -1348,11 +1348,11 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                 if (base.contains(QStringLiteral("裁切"))) key = QStringLiteral("crop");
                 else if (base.contains(QStringLiteral("校正"))) key = QStringLiteral("calibration");
             }
-            if (key.isEmpty()) { ++m_unattributedCount; continue; }
             // 源自身的体数据已作为 volume 行；其它体数据才作为对象归入算法父节点。
             if (child["isVolume"].toBool() && volumeNodeBySource.contains(sourceId)
                 && child["ref"].toString() == volumeNodeBySource.value(sourceId).value("ref").toString())
                 continue;
+            if (key.isEmpty()) { ++m_unattributedCount; continue; }
             child["sourceDatasetId"] = sourceId;
             child["parentKey"] = key;
             if (child["kind"].toString() == "part-batch") {
