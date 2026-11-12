@@ -419,6 +419,7 @@ private:
     std::uint64_t m_resultRevision = 0;
     DataBinding m_resultBinding;
     bool m_isDisplayPending = false;
+    bool m_displayGateDirty = true;
     bool m_isAttached = false;
     bool m_isInputAttached=false;
     bool m_isClosing=false,m_pickOwnerActive=false;
@@ -612,6 +613,21 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
         if (!complete) break;
         SetRequestComplete(std::move(*complete));
     }
+    // dirty/revision 门控：无变化的 tick 不进入逐 binding 的显示推进。
+    bool needsDisplay = m_displayGateDirty || m_isDisplayPending;
+    if (!needsDisplay) {
+        const auto needsView = [](auto& bindings) {
+            for (auto& binding : bindings) {
+                FeatureInternal::SpatialMeshView* view = nullptr;
+                if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay)) view = &mesh->GetDisplay();
+                else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay)) view = &slice->GetDisplay();
+                if (view && view->NeedsRefresh()) return true;
+            }
+            return false;
+        };
+        needsDisplay = needsView(m_bindings) || needsView(m_objectBindings);
+    }
+    if (!needsDisplay) return true;
     bool changed=false,displayComplete=!m_isDisplayPending,displayFailed=m_isDisplayPending&&!m_displayPrepareError.empty();
     std::uint64_t requested=0,loaded=0;std::string displayMessage=m_displayPrepareError;
     for(auto& binding:m_bindings) {
@@ -636,6 +652,7 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
         (void)ClearObjectSelection(SurfaceResultStatus::Failed,SurfaceFailureReason::DisplayFailed);
     }
     if(changed)(void)SendDisplayDelta();
+    m_displayGateDirty = false;
     return true;
 }
 
@@ -2129,6 +2146,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
 
 bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
 {
+    m_displayGateDirty = true;
     // 契约：ClearPreview 只终止并移除“预览”。没有预览时必须是无副作用的空操作，
     // 不得移除正式显示、改写正式状态或清空也用于正式结果的成员。
     // 页面/模式退出只会走到本函数；正式结果生命周期必须完全独立。
@@ -2288,6 +2306,7 @@ void SurfaceDeterminationHostFeature::Impl::SetDisplayFailure(const std::uint64_
 
 bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
 {
+    m_displayGateDirty = true;
     const auto generation = GetDisplayGeneration();
     if (!generation || !m_host) return RemoveDisplay();
     const bool isPreview = generation->purpose == SurfaceTaskPurpose::Preview;
@@ -2354,6 +2373,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
 
 void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
 {
+    m_displayGateDirty = true;
     if (!m_isAttached || m_isDetaching || m_isClosing || !m_data) return;
     try {
         const auto binding = GetResultBinding();

@@ -17,6 +17,8 @@
 #include <vtkWeakPointer.h>
 #include <functional>
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <set>
 #include <climits>
 #include <cmath>
@@ -27,7 +29,7 @@
 
 namespace FeatureInternal {
 
-// 一个视图一个批量 actor；只在相机/模型/切片变化时查 BVH，完成块在 owner 线程挂接。
+// 一个视图一个批量 actor；查询/缓存操作在 worker 完成，UI 只做 SetBlock 与 VTK 挂接。
 // 本类没有后台线程，也不认识对象编号；Feature 通过正式面范围设置选择。
 class SpatialMeshView final {
 public:
@@ -70,7 +72,7 @@ public:
         return progress;
     }
     const vtkSmartPointer<vtkMultiBlockDataSet>& GetBlocks() const noexcept {return m_blocks;}
-    void SetInputData(vtkDataObject* data){m_cache.reset();m_mapper->SetInputDataObject(data);}
+    void SetInputData(vtkDataObject* data){m_cache.reset();m_mapper->SetInputDataObject(data);ResetSnapshotState();}
     void SetCache(std::shared_ptr<SpatialMeshCache> cache,std::size_t cacheTarget,
         std::function<void()> requestFrame={},std::optional<std::array<double,3>> sliceNormal={})
     {
@@ -80,14 +82,17 @@ public:
         if(m_sliceNormal)m_cache=std::make_shared<SpatialMeshCache>(m_cache->GetSourceOwner(),m_cache->GetQueue(),m_cacheTarget,SpatialMeshCache::Decorate{},true);
         m_mapper->SetInputDataObject(m_blocks);m_dirty=true;m_planeDirty=true;m_cameraTime=0;m_cacheRevision=0;m_sectionTag=0;m_section={};
         m_blocks->Initialize();m_current.clear();m_styles.clear();m_tickets.clear();m_visible.clear();m_progress={};m_progress.isComplete=false;
+        ResetSnapshotState();
     }
     void SetRange(std::uint64_t firstFace=0,std::uint64_t endFace=UINT64_MAX)
     {
-        if(firstFace!=m_firstFace||endFace!=m_endFace){m_firstFace=firstFace;m_endFace=endFace;m_dirty=true;m_blocks->Initialize();m_current.clear();m_styles.clear();m_tickets.clear();m_visible.clear();}
+        if(firstFace!=m_firstFace||endFace!=m_endFace){m_firstFace=firstFace;m_endFace=endFace;m_dirty=true;m_blocks->Initialize();m_current.clear();m_styles.clear();m_tickets.clear();m_visible.clear();
+            if(m_snapshotState)++m_snapshotState->generation;m_adoptCursor=0;m_adoptedRevision=0;m_needRequery=true;}
     }
     void SetState(const FeatureOverlayState& state)
     {
-        if(state.modelToWorld!=m_state.modelToWorld||state.cursor!=m_state.cursor){m_dirty=true;m_planeDirty=true;}
+        if(state.modelToWorld!=m_state.modelToWorld||state.cursor!=m_state.cursor){m_dirty=true;m_planeDirty=true;
+            if(m_snapshotState)++m_snapshotState->generation;m_needRequery=true;}
         if(state.modelToWorld!=m_state.modelToWorld) {
             vtkNew<vtkMatrix4x4> matrix;matrix->DeepCopy(state.modelToWorld.data());m_actor->SetUserMatrix(matrix);
         }
@@ -119,14 +124,14 @@ public:
         DetachRenderer();m_renderer=renderer;
         if(renderer)m_observerTag=renderer->AddObserver(vtkCommand::StartEvent,m_observer,1.0F);
         if(renderer&&m_selection){renderer->AddActor(m_selection->GetActor());m_selection->AttachRenderer(renderer);}
-        m_dirty=true;
+        m_dirty=true;m_needRequery=true;
     }
     void DetachRenderer() noexcept
     {
         assert(!m_renderer||std::this_thread::get_id()==m_ownerThread);
         if(m_renderer&&m_observerTag)m_renderer->RemoveObserver(m_observerTag);
         if(m_selection){if(m_renderer)m_renderer->RemoveActor(m_selection->GetActor());m_selection->DetachRenderer();}
-        m_observerTag=0;m_renderer=nullptr;
+        m_observerTag=0;m_renderer=nullptr;ResetSnapshotState();
     }
 
     bool Refresh() noexcept
@@ -142,82 +147,203 @@ public:
         try{if(m_renderer){if(auto* camera=m_renderer->GetActiveCamera())m_cameraTime=camera->GetMTime();m_aspect=m_renderer->GetTiledAspectRatio();}}catch(...){}
         m_cacheRevision=m_cache?m_cache->GetRevision():0;return true;
     }
+    // 轻量门控：是否需要本 tick 推进（不取 cache 锁，仅原子/短快照锁）。
+    bool NeedsRefresh()
+    {
+        if(m_dirty||m_needRequery)return true;
+        if(m_snapshotState&&m_snapshotState->inFlightGeneration.load(std::memory_order_acquire)!=0)return true;
+        if(m_renderer){
+            if(auto* camera=m_renderer->GetActiveCamera()){
+                if(camera->GetMTime()!=m_lastQueryCameraTime||m_renderer->GetTiledAspectRatio()!=m_lastQueryAspect)return true;
+            }
+        }
+        std::shared_ptr<const Snapshot> snapshot;
+        {const std::lock_guard<std::mutex> lock(m_snapshotState->mutex);snapshot=m_snapshotState->latest;}
+        if(!snapshot)return m_cache!=nullptr;
+        if(snapshot->revision!=m_adoptedRevision)return true;
+        if(!snapshot->progress.isComplete||snapshot->hasDeferredReads)return true;
+        if(m_cache&&snapshot->cacheRevision!=m_cache->GetRevision())return true;
+        return false;
+    }
+private:
+    static constexpr std::size_t adoptBlockLimit=64;
+    static constexpr std::size_t requestLimit=32;
+    // worker 产出的不可变帧；meshes/tickets 只读，UI 在锁外挂接。
+    struct Snapshot final {
+        std::uint64_t revision=0,styleVersion=0;
+        std::vector<std::uint64_t> visible;
+        std::vector<vtkSmartPointer<vtkPolyData>> meshes;
+        std::vector<std::shared_ptr<const void>> tickets;
+        Progress progress;
+        std::array<double,4> section{};
+        std::uint64_t sectionTag=0,cacheRevision=0;
+        bool hasDeferredReads=false;
+    };
+    struct SnapshotState final {
+        std::mutex mutex;
+        std::shared_ptr<const Snapshot> latest;
+        std::atomic<std::uint64_t> generation{1};
+        std::atomic<std::uint64_t> inFlightGeneration{0};
+        std::atomic<std::uint64_t> nextRevision{1};
+        // 每次查询最多提交 requestLimit 个 Get，起点轮转，避免后段块永远排不到。
+        std::atomic<std::size_t> nextQueryStart{0};
+    };
+    // job 未执行即被队列销毁时也要清 inFlight；仅清自己这一代的。
+    struct QueryLifetime final {
+        QueryLifetime(std::shared_ptr<SnapshotState> snapshotState,const std::uint64_t queryGeneration)
+            :state(std::move(snapshotState)),generation(queryGeneration){}
+        std::shared_ptr<SnapshotState> state;std::uint64_t generation=0;
+        ~QueryLifetime()
+        {
+            if(!state)return;
+            if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
+                state->inFlightGeneration.store(0,std::memory_order_release);
+        }
+    };
+    void ResetSnapshotState()
+    {
+        m_snapshotState=std::make_shared<SnapshotState>();
+        m_adoptedRevision=0;m_adoptCursor=0;m_needRequery=true;
+        m_lastQueryCameraTime=0;m_lastQueryAspect=0;m_lastQueryCacheRevision=0;
+    }
     bool RefreshImpl()
     {
         if(!m_cache||!m_renderer)return false;
         assert(std::this_thread::get_id()==m_ownerThread);
+        const bool changed=AdoptSnapshot();
+        MaybeStartQuery();
+        return changed;
+    }
+    // UI：锁内取快照引用，锁外做 VTK SetBlock；每 tick 至多 adoptBlockLimit 次。
+    bool AdoptSnapshot()
+    {
+        std::shared_ptr<const Snapshot> snapshot;
+        {const std::lock_guard<std::mutex> lock(m_snapshotState->mutex);snapshot=m_snapshotState->latest;}
+        if(!snapshot||snapshot->revision==m_adoptedRevision)return false;
         bool changed=false;
-        auto* camera=m_renderer->GetActiveCamera();if(!camera)return false;
+        if(snapshot->visible!=m_visible) {
+            m_blocks->SetNumberOfBlocks(static_cast<unsigned>(snapshot->visible.size()));
+            m_visible=snapshot->visible;
+            m_current.assign(m_visible.size(),nullptr);
+            m_styles.assign(m_visible.size(),0);
+            m_tickets.assign(m_visible.size(),{});
+            m_adoptCursor=0;changed=true;
+        }
+        else if(snapshot->revision!=m_adoptedRevision)m_adoptCursor=0;
+        std::size_t adopted=0;
+        while(m_adoptCursor<snapshot->visible.size()&&adopted<adoptBlockLimit) {
+            const auto index=m_adoptCursor++;
+            if(index>=snapshot->meshes.size()||!snapshot->meshes[index])continue;
+            if(index<m_current.size()&&m_current[index]==snapshot->meshes[index])continue;
+            m_blocks->SetBlock(static_cast<unsigned>(index),snapshot->meshes[index]);
+            if(index<m_current.size())m_current[index]=snapshot->meshes[index];
+            if(index<m_styles.size())m_styles[index]=snapshot->styleVersion;
+            if(index<m_tickets.size())m_tickets[index]=snapshot->tickets[index];
+            changed=true;++adopted;
+        }
+        m_progress=snapshot->progress;
+        if(m_adoptCursor<snapshot->visible.size())m_progress.isComplete=false;
+        m_section=snapshot->section;m_sectionTag=snapshot->sectionTag;
+        if(m_adoptCursor>=snapshot->visible.size())m_adoptedRevision=snapshot->revision;
+        if((!snapshot->progress.isComplete&&!snapshot->progress.hasFailure)||snapshot->hasDeferredReads) {
+            m_needRequery=true;
+            if(m_requestFrame)m_requestFrame();
+        }
+        return changed;
+    }
+    // UI：只采集值并入队；Find/Get/LRU/锁全部在 RunQuery（worker）。
+    void MaybeStartQuery()
+    {
+        if(!m_cache||!m_renderer)return;
+        auto* camera=m_renderer->GetActiveCamera();if(!camera)return;
         const auto cameraTime=camera->GetMTime();
         const auto aspect=m_renderer->GetTiledAspectRatio();
         const auto cacheRevision=m_cache->GetRevision();
-        const auto before=m_progress;
-        if(m_failedRefresh&&!m_dirty&&cameraTime==m_cameraTime&&aspect==m_aspect&&cacheRevision==m_cacheRevision)return false;
-        m_failedRefresh=false;
-        if(!m_dirty&&cameraTime==m_cameraTime&&aspect==m_aspect&&cacheRevision==m_cacheRevision&&m_progress.isComplete)return false;
-        if(m_dirty||cameraTime!=m_cameraTime||aspect!=m_aspect) {
-            const bool recut=m_sliceNormal&&m_planeDirty;
-            std::optional<std::array<double,4>> section;
-            std::uint64_t sectionTag=0;
-            if(m_sliceNormal) {
-                vtkNew<vtkPlane> plane;
-                if(!SliceContourPlane::SetPlane(*plane,m_state.cursor,*m_sliceNormal,m_state.modelToWorld))throw std::invalid_argument("Display transform is singular.");
-                const std::array<double,3> origin{plane->GetOrigin()[0],plane->GetOrigin()[1],plane->GetOrigin()[2]};
-                const std::array<double,3> normal{plane->GetNormal()[0],plane->GetNormal()[1],plane->GetNormal()[2]};
-                section=std::array<double,4>{normal[0],normal[1],normal[2],-(normal[0]*origin[0]+normal[1]*origin[1]+normal[2]*origin[2])};
-                // 键 = 表面修订（缓存生命周期内固定）+ 切片轴与层号（由切面唯一确定）；
-                // 同一位置的截线在批次条目内复用，切换回旧位置不再重读、重切。
-                sectionTag=SectionTag(*section);m_section=*section;m_sectionTag=sectionTag;
-            }
-            double world[24];m_renderer->GetActiveCamera()->GetFrustumPlanes(aspect,world);
-            SpatialMeshSource::Planes model{};
-            for(unsigned p=0;p<6;++p)for(unsigned col=0;col<4;++col)for(unsigned row=0;row<4;++row)
-                model[p][col]+=world[4*p+row]*m_state.modelToWorld[4*row+col];
-            // 缓存目标只影响回收和并发；完整可见集合始终持续排队，不因总页数拒绝。
-            const auto query=m_cache->GetSource().Find(model,m_cache->GetSource().GetBatchCount(),m_firstFace,m_endFace,{},section);
-            m_cameraTime=cameraTime;m_aspect=aspect;m_dirty=false;m_planeDirty=false;
-            if(!query.isComplete||query.batches.size()>UINT_MAX)throw std::length_error("Display block index representation overflow.");
-            if(recut||m_visible!=query.batches) {
-                std::vector<vtkSmartPointer<vtkPolyData>> next(query.batches.size());
-                std::vector<std::uint64_t> styles(next.size());std::vector<std::shared_ptr<const void>> tickets(next.size());
-                if(!recut)for(std::size_t i=0;i<query.batches.size();++i){const auto old=std::lower_bound(m_visible.begin(),m_visible.end(),query.batches[i]);if(old!=m_visible.end()&&*old==query.batches[i]){const auto index=static_cast<std::size_t>(old-m_visible.begin());next[i]=m_current[index];styles[i]=m_styles[index];tickets[i]=m_tickets[index];}}
-                m_blocks->SetNumberOfBlocks(static_cast<unsigned>(next.size()));
-                for(std::size_t i=0;i<next.size();++i)m_blocks->SetBlock(static_cast<unsigned>(i),next[i]);
-                m_visible=query.batches;m_current=std::move(next);m_styles=std::move(styles);m_tickets=std::move(tickets);changed=true;
-            }
-            m_progress={};m_progress.requested=m_visible.size();
+        if(!m_dirty&&!m_needRequery&&cameraTime==m_lastQueryCameraTime
+            &&aspect==m_lastQueryAspect&&cacheRevision==m_lastQueryCacheRevision)return;
+        if(m_snapshotState->inFlightGeneration.load(std::memory_order_acquire)!=0)return;
+        double world[24];camera->GetFrustumPlanes(aspect,world);
+        SpatialMeshSource::Planes model{};
+        for(unsigned p=0;p<6;++p)for(unsigned col=0;col<4;++col)for(unsigned row=0;row<4;++row)
+            model[p][col]+=world[4*p+row]*m_state.modelToWorld[4*row+col];
+        std::optional<std::array<double,4>> section;std::uint64_t sectionTag=0;
+        if(m_sliceNormal) {
+            vtkNew<vtkPlane> plane;
+            if(!SliceContourPlane::SetPlane(*plane,m_state.cursor,*m_sliceNormal,m_state.modelToWorld))throw std::invalid_argument("Display transform is singular.");
+            const std::array<double,3> origin{plane->GetOrigin()[0],plane->GetOrigin()[1],plane->GetOrigin()[2]};
+            const std::array<double,3> normal{plane->GetNormal()[0],plane->GetNormal()[1],plane->GetNormal()[2]};
+            section=std::array<double,4>{normal[0],normal[1],normal[2],-(normal[0]*origin[0]+normal[1]*origin[1]+normal[2]*origin[2])};
+            sectionTag=SectionTag(*section);
         }
-        m_progress.loaded=0;m_progress.hasFailure=false;m_progress.message.clear();
-        std::size_t adopted=0,requests=0;const auto style=m_cache->GetStyleVersion();
-        for(std::size_t i=0;i<m_visible.size();++i) {
-            if(m_current[i]&&m_styles[i]==style){++m_progress.loaded;continue;}
-            // 完成块只做 SetBlock，代价远低于一次绘制；批量挂接让切片切换在少量帧内追平，
-            // 读取请求仍受读取队列容量限制（队列满时按暂缓处理，不丢弃条目）。
-            if(adopted==64||requests==32)continue;
-            ++requests;const auto read=m_cache->Get({m_visible[i],m_firstFace,m_endFace},m_sectionTag,m_section,m_current[i]);m_tickets[i]=read.ticket;
-            if(!read.error.empty()){m_progress.hasFailure=true;m_progress.message=read.error;}
-            if(read.mesh) {
-                m_current[i]=read.mesh;m_styles[i]=read.styleVersion;m_tickets[i].reset();m_blocks->SetBlock(static_cast<unsigned>(i),read.mesh);++adopted;++m_progress.loaded;changed=true;
-            }
+        m_cameraTime=cameraTime;m_aspect=aspect;m_cacheRevision=cacheRevision;
+        m_lastQueryCameraTime=cameraTime;m_lastQueryAspect=aspect;m_lastQueryCacheRevision=cacheRevision;
+        m_dirty=false;m_planeDirty=false;m_needRequery=false;
+        const auto state=m_snapshotState;
+        const auto generation=state->generation.load(std::memory_order_acquire);
+        const auto lifetime=std::make_shared<QueryLifetime>(state,generation);
+        state->inFlightGeneration.store(generation,std::memory_order_release);
+        const auto cache=m_cache;const auto queue=cache->GetQueue();
+        const auto firstFace=m_firstFace;const auto endFace=m_endFace;
+        const auto token=queue->SubmitQuery([cache,state,lifetime,generation,model,firstFace,endFace,section,sectionTag]{
+            RunQuery(cache,state,generation,model,firstFace,endFace,section,sectionTag);
+        },false);
+        if(!token) {
+            state->inFlightGeneration.store(0,std::memory_order_release);
+            m_needRequery=true;
         }
-        m_progress.isComplete=m_progress.loaded==m_visible.size()&&!m_progress.hasFailure;
-        m_cacheRevision=m_cache->GetRevision();
-        if(!m_progress.isComplete&&!m_progress.hasFailure&&m_requestFrame)m_requestFrame();
-        return changed||before.loaded!=m_progress.loaded||before.isComplete!=m_progress.isComplete
-            ||before.hasFailure!=m_progress.hasFailure;
     }
-    std::optional<std::uint64_t> GetPickedFace(int x,int y,vtkRenderer* renderer)
+    // worker：Find + Get（锁/LRU/Submit）→ 不可变快照；不触碰任何 VTK 渲染对象。
+    // 成功/异常/取消均由 QueryLifetime 与这里共同清 inFlight（只清本代）。
+    static void RunQuery(const std::shared_ptr<SpatialMeshCache>& cache,
+        const std::shared_ptr<SnapshotState>& state,const std::uint64_t generation,
+        const SpatialMeshSource::Planes& model,const std::uint64_t firstFace,
+        const std::uint64_t endFace,const std::optional<std::array<double,4>>& section,
+        const std::uint64_t sectionTag)
     {
-        if(!renderer||renderer!=m_renderer.GetPointer()||!m_actor->GetVisibility())return {};
-        vtkNew<vtkActor> candidate;candidate->ShallowCopy(m_actor);candidate->PickableOn();
-        vtkNew<vtkCellPicker> picker;picker->PickFromListOn();picker->AddPickList(candidate);
-        if(!picker->Pick(x,y,0,renderer))return {};
-        auto* data=picker->GetDataSet();const auto cell=picker->GetCellId();
-        auto* ids=data?vtkIdTypeArray::SafeDownCast(data->GetCellData()->GetArray(SpatialMeshSource::faceIds)):nullptr;
-        if(!ids||cell<0||cell>=ids->GetNumberOfValues()||ids->GetValue(cell)<0)return {};
-        return static_cast<std::uint64_t>(ids->GetValue(cell));
+        try {
+            auto snapshot=std::make_shared<Snapshot>();
+            snapshot->sectionTag=sectionTag;if(section)snapshot->section=*section;
+            snapshot->styleVersion=cache->GetStyleVersion();
+            snapshot->cacheRevision=cache->GetRevision();
+            const auto query=cache->GetSource().Find(model,cache->GetSource().GetBatchCount(),firstFace,endFace,{},section);
+            snapshot->visible=query.batches;
+            snapshot->meshes.resize(snapshot->visible.size());
+            snapshot->tickets.resize(snapshot->visible.size());
+            snapshot->progress.requested=snapshot->visible.size();
+            std::size_t requests=0;
+            const auto count=snapshot->visible.size();
+            auto start=count?state->nextQueryStart.load(std::memory_order_acquire)%count:0;
+            for(std::size_t k=0;k<count;++k) {
+                const auto i=count?(start+k)%count:0;
+                if(requests>=requestLimit){snapshot->hasDeferredReads=true;continue;}
+                ++requests;
+                const SpatialMeshCache::Key key{snapshot->visible[i],firstFace,endFace};
+                const auto read=sectionTag
+                    ?cache->Get(key,sectionTag,*section,{})
+                    :cache->Get(key,{});
+                snapshot->tickets[i]=read.ticket;
+                if(!read.error.empty()){snapshot->progress.hasFailure=true;snapshot->progress.message=read.error;}
+                if(read.isThrottled)snapshot->hasDeferredReads=true;
+                if(read.mesh){snapshot->meshes[i]=read.mesh;++snapshot->progress.loaded;}
+            }
+            if(count)state->nextQueryStart.store((start+requestLimit)%count,std::memory_order_release);
+            snapshot->progress.isComplete=snapshot->progress.loaded==snapshot->visible.size()
+                &&!snapshot->progress.hasFailure;
+            {
+                const std::lock_guard<std::mutex> lock(state->mutex);
+                if(state->generation.load(std::memory_order_acquire)==generation) {
+                    snapshot->revision=state->nextRevision.fetch_add(1,std::memory_order_acq_rel);
+                    state->latest=snapshot;
+                }
+                if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
+                    state->inFlightGeneration.store(0,std::memory_order_release);
+            }
+        } catch(...) {
+            const std::lock_guard<std::mutex> lock(state->mutex);
+            if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
+                state->inFlightGeneration.store(0,std::memory_order_release);
+        }
     }
-private:
     // 切面 -> 稳定键：模型坐标量化到 1e-6（远小于体素），同一层号每次得到同一键。
     static std::uint64_t SectionTag(const std::array<double,4>& section)
     {
@@ -253,5 +379,13 @@ private:
     std::size_t m_cacheTarget=128;
     bool m_dirty=true,m_planeDirty=true,m_failedRefresh=false,m_isIsolated=false;
     Progress m_progress;
+    // worker 查询/快照：UI 只持共享引用；旧代不得覆盖新快照。
+    std::shared_ptr<SnapshotState> m_snapshotState=std::make_shared<SnapshotState>();
+    std::uint64_t m_adoptedRevision=0;
+    std::size_t m_adoptCursor=0;
+    std::uint64_t m_lastQueryCameraTime=0;
+    double m_lastQueryAspect=0;
+    std::uint64_t m_lastQueryCacheRevision=0;
+    bool m_needRequery=true;
 };
 } // namespace FeatureInternal
