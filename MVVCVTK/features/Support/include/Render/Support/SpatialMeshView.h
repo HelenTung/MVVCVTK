@@ -72,6 +72,17 @@ public:
         return progress;
     }
     const vtkSmartPointer<vtkMultiBlockDataSet>& GetBlocks() const noexcept {return m_blocks;}
+    std::optional<std::uint64_t> GetPickedFace(int x,int y,vtkRenderer* renderer)
+    {
+        if(!renderer||renderer!=m_renderer.GetPointer()||!m_actor->GetVisibility())return {};
+        vtkNew<vtkActor> candidate;candidate->ShallowCopy(m_actor);candidate->PickableOn();
+        vtkNew<vtkCellPicker> picker;picker->PickFromListOn();picker->AddPickList(candidate);
+        if(!picker->Pick(x,y,0,renderer))return {};
+        auto* data=picker->GetDataSet();const auto cell=picker->GetCellId();
+        auto* ids=data?vtkIdTypeArray::SafeDownCast(data->GetCellData()->GetArray(SpatialMeshSource::faceIds)):nullptr;
+        if(!ids||cell<0||cell>=ids->GetNumberOfValues()||ids->GetValue(cell)<0)return {};
+        return static_cast<std::uint64_t>(ids->GetValue(cell));
+    }
     void SetInputData(vtkDataObject* data){m_cache.reset();m_mapper->SetInputDataObject(data);ResetSnapshotState();}
     void SetCache(std::shared_ptr<SpatialMeshCache> cache,std::size_t cacheTarget,
         std::function<void()> requestFrame={},std::optional<std::array<double,3>> sliceNormal={})
@@ -170,7 +181,8 @@ private:
     static constexpr std::size_t requestLimit=32;
     // worker 产出的不可变帧；meshes/tickets 只读，UI 在锁外挂接。
     struct Snapshot final {
-        std::uint64_t revision=0,styleVersion=0;
+        std::uint64_t revision=0,styleVersion=0,generation=0;
+        std::uint64_t firstFace=0,endFace=UINT64_MAX;
         std::vector<std::uint64_t> visible;
         std::vector<vtkSmartPointer<vtkPolyData>> meshes;
         std::vector<std::shared_ptr<const void>> tickets;
@@ -185,8 +197,6 @@ private:
         std::atomic<std::uint64_t> generation{1};
         std::atomic<std::uint64_t> inFlightGeneration{0};
         std::atomic<std::uint64_t> nextRevision{1};
-        // 每次查询最多提交 requestLimit 个 Get，起点轮转，避免后段块永远排不到。
-        std::atomic<std::size_t> nextQueryStart{0};
     };
     // job 未执行即被队列销毁时也要清 inFlight；仅清自己这一代的。
     struct QueryLifetime final {
@@ -284,8 +294,8 @@ private:
         state->inFlightGeneration.store(generation,std::memory_order_release);
         const auto cache=m_cache;const auto queue=cache->GetQueue();
         const auto firstFace=m_firstFace;const auto endFace=m_endFace;
-        const auto token=queue->SubmitQuery([cache,state,lifetime,generation,model,firstFace,endFace,section,sectionTag]{
-            RunQuery(cache,state,generation,model,firstFace,endFace,section,sectionTag);
+        const auto token=queue->SubmitQuery([cache,state,lifetime,generation,model,firstFace,endFace,section,sectionTag](const ReadTaskQueue::Cancel& cancel){
+            RunQuery(cache,state,generation,model,firstFace,endFace,section,sectionTag,cancel);
         },false);
         if(!token) {
             state->inFlightGeneration.store(0,std::memory_order_release);
@@ -298,24 +308,51 @@ private:
         const std::shared_ptr<SnapshotState>& state,const std::uint64_t generation,
         const SpatialMeshSource::Planes& model,const std::uint64_t firstFace,
         const std::uint64_t endFace,const std::optional<std::array<double,4>>& section,
-        const std::uint64_t sectionTag)
+        const std::uint64_t sectionTag,const ReadTaskQueue::Cancel& cancel)
     {
+        const auto clearInFlight=[&]{
+            const std::lock_guard<std::mutex> lock(state->mutex);
+            if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
+                state->inFlightGeneration.store(0,std::memory_order_release);
+        };
         try {
+            if(cancel&&cancel()){clearInFlight();return;}
+            // 复用同一 query identity 的已发布快照，累计已就绪页；只对缺页限 32。
+            std::shared_ptr<const Snapshot> previous;
+            {
+                const std::lock_guard<std::mutex> lock(state->mutex);
+                previous=state->latest;
+            }
             auto snapshot=std::make_shared<Snapshot>();
+            snapshot->generation=generation;
+            snapshot->firstFace=firstFace;snapshot->endFace=endFace;
             snapshot->sectionTag=sectionTag;if(section)snapshot->section=*section;
             snapshot->styleVersion=cache->GetStyleVersion();
             snapshot->cacheRevision=cache->GetRevision();
             const auto query=cache->GetSource().Find(model,cache->GetSource().GetBatchCount(),firstFace,endFace,{},section);
             snapshot->visible=query.batches;
-            snapshot->meshes.resize(snapshot->visible.size());
-            snapshot->tickets.resize(snapshot->visible.size());
-            snapshot->progress.requested=snapshot->visible.size();
-            std::size_t requests=0;
             const auto count=snapshot->visible.size();
-            auto start=count?state->nextQueryStart.load(std::memory_order_acquire)%count:0;
-            for(std::size_t k=0;k<count;++k) {
-                const auto i=count?(start+k)%count:0;
+            const bool canReuse=previous&&previous->generation==generation
+                &&previous->firstFace==firstFace&&previous->endFace==endFace
+                &&previous->sectionTag==sectionTag&&previous->visible==snapshot->visible;
+            if(canReuse) {
+                snapshot->meshes=previous->meshes;
+                snapshot->tickets=previous->tickets;
+                snapshot->progress=previous->progress;
+                snapshot->progress.hasFailure=false;snapshot->progress.message.clear();
+            } else {
+                snapshot->meshes.clear();snapshot->meshes.resize(count);
+                snapshot->tickets.clear();snapshot->tickets.resize(count);
+            }
+            if(snapshot->meshes.size()!=count)snapshot->meshes.resize(count);
+            if(snapshot->tickets.size()!=count)snapshot->tickets.resize(count);
+            snapshot->progress.requested=count;
+            std::size_t loaded=0,requests=0;
+            for(std::size_t i=0;i<count;++i)if(snapshot->meshes[i])++loaded;
+            for(std::size_t i=0;i<count;++i) {
+                if(snapshot->meshes[i])continue;
                 if(requests>=requestLimit){snapshot->hasDeferredReads=true;continue;}
+                if(cancel&&cancel()){clearInFlight();return;}
                 ++requests;
                 const SpatialMeshCache::Key key{snapshot->visible[i],firstFace,endFace};
                 const auto read=sectionTag
@@ -324,11 +361,11 @@ private:
                 snapshot->tickets[i]=read.ticket;
                 if(!read.error.empty()){snapshot->progress.hasFailure=true;snapshot->progress.message=read.error;}
                 if(read.isThrottled)snapshot->hasDeferredReads=true;
-                if(read.mesh){snapshot->meshes[i]=read.mesh;++snapshot->progress.loaded;}
+                if(read.mesh){snapshot->meshes[i]=read.mesh;++loaded;}
             }
-            if(count)state->nextQueryStart.store((start+requestLimit)%count,std::memory_order_release);
-            snapshot->progress.isComplete=snapshot->progress.loaded==snapshot->visible.size()
-                &&!snapshot->progress.hasFailure;
+            snapshot->progress.loaded=loaded;
+            if(loaded<count)snapshot->hasDeferredReads=true;
+            snapshot->progress.isComplete=loaded==count&&!snapshot->progress.hasFailure;
             {
                 const std::lock_guard<std::mutex> lock(state->mutex);
                 if(state->generation.load(std::memory_order_acquire)==generation) {
@@ -339,9 +376,7 @@ private:
                     state->inFlightGeneration.store(0,std::memory_order_release);
             }
         } catch(...) {
-            const std::lock_guard<std::mutex> lock(state->mutex);
-            if(state->inFlightGeneration.load(std::memory_order_acquire)==generation)
-                state->inFlightGeneration.store(0,std::memory_order_release);
+            clearInFlight();
         }
     }
     // 切面 -> 稳定键：模型坐标量化到 1e-6（远小于体素），同一层号每次得到同一键。
