@@ -1359,6 +1359,22 @@ void TestWindow::BuildSceneDock()
                 (void)ActivateSurfaceTreeSelection(context.primaryId,context.primaryRef);
         }
     };
+    // 左键点击/键盘回车是显式选择意图（目录刷新、外部镜像与右键菜单不经过）。
+    // 清除正式结果后历史叶仍在树中，但旧去重键仍指向它；此时 selectedGeneration
+    // 已为空，必须允许重新下发，否则同一节点永远点不动（无 SURFACE_SELECT）。
+    m_objects->onUserObjectActivate=[this](const QString& id,const QString& ref){
+        if(m_syncingTreeSelection || !m_activeRuntime)return;
+        auto* surface=GetModule("Surface");
+        if(!surface)return;
+        const auto state=surface->GetObservedState();
+        const bool hasSelected=!state.value("selectedGeneration").toString().isEmpty();
+        auto* surfacePage=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
+        const auto pending=surfacePage?surfacePage->property("surfaceTreePendingNode").toString():QString();
+        if(id==pending)return;
+        // 仍有正式选择时沿用去重；清除后选择为空，不得沿用旧的节点去重键。
+        if(id==m_lastSurfaceTreeSelection && hasSelected)return;
+        (void)ActivateSurfaceTreeSelection(id,ref);
+    };
     m_objects->onAction=[this](const QString& module,const QString& action,const QJsonObject& patch){
         // $sourceDatasetId/$objectId 只给测试客户端路由，先剥除再进任何模块/Host；
         // 未知数据源严拒不回活动源，避免把停车源的节点动作发到当前输入。
@@ -15873,6 +15889,7 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
     const bool hasInput=state.value("hasInput").toBool();
     const bool hasFormal=!state.value("selectedGeneration").toString().isEmpty();
     const bool selectedActive=state.value("selectedIsActive").toBool();
+    const bool hasActive=!state.value("activeGeneration").toString().isEmpty();
     const bool stale=state.value("selectedIsStale").toBool();
     const bool displayReady=hasFormal&&selectedActive&&!stale&&!busy;
     const bool paramsReady=hasInput&&!busy&&!stale&&(!hasFormal||selectedActive);
@@ -15898,36 +15915,44 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
     }
     if(!selectedGeneration.isEmpty()&&!selectedIsActive){
         if(!selectedParams.isEmpty()){
-            if(page->property("surfaceHistoricalGeneration").toString().isEmpty()){
+            const auto projectedGeneration=page->property("surfaceHistoricalGeneration").toString();
+            if(projectedGeneration.isEmpty()){
                 // 离开当前前保存 modes 的实际选中值与 active 身份；历史投影会禁用参数组，切回时按此恢复。
                 page->setProperty("surfaceSavedSource",page->GetModesCheckedValue(QStringLiteral("surface-source")));
                 page->setProperty("surfaceSavedComponents",page->GetModesCheckedValue(QStringLiteral("surface-components")));
                 page->setProperty("surfaceSavedActiveGeneration",state.value("activeGeneration").toString());
             }
-            const auto applyValue=[page](const char* id,const QJsonValue& value){
-                page->ApplyReadOnlyModelValue(QString::fromLatin1(id),value);
-            };
-            applyValue("surface-source",selectedParams.value("source"));
-            applyValue("surface-components",selectedParams.value("componentSelection"));
-            applyValue("surface-iso",selectedParams.value("initialIsoValue"));
-            const auto range=selectedParams.value("materialRange").toArray();
-            applyValue("surface-low",range.size()>0?range.at(0):QJsonValue());
-            applyValue("surface-high",range.size()>1?range.at(1):QJsonValue());
-            applyValue("surface-minimum",selectedParams.value("minimumObjectVoxels"));
-            applyValue("surface-region",selectedParams.value("analysisRoi"));
-            // 非 Seeded 历史结果不得残留当前/上次的 seed 值；无 seed 时显式清空。
-            if(selectedParams.contains("seedModelPoint"))
-                applyValue("surface-seed-point",selectedParams.value("seedModelPoint"));
-            else
-                applyValue("surface-seed-point",QJsonValue());
-            page->setProperty("surfaceHistoricalGeneration",selectedGeneration);
+            // 所选历史代变化时重新投影：清除后重新选历史、或直接 A→B 切换，不能沿用上一次历史参数。
+            if(projectedGeneration!=selectedGeneration){
+                const auto applyValue=[page](const char* id,const QJsonValue& value){
+                    page->ApplyReadOnlyModelValue(QString::fromLatin1(id),value);
+                };
+                applyValue("surface-source",selectedParams.value("source"));
+                applyValue("surface-components",selectedParams.value("componentSelection"));
+                applyValue("surface-iso",selectedParams.value("initialIsoValue"));
+                const auto range=selectedParams.value("materialRange").toArray();
+                applyValue("surface-low",range.size()>0?range.at(0):QJsonValue());
+                applyValue("surface-high",range.size()>1?range.at(1):QJsonValue());
+                applyValue("surface-minimum",selectedParams.value("minimumObjectVoxels"));
+                applyValue("surface-region",selectedParams.value("analysisRoi"));
+                // 非 Seeded 历史结果不得残留当前/上次的 seed 值；无 seed 时显式清空。
+                if(selectedParams.contains("seedModelPoint"))
+                    applyValue("surface-seed-point",selectedParams.value("seedModelPoint"));
+                else
+                    applyValue("surface-seed-point",QJsonValue());
+                page->setProperty("surfaceHistoricalGeneration",selectedGeneration);
+            }
         }
+    }else if(selectedGeneration.isEmpty()&&!page->property("surfaceHistoricalGeneration").toString().isEmpty()){
+        // 无选中（例如清除后）：历史投影标记失效，下次选择历史时重新投影。
+        page->setProperty("surfaceHistoricalGeneration",QString());
     }else if(selectedIsActive&&!page->property("surfaceHistoricalGeneration").toString().isEmpty()){
         page->ReloadFromPanel();
         // source/components 没有 bindAction，ReloadFromPanel 不会恢复。
         const auto activeGeneration=state.value("activeGeneration").toString();
         const auto savedActive=page->property("surfaceSavedActiveGeneration").toString();
-        const auto activeChanged=!activeGeneration.isEmpty()&&!savedActive.isEmpty()&&activeGeneration!=savedActive;
+        // 清除后进入历史时 savedActive 为空；新结果落地即视为 active 已变化，按新结果参数恢复。
+        const auto activeChanged=!activeGeneration.isEmpty()&&activeGeneration!=savedActive;
         if(activeChanged&&!selectedParams.isEmpty()){
             // history 期间 active 已换新结果：不得恢复旧 active 的 modes，按当前 active 参数重取。
             page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),selectedParams.value("source"));
@@ -15966,12 +15991,15 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
         QStringLiteral("surface-export-matrix"),QStringLiteral("surface-selection-only"),
         QStringLiteral("surface-export")},readReady,readReason);
     if(auto* run=page->findChild<QAbstractButton*>(QStringLiteral("surface-run"))){
-        // 历史选择只读：在当前用户口径确认前，不允许用投影的历史参数发起新计算。
-        const bool runReady=hasInput&&!busy&&(!hasFormal||selectedActive);
+        // L3：清除正式表面后没有 active 代，历史选择只读但可按历史参数重新生成；
+        // 有 active 的普通历史切换仍保持只读，避免用投影的历史参数覆盖当前正式结果。
+        const bool runReady=hasInput&&!busy&&!stale&&(!hasFormal||selectedActive||!hasActive);
         run->setEnabled(runReady);
         run->setToolTip(!hasInput?QStringLiteral("请先载入体数据")
             :busy?QStringLiteral("表面计算进行中")
-            :(hasFormal&&!selectedActive)?QStringLiteral("历史表面只读，不能按历史参数重算"):QString());
+            :stale?QStringLiteral("源输入已变化，不能按历史参数重算")
+            :(hasFormal&&!selectedActive&&hasActive)?QStringLiteral("历史表面只读，不能按历史参数重算")
+            :(hasFormal&&!selectedActive&&!hasActive)?QStringLiteral("按所选历史表面的只读参数重新生成"):QString());
     }
     QString status;
     if(!hasInput)status=QStringLiteral("未载入体数据");
@@ -15990,7 +16018,7 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
     if(!surface)return false;
     const auto state=surface->GetObservedState();
     const auto active=state.value("activeGeneration").toString();
-    if(active.isEmpty())return false;
+    // L3：清除正式表面后没有 active 代，仍允许切到历史表面显示；只有模块当前表面节点需要 active。
     auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
     const auto blocked=[&](const QString& reason){
         m_lastSurfaceTreeSelection.clear();
@@ -16008,6 +16036,7 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
     QString generation;
     if(nodeId.startsWith(QStringLiteral("surface:"))){
         // 模块目录的当前表面节点：只有仍是 active mesh 时才回到 active，避免旧节点误切。
+        if(active.isEmpty())return false;
         if(ref!=state.value("mesh").toString())return false;
         generation=active;
     }else if(nodeId.startsWith(QStringLiteral("published:"))){

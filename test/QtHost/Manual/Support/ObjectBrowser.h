@@ -57,6 +57,9 @@ public:
     std::function<void(const QJsonArray&)> onCropSelection;
     // 通用选择上下文：ROI 与非 ROI 对象都投影；冻结的 onSelection 仍只发 ROI 叶。
     std::function<void(const ObjectSelectionContext&)> onSelectionContextChanged;
+    // 左键点击/键盘回车打开树对象时的用户意图；目录刷新、外部镜像与右键菜单
+    // 不经过本回调。只投影意图，由工作台决定是否切换。
+    std::function<void(const QString& id, const QString& ref)> onUserObjectActivate;
     ObjectSelectionContext GetSelectionContext() const;
     // 65 的组合根可把模块场景树选择镜像进来；只改树选中并更新上下文，不触发动作。
     // ids 为 raw id/ref；sourceDatasetId 非空时只在该源内匹配。多源模式下 source

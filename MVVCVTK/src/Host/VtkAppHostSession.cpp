@@ -188,7 +188,9 @@ RoiSourceKind GetRoiSourceKind(const std::string& producerId, const std::string&
 {
     if (producerId == "org.mvvcvtk.host") return RoiSourceKind::Manual;
     if (producerId == "OrthogonalCrop") return RoiSourceKind::Crop;
-    if (producerId == "surface-determination" && operationId == "global-automatic-surface")
+    // 正式表面 operationId 带代内唯一后缀；来源类型按前缀识别，历史代仍归 Surface。
+    if (producerId == "surface-determination"
+        && operationId.rfind("global-automatic-surface", 0) == 0)
         return RoiSourceKind::Surface;
     if (producerId == "part-segmentation") return RoiSourceKind::Part;
     if (producerId == "metrology-alignment") return RoiSourceKind::Alignment;

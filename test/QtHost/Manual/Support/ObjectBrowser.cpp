@@ -382,8 +382,22 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     m_treeStatus->setWordWrap(true);
     m_treeStatus->hide();
     layout->addWidget(m_treeStatus);
+    // 用户打开树对象：左键点击（含已选中行再次点击，此时不发 selectionChanged）
+    // 与键盘回车；组/分类/源根与勾选框只是容器或显隐，不算打开。目录刷新、
+    // 外部镜像与右键菜单都不会触发本回调。
+    const auto activateUserNode=[this](QTreeWidgetItem* item){
+        if(!item)return;
+        const auto node=item->data(0,Qt::UserRole).toJsonObject();
+        const auto kind=node["kind"].toString();
+        if(kind==QStringLiteral("root")||kind==QStringLiteral("category")
+            ||kind==QStringLiteral("group")||kind==QStringLiteral("part-batch")
+            ||kind==QStringLiteral("roi-draft")||kind==QStringLiteral("empty"))return;
+        const auto ref=node["ref"].toString();
+        if(ref.isEmpty())return;
+        if(onUserObjectActivate)onUserObjectActivate(node["id"].toString(),ref);
+    };
     // 选中驱动：分组行单击=选中组内全部成员；勾选框只切显隐，不改选中。
-    connect(m_tree,&QTreeWidget::itemClicked,this,[this](QTreeWidgetItem* item,int){
+    connect(m_tree,&QTreeWidget::itemClicked,this,[this,activateUserNode](QTreeWidgetItem* item,int){
         if(!item)return;
         const auto node=item->data(0,Qt::UserRole).toJsonObject();
         const auto viewportPos=m_tree->viewport()->mapFromGlobal(QCursor::pos());
@@ -408,6 +422,12 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         // 不逐行 setSelected，避免大零件批的 UI 开销。
         if(node["id"].toString()=="parts-show-more"&&node["actions"].toArray().contains("ShowMoreParts"))
             SendObjectAction(node["sourceDatasetId"].toString(),node["id"].toString(),"ShowMoreParts");
+        // 已选中行再次左键点击不会发 selectionChanged，但仍是切换到该对象的意图；
+        // 复选勾选只切显隐，不算打开。
+        if(!CheckboxHit(item,viewportPos))activateUserNode(item);
+    });
+    connect(m_tree,&QTreeWidget::itemActivated,this,[activateUserNode](QTreeWidgetItem* item,int){
+        activateUserNode(item);
     });
     connect(m_tree,&QTreeWidget::itemSelectionChanged,this,[this]{UpdateSelectionSummary();});
     connect(m_tree,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
