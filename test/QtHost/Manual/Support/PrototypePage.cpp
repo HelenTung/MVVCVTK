@@ -6080,6 +6080,8 @@ bool PrototypePage::SetRoiCreationFamily(const QString& family)
     // 表面选区固定高级档；入口切换档位后再选模式，避免被档位过滤隐藏。
     if (!setMode("roi-tier", "expert")) return false;
     if (!setMode("roi-family", family)) return false;
+    // 先让统一模式表按 m_values 选中 surface，再应用档位；否则 ApplyRoiTier 会把首个可见模式当作活动项。
+    RefreshRoiModeGrid();
     ApplyRoiTier();
     RefreshRoiModeGrid();
     UpdateConditions();
