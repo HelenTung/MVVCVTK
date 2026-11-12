@@ -2758,7 +2758,11 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
             transaction.expectations.push_back(sourceExpected);
         }
     }
-    const DataProvenance provenance{ std::string(featureId), "global-automatic-surface",
+    // 每个正式代使用独立 operationId：数据图按“生产者+操作+类型”识别可替换结果，
+    // 共用同一操作会把上一代当作被替换结果并退役；带请求代后旧表面作为历史保留，
+    // 直到用户显式卸载（与 PartSegmentation 的独立 Start 语义一致）。
+    const DataProvenance provenance{ std::string(featureId),
+        "global-automatic-surface:" + std::to_string(requestId),
         std::to_string(stagedGeneration->algorithmRevision),
         stagedGeneration->canonicalParameters };
     std::vector<DataInputRef> generationInputs = request.operation.inputs;
