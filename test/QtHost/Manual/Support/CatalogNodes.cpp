@@ -90,7 +90,8 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
             actions.append("CreateRoiFromSurface");
             for (const auto parent : data["parents"].toArray()) {
                 const auto parentRef = parent.toString();
-                if (all.value(parentRef)["type"].toString()
+                const auto parentNode = all.value(parentRef);
+                if (parentNode.value("type").toString()
                     == QStringLiteral("org.mvvcvtk.surface-determination.generation")) {
                     generation = parentRef;
                     break;
