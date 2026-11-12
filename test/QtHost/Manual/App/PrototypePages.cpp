@@ -596,7 +596,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& family = AddField(operation, "roi-family", "生成方式", "modes", "");
     Options(family, {{"set", "集合运算"}, {"morphology", "形态学"}, {"components", "分量处理"},
         {"threshold", "灰度选区"}, {"grow", "连通生长"}, {"adaptive", "自适应选区"},
-        {"crack", "暗裂纹"}, {"invert", "反选"}, {"transform", "变换"}});
+        {"crack", "暗裂纹"}, {"surface", "表面选区"}, {"invert", "反选"}, {"transform", "变换"}});
     family.columns = 5;
     family.cancellable = true;
     family.emptyValue = "";
@@ -801,6 +801,28 @@ ProtoPageSpec BuildRoiSpec()
     crackSeedRoi.readOnly = true;
     crackSeedRoi.inlineLabel = true;
     crackSeedRoi.when = crackWhen;
+    // 表面选区：正式测定表面（含历史正式）派生体素 ROI；首版固定同源单位变换。
+    const auto surfaceWhen = WhenIs("roi-family", "surface");
+    auto& surfaceMesh = AddField(operation, "roi-surface-mesh", "正式表面", "reference", "surface");
+    surfaceMesh.placeholder = "选择正式测定表面";
+    surfaceMesh.kinds = "mesh";
+    surfaceMesh.trailingButton = "从场景选取";
+    surfaceMesh.trailingAction = "pickReference";
+    surfaceMesh.trailingConstant = "roi-surface-mesh";
+    surfaceMesh.when = surfaceWhen;
+    auto& surfaceMode = AddField(operation, "roi-surface-mode", "选区方式", "modes", "Layer");
+    Options(surfaceMode, {{"Layer", "表层"}, {"Interior", "内部"}});
+    surfaceMode.columns = 2;
+    surfaceMode.when = surfaceWhen;
+    const auto surfaceLayerWhen = QJsonObject{{"roi-family", "surface"}, {"roi-surface-mode", "Layer"}};
+    auto& surfaceInward = AddField(operation, "roi-surface-inward", "向内厚度 / mm", "text", "0");
+    surfaceInward.when = surfaceLayerWhen;
+    auto& surfaceOutward = AddField(operation, "roi-surface-outward", "向外厚度 / mm", "text", "1.0");
+    surfaceOutward.when = surfaceLayerWhen;
+    auto& surfaceOriented = AddField(operation, "roi-surface-oriented", "区分内外侧", "check", "false");
+    surfaceOriented.when = surfaceLayerWhen;
+    auto& surfaceHint = AddField(operation, "roi-surface-hint", "", "label", "");
+    surfaceHint.when = surfaceWhen;
     // 反选：可选允许域；变换：源到目标仿射；表面：网格与内外侧薄层。
     const auto invertWhen = WhenIs("roi-family", "invert");
     auto& invertInput = AddField(operation, "roi-invert-input", "输入 ROI", "reference");
@@ -948,7 +970,8 @@ ProtoPageSpec BuildRoiSpec()
     for (const auto& option : growModeField.options)
         modeGridField.options.append({QStringLiteral("grow:") + option.first, option.second});
     for (const auto& option : familyField.options) {
-        if (option.first != "threshold" && option.first != "adaptive" && option.first != "crack")
+        if (option.first != "threshold" && option.first != "adaptive" && option.first != "crack"
+            && option.first != "surface")
             continue;
         modeGridField.options.append({QStringLiteral("family:") + option.first, option.second});
     }

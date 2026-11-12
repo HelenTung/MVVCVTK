@@ -3297,7 +3297,7 @@ int RoiTierRequirement(const QString& fieldId, const QString& value)
     if (fieldId == "roi-family") {
         if (value == "threshold") return 0;
         if (value == "grow") return 1;
-        if (value == "adaptive" || value == "crack") return 2;
+        if (value == "adaptive" || value == "crack" || value == "surface") return 2;
         return -1;
     }
     if (fieldId == "roi-grow-mode") return value == "Adaptive" ? 2 : 1;
@@ -6047,6 +6047,49 @@ void PrototypePage::RefreshRoiChips()
     if (m_roiInputBadge)
         m_roiInputBadge->setText(QStringLiteral("已选 %1").arg(m_roiInputRefs.size()));
 }
+bool PrototypePage::SetRoiSurfaceMesh(const QString& meshRef)
+{
+    if (m_spec.id != "roi" || meshRef.isEmpty()) return false;
+    for (auto& group : m_spec.groups) {
+        for (auto& field : group.fields) {
+            if (field.id != "roi-surface-mesh") continue;
+            for (auto& widgets : m_fields) {
+                if (widgets.fieldId != field.id) continue;
+                SetFieldValue(field, widgets, meshRef);
+                m_values.insert(field.id, meshRef);
+                UpdateConditions();
+                UpdateFooterState();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+bool PrototypePage::SetRoiCreationFamily(const QString& family)
+{
+    if (m_spec.id != "roi" || family.isEmpty()) return false;
+    const auto setMode = [&](const QString& id, const QString& value) {
+        for (auto& group : m_spec.groups)
+            for (auto& field : group.fields) {
+                if (field.id != id) continue;
+                for (auto& widgets : m_fields) {
+                    if (widgets.fieldId != id) continue;
+                    SetFieldValue(field, widgets, value);
+                    m_values.insert(id, value);
+                    return true;
+                }
+            }
+        return false;
+    };
+    // 表面选区固定高级档；入口切换档位后再选模式，避免被档位过滤隐藏。
+    if (!setMode("roi-tier", "expert")) return false;
+    if (!setMode("roi-family", family)) return false;
+    ApplyRoiTier();
+    RefreshRoiModeGrid();
+    UpdateConditions();
+    UpdateFooterState();
+    return true;
+}
 void PrototypePage::SetRoiInputs(const QStringList& names, const QStringList& refs,
     const QString& primaryRef)
 {
@@ -6124,7 +6167,7 @@ bool PrototypePage::RoiGridOptionVisible(const QString& encoded, int rank) const
     else if (parts[0] == "tool") required = RoiTierRequirement("roi-tool", parts[1]);
     else if (parts[0] == "grow") required = RoiTierRequirement("roi-grow-mode", parts[1]);
     else if (parts[0] == "family")
-        required = parts[1] == "threshold" ? 0 : (parts[1] == "adaptive" || parts[1] == "crack" ? 2 : -1);
+        required = parts[1] == "threshold" ? 0 : (parts[1] == "adaptive" || parts[1] == "crack" || parts[1] == "surface" ? 2 : -1);
     return required >= 0 && required == rank;
 }
 bool PrototypePage::RoiGridOptionActive(const QString& encoded) const
@@ -6246,7 +6289,8 @@ QString PrototypePage::OperationFamily() const
     family = m_values.value("roi-family").toString();
     if (family == "set" || family == "morphology" || family == "components"
         || family == "invert" || family == "transform" || family == "threshold"
-        || family == "grow" || family == "adaptive" || family == "crack")
+        || family == "grow" || family == "adaptive" || family == "crack"
+        || family == "surface")
         return family;
     return {};
 }
@@ -6611,6 +6655,31 @@ bool PrototypePage::RunRoiOperation()
             {"limitCrackBox", boolValue("roi-crack-limit-box", false)},
             {"crackBounds", vectorValue("roi-crack-bounds")},
             {"seedRoi", optionalRef("roi-crack-seed-roi")}};
+        startDraft = false;
+    } else if (family == "surface") {
+        auto meshRef = RoiFieldRef("roi-surface-mesh");
+        if (meshRef.isEmpty()) {
+            SetStatus("请选择正式测定表面。", true);
+            return false;
+        }
+        if (meshRef == "surface") {
+            const auto measurement = m_panel->GetContext().workflow.GetMeasurementSurface();
+            if (!measurement) {
+                SetStatus("当前没有可用的正式测量表面，请先生成正式表面。", true);
+                return false;
+            }
+            meshRef = GetRefText(measurement->mesh);
+        }
+        action = QStringLiteral("SurfaceMesh");
+        nameBase = QStringLiteral("ROI表面选区");
+        const auto mode = m_values.value("roi-surface-mode").toString("Layer");
+        params = QJsonObject{{"roi", ""}, {"outputMode", "CreateNew"},
+            {"mesh", meshRef},
+            {"mode", mode == "Interior" ? "Interior" : "Layer"},
+            {"inwardMM", numberValue("roi-surface-inward", 0.0)},
+            {"outwardMM", numberValue("roi-surface-outward", 1.0)},
+            {"hasOrientation", boolValue("roi-surface-oriented", false)}};
+        // 源域运算：适配层按 SourceDomain 起始草稿，不先建 1 mm 盒。
         startDraft = false;
     } else if (family == "invert") {
         const auto inputRef = resolve("roi-invert-input", "反选输入 ROI");

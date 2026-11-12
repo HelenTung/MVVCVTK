@@ -215,6 +215,9 @@ public:
     void SetRoiInputs(const QStringList& names, const QStringList& refs,
         const QString& primaryRef = QString());
     QStringList GetRoiInputRefs() const { return m_roiInputRefs; }
+    // 树端“生成 ROI…”预填表面选区：只写页面引用/档位，不读取网格内容。
+    bool SetRoiSurfaceMesh(const QString& meshRef);
+    bool SetRoiCreationFamily(const QString& family);
     // ROI 草稿由场景树“草稿”节点保存/丢弃；页面不再保留页脚按钮。
     bool HasRoiDraft() const;
     void SaveRoiDraft();
