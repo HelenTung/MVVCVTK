@@ -3527,19 +3527,36 @@ private:
         for(std::size_t i=1;i<workers;++i){const auto cut=i*count/workers;std::nth_element(order.begin()+starts[i-1],order.begin()+cut,order.end(),[&](auto a,auto b){return keyOf(a)<keyOf(b);});starts[i]=cut;}
         starts[workers]=count;
         std::vector<std::vector<Quad>> local(workers);std::vector<QuadBuilt> roots(workers);std::vector<std::exception_ptr> errors(workers);
-        RoiOperationRequest threaded=request;threaded.getCancelled={};
+        // 与扫描 4178-4214 同口径：主线程轮询 cancel/deadline 并设置共享 stop；
+        // shard 线程只通过 stop/deadline 退出，不调用原 request 的取消回调。
+        std::atomic<bool> stop{false};
+        std::atomic<int> failure{0};
+        std::atomic<std::size_t> finished{0};
+        RoiOperationRequest threaded=request;
+        threaded.getCancelled=[&stop]{return stop.load(std::memory_order_relaxed);};
         std::vector<std::thread> pool;
         try{
             for(std::size_t i=0;i<workers;++i){
                 if(starts[i]>=starts[i+1])continue;
                 pool.emplace_back([&,i]{
                     try{roots[i]=BuildQuad(local[i],order,starts[i],starts[i+1]-starts[i],threaded);}
-                    catch(...){errors[i]=std::current_exception();}
+                    catch(const Failure& error){
+                        errors[i]=std::current_exception();
+                        int expected=0;failure.compare_exchange_strong(expected,int(error.error));
+                        stop.store(true,std::memory_order_relaxed);
+                    }catch(...){
+                        errors[i]=std::current_exception();
+                        int expected=0;failure.compare_exchange_strong(expected,int(RoiError::InvalidRequest));
+                        stop.store(true,std::memory_order_relaxed);
+                    }
+                    finished.fetch_add(1,std::memory_order_relaxed);
                 });
             }
-        }catch(...){for(auto& thread:pool)if(thread.joinable())thread.join();throw;}
+        }catch(...){stop.store(true,std::memory_order_relaxed);for(auto& thread:pool)if(thread.joinable())thread.join();throw;}
+        const int cancelled=WaitWorkersWithCancel(pool,finished,pool.size(),request,stop,failure);
         for(auto& thread:pool)thread.join();
-        CheckCancel(request);
+        if(cancelled)throw Failure{cancelled==1?RoiError::Cancelled:RoiError::DeadlineExceeded,
+            cancelled==1?"ROI operation cancelled.":"ROI operation deadline exceeded."};
         for(auto& error:errors)if(error)std::rethrow_exception(error);
         std::vector<QuadBuilt> shardResults(workers);std::vector<bool> hasShard(workers,false);
         for(std::size_t i=0;i<workers;++i){
@@ -4066,10 +4083,10 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Point rowStep{};
                     if(rowSweep){
                         for(int r=0;r<3;++r)rowStep[r]=grid.direction[r*3]*grid.spacing[0];
-                        const std::size_t orderSize=spatial->GetOrderSize(check);
+                        const std::size_t orderSize=spatial->GetOrderSize(request);
                         rowTriangles.resize(orderSize);
                         for(std::size_t k=0;k<orderSize;++k){
-                            const auto id=spatial->GetOrderTriangle(k,check);const auto tri=spatial->GetTriangle(id);auto& rt=rowTriangles[k];
+                            const auto id=spatial->GetOrderTriangle(k,request);const auto tri=spatial->GetTriangle(id);auto& rt=rowTriangles[k];
                             rt.id=id;rt.a=tri[0];rt.ab=Subtract(tri[1],tri[0]);rt.ac=Subtract(tri[2],tri[0]);
                             rt.h=Cross(ray,rt.ac);rt.det=Dot(rt.ab,rt.h);
                             rt.n=Cross(rt.ab,rt.ac);rt.planeDenom=Dot(rowStep,rt.n);rt.planeLength=std::sqrt(Dot(rt.n,rt.n));
