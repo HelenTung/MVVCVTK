@@ -21,12 +21,26 @@ public:
     // 在途上限：显示读取单个任务只解码一个批次；上限过小时，切片视窗每帧可推进的
     // 批次被卡在 8 个，整卷表面在切片切换时需要多帧才能追平。
     static constexpr std::size_t maxInFlight=8;
+    // 查询任务与读取任务共用同一队列；查询准入上限为 maxInFlight-queryReserve，
+    // 始终给读取留至少 1 个名额，避免多视图查询占满后读取永远被拒。
+    static constexpr std::size_t queryReserve=1;
     // 切片截线读取优先于整卷三维表面块读取：忙期两维切片仍要即时响应。
     std::shared_ptr<std::atomic<bool>> Submit(Task task,bool highPriority=false)
     {
         auto token=std::make_shared<std::atomic<bool>>(false);
         {const std::lock_guard<std::mutex> lock(mutex);
             if(m_stopping||TotalLocked()>=maxInFlight)return {};
+            (highPriority?m_pendingHigh:m_pendingLow).push_back({std::move(task),token});
+        }
+        ready.notify_one();
+        return token;
+    }
+    // 查询任务同构于 Submit，但准入更严（保留读取名额）；被拒返回空 token。
+    std::shared_ptr<std::atomic<bool>> SubmitQuery(Task task,bool highPriority=false)
+    {
+        auto token=std::make_shared<std::atomic<bool>>(false);
+        {const std::lock_guard<std::mutex> lock(mutex);
+            if(m_stopping||TotalLocked()>=maxInFlight-queryReserve)return {};
             (highPriority?m_pendingHigh:m_pendingLow).push_back({std::move(task),token});
         }
         ready.notify_one();
