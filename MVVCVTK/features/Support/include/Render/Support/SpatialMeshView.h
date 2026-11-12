@@ -253,6 +253,7 @@ private:
         while(m_adoptCursor<snapshot->visible.size()&&adopted<adoptBlockLimit) {
             const auto index=m_adoptCursor++;
             if(index>=snapshot->meshes.size()||!snapshot->meshes[index])continue;
+            if(index<m_tickets.size()&&index<snapshot->tickets.size())m_tickets[index]=snapshot->tickets[index];
             if(index<m_current.size()&&m_current[index]==snapshot->meshes[index])continue;
             m_blocks->SetBlock(static_cast<unsigned>(index),snapshot->meshes[index]);
             if(index<m_current.size())m_current[index]=snapshot->meshes[index];
@@ -339,12 +340,17 @@ private:
             const auto count=snapshot->visible.size();
             const bool canReuse=previous&&previous->generation==generation
                 &&previous->firstFace==firstFace&&previous->endFace==endFace
-                &&previous->sectionTag==sectionTag&&previous->visible==snapshot->visible;
+                &&previous->sectionTag==sectionTag&&previous->visible==snapshot->visible
+                // 装饰版本变化必须重新 Get/装饰，不能把旧颜色复用为新 style。
+                &&previous->styleVersion==snapshot->styleVersion;
             if(canReuse) {
                 snapshot->meshes=previous->meshes;
                 snapshot->tickets=previous->tickets;
                 snapshot->progress=previous->progress;
                 snapshot->progress.hasFailure=false;snapshot->progress.message.clear();
+                // ready 页不得继续 pin 缓存 Entry/ticket；只有 pending 页保留票据。
+                for(std::size_t i=0;i<snapshot->tickets.size();++i)
+                    if(i<snapshot->meshes.size()&&snapshot->meshes[i])snapshot->tickets[i].reset();
             } else {
                 snapshot->meshes.clear();snapshot->meshes.resize(count);
                 snapshot->tickets.clear();snapshot->tickets.resize(count);
@@ -363,7 +369,8 @@ private:
                 const auto read=sectionTag
                     ?cache->Get(key,sectionTag,*section,{})
                     :cache->Get(key,{});
-                snapshot->tickets[i]=read.ticket;
+                // ready 后立即释放 Entry 票据；仅 pending 页保留。
+                snapshot->tickets[i]=read.mesh?std::shared_ptr<const void>{}:read.ticket;
                 if(!read.error.empty()){snapshot->progress.hasFailure=true;snapshot->progress.message=read.error;}
                 if(read.isThrottled)snapshot->hasDeferredReads=true;
                 if(read.mesh){snapshot->meshes[i]=read.mesh;++loaded;}
