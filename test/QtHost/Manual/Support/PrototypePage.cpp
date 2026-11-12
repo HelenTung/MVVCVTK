@@ -6669,6 +6669,7 @@ bool PrototypePage::RunRoiOperation()
             meshRef = GetRefText(measurement->mesh);
         }
         // 只允许当前数据集的正式表面（含同一数据集的旧修订）；不把跨数据集网格静默套到当前体素网格。
+        QString surfaceSourceRevision;
         const auto meshSourceMatches = [&]() -> bool {
             if (!input) return false;
             const auto graph = m_panel->GetContext().workflow.getPublishedGraph
@@ -6695,6 +6696,7 @@ bool PrototypePage::RunRoiOperation()
                     break;
                 }
             if (sourceRef.isEmpty()) return false;
+            surfaceSourceRevision = sourceRef;
             if (sourceRef == GetRefText(input->dataRevision)) return true;
             if (input->metadata.identity.datasetId.empty()) return false;
             try {
@@ -6707,6 +6709,10 @@ bool PrototypePage::RunRoiOperation()
             SetStatus("该表面来自其他数据集或来源不可读，请切换输入或重新选择正式表面。", true);
             return false;
         }
+        SetLabelText("roi-surface-hint",
+            surfaceSourceRevision == GetRefText(input->dataRevision)
+                ? QString()
+                : QStringLiteral("来自旧修订：%1").arg(surfaceSourceRevision));
         action = QStringLiteral("SurfaceMesh");
         nameBase = QStringLiteral("ROI表面选区");
         const auto mode = m_values.value("roi-surface-mode").toString("Layer");
