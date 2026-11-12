@@ -17,6 +17,7 @@
 #include <cstring>
 #include <climits>
 #include <deque>
+#include <exception>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -3266,48 +3267,62 @@ public:
             const auto p=Transform(matrix,{mesh.GetPointValues()[i],mesh.GetPointValues()[i+1],mesh.GetPointValues()[i+2]});
             Require(std::all_of(p.begin(),p.end(),[](double value){return std::isfinite(value);}),RoiError::InvalidGeometry,"ROI transformed mesh is not finite.");
             m_points.push_back(p);for(int a=0;a<3;++a){m_bounds[a*2]=std::min(m_bounds[a*2],p[a]);m_bounds[a*2+1]=std::max(m_bounds[a*2+1],p[a]);}}
-        const auto& triangles=mesh.GetTriangleIndices();PagedArray<std::array<std::uint64_t,2>> edges;
-        for(std::size_t i=0;i<triangles.size();i+=3){if(i%768==0)CheckCancelThrottled(request);
-            const auto normal=Cross(Subtract(m_points[triangles[i+1]],m_points[triangles[i]]),Subtract(m_points[triangles[i+2]],m_points[triangles[i]]));
+        const auto triangleIndices=m_triangles.size();
+        m_triangleStorage.ResizeUninitialized(triangleIndices);
+        constexpr std::size_t copyBlock=1u<<20;
+        for(std::size_t offset=0;offset<triangleIndices;offset+=copyBlock){
+            // CopyValues 自身不查取消；由调用方分块检查，避免大网格复制期间丢失取消响应。
+            CheckCancelThrottled(request);
+            const auto count=std::min(copyBlock,triangleIndices-offset);
+            MeshPayloadBuilder::CopyValues(m_triangles,offset,count,m_triangleStorage.data()+offset);
+        }
+        // 旧路径的退化面检查与拓扑无关，必须对所有模式保留；不能因普通 Layer
+        // 不建边表/闭合而把退化网格送入距离判定。
+        for(std::size_t i=0;i<triangleIndices;i+=3){if(i%768==0)CheckCancelThrottled(request);
+            const auto& p0=m_points[m_triangleStorage[i]];
+            const auto& p1=m_points[m_triangleStorage[i+1]];
+            const auto& p2=m_points[m_triangleStorage[i+2]];
+            const auto normal=Cross(Subtract(p1,p0),Subtract(p2,p0));
             Require(Dot(normal,normal)>0 && std::isfinite(Dot(normal,normal)),RoiError::InvalidGeometry,"ROI mesh contains a degenerate face.");
-            for(int e=0;e<3;++e){auto a=triangles[i+e],b=triangles[i+(e+1)%3];if(a>b)std::swap(a,b);edges.push_back({a,b});}}
-        SortPagedArray(edges,std::less<std::array<std::uint64_t,2>>{},[&]{CheckCancelThrottled(request);});
-        m_closed=!triangles.empty();
-        for(std::size_t first=0;first<edges.size();){CheckCancelThrottled(request);auto end=first+1;while(end<edges.size() && edges[end]==edges[first])++end;if(end-first!=2)m_closed=false;first=end;}
-        m_order.resize(triangles.size()/3);std::iota(m_order.begin(),m_order.end(),0);
-        if(!m_order.empty())Build(0,m_order.size(),request);
+        }
+        // m_order 是不可变输入：Quad 只复制它，二叉构建另用 m_binaryOrder，避免同 cache 并发读写。
+        m_order.resize(triangleIndices/3);std::iota(m_order.begin(),m_order.end(),0);
     }
     const std::array<double,6>& GetBounds()const noexcept{return m_bounds;}
-    bool GetClosed()const noexcept{return m_closed;}
-    double GetDistance(const Point& point,const RoiOperationRequest& request)const{double distance=INFINITY;if(!m_nodes.empty())Distance(0,point,distance,request);return distance;}
-    void GetHits(const Point& point,const Point& ray,std::vector<double>& hits,const RoiOperationRequest& request)const{hits.clear();if(!m_nodes.empty())Hits(0,point,ray,hits,request);}
-    std::size_t GetTriangleCount()const noexcept{return m_triangles.size()/3;}
+    bool GetClosed(const RoiOperationRequest& request)const{EnsureTopology(request);return m_closed;}
+    double GetDistance(const Point& point,const RoiOperationRequest& request)const{EnsureBinary(request);double distance=INFINITY;if(!m_nodes.empty())Distance(0,point,distance,request);return distance;}
+    void GetHits(const Point& point,const Point& ray,std::vector<double>& hits,const RoiOperationRequest& request)const{hits.clear();EnsureBinary(request);if(!m_nodes.empty())Hits(0,point,ray,hits,request);}
+    std::size_t GetTriangleCount()const noexcept{return m_triangleStorage.size()/3;}
     std::array<Point,3> GetTriangle(std::size_t id)const{return Triangle(id);}
-    // 行候选按 BVH 叶子顺序返回位置 k；同一叶子的 k 连续，便于顺序访问预处理表。
-    std::size_t GetOrderSize()const noexcept{return m_order.size();}
-    std::size_t GetOrderTriangle(std::size_t position)const{return m_order[position];}
+    // 行候选按二叉 BVH 叶子顺序返回位置 k；同一叶子的 k 连续，便于顺序访问预处理表。
+    std::size_t GetOrderSize(const RoiOperationRequest& request)const{EnsureBinary(request);return m_binaryOrder.size();}
+    std::size_t GetOrderTriangle(std::size_t position,const RoiOperationRequest& request)const{EnsureBinary(request);return m_binaryOrder[position];}
     // 是否存在原距离恰为 0 的三角形：与 GetDistance(...)==0 逐位等价
     // （GetTriangleDistance 非负，min==0 当且仅当某个三角形为 0）。
     // 先用“点到三角形平面的距离”作下界剪枝：平面距离 > 0 的三角形不可能贡献 0。
     bool HasZeroDistance(const Point& point,const RoiOperationRequest& request)const{
-        if(m_nodes.empty())return false;bool found=false;
+        EnsureBinary(request);if(m_nodes.empty())return false;bool found=false;
         SurfaceZero(0,point,request,found);return found;
     }
     // 是否存在原最近距离 <= limit 的三角形：与 GetDistance(...)<=limit 等价。
     bool GetDistanceAtMost(const Point& point,double limit,const RoiOperationRequest& request)const{
-        if(m_nodes.empty())return false;
+        // 不能用 m_nodes 判空：普通 Layer 不建二叉 BVH，但仍有三角形和不可变 order。
+        if(GetTriangleCount()==0 || m_order.empty())return false;
         bool useQuad=true;
 #if defined(MVVCVTK_ROI_DIAGNOSTICS)
         useQuad=!meshQuadTreeDisabled.load(std::memory_order_relaxed);
 #endif
         if(useQuad && EnsureQuad(request)){
             bool found=false;SurfaceWithinQuad(m_quadRoot,point,limit,request,found);return found;}
+        // Quad 被禁用/构建失败时，fallback 必须先补齐二叉 BVH，不能直接访问 nodes[0]。
+        EnsureBinary(request);
+        if(m_nodes.empty())return false;
         bool found=false;SurfaceWithin(0,point,limit,request,found);return found;
     }
     // 行候选：所有与“行平面”（行内体素 + 固定射线方向张成的平面）相交的三角形。
     // 行内任一射线命中必落在此平面上，因此该集合是逐体素判定的超集；只用作剪枝。
-    void GetRowCandidates(const Point& point,const Point& normal,std::vector<std::uint32_t>& out)const{
-        out.clear();if(m_nodes.empty()||!std::isfinite(Dot(normal,normal)))return;
+    void GetRowCandidates(const Point& point,const Point& normal,const RoiOperationRequest& request,std::vector<std::uint32_t>& out)const{
+        out.clear();EnsureBinary(request);if(m_nodes.empty()||!std::isfinite(Dot(normal,normal)))return;
         PlaneVisit(0,point,normal,std::sqrt(Dot(normal,normal)),out);
     }
 private:
@@ -3320,7 +3335,7 @@ private:
         const double epsilon=1e-9*length*scale;
         if(low>epsilon || high<-epsilon)return;
         if(!node.count){PlaneVisit(node.left,p,normal,length,out);PlaneVisit(node.right,p,normal,length,out);return;}
-        for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
+        for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_binaryOrder[k]);
             bool allPositive=true,allNegative=true;
             for(int c=0;c<3;++c){const double d=Dot(Subtract(triangle[c],p),normal);
                 if(!(d>epsilon))allPositive=false;
@@ -3328,20 +3343,20 @@ private:
             if(!allPositive && !allNegative)out.push_back(static_cast<std::uint32_t>(k));}
     }
 
-    std::array<Point,3> Triangle(std::size_t id)const{return {m_points[m_triangles[id*3]],m_points[m_triangles[id*3+1]],m_points[m_triangles[id*3+2]]};}
-    std::size_t Build(std::size_t first,std::size_t count,const RoiOperationRequest& request){
+    std::array<Point,3> Triangle(std::size_t id)const{return {m_points[m_triangleStorage[id*3]],m_points[m_triangleStorage[id*3+1]],m_points[m_triangleStorage[id*3+2]]};}
+    std::size_t Build(PagedArray<Node>& nodes,PagedArray<std::size_t>& order,std::size_t first,std::size_t count,const RoiOperationRequest& request)const{
         CheckCancelThrottled(request);Node node;node.bounds={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};node.first=first;node.count=count;
-        for(std::size_t k=first;k<first+count;++k){if(k%1024==0)CheckCancelThrottled(request);for(const auto& p:Triangle(m_order[k]))for(int a=0;a<3;++a){node.bounds[a*2]=std::min(node.bounds[a*2],p[a]);node.bounds[a*2+1]=std::max(node.bounds[a*2+1],p[a]);}}
-        const auto id=m_nodes.size();m_nodes.push_back(node);
+        for(std::size_t k=first;k<first+count;++k){if(k%1024==0)CheckCancelThrottled(request);for(const auto& p:Triangle(order[k]))for(int a=0;a<3;++a){node.bounds[a*2]=std::min(node.bounds[a*2],p[a]);node.bounds[a*2+1]=std::max(node.bounds[a*2+1],p[a]);}}
+        const auto id=nodes.size();nodes.push_back(node);
         if(count>8){int axis=0;for(int a=1;a<3;++a)if(node.bounds[a*2+1]-node.bounds[a*2]>node.bounds[axis*2+1]-node.bounds[axis*2])axis=a;
-            const auto middle=first+count/2;std::nth_element(m_order.begin()+first,m_order.begin()+middle,m_order.begin()+first+count,[&](auto a,auto b){const auto x=Triangle(a),y=Triangle(b);return x[0][axis]/3+x[1][axis]/3+x[2][axis]/3<y[0][axis]/3+y[1][axis]/3+y[2][axis]/3;});
-            const auto left=Build(first,middle-first,request),right=Build(middle,first+count-middle,request);m_nodes[id].left=left;m_nodes[id].right=right;m_nodes[id].count=0;}
+            const auto middle=first+count/2;std::nth_element(order.begin()+first,order.begin()+middle,order.begin()+first+count,[&](auto a,auto b){const auto x=Triangle(a),y=Triangle(b);return x[0][axis]/3+x[1][axis]/3+x[2][axis]/3<y[0][axis]/3+y[1][axis]/3+y[2][axis]/3;});
+            const auto left=Build(nodes,order,first,middle-first,request),right=Build(nodes,order,middle,first+count-middle,request);nodes[id].left=left;nodes[id].right=right;nodes[id].count=0;}
         return id;
     }
     static double BoxDistance(const std::array<double,6>& box,const Point& p){double sum=0;for(int a=0;a<3;++a){const double delta=std::max({box[a*2]-p[a],0.,p[a]-box[a*2+1]});sum+=delta*delta;}return std::sqrt(sum);}
     void Distance(std::size_t id,const Point& p,double& distance,const RoiOperationRequest& request)const{
         const auto& node=m_nodes[id];if(BoxDistance(node.bounds,p)>distance)return;CheckCancelThrottled(request);
-        if(node.count){for(std::size_t k=node.first;k<node.first+node.count;++k){const auto t=Triangle(m_order[k]);distance=std::min(distance,GetTriangleDistance(p,t[0],t[1],t[2]));}}
+        if(node.count){for(std::size_t k=node.first;k<node.first+node.count;++k){const auto t=Triangle(m_binaryOrder[k]);distance=std::min(distance,GetTriangleDistance(p,t[0],t[1],t[2]));}}
         else{auto first=node.left,second=node.right;if(BoxDistance(m_nodes[first].bounds,p)>BoxDistance(m_nodes[second].bounds,p))std::swap(first,second);Distance(first,p,distance,request);Distance(second,p,distance,request);}
     }
     void Hits(std::size_t id,const Point& p,const Point& ray,std::vector<double>& hits,const RoiOperationRequest& request)const{
@@ -3350,7 +3365,7 @@ private:
             double near=(node.bounds[a*2]-pad-p[a])/ray[a],far=(node.bounds[a*2+1]+pad-p[a])/ray[a];if(near>far)std::swap(near,far);low=std::max(low,near);high=std::min(high,far);if(low>high)return;}
         CheckCancelThrottled(request);
         if(!node.count){Hits(node.left,p,ray,hits,request);Hits(node.right,p,ray,hits,request);return;}
-        for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);const auto& a=triangle[0];const auto ab=Subtract(triangle[1],a),ac=Subtract(triangle[2],a),h=Cross(ray,ac);const double det=Dot(ab,h);
+        for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_binaryOrder[k]);const auto& a=triangle[0];const auto ab=Subtract(triangle[1],a),ac=Subtract(triangle[2],a),h=Cross(ray,ac);const double det=Dot(ab,h);
             if(std::abs(det)<=1e-14)continue;const auto q=Subtract(p,a);const double u=Dot(q,h)/det;if(u<0 || u>1)continue;
             const auto cross=Cross(q,ab);const double v=Dot(ray,cross)/det,t=Dot(ac,cross)/det;if(v>=0 && u+v<=1 && t>0)hits.push_back(t);}
     }
@@ -3370,7 +3385,7 @@ private:
         if(BoxDistance(node.bounds,p)>epsilon)return;
         CheckCancelThrottled(request);
         if(node.count){
-            for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
+            for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_binaryOrder[k]);
                 const auto ab=Subtract(triangle[1],triangle[0]),ac=Subtract(triangle[2],triangle[0]);
                 const auto normal=Cross(ab,ac);const double area=Dot(normal,normal);
                 // 平面分支为 |ap·n|/sqrt(area)：只有 |ap·n| 在舍入尺度内才可能恰为 0。
@@ -3387,7 +3402,7 @@ private:
         if(BoxDistance(node.bounds,p)>limit+epsilon)return;
         CheckCancelThrottled(request);
         if(node.count){
-            for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_order[k]);
+            for(std::size_t k=node.first;k<node.first+node.count;++k){const auto triangle=Triangle(m_binaryOrder[k]);
                 if(PlaneDistance(p,triangle)>limit+epsilon)continue;
                 if(GetTriangleDistance(p,triangle[0],triangle[1],triangle[2])<=limit){found=true;return;}}
             return;
@@ -3395,6 +3410,34 @@ private:
         auto first=node.left,second=node.right;
         if(BoxDistance(m_nodes[first].bounds,p)>BoxDistance(m_nodes[second].bounds,p))std::swap(first,second);
         SurfaceWithin(first,p,limit,request,found);SurfaceWithin(second,p,limit,request,found);
+    }
+    // 普通 Layer 的距离路径只建 m_order/Quad；边表/闭合/二叉 BVH 延迟到真正需要时。
+    // call_once 的首次异常允许后续重试；局部容器失败时销毁，不发布半成品。
+    void EnsureTopology(const RoiOperationRequest& request)const{
+        std::call_once(m_topologyOnce,[&]{
+            PagedArray<std::array<std::uint64_t,2>> edges;
+            const auto triangleCount=GetTriangleCount();
+            for(std::size_t t=0;t<triangleCount;++t){
+                CheckCancelThrottled(request);
+                const auto base=t*3;for(int e=0;e<3;++e){
+                    auto a=m_triangleStorage[base+e],b=m_triangleStorage[base+(e+1)%3];
+                    if(a>b)std::swap(a,b);edges.push_back({a,b});
+                }
+            }
+            SortPagedArray(edges,std::less<std::array<std::uint64_t,2>>{},[&]{CheckCancelThrottled(request);});
+            bool closed=triangleCount!=0;
+            for(std::size_t first=0;first<edges.size();){CheckCancelThrottled(request);auto end=first+1;while(end<edges.size() && edges[end]==edges[first])++end;if(end-first!=2)closed=false;first=end;}
+            m_closed=closed;
+        });
+    }
+    void EnsureBinary(const RoiOperationRequest& request)const{
+        std::call_once(m_binaryOnce,[&]{
+            PagedArray<std::size_t> order;order.ResizeUninitialized(m_order.size());
+            for(std::size_t i=0;i<order.size();++i)order[i]=m_order[i];
+            PagedArray<Node> nodes;
+            if(!order.empty())Build(nodes,order,0,order.size(),request);
+            m_binaryOrder=std::move(order);m_nodes=std::move(nodes);
+        });
     }
     struct QuadBuilt final {std::uint32_t id=0,first=0;bool leaf=false;std::uint32_t triangles=0;std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};};
     // 距离 QBVH 惰性构建：只有实际做距离阈值查询时才付构建成本（同时避免 Interior 变慢）。
@@ -3405,7 +3448,7 @@ private:
         if(m_order.empty())return false;
         std::vector<Quad> quads;std::vector<std::size_t> order(m_order.size());
         for(std::size_t i=0;i<order.size();++i)order[i]=m_order[i];
-        const auto built=BuildQuad(quads,order,0,order.size(),request);
+        const auto built=BuildQuadParallel(quads,order,request);
         m_quads=std::move(quads);m_quadOrder=std::move(order);m_quadRoot.store(built.id,std::memory_order_release);
         return true;
     }
@@ -3449,6 +3492,74 @@ private:
         }
         return result;
     }
+    QuadBuilt BuildQuadGroup(std::vector<Quad>& quads,const std::vector<QuadBuilt>& children)const{
+        Quad node{};std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
+        for(int c=0;c<4;++c){
+            if(c<static_cast<int>(children.size())){
+                const auto& child=children[static_cast<std::size_t>(c)];
+                node.child[c]=child.leaf?child.first:child.id;
+                node.count[c]=child.leaf?child.triangles:0;
+                for(int a=0;a<3;++a){
+                    bounds[a*2]=std::min(bounds[a*2],child.bounds[a*2]);
+                    bounds[a*2+1]=std::max(bounds[a*2+1],child.bounds[a*2+1]);
+                    node.minimum[a][c]=std::nextafterf(static_cast<float>(child.bounds[a*2]),-INFINITY);
+                    node.maximum[a][c]=std::nextafterf(static_cast<float>(child.bounds[a*2+1]),INFINITY);
+                }
+            }else{
+                node.child[c]=std::numeric_limits<std::uint32_t>::max();node.count[c]=0;
+                for(int a=0;a<3;++a){node.minimum[a][c]=INFINITY;node.maximum[a][c]=-INFINITY;}
+            }
+        }
+        const auto id=static_cast<std::uint32_t>(quads.size());quads.push_back(node);
+        QuadBuilt result;result.id=id;result.bounds=bounds;result.leaf=false;result.triangles=0;return result;
+    }
+    // 顶层 16 分片并行构建局部 4 叉树，再合并为 4 个中间节点 + 根；叶子 child 是
+    // m_quadOrder 偏移，内部 child 是 m_quads 节点偏移，合并时分别处理。
+    QuadBuilt BuildQuadParallel(std::vector<Quad>& quads,std::vector<std::size_t>& order,const RoiOperationRequest& request)const{
+        const auto count=order.size();
+        const auto workers=std::min<std::size_t>(16,GetParallelWorkers(16));
+        if(workers<2 || count<=64)return BuildQuad(quads,order,0,count,request);
+        std::array<double,6> bounds{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
+        for(std::size_t k=0;k<count;++k){if(k%1024==0)CheckCancel(request);const auto triangle=Triangle(order[k]);for(const auto& p:triangle)for(int a=0;a<3;++a){bounds[a*2]=std::min(bounds[a*2],p[a]);bounds[a*2+1]=std::max(bounds[a*2+1],p[a]);}}
+        int axis=0;for(int a=1;a<3;++a)if(bounds[a*2+1]-bounds[a*2]>bounds[axis*2+1]-bounds[axis*2])axis=a;
+        const auto keyOf=[&](std::size_t triangleId){const auto triangle=Triangle(triangleId);return triangle[0][axis]/3+triangle[1][axis]/3+triangle[2][axis]/3;};
+        std::array<std::size_t,17> starts{};starts[0]=0;
+        for(std::size_t i=1;i<workers;++i){const auto cut=i*count/workers;std::nth_element(order.begin()+starts[i-1],order.begin()+cut,order.end(),[&](auto a,auto b){return keyOf(a)<keyOf(b);});starts[i]=cut;}
+        starts[workers]=count;
+        std::vector<std::vector<Quad>> local(workers);std::vector<QuadBuilt> roots(workers);std::vector<std::exception_ptr> errors(workers);
+        RoiOperationRequest threaded=request;threaded.getCancelled={};
+        std::vector<std::thread> pool;
+        try{
+            for(std::size_t i=0;i<workers;++i){
+                if(starts[i]>=starts[i+1])continue;
+                pool.emplace_back([&,i]{
+                    try{roots[i]=BuildQuad(local[i],order,starts[i],starts[i+1]-starts[i],threaded);}
+                    catch(...){errors[i]=std::current_exception();}
+                });
+            }
+        }catch(...){for(auto& thread:pool)if(thread.joinable())thread.join();throw;}
+        for(auto& thread:pool)thread.join();
+        CheckCancel(request);
+        for(auto& error:errors)if(error)std::rethrow_exception(error);
+        std::vector<QuadBuilt> shardResults(workers);std::vector<bool> hasShard(workers,false);
+        for(std::size_t i=0;i<workers;++i){
+            if(starts[i]>=starts[i+1])continue;
+            const auto base=static_cast<std::uint32_t>(quads.size());
+            for(auto node:local[i]){
+                for(int c=0;c<4;++c)if(node.count[c]==0 && node.child[c]!=std::numeric_limits<std::uint32_t>::max())node.child[c]+=base;
+                quads.push_back(node);
+            }
+            auto root=roots[i];if(!root.leaf)root.id+=base;
+            shardResults[i]=root;hasShard[i]=true;
+        }
+        std::vector<QuadBuilt> groups;
+        for(int group=0;group<4;++group){
+            std::vector<QuadBuilt> children;
+            for(int index=group*4;index<(group+1)*4;++index)if(index<static_cast<int>(workers)&&hasShard[static_cast<std::size_t>(index)])children.push_back(shardResults[static_cast<std::size_t>(index)]);
+            groups.push_back(BuildQuadGroup(quads,children));
+        }
+        return BuildQuadGroup(quads,groups);
+    }
     static void QuadDistancesSquared(const Quad& node,const Point& p,double out[4]){
 #if defined(_MSC_VER) && defined(__AVX2__)
         const __m256d px=_mm256_set1_pd(p[0]),py=_mm256_set1_pd(p[1]),pz=_mm256_set1_pd(p[2]);
@@ -3483,7 +3594,11 @@ private:
             if(found)return;}
     }
     MeshReadArray<std::uint64_t> m_triangles;
-    PagedArray<Point> m_points;PagedArray<std::size_t> m_order;PagedArray<Node> m_nodes;std::array<double,6> m_bounds;bool m_closed=false;
+    PagedArray<std::uint64_t> m_triangleStorage;
+    PagedArray<Point> m_points;PagedArray<std::size_t> m_order;
+    mutable PagedArray<std::size_t> m_binaryOrder;mutable PagedArray<Node> m_nodes;
+    std::array<double,6> m_bounds;mutable bool m_closed=false;
+    mutable std::once_flag m_topologyOnce,m_binaryOnce;
     mutable std::vector<Quad> m_quads;mutable std::vector<std::size_t> m_quadOrder;mutable std::atomic<std::uint32_t> m_quadRoot{std::numeric_limits<std::uint32_t>::max()};mutable std::mutex m_quadMutex;
 };
 
@@ -3855,7 +3970,8 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Require(mesh && mesh->GetValid(),RoiError::MissingInput,"ROI surface mesh is missing.");(void)Invert(params.meshToSource);
                     const auto spatial=SurfaceMeshPayload::RoiMeshIndex::Get(data,params,request);auto bounds=spatial->GetBounds();
                     const double margin=params.mode==RoiMeshMode::Layer?std::max(params.inward,params.outward):0;for(int a=0;a<3;++a){bounds[a*2]-=margin;bounds[a*2+1]+=margin;}
-                    const bool closed=spatial->GetClosed();
+                    const bool needsClosed=params.mode==RoiMeshMode::Interior || params.hasOrientation;
+                    const bool closed=needsClosed?spatial->GetClosed(request):true;
                     Require(params.mode==RoiMeshMode::Interior || params.mode==RoiMeshMode::Layer,RoiError::InvalidRequest,"Invalid ROI mesh mode.");
                     Require((params.mode!=RoiMeshMode::Interior && !params.hasOrientation) || closed,RoiError::InvalidGeometry,"An open surface cannot define a reliable interior.");
                     Cells cells;const Point ray{1,0.3713906763541037,0.529173652};
@@ -3950,10 +4066,10 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Point rowStep{};
                     if(rowSweep){
                         for(int r=0;r<3;++r)rowStep[r]=grid.direction[r*3]*grid.spacing[0];
-                        const std::size_t orderSize=spatial->GetOrderSize();
+                        const std::size_t orderSize=spatial->GetOrderSize(check);
                         rowTriangles.resize(orderSize);
                         for(std::size_t k=0;k<orderSize;++k){
-                            const auto id=spatial->GetOrderTriangle(k);const auto tri=spatial->GetTriangle(id);auto& rt=rowTriangles[k];
+                            const auto id=spatial->GetOrderTriangle(k,check);const auto tri=spatial->GetTriangle(id);auto& rt=rowTriangles[k];
                             rt.id=id;rt.a=tri[0];rt.ab=Subtract(tri[1],tri[0]);rt.ac=Subtract(tri[2],tri[0]);
                             rt.h=Cross(ray,rt.ac);rt.det=Dot(rt.ab,rt.h);
                             rt.n=Cross(rt.ab,rt.ac);rt.planeDenom=Dot(rowStep,rt.n);rt.planeLength=std::sqrt(Dot(rt.n,rt.n));
@@ -3986,7 +4102,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                         auto& candidates=scratch.candidates;
                         const Point rowNormal=Cross(rowStep,ray);
                         if(Dot(rowNormal,rowNormal)>0 && std::isfinite(Dot(rowNormal,rowNormal))){
-                            spatial->GetRowCandidates(p0,rowNormal,candidates);
+                            spatial->GetRowCandidates(p0,rowNormal,check,candidates);
                         }else{
                             candidates.resize(rowTriangles.size());
                             for(std::size_t k=0;k<rowTriangles.size();++k)candidates[k]=static_cast<std::uint32_t>(k);
