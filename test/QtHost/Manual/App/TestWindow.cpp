@@ -1420,6 +1420,61 @@ void TestWindow::BuildSceneDock()
             navigateIfActive("Surface");
             return;
         }
+        // 正式表面节点“生成 ROI…”：只校验正式代与来源并预填 ROI 页，不读取网格内容。
+        if(action=="CreateRoiFromSurface"){
+            if(!targetIsActive){
+                ShowMessage(QStringLiteral("该操作只支持当前数据源；请先切换到该数据集。"));
+                return;
+            }
+            auto* roiPage=GetPageForRuntime(targetRuntime,"roi");
+            if(!roiPage){
+                ShowMessage(QStringLiteral("当前构建未启用区域模块。"));
+                return;
+            }
+            const auto meshRef=values.value("mesh").toString();
+            const auto generationText=values.value("generation").toString();
+            auto feature=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                GetTestFeature("surface-determination"));
+            if(!feature || meshRef.isEmpty()){
+                ShowMessage(QStringLiteral("正式表面结果不可用。"));
+                return;
+            }
+            std::shared_ptr<const SurfaceGenerationSnapshot> snapshot;
+            try {
+                if(!generationText.isEmpty()) snapshot=feature->GetSurfaceSnapshot(GetRef(generationText));
+            } catch(const std::exception&) { snapshot.reset(); }
+            if(!snapshot) snapshot=feature->GetSurfaceSnapshot();
+            if(!snapshot || GetRefText(snapshot->meshRevision)!=meshRef){
+                ShowMessage(QStringLiteral("正式表面结果不可用或已卸载，请刷新对象树后重试。"));
+                return;
+            }
+            const auto session=GetSession();
+            const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+            if(!session || !input){
+                ShowMessage(QStringLiteral("请先加载输入数据。"));
+                return;
+            }
+            QString hint;
+            if(snapshot->sourceRevision!=input->dataRevision){
+                const auto source=session->GetImageDescriptor(snapshot->sourceRevision);
+                const auto currentDataset=input->metadata.identity.datasetId;
+                const auto sourceDataset=source?source->metadata.identity.datasetId:std::string{};
+                if(sourceDataset.empty() || currentDataset.empty() || sourceDataset!=currentDataset){
+                    ShowMessage(QStringLiteral("该表面来自其他数据集或旧修订来源不可读，未写入 ROI。"));
+                    return;
+                }
+                hint=QStringLiteral("来自旧修订：%1").arg(GetRefText(snapshot->sourceRevision));
+            }
+            if(!roiPage->SetRoiSurfaceMesh(meshRef) || !roiPage->SetRoiCreationFamily("surface")){
+                ShowMessage(QStringLiteral("ROI 页表面选区不可用。"));
+                return;
+            }
+            roiPage->SetLabelText(QStringLiteral("roi-surface-hint"), hint);
+            ShowMessage(hint.isEmpty()?QStringLiteral("已预填正式表面，请确认后生成 ROI。")
+                                      :QStringLiteral("已预填正式表面（来自旧修订），请确认后生成 ROI。"));
+            NavigateTo(QStringLiteral("Roi"));
+            return;
+        }
         // ROI 草稿节点：保存/丢弃直接调用页面草稿接口，不经过参数表单。
         // 树端统一“设置为 ROI 输入”：按当前算法页路由；选择本身不触发任何运算。
         if(module=="Roi" && action=="SetRoiInputs"){

@@ -810,6 +810,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             }
             const auto kind=node["kind"].toString();
             const auto text = action=="CreateRoiFromPreview" ? QStringLiteral("创建 ROI（包围盒）")
+                : action=="CreateRoiFromSurface" ? QStringLiteral("生成 ROI…")
                 : action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
                 : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
                 : action=="ActivateResult" && (kind=="labels" || kind=="result") ? QStringLiteral("显示此结果")
@@ -1047,6 +1048,22 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             QJsonObject patches{{"GraphInfo",target},{"UseData",target},{"KeepResult",target},
                 {"ReleaseResult",target},{"UnloadResult",unloadPatch},
                 {"ActivateResult",QJsonObject{{"resultSet",ref}}}};
+            if(surfaceMesh){
+                actions.append("CreateRoiFromSurface");
+                QString generation;
+                for(const auto& parent:data["parents"].toArray()){
+                    const auto parentRef=parent.toString();
+                    for(const auto& candidate:graph["nodes"].toArray()){
+                        const auto parentNode=candidate.toObject();
+                        if(parentNode["ref"].toString()==parentRef
+                            && parentNode["type"].toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation")){
+                            generation=parentRef;break;
+                        }
+                    }
+                    if(!generation.isEmpty())break;
+                }
+                patches["CreateRoiFromSurface"]=QJsonObject{{"mesh",ref},{"generation",generation}};
+            }
             QJsonObject node{{"id","published:"+ref},{"title",title+" "+QString::number(++groupOrdinals[category])},
                 {"baseTitle",title},{"order",data["order"].toString()},
                 {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":partResult?"result":"labels"},

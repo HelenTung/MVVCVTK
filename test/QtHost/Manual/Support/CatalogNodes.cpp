@@ -85,6 +85,18 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
         actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
         actions.append("UnloadResult");
         const QJsonObject target{{"graphRevision", ref}};
+        QString generation;
+        if (type == QStringLiteral("org.mvvcvtk.surface-mesh")) {
+            actions.append("CreateRoiFromSurface");
+            for (const auto parent : data["parents"].toArray()) {
+                const auto parentRef = parent.toString();
+                if (all.value(parentRef)["type"].toString()
+                    == QStringLiteral("org.mvvcvtk.surface-determination.generation")) {
+                    generation = parentRef;
+                    break;
+                }
+            }
+        }
         // I-04：产品序号优先显示“表面N”（首次发布顺序，删除不重排/不复用）。
         const auto ordinal=ordinals.value(ref).toInt();
         const auto title=module=="Surface"&&ordinal>0
@@ -92,10 +104,13 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
                 ||type==QStringLiteral("org.mvvcvtk.surface-determination.generation"))
             ? QStringLiteral("表面%1").arg(ordinal)
             : QString("%1 · %2 #%3").arg(feature, kind, data["order"].toString());
+        QJsonObject patches{{"UseData", target}, {"GraphInfo", target}, {"KeepResult",target}, {"ReleaseResult",target}, {"UnloadResult",target}};
+        if (type == QStringLiteral("org.mvvcvtk.surface-mesh"))
+            patches["CreateRoiFromSurface"] = QJsonObject{{"mesh", ref}, {"generation", generation}};
         auto row = Node("published:" + ref, title,
             (ref == current ? "当前输入" : data["isVolume"].toBool() ? "可继续处理" : "已发布")
                 + (data["isRetained"].toBool()?QString(" · 长期保留"):QString()) + (omitted ? QString(" · %1 个来源未展开").arg(omitted) : QString()),
-            actions, {{"UseData", target}, {"GraphInfo", target}, {"KeepResult",target}, {"ReleaseResult",target}, {"UnloadResult",target}});
+            actions, patches);
         row["parents"] = parents; row["current"] = ref == current;
         row["description"] = QString("修订 %1；来源 %2；业务 %3 / %4。%5").arg(ref, QString::fromUtf8(QJsonDocument(data["parents"].toArray()).toJson(QJsonDocument::Compact)), data["producer"].toString(), data["operation"].toString(),
             data["isVolume"].toBool() ? "从此数据继续会切换当前输入；长期需要的结果请先保留。" : "连线表示输入依赖；长期需要的结果请先保留。");
@@ -330,8 +345,10 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         QJsonObject surfaceNode=Node("surface:" + meshRef, surfaceTitle,
             !s["isFormalCurrent"].toBool() ? "旧来源的正式网格"
                 : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
-            {"SurfaceProperties", "SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart", "UnloadResult"},
-            {{"UnloadResult", QJsonObject{{"graphRevision", Ref(s["mesh"])}, {"isResult", true}, {"resultKind", "surface"}}}});
+            {"SurfaceProperties", "SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart", "CreateRoiFromSurface", "UnloadResult"},
+            {{"CreateRoiFromSurface", QJsonObject{{"mesh", meshRef},
+                 {"generation", s["selectedGeneration"].toString(s["activeGeneration"].toString())}}},
+             {"UnloadResult", QJsonObject{{"graphRevision", Ref(s["mesh"])}, {"isResult", true}, {"resultKind", "surface"}}}});
         if(meshOrdinal>0)surfaceNode["surfaceOrdinal"]=meshOrdinal;
         children.append(surfaceNode);
     }
