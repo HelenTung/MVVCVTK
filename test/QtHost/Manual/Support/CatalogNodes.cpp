@@ -88,14 +88,18 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
         QString generation;
         if (type == QStringLiteral("org.mvvcvtk.surface-mesh")) {
             actions.append("CreateRoiFromSurface");
-            for (const auto parent : data["parents"].toArray()) {
-                const auto parentRef = parent.toString();
-                const auto parentNode = all.value(parentRef);
-                if (parentNode.value("type").toString()
-                    == QStringLiteral("org.mvvcvtk.surface-determination.generation")) {
-                    generation = parentRef;
-                    break;
-                }
+            // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；mesh.parents 不含 generation。
+            for (auto it = all.cbegin(); it != all.cend(); ++it) {
+                const auto candidate = it.value();
+                if (candidate.value("type").toString()
+                    != QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+                    continue;
+                for (const auto parent : candidate.value("parents").toArray())
+                    if (parent.toString() == ref) {
+                        generation = it.key();
+                        break;
+                    }
+                if (!generation.isEmpty()) break;
             }
         }
         // I-04：产品序号优先显示“表面N”（首次发布顺序，删除不重排/不复用）。

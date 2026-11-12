@@ -1049,16 +1049,16 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"ActivateResult",QJsonObject{{"resultSet",ref}}}};
             if(surfaceMesh){
                 actions.append("CreateRoiFromSurface");
+                // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；不能从 mesh.parents 找 generation。
                 QString generation;
-                for(const auto& parent:data["parents"].toArray()){
-                    const auto parentRef=parent.toString();
-                    for(const auto& candidate:graph["nodes"].toArray()){
-                        const auto parentNode=candidate.toObject();
-                        if(parentNode["ref"].toString()==parentRef
-                            && parentNode["type"].toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation")){
-                            generation=parentRef;break;
+                for(const auto& candidate:graph["nodes"].toArray()){
+                    const auto generationNode=candidate.toObject();
+                    if(generationNode["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+                        continue;
+                    for(const auto& parent:generationNode["parents"].toArray())
+                        if(parent.toString()==ref){
+                            generation=generationNode["ref"].toString();break;
                         }
-                    }
                     if(!generation.isEmpty())break;
                 }
                 patches["CreateRoiFromSurface"]=QJsonObject{{"mesh",ref},{"generation",generation}};

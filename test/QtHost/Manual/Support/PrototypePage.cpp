@@ -6683,13 +6683,20 @@ bool PrototypePage::RunRoiOperation()
             }
             const auto meshNode = nodes.value(meshRef);
             if (meshNode.isEmpty()) return false;
+            // 真实图边是 generation -> mesh（generation 的 inputs 含 mesh），不能从 mesh.parents 找 generation。
             QString generation;
-            for (const auto& parent : meshNode["parents"].toArray())
-                if (nodes.value(parent.toString()).value("type").toString()
-                    == QStringLiteral("org.mvvcvtk.surface-determination.generation")) {
-                    generation = parent.toString();
-                    break;
-                }
+            for (auto it = nodes.cbegin(); it != nodes.cend(); ++it) {
+                const auto candidate = it.value();
+                if (candidate.value("type").toString()
+                    != QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+                    continue;
+                for (const auto& parent : candidate.value("parents").toArray())
+                    if (parent.toString() == meshRef) {
+                        generation = it.key();
+                        break;
+                    }
+                if (!generation.isEmpty()) break;
+            }
             if (generation.isEmpty()) return false;
             QString sourceRef;
             for (const auto& parent : nodes.value(generation)["parents"].toArray())
