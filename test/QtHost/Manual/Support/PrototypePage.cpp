@@ -6070,7 +6070,7 @@ bool PrototypePage::SetRoiCreationFamily(const QString& family)
                 if (field.id != id) continue;
                 for (auto& widgets : m_fields) {
                     if (widgets.fieldId != id) continue;
-                    SetFieldValue(field, widgets, value);
+                    SetFieldValue(field, widgets, QJsonValue(value));
                     m_values.insert(id, value);
                     return true;
                 }
@@ -6079,6 +6079,8 @@ bool PrototypePage::SetRoiCreationFamily(const QString& family)
     };
     // 表面选区固定高级档；入口切换档位后再选模式，避免被档位过滤隐藏。
     if (!setMode("roi-tier", "expert")) return false;
+    // 清掉旧的“ROI 运算”页签值，否则 OperationFamily 会优先返回上一次运算族而非 surface。
+    (void)setMode("roi-op-family", QString());
     if (!setMode("roi-family", family)) return false;
     // 先让统一模式表按 m_values 选中 surface，再应用档位；否则 ApplyRoiTier 会把首个可见模式当作活动项。
     RefreshRoiModeGrid();
