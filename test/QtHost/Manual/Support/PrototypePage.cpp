@@ -6666,6 +6666,45 @@ bool PrototypePage::RunRoiOperation()
             }
             meshRef = GetRefText(measurement->mesh);
         }
+        // 只允许当前数据集的正式表面（含同一数据集的旧修订）；不把跨数据集网格静默套到当前体素网格。
+        const auto meshSourceMatches = [&]() -> bool {
+            if (!input) return false;
+            const auto graph = m_panel->GetContext().workflow.getPublishedGraph
+                ? m_panel->GetContext().workflow.getPublishedGraph() : QJsonObject{};
+            QHash<QString, QJsonObject> nodes;
+            for (const auto& value : graph["nodes"].toArray()) {
+                const auto node = value.toObject();
+                nodes.insert(node["ref"].toString(), node);
+            }
+            const auto meshNode = nodes.value(meshRef);
+            if (meshNode.isEmpty()) return false;
+            QString generation;
+            for (const auto& parent : meshNode["parents"].toArray())
+                if (nodes.value(parent.toString()).value("type").toString()
+                    == QStringLiteral("org.mvvcvtk.surface-determination.generation")) {
+                    generation = parent.toString();
+                    break;
+                }
+            if (generation.isEmpty()) return false;
+            QString sourceRef;
+            for (const auto& parent : nodes.value(generation)["parents"].toArray())
+                if (nodes.value(parent.toString()).value("isVolume").toBool()) {
+                    sourceRef = parent.toString();
+                    break;
+                }
+            if (sourceRef.isEmpty()) return false;
+            if (sourceRef == GetRefText(input->dataRevision)) return true;
+            if (input->metadata.identity.datasetId.empty()) return false;
+            try {
+                const auto source = m_panel->GetSession()->GetImageDescriptor(GetRef(sourceRef));
+                return source && !source->metadata.identity.datasetId.empty()
+                    && source->metadata.identity.datasetId == input->metadata.identity.datasetId;
+            } catch (const std::exception&) { return false; }
+        };
+        if (!meshSourceMatches()) {
+            SetStatus("该表面来自其他数据集或来源不可读，请切换输入或重新选择正式表面。", true);
+            return false;
+        }
         action = QStringLiteral("SurfaceMesh");
         nameBase = QStringLiteral("ROI表面选区");
         const auto mode = m_values.value("roi-surface-mode").toString("Layer");
