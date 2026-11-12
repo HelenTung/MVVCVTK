@@ -259,7 +259,6 @@ private:
     // 当前切片平面/游标变化时重算 contour 预览。
     void MaybeRequestContourForSliceChange();
     // 预览是否可用时同步页脚 ROI 按钮显隐。
-    void UpdateSurfacePreviewRoiButton();
     void ConnectSurfacePreviewInputs();
     void RequestSurfacePreview();
     void SendSurfacePreview();
@@ -297,8 +296,6 @@ private:
     // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
     void DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed);
     void LogSurfaceDeleteSettled(const QString& mesh,const QString& scope);
-    // 预览节点右键“创建 ROI（包围盒）”：按预览点集包围盒走 Begin/SetDraft/Commit。
-    void CreateRoiFromSurfacePreview(const QJsonObject& values);
     // 视图显隐：隐藏时把窗口收缩到 0 尺寸而不是 hide，避免 QOpenGLWidget 释放 GL 上下文后
     // 重新显示时重传整卷纹理（整卷实测单次可达 9 s/视窗）。
     void SetViewFrameDisplayed(int index, bool displayed);

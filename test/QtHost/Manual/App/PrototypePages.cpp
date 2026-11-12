@@ -1349,8 +1349,7 @@ ProtoPageSpec BuildSurfaceSpec()
     auto& run = AddFooter(spec.footer, "surface-run", "生成表面", true);
     run.action = "GlobalAutomatic";
     run.business = true;
-    // 预览建 ROI：功能保留但不进树；无预览时由宿主隐藏。
-    AddFooter(spec.footer, "surface-preview-roi", "由预览创建 ROI", false);
+    // 预览不形成 ROI；正式表面通过对象树“生成 ROI…”进入表面选区。
     // 整数类控件：最小封闭部分按体素计数。
     IntegerValue(groups, "surface-minimum");
     return spec;

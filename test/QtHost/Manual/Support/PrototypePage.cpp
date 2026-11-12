@@ -4517,10 +4517,6 @@ void PrototypePage::SendCropSaveRoi()
 }
 void PrototypePage::SendFooter(const ProtoFooter& button)
 {
-    if (button.id == "surface-preview-roi") {
-        if (onCreateRoiFromPreview) onCreateRoiFromPreview();
-        return;
-    }
     // 撤销：按钮初始禁用，确认过一次姿态后才可用；阻止逻辑放在前置原因检查之前。
     if (button.id == "pose-undo") {
         if (!m_poseHasUndo) { SetStatus("当前没有可撤销的姿态调整。", true); return; }
