@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     if (argc < 7) {
         std::cerr << "SurfaceAccelerationAudit raw nx ny nz iso output-prefix [--metrics-only|--binary-stdout] "
                      "[--roi-box xmin xmax ymin ymax zmin zmax] [--work-limit bytes] [--retry-finalizer-fault] "
-                     "[--largest|--seed-model x y z] [--repeat 2..8] [--alternate-cpu-plan] [--full-measurements] [--prepare-formal]\n";
+                     "[--largest|--seed-model x y z] [--repeat 2..8] [--alternate-cpu-plan] [--full-measurements] [--spacing sx sy sz] [--prepare-formal]\n";
         return 2;
     }
     try {
@@ -95,6 +95,7 @@ int main(int argc, char **argv) {
         bool hasSelection=false;
         auto selection=SurfaceComponentSelection::All;
         std::optional<std::array<double,3>> seedModel;
+        std::array<double,3> spacing{0.1537,0.1537,0.1537};
         for(int i=7;i<argc;++i) {
             const std::string_view option(argv[i]);
             if(option=="--binary-stdout" || option=="--metrics-only") {
@@ -141,6 +142,14 @@ int main(int argc, char **argv) {
                 const auto bytes=std::stoull(argv[i],&parsed);
                 if(parsed!=std::strlen(argv[i]) || bytes>SIZE_MAX)return 2;
                 workingLimit=static_cast<std::size_t>(bytes);
+            } else if(option=="--spacing") {
+                if(argc-i<4)return 2;
+                for(auto &value:spacing){
+                    if(++i>=argc)return 2;
+                    std::size_t parsed=0;
+                    value=std::stod(argv[i],&parsed);
+                    if(parsed!=std::strlen(argv[i]) || !std::isfinite(value) || value<=0)return 2;
+                }
             } else if(option=="--retry-finalizer-fault") {
                 if(retryFinalizerFault)return 2;
                 retryFinalizerFault=true;
@@ -163,7 +172,7 @@ int main(int argc, char **argv) {
         // 只向 VTK 自有数组读取，不另建整卷测试副本。
         auto image = vtkSmartPointer<vtkImageData>::New();
         image->SetDimensions(dimensions.data());
-        image->SetSpacing(0.1537, 0.1537, 0.1537);
+        image->SetSpacing(spacing[0], spacing[1], spacing[2]);
         image->AllocateScalars(VTK_FLOAT, 1);
         const auto count = std::size_t(dimensions[0]) * dimensions[1] * dimensions[2];
         std::ifstream raw(argv[1], std::ios::binary);
