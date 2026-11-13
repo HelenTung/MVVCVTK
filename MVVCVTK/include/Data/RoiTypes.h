@@ -182,7 +182,7 @@ enum class RoiError : std::uint8_t {
     None, Unavailable, WrongThread, InvalidRequest, InvalidGeometry,
     UnsupportedRoi, MissingInput, SourceMismatch, SourceUnresolved,
     RevisionConflict, TooLarge, Cancelled, CommitFailed,
-    Pending, // Deprecated in B2 Phase 1: use RoiEditingAdmission; removal in B4.
+    Pending, // Deprecated in B2 Phase 1; final async admission lands in B2b; removal in B4.
     DeadlineExceeded
 };
 

@@ -54,13 +54,14 @@ struct RoiEditingState final {
     std::optional<RenderEffectState> volumeDisplay;
 };
 
-enum class RoiEditingAdmissionStatus : std::uint8_t { Accepted, Rejected };
-struct RoiEditingAdmission final {
-    RoiEditingAdmissionStatus status = RoiEditingAdmissionStatus::Rejected;
-    RoiError rejectionError = RoiError::None;
+// Feature-private observation used only by the in-tree RoiEditing tests.
+struct RoiVolumeEffectTestState final {
+    bool hasState = false;
+    bool isReady = false;
+    bool isFailed = false;
+    std::uint64_t renderedRevision = 0;
 };
-using RoiEditingCompletion = std::function<void(RoiResult)>;
-using RoiOperationCompletion = std::function<void(RoiOperationResult)>;
+
 // 仓内可选编辑器；请求、VTK 交互和正常 Detach 均在 Host owner thread。
 // 草稿不是正式数据，只有 Commit 调用 Host ROI 事务；应用负责组合本 Feature。
 class RoiEditingHostFeature final : public HostFeature, public std::enable_shared_from_this<RoiEditingHostFeature> {
@@ -75,12 +76,8 @@ public:
     bool DetachHost() override;
     bool OnHostTick() override;
     RoiResult SendRequest(const RoiEditingRequest& request);
-    RoiEditingAdmission SendRequestAsync(
-        const RoiEditingRequest& request, RoiEditingCompletion onComplete = {});
-    RoiEditingAdmission SendOperationAsync(
-        const RoiOperationRequest& request, bool begins,
-        RoiOperationCompletion onComplete = {});
     RoiEditingState GetState() const;
+    RoiVolumeEffectTestState GetVolumeEffectStateForTests() const;
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;

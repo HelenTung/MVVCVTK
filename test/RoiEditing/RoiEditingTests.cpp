@@ -1526,12 +1526,13 @@ void TestHostEditing(const char* sample)
     if(!sample){
         RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=saved.roi->revision;presentation.presentation=RoiPresentationSettings{};presentation.presentation->volumeEnabled=true;presentation.presentation->boundary=RoiBoundaryDisplay::Off;
         const auto admitted=editor->SendRequest(presentation);Require(admitted.error==RoiError::None,"actual Host volume settings not admitted");
-        // B2 Phase 1 stops projecting the old RenderEffectState; drive the
-        // owner render path directly and verify the published presentation.
-        for(int frame=0;frame<8;++frame){(void)session.SendRender({{"main"}});(void)session.SendUpdates();}
+        pump([&]{const auto effect=editor->GetVolumeEffectStateForTests();
+            if(effect.isFailed)throw std::runtime_error("actual Host volume failed");
+            if(effect.isReady && effect.renderedRevision)return true;
+            (void)session.SendRender({{"main"}});return false;});
         const auto shown=session.GetRoiDescriptor(saved.roi->revision);Require(shown && shown->metadata.presentation && shown->metadata.presentation->volumeEnabled,"actual Host volume metadata missing");
         presentation.presentation->volumeEnabled=false;presentation.presentation->boundary=RoiBoundaryDisplay::Default;Require(editor->SendRequest(presentation).error==RoiError::None,"actual Host volume disable failed");
-        (void)session.SendUpdates();Require(!editor->GetState().volumeDisplay,"actual Host disabled volume still holds its effect slot");
+        (void)session.SendUpdates();Require(!editor->GetVolumeEffectStateForTests().hasState,"actual Host disabled volume still holds its effect slot");
     }
     if(!sample){
         auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);

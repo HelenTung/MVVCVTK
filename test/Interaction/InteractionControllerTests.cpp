@@ -71,6 +71,16 @@ int InteractionControllerSuite::GetFailCount() const {
     check(c->ApplyBindings(restore).status==InputBindingStatus::Conflict,"键码大小写归一后也必须参与冲突检查");
     check(c->RemoveAction("application.another"),"动态动作卸载失败");
     check(c->RemoveAction("application.exportData"),"应用动作卸载失败");
+    ApplicationAction cancelledAction;cancelledAction.info.actionId="application.cancelled";cancelledAction.info.ownerId="application";
+    cancelledAction.info.isTriggerable=true;
+    cancelledAction.info.bindings.push_back({"application.cancelled.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'Z'},true,{},"",{InputTriggerKind::KeyPress}});
+    cancelledAction.execute=[](const ActionContext&){return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Cancelled,23);};
+    check(c->RegisterAction(std::move(cancelledAction)),"取消动作登记失败");
+    const auto cancelledTrigger=c->Trigger("application.cancelled",context);
+    check(cancelledTrigger.GetAdmission()==ActionAdmissionStatus::Accepted
+        && cancelledTrigger.GetFinalStatus()==ActionFinalStatus::Cancelled
+        && cancelledTrigger.requestId==23,"取消终态真实路由失败");
+    check(c->RemoveAction("application.cancelled"),"取消动作卸载失败");
     check(registry.Stop(),"输入停止失败");
     check(c->ApplyBindings({}).status==InputBindingStatus::Failed&&c->Trigger("application.exportData",context).status==ActionTriggerStatus::Unavailable,"旧控制器在停止后必须失效");
     const auto mappedAccepted=MakeActionTriggerResult(ActionAdmissionStatus::Accepted,std::nullopt,17);

@@ -902,6 +902,12 @@ void StartNativeWidgetCase(int& failureCount)
     event.kind=HostInputKind::PrimaryRelease;(void)registry.SendInput(event);
     SetExpect(!context->GetIsInputIdle(),"原生 release 后清理未完成须保留 SDK 捕获",failureCount);
     event.kind=HostInputKind::Cancel;SetExpect(!registry.SendInput(event).isSucceeded&&!context->GetIsInputIdle(),"失败取消不能丢弃原生捕获",failureCount);
+    ActionContext failingCancel;failingCancel.viewId="native";
+    const auto failedButtonCancel=controller->Trigger("interaction.cancel",failingCancel);
+    SetExpect(failedButtonCancel.GetAdmission()==ActionAdmissionStatus::Accepted
+        && failedButtonCancel.GetFinalStatus()==ActionFinalStatus::Failed
+        && !context->GetIsInputIdle() && toolCancels==0,
+        "按钮取消清理仍失败时必须返回 Accepted+Failed 且不退出当前工具",failureCount);
     input.failCleanup=false;ActionContext cancelContext;cancelContext.viewId="native";
     SetExpect(controller->Trigger("interaction.cancel",cancelContext).status==ActionTriggerStatus::Completed&&context->GetIsInputIdle()&&toolCancels==0,"按钮取消须优先重试捕获，不继续退出编辑工具",failureCount);
     SetExpect(controller->Trigger("interaction.cancel",cancelContext).status==ActionTriggerStatus::Completed&&toolCancels==1,"无捕获后按钮取消才交给当前工具",failureCount);

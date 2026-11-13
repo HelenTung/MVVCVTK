@@ -1878,6 +1878,12 @@ bool CropHostFeature::AttachHost(
     // virtual fallback there. A real Host always supplies a non-zero id.
     if (attachmentId != 0) {
         if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+            // Same-context reattach is idempotent: the existing provider belongs
+            // to this attachment, so do not roll back a valid mount.
+            if (m_impl->m_registeredFeature == this
+                && m_impl->m_attachmentId == attachmentId) {
+                return true;
+            }
             (void)m_impl->DetachHost();
             return false;
         }

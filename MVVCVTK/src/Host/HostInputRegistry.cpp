@@ -125,6 +125,18 @@ InteractionResult GetRouteFailure(
     return result;
 }
 
+ActionTriggerResult GetActionTriggerResult(const InteractionResult& result) noexcept
+{
+    if (!result.isHandled) {
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected, std::nullopt, 0);
+    }
+    return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+        result.isSucceeded
+            ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed)
+            : std::optional<ActionFinalStatus>(ActionFinalStatus::Failed),
+        0);
+}
+
 } // namespace
 
 class HostInputRegistry::Impl final
@@ -385,12 +397,7 @@ bool HostInputRegistry::Impl::Start(const HostViewTargets& allViews)
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{context.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         const auto result=view?view->CancelCurrentCapture():InteractionResult{};
-        return MakeActionTriggerResult(
-            result.isHandled && result.isSucceeded
-                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
-            result.isHandled && result.isSucceeded
-                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
-            0);
+        return GetActionTriggerResult(result);
     });
     NavigationBindings::RegisterActions(*controller,[weakOwner](std::string_view id,const ActionContext& c){
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
@@ -509,12 +516,7 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
                 if(value->onTrigger)return value->onTrigger(id,c);
                 InteractionEvent e;e.viewId=c.viewId;e.area=c.area;e.actionId=id;
                 const auto result=owner->SendBinding(*value,e,c.viewId,HostRenderViewRole::Auxiliary);
-                return MakeActionTriggerResult(
-                    result.isHandled && result.isSucceeded
-                        ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
-                    result.isHandled && result.isSucceeded
-                        ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
-                    0);
+                return GetActionTriggerResult(result);
             })) {InteractionControllerAccess::RemoveOwner(*controller,value->featureId);return false;}
         }
         if(value->onBindingsChanged)for(const auto& id:ids)value->onBindingsChanged(controller->GetBindings(BindingScope::View(id)));
@@ -732,10 +734,18 @@ InteractionDispatch HostInputRegistry::Impl::Route(
         context.input.wheelDelta=event.wheelDelta.value_or(event.eventKind==InteractionEventKind::WheelBackward?-1.0:1.0);
         context.input.wheelUnit=event.wheelUnit;context.input.phase=event.phase;context.input.displayScale=event.displayScale;
         const auto result=controller->Trigger(id,context);
-        if(result.status==ActionTriggerStatus::Completed||result.status==ActionTriggerStatus::Accepted)
+        if(result.GetAdmission()==ActionAdmissionStatus::Accepted) {
+            const auto final=result.GetFinalStatus();
+            if(final && *final!=ActionFinalStatus::Completed)
+                return {GetRouteFailure(event.eventKind),nullptr};
             return {{true,true,true},nullptr};
-        if(result.status==ActionTriggerStatus::Failed||result.status==ActionTriggerStatus::Invalid)
-            return {GetRouteFailure(event.eventKind),nullptr};
+        }
+        // Phase 1 preserves the legacy route behavior for Busy/Unavailable:
+        // a matched action that did not take the event lets native fallback run.
+        if(result.status==ActionTriggerStatus::Busy
+            || result.status==ActionTriggerStatus::Unavailable)
+            return {aggregate,nullptr};
+        return {GetRouteFailure(event.eventKind),nullptr};
     }
     return { aggregate, nullptr };
 }

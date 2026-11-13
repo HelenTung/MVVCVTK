@@ -150,6 +150,8 @@ class HostControlProbe final : public FeatureHostControl {
 public:
     int inputCalls = 0;
     int statusCalls = 0;
+    std::uint64_t attachmentId = 0;
+    std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
         ++inputCalls;
@@ -1542,9 +1544,12 @@ int GetCropFailCount()
         !standaloneFeature.AttachHost(standaloneContext);
     const auto narrowFeature = std::make_shared<CropHostFeature>();
     const auto controlProbe = std::dynamic_pointer_cast<HostControlProbe>(standaloneContext.host);
+    if (controlProbe) controlProbe->attachmentId = 77;
     const bool isInputIndependent = narrowFeature->AttachHost(standaloneContext)
+        && narrowFeature->AttachHost(standaloneContext)
+        && controlProbe && controlProbe->inputCalls == 1
         && narrowFeature->DetachHost() && narrowFeature->DetachHost()
-        && controlProbe && controlProbe->inputCalls == 2 && controlProbe->statusCalls == 0;
+        && controlProbe->inputCalls == 2 && controlProbe->statusCalls == 0;
     failureCount += GetCaseResult(
         isUnattachedRejected
             && unattachedCallbackCount == 0
