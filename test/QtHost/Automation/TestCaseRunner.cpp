@@ -3970,7 +3970,8 @@ void CheckImportFooterGate()
     DrivePopupInteraction([&] { choose->click(); },[&]() -> bool {
         auto* dialog=FindVisibleFileDialog();
         if(!dialog)return false;
-        dialog->reject();
+        // QFileDialog 把 accept/reject 收窄为 protected；经 QDialog 公共槽调用仍走虚函数。
+        static_cast<QDialog*>(dialog)->reject();
         return true;
     },"SEC-216: cancel file dialog failed",5000);
     if(!edit->text().trimmed().isEmpty()||run->isEnabled())
@@ -3981,7 +3982,7 @@ void CheckImportFooterGate()
         auto* dialog=FindVisibleFileDialog();
         if(!dialog)return false;
         dialog->selectFile(rawPath);
-        dialog->accept();
+        static_cast<QDialog*>(dialog)->accept();
         return true;
     },"SEC-216: browse select file failed",5000);
     if(!samePath(edit->text(),rawPath))
