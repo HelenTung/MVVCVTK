@@ -106,6 +106,8 @@ int main(int argc, char* argv[])
 #endif
     }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<std::endl;return 2;}
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+    // 自动化不弹原生文件对话框，控件级回归才能从测试进程接管浏览选择。
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
     auto format = QVTKOpenGLNativeWidget::defaultFormat(); format.setSamples(0); format.setAlphaBufferSize(8);
@@ -137,7 +139,7 @@ int main(int argc, char* argv[])
     if (!valid) parser.showHelp(2);
     try {
     if(parser.isSet("report-csv")){Manual::CheckSavedReportComparisons(parser.value("report-csv"),parser.isSet("report-spatial-only"));return 0;}
-    if(parser.isSet("reports-only")){Manual::CheckReportWorkflow();return 0;}
+    if(parser.isSet("reports-only")){Manual::CheckImportFooterGate();Manual::CheckReportWorkflow();return 0;}
 #if defined(MANUAL_GAP)
     if(parser.isSet("gap-report-contract")){
         Manual::GapRealReportInput real;

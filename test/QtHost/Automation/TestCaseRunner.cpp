@@ -24,6 +24,7 @@
 #include "ReportWorkflowTests.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/PrototypePage.h"
+#include "App/PrototypePages.h"
 #include <QTabWidget>
 #include <QDialog>
 #include <QToolButton>
@@ -3924,5 +3925,73 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
         }
     }catch(const std::exception& error){std::cerr<<error.what()<<std::endl;result=1;}
     return result;
+}
+
+namespace {
+QFileDialog* FindVisibleFileDialog()
+{
+    for(auto* widget:QApplication::topLevelWidgets())
+        if(auto* dialog=qobject_cast<QFileDialog*>(widget))
+            if(dialog->isVisible())return dialog;
+    return nullptr;
+}
+}
+
+void CheckImportFooterGate()
+{
+    // SEC-216 回归：导入页“浏览…”由程序化 setText 回填，不产生 textEdited，也不经过
+    // CommitField 的 dirty 提交链；页脚只能在回填处显式重算。修复前（回填后未调用
+    // UpdateFooterState）本用例在“浏览回填非空路径后导入按钮仍禁用”处必然失败。
+    QTemporaryDir directory;
+    if(!directory.isValid())throw std::runtime_error("SEC-216: temporary directory unavailable");
+    const auto rawPath=directory.filePath("sec216-browse.raw");
+    QFile raw(rawPath);
+    if(!raw.open(QIODevice::WriteOnly)||raw.write(QByteArray(64,'\0'))!=64)
+        throw std::runtime_error("SEC-216: cannot create browse fixture file");
+    raw.close();
+
+    auto* page=BuildPrototypePage("import",nullptr);
+    if(!page)throw std::runtime_error("SEC-216: import page unavailable");
+    // 页脚条件按行可见性判定；--background 桌面下显示页面不会进入用户 GUI。
+    page->show();
+    QApplication::processEvents();
+    auto* run=page->findChild<QPushButton*>("import-action");
+    auto* choose=page->findChild<QPushButton*>("import-file-choose");
+    auto* edit=page->findChild<QLineEdit*>("import-file");
+    if(!run||!choose||!edit)throw std::runtime_error("SEC-216: import page controls missing");
+    if(run->isEnabled())throw std::runtime_error("SEC-216: import button must start disabled with empty path");
+
+    const auto samePath=[](const QString& left,const QString& right) {
+        const auto canonicalLeft=QFileInfo(left).canonicalFilePath();
+        const auto canonicalRight=QFileInfo(right).canonicalFilePath();
+        return !canonicalLeft.isEmpty()&&canonicalLeft==canonicalRight;
+    };
+    // 取消选择：路径与禁用态都不得变化。
+    DrivePopupInteraction([&] { choose->click(); },[&]() -> bool {
+        auto* dialog=FindVisibleFileDialog();
+        if(!dialog)return false;
+        dialog->reject();
+        return true;
+    },"SEC-216: cancel file dialog failed",5000);
+    if(!edit->text().trimmed().isEmpty()||run->isEnabled())
+        throw std::runtime_error("SEC-216: cancel must keep empty path disabled");
+
+    // 真实点击“选择…”→对话框回填→页脚立即可用；不补填任何其它字段。
+    DrivePopupInteraction([&] { choose->click(); },[&]() -> bool {
+        auto* dialog=FindVisibleFileDialog();
+        if(!dialog)return false;
+        dialog->selectFile(rawPath);
+        dialog->accept();
+        return true;
+    },"SEC-216: browse select file failed",5000);
+    if(!samePath(edit->text(),rawPath))
+        throw std::runtime_error("SEC-216: browse fill path mismatch: "+edit->text().toStdString());
+    if(!run->isEnabled())
+        throw std::runtime_error("SEC-216: import button stayed disabled after browse fill");
+
+    page->hide();
+    page->deleteLater();
+    QApplication::processEvents();
+    std::cout<<"SEC216 import footer gate: empty=disabled, cancel=unchanged, browse fill=enabled\n";
 }
 }
