@@ -365,7 +365,16 @@ public:
                 "Invalid quality damaged active rendering");
             (void)getDisplayCheck("Ultra");
         }
-        Check(session.Stop(), "Host Stop failed");
+        // sendOwnerTask 会话走异步关闭契约：按宿主节奏有界泵送 Stop 直到真正停止。
+        bool isHostStopped = false;
+        const auto stopDeadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(10);
+        while (!isHostStopped && std::chrono::steady_clock::now() < stopDeadline) {
+            isHostStopped = session.Stop();
+            if (!isHostStopped)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Check(isHostStopped, "Host Stop failed");
         m_afterStop=m_sampler.Read();
         Check(std::all_of(qualityStates.begin(), qualityStates.end(), [](const auto& state) {
             return state->callbackCount == 1;

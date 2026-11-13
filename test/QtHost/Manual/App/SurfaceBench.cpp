@@ -800,16 +800,17 @@ bool RunSurfaceBench(TestWindow& window, const QString& outputDir, int repeats, 
     return benchFailures == 0;
 }
 
-bool RunSurfaceExport(TestWindow& window, const QString& outputDir)
+BenchOutcome RunSurfaceExport(TestWindow& window, const QString& outputDir)
 {
     // 测试用途：跑一次全局自动表面测定，再按 ExportComparison / ExportNominalMeshFixture
     // 既有动作导出逐点 CSV 与全网格 PLY，作为逐位比对的证据；不改变产品行为。
-    // 任一环节失败都返回 false（调用方据此给非零退出码），不打印“完成”冒充成功。
+    // 任一环节失败都返回 Failed（调用方据此给非零退出码），不打印“完成”冒充成功；
+    // 只有完成回调真实返回 Cancelled 才返回 Cancelled，交调用方按关闭归属处理。
     QDir().mkpath(outputDir);
     if (auto* mode = window.findChild<QAbstractButton*>("mode-Surface")) mode->click();
     if (!WaitForPage(window, 8000)) {
         std::cout << "SURFACE_EXPORT failed: surface page not active\n";
-        return false;
+        return BenchOutcome::Failed;
     }
     for (int settle = 0; settle < 10; ++settle) {
         if (auto* panel = window.GetModule("Surface")) panel->Observe();
@@ -826,13 +827,17 @@ bool RunSurfaceExport(TestWindow& window, const QString& outputDir)
               << " objects=" << outcome.state["objectCount"].toVariant().toString().toStdString()
               << " usable=" << (runOk ? 1 : 0) << static_cast<char>(10);
     if (!runOk) {
-        std::cout << "SURFACE_EXPORT failed: current surface determination is not usable\n";
-        return false;
+        std::cout << "SURFACE_EXPORT failed: current surface determination is not usable"
+                  << " status=" << outcome.status.toStdString() << static_cast<char>(10);
+        // 关闭请求取消测定：按关闭归属取消收口，不当作业务失败。
+        if (outcome.status == QStringLiteral("Cancelled") && window.IsShutdownRequested())
+            return BenchOutcome::Cancelled;
+        return BenchOutcome::Failed;
     }
     auto* panel = window.GetModule("Surface");
     if (!panel) {
         std::cout << "SURFACE_EXPORT failed: surface module missing\n";
-        return false;
+        return BenchOutcome::Failed;
     }
     // 完成状态由 shared_ptr 持有：动作超时后迟到的回调只会写这块所有权内存，不会触碰已离栈局部变量。
     struct Completion final { bool settled = false; QString status; QJsonObject result; };
@@ -852,49 +857,63 @@ bool RunSurfaceExport(TestWindow& window, const QString& outputDir)
         } catch (const std::exception& error) {
             std::cout << "SURFACE_EXPORT " << label.toStdString() << " failed action="
                       << action.toStdString() << " error=" << error.what() << static_cast<char>(10);
-            return false;
+            return BenchOutcome::Failed;
         }
         QElapsedTimer clock;
         clock.start();
         while (clock.elapsed() < 300000 && !completion->settled) {
+            // 关闭控制器已收口（成功或超时）而导出回调未落地：按关闭归属取消收口，
+            // 不无限等待，也不伪填 Exported；最终退出码由关闭控制器终态决定。
+            if (window.IsShutdownRequested() && window.IsShutdownSettled()) {
+                std::cout << "SURFACE_EXPORT " << label.toStdString()
+                          << " cancelled by close (callback unsettled)" << static_cast<char>(10);
+                return BenchOutcome::Cancelled;
+            }
             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
             QThread::msleep(2);
         }
         const QFileInfo file(path);
         const bool fileOk = file.exists() && file.size() > 0;
         const bool ok = completion->settled && completion->status == QStringLiteral("Exported") && fileOk;
+        const bool cancelled = completion->settled && completion->status == QStringLiteral("Cancelled");
         std::cout << "SURFACE_EXPORT " << label.toStdString()
                   << " action=" << action.toStdString()
                   << " status=" << completion->status.toStdString()
                   << " settled=" << (completion->settled ? 1 : 0)
+                  << " cancelled=" << (cancelled ? 1 : 0)
                   << " exists=" << (file.exists() ? 1 : 0)
                   << " bytes=" << file.size()
                   << " path=" << path.toStdString()
                   << " result=" << QJsonDocument(completion->result).toJson(QJsonDocument::Compact).toStdString()
                   << static_cast<char>(10);
-        return ok;
+        if (ok) return BenchOutcome::Succeeded;
+        return cancelled ? BenchOutcome::Cancelled : BenchOutcome::Failed;
     };
-    const bool csvOk = exportOne(QStringLiteral("ExportComparison"), QStringLiteral("surface-export.csv"),
-                                 QStringLiteral("csv"), {});
-    const bool plyOk = exportOne(QStringLiteral("ExportNominalMeshFixture"), QStringLiteral("surface-fixture.ply"),
-                                 QStringLiteral("ply"), QJsonObject{{"selectionOnly", false}});
-    if (!csvOk || !plyOk) {
-        std::cout << "SURFACE_EXPORT failed: export incomplete csv=" << (csvOk ? 1 : 0)
-                  << " ply=" << (plyOk ? 1 : 0) << static_cast<char>(10);
-        return false;
+    const auto csvOutcome = exportOne(QStringLiteral("ExportComparison"), QStringLiteral("surface-export.csv"),
+                                      QStringLiteral("csv"), {});
+    const auto plyOutcome = exportOne(QStringLiteral("ExportNominalMeshFixture"), QStringLiteral("surface-fixture.ply"),
+                                      QStringLiteral("ply"), QJsonObject{{"selectionOnly", false}});
+    if (csvOutcome != BenchOutcome::Succeeded || plyOutcome != BenchOutcome::Succeeded) {
+        // 任一导出被真实取消即归为关闭归属取消；其余不完整一律 Failed。
+        const bool cancelled = csvOutcome == BenchOutcome::Cancelled
+            || plyOutcome == BenchOutcome::Cancelled;
+        std::cout << "SURFACE_EXPORT failed: export incomplete csv="
+                  << static_cast<int>(csvOutcome) << " ply=" << static_cast<int>(plyOutcome)
+                  << " cancelled=" << (cancelled ? 1 : 0) << static_cast<char>(10);
+        return cancelled ? BenchOutcome::Cancelled : BenchOutcome::Failed;
     }
     std::cout << "SURFACE_EXPORT_DONE" << static_cast<char>(10);
-    return true;
+    return BenchOutcome::Succeeded;
 }
 
-bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
+BenchOutcome RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
 {
     // 方案 B：与文件导出相同的列/顺序/17 位精度，但流式哈希、不落大文件。
     QDir().mkpath(outputDir);
     if (auto* mode = window.findChild<QAbstractButton*>("mode-Surface")) mode->click();
     if (!WaitForPage(window, 8000)) {
         std::cout << "SURFACE_EXPORT_HASH failed: surface page not active\n";
-        return false;
+        return BenchOutcome::Failed;
     }
     for (int settle = 0; settle < 10; ++settle) {
         if (auto* panel = window.GetModule("Surface")) panel->Observe();
@@ -911,13 +930,17 @@ bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
               << " objects=" << outcome.state["objectCount"].toVariant().toString().toStdString()
               << " usable=" << (runOk ? 1 : 0) << '\n';
     if (!runOk) {
-        std::cout << "SURFACE_EXPORT_HASH failed: current surface determination is not usable\n";
-        return false;
+        std::cout << "SURFACE_EXPORT_HASH failed: current surface determination is not usable"
+                  << " status=" << outcome.status.toStdString() << '\n';
+        // 关闭请求取消测定：按关闭归属取消收口，不当作业务失败。
+        if (outcome.status == QStringLiteral("Cancelled") && window.IsShutdownRequested())
+            return BenchOutcome::Cancelled;
+        return BenchOutcome::Failed;
     }
     auto* panel = window.GetModule("Surface");
     if (!panel) {
         std::cout << "SURFACE_EXPORT_HASH failed: surface module missing\n";
-        return false;
+        return BenchOutcome::Failed;
     }
     struct Completion final { bool settled = false; QString status; QJsonObject result; };
     auto params = panel->GetActionParameters("ExportComparisonDigest");
@@ -932,12 +955,17 @@ bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
         });
     } catch (const std::exception& error) {
         std::cout << "SURFACE_EXPORT_HASH failed action=ExportComparisonDigest error=" << error.what() << '\n';
-        return false;
+        return BenchOutcome::Failed;
     }
     QElapsedTimer clock;
     clock.start();
     qint64 nextReport = 30000;
     while (clock.elapsed() < 1800000 && !completion->settled) {
+        // 关闭控制器已收口而摘要回调未落地：按关闭归属取消收口，不拖到 30 分钟。
+        if (window.IsShutdownRequested() && window.IsShutdownSettled()) {
+            std::cout << "SURFACE_EXPORT_HASH cancelled by close (callback unsettled)" << '\n';
+            return BenchOutcome::Cancelled;
+        }
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(2);
         if (clock.elapsed() >= nextReport) {
@@ -947,15 +975,18 @@ bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
     }
     const QFileInfo file(path);
     const bool ok = completion->settled && completion->status == QStringLiteral("Exported") && file.exists() && file.size() > 0;
+    const bool cancelled = completion->settled && completion->status == QStringLiteral("Cancelled");
     std::cout << "SURFACE_EXPORT_HASH status=" << completion->status.toStdString()
               << " settled=" << (completion->settled ? 1 : 0)
+              << " cancelled=" << (cancelled ? 1 : 0)
               << " bytes=" << file.size()
               << " path=" << path.toStdString()
               << " result=" << QJsonDocument(completion->result).toJson(QJsonDocument::Compact).toStdString()
               << '\n';
     if (!ok) {
-        std::cout << "SURFACE_EXPORT_HASH failed: digest not produced\n";
-        return false;
+        std::cout << "SURFACE_EXPORT_HASH failed: digest not produced"
+                  << " cancelled=" << (cancelled ? 1 : 0) << '\n';
+        return cancelled ? BenchOutcome::Cancelled : BenchOutcome::Failed;
     }
     QFile digest(path);
     if (digest.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -963,7 +994,7 @@ bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
         std::cout << "SURFACE_EXPORT_HASH_DIGEST " << body.toStdString() << '\n';
     }
     std::cout << "SURFACE_EXPORT_HASH_DONE" << '\n';
-    return true;
+    return BenchOutcome::Succeeded;
 }
 
 bool RunSurfaceOrderHash(TestWindow& window, const QString& outputDir)

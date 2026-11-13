@@ -1225,6 +1225,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     }
                     if (!*chainDone) {
                         *chainDone = true;
+                        // 自动化链标记：关闭超时由 TestWindow 据此明确失败退出，不伪装成功。
+                        QCoreApplication::instance()->setProperty("mvvcvtk.automation-chain", true);
                         // 证据：链启动时的就绪/数据/耗时状态，便于区分挂起发生在链内还是链前。
                         std::cout << "CHAIN_START ready=" << (ready ? 1 : 0)
                                   << " data=" << (window.HasActiveData() ? 1 : 0)
@@ -1257,8 +1259,19 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                             std::cout << "BENCH_BUSY_NEGATIVE covered=" << (covered ? 1 : 0) << '\n';
                             *chainExitCode = 1;
                         }
-                        else if (!surfaceExport.isEmpty()) { if (!RunSurfaceExport(window, surfaceExport)) *chainExitCode = 1; }
-                        else if (!surfaceExportHash.isEmpty()) { if (!RunSurfaceExportHash(window, surfaceExportHash)) *chainExitCode = 1; }
+                        else if (!surfaceExport.isEmpty()) {
+                            const auto benchOutcome = RunSurfaceExport(window, surfaceExport);
+                            // 关闭请求归属的取消由关闭控制器决定最终退出；真失败仍非零。
+                            if (benchOutcome == Manual::BenchOutcome::Failed
+                                || (benchOutcome == Manual::BenchOutcome::Cancelled && !window.IsShutdownRequested()))
+                                *chainExitCode = 1;
+                        }
+                        else if (!surfaceExportHash.isEmpty()) {
+                            const auto benchOutcome = RunSurfaceExportHash(window, surfaceExportHash);
+                            if (benchOutcome == Manual::BenchOutcome::Failed
+                                || (benchOutcome == Manual::BenchOutcome::Cancelled && !window.IsShutdownRequested()))
+                                *chainExitCode = 1;
+                        }
                         else if (!surfaceOrderHash.isEmpty()) { if (!RunSurfaceOrderHash(window, surfaceOrderHash)) *chainExitCode = 1; }
                         else if (!surfaceInteractBench.isEmpty()) { if (!RunSurfaceInteractBench(window, surfaceInteractBench, cameraBenchMoves)) *chainExitCode = 1; }
                         else if (!surfaceLifecycleBench.isEmpty()) window.RunSurfaceLifecycleBench(surfaceLifecycleBench);
@@ -1277,6 +1290,17 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
                         int chainResult = *chainExitCode;
                         if (!roiControl3D.isEmpty() || !treeSources.isEmpty()) chainResult = window.GetAutomationExitCode();
+                        if (window.IsShutdownRequested()) {
+                            if (!window.IsShutdownSettled()) {
+                                // 关闭仍处于 StopPending/重试：不得在这里抢先结束事件循环。
+                                // 由 TestWindow 关闭控制器在 Host 真正 Stopped 后完成最终退出。
+                                std::cout << "CHAIN_CLOSE_PENDING exit=0" << static_cast<char>(10);
+                                return;
+                            }
+                            // 关闭已收口（或超时）：取消归属成功为 0，超时明确为 1；
+                            // 链自身真实失败已置 1，不在这里吞掉。
+                            if (chainResult == 0) chainResult = window.GetShutdownExitCode();
+                        }
                         std::cout << "CHAIN_DONE_WAIT exit=" << chainResult << static_cast<char>(10);
                         QCoreApplication::exit(chainResult);
                     }

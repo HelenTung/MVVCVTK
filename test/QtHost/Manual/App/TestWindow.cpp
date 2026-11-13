@@ -453,6 +453,10 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     setCorner(Qt::BottomRightCorner,Qt::BottomDockWidgetArea);
     m_layoutTimer.setSingleShot(true);m_layoutTimer.setInterval(120);
     connect(&m_layoutTimer,&QTimer::timeout,this,[this]{SaveLayout();});
+    // 关闭重试只在 owner/UI 线程推进：单发 100 ms，失败后再武装，不递归、不并发。
+    m_closeRetryTimer.setSingleShot(true);
+    m_closeRetryTimer.setInterval(100);
+    connect(&m_closeRetryTimer,&QTimer::timeout,this,&TestWindow::OnCloseRetryTick);
     BuildTopBar();
     BuildViewGrid();
     BuildSceneDock();
@@ -8109,7 +8113,9 @@ bool TestWindow::StopSession()
     StopStageTiming totalTiming("StopSession.Total");
     m_responseStep="Session.Stop";
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
-    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(); }m_layoutTimer.stop();
+    // 关闭期保持窗口可见：Host 停止是异步重试（StopPending 期间资源保留），
+    // 成功后由 closeEvent 统一 hide；不再在首停就隐藏，避免重试期间无可见反馈。
+    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); SaveLayout(); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
     { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
     { StopStageTiming timing("StopSession.PumpStop"); GetRuntime().pump.Stop(); }
@@ -8141,33 +8147,98 @@ bool TestWindow::StopSession()
     { StopStageTiming timing("StopSession.LogFlush"); StopLogWriter(); }
     m_isReady = false;m_renderMode->setEnabled(false);
     SampleResponse();m_responseTimer.stop();
+    // 只有真正停止成功才隐藏窗口；StopPending 时保留可见状态与重试反馈。
+    hide();
     return true;
+}
+bool TestWindow::IsCloseTimedOut() const
+{
+    return std::chrono::steady_clock::now() >= m_closeDeadline;
+}
+void TestWindow::AttemptClose()
+{
+    if (m_closeSettled || m_closeTimedOut) return;
+    if (IsCloseTimedOut()) { HandleCloseTimeout(); return; }
+    ++m_closeAttempts;
+    if (!StopSession()) return;
+    // 成功：停止已完整收口，资源已释放；后续由 closeEvent/重试 tick 完成关窗。
+    m_closeSettled = true;
+    m_closeRetryTimer.stop();
+    AppendLog(QString("测试会话已停止（关闭尝试 %1 次）。").arg(m_closeAttempts));
+}
+void TestWindow::ArmCloseRetry()
+{
+    if (m_closeSettled || m_closeTimedOut) return;
+    if (!m_closeRetryTimer.isActive()) m_closeRetryTimer.start();
+}
+void TestWindow::OnCloseRetryTick()
+{
+    if (!m_closeRequested || m_closeSettled || m_closeTimedOut) return;
+    if (IsCloseTimedOut()) { HandleCloseTimeout(); return; }
+    // 兜底泵送 Host 侧滞留的 owner 停止项；正常关闭路径不产生该项。
+    (void)VtkAppHostSession::SendPendingStops();
+    AttemptClose();
+    if (m_closeSettled) { close(); return; }
+    if (!m_closeTimedOut) ArmCloseRetry();
+}
+void TestWindow::HandleCloseTimeout()
+{
+    if (m_closeTimedOut) return;
+    m_closeTimedOut = true;
+    m_closeRetryTimer.stop();
+    AppendLog(QString("CLOSE_TIMEOUT 关闭超时（尝试 %1 次），资源已保留。").arg(m_closeAttempts));
+    ShowMessage("关闭超时，资源已保留；请稍后重试。", "warning");
+    // 自动化链没有用户可再次点击关闭：明确失败退出，绝不伪装成功。
+    if (qApp && qApp->property("mvvcvtk.automation-chain").toBool())
+        QCoreApplication::exit(1);
+}
+void TestWindow::FinishClose(QCloseEvent* event)
+{
+    // 布局已在 StopSession 中按浮动状态入队保存；随后关闭浮动 dock 顶层窗口，
+    // 避免主窗隐藏后仍有可见顶层窗口导致事件循环不退出。不改变布局保存语义。
+    for (auto* dock : findChildren<QDockWidget*>(QString(), Qt::FindDirectChildrenOnly))
+        if (dock->isFloating()) dock->close();
+    event->accept();
+    // 兜底：若关闭后仍有其它可见顶层窗口，显式退出事件循环。
+    QTimer::singleShot(0, qApp, [] {
+        for (auto* widget : QApplication::topLevelWidgets())
+            if (widget->isVisible()) { QCoreApplication::quit(); break; }
+    });
 }
 void TestWindow::closeEvent(QCloseEvent* event)
 {
-    if (StopSession()) {
-        // 布局已在 StopSession 中按浮动状态入队保存；随后关闭浮动 dock 顶层窗口，
-        // 避免主窗隐藏后仍有可见顶层窗口导致事件循环不退出。不改变布局保存语义。
-        for (auto* dock : findChildren<QDockWidget*>(QString(), Qt::FindDirectChildrenOnly))
-            if (dock->isFloating()) dock->close();
-        event->accept();
-        // 兜底：若关闭后仍有其它可见顶层窗口，显式退出事件循环。
-        QTimer::singleShot(0, qApp, [] {
-            for (auto* widget : QApplication::topLevelWidgets())
-                if (widget->isVisible()) { QCoreApplication::quit(); break; }
-        });
-    }
-    else {
-        event->ignore();
-        if (!m_closeRetryQueued) {
-            m_closeRetryQueued = true;
-            QMetaObject::invokeMethod(this, [this] {
-                m_closeRetryQueued = false;
-                if (StopSession()) close();
-                else AppendLog("停止尚未完成，资源已保留；可再次关闭窗口重试。");
-            }, Qt::QueuedConnection);
+    if (m_closeSettled) { FinishClose(event); return; }
+    if (m_closeTimedOut) {
+        // 交互模式保留窗口并允许用户再次发起关闭（新的 30 s 预算）；
+        // 自动化模式已在 HandleCloseTimeout 中失败退出，不再接受关窗。
+        if (qApp && qApp->property("mvvcvtk.automation-chain").toBool()) {
+            event->ignore();
+            return;
         }
+        m_closeTimedOut = false;
+        m_closeAttempts = 0;
+        m_closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        AttemptClose();
+        if (m_closeSettled) { FinishClose(event); return; }
+        event->ignore();
+        ArmCloseRetry();
+        return;
     }
+    if (!m_closeRequested) {
+        m_closeRequested = true;
+        m_closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
+        // 首次立即尝试（异步模式下只提交取消并返回 StopPending，不阻塞 UI）。
+        AttemptClose();
+        if (m_closeSettled) { FinishClose(event); return; }
+        event->ignore();
+        ArmCloseRetry();
+        return;
+    }
+    // 重试期间重复关闭请求：不并发进入第二次 StopSession，只保证重试已武装。
+    event->ignore();
+    if (IsCloseTimedOut()) HandleCloseTimeout();
+    else ArmCloseRetry();
 }
 void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);GetRuntime().pump.SetVisible();UpdateActiveLines();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
 void TestWindow::resizeEvent(QResizeEvent* event)
