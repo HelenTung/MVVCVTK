@@ -229,6 +229,7 @@ private:
 
     struct ContourJob final {
         std::uint64_t generation = 0;
+        DataRevisionRef sourceRevision;
         HostFeatureView view;
         int axis = 0;
         int slice = 0;
@@ -247,6 +248,7 @@ private:
     struct ContourPlane final {
         std::unique_ptr<ContourJob> job;
         std::uint64_t generation = 0;
+        DataRevisionRef sourceRevision;
         std::optional<OverlayBinding> binding;
         vtkSmartPointer<vtkPolyData> data;
         std::array<double, 6> bounds{ 0, 0, 0, 0, 0, 0 };
@@ -1214,6 +1216,20 @@ void SurfaceDeterminationHostFeature::Impl::ClearRetiredSources(
                 != retiredCacheKeys.end();
         }), m_displayCacheOrder.end());
 
+    // 2D contour preview 不经过图正式 generation；按每轴 sourceRevision 命中 A 时
+    // 只取消/移除该轴，保留其它源的轴与轮廓。
+    std::vector<std::string> retiredContourViews;
+    for (int axis = 0; axis < 3; ++axis) {
+        auto& plane = m_contourPlanes[axis];
+        const bool isJobRetired = plane.job
+            && retiredSources.count(plane.job->sourceRevision) != 0;
+        const bool isPlaneRetired = GetDataRevisionRefValid(plane.sourceRevision)
+            && retiredSources.count(plane.sourceRevision) != 0;
+        if (!isJobRetired && !isPlaneRetired) continue;
+        if (plane.binding) retiredContourViews.push_back(plane.binding->viewId);
+        RemoveContourPlane(axis);
+    }
+    if (!retiredContourViews.empty()) (void)SendContourDelta(retiredContourViews);
     if (isDisplayRetired) {
         RemoveBindings(m_bindings);
         m_displayData.reset();
@@ -2031,6 +2047,7 @@ void SurfaceDeterminationHostFeature::Impl::RemoveContourPreview()
         }
         plane.data = nullptr;
         plane.bounds = { 0, 0, 0, 0, 0, 0 };
+        plane.sourceRevision = {};
     }
     RecomputeContourSummary();
     SyncContourActiveViews();
@@ -2049,6 +2066,7 @@ void SurfaceDeterminationHostFeature::Impl::RemoveContourPlane(const int axis)
     }
     plane.data = nullptr;
     plane.bounds = { 0, 0, 0, 0, 0, 0 };
+    plane.sourceRevision = {};
     RecomputeContourSummary();
     SyncContourActiveViews();
 }
@@ -2125,6 +2143,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     if (!source || !source->image
         || !SurfaceContract::GetSourceCurrent(*m_data, graph, request.source, source->binding))
         return false;
+    ObserveSource(source->data);
     HostViewTargets targets = request.targetViews;
     if (!GetTargetsUsed(targets)) targets.viewRoles = { request.planeRole };
     const auto views = GetTargetViews(targets);
@@ -2166,6 +2185,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         ++plane.generation;
         auto job = std::make_unique<ContourJob>();
         job->generation = plane.generation;
+        job->sourceRevision = request.source;
         job->view = view;
         job->axis = axis;
         job->slice = slice;
@@ -2226,6 +2246,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
             rawJob->completedAt = std::chrono::steady_clock::now();
             rawJob->ready.store(true, std::memory_order_release);
         });
+        plane.sourceRevision = request.source;
         plane.job = std::move(job);
     }
     // 一次性唤醒 owner；PollContourJobs 会挂接所有已 ready 的轴。
@@ -2268,11 +2289,23 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         const bool cancelled = job.cancelled->load(std::memory_order_acquire);
         const bool failed = job.failed.load(std::memory_order_acquire);
         const auto generation = job.generation;
+        const auto sourceRevision = job.sourceRevision;
         auto data = job.data;
         const auto view = job.view;
         const auto bounds = job.bounds;
         plane.job.reset();
         if (cancelled || generation != plane.generation) continue;
+        // 源在 job 在途时被卸载：即使 generation 匹配也不得挂回已退役 A。
+        const bool isSourceRetired = m_retiredSourceRevisions.count(sourceRevision) != 0
+            || (GetDataRevisionRefValid(sourceRevision) && m_data
+                && !m_data->GetData(m_data->GetDataGraph(), sourceRevision));
+        if (isSourceRetired) {
+            const bool hadContour = plane.binding.has_value();
+            const auto contourView = view.id;
+            RemoveContourPlane(axis);
+            if (hadContour) (void)SendContourDelta({ contourView });
+            continue;
+        }
         if (failed || !data) {
             const bool hadContour = plane.binding.has_value();
             const auto contourView = view.id;
