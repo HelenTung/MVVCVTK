@@ -63,7 +63,7 @@ inline bool AddBytes(std::size_t count,std::size_t bytesPerItem,std::size_t& tot
     total+=count*bytesPerItem;return true;
 }
 // 物化峰值：坐标 3×double/点、9 个点属性合计 11×double/点、拓扑 3 个索引/三角形、
-// qualification 1×double/三角形；再加 display 构建时 VTK 的坐标、连接与偏移。
+// qualification 1×double/三角形；display 全量构建已删除，后两项保留为保守预留。
 inline bool GetMaterializeBytes(std::size_t pointCount,std::size_t triangleIndexCount,std::size_t validityCount,std::size_t& required)
 {
     required=0;
