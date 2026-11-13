@@ -9,6 +9,7 @@
 #include <Psapi.h>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -25,6 +26,57 @@ protected:
     std::streamsize xsputn(const char *,std::streamsize count) override{bytes+=std::uint64_t(count);return count;}
     int_type overflow(int_type value) override{if(!traits_type::eq_int_type(value,traits_type::eof()))++bytes;return traits_type::not_eof(value);}
 };
+#ifndef MVVCVTK_SURFACE_REFERENCE_AUDIT
+template <class Value> void WriteRaw(std::ofstream& out,const Value& value) {
+    out.write(reinterpret_cast<const char*>(&value),sizeof(Value));
+}
+void WriteBlob(std::ofstream& out,const void* data,std::size_t bytes) {
+    if(bytes)out.write(static_cast<const char*>(data),static_cast<std::streamsize>(bytes));
+}
+template <class Value> void WriteReadArray(std::ofstream& out,const MeshReadArray<Value>& values) {
+    WriteRaw<std::uint64_t>(out,static_cast<std::uint64_t>(values.size()));
+    for(std::size_t offset=0;offset<values.size();) {
+        const auto chunk=values.GetChunk(offset,65536);
+        if(chunk.error!=MeshReadError::None)throw std::runtime_error("payload dump read failed.");
+        WriteBlob(out,chunk.values.data(),chunk.values.size()*sizeof(Value));
+        offset=chunk.nextOffset;
+    }
+}
+void WritePayloadFields(std::ofstream& out,const std::vector<MeshField>& fields) {
+    WriteRaw<std::uint64_t>(out,static_cast<std::uint64_t>(fields.size()));
+    for(const auto& field:fields) {
+        WriteRaw<std::uint64_t>(out,static_cast<std::uint64_t>(field.name.size()));
+        WriteBlob(out,field.name.data(),field.name.size());
+        WriteRaw<std::uint64_t>(out,static_cast<std::uint64_t>(field.componentCount));
+        WriteRaw<std::uint64_t>(out,static_cast<std::uint64_t>(field.activeRoles));
+        WriteReadArray(out,field.values);
+    }
+}
+void WritePayloadDump(const SurfacePreparedGeometry& prepared,const std::string& path) {
+    if(!prepared.mesh)throw std::runtime_error("Prepared mesh is unavailable.");
+    const auto temporary=path+".tmp";
+    try {
+        std::ofstream out(temporary,std::ios::binary);
+        if(!out)throw std::runtime_error("Cannot create payload dump.");
+        const auto& frame=prepared.mesh->GetCoordinateFrame();
+        WriteRaw<std::uint64_t>(out,static_cast<std::uint64_t>(frame.size()));
+        WriteBlob(out,frame.data(),frame.size());
+        WriteReadArray(out,prepared.mesh->GetPointValues());
+        WriteReadArray(out,prepared.mesh->GetTriangleIndices());
+        WritePayloadFields(out,prepared.mesh->GetPointFields());
+        WritePayloadFields(out,prepared.mesh->GetCellFields());
+        out.close();
+        if(!out)throw std::runtime_error("Cannot write payload dump.");
+        std::error_code error;
+        std::filesystem::rename(temporary,path,error);
+        if(error)throw std::runtime_error("Cannot replace payload dump: "+error.message());
+    } catch(...) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary,ignored);
+        throw;
+    }
+}
+#endif
 } // namespace
 int main(int argc, char **argv) {
     if (argc < 7) {
@@ -39,6 +91,7 @@ int main(int argc, char **argv) {
         WorkLimit workingLimit;
         unsigned repeats=1;
         bool alternateCpuPlan=false;
+        std::string payloadDump;
         bool hasSelection=false;
         auto selection=SurfaceComponentSelection::All;
         std::optional<std::array<double,3>> seedModel;
@@ -53,6 +106,14 @@ int main(int argc, char **argv) {
                 return 2;
 #else
                 if(prepareFormal)return 2;prepareFormal=true;
+#endif
+            } else if(option=="--payload-dump") {
+#ifdef MVVCVTK_SURFACE_REFERENCE_AUDIT
+                std::cerr << "--payload-dump is supported only by SurfaceAccelerationAudit.\n";
+                return 2;
+#else
+                if(!payloadDump.empty() || ++i>=argc)return 2;
+                payloadDump=argv[i];
 #endif
             } else if(option=="--full-measurements") {
                 if(fullMeasurements)return 2;
@@ -93,6 +154,8 @@ int main(int argc, char **argv) {
             } else return 2;
         }
         if(alternateCpuPlan && repeats==1)return 2;
+        if(!payloadDump.empty() && !prepareFormal)return 2;
+        if(!payloadDump.empty() && repeats>1)return 2;
         const std::array<int, 3> dimensions{std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4])};
         for (auto n : dimensions)
             if (n < 2)
@@ -158,6 +221,7 @@ int main(int argc, char **argv) {
             if(!formal || !formal->mesh || !formal->mesh->GetValid() || formal->mesh->GetPointValues().size()!=result.points.size()*3
                 || formal->mesh->GetTriangleIndices().size()!=result.triangleIndices.size())throw std::runtime_error("Formal block storage did not preserve the complete result.");
             formalPrepared=true;
+            if(!payloadDump.empty()){WritePayloadDump(*formal,payloadDump);std::cerr<<"SURFACE_PAYLOAD_DUMP path="<<payloadDump<<'\n';}
         }
 #endif
         const auto elapsed =
