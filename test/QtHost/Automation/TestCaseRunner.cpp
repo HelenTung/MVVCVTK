@@ -3981,9 +3981,11 @@ void CheckImportFooterGate()
     DrivePopupInteraction([&] { choose->click(); },[&]() -> bool {
         auto* dialog=FindVisibleFileDialog();
         if(!dialog)return false;
-        // 对话框首次可见时初始目录/过滤可能仍在填，过早 selectFile 会被覆盖；
-        // 未关闭就按轮询周期重试，直到 accept 真正生效。
-        dialog->selectFile(rawPath);
+        // 对话框初始化/目录加载期间 selectFile 可能被模型重置清掉；直接写入
+        // 文件名输入框并在未关闭时按轮询周期重试，直到 accept 真正生效。
+        auto* nameEdit=dialog->findChild<QLineEdit*>("fileNameEdit");
+        if(!nameEdit)return false;
+        nameEdit->setText(rawPath);
         static_cast<QDialog*>(dialog)->accept();
         return !dialog->isVisible();
     },"SEC-216: browse select file failed",5000);
