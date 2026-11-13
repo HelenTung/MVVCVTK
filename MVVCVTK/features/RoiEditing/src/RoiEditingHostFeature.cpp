@@ -1264,10 +1264,37 @@ public:
         result.error = RoiError::Cancelled;
         SettleOperationCompletion(std::move(result));
     }
+    struct SealedCompletions final {
+        std::optional<CompletionRecord> commit;
+        std::optional<OperationCompletionRecord> operation;
+    };
+    // Remove both live records in one step. Cancellation callbacks may install
+    // new records; delivery must use only the sealed locals and must never
+    // read the members again after a callback returns.
+    SealedCompletions SealAsyncCompletions() noexcept
+    {
+        SealedCompletions sealed;
+        sealed.commit = std::move(m_commitCompletion);
+        m_commitCompletion.reset();
+        sealed.operation = std::move(m_operationCompletion);
+        m_operationCompletion.reset();
+        return sealed;
+    }
+    static void SettleSealedCompletions(SealedCompletions& sealed) noexcept
+    {
+        if (sealed.commit) {
+            InvokeCompletion(sealed.commit->callback, GetAsyncCancelledResult());
+        }
+        if (sealed.operation) {
+            RoiOperationResult cancelled;
+            cancelled.error = RoiError::Cancelled;
+            InvokeCompletion(sealed.operation->callback, std::move(cancelled));
+        }
+    }
     void CancelAsyncCompletions() noexcept
     {
-        CancelCommitCompletion();
-        CancelOperationCompletion();
+        auto sealed = SealAsyncCompletions();
+        SettleSealedCompletions(sealed);
     }
     bool ReplaceCommitCompletion(RoiEditingCompletion callback, std::uint64_t serial)
     {
@@ -1418,11 +1445,11 @@ public:
         m_state.isComputing=true;m_state.isSaving=false;m_state.operation={};m_state.operation.error=RoiError::Pending;
         UpdateControlWidgets();
         if(m_displayFuture.valid())CancelDisplay();
-        // Internal state is swapped before the superseded records settle. A
-        // cancellation callback may reenter with a newer request; nothing here
-        // may overwrite that reentrant state after the callbacks return.
-        CancelCommitCompletion();
-        CancelOperationCompletion();
+        // Internal state is swapped before the superseded records settle. Seal
+        // both records first; a cancellation callback may reenter with a newer
+        // request, and this function must not cancel or overwrite it.
+        auto sealed = SealAsyncCompletions();
+        SettleSealedCompletions(sealed);
         StartPendingOperation();return m_state.isComputing?RoiError::Pending:m_state.error;
     }
     std::function<void(RoiSparseProjection::CapWork)> GetCapScheduler(){

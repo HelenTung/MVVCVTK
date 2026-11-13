@@ -2274,6 +2274,44 @@ void TestAsyncCompletionContract()
         Require(DetachEditor(*f.editor),"cancel-reentry detach failed");
     }
 
+    // A pending commit's Cancelled callback may reenter with a new operation.
+    // Both old records are sealed before any callback, so the outer replacement
+    // cannot cancel the reentrant record: the reentrant operation completes
+    // once with None while the outer replacement settles Cancelled.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"commit-reentry draft failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        int operationACallbacks=0,commitACallbacks=0,bCallbacks=0,cCallbacks=0;
+        RoiError operationAError=RoiError::Unavailable,commitAError=RoiError::Unavailable;
+        RoiError bError=RoiError::Unavailable,cError=RoiError::Unavailable;
+        bool cAdmitted=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++operationACallbacks;operationAError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"commit-reentry operation A admission failed");
+        Require(f.gate->WaitEntered(),"commit-reentry worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitACallbacks;commitAError=result.error;
+                    cAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                        [&](RoiOperationResult next){++cCallbacks;cError=next.error;})
+                        .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"commit-reentry commit A admission failed");
+        auto operation=f.GetOperation();
+        operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};
+        Require(f.editor->SendOperationAsync(operation,false,
+                [&](RoiOperationResult result){++bCallbacks;bError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"commit-reentry operation B admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return cCallbacks!=0;});
+        Require(operationACallbacks==1 && operationAError==RoiError::Cancelled
+            && commitACallbacks==1 && commitAError==RoiError::Cancelled
+            && cAdmitted && cCallbacks==1 && cError==RoiError::None
+            && bCallbacks==1 && bError==RoiError::Cancelled
+            && f.data->GetDataGraph().commitId==before,
+            "commit cancellation reentry was overwritten or published by the outer replacement");
+        Require(DetachEditor(*f.editor),"commit-reentry detach failed");
+    }
+
     // CancelSave terminates an already accepted deferred commit as Cancelled
     // and must not publish it when the computation ends.
     {
