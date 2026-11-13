@@ -5,9 +5,11 @@
 // 契约：
 // - 只由 SurfaceDeterminationService 在作业接纳时读取一次并随 Job 冻结；
 // - 不读 TLS、不判断“当前线程是否 Surface”，不在 PagedArray/File 内读环境变量；
-// - 未设置或 "0" 走旧同步路径（Sync），显式 "1" 才验证 UnlockOnly；
-// - 默认常量当前为 false（默认关）。04 全字段/内存峰值对照通过并获批准后，
-//   只把 kDefaultUnlockOnly 改为 true，未设置时才默认开，"0" 仍强制旧路径。
+// - 默认开启：未设置 → UnlockOnly；"0" 强制旧同步路径（Sync）；
+//   "1" 显式 UnlockOnly（A/B 验证臂）；
+// - 依据：04 真实数据 20/20 轮全字段逐字节一致、同轮配对 business 中位
+//   unlock−sync 冷 −0.49 s / 热 −0.62 s（同向），abac 2026-11-14 裁定默认开启；
+//   8.9 s 只在 probe 分支上游测量，候选链未复现，报告统一写实测约 0.5–0.6 s。
 
 #include "PagedArray.h"
 
@@ -17,7 +19,7 @@
 
 namespace SurfaceFlushPolicy {
 
-constexpr bool kDefaultUnlockOnly = false;
+constexpr bool kDefaultUnlockOnly = true;
 
 inline MeshStorage::FlushPolicy FromEnvironment()
 {
