@@ -321,6 +321,7 @@ private:
     bool SetContourPreview(const SurfaceContourPreviewRequest& request);
     void RemoveContourPreview();
     void RemoveContourPlane(int axis);
+    void ClearContourDisplay(int axis);
     // 按当前仍挂接的轮廓轴 + 正式/对象绑定重算 Feature 活动视图，避免漏登记或残留登记。
     void SyncContourActiveViews();
     void CancelContourJob(int axis);
@@ -1221,13 +1222,17 @@ void SurfaceDeterminationHostFeature::Impl::ClearRetiredSources(
     std::vector<std::string> retiredContourViews;
     for (int axis = 0; axis < 3; ++axis) {
         auto& plane = m_contourPlanes[axis];
+        const bool isDisplayRetired = GetDataRevisionRefValid(plane.sourceRevision)
+            && retiredSources.count(plane.sourceRevision) != 0;
         const bool isJobRetired = plane.job
             && retiredSources.count(plane.job->sourceRevision) != 0;
-        const bool isPlaneRetired = GetDataRevisionRefValid(plane.sourceRevision)
-            && retiredSources.count(plane.sourceRevision) != 0;
-        if (!isJobRetired && !isPlaneRetired) continue;
-        if (plane.binding) retiredContourViews.push_back(plane.binding->viewId);
-        RemoveContourPlane(axis);
+        if (!isDisplayRetired && !isJobRetired) continue;
+        if (isDisplayRetired && plane.binding)
+            retiredContourViews.push_back(plane.binding->viewId);
+        // 只清已显示的 A；若同轴还有 pending B job，保留其 generation/job。
+        if (isDisplayRetired) ClearContourDisplay(axis);
+        // 只取消命中 A 的 pending job；不整轴清掉 B 的显示。
+        if (isJobRetired) CancelContourJob(axis);
     }
     if (!retiredContourViews.empty()) (void)SendContourDelta(retiredContourViews);
     if (isDisplayRetired) {
@@ -2053,6 +2058,23 @@ void SurfaceDeterminationHostFeature::Impl::RemoveContourPreview()
     SyncContourActiveViews();
 }
 
+void SurfaceDeterminationHostFeature::Impl::ClearContourDisplay(const int axis)
+{
+    if (axis < 0 || axis >= 3) return;
+    auto& plane = m_contourPlanes[axis];
+    if (plane.binding) {
+        std::vector<OverlayBinding> removed;
+        removed.push_back(*plane.binding);
+        plane.binding.reset();
+        RemoveBindings(removed);
+    }
+    plane.data = nullptr;
+    plane.bounds = { 0, 0, 0, 0, 0, 0 };
+    plane.sourceRevision = {};
+    RecomputeContourSummary();
+    SyncContourActiveViews();
+}
+
 void SurfaceDeterminationHostFeature::Impl::RemoveContourPlane(const int axis)
 {
     if (axis < 0 || axis >= 3) return;
@@ -2246,7 +2268,8 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
             rawJob->completedAt = std::chrono::steady_clock::now();
             rawJob->ready.store(true, std::memory_order_release);
         });
-        plane.sourceRevision = request.source;
+        // plane.sourceRevision 只表示当前已挂接的显示源；pending B 的身份在
+        // job.sourceRevision，不能提前覆盖仍显示的 A。
         plane.job = std::move(job);
     }
     // 一次性唤醒 owner；PollContourJobs 会挂接所有已 ready 的轴。
@@ -2300,10 +2323,19 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
             || (GetDataRevisionRefValid(sourceRevision) && m_data
                 && !m_data->GetData(m_data->GetDataGraph(), sourceRevision));
         if (isSourceRetired) {
-            const bool hadContour = plane.binding.has_value();
-            const auto contourView = view.id;
-            RemoveContourPlane(axis);
-            if (hadContour) (void)SendContourDelta({ contourView });
+            // pending job 已 reset；仅当当前显示源也是该退役源时移除显示，
+            // 若同轴仍显示其它源（例如 A 显示、B job 退役），保留其 binding。
+            const bool isDisplayRetired =
+                (GetDataRevisionRefValid(plane.sourceRevision)
+                    && plane.sourceRevision == sourceRevision)
+                || (GetDataRevisionRefValid(plane.sourceRevision)
+                    && m_retiredSourceRevisions.count(plane.sourceRevision) != 0);
+            if (isDisplayRetired) {
+                const bool hadContour = plane.binding.has_value();
+                const auto contourView = view.id;
+                ClearContourDisplay(axis);
+                if (hadContour) (void)SendContourDelta({ contourView });
+            }
             continue;
         }
         if (failed || !data) {
@@ -2353,6 +2385,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
             }
             plane.binding = OverlayBinding{ service, overlay, view.id };
         }
+        plane.sourceRevision = sourceRevision;
         plane.data = data;
         plane.bounds = bounds;
         RecomputeContourSummary();
