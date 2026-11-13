@@ -1,5 +1,7 @@
 // 测试用途：验证宿主运行时的视图上下文、帧租约、渲染更新与完成通知。
 #include "Host/Internal/HostFrameRuntime.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/PartCaptureGuard.h"
 #include "App/Services/PrimaryDataActivation.h"
 #include "App/Services/FeatureViewService.h"
 #include "App/Services/AppServiceFactory.h"
@@ -17,6 +19,7 @@
 #include <vtkRenderer.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -1172,6 +1175,146 @@ bool GetActivationValid()
     return activation.SetDataCommit(std::move(derived)).status == DataCommitStatus::Succeeded
         && sink->readyCount == 3;
 }
+
+class RegistryHostFeatureProbe final : public HostFeature {
+public:
+    std::string_view GetFeatureId() const noexcept override { return "registry.probe"; }
+    bool AttachHost(const HostFeatureContext&) override { return true; }
+    bool DetachHost() override { return true; }
+    bool OnHostTick() override { return true; }
+};
+
+class RegistryOperationStateProbe final : public FeatureInternal::OperationStateProvider {
+public:
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return {};
+    }
+};
+
+class RegistryPartCaptureGuardProbe final : public FeatureInternal::PartCaptureGuard {
+public:
+    void CommitProvisional(std::string_view, const HostSemanticTarget&) noexcept override {}
+    void RollbackProvisional(std::string_view, const HostSemanticTarget&) noexcept override {}
+};
+
+bool GetInternalRegistryBridgeTests()
+{
+    using FeatureInternal::GetAttachedPartCaptureGuard;
+    using FeatureInternal::GetOperationStateProvider;
+    using FeatureInternal::RegisterAttachedPartCaptureGuard;
+    using FeatureInternal::RegisterOperationStateProvider;
+    using FeatureInternal::UnregisterAttachedPartCaptureGuard;
+    using FeatureInternal::UnregisterOperationStateProvider;
+
+    RegistryHostFeatureProbe featureA;
+    RegistryHostFeatureProbe featureB;
+    RegistryOperationStateProbe providerA;
+    RegistryOperationStateProbe providerB;
+    RegistryPartCaptureGuardProbe guardA;
+    RegistryPartCaptureGuardProbe guardB;
+
+    bool ok = true;
+    const auto expect = [&ok](const bool value) { ok = ok && value; };
+
+    // Invalid arguments fail without registering anything.
+    expect(!RegisterOperationStateProvider(nullptr, 1, &providerA));
+    expect(!RegisterOperationStateProvider(&featureA, 0, &providerA));
+    expect(!RegisterOperationStateProvider(&featureA, 1, nullptr));
+    expect(!RegisterAttachedPartCaptureGuard(nullptr, 1, &guardA));
+    expect(!RegisterAttachedPartCaptureGuard(&featureA, 0, &guardA));
+    expect(!RegisterAttachedPartCaptureGuard(&featureA, 1, nullptr));
+
+    // Duplicate registration fails and leaves the original entry untouched.
+    expect(RegisterOperationStateProvider(&featureA, 11, &providerA));
+    expect(!RegisterOperationStateProvider(&featureA, 11, &providerB));
+    expect(GetOperationStateProvider(&featureA, 11) == &providerA);
+    expect(RegisterAttachedPartCaptureGuard(&featureA, 11, &guardA));
+    expect(!RegisterAttachedPartCaptureGuard(&featureA, 11, &guardB));
+    expect(GetAttachedPartCaptureGuard(&featureA, 11) == &guardA);
+
+    // Allocation failure is reported as false and leaves no half registration.
+    FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
+    expect(!RegisterOperationStateProvider(&featureB, 22, &providerB));
+    FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
+    expect(GetOperationStateProvider(&featureB, 22) == nullptr);
+    expect(RegisterOperationStateProvider(&featureB, 22, &providerB));
+    expect(GetOperationStateProvider(&featureB, 22) == &providerB);
+
+    FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(true);
+    expect(!RegisterAttachedPartCaptureGuard(&featureB, 22, &guardB));
+    FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(false);
+    expect(GetAttachedPartCaptureGuard(&featureB, 22) == nullptr);
+    expect(RegisterAttachedPartCaptureGuard(&featureB, 22, &guardB));
+    expect(GetAttachedPartCaptureGuard(&featureB, 22) == &guardB);
+
+    // Key-scoped teardown removes only the requested entry.
+    UnregisterOperationStateProvider(&featureA, 11);
+    UnregisterAttachedPartCaptureGuard(&featureA, 11);
+    expect(GetOperationStateProvider(&featureA, 11) == nullptr);
+    expect(GetAttachedPartCaptureGuard(&featureA, 11) == nullptr);
+    expect(GetOperationStateProvider(&featureB, 22) == &providerB);
+    expect(GetAttachedPartCaptureGuard(&featureB, 22) == &guardB);
+
+    // Two legal Host owner threads share the process registry: each owner only
+    // reads its own entry, duplicate registration cannot overwrite it, and one
+    // owner's teardown leaves the other owner intact.
+    RegistryHostFeatureProbe feature1;
+    RegistryHostFeatureProbe feature2;
+    RegistryOperationStateProbe provider1;
+    RegistryOperationStateProbe provider2;
+    RegistryPartCaptureGuardProbe guard1;
+    RegistryPartCaptureGuardProbe guard2;
+    std::atomic<bool> ready1{ false };
+    std::atomic<bool> ready2{ false };
+    std::atomic<bool> done1{ false };
+    bool owner1Valid = false;
+    bool owner2Valid = false;
+
+    std::thread owner1([&] {
+        bool valid = true;
+        valid = valid && RegisterOperationStateProvider(&feature1, 101, &provider1);
+        valid = valid && RegisterAttachedPartCaptureGuard(&feature1, 101, &guard1);
+        ready1.store(true);
+        while (!ready2.load()) std::this_thread::yield();
+        valid = valid && GetOperationStateProvider(&feature1, 101) == &provider1;
+        valid = valid && GetAttachedPartCaptureGuard(&feature1, 101) == &guard1;
+        valid = valid && GetOperationStateProvider(&feature2, 202) == nullptr;
+        valid = valid && GetAttachedPartCaptureGuard(&feature2, 202) == nullptr;
+        valid = valid && !RegisterOperationStateProvider(&feature1, 101, &provider2);
+        valid = valid && !RegisterAttachedPartCaptureGuard(&feature1, 101, &guard2);
+        valid = valid && GetOperationStateProvider(&feature1, 101) == &provider1;
+        UnregisterOperationStateProvider(&feature1, 101);
+        UnregisterAttachedPartCaptureGuard(&feature1, 101);
+        valid = valid && GetOperationStateProvider(&feature1, 101) == nullptr;
+        owner1Valid = valid;
+        done1.store(true);
+    });
+    std::thread owner2([&] {
+        bool valid = true;
+        valid = valid && RegisterOperationStateProvider(&feature2, 202, &provider2);
+        valid = valid && RegisterAttachedPartCaptureGuard(&feature2, 202, &guard2);
+        ready2.store(true);
+        while (!ready1.load()) std::this_thread::yield();
+        while (!done1.load()) std::this_thread::yield();
+        valid = valid && GetOperationStateProvider(&feature2, 202) == &provider2;
+        valid = valid && GetAttachedPartCaptureGuard(&feature2, 202) == &guard2;
+        valid = valid && GetOperationStateProvider(&feature1, 101) == nullptr;
+        valid = valid && GetAttachedPartCaptureGuard(&feature1, 101) == nullptr;
+        UnregisterOperationStateProvider(&feature2, 202);
+        UnregisterAttachedPartCaptureGuard(&feature2, 202);
+        valid = valid && GetOperationStateProvider(&feature2, 202) == nullptr;
+        owner2Valid = valid;
+    });
+    owner1.join();
+    owner2.join();
+    expect(owner1Valid);
+    expect(owner2Valid);
+
+    UnregisterOperationStateProvider(&featureB, 22);
+    UnregisterAttachedPartCaptureGuard(&featureB, 22);
+    return ok;
+}
 }
 bool GetDataTransitionTests();
 bool GetResourceLifetimeTests();
@@ -1218,5 +1361,7 @@ int main(int argc, char** argv)
     check(GetPendingRollbackValid(), "stage rollback preserves inherited pending renders");
     check(GetActivationValid(), "primary activation cursor and publication ownership");
     check(GetAutoDisplayDefaultsFailCount() == 0, "automatic display defaults and asynchronous fallback lifecycle");
+    check(GetInternalRegistryBridgeTests(),
+        "internal registration bridges fail closed and isolate owner threads");
     return failures;
 }
