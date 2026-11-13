@@ -2601,6 +2601,8 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
                             }
             }
             if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
+            // 入口清掉后 surface 字段依赖 when 条件重算；CommitField 的统一 UpdateConditions 发生在该分支之前。
+            UpdateConditions();
         } else if (field.id == "roi-edit-target") {
             QueueRoiSync();
         } else if (field.id == "roi-family" || field.id == "roi-op-family"
