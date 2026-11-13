@@ -1195,7 +1195,7 @@ SurfaceSeedStatus SurfaceSeedBuilder::BuildMesh(
     const auto read = [&](std::size_t index) { return grid.readScalar(grid.values, index); };
     if (grid.validity)
         return BuildSeedMesh<true>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                                  points, triangles, stats, read, denseEdgesAvailableBytes);
+                                  points, triangles, stats, read, denseEdgesAvailableBytes, flushPolicy);
     return BuildSeedMesh<false>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                               points, triangles, stats, read, denseEdgesAvailableBytes);
+                               points, triangles, stats, read, denseEdgesAvailableBytes, flushPolicy);
 }

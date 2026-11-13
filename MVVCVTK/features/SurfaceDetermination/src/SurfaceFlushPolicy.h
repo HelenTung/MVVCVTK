@@ -11,8 +11,9 @@
 
 #include "PagedArray.h"
 
-#include <cstdlib>
-#include <cstring>
+// PagedArray.h 已包含 Windows.h 并定义 NOMINMAX；这里用 Win32 读取环境，
+// 避免 CRT getenv 在 /sdl 下升 C4996 错误。
+#include <Windows.h>
 
 namespace SurfaceFlushPolicy {
 
@@ -20,11 +21,13 @@ constexpr bool kDefaultUnlockOnly = false;
 
 inline MeshStorage::FlushPolicy FromEnvironment()
 {
-    const char* value = std::getenv("MVVCVTK_SURFACE_SKIP_MESH_FLUSH");
-    if (value && *value) {
-        if (std::strcmp(value, "0") == 0) return MeshStorage::FlushPolicy::Sync;
-        if (std::strcmp(value, "1") == 0) return MeshStorage::FlushPolicy::UnlockOnly;
-    }
+    char value[16]{};
+    const DWORD count = GetEnvironmentVariableA(
+        "MVVCVTK_SURFACE_SKIP_MESH_FLUSH", value, sizeof(value));
+    if (count == 1 && value[0] == '0')
+        return MeshStorage::FlushPolicy::Sync;
+    if (count == 1 && value[0] == '1')
+        return MeshStorage::FlushPolicy::UnlockOnly;
     return kDefaultUnlockOnly
         ? MeshStorage::FlushPolicy::UnlockOnly
         : MeshStorage::FlushPolicy::Sync;
