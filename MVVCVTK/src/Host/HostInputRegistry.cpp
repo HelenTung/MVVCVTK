@@ -744,7 +744,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
         // a matched action that did not take the event lets native fallback run.
         if(result.status==ActionTriggerStatus::Busy
             || result.status==ActionTriggerStatus::Unavailable)
-            return {aggregate,nullptr};
+            continue;
         return {GetRouteFailure(event.eventKind),nullptr};
     }
     return { aggregate, nullptr };
