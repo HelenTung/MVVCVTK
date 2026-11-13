@@ -517,7 +517,10 @@ private:
     bool m_closeSettled = false;
     bool m_closeTimedOut = false;
     int m_closeAttempts = 0;
+    std::chrono::steady_clock::time_point m_closeRequestedAt{};
     std::chrono::steady_clock::time_point m_closeDeadline{};
+    // 仅测试 trace/单飞断言用；不改变关闭语义。
+    bool m_closeAttemptInFlight = false;
     bool m_isReady = false;
     // 测试侧模态自动应答状态；未武装时产品弹窗照常阻塞真实 UI。
     QTimer* m_modalWatchdog = nullptr;

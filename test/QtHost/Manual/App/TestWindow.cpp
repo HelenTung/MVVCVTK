@@ -222,6 +222,17 @@ void EmitEditingFinished(QLineEdit* edit)
     QMetaObject::invokeMethod(edit, "editingFinished");
 }
 namespace {
+// I08 仅测试宿主的故障注入/追踪开关（默认未设置=完全旧行为）。
+// 产品库 MVVCVTK/src 不读取这些变量，也不感知它们；仅 Manual 测试宿主使用。
+bool I08TestFlag(const char* name)
+{
+    return qgetenv(name) == QByteArrayLiteral("1");
+}
+qint64 I08ElapsedMs(const std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+}
 // 测试夹具/产物根目录：由 --test-data-root 给出；缺省由 exe 所在目录推导。
 QString TestDataPath(const QString& relative)
 {
@@ -8159,8 +8170,31 @@ void TestWindow::AttemptClose()
 {
     if (m_closeSettled || m_closeTimedOut) return;
     if (IsCloseTimedOut()) { HandleCloseTimeout(); return; }
+    const bool trace = I08TestFlag("MVVCVTK_I08_CLOSE_TRACE");
     ++m_closeAttempts;
-    if (!StopSession()) return;
+    if (m_closeAttemptInFlight && trace)
+        std::cout << "I08_CLOSE_TICK_SKIPPED t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " inFlight=1" << '\n';
+    if (trace)
+        std::cout << "I08_CLOSE_ATTEMPT n=" << m_closeAttempts
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " inFlight=" << (m_closeAttemptInFlight ? 1 : 0) << '\n';
+    m_closeAttemptInFlight = true;
+    bool isStopped = false;
+    if (I08TestFlag("MVVCVTK_I08_FORCE_CLOSE_PENDING")) {
+        // 仅测试：本次及后续重试都视为 StopPending，用于真实执行 30 s 超时
+        // 与自动化 exit1 路径；默认未设置时完全走原 StopSession。
+        isStopped = false;
+    }
+    else {
+        isStopped = StopSession();
+    }
+    m_closeAttemptInFlight = false;
+    if (trace)
+        std::cout << "I08_CLOSE_RESULT n=" << m_closeAttempts
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " result=" << (isStopped ? "closed" : "pending") << '\n';
+    if (!isStopped) return;
     // 成功：停止已完整收口，资源已释放；后续由 closeEvent/重试 tick 完成关窗。
     m_closeSettled = true;
     m_closeRetryTimer.stop();
@@ -8174,6 +8208,9 @@ void TestWindow::ArmCloseRetry()
 void TestWindow::OnCloseRetryTick()
 {
     if (!m_closeRequested || m_closeSettled || m_closeTimedOut) return;
+    if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+        std::cout << "I08_CLOSE_TICK t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " inFlight=" << (m_closeAttemptInFlight ? 1 : 0) << '\n';
     if (IsCloseTimedOut()) { HandleCloseTimeout(); return; }
     // 兜底泵送 Host 侧滞留的 owner 停止项；正常关闭路径不产生该项。
     (void)VtkAppHostSession::SendPendingStops();
@@ -8186,6 +8223,9 @@ void TestWindow::HandleCloseTimeout()
     if (m_closeTimedOut) return;
     m_closeTimedOut = true;
     m_closeRetryTimer.stop();
+    if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+        std::cout << "I08_CLOSE_TIMEOUT attempts=" << m_closeAttempts
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
     AppendLog(QString("CLOSE_TIMEOUT 关闭超时（尝试 %1 次），资源已保留。").arg(m_closeAttempts));
     ShowMessage("关闭超时，资源已保留；请稍后重试。", "warning");
     // 自动化链没有用户可再次点击关闭：明确失败退出，绝不伪装成功。
@@ -8217,7 +8257,8 @@ void TestWindow::closeEvent(QCloseEvent* event)
         }
         m_closeTimedOut = false;
         m_closeAttempts = 0;
-        m_closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        m_closeRequestedAt = std::chrono::steady_clock::now();
+        m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
         AttemptClose();
         if (m_closeSettled) { FinishClose(event); return; }
         event->ignore();
@@ -8226,7 +8267,8 @@ void TestWindow::closeEvent(QCloseEvent* event)
     }
     if (!m_closeRequested) {
         m_closeRequested = true;
-        m_closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        m_closeRequestedAt = std::chrono::steady_clock::now();
+        m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
         AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
         // 首次立即尝试（异步模式下只提交取消并返回 StopPending，不阻塞 UI）。
         AttemptClose();
