@@ -1,6 +1,7 @@
 #include "FeatureSupport/WorkLimit.h"
 #include "SurfaceDeterminationService.h"
 #include "SurfaceContracts.h"
+#include "SurfaceFlushPolicy.h"
 #include "SurfaceGeometryStorage.h"
 #include <vtkImageData.h>
 
@@ -72,6 +73,8 @@ SurfaceAdmissionStatus SurfaceDeterminationService::Start(VtkImageGridSnapshot s
     Job nextJob{std::move(inputs), std::move(source), std::move(params),
                 maxWorkingBytes,   requestId,         std::move(cancel)};
 
+    // 刷盘策略在作业接纳时冻结，后续执行/快照一律使用同一策略。
+    nextJob.flushPolicy = SurfaceFlushPolicy::FromEnvironment();
     // 同通道替代，其余工件/用途保持 FIFO；分配成功后才取消旧任务。
     const auto scope = nextJob.params.resultScope;
     const auto purpose = SurfaceContract::GetPurpose(nextJob.params);
@@ -318,13 +321,13 @@ void SurfaceDeterminationService::WorkerLoop() noexcept
                                                   const double progress) {
                     SetProgress(requestId, stage, progress);
                 },
-                job.inputs);
+                job.inputs, 0, 0, job.flushPolicy);
             if(complete.result.status==SurfaceResultStatus::Succeeded){
                 try {
                     const auto* image=dynamic_cast<const ImageGrid3DPayload*>(job.source->data->payload.get());
                     complete.result.prepared=image?PrepareSurfaceGeometry(complete.result,image->GetGeometry().coordinateFrame,
                         job.params.componentSelection==SurfaceComponentSelection::All && !job.params.analysisRoi && job.params.minimumObjectVoxels<=1,
-                        [cancel=job.isCancelled]{return cancel->load();},job.inputs.parentStorage,job.maxWorkingBytes):nullptr;
+                        [cancel=job.isCancelled]{return cancel->load();},job.inputs.parentStorage,job.maxWorkingBytes,job.flushPolicy):nullptr;
                     if(!complete.result.prepared){
                         if(job.isCancelled->load())complete=BuildCancelled(job);
                         else {complete.result.status=SurfaceResultStatus::Failed;complete.result.failureReason=SurfaceFailureReason::InvalidGeometry;complete.result.message="Surface storage preparation failed.";}

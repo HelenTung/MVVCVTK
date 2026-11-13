@@ -59,6 +59,8 @@ private:
         WorkLimit maxWorkingBytes {};
         std::uint64_t requestId = 0;
         std::shared_ptr<std::atomic<bool>> isCancelled;
+        // 作业接纳时冻结的刷盘策略；默认 Sync，未设/="0" 与旧路径一致。
+        MeshStorage::FlushPolicy flushPolicy = MeshStorage::FlushPolicy::Sync;
     };
 
     static SurfaceJobComplete BuildCancelled(const Job& job);

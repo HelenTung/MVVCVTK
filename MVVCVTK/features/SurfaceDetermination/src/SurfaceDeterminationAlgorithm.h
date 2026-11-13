@@ -117,7 +117,11 @@ public:
                                              std::uint64_t availableBytesForComponentOrder = 0,
                                              // 0=按系统可用物理内存与工作上限决定种子稠密边表；
                                              // 单元测试可传很小的值强制原 PagedMap 路径，结果逐位一致。
-                                             std::uint64_t denseEdgesAvailableBytes = 0);
+                                             std::uint64_t denseEdgesAvailableBytes = 0,
+                                             // 内部刷盘策略；默认 Sync 与既有行为一致，
+                                             // 仅 Surface worker 的显式验证模式传 UnlockOnly。
+                                             MeshStorage::FlushPolicy flushPolicy =
+                                                 MeshStorage::FlushPolicy::Sync);
   static SurfacePointDiagnostic GetPointDiagnostic(const VtkImageGridSnapshot &source,
                                                        const SurfaceDeterminationStartParams &resolved,
                                                        const SurfacePointRecord &point,

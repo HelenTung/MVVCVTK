@@ -986,7 +986,8 @@ void SortPackedEdgeKeys(std::vector<std::uint64_t>& values,const SurfaceCancelCh
 
 template<class PointArray,class TriangleArray>
 TopologyMetrics GetTopologyMetrics(const PointArray& points,const TriangleArray& triangles,
-                                   const SurfaceCancelCheck& cancelled={})
+                                   const SurfaceCancelCheck& cancelled={},
+                                   const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
 {
     std::size_t cancellationBatch=0;
     TopologyMetrics metrics;
@@ -1060,7 +1061,7 @@ TopologyMetrics GetTopologyMetrics(const PointArray& points,const TriangleArray&
             }
         }
         SortPagedArray(edges,[](const Edge& a,const Edge& b){return a.key<b.key || (a.key==b.key && a.direction<b.direction);},checkpoint,
-            64U*1024U*1024U);
+            64U*1024U*1024U,flushPolicy);
         for(std::size_t first=0;first<edges.size();){
             CheckCancellation(cancellationBatch,cancelled);
             auto end=first;std::int64_t direction=0;
@@ -1099,7 +1100,8 @@ std::uint64_t GetAvailablePhysicalBytes()
 ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<Triangle>& triangles,
                              const double voxelVolume,const SurfaceCancelCheck& cancelled={},
                              const std::uint64_t packedOrderAvailableBytes=0,
-                             const WorkLimit remainingBudget={})
+                             const WorkLimit remainingBudget={},
+                             const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
 {
     std::size_t cancellationBatch=0;
     const auto checkpoint=[&]{if(cancelled && cancelled())throw SurfaceCancelled{};};
@@ -1136,7 +1138,8 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         order.reserve(triangles.size());
         for(std::size_t i=0;i<triangles.size();++i){CheckCancellation(cancellationBatch,cancelled);order.push_back({sets.GetRoot(triangles[i].vertices[0]),i});}
         // 根编号与原三角形序号共同决定顺序，组件内的浮点累加次序不变。
-        SortPagedArray(order,[](const RootTriangle& a,const RootTriangle& b){return a.root<b.root || (a.root==b.root && a.index<b.index);},checkpoint);
+        SortPagedArray(order,[](const RootTriangle& a,const RootTriangle& b){return a.root<b.root || (a.root==b.root && a.index<b.index);},checkpoint,
+            2U*1024U*1024U,flushPolicy);
     }
     const auto orderSize=packedOrder?packed.size():order.size();
     const auto rootAt=[&](const std::size_t position) {
@@ -1213,13 +1216,13 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         const auto measure=[&](std::size_t position,unsigned){
             auto& component=components.records[position];
             if(component.sourcePointIds.size()==points.size()){
-                metrics[position]=GetTopologyMetrics(points,component.triangles,cancelled);
+                metrics[position]=GetTopologyMetrics(points,component.triangles,cancelled,flushPolicy);
                 return;
             }
             std::vector<Point3> localPoints(component.sourcePointIds.size());
             for(std::size_t i=0;i<component.sourcePointIds.size();++i)
                 localPoints[i]=points[component.sourcePointIds[i]];
-            metrics[position]=GetTopologyMetrics(localPoints,component.triangles,cancelled);
+            metrics[position]=GetTopologyMetrics(localPoints,component.triangles,cancelled,flushPolicy);
         };
         if(requested>1)
             RunComponentJobs(0,components.records.size(),requested,cancelled,
@@ -1239,7 +1242,7 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
             }
         }
     }
-    components.pointIds->ReleasePages();components.triangleStore->ReleasePages();components.records.ReleasePages();
+    components.pointIds->ReleasePages(flushPolicy);components.triangleStore->ReleasePages(flushPolicy);components.records.ReleasePages(flushPolicy);
     return components;
 }
 
@@ -1262,7 +1265,8 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
                                                const PagedArray<Point3> &points,
                                                const ResolvedParams &params,
                                                const SurfaceCancelCheck &cancelled,
-                                               std::uint64_t &candidateCount,std::uint64_t &pointVisits)
+                                               std::uint64_t &candidateCount,std::uint64_t &pointVisits,
+                                               const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
 {
     std::size_t cancellationBatch = 0;
     PagedArray<std::size_t> eligible;
@@ -1309,7 +1313,8 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
     if (params.componentSelection != SurfaceComponentSelection::All)
         return best?PagedArray<std::size_t>{*best}:PagedArray<std::size_t>{};
     // All 仍按原规则排序，保留全部对象和点、面的发布顺序。
-    SortPagedArray(eligible,stableOrder,[&]{if(cancelled && cancelled())throw SurfaceCancelled{};});
+    SortPagedArray(eligible,stableOrder,[&]{if(cancelled && cancelled())throw SurfaceCancelled{};},
+        2U*1024U*1024U,flushPolicy);
     return eligible;
 }
 
@@ -1949,7 +1954,8 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                                         const SurfaceProgressCallback &onProgress,
                                         const SurfaceAlgorithmInputs &inputs,
                                         const std::uint64_t availableBytesForComponentOrder,
-                                        const std::uint64_t denseEdgesAvailableBytes)
+                                        const std::uint64_t denseEdgesAvailableBytes,
+                                        const MeshStorage::FlushPolicy flushPolicy)
 {
     SurfaceAlgorithmResult result;
     std::optional<std::pair<SurfaceBackendCalibrationCache::Key,SurfaceBackendCalibration>> completedCalibration;
@@ -2072,7 +2078,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         const auto seedStatus = SurfaceSeedBuilder::BuildMesh(
             grid, params.initialIsoValue, {}, halo,
             inputParams.seedBlockDepth, maxWorkingBytes, getCancelled, meshPoints,
-            meshTriangles, statistics, denseEdgesAvailableBytes);
+            meshTriangles, statistics, denseEdgesAvailableBytes, flushPolicy);
         result.requiredBytes =
             std::max(result.requiredBytes, statistics.estimatedWorkingBytes + retained);
         result.seedClassificationCacheBytes = std::max(result.seedClassificationCacheBytes,
@@ -2104,13 +2110,13 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
             BuildComponents(meshPoints, meshTriangles, volume.geometry.voxelVolume, getCancelled,
                 availableBytesForComponentOrder,
                 // 与现有工作量估算同一口径：组件排序的峰值内存占用剩余工作上限。
-                maxWorkingBytes - result.requiredBytes);
+                maxWorkingBytes - result.requiredBytes, flushPolicy);
         result.componentsMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         [[maybe_unused]] const auto meshTriangleLogicalBytes=meshTriangles.size()*sizeof(Triangle);
         PagedArray<Triangle>().swap(meshTriangles);
         const auto selectionStarted=std::chrono::steady_clock::now();
         const auto selected = GetSelectedComponents(components, meshPoints, params, getCancelled,
-            result.componentCandidateCount,result.componentSelectionPointVisits);
+            result.componentCandidateCount,result.componentSelectionPointVisits,flushPolicy);
         result.componentSelectionMs+=std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-selectionStarted).count();
         // 数量已确定后一次预留最终产物，避免追加时同时存活的新旧大数组。
@@ -2633,7 +2639,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
     result.execution.estimatedWorkingBytes = result.requiredBytes;
     result.execution.retainedBytes=result.points.GetResidentBytes()+result.triangleIndices.GetResidentBytes()
         +result.triangleValidity.GetResidentBytes()+result.objects.GetResidentBytes()+result.selection.GetResidentBytes();
-    result.points.ReleasePages();result.triangleIndices.ReleasePages();result.triangleValidity.ReleasePages();result.objects.ReleasePages();result.selection.ReleasePages();
+    result.points.ReleasePages(flushPolicy);result.triangleIndices.ReleasePages(flushPolicy);result.triangleValidity.ReleasePages(flushPolicy);result.objects.ReleasePages(flushPolicy);result.selection.ReleasePages(flushPolicy);
     result.status = SurfaceResultStatus::Succeeded;
     result.failureReason = SurfaceFailureReason::None;
     result.message = "Surface determination succeeded: points=" + std::to_string(result.points.size()) +
@@ -2705,12 +2711,13 @@ SurfaceAlgorithmResult SurfaceDeterminationAlgorithm::BuildSurface(
     const WorkLimit maxWorkingBytes, const SurfaceCancelCheck &getCancelled,
     const SurfaceProgressCallback &onProgress, const SurfaceAlgorithmInputs &inputs,
     const std::uint64_t availableBytesForComponentOrder,
-    const std::uint64_t denseEdgesAvailableBytes)
+    const std::uint64_t denseEdgesAvailableBytes,
+    const MeshStorage::FlushPolicy flushPolicy)
 {
     try {
         if(inputs.parent)return SelectParentSurface(source,params,maxWorkingBytes,getCancelled,inputs);
         return BuildSurfaceImpl(source, params, maxWorkingBytes, getCancelled, onProgress, inputs,
-            availableBytesForComponentOrder, denseEdgesAvailableBytes);
+            availableBytesForComponentOrder, denseEdgesAvailableBytes, flushPolicy);
     }
     catch (const SurfaceCancelled &)
     {

@@ -391,6 +391,34 @@ void TestGlobalAutomatic(Checks &checks)
                "unrepresentable material span is rejected before interpolation");
 }
 
+// 默认 Sync 与 Surface 验证臂 UnlockOnly 必须产生同一映射内容与快照；
+// 两臂只在是否同步刷盘上不同，不允许改变读取结果。
+void TestPagedArrayFlushPolicyEquivalence(Checks& checks)
+{
+    constexpr std::size_t count = 200000; // > 小对象阈值，强制文件后备路径
+    PagedArray<double> syncValues;
+    PagedArray<double> unlockValues;
+    syncValues.resize(count);
+    unlockValues.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        syncValues[i] = static_cast<double>(i) * 0.5;
+        unlockValues[i] = syncValues[i];
+    }
+    syncValues.ReleasePages();
+    unlockValues.ReleasePages(MeshStorage::FlushPolicy::UnlockOnly);
+    bool isReadable = unlockValues.size() == count;
+    for (std::size_t i = 0; i < count && isReadable; i += 997)
+        isReadable = unlockValues[i] == static_cast<double>(i) * 0.5;
+    checks.Get(isReadable,
+        "UnlockOnly release keeps mapped values readable");
+    const auto syncSnapshot = syncValues.GetReadSnapshot();
+    const auto unlockSnapshot = unlockValues.GetReadSnapshot(
+        MeshStorage::FlushPolicy::UnlockOnly);
+    checks.Get(syncSnapshot.size() == count && unlockSnapshot.size() == count
+            && syncSnapshot == unlockSnapshot,
+        "UnlockOnly snapshot equals the synchronous policy snapshot");
+}
+
 } // namespace
 
 int GetSurfaceAlgorithmFailCount()
@@ -402,6 +430,7 @@ int GetSurfaceAlgorithmFailCount()
     TestNoiseAndParameterValidation(checks);
     TestCancellationAndBudget(checks);
     TestGlobalAutomatic(checks);
+    TestPagedArrayFlushPolicyEquivalence(checks);
     return checks.failureCount;
 }
 
