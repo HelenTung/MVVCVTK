@@ -1401,7 +1401,8 @@ public:
         if(!m_operationApplied){m_operation.reset();m_state.operation={};m_operationCandidate.reset();m_operationReaders.reset();}
         SetHistory();
     }
-    RoiError StartOperation(const RoiOperationRequest& request,bool begins)
+    RoiError StartOperation(const RoiOperationRequest& request,bool begins,
+        std::uint64_t* admittedSerial=nullptr)
     {
         if(m_controlDragActive)CancelControlGesture(true);
         if (!m_state.hasDraft || m_state.isDragging || (!begins && m_operationApplied)) return RoiError::InvalidRequest;
@@ -1410,6 +1411,9 @@ public:
         operation.target=m_updateTarget;operation.metadata=m_request.metadata;operation.expectedSourceBinding=m_request.expectedSourceBinding;
         if (!operation.target) operation.output=RoiOutputMode::CreateNew;
         ++m_serial;if (m_cancel) m_cancel->store(true);m_pending=operation;m_operation=std::move(operation);m_operationApplied=false;
+        // Report the exact serial this request owns before any cancellation
+        // callback can reenter and advance the global serial again.
+        if(admittedSerial)*admittedSerial=m_serial;
         m_operationCandidate.reset();m_operationReaders.reset();
         m_state.isComputing=true;m_state.isSaving=false;m_state.operation={};m_state.operation.error=RoiError::Pending;
         UpdateControlWidgets();
@@ -2929,12 +2933,13 @@ RoiEditingAdmission RoiEditingHostFeature::SendRequestAsync(
     }
     // Commit admission is split so a deferred request never calls the
     // synchronous entry, which rejects while a candidate is still computing.
+    // The record binds to the draft serial seen at admission, before request
+    // updates can reenter and advance it.
+    const auto commitSerial=state.m_serial;
     const auto applied=state.ApplyCommitRequest(request);
     if(applied!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,applied};
     if(state.m_state.isComputing || state.m_state.isSaving){
-        // The record is bound to the latest accepted request serial, so a
-        // stale operation can never satisfy this commit.
-        (void)state.AdmitCommitCompletion(std::move(onComplete),state.m_serial);
+        (void)state.AdmitCommitCompletion(std::move(onComplete),commitSerial);
         return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
     }
     RoiResult result;
@@ -2956,15 +2961,19 @@ RoiEditingAdmission RoiEditingHostFeature::SendOperationAsync(
     const auto access=state.GetAccessError();
     if(access!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,access};
     if(state.m_isDetaching)return {RoiEditingAdmissionStatus::Rejected,RoiError::Unavailable};
-    RoiEditingRequest editing;
-    editing.action=begins?RoiEditingAction::BeginOperation:RoiEditingAction::SetOperation;
-    editing.operation=request;
-    const auto result=SendRequest(editing);
-    if(result.error==RoiError::Pending){
-        (void)state.AdmitOperationCompletion(std::move(onComplete),state.m_serial);
+    // Use the operation entry directly so the admission record carries the
+    // serial assigned to this request, not a serial advanced by a reentrant
+    // cancellation callback.
+    std::uint64_t admittedSerial=0;
+    RoiError result=RoiError::Unavailable;
+    try { result=state.StartOperation(request,begins,&admittedSerial); }
+    catch(...) { return {RoiEditingAdmissionStatus::Rejected,RoiError::Unavailable}; }
+    state.m_state.error=result;
+    if(result==RoiError::Pending){
+        (void)state.AdmitOperationCompletion(std::move(onComplete),admittedSerial);
         return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
     }
-    if(result.error!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,result.error};
+    if(result!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,result};
     auto operation=state.m_state.operation;
     Impl::InvokeCompletion(onComplete,std::move(operation));
     return {RoiEditingAdmissionStatus::Accepted,RoiError::None};

@@ -775,11 +775,13 @@ void StartFailedPressCaptureRetainCase(int& failureCount)
     int moveCount = 0;
     int releaseCount = 0;
     int cancelCount = 0;
+    HostSemanticTarget retainTarget = BuildGuardTarget();
+    retainTarget.display.featureId = "feature.retain";
     HostInputBinding binding;
     binding.featureId = "feature.retain";
     binding.targetViews = all;
-    binding.getTarget = [](const InteractionEvent&) {
-        return std::optional<HostSemanticTarget>{ BuildGuardTarget() };
+    binding.getTarget = [retainTarget](const InteractionEvent&) {
+        return std::optional<HostSemanticTarget>{ retainTarget };
     };
     binding.getIsCaptureActive = [&](std::string_view) {
         return isCaptureActive;
@@ -824,12 +826,13 @@ void StartFailedPressCaptureRetainCase(int& failureCount)
 
     isPressSucceeded = false;
     context->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
-    context->OnInput(BuildEvent(InteractionEventKind::Cancel));
-    SetExpect(pressCount == 2 && cancelCount == 1 && guard.commits == 2
-            && guard.rollbacks == 0 && !isCaptureActive,
+    const bool isCancelRetained =
+        pressCount == 2 && guard.commits == 2 && guard.rollbacks == 0;
+    SetExpect(registry.GetFeaturePort().DetachInput("feature.retain")
+            && isCancelRetained && cancelCount == 1
+            && !isCaptureActive && guard.commits == 2 && guard.rollbacks == 0,
         "A failed capture did not settle through Cancel.", failureCount);
 
-    registry.GetFeaturePort().DetachInput("feature.retain");
     registry.Stop();
 }
 

@@ -755,7 +755,7 @@ void TestOwnerOperationWait(bool detach)
     Require(editor->SendRequest(start).error==RoiError::Pending,"operation wait task was not admitted");
     Require(gate->WaitEntered(),"operation worker did not enter the gate");
     const auto before=data->GetDataGraph().commitId;
-    Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Unavailable,"blocked operation commit was admitted without a candidate");
+    Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"blocked operation commit was not deferred as Pending");
     auto replacement=draft;replacement.definition.nodes.front().primitive.origin={1,1,1};
     replacement.definition.nodes.front().primitive.radius=.25;
     const auto owner=std::this_thread::get_id();RoiError error=RoiError::Unavailable;bool detached=false;
@@ -1161,13 +1161,16 @@ void TestDrawingAndLatestOperation()
     RoiOperationRequest operation;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=operation;Require(editor->SendRequest(start).error==RoiError::Pending,"operation was not deferred");
     operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};start.action=RoiEditingAction::SetOperation;start.operation=operation;Require(editor->SendRequest(start).error==RoiError::Pending,"latest operation was not queued");
     RoiEditingRequest metadata;metadata.action=RoiEditingAction::SetMetadata;metadata.draft=draft;metadata.draft->metadata.name="计算期间修改的名称";Require(editor->SendRequest(metadata).error==RoiError::None,"metadata update during calculation failed");
-    Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Unavailable,"commit was admitted while no prepared candidate exists");
+    Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"commit was not deferred while the candidate was preparing");
+    const auto before=data->GetDataGraph().commitId;
     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor->GetState().isComputing && std::chrono::steady_clock::now()<until){editor->OnHostTick();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
     Require(!editor->GetState().isComputing && !editor->GetState().isSaving,"latest operation candidate did not settle");
-    const auto before=data->GetDataGraph().commitId;Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::None,"latest prepared candidate did not commit");
-    const auto descriptors=RoiService::GetDescriptors(data->GetDataGraph());Require(!editor->GetState().hasDraft && descriptors.size()==1 && descriptors.front().metadata.name=="计算期间修改的名称" && data->GetDataGraph().commitId==before+1,"save used a stale candidate/name or published more than once");
+    // The accepted Pending commit publishes the sealed latest candidate once,
+    // at the settlement point, with the metadata updated during calculation.
+    const auto descriptors=RoiService::GetDescriptors(data->GetDataGraph());Require(!editor->GetState().hasDraft && descriptors.size()==1 && descriptors.front().metadata.name=="计算期间修改的名称" && data->GetDataGraph().commitId==before+1,"deferred save used a stale candidate/name or published more than once");
     const auto read=data->GetRoi(data->GetDataGraph(),descriptors.front().revision,source);Require(read.roi->GetContains({2,2,2}) && !read.roi->GetContains({1,2,2}),"late dilation overwrote the latest zero-radius candidate");
-    Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"failed-operation draft did not start");operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,-1,RoiRadiusUnit::Voxels};start.action=RoiEditingAction::BeginOperation;start.operation=operation;Require(editor->SendRequest(start).error==RoiError::Pending,"invalid-parameter operation not admitted");Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Unavailable,"failed-operation commit was admitted without a candidate");
+    Require(editor->SendRequest({RoiEditingAction::Commit}).error!=RoiError::None && data->GetDataGraph().commitId==before+1,"a second commit republished the sealed draft");
+    Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"failed-operation draft did not start");operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,-1,RoiRadiusUnit::Voxels};start.action=RoiEditingAction::BeginOperation;start.operation=operation;Require(editor->SendRequest(start).error==RoiError::Pending,"invalid-parameter operation not admitted");Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"failed-operation commit was not deferred as Pending");
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor->GetState().isComputing && std::chrono::steady_clock::now()<deadline){editor->OnHostTick();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
     Require(!editor->GetState().isSaving && editor->GetState().hasDraft && editor->GetState().error==RoiError::InvalidRequest && data->GetDataGraph().commitId==before+1,"invalid geometry left save waiting or changed formal data");
     Require(editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"failed draft cancellation failed");
@@ -1250,7 +1253,7 @@ void TestOutputIdentityAndDisplay(){
         Require(read.roi && !read.roi->GetContains(point) && read.roi->GetContains({2,2,2}),"normal/brush mode save differs from preview");
     }
     edit(make());start(RoiOutputMode::CreateNew);RoiEditingRequest next;next.action=RoiEditingAction::SetOperation;RoiOperationRequest operation;operation.output=RoiOutputMode::CreateNew;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,2,RoiRadiusUnit::Voxels};next.operation=operation;
-    Require(editor.SendRequest(next).error==RoiError::Pending && editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::Unavailable,"versioned commit was admitted without a candidate");
+    Require(editor.SendRequest(next).error==RoiError::Pending && editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"versioned commit was not deferred as Pending while the candidate was preparing");
     const auto before=data->GetDataGraph().commitId;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};next.operation=operation;Require(editor.SendRequest(next).error==RoiError::Pending,"superseding operation failed");WaitOperation(editor);
     Require(editor.GetState().hasDraft && !editor.GetState().isSaving && data->GetDataGraph().commitId==before,"old pending save committed newer parameters");
     Require(DetachEditor(editor) && main->overlays.empty(),"identity editor leaked display resources");
