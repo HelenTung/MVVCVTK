@@ -26,6 +26,9 @@ struct CropOverlayTarget final {
     // Source-only D-14 lease obtained from the Host dispatch boundary.
     // When set, the bridge prefers it over the Phase 1 public lease.
     std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
+    // True when the Host exposed a ViewLeasePort: an empty or expired internal
+    // lease must fail closed instead of falling back to the public projection.
+    bool requiresInternalLease=false;
 };
 
 struct CropViewRequest final {
@@ -42,6 +45,9 @@ struct CropViewRequest final {
     // expose no ViewLeasePort. Appended last to keep existing aggregate
     // initialization unchanged.
     std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
+    // True when this request came from a Host with a lease port; an empty or
+    // expired internal lease is then a rejection, not a public fallback.
+    bool requiresInternalLease=false;
 };
 
 using CropCandidateCallback =

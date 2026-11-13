@@ -646,6 +646,7 @@ bool CropHostFeature::Impl::Document::StartCrop(
     request.internalLease = m_leasePort
         ? m_leasePort->GetLease(referenceView->view.id)
         : std::weak_ptr<const HostInternal::FeatureViewLease>{};
+    request.requiresInternalLease = m_leasePort != nullptr;
     request.referenceService = referencePort;
     std::vector<std::string> activeViewIds;
     activeViewIds.reserve(targetViews.size() + 1);
@@ -657,7 +658,8 @@ bool CropHostFeature::Impl::Document::StartCrop(
             request.geometryTargets.push_back({view.role,port,m_views->GetOverlayPort(view.id),view.id,
                 inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{},
                 m_leasePort&&inputView ? m_leasePort->GetLease(view.id)
-                    : std::weak_ptr<const HostInternal::FeatureViewLease>{}});
+                    : std::weak_ptr<const HostInternal::FeatureViewLease>{},
+                m_leasePort != nullptr});
             if (!view.id.empty()
                 && std::find(
                     activeViewIds.begin(),
@@ -2505,6 +2507,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
     if(!reference||!next->GetTargetsValid(target.targetViews))return reject(CropFailure::PreviewNotReady);
     CropViewRequest view;view.interactor=reference->interactor;view.renderer=reference->renderer;view.lease=reference->lease;
     view.internalLease=m_leasePort?m_leasePort->GetLease(reference->view.id):std::weak_ptr<const HostInternal::FeatureViewLease>{};
+    view.requiresInternalLease=m_leasePort!=nullptr;
     view.referenceService=m_context.views->GetFeaturePort(reference->view.id);view.isCandidateOnly=true;
     std::vector<std::string> ids;
     for(const auto& item:m_context.views->GetViews(target.targetViews)) {
@@ -2514,7 +2517,8 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
         view.geometryTargets.push_back({item.role,port,m_context.views->GetOverlayPort(item.id),item.id,
             inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{},
             m_leasePort&&inputView ? m_leasePort->GetLease(item.id)
-                : std::weak_ptr<const HostInternal::FeatureViewLease>{}});
+                : std::weak_ptr<const HostInternal::FeatureViewLease>{},
+            m_leasePort != nullptr});
     }
     if(!view.referenceService||view.targetServices.empty())return reject(CropFailure::PreviewNotReady);
     if(std::find(ids.begin(),ids.end(),reference->view.id)==ids.end())ids.push_back(reference->view.id);

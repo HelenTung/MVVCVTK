@@ -1194,11 +1194,15 @@ public:
     EditState GetEditState()const{return {m_request,m_tool,m_toolNodeIndex,m_selection,m_updateTarget,m_operation,m_state.operation,m_operationApplied,m_operationCandidate};}
     RoiError SetEditState(const EditState& edit){
         const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),edit.request.definition);if(preview.error!=RoiError::None)return preview.error;
-        CancelAsyncCompletions();
         ++m_serial;if(m_cancel)m_cancel->store(true);m_pending.reset();m_state.isSaving=false;m_state.isComputing=false;
         m_request=edit.request;m_tool=edit.tool;m_toolNodeIndex=edit.toolNodeIndex;m_selection=edit.selection;m_updateTarget=edit.updateTarget;m_operation=edit.operation;m_state.operation=edit.candidate;m_operationApplied=edit.operationApplied;
         m_operationCandidate=edit.preparedCandidate;m_operationReaders.reset();
-        m_applied=edit.request.definition;return SetDefinition(edit.request.definition);
+        m_applied=edit.request.definition;
+        const auto result=SetDefinition(edit.request.definition);
+        // Settle superseded records only after the new edit state is installed;
+        // reentrant callbacks must not be overwritten by this function.
+        CancelAsyncCompletions();
+        return result;
     }
     // Per-accepted async record. Only one record per kind is live; replacement
     // settles the old record exactly once before installing the new one. Every
@@ -1214,7 +1218,6 @@ public:
     };
     std::optional<CompletionRecord> m_commitCompletion;
     std::optional<OperationCompletionRecord> m_operationCompletion;
-    std::uint64_t m_nextCompletionSerial = 0;
     static RoiResult GetAsyncCancelledResult() noexcept
     {
         RoiResult result;
@@ -1266,42 +1269,95 @@ public:
         CancelCommitCompletion();
         CancelOperationCompletion();
     }
-    bool ReplaceCommitCompletion(RoiEditingCompletion callback)
+    bool ReplaceCommitCompletion(RoiEditingCompletion callback, std::uint64_t serial)
     {
-        CancelCommitCompletion();
-        m_commitCompletion = CompletionRecord{
-            ++m_nextCompletionSerial, std::move(callback) };
+        // Seal the superseded record, install the replacement, then invoke the
+        // old Cancelled callback. A reentrant callback may install a newer
+        // record; this function must not overwrite it afterwards.
+        auto previous = std::move(m_commitCompletion);
+        m_commitCompletion.reset();
+        m_commitCompletion = CompletionRecord{serial, std::move(callback)};
+        if (previous) InvokeCompletion(previous->callback, GetAsyncCancelledResult());
         return true;
     }
-    bool ReplaceOperationCompletion(RoiOperationCompletion callback)
+    bool ReplaceOperationCompletion(RoiOperationCompletion callback, std::uint64_t serial)
     {
-        CancelOperationCompletion();
-        m_operationCompletion = OperationCompletionRecord{
-            ++m_nextCompletionSerial, std::move(callback) };
+        auto previous = std::move(m_operationCompletion);
+        m_operationCompletion.reset();
+        m_operationCompletion = OperationCompletionRecord{serial, std::move(callback)};
+        if (previous) {
+            RoiOperationResult cancelled;
+            cancelled.error = RoiError::Cancelled;
+            InvokeCompletion(previous->callback, std::move(cancelled));
+        }
+        return true;
+    }
+    bool AdmitCommitCompletion(RoiEditingCompletion callback, std::uint64_t serial)
+    {
+        // A reentrant cancellation callback may already have installed a newer
+        // record; that newer request wins and this admission settles Cancelled.
+        if (m_commitCompletion && m_commitCompletion->serial > serial) {
+            InvokeCompletion(callback, GetAsyncCancelledResult());
+            return false;
+        }
+        ReplaceCommitCompletion(std::move(callback), serial);
+        return true;
+    }
+    bool AdmitOperationCompletion(RoiOperationCompletion callback, std::uint64_t serial)
+    {
+        if (m_operationCompletion && m_operationCompletion->serial > serial) {
+            RoiOperationResult cancelled;
+            cancelled.error = RoiError::Cancelled;
+            InvokeCompletion(callback, std::move(cancelled));
+            return false;
+        }
+        ReplaceOperationCompletion(std::move(callback), serial);
         return true;
     }
     void SettleAsyncCompletions()
     {
-        // The operation terminal result is delivered first: the commit consumes
-        // the prepared operation and its draft-clearing would hide that result.
-        if (m_operationCompletion && !m_state.isComputing) {
-            auto operation = m_state.operation;
-            SettleOperationCompletion(std::move(operation));
+        if ((!m_operationCompletion && !m_commitCompletion)
+            || m_state.isComputing || m_state.isSaving) {
+            return;
         }
-        if (m_commitCompletion && !m_state.isComputing && !m_state.isSaving) {
-            // Seal before CommitDraft so publication reentry cannot settle twice;
-            // the callback observes the committed graph, never a pending draft.
-            auto record = std::move(*m_commitCompletion);
-            m_commitCompletion.reset();
-            RoiResult result;
-            try { result = CommitDraft(); }
-            catch (...) {
-                result = {};
-                result.error = RoiError::CommitFailed;
-                result.message = "ROI async commit failed.";
+        // Seal both records and the completion serial before CommitDraft or any
+        // external callback. Reentrant callbacks may install new records, but
+        // they can no longer steer this settlement or its commit decision.
+        auto operationRecord = std::move(m_operationCompletion);
+        m_operationCompletion.reset();
+        auto commitRecord = std::move(m_commitCompletion);
+        m_commitCompletion.reset();
+        const auto completionSerial = m_runningSerial;
+        RoiOperationResult operationResult = m_state.operation;
+        std::optional<RoiResult> commitResult;
+        if (commitRecord) {
+            // Internal decision first: the commit consumes the candidate sealed
+            // for the accepted serial, never a callback's replacement. The
+            // operation-before-commit delivery order is preserved below.
+            if (commitRecord->serial != completionSerial) {
+                commitResult = GetAsyncCancelledResult();
+            } else {
+                try { commitResult = CommitDraft(); }
+                catch (...) {
+                    RoiResult failed;
+                    failed.error = RoiError::CommitFailed;
+                    failed.message = "ROI async commit failed.";
+                    commitResult = std::move(failed);
+                }
+                m_state.error = commitResult->error;
             }
-            m_state.error = result.error;
-            InvokeCompletion(record.callback, std::move(result));
+        }
+        if (operationRecord) {
+            if (operationRecord->serial == completionSerial) {
+                InvokeCompletion(operationRecord->callback, std::move(operationResult));
+            } else {
+                RoiOperationResult cancelled;
+                cancelled.error = RoiError::Cancelled;
+                InvokeCompletion(operationRecord->callback, std::move(cancelled));
+            }
+        }
+        if (commitResult) {
+            InvokeCompletion(commitRecord->callback, std::move(*commitResult));
         }
     }
     RoiError GetOutputError(RoiOutputMode output)const noexcept{
@@ -1354,14 +1410,15 @@ public:
         operation.target=m_updateTarget;operation.metadata=m_request.metadata;operation.expectedSourceBinding=m_request.expectedSourceBinding;
         if (!operation.target) operation.output=RoiOutputMode::CreateNew;
         ++m_serial;if (m_cancel) m_cancel->store(true);m_pending=operation;m_operation=std::move(operation);m_operationApplied=false;
-        // A superseding operation invalidates any deferred commit and settles
-        // the previous operation record exactly once (the old worker is dead).
-        CancelCommitCompletion();
-        CancelOperationCompletion();
         m_operationCandidate.reset();m_operationReaders.reset();
         m_state.isComputing=true;m_state.isSaving=false;m_state.operation={};m_state.operation.error=RoiError::Pending;
         UpdateControlWidgets();
         if(m_displayFuture.valid())CancelDisplay();
+        // Internal state is swapped before the superseded records settle. A
+        // cancellation callback may reenter with a newer request; nothing here
+        // may overwrite that reentrant state after the callbacks return.
+        CancelCommitCompletion();
+        CancelOperationCompletion();
         StartPendingOperation();return m_state.isComputing?RoiError::Pending:m_state.error;
     }
     std::function<void(RoiSparseProjection::CapWork)> GetCapScheduler(){
@@ -2768,10 +2825,22 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
                 if (result.error==RoiError::None && request.draft) state.m_request.metadata=request.draft->metadata;
             }
             break;
-        case RoiEditingAction::CancelSave:state.m_state.isSaving=false;result.error=RoiError::None;break;
+        case RoiEditingAction::CancelSave:
+            // A user-cancelled save must not publish a previously accepted
+            // deferred commit; the operation preview stays intact.
+            state.CancelCommitCompletion();
+            state.m_state.isSaving=false;result.error=RoiError::None;break;
         case RoiEditingAction::Commit:
             result.error=state.ApplyCommitRequest(request);
-            if(result.error==RoiError::None)result=state.CommitDraft();
+            if(result.error==RoiError::None){
+                if(state.m_state.isComputing || state.m_state.isSaving){
+                    // Phase 1 legacy entry keeps its deferred-commit contract:
+                    // the caller observes Pending and the sealed settlement
+                    // publishes with an empty callback when computation ends.
+                    (void)state.AdmitCommitCompletion({},state.m_serial);
+                    result.error=RoiError::Pending;
+                }else result=state.CommitDraft();
+            }
             break;
         case RoiEditingAction::SetMetadata:
             if (!state.m_state.hasDraft || !request.draft || request.draft->metadata.name.empty() || request.draft->metadata.name.size()>256 || request.draft->metadata.group.size()>256 || request.draft->metadata.description.size()>4096) {result.error=RoiError::InvalidRequest;break;}
@@ -2863,7 +2932,9 @@ RoiEditingAdmission RoiEditingHostFeature::SendRequestAsync(
     const auto applied=state.ApplyCommitRequest(request);
     if(applied!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,applied};
     if(state.m_state.isComputing || state.m_state.isSaving){
-        state.ReplaceCommitCompletion(std::move(onComplete));
+        // The record is bound to the latest accepted request serial, so a
+        // stale operation can never satisfy this commit.
+        (void)state.AdmitCommitCompletion(std::move(onComplete),state.m_serial);
         return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
     }
     RoiResult result;
@@ -2890,7 +2961,7 @@ RoiEditingAdmission RoiEditingHostFeature::SendOperationAsync(
     editing.operation=request;
     const auto result=SendRequest(editing);
     if(result.error==RoiError::Pending){
-        state.ReplaceOperationCompletion(std::move(onComplete));
+        (void)state.AdmitOperationCompletion(std::move(onComplete),state.m_serial);
         return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
     }
     if(result.error!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,result.error};

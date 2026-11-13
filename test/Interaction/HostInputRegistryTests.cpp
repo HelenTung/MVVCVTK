@@ -743,6 +743,96 @@ void StartPartCaptureGuardDirectoryCase(int& failureCount)
     registryB.Stop();
 }
 
+// A handled but failed press whose widget still owns an active capture is a
+// retained gesture: the provisional target must be committed, not rolled back,
+// and Release/Cancel must still reach the same captured handler.
+void StartFailedPressCaptureRetainCase(int& failureCount)
+{
+    auto views = std::make_shared<HostRouteStub>();
+    auto context = std::make_shared<ViewContextStub>();
+    views->CreateView("primary", HostRenderViewRole::Primary3D, context);
+    HostInputRegistry registry(views->GetViewDirectory());
+    HostViewTargets all;
+    all.viewIds = { "primary" };
+    SetExpect(registry.Start(all),
+        "Failed-press capture fixture should start.", failureCount);
+    auto* directory =
+        FeatureInternal::GetPartCaptureGuardDirectory(registry.GetFeaturePort());
+    SetExpect(directory != nullptr,
+        "Failed-press capture fixture should expose its guard directory.",
+        failureCount);
+    if (!directory) {
+        registry.Stop();
+        return;
+    }
+    RecordingPartCaptureGuard guard;
+    SetExpect(directory->InstallPartCaptureGuard("feature.retain", 31, &guard),
+        "Failed-press guard install failed.", failureCount);
+
+    bool isCaptureActive = false;
+    bool isPressSucceeded = false;
+    int pressCount = 0;
+    int moveCount = 0;
+    int releaseCount = 0;
+    int cancelCount = 0;
+    HostInputBinding binding;
+    binding.featureId = "feature.retain";
+    binding.targetViews = all;
+    binding.getTarget = [](const InteractionEvent&) {
+        return std::optional<HostSemanticTarget>{ BuildGuardTarget() };
+    };
+    binding.getIsCaptureActive = [&](std::string_view) {
+        return isCaptureActive;
+    };
+    binding.onTargetInput = [&](const InteractionEvent& event,
+        const HostSemanticTarget&) {
+        if (event.eventKind == InteractionEventKind::PrimaryPress) {
+            ++pressCount;
+            isCaptureActive = true;
+            return InteractionResult{ true, true, isPressSucceeded,
+                isPressSucceeded ? InteractionFailureReason::None
+                                 : InteractionFailureReason::StateRejected };
+        }
+        if (event.eventKind == InteractionEventKind::PointerMove) {
+            ++moveCount;
+            return InteractionResult{ true, true };
+        }
+        if (event.eventKind == InteractionEventKind::PrimaryRelease) {
+            ++releaseCount;
+            isCaptureActive = false;
+            return InteractionResult{ true, true };
+        }
+        if (event.eventKind == InteractionEventKind::Cancel) {
+            ++cancelCount;
+            isCaptureActive = false;
+            return InteractionResult{ true, true };
+        }
+        return InteractionResult{};
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(binding)),
+        "Failed-press capture binding should attach.", failureCount);
+
+    context->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
+    const bool isPressRetained =
+        pressCount == 1 && guard.commits == 1 && guard.rollbacks == 0;
+    context->OnInput(BuildEvent(InteractionEventKind::PointerMove));
+    context->OnInput(BuildEvent(InteractionEventKind::PrimaryRelease));
+    SetExpect(isPressRetained && moveCount == 1 && releaseCount == 1
+            && !isCaptureActive && guard.commits == 1 && guard.rollbacks == 0,
+        "A failed press with an active capture was rolled back or lost its Release.",
+        failureCount);
+
+    isPressSucceeded = false;
+    context->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
+    context->OnInput(BuildEvent(InteractionEventKind::Cancel));
+    SetExpect(pressCount == 2 && cancelCount == 1 && guard.commits == 2
+            && guard.rollbacks == 0 && !isCaptureActive,
+        "A failed capture did not settle through Cancel.", failureCount);
+
+    registry.GetFeaturePort().DetachInput("feature.retain");
+    registry.Stop();
+}
+
 } // namespace
 
 int HostInputRegistrySuite::GetFailCount() const
@@ -752,6 +842,7 @@ int HostInputRegistrySuite::GetFailCount() const
     StartBindingAndPhaseCase(failureCount);
     StartExceptionAndReentrancyCase(failureCount);
     StartCaptureAndDetachCase(failureCount);
+    StartFailedPressCaptureRetainCase(failureCount);
     StartSemanticCaptureCase(failureCount);
     StartAtomicPressCase(failureCount);
     StartStableCallbackLifecycleCase(failureCount);

@@ -287,7 +287,7 @@ AlgorithmResult BuildArtifactCandidate(const AlgorithmInput& input,
             || !AddBytes(result.publishBytes, 1, 64 * 1024)) { result.error = ArtifactError::TooLarge; return result; }
         result.error = control.GetError();
         if (result.error != ArtifactError::None) return result;
-        result.image = DataInternal::ImageGridPayloadFactory::CreateFloatSnapshot(*input.image, 
+        result.image = DataInternal::ImageGridPayloadFactory::CreateFloatSnapshot(*input.image,
             std::make_unique<std::vector<float>>(std::move(values)), range, std::move(metadata));
         if (!result.image) { result.error = ArtifactError::InvalidData; return result; }
         result.error = control.GetError();

@@ -3279,14 +3279,18 @@ public:
     static std::shared_ptr<const RoiMeshIndex> Get(const DataSnapshot& data,const RoiMeshParams& params,const RoiOperationRequest& request){
         const auto& mesh=dynamic_cast<const SurfaceMeshPayload&>(*data->payload);
         const auto& owner=*mesh.m_mesh;
-        if(!owner.impl){
-            // Source-only cache state is created on first use so data-only
-            // consumers can construct MeshData without an implementation TU.
-            static std::mutex createMutex;
-            const std::lock_guard<std::mutex> lock(createMutex);
-            if(!owner.impl)owner.impl=std::make_shared<DataInternal::SurfaceMeshPayloadImpl>();
+        // Source-only cache state is created on first use so data-only
+        // consumers can construct MeshData without an implementation TU.
+        // shared_ptr access is atomic: two workers may race on the same
+        // immutable mesh, and a plain double-check would race the member.
+        auto stateHolder=std::atomic_load(&owner.impl);
+        if(!stateHolder){
+            auto created=std::make_shared<DataInternal::SurfaceMeshPayloadImpl>();
+            if(std::atomic_compare_exchange_strong(&owner.impl,&stateHolder,created)){
+                stateHolder=std::move(created);
+            }
         }
-        auto& state=*owner.impl;
+        auto& state=*stateHolder;
         {const std::lock_guard<std::mutex> lock(state.roiIndexMutex);
             if(state.roiIndex && state.roiIndexTransform==params.meshToSource)
                 return std::static_pointer_cast<const RoiMeshIndex>(state.roiIndex);}

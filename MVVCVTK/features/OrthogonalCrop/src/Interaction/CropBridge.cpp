@@ -105,11 +105,15 @@ CropFailure GetPreviewFailure(RenderEffectFailure failure) {
 bool GetTargetLeaseReady(const CropOverlayTarget& target) {
     if (const auto internal=target.internalLease.lock())
         return internal->GetIsActive()&&internal->GetIsOwnerThread();
+    // A Host-owned lease port that yielded an empty or expired lease must not
+    // fall back to the still-active public projection.
+    if (target.requiresInternalLease) return false;
     const auto lease=target.lease.lock();
     return lease&&lease->GetIsActive()&&lease->GetIsOwnerThread();
 }
 std::shared_ptr<const void> GetTargetLeaseIdentity(const CropOverlayTarget& target) {
     if (const auto internal=target.internalLease.lock()) return internal;
+    if (target.requiresInternalLease) return {};
     return target.lease.lock();
 }
 
@@ -450,9 +454,11 @@ bool CropBridge::Impl::StartViewInput(
 {
     const auto lease = request.lease.lock();
     const auto internalLease = request.internalLease.lock();
-    const bool isLeaseReady = internalLease
-        ? internalLease->GetIsActive() && internalLease->GetIsOwnerThread()
-        : (lease && lease->GetIsActive() && lease->GetIsOwnerThread());
+    const bool isLeaseReady = request.requiresInternalLease
+        ? (internalLease && internalLease->GetIsActive() && internalLease->GetIsOwnerThread())
+        : (internalLease
+            ? internalLease->GetIsActive() && internalLease->GetIsOwnerThread()
+            : (lease && lease->GetIsActive() && lease->GetIsOwnerThread()));
     if (!m_isAccepting
         || m_sourceGate->isPending
         || m_buildTask
@@ -477,7 +483,9 @@ bool CropBridge::Impl::StartViewInput(
     }
     m_lease = lease;
     m_internalLease = request.internalLease;
-    m_hasInternalLease = static_cast<bool>(internalLease);
+    // The port requirement survives an empty/expired lease so GetLeaseReady
+    // stays fail-closed for Host-owned requests.
+    m_hasInternalLease = request.requiresInternalLease || static_cast<bool>(internalLease);
     if(request.isCandidateOnly&&!m_targets.empty())return false;
     const bool isInputChanged = input && !m_input.data;
     if (input && m_input.data && input->data->self != m_input.data->self) return false;

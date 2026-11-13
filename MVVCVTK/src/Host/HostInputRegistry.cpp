@@ -880,14 +880,18 @@ InteractionDispatch HostInputRegistry::Impl::Route(
 
         const auto current = SendBinding(
             *binding, actionEvent, viewId, role, target);
-        if (isPress && target) {
-            notifyCapture(*binding, *target,
-                current.isHandled && current.isSucceeded);
-        }
         MergeResult(aggregate, current);
-        if (isPress && current.isHandled) {
-            const bool needsCleanup=!current.isSucceeded&&binding->getIsCaptureActive&&binding->getIsCaptureActive(actionEvent.actionId);
-            return {aggregate,current.isSucceeded||needsCleanup?std::move(capture):nullptr,needsCleanup};
+        if (isPress) {
+            // One decision drives both the provisional guard and the retained
+            // capture: a failed press whose widget still owns an active capture
+            // must be committed and retained so Release/Cancel can finish it.
+            const bool needsCleanup=current.isHandled&&!current.isSucceeded
+                &&binding->getIsCaptureActive&&binding->getIsCaptureActive(actionEvent.actionId);
+            const bool retain=current.isHandled&&(current.isSucceeded||needsCleanup);
+            if (target) notifyCapture(*binding, *target, retain);
+            if (current.isHandled) {
+                return {aggregate,retain?std::move(capture):nullptr,needsCleanup};
+            }
         }
         if (aggregate.isPropagationStopped) {
             return { aggregate, nullptr };

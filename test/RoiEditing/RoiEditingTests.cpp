@@ -2164,6 +2164,137 @@ void TestAsyncCompletionContract()
         Require(DetachEditor(*f.editor),"async deferred detach failed");
     }
 
+    // Sealed settlement order: the operation callback runs only after the
+    // internal CommitDraft, so a reentrant synchronous commit cannot replace or
+    // steal the sealed commit decision.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async sealed order draft failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        int operationCallbacks=0,sealedCommitCallbacks=0,reentrantCallbacks=0;
+        RoiError sealedError=RoiError::Unavailable;
+        RoiEditingAdmission reentrant{RoiEditingAdmissionStatus::Accepted};
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult){++operationCallbacks;
+                    reentrant=f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                        [&](RoiResult){++reentrantCallbacks;});
+                })
+                .status==RoiEditingAdmissionStatus::Accepted,"sealed order operation admission failed");
+        Require(f.gate->WaitEntered(),"sealed order worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++sealedCommitCallbacks;sealedError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"sealed order commit admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return sealedCommitCallbacks!=0;});
+        Require(operationCallbacks==1 && sealedCommitCallbacks==1
+            && sealedError==RoiError::None
+            && reentrant.status==RoiEditingAdmissionStatus::Rejected
+            && reentrantCallbacks==0
+            && f.data->GetDataGraph().commitId==before+1,
+            "sealed settlement allowed a reentrant commit to replace the sealed result");
+        Require(DetachEditor(*f.editor),"sealed order detach failed");
+    }
+
+    // Phase 1 legacy entry: Commit during computation returns Pending and the
+    // deferred internal commit publishes exactly once without an external
+    // completion record.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"legacy pending draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"legacy pending operation admission failed");
+        Require(f.gate->WaitEntered(),"legacy pending worker did not enter");
+        const auto before=f.data->GetDataGraph().commitId;
+        Require(f.editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,
+            "legacy commit during computation did not return Pending");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return f.data->GetDataGraph().commitId!=before;});
+        Require(f.data->GetDataGraph().commitId==before+1 && !f.editor->GetState().hasDraft,
+            "legacy deferred commit did not publish exactly once");
+        Require(DetachEditor(*f.editor),"legacy deferred detach failed");
+    }
+
+    // The operation callback runs after the sealed internal commit. Its
+    // reentrant Begin is valid and must survive; it must not rewrite the
+    // already sealed commit result.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"op-reentry draft failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        int operationCallbacks=0,commitCallbacks=0;
+        RoiError commitError=RoiError::Unavailable;
+        bool reentered=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult){++operationCallbacks;
+                    reentered=f.editor->SendRequest({RoiEditingAction::Begin,f.GetDraft()}).error==RoiError::None;})
+                .status==RoiEditingAdmissionStatus::Accepted,"op-reentry operation admission failed");
+        Require(f.gate->WaitEntered(),"op-reentry worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitCallbacks;commitError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"op-reentry commit admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return commitCallbacks!=0;});
+        Require(operationCallbacks==1 && commitCallbacks==1 && commitError==RoiError::None
+            && reentered && f.data->GetDataGraph().commitId==before+1,
+            "operation callback reentry rewrote the sealed commit or lost the reentrant draft");
+        Require(DetachEditor(*f.editor),"op-reentry detach failed");
+    }
+
+    // A cancellation callback that reenters with a newer operation wins over
+    // the replacement that triggered it; the outer admission must not
+    // overwrite the reentrant record with its older serial.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-reentry draft failed");
+        int firstCallbacks=0,outerCallbacks=0,reentrantCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,outerError=RoiError::Unavailable;
+        RoiError reentrantError=RoiError::Unavailable;
+        bool reentrantAdmitted=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    reentrantAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                        [&](RoiOperationResult next){++reentrantCallbacks;reentrantError=next.error;})
+                        .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-reentry first admission failed");
+        Require(f.gate->WaitEntered(),"cancel-reentry worker did not enter");
+        auto operation=f.GetOperation();
+        operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};
+        Require(f.editor->SendOperationAsync(operation,false,
+                [&](RoiOperationResult result){++outerCallbacks;outerError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-reentry outer admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return reentrantCallbacks!=0;});
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled
+            && outerCallbacks==1 && outerError==RoiError::Cancelled
+            && reentrantAdmitted && reentrantCallbacks==1 && reentrantError==RoiError::None,
+            "cancellation callback reentry was overwritten by the outer admission");
+        Require(DetachEditor(*f.editor),"cancel-reentry detach failed");
+    }
+
+    // CancelSave terminates an already accepted deferred commit as Cancelled
+    // and must not publish it when the computation ends.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-save draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-save operation admission failed");
+        Require(f.gate->WaitEntered(),"cancel-save worker did not enter");
+        int commitCallbacks=0;RoiError commitError=RoiError::Unavailable;
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitCallbacks;commitError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-save commit admission failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        Require(f.editor->SendRequest({RoiEditingAction::CancelSave}).error==RoiError::None,
+            "cancel-save request failed");
+        Require(commitCallbacks==1 && commitError==RoiError::Cancelled,
+            "cancel-save did not settle the accepted commit Cancelled");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return !f.editor->GetState().isComputing;});
+        Require(f.data->GetDataGraph().commitId==before,
+            "cancel-save still published the deferred commit");
+        Require(DetachEditor(*f.editor),"cancel-save detach failed");
+    }
+
     // Replacement settles the superseded record Cancelled exactly once.
     {
         AsyncEditorFixture f;
