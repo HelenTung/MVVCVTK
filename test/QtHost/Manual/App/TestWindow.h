@@ -295,6 +295,15 @@ private:
     QPushButton* PrepareReportExport(const QString& path);
     // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
     void DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed);
+    // SEC-214：历史表面按唯一 generation 整代删除；只解除目标 A 自身显示/保留，外部依赖阻止。
+    void DeleteSurfaceGeneration(ModulePanel* page,const QJsonObject& values,const QString& objectId);
+    // 所有测试侧 SetDisplayedGeneration 调用共用：成功记录实际显示代/source，失败或不可读清 known。
+    bool ApplySurfaceDisplayedGeneration(const QString& generation,const QString& active,
+        const QString& purpose,QString* error);
+    void CommitSurfaceDisplayTracking(const QString& generation,const QString& source,
+        const QString& active,const QString& purpose);
+    void InvalidateSurfaceDisplayTracking(const QString& reason);
+    void SyncSurfaceDisplayTracking(const QJsonObject& state);
     void LogSurfaceDeleteSettled(const QString& mesh,const QString& scope);
     // 视图显隐：隐藏时把窗口收缩到 0 尺寸而不是 hide，避免 QOpenGLWidget 释放 GL 上下文后
     // 重新显示时重传整卷纹理（整卷实测单次可达 9 s/视窗）。
@@ -492,6 +501,11 @@ private:
     QString m_lastOutcome;
     // 上一次已处理的表面树节点 id，避免观测回填/重复选中反复下发选择。
     QString m_lastSurfaceTreeSelection;
+    // SEC-214：最后成功显示代/源；只在 SetDisplayedGeneration 成功后提交，known=false 时删除拒绝。
+    QString m_surfaceDisplayedGeneration;
+    QString m_surfaceDisplayedSource;
+    QString m_surfaceTrackingActive;
+    bool m_surfaceDisplayedKnown = false;
     QLabel* m_startupFeedback = nullptr;
     bool m_settingsFailureReported = false;
     ResultReport* m_report = nullptr;

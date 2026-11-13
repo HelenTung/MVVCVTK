@@ -1218,6 +1218,23 @@ QStringList GetDeleteDependencyTexts(const QJsonObject& revision,const QHash<QSt
     }
     return result;
 }
+// SEC-214：surface generation 是 mesh 的父节点，不能从 mesh.parents 反查。
+QStringList GetSurfaceGenerationsForMesh(const QJsonObject& graph,const QString& mesh)
+{
+    QStringList result;
+    for(const auto value:graph.value("nodes").toArray()){
+        const auto node=value.toObject();
+        if(node.value("type").toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+            continue;
+        for(const auto parent:node.value("parents").toArray()){
+            if(parent.toString()!=mesh)continue;
+            const auto generation=node.value("ref").toString();
+            if(!generation.isEmpty()&&!result.contains(generation))result.append(generation);
+            break;
+        }
+    }
+    return result;
+}
 }
 void TestWindow::BuildSceneDock()
 {
@@ -1568,6 +1585,22 @@ void TestWindow::BuildSceneDock()
             return;
         }
         auto* page=GetModuleForRuntime(targetRuntime,module);
+        // SEC-214：surface 节点带唯一 generation 时走历史整代删除；active 目标在
+        // DeleteSurfaceGeneration 内转既有 Clear 路径。只在活动源执行，避免跨 runtime 误删。
+        if(action=="UnloadResult" && objectId.startsWith("published:")
+            && values.value("resultKind").toString()==QStringLiteral("surface")){
+            if(!targetIsActive){
+                ShowMessage(QStringLiteral("该操作只支持当前数据源；请先切换到该数据集。"));
+                return;
+            }
+            auto* surfacePage=GetPageForRuntime(targetRuntime,"surface");
+            if(!surfacePage){
+                ShowMessage(QStringLiteral("当前构建未启用表面页。"));
+                return;
+            }
+            DeleteSurfaceGeneration(surfacePage,values,objectId);
+            return;
+        }
         // 表面结果删除由测试宿主编排：预检 → 取消保留 → 停止使用 → 兜底图级卸载。
         if(action=="UnloadResult" && module=="Surface" && objectId.startsWith("published:")){
             DeleteSurfaceResult(page,values,objectId,false);
@@ -1852,6 +1885,92 @@ void TestWindow::BuildSceneDock()
         }
     };
 }
+void TestWindow::CommitSurfaceDisplayTracking(const QString& generation,const QString& source,
+    const QString& active,const QString& purpose)
+{
+    if(generation.isEmpty()||source.isEmpty()){
+        InvalidateSurfaceDisplayTracking(QStringLiteral("display-record-incomplete"));
+        return;
+    }
+    m_surfaceDisplayedGeneration=generation;
+    m_surfaceDisplayedSource=source;
+    m_surfaceTrackingActive=active;
+    m_surfaceDisplayedKnown=true;
+    std::cout<<"SURFACE_DISPLAY_TRACK known=1 generation="<<generation.toStdString()
+             <<" source="<<source.toStdString()<<" active="<<active.toStdString()
+             <<" via="<<purpose.toStdString()<<'\n';
+}
+void TestWindow::InvalidateSurfaceDisplayTracking(const QString& reason)
+{
+    const bool wasKnown=m_surfaceDisplayedKnown;
+    m_surfaceDisplayedGeneration.clear();
+    m_surfaceDisplayedSource.clear();
+    m_surfaceTrackingActive.clear();
+    m_surfaceDisplayedKnown=false;
+    // 只在状态从 known 变 unknown 时打印，避免预览轮询刷屏。
+    if(wasKnown)
+        std::cout<<"SURFACE_DISPLAY_TRACK known=0 reason="<<reason.toStdString()<<'\n';
+}
+void TestWindow::SyncSurfaceDisplayTracking(const QJsonObject& state)
+{
+    if(!m_surfaceDisplayedKnown)return;
+    const auto active=state.value("activeGeneration").toString();
+    bool found=false;
+    bool stale=false;
+    for(const auto value:state.value("surfaceResults").toArray()){
+        const auto item=value.toObject();
+        if(item.value("generation").toString()!=m_surfaceDisplayedGeneration)continue;
+        found=true;
+        stale=item.value("isStale").toBool();
+        break;
+    }
+    // active/source/结果集或预览变化都可能改变可见内容；无法确认时清 known。
+    if(active!=m_surfaceTrackingActive || !found || stale || GetRuntime().surfacePreviewDisplayed)
+        InvalidateSurfaceDisplayTracking(QStringLiteral("state-sync"));
+}
+bool TestWindow::ApplySurfaceDisplayedGeneration(const QString& generation,const QString& active,
+    const QString& purpose,QString* error)
+{
+    if(error)error->clear();
+    auto feature=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(GetTestFeature("surface-determination"));
+    if(!feature){
+        if(error)*error=QStringLiteral("表面显示接口不可用");
+        InvalidateSurfaceDisplayTracking(QStringLiteral("display-feature-missing"));
+        return false;
+    }
+    bool ok=false;
+    try {
+        DataRevisionRef target;
+        if(!generation.isEmpty()&&generation!=active)target=GetRef(generation);
+        ok=feature->SetDisplayedGeneration(target);
+    } catch(const std::exception&) {
+        if(error)*error=QStringLiteral("所选表面 revision 不可读，不能切换显示");
+        InvalidateSurfaceDisplayTracking(QStringLiteral("display-exception"));
+        return false;
+    }
+    std::cout<<"SURFACE_DISPLAY_RESULT generation="<<generation.toStdString()
+             <<" active="<<active.toStdString()<<" ok="<<(ok?1:0)
+             <<" via="<<purpose.toStdString()<<'\n';
+    if(!ok){
+        if(error)*error=QStringLiteral("预览/计算在途或跨源，暂不能切换历史表面显示");
+        InvalidateSurfaceDisplayTracking(QStringLiteral("display-failed"));
+        return false;
+    }
+    const auto displayed=generation.isEmpty()?active:generation;
+    if(displayed.isEmpty()){
+        InvalidateSurfaceDisplayTracking(QStringLiteral("display-none"));
+        return true;
+    }
+    std::shared_ptr<const SurfaceGenerationSnapshot> snapshot;
+    try { snapshot=feature->GetSurfaceSnapshot(GetRef(displayed)); } catch(...) {}
+    if(!snapshot){
+        // 显示调用已成功，但快照不可读；实际可见代无法确认，按 unknown 处理。
+        InvalidateSurfaceDisplayTracking(QStringLiteral("display-snapshot-unreadable"));
+        return true;
+    }
+    CommitSurfaceDisplayTracking(displayed,GetRefText(snapshot->sourceRevision),active,purpose);
+    return true;
+}
 void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed)
 {
     if(!page){ShowMessage(QStringLiteral("当前构建未启用表面页。"));return;}
@@ -2032,6 +2151,296 @@ void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values
         // A2 补偿：Clear 失败但修订仍 Published 时恢复原绑定并重建显示；Releasing/Released 不恢复。
         restoreSurface(QString());
     });
+}
+void TestWindow::DeleteSurfaceGeneration(ModulePanel* page,const QJsonObject& values,const QString& objectId)
+{
+    if(!page){ShowMessage(QStringLiteral("当前构建未启用表面页。"));return;}
+    const auto meshText=values.value("graphRevision").toString();
+    const auto generationText=values.value("generation").toString();
+    if(meshText.isEmpty()||generationText.isEmpty()){
+        ShowMessage(QStringLiteral("历史表面缺少唯一 generation，不能整代删除。"));return;
+    }
+    DataRevisionRef mesh,generation;
+    try{mesh=GetRef(meshText);generation=GetRef(generationText);}
+    catch(...){ShowMessage(QStringLiteral("历史表面修订无效，请刷新目录后重试。"));return;}
+    if(!GetDataRevisionRefValid(mesh)||!GetDataRevisionRefValid(generation)){
+        ShowMessage(QStringLiteral("历史表面修订无效，请刷新目录后重试。"));return;
+    }
+    auto state=page->GetObservedState();
+    // 当前 active 仍走既有 Clear/兜底路径，历史分支不改 active。
+    if(state.value("mesh").toString()==meshText
+        || state.value("activeGeneration").toString()==generationText){
+        DeleteSurfaceResult(page,values,objectId,false);return;
+    }
+    auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
+    auto generationRefs=GetSurfaceGenerationsForMesh(graph,meshText);
+    if(generationRefs.size()!=1||generationRefs.first()!=generationText){
+        ShowMessage(QStringLiteral("该表面网格对应多个或缺失历史代，请刷新目录后重试。"));return;
+    }
+    auto feature=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(GetTestFeature("surface-determination"));
+    if(!feature){ShowMessage(QStringLiteral("表面显示接口不可用。"));return;}
+    std::shared_ptr<const SurfaceGenerationSnapshot> snapshot;
+    try{snapshot=feature->GetSurfaceSnapshot(GetRef(generationText));}catch(...){}
+    if(!snapshot||GetRefText(snapshot->meshRevision)!=meshText
+        || GetRefText(snapshot->dataRevision)!=generationText){
+        ShowMessage(QStringLiteral("所选历史表面已不可读，请刷新目录后重试。"));return;
+    }
+    if(QMessageBox::question(this,QStringLiteral("删除历史表面"),
+        QStringLiteral("删除该历史表面整代并释放其占用？\n仅取消该表面自身的长期保留；外部 ROI/壁厚/对齐等依赖会阻止删除。"),
+        QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+
+    // 确认框嵌套事件循环后必须重核实际关系，不能沿用菜单携带字段。
+    page->Observe(false);
+    state=page->GetObservedState();
+    if(state.value("mesh").toString()==meshText
+        || state.value("activeGeneration").toString()==generationText){
+        ShowMessage(QStringLiteral("表面状态已变化，未删除结果。"));return;
+    }
+    graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
+    generationRefs=GetSurfaceGenerationsForMesh(graph,meshText);
+    if(generationRefs.size()!=1||generationRefs.first()!=generationText){
+        ShowMessage(QStringLiteral("表面历史关系已变化，未删除结果。"));return;
+    }
+    try{snapshot=feature->GetSurfaceSnapshot(GetRef(generationText));}catch(...){snapshot.reset();}
+    if(!snapshot||GetRefText(snapshot->meshRevision)!=meshText
+        || GetRefText(snapshot->dataRevision)!=generationText){
+        ShowMessage(QStringLiteral("所选历史表面已不可读，未删除结果。"));return;
+    }
+    const auto sourceText=GetRefText(snapshot->sourceRevision);
+    if(sourceText.isEmpty()){
+        ShowMessage(QStringLiteral("历史表面来源不可确认，未删除结果。"));return;
+    }
+    bool inSurfaceResults=false;
+    for(const auto value:state.value("surfaceResults").toArray()){
+        const auto item=value.toObject();
+        if(item.value("generation").toString()!=generationText)continue;
+        if(item.value("mesh").toString()!=meshText){
+            ShowMessage(QStringLiteral("表面网格与历史代不一致，未删除结果。"));return;
+        }
+        inSurfaceResults=true;break;
+    }
+    if(!inSurfaceResults){
+        ShowMessage(QStringLiteral("所选历史表面已变化，请刷新目录后重试。"));return;
+    }
+    QJsonObject revisionLifetime;
+    if(GetRuntime().workflow.getResultLifetime)revisionLifetime=GetRuntime().workflow.getResultLifetime(mesh);
+    if(!revisionLifetime.value("exists").toBool()){
+        ShowMessage(QStringLiteral("所选历史表面已不可用，请刷新目录后重试。"));return;
+    }
+    const auto lifetime=revisionLifetime.value("lifetime").toObject();
+    const auto owned=lifetime.value("owned").toArray();
+    if(revisionLifetime.value("lifetimePolicy").toInt(-1)
+            !=static_cast<int>(DataLifetimePolicy::ExplicitRetirement)
+        || revisionLifetime.value("scope").toString().isEmpty()
+        || lifetime.value("status").toInt(0)!=1){
+        ShowMessage(QStringLiteral("该结果不属于可整代删除的显式结果作用域，未删除。"));return;
+    }
+    QSet<QString> ownedSet;
+    bool hasMesh=false,hasGeneration=false;
+    for(const auto value:owned){
+        const auto ref=value.toString();
+        if(ref.isEmpty())continue;
+        ownedSet.insert(ref);
+        if(ref==meshText)hasMesh=true;
+        if(ref==generationText)hasGeneration=true;
+    }
+    if(!hasMesh||!hasGeneration){
+        ShowMessage(QStringLiteral("该表面作用域未完整包含目标代，未删除。"));return;
+    }
+    // 共享 scope：owned 里出现 active/其他 generation 或它们的 mesh 时，不得越权整删。
+    QSet<QString> generationNodes,meshNodes;
+    for(const auto value:graph.value("nodes").toArray()){
+        const auto node=value.toObject();
+        const auto ref=node.value("ref").toString();
+        if(node.value("type").toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+            generationNodes.insert(ref);
+        else if(node.value("type").toString()==QStringLiteral("org.mvvcvtk.surface-mesh"))
+            meshNodes.insert(ref);
+    }
+    QString sharedRef;
+    const auto activeGeneration=state.value("activeGeneration").toString();
+    for(const auto& ref:ownedSet){
+        if(ref==meshText||ref==generationText)continue;
+        if(!activeGeneration.isEmpty()&&ref==activeGeneration){sharedRef=ref;break;}
+        if(generationNodes.contains(ref)){sharedRef=ref;break;}
+        if(meshNodes.contains(ref)){
+            const auto refs=GetSurfaceGenerationsForMesh(graph,ref);
+            if(refs.size()!=1||refs.first()!=generationText){sharedRef=ref;break;}
+        }
+    }
+    QStringList blockers;
+    QSet<QString> blockerSet;
+    const auto addBlocker=[&](const QString& text){
+        if(text.isEmpty()||blockerSet.contains(text))return;
+        blockerSet.insert(text);blockers.append(text);
+    };
+    if(!sharedRef.isEmpty())
+        addBlocker(QStringLiteral("共享结果作用域包含其他表面代 %1").arg(sharedRef));
+    QHash<QString,QString> producers;
+    for(const auto value:graph.value("nodes").toArray()){
+        const auto node=value.toObject();
+        producers[node.value("ref").toString()]=node.value("producer").toString();
+    }
+    for(const auto& text:GetDeleteDependencyTexts(revisionLifetime,producers,QString(),generationText))
+        addBlocker(text);
+    // 目录父关系兜底：诊断未覆盖的派生修订仍按活节点阻止。
+    for(const auto value:graph.value("nodes").toArray()){
+        const auto node=value.toObject();
+        const auto ref=node.value("ref").toString();
+        if(ref.isEmpty()||ownedSet.contains(ref))continue;
+        for(const auto parent:node.value("parents").toArray()){
+            if(ownedSet.contains(parent.toString())){
+                addBlocker(QStringLiteral("%1 %2").arg(GetDeleteProducerLabel(node.value("producer").toString()),ref));
+                break;
+            }
+        }
+    }
+    // 只自动取消目标 scope 内的 retained；其它 scope/消费者保持阻止。
+    QStringList retainedRefs;
+    for(const auto value:revisionLifetime.value("bindings").toArray()){
+        const auto binding=value.toObject();
+        const auto name=binding.value("name").toString();
+        const auto target=binding.value("target").toString();
+        if(!name.startsWith(QStringLiteral("manual.retained."))||target.isEmpty())continue;
+        if(!ownedSet.contains(target))continue;
+        if(!retainedRefs.contains(target))retainedRefs.append(target);
+    }
+    const int surfaceStage=state.value("stage").toInt(-1);
+    if(page->GetHasPending()||(surfaceStage>=1&&surfaceStage<=6)||surfaceStage==11)
+        addBlocker(QStringLiteral("表面计算仍在进行，请先停止当前计算"));
+    if(!GetRuntime().workflow.unloadResult)
+        addBlocker(QStringLiteral("当前构建不能卸载数据图结果"));
+    if(!retainedRefs.isEmpty()&&!GetRuntime().workflow.setResultRetained)
+        addBlocker(QStringLiteral("当前构建不能取消长期保留"));
+    if(!blockers.isEmpty()){
+        std::cout<<"SURFACEDELETE stage=historical_blocked mesh="<<meshText.toStdString()
+                 <<" generation="<<generationText.toStdString()
+                 <<" blockers="<<blockers.join('|').toStdString()<<'\n';
+        ShowMessage(QStringLiteral("删除被以下依赖阻止：")+blockers.join(QStringLiteral("、")));
+        return;
+    }
+    // 显示身份必须可确认；unknown 不允许裸 retire。只有最后成功显示的确是 A 才 detach。
+    if(!m_surfaceDisplayedKnown){
+        ShowMessage(QStringLiteral("表面显示状态未确认，请先切换/刷新表面显示后重试。"));
+        return;
+    }
+    bool detachTarget=false;
+    if(m_surfaceDisplayedGeneration==generationText){
+        if(m_surfaceDisplayedSource!=sourceText||m_surfaceTrackingActive!=activeGeneration){
+            InvalidateSurfaceDisplayTracking(QStringLiteral("historical-source-mismatch"));
+            ShowMessage(QStringLiteral("表面显示来源已变化，请先重新确认显示后重试。"));
+            return;
+        }
+        detachTarget=true;
+    }
+    bool detached=false;
+    if(detachTarget){
+        QString error;
+        if(!ApplySurfaceDisplayedGeneration(QString(),activeGeneration,QStringLiteral("historical-detach"),&error)){
+            // detach 可能已回滚到 A；只做幂等恢复，不继续取消 retained/retire。
+            QString restoreError;
+            const bool restored=ApplySurfaceDisplayedGeneration(generationText,activeGeneration,
+                QStringLiteral("historical-detach-restore"),&restoreError);
+            std::cout<<"SURFACEDELETE stage=historical_detach_failed mesh="<<meshText.toStdString()
+                     <<" generation="<<generationText.toStdString()
+                     <<" restored="<<(restored?1:0)<<" message="<<error.toStdString()<<'\n';
+            ShowMessage(restored?QStringLiteral("无法解除该历史表面的显示占用，未删除结果。")
+                :QStringLiteral("无法解除显示占用，且恢复显示失败；结果未删除，请刷新后重试。"));
+            LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
+            QueueObserve();
+            return;
+        }
+        detached=true;
+    }
+    QStringList released;
+    const auto compensate=[this,page,meshText,generationText,revisionLifetime,detached,&released]
+        (const QString& reason){
+        auto nowState=page->GetObservedState();
+        const auto nowActive=nowState.value("activeGeneration").toString();
+        const auto graphNow=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
+        bool present=false;
+        for(const auto value:graphNow.value("nodes").toArray())
+            if(value.toObject().value("ref").toString()==meshText){present=true;break;}
+        QJsonObject revisionNow;
+        DataRevisionRef meshNow;
+        try{meshNow=GetRef(meshText);}catch(...){}
+        if(GetRuntime().workflow.getResultLifetime&&GetDataRevisionRefValid(meshNow))
+            revisionNow=GetRuntime().workflow.getResultLifetime(meshNow);
+        const bool stillExists=revisionNow.value("exists").toBool();
+        std::cout<<"SURFACEDELETE stage=historical_compensate mesh="<<meshText.toStdString()
+                 <<" generation="<<generationText.toStdString()<<" reason="<<reason.toStdString()
+                 <<" present="<<(present?1:0)<<" exists="<<(stillExists?1:0)
+                 <<" released="<<released.size()<<'\n';
+        if(!present||!stillExists){
+            // 已退役的作用域不复活；仅报告实际状态。
+            std::cout<<"SURFACEDELETE stage=historical_compensate skipped retired=1\n";
+            ShowMessage(reason+QStringLiteral("；结果已退役，未重建。"));
+            LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
+            QueueObserve();
+            return;
+        }
+        bool retentionRestored=true;
+        if(GetRuntime().workflow.setResultRetained)for(const auto& text:released){
+            DataRevisionRef ref;
+            try{ref=GetRef(text);}catch(...){retentionRestored=false;continue;}
+            const auto kept=GetRuntime().workflow.setResultRetained(ref,true);
+            std::cout<<"SURFACEDELETE stage=historical_restore_retention ref="<<text.toStdString()
+                     <<" status="<<static_cast<int>(kept.status)<<" message="<<kept.message<<'\n';
+            if(kept.status!=DataCommitStatus::Succeeded)retentionRestored=false;
+        }
+        bool displayRestored=!detached;
+        if(detached){
+            QString error;
+            displayRestored=ApplySurfaceDisplayedGeneration(generationText,nowActive,
+                QStringLiteral("historical-compensate"),&error);
+            std::cout<<"SURFACEDELETE stage=historical_restore_display mesh="<<meshText.toStdString()
+                     <<" generation="<<generationText.toStdString()
+                     <<" restored="<<(displayRestored?1:0)<<" message="<<error.toStdString()<<'\n';
+        }
+        if(retentionRestored&&displayRestored)
+            ShowMessage(reason+QStringLiteral("；已恢复目标保留与显示，结果未删除。"));
+        else
+            ShowMessage(reason+QStringLiteral("；补偿部分失败（保留=%1，显示=%2），请刷新目录后重试。")
+                .arg(retentionRestored?QStringLiteral("已恢复"):QStringLiteral("失败"))
+                .arg(displayRestored?QStringLiteral("已恢复"):QStringLiteral("失败")));
+        LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
+        QueueObserve();
+    };
+    for(const auto& text:retainedRefs){
+        DataRevisionRef ref;
+        try{ref=GetRef(text);}catch(...){
+            compensate(QStringLiteral("取消长期保留失败"));return;
+        }
+        const auto result=GetRuntime().workflow.setResultRetained(ref,false);
+        std::cout<<"SURFACEDELETE stage=historical_release_retention ref="<<text.toStdString()
+                 <<" status="<<static_cast<int>(result.status)<<" message="<<result.message<<'\n';
+        if(result.status!=DataCommitStatus::Succeeded){
+            compensate(result.message.empty()?QStringLiteral("取消长期保留失败，未删除结果。")
+                :QString::fromStdString(result.message));return;
+        }
+        released.append(text);
+    }
+    const auto unloaded=GetRuntime().workflow.unloadResult(mesh);
+    QStringList owners;
+    for(const auto& blocker:unloaded.blockers)
+        owners.append(GetDeleteBlockerText(QString::fromStdString(blocker.owner)));
+    std::cout<<"SURFACEDELETE stage=historical_unload mesh="<<meshText.toStdString()
+             <<" generation="<<generationText.toStdString()
+             <<" scope="<<revisionLifetime.value("scope").toString().toStdString()
+             <<" status="<<static_cast<int>(unloaded.status)
+             <<" message="<<unloaded.message<<" blockers="<<owners.join('|').toStdString()<<'\n';
+    if(unloaded.status!=DataCommitStatus::Succeeded){
+        const auto text=owners.isEmpty()
+            ?(unloaded.message.empty()?QStringLiteral("删除历史表面失败，请刷新目录后重试。")
+                :QString::fromStdString(unloaded.message))
+            :QStringLiteral("删除被以下依赖阻止：")+owners.join(QStringLiteral("、"));
+        compensate(text);return;
+    }
+    // 成功退役的 A 不得继续留在 known 显示身份中；若已 detach，记录的是 fallback。
+    if(m_surfaceDisplayedGeneration==generationText)
+        InvalidateSurfaceDisplayTracking(QStringLiteral("historical-retired"));
+    LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
+    QueueObserve();
 }
 void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& scopeText)
 {
@@ -2897,6 +3306,7 @@ void TestWindow::SendSurfacePreview()
             const int attached = static_cast<int>(feature->GetContourPreviewPlaneCount());
             if (attached > 0) {
                 GetRuntime().surfacePreviewDisplayed = true;
+                InvalidateSurfaceDisplayTracking(QStringLiteral("preview-visible"));
             }
             // 等待本次请求列出的轴全部挂接；已挂接的轴先显示，不阻塞 UI。
             const int expected = std::max(1, property("surfaceContourExpectedPlanes").toInt());
@@ -2939,6 +3349,7 @@ void TestWindow::SendSurfacePreview()
             if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")
                 || status == QStringLiteral("Failed"))
                 GetRuntime().surfacePreviewDisplayed = false;
+            InvalidateSurfaceDisplayTracking(QStringLiteral("preview-status"));
             if (GetRuntime().surfacePreviewStopping) return;
             if (!GetRuntime().surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
             if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
@@ -2978,6 +3389,7 @@ void TestWindow::ClearSurfacePreviewDisplay()
     // 正式计算在途时不发 ClearPreview（Host 会以 Busy 拒绝）；保留标记，正式终态回调再清。
     if (hadPreview && SurfaceFormalBusy()) return;
     GetRuntime().surfacePreviewDisplayed = false;
+    InvalidateSurfaceDisplayTracking(QStringLiteral("preview-cleared"));
     if (hadPreview)
         if (auto* surface = GetModule(QStringLiteral("Surface")))
             surface->SendAction(QStringLiteral("ClearPreview"), {});
@@ -8111,6 +8523,7 @@ bool TestWindow::StopSession()
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
     if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
+    InvalidateSurfaceDisplayTracking(QStringLiteral("session-stop"));
     { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
     { StopStageTiming timing("StopSession.PumpStop"); GetRuntime().pump.Stop(); }
     bool isReportsCancelled = false;
@@ -16081,16 +16494,10 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
     // L3-8：先切换产品显示代（3D/2D 同代），再改读取目标；显示不可用时给 reason 且不下发选择。
     auto feature=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(GetTestFeature("surface-determination"));
     if(!feature)return blocked(QStringLiteral("表面显示接口不可用"));
-    bool displayOk=false;
-    try {
-        displayOk=generation==active ? feature->SetDisplayedGeneration(DataRevisionRef{})
-                                     : feature->SetDisplayedGeneration(GetRef(generation));
-    } catch(const std::exception&) {
-        return blocked(QStringLiteral("所选表面 revision 不可读，不能切换显示"));
-    }
-    std::cout<<"SURFACE_DISPLAY_RESULT generation="<<generation.toStdString()
-             <<" ok="<<(displayOk?1:0)<<'\n';
-    if(!displayOk)return blocked(QStringLiteral("预览/计算在途或跨源，暂不能切换历史表面显示"));
+    QString displayError;
+    const bool displayOk=ApplySurfaceDisplayedGeneration(generation,active,
+        QStringLiteral("tree-selection"),&displayError);
+    if(!displayOk)return blocked(displayError);
     if(pageWidget){
         pageWidget->setProperty("surfaceHistoryBlockedReason",QString());
         pageWidget->setProperty("surfaceLastTreeId",nodeId);
@@ -16225,8 +16632,12 @@ void TestWindow::BuildRuntimePages()
             if(pageId==QStringLiteral("surface")){
                 QPointer<PrototypePage> surfacePage(prototype);
                 page->onStateChanged=[this,surfacePage](const QJsonObject& state){
-                    if(surfacePage)SyncSurfaceResultControls(this,surfacePage,state);
+                    if(surfacePage){
+                        SyncSurfaceDisplayTracking(state);
+                        SyncSurfaceResultControls(this,surfacePage,state);
+                    }
                 };
+                SyncSurfaceDisplayTracking(page->GetObservedState());
                 SyncSurfaceResultControls(this,prototype,page->GetObservedState());
             }
             m_pages->addWidget(prototype);
@@ -16372,6 +16783,8 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     };
     SessionRuntime* previous=m_activeRuntime;
     logViewDiagnostics("before",previous);
+    // 显示记录属于活动 runtime；切源后旧快照/旧显示身份不再可确认。
+    if(previous&&previous!=target)InvalidateSurfaceDisplayTracking(QStringLiteral("runtime-switch"));
     // 数据源切换是真实失效事件：离开的源上已绑定 ROI 输入/选择随源失效，
     // 不把旧源 ref 带回或让后续运算跨源误用；普通折叠/搜索不触发该清理。
     if(previous&&previous!=target){
