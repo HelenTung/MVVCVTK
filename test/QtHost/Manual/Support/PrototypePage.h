@@ -215,9 +215,11 @@ public:
     void SetRoiInputs(const QStringList& names, const QStringList& refs,
         const QString& primaryRef = QString());
     QStringList GetRoiInputRefs() const { return m_roiInputRefs; }
-    // 树端“生成 ROI…”预填表面选区：只写页面引用/档位，不读取网格内容。
+    // 树端“生成 ROI…”预填表面入口：只写页面引用/内部 family，不切档位、不读取网格内容。
     bool SetRoiSurfaceMesh(const QString& meshRef);
-    bool SetRoiCreationFamily(const QString& family);
+    bool SetRoiSurfaceEntry(const QString& family);
+    // 有草稿/运算/编辑在途时拒绝树端预填，避免静默提交或丢弃。
+    bool CanSetRoiSurfaceEntry(QString* reason) const;
     // ROI 草稿由场景树“草稿”节点保存/丢弃；页面不再保留页脚按钮。
     bool HasRoiDraft() const;
     void SaveRoiDraft();
@@ -592,6 +594,8 @@ private:
     void UpdateConditions();
     // ROI 创建模式分档：档位只过滤创建模式；编辑工具与通用操作按当前对象适用性显示。
     void ApplyRoiTier();
+    // 显式切换其它任务/模式时退出树端 surface 入口；保留已填 mesh/厚度/hint。
+    void ClearRoiSurfaceEntry();
     // 当前模式在新档位/新对象下不可见时，切到第一个可用模式，避免隐藏值继续驱动参数栏。
     bool NormalizeRoiModeSelections();
     bool RoiModeVisible(const QString& fieldId, const QString& value,

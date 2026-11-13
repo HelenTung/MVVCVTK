@@ -1068,20 +1068,25 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"ReleaseResult",target},{"UnloadResult",unloadPatch},
                 {"ActivateResult",QJsonObject{{"resultSet",ref}}}};
             if(surfaceMesh){
-                actions.append("CreateRoiFromSurface");
                 // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；不能从 mesh.parents 找 generation。
+                // 只有唯一 generation 才能把 mesh 与 generation 成对交给“生成 ROI”；多代/无代不加入口。
                 QString generation;
+                int generationCount=0;
                 for(const auto& candidate:graph["nodes"].toArray()){
                     const auto generationNode=candidate.toObject();
                     if(generationNode["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))
                         continue;
                     for(const auto& parent:generationNode["parents"].toArray())
                         if(parent.toString()==ref){
-                            generation=generationNode["ref"].toString();break;
+                            if(generation.isEmpty())generation=generationNode["ref"].toString();
+                            ++generationCount;
+                            break;
                         }
-                    if(!generation.isEmpty())break;
                 }
-                patches["CreateRoiFromSurface"]=QJsonObject{{"mesh",ref},{"generation",generation}};
+                if(generationCount==1){
+                    actions.append("CreateRoiFromSurface");
+                    patches["CreateRoiFromSurface"]=QJsonObject{{"mesh",ref},{"generation",generation}};
+                }
             }
             QJsonObject node{{"id","published:"+ref},{"title",title+" "+QString::number(++groupOrdinals[category])},
                 {"baseTitle",title},{"order",data["order"].toString()},
