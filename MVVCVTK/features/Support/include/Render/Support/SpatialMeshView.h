@@ -15,6 +15,7 @@
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkWeakPointer.h>
+#include <algorithm>
 #include <functional>
 #include <array>
 #include <atomic>
@@ -220,14 +221,25 @@ private:
     void ResetSnapshotState()
     {
         m_snapshotState=std::make_shared<SnapshotState>();
-        m_adoptedRevision=0;m_adoptCursor=0;m_needRequery=true;
+        m_adoptedRevision=0;m_adoptCursor=0;m_needRequery=true;m_displayStyleVersion=0;
         m_lastQueryCameraTime=0;m_lastQueryAspect=0;m_lastQueryCacheRevision=0;
     }
     bool RefreshImpl()
     {
         if(!m_cache||!m_renderer)return false;
         assert(std::this_thread::get_id()==m_ownerThread);
-        const bool changed=AdoptSnapshot();
+        auto* camera=m_renderer->GetActiveCamera();if(!camera)return false;
+        const auto cameraTime=camera->GetMTime();
+        const auto aspect=m_renderer->GetTiledAspectRatio();
+        const auto cacheRevision=m_cache->GetRevision();
+        // 未变化的失败显示不连续重提交；与旧的同步实现保持同一门控。
+        if(m_failedRefresh&&!m_dirty&&cameraTime==m_cameraTime&&aspect==m_aspect&&cacheRevision==m_cacheRevision)return false;
+        m_failedRefresh=false;
+        bool changed=AdoptSnapshot();
+        // 装饰版本变化后，旧快照的 complete 不再代表当前样式；保持未完成直到新样式被接纳。
+        if(m_progress.isComplete&&m_cache&&m_displayStyleVersion!=m_cache->GetStyleVersion()) {
+            m_progress.isComplete=false;m_needRequery=true;changed=true;
+        }
         MaybeStartQuery();
         return changed;
     }
@@ -264,7 +276,7 @@ private:
         m_progress=snapshot->progress;
         if(m_adoptCursor<snapshot->visible.size())m_progress.isComplete=false;
         m_section=snapshot->section;m_sectionTag=snapshot->sectionTag;
-        if(m_adoptCursor>=snapshot->visible.size())m_adoptedRevision=snapshot->revision;
+        if(m_adoptCursor>=snapshot->visible.size()){m_adoptedRevision=snapshot->revision;m_displayStyleVersion=snapshot->styleVersion;}
         if((!snapshot->progress.isComplete&&!snapshot->progress.hasFailure)||snapshot->hasDeferredReads) {
             m_needRequery=true;
             if(m_requestFrame)m_requestFrame();
@@ -305,8 +317,10 @@ private:
         state->inFlightToken.store(token,std::memory_order_release);
         const auto cache=m_cache;const auto queue=cache->GetQueue();
         const auto firstFace=m_firstFace;const auto endFace=m_endFace;
-        const auto admitted=queue->SubmitQuery([cache,state,lifetime,generation,model,firstFace,endFace,section,sectionTag](const ReadTaskQueue::Cancel& cancel){
-            RunQuery(cache,state,generation,model,firstFace,endFace,section,sectionTag,cancel);
+        // 视图当前挂接的页随查询一并交给 worker；装饰变化时按批次号复用这些几何，不重读源。
+        auto heldMeshes=m_current;auto heldVisible=m_visible;
+        const auto admitted=queue->SubmitQuery([cache,state,lifetime,generation,model,firstFace,endFace,section,sectionTag,heldMeshes=std::move(heldMeshes),heldVisible=std::move(heldVisible)](const ReadTaskQueue::Cancel& cancel){
+            RunQuery(cache,state,generation,model,firstFace,endFace,section,sectionTag,heldMeshes,heldVisible,cancel);
         },false);
         if(!admitted) {
             // 被拒：lifetime 在函数作用域结束析构并按 token 清标记；下一 tick 重试。
@@ -319,7 +333,8 @@ private:
         const std::shared_ptr<SnapshotState>& state,const std::uint64_t generation,
         const SpatialMeshSource::Planes& model,const std::uint64_t firstFace,
         const std::uint64_t endFace,const std::optional<std::array<double,4>>& section,
-        const std::uint64_t sectionTag,const ReadTaskQueue::Cancel& cancel)
+        const std::uint64_t sectionTag,const std::vector<vtkSmartPointer<vtkPolyData>>& heldMeshes,
+        const std::vector<std::uint64_t>& heldVisible,const ReadTaskQueue::Cancel& cancel)
     {
         try {
             if(cancel&&cancel())return;
@@ -366,9 +381,18 @@ private:
                 if(cancel&&cancel())return;
                 ++requests;
                 const SpatialMeshCache::Key key{snapshot->visible[i],firstFace,endFace};
+                // 视图持有的同批次页作为装饰变化时的几何来源；按批次号映射，不假定可见序列相同。
+                vtkSmartPointer<vtkPolyData> held;
+                if(!sectionTag&&heldMeshes.size()==heldVisible.size()) {
+                    const auto old=std::lower_bound(heldVisible.begin(),heldVisible.end(),key.batch);
+                    if(old!=heldVisible.end()&&*old==key.batch) {
+                        const auto oldIndex=static_cast<std::size_t>(old-heldVisible.begin());
+                        if(oldIndex<heldMeshes.size())held=heldMeshes[oldIndex];
+                    }
+                }
                 const auto read=sectionTag
                     ?cache->Get(key,sectionTag,*section,{})
-                    :cache->Get(key,{});
+                    :cache->Get(key,held);
                 // ready 后立即释放 Entry 票据；仅 pending 页保留。
                 snapshot->tickets[i]=read.mesh?std::shared_ptr<const void>{}:read.ticket;
                 if(!read.error.empty()){snapshot->progress.hasFailure=true;snapshot->progress.message=read.error;}
@@ -426,6 +450,8 @@ private:
     // worker 查询/快照：UI 只持共享引用；旧代不得覆盖新快照。
     std::shared_ptr<SnapshotState> m_snapshotState=std::make_shared<SnapshotState>();
     std::uint64_t m_adoptedRevision=0;
+    // 已完整挂接的快照所带装饰版本；与缓存当前版本不同则显示未完成。
+    std::uint64_t m_displayStyleVersion=0;
     std::size_t m_adoptCursor=0;
     std::uint64_t m_lastQueryCameraTime=0;
     double m_lastQueryAspect=0;
