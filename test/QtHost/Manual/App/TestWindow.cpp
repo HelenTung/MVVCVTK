@@ -1593,7 +1593,7 @@ void TestWindow::BuildSceneDock()
                 ShowMessage(QStringLiteral("该操作只支持当前数据源；请先切换到该数据集。"));
                 return;
             }
-            auto* surfacePage=GetModuleForRuntime(targetRuntime,"surface");
+            auto* surfacePage=GetModuleForRuntime(targetRuntime,"Surface");
             if(!surfacePage){
                 ShowMessage(QStringLiteral("当前构建未启用表面页。"));
                 return;
