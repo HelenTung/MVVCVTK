@@ -3972,7 +3972,7 @@ void CheckImportFooterGate()
         if(!dialog)return false;
         // QFileDialog 把 accept/reject 收窄为 protected；经 QDialog 公共槽调用仍走虚函数。
         static_cast<QDialog*>(dialog)->reject();
-        return true;
+        return !dialog->isVisible();
     },"SEC-216: cancel file dialog failed",5000);
     if(!edit->text().trimmed().isEmpty()||run->isEnabled())
         throw std::runtime_error("SEC-216: cancel must keep empty path disabled");
@@ -3981,9 +3981,11 @@ void CheckImportFooterGate()
     DrivePopupInteraction([&] { choose->click(); },[&]() -> bool {
         auto* dialog=FindVisibleFileDialog();
         if(!dialog)return false;
+        // 对话框首次可见时初始目录/过滤可能仍在填，过早 selectFile 会被覆盖；
+        // 未关闭就按轮询周期重试，直到 accept 真正生效。
         dialog->selectFile(rawPath);
         static_cast<QDialog*>(dialog)->accept();
-        return true;
+        return !dialog->isVisible();
     },"SEC-216: browse select file failed",5000);
     if(!samePath(edit->text(),rawPath))
         throw std::runtime_error("SEC-216: browse fill path mismatch: "+edit->text().toStdString());
