@@ -185,9 +185,16 @@ inline bool GetGridGeometryValid(
             geometry.direction.begin(), geometry.direction.end(), isFinite);
 }
 
+namespace DataInternal {
+struct ImageScalarStorageImpl;
+struct SurfaceMeshPayloadImpl;
+class ImageGridPayloadFactory;
+}
+
 // 已冻结且保持对齐的标量存储；共享外部字节输入仍复制隔离。
 // 标准容器访问语法只暴露只读字节，底层 owner 一直存活到最后一个读者释放。
 class ImageScalarStorage final {
+    friend class DataInternal::ImageGridPayloadFactory;
 public:
     const std::uint8_t* data() const noexcept { return static_cast<const std::uint8_t*>(m_data); }
     std::size_t size() const noexcept { return m_size; }
@@ -201,22 +208,22 @@ public:
 private:
     friend class ImageGrid3DPayload;
     friend class VtkDataBridge;
+    // Kept inline so data-only consumers that compile a subset of the core
+    // still construct frozen storage; the source-only impl is created lazily
+    // by the bridge that owns the verified-range cache.
     ImageScalarStorage(std::shared_ptr<const void> owner, void* data, std::size_t size)
         : m_owner(std::move(owner)), m_data(data), m_size(size) {}
     std::shared_ptr<const void> m_owner;
     void* m_data = nullptr;
     std::size_t m_size = 0;
-    // 仅由 bridge 从实际标量计算并在发布前写入；外部声明范围不能成为缓存凭据。
-    // 同一冻结字节可被重新解释，复用时必须同时匹配类型与组件布局。
-    struct ScalarRange final {
-        ImageValueType valueType;
-        std::vector<std::array<double, 2>> components;
-    };
-    std::optional<ScalarRange> m_verifiedRange;
+    // Phase 1 pimpl: cache state lives in the source-only implementation;
+    // the public class carries no mutex/cache members.
+    mutable std::shared_ptr<DataInternal::ImageScalarStorageImpl> m_impl;
 };
 using ImageScalarBytes = std::shared_ptr<const ImageScalarStorage>;
 
 class ImageGrid3DPayload final : public IDataPayload {
+    friend class DataInternal::ImageGridPayloadFactory;
 public:
     ImageGrid3DPayload(
         GridGeometry3D geometry,
@@ -265,7 +272,8 @@ public:
         return { m_values, m_validityMask };
     }
     // 只接受独占字节的移交；外部 shared 输入仍使用复制构造路径。
-    // B2 Phase 1 deprecated; removal in B4.
+    // B2 Phase 1 deprecated boundary; removal in B4. Inline so data-only
+    // consumers that compile a subset of the core keep the frozen boundary.
     std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
         std::vector<std::uint8_t>&& validityMask) const
     {
@@ -276,7 +284,7 @@ public:
             std::move(mask), m_scalarRange, m_metadata, SnapshotUse{}));
     }
     // 接收生产者独占的 float 输出；移交后不得保留任何可写别名。
-    // B2 Phase 1 deprecated; removal in B4.
+    // B2 Phase 1 deprecated boundary; removal in B4.
     std::shared_ptr<const ImageGrid3DPayload> CreateFloatSnapshot(
         std::unique_ptr<std::vector<float>> values,
         std::array<double, 2> scalarRange, ImageMetadata metadata) const
@@ -295,7 +303,7 @@ public:
     {
         return m_scalarRange;
     }
-    // B2 Phase 1 deprecated; removal in B4.
+    // B2 Phase 1 deprecated boundary; removal in B4.
     std::shared_ptr<const ImageGrid3DPayload> CreateGeometrySnapshot(
         GridGeometry3D geometry) const
     {
@@ -315,7 +323,7 @@ public:
             return {};
         }
     }
-    // B2 Phase 1 deprecated; removal in B4.
+    // B2 Phase 1 deprecated boundary; removal in B4.
     std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
         DataBytes validityMask) const
     {
@@ -787,16 +795,22 @@ class SurfaceMeshPayload final : public IDataPayload {
     struct MeshData final {
         MeshData(MeshReadArray<double> points,MeshReadArray<std::uint64_t> faces,
             std::vector<MeshField> pointData,std::vector<MeshField> cellData)
-            : vertices(std::move(points)),triangles(std::move(faces)),
-              pointAttributes(std::move(pointData)),cellAttributes(std::move(cellData)) {}
+            : vertices(std::move(points)), triangles(std::move(faces))
+            , pointAttributes(std::move(pointData)), cellAttributes(std::move(cellData)) {}
+        static std::shared_ptr<const MeshData> Create(
+            MeshReadArray<double> points,MeshReadArray<std::uint64_t> faces,
+            std::vector<MeshField> pointData,std::vector<MeshField> cellData)
+        {
+            return std::make_shared<const MeshData>(std::move(points), std::move(faces),
+                std::move(pointData), std::move(cellData));
+        }
         MeshReadArray<double> vertices;
         MeshReadArray<std::uint64_t> triangles;
         std::vector<MeshField> pointAttributes;
         std::vector<MeshField> cellAttributes;
-        // 索引只由不可变网格载荷拥有；任务借用拓扑时另外持有该载荷快照。
-        mutable std::mutex roiIndexMutex;
-        mutable std::array<double,16> roiIndexTransform{};
-        mutable std::shared_ptr<const RoiMeshIndex> roiIndex;
+        // Phase 1 pimpl: mutable ROI index state is not a public member. The
+        // source-only impl is created lazily by the ROI index owner.
+        mutable std::shared_ptr<DataInternal::SurfaceMeshPayloadImpl> impl;
     };
 public:
     SurfaceMeshPayload(MeshReadArray<double> vertices,MeshReadArray<std::uint64_t> triangles,
@@ -809,7 +823,7 @@ public:
         std::vector<MeshAttribute> pointAttributes = {},
         std::string coordinateFrame = "RAS",
         std::vector<MeshAttribute> cellAttributes = {})
-        : m_mesh(std::make_shared<const MeshData>(
+        : m_mesh(MeshData::Create(
             MeshReadArray<double>(std::move(vertices)), MeshReadArray<std::uint64_t>(std::move(triangles)),
             GetFields(std::move(pointAttributes)),GetFields(std::move(cellAttributes))))
         , m_coordinateFrame(std::move(coordinateFrame))
@@ -852,7 +866,7 @@ private:
     struct ReadUse final {std::function<bool()> cancelled;};
     SurfaceMeshPayload(MeshReadArray<double> points,MeshReadArray<std::uint64_t> faces,
         std::vector<MeshField> pointData,std::string frame,std::vector<MeshField> cellData,ReadUse use)
-        :m_mesh(std::make_shared<const MeshData>(std::move(points),std::move(faces),std::move(pointData),std::move(cellData))),
+        :m_mesh(MeshData::Create(std::move(points),std::move(faces),std::move(pointData),std::move(cellData))),
          m_coordinateFrame(std::move(frame)),m_isValid(GetMeshValid(use.cancelled)){}
     static std::vector<MeshField> GetFields(std::vector<MeshAttribute> input) {
         std::vector<MeshField> fields;fields.reserve(input.size());

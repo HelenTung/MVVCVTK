@@ -1,6 +1,10 @@
 #include "InteractionRouter.h"
 
+#include "Interaction/Internal/InteractionRoutingTypes.h"
+
 namespace {
+
+using InteractionInternal::RouterInteractionResult;
 
 class DispatchGuard final
 {
@@ -43,25 +47,26 @@ bool GetIsPointerPress(InteractionEventKind eventKind) noexcept
         || eventKind == InteractionEventKind::MiddlePress;
 }
 
-InteractionResult GetReentrantFailure() noexcept
+RouterInteractionResult GetReentrantFailure() noexcept
 {
     return {
         true,
         true,
         false,
-        InteractionFailureReason::StateRejected };
+        InteractionInternal::InteractionFailureReason::StateRejected };
 }
 
 void MergeResult(
-    InteractionResult& aggregate,
-    const InteractionResult& result) noexcept
+    RouterInteractionResult& aggregate,
+    const RouterInteractionResult& result) noexcept
 {
     aggregate.isHandled = aggregate.isHandled || result.isHandled;
     aggregate.isPropagationStopped =
         aggregate.isPropagationStopped || result.isPropagationStopped;
     if (!result.isSucceeded) {
         aggregate.isSucceeded = false;
-        if (aggregate.failureReason == InteractionFailureReason::None) {
+        if (aggregate.failureReason
+                == InteractionInternal::InteractionFailureReason::None) {
             aggregate.failureReason = result.failureReason;
         }
     }
@@ -98,7 +103,7 @@ InteractionResult InteractionRouter::CancelCapture(
     const InteractionEvent& eve)
 {
     if (m_dispatchDepth != 0) {
-        return GetReentrantFailure();
+        return InteractionInternal::ToPublicResult(GetReentrantFailure());
     }
     if (!m_capture || m_capture->GetKey() != key) {
         return {};
@@ -107,32 +112,33 @@ InteractionResult InteractionRouter::CancelCapture(
     DispatchGuard guard(m_dispatchDepth);
     auto cancel = eve;
     cancel.eventKind = InteractionEventKind::Cancel;
-    const auto result = m_capture->Send(cancel);
+    auto result = InteractionInternal::ToRouterResult(m_capture->Send(cancel));
     if (result.isSucceeded) {
         m_capture.reset();
         m_captureHandler = nullptr;
     }
-    return result;
+    return InteractionInternal::ToPublicResult(result);
 }
 
 InteractionResult InteractionRouter::SendCancel(const InteractionEvent& eve)
 {
     if (m_dispatchDepth != 0) {
-        return GetReentrantFailure();
+        return InteractionInternal::ToPublicResult(GetReentrantFailure());
     }
 
     DispatchGuard guard(m_dispatchDepth);
     auto cancel = eve;
     cancel.eventKind = InteractionEventKind::Cancel;
-    InteractionResult aggregate;
+    RouterInteractionResult aggregate;
 
     IInteractionHandler* capturedHandler = nullptr;
     if (m_capture) {
         capturedHandler = m_captureHandler;
-        const auto captured = m_capture->Send(cancel);
+        const auto captured = InteractionInternal::ToRouterResult(
+            m_capture->Send(cancel));
         MergeResult(aggregate, captured);
         if (!captured.isSucceeded) {
-            return aggregate;
+            return InteractionInternal::ToPublicResult(aggregate);
         }
         m_capture.reset();
         m_captureHandler = nullptr;
@@ -141,35 +147,42 @@ InteractionResult InteractionRouter::SendCancel(const InteractionEvent& eve)
     for (const auto& handler : m_handlers) {
         if (!handler || handler.get() == capturedHandler) continue;
         const auto routed = handler->Route(cancel);
-        MergeResult(aggregate, routed.result);
+        MergeResult(aggregate,
+            InteractionInternal::ToRouterResult(routed.result));
     }
-    return aggregate;
+    return InteractionInternal::ToPublicResult(aggregate);
 }
 
 InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
     RouterDispatchMode mode)
 {
     if (m_dispatchDepth != 0) {
-        return GetReentrantFailure();
+        return InteractionInternal::ToPublicResult(GetReentrantFailure());
     }
     DispatchGuard guard(m_dispatchDepth);
 
+    // Timer/ViewInteraction/Exit are router-internal kinds; they never own or
+    // feed a pointer capture. Real input kinds stay on the public event enum in
+    // Phase 1 and are classified as nullopt here.
+    const bool isInputEvent =
+        !InteractionInternal::GetRouterEventKind(eve.eventKind).has_value();
     if(m_capture&&!m_capture->GetIsActive()){m_capture.reset();m_captureHandler=nullptr;}
-    if(m_capture&&GetIsPointerPress(eve.eventKind))return {true,true,true};
-    if (m_capture && (GetIsPointerEvent(eve.eventKind)||m_capture->GetReleaseKind()==InteractionEventKind::None
+    if(isInputEvent&&m_capture&&GetIsPointerPress(eve.eventKind))return {true,true,true};
+    if (isInputEvent && m_capture && (GetIsPointerEvent(eve.eventKind)||m_capture->GetReleaseKind()==InteractionEventKind::None
         &&(eve.eventKind==InteractionEventKind::WheelForward||eve.eventKind==InteractionEventKind::WheelBackward))) {
         const auto releaseKind = m_capture->GetReleaseKind();
-        const auto result = m_capture->Send(eve);
+        const auto result = InteractionInternal::ToRouterResult(
+            m_capture->Send(eve));
         if (!m_capture->GetIsActive() || ((eve.eventKind == releaseKind||releaseKind==InteractionEventKind::None&&eve.phase==InputPhase::End) && result.isSucceeded && m_capture->GetCompletesOnRelease())) {
             m_capture.reset();
             m_captureHandler = nullptr;
         }
-        return result;
+        return InteractionInternal::ToPublicResult(result);
     }
 
     // FirstMatch 的“命中”由 isHandled 决定并立即停止；Broadcast 始终遍历完整列表。
     // 两种模式都 OR 聚合传播停止状态，因此任一路径提出的停止请求都会保留到调用方。
-    InteractionResult aggregated;
+    RouterInteractionResult aggregated;
 
     for (const auto& handler : m_handlers) {
         if (!handler) {
@@ -177,7 +190,7 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
         }
 
         auto routed = handler->Route(eve);
-        const InteractionResult& result = routed.result;
+        const auto result = InteractionInternal::ToRouterResult(routed.result);
 
         // 传播停止状态做 OR 聚合，与 FirstMatch 的 isHandled 截断条件相互独立。
         if (result.isPropagationStopped) {
@@ -186,7 +199,7 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
         if (!result.isSucceeded) {
             aggregated.isSucceeded = false;
             if (aggregated.failureReason
-                    == InteractionFailureReason::None) {
+                    == InteractionInternal::InteractionFailureReason::None) {
                 aggregated.failureReason = result.failureReason;
             }
         }
@@ -198,7 +211,7 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
                 m_capture = std::move(routed.capture);
                 m_captureHandler = handler.get();
             }
-            return aggregated;  // 找到第一个消费者，提前退出
+            return InteractionInternal::ToPublicResult(aggregated);
         }
 
         if (result.isHandled) {
@@ -206,7 +219,7 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
         }
     }
 
-    return aggregated;
+    return InteractionInternal::ToPublicResult(aggregated);
 }
 
 InteractionResult InteractionRouter::CancelCurrentCapture(const InteractionEvent& event) {

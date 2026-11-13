@@ -1,13 +1,95 @@
 #include "Render/Support/BaseVisualStrategy.h"
 
 #include "Data/ImageProcessor.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Render/Support/RenderFrameLifetime.h"
 
 #include <vtkMatrix4x4.h>
 #include <vtkProp3D.h>
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
+
+namespace {
+// Source-only D-05 adapter: one port per binding, fed by the renderer's frame
+// lifetime. The legacy queueFrameCompletion hook and the internal
+// EffectInternal entry share this same queue. BeginRetire only stops accepting
+// new uses; uses already accepted before the fence are still closed by the
+// fence callback, which also releases their resources.
+class FrameLifetimeCompletionPort final
+    : public RenderInternal::FrameCompletionPort
+{
+public:
+    FrameLifetimeCompletionPort(
+        std::weak_ptr<RenderFrameLifetime> frames,
+        std::shared_ptr<std::atomic<bool>> isCandidate) noexcept
+        : m_frames(std::move(frames))
+        , m_isCandidate(std::move(isCandidate))
+    {
+    }
+
+    bool Queue(std::function<void(RenderInternal::FrameOutcome)> callback) override
+    {
+        if (!callback || m_isRetired.load(std::memory_order_relaxed)) return false;
+        const auto frames = m_frames.lock();
+        if (!frames) return false;
+        const bool isCandidate = m_isCandidate
+            && m_isCandidate->load(std::memory_order_relaxed);
+        try {
+            return frames->QueueCompletion(
+                [callback = std::move(callback), isCandidate](RenderFrameOutcome outcome) {
+                    RenderInternal::FrameOutcome internal;
+                    internal.frameId = outcome.frameId;
+                    internal.isSucceeded = outcome.isSucceeded;
+                    // Candidate/back-buffer validation reports isPresented=false
+                    // even when the window swapped this frame.
+                    internal.isPresented = !isCandidate && outcome.isPresented;
+                    callback(std::move(internal));
+                });
+        }
+        catch (...) {
+            return false;
+        }
+    }
+
+    void BeginRetire() noexcept override
+    {
+        m_isRetired.store(true, std::memory_order_relaxed);
+    }
+
+private:
+    std::weak_ptr<RenderFrameLifetime> m_frames;
+    std::shared_ptr<std::atomic<bool>> m_isCandidate;
+    std::atomic<bool> m_isRetired{ false };
+};
+
+RenderEffectStatus GetPublicStatus(
+    const RenderInternal::EffectStatus status) noexcept
+{
+    switch (status) {
+    case RenderInternal::EffectStatus::Idle: return RenderEffectStatus::Idle;
+    case RenderInternal::EffectStatus::Staged: return RenderEffectStatus::Staged;
+    case RenderInternal::EffectStatus::Ready: return RenderEffectStatus::Ready;
+    case RenderInternal::EffectStatus::Failed: return RenderEffectStatus::Failed;
+    case RenderInternal::EffectStatus::Committed: return RenderEffectStatus::Committed;
+    }
+    return RenderEffectStatus::Idle;
+}
+
+RenderEffectState ToPublicState(const RenderInternal::EffectState& internal)
+{
+    RenderEffectState state;
+    state.status = GetPublicStatus(internal.status);
+    state.failureReason = internal.failureReason;
+    state.stagedRevision = internal.stagedRevision;
+    state.activeRevision = internal.activeRevision;
+    state.message = internal.message;
+    state.renderedRevision = internal.renderedRevision;
+    state.isRenderPending = internal.isRenderPending;
+    return state;
+}
+} // namespace
 
 void BaseVisualStrategy::AttachProp(
     vtkSmartPointer<vtkProp> prop)
@@ -32,31 +114,61 @@ bool BaseVisualStrategy::CreateRenderBinding()
     if (!effect || !m_effectRenderer) return false;
     auto target = GetRenderEffectTarget();
     target.inputStamp = m_renderInputStamp;
-    const std::weak_ptr<RenderFrameLifetime> frameLifetime=m_frameLifetime;
-    target.queueFrameCompletion=[frameLifetime](std::function<void(RenderFrameOutcome)> callback) {
-        const auto frames=frameLifetime.lock();return frames&&frames->QueueCompletion(std::move(callback));
-    };
+    auto isCandidate = std::make_shared<std::atomic<bool>>(
+        m_bindingUse == RenderBindingUse::Candidate);
+    auto completion = std::make_shared<FrameLifetimeCompletionPort>(
+        m_frameLifetime, isCandidate);
+    // Both the legacy public hook and the internal port consume the same
+    // adapter, so a legacy effect and a migrated effect observe one queue.
+    target.queueFrameCompletion =
+        [completion](std::function<void(RenderFrameOutcome)> callback) {
+            if (!callback) return false;
+            return completion->Queue(
+                [callback = std::move(callback)](
+                    RenderInternal::FrameOutcome outcome) {
+                    callback(RenderFrameOutcome{
+                        outcome.frameId, outcome.isSucceeded, outcome.isPresented });
+                });
+        };
     if (target.targetKind == RenderTargetKind::Unknown
         || !target.mapper || !target.shaderProperty) {
+        completion->BeginRetire();
         return false;
     }
-    auto binding = effect->BuildEffectBinding(
-        target, m_bindingUse);
+    std::shared_ptr<RenderEffectBinding> binding;
+    if (auto* internal = RenderInternal::GetEffectInternal(*effect)) {
+        binding = internal->BuildEffectBindingInternal(
+            target, m_bindingUse, completion);
+    }
+    else {
+        binding = effect->BuildEffectBinding(target, m_bindingUse);
+    }
     if (!binding
         || !binding->SetRenderInput(m_renderInputStamp)
         || !binding->SetLocalToInput(target.localToInput)) {
+        completion->BeginRetire();
         return false;
     }
     SetEffectBinding(binding.get());
     m_renderBinding = std::move(binding);
+    m_completion = std::move(completion);
+    m_completionIsCandidate = std::move(isCandidate);
     return true;
 }
 
 void BaseVisualStrategy::ClearRenderBinding()
 {
     if (m_renderBinding) {
+        // This is binding teardown, not the normal per-frame OnRenderStop. The
+        // final frame use may still be admitted here; retire afterwards so the
+        // renderer fence remains the only owner that closes accepted uses.
         (void)m_renderBinding->OnRenderStop();
     }
+    if (m_completion) {
+        m_completion->BeginRetire();
+        m_completion.reset();
+    }
+    m_completionIsCandidate.reset();
     SetEffectBinding(nullptr);
     m_renderBinding.reset();
 }
@@ -174,6 +286,12 @@ bool BaseVisualStrategy::SetRenderEffectUse(
         return false;
     }
     m_bindingUse = bindingUse;
+    // Keep the completion policy in step with late Current/Candidate switches.
+    if (m_completionIsCandidate) {
+        m_completionIsCandidate->store(
+            bindingUse == RenderBindingUse::Candidate,
+            std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -186,6 +304,12 @@ RenderEffectState
 BaseVisualStrategy::GetRenderEffectState() const
 {
     if (m_renderBinding) {
+        // D-05: migrated bindings expose the source-only EffectState; the
+        // public RenderEffectState stays a Phase 1 projection of that value.
+        if (auto* provider =
+                RenderInternal::GetEffectStateProvider(*m_renderBinding)) {
+            return ToPublicState(provider->GetEffectStateInternal());
+        }
         return m_renderBinding->GetEffectState();
     }
     RenderEffectState state;

@@ -4,8 +4,10 @@
 
 #include "App/Services/FeatureViewService.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Interaction/CropBridge.h"
 
 #include <vtkDataArray.h>
@@ -158,6 +160,8 @@ private:
     std::shared_ptr<Document> m_current;
     std::weak_ptr<Document> m_inputDocument;
     HostFeatureContext m_context;
+    // D-14 dispatch-boundary lease capability shared by managed documents.
+    FeatureInternal::ViewLeasePort* m_leasePort = nullptr;
     CropHostFeature* m_owner=nullptr;
     std::shared_ptr<const std::thread::id> m_ownerThread;
     bool m_isAttached=false;
@@ -349,6 +353,9 @@ private:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<TrustedDataPort> m_data;
     std::shared_ptr<FeatureHostControl> m_host;
+    // D-14: attach-scoped source-only lease capability; null hosts keep the
+    // Phase 1 public lease fallback.
+    FeatureInternal::ViewLeasePort* m_leasePort = nullptr;
     CropHostState m_dataState;
     std::shared_ptr<const VtkPreparedDataView> m_resultPrepared;
     FeatureOperationState m_operation;
@@ -414,6 +421,7 @@ bool CropHostFeature::Impl::Document::AttachHost(
     m_views = context.views;
     m_data = context.data;
     m_host = context.host;
+    m_leasePort = FeatureInternal::GetViewLeasePort(context);
     m_bridge->SetWorkAvailable(
         [weakHost = std::weak_ptr<FeatureHostControl>(context.host)] {
             if (const auto host = weakHost.lock())
@@ -493,6 +501,7 @@ bool CropHostFeature::Impl::Document::DetachHost()
     m_activeViewIds.clear();
     m_dataState = {};m_resultPrepared.reset();
     m_isAttached = false;
+    m_leasePort = nullptr;
     ClearBorrowed();
     return true;
 }
@@ -634,6 +643,9 @@ bool CropHostFeature::Impl::Document::StartCrop(
     request.interactor = referenceView->interactor;
     request.renderer = referenceView->renderer;
     request.lease = referenceView->lease;
+    request.internalLease = m_leasePort
+        ? m_leasePort->GetLease(referenceView->view.id)
+        : std::weak_ptr<const HostInternal::FeatureViewLease>{};
     request.referenceService = referencePort;
     std::vector<std::string> activeViewIds;
     activeViewIds.reserve(targetViews.size() + 1);
@@ -643,7 +655,9 @@ bool CropHostFeature::Impl::Document::StartCrop(
             request.targetServices.push_back(port);
             const auto inputView=m_views->GetInputView({view.id});
             request.geometryTargets.push_back({view.role,port,m_views->GetOverlayPort(view.id),view.id,
-                inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{}});
+                inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{},
+                m_leasePort&&inputView ? m_leasePort->GetLease(view.id)
+                    : std::weak_ptr<const HostInternal::FeatureViewLease>{}});
             if (!view.id.empty()
                 && std::find(
                     activeViewIds.begin(),
@@ -795,7 +809,15 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
     const auto outputEntity = m_data->CreateDataEntityId();
     const DataRevisionRef recipeRef{recipeEntity,1};
     const DataRevisionRef outputRef{ outputEntity, 1 };
-    auto prepared = m_data->SetPreparedDataView(outputRef, std::move(candidate.preparedView));
+    auto internalView = DataInternal::ToInternal(std::move(candidate.preparedView));
+    auto* preparedPort = m_data
+        ? FeatureInternal::GetPreparedDataViewPort(*m_data) : nullptr;
+    auto internalPrepared = preparedPort
+        ? preparedPort->SetPreparedDataView(outputRef, std::move(internalView))
+        : DataInternal::ToInternal(m_data
+            ? m_data->SetPreparedDataView(outputRef, DataInternal::ToPublic(internalView))
+            : nullptr);
+    auto prepared = DataInternal::ToPublic(internalPrepared);
     if (!prepared) {
         result.failureReason = CropFailure::BadInput;
         result.message = "Crop prepared view registration failed.";
@@ -2222,6 +2244,7 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
     if(m_isAttached)return m_context.views==context.views&&m_context.data==context.data&&m_context.host==context.host;
     auto document=std::make_shared<Document>();if(!document->AttachHost(owner,context))return false;
     m_documents.push_back(document);m_current=std::move(document);m_context=context;m_owner=&owner;m_isAttached=true;m_isStopping=false;
+    m_leasePort=FeatureInternal::GetViewLeasePort(context);
     HostInputBinding binding;binding.featureId=std::string(kFeatureId);
     binding.targetViews.viewRoles={HostRenderViewRole::Primary3D,HostRenderViewRole::Composite3D,HostRenderViewRole::TopDownSlice,HostRenderViewRole::FrontBackSlice,HostRenderViewRole::LeftRightSlice,HostRenderViewRole::Auxiliary};
     InteractionActionInfo widget;widget.actionId="crop.widget.edit";widget.ownerId=binding.featureId;
@@ -2282,7 +2305,7 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         ActionContext c;c.viewId=event.viewId;c.area=event.area;const auto result=trigger(id,c);
         return InteractionResult{true,true,result.status==ActionTriggerStatus::Completed||result.status==ActionTriggerStatus::Accepted,result.status==ActionTriggerStatus::Failed?InteractionFailureReason::StateRejected:InteractionFailureReason::None};
     };
-    if(!context.host->AttachInput(std::move(binding))){(void)m_current->DetachHost();m_documents.clear();m_current.reset();m_context={};m_owner=nullptr;m_isAttached=false;return false;}
+    if(!context.host->AttachInput(std::move(binding))){(void)m_current->DetachHost();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;return false;}
     return true;
 }
 bool CropHostFeature::Impl::DetachHost() {
@@ -2295,7 +2318,7 @@ bool CropHostFeature::Impl::DetachHost() {
     bool complete=true;for(const auto& document:documents){document->m_allowInputRestore=true;complete=document->DetachHost()&&complete;}
     if(!complete)return false;
     if(m_context.host&&!m_context.host->DetachInput(kFeatureId))return false;
-    m_inputDocument.reset();m_documents.clear();m_current.reset();m_context={};m_owner=nullptr;m_isAttached=false;return true;
+    m_inputDocument.reset();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;return true;
 }
 bool CropHostFeature::Impl::OnHostTick() {
     if(!GetOwnerReady()||!m_isAttached)return false;
@@ -2481,6 +2504,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
     const auto& target=*request.target;const auto reference=m_context.views->GetInputView(target.referenceView);
     if(!reference||!next->GetTargetsValid(target.targetViews))return reject(CropFailure::PreviewNotReady);
     CropViewRequest view;view.interactor=reference->interactor;view.renderer=reference->renderer;view.lease=reference->lease;
+    view.internalLease=m_leasePort?m_leasePort->GetLease(reference->view.id):std::weak_ptr<const HostInternal::FeatureViewLease>{};
     view.referenceService=m_context.views->GetFeaturePort(reference->view.id);view.isCandidateOnly=true;
     std::vector<std::string> ids;
     for(const auto& item:m_context.views->GetViews(target.targetViews)) {
@@ -2488,7 +2512,9 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
         view.targetServices.push_back(port);ids.push_back(item.id);
         const auto inputView=m_context.views->GetInputView({item.id});
         view.geometryTargets.push_back({item.role,port,m_context.views->GetOverlayPort(item.id),item.id,
-            inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{}});
+            inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{},
+            m_leasePort&&inputView ? m_leasePort->GetLease(item.id)
+                : std::weak_ptr<const HostInternal::FeatureViewLease>{}});
     }
     if(!view.referenceService||view.targetServices.empty())return reject(CropFailure::PreviewNotReady);
     if(std::find(ids.begin(),ids.end(),reference->view.id)==ids.end())ids.push_back(reference->view.id);

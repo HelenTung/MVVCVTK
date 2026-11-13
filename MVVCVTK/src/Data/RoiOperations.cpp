@@ -2,6 +2,8 @@
 #include "Support/RoiOperationDiagnostics.h"
 #include "Support/RoiGridRoundTrip.h"
 #include "Data/RoiService.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/SurfaceMeshPayloadImpl.h"
 #include "Geometry/RoiEvaluator.h"
 
 #include <algorithm>
@@ -30,6 +32,30 @@
 #include <atomic>
 #include <thread>
 #include <numeric>
+
+RoiPreparedCandidate::~RoiPreparedCandidate() = default;
+RoiPreparedCandidate::RoiPreparedCandidate() = default;
+
+std::shared_ptr<RoiPreparedCandidate> RoiPreparedCandidateFactory::Create(
+    std::shared_ptr<const RoiPreparedPayload> payload)
+{
+    if (!payload) return {};
+    try {
+        auto candidate =
+            std::shared_ptr<RoiPreparedCandidate>(new RoiPreparedCandidate());
+        candidate->m_payload = std::move(payload);
+        return candidate;
+    }
+    catch (...) {
+        return {};
+    }
+}
+
+std::shared_ptr<const RoiPreparedPayload>
+RoiPreparedCandidateFactory::GetPayload(const RoiPreparedCandidate& candidate)
+{
+    return candidate.m_payload;
+}
 
 namespace {
 // 邻域及形态学中间 halo 可越过 int 端点；只有最终域内载荷才收窄。
@@ -3253,10 +3279,20 @@ public:
     static std::shared_ptr<const RoiMeshIndex> Get(const DataSnapshot& data,const RoiMeshParams& params,const RoiOperationRequest& request){
         const auto& mesh=dynamic_cast<const SurfaceMeshPayload&>(*data->payload);
         const auto& owner=*mesh.m_mesh;
-        {const std::lock_guard<std::mutex> lock(owner.roiIndexMutex);
-            if(owner.roiIndex && owner.roiIndexTransform==params.meshToSource)return owner.roiIndex;}
+        if(!owner.impl){
+            // Source-only cache state is created on first use so data-only
+            // consumers can construct MeshData without an implementation TU.
+            static std::mutex createMutex;
+            const std::lock_guard<std::mutex> lock(createMutex);
+            if(!owner.impl)owner.impl=std::make_shared<DataInternal::SurfaceMeshPayloadImpl>();
+        }
+        auto& state=*owner.impl;
+        {const std::lock_guard<std::mutex> lock(state.roiIndexMutex);
+            if(state.roiIndex && state.roiIndexTransform==params.meshToSource)
+                return std::static_pointer_cast<const RoiMeshIndex>(state.roiIndex);}
         auto prepared=std::make_shared<const RoiMeshIndex>(mesh,params.meshToSource,request);
-        {const std::lock_guard<std::mutex> lock(owner.roiIndexMutex);owner.roiIndexTransform=params.meshToSource;owner.roiIndex=prepared;}
+        {const std::lock_guard<std::mutex> lock(state.roiIndexMutex);
+            state.roiIndexTransform=params.meshToSource;state.roiIndex=prepared;}
         return prepared;
     }
     RoiMeshIndex(const SurfaceMeshPayload& mesh,const Matrix& matrix,const RoiOperationRequest& request)

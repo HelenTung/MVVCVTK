@@ -2,6 +2,7 @@
 
 #include "OrthogonalCropTypes.h"
 #include "Render/Contracts/RenderEffect.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <array>
 #include <cstdint>
@@ -49,6 +50,7 @@ private:
 // GPU observer、texture 与 context 均由单目标 binding/controller 独占。
 class CropShaderEffect final
     : public RenderEffect
+    , public RenderInternal::EffectInternal
     , public std::enable_shared_from_this<CropShaderEffect> {
 public:
     CropShaderEffect();
@@ -85,6 +87,9 @@ public:
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(
         const RenderEffectTarget& target,
         RenderBindingUse bindingUse) override;
+    std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(
+        const RenderEffectTarget& target, RenderBindingUse bindingUse,
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion) override;
 
 private:
     class Impl;

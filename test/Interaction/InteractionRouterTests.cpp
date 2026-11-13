@@ -3,6 +3,7 @@
 #include "InteractionRouter.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Interaction/DefaultNavigationPolicy.h"
+#include "Interaction/Internal/InteractionRoutingTypes.h"
 #include "Interaction/InputBindings.h"
 #include "Interaction/NavigationBindings.h"
 #include "Interaction/InteractionPorts.h"
@@ -361,12 +362,40 @@ void StartFailureCase(int& failureCount)
     SetExpect(routed.isHandled
             && routed.isPropagationStopped
             && !routed.isSucceeded
-            && routed.failureReason
-                == InteractionFailureReason::StateRejected,
-        "Router should preserve handled ownership and the first failure reason.",
+            && routed.failureReason == InteractionFailureReason::None,
+        "Router public result should carry only the three booleans after D-13.",
         failureCount);
 
 
+}
+
+void StartInternalRoutingTypesCase(int& failureCount)
+{
+    using namespace InteractionInternal;
+    const bool kinds =
+        GetRouterEventKind(InteractionEventKind::Timer) == RouterEventKind::Timer
+        && GetRouterEventKind(InteractionEventKind::ViewInteraction)
+            == RouterEventKind::ViewInteraction
+        && GetRouterEventKind(InteractionEventKind::Exit) == RouterEventKind::Exit
+        && !GetRouterEventKind(InteractionEventKind::PrimaryPress).has_value()
+        && GetInteractionEventKind(RouterEventKind::Timer)
+            == InteractionEventKind::Timer;
+    SetExpect(kinds,
+        "Router-internal kinds should cover timer/view/exit only.", failureCount);
+
+    const InteractionResult failed{
+        true, true, false, ::InteractionFailureReason::RenderRejected};
+    const auto routed = ToRouterResult(failed);
+    const auto internalFailure = routed.failureReason
+        == InteractionInternal::InteractionFailureReason::RenderRejected;
+    const auto publicResult = ToPublicResult(routed);
+    SetExpect(internalFailure
+            && publicResult.isHandled
+            && publicResult.isPropagationStopped
+            && !publicResult.isSucceeded
+            && publicResult.failureReason == ::InteractionFailureReason::None,
+        "Internal failure reasons must not cross back to the public result.",
+        failureCount);
 }
 
 class PickPointProbe final : public vtkPropPicker {
@@ -689,7 +718,7 @@ void StartCaptureReentrancyCase(int& failureCount)
         BuildEvent(InteractionEventKind::KeyPress));
     SetExpect(
         outer.isHandled && !nested.isSucceeded
-            && nested.failureReason == InteractionFailureReason::StateRejected
+            && nested.failureReason == InteractionFailureReason::None
             && !wasAttachAccepted && !wasClearAccepted,
         "Router mutations and nested dispatch should be rejected in callbacks.",
         failureCount);
@@ -1039,6 +1068,7 @@ void StartContextStyleCancelRetryCase(int& failureCount)
         StartIndependentResultCase(failureCount);
         StartHandledNoStopCase(failureCount);
         StartFailureCase(failureCount);
+        StartInternalRoutingTypesCase(failureCount);
         StartHiddenPickCase(failureCount);
         StartCaptureCase(failureCount);
         StartCaptureRetryCase(failureCount);

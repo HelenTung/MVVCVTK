@@ -2,16 +2,26 @@
 
 #include "Data/DataPayloads.h"
 
+#include <array>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
-// Source-only factory surface used by in-tree builders. Concrete factories are
-// moved here in B2; B1 only reserves the internal interface.
+// Source-only payload factories. The public payload methods are Phase 1
+// boundary wrappers; in-tree builders use this factory as the internal truth.
 namespace DataInternal {
 
-class PayloadFactory {
+class ImageGridPayloadFactory final {
 public:
-    virtual ~PayloadFactory() = default;
-    virtual std::shared_ptr<const IDataPayload> Create() const = 0;
+    static std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
+        const ImageGrid3DPayload& source, std::vector<std::uint8_t>&& validityMask);
+    static std::shared_ptr<const ImageGrid3DPayload> CreateFloatSnapshot(
+        const ImageGrid3DPayload& source, std::unique_ptr<std::vector<float>> values,
+        std::array<double, 2> scalarRange, ImageMetadata metadata);
+    static std::shared_ptr<const ImageGrid3DPayload> CreateGeometrySnapshot(
+        const ImageGrid3DPayload& source, GridGeometry3D geometry);
+    static std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
+        const ImageGrid3DPayload& source, DataBytes validityMask);
 };
 
 } // namespace DataInternal

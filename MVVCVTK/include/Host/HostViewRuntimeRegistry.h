@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+namespace HostInternal { class FeatureViewLease; }
+
 class AbstractViewContext;
 class AppTaskExecutor;
 class AppDataPort;
@@ -114,6 +116,11 @@ public:
         const std::string& viewId) const;
     std::optional<HostInputView> GetInputView(
         const HostViewTarget& target) const;
+    // Source-only D-14 lease for one exact view. Empty for an unknown view,
+    // an inactive lease or a non-owner caller; the caller still checks
+    // GetIsActive/GetIsOwnerThread on the returned lease.
+    std::weak_ptr<const HostInternal::FeatureViewLease> GetViewLease(
+        const std::string& viewId) const;
     FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId,
         FeatureDataTransitionRequest request);
     FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);

@@ -51,7 +51,17 @@ public:
         std::shared_ptr<FrameCompletionPort> completion) = 0;
 };
 
-EffectStateProvider* GetEffectStateProvider(RenderEffectBinding& binding);
-EffectInternal* GetEffectInternal(RenderEffect& effect);
+// Source-only downcasts: B2 Phase 1 keeps the public RenderEffect contract as
+// the entry point while migrated effects/bindings expose the internal state and
+// completion surfaces for B4. Non-migrated implementations simply return null.
+inline EffectStateProvider* GetEffectStateProvider(RenderEffectBinding& binding)
+{
+    return dynamic_cast<EffectStateProvider*>(&binding);
+}
+
+inline EffectInternal* GetEffectInternal(RenderEffect& effect)
+{
+    return dynamic_cast<EffectInternal*>(&effect);
+}
 
 } // namespace RenderInternal

@@ -1,6 +1,7 @@
 #include "Render/CropShaderController.h"
 
 #include "Algorithms/CropAlgorithm.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
@@ -826,16 +827,61 @@ bool CropShaderController::StartRender(vtkRenderer* renderer,bool isCurrent) { r
 bool CropShaderController::StopRender() { return m_impl->StopRender(); }
 
 namespace {
-class CropEffectBinding final : public RenderEffectBinding {
+RenderInternal::EffectStatus GetInternalStatus(
+    const RenderEffectStatus status) noexcept
+{
+    switch (status) {
+    case RenderEffectStatus::Idle: return RenderInternal::EffectStatus::Idle;
+    case RenderEffectStatus::Staged: return RenderInternal::EffectStatus::Staged;
+    case RenderEffectStatus::Ready: return RenderInternal::EffectStatus::Ready;
+    case RenderEffectStatus::Failed: return RenderInternal::EffectStatus::Failed;
+    case RenderEffectStatus::Committed: return RenderInternal::EffectStatus::Committed;
+    }
+    return RenderInternal::EffectStatus::Idle;
+}
+
+RenderInternal::EffectState ToEffectStateInternal(const RenderEffectState& state)
+{
+    RenderInternal::EffectState result;
+    result.status = GetInternalStatus(state.status);
+    result.failureReason = state.failureReason;
+    result.message = state.message;
+    result.stagedRevision = state.stagedRevision;
+    result.activeRevision = state.activeRevision;
+    result.renderedRevision = state.renderedRevision;
+    result.isRenderPending = state.isRenderPending;
+    return result;
+}
+
+class CropEffectBinding final
+    : public RenderEffectBinding
+    , public RenderInternal::EffectStateProvider {
 public:
     CropEffectBinding(
         const RenderEffectTarget& target,
-        const RenderBindingUse bindingUse)
+        const RenderBindingUse bindingUse,
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion = {})
         : m_controller(target.targetKind)
         , m_inputStamp(target.inputStamp)
         , m_bindingUse(bindingUse)
+        , m_completion(std::move(completion))
     {
-        m_controller.SetFrameCompletionQueue(target.queueFrameCompletion);
+        if (m_completion) {
+            m_controller.SetFrameCompletionQueue(
+                [completion = m_completion](
+                    std::function<void(RenderFrameOutcome)> callback) {
+                    if (!callback) return false;
+                    return completion->Queue(
+                        [callback = std::move(callback)](
+                            RenderInternal::FrameOutcome outcome) {
+                            callback(RenderFrameOutcome{ outcome.frameId,
+                                outcome.isSucceeded, outcome.isPresented });
+                        });
+                });
+        }
+        else {
+            m_controller.SetFrameCompletionQueue(target.queueFrameCompletion);
+        }
         m_isTargetReady = m_controller.SetShaderTarget(
             target.mapper, target.shaderProperty);
         m_isTargetReady = m_isTargetReady
@@ -843,8 +889,19 @@ public:
                 target.localToInput);
     }
 
+    ~CropEffectBinding() override
+    {
+        // Binding teardown only: normal per-frame OnRenderStop must not retire.
+        if (m_completion) m_completion->BeginRetire();
+    }
+
     bool GetTargetReady() const { return m_isTargetReady; }
     CropNodeId GetRenderedNode() const {return m_controller.GetRenderedNode();}
+
+    RenderInternal::EffectState GetEffectStateInternal() const override
+    {
+        return ToEffectStateInternal(m_controller.GetState());
+    }
 
     bool SetCropParams(CropShaderPayload payload)
     {
@@ -967,7 +1024,15 @@ public:
 
     bool OnRenderStart(vtkRenderer* renderer) override
     {
-        return m_controller.StartRender(renderer,m_bindingUse==RenderBindingUse::Current);
+        const bool started = m_controller.StartRender(
+            renderer,m_bindingUse==RenderBindingUse::Current);
+        // Context retirement point: a lost/changed GL context closes the port;
+        // the normal per-frame OnRenderStop deliberately does not.
+        if (!started && m_completion
+            && m_controller.GetState().failureReason == RenderEffectFailure::ContextLost) {
+            m_completion->BeginRetire();
+        }
+        return started;
     }
 
     bool OnRenderStop() override
@@ -990,6 +1055,7 @@ private:
     CropShaderController m_controller;
     RenderInputStamp m_inputStamp;
     RenderBindingUse m_bindingUse = RenderBindingUse::Current;
+    std::shared_ptr<RenderInternal::FrameCompletionPort> m_completion;
     std::uint64_t m_replayRevision = 0;
     bool m_isTargetReady = false;
 };
@@ -1017,7 +1083,8 @@ public:
     void ClearSourcePreview(std::uint64_t revision) noexcept;
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(
         const RenderEffectTarget& target,
-        RenderBindingUse bindingUse);
+        RenderBindingUse bindingUse,
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion = {});
 
 private:
     std::vector<std::shared_ptr<CropEffectBinding>> GetBindings() const;
@@ -1407,7 +1474,8 @@ bool CropShaderEffect::Impl::ClearCropParams()
 std::shared_ptr<RenderEffectBinding>
 CropShaderEffect::Impl::BuildEffectBinding(
     const RenderEffectTarget& target,
-    const RenderBindingUse bindingUse)
+    const RenderBindingUse bindingUse,
+    std::shared_ptr<RenderInternal::FrameCompletionPort> completion)
 {
     if (target.targetKind == RenderTargetKind::Unknown
         || !target.mapper
@@ -1416,7 +1484,7 @@ CropShaderEffect::Impl::BuildEffectBinding(
         return {};
     }
     auto binding = std::make_shared<CropEffectBinding>(
-        target, bindingUse);
+        target, bindingUse, std::move(completion));
     if (!binding->GetTargetReady()) {
         return {};
     }
@@ -1528,6 +1596,17 @@ CropShaderEffect::BuildEffectBinding(
     const RenderBindingUse bindingUse)
 {
     return m_impl->BuildEffectBinding(target, bindingUse);
+}
+
+std::shared_ptr<RenderEffectBinding>
+CropShaderEffect::BuildEffectBindingInternal(
+    const RenderEffectTarget& target,
+    const RenderBindingUse bindingUse,
+    std::shared_ptr<RenderInternal::FrameCompletionPort> completion)
+{
+    return m_impl
+        ? m_impl->BuildEffectBinding(target, bindingUse, std::move(completion))
+        : nullptr;
 }
 
 CropNodeId CropShaderEffect::Impl::GetRenderedNode() const

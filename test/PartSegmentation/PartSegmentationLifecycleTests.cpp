@@ -3,12 +3,15 @@
 #include "../TestDataPort.h"
 
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/PartCaptureGuard.h"
 #include "Host/PartSegmentationHostFeature.h"
 #include "Interaction/InteractionControllerAccess.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Services/PartSegmentationService.h"
 
 #include <vtkImageData.h>
+#include <vtkRenderWindow.h>
 #include <vtkActor.h>
 #include <vtkCellData.h>
 #include <vtkMapper.h>
@@ -82,6 +85,10 @@ public:
     std::size_t GetOverlayCount() const noexcept
     {
         return m_overlays.size();
+    }
+    std::shared_ptr<FeatureOverlay> GetLastOverlay() const noexcept
+    {
+        return m_overlays.empty() ? nullptr : m_overlays.back();
     }
     int GetAttachCount() const noexcept { return m_attachCount; }
     int GetRemoveCount() const noexcept { return m_removeCount; }
@@ -218,9 +225,19 @@ public:
     }
 
     std::optional<HostInputView> GetInputView(
-        const HostViewTarget&) const override
+        const HostViewTarget& target) const override
     {
-        return std::nullopt;
+        if (!m_pickRenderer) return std::nullopt;
+        HostInputView view;
+        view.view.id = target.viewId;
+        view.view.role = HostRenderViewRole::Primary3D;
+        view.renderer = m_pickRenderer;
+        return view;
+    }
+
+    void SetPickRenderer(vtkRenderer* renderer) noexcept
+    {
+        m_pickRenderer = renderer;
     }
 
     std::shared_ptr<OverlayStub> GetOverlay(
@@ -256,6 +273,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<OverlayStub>> m_overlays;
     std::unordered_map<std::string, std::shared_ptr<FeatureViewStub>>
         m_featureViews;
+    vtkRenderer* m_pickRenderer = nullptr;
 };
 
 class HostControlStub final : public FeatureHostControl {
@@ -274,7 +292,20 @@ public:
     {
         return isSemanticTargetValid;
     }
+    std::optional<HostSemanticTarget> GetDisplayTarget(
+        const std::string& viewId, const std::string&) const override
+    {
+        if (!displayTarget || displayTarget->display.viewId != viewId)
+            return std::nullopt;
+        return displayTarget;
+    }
+    std::uint64_t GetAttachmentId() const noexcept override
+    {
+        return attachmentId;
+    }
     HostInputBinding binding;
+    std::optional<HostSemanticTarget> displayTarget;
+    std::uint64_t attachmentId = 0;
     bool isSemanticTargetValid = false;
 
     bool SetActiveViews(
@@ -369,6 +400,17 @@ private:
     bool m_deferOwnerCompletes = false;
     std::vector<std::function<void()>> m_ownerCompletes;
 };
+
+std::string GetPartObjectText(const PartObjectId& object)
+{
+    constexpr char digits[] = "0123456789abcdef";
+    std::string text(32, '0');
+    for (std::size_t index = 0; index < 16; ++index) {
+        text[15 - index] = digits[(object.high >> (index * 4)) & 15U];
+        text[31 - index] = digits[(object.low >> (index * 4)) & 15U];
+    }
+    return text;
+}
 
 vtkSmartPointer<vtkImageData> BuildImage(const int side)
 {
@@ -1111,6 +1153,9 @@ int GetPartScopeLifecycleFailCount()
         if (!GetCaseResult(value, message)) ++failures;
     };
     TestHost test(8);
+    // D-12: a real Host attachment id makes the operation-state provider and
+    // the D-01 capture guard observable for this lifecycle regression.
+    test.host->attachmentId = 1;
     auto data = std::make_shared<ScopeFaultDataPort>();
     test.data = data;
     (void)data->SetPrimaryImage(BuildImage(8));
@@ -1316,6 +1361,9 @@ int GetPartScopeLifecycleFailCount()
         ++clearRetirementCallbacks;
         check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Start)).status == PartAdmissionStatus::Busy
               && !test.feature->DetachHost(), "Part cleanup rejects reentrant mutation and detach until all state is cleared");
+        check(FeatureInternal::GetOperationStateProvider(
+                  test.feature.get(), test.host->attachmentId) != nullptr,
+              "Rejected Part Detach keeps the D-12 operation-state provider for retry");
     };
     std::optional<PartSegmentationResult> cleared;
     check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Clear),
@@ -1346,9 +1394,164 @@ int GetPartScopeLifecycleFailCount()
     }
     check(notReleased == 0, "Part Clear releases every replaced scope after its display and payload owners end");
     check(test.feature->DetachHost(), "scoped Part lifecycle detaches without retirement debt");
+    check(FeatureInternal::GetOperationStateProvider(
+              test.feature.get(), test.host->attachmentId) == nullptr,
+          "Successful Part Detach unregisters the D-12 operation-state provider");
     progress("complete", true);
     data->onProgress = {};
     return failures;
+}
+
+// D-01 private capture lifecycle: the per-gesture identity is created by
+// getTarget, survives Host commit, is rolled back on Host rejection, rejects a
+// stale result revision, and never survives Detach.
+int GetPartCaptureLifecycleFailCount()
+{
+    int failureCount = 0;
+    const auto check = [&](const bool condition, const char* name) {
+        failureCount += GetCaseResult(condition, name) ? 0 : 1;
+    };
+    TestHost test(8, 512U * 1024U * 1024U, true);
+    test.host->attachmentId = 1;
+    const auto start = [&] {
+        std::optional<PartSegmentationResult> result;
+        if (test.feature->SendRequest(GetRequest(PartSegmentationAction::Start),
+                [&](PartSegmentationResult value) { result = std::move(value); }).status
+            != PartAdmissionStatus::Accepted) return false;
+        return SendTicks(*test.feature, [&] { return result.has_value(); })
+            && result && result->status == PartResultStatus::Succeeded;
+    };
+    const auto getGuard = [&] {
+        return FeatureInternal::GetAttachedPartCaptureGuard(
+            test.feature.get(), test.host->attachmentId);
+    };
+    bool isValid = test.Attach() && start();
+    const auto first = test.feature->GetPartSetSnapshot();
+    isValid = isValid && first && first->parts.size() == 2;
+    check(isValid && getGuard(), "Part capture fixture attaches with a non-zero attachment");
+
+    vtkNew<vtkRenderWindow> pickWindow;
+    vtkNew<vtkRenderer> pickRenderer;
+    std::shared_ptr<FeatureOverlay> pickOverlay;
+    const auto setPickReady = [&]() -> bool {
+        const auto service = test.views->GetOverlay("part-primary");
+        auto next = service ? service->GetLastOverlay() : nullptr;
+        if (!next) return false;
+        if (pickOverlay != next) {
+            if (pickOverlay) pickOverlay->DetachRenderer(pickRenderer);
+            pickOverlay = std::move(next);
+            pickOverlay->AttachRenderer(pickRenderer);
+        }
+        const auto snapshot = test.feature->GetPartSetSnapshot();
+        if (!snapshot || snapshot->parts.empty()) return false;
+        std::array<double, 6> bounds{};
+        std::copy(snapshot->parts.front().metrics.inputPhysicalBounds.begin(),
+            snapshot->parts.front().metrics.inputPhysicalBounds.end(),
+            bounds.begin());
+        pickRenderer->ResetCamera(bounds.data());
+        test.views->SetPickRenderer(pickRenderer);
+        HostSemanticTarget displayTarget;
+        displayTarget.display.viewId = "part-primary";
+        displayTarget.display.featureId = "part-segmentation";
+        displayTarget.display.localId = "parts";
+        displayTarget.display.data = test.feature->GetState().labelMap;
+        displayTarget.sceneEpoch = 1;
+        test.host->displayTarget = std::move(displayTarget);
+        test.host->isSemanticTargetValid = true;
+        return true;
+    };
+    pickWindow->SetSize(256, 256);
+    pickWindow->AddRenderer(pickRenderer);
+    InteractionEvent click;
+    click.viewId = "part-primary";
+    click.actionId = "partSegmentation.select";
+    click.eventKind = InteractionEventKind::SecondaryPress;
+    click.isAltDown = true;
+    click.x = 128;
+    click.y = 128;
+
+    isValid = isValid && setPickReady();
+    auto guard = getGuard();
+    isValid = isValid && guard;
+    if (isValid) {
+        const auto target = test.host->binding.getTarget(click);
+        isValid = target.has_value();
+        const bool isSameViewBlocked = isValid
+            && !test.host->binding.getTarget(click).has_value();
+        check(isSameViewBlocked,
+            "Part capture rejects a second pick on the same view");
+        if (!isValid) {
+            if (pickOverlay) pickOverlay->DetachRenderer(pickRenderer);
+            pickWindow->RemoveRenderer(pickRenderer);
+            (void)test.feature->DetachHost();
+            return failureCount;
+        }
+        guard->RollbackProvisional("part-primary", *target);
+        const auto rePick = test.host->binding.getTarget(click);
+        check(rePick.has_value(),
+            "A Host-rejected pickup is rolled back so the same view can pick again");
+        isValid = isValid && rePick.has_value();
+        if (isValid) {
+            const auto pressed = test.host->binding.onTargetInput(click, *rePick);
+            // The registry commits a takeover that the Feature accepted; a
+            // later rollback must not erase that committed capture.
+            guard->CommitProvisional("part-primary", *rePick);
+            guard->RollbackProvisional("part-primary", *rePick);
+            click.eventKind = InteractionEventKind::SecondaryRelease;
+            const auto released = test.host->binding.onTargetInput(click, *rePick);
+            const auto snapshot = test.feature->GetPartSetSnapshot();
+            bool isSelected = false;
+            if (snapshot) {
+                for (const auto& part : snapshot->parts) {
+                    if (GetPartObjectText(part.binding.object.objectId) == rePick->objectId)
+                        isSelected = part.presentation.isSelected;
+                }
+            }
+            check(pressed.isHandled && pressed.isSucceeded
+                    && released.isHandled && released.isSucceeded && isSelected,
+                "Part capture survives a committed takeover through release");
+        }
+    }
+
+    // Cross-result-revision rejection: the old capture cannot address the new
+    // result, and the failed press releases it for a fresh pick.
+    if (isValid) {
+        const auto staleTarget = test.host->binding.getTarget(click);
+        isValid = isValid && staleTarget.has_value() && start() && setPickReady();
+        if (isValid) {
+            const auto snapshot = test.feature->GetPartSetSnapshot();
+            PartStatePatch patch;
+            patch.isSelected = true;
+            const auto stale = test.feature->SetPartState(
+                *staleTarget, patch, snapshot ? snapshot->catalogRevision : 0);
+            click.eventKind = InteractionEventKind::SecondaryPress;
+            const auto rejected = test.host->binding.onTargetInput(click, *staleTarget);
+            const auto rePick = test.host->binding.getTarget(click);
+            check(stale.status == PartMutationStatus::StaleReference
+                    && !rejected.isSucceeded && rePick.has_value(),
+                "A capture from an older result revision is rejected and released");
+            isValid = isValid && rePick.has_value();
+        }
+    }
+
+    // Detach must clear every active capture; a fresh attach can pick again.
+    if (isValid) {
+        isValid = test.feature->DetachHost();
+        check(isValid && !getGuard(),
+            "Part capture guard leaves the attach registry on Detach");
+        isValid = isValid && test.Attach() && start() && setPickReady();
+        const auto target = isValid ? test.host->binding.getTarget(click) : std::nullopt;
+        check(target.has_value(),
+            "Re-attached Part Feature has no residual capture on the same view");
+        if (target) {
+            auto* reGuard = getGuard();
+            if (reGuard) reGuard->RollbackProvisional("part-primary", *target);
+        }
+    }
+    if (pickOverlay) pickOverlay->DetachRenderer(pickRenderer);
+    pickWindow->RemoveRenderer(pickRenderer);
+    (void)test.feature->DetachHost();
+    return failureCount;
 }
 
 int GetPartLifecycleFailCount()
@@ -1385,9 +1588,13 @@ int GetPartLifecycleFailCount()
         return isOldDisplayRetained && test.feature->GetOperationStates().size() == 1
             && test.feature->DetachHost();
     };
-    int failureCount = GetPreviousPartFailCount() + GetEditLifecycleFailCount();
+    int failureCount = GetPreviousPartFailCount() + GetEditLifecycleFailCount()
+        + GetPartCaptureLifecycleFailCount();
     {
         TestHost test(8, 512U * 1024U * 1024U, true);
+        // Real Host supplies a non-zero attachment id; the D-01 private capture
+        // guard is registered only for that attachment.
+        test.host->attachmentId = 1;
         ConfigurableInputBindings settings;
         settings.SetOverride(std::string(PartSelectionBindingKeys::Select),
             InputBindingOverride::Replace,
@@ -1412,69 +1619,108 @@ int GetPartLifecycleFailCount()
         isValid = isValid && result && result->status == PartResultStatus::Succeeded
             && before && before->parts.size() == 2
             && bool(test.host->binding.onTargetInput);
+        std::shared_ptr<FeatureOverlay> pickOverlay;
+        vtkNew<vtkRenderWindow> pickWindow;
+        vtkNew<vtkRenderer> pickRenderer;
+        bool isPickRendererAdded = false;
+        bool isPickOverlayAttached = false;
         if (isValid) {
-            const auto object = before->parts.front().binding.object.objectId;
-            constexpr char digits[] = "0123456789abcdef";
-            std::string objectText(32, '0');
-            for (std::size_t index = 0; index < 16; ++index) {
-                objectText[15 - index] =
-                    digits[(object.high >> (index * 4)) & 15U];
-                objectText[31 - index] =
-                    digits[(object.low >> (index * 4)) & 15U];
+            pickWindow->SetSize(256, 256);
+            pickWindow->AddRenderer(pickRenderer);
+            isPickRendererAdded = true;
+            const auto overlayService = test.views->GetOverlay("part-primary");
+            pickOverlay = overlayService ? overlayService->GetLastOverlay() : nullptr;
+            isValid = pickOverlay && before && !before->parts.empty();
+            if (isValid) {
+                pickOverlay->AttachRenderer(pickRenderer);
+                isPickOverlayAttached = true;
+                std::array<double, 6> bounds{};
+                std::copy(before->parts.front().metrics.inputPhysicalBounds.begin(),
+                    before->parts.front().metrics.inputPhysicalBounds.end(),
+                    bounds.begin());
+                pickRenderer->ResetCamera(bounds.data());
+                test.views->SetPickRenderer(pickRenderer);
             }
-            HostSemanticTarget target;
-            target.display.data = test.feature->GetState().labelMap;
-            target.objectId = std::move(objectText);
-            target.resultRevision = before->resultRevision;
+        }
+        if (isValid) {
+            HostSemanticTarget displayTarget;
+            displayTarget.display.viewId = "part-primary";
+            displayTarget.display.featureId = "part-segmentation";
+            displayTarget.display.localId = "parts";
+            displayTarget.display.data = test.feature->GetState().labelMap;
+            displayTarget.sceneEpoch = 1;
+            test.host->displayTarget = displayTarget;
             test.host->isSemanticTargetValid = true;
             InteractionEvent click;
             click.viewId = "part-primary";
             click.actionId="partSegmentation.select";
             click.eventKind = InteractionEventKind::SecondaryPress;
             click.isAltDown = true;
-            const auto pressed = test.host->binding.onTargetInput(click, target);
-            const auto pending = test.feature->GetPartSetSnapshot();
-            const bool isNotCommitted = pending
-                && !pending->parts.front().presentation.isSelected;
-            const bool isBusy = interaction->ImportBindings(settings).status
-                == InputBindingStatus::Applied;
-            click.eventKind = InteractionEventKind::PrimaryRelease;
-            const auto unrelated = test.host->binding.onTargetInput(click, target);
-            const auto stillPending = test.feature->GetPartSetSnapshot();
-            const bool isStillUncommitted = stillPending
-                && !stillPending->parts.front().presentation.isSelected;
-            const bool isStillBusy = interaction->ImportBindings(settings).status
-                == InputBindingStatus::Applied;
-            click.eventKind = InteractionEventKind::SecondaryRelease;
-            const auto released = test.host->binding.onTargetInput(click, target);
-            const auto after = test.feature->GetPartSetSnapshot();
-            const auto restored = interaction->ImportBindings(settings).status;
-            const bool selectedAfter = after
-                && after->parts.front().presentation.isSelected;
-            const bool selectedBefore =
-                before->parts.front().presentation.isSelected;
-            isValid = pressed.isHandled && pressed.isSucceeded
-                && isNotCommitted && isBusy
-                && !unrelated.isHandled && unrelated.isSucceeded
-                && isStillUncommitted && isStillBusy
-                && released.isHandled && released.isSucceeded
-                && selectedAfter && !selectedBefore
-                && restored == InputBindingStatus::Applied;
-            if (!isValid) {
-                std::cerr << "Part click: press=" << pressed.isHandled
-                    << '/' << pressed.isSucceeded
-                    << " pending=" << isNotCommitted << " busy=" << isBusy
-                    << " unrelated=" << unrelated.isHandled
-                    << '/' << unrelated.isSucceeded
-                    << " stillPending=" << isStillUncommitted
-                    << " stillBusy=" << isStillBusy
-                    << " release=" << released.isHandled
-                    << '/' << released.isSucceeded
-                    << " selectedBefore=" << selectedBefore
-                    << " selectedAfter=" << selectedAfter
-                    << " restored=" << static_cast<int>(restored) << '\n';
+            click.x = 128;
+            click.y = 128;
+            // D-01 capture path: the Feature creates the per-gesture identity in
+            // getTarget; the Host-facing target is only a Phase 1 projection.
+            const auto target = test.host->binding.getTarget(click);
+            isValid = target.has_value()
+                // A second pick on the same view must not overwrite the active
+                // capture before the gesture completes.
+                && !test.host->binding.getTarget(click).has_value()
+                && bool(test.host->binding.onTargetInput);
+            if (isValid) {
+                const auto picked = [&](const std::shared_ptr<const PartSetSnapshot>& snapshot) {
+                    if (!snapshot) return std::shared_ptr<const PartSnapshot>{};
+                    for (const auto& part : snapshot->parts) {
+                        if (GetPartObjectText(part.binding.object.objectId) == target->objectId)
+                            return std::shared_ptr<const PartSnapshot>(snapshot, &part);
+                    }
+                    return std::shared_ptr<const PartSnapshot>{};
+                };
+                const auto pressed = test.host->binding.onTargetInput(click, *target);
+                const auto pendingPart = picked(test.feature->GetPartSetSnapshot());
+                const bool isNotCommitted = pendingPart && !pendingPart->presentation.isSelected;
+                const bool isBusy = interaction->ImportBindings(settings).status
+                    == InputBindingStatus::Applied;
+                click.eventKind = InteractionEventKind::PrimaryRelease;
+                const auto unrelated = test.host->binding.onTargetInput(click, *target);
+                const auto stillPendingPart = picked(test.feature->GetPartSetSnapshot());
+                const bool isStillUncommitted = stillPendingPart
+                    && !stillPendingPart->presentation.isSelected;
+                const bool isStillBusy = interaction->ImportBindings(settings).status
+                    == InputBindingStatus::Applied;
+                click.eventKind = InteractionEventKind::SecondaryRelease;
+                const auto released = test.host->binding.onTargetInput(click, *target);
+                const auto afterPart = picked(test.feature->GetPartSetSnapshot());
+                const auto restored = interaction->ImportBindings(settings).status;
+                const bool selectedAfter = afterPart && afterPart->presentation.isSelected;
+                const auto beforePart = picked(before);
+                const bool selectedBefore = beforePart && beforePart->presentation.isSelected;
+                isValid = pressed.isHandled && pressed.isSucceeded
+                    && pendingPart && isNotCommitted && isBusy
+                    && !unrelated.isHandled && unrelated.isSucceeded
+                    && isStillUncommitted && isStillBusy
+                    && released.isHandled && released.isSucceeded
+                    && selectedAfter && !selectedBefore
+                    && restored == InputBindingStatus::Applied;
+                if (!isValid) {
+                    std::cerr << "Part click: press=" << pressed.isHandled
+                        << '/' << pressed.isSucceeded
+                        << " pending=" << static_cast<bool>(pendingPart)
+                        << '/' << isNotCommitted << " busy=" << isBusy
+                        << " unrelated=" << unrelated.isHandled
+                        << '/' << unrelated.isSucceeded
+                        << " stillPending=" << isStillUncommitted
+                        << " stillBusy=" << isStillBusy
+                        << " release=" << released.isHandled
+                        << '/' << released.isSucceeded
+                        << " selectedBefore=" << selectedBefore
+                        << " selectedAfter=" << selectedAfter
+                        << " restored=" << static_cast<int>(restored) << '\n';
+                }
             }
         }
+        if (isPickOverlayAttached && pickOverlay)
+            pickOverlay->DetachRenderer(pickRenderer);
+        if (isPickRendererAdded) pickWindow->RemoveRenderer(pickRenderer);
         if (!GetCaseResult(isValid,
                 "Alt+secondary part selection commits only on secondary release"))
             ++failureCount;

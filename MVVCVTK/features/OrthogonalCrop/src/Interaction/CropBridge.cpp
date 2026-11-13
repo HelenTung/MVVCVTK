@@ -3,6 +3,7 @@
 
 #include "Algorithms/CropAlgorithm.h"
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Interaction/CropBoxWidget.h"
 #include "Interaction/CropCurveWidget.h"
 #include "Interaction/CropPlaneWidget.h"
@@ -98,6 +99,18 @@ CropFailure GetPreviewFailure(RenderEffectFailure failure) {
     if(failure==RenderEffectFailure::PrecisionNotMet)return CropFailure::PrecisionNotMet;
     if(failure==RenderEffectFailure::ResourceLimit)return CropFailure::ResourceLimit;
     return CropFailure::PreviewNotReady;
+}
+// D-14: prefer the source-only lease when the Host exposed a lease port;
+// the public projection remains the Phase 1 fallback.
+bool GetTargetLeaseReady(const CropOverlayTarget& target) {
+    if (const auto internal=target.internalLease.lock())
+        return internal->GetIsActive()&&internal->GetIsOwnerThread();
+    const auto lease=target.lease.lock();
+    return lease&&lease->GetIsActive()&&lease->GetIsOwnerThread();
+}
+std::shared_ptr<const void> GetTargetLeaseIdentity(const CropOverlayTarget& target) {
+    if (const auto internal=target.internalLease.lock()) return internal;
+    return target.lease.lock();
 }
 
 }
@@ -285,12 +298,13 @@ private:
     void SetGeometryTargets(const std::vector<CropOverlayTarget>& targets) {
         const bool same=targets.size()==m_geometryTargets.size()
             && std::equal(targets.begin(),targets.end(),m_geometryTargets.begin(),[this](const auto& a,const auto& b) {
-                const auto lease=a.lease.lock();
+                const auto lease=GetTargetLeaseIdentity(a);
+                const auto other=GetTargetLeaseIdentity(b);
                 const auto first=a.view ? a.view->GetRenderInputStamp() : std::optional<RenderInputStamp>{};
                 const auto second=b.view ? b.view->GetRenderInputStamp() : std::optional<RenderInputStamp>{};
                 return !a.viewId.empty() && a.viewId==b.viewId && a.role==b.role
-                    && lease && lease==b.lease.lock() && lease->GetIsActive()
-                    && lease->GetIsOwnerThread() && first && second
+                    && lease && other && lease.get()==other.get()
+                    && GetTargetLeaseReady(a) && first && second
                     && *first==GetInputStamp(m_input) && *second==*first;
             });
         if(same)return;
@@ -325,6 +339,9 @@ private:
     CropInputSnapshot m_input;
     std::shared_ptr<FeatureViewService> m_referenceService;
     std::weak_ptr<const FeatureViewLease> m_lease;
+    // D-14 source-only lease; takes precedence over m_lease when present.
+    std::weak_ptr<const HostInternal::FeatureViewLease> m_internalLease;
+    bool m_hasInternalLease = false;
     std::vector<TargetBinding> m_targets;
     struct GeometryBinding final {
         CropOverlayTarget target;
@@ -432,25 +449,35 @@ bool CropBridge::Impl::StartViewInput(
     std::optional<CropInputSnapshot> input)
 {
     const auto lease = request.lease.lock();
+    const auto internalLease = request.internalLease.lock();
+    const bool isLeaseReady = internalLease
+        ? internalLease->GetIsActive() && internalLease->GetIsOwnerThread()
+        : (lease && lease->GetIsActive() && lease->GetIsOwnerThread());
     if (!m_isAccepting
         || m_sourceGate->isPending
         || m_buildTask
-        || !lease
-        || !lease->GetIsActive()
-        || !lease->GetIsOwnerThread()
+        || !isLeaseReady
         || !request.interactor
         || !request.renderer
         || !request.referenceService
         || (input && !CropAlgorithm::GetInputValid(*input))) {
         return false;
     }
-    const auto currentLease = m_lease.lock();
-    if (currentLease
-        && currentLease.get() != lease.get()
-        && m_referenceService) {
-        return false;
+    if (m_referenceService && (m_hasInternalLease || internalLease)) {
+        const auto currentInternal = m_internalLease.lock();
+        if (m_hasInternalLease != static_cast<bool>(internalLease)) return false;
+        if (currentInternal && currentInternal.get() != internalLease.get()) return false;
+    } else {
+        const auto currentLease = m_lease.lock();
+        if (currentLease
+            && currentLease.get() != lease.get()
+            && m_referenceService) {
+            return false;
+        }
     }
     m_lease = lease;
+    m_internalLease = request.internalLease;
+    m_hasInternalLease = static_cast<bool>(internalLease);
     if(request.isCandidateOnly&&!m_targets.empty())return false;
     const bool isInputChanged = input && !m_input.data;
     if (input && m_input.data && input->data->self != m_input.data->self) return false;
@@ -633,8 +660,15 @@ bool CropBridge::Impl::StartViewInput(
 bool CropBridge::Impl::ClearBindings()
 {
     const auto lease = m_lease.lock();
+    const auto internalLease = m_internalLease.lock();
     // StopLease 先关闭业务入口，owner thread 随后仍必须能够完成确定性清理。
-    if (!GetOwnerReady() || (lease&&!lease->GetIsOwnerThread()) || (!lease&&!m_targets.empty()) || m_sourceGate->isPending) {
+    const bool isForeignLease = m_hasInternalLease
+        ? (internalLease && !internalLease->GetIsOwnerThread())
+        : (lease && !lease->GetIsOwnerThread());
+    const bool isBoundWithoutLease = m_hasInternalLease
+        ? (!internalLease && !m_targets.empty())
+        : (!lease && !m_targets.empty());
+    if (!GetOwnerReady() || isForeignLease || isBoundWithoutLease || m_sourceGate->isPending) {
         return false;
     }
     if (m_buildTask) {
@@ -657,11 +691,19 @@ bool CropBridge::Impl::ClearBindings()
     m_referenceService.reset();
     ClearTargets();
     m_lease.reset();
+    m_internalLease.reset();
+    m_hasInternalLease = false;
     return true;
 }
 
 bool CropBridge::Impl::GetLeaseReady() const
 {
+    if (m_hasInternalLease) {
+        const auto internal = m_internalLease.lock();
+        return internal
+            && internal->GetIsActive()
+            && internal->GetIsOwnerThread();
+    }
     const auto lease = m_lease.lock();
     return lease
         && lease->GetIsActive()
@@ -1034,9 +1076,8 @@ void CropBridge::Impl::SetGeometryViews()
 {
     if (!m_isActive || !GetLeaseReady()) { ClearGeometryViews(); return; }
     for (const auto& target:m_geometryTargets) {
-        const auto lease=target.lease.lock();
         const auto stamp=target.view ? target.view->GetRenderInputStamp() : std::optional<RenderInputStamp>{};
-        if (!lease || !lease->GetIsActive() || !lease->GetIsOwnerThread()
+        if (!GetTargetLeaseReady(target)
             || !target.overlays || !stamp || *stamp!=GetInputStamp(m_input)) {
             ClearGeometryViews(); return;
         }
@@ -1939,9 +1980,8 @@ bool CropBridge::SwitchCropSphere(){return m_impl->GetLeaseReady()&&m_impl->Swit
 bool CropBridge::Impl::RefreshWidgetTransform()
 {
     for(const auto& binding:m_geometryBindings) {
-        const auto lease=binding.target.lease.lock();
         const auto stamp=binding.target.view->GetRenderInputStamp();
-        if(!lease || !lease->GetIsActive() || !stamp || *stamp!=GetInputStamp(m_input)) {
+        if(!GetTargetLeaseReady(binding.target) || !stamp || *stamp!=GetInputStamp(m_input)) {
             ClearGeometryViews(); break;
         }
     }

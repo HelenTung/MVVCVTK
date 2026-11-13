@@ -1,4 +1,5 @@
 #include "Routing/CropRouter.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "PagedArray.h"
 
 #include "Algorithms/CropAlgorithm.h"
@@ -222,7 +223,7 @@ std::packaged_task<CropMaterializationCandidate()> CropRouter::BuildRestoreTask(
                     ||source->GetComponentCount()!=image->GetComponentCount()){result.failureReason=CropFailure::BadInput;return result;}
                 const auto count=image->GetValidityMask()->size();
                 if(params.availableRamBytes<margin||count>(params.availableRamBytes-margin)/2){result.failureReason=CropFailure::ResourceLimit;return result;}
-                result.outputPayload=source->CreateMaskSnapshot(CopyRestoreArray(*image->GetValidityMask(),stop));
+                result.outputPayload=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*source, CopyRestoreArray(*image->GetValidityMask(),stop));
             } else if(const auto mesh=std::dynamic_pointer_cast<const SurfaceMeshPayload>(original->payload)) {
                 const auto source=std::dynamic_pointer_cast<const SurfaceMeshPayload>(input.data->payload);
                 if(!source||!source->GetValid()||!mesh->GetValid()||source->GetCoordinateFrame()!=mesh->GetCoordinateFrame()) {

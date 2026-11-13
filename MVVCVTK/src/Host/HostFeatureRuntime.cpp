@@ -1,6 +1,10 @@
 #include "Host/Internal/HostFeatureRuntime.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
+#include "Host/Internal/PartCaptureGuard.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/HostFrameCoordinator.h"
 #include "Host/HostWorkSignal.h"
@@ -28,6 +32,16 @@ std::mutex& TransitionPortMutex()
 std::map<FeatureHostControl*, FeatureInternal::HostDataTransitionPort*>& TransitionPorts()
 {
     static auto* ports = new std::map<FeatureHostControl*, FeatureInternal::HostDataTransitionPort*>;
+    return *ports;
+}
+std::mutex& PreparedPortMutex()
+{
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+std::map<TrustedDataWritePort*, FeatureInternal::PreparedDataViewPort*>& PreparedPorts()
+{
+    static auto* ports = new std::map<TrustedDataWritePort*, FeatureInternal::PreparedDataViewPort*>;
     return *ports;
 }
 }
@@ -165,6 +179,14 @@ public:
                 : std::optional<HostInputView>{};
         }
 
+        std::weak_ptr<const HostInternal::FeatureViewLease> GetViewLease(
+            const std::string& viewId) const
+        {
+            const OwnerPorts ports = GetOwnerPorts();
+            return ports.views ? ports.views->GetViewLease(viewId)
+                : std::weak_ptr<const HostInternal::FeatureViewLease>{};
+        }
+
         FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId, FeatureDataTransitionRequest request)
         {
             const auto ports = GetOwnerPorts();
@@ -272,7 +294,8 @@ public:
     };
 
     class FeatureViewDirectoryPort final
-        : public FeatureViewDirectory {
+        : public FeatureViewDirectory
+        , public FeatureInternal::ViewLeasePort {
     public:
         explicit FeatureViewDirectoryPort(
             std::weak_ptr<FeatureHostBridge> bridge,
@@ -318,6 +341,15 @@ public:
                 : std::optional<HostInputView>{};
         }
 
+        std::weak_ptr<const HostInternal::FeatureViewLease> GetLease(
+            std::string_view viewId) const override
+        {
+            const auto bridge = GetBridge();
+            return bridge
+                ? bridge->GetViewLease(std::string(viewId))
+                : std::weak_ptr<const HostInternal::FeatureViewLease>{};
+        }
+
     private:
         std::shared_ptr<FeatureHostBridge> GetBridge() const
         {
@@ -328,8 +360,23 @@ public:
         std::shared_ptr<FeatureLifetime> m_lifetime;
     };
 
+    class PreparedDataViewAdapter final : public FeatureInternal::PreparedDataViewPort {
+    public:
+        explicit PreparedDataViewAdapter(TrustedDataWritePort& port) : m_port(port) {}
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+            const DataRevisionRef& revision,
+            std::shared_ptr<const DataInternal::VtkPreparedDataView> view) override
+        {
+            return DataInternal::ToInternal(
+                m_port.SetPreparedDataView(revision, DataInternal::ToPublic(view)));
+        }
+    private:
+        TrustedDataWritePort& m_port;
+    };
+
     class FeatureDataPort final
-        : public TrustedDataPort {
+        : public TrustedDataPort
+        , public FeatureInternal::RoiOperationPort {
     public:
         FeatureDataPort(
             const Ports& ports,
@@ -339,7 +386,15 @@ public:
             , m_state(ports.state)
             , m_ownerThread(ownerThread)
             , m_lifetime(std::move(lifetime))
+            , m_preparedAdapter(*this)
         {
+            const std::lock_guard<std::mutex> lock(PreparedPortMutex());
+            PreparedPorts()[this] = &m_preparedAdapter;
+        }
+        ~FeatureDataPort() override
+        {
+            const std::lock_guard<std::mutex> lock(PreparedPortMutex());
+            PreparedPorts().erase(this);
         }
 
         RoiReadResult GetRoi(const DataGraphSnapshot& graph,
@@ -373,6 +428,27 @@ public:
         {
             if (m_ownerThread!=std::this_thread::get_id()) return {RoiError::WrongThread};
             const auto data=GetWriteData();return data ? data->SetRoiOperationCommit(request,std::move(candidate)):RoiOperationResult{};
+        }
+        FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+            const DataGraphSnapshot& graph,
+            const RoiOperationRequest& request) const override
+        {
+            // Read-only, callable from the Feature worker: the candidate pins the
+            // prepared result instead of returning a public commit token.
+            const auto data=GetReadData();
+            auto* port=data?FeatureInternal::GetRoiOperationPort(*data):nullptr;
+            return port?port->PrepareRoiOperation(graph,request)
+                :FeatureInternal::RoiPrepareResult{};
+        }
+        RoiOperationResult CommitRoiOperation(
+            const RoiOperationRequest& request,
+            const std::shared_ptr<const RoiPreparedCandidate>& candidate) override
+        {
+            if (m_ownerThread!=std::this_thread::get_id()) return {RoiError::WrongThread};
+            const auto data=GetWriteData();
+            auto* port=data?FeatureInternal::GetRoiOperationPort(*data):nullptr;
+            return port?port->CommitRoiOperation(request,candidate)
+                :RoiOperationResult{};
         }
 
         DataGraphSnapshot GetDataGraph() const override
@@ -561,6 +637,7 @@ public:
         std::weak_ptr<SharedInteractionState> m_state;
         std::thread::id m_ownerThread;
         std::shared_ptr<FeatureLifetime> m_lifetime;
+        PreparedDataViewAdapter m_preparedAdapter;
     };
 
     class FeatureReadPort final : public ImageReadPort {
@@ -1069,6 +1146,16 @@ bool HostFeatureRuntime::Impl::AttachFeature(
         }
         catch (...) {
         }
+        // Idempotent: also covers a partial attach that installed the guard and
+        // then failed before the FeatureEntry was published.
+        try {
+            if (auto* directory =
+                    FeatureInternal::GetPartCaptureGuardDirectory(*m_ports.input)) {
+                directory->RemovePartCaptureGuard(id, attachmentId);
+            }
+        }
+        catch (...) {
+        }
         lifetime->Stop(false);
         try {
             (void)m_ports.input->DetachInput(id);
@@ -1086,6 +1173,21 @@ bool HostFeatureRuntime::Impl::AttachFeature(
         if (!feature->AttachHost(context)) {
             clearRejectedAttach();
             return false;
+        }
+        // The Feature already registered its attach-scoped capture guard; this
+        // registry instance owns the directory that the input route consults.
+        // Installation failure rolls the whole attach back.
+        auto* captureGuard = FeatureInternal::GetAttachedPartCaptureGuard(
+            feature.get(), attachmentId);
+        if (captureGuard) {
+            auto* directory = FeatureInternal::GetPartCaptureGuardDirectory(
+                *m_ports.input);
+            if (!directory
+                || !directory->InstallPartCaptureGuard(
+                    id, attachmentId, captureGuard)) {
+                clearRejectedAttach();
+                return false;
+            }
         }
         const auto insertAt = std::lower_bound(
             features.begin(), features.end(), id,
@@ -1144,6 +1246,16 @@ HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
         }
         entry->isHostDetached = true;
         entry->lifetime->Stop(true);
+        // Detach success point: the Feature implementation is about to be
+        // released, so its non-owning guard must leave this registry's
+        // directory before a same-id attachment can be installed.
+        if (m_ports.input) {
+            if (auto* directory =
+                    FeatureInternal::GetPartCaptureGuardDirectory(*m_ports.input)) {
+                directory->RemovePartCaptureGuard(entry->id,
+                    entry->lifetime ? entry->lifetime->id : 0);
+            }
+        }
     }
     if (!m_ports.input
         || !m_ports.input->DetachInput(entry->id)) {
@@ -1174,7 +1286,15 @@ bool HostFeatureRuntime::Impl::DetachFeatures()
                     std::cerr << "[Host] Feature detach pending: " << entry.id << '\n';
                     continue;
                 }
-                entry.isHostDetached=true;entry.lifetime->Stop(true);progressed=true;
+                entry.isHostDetached=true;entry.lifetime->Stop(true);
+                if (m_ports.input) {
+                    if (auto* directory =
+                            FeatureInternal::GetPartCaptureGuardDirectory(*m_ports.input)) {
+                        directory->RemovePartCaptureGuard(entry.id,
+                            entry.lifetime ? entry.lifetime->id : 0);
+                    }
+                }
+                progressed=true;
             }
             if (!m_ports.input || !m_ports.input->DetachInput(entry.id)) continue;
             features.erase(features.begin()+static_cast<std::ptrdiff_t>(index-1));
@@ -1226,4 +1346,21 @@ FeatureInternal::HostDataTransitionPort* FeatureInternal::GetHostDataTransitionP
     const std::lock_guard<std::mutex> lock(TransitionPortMutex());
     const auto found = TransitionPorts().find(&host);
     return found == TransitionPorts().end() ? nullptr : found->second;
+}
+
+FeatureInternal::PreparedDataViewPort* FeatureInternal::GetPreparedDataViewPort(
+    TrustedDataWritePort& port)
+{
+    const std::lock_guard<std::mutex> lock(PreparedPortMutex());
+    const auto found = PreparedPorts().find(&port);
+    return found == PreparedPorts().end() ? nullptr : found->second;
+}
+
+FeatureInternal::ViewLeasePort* FeatureInternal::GetViewLeasePort(
+    const HostFeatureContext& context)
+{
+    // The per-attachment view directory owns the lease capability; a plain
+    // FeatureViewDirectory (tests, independent hosts) has none and features
+    // fall back to the Phase 1 public lease.
+    return dynamic_cast<ViewLeasePort*>(context.views.get());
 }

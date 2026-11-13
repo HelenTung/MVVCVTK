@@ -16,12 +16,16 @@
 class vtkRenderWindowInteractor;
 class vtkRenderer;
 class OverlayService;
+namespace HostInternal { class FeatureViewLease; }
 struct CropOverlayTarget final {
     HostRenderViewRole role;
     std::shared_ptr<FeatureViewService> view;
     std::shared_ptr<OverlayService> overlays;
     std::string viewId;
     std::weak_ptr<const FeatureViewLease> lease;
+    // Source-only D-14 lease obtained from the Host dispatch boundary.
+    // When set, the bridge prefers it over the Phase 1 public lease.
+    std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
 };
 
 struct CropViewRequest final {
@@ -34,6 +38,10 @@ struct CropViewRequest final {
     // Build effects for an explicit Host data candidate without attaching them
     // to the currently visible strategies. Only valid with no existing bindings.
     bool isCandidateOnly=false;
+    // Source-only D-14 lease for the reference view; optional for hosts that
+    // expose no ViewLeasePort. Appended last to keep existing aggregate
+    // initialization unchanged.
+    std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
 };
 
 using CropCandidateCallback =

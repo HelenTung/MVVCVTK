@@ -1,20 +1,25 @@
 #include "DefaultNavigationPolicy.h"
 
+#include "Interaction/Internal/InteractionRoutingTypes.h"
+
 #include <cstdint>
 #include <memory>
 
 namespace {
 
+using InteractionInternal::RouterInteractionResult;
+
 void MergeResult(
-    InteractionResult& aggregate,
-    const InteractionResult& result) noexcept
+    RouterInteractionResult& aggregate,
+    const RouterInteractionResult& result) noexcept
 {
     aggregate.isHandled = aggregate.isHandled || result.isHandled;
     aggregate.isPropagationStopped =
         aggregate.isPropagationStopped || result.isPropagationStopped;
     if (!result.isSucceeded) {
         aggregate.isSucceeded = false;
-        if (aggregate.failureReason == InteractionFailureReason::None) {
+        if (aggregate.failureReason
+                == InteractionInternal::InteractionFailureReason::None) {
             aggregate.failureReason = result.failureReason;
         }
     }
@@ -64,13 +69,13 @@ private:
     InteractionEventKind m_releaseKind;
 };
 
-InteractionResult GetAllocationFailure() noexcept
+RouterInteractionResult GetAllocationFailure() noexcept
 {
     return {
         true,
         true,
         false,
-        InteractionFailureReason::StateRejected };
+        InteractionInternal::InteractionFailureReason::StateRejected };
 }
 
 } // namespace
@@ -94,17 +99,19 @@ DefaultNavigationPolicy::DefaultNavigationPolicy(
 InteractionResult DefaultNavigationPolicy::Send(
     const InteractionEvent& event)
 {
-    InteractionResult aggregate;
-    const auto from2D = m_viewer2D.Send(event);
+    RouterInteractionResult aggregate;
+    const auto from2D = InteractionInternal::ToRouterResult(
+        m_viewer2D.Send(event));
     MergeResult(aggregate, from2D);
     if (event.eventKind != InteractionEventKind::Cancel
         && from2D.isHandled) {
-        return aggregate;
+        return InteractionInternal::ToPublicResult(aggregate);
     }
 
-    const auto from3D = m_viewer3D.Send(event);
+    const auto from3D = InteractionInternal::ToRouterResult(
+        m_viewer3D.Send(event));
     MergeResult(aggregate, from3D);
-    return aggregate;
+    return InteractionInternal::ToPublicResult(aggregate);
 }
 
 InteractionDispatch DefaultNavigationPolicy::Route(
@@ -124,15 +131,18 @@ InteractionDispatch DefaultNavigationPolicy::Route(
             m_viewer2D, GetReleaseKind(event.eventKind));
     }
     catch (...) {
-        return { GetAllocationFailure(), nullptr };
+        return {
+            InteractionInternal::ToPublicResult(GetAllocationFailure()),
+            nullptr };
     }
 
-    InteractionResult aggregate;
-    const auto from2D = m_viewer2D.Send(event);
+    RouterInteractionResult aggregate;
+    const auto from2D = InteractionInternal::ToRouterResult(
+        m_viewer2D.Send(event));
     MergeResult(aggregate, from2D);
     if (from2D.isHandled) {
         return {
-            aggregate,
+            InteractionInternal::ToPublicResult(aggregate),
             from2D.isSucceeded ? std::move(capture) : nullptr };
     }
 
@@ -141,12 +151,15 @@ InteractionDispatch DefaultNavigationPolicy::Route(
             m_viewer3D, GetReleaseKind(event.eventKind));
     }
     catch (...) {
-        return { GetAllocationFailure(), nullptr };
+        return {
+            InteractionInternal::ToPublicResult(GetAllocationFailure()),
+            nullptr };
     }
-    const auto from3D = m_viewer3D.Send(event);
+    const auto from3D = InteractionInternal::ToRouterResult(
+        m_viewer3D.Send(event));
     MergeResult(aggregate, from3D);
     return {
-        aggregate,
+        InteractionInternal::ToPublicResult(aggregate),
         from3D.isHandled && from3D.isSucceeded
             ? std::move(capture) : nullptr };
 }

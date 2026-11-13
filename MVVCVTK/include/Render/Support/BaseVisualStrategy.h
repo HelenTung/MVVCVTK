@@ -7,10 +7,12 @@
 #include <vtkWeakPointer.h>
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <vector>
 
 class RenderFrameLifetime;
+namespace RenderInternal { class FrameCompletionPort; }
 
 // Host 内部主体策略基类；Feature overlay 不继承或接触该完整渲染契约。
 class BaseVisualStrategy : public AbstractVisualStrategy {
@@ -19,6 +21,10 @@ protected:
     std::weak_ptr<RenderEffect> m_renderEffect;
     std::shared_ptr<RenderEffectBinding> m_renderBinding;
     std::shared_ptr<RenderFrameLifetime> m_frameLifetime;
+    // Source-only D-05 completion bridge; both the legacy queueFrameCompletion
+    // hook and the internal EffectInternal entry consume this one port.
+    std::shared_ptr<RenderInternal::FrameCompletionPort> m_completion;
+    std::shared_ptr<std::atomic<bool>> m_completionIsCandidate;
     vtkWeakPointer<vtkRenderer> m_effectRenderer;
     RenderInputStamp m_renderInputStamp;
     RenderBindingUse m_bindingUse = RenderBindingUse::Current;

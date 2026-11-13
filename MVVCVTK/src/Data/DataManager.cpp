@@ -7,6 +7,7 @@
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "Data/VtkDataBridge.h"
 #include "Platform/Path.h"
 #include "Data/Internal/AtomicFileOutput.h"
@@ -954,6 +955,74 @@ RoiOperationResult BaseDataManager::SetRoiOperationCommit(const RoiOperationRequ
     return RoiService(*m_impl->m_graph).SetOperationCommit(request,std::move(candidate));
 }
 
+namespace {
+// Opaque payload of one prepared ROI operation. The type stays private to this
+// translation unit; the candidate factory only transports it as
+// shared_ptr<const void>. Commit copies it so a candidate is not one-shot.
+struct PreparedRoiOperation final : RoiPreparedPayload {
+    RoiOperationResult result;
+};
+} // namespace
+
+FeatureInternal::RoiPrepareResult BaseDataManager::PrepareRoiOperation(
+    const DataGraphSnapshot& graph, const RoiOperationRequest& request) const
+{
+    FeatureInternal::RoiPrepareResult prepared;
+    try {
+        auto result = RoiService::GetOperation(graph, request);
+        prepared.error = result.error;
+        prepared.message = result.message;
+        prepared.prepared = result; // Phase 1 projection for the caller's UI state
+        if (result.error != RoiError::None) return prepared;
+        auto payload = std::make_shared<PreparedRoiOperation>();
+        payload->result = std::move(result);
+        prepared.candidate =
+            RoiPreparedCandidateFactory::Create(std::move(payload));
+        if (!prepared.candidate) {
+            prepared.error = RoiError::Unavailable;
+            prepared.message = "ROI candidate allocation failed.";
+            prepared.prepared = {};
+            prepared.prepared.error = prepared.error;
+        }
+    }
+    catch (const std::bad_alloc&) {
+        prepared.error = RoiError::TooLarge;
+        prepared.message = "ROI preparation allocation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    catch (...) {
+        prepared.error = RoiError::InvalidRequest;
+        prepared.message = "ROI preparation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    return prepared;
+}
+
+RoiOperationResult BaseDataManager::CommitRoiOperation(
+    const RoiOperationRequest& request,
+    const std::shared_ptr<const RoiPreparedCandidate>& candidate)
+{
+    RoiOperationResult result;
+    if (!candidate) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI commit requires a prepared candidate.";
+        return result;
+    }
+    const auto payload = std::dynamic_pointer_cast<const PreparedRoiOperation>(
+        RoiPreparedCandidateFactory::GetPayload(*candidate));
+    if (!payload) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI candidate does not belong to this data layer.";
+        return result;
+    }
+    auto prepared = payload->result;
+    ApplyPreparedMetadata(prepared, request);
+    return RoiService(*m_impl->m_graph).SetOperationCommit(
+        request, std::move(prepared));
+}
+
 
 DataGraphSnapshot BaseDataManager::GetDataGraph() const
 {
@@ -1161,7 +1230,7 @@ bool BaseDataManager::SetSpacing(const std::array<double, 3>& spacing)
 
     auto geometry = payload->GetGeometry();
     geometry.spacing = spacing;
-    auto nextPayload = payload->CreateGeometrySnapshot(std::move(geometry));
+    auto nextPayload = DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*payload, std::move(geometry));
     if (!nextPayload || !nextPayload->GetValid()) return false;
     const DataRevisionRef nextRef{
         current->data->self.entityId,

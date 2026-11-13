@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include "Data/VtkDataBridge.h"
@@ -24,7 +25,13 @@ inline DataRevisionRef GetTestDataRef(
     return { entity, generation };
 }
 
-class TestDataPort : public TrustedDataPort {
+// Opaque payload used by the test port's prepare/commit pair. The type is
+// shared across every test translation unit that includes this header.
+struct TestPreparedRoiOperation final : RoiPreparedPayload {
+    RoiOperationResult result;
+};
+
+class TestDataPortBase : public TrustedDataPort {
 public:
     RoiReadResult GetRoi(const DataGraphSnapshot& graph,
         const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef) const override
@@ -231,7 +238,51 @@ public:
             GetSurfaceMesh(graph, meshRef) };
     }
 
-private:
+protected:
     DataGraphStore m_store;
     VtkDataBridge m_bridge;
 };
+
+// Real data graph plus the source-only ROI prepare/commit capability. All
+// Feature-facing tests use this port; the base-only variant below covers a Host
+// that did not install the capability.
+class TestDataPort
+    : public TestDataPortBase
+    , public FeatureInternal::RoiOperationPort {
+public:
+    FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+        const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
+    {
+        FeatureInternal::RoiPrepareResult prepared;
+        try {
+            auto result=RoiService::GetOperation(graph,request);
+            prepared.error=result.error;prepared.message=result.message;
+            prepared.prepared=result;
+            if(result.error!=RoiError::None)return prepared;
+            auto payload=std::make_shared<TestPreparedRoiOperation>();
+            payload->result=std::move(result);
+            prepared.candidate=RoiPreparedCandidateFactory::Create(std::move(payload));
+            if(!prepared.candidate){prepared.error=RoiError::Unavailable;prepared.message="ROI candidate allocation failed.";prepared.prepared={};prepared.prepared.error=prepared.error;}
+        }
+        catch(const std::bad_alloc&){prepared.error=RoiError::TooLarge;prepared.message="ROI preparation allocation failed.";prepared.prepared={};prepared.prepared.error=prepared.error;}
+        catch(...){prepared.error=RoiError::InvalidRequest;prepared.message="ROI preparation failed.";prepared.prepared={};prepared.prepared.error=prepared.error;}
+        return prepared;
+    }
+    RoiOperationResult CommitRoiOperation(
+        const RoiOperationRequest& request,
+        const std::shared_ptr<const RoiPreparedCandidate>& candidate) override
+    {
+        RoiOperationResult result;
+        if(!candidate){result.error=RoiError::Unavailable;result.message="ROI commit requires a prepared candidate.";return result;}
+        const auto payload=std::dynamic_pointer_cast<const TestPreparedRoiOperation>(
+            RoiPreparedCandidateFactory::GetPayload(*candidate));
+        if(!payload){result.error=RoiError::Unavailable;result.message="ROI candidate does not belong to this data port.";return result;}
+        auto prepared=payload->result;
+        ApplyPreparedMetadata(prepared,request);
+        return RoiService(m_store).SetOperationCommit(request,std::move(prepared));
+    }
+};
+
+// Same data graph without the internal capability: the Feature must fail closed
+// with RoiError::Unavailable instead of replaying a public RoiOperationResult.
+class TestDataPortWithoutRoiOperation final : public TestDataPortBase {};

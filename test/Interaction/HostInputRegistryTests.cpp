@@ -1,6 +1,7 @@
 // 测试用途：验证输入处理器注册、查找、冲突处理和注销。
 #include "HostInputRegistryTests.h"
 
+#include "Host/Internal/PartCaptureGuard.h"
 #include "Host/HostInputRegistry.h"
 #include "Host/HostRoutes.h"
 #include "Host/Types/HostRequestTypes.h"
@@ -580,6 +581,168 @@ void StartEndpointMappingCase(int& failureCount)
     registry.Stop();
 }
 
+class RecordingPartCaptureGuard final
+    : public FeatureInternal::PartCaptureGuard
+{
+public:
+    void CommitProvisional(std::string_view viewId,
+        const HostSemanticTarget&) noexcept override
+    {
+        ++commits;
+        try { lastView = std::string(viewId); } catch (...) {}
+    }
+    void RollbackProvisional(std::string_view viewId,
+        const HostSemanticTarget&) noexcept override
+    {
+        ++rollbacks;
+        try { lastView = std::string(viewId); } catch (...) {}
+    }
+    int commits = 0;
+    int rollbacks = 0;
+    std::string lastView;
+};
+
+HostSemanticTarget BuildGuardTarget()
+{
+    HostSemanticTarget target;
+    target.display = { "primary", "feature.semantic", "parts",
+        { { 1, 2 }, 1 }, { "feature.semantic", 3, 4 } };
+    target.objectId = "part-a";
+    target.sceneEpoch = 5;
+    target.resultRevision = 6;
+    return target;
+}
+
+void StartPartCaptureGuardDirectoryCase(int& failureCount)
+{
+    auto viewsA = std::make_shared<HostRouteStub>();
+    auto contextA = std::make_shared<ViewContextStub>();
+    viewsA->CreateView("primary", HostRenderViewRole::Primary3D, contextA);
+    HostInputRegistry registryA(viewsA->GetViewDirectory());
+    auto viewsB = std::make_shared<HostRouteStub>();
+    auto contextB = std::make_shared<ViewContextStub>();
+    viewsB->CreateView("primary", HostRenderViewRole::Primary3D, contextB);
+    HostInputRegistry registryB(viewsB->GetViewDirectory());
+    HostViewTargets all;
+    all.viewIds = { "primary" };
+    SetExpect(registryA.Start(all) && registryB.Start(all),
+        "Capture guard fixture should start both registries.", failureCount);
+
+    auto* directoryA =
+        FeatureInternal::GetPartCaptureGuardDirectory(registryA.GetFeaturePort());
+    auto* directoryB =
+        FeatureInternal::GetPartCaptureGuardDirectory(registryB.GetFeaturePort());
+    SetExpect(directoryA && directoryB && directoryA != directoryB,
+        "Each HostInputRegistry owns an independent capture guard directory.",
+        failureCount);
+    if (!directoryA || !directoryB) {
+        registryA.Stop();
+        registryB.Stop();
+        return;
+    }
+
+    RecordingPartCaptureGuard guardA;
+    RecordingPartCaptureGuard guardB;
+    SetExpect(
+        !directoryA->InstallPartCaptureGuard("", 11, &guardA)
+            && !directoryA->InstallPartCaptureGuard("feature.semantic", 0, &guardA)
+            && !directoryA->InstallPartCaptureGuard("feature.semantic", 11, nullptr)
+            && !directoryA->GetPartCaptureGuard("feature.semantic"),
+        "Capture guard directory rejects incomplete ownership.",
+        failureCount);
+    SetExpect(
+        directoryA->InstallPartCaptureGuard("feature.semantic", 11, &guardA)
+            && directoryA->GetPartCaptureGuard("feature.semantic") == &guardA
+            && directoryB->GetPartCaptureGuard("feature.semantic") == nullptr,
+        "Capture guard install is visible only in its own registry.",
+        failureCount);
+    SetExpect(
+        directoryA->InstallPartCaptureGuard("feature.semantic", 11, &guardA)
+            && !directoryA->InstallPartCaptureGuard("feature.semantic", 12, &guardB)
+            && !directoryA->InstallPartCaptureGuard("feature.semantic", 11, &guardB)
+            && directoryA->GetPartCaptureGuard("feature.semantic") == &guardA,
+        "Capture guard directory rejects a second owner for one feature id.",
+        failureCount);
+    directoryA->RemovePartCaptureGuard("feature.semantic", 12);
+    SetExpect(directoryA->GetPartCaptureGuard("feature.semantic") == &guardA,
+        "A stale attachment cannot remove another attachment's guard.",
+        failureCount);
+    directoryA->RemovePartCaptureGuard("feature.semantic", 11);
+    SetExpect(directoryA->GetPartCaptureGuard("feature.semantic") == nullptr
+            && directoryA ==
+                FeatureInternal::GetPartCaptureGuardDirectory(registryA.GetFeaturePort()),
+        "Capture guard removal clears only the owning attachment.",
+        failureCount);
+
+    // Routing: the registry commits an accepted takeover and rolls back every
+    // rejected or failed one on the owning instance only.
+    RecordingPartCaptureGuard routeA;
+    RecordingPartCaptureGuard routeB;
+    directoryA->InstallPartCaptureGuard("feature.semantic", 21, &routeA);
+    directoryB->InstallPartCaptureGuard("feature.semantic", 22, &routeB);
+    std::optional<HostSemanticTarget> nextTarget{ BuildGuardTarget() };
+    bool isHandled = true;
+    bool isSucceeded = true;
+    int dispatchCount = 0;
+    const auto makeBinding = [&] {
+        HostInputBinding binding;
+        binding.featureId = "feature.semantic";
+        binding.targetViews = all;
+        binding.getTarget = [&](const InteractionEvent&) { return nextTarget; };
+        binding.onTargetInput = [&](const InteractionEvent&, const HostSemanticTarget&) {
+            ++dispatchCount;
+            return InteractionResult{ isHandled, true, isSucceeded };
+        };
+        return binding;
+    };
+    SetExpect(
+        registryA.GetFeaturePort().AttachInput(makeBinding())
+            && registryB.GetFeaturePort().AttachInput(makeBinding()),
+        "Capture guard route fixture should attach both bindings.", failureCount);
+
+    contextA->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
+    SetExpect(routeA.commits == 1 && routeA.rollbacks == 0
+            && routeA.lastView == "primary"
+            && routeB.commits == 0 && routeB.rollbacks == 0,
+        "An accepted takeover commits only its own registry's guard.",
+        failureCount);
+    contextA->OnInput(BuildEvent(InteractionEventKind::PrimaryRelease));
+
+    isSucceeded = false;
+    contextA->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
+    SetExpect(routeA.commits == 1 && routeA.rollbacks == 1
+            && routeB.rollbacks == 0,
+        "A handled but failed takeover rolls its guard back.", failureCount);
+
+    isSucceeded = true;
+    isHandled = true;
+    auto invalid = *nextTarget;
+    invalid.display.viewId = "other";
+    nextTarget = invalid;
+    const int dispatchBeforeInvalid = dispatchCount;
+    contextA->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
+    SetExpect(routeA.rollbacks == 2 && dispatchCount == dispatchBeforeInvalid,
+        "A registry-rejected target is rolled back without dispatch.", failureCount);
+
+    nextTarget.reset();
+    contextA->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
+    SetExpect(routeA.rollbacks == 2,
+        "A press without a target does not touch the capture guard.", failureCount);
+
+    nextTarget = BuildGuardTarget();
+    contextB->OnInput(BuildEvent(InteractionEventKind::PrimaryPress));
+    SetExpect(routeB.commits == 1 && routeB.rollbacks == 0
+            && routeA.commits == 1 && routeA.rollbacks == 2,
+        "A second Host routes its capture to its own registry instance.",
+        failureCount);
+    contextB->OnInput(BuildEvent(InteractionEventKind::PrimaryRelease));
+
+    registryA.GetFeaturePort().DetachInput("feature.semantic");
+    registryB.GetFeaturePort().DetachInput("feature.semantic");
+    registryA.Stop();
+    registryB.Stop();
+}
+
 } // namespace
 
 int HostInputRegistrySuite::GetFailCount() const
@@ -593,5 +756,6 @@ int HostInputRegistrySuite::GetFailCount() const
     StartAtomicPressCase(failureCount);
     StartStableCallbackLifecycleCase(failureCount);
     StartEndpointMappingCase(failureCount);
+    StartPartCaptureGuardDirectoryCase(failureCount);
     return failureCount;
 }

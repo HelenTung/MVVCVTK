@@ -1,5 +1,6 @@
 #include "Host/HostInputRegistry.h"
 
+#include "Host/Internal/PartCaptureGuard.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Interaction/InteractionControllerAccess.h"
@@ -8,7 +9,9 @@
 #include <atomic>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +29,60 @@ std::uint64_t GetNextRegistryDomain() noexcept
             1, std::memory_order_relaxed);
     }
     return value;
+}
+
+// Process-lifetime port-to-directory bridge: a HostInputRegistry instance owns
+// exactly one PartCaptureGuardDirectory while the runtime only sees
+// HostInputPort&. Storage lives for the process so a StopPending session can
+// still resolve its directory during late teardown.
+std::mutex& CaptureDirectoryMutex()
+{
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+
+std::map<const HostInputPort*, FeatureInternal::PartCaptureGuardDirectory*>&
+CaptureDirectories()
+{
+    static auto* directories =
+        new std::map<const HostInputPort*, FeatureInternal::PartCaptureGuardDirectory*>;
+    return *directories;
+}
+
+bool RegisterCaptureDirectory(const HostInputPort& port,
+    FeatureInternal::PartCaptureGuardDirectory* directory) noexcept
+{
+    try {
+        const std::lock_guard<std::mutex> lock(CaptureDirectoryMutex());
+        return CaptureDirectories().emplace(&port, directory).second;
+    }
+    catch (...) {
+        return false;
+    }
+}
+
+void UnregisterCaptureDirectory(const HostInputPort& port) noexcept
+{
+    try {
+        const std::lock_guard<std::mutex> lock(CaptureDirectoryMutex());
+        CaptureDirectories().erase(&port);
+    }
+    catch (...) {
+        // noexcept teardown path: a lock failure leaves the entry in place.
+    }
+}
+
+FeatureInternal::PartCaptureGuardDirectory* FindCaptureDirectory(
+    const HostInputPort& port) noexcept
+{
+    try {
+        const std::lock_guard<std::mutex> lock(CaptureDirectoryMutex());
+        const auto found = CaptureDirectories().find(&port);
+        return found == CaptureDirectories().end() ? nullptr : found->second;
+    }
+    catch (...) {
+        return nullptr;
+    }
 }
 
 bool GetTargetMatched(
@@ -170,6 +227,91 @@ public:
         std::weak_ptr<AbstractViewContext> context;
     };
 
+    // One directory per registry instance. Entries are keyed by featureId and
+    // remember the attachment that installed them, so a stale attachment cannot
+    // read or remove another attachment's guard. The guard is a non-owning
+    // pointer owned by the attached Feature; removal happens before the Feature
+    // impl can be destroyed.
+    class CaptureGuardDirectory final
+        : public FeatureInternal::PartCaptureGuardDirectory
+    {
+    public:
+        bool InstallPartCaptureGuard(std::string_view featureId,
+            const std::uint64_t attachmentId,
+            FeatureInternal::PartCaptureGuard* guard) noexcept override
+        {
+            if (featureId.empty() || attachmentId == 0 || !guard) return false;
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                const auto found = m_entries.find(std::string(featureId));
+                if (found != m_entries.end()) {
+                    // Same attachment + same guard is an idempotent retry; any
+                    // other second owner is rejected without replacing the
+                    // first registration.
+                    return found->second.attachmentId == attachmentId
+                        && found->second.guard == guard;
+                }
+                m_entries.emplace(std::string(featureId),
+                    Entry{ attachmentId, guard });
+                return true;
+            }
+            catch (...) {
+                return false;
+            }
+        }
+
+        void RemovePartCaptureGuard(std::string_view featureId,
+            const std::uint64_t attachmentId) noexcept override
+        {
+            if (featureId.empty() || attachmentId == 0) return;
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                const auto found = m_entries.find(std::string(featureId));
+                if (found != m_entries.end()
+                    && found->second.attachmentId == attachmentId) {
+                    m_entries.erase(found);
+                }
+            }
+            catch (...) {
+                // noexcept teardown path: a lock failure leaves the entry.
+            }
+        }
+
+        FeatureInternal::PartCaptureGuard* GetPartCaptureGuard(
+            std::string_view featureId) const noexcept override
+        {
+            if (featureId.empty()) return nullptr;
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                const auto found = m_entries.find(std::string(featureId));
+                return found == m_entries.end() ? nullptr : found->second.guard;
+            }
+            catch (...) {
+                return nullptr;
+            }
+        }
+
+        bool GetIsEmpty() const noexcept
+        {
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                return m_entries.empty();
+            }
+            catch (...) {
+                return false;
+            }
+        }
+
+    private:
+        struct Entry final {
+            std::uint64_t attachmentId = 0;
+            FeatureInternal::PartCaptureGuard* guard = nullptr;
+        };
+
+        mutable std::mutex m_mutex;
+        std::map<std::string, Entry> m_entries;
+    };
+
     class InputPort final : public HostInputPort {
     public:
         explicit InputPort(Impl& owner) noexcept
@@ -268,6 +410,14 @@ public:
         , m_domain(GetNextRegistryDomain())
         , m_inputPort(*this)
     {
+        // A failed registration is fail-closed: the runtime cannot resolve this
+        // instance's directory and rejects Part capture guard installation.
+        (void)RegisterCaptureDirectory(m_inputPort, &m_captureDirectory);
+    }
+
+    ~Impl()
+    {
+        UnregisterCaptureDirectory(m_inputPort);
     }
 
     std::shared_ptr<InteractionController> controller=std::make_shared<InteractionController>();
@@ -321,6 +471,7 @@ private:
     const std::uint64_t m_domain;
     std::uint64_t m_nextBindingId = 1;
     InputPort m_inputPort;
+    CaptureGuardDirectory m_captureDirectory;
     std::vector<std::shared_ptr<Binding>> m_featureBindings;
     std::shared_ptr<Binding> m_hostBinding;
     std::vector<InstalledRoute> m_installedRoutes;
@@ -677,6 +828,17 @@ InteractionDispatch HostInputRegistry::Impl::Route(
     const auto currentOwner=InteractionControllerAccess::GetOwner(*controller,viewId);
     if(!currentOwner.empty())std::stable_sort(candidates.begin(),candidates.end(),[&](const auto& a,const auto& b){return a->featureId==currentOwner&&b->featureId!=currentOwner;});
     const std::weak_ptr<Impl> weakOwner = shared_from_this();
+    // The registry owns the takeover decision: a capture created by getTarget
+    // is committed once the Feature accepts the press and rolled back on every
+    // rejected or failed takeover, so a rejected pick never blocks the next
+    // gesture on the same view until Detach.
+    const auto notifyCapture = [this, &viewId](const Binding& binding,
+        const HostSemanticTarget& target, const bool isCommitted) noexcept {
+        auto* guard = m_captureDirectory.GetPartCaptureGuard(binding.featureId);
+        if (!guard) return;
+        if (isCommitted) guard->CommitProvisional(viewId, target);
+        else guard->RollbackProvisional(viewId, target);
+    };
     for (const auto& binding : candidates) {
         auto actionEvent=routedEvent;
         if(binding->onAction) {
@@ -697,6 +859,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
                     if (target && (target->display.viewId != viewId
                         || target->display.featureId != binding->featureId
                         || target->objectId.empty() || target->sceneEpoch == 0)) {
+                        notifyCapture(*binding, *target, false);
                         MergeResult(aggregate, GetRouteFailure(event.eventKind));
                         return { aggregate, nullptr };
                     }
@@ -709,6 +872,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
                     GetReleaseKind(event.eventKind), target,actionEvent.actionId);
             }
             catch (...) {
+                if (target) notifyCapture(*binding, *target, false);
                 MergeResult(aggregate, GetRouteFailure(event.eventKind));
                 return { aggregate, nullptr };
             }
@@ -716,6 +880,10 @@ InteractionDispatch HostInputRegistry::Impl::Route(
 
         const auto current = SendBinding(
             *binding, actionEvent, viewId, role, target);
+        if (isPress && target) {
+            notifyCapture(*binding, *target,
+                current.isHandled && current.isSucceeded);
+        }
         MergeResult(aggregate, current);
         if (isPress && current.isHandled) {
             const bool needsCleanup=!current.isSucceeded&&binding->getIsCaptureActive&&binding->getIsCaptureActive(actionEvent.actionId);
@@ -924,3 +1092,15 @@ bool HostInputRegistry::Stop()
 }
 
 std::shared_ptr<InteractionController> HostInputRegistry::GetController() const {return m_impl?m_impl->controller:nullptr;}
+
+FeatureInternal::PartCaptureGuardDirectory*
+FeatureInternal::GetPartCaptureGuardDirectory(HostInputPort& port)
+{
+    return FindCaptureDirectory(port);
+}
+
+FeatureInternal::PartCaptureGuardDirectory*
+FeatureInternal::GetPartCaptureGuardDirectory(HostInputRegistry& registry)
+{
+    return GetPartCaptureGuardDirectory(registry.GetFeaturePort());
+}

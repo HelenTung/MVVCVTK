@@ -132,9 +132,25 @@ struct FrameUse final {
     std::shared_ptr<const Product> product;std::shared_ptr<Texture> texture;
     bool hasProgram=false,failed=false;
 };
-class Binding final:public RenderEffectBinding {
+RenderInternal::EffectStatus GetInternalStatus(const RenderEffectStatus status)noexcept{
+    switch(status){case RenderEffectStatus::Idle:return RenderInternal::EffectStatus::Idle;
+    case RenderEffectStatus::Staged:return RenderInternal::EffectStatus::Staged;
+    case RenderEffectStatus::Ready:return RenderInternal::EffectStatus::Ready;
+    case RenderEffectStatus::Failed:return RenderInternal::EffectStatus::Failed;
+    case RenderEffectStatus::Committed:return RenderInternal::EffectStatus::Committed;}
+    return RenderInternal::EffectStatus::Idle;
+}
+RenderInternal::EffectState ToEffectStateInternal(const RenderEffectState& state){
+    RenderInternal::EffectState result;result.status=GetInternalStatus(state.status);
+    result.failureReason=state.failureReason;result.message=state.message;
+    result.stagedRevision=state.stagedRevision;result.activeRevision=state.activeRevision;
+    result.renderedRevision=state.renderedRevision;result.isRenderPending=state.isRenderPending;return result;
+}
+class Binding final:public RenderEffectBinding,public RenderInternal::EffectStateProvider {
 public:
-    Binding(std::shared_ptr<Shared> root,const RenderEffectTarget& target,RenderBindingUse use):m_root(std::move(root)),m_target(target),m_use(use){
+    Binding(std::shared_ptr<Shared> root,const RenderEffectTarget& target,RenderBindingUse use,
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion={}):
+        m_root(std::move(root)),m_target(target),m_use(use),m_completion(std::move(completion)){
         m_mapper=vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper);m_shader=target.shaderProperty;m_stamp=target.inputStamp;
         const std::string declarations="//VTK::Cropping::Dec\nuniform sampler3D mvvcvtk_roiVolume;\nuniform vec4 mvvcvtk_roiPalette[64];\nuniform mat4 mvvcvtk_roiToTexture;\nuniform int mvvcvtk_roiMode;\n";
         m_shader->AddFragmentShaderReplacement("//VTK::Cropping::Dec",true,declarations,false);
@@ -157,10 +173,11 @@ public:
         m_callback->SetClientData(this);m_callback->SetCallback([](vtkObject*,unsigned long,void* client,void* data){auto* self=static_cast<Binding*>(client);try{self->SetProgram(static_cast<vtkShaderProgram*>(data));}catch(...){self->Fail(RenderEffectFailure::TextureFailed,"ROI shader uniforms failed.");}});
         m_observer=m_mapper->AddObserver(vtkCommand::UpdateShaderEvent,m_callback);
     }
-    ~Binding() override {if(m_bound && m_texture)m_texture->value->Deactivate();if(m_mapper && m_observer)m_mapper->RemoveObserver(m_observer);if(m_shader){m_shader->ClearFragmentShaderReplacement("//VTK::Cropping::Dec",true);m_shader->ClearFragmentShaderReplacement("//VTK::ComputeColor::Dec",true);}}
+    ~Binding() override {if(m_completion)m_completion->BeginRetire();if(m_bound && m_texture)m_texture->value->Deactivate();if(m_mapper && m_observer)m_mapper->RemoveObserver(m_observer);if(m_shader){m_shader->ClearFragmentShaderReplacement("//VTK::Cropping::Dec",true);m_shader->ClearFragmentShaderReplacement("//VTK::ComputeColor::Dec",true);}}
     RenderInputStamp GetInputStamp()const override{return m_stamp;}
     RenderBindingUse GetBindingUse()const override{return m_use;}
     RenderEffectState GetEffectState()const override{return *m_state;}
+    RenderInternal::EffectState GetEffectStateInternal()const override{return ToEffectStateInternal(*m_state);}
     bool SetBindingUse(RenderBindingUse use)override{m_use=use;return true;}
     bool SetEffectCommit(std::uint64_t revision)override{return m_data && m_data->version==revision;}
     bool ClearEffectStage(std::uint64_t)override{return true;}
@@ -171,7 +188,11 @@ public:
         m_frame.reset();m_active=false;m_bound=false;
         try{
             auto* context=renderer?vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow()):nullptr;
-            if(!context || (m_context && m_context.GetPointer()!=context))return Fail(RenderEffectFailure::ContextLost,"ROI volume context changed.");
+            if(!context || (m_context && m_context.GetPointer()!=context)){
+                // Context retirement point; a normal per-frame OnRenderStop does not retire.
+                if(m_completion)m_completion->BeginRetire();
+                return Fail(RenderEffectFailure::ContextLost,"ROI volume context changed.");
+            }
             context->MakeCurrent();m_context=context;
             auto next=m_root->product;
             // A view may validate a new source before the owner tick retires its
@@ -212,12 +233,27 @@ public:
             const auto state=m_state;const auto pending=m_pendingFrames;const auto revision=m_data->version;
             m_state->status=RenderEffectStatus::Staged;m_state->failureReason=RenderEffectFailure::None;m_state->message.clear();m_state->stagedRevision=revision;
             bool queued=false;
-            try{queued=m_target.queueFrameCompletion([use,state,pending,revision](RenderFrameOutcome frame){
-                if(*pending)--*pending;state->isRenderPending=*pending>0;
-                if(state->stagedRevision!=revision)return;
-                if(frame.isSucceeded && frame.isPresented && use->hasProgram && !use->failed){state->renderedRevision=revision;state->activeRevision=revision;state->status=RenderEffectStatus::Ready;}
-                else if(!frame.isSucceeded || use->failed || !use->hasProgram){state->status=RenderEffectStatus::Failed;state->failureReason=RenderEffectFailure::ContextLost;state->message="ROI volume frame was not validated.";}
-            });}catch(...){}
+            try{
+                if(m_completion){
+                    const bool isCandidate=m_use==RenderBindingUse::Candidate;
+                    queued=m_completion->Queue([use,state,pending,revision,isCandidate](RenderInternal::FrameOutcome frame){
+                        if(*pending)--*pending;state->isRenderPending=*pending>0;
+                        if(state->stagedRevision!=revision)return;
+                        // Candidate/back-buffer uses are validated by the fence;
+                        // the internal port already reports isPresented=false for them.
+                        const bool isPresented=frame.isPresented||isCandidate;
+                        if(frame.isSucceeded && isPresented && use->hasProgram && !use->failed){state->renderedRevision=revision;state->activeRevision=revision;state->status=RenderEffectStatus::Ready;}
+                        else if(!frame.isSucceeded || use->failed || !use->hasProgram){state->status=RenderEffectStatus::Failed;state->failureReason=RenderEffectFailure::ContextLost;state->message="ROI volume frame was not validated.";}
+                    });
+                } else {
+                    queued=m_target.queueFrameCompletion([use,state,pending,revision](RenderFrameOutcome frame){
+                        if(*pending)--*pending;state->isRenderPending=*pending>0;
+                        if(state->stagedRevision!=revision)return;
+                        if(frame.isSucceeded && frame.isPresented && use->hasProgram && !use->failed){state->renderedRevision=revision;state->activeRevision=revision;state->status=RenderEffectStatus::Ready;}
+                        else if(!frame.isSucceeded || use->failed || !use->hasProgram){state->status=RenderEffectStatus::Failed;state->failureReason=RenderEffectFailure::ContextLost;state->message="ROI volume frame was not validated.";}
+                    });
+                }
+            }catch(...){}
             if(!queued)return Fail(RenderEffectFailure::ContextLost,"ROI volume frame use was rejected before sampling.");
             ++*pending;m_state->isRenderPending=true;m_frame=std::move(use);m_active=true;RefreshProgram();return m_state->status!=RenderEffectStatus::Failed;
         }catch(const std::bad_alloc&){return Fail(RenderEffectFailure::ResourceLimit,"ROI volume allocation failed.");}catch(...){return Fail(RenderEffectFailure::TextureFailed,"ROI volume preparation failed.");}
@@ -248,7 +284,8 @@ private:
             if(!accepted || !program->SetUniformi("mvvcvtk_roiVolume",m_texture->value->GetTextureUnit()) || !palette
                 || !program->SetUniformMatrix4x4("mvvcvtk_roiToTexture",column.data())){Fail(RenderEffectFailure::CompileFailed,"ROI volume shader uniforms unavailable.");return;}if(m_frame)m_frame->hasProgram=true;}
     }
-    std::shared_ptr<Shared> m_root;RenderEffectTarget m_target;RenderBindingUse m_use;RenderInputStamp m_stamp;std::array<double,16> m_local=roiIdentityMatrix;
+    std::shared_ptr<Shared> m_root;RenderEffectTarget m_target;RenderBindingUse m_use;
+    std::shared_ptr<RenderInternal::FrameCompletionPort> m_completion;RenderInputStamp m_stamp;std::array<double,16> m_local=roiIdentityMatrix;
     vtkWeakPointer<vtkOpenGLGPUVolumeRayCastMapper> m_mapper;vtkWeakPointer<vtkShaderProperty> m_shader;vtkWeakPointer<vtkShaderProgram> m_program;vtkWeakPointer<vtkOpenGLRenderWindow> m_context;
     vtkSmartPointer<vtkCallbackCommand> m_callback=vtkSmartPointer<vtkCallbackCommand>::New();unsigned long m_observer=0;
     std::shared_ptr<const Product> m_data;std::shared_ptr<Texture> m_texture;std::shared_ptr<RenderEffectState> m_state=std::make_shared<RenderEffectState>();
@@ -256,12 +293,28 @@ private:
     bool m_active=false,m_bound=false,m_settingProgram=false;
 };
 }
-class Effect::Impl final {public:std::shared_ptr<Shared> state=std::make_shared<Shared>();std::vector<std::weak_ptr<RenderEffectBinding>> bindings;};
+class Effect::Impl final {
+public:
+    std::shared_ptr<RenderEffectBinding> Build(const RenderEffectTarget& target,RenderBindingUse use,
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion){
+        if(target.targetKind!=RenderTargetKind::Volume || !target.shaderProperty
+            || !vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper)
+            || (!completion && !target.queueFrameCompletion))return {};
+        auto binding=std::make_shared<Binding>(state,target,use,std::move(completion));
+        bindings.erase(std::remove_if(bindings.begin(),bindings.end(),[](const auto& item){return item.expired();}),bindings.end());
+        bindings.push_back(binding);return binding;
+    }
+    std::shared_ptr<Shared> state=std::make_shared<Shared>();
+    std::vector<std::weak_ptr<RenderEffectBinding>> bindings;
+};
 Effect::Effect():m_impl(std::make_unique<Impl>()){}Effect::~Effect()=default;
 void Effect::SetProduct(std::shared_ptr<const Product> product){m_impl->state->product=std::move(product);}
 RenderEffectState Effect::GetState()const{RenderEffectState result;for(const auto& weak:m_impl->bindings)if(const auto b=weak.lock()){if(b->GetBindingUse()!=RenderBindingUse::Current)continue;const auto state=b->GetEffectState();if(state.status==RenderEffectStatus::Failed)return state;if(state.stagedRevision>=result.stagedRevision)result=state;}return result;}
 std::shared_ptr<RenderEffectBinding> Effect::BuildEffectBinding(const RenderEffectTarget& target,RenderBindingUse use){
-    if(target.targetKind!=RenderTargetKind::Volume || !target.shaderProperty || !vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper) || !target.queueFrameCompletion)return {};
-    auto binding=std::make_shared<Binding>(m_impl->state,target,use);m_impl->bindings.erase(std::remove_if(m_impl->bindings.begin(),m_impl->bindings.end(),[](const auto& item){return item.expired();}),m_impl->bindings.end());m_impl->bindings.push_back(binding);return binding;
+    return m_impl->Build(target,use,{});
+}
+std::shared_ptr<RenderEffectBinding> Effect::BuildEffectBindingInternal(const RenderEffectTarget& target,RenderBindingUse use,
+    std::shared_ptr<RenderInternal::FrameCompletionPort> completion){
+    return m_impl->Build(target,use,std::move(completion));
 }
 }

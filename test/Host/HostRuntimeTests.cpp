@@ -1111,6 +1111,156 @@ bool GetActualDetachPendingFrameValid()
         && window->draws == 0 && session.Stop() && completions == 1;
 }
 
+// Session-level D-01 wiring: the runtime installs the Feature's attach-scoped
+// capture guard into the HostInputRegistry instance that owns the input port,
+// routes commit/rollback through it, and removes it on detach success.
+class RuntimeCaptureGuardProbe final
+    : public HostFeature
+    , public FeatureInternal::PartCaptureGuard
+{
+public:
+    explicit RuntimeCaptureGuardProbe(std::string id) : m_id(std::move(id)) {}
+
+    std::string_view GetFeatureId() const noexcept override { return m_id; }
+
+    bool AttachHost(const HostFeatureContext& context) override
+    {
+        if (!context.host || m_host) return false;
+        if (!context.host->SetActiveViews({ "detach" })) return false;
+        const auto attachmentId = context.host->GetAttachmentId();
+        if (attachmentId == 0
+            || !FeatureInternal::RegisterAttachedPartCaptureGuard(
+                this, attachmentId, this)) {
+            return false;
+        }
+        HostInputBinding binding;
+        binding.featureId = m_id;
+        binding.targetViews.viewIds = { "detach" };
+        binding.getTarget = [this](const InteractionEvent&) {
+            HostSemanticTarget target;
+            target.display.viewId = "detach";
+            target.display.featureId = m_id;
+            target.display.localId = "parts";
+            target.sceneEpoch = 1;
+            target.objectId = "part";
+            return std::optional<HostSemanticTarget>{ std::move(target) };
+        };
+        binding.onTargetInput = [this](const InteractionEvent&,
+            const HostSemanticTarget&) {
+            return InteractionResult{ true, true, m_isAccepted };
+        };
+        if (!context.host->AttachInput(std::move(binding))) {
+            FeatureInternal::UnregisterAttachedPartCaptureGuard(this, attachmentId);
+            return false;
+        }
+        m_host = context.host;
+        m_attachmentId = attachmentId;
+        return true;
+    }
+
+    bool DetachHost() override
+    {
+        if (m_host) (void)m_host->DetachInput(m_id);
+        if (m_attachmentId != 0) {
+            FeatureInternal::UnregisterAttachedPartCaptureGuard(
+                this, m_attachmentId);
+        }
+        m_host.reset();
+        m_attachmentId = 0;
+        return true;
+    }
+
+    bool OnHostTick() override { return true; }
+
+    void CommitProvisional(std::string_view viewId,
+        const HostSemanticTarget&) noexcept override
+    {
+        ++commits;
+        lastView = std::string(viewId);
+    }
+    void RollbackProvisional(std::string_view viewId,
+        const HostSemanticTarget&) noexcept override
+    {
+        ++rollbacks;
+        lastView = std::string(viewId);
+    }
+
+    bool m_isAccepted = true;
+    int commits = 0;
+    int rollbacks = 0;
+    std::string lastView;
+
+private:
+    std::string m_id;
+    std::shared_ptr<FeatureHostControl> m_host;
+    std::uint64_t m_attachmentId = 0;
+};
+
+bool GetRuntimePartCaptureDirectoryValid()
+{
+    auto window = vtkSmartPointer<DetachWindowProbe>::New();
+    auto interactor = vtkSmartPointer<DetachInteractorProbe>::New();
+    window->SetInteractor(interactor);
+    interactor->SetRenderWindow(window);
+    HostRenderViewConfig view;
+    view.id = "detach";
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = window;
+    view.inputMode = HostInputMode::HostInjected;
+    HostSessionConfig config;
+    // Host-driven sessions enable the input gate at BuildSession; no standalone
+    // render start is needed to exercise the registry route.
+    config.driveMode = HostDriveMode::HostDriven;
+    config.renderViews = { view };
+    VtkAppHostSession session(std::move(config));
+    struct StopSession final {
+        VtkAppHostSession& session;
+        ~StopSession() { (void)session.Stop(); }
+    } stop{ session };
+    auto first = std::make_shared<RuntimeCaptureGuardProbe>("runtime.capture.probe");
+    auto second = std::make_shared<RuntimeCaptureGuardProbe>("runtime.capture.probe");
+    if (!session.BuildSession() || !session.AttachFeature(first)
+        || !session.GetInputEndpoint()) {
+        std::cerr << "Runtime capture guard: session setup failed\n";
+        return false;
+    }
+    HostInputEvent press;
+    press.viewId = "detach";
+    press.kind = HostInputKind::PrimaryPress;
+    press.x = 10;
+    press.y = 10;
+    // The probe's target is deliberately not in the committed scene, so the
+    // FeatureHostControl wrapper rejects it before the Feature callback. A
+    // rollback is therefore only observable when the runtime installed the
+    // attach-scoped guard into this session's input registry.
+    const auto rejected = session.GetInputEndpoint()->SendInput(press);
+    const bool isInstalledAndRolledBack = !rejected.isSucceeded
+        && first->commits == 0 && first->rollbacks == 1
+        && first->lastView == "detach";
+    const bool isDetached = session.DetachFeature(*first);
+    // A same-id attachment is rejected while the previous guard is still in the
+    // instance directory, so success proves the detach success point removed it
+    // and the next attach installed its own guard.
+    const bool isReattached = session.AttachFeature(second);
+    const auto secondRejected = isReattached
+        ? session.GetInputEndpoint()->SendInput(press) : HostInputResult{};
+    const bool isSecondInstalled = isReattached && !secondRejected.isSucceeded
+        && second->commits == 0 && second->rollbacks == 1
+        && first->rollbacks == 1;
+    const bool isSecondDetached = isReattached && session.DetachFeature(*second);
+    if (!isInstalledAndRolledBack || !isDetached || !isSecondInstalled
+        || !isSecondDetached) {
+        std::cerr << "Runtime capture guard: rejected=" << rejected.isSucceeded
+            << " first=" << first->commits << '/' << first->rollbacks
+            << " detached=" << isDetached << " reattached=" << isReattached
+            << " second=" << second->commits << '/' << second->rollbacks
+            << " secondRejected=" << secondRejected.isSucceeded
+            << " secondDetached=" << isSecondDetached << '\n';
+        return false;
+    }
+    return true;
+}
+
 class ReadyProbe final : public IStateEventSink {
 public:
     void SendFlags(UpdateFlags flags) override {
@@ -1363,5 +1513,7 @@ int main(int argc, char** argv)
     check(GetAutoDisplayDefaultsFailCount() == 0, "automatic display defaults and asynchronous fallback lifecycle");
     check(GetInternalRegistryBridgeTests(),
         "internal registration bridges fail closed and isolate owner threads");
+    check(GetRuntimePartCaptureDirectoryValid(),
+        "runtime installs, routes and removes the attach-scoped Part capture guard");
     return failures;
 }

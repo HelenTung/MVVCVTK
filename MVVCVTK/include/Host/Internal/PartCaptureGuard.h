@@ -15,6 +15,7 @@
 #include <thread>
 #include <type_traits>
 
+class HostInputPort;
 class HostInputRegistry;
 
 // Source-only capture transaction guard. The attach candidate is scoped to one
@@ -168,6 +169,10 @@ inline PartCaptureGuard* GetAttachedPartCaptureGuard(const HostFeature* feature,
     }
 }
 
+// Instance directory bridge. Each HostInputRegistry owns exactly one directory;
+// the runtime only holds HostInputPort&, so the port overload resolves the
+// owning registry instance without widening the public HostInputPort surface.
+PartCaptureGuardDirectory* GetPartCaptureGuardDirectory(HostInputPort& port);
 PartCaptureGuardDirectory* GetPartCaptureGuardDirectory(HostInputRegistry& registry);
 
 } // namespace FeatureInternal

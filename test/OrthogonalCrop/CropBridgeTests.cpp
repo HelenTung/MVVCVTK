@@ -3,6 +3,7 @@
 #include "../TestDataPort.h"
 
 #include "Algorithms/CropAlgorithm.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Interaction/CropBridge.h"
 #include "Render/CropShaderController.h"
 #include "Render/Strategies/IsoSurfaceStrategy.h"
@@ -253,12 +254,13 @@ struct Fixture final {
     vtkSmartPointer<vtkRenderWindow> window=vtkSmartPointer<vtkRenderWindow>::New();
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
     std::shared_ptr<FeatureViewLease> lease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> internalLease;
     CropInputSnapshot input;
     std::shared_ptr<CropServiceStub> service;
     CropViewRequest view;
     CropBridge bridge;
     bool ready=false;
-    Fixture() {
+    explicit Fixture(std::shared_ptr<HostInternal::FeatureViewLease> internal={}) {
         image->SetDimensions(4,4,4);image->AllocateScalars(VTK_FLOAT,1);
         std::fill_n(static_cast<float*>(image->GetScalarPointer()),64,1.0f);
         input=BuildGraphInput(data,image,{0,3,0,3,0,3});
@@ -266,6 +268,8 @@ struct Fixture final {
         interactor->SetRenderWindow(window);
         service=std::make_shared<CropServiceStub>(RenderInputStamp{input.data->self},renderer);
         view={interactor,renderer,lease,service,{service}};
+        internalLease=std::move(internal);
+        view.internalLease=internalLease;
         ready=bridge.StartView(view)&&bridge.SetCropInput(input);
         renderer->ResetCamera(input.inputModelBounds.data());window->Render();
     }
@@ -736,6 +740,34 @@ bool GetGeometryProjectionLifecycle() {
     return Check(second->attached.empty() && f.bridge.ClearBindings(),
         "stopped geometry lease retained its overlay");
 }
+bool GetInternalLeasePreference() {
+    auto internal=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    Fixture f(internal);
+    if(!Check(f.ready&&f.bridge.GetCropActive()&&f.bridge.SwitchCropBox(),
+        "active internal lease was not accepted"))return false;
+    if(!internal->StopLease())return false;
+    if(!Check(!f.bridge.GetCropActive()&&!f.bridge.SwitchCropBox(),
+        "stopped internal lease did not close business entry"))return false;
+    // Owner-thread cleanup stays possible after the lease stops.
+    if(!Check(f.bridge.ClearBindings(),"stopped internal lease blocked owner cleanup"))return false;
+    auto foreign=std::make_shared<HostInternal::FeatureViewLease>(std::thread::id{});
+    Fixture rejected(foreign);
+    return Check(!rejected.ready,
+        "foreign internal lease was accepted because the public lease was live");
+}
+bool GetGeometryInternalLeasePreference() {
+    Fixture f;
+    auto port=std::make_shared<GeometryPort>();
+    auto internal=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,port,"slice",f.lease,internal}};
+    if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropSphere())return false;
+    if(!Check(port->attached.size()==1,
+        "active internal geometry lease did not attach its overlay"))return false;
+    if(!internal->StopLease())return false;
+    f.bridge.RefreshWidgetTransform();
+    return Check(port->attached.empty(),
+        "stopped internal geometry lease retained its overlay");
+}
 }
 
 int CropBridgeSuite::GetFailCount() const
@@ -755,5 +787,7 @@ int CropBridgeSuite::GetFailCount() const
     run(GetSourcePreviewCommit(),"candidate source replay and no-fail adoption");
     run(GetStoppedLeaseCleanup(),"stopped lease cancellation and document cleanup");
     run(GetGeometryProjectionLifecycle(),"geometry projection lease, rollback and None reentry");
+    run(GetInternalLeasePreference(),"D-14 internal lease owner/active preference");
+    run(GetGeometryInternalLeasePreference(),"D-14 internal geometry lease liveness");
     return failures;
 }

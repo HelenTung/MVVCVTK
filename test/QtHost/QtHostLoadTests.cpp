@@ -2487,6 +2487,21 @@ bool GetHostResultValid()
         || emptySession.GetImageReadState()) {
         return false;
     }
+    // D-09 Phase 1: the final admission surface maps every rejection to a
+    // stable reason; an empty callback is rejected before readiness.
+    int emptyReadCount = 0;
+    const auto emptyRead = emptySession.StartImageReadAdmission(
+        ImageReadRequest{},
+        [&emptyReadCount](ImageReadResult) { ++emptyReadCount; });
+    const auto invalidRead = emptySession.StartImageReadAdmission(
+        ImageReadRequest{}, {});
+    if (emptyRead.status != ImageReadAdmissionStatus::Rejected
+        || emptyRead.reason != ImageReadRejectionReason::Unavailable
+        || invalidRead.status != ImageReadAdmissionStatus::Rejected
+        || invalidRead.reason != ImageReadRejectionReason::InvalidRequest
+        || emptyReadCount != 0) {
+        return false;
+    }
 
     HostSessionConfig config;
     auto views = GetLoadViews();
@@ -2615,6 +2630,9 @@ bool GetHostResultValid()
         [&rejectedReadCount](ImageReadResult) {
             ++rejectedReadCount;
         });
+    // D-09: Busy/QueueFull/Stopping collapse to the stable Busy reason.
+    const auto busyFinalAdmission = session.StartImageReadAdmission(
+        ImageReadRequest{}, [](ImageReadResult) {});
     for (int poll = 0; (imageReadCount == 0 || reentrantReadCount == 0)
         && poll < pollCount; ++poll) {
         if (!sendTimer()) return false;
@@ -2629,6 +2647,8 @@ bool GetHostResultValid()
         || reentrantAdmission != ImageReadAdmission::Accepted
         || reentrantReadCount != 1
         || rejectedReadCount != 0
+        || busyFinalAdmission.status != ImageReadAdmissionStatus::Rejected
+        || busyFinalAdmission.reason != ImageReadRejectionReason::Busy
         || imageRead.error != ImageReadError::None
         || !imageRead.state
         || imageRead.state->dims
@@ -2636,6 +2656,23 @@ bool GetHostResultValid()
         || !imageRead.state->values
         || imageRead.state->values->size()
             != 8 * sizeof(float)) {
+        return false;
+    }
+
+    // D-09: an idle session accepts the final admission form and still
+    // delivers exactly one completion.
+    int finalReadCount = 0;
+    const auto finalAdmission = session.StartImageReadAdmission(
+        ImageReadRequest{},
+        [&finalReadCount](ImageReadResult) { ++finalReadCount; });
+    for (int poll = 0; finalReadCount == 0 && poll < pollCount; ++poll) {
+        if (!sendTimer()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (int poll = 0; poll < 3; ++poll) {
+        if (!sendTimer()) return false;
+    }
+    if (finalAdmission.status != ImageReadAdmissionStatus::Accepted || finalReadCount != 1) {
         return false;
     }
 

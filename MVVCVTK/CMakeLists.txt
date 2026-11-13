@@ -695,6 +695,7 @@ BuildSourceHeaders(
     include/Render/Contracts/SlicePlaneState.h
     include/Data/Internal/DataLifetimeAccess.h
     include/Data/Internal/DataTransactionResources.h
+    include/Data/Internal/PayloadFactories.h
     include/Data/Internal/RoiPreparedCandidate.h
     include/Data/Internal/VtkPreparedDataView.h
     include/Host/Internal/FeatureDataTransition.h
