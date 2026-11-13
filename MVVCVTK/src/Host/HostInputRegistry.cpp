@@ -385,20 +385,35 @@ bool HostInputRegistry::Impl::Start(const HostViewTargets& allViews)
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{context.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         const auto result=view?view->CancelCurrentCapture():InteractionResult{};
-        return ActionTriggerResult{!result.isHandled?ActionTriggerStatus::Unavailable:result.isSucceeded?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,0};
+        return MakeActionTriggerResult(
+            result.isHandled && result.isSucceeded
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            result.isHandled && result.isSucceeded
+                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+            0);
     });
     NavigationBindings::RegisterActions(*controller,[weakOwner](std::string_view id,const ActionContext& c){
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         const auto status=view?view->TriggerNavigation(id,c.input):NavigationStatus::Unbound;
-        return ActionTriggerResult{status==NavigationStatus::Applied?ActionTriggerStatus::Completed:status==NavigationStatus::Busy?ActionTriggerStatus::Busy:status==NavigationStatus::Unbound||status==NavigationStatus::Unsupported?ActionTriggerStatus::Unavailable:ActionTriggerStatus::Failed,0};
+        return MakeActionTriggerResult(
+            status==NavigationStatus::Applied
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            status==NavigationStatus::Applied
+                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+            0);
     });
     InteractionControllerAccess::SetFallbackAction(*controller,[weakOwner](std::string_view id,const ActionContext& c){
         if(id!="interaction.cancel")return ActionTriggerResult{};
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         if(!view||view->GetToolMode()==ToolMode::Navigation)return ActionTriggerResult{};
-        return ActionTriggerResult{view->SetToolMode(ToolMode::Navigation)?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,0};
+        return MakeActionTriggerResult(
+            view->SetToolMode(ToolMode::Navigation)
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            view->GetToolMode()==ToolMode::Navigation
+                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+            0);
     });
     InteractionControllerAccess::SetBindingsChanged(*controller,[weakOwner] {
         const auto owner=weakOwner.lock();if(!owner)return;
@@ -494,7 +509,12 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
                 if(value->onTrigger)return value->onTrigger(id,c);
                 InteractionEvent e;e.viewId=c.viewId;e.area=c.area;e.actionId=id;
                 const auto result=owner->SendBinding(*value,e,c.viewId,HostRenderViewRole::Auxiliary);
-                return ActionTriggerResult{!result.isHandled?ActionTriggerStatus::Unavailable:result.isSucceeded?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,0};
+                return MakeActionTriggerResult(
+                    result.isHandled && result.isSucceeded
+                        ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+                    result.isHandled && result.isSucceeded
+                        ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+                    0);
             })) {InteractionControllerAccess::RemoveOwner(*controller,value->featureId);return false;}
         }
         if(value->onBindingsChanged)for(const auto& id:ids)value->onBindingsChanged(controller->GetBindings(BindingScope::View(id)));

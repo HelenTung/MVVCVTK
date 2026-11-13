@@ -8,6 +8,8 @@
 #include "Render/Contracts/OverlayService.h"
 #include "Model/PartCatalog.h"
 #include "Data/DataPayloads.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Services/PartSegmentationService.h"
 
 #include <vtkImageData.h>
@@ -251,8 +253,14 @@ PartSegmentationResult BuildResult(
 
 } // namespace
 
-class PartSegmentationHostFeature::Impl final {
+class PartSegmentationHostFeature::Impl final : public FeatureInternal::OperationStateProvider {
 public:
+    ~Impl()
+    {
+        if (m_registeredFeature && m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
+        }
+    }
     explicit Impl(PartSegmentationConfig value)
         : m_config(std::move(value))
     {
@@ -270,7 +278,15 @@ public:
         DataRevisionRef resultSet,
         PartSegmentationCallback onComplete);
     PartSegmentationState GetState() const;
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        std::vector<HostInternal::FeatureOperationState> result;
+        for (const auto& state : GetPublicOperationStates()) result.push_back(HostInternal::ToInternal(state));
+        return result;
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
     PartSegmentationAdmission SendEditRequest(PartEditRequest request,
         PartSegmentationCallback onComplete);
     std::shared_ptr<const PartEditPreview> GetEditPreview() const;
@@ -994,7 +1010,7 @@ PartSegmentationState PartSegmentationHostFeature::Impl::GetState() const
     return state;
 }
 
-std::vector<FeatureOperationState> PartSegmentationHostFeature::Impl::GetOperationStates() const
+std::vector<FeatureOperationState> PartSegmentationHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetIsOwnerThread() || m_isClosing) return {};
     std::vector<FeatureOperationState> states;
@@ -2885,15 +2901,38 @@ bool PartSegmentationHostFeature::AttachHost(
 {
     [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
     if (!m_impl || !m_impl->AttachHost(context)) return false;
-    if (m_impl->AttachInput(weak_from_this())) return true;
-    (void)m_impl->DetachHost();
-    return false;
+    if (!m_impl->AttachInput(weak_from_this())) {
+        (void)m_impl->DetachHost();
+        return false;
+    }
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // Independent test ports may not expose an attachment id; keep the legacy
+    // virtual fallback there. A real Host always supplies a non-zero id.
+    if (attachmentId != 0) {
+        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+            (void)m_impl->DetachHost();
+            return false;
+        }
+        m_impl->m_registeredFeature = this;
+        m_impl->m_attachmentId = attachmentId;
+    }
+    return true;
 }
 
 bool PartSegmentationHostFeature::DetachHost()
 {
     [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
-    return !m_impl || m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 
 bool PartSegmentationHostFeature::OnHostTick()
@@ -2932,7 +2971,7 @@ PartSegmentationState PartSegmentationHostFeature::GetState() const
 
 std::vector<FeatureOperationState> PartSegmentationHostFeature::GetOperationStates() const
 {
-    return m_impl ? m_impl->GetOperationStates() : std::vector<FeatureOperationState>{};
+    return m_impl ? m_impl->GetPublicOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 std::shared_ptr<const PartSetSnapshot>

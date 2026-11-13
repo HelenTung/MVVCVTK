@@ -149,6 +149,7 @@ struct RoiDefinition final {
 };
 
 enum class RoiBoundaryDisplay : std::uint8_t { Default, AllOnTop, Off };
+// Deprecated (B4 removal): use RoiEditingInternal::HighlightState.
 enum class RoiHighlightState : std::uint8_t { Unselected, Interactive, Selected };
 struct RoiPresentationSettings final {
     bool volumeEnabled = false;
@@ -180,7 +181,9 @@ struct RoiDescriptor final {
 enum class RoiError : std::uint8_t {
     None, Unavailable, WrongThread, InvalidRequest, InvalidGeometry,
     UnsupportedRoi, MissingInput, SourceMismatch, SourceUnresolved,
-    RevisionConflict, TooLarge, Cancelled, CommitFailed, Pending, DeadlineExceeded
+    RevisionConflict, TooLarge, Cancelled, CommitFailed,
+    Pending, // Deprecated in B2 Phase 1: use RoiEditingAdmission; removal in B4.
+    DeadlineExceeded
 };
 
 enum class RoiAction : std::uint8_t { Create, SetGeometry, SetMetadata, Copy, Remove };
@@ -329,6 +332,7 @@ struct RoiOperationResult final {
     DataCommitId commitId = 0;
     std::string message;
     // 临时候选绑定输入、参数和输出几何；不进入正式 ROI 或归档。
+    // B2 Phase 1 deprecated; removal in B4.
     std::string preparedSignature;
     DataProvenance provenance;
 };

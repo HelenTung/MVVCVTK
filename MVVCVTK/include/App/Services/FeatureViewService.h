@@ -34,6 +34,7 @@ public:
 };
 
 // Lease 仅证明 owner-thread session 仍有效；它不是互斥锁。
+// Deprecated (B4 removal): use HostInternal::FeatureViewLease.
 class FeatureViewLease final {
 public:
     explicit FeatureViewLease(

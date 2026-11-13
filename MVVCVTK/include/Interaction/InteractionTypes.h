@@ -10,7 +10,7 @@
 enum class InteractionEventKind
 {
     None,
-    Timer,
+    Timer, // Deprecated in B2 Phase 1: router-internal event; removal in B4.
     WheelForward,
     WheelBackward,
     PrimaryPress,
@@ -23,8 +23,8 @@ enum class InteractionEventKind
     KeyPress,
     KeyRelease,
     TextInput,
-    ViewInteraction,
-    Exit,
+    ViewInteraction, // Deprecated in B2 Phase 1: router-internal; removal in B4.
+    Exit,            // Deprecated in B2 Phase 1: router-internal; removal in B4.
     Cancel
 };
 
@@ -79,6 +79,7 @@ struct InteractionEvent
 //   isPropagationStopped = true → RenderContext 应阻止底层事件继续传播
 //   isSucceeded          = false → 事件已接管，但底层状态或渲染写入被拒绝
 // ─────────────────────────────────────────────────────────────────────
+// Deprecated (B4 removal): use InteractionInternal::InteractionFailureReason.
 enum class InteractionFailureReason {
     None,
     StateRejected,
@@ -91,6 +92,7 @@ struct InteractionResult
     bool isHandled = false; // true 表示已消费；FirstMatch 据此停止，Broadcast 仅做 OR 聚合
     bool isPropagationStopped = false; // true 由 Router 做 OR 聚合，Context 随后停止底层传播
     bool isSucceeded = true; // 与事件所有权独立；false 时 failureReason 说明失败层级
+    // B2 Phase 1 deprecated; removal in B4.
     InteractionFailureReason failureReason =
         InteractionFailureReason::None;
 };

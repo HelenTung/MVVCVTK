@@ -5,6 +5,7 @@
 #include "Data/DataPayloads.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Render/Support/FeatureOverlayBase.h"
 #include "Render/Support/SliceContourPlane.h"
 #include "RoiSparseGeometry.h"
@@ -869,6 +870,10 @@ private:
 class RoiEditingHostFeature::Impl final {
 public:
     explicit Impl(RoiEditingConfig config):m_config(std::move(config)) {}
+    // Phase 1 async completion records (B2). One active record per kind; a new
+    // request supersedes the old record and terminates it once.
+    RoiEditingCompletion m_commitCompletion;
+    RoiOperationCompletion m_operationCompletion;
     ~Impl()
     {
         // 析构的最后防线不依赖 owner 线程；先唤醒生产者，再等待其退出。
@@ -1311,17 +1316,17 @@ public:
         for(const auto& item:m_shown)if(item.second.isVisible && item.second.read && item.second.presentation.volumeEnabled && GetSourceVisible(item.second.source)){auto settings=item.second.presentation;if(!(item.second.hasCustomPresentation && item.second.presentation.hasExplicitColour)){if(item.second.presentation.isColourByObject)settings.colour=GetObjectColour(item.first);else if(m_highlightedRoi && *m_highlightedRoi==item.first)settings.colour=InteractionTheme::selected;}groups[item.second.source].push_back({item.second.read,settings});}
         for(auto it=m_volumeBindings.begin();it!=m_volumeBindings.end();){const auto stamp=it->second.view->GetRenderInputStamp();
             if(!stamp || stamp->dataRevision!=it->second.source || !groups.count(it->second.source)){it->second.view->DetachRenderEffect(it->second.effect.get());it->second.view->SetRenderNeeded();it=m_volumeBindings.erase(it);}else{it->second.effect->SetProduct({});it->second.view->SetRenderNeeded();++it;}}
-        m_state.volumeDisplay.reset();
+        m_volumeEffectState.reset();
         for(const auto& group:groups){
-            if(!EnsureVolumeBindings(group.first)){RenderEffectState failure;failure.status=RenderEffectStatus::Failed;failure.failureReason=RenderEffectFailure::Unsupported;failure.message="ROI volume effect slot is occupied or unavailable.";m_state.volumeDisplay=failure;continue;}
+            if(!EnsureVolumeBindings(group.first)){RenderInternal::EffectState failure;failure.status=RenderInternal::EffectStatus::Failed;failure.failureReason=RenderEffectFailure::Unsupported;failure.message="ROI volume effect slot is occupied or unavailable.";m_volumeEffectState=failure;continue;}
             DisplayWork work;work.source=m_data->GetData(graph,group.first);work.volume=VolumeWork{group.second,m_volumeVersion};std::vector<DataRevisionRef> refs{group.first};
             for(const auto& input:group.second){const auto deps=input.read->GetDependencies();refs.insert(refs.end(),deps.begin(),deps.end());}
             // The exact ROI revisions are retained as well as their underlying source dependencies.
             for(const auto& item:m_shown)if(item.second.source==group.first && item.second.isVisible && item.second.presentation.volumeEnabled)refs.push_back(item.first);
             auto started=FeatureInternal::StartInputReads(graph,refs,"roi-volume-display-reader");
-            if(!started){RenderEffectState failure;failure.status=RenderEffectStatus::Failed;failure.failureReason=RenderEffectFailure::InputMismatch;failure.message="ROI volume input reader is unavailable.";m_state.volumeDisplay=failure;continue;}
+            if(!started){RenderInternal::EffectState failure;failure.status=RenderInternal::EffectStatus::Failed;failure.failureReason=RenderEffectFailure::InputMismatch;failure.message="ROI volume input reader is unavailable.";m_volumeEffectState=failure;continue;}
             work.readers=std::make_shared<const FeatureInternal::InputReads>(std::move(*started));m_displayQueue.push_back(std::move(work));
-            RenderEffectState pending;pending.status=RenderEffectStatus::Staged;pending.stagedRevision=m_volumeVersion;pending.isRenderPending=true;m_state.volumeDisplay=pending;
+            RenderInternal::EffectState pending;pending.status=RenderInternal::EffectStatus::Staged;pending.stagedRevision=m_volumeVersion;pending.isRenderPending=true;m_volumeEffectState=pending;
         }
     }
     RoiResult SetPresentation(const DataRevisionRef& ref,const RoiPresentationSettings& settings){
@@ -1452,7 +1457,7 @@ public:
             if(m_worker.joinable())m_worker.join();m_workerFinishing.reset();m_displayRunning.reset();m_displayChannel.reset();m_displayProduct.reset();
             if(work.volume->version==m_volumeVersion){
                 if(result.error==RoiError::None && result.volume){for(auto& item:m_volumeBindings)if(item.second.source==result.volume->source){item.second.effect->SetProduct(result.volume);item.second.view->SetRenderNeeded();}}
-                else if(result.error!=RoiError::Cancelled){RenderEffectState failure;failure.status=RenderEffectStatus::Failed;failure.failureReason=result.error==RoiError::TooLarge?RenderEffectFailure::ResourceLimit:RenderEffectFailure::InputMismatch;failure.message=result.error==RoiError::UnsupportedRoi?"ROI source coordinates cannot meet the float texture precision requirement.":"ROI volume mask preparation failed ("+std::to_string(int(result.error))+").";if(result.error==RoiError::UnsupportedRoi)failure.failureReason=RenderEffectFailure::PrecisionNotMet;m_state.volumeDisplay=failure;}
+                else if(result.error!=RoiError::Cancelled){RenderInternal::EffectState failure;failure.status=RenderInternal::EffectStatus::Failed;failure.failureReason=result.error==RoiError::TooLarge?RenderEffectFailure::ResourceLimit:RenderEffectFailure::InputMismatch;failure.message=result.error==RoiError::UnsupportedRoi?"ROI source coordinates cannot meet the float texture precision requirement.":"ROI volume mask preparation failed ("+std::to_string(int(result.error))+").";if(result.error==RoiError::UnsupportedRoi)failure.failureReason=RenderEffectFailure::PrecisionNotMet;m_volumeEffectState=failure;}
             }
             StartPendingOperation();StartDisplay();return;
         }
@@ -1620,7 +1625,7 @@ public:
     {
         for (auto& item:m_shown) for (auto& binding:item.second.bindings) {binding.service->RemoveOverlay(binding.overlay);try {(void)binding.view->SetRenderNeeded();}catch (...) {}}
         m_shown.clear();
-        for(auto& item:m_volumeBindings){item.second.view->DetachRenderEffect(item.second.effect.get());item.second.view->SetRenderNeeded();}m_volumeBindings.clear();m_state.volumeDisplay.reset();
+        for(auto& item:m_volumeBindings){item.second.view->DetachRenderEffect(item.second.effect.get());item.second.view->SetRenderNeeded();}m_volumeBindings.clear();m_volumeEffectState.reset();
         m_displayQueue.clear();
     }
     bool GetSourceVisible(const DataRevisionRef& ref) const
@@ -2279,6 +2284,7 @@ public:
     bool m_geometryDirty=false,m_geometryChanged=false;
     std::shared_ptr<CapMailbox> m_capMailbox=std::make_shared<CapMailbox>();
     std::map<std::string,VolumeBinding> m_volumeBindings;std::uint64_t m_volumeVersion=0;bool m_volumeDirty=false;
+    std::optional<RenderInternal::EffectState> m_volumeEffectState;
     std::future<DisplayResult> m_displayFuture;
     std::optional<DisplayWork> m_displayRunning;std::vector<DisplayWork> m_displayQueue;
     std::shared_ptr<std::atomic<bool>> m_displayCancel;
@@ -2396,18 +2402,28 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
             if(id=="interaction.confirm"||id=="roi.commit") {
                 RoiEditingRequest request;request.action=RoiEditingAction::Commit;
                 const auto result=f->SendRequest(request);
-                return ActionTriggerResult{result.error==RoiError::Pending?ActionTriggerStatus::Accepted:result.error==RoiError::None?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,result.commitId};
+                if(result.error==RoiError::Pending) {
+                    return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+                        std::nullopt, result.commitId);
+                }
+                return MakeActionTriggerResult(
+                    result.error==RoiError::None
+                        ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+                    result.error==RoiError::None
+                        ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed)
+                        : std::nullopt,
+                    result.commitId);
             }
             InteractionEvent event;event.viewId=context.viewId;event.area=context.area;
             RoiEditingRequest request;
             if(id=="interaction.undo")request.action=RoiEditingAction::Undo;
             else if(id=="interaction.redo")request.action=RoiEditingAction::Redo;
             else if(id=="interaction.cancel") {
-                if(f->m_impl->m_controlDragActive){f->m_impl->CancelControlGesture(true);return ActionTriggerResult{ActionTriggerStatus::Completed,0};}
-                if(f->m_impl->m_drawing){f->m_impl->CancelDrawing(true);f->m_impl->m_drawing.reset();return ActionTriggerResult{ActionTriggerStatus::Completed,0};}
+                if(f->m_impl->m_controlDragActive){f->m_impl->CancelControlGesture(true);return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);}
+                if(f->m_impl->m_drawing){f->m_impl->CancelDrawing(true);f->m_impl->m_drawing.reset();return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);}
                 request.action=RoiEditingAction::Cancel;
             } else return ActionTriggerResult{};
-            const auto result=f->SendRequest(request);return ActionTriggerResult{result.error==RoiError::None?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,result.commitId};
+            const auto result=f->SendRequest(request);return MakeActionTriggerResult(result.error==RoiError::None?ActionAdmissionStatus::Accepted:ActionAdmissionStatus::Rejected,result.error==RoiError::None?std::optional<ActionFinalStatus>(ActionFinalStatus::Completed):std::nullopt,result.commitId);
         };
         if(!context.host->AttachInput(std::move(binding))){m_impl->m_host.reset();m_impl->m_data.reset();m_impl->m_views.reset();return false;}
     }
@@ -2434,11 +2450,20 @@ bool RoiEditingHostFeature::OnHostTick()
     auto& state=*m_impl;
     if (state.GetAccessError()!=RoiError::None) return false;
     RoiSparseProjection::Layer::PollFrames();
-    for(const auto& item:state.m_volumeBindings){const auto display=item.second.effect->GetState();if(display.status!=RenderEffectStatus::Idle && display.stagedRevision==state.m_volumeVersion)state.m_state.volumeDisplay=display;}
     if(state.m_isDetaching)return state.StopWork();
     if(!state.GetDraftCurrent()){state.m_state.error=RoiError::SourceMismatch;if(!state.ClearDraft())return false;}
     state.PollOperation();
-    state.SetCommittedCurrent();state.RefreshVolumes();state.PollDisplay();state.QueueSliceUpdates();state.StartDisplay();state.RefreshSelectedSections();
+    state.SetCommittedCurrent();
+    if (state.m_commitCompletion && !state.m_state.isComputing && !state.m_state.isSaving) {
+        auto completion=std::move(state.m_commitCompletion); state.m_commitCompletion={};
+        RoiResult result; result.error=state.m_state.error; result.commitId=state.m_state.operation.commitId;
+        try { completion(result); } catch (...) {}
+    }
+    if (state.m_operationCompletion && !state.m_state.isComputing) {
+        auto completion=std::move(state.m_operationCompletion); state.m_operationCompletion={};
+        try { completion(state.m_state.operation); } catch (...) {}
+    }
+    state.RefreshVolumes();state.PollDisplay();state.QueueSliceUpdates();state.StartDisplay();state.RefreshSelectedSections();
     for(const auto& binding:state.m_bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
     for(const auto& shown:state.m_shown)for(const auto& binding:shown.second.bindings)if(binding.overlay->GetProjectionNeedsRender())(void)binding.view->SetRenderNeeded();
     if (!state.m_state.hasDraft) return true;
@@ -2569,6 +2594,61 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
         if(!state.m_state.hasDraft)(void)host->SetInputOwner(GetFeatureId(),false);
     }
     return result;
+}
+RoiEditingAdmission RoiEditingHostFeature::SendRequestAsync(
+    const RoiEditingRequest& request, RoiEditingCompletion onComplete)
+{
+    auto& state=*m_impl;
+    if(state.m_commitCompletion) {
+        auto previous=std::move(state.m_commitCompletion); state.m_commitCompletion={};
+        RoiResult cancelled; cancelled.error=RoiError::Cancelled;
+        try { previous(cancelled); } catch (...) {}
+    }
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+    RoiResult result=SendRequest(request);
+    const bool isPending=result.error==RoiError::Pending;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if(isPending) {
+        state.m_commitCompletion=std::move(onComplete);
+        return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
+    }
+    if(result.error!=RoiError::None) return {RoiEditingAdmissionStatus::Rejected,result.error};
+    if(onComplete) { try { onComplete(result); } catch (...) {} }
+    return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
+}
+RoiEditingAdmission RoiEditingHostFeature::SendOperationAsync(
+    const RoiOperationRequest& request, bool begins, RoiOperationCompletion onComplete)
+{
+    auto& state=*m_impl;
+    if(state.m_operationCompletion) {
+        auto previous=std::move(state.m_operationCompletion); state.m_operationCompletion={};
+        RoiOperationResult cancelled; cancelled.error=RoiError::Cancelled;
+        try { previous(cancelled); } catch (...) {}
+    }
+    RoiEditingRequest editing;
+    editing.action=begins?RoiEditingAction::BeginOperation:RoiEditingAction::SetOperation;
+    editing.operation=request;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+    RoiResult result=SendRequest(editing);
+    const bool isPending=result.error==RoiError::Pending;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if(isPending) {
+        state.m_operationCompletion=std::move(onComplete);
+        return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
+    }
+    if(result.error!=RoiError::None) return {RoiEditingAdmissionStatus::Rejected,result.error};
+    if(onComplete) { try { onComplete(state.m_state.operation); } catch (...) {} }
+    return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
 }
 RoiEditingState RoiEditingHostFeature::GetState() const
 {

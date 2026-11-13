@@ -312,6 +312,7 @@ struct DataExpectation final {
 
 // Candidate resources are created before publication and registered atomically with their revision.
 // The concrete objects retain the lease; the graph retains only a weak probe.
+// Deprecated (B4 removal): use DataInternal::TransactionResources.
 struct DataPreparedResource final {
     std::shared_ptr<const DataResourceLease> lease;
     std::string owner;
@@ -327,6 +328,7 @@ struct DataRevisionDraft final {
     std::optional<DataProvenance> provenance;
     // 同一事务内以新身份创建；已发布或退役的作用域均不能追加输出。
     std::optional<DataEntityId> lifetimeScope;
+    // B2 Phase 1 deprecated; removal in B4.
     std::vector<DataPreparedResource> preparedResources;
     DataLifetimePolicy lifetimePolicy = DataLifetimePolicy::OwnerRetirement;
 };

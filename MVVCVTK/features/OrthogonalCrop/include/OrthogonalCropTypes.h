@@ -275,11 +275,16 @@ struct CropPreviewPrecision final {
 
 struct CropViewPreviewState final {
     std::string viewId;
+    // B2 Phase 1 deprecated; removal in B4.
     CropNodeId requestedHead=0;
+    // B2 Phase 1 deprecated; removal in B4.
     CropNodeId appliedHead=0;
+    // B2 Phase 1 deprecated; removal in B4.
     CropNodeId renderedHead=0;
+    // B2 Phase 1 deprecated; removal in B4.
     RenderEffectState effect;
     CropCoordinatePrecision precision;
+    // B2 Phase 1 deprecated; removal in B4.
     bool isRenderPending=false;
 };
 

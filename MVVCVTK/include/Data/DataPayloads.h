@@ -33,6 +33,7 @@ public:
     virtual ~DataArrayStorage() noexcept = default;
     virtual void* Allocate(std::size_t bytes, std::size_t alignment) = 0;
     virtual void Deallocate(void* data, std::size_t bytes, std::size_t alignment) noexcept = 0;
+    // B2 Phase 1 deprecated; removal in B4.
     static std::shared_ptr<DataArrayStorage>& GetCurrent() {
         thread_local std::shared_ptr<DataArrayStorage> storage;
         return storage;
@@ -45,7 +46,16 @@ public:
     using propagate_on_container_move_assignment = std::true_type;
     using propagate_on_container_swap = std::true_type;
     std::shared_ptr<DataArrayStorage> storage;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
     DataArrayAllocator() noexcept : storage(DataArrayStorage::GetCurrent()) {}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    explicit DataArrayAllocator(std::shared_ptr<DataArrayStorage> owner) noexcept
+        : storage(std::move(owner)) {}
     DataArrayAllocator(const DataArrayAllocator&) noexcept = default;
     DataArrayAllocator& operator=(const DataArrayAllocator&) noexcept = default;
     // 移动 allocator 仍保留源 owner；MSVC 的空容器调试 proxy 也需要原分配器释放。
@@ -255,6 +265,7 @@ public:
         return { m_values, m_validityMask };
     }
     // 只接受独占字节的移交；外部 shared 输入仍使用复制构造路径。
+    // B2 Phase 1 deprecated; removal in B4.
     std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
         std::vector<std::uint8_t>&& validityMask) const
     {
@@ -265,6 +276,7 @@ public:
             std::move(mask), m_scalarRange, m_metadata, SnapshotUse{}));
     }
     // 接收生产者独占的 float 输出；移交后不得保留任何可写别名。
+    // B2 Phase 1 deprecated; removal in B4.
     std::shared_ptr<const ImageGrid3DPayload> CreateFloatSnapshot(
         std::unique_ptr<std::vector<float>> values,
         std::array<double, 2> scalarRange, ImageMetadata metadata) const
@@ -283,6 +295,7 @@ public:
     {
         return m_scalarRange;
     }
+    // B2 Phase 1 deprecated; removal in B4.
     std::shared_ptr<const ImageGrid3DPayload> CreateGeometrySnapshot(
         GridGeometry3D geometry) const
     {
@@ -302,6 +315,7 @@ public:
             return {};
         }
     }
+    // B2 Phase 1 deprecated; removal in B4.
     std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
         DataBytes validityMask) const
     {

@@ -3,6 +3,8 @@
 #include "../../common/FeatureResultScopes.h"
 #include "../../common/FeatureInputReads.h"
 #include "Data/DataPayloads.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "MappedArrayStorage.h"
 #include "App/Services/FeatureViewService.h"
 
@@ -163,7 +165,7 @@ void FillSurfaceMetricTotals(
 
 } // namespace
 
-class SurfaceDeterminationHostFeature::Impl final {
+class SurfaceDeterminationHostFeature::Impl final : public FeatureInternal::OperationStateProvider {
 public:
     explicit Impl(SurfaceDeterminationConfig config)
         : m_config(std::move(config))
@@ -173,6 +175,9 @@ public:
     }
     ~Impl()
     {
+        if (m_registeredFeature && m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
+        }
         // 兜底回收：工作线程不得在 joinable 状态析构。
         for (auto& plane : m_contourPlanes) {
             if (!plane.job) continue;
@@ -197,7 +202,15 @@ public:
     SurfaceDeterminationState GetState() const;
     SurfacePointDiagnostic GetPointDiagnostic(DataRevisionRef revision, std::uint64_t pointIndex) const;
     SurfaceRestoreState GetResultValidity(DataRevisionRef revision) const;
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        std::vector<HostInternal::FeatureOperationState> result;
+        for (const auto& state : GetPublicOperationStates()) result.push_back(HostInternal::ToInternal(state));
+        return result;
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
     std::shared_ptr<const SurfaceGenerationSnapshot>
         GetSurfaceSnapshot() const;
     std::shared_ptr<const SurfaceGenerationSnapshot> GetSurfaceSnapshot(std::string_view scope) const
@@ -1645,7 +1658,7 @@ bool SurfaceDeterminationHostFeature::Impl::SendDisplayDelta()
     catch (...) { return false; }
 }
 
-std::vector<FeatureOperationState> SurfaceDeterminationHostFeature::Impl::GetOperationStates() const
+std::vector<FeatureOperationState> SurfaceDeterminationHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetIsOwnerThread() || !m_service) return {};
     std::vector<FeatureOperationState> states;
@@ -2903,7 +2916,7 @@ FeatureDataContract SurfaceDeterminationHostFeature::GetDataContract() const
 
 std::vector<FeatureOperationState> SurfaceDeterminationHostFeature::GetOperationStates() const
 {
-    return m_impl ? m_impl->GetOperationStates() : std::vector<FeatureOperationState>{};
+    return m_impl ? m_impl->GetPublicOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 SurfaceDeterminationHostFeature::SurfaceDeterminationHostFeature(
@@ -2924,12 +2937,34 @@ SurfaceDeterminationHostFeature::GetFeatureId() const noexcept
 bool SurfaceDeterminationHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    return m_impl && m_impl->AttachHost(context);
+    if (!m_impl || !m_impl->AttachHost(context)) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // Independent test ports may not expose an attachment id; keep the legacy
+    // virtual fallback there. A real Host always supplies a non-zero id.
+    if (attachmentId != 0) {
+        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+            (void)m_impl->DetachHost();
+            return false;
+        }
+        m_impl->m_registeredFeature = this;
+        m_impl->m_attachmentId = attachmentId;
+    }
+    return true;
 }
 
 bool SurfaceDeterminationHostFeature::DetachHost()
 {
-    return !m_impl || m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 
 bool SurfaceDeterminationHostFeature::OnHostTick()

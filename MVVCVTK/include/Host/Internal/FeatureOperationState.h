@@ -23,4 +23,24 @@ struct FeatureOperationState final {
     double progress = 0.0;
 };
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+inline FeatureOperationState ToInternal(const ::FeatureOperationState& state)
+{
+    return { state.operation, state.stateRevision,
+        static_cast<FeatureRunStatus>(state.status),
+        state.inputs, state.outputs, state.progress };
+}
+inline ::FeatureOperationState ToPublic(const FeatureOperationState& state)
+{
+    return { state.operation, state.stateRevision,
+        static_cast<::FeatureRunStatus>(state.status),
+        state.inputs, state.outputs, state.progress };
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 } // namespace HostInternal

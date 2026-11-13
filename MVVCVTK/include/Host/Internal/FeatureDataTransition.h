@@ -33,4 +33,44 @@ struct FeatureDataTransitionState final {
     RenderEffectFailure effectFailure = RenderEffectFailure::None;
 };
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+inline FeatureDataTransitionRequest ToInternal(const ::FeatureDataTransitionRequest& request)
+{
+    FeatureDataTransitionRequest result;
+    result.requestId = request.requestId;
+    result.input = request.input;
+    result.transaction = request.transaction;
+    result.commit = request.commit;
+    result.renderInput = request.renderInput;
+    for (const auto& effect : request.effects) result.effects.push_back({effect.viewId, effect.change});
+    return result;
+}
+inline ::FeatureDataTransitionRequest ToPublic(const FeatureDataTransitionRequest& request)
+{
+    ::FeatureDataTransitionRequest result;
+    result.requestId = request.requestId;
+    result.input = request.input;
+    result.transaction = request.transaction;
+    result.commit = request.commit;
+    result.renderInput = request.renderInput;
+    for (const auto& effect : request.effects) result.effects.push_back({effect.viewId, effect.change});
+    return result;
+}
+inline FeatureDataTransitionState ToInternal(const ::FeatureDataTransitionState& state)
+{
+    return { static_cast<HostInternal::FeatureRunStatus>(state.status),
+        state.commitFailure, state.blockers, state.effectFailure };
+}
+inline ::FeatureDataTransitionState ToPublic(const FeatureDataTransitionState& state)
+{
+    return { static_cast<::FeatureRunStatus>(state.status),
+        state.commitFailure, state.blockers, state.effectFailure };
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 } // namespace HostInternal

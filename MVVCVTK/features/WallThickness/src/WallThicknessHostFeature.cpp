@@ -4,6 +4,8 @@
 #include "ThicknessData.h"
 #include "ThicknessOverlay.h"
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Render/Contracts/OverlayService.h"
 #include <algorithm>
 #include <atomic>
@@ -38,7 +40,7 @@ void SendComplete(ThicknessCallback callback, const ThicknessResult &result) noe
     }
 }
 } // namespace
-class WallThicknessHostFeature::Impl final
+class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationStateProvider
 {
     struct Signal final
     {
@@ -392,6 +394,8 @@ class WallThicknessHostFeature::Impl final
     explicit Impl(ThicknessConfig config) : m_config(config) {}
     ~Impl() noexcept
     {
+        if (m_registeredFeature && m_attachmentId != 0)
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
         if (m_task)
         {
             m_task->work.cancelled->store(true);
@@ -978,6 +982,14 @@ class WallThicknessHostFeature::Impl final
         return m_operation.operation.requestId ? std::vector<FeatureOperationState>{m_operation}
                                                : std::vector<FeatureOperationState>{};
     }
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        std::vector<HostInternal::FeatureOperationState> result;
+        for (const auto& state : GetOperations()) result.push_back(HostInternal::ToInternal(state));
+        return result;
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
     std::optional<double> GetThicknessValue(const DataRevisionRef &ref, const ThicknessPoint &point) const
     {
         if (!GetOwner()) return {};
@@ -1020,12 +1032,34 @@ std::vector<FeatureOperationState> WallThicknessHostFeature::GetOperationStates(
 }
 bool WallThicknessHostFeature::AttachHost(const HostFeatureContext &context)
 {
-    return m_impl->AttachHost(context);
+    if (!m_impl || !m_impl->AttachHost(context)) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // Independent test ports may not expose an attachment id; keep the legacy
+    // virtual fallback there. A real Host always supplies a non-zero id.
+    if (attachmentId != 0) {
+        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+            (void)m_impl->DetachHost();
+            return false;
+        }
+        m_impl->m_registeredFeature = this;
+        m_impl->m_attachmentId = attachmentId;
+    }
+    return true;
 }
 bool WallThicknessHostFeature::DetachHost()
 {
     auto keep = weak_from_this().lock();
-    return m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 bool WallThicknessHostFeature::OnHostTick()
 {

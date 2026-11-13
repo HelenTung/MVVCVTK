@@ -3,6 +3,7 @@
 #include "Interaction/ViewNavigation.h"
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 struct InteractionActionBinding final {
@@ -27,12 +28,66 @@ struct ActionContext final {
     NavigationInput input;
 };
 enum class ActionTriggerStatus : std::uint8_t {
-    Completed, Accepted, Unavailable, Invalid, Busy, Failed
+    Completed, Accepted, Unavailable, Invalid, Busy, Failed, // 1ca values; Phase 1 storage
+    AcceptedFailed, AcceptedCancelled                        // Phase 1 factory-only values
 };
+
+// Phase 1 final shape. The legacy status remains the single stored truth until
+// B4; GetAdmission/GetFinalStatus are the lossless read side.
+enum class ActionAdmissionStatus : std::uint8_t { Accepted, Rejected };
+enum class ActionFinalStatus : std::uint8_t { Completed, Failed, Cancelled };
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
 struct ActionTriggerResult final {
+    // B2 Phase 1 deprecated; removal in B4.
     ActionTriggerStatus status=ActionTriggerStatus::Unavailable;
     std::uint64_t requestId=0;
+
+    ActionAdmissionStatus GetAdmission() const noexcept
+    {
+        return status==ActionTriggerStatus::Unavailable
+            || status==ActionTriggerStatus::Invalid
+            || status==ActionTriggerStatus::Busy
+            || status==ActionTriggerStatus::Failed
+            ? ActionAdmissionStatus::Rejected : ActionAdmissionStatus::Accepted;
+    }
+    std::optional<ActionFinalStatus> GetFinalStatus() const noexcept
+    {
+        switch(status) {
+        case ActionTriggerStatus::Completed: return ActionFinalStatus::Completed;
+        case ActionTriggerStatus::Accepted: return std::nullopt;
+        case ActionTriggerStatus::AcceptedFailed: return ActionFinalStatus::Failed;
+        case ActionTriggerStatus::AcceptedCancelled: return ActionFinalStatus::Cancelled;
+        default: return std::nullopt;
+        }
+    }
 };
+
+inline ActionTriggerResult MakeActionTriggerResult(
+    const ActionAdmissionStatus admission,
+    const std::optional<ActionFinalStatus> finalStatus,
+    const std::uint64_t requestId) noexcept
+{
+    ActionTriggerResult result;
+    result.requestId=requestId;
+    if(admission==ActionAdmissionStatus::Rejected) {
+        result.status=ActionTriggerStatus::Unavailable;
+        return result;
+    }
+    if(!finalStatus) result.status=ActionTriggerStatus::Accepted;
+    else switch(*finalStatus) {
+    case ActionFinalStatus::Completed: result.status=ActionTriggerStatus::Completed; break;
+    case ActionFinalStatus::Failed: result.status=ActionTriggerStatus::AcceptedFailed; break;
+    case ActionFinalStatus::Cancelled: result.status=ActionTriggerStatus::AcceptedCancelled; break;
+    }
+    return result;
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 struct NavigationSettings final { std::string viewId; NavigationOptions options; };
 struct InteractionSettings final {
     std::vector<BindingChange> bindings;

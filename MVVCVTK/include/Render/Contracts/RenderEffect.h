@@ -43,6 +43,7 @@ enum class RenderBindingUse {
     Candidate
 };
 
+// Deprecated (B4 removal): use RenderInternal::EffectStatus.
 enum class RenderEffectStatus {
     Idle,
     Staged,
@@ -62,6 +63,7 @@ enum class RenderEffectFailure {
     ResourceLimit
 };
 
+// Deprecated (B4 removal): use RenderInternal::EffectState.
 struct RenderEffectState final {
     RenderEffectStatus status = RenderEffectStatus::Idle;
     RenderEffectFailure failureReason = RenderEffectFailure::None;
@@ -72,6 +74,7 @@ struct RenderEffectState final {
     bool isRenderPending = false;
 };
 
+// Deprecated (B4 removal): use RenderInternal::FrameOutcome.
 struct RenderFrameOutcome final {
     std::uint64_t frameId = 0;
     bool isSucceeded = false;
@@ -91,6 +94,7 @@ struct RenderEffectTarget final {
     };
     // Accepted completions run once after the real window frame and GPU fence.
     // Candidate/back-buffer validation reports isPresented=false.
+    // B2 Phase 1 deprecated; removal in B4.
     std::function<bool(std::function<void(RenderFrameOutcome)>)> queueFrameCompletion;
 };
 
@@ -102,6 +106,7 @@ public:
 
     virtual RenderInputStamp GetInputStamp() const = 0;
     virtual RenderBindingUse GetBindingUse() const = 0;
+    // B2 Phase 1 deprecated; removal in B4.
     virtual RenderEffectState GetEffectState() const = 0;
     virtual bool SetBindingUse(RenderBindingUse bindingUse) = 0;
     virtual bool SetEffectCommit(std::uint64_t revision) = 0;

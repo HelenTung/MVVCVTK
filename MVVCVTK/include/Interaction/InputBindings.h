@@ -98,8 +98,35 @@ struct BindingDiagnostic final {
     InputBindingStatus status = InputBindingStatus::Invalid;
 };
 struct BindingUpdateResult final {
+    // Phase 1 storage truth; deprecated fields, no layout change.
     InputBindingStatus status = InputBindingStatus::Failed;
     std::vector<BindingDiagnostic> diagnostics;
+
+    // Final read side, derived without adding data members (B2 ABI constraint).
+    bool GetIsSucceeded() const noexcept
+    {
+        return status == InputBindingStatus::Applied;
+    }
+    std::string GetMessage() const
+    {
+        if (status == InputBindingStatus::Applied) return {};
+        if (!diagnostics.empty()) {
+            const auto& diagnostic = diagnostics.front();
+            if (!diagnostic.conflictingKey.empty()) {
+                return "binding conflict: " + diagnostic.conflictingKey;
+            }
+            if (!diagnostic.bindingKey.empty()) return diagnostic.bindingKey;
+        }
+        switch (status) {
+        case InputBindingStatus::Invalid: return "invalid binding";
+        case InputBindingStatus::Conflict: return "binding conflict";
+        case InputBindingStatus::Unsupported: return "unsupported binding";
+        case InputBindingStatus::Busy: return "binding update busy";
+        case InputBindingStatus::Failed: return "binding update failed";
+        case InputBindingStatus::Applied: return {};
+        }
+        return {};
+    }
 };
 struct EffectiveBinding final {
     std::string bindingKey;

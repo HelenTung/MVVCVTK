@@ -1,4 +1,6 @@
 #include "Host/Internal/HostFeatureRuntime.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/HostFrameCoordinator.h"
 #include "Host/HostWorkSignal.h"
@@ -11,8 +13,25 @@
 #include <cmath>
 #include <limits>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <string>
+
+namespace {
+// Process-lifetime storage: a StopPending session may be released from static
+// teardown after ordinary function-local statics are destroyed.
+std::mutex& TransitionPortMutex()
+{
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+std::map<FeatureHostControl*, FeatureInternal::HostDataTransitionPort*>& TransitionPorts()
+{
+    static auto* ports = new std::map<FeatureHostControl*, FeatureInternal::HostDataTransitionPort*>;
+    return *ports;
+}
+}
+
 #include <utility>
 #include <vector>
 
@@ -571,6 +590,50 @@ public:
         std::shared_ptr<FeatureLifetime> m_lifetime;
     };
 
+    class FeatureHostTransitionPort final : public FeatureInternal::HostDataTransitionPort {
+    public:
+        explicit FeatureHostTransitionPort(FeatureHostControl& host) : m_host(host) {}
+        HostInternal::FeatureDataTransitionState StartDataTransition(
+            HostInternal::FeatureDataTransitionRequest request) override
+        {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+            return HostInternal::ToInternal(
+                m_host.StartDataTransition(HostInternal::ToPublic(request)));
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        }
+        HostInternal::FeatureDataTransitionState SetDataTransition(
+            const std::uint64_t requestId) override
+        {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+            return HostInternal::ToInternal(m_host.SetDataTransition(requestId));
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        }
+        HostInternal::FeatureDataTransitionState StopDataTransition(
+            const std::uint64_t requestId) override
+        {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+            return HostInternal::ToInternal(m_host.StopDataTransition(requestId));
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        }
+    private:
+        FeatureHostControl& m_host;
+    };
+
     class FeatureHostControlPort final
         : public FeatureHostControl, public FeatureModelTransformPort {
     public:
@@ -587,7 +650,15 @@ public:
             , m_lifetime(std::move(lifetime))
             , m_workSignal(std::move(workSignal))
             , m_state(std::move(state))
+            , m_transitionPort(std::make_unique<FeatureHostTransitionPort>(*this))
         {
+            const std::lock_guard<std::mutex> lock(TransitionPortMutex());
+            TransitionPorts()[this] = m_transitionPort.get();
+        }
+        ~FeatureHostControlPort() override
+        {
+            const std::lock_guard<std::mutex> lock(TransitionPortMutex());
+            TransitionPorts().erase(this);
         }
 
         std::optional<ModelTransformSnapshot> GetTransformState() const override
@@ -830,6 +901,7 @@ public:
         std::shared_ptr<FeatureLifetime> m_lifetime;
         std::weak_ptr<HostWorkSignal> m_workSignal;
         std::weak_ptr<SharedInteractionState> m_state;
+        std::unique_ptr<FeatureHostTransitionPort> m_transitionPort;
     };
 
     static std::atomic<std::uint64_t> s_nextAttachmentId;
@@ -864,7 +936,22 @@ std::optional<std::vector<FeatureOperationState>> HostFeatureRuntime::Impl::GetO
         for (const auto& entry : entries) {
             if (entry.isHostDetached || !entry.feature || !entry.lifetime
                 || !entry.lifetime->isActive.load()) continue;
-            auto operations = entry.feature->GetOperationStates();
+            std::vector<FeatureOperationState> operations;
+            if (const auto* provider = FeatureInternal::GetOperationStateProvider(
+                    entry.feature.get(), entry.lifetime->id)) {
+                for (const auto& state : provider->GetOperationStates()) {
+                    operations.push_back(HostInternal::ToPublic(state));
+                }
+            } else {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+                operations = entry.feature->GetOperationStates();
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+            }
             if (!entry.lifetime->isActive.load() || bridge != featureBridge) return std::nullopt;
             std::vector<std::uint64_t> requestIds;
             for (auto& state : operations) {
@@ -1132,3 +1219,11 @@ bool HostFeatureRuntime::GetIsChanging() const noexcept { return m_impl->m_isCha
 
 std::optional<std::vector<FeatureOperationState>> HostFeatureRuntime::GetOperationStates() const
 { return m_impl->GetOperationStates(); }
+
+FeatureInternal::HostDataTransitionPort* FeatureInternal::GetHostDataTransitionPort(
+    FeatureHostControl& host)
+{
+    const std::lock_guard<std::mutex> lock(TransitionPortMutex());
+    const auto found = TransitionPorts().find(&host);
+    return found == TransitionPorts().end() ? nullptr : found->second;
+}

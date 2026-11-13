@@ -4,6 +4,8 @@
 
 #include "App/Services/FeatureViewService.h"
 #include "Data/DataPayloads.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Interaction/CropBridge.h"
 
 #include <vtkDataArray.h>
@@ -106,8 +108,14 @@ bool GetDocumentRequestsSame(const CropDocumentRequest& a,const CropDocumentRequ
 }
 }
 
-class CropHostFeature::Impl final {
+class CropHostFeature::Impl final : public FeatureInternal::OperationStateProvider {
 public:
+    ~Impl()
+    {
+        if (m_registeredFeature && m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
+        }
+    }
     class Document;
     bool AttachHost(CropHostFeature& owner,const HostFeatureContext& context);
     bool DetachHost();
@@ -126,7 +134,15 @@ public:
     std::optional<CropDocumentOutcome> GetDocumentOutcome(CropDocumentId id,CropRequestId request) const;
     CropPruneImpact GetPruneImpact(CropDocumentId id,const CropPruneRequest& request) const;
     CropPreviewPrecision GetPreviewPrecision(CropDocumentId id,const std::string& viewId,const std::vector<CropVectorDouble3Array>& points) const;
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        std::vector<HostInternal::FeatureOperationState> result;
+        for (const auto& state : GetPublicOperationStates()) result.push_back(HostInternal::ToInternal(state));
+        return result;
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
 private:
     bool GetOwnerReady() const noexcept;
     std::shared_ptr<Document> GetDocument(CropDocumentId id) const;
@@ -1856,13 +1872,35 @@ FeatureDataContract CropHostFeature::GetDataContract() const
 bool CropHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    return m_impl && m_impl->AttachHost(*this, context);
+    if (!m_impl || !m_impl->AttachHost(*this, context)) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // Independent test ports may not expose an attachment id; keep the legacy
+    // virtual fallback there. A real Host always supplies a non-zero id.
+    if (attachmentId != 0) {
+        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+            (void)m_impl->DetachHost();
+            return false;
+        }
+        m_impl->m_registeredFeature = this;
+        m_impl->m_attachmentId = attachmentId;
+    }
+    return true;
 }
 
 bool CropHostFeature::DetachHost()
 {
     const auto keepAlive=weak_from_this().lock();
-    return !m_impl || m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 
 bool CropHostFeature::OnHostTick()
@@ -1888,7 +1926,7 @@ CropHostState CropHostFeature::GetState() const
 
 std::vector<FeatureOperationState> CropHostFeature::GetOperationStates() const
 {
-    return m_impl ? m_impl->GetOperationStates() : std::vector<FeatureOperationState>{};
+    return m_impl ? m_impl->GetPublicOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 CropDocumentAdmission CropHostFeature::SendRequest(CropDocumentRequest request,CropDocumentCallback onComplete)
@@ -2361,7 +2399,7 @@ CropPreviewPrecision CropHostFeature::Impl::GetPreviewPrecision(CropDocumentId i
     const std::vector<CropVectorDouble3Array>& points) const {
     const auto document=GetDocument(id);return document?document->GetPreviewPrecision(id,viewId,points):CropPreviewPrecision{};
 }
-std::vector<FeatureOperationState> CropHostFeature::Impl::GetOperationStates() const {
+std::vector<FeatureOperationState> CropHostFeature::Impl::GetPublicOperationStates() const {
     if(!GetOwnerReady()||!m_isAttached)return {};
     std::vector<FeatureOperationState> result;
     for(const auto& document:m_documents){const auto states=document->GetOperationStates();result.insert(result.end(),states.begin(),states.end());}

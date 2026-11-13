@@ -462,7 +462,10 @@ bool ModelRotationHostFeature::AttachHost(const HostFeatureContext& context)
         else if(id=="interaction.undo")request.action=ModelRotationAction::Undo;
         else return ActionTriggerResult{};
         const auto admission=f->SendRequest(request);
-        return ActionTriggerResult{admission.status==ModelRotationAdmissionStatus::Accepted?ActionTriggerStatus::Accepted:ActionTriggerStatus::Failed,admission.requestId};
+        return MakeActionTriggerResult(
+            admission.status==ModelRotationAdmissionStatus::Accepted
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            std::nullopt, admission.requestId);
     };
     if (!context.host->AttachInput(std::move(binding))) {
         m_impl->m_context = {};

@@ -120,6 +120,20 @@ enum class ImageReadAdmission : std::uint8_t {
     Unavailable
 };
 
+// Phase 1 final admission surface. The six-value enum above stays as the
+// deprecated internal mapping source until B4.
+enum class ImageReadAdmissionStatus : std::uint8_t { Accepted, Rejected };
+enum class ImageReadRejectionReason : std::uint8_t {
+    InvalidRequest,
+    Busy,
+    Unavailable
+};
+struct ImageReadAdmissionResult final {
+    ImageReadAdmissionStatus status = ImageReadAdmissionStatus::Rejected;
+    ImageReadRejectionReason reason = ImageReadRejectionReason::InvalidRequest;
+    std::string message;
+};
+
 // Kept for callers that explicitly request the former bounded copy size.
 inline constexpr std::size_t imageReadLimit =
     512ULL * 1024ULL * 1024ULL;

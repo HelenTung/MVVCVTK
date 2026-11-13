@@ -73,5 +73,17 @@ int InteractionControllerSuite::GetFailCount() const {
     check(c->RemoveAction("application.exportData"),"应用动作卸载失败");
     check(registry.Stop(),"输入停止失败");
     check(c->ApplyBindings({}).status==InputBindingStatus::Failed&&c->Trigger("application.exportData",context).status==ActionTriggerStatus::Unavailable,"旧控制器在停止后必须失效");
+    const auto mappedAccepted=MakeActionTriggerResult(ActionAdmissionStatus::Accepted,std::nullopt,17);
+    check(mappedAccepted.GetAdmission()==ActionAdmissionStatus::Accepted&&!mappedAccepted.GetFinalStatus()&&mappedAccepted.requestId==17,"异步接纳映射失败");
+    const auto mappedFailed=MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Failed,18);
+    check(mappedFailed.GetFinalStatus()==ActionFinalStatus::Failed,"已接管失败映射失败");
+    const auto mappedCancelled=MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Cancelled,19);
+    check(mappedCancelled.GetFinalStatus()==ActionFinalStatus::Cancelled,"已接管取消映射失败");
+    const auto mappedRejected=MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,20);
+    check(mappedRejected.GetAdmission()==ActionAdmissionStatus::Rejected&&!mappedRejected.GetFinalStatus(),"拒绝映射失败");
+    BindingUpdateResult finalBinding;finalBinding.status=InputBindingStatus::Invalid;
+    check(!finalBinding.GetIsSucceeded()&&!finalBinding.GetMessage().empty(),"绑定失败访问器失败");
+    finalBinding.status=InputBindingStatus::Applied;
+    check(finalBinding.GetIsSucceeded()&&finalBinding.GetMessage().empty(),"绑定成功访问器失败");
     return failures;
 }

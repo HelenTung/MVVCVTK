@@ -31,6 +31,7 @@ struct HostInputView final {
     HostFeatureView view;
     vtkRenderer* renderer = nullptr;
     vtkRenderWindowInteractor* interactor = nullptr;
+    // B2 Phase 1 deprecated; removal in B4.
     std::weak_ptr<const FeatureViewLease> lease;
 };
 
@@ -154,6 +155,7 @@ struct FeatureDataTransitionRequest final {
     std::vector<FeatureRenderEffectChange> effects;
 };
 
+// Deprecated (B4 removal): HostInternal::FeatureDataTransitionState.
 struct FeatureDataTransitionState final {
     FeatureRunStatus status = FeatureRunStatus::Failed;
     DataCommitFailure commitFailure = DataCommitFailure::InvalidTransaction;
@@ -167,10 +169,13 @@ public:
 
     // 全部 Session View 的候选输入事务；不取得 AppRuntime/Strategy identity。
     // 首次 Start 冻结请求；后续 Set 只推进同一身份。未支持的端口明确拒绝。
+    // B2 Phase 1 deprecated; removal in B4.
     virtual FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest)
     { return {}; }
+    // B2 Phase 1 deprecated; removal in B4.
     virtual FeatureDataTransitionState SetDataTransition(std::uint64_t)
     { return {}; }
+    // B2 Phase 1 deprecated; removal in B4.
     virtual FeatureDataTransitionState StopDataTransition(std::uint64_t)
     { return {}; }
 
@@ -208,6 +213,7 @@ public:
     // 纯控制/展示 Feature 可以没有数据契约；产生或消费正式数据的 Feature 显式覆盖。
     virtual FeatureDataContract GetDataContract() const { return {}; }
     // 只投影实际执行事实；不得 tick、发布数据、执行回调或修改 VTK。
+    // B2 Phase 1 deprecated; removal in B4.
     virtual std::vector<FeatureOperationState> GetOperationStates() const { return {}; }
     virtual bool AttachHost(const HostFeatureContext& context) = 0;
     virtual bool DetachHost() = 0;

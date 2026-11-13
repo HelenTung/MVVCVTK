@@ -1766,6 +1766,39 @@ ImageReadAdmission VtkAppHostSession::StartImageRead(
         : ImageReadAdmission::Unavailable;
 }
 
+ImageReadAdmissionResult VtkAppHostSession::StartImageReadAdmission(
+    ImageReadRequest request,
+    ImageReadCallback onComplete)
+{
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable:4996)
+#endif
+    const auto admission = StartImageRead(
+        std::move(request), std::move(onComplete));
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    switch (admission) {
+    case ImageReadAdmission::Accepted:
+        return { ImageReadAdmissionStatus::Accepted,
+            ImageReadRejectionReason::InvalidRequest, {} };
+    case ImageReadAdmission::InvalidRequest:
+        return { ImageReadAdmissionStatus::Rejected,
+            ImageReadRejectionReason::InvalidRequest, "image read request invalid" };
+    case ImageReadAdmission::Busy:
+    case ImageReadAdmission::QueueFull:
+    case ImageReadAdmission::Stopping:
+        return { ImageReadAdmissionStatus::Rejected,
+            ImageReadRejectionReason::Busy, "image read busy" };
+    case ImageReadAdmission::Unavailable:
+        return { ImageReadAdmissionStatus::Rejected,
+            ImageReadRejectionReason::Unavailable, "image read unavailable" };
+    }
+    return { ImageReadAdmissionStatus::Rejected,
+        ImageReadRejectionReason::Unavailable, "image read unavailable" };
+}
+
 std::optional<ImageDescriptor> VtkAppHostSession::GetImageDescriptor()
 {
     return m_impl ? m_impl->GetImageDescriptor() : std::optional<ImageDescriptor>{};

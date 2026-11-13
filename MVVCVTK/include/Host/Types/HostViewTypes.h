@@ -44,10 +44,12 @@ inline bool operator==(const FeatureOperationId& left,
         && left.attachmentId == right.attachmentId && left.requestId == right.requestId;
 }
 
+// Deprecated (B4 removal): HostInternal::FeatureRunStatus.
 enum class FeatureRunStatus : std::uint8_t {
     Idle, Preparing, Running, Ready, Succeeded, Failed, Cancelled, Stopping
 };
 
+// Deprecated (B4 removal): HostInternal::FeatureOperationState.
 struct FeatureOperationState final {
     FeatureOperationId operation;
     // 仅覆盖该执行尝试的实际状态，独立于 DataGraph 和 sceneEpoch。

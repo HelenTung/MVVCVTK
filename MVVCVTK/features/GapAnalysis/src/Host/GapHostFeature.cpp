@@ -7,6 +7,8 @@
 
 #include "App/Services/FeatureViewService.h"
 #include "Data/DataPayloads.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Services/GapAnalysisService.h"
 
 
@@ -62,8 +64,14 @@ GapHostResult BuildHostResult(
 
 } // namespace
 
-class GapHostFeature::Impl final {
+class GapHostFeature::Impl final : public FeatureInternal::OperationStateProvider {
 public:
+    ~Impl()
+    {
+        if (m_registeredFeature && m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
+        }
+    }
     struct CompleteItem final {
         std::mutex mutex;
         GapHostCallback onComplete;
@@ -124,7 +132,15 @@ public:
         }catch(...){return {};}
         return {};
     }
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        std::vector<HostInternal::FeatureOperationState> result;
+        for (const auto& state : GetPublicOperationStates()) result.push_back(HostInternal::ToInternal(state));
+        return result;
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
 
     static constexpr std::string_view FeatureId =
         "GapAnalysis";
@@ -590,7 +606,10 @@ bool GapHostFeature::Impl::AttachHost(
         else if(id=="gap.toggleOverlay") {if(p.m_service->GetViewOn()&&!p.m_isExitPending)request.action=GapHostAction::Overlay;else{request.action=GapHostAction::Start;request.start=p.m_config.defaultStart;}}
         else return ActionTriggerResult{};
         const auto admission=p.SendRequest(std::move(request),nullptr);
-        return ActionTriggerResult{admission.status==GapAdmissionStatus::Accepted?ActionTriggerStatus::Accepted:ActionTriggerStatus::Failed,admission.requestId};
+        return MakeActionTriggerResult(
+            admission.status==GapAdmissionStatus::Accepted
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            std::nullopt, admission.requestId);
     };
     if (!m_host->AttachInput(std::move(binding))) {
         ClearBorrowed();
@@ -834,7 +853,7 @@ GapHostState GapHostFeature::Impl::GetState() const
     return state;
 }
 
-std::vector<FeatureOperationState> GapHostFeature::Impl::GetOperationStates() const
+std::vector<FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetOwnerThread() || !m_service
         || m_operation.operation.requestId == 0) return {};
@@ -1454,14 +1473,35 @@ FeatureDataContract GapHostFeature::GetDataContract() const
 bool GapHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    return m_impl
-        && m_impl->AttachHost(*this, context);
+    if (!m_impl || !m_impl->AttachHost(*this, context)) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // Independent test ports may not expose an attachment id; keep the legacy
+    // virtual fallback there. A real Host always supplies a non-zero id.
+    if (attachmentId != 0) {
+        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+            (void)m_impl->DetachHost();
+            return false;
+        }
+        m_impl->m_registeredFeature = this;
+        m_impl->m_attachmentId = attachmentId;
+    }
+    return true;
 }
 
 bool GapHostFeature::DetachHost()
 {
     const auto keepAlive=weak_from_this().lock();
-    return !m_impl || m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 
 bool GapHostFeature::OnHostTick()
@@ -1486,7 +1526,7 @@ GapHostState GapHostFeature::GetState() const
 
 std::vector<FeatureOperationState> GapHostFeature::GetOperationStates() const
 {
-    return m_impl ? m_impl->GetOperationStates() : std::vector<FeatureOperationState>{};
+    return m_impl ? m_impl->GetPublicOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 std::optional<GapDisplayParams> GapHostFeature::GetDisplay(const DataRevisionRef& result) const {
