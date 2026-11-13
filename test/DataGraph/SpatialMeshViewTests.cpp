@@ -43,6 +43,12 @@ void Work(const std::shared_ptr<FeatureInternal::ReadTaskQueue>& queue)
 {
     std::thread worker([queue]{for(;;){std::optional<FeatureInternal::ReadTaskQueue::Job> job;{const std::lock_guard<std::mutex> lock(queue->mutex);job=queue->TakeLocked();}if(!job)break;job->task([token=job->cancelled]{return token->load();});{const std::lock_guard<std::mutex> lock(queue->mutex);queue->FinishLocked();}}});worker.join();
 }
+// 查询与挂在 worker，Refresh 只提交/挂接；测试按 tick 推进到静默后再断言。
+void Drive(FeatureInternal::SpatialMeshView& view,const std::shared_ptr<FeatureInternal::ReadTaskQueue>& queue)
+{
+    for(int i=0;i<4;++i){view.Refresh();Work(queue);}
+    view.Refresh();
+}
 std::shared_ptr<const Source> Build(double shift=0,unsigned batches=3)
 {
     ResultArrayScope storage;DataArray<double> points;DataArray<std::uint64_t> faces;
@@ -100,7 +106,8 @@ int main(int argc,char** argv)
         vtkNew<vtkRenderer> renderer;window->AddRenderer(renderer);
         auto* camera=renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(0,.5,10);camera->SetFocalPoint(0,.5,0);camera->SetParallelScale(2);
         FeatureInternal::SpatialMeshView view;renderer->AddActor(view.GetActor());view.AttachRenderer(renderer);
-        view.SetCache(cache,4);Require(view.Refresh()&&view.GetProgress().requested==1&&!view.GetProgress().isComplete,"view requests one visible spatial batch");
+        view.SetCache(cache,4);view.Refresh();Work(queue);
+        Require(view.Refresh()&&view.GetProgress().requested==1&&!view.GetProgress().isComplete,"view requests one visible spatial batch");
         Work(queue);view.Refresh();Require(view.GetProgress().isComplete&&view.GetBlocks()->GetNumberOfBlocks()==1,"worker-prepared exact geometry becomes visible");
         vtkNew<UploadProbe> uploads;uploads->SetInputDataObject(view.GetBlocks());uploads->ScalarVisibilityOff();view.GetActor()->SetMapper(uploads);
         window->Render();const auto uploaded=uploads->uploadedCoordinateBytes;const auto uploadEvents=uploads->uploadEvents;
@@ -110,7 +117,7 @@ int main(int argc,char** argv)
         window->Render();Require(uploads->uploadedCoordinateBytes==uploaded&&uploads->uploadEvents==uploadEvents,"camera motion reuses the actual OpenGL coordinate buffer without uploading it again");
         std::cout<<"GPU coordinate uploads bytes="<<uploaded<<" events="<<uploadEvents<<" cameraAdditionalBytes="<<uploads->uploadedCoordinateBytes-uploaded<<'\n';
         Require(cache->GetCounters().batchesRead==before.batchesRead&&view.GetBlocks()->GetBlock(0)==central&&view.GetBlocks()->GetMTime()==dataTime,"camera motion inside the same batch changes no geometry or mapper input time");
-        const auto cameraTime=camera->GetMTime();window->SetSize(1500,500);view.Refresh();
+        const auto cameraTime=camera->GetMTime();window->SetSize(1500,500);Drive(view,queue);
         Require(camera->GetMTime()==cameraTime&&view.GetProgress().requested==3,"viewport aspect changes invalidate the frustum without a camera change");
         Work(queue);view.Refresh();Require(view.GetProgress().isComplete&&cache->GetCounters().batchesRead==3,"wider view reads only newly visible batches");
         window->Render();Require(uploads->hasIndependentPageBuffers&&uploads->uploadEvents==3&&uploads->uploadedCoordinateBytes==3*uploaded,
@@ -129,45 +136,45 @@ int main(int argc,char** argv)
                 &&uploads->uploadedCoordinateBytes==3*uploaded&&uploads->uploadEvents==3,"style changes upload the new GPU colors while preserving every coordinate VBO");
         }
         view.GetActor()->SetMapper(view.GetMapper());
-        view.SetCache(cache,1);view.Refresh();Require(view.GetProgress().isComplete&&view.GetBlocks()->GetNumberOfBlocks()==3,"a small cache target cannot reject the complete visible result");
+        view.SetCache(cache,1);Drive(view,queue);Require(view.GetProgress().isComplete&&view.GetBlocks()->GetNumberOfBlocks()==3,"a small cache target cannot reject the complete visible result");
         view.SetRange(Source::facesPerBatch+10,Source::facesPerBatch+13);
         Require(view.GetBlocks()->GetNumberOfBlocks()==0,"changing object range clears the previous selection immediately");
-        view.Refresh();Work(queue);view.Refresh();auto* selected=vtkPolyData::SafeDownCast(view.GetBlocks()->GetBlock(0));
+        Drive(view,queue);auto* selected=vtkPolyData::SafeDownCast(view.GetBlocks()->GetBlock(0));
         Require(selected&&selected->GetNumberOfCells()==3,"selection reads only the object's requested face range");
         view.SetRange();view.Refresh();
         const auto formalFaces=source->GetFaceCount();const auto readBeforeSelection=cache->GetCounters().facesRead;
-        view.SetObjectRange(std::make_pair(Source::facesPerBatch+10,Source::facesPerBatch+13));view.Refresh();Work(queue);view.Refresh();
+        view.SetObjectRange(std::make_pair(Source::facesPerBatch+10,Source::facesPerBatch+13));Drive(view,queue);
         Require(view.GetSelection()&&view.GetSelection()->GetBlocks()->GetNumberOfBlocks()==1
             &&vtkPolyData::SafeDownCast(view.GetSelection()->GetBlocks()->GetBlock(0))->GetNumberOfCells()==3
             &&cache->GetCounters().facesRead==readBeforeSelection,"highlight reuses a bounded object range without rebuilding or rereading the full mesh");
         view.SetObjectRange(std::make_pair(Source::facesPerBatch+20,Source::facesPerBatch+22));view.Refresh();
-        Require(view.GetSelection()->GetBlocks()->GetNumberOfBlocks()==0||!view.GetSelection()->GetBlocks()->GetBlock(0),"new object selection removes the prior highlight before async preparation");Work(queue);view.Refresh();
+        Require(view.GetSelection()->GetBlocks()->GetNumberOfBlocks()==0||!view.GetSelection()->GetBlocks()->GetBlock(0),"new object selection removes the prior highlight before async preparation");Drive(view,queue);
         const auto selectedReadCount=cache->GetCounters().facesRead;
-        view.SetObjectRange(std::make_pair(Source::facesPerBatch+20,Source::facesPerBatch+22),true);view.Refresh();Work(queue);view.Refresh();
+        view.SetObjectRange(std::make_pair(Source::facesPerBatch+20,Source::facesPerBatch+22),true);Drive(view,queue);
         Require(view.GetBlocks()->GetNumberOfBlocks()==1&&cache->GetCounters().facesRead==selectedReadCount
             &&source->GetFaceCount()==formalFaces,"isolation changes only current display ranges and retains all formal faces");
-        view.SetObjectRange({});view.Refresh();Require(!view.GetSelection()&&view.GetBlocks()->GetNumberOfBlocks()==3,"clearing selection restores exact visible batches");
+        view.SetObjectRange({});Drive(view,queue);Require(!view.GetSelection()&&view.GetBlocks()->GetNumberOfBlocks()==3,"clearing selection restores exact visible batches");
         FeatureOverlayState transformed;transformed.modelToWorld={0,-2,0,4,3,0,0,-2,0,0,.5,3,0,0,0,1};view.SetState(transformed);
-        camera->SetPosition(3,-.5,13);camera->SetFocalPoint(3,-.5,3);window->SetSize(500,500);view.Refresh();Work(queue);view.Refresh();
+        camera->SetPosition(3,-.5,13);camera->SetFocalPoint(3,-.5,3);window->SetSize(500,500);Drive(view,queue);
         Require(view.GetProgress().requested==1&&view.GetActor()->GetUserMatrix()->GetElement(0,3)==4,"query and actor use the same non-unit model transform");
         renderer->SetWorldPoint(3.5,-1.25,3,1);renderer->WorldToDisplay();double display[3];renderer->GetDisplayPoint(display);
         const auto picked=view.GetPickedFace(static_cast<int>(display[0]),static_cast<int>(display[1]),renderer);
         Require(picked&&*picked>=Source::facesPerBatch&&*picked<2*Source::facesPerBatch,"actor-scoped composite picker restores exact global face identity");
-        const auto other=std::make_shared<Cache>(Build(100),queue);view.SetCache(other,4);view.SetState({});view.Refresh();
+        const auto other=std::make_shared<Cache>(Build(100),queue);view.SetCache(other,4);view.SetState({});Drive(view,queue);
         Require(view.GetBlocks()->GetNumberOfBlocks()==0&&view.GetProgress().isComplete,"empty visibility after result replacement retains no old blocks");
         window->Render(); // 清空输入后的 mapper 更新也不能解引用上一修订的 page。
         view.SetCache(cache,4,{},std::array<double,3>{1,0,0});FeatureOverlayState slice;slice.cursor={.5,0,0};view.SetState(slice);
-        camera->SetPosition(0,.5,10);camera->SetFocalPoint(0,.5,0);view.Refresh();Work(queue);view.Refresh();
+        camera->SetPosition(0,.5,10);camera->SetFocalPoint(0,.5,0);Drive(view,queue);
         auto* contour=vtkPolyData::SafeDownCast(view.GetBlocks()->GetBlock(0));
         Require(view.GetProgress().isComplete&&view.GetProgress().requested==1&&contour&&contour->GetNumberOfLines()==Source::facesPerBatch,"slice worker reads and cuts only plane-intersecting spatial batches");
         auto* ids=vtkIdTypeArray::SafeDownCast(contour->GetCellData()->GetArray(Source::faceIds));
         Require(ids&&ids->GetValue(0)>=Source::facesPerBatch&&ids->GetValue(ids->GetNumberOfValues()-1)<2*Source::facesPerBatch,"slice cutting preserves global formal face IDs");
         auto* firstContour=contour;
-        slice.cursor={5.5,0,0};view.SetState(slice);view.Refresh();Require(view.GetProgress().loaded==0&&view.GetBlocks()->GetNumberOfBlocks()==0,"new slice outside the current frustum cannot show contours from the old plane");
-        camera->SetPosition(5.5,.5,10);camera->SetFocalPoint(5.5,.5,0);view.Refresh();Work(queue);view.Refresh();
+        slice.cursor={5.5,0,0};view.SetState(slice);Drive(view,queue);Require(view.GetProgress().loaded==0&&view.GetBlocks()->GetNumberOfBlocks()==0,"new slice outside the current frustum cannot show contours from the old plane");
+        camera->SetPosition(5.5,.5,10);camera->SetFocalPoint(5.5,.5,0);Drive(view,queue);
         contour=vtkPolyData::SafeDownCast(view.GetBlocks()->GetBlock(0));Require(contour&&contour->GetBounds()[0]>5,"new slice is delivered from the same formal result");
         // 回到旧切片位置：截线从位置缓存直接取回，不重读批次也不重切。
-        slice.cursor={.5,0,0};view.SetState(slice);camera->SetPosition(0,.5,10);camera->SetFocalPoint(0,.5,0);view.Refresh();
+        slice.cursor={.5,0,0};view.SetState(slice);camera->SetPosition(0,.5,10);camera->SetFocalPoint(0,.5,0);Drive(view,queue);
         auto* revisited=vtkPolyData::SafeDownCast(view.GetBlocks()->GetBlock(0));
         Require(view.GetProgress().isComplete&&revisited==firstContour,
             "returning to a previous slice reuses the cached cut without rereading or recutting");
