@@ -434,6 +434,28 @@ SurfaceSeedStatus BuildSeedMesh(
         }
         return true;
     };
+    // D1：Float32 分类快路径。原语义是 value=double(f)，存在 materialRange 且 f 有限时
+    // 先 clamp(value, lo, hi)，再与 double iso 比较。只有 lo < iso < hi 时才启用快路径：
+    // 此时 clamp 不可能改变“>= iso”的真值（低于 lo 钳到 lo<iso，高于 hi 钳到 hi>iso，
+    // 区间内不变）。比较用“不小于 iso 的最小 float” isoCeil：对任意 float f（含 ±Inf），
+    // (double)f >= iso 与 f >= isoCeil 完全等价，NaN 同为 false；iso 本身不降精度。
+    // 快路径只省每节点重复的 GetIndex 乘加、double 转换、isfinite/clamp 与行内指针重算；
+    // 不改变标签、不改变插值 reader，也不改变 MC 扫描。
+    const bool classifyFloatFast = grid.scalarType == VTK_FLOAT && grid.scalarValues != nullptr &&
+        std::isfinite(iso) &&
+        std::abs(iso) <= static_cast<double>(std::numeric_limits<float>::max()) &&
+        (!grid.materialRange ||
+         ((*grid.materialRange)[0] < iso && iso < (*grid.materialRange)[1]));
+    const float *classifyFloatValues = classifyFloatFast
+        ? static_cast<const float *>(grid.scalarValues) : nullptr;
+    float classifyIsoCeil = 0.0F;
+    if (classifyFloatFast) {
+        classifyIsoCeil = static_cast<float>(iso);
+        // 最近舍入可能落到 iso 下方，此时上取一个 float 才是最小 >= iso 的 float。
+        if (!(static_cast<double>(classifyIsoCeil) >= iso))
+            classifyIsoCeil = std::nextafterf(classifyIsoCeil,
+                std::numeric_limits<float>::infinity());
+    }
     // 批量分类：一次线程池调用算完 [block, end] 的 depth+1 个平面（end 为块末平面序号）。
     // skipFirst=true 时第一平面沿用上一块保存的边界平面，每个节点只分类一次。
     const auto fillBlockTags = [&](const std::int64_t block, const std::int64_t end,
@@ -456,8 +478,43 @@ SurfaceSeedStatus BuildSeedMesh(
                 const auto rowEnd = std::min<std::size_t>(rowStart + nodeWidth, planeEnd);
                 const auto y = range[2] + static_cast<std::int64_t>(row);
                 const auto z = static_cast<int>(block + static_cast<std::int64_t>(plane));
+                const auto rowFirst = index;
+                const auto rowCount = rowEnd - rowFirst;
+                if (classifyFloatFast) {
+                    // 行首只算一次 GetIndex；x 在源数组内连续，逐节点用指针偏移。
+                    const auto x0 = range[0] + static_cast<std::int64_t>(rowFirst - rowStart);
+                    const auto rowBase = GetIndex(grid, static_cast<int>(x0), static_cast<int>(y), z);
+                    const float *source = classifyFloatValues + rowBase;
+                    unsigned char *target = blockTags.data() + rowFirst;
+                    // 每 1024 个节点检查一次取消；内层块不再带逐节点分支，
+                    // 便于编译器对连续的 float 比较/标签写入做向量化。
+                    for (std::size_t offset = 0; offset < rowCount;) {
+                        if (cancelled && cancelled()) return false;
+                        const auto chunk = std::min<std::size_t>(1024, rowCount - offset);
+                        if constexpr (HasMask) {
+                            const unsigned char *mask = grid.validity + rowBase + offset;
+                            for (std::size_t index = 0; index < chunk; ++index) {
+                                const auto value = source[offset + index];
+                                target[offset + index] = static_cast<unsigned char>(
+                                    (value >= classifyIsoCeil ? 1U : 0U) |
+                                    ((!std::isfinite(value) || !mask[index]) ? 2U : 0U));
+                            }
+                        } else {
+                            for (std::size_t index = 0; index < chunk; ++index) {
+                                const auto value = source[offset + index];
+                                target[offset + index] = static_cast<unsigned char>(
+                                    (value >= classifyIsoCeil ? 1U : 0U) |
+                                    (!std::isfinite(value) ? 2U : 0U));
+                            }
+                        }
+                        offset += chunk;
+                    }
+                    classified += rowCount;
+                    index = rowEnd;
+                    continue;
+                }
                 std::size_t checked = 0;
-                for (auto node = index; node < rowEnd; ++node) {
+                for (auto node = rowFirst; node < rowEnd; ++node) {
                     if ((checked++ & 1023U) == 0 && cancelled && cancelled()) return false;
                     const auto x = range[0] + static_cast<std::int64_t>(node - rowStart);
                     const auto nodeIndex = GetIndex(grid, static_cast<int>(x), static_cast<int>(y), z);
