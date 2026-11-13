@@ -89,6 +89,9 @@ class Implementation final : public Client
 public:
     void Initialize(const Input& input)
     {
+        int deviceCount = 0;
+        Check(cudaGetDeviceCount(&deviceCount));
+        if (deviceCount <= 0) throw std::runtime_error("No CUDA device is available.");
         m_allocations.reserve(10);
         m_field=Field::FromInput(input);
         m_field.values=static_cast<const std::uint8_t*>(Upload(input.values,input.valueBytes));

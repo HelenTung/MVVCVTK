@@ -25,6 +25,27 @@ if(TARGET wall_thickness_cuda_backend)
     add_dependencies(wall_thickness_cuda_path_tests wall_thickness_cuda_runtime)
     add_test(NAME WallThickness.CudaPath COMMAND wall_thickness_cuda_path_tests)
     set_tests_properties(WallThickness.CudaPath PROPERTIES TIMEOUT 90)
+
+    set(_wall_mock_source "${CMAKE_CURRENT_SOURCE_DIR}/Mock/WallThicknessCudaBackendMock.cpp")
+    foreach(_mock IN ITEMS AbiMismatch MissingSymbol InitFailure)
+        set(_mock_target "wall_thickness_cuda_backend_mock_${_mock}")
+        add_library(${_mock_target} SHARED "${_wall_mock_source}")
+        target_include_directories(${_mock_target} PRIVATE
+            "${PROJECT_SOURCE_DIR}/MVVCVTK/features/WallThickness/src")
+        if(_mock STREQUAL "AbiMismatch")
+            target_compile_definitions(${_mock_target} PRIVATE MOCK_ABI_VERSION=2)
+        elseif(_mock STREQUAL "MissingSymbol")
+            target_compile_definitions(${_mock_target} PRIVATE MOCK_OMIT_MEASURE=1)
+        else()
+            target_compile_definitions(${_mock_target} PRIVATE MOCK_INIT_FAILURE=1)
+        endif()
+        SetTargetDefaults(${_mock_target})
+        set_target_properties(${_mock_target} PROPERTIES
+            OUTPUT_NAME "WallThicknessCudaBackendMock${_mock}"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+            FOLDER "MVVCVTK/test/Automation/Mocks")
+    endforeach()
+    unset(_wall_mock_source)
 endif()
 add_executable(wall_thickness_tests ThicknessTests.cpp ThicknessMaterialFieldTests.cpp ThicknessGrayRayTests.cpp Reference/ThicknessGrayRay.cpp)
 target_include_directories(wall_thickness_tests SYSTEM PRIVATE "${MVVCVTK_WALL_BOOST_ROOT}")

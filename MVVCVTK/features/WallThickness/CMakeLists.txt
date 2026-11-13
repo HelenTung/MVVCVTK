@@ -37,6 +37,9 @@ if(_wall_cuda_backend)
         CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
         CUDA_ARCHITECTURES "${MVVCVTK_WALL_CUDA_ARCHITECTURES}"
         CUDA_RUNTIME_LIBRARY Shared MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        MSVC_DEBUG_INFORMATION_FORMAT ProgramDatabase
+        PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+        PDB_NAME WallThicknessCudaBackend
         OUTPUT_NAME WallThicknessCudaBackend
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
         FOLDER "MVVCVTK/Features/Private")
@@ -45,6 +48,7 @@ if(_wall_cuda_backend)
         -Xcompiler=/fp:strict -Xcompiler=/utf-8
         "-Xcompiler=$<IF:$<CONFIG:Debug>,/MDd,/MD>")
     target_link_libraries(wall_thickness_cuda_backend PRIVATE CUDA::cudart)
+    target_link_options(wall_thickness_cuda_backend PRIVATE /DEBUG)
     find_file(_wall_cudart NAMES cudart64_13.dll PATHS "${CUDAToolkit_BIN_DIR}/x64"
         "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH REQUIRED)
     # 只部署到本工作树仓内程序的运行目录；不加入 SDK install/export。
