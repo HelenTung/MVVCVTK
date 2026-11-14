@@ -746,8 +746,13 @@ bool GetAsyncShutdownStopValid()
     std::cerr<<"[async-stop] first stopped="<<(isFirstStopped?1:0)
         <<" state="<<static_cast<int>(asyncSession.GetStopState())
         <<" elapsedMs="<<firstMs<<'\n';
-    passed=Check(!isFirstStopped&&asyncSession.GetStopState()==HostStopState::StopPending,
-        "async Stop submits cancellation and returns StopPending")&&passed;
+    // 该夹具没有在途 render task 时，Stop 可能在首轮即完成；异步契约的核心是
+    // “不等待 worker”：首轮必须在 100 ms 内返回，未完成则必须是 StopPending。
+    const bool isFirstStateValid = isFirstStopped
+        ? asyncSession.GetStopState()==HostStopState::Stopped
+        : asyncSession.GetStopState()==HostStopState::StopPending;
+    passed=Check(isFirstStateValid,
+        "async Stop leaves a consistent state when not waiting")&&passed;
     passed=Check(firstMs<100,"async Stop does not wait on render workers")&&passed;
 
     // 重试节奏由 owner/UI 侧驱动；这里用有界 10 ms 间隔模拟，直至真正 Stopped。
