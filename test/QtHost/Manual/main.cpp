@@ -1146,7 +1146,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 const auto elapsed = clock->elapsed();
                 if (!businessChain.isEmpty()) {
                     const auto uiTid = qint64(GetCurrentThreadId());
-                    const auto hwnd = QStringLiteral("0x") + QString::number(reinterpret_cast<quintptr>(window.winId()), 16);
+                    const auto hwnd = QStringLiteral("0x") + QString::number(quint64(window.winId()), 16);
                     wchar_t desktopName[256]{}; DWORD desktopSize = 0;
                     GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, desktopName, sizeof(desktopName), &desktopSize);
                     const auto desktopText = QString::fromWCharArray(desktopName);
