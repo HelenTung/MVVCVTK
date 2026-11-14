@@ -134,7 +134,6 @@ struct HostStateSnapshot final {
     std::uint64_t sessionGeneration = 0;
     DataCommitId graphCommitId = 0;
     std::vector<HostSceneViewState> scenes;
-    std::vector<FeatureOperationState> operations;
 };
 
 struct HostDataDescriptor final {

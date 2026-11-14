@@ -62,25 +62,6 @@ struct VtkRenderInputView final {
 };
 using VtkRenderInputSnapshot=std::shared_ptr<const VtkRenderInputView>;
 
-// Worker-prepared trusted views. No graph identity is usable until the matching payload is published.
-// Register resourceUse in that output draft; keep the returned cache owner while the result is published.
-// Deprecated (B4 removal): use DataInternal::VtkPreparedDataView.
-struct VtkPreparedDataView final {
-    static std::shared_ptr<const VtkPreparedDataView> BuildDataView(
-        std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source = {});
-    static std::shared_ptr<const VtkPreparedDataView> BuildDataView(vtkPolyData* mesh, std::string coordinateFrame = "RAS");
-    static std::shared_ptr<const SurfaceMeshPayload> BuildMeshPayload(vtkPolyData* mesh, std::string coordinateFrame = "RAS");
-    // Attach a prepublication use to exclusively owned render arrays. Borrowed array memory
-    // must be retained by backingOwner, which must not own either VTK container (no cycle).
-    // Register the returned use in the output draft before publishing these objects.
-    static DataPreparedResource BuildResourceUse(vtkImageData* image, vtkPolyData* mesh,
-        std::shared_ptr<const void> backingOwner = {});
-    std::shared_ptr<const IDataPayload> payload;
-    VtkImageGridSnapshot image;
-    VtkSurfaceMeshSnapshot mesh;
-    DataPreparedResource resourceUse;
-};
-
 struct DataInputSpec final {
     std::string role;
     DataFacetId requiredFacet;
@@ -151,9 +132,6 @@ class TrustedDataWritePort {
 public:
     virtual ~TrustedDataWritePort() noexcept = default;
 
-    // B2 Phase 1 deprecated; removal in B4.
-    virtual std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef&, std::shared_ptr<const VtkPreparedDataView>) { return {}; }
     // 仅 Host owner thread 可写；同步事务不保存异步完成回调。
     virtual RoiResult SetRoi(const RoiRequest& request) = 0;
     virtual RoiOperationResult SetRoiOperation(const RoiOperationRequest&) = 0;

@@ -14,7 +14,6 @@ namespace DataInternal {
 using DataLifetimeAccess = ::DataLifetimeAccess;
 using DataResourceLease = ::DataResourceLease;
 using DataLifetimeState = ::DataLifetimeState;
-using DataPreparedResource = ::DataPreparedResource;
 
 enum class ReleaseOutcome : std::uint8_t {
     Released,

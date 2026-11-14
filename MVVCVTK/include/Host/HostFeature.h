@@ -141,43 +141,10 @@ public:
     virtual void SetDataCommitted(const DataCommitResult&) noexcept { SetCommit(); }
 };
 
-struct FeatureRenderEffectChange final {
-    std::string viewId;
-    RenderEffectChange change;
-};
-struct FeatureDataTransitionRequest final {
-    std::uint64_t requestId = 0;
-    VtkImageGridSnapshot input;
-    DataTransaction transaction;
-    std::shared_ptr<FeatureDataCommit> commit;
-    // Use either the legacy image input or this generic render input, never both.
-    VtkRenderInputSnapshot renderInput;
-    std::vector<FeatureRenderEffectChange> effects;
-};
-
-// Deprecated (B4 removal): HostInternal::FeatureDataTransitionState.
-struct FeatureDataTransitionState final {
-    FeatureRunStatus status = FeatureRunStatus::Failed;
-    DataCommitFailure commitFailure = DataCommitFailure::InvalidTransaction;
-    std::vector<DataLifetimeBlocker> blockers;
-    RenderEffectFailure effectFailure=RenderEffectFailure::None;
-};
 
 class FeatureHostControl : public HostInputPort {
 public:
     ~FeatureHostControl() noexcept override = default;
-
-    // 全部 Session View 的候选输入事务；不取得 AppRuntime/Strategy identity。
-    // 首次 Start 冻结请求；后续 Set 只推进同一身份。未支持的端口明确拒绝。
-    // B2 Phase 1 deprecated; removal in B4.
-    virtual FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest)
-    { return {}; }
-    // B2 Phase 1 deprecated; removal in B4.
-    virtual FeatureDataTransitionState SetDataTransition(std::uint64_t)
-    { return {}; }
-    // B2 Phase 1 deprecated; removal in B4.
-    virtual FeatureDataTransitionState StopDataTransition(std::uint64_t)
-    { return {}; }
 
     // Feature 只提交稳定 view id；Host 验证归属并维护活动来源事务。
     virtual bool SetActiveViews(
@@ -214,7 +181,6 @@ public:
     virtual FeatureDataContract GetDataContract() const { return {}; }
     // 只投影实际执行事实；不得 tick、发布数据、执行回调或修改 VTK。
     // B2 Phase 1 deprecated; removal in B4.
-    virtual std::vector<FeatureOperationState> GetOperationStates() const { return {}; }
     virtual bool AttachHost(const HostFeatureContext& context) = 0;
     virtual bool DetachHost() = 0;
     virtual bool OnHostTick() = 0;

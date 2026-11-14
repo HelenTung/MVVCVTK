@@ -77,8 +77,6 @@ public:
     std::weak_ptr<DataLifetimeAccess> GetLifetimeAccess(
         const DataEntityId& scopeId) const;
     std::unique_ptr<DataChangeBatch> StartDataChanges() override;
-    std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override;
     DataEntityId CreateDataEntityId() override;
     bool SetDataType(DataTypeDescriptor descriptor) override;
     DataCommitResult SetDataCommit(DataTransaction transaction, DataCommitReceipt* receipt = nullptr) override;
