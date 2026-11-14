@@ -8223,6 +8223,14 @@ bool TestWindow::StopSessionPhased()
             ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。");
             return false;
         }
+        // 关闭请求已被接受（报告取消成功、未被拒绝）才隐藏主窗口：此后 Host 收尾
+        // 的阻塞不再属于用户可见/可操作期间；被拒绝的关闭保持窗口可见。
+        if (!m_closeHidden) {
+            m_closeHidden = true;
+            hide();
+            if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+                std::cout << "I08_CLOSE_HIDDEN t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
+        }
         m_stopPhase = phaseReportRemove;
         return false;
     }
@@ -8376,6 +8384,16 @@ void TestWindow::HandleCloseTimeout()
     if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
         std::cout << "I08_CLOSE_TIMEOUT attempts=" << m_closeAttempts
                   << " t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
+    // 关闭已被接受且窗口已隐藏：最终停止失败时不得留下“看不见也不退出”的进程。
+    // 交互模式先恢复窗口再提示，由用户决定是否重试；自动化模式仍走既有 exit(1)。
+    if (m_closeHidden) {
+        m_closeHidden = false;
+        show();
+        raise();
+        activateWindow();
+        if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+            std::cout << "I08_CLOSE_RESHOW t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
+    }
     AppendLog(QString("CLOSE_TIMEOUT 关闭超时（尝试 %1 次），资源已保留。").arg(m_closeAttempts));
     ShowMessage("关闭超时，资源已保留；请稍后重试。", "warning");
     // 自动化链没有用户可再次点击关闭：明确失败退出，绝不伪装成功。

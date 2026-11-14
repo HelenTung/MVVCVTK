@@ -522,6 +522,8 @@ private:
     bool m_closeRequested = false;
     bool m_closeSettled = false;
     bool m_closeTimedOut = false;
+    // 关闭被接受后已由关闭控制器隐藏主窗口；超时会恢复显示，避免不可见进程。
+    bool m_closeHidden = false;
     int m_closeAttempts = 0;
     std::chrono::steady_clock::time_point m_closeRequestedAt{};
     std::chrono::steady_clock::time_point m_closeDeadline{};
