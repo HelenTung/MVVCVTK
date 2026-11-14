@@ -12509,17 +12509,17 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
 bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& runNonce,
     const QString& consistencyDir, const QString& screenshotPath, const QString& rawPath,
     const QJsonArray& rawDims, const QJsonArray& rawSpacing, const QString& rawType,
-    qint64 deadlineUtcMs, QElapsedTimer* sharedClock, qint64* sharedSeq,
+    qint64 deadlineElapsedMs, QElapsedTimer* sharedClock, qint64* sharedSeq,
     const QString& processStartFileTimeUtc, QString* error)
 {
     const auto fail=[&](const QString& text){ if(error)*error=text; return false; };
     QDir dir(outputDir);
     if(!QDir().mkpath(outputDir)) return fail(QStringLiteral("evidence-dir-unwritable"));
-    const auto hwnd=QString::number(reinterpret_cast<quintptr>(winId()),16);
+    const auto hwnd=QStringLiteral("0x")+QString::number(reinterpret_cast<quintptr>(winId()),16);
     const auto tid=qint64(GetCurrentThreadId());
     bool eventFailed=false;
     const auto tickUs=[sharedClock]{ return sharedClock?qint64(sharedClock->nsecsElapsed()/1000):qint64(0); };
-    const auto remaining=[deadlineUtcMs]{ return deadlineUtcMs-QDateTime::currentMSecsSinceEpoch(); };
+    const auto remaining=[deadlineElapsedMs,sharedClock]{ return deadlineElapsedMs-(sharedClock?sharedClock->elapsed():0); };
     const auto emitEvent=[&](const QString& event,QJsonObject payload){
         payload[QStringLiteral("event")]=event;
         payload[QStringLiteral("runNonce")]=runNonce;
@@ -12571,8 +12571,8 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     if(!shot(QStringLiteral("import"),QStringLiteral("01-import"))) return fail(QStringLiteral("import-shot-failed"));
     // 2/3 受控两代正式 A/B + 明确选择历史 A（不调用整套历史 probe，不继承其 30min 等待/最终恢复 B）
     stepStart(QStringLiteral("formal_pair"));
-    auto* surfacePage=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
-    if(!surfacePage) return fail(QStringLiteral("surface-page-missing"));
+    auto* surfacePage=GetModule(QStringLiteral("Surface"));
+    if(!surfacePage) return fail(QStringLiteral("surface-module-missing"));
     ShowPage(QStringLiteral("surface")); pump(900);
     const auto runFormal=[&](const QString& tag,const QString& previousMesh,const QJsonObject& overrides,
         QString* outMesh,QString* outGeneration,QString* outRequest)->bool {
@@ -12619,6 +12619,12 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     }
     if(!runFormal(QStringLiteral("formal_b"),meshA,secondParams,&meshB,&generationB,&requestB))
         return fail(QStringLiteral("formal-b-failed"));
+    // formal_pair 先完成并落证据，再开始 switch_generation，避免步骤区间重叠。
+    stepDone(QStringLiteral("formal_pair"),QJsonObject{{QStringLiteral("aMesh"),meshA},{QStringLiteral("aGeneration"),generationA},
+        {QStringLiteral("aRequestId"),requestA},{QStringLiteral("bMesh"),meshB},{QStringLiteral("bGeneration"),generationB},
+        {QStringLiteral("bRequestId"),requestB},{QStringLiteral("activeGeneration"),generationB}});
+    completed<<QStringLiteral("formal_pair");
+    if(!shot(QStringLiteral("formal_pair"),QStringLiteral("02-formal-pair"))) return fail(QStringLiteral("formal-pair-shot-failed"));
     // 明确选择历史 A：真实树点击 + selected/active 读回；不得以 active B 冒充 A。
     stepStart(QStringLiteral("switch_generation"));
     auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
@@ -12654,14 +12660,10 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         ||selectedState.value(QStringLiteral("selectedIsActive")).toBool()
         ||selectedState.value(QStringLiteral("activeGeneration")).toString()!=generationB)
         return fail(QStringLiteral("history-a-readback-mismatch"));
-    stepDone(QStringLiteral("formal_pair"),QJsonObject{{QStringLiteral("aMesh"),meshA},{QStringLiteral("aGeneration"),generationA},
-        {QStringLiteral("aRequestId"),requestA},{QStringLiteral("bMesh"),meshB},{QStringLiteral("bGeneration"),generationB},
-        {QStringLiteral("bRequestId"),requestB},{QStringLiteral("activeGeneration"),generationB}});
     stepDone(QStringLiteral("switch_generation"),QJsonObject{{QStringLiteral("selectedGeneration"),generationA},
         {QStringLiteral("selectedIsActive"),false},{QStringLiteral("activeGeneration"),generationB},
         {QStringLiteral("selectedMesh"),meshA},{QStringLiteral("sourceDetermineRequestId"),requestA}});
-    completed<<QStringLiteral("formal_pair")<<QStringLiteral("switch_generation");
-    if(!shot(QStringLiteral("formal_pair"),QStringLiteral("02-formal-pair"))) return fail(QStringLiteral("formal-pair-shot-failed"));
+    completed<<QStringLiteral("switch_generation");
     if(!shot(QStringLiteral("switch_generation"),QStringLiteral("03-switch-generation"))) return fail(QStringLiteral("switch-shot-failed"));
     const auto mesh=meshA;
     const auto generation=generationA;
@@ -12775,6 +12777,12 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         auto* panel=GetModule(QStringLiteral("Surface"));
         if(!panel) return fail(QStringLiteral("consistency-surface-missing"));
         for(int settle=0;settle<10;++settle){panel->Observe();QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(100);}
+        if(remaining()<=0) return fail(QStringLiteral("consistency-deadline"));
+        panel->Observe(false);
+        const auto beforeExport=panel->GetObservedState();
+        const auto beforeSelected=beforeExport.value(QStringLiteral("selectedGeneration")).toString();
+        const auto beforeActive=beforeExport.value(QStringLiteral("activeGeneration")).toString();
+        if(beforeSelected!=generation) return fail(QStringLiteral("consistency-source-a-not-selected:")+beforeSelected);
         struct Completion final{bool settled=false;QString status;QJsonObject result;};
         auto params=panel->GetActionParameters(QStringLiteral("ExportComparisonDigest"));
         const auto digestPath=QDir(consistencyDir).filePath(QStringLiteral("surface-digest.txt"));
@@ -12787,7 +12795,15 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         QElapsedTimer exportClock;exportClock.start();
         while(!completion->settled && remaining()>0){ QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(2); }
         const QFileInfo digestFile(digestPath);
-        const bool ok=completion->settled&&completion->status==QStringLiteral("Exported")&&digestFile.exists()&&digestFile.size()>0;
+        QString digestSha;
+        if(digestFile.exists()){
+            QFile digest(digestPath);
+            if(digest.open(QIODevice::ReadOnly)){
+                QCryptographicHash hash(QCryptographicHash::Sha256);
+                hash.addData(digest.readAll()); digestSha=QString::fromLatin1(hash.result().toHex());
+            }
+        }
+        bool ok=completion->settled&&completion->status==QStringLiteral("Exported")&&digestFile.exists()&&digestFile.size()>0;
         QJsonObject fields;
         if(ok){
             QFile digest(digestPath);
@@ -12796,12 +12812,22 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
                     const auto eq=line.indexOf('='); if(eq>0)fields[line.left(eq).trimmed()]=line.mid(eq+1).trimmed();
                 }
             }
+            for(const auto* key:{"csv_body_sha256","ply_sha256","points","triangles","objects"})
+                if(fields.value(QLatin1String(key)).toString().isEmpty()) ok=false;
         }
+        panel->Observe(false);
+        const auto afterExport=panel->GetObservedState();
+        const auto afterSelected=afterExport.value(QStringLiteral("selectedGeneration")).toString();
+        const auto afterActive=afterExport.value(QStringLiteral("activeGeneration")).toString();
+        if(afterSelected!=generation||afterActive!=beforeActive) ok=false;
         consistencyStatus=ok?QStringLiteral("Succeeded"):QStringLiteral("Failed");
         emitEvent(QStringLiteral("consistency_done"),QJsonObject{{QStringLiteral("status"),consistencyStatus},
             {QStringLiteral("digestPath"),digestPath},{QStringLiteral("bytes"),QString::number(digestFile.size())},
-            {QStringLiteral("fields"),fields},{QStringLiteral("meshRef"),mesh},
+            {QStringLiteral("digestSHA256"),digestSha},{QStringLiteral("fields"),fields},
+            {QStringLiteral("fieldsComplete"),ok?1:0},{QStringLiteral("meshRef"),mesh},
             {QStringLiteral("sourceDetermineRequestId"),sourceDetermineRequestId},{QStringLiteral("sourceGeneration"),generation},
+            {QStringLiteral("beforeSelectedGeneration"),beforeSelected},{QStringLiteral("afterSelectedGeneration"),afterSelected},
+            {QStringLiteral("beforeActiveGeneration"),beforeActive},{QStringLiteral("afterActiveGeneration"),afterActive},
             {QStringLiteral("exportReadRequestId"),completion->result.value(QStringLiteral("requestId")).toString()},
             {QStringLiteral("exportProducesLargeCsvPly"),false}});
         if(!ok) return fail(QStringLiteral("consistency-export-failed"));

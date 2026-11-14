@@ -1146,7 +1146,10 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 const auto elapsed = clock->elapsed();
                 if (!businessChain.isEmpty()) {
                     const auto uiTid = qint64(GetCurrentThreadId());
-                    const auto hwnd = QString::number(reinterpret_cast<quintptr>(window.winId()), 16);
+                    const auto hwnd = QStringLiteral("0x") + QString::number(reinterpret_cast<quintptr>(window.winId()), 16);
+                    wchar_t desktopName[256]{}; DWORD desktopSize = 0;
+                    GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, desktopName, sizeof(desktopName), &desktopSize);
+                    const auto desktopText = QString::fromWCharArray(desktopName);
                     const auto emitEvent = [&](const QString& event, QJsonObject payload) {
                         payload["event"] = event; payload["runNonce"] = businessRunNonce;
                         payload["pid"] = QString::number(QCoreApplication::applicationPid()); payload["tid"] = QString::number(uiTid);
@@ -1166,7 +1169,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         QCoreApplication::exit(code);
                     };
                     if (!businessState->targetReady) {
-                        emitEvent(QStringLiteral("target_ready"), QJsonObject{{"status","Ready"},{"desktop",window.screen()?window.screen()->name():QString()}});
+                        emitEvent(QStringLiteral("target_ready"), QJsonObject{{"status","Ready"},{"desktop",desktopText}});
                         businessState->targetReady = true;
                         if (businessState->eventFailed) { failLaunch(3, QStringLiteral("event-write-failed")); return; }
                     }
@@ -1216,9 +1219,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         } else return;
                     }
                     QString chainError;
-                    const auto deadline = QDateTime::currentMSecsSinceEpoch() + std::max<qint64>(0, businessTimeoutMs - elapsed);
                     if (!window.RunBusinessStallChain(businessChain, businessRunNonce, businessConsistencyDir,
-                            screenshot, openRaw, rawDims, rawSpacing, rawType, deadline, clock,
+                            screenshot, openRaw, rawDims, rawSpacing, rawType, businessTimeoutMs, clock,
                             &businessState->seq, processStartFileTimeUtc, &chainError))
                         failLaunch(3, QStringLiteral("business-chain-failed:") + chainError);
                     else QCoreApplication::exit(0);

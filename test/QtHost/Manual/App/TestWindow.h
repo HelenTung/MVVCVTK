@@ -139,7 +139,7 @@ public:
     bool RunBusinessStallChain(const QString& outputDir, const QString& runNonce,
         const QString& consistencyDir, const QString& screenshotPath, const QString& rawPath,
         const QJsonArray& rawDims, const QJsonArray& rawSpacing, const QString& rawType,
-        qint64 deadlineUtcMs, QElapsedTimer* sharedClock, qint64* sharedSeq,
+        qint64 deadlineElapsedMs, QElapsedTimer* sharedClock, qint64* sharedSeq,
         const QString& processStartFileTimeUtc, QString* error);
     // I-16：场景树表面节点（surface:<mesh> / published:<ref>）切换读取目标；不激活/不重算。
     // 返回 true 表示已受理下发；blocked（busy/stale/歧义/跨源）返回 false 以便调用方重试。
