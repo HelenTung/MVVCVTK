@@ -305,7 +305,8 @@ public:
     }
     HostInputBinding binding;
     std::optional<HostSemanticTarget> displayTarget;
-    std::uint64_t attachmentId = 0;
+    // 真实 Host 挂载必分配非 0 attachmentId；B4 起零 id 明确拒绝。
+    std::uint64_t attachmentId = 1;
     bool isSemanticTargetValid = false;
 
     bool SetActiveViews(
@@ -550,7 +551,6 @@ struct TestHost final {
     {
         const auto source = data->GetPrimaryImage();
         if (source && source->data) views->SetInputStamp({ source->data->self });
-        if (host->attachmentId == 0) host->attachmentId = 1;
         HostFeatureContext context;
         context.views = views;
         context.data = data;
@@ -707,6 +707,39 @@ bool GetSurfaceRetentionValid()
         && candidate->catalog->partsByLabel.size() == 3
         && candidate->labelPayload->GetLabels() == candidate->labels
         && service.Stop(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+}
+
+int GetZeroAttachmentIdRejectedFailCount()
+{
+    int failureCount = 0;
+    const auto check = [&](bool condition, const char* name) {
+        failureCount += GetCaseResult(condition, name) ? 0 : 1;
+    };
+    {
+        TestHost test;
+        test.host->attachmentId = 0;
+        check(!test.Attach(), "zero attachment id is rejected");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "zero attachment id leaves no operation-state provider");
+        // 拒绝必须完整回滚：同一实例随后可用真实 id 成功挂载。
+        test.host->attachmentId = 1;
+        check(test.Attach(), "attach succeeds after zero-id rejection");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) != nullptr,
+            "recovered attach registers the operation-state provider");
+        check(test.feature->DetachHost(), "detach after recovered attach succeeds");
+    }
+    {
+        TestHost test;
+        FeatureInternal::OperationRegistryAllocationFailureForTest().store(true);
+        const bool rejected = !test.Attach();
+        FeatureInternal::OperationRegistryAllocationFailureForTest().store(false);
+        check(rejected, "provider registration failure rejects attach");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "failed registration leaves no provider entry");
+        check(test.Attach(), "attach succeeds after registration failure");
+        check(test.feature->DetachHost(), "detach after registration recovery succeeds");
+    }
+    return failureCount;
 }
 
 int GetEditLifecycleFailCount()
@@ -1589,8 +1622,8 @@ int GetPartLifecycleFailCount()
         return isOldDisplayRetained && FeatureInternal::GetOperationStates(test.feature.get()).size() == 1
             && test.feature->DetachHost();
     };
-    int failureCount = GetPreviousPartFailCount() + GetEditLifecycleFailCount()
-        + GetPartCaptureLifecycleFailCount();
+    int failureCount = GetPreviousPartFailCount() + GetZeroAttachmentIdRejectedFailCount()
+        + GetEditLifecycleFailCount() + GetPartCaptureLifecycleFailCount();
     {
         TestHost test(8, 512U * 1024U * 1024U, true);
         // Real Host supplies a non-zero attachment id; the D-01 private capture

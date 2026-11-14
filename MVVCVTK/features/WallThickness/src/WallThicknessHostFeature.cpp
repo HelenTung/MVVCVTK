@@ -1030,8 +1030,11 @@ bool WallThicknessHostFeature::AttachHost(const HostFeatureContext &context)
 {
     if (!m_impl || !m_impl->AttachHost(context)) return false;
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
-    // Independent test ports may not expose an attachment id; keep the legacy
-    // virtual fallback there. A real Host always supplies a non-zero id.
+    // A real Host always supplies a non-zero attachment id. With id 0 this
+    // Feature still attaches but does not register the internal operation-state
+    // provider; host aggregation then observes no states for it. B4 removed the
+    // public virtual fallback, so zero-id test ports must provide an id when
+    // they assert operation states (REV5 residual risk R-B4B-03).
     if (attachmentId != 0) {
         if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
             (void)m_impl->DetachHost();

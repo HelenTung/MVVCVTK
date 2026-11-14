@@ -265,6 +265,33 @@ SurfaceDeterminationConfig GetConfig()
 
 void TestAttachAndOwnerThread(Checks& checks)
 {
+    {
+        TestHost zeroHost(BuildSphere());
+        zeroHost.host->attachmentId = 0;
+        auto zeroFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!zeroFeature->AttachHost(zeroHost.context), "zero attachment id is rejected");
+        checks.Get(FeatureInternal::GetOperationStateProvider(zeroFeature.get(), 1) == nullptr,
+            "zero attachment id leaves no operation-state provider");
+        zeroHost.host->attachmentId = 1;
+        checks.Get(zeroFeature->AttachHost(zeroHost.context),
+            "attach succeeds after zero-id rejection");
+        checks.Get(FeatureInternal::GetOperationStateProvider(zeroFeature.get(), 1) != nullptr,
+            "recovered attach registers the operation-state provider");
+        checks.Get(zeroFeature->DetachHost(), "detach after recovered attach succeeds");
+    }
+    {
+        TestHost failHost(BuildSphere());
+        auto failFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        FeatureInternal::OperationRegistryAllocationFailureForTest().store(true);
+        const bool rejected = !failFeature->AttachHost(failHost.context);
+        FeatureInternal::OperationRegistryAllocationFailureForTest().store(false);
+        checks.Get(rejected, "provider registration failure rejects attach");
+        checks.Get(FeatureInternal::GetOperationStateProvider(failFeature.get(), 1) == nullptr,
+            "failed registration leaves no provider entry");
+        checks.Get(failFeature->AttachHost(failHost.context),
+            "attach succeeds after registration failure");
+        checks.Get(failFeature->DetachHost(), "detach after registration recovery succeeds");
+    }
     TestHost testHost(BuildSphere());
     auto feature = std::make_shared<SurfaceDeterminationHostFeature>(
         GetConfig());

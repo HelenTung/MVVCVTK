@@ -15,6 +15,7 @@
 #include "Services/PartSegmentationService.h"
 
 #include <vtkImageData.h>
+#include <iostream>
 #include <vtkMatrix3x3.h>
 
 #include <algorithm>
@@ -3006,21 +3007,27 @@ bool PartSegmentationHostFeature::AttachHost(
         return false;
     }
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
-    // Independent test ports may not expose an attachment id; keep the legacy
-    // virtual fallback there. A real Host always supplies a non-zero id.
-    if (attachmentId != 0) {
-        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
-            (void)m_impl->DetachHost();
-            return false;
-        }
-        if (!FeatureInternal::RegisterAttachedPartCaptureGuard(this, attachmentId, m_impl.get())) {
-            FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
-            (void)m_impl->DetachHost();
-            return false;
-        }
-        m_impl->m_registeredFeature = this;
-        m_impl->m_attachmentId = attachmentId;
+    // B4: a real Host always assigns a non-zero id. Reject zero/unknown ids
+    // instead of attaching without the operation-state provider, which would
+    // silently lose operation states (REV5 residual risk R-B4B-03).
+    if (attachmentId == 0) {
+        std::cerr << "[PartSegmentation] Attach rejected: attachment id is 0.\n";
+        (void)m_impl->DetachHost();
+        return false;
     }
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[PartSegmentation] Attach rejected: operation-state provider registration failed.\n";
+        (void)m_impl->DetachHost();
+        return false;
+    }
+    if (!FeatureInternal::RegisterAttachedPartCaptureGuard(this, attachmentId, m_impl.get())) {
+        std::cerr << "[PartSegmentation] Attach rejected: capture-guard registration failed.\n";
+        FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
+        (void)m_impl->DetachHost();
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
     return true;
 }
 
