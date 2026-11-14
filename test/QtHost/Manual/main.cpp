@@ -25,6 +25,7 @@
 #include <QFontMetrics>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QCryptographicHash>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
@@ -1130,7 +1131,7 @@ int main(int argc, char* argv[])
             ULARGE_INTEGER value{}; value.LowPart = creation.dwLowDateTime; value.HighPart = creation.dwHighDateTime;
             return QString::number(value.QuadPart);
         }();
-        struct BusinessLaunchState final { bool targetReady=false; bool handshake=false; bool importStarted=false; bool importDone=false; qint64 seq=0; };
+        struct BusinessLaunchState final { bool targetReady=false; bool handshake=false; bool importStarted=false; bool importDone=false; bool eventFailed=false; qint64 seq=0; };
         auto businessState = std::make_shared<BusinessLaunchState>();
         if (!screenshot.isEmpty())
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
@@ -1150,12 +1151,15 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         payload["event"] = event; payload["runNonce"] = businessRunNonce;
                         payload["pid"] = QString::number(QCoreApplication::applicationPid()); payload["tid"] = QString::number(uiTid);
                         payload["hwnd"] = hwnd; payload["processStartFileTimeUtc"] = processStartFileTimeUtc;
+                        payload["tickUs"] = QString::number(clock->nsecsElapsed() / 1000);
                         payload["utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
                         payload["seq"] = QString::number(++businessState->seq);
                         const auto line = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
                         std::cout << "BSEVENT " << line.toStdString() << '\n'; std::cout.flush();
                         QFile log(QDir(businessChain).filePath(QStringLiteral("business-chain.ndjson")));
-                        if (log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) { log.write(line.toUtf8()); log.write("\n"); log.flush(); }
+                        if (!log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) { businessState->eventFailed = true; return; }
+                        const auto bytes = line.toUtf8() + QByteArray("\n", 1);
+                        if (log.write(bytes) != bytes.size() || !log.flush()) businessState->eventFailed = true;
                     };
                     const auto failLaunch = [&](int code, const QString& reason) {
                         emitEvent(QStringLiteral("chain_error"), QJsonObject{{"status","Failed"},{"reason",reason},{"exitCode",code}});
@@ -1164,12 +1168,15 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     if (!businessState->targetReady) {
                         emitEvent(QStringLiteral("target_ready"), QJsonObject{{"status","Ready"},{"desktop",window.screen()?window.screen()->name():QString()}});
                         businessState->targetReady = true;
+                        if (businessState->eventFailed) { failLaunch(3, QStringLiteral("event-write-failed")); return; }
                     }
                     if (!businessState->handshake) {
                         if (elapsed >= businessTimeoutMs) { failLaunch(4, QStringLiteral("monitor-ready-timeout")); return; }
                         QFile readyFile(businessReadyFile);
                         if (!readyFile.exists() || !readyFile.open(QIODevice::ReadOnly)) return;
-                        const auto ready = QJsonDocument::fromJson(readyFile.readAll()).object();
+                        const auto readyBytes = readyFile.readAll();
+                        const auto readySha = QString::fromLatin1(QCryptographicHash::hash(readyBytes, QCryptographicHash::Sha256).toHex());
+                        const auto ready = QJsonDocument::fromJson(readyBytes).object();
                         const auto readyNonce = ready.value("runNonce").toString();
                         const auto readyPid = ready.value("pid").toVariant().toString();
                         const auto readyTid = ready.value("tid").toVariant().toString();
@@ -1181,8 +1188,9 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                             && ready.value("samplingEnabled").toBool() && !version.isEmpty();
                         if (!matches) { failLaunch(4, QStringLiteral("monitor-ready-mismatch")); return; }
                         emitEvent(QStringLiteral("monitor_ready_verified"), QJsonObject{{"readyFile",businessReadyFile},
-                            {"readySHA256",""},{"samplingEnabled",1},{"monitorVersion",version}});
+                            {"readySHA256",readySha},{"samplingEnabled",1},{"monitorVersion",version}});
                         businessState->handshake = true;
+                        if (businessState->eventFailed) { failLaunch(3, QStringLiteral("event-write-failed")); return; }
                     }
                     if (!businessState->importStarted) {
                         emitEvent(QStringLiteral("step_start"), QJsonObject{{"step","import"}});
@@ -1200,6 +1208,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                 {"dataRevision", descriptor ? Manual::GetRefText(descriptor->dataRevision) : QString()},
                                 {"datasetId", descriptor ? QString::fromStdString(descriptor->metadata.identity.datasetId) : QString()}});
                             businessState->importDone = true;
+                            if (businessState->eventFailed) { failLaunch(3, QStringLiteral("event-write-failed")); return; }
                         } else if (window.GetIsDataEvidenceFailed(&dataReason)) {
                             failLaunch(3, QStringLiteral("import-failed:") + dataReason); return;
                         } else if (elapsed >= businessTimeoutMs) {
@@ -1207,9 +1216,10 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         } else return;
                     }
                     QString chainError;
-                    const auto deadline = QDateTime::currentMSecsSinceEpoch() + std::max<qint64>(1000, businessTimeoutMs - elapsed);
+                    const auto deadline = QDateTime::currentMSecsSinceEpoch() + std::max<qint64>(0, businessTimeoutMs - elapsed);
                     if (!window.RunBusinessStallChain(businessChain, businessRunNonce, businessConsistencyDir,
-                            screenshot, openRaw, rawDims, rawSpacing, rawType, deadline, &chainError))
+                            screenshot, openRaw, rawDims, rawSpacing, rawType, deadline, clock,
+                            &businessState->seq, processStartFileTimeUtc, &chainError))
                         failLaunch(3, QStringLiteral("business-chain-failed:") + chainError);
                     else QCoreApplication::exit(0);
                     return;
