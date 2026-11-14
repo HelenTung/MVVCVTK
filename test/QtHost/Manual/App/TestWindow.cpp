@@ -8354,8 +8354,10 @@ void TestWindow::HandleCloseTimeout()
     AppendLog(QString("CLOSE_TIMEOUT 关闭超时（尝试 %1 次），资源已保留。").arg(m_closeAttempts));
     ShowMessage("关闭超时，资源已保留；请稍后重试。", "warning");
     // 自动化链没有用户可再次点击关闭：明确失败退出，绝不伪装成功。
-    if (qApp && qApp->property("mvvcvtk.automation-chain").toBool())
-        QCoreApplication::exit(1);
+    // 仅测试钩子：空闲会话的超时负例用 env 显式声明 automation；默认未设置时行为不变。
+    const bool isAutomation = (qApp && qApp->property("mvvcvtk.automation-chain").toBool())
+        || I08TestFlag("MVVCVTK_I08_AUTOMATION_CHAIN");
+    if (isAutomation) QCoreApplication::exit(1);
 }
 void TestWindow::FinishClose(QCloseEvent* event)
 {
