@@ -12518,7 +12518,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto tid=qint64(GetCurrentThreadId());
     qint64 seq=0;
     const auto remaining=[deadlineUtcMs]{ return deadlineUtcMs-QDateTime::currentMSecsSinceEpoch(); };
-    const auto emit=[&](const QString& event,QJsonObject payload){
+    const auto emitEvent=[&](const QString& event,QJsonObject payload){
         payload[QStringLiteral("event")]=event;
         payload[QStringLiteral("runNonce")]=runNonce;
         payload[QStringLiteral("pid")]=QString::number(QCoreApplication::applicationPid());
@@ -12543,16 +12543,16 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         QCoreApplication::processEvents();
         const auto pm=grab(); const auto path=dir.filePath(name+QStringLiteral(".png"));
         const bool saved=pm.save(path); const bool ok=nonEmpty(pm);
-        emit(QStringLiteral("step_shot"),QJsonObject{{QStringLiteral("step"),step},{QStringLiteral("name"),name},
+        emitEvent(QStringLiteral("step_shot"),QJsonObject{{QStringLiteral("step"),step},{QStringLiteral("name"),name},
             {QStringLiteral("path"),path},{QStringLiteral("saved"),saved?1:0},{QStringLiteral("width"),pm.width()},
             {QStringLiteral("height"),pm.height()},{QStringLiteral("nonEmpty"),ok?1:0}});
         return saved&&ok;
     };
-    const auto stepStart=[&](const QString& step){ emit(QStringLiteral("step_start"),QJsonObject{{QStringLiteral("step"),step}}); };
+    const auto stepStart=[&](const QString& step){ emitEvent(QStringLiteral("step_start"),QJsonObject{{QStringLiteral("step"),step}}); };
     const auto stepDone=[&](const QString& step,QJsonObject readback){
         readback[QStringLiteral("event")]=QStringLiteral("step_done"); readback[QStringLiteral("step")]=step;
         readback[QStringLiteral("status")]=QStringLiteral("Succeeded"); readback[QStringLiteral("actualReadback")]=true;
-        emit(QStringLiteral("step_done"),readback);
+        emitEvent(QStringLiteral("step_done"),readback);
     };
     QStringList completed;
     // 1 导入（main 在握手后已完成 OpenRaw 并已发 step_start(import)/import_start；此处只记录真实身份）
@@ -12658,11 +12658,11 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     if(!shot(QStringLiteral("dataset_switch"),QStringLiteral("06-session-a"))) return fail(QStringLiteral("session-a-shot-failed"));
     stepDone(QStringLiteral("dataset_switch"),QJsonObject{{QStringLiteral("aRevision"),aRevision},{QStringLiteral("bRevision"),bRevision},{QStringLiteral("finalRuntime"),QStringLiteral("default")}});
     completed<<QStringLiteral("dataset_switch");
-    emit(QStringLiteral("business_done"),QJsonObject{{QStringLiteral("steps"),completed.size()},{QStringLiteral("stepNames"),QJsonArray::fromStringList(completed)}});
+    emitEvent(QStringLiteral("business_done"),QJsonObject{{QStringLiteral("steps"),completed.size()},{QStringLiteral("stepNames"),QJsonArray::fromStringList(completed)}});
     // CONSISTENCY：只对已提交目标 generation 复用 ExportComparisonDigest，不新跑 Determine
     QString consistencyStatus=QStringLiteral("Skipped");
     if(!consistencyDir.isEmpty()){
-        emit(QStringLiteral("consistency_start"),QJsonObject{{QStringLiteral("dir"),consistencyDir}});
+        emitEvent(QStringLiteral("consistency_start"),QJsonObject{{QStringLiteral("dir"),consistencyDir}});
         QDir().mkpath(consistencyDir);
         auto* panel=GetModule(QStringLiteral("Surface"));
         if(!panel) return fail(QStringLiteral("consistency-surface-missing"));
@@ -12690,7 +12690,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
             }
         }
         consistencyStatus=ok?QStringLiteral("Succeeded"):QStringLiteral("Failed");
-        emit(QStringLiteral("consistency_done"),QJsonObject{{QStringLiteral("status"),consistencyStatus},
+        emitEvent(QStringLiteral("consistency_done"),QJsonObject{{QStringLiteral("status"),consistencyStatus},
             {QStringLiteral("digestPath"),digestPath},{QStringLiteral("bytes"),QString::number(digestFile.size())},
             {QStringLiteral("fields"),fields},{QStringLiteral("meshRef"),mesh},
             {QStringLiteral("sourceDetermineRequestId"),sourceDetermineRequestId},{QStringLiteral("sourceGeneration"),generation},
@@ -12703,16 +12703,16 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         QCoreApplication::processEvents();
         const auto pm=grab(); const bool saved=pm.save(screenshotPath); const bool ok=nonEmpty(pm);
         const bool data=HasActiveData();
-        emit(QStringLiteral("final_screenshot"),QJsonObject{{QStringLiteral("path"),screenshotPath},{QStringLiteral("saved"),saved?1:0},
+        emitEvent(QStringLiteral("final_screenshot"),QJsonObject{{QStringLiteral("path"),screenshotPath},{QStringLiteral("saved"),saved?1:0},
             {QStringLiteral("data"),data?1:0},{QStringLiteral("width"),pm.width()},{QStringLiteral("height"),pm.height()},
             {QStringLiteral("nonEmpty"),ok?1:0}});
         if(!saved||!data||!ok) return fail(QStringLiteral("final-screenshot-invalid"));
     }else{
-        emit(QStringLiteral("final_screenshot"),QJsonObject{{QStringLiteral("path"),QString()},{QStringLiteral("saved"),0},
+        emitEvent(QStringLiteral("final_screenshot"),QJsonObject{{QStringLiteral("path"),QString()},{QStringLiteral("saved"),0},
             {QStringLiteral("data"),HasActiveData()?1:0},{QStringLiteral("nonEmpty"),0}});
         return fail(QStringLiteral("final-screenshot-path-missing"));
     }
-    emit(QStringLiteral("chain_done"),QJsonObject{{QStringLiteral("status"),QStringLiteral("Succeeded")},
+    emitEvent(QStringLiteral("chain_done"),QJsonObject{{QStringLiteral("status"),QStringLiteral("Succeeded")},
         {QStringLiteral("steps"),6},{QStringLiteral("stepNames"),QJsonArray::fromStringList(completed)},
         {QStringLiteral("consistency"),consistencyStatus},{QStringLiteral("exitCode"),0}});
     return true;

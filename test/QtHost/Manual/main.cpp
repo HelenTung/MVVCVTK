@@ -1123,6 +1123,7 @@ int main(int argc, char* argv[])
         const auto businessRunNonce = parser.value("business-run-nonce");
         const auto businessTimeoutMs = parser.value("business-timeout-ms").toInt();
         const auto businessConsistencyDir = parser.value("business-consistency-dir");
+        if (!businessChain.isEmpty()) QDir().mkpath(businessChain);
         const auto processStartFileTimeUtc = []() {
             FILETIME creation{}, exitTime{}, kernel{}, user{};
             if (!GetProcessTimes(GetCurrentProcess(), &creation, &exitTime, &kernel, &user)) return QString();
