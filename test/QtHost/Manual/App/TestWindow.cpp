@@ -12515,7 +12515,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto fail=[&](const QString& text){ if(error)*error=text; return false; };
     QDir dir(outputDir);
     if(!QDir().mkpath(outputDir)) return fail(QStringLiteral("evidence-dir-unwritable"));
-    const auto hwnd=QStringLiteral("0x")+QString::number(reinterpret_cast<quintptr>(winId()),16);
+    const auto hwnd=QStringLiteral("0x")+QString::number(quint64(winId()),16);
     const auto tid=qint64(GetCurrentThreadId());
     bool eventFailed=false;
     const auto tickUs=[sharedClock]{ return sharedClock?qint64(sharedClock->nsecsElapsed()/1000):qint64(0); };
@@ -12564,7 +12564,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     };
     QStringList completed;
     // 1 导入（main 在握手后已完成 OpenRaw 并已发 step_start(import)/import_start；此处只记录真实身份）
-    auto* session=GetSession();
+    auto session=GetSession();
     const auto desc=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
     if(!desc) return fail(QStringLiteral("import-descriptor-missing"));
     stepDone(QStringLiteral("import"),QJsonObject{{QStringLiteral("dataRevision"),GetRefText(desc->dataRevision)},
@@ -12630,10 +12630,13 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
                 return item.toObject().value(QStringLiteral("hasMeasurement")).toBool();
         return false;
     };
+    const bool aMeasured=hasMeasurement(generationA);
+    const bool bMeasured=hasMeasurement(generationB);
+    if(!aMeasured||!bMeasured) return fail(QStringLiteral("formal-measurement-incomplete"));
     stepDone(QStringLiteral("formal_pair"),QJsonObject{{QStringLiteral("aMesh"),meshA},{QStringLiteral("aGeneration"),generationA},
-        {QStringLiteral("aRequestId"),requestA},{QStringLiteral("aHasMeasurement"),hasMeasurement(generationA)?1:0},
+        {QStringLiteral("aRequestId"),requestA},{QStringLiteral("aHasMeasurement"),aMeasured?1:0},
         {QStringLiteral("bMesh"),meshB},{QStringLiteral("bGeneration"),generationB},
-        {QStringLiteral("bRequestId"),requestB},{QStringLiteral("bHasMeasurement"),hasMeasurement(generationB)?1:0},
+        {QStringLiteral("bRequestId"),requestB},{QStringLiteral("bHasMeasurement"),bMeasured?1:0},
         {QStringLiteral("activeGeneration"),generationB}});
     completed<<QStringLiteral("formal_pair");
     if(!shot(QStringLiteral("formal_pair"),QStringLiteral("02-formal-pair"))) return fail(QStringLiteral("formal-pair-shot-failed"));
@@ -12755,7 +12758,8 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     // 6 数据 session A→B→A（两逻辑 session 均为完整 04）
     stepStart(QStringLiteral("dataset_switch"));
     if(rawPath.isEmpty()) return fail(QStringLiteral("dataset-switch-raw-missing"));
-    auto* aSessionBefore=GetSession();
+    auto aSessionBefore=GetSession();
+    auto* runtimeA=m_activeRuntime;
     const auto aDescBefore=aSessionBefore?aSessionBefore->GetImageDescriptor():std::optional<ImageDescriptor>{};
     if(!aDescBefore) return fail(QStringLiteral("dataset-a-identity-missing"));
     const auto aRevisionBefore=GetRefText(aDescBefore->dataRevision);
@@ -12773,7 +12777,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         if(GetIsDataEvidenceFailed(&bReason)) return fail(QStringLiteral("dataset-b-failed:")+bReason);
     }
     if(!bReady) return fail(QStringLiteral("dataset-b-ready-timeout:")+bReason);
-    auto* bSession=GetSession(); const auto bDesc=bSession?bSession->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    auto bSession=GetSession(); const auto bDesc=bSession?bSession->GetImageDescriptor():std::optional<ImageDescriptor>{};
     if(!bDesc||GetRefText(bDesc->dataRevision).isEmpty()) return fail(QStringLiteral("dataset-b-descriptor-missing"));
     const auto bRevision=GetRefText(bDesc->dataRevision);
     const auto bBinding=bDesc->bindingRevision;
@@ -12783,22 +12787,31 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     if(!ActivateRuntime(QStringLiteral("default"),&switchError)) return fail(QStringLiteral("dataset-a:")+switchError);
     QElapsedTimer backClock;backClock.start();
     while(remaining()>0 && backClock.elapsed()<300000){
-        pump(200); auto* current=GetSession();
+        pump(200); auto current=GetSession();
         if(current&&current->GetImageDescriptor()) break;
     }
-    auto* aSessionAfter=GetSession(); const auto aDescAfter=aSessionAfter?aSessionAfter->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    auto aSessionAfter=GetSession(); const auto aDescAfter=aSessionAfter?aSessionAfter->GetImageDescriptor():std::optional<ImageDescriptor>{};
     if(!aDescAfter) return fail(QStringLiteral("dataset-a-restore-missing"));
     const auto aRevisionAfter=GetRefText(aDescAfter->dataRevision);
     const auto aBindingAfter=aDescAfter->bindingRevision;
     const auto aDatasetAfter=QString::fromStdString(aDescAfter->metadata.identity.datasetId);
-    const bool returnedA=aRevisionAfter==aRevisionBefore&&aBindingAfter==aBindingBefore&&aDatasetAfter==aDatasetBefore;
+    const auto aSnapshot=aSessionAfter->GetStateSnapshot();
+    const bool aLoadActive=aSnapshot&&aSnapshot->load.status==DataLoadStatus::Active
+        &&GetRefText(aSnapshot->load.activeRevision)==aRevisionBefore
+        &&aSnapshot->load.activeBindingRevision==aBindingBefore;
+    const bool runtimeSame=(m_activeRuntime==runtimeA);
+    const bool sessionSame=(aSessionAfter==aSessionBefore);
+    const bool returnedA=runtimeSame&&sessionSame&&aLoadActive
+        &&aRevisionAfter==aRevisionBefore&&aBindingAfter==aBindingBefore&&aDatasetAfter==aDatasetBefore;
     if(!returnedA) return fail(QStringLiteral("dataset-a-readback-mismatch"));
     if(!shot(QStringLiteral("dataset_switch"),QStringLiteral("06-session-a"))) return fail(QStringLiteral("session-a-shot-failed"));
     stepDone(QStringLiteral("dataset_switch"),QJsonObject{{QStringLiteral("aRevision"),aRevisionBefore},
         {QStringLiteral("aBindingRevision"),QString::number(qulonglong(aBindingBefore))},
         {QStringLiteral("aDatasetId"),aDatasetBefore},{QStringLiteral("bRevision"),bRevision},
         {QStringLiteral("bBindingRevision"),QString::number(qulonglong(bBinding))},{QStringLiteral("bDatasetId"),bDataset},
-        {QStringLiteral("bLoadActivateSucceeded"),1},{QStringLiteral("returnedToA"),returnedA?1:0}});
+        {QStringLiteral("bLoadActivateSucceeded"),1},{QStringLiteral("returnedToA"),returnedA?1:0},
+        {QStringLiteral("runtimeSame"),runtimeSame?1:0},{QStringLiteral("sessionSame"),sessionSame?1:0},
+        {QStringLiteral("aLoadActive"),aLoadActive?1:0}});
     completed<<QStringLiteral("dataset_switch");
     if(remaining()<=0) return fail(QStringLiteral("deadline-before-business-done"));
     if(eventFailed) return fail(QStringLiteral("event-write-failed"));
