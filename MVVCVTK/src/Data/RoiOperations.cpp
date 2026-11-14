@@ -4409,20 +4409,22 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
 
 RoiOperationResult RoiService::SetOperation(const RoiOperationRequest& request)
 {
-    return SetOperationCommit(request,GetOperation(m_store.GetDataGraph(),request));
+    auto result=GetOperation(m_store.GetDataGraph(),request);
+    const auto signature=PreparedSignature(request,result);
+    return SetOperationCommit(request,std::move(result),signature);
 }
 RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& request,
     RoiOperationResult result, const std::string& expectedSignature)
 {
     if (result.error!=RoiError::None) return result;
-    if (!expectedSignature.empty()
-        && expectedSignature != PreparedSignature(request, result)) {
-        RoiOperationResult rejected;
-        rejected.error = RoiError::InvalidRequest;
-        rejected.message = "Prepared ROI no longer matches the operation input/parameters.";
-        return rejected;
-    }
     try {
+        if (expectedSignature.empty()
+            || expectedSignature != PreparedSignature(request, result)) {
+            RoiOperationResult rejected;
+            rejected.error = RoiError::InvalidRequest;
+            rejected.message = "Prepared ROI no longer matches the operation input/parameters.";
+            return rejected;
+        }
         CheckCancel(request);const auto graph=m_store.GetDataGraph();
         const auto binding=graph.view->GetDataBinding(roiCatalogBinding).value_or(DataBinding{std::string(roiCatalogBinding)});
         const auto catalogData=binding.target ? graph.view->GetData(*binding.target):DataSnapshot{};

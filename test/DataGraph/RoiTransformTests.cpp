@@ -224,7 +224,7 @@ void G18(){
  Fixture f(Grid({0,5,0,0,0,0}));auto d=Voxels(f.source,{{{1,0,0},3,1}});
  for(const std::string name:{"transform-local","result-operations"}){
   auto r=f.Request(d,Translation(.55),true);r.output=RoiOutputMode::CreateNew;
-  auto preview=f.Run(r);Check(preview.error==RoiError::None,"repro preview");auto committed=f.service.SetOperationCommit(r,preview);Check(committed.error==RoiError::None && committed.rois.size()==1,"repro commit");
+  auto preview=f.Run(r);Check(preview.error==RoiError::None,"repro preview");auto committed=f.service.SetOperationCommit(r,preview,FeatureInternal::ComputeRoiPreparedSignature(r,preview));Check(committed.error==RoiError::None && committed.rois.size()==1,"repro commit");
   Equal("G18."+name+".definition",{{{2,0,0},1},{{3,0,0},1},{{4,0,0},1}},f.Actual(committed.rois[0].definition,f.grid));
   auto read=RoiEvaluator::GetRoi(f.store.GetDataGraph(),committed.rois[0].revision,f.source);Check(read.error==RoiError::None,"repro read");auto archive=RoiService::GetArchiveReader(f.store.GetDataGraph(),{{committed.rois[0].revision,"ct"}});Check(archive.reader!=nullptr,"repro archive");Fixture other(f.grid);auto saved=other.service.LoadArchiveReader(*archive.reader,{{"ct",other.source}});Check(saved.error==RoiError::None,"repro restore");Equal("G18."+name+".saved",f.Actual(committed.rois[0].definition,f.grid),other.Actual(saved.rois[0].definition,other.grid));
  }Passed("G18.UI-deferred-definition-only");

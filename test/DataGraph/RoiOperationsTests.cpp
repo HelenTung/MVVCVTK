@@ -128,6 +128,8 @@ void ArchiveBundleAndTransform() {
     request=f.Operation(input,transform);const auto noResample=f.store.GetDataGraph().commitId;Require(f.service.SetOperation(request).error==RoiError::UnsupportedRoi && f.store.GetDataGraph().commitId==noResample,"voxel transform did not require an explicit precision choice");
     const auto original=f.Operation(input,RoiClearParams{});const auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),original);auto changed=f.Operation(input,RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels});
     Require(f.service.SetOperationCommit(changed,prepared,FeatureInternal::ComputeRoiPreparedSignature(original,prepared)).error==RoiError::InvalidRequest,"prepared output was submitted with different operation parameters");
+    const auto emptyCommit=f.store.GetDataGraph().commitId;
+    Require(f.service.SetOperationCommit(changed,prepared,std::string{}).error==RoiError::InvalidRequest && f.store.GetDataGraph().commitId==emptyCommit,"missing prepared evidence was accepted");
     transform.rasterize=true;request.params=transform;request.output=RoiOutputMode::CreateNew;Require(f.service.SetOperation(request).error==RoiError::None,"explicit voxel resampling failed");
     auto archive=RoiService::GetArchiveReader(f.store.GetDataGraph(),{{moved.rois[0].revision,"ct"}});Require(archive.reader && archive.reader->GetMetadata().rois[0].provenance.operationId=="transform-analytic" && !archive.reader->GetMetadata().rois[0].provenance.canonicalParameters.empty(),"archive operation provenance or parameters were lost");
 }

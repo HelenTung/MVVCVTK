@@ -559,10 +559,15 @@ int GetLifecycleFailCount()
             VtkAppHostSession::GetPendingStopCount();
         auto config = GetSessionConfig();
         // B4 removed the public diagnostic hook; the host still writes the same
-        // message to stderr, so the test observes its own stderr capture.
-        std::ostringstream diagnostics;
-        auto* previousError = std::cerr.rdbuf(diagnostics.rdbuf());
-        const auto restoreError = [&] { std::cerr.rdbuf(previousError); };
+        // message to stderr. RAII keeps the global stream restored on throw.
+        struct StderrCapture final {
+            std::ostringstream stream;
+            std::streambuf* previous = std::cerr.rdbuf(stream.rdbuf());
+            StderrCapture() = default;
+            ~StderrCapture() { std::cerr.rdbuf(previous); }
+            StderrCapture(const StderrCapture&) = delete;
+            StderrCapture& operator=(const StderrCapture&) = delete;
+        } capture;
         if (isDispatcherThrowing) {
             config.sendOwnerTask = [isDispatcherThrowing](
                 std::function<void()>) {
@@ -574,7 +579,7 @@ int GetLifecycleFailCount()
         }
         auto session = std::make_unique<VtkAppHostSession>(
             std::move(config));
-        if (!session->BuildSession()) { restoreError(); return false; }
+        if (!session->BuildSession()) return false;
         const auto* endpoint = session->GetPrimaryEndpoint();
         vtkWeakPointer<vtkRenderWindowInteractor> interactor =
             endpoint ? endpoint->interactor : nullptr;
@@ -583,8 +588,8 @@ int GetLifecycleFailCount()
                 session.reset();
             });
         worker.join();
-        restoreError();
-        const bool hasDiagnostic = !diagnostics.str().empty();
+        const bool hasDiagnostic =
+            capture.stream.str().find("StopPending") != std::string::npos;
         const bool isRetained = interactor
             && VtkAppHostSession::GetPendingStopCount()
                 == initialCount + 1;

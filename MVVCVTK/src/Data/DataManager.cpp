@@ -1030,7 +1030,7 @@ RoiOperationResult BaseDataManager::CommitRoiOperation(
     auto prepared = payload->result;
     ApplyPreparedMetadata(prepared, request);
     return RoiService(*m_impl->m_graph).SetOperationCommit(
-        request, std::move(prepared));
+        request, std::move(prepared), payload->signature);
 }
 
 

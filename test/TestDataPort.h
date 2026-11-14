@@ -299,7 +299,7 @@ public:
                 != payload->signature){result.error=RoiError::InvalidRequest;result.message="Prepared ROI no longer matches the operation input/parameters.";return result;}
         auto prepared=payload->result;
         ApplyPreparedMetadata(prepared,request);
-        return RoiService(m_store).SetOperationCommit(request,std::move(prepared));
+        return RoiService(m_store).SetOperationCommit(request,std::move(prepared),payload->signature);
     }
 };
 
