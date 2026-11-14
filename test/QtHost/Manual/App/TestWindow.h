@@ -135,6 +135,11 @@ public:
     void RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode);
     // I-16：两次正式结果 + 真实 combo 选择，断言历史只读/切回恢复；返回 false 表示 VERDICT=FAIL。
     bool RunSurfaceHistoryProbe(const QString& outputDir);
+    // 业务期 UI 卡顿测试专用六步总链：monitor-ready 后由 main 调用，六步+一致性+最终截图后退出。
+    bool RunBusinessStallChain(const QString& outputDir, const QString& runNonce,
+        const QString& consistencyDir, const QString& screenshotPath, const QString& rawPath,
+        const QJsonArray& rawDims, const QJsonArray& rawSpacing, const QString& rawType,
+        qint64 deadlineUtcMs, QString* error);
     // I-16：场景树表面节点（surface:<mesh> / published:<ref>）切换读取目标；不激活/不重算。
     // 返回 true 表示已受理下发；blocked（busy/stale/歧义/跨源）返回 false 以便调用方重试。
     bool ActivateSurfaceTreeSelection(const QString& nodeId,const QString& ref);
