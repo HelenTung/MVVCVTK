@@ -16,6 +16,7 @@
 #include <QElapsedTimer>
 #include <QTimer>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QVector>
 #include <condition_variable>
 #include <chrono>
@@ -532,7 +533,7 @@ private:
     std::vector<QString> m_stopReportIds;
     std::size_t m_stopModuleIndex = 0;
     bool m_stopModulesBusy = false;
-    std::optional<ImageDescriptor> m_stopCurrentDescriptor;
+    QJsonObject m_stopCurrentDescriptor;
     std::size_t m_stopViewIndex = 0;
     bool m_isReady = false;
     // 测试侧模态自动应答状态；未武装时产品弹窗照常阻塞真实 UI。

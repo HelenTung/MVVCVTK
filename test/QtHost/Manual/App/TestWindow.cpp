@@ -8169,7 +8169,7 @@ void TestWindow::ResetPhasedStop()
     m_stopReportIds.clear();
     m_stopModuleIndex = 0;
     m_stopModulesBusy = false;
-    m_stopCurrentDescriptor.reset();
+    m_stopCurrentDescriptor = QJsonObject{};
     m_stopViewIndex = 0;
 }
 
