@@ -4410,8 +4410,23 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
 RoiOperationResult RoiService::SetOperation(const RoiOperationRequest& request)
 {
     auto result=GetOperation(m_store.GetDataGraph(),request);
-    const auto signature=PreparedSignature(request,result);
-    return SetOperationCommit(request,std::move(result),signature);
+    if (result.error!=RoiError::None) return result;
+    try {
+        const auto signature=PreparedSignature(request,result);
+        return SetOperationCommit(request,std::move(result),signature);
+    }
+    catch (const std::bad_alloc&) {
+        RoiOperationResult rejected;
+        rejected.error=RoiError::TooLarge;
+        rejected.message="ROI operation allocation failed.";
+        return rejected;
+    }
+    catch (...) {
+        RoiOperationResult rejected;
+        rejected.error=RoiError::InvalidRequest;
+        rejected.message="ROI operation failed.";
+        return rejected;
+    }
 }
 RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& request,
     RoiOperationResult result, const std::string& expectedSignature)

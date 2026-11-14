@@ -1019,14 +1019,8 @@ RoiOperationResult BaseDataManager::CommitRoiOperation(
         result.message = "ROI candidate does not belong to this data layer.";
         return result;
     }
-    // Parameter/geometry binding stays private to the candidate payload; the
-    // removed public preparedSignature is not reconstructed.
-    if (FeatureInternal::ComputeRoiPreparedSignature(request, payload->result)
-            != payload->signature) {
-        result.error = RoiError::InvalidRequest;
-        result.message = "Prepared ROI no longer matches the operation input/parameters.";
-        return result;
-    }
+    // The mandatory private signature is verified by the Service inside its
+    // existing controlled error conversion; no duplicate outer hash.
     auto prepared = payload->result;
     ApplyPreparedMetadata(prepared, request);
     return RoiService(*m_impl->m_graph).SetOperationCommit(

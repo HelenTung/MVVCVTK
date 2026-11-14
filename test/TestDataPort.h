@@ -295,8 +295,6 @@ public:
         const auto payload=std::dynamic_pointer_cast<const TestPreparedRoiOperation>(
             RoiPreparedCandidateFactory::GetPayload(*candidate));
         if(!payload){result.error=RoiError::Unavailable;result.message="ROI candidate does not belong to this data port.";return result;}
-        if(FeatureInternal::ComputeRoiPreparedSignature(request,payload->result)
-                != payload->signature){result.error=RoiError::InvalidRequest;result.message="Prepared ROI no longer matches the operation input/parameters.";return result;}
         auto prepared=payload->result;
         ApplyPreparedMetadata(prepared,request);
         return RoiService(m_store).SetOperationCommit(request,std::move(prepared),payload->signature);
