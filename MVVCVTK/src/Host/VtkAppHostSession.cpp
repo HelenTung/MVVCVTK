@@ -1300,13 +1300,11 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             stopState = HostStopState::StopPending;
             return false;
         }
+        // StopLease 与终态清理必须在同一次调用内完成：lease 释放后
+        // SetInputsEnabled(false) 会因 !m_lease 恒失败，若在其后让出，
+        // 重试将永远停在 StopPending（isBuilt 尚未置 false）。
         if (!renderViews.StopLease()) {
             SendDiagnostic("[Host] Stop pending at render view lease.");
-            stopState = HostStopState::StopPending;
-            return false;
-        }
-        if (isPhasedStop && stopPhase == 4) {
-            stopPhase = 5;
             stopState = HostStopState::StopPending;
             return false;
         }
