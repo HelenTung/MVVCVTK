@@ -12716,7 +12716,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto roiSourceRef=GetRefText(roiSource.sourceRevision);
     if(roiSource.kind!=RoiSourceKind::Surface||(roiSourceRef!=mesh&&roiSourceRef!=generation))
         return fail(QStringLiteral("roi-source-mismatch:")+roiSourceRef);
-    auto roiFeatureRoi=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature(QStringLiteral("roi-editing")));
+    auto roiFeatureRoi=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
     if(!roiFeatureRoi) return fail(QStringLiteral("roi-feature-missing"));
     for(int settle=0;settle<100&&remaining()>0;++settle){
         const auto roiState=roiFeatureRoi->GetState();
@@ -12734,7 +12734,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     stepStart(QStringLiteral("visibility"));
     auto* roiModule=GetModule(QStringLiteral("Roi"));
     if(!roiModule) return fail(QStringLiteral("roi-module-missing"));
-    auto roiFeature=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature(QStringLiteral("roi-editing")));
+    auto roiFeature=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
     if(!roiFeature) return fail(QStringLiteral("roi-feature-missing"));
     const auto roiVisible=[&](bool wanted){
         roiModule->Observe(false);
