@@ -1,3 +1,4 @@
+#include "ThicknessInputFingerprint.h"
 #include "Host/WallThicknessHostFeature.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "Host/PartSegmentationHostFeature.h"
@@ -447,6 +448,21 @@ void TestSession(Acceptance c, bool useRoi = false)
         display.targetViews.viewIds.push_back("thickness-" + std::to_string(i));
     std::get<ThicknessStartRequest>(request).display = display;
     std::optional<ThicknessResult> completed;
+    // 仅测试观测：真实 Wall 输入指纹（默认关闭，MVVCVTK_WALL_INPUT_FINGERPRINT=<prefix>）。
+    if (WallInputFingerprint::Enabled())
+    {
+        std::string fingerprint, error;
+        const auto &start = std::get<ThicknessStartRequest>(request);
+        const auto json = WallInputFingerprint::BuildInputFingerprint(
+            probe->context.data->GetDataGraph(), start.input, start.params, start.evaluation,
+            c.outputPath, fingerprint, error);
+        std::ofstream file(WallInputFingerprint::OutputPath() + ".input.json");
+        file << (json.empty() ? ("{\"status\":\"FAIL\",\"error\":\"" + error + "\"}") : json);
+        if (json.empty())
+            std::cerr << "WALL_FINGERPRINT input failed: " << error << '\n';
+        else
+            std::cout << "WALL_FINGERPRINT input=" << fingerprint << '\n';
+    }
     Require(wall->SendRequest(request, [&](auto r) { completed = std::move(r); }).status ==
                 ThicknessAdmissionStatus::Accepted,
             "Wall request rejected.");
@@ -464,6 +480,28 @@ void TestSession(Acceptance c, bool useRoi = false)
     }
     Require(result && completed->status == ThicknessStatus::Succeeded && completed->isActivated,
             "Wall public analysis failed.");
+    // 仅测试观测：在旧 query 断言之前导出完整结果并做 r3 固定 16 点抽样。
+    if (WallInputFingerprint::Enabled() && result)
+    {
+        const auto &start = std::get<ThicknessStartRequest>(request);
+        const auto sourceData = probe->context.data->GetDataGraph().view->GetData(start.input.source);
+        const auto sourcePayload = sourceData
+            ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(sourceData->payload) : nullptr;
+        if (!sourcePayload)
+            std::cerr << "WALL_FINGERPRINT result failed: source geometry missing\n";
+        else
+        {
+            std::string error;
+            const auto observation = WallInputFingerprint::ExportResultAndSample(
+                *wall, *result, sourcePayload->GetGeometry(), error);
+            std::ofstream file(WallInputFingerprint::OutputPath() + ".result.json");
+            file << observation.json;
+            std::cout << "WALL_FINGERPRINT result=" << observation.status
+                      << " samples=" << observation.samples.size()
+                      << (observation.querySupported ? " querySupported=1" : " querySupported=0")
+                      << '\n';
+        }
+    }
     if(useRoi) {
         const auto ref=std::get<ThicknessStartRequest>(request).params.evaluationRoi;
         Require(result->archive.params.evaluationRoi==ref,"Result lost its exact ROI revision.");
