@@ -676,8 +676,8 @@
           {
             "type": "element-visible",
             "scope": "page",
-            "scopeAutomationId": "prototypePage_surface",
-            "automationId": "surface-run"
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-file"
           }
         ]
       },

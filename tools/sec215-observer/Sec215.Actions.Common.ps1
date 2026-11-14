@@ -1,0 +1,806 @@
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Sec215.Common.ps1')
+
+$script:Sec215ActionUiaLoaded = $false
+$script:Sec215ActionNativeSource = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class Sec215ActionNative
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT { public uint type; public InputUnion U; }
+
+    public const uint INPUT_MOUSE = 0;
+    public const uint INPUT_KEYBOARD = 1;
+    public const uint KEYEVENTF_KEYUP = 0x0002;
+    public const uint KEYEVENTF_UNICODE = 0x0004;
+    public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    public static extern bool SetCursorPos(int X, int Y);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    public static uint SendUnicodeText(string text)
+    {
+        uint sent = 0;
+        foreach (char c in text)
+        {
+            INPUT down = new INPUT();
+            down.type = INPUT_KEYBOARD;
+            down.U.ki.wScan = c;
+            down.U.ki.dwFlags = KEYEVENTF_UNICODE;
+            INPUT up = down;
+            up.U.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            INPUT[] pair = new INPUT[] { down, up };
+            sent += SendInput(2, pair, Marshal.SizeOf(typeof(INPUT)));
+        }
+        return sent;
+    }
+
+    public static uint SendVirtualKey(ushort vk, bool keyUp)
+    {
+        INPUT input = new INPUT();
+        input.type = INPUT_KEYBOARD;
+        input.U.ki.wVk = vk;
+        input.U.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+        INPUT[] one = new INPUT[] { input };
+        return SendInput(1, one, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static uint SendCombo(ushort modifier, ushort key)
+    {
+        uint sent = 0;
+        sent += SendVirtualKey(modifier, false);
+        sent += SendVirtualKey(key, false);
+        sent += SendVirtualKey(key, true);
+        sent += SendVirtualKey(modifier, true);
+        return sent;
+    }
+
+    public static uint ClickAt(int x, int y, bool right)
+    {
+        SetCursorPos(x, y);
+        INPUT down = new INPUT();
+        down.type = INPUT_MOUSE;
+        down.U.mi.dwFlags = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+        INPUT up = new INPUT();
+        up.type = INPUT_MOUSE;
+        up.U.mi.dwFlags = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+        INPUT[] pair = new INPUT[] { down, up };
+        return SendInput(2, pair, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static bool SetForegroundWindowHard(IntPtr hWnd)
+    {
+        if (IsWindow(hWnd) == false) return false;
+        if (SetForegroundWindow(hWnd)) return true;
+        uint foregroundThread = GetWindowThreadProcessId(GetForegroundWindow(), out uint ignored);
+        uint currentThread = GetCurrentThreadId();
+        bool attached = false;
+        try
+        {
+            if (foregroundThread != 0 && foregroundThread != currentThread)
+                attached = AttachThreadInput(currentThread, foregroundThread, true);
+            return SetForegroundWindow(hWnd);
+        }
+        finally
+        {
+            if (attached) AttachThreadInput(currentThread, foregroundThread, false);
+        }
+    }
+}
+'@
+
+function Initialize-Sec215ActionUia {
+    if ($script:Sec215ActionUiaLoaded) { return }
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+    if (-not ('Sec215ActionNative' -as [type])) {
+        Add-Type -TypeDefinition $script:Sec215ActionNativeSource -Language CSharp -ErrorAction Stop
+    }
+    $script:Sec215ActionUiaLoaded = $true
+}
+
+function Get-Sec215ActionTopWindow {
+    param(
+        [int]$ProcessId = 0,
+        [string]$ProcessName = '',
+        [string]$TitleContains = '',
+        [string]$ExactName = ''
+    )
+    Initialize-Sec215ActionUia
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
+    # Owned WinForms/Qt dialogs can be nested under the owner window in the UIA tree,
+    # so search root children first and then descendants (dedupe by runtime id).
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($window in @([System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $condition))) { $candidates.Add($window) }
+    if ($ExactName -or -not [string]::IsNullOrWhiteSpace($TitleContains)) {
+        foreach ($window in @([System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition))) { $candidates.Add($window) }
+    }
+    $seen = @{}
+    foreach ($window in $candidates) {
+        try {
+            $runtimeId = ($window.GetRuntimeId() -join '.')
+            if ($runtimeId -and $seen.ContainsKey($runtimeId)) { continue }
+            $seen[$runtimeId] = $true
+        } catch {}
+        $current = $window.Current
+        if ($ProcessId -gt 0 -and [int]$current.ProcessId -ne $ProcessId) { continue }
+        if ($ProcessName) {
+            try {
+                $p = Get-Process -Id ([int]$current.ProcessId) -ErrorAction Stop
+                if (($p.ProcessName + '.exe') -ne $ProcessName) { continue }
+            } catch { continue }
+        }
+        if ($ExactName -and [string]$current.Name -ne $ExactName) { continue }
+        if ($TitleContains -and ([string]$current.Name).IndexOf($TitleContains, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        return $window
+    }
+    return $null
+}
+
+function Get-Sec215ActionWindowHandle {
+    param($Window)
+    if ($null -eq $Window) { return [IntPtr]::Zero }
+    return [IntPtr][int]$Window.Current.NativeWindowHandle
+}
+
+function Focus-Sec215ActionWindow {
+    param($Window)
+    if ($null -eq $Window) { return $false }
+    $handle = Get-Sec215ActionWindowHandle $Window
+    if ($handle -eq [IntPtr]::Zero) { return $false }
+    return [Sec215ActionNative]::SetForegroundWindowHard($handle)
+}
+
+function Get-Sec215ActionElementByAutomationId {
+    param($Root, [string]$AutomationId)
+    if ($null -eq $Root -or [string]::IsNullOrWhiteSpace($AutomationId)) { return $null }
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $AutomationId)
+    return $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+}
+
+function Get-Sec215ActionControlType {
+    param([string]$Name)
+    switch ($Name) {
+        'Button' { return [System.Windows.Automation.ControlType]::Button }
+        'CheckBox' { return [System.Windows.Automation.ControlType]::CheckBox }
+        'ComboBox' { return [System.Windows.Automation.ControlType]::ComboBox }
+        'Edit' { return [System.Windows.Automation.ControlType]::Edit }
+        'Menu' { return [System.Windows.Automation.ControlType]::Menu }
+        'MenuItem' { return [System.Windows.Automation.ControlType]::MenuItem }
+        'Pane' { return [System.Windows.Automation.ControlType]::Pane }
+        'Text' { return [System.Windows.Automation.ControlType]::Text }
+        'Tree' { return [System.Windows.Automation.ControlType]::Tree }
+        'TreeItem' { return [System.Windows.Automation.ControlType]::TreeItem }
+        'Window' { return [System.Windows.Automation.ControlType]::Window }
+        default { return $null }
+    }
+}
+
+function Get-Sec215ActionElementByName {
+    param($Root, [string]$Name, [string]$ControlType = '')
+    if ($null -eq $Root -or [string]::IsNullOrWhiteSpace($Name)) { return $null }
+    $nameCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+    if ([string]::IsNullOrWhiteSpace($ControlType)) {
+        return $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCondition)
+    }
+    $types = @($ControlType -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $typeConditions = @()
+    foreach ($typeName in $types) {
+        $type = Get-Sec215ActionControlType $typeName
+        if ($null -ne $type) {
+            $typeConditions += New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
+        }
+    }
+    if ($typeConditions.Count -eq 0) { return $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCondition) }
+    if ($typeConditions.Count -eq 1) {
+        $and = New-Object System.Windows.Automation.AndCondition([System.Windows.Automation.Condition[]]@($nameCondition, $typeConditions[0]))
+    } else {
+        $or = New-Object System.Windows.Automation.OrCondition([System.Windows.Automation.Condition[]]$typeConditions)
+        $and = New-Object System.Windows.Automation.AndCondition([System.Windows.Automation.Condition[]]@($nameCondition, $or))
+    }
+    return $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $and)
+}
+
+function Get-Sec215ActionElementByNameContains {
+    param($Root, [string]$Text, [string]$ControlType = '')
+    if ($null -eq $Root -or [string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $all = $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($element in $all) {
+        $name = [string]$element.Current.Name
+        if ($name.IndexOf($Text, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        if ($ControlType) {
+            $typeName = ([string]$element.Current.ControlType.ProgrammaticName).Replace('ControlType.', '')
+            $allowed = @($ControlType -split '\|' | ForEach-Object { $_.Trim() })
+            if ($allowed -notcontains $typeName) { continue }
+        }
+        return $element
+    }
+    return $null
+}
+
+function Get-Sec215ActionScope {
+    param($Window, $Locator)
+    if ($null -eq $Window) { return $null }
+    $scope = [string]$Locator.scope
+    switch ($scope) {
+        'window' { return $Window }
+        'page' {
+            $pageId = [string]$Locator.scopeAutomationId
+            if ([string]::IsNullOrWhiteSpace($pageId)) { return $null }
+            return Get-Sec215ActionElementByAutomationId $Window $pageId
+        }
+        'dialog' {
+            $dialogName = [string]$Locator.dialogName
+            return Get-Sec215ActionTopWindow -ProcessId ([int]$Window.Current.ProcessId) -ExactName $dialogName
+        }
+        'tree' {
+            $treeName = [string]$Locator.treeName
+            return Get-Sec215ActionElementByName $Window $treeName 'Tree'
+        }
+        default { return $Window }
+    }
+}
+
+function Get-Sec215ActionTreeItems {
+    param($Tree)
+    if ($null -eq $Tree) { return @() }
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TreeItem)
+    return @($Tree.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition))
+}
+
+function Get-Sec215ActionTreeItemByPath {
+    param($Root, [string]$TreeName, [string[]]$Path)
+    if ($null -eq $Root -or $Path.Count -eq 0) { return $null }
+    $tree = Get-Sec215ActionElementByName $Root $TreeName 'Tree'
+    if ($null -eq $tree) { return $null }
+    $items = Get-Sec215ActionTreeItems $tree
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    foreach ($item in $items) {
+        if ([string]$item.Current.Name -ne $Path[$Path.Count - 1]) { continue }
+        $names = New-Object System.Collections.Generic.List[string]
+        $cursor = $item
+        while ($null -ne $cursor -and [string]$cursor.Current.ControlType.ProgrammaticName -ne 'ControlType.Tree') {
+            $names.Insert(0, [string]$cursor.Current.Name)
+            $cursor = $walker.GetParent($cursor)
+        }
+        if ($names.Count -eq $Path.Count) {
+            $match = $true
+            for ($i = 0; $i -lt $Path.Count; $i++) {
+                if ($names[$i] -ne $Path[$i]) { $match = $false; break }
+            }
+            if ($match) { return $item }
+        }
+    }
+    return $null
+}
+
+function Find-Sec215ActionElement {
+    param($Window, $Locator, [hashtable]$Trace = @{})
+    if ($null -eq $Window -or $null -eq $Locator) { return $null }
+    $kind = [string]$Locator.kind
+    if ($kind -eq 'window') { return $Window }
+    if ($kind -eq 'treeItem') {
+        $path = @($Locator.path | ForEach-Object { [string]$_ })
+        $item = Get-Sec215ActionTreeItemByPath $Window ([string]$Locator.treeName) $path
+        $Trace['selector'] = if ($item) { 'tree-path:' + ($path -join '/') } else { 'tree-path-miss' }
+        return $item
+    }
+    $scope = Get-Sec215ActionScope $Window $Locator
+    if ($null -eq $scope) { $Trace['selector'] = 'scope-miss'; return $null }
+    $automationId = [string]$Locator.automationId
+    if ($automationId) {
+        $element = Get-Sec215ActionElementByAutomationId $scope $automationId
+        if ($null -ne $element) { $Trace['selector'] = 'automationId:' + $automationId; return $element }
+    }
+    $name = [string]$Locator.name
+    $controlType = [string]$Locator.controlType
+    if ($name) {
+        $element = Get-Sec215ActionElementByName $scope $name $controlType
+        if ($null -ne $element) { $Trace['selector'] = 'name:' + $name; return $element }
+    }
+    $nameContains = [string]$Locator.nameContains
+    if ($nameContains) {
+        $element = Get-Sec215ActionElementByNameContains $scope $nameContains $controlType
+        if ($null -ne $element) { $Trace['selector'] = 'nameContains:' + $nameContains; return $element }
+    }
+    $Trace['selector'] = 'miss'
+    return $null
+}
+
+function Get-Sec215ActionElementSnapshot {
+    param($Element)
+    if ($null -eq $Element) { return $null }
+    $current = $Element.Current
+    $value = $null
+    try {
+        $valuePattern = [System.Windows.Automation.ValuePattern]$Element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        if ($null -ne $valuePattern) { $value = [string]$valuePattern.Current.Value }
+    } catch {}
+    $toggleState = $null
+    try {
+        $togglePattern = [System.Windows.Automation.TogglePattern]$Element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if ($null -ne $togglePattern) { $toggleState = [string]$togglePattern.Current.ToggleState }
+    } catch {}
+    $expandState = $null
+    try {
+        $expandPattern = [System.Windows.Automation.ExpandCollapsePattern]$Element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        if ($null -ne $expandPattern) { $expandState = [string]$expandPattern.Current.ExpandCollapseState }
+    } catch {}
+    $rect = $current.BoundingRectangle
+    return [ordered]@{
+        automationId = [string]$current.AutomationId
+        name = [string]$current.Name
+        controlType = ([string]$current.ControlType.ProgrammaticName).Replace('ControlType.', '')
+        className = [string]$current.ClassName
+        processId = [int]$current.ProcessId
+        isEnabled = [bool]$current.IsEnabled
+        isOffscreen = [bool]$current.IsOffscreen
+        value = $value
+        toggleState = $toggleState
+        expandState = $expandState
+        boundingRectangle = [ordered]@{ x = [int]$rect.X; y = [int]$rect.Y; width = [int]$rect.Width; height = [int]$rect.Height }
+    }
+}
+
+function Get-Sec215ActionFocusedElement {
+    Initialize-Sec215ActionUia
+    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -eq $focused) { return $null }
+    return Get-Sec215ActionElementSnapshot $focused
+}
+
+function Set-Sec215ActionElementValue {
+    param($Element, [string]$Value)
+    if ($null -eq $Element) { return 'missing' }
+    try {
+        $pattern = [System.Windows.Automation.ValuePattern]$Element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        if ($null -eq $pattern -or $pattern.Current.IsReadOnly) { return 'value-pattern-unavailable' }
+        $pattern.SetValue($Value)
+        return 'value-pattern'
+    } catch {
+        return 'value-pattern-failed'
+    }
+}
+
+function Invoke-Sec215ActionElement {
+    param($Element)
+    if ($null -eq $Element) { return 'missing' }
+    try {
+        $pattern = [System.Windows.Automation.InvokePattern]$Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        if ($null -ne $pattern) { $pattern.Invoke(); return 'uia-invoke' }
+    } catch {}
+    try {
+        $legacy = [System.Windows.Automation.LegacyIAccessiblePattern]$Element.GetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern)
+        if ($null -ne $legacy) { $legacy.DoDefaultAction(); return 'msaa-default' }
+    } catch {}
+    return 'invoke-unavailable'
+}
+
+function Toggle-Sec215ActionElement {
+    param($Element, [bool]$EnsureChecked = $true)
+    if ($null -eq $Element) { return 'missing' }
+    try {
+        $pattern = [System.Windows.Automation.TogglePattern]$Element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if ($null -ne $pattern) {
+            $state = [string]$pattern.Current.ToggleState
+            $isOn = ($state -eq 'On')
+            if ($isOn -ne $EnsureChecked) { $pattern.Toggle() }
+            return 'uia-toggle'
+        }
+    } catch {}
+    return 'toggle-unavailable'
+}
+
+function Expand-Sec215ActionElement {
+    param($Element)
+    if ($null -eq $Element) { return 'missing' }
+    try {
+        $pattern = [System.Windows.Automation.ExpandCollapsePattern]$Element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        if ($null -ne $pattern) {
+            if ([string]$pattern.Current.ExpandCollapseState -ne 'Expanded') { $pattern.Expand() }
+            return 'uia-expand'
+        }
+    } catch {}
+    return 'expand-unavailable'
+}
+
+function Send-Sec215ActionKeySequence {
+    param([string]$Keys)
+    switch ($Keys) {
+        'Ctrl+A' { return ([Sec215ActionNative]::SendCombo(0x11, 0x41) -eq 4) }
+        'Tab' { return ([Sec215ActionNative]::SendVirtualKey(0x09, $false) -eq 1 -and [Sec215ActionNative]::SendVirtualKey(0x09, $true) -eq 1) }
+        'Return' { return ([Sec215ActionNative]::SendVirtualKey(0x0D, $false) -eq 1 -and [Sec215ActionNative]::SendVirtualKey(0x0D, $true) -eq 1) }
+        'Escape' { return ([Sec215ActionNative]::SendVirtualKey(0x1B, $false) -eq 1 -and [Sec215ActionNative]::SendVirtualKey(0x1B, $true) -eq 1) }
+        default { return $false }
+    }
+}
+
+function Send-Sec215ActionText {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $true }
+    $sent = [Sec215ActionNative]::SendUnicodeText($Text)
+    return ($sent -eq ($Text.Length * 2))
+}
+
+function Click-Sec215ActionElement {
+    param($Element, [ValidateSet('left', 'right')][string]$Button = 'left')
+    if ($null -eq $Element) { return $false }
+    $rect = $Element.Current.BoundingRectangle
+    if ($rect.Width -le 0 -or $rect.Height -le 0) { return $false }
+    $x = [int]($rect.X + ($rect.Width / 2))
+    $y = [int]($rect.Y + ($rect.Height / 2))
+    $sent = [Sec215ActionNative]::ClickAt($x, $y, ($Button -eq 'right'))
+    return ($sent -eq 2)
+}
+
+function Test-Sec215ActionMenuItemInPopup {
+    param($Item)
+    if ($null -eq $Item -or $Item.Current.IsOffscreen) { return $false }
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $cursor = $Item
+    while ($null -ne $cursor) {
+        $type = ([string]$cursor.Current.ControlType.ProgrammaticName).Replace('ControlType.', '')
+        if ($type -eq 'MenuBar') { return $false }
+        if ($type -eq 'Menu') { return $true }
+        $cursor = $walker.GetParent($cursor)
+    }
+    return $false
+}
+
+function Get-Sec215ActionMenuItems {
+    param($Window)
+    if ($null -eq $Window) { return @() }
+    $processId = [int]$Window.Current.ProcessId
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
+    $roots = New-Object System.Collections.Generic.List[object]
+    $roots.Add($Window)
+    foreach ($root in @([System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition))) {
+        if ([int]$root.Current.ProcessId -eq $processId) { $roots.Add($root) }
+    }
+    $items = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($root in $roots) {
+        foreach ($item in @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition))) {
+            # Only popup menu items count; the title-bar system menu (MenuBar ancestor)
+            # stays visible for the whole session and must not keep menu-gone false.
+            if (-not (Test-Sec215ActionMenuItemInPopup $item)) { continue }
+            try { $runtimeId = ($item.GetRuntimeId() -join '.'); if ($seen.ContainsKey($runtimeId)) { continue }; $seen[$runtimeId] = $true } catch {}
+            $items.Add([ordered]@{ name = [string]$item.Current.Name; automationId = [string]$item.Current.AutomationId })
+        }
+    }
+    return @($items.ToArray())
+}
+
+function Test-Sec215ActionMenuPresent {
+    param($Window)
+    $items = @(Get-Sec215ActionMenuItems $Window)
+    if ($items.Count -gt 0) { return $true }
+    # A Qt/WinForms popup may expose a visible Menu control without MenuItem children yet.
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Menu)
+    $roots = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $Window) { $roots.Add($Window) }
+    $processId = if ($null -ne $Window) { [int]$Window.Current.ProcessId } else { 0 }
+    foreach ($root in @([System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition))) {
+        if ($processId -gt 0 -and [int]$root.Current.ProcessId -eq $processId) { $roots.Add($root) }
+    }
+    foreach ($root in $roots) {
+        $menus = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition))
+        foreach ($menu in $menus) {
+            if (-not $menu.Current.IsOffscreen) { return $true }
+        }
+    }
+    return $false
+}
+
+function Wait-Sec215ActionCondition {
+    param([scriptblock]$Condition, [int]$TimeoutMs = 5000, [int]$PollMs = 100)
+    $deadline = (Get-Date).AddMilliseconds([Math]::Max(100, $TimeoutMs))
+    while ($true) {
+        $result = $false
+        try { $result = [bool](& $Condition) } catch { $result = $false }
+        if ($result) { return $true }
+        if ((Get-Date) -ge $deadline) { return $false }
+        Start-Sleep -Milliseconds ([Math]::Max(50, $PollMs))
+    }
+}
+
+function Save-Sec215ActionScreenshot {
+    param([IntPtr]$Handle, [string]$Path)
+    if ($Handle -eq [IntPtr]::Zero -or [string]::IsNullOrWhiteSpace($Path)) { return $null }
+    Add-Type -AssemblyName System.Drawing.Common -ErrorAction Stop
+    $rect = New-Object Sec215ActionNative+RECT
+    if (-not [Sec215ActionNative]::GetWindowRect($Handle, [ref]$rect)) { return $null }
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    if ($width -le 0 -or $height -le 0) { return $null }
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Force -Path $directory | Out-Null }
+    $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $hdc = $graphics.GetHdc()
+    $ok = [Sec215ActionNative]::PrintWindow($Handle, $hdc, 2)
+    $graphics.ReleaseHdc($hdc)
+    if (-not $ok) {
+        try { $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size) } catch {}
+    }
+    $graphics.Dispose()
+    $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bitmap.Dispose()
+    if (Test-Path -LiteralPath $Path) { return (Get-Item -LiteralPath $Path).Length }
+    return $null
+}
+
+function Read-Sec215ActionEventStatus {
+    param([string]$RoundPath)
+    $path = Join-Path $RoundPath 'event-query-status.json'
+    $result = [ordered]@{
+        available = $false; path = $path; error = $null; querySeq = $null; queryCompletedAt = $null;
+        ageMs = $null; valid = $null; publishValid = $null; newEventsTotal = $null;
+        lastGoodApplication = $null; lastGoodSystem = $null; pendingAttribution = $null
+    }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $result.error = 'no_status'; return $result }
+    $stream = $null; $reader = $null
+    try {
+        $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false), $false)
+        $json = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+        $result.available = $true
+        $result.querySeq = $json.querySeq
+        $result.queryCompletedAt = [string]$json.queryCompletedAt
+        if ($json.queryCompletedAt) {
+            try { $result.ageMs = [Math]::Round(([DateTime]::UtcNow - ([datetimeoffset]$json.queryCompletedAt).UtcDateTime).TotalMilliseconds, 1) } catch {}
+        }
+        $result.valid = $json.valid
+        $result.publishValid = $json.eventPublishValid
+        $result.newEventsTotal = $json.newEventsTotal
+        $result.lastGoodApplication = $json.lastGoodApplication
+        $result.lastGoodSystem = $json.lastGoodSystem
+        $result.pendingAttribution = $json.pendingAttribution
+    } catch {
+        $result.error = 'status_unreadable'
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($stream) { $stream.Dispose() }
+    }
+    return $result
+}
+
+function Resolve-Sec215ActionPlaceholder {
+    param([string]$Text, $Catalog)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $app = $Catalog.application
+    $map = @{
+        rawPath = [string]$app.rawPath
+        rawPathNormalized = ([string]$app.rawPath).Replace('\', '/')
+        dimX = [string]$app.dimensions.X
+        dimY = [string]$app.dimensions.Y
+        dimZ = [string]$app.dimensions.Z
+        spacingX = [string]$app.spacing.X
+        spacingY = [string]$app.spacing.Y
+        spacingZ = [string]$app.spacing.Z
+    }
+    foreach ($key in $map.Keys) { $Text = $Text.Replace('${' + $key + '}', [string]$map[$key]) }
+    return $Text
+}
+
+function Test-Sec215ActionSuccessCondition {
+    param($Condition, $Window, $Catalog, [hashtable]$BeforeValues = @{}, [hashtable]$Context = @{})
+    if ($null -eq $Condition) { return $false }
+    $type = [string]$Condition.type
+    switch ($type) {
+        'foreground-window' {
+            $handle = Get-Sec215ActionWindowHandle $Window
+            return ([Sec215ActionNative]::GetForegroundWindow() -eq $handle)
+        }
+        'element-visible' {
+            $element = Find-Sec215ActionElement $Window $Condition
+            return ($null -ne $element -and -not $element.Current.IsOffscreen)
+        }
+        'dialog-visible' {
+            $dialog = Get-Sec215ActionTopWindow -ProcessId ([int]$Window.Current.ProcessId) -ExactName ([string]$Condition.name)
+            return ($null -ne $dialog)
+        }
+        'dialog-gone' {
+            $dialog = Get-Sec215ActionTopWindow -ProcessId ([int]$Window.Current.ProcessId) -ExactName ([string]$Condition.name)
+            return ($null -eq $dialog)
+        }
+        'element-value' {
+            $element = Find-Sec215ActionElement $Window $Condition
+            $snapshot = Get-Sec215ActionElementSnapshot $element
+            $expected = Resolve-Sec215ActionPlaceholder ([string]$Condition.expected) $Catalog
+            return ($null -ne $snapshot -and [string]$snapshot.value -eq $expected)
+        }
+        'element-value-normalized-path' {
+            $element = Find-Sec215ActionElement $Window $Condition
+            $snapshot = Get-Sec215ActionElementSnapshot $element
+            $expected = (Resolve-Sec215ActionPlaceholder ([string]$Condition.expected) $Catalog).Replace('\', '/')
+            if ($null -eq $snapshot) { return $false }
+            return (([string]$snapshot.value).Replace('\', '/') -eq $expected)
+        }
+        'element-value-unchanged' {
+            $id = [string]$Condition.automationId
+            $element = Find-Sec215ActionElement $Window @{ kind = 'element'; scope = 'window'; automationId = $id }
+            $snapshot = Get-Sec215ActionElementSnapshot $element
+            if ($null -eq $snapshot -or -not $BeforeValues.ContainsKey($id)) { return $false }
+            return ([string]$snapshot.value -eq [string]$BeforeValues[$id])
+        }
+        'element-enabled' {
+            $element = Find-Sec215ActionElement $Window $Condition
+            if ($null -eq $element) { return $false }
+            return ([bool]$element.Current.IsEnabled -eq [bool]$Condition.expected)
+        }
+        'focused-element' {
+            $focused = Get-Sec215ActionFocusedElement
+            if ($null -eq $focused) { return $false }
+            $expectedId = [string]$Condition.automationId
+            if ($expectedId) { return ([string]$focused.automationId -eq $expectedId) }
+            $expectedName = [string]$Condition.name
+            return ($expectedName -and [string]$focused.name -eq $expectedName)
+        }
+        'tree-item-visible' {
+            $path = @($Condition.path | ForEach-Object { [string]$_ })
+            $item = Get-Sec215ActionTreeItemByPath $Window ([string]$Condition.treeName) $path
+            return ($null -ne $item -and -not $item.Current.IsOffscreen)
+        }
+        'tree-item-expanded' {
+            $path = @($Condition.path | ForEach-Object { [string]$_ })
+            $item = Get-Sec215ActionTreeItemByPath $Window ([string]$Condition.treeName) $path
+            if ($null -eq $item) { return $false }
+            try {
+                $pattern = [System.Windows.Automation.ExpandCollapsePattern]$item.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+                return ([string]$pattern.Current.ExpandCollapseState -eq 'Expanded')
+            } catch { return $false }
+        }
+        'elements-visible' {
+            $scope = Get-Sec215ActionScope $Window $Condition
+            if ($null -eq $scope) { return $false }
+            foreach ($name in @($Condition.names)) {
+                $element = Get-Sec215ActionElementByName $scope ([string]$name)
+                if ($null -eq $element -or $element.Current.IsOffscreen) { return $false }
+            }
+            return $true
+        }
+        'menu-opened' {
+            $opened = [bool]$Context['MenuOpened']
+            $items = @($Context['MenuItems'])
+            if (-not $opened) { return $false }
+            if ($Context['MenuUnverified'] -eq $true) { return $false }
+            $pattern = [string]$Condition.keepPattern
+            $keep = $false
+            foreach ($item in $items) {
+                if ([string]$item.name -match $pattern) { $keep = $true; break }
+            }
+            if ([bool]$Condition.keepItemAbsent -and $keep) { return $false }
+            return $true
+        }
+        'menu-gone' {
+            return (-not (Test-Sec215ActionMenuPresent $Window))
+        }
+        'surface-generation' {
+            $groupPath = @($Condition.groupPath | ForEach-Object { [string]$_ })
+            $group = Get-Sec215ActionTreeItemByPath $Window ([string]$Condition.treeName) $groupPath
+            if ($null -eq $group) { return $false }
+            $tree = Get-Sec215ActionElementByName $Window ([string]$Condition.treeName) 'Tree'
+            $items = Get-Sec215ActionTreeItems $tree
+            $formalNames = @()
+            $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+            foreach ($item in $items) {
+                if ([string]$item.Current.Name -notmatch '^表面[0-9]+$') { continue }
+                $cursor = $walker.GetParent($item)
+                $inside = $false
+                while ($null -ne $cursor) {
+                    if ([string]$cursor.Current.Name -eq $groupPath[$groupPath.Count - 1]) { $inside = $true; break }
+                    $cursor = $walker.GetParent($cursor)
+                }
+                if ($inside) { $formalNames += [string]$item.Current.Name }
+            }
+            if ($formalNames -notcontains [string]$Condition.expectedNode) { return $false }
+            if ($formalNames.Count -lt [int]$Condition.minimumFormalCount) { return $false }
+            if ([bool]$Condition.surfaceRunEnabled) {
+                $run = Find-Sec215ActionElement $Window @{ kind = 'element'; scope = 'page'; scopeAutomationId = 'prototypePage_surface'; automationId = 'surface-run' }
+                if ($null -eq $run -or -not $run.Current.IsEnabled) { return $false }
+            }
+            return $true
+        }
+        'allOf' {
+            foreach ($child in @($Condition.conditions)) {
+                if (-not (Test-Sec215ActionSuccessCondition -Condition $child -Window $Window -Catalog $Catalog -BeforeValues $BeforeValues -Context $Context)) { return $false }
+            }
+            return $true
+        }
+        default { return $false }
+    }
+}
+
+function New-Sec215ActionResult {
+    param(
+        [string]$IntentId,
+        [int]$Seq,
+        [bool]$Success,
+        [string]$Operation,
+        [string]$SelectorUsed,
+        [string]$FallbackUsed,
+        [bool]$InputSent,
+        [bool]$StopRequired,
+        [string]$ErrorText,
+        [object]$Readback,
+        [object]$StatusBefore,
+        [object]$StatusAfter,
+        [string]$Screenshot,
+        [bool]$DryRun = $false
+    )
+    return [ordered]@{
+        schemaVersion = 1
+        intentId = $IntentId
+        seq = $Seq
+        startedAt = Get-Sec215UtcNow
+        completedAt = Get-Sec215UtcNow
+        success = $Success
+        stopRequired = $StopRequired
+        inputSent = $InputSent
+        dryRun = $DryRun
+        operation = $Operation
+        selectorUsed = $SelectorUsed
+        fallbackUsed = $FallbackUsed
+        readback = $Readback
+        eventStatusBefore = $StatusBefore
+        eventStatusAfter = $StatusAfter
+        screenshot = $Screenshot
+        error = $ErrorText
+    }
+}
