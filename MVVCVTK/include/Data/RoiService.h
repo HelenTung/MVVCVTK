@@ -17,7 +17,10 @@ public:
     RoiResult SetRoi(const RoiRequest& request);
     static RoiOperationResult GetOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request);
     RoiOperationResult SetOperation(const RoiOperationRequest& request);
-    RoiOperationResult SetOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate);
+    // expectedSignature is source-only B4 candidate binding; empty keeps the
+    // legacy internal call path (the public field was removed).
+    RoiOperationResult SetOperationCommit(const RoiOperationRequest& request,
+        RoiOperationResult candidate, const std::string& expectedSignature = {});
     static std::vector<RoiDescriptor> GetDescriptors(
         const DataGraphSnapshot& graph, bool includeArchived = false);
     static std::optional<RoiDescriptor> GetDescriptor(

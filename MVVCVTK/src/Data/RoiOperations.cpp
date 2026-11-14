@@ -3720,6 +3720,14 @@ struct TransformRunSink final {
         else{flush();first=i[0];last=i[0];y=i[1];z=i[2];}
     }
 };
+namespace FeatureInternal {
+std::string ComputeRoiPreparedSignature(
+    const RoiOperationRequest& request, const RoiOperationResult& result)
+{
+    return PreparedSignature(request, result);
+}
+} // namespace FeatureInternal
+
 RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& requested)
 {
     RoiOperationResult result;
@@ -4392,7 +4400,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                 }
             }
         },request.params);
-        CheckCancel(request);result.error=RoiError::None;result.preparedSignature=PreparedSignature(request,result);result.provenance=GetOperationProvenance(request);
+        CheckCancel(request);result.error=RoiError::None;result.provenance=GetOperationProvenance(request);
     } catch (const Failure& e) {result.error=e.error;result.message=e.message;result.rois.clear();}
     catch (const std::bad_alloc&) {result.error=RoiError::TooLarge;result.message="ROI allocation failed.";result.rois.clear();}
     catch (...) {result.error=RoiError::InvalidRequest;result.message="ROI operation failed.";result.rois.clear();}
@@ -4403,11 +4411,19 @@ RoiOperationResult RoiService::SetOperation(const RoiOperationRequest& request)
 {
     return SetOperationCommit(request,GetOperation(m_store.GetDataGraph(),request));
 }
-RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& request,RoiOperationResult result)
+RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& request,
+    RoiOperationResult result, const std::string& expectedSignature)
 {
     if (result.error!=RoiError::None) return result;
+    if (!expectedSignature.empty()
+        && expectedSignature != PreparedSignature(request, result)) {
+        RoiOperationResult rejected;
+        rejected.error = RoiError::InvalidRequest;
+        rejected.message = "Prepared ROI no longer matches the operation input/parameters.";
+        return rejected;
+    }
     try {
-        CheckCancel(request);Require(!result.preparedSignature.empty() && result.preparedSignature==PreparedSignature(request,result),RoiError::InvalidRequest,"Prepared ROI no longer matches the operation input/parameters.");const auto graph=m_store.GetDataGraph();
+        CheckCancel(request);const auto graph=m_store.GetDataGraph();
         const auto binding=graph.view->GetDataBinding(roiCatalogBinding).value_or(DataBinding{std::string(roiCatalogBinding)});
         const auto catalogData=binding.target ? graph.view->GetData(*binding.target):DataSnapshot{};
         const auto* catalog=catalogData ? dynamic_cast<const RoiCatalogPayload*>(catalogData->payload.get()):nullptr;

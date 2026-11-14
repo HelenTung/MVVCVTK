@@ -953,10 +953,6 @@ RoiOperationResult BaseDataManager::SetRoiOperation(const RoiOperationRequest& r
 {
     return RoiService(*m_impl->m_graph).SetOperation(request);
 }
-RoiOperationResult BaseDataManager::SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate)
-{
-    return RoiService(*m_impl->m_graph).SetOperationCommit(request,std::move(candidate));
-}
 
 namespace {
 // Opaque payload of one prepared ROI operation. The type stays private to this
@@ -964,6 +960,7 @@ namespace {
 // shared_ptr<const void>. Commit copies it so a candidate is not one-shot.
 struct PreparedRoiOperation final : RoiPreparedPayload {
     RoiOperationResult result;
+    std::string signature;
 };
 } // namespace
 
@@ -979,6 +976,8 @@ FeatureInternal::RoiPrepareResult BaseDataManager::PrepareRoiOperation(
         if (result.error != RoiError::None) return prepared;
         auto payload = std::make_shared<PreparedRoiOperation>();
         payload->result = std::move(result);
+        payload->signature = FeatureInternal::ComputeRoiPreparedSignature(
+            request, payload->result);
         prepared.candidate =
             RoiPreparedCandidateFactory::Create(std::move(payload));
         if (!prepared.candidate) {
@@ -1018,6 +1017,14 @@ RoiOperationResult BaseDataManager::CommitRoiOperation(
     if (!payload) {
         result.error = RoiError::Unavailable;
         result.message = "ROI candidate does not belong to this data layer.";
+        return result;
+    }
+    // Parameter/geometry binding stays private to the candidate payload; the
+    // removed public preparedSignature is not reconstructed.
+    if (FeatureInternal::ComputeRoiPreparedSignature(request, payload->result)
+            != payload->signature) {
+        result.error = RoiError::InvalidRequest;
+        result.message = "Prepared ROI no longer matches the operation input/parameters.";
         return result;
     }
     auto prepared = payload->result;

@@ -37,7 +37,6 @@ public:
     RoiOperationResult GetRoiOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override;
     RoiReadResult GetRoiPreview(const DataGraphSnapshot& graph,const RoiDefinition& definition) const override;
     RoiOperationResult SetRoiOperation(const RoiOperationRequest& request) override;
-    RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate) override;
     FeatureInternal::RoiPrepareResult PrepareRoiOperation(
         const DataGraphSnapshot& graph, const RoiOperationRequest& request) const override;
     RoiOperationResult CommitRoiOperation(

@@ -157,8 +157,6 @@ public:
     // 仅 Host owner thread 可写；同步事务不保存异步完成回调。
     virtual RoiResult SetRoi(const RoiRequest& request) = 0;
     virtual RoiOperationResult SetRoiOperation(const RoiOperationRequest&) = 0;
-    // B2 Phase 1 deprecated; removal in B4.
-    virtual RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest&,RoiOperationResult) = 0;
     virtual DataEntityId CreateDataEntityId() = 0;
     virtual bool SetDataType(DataTypeDescriptor descriptor) = 0;
     // receipt 仅借用于本次调用，须活到返回/异常展开；Rejected 不交付。

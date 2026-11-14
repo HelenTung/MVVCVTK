@@ -4,6 +4,7 @@
 #include <deque>
 #include <array>
 #include <cstring>
+#include "Data/Internal/RoiPreparedCandidate.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include <set>
@@ -125,8 +126,8 @@ void ArchiveBundleAndTransform() {
     RoiTransformParams transform;transform.sourceToTarget[3]=1.1;auto request=f.Operation(*roi.roi,transform);request.output=RoiOutputMode::CreateNew;
     const auto moved=f.service.SetOperation(request);Require(moved.error==RoiError::None && f.Read(moved.rois[0])->GetContains({5.1,8,12}) && !f.Read(moved.rois[0])->GetContains({4,8,12}),"analytic transform silently rasterized a sub-voxel sphere");
     request=f.Operation(input,transform);const auto noResample=f.store.GetDataGraph().commitId;Require(f.service.SetOperation(request).error==RoiError::UnsupportedRoi && f.store.GetDataGraph().commitId==noResample,"voxel transform did not require an explicit precision choice");
-    const auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),f.Operation(input,RoiClearParams{}));auto changed=f.Operation(input,RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels});
-    Require(f.service.SetOperationCommit(changed,prepared).error==RoiError::InvalidRequest,"prepared output was submitted with different operation parameters");
+    const auto original=f.Operation(input,RoiClearParams{});const auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),original);auto changed=f.Operation(input,RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels});
+    Require(f.service.SetOperationCommit(changed,prepared,FeatureInternal::ComputeRoiPreparedSignature(original,prepared)).error==RoiError::InvalidRequest,"prepared output was submitted with different operation parameters");
     transform.rasterize=true;request.params=transform;request.output=RoiOutputMode::CreateNew;Require(f.service.SetOperation(request).error==RoiError::None,"explicit voxel resampling failed");
     auto archive=RoiService::GetArchiveReader(f.store.GetDataGraph(),{{moved.rois[0].revision,"ct"}});Require(archive.reader && archive.reader->GetMetadata().rois[0].provenance.operationId=="transform-analytic" && !archive.reader->GetMetadata().rois[0].provenance.canonicalParameters.empty(),"archive operation provenance or parameters were lost");
 }
@@ -481,9 +482,9 @@ void VgGrowth() {
     const auto graph=f.store.GetDataGraph();const auto stored=graph.view->GetData(selected.revision);
     Require(stored && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& i){return i.source==domain.revision;})
         && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& i){return i.source==barrier.revision;}),"grow ROI dependencies were not preserved");
-    request.params=params;auto candidate=RoiService::GetOperation(graph,request);const auto before=graph.commitId;
+    request.params=params;auto candidate=RoiService::GetOperation(graph,request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,candidate);const auto before=graph.commitId;
     params.grow->tolerancePercent=50;request.params=params;
-    Require(f.service.SetOperationCommit(request,candidate).error==RoiError::InvalidRequest && f.store.GetDataGraph().commitId==before,"prepared grow candidate accepted different parameters");
+    Require(f.service.SetOperationCommit(request,candidate,signature).error==RoiError::InvalidRequest && f.store.GetDataGraph().commitId==before,"prepared grow candidate accepted different parameters");
 
     params.grow.reset();params.range={0,15};Require(f.Count(run(params))==2,"legacy absolute range grow changed by default");
     params.grow=RoiGrowParams{};params.grow->tolerancePercent=-1;request.params=params;
@@ -1187,8 +1188,8 @@ void VgShapes() {
     Require(result.error==RoiError::None && f.Count(result.rois.front())==7,"absent kernel changed the default sphere");
     box.kernel=RoiMorphologyKernel::Box;box.radius=2;box.unit=RoiRadiusUnit::Millimetres;request.params=box;result=f.service.SetOperation(request);
     Require(result.error==RoiError::None && f.Count(result.rois.front())==15,"physical Box ignored spacing");
-    auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),request);box.kernel=RoiMorphologyKernel::Sphere;request.params=box;
-    Require(f.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest,"prepared kernel shape was not bound to its candidate");
+    auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,prepared);box.kernel=RoiMorphologyKernel::Sphere;request.params=box;
+    Require(f.service.SetOperationCommit(request,prepared,signature).error==RoiError::InvalidRequest,"prepared kernel shape was not bound to its candidate");
     box.kernel=static_cast<RoiMorphologyKernel>(255);request.params=box;
     Require(RoiService::GetOperation(f.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"invalid kernel accepted");
 
@@ -1320,15 +1321,16 @@ void VgAdaptive() {
     Require(linear.Count(limited)==5,"crack limiting box did not use inclusive source indices");
     const auto stored=linear.store.GetDataGraph().view->GetData(limited.revision);
     Require(stored && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& input){return input.source==seed.revision;}),"crack seed ROI was not retained as an input");
-    request.source=linear.source;request.params=params;const auto before=linear.store.GetDataGraph().commitId;auto prepared=RoiService::GetOperation(linear.store.GetDataGraph(),request);
+    request.source=linear.source;request.params=params;const auto before=linear.store.GetDataGraph().commitId;auto prepared=RoiService::GetOperation(linear.store.GetDataGraph(),request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,prepared);
     params.crack->qualityThreshold=.5;request.params=params;
-    Require(linear.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest && linear.store.GetDataGraph().commitId==before,"crack candidate accepted altered quality controls");
+    Require(linear.service.SetOperationCommit(request,prepared,signature).error==RoiError::InvalidRequest && linear.store.GetDataGraph().commitId==before,"crack candidate accepted altered quality controls");
     // T2: 每个批3新增adaptive/crack字段独立篡改；拒绝且commitId不变。
     const auto checkTamper=[&](Fixture& fixture,const RoiThresholdParams& base,const RoiThresholdParams& altered,const char* field){
         RoiOperationRequest original;original.source=fixture.source;original.output=RoiOutputMode::CreateNew;original.params=base;
         const auto candidate=RoiService::GetOperation(fixture.store.GetDataGraph(),original);Require(candidate.error==RoiError::None,"signature baseline preparation failed");
+        const auto signature=FeatureInternal::ComputeRoiPreparedSignature(original,candidate);
         const auto commit=fixture.store.GetDataGraph().commitId;original.params=altered;
-        if(fixture.service.SetOperationCommit(original,candidate).error!=RoiError::InvalidRequest || fixture.store.GetDataGraph().commitId!=commit)throw std::runtime_error(std::string("unsigned batch3 parameter: ")+field);
+        if(fixture.service.SetOperationCommit(original,candidate,signature).error!=RoiError::InvalidRequest || fixture.store.GetDataGraph().commitId!=commit)throw std::runtime_error(std::string("unsigned batch3 parameter: ")+field);
     };
     RoiThresholdParams adaptiveBase;adaptiveBase.mode=RoiThresholdMode::AdaptivePolygon;adaptiveBase.adaptive=RoiAdaptiveParams{};adaptiveBase.adaptive->initialPrimitive=contour;
     // polygon baseline must have a closed ring (the earlier line fixture has two points).
@@ -1665,9 +1667,9 @@ void VgBoundary() {    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimens
         Require(filtered->GetContains({12.-y,-17.+x*.5,23.+z*2.})==expected,"smoothing lost voxel units or the rotated source transform");}
     smooth.smoothing->strength=0;request.params=smooth;result=cube.service.SetOperation(request);
     Require(result.error==RoiError::None && cube.Count(result.rois.front())==27,"zero smoothing changed the original ROI");
-    smooth.smoothing->strength=1;request.params=smooth;const auto prepared=RoiService::GetOperation(cube.store.GetDataGraph(),request);
+    smooth.smoothing->strength=1;request.params=smooth;const auto prepared=RoiService::GetOperation(cube.store.GetDataGraph(),request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,prepared);
     smooth.smoothing->strength=.5;request.params=smooth;const auto before=cube.store.GetDataGraph().commitId;
-    Require(cube.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest && cube.store.GetDataGraph().commitId==before,"smoothing candidate accepted a different strength");
+    Require(cube.service.SetOperationCommit(request,prepared,signature).error==RoiError::InvalidRequest && cube.store.GetDataGraph().commitId==before,"smoothing candidate accepted a different strength");
     smooth.smoothing->strength=-1;request.params=smooth;
     Require(RoiService::GetOperation(cube.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"negative smoothing strength accepted");
     smooth.smoothing->strength=1;request.params=smooth;unsigned checks=0;request.getCancelled=[&]{return ++checks>3;};

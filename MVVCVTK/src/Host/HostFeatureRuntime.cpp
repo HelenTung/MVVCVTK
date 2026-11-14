@@ -436,11 +436,6 @@ public:
             if (m_ownerThread!=std::this_thread::get_id()) return {RoiError::WrongThread};
             const auto data=GetWriteData();return data ? data->SetRoiOperation(request):RoiOperationResult{};
         }
-        RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate) override
-        {
-            if (m_ownerThread!=std::this_thread::get_id()) return {RoiError::WrongThread};
-            const auto data=GetWriteData();return data ? data->SetRoiOperationCommit(request,std::move(candidate)):RoiOperationResult{};
-        }
         FeatureInternal::RoiPrepareResult PrepareRoiOperation(
             const DataGraphSnapshot& graph,
             const RoiOperationRequest& request) const override

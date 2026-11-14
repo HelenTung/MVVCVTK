@@ -72,6 +72,11 @@ inline void ApplyPreparedMetadata(RoiOperationResult& prepared,
 
 namespace FeatureInternal {
 
+// Source-only parameter/geometry binding for an opaque prepared candidate.
+// Replaces the removed public RoiOperationResult::preparedSignature.
+std::string ComputeRoiPreparedSignature(
+    const RoiOperationRequest& request, const RoiOperationResult& result);
+
 struct RoiPrepareResult final {
     RoiError error = RoiError::Unavailable;
     std::string message;
