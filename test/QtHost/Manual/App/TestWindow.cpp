@@ -4370,6 +4370,7 @@ QString TestWindow::GetLayoutPath() const
 void TestWindow::StartResponseProbe()
 {
     if(!qApp->property("measureUiResponsiveness").toBool()||m_responseClock.isValid())return;
+    if(IsI08PostTraceEnabled())std::cout<<"I08_POST_TRACE enabled=1"<<'\n';
     m_responseClock.start();m_lastResponseMs=0;m_responseTimer.setTimerType(Qt::PreciseTimer);m_responseTimer.setInterval(50);
     connect(&m_responseTimer,&QTimer::timeout,this,&TestWindow::SampleResponse);m_responseTimer.start();
 }
@@ -8292,6 +8293,12 @@ bool TestWindow::StopSessionPhased()
         m_renderMode->setEnabled(false);
         SampleResponse();
         m_responseTimer.stop();
+        // I08 post 归因：会话级 UI 响应真值（与外部 WM_NULL 采样交叉核对）；默认不开。
+        if (IsI08PostTraceEnabled())
+            std::cout << "I08_POST_SUMMARY maxResponseMs=" << m_maxResponseMs
+                      << " over100=" << m_over100Ms << " over1000=" << m_over1000Ms
+                      << " spans=" << m_synchronousSpans.size()
+                      << " stalls=" << m_responseStalls.size() << '\n';
         hide();
         m_stopPhase = phaseDone + 1;
         return true;
