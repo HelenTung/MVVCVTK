@@ -730,9 +730,9 @@ int GetZeroAttachmentIdRejectedFailCount()
     }
     {
         TestHost test;
-        FeatureInternal::OperationRegistryAllocationFailureForTest().store(true);
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
         const bool rejected = !test.Attach();
-        FeatureInternal::OperationRegistryAllocationFailureForTest().store(false);
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
         check(rejected, "provider registration failure rejects attach");
         check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
             "failed registration leaves no provider entry");

@@ -282,9 +282,9 @@ void TestAttachAndOwnerThread(Checks& checks)
     {
         TestHost failHost(BuildSphere());
         auto failFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
-        FeatureInternal::OperationRegistryAllocationFailureForTest().store(true);
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
         const bool rejected = !failFeature->AttachHost(failHost.context);
-        FeatureInternal::OperationRegistryAllocationFailureForTest().store(false);
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
         checks.Get(rejected, "provider registration failure rejects attach");
         checks.Get(FeatureInternal::GetOperationStateProvider(failFeature.get(), 1) == nullptr,
             "failed registration leaves no provider entry");
