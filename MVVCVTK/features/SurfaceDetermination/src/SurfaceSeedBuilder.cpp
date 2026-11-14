@@ -315,6 +315,10 @@ SurfaceSeedStatus BuildSeedMesh(
     // 块循环必须以正步长推进；预算为 0 时退化为 1 层块，仍由下面的 totalBytes 检查决定是否批量。
     const auto effectiveBlockDepth = static_cast<std::uint32_t>(
         std::max<std::size_t>(1, std::min<std::size_t>(blockDepth, adaptiveDepth)));
+    if (grid.audit) {
+        grid.audit->requestedBlockDepth = blockDepth;
+        grid.audit->effectiveBlockDepth = effectiveBlockDepth;
+    }
     const std::size_t blockPlanes = std::size_t(effectiveBlockDepth) + 1;
     // 常驻 = 块缓冲(blockPlanes) + 边界平面(1)；资格、限额、估算与审计都按总数计。
     const bool batchSizeValid = effectiveBlockDepth >= 1 && planeNodes && blockPlanes < SIZE_MAX &&
@@ -393,6 +397,10 @@ SurfaceSeedStatus BuildSeedMesh(
         (void)denseEdges.Reset(nodeWidth, nodeHeight, limit);
     }
     const std::size_t edgeTableBytes = denseEdges.IsActive() ? denseEdges.GetBytes() : 0;
+    if (grid.audit) {
+        grid.audit->denseEdgeActive = denseEdges.IsActive();
+        grid.audit->denseEdgeBytes = edgeTableBytes;
+    }
     if (edgeTableBytes) {
         const auto estimate = GetWorkingEstimate(0, 0, cacheBytes + edgeTableBytes);
         if (estimate) stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);

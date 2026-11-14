@@ -20,6 +20,11 @@ struct SurfaceSeedAudit final {
     std::size_t budgetFallbackCount = 0;
     // 本次 BuildMesh 实际用过的最大分类线程数（内部审计，仅测试侧读取）。
     std::uint32_t maxClassificationThreadsUsed = 0;
+    // P2 路径标识（内部审计）：稠密边表是否启用/占用字节、请求与生效块深。
+    bool denseEdgeActive = false;
+    std::size_t denseEdgeBytes = 0;
+    std::uint32_t requestedBlockDepth = 0;
+    std::uint32_t effectiveBlockDepth = 0;
 };
 
 struct SurfaceSeedGrid final

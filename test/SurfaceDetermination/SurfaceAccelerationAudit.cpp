@@ -277,6 +277,19 @@ int main(int argc, char **argv) {
              << ",\"cudaDeviceBytes\":" << result.cudaDeviceBytes
              << ",\"cudaHostBufferBytes\":" << result.cudaHostBufferBytes
              << ",\"cudaBatchCount\":" << result.cudaBatchCount
+             << ",\"cudaBatchCapacity\":" << result.cudaBatchCapacity
+             << ",\"cudaSlotCount\":" << result.cudaSlotCount
+             << ",\"cudaBatchMaxPoints\":" << result.cudaBatchMaxPoints
+             << ",\"cudaStartAttempted\":" << unsigned(result.cudaStartAttempted)
+             << ",\"cudaStartActive\":" << unsigned(result.cudaStartActive)
+             << ",\"cudaHostCreditBytes\":" << result.cudaHostCreditBytes
+             << ",\"cudaDeviceLimitBytes\":" << result.cudaDeviceLimitBytes
+             << ",\"seedDenseEdgeActive\":" << unsigned(result.seedDenseEdgeActive)
+             << ",\"seedDenseEdgeBytes\":" << result.seedDenseEdgeBytes
+             << ",\"seedRequestedBlockDepth\":" << result.seedRequestedBlockDepth
+             << ",\"seedEffectiveBlockDepth\":" << result.seedEffectiveBlockDepth
+             << ",\"topologyEdgeKeysPacked\":" << unsigned(result.topologyEdgeKeysPacked)
+             << ",\"componentOrderPacked\":" << unsigned(result.componentOrderPacked)
              << ",\"cudaFinalizeThreads\":" << result.cudaFinalizeThreads
              << ",\"cudaFinalizeWorkspaceBound\":" << result.cudaFinalizeWorkspaceBound
              << ",\"estimatedWorkingBytes\":" << result.requiredBytes
