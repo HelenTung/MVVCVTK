@@ -723,6 +723,63 @@ bool GetStopPendingRetryValid()
     return passed;
 }
 
+bool GetAsyncShutdownStopValid()
+{
+    bool passed=true;
+    HostRenderViewConfig view;view.id="primary";view.role=HostRenderViewRole::Primary3D;
+    view.window.viewInit.viewMode=HostRenderMode::Volume;view.inputMode=HostInputMode::HostInjected;
+    view.renderWindow=vtkSmartPointer<vtkRenderWindow>::New();view.renderWindow->SetOffScreenRendering(1);view.renderWindow->SetSize(64,64);
+
+    // 异步关闭契约：提供 sendOwnerTask 表示宿主承诺在 owner 线程持续泵送停止重试。
+    // 首停只提交取消并做 0 ms 状态查询；未完成即 StopPending，不得等待 render worker。
+    HostSessionConfig asyncConfig;asyncConfig.renderViews={view};
+    asyncConfig.driveMode=HostDriveMode::HostDriven;asyncConfig.onWorkAvailable=[]{};
+    // 这里只验证“是否提供派发器”选择异步语义；Stop 本身不投递 owner 任务，
+    // 故仅接受任务不内联执行，避免测试内递归调用 Stop。
+    asyncConfig.sendOwnerTask=[](std::function<void()>){return true;};
+    VtkAppHostSession asyncSession(asyncConfig);
+    if(!Check(asyncSession.BuildSession(),"async shutdown fixture build"))return false;
+    const auto firstStart=std::chrono::steady_clock::now();
+    const bool isFirstStopped=asyncSession.Stop();
+    const auto firstMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-firstStart).count();
+    std::cerr<<"[async-stop] first stopped="<<(isFirstStopped?1:0)
+        <<" state="<<static_cast<int>(asyncSession.GetStopState())
+        <<" elapsedMs="<<firstMs<<'\n';
+    // 该夹具没有在途 render task 时，Stop 可能在首轮即完成；异步契约的核心是
+    // “不等待 worker”：首轮必须在 100 ms 内返回，未完成则必须是 StopPending。
+    const bool isFirstStateValid = isFirstStopped
+        ? asyncSession.GetStopState()==HostStopState::Stopped
+        : asyncSession.GetStopState()==HostStopState::StopPending;
+    passed=Check(isFirstStateValid,
+        "async Stop leaves a consistent state when not waiting")&&passed;
+    passed=Check(firstMs<100,"async Stop does not wait on render workers")&&passed;
+
+    // 重试节奏由 owner/UI 侧驱动；这里用有界 10 ms 间隔模拟，直至真正 Stopped。
+    bool isRetriedStopped=isFirstStopped;
+    const auto retryDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(!isRetriedStopped&&std::chrono::steady_clock::now()<retryDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        isRetriedStopped=asyncSession.Stop();
+    }
+    std::cerr<<"[async-stop] retried stopped="<<(isRetriedStopped?1:0)
+        <<" state="<<static_cast<int>(asyncSession.GetStopState())<<'\n';
+    passed=Check(isRetriedStopped&&asyncSession.GetStopState()==HostStopState::Stopped,
+        "async Stop retry reaches Stopped")&&passed;
+
+    // 未提供 sendOwnerTask 的旧调用保持原语义：一次 Stop 完成，不引入 StopPending。
+    HostSessionConfig legacyConfig;legacyConfig.renderViews={view};
+    legacyConfig.driveMode=HostDriveMode::HostDriven;legacyConfig.onWorkAvailable=[]{};
+    VtkAppHostSession legacySession(legacyConfig);
+    passed=Check(legacySession.BuildSession(),"legacy shutdown fixture build")&&passed;
+    const bool isLegacyStopped=legacySession.Stop();
+    std::cerr<<"[async-stop] legacy stopped="<<(isLegacyStopped?1:0)
+        <<" state="<<static_cast<int>(legacySession.GetStopState())<<'\n';
+    passed=Check(isLegacyStopped&&legacySession.GetIsStopped(),
+        "legacy Stop without sendOwnerTask keeps one-call semantics")&&passed;
+    return passed;
+}
+
 bool GetBuildFailureRollbackValid()
 {
     bool passed=true;
@@ -765,6 +822,7 @@ bool GetResourceLifetimeTests()
     passed=GetScopedConsumerChainReleased()&&passed;
     passed=GetRoiExplicitClosureReleased()&&passed;
     passed=GetOwnedPrimaryStopValid()&&passed;
+    passed=GetAsyncShutdownStopValid()&&passed;
     passed=GetBuildFailureRollbackValid()&&passed;
     passed=GetQueuedExportsProtected()&&passed;
     passed=GetFrozenReadsProtected()&&passed;

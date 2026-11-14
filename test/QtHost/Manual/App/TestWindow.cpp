@@ -222,6 +222,17 @@ void EmitEditingFinished(QLineEdit* edit)
     QMetaObject::invokeMethod(edit, "editingFinished");
 }
 namespace {
+// I08 仅测试宿主的故障注入/追踪开关（默认未设置=完全旧行为）。
+// 产品库 MVVCVTK/src 不读取这些变量，也不感知它们；仅 Manual 测试宿主使用。
+bool I08TestFlag(const char* name)
+{
+    return qgetenv(name) == QByteArrayLiteral("1");
+}
+qint64 I08ElapsedMs(const std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+}
 // 测试夹具/产物根目录：由 --test-data-root 给出；缺省由 exe 所在目录推导。
 QString TestDataPath(const QString& relative)
 {
@@ -291,6 +302,12 @@ private:
     bool m_enabled = false;
     std::chrono::steady_clock::time_point m_start{};
 };
+// I08 关闭后(post)长停顿归因：仅测试宿主读取，默认未设置时零输出、零产品路径变化。
+bool IsI08PostTraceEnabled()
+{
+    static const bool enabled = qEnvironmentVariableIsSet("MVVCVTK_I08_POST_TRACE");
+    return enabled;
+}
 // 原型 dock 标题栏的浮动/关闭图形；原生按钮图标在深色主题下不可见，这里自绘浅色描边。
 QIcon DockButtonIcon(bool close)
 {
@@ -453,6 +470,10 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     setCorner(Qt::BottomRightCorner,Qt::BottomDockWidgetArea);
     m_layoutTimer.setSingleShot(true);m_layoutTimer.setInterval(120);
     connect(&m_layoutTimer,&QTimer::timeout,this,[this]{SaveLayout();});
+    // 关闭重试只在 owner/UI 线程推进：单发 100 ms，失败后再武装，不递归、不并发。
+    m_closeRetryTimer.setSingleShot(true);
+    m_closeRetryTimer.setInterval(100);
+    connect(&m_closeRetryTimer,&QTimer::timeout,this,&TestWindow::OnCloseRetryTick);
     BuildTopBar();
     BuildViewGrid();
     BuildSceneDock();
@@ -4349,6 +4370,7 @@ QString TestWindow::GetLayoutPath() const
 void TestWindow::StartResponseProbe()
 {
     if(!qApp->property("measureUiResponsiveness").toBool()||m_responseClock.isValid())return;
+    if(IsI08PostTraceEnabled())std::cout<<"I08_POST_TRACE enabled=1"<<'\n';
     m_responseClock.start();m_lastResponseMs=0;m_responseTimer.setTimerType(Qt::PreciseTimer);m_responseTimer.setInterval(50);
     connect(&m_responseTimer,&QTimer::timeout,this,&TestWindow::SampleResponse);m_responseTimer.start();
 }
@@ -4361,6 +4383,9 @@ void TestWindow::SampleResponse()
     if(business&&m_businessResponseDelays.size()<200000)m_businessResponseDelays.push_back(delay);
     if(delay>100)++m_over100Ms;if(delay>1000)++m_over1000Ms;
     if(delay>100){
+        if(IsI08PostTraceEnabled())
+            std::cout<<"I08_POST_STALL delayMs="<<delay<<" elapsedMs="<<now<<" step="<<m_responseStep.toStdString()
+                <<" phase="<<m_longestPhase.toStdString()<<'\n';
         if(m_responseStalls.size()==256){m_responseStalls.removeFirst();++m_droppedStalls;}
         m_responseStalls.append(QJsonObject{{"step",m_responseStep},{"operationId",m_responseOperation},{"elapsedMs",static_cast<double>(now)},
             {"delayMs",static_cast<double>(delay)},{"duringStartup",!business},{"longestSynchronousPhase",m_longestPhase},{"synchronousMs",m_longestSpanNs/1000000.}});
@@ -4370,6 +4395,10 @@ void TestWindow::SampleResponse()
 void TestWindow::SetSynchronousSpan(const QString& phase,qint64 durationNs)
 {
     if(!m_responseClock.isValid())return;
+    // I08 post 归因：长同步段（绘制/刷新/观察/渲染）打印到 stdout；默认不开。
+    if(durationNs>100000000&&IsI08PostTraceEnabled())
+        std::cout<<"I08_POST_SPAN phase="<<phase.toStdString()<<" ms="<<(durationNs/1000000.0)
+            <<" elapsedMs="<<m_responseClock.elapsed()<<" step="<<m_responseStep.toStdString()<<'\n';
     if(durationNs>m_longestSpanNs){m_longestSpanNs=durationNs;m_longestPhase=phase;}
     if(durationNs>100000000){
         if(m_synchronousSpans.size()==256){m_synchronousSpans.removeFirst();++m_droppedStalls;}
@@ -8109,7 +8138,9 @@ bool TestWindow::StopSession()
     StopStageTiming totalTiming("StopSession.Total");
     m_responseStep="Session.Stop";
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
-    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); hide(); SaveLayout(); }m_layoutTimer.stop();
+    // 关闭期保持窗口可见：Host 停止是异步重试（StopPending 期间资源保留），
+    // 成功后由 closeEvent 统一 hide；不再在首停就隐藏，避免重试期间无可见反馈。
+    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); SaveLayout(); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
     { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
     { StopStageTiming timing("StopSession.PumpStop"); GetRuntime().pump.Stop(); }
@@ -8141,33 +8172,290 @@ bool TestWindow::StopSession()
     { StopStageTiming timing("StopSession.LogFlush"); StopLogWriter(); }
     m_isReady = false;m_renderMode->setEnabled(false);
     SampleResponse();m_responseTimer.stop();
+    // 只有真正停止成功才隐藏窗口；StopPending 时保留可见状态与重试反馈。
+    hide();
     return true;
+}
+void TestWindow::ResetPhasedStop()
+{
+    m_stopPhase = 0;
+    m_stopReportIndex = 0;
+    m_stopReportIds.clear();
+    m_stopModuleIndex = 0;
+    m_stopModulesBusy = false;
+    m_stopCurrentDescriptor = QJsonObject{};
+    m_stopViewIndex = 0;
+}
+
+bool TestWindow::StopSessionPhased()
+{
+    // 每次调用只推进一个有界步骤，返回 false 表示尚未完成、由关闭控制器
+    // 在 100 ms 重试中继续；返回 true 表示停止已完整收口。
+    constexpr int phaseInit = 0;
+    constexpr int phaseReportCancel = 1;
+    constexpr int phaseReportRemove = 2;
+    constexpr int phaseModules = 3;
+    constexpr int phaseRuntime = 4;
+    constexpr int phaseRecords = 5;
+    constexpr int phaseViews = 6;
+    constexpr int phaseDone = 7;
+
+    if (m_stopPhase == phaseInit) {
+        StopStageTiming totalTiming("StopSessionPhased.Init");
+        m_responseStep = "Session.Stop";
+        if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
+        if (!m_isClosing) { StopStageTiming timing("StopSessionPhased.SaveLayout"); SaveLayout(); }
+        m_layoutTimer.stop();
+        m_isClosing = true;
+        m_openVolume->setEnabled(false);
+        m_stop->setEnabled(false);
+        { StopStageTiming timing("StopSessionPhased.WorkflowStop"); GetRuntime().workflow.Stop(); }
+        { StopStageTiming timing("StopSessionPhased.PumpStop"); GetRuntime().pump.Stop(); }
+        m_stopReportIds.clear();
+        for (const auto& id : m_report->GetReportIds()) m_stopReportIds.push_back(id);
+        m_stopPhase = phaseReportCancel;
+        return false;
+    }
+    if (m_stopPhase == phaseReportCancel) {
+        bool isReportsCancelled = false;
+        { StopStageTiming timing("StopSessionPhased.ReportCancel"); isReportsCancelled = m_report->CancelTasks(true); }
+        if (!isReportsCancelled) {
+            ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。");
+            return false;
+        }
+        // 关闭请求已被接受（报告取消成功、未被拒绝）才隐藏主窗口：此后 Host 收尾
+        // 的阻塞不再属于用户可见/可操作期间；被拒绝的关闭保持窗口可见。
+        if (!m_closeHidden) {
+            m_closeHidden = true;
+            hide();
+            if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+                std::cout << "I08_CLOSE_HIDDEN t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
+        }
+        m_stopPhase = phaseReportRemove;
+        return false;
+    }
+    if (m_stopPhase == phaseReportRemove) {
+        // 仅测试钩子（交互超时负例）：hide 已在 ReportCancel 成功后发生，此后保持
+        // pending 直到 30 s 超时，用于验证“隐藏后必须恢复显示”的保护路径。
+        if (I08TestFlag("MVVCVTK_I08_FORCE_CLOSE_PENDING_AFTER_HIDE")) return false;
+        // 每次只删除一个报告，避免一次性删除/刷新造成的长 UI 阻塞。
+        if (m_stopReportIndex < m_stopReportIds.size()) {
+            StopStageTiming timing(QString("StopSessionPhased.ReportRemove.%1").arg(m_stopReportIndex));
+            m_report->RemoveReport(m_stopReportIds[m_stopReportIndex++]);
+            return false;
+        }
+        m_stopPhase = phaseModules;
+        return false;
+    }
+    if (m_stopPhase == phaseModules) {
+        const auto& modules = GetRuntime().modules;
+        if (m_stopModuleIndex < modules.size()) {
+            auto* module = modules[m_stopModuleIndex++];
+            StopStageTiming timing(QString("StopSessionPhased.ModuleCancel.%1").arg(m_stopModuleIndex - 1));
+            module->CancelReadTasks();
+            module->GetStatisticsWidget()->Cancel();
+            module->GetGrayStatisticsWidget()->Cancel();
+            if (module->onSessionClosing) module->onSessionClosing();
+            m_stopModulesBusy = m_stopModulesBusy || module->property("readTasksBusy").toBool();
+            return false;
+        }
+        if (m_stopModulesBusy) {
+            // 读取任务尚未收口：下一 tick 重新逐模块取消一次（幂等）。
+            m_stopModulesBusy = false;
+            m_stopModuleIndex = 0;
+            ShowMessage("正在结束读取任务，请稍候再关闭。");
+            return false;
+        }
+        m_stopPhase = phaseRuntime;
+        return false;
+    }
+    if (m_stopPhase == phaseRuntime) {
+        const auto session = GetRuntime().runtime.GetSession();
+        m_stopCurrentDescriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
+        bool isRuntimeStopped = false;
+        { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = GetRuntime().runtime.Stop(); }
+        if (!isRuntimeStopped) {
+            ShowMessage("正在结束当前任务，请稍候再关闭。");
+            return false;
+        }
+        m_stopPhase = phaseRecords;
+        return false;
+    }
+    if (m_stopPhase == phaseRecords) {
+        { StopStageTiming timing("StopSessionPhased.RecordsStopPending"); GetRuntime().records.StopPending(m_stopCurrentDescriptor); }
+        m_stopPhase = phaseViews;
+        return false;
+    }
+    if (m_stopPhase == phaseViews) {
+        // 每次只拆除一个视图，避免四视图 VTK 资源同时销毁造成长阻塞。
+        if (m_stopViewIndex < GetRuntime().views.size()) {
+            StopStageTiming timing(QString("StopSessionPhased.ViewDetach.%1").arg(m_stopViewIndex));
+            GetRuntime().views[m_stopViewIndex++].widget->setRenderWindow(
+                static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
+            return false;
+        }
+        m_stopPhase = phaseDone;
+        return false;
+    }
+    if (m_stopPhase == phaseDone) {
+        { StopStageTiming timing("StopSessionPhased.Done"); if (m_isReady) AppendLog("测试会话已停止。"); }
+        { StopStageTiming timing("StopSessionPhased.LogFlush"); StopLogWriter(); }
+        m_isReady = false;
+        m_renderMode->setEnabled(false);
+        SampleResponse();
+        m_responseTimer.stop();
+        // I08 post 归因：会话级 UI 响应真值（与外部 WM_NULL 采样交叉核对）；默认不开。
+        if (IsI08PostTraceEnabled())
+            std::cout << "I08_POST_SUMMARY maxResponseMs=" << m_maxResponseMs
+                      << " over100=" << m_over100Ms << " over1000=" << m_over1000Ms
+                      << " spans=" << m_synchronousSpans.size()
+                      << " stalls=" << m_responseStalls.size() << '\n';
+        hide();
+        m_stopPhase = phaseDone + 1;
+        return true;
+    }
+    return true;
+}
+
+bool TestWindow::IsCloseTimedOut() const
+{
+    return std::chrono::steady_clock::now() >= m_closeDeadline;
+}
+void TestWindow::AttemptClose()
+{
+    if (m_closeSettled || m_closeTimedOut) return;
+    if (IsCloseTimedOut()) { HandleCloseTimeout(); return; }
+    const bool trace = I08TestFlag("MVVCVTK_I08_CLOSE_TRACE");
+    ++m_closeAttempts;
+    if (m_closeAttemptInFlight && trace)
+        std::cout << "I08_CLOSE_TICK_SKIPPED t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " inFlight=1" << '\n';
+    if (trace)
+        std::cout << "I08_CLOSE_ATTEMPT n=" << m_closeAttempts
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " inFlight=" << (m_closeAttemptInFlight ? 1 : 0) << '\n';
+    m_closeAttemptInFlight = true;
+    bool isStopped = false;
+    if (I08TestFlag("MVVCVTK_I08_FORCE_CLOSE_PENDING")) {
+        // 仅测试：本次及后续重试都视为 StopPending，用于真实执行 30 s 超时
+        // 与自动化 exit1 路径；默认未设置时完全走原 StopSession。
+        isStopped = false;
+    }
+    else {
+        // 关闭控制器使用阶段化停止：每次只推进一个有界步骤。
+        isStopped = StopSessionPhased();
+    }
+    m_closeAttemptInFlight = false;
+    if (trace)
+        std::cout << "I08_CLOSE_RESULT n=" << m_closeAttempts
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " result=" << (isStopped ? "closed" : "pending") << '\n';
+    if (!isStopped) return;
+    // 成功：停止已完整收口，资源已释放；后续由 closeEvent/重试 tick 完成关窗。
+    m_closeSettled = true;
+    m_closeRetryTimer.stop();
+    AppendLog(QString("测试会话已停止（关闭尝试 %1 次）。").arg(m_closeAttempts));
+}
+void TestWindow::ArmCloseRetry()
+{
+    if (m_closeSettled || m_closeTimedOut) return;
+    if (!m_closeRetryTimer.isActive()) m_closeRetryTimer.start();
+}
+void TestWindow::OnCloseRetryTick()
+{
+    if (!m_closeRequested || m_closeSettled || m_closeTimedOut) return;
+    QElapsedTimer tickClock;tickClock.start();
+    if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+        std::cout << "I08_CLOSE_TICK t_ms=" << I08ElapsedMs(m_closeRequestedAt)
+                  << " inFlight=" << (m_closeAttemptInFlight ? 1 : 0) << '\n';
+    if (IsCloseTimedOut()) { HandleCloseTimeout(); return; }
+    // 兜底泵送 Host 侧滞留的 owner 停止项；正常关闭路径不产生该项。
+    (void)VtkAppHostSession::SendPendingStops();
+    AttemptClose();
+    if (m_closeSettled) { close(); return; }
+    if (!m_closeTimedOut) ArmCloseRetry();
+    // I08 post 归因：单次关闭 tick 自身耗时；默认不开，零产品路径变化。
+    if (tickClock.elapsed() > 100 && IsI08PostTraceEnabled())
+        std::cout << "I08_POST_CLOSE_TICK ms=" << tickClock.elapsed()
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
+}
+void TestWindow::HandleCloseTimeout()
+{
+    if (m_closeTimedOut) return;
+    m_closeTimedOut = true;
+    m_closeRetryTimer.stop();
+    if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+        std::cout << "I08_CLOSE_TIMEOUT attempts=" << m_closeAttempts
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
+    // 关闭已被接受且窗口已隐藏：最终停止失败时不得留下“看不见也不退出”的进程。
+    // 交互模式先恢复窗口再提示，由用户决定是否重试；自动化模式仍走既有 exit(1)。
+    if (m_closeHidden) {
+        m_closeHidden = false;
+        show();
+        raise();
+        activateWindow();
+        if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
+            std::cout << "I08_CLOSE_RESHOW t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
+    }
+    AppendLog(QString("CLOSE_TIMEOUT 关闭超时（尝试 %1 次），资源已保留。").arg(m_closeAttempts));
+    ShowMessage("关闭超时，资源已保留；请稍后重试。", "warning");
+    // 自动化链没有用户可再次点击关闭：明确失败退出，绝不伪装成功。
+    // 仅测试钩子：空闲会话的超时负例用 env 显式声明 automation；默认未设置时行为不变。
+    const bool isAutomation = (qApp && qApp->property("mvvcvtk.automation-chain").toBool())
+        || I08TestFlag("MVVCVTK_I08_AUTOMATION_CHAIN");
+    if (isAutomation) QCoreApplication::exit(1);
+}
+void TestWindow::FinishClose(QCloseEvent* event)
+{
+    // 布局已在 StopSession 中按浮动状态入队保存；随后关闭浮动 dock 顶层窗口，
+    // 避免主窗隐藏后仍有可见顶层窗口导致事件循环不退出。不改变布局保存语义。
+    for (auto* dock : findChildren<QDockWidget*>(QString(), Qt::FindDirectChildrenOnly))
+        if (dock->isFloating()) dock->close();
+    event->accept();
+    // 兜底：若关闭后仍有其它可见顶层窗口，显式退出事件循环。
+    QTimer::singleShot(0, qApp, [] {
+        for (auto* widget : QApplication::topLevelWidgets())
+            if (widget->isVisible()) { QCoreApplication::quit(); break; }
+    });
 }
 void TestWindow::closeEvent(QCloseEvent* event)
 {
-    if (StopSession()) {
-        // 布局已在 StopSession 中按浮动状态入队保存；随后关闭浮动 dock 顶层窗口，
-        // 避免主窗隐藏后仍有可见顶层窗口导致事件循环不退出。不改变布局保存语义。
-        for (auto* dock : findChildren<QDockWidget*>(QString(), Qt::FindDirectChildrenOnly))
-            if (dock->isFloating()) dock->close();
-        event->accept();
-        // 兜底：若关闭后仍有其它可见顶层窗口，显式退出事件循环。
-        QTimer::singleShot(0, qApp, [] {
-            for (auto* widget : QApplication::topLevelWidgets())
-                if (widget->isVisible()) { QCoreApplication::quit(); break; }
-        });
-    }
-    else {
-        event->ignore();
-        if (!m_closeRetryQueued) {
-            m_closeRetryQueued = true;
-            QMetaObject::invokeMethod(this, [this] {
-                m_closeRetryQueued = false;
-                if (StopSession()) close();
-                else AppendLog("停止尚未完成，资源已保留；可再次关闭窗口重试。");
-            }, Qt::QueuedConnection);
+    if (m_closeSettled) { FinishClose(event); return; }
+    if (m_closeTimedOut) {
+        // 交互模式保留窗口并允许用户再次发起关闭（新的 30 s 预算）；
+        // 自动化模式已在 HandleCloseTimeout 中失败退出，不再接受关窗。
+        if (qApp && qApp->property("mvvcvtk.automation-chain").toBool()) {
+            event->ignore();
+            return;
         }
+        m_closeTimedOut = false;
+        m_closeAttempts = 0;
+        ResetPhasedStop();
+        m_closeRequestedAt = std::chrono::steady_clock::now();
+        m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
+        AttemptClose();
+        if (m_closeSettled) { FinishClose(event); return; }
+        event->ignore();
+        ArmCloseRetry();
+        return;
     }
+    if (!m_closeRequested) {
+        m_closeRequested = true;
+        ResetPhasedStop();
+        m_closeRequestedAt = std::chrono::steady_clock::now();
+        m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
+        AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
+        // 首次立即尝试（异步模式下只提交取消并返回 StopPending，不阻塞 UI）。
+        AttemptClose();
+        if (m_closeSettled) { FinishClose(event); return; }
+        event->ignore();
+        ArmCloseRetry();
+        return;
+    }
+    // 重试期间重复关闭请求：不并发进入第二次 StopSession，只保证重试已武装。
+    event->ignore();
+    if (IsCloseTimedOut()) HandleCloseTimeout();
+    else ArmCloseRetry();
 }
 void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);GetRuntime().pump.SetVisible();UpdateActiveLines();if(!m_firstShow){m_firstShow=true;if(!m_hadSavedLayout)QMetaObject::invokeMethod(this,[this]{if(!m_isClosing)ResetLayout();},Qt::QueuedConnection);} }
 void TestWindow::resizeEvent(QResizeEvent* event)

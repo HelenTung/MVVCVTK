@@ -22,10 +22,12 @@
 #include <vtkNew.h>
 #include <vtkRendererCollection.h>
 
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -206,12 +208,24 @@ int main(int argc, char* argv[])
         return config;
     };
 
+    // sendOwnerTask 会话走异步关闭契约：按 owner 节奏有界泵送 Stop 直到真正停止。
+    const auto stopSessionUntilDone = [](VtkAppHostSession* target) {
+        if (!target) return true;
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (target->Stop()) return true;
+            // 直接 Stop 不依赖事件循环；sleep 让 render worker 有机会退出。
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return target->GetIsStopped();
+    };
     std::function<void(bool, const char*)> sendExit;
     sendExit = [&](bool isSucceeded, const char* reason) {
         if (isFinished) return;
         isFinished = true;
 
-        const bool isStopped = !session || session->Stop();
+        const bool isStopped = stopSessionUntilDone(session.get());
         session.reset();
         feature.reset();
         const bool isFirstDetached =
@@ -223,7 +237,7 @@ int main(int argc, char* argv[])
             auto second = std::make_unique<VtkAppHostSession>(
                 getConfig("clean-room-second"));
             const bool isSecondBuilt = second->BuildSession();
-            const bool isSecondStopped = second->Stop();
+            const bool isSecondStopped = stopSessionUntilDone(second.get());
             second.reset();
             isWindowReusable = isSecondBuilt
                 && isSecondStopped

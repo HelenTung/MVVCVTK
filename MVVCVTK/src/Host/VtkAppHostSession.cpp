@@ -1236,10 +1236,18 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             return false;
         }
         // Feature 退休需要数据租约已释放，而 render lane 的已派发请求仍持有
-        // 输入租约；因此在退休前先停 render lane。固定 2 s 与 StopLease 的
-        // 停止相同，端到端为两段固定上限，不使用与数据量相关的等待。
-        const auto taskDeadline = std::chrono::steady_clock::now()
-            + std::chrono::seconds(2);
+        // 输入租约；因此在退休前先停 render lane。
+        //
+        // 异步关闭契约：宿主提供 sendOwnerTask 时，表示它承诺在 owner 线程持续
+        // 泵送 owner 任务（TestWindow/QtHostPump 的关闭控制器即按 100 ms 节奏
+        // 重发 Stop 并调用 SendPendingStops）。此时这里只提交取消并做 0 ms
+        // 状态查询，未完成立即返回 StopPending，绝不在 owner/UI 线程等待 worker；
+        // 后续同节奏重试。未提供该派发器的调用方保持原有 2 s 有界等待语义。
+        // StopLease 在 StopRenderTasks 成功（各 lane 均已停）之后才执行，其内部
+        // 同样带 deadline 的 StopTasks/resources->Stop 谓词已满足，不再产生等待。
+        const auto taskDeadline = config.sendOwnerTask
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::now() + std::chrono::seconds(2);
         if (!renderViews.StopRenderTasks(taskDeadline)) {
             SendDiagnostic("[Host] Stop pending at render tasks.");
             stopState = HostStopState::StopPending;

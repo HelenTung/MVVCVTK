@@ -14,12 +14,15 @@
 #include <QStackedWidget>
 #include <QFile>
 #include <QElapsedTimer>
+#include <QTimer>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QVector>
 #include <condition_variable>
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <vtkGenericOpenGLRenderWindow.h>
@@ -167,6 +170,10 @@ public:
     // 浮出/悬浮的 dock 与菜单是独立顶层窗口，截图时按屏幕位置合成。
     QList<QWidget*> GetOverlayWidgets() const;
     bool StopSession();
+    // 关闭控制器只读状态（测试宿主，不进入 SDK）：链按关闭归属决定最终退出。
+    bool IsShutdownRequested() const noexcept { return m_closeRequested; }
+    bool IsShutdownSettled() const noexcept { return m_closeSettled || m_closeTimedOut; }
+    int GetShutdownExitCode() const noexcept { return m_closeSettled ? 0 : 1; }
     void SaveLayout();
     void RestoreLayout();
     void ResetLayout();
@@ -220,6 +227,18 @@ protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
 private:
+    // 关闭控制器：一次关闭请求对应单一在途尝试，失败按 100 ms 节奏重试，
+    // 直到 Host 停止（Closed）或达到内部上限（TimedOut）。仅测试宿主。
+    void AttemptClose();
+    void ArmCloseRetry();
+    void OnCloseRetryTick();
+    void HandleCloseTimeout();
+    void FinishClose(QCloseEvent* event);
+    bool IsCloseTimedOut() const;
+    // 关闭控制器的阶段化 StopSession：每次只推进一个有界步骤，未完成返回 false，
+    // 由既有 100 ms 重试继续；不改变其它调用方的同步 StopSession 语义。
+    bool StopSessionPhased();
+    void ResetPhasedStop();
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
     void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first);
@@ -498,7 +517,26 @@ private:
     bool m_observeQueued = false;
     bool m_observeFollowUp = false;
     bool m_visibilityQueued = false;
-    bool m_closeRetryQueued = false;
+    // 关闭控制器状态（测试宿主）：Requested→RetryPending→Closed/TimedOut。
+    QTimer m_closeRetryTimer;
+    bool m_closeRequested = false;
+    bool m_closeSettled = false;
+    bool m_closeTimedOut = false;
+    // 关闭被接受后已由关闭控制器隐藏主窗口；超时会恢复显示，避免不可见进程。
+    bool m_closeHidden = false;
+    int m_closeAttempts = 0;
+    std::chrono::steady_clock::time_point m_closeRequestedAt{};
+    std::chrono::steady_clock::time_point m_closeDeadline{};
+    // 仅测试 trace/单飞断言用；不改变关闭语义。
+    bool m_closeAttemptInFlight = false;
+    // 阶段化停止状态（仅关闭控制器使用）。
+    int m_stopPhase = 0;
+    std::size_t m_stopReportIndex = 0;
+    std::vector<QString> m_stopReportIds;
+    std::size_t m_stopModuleIndex = 0;
+    bool m_stopModulesBusy = false;
+    QJsonObject m_stopCurrentDescriptor;
+    std::size_t m_stopViewIndex = 0;
     bool m_isReady = false;
     // 测试侧模态自动应答状态；未武装时产品弹窗照常阻塞真实 UI。
     QTimer* m_modalWatchdog = nullptr;

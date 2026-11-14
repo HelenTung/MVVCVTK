@@ -7,6 +7,10 @@
 namespace Manual {
 class TestWindow;
 
+// 导出台词的三态结果：只有完成回调真实返回 Cancelled 才是 Cancelled；
+// 由关闭请求归属的取消可交关闭控制器决定最终退出，其他失败仍必须非零退出。
+enum class BenchOutcome { Succeeded, Failed, Cancelled };
+
 // 依次执行全局自动、固定 ISO、ISO+灰度范围三条路径，每条重复 repeats 次；
 // modes 为 all/auto/iso/range，用于大数据的单路径测量。
 // 输出 SURFACE_BENCH 行与输出目录下的 surface-bench.log。
@@ -41,10 +45,11 @@ bool RunSurfaceInteractBench(TestWindow& window, const QString& outputDir, int m
 
 // 跑一次全局自动表面测定，导出 surface-export.csv（逐点）与 surface-fixture.ply（全网格），
 // 作为“优化前后逐位一致”的证据；复用 ExportComparison / ExportNominalMeshFixture 的列与 17 位精度。
-// 返回 false 表示本次测定不可用、导出失败或超时，调用方应给非零退出码。
-bool RunSurfaceExport(TestWindow& window, const QString& outputDir);
-// 方案 B：同样的列/顺序/17 位精度，流式 SHA-256，不落大文件；返回 false 表示失败。
-bool RunSurfaceExportHash(TestWindow& window, const QString& outputDir);
+// 返回 Failed 表示本次测定不可用、导出失败或超时，调用方应给非零退出码；
+// Cancelled 仅来自导出完成回调的真实取消终态，调用方按关闭归属处理。
+BenchOutcome RunSurfaceExport(TestWindow& window, const QString& outputDir);
+// 方案 B：同样的列/顺序/17 位精度，流式 SHA-256，不落大文件；返回三态同上。
+BenchOutcome RunSurfaceExportHash(TestWindow& window, const QString& outputDir);
 // 显示空间索引全量哈希（order/inverse 逐项），用于 P1 新旧实现等价性验收。
 bool RunSurfaceOrderHash(TestWindow& window, const QString& outputDir);
 }

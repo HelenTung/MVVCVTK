@@ -14,6 +14,7 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkWeakPointer.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -154,6 +155,21 @@ HostSessionConfig GetSessionConfig()
     HostSessionConfig config;
     config.renderViews.push_back(std::move(view));
     return config;
+}
+
+// 提供 sendOwnerTask 的会话走异步关闭契约：首次 Stop 只提交取消并返回
+// StopPending，需由 owner 侧按节奏泵送。测试用有界循环模拟宿主节奏，
+// 只把“泵送到真正 Stopped”作为成功，不降低任何既有断言。
+bool PumpPendingStopsUntil(const std::size_t expectedCount)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (VtkAppHostSession::GetPendingStopCount() > expectedCount
+        && std::chrono::steady_clock::now() < deadline) {
+        (void)VtkAppHostSession::SendPendingStops();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return VtkAppHostSession::GetPendingStopCount() == expectedCount;
 }
 
 HostCoreServices GetCoreServices()
@@ -492,11 +508,13 @@ int GetLifecycleFailCount()
         ownerTasks.clear();
         ownerTask();
     }
+    // 异步关闭契约下 owner 任务的首次 Stop 可能仍是 StopPending；按宿主节奏泵送。
+    const bool isDeferredReleased = PumpPendingStopsUntil(0);
     failureCount += GetCaseResult(
         isDeferredBuilt
             && isDeferredQueued
             && !deferredInteractor
-            && VtkAppHostSession::GetPendingStopCount() == 0,
+            && isDeferredReleased,
         "Wrong-thread destruction delegates final Stop to the Qt owner executor") ? 0 : 1;
 
     const auto staleInitialCount =
@@ -524,7 +542,7 @@ int GetLifecycleFailCount()
         && VtkAppHostSession::GetPendingStopCount()
             == staleInitialCount + 1;
     const bool isStalePumped =
-        VtkAppHostSession::SendPendingStops();
+        PumpPendingStopsUntil(staleInitialCount);
     auto liveSession = std::make_unique<VtkAppHostSession>(
         GetSessionConfig());
     const bool isLiveBuilt = liveSession->BuildSession();
@@ -585,7 +603,7 @@ int GetLifecycleFailCount()
             && VtkAppHostSession::GetPendingStopCount()
                 == initialCount + 1;
         const bool isReleased =
-            VtkAppHostSession::SendPendingStops();
+            PumpPendingStopsUntil(initialCount);
         return isRetained
             && isReleased
             && !interactor
@@ -642,7 +660,7 @@ int GetLifecycleFailCount()
             == pendingBaseCount + 1;
     reaperFeature->isDetachFailing = false;
     const bool isRetryReleased =
-        VtkAppHostSession::SendPendingStops();
+        PumpPendingStopsUntil(pendingBaseCount);
     failureCount += GetCaseResult(
         isRetryBuilt
             && isRetryQueued
