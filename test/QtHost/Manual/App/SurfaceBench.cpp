@@ -966,7 +966,12 @@ BenchOutcome RunSurfaceExportHash(TestWindow& window, const QString& outputDir)
             std::cout << "SURFACE_EXPORT_HASH cancelled by close (callback unsettled)" << '\n';
             return BenchOutcome::Cancelled;
         }
+        // I08 post 归因：导出收尾的 owner 泵若被单个事件长时间占用，打印其耗时；默认不开。
+        const qint64 pumpStart = clock.elapsed();
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        const qint64 pumpMs = clock.elapsed() - pumpStart;
+        if (pumpMs > 100 && qEnvironmentVariableIsSet("MVVCVTK_I08_POST_TRACE"))
+            std::cout << "I08_POST_CHAIN_PUMP ms=" << pumpMs << " elapsedMs=" << clock.elapsed() << '\n';
         QThread::msleep(2);
         if (clock.elapsed() >= nextReport) {
             std::cout << "SURFACE_EXPORT_HASH_PROGRESS elapsedMs=" << clock.elapsed() << '\n';

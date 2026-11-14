@@ -302,6 +302,12 @@ private:
     bool m_enabled = false;
     std::chrono::steady_clock::time_point m_start{};
 };
+// I08 关闭后(post)长停顿归因：仅测试宿主读取，默认未设置时零输出、零产品路径变化。
+bool IsI08PostTraceEnabled()
+{
+    static const bool enabled = qEnvironmentVariableIsSet("MVVCVTK_I08_POST_TRACE");
+    return enabled;
+}
 // 原型 dock 标题栏的浮动/关闭图形；原生按钮图标在深色主题下不可见，这里自绘浅色描边。
 QIcon DockButtonIcon(bool close)
 {
@@ -4376,6 +4382,9 @@ void TestWindow::SampleResponse()
     if(business&&m_businessResponseDelays.size()<200000)m_businessResponseDelays.push_back(delay);
     if(delay>100)++m_over100Ms;if(delay>1000)++m_over1000Ms;
     if(delay>100){
+        if(IsI08PostTraceEnabled())
+            std::cout<<"I08_POST_STALL delayMs="<<delay<<" elapsedMs="<<now<<" step="<<m_responseStep.toStdString()
+                <<" phase="<<m_longestPhase.toStdString()<<'\n';
         if(m_responseStalls.size()==256){m_responseStalls.removeFirst();++m_droppedStalls;}
         m_responseStalls.append(QJsonObject{{"step",m_responseStep},{"operationId",m_responseOperation},{"elapsedMs",static_cast<double>(now)},
             {"delayMs",static_cast<double>(delay)},{"duringStartup",!business},{"longestSynchronousPhase",m_longestPhase},{"synchronousMs",m_longestSpanNs/1000000.}});
@@ -4385,6 +4394,10 @@ void TestWindow::SampleResponse()
 void TestWindow::SetSynchronousSpan(const QString& phase,qint64 durationNs)
 {
     if(!m_responseClock.isValid())return;
+    // I08 post 归因：长同步段（绘制/刷新/观察/渲染）打印到 stdout；默认不开。
+    if(durationNs>100000000&&IsI08PostTraceEnabled())
+        std::cout<<"I08_POST_SPAN phase="<<phase.toStdString()<<" ms="<<(durationNs/1000000.0)
+            <<" elapsedMs="<<m_responseClock.elapsed()<<" step="<<m_responseStep.toStdString()<<'\n';
     if(durationNs>m_longestSpanNs){m_longestSpanNs=durationNs;m_longestPhase=phase;}
     if(durationNs>100000000){
         if(m_synchronousSpans.size()==256){m_synchronousSpans.removeFirst();++m_droppedStalls;}
@@ -8333,6 +8346,7 @@ void TestWindow::ArmCloseRetry()
 void TestWindow::OnCloseRetryTick()
 {
     if (!m_closeRequested || m_closeSettled || m_closeTimedOut) return;
+    QElapsedTimer tickClock;tickClock.start();
     if (I08TestFlag("MVVCVTK_I08_CLOSE_TRACE"))
         std::cout << "I08_CLOSE_TICK t_ms=" << I08ElapsedMs(m_closeRequestedAt)
                   << " inFlight=" << (m_closeAttemptInFlight ? 1 : 0) << '\n';
@@ -8342,6 +8356,10 @@ void TestWindow::OnCloseRetryTick()
     AttemptClose();
     if (m_closeSettled) { close(); return; }
     if (!m_closeTimedOut) ArmCloseRetry();
+    // I08 post 归因：单次关闭 tick 自身耗时；默认不开，零产品路径变化。
+    if (tickClock.elapsed() > 100 && IsI08PostTraceEnabled())
+        std::cout << "I08_POST_CLOSE_TICK ms=" << tickClock.elapsed()
+                  << " t_ms=" << I08ElapsedMs(m_closeRequestedAt) << '\n';
 }
 void TestWindow::HandleCloseTimeout()
 {
