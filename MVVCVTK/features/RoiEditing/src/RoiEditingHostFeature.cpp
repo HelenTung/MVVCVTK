@@ -1258,6 +1258,20 @@ public:
     {
         SettleCommitCompletion(GetAsyncCancelledResult());
     }
+    // Remove the commit record without delivering it. Callers finish their
+    // internal state decision first and deliver only afterwards, so a reentrant
+    // callback owns the resulting draft/serial/records.
+    std::optional<CompletionRecord> SealCommitCompletion() noexcept
+    {
+        auto record = std::move(m_commitCompletion);
+        m_commitCompletion.reset();
+        return record;
+    }
+    static void SettleSealedCommitCompletion(
+        std::optional<CompletionRecord>& record) noexcept
+    {
+        if (record) InvokeCompletion(record->callback, GetAsyncCancelledResult());
+    }
     void CancelOperationCompletion() noexcept
     {
         RoiOperationResult result;
@@ -2751,9 +2765,15 @@ bool RoiEditingHostFeature::DetachHost()
     // succeeds or fails, accepted async records terminate exactly once here.
     // Set the detaching gate first so a reentrant callback cannot start work.
     state.m_isDetaching=true;
-    state.CancelAsyncCompletions();
+    // Logical teardown first: records are sealed, the draft is cleared while
+    // the detaching gate rejects reentry, and only then Cancelled is delivered.
+    // Resource teardown/retries follow; a failed StopWork still terminated the
+    // accepted records exactly once.
+    auto sealed=state.SealAsyncCompletions();
     state.m_capMailbox->active=false;state.m_capMailbox->pending.clear();
-    if(!state.ClearDraft())return false;
+    const bool cleared=state.ClearDraft();
+    state.SettleSealedCompletions(sealed);
+    if(!cleared)return false;
     state.m_displayQueue.clear();
     // false 表示仍挂载且停止接纳请求；保留端口供后续 tick/Detach/Stop 重试。
     if(!state.StopWork())return false;
@@ -2784,7 +2804,15 @@ bool RoiEditingHostFeature::OnHostTick()
         }
     }
     if(state.m_isDetaching)return state.StopWork();
-    if(!state.GetDraftCurrent()){state.m_state.error=RoiError::SourceMismatch;state.CancelAsyncCompletions();if(!state.ClearDraft())return false;}
+    if(!state.GetDraftCurrent()){
+        // Source mismatch seals the accepted records, clears the draft, and
+        // only then delivers Cancelled; a reentrant Begin keeps its new draft.
+        auto sealed=state.SealAsyncCompletions();
+        state.m_state.error=RoiError::SourceMismatch;
+        const bool cleared=state.ClearDraft();
+        state.SettleSealedCompletions(sealed);
+        if(!cleared)return false;
+    }
     state.PollOperation();
     state.SetCommittedCurrent();
     // Deliver accepted async completions after the engine has reached a
@@ -2857,10 +2885,15 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             }
             break;
         case RoiEditingAction::CancelSave:
+        {
             // A user-cancelled save must not publish a previously accepted
-            // deferred commit; the operation preview stays intact.
-            state.CancelCommitCompletion();
-            state.m_state.isSaving=false;result.error=RoiError::None;break;
+            // deferred commit; the operation preview stays intact. The save
+            // state changes before the record callback runs.
+            auto sealedCommit=state.SealCommitCompletion();
+            state.m_state.isSaving=false;
+            state.SettleSealedCommitCompletion(sealedCommit);
+            result.error=RoiError::None;break;
+        }
         case RoiEditingAction::Commit:
             result.error=state.ApplyCommitRequest(request);
             if(result.error==RoiError::None){
@@ -2890,11 +2923,20 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             if (!state.m_state.hasDraft || state.m_state.isComputing || state.m_state.operation.error!=RoiError::None) {result.error=RoiError::InvalidRequest;break;}
             state.ApplyCandidate();result.error=RoiError::None;break;
         case RoiEditingAction::CancelOperation:
+        {
             if (!state.m_state.hasDraft || !state.m_operation || state.m_operationApplied) {result.error=RoiError::InvalidRequest;break;}
-            state.CancelAsyncCompletions();
+            // Seal first, finish the cancellation/restored edit state, then
+            // deliver Cancelled. A reentrant new operation owns its pending
+            // work and record after this returns.
+            auto sealed=state.SealAsyncCompletions();
             ++state.m_serial;if (state.m_cancel) state.m_cancel->store(true);state.m_pending.reset();state.m_operation.reset();
             state.m_operationCandidate.reset();state.m_operationReaders.reset();
-            state.m_state.isComputing=false;state.m_state.isSaving=false;state.m_state.operation={};result.error=state.SetEditState(state.m_operationOrigin);break;
+            state.m_state.isComputing=false;state.m_state.isSaving=false;state.m_state.operation={};
+            try {result.error=state.SetEditState(state.m_operationOrigin);}
+            catch (...) {result.error=RoiError::Unavailable;}
+            state.SettleSealedCompletions(sealed);
+            break;
+        }
         case RoiEditingAction::Undo:
             if(state.m_controlDragActive)state.CancelControlGesture(true);
             if (!state.m_state.hasDraft || state.m_state.isComputing || state.m_history.size()<2) {result.error=RoiError::InvalidRequest;break;}
@@ -2906,9 +2948,14 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             result.error=state.SetEditState(state.m_redo.back());if(result.error==RoiError::None){state.m_history.push_back(state.m_redo.back());state.m_redo.pop_back();}
             state.m_state.undoCount=state.m_history.size()-1;state.m_state.redoCount=state.m_redo.size();break;
         case RoiEditingAction::Cancel:
-            state.CancelAsyncCompletions();
+        {
+            // Clear the draft before delivery: a reentrant Begin from the
+            // Cancelled callback creates the draft that must survive the return.
+            auto sealed=state.SealAsyncCompletions();
             result.error=state.ClearDraft() ? RoiError::None:RoiError::Unavailable;
+            state.SettleSealedCompletions(sealed);
             break;
+        }
         case RoiEditingAction::SetVisible:
             {
                 if(state.m_controlDragActive)state.CancelControlGesture(true);

@@ -95,6 +95,14 @@ void PumpEditor(RoiEditingHostFeature& editor,const std::function<bool()>& done)
     while(!done() && std::chrono::steady_clock::now()<deadline){(void)TickEditor(editor);std::this_thread::yield();}
     Require(done(),"editor work did not converge on owner ticks");
 }
+// 等待旧 worker 离开 PrepareRoiOperation，使外层请求不因在途资源而误拒绝；
+// 记录仍保持未结算，直到下一轮 owner tick。
+void WaitPrepared(const std::shared_ptr<std::atomic<int>>& prepared)
+{
+    const auto deadline=std::chrono::steady_clock::now()+TaskInterleaving::synchronizationTimeout;
+    while(prepared->load()==0 && std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+    Require(prepared->load()!=0,"operation worker did not finish its prepare work");
+}
 DataRevisionRef SetScopedImage(TestDataPort& data,vtkImageData* image,const DataEntityId& scope)
 {
     VtkDataBridge bridge;const DataRevisionRef source{data.CreateDataEntityId(),1};
@@ -718,7 +726,9 @@ void TestWorkerDestruction(bool throwOnWork,bool active=false)
 }
 class GatedOperationPort final : public TestDataPort {
 public:
-    explicit GatedOperationPort(std::shared_ptr<TaskInterleaving::Gate> value):gate(std::move(value)){}
+    explicit GatedOperationPort(std::shared_ptr<TaskInterleaving::Gate> value,
+        std::shared_ptr<std::atomic<int>> prepared=nullptr)
+        :gate(std::move(value)),prepareCount(std::move(prepared)){}
     RoiOperationResult GetRoiOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
     {
         gate->Hold();
@@ -728,9 +738,13 @@ public:
         const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
     {
         gate->Hold();
-        return TestDataPort::PrepareRoiOperation(graph,request);
+        auto result=TestDataPort::PrepareRoiOperation(graph,request);
+        // 测试专用信号：worker 已离开数据源，后续外层调用可与旧任务无竞争。
+        if(prepareCount)prepareCount->fetch_add(1);
+        return result;
     }
     std::shared_ptr<TaskInterleaving::Gate> gate;
+    std::shared_ptr<std::atomic<int>> prepareCount;
 };
 
 void TestOwnerOperationWait(bool detach)
@@ -2065,6 +2079,8 @@ void TestPreparedRoiCandidateContract()
 // the Host input route admits a deferred commit while computing.
 struct AsyncEditorFixture final {
     std::shared_ptr<TaskInterleaving::Gate> gate=std::make_shared<TaskInterleaving::Gate>();
+    // 声明顺序保证构造 data 前信号已就绪。
+    std::shared_ptr<std::atomic<int>> prepared=std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<GatedOperationPort> data;
     std::shared_ptr<Views> views=std::make_shared<Views>();
     std::shared_ptr<View> main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
@@ -2072,7 +2088,7 @@ struct AsyncEditorFixture final {
     std::shared_ptr<RoiEditingHostFeature> editor;
     DataRevisionRef source;
     AsyncEditorFixture()
-        :data(std::make_shared<GatedOperationPort>(gate))
+        :data(std::make_shared<GatedOperationPort>(gate,prepared))
     {
         gate->Arm();
         vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
@@ -2310,6 +2326,116 @@ void TestAsyncCompletionContract()
             && f.data->GetDataGraph().commitId==before,
             "commit cancellation reentry was overwritten or published by the outer replacement");
         Require(DetachEditor(*f.editor),"commit-reentry detach failed");
+    }
+
+    // Caller ordering: Cancel seals the records, finishes ClearDraft, and only
+    // then delivers Cancelled. A reentrant Begin plus its new operation must
+    // survive the outer Cancel unchanged. The old worker is allowed to leave
+    // its prepare work first so the reentrant requests are not busy-rejected.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-order draft failed");
+        int firstCallbacks=0,newCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,newError=RoiError::Unavailable;
+        bool reentered=false,newAdmitted=false;
+        auto next=f.GetDraft();next.metadata.name="cancel-order reentrant";
+        // 可辨识的重入草稿：平移改为 (1,1,1)，仍在体域内。
+        next.definition.nodes.front().primitive.localToSource={1,0,0,1,0,1,0,1,0,0,1,1,0,0,0,1};
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    reentered=f.editor->SendRequest({RoiEditingAction::Begin,next}).error==RoiError::None;
+                    if(reentered)
+                        newAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                            [&](RoiOperationResult nextResult){++newCallbacks;newError=nextResult.error;})
+                            .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-order first admission failed");
+        Require(f.gate->WaitEntered(),"cancel-order worker did not enter");
+        f.gate->Release();
+        WaitPrepared(f.prepared);
+        Require(f.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,
+            "cancel-order Cancel failed");
+        const auto afterCancel=f.editor->GetState();
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled,
+            "cancel-order first record was not settled exactly once as Cancelled");
+        Require(reentered,"cancel-order reentrant Begin was rejected");
+        Require(newAdmitted,"cancel-order reentrant operation admission failed");
+        Require(afterCancel.hasDraft && afterCancel.draft
+            && afterCancel.draft->nodes.front().primitive.localToSource[3]==1.0
+            && afterCancel.draft->nodes.front().primitive.localToSource[7]==1.0,
+            "cancel-order reentrant draft did not survive the outer Cancel");
+        Require(newCallbacks==0,"cancel-order reentrant record was settled before its work finished");
+        PumpEditor(*f.editor,[&]{return newCallbacks!=0;});
+        Require(newCallbacks==1 && newError==RoiError::None && f.editor->GetState().hasDraft,
+            "reentrant operation was cancelled or lost by the outer Cancel");
+        Require(DetachEditor(*f.editor),"cancel-order detach failed");
+    }
+
+    // CancelOperation restores the edit state and clears the pending operation
+    // before delivery; a newer operation started from the Cancelled callback
+    // keeps its record and completes normally.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-op-order draft failed");
+        int firstCallbacks=0,newCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,newError=RoiError::Unavailable;
+        bool newAdmitted=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    newAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                        [&](RoiOperationResult nextResult){++newCallbacks;newError=nextResult.error;})
+                        .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-op-order first admission failed");
+        Require(f.gate->WaitEntered(),"cancel-op-order worker did not enter");
+        f.gate->Release();
+        WaitPrepared(f.prepared);
+        Require(f.editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None,
+            "cancel-op-order CancelOperation failed");
+        const auto afterCancel=f.editor->GetState();
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled && newAdmitted
+            && afterCancel.hasDraft && newCallbacks==0,
+            "CancelOperation cleared the reentrant record or settled after the restored state");
+        PumpEditor(*f.editor,[&]{return newCallbacks!=0;});
+        Require(newCallbacks==1 && newError==RoiError::None && f.editor->GetState().hasDraft,
+            "reentrant operation after CancelOperation did not complete");
+        Require(DetachEditor(*f.editor),"cancel-op-order detach failed");
+    }
+
+    // Source-mismatch tick: records sealed and the draft cleared before
+    // delivery. A reentrant Begin on the new revision and its operation must
+    // survive the rest of the tick.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"mismatch-order draft failed");
+        int firstCallbacks=0,newCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,newError=RoiError::Unavailable;
+        bool reentered=false,newAdmitted=false;
+        RoiRequest next;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    reentered=f.editor->SendRequest({RoiEditingAction::Begin,next}).error==RoiError::None;
+                    if(reentered)
+                        newAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                            [&](RoiOperationResult nextResult){++newCallbacks;newError=nextResult.error;})
+                            .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"mismatch-order first admission failed");
+        Require(f.gate->WaitEntered(),"mismatch-order worker did not enter");
+        f.gate->Release();
+        WaitPrepared(f.prepared);
+        vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+        std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+        const auto nextSource=f.data->SetPrimaryImage(image)->data->self;
+        next=f.GetDraft();next.definition.source=nextSource;next.metadata.name="mismatch reentrant";
+        f.main->source=nextSource;
+        Require(TickEditor(*f.editor),"mismatch-order tick failed");
+        const auto afterTick=f.editor->GetState();
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled && reentered && newAdmitted
+            && afterTick.hasDraft && afterTick.draft
+            && afterTick.draft->source==nextSource && newCallbacks==0,
+            "source-mismatch tick delivered before clearing or dropped the reentrant state");
+        PumpEditor(*f.editor,[&]{return newCallbacks!=0;});
+        Require(newCallbacks==1 && newError==RoiError::None && f.editor->GetState().hasDraft,
+            "reentrant operation after the source-mismatch tick did not complete");
+        Require(DetachEditor(*f.editor),"mismatch-order detach failed");
     }
 
     // CancelSave terminates an already accepted deferred commit as Cancelled
