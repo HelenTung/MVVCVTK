@@ -2007,8 +2007,8 @@ HostInternal::RenderResult VtkAppHostSession::Impl::SendRender(
     isFrameExecuting = true;
     isRendering = true;
     try {
-        // The internal request owns the host policy rate; the deprecated public
-        // field is not forwarded into the internal path.
+        // Phase 1 keeps the caller rate observable; internal callers may use the
+        // 30.0 default owned by HostInternal::RenderRequest.
         HostRenderRequest internalRequest;
         internalRequest.viewIds = request.viewIds;
         internalRequest.desiredUpdateRate = request.desiredUpdateRate;
