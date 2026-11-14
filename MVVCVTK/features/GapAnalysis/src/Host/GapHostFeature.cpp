@@ -11,7 +11,6 @@
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Services/GapAnalysisService.h"
 
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -132,12 +131,10 @@ public:
         }catch(...){return {};}
         return {};
     }
-    std::vector<FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetPublicOperationStates() const;
     std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
     {
-        std::vector<HostInternal::FeatureOperationState> result;
-        for (const auto& state : GetPublicOperationStates()) result.push_back(HostInternal::ToInternal(state));
-        return result;
+        return GetPublicOperationStates();
     }
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
@@ -205,7 +202,7 @@ private:
     GapHostState m_state;
     std::map<DataRevisionRef,GapDisplayParams> m_resultDisplays;
     std::optional<GapDisplayParams> m_inheritedDisplay;
-    FeatureOperationState m_operation;
+    HostInternal::FeatureOperationState m_operation;
     std::string m_requestParameters;
     bool m_hasScenePending = false;
     std::thread::id m_ownerThread;
@@ -853,7 +850,7 @@ GapHostState GapHostFeature::Impl::GetState() const
     return state;
 }
 
-std::vector<FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
+std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetOwnerThread() || !m_service
         || m_operation.operation.requestId == 0) return {};
@@ -914,7 +911,7 @@ bool GapHostFeature::Impl::StartView(
     m_operation = {};
     m_operation.operation = { std::string(featureId), m_host->GetAttachmentId(), m_activeRequestId };
     m_operation.inputs = std::move(candidate->inputs);
-    m_operation.status = FeatureRunStatus::Preparing;
+    m_operation.status = HostInternal::FeatureRunStatus::Preparing;
     m_operation.stateRevision = m_service->GetExecutionState().stateRevision + 1;
     m_isRequestPending = true;
     m_isExitPending = false;
@@ -996,7 +993,7 @@ bool GapHostFeature::Impl::ExitView()
         SetFailedResult(
             GapResultStatus::Failed,
             "Gap analysis was cancelled before publication.");
-        m_operation.status = FeatureRunStatus::Cancelled;
+        m_operation.status = HostInternal::FeatureRunStatus::Cancelled;
         ++m_operation.stateRevision;
     }
     const bool isDeltaSent = SendSceneDelta(
@@ -1209,7 +1206,7 @@ bool GapHostFeature::Impl::SetCompletedResult(
     state.statisticsData = statisticsRef;
     state.resultSet = resultRef;
     m_state = state;
-    m_operation.status = FeatureRunStatus::Succeeded;
+    m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
     m_operation.progress = 1.0;
     m_operation.stateRevision = m_service->GetExecutionState().stateRevision + 2;
     m_operation.outputs = { labelRef, voidRef, meshRef, statisticsRef, resultRef,parentLabels,parentVoids,parentRecord };
@@ -1344,8 +1341,8 @@ void GapHostFeature::Impl::SetFailedResult(
 {
     if (!m_isRequestPending) return;
     const auto execution = m_service->GetExecutionState();
-    m_operation.status = execution.status == FeatureRunStatus::Cancelled
-        ? FeatureRunStatus::Cancelled : FeatureRunStatus::Failed;
+    m_operation.status = execution.status == HostInternal::FeatureRunStatus::Cancelled
+        ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed;
     m_operation.stateRevision = execution.stateRevision + 2;
     m_operation.outputs.clear();
     m_state.analysisState = status == GapResultStatus::SourceChanged
@@ -1522,11 +1519,6 @@ GapAdmission GapHostFeature::SendRequest(
 GapHostState GapHostFeature::GetState() const
 {
     return m_impl ? m_impl->GetState() : GapHostState{};
-}
-
-std::vector<FeatureOperationState> GapHostFeature::GetOperationStates() const
-{
-    return m_impl ? m_impl->GetPublicOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 std::optional<GapDisplayParams> GapHostFeature::GetDisplay(const DataRevisionRef& result) const {

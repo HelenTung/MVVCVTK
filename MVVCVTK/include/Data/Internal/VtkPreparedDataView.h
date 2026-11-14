@@ -6,9 +6,8 @@
 #include <memory>
 #include <string>
 
-// Source-only prepared view. B2b makes this the internal truth; the public
-// VtkPreparedDataView remains a Phase 1 boundary projection with the same
-// public signature until B4.
+// Source-only prepared view. B4 removes the public projection; features build
+// and publish this internal type only.
 namespace DataInternal {
 
 struct VtkPreparedDataView final {
@@ -27,37 +26,6 @@ struct VtkPreparedDataView final {
     PreparedResource resourceUse;
 };
 
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable:4996)
-#endif
-inline std::shared_ptr<const ::VtkPreparedDataView> ToPublic(
-    const std::shared_ptr<const VtkPreparedDataView>& view)
-{
-    if (!view) return {};
-    auto result = std::make_shared<::VtkPreparedDataView>();
-    result->payload = view->payload;
-    result->image = view->image;
-    result->mesh = view->mesh;
-    result->resourceUse = ToPublic(view->resourceUse);
-    return result;
-}
-
-inline std::shared_ptr<const VtkPreparedDataView> ToInternal(
-    const std::shared_ptr<const ::VtkPreparedDataView>& view)
-{
-    if (!view) return {};
-    auto result = std::make_shared<VtkPreparedDataView>();
-    result->payload = view->payload;
-    result->image = view->image;
-    result->mesh = view->mesh;
-    result->resourceUse = ToInternal(view->resourceUse);
-    return result;
-}
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-
 } // namespace DataInternal
 
 namespace FeatureInternal {
@@ -65,9 +33,13 @@ namespace FeatureInternal {
 class PreparedDataViewPort {
 public:
     virtual ~PreparedDataViewPort() = default;
+    // 仅 owner thread；注册后视图可直接用于该修订的显示读取。
     virtual std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
         const DataRevisionRef& revision,
         std::shared_ptr<const DataInternal::VtkPreparedDataView> view) = 0;
+    // 输出正式提交前绑定预备资源；对应实体提交成功后由数据管理器消耗。
+    virtual bool AttachPreparedResource(const DataEntityId& outputEntity,
+        DataInternal::PreparedResource resource) = 0;
 };
 
 PreparedDataViewPort* GetPreparedDataViewPort(TrustedDataWritePort& port);

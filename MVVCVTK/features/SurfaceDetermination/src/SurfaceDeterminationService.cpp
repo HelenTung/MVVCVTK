@@ -144,10 +144,10 @@ bool SurfaceDeterminationService::StopRequest(
     return didStop;
 }
 
-FeatureOperationState SurfaceDeterminationService::GetExecutionState(const std::uint64_t requestId) const
+HostInternal::FeatureOperationState SurfaceDeterminationService::GetExecutionState(const std::uint64_t requestId) const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
-    FeatureOperationState state;
+    HostInternal::FeatureOperationState state;
     state.operation.requestId = requestId;
     state.stateRevision = m_executionRevision;
     if (m_progressRequestId.load() == requestId)
@@ -155,17 +155,17 @@ FeatureOperationState SurfaceDeterminationService::GetExecutionState(const std::
     const auto complete = std::find_if(m_complete.begin(), m_complete.end(),
         [requestId](const auto& value) { return value.requestId == requestId; });
     if (complete != m_complete.end()) {
-        state.status = complete->result.status == SurfaceResultStatus::Succeeded ? FeatureRunStatus::Ready
-            : complete->result.status == SurfaceResultStatus::Cancelled ? FeatureRunStatus::Cancelled
-            : FeatureRunStatus::Failed;
+        state.status = complete->result.status == SurfaceResultStatus::Succeeded ? HostInternal::FeatureRunStatus::Ready
+            : complete->result.status == SurfaceResultStatus::Cancelled ? HostInternal::FeatureRunStatus::Cancelled
+            : HostInternal::FeatureRunStatus::Failed;
     }
     else if (m_activeRequestId == requestId) {
         state.status = m_activeCancel && m_activeCancel->load()
-            ? FeatureRunStatus::Stopping : FeatureRunStatus::Running;
+            ? HostInternal::FeatureRunStatus::Stopping : HostInternal::FeatureRunStatus::Running;
     }
     else {
         for (const auto& job : m_pendingJobs) if (job.requestId == requestId)
-            state.status = job.isCancelled->load() ? FeatureRunStatus::Stopping : FeatureRunStatus::Preparing;
+            state.status = job.isCancelled->load() ? HostInternal::FeatureRunStatus::Stopping : HostInternal::FeatureRunStatus::Preparing;
     }
     return state;
 }

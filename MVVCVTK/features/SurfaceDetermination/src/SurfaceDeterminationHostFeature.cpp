@@ -13,6 +13,7 @@
 #include "SurfaceGenerationStore.h"
 #include "SurfaceContracts.h"
 #include "SurfaceGeometryStorage.h"
+
 #include "MeshVtkStorage.h"
 #include "SurfaceOverlayStrategy.h"
 
@@ -60,7 +61,7 @@ std::atomic<std::uint64_t> g_surfaceOrdinalNext{1};
 constexpr std::size_t objectJobLimit = 2;
 static_assert(std::is_nothrow_move_constructible_v<SurfaceDeterminationResult>);
 static_assert(std::is_nothrow_move_assignable_v<SurfaceDeterminationResult>);
-static_assert(std::is_nothrow_move_assignable_v<FeatureOperationState>);
+static_assert(std::is_nothrow_move_assignable_v<HostInternal::FeatureOperationState>);
 
 bool GetTargetsUsed(const HostViewTargets& targets)
 {
@@ -202,12 +203,10 @@ public:
     SurfaceDeterminationState GetState() const;
     SurfacePointDiagnostic GetPointDiagnostic(DataRevisionRef revision, std::uint64_t pointIndex) const;
     SurfaceRestoreState GetResultValidity(DataRevisionRef revision) const;
-    std::vector<FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetPublicOperationStates() const;
     std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
     {
-        std::vector<HostInternal::FeatureOperationState> result;
-        for (const auto& state : GetPublicOperationStates()) result.push_back(HostInternal::ToInternal(state));
-        return result;
+        return GetPublicOperationStates();
     }
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
@@ -299,7 +298,7 @@ private:
         bool isSourceChanged = false;
         DataBinding resultBinding;
         std::shared_ptr<std::atomic<bool>> completeActive;
-        FeatureOperationState operation;
+        HostInternal::FeatureOperationState operation;
         SurfaceDeterminationStartParams params;
         bool isSuperseded = false;
         SurfaceAlgorithmInputs inputs;
@@ -387,8 +386,8 @@ private:
     mutable std::mutex m_stateMutex;
     SurfaceDeterminationState m_state;
     SurfaceDeterminationState m_stateBeforeRequest;
-    FeatureOperationState m_lastOperation;
-    FeatureOperationState m_displayOperation;
+    HostInternal::FeatureOperationState m_lastOperation;
+    HostInternal::FeatureOperationState m_displayOperation;
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<TrustedDataPort> m_data;
     FeatureInternal::ResultScopes m_resultScopes;
@@ -414,7 +413,7 @@ private:
     std::shared_ptr<std::atomic<bool>> m_objectActive;
     std::shared_ptr<const SurfaceGenerationSnapshot> m_objectGeneration;
     VtkImageGridSnapshot m_objectSource;
-    FeatureOperationState m_objectOperation;
+    HostInternal::FeatureOperationState m_objectOperation;
     std::uint64_t m_objectIntent=0;
     std::shared_ptr<FeatureInternal::SpatialMeshCache> m_displayData;
     // I-16：历史显示代与按 generation 复用的显示缓存；只改显示，不改 m_store 的 active 绑定。
@@ -736,11 +735,11 @@ SurfaceDeterminationHostFeature::Impl::SendRequest(
         job->object=object;job->source=source;job->views=std::move(views);job->callback=std::move(onComplete);
         job->readers = std::make_shared<const FeatureInternal::InputReads>(std::move(*readers));
         const auto active = job->active;
-        FeatureOperationState operation;
+        HostInternal::FeatureOperationState operation;
         try {
             // 全部可能分配的状态先准备好；线程启动后只做无失败的 owner 接管。
             operation.operation = {std::string(featureId), m_host->GetAttachmentId(), job->id};
-            operation.status = FeatureRunStatus::Running; operation.stateRevision = 1;
+            operation.status = HostInternal::FeatureRunStatus::Running; operation.stateRevision = 1;
             operation.inputs = {{"source-volume", generation->sourceRevision}, {"generation", generation->dataRevision}, {"mesh", generation->meshRevision}};
             job->operation = operation.operation;
             job->result = BuildResult(job->id, SurfaceResultStatus::Failed, SurfaceFailureReason::DisplayFailed,
@@ -876,7 +875,7 @@ SurfaceDeterminationHostFeature::Impl::SendRequest(
                     operationInputs.push_back({"analysis-roi.input-" + std::to_string(index++), ref});
         }
         if(inputs.parent){requestItem->second.operation.inputs.push_back({"measurement-parent",inputs.parent->dataRevision});requestItem->second.operation.inputs.push_back({"measurement-parent.mesh",inputs.parent->meshRevision});}
-        requestItem->second.operation.status = FeatureRunStatus::Preparing;
+        requestItem->second.operation.status = HostInternal::FeatureRunStatus::Preparing;
         requestItem->second.operation.stateRevision = 1;
         m_latestRequestId = requestId;
         SetRequestRunning(
@@ -1385,7 +1384,7 @@ bool SurfaceDeterminationHostFeature::Impl::ClearObjectSelection(
     for(auto item=m_objectBindings.rbegin();item!=m_objectBindings.rend();++item)
         if(item->service&&item->overlay)item->service->RemoveOverlay(item->overlay);
     m_objectGeneration.reset();
-    m_objectOperation.status=status==SurfaceResultStatus::Failed?FeatureRunStatus::Failed:FeatureRunStatus::Cancelled;
+    m_objectOperation.status=status==SurfaceResultStatus::Failed?HostInternal::FeatureRunStatus::Failed:HostInternal::FeatureRunStatus::Cancelled;
     ++m_objectOperation.stateRevision;
     // Host Stop 先关闭普通帧准入，再解绑 Feature；关闭路径只释放本地显示资源。
     // 正常 Clear 仍须提交清除投影，失败则保留原身份供重试。
@@ -1438,7 +1437,7 @@ void SurfaceDeterminationHostFeature::Impl::ContinueObjectSelection()
             const bool applied=GetObjectApplied(*job);
             if(intention!=m_objectIntent){completeLocal(SurfaceResultStatus::Cancelled,SurfaceFailureReason::Cancelled);return;}
             if(!applied){m_objectJob=std::move(job);return;}
-            m_objectOperation.status=FeatureRunStatus::Succeeded;m_objectOperation.progress=1.;++m_objectOperation.stateRevision;
+            m_objectOperation.status=HostInternal::FeatureRunStatus::Succeeded;m_objectOperation.progress=1.;++m_objectOperation.stateRevision;
             job->result.message.swap(job->successMessage);
             completeLocal(SurfaceResultStatus::Succeeded,SurfaceFailureReason::None);
             return;
@@ -1454,7 +1453,7 @@ void SurfaceDeterminationHostFeature::Impl::ContinueObjectSelection()
             m_objectSource = job->source;
             m_objectReaders = job->readers;
             m_objectActive = job->active;
-            m_objectOperation.status = FeatureRunStatus::Preparing;
+            m_objectOperation.status = HostInternal::FeatureRunStatus::Preparing;
             ++m_objectOperation.stateRevision;
             if(BuildBindings(display,job->views,job->source,m_objectBindings,true)) {
                 ApplyLayerVisibility();
@@ -1658,10 +1657,10 @@ bool SurfaceDeterminationHostFeature::Impl::SendDisplayDelta()
     catch (...) { return false; }
 }
 
-std::vector<FeatureOperationState> SurfaceDeterminationHostFeature::Impl::GetPublicOperationStates() const
+std::vector<HostInternal::FeatureOperationState> SurfaceDeterminationHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetIsOwnerThread() || !m_service) return {};
-    std::vector<FeatureOperationState> states;
+    std::vector<HostInternal::FeatureOperationState> states;
     for (const auto& [id, request] : m_requests) {
         auto state = request.operation;
         const auto execution = m_service->GetExecutionState(id);
@@ -2453,7 +2452,7 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
             m_displayOperation = {};
             m_displayOperation.operation = { std::string(featureId), m_host->GetAttachmentId(), GetNextRequestId() };
             m_displayOperation.stateRevision = 1;
-            m_displayOperation.status = FeatureRunStatus::Succeeded;
+            m_displayOperation.status = HostInternal::FeatureRunStatus::Succeeded;
             m_displayOperation.progress = 1.0;
             m_displayOperation.inputs = generation->inputs;
             if (GetDataRevisionRefValid(generation->meshRevision))
@@ -2618,8 +2617,8 @@ void SurfaceDeterminationHostFeature::Impl::SetRequestComplete(SurfaceJobComplet
         callbackResult.failureReason = SurfaceFailureReason::DisplayFailed;
         callbackResult.message = "Surface calculation completed; display has not followed the result.";
     }
-    operation.status = callbackResult.status == SurfaceResultStatus::Succeeded ? FeatureRunStatus::Succeeded
-        : callbackResult.status == SurfaceResultStatus::Cancelled ? FeatureRunStatus::Cancelled : FeatureRunStatus::Failed;
+    operation.status = callbackResult.status == SurfaceResultStatus::Succeeded ? HostInternal::FeatureRunStatus::Succeeded
+        : callbackResult.status == SurfaceResultStatus::Cancelled ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed;
     operation.progress = callbackResult.status == SurfaceResultStatus::Succeeded ? 1.0 : 0.0;
     operation.stateRevision += 2;
     if (m_isAttached && operation.operation.requestId >= m_lastOperation.operation.requestId) m_lastOperation = operation;
@@ -2865,7 +2864,7 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
         m_hasPickBeforeOverride = false;
         m_pickBeforeOverride = false;
         m_displayOperation = request.operation;
-        m_displayOperation.status = FeatureRunStatus::Succeeded;
+        m_displayOperation.status = HostInternal::FeatureRunStatus::Succeeded;
         m_displayOperation.progress = 1.0;
         m_displayOperation.stateRevision += 2;
         for (const auto& output : committed.published) m_displayOperation.outputs.push_back(output->self);
@@ -2912,11 +2911,6 @@ FeatureDataContract SurfaceDeterminationHostFeature::GetDataContract() const
              {"initial-surface", DataFacets::surfaceMesh, false}},
             {{"mesh", DataTypes::surfaceMesh, {DataFacets::surfaceMesh}},
              {"generation", surfaceGenerationType, {surfaceGenerationFacet}}}};
-}
-
-std::vector<FeatureOperationState> SurfaceDeterminationHostFeature::GetOperationStates() const
-{
-    return m_impl ? m_impl->GetPublicOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 SurfaceDeterminationHostFeature::SurfaceDeterminationHostFeature(

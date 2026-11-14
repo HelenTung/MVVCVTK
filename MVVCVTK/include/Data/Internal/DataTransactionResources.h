@@ -5,9 +5,9 @@
 #include <string>
 #include <vector>
 
-// Source-only transaction resource list. B2 moves the commit path to this type;
-// the public DataRevisionDraft::preparedResources field stays as the Phase 1
-// boundary projection until B4.
+// Source-only transaction resource list. B4 removes the public draft field;
+// features attach prepared resources through FeatureInternal::PreparedDataViewPort
+// and the data manager hands them to the graph commit per output entity.
 namespace DataInternal {
 
 struct PreparedResource final {
@@ -19,15 +19,5 @@ struct PreparedResource final {
 struct TransactionResources final {
     std::vector<PreparedResource> preparedResources;
 };
-
-inline PreparedResource ToInternal(const ::DataPreparedResource& resource)
-{
-    return { resource.lease, resource.owner, resource.kind };
-}
-
-inline ::DataPreparedResource ToPublic(const PreparedResource& resource)
-{
-    return { resource.lease, resource.owner, resource.kind };
-}
 
 } // namespace DataInternal

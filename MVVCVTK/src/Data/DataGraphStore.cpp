@@ -731,7 +731,8 @@ bool DataGraphStore::SetDataType(DataTypeDescriptor descriptor)
 
 DataCommitResult DataGraphStore::SetDataCommit(
     DataTransaction transaction, void* receiptContext,
-    void (*receiveCommitted)(void*, const DataCommitResult&) noexcept)
+    void (*receiveCommitted)(void*, const DataCommitResult&) noexcept,
+    const std::map<DataEntityId, DataInternal::TransactionResources>* preparedResources)
 {
     if (transaction.outputs.empty() && transaction.bindings.empty()
         && transaction.retireScopes.empty()) {
@@ -801,12 +802,17 @@ DataCommitResult DataGraphStore::SetDataCommit(
             if (output.lifetimeScope && !GetDataEntityIdValid(*output.lifetimeScope)) {
                 return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid lifetime scope.");
             }
-            DataInternal::TransactionResources preparedResources;
-            for (const auto& resource : output.preparedResources) {
-                if (!resource.lease || resource.owner.empty()
-                    || (resource.kind != DataResourceKind::Reader && resource.kind != DataResourceKind::RenderObject))
-                    return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid prepared resource.");
-                preparedResources.preparedResources.push_back(DataInternal::ToInternal(resource));
+            DataInternal::TransactionResources prepared;
+            if (preparedResources) {
+                const auto found = preparedResources->find(output.entityId);
+                if (found != preparedResources->end()) {
+                    for (const auto& resource : found->second.preparedResources) {
+                        if (!resource.lease || resource.owner.empty()
+                            || (resource.kind != DataResourceKind::Reader && resource.kind != DataResourceKind::RenderObject))
+                            return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid prepared resource.");
+                        prepared.preparedResources.push_back(resource);
+                    }
+                }
             }
             drafts.push_back(FrozenDraft{
                 output.entityId,
@@ -816,7 +822,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
                 std::move(payload),
                 std::move(output.provenance),
                 output.lifetimeScope,
-                std::move(resources), std::move(preparedResources), output.lifetimePolicy });
+                std::move(resources), std::move(prepared), output.lifetimePolicy });
         }
     }
     catch (...) {

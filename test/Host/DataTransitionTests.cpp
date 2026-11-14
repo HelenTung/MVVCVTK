@@ -134,7 +134,7 @@ bool GetRealMeshTransitions()
     auto data=std::make_shared<RawVolumeDataManager>();auto image=BuildInput(data);if(!image)return false;
     auto plane=vtkSmartPointer<vtkPlaneSource>::New();plane->SetOrigin(-1,-1,-1);plane->SetPoint1(1,-1,0);plane->SetPoint2(-1,1,1);plane->Update();
     const auto entity=data->CreateDataEntityId();const DataRevisionRef meshRef{entity,1};
-    DataTransaction create;create.outputs.push_back({entity,0,DataTypes::surfaceMesh,{},VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()),{}});
+    DataTransaction create;create.outputs.push_back({entity,0,DataTypes::surfaceMesh,{},DataInternal::VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()),{}});
     if(data->SetDataCommit(std::move(create)).status!=DataCommitStatus::Succeeded)return false;
     auto events=std::make_shared<SharedStateBroadcaster>();auto state=std::make_shared<SharedInteractionState>(events);
     std::vector<AppFactoryResult> views;std::vector<vtkSmartPointer<vtkRenderWindow>> windows;

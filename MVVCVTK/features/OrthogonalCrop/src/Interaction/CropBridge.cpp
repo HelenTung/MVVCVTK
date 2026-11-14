@@ -268,7 +268,7 @@ public:
         CropNodeId nodeId,
         CropCandidateCallback onComplete,CropBuildOptions options={},CropRequestId requestId=0,RoiReadSnapshot roi={});
     bool GetBuildTickNeeded() const;
-    FeatureOperationState GetExecutionState() const;
+    HostInternal::FeatureOperationState GetExecutionState() const;
     bool SendBuildResult();
     bool GetLeaseReady() const;
 
@@ -1590,26 +1590,26 @@ bool CropBridge::Impl::GetBuildTickNeeded() const
         && m_buildTask->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 }
 
-FeatureOperationState CropBridge::Impl::GetExecutionState() const
+HostInternal::FeatureOperationState CropBridge::Impl::GetExecutionState() const
 {
-    FeatureOperationState state;
+    HostInternal::FeatureOperationState state;
     if (!m_buildTask || !m_buildTask->phase) return state;
     state.stateRevision = m_buildTask->phase->load(std::memory_order_acquire);
-    state.status = state.stateRevision == 1 ? FeatureRunStatus::Preparing
-        : state.stateRevision == 2 ? FeatureRunStatus::Running : FeatureRunStatus::Ready;
-    if (state.status == FeatureRunStatus::Ready) {
+    state.status = state.stateRevision == 1 ? HostInternal::FeatureRunStatus::Preparing
+        : state.stateRevision == 2 ? HostInternal::FeatureRunStatus::Running : HostInternal::FeatureRunStatus::Ready;
+    if (state.status == HostInternal::FeatureRunStatus::Ready) {
         try {
-            if (!m_buildTask->result.get().isSucceeded) state.status = FeatureRunStatus::Failed;
+            if (!m_buildTask->result.get().isSucceeded) state.status = HostInternal::FeatureRunStatus::Failed;
         }
-        catch (...) { state.status = FeatureRunStatus::Failed; }
+        catch (...) { state.status = HostInternal::FeatureRunStatus::Failed; }
     }
-    state.progress = state.status == FeatureRunStatus::Ready ? 1.0 : 0.0;
+    state.progress = state.status == HostInternal::FeatureRunStatus::Ready ? 1.0 : 0.0;
     return state;
 }
 
-FeatureOperationState CropBridge::GetExecutionState() const
+HostInternal::FeatureOperationState CropBridge::GetExecutionState() const
 {
-    return m_impl ? m_impl->GetExecutionState() : FeatureOperationState{};
+    return m_impl ? m_impl->GetExecutionState() : HostInternal::FeatureOperationState{};
 }
 
 bool CropBridge::Impl::SendBuildResult()

@@ -3,6 +3,7 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
 #include "Host/HostFrameCoordinator.h"
+#include "Host/Internal/FeatureDataTransition.h"
 #include "Host/Internal/HostFrameTracking.h"
 #include "Host/Types/HostSessionTypes.h"
 #include "Interaction/NavigationBindings.h"
@@ -126,10 +127,10 @@ public:
     // GetIsActive/GetIsOwnerThread on the returned lease.
     std::weak_ptr<const HostInternal::FeatureViewLease> GetViewLease(
         const std::string& viewId) const;
-    FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId,
-        FeatureDataTransitionRequest request);
-    FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
-    FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    HostInternal::FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId,
+        HostInternal::FeatureDataTransitionRequest request);
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
     // 非空 ids 绑定 Feature 的精确活动视图，空 ids 解除绑定。
     bool SetFeatureViews(
         const std::string& featureId,

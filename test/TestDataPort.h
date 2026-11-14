@@ -9,11 +9,13 @@
 #include "Data/VtkDataBridge.h"
 #include "Host/TrustedDataPort.h"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // 仓内 Feature 测试使用真实 DataGraphStore 与 VTK bridge；不再仿造第二套 current/pending 状态机。
 inline DataRevisionRef GetTestDataRef(
@@ -35,7 +37,8 @@ struct TestPreparedRoiOperation final : RoiPreparedPayload {
 
 class TestDataPortBase
     : public TrustedDataPort
-    , public FeatureInternal::DataLifetimePort {
+    , public FeatureInternal::DataLifetimePort
+    , public FeatureInternal::PreparedDataViewPort {
 public:
     RoiReadResult GetRoi(const DataGraphSnapshot& graph,
         const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef) const override
@@ -159,10 +162,23 @@ public:
         return m_store.StartDataChanges();
     }
 
-    std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+        const DataRevisionRef& ref,
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared) override
     {
-        return m_bridge.SetPreparedDataView(ref, std::move(prepared));
+        auto view = m_bridge.SetPreparedDataView(ref, std::move(prepared));
+        if (view && GetDataEntityIdValid(ref.entityId))
+            m_preparedResources[ref.entityId].push_back(view->resourceUse);
+        return view;
+    }
+
+    bool AttachPreparedResource(const DataEntityId& outputEntity,
+        DataInternal::PreparedResource resource) override
+    {
+        if (!GetDataEntityIdValid(outputEntity) || !resource.lease
+            || resource.owner.empty()) return false;
+        m_preparedResources[outputEntity].push_back(std::move(resource));
+        return true;
     }
 
     DataEntityId CreateDataEntityId() override
@@ -181,7 +197,22 @@ public:
             ? +[](void* context, const DataCommitResult& committed) noexcept {
                 static_cast<DataCommitReceipt*>(context)->SetDataCommitted(committed);
             } : nullptr;
-        return m_store.SetDataCommit(std::move(transaction), receipt, receiveCommitted);
+        std::map<DataEntityId, DataInternal::TransactionResources> prepared;
+        std::vector<DataEntityId> outputs;
+        outputs.reserve(transaction.outputs.size());
+        for (const auto& output : transaction.outputs) {
+            outputs.push_back(output.entityId);
+            const auto found = m_preparedResources.find(output.entityId);
+            if (found == m_preparedResources.end()) continue;
+            prepared[output.entityId].preparedResources = found->second;
+        }
+        const auto result = m_store.SetDataCommit(
+            std::move(transaction), receipt, receiveCommitted, &prepared);
+        if (result.status == DataCommitStatus::Succeeded
+            || result.status == DataCommitStatus::SucceededHistorical) {
+            for (const auto& entity : outputs) m_preparedResources.erase(entity);
+        }
+        return result;
     }
 
     DataObserverId AttachDataChange(DataChangeCallback callback) override
@@ -257,6 +288,7 @@ public:
 protected:
     DataGraphStore m_store;
     VtkDataBridge m_bridge;
+    std::map<DataEntityId, std::vector<DataInternal::PreparedResource>> m_preparedResources;
 };
 
 // Real data graph plus the source-only ROI prepare/commit capability. All

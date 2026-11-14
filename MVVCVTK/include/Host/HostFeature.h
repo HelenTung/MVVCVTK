@@ -180,7 +180,6 @@ public:
     // 纯控制/展示 Feature 可以没有数据契约；产生或消费正式数据的 Feature 显式覆盖。
     virtual FeatureDataContract GetDataContract() const { return {}; }
     // 只投影实际执行事实；不得 tick、发布数据、执行回调或修改 VTK。
-    // B2 Phase 1 deprecated; removal in B4.
     virtual bool AttachHost(const HostFeatureContext& context) = 0;
     virtual bool DetachHost() = 0;
     virtual bool OnHostTick() = 0;

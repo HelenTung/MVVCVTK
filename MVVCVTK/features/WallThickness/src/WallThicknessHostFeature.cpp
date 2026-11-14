@@ -7,6 +7,7 @@
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Render/Contracts/OverlayService.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -86,7 +87,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
     HostFeatureContext m_context;
     FeatureInternal::ResultScopes m_resultScopes;
     ThicknessState m_state;
-    FeatureOperationState m_operation, m_displayOperation;
+    HostInternal::FeatureOperationState m_operation, m_displayOperation;
     std::vector<std::pair<DataRevisionRef,ThicknessDisplay>> m_resultDisplays;
     ThicknessDisplayData m_displayData;
     DataRevisionRef m_geometryMesh;
@@ -377,12 +378,12 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
             RemoveDisplay();
         }
     }
-    FeatureOperationState BuildOperation(std::uint64_t id, const ThicknessArchive &archive)
+    HostInternal::FeatureOperationState BuildOperation(std::uint64_t id, const ThicknessArchive &archive)
     {
-        FeatureOperationState operation;
+        HostInternal::FeatureOperationState operation;
         operation.operation = {std::string(featureId), m_context.host->GetAttachmentId(), id};
         operation.stateRevision = 1;
-        operation.status = FeatureRunStatus::Running;
+        operation.status = HostInternal::FeatureRunStatus::Running;
         operation.progress = 0;
         operation.inputs = {{"source-volume", archive.input.source},
                             {"labels", archive.input.labels},
@@ -740,7 +741,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                         m_state.isCurrent = true;
                         m_state.selectedSample.reset();
                         m_displayOperation = BuildOperation(id, result->GetRecord().archive);
-                        m_displayOperation.status = FeatureRunStatus::Succeeded;
+                        m_displayOperation.status = HostInternal::FeatureRunStatus::Succeeded;
                         m_displayOperation.outputs = {activation->resultRevision};
                         m_displayOperation.progress = 1;
                         m_state.isDisplayReady=false;m_state.appliedDisplay.reset();m_state.displayRange.reset();
@@ -868,7 +869,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                         m_state.result = ref;
                         m_state.isCurrent = true;
                         m_state.selectedSample.reset();
-                        m_operation.status = FeatureRunStatus::Succeeded;
+                        m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
                         m_operation.outputs = {ref};
                         m_operation.progress = 1;
                         ++m_operation.stateRevision;
@@ -905,10 +906,10 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                 m_state.status = result.status;
                 m_operation.status = (result.status == ThicknessStatus::Succeeded ||
                                       result.status == ThicknessStatus::NoValidSamples)
-                                         ? FeatureRunStatus::Succeeded
+                                         ? HostInternal::FeatureRunStatus::Succeeded
                                      : result.status == ThicknessStatus::Cancelled
-                                         ? FeatureRunStatus::Cancelled
-                                         : FeatureRunStatus::Failed;
+                                         ? HostInternal::FeatureRunStatus::Cancelled
+                                         : HostInternal::FeatureRunStatus::Failed;
                 ++m_operation.stateRevision;
             }
         }
@@ -977,16 +978,15 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                                      return {};
                                  }()};
     }
-    std::vector<FeatureOperationState> GetOperations() const
+    std::vector<HostInternal::FeatureOperationState> GetOperations() const
     {
-        return m_operation.operation.requestId ? std::vector<FeatureOperationState>{m_operation}
-                                               : std::vector<FeatureOperationState>{};
+        return m_operation.operation.requestId
+            ? std::vector<HostInternal::FeatureOperationState>{m_operation}
+            : std::vector<HostInternal::FeatureOperationState>{};
     }
     std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
     {
-        std::vector<HostInternal::FeatureOperationState> result;
-        for (const auto& state : GetOperations()) result.push_back(HostInternal::ToInternal(state));
-        return result;
+        return GetOperations();
     }
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
@@ -1025,10 +1025,6 @@ FeatureDataContract WallThicknessHostFeature::GetDataContract() const
              {"mesh", DataFacets::surfaceMesh, true},
              {"evaluation-roi", DataFacets::roiGeometry, false}},
             {{"result", ThicknessData::resultType, {ThicknessData::resultFacet}}}};
-}
-std::vector<FeatureOperationState> WallThicknessHostFeature::GetOperationStates() const
-{
-    return m_impl->GetOperations();
 }
 bool WallThicknessHostFeature::AttachHost(const HostFeatureContext &context)
 {

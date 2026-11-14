@@ -4,6 +4,7 @@
 #include "Manual/Support/QtOwnerTaskQueue.h"
 #if defined(MVVCVTK_TEST_GAP)
 #include "Host/GapHostFeature.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #endif
 #if defined(MVVCVTK_TEST_CROP)
 #include "Host/CropHostFeature.h"
@@ -429,7 +430,7 @@ bool TestScheduling()
     if(gapCallbacks==0) {
         std::cerr<<"Gap timeout: notifications="<<state->notifications<<", updates="<<state->updates
             <<", hostStatus="<<int(state->lastUpdate.status)<<", deferred="<<state->deferredUpdates<<'\n';
-        for(const auto& operation:gap->GetOperationStates())
+        for(const auto& operation:FeatureInternal::GetOperationStates(gap.get()))
             std::cerr<<"Gap operation status="<<int(operation.status)<<", revision="<<operation.stateRevision<<'\n';
     }
     valid &= Check(session->DetachFeature(*gap), "Gap detach");

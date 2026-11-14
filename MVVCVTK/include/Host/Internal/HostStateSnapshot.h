@@ -17,7 +17,7 @@ struct StateSnapshot final {
     std::uint64_t sessionGeneration = 0;
     DataCommitId graphCommitId = 0;
     std::vector<HostSceneViewState> scenes; // public Phase 1 value type
-    std::vector<FeatureOperationState> operations;
+    std::vector<HostInternal::FeatureOperationState> operations;
 };
 
 } // namespace HostInternal

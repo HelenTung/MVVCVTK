@@ -24,31 +24,6 @@
 #include <mutex>
 #include <string>
 
-namespace {
-// Process-lifetime storage: a StopPending session may be released from static
-// teardown after ordinary function-local statics are destroyed.
-std::mutex& TransitionPortMutex()
-{
-    static auto* mutex = new std::mutex;
-    return *mutex;
-}
-std::map<FeatureHostControl*, FeatureInternal::HostDataTransitionPort*>& TransitionPorts()
-{
-    static auto* ports = new std::map<FeatureHostControl*, FeatureInternal::HostDataTransitionPort*>;
-    return *ports;
-}
-std::mutex& PreparedPortMutex()
-{
-    static auto* mutex = new std::mutex;
-    return *mutex;
-}
-std::map<TrustedDataWritePort*, FeatureInternal::PreparedDataViewPort*>& PreparedPorts()
-{
-    static auto* ports = new std::map<TrustedDataWritePort*, FeatureInternal::PreparedDataViewPort*>;
-    return *ports;
-}
-}
-
 #include <utility>
 #include <vector>
 
@@ -190,20 +165,20 @@ public:
                 : std::weak_ptr<const HostInternal::FeatureViewLease>{};
         }
 
-        FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId, FeatureDataTransitionRequest request)
+        HostInternal::FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId, HostInternal::FeatureDataTransitionRequest request)
         {
             const auto ports = GetOwnerPorts();
-            return ports.views ? ports.views->StartDataTransition(ownerId, std::move(request)) : FeatureDataTransitionState{};
+            return ports.views ? ports.views->StartDataTransition(ownerId, std::move(request)) : HostInternal::FeatureDataTransitionState{};
         }
-        FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
+        HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
         {
             const auto ports = GetOwnerPorts();
-            return ports.views ? ports.views->SetDataTransition(ownerId, requestId) : FeatureDataTransitionState{};
+            return ports.views ? ports.views->SetDataTransition(ownerId, requestId) : HostInternal::FeatureDataTransitionState{};
         }
-        FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
+        HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
         {
             const auto ports = GetOwnerPorts();
-            return ports.views ? ports.views->StopDataTransition(ownerId, requestId) : FeatureDataTransitionState{};
+            return ports.views ? ports.views->StopDataTransition(ownerId, requestId) : HostInternal::FeatureDataTransitionState{};
         }
 
         bool SetActiveViews(
@@ -371,24 +346,11 @@ public:
         std::shared_ptr<FeatureLifetime> m_lifetime;
     };
 
-    class PreparedDataViewAdapter final : public FeatureInternal::PreparedDataViewPort {
-    public:
-        explicit PreparedDataViewAdapter(TrustedDataWritePort& port) : m_port(port) {}
-        std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
-            const DataRevisionRef& revision,
-            std::shared_ptr<const DataInternal::VtkPreparedDataView> view) override
-        {
-            return DataInternal::ToInternal(
-                m_port.SetPreparedDataView(revision, DataInternal::ToPublic(view)));
-        }
-    private:
-        TrustedDataWritePort& m_port;
-    };
-
     class FeatureDataPort final
         : public TrustedDataPort
         , public FeatureInternal::RoiOperationPort
-        , public FeatureInternal::DataLifetimePort {
+        , public FeatureInternal::DataLifetimePort
+        , public FeatureInternal::PreparedDataViewPort {
     public:
         FeatureDataPort(
             const Ports& ports,
@@ -398,16 +360,9 @@ public:
             , m_state(ports.state)
             , m_ownerThread(ownerThread)
             , m_lifetime(std::move(lifetime))
-            , m_preparedAdapter(*this)
         {
-            const std::lock_guard<std::mutex> lock(PreparedPortMutex());
-            PreparedPorts()[this] = &m_preparedAdapter;
         }
-        ~FeatureDataPort() override
-        {
-            const std::lock_guard<std::mutex> lock(PreparedPortMutex());
-            PreparedPorts().erase(this);
-        }
+        ~FeatureDataPort() override = default;
 
         RoiReadResult GetRoi(const DataGraphSnapshot& graph,
             const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef) const override
@@ -563,6 +518,26 @@ public:
             return data->ReleaseData(scopeId);
         }
 
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+            const DataRevisionRef& ref,
+            std::shared_ptr<const DataInternal::VtkPreparedDataView> view) override
+        {
+            const auto data = GetWriteData();
+            auto* port = data
+                ? FeatureInternal::GetPreparedDataViewPort(*data) : nullptr;
+            return port ? port->SetPreparedDataView(ref, std::move(view)) : nullptr;
+        }
+
+        bool AttachPreparedResource(const DataEntityId& outputEntity,
+            DataInternal::PreparedResource resource) override
+        {
+            const auto data = GetWriteData();
+            auto* port = data
+                ? FeatureInternal::GetPreparedDataViewPort(*data) : nullptr;
+            return port && port->AttachPreparedResource(
+                outputEntity, std::move(resource));
+        }
+
         std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
             const DataEntityId& scopeId) const override
         {
@@ -587,13 +562,6 @@ public:
         {
             const auto data = GetWriteData();
             return data ? data->StartDataChanges() : nullptr;
-        }
-
-        std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-            const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override
-        {
-            const auto data = GetWriteData();
-            return data ? data->SetPreparedDataView(ref, std::move(prepared)) : nullptr;
         }
 
         DataEntityId CreateDataEntityId() override
@@ -676,7 +644,6 @@ public:
         std::weak_ptr<SharedInteractionState> m_state;
         std::thread::id m_ownerThread;
         std::shared_ptr<FeatureLifetime> m_lifetime;
-        PreparedDataViewAdapter m_preparedAdapter;
     };
 
     class FeatureReadPort final : public ImageReadPort {
@@ -706,52 +673,10 @@ public:
         std::shared_ptr<FeatureLifetime> m_lifetime;
     };
 
-    class FeatureHostTransitionPort final : public FeatureInternal::HostDataTransitionPort {
-    public:
-        explicit FeatureHostTransitionPort(FeatureHostControl& host) : m_host(host) {}
-        HostInternal::FeatureDataTransitionState StartDataTransition(
-            HostInternal::FeatureDataTransitionRequest request) override
-        {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable:4996)
-#endif
-            return HostInternal::ToInternal(
-                m_host.StartDataTransition(HostInternal::ToPublic(request)));
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-        }
-        HostInternal::FeatureDataTransitionState SetDataTransition(
-            const std::uint64_t requestId) override
-        {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable:4996)
-#endif
-            return HostInternal::ToInternal(m_host.SetDataTransition(requestId));
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-        }
-        HostInternal::FeatureDataTransitionState StopDataTransition(
-            const std::uint64_t requestId) override
-        {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable:4996)
-#endif
-            return HostInternal::ToInternal(m_host.StopDataTransition(requestId));
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-        }
-    private:
-        FeatureHostControl& m_host;
-    };
-
     class FeatureHostControlPort final
-        : public FeatureHostControl, public FeatureModelTransformPort {
+        : public FeatureHostControl
+        , public FeatureModelTransformPort
+        , public FeatureInternal::HostDataTransitionPort {
     public:
         FeatureHostControlPort(
             std::weak_ptr<FeatureHostBridge> bridge,
@@ -766,16 +691,9 @@ public:
             , m_lifetime(std::move(lifetime))
             , m_workSignal(std::move(workSignal))
             , m_state(std::move(state))
-            , m_transitionPort(std::make_unique<FeatureHostTransitionPort>(*this))
         {
-            const std::lock_guard<std::mutex> lock(TransitionPortMutex());
-            TransitionPorts()[this] = m_transitionPort.get();
         }
-        ~FeatureHostControlPort() override
-        {
-            const std::lock_guard<std::mutex> lock(TransitionPortMutex());
-            TransitionPorts().erase(this);
-        }
+        ~FeatureHostControlPort() override = default;
 
         std::optional<ModelTransformSnapshot> GetTransformState() const override
         {
@@ -821,22 +739,29 @@ public:
             return isSet;
         }
 
-        FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest request) override
+        HostInternal::FeatureDataTransitionState StartDataTransition(
+            HostInternal::FeatureDataTransitionRequest request) override
         {
             const auto bridge = m_bridge.lock();
             return m_lifetime->isActive.load() && bridge
-                ? bridge->StartDataTransition(m_lifetime->id, std::move(request)) : FeatureDataTransitionState{};
+                ? bridge->StartDataTransition(m_lifetime->id, std::move(request))
+                : HostInternal::FeatureDataTransitionState{};
         }
-        FeatureDataTransitionState SetDataTransition(std::uint64_t requestId) override
+        HostInternal::FeatureDataTransitionState SetDataTransition(
+            std::uint64_t requestId) override
         {
             const auto bridge = m_bridge.lock();
             return m_lifetime->isActive.load() && bridge
-                ? bridge->SetDataTransition(m_lifetime->id, requestId) : FeatureDataTransitionState{};
+                ? bridge->SetDataTransition(m_lifetime->id, requestId)
+                : HostInternal::FeatureDataTransitionState{};
         }
-        FeatureDataTransitionState StopDataTransition(std::uint64_t requestId) override
+        HostInternal::FeatureDataTransitionState StopDataTransition(
+            std::uint64_t requestId) override
         {
             const auto bridge = m_bridge.lock();
-            return bridge ? bridge->StopDataTransition(m_lifetime->id, requestId) : FeatureDataTransitionState{};
+            return bridge
+                ? bridge->StopDataTransition(m_lifetime->id, requestId)
+                : HostInternal::FeatureDataTransitionState{};
         }
 
         bool SetActiveViews(
@@ -1025,11 +950,10 @@ public:
         std::shared_ptr<FeatureLifetime> m_lifetime;
         std::weak_ptr<HostWorkSignal> m_workSignal;
         std::weak_ptr<SharedInteractionState> m_state;
-        std::unique_ptr<FeatureHostTransitionPort> m_transitionPort;
     };
 
     static std::atomic<std::uint64_t> s_nextAttachmentId;
-    std::optional<std::vector<FeatureOperationState>> GetOperationStates() const;
+    std::optional<std::vector<HostInternal::FeatureOperationState>> GetOperationStates() const;
     bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
     DetachResult DetachFeature(const HostFeature& feature);
     bool DetachFeatures();
@@ -1049,38 +973,27 @@ public:
 
 std::atomic<std::uint64_t> HostFeatureRuntime::Impl::s_nextAttachmentId{ 1 };
 
-std::optional<std::vector<FeatureOperationState>> HostFeatureRuntime::Impl::GetOperationStates() const
+std::optional<std::vector<HostInternal::FeatureOperationState>> HostFeatureRuntime::Impl::GetOperationStates() const
 {
     if (m_isChanging || !featureBridge || m_ports.ownerThread != std::this_thread::get_id())
         return std::nullopt;
     try {
         const auto bridge = featureBridge;
-        std::vector<FeatureOperationState> result;
+        std::vector<HostInternal::FeatureOperationState> result;
         const auto entries = features;
         for (const auto& entry : entries) {
             if (entry.isHostDetached || !entry.feature || !entry.lifetime
                 || !entry.lifetime->isActive.load()) continue;
-            std::vector<FeatureOperationState> operations;
+            std::vector<HostInternal::FeatureOperationState> operations;
             if (const auto* provider = FeatureInternal::GetOperationStateProvider(
                     entry.feature.get(), entry.lifetime->id)) {
-                for (const auto& state : provider->GetOperationStates()) {
-                    operations.push_back(HostInternal::ToPublic(state));
-                }
-            } else {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable:4996)
-#endif
-                operations = entry.feature->GetOperationStates();
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+                operations = provider->GetOperationStates();
             }
             if (!entry.lifetime->isActive.load() || bridge != featureBridge) return std::nullopt;
             std::vector<std::uint64_t> requestIds;
             for (auto& state : operations) {
                 if (state.operation.requestId == 0 || state.stateRevision == 0
-                    || static_cast<unsigned>(state.status) > static_cast<unsigned>(FeatureRunStatus::Stopping)
+                    || static_cast<unsigned>(state.status) > static_cast<unsigned>(HostInternal::FeatureRunStatus::Stopping)
                     || (!state.operation.featureId.empty() && state.operation.featureId != entry.id)
                     || (state.operation.attachmentId != 0
                         && state.operation.attachmentId != entry.lifetime->id)
@@ -1384,23 +1297,15 @@ void HostFeatureRuntime::SendFeatureTicks() noexcept { m_impl->SendFeatureTicks(
 bool HostFeatureRuntime::GetIsEmpty() const noexcept { return m_impl->features.empty(); }
 bool HostFeatureRuntime::GetIsChanging() const noexcept { return m_impl->m_isChanging; }
 
-std::optional<std::vector<FeatureOperationState>> HostFeatureRuntime::GetOperationStates() const
+std::optional<std::vector<HostInternal::FeatureOperationState>> HostFeatureRuntime::GetOperationStates() const
 { return m_impl->GetOperationStates(); }
 
 FeatureInternal::HostDataTransitionPort* FeatureInternal::GetHostDataTransitionPort(
     FeatureHostControl& host)
 {
-    const std::lock_guard<std::mutex> lock(TransitionPortMutex());
-    const auto found = TransitionPorts().find(&host);
-    return found == TransitionPorts().end() ? nullptr : found->second;
-}
-
-FeatureInternal::PreparedDataViewPort* FeatureInternal::GetPreparedDataViewPort(
-    TrustedDataWritePort& port)
-{
-    const std::lock_guard<std::mutex> lock(PreparedPortMutex());
-    const auto found = PreparedPorts().find(&port);
-    return found == PreparedPorts().end() ? nullptr : found->second;
+    // Source-only capability lookup: the concrete control owns the port; gate or
+    // stub controls that do not implement it fail closed.
+    return dynamic_cast<FeatureInternal::HostDataTransitionPort*>(&host);
 }
 
 FeatureInternal::ViewLeasePort* FeatureInternal::GetViewLeasePort(

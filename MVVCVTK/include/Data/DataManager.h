@@ -2,6 +2,7 @@
 
 #include "Data/DataService.h"
 #include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 
 #include <array>
 #include <memory>
@@ -11,7 +12,8 @@ class ImageGrid3DPayload;
 
 class BaseDataManager
     : public AbstractDataManager
-    , public FeatureInternal::RoiOperationPort {
+    , public FeatureInternal::RoiOperationPort
+    , public FeatureInternal::PreparedDataViewPort {
 protected:
     class Impl;
     std::unique_ptr<Impl> m_impl;
@@ -77,6 +79,13 @@ public:
     std::weak_ptr<DataLifetimeAccess> GetLifetimeAccess(
         const DataEntityId& scopeId) const;
     std::unique_ptr<DataChangeBatch> StartDataChanges() override;
+    // Source-only prepared view registration; the public TrustedDataWritePort
+    // method was removed in B4.
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+        const DataRevisionRef& ref,
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared) override;
+    bool AttachPreparedResource(const DataEntityId& outputEntity,
+        DataInternal::PreparedResource resource) override;
     DataEntityId CreateDataEntityId() override;
     bool SetDataType(DataTypeDescriptor descriptor) override;
     DataCommitResult SetDataCommit(DataTransaction transaction, DataCommitReceipt* receipt = nullptr) override;

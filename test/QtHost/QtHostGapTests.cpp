@@ -5,6 +5,8 @@
 
 #include "Data/DataPayloads.h"
 #include "Host/GapHostFeature.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+
 #if defined(MVVCVTK_HAS_SURFACE_DETERMINATION)
 #include "Host/SurfaceDeterminationHostFeature.h"
 #endif
@@ -741,7 +743,7 @@ int GetGapFailCount()
                 callbackThread = std::this_thread::get_id();
             }).status == GapAdmissionStatus::Accepted);
     const auto acceptedState = feature->GetState();
-    const auto acceptedOperations = feature->GetOperationStates();
+    const auto acceptedOperations = FeatureInternal::GetOperationStates(feature.get());
     bool hasRejectedCallback = false;
     const bool isSecondRejected =
         !(feature->SendRequest(
@@ -773,11 +775,11 @@ int GetGapFailCount()
             && callbackThread == ownerThread
             && !hasRejectedCallback,
         "Gap Start callback runs once on the owner thread") ? 0 : 1;
-    const auto gapOperations = feature->GetOperationStates();
+    const auto gapOperations = FeatureInternal::GetOperationStates(feature.get());
     const auto gapSnapshot = session.GetStateSnapshot();
     failureCount += GetCaseResult(acceptedOperations.size() == 1 && gapOperations.size() == 1
         && gapOperations.front().operation == acceptedOperations.front().operation
-        && gapOperations.front().status == FeatureRunStatus::Succeeded
+        && gapOperations.front().status == HostInternal::FeatureRunStatus::Succeeded
         && gapOperations.front().stateRevision > acceptedOperations.front().stateRevision
         && gapOperations.front().inputs.size() == 1 && gapOperations.front().outputs.size() == 8
         && gapSnapshot && std::any_of(gapSnapshot->scenes.begin(), gapSnapshot->scenes.end(),

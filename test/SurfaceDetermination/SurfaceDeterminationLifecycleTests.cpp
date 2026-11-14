@@ -10,6 +10,8 @@
 #include <vtkPolyData.h>
 #include "SurfaceDeterminationTestSupport.h"
 
+#include "Host/Internal/FeatureRuntimePort.h"
+
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 
@@ -303,11 +305,11 @@ void TestSuccessVisibilityAndClear(Checks& checks)
         "start completes on owner tick");
     const auto state = feature->GetState();
     const auto snapshot = feature->GetSurfaceSnapshot();
-    const auto operations = feature->GetOperationStates();
-    const auto repeated = feature->GetOperationStates();
+    const auto operations = FeatureInternal::GetOperationStates(feature.get());
+    const auto repeated = FeatureInternal::GetOperationStates(feature.get());
     checks.Get(operations.size() == 1 && repeated.size() == 1
         && operations.front().operation.requestId == admission.requestId
-        && operations.front().status == FeatureRunStatus::Succeeded
+        && operations.front().status == HostInternal::FeatureRunStatus::Succeeded
         && operations.front().stateRevision == repeated.front().stateRevision
         && operations.front().inputs.size() == 1 && operations.front().outputs.size() == 2
         && testHost.host->lastDelta.hasDisplayUpdate && testHost.host->lastDelta.displays.size() == 1
@@ -944,7 +946,7 @@ void TestBindingProjection(Checks& checks)
             && testHost.data->GetDataGraph().commitId == commitId,
         "owner projection follows A without publishing a new version");
     const auto historicalDisplays = testHost.host->lastDelta.displays;
-    const auto operations = feature.GetOperationStates();
+    const auto operations = FeatureInternal::GetOperationStates(&feature);
     const auto activation = std::find_if(operations.begin(), operations.end(), [&](const auto& operation) {
         return !historicalDisplays.empty() && operation.operation == historicalDisplays.front().operation;
     });

@@ -6,6 +6,7 @@
 #include "Host/Internal/HostFrameControl.h"
 #include "Host/Internal/HostFeatureRuntime.h"
 #include "Host/Internal/HostImageReadRuntime.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/Internal/HostSharedUpload.h"
 #include "Host/Internal/HostStateSnapshot.h"
 #include "Host/Internal/HostStopControl.h"
@@ -205,7 +206,30 @@ RoiSourceKind GetRoiSourceKind(const std::string& producerId, const std::string&
 }
 }
 
-class VtkAppHostSession::Impl final {
+namespace {
+std::mutex& SessionAccessMutex()
+{
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+std::map<VtkAppHostSession*, HostInternal::HostSessionAccess*>& SessionAccesses()
+{
+    static auto* accesses = new std::map<VtkAppHostSession*, HostInternal::HostSessionAccess*>;
+    return *accesses;
+}
+void RegisterSessionAccess(VtkAppHostSession& session, HostInternal::HostSessionAccess* access)
+{
+    const std::lock_guard<std::mutex> lock(SessionAccessMutex());
+    SessionAccesses()[&session] = access;
+}
+void UnregisterSessionAccess(VtkAppHostSession& session)
+{
+    const std::lock_guard<std::mutex> lock(SessionAccessMutex());
+    SessionAccesses().erase(&session);
+}
+}
+
+class VtkAppHostSession::Impl final : public HostInternal::HostSessionAccess {
 public:
     using StopToken = std::uint64_t;
 
@@ -265,6 +289,10 @@ public:
     std::vector<HostSceneViewState> GetSceneViewStates();
     std::optional<HostStateSnapshot> GetStateSnapshot() const;
     std::optional<HostInternal::StateSnapshot> GetInternalStateSnapshot() const;
+    std::optional<HostInternal::StateSnapshot> GetInternalSnapshot() const override
+    {
+        return GetInternalStateSnapshot();
+    }
     std::optional<ImageDescriptor> GetImageDescriptor();
     RoiResult SetRoi(const RoiRequest& request);
     RoiOperationResult SetRoiOperation(const RoiOperationRequest& request);
@@ -990,10 +1018,7 @@ VtkAppHostSession::Impl::GetInternalStateSnapshot() const
         if (!operations || !isBuilt || stopControl.GetState() != HostInternal::StopState::Running
             || !frameCoordinator || snapshot.sessionGeneration != frameCoordinator->GetSessionGeneration())
             return std::nullopt;
-        snapshot.operations.clear();
-        snapshot.operations.reserve(operations->size());
-        for (const auto& operation : *operations)
-            snapshot.operations.push_back(HostInternal::ToInternal(operation));
+        snapshot.operations = *operations;
         snapshot.scenes = renderViews.GetSceneViewStates();
         const auto graph = core.sharedDataMgr->GetDataGraph();
         snapshot.graphCommitId = graph.commitId;
@@ -1026,10 +1051,6 @@ std::optional<HostStateSnapshot> VtkAppHostSession::Impl::GetStateSnapshot() con
     snapshot.sessionGeneration = internal->sessionGeneration;
     snapshot.graphCommitId = internal->graphCommitId;
     snapshot.scenes = internal->scenes;
-    snapshot.operations.clear();
-    snapshot.operations.reserve(internal->operations.size());
-    for (const auto& operation : internal->operations)
-        snapshot.operations.push_back(HostInternal::ToPublic(operation));
     return snapshot;
 }
 
@@ -1552,21 +1573,39 @@ bool VtkAppHostSession::Impl::SendOwnerStop(
 VtkAppHostSession::VtkAppHostSession(HostSessionConfig config)
     : m_impl(std::make_unique<Impl>(std::move(config)))
 {
+    if (m_impl) RegisterSessionAccess(*this, m_impl.get());
 }
 
 VtkAppHostSession::~VtkAppHostSession()
 {
+    UnregisterSessionAccess(*this);
     (void)Impl::SendOwnerStop(m_impl);
 }
 VtkAppHostSession::VtkAppHostSession(
-    VtkAppHostSession&&) noexcept = default;
+    VtkAppHostSession&& other) noexcept
+    : m_impl(std::move(other.m_impl))
+{
+    UnregisterSessionAccess(other);
+    if (m_impl) RegisterSessionAccess(*this, m_impl.get());
+}
 VtkAppHostSession& VtkAppHostSession::operator=(
     VtkAppHostSession&& other) noexcept
 {
     if (this == &other) return *this;
     (void)Impl::SendOwnerStop(m_impl);
+    UnregisterSessionAccess(*this);
     m_impl = std::move(other.m_impl);
+    UnregisterSessionAccess(other);
+    if (m_impl) RegisterSessionAccess(*this, m_impl.get());
     return *this;
+}
+
+HostInternal::HostSessionAccess* HostInternal::GetHostSessionAccess(
+    VtkAppHostSession& session)
+{
+    const std::lock_guard<std::mutex> lock(SessionAccessMutex());
+    const auto found = SessionAccesses().find(&session);
+    return found == SessionAccesses().end() ? nullptr : found->second;
 }
 
 bool VtkAppHostSession::BuildSession()

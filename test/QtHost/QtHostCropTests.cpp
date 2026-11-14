@@ -24,6 +24,7 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
 #include "Host/FeatureModelTransformPort.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
@@ -195,7 +196,7 @@ private:
     std::vector<FeatureSceneDelta> m_sceneDeltas;
 };
 
-class DocumentControlGate final : public FeatureHostControl {
+class DocumentControlGate final : public FeatureHostControl, public FeatureInternal::HostDataTransitionPort {
 public:
     explicit DocumentControlGate(std::shared_ptr<FeatureHostControl> value):next(std::move(value)){}
     int activeFailures=0;bool rejectTransition=false;
@@ -208,12 +209,19 @@ public:
     bool SendOwnerComplete(std::function<void()> value) override {return next->SendOwnerComplete(std::move(value));}
     bool SendWorkAvailable() override {return next->SendWorkAvailable();}
     std::uint64_t GetAttachmentId() const noexcept override {return next->GetAttachmentId();}
-    FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest value) override {
-        if(rejectTransition){for(const auto& output:value.transaction.outputs)rejectedPayloads.push_back(output.payload);FeatureDataTransitionState result;result.commitFailure=DataCommitFailure::None;result.effectFailure=RenderEffectFailure::PrecisionNotMet;return result;}
-        return next->StartDataTransition(std::move(value));
+    HostInternal::FeatureDataTransitionState StartDataTransition(HostInternal::FeatureDataTransitionRequest value) override {
+        if(rejectTransition){for(const auto& output:value.transaction.outputs)rejectedPayloads.push_back(output.payload);HostInternal::FeatureDataTransitionState result;result.commitFailure=DataCommitFailure::None;result.effectFailure=RenderEffectFailure::PrecisionNotMet;return result;}
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StartDataTransition(std::move(value)):HostInternal::FeatureDataTransitionState{};
     }
-    FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {return next->SetDataTransition(id);}
-    FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {return next->StopDataTransition(id);}
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->SetDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StopDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
 private:
     std::shared_ptr<FeatureHostControl> next;
 };
@@ -223,7 +231,6 @@ public:
     std::shared_ptr<DocumentControlGate> control;
     std::string_view GetFeatureId() const noexcept override {return feature->GetFeatureId();}
     FeatureDataContract GetDataContract() const override {return feature->GetDataContract();}
-    std::vector<FeatureOperationState> GetOperationStates() const override {return feature->GetOperationStates();}
     bool AttachHost(const HostFeatureContext& value) override {
         auto context=value;control=std::make_shared<DocumentControlGate>(context.host);context.host=control;return feature->AttachHost(context);
     }
@@ -2323,12 +2330,12 @@ int GetCropFailCount()
     const auto primaryAfterBuild =
         contextProbe->m_data->GetPrimaryImage();
     const auto resultGraph = contextProbe->m_data->GetDataGraph();
-    const auto cropOperations = feature->GetOperationStates();
+    const auto cropOperations = FeatureInternal::GetOperationStates(feature.get());
     const auto publishedOperation=std::find_if(cropOperations.begin(),cropOperations.end(),[&](const auto& operation) {
         return operation.outputs==std::vector<DataRevisionRef>{publishResult.recipeRevision,publishResult.outputRevision};
     });
     failureCount += GetCaseResult(publishedOperation!=cropOperations.end()
-        && publishedOperation->status==FeatureRunStatus::Succeeded&&publishedOperation->inputs.size()==1
+        && publishedOperation->status==HostInternal::FeatureRunStatus::Succeeded&&publishedOperation->inputs.size()==1
         && publishExpected&&publishedOperation->inputs.front().source==publishExpected->data->self,
         "Crop operation preserves materialization inputs and actual published outputs") ? 0 : 1;
     const auto derivedCrop = publishResult.isSucceeded

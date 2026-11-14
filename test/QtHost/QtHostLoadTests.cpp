@@ -13,8 +13,20 @@
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/LoadCommitCoordinator.h"
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Interaction/InteractionPorts.h"
+
+
+namespace {
+std::optional<HostInternal::StateSnapshot> GetInternalSnapshot(VtkAppHostSession& session)
+{
+    auto* access = HostInternal::GetHostSessionAccess(session);
+    return access ? access->GetInternalSnapshot() : std::nullopt;
+}
+}
 
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
@@ -484,25 +496,35 @@ bool GetSceneHistoryValid()
 
 bool GetStateAttachmentValid()
 {
-    class StateFeature final : public HostFeature {
+    class StateFeature final : public HostFeature, public FeatureInternal::OperationStateProvider {
     public:
         std::string_view GetFeatureId() const noexcept override { return "state-probe"; }
-        bool AttachHost(const HostFeatureContext& context) override { host = context.host; return true; }
-        bool DetachHost() override { return host && host->SetActiveViews({}); }
+        bool AttachHost(const HostFeatureContext& context) override {
+            host = context.host;
+            attachmentId = host ? host->GetAttachmentId() : 0;
+            return FeatureInternal::RegisterOperationStateProvider(this, attachmentId, this);
+        }
+        bool DetachHost() override {
+            if (!host || !host->SetActiveViews({})) return false;
+            FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
+            attachmentId = 0;
+            return true;
+        }
         bool OnHostTick() override { ++tickCount; return true; }
-        std::vector<FeatureOperationState> GetOperationStates() const override { return { operation }; }
+        std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override { return { operation }; }
         std::shared_ptr<FeatureHostControl> host;
-        FeatureOperationState operation{ { {}, 0, 1 }, 1, FeatureRunStatus::Preparing, {}, {}, 0.0 };
+        std::uint64_t attachmentId = 0;
+        HostInternal::FeatureOperationState operation{ { {}, 0, 1 }, 1, HostInternal::FeatureRunStatus::Preparing, {}, {}, 0.0 };
         int tickCount = 0;
     };
     HostSessionConfig config;
     config.renderViews = GetLoadViews();
     VtkAppHostSession session(config);
-    if (session.GetStateSnapshot() || !session.BuildSession()) return false;
+    if (GetInternalSnapshot(session) || !session.BuildSession()) return false;
     auto first = std::make_shared<StateFeature>();
     if (!session.AttachFeature(first)) return false;
-    const auto initial = session.GetStateSnapshot();
-    const auto repeated = session.GetStateSnapshot();
+    const auto initial = GetInternalSnapshot(session);
+    const auto repeated = GetInternalSnapshot(session);
     if (!initial || !repeated || initial->operations.size() != 1
         || first->tickCount != 0 || initial->graphCommitId != repeated->graphCommitId
         || initial->operations.front().stateRevision != repeated->operations.front().stateRevision) return false;
@@ -515,15 +537,15 @@ bool GetStateAttachmentValid()
         || retiredPort->SetViewStatus({ "load-primary" }, "retired")
         || retiredPort->SendOwnerComplete([] {})) return false;
     second->operation.operation.requestId = 0;
-    if (session.GetStateSnapshot()) return false;
+    if (GetInternalSnapshot(session)) return false;
     second->operation.operation.requestId = 1;
     second->operation.outputs.push_back({ { 123, 124 }, 1 });
-    if (session.GetStateSnapshot()) return false;
+    if (GetInternalSnapshot(session)) return false;
     second->operation.outputs.clear();
-    const auto current = session.GetStateSnapshot();
+    const auto current = GetInternalSnapshot(session);
     return current && current->operations.size() == 1
         && current->operations.front().operation.attachmentId == second->host->GetAttachmentId()
-        && session.DetachFeature(*second) && session.Stop() && !session.GetStateSnapshot();
+        && session.DetachFeature(*second) && session.Stop() && !GetInternalSnapshot(session);
 }
 
 bool GetExplicitSceneInputsValid()

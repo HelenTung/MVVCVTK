@@ -5,6 +5,7 @@
 #include "Interaction/CropHistoryQueue.h"
 #include "Algorithms/CropAlgorithm.h"
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureOperationState.h"
 #include "Host/Types/HostViewTypes.h"
 
 #include <cstddef>
@@ -141,7 +142,7 @@ public:
     bool BuildCropResult(CropNodeId nodeId,CropCandidateCallback onComplete);
     bool BuildCropResult(CropNodeId nodeId,CropBuildOptions options,CropRequestId requestId,CropCandidateCallback onComplete,RoiReadSnapshot roi={});
     bool GetBuildTickNeeded() const;
-    FeatureOperationState GetExecutionState() const;
+    HostInternal::FeatureOperationState GetExecutionState() const;
     bool SendBuildResult();
 
 private:

@@ -8,6 +8,9 @@
 // 测试用途：自动执行实际页面入口的合成回归或指定用例，验证中文分派、业务日志和生命周期。
 #include "TestCaseRunner.h"
 #include "Host/HostFeature.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/HostSessionAccess.h"
 #if defined(MANUAL_ROI)
 #include "Host/RoiEditingHostFeature.h"
 #endif
@@ -479,7 +482,8 @@ std::optional<QJsonObject> GetBusinessCaptureState(TestWindow& window,const QJso
     }
     const auto session=window.GetSession();
     const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
-    const auto state=session?session->GetStateSnapshot():std::optional<HostStateSnapshot>{};
+    auto* sessionAccess=session?HostInternal::GetHostSessionAccess(*session):nullptr;
+    const auto state=sessionAccess?sessionAccess->GetInternalSnapshot():std::optional<HostInternal::StateSnapshot>{};
     if(!input||!state||state->sessionGeneration==0||state->scenes.size()!=4||state->scenes.front().sceneEpoch==0
         ||!window.GetWorkflow().getRenderPending||GetId(window.GetDiagnostics()["pendingUpdateFailures"])!=0)return {};
     QJsonArray scenes,viewports,operations;
@@ -3816,15 +3820,20 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
             Check(rejected&&LoadJson(QDir(folder).filePath("capture.json"))==capture,"capture refuses to overwrite an existing completed group");
         }
         // 纯状态 Feature 通过真正的公开快照投影，不提交输入、场景或绘制变化。
-        class CaptureStateFeature final : public HostFeature {
+        class CaptureStateFeature final : public HostFeature, public FeatureInternal::OperationStateProvider {
         public:
-            FeatureOperationState state{{"capture-state-guard",0,1},1,FeatureRunStatus::Succeeded,{}, {},1.};
+            HostInternal::FeatureOperationState state{{"capture-state-guard",0,1},1,HostInternal::FeatureRunStatus::Succeeded,{}, {},1.};
             std::string_view GetFeatureId() const noexcept override {return "capture-state-guard";}
-            std::vector<FeatureOperationState> GetOperationStates() const override {return {state};}
+            std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override {return {state};}
             bool AttachHost(const HostFeatureContext& context) override {
-                state.operation.attachmentId=context.host->GetAttachmentId();return true;
+                state.operation.attachmentId=context.host->GetAttachmentId();
+                return FeatureInternal::RegisterOperationStateProvider(this,state.operation.attachmentId,this);
             }
-            bool DetachHost() override {return true;}
+            bool DetachHost() override {
+                FeatureInternal::UnregisterOperationStateProvider(this,state.operation.attachmentId);
+                state.operation.attachmentId=0;
+                return true;
+            }
             bool OnHostTick() override {return false;}
         };
         const auto feature=std::make_shared<CaptureStateFeature>();
@@ -3851,7 +3860,7 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
                 changed=true;
                 if(kind=="identity")++feature->state.operation.requestId;
                 else if(kind=="revision")++feature->state.stateRevision;
-                else feature->state.status=FeatureRunStatus::Ready;
+                else feature->state.status=HostInternal::FeatureRunStatus::Ready;
                 const auto after=GetBusinessCaptureState(window);
                 Check(after&&after->value("scenes")==before["scenes"]
                     &&after->value("graphCommitId")==before["graphCommitId"]

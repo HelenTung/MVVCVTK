@@ -2,6 +2,7 @@
 
 #include "OrthogonalCropTypes.h"
 #include "Algorithms/CropGeometry.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -48,7 +49,7 @@ struct CropMaterializationCandidate final {
     std::string message;
     std::shared_ptr<const IDataPayload> outputPayload;
     std::shared_ptr<const RoiGeometryPayload> recipePayload;
-    std::shared_ptr<const VtkPreparedDataView> preparedView;
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> preparedView;
     vtkSmartPointer<vtkImageData> imageData;
     vtkSmartPointer<vtkImageData> maskImage;
     vtkSmartPointer<vtkPolyData> polyData;

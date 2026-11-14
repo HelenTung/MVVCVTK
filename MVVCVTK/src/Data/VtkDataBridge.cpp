@@ -535,32 +535,6 @@ VtkDataBridge::CreateMeshPayload(vtkPolyData* mesh, std::string coordinateFrame)
     }
 }
 
-std::shared_ptr<const VtkPreparedDataView> VtkPreparedDataView::BuildDataView(
-    std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source)
-{
-    return DataInternal::ToPublic(BuildInternalPreparedDataView(
-        std::move(payload), std::move(source)));
-}
-
-std::shared_ptr<const VtkPreparedDataView> VtkPreparedDataView::BuildDataView(vtkPolyData* mesh, std::string coordinateFrame)
-{
-    return DataInternal::ToPublic(
-        BuildInternalPreparedDataView(
-            BuildMeshPayload(mesh,std::move(coordinateFrame)), VtkImageGridSnapshot{}));
-}
-
-std::shared_ptr<const SurfaceMeshPayload> VtkPreparedDataView::BuildMeshPayload(vtkPolyData* mesh, std::string coordinateFrame)
-{
-    return VtkDataBridge{}.CreateMeshPayload(mesh,std::move(coordinateFrame));
-}
-
-DataPreparedResource VtkPreparedDataView::BuildResourceUse(
-    vtkImageData* image, vtkPolyData* mesh, std::shared_ptr<const void> backingOwner)
-{
-    return DataInternal::ToPublic(
-        BuildInternalPreparedResourceUse(image, mesh, std::move(backingOwner)));
-}
-
 std::shared_ptr<const DataInternal::VtkPreparedDataView>
 DataInternal::VtkPreparedDataView::BuildDataView(
     std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source)
@@ -640,19 +614,12 @@ BuildInternalPreparedDataView(
 }
 } // namespace
 
-std::shared_ptr<const VtkPreparedDataView> VtkDataBridge::BuildDataView(
-    std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source)
-{
-    return DataInternal::ToPublic(BuildInternalPreparedDataView(
-        std::move(payload), std::move(source)));
-}
-
-std::shared_ptr<const VtkPreparedDataView> VtkDataBridge::SetPreparedDataView(
-    const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared)
+std::shared_ptr<const DataInternal::VtkPreparedDataView> VtkDataBridge::SetPreparedDataView(
+    const DataRevisionRef& ref, std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared)
 {
     if (!GetDataRevisionRefValid(ref) || !prepared || !prepared->payload || !prepared->resourceUse.lease
         || static_cast<bool>(prepared->image) == static_cast<bool>(prepared->mesh)) return {};
-    auto result = std::make_shared<VtkPreparedDataView>(*prepared);
+    auto result = std::make_shared<DataInternal::VtkPreparedDataView>(*prepared);
     auto data = std::make_shared<const DataRevision>(DataRevision{ref, prepared->payload->GetDataType(), {}, prepared->payload});
     if (prepared->image) {
         auto view = std::make_shared<VtkImageGridView>(*prepared->image);
@@ -896,4 +863,10 @@ FeatureInternal::RoiOperationPort* FeatureInternal::GetRoiOperationPort(
     TrustedDataPort& port)
 {
     return dynamic_cast<FeatureInternal::RoiOperationPort*>(&port);
+}
+
+FeatureInternal::PreparedDataViewPort* FeatureInternal::GetPreparedDataViewPort(
+    TrustedDataWritePort& port)
+{
+    return dynamic_cast<FeatureInternal::PreparedDataViewPort*>(&port);
 }

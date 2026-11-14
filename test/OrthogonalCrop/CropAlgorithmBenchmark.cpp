@@ -326,10 +326,10 @@ int RunCropAlgorithmBenchmark(int argc, char* argv[])
                     return 2;
                 }
             }
-            // 模拟 owner thread 的 VtkPreparedDataView::BuildDataView：
+            // 模拟 owner thread 的 DataInternal::VtkPreparedDataView::BuildDataView：
             // 复用源标量，只带有结果 mask 的 VTK shell 拷贝。
             const auto prepareStart = std::chrono::steady_clock::now();
-            auto prepared = VtkPreparedDataView::BuildDataView(
+            auto prepared = DataInternal::VtkPreparedDataView::BuildDataView(
                 result.outputPayload, sourceView);
             const auto prepareEnd = std::chrono::steady_clock::now();
             prepareMs = std::chrono::duration<double, std::milli>(

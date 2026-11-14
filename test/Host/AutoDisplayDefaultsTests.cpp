@@ -1425,7 +1425,7 @@ void TestNonImageCommitKeepsNoCandidate(int& failures)
     const DataRevisionRef meshRef{entity, 1};
     DataTransaction create;
     create.outputs.push_back({entity, 0, DataTypes::surfaceMesh, {},
-        VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()), {}});
+        DataInternal::VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()), {}});
     if (!Check(data->SetDataCommit(std::move(create)).status == DataCommitStatus::Succeeded,
             "non-image case publishes a mesh payload", failures)) return;
     const auto graph = data->GetDataGraph();

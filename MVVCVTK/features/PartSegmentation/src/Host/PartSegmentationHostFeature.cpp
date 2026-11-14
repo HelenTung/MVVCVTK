@@ -314,12 +314,10 @@ public:
         DataRevisionRef resultSet,
         PartSegmentationCallback onComplete);
     PartSegmentationState GetState() const;
-    std::vector<FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetPublicOperationStates() const;
     std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
     {
-        std::vector<HostInternal::FeatureOperationState> result;
-        for (const auto& state : GetPublicOperationStates()) result.push_back(HostInternal::ToInternal(state));
-        return result;
+        return GetPublicOperationStates();
     }
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
@@ -448,10 +446,10 @@ private:
     mutable std::mutex m_stateMutex;
     PartSegmentationState m_state;
     PartSegmentationState m_stateBeforeRequest;
-    FeatureOperationState m_operation;
+    HostInternal::FeatureOperationState m_operation;
     std::string m_requestParameters;
-    FeatureOperationState m_displayOperation;
-    FeatureOperationState m_resultOperation;
+    HostInternal::FeatureOperationState m_displayOperation;
+    HostInternal::FeatureOperationState m_resultOperation;
     DataRevisionRef m_displayLabels;
     DataRevisionRef m_displayResultSet;
     bool m_hasDisplayPending = false;
@@ -975,7 +973,7 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendRequest(
         m_requestParameters = std::move(canonicalParameters);
         m_operation.operation = { std::string(featureId), m_host->GetAttachmentId(), requestId };
         m_operation.stateRevision = 1;
-        m_operation.status = FeatureRunStatus::Preparing;
+        m_operation.status = HostInternal::FeatureRunStatus::Preparing;
         m_operation.inputs = { { "source-volume", m_requestSource->data->self } };
         if (expectedResultRevision != 0) {
             m_operation.inputs.push_back({ "previous-labels", m_stateBeforeRequest.labelMap });
@@ -1107,17 +1105,17 @@ PartSegmentationState PartSegmentationHostFeature::Impl::GetState() const
     return state;
 }
 
-std::vector<FeatureOperationState> PartSegmentationHostFeature::Impl::GetPublicOperationStates() const
+std::vector<HostInternal::FeatureOperationState> PartSegmentationHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetIsOwnerThread() || m_isClosing) return {};
-    std::vector<FeatureOperationState> states;
+    std::vector<HostInternal::FeatureOperationState> states;
     if (m_operation.operation.requestId != 0) {
         auto current = m_operation;
         const auto execution = m_service
             ? m_service->GetExecutionState(current.operation.requestId) : std::nullopt;
         if (execution && m_activeRequestId != 0) {
             current.stateRevision += execution->stateRevision;
-            if (m_activeRequestId != 0 && execution->status != FeatureRunStatus::Idle) {
+            if (m_activeRequestId != 0 && execution->status != HostInternal::FeatureRunStatus::Idle) {
                 current.status = execution->status;
                 current.progress = execution->progress;
             }
@@ -1169,8 +1167,8 @@ void PartSegmentationHostFeature::Impl::ClearEditState()
 
 void PartSegmentationHostFeature::Impl::CancelEditComplete(std::uint64_t previewId)
 {
-    if (m_operation.operation.requestId == previewId && m_operation.status == FeatureRunStatus::Ready) {
-        m_operation.status = FeatureRunStatus::Cancelled;
+    if (m_operation.operation.requestId == previewId && m_operation.status == HostInternal::FeatureRunStatus::Ready) {
+        m_operation.status = HostInternal::FeatureRunStatus::Cancelled;
         ++m_operation.stateRevision;
     }
     const std::lock_guard<std::mutex> lock(m_pendingCompleteMutex);
@@ -1518,7 +1516,7 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::ActivateResult(
     m_operation = {};
     m_operation.operation = {std::string(featureId), m_host->GetAttachmentId(), requestId};
     m_operation.stateRevision = 1;
-    m_operation.status = FeatureRunStatus::Succeeded;
+    m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
     m_operation.progress = 1.0;
     m_operation.inputs = {{"source-volume", source->data->self}, {"labels", *labelRef},
         {"parts", *tableRef}, {"catalog", *catalogRef}, {"result-set", resultSet}};
@@ -1650,10 +1648,10 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendEditRequest(
         const auto requestId = GetNextRequestId();
         job.requestId = requestId;
         auto requestViews = m_activeViews;
-        FeatureOperationState operation;
+        HostInternal::FeatureOperationState operation;
         operation.operation = {std::string(featureId), m_host->GetAttachmentId(), requestId};
         operation.stateRevision = 1;
-        operation.status = FeatureRunStatus::Preparing;
+        operation.status = HostInternal::FeatureRunStatus::Preparing;
         operation.inputs = {{"source-volume", m_activeSource->data->self}};
         operation.inputs.insert(operation.inputs.end(), inputs.begin(), inputs.end());
         const auto admission = m_service->StartEdit(std::move(job));
@@ -1732,7 +1730,7 @@ void PartSegmentationHostFeature::Impl::SetEditComplete(PartLabelCandidate candi
             const auto id = m_activeRequestId;
             const auto execution = m_service->GetExecutionState(id);
             m_operation.stateRevision = execution ? execution->stateRevision + 2 : m_operation.stateRevision + 1;
-            m_operation.status = FeatureRunStatus::Ready;
+            m_operation.status = HostInternal::FeatureRunStatus::Ready;
             m_operation.progress = 1.0;
             m_operation.outputs.clear(); // Preview values have no formal DataGraph revisions.
             m_activeRequestId = 0;
@@ -1850,7 +1848,7 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SetEditCommit(
     candidate.requestId = id;
     m_operation.operation.requestId = id;
     m_operation.stateRevision = 1;
-    m_operation.status = FeatureRunStatus::Preparing;
+    m_operation.status = HostInternal::FeatureRunStatus::Preparing;
     m_operation.progress = 0.0;
     m_operation.outputs.clear();
     if (failure != PartFailureReason::None) {
@@ -2161,8 +2159,13 @@ bool PartSegmentationHostFeature::Impl::SetCatalogCommit(
         collection, provenance });
     transaction.bindings.push_back({ std::string(partResultBinding),
         expected.revision, true, expected.target, resultRef });
-    if (GetDataEntityIdValid(source->data->lifetimeScope) && resource.lease)
-        transaction.outputs.front().preparedResources.push_back(DataInternal::ToPublic(resource));
+    if (GetDataEntityIdValid(source->data->lifetimeScope) && resource.lease) {
+        auto* preparedPort = m_data
+            ? FeatureInternal::GetPreparedDataViewPort(*m_data) : nullptr;
+        if (!preparedPort
+            || !preparedPort->AttachPreparedResource(labelRef.entityId, std::move(resource)))
+            return false;
+    }
     // DataGraph observer 可同步重入；查询保留整组旧投影，修改和 Detach 均拒绝。
     struct PublishingGuard final {
         explicit PublishingGuard(std::atomic<bool>& value) : flag(value), previous(value.exchange(true, std::memory_order_acq_rel)) {}
@@ -2839,7 +2842,7 @@ void PartSegmentationHostFeature::Impl::SetRequestComplete(
             nextState.failureReason = PartFailureReason::None;
             nextState.requestId = requestId;
             nextState.progress = 1.0;
-            m_operation.status = FeatureRunStatus::Succeeded;
+            m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
             m_operation.progress = 1.0;
             m_operation.outputs = { nextState.labelMap, nextState.partTable, nextState.resultSet };
             const auto execution = m_service->GetExecutionState(requestId);
@@ -2911,8 +2914,8 @@ void PartSegmentationHostFeature::Impl::SetRequestComplete(
     auto result = BuildResult(state, requestId, resultStatus, reason,
         state.partCount, std::move(message));
     if (!isCommitted) {
-        m_operation.status = reason == PartFailureReason::Cancelled ? FeatureRunStatus::Cancelled
-            : FeatureRunStatus::Failed;
+        m_operation.status = reason == PartFailureReason::Cancelled ? HostInternal::FeatureRunStatus::Cancelled
+            : HostInternal::FeatureRunStatus::Failed;
         m_operation.outputs.clear();
         const auto execution = m_service->GetExecutionState(requestId);
         m_operation.stateRevision = execution ? execution->stateRevision + 2 : m_operation.stateRevision + 1;
@@ -3071,11 +3074,6 @@ PartSegmentationAdmission PartSegmentationHostFeature::SendActivateResult(
 PartSegmentationState PartSegmentationHostFeature::GetState() const
 {
     return m_impl ? m_impl->GetState() : PartSegmentationState{};
-}
-
-std::vector<FeatureOperationState> PartSegmentationHostFeature::GetOperationStates() const
-{
-    return m_impl ? m_impl->GetPublicOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 std::shared_ptr<const PartSetSnapshot>

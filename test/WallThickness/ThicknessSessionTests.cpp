@@ -230,7 +230,6 @@ public:
         : m_wall(std::move(wall)),m_fault(std::move(fault)) {}
     std::string_view GetFeatureId() const noexcept override {return m_wall->GetFeatureId();}
     FeatureDataContract GetDataContract() const override {return m_wall->GetDataContract();}
-    std::vector<FeatureOperationState> GetOperationStates() const override {return m_wall->GetOperationStates();}
     bool AttachHost(const HostFeatureContext& context) override {
         auto candidate=context;candidate.views=std::make_shared<FaultViews>(context.views,m_fault);
         return m_wall->AttachHost(candidate);

@@ -5,6 +5,7 @@
 #include "Algorithms/PartLabelEditor.h"
 #include "Host/TrustedDataPort.h"
 #include "Data/DataPayloads.h"
+#include "Host/Internal/FeatureOperationState.h"
 #include "Host/PartSegmentationHostTypes.h"
 #include "Model/PartLineageMatcher.h"
 #include "Render/Internal/PartSurfaceProductBuilder.h"
@@ -103,7 +104,7 @@ public:
         std::uint64_t requestId) const noexcept;
     bool GetIsBusy() const; // 业务准入；可选显示工作可被后续业务替换。
     bool GetIsSurfaceBusy() const;
-    std::optional<FeatureOperationState> GetExecutionState(std::uint64_t requestId) const;
+    std::optional<HostInternal::FeatureOperationState> GetExecutionState(std::uint64_t requestId) const;
     bool Stop(std::chrono::steady_clock::time_point deadline) noexcept;
 
 private:

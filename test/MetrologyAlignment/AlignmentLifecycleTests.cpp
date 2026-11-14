@@ -411,7 +411,7 @@ struct ScopeFixture final {
     }
     ScopePublication Publish(const std::string& binding = "scope.active", const std::string& operation = "calculate",
                              std::optional<DataRevisionRef> dependency = {}, bool isHistorical = false,
-                             DataPreparedResource resource = {}) {
+                             DataInternal::PreparedResource resource = {}) {
         ScopePublication publication;
         publication.ref = {data.CreateDataEntityId(), 1};
         auto tx = binding.empty() ? DataTransaction{} : Binding(binding, publication.ref);
@@ -428,7 +428,12 @@ struct ScopeFixture final {
         if (dependency) inputs.push_back({"dependency", *dependency});
         tx.outputs.push_back({publication.ref.entityId, 0, DataTypes::recordTable, std::move(inputs), Payload(),
             DataProvenance{"scope-test", operation, "1", "{}"}});
-        if (resource.lease) tx.outputs.back().preparedResources.push_back(std::move(resource));
+        if (resource.lease) {
+            auto* preparedPort = FeatureInternal::GetPreparedDataViewPort(data);
+            Check(preparedPort && preparedPort->AttachPreparedResource(
+                publication.ref.entityId, std::move(resource)),
+                "scope fixture attaches its prepared render resource");
+        }
         const auto committed = scopes.Commit(data, std::move(tx));
         publication.status = committed.status;
         if (const auto node = data.GetData(data.GetDataGraph(), publication.ref)) publication.scope = node->lifetimeScope;
@@ -612,7 +617,7 @@ void ResultScopeLifecycle() {
         auto image = vtkSmartPointer<vtkImageData>::New();
         image->SetDimensions(2, 2, 2);
         image->AllocateScalars(VTK_FLOAT, 1);
-        auto resource = VtkPreparedDataView::BuildResourceUse(image, nullptr);
+        auto resource = DataInternal::VtkPreparedDataView::BuildResourceUse(image, nullptr);
         const auto first = f.Publish("scope.active", "calculate", {}, false, resource);
         Check(resource.lease && first.status == DataCommitStatus::Succeeded
               && f.Publish().status == DataCommitStatus::Succeeded

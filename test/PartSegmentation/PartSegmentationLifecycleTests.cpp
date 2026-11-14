@@ -741,11 +741,11 @@ int GetEditLifecycleFailCount()
             && SendTicks(*test.feature, [&] { return done.has_value(); });
         check(completed && callbackCount == 1 && done->status == PartResultStatus::PreviewReady,
             "Edit request completes once with a preview");
-        const auto operations = test.feature->GetOperationStates();
+        const auto operations = FeatureInternal::GetOperationStates(test.feature.get());
         const auto operation = std::find_if(operations.begin(), operations.end(), [&](const auto& value) {
             return value.operation.requestId == admission.requestId;
         });
-        check(operation != operations.end() && operation->status == FeatureRunStatus::Ready
+        check(operation != operations.end() && operation->status == HostInternal::FeatureRunStatus::Ready
             && operation->outputs.empty(), "Preview operation is Ready without formal outputs");
         return completed && done->status == PartResultStatus::PreviewReady ? test.feature->GetEditPreview() : nullptr;
     };
@@ -756,7 +756,7 @@ int GetEditLifecycleFailCount()
         const bool completed = admission.status == PartAdmissionStatus::Accepted
             && SendTicks(*test.feature, [&] { return done.has_value(); });
         check(completed && count == 1, "Edit confirmation completes exactly once");
-        const auto operations = test.feature->GetOperationStates();
+        const auto operations = FeatureInternal::GetOperationStates(test.feature.get());
         const auto operation = std::find_if(operations.begin(), operations.end(), [&](const auto& value) {
             return value.operation.requestId == admission.requestId;
         });
@@ -764,7 +764,7 @@ int GetEditLifecycleFailCount()
             || done->status == PartResultStatus::SucceededWithDisplayFailure);
         const auto state = test.feature->GetState();
         check(admission.requestId != id && operation != operations.end()
-            && (!published || (operation->status == FeatureRunStatus::Succeeded
+            && (!published || (operation->status == HostInternal::FeatureRunStatus::Succeeded
                 && std::find(operation->outputs.begin(), operation->outputs.end(), state.labelMap) != operation->outputs.end()
                 && std::find(operation->outputs.begin(), operation->outputs.end(), state.resultSet) != operation->outputs.end())),
             "Edit confirmation has its own operation and matching formal outputs");
@@ -800,9 +800,9 @@ int GetEditLifecycleFailCount()
         check(test.feature->ClearEditPreview(first->previewId).status == PartMutationStatus::Succeeded
             && test.feature->GetState().labelMap == initialState.labelMap,
             "Cancelling a preview preserves formal data");
-        const auto cancelledOperations = test.feature->GetOperationStates();
+        const auto cancelledOperations = FeatureInternal::GetOperationStates(test.feature.get());
         check(std::any_of(cancelledOperations.begin(), cancelledOperations.end(), [&](const auto& value) {
-            return value.operation.requestId == first->previewId && value.status == FeatureRunStatus::Cancelled
+            return value.operation.requestId == first->previewId && value.status == HostInternal::FeatureRunStatus::Cancelled
                 && value.outputs.empty();
         }), "Cleared edit preview reports cancellation without formal outputs");
         check(test.feature->SetEditCommit(first->previewId).status == PartAdmissionStatus::InvalidRequest,
@@ -1568,15 +1568,15 @@ int GetPartLifecycleFailCount()
                 && SendTicks(*test.feature, [&] { return result.has_value(); });
         };
         if (!start() || result->status != PartResultStatus::Succeeded) return false;
-        const auto oldOperations = test.feature->GetOperationStates();
+        const auto oldOperations = FeatureInternal::GetOperationStates(test.feature.get());
         const auto oldLabels = test.feature->GetState().labelMap;
         const auto overlayCount = test.views->GetOverlayCount();
         test.host->SetSceneRejected(true);
         if (!start() || result->status != PartResultStatus::Succeeded
             || test.feature->GetState().failureReason != PartFailureReason::DisplayFailed) return false;
-        const auto operations = test.feature->GetOperationStates();
+        const auto operations = FeatureInternal::GetOperationStates(test.feature.get());
         const bool isOldDisplayRetained = operations.size() == 2 && !oldOperations.empty()
-            && operations.front().status == FeatureRunStatus::Succeeded
+            && operations.front().status == HostInternal::FeatureRunStatus::Succeeded
             && operations.front().outputs.front() != oldLabels
             && operations.back().operation == oldOperations.front().operation
             && operations.back().stateRevision == oldOperations.front().stateRevision
@@ -1585,7 +1585,7 @@ int GetPartLifecycleFailCount()
         PartSegmentationRequest show = GetRequest(PartSegmentationAction::SetVisibility);
         show.isVisible = true;
         if (test.feature->SendRequest(show).status != PartAdmissionStatus::Accepted) return false;
-        return isOldDisplayRetained && test.feature->GetOperationStates().size() == 1
+        return isOldDisplayRetained && FeatureInternal::GetOperationStates(test.feature.get()).size() == 1
             && test.feature->DetachHost();
     };
     int failureCount = GetPreviousPartFailCount() + GetEditLifecycleFailCount()

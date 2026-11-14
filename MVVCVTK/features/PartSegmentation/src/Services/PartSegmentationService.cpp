@@ -358,23 +358,23 @@ void PartSegmentationService::StopRequest() noexcept
     ++m_executionRevision;
 }
 
-std::optional<FeatureOperationState> PartSegmentationService::GetExecutionState(
+std::optional<HostInternal::FeatureOperationState> PartSegmentationService::GetExecutionState(
     const std::uint64_t requestId) const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
     if (requestId == 0 || m_progressRequestId.load() != requestId) return std::nullopt;
-    FeatureOperationState state;
+    HostInternal::FeatureOperationState state;
     state.operation.requestId = requestId;
     state.stateRevision = m_executionRevision;
     state.progress = static_cast<double>(m_progressPermille.load()) / 1000.0;
     if (m_complete) {
-        state.status = m_complete->status == PartResultStatus::Succeeded ? FeatureRunStatus::Ready
-            : m_complete->status == PartResultStatus::Cancelled ? FeatureRunStatus::Cancelled
-            : FeatureRunStatus::Failed;
+        state.status = m_complete->status == PartResultStatus::Succeeded ? HostInternal::FeatureRunStatus::Ready
+            : m_complete->status == PartResultStatus::Cancelled ? HostInternal::FeatureRunStatus::Cancelled
+            : HostInternal::FeatureRunStatus::Failed;
     }
-    else if (m_cancelRequested.load() && (m_job || m_isBusy)) state.status = FeatureRunStatus::Stopping;
-    else if (m_isBusy) state.status = FeatureRunStatus::Running;
-    else if (m_job) state.status = FeatureRunStatus::Preparing;
+    else if (m_cancelRequested.load() && (m_job || m_isBusy)) state.status = HostInternal::FeatureRunStatus::Stopping;
+    else if (m_isBusy) state.status = HostInternal::FeatureRunStatus::Running;
+    else if (m_job) state.status = HostInternal::FeatureRunStatus::Preparing;
     return state;
 }
 

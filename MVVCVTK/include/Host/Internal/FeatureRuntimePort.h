@@ -147,6 +147,38 @@ inline void UnregisterOperationStateProvider(const HostFeature* feature,
     }
 }
 
+// White-box accessor for in-tree tests: returns the owner-thread registration's
+// states without requiring the attachment id. Production reads stay keyed by
+// the exact attachment through GetOperationStateProvider.
+inline std::vector<HostInternal::FeatureOperationState> GetOperationStates(
+    const HostFeature* feature) noexcept
+{
+    OperationStateProvider* provider = nullptr;
+    if (!feature) return {};
+    try {
+        auto& state = Detail::OperationRegistry();
+        const std::lock_guard<std::mutex> lock(state.mutex);
+        const auto owner = std::this_thread::get_id();
+        for (const auto& entry : state.entries) {
+            if (entry.first.feature != feature || entry.second.ownerThread != owner)
+                continue;
+            provider = entry.second.provider;
+            break;
+        }
+    }
+    catch (...) {
+        return {};
+    }
+    try {
+        return provider
+            ? provider->GetOperationStates()
+            : std::vector<HostInternal::FeatureOperationState>{};
+    }
+    catch (...) {
+        return {};
+    }
+}
+
 inline OperationStateProvider* GetOperationStateProvider(const HostFeature* feature,
     const std::uint64_t attachmentId) noexcept
 {

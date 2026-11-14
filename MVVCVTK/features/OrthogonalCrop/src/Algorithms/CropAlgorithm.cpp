@@ -1753,10 +1753,10 @@ CropMaterializationCandidate CropAlgorithm::GetRoiResult(
             attributes.erase(std::remove_if(attributes.begin(),attributes.end(),[](const auto& a){return a.name=="roi.barycentric";}),attributes.end());cellAttributes.erase(std::remove_if(cellAttributes.begin(),cellAttributes.end(),[](const auto& a){return a.name=="roi.parent-triangle";}),cellAttributes.end());
             attributes.push_back(std::move(barycentric));cellAttributes.push_back(std::move(parents));
             result.outputPayload=MeshPayloadBuilder::Build(vertices.Finish(),topology.Finish(),FinishMeshFields(std::move(attributes)),mesh->GetCoordinateFrame(),FinishMeshFields(std::move(cellAttributes)),getStopRequested);
-            result.preparedView=VtkPreparedDataView::BuildDataView(result.outputPayload);
+            result.preparedView=DataInternal::VtkPreparedDataView::BuildDataView(result.outputPayload);
         } else return result;
         result.recipePayload=std::make_shared<const RoiGeometryPayload>(result.roi->GetDefinition());
-        if (!result.preparedView) result.preparedView=VtkPreparedDataView::BuildDataView(result.outputPayload,input.image);
+        if (!result.preparedView) result.preparedView=DataInternal::VtkPreparedDataView::BuildDataView(result.outputPayload,input.image);
         if (!result.outputPayload || !result.preparedView) return result;
         if (result.preparedView->image) {
             result.imageData=result.preparedView->image->image; result.maskImage=result.preparedView->image->validityMask;
