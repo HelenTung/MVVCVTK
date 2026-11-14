@@ -550,6 +550,7 @@ struct TestHost final {
     {
         const auto source = data->GetPrimaryImage();
         if (source && source->data) views->SetInputStamp({ source->data->self });
+        if (host->attachmentId == 0) host->attachmentId = 1;
         HostFeatureContext context;
         context.views = views;
         context.data = data;

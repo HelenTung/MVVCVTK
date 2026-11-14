@@ -459,6 +459,7 @@ bool GetBorrowedRenderResourceReleased()
     std::map<DataEntityId,DataInternal::TransactionResources> preparedResources;
     preparedResources[id].preparedResources.push_back(resource);
     auto committed=store.SetDataCommit(std::move(transaction),nullptr,nullptr,&preparedResources);
+    preparedResources.clear();
     if(committed.status!=DataCommitStatus::Succeeded)return false;
     DataTransaction retirement;retirement.retireScopes.push_back({scope,DataLifetimeStatus::Published,{ref},true});
     if(store.SetDataCommit(std::move(retirement)).status!=DataCommitStatus::Succeeded)return false;
@@ -495,6 +496,7 @@ bool GetPreparedResultReleased()
     std::map<DataEntityId,DataInternal::TransactionResources> preparedResources;
     preparedResources[id].preparedResources.push_back(prepared->resourceUse);
     auto committed=store.SetDataCommit(std::move(transaction),nullptr,nullptr,&preparedResources);
+    preparedResources.clear();
     if(!Check(committed.status==DataCommitStatus::Succeeded,"prepared result publication"))return false;
     auto view=bridge.GetImageGrid(committed.published.at(0));
     if(!Check(view&&view->data.get()==committed.published.at(0).get()

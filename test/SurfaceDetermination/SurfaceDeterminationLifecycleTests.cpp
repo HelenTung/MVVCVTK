@@ -180,6 +180,8 @@ public:
         return true;
     }
 
+    std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
+
     std::vector<std::string> activeViews;
     HostInputBinding input;
     std::string inputOwner;
@@ -188,6 +190,8 @@ public:
     bool isSceneRejected = false;
     bool isInputOwnerRejected=false;
     int sceneCount = 0;
+    // 真实 Host 挂载必分配非 0 attachmentId；B4 的 provider 注册依赖它。
+    std::uint64_t attachmentId = 1;
 };
 
 struct TestHost final {
