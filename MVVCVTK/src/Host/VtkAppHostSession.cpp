@@ -995,7 +995,10 @@ VtkAppHostSession::Impl::GetInternalStateSnapshot() const
         if (!operations || !isBuilt || stopControl.GetState() != HostInternal::StopState::Running
             || !frameCoordinator || snapshot.sessionGeneration != frameCoordinator->GetSessionGeneration())
             return std::nullopt;
-        snapshot.operations = *operations;
+        snapshot.operations.clear();
+        snapshot.operations.reserve(operations->size());
+        for (const auto& operation : *operations)
+            snapshot.operations.push_back(HostInternal::ToInternal(operation));
         snapshot.scenes = renderViews.GetSceneViewStates();
         const auto graph = core.sharedDataMgr->GetDataGraph();
         snapshot.graphCommitId = graph.commitId;
@@ -1028,7 +1031,10 @@ std::optional<HostStateSnapshot> VtkAppHostSession::Impl::GetStateSnapshot() con
     snapshot.sessionGeneration = internal->sessionGeneration;
     snapshot.graphCommitId = internal->graphCommitId;
     snapshot.scenes = internal->scenes;
-    snapshot.operations = internal->operations;
+    snapshot.operations.clear();
+    snapshot.operations.reserve(internal->operations.size());
+    for (const auto& operation : internal->operations)
+        snapshot.operations.push_back(HostInternal::ToPublic(operation));
     return snapshot;
 }
 
@@ -1050,7 +1056,7 @@ bool VtkAppHostSession::Impl::DetachTimer()
 }
 
 bool VtkAppHostSession::Impl::AttachTimer(
-    const HostTimerConfig& timerConfig)
+    const HostInternal::TimerConfig& timerConfig)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
     if (!isBuilt
