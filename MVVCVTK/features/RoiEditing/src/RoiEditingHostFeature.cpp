@@ -16,6 +16,7 @@
 #include "RoiSparseProjectionView.h"
 #include "RoiVolumeEffect.h"
 #include "Interaction/RoiControlPointWidget.h"
+#include "Interaction/RoiEditingTheme.h"
 
 #include <vtkActor.h>
 #include <vtkShaderProperty.h>
@@ -651,9 +652,9 @@ public:
     void SetColour(const std::array<double,3>& colour){m_colour=colour;m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_backActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);
         const std::array<double,3> xray{colour[0]*.75,colour[1]*.75,colour[2]*.75};
         m_xrayActor->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_regionXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_handleXray->GetProperty()->SetColor(colour[0],colour[1],colour[2]);}
-    void SetHighlightState(const RoiHighlightState state){
-        const auto& colour=state==RoiHighlightState::Selected?InteractionTheme::selected
-            :state==RoiHighlightState::Interactive?InteractionTheme::interactive
+    void SetHighlightState(const RoiEditingInternal::HighlightState state){
+        const auto& colour=state==RoiEditingInternal::HighlightState::Selected?InteractionTheme::selected
+            :state==RoiEditingInternal::HighlightState::Interactive?InteractionTheme::interactive
             :InteractionTheme::unselected;
         SetColour(colour);
     }
@@ -948,7 +949,7 @@ public:
                 overlay->SetBoundaryMode(shown.presentation.boundary);
                 if(shown.hasCustomPresentation && shown.presentation.hasExplicitColour)overlay->SetColour(shown.presentation.colour);
                 else if(shown.presentation.isColourByObject)overlay->SetColour(GetObjectColour(ref));
-                else overlay->SetHighlightState(m_highlightedRoi && *m_highlightedRoi==ref?RoiHighlightState::Selected:RoiHighlightState::Unselected);
+                else overlay->SetHighlightState(m_highlightedRoi && *m_highlightedRoi==ref?RoiEditingInternal::HighlightState::Selected:RoiEditingInternal::HighlightState::Unselected);
                 shown.bindings.push_back({overlays,port,overlay,view.id});if (!overlays->AttachOverlay(overlay)) {overlays->RemoveOverlay(overlay);shown.bindings.pop_back();shown.displayError=RoiError::Unavailable;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
                 (void)port->SetRenderNeeded();
             }
@@ -970,7 +971,7 @@ public:
             for (auto& binding : item.second.bindings) {
                 if (item.second.presentation.isColourByObject) binding.overlay->SetColour(GetObjectColour(item.first));
                 else binding.overlay->SetHighlightState(m_highlightedRoi && *m_highlightedRoi == item.first
-                    ? RoiHighlightState::Selected : RoiHighlightState::Unselected);
+                    ? RoiEditingInternal::HighlightState::Selected : RoiEditingInternal::HighlightState::Unselected);
             }
         }
     }
@@ -2045,7 +2046,7 @@ public:
             if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
             else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
             else binding.overlay->SetRegionVisible(false);
-            binding.overlay->SetHighlightState(RoiHighlightState::Interactive);
+            binding.overlay->SetHighlightState(RoiEditingInternal::HighlightState::Interactive);
             (void)binding.view->SetRenderNeeded();
         }
         UpdateControlWidgets();
