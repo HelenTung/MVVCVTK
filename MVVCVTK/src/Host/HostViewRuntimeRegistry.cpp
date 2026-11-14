@@ -1213,6 +1213,24 @@ bool HostViewRuntimeRegistry::Impl::UnloadData(const DataRevisionRef& ref)
                 DataRevisionRef{catalogData->self.entityId,catalogData->self.generation+1}});
         }
     }
+    // 同一事务清除 target 落在 affected 闭包内的其它 binding；只按 target 判定，
+    // 不按名称通配；primary/ROI catalog 已在上方登记的名字不重复追加。
+    {
+        const auto project = data->GetProjectData();
+        if (project.commitId != graph.commitId) return false;
+        std::set<std::string> updated;
+        for (const auto& update : transaction.bindings) updated.insert(update.binding);
+        for (const auto& binding : project.bindings) {
+            if (!binding.target || !affected.count(*binding.target)
+                || updated.count(binding.name)) continue;
+            const auto current = data->GetDataBinding(graph, binding.name);
+            if (!current || current->revision != binding.revision
+                || current->target != binding.target) return false;
+            transaction.bindings.push_back(
+                {binding.name, binding.revision, true, binding.target, {}});
+            updated.insert(binding.name);
+        }
+    }
     // 仅退役未绑定实体也需要当前性保护，不制造无意义 binding revision。
     DataExpectation expectation; expectation.kind = DataExpectationKind::EntityHead;
     expectation.entityId = ref.entityId; expectation.expectedGeneration = ref.generation;

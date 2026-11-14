@@ -216,6 +216,11 @@ public:
     std::array<double, 6> GetContourPreviewBounds() const { return m_contourBounds; }
 
 private:
+    struct SourceRetirementState final {
+        std::mutex mutex;
+        std::vector<DataEntityId> retiredScopes;
+        bool isClosing = false;
+    };
     struct OverlayBinding final {
         std::shared_ptr<OverlayService> service;
         std::shared_ptr<FeatureOverlay> overlay;
@@ -224,6 +229,7 @@ private:
 
     struct ContourJob final {
         std::uint64_t generation = 0;
+        DataRevisionRef sourceRevision;
         HostFeatureView view;
         int axis = 0;
         int slice = 0;
@@ -242,6 +248,7 @@ private:
     struct ContourPlane final {
         std::unique_ptr<ContourJob> job;
         std::uint64_t generation = 0;
+        DataRevisionRef sourceRevision;
         std::optional<OverlayBinding> binding;
         vtkSmartPointer<vtkPolyData> data;
         std::array<double, 6> bounds{ 0, 0, 0, 0, 0, 0 };
@@ -299,6 +306,11 @@ private:
         DataPublishPolicy policy = DataPublishPolicy::RequireCurrentInputs) const;
     bool GetRequestInputsSame(const RequestEntry &request) const;
     std::size_t GetRetainedBytes() const;
+    void ObserveSource(const DataSnapshot& source);
+    void ObserveGenerationSource(
+        const std::shared_ptr<const SurfaceGenerationSnapshot>& generation);
+    void ProcessRetiredSources();
+    void ClearRetiredSources(const std::vector<DataEntityId>& retiredScopes);
     std::shared_ptr<SurfaceGenerationSnapshot> BuildGeneration(const RequestEntry &request,
                                                                SurfaceAlgorithmResult &result,
                                                                std::uint64_t requestId, bool isFormal);
@@ -309,6 +321,7 @@ private:
     bool SetContourPreview(const SurfaceContourPreviewRequest& request);
     void RemoveContourPreview();
     void RemoveContourPlane(int axis);
+    void ClearContourDisplay(int axis);
     // 按当前仍挂接的轮廓轴 + 正式/对象绑定重算 Feature 活动视图，避免漏登记或残留登记。
     void SyncContourActiveViews();
     void CancelContourJob(int axis);
@@ -409,6 +422,13 @@ private:
     DataRevisionRef m_displayOverrideRevision;
     std::map<DataRevisionRef, std::shared_ptr<FeatureInternal::SpatialMeshCache>> m_displayCaches;
     std::vector<DataRevisionRef> m_displayCacheOrder;
+    std::map<DataRevisionRef, DataRevisionRef> m_displayCacheSources;
+    std::shared_ptr<SourceRetirementState> m_sourceRetirementState;
+    DataObserverId m_sourceDataObserver = 0;
+    bool m_sourceObserverAttached = false;
+    std::map<DataEntityId, DataRevisionRef> m_sourceScopes;
+    std::vector<DataEntityId> m_sourceRetirementRetry;
+    std::set<DataRevisionRef> m_retiredSourceRevisions;
     bool m_pickBeforeOverride = false;
     bool m_hasPickBeforeOverride = false;
     std::shared_ptr<const FeatureInternal::SpatialMeshSource> m_previewDisplay;
@@ -483,6 +503,26 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
         m_completeActive->store(false);m_isAttached=false;m_service.reset();m_views.reset();m_data.reset();m_host.reset();m_store.SetDataPort({});return false;
     }
     m_isInputAttached=true;
+    try {
+        m_sourceRetirementState = std::make_shared<SourceRetirementState>();
+        const auto state = m_sourceRetirementState;
+        const std::weak_ptr<FeatureHostControl> weakHost = m_host;
+        m_sourceDataObserver = m_data->AttachDataChange(
+            [state, weakHost](const DataChangeSet& change) {
+                {
+                    const std::lock_guard<std::mutex> lock(state->mutex);
+                    if (state->isClosing) return;
+                    for (const auto& scope : change.retiredScopes)
+                        state->retiredScopes.push_back(scope);
+                }
+                try {
+                    if (const auto host = weakHost.lock()) (void)host->SendWorkAvailable();
+                } catch (...) {}
+            });
+        m_sourceObserverAttached = m_sourceDataObserver != 0;
+    } catch (...) {
+        m_sourceObserverAttached = false;
+    }
     return true;
 }
 
@@ -504,6 +544,7 @@ void SurfaceDeterminationHostFeature::Impl::ClearDisplayCaches()
     for(auto* cache:seen)cache->Clear();
     m_displayCaches.clear();
     m_displayCacheOrder.clear();
+    m_displayCacheSources.clear();
     m_displayOverride.reset();
     m_displayOverrideRevision={};
     m_displayData.reset();
@@ -547,6 +588,19 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     const auto resultRevision = m_resultRevision;
     m_latestRequestId = 0;
     m_activeSource.reset(); m_activeViews.clear();
+    if (m_data && m_sourceDataObserver)
+        (void)m_data->DetachDataChange(m_sourceDataObserver);
+    m_sourceDataObserver = 0;
+    m_sourceObserverAttached = false;
+    if (m_sourceRetirementState) {
+        const std::lock_guard<std::mutex> lock(m_sourceRetirementState->mutex);
+        m_sourceRetirementState->isClosing = true;
+        m_sourceRetirementState->retiredScopes.clear();
+    }
+    m_sourceRetirementState.reset();
+    m_sourceScopes.clear();
+    m_sourceRetirementRetry.clear();
+    m_retiredSourceRevisions.clear();
     m_service.reset(); m_views.reset(); m_data.reset();
     m_store.SetDataPort({}); m_host.reset(); m_ownerThread = {};
     m_isAttached = false; m_isDetaching = false; m_isStaleCleanupPending = false;
@@ -571,6 +625,12 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     if (!m_isAttached || m_isDetaching || !GetIsOwnerThread() || !m_service || !m_data) {
         return false;
     }
+    ObserveGenerationSource(m_store.GetGeneration());
+    ObserveGenerationSource(m_displayOverride);
+    ObserveGenerationSource(GetPreviewSnapshot());
+    ObserveGenerationSource(m_objectGeneration);
+    if (m_activeSource && m_activeSource->data) ObserveSource(m_activeSource->data);
+    ProcessRetiredSources();
     ReapObjectJobs();
     (void)PollContourJobs();
     if (m_isClosing) return false;
@@ -1042,6 +1102,169 @@ bool SurfaceDeterminationHostFeature::Impl::GetRequestInputsSame(const RequestEn
         return false;
     if(request.inputs.parent){const auto graph=m_data->GetDataGraph();if(!m_data->GetData(graph,request.inputs.parent->dataRevision) || !m_data->GetData(graph,request.inputs.parent->meshRevision))return false;}
     return true;
+}
+
+void SurfaceDeterminationHostFeature::Impl::ObserveSource(const DataSnapshot& source)
+{
+    if (!source || !GetDataEntityIdValid(source->lifetimeScope)) return;
+    m_sourceScopes[source->lifetimeScope] = source->self;
+}
+
+void SurfaceDeterminationHostFeature::Impl::ObserveGenerationSource(
+    const std::shared_ptr<const SurfaceGenerationSnapshot>& generation)
+{
+    if (!generation || !m_data) return;
+    const auto graph = m_data->GetDataGraph();
+    ObserveSource(m_data->GetData(graph, generation->sourceRevision));
+}
+
+void SurfaceDeterminationHostFeature::Impl::ProcessRetiredSources()
+{
+    if (!m_data || m_isDetaching) return;
+    std::vector<DataEntityId> pending;
+    if (m_sourceRetirementState) {
+        std::lock_guard<std::mutex> lock(m_sourceRetirementState->mutex);
+        if (!m_sourceRetirementState->isClosing)
+            pending.swap(m_sourceRetirementState->retiredScopes);
+    }
+    if (!m_sourceRetirementRetry.empty()) {
+        pending.insert(pending.end(), m_sourceRetirementRetry.begin(), m_sourceRetirementRetry.end());
+        m_sourceRetirementRetry.clear();
+    }
+    if (!m_sourceObserverAttached) {
+        // 注册失败兜底：owner thread 按源 scope/代查图，发现失配也走同一选择性清理。
+        const auto graph = m_data->GetDataGraph();
+        for (const auto& entry : m_sourceScopes) {
+            const auto value = m_data->GetData(graph, entry.second);
+            const auto lifetime = m_data->GetDataLifetime(entry.first);
+            if (!value || lifetime.status != DataLifetimeStatus::Published)
+                pending.push_back(entry.first);
+        }
+        for (const auto& entry : m_displayCacheSources)
+            if (!m_data->GetData(graph, entry.second))
+                m_retiredSourceRevisions.insert(entry.second);
+    }
+    if (!pending.empty()) ClearRetiredSources(pending);
+}
+
+void SurfaceDeterminationHostFeature::Impl::ClearRetiredSources(
+    const std::vector<DataEntityId>& retiredScopes)
+{
+    if (!m_data || retiredScopes.empty()) return;
+    std::set<DataRevisionRef> retiredSources = m_retiredSourceRevisions;
+    for (const auto& scope : retiredScopes) {
+        const auto found = m_sourceScopes.find(scope);
+        if (found != m_sourceScopes.end()) retiredSources.insert(found->second);
+    }
+    if (retiredSources.empty()) return;
+    m_retiredSourceRevisions.insert(retiredSources.begin(), retiredSources.end());
+
+    const auto display = GetDisplayGeneration();
+    const bool isDisplayRetired =
+        display && retiredSources.count(display->sourceRevision) != 0;
+    const auto preview = GetPreviewSnapshot();
+    const bool isPreviewRetired = preview
+        && retiredSources.count(preview->sourceRevision) != 0;
+    const bool isObjectRetired = m_objectGeneration
+        && retiredSources.count(m_objectGeneration->sourceRevision) != 0;
+    const bool isActiveRetired = m_activeSource && m_activeSource->data
+        && retiredSources.count(m_activeSource->data->self) != 0;
+
+    std::vector<DataRevisionRef> retiredCacheKeys;
+    std::set<FeatureInternal::SpatialMeshCache*> retiredCaches;
+    for (const auto& entry : m_displayCaches) {
+        const auto source = m_displayCacheSources.find(entry.first);
+        if (source == m_displayCacheSources.end()
+            || !retiredSources.count(source->second)) continue;
+        retiredCacheKeys.push_back(entry.first);
+        if (entry.second) retiredCaches.insert(entry.second.get());
+    }
+    if (isDisplayRetired && m_displayData) retiredCaches.insert(m_displayData.get());
+    // 同步清理 order/source 中可能已无 map 条目的 A 身份，避免 order 残留。
+    for (auto it = m_displayCacheSources.begin(); it != m_displayCacheSources.end();) {
+        if (retiredSources.count(it->second)) {
+            if (std::find(retiredCacheKeys.begin(), retiredCacheKeys.end(), it->first)
+                == retiredCacheKeys.end()) retiredCacheKeys.push_back(it->first);
+            it = m_displayCacheSources.erase(it);
+        } else ++it;
+    }
+
+    // 先记下命中身份，再清源字段；overlay 仍引用的 cache 也纳入本批 Clear。
+    std::set<FeatureInternal::SpatialMeshCache*> boundCaches;
+    const auto collectBindings = [&boundCaches](const std::vector<OverlayBinding>& bindings) {
+        for (const auto& binding : bindings) {
+            if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))
+                mesh->CollectDisplayCaches(boundCaches);
+            else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))
+                slice->CollectDisplayCaches(boundCaches);
+        }
+    };
+    collectBindings(m_bindings);
+    collectBindings(m_objectBindings);
+    if (isDisplayRetired)
+        for (auto* cache : boundCaches)
+            if (cache) retiredCaches.insert(cache);
+
+    for (auto* cache : retiredCaches) if (cache) cache->Clear();
+    for (const auto& key : retiredCacheKeys) {
+        m_displayCaches.erase(key);
+        m_displayCacheSources.erase(key);
+    }
+    m_displayCacheOrder.erase(std::remove_if(
+        m_displayCacheOrder.begin(), m_displayCacheOrder.end(),
+        [&retiredCacheKeys](const DataRevisionRef& key) {
+            return std::find(retiredCacheKeys.begin(), retiredCacheKeys.end(), key)
+                != retiredCacheKeys.end();
+        }), m_displayCacheOrder.end());
+
+    // 2D contour preview 不经过图正式 generation；按每轴 sourceRevision 命中 A 时
+    // 只取消/移除该轴，保留其它源的轴与轮廓。
+    std::vector<std::string> retiredContourViews;
+    for (int axis = 0; axis < 3; ++axis) {
+        auto& plane = m_contourPlanes[axis];
+        const bool isDisplayRetired = GetDataRevisionRefValid(plane.sourceRevision)
+            && retiredSources.count(plane.sourceRevision) != 0;
+        const bool isJobRetired = plane.job
+            && retiredSources.count(plane.job->sourceRevision) != 0;
+        if (!isDisplayRetired && !isJobRetired) continue;
+        if (isDisplayRetired && plane.binding)
+            retiredContourViews.push_back(plane.binding->viewId);
+        // 只清已显示的 A；若同轴还有 pending B job，保留其 generation/job。
+        if (isDisplayRetired) ClearContourDisplay(axis);
+        // 只取消命中 A 的 pending job；不整轴清掉 B 的显示。
+        if (isJobRetired) CancelContourJob(axis);
+    }
+    if (!retiredContourViews.empty()) (void)SendContourDelta(retiredContourViews);
+    if (isDisplayRetired) {
+        RemoveBindings(m_bindings);
+        m_displayData.reset();
+    }
+    if (isPreviewRetired) {
+        const std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_preview.reset();
+        m_previewDisplay.reset();
+        m_previewSource.reset();
+        m_previewViews.clear();
+    }
+    if (isObjectRetired) (void)ClearObjectSelection();
+    if (m_displayOverride && retiredSources.count(m_displayOverride->sourceRevision)) {
+        m_displayOverride.reset();
+        m_displayOverrideRevision = {};
+        m_hasPickBeforeOverride = false;
+        m_pickBeforeOverride = false;
+    }
+    const auto generation = m_store.GetGeneration();
+    if (generation && retiredSources.count(generation->sourceRevision))
+        m_store.ClearGeneration();
+    if (isActiveRetired) {
+        m_activeSource.reset();
+        m_activeViews.clear();
+    }
+    for (auto it = m_sourceScopes.begin(); it != m_sourceScopes.end();) {
+        if (retiredSources.count(it->second)) it = m_sourceScopes.erase(it);
+        else ++it;
+    }
+    m_resultScopes.Collect(*m_data);
 }
 
 SurfacePointDiagnostic SurfaceDeterminationHostFeature::Impl::GetPointDiagnostic(
@@ -1829,7 +2052,25 @@ void SurfaceDeterminationHostFeature::Impl::RemoveContourPreview()
         }
         plane.data = nullptr;
         plane.bounds = { 0, 0, 0, 0, 0, 0 };
+        plane.sourceRevision = {};
     }
+    RecomputeContourSummary();
+    SyncContourActiveViews();
+}
+
+void SurfaceDeterminationHostFeature::Impl::ClearContourDisplay(const int axis)
+{
+    if (axis < 0 || axis >= 3) return;
+    auto& plane = m_contourPlanes[axis];
+    if (plane.binding) {
+        std::vector<OverlayBinding> removed;
+        removed.push_back(*plane.binding);
+        plane.binding.reset();
+        RemoveBindings(removed);
+    }
+    plane.data = nullptr;
+    plane.bounds = { 0, 0, 0, 0, 0, 0 };
+    plane.sourceRevision = {};
     RecomputeContourSummary();
     SyncContourActiveViews();
 }
@@ -1847,6 +2088,7 @@ void SurfaceDeterminationHostFeature::Impl::RemoveContourPlane(const int axis)
     }
     plane.data = nullptr;
     plane.bounds = { 0, 0, 0, 0, 0, 0 };
+    plane.sourceRevision = {};
     RecomputeContourSummary();
     SyncContourActiveViews();
 }
@@ -1923,6 +2165,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     if (!source || !source->image
         || !SurfaceContract::GetSourceCurrent(*m_data, graph, request.source, source->binding))
         return false;
+    ObserveSource(source->data);
     HostViewTargets targets = request.targetViews;
     if (!GetTargetsUsed(targets)) targets.viewRoles = { request.planeRole };
     const auto views = GetTargetViews(targets);
@@ -1964,6 +2207,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         ++plane.generation;
         auto job = std::make_unique<ContourJob>();
         job->generation = plane.generation;
+        job->sourceRevision = request.source;
         job->view = view;
         job->axis = axis;
         job->slice = slice;
@@ -2024,6 +2268,8 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
             rawJob->completedAt = std::chrono::steady_clock::now();
             rawJob->ready.store(true, std::memory_order_release);
         });
+        // plane.sourceRevision 只表示当前已挂接的显示源；pending B 的身份在
+        // job.sourceRevision，不能提前覆盖仍显示的 A。
         plane.job = std::move(job);
     }
     // 一次性唤醒 owner；PollContourJobs 会挂接所有已 ready 的轴。
@@ -2066,11 +2312,32 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         const bool cancelled = job.cancelled->load(std::memory_order_acquire);
         const bool failed = job.failed.load(std::memory_order_acquire);
         const auto generation = job.generation;
+        const auto sourceRevision = job.sourceRevision;
         auto data = job.data;
         const auto view = job.view;
         const auto bounds = job.bounds;
         plane.job.reset();
         if (cancelled || generation != plane.generation) continue;
+        // 源在 job 在途时被卸载：即使 generation 匹配也不得挂回已退役 A。
+        const bool isSourceRetired = m_retiredSourceRevisions.count(sourceRevision) != 0
+            || (GetDataRevisionRefValid(sourceRevision) && m_data
+                && !m_data->GetData(m_data->GetDataGraph(), sourceRevision));
+        if (isSourceRetired) {
+            // pending job 已 reset；仅当当前显示源也是该退役源时移除显示，
+            // 若同轴仍显示其它源（例如 A 显示、B job 退役），保留其 binding。
+            const bool isDisplayRetired =
+                (GetDataRevisionRefValid(plane.sourceRevision)
+                    && plane.sourceRevision == sourceRevision)
+                || (GetDataRevisionRefValid(plane.sourceRevision)
+                    && m_retiredSourceRevisions.count(plane.sourceRevision) != 0);
+            if (isDisplayRetired) {
+                const bool hadContour = plane.binding.has_value();
+                const auto contourView = view.id;
+                ClearContourDisplay(axis);
+                if (hadContour) (void)SendContourDelta({ contourView });
+            }
+            continue;
+        }
         if (failed || !data) {
             const bool hadContour = plane.binding.has_value();
             const auto contourView = view.id;
@@ -2118,6 +2385,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
             }
             plane.binding = OverlayBinding{ service, overlay, view.id };
         }
+        plane.sourceRevision = sourceRevision;
         plane.data = data;
         plane.bounds = bounds;
         RecomputeContourSummary();
@@ -2309,6 +2577,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
     m_displayGateDirty = true;
     const auto generation = GetDisplayGeneration();
     if (!generation || !m_host) return RemoveDisplay();
+    ObserveGenerationSource(generation);
     const bool isPreview = generation->purpose == SurfaceTaskPurpose::Preview;
     const auto& views = isPreview ? m_previewViews : m_activeViews;
     const auto source = isPreview ? m_previewSource : m_activeSource;
@@ -2323,6 +2592,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
             const auto found=m_displayCaches.find(key);
             if(found!=m_displayCaches.end()){
                 m_displayData=found->second;
+                m_displayCacheSources[key]=generation->sourceRevision;
                 m_displayPrepareError.clear();
             } else {
                 const auto snapshot=m_data->GetData(m_data->GetDataGraph(),generation->dataRevision);
@@ -2334,6 +2604,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
                 m_displayData=std::make_shared<FeatureInternal::SpatialMeshCache>(std::move(display),m_service->GetReadQueue(),
                     128);
                 m_displayCaches.emplace(key,m_displayData);
+                m_displayCacheSources[key]=generation->sourceRevision;
             }
             m_displayCacheOrder.erase(std::remove(m_displayCacheOrder.begin(),m_displayCacheOrder.end(),key),
                 m_displayCacheOrder.end());
@@ -2345,7 +2616,8 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
                 bool evicted=false;
                 for(auto it=m_displayCacheOrder.begin();it!=m_displayCacheOrder.end();++it){
                     if(*it==key||*it==activeKey)continue;
-                    m_displayCaches.erase(*it);m_displayCacheOrder.erase(it);evicted=true;break;
+                    m_displayCaches.erase(*it);m_displayCacheSources.erase(*it);
+                    m_displayCacheOrder.erase(it);evicted=true;break;
                 }
                 if(!evicted)break;
             }
