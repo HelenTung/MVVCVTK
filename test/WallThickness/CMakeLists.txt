@@ -9,22 +9,44 @@ if(NOT _wall_boost_version STREQUAL "#define BOOST_VERSION 108800")
     message(FATAL_ERROR "WallThickness test reference requires exactly Boost 1.88.0 headers")
 endif()
 unset(_wall_boost_version)
-enable_language(CUDA)
-find_package(CUDAToolkit 13.2 REQUIRED)
-add_executable(wall_thickness_cuda_path_tests ThicknessCudaPathTests.cu ThicknessCudaPathReferenceTests.cpp ThicknessCudaProbe.h)
-target_include_directories(wall_thickness_cuda_path_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Reference"
-    "${PROJECT_SOURCE_DIR}/MVVCVTK/features/WallThickness/src")
-target_include_directories(wall_thickness_cuda_path_tests SYSTEM PRIVATE "${MVVCVTK_WALL_BOOST_ROOT}")
-set_target_properties(wall_thickness_cuda_path_tests PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES 89 CUDA_RUNTIME_LIBRARY Shared MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>" FOLDER "MVVCVTK/test/Automation")
-target_compile_options(wall_thickness_cuda_path_tests PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--expt-relaxed-constexpr;--resource-usage;-Xcompiler=/fp:strict;-Xcompiler=/utf-8>"
-    "$<$<COMPILE_LANGUAGE:CXX>:/fp:strict;/utf-8>")
-target_link_libraries(wall_thickness_cuda_path_tests PRIVATE CUDA::cudart)
-add_dependencies(wall_thickness_cuda_path_tests wall_thickness_cuda_runtime)
-add_test(NAME WallThickness.CudaPath COMMAND wall_thickness_cuda_path_tests)
-set_tests_properties(WallThickness.CudaPath PROPERTIES TIMEOUT 90)
+if(TARGET wall_thickness_cuda_backend)
+    find_package(CUDAToolkit 13.2 REQUIRED)
+    add_executable(wall_thickness_cuda_path_tests ThicknessCudaPathTests.cu ThicknessCudaPathReferenceTests.cpp ThicknessCudaProbe.h)
+    target_include_directories(wall_thickness_cuda_path_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Reference"
+        "${PROJECT_SOURCE_DIR}/MVVCVTK/features/WallThickness/src")
+    target_include_directories(wall_thickness_cuda_path_tests SYSTEM PRIVATE "${MVVCVTK_WALL_BOOST_ROOT}")
+    set_target_properties(wall_thickness_cuda_path_tests PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+        CUDA_ARCHITECTURES "${MVVCVTK_WALL_CUDA_ARCHITECTURES}" CUDA_RUNTIME_LIBRARY Shared MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>" FOLDER "MVVCVTK/test/Automation")
+    target_compile_options(wall_thickness_cuda_path_tests PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-std=c++17;--fmad=false;--expt-relaxed-constexpr;--resource-usage;-Xcompiler=/fp:strict;-Xcompiler=/utf-8>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/fp:strict;/utf-8>")
+    target_link_libraries(wall_thickness_cuda_path_tests PRIVATE CUDA::cudart)
+    add_dependencies(wall_thickness_cuda_path_tests wall_thickness_cuda_runtime)
+    add_test(NAME WallThickness.CudaPath COMMAND wall_thickness_cuda_path_tests)
+    set_tests_properties(WallThickness.CudaPath PROPERTIES TIMEOUT 90)
+
+    set(_wall_mock_source "${CMAKE_CURRENT_SOURCE_DIR}/Mock/WallThicknessCudaBackendMock.cpp")
+    foreach(_mock IN ITEMS AbiMismatch MissingSymbol InitFailure)
+        set(_mock_target "wall_thickness_cuda_backend_mock_${_mock}")
+        add_library(${_mock_target} SHARED "${_wall_mock_source}")
+        target_include_directories(${_mock_target} PRIVATE
+            "${PROJECT_SOURCE_DIR}/MVVCVTK/features/WallThickness/src")
+        if(_mock STREQUAL "AbiMismatch")
+            target_compile_definitions(${_mock_target} PRIVATE MOCK_ABI_VERSION=2)
+        elseif(_mock STREQUAL "MissingSymbol")
+            target_compile_definitions(${_mock_target} PRIVATE MOCK_OMIT_MEASURE=1)
+        else()
+            target_compile_definitions(${_mock_target} PRIVATE MOCK_INIT_FAILURE=1)
+        endif()
+        SetTargetDefaults(${_mock_target})
+        set_target_properties(${_mock_target} PROPERTIES
+            OUTPUT_NAME "WallThicknessCudaBackendMock${_mock}"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+            FOLDER "MVVCVTK/test/Automation/Mocks")
+    endforeach()
+    unset(_wall_mock_source)
+endif()
 add_executable(wall_thickness_tests ThicknessTests.cpp ThicknessMaterialFieldTests.cpp ThicknessGrayRayTests.cpp Reference/ThicknessGrayRay.cpp)
 target_include_directories(wall_thickness_tests SYSTEM PRIVATE "${MVVCVTK_WALL_BOOST_ROOT}")
 target_compile_options(wall_thickness_tests PRIVATE /fp:strict)
@@ -42,6 +64,15 @@ foreach(_suite IN ITEMS algorithm evaluation lifecycle display)
     SetTestRuntime("WallThickness.${_suite}" wall_thickness_tests)
     set_tests_properties("WallThickness.${_suite}" PROPERTIES TIMEOUT 90)
 endforeach()
+add_executable(wall_thickness_cpu_path_tests ThicknessCpuPathTests.cpp)
+target_include_directories(wall_thickness_cpu_path_tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/MVVCVTK/features/WallThickness/src")
+target_link_libraries(wall_thickness_cpu_path_tests PRIVATE MVVCVTK::WallThickness
+    MVVCVTKInternal::FeatureSupport ${MVVCVTK_VTK_TARGETS})
+SetTargetDefaults(wall_thickness_cpu_path_tests)
+set_target_properties(wall_thickness_cpu_path_tests PROPERTIES
+    OUTPUT_NAME WallThicknessCpuPathTests PROJECT_LABEL WallThicknessCpuPathTests FOLDER "MVVCVTK/test/Automation")
+vtk_module_autoinit(TARGETS wall_thickness_cpu_path_tests MODULES ${MVVCVTK_VTK_TARGETS})
 add_library(wall_thickness_header_probe OBJECT ThicknessHeaderProbe.cpp)
 target_link_libraries(wall_thickness_header_probe PRIVATE MVVCVTK::WallThickness)
 SetTargetDefaults(wall_thickness_header_probe)

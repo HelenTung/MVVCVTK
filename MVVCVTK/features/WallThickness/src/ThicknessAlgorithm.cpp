@@ -5,9 +5,9 @@
 #include "ThicknessProfile.h"
 #include "ThicknessDisplaySampling.h"
 #include "MeshPayloadBuilder.h"
-#ifdef MVVCVTK_HAS_WALL_CUDA
 #include "ThicknessCudaPath.h"
-#endif
+#include "ThicknessCpuPath.h"
+#include "ThicknessCudaBackendLoader.h"
 #include <exception>
 #include <thread>
 #include <algorithm>
@@ -90,11 +90,12 @@ class Kernel final
     std::size_t m_sampleCount = 0;
     double m_epsilon = 0, m_minSpacing = 0;
     struct SourceMeasurement { std::size_t triangle = 0; unsigned rule = 0; std::optional<double> value; };
-#ifdef MVVCVTK_HAS_WALL_CUDA
-    std::unique_ptr<ThicknessCudaPath::Client> m_cuda;
+    std::unique_ptr<ThicknessCudaPath::Client> m_cpu;
+    std::unique_ptr<ThicknessCudaPath::Client> m_gpu;
+    ThicknessCudaPath::Client *m_measure = nullptr;
     std::vector<std::uint8_t> m_cudaSupport;
-    void BuildCuda() {
-
+    bool m_allowGpu = true;
+    ThicknessCudaPath::Input BuildInput() {
         ThicknessCudaPath::Input input;
         input.extent=m_geometry.extent;input.blocks=m_uniformDimensions;input.threshold=*m_params.materialThreshold;
         switch (m_work.source->GetValueType()) {
@@ -106,7 +107,7 @@ class Kernel final
         case ImageValueType::UInt32:input.scalarType=ThicknessCudaPath::ScalarType::UInt32;break;
         case ImageValueType::Float32:input.scalarType=ThicknessCudaPath::ScalarType::Float32;break;
         case ImageValueType::Float64:input.scalarType=ThicknessCudaPath::ScalarType::Float64;break;
-        default:return;
+        default:break;
         }
         input.values=m_work.source->GetValues()->data();input.valueBytes=m_work.source->GetValues()->size();
         if (const auto& mask=m_work.source->GetValidityMask()) {input.mask=mask->data();input.maskBytes=mask->size();}
@@ -132,9 +133,20 @@ class Kernel final
             input.offsets=m_uniformChildOffsets.data();input.offsetCount=m_uniformChildOffsets.size();
             input.children=m_uniformChildren.data();input.childBytes=m_uniformChildren.size()*sizeof(m_uniformChildren[0]);
         }
-        m_cuda=ThicknessCudaPath::Create(input);Profile(m_cuda?"cuda-ready":"cuda-unavailable");
+        return input;
     }
-#endif
+    void BuildMeasureBackend() {
+        const auto input=BuildInput();
+        m_cpu=ThicknessCpuPath::Create(input);
+        m_gpu.reset();
+        std::string gpuReason;
+        if(m_allowGpu) {
+            try { m_gpu=ThicknessCudaBackendLoader::Create(input,gpuReason); }
+            catch (const std::exception&) { m_gpu.reset(); }
+        }
+        m_measure=m_gpu?m_gpu.get():m_cpu.get();
+        Profile(m_gpu?"cuda-ready":"cpu-ready");
+    }
     WorkLimit m_nodeBudget;
     std::size_t m_sourceCapacity = 0, m_workerCount = 1;
     bool m_profile = GetProfileEnabled();
@@ -652,8 +664,7 @@ class Kernel final
                     ++totalSources;sources.push_back({triangle,rule,{}});
                 }
             }
-#ifdef MVVCVTK_HAS_WALL_CUDA
-            if (!m_cuda) throw Failure{ThicknessStatus::InternalError,"CUDA wall engine is unavailable; no CPU measurement fallback is configured."};
+            if (!m_measure) throw Failure{ThicknessStatus::InternalError,"Wall measurement backend is unavailable."};
             std::vector<ThicknessCudaPath::Measurement> measurements;measurements.reserve(sources.size());
             for (const auto& source:sources) measurements.push_back({Interpolate(source.triangle,rules[source.rule].bary)});
             ThicknessCudaPath::Params params;
@@ -666,13 +677,24 @@ class Kernel final
             for (unsigned di=1;di<m_params.directionCount;++di) {
                 const double phi=2*pi*(di-1)/(m_params.directionCount-1);params.phiCos[di]=std::cos(phi);params.phiSin[di]=std::sin(phi);
             }
-            const auto values=m_cuda->Measure(measurements,params,[this]{CheckWork(m_work);});
-            if (values.size()!=sources.size()) throw Failure{ThicknessStatus::InternalError,"Invalid CUDA measurement output size."};
+            std::vector<ThicknessCudaPath::Value> values;
+            try {
+                values=m_measure->Measure(measurements,params,[this]{CheckWork(m_work);});
+            } catch (const ThicknessCudaBackendLoader::GpuFailure&) {
+                CheckWork(m_work);
+                throw;
+            } catch (const Failure&) {
+                throw;
+            } catch (const std::exception& exception) {
+                if (m_measure==m_gpu.get()) {
+                    CheckWork(m_work);
+                    throw ThicknessCudaBackendLoader::GpuFailure(exception.what());
+                }
+                throw;
+            }
+            if (values.size()!=sources.size()) throw Failure{ThicknessStatus::InternalError,"Invalid wall measurement output size."};
             for(std::size_t i=0;i<sources.size();++i) if(values[i].valid) sources[i].value=values[i].thickness;
             if(m_profile) m_profileData.counts[ThicknessProfile::Sources]+=sources.size();
-#else
-            throw Failure{ThicknessStatus::InternalError,"WallThickness requires the CUDA build preset; CPU measurement is not supported."};
-#endif
             for (const auto& source:sources) {
                 CheckWork(m_work);const auto& rule=rules[source.rule];
                 const auto support=GetNodeWeights(Interpolate(source.triangle,rule.bary));
@@ -711,10 +733,11 @@ class Kernel final
     }
 
   public:
-    explicit Kernel(const Work &work)
+    explicit Kernel(const Work &work, bool allowGpu = true)
         : m_work(work), m_params(work.archive.params), m_geometry(work.labels->GetGeometry()),
           m_mesh(*work.mesh)
     {
+        m_allowGpu = allowGpu;
     }
     Candidate Build()
     {
@@ -725,9 +748,7 @@ class Kernel final
         BuildSampling();
         Profile("sampling",0,m_areas.size());
         BuildUniformGrid();
-#ifdef MVVCVTK_HAS_WALL_CUDA
-        BuildCuda();
-#endif
+        BuildMeasureBackend();
         Profile("uniform",std::count_if(m_uniformSigns.begin(),m_uniformSigns.end(),[](auto sign){return sign!=0;}),m_uniformSigns.size());
         Field field;
         field.geometry = m_geometry;
@@ -927,7 +948,16 @@ Candidate BuildField(const Work &w) noexcept
             std::find(w.archive.input.materialLabels.begin(), w.archive.input.materialLabels.end(), 0) != w.archive.input.materialLabels.end() || static_cast<unsigned>(w.archive.input.unit) < 1 ||
             static_cast<unsigned>(w.archive.input.unit) > 2)
             return {ThicknessStatus::InvalidInput, {}, {}, {}, "Invalid thickness work input."};
-        return Kernel(w).Build();
+        try
+        {
+            return Kernel(w).Build();
+        }
+        catch (const ThicknessCudaBackendLoader::GpuFailure &)
+        {
+            // Discard the whole GPU field and rebuild it with the same CPU
+            // exact math; never publish a partially GPU/CPU-mixed result.
+            return Kernel(w, false).Build();
+        }
     }
     catch (const Failure &f)
     {
