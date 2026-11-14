@@ -6,7 +6,7 @@
   "scope": "tool runtime consumers; core/stub bytes unchanged",
   "coreFileCount": 44,
   "runtimeFileCount": 6,
-  "runtimeTestFileCount": 1,
+  "runtimeTestFileCount": 2,
   "core": [
     {
       "path": "Finalize-Sec215State.ps1",
@@ -264,8 +264,13 @@
   "runtimeTests": [
     {
       "path": "tests/Test-RuntimeIntegration.ps1",
-      "bytes": 10594,
-      "sha256": "E3C9CE3885A155A0AEF8C93C6118CDA26DF95451D5116A13E277590854F7F0BD"
+      "bytes": 13151,
+      "sha256": "2E8C5A112E160B87779D541279E48E7B6E86C110FD513786D8D0AA07D6EDBF92"
+    },
+    {
+      "path": "tests/Test-Sec215HandshakeGate.ps1",
+      "bytes": 4765,
+      "sha256": "B27A007D863C3AAAA3C1D9FF1C9C6B408A0B78D60E4B354397FFA8E25F72936A"
     }
   ]
 }

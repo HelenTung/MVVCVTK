@@ -104,7 +104,30 @@ $badBudgetLog=Join-Path $orderBase 'bad-budget.log'
 $badBudgetText=Get-Content -LiteralPath $badBudgetLog -Raw -Encoding UTF8
 Assert-True ($LASTEXITCODE -ne 0 -and $badBudgetText -match 'invalid priority ready wait') 'inner_rejects_bad_priority_wait' ('rc='+$LASTEXITCODE)
 
-# 6. Runtime manifest covers all core files and all runtime scripts.
+# 6. Handshake rerun gate self-test: synthetic evidence must pass, out-of-order must fail.
+#    A real no-input 04 round still has to produce these files and pass this gate.
+$handshakeGate=Join-Path $PSScriptRoot 'Test-Sec215HandshakeGate.ps1'
+$gateGood=Join-Path $EvidenceDir 'handshake-gate-good'
+$gateBad=Join-Path $EvidenceDir 'handshake-gate-bad'
+New-Item -ItemType Directory -Force -Path $gateGood|Out-Null
+New-Item -ItemType Directory -Force -Path $gateBad|Out-Null
+$t1=(Get-Date).AddSeconds(-10).ToString('o');$t2=(Get-Date).AddSeconds(-8).ToString('o');$t3=(Get-Date).AddSeconds(-6).ToString('o');$t4=(Get-Date).AddSeconds(-4).ToString('o')
+@{at=$t2;waitMs=20000;workerReadyAt=$t1;path='priority.json'}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Encoding utf8
+@{at=$t3;observerPid=123;priority='High';waitMs=20000;workerReadyAt=$t1}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-ready-seen.json') -Encoding utf8
+@{at=$t4;prioritySetBeforeQt=$true;priorityReadySeenAt=$t3;wrapperPid=456;wrapperHandleValid=$true}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'start.json') -Encoding utf8
+$outerGood=Join-Path $gateGood 'outer-gate.json'
+@{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';workerReadyAt=$t1;priorityReadyAt=$t3}|ConvertTo-Json|Set-Content -LiteralPath $outerGood -Encoding utf8
+& $pwsh -NoProfile -File $handshakeGate -RoundPath $gateGood -OuterGatePath $outerGood -OutPath (Join-Path $gateGood 'gate-result.json') *> (Join-Path $gateGood 'gate.log')
+Assert-True ($LASTEXITCODE -eq 0) 'handshake_gate_good' ('rc='+$LASTEXITCODE)
+Copy-Item -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Destination (Join-Path $gateBad 'priority-wait-start.json')
+Copy-Item -LiteralPath (Join-Path $gateGood 'priority-ready-seen.json') -Destination (Join-Path $gateBad 'priority-ready-seen.json')
+Copy-Item -LiteralPath (Join-Path $gateGood 'start.json') -Destination (Join-Path $gateBad 'start.json')
+$outerBad=Join-Path $gateBad 'outer-gate.json'
+@{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';workerReadyAt=$t1;priorityReadyAt=((Get-Date).AddSeconds(-20).ToString('o'))}|ConvertTo-Json|Set-Content -LiteralPath $outerBad -Encoding utf8
+& $pwsh -NoProfile -File $handshakeGate -RoundPath $gateBad -OuterGatePath $outerBad -OutPath (Join-Path $gateBad 'gate-result.json') *> (Join-Path $gateBad 'gate.log')
+Assert-True ($LASTEXITCODE -ne 0) 'handshake_gate_bad_rejected' ('rc='+$LASTEXITCODE)
+
+# 7. Runtime manifest covers all core files and all runtime scripts.
 $manifest=Read-Json (Join-Path $coreRoot 'MANIFEST_RUNTIME.json')
 $coreCount=if($manifest){@($manifest.core).Count}else{0}
 $runtimeCount=if($manifest){@($manifest.runtime).Count}else{0}

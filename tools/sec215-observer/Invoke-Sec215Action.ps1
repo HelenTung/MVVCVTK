@@ -39,26 +39,40 @@ function Add-Sec215ActionConditionNodes {
 
 function Invoke-Sec215ActionFallback {
     param($Action, $Window, $Target, [string]$Fallback, [hashtable]$Trace)
+    $owner = if ($null -ne $Target) { Get-Sec215ActionOwnerWindow $Target } else { $null }
+    if ($null -eq $owner) { $owner = $Window }
+    $processId = if ($null -ne $Window) { [int]$Window.Current.ProcessId } else { 0 }
     switch ($Fallback) {
         'click-center' {
-            if (Click-Sec215ActionElement $Target 'left') { return 'click-center' }
+            if (Click-Sec215ActionElement $Target 'left' -Window $owner -Stage 'fallback.click-center') { return 'click-center' }
         }
         'send-return' {
-            if (Send-Sec215ActionKeySequence 'Return') { return 'send-return' }
+            if (Send-Sec215ActionKeySequence 'Return' -Window $owner -ExpectedProcessId $processId -Stage 'fallback.return') { return 'send-return' }
         }
         'send-escape' {
-            if (Send-Sec215ActionKeySequence 'Escape') { return 'send-escape' }
+            if (Send-Sec215ActionKeySequence 'Escape' -Window $owner -ExpectedProcessId $processId -Stage 'fallback.escape') { return 'send-escape' }
         }
         'uia-focus' {
             $id = [string]$Action.success.automationId
             if ($id) {
                 $element = Find-Sec215ActionElement $Window @{ kind = 'element'; scope = 'window'; automationId = $id } $Trace
-                if ($null -ne $element) { $element.SetFocus(); return 'uia-focus' }
+                if ($null -ne $element) {
+                    $elementOwner = Get-Sec215ActionOwnerWindow $element
+                    if ($null -ne $elementOwner -and (Focus-Sec215ActionWindow $elementOwner)) {
+                        $element.SetFocus()
+                        $null = Assert-Sec215ActionInputGuard -Window $elementOwner -ExpectedFocusAutomationId $id -Stage 'fallback.uia-focus'
+                        return 'uia-focus'
+                    }
+                }
             }
         }
         'click-title' {
             $title = Get-Sec215ActionElementByName $Window '体素数量'
-            if ($null -ne $title -and (Click-Sec215ActionElement $title 'left')) { return 'click-title' }
+            if ($null -ne $title) {
+                $titleOwner = Get-Sec215ActionOwnerWindow $title
+                if ($null -eq $titleOwner) { $titleOwner = $Window }
+                if (Click-Sec215ActionElement $title 'left' -Window $titleOwner -Stage 'fallback.click-title') { return 'click-title' }
+            }
         }
         'click-blank' {
             $handle = Get-Sec215ActionWindowHandle $Window
@@ -66,7 +80,7 @@ function Invoke-Sec215ActionFallback {
             if ($handle -ne [IntPtr]::Zero -and [Sec215ActionNative]::GetWindowRect($handle, [ref]$rect)) {
                 $x = $rect.Right - 30
                 $y = $rect.Top + 120
-                if ([Sec215ActionNative]::ClickAt($x, $y, $false) -eq 2) { return 'click-blank' }
+                if (Click-Sec215ActionPoint -X $x -Y $y -Window $Window -Stage 'fallback.click-blank') { return 'click-blank' }
             }
         }
         'click-expander' {
@@ -75,7 +89,7 @@ function Invoke-Sec215ActionFallback {
                 if ($r.Width -gt 0 -and $r.Height -gt 0) {
                     $x = [int]($r.X + 8)
                     $y = [int]($r.Y + ($r.Height / 2))
-                    if ([Sec215ActionNative]::ClickAt($x, $y, $false) -eq 2) { return 'click-expander' }
+                    if (Click-Sec215ActionPoint -X $x -Y $y -Window $owner -Stage 'fallback.click-expander') { return 'click-expander' }
                 }
             }
         }
@@ -86,6 +100,7 @@ function Invoke-Sec215ActionFallback {
 $startedAt = Get-Sec215UtcNow
 $stopwatch = [Diagnostics.Stopwatch]::StartNew()
 $statusBefore = Read-Sec215ActionEventStatus -RoundPath $RoundPath
+Reset-Sec215ActionInputEvidence
 $trace = @{}
 $selectorUsed = $null
 $fallbackUsed = $null
@@ -128,18 +143,26 @@ try {
         $success = $true
         $readback.dryRun = 'resolved'
     } else {
-        [void](Focus-Sec215ActionWindow $window)
+        $windowFocus = Focus-Sec215ActionWindow $window
+        $readback.windowFocus = [bool]$windowFocus
+        if (-not $windowFocus) { throw 'focus failed before action' }
+        $null = Assert-Sec215ActionInputGuard -Window $window -Stage 'action.initial'
         switch ([string]$action.operation) {
             'activate' {
                 $ok = Focus-Sec215ActionWindow $window
-                $inputSent = [bool]$ok
-                $selectorUsed = 'window-foreground'
                 if (-not $ok) { throw 'activate failed' }
+                $null = Assert-Sec215ActionInputGuard -Window $window -Stage 'activate'
+                $inputSent = $true
+                $selectorUsed = 'window-foreground'
             }
             'invoke' {
                 $target = Find-Sec215ActionElement $window $action.target $trace
                 if ($null -eq $target) { throw ('target not found: ' + [string]$trace['selector']) }
                 $selectorUsed = [string]$trace['selector']
+                $owner = Get-Sec215ActionOwnerWindow $target
+                if ($null -eq $owner) { $owner = $window }
+                if (-not (Focus-Sec215ActionWindow $owner)) { throw 'focus failed before invoke' }
+                $null = Assert-Sec215ActionInputGuard -Window $owner -Stage 'invoke'
                 $mode = Invoke-Sec215ActionElement $target
                 if ($mode -notin @('uia-invoke', 'msaa-default')) {
                     foreach ($fallback in @($action.fallback)) {
@@ -157,7 +180,12 @@ try {
                 $target = Find-Sec215ActionElement $window $action.target $trace
                 if ($null -eq $target) { throw ('target not found: ' + [string]$trace['selector']) }
                 $selectorUsed = [string]$trace['selector']
+                $owner = Get-Sec215ActionOwnerWindow $target
+                if ($null -eq $owner) { $owner = $window }
+                if (-not (Focus-Sec215ActionWindow $owner)) { throw 'focus failed before setFocus' }
                 $target.SetFocus()
+                $targetId = [string]$target.Current.AutomationId
+                $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedFocusAutomationId $targetId -Stage 'setFocus'
                 $inputSent = $true
                 $readback.mode = 'uia-setfocus'
                 $readback.target = Get-Sec215ActionElementSnapshot $target
@@ -166,12 +194,22 @@ try {
                 $target = Find-Sec215ActionElement $window $action.target $trace
                 if ($null -eq $target) { throw ('target not found: ' + [string]$trace['selector']) }
                 $selectorUsed = [string]$trace['selector']
+                $owner = Get-Sec215ActionOwnerWindow $target
+                if ($null -eq $owner) { $owner = $window }
+                if (-not (Focus-Sec215ActionWindow $owner)) { throw 'focus failed before setValue' }
+                $null = Assert-Sec215ActionInputGuard -Window $owner -Stage 'setValue'
                 $value = Resolve-Sec215ActionPlaceholder ([string]$action.value) $catalog
+                $targetId = [string]$target.Current.AutomationId
                 $mode = Set-Sec215ActionElementValue $target $value
                 if ($mode -ne 'value-pattern') {
                     $target.SetFocus()
-                    [void](Send-Sec215ActionKeySequence 'Ctrl+A')
-                    if (-not (Send-Sec215ActionText $value)) { throw 'real-key text send failed' }
+                    $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedFocusAutomationId $targetId -Stage 'setValue.focus'
+                    if (-not (Send-Sec215ActionKeySequence 'Ctrl+A' -Window $owner -ExpectedFocusAutomationId $targetId -Stage 'setValue.ctrlA')) {
+                        throw 'real-key select-all failed'
+                    }
+                    if (-not (Send-Sec215ActionText $value -Window $owner -ExpectedFocusAutomationId $targetId -Stage 'setValue.text')) {
+                        throw 'real-key text send failed'
+                    }
                     $mode = 'real-keys'
                     $fallbackUsed = 'real-keys'
                 }
@@ -181,20 +219,38 @@ try {
                     if ($null -eq $restore) {
                         $restore = Find-Sec215ActionElement $window @{ kind = 'element'; scope = 'window'; automationId = [string]$action.restoreFocusAutomationId } $trace
                     }
-                    if ($null -ne $restore) { $restore.SetFocus() }
+                    if ($null -eq $restore) { throw ('restore focus target missing: ' + [string]$action.restoreFocusAutomationId) }
+                    $restore.SetFocus()
+                    $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedFocusAutomationId ([string]$restore.Current.AutomationId) -Stage 'setValue.restore'
                 }
                 $readback.mode = $mode
                 $readback.target = Get-Sec215ActionElementSnapshot $target
+                $readback.focused = Get-Sec215ActionFocusedElement
             }
             'sendKeys' {
                 $from = $null
+                $owner = $window
+                $expectedFocus = ''
                 if (-not [string]::IsNullOrWhiteSpace([string]$action.fromAutomationId)) {
                     $from = Find-Sec215ActionElement $window @{ kind = 'element'; scope = 'window'; automationId = [string]$action.fromAutomationId } $trace
                     if ($null -eq $from) { throw ('focus source not found: ' + [string]$action.fromAutomationId) }
+                    $owner = Get-Sec215ActionOwnerWindow $from
+                    if ($null -eq $owner) { $owner = $window }
+                    if (-not (Focus-Sec215ActionWindow $owner)) { throw 'focus failed before sendKeys' }
                     $from.SetFocus()
+                    $expectedFocus = [string]$action.fromAutomationId
+                    $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedFocusAutomationId $expectedFocus -Stage 'sendKeys.pre'
                     $selectorUsed = 'automationId:' + [string]$action.fromAutomationId
+                } else {
+                    if (-not (Focus-Sec215ActionWindow $window)) { throw 'focus failed before sendKeys' }
+                    $null = Assert-Sec215ActionInputGuard -Window $window -Stage 'sendKeys.pre'
                 }
-                $ok = Send-Sec215ActionKeySequence ([string]$action.keys)
+                $keys = [string]$action.keys
+                if ($keys -eq 'Escape') {
+                    $ok = Send-Sec215ActionKeySequence $keys -Window $owner -ExpectedProcessId ([int]$window.Current.ProcessId) -Stage 'sendKeys'
+                } else {
+                    $ok = Send-Sec215ActionKeySequence $keys -Window $owner -ExpectedFocusAutomationId $expectedFocus -Stage 'sendKeys'
+                }
                 $inputSent = $true
                 if (-not $ok) {
                     foreach ($fallback in @($action.fallback)) {
@@ -223,9 +279,13 @@ try {
                 $target = Find-Sec215ActionElement $window $action.target $trace
                 if ($null -eq $target) { throw ('target not found: ' + [string]$trace['selector']) }
                 $selectorUsed = [string]$trace['selector']
+                $owner = Get-Sec215ActionOwnerWindow $target
+                if ($null -eq $owner) { $owner = $window }
+                if (-not (Focus-Sec215ActionWindow $owner)) { throw 'focus failed before toggle' }
+                $null = Assert-Sec215ActionInputGuard -Window $owner -Stage 'toggle'
                 $mode = Toggle-Sec215ActionElement $target ([bool]$action.ensureChecked)
                 if ($mode -ne 'uia-toggle') {
-                    if (Click-Sec215ActionElement $target 'left') { $mode = 'click-center'; $fallbackUsed = 'click-center' }
+                    if (Click-Sec215ActionElement $target 'left' -Window $owner -Stage 'toggle.click') { $mode = 'click-center'; $fallbackUsed = 'click-center' }
                 }
                 if ($mode -notin @('uia-toggle', 'click-center')) { throw ('toggle failed: ' + $mode) }
                 $inputSent = $true
@@ -236,6 +296,10 @@ try {
                 $target = Find-Sec215ActionElement $window $action.target $trace
                 if ($null -eq $target) { throw ('target not found: ' + [string]$trace['selector']) }
                 $selectorUsed = [string]$trace['selector']
+                $owner = Get-Sec215ActionOwnerWindow $target
+                if ($null -eq $owner) { $owner = $window }
+                if (-not (Focus-Sec215ActionWindow $owner)) { throw 'focus failed before expand' }
+                $null = Assert-Sec215ActionInputGuard -Window $owner -Stage 'expand'
                 $mode = Expand-Sec215ActionElement $target
                 if ($mode -ne 'uia-expand') {
                     $mode = Invoke-Sec215ActionFallback $action $window $target 'click-expander' $trace
@@ -250,7 +314,10 @@ try {
                 $target = Find-Sec215ActionElement $window $action.target $trace
                 if ($null -eq $target) { throw ('target not found: ' + [string]$trace['selector']) }
                 $selectorUsed = [string]$trace['selector']
-                if (-not (Click-Sec215ActionElement $target 'right')) { throw 'right click failed' }
+                $owner = Get-Sec215ActionOwnerWindow $target
+                if ($null -eq $owner) { $owner = $window }
+                if (-not (Focus-Sec215ActionWindow $owner)) { throw 'focus failed before rightClick' }
+                if (-not (Click-Sec215ActionElement $target 'right' -Window $owner -Stage 'rightClick')) { throw 'right click failed' }
                 $inputSent = $true
                 $menuOpened = Wait-Sec215ActionCondition { Test-Sec215ActionMenuPresent $window } $timeoutMs 100
                 $menuItems = @(Get-Sec215ActionMenuItems $window)
@@ -278,20 +345,28 @@ try {
 
 $completedAt = Get-Sec215UtcNow
 $statusAfter = Read-Sec215ActionEventStatus -RoundPath $RoundPath
-if ($statusBefore.available -and $statusAfter.available -and
+$stopReasons = New-Object System.Collections.Generic.List[string]
+if ($errorText -match '^(focus failed|input guard failed|real-key|right click failed)') {
+    $stopReasons.Add('input guard/focus failure')
+}
+$newEventDuringAction = ($statusBefore.available -and $statusAfter.available -and
     $null -ne $statusBefore.newEventsTotal -and $null -ne $statusAfter.newEventsTotal -and
-    [int64]$statusAfter.newEventsTotal -gt [int64]$statusBefore.newEventsTotal) {
+    [int64]$statusAfter.newEventsTotal -gt [int64]$statusBefore.newEventsTotal)
+if ($newEventDuringAction) { $stopReasons.Add('new event during action') }
+if ($stopReasons.Count -gt 0) {
     $stopRequired = $true
     $success = $false
-    if (-not $errorText) { $errorText = 'new event during action' }
+    if ([string]::IsNullOrWhiteSpace($errorText)) { $errorText = $stopReasons[0] }
     $stopPath = Join-Path $RoundPath 'STOP_NEW_BUSINESS.json'
     Write-Sec215AtomicJson -Path $stopPath -Value ([ordered]@{
         schemaVersion = 1
         at = Get-Sec215UtcNow
-        reason = 'new event during action'
+        reason = ($stopReasons -join '; ')
         intentId = $IntentId
-        newEventsBefore = $statusBefore.newEventsTotal
-        newEventsAfter = $statusAfter.newEventsTotal
+        actionError = $errorText
+        inputEvidence = @(Get-Sec215ActionInputEvidence)
+        newEventsBefore = if ($statusBefore.available) { $statusBefore.newEventsTotal } else { $null }
+        newEventsAfter = if ($statusAfter.available) { $statusAfter.newEventsTotal } else { $null }
     })
 }
 
@@ -317,6 +392,9 @@ $result = [ordered]@{
     selectorUsed = $selectorUsed
     selectorTrace = @($trace.Keys | ForEach-Object { [string]$_ + '=' + [string]$trace[$_] })
     fallbackUsed = $fallbackUsed
+    inputEvidence = @(Get-Sec215ActionInputEvidence)
+    foregroundAfter = Get-Sec215ActionForegroundInfo
+    focusedAfter = Get-Sec215ActionFocusedElement
     readback = $readback
     eventStatusBefore = $statusBefore
     eventStatusAfter = $statusAfter
