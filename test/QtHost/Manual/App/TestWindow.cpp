@@ -8162,6 +8162,130 @@ bool TestWindow::StopSession()
     hide();
     return true;
 }
+void TestWindow::ResetPhasedStop()
+{
+    m_stopPhase = 0;
+    m_stopReportIndex = 0;
+    m_stopReportIds.clear();
+    m_stopModuleIndex = 0;
+    m_stopModulesBusy = false;
+    m_stopCurrentDescriptor.reset();
+    m_stopViewIndex = 0;
+}
+
+bool TestWindow::StopSessionPhased()
+{
+    // 每次调用只推进一个有界步骤，返回 false 表示尚未完成、由关闭控制器
+    // 在 100 ms 重试中继续；返回 true 表示停止已完整收口。
+    constexpr int phaseInit = 0;
+    constexpr int phaseReportCancel = 1;
+    constexpr int phaseReportRemove = 2;
+    constexpr int phaseModules = 3;
+    constexpr int phaseRuntime = 4;
+    constexpr int phaseRecords = 5;
+    constexpr int phaseViews = 6;
+    constexpr int phaseDone = 7;
+
+    if (m_stopPhase == phaseInit) {
+        StopStageTiming totalTiming("StopSessionPhased.Init");
+        m_responseStep = "Session.Stop";
+        if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
+        if (!m_isClosing) { StopStageTiming timing("StopSessionPhased.SaveLayout"); SaveLayout(); }
+        m_layoutTimer.stop();
+        m_isClosing = true;
+        m_openVolume->setEnabled(false);
+        m_stop->setEnabled(false);
+        { StopStageTiming timing("StopSessionPhased.WorkflowStop"); GetRuntime().workflow.Stop(); }
+        { StopStageTiming timing("StopSessionPhased.PumpStop"); GetRuntime().pump.Stop(); }
+        m_stopReportIds.clear();
+        for (const auto& id : m_report->GetReportIds()) m_stopReportIds.push_back(id);
+        m_stopPhase = phaseReportCancel;
+        return false;
+    }
+    if (m_stopPhase == phaseReportCancel) {
+        bool isReportsCancelled = false;
+        { StopStageTiming timing("StopSessionPhased.ReportCancel"); isReportsCancelled = m_report->CancelTasks(true); }
+        if (!isReportsCancelled) {
+            ShowMessage("正在结束报告任务，资源已保留；请稍候再关闭。");
+            return false;
+        }
+        m_stopPhase = phaseReportRemove;
+        return false;
+    }
+    if (m_stopPhase == phaseReportRemove) {
+        // 每次只删除一个报告，避免一次性删除/刷新造成的长 UI 阻塞。
+        if (m_stopReportIndex < m_stopReportIds.size()) {
+            StopStageTiming timing(QString("StopSessionPhased.ReportRemove.%1").arg(m_stopReportIndex));
+            m_report->RemoveReport(m_stopReportIds[m_stopReportIndex++]);
+            return false;
+        }
+        m_stopPhase = phaseModules;
+        return false;
+    }
+    if (m_stopPhase == phaseModules) {
+        const auto& modules = GetRuntime().modules;
+        if (m_stopModuleIndex < modules.size()) {
+            auto* module = modules[m_stopModuleIndex++];
+            StopStageTiming timing(QString("StopSessionPhased.ModuleCancel.%1").arg(m_stopModuleIndex - 1));
+            module->CancelReadTasks();
+            module->GetStatisticsWidget()->Cancel();
+            module->GetGrayStatisticsWidget()->Cancel();
+            if (module->onSessionClosing) module->onSessionClosing();
+            m_stopModulesBusy = m_stopModulesBusy || module->property("readTasksBusy").toBool();
+            return false;
+        }
+        if (m_stopModulesBusy) {
+            // 读取任务尚未收口：下一 tick 重新逐模块取消一次（幂等）。
+            m_stopModulesBusy = false;
+            m_stopModuleIndex = 0;
+            ShowMessage("正在结束读取任务，请稍候再关闭。");
+            return false;
+        }
+        m_stopPhase = phaseRuntime;
+        return false;
+    }
+    if (m_stopPhase == phaseRuntime) {
+        const auto session = GetRuntime().runtime.GetSession();
+        m_stopCurrentDescriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
+        bool isRuntimeStopped = false;
+        { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = GetRuntime().runtime.Stop(); }
+        if (!isRuntimeStopped) {
+            ShowMessage("正在结束当前任务，请稍候再关闭。");
+            return false;
+        }
+        m_stopPhase = phaseRecords;
+        return false;
+    }
+    if (m_stopPhase == phaseRecords) {
+        { StopStageTiming timing("StopSessionPhased.RecordsStopPending"); GetRuntime().records.StopPending(m_stopCurrentDescriptor); }
+        m_stopPhase = phaseViews;
+        return false;
+    }
+    if (m_stopPhase == phaseViews) {
+        // 每次只拆除一个视图，避免四视图 VTK 资源同时销毁造成长阻塞。
+        if (m_stopViewIndex < GetRuntime().views.size()) {
+            StopStageTiming timing(QString("StopSessionPhased.ViewDetach.%1").arg(m_stopViewIndex));
+            GetRuntime().views[m_stopViewIndex++].widget->setRenderWindow(
+                static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
+            return false;
+        }
+        m_stopPhase = phaseDone;
+        return false;
+    }
+    if (m_stopPhase == phaseDone) {
+        { StopStageTiming timing("StopSessionPhased.Done"); if (m_isReady) AppendLog("测试会话已停止。"); }
+        { StopStageTiming timing("StopSessionPhased.LogFlush"); StopLogWriter(); }
+        m_isReady = false;
+        m_renderMode->setEnabled(false);
+        SampleResponse();
+        m_responseTimer.stop();
+        hide();
+        m_stopPhase = phaseDone + 1;
+        return true;
+    }
+    return true;
+}
+
 bool TestWindow::IsCloseTimedOut() const
 {
     return std::chrono::steady_clock::now() >= m_closeDeadline;
@@ -8187,7 +8311,8 @@ void TestWindow::AttemptClose()
         isStopped = false;
     }
     else {
-        isStopped = StopSession();
+        // 关闭控制器使用阶段化停止：每次只推进一个有界步骤。
+        isStopped = StopSessionPhased();
     }
     m_closeAttemptInFlight = false;
     if (trace)
@@ -8257,6 +8382,7 @@ void TestWindow::closeEvent(QCloseEvent* event)
         }
         m_closeTimedOut = false;
         m_closeAttempts = 0;
+        ResetPhasedStop();
         m_closeRequestedAt = std::chrono::steady_clock::now();
         m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
         AttemptClose();
@@ -8267,6 +8393,7 @@ void TestWindow::closeEvent(QCloseEvent* event)
     }
     if (!m_closeRequested) {
         m_closeRequested = true;
+        ResetPhasedStop();
         m_closeRequestedAt = std::chrono::steady_clock::now();
         m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
         AppendLog("正在关闭测试会话，停止计算并释放视图资源。");

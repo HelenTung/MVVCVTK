@@ -21,6 +21,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <vtkGenericOpenGLRenderWindow.h>
@@ -233,6 +234,10 @@ private:
     void HandleCloseTimeout();
     void FinishClose(QCloseEvent* event);
     bool IsCloseTimedOut() const;
+    // 关闭控制器的阶段化 StopSession：每次只推进一个有界步骤，未完成返回 false，
+    // 由既有 100 ms 重试继续；不改变其它调用方的同步 StopSession 语义。
+    bool StopSessionPhased();
+    void ResetPhasedStop();
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
     void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first);
@@ -521,6 +526,14 @@ private:
     std::chrono::steady_clock::time_point m_closeDeadline{};
     // 仅测试 trace/单飞断言用；不改变关闭语义。
     bool m_closeAttemptInFlight = false;
+    // 阶段化停止状态（仅关闭控制器使用）。
+    int m_stopPhase = 0;
+    std::size_t m_stopReportIndex = 0;
+    std::vector<QString> m_stopReportIds;
+    std::size_t m_stopModuleIndex = 0;
+    bool m_stopModulesBusy = false;
+    std::optional<ImageDescriptor> m_stopCurrentDescriptor;
+    std::size_t m_stopViewIndex = 0;
     bool m_isReady = false;
     // 测试侧模态自动应答状态；未武装时产品弹窗照常阻塞真实 UI。
     QTimer* m_modalWatchdog = nullptr;
