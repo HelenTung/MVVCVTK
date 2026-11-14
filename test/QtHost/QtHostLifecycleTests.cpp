@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -556,11 +557,12 @@ int GetLifecycleFailCount()
         const std::optional<bool> isDispatcherThrowing) {
         const auto initialCount =
             VtkAppHostSession::GetPendingStopCount();
-        int diagnosticCount = 0;
         auto config = GetSessionConfig();
-        config.sendDiagnostic = [&diagnosticCount](const std::string&) {
-            ++diagnosticCount;
-        };
+        // B4 removed the public diagnostic hook; the host still writes the same
+        // message to stderr, so the test observes its own stderr capture.
+        std::ostringstream diagnostics;
+        auto* previousError = std::cerr.rdbuf(diagnostics.rdbuf());
+        const auto restoreError = [&] { std::cerr.rdbuf(previousError); };
         if (isDispatcherThrowing) {
             config.sendOwnerTask = [isDispatcherThrowing](
                 std::function<void()>) {
@@ -572,7 +574,7 @@ int GetLifecycleFailCount()
         }
         auto session = std::make_unique<VtkAppHostSession>(
             std::move(config));
-        if (!session->BuildSession()) return false;
+        if (!session->BuildSession()) { restoreError(); return false; }
         const auto* endpoint = session->GetPrimaryEndpoint();
         vtkWeakPointer<vtkRenderWindowInteractor> interactor =
             endpoint ? endpoint->interactor : nullptr;
@@ -581,6 +583,8 @@ int GetLifecycleFailCount()
                 session.reset();
             });
         worker.join();
+        restoreError();
+        const bool hasDiagnostic = !diagnostics.str().empty();
         const bool isRetained = interactor
             && VtkAppHostSession::GetPendingStopCount()
                 == initialCount + 1;
@@ -589,7 +593,7 @@ int GetLifecycleFailCount()
         return isRetained
             && isReleased
             && !interactor
-            && diagnosticCount > 0
+            && hasDiagnostic
             && VtkAppHostSession::GetPendingStopCount()
                 == initialCount;
     };

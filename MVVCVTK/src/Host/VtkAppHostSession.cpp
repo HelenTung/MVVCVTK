@@ -410,11 +410,6 @@ VtkAppHostSession::Impl::~Impl()
 void VtkAppHostSession::Impl::SendDiagnostic(
     const std::string& message) const noexcept
 {
-    try {
-        if (config.sendDiagnostic) config.sendDiagnostic(message);
-    }
-    catch (...) {
-    }
     try { std::cerr << message << '\n'; }
     catch (...) {
     }

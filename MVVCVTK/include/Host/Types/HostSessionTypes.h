@@ -210,9 +210,6 @@ struct HostSessionConfig {
     // 可选的 owner-thread 投递器。Qt 宿主可映射到自己的事件循环；
     // session 在错误线程最终释放时只投递 Stop，不直接访问 VTK。
     std::function<bool(std::function<void()>)> sendOwnerTask;
-    // 立即消费的生命周期诊断；回调不得抛异常或缓存 message 引用。
-    // B2 Phase 1 deprecated; removal in B4.
-    std::function<void(const std::string& message)> sendDiagnostic;
     // 构建时冻结；HostDriven 不创建周期 timer，也不由 style 即时 Render。
     HostDriveMode driveMode = HostDriveMode::Native;
     // 仅 HostDriven 使用。任意线程的可合并门铃；可能在发送函数返回前调用。只能线程安全地排队，
