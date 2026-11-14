@@ -232,13 +232,13 @@
   "runtime": [
     {
       "path": "runtime/inner-observer.ps1",
-      "bytes": 39594,
-      "sha256": "04DA4DC1940A5823BB351F2FD66D198C82A23A2232BD0E15157C6782DD3F8B4E"
+      "bytes": 40595,
+      "sha256": "A010F0551CA39B62F7DF216E563C2FD026C036C5773ACC71AE0154F848BC3FED"
     },
     {
       "path": "runtime/outer-host.ps1",
-      "bytes": 30120,
-      "sha256": "622C1F93C5B06B15CB69D23747D2BFCD548DBC077A2688B316ECB0F2EF748938"
+      "bytes": 30766,
+      "sha256": "78301716C72CBEB04E1DD6E1748891E759C4DDAE302B7CA13E1FDC3FED2E91D0"
     },
     {
       "path": "runtime/Start-Sec215Controller.ps1",
@@ -264,8 +264,8 @@
   "runtimeTests": [
     {
       "path": "tests/Test-RuntimeIntegration.ps1",
-      "bytes": 7588,
-      "sha256": "F0AE8FF693A11088084B2C838823AE8E846C304BEE0C2AAC0DE0EAB3414EB0BC"
+      "bytes": 10594,
+      "sha256": "E3C9CE3885A155A0AEF8C93C6118CDA26DF95451D5116A13E277590854F7F0BD"
     }
   ]
 }

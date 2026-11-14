@@ -171,7 +171,25 @@ try{
     $observerPriorityReadback=$observer.PriorityClass.ToString()
     if($observerPriorityReadback -ne 'High'){throw ('observer priority readback '+$observerPriorityReadback)}
     $observerPrioritySet=$true
-}catch{$path=Write-OuterStop 'observer priority set/readback failed' @{error=$_.Exception.Message};Write-WorkerStop 'outer priority failure'|Out-Null;Stop-OwnedTree 'observer_priority_failed';throw ('observer priority failure: '+$path)}
+}catch{
+    $observerAlive=$null
+    try{$observerAlive=if($observer){-not $observer.HasExited}else{$null}}catch{$observerAlive=$null}
+    $priorityFailureDetails=@{
+        error=$_.Exception.Message
+        observerPid=if($observer){$observer.Id}else{$null}
+        observerAlive=$observerAlive
+        priorityAttempt='High'
+        priorityReadback=$observerPriorityReadback
+        workerReadyPath=$readyPath
+        workerReadyAt=if(Test-Path -LiteralPath $readyPath){(Get-Item -LiteralPath $readyPath).LastWriteTimeUtc.ToString('o')}else{$null}
+        priorityReadyPath=$priorityReadyPath
+        stage='worker-ready-before-qt'
+    }
+    $path=Write-OuterStop 'observer priority set/readback failed' $priorityFailureDetails
+    Write-WorkerStop 'outer priority failure'|Out-Null
+    Stop-OwnedTree 'observer_priority_failed'
+    throw ('observer priority failure: '+$path)
+}
 $observerPriorityReadyAt=(Get-Date).ToString('o')
 $observerPriorityReady=@{at=$observerPriorityReadyAt;observerPid=$observer.Id;priority=$observerPriorityReadback;outerWrapperPid=$PID;observerScriptSha=$ObserverScriptSha;outerScriptSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;prioritySetBeforeQt=$true;workerReadyPath=$readyPath;workerReadyAt=(Get-Item -LiteralPath $readyPath).LastWriteTimeUtc.ToString('o')}
 $observerPriorityReady|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $priorityReadyPath -Encoding utf8

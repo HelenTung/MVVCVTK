@@ -24,6 +24,7 @@ param(
     [int]$ProcessPollMs=850,
     [int]$SampleGapStopMs=6000,
     [string]$PriorityReadyPath='',
+    [int]$PriorityReadyWaitMs=20000,
     [string]$Sec215ConfigPath='',
     [string]$RuntimeManifestPath='',
     [string]$ActionGateMode='degraded',
@@ -57,6 +58,7 @@ if($FinalQueryWaitMs -lt 5000 -or $FinalQueryWaitMs -gt 120000){throw 'invalid f
 if($WorkerStopGraceMs -lt 1000 -or $WorkerStopGraceMs -gt 60000){throw 'invalid worker stop grace'}
 if($EventQueryIntervalMs -lt 5000 -or $EventQueryIntervalMs -gt 300000){throw 'invalid event query interval'}
 if($QueryTimeoutMs -lt 2000 -or $QueryTimeoutMs -gt 60000){throw 'invalid query timeout'}
+if($PriorityReadyWaitMs -lt 5000 -or $PriorityReadyWaitMs -gt 120000){throw 'invalid priority ready wait'}
 if($ActionGateMode -ne 'degraded'){throw 'obsolete or unsupported ActionGateMode'}
 if(-not [string]::IsNullOrWhiteSpace($PriorityReadyPath) -and -not [IO.Path]::IsPathRooted($PriorityReadyPath)){throw 'invalid priority ready path'}
 if($Phase -eq 'P4'){throw 'P4 is outside SEC167 fallback scope'}
@@ -129,19 +131,6 @@ if([string]::IsNullOrWhiteSpace($seed) -or -not [IO.Path]::IsPathRooted($seed)){
 if($SeedLayoutSha -notmatch '^[0-9A-Fa-f]{64}$'){throw 'invalid seed SHA'}
 if((Get-FileHash -LiteralPath $seed).Hash -ne $SeedLayoutSha){throw 'seed mismatch'}
 New-Item -ItemType Directory -Path $round -ErrorAction Stop|Out-Null;New-Item -ItemType Directory -Path (Join-Path $round 'tmp')|Out-Null;Copy-Item -LiteralPath $seed -Destination (Join-Path $round 'layout.ini')
-$priorityReadySeenAt=$null
-if(-not [string]::IsNullOrWhiteSpace($PriorityReadyPath)){
-    $priorityDeadline=(Get-Date).AddSeconds(20)
-    while(-not (Test-Path -LiteralPath $PriorityReadyPath)){
-        if((Get-Date) -gt $priorityDeadline){$gatePath=Write-PreflightStop 'observer priority ready timeout' @{path=$PriorityReadyPath};throw ('observer priority ready timeout: '+$gatePath)}
-        Start-Sleep -Milliseconds 50
-    }
-    $priorityReady=$null
-    try{$priorityReady=Get-Content -LiteralPath $PriorityReadyPath -Raw|ConvertFrom-Json}catch{$gatePath=Write-PreflightStop 'observer priority ready unreadable' @{path=$PriorityReadyPath;error=$_.Exception.Message};throw ('observer priority ready unreadable: '+$gatePath)}
-    if($null -eq $priorityReady -or [int]$priorityReady.observerPid -ne $PID -or [string]$priorityReady.priority -ne 'High'){$gatePath=Write-PreflightStop 'observer priority readback mismatch' @{path=$PriorityReadyPath;expectedPid=$PID;observedPid=$priorityReady.observerPid;priority=$priorityReady.priority};throw ('observer priority readback mismatch: '+$gatePath)}
-    $priorityReadySeenAt=(Get-Date).ToString('o')
-    Save 'priority-ready-seen.json' @{at=$priorityReadySeenAt;observerPid=$PID;priority=[string]$priorityReady.priority;priorityReadyPath=$PriorityReadyPath;outerWrapperPid=$priorityReady.outerWrapperPid;prioritySetBeforeQt=$true}
-}
 $resourceStreamPath=Join-Path $round 'resource-samples.ndjson'
 $resourceWriter=$null;$resourceStream=$null
 try{
@@ -203,6 +192,24 @@ if($null -eq $firstStatus -or $firstStatus.valid -ne $true){$gatePath=Write-Pref
 $workerIdentity=Read-Sec215Json -Path (Join-Path $round 'event-worker-start.json')
 $workerPid=if($workerIdentity -and $workerIdentity.identity){[int]$workerIdentity.identity.pid}else{$null}
 $sessionStart=Read-Sec215Json -Path $sessionStartPath
+# Priority handshake must run after the real WorkerSession is ready and before Qt launch.
+# Outer-host sets observer High only after event-worker-ready.json; waiting here breaks the old
+# inner(priority-ready) <-> outer(worker-ready) startup deadlock while preserving PID/High checks.
+$priorityReadySeenAt=$null
+if(-not [string]::IsNullOrWhiteSpace($PriorityReadyPath)){
+    $priorityWaitStartedAt=(Get-Date).ToString('o')
+    Save 'priority-wait-start.json' @{at=$priorityWaitStartedAt;waitMs=$PriorityReadyWaitMs;path=$PriorityReadyPath;workerReadyPath=$readyPath;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null}}
+    $priorityDeadline=(Get-Date).AddMilliseconds($PriorityReadyWaitMs)
+    while(-not (Test-Path -LiteralPath $PriorityReadyPath)){
+        if((Get-Date) -gt $priorityDeadline){$gatePath=Write-PreflightStop 'observer priority ready timeout' @{path=$PriorityReadyPath;waitMs=$PriorityReadyWaitMs;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null}};throw ('observer priority ready timeout: '+$gatePath)}
+        Start-Sleep -Milliseconds 50
+    }
+    $priorityReady=$null
+    try{$priorityReady=Get-Content -LiteralPath $PriorityReadyPath -Raw|ConvertFrom-Json}catch{$gatePath=Write-PreflightStop 'observer priority ready unreadable' @{path=$PriorityReadyPath;error=$_.Exception.Message};throw ('observer priority ready unreadable: '+$gatePath)}
+    if($null -eq $priorityReady -or [int]$priorityReady.observerPid -ne $PID -or [string]$priorityReady.priority -ne 'High'){$gatePath=Write-PreflightStop 'observer priority readback mismatch' @{path=$PriorityReadyPath;expectedPid=$PID;observedPid=if($priorityReady){$priorityReady.observerPid}else{$null};priority=if($priorityReady){$priorityReady.priority}else{$null}};throw ('observer priority readback mismatch: '+$gatePath)}
+    $priorityReadySeenAt=(Get-Date).ToString('o')
+    Save 'priority-ready-seen.json' @{at=$priorityReadySeenAt;observerPid=$PID;priority=[string]$priorityReady.priority;priorityReadyPath=$PriorityReadyPath;outerWrapperPid=$priorityReady.outerWrapperPid;prioritySetBeforeQt=$true;waitMs=$PriorityReadyWaitMs;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};waitStartedAt=$priorityWaitStartedAt}
+}
 SaveJson 'start.json' @{at=(Get-Date).ToString('o');round=$RoundName;phase=$Phase;data=$DataLabel;exe=$Exe;exeBytes=(Get-Item -LiteralPath $Exe).Length;exeSha=$sha;embeddedHead=$Head;wrapperPid=$null;wrapperHandleValid=$false;command=$null;cwd=$round;layoutBeforeSha=(Get-FileHash -LiteralPath (Join-Path $round 'layout.ini')).Hash;seedPath=$seed;seedSha=$SeedLayoutSha;stdout=(Join-Path $round 'ui-stall-stdout.log');stderr='redacted-by-phase';removedEnvKeys=@();workbenchDir=$round;TEMP=(Join-Path $round 'tmp');TMP=(Join-Path $round 'tmp');interactionTiming=$null;observerSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;entry='normal foreground;realGUIload and SkyOS input;no driver/autoload';allowedBuildRoot=$capRoot;capRootPolicy='identity only; strict zero-build';stopFileName=$StopFileName;stopMarkerPaths=$stopMarkerPaths;forwardedI47Args=$I47PerfWaitArgs;authority='SEC119/#94-341 + SEC167 strict zero-build';strictZeroBuild=$true;functionalOnlyNoTiming=$true;priorityReadySeenAt=$priorityReadySeenAt;priorityReadyPath=$PriorityReadyPath;prioritySetBeforeQt=($null -ne $priorityReadySeenAt);actionGateMode=$ActionGateMode;eventQueryMode='scheduled-incremental';workerPid=$workerPid;workerSessionPid=$session.Id;workerSessionHandleValid=$sessionHandleValid;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};jobAssigned=if($sessionStart){$sessionStart.jobAssigned}else{$null};assignMode=if($sessionStart){$sessionStart.assignMode}else{$null};consumerSetVerified=$script:consumerSetVerified;sec215ConfigPath=$Sec215ConfigPath;runtimeManifestPath=$RuntimeManifestPath}
 $psi=[Diagnostics.ProcessStartInfo]::new();$psi.FileName=$env:ComSpec;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WorkingDirectory=$round
 $removed=@();foreach($k in @($psi.Environment.Keys)){if($k -match '^MVVCVTK_(DATA_UNLOAD_DIAG$|I52_CANCEL_TRACE$|F2_|F3_|USERFLOW_|VOLUME_GPU_LOG$)'){$removed+=$k;[void]$psi.Environment.Remove($k)}}

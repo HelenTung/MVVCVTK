@@ -73,7 +73,38 @@ Assert-True ($LASTEXITCODE -ne 0) 'controller_rejects_obsolete' ('rc='+$LASTEXIT
 & $pwsh -NoProfile -File (Join-Path $runtimeRoot 'outer-host.ps1') -ObserverScript 'x' -ObserverScriptSha ('A'*64) -RoundName 'R' -Exe 'x' -ExpectedSha ('A'*64) -Head 'x' -Launcher 'x' -BasePath $EvidenceDir -CapRoot $EvidenceDir -WindowStart '2026-01-01T00:00:00+08:00' -BusinessStop '2026-01-01T00:10:00+08:00' -HardEnd '2026-01-01T00:20:00+08:00' -EventQueryGapStopMs 10000 *> (Join-Path $EvidenceDir 'outer-obsolete.log')
 Assert-True ($LASTEXITCODE -ne 0) 'outer_rejects_obsolete' ('rc='+$LASTEXITCODE)
 
-# 5. Runtime manifest covers all core files and all runtime scripts.
+# 5. Startup order regression: inner starts the real WorkerSession before waiting for outer
+#    priority-ready; outer sets observer High only after worker-ready and writes priority-ready
+#    before inner launches Qt. This is the 2026-11-14 deadlock fix.
+$innerPath=Join-Path $runtimeRoot 'inner-observer.ps1'
+$outerPath=Join-Path $runtimeRoot 'outer-host.ps1'
+$innerText=Get-Content -LiteralPath $innerPath -Raw -Encoding UTF8
+$outerText=Get-Content -LiteralPath $outerPath -Raw -Encoding UTF8
+$innerSessionIndex=$innerText.IndexOf('Start-Sec215WorkerSession.ps1')
+$innerWorkerReadyIndex=$innerText.IndexOf('event-worker-ready.json')
+$innerPriorityWaitIndex=$innerText.IndexOf('observer priority ready timeout')
+$innerQtLaunchIndex=$innerText.IndexOf('launcher start failed')
+Assert-True ($innerSessionIndex -ge 0 -and $innerWorkerReadyIndex -gt $innerSessionIndex -and $innerPriorityWaitIndex -gt $innerWorkerReadyIndex -and $innerQtLaunchIndex -gt $innerPriorityWaitIndex) 'inner_startup_order' ('session='+$innerSessionIndex+' ready='+$innerWorkerReadyIndex+' priority='+$innerPriorityWaitIndex+' qt='+$innerQtLaunchIndex)
+Assert-True ($innerText -notmatch 'AddSeconds\(20\)') 'inner_no_hardcoded_20s' ''
+Assert-True ($innerText -match '\$PriorityReadyWaitMs') 'inner_priority_wait_param' ''
+Assert-True ($innerText -match 'invalid priority ready wait') 'inner_priority_wait_validation' ''
+Assert-True ($innerText -match 'priority-wait-start\.json' -and $innerText -match 'priority-ready-seen\.json') 'inner_priority_evidence' ''
+$outerWorkerReadyIndex=$outerText.IndexOf('event-worker-ready.json')
+$outerPrioritySetIndex=$outerText.IndexOf('PriorityClass=[Diagnostics.ProcessPriorityClass]::High')
+$outerPriorityWriteIndex=$outerText.IndexOf('observerPriorityReady|ConvertTo-Json')
+Assert-True ($outerWorkerReadyIndex -ge 0 -and $outerPrioritySetIndex -gt $outerWorkerReadyIndex -and $outerPriorityWriteIndex -gt $outerPrioritySetIndex) 'outer_startup_order' ('ready='+$outerWorkerReadyIndex+' high='+$outerPrioritySetIndex+' write='+$outerPriorityWriteIndex)
+Assert-True ($outerText -match 'observer priority set/readback failed' -and $outerText -match 'observerAlive') 'outer_priority_diagnostics' ''
+$orderBase=Join-Path $EvidenceDir 'startup-order'
+New-Item -ItemType Directory -Path $orderBase -Force|Out-Null
+$orderStart=(Get-Date).AddMinutes(-1).ToString('o')
+$orderStop=(Get-Date).AddMinutes(10).ToString('o')
+$orderEnd=(Get-Date).AddMinutes(20).ToString('o')
+$badBudgetLog=Join-Path $orderBase 'bad-budget.log'
+& $pwsh -NoProfile -File $innerPath -RoundName 'R' -Exe 'x' -ExpectedSha ('A'*64) -Head 'x' -Launcher 'x' -BasePath $orderBase -CapRoot $orderBase -WindowStart $orderStart -BusinessStop $orderStop -HardEnd $orderEnd -PriorityReadyWaitMs 100 *> $badBudgetLog
+$badBudgetText=Get-Content -LiteralPath $badBudgetLog -Raw -Encoding UTF8
+Assert-True ($LASTEXITCODE -ne 0 -and $badBudgetText -match 'invalid priority ready wait') 'inner_rejects_bad_priority_wait' ('rc='+$LASTEXITCODE)
+
+# 6. Runtime manifest covers all core files and all runtime scripts.
 $manifest=Read-Json (Join-Path $coreRoot 'MANIFEST_RUNTIME.json')
 $coreCount=if($manifest){@($manifest.core).Count}else{0}
 $runtimeCount=if($manifest){@($manifest.runtime).Count}else{0}
