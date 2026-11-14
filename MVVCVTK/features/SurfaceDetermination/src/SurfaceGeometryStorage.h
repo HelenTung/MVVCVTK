@@ -184,13 +184,14 @@ inline bool BuildPreparedInputsMaterialized(const SurfacePreparedGeometry& store
 
 inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
     SurfaceAlgorithmResult& result,const std::string& frame,bool completeBoundary,const SurfaceCancelCheck& cancelled,
-    const std::shared_ptr<const SurfacePreparedGeometry>& parent={},const WorkLimit& materializeBudget={})
+    const std::shared_ptr<const SurfacePreparedGeometry>& parent={},const WorkLimit& materializeBudget={},
+    const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
 {
     if(cancelled && cancelled())return {};
     auto stored=std::make_shared<SurfacePreparedGeometry>();
-    stored->points=result.points.GetReadSnapshot();stored->triangles=result.triangleIndices.GetReadSnapshot();
-    stored->validity=result.triangleValidity.GetReadSnapshot();stored->objects=result.objects.GetReadSnapshot();
-    stored->selection=result.selection.GetReadSnapshot();
+    stored->points=result.points.GetReadSnapshot(flushPolicy);stored->triangles=result.triangleIndices.GetReadSnapshot(flushPolicy);
+    stored->validity=result.triangleValidity.GetReadSnapshot(flushPolicy);stored->objects=result.objects.GetReadSnapshot(flushPolicy);
+    stored->selection=result.selection.GetReadSnapshot(flushPolicy);
     if(parent){stored->mesh=parent->mesh;stored->display=parent->display;}
     else {
     SurfacePrepDetail::PreparedMeshInputs inputs;
@@ -221,7 +222,7 @@ inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
         if(stored->selection.size()>selectedTriangles.max_size()/3)throw std::length_error("Selection triangle count overflows.");
         selectedTriangles.reserve(stored->selection.size()*3);
         for(std::size_t i=0;i<stored->selection.size()*3;++i){if((i&1023U)==0 && cancelled && cancelled())return {};selectedTriangles.push_back(i);}
-        stored->selectionMesh=MeshPayloadBuilder::Build(positions,selectedTriangles.Finish(),{{"selection.barycentric",3,barycentric,0}},frame,{{"selection.parent-triangle",1,parents,0}},cancelled);
+        stored->selectionMesh=MeshPayloadBuilder::Build(positions,selectedTriangles.Finish(flushPolicy),{{"selection.barycentric",3,barycentric,0}},frame,{{"selection.parent-triangle",1,parents,0}},cancelled);
         if(!stored->selectionMesh)return {};
     }
     return stored;

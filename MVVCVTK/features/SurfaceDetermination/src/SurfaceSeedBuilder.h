@@ -62,5 +62,8 @@ class SurfaceSeedBuilder final
                                        PagedArray<SurfaceSeedTriangle> &triangles,
                                        SurfaceExecutionStats &statistics,
                                        // 0=按系统可用物理内存；单元测试传很小的值强制 PagedMap 路径。
-                                       std::uint64_t denseEdgesAvailableBytes = 0);
+                                       std::uint64_t denseEdgesAvailableBytes = 0,
+                                       // 内部刷盘策略；默认 Sync 与既有行为一致。
+                                       MeshStorage::FlushPolicy flushPolicy =
+                                           MeshStorage::FlushPolicy::Sync);
 };

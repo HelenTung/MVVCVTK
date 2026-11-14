@@ -84,9 +84,10 @@ bool GetBudget(const std::size_t pointCount, const std::size_t triangleCount, co
 
 SurfaceSeedStatus ClipMesh(const std::vector<RoiPlane> &planes, const WorkLimit budget,
                            const std::function<bool()> &cancelled, PagedArray<Point> &points,
-                           PagedArray<SurfaceSeedTriangle> &triangles, SurfaceExecutionStats &stats)
+                           PagedArray<SurfaceSeedTriangle> &triangles, SurfaceExecutionStats &stats,
+                           const MeshStorage::FlushPolicy flushPolicy)
 {
-    PagedMap<std::array<std::uint32_t,3>,std::uint32_t,PagedArrayHash<std::uint32_t,3>> intersections;
+    PagedMap<std::array<std::uint32_t,3>,std::uint32_t,PagedArrayHash<std::uint32_t,3>> intersections({},flushPolicy);
     PagedArray<SurfaceSeedTriangle> clipped;
     std::vector<std::uint32_t> polygon, next;
     polygon.reserve(10);
@@ -248,7 +249,8 @@ SurfaceSeedStatus BuildSeedMesh(
     const RoiReadSnapshot &roi, const double haloModel, const std::uint32_t blockDepth,
     const WorkLimit budget, const std::function<bool()> &cancelled, PagedArray<Point> &points,
     PagedArray<SurfaceSeedTriangle> &triangles, SurfaceExecutionStats &stats,
-    const ScalarReader &readScalar, const std::uint64_t denseEdgesAvailableBytes)
+    const ScalarReader &readScalar, const std::uint64_t denseEdgesAvailableBytes,
+    const MeshStorage::FlushPolicy flushPolicy)
 {
     const auto started = std::chrono::steady_clock::now();
     if ((!grid.scalarValues && (!grid.values || !grid.readScalar)) ||
@@ -576,7 +578,9 @@ SurfaceSeedStatus BuildSeedMesh(
     };
     {
         // 两层只做查找/插入，输出仍按原单元/MC 边顺序创建。
-        std::array<PagedMap<std::uint64_t,std::uint32_t>,2> edgeLayers;
+        std::array<PagedMap<std::uint64_t,std::uint32_t>,2> edgeLayers{
+            PagedMap<std::uint64_t,std::uint32_t>({},flushPolicy),
+            PagedMap<std::uint64_t,std::uint32_t>({},flushPolicy)};
         const auto *cases = vtkMarchingCubesTriangleCases::GetCases();
         // 临时计时探针（仅本地定位，不合入）。
         double totalFillMs = 0, totalScanMs = 0;
@@ -1106,7 +1110,7 @@ SurfaceSeedStatus BuildSeedMesh(
     releaseCache();
     if (roi)
     {
-        const auto status = ClipMesh(planes, budget, cancelled, points, triangles, stats);
+        const auto status = ClipMesh(planes, budget, cancelled, points, triangles, stats, flushPolicy);
         if (status != SurfaceSeedStatus::Succeeded)
             return status;
     }
@@ -1137,7 +1141,8 @@ SurfaceSeedStatus SurfaceSeedBuilder::BuildMesh(
     const double haloModel, const std::uint32_t blockDepth, const WorkLimit budget,
     const std::function<bool()> &cancelled, PagedArray<Point> &points,
     PagedArray<SurfaceSeedTriangle> &triangles, SurfaceExecutionStats &stats,
-    const std::uint64_t denseEdgesAvailableBytes)
+    const std::uint64_t denseEdgesAvailableBytes,
+    const MeshStorage::FlushPolicy flushPolicy)
 {
     if (grid.audit) *grid.audit = {};
     for (unsigned axis = 0; axis < 3; ++axis) {
@@ -1160,7 +1165,7 @@ SurfaceSeedStatus SurfaceSeedBuilder::BuildMesh(
             else return value;
         };
         return BuildSeedMesh<decltype(hasMask)::value>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                             points, triangles, stats, read, denseEdgesAvailableBytes);
+                             points, triangles, stats, read, denseEdgesAvailableBytes, flushPolicy);
         };
         if (grid.materialRange) {
             if (grid.validity) return selected(std::true_type{}, std::true_type{});
@@ -1190,7 +1195,7 @@ SurfaceSeedStatus SurfaceSeedBuilder::BuildMesh(
     const auto read = [&](std::size_t index) { return grid.readScalar(grid.values, index); };
     if (grid.validity)
         return BuildSeedMesh<true>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                                  points, triangles, stats, read, denseEdgesAvailableBytes);
+                                  points, triangles, stats, read, denseEdgesAvailableBytes, flushPolicy);
     return BuildSeedMesh<false>(grid, iso, roi, haloModel, blockDepth, budget, cancelled,
-                               points, triangles, stats, read, denseEdgesAvailableBytes);
+                               points, triangles, stats, read, denseEdgesAvailableBytes, flushPolicy);
 }
