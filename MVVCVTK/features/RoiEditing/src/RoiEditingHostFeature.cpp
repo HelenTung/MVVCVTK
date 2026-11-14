@@ -1305,6 +1305,21 @@ public:
             InvokeCompletion(sealed.operation->callback, std::move(cancelled));
         }
     }
+    // 封存区间必须恰好结算一次：ClearDraft/宿主端口若抛出，析构时的 guard
+    // 仍以 Cancelled 结算；正常路径先 Release 再显式结算。
+    struct SealedSettlementGuard final {
+        explicit SealedSettlementGuard(SealedCompletions& value) noexcept
+            : sealed(value) {}
+        ~SealedSettlementGuard() noexcept
+        {
+            if (armed) SettleSealedCompletions(sealed);
+        }
+        void Release() noexcept { armed = false; }
+        SealedSettlementGuard(const SealedSettlementGuard&) = delete;
+        SealedSettlementGuard& operator=(const SealedSettlementGuard&) = delete;
+        SealedCompletions& sealed;
+        bool armed = true;
+    };
     void CancelAsyncCompletions() noexcept
     {
         auto sealed = SealAsyncCompletions();
@@ -2770,8 +2785,10 @@ bool RoiEditingHostFeature::DetachHost()
     // Resource teardown/retries follow; a failed StopWork still terminated the
     // accepted records exactly once.
     auto sealed=state.SealAsyncCompletions();
+    Impl::SealedSettlementGuard guard(sealed);
     state.m_capMailbox->active=false;state.m_capMailbox->pending.clear();
     const bool cleared=state.ClearDraft();
+    guard.Release();
     state.SettleSealedCompletions(sealed);
     if(!cleared)return false;
     state.m_displayQueue.clear();
@@ -2808,8 +2825,10 @@ bool RoiEditingHostFeature::OnHostTick()
         // Source mismatch seals the accepted records, clears the draft, and
         // only then delivers Cancelled; a reentrant Begin keeps its new draft.
         auto sealed=state.SealAsyncCompletions();
+        Impl::SealedSettlementGuard guard(sealed);
         state.m_state.error=RoiError::SourceMismatch;
         const bool cleared=state.ClearDraft();
+        guard.Release();
         state.SettleSealedCompletions(sealed);
         if(!cleared)return false;
     }
@@ -2952,7 +2971,9 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             // Clear the draft before delivery: a reentrant Begin from the
             // Cancelled callback creates the draft that must survive the return.
             auto sealed=state.SealAsyncCompletions();
+            Impl::SealedSettlementGuard guard(sealed);
             result.error=state.ClearDraft() ? RoiError::None:RoiError::Unavailable;
+            guard.Release();
             state.SettleSealedCompletions(sealed);
             break;
         }

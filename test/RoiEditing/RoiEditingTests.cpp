@@ -634,6 +634,14 @@ public:
     bool AttachInput(HostInputBinding value)override{binding=std::move(value);return true;}
     unsigned detachFailures=0,detachCalls=0;
     bool DetachInput(std::string_view)override{++detachCalls;if(detachFailures){--detachFailures;return false;}binding={};return true;}
+    // 注入 ClearDraft 末尾的宿主调用异常：验证封存记录在异常路径仍恰好一次
+    // Cancelled。一次性触发，重试不再抛。
+    bool throwOnSetInputOwner=false;
+    bool SetInputOwner(std::string_view,bool active,const std::vector<std::string>&)override
+    {
+        if(!active && throwOnSetInputOwner){throwOnSetInputOwner=false;throw std::runtime_error("injected SetInputOwner failure");}
+        return false;
+    }
     bool SetActiveViews(const std::vector<std::string>&)override{return true;}
     bool SetViewStatus(const std::vector<std::string>&,const std::string&)override{return true;}
     bool SendSceneDelta(FeatureSceneDelta)override{return true;}
@@ -2436,6 +2444,80 @@ void TestAsyncCompletionContract()
         Require(newCallbacks==1 && newError==RoiError::None && f.editor->GetState().hasDraft,
             "reentrant operation after the source-mismatch tick did not complete");
         Require(DetachEditor(*f.editor),"mismatch-order detach failed");
+    }
+
+    // Exception safety: ClearDraft's host call throws after the sealed record
+    // was removed. Cancel reports Unavailable, yet the record still terminates
+    // exactly once as Cancelled and the retry never settles it again.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"throw-cancel draft failed");
+        int callbacks=0;RoiError cancelled=RoiError::None;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++callbacks;cancelled=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"throw-cancel operation admission failed");
+        Require(f.gate->WaitEntered(),"throw-cancel worker did not enter");
+        f.gate->Release();WaitPrepared(f.prepared);
+        f.host->throwOnSetInputOwner=true;
+        const auto result=f.editor->SendRequest({RoiEditingAction::Cancel});
+        Require(result.error==RoiError::Unavailable,"throw-cancel did not report the injected host failure");
+        Require(callbacks==1 && cancelled==RoiError::Cancelled,
+            "throw-cancel did not settle the sealed record exactly once as Cancelled");
+        Require(!f.editor->GetState().hasDraft,"throw-cancel kept the draft after the injected failure");
+        Require(f.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,
+            "throw-cancel retry failed");
+        Require(callbacks==1,"throw-cancel retry settled the record again");
+        Require(DetachEditor(*f.editor),"throw-cancel detach failed");
+    }
+
+    // Exception safety on the source-mismatch tick: the tick propagates the
+    // injected host failure, but the sealed record is settled once; the retry
+    // tick must not settle it again.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"throw-tick draft failed");
+        int callbacks=0;RoiError cancelled=RoiError::None;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++callbacks;cancelled=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"throw-tick operation admission failed");
+        Require(f.gate->WaitEntered(),"throw-tick worker did not enter");
+        f.gate->Release();WaitPrepared(f.prepared);
+        vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+        std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+        const auto nextSource=f.data->SetPrimaryImage(image)->data->self;
+        f.main->source=nextSource;
+        f.host->throwOnSetInputOwner=true;
+        bool threw=false;
+        try {(void)TickEditor(*f.editor);} catch(...) {threw=true;}
+        Require(threw,"throw-tick did not propagate the injected host failure");
+        Require(callbacks==1 && cancelled==RoiError::Cancelled,
+            "throw-tick did not settle the sealed record exactly once as Cancelled");
+        Require(!f.editor->GetState().hasDraft,"throw-tick kept the draft after the injected failure");
+        Require(TickEditor(*f.editor),"throw-tick retry tick failed");
+        Require(callbacks==1,"throw-tick retry settled the record again");
+        Require(DetachEditor(*f.editor),"throw-tick detach failed");
+    }
+
+    // Exception safety on detach: the failed teardown propagates, keeps the
+    // attachment retryable, and settles the sealed record exactly once.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"throw-detach draft failed");
+        int callbacks=0;RoiError cancelled=RoiError::None;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++callbacks;cancelled=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"throw-detach operation admission failed");
+        Require(f.gate->WaitEntered(),"throw-detach worker did not enter");
+        f.gate->Release();WaitPrepared(f.prepared);
+        f.host->throwOnSetInputOwner=true;
+        bool threw=false;
+        try {(void)f.editor->DetachHost();} catch(...) {threw=true;}
+        Require(threw,"throw-detach did not propagate the injected host failure");
+        Require(callbacks==1 && cancelled==RoiError::Cancelled,
+            "throw-detach did not settle the sealed record exactly once as Cancelled");
+        Require(f.editor->GetState().isAttached,"throw-detach dropped the attachment before retry");
+        Require(DetachEditor(*f.editor),"throw-detach retry failed");
+        Require(callbacks==1,"throw-detach retry settled the record again");
     }
 
     // CancelSave terminates an already accepted deferred commit as Cancelled
