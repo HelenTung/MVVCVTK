@@ -117,6 +117,7 @@ public:
         const DataGraphSnapshot& graph,
         std::string_view name) const = 0;
     virtual ProjectDataSnapshot GetProjectData() const = 0;
+    // B3 Phase 1 deprecated; removal in B5.
     virtual DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const = 0;
     virtual DataRelationStatus GetDataRelation(
         const DataGraphSnapshot& graph,
@@ -166,10 +167,14 @@ public:
     // 返回值仍是本次实际结果；回执可早于返回执行，后处理抛出不撤销已交付的提交事实。
     virtual DataCommitResult SetDataCommit(
         DataTransaction transaction, DataCommitReceipt* receipt = nullptr) = 0;
+    // B3 Phase 1 deprecated; removal in B5. Use ReleaseData below.
     virtual DataLifetimeState SetDataRelease(const DataEntityId& scopeId) = 0;
     virtual std::unique_ptr<DataChangeBatch> StartDataChanges() = 0;
     virtual DataObserverId AttachDataChange(DataChangeCallback callback) = 0;
     virtual bool DetachDataChange(DataObserverId observerId) = 0;
+    // REV5 B3 (C3): appended at the end of the vtable. Only a real core
+    // Released is success; NotFound is not release evidence.
+    virtual DataReleaseResult ReleaseData(const DataEntityId&) { return {}; }
 };
 
 class TrustedDataPort

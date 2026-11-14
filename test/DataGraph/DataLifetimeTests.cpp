@@ -167,8 +167,52 @@ bool GetBatchNotificationsValid()
 }
 }
 
+bool GetReleaseDataCommandTests()
+{
+    // B3 (D-03c): explicit release command; NotFound is not success, live
+    // blockers report StillInUse, only a real release reports Released.
+    DataGraphStore store;
+    if (!Check(store.ReleaseData(store.CreateDataEntityId()).outcome
+            == DataReleaseOutcome::NotFound,
+        "unknown scope was not NotFound")) return false;
+
+    const auto sourceId = store.CreateDataEntityId();
+    const DataRevisionRef sourceRef{sourceId, 1};
+    DataTransaction source;
+    source.outputs.push_back({sourceId, 0, DataTypes::imageGrid3D, {}, BuildImage(), {}});
+    if (!Check(store.SetDataCommit(std::move(source)).status
+            == DataCommitStatus::Succeeded,
+        "release source publish failed")) return false;
+
+    const auto scope = store.CreateDataEntityId();
+    const auto outputId = store.CreateDataEntityId();
+    const DataRevisionRef outputRef{outputId, 1};
+    auto candidate = BuildImage()->CreateMaskSnapshot(
+        std::vector<std::uint8_t>{1, 0});
+    DataTransaction output;
+    output.outputs.push_back({outputId, 0, DataTypes::imageGrid3D,
+        {{"source", sourceRef}}, candidate, {}, scope});
+    output.bindings.push_back({"result", 0, false, {}, outputRef});
+    auto published = store.SetDataCommit(std::move(output));
+    if (!Check(published.status == DataCommitStatus::Succeeded,
+        "release scoped publish failed")) return false;
+    auto held = published.graph.view->GetData(outputRef);
+    if (!Check(store.SetDataCommit(BuildRetirement(scope, outputRef)).status
+            == DataCommitStatus::Succeeded,
+        "release retirement failed")) return false;
+    if (!Check(store.ReleaseData(scope).outcome
+            == DataReleaseOutcome::StillInUse,
+        "live snapshot was reported as Released")) return false;
+    held.reset();
+    if (!Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::Released,
+        "unblocked scope was not Released")) return false;
+    return Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::Released,
+        "released scope was not idempotent");
+}
+
 bool GetDataLifetimeTests()
 {
     return GetAllocationReleased() && GetDependenciesProtected()
-        && GetScopeClosureValid() && GetBatchNotificationsValid();
+        && GetScopeClosureValid() && GetBatchNotificationsValid()
+        && GetReleaseDataCommandTests();
 }

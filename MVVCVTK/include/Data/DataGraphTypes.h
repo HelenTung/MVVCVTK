@@ -224,6 +224,20 @@ struct DataLifetimeState final {
     std::vector<DataLifetimeBlocker> blockers;
 };
 
+// REV5 B3 (C3 public surface): explicit release command result. The old
+// DataLifetimeState getters stay as the deprecated Phase 1 projection.
+enum class DataReleaseOutcome : std::uint8_t {
+    Released,
+    StillInUse,
+    NotFound,
+    Rejected
+};
+
+struct DataReleaseResult final {
+    DataReleaseOutcome outcome = DataReleaseOutcome::Rejected;
+    std::string message;
+};
+
 enum class DataResourceKind : std::uint8_t { Reader, RenderObject };
 
 class DataResourceLease {
@@ -271,6 +285,7 @@ struct DataRevision final {
     std::shared_ptr<const IDataPayload> payload;
     std::optional<DataProvenance> provenance;
     DataEntityId lifetimeScope;
+    // B3 Phase 1 deprecated; DataInternal::DataLifetimeAccess/DataLifetimePort; removal in B5.
     std::weak_ptr<DataLifetimeAccess> lifetime;
     DataLifetimePolicy lifetimePolicy = DataLifetimePolicy::OwnerRetirement;
 };
@@ -463,7 +478,9 @@ struct ProjectDataSnapshot final {
 };
 
 // 数据接纳先形成不可变修订；可选显示组通过独立事务激活。
+// B3 Phase 1 deprecated; DataInternal::LoadStatus/LoadState are internal; removal in B5.
 enum class DataLoadStatus { None, Accepted, Preparing, Active, Failed, Cancelled };
+// B3 Phase 1 deprecated projection; removal in B5.
 struct DataLoadState final {
     DataRevisionRef acceptedRevision;
     DataRevisionRef requestedRevision;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/Internal/RoiPreparedCandidate.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
@@ -31,7 +32,9 @@ struct TestPreparedRoiOperation final : RoiPreparedPayload {
     RoiOperationResult result;
 };
 
-class TestDataPortBase : public TrustedDataPort {
+class TestDataPortBase
+    : public TrustedDataPort
+    , public FeatureInternal::DataLifetimePort {
 public:
     RoiReadResult GetRoi(const DataGraphSnapshot& graph,
         const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef) const override
@@ -137,6 +140,20 @@ public:
     DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override
     {
         return m_store.SetDataRelease(scopeId);
+    }
+    DataReleaseResult ReleaseData(const DataEntityId& scopeId) override
+    {
+        return m_store.ReleaseData(scopeId);
+    }
+    std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
+        const DataEntityId& scopeId) const override
+    {
+        return m_store.GetLifetimeAccess(scopeId);
+    }
+    DataInternal::ReleaseOutcome Release(const DataEntityId& scopeId) override
+    {
+        return static_cast<DataInternal::ReleaseOutcome>(
+            static_cast<std::uint8_t>(m_store.ReleaseData(scopeId).outcome));
     }
     std::unique_ptr<DataChangeBatch> StartDataChanges() override
     {

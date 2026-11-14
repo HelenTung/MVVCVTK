@@ -70,8 +70,13 @@ public:
     VtkSurfaceMeshSnapshot GetSurfaceMesh(
         const DataGraphSnapshot& graph,
         const DataRevisionRef& ref) const override;
+    // B3 Phase 1 deprecated; removal in B5. ReleaseData is the new command.
     DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const override;
     DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override;
+    DataReleaseResult ReleaseData(const DataEntityId& scopeId) override;
+    // Source-only internal lifetime access for FeatureInternal::DataLifetimePort.
+    std::weak_ptr<DataLifetimeAccess> GetLifetimeAccess(
+        const DataEntityId& scopeId) const;
     std::unique_ptr<DataChangeBatch> StartDataChanges() override;
     std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
         const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override;

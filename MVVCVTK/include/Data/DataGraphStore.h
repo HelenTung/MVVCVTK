@@ -27,8 +27,13 @@ public:
         std::string_view name) const;
     ProjectDataSnapshot GetProjectData() const;
 
+    // B3 Phase 1 deprecated; removal in B5.
     DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const;
     DataLifetimeState SetDataRelease(const DataEntityId& scopeId);
+    // Source-only internal access for FeatureInternal::DataLifetimePort.
+    std::weak_ptr<DataLifetimeAccess> GetLifetimeAccess(
+        const DataEntityId& scopeId) const;
+    DataReleaseResult ReleaseData(const DataEntityId& scopeId);
     std::unique_ptr<DataChangeBatch> StartDataChanges();
 
     DataEntityId CreateDataEntityId();
