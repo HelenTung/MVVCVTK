@@ -475,7 +475,7 @@ bool GetRoiExplicitClosureReleased()
     const auto publish=[&](DataRevisionRef input,DataLifetimePolicy policy,const std::string& binding) {
         Source result{{data->CreateDataEntityId(),1},data->CreateDataEntityId()};
         DataTransaction tx;tx.outputs.push_back({result.ref.entityId,0,DataTypes::surfaceMesh,
-            {{"source",input}},mesh(),DataProvenance{"test.feature","derived","1",{}},result.scope,{},policy});
+            {{"source",input}},mesh(),DataProvenance{"test.feature","derived","1",{}},result.scope,policy});
         if(!binding.empty())tx.bindings.push_back({binding,0,true,{},result.ref});
         if(data->SetDataCommit(std::move(tx)).status!=DataCommitStatus::Succeeded)return Source{};
         return result;
