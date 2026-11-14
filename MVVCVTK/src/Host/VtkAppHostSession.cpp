@@ -10,6 +10,7 @@
 #include "Host/Internal/HostStateSnapshot.h"
 #include "Host/Internal/HostStopControl.h"
 #include "Host/Internal/HostTimerConfig.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "Host/HostFrameCoordinator.h"
 #include "Host/HostWorkSignal.h"
 #include "Host/HostInputRegistry.h"
