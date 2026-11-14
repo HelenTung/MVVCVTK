@@ -228,6 +228,15 @@ bool I08TestFlag(const char* name)
 {
     return qgetenv(name) == QByteArrayLiteral("1");
 }
+// 关闭超时预算（毫秒）：默认 30000 不变；仅测试可用 MVVCVTK_I08_CLOSE_TIMEOUT_MS
+// 覆盖，用于把“超时后恢复显示/失败退出”的验证压缩到可自动化的时长。
+int I08CloseTimeoutMs()
+{
+    const QByteArray value = qgetenv("MVVCVTK_I08_CLOSE_TIMEOUT_MS");
+    bool ok = false;
+    const int ms = value.toInt(&ok);
+    return (ok && ms > 0) ? ms : 30000;
+}
 qint64 I08ElapsedMs(const std::chrono::steady_clock::time_point start)
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -8853,7 +8862,7 @@ void TestWindow::closeEvent(QCloseEvent* event)
         m_closeAttempts = 0;
         ResetPhasedStop();
         m_closeRequestedAt = std::chrono::steady_clock::now();
-        m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
+        m_closeDeadline = m_closeRequestedAt + std::chrono::milliseconds(I08CloseTimeoutMs());
         AttemptClose();
         if (m_closeSettled) { FinishClose(event); return; }
         event->ignore();
@@ -8864,7 +8873,7 @@ void TestWindow::closeEvent(QCloseEvent* event)
         m_closeRequested = true;
         ResetPhasedStop();
         m_closeRequestedAt = std::chrono::steady_clock::now();
-        m_closeDeadline = m_closeRequestedAt + std::chrono::seconds(30);
+        m_closeDeadline = m_closeRequestedAt + std::chrono::milliseconds(I08CloseTimeoutMs());
         AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
         // 首次立即尝试（异步模式下只提交取消并返回 StopPending，不阻塞 UI）。
         AttemptClose();
