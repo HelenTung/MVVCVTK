@@ -596,7 +596,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& family = AddField(operation, "roi-family", "生成方式", "modes", "");
     Options(family, {{"set", "集合运算"}, {"morphology", "形态学"}, {"components", "分量处理"},
         {"threshold", "灰度选区"}, {"grow", "连通生长"}, {"adaptive", "自适应选区"},
-        {"crack", "暗裂纹"}, {"surface", "表面选区"}, {"invert", "反选"}, {"transform", "变换"}});
+        {"crack", "暗裂纹"}, {"invert", "反选"}, {"transform", "变换"}});
     family.columns = 5;
     family.cancellable = true;
     family.emptyValue = "";
@@ -970,8 +970,8 @@ ProtoPageSpec BuildRoiSpec()
     for (const auto& option : growModeField.options)
         modeGridField.options.append({QStringLiteral("grow:") + option.first, option.second});
     for (const auto& option : familyField.options) {
-        if (option.first != "threshold" && option.first != "adaptive" && option.first != "crack"
-            && option.first != "surface")
+        // 表面选区不再进入页面模式表；只能由对象树“生成 ROI…”预填。
+        if (option.first != "threshold" && option.first != "adaptive" && option.first != "crack")
             continue;
         modeGridField.options.append({QStringLiteral("family:") + option.first, option.second});
     }
@@ -1349,7 +1349,7 @@ ProtoPageSpec BuildSurfaceSpec()
     auto& run = AddFooter(spec.footer, "surface-run", "生成表面", true);
     run.action = "GlobalAutomatic";
     run.business = true;
-    // 预览不形成 ROI；正式表面通过对象树“生成 ROI…”进入表面选区。
+    // 预览不形成 ROI；正式表面仅由对象树“生成 ROI…”进入树端预填，页面高级档不再提供表面选区。
     // 整数类控件：最小封闭部分按体素计数。
     IntegerValue(groups, "surface-minimum");
     return spec;

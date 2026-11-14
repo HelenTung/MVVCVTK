@@ -1068,8 +1068,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"ReleaseResult",target},{"UnloadResult",unloadPatch},
                 {"ActivateResult",QJsonObject{{"resultSet",ref}}}};
             if(surfaceMesh){
-                actions.append("CreateRoiFromSurface");
                 // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；不能从 mesh.parents 找 generation。
+                // 只有唯一 generation 才能把 mesh 与 generation 成对交给“生成 ROI”；多代/无代不加入口。
                 QString generation;
                 QStringList generations;
                 for(const auto& candidate:graph["nodes"].toArray()){
@@ -1083,11 +1083,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                             break;
                         }
                 }
-                if(generations.size()==1)generation=generations.first();
-                patches["CreateRoiFromSurface"]=QJsonObject{{"mesh",ref},{"generation",generation}};
                 // SEC-214：历史表面整删入口只在 generation 唯一时提供；patch 必须在
                 // 节点序列化前写入，surface 分支局部字段不会自动回写。
-                if(!generation.isEmpty()){
+                // B：同一唯一 generation 才能与 mesh 成对提供树端“生成 ROI”入口，多代/无代不加入口。
+                if(generations.size()==1){
+                    generation=generations.first();
+                    actions.append("CreateRoiFromSurface");
+                    patches["CreateRoiFromSurface"]=QJsonObject{{"mesh",ref},{"generation",generation}};
                     actions.append("UnloadResult");
                     patches["UnloadResult"]=QJsonObject{{"graphRevision",ref},{"isResult",true},
                         {"resultKind","surface"},{"generation",generation}};
