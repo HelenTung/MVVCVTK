@@ -14,4 +14,7 @@ void DrivePopupInteraction(const std::function<void()>& open,const std::function
     const char* failureMessage,int timeoutMs=5000);
 int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath);
 int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const QString& recordPath);
+// SEC-216 控件级回归：导入页空路径禁用，真实“浏览…”回填后页脚立即恢复可用；
+// 不补填体素数量/间距等其它字段，也不走 textEdited/统一提交链的捷径。
+void CheckImportFooterGate();
 }

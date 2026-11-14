@@ -971,6 +971,10 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             if (path.isEmpty()) return;
             edit->setText(path);
             m_values.insert(edit->objectName(), path);
+            // 浏览是用户选择，但程序化 setText 不产生 textEdited，不会进入
+            // CommitField 的 dirty 提交链；必须在回填处显式重算页脚，
+            // 否则“导入并使用”保持浏览前的禁用态。
+            UpdateFooterState();
         });
         out.text = edit;
         out.control = edit;
