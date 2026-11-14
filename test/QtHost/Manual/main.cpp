@@ -1147,10 +1147,10 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     const auto hwnd = QString::number(reinterpret_cast<quintptr>(window.winId()), 16);
                     const auto emitEvent = [&](const QString& event, QJsonObject payload) {
                         payload["event"] = event; payload["runNonce"] = businessRunNonce;
-                        payload["pid"] = qint64(QCoreApplication::applicationPid()); payload["tid"] = uiTid;
+                        payload["pid"] = QString::number(QCoreApplication::applicationPid()); payload["tid"] = QString::number(uiTid);
                         payload["hwnd"] = hwnd; payload["processStartFileTimeUtc"] = processStartFileTimeUtc;
                         payload["utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
-                        payload["seq"] = ++businessState->seq;
+                        payload["seq"] = QString::number(++businessState->seq);
                         const auto line = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
                         std::cout << "BSEVENT " << line.toStdString() << '\n'; std::cout.flush();
                         QFile log(QDir(businessChain).filePath(QStringLiteral("business-chain.ndjson")));
@@ -1170,13 +1170,13 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         if (!readyFile.exists() || !readyFile.open(QIODevice::ReadOnly)) return;
                         const auto ready = QJsonDocument::fromJson(readyFile.readAll()).object();
                         const auto readyNonce = ready.value("runNonce").toString();
-                        const auto readyPid = qint64(ready.value("pid").toDouble());
-                        const auto readyTid = qint64(ready.value("tid").toDouble());
-                        const auto readyHwnd = ready.value("hwnd").toString();
-                        const auto readyStart = ready.value("processStartFileTimeUtc").toString();
+                        const auto readyPid = ready.value("pid").toVariant().toString();
+                        const auto readyTid = ready.value("tid").toVariant().toString();
+                        const auto readyHwnd = ready.value("hwnd").toVariant().toString();
+                        const auto readyStart = ready.value("processStartFileTimeUtc").toVariant().toString();
                         const auto version = ready.value("monitorVersion").toString();
-                        const bool matches = readyNonce == businessRunNonce && readyPid == qint64(QCoreApplication::applicationPid())
-                            && readyTid == uiTid && readyHwnd == hwnd && readyStart == processStartFileTimeUtc
+                        const bool matches = readyNonce == businessRunNonce && readyPid == QString::number(QCoreApplication::applicationPid())
+                            && readyTid == QString::number(uiTid) && readyHwnd == hwnd && readyStart == processStartFileTimeUtc
                             && ready.value("samplingEnabled").toBool() && !version.isEmpty();
                         if (!matches) { failLaunch(4, QStringLiteral("monitor-ready-mismatch")); return; }
                         emitEvent(QStringLiteral("monitor_ready_verified"), QJsonObject{{"readyFile",businessReadyFile},

@@ -12521,11 +12521,11 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto emit=[&](const QString& event,QJsonObject payload){
         payload[QStringLiteral("event")]=event;
         payload[QStringLiteral("runNonce")]=runNonce;
-        payload[QStringLiteral("pid")]=qint64(QCoreApplication::applicationPid());
-        payload[QStringLiteral("tid")]=tid;
+        payload[QStringLiteral("pid")]=QString::number(QCoreApplication::applicationPid());
+        payload[QStringLiteral("tid")]=QString::number(tid);
         payload[QStringLiteral("hwnd")]=hwnd;
         payload[QStringLiteral("utc")]=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
-        payload[QStringLiteral("seq")]=++seq;
+        payload[QStringLiteral("seq")]=QString::number(++seq);
         const auto line=QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
         std::cout<<"BSEVENT "<<line.toStdString()<<'\n'; std::cout.flush();
         QFile log(dir.filePath(QStringLiteral("business-chain.ndjson")));
@@ -12562,6 +12562,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     stepDone(QStringLiteral("import"),QJsonObject{{QStringLiteral("dataRevision"),GetRefText(desc->dataRevision)},
         {QStringLiteral("datasetName"),QString::fromStdString(desc->metadata.identity.datasetId)}});
     completed<<QStringLiteral("import");
+    if(!shot(QStringLiteral("import"),QStringLiteral("01-import"))) return fail(QStringLiteral("import-shot-failed"));
     // 2/3 真实两代正式表面 + 切回历史代
     stepStart(QStringLiteral("formal_pair"));
     if(!RunSurfaceHistoryProbe(dir.filePath(QStringLiteral("02-03-formal-switch"))))
@@ -12572,6 +12573,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto surfaceState=surfacePage->GetObservedState();
     const auto mesh=surfaceState.value(QStringLiteral("mesh")).toString();
     const auto generation=surfaceState.value(QStringLiteral("activeGeneration")).toString();
+    const auto sourceDetermineRequestId=surfaceState.value(QStringLiteral("requestId")).toString();
     if(mesh.isEmpty()) return fail(QStringLiteral("active-mesh-missing"));
     stepDone(QStringLiteral("formal_pair"),QJsonObject{{QStringLiteral("meshRef"),mesh},{QStringLiteral("generation"),generation}});
     stepDone(QStringLiteral("switch_generation"),QJsonObject{{QStringLiteral("meshRef"),mesh},{QStringLiteral("activeGeneration"),generation}});
@@ -12689,8 +12691,11 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         }
         consistencyStatus=ok?QStringLiteral("Succeeded"):QStringLiteral("Failed");
         emit(QStringLiteral("consistency_done"),QJsonObject{{QStringLiteral("status"),consistencyStatus},
-            {QStringLiteral("digestPath"),digestPath},{QStringLiteral("bytes"),double(digestFile.size())},
-            {QStringLiteral("fields"),fields},{QStringLiteral("meshRef"),mesh},{QStringLiteral("generation"),generation}});
+            {QStringLiteral("digestPath"),digestPath},{QStringLiteral("bytes"),QString::number(digestFile.size())},
+            {QStringLiteral("fields"),fields},{QStringLiteral("meshRef"),mesh},
+            {QStringLiteral("sourceDetermineRequestId"),sourceDetermineRequestId},{QStringLiteral("sourceGeneration"),generation},
+            {QStringLiteral("exportReadRequestId"),completion->result.value(QStringLiteral("requestId")).toString()},
+            {QStringLiteral("exportProducesLargeCsvPly"),false}});
         if(!ok) return fail(QStringLiteral("consistency-export-failed"));
     }
     // 最终截图（六步+一致性后、chain_done/exit 前）
