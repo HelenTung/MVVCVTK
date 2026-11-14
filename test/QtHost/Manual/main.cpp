@@ -1448,8 +1448,10 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     }
                 }
                 // 未传 --screenshot：有启动任务（载入/切页/状态/交互）时完成后退出；
-                // 普通交互启动不自动退出，只停轮询。
+                // 普通交互启动不自动退出，只停轮询。已请求关闭时交由关闭控制器收口
+                // （I08 超时负例需要活到 30 s 超时），不得在这里抢先退出。
                 if (screenshot.isEmpty()) {
+                    if (window.IsShutdownRequested()) { poll->stop(); return; }
                     if (!openRaw.isEmpty() || !page.isEmpty() || !state.isEmpty() || !interact.isEmpty())
                         QCoreApplication::quit();
                     else
