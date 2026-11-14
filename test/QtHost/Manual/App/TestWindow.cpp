@@ -12739,8 +12739,9 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto roiVisible=[&](bool wanted){
         roiModule->Observe(false);
         bool contains=false;
-        for(const auto& visible:roiFeature->GetState().visibleRois)
-            if(GetRefText(visible)==roiRef) contains=true;
+        const auto roiState=roiFeature->GetState();
+        for(const auto& roiValue:roiState.visibleRois)
+            if(GetRefText(roiValue)==roiRef) contains=true;
         return contains==wanted;
     };
     roiModule->SendAction(QStringLiteral("Visibility"),QJsonObject{{QStringLiteral("isVisible"),false},{QStringLiteral("roi"),roiRef}});
