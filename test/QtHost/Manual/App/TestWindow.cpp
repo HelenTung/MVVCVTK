@@ -8235,6 +8235,9 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseReportRemove) {
+        // 仅测试钩子（交互超时负例）：hide 已在 ReportCancel 成功后发生，此后保持
+        // pending 直到 30 s 超时，用于验证“隐藏后必须恢复显示”的保护路径。
+        if (I08TestFlag("MVVCVTK_I08_FORCE_CLOSE_PENDING_AFTER_HIDE")) return false;
         // 每次只删除一个报告，避免一次性删除/刷新造成的长 UI 阻塞。
         if (m_stopReportIndex < m_stopReportIds.size()) {
             StopStageTiming timing(QString("StopSessionPhased.ReportRemove.%1").arg(m_stopReportIndex));
