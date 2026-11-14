@@ -320,9 +320,6 @@ public:
     bool isRendering = false;
     std::shared_ptr<HostWorkSignal> workSignal;
     std::atomic<HostStopState> stopState{ HostStopState::Stopped };
-    // 异步关闭（宿主提供 sendOwnerTask）时，把 Stop 的重活拆到多次 100 ms 重试，
-    // 每次只推进一个阶段；legacy 模式保持一次完成。
-    int stopPhase = 0;
     mutable std::recursive_mutex m_sessionMutex;
 
 private:
@@ -480,7 +477,6 @@ bool VtkAppHostSession::Impl::BuildSession()
         isBuilt = false;
         isStarted = false;
         ownerThread = {};
-        stopPhase = 0;
         stopState = HostStopState::Stopped;
         return true;
     };
@@ -1218,11 +1214,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         return false;
     }
 
-    // 异步关闭契约：每次 Stop 只推进一个有界阶段；StopPending 时保留阶段进度。
-    const bool isPhasedStop = static_cast<bool>(config.sendOwnerTask);
-    if (!isPhasedStop || stopState.load() != HostStopState::StopPending)
-        stopPhase = 0;
-
     if (workSignal) workSignal->Stop();
     if (isFrameExecuting) {
         stopState = HostStopState::StopRequested;
@@ -1262,11 +1253,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             stopState = HostStopState::StopPending;
             return false;
         }
-        if (isPhasedStop && stopPhase == 0) {
-            stopPhase = 1;
-            stopState = HostStopState::StopPending;
-            return false;
-        }
         // 全部 Feature 的停止需要反复解除生产者/消费者依赖。ROI 正式状态属于
         // Host 数据服务，编辑器卸载只释放交互；临时 ROI 由组合根在此退休。
         if (core.sharedDataMgr)
@@ -1279,30 +1265,12 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             stopState = HostStopState::StopPending;
             return false;
         }
-        if (isPhasedStop && stopPhase == 1) {
-            stopPhase = 2;
-            stopState = HostStopState::StopPending;
-            return false;
-        }
         if (inputRegistry && !inputRegistry->Stop()) {
-            stopState = HostStopState::StopPending;
-            return false;
-        }
-        if (isPhasedStop && stopPhase == 2) {
-            stopPhase = 3;
             stopState = HostStopState::StopPending;
             return false;
         }
         // 绘制/更新入口已关闭；先排空共享上传任务，再销毁视图策略。
         StopSharedUploadContexts();
-        if (isPhasedStop && stopPhase == 3) {
-            stopPhase = 4;
-            stopState = HostStopState::StopPending;
-            return false;
-        }
-        // StopLease 与终态清理必须在同一次调用内完成：lease 释放后
-        // SetInputsEnabled(false) 会因 !m_lease 恒失败，若在其后让出，
-        // 重试将永远停在 StopPending（isBuilt 尚未置 false）。
         if (!renderViews.StopLease()) {
             SendDiagnostic("[Host] Stop pending at render view lease.");
             stopState = HostStopState::StopPending;
@@ -1340,7 +1308,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         isBuilt = false;
         isStarted = false;
         ownerThread = {};
-        stopPhase = 0;
         stopState = HostStopState::Stopped;
         return true;
     }
