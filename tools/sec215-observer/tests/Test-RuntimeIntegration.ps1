@@ -1,0 +1,93 @@
+param(
+    [string]$EvidenceDir='E:/feature-qt/tmp/executor141-sec215-runtime-20261114/test-evidence'
+)
+$ErrorActionPreference='Stop'
+$coreRoot=Split-Path -Parent $PSScriptRoot
+$runtimeRoot=Join-Path $coreRoot 'runtime'
+$failures=New-Object System.Collections.Generic.List[string]
+$results=New-Object System.Collections.Generic.List[object]
+function Add-Result([string]$Name,[bool]$Pass,[string]$Detail=''){
+    $results.Add([pscustomobject]@{name=$Name;pass=$Pass;detail=$Detail})
+    if(-not $Pass){$failures.Add($Name+': '+$Detail)}
+    Write-Output (('{0} {1} {2}' -f $(if($Pass){'PASS'}else{'FAIL'}),$Name,$Detail))
+}
+function Assert-True([bool]$Condition,[string]$Name,[string]$Detail=''){Add-Result $Name $Condition $Detail}
+function Read-Json([string]$Path){if(-not(Test-Path -LiteralPath $Path)){return $null};try{return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8|ConvertFrom-Json)}catch{return $null}}
+if(Test-Path -LiteralPath $EvidenceDir){Remove-Item -LiteralPath $EvidenceDir -Recurse -Force}
+New-Item -ItemType Directory -Path $EvidenceDir -Force|Out-Null
+$pwsh=(Get-Command pwsh -ErrorAction Stop).Source
+$config=Join-Path $coreRoot 'sec215.config.json'
+$native=Join-Path $coreRoot 'Sec215.Native.cs'
+$worker=Join-Path $coreRoot 'event-worker.ps1'
+$session=Join-Path $coreRoot 'Start-Sec215WorkerSession.ps1'
+$finalize=Join-Path $coreRoot 'Finalize-Sec215State.ps1'
+$stub=Join-Path $coreRoot 'tests/Stub-Query.ps1'
+$cleanup=Join-Path $runtimeRoot 'Finalize-Cleanup.ps1'
+
+# 1. AST parse: every runtime script and this test must parse with zero errors.
+$astFiles=@(Get-ChildItem -LiteralPath $runtimeRoot -Filter '*.ps1' -File|ForEach-Object{$_.FullName})
+$astFiles+=$PSCommandPath
+$astErrors=@()
+foreach($file in $astFiles){
+    $tokens=$null;$errors=$null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($file,[ref]$tokens,[ref]$errors)
+    if(@($errors).Count){$astErrors+=@($errors|ForEach-Object{$file+': '+$_.Message})}
+}
+Assert-True (@($astErrors).Count -eq 0) 'ast_zero_errors' (@($astErrors)-join '; ')
+
+# 2. Worker session with a fast stub query: ready, status, measured cleanup.
+$round1=Join-Path $EvidenceDir 'round-worker'
+New-Item -ItemType Directory -Path $round1 -Force|Out-Null
+$baseline=Join-Path $round1 'event-baseline.json'
+@{at=(Get-Date).ToString('o');Application=0;System=0}|ConvertTo-Json|Set-Content -LiteralPath $baseline -Encoding utf8
+$sessionOut=Join-Path $round1 'session.stdout.log'
+& $pwsh -NoProfile -File $session -RoundPath $round1 -ConfigPath $config -WorkerScriptPath $worker -QueryScriptPath $stub -NativeTypePath $native -StartBarrierTimeoutMs 30000 -ReadyTimeoutMs 30000 -WorkerStopGraceMs 5000 -BaselinePath $baseline -StopAfterReady *> $sessionOut
+$sessionRc=$LASTEXITCODE
+$ready=Read-Json (Join-Path $round1 'event-worker-ready.json')
+$status=Read-Json (Join-Path $round1 'event-query-status.json')
+$sessionStart=Read-Json (Join-Path $round1 'event-session-start.json')
+$sessionCleanup=Read-Json (Join-Path $round1 'event-session-cleanup.json')
+Assert-True ($sessionRc -eq 0) 'worker_session_exit_zero' ('rc='+$sessionRc)
+Assert-True ($null -ne $ready -and $ready.ready -eq $true) 'worker_ready' ''
+Assert-True ($null -ne $status -and $status.valid -eq $true -and $status.application.valid -eq $true -and $status.system.valid -eq $true) 'worker_status_valid' ''
+Assert-True ($null -ne $sessionStart -and $sessionStart.jobAssigned -eq $true -and $sessionStart.assignMode -eq 'job') 'session_job_assigned' ''
+Assert-True ($null -ne $sessionCleanup -and $sessionCleanup.workerTerminated -eq $true -and $sessionCleanup.workerJobTerminated -eq $true -and $sessionCleanup.queryChildResidual -eq $false) 'session_cleanup_closed' ''
+
+# 3. Two-stage final freeze using the measured cleanup from step 2.
+$finalResponse=Join-Path $round1 'event-final-response.json'
+$query=@{application=@{valid=$true;fromRecordId=1;coveredHigh=1;maxMatchedId=0;eventCount=0;events=@()};system=@{valid=$true;fromRecordId=1;coveredHigh=1;maxMatchedId=0;eventCount=0;events=@()}}
+@{schemaVersion=1;type='final';endCut=(Get-Date).ToUniversalTime().ToString('o');valid=$true;publishValid=$true;finalEventValid=$true;finalCoverageHigh=@{application=1;system=1};maxMatchedId=@{application=0;system=0};eventCount=0;postEndCutCount=0;cumulativeNewEvents=0;query=$query}|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $finalResponse -Encoding utf8
+& $pwsh -NoProfile -File $finalize -FinalResponsePath $finalResponse -OutDir $round1 -CleanupScriptPath $cleanup -QueueDumpCutoff (Get-Date).ToString('o') *> (Join-Path $round1 'finalize.stdout.log')
+$finalizeRc=$LASTEXITCODE
+$finalState=Read-Json (Join-Path $round1 'FINAL_EVENT_STATE.json')
+$finalQuery=Read-Json (Join-Path $round1 'FINAL_EVENT_QUERY.json')
+Assert-True ($finalizeRc -eq 0) 'finalize_exit_zero' ('rc='+$finalizeRc)
+Assert-True ($null -ne $finalQuery -and $finalQuery.provisional -eq $true) 'final_query_frozen' ''
+Assert-True ($null -ne $finalState -and $finalState.acceptanceValid -eq $true -and $finalState.completionStatus -eq 'complete') 'final_state_complete' ''
+
+# 4. Obsolete parameters fail closed at the controller and at the outer binding.
+$paramsPath=Join-Path $EvidenceDir 'obsolete-controller-params.json'
+@{ObserverScript='x';ObserverScriptSha=('A'*64);RoundName='R';Exe='x';ExpectedSha=('A'*64);Head='x';Launcher='x';BasePath=$EvidenceDir;CapRoot=$EvidenceDir;WindowStart='2026-01-01T00:00:00+08:00';BusinessStop='2026-01-01T00:10:00+08:00';HardEnd='2026-01-01T00:20:00+08:00';EventQueryGapStopMs=10000}|ConvertTo-Json|Set-Content -LiteralPath $paramsPath -Encoding utf8
+& $pwsh -NoProfile -File (Join-Path $runtimeRoot 'Start-Sec215Controller.ps1') -ParametersPath $paramsPath -OuterScript (Join-Path $runtimeRoot 'outer-host.ps1') *> (Join-Path $EvidenceDir 'controller-obsolete.log')
+Assert-True ($LASTEXITCODE -ne 0) 'controller_rejects_obsolete' ('rc='+$LASTEXITCODE)
+& $pwsh -NoProfile -File (Join-Path $runtimeRoot 'outer-host.ps1') -ObserverScript 'x' -ObserverScriptSha ('A'*64) -RoundName 'R' -Exe 'x' -ExpectedSha ('A'*64) -Head 'x' -Launcher 'x' -BasePath $EvidenceDir -CapRoot $EvidenceDir -WindowStart '2026-01-01T00:00:00+08:00' -BusinessStop '2026-01-01T00:10:00+08:00' -HardEnd '2026-01-01T00:20:00+08:00' -EventQueryGapStopMs 10000 *> (Join-Path $EvidenceDir 'outer-obsolete.log')
+Assert-True ($LASTEXITCODE -ne 0) 'outer_rejects_obsolete' ('rc='+$LASTEXITCODE)
+
+# 5. Runtime manifest covers all core files and all runtime scripts.
+$manifest=Read-Json (Join-Path $coreRoot 'MANIFEST_RUNTIME.json')
+$coreCount=if($manifest){@($manifest.core).Count}else{0}
+$runtimeCount=if($manifest){@($manifest.runtime).Count}else{0}
+$manifestOk=($coreCount -eq 44 -and $runtimeCount -ge 4)
+foreach($entry in @($manifest.core)+@($manifest.runtime)){
+    if($null -eq $entry){continue}
+    $p=Join-Path $coreRoot $entry.path
+    if(-not(Test-Path -LiteralPath $p -PathType Leaf)){$manifestOk=$false;break}
+    if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $entry.sha256){$manifestOk=$false;break}
+}
+Assert-True $manifestOk 'runtime_manifest_verified' ('core='+$coreCount+' runtime='+$runtimeCount)
+
+$passed=0;foreach($r in $results){if($r.pass){$passed++}}
+$summary=[ordered]@{at=(Get-Date).ToString('o');evidenceDir=(Resolve-Path -LiteralPath $EvidenceDir).Path;total=$results.Count;passed=$passed;failed=$failures.Count;results=@($results.ToArray());failures=@($failures.ToArray())}
+$summary|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $EvidenceDir 'TEST_RESULT.json') -Encoding utf8
+if($failures.Count){exit 1}
+exit 0
