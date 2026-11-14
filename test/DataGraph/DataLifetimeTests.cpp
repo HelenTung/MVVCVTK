@@ -197,9 +197,13 @@ bool GetReleaseDataCommandTests()
     if (!Check(published.status == DataCommitStatus::Succeeded,
         "release scoped publish failed")) return false;
     auto held = published.graph.view->GetData(outputRef);
+    candidate.reset();
     if (!Check(store.SetDataCommit(BuildRetirement(scope, outputRef)).status
             == DataCommitStatus::Succeeded,
         "release retirement failed")) return false;
+    // Drop the published graph view so only the explicitly held snapshot keeps
+    // the scope in use.
+    published = {};
     if (!Check(store.ReleaseData(scope).outcome
             == DataReleaseOutcome::StillInUse,
         "live snapshot was reported as Released")) return false;
