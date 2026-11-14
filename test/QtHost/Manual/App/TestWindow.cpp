@@ -12627,33 +12627,35 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     if(!shot(QStringLiteral("formal_pair"),QStringLiteral("02-formal-pair"))) return fail(QStringLiteral("formal-pair-shot-failed"));
     // 明确选择历史 A：真实树点击 + selected/active 读回；不得以 active B 冒充 A。
     stepStart(QStringLiteral("switch_generation"));
-    auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
-    if(!tree) return fail(QStringLiteral("object-tree-missing"));
-    std::function<QTreeWidgetItem*(QTreeWidgetItem*)> findItem=[&](QTreeWidgetItem* item)->QTreeWidgetItem*{
-        if(!item)return nullptr;
-        if(item->data(0,Qt::UserRole).toJsonObject().value(QStringLiteral("id")).toString()
-            ==QStringLiteral("published:")+generationA) return item;
-        for(int index=0;index<item->childCount();++index)if(auto* hit=findItem(item->child(index)))return hit;
-        return nullptr;
+    const auto selectHistoryA=[&]()->bool{
+        auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        if(!tree) return false;
+        std::function<QTreeWidgetItem*(QTreeWidgetItem*)> findItem=[&](QTreeWidgetItem* item)->QTreeWidgetItem*{
+            if(!item)return nullptr;
+            if(item->data(0,Qt::UserRole).toJsonObject().value(QStringLiteral("id")).toString()
+                ==QStringLiteral("published:")+generationA) return item;
+            for(int index=0;index<item->childCount();++index)if(auto* hit=findItem(item->child(index)))return hit;
+            return nullptr;
+        };
+        QTreeWidgetItem* historyItem=nullptr;
+        for(int index=0;index<tree->topLevelItemCount()&&!historyItem;++index)historyItem=findItem(tree->topLevelItem(index));
+        if(!historyItem) return false;
+        for(auto* parent=historyItem->parent();parent;parent=parent->parent())parent->setExpanded(true);
+        tree->scrollToItem(historyItem);pump(200);
+        const auto rect=tree->visualItemRect(historyItem);
+        if(!rect.isValid()||rect.isEmpty()) return false;
+        QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,
+            QPoint(rect.left()+std::min(rect.width()-2,28),rect.center().y()));
+        QElapsedTimer selectClock;selectClock.start();
+        while(remaining()>0 && selectClock.elapsed()<30000){
+            pump(100);surfacePage->Observe(false);
+            const auto state=surfacePage->GetObservedState();
+            if(state.value(QStringLiteral("selectedGeneration")).toString()==generationA
+                &&!state.value(QStringLiteral("selectedIsActive")).toBool())return true;
+        }
+        return false;
     };
-    QTreeWidgetItem* historyItem=nullptr;
-    for(int index=0;index<tree->topLevelItemCount()&&!historyItem;++index)historyItem=findItem(tree->topLevelItem(index));
-    if(!historyItem) return fail(QStringLiteral("history-a-item-missing"));
-    for(auto* parent=historyItem->parent();parent;parent=parent->parent())parent->setExpanded(true);
-    tree->scrollToItem(historyItem);pump(200);
-    const auto rect=tree->visualItemRect(historyItem);
-    if(!rect.isValid()||rect.isEmpty()) return fail(QStringLiteral("history-a-item-invisible"));
-    QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,
-        QPoint(rect.left()+std::min(rect.width()-2,28),rect.center().y()));
-    QElapsedTimer selectClock;selectClock.start();
-    bool selectedA=false;
-    while(remaining()>0 && selectClock.elapsed()<30000){
-        pump(100);surfacePage->Observe(false);
-        const auto state=surfacePage->GetObservedState();
-        if(state.value(QStringLiteral("selectedGeneration")).toString()==generationA
-            &&!state.value(QStringLiteral("selectedIsActive")).toBool()){selectedA=true;break;}
-    }
-    if(!selectedA) return fail(QStringLiteral("history-a-select-failed"));
+    if(!selectHistoryA()) return fail(QStringLiteral("history-a-select-failed"));
     surfacePage->Observe(false);
     const auto selectedState=surfacePage->GetObservedState();
     if(selectedState.value(QStringLiteral("selectedGeneration")).toString()!=generationA
@@ -12778,6 +12780,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         if(!panel) return fail(QStringLiteral("consistency-surface-missing"));
         for(int settle=0;settle<10;++settle){panel->Observe();QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(100);}
         if(remaining()<=0) return fail(QStringLiteral("consistency-deadline"));
+        if(!selectHistoryA()) return fail(QStringLiteral("consistency-select-a"));
         panel->Observe(false);
         const auto beforeExport=panel->GetObservedState();
         const auto beforeSelected=beforeExport.value(QStringLiteral("selectedGeneration")).toString();
