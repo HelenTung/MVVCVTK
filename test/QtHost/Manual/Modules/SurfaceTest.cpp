@@ -254,6 +254,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         if(!selected)return;
         *selectedSurface=selected->dataRevision;
         summary["activeGeneration"]=current?GetRefText(current->dataRevision):QString();
+        summary["activeMesh"]=current?GetRefText(current->meshRevision):QString();
         summary["selectedGeneration"]=GetRefText(selected->dataRevision);
         summary["selectedMesh"]=GetRefText(selected->meshRevision);
         summary["selectedIndex"]=selectedIndex>=0?selectedIndex+1:std::max(1,items.size());

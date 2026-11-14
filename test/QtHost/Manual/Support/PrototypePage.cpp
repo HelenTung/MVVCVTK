@@ -2590,6 +2590,7 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             else m_roiModeCleared.remove(field.id);
         }
         if (field.id == "roi-task") {
+            ClearRoiSurfaceEntry();
             ResetRoiSession();
             // 切到运算页时把未显式选择的输出方式复位为新建，显示与默认语义一致。
             if (m_values.value(field.id).toString() == "operation" && !m_roiOutputExplicit) {
@@ -2604,6 +2605,8 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
                             }
             }
             if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
+            // 入口清掉后 surface 字段依赖 when 条件重算；CommitField 的统一 UpdateConditions 发生在该分支之前。
+            UpdateConditions();
         } else if (field.id == "roi-edit-target") {
             QueueRoiSync();
         } else if (field.id == "roi-family" || field.id == "roi-op-family"
@@ -2857,6 +2860,7 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             }
             if (field.bindKind == "roiTargetDerive") {
                 if (m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要派生的 ROI。", true); return; }
+                ClearRoiSurfaceEntry();
                 m_values.insert("roi-task", QStringLiteral("operation"));
                 UpdateConditions();
                 ShowFeedback(QStringLiteral("已进入派生运算，请选择 ROI 运算。"));
@@ -3301,7 +3305,7 @@ int RoiTierRequirement(const QString& fieldId, const QString& value)
     if (fieldId == "roi-family") {
         if (value == "threshold") return 0;
         if (value == "grow") return 1;
-        if (value == "adaptive" || value == "crack" || value == "surface") return 2;
+        if (value == "adaptive" || value == "crack") return 2;
         return -1;
     }
     if (fieldId == "roi-grow-mode") return value == "Adaptive" ? 2 : 1;
@@ -3503,7 +3507,9 @@ void PrototypePage::ApplyRoiTier()
                 if (!firstVisible) firstVisible = button;
                 if (button->isChecked()) activeVisible = button;
             }
-            if (!activeVisible && firstVisible) {
+            // 树端 surface 入口没有页面按钮；不能让“首个可见模式”自动切换把内部 family=surface 清掉。
+            const bool surfaceEntry = m_values.value("roi-family").toString() == "surface";
+            if (!activeVisible && firstVisible && !surfaceEntry) {
                 for (const auto& encoded : m_roiModeOrder)
                     if (m_roiModeButtons.value(encoded) == firstVisible) {
                         m_roiGridTierSyncing = true;
@@ -5819,6 +5825,7 @@ void PrototypePage::SyncRoiEditTarget()
             m_values.insert(widgets.fieldId, panelRef);
             break;
         }
+        ClearRoiSurfaceEntry();
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != "roi-task" || !widgets.modes) continue;
             for (auto* button : widgets.modes->buttons())
@@ -6107,7 +6114,7 @@ bool PrototypePage::SetRoiSurfaceMesh(const QString& meshRef)
     }
     return false;
 }
-bool PrototypePage::SetRoiCreationFamily(const QString& family)
+bool PrototypePage::SetRoiSurfaceEntry(const QString& family)
 {
     if (m_spec.id != "roi" || family.isEmpty()) return false;
     const auto setMode = [&](const QString& id, const QString& value) {
@@ -6123,17 +6130,40 @@ bool PrototypePage::SetRoiCreationFamily(const QString& family)
             }
         return false;
     };
-    // 表面选区固定高级档；入口切换档位后再选模式，避免被档位过滤隐藏。
-    if (!setMode("roi-tier", "expert")) return false;
+    // 树端入口只写内部 family=surface，不切高级档、不暴露页面模式按钮。
     // 清掉旧的“ROI 运算”页签值，否则 OperationFamily 会优先返回上一次运算族而非 surface。
     (void)setMode("roi-op-family", QString());
     if (!setMode("roi-family", family)) return false;
-    // 先让统一模式表按 m_values 选中 surface，再应用档位；否则 ApplyRoiTier 会把首个可见模式当作活动项。
     RefreshRoiModeGrid();
     ApplyRoiTier();
     RefreshRoiModeGrid();
     UpdateConditions();
     UpdateFooterState();
+    return true;
+}
+void PrototypePage::ClearRoiSurfaceEntry()
+{
+    if (m_spec.id != "roi") return;
+    if (m_values.value("roi-family").toString() != "surface") return;
+    // 只退入口状态；保留已填 mesh/厚度/hint，用户切回后可重试或再次从树端进入。
+    m_values.insert("roi-family", QString());
+}
+bool PrototypePage::CanSetRoiSurfaceEntry(QString* reason) const
+{
+    const auto reject=[reason](const QString& text) {
+        if(reason)*reason=text;
+        return false;
+    };
+    if(!m_panel) return reject(QStringLiteral("ROI 页不可用。"));
+    if(m_roiOperationPending) return reject(QStringLiteral("当前 ROI 运算未完成，请先保存或取消后再生成。"));
+    if(m_roiEditActive) return reject(QStringLiteral("当前 ROI 编辑未完成，请先保存或取消后再生成。"));
+    if(m_roiToolDraft) return reject(QStringLiteral("当前 ROI 草稿未完成，请先保存或取消后再生成。"));
+    const auto state=m_panel->GetObservedState();
+    if(state.value("isComputing").toBool() || state.value("isSaving").toBool())
+        return reject(QStringLiteral("ROI 正在计算或保存，请稍后再生成。"));
+    if(HasRoiDraft())
+        return reject(QStringLiteral("当前 ROI 草稿未完成，请先保存或取消后再生成。"));
+    if(reason)reason->clear();
     return true;
 }
 void PrototypePage::SetRoiInputs(const QStringList& names, const QStringList& refs,
@@ -6213,7 +6243,7 @@ bool PrototypePage::RoiGridOptionVisible(const QString& encoded, int rank) const
     else if (parts[0] == "tool") required = RoiTierRequirement("roi-tool", parts[1]);
     else if (parts[0] == "grow") required = RoiTierRequirement("roi-grow-mode", parts[1]);
     else if (parts[0] == "family")
-        required = parts[1] == "threshold" ? 0 : (parts[1] == "adaptive" || parts[1] == "crack" || parts[1] == "surface" ? 2 : -1);
+        required = parts[1] == "threshold" ? 0 : (parts[1] == "adaptive" || parts[1] == "crack" ? 2 : -1);
     return required >= 0 && required == rank;
 }
 bool PrototypePage::RoiGridOptionActive(const QString& encoded) const
@@ -6331,7 +6361,8 @@ QString PrototypePage::OperationFamily() const
     auto family = m_values.value("roi-op-family").toString();
     if (!family.isEmpty()) return family;
     // roi-family 同时承载“生成方式”（灰度选区/连通生长/自适应/裂纹）与旧测试的运算值。
-    // 两者都走 RunRoiOperation；只有形状/绘制工具才走 SetDraft。
+    // surface 仅作为树端“生成 ROI…”的内部入口值，不出现在页面模式表；两者都走 RunRoiOperation，
+    // 只有形状/绘制工具才走 SetDraft。
     family = m_values.value("roi-family").toString();
     if (family == "set" || family == "morphology" || family == "components"
         || family == "invert" || family == "transform" || family == "threshold"

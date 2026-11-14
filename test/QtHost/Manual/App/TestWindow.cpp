@@ -1502,6 +1502,9 @@ void TestWindow::BuildSceneDock()
                 ShowMessage(QStringLiteral("正式表面结果不可用或已卸载，请刷新对象树后重试。"));
                 return;
             }
+            std::cout<<"ROI_SURFACE_PAIR mesh="<<meshRef.toStdString()
+                     <<" generation="<<generationText.toStdString()
+                     <<" snapshotMesh="<<GetRefText(snapshot->meshRevision).toStdString()<<'\n';
             const auto session=GetSession();
             const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
             if(!session || !input){
@@ -1519,8 +1522,13 @@ void TestWindow::BuildSceneDock()
                 }
                 hint=QStringLiteral("来自旧修订：%1").arg(GetRefText(snapshot->sourceRevision));
             }
-            if(!roiPage->SetRoiSurfaceMesh(meshRef) || !roiPage->SetRoiCreationFamily("surface")){
-                ShowMessage(QStringLiteral("ROI 页表面选区不可用。"));
+            QString entryReason;
+            if(!roiPage->CanSetRoiSurfaceEntry(&entryReason)){
+                ShowMessage(entryReason.isEmpty()?QStringLiteral("当前 ROI 草稿/运算未完成，请先保存或取消后再生成。"):entryReason);
+                return;
+            }
+            if(!roiPage->SetRoiSurfaceMesh(meshRef) || !roiPage->SetRoiSurfaceEntry("surface")){
+                ShowMessage(QStringLiteral("ROI 页表面入口不可用。"));
                 return;
             }
             roiPage->SetLabelText(QStringLiteral("roi-surface-hint"), hint);
