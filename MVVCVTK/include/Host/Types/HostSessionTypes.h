@@ -18,6 +18,7 @@
 class vtkRenderer;
 class vtkRenderWindowInteractor;
 
+// B3 Phase 1 deprecated; HostInternal::TimerConfig owns the policy rate; removal in B5.
 struct HostTimerConfig {
     bool isTimerEnabled = false; // false 表示卸载当前 host timer handler。
     HostViewTarget targetView{ "", false, HostRenderViewRole::Primary3D };
@@ -118,6 +119,7 @@ struct HostSceneViewState final {
     std::vector<std::string> activeFeatureIds;
     // sceneEpoch 是该值快照的 Session 逻辑提交。
     // renderedEpoch 表示画面已覆盖该提交的变化；无 dirty 时也可推进，不是 Render 调用次数。
+    // B3 Phase 1 deprecated; HostInternal::FrameTracking owns these values; removal in B5.
     std::uint64_t sceneEpoch = 0;
     std::uint64_t renderedEpoch = 0;
     DataCommitId graphCommitId = 0;
@@ -126,6 +128,7 @@ struct HostSceneViewState final {
 };
 
 // 每域保持自己的版本依据；最新运行状态不被解释为旧场景提交的一部分。
+// B3 Phase 1 deprecated; HostInternal::StateSnapshot is the internal source; removal in B5.
 struct HostStateSnapshot final {
     DataLoadState load;
     std::uint64_t sessionGeneration = 0;
@@ -154,6 +157,7 @@ struct HostRenderViewEndpoint {
     vtkRenderWindowInteractor* interactor = nullptr;
 };
 
+// B3 Phase 1 deprecated; internal HostInternal::StopState/StopControl; removal in B5.
 enum class HostStopState : std::uint8_t {
     Stopped,
     Building,
@@ -164,13 +168,16 @@ enum class HostStopState : std::uint8_t {
 };
 
 enum class HostDriveMode : std::uint8_t { Native, HostDriven };
+// B3 Phase 1 deprecated; HostInternal::UpdateStatus is the internal value; removal in B5.
 enum class HostUpdateStatus : std::uint8_t {
     Completed, Deferred, Failed, Stopped
 };
+// B3 Phase 1 deprecated; HostInternal::RenderStatus is the internal value; removal in B5.
 enum class HostRenderStatus : std::uint8_t {
     Unchanged, Rendered, Deferred, Failed, Stopped
 };
 
+// B3 Phase 1 deprecated projection of HostInternal::UpdateResult; removal in B5.
 struct HostUpdateResult final {
     HostUpdateStatus status = HostUpdateStatus::Failed;
     std::uint64_t sceneEpoch = 0;
@@ -180,6 +187,7 @@ struct HostUpdateResult final {
 struct HostRenderRequest final {
     // 精确 ID 集合；空集合不绘制，未知/重复 ID 整批拒绝。
     std::vector<std::string> viewIds;
+    // B3 Phase 1 deprecated; host-internal TimerConfig/RenderRequest uses 30.0; removal in B5.
     double desiredUpdateRate = 0.001; // VTK 时间预算率，不是 FPS。
 };
 
@@ -191,6 +199,7 @@ struct HostViewRenderResult final {
     std::uint64_t durationUs = 0;
 };
 
+// B3 Phase 1 deprecated projection of HostInternal::RenderResult; removal in B5.
 struct HostRenderResult final {
     HostRenderStatus status = HostRenderStatus::Failed;
     std::vector<HostViewRenderResult> views;

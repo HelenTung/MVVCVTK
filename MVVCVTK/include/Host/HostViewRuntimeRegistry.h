@@ -3,6 +3,7 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
 #include "Host/HostFrameCoordinator.h"
+#include "Host/Internal/HostFrameTracking.h"
 #include "Host/Types/HostSessionTypes.h"
 #include "Interaction/NavigationBindings.h"
 
@@ -107,6 +108,10 @@ public:
         const HostViewTarget& target);
     // 按 topology 顺序返回全部 View；不可用项不读取 App 或 VTK 状态。
     std::vector<HostSceneViewState> GetSceneViewStates() const;
+    // Source-only B3 (D-01) frame identity for exact view; the public scene
+    // snapshot stays as the deprecated Phase 1 projection.
+    std::optional<HostInternal::FrameTracking> GetFrameTracking(
+        const std::string& viewId) const;
     std::weak_ptr<IHostViewDirectory> GetViewDirectory() const;
     std::vector<HostFeatureView> GetFeatureViews(
         const HostViewTargets& targets) const;

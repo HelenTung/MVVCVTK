@@ -1,4 +1,7 @@
 #include "Host/Internal/HostFeatureRuntime.h"
+#include "Data/DataManager.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/Internal/FeatureViewLeaseAccess.h"
@@ -245,6 +248,14 @@ public:
                 { viewId, false, HostRenderViewRole::Auxiliary }) : std::nullopt;
         }
 
+        std::optional<HostInternal::FrameTracking> GetFrameTracking(
+            const std::string& viewId) const
+        {
+            const auto ports = GetOwnerPorts();
+            return ports.views ? ports.views->GetFrameTracking(viewId)
+                : std::nullopt;
+        }
+
         bool AttachInput(HostInputBinding binding)
         {
             const OwnerPorts ports = GetOwnerPorts();
@@ -376,7 +387,8 @@ public:
 
     class FeatureDataPort final
         : public TrustedDataPort
-        , public FeatureInternal::RoiOperationPort {
+        , public FeatureInternal::RoiOperationPort
+        , public FeatureInternal::DataLifetimePort {
     public:
         FeatureDataPort(
             const Ports& ports,
@@ -542,6 +554,38 @@ public:
         {
             const auto data = GetWriteData();
             return data ? data->SetDataRelease(scopeId) : DataLifetimeState{};
+        }
+
+        DataReleaseResult ReleaseData(const DataEntityId& scopeId) override
+        {
+            const auto data = GetWriteData();
+            if (!data) {
+                DataReleaseResult result;
+                result.outcome = DataReleaseOutcome::Rejected;
+                result.message = "Data release requires the Session owner thread.";
+                return result;
+            }
+            return data->ReleaseData(scopeId);
+        }
+
+        std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
+            const DataEntityId& scopeId) const override
+        {
+            const auto data = GetReadData();
+            const auto* base = dynamic_cast<const BaseDataManager*>(data.get());
+            return base
+                ? base->GetLifetimeAccess(scopeId)
+                : std::weak_ptr<DataInternal::DataLifetimeAccess>{};
+        }
+
+        DataInternal::ReleaseOutcome Release(
+            const DataEntityId& scopeId) override
+        {
+            const auto data = GetWriteData();
+            if (!data) return DataInternal::ReleaseOutcome::Rejected;
+            const auto result = data->ReleaseData(scopeId);
+            return static_cast<DataInternal::ReleaseOutcome>(
+                static_cast<std::uint8_t>(result.outcome));
         }
 
         std::unique_ptr<DataChangeBatch> StartDataChanges() override
@@ -850,12 +894,18 @@ public:
             const auto bridge = m_bridge.lock();
             const auto scene = GetAttachmentId() != 0 && bridge
                 ? bridge->GetSceneViewState(viewId) : std::nullopt;
-            if (!scene || !scene->isAvailable || scene->sceneEpoch == 0
-                || scene->renderedEpoch < scene->sceneEpoch) return std::nullopt;
+            const auto tracking = GetAttachmentId() != 0 && bridge
+                ? bridge->GetFrameTracking(viewId) : std::nullopt;
+            if (!scene || !scene->isAvailable || !tracking
+                || tracking->sceneEpoch == 0
+                || tracking->renderedEpoch < tracking->sceneEpoch)
+                return std::nullopt;
             for (const auto& display : scene->displays) {
                 if (display.featureId == m_featureId && display.localId == localId
                     && display.operation.attachmentId == GetAttachmentId()) {
-                    return HostSemanticTarget{ display, {}, scene->sceneEpoch, 0 };
+                    // Deprecated public epoch projection, sourced from the
+                    // internal frame tracking.
+                    return HostSemanticTarget{ display, {}, tracking->sceneEpoch, 0 };
                 }
             }
             return std::nullopt;
@@ -968,7 +1018,9 @@ public:
                 || target.display.operation.attachmentId != lifetime->id) return false;
             const auto bridge = weakBridge.lock();
             const auto scene = bridge ? bridge->GetSceneViewState(target.display.viewId) : std::nullopt;
-            return scene && scene->isAvailable && target.sceneEpoch <= scene->sceneEpoch
+            const auto tracking = bridge ? bridge->GetFrameTracking(target.display.viewId) : std::nullopt;
+            return scene && tracking && scene->isAvailable
+                && target.sceneEpoch <= tracking->sceneEpoch
                 && std::find(scene->displays.begin(), scene->displays.end(), target.display)
                     != scene->displays.end();
         }
@@ -1363,4 +1415,12 @@ FeatureInternal::ViewLeasePort* FeatureInternal::GetViewLeasePort(
     // FeatureViewDirectory (tests, independent hosts) has none and features
     // fall back to the Phase 1 public lease.
     return dynamic_cast<ViewLeasePort*>(context.views.get());
+}
+
+FeatureInternal::DataLifetimePort* FeatureInternal::GetDataLifetimePort(
+    TrustedDataPort& data)
+{
+    // B3 (D-03a/c): source-only capability; ports that do not expose it keep
+    // the deprecated public release path.
+    return dynamic_cast<DataLifetimePort*>(&data);
 }

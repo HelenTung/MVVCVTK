@@ -9,6 +9,8 @@
 // 平台无关的共享 GL 上下文后台上传契约。
 // 宿主实现并通过 AttachSharedUploadContext 注入；核心库不依赖 Qt/平台 API。
 // 本头文件自包含，只使用 std 类型，不包含 GL/Qt 或私有头。
+// B3 Phase 1 deprecated public surface; host-only sources use
+// Host/Internal/SharedUploadContext.h. Public header/mapping removal in B5.
 class SharedUploadContext {
 public:
     // 抽象缓冲用途；宿主负责映射到自己的图形 API（OpenGL 为

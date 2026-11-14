@@ -78,6 +78,7 @@ inline bool operator==(const HostDisplayRef& left, const HostDisplayRef& right) 
 struct HostSemanticTarget final {
     HostDisplayRef display;
     std::string objectId;
+    // B3 Phase 1 deprecated; internal FrameTracking owns the epochs; removal in B5.
     std::uint64_t sceneEpoch = 0;
     std::uint64_t resultRevision = 0;
 };

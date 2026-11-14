@@ -2,6 +2,7 @@
 #include <thread>
 #include "DataManager.h"
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLoadState.h"
 #include "Data/Internal/DataResourceUse.h"
 #include "Data/Internal/ReadBudget.h"
 #include "Data/RoiService.h"
@@ -697,7 +698,9 @@ public:
     std::shared_ptr<VtkDataBridge> m_vtk;
     mutable std::mutex m_loadMutex;
     DataLoadStageSnapshot m_loadStage;
-    DataLoadState m_loadState;
+    // B3 (D-11): internal six-value state; the public DataLoadState below is a
+    // deprecated Phase 1 projection.
+    DataInternal::LoadState m_loadState;
 
     bool SetRasScalars(
         const float* src,
@@ -1116,6 +1119,17 @@ DataLifetimeState BaseDataManager::SetDataRelease(const DataEntityId& scopeId)
     return m_impl->m_graph->SetDataRelease(scopeId);
 }
 
+DataReleaseResult BaseDataManager::ReleaseData(const DataEntityId& scopeId)
+{
+    return m_impl->m_graph->ReleaseData(scopeId);
+}
+
+std::weak_ptr<DataLifetimeAccess> BaseDataManager::GetLifetimeAccess(
+    const DataEntityId& scopeId) const
+{
+    return m_impl->m_graph->GetLifetimeAccess(scopeId);
+}
+
 std::unique_ptr<DataChangeBatch> BaseDataManager::StartDataChanges()
 {
     return m_impl->m_graph->StartDataChanges();
@@ -1451,8 +1465,16 @@ DataLoadStageSnapshot BaseDataManager::GetLoadStage() const
 
 DataLoadState BaseDataManager::GetLoadState() const
 {
+    // Phase 1 (B3) deprecated projection of DataInternal::LoadState.
+    DataInternal::LoadState internal;
+    { std::lock_guard<std::mutex> lock(m_impl->m_loadMutex); internal = m_impl->m_loadState; }
     DataLoadState state;
-    { std::lock_guard<std::mutex> lock(m_impl->m_loadMutex); state = m_impl->m_loadState; }
+    state.acceptedRevision = internal.acceptedRevision;
+    state.requestedRevision = internal.requestedRevision;
+    state.status = static_cast<DataLoadStatus>(
+        static_cast<std::uint8_t>(internal.status));
+    state.activeRevision = internal.activeRevision;
+    state.activeBindingRevision = internal.activeBindingRevision;
     const auto primary = GetDataBinding(GetDataGraph(), primaryVolumeBinding);
     if (primary) { state.activeBindingRevision = primary->revision; state.activeRevision = primary->target.value_or(DataRevisionRef{}); }
     return state;
@@ -1461,7 +1483,8 @@ void BaseDataManager::SetLoadStatus(const DataRevisionRef& ref, DataLoadStatus s
 {
     std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
     if (m_impl->m_loadState.requestedRevision == ref) {
-        m_impl->m_loadState.status = status;
+        m_impl->m_loadState.status = static_cast<DataInternal::LoadStatus>(
+            static_cast<std::uint8_t>(status));
     }
 }
 bool BaseDataManager::SetLoadActivation(const DataRevisionRef& ref, DataBindingRevision expectedRevision)
@@ -1482,7 +1505,7 @@ bool BaseDataManager::SetLoadActivation(const DataRevisionRef& ref, DataBindingR
     std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
     m_impl->m_loadStage = std::move(stage);
     m_impl->m_loadState.requestedRevision = ref;
-    m_impl->m_loadState.status = DataLoadStatus::Preparing;
+    m_impl->m_loadState.status = DataInternal::LoadStatus::Preparing;
     return true;
 }
 
@@ -1517,7 +1540,8 @@ bool BaseDataManager::SetLoadAccepted(const DataLoadStageSnapshot& stage)
     if (isAccepted) {
         std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
         if (m_impl->m_loadStage == stage) {
-            m_impl->m_loadState = {stage->outputRef, stage->outputRef, DataLoadStatus::Accepted};
+            m_impl->m_loadState = {stage->outputRef, stage->outputRef,
+                DataInternal::LoadStatus::Accepted};
         }
     }
     return isAccepted;
@@ -1596,7 +1620,7 @@ void BaseDataManager::ClearRetiredLoad(const DataEntityId& entity)
     if (m_impl->m_loadState.acceptedRevision.entityId == entity) m_impl->m_loadState.acceptedRevision = {};
     if (m_impl->m_loadState.requestedRevision.entityId == entity) {
         m_impl->m_loadState.requestedRevision = {};
-        m_impl->m_loadState.status = DataLoadStatus::None;
+        m_impl->m_loadState.status = DataInternal::LoadStatus::None;
     }
 }
 

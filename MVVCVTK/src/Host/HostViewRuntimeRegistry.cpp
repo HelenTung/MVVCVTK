@@ -17,7 +17,7 @@
 #include "Interaction/ViewContextFactory.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/RenderBindPort.h"
-#include "Render/Contracts/SharedUploadContext.h"
+#include "Host/Internal/SharedUploadContext.h"
 
 #include <vtkRenderer.h>
 #include <vtkPolyData.h>
@@ -62,6 +62,8 @@ public:
     std::optional<HostSceneViewState> GetSceneViewState(
         const HostViewTarget& target);
     std::vector<HostSceneViewState> GetSceneViewStates();
+    std::optional<HostInternal::FrameTracking> GetFrameTracking(
+        const std::string& viewId);
     std::optional<HostDataRoute> GetDataRoute(
         const HostViewTarget& target) const;
     std::optional<HostViewRoute> GetViewRoute(
@@ -1021,6 +1023,28 @@ HostViewRuntimeRegistry::Impl::GetSceneViewStates()
         return {};
     }
     return m_frameRuntime->GetSceneStates();
+}
+
+std::optional<HostInternal::FrameTracking>
+HostViewRuntimeRegistry::Impl::GetFrameTracking(const std::string& viewId)
+{
+    if (!m_lease
+        || !m_lease->GetIsActive()
+        || !m_lease->GetIsOwnerThread()) {
+        return std::nullopt;
+    }
+    const auto scene = GetSceneViewState(
+        { viewId, false, HostRenderViewRole::Auxiliary });
+    if (!scene) return std::nullopt;
+    HostInternal::FrameTracking tracking;
+    tracking.viewId = scene->id;
+    if (scene->presentation) {
+        tracking.dataRevision = scene->presentation->dataRevision;
+        tracking.bindingRevision = scene->presentation->bindingRevision;
+    }
+    tracking.sceneEpoch = scene->sceneEpoch;
+    tracking.renderedEpoch = scene->renderedEpoch;
+    return tracking;
 }
 
 std::optional<HostDataRoute>
@@ -2329,6 +2353,14 @@ HostViewRuntimeRegistry::GetSceneViewStates() const
     return m_impl
         ? m_impl->GetSceneViewStates()
         : std::vector<HostSceneViewState>{};
+}
+
+std::optional<HostInternal::FrameTracking>
+HostViewRuntimeRegistry::GetFrameTracking(const std::string& viewId) const
+{
+    return m_impl
+        ? m_impl->GetFrameTracking(viewId)
+        : std::nullopt;
 }
 
 std::weak_ptr<IHostViewDirectory>

@@ -576,6 +576,73 @@ DataLifetimeState DataGraphStore::SetDataRelease(const DataEntityId& scopeId)
     return result;
 }
 
+std::weak_ptr<DataLifetimeAccess> DataGraphStore::GetLifetimeAccess(
+    const DataEntityId& scopeId) const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);
+    const auto found = m_impl->m_state->lifetimes.find(scopeId);
+    return found == m_impl->m_state->lifetimes.end()
+        ? std::weak_ptr<DataLifetimeAccess>{}
+        : std::weak_ptr<DataLifetimeAccess>{found->second};
+}
+
+DataReleaseResult DataGraphStore::ReleaseData(const DataEntityId& scopeId)
+{
+    DataReleaseResult result;
+    try {
+        DataLifetimeState state;
+        {
+            const std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);
+            const auto found = m_impl->m_state->lifetimes.find(scopeId);
+            if (found == m_impl->m_state->lifetimes.end()) {
+                result.outcome = DataReleaseOutcome::NotFound;
+                result.message = "Data lifetime scope does not exist.";
+                return result;
+            }
+        }
+        state = GetDataLifetime(scopeId);
+        if (state.status == DataLifetimeStatus::Released) {
+            result.outcome = DataReleaseOutcome::Released;
+            return result;
+        }
+        if (state.status == DataLifetimeStatus::Unknown) {
+            result.outcome = DataReleaseOutcome::NotFound;
+            result.message = "Data lifetime scope was not resolved.";
+            return result;
+        }
+        // Published scopes need the normal retirement transaction before the
+        // release transition; the store accepts release only from Releasing.
+        if (state.status == DataLifetimeStatus::Published) {
+            DataTransaction retirement;
+            retirement.retireScopes.push_back(
+                DataLifetimeRetirement{ scopeId, DataLifetimeStatus::Published, state.ownedRevisions });
+            const auto committed = SetDataCommit(std::move(retirement));
+            if (committed.status != DataCommitStatus::Succeeded) {
+                result.outcome = DataReleaseOutcome::Rejected;
+                result.message = "Data scope retirement was rejected.";
+                return result;
+            }
+            state = GetDataLifetime(scopeId);
+        }
+        if (state.status == DataLifetimeStatus::Releasing && !state.blockers.empty()) {
+            result.outcome = DataReleaseOutcome::StillInUse;
+            result.message = "Data scope still has live blockers.";
+            return result;
+        }
+        const auto released = SetDataRelease(scopeId);
+        result.outcome = released.status == DataLifetimeStatus::Released
+            ? DataReleaseOutcome::Released : DataReleaseOutcome::StillInUse;
+        if (result.outcome != DataReleaseOutcome::Released)
+            result.message = "Data scope was not released.";
+        return result;
+    }
+    catch (...) {
+        result.outcome = DataReleaseOutcome::Rejected;
+        result.message = "Data release failed.";
+        return result;
+    }
+}
+
 DataGraphSnapshot DataGraphStore::GetDataGraph() const
 {
     std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);

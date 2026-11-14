@@ -28,4 +28,11 @@ struct RenderResult final {
     std::vector<ViewRenderResult> views;
 };
 
+// Source-only render request; desiredUpdateRate is host policy (30.0 per the
+// user L3 D-20 decision) and never enters a public header.
+struct RenderRequest final {
+    std::vector<std::string> viewIds;
+    double desiredUpdateRate = 30.0;
+};
+
 } // namespace HostInternal
