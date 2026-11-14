@@ -12697,6 +12697,15 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto roiSourceRef=GetRefText(roiSource.sourceRevision);
     if(roiSource.kind!=RoiSourceKind::Surface||(roiSourceRef!=mesh&&roiSourceRef!=generation))
         return fail(QStringLiteral("roi-source-mismatch:")+roiSourceRef);
+    auto roiFeatureRoi=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature(QStringLiteral("roi-editing")));
+    if(!roiFeatureRoi) return fail(QStringLiteral("roi-feature-missing"));
+    for(int settle=0;settle<100;++settle){
+        const auto roiState=roiFeatureRoi->GetState();
+        if(!roiState.isComputing&&!roiState.isSaving)break;
+        pump(200);
+    }
+    if(roiFeatureRoi->GetState().isComputing||roiFeatureRoi->GetState().isSaving)
+        return fail(QStringLiteral("roi-still-computing"));
     stepDone(QStringLiteral("layer_roi"),QJsonObject{{QStringLiteral("roiRef"),roiRef},{QStringLiteral("sourceKind"),int(roiSource.kind)},
         {QStringLiteral("sourceRevision"),roiSourceRef},{QStringLiteral("meshRef"),mesh},{QStringLiteral("generation"),generation}});
     completed<<QStringLiteral("layer_roi");
@@ -12705,10 +12714,13 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     stepStart(QStringLiteral("visibility"));
     auto* roiModule=GetModule(QStringLiteral("Roi"));
     if(!roiModule) return fail(QStringLiteral("roi-module-missing"));
+    auto roiFeature=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature(QStringLiteral("roi-editing")));
+    if(!roiFeature) return fail(QStringLiteral("roi-feature-missing"));
     const auto roiVisible=[&](bool wanted){
         roiModule->Observe(false);
-        const auto visible=roiModule->GetObservedState().value(QStringLiteral("visibleRois")).toArray();
-        bool contains=false; for(const auto& value:visible) if(GetRefText(value.toString())==roiRef) contains=true;
+        bool contains=false;
+        for(const auto& visible:roiFeature->GetState().visibleRois)
+            if(GetRefText(visible)==roiRef) contains=true;
         return contains==wanted;
     };
     roiModule->SendAction(QStringLiteral("Visibility"),QJsonObject{{QStringLiteral("isVisible"),false},{QStringLiteral("roi"),roiRef}});
