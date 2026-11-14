@@ -86,6 +86,7 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
         actions.append("UnloadResult");
         const QJsonObject target{{"graphRevision", ref}};
         QString generation;
+        QStringList generationRefs;
         if (type == QStringLiteral("org.mvvcvtk.surface-mesh")) {
             actions.append("CreateRoiFromSurface");
             // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；mesh.parents 不含 generation。
@@ -96,11 +97,11 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
                     continue;
                 for (const auto parent : candidate.value("parents").toArray())
                     if (parent.toString() == ref) {
-                        generation = it.key();
+                        if (!generationRefs.contains(it.key())) generationRefs.append(it.key());
                         break;
                     }
-                if (!generation.isEmpty()) break;
             }
+            if (!generationRefs.isEmpty()) generation=generationRefs.first();
         }
         // I-04：产品序号优先显示“表面N”（首次发布顺序，删除不重排/不复用）。
         const auto ordinal=ordinals.value(ref).toInt();
@@ -112,6 +113,17 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
         QJsonObject patches{{"UseData", target}, {"GraphInfo", target}, {"KeepResult",target}, {"ReleaseResult",target}, {"UnloadResult",target}};
         if (type == QStringLiteral("org.mvvcvtk.surface-mesh"))
             patches["CreateRoiFromSurface"] = QJsonObject{{"mesh", ref}, {"generation", generation}};
+        if (type == QStringLiteral("org.mvvcvtk.surface-mesh")) {
+            // SEC-214：只有唯一 generation 的历史表面才提供整删入口/patch；
+            // 空或歧义时移除通用 Data 卸载，避免落到错误 scope。
+            if (generationRefs.size() == 1) {
+                patches["UnloadResult"] = QJsonObject{{"graphRevision", ref}, {"isResult", true},
+                    {"resultKind", "surface"}, {"generation", generationRefs.first()}};
+            } else {
+                actions.removeAll("UnloadResult");
+                patches.remove("UnloadResult");
+            }
+        }
         auto row = Node("published:" + ref, title,
             (ref == current ? "当前输入" : data["isVolume"].toBool() ? "可继续处理" : "已发布")
                 + (data["isRetained"].toBool()?QString(" · 长期保留"):QString()) + (omitted ? QString(" · %1 个来源未展开").arg(omitted) : QString()),
