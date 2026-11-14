@@ -16,7 +16,6 @@ struct SurfacePreparedGeometry final {
     MeshReadArray<SurfaceObjectRecord> objects;
     MeshReadArray<SurfaceSelectionPiece> selection;
     std::shared_ptr<const SurfaceMeshPayload> mesh,selectionMesh;
-    vtkSmartPointer<vtkPolyData> display;
 };
 
 inline std::shared_ptr<const SurfaceMeshPayload> BuildSurfaceObjectMesh(
@@ -45,13 +44,26 @@ inline vtkSmartPointer<vtkPolyData> BuildSurfaceObjectDisplay(
 }
 
 namespace SurfacePrepDetail {
+// 惰性/物化选择：默认大表面走惰性视图（只读 records，不复制 double 字段/索引）；
+// 阈值以 04 同链 A/B 标定，MVVCVTK_SURFACE_PREPARE 可强制 lazy/materialize。
+enum class PrepareMode { Auto, Lazy, Materialize };
+inline constexpr std::size_t lazyPreparedPointThreshold = 2000000;
+inline PrepareMode GetPrepareMode()
+{
+    char value[16]{};
+    const auto count = GetEnvironmentVariableA("MVVCVTK_SURFACE_PREPARE", value, sizeof(value));
+    const std::string mode(value, count >= sizeof(value) ? sizeof(value) - 1 : count);
+    if (mode == "lazy") return PrepareMode::Lazy;
+    if (mode == "materialize") return PrepareMode::Materialize;
+    return PrepareMode::Auto;
+}
 inline bool AddBytes(std::size_t count,std::size_t bytesPerItem,std::size_t& total)
 {
     if(bytesPerItem && count>(std::numeric_limits<std::size_t>::max()-total)/bytesPerItem)return false;
     total+=count*bytesPerItem;return true;
 }
 // 物化峰值：坐标 3×double/点、9 个点属性合计 11×double/点、拓扑 3 个索引/三角形、
-// qualification 1×double/三角形；再加 display 构建时 VTK 的坐标、连接与偏移。
+// qualification 1×double/三角形；display 全量构建已删除，后两项保留为保守预留。
 inline bool GetMaterializeBytes(std::size_t pointCount,std::size_t triangleIndexCount,std::size_t validityCount,std::size_t& required)
 {
     required=0;
@@ -192,13 +204,17 @@ inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
     stored->points=result.points.GetReadSnapshot(flushPolicy);stored->triangles=result.triangleIndices.GetReadSnapshot(flushPolicy);
     stored->validity=result.triangleValidity.GetReadSnapshot(flushPolicy);stored->objects=result.objects.GetReadSnapshot(flushPolicy);
     stored->selection=result.selection.GetReadSnapshot(flushPolicy);
-    if(parent){stored->mesh=parent->mesh;stored->display=parent->display;}
+    if(parent){stored->mesh=parent->mesh;}
     else {
     SurfacePrepDetail::PreparedMeshInputs inputs;
     std::size_t required=0;
-    const bool canMaterialize = SurfacePrepDetail::GetMaterializeBytes(
+    const bool fits = SurfacePrepDetail::GetMaterializeBytes(
             stored->points.size(),stored->triangles.size(),stored->validity.size(),required)
         && (!materializeBudget.GetValue() || required<=*materializeBudget.GetValue());
+    const auto prepareMode=SurfacePrepDetail::GetPrepareMode();
+    const bool canMaterialize=fits && (prepareMode==SurfacePrepDetail::PrepareMode::Materialize
+        || (prepareMode==SurfacePrepDetail::PrepareMode::Auto
+            && stored->points.size()<SurfacePrepDetail::lazyPreparedPointThreshold));
     bool isMaterialized=canMaterialize;
     if(canMaterialize){
         try {
@@ -207,12 +223,10 @@ inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
         catch(const std::bad_alloc&){isMaterialized=false;inputs=SurfacePrepDetail::PreparedMeshInputs{};}
         catch(const std::length_error&){isMaterialized=false;inputs=SurfacePrepDetail::PreparedMeshInputs{};}
     }
-    // 预算不足或物化分配失败时退回与改动前一致的惰性路径，不改变可完成性。
+    // 预算不足、大表面默认惰性或物化分配失败时退回与改动前一致的惰性路径，不改变可完成性。
     if(!isMaterialized)SurfacePrepDetail::BuildPreparedInputsLazy(*stored,result.method,completeBoundary,inputs);
     stored->mesh=MeshPayloadBuilder::Build(std::move(inputs.points),std::move(inputs.triangles),std::move(inputs.fields),frame,{{"measurement.valid",1,std::move(inputs.validity),0}},cancelled);
     if(!stored->mesh || (cancelled && cancelled()))return {};
-    stored->display=MeshVtkStorage::Build(stored->mesh->GetPointValues(),stored->mesh->GetTriangleIndices(),{}, {},cancelled);
-    if(!stored->display)return {};
     }
     if(result.resolvedParams.analysisRoi){
         const auto positions=ConvertMeshArray<double>(stored->selection,9,[](const auto& p,std::size_t c){return p.points[c/3][c%3];});

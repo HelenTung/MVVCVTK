@@ -515,41 +515,6 @@ bool SameFields(const std::vector<MeshField>& left, const std::vector<MeshField>
     return true;
 }
 
-bool SameDisplay(vtkPolyData* left, vtkPolyData* right)
-{
-    if (!left || !right || left->GetNumberOfPoints() != right->GetNumberOfPoints()
-        || left->GetNumberOfCells() != right->GetNumberOfCells()) return false;
-    auto* leftPoints = left->GetPoints() ? left->GetPoints()->GetData() : nullptr;
-    auto* rightPoints = right->GetPoints() ? right->GetPoints()->GetData() : nullptr;
-    if (!leftPoints || !rightPoints
-        || leftPoints->GetNumberOfTuples() != rightPoints->GetNumberOfTuples()
-        || leftPoints->GetNumberOfComponents() != rightPoints->GetNumberOfComponents()) return false;
-    for (vtkIdType tuple = 0; tuple < leftPoints->GetNumberOfTuples(); ++tuple) {
-        for (int component = 0; component < leftPoints->GetNumberOfComponents(); ++component) {
-            const double first = leftPoints->GetComponent(tuple, component);
-            const double second = rightPoints->GetComponent(tuple, component);
-            if (std::memcmp(&first, &second, sizeof(double)) != 0) return false;
-        }
-    }
-    auto* leftCells = left->GetPolys();
-    auto* rightCells = right->GetPolys();
-    if (!leftCells || !rightCells) return leftCells == rightCells;
-    auto* leftOffsets = leftCells->GetOffsetsArray();
-    auto* rightOffsets = rightCells->GetOffsetsArray();
-    auto* leftIds = leftCells->GetConnectivityArray();
-    auto* rightIds = rightCells->GetConnectivityArray();
-    if (!leftOffsets || !rightOffsets || !leftIds || !rightIds) return false;
-    if (leftOffsets->GetNumberOfTuples() != rightOffsets->GetNumberOfTuples()
-        || leftIds->GetNumberOfTuples() != rightIds->GetNumberOfTuples()) return false;
-    for (vtkIdType index = 0; index < leftOffsets->GetNumberOfTuples(); ++index) {
-        if (leftOffsets->GetComponent(index, 0) != rightOffsets->GetComponent(index, 0)) return false;
-    }
-    for (vtkIdType index = 0; index < leftIds->GetNumberOfTuples(); ++index) {
-        if (leftIds->GetComponent(index, 0) != rightIds->GetComponent(index, 0)) return false;
-    }
-    return true;
-}
-
 void TestPreparedGeometryPathsAgree(Checks& checks)
 {
     auto result = Build(BuildPlane(), GetParams());
@@ -560,11 +525,10 @@ void TestPreparedGeometryPathsAgree(Checks& checks)
     // 预算 0 强制惰性路径；无预算走融合物化路径，两条路径必须逐位一致。
     const auto lazy = PrepareSurfaceGeometry(result, "RAS", true, none, {}, WorkLimit(0));
     const auto materialized = PrepareSurfaceGeometry(result, "RAS", true, none, {}, WorkLimit());
-    checks.Get(lazy && lazy->mesh && lazy->display, "lazy prepared geometry is available");
-    checks.Get(materialized && materialized->mesh && materialized->display,
+    checks.Get(lazy && lazy->mesh, "lazy prepared geometry is available");
+    checks.Get(materialized && materialized->mesh,
         "materialized prepared geometry is available");
-    if (!lazy || !lazy->mesh || !lazy->display
-        || !materialized || !materialized->mesh || !materialized->display) return;
+    if (!lazy || !lazy->mesh || !materialized || !materialized->mesh) return;
     checks.Get(SameArray(lazy->mesh->GetPointValues(), materialized->mesh->GetPointValues()),
         "prepared point coordinates are bit-identical");
     checks.Get(SameArray(lazy->mesh->GetTriangleIndices(), materialized->mesh->GetTriangleIndices()),
@@ -573,8 +537,6 @@ void TestPreparedGeometryPathsAgree(Checks& checks)
         "prepared point fields are bit-identical");
     checks.Get(SameFields(lazy->mesh->GetCellFields(), materialized->mesh->GetCellFields()),
         "prepared cell fields are bit-identical");
-    checks.Get(SameDisplay(lazy->display, materialized->display),
-        "prepared display polydata is bit-identical");
 }
 // 组件顺序的两条路径（内存基数排序 / 文件后备归并）必须逐位一致。
 void TestComponentOrderFallbackMatches(Checks& checks)
