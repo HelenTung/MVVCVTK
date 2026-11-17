@@ -17556,6 +17556,15 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     if(!target)return fail("数据集未打开");
     if(target==m_activeRuntime){if(error)error->clear();return true;}
     if(!target->runtime.GetSession())return fail("目标数据集会话未就绪");
+    const auto activateTimingStart=std::chrono::steady_clock::now();
+    auto activateTimingMark=activateTimingStart;
+    QStringList activateTimingParts;
+    const auto markActivateStage=[&](const QString& name){
+        const auto now=std::chrono::steady_clock::now();
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-activateTimingMark).count();
+        activateTimingMark=now;
+        activateTimingParts<<QStringLiteral("%1=%2us").arg(name).arg(us);
+    };
     const auto logViewDiagnostics=[&](const char* tag,SessionRuntime* runtime){
         if(!runtime||runtime->views.empty()||!runtime->views[0].window){
             std::cout<<"SESSION_VIEW_DIAG tag="<<tag<<" runtime=none\n";return;
@@ -17605,17 +17614,29 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
         if(previous->surfacePreviewDebounce)previous->surfacePreviewDebounce->stop();
         if(auto* page=ActivePage())previous->lastPageId=page->GetPageId();
     }
+    markActivateStage(QStringLiteral("invalidate"));
     QElapsedTimer switchClock;switchClock.start();
     m_sessionManager.SetActive(key.toStdString());
+    markActivateStage(QStringLiteral("setActive"));
     m_activeRuntime=target;
     BindActiveRuntimeUi();
+    markActivateStage(QStringLiteral("bind"));
     for(std::size_t index=0;index<target->views.size()&&index<m_viewSlots.size();++index)
         target->views[index].widget->setRenderWindow(target->views[index].window);
     logViewDiagnostics("after",target);
+    markActivateStage(QStringLiteral("bindWindow"));
     RefreshActiveRuntimeUi();
+    markActivateStage(QStringLiteral("refresh"));
     target->pump.SendUpdates();
+    markActivateStage(QStringLiteral("sendUpdates"));
     target->pump.SendRender();
+    markActivateStage(QStringLiteral("sendRender"));
     target->pendingUiRefresh=false;
+    markActivateStage(QStringLiteral("tail"));
+    const auto activateTimingTotalUs=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-activateTimingStart).count();
+    AppendLog(QStringLiteral("ACTIVATE_TIMING key=%1 %2 total=%3us")
+        .arg(key,activateTimingParts.join(QStringLiteral(" "))).arg(activateTimingTotalUs));
     const auto activateUs=switchClock.nsecsElapsed()/1000;
     std::cout<<"SESSION_SWITCH key="<<key.toStdString()<<" activateUs="<<activateUs
              <<" activateAndFirstRenderUs="<<switchClock.nsecsElapsed()/1000
