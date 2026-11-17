@@ -449,19 +449,30 @@ void TestSession(Acceptance c, bool useRoi = false)
     std::get<ThicknessStartRequest>(request).display = display;
     std::optional<ThicknessResult> completed;
     // 仅测试观测：真实 Wall 输入指纹（默认关闭，MVVCVTK_WALL_INPUT_FINGERPRINT=<prefix>）。
+    WallInputFingerprint::Options observationOptions;
     if (WallInputFingerprint::Enabled())
     {
-        std::string fingerprint, error;
+        observationOptions = WallInputFingerprint::LoadOptions();
+        std::string fingerprint, json, error;
         const auto &start = std::get<ThicknessStartRequest>(request);
-        const auto json = WallInputFingerprint::BuildInputFingerprint(
+        const bool ok = WallInputFingerprint::BuildInputFingerprint(
             probe->context.data->GetDataGraph(), start.input, start.params, start.evaluation,
-            c.outputPath, fingerprint, error);
-        std::ofstream file(WallInputFingerprint::OutputPath() + ".input.json");
-        file << (json.empty() ? ("{\"status\":\"FAIL\",\"error\":\"" + error + "\"}") : json);
-        if (json.empty())
-            std::cerr << "WALL_FINGERPRINT input failed: " << error << '\n';
-        else
-            std::cout << "WALL_FINGERPRINT input=" << fingerprint << '\n';
+            fingerprint, json, error);
+        // 失败即整体失败（不发布半成品），由测试框架以非零退出。
+        Require(ok, ("WALL observer input fingerprint failed: " + error).c_str());
+        {
+            const std::string inputPath = observationOptions.outputPrefix + ".input.json";
+            const std::string tempPath = inputPath + ".tmp";
+            std::ofstream file(tempPath, std::ios::trunc);
+            Require(bool(file), "WALL observer cannot open input fingerprint output.");
+            file << json;
+            file.flush();
+            Require(bool(file), "WALL observer input fingerprint write failed.");
+            file.close();
+            Require(std::rename(tempPath.c_str(), inputPath.c_str()) == 0,
+                    "WALL observer input fingerprint rename failed.");
+        }
+        std::cout << "WALL_FINGERPRINT input=" << fingerprint << '\n';
     }
     Require(wall->SendRequest(request, [&](auto r) { completed = std::move(r); }).status ==
                 ThicknessAdmissionStatus::Accepted,
@@ -480,27 +491,52 @@ void TestSession(Acceptance c, bool useRoi = false)
     }
     Require(result && completed->status == ThicknessStatus::Succeeded && completed->isActivated,
             "Wall public analysis failed.");
-    // 仅测试观测：在旧 query 断言之前导出完整结果并做 r3 固定 16 点抽样。
+    // 仅测试观测：在旧 query 断言之前导出完整 nodes/samples 与 r3 固定 16 点。
     if (WallInputFingerprint::Enabled() && result)
     {
         const auto &start = std::get<ThicknessStartRequest>(request);
         const auto sourceData = probe->context.data->GetDataGraph().view->GetData(start.input.source);
         const auto sourcePayload = sourceData
             ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(sourceData->payload) : nullptr;
-        if (!sourcePayload)
-            std::cerr << "WALL_FINGERPRINT result failed: source geometry missing\n";
-        else
+        Require(bool(sourcePayload), "WALL observer source geometry missing.");
+        WallInputFingerprint::Observation observation;
+        std::string error;
+        const bool ok = WallInputFingerprint::ExportResultObservation(
+            *wall, *result, sourcePayload->GetGeometry(), observationOptions.core,
+            observationOptions.outputPrefix, observation, error);
+        Require(ok, ("WALL observer result export failed: " + error).c_str());
         {
-            std::string error;
-            const auto observation = WallInputFingerprint::ExportResultAndSample(
-                *wall, *result, sourcePayload->GetGeometry(), error);
-            std::ofstream file(WallInputFingerprint::OutputPath() + ".result.json");
+            const std::string resultPath = observationOptions.outputPrefix + ".result.json";
+            const std::string tempPath = resultPath + ".tmp";
+            std::ofstream file(tempPath, std::ios::trunc);
+            Require(bool(file), "WALL observer cannot open result output.");
             file << observation.json;
-            std::cout << "WALL_FINGERPRINT result=" << observation.status
-                      << " samples=" << observation.samples.size()
-                      << (observation.querySupported ? " querySupported=1" : " querySupported=0")
-                      << '\n';
+            file.flush();
+            Require(bool(file), "WALL observer result write failed.");
+            file.close();
+            Require(std::rename(tempPath.c_str(), resultPath.c_str()) == 0,
+                    "WALL observer result rename failed.");
         }
+        // caseSeed 只作标注，不进入任何内容 hash。
+        if (!observationOptions.caseSeed.empty())
+        {
+            const std::string metaPath = observationOptions.outputPrefix + ".meta.json";
+            const std::string tempPath = metaPath + ".tmp";
+            std::ofstream file(tempPath, std::ios::trunc);
+            Require(bool(file), "WALL observer cannot open meta output.");
+            file << "{\"caseSeed\":\"" << WallInputFingerprint::JsonEscape(observationOptions.caseSeed)
+                 << "\",\"status\":\"" << observation.status << "\"}\n";
+            file.flush();
+            Require(bool(file), "WALL observer meta write failed.");
+            file.close();
+            Require(std::rename(tempPath.c_str(), metaPath.c_str()) == 0,
+                    "WALL observer meta rename failed.");
+        }
+        std::cout << "WALL_FINGERPRINT result=" << observation.status
+                  << " nodes=" << observation.nodeCount
+                  << " samples=" << observation.sampleCount
+                  << " candidates=" << observation.candidateCount
+                  << " queryPresent=" << (observation.status == "OK" ? 1 : 0) << '\n';
     }
     if(useRoi) {
         const auto ref=std::get<ThicknessStartRequest>(request).params.evaluationRoi;
