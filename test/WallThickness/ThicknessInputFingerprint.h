@@ -587,6 +587,17 @@ struct Observation final
     std::string coreError; // 核心坐标域/冻结几何判定说明
 };
 
+// 允许覆盖既有产物：Windows CRT 的 rename 不替换已存在目标。
+inline bool ReplaceFile(const std::string &temp, const std::string &path, std::string &error)
+{
+    std::remove(path.c_str());
+    if (std::rename(temp.c_str(), path.c_str()) != 0)
+    {
+        error = "rename failed " + temp;
+        return false;
+    }
+    return true;
+}
 inline bool WriteFileAtomically(const std::string &path, const std::vector<std::uint8_t> &bytes, std::string &error)
 {
     const std::string temp = path + ".tmp";
@@ -596,8 +607,7 @@ inline bool WriteFileAtomically(const std::string &path, const std::vector<std::
     file.flush();
     if (!file) { error = "write failed " + temp; return false; }
     file.close();
-    if (std::rename(temp.c_str(), path.c_str()) != 0) { error = "rename failed " + temp; return false; }
-    return true;
+    return ReplaceFile(temp, path, error);
 }
 // 流式写二进制并同步喂 SHA
 class StreamFile final
@@ -621,7 +631,7 @@ class StreamFile final
         m_file.flush();
         if (!m_file) { error = "write failed " + m_temp; return false; }
         m_file.close();
-        if (std::rename(m_temp.c_str(), m_path.c_str()) != 0) { error = "rename failed " + m_temp; return false; }
+        if (!ReplaceFile(m_temp, m_path, error)) return false;
         shaOut = Hex(m_sha.Finish());
         return true;
     }

@@ -469,6 +469,7 @@ void TestSession(Acceptance c, bool useRoi = false)
             file.flush();
             Require(bool(file), "WALL observer input fingerprint write failed.");
             file.close();
+            std::remove(inputPath.c_str()); // 允许覆盖既有观测产物
             Require(std::rename(tempPath.c_str(), inputPath.c_str()) == 0,
                     "WALL observer input fingerprint rename failed.");
         }
@@ -519,6 +520,7 @@ void TestSession(Acceptance c, bool useRoi = false)
             file.flush();
             Require(bool(file), "WALL observer result write failed.");
             file.close();
+            std::remove(resultPath.c_str()); // 允许覆盖既有观测产物
             Require(std::rename(tempPath.c_str(), resultPath.c_str()) == 0,
                     "WALL observer result rename failed.");
         }
@@ -534,6 +536,7 @@ void TestSession(Acceptance c, bool useRoi = false)
             file.flush();
             Require(bool(file), "WALL observer meta write failed.");
             file.close();
+            std::remove(metaPath.c_str()); // 允许覆盖既有观测产物
             Require(std::rename(tempPath.c_str(), metaPath.c_str()) == 0,
                     "WALL observer meta rename failed.");
         }
