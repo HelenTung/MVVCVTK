@@ -2756,7 +2756,11 @@ void TestAsyncCompletionContract()
             && f.editor->GetState().isComputing==beforeState.isComputing,
             "sync operation entry admitted work instead of rejecting admission");
         int callbacks=0;
-        Require(f.editor->SendRequestAsync(commit,[&](RoiResult){++callbacks;})
+        // The rich commit above is intentionally invalid for UpdateTarget on a
+        // Create draft; the async control must use a legal minimal Commit so it
+        // exercises admission, not ApplyCommitRequest rejection.
+        RoiEditingRequest asyncCommit;asyncCommit.action=RoiEditingAction::Commit;
+        Require(f.editor->SendRequestAsync(asyncCommit,[&](RoiResult){++callbacks;})
                 .status==RoiEditingAdmissionStatus::Accepted,"async control admission failed in busy window");
         Require(callbacks==0,"async control completed before the worker gate");
         f.gate->Release();
