@@ -13,8 +13,7 @@ InteractionInternal::RouterInteractionResult Viewer2DHandler::Send(
     const InteractionInternal::RouterEvent& route)
 {
     const InteractionEvent& e=route.event;
-    using InteractionInternal::InteractionFailureReason;
-    const auto result=[](bool ok){return InteractionInternal::RouterInteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};};
+        const auto result=[](bool ok){return InteractionInternal::RouterInteractionResult{true,true,ok,ok?InteractionInternal::InteractionFailureReason::None:InteractionInternal::InteractionFailureReason::StateRejected};};
     if(m_isDragCrosshair&&(e.eventKind==InteractionEventKind::Cancel||e.eventKind==m_dragReleaseKind)) {
         if(!m_statePort->SetInteracting(m_source,false))return result(false);
         m_isDragCrosshair=false;m_dragReleaseKind=InteractionEventKind::None;return result(true);

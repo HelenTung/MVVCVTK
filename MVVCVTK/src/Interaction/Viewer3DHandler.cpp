@@ -49,14 +49,13 @@ InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
     const InteractionInternal::RouterEvent& route)
 {
     const InteractionEvent& eve=route.event;
-    using InteractionInternal::InteractionFailureReason;
-    const auto getResult = [](
+        const auto getResult = [](
         const bool isSucceeded,
         const InteractionFailureReason failureReason,
         const bool isPropagationStopped = true) {
         return InteractionInternal::RouterInteractionResult{
             true, isPropagationStopped, isSucceeded,
-            isSucceeded ? InteractionFailureReason::None : failureReason };
+            isSucceeded ? InteractionInternal::InteractionFailureReason::None : failureReason };
     };
 
     if (m_isModelDrag || (!m_isDragging && eve.toolMode == ToolMode::ModelTransform))
@@ -70,16 +69,16 @@ InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
         if (!m_statePort
             || !m_statePort->SetInteracting(m_source, false)) {
             return getResult(
-                false, InteractionFailureReason::CleanupRejected);
+                false, InteractionInternal::InteractionFailureReason::CleanupRejected);
         }
         if (!m_updatePort || !m_updatePort->SetRenderNeeded()) {
             return getResult(
-                false, InteractionFailureReason::RenderRejected);
+                false, InteractionInternal::InteractionFailureReason::RenderRejected);
         }
         m_isDragging = false;
         m_dragAxis = -1;
         m_planeReleaseKind = InteractionEventKind::None;
-        return getResult(true, InteractionFailureReason::None);
+        return getResult(true, InteractionInternal::InteractionFailureReason::None);
     }
     if (eve.eventKind == InteractionEventKind::Cancel) {
         return {};
@@ -128,7 +127,7 @@ InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
                         : InteractionEventKind::SecondaryRelease)
                     : InteractionEventKind::None;
                 return getResult(
-                    isStarted, InteractionFailureReason::StateRejected);
+                    isStarted, InteractionInternal::InteractionFailureReason::StateRejected);
             }
         }
         // 点到主模型或空白处：不消费，让相机交互继续
@@ -191,14 +190,14 @@ InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
         // 全量更新
         if (!m_slicePort->SetCursorWorld(finalWorld, -1)) {
             return getResult(
-                false, InteractionFailureReason::StateRejected);
+                false, InteractionInternal::InteractionFailureReason::StateRejected);
         }
         if (!m_updatePort->SetRenderNeeded()) {
             (void)m_slicePort->SetCursorWorld(lastWorldPos, -1);
             return getResult(
-                false, InteractionFailureReason::RenderRejected);
+                false, InteractionInternal::InteractionFailureReason::RenderRejected);
         }
-        return getResult(true, InteractionFailureReason::None);
+        return getResult(true, InteractionInternal::InteractionFailureReason::None);
     }
 
     return {};

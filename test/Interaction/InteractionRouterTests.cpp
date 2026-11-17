@@ -385,7 +385,7 @@ void StartInternalRoutingTypesCase(int& failureCount)
     const RouterEvent timer{InteractionEvent{}, RouterEventKind::Timer};
     const RouterEvent exit{InteractionEvent{}, RouterEventKind::Exit};
     const RouterInteractionResult failed{
-        true, true, false, InteractionFailureReason::RenderRejected};
+        true, true, false, InteractionInternal::InteractionFailureReason::RenderRejected};
     const auto publicResult = ToPublicResult(failed);
     SetExpect(!input.routerKind.has_value()
             && timer.routerKind == RouterEventKind::Timer
