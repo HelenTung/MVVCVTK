@@ -12734,6 +12734,9 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto generationNode=graphNodes.value(generation);
     const bool generationFound=!generationNode.isEmpty()
         &&generationNode.value(QStringLiteral("type")).toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation");
+    QJsonArray generationParents;
+    for(const auto& parent:generationNode.value(QStringLiteral("parents")).toArray())
+        generationParents.append(parent.toString());
     bool generationHasMesh=false,generationHasVolume=false;
     QString volumeParent;
     for(const auto& parent:generationNode.value(QStringLiteral("parents")).toArray()){
@@ -12754,6 +12757,18 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     }
     if(!generationFound||!generationHasMesh||!generationHasVolume)
         return fail(QStringLiteral("roi-surface-chain-mismatch:")+QString::number(generationFound?1:0)+QStringLiteral("/")+QString::number(generationHasMesh?1:0)+QStringLiteral("/")+QString::number(generationHasVolume?1:0));
+    // 新 ROI 自身数据修订的 inputs 应含 operation-mesh-A；published graph 的 ROI parents
+    // 即数据修订 inputs 去重后的实际引用，直接证明该 ROI 的栅格化操作数。
+    const auto roiNode=graphNodes.value(roiRef);
+    QJsonArray roiParents;
+    bool roiMeshInputVerified=false;
+    for(const auto& parent:roiNode.value(QStringLiteral("parents")).toArray()){
+        const auto parentRef=parent.toString();
+        roiParents.append(parentRef);
+        if(parentRef==mesh)roiMeshInputVerified=true;
+    }
+    if(roiNode.isEmpty()||!roiMeshInputVerified)
+        return fail(QStringLiteral("roi-mesh-input-missing:")+QString::fromUtf8(QJsonDocument(roiParents).toJson(QJsonDocument::Compact)));
     auto roiFeatureRoi=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
     if(!roiFeatureRoi) return fail(QStringLiteral("roi-feature-missing"));
     for(int settle=0;settle<100&&remaining()>0;++settle){
@@ -12765,9 +12780,13 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     if(roiFeatureRoi->GetState().isComputing||roiFeatureRoi->GetState().isSaving)
         return fail(QStringLiteral("roi-still-computing"));
     stepDone(QStringLiteral("layer_roi"),QJsonObject{{QStringLiteral("roiRef"),roiRef},{QStringLiteral("sourceKind"),int(roiSource.kind)},
+        {QStringLiteral("sourceKindText"),GetRoiSourceKindText(int(roiSource.kind))},
         {QStringLiteral("sourceRevision"),roiSourceRef},{QStringLiteral("definitionSource"),roiDefinitionSource},
-        {QStringLiteral("importRevision"),importRevision},{QStringLiteral("meshRef"),mesh},{QStringLiteral("generation"),generation},
-        {QStringLiteral("generationHasMesh"),generationHasMesh?1:0},{QStringLiteral("generationHasVolume"),generationHasVolume?1:0}});
+        {QStringLiteral("importRevision"),importRevision},{QStringLiteral("volumeSourceRef"),importRevision},
+        {QStringLiteral("meshRef"),mesh},{QStringLiteral("operandMeshRef"),mesh},{QStringLiteral("operandMode"),QStringLiteral("Layer")},
+        {QStringLiteral("generation"),generation},{QStringLiteral("generationParents"),generationParents},
+        {QStringLiteral("generationHasMesh"),generationHasMesh?1:0},{QStringLiteral("generationHasVolume"),generationHasVolume?1:0},
+        {QStringLiteral("roiParents"),roiParents},{QStringLiteral("roiMeshInputVerified"),roiMeshInputVerified?1:0}});
     completed<<QStringLiteral("layer_roi");
     if(!shot(QStringLiteral("layer_roi"),QStringLiteral("04-layer-roi"))) return fail(QStringLiteral("roi-shot-failed"));
     // 5 显隐：隐藏/恢复均读回 visibleRois
