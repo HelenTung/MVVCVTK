@@ -92,6 +92,16 @@ int InteractionControllerSuite::GetFailCount() const {
     const auto writerOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.invalidWriter",context);
     check(writerOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Invalid,"writer Invalid 未写入同次 outcome");
     check(c->RemoveAction("application.invalidWriter"),"writer 动作卸载失败");
+    ApplicationAction failedWriter;failedWriter.info.actionId="application.failedWriter";failedWriter.info.ownerId="application";
+    failedWriter.execute=[c](const ActionContext& ctx){
+        (void)InteractionControllerAccess::SetBoundaryDisposition(*c,ctx,
+            InteractionInternal::ActionTriggerDisposition::Failed);
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+    };
+    check(c->RegisterAction(std::move(failedWriter)),"Failed writer 动作登记失败");
+    const auto failedWriterOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.failedWriter",context);
+    check(failedWriterOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,"writer Failed 未写入同次 outcome");
+    check(c->RemoveAction("application.failedWriter"),"Failed writer 动作卸载失败");
     ApplicationAction throwingWriter;throwingWriter.info.actionId="application.throwingWriter";throwingWriter.info.ownerId="application";
     throwingWriter.execute=[c](const ActionContext& ctx)->ActionTriggerResult {
         (void)InteractionControllerAccess::SetBoundaryDisposition(*c,ctx,
@@ -116,6 +126,12 @@ int InteractionControllerSuite::GetFailCount() const {
     const auto rejectedDelivery=InteractionControllerAccess::SetBoundaryDisposition(*c,foreignContext,
         InteractionInternal::ActionTriggerDisposition::Invalid);
     check(rejectedDelivery==InteractionInternal::TriggerDispositionDelivery::ContextRejected,"非活跃 context writer 未被拒绝");
+    InteractionControllerAccess::SetCaptureCancel(*c,[](const ActionContext&)->ActionTriggerResult {
+        throw std::runtime_error("cancel throw");
+    });
+    const auto cancelThrowOutcome=InteractionControllerAccess::TriggerDetailed(*c,"interaction.cancel",context);
+    InteractionControllerAccess::SetCaptureCancel(*c,{});
+    check(cancelThrowOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,"cancel 异常未强制 Failed");
     ApplicationAction stopMark;stopMark.info.actionId="application.stopMark";stopMark.info.ownerId="application";
     stopMark.execute=[c](const ActionContext& ctx){
         InteractionControllerAccess::Stop(*c);
