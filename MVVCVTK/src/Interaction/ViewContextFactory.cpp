@@ -7,6 +7,30 @@
 #include "Interaction/ViewNavigationExecutor.h"
 #include "Interaction/InputBindingMatch.h"
 #include <set>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+namespace {
+#if defined(_MSC_VER)
+inline bool P2ProbeOn()
+{
+    char* value = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&value, &length, "MVVCVTK_P2PROBE") != 0 || !value) return false;
+    const bool enabled = std::strcmp(value, "1") == 0;
+    std::free(value);
+    return enabled;
+}
+#else
+inline bool P2ProbeOn()
+{
+    const char* value = std::getenv("MVVCVTK_P2PROBE");
+    return value && std::strcmp(value, "1") == 0;
+}
+#endif
+}
+
 
 #include <vtkAxesActor.h>
 #include <vtkCallbackCommand.h>
@@ -501,17 +525,54 @@ bool StdViewContext::RemoveTimer()
 bool StdViewContext::SetInteractorReady()
 {
     if (!GetIsOwnerThread() || !m_interactor) return false;
+    const bool probeEnabled = P2ProbeOn();
+    const auto probeTotal = std::chrono::steady_clock::now();
+    auto probeMark = [&](const char* stage, std::chrono::steady_clock::time_point start) {
+        if (!probeEnabled) return;
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "[P2PROBE] interactorStage view=%s stage=%s us=%lld\n",
+            m_viewId.c_str(), stage, static_cast<long long>(us));
+    };
+    auto stageStart = std::chrono::steady_clock::now();
     if (m_isHostDriven) m_interactor->EnableRenderOff();
+    probeMark("enableRenderOff", stageStart);
+    stageStart = std::chrono::steady_clock::now();
     if (m_renderWindow) {
         m_interactor->SetRenderWindow(m_renderWindow);
     }
+    probeMark("setRenderWindow", stageStart);
+    stageStart = std::chrono::steady_clock::now();
     if (!m_interactor->GetInitialized()) {
         m_interactor->Initialize();
     }
-
-    const bool isReady = BuildInteractionRouter()
-        && AttachObservers()
-        && AttachTimer();
+    probeMark("initialize", stageStart);
+    stageStart = std::chrono::steady_clock::now();
+    const bool router = BuildInteractionRouter();
+    probeMark("router", stageStart);
+    bool observers = false;
+    if (router) {
+        stageStart = std::chrono::steady_clock::now();
+        observers = AttachObservers();
+        probeMark("observers", stageStart);
+    } else if (probeEnabled) {
+        std::fprintf(stderr, "[P2PROBE] interactorStage view=%s stage=observers skipped\n", m_viewId.c_str());
+    }
+    bool timer = false;
+    if (router && observers) {
+        stageStart = std::chrono::steady_clock::now();
+        timer = AttachTimer();
+        probeMark("timer", stageStart);
+    } else if (probeEnabled) {
+        std::fprintf(stderr, "[P2PROBE] interactorStage view=%s stage=timer skipped\n", m_viewId.c_str());
+    }
+    const bool isReady = router && observers && timer;
+    if (probeEnabled) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - probeTotal).count();
+        std::fprintf(stderr, "[P2PROBE] interactorStage view=%s stage=total us=%lld\n",
+            m_viewId.c_str(), static_cast<long long>(us));
+    }
     m_isInteractorReady = isReady;
     if(isReady)m_isNavigationStopped=false;
     return isReady;

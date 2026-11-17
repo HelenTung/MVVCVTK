@@ -11,6 +11,29 @@
 #include <vtkRenderWindow.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+namespace {
+#if defined(_MSC_VER)
+inline bool P2ProbeOn()
+{
+    char* value = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&value, &length, "MVVCVTK_P2PROBE") != 0 || !value) return false;
+    const bool enabled = std::strcmp(value, "1") == 0;
+    std::free(value);
+    return enabled;
+}
+#else
+inline bool P2ProbeOn()
+{
+    const char* value = std::getenv("MVVCVTK_P2PROBE");
+    return value && std::strcmp(value, "1") == 0;
+}
+#endif
+}
+
 #include <cmath>
 #include <exception>
 #include <utility>
@@ -817,6 +840,12 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
                 output.durationUs = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - start).count());
+                if (P2ProbeOn() && output.durationUs >= 1000) {
+                    std::fprintf(stderr, "[P2PROBE] render view=%s epoch=%llu us=%llu\n",
+                        view.config.id.c_str(),
+                        static_cast<unsigned long long>(epoch),
+                        static_cast<unsigned long long>(output.durationUs));
+                }
                 output.status = isSent && observer->isComplete
                     ? HostRenderStatus::Rendered : HostRenderStatus::Deferred;
             }

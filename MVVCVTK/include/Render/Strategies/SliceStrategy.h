@@ -76,6 +76,8 @@ private:
     vtkSmartPointer<vtkDataObject> m_lastInput;
     // 构造期切片轴：Top_down=Z、Front_back=Y、Left_right=X，同时决定相机和十字线配色。
     Orientation m_orientation;
+    unsigned long long m_p2ProbeCalls = 0;
+    unsigned long long m_p2ProbeEarly = 0;
 
     // --- 十字线相关 ---
     // 两个 actor 由策略强持有并登记到 m_managedProps；线段坐标由对应 source 输出。

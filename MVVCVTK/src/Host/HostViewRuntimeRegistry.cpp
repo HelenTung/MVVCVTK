@@ -24,6 +24,29 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+namespace {
+#if defined(_MSC_VER)
+inline bool P2ProbeOn()
+{
+    char* value = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&value, &length, "MVVCVTK_P2PROBE") != 0 || !value) return false;
+    const bool enabled = std::strcmp(value, "1") == 0;
+    std::free(value);
+    return enabled;
+}
+#else
+inline bool P2ProbeOn()
+{
+    const char* value = std::getenv("MVVCVTK_P2PROBE");
+    return value && std::strcmp(value, "1") == 0;
+}
+#endif
+}
+
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -853,6 +876,9 @@ bool HostViewRuntimeRegistry::Impl::Build(
                 std::make_shared<RenderStrategyServices>(*nextRenderServices);
             viewRenderServices->uploadContext = uploadContext->second;
         }
+        const std::string probeViewId = config.id;
+        const int probeViewRole = static_cast<int>(config.role);
+        const auto probeViewStart = std::chrono::steady_clock::now();
         auto view = BuildView(
             core,
             std::move(config),
@@ -860,6 +886,12 @@ bool HostViewRuntimeRegistry::Impl::Build(
             nextHistogram,
             viewRenderServices,
             bindings);
+        if (P2ProbeOn()) {
+            const auto probeUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - probeViewStart).count();
+            std::fprintf(stderr, "[P2PROBE] buildView view=%s role=%d us=%lld\n",
+                probeViewId.c_str(), probeViewRole, static_cast<long long>(probeUs));
+        }
         if (!view) return false;
         nextViews.push_back(std::move(*view));
 
@@ -2199,10 +2231,20 @@ bool HostViewRuntimeRegistry::Impl::SetInteractorsReady() const
 {
     bool isReady = true;
     for (const auto& view : m_views) {
-        if (!view.isAvailable || !view.context
-            || !view.context->SetInteractorReady()) {
+        if (!view.isAvailable || !view.context) {
             isReady = false;
+            continue;
         }
+        const auto probeStart = std::chrono::steady_clock::now();
+        const bool ready = view.context->SetInteractorReady();
+        if (P2ProbeOn()) {
+            const auto probeUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - probeStart).count();
+            std::fprintf(stderr, "[P2PROBE] interactorReady view=%s role=%d ready=%d us=%lld\n",
+                view.config.id.c_str(), static_cast<int>(view.config.role), ready ? 1 : 0,
+                static_cast<long long>(probeUs));
+        }
+        if (!ready) isReady = false;
     }
     return isReady;
 }
