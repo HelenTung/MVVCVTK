@@ -5209,32 +5209,6 @@ void TestWindow::ToggleGrayCollapsed(bool collapsed)
         if(m_grayDock->isVisible())ShowHistogram();
     }
 }
-namespace {
-void ApplyPeelDiagnosticToPrimary3D(vtkRenderer* renderer)
-{
-    const QString variant = qEnvironmentVariable("MVVCVTK_DIAG_PEEL");
-    if (variant.isEmpty() || !renderer) return;
-    if (variant == QStringLiteral("off")) {
-        renderer->SetUseDepthPeeling(0);
-        renderer->SetOcclusionRatio(0.0);
-    } else if (variant == QStringLiteral("on2")) {
-        renderer->SetUseDepthPeeling(1);
-        renderer->SetMaximumNumberOfPeels(2);
-        renderer->SetOcclusionRatio(0.0);
-    } else if (variant == QStringLiteral("on4")) {
-        renderer->SetUseDepthPeeling(1);
-        renderer->SetMaximumNumberOfPeels(4);
-        renderer->SetOcclusionRatio(0.0);
-    } else {
-        std::cout << "[PEELPROBE] peel env_unknown=" << variant.toStdString() <<std::endl;
-        return;
-    }
-    std::cout << "[PEELPROBE] peel variant=" << variant.toStdString()
-              << " use=" << renderer->GetUseDepthPeeling()
-              << " max=" << renderer->GetMaximumNumberOfPeels()
-              << " ratio=" << renderer->GetOcclusionRatio() <<std::endl;
-}
-}
 void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, const QJsonArray& spacing,
     const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
 {
@@ -5259,46 +5233,6 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
         return;
     }
     m_openRawPendingAttempts=0;
-    const bool diagFrameProbe=qEnvironmentVariable("MVVCVTK_DIAG_FRAME_PROBE")==QStringLiteral("1");
-    const bool diagReimport=qEnvironmentVariable("MVVCVTK_DIAG_REIMPORT")==QStringLiteral("1");
-    const bool diagAny=diagFrameProbe || diagReimport;
-    if(diagAny){
-        ++m_diagImportToken;
-        m_diagDescriptorRefreshed=false;
-        m_diagTargetArmed=false;
-        m_diagActivationConfirmed=false;
-        m_diagReimportQueued=false;
-        m_diagTargetFrames=0;
-        m_diagTargetFirstUs=0;
-        m_diagPhase2Frames=0;
-        m_diagPhase2FirstUs=0;
-        m_diagCandidateFrames=0;
-        m_diagCandidateFirstUs=0;
-        m_diagCandidateFirstFrame=0;
-        m_diagCandidateBinding=0;
-        m_diagActiveBinding=0;
-        m_diagTargetToken=0;
-        m_diagTargetRevision.clear();
-        m_diagPhase2Accepted=false;
-        m_diagPhase2Revision.clear();
-        m_diagTargetRuntime=nullptr;
-        m_diagImportDeadlineMs=QDateTime::currentMSecsSinceEpoch()+60000;
-        std::cout<<"[PEELPROBE] import token="<<m_diagImportToken
-                 <<" runtime="<<m_runtimeKeys.value(m_activeRuntime).toStdString()
-                 <<" hide_slice="<<(qEnvironmentVariable("MVVCVTK_DIAG_HIDE_SLICE")==QStringLiteral("1")?1:0);
-        if(m_activeRuntime){
-            for(const auto& view:m_activeRuntime->views){
-                const int* size=view.window?view.window->GetSize():nullptr;
-                std::cout<<' '<<view.id.toStdString()<<'='<<(size?size[0]:-1)<<'x'<<(size?size[1]:-1);
-            }
-            vtkRenderer* renderer=nullptr;
-            for(const auto& view:m_activeRuntime->views)
-                if(view.id==QStringLiteral("primary-3d") && view.window && view.window->GetRenderers())
-                    renderer=view.window->GetRenderers()->GetFirstRenderer();
-            ApplyPeelDiagnosticToPrimary3D(renderer);
-        }
-        std::cout<<std::endl;
-    }
     const QJsonArray identity{1,0,0,0,1,0,0,0,1};
     const auto array3=[&](const QJsonArray& values,const QJsonArray& fallback) {
         return values.size()==3 ? values : fallback;
@@ -5334,72 +5268,13 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
         previous->deleteLater();
     }
     auto* timer=new QTimer(this);timer->setObjectName("rawLoadPoll");timer->setInterval(100);
-    const std::uint64_t diagToken=m_diagImportToken;
-    connect(timer,&QTimer::timeout,this,[this,panel,timer,path,dimensions,spacing,origin,direction,valueType,diagToken,diagReimport]{
+    connect(timer,&QTimer::timeout,this,[this,panel,timer]{
         // 切换活动运行时后本次意图不再适用，停止旧轮询，避免把别源状态当成本次证据。
         if(!m_dataEvidence.isValid || !m_dataEvidence.runtime || m_dataEvidence.runtime!=m_activeRuntime){
-            if(diagReimport && diagToken!=0 && diagToken==m_diagImportToken && !m_diagReimportDone)
-                std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=runtime_changed" << std::endl;
-            timer->stop();timer->deleteLater();return;
-        }
-        if(diagReimport && diagToken!=0 && diagToken==m_diagImportToken
-            && !(m_diagReimportDone && m_diagPhase2Frames>0)
-            && QDateTime::currentMSecsSinceEpoch()>m_diagImportDeadlineMs){
-            std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=import_timeout" << std::endl;
             timer->stop();timer->deleteLater();return;
         }
         const auto session=GetRuntime().runtime.GetSession();
         if(!session){timer->stop();timer->deleteLater();return;}
-        if(diagReimport && diagToken!=0 && diagToken==m_diagImportToken && m_diagTargetArmed
-            && !m_diagActivationConfirmed){
-            const auto activateRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.activationOperationId);
-            if(!activateRecord.isEmpty() && activateRecord.value(QStringLiteral("isTerminal")).toBool()){
-                const auto activateAdmission=activateRecord.value(QStringLiteral("admission")).toObject();
-                if(activateRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded")
-                    || !activateAdmission.value(QStringLiteral("isAccepted")).toBool()){
-                    std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=activation_failed" << std::endl;
-                    timer->stop();timer->deleteLater();return;
-                }
-                const auto activationTarget=activateAdmission.value(QStringLiteral("target")).toString();
-                if(activationTarget!=m_diagTargetRevision){
-                    std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=activation_target_mismatch" << std::endl;
-                    timer->stop();timer->deleteLater();return;
-                }
-                m_diagActivationConfirmed=true;
-                const auto diagSnapshot=session->GetStateSnapshot();
-                const auto activeBinding=diagSnapshot?static_cast<qulonglong>(diagSnapshot->load.activeBindingRevision):0;
-                m_diagActiveBinding=static_cast<std::uint64_t>(activeBinding);
-                const bool adopt=(m_diagCandidateFrames>0
-                    && m_diagCandidateBinding==m_diagActiveBinding);
-                if(adopt){
-                    if(diagToken>=2){
-                        m_diagPhase2Frames=m_diagCandidateFrames;
-                        m_diagPhase2FirstUs=m_diagCandidateFirstUs;
-                    } else {
-                        m_diagTargetFrames=m_diagCandidateFrames;
-                        m_diagTargetFirstUs=m_diagCandidateFirstUs;
-                    }
-                    std::cout<<"[PEELPROBE] candidate_adopted token="<<diagToken
-                             <<" frames="<<m_diagCandidateFrames
-                             <<" first_us="<<m_diagCandidateFirstUs
-                             <<" first_frame="<<m_diagCandidateFirstFrame
-                             <<" binding="<<m_diagCandidateBinding<<std::endl;
-                } else if(m_diagCandidateFrames>0){
-                    std::cout<<"[PEELPROBE] candidate_discarded token="<<diagToken
-                             <<" frames="<<m_diagCandidateFrames
-                             <<" first_frame="<<m_diagCandidateFirstFrame
-                             <<" candidate_binding="<<m_diagCandidateBinding
-                             <<" active_binding="<<activeBinding<<std::endl;
-                }
-                if(diagToken>=2){
-                    m_diagPhase2Accepted=true;
-                    m_diagPhase2Revision=m_diagTargetRevision;
-                }
-                std::cout<<"[PEELPROBE] activated token="<<diagToken
-                         <<" target="<<activationTarget.toStdString()
-                         <<" binding="<<m_diagActiveBinding<<std::endl;
-            }
-        }
         const auto snapshot=session->GetStateSnapshot();
         if(!snapshot)return;
         if(!m_rawActivating){
@@ -5409,9 +5284,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
             if(loadRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded")
                 || !loadRecord.value(QStringLiteral("admission")).toObject().value(QStringLiteral("isAccepted")).toBool()){
                 std::cout<<"OPENRAW_LOAD_TERMINAL status="<<loadRecord.value(QStringLiteral("status")).toString().toStdString()
-                         <<" message="<<loadRecord.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString().toStdString()<<std::endl;
-                if(diagReimport && diagToken!=0 && diagToken==m_diagImportToken)
-                    std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=load_not_accepted" << std::endl;
+                         <<" message="<<loadRecord.value(QStringLiteral("result")).toObject().value(QStringLiteral("message")).toString().toStdString()<<'\n';
                 timer->stop();timer->deleteLater();return;
             }
             // 先等本次 Load 在快照中到达获接纳/激活状态：状态与 acceptedRevision 由 Host
@@ -5425,76 +5298,17 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
                 const auto reason=QString("OPENRAW_ACCEPTED_MISSING load=%1 status=%2")
                     .arg(static_cast<qulonglong>(m_dataEvidence.loadOperationId))
                     .arg(static_cast<int>(snapshot->load.status));
-                std::cout<<reason.toStdString()<<std::endl;
+                std::cout<<reason.toStdString()<<'\n';
                 // accepted 缺失时不能发激活（否则会沿用旧 active），有界失败并保留明确原因。
                 m_dataEvidence.failureReason=reason;
-                if(diagReimport && diagToken!=0 && diagToken==m_diagImportToken)
-                    std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=accepted_missing" << std::endl;
                 timer->stop();timer->deleteLater();return;
             }
             m_dataEvidence.activationOperationId=panel->SendAction("ActivateAccepted",{});
-            m_rawActivating=true;
-            if(diagReimport && diagToken!=0 && diagToken==m_diagImportToken){
-                m_diagTargetArmed=true;
-                m_diagTargetToken=diagToken;
-                m_diagTargetRuntime=m_dataEvidence.runtime;
-                m_diagTargetRevision=acceptedRevision;
-                m_diagTargetLoadOperation=m_dataEvidence.loadOperationId;
-                m_diagTargetActivateOperation=m_dataEvidence.activationOperationId;
-                m_diagTargetFrames=0;
-                m_diagTargetFirstUs=0;
-                std::cout<<"[PEELPROBE] target token="<<diagToken
-                         <<" accepted="<<acceptedRevision.toStdString()
-                         <<" load="<<m_diagTargetLoadOperation
-                         <<" activate="<<m_diagTargetActivateOperation
-                         <<" runtime="<<m_runtimeKeys.value(m_diagTargetRuntime).toStdString()<<std::endl;
-            }
-            return;
+            m_rawActivating=true;return;
         }
-        if(session->GetImageDescriptor().has_value()){
-            if(diagReimport && diagToken!=0 && diagToken==m_diagImportToken){
-                if(!m_diagActivationConfirmed)return;
-                if(!m_diagDescriptorRefreshed){
-                    if(auto* active=ActivePage())active->Refresh();
-                    m_diagDescriptorRefreshed=true;
-                }
-                if(!m_diagReimportDone){
-                    if(!m_diagReimportQueued){
-                        const auto targetState=session->GetRenderViewState({"primary-3d"});
-                        const auto targetRev=targetState?GetRefText(targetState->dataRevision):QString();
-                        if(targetRev!=m_diagTargetRevision)
-                            std::cout<<"[PEELPROBE] phase1_view_pending token="<<diagToken
-                                     <<" target="<<m_diagTargetRevision.toStdString()
-                                     <<" view="<<targetRev.toStdString()<<std::endl;
-                        if(m_diagTargetFrames==0)return;
-                        m_diagReimportQueued=true;
-                        timer->stop();timer->deleteLater();
-                        std::cout<<"[PEELPROBE] reimport_start token="<<diagToken
-                                 <<" target_frame_us="<<m_diagTargetFirstUs<<std::endl;
-                        QTimer::singleShot(0,this,[this,panel,path,dimensions,spacing,origin,direction,valueType,diagToken]{
-                            if(m_isClosing){
-                                std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=closing" << std::endl;return;
-                            }
-                            if(!m_dataEvidence.isValid || !m_dataEvidence.runtime
-                                || m_dataEvidence.runtime!=m_activeRuntime || m_diagImportToken!=diagToken){
-                                std::cout<<"[PEELPROBE] inconclusive token="<<diagToken<<" reason=stale_or_runtime_changed" << std::endl;return;
-                            }
-                            m_diagReimportDone=true;
-                            std::cout<<"[PEELPROBE] reimport_exec token="<<diagToken<<std::endl;
-                            OpenRaw(path,dimensions,spacing,origin,direction,valueType);
-                        });
-                    }
-                    return;
-                }
-                if(m_diagPhase2Frames==0)return;
-                std::cout<<"[PEELPROBE] diag_complete token="<<diagToken
-                         <<" phase2_first_us="<<m_diagPhase2FirstUs<<std::endl;
-                timer->stop();timer->deleteLater();return;
-            }
-            timer->stop();timer->deleteLater();
+        if(session->GetImageDescriptor().has_value()){timer->stop();timer->deleteLater();
             // 数据激活后刷新当前原型页：切片分母、导入几何与灰度范围都绑定 descriptor。
-            if(auto* active=ActivePage())active->Refresh();
-        }
+            if(auto* active=ActivePage())active->Refresh();}
     });
     timer->start();
 }
@@ -17126,9 +16940,6 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     ShowMessage("打开体数据，核对输入参数后开始业务。");
     runtime.pump.getVisible = [this, &runtime](const std::string& id) {
         if (&runtime != m_activeRuntime) return false;
-        // Temporary peel diagnostic: suppress host Slice render requests only; widgets/layout untouched.
-        if (qEnvironmentVariable("MVVCVTK_DIAG_HIDE_SLICE") == QStringLiteral("1")
-            && id.rfind("slice-", 0) == 0) return false;
         for (const auto& view : runtime.views)
             if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
         return false;
@@ -17204,86 +17015,6 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         const auto session = runtime.runtime.GetSession();
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
         if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
-        const bool diagFrameProbe=qEnvironmentVariable("MVVCVTK_DIAG_FRAME_PROBE")==QStringLiteral("1");
-        const bool diagReimport=qEnvironmentVariable("MVVCVTK_DIAG_REIMPORT")==QStringLiteral("1");
-        if((!diagFrameProbe && !diagReimport) || rendered.viewId!="primary-3d") return;
-        ++m_diagGlobalFrames;
-        const auto rev=state?GetRefText(state->dataRevision):QStringLiteral("<none>");
-        const auto binding=state?static_cast<qulonglong>(state->bindingRevision):0;
-        if(&runtime!=m_activeRuntime){
-            std::cout<<"[PEELPROBE] frame ignored reason=runtime token="<<m_diagImportToken
-                     <<" frame="<<m_diagGlobalFrames<<" rev="<<rev.toStdString()
-                     <<" sceneEpoch="<<rendered.sceneEpoch<<" view_us="<<rendered.durationUs<<std::endl;
-            return;
-        }
-        bool match=false;
-        bool candidate=false;
-        std::string reason;
-        if(!diagReimport){
-            match=true;
-        } else if(!m_diagTargetArmed){
-            reason="no_target";
-        } else if(m_diagTargetRuntime!=&runtime){
-            reason="runtime";
-        } else if(rev!=m_diagTargetRevision){
-            reason="revision";
-        } else if(!m_diagActivationConfirmed){
-            candidate=true;
-        } else if(static_cast<std::uint64_t>(binding)!=m_diagActiveBinding){
-            reason="binding";
-        } else if(m_diagPhase2Accepted){
-            match=(m_diagTargetToken>=2 && m_diagImportToken>=2);
-            if(!match) reason="phase2_identity";
-        } else if(m_diagImportToken==1 && m_diagTargetToken==1 && !m_diagReimportQueued){
-            match=true;
-        } else {
-            reason="phase1_closed";
-        }
-        std::uint64_t targetFrames=0;
-        if(candidate){
-            if(m_diagCandidateFrames==0 || m_diagCandidateBinding!=static_cast<std::uint64_t>(binding)){
-                m_diagCandidateBinding=static_cast<std::uint64_t>(binding);
-                m_diagCandidateFirstUs=rendered.durationUs;
-                m_diagCandidateFirstFrame=m_diagGlobalFrames;
-            }
-            ++m_diagCandidateFrames;
-        }
-        if(match){
-            if(m_diagPhase2Accepted){
-                ++m_diagPhase2Frames;targetFrames=m_diagPhase2Frames;
-                if(m_diagPhase2Frames==1)m_diagPhase2FirstUs=rendered.durationUs;
-            } else {
-                ++m_diagTargetFrames;targetFrames=m_diagTargetFrames;
-                if(m_diagTargetFrames==1)m_diagTargetFirstUs=rendered.durationUs;
-            }
-        }
-        const std::uint64_t token=m_diagTargetToken?m_diagTargetToken:m_diagImportToken;
-        const std::string phase=m_diagPhase2Accepted?"2":(m_diagImportToken>=2?"2pre":"1");
-        vtkRenderer* renderer=nullptr;
-        for(const auto& view:runtime.views)
-            if(view.id.toStdString()==rendered.viewId && view.window && view.window->GetRenderers()){
-                renderer=view.window->GetRenderers()->GetFirstRenderer();break;
-            }
-        bool interacting=false;
-        if(session)if(const auto scene=session->GetSceneViewState({rendered.viewId}))
-            if(scene->presentation)interacting=scene->presentation->isInteracting;
-        std::cout<<"[PEELPROBE] frame token="<<token<<" phase="<<phase
-                 <<" frame="<<m_diagGlobalFrames<<" target_frame="<<targetFrames
-                 <<" view=primary-3d match="<<(match?1:0)
-                 <<" candidate="<<(candidate?1:0)
-                 <<" confirm="<<(m_diagActivationConfirmed?1:0)
-                 <<" candidate_frames="<<m_diagCandidateFrames;
-        if(!match && !reason.empty())std::cout<<" reason="<<reason;
-        std::cout<<" rev="<<rev.toStdString()<<" target="<<m_diagTargetRevision.toStdString()
-                 <<" binding="<<binding<<" sceneEpoch="<<rendered.sceneEpoch
-                 <<" status="<<static_cast<int>(rendered.status)
-                 <<" view_us="<<rendered.durationUs;
-        if(renderer)std::cout<<" use="<<renderer->GetUseDepthPeeling()
-                 <<" max="<<renderer->GetMaximumNumberOfPeels()
-                 <<" ratio="<<renderer->GetOcclusionRatio()
-                 <<" lastUsed="<<renderer->GetLastRenderingUsedDepthPeeling();
-        else std::cout<<" renderer=null";
-        std::cout<<" interacting="<<(interacting?1:0)<<std::endl;
     };
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }

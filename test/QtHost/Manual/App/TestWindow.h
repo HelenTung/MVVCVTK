@@ -368,31 +368,6 @@ private:
     QHash<SessionRuntime*, QString> m_runtimeKeys;
     // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。
     std::vector<ViewSlot> m_viewSlots;
-    // Temporary peel diagnostic state (env-gated; test-host only, not for merge).
-    std::uint64_t m_diagImportToken = 0;
-    std::uint64_t m_diagGlobalFrames = 0;
-    std::uint64_t m_diagTargetToken = 0;
-    std::uint64_t m_diagTargetFrames = 0;
-    std::uint64_t m_diagTargetFirstUs = 0;
-    std::uint64_t m_diagPhase2Frames = 0;
-    std::uint64_t m_diagPhase2FirstUs = 0;
-    std::uint64_t m_diagCandidateFrames = 0;
-    std::uint64_t m_diagCandidateFirstUs = 0;
-    std::uint64_t m_diagCandidateFirstFrame = 0;
-    std::uint64_t m_diagCandidateBinding = 0;
-    std::uint64_t m_diagActiveBinding = 0;
-    bool m_diagTargetArmed = false;
-    bool m_diagActivationConfirmed = false;
-    bool m_diagReimportQueued = false;
-    bool m_diagReimportDone = false;
-    bool m_diagDescriptorRefreshed = false;
-    bool m_diagPhase2Accepted = false;
-    SessionRuntime* m_diagTargetRuntime = nullptr;
-    QString m_diagTargetRevision;
-    QString m_diagPhase2Revision;
-    std::uint64_t m_diagTargetLoadOperation = 0;
-    std::uint64_t m_diagTargetActivateOperation = 0;
-    qint64 m_diagImportDeadlineMs = 0;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
     bool m_dragCapture = false;
     std::vector<qint64> m_dragFrames;
