@@ -556,7 +556,15 @@ bool GetActualRenderedHead() {
         &&pending->renderedHead!=a.nodeId&&pending->isRenderPending&&!f.bridge.GetViewStateInternal(nullptr),
         "per-view state reported a committed node as already presented"))return false;
     f.window->Render();
-    if(!Check(wait([&]{return f.bridge.GetHistory().renderedHead==a.nodeId;}),"presented GPU frame did not map back to its node"))return false;
+    // A completed fence can certify the node while an older queued frame is
+    // still outstanding. The completed-frame assertion below requires
+    // pending==0, so wait for that same observable state instead of
+    // renderedHead alone (pre-existing intermittent failure on 2026-11-14).
+    if(!Check(wait([&]{
+            const auto state=f.bridge.GetViewStateInternal(f.service.get());
+            return f.bridge.GetHistory().renderedHead==a.nodeId
+                &&state&&state->renderedHead==a.nodeId&&!state->isRenderPending;
+        }),"presented GPU frame did not map back to its node"))return false;
     const auto presented=f.bridge.GetViewStateInternal(f.service.get());
     if(!Check(presented&&presented->renderedHead==a.nodeId&&!presented->isRenderPending,
         "per-view state did not observe its completed frame"))return false;
