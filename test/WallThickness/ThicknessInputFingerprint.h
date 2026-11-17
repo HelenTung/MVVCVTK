@@ -218,6 +218,11 @@ inline std::string ReadEnv(const char *name)
     return value ? std::string(value) : std::string();
 #endif
 }
+// 仅测试用的故障注入开关（默认关闭）：write/flush/close/replace。
+inline bool FaultActive(const char *mode)
+{
+    return ReadEnv("MVVCVTK_WALL_OBSERVER_FAULT") == mode;
+}
 // 严格解析：必须整串消费（拒绝尾随杂字符）。
 inline bool ParseTriple(const std::string &text, std::array<std::int32_t, 3> &out)
 {
@@ -698,14 +703,27 @@ class StreamFile final
     void Write(const void *data, std::size_t size)
     {
         if (!size) return;
+        if (FaultActive("write")) { m_fault = true; return; }
         m_file.write(static_cast<const char *>(data), std::streamsize(size));
         m_sha.Update(data, size);
     }
     bool Close(std::string &shaOut, std::string &error)
     {
+        if (m_fault) { m_file.close(); error = "injected write failure"; return false; }
         m_file.flush();
-        if (!m_file) { error = "write failed " + m_temp; return false; }
+        if (!m_file) { m_file.close(); error = "write failed " + m_temp; return false; }
+        if (FaultActive("flush")) { m_file.close(); error = "injected flush failure"; return false; }
         m_file.close();
+        if (!m_file) { error = "close failed " + m_temp; return false; }
+        if (FaultActive("close")) { error = "injected close failure"; return false; }
+        if (FaultActive("replace"))
+        {
+            std::remove(m_temp.c_str());
+            error = "injected replace failure";
+            return false;
+        }
+        // 注意：remove+rename 是"写成功后的发布步骤"，不是原子替换；
+        // 调用方须在每次新尝试前先失效旧完成标记。
         if (!ReplaceFile(m_temp, m_path, error)) return false;
         shaOut = Hex(m_sha.Finish());
         return true;
@@ -714,6 +732,7 @@ class StreamFile final
     std::string m_path, m_temp;
     std::ofstream m_file;
     Sha256 m_sha;
+    bool m_fault = false;
 };
 
 // 期望值查询仅经由公开 GetThicknessValue；测试调用处绑定，合成覆盖可注入替代。

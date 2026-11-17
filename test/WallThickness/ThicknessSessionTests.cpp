@@ -453,6 +453,14 @@ void TestSession(Acceptance c, bool useRoi = false)
     if (WallInputFingerprint::Enabled())
     {
         observationOptions = WallInputFingerprint::LoadOptions();
+        // 新一轮尝试前先失效旧完成标记，避免本轮失败后旧产物冒充新成功。
+        for (const char *suffix : { ".input.json", ".result.json", ".meta.json",
+                 ".nodes.bin", ".samples.bin", ".candidate-indices.bin" })
+        {
+            const std::string path = observationOptions.outputPrefix + suffix;
+            std::remove(path.c_str());
+            std::remove((path + ".tmp").c_str());
+        }
         std::string fingerprint, json, error;
         const auto &start = std::get<ThicknessStartRequest>(request);
         const bool ok = WallInputFingerprint::BuildInputFingerprint(
@@ -469,7 +477,8 @@ void TestSession(Acceptance c, bool useRoi = false)
             file.flush();
             Require(bool(file), "WALL observer input fingerprint write failed.");
             file.close();
-            std::remove(inputPath.c_str()); // 允许覆盖既有观测产物
+            Require(bool(file), "WALL observer input fingerprint close failed.");
+            std::remove(inputPath.c_str()); // 发布步骤：允许覆盖既有产物，非原子替换
             Require(std::rename(tempPath.c_str(), inputPath.c_str()) == 0,
                     "WALL observer input fingerprint rename failed.");
         }
@@ -520,7 +529,8 @@ void TestSession(Acceptance c, bool useRoi = false)
             file.flush();
             Require(bool(file), "WALL observer result write failed.");
             file.close();
-            std::remove(resultPath.c_str()); // 允许覆盖既有观测产物
+            Require(bool(file), "WALL observer result close failed.");
+            std::remove(resultPath.c_str()); // 发布步骤：允许覆盖既有产物，非原子替换
             Require(std::rename(tempPath.c_str(), resultPath.c_str()) == 0,
                     "WALL observer result rename failed.");
         }
@@ -536,7 +546,8 @@ void TestSession(Acceptance c, bool useRoi = false)
             file.flush();
             Require(bool(file), "WALL observer meta write failed.");
             file.close();
-            std::remove(metaPath.c_str()); // 允许覆盖既有观测产物
+            Require(bool(file), "WALL observer meta close failed.");
+            std::remove(metaPath.c_str()); // 发布步骤：允许覆盖既有产物，非原子替换
             Require(std::rename(tempPath.c_str(), metaPath.c_str()) == 0,
                     "WALL observer meta rename failed.");
         }
