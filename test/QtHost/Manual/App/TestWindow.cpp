@@ -12826,9 +12826,15 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto aBindingBefore=aDescBefore->bindingRevision;
     const auto aDatasetBefore=QString::fromStdString(aDescBefore->metadata.identity.datasetId);
     QString switchError;
-    if(!CreateRuntime(QStringLiteral("B"),&switchError) || !ActivateRuntime(QStringLiteral("B"),&switchError))
-        return fail(QStringLiteral("dataset-b:")+switchError);
+    QElapsedTimer datasetStageClock;datasetStageClock.start();
+    const auto markDatasetStage=[&](const char* name){
+        AppendLog(QStringLiteral("DATASET_TIMING %1=%2ms").arg(QString::fromLatin1(name)).arg(datasetStageClock.restart()));};
+    if(!CreateRuntime(QStringLiteral("B"),&switchError)) return fail(QStringLiteral("dataset-b:")+switchError);
+    markDatasetStage("createRuntime");
+    if(!ActivateRuntime(QStringLiteral("B"),&switchError)) return fail(QStringLiteral("dataset-b:")+switchError);
+    markDatasetStage("activateB");
     OpenRaw(rawPath,rawDims,rawSpacing,QJsonArray{},QJsonArray{},rawType);
+    markDatasetStage("openRawB");
     bool bReady=false;QString bReason;
     QElapsedTimer loadClock;loadClock.start();
     while(remaining()>0 && loadClock.elapsed()<300000){
@@ -12837,14 +12843,17 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
         if(GetIsDataEvidenceFailed(&bReason)) return fail(QStringLiteral("dataset-b-failed:")+bReason);
     }
     if(!bReady) return fail(QStringLiteral("dataset-b-ready-timeout:")+bReason);
+    markDatasetStage("bReady");
     auto bSession=GetSession(); const auto bDesc=bSession?bSession->GetImageDescriptor():std::optional<ImageDescriptor>{};
     if(!bDesc||GetRefText(bDesc->dataRevision).isEmpty()) return fail(QStringLiteral("dataset-b-descriptor-missing"));
     const auto bRevision=GetRefText(bDesc->dataRevision);
     const auto bBinding=bDesc->bindingRevision;
     const auto bDataset=QString::fromStdString(bDesc->metadata.identity.datasetId);
     if(!shot(QStringLiteral("dataset_switch"),QStringLiteral("06-session-b"))) return fail(QStringLiteral("session-b-shot-failed"));
+    markDatasetStage("shotB");
     switchError.clear();
     if(!ActivateRuntime(QStringLiteral("default"),&switchError)) return fail(QStringLiteral("dataset-a:")+switchError);
+    markDatasetStage("activateA");
     QElapsedTimer backClock;backClock.start();
     while(remaining()>0 && backClock.elapsed()<300000){
         pump(200); auto current=GetSession();
@@ -12864,7 +12873,9 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const bool returnedA=runtimeSame&&sessionSame&&aLoadActive
         &&aRevisionAfter==aRevisionBefore&&aBindingAfter==aBindingBefore&&aDatasetAfter==aDatasetBefore;
     if(!returnedA) return fail(QStringLiteral("dataset-a-readback-mismatch"));
+    markDatasetStage("returnAReadback");
     if(!shot(QStringLiteral("dataset_switch"),QStringLiteral("06-session-a"))) return fail(QStringLiteral("session-a-shot-failed"));
+    markDatasetStage("shotA");
     stepDone(QStringLiteral("dataset_switch"),QJsonObject{{QStringLiteral("aRevision"),aRevisionBefore},
         {QStringLiteral("aBindingRevision"),QString::number(qulonglong(aBindingBefore))},
         {QStringLiteral("aDatasetId"),aDatasetBefore},{QStringLiteral("bRevision"),bRevision},
@@ -17457,6 +17468,15 @@ void TestWindow::WireRuntimeWorkflowUi()
 
 SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
 {
+    const auto timingStart=std::chrono::steady_clock::now();
+    auto timingMark=timingStart;
+    QStringList timingParts;
+    const auto markStage=[&](const QString& name){
+        const auto now=std::chrono::steady_clock::now();
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-timingMark).count();
+        timingMark=now;
+        timingParts<<QStringLiteral("%1=%2us").arg(name).arg(us);
+    };
     const auto fail=[&](const QString& message)->SessionRuntime*{
         if(error)*error=message;AppendLog("创建数据集运行时失败："+message);return nullptr;};
     if(!m_sessionManager.GetIsEnabled())return fail("多数据集会话未启用");
@@ -17466,6 +17486,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
         return fail(QString("最多同时打开 %1 个数据集，请先关闭一个").arg(static_cast<qulonglong>(m_sessionManager.GetMaxSessions())));
     auto runtime=std::make_unique<SessionRuntime>();
     if(!runtime->BuildViews(m_viewSlots))return fail("视图窗口创建失败");
+    markStage(QStringLiteral("views"));
     runtime->pages=new QStackedWidget(m_pageOuter);
     runtime->browsers=new QStackedWidget(m_browserOuter);
     runtime->statisticsPages=new QStackedWidget(m_statisticsOuter);
@@ -17474,6 +17495,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     m_browserOuter->addWidget(runtime->browsers);
     m_statisticsOuter->addWidget(runtime->statisticsPages);
     m_grayOuter->addWidget(runtime->grayPages);
+    markStage(QStringLiteral("pageStacks"));
     const auto discard=[&]{
         m_pageOuter->removeWidget(runtime->pages);delete runtime->pages;runtime->pages=nullptr;
         m_browserOuter->removeWidget(runtime->browsers);delete runtime->browsers;runtime->browsers=nullptr;
@@ -17495,22 +17517,34 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
         config.renderViews.push_back(std::move(view));
     }
     runtime->pump.SetConfig(config);
+    markStage(QStringLiteral("config"));
     if(!runtime->runtime.BuildSession(std::move(config))){discard();return fail("宿主会话创建失败");}
+    markStage(QStringLiteral("buildSession"));
     runtime->pump.SetSession(runtime->runtime.GetSession());
+    markStage(QStringLiteral("setSession"));
     SessionRuntime* previous=m_activeRuntime;
     m_activeRuntime=runtime.get();
     BindActiveRuntimeUi();
     WireRuntimeCallbacks(*runtime);
+    markStage(QStringLiteral("bindWire"));
     runtime->modules=BuildModules({runtime->runtime,runtime->workflow,runtime->records},runtime->pages);
+    markStage(QStringLiteral("modules"));
     BuildRuntimePages();
+    markStage(QStringLiteral("runtimePages"));
     WireRuntimeWorkflowUi();
+    markStage(QStringLiteral("workflowUi"));
     auto* adopted=m_sessionManager.AdoptRuntime(key.toStdString(),runtime);
     if(!adopted){
         m_activeRuntime=previous;if(previous)BindActiveRuntimeUi();
         discard();return fail("运行时限额或 key 冲突");
     }
     m_runtimeKeys.insert(adopted,key);
+    markStage(QStringLiteral("adopt"));
     if(previous){m_activeRuntime=previous;BindActiveRuntimeUi();}
+    const auto totalUs=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-timingStart).count();
+    AppendLog(QStringLiteral("RUNTIME_TIMING key=%1 %2 total=%3us")
+        .arg(key,timingParts.join(QStringLiteral(" "))).arg(totalUs));
     AppendLog(QString("已创建数据集运行时 %1；当前打开 %2 个").arg(key).arg(static_cast<qulonglong>(m_sessionManager.GetCount())));
     return adopted;
 }
