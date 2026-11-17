@@ -49,7 +49,7 @@ public:
     RenderInputStamp GetRenderInputStamp() const override;
     bool SetRenderEffectUse(RenderBindingUse bindingUse) override;
     RenderBindingUse GetRenderEffectUse() const override;
-    RenderEffectState GetRenderEffectState() const override;
+    RenderInternal::EffectState GetEffectStateInternal() const override;
     bool SetRenderEffectCommit(std::uint64_t revision) override;
     bool ClearRenderEffectStage(std::uint64_t revision) override;
 private:

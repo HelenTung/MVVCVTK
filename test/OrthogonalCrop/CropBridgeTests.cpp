@@ -5,6 +5,7 @@
 #include "Algorithms/CropAlgorithm.h"
 #include "Host/Internal/FeatureViewLease.h"
 #include "Interaction/CropBridge.h"
+#include "RenderEffectTestAccess.h"
 #include "Render/CropShaderController.h"
 #include "Render/Strategies/IsoSurfaceStrategy.h"
 #include "Render/Support/RenderFrameLifetime.h"
@@ -137,10 +138,10 @@ public:
             && m_strategy->SetRenderInputStamp(inputStamp);
     }
 
-    RenderEffectState GetEffectState() const
+    RenderInternal::EffectState GetEffectStateInternal() const
     {
         const auto effect = m_effect.lock();
-        return effect ? effect->GetState() : RenderEffectState{};
+        return effect ? effect->GetState() : RenderInternal::EffectState{};
     }
     bool GetPointVisible(const std::array<double,3>& point) const {
         const auto effect=m_effect.lock();return !effect||effect->GetPointVisible(m_inputStamp,point);
@@ -161,10 +162,10 @@ public:
             ||!candidate->AttachRenderEffect(effect,RenderBindingUse::Candidate))return false;
         candidate->AttachRenderer(m_renderer);m_candidate=std::move(candidate);return true;
     }
-    RenderEffectState GetCandidateState() const {return m_candidate?m_candidate->GetRenderEffectState():RenderEffectState{};}
-    RenderEffectState GetCurrentState() const {return m_strategy->GetRenderEffectState();}
+    RenderInternal::EffectState GetCandidateState() const {return GetInternalEffectState(m_candidate.get());}
+    RenderInternal::EffectState GetCurrentState() const {return GetInternalEffectState(m_strategy);}
     bool SetCandidateView() {
-        if(!m_candidate||m_candidate->GetRenderEffectState().status!=RenderEffectStatus::Committed
+        if(!m_candidate||GetInternalEffectState(m_candidate.get()).status!=RenderInternal::EffectStatus::Committed
             ||!m_candidate->SetRenderEffectUse(RenderBindingUse::Current))return false;
         m_strategy->DetachRenderer(m_renderer);m_retiring=std::move(m_strategy);m_strategy=std::move(m_candidate);
         m_inputStamp=m_strategy->GetRenderInputStamp();return true;
@@ -347,13 +348,13 @@ bool GetWidgetAndSiblingEdits() {
         "empty Root table was not applied"))return false;
     if(!Check(!f.bridge.NextCrop(),"ambiguous redo silently chose a branch"))return false;
     if(!f.bridge.SetCropNode(b)||!Flush(f.bridge,f.window))return false;
-    const auto shaderRevision=f.service->GetEffectState().activeRevision;
+    const auto shaderRevision=f.service->GetEffectStateInternal().activeRevision;
     if(!Check(f.bridge.SetCropNode(b)&&!f.bridge.GetShaderTickNeeded()
-        &&f.service->GetEffectState().activeRevision==shaderRevision&&!f.bridge.SetCropNode(0),"node selection identity/no-op"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision==shaderRevision&&!f.bridge.SetCropNode(0),"node selection identity/no-op"))return false;
     if(!f.bridge.PreviousCrop()||!Flush(f.bridge,f.window))return false;
-    const auto zeroRevision=f.service->GetEffectState().activeRevision;const auto attaches=f.service->attachCount;
+    const auto zeroRevision=f.service->GetEffectStateInternal().activeRevision;const auto attaches=f.service->attachCount;
     if(!Check(f.bridge.ExitCrop()&&f.bridge.StartView(f.view)&&f.service->attachCount==attaches
-        &&f.service->GetEffectState().activeRevision==zeroRevision,"Root reentry lost the zero-operation binding"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision==zeroRevision,"Root reentry lost the zero-operation binding"))return false;
     return true;
 }
 
@@ -417,8 +418,8 @@ bool GetExitAndRebind() {
     const auto requested=f.bridge.GetHistory().requestedHead;
     if(!Check(f.bridge.ExitCrop()&&f.bridge.GetShaderTickNeeded()&&Flush(f.bridge,f.window)
         &&f.bridge.GetHistory().appliedHead==requested&&!f.bridge.GetCropActive(),"Exit discarded an accepted release"))return false;
-    const auto oldRevision=f.service->GetEffectState().activeRevision;const auto oldDetach=f.service->detachCount;
-    if(!Check(f.bridge.StartView(f.view)&&!f.bridge.GetShaderTickNeeded()&&f.service->GetEffectState().activeRevision==oldRevision,
+    const auto oldRevision=f.service->GetEffectStateInternal().activeRevision;const auto oldDetach=f.service->detachCount;
+    if(!Check(f.bridge.StartView(f.view)&&!f.bridge.GetShaderTickNeeded()&&f.service->GetEffectStateInternal().activeRevision==oldRevision,
         "same-view reentry rebuilt committed history"))return false;
     auto occupied=std::make_shared<CropServiceStub>(RenderInputStamp{f.input.data->self},f.renderer);
     auto blockedView=f.view;blockedView.referenceService=occupied;blockedView.targetServices={occupied};
@@ -429,9 +430,9 @@ bool GetExitAndRebind() {
     if(!Check(f.bridge.StartView(blockedView)&&f.service->detachCount==oldDetach&&f.bridge.GetShaderTickNeeded(),
         "rebind retired old target before readiness"))return false;
     if(!Check(f.bridge.CancelPending()&&occupied->detachCount==2&&f.service->detachCount==oldDetach
-        &&f.service->GetEffectState().activeRevision==oldRevision,"explicit rebind cancellation did not restore old target"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision==oldRevision,"explicit rebind cancellation did not restore old target"))return false;
     if(!f.bridge.StartView(blockedView)||!Flush(f.bridge,f.window))return false;
-    if(!Check(f.service->detachCount==oldDetach+1&&occupied->GetEffectState().status==RenderEffectStatus::Committed,
+    if(!Check(f.service->detachCount==oldDetach+1&&occupied->GetEffectStateInternal().status==RenderInternal::EffectStatus::Committed,
         "rebind did not atomically hand over targets"))return false;
     const auto history=f.bridge.GetHistory();
     if(!f.bridge.ClearBindings())return false;
@@ -481,14 +482,14 @@ bool GetShapeSequenceAndRoot() {
     }
     for(std::size_t depth=8;depth>0;--depth)if(!f.bridge.PreviousCrop()||!Flush(f.bridge,f.window)
         ||f.bridge.GetCropHistory().nodeCount!=depth-1)return Check(false,"undo to Root skipped a node");
-    const auto root=f.bridge.GetHistory().rootNodeId;const auto zeroRevision=f.service->GetEffectState().activeRevision;
+    const auto root=f.bridge.GetHistory().rootNodeId;const auto zeroRevision=f.service->GetEffectStateInternal().activeRevision;
     if(!f.bridge.ExitCrop()||!f.bridge.StartView(f.view)||!f.bridge.SwitchCropPlane()
         ||!f.bridge.SetCropMode(CropRemovalMode::KeepInside))return false;
     f.window->Render();
     if(!SendPlaneInput(f.renderer,f.interactor,18)||!Flush(f.bridge,f.window))return false;
     if(!Check(f.bridge.GetHistory().totalNodeCount==10&&f.bridge.GetNode(nodes.back()).has_value()
         &&f.bridge.GetNode(f.bridge.GetHistory().appliedHead)->parentNodeId==root
-        &&f.service->GetEffectState().activeRevision>zeroRevision,"Root append deleted eight-node redo branch"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision>zeroRevision,"Root append deleted eight-node redo branch"))return false;
     // 无有效移动、尚未 Released 的拖拽在 Exit 时不能进入命令队列。
     if(!f.bridge.SwitchCropBox())return false;f.window->Render();
     const auto count=f.bridge.GetHistory().totalNodeCount;
@@ -505,7 +506,7 @@ bool GetPruneAndMultiviewFailure() {
     if(!f.bridge.StartView(multi))return false;
     const auto root=f.bridge.GetHistory().rootNodeId;
     const auto a=Append(f.bridge,root);if(!Flush(f.bridge,f.window))return false;
-    const auto aRevision=f.service->GetEffectState().activeRevision;
+    const auto aRevision=f.service->GetEffectStateInternal().activeRevision;
     const auto b=Append(f.bridge,a.nodeId);
     auto prune=Request(f.bridge,CropEditKind::Prune,0);prune.prune.nodeIds={a.nodeId};
     prune.prune.fallback=CropPruneFallback::NearestSurvivingAncestor;
@@ -514,7 +515,7 @@ bool GetPruneAndMultiviewFailure() {
     auto foreign=f.input.data->self;++foreign.generation;second->SetRenderInputStamp({foreign});
     f.window->Render();f.bridge.SendShaderCommit();
     if(!Check(f.bridge.GetOutcome(b.requestId)->status==CropEditStatus::Failed&&!f.bridge.GetNode(b.nodeId)
-        &&f.bridge.GetHistory().appliedHead==a.nodeId&&f.service->GetEffectState().activeRevision==aRevision,
+        &&f.bridge.GetHistory().appliedHead==a.nodeId&&f.service->GetEffectStateInternal().activeRevision==aRevision,
         "failed required View partially committed history"))return false;
     second->SetRenderInputStamp({f.input.data->self});
     // 换一组干净 binding 重放，保留失败前树；再检查 Root 零 uniform 同步提交。
@@ -570,7 +571,7 @@ bool GetActualRenderedHead() {
     if(!Check(oldPrecision.failureReason==CropFailure::None&&oldPrecision.renderedHead==a.nodeId
         &&oldPrecision.keptCount==3,"precision query adopted an unpresented node"))return false;
     f.window->SwapBuffersOff();f.window->Render();
-    if(!wait([&]{return !f.service->GetEffectState().isRenderPending;}))return false;
+    if(!wait([&]{return !f.service->GetEffectStateInternal().isRenderPending;}))return false;
     if(!Check(f.bridge.GetHistory().renderedHead==a.nodeId,"back-buffer validation was reported as presented"))return false;
     if(!Check(f.service->GetPointVisible({0.25,0,0}),"candidate/back-buffer frame changed picking"))return false;
     f.window->SwapBuffersOn();f.window->Render();
@@ -674,7 +675,7 @@ bool GetSourcePreviewCommit() {
     if(!Check(abandoned&&f.bridge.GetSourceCommitReady(*abandoned)&&f.service->StartCandidate({f.input.data->self}),
         "Root candidate preparation"))return false;
     f.window->Render();
-    if(!Check(f.service->GetCandidateState().status==RenderEffectStatus::Committed
+    if(!Check(f.service->GetCandidateState().status==RenderInternal::EffectStatus::Committed
         &&f.service->GetCurrentState().activeRevision==oldState.activeRevision
         &&f.bridge.GetHistory().appliedHead==oldHead,"candidate preview changed current source/head"))return false;
     f.service->ClearCandidate();abandoned.reset();
@@ -688,7 +689,7 @@ bool GetSourcePreviewCommit() {
     if(!f.lease->StopLease())return false;
     f.bridge.SetSourceCommit(std::move(*prepared));f.service->CompleteCandidate();
     return Check(f.bridge.GetHistory().appliedHead==root&&f.bridge.GetHistory().totalNodeCount==2
-        &&f.service->GetEffectState().activeRevision==f.service->GetCurrentState().activeRevision,
+        &&f.service->GetEffectStateInternal().activeRevision==f.service->GetCurrentState().activeRevision,
         "source commit did not adopt prepared Root without discarding history");
 }
 

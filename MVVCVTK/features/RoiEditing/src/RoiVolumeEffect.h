@@ -29,7 +29,7 @@ class Effect final:public RenderEffect,public RenderInternal::EffectInternal {
 public:
     Effect();~Effect() override;
     void SetProduct(std::shared_ptr<const Product>);
-    RenderEffectState GetState()const;
+    RenderInternal::EffectState GetState()const;
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(const RenderEffectTarget&,RenderBindingUse) override;
     std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(const RenderEffectTarget&,RenderBindingUse,
         std::shared_ptr<RenderInternal::FrameCompletionPort>) override;

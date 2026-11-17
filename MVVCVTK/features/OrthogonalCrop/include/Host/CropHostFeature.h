@@ -128,7 +128,6 @@ struct CropHostState final {
     CropFailure failureReason = CropFailure::None;
     std::vector<DataLifetimeBlocker> blockers;
     CropHistoryState history;
-    std::vector<CropViewPreviewState> views;
     DataCommitId commitId = 0;
     DataRevisionRef sourceRevision;
     DataRevisionRef recipeRevision;
@@ -180,6 +179,7 @@ public:
     CropPruneImpact GetPruneImpact(CropDocumentId documentId,const CropPruneRequest& request) const;
 
 private:
+    friend class CropHostTestAccess;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

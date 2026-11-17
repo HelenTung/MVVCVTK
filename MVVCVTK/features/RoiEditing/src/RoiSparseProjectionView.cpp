@@ -115,7 +115,7 @@ public:
             const std::weak_ptr<State> weak=s;
             // Explicitly pin 2D arrays/texture and ROI readers; the Host tracker
             // does not automatically traverse a vtkTexturedActor2D pipeline.
-            if(!s->frames || !s->frames->QueueCompletion([weak,generation,use](RenderFrameOutcome outcome){
+            if(!s->frames || !s->frames->QueueCompletion([weak,generation,use](RenderInternal::FrameOutcome outcome){
                 const auto current=weak.lock();if(!current || !current->bound || current->generation!=generation)return;
                 if(!outcome.isSucceeded || !outcome.frameId){current->Fail(RoiError::Unavailable);return;}
                 // Back-buffer/candidate validation is not an accepted visible
@@ -378,7 +378,7 @@ std::function<bool(std::shared_ptr<const void>)> Layer::GetAuxiliaryFramePin()co
             if(s->owner!=std::this_thread::get_id())throw RoiError::WrongThread;
             const auto generation=s->generation;
             auto use=std::make_shared<FrameUse>(FrameUse{s->geometry,s->image,s->texture,s->mapper,s->resource,s->imageBuffers,std::move(snapshot)});
-            if(!s->frames || !s->frames->QueueCompletion([weak,generation,use](RenderFrameOutcome outcome){
+            if(!s->frames || !s->frames->QueueCompletion([weak,generation,use](RenderInternal::FrameOutcome outcome){
                 const auto current=weak.lock();if(!current || !current->bound || current->generation!=generation)return;
                 // This auxiliary completion cannot make the main bitmap ready.
                 if(!outcome.isSucceeded || !outcome.frameId)current->Fail(RoiError::Unavailable);

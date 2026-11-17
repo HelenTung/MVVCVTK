@@ -314,7 +314,7 @@ bool GetLargeFrameCollectionValid()
     auto observer=vtkSmartPointer<vtkCallbackCommand>::New();observer->SetClientData(&probe);
     observer->SetCallback([](vtkObject*,unsigned long,void* data,void*) {
         auto& value=*static_cast<Probe*>(data);
-        value.queued=value.tracker->QueueCompletion([&value](RenderFrameOutcome result){value.done=true;value.success=result.isSucceeded;});
+        value.queued=value.tracker->QueueCompletion([&value](RenderInternal::FrameOutcome result){value.done=true;value.success=result.isSucceeded;});
     });
     const auto tag=renderer->AddObserver(vtkCommand::StartEvent,observer,-1.0);
     window->Render();renderer->RemoveObserver(tag);
@@ -335,14 +335,14 @@ bool GetNestedFrameCompletions()
         std::shared_ptr<RenderFrameLifetime> frames;vtkRenderWindow* nested=nullptr;
         int queued=0,completed=0;bool valid=true;
         std::set<std::uint64_t> frameIds;
-        std::vector<RenderFrameOutcome> outcomes;
+        std::vector<RenderInternal::FrameOutcome> outcomes;
         int pendingRenders = 0;
     } pa{fa,b},pb{fb};
     const auto observe=[](vtkRenderer* renderer,Probe* value) {
         auto observer=vtkSmartPointer<vtkCallbackCommand>::New();observer->SetClientData(value);
         observer->SetCallback([](vtkObject*,unsigned long,void* data,void*) {
             auto* probe=static_cast<Probe*>(data);
-            probe->valid=probe->frames->QueueCompletion([probe](RenderFrameOutcome outcome) {
+            probe->valid=probe->frames->QueueCompletion([probe](RenderInternal::FrameOutcome outcome) {
                 probe->outcomes.push_back(outcome);
                 // 跨 OpenGL context 的 fence 完成可乱序；验证非零、唯一身份及真实成功呈现。
                 ++probe->completed;probe->valid=probe->valid&&outcome.isSucceeded&&outcome.isPresented

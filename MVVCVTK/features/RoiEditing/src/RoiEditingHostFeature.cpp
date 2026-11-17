@@ -2814,16 +2814,8 @@ bool RoiEditingHostFeature::OnHostTick()
     RoiSparseProjection::Layer::PollFrames();
     for(const auto& item:state.m_volumeBindings){
         const auto display=item.second.effect->GetState();
-        if(display.status!=RenderEffectStatus::Idle && display.stagedRevision==state.m_volumeVersion){
-            RenderInternal::EffectState internal;
-            internal.status=static_cast<RenderInternal::EffectStatus>(display.status);
-            internal.failureReason=display.failureReason;
-            internal.message=display.message;
-            internal.stagedRevision=display.stagedRevision;
-            internal.activeRevision=display.activeRevision;
-            internal.renderedRevision=display.renderedRevision;
-            internal.isRenderPending=display.isRenderPending;
-            state.m_volumeEffectState=std::move(internal);
+        if(display.status!=RenderInternal::EffectStatus::Idle && display.stagedRevision==state.m_volumeVersion){
+            state.m_volumeEffectState=display;
         }
     }
     if(state.m_isDetaching)return state.StopWork();

@@ -1,6 +1,7 @@
 // 测试用途：通过既有公共入口显示 ROI 草稿、提交结果、取消及显隐。
 #include "ModuleFactories.h"
 #include "Host/RoiEditingHostFeature.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Support/RoiSelection.h"
 #include "Support/ParameterEditor.h"
 #include <vtkMatrix4x4.h>
@@ -490,8 +491,10 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                 {"sourceOperation",QString::fromStdString(sourceInfo.operationId)}});
         }
         QJsonArray displayFailures;for(const auto& failure:state.displayFailures)displayFailures.append(QJsonObject{{"roi",GetRefText(failure.first)},{"error",int(failure.second)}});
-        const auto volume=state.volumeDisplay.value_or(RenderEffectState{});
-        panel->SetState({{"volumeStatus",int(volume.status)},{"volumeFailure",QString::fromStdString(volume.message)},{"volumeRenderedRevision",QString::number(volume.renderedRevision)},{"volumePending",volume.isRenderPending},{"isInputReady",inputReady},{"disabled",disabled},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
+        const auto volume=feature->GetVolumeEffectStateForTests();
+        const auto volumeStatus=volume.isFailed?int(RenderInternal::EffectStatus::Failed)
+            :volume.isReady?int(RenderInternal::EffectStatus::Ready):int(RenderInternal::EffectStatus::Idle);
+        panel->SetState({{"volumeStatus",volumeStatus},{"volumeFailure",volume.isFailed?QStringLiteral("ROI volume effect failed"):QString()},{"volumeRenderedRevision",QString::number(volume.renderedRevision)},{"volumePending",volume.hasState&&!volume.isReady&&!volume.isFailed},{"isInputReady",inputReady},{"disabled",disabled},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
             {"referenceBindingRevision",reference?QString::number(reference->bindingRevision):QString()},
             {"displayFailures",displayFailures},{"regions",regions},{"hasDraft",state.hasDraft},{"isVisible",state.isVisible},{"isDragging",state.isDragging},
             {"isComputing",state.isComputing},{"isSaving",state.isSaving},{"undoCount",int(state.undoCount)},{"redoCount",int(state.redoCount)},{"displayError",int(state.displayError)},{"displayStatus",int(state.displayStatus)},{"previewAccuracy","复杂区域为源体素边界近似预览"},

@@ -49,9 +49,6 @@ struct RoiEditingState final {
     RoiOutputMode output = RoiOutputMode::CreateNew;
     RoiOperationResult operation;
     std::vector<DataRevisionRef> visibleRois;
-    // Phase 1 declaration retained for source compatibility; no longer projected.
-    // B2 Phase 1 deprecated; removal in B4.
-    std::optional<RenderEffectState> volumeDisplay;
 };
 
 // Feature-private observation used only by the in-tree RoiEditing tests.

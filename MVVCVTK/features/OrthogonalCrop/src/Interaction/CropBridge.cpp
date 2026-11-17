@@ -184,11 +184,12 @@ public:
     bool SetCropInput(CropInputSnapshot input);
     bool GetOwnerReady() const { return m_ownerThread == std::this_thread::get_id(); }
     CropEditAdmission SendRequest(CropEditRequest request);
-    std::optional<CropViewPreviewState> GetViewState(const FeatureViewService* service) const {
+    std::optional<CropViewPreviewInternal> GetViewStateInternal(
+        const FeatureViewService* service) const {
         const auto target=std::find_if(m_targets.begin(),m_targets.end(),[service](const auto& value){return value.service.get()==service;});
         if(target==m_targets.end()||!target->effect)return std::nullopt;
         const auto history=m_tree.GetSnapshot(0,0);
-        CropViewPreviewState result;result.requestedHead=history.requestedHead;result.appliedHead=history.appliedHead;
+        CropViewPreviewInternal result;result.requestedHead=history.requestedHead;result.appliedHead=history.appliedHead;
         result.renderedHead=target->effect->GetRenderedNode();result.effect=target->effect->GetState();
         if(result.renderedHead&&!m_tree.GetNode(result.renderedHead))result.renderedHead=0;
         result.precision=target->effect->GetCoordinatePrecision();
@@ -1270,7 +1271,7 @@ bool CropBridge::Impl::SendShaderCommit()
         const auto stamp=target.service->GetRenderInputStamp();
         if(!stamp || *stamp!=pending.payload.sourceStamp) {FailPending(CropFailure::SourceMismatch);return false;}
         const auto state=target.effect->GetState();
-        if(state.status==RenderEffectStatus::Failed) {
+        if(state.status==RenderInternal::EffectStatus::Failed) {
             // 换源会在暂存之后替换目标 binding；这不是着色器失败，清掉本轮
             // 暂存并在新 binding 上重新暂存（命令仍排在队列里）。
             if(target.effect->GetStageReplaced()) {
@@ -1280,7 +1281,7 @@ bool CropBridge::Impl::SendShaderCommit()
             }
             FailPending(GetPreviewFailure(state.failureReason));return false;
         }
-        if(state.stagedRevision!=pending.payload.revision || state.status!=RenderEffectStatus::Ready) {
+        if(state.stagedRevision!=pending.payload.revision || state.status!=RenderInternal::EffectStatus::Ready) {
             ready=false;
             // 每个修订、每个目标只请求一次；隐藏视图保留 pending，等待真实绘制。
             if(!pending.renderRequested[index])pending.renderRequested[index]=target.service->SetRenderNeeded();
@@ -1831,8 +1832,9 @@ CropHistoryState CropBridge::Impl::GetCropHistory() const
     return state;
 }
 
-std::optional<CropViewPreviewState> CropBridge::GetViewState(const FeatureViewService* service) const {
-    return m_impl->GetOwnerReady()?m_impl->GetViewState(service):std::nullopt;
+std::optional<CropViewPreviewInternal> CropBridge::GetViewStateInternal(
+    const FeatureViewService* service) const {
+    return m_impl->GetOwnerReady()?m_impl->GetViewStateInternal(service):std::nullopt;
 }
 
 CropBridge::CropBridge()

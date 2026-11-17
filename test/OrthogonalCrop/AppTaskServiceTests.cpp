@@ -13,6 +13,7 @@
 #include "Data/VtkDataBridge.h"
 #include "Data/VolumeTypes.h"
 #include "Host/HostCommandRouter.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
@@ -2475,7 +2476,7 @@ void StartInputSwap(int& failureCount)
     SetExpect(ports.interaction.update->SendUpdates()
             && ports.interaction.model->GetMainProp() == committedProp
             && cropEffect->GetState().status
-                != RenderEffectStatus::Failed,
+                != RenderInternal::EffectStatus::Failed,
         "input replacement must wait while keeping the current crop binding valid",
         failureCount);
     SetExpect(cropEffect->ClearCropStage(

@@ -2,6 +2,7 @@
 #include "Interaction/InteractionTypes.h"
 
 #include "OrthogonalCropTypes.h"
+#include "Interaction/CropPreviewInternal.h"
 #include "Interaction/CropHistoryQueue.h"
 #include "Algorithms/CropAlgorithm.h"
 #include "App/Services/FeatureViewService.h"
@@ -99,7 +100,8 @@ public:
     std::optional<CropEditOutcome> GetOutcome(CropRequestId id) const;
     CropInputSnapshot GetSource() const;
     std::shared_ptr<RenderEffect> GetViewEffect(const FeatureViewService* service) const;
-    std::optional<CropViewPreviewState> GetViewState(const FeatureViewService* service) const;
+    std::optional<CropViewPreviewInternal> GetViewStateInternal(
+        const FeatureViewService* service) const;
     CropPreviewPrecision GetPreviewPrecision(const FeatureViewService* service,const std::vector<CropVectorDouble3Array>& points) const;
     void ForgetOutcome(CropRequestId requestId);
     bool GetResultsValid(const std::vector<CropResultRecord>& results) const;

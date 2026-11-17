@@ -9,6 +9,7 @@
 #include "DataManager.h"
 #include "Data/DataPayloads.h"
 #include "Host/CropHostFeature.h"
+#include "Interaction/CropPreviewInternal.h"
 #ifdef MVVCVTK_HAS_PART_SEGMENTATION
 #include "Host/PartSegmentationHostFeature.h"
 #endif
@@ -871,12 +872,13 @@ bool GetEmptyBuildStopRetryValid()
     if (!outcome || outcome->status != CropEditStatus::Succeeded
         || !feature->SendRequest(GetCropRequest(CropHostAction::Exit))) return false;
     const auto preview = feature->GetState();
+    const auto previewViews = CropHostTestAccess::GetViewPreviews(*feature);
     const auto previewHistory = feature->GetHistory();
     const auto input = session.GetImageDescriptor();
     const auto graph = probe->m_data->GetDataGraph();
     if (!input || input->dataRevision != root->data->self || preview.isActive
         || preview.history.appliedHead != edited.nodeId || edited.nodeId == history.rootNodeId
-        || preview.views.empty() || !previewHistory.results.empty()) return false;
+        || previewViews.empty() || !previewHistory.results.empty()) return false;
     struct Completion {
         CropBuildResult result;
         int count = 0;
@@ -896,6 +898,7 @@ bool GetEmptyBuildStopRetryValid()
     }) || !wait([&] { return completed->count != 0; })) return false;
     const auto& failed = completed->result;
     const auto preserved = feature->GetState();
+    const auto preservedViews = CropHostTestAccess::GetViewPreviews(*feature);
     const auto preservedHistory = feature->GetHistory();
     const auto current = session.GetImageDescriptor();
     const auto terminal = feature->GetBuildOutcome(build.documentId, build.requestId);
@@ -912,10 +915,10 @@ bool GetEmptyBuildStopRetryValid()
         && preservedHistory.documentId == history.documentId
         && preservedHistory.sourceRevision == previewHistory.sourceRevision
         && preserved.history.appliedHead == preview.history.appliedHead
-        && preservedHistory.results.empty() && preserved.views.size() == preview.views.size();
-    for (std::size_t index = 0; index < preview.views.size() && isPreserved; ++index) {
-        isPreserved = preserved.views[index].viewId == preview.views[index].viewId
-            && preserved.views[index].appliedHead == preview.views[index].appliedHead;
+        && preservedHistory.results.empty() && preservedViews.size() == previewViews.size();
+    for (std::size_t index = 0; index < previewViews.size() && isPreserved; ++index) {
+        isPreserved = preservedViews[index].viewId == previewViews[index].viewId
+            && preservedViews[index].appliedHead == previewViews[index].appliedHead;
     }
     const bool emptyResultValid = GetCaseResult(isPreserved,
         "EmptyResult completes once on owner thread and preserves Root binding, preview and graph without publishing a scope");
@@ -971,7 +974,7 @@ bool GetMeshRootLifecycle()
     const auto initial=feature->GetHistory();
     auto retarget=target;retarget.targetViews.viewIds={"crop-timer"};
     if(!GetCaseResult(!feature->SendRequest(GetTargetRequest(CropHostAction::Start,retarget))
-        &&feature->GetHistory().stateRevision==initial.stateRevision&&feature->GetState().views.size()==2,
+        &&feature->GetHistory().stateRevision==initial.stateRevision&&CropHostTestAccess::GetViewPreviews(*feature).size()==2,
         "Legacy widget Start rejects target replacement without changing the established views"))return false;
     if(!wait([&]{for(const auto& id:target.targetViews.viewIds){const auto input=probe->GetViewService(id)->GetRenderInputStamp();if(!input||input->dataRevision!=initial.sourceRevision)return false;}return true;}))return false;
     CropEditRequest append;append.documentId=initial.documentId;append.requestId=CropHostFeature::CreateRequestId();
@@ -979,7 +982,7 @@ bool GetMeshRootLifecycle()
     append.operation.geometryType=CropShape::Plane;append.operation.planeNormalInInputModel={1,0,0};
     const auto edit=feature->SendRequest(append);
     if(!edit||!wait([&]{const auto out=feature->GetOutcome(initial.documentId,append.requestId);return out&&out->status==CropEditStatus::Succeeded;}))return false;
-    if(!wait([&]{const auto views=feature->GetState().views;return views.size()==2&&std::all_of(views.begin(),views.end(),
+    if(!wait([&]{const auto views=CropHostTestAccess::GetViewPreviews(*feature);return views.size()==2&&std::all_of(views.begin(),views.end(),
         [&](const auto& view){return view.renderedHead==edit.nodeId;});}))return false;
     // 不泵送 owner tick，公共入口一次接纳超过旧 256 门槛的连续编辑。
     const auto queuedRevision=feature->GetHistory().stateRevision;
@@ -1026,7 +1029,7 @@ bool GetMeshRootLifecycle()
     points=nullptr;
     if(!wait([&]{return returned!=0;})||returned!=1||terminal.status!=CropEditStatus::Succeeded
         ||feature->GetHistory().appliedHead!=initial.rootNodeId||!feature->GetHistory().results.empty())return false;
-    for(const auto& view:feature->GetState().views)if(view.appliedHead!=initial.rootNodeId)return false;
+    for(const auto& view:CropHostTestAccess::GetViewPreviews(*feature))if(view.appliedHead!=initial.rootNodeId)return false;
     const bool detached=wait([&]{return session.DetachFeature(*feature);});
     return detached&&session.DetachFeature(*probe)&&session.Stop();
 }

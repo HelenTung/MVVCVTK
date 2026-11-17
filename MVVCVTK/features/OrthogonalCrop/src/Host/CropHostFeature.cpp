@@ -152,6 +152,7 @@ public:
     CropDocumentAdmission SendRequest(CropDocumentRequest request,CropDocumentCallback callback);
     CropHostState GetState() const;
     CropHostState GetState(CropDocumentId id) const;
+    std::vector<CropViewPreviewInternal> GetViewPreviewsForTest() const;
     std::vector<CropDocumentId> GetDocuments() const;
     std::optional<CropDocumentArchive> GetArchive(CropDocumentId id) const;
     CropHistorySnapshot GetHistory(CropDocumentId id,CropNodeId after,std::size_t limit) const;
@@ -272,6 +273,7 @@ public:
         CropHostRequest request,
         CropBuildCallback onComplete);
     CropHostState GetState() const;
+    std::vector<CropViewPreviewInternal> GetViewPreviewsForTest() const;
     CropPreviewPrecision GetPreviewPrecision(CropDocumentId documentId,const std::string& viewId,const std::vector<CropVectorDouble3Array>& points) const;
     std::vector<HostInternal::FeatureOperationState> GetOperationStates() const;
 
@@ -1488,15 +1490,40 @@ CropHostState CropHostFeature::Impl::Document::GetState() const
 
     // owner thread 上连续读取 history、active 和发布屏障，形成同一时刻的只读快照。
     state.history = m_bridge->GetCropHistory();
-    state.views.clear();
-    if(m_views)for(const auto& viewId:m_activeViewIds) {
-        const auto port=m_views->GetFeaturePort(viewId);
-        if(auto view=m_bridge->GetViewState(port.get())){view->viewId=viewId;state.views.push_back(std::move(*view));}
-    }
     state.isActive = m_activeTarget.has_value()
         && m_bridge->GetCropActive();
     state.isPublishing = m_isPublishing;
     return state;
+}
+
+std::vector<CropViewPreviewInternal>
+CropHostFeature::Impl::Document::GetViewPreviewsForTest() const
+{
+    if (!GetOwnerReady() || !m_isAttached || !m_bridge || !m_views) return {};
+    std::vector<CropViewPreviewInternal> result;
+    for (const auto& viewId : m_activeViewIds) {
+        const auto port = m_views->GetFeaturePort(viewId);
+        if (auto view = m_bridge->GetViewStateInternal(port.get())) {
+            view->viewId = viewId;
+            result.push_back(std::move(*view));
+        }
+    }
+    return result;
+}
+
+std::vector<CropViewPreviewInternal>
+CropHostFeature::Impl::GetViewPreviewsForTest() const
+{
+    const auto document = GetDocument(0);
+    return document ? document->GetViewPreviewsForTest()
+                    : std::vector<CropViewPreviewInternal>{};
+}
+
+std::vector<CropViewPreviewInternal> CropHostTestAccess::GetViewPreviews(
+    const CropHostFeature& feature)
+{
+    return feature.m_impl ? feature.m_impl->GetViewPreviewsForTest()
+                          : std::vector<CropViewPreviewInternal>{};
 }
 
 std::vector<HostInternal::FeatureOperationState> CropHostFeature::Impl::Document::GetOperationStates() const

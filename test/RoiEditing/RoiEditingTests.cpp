@@ -15,9 +15,22 @@
 #include <vtkOpenGLGPUVolumeRayCastMapper.h>
 #include <vtkVolume.h>
 #include <vtkVolumeProperty.h>
+
+class TestFrameCompletionPort final
+    : public RenderInternal::FrameCompletionPort {
+public:
+    std::function<bool(std::function<void(RenderInternal::FrameOutcome)>)> queue;
+    bool isRetired = false;
+    bool Queue(std::function<void(RenderInternal::FrameOutcome)> callback) override
+    {
+        return queue ? queue(std::move(callback)) : false;
+    }
+    void BeginRetire() noexcept override { isRetired = true; }
+};
 #include <vtkColorTransferFunction.h>
 #include <vtkPiecewiseFunction.h>
 #include "App/Services/FeatureViewService.h"
+#include "RenderEffectTestAccess.h"
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
 #include <vtkCutter.h>
@@ -237,15 +250,18 @@ void TestVolumePresentation(){
     volume->GetProperty()->GetScalarOpacity()->AddPoint(0,.04);volume->GetProperty()->GetScalarOpacity()->AddPoint(1,.04);renderer->AddVolume(volume);
     auto* camera=renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(8,8,60);camera->SetFocalPoint(8,8,8);camera->SetViewUp(0,1,0);camera->SetParallelScale(12);camera->SetClippingRange(.1,100);
     window->Render();window->WaitForCompletion(); // Host invokes effect hooks only inside an initialized context.
-    std::vector<std::function<void(RenderFrameOutcome)>> completions;RenderEffectTarget target;target.targetKind=RenderTargetKind::Volume;target.mapper=mapper;target.shaderProperty=volume->GetShaderProperty();target.inputStamp={source};
+    std::vector<std::function<void(RenderInternal::FrameOutcome)>> completions;RenderEffectTarget target;target.targetKind=RenderTargetKind::Volume;target.mapper=mapper;target.shaderProperty=volume->GetShaderProperty();target.inputStamp={source};
     unsigned registrations=0;bool rejectFrameUse=false;
-    target.queueFrameCompletion=[&](auto callback){++registrations;if(rejectFrameUse)return false;completions.push_back(std::move(callback));return true;};
-    auto effect=std::make_shared<RoiVolume::Effect>();auto binding=effect->BuildEffectBinding(target,RenderBindingUse::Current);Require(bool(binding),"volume effect binding unavailable");
+    auto completion=std::make_shared<TestFrameCompletionPort>();
+    completion->queue=[&](std::function<void(RenderInternal::FrameOutcome)> callback){++registrations;if(rejectFrameUse)return false;completions.push_back(std::move(callback));return true;};
+    auto effect=std::make_shared<RoiVolume::Effect>();
+    auto binding=effect->BuildEffectBindingInternal(
+        target,RenderBindingUse::Current,completion);Require(bool(binding),"volume effect binding unavailable");
     const auto frame=[&]{Require(binding->OnRenderStart(renderer),"volume effect start failed");window->Render();Require(binding->OnRenderStop(),"volume effect stop failed");window->WaitForCompletion();
         auto pending=std::move(completions);completions.clear();for(auto& callback:pending)callback({1,true,true});
         std::unique_ptr<unsigned char[]> pixels(window->GetRGBACharPixelData(0,0,127,127,0));Require(bool(pixels),"volume frame readback failed");return std::vector<unsigned char>(pixels.get(),pixels.get()+128*128*4);};
     const auto plain=frame();Require(registrations==0 && completions.empty(),"disabled volume registered a frame use");effect->SetProduct(product);const auto coloured=frame();
-    Require(effect->GetState().status==RenderEffectStatus::Ready && effect->GetState().renderedRevision==1,"volume readiness lacks a completed actual frame");
+    Require(effect->GetState().status==RenderInternal::EffectStatus::Ready && effect->GetState().renderedRevision==1,"volume readiness lacks a completed actual frame");
     unsigned changed=0,red=0;for(std::size_t i=0;i<plain.size();i+=4){changed+=plain[i]!=coloured[i] || plain[i+1]!=coloured[i+1] || plain[i+2]!=coloured[i+2];red+=int(coloured[i])>int(coloured[i+1])+8 && int(coloured[i])>int(coloured[i+2])+8;}
     Require(changed>500 && red>500,"ROI volume settings did not colour actual CT samples");
     // Disable restores the same volume mapper/TF output exactly; no boundary actor participates.
@@ -253,7 +269,7 @@ void TestVolumePresentation(){
     Require(binding->SetRenderInput({source}),"volume source restore failed");
     effect->SetProduct({});const auto admittedBeforeDisable=registrations;Require(frame()==plain && registrations==admittedBeforeDisable,"disabling ROI volume changed CT pixels or registered a frame use");
     effect->SetProduct(product);rejectFrameUse=true;const auto beforeReject=registrations;
-    Require(!binding->OnRenderStart(renderer) && effect->GetState().status==RenderEffectStatus::Failed && effect->GetState().message.find("before sampling")!=std::string::npos,"frame-use refusal was not visible before GPU sampling");
+    Require(!binding->OnRenderStart(renderer) && effect->GetState().status==RenderInternal::EffectStatus::Failed && effect->GetState().message.find("before sampling")!=std::string::npos,"frame-use refusal was not visible before GPU sampling");
     window->Render();Require(binding->OnRenderStop(),"rejected frame stop failed");window->WaitForCompletion();
     std::unique_ptr<unsigned char[]> rejectedPixels(window->GetRGBACharPixelData(0,0,127,127,0));
     Require(rejectedPixels && std::equal(plain.begin(),plain.end(),rejectedPixels.get()) && completions.empty() && registrations==beforeReject+1,"rejected frame use still drew ROI samples or queued a use");
@@ -866,7 +882,7 @@ void TestPublicProjectionCapWorker(){
     auto retire=std::make_shared<TaskInterleaving::Gate>();retire->Arm();cleanup.gate=retire;
     auto completedFrame=std::make_shared<std::atomic<unsigned>>(0);auto frameSucceeded=std::make_shared<std::atomic<bool>>(false);
     struct FrameProbe{std::shared_ptr<RenderFrameLifetime> tracker;std::shared_ptr<std::atomic<unsigned>> completed;std::shared_ptr<std::atomic<bool>> succeeded;bool queued=false;};FrameProbe frameProbe{RenderFrameLifetime::Create(main->renderer),completedFrame,frameSucceeded};
-    vtkNew<vtkCallbackCommand> frameCallback;frameCallback->SetClientData(&frameProbe);frameCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& probe=*static_cast<FrameProbe*>(client);if(!probe.queued)probe.queued=probe.tracker->QueueCompletion([completed=probe.completed,succeeded=probe.succeeded](RenderFrameOutcome outcome){*succeeded=outcome.isSucceeded;++*completed;});});
+    vtkNew<vtkCallbackCommand> frameCallback;frameCallback->SetClientData(&frameProbe);frameCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& probe=*static_cast<FrameProbe*>(client);if(!probe.queued)probe.queued=probe.tracker->QueueCompletion([completed=probe.completed,succeeded=probe.succeeded](RenderInternal::FrameOutcome outcome){*succeeded=outcome.isSucceeded;++*completed;});});
     struct RemoveFrameObserver{vtkRenderer* renderer;unsigned long tag;~RemoveFrameObserver(){renderer->RemoveObserver(tag);}}removeFrameObserver{main->renderer,main->renderer->AddObserver(vtkCommand::EndEvent,frameCallback,-1)};
     RoiSparseProjection::SetCapPreparationObserverForTesting([retire](auto,auto){retire->Hold();});camera->SetClippingRange(5.95,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && retire->WaitEntered(),"retirement cap worker gate missing");
     bool detached=true;const auto retirement=TaskInterleaving::ObserveOwnerCall(retire,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"cap in-flight Hide failed");detached=editor.DetachHost();Require(!detached && GetReaderHeld(*data,scope,"roi-display-reader"),"cap in-flight Detach completed or released blocked borrowed inputs");});Require(retirement.returnedWhileHeld && !detached,"cap in-flight owner waited instead of returning retry");const bool finalDetached=DetachEditor(editor);const bool heldBefore=GetReaderHeld(*data,scope,"roi-display-reader");const bool framePending=RenderFrameLifetime::GetHasPending(main->window);

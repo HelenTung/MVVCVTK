@@ -1,5 +1,6 @@
 #include "AppRuntime.h"
 #include "Data/DataPayloads.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "../Data/Support/RobustScalarRangeEstimator.h"
 #include <vtkDataArray.h>
 #include <vtkImageData.h>
@@ -12,6 +13,16 @@
 #include <vector>
 
 namespace {
+
+RenderInternal::EffectState GetStrategyEffectState(
+    const AbstractVisualStrategy* strategy)
+{
+    if (!strategy) return {};
+    const auto* provider =
+        RenderInternal::GetEffectStateProvider(*strategy);
+    return provider ? provider->GetEffectStateInternal()
+                    : RenderInternal::EffectState{};
+}
 
 // 来源文件身份：同一 uri/数据集身份、同一内容（摘要或字节数）与同维度的重载
 // 才视为同一来源；值域/spacing/origin 的变化不改变来源身份（同源重载按新值域
@@ -712,7 +723,7 @@ void AppRuntime::SetCurrentStrategy(
             GetRenderInputStamp());
         const auto nextEffect=m_dataStage&&m_dataStage->nextStrategy==m_currentStrategy?m_dataStage->nextEffect:effect;
         if (nextEffect) {
-            const auto state = m_currentStrategy->GetRenderEffectState();
+            const auto state = GetStrategyEffectState(m_currentStrategy.get());
             const bool hasBinding =
                 state.failureReason != RenderEffectFailure::Unsupported;
             if (hasBinding) {
@@ -3508,11 +3519,11 @@ DataStageStatus AppRuntime::StartDataStage(
         && (!stage.oldSnapshot || !stage.oldSnapshot->data
             || stage.oldSnapshot->data->self != snapshot->data->self)) {
         const auto effectState =
-            stage.oldStrategy->GetRenderEffectState();
+            GetStrategyEffectState(stage.oldStrategy.get());
         // 只等待“已渲染、待提交”的 effect 事务：它下一帧就会推进。
         // 尚未渲染的 Staged 事务在换源期间拿不到帧（Pending 的数据阶段不做绘制），
         // 继续等待会与绘制互锁；让换源完成，effect 随新策略重建 binding。
-        if (effectState.status == RenderEffectStatus::Ready
+        if (effectState.status == RenderInternal::EffectStatus::Ready
             && effectState.stagedRevision != 0) {
             return DataStageStatus::Preparing;
         }
@@ -3624,8 +3635,8 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 "Candidate visual state was rejected.");
         }
         if (effect) {
-            auto effectState = stage.nextStrategy->GetRenderEffectState();
-            if (effectState.status==RenderEffectStatus::Staged) {
+            auto effectState = GetStrategyEffectState(stage.nextStrategy.get());
+            if (effectState.status==RenderInternal::EffectStatus::Staged) {
                 auto window=m_renderWindow;
                 auto* generic=vtkGenericOpenGLRenderWindow::SafeDownCast(window);
                 if (!window || window->CheckInRenderStatus() || (!window->GetDoubleBuffer() && !window->GetOffScreenRendering())
@@ -3657,14 +3668,14 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 // Prepare shader resources in the back buffer; no candidate frame is presented.
                 window->SwapBuffersOff();window->Render();
                 if(!watch.ended || watch.failed) throw std::runtime_error("Candidate shader render failed.");
-                effectState=stage.nextStrategy->GetRenderEffectState();
+                effectState=GetStrategyEffectState(stage.nextStrategy.get());
             }
             const bool hasNoReplay =
-                effectState.status == RenderEffectStatus::Idle;
+                effectState.status == RenderInternal::EffectStatus::Idle;
             const bool isCommitted =
-                effectState.status == RenderEffectStatus::Committed;
+                effectState.status == RenderInternal::EffectStatus::Committed;
             const bool isReadyCommitted =
-                effectState.status == RenderEffectStatus::Ready
+                effectState.status == RenderInternal::EffectStatus::Ready
                 && effectState.stagedRevision != 0
                 && stage.nextStrategy->SetRenderEffectCommit(
                     effectState.stagedRevision);
@@ -3845,7 +3856,7 @@ bool AppRuntime::ClearDataStage(
         if (m_dataStage->nextStrategy && effect
             && m_dataStage->isEffectAttached) {
             const auto effectState =
-                m_dataStage->nextStrategy->GetRenderEffectState();
+                GetStrategyEffectState(m_dataStage->nextStrategy.get());
             if (effectState.stagedRevision != 0) {
                 isCleared = m_dataStage->nextStrategy
                     ->ClearRenderEffectStage(effectState.stagedRevision)

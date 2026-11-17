@@ -38,14 +38,12 @@ public:
             && m_isCandidate->load(std::memory_order_relaxed);
         try {
             return frames->QueueCompletion(
-                [callback = std::move(callback), isCandidate](RenderFrameOutcome outcome) {
-                    RenderInternal::FrameOutcome internal;
-                    internal.frameId = outcome.frameId;
-                    internal.isSucceeded = outcome.isSucceeded;
+                [callback = std::move(callback), isCandidate](
+                    RenderInternal::FrameOutcome outcome) {
                     // Candidate/back-buffer validation reports isPresented=false
                     // even when the window swapped this frame.
-                    internal.isPresented = !isCandidate && outcome.isPresented;
-                    callback(std::move(internal));
+                    if (isCandidate) outcome.isPresented = false;
+                    callback(std::move(outcome));
                 });
         }
         catch (...) {
@@ -64,31 +62,6 @@ private:
     std::atomic<bool> m_isRetired{ false };
 };
 
-RenderEffectStatus GetPublicStatus(
-    const RenderInternal::EffectStatus status) noexcept
-{
-    switch (status) {
-    case RenderInternal::EffectStatus::Idle: return RenderEffectStatus::Idle;
-    case RenderInternal::EffectStatus::Staged: return RenderEffectStatus::Staged;
-    case RenderInternal::EffectStatus::Ready: return RenderEffectStatus::Ready;
-    case RenderInternal::EffectStatus::Failed: return RenderEffectStatus::Failed;
-    case RenderInternal::EffectStatus::Committed: return RenderEffectStatus::Committed;
-    }
-    return RenderEffectStatus::Idle;
-}
-
-RenderEffectState ToPublicState(const RenderInternal::EffectState& internal)
-{
-    RenderEffectState state;
-    state.status = GetPublicStatus(internal.status);
-    state.failureReason = internal.failureReason;
-    state.stagedRevision = internal.stagedRevision;
-    state.activeRevision = internal.activeRevision;
-    state.message = internal.message;
-    state.renderedRevision = internal.renderedRevision;
-    state.isRenderPending = internal.isRenderPending;
-    return state;
-}
 } // namespace
 
 void BaseVisualStrategy::AttachProp(
@@ -118,31 +91,19 @@ bool BaseVisualStrategy::CreateRenderBinding()
         m_bindingUse == RenderBindingUse::Candidate);
     auto completion = std::make_shared<FrameLifetimeCompletionPort>(
         m_frameLifetime, isCandidate);
-    // Both the legacy public hook and the internal port consume the same
-    // adapter, so a legacy effect and a migrated effect observe one queue.
-    target.queueFrameCompletion =
-        [completion](std::function<void(RenderFrameOutcome)> callback) {
-            if (!callback) return false;
-            return completion->Queue(
-                [callback = std::move(callback)](
-                    RenderInternal::FrameOutcome outcome) {
-                    callback(RenderFrameOutcome{
-                        outcome.frameId, outcome.isSucceeded, outcome.isPresented });
-                });
-        };
     if (target.targetKind == RenderTargetKind::Unknown
         || !target.mapper || !target.shaderProperty) {
         completion->BeginRetire();
         return false;
     }
     std::shared_ptr<RenderEffectBinding> binding;
-    if (auto* internal = RenderInternal::GetEffectInternal(*effect)) {
-        binding = internal->BuildEffectBindingInternal(
-            target, m_bindingUse, completion);
+    auto* internal = RenderInternal::GetEffectInternal(*effect);
+    if (!internal) {
+        completion->BeginRetire();
+        return false;
     }
-    else {
-        binding = effect->BuildEffectBinding(target, m_bindingUse);
-    }
+    binding = internal->BuildEffectBindingInternal(
+        target, m_bindingUse, completion);
     if (!binding
         || !binding->SetRenderInput(m_renderInputStamp)
         || !binding->SetLocalToInput(target.localToInput)) {
@@ -300,20 +261,17 @@ RenderBindingUse BaseVisualStrategy::GetRenderEffectUse() const
     return m_bindingUse;
 }
 
-RenderEffectState
-BaseVisualStrategy::GetRenderEffectState() const
+RenderInternal::EffectState
+BaseVisualStrategy::GetEffectStateInternal() const
 {
     if (m_renderBinding) {
-        // D-05: migrated bindings expose the source-only EffectState; the
-        // public RenderEffectState stays a Phase 1 projection of that value.
         if (auto* provider =
                 RenderInternal::GetEffectStateProvider(*m_renderBinding)) {
-            return ToPublicState(provider->GetEffectStateInternal());
+            return provider->GetEffectStateInternal();
         }
-        return m_renderBinding->GetEffectState();
     }
-    RenderEffectState state;
-    state.status = RenderEffectStatus::Failed;
+    RenderInternal::EffectState state;
+    state.status = RenderInternal::EffectStatus::Failed;
     state.failureReason = RenderEffectFailure::Unsupported;
     state.message =
         "The current visual strategy has no render-effect binding.";

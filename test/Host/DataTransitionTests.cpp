@@ -11,6 +11,7 @@
 #include <vtkRenderWindow.h>
 #include "Data/DataManager.h"
 #include "Data/VtkDataBridge.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <vtkImageData.h>
 #include <iostream>
@@ -198,15 +199,17 @@ bool GetRealMeshTransitions()
 }
 
 // Generic Host test double: the product layer never includes a Crop type.
-class PickEffect final : public RenderEffect {
+class PickEffect final : public RenderEffect,
+    public RenderInternal::EffectInternal {
 public:
-    class Binding final : public RenderEffectBinding {
+    class Binding final : public RenderEffectBinding,
+        public RenderInternal::EffectStateProvider {
     public:
         RenderInputStamp input;RenderBindingUse use;
         explicit Binding(RenderInputStamp stamp,RenderBindingUse role):input(stamp),use(role){}
         RenderInputStamp GetInputStamp() const override {return input;}
         RenderBindingUse GetBindingUse() const override {return use;}
-        RenderEffectState GetEffectState() const override {return {};}
+        RenderInternal::EffectState GetEffectStateInternal() const override {return {};}
         bool SetBindingUse(RenderBindingUse role) override {use=role;return true;}
         bool SetEffectCommit(std::uint64_t) override {return true;}
         bool ClearEffectStage(std::uint64_t) override {return true;}
@@ -220,6 +223,11 @@ public:
     bool GetPointVisible(RenderInputStamp,const std::array<double,3>&) const override {return visible;}
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(const RenderEffectTarget& target,RenderBindingUse use) override {
         return fail?nullptr:std::make_shared<Binding>(target.inputStamp,use);
+    }
+    std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(
+        const RenderEffectTarget& target, RenderBindingUse use,
+        std::shared_ptr<RenderInternal::FrameCompletionPort>) override {
+        return BuildEffectBinding(target, use);
     }
 };
 

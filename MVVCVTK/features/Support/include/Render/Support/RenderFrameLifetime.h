@@ -1,5 +1,5 @@
 #pragma once
-#include "Render/Contracts/RenderEffect.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include <functional>
 #include <memory>
 
@@ -15,7 +15,8 @@ public:
     static bool PollAll();
     static bool GetHasPending(vtkRenderWindow* window);
     ~RenderFrameLifetime();
-    bool QueueCompletion(std::function<void(RenderFrameOutcome)> callback);
+    bool QueueCompletion(
+        std::function<void(RenderInternal::FrameOutcome)> callback);
 private:
     class Impl;
     explicit RenderFrameLifetime(std::unique_ptr<Impl> impl);

@@ -1,7 +1,7 @@
 #include "Render/CropShaderController.h"
 
 #include "Algorithms/CropAlgorithm.h"
-#include "Render/Internal/RenderEffectStateInternal.h"
+#include "Render/Internal/RenderInternal::EffectStateInternal.h"
 
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
@@ -275,7 +275,7 @@ public:
         CropCoordinatePrecision precision;
         CropBoundsDouble6Array bounds{};
     };
-    RenderEffectState GetState() const {
+    RenderInternal::EffectState GetState() const {
         auto state=m_state;state.renderedRevision=m_frameState->conflict?0:m_frameState->revision;
         state.isRenderPending=m_frameState->pending!=0;
         return state;
@@ -292,7 +292,7 @@ public:
     }
     CropCoordinatePrecision GetCoordinatePrecision() const {return m_frameState->conflict?CropCoordinatePrecision{}:m_frameState->precision;}
     CropPreviewPrecision GetPreviewPrecision(const std::vector<CropVectorDouble3Array>& points) const;
-    void SetFrameCompletionQueue(std::function<bool(std::function<void(RenderFrameOutcome)>)> queue){m_frameQueue=std::move(queue);}
+    void SetFrameCompletionPort(std::shared_ptr<RenderInternal::FrameCompletionPort> completion){m_completion=std::move(completion);}
     bool SetCropCommit(std::uint64_t revision);
     bool GetCropCommitReady(std::uint64_t revision) const;
     bool SetCropComplete(std::uint64_t revision);
@@ -310,7 +310,7 @@ private:
     void ClearDeferred(vtkOpenGLRenderWindow* context);
 
     std::shared_ptr<FrameState> m_frameState=std::make_shared<FrameState>();
-    std::function<bool(std::function<void(RenderFrameOutcome)>)> m_frameQueue;
+    std::shared_ptr<RenderInternal::FrameCompletionPort> m_completion;
     CropShaderPayload m_drawPayload;
     CoordinateFrame m_drawCoordinates;
     std::uint64_t m_precisionRevision=0;
@@ -322,7 +322,7 @@ private:
     bool m_drawValid=false,m_drawIsCurrent=false;
     bool m_drawFailed=false,m_drawCoordinatesIncomplete=false;
     RenderTargetKind m_targetKind;
-    RenderEffectState m_state;
+    RenderInternal::EffectState m_state;
     Resource m_previous;
     Resource m_active;
     Resource m_staged;
@@ -415,7 +415,7 @@ bool CropShaderController::Impl::SetCropParams(CropShaderPayload payload)
     // 新绑定或既有 Root 均无裁切谓词，不依赖空等值面永远不会触发的着色器事件。
     // Ready 只表示效果准备完成；已呈现节点仍只能由真实帧完成通知更新。
     m_state.status = m_staged.payload.nodeCount==0 && m_active.payload.nodeCount==0
-        ? RenderEffectStatus::Ready : RenderEffectStatus::Staged;
+        ? RenderInternal::EffectStatus::Ready : RenderInternal::EffectStatus::Staged;
     m_state.failureReason = RenderEffectFailure::None;
     m_state.stagedRevision = m_staged.payload.revision;
     m_state.message.clear();
@@ -432,7 +432,7 @@ bool CropShaderController::Impl::BuildTexture(vtkOpenGLRenderWindow* context)
     }
     if (!context
         || !vtkTextureObject::IsSupported(context, true, false, false)) {
-        m_state.status = RenderEffectStatus::Failed;
+        m_state.status = RenderInternal::EffectStatus::Failed;
         m_state.failureReason = RenderEffectFailure::ContextLost;
         m_state.message = "The render context cannot create float crop textures.";
         return false;
@@ -450,7 +450,7 @@ bool CropShaderController::Impl::BuildTexture(vtkOpenGLRenderWindow* context)
     const std::array<float,4> emptyTexel{};
     const std::size_t width = std::max(std::size_t{1},values.size() / 4);
     if (width > static_cast<std::size_t>(vtkTextureObject::GetMaximumTextureSize(context))) {
-        m_state.status = RenderEffectStatus::Failed;
+        m_state.status = RenderInternal::EffectStatus::Failed;
         m_state.failureReason = RenderEffectFailure::ResourceLimit;
         m_state.message = "The crop table exceeds the context texture-width limit.";
         return false;
@@ -468,7 +468,7 @@ bool CropShaderController::Impl::BuildTexture(vtkOpenGLRenderWindow* context)
     auto* uploadValues = const_cast<float*>(values.empty() ? emptyTexel.data() : values.data());
     if (!texture->Create1DFromRaw(
             static_cast<unsigned int>(width), 4, VTK_FLOAT, uploadValues)) {
-        m_state.status = RenderEffectStatus::Failed;
+        m_state.status = RenderInternal::EffectStatus::Failed;
         m_state.failureReason = RenderEffectFailure::TextureFailed;
         m_state.message = "The RGBA32F crop table upload failed.";
         return false;
@@ -497,14 +497,14 @@ bool CropShaderController::Impl::StartRender(vtkRenderer* renderer,bool isCurren
     if (!context) {
         if (m_staged.payload.revision != 0
             || m_active.payload.revision != 0) {
-            m_state.status = RenderEffectStatus::Failed;
+            m_state.status = RenderInternal::EffectStatus::Failed;
             m_state.failureReason = RenderEffectFailure::ContextLost;
             m_state.message = "No OpenGL render context is bound.";
         }
         return false;
     }
     if (m_context && m_context.GetPointer() != context) {
-        m_state.status = RenderEffectStatus::Failed;
+        m_state.status = RenderInternal::EffectStatus::Failed;
         m_state.failureReason = RenderEffectFailure::ContextLost;
         m_state.message = "A crop shader resource cannot migrate between OpenGL contexts.";
         return false;
@@ -537,7 +537,7 @@ bool CropShaderController::Impl::StartRender(vtkRenderer* renderer,bool isCurren
 
 bool CropShaderController::Impl::StopRender()
 {
-    if(m_drawIsCurrent&&m_frameQueue) {
+    if(m_drawIsCurrent) {
         const auto state=m_frameState;
         const std::weak_ptr<FrameState> weak=state;
         const auto revision=m_drawRevision,node=m_drawNode,generation=state->generation;
@@ -545,7 +545,7 @@ bool CropShaderController::Impl::StopRender()
         auto coordinates=m_drawCoordinates;
         coordinates.precision.isAvailable=coordinates.precision.isAvailable&&!m_drawCoordinatesIncomplete;
         bool queued=false;
-        try {queued=m_frameQueue([weak,revision,node,generation,payload,drawValid,coordinates](RenderFrameOutcome frame) {
+        if(m_completion) try {queued=m_completion->Queue([weak,revision,node,generation,payload,drawValid,coordinates](RenderInternal::FrameOutcome frame) {
             const auto state=weak.lock();if(!state)return;
             if(state->pending)--state->pending;
             if(state->generation!=generation||!frame.isPresented||frame.frameId<state->frameId)return;
@@ -580,10 +580,10 @@ bool CropShaderController::Impl::StopRender()
     m_isActive = false;
     if (m_staged.payload.revision != 0
         && m_staged.texture
-        && m_state.status == RenderEffectStatus::Staged
+        && m_state.status == RenderInternal::EffectStatus::Staged
         && !m_hasProgramSync
         && ++m_stageRenderCount >= 2) {
-        m_state.status = RenderEffectStatus::Failed;
+        m_state.status = RenderInternal::EffectStatus::Failed;
         m_state.failureReason = RenderEffectFailure::CompileFailed;
         m_state.message = "The crop shader did not produce an UpdateShaderEvent.";
     }
@@ -637,7 +637,7 @@ bool CropShaderController::Impl::SetProgram(vtkShaderProgram* program,bool isSha
     }
     if (!hasUniforms) {
         if(isShaderEvent)m_drawFailed=true;
-        m_state.status = RenderEffectStatus::Failed;
+        m_state.status = RenderInternal::EffectStatus::Failed;
         m_state.failureReason = RenderEffectFailure::CompileFailed;
         m_state.message = "The crop shader program is missing a required uniform.";
         return false;
@@ -659,7 +659,7 @@ bool CropShaderController::Impl::SetProgram(vtkShaderProgram* program,bool isSha
     }
     if(isShaderEvent&&m_staged.payload.revision&&m_active.payload.nodeCount
         &&!GetPrecisionValid(m_active.payload,coordinates))m_drawFailed=true;
-    if(m_staged.payload.revision&&!m_staged.texture&&m_state.status==RenderEffectStatus::Failed)return true;
+    if(m_staged.payload.revision&&!m_staged.texture&&m_state.status==RenderInternal::EffectStatus::Failed)return true;
     const auto& toValidate=m_staged.payload.revision?m_staged.payload:m_active.payload;
     if(toValidate.revision&&(coordinates.precision.isAvailable||isShaderEvent)) {
         bool covered=coordinates.precision.isAvailable&&m_precisionRevision==toValidate.revision&&m_provedBounds==coordinates.bounds;
@@ -669,7 +669,7 @@ bool CropShaderController::Impl::SetProgram(vtkShaderProgram* program,bool isSha
             m_precisionValid=GetPrecisionValid(toValidate,coordinates);
         }
         if(!m_precisionValid) {
-            m_state.status=RenderEffectStatus::Failed;m_state.failureReason=RenderEffectFailure::PrecisionNotMet;
+            m_state.status=RenderInternal::EffectStatus::Failed;m_state.failureReason=RenderEffectFailure::PrecisionNotMet;
             m_state.message="Crop preview cannot resolve this geometry within its coordinate arithmetic error bound.";
             if(!m_staged.payload.revision){m_drawValid=false;if(isShaderEvent)m_drawFailed=true;}
             return false;
@@ -678,8 +678,8 @@ bool CropShaderController::Impl::SetProgram(vtkShaderProgram* program,bool isSha
 
     if (m_staged.payload.revision != 0
         && m_staged.texture
-        && m_state.status == RenderEffectStatus::Staged) {
-        m_state.status = RenderEffectStatus::Ready;
+        && m_state.status == RenderInternal::EffectStatus::Staged) {
+        m_state.status = RenderInternal::EffectStatus::Ready;
         m_state.failureReason = RenderEffectFailure::None;
         m_state.message.clear();
     }
@@ -690,14 +690,14 @@ bool CropShaderController::Impl::SetCropCommit(const std::uint64_t revision)
 {
     if (revision == 0
         || revision != m_staged.payload.revision
-        || m_state.status != RenderEffectStatus::Ready) {
+        || m_state.status != RenderInternal::EffectStatus::Ready) {
         return false;
     }
     m_previous = std::move(m_active);
     m_active = std::move(m_staged);
     m_staged = {};
     m_commitRevision = revision;
-    m_state.status = RenderEffectStatus::Committed;
+    m_state.status = RenderInternal::EffectStatus::Committed;
     m_state.activeRevision = revision;
     m_state.stagedRevision = 0;
     return true;
@@ -738,8 +738,8 @@ bool CropShaderController::Impl::ClearCropCommit(
     m_previous = {};
     m_commitRevision = 0;
     m_state.status = m_active.payload.revision == 0
-        ? RenderEffectStatus::Idle
-        : RenderEffectStatus::Committed;
+        ? RenderInternal::EffectStatus::Idle
+        : RenderInternal::EffectStatus::Committed;
     m_state.failureReason = RenderEffectFailure::None;
     m_state.activeRevision = m_active.payload.revision;
     m_state.stagedRevision = 0;
@@ -756,8 +756,8 @@ bool CropShaderController::Impl::ClearCropStage(const std::uint64_t revision)
         m_staged = {};
         m_state.stagedRevision = 0;
         m_state.status = m_active.payload.revision == 0
-            ? RenderEffectStatus::Idle
-            : RenderEffectStatus::Committed;
+            ? RenderInternal::EffectStatus::Idle
+            : RenderInternal::EffectStatus::Committed;
         m_state.failureReason = RenderEffectFailure::None;
         m_state.message.clear();
     }
@@ -813,7 +813,7 @@ bool CropShaderController::SetCropParams(CropShaderPayload payload)
     return m_impl->SetCropParams(std::move(payload));
 }
 
-RenderEffectState CropShaderController::GetState() const { return m_impl->GetState(); }
+RenderInternal::EffectState CropShaderController::GetState() const { return m_impl->GetState(); }
 bool CropShaderController::SetCropCommit(const std::uint64_t revision) { return m_impl->SetCropCommit(revision); }
 bool CropShaderController::GetCropCommitReady(const std::uint64_t revision) const { return m_impl->GetCropCommitReady(revision); }
 bool CropShaderController::SetCropComplete(const std::uint64_t revision) { return m_impl->SetCropComplete(revision); }
@@ -821,37 +821,10 @@ bool CropShaderController::ClearCropCommit(const std::uint64_t revision) { retur
 bool CropShaderController::ClearCropStage(const std::uint64_t revision) { return m_impl->ClearCropStage(revision); }
 bool CropShaderController::ClearCropParams() { return m_impl->ClearCropParams(); }
 bool CropShaderController::SetLocalToInput(const std::array<double, 16>& matrix) { return m_impl->SetLocalToInput(matrix); }
-void CropShaderController::SetFrameCompletionQueue(std::function<bool(std::function<void(RenderFrameOutcome)>)> queue){m_impl->SetFrameCompletionQueue(std::move(queue));}
+void CropShaderController::SetFrameCompletionPort(std::shared_ptr<RenderInternal::FrameCompletionPort> completion){m_impl->SetFrameCompletionPort(std::move(completion));}
 CropNodeId CropShaderController::GetRenderedNode() const{return m_impl->GetRenderedNode();}
 bool CropShaderController::StartRender(vtkRenderer* renderer,bool isCurrent) { return m_impl->StartRender(renderer,isCurrent); }
 bool CropShaderController::StopRender() { return m_impl->StopRender(); }
-
-namespace {
-RenderInternal::EffectStatus GetInternalStatus(
-    const RenderEffectStatus status) noexcept
-{
-    switch (status) {
-    case RenderEffectStatus::Idle: return RenderInternal::EffectStatus::Idle;
-    case RenderEffectStatus::Staged: return RenderInternal::EffectStatus::Staged;
-    case RenderEffectStatus::Ready: return RenderInternal::EffectStatus::Ready;
-    case RenderEffectStatus::Failed: return RenderInternal::EffectStatus::Failed;
-    case RenderEffectStatus::Committed: return RenderInternal::EffectStatus::Committed;
-    }
-    return RenderInternal::EffectStatus::Idle;
-}
-
-RenderInternal::EffectState ToEffectStateInternal(const RenderEffectState& state)
-{
-    RenderInternal::EffectState result;
-    result.status = GetInternalStatus(state.status);
-    result.failureReason = state.failureReason;
-    result.message = state.message;
-    result.stagedRevision = state.stagedRevision;
-    result.activeRevision = state.activeRevision;
-    result.renderedRevision = state.renderedRevision;
-    result.isRenderPending = state.isRenderPending;
-    return result;
-}
 
 class CropEffectBinding final
     : public RenderEffectBinding
@@ -866,22 +839,11 @@ public:
         , m_bindingUse(bindingUse)
         , m_completion(std::move(completion))
     {
-        if (m_completion) {
-            m_controller.SetFrameCompletionQueue(
-                [completion = m_completion](
-                    std::function<void(RenderFrameOutcome)> callback) {
-                    if (!callback) return false;
-                    return completion->Queue(
-                        [callback = std::move(callback)](
-                            RenderInternal::FrameOutcome outcome) {
-                            callback(RenderFrameOutcome{ outcome.frameId,
-                                outcome.isSucceeded, outcome.isPresented });
-                        });
-                });
+        if (!m_completion) {
+            m_isTargetReady = false;
+            return;
         }
-        else {
-            m_controller.SetFrameCompletionQueue(target.queueFrameCompletion);
-        }
+        m_controller.SetFrameCompletionPort(m_completion);
         m_isTargetReady = m_controller.SetShaderTarget(
             target.mapper, target.shaderProperty);
         m_isTargetReady = m_isTargetReady
@@ -900,7 +862,7 @@ public:
 
     RenderInternal::EffectState GetEffectStateInternal() const override
     {
-        return ToEffectStateInternal(m_controller.GetState());
+        return m_controller.GetState();
     }
 
     bool SetCropParams(CropShaderPayload payload)
@@ -933,17 +895,12 @@ public:
         return m_bindingUse;
     }
 
-    RenderEffectState GetEffectState() const override
-    {
-        return m_controller.GetState();
-    }
-
     bool SetBindingUse(const RenderBindingUse bindingUse) override
     {
         if (m_bindingUse == bindingUse) {
             return true;
         }
-        if (m_controller.GetState().status == RenderEffectStatus::Staged) {
+        if (m_controller.GetState().status == RenderInternal::EffectStatus::Staged) {
             return false;
         }
         m_bindingUse = bindingUse;
@@ -1042,7 +999,7 @@ public:
         }
         const auto state = m_controller.GetState();
         if (m_replayRevision != 0
-            && state.status == RenderEffectStatus::Ready
+            && state.status == RenderInternal::EffectStatus::Ready
             && state.stagedRevision == m_replayRevision) {
             const auto revision = m_replayRevision;
             m_replayRevision = 0;
@@ -1064,7 +1021,7 @@ private:
 class CropShaderEffect::Impl final {
 public:
     bool SetCropParams(CropShaderPayload payload);
-    RenderEffectState GetState() const;
+    RenderInternal::EffectState GetState() const;
     bool StartCropCommit(std::uint64_t revision);
     bool GetCropCommitReady(std::uint64_t revision) const;
     bool SetCropCommit(std::uint64_t revision);
@@ -1100,7 +1057,7 @@ private:
     CropShaderPayload m_previous;
     CropShaderPayload m_active;
     CropShaderPayload m_staged;
-    RenderEffectState m_state;
+    RenderInternal::EffectState m_state;
     std::uint64_t m_commitRevision = 0;
 };
 
@@ -1181,7 +1138,7 @@ bool CropShaderEffect::Impl::SetCropParams(CropShaderPayload payload)
     m_staged = std::move(payload);
     m_stagedBindings.assign(
         stagedBindings.begin(), stagedBindings.end());
-    m_state.status = RenderEffectStatus::Staged;
+    m_state.status = RenderInternal::EffectStatus::Staged;
     m_state.failureReason = RenderEffectFailure::None;
     m_state.stagedRevision = m_staged.revision;
     m_state.message.clear();
@@ -1209,15 +1166,15 @@ bool CropShaderEffect::Impl::GetStageReplaced() const
             }));
 }
 
-RenderEffectState CropShaderEffect::Impl::GetState() const
+RenderInternal::EffectState CropShaderEffect::Impl::GetState() const
 {
     const auto currentBindings = GetCurrentBindings();
     auto state=m_state;state.renderedRevision=0;state.isRenderPending=false;bool first=true,mixed=false;
     if(currentBindings.empty()&&state.activeRevision)state.message="No current crop render binding.";
     for(const auto& binding:currentBindings) {
-        const auto value=binding->GetEffectState();state.isRenderPending=state.isRenderPending||value.isRenderPending;
+        const auto value=binding->GetEffectStateInternal();state.isRenderPending=state.isRenderPending||value.isRenderPending;
         if(state.message.empty())state.message=value.message;
-        if(value.status==RenderEffectStatus::Failed){state.status=value.status;state.failureReason=value.failureReason;state.message=value.message;}
+        if(value.status==RenderInternal::EffectStatus::Failed){state.status=value.status;state.failureReason=value.failureReason;state.message=value.message;}
         if(first){state.renderedRevision=value.renderedRevision;first=false;}
         else mixed=mixed||state.renderedRevision!=value.renderedRevision;
     }
@@ -1237,7 +1194,7 @@ RenderEffectState CropShaderEffect::Impl::GetState() const
                     binding) != currentBindings.end();
             });
     if (!isComplete) {
-        state.status = RenderEffectStatus::Failed;
+        state.status = RenderInternal::EffectStatus::Failed;
         state.failureReason = RenderEffectFailure::ContextLost;
         state.message =
             "A staged crop target was detached or replaced before commit.";
@@ -1246,17 +1203,17 @@ RenderEffectState CropShaderEffect::Impl::GetState() const
 
     bool isReady = true;
     for (const auto& binding : stagedBindings) {
-        const auto bindingState = binding->GetEffectState();
-        if (bindingState.status == RenderEffectStatus::Failed) {
+        const auto bindingState = binding->GetEffectStateInternal();
+        if (bindingState.status == RenderInternal::EffectStatus::Failed) {
             return bindingState;
         }
-        if (bindingState.status != RenderEffectStatus::Ready
+        if (bindingState.status != RenderInternal::EffectStatus::Ready
             || bindingState.stagedRevision != m_staged.revision) {
             isReady = false;
         }
     }
     if (isReady) {
-        state.status = RenderEffectStatus::Ready;
+        state.status = RenderInternal::EffectStatus::Ready;
     }
     return state;
 }
@@ -1285,8 +1242,8 @@ bool CropShaderEffect::Impl::StartCropCommit(
         return false;
     }
     for (const auto& binding : stagedBindings) {
-        const auto state = binding->GetEffectState();
-        if (state.status != RenderEffectStatus::Ready
+        const auto state = binding->GetEffectStateInternal();
+        if (state.status != RenderInternal::EffectStatus::Ready
             || state.stagedRevision != revision) {
             return false;
         }
@@ -1306,7 +1263,7 @@ bool CropShaderEffect::Impl::StartCropCommit(
             }
             m_staged = {};
             m_stagedBindings.clear();
-            m_state.status = RenderEffectStatus::Failed;
+            m_state.status = RenderInternal::EffectStatus::Failed;
             m_state.failureReason =
                 RenderEffectFailure::ContextLost;
             m_state.stagedRevision = 0;
@@ -1326,7 +1283,7 @@ bool CropShaderEffect::Impl::StartCropCommit(
         committedBindings.begin(),
         committedBindings.end());
     m_commitRevision = revision;
-    m_state.status = RenderEffectStatus::Committed;
+    m_state.status = RenderInternal::EffectStatus::Committed;
     m_state.failureReason = RenderEffectFailure::None;
     m_state.activeRevision = revision;
     m_state.stagedRevision = 0;
@@ -1426,8 +1383,8 @@ bool CropShaderEffect::Impl::ClearCropCommit(
     m_commitBindings.clear();
     m_commitRevision = 0;
     m_state.status = m_active.revision == 0
-        ? RenderEffectStatus::Idle
-        : RenderEffectStatus::Committed;
+        ? RenderInternal::EffectStatus::Idle
+        : RenderInternal::EffectStatus::Committed;
     m_state.failureReason = RenderEffectFailure::None;
     m_state.activeRevision = m_active.revision;
     m_state.stagedRevision = 0;
@@ -1446,8 +1403,8 @@ bool CropShaderEffect::Impl::ClearCropStage(
         m_staged = {};
         m_stagedBindings.clear();
         m_state.status = m_active.revision == 0
-            ? RenderEffectStatus::Idle
-            : RenderEffectStatus::Committed;
+            ? RenderInternal::EffectStatus::Idle
+            : RenderInternal::EffectStatus::Committed;
         m_state.failureReason = RenderEffectFailure::None;
         m_state.stagedRevision = 0;
         m_state.message.clear();
@@ -1511,7 +1468,7 @@ void CropShaderEffect::Impl::SetSourcePreviewComplete(std::uint64_t revision) no
 {
     if(!revision || revision!=m_sourcePreview.revision)std::terminate();
     m_active=std::move(m_sourcePreview);m_sourcePreview={};
-    m_state.status=RenderEffectStatus::Committed;m_state.failureReason=RenderEffectFailure::None;
+    m_state.status=RenderInternal::EffectStatus::Committed;m_state.failureReason=RenderEffectFailure::None;
     m_state.activeRevision=revision;m_state.stagedRevision=0;m_state.message.clear();
 }
 
@@ -1536,7 +1493,7 @@ bool CropShaderEffect::SetCropParams(CropShaderPayload payload)
     return m_impl->SetCropParams(std::move(payload));
 }
 
-RenderEffectState CropShaderEffect::GetState() const
+RenderInternal::EffectState CropShaderEffect::GetState() const
 {
     return m_impl->GetState();
 }

@@ -273,21 +273,6 @@ struct CropPreviewPrecision final {
     std::size_t keptCount=0,removedCount=0,boundaryBandCount=0,precisionNotMetCount=0;
 };
 
-struct CropViewPreviewState final {
-    std::string viewId;
-    // B2 Phase 1 deprecated; removal in B4.
-    CropNodeId requestedHead=0;
-    // B2 Phase 1 deprecated; removal in B4.
-    CropNodeId appliedHead=0;
-    // B2 Phase 1 deprecated; removal in B4.
-    CropNodeId renderedHead=0;
-    // B2 Phase 1 deprecated; removal in B4.
-    RenderEffectState effect;
-    CropCoordinatePrecision precision;
-    // B2 Phase 1 deprecated; removal in B4.
-    bool isRenderPending=false;
-};
-
 struct CropHistorySnapshot final {
     CropDocumentId documentId = 0;
     CropNodeId rootNodeId = 0;

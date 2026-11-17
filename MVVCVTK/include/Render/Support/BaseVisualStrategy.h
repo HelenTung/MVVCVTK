@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Render/Contracts/VisualStrategy.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <vtkImageResample.h>
 #include <vtkProp.h>
@@ -15,7 +16,8 @@ class RenderFrameLifetime;
 namespace RenderInternal { class FrameCompletionPort; }
 
 // Host 内部主体策略基类；Feature overlay 不继承或接触该完整渲染契约。
-class BaseVisualStrategy : public AbstractVisualStrategy {
+class BaseVisualStrategy : public AbstractVisualStrategy,
+    public RenderInternal::EffectStateProvider {
 protected:
     std::vector<vtkSmartPointer<vtkProp>> m_managedProps;
     std::weak_ptr<RenderEffect> m_renderEffect;
@@ -61,7 +63,7 @@ public:
     RenderInputStamp GetRenderInputStamp() const override;
     bool SetRenderEffectUse(RenderBindingUse bindingUse) override;
     RenderBindingUse GetRenderEffectUse() const override;
-    RenderEffectState GetRenderEffectState() const override;
+    RenderInternal::EffectState GetEffectStateInternal() const override;
     bool SetRenderEffectCommit(std::uint64_t revision) override;
     bool ClearRenderEffectStage(std::uint64_t revision) override;
     void AttachRenderer(

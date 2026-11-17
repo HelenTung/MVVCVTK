@@ -24,7 +24,7 @@ public:
 
     bool SetShaderTarget(vtkObject* mapper, vtkShaderProperty* shaderProperty);
     bool SetCropParams(CropShaderPayload payload);
-    RenderEffectState GetState() const;
+    RenderInternal::EffectState GetState() const;
     bool SetCropCommit(std::uint64_t revision);
     bool GetCropCommitReady(std::uint64_t revision) const;
     bool SetCropComplete(std::uint64_t revision);
@@ -33,7 +33,8 @@ public:
     bool ClearCropParams();
     bool SetLocalToInput(
         const std::array<double, 16>& localToInput);
-    void SetFrameCompletionQueue(std::function<bool(std::function<void(RenderFrameOutcome)>)> queue);
+    void SetFrameCompletionPort(
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion);
     CropNodeId GetRenderedNode() const;
     CropCoordinatePrecision GetCoordinatePrecision() const;
     CropPreviewPrecision GetPreviewPrecision(const std::vector<CropVectorDouble3Array>& points) const;
@@ -60,7 +61,7 @@ public:
     CropShaderEffect& operator=(const CropShaderEffect&) = delete;
 
     bool SetCropParams(CropShaderPayload payload);
-    RenderEffectState GetState() const;
+    RenderInternal::EffectState GetState() const;
     bool StartCropCommit(std::uint64_t revision);
     bool GetCropCommitReady(std::uint64_t revision) const;
     bool SetCropCommit(std::uint64_t revision);

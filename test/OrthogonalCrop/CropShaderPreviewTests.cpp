@@ -1,5 +1,18 @@
 // 测试用途：验证裁剪着色器、纹理能力、预览生命周期、坐标变换及像素事务。
 #include "PlanarTestSuites.h"
+#include "RenderEffectTestAccess.h"
+
+class TestFrameCompletionPort final
+    : public RenderInternal::FrameCompletionPort {
+public:
+    std::function<bool(std::function<void(RenderInternal::FrameOutcome)>)> queue;
+    bool isRetired = false;
+    bool Queue(std::function<void(RenderInternal::FrameOutcome)> callback) override
+    {
+        return queue ? queue(std::move(callback)) : false;
+    }
+    void BeginRetire() noexcept override { isRetired = true; }
+};
 #include "Algorithms/CropAlgorithm.h"
 #include "Render/CropShaderController.h"
 #include "Render/Strategies/IsoSurfaceStrategy.h"
@@ -271,7 +284,7 @@ bool StartCachedProgramZeroCase()
     renderWindow->Render();
     isPassed = controller.StopRender() && isPassed;
     isPassed = SetExpect(
-        controller.GetState().status == RenderEffectStatus::Ready
+        controller.GetState().status == RenderInternal::EffectStatus::Ready
             && controller.SetCropCommit(activePayload.revision)
             && controller.SetCropComplete(activePayload.revision),
         "The cached-program regression should commit its active crop.")
@@ -309,7 +322,7 @@ bool StartCachedProgramZeroCase()
         controller.SetCropParams(zeroPayload)
             && controller.StartRender(renderer)
             && controller.StopRender()
-            && controller.GetState().status == RenderEffectStatus::Ready
+            && controller.GetState().status == RenderInternal::EffectStatus::Ready
             && controller.SetCropCommit(zeroPayload.revision)
             && controller.SetCropComplete(zeroPayload.revision),
         "The shared crop table should commit nodeCount=0 without recompiling.")
@@ -336,13 +349,15 @@ bool StartCachedProgramZeroCase()
         && isPassed;
     isPassed = controller.StopRender() && isPassed;
 
-    std::vector<std::function<void(RenderFrameOutcome)>> frameCallbacks;
+    std::vector<std::function<void(RenderInternal::FrameOutcome)>> frameCallbacks;
     int queueFailure=0;
-    controller.SetFrameCompletionQueue([&](auto callback) {
+    auto completion=std::make_shared<TestFrameCompletionPort>();
+    completion->queue=[&](std::function<void(RenderInternal::FrameOutcome)> callback) {
         if(queueFailure==2)throw std::runtime_error("injected frame queue failure");
         if(queueFailure==1)return false;
         frameCallbacks.push_back(std::move(callback));return true;
-    });
+    };
+    controller.SetFrameCompletionPort(completion);
     const auto draw=[&] {return controller.StartRender(renderer)&&(renderWindow->Render(),controller.StopRender());};
     const auto finish=[&](std::uint64_t frame) {auto callbacks=std::move(frameCallbacks);frameCallbacks.clear();for(auto& callback:callbacks)callback({frame,true,true});};
     for(int failure=1;failure<=2;++failure) {
@@ -447,17 +462,17 @@ bool StartStrategyCase(
         && isPassed;
     renderWindow->Render();
     auto staged = effect->GetState();
-    if (staged.status == RenderEffectStatus::Staged) {
+    if (staged.status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
         staged = effect->GetState();
     }
-    if (staged.status != RenderEffectStatus::Ready) {
+    if (staged.status != RenderInternal::EffectStatus::Ready) {
         std::cerr << strategyName << " state=" << static_cast<int>(staged.status)
                   << " reason=" << static_cast<int>(staged.failureReason)
                   << " message=" << staged.message << '\n';
     }
     isPassed = SetExpect(
-        staged.status == RenderEffectStatus::Ready
+        staged.status == RenderInternal::EffectStatus::Ready
             && staged.stagedRevision == payload.revision,
         strategyName) && isPassed;
     isPassed = SetExpect(
@@ -466,7 +481,7 @@ bool StartStrategyCase(
     renderWindow->Render();
     const auto committed = effect->GetState();
     isPassed = SetExpect(
-        committed.status == RenderEffectStatus::Committed
+        committed.status == RenderInternal::EffectStatus::Committed
             && committed.activeRevision == payload.revision
             && glGetError() == GL_NO_ERROR,
         strategyName) && isPassed;
@@ -484,7 +499,7 @@ bool StartStrategyCase(
         const bool isPreviewCommitted =
             volumeMapper
             && previewState.status
-                == RenderEffectStatus::Committed
+                == RenderInternal::EffectStatus::Committed
             && previewState.activeRevision
                 == payload.revision;
         renderWindow->SetDesiredUpdateRate(
@@ -495,7 +510,7 @@ bool StartStrategyCase(
             isPreviewCommitted
                 && volumeMapper
                 && stillState.status
-                    == RenderEffectStatus::Committed
+                    == RenderInternal::EffectStatus::Committed
                 && stillState.activeRevision
                     == payload.revision,
             "Volume preview must preserve the committed crop effect.")
@@ -596,9 +611,9 @@ bool StartEffectLifeCase()
     isPassed = SetExpect(
         !rollbackEffect->SetCropParams(rejectedPayload)
             && rollbackEffect->GetState().status
-                == RenderEffectStatus::Idle
-            && firstStrategy->GetRenderEffectState().status
-                == RenderEffectStatus::Idle,
+                == RenderInternal::EffectStatus::Idle
+            && GetInternalEffectState(firstStrategy).status
+                == RenderInternal::EffectStatus::Idle,
         "A mismatched Current target should roll back every accepted stage.")
         && isPassed;
     isPassed = secondStrategy->SetRenderInputStamp(
@@ -609,7 +624,7 @@ bool StartEffectLifeCase()
     secondStrategy->DetachRenderer(secondRenderer);
     const auto detachedState = rollbackEffect->GetState();
     isPassed = SetExpect(
-        detachedState.status == RenderEffectStatus::Failed
+        detachedState.status == RenderInternal::EffectStatus::Failed
             && detachedState.failureReason
                 == RenderEffectFailure::ContextLost
             && !rollbackEffect->SetCropCommit(
@@ -659,25 +674,25 @@ bool StartEffectLifeCase()
     candidateRenderer->ResetCamera();
     for (int renderCount = 0; renderCount < 2; ++renderCount) {
         candidateWindow->Render();
-        if (candidate->GetRenderEffectState().status
-            == RenderEffectStatus::Committed) {
+        if (GetInternalEffectState(candidate).status
+            == RenderInternal::EffectStatus::Committed) {
             break;
         }
     }
     isPassed = SetExpect(
-        candidate->GetRenderEffectState().status
-                == RenderEffectStatus::Committed
-            && candidate->GetRenderEffectState().activeRevision == 10,
+        GetInternalEffectState(candidate).status
+                == RenderInternal::EffectStatus::Committed
+            && GetInternalEffectState(candidate).activeRevision == 10,
         "A Candidate binding should replay only the committed revision.")
         && isPassed;
 
-    const auto candidateState = candidate->GetRenderEffectState();
+    const auto candidateState = GetInternalEffectState(candidate);
     const auto currentPayload = BuildPayload({ keep }, 1, 11);
     isPassed = SetExpect(
         effect->SetCropParams(currentPayload)
-            && candidate->GetRenderEffectState().status
+            && GetInternalEffectState(candidate).status
                 == candidateState.status
-            && candidate->GetRenderEffectState().activeRevision
+            && GetInternalEffectState(candidate).activeRevision
                 == candidateState.activeRevision,
         "A Candidate binding must not receive an in-flight Current stage.")
         && isPassed;
@@ -686,7 +701,7 @@ bool StartEffectLifeCase()
 
     candidate->DetachRenderer(candidateRenderer);
     isPassed = candidate->DetachRenderEffect(effect.get())
-        && candidate->GetRenderEffectState().failureReason
+        && GetInternalEffectState(candidate).failureReason
             == RenderEffectFailure::Unsupported
         && isPassed;
     candidateWindow->Finalize();
@@ -701,15 +716,15 @@ bool StartEffectLifeCase()
     replacementRenderer->ResetCamera();
     for (int renderCount = 0; renderCount < 2; ++renderCount) {
         replacementWindow->Render();
-        if (current->GetRenderEffectState().status
-            == RenderEffectStatus::Committed) {
+        if (GetInternalEffectState(current).status
+            == RenderInternal::EffectStatus::Committed) {
             break;
         }
     }
     isPassed = SetExpect(
-        current->GetRenderEffectState().status
-                == RenderEffectStatus::Committed
-            && current->GetRenderEffectState().activeRevision == 10,
+        GetInternalEffectState(current).status
+                == RenderInternal::EffectStatus::Committed
+            && GetInternalEffectState(current).activeRevision == 10,
         "Renderer replacement should build a fresh binding and replay committed state.")
         && isPassed;
     current->DetachRenderer(replacementRenderer);
@@ -790,17 +805,17 @@ bool StartEffectAtomicCase()
         firstWindow->Render();
         secondWindow->Render();
         if (firstEffect->GetState().status
-                == RenderEffectStatus::Ready
+                == RenderInternal::EffectStatus::Ready
             && secondEffect->GetState().status
-                == RenderEffectStatus::Ready) {
+                == RenderInternal::EffectStatus::Ready) {
             break;
         }
     }
     isPassed = SetExpect(
         firstEffect->GetState().status
-                == RenderEffectStatus::Ready
+                == RenderInternal::EffectStatus::Ready
             && secondEffect->GetState().status
-                == RenderEffectStatus::Ready,
+                == RenderInternal::EffectStatus::Ready,
         "Two independent crop effects should stage the same revision before atomic commit.")
         && isPassed;
 
@@ -817,11 +832,11 @@ bool StartEffectAtomicCase()
     const auto firstState = firstEffect->GetState();
     const auto secondState = secondEffect->GetState();
     isPassed = SetExpect(
-        firstState.status == RenderEffectStatus::Committed
+        firstState.status == RenderInternal::EffectStatus::Committed
             && firstState.activeRevision == 40
             && firstState.stagedRevision == 0
             && secondState.status
-                == RenderEffectStatus::Committed
+                == RenderInternal::EffectStatus::Committed
             && secondState.activeRevision == 40
             && secondState.stagedRevision == 0,
         "Cross-effect rollback should preserve the previous complete revision on every target.")
@@ -867,11 +882,11 @@ bool SetCropCommitted(
     }
     for (int renderCount = 0; renderCount < 2; ++renderCount) {
         renderWindow->Render();
-        if (effect->GetState().status != RenderEffectStatus::Staged) {
+        if (effect->GetState().status != RenderInternal::EffectStatus::Staged) {
             break;
         }
     }
-    return effect->GetState().status == RenderEffectStatus::Ready
+    return effect->GetState().status == RenderInternal::EffectStatus::Ready
         && effect->SetCropCommit(payload.revision);
 }
 
@@ -986,14 +1001,14 @@ bool SetViewsCommitted(
         for (int renderCount = 0; renderCount < 2; ++renderCount) {
             view.m_renderWindow->Render();
             if (effect->GetState().status
-                != RenderEffectStatus::Staged) {
+                != RenderInternal::EffectStatus::Staged) {
                 break;
             }
         }
     }
     const auto readyState = effect->GetState();
     const bool isReady =
-        readyState.status == RenderEffectStatus::Ready
+        readyState.status == RenderInternal::EffectStatus::Ready
         && readyState.stagedRevision == payload.revision;
     if (!isReady) {
         (void)effect->ClearCropStage(payload.revision);
@@ -1005,8 +1020,8 @@ bool SetViewsCommitted(
     }
     for (const auto& view : views) {
         view.m_renderWindow->Render();
-        const auto state = view.m_strategy->GetRenderEffectState();
-        if (state.status != RenderEffectStatus::Committed
+        const auto state = GetInternalEffectState(view.m_strategy);
+        if (state.status != RenderInternal::EffectStatus::Committed
             || state.activeRevision != payload.revision) {
             return false;
         }
@@ -1490,7 +1505,7 @@ bool StartPixelTransactionCase()
     isPassed = effect->SetCropParams(
         BuildPayload({ keep }, 1, 1)) && isPassed;
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = effect->SetCropCommit(1) && isPassed;
@@ -1504,7 +1519,7 @@ bool StartPixelTransactionCase()
         BuildPayload({ remove }, 1, 2)) && isPassed;
     renderWindow->Render();
     const auto stagedPixel = GetCenterPixel(renderWindow);
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = SetExpect(
@@ -1519,7 +1534,7 @@ bool StartPixelTransactionCase()
     isPassed = effect->SetCropParams(
         BuildPayload({ remove }, 0, 3)) && isPassed;
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = effect->SetCropCommit(3) && isPassed;
@@ -1560,11 +1575,11 @@ bool StartLargeTableCase()
     isPassed = effect->SetCropParams(
         BuildPayload(operations, operations.size(), 1)) && isPassed;
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = SetExpect(
-        effect->GetState().status == RenderEffectStatus::Ready
+        effect->GetState().status == RenderInternal::EffectStatus::Ready
             && effect->SetCropCommit(1),
         "A 513-item crop table should realize and commit without shader unrolling.") && isPassed;
     for (int frame = 0; frame < 100; ++frame) {
@@ -1626,11 +1641,11 @@ bool GetPointGridMatched(
         return false;
     }
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     const auto readyState = effect->GetState();
-    if (readyState.status != RenderEffectStatus::Ready
+    if (readyState.status != RenderInternal::EffectStatus::Ready
         || !effect->SetCropCommit(revision)) {
         std::cerr << "Point-grid realization failed revision=" << revision
                   << " status=" << static_cast<int>(readyState.status)
