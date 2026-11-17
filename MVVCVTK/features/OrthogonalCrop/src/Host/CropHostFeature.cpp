@@ -2322,7 +2322,9 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         const InteractionInternal::ActionTriggerDisposition disposition,
         const bool isBoundary) {
         const auto f=weak.lock();if(!f)return;
-        auto* port=FeatureInternal::GetHostTriggerDispositionPort(*f->m_impl->m_context.host);
+        auto* port=f->m_impl->m_context.host
+            ?FeatureInternal::GetHostTriggerDispositionPort(*f->m_impl->m_context.host)
+            :nullptr;
         const auto delivery=port
             ?port->SetTriggerDisposition(context,disposition)
             :InteractionInternal::TriggerDispositionDelivery::NoPort;
