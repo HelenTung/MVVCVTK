@@ -2318,13 +2318,25 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             if(view&&view->view.id==values.front().viewId)d->m_bridge->SetInputBindings(values);
         }
     };
-    const auto trigger=[weak](std::string_view id,const ActionContext& context)->ActionTriggerResult {
+    const auto writeDisposition=[weak](const ActionContext& context,
+        const InteractionInternal::ActionTriggerDisposition disposition,
+        const bool isBoundary) {
+        const auto f=weak.lock();if(!f)return;
+        auto* port=FeatureInternal::GetHostTriggerDispositionPort(*f->m_impl->m_context.host);
+        const auto delivery=port
+            ?port->SetTriggerDisposition(context,disposition)
+            :InteractionInternal::TriggerDispositionDelivery::NoPort;
+        if(isBoundary&&delivery!=InteractionInternal::TriggerDispositionDelivery::Delivered)
+            throw InteractionInternal::TriggerDispositionDeliveryFailure{delivery};
+    };
+    const auto trigger=[weak,writeDisposition](std::string_view id,const ActionContext& context,
+        const bool isBoundary)->ActionTriggerResult {
         const auto f=weak.lock();if(!f)return {};
         const auto matches=[&](const std::shared_ptr<Document>& candidate){return candidate&&candidate->m_activeTarget&&candidate->m_bridge&&candidate->m_bridge->GetCropActive()
             &&std::find(candidate->m_activeViewIds.begin(),candidate->m_activeViewIds.end(),context.viewId)!=candidate->m_activeViewIds.end();};
         std::shared_ptr<Document> d;
         if(matches(f->m_impl->m_current))d=f->m_impl->m_current;
-        else for(const auto& candidate:f->m_impl->m_documents)if(matches(candidate)){if(d)return {ActionTriggerStatus::Invalid,0};d=candidate;}
+        else for(const auto& candidate:f->m_impl->m_documents)if(matches(candidate)){if(d){writeDisposition(context,InteractionInternal::ActionTriggerDisposition::Invalid,isBoundary);return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);}d=candidate;}
         if(!d)return {};
         CropHostRequest request;
         if(id=="interaction.confirm"){request.action=CropHostAction::BuildResult;request.target=d->m_activeTarget;}
@@ -2333,9 +2345,15 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         else if(id=="interaction.cancel")request.action=CropHostAction::Exit;else return {};
         const bool ok=d->SendRequest(std::move(request),{});
         if(ok&&id=="interaction.cancel")(void)f->m_impl->m_context.host->SetInputOwner(kFeatureId,false,d->m_activeViewIds);
-        return {ok?(id=="interaction.confirm"?ActionTriggerStatus::Accepted:ActionTriggerStatus::Completed):ActionTriggerStatus::Failed,0};
+        if(!ok) {
+            writeDisposition(context,InteractionInternal::ActionTriggerDisposition::Failed,isBoundary);
+            return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+        }
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            id=="interaction.confirm"?std::nullopt
+                :std::optional<ActionFinalStatus>(ActionFinalStatus::Completed),0);
     };
-    binding.onTrigger=trigger;
+    binding.onTrigger=[trigger](std::string_view id,const ActionContext& context){return trigger(id,context,true);};
     binding.getIsCaptureActive=[weak](std::string_view){const auto f=weak.lock();const auto d=f?f->m_impl->m_inputDocument.lock():nullptr;return d&&d->m_bridge&&d->m_bridge->GetInputGestureActive();};
     binding.onAction=[weak,trigger](std::string_view id,const InteractionEvent& event,const std::optional<HostSemanticTarget>&){
         const auto f=weak.lock();if(!f)return InteractionResult{};
@@ -2346,8 +2364,10 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             return d&&d->m_bridge?d->m_bridge->SendWidgetInput(event):InteractionResult{true,true,true};
         }
         if(event.eventKind==InteractionEventKind::Cancel){if(const auto d=f->m_impl->m_inputDocument.lock())if(d->m_bridge)return d->m_bridge->SendWidgetInput(event);return InteractionResult{};}
-        ActionContext c;c.viewId=event.viewId;c.area=event.area;const auto result=trigger(id,c);
-        return InteractionResult{true,true,result.status==ActionTriggerStatus::Completed||result.status==ActionTriggerStatus::Accepted,result.status==ActionTriggerStatus::Failed?InteractionFailureReason::StateRejected:InteractionFailureReason::None};
+        ActionContext c;c.viewId=event.viewId;c.area=event.area;const auto result=trigger(id,c,false);
+        const bool success=result.GetAdmission()==ActionAdmissionStatus::Accepted
+            &&(!result.GetFinalStatus()||*result.GetFinalStatus()==ActionFinalStatus::Completed);
+        return InteractionResult{true,true,success,success?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
     };
     if(!context.host->AttachInput(std::move(binding))){(void)m_current->DetachHost();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;return false;}
     return true;

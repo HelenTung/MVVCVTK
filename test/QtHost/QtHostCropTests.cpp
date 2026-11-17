@@ -197,7 +197,7 @@ private:
     std::vector<FeatureSceneDelta> m_sceneDeltas;
 };
 
-class DocumentControlGate final : public FeatureHostControl, public FeatureInternal::HostDataTransitionPort {
+class DocumentControlGate final : public FeatureHostControl, public FeatureInternal::HostDataTransitionPort, public FeatureInternal::HostTriggerDispositionPort {
 public:
     explicit DocumentControlGate(std::shared_ptr<FeatureHostControl> value):next(std::move(value)){}
     int activeFailures=0;bool rejectTransition=false;
@@ -222,6 +222,14 @@ public:
     HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {
         auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
         return port?port->StopDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+        const ActionContext& context,
+        const InteractionInternal::ActionTriggerDisposition disposition) override
+    {
+        auto* port=FeatureInternal::GetHostTriggerDispositionPort(*next);
+        return port?port->SetTriggerDisposition(context,disposition)
+            :InteractionInternal::TriggerDispositionDelivery::NoPort;
     }
 private:
     std::shared_ptr<FeatureHostControl> next;

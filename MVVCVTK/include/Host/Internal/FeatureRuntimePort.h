@@ -3,6 +3,7 @@
 #include "Host/HostFeature.h"
 #include "Host/Internal/FeatureDataTransition.h"
 #include "Host/Internal/FeatureOperationState.h"
+#include "Interaction/Internal/InteractionRoutingTypes.h"
 
 #include <atomic>
 #include <cstddef>
@@ -39,6 +40,16 @@ public:
 };
 
 HostDataTransitionPort* GetHostDataTransitionPort(FeatureHostControl& host);
+
+class HostTriggerDispositionPort {
+public:
+    virtual ~HostTriggerDispositionPort() = default;
+    virtual InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+        const ActionContext&,
+        InteractionInternal::ActionTriggerDisposition) = 0;
+};
+
+HostTriggerDispositionPort* GetHostTriggerDispositionPort(FeatureHostControl& host);
 
 class OperationStateProvider {
 public:

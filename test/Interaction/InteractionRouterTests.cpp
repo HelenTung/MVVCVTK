@@ -883,7 +883,7 @@ void StartNativeWidgetCase(int& failureCount)
     InteractionActionInfo action;action.actionId="test.widget.edit";action.ownerId=binding.featureId;
     action.bindings.push_back({"test.widget.drag",{InputTriggerKind::Drag,InputMouseButton::Primary},true,{},"widget:test",{InputTriggerKind::Drag}});binding.actions.push_back(action);
     InteractionActionInfo cancelTool;cancelTool.actionId="interaction.cancel";cancelTool.ownerId=binding.featureId;cancelTool.isCurrentToolCommand=true;cancelTool.isTriggerable=true;
-    binding.actions.push_back(cancelTool);binding.onTrigger=[&](std::string_view,const ActionContext&){++toolCancels;return ActionTriggerResult{ActionTriggerStatus::Completed,0};};
+    binding.actions.push_back(cancelTool);binding.onTrigger=[&](std::string_view,const ActionContext&){++toolCancels;return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
     binding.getIsActionAvailable=[&](std::string_view id,const InteractionEvent& e){return id!="test.widget.edit"||representation->ComputeInteractionState(e.x,e.y)!=vtkBoxRepresentation::Outside;};
     binding.getIsCaptureActive=[&](std::string_view){return input.active;};
     binding.onBindingsChanged=[&](const std::vector<EffectiveBinding>& values){if(!input.active)FeatureSupport::SetWidgetBindings(widget,values,{{"test.widget.drag",vtkWidgetEvent::Translate}});};
@@ -896,7 +896,7 @@ void StartNativeWidgetCase(int& failureCount)
     context->GetRenderWindow()->SetOffScreenRendering(1);context->GetRenderWindow()->Render();
     int exports=0;ApplicationAction reset;reset.info.actionId="application.resetProbe";reset.info.ownerId="application";
     reset.info.bindings.push_back({"application.resetProbe.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,7,'R'}});
-    reset.execute=[&](const ActionContext&){++exports;return ActionTriggerResult{ActionTriggerStatus::Completed,0};};
+    reset.execute=[&](const ActionContext&){++exports;return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
     SetExpect(controller->RegisterAction(std::move(reset)),"字符动作登记失败",failureCount);
     ApplicationAction firstUnavailable;firstUnavailable.info.actionId="application.route.first";firstUnavailable.info.ownerId="application";
     firstUnavailable.info.bindings.push_back({"application.route.first.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'K'},true,{},"editing",{InputTriggerKind::KeyPress}});
@@ -959,11 +959,11 @@ void StartNativeWidgetCase(int& failureCount)
         && !context->GetIsInputIdle() && toolCancels==0,
         "按钮取消清理仍失败时必须返回 Accepted+Failed 且不退出当前工具",failureCount);
     input.failCleanup=false;ActionContext cancelContext;cancelContext.viewId="native";
-    SetExpect(controller->Trigger("interaction.cancel",cancelContext).status==ActionTriggerStatus::Completed&&context->GetIsInputIdle()&&toolCancels==0,"按钮取消须优先重试捕获，不继续退出编辑工具",failureCount);
-    SetExpect(controller->Trigger("interaction.cancel",cancelContext).status==ActionTriggerStatus::Completed&&toolCancels==1,"无捕获后按钮取消才交给当前工具",failureCount);
+    SetExpect(controller->Trigger("interaction.cancel",cancelContext).GetFinalStatus()==ActionFinalStatus::Completed&&context->GetIsInputIdle()&&toolCancels==0,"按钮取消须优先重试捕获，不继续退出编辑工具",failureCount);
+    SetExpect(controller->Trigger("interaction.cancel",cancelContext).GetFinalStatus()==ActionFinalStatus::Completed&&toolCancels==1,"无捕获后按钮取消才交给当前工具",failureCount);
     ApplicationAction collision;collision.info.actionId="application.widgetCollision";collision.info.ownerId="application";
     collision.info.bindings.push_back({"application.widgetCollision.press",{InputTriggerKind::PointerPress,InputMouseButton::Primary},true,{},"widget:test",{InputTriggerKind::PointerPress}});
-    collision.execute=[](const ActionContext&){return ActionTriggerResult{ActionTriggerStatus::Completed,0};};
+    collision.execute=[](const ActionContext&){return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
     SetExpect(controller->RegisterAction(std::move(collision)),"动态应用动作应登记并诊断冲突",failureCount);
     event.kind=HostInputKind::PrimaryPress;(void)registry.SendInput(event);
     SetExpect(!input.active,"动态冲突必须同时停用原生 widget translator",failureCount);

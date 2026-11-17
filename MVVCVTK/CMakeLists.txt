@@ -704,6 +704,7 @@ BuildSourceHeaders(
     include/Host/Internal/FeatureViewLeaseAccess.h
     include/Host/Internal/FeatureRuntimePort.h
     include/Host/Internal/PartCaptureGuard.h
+    include/Interaction/Internal/InteractionRoutingTypes.h
     include/Render/Internal/RenderEffectStateInternal.h
 )
 GetSdkHeaderPaths(

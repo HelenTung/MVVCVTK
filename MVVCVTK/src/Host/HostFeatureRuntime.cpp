@@ -244,6 +244,16 @@ public:
         std::vector<EffectiveBinding> GetInputBindings(const std::string& id) const {
             const auto ports=GetOwnerPorts();return ports.input?ports.input->GetInputBindings(id):std::vector<EffectiveBinding>{};
         }
+        InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+            const ActionContext& context,
+            const InteractionInternal::ActionTriggerDisposition disposition)
+        {
+            const auto ports=GetOwnerPorts();
+            auto* port=dynamic_cast<FeatureInternal::HostTriggerDispositionPort*>(ports.input);
+            return port?port->SetTriggerDisposition(context,disposition)
+                :(ports.input?InteractionInternal::TriggerDispositionDelivery::ForwardFailed
+                            :InteractionInternal::TriggerDispositionDelivery::NoPort);
+        }
         bool DetachInput(
             const std::string_view featureId)
         {
@@ -676,7 +686,8 @@ public:
     class FeatureHostControlPort final
         : public FeatureHostControl
         , public FeatureModelTransformPort
-        , public FeatureInternal::HostDataTransitionPort {
+        , public FeatureInternal::HostDataTransitionPort
+        , public FeatureInternal::HostTriggerDispositionPort {
     public:
         FeatureHostControlPort(
             std::weak_ptr<FeatureHostBridge> bridge,
@@ -875,6 +886,14 @@ public:
         }
         std::vector<EffectiveBinding> GetInputBindings(const std::string& id) const override {
             const auto bridge=m_bridge.lock();return GetAttachmentId()!=0&&bridge?bridge->GetInputBindings(id):std::vector<EffectiveBinding>{};
+        }
+        InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+            const ActionContext& context,
+            const InteractionInternal::ActionTriggerDisposition disposition) override
+        {
+            const auto bridge=m_bridge.lock();
+            return bridge?bridge->SetTriggerDisposition(context,disposition)
+                :InteractionInternal::TriggerDispositionDelivery::NoPort;
         }
         bool DetachInput(
             const std::string_view featureId) override
@@ -1306,6 +1325,12 @@ FeatureInternal::HostDataTransitionPort* FeatureInternal::GetHostDataTransitionP
     // Source-only capability lookup: the concrete control owns the port; gate or
     // stub controls that do not implement it fail closed.
     return dynamic_cast<FeatureInternal::HostDataTransitionPort*>(&host);
+}
+
+FeatureInternal::HostTriggerDispositionPort* FeatureInternal::GetHostTriggerDispositionPort(
+    FeatureHostControl& host)
+{
+    return dynamic_cast<FeatureInternal::HostTriggerDispositionPort*>(&host);
 }
 
 FeatureInternal::ViewLeasePort* FeatureInternal::GetViewLeasePort(

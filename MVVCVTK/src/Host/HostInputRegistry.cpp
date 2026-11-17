@@ -1,6 +1,7 @@
 #include "Host/HostInputRegistry.h"
 
 #include "Host/Internal/PartCaptureGuard.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Interaction/InteractionControllerAccess.h"
@@ -312,7 +313,9 @@ public:
         std::map<std::string, Entry> m_entries;
     };
 
-    class InputPort final : public HostInputPort {
+    class InputPort final
+        : public HostInputPort
+        , public FeatureInternal::HostTriggerDispositionPort {
     public:
         explicit InputPort(Impl& owner) noexcept
             : m_owner(owner)
@@ -339,6 +342,13 @@ public:
             return ok;
         }
         std::vector<EffectiveBinding> GetInputBindings(const std::string& id) const override { return m_owner.controller->GetBindings(BindingScope::View(id)); }
+        InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+            const ActionContext& context,
+            const InteractionInternal::ActionTriggerDisposition disposition) override
+        {
+            return InteractionControllerAccess::SetBoundaryDisposition(
+                *m_owner.controller,context,disposition);
+        }
         bool DetachInput(std::string_view featureId) override
         {
             return m_owner.DetachInput(featureId);
@@ -660,11 +670,21 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
         std::vector<std::string> ids;
         if(const auto d=m_directory.lock())for(const auto& r:d->GetInputRoutes(value->targets))ids.push_back(r.id);
         const auto weak=weak_from_this();
+        std::weak_ptr<InteractionController> weakController=controller;
         for(auto info:value->actions) {
             info.ownerId=value->featureId;const auto id=info.actionId;
-            if(!InteractionControllerAccess::Register(*controller,std::move(info),ids,[weak,value,id](const ActionContext& c){
+            if(!InteractionControllerAccess::Register(*controller,std::move(info),ids,[weak,value,id,weakController](const ActionContext& c){
                 const auto owner=weak.lock();if(!owner)return ActionTriggerResult{};
-                if(value->onTrigger)return value->onTrigger(id,c);
+                if(value->onTrigger) {
+                    try {
+                        return value->onTrigger(id,c);
+                    }
+                    catch(const InteractionInternal::TriggerDispositionDeliveryFailure&) {
+                        if(const auto ctrl=weakController.lock())
+                            (void)InteractionControllerAccess::MarkTriggerFailed(*ctrl,c);
+                        return ActionTriggerResult{};
+                    }
+                }
                 InteractionEvent e;e.viewId=c.viewId;e.area=c.area;e.actionId=id;
                 const auto result=owner->SendBinding(*value,e,c.viewId,HostRenderViewRole::Auxiliary);
                 return GetActionTriggerResult(result);
@@ -905,19 +925,17 @@ InteractionDispatch HostInputRegistry::Impl::Route(
         context.input.isWheel=event.eventKind==InteractionEventKind::WheelForward||event.eventKind==InteractionEventKind::WheelBackward;
         context.input.wheelDelta=event.wheelDelta.value_or(event.eventKind==InteractionEventKind::WheelBackward?-1.0:1.0);
         context.input.wheelUnit=event.wheelUnit;context.input.phase=event.phase;context.input.displayScale=event.displayScale;
-        const auto result=controller->Trigger(id,context);
-        if(result.GetAdmission()==ActionAdmissionStatus::Accepted) {
-            const auto final=result.GetFinalStatus();
-            if(final && *final!=ActionFinalStatus::Completed)
-                return {GetRouteFailure(event.eventKind),nullptr};
+        const auto outcome=InteractionControllerAccess::TriggerDetailed(*controller,id,context);
+        switch(outcome.disposition) {
+        case InteractionInternal::ActionTriggerDisposition::Completed:
+        case InteractionInternal::ActionTriggerDisposition::Accepted:
             return {{true,true,true},nullptr};
-        }
-        // Phase 1 preserves the legacy route behavior for Busy/Unavailable:
-        // a matched action that did not take the event lets native fallback run.
-        if(result.status==ActionTriggerStatus::Busy
-            || result.status==ActionTriggerStatus::Unavailable)
+        case InteractionInternal::ActionTriggerDisposition::Busy:
+        case InteractionInternal::ActionTriggerDisposition::Unavailable:
             continue;
-        return {GetRouteFailure(event.eventKind),nullptr};
+        default:
+            return {GetRouteFailure(event.eventKind),nullptr};
+        }
     }
     return { aggregate, nullptr };
 }
