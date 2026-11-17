@@ -111,17 +111,7 @@ enum class ImageReadError {
     ResultRetired
 };
 
-enum class ImageReadAdmission : std::uint8_t {
-    Accepted,
-    InvalidRequest,
-    Busy,
-    QueueFull,
-    Stopping,
-    Unavailable
-};
-
-// Phase 1 final admission surface. The six-value enum above stays as the
-// deprecated internal mapping source until B4.
+// Phase 1 final admission surface.
 enum class ImageReadAdmissionStatus : std::uint8_t { Accepted, Rejected };
 enum class ImageReadRejectionReason : std::uint8_t {
     InvalidRequest,

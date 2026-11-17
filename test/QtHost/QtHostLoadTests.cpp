@@ -2634,20 +2634,20 @@ bool GetHostResultValid()
 
     int imageReadCount = 0;
     int reentrantReadCount = 0;
-    ImageReadAdmission reentrantAdmission = ImageReadAdmission::Unavailable;
+    ImageReadAdmissionResult reentrantAdmission;
     ImageReadResult imageRead;
-    const auto imageAdmission = session.StartImageRead(
+    const auto imageAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&](ImageReadResult value) {
             ++imageReadCount;
             imageRead = std::move(value);
-            reentrantAdmission = session.StartImageRead(ImageReadRequest{},
+            reentrantAdmission = session.StartImageReadAdmission(ImageReadRequest{},
                 [&](ImageReadResult next) {
                     if (next.error == ImageReadError::None) ++reentrantReadCount;
                 });
         });
     int rejectedReadCount = 0;
-    const auto busyAdmission = session.StartImageRead(
+    const auto busyAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&rejectedReadCount](ImageReadResult) {
             ++rejectedReadCount;
@@ -2663,10 +2663,11 @@ bool GetHostResultValid()
     for (int poll = 0; poll < 3; ++poll) {
         if (!sendTimer()) return false;
     }
-    if (imageAdmission != ImageReadAdmission::Accepted
-        || busyAdmission != ImageReadAdmission::Busy
+    if (imageAdmission.status != ImageReadAdmissionStatus::Accepted
+        || busyAdmission.status != ImageReadAdmissionStatus::Rejected
+        || busyAdmission.reason != ImageReadRejectionReason::Busy
         || imageReadCount != 1
-        || reentrantAdmission != ImageReadAdmission::Accepted
+        || reentrantAdmission.status != ImageReadAdmissionStatus::Accepted
         || reentrantReadCount != 1
         || rejectedReadCount != 0
         || busyFinalAdmission.status != ImageReadAdmissionStatus::Rejected
@@ -2721,7 +2722,7 @@ bool GetHostResultValid()
     }
     int stoppedReadCount = 0;
     ImageReadResult stoppedRead;
-    const auto stoppedReadAdmission = session.StartImageRead(
+    const auto stoppedReadAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&stoppedReadCount, &stoppedRead](ImageReadResult value) {
             ++stoppedReadCount;
@@ -2729,7 +2730,7 @@ bool GetHostResultValid()
         });
     const bool isStopped = session.Stop();
     return isStopped
-        && stoppedReadAdmission == ImageReadAdmission::Accepted
+        && stoppedReadAdmission.status == ImageReadAdmissionStatus::Accepted
         && stoppedReadCount == 1
         && (stoppedRead.error == ImageReadError::None
             || stoppedRead.error == ImageReadError::Cancelled)

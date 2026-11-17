@@ -142,7 +142,7 @@ bool GetQueuedReadProtected()
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     while(done.wait_for(std::chrono::milliseconds(1))!=std::future_status::ready
         &&std::chrono::steady_clock::now()<deadline)reader.SendComplete(false);
-    if(!Check(admission==ImageReadAdmission::Accepted&&switched
+    if(!Check(admission==HostInternal::ImageReadAdmission::Accepted&&switched
         &&blocked.failureReason==DataCommitFailure::ResultInUse,"queued image reader not protected"))return false;
     if(!Check(done.wait_for(std::chrono::seconds(0))==std::future_status::ready,"image read completion missing"))return false;
     const auto value=done.get();

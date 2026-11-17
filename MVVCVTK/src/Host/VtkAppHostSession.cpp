@@ -312,7 +312,7 @@ public:
     ImageReadChunkResult GetImageReadChunk(
         const ImageReadRequest& request,
         std::size_t voxelOffset);
-    ImageReadAdmission StartImageRead(
+    HostInternal::ImageReadAdmission StartImageRead(
         ImageReadRequest request,
         ImageReadCallback onComplete);
     bool AttachTimer(const HostInternal::TimerConfig& timerConfig);
@@ -944,12 +944,13 @@ ImageReadChunkResult VtkAppHostSession::Impl::GetImageReadChunk(
         request, voxelOffset, TaskStopToken{});
 }
 
-ImageReadAdmission VtkAppHostSession::Impl::StartImageRead(
+HostInternal::ImageReadAdmission VtkAppHostSession::Impl::StartImageRead(
     ImageReadRequest request, ImageReadCallback onComplete)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
-    if (!onComplete) return ImageReadAdmission::InvalidRequest;
-    if (!GetIsReady() || !imageReadRuntime) return ImageReadAdmission::Unavailable;
+    if (!onComplete) return HostInternal::ImageReadAdmission::InvalidRequest;
+    if (!GetIsReady() || !imageReadRuntime)
+        return HostInternal::ImageReadAdmission::Unavailable;
     return imageReadRuntime->StartImageRead(core.sharedDataMgr,
         renderViews.GetTaskExecutor(), std::move(request), std::move(onComplete));
 }
@@ -1837,42 +1838,28 @@ ImageReadChunkResult VtkAppHostSession::GetImageReadChunk(
         : ImageReadChunkResult{};
 }
 
-ImageReadAdmission VtkAppHostSession::StartImageRead(
-    ImageReadRequest request,
-    ImageReadCallback onComplete)
-{
-    return m_impl
-        ? m_impl->StartImageRead(
-            std::move(request), std::move(onComplete))
-        : ImageReadAdmission::Unavailable;
-}
-
 ImageReadAdmissionResult VtkAppHostSession::StartImageReadAdmission(
     ImageReadRequest request,
     ImageReadCallback onComplete)
 {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable:4996)
-#endif
-    const auto admission = StartImageRead(
-        std::move(request), std::move(onComplete));
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    switch (admission) {
-    case ImageReadAdmission::Accepted:
+    if (!m_impl) {
+        return { ImageReadAdmissionStatus::Rejected,
+            ImageReadRejectionReason::Unavailable, "image read unavailable" };
+    }
+    switch (m_impl->StartImageRead(
+        std::move(request), std::move(onComplete))) {
+    case HostInternal::ImageReadAdmission::Accepted:
         return { ImageReadAdmissionStatus::Accepted,
             ImageReadRejectionReason::InvalidRequest, {} };
-    case ImageReadAdmission::InvalidRequest:
+    case HostInternal::ImageReadAdmission::InvalidRequest:
         return { ImageReadAdmissionStatus::Rejected,
             ImageReadRejectionReason::InvalidRequest, "image read request invalid" };
-    case ImageReadAdmission::Busy:
-    case ImageReadAdmission::QueueFull:
-    case ImageReadAdmission::Stopping:
+    case HostInternal::ImageReadAdmission::Busy:
+    case HostInternal::ImageReadAdmission::QueueFull:
+    case HostInternal::ImageReadAdmission::Stopping:
         return { ImageReadAdmissionStatus::Rejected,
             ImageReadRejectionReason::Busy, "image read busy" };
-    case ImageReadAdmission::Unavailable:
+    case HostInternal::ImageReadAdmission::Unavailable:
         return { ImageReadAdmissionStatus::Rejected,
             ImageReadRejectionReason::Unavailable, "image read unavailable" };
     }

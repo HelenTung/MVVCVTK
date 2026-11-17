@@ -104,10 +104,6 @@ public:
         const ImageReadRequest& request,
         std::size_t voxelOffset);
     // worker 只复制不可变快照；结果在 owner frame/SendUpdates 回调。一次会话只接纳一个未回调读取。
-    // B2 Phase 1 deprecated; removal in B4.
-    ImageReadAdmission StartImageRead(
-        ImageReadRequest request,
-        ImageReadCallback onComplete);
     // Phase 1 final admission: Accepted/Rejected + stable rejection reason.
     ImageReadAdmissionResult StartImageReadAdmission(
         ImageReadRequest request,

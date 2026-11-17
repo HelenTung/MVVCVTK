@@ -373,9 +373,10 @@ bool TestScheduling()
     windowB->SetReadyForRendering(false);
     const auto hiddenFrames = state->frames;
     int imageReads = 0;
-    valid &= Check(session->StartImageRead({}, [&](ImageReadResult result) {
+    valid &= Check(session->StartImageReadAdmission({}, [&](ImageReadResult result) {
         if (result.error == ImageReadError::None) ++imageReads;
-    }) == ImageReadAdmission::Accepted && Wait([&] { return imageReads == 1; }),
+    }).status == ImageReadAdmissionStatus::Accepted
+        && Wait([&] { return imageReads == 1; }),
         "image read wakes with all windows hidden");
     QTemporaryDir exportDirectory;
     HostDataExportRequest exportRequest;
