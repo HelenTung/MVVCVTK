@@ -509,14 +509,18 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         GetRuntime().records.StopTiming();
         const auto timings = GetRuntime().records.GetTimings();
         const std::pair<QString, QString> labels[]{{"UI.ObserveAll", "界面观察（包含页面刷新）"}, {"Host.Update", "Host 更新"},
-            {"Host.Render", "绘制请求"}, {"Render.primary-3d", "三维视窗绘制"}, {"Render.slice-top-down", "上下切片绘制"},
-            {"Render.slice-front-back", "前后切片绘制"}, {"Render.slice-left-right", "左右切片绘制"}};
+            {"Host.Render", "绘制请求"}, {"Render.frame", "整帧绘制（墙钟，不按视口拆分）"}};
         for (const auto& label : labels) {
             const auto value = timings[label.first].toObject();
             AppendLog(QString("性能 · %1：%2 次，累计 %3 ms，平均 %4 ms，最长 %5 ms，超过 16 ms：%6 次")
                 .arg(label.second).arg(value["count"].toDouble(), 0, 'f', 0).arg(value["totalMs"].toDouble(), 0, 'f', 2)
                 .arg(value["meanMs"].toDouble(), 0, 'f', 2).arg(value["maxMs"].toDouble(), 0, 'f', 2).arg(value["over16ms"].toDouble(), 0, 'f', 0));
         }
+        const auto viewRenders = GetRuntime().records.GetMeasurements()["viewRenders"].toObject();
+        QStringList counts;
+        for (const auto* id : {"primary-3d", "slice-top-down", "slice-front-back", "slice-left-right"})
+            counts << QString("%1=%2").arg(id).arg(viewRenders[id].toDouble(), 0, 'f', 0);
+        AppendLog("视口真实绘制次数（独立计数，不与整帧耗时相乘）：" + counts.join("，"));
         AppendLog("性能采样已结束；分项存在包含关系，请勿相加。导出测试记录可保存本次计时与各页面明细。");
     });
     connect(m_stop, &QPushButton::clicked, this, [this] {
@@ -3911,13 +3915,15 @@ void TestWindow::UpdateMeasurements()
     const auto memory = measured["memory"].toObject();
     const auto load = measured["load"].toObject();
     const auto first = load["firstRenderedViews"].toObject()["primary-3d"].toObject();
-    const auto render = GetRuntime().records.GetTimings()["Render.primary-3d"].toObject();
+    const auto frameRender = GetRuntime().records.GetTimings()["Render.frame"].toObject();
+    const auto primaryRenders = measured["viewRenders"].toObject()["primary-3d"].toDouble();
     const auto mib = [&](const char* key) { return memory["available"].toBool()
         ? QString::number(memory[key].toString().toULongLong() / 1048576.0, 'f', 1) : QString("不可用"); };
     const auto elapsed = load["status"] == "Succeeded" ? load["requestToCompleteMs"].toString() + " ms" : QString("等待成功加载");
-    const auto text = QString("加载到终态：%1  ·  首次三维绘制返回：%2  ·  三维绘制：%3 次，平均 %4 ms / 最长 %5 ms\n私有提交：%6 MiB  ·  工作集：%7 MiB  ·  进程提交峰值：%8 MiB  ·  工作集峰值：%9 MiB")
+    const auto text = QString("加载到终态：%1  ·  首次三维绘制返回：%2  ·  三维视口绘制：%3 次（整帧墙钟 %4 次，平均 %5 ms / 最长 %6 ms）\n私有提交：%7 MiB  ·  工作集：%8 MiB  ·  进程提交峰值：%9 MiB  ·  工作集峰值：%10 MiB")
         .arg(elapsed).arg(first.isEmpty() ? "等待绘制" : first["requestToRenderReturnMs"].toString() + " ms（从加载请求起）")
-        .arg(render["count"].toDouble(), 0, 'f', 0).arg(render["meanMs"].toDouble(), 0, 'f', 2).arg(render["maxMs"].toDouble(), 0, 'f', 2)
+        .arg(primaryRenders, 0, 'f', 0).arg(frameRender["count"].toDouble(), 0, 'f', 0)
+        .arg(frameRender["meanMs"].toDouble(), 0, 'f', 2).arg(frameRender["maxMs"].toDouble(), 0, 'f', 2)
         .arg(mib("privateBytes")).arg(mib("workingSetBytes")).arg(mib("peakCommitBytes")).arg(mib("peakWorkingSetBytes"));
     if (m_measurements->text() != text) m_measurements->setText(text);
 }
@@ -15827,6 +15833,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
         // Whole-frame wall time; not a per-view measurement and never summed
         // across the views reported by the same frame.
+        runtime.records.AddViewRender(QString::fromStdString(rendered.viewId));
         if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), runtime.pump.GetLastRenderDurationUs());
     };
     runtime.pump.onRendered = [this, &runtime] {

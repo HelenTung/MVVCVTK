@@ -2969,7 +2969,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
             QJsonObject marker;for(const auto value:data["markers"].toArray())if(value.toObject()["key"]=="iso")marker=value.toObject();Check(marker["editable"].toBool(),"View ISO exposes an editable display marker");
             const auto before=window.GetSession()->GetRenderViewState({"primary-3d"});Check(before.has_value(),"display target exists");
             Check(Wait([&]{return !window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the displayed volume settles before marker manipulation");
-            const auto renderedBefore=window.GetRecords().GetTimings()["Render.primary-3d"].toObject()["count"].toDouble();
+            const auto renderedBefore=window.GetRecords().GetMeasurements()["viewRenders"].toObject()["primary-3d"].toDouble();
             QMap<QString,QJsonObject> businessResults;
             if(step["preserveResults"].toBool())for(const auto* name:{"Surface","Part","Wall"}){
                 auto* business=window.GetModule(name);business->Observe(false);const auto state=business->GetObservedState();QJsonObject frozen;
@@ -2996,7 +2996,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 const auto requested=record["parameters"].toObject()["iso"].toDouble();const auto pixel=(high-low)/std::max(1,plot->width()-82);
                 Check(std::abs(requested-(low+(high-low)*fraction))<=pixel,"released display threshold matches the pointer within one logical plot pixel");
                 Check(Wait([&]{const auto applied=window.GetSession()->GetRenderViewState({"primary-3d"});return applied && applied->isoThreshold==requested;},timeout),"Host observes the threshold submitted through View.Set");
-                if(requested!=before->isoThreshold)Check(Wait([&]{return window.GetRecords().GetTimings()["Render.primary-3d"].toObject()["count"].toDouble()>renderedBefore&&!window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the actual 3D view renders after its changed display threshold");
+                if(requested!=before->isoThreshold)Check(Wait([&]{return window.GetRecords().GetMeasurements()["viewRenders"].toObject()["primary-3d"].toDouble()>renderedBefore&&!window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the actual 3D view renders after its changed display threshold");
                 QApplication::sendEvent(plot,&release);Check(window.GetRecords().GetRecords()["records"].toArray().size()==beginCount+1,"repeated release cannot submit again");
             }
             for(auto it=businessResults.begin();it!=businessResults.end();++it){auto* business=window.GetModule(it.key());business->Observe(false);const auto state=business->GetObservedState();for(auto value=it->begin();value!=it->end();++value)Check(state[value.key()]==value.value(),"display ISO preserves the exact formal business identity and parameters");}
@@ -3624,9 +3624,15 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 return timingsAfter[key].toObject()["count"].toInt()
                     - timingsBefore[key].toObject()["count"].toInt();
             };
-            // 区分owner推进、渲染请求、真实绘制与场景提交；均不是屏幕刷新率。
+            const auto viewRendersBefore = measurementsBefore["viewRenders"].toObject();
+            const auto viewRendersAfter = window.GetRecords().GetMeasurements()["viewRenders"].toObject();
+            const auto viewRenderCount = [&](const char* id) {
+                return viewRendersAfter[id].toInt() - viewRendersBefore[id].toInt();
+            };
+            // 区分owner推进、渲染请求（整帧墙钟）、真实视口绘制与场景提交；均不是屏幕刷新率。
             const QJsonObject convergence{{"ownerUpdateCalls", callCount("Host.Update")},
-                {"renderBatchCalls", callCount("Host.Render")}, {"primaryRenderCalls", callCount("Render.primary-3d")},
+                {"renderBatchCalls", callCount("Host.Render")}, {"frameRenderCalls", callCount("Render.frame")},
+                {"primaryRenderCalls", viewRenderCount("primary-3d")},
                 {"sceneEpochBefore", sceneBefore ? QJsonValue(QString::number(sceneBefore->sceneEpoch)) : QJsonValue()},
                 {"sceneEpochAfter", sceneAfter ? QJsonValue(QString::number(sceneAfter->sceneEpoch)) : QJsonValue()},
                 {"elapsedToStableCheckMs", QString::number(checkpointClock.elapsed())}};

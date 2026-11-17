@@ -144,6 +144,11 @@ void TestRecordWriter::SetRendered(const QString& viewId, const QString& dataRev
         return;
     }
 }
+void TestRecordWriter::AddViewRender(const QString& viewId)
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    ++m_viewRenderCounts[viewId];
+}
 void TestRecordWriter::BindLoadRenders(Entry& entry)
 {
     const auto& value = entry.value;
@@ -169,6 +174,10 @@ QJsonObject TestRecordWriter::GetMeasurements() const
 QJsonObject TestRecordWriter::GetMeasurementsLocked() const
 {
     QJsonObject result{{"memory", GetProcessMeasurements()}, {"renderBoundary", "Host/VTK Render call return; GPU completion and screen presentation are not measured"}};
+    QJsonObject viewRenders;
+    for (const auto& item : m_viewRenderCounts)
+        viewRenders[item.first] = static_cast<double>(item.second);
+    result["viewRenders"] = viewRenders;
     for (auto it = m_entries.rbegin(); it != m_entries.rend(); ++it)
         if (it->value["module"] == "Data" && it->value["action"] == "Load"
             && (!it->value["isTerminal"].toBool() || it->value["status"] == "Succeeded")) {
