@@ -551,13 +551,13 @@ bool GetActualRenderedHead() {
     if(!Flush(f.bridge,f.window))return false;
     if(!Check(f.bridge.GetHistory().appliedHead==a.nodeId&&f.bridge.GetHistory().renderedHead!=a.nodeId,
         "shader commit was mistaken for a rendered frame"))return false;
-    const auto pending=f.bridge.GetViewState(f.service.get());
+    const auto pending=f.bridge.GetViewStateInternal(f.service.get());
     if(!Check(pending&&pending->appliedHead==a.nodeId&&pending->requestedHead==a.nodeId
-        &&pending->renderedHead!=a.nodeId&&pending->isRenderPending&&!f.bridge.GetViewState(nullptr),
+        &&pending->renderedHead!=a.nodeId&&pending->isRenderPending&&!f.bridge.GetViewStateInternal(nullptr),
         "per-view state reported a committed node as already presented"))return false;
     f.window->Render();
     if(!Check(wait([&]{return f.bridge.GetHistory().renderedHead==a.nodeId;}),"presented GPU frame did not map back to its node"))return false;
-    const auto presented=f.bridge.GetViewState(f.service.get());
+    const auto presented=f.bridge.GetViewStateInternal(f.service.get());
     if(!Check(presented&&presented->renderedHead==a.nodeId&&!presented->isRenderPending,
         "per-view state did not observe its completed frame"))return false;
     auto editB=Request(f.bridge,CropEditKind::Append,a.nodeId);editB.operation.geometryType=CropShape::Plane;
