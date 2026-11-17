@@ -501,9 +501,14 @@ void TestSession(Acceptance c, bool useRoi = false)
         Require(bool(sourcePayload), "WALL observer source geometry missing.");
         WallInputFingerprint::Observation observation;
         std::string error;
+        // 期望值只取公开查询结果；节点厚度仅作诊断参考。
+        const WallInputFingerprint::QueryFn query =
+            [wall, resultRevision = result->result](const ThicknessPoint &point) {
+                return wall->GetThicknessValue(resultRevision, point);
+            };
         const bool ok = WallInputFingerprint::ExportResultObservation(
-            *wall, *result, sourcePayload->GetGeometry(), observationOptions.core,
-            observationOptions.outputPrefix, observation, error);
+            query, *result, sourcePayload->GetGeometry(), observationOptions,
+            observation, error);
         Require(ok, ("WALL observer result export failed: " + error).c_str());
         {
             const std::string resultPath = observationOptions.outputPrefix + ".result.json";
@@ -536,7 +541,8 @@ void TestSession(Acceptance c, bool useRoi = false)
                   << " nodes=" << observation.nodeCount
                   << " samples=" << observation.sampleCount
                   << " candidates=" << observation.candidateCount
-                  << " queryPresent=" << (observation.status == "OK" ? 1 : 0) << '\n';
+                  << " calibration=" << observation.samples.size()
+                  << " coreError=\"" << observation.coreError << "\"\n";
     }
     if(useRoi) {
         const auto ref=std::get<ThicknessStartRequest>(request).params.evaluationRoi;

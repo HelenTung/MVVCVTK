@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -190,40 +192,192 @@ inline std::string TypeName(ImageValueType type)
 }
 
 // ---------------- options（测试宿主读取；产品不读） ----------------
+// 运行时开关（仅测试宿主读取）：
+//   MVVCVTK_WALL_INPUT_FINGERPRINT=<prefix>       启用观察器
+//   MVVCVTK_WALL_CASE_SEED=<文本>                 仅标注，不进任何数值 hash
+//   MVVCVTK_WALL_CORE_DOMAIN=ParentIJK|RoiLocalIJK 必填，显式声明坐标域
+//   MVVCVTK_WALL_CORE_MIN/MAX=i,j,k               冻结 core（父体 361,99,96 / 424,162,159）
+//   MVVCVTK_WALL_ROI_MIN/MAX=i,j,k                仅 ParentIJK：父 ROI（265,3,0 / 520,258,255）
+//   MVVCVTK_WALL_EXPECT_DIMS=i,j,k                冻结几何期望（256,256,256）
+//   MVVCVTK_WALL_EXPECT_SPACING=x,y,z             冻结几何期望（0.035,0.035,0.035）
+//   MVVCVTK_WALL_EXPECT_EXTENT=x0,x1,y0,y1,z0,z1  冻结几何期望（0,255,...）
+inline std::string ReadEnv(const char *name)
+{
+#ifdef _MSC_VER
+    char *buffer = nullptr;
+    std::size_t size = 0;
+    if (_dupenv_s(&buffer, &size, name) != 0 || !buffer) return std::string();
+    std::string value(buffer);
+    std::free(buffer);
+    return value;
+#else
+    const char *value = std::getenv(name);
+    return value ? std::string(value) : std::string();
+#endif
+}
+// 严格解析：必须整串消费（拒绝尾随杂字符）。
+inline bool ParseTriple(const std::string &text, std::array<std::int32_t, 3> &out)
+{
+    if (text.empty()) return false;
+    std::istringstream stream(text);
+    char comma1 = 0, comma2 = 0;
+    if (!(stream >> out[0] >> comma1 >> out[1] >> comma2 >> out[2])) return false;
+    if (comma1 != ',' || comma2 != ',') return false;
+    stream >> std::ws;
+    return stream.eof();
+}
+inline bool ParseTripleF64(const std::string &text, std::array<double, 3> &out)
+{
+    if (text.empty()) return false;
+    std::istringstream stream(text);
+    char comma1 = 0, comma2 = 0;
+    if (!(stream >> out[0] >> comma1 >> out[1] >> comma2 >> out[2])) return false;
+    if (comma1 != ',' || comma2 != ',') return false;
+    stream >> std::ws;
+    return stream.eof();
+}
+inline bool ParseSix(const std::string &text, std::array<std::int32_t, 6> &out)
+{
+    if (text.empty()) return false;
+    std::istringstream stream(text);
+    char commas[5]{};
+    if (!(stream >> out[0])) return false;
+    for (int i = 1; i < 6; ++i)
+        if (!(stream >> commas[i - 1] >> out[i])) return false;
+    for (const char c : commas)
+        if (c != ',') return false;
+    stream >> std::ws;
+    return stream.eof();
+}
+
+// r3 冻结值：父体 IJK core inclusive (361,99,96)-(424,162,159)；
+// 父 ROI (265,3,0)-(520,258,255)；等价 ROI 局部连续索引 [96,159]^3。
+// 这些是 IJK 索引，不是模型毫米坐标。
+enum class CoreDomain { None, ParentIJK, RoiLocalIJK };
 struct CoreBounds final
 {
     bool hasCore = false;
-    std::array<std::int32_t, 3> min{};
-    std::array<std::int32_t, 3> max{};
+    CoreDomain domain = CoreDomain::None;
+    std::array<std::int32_t, 3> parentMin{}, parentMax{};
+    std::array<std::int32_t, 3> roiMin{}, roiMax{};     // 仅 ParentIJK 提供
+    std::array<std::int32_t, 3> localMin{}, localMax{}; // 节点过滤实际使用的 ROI 局部域
+    bool frozenR3 = false;                              // local == [96,159]^3
+    std::string parseError;                             // 非空 => INCONCLUSIVE_INPUT_GEOMETRY
+};
+struct GeometryExpectation final
+{
+    bool hasExpectation = false;
+    std::array<std::int32_t, 3> dimensions{};
+    std::array<double, 3> spacing{};
+    std::array<std::int32_t, 6> extent{};
+    std::string parseError;
 };
 struct Options final
 {
     std::string outputPrefix;
     std::string caseSeed;
     CoreBounds core;
+    GeometryExpectation geometry;
 };
-inline bool ParseTriple(const char *text, std::array<std::int32_t, 3> &out)
-{
-    if (!text) return false;
-    std::istringstream stream(text);
-    char comma1 = 0, comma2 = 0;
-    return bool(stream >> out[0] >> comma1 >> out[1] >> comma2 >> out[2]) &&
-        comma1 == ',' && comma2 == ',';
-}
 inline Options LoadOptions()
 {
     Options options;
-    if (const char *prefix = std::getenv("MVVCVTK_WALL_INPUT_FINGERPRINT")) options.outputPrefix = prefix;
-    if (const char *seed = std::getenv("MVVCVTK_WALL_CASE_SEED")) options.caseSeed = seed;
+    options.outputPrefix = ReadEnv("MVVCVTK_WALL_INPUT_FINGERPRINT");
+    options.caseSeed = ReadEnv("MVVCVTK_WALL_CASE_SEED");
+
+    const std::string domain = ReadEnv("MVVCVTK_WALL_CORE_DOMAIN");
+    const std::string minText = ReadEnv("MVVCVTK_WALL_CORE_MIN");
+    const std::string maxText = ReadEnv("MVVCVTK_WALL_CORE_MAX");
     std::array<std::int32_t, 3> lo{}, hi{};
-    if (ParseTriple(std::getenv("MVVCVTK_WALL_CORE_MIN"), lo) &&
-        ParseTriple(std::getenv("MVVCVTK_WALL_CORE_MAX"), hi))
+    if (domain.empty() && minText.empty() && maxText.empty())
     {
-        options.core.hasCore = true; options.core.min = lo; options.core.max = hi;
+        options.core.parseError = "core not provided";
+    }
+    else if (domain == "ParentIJK")
+    {
+        std::array<std::int32_t, 3> roiLo{}, roiHi{};
+        const std::string roiMinText = ReadEnv("MVVCVTK_WALL_ROI_MIN");
+        const std::string roiMaxText = ReadEnv("MVVCVTK_WALL_ROI_MAX");
+        if (!ParseTriple(minText, lo) || !ParseTriple(maxText, hi) ||
+            !ParseTriple(roiMinText, roiLo) || !ParseTriple(roiMaxText, roiHi))
+        {
+            options.core.parseError = "malformed ParentIJK core/ROI triples";
+        }
+        else
+        {
+            options.core.hasCore = true;
+            options.core.domain = CoreDomain::ParentIJK;
+            options.core.parentMin = lo;
+            options.core.parentMax = hi;
+            options.core.roiMin = roiLo;
+            options.core.roiMax = roiHi;
+            for (int a = 0; a < 3; ++a)
+            {
+                options.core.localMin[a] = lo[a] - roiLo[a];
+                options.core.localMax[a] = hi[a] - roiLo[a];
+            }
+        }
+    }
+    else if (domain == "RoiLocalIJK")
+    {
+        if (!ParseTriple(minText, lo) || !ParseTriple(maxText, hi))
+        {
+            options.core.parseError = "malformed RoiLocalIJK core triples";
+        }
+        else
+        {
+            options.core.hasCore = true;
+            options.core.domain = CoreDomain::RoiLocalIJK;
+            options.core.localMin = lo;
+            options.core.localMax = hi;
+        }
+    }
+    else
+    {
+        options.core.parseError = "MVVCVTK_WALL_CORE_DOMAIN must be ParentIJK or RoiLocalIJK";
+    }
+    if (options.core.hasCore)
+    {
+        bool ordered = true;
+        for (int a = 0; a < 3; ++a)
+            ordered = ordered && options.core.localMin[a] <= options.core.localMax[a];
+        options.core.frozenR3 = ordered;
+        for (int a = 0; a < 3 && options.core.frozenR3; ++a)
+            options.core.frozenR3 =
+                options.core.localMin[a] == 96 && options.core.localMax[a] == 159;
+        if (!options.core.frozenR3 && options.core.parseError.empty())
+            options.core.parseError = "core does not match frozen r3 ROI-local [96,159]^3";
+    }
+
+    const std::string dimsText = ReadEnv("MVVCVTK_WALL_EXPECT_DIMS");
+    const std::string spacingText = ReadEnv("MVVCVTK_WALL_EXPECT_SPACING");
+    const std::string extentText = ReadEnv("MVVCVTK_WALL_EXPECT_EXTENT");
+    if (!dimsText.empty() || !spacingText.empty() || !extentText.empty())
+    {
+        if (!ParseTriple(dimsText, options.geometry.dimensions) ||
+            !ParseTripleF64(spacingText, options.geometry.spacing) ||
+            !ParseSix(extentText, options.geometry.extent))
+            options.geometry.parseError = "malformed geometry expectation";
+        else
+            options.geometry.hasExpectation = true;
     }
     return options;
 }
 inline bool Enabled() { return !LoadOptions().outputPrefix.empty(); }
+
+// 冻结几何逐项比较（dimensions/spacing/extent；这是 r3 输入身份校验）。
+inline bool GeometryMatches(const GridGeometry3D &g, const GeometryExpectation &expected)
+{
+    if (!expected.hasExpectation || !expected.parseError.empty()) return false;
+    for (int a = 0; a < 3; ++a)
+    {
+        if (g.dimensions[a] != expected.dimensions[a]) return false;
+        if (!(g.spacing[a] == expected.spacing[a])) return false;
+    }
+    for (int a = 0; a < 6; ++a)
+        if (g.extent[a] != expected.extent[a]) return false;
+    return true;
+}
 
 // 模型坐标：p[a]=origin[a]+Σ_k direction[a*3+k]*spacing[k]*index[k]（k 固定 0..2，不减 extent）。
 inline std::array<double, 3> IndexToModel(const GridGeometry3D &g, const std::array<int, 3> &index)
@@ -381,24 +535,56 @@ inline bool BuildInputFingerprint(const DataGraphSnapshot &graph, const Thicknes
 }
 
 // ---------------- 结果观察（完整 nodes/samples + r3 抽样） ----------------
+inline const char *ValidityName(ThicknessValidity validity)
+{
+    switch (validity)
+    {
+    case ThicknessValidity::Valid: return "Valid";
+    case ThicknessValidity::LowSurfaceQuality: return "LowSurfaceQuality";
+    case ThicknessValidity::AmbiguousOpposite: return "AmbiguousOpposite";
+    case ThicknessValidity::SharpFeature: return "SharpFeature";
+    case ThicknessValidity::TruncatedSupport: return "TruncatedSupport";
+    case ThicknessValidity::SearchLimitReached: return "SearchLimitReached";
+    case ThicknessValidity::InvalidMaterialPath: return "InvalidMaterialPath";
+    case ThicknessValidity::OutsideEvaluation: return "OutsideEvaluation";
+    case ThicknessValidity::NoValidSource: return "NoValidSource";
+    default: return "Unknown";
+    }
+}
+inline std::string HexBits(double value)
+{
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    char buffer[17]{};
+    std::snprintf(buffer, sizeof(buffer), "%016llx",
+        static_cast<unsigned long long>(bits));
+    return std::string(buffer);
+}
+
 struct SamplePoint final
 {
     std::array<std::int32_t, 3> index{};
     std::array<double, 3> model{};
-    double nodeThickness = 0.0;
-    bool queryPresent = false;
-    double queryValue = 0.0;
-    std::uint64_t queryBits = 0;
+    double nodeThickness = 0.0;      // 观测参考，单列，不当作期望值
+    std::string queryStatus;         // VALUE / MISSING / NONFINITE / NONPOSITIVE
+    double queryValue = 0.0;         // 公开 GetThicknessValue 返回值（契约观测）
 };
 struct Observation final
 {
-    std::string status;      // OK / INCONCLUSIVE_QUERY_SUPPORT / FAIL
+    // OK / INCONCLUSIVE_QUERY_SUPPORT / INCONCLUSIVE_INPUT_GEOMETRY / FAIL
+    std::string status;
     std::string json;
     std::vector<SamplePoint> samples;
-    std::uint64_t nodeCount = 0, sampleCount = 0, candidateCount = 0;
-    std::uint64_t rejectedIndexInvalid = 0, rejectedNonPositive = 0, rejectedOutsideCore = 0;
+    std::uint64_t totalNodes = 0, nodeCount = 0, sampleCount = 0, candidateCount = 0;
+    // 观察完整性计数（正常完成时必须为 0）
+    std::uint64_t indexInvalidCount = 0, duplicateIndexCount = 0;
+    // 固定首个失败原因、互斥的资格分类计数
+    std::uint64_t nonFiniteCount = 0, nonPositiveWeightCount = 0,
+        nonPositiveThicknessCount = 0, outsideCoreCount = 0;
     std::string nodesSha, samplesSha, candidatesSha;
+    std::uint64_t candidateBytes = 0;
     std::vector<std::uint64_t> ranks;
+    std::string coreError; // 核心坐标域/冻结几何判定说明
 };
 
 inline bool WriteFileAtomically(const std::string &path, const std::vector<std::uint8_t> &bytes, std::string &error)
@@ -445,37 +631,58 @@ class StreamFile final
     Sha256 m_sha;
 };
 
-inline bool ExportResultObservation(const WallThicknessHostFeature &wall, const ThicknessSnapshot &snap,
-    const GridGeometry3D &geometry, const CoreBounds &core, const std::string &outputPrefix,
-    Observation &out, std::string &error)
+// 期望值查询仅经由公开 GetThicknessValue；测试调用处绑定，合成覆盖可注入替代。
+using QueryFn = std::function<std::optional<double>(const ThicknessPoint &)>;
+inline bool ExportResultObservation(const QueryFn &query, const ThicknessSnapshot &snap,
+    const GridGeometry3D &geometry, const Options &options, Observation &out, std::string &error)
 {
     out = Observation{};
     out.status = "FAIL";
     if (!snap.nodes || !snap.samples) { error = "result snapshot missing"; return false; }
-    const auto &g = geometry;
-    const auto insideExtent = [&g](const std::array<int, 3> &index) {
-        for (int a = 0; a < 3; ++a)
-            if (index[a] < g.extent[2*a] || index[a] > g.extent[2*a+1]) return false;
-        return true;
-    };
-    const auto insideCore = [&core](const std::array<int, 3> &index) {
-        if (!core.hasCore) return true;
-        for (int a = 0; a < 3; ++a)
-            if (index[a] < core.min[a] || index[a] > core.max[a]) return false;
-        return true;
-    };
+    out.totalNodes = std::uint64_t(snap.nodes->size());
+    out.nodeCount = out.totalNodes;
+    out.sampleCount = std::uint64_t(snap.samples->size());
+    const std::string &outputPrefix = options.outputPrefix;
 
-    // 1) 节点顺序校验：必须有序列、index 字典序严格递增（无重复）
-    out.nodeCount = snap.nodes->size();
-    for (std::size_t i = 1; i < snap.nodes->size(); ++i)
+    // 0) 完整性前置：index 必须在 source extent 内，且严格字典序递增（唯一）。
+    //    越界/重复/乱序 = 观察完整性 FAIL，不得作为排除项隐藏，也不发布半成品。
+    const auto insideExtent = [&geometry](const std::array<int, 3> &index) {
+        for (int a = 0; a < 3; ++a)
+            if (index[a] < geometry.extent[2*a] || index[a] > geometry.extent[2*a+1]) return false;
+        return true;
+    };
+    const auto lessIndex = [](const std::array<int, 3> &l, const std::array<int, 3> &r) {
+        for (int a = 0; a < 3; ++a)
+        {
+            if (l[a] != r[a]) return l[a] < r[a];
+        }
+        return false;
+    };
+    for (std::size_t i = 0; i < snap.nodes->size(); ++i)
     {
-        const auto &a = (*snap.nodes)[i-1].index;
-        const auto &b = (*snap.nodes)[i].index;
-        if (!(a < b) && !(b < a)) { error = "duplicate node index"; return false; }
-        if (!(a < b)) { error = "nodes not sorted by index"; return false; }
+        const auto &index = (*snap.nodes)[i].index;
+        if (!insideExtent(index))
+        {
+            ++out.indexInvalidCount;
+            error = "node index outside source extent";
+            return false;
+        }
+        if (i == 0) continue;
+        const auto &prev = (*snap.nodes)[i - 1].index;
+        if (prev == index)
+        {
+            ++out.duplicateIndexCount;
+            error = "duplicate node index";
+            return false;
+        }
+        if (!lessIndex(prev, index))
+        {
+            error = "nodes not sorted by index";
+            return false;
+        }
     }
 
-    // 2) 完整 nodes 规范流
+    // 1) 完整 nodes 规范流（36 B/记录，LE；index i32×3 + f64×3）
     StreamFile nodes;
     if (!nodes.Open(outputPrefix + ".nodes.bin", error)) return false;
     for (const auto &node : *snap.nodes)
@@ -491,10 +698,9 @@ inline bool ExportResultObservation(const WallThicknessHostFeature &wall, const 
     }
     if (!nodes.Close(out.nodesSha, error)) return false;
 
-    // 3) 完整 samples 规范流（固定字段序，无 padding）
+    // 2) 完整 samples 规范流（121 B/记录，固定字段序，无 padding）
     StreamFile samples;
     if (!samples.Open(outputPrefix + ".samples.bin", error)) return false;
-    out.sampleCount = snap.samples->size();
     for (const auto &sample : *snap.samples)
     {
         std::uint8_t buf[121]{};
@@ -510,105 +716,241 @@ inline bool ExportResultObservation(const WallThicknessHostFeature &wall, const 
     }
     if (!samples.Close(out.samplesSha, error)) return false;
 
-    // 4) 候选池（r3 固定规则）
-    std::vector<const ThicknessNode *> pool;
-    std::vector<std::uint8_t> candidateBytes;
-    for (const auto &node : *snap.nodes)
-    {
-        if (!insideExtent(node.index)) { ++out.rejectedIndexInvalid; continue; }
-        const bool positiveFinite = std::isfinite(node.validWeight) && node.validWeight > 0.0 &&
-            std::isfinite(node.totalWeight) && node.totalWeight > 0.0 &&
-            std::isfinite(node.thickness) && node.thickness > 0.0;
-        if (!positiveFinite) { ++out.rejectedNonPositive; continue; }
-        if (!insideCore(node.index)) { ++out.rejectedOutsideCore; continue; }
-        pool.push_back(&node);
-        AppendI32(candidateBytes, node.index[0]);
-        AppendI32(candidateBytes, node.index[1]);
-        AppendI32(candidateBytes, node.index[2]);
-    }
-    out.candidateCount = pool.size();
-    out.candidatesSha = ShaHex(candidateBytes.data(), candidateBytes.size());
-    if (core.hasCore == false)
-    {
-        // r3 要求固定 core；未提供 core 视为观察前置不完整
-        out.status = "FAIL"; error = "core bounds not provided (MVVCVTK_WALL_CORE_MIN/MAX)";
-        return false;
-    }
-    if (out.candidateCount < 16)
-    {
-        out.status = "INCONCLUSIVE_QUERY_SUPPORT";
-        error.clear();
-    }
-    else
-    {
-        out.status = "OK";
-    }
+    // 3) core 坐标域与冻结几何校验：缺失/畸形/不匹配 => INCONCLUSIVE_INPUT_GEOMETRY，
+    //    绝不以 coreApplied=0 当作成功。
+    std::string coreError = options.core.parseError;
+    if (coreError.empty() && !options.core.hasCore) coreError = "core not provided";
+    if (coreError.empty() && !options.core.frozenR3)
+        coreError = "core does not match frozen r3 ROI-local [96,159]^3";
+    if (coreError.empty() && !options.geometry.hasExpectation)
+        coreError = "frozen geometry expectation not provided";
+    if (coreError.empty() && !options.geometry.parseError.empty())
+        coreError = options.geometry.parseError;
+    if (coreError.empty() && !GeometryMatches(geometry, options.geometry))
+        coreError = "source geometry does not match frozen r3 expectation";
+    out.coreError = coreError;
 
-    // 5) 16 点固定秩抽样（即使 INCONCLUSIVE 也导出点表，但不补点/不重选）
-    const std::size_t n = out.candidateCount;
-    for (int j = 0; j < 16; ++j)
+    std::vector<const ThicknessNode *> pool;
+    bool classificationApplied = false;
+    if (coreError.empty())
     {
-        if (n == 0) break;
-        const auto rank = std::uint64_t(std::floor(double(j) * double(n - 1) / 15.0));
-        out.ranks.push_back(rank);
-        const auto *node = pool[rank];
-        SamplePoint sample;
-        sample.index = {node->index[0], node->index[1], node->index[2]};
-        sample.model = IndexToModel(geometry, node->index);
-        sample.nodeThickness = node->thickness;
-        const ThicknessPoint point{sample.model[0], sample.model[1], sample.model[2]};
-        const auto value = wall.GetThicknessValue(snap.result, point);
-        if (value && std::isfinite(*value) && *value > 0.0)
+        // 4) 资格分类：固定首个失败原因、互斥计数；ELIGIBLE 才进入候选。
+        const auto &core = options.core;
+        const auto insideCore = [&core](const std::array<int, 3> &index) {
+            for (int a = 0; a < 3; ++a)
+                if (index[a] < core.localMin[a] || index[a] > core.localMax[a]) return false;
+            return true;
+        };
+        StreamFile candidates;
+        if (!candidates.Open(outputPrefix + ".candidate-indices.bin", error)) return false;
+        for (const auto &node : *snap.nodes)
         {
-            sample.queryPresent = true; sample.queryValue = *value;
-            std::memcpy(&sample.queryBits, &sample.queryValue, sizeof(sample.queryBits));
+            if (!std::isfinite(node.validWeight) || !std::isfinite(node.totalWeight) ||
+                !std::isfinite(node.thickness))
+            { ++out.nonFiniteCount; continue; }
+            if (node.validWeight <= 0.0 || node.totalWeight <= 0.0)
+            { ++out.nonPositiveWeightCount; continue; }
+            if (node.thickness <= 0.0) { ++out.nonPositiveThicknessCount; continue; }
+            if (!insideCore(node.index)) { ++out.outsideCoreCount; continue; }
+            std::uint8_t record[12]{};
+            std::memcpy(record + 0, &node.index[0], 4);
+            std::memcpy(record + 4, &node.index[1], 4);
+            std::memcpy(record + 8, &node.index[2], 4);
+            candidates.Write(record, sizeof(record));
+            pool.push_back(&node);
         }
-        else
+        if (!candidates.Close(out.candidatesSha, error)) return false;
+        out.candidateCount = std::uint64_t(pool.size());
+        out.candidateBytes = out.candidateCount * 12ULL;
+        const std::uint64_t classified = out.nonFiniteCount + out.nonPositiveWeightCount +
+            out.nonPositiveThicknessCount + out.outsideCoreCount + out.candidateCount;
+        if (classified != out.totalNodes)
+        {
+            out.status = "FAIL";
+            error = "exclusion count reconciliation failed";
+            return false;
+        }
+        classificationApplied = true;
+
+        // 5) N<16：不生成校准表（不补点、不重选、不重复使用节点），保留全部导出。
+        if (out.candidateCount < 16)
         {
             out.status = "INCONCLUSIVE_QUERY_SUPPORT";
         }
-        out.samples.push_back(sample);
+        else
+        {
+            out.status = "OK";
+            const std::uint64_t n = out.candidateCount;
+            if (n - 1 > std::numeric_limits<std::uint64_t>::max() / 15ULL)
+            {
+                out.status = "FAIL";
+                error = "candidate count too large for rank arithmetic";
+                return false;
+            }
+            for (int j = 0; j < 16; ++j)
+            {
+                // 精确整数秩：floor(j*(N-1)/15)，不做浮点近似。
+                const std::uint64_t rank = (std::uint64_t(j) * (n - 1)) / 15ULL;
+                out.ranks.push_back(rank);
+                const auto *node = pool[std::size_t(rank)];
+                SamplePoint sample;
+                sample.index = {node->index[0], node->index[1], node->index[2]};
+                sample.model = IndexToModel(geometry, node->index);
+                sample.nodeThickness = node->thickness;
+                const ThicknessPoint point{sample.model[0], sample.model[1], sample.model[2]};
+                const auto value = query ? query(point) : std::optional<double>{};
+                if (!value) sample.queryStatus = "MISSING";
+                else if (!std::isfinite(*value)) sample.queryStatus = "NONFINITE";
+                else if (*value <= 0.0) sample.queryStatus = "NONPOSITIVE";
+                else
+                {
+                    sample.queryStatus = "VALUE";
+                    sample.queryValue = *value;
+                }
+                if (sample.queryStatus != "VALUE")
+                    out.status = "INCONCLUSIVE_QUERY_SUPPORT";
+                out.samples.push_back(sample);
+            }
+        }
+    }
+    else
+    {
+        out.status = "INCONCLUSIVE_INPUT_GEOMETRY";
+        error.clear();
     }
 
-    // 6) 观察 JSON（不含 seed/outputPath；seed 由调用方另行标注）
+    // 6) 观察 JSON：完整统计/原因分布 + 流元数据 + core 域换算 + 16 点校准表。
+    //    seed/outputPath/时间/进程等标注一律不进入本数值内容流。
+    const auto &st = snap.statistics;
     std::ostringstream json;
     json << std::setprecision(17)
-         << "{\"schema\":\"mvvcvtk-wall-result-observation-v2\""
+         << "{\"schema\":\"mvvcvtk-wall-result-observation-v3\""
          << ",\"status\":\"" << out.status << "\""
-         << ",\"coreApplied\":" << (core.hasCore ? 1 : 0)
-         << ",\"coreMin\":[" << core.min[0] << "," << core.min[1] << "," << core.min[2] << "]"
-         << ",\"coreMax\":[" << core.max[0] << "," << core.max[1] << "," << core.max[2] << "]"
+         << ",\"core\":{\"applied\":" << (options.core.hasCore ? 1 : 0)
+         << ",\"domain\":\"";
+    if (options.core.domain == CoreDomain::ParentIJK) json << "ParentIJK";
+    else if (options.core.domain == CoreDomain::RoiLocalIJK) json << "RoiLocalIJK";
+    else json << "None";
+    json << "\",\"frozenR3\":" << (options.core.frozenR3 ? 1 : 0)
+         << ",\"localMin\":[" << options.core.localMin[0] << "," << options.core.localMin[1]
+         << "," << options.core.localMin[2] << "]"
+         << ",\"localMax\":[" << options.core.localMax[0] << "," << options.core.localMax[1]
+         << "," << options.core.localMax[2] << "]";
+    if (options.core.domain == CoreDomain::ParentIJK)
+    {
+        json << ",\"parentMin\":[" << options.core.parentMin[0] << "," << options.core.parentMin[1]
+             << "," << options.core.parentMin[2] << "]"
+             << ",\"parentMax\":[" << options.core.parentMax[0] << "," << options.core.parentMax[1]
+             << "," << options.core.parentMax[2] << "]"
+             << ",\"roiParentMin\":[" << options.core.roiMin[0] << "," << options.core.roiMin[1]
+             << "," << options.core.roiMin[2] << "]"
+             << ",\"roiParentMax\":[" << options.core.roiMax[0] << "," << options.core.roiMax[1]
+             << "," << options.core.roiMax[2] << "]"
+             << ",\"cropOffset\":[" << options.core.roiMin[0] << "," << options.core.roiMin[1]
+             << "," << options.core.roiMin[2] << "]";
+    }
+    else
+    {
+        json << ",\"parentMin\":null,\"parentMax\":null,\"roiParentMin\":null"
+             << ",\"roiParentMax\":null,\"cropOffset\":null";
+    }
+    json << ",\"error\":\"" << JsonEscape(out.coreError) << "\"}"
+         << ",\"geometry\":{\"validated\":"
+         << ((options.geometry.hasExpectation && out.coreError.empty()) ? 1 : 0)
+         << ",\"dimensions\":[" << geometry.dimensions[0] << "," << geometry.dimensions[1]
+         << "," << geometry.dimensions[2] << "]"
+         << ",\"spacing\":[" << geometry.spacing[0] << "," << geometry.spacing[1]
+         << "," << geometry.spacing[2] << "]"
+         << ",\"extent\":[" << geometry.extent[0] << "," << geometry.extent[1] << ","
+         << geometry.extent[2] << "," << geometry.extent[3] << ","
+         << geometry.extent[4] << "," << geometry.extent[5] << "]"
+         << ",\"coordinateFrame\":\"" << JsonEscape(geometry.coordinateFrame) << "\"}"
+         << ",\"totalNodes\":" << out.totalNodes
          << ",\"nodeCount\":" << out.nodeCount
          << ",\"sampleCount\":" << out.sampleCount
+         << ",\"indexInvalidCount\":" << out.indexInvalidCount
+         << ",\"duplicateIndexCount\":" << out.duplicateIndexCount
+         << ",\"classificationApplied\":" << (classificationApplied ? 1 : 0)
+         << ",\"exclusions\":{\"nonFinite\":" << out.nonFiniteCount
+         << ",\"nonPositiveWeight\":" << out.nonPositiveWeightCount
+         << ",\"nonPositiveThickness\":" << out.nonPositiveThicknessCount
+         << ",\"outsideFixedCore\":" << out.outsideCoreCount
+         << ",\"eligible\":" << out.candidateCount << "}"
          << ",\"candidateCount\":" << out.candidateCount
-         << ",\"rejectedIndexInvalid\":" << out.rejectedIndexInvalid
-         << ",\"rejectedNonPositive\":" << out.rejectedNonPositive
-         << ",\"rejectedOutsideCore\":" << out.rejectedOutsideCore
-         << ",\"nodesSha256\":\"" << out.nodesSha << "\""
-         << ",\"samplesSha256\":\"" << out.samplesSha << "\""
-         << ",\"candidatesSha256\":\"" << out.candidatesSha << "\""
+         << ",\"candidateBytes\":" << out.candidateBytes
+         << ",\"candidateIndicesSha256\":";
+    if (classificationApplied) json << "\"" << out.candidatesSha << "\"";
+    else json << "null";
+    json << ",\"nodes\":{\"schema\":\"mvvcvtk-wall-nodes-v1\",\"recordBytes\":36,"
+         << "\"byteOrder\":\"little-endian\",\"count\":" << out.nodeCount
+         << ",\"sha256\":\"" << out.nodesSha << "\"}"
+         << ",\"samples\":{\"schema\":\"mvvcvtk-wall-samples-v1\",\"recordBytes\":121,"
+         << "\"byteOrder\":\"little-endian\",\"count\":" << out.sampleCount
+         << ",\"sha256\":\"" << out.samplesSha << "\"}"
+         << ",\"statistics\":{\"sampleCount\":" << st.sampleCount
+         << ",\"validCount\":" << st.validCount
+         << ",\"evaluatedArea\":" << st.evaluatedArea
+         << ",\"validArea\":" << st.validArea
+         << ",\"coverage\":" << st.coverage
+         << ",\"minimum\":";
+    if (st.minimum) json << *st.minimum; else json << "null";
+    json << ",\"maximum\":";
+    if (st.maximum) json << *st.maximum; else json << "null";
+    json << ",\"mean\":";
+    if (st.mean) json << *st.mean; else json << "null";
+    json << ",\"minimumSample\":";
+    if (st.minimumSample) json << *st.minimumSample; else json << "null";
+    json << ",\"maximumSample\":";
+    if (st.maximumSample) json << *st.maximumSample; else json << "null";
+    json << ",\"quantiles\":[";
+    for (std::size_t i = 0; i < st.quantiles.size(); ++i)
+    {
+        if (i) json << ",";
+        if (st.quantiles[i]) json << *st.quantiles[i]; else json << "null";
+    }
+    json << "],\"histogramAreas\":[";
+    for (std::size_t i = 0; i < st.histogramAreas.size(); ++i)
+    {
+        if (i) json << ",";
+        json << st.histogramAreas[i];
+    }
+    json << "],\"histogramBelowArea\":" << st.histogramBelowArea
+         << ",\"histogramAboveArea\":" << st.histogramAboveArea
+         << ",\"reasonCounts\":{";
+    const std::size_t validityCount = static_cast<std::size_t>(ThicknessValidity::Count);
+    for (std::size_t i = 0; i < validityCount; ++i)
+    {
+        if (i) json << ",";
+        json << "\"" << ValidityName(static_cast<ThicknessValidity>(i)) << "\":"
+             << st.reasonCounts[i];
+    }
+    json << "},\"reasonAreas\":{";
+    for (std::size_t i = 0; i < validityCount; ++i)
+    {
+        if (i) json << ",";
+        json << "\"" << ValidityName(static_cast<ThicknessValidity>(i)) << "\":"
+             << st.reasonAreas[i];
+    }
+    json << "}}"
          << ",\"ranks\":[";
     for (std::size_t i = 0; i < out.ranks.size(); ++i) { if (i) json << ","; json << out.ranks[i]; }
-    json << "],\"samples\":[";
+    json << "],\"calibrationCount\":" << out.samples.size()
+         << ",\"calibration\":[";
     for (std::size_t i = 0; i < out.samples.size(); ++i)
     {
         const auto &s = out.samples[i];
         if (i) json << ",";
         json << "{\"index\":[" << s.index[0] << "," << s.index[1] << "," << s.index[2] << "]"
-             << ",\"modelBits\":[" << std::hex;
-        for (int a = 0; a < 3; ++a)
-        {
-            std::uint64_t bits = 0; std::memcpy(&bits, &s.model[a], 8);
-            if (a) json << ",";
-            json << "\"" << std::setw(16) << std::setfill('0') << bits << "\"";
-        }
-        json << std::dec << std::setfill(' ') << "],\"model\":[";
-        for (int a = 0; a < 3; ++a) { if (a) json << ","; json << s.model[a]; }
-        json << "],\"nodeThickness\":" << s.nodeThickness
-             << ",\"queryPresent\":" << (s.queryPresent ? 1 : 0)
-             << ",\"queryValue\":" << (s.queryPresent ? s.queryValue : 0.0)
-             << ",\"queryBits\":\"" << std::setw(16) << std::setfill('0') << std::hex << s.queryBits
-             << std::dec << std::setfill(' ') << "\"}";
+             << ",\"model\":[" << s.model[0] << "," << s.model[1] << "," << s.model[2] << "]"
+             << ",\"modelBits\":[\"" << HexBits(s.model[0]) << "\",\""
+             << HexBits(s.model[1]) << "\",\"" << HexBits(s.model[2]) << "\"]"
+             << ",\"nodeThickness\":" << s.nodeThickness
+             << ",\"queryStatus\":\"" << s.queryStatus << "\""
+             << ",\"queryValue\":"
+             << (s.queryStatus == "VALUE" ? s.queryValue : 0.0)
+             << ",\"queryBits\":\""
+             << (s.queryStatus == "VALUE" ? HexBits(s.queryValue) : s.queryStatus)
+             << "\"}";
     }
     json << "]}";
     out.json = json.str();
