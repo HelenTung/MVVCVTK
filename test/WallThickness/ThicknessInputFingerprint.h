@@ -682,6 +682,20 @@ inline bool ExportResultObservation(const QueryFn &query, const ThicknessSnapsho
         }
     }
 
+    // 0b) core 坐标域与冻结几何校验（在任何发布/候选之前完成）：
+    //     缺失/畸形/不匹配 => INCONCLUSIVE_INPUT_GEOMETRY，绝不以 coreApplied=0 当作成功。
+    std::string coreError = options.core.parseError;
+    if (coreError.empty() && !options.core.hasCore) coreError = "core not provided";
+    if (coreError.empty() && !options.core.frozenR3)
+        coreError = "core does not match frozen r3 ROI-local [96,159]^3";
+    if (coreError.empty() && !options.geometry.hasExpectation)
+        coreError = "frozen geometry expectation not provided";
+    if (coreError.empty() && !options.geometry.parseError.empty())
+        coreError = options.geometry.parseError;
+    if (coreError.empty() && !GeometryMatches(geometry, options.geometry))
+        coreError = "source geometry does not match frozen r3 expectation";
+    out.coreError = coreError;
+
     // 1) 完整 nodes 规范流（36 B/记录，LE；index i32×3 + f64×3）
     StreamFile nodes;
     if (!nodes.Open(outputPrefix + ".nodes.bin", error)) return false;
@@ -716,20 +730,7 @@ inline bool ExportResultObservation(const QueryFn &query, const ThicknessSnapsho
     }
     if (!samples.Close(out.samplesSha, error)) return false;
 
-    // 3) core 坐标域与冻结几何校验：缺失/畸形/不匹配 => INCONCLUSIVE_INPUT_GEOMETRY，
-    //    绝不以 coreApplied=0 当作成功。
-    std::string coreError = options.core.parseError;
-    if (coreError.empty() && !options.core.hasCore) coreError = "core not provided";
-    if (coreError.empty() && !options.core.frozenR3)
-        coreError = "core does not match frozen r3 ROI-local [96,159]^3";
-    if (coreError.empty() && !options.geometry.hasExpectation)
-        coreError = "frozen geometry expectation not provided";
-    if (coreError.empty() && !options.geometry.parseError.empty())
-        coreError = options.geometry.parseError;
-    if (coreError.empty() && !GeometryMatches(geometry, options.geometry))
-        coreError = "source geometry does not match frozen r3 expectation";
-    out.coreError = coreError;
-
+    // 3) 资格分类（仅在 core/几何校验通过时进行）。
     std::vector<const ThicknessNode *> pool;
     bool classificationApplied = false;
     if (coreError.empty())
