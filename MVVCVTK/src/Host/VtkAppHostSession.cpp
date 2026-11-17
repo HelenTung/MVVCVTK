@@ -2051,7 +2051,7 @@ HostInternal::RenderResult VtkAppHostSession::Impl::SendRender(
                 static_cast<HostInternal::RenderStatus>(
                     static_cast<std::uint8_t>(view.status)),
                 view.sceneEpoch,
-                view.durationUs});
+                0});
         }
     }
     catch (...) { result.status = HostInternal::RenderStatus::Failed; }
@@ -2102,8 +2102,7 @@ HostRenderResult VtkAppHostSession::SendRender(const HostRenderRequest& request)
         result.views.push_back(HostViewRenderResult{
             view.viewId,
             static_cast<HostRenderStatus>(static_cast<std::uint8_t>(view.status)),
-            view.sceneEpoch,
-            view.durationUs});
+            view.sceneEpoch});
     }
     return result;
 }

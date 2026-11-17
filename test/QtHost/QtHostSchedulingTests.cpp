@@ -127,8 +127,7 @@ void DumpSchedulingState(
         for (const auto& view : render->views) {
             std::cerr << "  render.view=" << view.viewId
                       << " status=" << static_cast<int>(view.status)
-                      << " sceneEpoch=" << view.sceneEpoch
-                      << " durationUs=" << view.durationUs << '\n';
+                      << " sceneEpoch=" << view.sceneEpoch << '\n';
         }
     } else {
         std::cerr << "  render=<none>\n";

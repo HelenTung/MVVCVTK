@@ -186,6 +186,8 @@ void QtHostPump::SendRender()
     const std::uint64_t frameStartUs = isTimingOn ? GetSteadyNowUs() : 0;
     QElapsedTimer clock; clock.start();
     const auto result = session->SendRender(request);
+    const auto renderDurationUs = static_cast<std::uint64_t>(clock.nsecsElapsed() / 1000);
+    m_lastRenderDurationUs = renderDurationUs;
     if (onTiming) onTiming("Host.Render", clock.nsecsElapsed());
     if (isTimingOn) {
         const std::uint64_t frameEndUs = GetSteadyNowUs();
@@ -195,7 +197,7 @@ void QtHostPump::SendRender()
                   << " gap_us=" << (s_lastFrameEndUs ? frameStartUs - s_lastFrameEndUs : 0);
         for (const auto& view : result.views) {
             std::cout << " " << view.viewId << ':' << static_cast<int>(view.status)
-                      << ':' << view.durationUs;
+                      << ':' << renderDurationUs;
         }
         std::cout << '\n';
         s_lastFrameEndUs = frameEndUs;
@@ -209,7 +211,7 @@ void QtHostPump::SendRender()
     for (const auto& view : result.views) {
         if (view.status == HostRenderStatus::Rendered && onViewRendered) onViewRendered(view);
         if (onTiming && view.status == HostRenderStatus::Rendered)
-            onTiming("Render." + QString::fromStdString(view.viewId), static_cast<qint64>(view.durationUs) * 1000);
+            onTiming("Render." + QString::fromStdString(view.viewId), static_cast<qint64>(renderDurationUs) * 1000);
         wasRendered = wasRendered || view.status == HostRenderStatus::Rendered;
         if (view.status == HostRenderStatus::Rendered || view.status == HostRenderStatus::Unchanged)
             m_pending.erase(view.viewId);

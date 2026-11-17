@@ -802,6 +802,7 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
             output.status = HostRenderStatus::Deferred;
         }
         else if (view.pendingRenderEpoch != 0) {
+            std::uint64_t durationUs = 0;
             // 状态由 VTK observer 自身拥有；异常路径不留下指向调用栈的 clientData。
             auto observer = vtkSmartPointer<RenderObserver>::New();
             const auto tag = window->AddObserver(vtkCommand::EndEvent, observer);
@@ -814,7 +815,7 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
                 }
                 const auto start = std::chrono::steady_clock::now();
                 const bool isSent = tag != 0 && view.context->SendRender();
-                output.durationUs = static_cast<std::uint64_t>(
+                durationUs = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - start).count());
                 output.status = isSent && observer->isComplete
@@ -827,7 +828,7 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
                 view.renderedEpoch = epoch;
                 m_sceneStates[index].renderedEpoch = epoch;
                 if (view.interaction.update) view.interaction.update->SetRenderComplete(
-                    std::max<std::uint64_t>(1, output.durationUs));
+                    std::max<std::uint64_t>(1, durationUs));
             }
         }
         if (output.status == HostRenderStatus::Stopped)

@@ -15825,7 +15825,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     runtime.pump.onViewRendered = [this, &runtime](const HostViewRenderResult& rendered) {
         const auto session = runtime.runtime.GetSession();
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
-        if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), rendered.durationUs);
+        if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), runtime.pump.GetLastRenderDurationUs());
     };
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }

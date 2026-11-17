@@ -34,6 +34,7 @@ public:
     std::function<void(const QString&)> onPhaseStarting;
     std::uint64_t GetUpdateCount() const { return m_updateCount; }
     std::uint64_t GetRenderCount() const { return m_renderCount; }
+    std::uint64_t GetLastRenderDurationUs() const { return m_lastRenderDurationUs; }
     QJsonObject GetDiagnostics() const;
     bool GetIsRenderPending(const std::string& id) const { return m_pending.count(id) != 0 || m_signal->isQueued.load(); }
     bool GetIsViewPending(const std::string& id) const { return m_pending.count(id) != 0; }
@@ -54,6 +55,7 @@ private:
     std::chrono::steady_clock::time_point m_nextFrame{};
     std::uint64_t m_updateCount = 0;
     std::uint64_t m_renderCount = 0;
+    std::uint64_t m_lastRenderDurationUs = 0;
     std::uint64_t m_updateFailures = 0, m_pendingUpdateFailures = 0;
     QJsonArray m_failureSamples;
 };

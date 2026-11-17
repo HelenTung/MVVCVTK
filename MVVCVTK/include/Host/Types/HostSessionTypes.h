@@ -194,8 +194,6 @@ struct HostViewRenderResult final {
     std::string viewId;
     HostRenderStatus status = HostRenderStatus::Failed;
     std::uint64_t sceneEpoch = 0;
-    // B2 Phase 1 deprecated; removal in B4.
-    std::uint64_t durationUs = 0;
 };
 
 // B3 Phase 1 deprecated projection of HostInternal::RenderResult; removal in B5.
