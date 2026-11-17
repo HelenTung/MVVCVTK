@@ -1772,30 +1772,30 @@ bool SurfaceDeterminationHostFeature::Impl::SetObjectPicking(bool enabled)
 InteractionResult SurfaceDeterminationHostFeature::Impl::OnObjectInput(const InteractionEvent& event)
 {
     if(event.eventKind!=InteractionEventKind::PrimaryPress&&event.eventKind!=InteractionEventKind::SecondaryPress
-        &&event.eventKind!=InteractionEventKind::MiddlePress)return {true,true,true,InteractionFailureReason::None};
+        &&event.eventKind!=InteractionEventKind::MiddlePress)return {true,true,true};
     if(!GetIsOwnerThread()||!m_isAttached||m_isDetaching||!GetState().isObjectPickingEnabled||!m_views||!m_host)return {};
     const auto generation=GetDisplayGeneration();
     const auto target=m_host->GetDisplayTarget(event.viewId,"surface");
-    if(!generation||!target||target->display.data!=generation->meshRevision||!(target->display.operation==m_displayOperation.operation))return {true,true,true,InteractionFailureReason::None};
+    if(!generation||!target||target->display.data!=generation->meshRevision||!(target->display.operation==m_displayOperation.operation))return {true,true,true};
     const auto view=m_views->GetInputView({event.viewId,false,HostRenderViewRole::Auxiliary});
     const auto lease=view?view->lease.lock():nullptr;
-    if(!view||!lease||!lease->GetIsActive()||!lease->GetIsOwnerThread()||!view->renderer)return {true,true,true,InteractionFailureReason::None};
+    if(!view||!lease||!lease->GetIsActive()||!lease->GetIsOwnerThread()||!view->renderer)return {true,true,true};
     std::optional<std::uint64_t> face;
     for(const auto& binding:m_bindings)if(binding.viewId==event.viewId) {
         if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))face=mesh->GetDisplay().GetPickedFace(event.x,event.y,view->renderer);
         else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))face=slice->GetDisplay().GetPickedFace(event.x,event.y,view->renderer);
         break;
     }
-    if(!face||!generation->objects)return {true,true,true,InteractionFailureReason::None};
+    if(!face||!generation->objects)return {true,true,true};
     const auto& objects=*generation->objects;
     std::size_t first=0,last=objects.size();
     while(first<last){const auto middle=first+(last-first)/2;const auto object=objects[middle];
         if(*face>=object.firstTriangle&&*face-object.firstTriangle>=object.triangleCount)first=middle+1;else last=middle;}
-    if(first==objects.size())return {true,true,true,InteractionFailureReason::None};
+    if(first==objects.size())return {true,true,true};
     const auto object=objects[first];
-    if(*face<object.firstTriangle||*face-object.firstTriangle>=object.triangleCount)return {true,true,true,InteractionFailureReason::None};
+    if(*face<object.firstTriangle||*face-object.firstTriangle>=object.triangleCount)return {true,true,true};
     const bool succeeded=SetObjectSelection({generation->dataRevision,object.objectIndex,false});
-    return {true,true,succeeded,succeeded?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+    return {true,true,succeeded};
 }
 
 void SurfaceDeterminationHostFeature::Impl::ApplyLayerVisibility()

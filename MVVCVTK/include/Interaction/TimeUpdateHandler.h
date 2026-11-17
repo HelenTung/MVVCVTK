@@ -20,7 +20,7 @@ public:
     TimeUpdateHandler(RenderUpdatePort* updatePort,
         vtkRenderWindow* renderWindow);
 
-    InteractionResult Send(const InteractionEvent& eve) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionInternal::RouterEvent& eve) override;
 
 private:
     // 均为非拥有观察指针；StdViewContext 持有对应对象，并在 port/window 换绑时重建 Router。

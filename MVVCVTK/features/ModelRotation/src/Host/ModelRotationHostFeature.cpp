@@ -346,12 +346,10 @@ public:
     InteractionResult OnInput(const InteractionEvent& event)
     {
         const auto result = [](bool succeeded) {
-            return InteractionResult{ true, true, succeeded, succeeded
-                ? InteractionFailureReason::None : InteractionFailureReason::StateRejected };
+            return InteractionResult{ true, true, succeeded };
         };
         if (!SetCompletion()) return {};
         const bool isCancel = event.eventKind == InteractionEventKind::Cancel
-            || event.eventKind == InteractionEventKind::Exit
             || event.actionId=="interaction.cancel";
         if (isCancel && m_gesture) return result(StopGesture());
         if (m_gesture) {
@@ -450,7 +448,7 @@ bool ModelRotationHostFeature::AttachHost(const HostFeatureContext& context)
             ModelRotationRequest request;request.action=ModelRotationAction::Undo;
             const auto admission=f->SendRequest(request);
             const bool ok=admission.status==ModelRotationAdmissionStatus::Accepted;
-            return InteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+            return InteractionResult{true,true,ok};
         }
         auto routed=event;routed.actionId=std::string(action);return f->m_impl->OnInput(routed);
     };

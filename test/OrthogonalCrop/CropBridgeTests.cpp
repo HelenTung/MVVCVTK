@@ -318,7 +318,7 @@ bool GetInputCancelRetry() {
     f.service->isCleanupFailing=true;event.eventKind=InteractionEventKind::Cancel;
     const auto failed=f.bridge.SendWidgetInput(event);
     f.service->isCleanupFailing=false;
-    if(!Check(!failed.isSucceeded&&failed.failureReason==InteractionFailureReason::CleanupRejected
+    if(!Check(!failed.isSucceeded&&failed.isHandled&&failed.isPropagationStopped
         &&f.bridge.GetInputGestureActive(),"失败取消丢失原生控件捕获"))return false;
     f.service->isCleanupFailing=false;
     return Check(f.bridge.SendWidgetInput(event).isSucceeded&&!f.bridge.GetInputGestureActive()

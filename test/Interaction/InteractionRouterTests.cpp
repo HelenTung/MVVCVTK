@@ -156,7 +156,7 @@ public:
         return m_releaseKind;
     }
 
-    InteractionResult Send(const InteractionEvent& event) override
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
     {
         return m_callback ? m_callback(event) : InteractionResult{};
     }
@@ -186,6 +186,14 @@ InteractionEvent BuildEvent(InteractionEventKind eventKind)
 {
     InteractionEvent event;
     event.eventKind = eventKind;
+    return event;
+}
+
+InteractionInternal::RouterEvent BuildRouterEvent(
+    InteractionInternal::RouterEventKind kind)
+{
+    InteractionInternal::RouterEvent event;
+    event.routerKind = kind;
     return event;
 }
 
@@ -229,17 +237,19 @@ void StartBroadcastCase(int& failureCount)
             ++firstCount;
             return InteractionResult{ true, false };
         },
-        std::vector<InteractionEventKind>{ InteractionEventKind::Timer }));
+        std::vector<InteractionEventKind>{},
+        std::vector<InteractionInternal::RouterEventKind>{ InteractionInternal::RouterEventKind::Timer }));
 
     router.AttachHandler(std::make_unique<InputCallbackHandler>(
         [&secondCount](const InteractionEvent&) {
             ++secondCount;
             return InteractionResult{ true, true };
         },
-        std::vector<InteractionEventKind>{ InteractionEventKind::Timer }));
+        std::vector<InteractionEventKind>{},
+        std::vector<InteractionInternal::RouterEventKind>{ InteractionInternal::RouterEventKind::Timer }));
 
     const auto result = router.Dispatch(
-        BuildEvent(InteractionEventKind::Timer), RouterDispatchMode::Broadcast);
+        BuildRouterEvent(InteractionInternal::RouterEventKind::Timer), RouterDispatchMode::Broadcast);
     SetExpect(result.isHandled, "Broadcast should aggregate handled state.", failureCount);
     SetExpect(result.isPropagationStopped,
         "Broadcast should aggregate propagation state.", failureCount);
@@ -352,8 +362,7 @@ void StartFailureCase(int& failureCount)
             return InteractionResult{
                 true,
                 true,
-                false,
-                InteractionFailureReason::StateRejected };
+                false };
         },
         std::vector<InteractionEventKind>{ InteractionEventKind::PrimaryPress }));
     const auto routed = router.Dispatch(
@@ -361,8 +370,7 @@ void StartFailureCase(int& failureCount)
         RouterDispatchMode::FirstMatch);
     SetExpect(routed.isHandled
             && routed.isPropagationStopped
-            && !routed.isSucceeded
-            && routed.failureReason == InteractionFailureReason::None,
+            && !routed.isSucceeded,
         "Router public result should carry only the three booleans after D-13.",
         failureCount);
 
@@ -372,29 +380,20 @@ void StartFailureCase(int& failureCount)
 void StartInternalRoutingTypesCase(int& failureCount)
 {
     using namespace InteractionInternal;
-    const bool kinds =
-        GetRouterEventKind(InteractionEventKind::Timer) == RouterEventKind::Timer
-        && GetRouterEventKind(InteractionEventKind::ViewInteraction)
-            == RouterEventKind::ViewInteraction
-        && GetRouterEventKind(InteractionEventKind::Exit) == RouterEventKind::Exit
-        && !GetRouterEventKind(InteractionEventKind::PrimaryPress).has_value()
-        && GetInteractionEventKind(RouterEventKind::Timer)
-            == InteractionEventKind::Timer;
-    SetExpect(kinds,
-        "Router-internal kinds should cover timer/view/exit only.", failureCount);
-
-    const InteractionResult failed{
-        true, true, false, ::InteractionFailureReason::RenderRejected};
-    const auto routed = ToRouterResult(failed);
-    const auto internalFailure = routed.failureReason
-        == InteractionInternal::InteractionFailureReason::RenderRejected;
-    const auto publicResult = ToPublicResult(routed);
-    SetExpect(internalFailure
+    const InteractionEvent payload = BuildEvent(InteractionEventKind::PrimaryPress);
+    const RouterEvent input{payload, std::nullopt};
+    const RouterEvent timer{InteractionEvent{}, RouterEventKind::Timer};
+    const RouterEvent exit{InteractionEvent{}, RouterEventKind::Exit};
+    const RouterInteractionResult failed{
+        true, true, false, InteractionFailureReason::RenderRejected};
+    const auto publicResult = ToPublicResult(failed);
+    SetExpect(!input.routerKind.has_value()
+            && timer.routerKind == RouterEventKind::Timer
+            && exit.routerKind == RouterEventKind::Exit
             && publicResult.isHandled
             && publicResult.isPropagationStopped
-            && !publicResult.isSucceeded
-            && publicResult.failureReason == ::InteractionFailureReason::None,
-        "Internal failure reasons must not cross back to the public result.",
+            && !publicResult.isSucceeded,
+        "RouterEvent kinds and public three-boolean projection must stay separated.",
         failureCount);
 }
 
@@ -518,8 +517,7 @@ void StartCaptureRetryCase(int& failureCount)
                             return InteractionResult{
                                 false,
                                 false,
-                                false,
-                                InteractionFailureReason::StateRejected };
+                                false };
                         }
                         if (captured.eventKind
                             == InteractionEventKind::SecondaryRelease) {
@@ -528,8 +526,7 @@ void StartCaptureRetryCase(int& failureCount)
                                 return InteractionResult{
                                     true,
                                     true,
-                                    false,
-                                    InteractionFailureReason::CleanupRejected };
+                                    false };
                             }
                         }
                         return InteractionResult{ true, true };
@@ -598,10 +595,7 @@ void StartCancelCase(int& failureCount)
                         return InteractionResult{
                             true,
                             true,
-                            !isCaptureCancelFailing,
-                            isCaptureCancelFailing
-                                ? InteractionFailureReason::CleanupRejected
-                                : InteractionFailureReason::None };
+                            !isCaptureCancelFailing };
                     });
                 return routed;
             } },
@@ -616,10 +610,7 @@ void StartCancelCase(int& failureCount)
             return InteractionResult{
                 false,
                 false,
-                !isTrailingCancelFailing,
-                isTrailingCancelFailing
-                    ? InteractionFailureReason::CleanupRejected
-                    : InteractionFailureReason::None };
+                !isTrailingCancelFailing };
         },
         std::vector<InteractionEventKind>{}));
 
@@ -661,7 +652,7 @@ void StartCaptureNonPointerCase(int& failureCount)
                     return InteractionDispatch{
                         InteractionResult{ true, false }, nullptr };
                 }
-                if (event.eventKind == InteractionEventKind::Timer) {
+                if (event.eventKind == InteractionEventKind::None) {
                     ++timerCount;
                     return InteractionDispatch{};
                 }
@@ -683,7 +674,7 @@ void StartCaptureNonPointerCase(int& failureCount)
     router.Dispatch(BuildEvent(InteractionEventKind::PrimaryPress));
     router.Dispatch(BuildEvent(InteractionEventKind::KeyPress));
     router.Dispatch(
-        BuildEvent(InteractionEventKind::Timer),
+        BuildRouterEvent(InteractionInternal::RouterEventKind::Timer),
         RouterDispatchMode::Broadcast);
     router.Dispatch(BuildEvent(InteractionEventKind::PrimaryRelease));
 
@@ -718,7 +709,6 @@ void StartCaptureReentrancyCase(int& failureCount)
         BuildEvent(InteractionEventKind::KeyPress));
     SetExpect(
         outer.isHandled && !nested.isSucceeded
-            && nested.failureReason == InteractionFailureReason::None
             && !wasAttachAccepted && !wasClearAccepted,
         "Router mutations and nested dispatch should be rejected in callbacks.",
         failureCount);
@@ -736,8 +726,7 @@ void StartAtomicCaptureCase(int& failureCount)
                     routed.result = {
                         true,
                         true,
-                        false,
-                        InteractionFailureReason::StateRejected };
+                        false };
                     routed.capture = std::make_unique<TestCapture>(
                         InteractionCaptureKey{ 11, 15 },
                         InteractionEventKind::PrimaryRelease,
@@ -888,7 +877,7 @@ void StartNativeWidgetCase(int& failureCount)
     binding.getIsCaptureActive=[&](std::string_view){return input.active;};
     binding.onBindingsChanged=[&](const std::vector<EffectiveBinding>& values){if(!input.active)FeatureSupport::SetWidgetBindings(widget,values,{{"test.widget.drag",vtkWidgetEvent::Translate}});};
     binding.onAction=[&](std::string_view,const InteractionEvent& e,const std::optional<HostSemanticTarget>&){
-        if(e.eventKind==InteractionEventKind::Cancel){if(input.failCleanup)return InteractionResult{true,true,false,InteractionFailureReason::CleanupRejected};widget->StopGesture();input.active=false;return InteractionResult{true,true,true};}
+        if(e.eventKind==InteractionEventKind::Cancel){if(input.failCleanup)return InteractionResult{true,true,false};widget->StopGesture();input.active=false;return InteractionResult{true,true,true};}
         if(e.eventKind==InteractionEventKind::PrimaryPress)input.active=true;return InteractionResult{true,false,true};
     };
     SetExpect(registry.GetFeaturePort().AttachInput(std::move(binding)),"原生控件动作装配失败",failureCount);

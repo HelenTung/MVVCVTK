@@ -45,17 +45,18 @@ Viewer3DHandler::~Viewer3DHandler()
     }
 }
 
-InteractionResult Viewer3DHandler::Send(const InteractionEvent& eve)
+InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
+    const InteractionInternal::RouterEvent& route)
 {
+    const InteractionEvent& eve=route.event;
+    using InteractionInternal::InteractionFailureReason;
     const auto getResult = [](
         const bool isSucceeded,
         const InteractionFailureReason failureReason,
         const bool isPropagationStopped = true) {
-        InteractionResult result{ true, isPropagationStopped };
-        result.isSucceeded = isSucceeded;
-        result.failureReason = isSucceeded
-            ? InteractionFailureReason::None : failureReason;
-        return result;
+        return InteractionInternal::RouterInteractionResult{
+            true, isPropagationStopped, isSucceeded,
+            isSucceeded ? InteractionFailureReason::None : failureReason };
     };
 
     if (m_isModelDrag || (!m_isDragging && eve.toolMode == ToolMode::ModelTransform))
@@ -210,8 +211,7 @@ InteractionResult Viewer3DHandler::SetModelDrag(const InteractionEvent& event)
         && event.eventKind != InteractionEventKind::PrimaryPress
         && event.eventKind != InteractionEventKind::SecondaryPress) return {};
     const auto result = [](bool succeeded) {
-        return InteractionResult{true,true,succeeded, succeeded
-            ? InteractionFailureReason::None : InteractionFailureReason::StateRejected};
+        return InteractionResult{true,true,succeeded};
     };
     if (!m_modelPort || !m_statePort || !m_updatePort || !m_renderer) return result(false);
     auto* port = dynamic_cast<FeatureModelTransformPort*>(m_modelPort);
@@ -226,7 +226,6 @@ InteractionResult Viewer3DHandler::SetModelDrag(const InteractionEvent& event)
         return result(true);
     }
     const bool isCancel = event.eventKind == InteractionEventKind::Cancel
-        || event.eventKind == InteractionEventKind::Exit
         || event.toolMode != ToolMode::ModelTransform;
     if (m_isModelDrag && isCancel) {
         if (!port->StopTransform(m_modelToken)

@@ -2369,7 +2369,7 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         ActionContext c;c.viewId=event.viewId;c.area=event.area;const auto result=trigger(id,c,false);
         const bool success=result.GetAdmission()==ActionAdmissionStatus::Accepted
             &&(!result.GetFinalStatus()||*result.GetFinalStatus()==ActionFinalStatus::Completed);
-        return InteractionResult{true,true,success,success?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+        return InteractionResult{true,true,success};
     };
     if(!context.host->AttachInput(std::move(binding))){(void)m_current->DetachHost();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;return false;}
     return true;

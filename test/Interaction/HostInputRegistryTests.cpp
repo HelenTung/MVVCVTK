@@ -335,28 +335,21 @@ void StartCaptureAndDetachCase(int& failureCount)
             return InteractionResult{
                 false,
                 false,
-                false,
-                InteractionFailureReason::StateRejected };
+                false };
         }
         if (event.eventKind == InteractionEventKind::PrimaryRelease) {
             ++releaseCount;
             return InteractionResult{
                 true,
                 true,
-                releaseCount > 1,
-                releaseCount > 1
-                    ? InteractionFailureReason::None
-                    : InteractionFailureReason::CleanupRejected };
+                releaseCount > 1 };
         }
         if (event.eventKind == InteractionEventKind::Cancel) {
             ++cancelCount;
             return InteractionResult{
                 true,
                 true,
-                !isCancelFailing,
-                isCancelFailing
-                    ? InteractionFailureReason::CleanupRejected
-                    : InteractionFailureReason::None };
+                !isCancelFailing };
         }
         return InteractionResult{};
     };
@@ -423,8 +416,7 @@ void StartAtomicPressCase(int& failureCount)
             return InteractionResult{
                 true,
                 true,
-                false,
-                InteractionFailureReason::StateRejected };
+                false };
         }
         return InteractionResult{};
     };
@@ -791,9 +783,7 @@ void StartFailedPressCaptureRetainCase(int& failureCount)
         if (event.eventKind == InteractionEventKind::PrimaryPress) {
             ++pressCount;
             isCaptureActive = true;
-            return InteractionResult{ true, true, isPressSucceeded,
-                isPressSucceeded ? InteractionFailureReason::None
-                                 : InteractionFailureReason::StateRejected };
+            return InteractionResult{ true, true, isPressSucceeded };
         }
         if (event.eventKind == InteractionEventKind::PointerMove) {
             ++moveCount;

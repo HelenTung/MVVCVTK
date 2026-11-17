@@ -9,23 +9,20 @@
 // Interaction 层只传播稳定语义；VTK 原始事件编号由 RenderContext 在适配边界统一转换。
 enum class InteractionEventKind
 {
-    None,
-    Timer, // Deprecated in B2 Phase 1: router-internal event; removal in B4.
-    WheelForward,
-    WheelBackward,
-    PrimaryPress,
-    PrimaryRelease,
-    SecondaryPress,
-    SecondaryRelease,
-    MiddlePress,
-    MiddleRelease,
-    PointerMove,
-    KeyPress,
-    KeyRelease,
-    TextInput,
-    ViewInteraction, // Deprecated in B2 Phase 1: router-internal; removal in B4.
-    Exit,            // Deprecated in B2 Phase 1: router-internal; removal in B4.
-    Cancel
+    None = 0,
+    WheelForward = 2,
+    WheelBackward = 3,
+    PrimaryPress = 4,
+    PrimaryRelease = 5,
+    SecondaryPress = 6,
+    SecondaryRelease = 7,
+    MiddlePress = 8,
+    MiddleRelease = 9,
+    PointerMove = 10,
+    KeyPress = 11,
+    KeyRelease = 12,
+    TextInput = 13,
+    Cancel = 16
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -79,20 +76,9 @@ struct InteractionEvent
 //   isPropagationStopped = true → RenderContext 应阻止底层事件继续传播
 //   isSucceeded          = false → 事件已接管，但底层状态或渲染写入被拒绝
 // ─────────────────────────────────────────────────────────────────────
-// Deprecated (B4 removal): use InteractionInternal::InteractionFailureReason.
-enum class InteractionFailureReason {
-    None,
-    StateRejected,
-    RenderRejected,
-    CleanupRejected
-};
-
 struct InteractionResult
 {
     bool isHandled = false; // true 表示已消费；FirstMatch 据此停止，Broadcast 仅做 OR 聚合
     bool isPropagationStopped = false; // true 由 Router 做 OR 聚合，Context 随后停止底层传播
-    bool isSucceeded = true; // 与事件所有权独立；false 时 failureReason 说明失败层级
-    // B2 Phase 1 deprecated; removal in B4.
-    InteractionFailureReason failureReason =
-        InteractionFailureReason::None;
+    bool isSucceeded = true; // 与事件所有权独立
 };

@@ -862,7 +862,7 @@ public:
                         auto cancel = event;
                         cancel.eventKind = InteractionEventKind::Cancel;
                         (void)callback(cancel, target);
-                        return InteractionResult{ true, true, false, InteractionFailureReason::StateRejected };
+                        return InteractionResult{ true, true, false };
                     }
                     return callback(event, target);
                 };
@@ -871,7 +871,7 @@ public:
                 std::string_view action,const InteractionEvent& event,const std::optional<HostSemanticTarget>& target) {
                 if(target&&event.eventKind!=InteractionEventKind::Cancel&&!GetTargetValid(bridge,lifetime,id,*target)) {
                     auto cancel=event;cancel.eventKind=InteractionEventKind::Cancel;(void)callback(action,cancel,target);
-                    return InteractionResult{true,true,false,InteractionFailureReason::StateRejected};
+                    return InteractionResult{true,true,false};
                 }
                 return callback(action,event,target);
             };

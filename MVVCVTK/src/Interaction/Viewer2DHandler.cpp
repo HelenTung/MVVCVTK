@@ -9,8 +9,12 @@ Viewer2DHandler::Viewer2DHandler(InteractionStatePort* state,SliceInputPort* sli
     m_source={"Viewer2D",std::to_string(reinterpret_cast<std::uintptr_t>(this))};
 }
 Viewer2DHandler::~Viewer2DHandler(){if(m_statePort)(void)m_statePort->SetInteracting(m_source,false);}
-InteractionResult Viewer2DHandler::Send(const InteractionEvent& e) {
-    const auto result=[](bool ok){return InteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};};
+InteractionInternal::RouterInteractionResult Viewer2DHandler::Send(
+    const InteractionInternal::RouterEvent& route)
+{
+    const InteractionEvent& e=route.event;
+    using InteractionInternal::InteractionFailureReason;
+    const auto result=[](bool ok){return InteractionInternal::RouterInteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};};
     if(m_isDragCrosshair&&(e.eventKind==InteractionEventKind::Cancel||e.eventKind==m_dragReleaseKind)) {
         if(!m_statePort->SetInteracting(m_source,false))return result(false);
         m_isDragCrosshair=false;m_dragReleaseKind=InteractionEventKind::None;return result(true);

@@ -2081,18 +2081,18 @@ public:
         const bool isPress=event.eventKind==InteractionEventKind::PrimaryPress||event.eventKind==InteractionEventKind::SecondaryPress||event.eventKind==InteractionEventKind::MiddlePress;
         if(isPress) {
             const auto matrix=m_reference?m_reference->GetModelToWorld():std::nullopt;
-            if(!matrix||!GetMatrixValid(*matrix)||!m_reference->SetInteracting({"roi-editing","box"},true))return {true,true,false,InteractionFailureReason::StateRejected};
+            if(!matrix||!GetMatrixValid(*matrix)||!m_reference->SetInteracting({"roi-editing","box"},true))return {true,true,false};
             m_nativeInputActive=true;m_state.isDragging=true;m_isDragCancelled=false;m_displayMatrix=*matrix;
             m_dragStart=m_tool.localToSource;m_dragDefinition=m_request.definition;return {true,false,true};
         }
         if(event.eventKind!=InteractionEventKind::Cancel)return {true,false,true};
         const bool active=m_nativeInputActive||m_state.isDragging;
         if(m_state.isDragging) {
-            if(SetDefinition(m_dragDefinition)!=RoiError::None)return {true,true,false,InteractionFailureReason::CleanupRejected};
+            if(SetDefinition(m_dragDefinition)!=RoiError::None)return {true,true,false};
             m_tool.localToSource=m_dragStart;m_isDragCancelled=true;
         }
         if(active&&m_widget)static_cast<FeatureSupport::RoutedBoxWidget*>(m_widget.GetPointer())->StopGesture();
-        if((m_state.isDragging||m_nativeInputActive)&&!FinishBoxGesture())return {true,true,false,InteractionFailureReason::CleanupRejected};
+        if((m_state.isDragging||m_nativeInputActive)&&!FinishBoxGesture())return {true,true,false};
         SetWidgetBindings();return {true,true,true};
     }
     RoiControlPointWidget* GetControlWidget(const std::string& viewId) const
@@ -2296,11 +2296,11 @@ public:
             || event.eventKind==InteractionEventKind::MiddlePress;
         if(!press)return {true,false,true};
         if(GetAccessError()!=RoiError::None || !m_state.hasDraft || !m_drawing
-            || *m_drawing!=RoiDrawingMode::EditControlPoint)return {true,true,false,InteractionFailureReason::StateRejected};
+            || *m_drawing!=RoiDrawingMode::EditControlPoint)return {true,true,false};
         auto* widget=GetControlWidget(event.viewId);
         if(!widget || !widget->GetInputAccepted(event.x,event.y))return {};
         if(m_controlDragActive)return {true,false,true};
-        if(!BeginControlGesture(event.viewId,RoiControlPointWidget::kNoIndex))return {true,true,false,InteractionFailureReason::StateRejected};
+        if(!BeginControlGesture(event.viewId,RoiControlPointWidget::kNoIndex))return {true,true,false};
         return {true,false,true};
     }
     void OnWidget(unsigned long event)
@@ -2450,7 +2450,7 @@ public:
                 vtkMatrix4x4::Multiply4x4(input->renderer->GetActiveCamera()->GetModelViewTransformMatrix(),display,frozen);
                 m_drawPrimitive={};m_drawPrimitive.shape=RoiShape::ProjectedContour;std::copy_n(frozen->GetData(),16,m_drawPrimitive.sourceToView.begin());
                 std::copy_n(input->renderer->GetActiveCamera()->GetProjectionTransformMatrix(input->renderer->GetTiledAspectRatio(),-1,1)->GetData(),16,m_drawPrimitive.viewToClip.begin());
-                const auto domain=m_data->GetRoiPreview(m_data->GetDataGraph(),{m_request.definition.source,{{RoiNodeKind::SourceDomain}}});if(!domain.roi){CancelDrawing(true);return {true,true,false,InteractionFailureReason::StateRejected};}const auto bounds=domain.roi->GetBounds();m_drawPrimitive.depth={INFINITY,0};
+                const auto domain=m_data->GetRoiPreview(m_data->GetDataGraph(),{m_request.definition.source,{{RoiNodeKind::SourceDomain}}});if(!domain.roi){CancelDrawing(true);return {true,true,false};}const auto bounds=domain.roi->GetBounds();m_drawPrimitive.depth={INFINITY,0};
                 for(int k=0;k<8;++k){const auto p=MapPoint(frozen,{bounds[(k&1)?1:0],bounds[(k&2)?3:2],bounds[(k&4)?5:4]});m_drawPrimitive.depth[0]=std::min(m_drawPrimitive.depth[0],-p[2]);m_drawPrimitive.depth[1]=std::max(m_drawPrimitive.depth[1],-p[2]);}
                 const double depthScale=std::hypot(m_drawPrimitive.sourceToView[8],m_drawPrimitive.sourceToView[9],m_drawPrimitive.sourceToView[10]);m_drawPrimitive.depth[0]=std::max(0.,m_drawPrimitive.depth[0]/depthScale);m_drawPrimitive.depth[1]/=depthScale;
                 input->renderer->GetTiledSizeAndOrigin(&m_drawViewport[0],&m_drawViewport[1],&m_drawViewport[2],&m_drawViewport[3]);
@@ -2464,9 +2464,9 @@ public:
                 m_drawPlaneMatrix=m_drawPrimitive.localToSource;
             }
         }else if(!m_state.isDragging || event.viewId!=m_drawView)return {};
-        const auto matrix=port->GetModelToWorld();if(!matrix || *matrix!=m_drawDisplay){CancelDrawing(true);return {true,true,false,InteractionFailureReason::StateRejected};}
+        const auto matrix=port->GetModelToWorld();if(!matrix || *matrix!=m_drawDisplay){CancelDrawing(true);return {true,true,false};}
         if(*m_drawing==RoiDrawingMode::ProjectedContour){
-            if(m_drawViewport[0]<=0 || m_drawViewport[1]<=0){CancelDrawing(true);return {true,true,false,InteractionFailureReason::StateRejected};}
+            if(m_drawViewport[0]<=0 || m_drawViewport[1]<=0){CancelDrawing(true);return {true,true,false};}
             const std::array<double,2> p{2.*(event.x-m_drawViewport[2])/m_drawViewport[0]-1,2.*(event.y-m_drawViewport[3])/m_drawViewport[1]-1};
             if(m_drawPrimitive.contours.empty())m_drawPrimitive.contours.emplace_back();auto& ring=m_drawPrimitive.contours.front();if(ring.empty() || ring.back()!=p)ring.push_back(p);
         }else{
@@ -2496,7 +2496,7 @@ public:
         const bool valid=edits?m_controlIndex!=SIZE_MAX:planarShape?m_drawPoints.size()>1 && GetMatrixValid(m_drawPrimitive.localToSource):m_drawPrimitive.shape==RoiShape::Brush?!m_drawPrimitive.path.empty():!m_drawPrimitive.contours.empty() && m_drawPrimitive.contours.front().size()>=3;
         if(valid && !edits && *m_drawing!=RoiDrawingMode::Seed){auto primitive=m_drawPrimitive;if(primitive.shape==RoiShape::Box)primitive.depth={-.5,.5};m_state.error=SetSelection(primitive);}
         if(event.phase==InputPhase::End){const bool applied=valid && m_state.error==RoiError::None;CancelDrawing(!applied);if(applied)SetHistory();m_geometryDirty=true;(void)SetProjection();}
-        return {true,true,m_state.error==RoiError::None,m_state.error==RoiError::None?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+        return {true,true,m_state.error==RoiError::None};
     }
     RoiError Begin(const RoiRequest& request)
     {
@@ -2733,10 +2733,10 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
                 // candidate defers the save instead of rejecting the gesture.
                 const auto admission=f->SendRequestAsync(request,{});
                 const bool ok=admission.status==RoiEditingAdmissionStatus::Accepted;
-                return InteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+                return InteractionResult{true,true,ok};
             }
             const auto result=f->SendRequest(request);const bool ok=result.error==RoiError::None;
-            return InteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+            return InteractionResult{true,true,ok};
         };
         binding.onTrigger=[weak](std::string_view id,const ActionContext& context){
             const auto f=weak.lock();if(!f)return ActionTriggerResult{};

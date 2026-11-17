@@ -539,7 +539,7 @@ bool PartSegmentationHostFeature::Impl::AttachInput(
     binding.onTargetInput = [owner](const InteractionEvent& event, const HostSemanticTarget& target) {
         const auto feature = owner.lock();
         return feature && feature->m_impl ? feature->m_impl->SendTargetInput(event, target)
-            : InteractionResult{ true, true, true, InteractionFailureReason::None };
+            : InteractionResult{ true, true, true };
     };
     InteractionActionInfo select;select.actionId="partSegmentation.select";select.ownerId=binding.featureId;
     select.bindings.push_back({std::string(PartSelectionBindingKeys::Select),{InputTriggerKind::PointerPress,InputMouseButton::Primary},true,{},"target:part",{InputTriggerKind::PointerPress}});
@@ -651,8 +651,7 @@ InteractionResult PartSegmentationHostFeature::Impl::SendTargetInput(
     const InteractionEvent& event, const HostSemanticTarget& target)
 {
     const auto result = [](const bool isSucceeded) {
-        return InteractionResult{ true, true, isSucceeded,
-            isSucceeded ? InteractionFailureReason::None : InteractionFailureReason::StateRejected };
+        return InteractionResult{ true, true, isSucceeded };
     };
     const auto captureView = m_activeCaptureByView.find(event.viewId);
     const auto captureId = captureView == m_activeCaptureByView.end() ? 0 : captureView->second;

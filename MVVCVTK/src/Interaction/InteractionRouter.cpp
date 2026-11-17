@@ -100,7 +100,7 @@ bool InteractionRouter::ClearHandlers()
 
 InteractionResult InteractionRouter::CancelCapture(
     const InteractionCaptureKey& key,
-    const InteractionEvent& eve)
+    const InteractionInternal::RouterEvent& eve)
 {
     if (m_dispatchDepth != 0) {
         return InteractionInternal::ToPublicResult(GetReentrantFailure());
@@ -110,9 +110,9 @@ InteractionResult InteractionRouter::CancelCapture(
     }
 
     DispatchGuard guard(m_dispatchDepth);
-    auto cancel = eve;
+    auto cancel = eve.event;
     cancel.eventKind = InteractionEventKind::Cancel;
-    auto result = InteractionInternal::ToRouterResult(m_capture->Send(cancel));
+    auto result = m_capture->Send(cancel);
     if (result.isSucceeded) {
         m_capture.reset();
         m_captureHandler = nullptr;
@@ -120,22 +120,22 @@ InteractionResult InteractionRouter::CancelCapture(
     return InteractionInternal::ToPublicResult(result);
 }
 
-InteractionResult InteractionRouter::SendCancel(const InteractionEvent& eve)
+InteractionResult InteractionRouter::SendCancel(
+    const InteractionInternal::RouterEvent& eve)
 {
     if (m_dispatchDepth != 0) {
         return InteractionInternal::ToPublicResult(GetReentrantFailure());
     }
 
     DispatchGuard guard(m_dispatchDepth);
-    auto cancel = eve;
+    auto cancel = eve.event;
     cancel.eventKind = InteractionEventKind::Cancel;
     RouterInteractionResult aggregate;
 
     IInteractionHandler* capturedHandler = nullptr;
     if (m_capture) {
         capturedHandler = m_captureHandler;
-        const auto captured = InteractionInternal::ToRouterResult(
-            m_capture->Send(cancel));
+        const auto captured = m_capture->Send(cancel);
         MergeResult(aggregate, captured);
         if (!captured.isSucceeded) {
             return InteractionInternal::ToPublicResult(aggregate);
@@ -146,14 +146,15 @@ InteractionResult InteractionRouter::SendCancel(const InteractionEvent& eve)
 
     for (const auto& handler : m_handlers) {
         if (!handler || handler.get() == capturedHandler) continue;
-        const auto routed = handler->Route(cancel);
-        MergeResult(aggregate,
-            InteractionInternal::ToRouterResult(routed.result));
+        const auto routed = handler->Route(
+            InteractionInternal::RouterEvent{cancel, std::nullopt});
+        MergeResult(aggregate, routed.result);
     }
     return InteractionInternal::ToPublicResult(aggregate);
 }
 
-InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
+InteractionResult InteractionRouter::Dispatch(
+    const InteractionInternal::RouterEvent& eve,
     RouterDispatchMode mode)
 {
     if (m_dispatchDepth != 0) {
@@ -162,18 +163,15 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
     DispatchGuard guard(m_dispatchDepth);
 
     // Timer/ViewInteraction/Exit are router-internal kinds; they never own or
-    // feed a pointer capture. Real input kinds stay on the public event enum in
-    // Phase 1 and are classified as nullopt here.
-    const bool isInputEvent =
-        !InteractionInternal::GetRouterEventKind(eve.eventKind).has_value();
+    // feed a pointer capture. Real input kinds carry routerKind == nullopt.
+    const bool isInputEvent = !eve.routerKind.has_value();
     if(m_capture&&!m_capture->GetIsActive()){m_capture.reset();m_captureHandler=nullptr;}
-    if(isInputEvent&&m_capture&&GetIsPointerPress(eve.eventKind))return {true,true,true};
-    if (isInputEvent && m_capture && (GetIsPointerEvent(eve.eventKind)||m_capture->GetReleaseKind()==InteractionEventKind::None
-        &&(eve.eventKind==InteractionEventKind::WheelForward||eve.eventKind==InteractionEventKind::WheelBackward))) {
+    if(isInputEvent&&m_capture&&GetIsPointerPress(eve.event.eventKind))return {true,true,true};
+    if (isInputEvent && m_capture && (GetIsPointerEvent(eve.event.eventKind)||m_capture->GetReleaseKind()==InteractionEventKind::None
+        &&(eve.event.eventKind==InteractionEventKind::WheelForward||eve.event.eventKind==InteractionEventKind::WheelBackward))) {
         const auto releaseKind = m_capture->GetReleaseKind();
-        const auto result = InteractionInternal::ToRouterResult(
-            m_capture->Send(eve));
-        if (!m_capture->GetIsActive() || ((eve.eventKind == releaseKind||releaseKind==InteractionEventKind::None&&eve.phase==InputPhase::End) && result.isSucceeded && m_capture->GetCompletesOnRelease())) {
+        const auto result = m_capture->Send(eve.event);
+        if (!m_capture->GetIsActive() || ((eve.event.eventKind == releaseKind||releaseKind==InteractionEventKind::None&&eve.event.phase==InputPhase::End) && result.isSucceeded && m_capture->GetCompletesOnRelease())) {
             m_capture.reset();
             m_captureHandler = nullptr;
         }
@@ -190,7 +188,7 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
         }
 
         auto routed = handler->Route(eve);
-        const auto result = InteractionInternal::ToRouterResult(routed.result);
+        const auto& result = routed.result;
 
         // 传播停止状态做 OR 聚合，与 FirstMatch 的 isHandled 截断条件相互独立。
         if (result.isPropagationStopped) {
@@ -206,7 +204,7 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
 
         if (mode == RouterDispatchMode::FirstMatch && result.isHandled) {
             aggregated.isHandled = true;
-            if ((GetIsPointerPress(eve.eventKind)||eve.phase==InputPhase::Begin)
+            if ((GetIsPointerPress(eve.event.eventKind)||eve.event.phase==InputPhase::Begin)
                 && (result.isSucceeded||routed.needsCaptureCleanup) && routed.capture && routed.capture->GetIsActive()) {
                 m_capture = std::move(routed.capture);
                 m_captureHandler = handler.get();
@@ -222,7 +220,8 @@ InteractionResult InteractionRouter::Dispatch(const InteractionEvent& eve,
     return InteractionInternal::ToPublicResult(aggregated);
 }
 
-InteractionResult InteractionRouter::CancelCurrentCapture(const InteractionEvent& event) {
+InteractionResult InteractionRouter::CancelCurrentCapture(
+    const InteractionInternal::RouterEvent& event) {
     if(!m_capture)return {};
     return CancelCapture(m_capture->GetKey(),event);
 }

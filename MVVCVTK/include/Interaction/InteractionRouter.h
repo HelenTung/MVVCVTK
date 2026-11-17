@@ -41,12 +41,26 @@ public:
     // 取消当前精确 capture generation；不匹配时成功 no-op。
     InteractionResult CancelCapture(
         const InteractionCaptureKey& key,
-        const InteractionEvent& eve);
+        const InteractionInternal::RouterEvent& eve);
+    InteractionResult CancelCapture(
+        const InteractionCaptureKey& key,
+        const InteractionEvent& eve)
+    {
+        return CancelCapture(key, InteractionInternal::RouterEvent{eve, std::nullopt});
+    }
 
     // 先收口 active capture，再对其余 Handler 广播 Cancel。
     bool GetHasCapture() const noexcept { return m_capture&&m_capture->GetIsActive(); }
-    InteractionResult CancelCurrentCapture(const InteractionEvent& event);
-    InteractionResult SendCancel(const InteractionEvent& eve);
+    InteractionResult CancelCurrentCapture(const InteractionInternal::RouterEvent& event);
+    InteractionResult CancelCurrentCapture(const InteractionEvent& event)
+    {
+        return CancelCurrentCapture(InteractionInternal::RouterEvent{event, std::nullopt});
+    }
+    InteractionResult SendCancel(const InteractionInternal::RouterEvent& eve);
+    InteractionResult SendCancel(const InteractionEvent& eve)
+    {
+        return SendCancel(InteractionInternal::RouterEvent{eve, std::nullopt});
+    }
 
     bool GetIsIdle() const noexcept
     {
@@ -56,8 +70,13 @@ public:
     // 分发事件
     // - FirstMatch：第一个 isHandled=true 后停止，返回其结果（传播停止状态聚合）
     // - Broadcast ：所有 Handler 均执行，传播停止状态取 OR 聚合
-    InteractionResult Dispatch(const InteractionEvent& eve,
+    InteractionResult Dispatch(const InteractionInternal::RouterEvent& eve,
         RouterDispatchMode mode = RouterDispatchMode::FirstMatch);
+    InteractionResult Dispatch(const InteractionEvent& eve,
+        RouterDispatchMode mode = RouterDispatchMode::FirstMatch)
+    {
+        return Dispatch(InteractionInternal::RouterEvent{eve, std::nullopt}, mode);
+    }
 
 private:
     // Router 独占 Handler，vector 顺序即 FirstMatch 优先级；ClearHandlers/析构会销毁全部实例。

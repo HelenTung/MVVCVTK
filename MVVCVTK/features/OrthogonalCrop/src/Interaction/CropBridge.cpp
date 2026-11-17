@@ -2025,14 +2025,14 @@ bool CropBridge::GetInputAccepted(const InteractionEvent& event) const {
     return p.m_geometryType==CropShape::Box?p.m_boxWidget.GetInputAccepted(event.x,event.y):p.m_geometryType==CropShape::Plane?p.m_planeWidget.GetInputAccepted(event.x,event.y):p.m_curveWidget.GetInputAccepted(event.x,event.y);
 }
 InteractionResult CropBridge::SendWidgetInput(const InteractionEvent& event) {
-    auto& p=*m_impl;if(!p.GetOwnerReady())return {true,true,false,InteractionFailureReason::StateRejected};
+    auto& p=*m_impl;if(!p.GetOwnerReady())return {true,true,false};
     if(event.eventKind==InteractionEventKind::Cancel) {
         if(!p.hasInputGesture&&!p.needsInputCleanup&&!p.m_hasDrag)return {true,true,true};
         // 所有 source 都尝试清理；拒绝时保留捕获和恢复快照，供下一次取消重试。
         bool ok=p.SetInteraction(p.m_boxSource,false);
         ok=p.SetInteraction(p.m_planeSource,false)&&ok;
         ok=p.SetInteraction(p.m_curveSource,false)&&ok;
-        if(!ok)return {true,true,false,InteractionFailureReason::CleanupRejected};
+        if(!ok)return {true,true,false};
         p.needsInputCleanup=false;p.m_hasDrag=false;p.m_dragStart.reset();
         if(p.m_geometryType==CropShape::Box)p.m_boxWidget.CancelGesture();
         else if(p.m_geometryType==CropShape::Plane)p.m_planeWidget.CancelGesture();else p.m_curveWidget.CancelGesture();

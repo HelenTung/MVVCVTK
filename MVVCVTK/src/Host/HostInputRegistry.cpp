@@ -148,21 +148,22 @@ InteractionEventKind GetInteractionKind(HostInputKind kind) noexcept
 }
 
 void MergeResult(
-    InteractionResult& aggregate,
-    const InteractionResult& result) noexcept
+    InteractionInternal::RouterInteractionResult& aggregate,
+    const InteractionInternal::RouterInteractionResult& result) noexcept
 {
     aggregate.isHandled = aggregate.isHandled || result.isHandled;
     aggregate.isPropagationStopped =
         aggregate.isPropagationStopped || result.isPropagationStopped;
     if (!result.isSucceeded) {
         aggregate.isSucceeded = false;
-        if (aggregate.failureReason == InteractionFailureReason::None) {
+        if (aggregate.failureReason
+            == InteractionInternal::InteractionFailureReason::None) {
             aggregate.failureReason = result.failureReason;
         }
     }
 }
 
-InteractionResult GetCallbackFailure(
+InteractionInternal::RouterInteractionResult GetCallbackFailure(
     const InteractionEventKind kind) noexcept
 {
     return {
@@ -170,11 +171,11 @@ InteractionResult GetCallbackFailure(
         false,
         false,
         kind == InteractionEventKind::Cancel
-            ? InteractionFailureReason::CleanupRejected
-            : InteractionFailureReason::StateRejected };
+            ? InteractionInternal::InteractionFailureReason::CleanupRejected
+            : InteractionInternal::InteractionFailureReason::StateRejected };
 }
 
-InteractionResult GetRouteFailure(
+InteractionInternal::RouterInteractionResult GetRouteFailure(
     const InteractionEventKind kind) noexcept
 {
     auto result = GetCallbackFailure(kind);
@@ -183,7 +184,36 @@ InteractionResult GetRouteFailure(
     return result;
 }
 
+InteractionInternal::RouterInteractionResult ToRouterCallback(
+    const InteractionResult& result,
+    const InteractionEventKind kind) noexcept
+{
+    InteractionInternal::RouterInteractionResult routed;
+    routed.isHandled=result.isHandled;
+    routed.isPropagationStopped=result.isPropagationStopped;
+    routed.isSucceeded=result.isSucceeded;
+    routed.failureReason=result.isSucceeded
+        ?InteractionInternal::InteractionFailureReason::None
+        :(kind==InteractionEventKind::Cancel
+            ?InteractionInternal::InteractionFailureReason::CleanupRejected
+            :InteractionInternal::InteractionFailureReason::StateRejected);
+    return routed;
+}
+
 ActionTriggerResult GetActionTriggerResult(const InteractionResult& result) noexcept
+{
+    if (!result.isHandled) {
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected, std::nullopt, 0);
+    }
+    return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+        result.isSucceeded
+            ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed)
+            : std::optional<ActionFinalStatus>(ActionFinalStatus::Failed),
+        0);
+}
+
+ActionTriggerResult GetActionTriggerResult(
+    const InteractionInternal::RouterInteractionResult& result) noexcept
 {
     if (!result.isHandled) {
         return MakeActionTriggerResult(ActionAdmissionStatus::Rejected, std::nullopt, 0);
@@ -394,7 +424,7 @@ public:
             try {return m_binding&&(!m_binding->getIsCaptureActive||m_binding->getIsCaptureActive(m_actionId));} catch(...) {return true;}
         }
         bool GetCompletesOnRelease() const noexcept override { return m_binding&&!m_binding->getIsCaptureActive; }
-        InteractionResult Send(const InteractionEvent& event) override
+        InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
         {
             const auto owner = m_owner.lock();
             auto routed=event;routed.actionId=m_actionId;
@@ -464,13 +494,13 @@ private:
 
     bool GetTargetsValid(const HostViewTargets& targets) const;
     bool CancelBinding(const std::shared_ptr<Binding>& binding);
-    InteractionResult SendCaptured(
+    InteractionInternal::RouterInteractionResult SendCaptured(
         const Binding& binding,
         const InteractionEvent& event,
         const std::string& viewId,
         HostRenderViewRole role,
         const std::optional<HostSemanticTarget>& target);
-    InteractionResult SendBinding(
+    InteractionInternal::RouterInteractionResult SendBinding(
         const Binding& binding,
         const InteractionEvent& event,
         const std::string& viewId,
@@ -771,7 +801,7 @@ bool HostInputRegistry::Impl::ClearHostInput()
     return true;
 }
 
-InteractionResult HostInputRegistry::Impl::SendBinding(
+InteractionInternal::RouterInteractionResult HostInputRegistry::Impl::SendBinding(
     const Binding& binding,
     const InteractionEvent& event,
     const std::string& viewId,
@@ -780,10 +810,13 @@ InteractionResult HostInputRegistry::Impl::SendBinding(
 {
     if (!binding.callback&&!binding.onAction) return {};
     try {
-        if(binding.onAction&&!event.actionId.empty())return binding.onAction(event.actionId,event,target);
-        if(binding.onAction&&event.eventKind==InteractionEventKind::Cancel)return binding.onAction({},event,target);
-        if (target && binding.onTargetInput) return binding.onTargetInput(event, *target);
-        return binding.callback(event, viewId, role);
+        if(binding.onAction&&!event.actionId.empty())
+            return ToRouterCallback(binding.onAction(event.actionId,event,target),event.eventKind);
+        if(binding.onAction&&event.eventKind==InteractionEventKind::Cancel)
+            return ToRouterCallback(binding.onAction({},event,target),event.eventKind);
+        if (target && binding.onTargetInput)
+            return ToRouterCallback(binding.onTargetInput(event, *target),event.eventKind);
+        return ToRouterCallback(binding.callback(event, viewId, role),event.eventKind);
     }
     catch (...) {
         std::cerr << "[Host] Input callback failed: "
@@ -792,7 +825,7 @@ InteractionResult HostInputRegistry::Impl::SendBinding(
     }
 }
 
-InteractionResult HostInputRegistry::Impl::SendCaptured(
+InteractionInternal::RouterInteractionResult HostInputRegistry::Impl::SendCaptured(
     const Binding& binding,
     const InteractionEvent& event,
     const std::string& viewId,
@@ -815,7 +848,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
 {
     if(m_dispatchDepth!=0)return {GetRouteFailure(event.eventKind),nullptr};
     if(event.eventKind==InteractionEventKind::Cancel) {
-        DispatchGuard guard(m_dispatchDepth);InteractionResult aggregate;
+        DispatchGuard guard(m_dispatchDepth);InteractionInternal::RouterInteractionResult aggregate;
         for(const auto& b:m_featureBindings)if(GetTargetMatched(b->targets,viewId,role))MergeResult(aggregate,SendBinding(*b,event,viewId,role));
         return {aggregate,nullptr};
     }
@@ -842,7 +875,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
     DispatchGuard guard(m_dispatchDepth);
     auto routedEvent = event;
     routedEvent.viewId = viewId;
-    InteractionResult aggregate;
+    InteractionInternal::RouterInteractionResult aggregate;
     const bool isPress = GetIsPointerPress(event.eventKind);
     const auto matchedActions=InteractionControllerAccess::GetMatchedActions(*controller,routedEvent);
     const auto currentOwner=InteractionControllerAccess::GetOwner(*controller,viewId);

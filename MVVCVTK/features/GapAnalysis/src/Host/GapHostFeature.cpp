@@ -955,16 +955,16 @@ bool GapHostFeature::Impl::SetObjectPicking(bool enabled)
 InteractionResult GapHostFeature::Impl::OnObjectInput(const InteractionEvent& event)
 {
     if(event.eventKind!=InteractionEventKind::PrimaryPress&&event.eventKind!=InteractionEventKind::SecondaryPress
-        &&event.eventKind!=InteractionEventKind::MiddlePress)return {true,true,true,InteractionFailureReason::None};
+        &&event.eventKind!=InteractionEventKind::MiddlePress)return {true,true,true};
     if(!GetOwnerThread()||m_isClosing||m_isRequestPending||m_isExitPending||!m_state.isObjectPickingEnabled||!m_views||!m_host)return {};
     const auto target=m_host->GetDisplayTarget(event.viewId,"gaps");
-    if(!target||target->display.data!=m_state.resultSet||!(target->display.operation==m_operation.operation))return {true,true,true,InteractionFailureReason::None};
+    if(!target||target->display.data!=m_state.resultSet||!(target->display.operation==m_operation.operation))return {true,true,true};
     const auto view=m_views->GetInputView({event.viewId,false,HostRenderViewRole::Auxiliary});const auto lease=view?view->lease.lock():nullptr;
-    if(!view||!lease||!lease->GetIsActive()||!lease->GetIsOwnerThread()||!view->renderer)return {true,true,true,InteractionFailureReason::None};
+    if(!view||!lease||!lease->GetIsActive()||!lease->GetIsOwnerThread()||!view->renderer)return {true,true,true};
     const auto region=m_service->GetPickedRegion(event.viewId,event.x,event.y,view->renderer);
-    if(!region)return {true,true,true,InteractionFailureReason::None};
+    if(!region)return {true,true,true};
     const bool success=SetObjectSelection({m_state.resultSet,*region,false});
-    return {true,true,success,success?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+    return {true,true,success};
 }
 
 bool GapHostFeature::Impl::SwitchOverlay()
@@ -1378,7 +1378,7 @@ InteractionResult GapHostFeature::Impl::OnInput(const InteractionEvent& event)
         else {request.action=GapHostAction::Start;request.start=m_config.defaultStart;}
     } else return {};
     const bool accepted=SendRequest(std::move(request),nullptr).status==GapAdmissionStatus::Accepted;
-    return {true,true,accepted,accepted?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+    return {true,true,accepted};
 }
 
 bool GapHostFeature::Impl::SetActiveViews(

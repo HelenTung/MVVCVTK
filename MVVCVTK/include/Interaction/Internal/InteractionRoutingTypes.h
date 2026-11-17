@@ -16,6 +16,11 @@ enum class RouterEventKind : std::uint8_t {
     Exit
 };
 
+struct RouterEvent final {
+    InteractionEvent event;
+    std::optional<RouterEventKind> routerKind;
+};
+
 enum class InteractionFailureReason : std::uint8_t {
     None,
     StateRejected,
@@ -28,6 +33,34 @@ struct RouterInteractionResult final {
     bool isPropagationStopped = false;
     bool isSucceeded = true;
     InteractionFailureReason failureReason = InteractionFailureReason::None;
+
+    RouterInteractionResult() = default;
+    RouterInteractionResult(const bool handled, const bool propagationStopped) noexcept
+        : isHandled(handled)
+        , isPropagationStopped(propagationStopped)
+        , isSucceeded(true)
+    {
+    }
+    RouterInteractionResult(
+        const bool handled,
+        const bool propagationStopped,
+        const bool succeeded,
+        const InteractionFailureReason reason = InteractionFailureReason::None) noexcept
+        : isHandled(handled)
+        , isPropagationStopped(propagationStopped)
+        , isSucceeded(succeeded)
+        , failureReason(reason)
+    {
+    }
+    RouterInteractionResult(const ::InteractionResult& result) noexcept
+        : isHandled(result.isHandled)
+        , isPropagationStopped(result.isPropagationStopped)
+        , isSucceeded(result.isSucceeded)
+        , failureReason(result.isSucceeded
+            ? InteractionFailureReason::None
+            : InteractionFailureReason::StateRejected)
+    {
+    }
 };
 
 enum class ActionTriggerDisposition : std::uint8_t {
@@ -72,67 +105,6 @@ private:
     TriggerDispositionDelivery m_delivery;
 };
 
-// Router-internal event classification. Timer/ViewInteraction/Exit still travel
-// on the public enum in Phase 1 (deprecated values), but the router and its
-// internal handlers branch on this internal kind.
-inline std::optional<RouterEventKind> GetRouterEventKind(
-    const InteractionEventKind kind) noexcept
-{
-    switch (kind) {
-    case InteractionEventKind::Timer:
-        return RouterEventKind::Timer;
-    case InteractionEventKind::ViewInteraction:
-        return RouterEventKind::ViewInteraction;
-    case InteractionEventKind::Exit:
-        return RouterEventKind::Exit;
-    default:
-        return std::nullopt;
-    }
-}
-
-inline InteractionEventKind GetInteractionEventKind(
-    const RouterEventKind kind) noexcept
-{
-    switch (kind) {
-    case RouterEventKind::Timer:
-        return InteractionEventKind::Timer;
-    case RouterEventKind::ViewInteraction:
-        return InteractionEventKind::ViewInteraction;
-    case RouterEventKind::Exit:
-        return InteractionEventKind::Exit;
-    }
-    return InteractionEventKind::None;
-}
-
-inline InteractionFailureReason ToRouterFailureReason(
-    const ::InteractionFailureReason reason) noexcept
-{
-    switch (reason) {
-    case ::InteractionFailureReason::None:
-        return InteractionFailureReason::None;
-    case ::InteractionFailureReason::StateRejected:
-        return InteractionFailureReason::StateRejected;
-    case ::InteractionFailureReason::RenderRejected:
-        return InteractionFailureReason::RenderRejected;
-    case ::InteractionFailureReason::CleanupRejected:
-        return InteractionFailureReason::CleanupRejected;
-    }
-    return InteractionFailureReason::StateRejected;
-}
-
-inline RouterInteractionResult ToRouterResult(
-    const ::InteractionResult& result) noexcept
-{
-    RouterInteractionResult routed;
-    routed.isHandled = result.isHandled;
-    routed.isPropagationStopped = result.isPropagationStopped;
-    routed.isSucceeded = result.isSucceeded;
-    routed.failureReason = result.isSucceeded
-        ? InteractionFailureReason::None
-        : ToRouterFailureReason(result.failureReason);
-    return routed;
-}
-
 // Public callback surface: only the three booleans. The internal failure reason
 // never crosses back to the public result.
 inline ::InteractionResult ToPublicResult(
@@ -142,7 +114,6 @@ inline ::InteractionResult ToPublicResult(
     result.isHandled = routed.isHandled;
     result.isPropagationStopped = routed.isPropagationStopped;
     result.isSucceeded = routed.isSucceeded;
-    result.failureReason = ::InteractionFailureReason::None;
     return result;
 }
 

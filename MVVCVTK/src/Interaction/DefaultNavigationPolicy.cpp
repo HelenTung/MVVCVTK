@@ -59,9 +59,9 @@ public:
     }
 
     bool GetIsActive() const noexcept override { return m_handler.GetIsCaptureActive(); }
-    InteractionResult Send(const InteractionEvent& event) override
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
     {
-        return m_handler.Send(event);
+        return m_handler.Send(InteractionInternal::RouterEvent{event, std::nullopt});
     }
 
 private:
@@ -96,33 +96,33 @@ DefaultNavigationPolicy::DefaultNavigationPolicy(
 {
 }
 
-InteractionResult DefaultNavigationPolicy::Send(
-    const InteractionEvent& event)
+InteractionInternal::RouterInteractionResult DefaultNavigationPolicy::Send(
+    const InteractionInternal::RouterEvent& route)
 {
+    const InteractionEvent& event=route.event;
     RouterInteractionResult aggregate;
-    const auto from2D = InteractionInternal::ToRouterResult(
-        m_viewer2D.Send(event));
+    const auto from2D = m_viewer2D.Send(route);
     MergeResult(aggregate, from2D);
     if (event.eventKind != InteractionEventKind::Cancel
         && from2D.isHandled) {
-        return InteractionInternal::ToPublicResult(aggregate);
+        return aggregate;
     }
 
-    const auto from3D = InteractionInternal::ToRouterResult(
-        m_viewer3D.Send(event));
+    const auto from3D = m_viewer3D.Send(route);
     MergeResult(aggregate, from3D);
-    return InteractionInternal::ToPublicResult(aggregate);
+    return aggregate;
 }
 
 InteractionDispatch DefaultNavigationPolicy::Route(
-    const InteractionEvent& event)
+    const InteractionInternal::RouterEvent& route)
 {
+    const InteractionEvent& event=route.event;
     const bool isPress =
         event.eventKind == InteractionEventKind::PrimaryPress
         || event.eventKind == InteractionEventKind::SecondaryPress
         || event.eventKind == InteractionEventKind::MiddlePress;
     if (!isPress) {
-        return { Send(event), nullptr };
+        return { Send(route), nullptr };
     }
 
     std::unique_ptr<IInteractionCapture> capture;
@@ -131,19 +131,14 @@ InteractionDispatch DefaultNavigationPolicy::Route(
             m_viewer2D, GetReleaseKind(event.eventKind));
     }
     catch (...) {
-        return {
-            InteractionInternal::ToPublicResult(GetAllocationFailure()),
-            nullptr };
+        return { GetAllocationFailure(), nullptr };
     }
 
     RouterInteractionResult aggregate;
-    const auto from2D = InteractionInternal::ToRouterResult(
-        m_viewer2D.Send(event));
+    const auto from2D = m_viewer2D.Send(route);
     MergeResult(aggregate, from2D);
     if (from2D.isHandled) {
-        return {
-            InteractionInternal::ToPublicResult(aggregate),
-            from2D.isSucceeded ? std::move(capture) : nullptr };
+        return { aggregate, from2D.isSucceeded ? std::move(capture) : nullptr };
     }
 
     try {
@@ -151,15 +146,12 @@ InteractionDispatch DefaultNavigationPolicy::Route(
             m_viewer3D, GetReleaseKind(event.eventKind));
     }
     catch (...) {
-        return {
-            InteractionInternal::ToPublicResult(GetAllocationFailure()),
-            nullptr };
+        return { GetAllocationFailure(), nullptr };
     }
-    const auto from3D = InteractionInternal::ToRouterResult(
-        m_viewer3D.Send(event));
+    const auto from3D = m_viewer3D.Send(route);
     MergeResult(aggregate, from3D);
     return {
-        InteractionInternal::ToPublicResult(aggregate),
+        aggregate,
         from3D.isHandled && from3D.isSucceeded
             ? std::move(capture) : nullptr };
 }

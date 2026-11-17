@@ -13,7 +13,7 @@
 namespace {
 bool Finite(const std::array<double,3>& p) { return std::all_of(p.begin(),p.end(),[](double x){return std::isfinite(x);}); }
 InteractionResult Result(NavigationStatus s) {
-    return {true,true,s==NavigationStatus::Applied,s==NavigationStatus::Applied?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+    return {true,true,s==NavigationStatus::Applied};
 }
 bool IsWheel(InteractionEventKind k) { return k==InteractionEventKind::WheelForward||k==InteractionEventKind::WheelBackward; }
 }
@@ -313,13 +313,18 @@ public:
     InteractionCaptureKey GetKey() const noexcept override{return m_executor->GetCaptureKey();}
     InteractionEventKind GetReleaseKind() const noexcept override{return m_executor->GetReleaseKind();}
     bool GetIsActive() const noexcept override{return m_executor->GetIsActive();}
-    InteractionResult Send(const InteractionEvent& e) override{return m_executor->Send(e,m_bindings);}
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& e) override{return m_executor->Send(e,m_bindings);}
 private:std::shared_ptr<ViewNavigationExecutor> m_executor;const NavigationBindings& m_bindings;
 };
 }
 ViewNavigationHandler::ViewNavigationHandler(std::shared_ptr<ViewNavigationExecutor> e,const NavigationBindings& b):m_executor(std::move(e)),m_bindings(b){}
-InteractionResult ViewNavigationHandler::Send(const InteractionEvent& e){return m_executor->Send(e,m_bindings);}
-InteractionDispatch ViewNavigationHandler::Route(const InteractionEvent& e){
-    const auto result=Send(e);
+InteractionInternal::RouterInteractionResult ViewNavigationHandler::Send(
+    const InteractionInternal::RouterEvent& route)
+{
+    return m_executor->Send(route.event,m_bindings);
+}
+InteractionDispatch ViewNavigationHandler::Route(
+    const InteractionInternal::RouterEvent& route){
+    const auto result=Send(route);
     return {result,result.isHandled&&m_executor->GetIsActive()?std::make_unique<ViewNavigationCapture>(m_executor,m_bindings):nullptr,!result.isSucceeded&&m_executor->GetIsActive()};
 }

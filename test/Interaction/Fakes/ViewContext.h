@@ -91,7 +91,7 @@ public:
             --m_inputSetFailCount;
             return false;
         }
-        if (!handler || !m_inputRouter.SendCancel({}).isSucceeded
+        if (!handler || !m_inputRouter.SendCancel(InteractionEvent{}).isSucceeded
             || !m_inputRouter.ClearHandlers()) {
             return false;
         }
@@ -107,14 +107,14 @@ public:
             --m_inputClearFailCount;
             return false;
         }
-        return m_inputRouter.SendCancel({}).isSucceeded
+        return m_inputRouter.SendCancel(InteractionEvent{}).isSucceeded
             && m_inputRouter.ClearHandlers();
     }
 
     InteractionResult CancelInput(
         const InteractionCaptureKey& key) override
     {
-        return m_inputRouter.CancelCapture(key, {});
+        return m_inputRouter.CancelCapture(key, InteractionEvent{});
     }
 
     InteractionResult SendInput(
@@ -124,8 +124,7 @@ public:
             return {
                 true,
                 true,
-                false,
-                InteractionFailureReason::StateRejected };
+                false };
         }
         return OnInput(event);
     }

@@ -28,7 +28,11 @@ public:
     ~Viewer3DHandler() override;
 
     bool GetIsCaptureActive() const noexcept override { return m_isDragging||m_isModelDrag; }
-    InteractionResult Send(const InteractionEvent& eve) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionInternal::RouterEvent& eve) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& eve)
+    {
+        return Send(InteractionInternal::RouterEvent{eve, std::nullopt});
+    }
 
 private:
     InteractionResult SetModelDrag(const InteractionEvent& event);
