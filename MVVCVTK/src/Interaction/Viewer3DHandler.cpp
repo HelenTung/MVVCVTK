@@ -51,7 +51,7 @@ InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
     const InteractionEvent& eve=route.event;
         const auto getResult = [](
         const bool isSucceeded,
-        const InteractionFailureReason failureReason,
+        const InteractionInternal::InteractionFailureReason failureReason,
         const bool isPropagationStopped = true) {
         return InteractionInternal::RouterInteractionResult{
             true, isPropagationStopped, isSucceeded,
