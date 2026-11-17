@@ -12645,10 +12645,13 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto selectHistoryA=[&]()->bool{
         auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
         if(!tree) return false;
+        // 产品树把正式表面节点发布为 published:<mesh>；generation 仅为测定代身份，
+        // 两者不一定相同。沿用既有历史 helper 的多 id 口径，避免只按 generation 漏配。
+        const auto historyIds=QStringList{QStringLiteral("published:")+meshA,
+            QStringLiteral("published:")+generationA,QStringLiteral("surface:")+meshA};
         std::function<QTreeWidgetItem*(QTreeWidgetItem*)> findItem=[&](QTreeWidgetItem* item)->QTreeWidgetItem*{
             if(!item)return nullptr;
-            if(item->data(0,Qt::UserRole).toJsonObject().value(QStringLiteral("id")).toString()
-                ==QStringLiteral("published:")+generationA) return item;
+            if(historyIds.contains(item->data(0,Qt::UserRole).toJsonObject().value(QStringLiteral("id")).toString())) return item;
             for(int index=0;index<item->childCount();++index)if(auto* hit=findItem(item->child(index)))return hit;
             return nullptr;
         };
