@@ -196,6 +196,9 @@ public:
     }
 
     bool AttachHost(const HostFeatureContext& context);
+    // Fresh-attach failure rollback: clears attach-side state without calling
+    // host DetachInput, data transactions or business callbacks; idempotent.
+    void RollbackFreshAttach() noexcept;
     bool DetachHost();
     bool OnHostTick();
     SurfaceDeterminationAdmission SendRequest(
@@ -467,6 +470,7 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
             });
     }
     catch (...) {
+        RollbackFreshAttach();
         return false;
     }
     m_views = context.views;
@@ -477,7 +481,7 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
     m_completeActive = std::make_shared<std::atomic<bool>>(true);
     m_lastOperation = {};
     m_displayOperation = {};
-    m_isAttached = true;m_isClosing=false;m_pickOwnerActive=false;
+    m_isClosing=false;m_pickOwnerActive=false;
     HostInputBinding input;input.featureId=std::string(featureId);
     input.targetViews.viewRoles={HostRenderViewRole::Primary3D,HostRenderViewRole::Composite3D,
         HostRenderViewRole::TopDownSlice,HostRenderViewRole::FrontBackSlice,HostRenderViewRole::LeftRightSlice};
@@ -493,10 +497,41 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
         const auto state=GetState();return state.isObjectPickingEnabled&&state.isOverlayVisible&&state.stage==SurfaceDeterminationStage::Ready;};
     input.getIsCaptureActive=[](std::string_view){return false;};
     if(!m_host->AttachInput(std::move(input))) {
-        m_completeActive->store(false);m_isAttached=false;m_service.reset();m_views.reset();m_data.reset();m_host.reset();m_store.SetDataPort({});return false;
+        RollbackFreshAttach();
+        return false;
     }
     m_isInputAttached=true;
+    // Commit only after every fallible attach step succeeded.
+    m_isAttached=true;
     return true;
+}
+
+void SurfaceDeterminationHostFeature::Impl::RollbackFreshAttach() noexcept
+{
+    m_isAttached = false;
+    m_isInputAttached = false;
+    m_isClosing = false;
+    m_isDetaching = false;
+    m_pickOwnerActive = false;
+    m_isStaleCleanupPending = false;
+    if (m_completeActive) m_completeActive->store(false);
+    m_completeActive.reset();
+    m_service.reset();
+    m_views.reset();
+    m_data.reset();
+    m_host.reset();
+    m_store.SetDataPort({});
+    m_ownerThread = {};
+    m_retiredObjectJobs.clear();
+    m_objectJob.reset();
+    m_objectReaders.reset();
+    m_objectActive.reset();
+    m_objectGeneration.reset();
+    m_objectSource = {};
+    m_objectOperation = {};
+    m_objectIntent = 0;
+    m_lastOperation = {};
+    m_displayOperation = {};
 }
 
 void SurfaceDeterminationHostFeature::Impl::ClearDisplayCaches()
@@ -2932,19 +2967,22 @@ SurfaceDeterminationHostFeature::GetFeatureId() const noexcept
 bool SurfaceDeterminationHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    if (!m_impl || !m_impl->AttachHost(context)) return false;
+    if (!m_impl) return false;
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
-    // B4: a real Host always assigns a non-zero id. Reject zero/unknown ids
-    // instead of attaching without the operation-state provider, which would
-    // silently lose operation states (REV5 residual risk R-B4B-03).
+    // B4 attach transaction: validate and reserve before any attach-side effect.
+    // A real Host always assigns a non-zero id; zero would silently lose the
+    // operation-state provider (REV5 residual risk R-B4B-03).
     if (attachmentId == 0) {
         std::cerr << "[SurfaceDetermination] Attach rejected: attachment id is 0.\n";
-        (void)m_impl->DetachHost();
         return false;
     }
     if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
         std::cerr << "[SurfaceDetermination] Attach rejected: operation-state provider registration failed.\n";
-        (void)m_impl->DetachHost();
+        return false;
+    }
+    if (!m_impl->AttachHost(context)) {
+        // Impl rolled back its fresh-attach state; revoke the reservation.
+        FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
         return false;
     }
     m_impl->m_registeredFeature = this;

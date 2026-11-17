@@ -136,8 +136,8 @@ public:
 
 class HostControlStub final : public FeatureHostControl {
 public:
-    bool AttachInput(HostInputBinding binding) override {input=std::move(binding);return true;}
-    bool DetachInput(std::string_view) override {input={};inputOwner.clear();return true;}
+    bool AttachInput(HostInputBinding value) override {++attachInputCalls;if(!attachInputAccepted)return false;input=std::move(value);return true;}
+    bool DetachInput(std::string_view) override {++detachInputCalls;if(!detachInputAccepted)return false;input={};inputOwner.clear();return true;}
     bool SetInputOwner(std::string_view id,bool enabled,const std::vector<std::string>&) override {if(isInputOwnerRejected)return false;inputOwner=enabled?std::string(id):std::string{};return true;}
 
     bool SetActiveViews(
@@ -190,8 +190,12 @@ public:
     bool isSceneRejected = false;
     bool isInputOwnerRejected=false;
     int sceneCount = 0;
-    // 真实 Host 挂载必分配非 0 attachmentId；B4 的 provider 注册依赖它。
+    // A real Host assigns a non-zero attachmentId; B4 rejects zero ids.
     std::uint64_t attachmentId = 1;
+    bool attachInputAccepted = true;
+    bool detachInputAccepted = true;
+    int attachInputCalls = 0;
+    int detachInputCalls = 0;
 };
 
 struct TestHost final {
@@ -268,11 +272,18 @@ void TestAttachAndOwnerThread(Checks& checks)
     {
         TestHost zeroHost(BuildSphere());
         zeroHost.host->attachmentId = 0;
+        zeroHost.host->detachInputAccepted = false;
         auto zeroFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
         checks.Get(!zeroFeature->AttachHost(zeroHost.context), "zero attachment id is rejected");
+        checks.Get(zeroHost.host->attachInputCalls == 0 && zeroHost.host->detachInputCalls == 0,
+            "zero-id rejection has no attach or cleanup side effects");
         checks.Get(FeatureInternal::GetOperationStateProvider(zeroFeature.get(), 1) == nullptr,
             "zero attachment id leaves no operation-state provider");
+        checks.Get(zeroFeature->SendRequest(GetStartRequest()).status
+                == SurfaceAdmissionStatus::Unavailable,
+            "rejected zero-id attach leaves the feature unavailable");
         zeroHost.host->attachmentId = 1;
+        zeroHost.host->detachInputAccepted = true;
         checks.Get(zeroFeature->AttachHost(zeroHost.context),
             "attach succeeds after zero-id rejection");
         checks.Get(FeatureInternal::GetOperationStateProvider(zeroFeature.get(), 1) != nullptr,
@@ -281,16 +292,40 @@ void TestAttachAndOwnerThread(Checks& checks)
     }
     {
         TestHost failHost(BuildSphere());
+        failHost.host->detachInputAccepted = false;
         auto failFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
         FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
         const bool rejected = !failFeature->AttachHost(failHost.context);
         FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
         checks.Get(rejected, "provider registration failure rejects attach");
+        checks.Get(failHost.host->attachInputCalls == 0 && failHost.host->detachInputCalls == 0,
+            "provider failure is rejected before attach or cleanup callbacks");
         checks.Get(FeatureInternal::GetOperationStateProvider(failFeature.get(), 1) == nullptr,
             "failed registration leaves no provider entry");
+        failHost.host->detachInputAccepted = true;
         checks.Get(failFeature->AttachHost(failHost.context),
             "attach succeeds after registration failure");
         checks.Get(failFeature->DetachHost(), "detach after registration recovery succeeds");
+    }
+    {
+        TestHost inputHost(BuildSphere());
+        inputHost.host->attachInputAccepted = false;
+        inputHost.host->detachInputAccepted = false;
+        auto inputFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!inputFeature->AttachHost(inputHost.context),
+            "input binding refusal rejects attach");
+        checks.Get(inputHost.host->attachInputCalls == 1 && inputHost.host->detachInputCalls == 0,
+            "input refusal rolls back without calling host DetachInput");
+        checks.Get(FeatureInternal::GetOperationStateProvider(inputFeature.get(), 1) == nullptr,
+            "input refusal leaves no provider entry");
+        checks.Get(inputFeature->SendRequest(GetStartRequest()).status
+                == SurfaceAdmissionStatus::Unavailable,
+            "input-refused attach leaves the feature unavailable");
+        inputHost.host->attachInputAccepted = true;
+        inputHost.host->detachInputAccepted = true;
+        checks.Get(inputFeature->AttachHost(inputHost.context),
+            "attach succeeds after input refusal");
+        checks.Get(inputFeature->DetachHost(), "detach after input recovery succeeds");
     }
     TestHost testHost(BuildSphere());
     auto feature = std::make_shared<SurfaceDeterminationHostFeature>(

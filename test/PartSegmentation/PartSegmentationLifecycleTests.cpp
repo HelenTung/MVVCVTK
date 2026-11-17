@@ -5,6 +5,7 @@
 #include "App/Services/FeatureViewService.h"
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/Internal/PartCaptureGuard.h"
+
 #include "Host/PartSegmentationHostFeature.h"
 #include "Interaction/InteractionControllerAccess.h"
 #include "Render/Contracts/OverlayService.h"
@@ -280,11 +281,15 @@ class HostControlStub final : public FeatureHostControl {
 public:
     bool AttachInput(HostInputBinding value) override
     {
+        ++attachInputCalls;
+        if (!attachInputAccepted) return false;
         binding = std::move(value);
         return true;
     }
     bool DetachInput(std::string_view) override
     {
+        ++detachInputCalls;
+        if (!detachInputAccepted) return false;
         binding = {};
         return true;
     }
@@ -305,9 +310,13 @@ public:
     }
     HostInputBinding binding;
     std::optional<HostSemanticTarget> displayTarget;
-    // 真实 Host 挂载必分配非 0 attachmentId；B4 起零 id 明确拒绝。
+    // A real Host assigns a non-zero attachmentId; B4 rejects zero ids.
     std::uint64_t attachmentId = 1;
     bool isSemanticTargetValid = false;
+    bool attachInputAccepted = true;
+    bool detachInputAccepted = true;
+    int attachInputCalls = 0;
+    int detachInputCalls = 0;
 
     bool SetActiveViews(
         const std::vector<std::string>& viewIds) override
@@ -531,6 +540,19 @@ bool SendTicks(
     return isComplete() && !feature.GetState().isDisplayPreparing;
 }
 
+// Fresh-attach failure must never run the normal detach cleanup transaction.
+class CleanupRefusingDataPort final : public TestDataPort {
+public:
+    bool refuseStartDataChanges = false;
+    int startDataChangesCalls = 0;
+    std::unique_ptr<DataChangeBatch> StartDataChanges() override
+    {
+        ++startDataChangesCalls;
+        if (refuseStartDataChanges) return nullptr;
+        return TestDataPort::StartDataChanges();
+    }
+};
+
 struct TestHost final {
     explicit TestHost(
         const int side = 8,
@@ -718,11 +740,17 @@ int GetZeroAttachmentIdRejectedFailCount()
     {
         TestHost test;
         test.host->attachmentId = 0;
+        test.host->detachInputAccepted = false;
         check(!test.Attach(), "zero attachment id is rejected");
+        check(test.host->attachInputCalls == 0 && test.host->detachInputCalls == 0,
+            "zero-id rejection has no attach or cleanup side effects");
         check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
             "zero attachment id leaves no operation-state provider");
-        // 拒绝必须完整回滚：同一实例随后可用真实 id 成功挂载。
+        check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Start)).status
+                == PartAdmissionStatus::Unavailable,
+            "rejected zero-id attach leaves the feature unavailable");
         test.host->attachmentId = 1;
+        test.host->detachInputAccepted = true;
         check(test.Attach(), "attach succeeds after zero-id rejection");
         check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) != nullptr,
             "recovered attach registers the operation-state provider");
@@ -730,14 +758,66 @@ int GetZeroAttachmentIdRejectedFailCount()
     }
     {
         TestHost test;
+        test.host->detachInputAccepted = false;
         FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
         const bool rejected = !test.Attach();
         FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
         check(rejected, "provider registration failure rejects attach");
+        check(test.host->attachInputCalls == 0 && test.host->detachInputCalls == 0,
+            "provider failure is rejected before attach or cleanup callbacks");
         check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
             "failed registration leaves no provider entry");
+        test.host->detachInputAccepted = true;
         check(test.Attach(), "attach succeeds after registration failure");
         check(test.feature->DetachHost(), "detach after registration recovery succeeds");
+    }
+    {
+        TestHost test(8, 512U * 1024U * 1024U, true);
+        test.host->attachInputAccepted = false;
+        test.host->detachInputAccepted = false;
+        check(!test.Attach(), "input binding refusal rejects attach");
+        check(test.host->attachInputCalls == 1 && test.host->detachInputCalls == 0,
+            "input refusal rolls back without calling host DetachInput");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "input refusal leaves no provider entry");
+        check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Start)).status
+                == PartAdmissionStatus::Unavailable,
+            "input-refused attach leaves the feature unavailable");
+        test.host->attachInputAccepted = true;
+        test.host->detachInputAccepted = true;
+        check(test.Attach(), "attach succeeds after input refusal");
+        check(test.feature->DetachHost(), "detach after input recovery succeeds");
+    }
+    {
+        auto port = std::make_shared<CleanupRefusingDataPort>();
+        (void)port->SetPrimaryImage(BuildImage(8));
+        TestHost test;
+        test.data = port;
+        test.host->attachmentId = 0;
+        test.host->detachInputAccepted = false;
+        port->refuseStartDataChanges = true;
+        check(!test.Attach(), "zero id is rejected when cleanup data transaction would refuse");
+        check(port->startDataChangesCalls == 0,
+            "rejected fresh attach never runs the cleanup data transaction");
+        check(test.host->attachInputCalls == 0 && test.host->detachInputCalls == 0,
+            "cleanup-refusing port sees no attach or DetachInput callbacks");
+        test.host->attachmentId = 1;
+        port->refuseStartDataChanges = false;
+        check(test.Attach(), "attach succeeds when cleanup refusal is lifted");
+        check(test.feature->DetachHost(), "detach after cleanup-refusal recovery succeeds");
+    }
+    {
+        TestHost test;
+        FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(true);
+        const bool rejected = !test.Attach();
+        FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(false);
+        check(rejected, "capture-guard registration failure rejects attach");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "guard failure revokes the pre-registered provider");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) == nullptr,
+            "guard failure leaves no capture-guard entry");
+        check(test.Attach(), "attach succeeds after guard registration failure");
+        check(test.feature->DetachHost(), "detach after guard recovery succeeds");
     }
     return failureCount;
 }

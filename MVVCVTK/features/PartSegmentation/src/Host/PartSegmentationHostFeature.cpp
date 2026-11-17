@@ -304,8 +304,12 @@ public:
         m_state.isOverlayVisible = m_config.isOverlayVisible;
     }
 
-    bool AttachHost(const HostFeatureContext& context);
+    bool AttachHost(const HostFeatureContext& context,
+        std::weak_ptr<PartSegmentationHostFeature> owner);
     bool AttachInput(std::weak_ptr<PartSegmentationHostFeature> owner);
+    // Fresh-attach failure rollback: clears attach-side state without calling
+    // host DetachInput, data transactions or business callbacks; idempotent.
+    void RollbackFreshAttach() noexcept;
     bool DetachHost();
     bool OnHostTick();
     PartSegmentationAdmission SendRequest(
@@ -715,7 +719,8 @@ InteractionResult PartSegmentationHostFeature::Impl::SendTargetInput(
 }
 
 bool PartSegmentationHostFeature::Impl::AttachHost(
-    const HostFeatureContext& context)
+    const HostFeatureContext& context,
+    std::weak_ptr<PartSegmentationHostFeature> owner)
 {
     if (m_isAttached || !context.views || !context.data || !context.host
         || WorkLimit(m_config.maxWorkingBytes) == 0
@@ -752,8 +757,52 @@ bool PartSegmentationHostFeature::Impl::AttachHost(
     m_displayLabels = {};
     m_displayResultSet = {};
     m_hasDisplayPending = false;
+    // Input binding is the last fallible attach step; commit attached only after it.
+    if (!AttachInput(std::move(owner))) {
+        RollbackFreshAttach();
+        return false;
+    }
     m_isAttached = true;
     return true;
+}
+
+void PartSegmentationHostFeature::Impl::RollbackFreshAttach() noexcept
+{
+    m_isAttached = false;
+    m_isInputAttached = false;
+    m_isClosing = false;
+    m_isStopRequested = false;
+    m_isSourceChanged = false;
+    m_isActiveViewClearPending = false;
+    if (m_service) m_service->StopRequest();
+    m_service.reset();
+    m_requestSource.reset();
+    m_activeSource.reset();
+    m_surfaceProduct.reset();
+    m_labelImage = nullptr;
+    m_labelValues.reset();
+    m_catalogView.reset();
+    m_requestViews.clear();
+    m_activeViews.clear();
+    m_startCallback = nullptr;
+    m_activeRequestId = 0;
+    m_operation = {};
+    m_displayOperation = {};
+    m_resultOperation = {};
+    m_displayLabels = {};
+    m_displayResultSet = {};
+    m_hasDisplayPending = false;
+    m_preview.reset();
+    m_editRequest.reset();
+    m_editCandidate.reset();
+    m_editPreview.reset();
+    m_previewRetained.clear();
+    m_activeCaptures.clear();
+    m_activeCaptureByView.clear();
+    m_views.reset();
+    m_data.reset();
+    m_host.reset();
+    m_ownerThread = {};
 }
 
 bool PartSegmentationHostFeature::Impl::DetachHost()
@@ -3001,29 +3050,26 @@ bool PartSegmentationHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
     [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
-    if (!m_impl || !m_impl->AttachHost(context)) return false;
-    if (!m_impl->AttachInput(weak_from_this())) {
-        (void)m_impl->DetachHost();
-        return false;
-    }
+    if (!m_impl) return false;
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
-    // B4: a real Host always assigns a non-zero id. Reject zero/unknown ids
-    // instead of attaching without the operation-state provider, which would
-    // silently lose operation states (REV5 residual risk R-B4B-03).
+    // B4 attach transaction: validate and reserve before any attach-side effect.
     if (attachmentId == 0) {
         std::cerr << "[PartSegmentation] Attach rejected: attachment id is 0.\n";
-        (void)m_impl->DetachHost();
         return false;
     }
     if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
         std::cerr << "[PartSegmentation] Attach rejected: operation-state provider registration failed.\n";
-        (void)m_impl->DetachHost();
         return false;
     }
     if (!FeatureInternal::RegisterAttachedPartCaptureGuard(this, attachmentId, m_impl.get())) {
         std::cerr << "[PartSegmentation] Attach rejected: capture-guard registration failed.\n";
         FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
-        (void)m_impl->DetachHost();
+        return false;
+    }
+    if (!m_impl->AttachHost(context, weak_from_this())) {
+        // Impl rolled back its fresh-attach state; revoke both reservations.
+        FeatureInternal::UnregisterAttachedPartCaptureGuard(this, attachmentId);
+        FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
         return false;
     }
     m_impl->m_registeredFeature = this;
