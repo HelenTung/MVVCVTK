@@ -114,6 +114,19 @@ inline OperationRegistryState& OperationRegistry()
     static OperationRegistryState state;
     return state;
 }
+
+// Test-only entry count, used to prove failed attach/destruction leaves no entry.
+inline std::size_t OperationRegistryEntryCountForTest() noexcept
+{
+    try {
+        auto& state = OperationRegistry();
+        const std::lock_guard<std::mutex> lock(state.mutex);
+        return state.entries.size();
+    }
+    catch (...) {
+        return 0;
+    }
+}
 } // namespace Detail
 
 inline bool RegisterOperationStateProvider(const HostFeature* feature,

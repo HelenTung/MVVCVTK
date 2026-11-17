@@ -451,59 +451,59 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
         || !GetConfigValid(m_config)) {
         return false;
     }
-    const auto graph = context.data->GetDataGraph();
-    if (!graph.view || (graph.view->GetDataFacets(surfaceGenerationType).empty()
-        && !context.data->SetDataType(DataTypeDescriptor{
-            surfaceGenerationType, { surfaceGenerationFacet },
-            [](const IDataPayload& value, std::string&) {
-                const auto* payload = dynamic_cast<const SurfaceGenerationPayload*>(&value);
-                const auto generation = payload ? payload->GetGeneration() : nullptr;
-                return generation && generation->points && generation->triangleIndices
-                    && generation->objects && GetDataRevisionRefValid(generation->sourceRevision);
-            } }))) return false;
     try {
+        const auto graph = context.data->GetDataGraph();
+        if (!graph.view || (graph.view->GetDataFacets(surfaceGenerationType).empty()
+            && !context.data->SetDataType(DataTypeDescriptor{
+                surfaceGenerationType, { surfaceGenerationFacet },
+                [](const IDataPayload& value, std::string&) {
+                    const auto* payload = dynamic_cast<const SurfaceGenerationPayload*>(&value);
+                    const auto generation = payload ? payload->GetGeneration() : nullptr;
+                    return generation && generation->points && generation->triangleIndices
+                        && generation->objects && GetDataRevisionRefValid(generation->sourceRevision);
+                } }))) return false;
         m_retiredObjectJobs.reserve(objectJobLimit);
         m_service = std::make_unique<SurfaceDeterminationService>(
             [weakHost = std::weak_ptr<FeatureHostControl>(context.host)] {
                 if (const auto host = weakHost.lock())
                     (void)host->SendWorkAvailable();
             });
+        m_views = context.views;
+        m_data = context.data;
+        m_store.SetDataPort(m_data);
+        m_host = context.host;
+        m_ownerThread = std::this_thread::get_id();
+        m_completeActive = std::make_shared<std::atomic<bool>>(true);
+        m_lastOperation = {};
+        m_displayOperation = {};
+        m_isClosing=false;m_pickOwnerActive=false;
+        HostInputBinding input;input.featureId=std::string(featureId);
+        input.targetViews.viewRoles={HostRenderViewRole::Primary3D,HostRenderViewRole::Composite3D,
+            HostRenderViewRole::TopDownSlice,HostRenderViewRole::FrontBackSlice,HostRenderViewRole::LeftRightSlice};
+        InteractionActionInfo select;select.actionId="surface.object.select";select.ownerId=input.featureId;select.isCurrentToolCommand=true;
+        InputBinding pointer{InputTriggerKind::PointerPress,InputMouseButton::Primary};pointer.requiredModifiers=2;pointer.forbiddenModifiers=5;
+        select.bindings.push_back({std::string(SurfaceObjectBindingKeys::Select),pointer,true,{},input.featureId,{InputTriggerKind::PointerPress}});
+        input.actions.push_back(std::move(select));
+        const std::weak_ptr<std::atomic<bool>> active=m_completeActive;
+        input.onAction=[this,active](std::string_view,const InteractionEvent& event,const std::optional<HostSemanticTarget>&){
+            const auto token=active.lock();return token&&token->load()?OnObjectInput(event):InteractionResult{};};
+        input.getIsActionAvailable=[this,active](std::string_view,const InteractionEvent&){
+            const auto token=active.lock();if(!token||!token->load())return false;
+            const auto state=GetState();return state.isObjectPickingEnabled&&state.isOverlayVisible&&state.stage==SurfaceDeterminationStage::Ready;};
+        input.getIsCaptureActive=[](std::string_view){return false;};
+        if(!m_host->AttachInput(std::move(input))) {
+            RollbackFreshAttach();
+            return false;
+        }
+        m_isInputAttached=true;
+        // Commit only after every fallible attach step succeeded.
+        m_isAttached=true;
+        return true;
     }
     catch (...) {
         RollbackFreshAttach();
         return false;
     }
-    m_views = context.views;
-    m_data = context.data;
-    m_store.SetDataPort(m_data);
-    m_host = context.host;
-    m_ownerThread = std::this_thread::get_id();
-    m_completeActive = std::make_shared<std::atomic<bool>>(true);
-    m_lastOperation = {};
-    m_displayOperation = {};
-    m_isClosing=false;m_pickOwnerActive=false;
-    HostInputBinding input;input.featureId=std::string(featureId);
-    input.targetViews.viewRoles={HostRenderViewRole::Primary3D,HostRenderViewRole::Composite3D,
-        HostRenderViewRole::TopDownSlice,HostRenderViewRole::FrontBackSlice,HostRenderViewRole::LeftRightSlice};
-    InteractionActionInfo select;select.actionId="surface.object.select";select.ownerId=input.featureId;select.isCurrentToolCommand=true;
-    InputBinding pointer{InputTriggerKind::PointerPress,InputMouseButton::Primary};pointer.requiredModifiers=2;pointer.forbiddenModifiers=5;
-    select.bindings.push_back({std::string(SurfaceObjectBindingKeys::Select),pointer,true,{},input.featureId,{InputTriggerKind::PointerPress}});
-    input.actions.push_back(std::move(select));
-    const std::weak_ptr<std::atomic<bool>> active=m_completeActive;
-    input.onAction=[this,active](std::string_view,const InteractionEvent& event,const std::optional<HostSemanticTarget>&){
-        const auto token=active.lock();return token&&token->load()?OnObjectInput(event):InteractionResult{};};
-    input.getIsActionAvailable=[this,active](std::string_view,const InteractionEvent&){
-        const auto token=active.lock();if(!token||!token->load())return false;
-        const auto state=GetState();return state.isObjectPickingEnabled&&state.isOverlayVisible&&state.stage==SurfaceDeterminationStage::Ready;};
-    input.getIsCaptureActive=[](std::string_view){return false;};
-    if(!m_host->AttachInput(std::move(input))) {
-        RollbackFreshAttach();
-        return false;
-    }
-    m_isInputAttached=true;
-    // Commit only after every fallible attach step succeeded.
-    m_isAttached=true;
-    return true;
 }
 
 void SurfaceDeterminationHostFeature::Impl::RollbackFreshAttach() noexcept
@@ -2976,17 +2976,38 @@ bool SurfaceDeterminationHostFeature::AttachHost(
         std::cerr << "[SurfaceDetermination] Attach rejected: attachment id is 0.\n";
         return false;
     }
+    // Exception-safe reservation: unwinding before commit revokes the provider.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed || !hasProvider) return;
+            FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
     if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
         std::cerr << "[SurfaceDetermination] Attach rejected: operation-state provider registration failed.\n";
         return false;
     }
-    if (!m_impl->AttachHost(context)) {
-        // Impl rolled back its fresh-attach state; revoke the reservation.
-        FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
+    reservation.hasProvider = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(context);
+    }
+    catch (...) {
+        std::cerr << "[SurfaceDetermination] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        // Impl rolled back its fresh-attach state; Reservation revokes the provider.
         return false;
     }
     m_impl->m_registeredFeature = this;
     m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
     return true;
 }
 

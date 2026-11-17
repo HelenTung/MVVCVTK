@@ -24,7 +24,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -132,11 +134,17 @@ public:
     {
         if (next) (void)SetPrimaryImage(next->image, next->validityMask);
     }
+    bool throwOnSetDataType = false;
+    bool SetDataType(DataTypeDescriptor descriptor) override
+    {
+        if (throwOnSetDataType) throw std::bad_alloc();
+        return TestDataPort::SetDataType(std::move(descriptor));
+    }
 };
 
 class HostControlStub final : public FeatureHostControl {
 public:
-    bool AttachInput(HostInputBinding value) override {++attachInputCalls;if(!attachInputAccepted)return false;input=std::move(value);return true;}
+    bool AttachInput(HostInputBinding value) override {++attachInputCalls;if(throwOnAttachInput)throw std::runtime_error("attach input injection");if(!attachInputAccepted)return false;input=std::move(value);return true;}
     bool DetachInput(std::string_view) override {++detachInputCalls;if(!detachInputAccepted)return false;input={};inputOwner.clear();return true;}
     bool SetInputOwner(std::string_view id,bool enabled,const std::vector<std::string>&) override {if(isInputOwnerRejected)return false;inputOwner=enabled?std::string(id):std::string{};return true;}
 
@@ -194,6 +202,7 @@ public:
     std::uint64_t attachmentId = 1;
     bool attachInputAccepted = true;
     bool detachInputAccepted = true;
+    bool throwOnAttachInput = false;
     int attachInputCalls = 0;
     int detachInputCalls = 0;
 };
@@ -326,6 +335,68 @@ void TestAttachAndOwnerThread(Checks& checks)
         checks.Get(inputFeature->AttachHost(inputHost.context),
             "attach succeeds after input refusal");
         checks.Get(inputFeature->DetachHost(), "detach after input recovery succeeds");
+    }
+    {
+        TestHost throwingHost(BuildSphere());
+        throwingHost.host->throwOnAttachInput = true;
+        throwingHost.host->detachInputAccepted = false;
+        auto throwingFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!throwingFeature->AttachHost(throwingHost.context),
+            "throwing host AttachInput rejects attach");
+        checks.Get(throwingHost.host->attachInputCalls == 1 && throwingHost.host->detachInputCalls == 0,
+            "throwing AttachInput rolls back without DetachInput");
+        checks.Get(FeatureInternal::GetOperationStateProvider(throwingFeature.get(), 1) == nullptr,
+            "throwing AttachInput leaves no provider entry");
+        throwingHost.host->throwOnAttachInput = false;
+        throwingHost.host->detachInputAccepted = true;
+        checks.Get(throwingFeature->AttachHost(throwingHost.context),
+            "attach succeeds after AttachInput exception");
+        checks.Get(throwingFeature->DetachHost(),
+            "detach after AttachInput exception recovery succeeds");
+    }
+    {
+        TestHost allocationHost(BuildSphere());
+        allocationHost.data->throwOnSetDataType = true;
+        auto allocationFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!allocationFeature->AttachHost(allocationHost.context),
+            "allocation failure after reservations rejects attach");
+        checks.Get(FeatureInternal::GetOperationStateProvider(allocationFeature.get(), 1) == nullptr,
+            "post-reservation allocation failure revokes the provider");
+        checks.Get(allocationHost.host->attachInputCalls == 0
+                && allocationHost.host->detachInputCalls == 0,
+            "post-reservation failure calls no input or cleanup callback");
+        allocationHost.data->throwOnSetDataType = false;
+        checks.Get(allocationFeature->AttachHost(allocationHost.context),
+            "attach succeeds after post-reservation allocation recovery");
+        checks.Get(allocationFeature->DetachHost(),
+            "detach after allocation recovery succeeds");
+    }
+    {
+        const auto providerEntries = FeatureInternal::Detail::OperationRegistryEntryCountForTest();
+        TestHost failedHost(BuildSphere());
+        failedHost.host->attachmentId = 0;
+        auto failedFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!failedFeature->AttachHost(failedHost.context),
+            "registry fixture rejects zero id");
+        failedFeature.reset();
+        checks.Get(FeatureInternal::Detail::OperationRegistryEntryCountForTest() == providerEntries,
+            "failed attach and destruction leave no provider entry");
+    }
+    {
+        TestHost validHost(BuildSphere());
+        auto validFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(validFeature->AttachHost(validHost.context), "valid attachment fixture attaches");
+        const auto provider = FeatureInternal::GetOperationStateProvider(validFeature.get(), 1);
+        checks.Get(provider != nullptr, "valid attachment registers its provider");
+        validHost.host->attachmentId = 2;
+        checks.Get(!validFeature->AttachHost(validHost.context),
+            "second attach with another id is rejected");
+        checks.Get(FeatureInternal::GetOperationStateProvider(validFeature.get(), 1) == provider,
+            "rejected second attach preserves the valid provider");
+        checks.Get(FeatureInternal::GetOperationStateProvider(validFeature.get(), 2) == nullptr,
+            "rejected second attach leaves no provider for the new id");
+        checks.Get(validFeature->DetachHost(),
+            "valid attachment detaches after rejected second attach");
     }
     TestHost testHost(BuildSphere());
     auto feature = std::make_shared<SurfaceDeterminationHostFeature>(

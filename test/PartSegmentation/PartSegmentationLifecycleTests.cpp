@@ -31,6 +31,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <stdexcept>
 #include <functional>
 #include <fstream>
 #include <iostream>
@@ -282,6 +284,7 @@ public:
     bool AttachInput(HostInputBinding value) override
     {
         ++attachInputCalls;
+        if (throwOnAttachInput) throw std::runtime_error("attach input injection");
         if (!attachInputAccepted) return false;
         binding = std::move(value);
         return true;
@@ -315,6 +318,7 @@ public:
     bool isSemanticTargetValid = false;
     bool attachInputAccepted = true;
     bool detachInputAccepted = true;
+    bool throwOnAttachInput = false;
     int attachInputCalls = 0;
     int detachInputCalls = 0;
 
@@ -549,6 +553,23 @@ public:
     {
         ++startDataChangesCalls;
         if (refuseStartDataChanges) return nullptr;
+        return TestDataPort::StartDataChanges();
+    }
+};
+
+// Simulates an allocation failure after the attach reservations were taken.
+class ThrowingDataPort final : public TestDataPort {
+public:
+    bool throwOnSetDataType = false;
+    int startDataChangesCalls = 0;
+    bool SetDataType(DataTypeDescriptor descriptor) override
+    {
+        if (throwOnSetDataType) throw std::bad_alloc();
+        return TestDataPort::SetDataType(std::move(descriptor));
+    }
+    std::unique_ptr<DataChangeBatch> StartDataChanges() override
+    {
+        ++startDataChangesCalls;
         return TestDataPort::StartDataChanges();
     }
 };
@@ -789,6 +810,40 @@ int GetZeroAttachmentIdRejectedFailCount()
         check(test.feature->DetachHost(), "detach after input recovery succeeds");
     }
     {
+        TestHost test(8, 512U * 1024U * 1024U, true);
+        test.host->throwOnAttachInput = true;
+        test.host->detachInputAccepted = false;
+        check(!test.Attach(), "throwing host AttachInput rejects attach");
+        check(test.host->attachInputCalls == 1 && test.host->detachInputCalls == 0,
+            "throwing AttachInput rolls back without DetachInput");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "throwing AttachInput leaves no provider entry");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) == nullptr,
+            "throwing AttachInput leaves no guard entry");
+        test.host->throwOnAttachInput = false;
+        test.host->detachInputAccepted = true;
+        check(test.Attach(), "attach succeeds after AttachInput exception");
+        check(test.feature->DetachHost(), "detach after AttachInput exception recovery succeeds");
+    }
+    {
+        auto port = std::make_shared<ThrowingDataPort>();
+        (void)port->SetPrimaryImage(BuildImage(8));
+        TestHost test;
+        test.data = port;
+        port->throwOnSetDataType = true;
+        check(!test.Attach(), "allocation failure after reservations rejects attach");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "post-reservation allocation failure revokes the provider");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) == nullptr,
+            "post-reservation allocation failure revokes the guard");
+        check(port->startDataChangesCalls == 0 && test.host->attachInputCalls == 0
+                && test.host->detachInputCalls == 0,
+            "post-reservation failure calls no cleanup transaction or input callback");
+        port->throwOnSetDataType = false;
+        check(test.Attach(), "attach succeeds after post-reservation allocation recovery");
+        check(test.feature->DetachHost(), "detach after allocation recovery succeeds");
+    }
+    {
         auto port = std::make_shared<CleanupRefusingDataPort>();
         (void)port->SetPrimaryImage(BuildImage(8));
         TestHost test;
@@ -818,6 +873,35 @@ int GetZeroAttachmentIdRejectedFailCount()
             "guard failure leaves no capture-guard entry");
         check(test.Attach(), "attach succeeds after guard registration failure");
         check(test.feature->DetachHost(), "detach after guard recovery succeeds");
+    }
+    {
+        const auto providerEntries = FeatureInternal::Detail::OperationRegistryEntryCountForTest();
+        const auto guardEntries = FeatureInternal::Detail::GuardRegistryEntryCountForTest();
+        TestHost test;
+        test.host->attachmentId = 0;
+        check(!test.Attach(), "registry fixture rejects zero id");
+        test.feature.reset();
+        check(FeatureInternal::Detail::OperationRegistryEntryCountForTest() == providerEntries,
+            "failed attach and destruction leave no provider entry");
+        check(FeatureInternal::Detail::GuardRegistryEntryCountForTest() == guardEntries,
+            "failed attach and destruction leave no guard entry");
+    }
+    {
+        TestHost test;
+        check(test.Attach(), "valid attachment fixture attaches");
+        const auto provider = FeatureInternal::GetOperationStateProvider(test.feature.get(), 1);
+        check(provider != nullptr, "valid attachment registers its provider");
+        test.host->attachmentId = 2;
+        check(!test.Attach(), "second attach with another id is rejected");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == provider,
+            "rejected second attach preserves the valid provider");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 2) == nullptr,
+            "rejected second attach leaves no provider for the new id");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) != nullptr,
+            "rejected second attach preserves the valid capture guard");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 2) == nullptr,
+            "rejected second attach leaves no guard for the new id");
+        check(test.feature->DetachHost(), "valid attachment detaches after rejected second attach");
     }
     return failureCount;
 }

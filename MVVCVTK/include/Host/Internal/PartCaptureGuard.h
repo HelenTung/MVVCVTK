@@ -117,6 +117,19 @@ inline GuardRegistryState& GuardRegistry()
     static GuardRegistryState state;
     return state;
 }
+
+// Test-only entry count, used to prove failed attach/destruction leaves no entry.
+inline std::size_t GuardRegistryEntryCountForTest() noexcept
+{
+    try {
+        auto& state = GuardRegistry();
+        const std::lock_guard<std::mutex> lock(state.mutex);
+        return state.entries.size();
+    }
+    catch (...) {
+        return 0;
+    }
+}
 } // namespace Detail
 
 inline bool RegisterAttachedPartCaptureGuard(const HostFeature* feature,

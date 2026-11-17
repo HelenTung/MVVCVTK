@@ -731,39 +731,39 @@ bool PartSegmentationHostFeature::Impl::AttachHost(
         || (WorkLimit(m_config.editTimeoutMs).GetValue() && WorkLimit(m_config.editTimeoutMs) > 86400000)) {
         return false;
     }
-    m_data = context.data;
-    if (!SetDataTypes()) {
-        m_data.reset();
-        return false;
-    }
     try {
+        m_data = context.data;
+        if (!SetDataTypes()) {
+            m_data.reset();
+            return false;
+        }
         m_service = std::make_unique<PartSegmentationService>(
             [weakHost = std::weak_ptr<FeatureHostControl>(context.host)] {
                 if (const auto host = weakHost.lock())
                     (void)host->SendWorkAvailable();
             });
+        m_views = context.views;
+        m_host = context.host;
+        m_ownerThread = std::this_thread::get_id();
+        m_isActiveViewClearPending = false;
+        m_operation = {};
+        m_displayOperation = {};
+        m_resultOperation = {};
+        m_displayLabels = {};
+        m_displayResultSet = {};
+        m_hasDisplayPending = false;
+        // Input binding is the last fallible attach step; commit attached only after it.
+        if (!AttachInput(std::move(owner))) {
+            RollbackFreshAttach();
+            return false;
+        }
+        m_isAttached = true;
+        return true;
     }
     catch (...) {
-        m_data.reset();
-        return false;
-    }
-    m_views = context.views;
-    m_host = context.host;
-    m_ownerThread = std::this_thread::get_id();
-    m_isActiveViewClearPending = false;
-    m_operation = {};
-    m_displayOperation = {};
-    m_resultOperation = {};
-    m_displayLabels = {};
-    m_displayResultSet = {};
-    m_hasDisplayPending = false;
-    // Input binding is the last fallible attach step; commit attached only after it.
-    if (!AttachInput(std::move(owner))) {
         RollbackFreshAttach();
         return false;
     }
-    m_isAttached = true;
-    return true;
 }
 
 void PartSegmentationHostFeature::Impl::RollbackFreshAttach() noexcept
@@ -3057,23 +3057,45 @@ bool PartSegmentationHostFeature::AttachHost(
         std::cerr << "[PartSegmentation] Attach rejected: attachment id is 0.\n";
         return false;
     }
+    // Exception-safe reservations: unwinding before commit revokes both entries.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool hasGuard = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed) return;
+            if (hasGuard) FeatureInternal::UnregisterAttachedPartCaptureGuard(feature, id);
+            if (hasProvider) FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
     if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
         std::cerr << "[PartSegmentation] Attach rejected: operation-state provider registration failed.\n";
         return false;
     }
+    reservation.hasProvider = true;
     if (!FeatureInternal::RegisterAttachedPartCaptureGuard(this, attachmentId, m_impl.get())) {
         std::cerr << "[PartSegmentation] Attach rejected: capture-guard registration failed.\n";
-        FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
         return false;
     }
-    if (!m_impl->AttachHost(context, weak_from_this())) {
-        // Impl rolled back its fresh-attach state; revoke both reservations.
-        FeatureInternal::UnregisterAttachedPartCaptureGuard(this, attachmentId);
-        FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
+    reservation.hasGuard = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(context, weak_from_this());
+    }
+    catch (...) {
+        std::cerr << "[PartSegmentation] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        // Impl rolled back its fresh-attach state; Reservation revokes both entries.
         return false;
     }
     m_impl->m_registeredFeature = this;
     m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
     return true;
 }
 
