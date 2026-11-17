@@ -16,6 +16,7 @@
 #include "Interaction/InteractionPorts.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/RenderBindPort.h"
+#include "Render/Contracts/VisualStrategy.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
 #include "Render/Contracts/RenderEffect.h"
 #include "Render/Support/RenderFrameLifetime.h"
@@ -192,10 +193,12 @@ public:
     DataStageStatus GetDataStageStatus(
         std::uint64_t transactionRevision) const;
     RenderEffectFailure GetDataStageFailure(std::uint64_t revision) const {
-        return m_dataStage&&m_dataStage->transactionRevision==revision&&m_dataStage->nextStrategy
-            ?(RenderInternal::GetEffectStateProvider(*m_dataStage->nextStrategy)
-                ? RenderInternal::GetEffectStateProvider(*m_dataStage->nextStrategy)->GetEffectStateInternal().failureReason
-                : RenderEffectFailure::None):RenderEffectFailure::None;
+        if (!m_dataStage||m_dataStage->transactionRevision!=revision
+            ||!m_dataStage->nextStrategy) return RenderEffectFailure::None;
+        const auto* provider=dynamic_cast<const RenderInternal::EffectStateProvider*>(
+            m_dataStage->nextStrategy.get());
+        return provider?provider->GetEffectStateInternal().failureReason
+                       :RenderEffectFailure::None;
     }
     bool SetViewStage(
         const VtkRenderInputSnapshot& snapshot,

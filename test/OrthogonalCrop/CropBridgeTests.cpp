@@ -5,7 +5,7 @@
 #include "Algorithms/CropAlgorithm.h"
 #include "Host/Internal/FeatureViewLease.h"
 #include "Interaction/CropBridge.h"
-#include "RenderEffectTestAccess.h"
+#include "../RenderEffectTestAccess.h"
 #include "Render/CropShaderController.h"
 #include "Render/Strategies/IsoSurfaceStrategy.h"
 #include "Render/Support/RenderFrameLifetime.h"

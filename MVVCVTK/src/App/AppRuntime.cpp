@@ -19,7 +19,7 @@ RenderInternal::EffectState GetStrategyEffectState(
 {
     if (!strategy) return {};
     const auto* provider =
-        RenderInternal::GetEffectStateProvider(*strategy);
+        dynamic_cast<const RenderInternal::EffectStateProvider*>(strategy);
     return provider ? provider->GetEffectStateInternal()
                     : RenderInternal::EffectState{};
 }

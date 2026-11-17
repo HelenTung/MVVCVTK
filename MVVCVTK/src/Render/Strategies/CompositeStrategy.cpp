@@ -200,7 +200,8 @@ RenderInternal::EffectState CompositeStrategy::GetEffectStateInternal() const
 {
     if (m_mainStrategy) {
         if (auto* provider =
-                RenderInternal::GetEffectStateProvider(*m_mainStrategy)) {
+                dynamic_cast<RenderInternal::EffectStateProvider*>(
+                    m_mainStrategy.get())) {
             return provider->GetEffectStateInternal();
         }
     }

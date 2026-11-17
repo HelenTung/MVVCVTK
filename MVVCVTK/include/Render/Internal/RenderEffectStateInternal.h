@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Render/Contracts/RenderEffect.h"
-#include "Render/Contracts/VisualStrategy.h"
 
 #include <cstdint>
 #include <functional>
@@ -64,17 +63,6 @@ inline const EffectStateProvider* GetEffectStateProvider(
     const RenderEffectBinding& binding)
 {
     return dynamic_cast<const EffectStateProvider*>(&binding);
-}
-
-inline EffectStateProvider* GetEffectStateProvider(AbstractVisualStrategy& strategy)
-{
-    return dynamic_cast<EffectStateProvider*>(&strategy);
-}
-
-inline const EffectStateProvider* GetEffectStateProvider(
-    const AbstractVisualStrategy& strategy)
-{
-    return dynamic_cast<const EffectStateProvider*>(&strategy);
 }
 
 inline EffectInternal* GetEffectInternal(RenderEffect& effect)

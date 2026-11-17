@@ -30,7 +30,7 @@ public:
 #include <vtkColorTransferFunction.h>
 #include <vtkPiecewiseFunction.h>
 #include "App/Services/FeatureViewService.h"
-#include "RenderEffectTestAccess.h"
+#include "../RenderEffectTestAccess.h"
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
 #include <vtkCutter.h>

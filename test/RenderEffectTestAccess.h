@@ -10,7 +10,8 @@ inline RenderInternal::EffectState GetInternalEffectState(
     const AbstractVisualStrategy* strategy)
 {
     if (!strategy) return {};
-    const auto* provider = RenderInternal::GetEffectStateProvider(*strategy);
+    const auto* provider =
+        dynamic_cast<const RenderInternal::EffectStateProvider*>(strategy);
     return provider ? provider->GetEffectStateInternal()
                     : RenderInternal::EffectState{};
 }
