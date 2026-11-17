@@ -454,12 +454,17 @@ void TestSession(Acceptance c, bool useRoi = false)
     {
         observationOptions = WallInputFingerprint::LoadOptions();
         // 新一轮尝试前先失效旧完成标记，避免本轮失败后旧产物冒充新成功。
+        // ENOENT 视为无旧产物；删除失败或仍残留（只读/占用）必须立即中止。
         for (const char *suffix : { ".input.json", ".result.json", ".meta.json",
                  ".nodes.bin", ".samples.bin", ".candidate-indices.bin" })
         {
-            const std::string path = observationOptions.outputPrefix + suffix;
-            std::remove(path.c_str());
-            std::remove((path + ".tmp").c_str());
+            for (const std::string &path : { observationOptions.outputPrefix + suffix,
+                     observationOptions.outputPrefix + suffix + ".tmp" })
+            {
+                std::string cleanupError;
+                Require(WallInputFingerprint::RemoveStaleArtifact(path, cleanupError),
+                        ("WALL observer stale cleanup failed: " + cleanupError).c_str());
+            }
         }
         std::string fingerprint, json, error;
         const auto &start = std::get<ThicknessStartRequest>(request);

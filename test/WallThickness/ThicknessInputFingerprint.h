@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -218,6 +220,33 @@ inline std::string ReadEnv(const char *name)
     return value ? std::string(value) : std::string();
 #endif
 }
+// 新尝试前失效旧完成标记/旧产物：ENOENT 视为无旧产物；其他删除失败或残留即 false。
+inline bool RemoveStaleArtifact(const std::string &path, std::string &error)
+{
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(path, ec);
+    if (ec)
+    {
+        error = "exists check failed: " + path;
+        return false;
+    }
+    errno = 0;
+    if (std::remove(path.c_str()) != 0 && errno != ENOENT)
+    {
+        error = "cannot remove stale artifact: " + path;
+        return false;
+    }
+    std::error_code after;
+    const bool remains = std::filesystem::exists(path, after);
+    if (after || remains)
+    {
+        error = "stale artifact still present: " + path;
+        return false;
+    }
+    (void)existed;
+    return true;
+}
+
 // 仅测试用的故障注入开关（默认关闭）：write/flush/close/replace。
 inline bool FaultActive(const char *mode)
 {
