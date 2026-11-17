@@ -53,9 +53,14 @@ try {
     $guardOut = Join-Path $EvidenceDir 'guard-negative.json'
     $guardProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut) -Wait -PassThru -WindowStyle Hidden
     $guard = Read-Json $guardOut
+    $guardResults = if ($guard) { @($guard.results) } else { @() }
     $guardEvidence = if ($guard) { @($guard.evidence) } else { @() }
-    $guardReasons = if ($guardEvidence.Count -gt 0) { (@($guardEvidence[-1].reasons) -join ';') } else { '' }
-    Add-Check 'input_guard_negative' ($guardProcess.ExitCode -eq 0 -and $null -ne $guard -and $guard.threw -eq $true -and $guardEvidence.Count -ge 1 -and $guardEvidence[-1].ok -eq $false -and $guardReasons -match 'focused automationId') $(if ($guard) { 'msg=' + $guard.message } else { 'no result' })
+    $failedGuardEvidence = @($guardEvidence | Where-Object { $_.ok -eq $false })
+    $hasKeys = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.keys*' }).Count -gt 0
+    $hasText = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.text*' }).Count -gt 0
+    $hasClick = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.click*' }).Count -gt 0
+    $allGuardThrew = ($guardResults.Count -eq 3 -and @($guardResults | Where-Object { $_.threw -ne $true }).Count -eq 0)
+    Add-Check 'input_guard_negative' ($guardProcess.ExitCode -eq 0 -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $hasKeys -and $hasText -and $hasClick) $(if ($guard) { 'keys=' + $hasKeys + ' text=' + $hasText + ' click=' + $hasClick } else { 'no result' })
 
     $statusPath = Join-Path $round 'event-query-status.json'
     Write-Json $statusPath ([ordered]@{

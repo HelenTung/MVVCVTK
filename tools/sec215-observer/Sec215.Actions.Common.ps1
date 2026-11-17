@@ -101,29 +101,6 @@ public static class Sec215ActionNative
         return SendInput(1, one, Marshal.SizeOf(typeof(INPUT)));
     }
 
-    public static uint SendCombo(ushort modifier, ushort key)
-    {
-        uint sent = 0;
-        sent += SendVirtualKey(modifier, false);
-        sent += SendVirtualKey(key, false);
-        sent += SendVirtualKey(key, true);
-        sent += SendVirtualKey(modifier, true);
-        return sent;
-    }
-
-    public static uint ClickAt(int x, int y, bool right)
-    {
-        SetCursorPos(x, y);
-        INPUT down = new INPUT();
-        down.type = INPUT_MOUSE;
-        down.U.mi.dwFlags = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-        INPUT up = new INPUT();
-        up.type = INPUT_MOUSE;
-        up.U.mi.dwFlags = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
-        INPUT[] pair = new INPUT[] { down, up };
-        return SendInput(2, pair, Marshal.SizeOf(typeof(INPUT)));
-    }
-
     public static uint MouseButtonAt(int x, int y, bool right, bool up)
     {
         SetCursorPos(x, y);
@@ -313,7 +290,12 @@ function Focus-Sec215ActionWindow {
     if ($null -eq $Window) { return $false }
     $handle = Get-Sec215ActionWindowHandle $Window
     if ($handle -eq [IntPtr]::Zero) { return $false }
-    return [Sec215ActionNative]::SetForegroundWindowHard($handle)
+    if ([Sec215ActionNative]::GetForegroundWindow() -eq $handle) { return $true }
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        if ([Sec215ActionNative]::SetForegroundWindowHard($handle)) { return $true }
+        Start-Sleep -Milliseconds 50
+    }
+    return ([Sec215ActionNative]::GetForegroundWindow() -eq $handle)
 }
 
 function Get-Sec215ActionElementByAutomationId {
@@ -577,34 +559,63 @@ function Send-Sec215ActionKeySequence {
         [string]$ExpectedFocusAutomationId = '',
         [string]$Stage = 'keys'
     )
-    function Send-GuardedVirtualKey([int]$VirtualKey, [bool]$KeyUp, [string]$KeyStage, [bool]$CheckFocus = $true) {
+    function Send-GuardedKeyEvent([int]$VirtualKey, [bool]$KeyUp, [string]$KeyStage, [bool]$CheckFocus = $true) {
         $focusId = if ($CheckFocus) { $ExpectedFocusAutomationId } else { '' }
         $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -ExpectedFocusAutomationId $focusId -Stage $KeyStage
         return ([Sec215ActionNative]::SendVirtualKey([uint16]$VirtualKey, $KeyUp) -eq 1)
     }
+    function Add-ReleaseBypassEvidence([int]$VirtualKey, [string]$KeyStage) {
+        $foreground = Get-Sec215ActionForegroundInfo
+        $focused = Get-Sec215ActionFocusedElement
+        $script:Sec215ActionInputEvidence.Add([ordered]@{
+            schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($KeyStage + '.release-bypass'); ok = $true
+            mode = 'safety-release'; expectedWindowHwnd = [int64]0; expectedWindowPid = 0; expectedProcessId = 0
+            expectedFocusAutomationId = ''; foregroundHwnd = [int64]$foreground.hwnd; foregroundPid = [int]$foreground.processId
+            foregroundTitle = [string]$foreground.title; focusedAutomationId = if ($focused) { [string]$focused.automationId } else { $null }
+            focusedName = if ($focused) { [string]$focused.name } else { $null }; focusedPid = if ($focused) { [int]$focused.processId } else { $null }
+            reasons = @('foreground/focus guard unavailable during release; direct key-up attempted')
+        })
+    }
+    function Send-SafetyKeyUp([int]$VirtualKey, [string]$KeyStage) {
+        try {
+            $null = Send-GuardedKeyEvent $VirtualKey $true $KeyStage $false
+            return
+        } catch {
+            Add-ReleaseBypassEvidence $VirtualKey $KeyStage
+            try { [void][Sec215ActionNative]::SendVirtualKey([uint16]$VirtualKey, $true) } catch {}
+        }
+    }
+    function Send-KeyWithRelease([int]$VirtualKey, [string]$KeyStage, [bool]$CheckFocusDown = $true) {
+        $downOk = Send-GuardedKeyEvent $VirtualKey $false ($KeyStage + '.down') $CheckFocusDown
+        $upOk = $false
+        try {
+            $upOk = Send-GuardedKeyEvent $VirtualKey $true ($KeyStage + '.up') $false
+        } catch {
+            Send-SafetyKeyUp $VirtualKey ($KeyStage + '.release')
+            throw
+        }
+        if (-not $upOk) {
+            Send-SafetyKeyUp $VirtualKey ($KeyStage + '.release')
+        }
+        return ($downOk -and $upOk)
+    }
     switch ($Keys) {
         'Ctrl+A' {
-            $ok = Send-GuardedVirtualKey 0x11 $false ($Stage + '.ctrl.down')
-            $ok = $ok -and (Send-GuardedVirtualKey 0x41 $false ($Stage + '.a.down'))
-            $ok = $ok -and (Send-GuardedVirtualKey 0x41 $true ($Stage + '.a.up'))
-            $ok = $ok -and (Send-GuardedVirtualKey 0x11 $true ($Stage + '.ctrl.up'))
-            return $ok
+            $ctrlDown = $false; $aDown = $false; $aUp = $false; $ctrlUp = $false
+            try {
+                $ctrlDown = Send-GuardedKeyEvent 0x11 $false ($Stage + '.ctrl.down')
+                if ($ctrlDown) { $aDown = Send-GuardedKeyEvent 0x41 $false ($Stage + '.a.down') }
+                if ($aDown) { $aUp = Send-GuardedKeyEvent 0x41 $true ($Stage + '.a.up') $false }
+                if ($ctrlDown) { $ctrlUp = Send-GuardedKeyEvent 0x11 $true ($Stage + '.ctrl.up') $false }
+                return ($ctrlDown -and $aDown -and $aUp -and $ctrlUp)
+            } finally {
+                if ($aDown -and -not $aUp) { Send-SafetyKeyUp 0x41 ($Stage + '.a.release') }
+                if ($ctrlDown -and -not $ctrlUp) { Send-SafetyKeyUp 0x11 ($Stage + '.ctrl.release') }
+            }
         }
-        'Tab' {
-            $ok = Send-GuardedVirtualKey 0x09 $false ($Stage + '.down')
-            $ok = $ok -and (Send-GuardedVirtualKey 0x09 $true ($Stage + '.up') $false)
-            return $ok
-        }
-        'Return' {
-            $ok = Send-GuardedVirtualKey 0x0D $false ($Stage + '.down')
-            $ok = $ok -and (Send-GuardedVirtualKey 0x0D $true ($Stage + '.up') $false)
-            return $ok
-        }
-        'Escape' {
-            $ok = Send-GuardedVirtualKey 0x1B $false ($Stage + '.down')
-            $ok = $ok -and (Send-GuardedVirtualKey 0x1B $true ($Stage + '.up') $false)
-            return $ok
-        }
+        'Tab' { return (Send-KeyWithRelease 0x09 $Stage) }
+        'Return' { return (Send-KeyWithRelease 0x0D $Stage) }
+        'Escape' { return (Send-KeyWithRelease 0x1B $Stage) }
         default { return $false }
     }
 }

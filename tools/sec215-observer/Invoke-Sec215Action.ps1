@@ -259,18 +259,6 @@ try {
                     }
                 }
                 if (-not $ok) { throw ('key send failed: ' + [string]$action.keys) }
-                # Keys such as Escape/Tab may need a different delivery path (popup focus, commit
-                # on focus-out). Give the primary key a short settle window, then try the catalog
-                # fallback once; the outer success wait still uses the full action timeout.
-                $quickSuccess = Wait-Sec215ActionCondition {
-                    Test-Sec215ActionSuccessCondition -Condition $action.success -Window $window -Catalog $catalog -BeforeValues $beforeValues -Context $context
-                } ([Math]::Min(1000, $timeoutMs)) 100
-                if (-not $quickSuccess) {
-                    foreach ($fallback in @($action.fallback)) {
-                        $mode = Invoke-Sec215ActionFallback $action $window $from $fallback $trace
-                        if ($mode) { $fallbackUsed = $mode; break }
-                    }
-                }
                 $readback.mode = 'sendinput'
                 $readback.keys = [string]$action.keys
                 $readback.focused = Get-Sec215ActionFocusedElement
