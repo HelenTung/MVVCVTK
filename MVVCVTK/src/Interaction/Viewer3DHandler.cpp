@@ -51,11 +51,11 @@ InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
     const InteractionEvent& eve=route.event;
         const auto getResult = [](
         const bool isSucceeded,
-        const InteractionInternal::InteractionFailureReason failureReason,
+        const InteractionInternal::InteractionFailureReason reason,
         const bool isPropagationStopped = true) {
         return InteractionInternal::RouterInteractionResult{
             true, isPropagationStopped, isSucceeded,
-            isSucceeded ? InteractionInternal::InteractionFailureReason::None : failureReason };
+            isSucceeded ? InteractionInternal::InteractionFailureReason::None : reason };
     };
 
     if (m_isModelDrag || (!m_isDragging && eve.toolMode == ToolMode::ModelTransform))
