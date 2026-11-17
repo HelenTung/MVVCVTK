@@ -1288,7 +1288,16 @@ void TestAppliedSplit(){
     Require(editor.SendRequest({RoiEditingAction::ApplyOperation}).error==RoiError::None && editor.GetState().operation.rois.size()==2,"apply discarded the split output batch");
     Require(editor.SendRequest({RoiEditingAction::Undo}).error==RoiError::None && editor.SendRequest({RoiEditingAction::Redo}).error==RoiError::None && editor.GetState().operation.rois.size()==2,"split history lost the applied batch");
     Require(editor.SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::InvalidRequest && editor.GetState().operation.rois.size()==2,"redo revived an applied split parameter preview");
-    request.action=RoiEditingAction::SetOperation;Require(editor.SendRequest(request).error==RoiError::InvalidRequest,"applied split still accepted old preview parameter changes");const auto before=data->GetDataGraph().commitId;
+    request.action=RoiEditingAction::SetOperation;
+    const auto before=data->GetDataGraph().commitId;
+    const auto syncRejected=editor.SendRequest(request);
+    const auto asyncRejected=editor.SendOperationAsync(*request.operation,false);
+    Require(syncRejected.error==RoiError::InvalidRequest
+        && asyncRejected.status==RoiEditingAdmissionStatus::Rejected
+        && asyncRejected.rejectionError==RoiError::InvalidRequest
+        && editor.GetState().operation.rois.size()==2
+        && data->GetDataGraph().commitId==before,
+        "applied split still accepted old preview parameter changes");
     Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::None && data->GetDataGraph().commitId==before+1 && RoiService::GetDescriptors(data->GetDataGraph()).size()==3,"applied split was saved as one union");Require(DetachEditor(editor),"split editor detach failed");
 }
 
@@ -2233,6 +2242,11 @@ void TestAsyncCompletionContract()
                 .status==RoiEditingAdmissionStatus::Accepted,"legacy pending operation admission failed");
         Require(f.gate->WaitEntered(),"legacy pending worker did not enter");
         const auto before=f.data->GetDataGraph().commitId;
+        // Same window: the sync entry rejects without admitting a record; the
+        // async entry accepts and publishes exactly once after the gate.
+        Require(f.editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::InvalidRequest
+            && f.data->GetDataGraph().commitId==before,
+            "legacy sync commit during computation was not rejected without side effects");
         Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},{}).status==RoiEditingAdmissionStatus::Accepted,
             "legacy commit during computation was not admitted asynchronously");
         f.gate->Release();
@@ -2704,6 +2718,51 @@ void TestAsyncCompletionContract()
         Require(f.data->GetDataGraph().commitId==before+1,
             "input-routed async commit did not publish the draft");
         Require(DetachEditor(*f.editor),"async input detach failed");
+    }
+
+    // Sync admission must reject deferred actions without side effects. This
+    // window has isComputing=true; isSaving is asserted unchanged as well.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"sync no-side-effect draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"sync no-side-effect operation admission failed");
+        Require(f.gate->WaitEntered(),"sync no-side-effect worker did not enter");
+        RoiEditingRequest commit;commit.action=RoiEditingAction::Commit;
+        commit.draft=f.GetDraft();commit.output=RoiOutputMode::UpdateTarget;
+        commit.primitive=f.GetDraft().definition.nodes.front().primitive;
+        commit.selection=RoiSelectionMode::Add;
+        const auto beforeState=f.editor->GetState();
+        const auto beforeCommit=f.data->GetDataGraph().commitId;
+        const auto sync=f.editor->SendRequest(commit);
+        const auto afterState=f.editor->GetState();
+        Require(sync.error==RoiError::InvalidRequest
+            && afterState.hasDraft==beforeState.hasDraft
+            && afterState.output==beforeState.output
+            && afterState.selection==beforeState.selection
+            && afterState.operation.error==beforeState.operation.error
+            && afterState.operation.rois.size()==beforeState.operation.rois.size()
+            && afterState.error==beforeState.error
+            && afterState.isComputing==beforeState.isComputing
+            && afterState.isSaving==beforeState.isSaving
+            && f.data->GetDataGraph().commitId==beforeCommit,
+            "deferred sync commit mutated draft state or preserved no side-effect bound");
+        RoiEditingRequest begin;begin.action=RoiEditingAction::BeginOperation;
+        begin.operation=f.GetOperation();
+        RoiEditingRequest update;update.action=RoiEditingAction::SetOperation;
+        update.operation=f.GetOperation();
+        Require(f.editor->SendRequest(begin).error==RoiError::InvalidRequest
+            && f.editor->SendRequest(update).error==RoiError::InvalidRequest
+            && f.editor->GetState().isComputing==beforeState.isComputing,
+            "sync operation entry admitted work instead of rejecting admission");
+        int callbacks=0;
+        Require(f.editor->SendRequestAsync(commit,[&](RoiResult){++callbacks;})
+                .status==RoiEditingAdmissionStatus::Accepted,"async control admission failed in busy window");
+        Require(callbacks==0,"async control completed before the worker gate");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return callbacks!=0;});
+        Require(callbacks==1,"async control did not complete exactly once");
+        Require(DetachEditor(*f.editor),"sync no-side-effect detach failed");
     }
 }
 
