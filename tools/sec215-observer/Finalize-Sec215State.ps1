@@ -2,13 +2,16 @@ param(
     [Parameter(Mandatory=$true)][string]$FinalResponsePath,
     [Parameter(Mandatory=$true)][string]$OutDir,
     [string]$CleanupScriptPath = '',
+    [string]$CleanupResultPath = '',
+    [string]$ActionLedgerPath = '',
     [string]$QueueDumpCutoff = '',
-    [bool]$AttributionValid = $true,
+    [string]$AttributionValid = 'true',
     [string]$FinalQueryPath = '',
     [string]$FinalStatePath = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Sec215.Common.ps1')
+$attributionValid = ($AttributionValid -match '^(?i:true|1)$')
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
 if ([string]::IsNullOrWhiteSpace($FinalQueryPath)) { $FinalQueryPath = Join-Path $OutDir 'FINAL_EVENT_QUERY.json' }
 if ([string]::IsNullOrWhiteSpace($FinalStatePath)) { $FinalStatePath = Join-Path $OutDir 'FINAL_EVENT_STATE.json' }
@@ -30,14 +33,24 @@ $queryFreeze = [ordered]@{
     query = $response.query
     eventCount = $response.eventCount
     postEndCutCount = $response.postEndCutCount
-    attributionValid = $AttributionValid
+    attributionValid = $attributionValid
     queueDumpCutoff = $QueueDumpCutoff
 }
 Write-Sec215AtomicJson -Path $FinalQueryPath -Value $queryFreeze
 
 $cleanup = [ordered]@{ schemaVersion=1; at=Get-Sec215UtcNow; workerTerminated=$false; workerJobTerminated=$false; queryChildResidual=$true; queryChildPids=@(); error=$null; cleanupExecuted=$false }
 try {
-    if (-not [string]::IsNullOrWhiteSpace($CleanupScriptPath)) {
+    if (-not [string]::IsNullOrWhiteSpace($CleanupResultPath)) {
+        $cleanupJson = Read-Sec215Json -Path $CleanupResultPath
+        if ($null -eq $cleanupJson) { throw ('cleanup result missing/unreadable: ' + $CleanupResultPath) }
+        $cleanup.cleanupExecuted = $true
+        $cleanup.at = $cleanupJson.at
+        $cleanup.workerTerminated = [bool]$cleanupJson.workerTerminated
+        $cleanup.workerJobTerminated = [bool]$cleanupJson.workerJobTerminated
+        $cleanup.queryChildResidual = [bool]$cleanupJson.queryChildResidual
+        $cleanup.queryChildPids = @($cleanupJson.queryChildPids)
+        $cleanup.error = $cleanupJson.error
+    } elseif (-not [string]::IsNullOrWhiteSpace($CleanupScriptPath)) {
         $cleanupOut = Join-Path $OutDir 'cleanup-result.json'
         & $CleanupScriptPath -FinalResponsePath $FinalResponsePath -OutPath $cleanupOut
         $cleanupJson = Read-Sec215Json -Path $cleanupOut
@@ -50,7 +63,7 @@ try {
         $cleanup.queryChildPids = @($cleanupJson.queryChildPids)
         $cleanup.error = $cleanupJson.error
     } else {
-        $cleanup.error = 'cleanup script not supplied; residual unknown'
+        $cleanup.error = 'cleanup script/result not supplied; residual unknown'
     }
 } catch {
     $cleanup.workerTerminated = $false
@@ -59,8 +72,34 @@ try {
     $cleanup.error = $_.Exception.Message
 }
 
+$ledgerSupplied = -not [string]::IsNullOrWhiteSpace($ActionLedgerPath)
+$actionsTotal = $null
+$actionsCompleted = $null
+$actionsFailed = $null
+$actionsComplete = $false
+$ledgerSha = $null
+$ledgerError = $null
+if ($ledgerSupplied) {
+    $ledgerSha = if (Test-Path -LiteralPath $ActionLedgerPath -PathType Leaf) { (Get-FileHash -LiteralPath $ActionLedgerPath -Algorithm SHA256).Hash } else { $null }
+    $ledger = Read-Sec215Json -Path $ActionLedgerPath
+    if ($null -eq $ledger) {
+        $ledgerError = 'action ledger missing/unreadable'
+        $actionsComplete = $false
+    } else {
+        $actionsTotal = [int]$ledger.total
+        $actionsCompleted = [int]$ledger.successCount
+        $actionsFailed = [int]$ledger.failedCount
+        $actionsComplete = [bool]$ledger.actionsComplete
+        if ($actionsTotal -ne 27) { $ledgerError = 'action ledger total != 27' }
+        if ($actionsCompleted + $actionsFailed -ne $actionsTotal) { $ledgerError = 'action ledger counts inconsistent' }
+        if ($ledgerError) { $actionsComplete = $false }
+    }
+}
+
 $finalEventValid = [bool]$response.finalEventValid
-$acceptance = ($finalEventValid -and $AttributionValid -and $cleanup.workerTerminated -eq $true -and $cleanup.workerJobTerminated -eq $true -and $cleanup.queryChildResidual -eq $false)
+$oldAcceptance = ($finalEventValid -and $attributionValid -and $cleanup.workerTerminated -eq $true -and $cleanup.workerJobTerminated -eq $true -and $cleanup.queryChildResidual -eq $false)
+$businessRoundValid = if ($ledgerSupplied) { [bool]($actionsComplete -and $finalEventValid -and $attributionValid) } else { $true }
+$acceptance = ($oldAcceptance -and $businessRoundValid)
 $completion = if ($acceptance) { 'complete' } else { 'NC' }
 $state = [ordered]@{
     schemaVersion = 1
@@ -72,7 +111,7 @@ $state = [ordered]@{
     finalEventCoverage = if ($finalEventValid) { 'complete' } else { 'incomplete' }
     finalCoverageHigh = $response.finalCoverageHigh
     maxMatchedId = $response.maxMatchedId
-    attributionValid = $AttributionValid
+    attributionValid = $attributionValid
     acceptanceValid = $acceptance
     completionStatus = $completion
     workerTerminated = [bool]$cleanup.workerTerminated
@@ -85,6 +124,18 @@ $state = [ordered]@{
     finalResponsePath = (Resolve-Path -LiteralPath $FinalResponsePath).Path
     finalResponseBytes = $queryBytes
     finalResponseSha256 = $querySha
+}
+if ($ledgerSupplied) {
+    $state['actionLedgerPath'] = if (Test-Path -LiteralPath $ActionLedgerPath -PathType Leaf) { (Resolve-Path -LiteralPath $ActionLedgerPath).Path } else { $ActionLedgerPath }
+    $state['actionLedgerSha256'] = $ledgerSha
+    $state['actionsTotal'] = $actionsTotal
+    $state['actionsCompleted'] = $actionsCompleted
+    $state['actionsFailed'] = $actionsFailed
+    $state['actionsComplete'] = $actionsComplete
+    $state['businessRoundValid'] = $businessRoundValid
+    $state['ledgerError'] = $ledgerError
+    $state['acceptanceValid'] = $acceptance
+    $state['completionStatus'] = $completion
 }
 Write-Sec215AtomicJson -Path $FinalStatePath -Value $state
 Write-Output ('SEC215_FINAL_STATE ' + $FinalStatePath)

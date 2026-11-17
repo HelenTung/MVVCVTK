@@ -10,8 +10,8 @@
   "core": [
     {
       "path": "Finalize-Sec215State.ps1",
-      "bytes": 4426,
-      "sha256": "B6F8F562BC5D7E071341D522CB42A7847C4E6E1461BF315AB26A39B363DEA9D8"
+      "bytes": 7095,
+      "sha256": "08E67723CBA13A36BB521EFE95277093BB4AD9BB13BA090CEE6EB23F415F1708"
     },
     {
       "path": "New-Sec215Callers.ps1",
