@@ -1458,11 +1458,16 @@ public:
         if(!m_operationApplied){m_operation.reset();m_state.operation={};m_operationCandidate.reset();m_operationReaders.reset();}
         SetHistory();
     }
-    RoiError StartOperation(const RoiOperationRequest& request,bool begins,
+    struct OperationStartResult final {
+        RoiError error = RoiError::None;
+        bool isDeferred = false;
+    };
+    OperationStartResult StartOperation(const RoiOperationRequest& request,bool begins,
         std::uint64_t* admittedSerial=nullptr)
     {
         if(m_controlDragActive)CancelControlGesture(true);
-        if (!m_state.hasDraft || m_state.isDragging || (!begins && m_operationApplied)) return RoiError::InvalidRequest;
+        if (!m_state.hasDraft || m_state.isDragging || (!begins && m_operationApplied))
+            return { RoiError::InvalidRequest, false };
         if (begins || !m_operation){m_operationStart=m_request.definition;m_operationOrigin=GetEditState();}
         auto operation=request;operation.source=m_request.definition.source;operation.input=m_operationStart;
         operation.target=m_updateTarget;operation.metadata=m_request.metadata;operation.expectedSourceBinding=m_request.expectedSourceBinding;
@@ -1472,7 +1477,8 @@ public:
         // callback can reenter and advance the global serial again.
         if(admittedSerial)*admittedSerial=m_serial;
         m_operationCandidate.reset();m_operationReaders.reset();
-        m_state.isComputing=true;m_state.isSaving=false;m_state.operation={};m_state.operation.error=RoiError::Pending;
+        m_state.isComputing=true;m_state.isSaving=false;m_state.operation={};
+        m_state.operation.error=RoiError::None;
         UpdateControlWidgets();
         if(m_displayFuture.valid())CancelDisplay();
         // Internal state is swapped before the superseded records settle. Seal
@@ -1480,7 +1486,9 @@ public:
         // request, and this function must not cancel or overwrite it.
         auto sealed = SealAsyncCompletions();
         SettleSealedCompletions(sealed);
-        StartPendingOperation();return m_state.isComputing?RoiError::Pending:m_state.error;
+        StartPendingOperation();
+        return { m_state.isComputing ? RoiError::None : m_state.error,
+                 m_state.isComputing };
     }
     std::function<void(RoiSparseProjection::CapWork)> GetCapScheduler(){
         m_capMailbox->host=m_host;
@@ -2473,7 +2481,7 @@ public:
                         auto definition=m_drawStart;definition.nodes[m_toolNodeIndex].primitive=m_drawPrimitive;m_state.error=SetDefinition(std::move(definition));if(m_state.error==RoiError::None)m_tool=m_drawPrimitive;
                     }
                 }else if(*m_drawing==RoiDrawingMode::Seed){
-                    if(event.phase==InputPhase::Begin && m_operation){auto request=*m_operation;auto* threshold=std::get_if<RoiThresholdParams>(&request.params);if(threshold){threshold->seeds.push_back(*point);CancelDrawing(false);m_state.error=StartOperation(request,false);return {true,true,true};}}
+                    if(event.phase==InputPhase::Begin && m_operation){auto request=*m_operation;auto* threshold=std::get_if<RoiThresholdParams>(&request.params);if(threshold){threshold->seeds.push_back(*point);CancelDrawing(false);m_state.error=StartOperation(request,false).error;return {true,true,true};}}
                 }else if(planarShape){
                     vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawPlaneMatrix.data());inverse->Invert();const auto local=MapPoint(inverse,*point);m_drawPoints.push_back(local);
                     const auto& first=m_drawPoints.front();double x=(first[0]+local[0])*.5,y=(first[1]+local[1])*.5,rx=std::abs(first[0]-local[0])*.5,ry=std::abs(first[1]-local[1])*.5;
@@ -2727,14 +2735,15 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
                 const bool ok=admission.status==RoiEditingAdmissionStatus::Accepted;
                 return InteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
             }
-            const auto result=f->SendRequest(request);const bool ok=result.error==RoiError::None||result.error==RoiError::Pending;
+            const auto result=f->SendRequest(request);const bool ok=result.error==RoiError::None;
             return InteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
         };
         binding.onTrigger=[weak](std::string_view id,const ActionContext& context){
             const auto f=weak.lock();if(!f)return ActionTriggerResult{};
             if(id=="interaction.confirm"||id=="roi.commit") {
                 RoiEditingRequest request;request.action=RoiEditingAction::Commit;
-                if(f->m_impl->m_state.isComputing) {
+                if(f->m_impl->m_state.isComputing
+                    || f->m_impl->m_state.isSaving) {
                     // Deferred save: accepted through the async contract and
                     // settled on the owner tick after the candidate exists.
                     const auto admission=f->SendRequestAsync(request,{});
@@ -2744,10 +2753,6 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
                         std::nullopt, 0);
                 }
                 const auto result=f->SendRequest(request);
-                if(result.error==RoiError::Pending) {
-                    return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
-                        std::nullopt, result.commitId);
-                }
                 return MakeActionTriggerResult(
                     result.error==RoiError::None
                         ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
@@ -2865,6 +2870,12 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
     auto& state=*m_impl; RoiResult result; result.error=state.GetAccessError();
     if (result.error!=RoiError::None) return result;
     if(state.m_isDetaching){result.error=RoiError::Unavailable;return result;}
+    if (request.action==RoiEditingAction::BeginOperation
+        || request.action==RoiEditingAction::SetOperation) {
+        result.error=RoiError::InvalidRequest;
+        result.message="deferred ROI operation requires SendOperationAsync.";
+        return result;
+    }
     if ((request.action==RoiEditingAction::Begin && !request.draft)
         || (request.draft && request.action!=RoiEditingAction::Begin && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit && request.action!=RoiEditingAction::SetMetadata)
         || (request.action==RoiEditingAction::SetDraft && !request.primitive)
@@ -2915,16 +2926,15 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             result.error=RoiError::None;break;
         }
         case RoiEditingAction::Commit:
-            result.error=state.ApplyCommitRequest(request);
-            if(result.error==RoiError::None){
-                if(state.m_state.isComputing || state.m_state.isSaving){
-                    // Phase 1 legacy entry keeps its deferred-commit contract:
-                    // the caller observes Pending and the sealed settlement
-                    // publishes with an empty callback when computation ends.
-                    (void)state.AdmitCommitCompletion({},state.m_serial);
-                    result.error=RoiError::Pending;
-                }else result=state.CommitDraft();
+            // Reject before ApplyCommitRequest mutates selection/output/metadata.
+            // Early return also avoids the shared tail writing state.error.
+            if(state.m_state.isComputing || state.m_state.isSaving){
+                result.error=RoiError::InvalidRequest;
+                result.message="deferred ROI commit requires SendRequestAsync.";
+                return result;
             }
+            result.error=state.ApplyCommitRequest(request);
+            if(result.error==RoiError::None) result=state.CommitDraft();
             break;
         case RoiEditingAction::SetMetadata:
             if (!state.m_state.hasDraft || !request.draft || request.draft->metadata.name.empty() || request.draft->metadata.name.size()>256 || request.draft->metadata.group.size()>256 || request.draft->metadata.description.size()>4096) {result.error=RoiError::InvalidRequest;break;}
@@ -2938,7 +2948,8 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             state.ApplyCandidate();result.error=RoiError::None;break;
         case RoiEditingAction::BeginOperation:
         case RoiEditingAction::SetOperation:
-            result.error=state.StartOperation(*request.operation,request.action==RoiEditingAction::BeginOperation);break;
+            result.error=state.StartOperation(*request.operation,
+                request.action==RoiEditingAction::BeginOperation).error;break;
         case RoiEditingAction::ApplyOperation:
             if (!state.m_state.hasDraft || state.m_state.isComputing || state.m_state.operation.error!=RoiError::None) {result.error=RoiError::InvalidRequest;break;}
             state.ApplyCandidate();result.error=RoiError::None;break;
@@ -3018,11 +3029,6 @@ RoiEditingAdmission RoiEditingHostFeature::SendRequestAsync(
     }
     if(request.action!=RoiEditingAction::Commit){
         const auto result=SendRequest(request);
-        if(result.error==RoiError::Pending){
-            // Only operation actions can pend, and they are rejected before the
-            // synchronous entry; never accept a completion that cannot settle.
-            return {RoiEditingAdmissionStatus::Rejected,RoiError::InvalidRequest};
-        }
         if(result.error!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,result.error};
         Impl::InvokeCompletion(onComplete,result);
         return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
@@ -3061,15 +3067,15 @@ RoiEditingAdmission RoiEditingHostFeature::SendOperationAsync(
     // serial assigned to this request, not a serial advanced by a reentrant
     // cancellation callback.
     std::uint64_t admittedSerial=0;
-    RoiError result=RoiError::Unavailable;
-    try { result=state.StartOperation(request,begins,&admittedSerial); }
+    Impl::OperationStartResult started{RoiError::Unavailable,false};
+    try { started=state.StartOperation(request,begins,&admittedSerial); }
     catch(...) { return {RoiEditingAdmissionStatus::Rejected,RoiError::Unavailable}; }
-    state.m_state.error=result;
-    if(result==RoiError::Pending){
+    state.m_state.error=started.error;
+    if(started.isDeferred){
         (void)state.AdmitOperationCompletion(std::move(onComplete),admittedSerial);
         return {RoiEditingAdmissionStatus::Accepted,RoiError::None};
     }
-    if(result!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,result};
+    if(started.error!=RoiError::None)return {RoiEditingAdmissionStatus::Rejected,started.error};
     auto operation=state.m_state.operation;
     Impl::InvokeCompletion(onComplete,std::move(operation));
     return {RoiEditingAdmissionStatus::Accepted,RoiError::None};

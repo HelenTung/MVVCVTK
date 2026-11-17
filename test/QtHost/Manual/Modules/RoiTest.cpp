@@ -265,14 +265,20 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                     if(!request.primitive && !operationAction->isEmpty() && state.operation.error!=RoiError::Unavailable){
                         const auto parameters=panel->GetActionParameters(*operationAction);
                         const auto operation=GetOperationRequest(*operationAction,parameters,state.visibleRois,*editTarget);
-                        if(parameters!=*operationParametersSeen){RoiEditingRequest update;update.action=RoiEditingAction::SetOperation;update.operation=operation;
-                            const auto changed=feature->SendRequest(update);if(changed.error!=RoiError::Pending)throw std::invalid_argument("运算参数无法更新");*operationParametersSeen=parameters;state=feature->GetState();}
+                        if(parameters!=*operationParametersSeen){
+                            const auto changed=feature->SendOperationAsync(operation, /*begins=*/false);
+                            if(changed.status!=RoiEditingAdmissionStatus::Accepted)throw std::invalid_argument("运算参数无法更新");
+                            *operationParametersSeen=parameters;state=feature->GetState();}
                         request.output=state.output;
                     }
                 }
+                if(request.action==RoiEditingAction::Commit && (state.isComputing || state.isSaving)){
+                    const auto admission=feature->SendRequestAsync(request,{});
+                    if(admission.status==RoiEditingAdmissionStatus::Accepted){*pendingSave=id;panel->SetAdmission(id,true);return;}
+                    finishSave(id,"Failed",admission.rejectionError,std::nullopt);return;
+                }
                 const auto result=feature->SendRequest(request);
                 if(request.action==RoiEditingAction::Cancel){if(*pendingSave){const auto old=**pendingSave;pendingSave->reset();panel->SetComplete(old,"Cancelled");}if(*pendingOperation){const auto old=**pendingOperation;pendingOperation->reset();panel->SetComplete(old,"Cancelled");}}
-                if(result.error==RoiError::Pending){*pendingSave=id;panel->SetAdmission(id,true);return;}
                 finishSave(id,result.error==RoiError::None?"Succeeded":"Failed",result.error,
                     result.roi?std::optional<DataRevisionRef>{result.roi->revision}:std::nullopt);
                 if(request.action==RoiEditingAction::Cancel)panel->GetContext().workflow.roiConsumer={};
@@ -354,8 +360,10 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             panel->SetParameterPatch("SetDraft",metadata);*appliedMetadata=metadata;
         }
         RoiEditingRequest request;request.action=RoiEditingAction::BeginOperation;request.operation=GetOperationRequest(action,p,feature->GetState().visibleRois,*editTarget);
-        const auto result=feature->SendRequest(request);if(*pendingOperation){const auto old=**pendingOperation;pendingOperation->reset();panel->SetComplete(old,"Cancelled");}
-        if(result.error==RoiError::Pending){panel->SetParameterPatch("SetDraft",{{"outputMode",feature->GetState().output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"}});*operationParametersSeen=p;*operationAction=action;*pendingOperation=id;panel->SetAdmission(id,true);}else panel->SetComplete(id,"Failed",{{"error",int(result.error)}});
+        if(!request.operation)throw std::invalid_argument("运算请求缺失");
+        const auto operationAdmission=feature->SendOperationAsync(*request.operation, /*begins=*/true);
+        if(*pendingOperation){const auto old=**pendingOperation;pendingOperation->reset();panel->SetComplete(old,"Cancelled");}
+        if(operationAdmission.status==RoiEditingAdmissionStatus::Accepted){panel->SetParameterPatch("SetDraft",{{"outputMode",feature->GetState().output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"}});*operationParametersSeen=p;*operationAction=action;*pendingOperation=id;panel->SetAdmission(id,true);}else panel->SetComplete(id,"Failed",{{"error",int(operationAdmission.rejectionError)}});
     },TestPolicy::Interaction);
     for(const auto& entry:std::vector<std::pair<QString,RoiEditingAction>>{{"ApplySelection",RoiEditingAction::ApplySelection},{"ApplyOperation",RoiEditingAction::ApplyOperation},{"CancelOperation",RoiEditingAction::CancelOperation},{"Undo",RoiEditingAction::Undo},{"Redo",RoiEditingAction::Redo}})
         panel->AttachAction(entry.first,{},[panel,feature,entry,pendingOperation,pendingSave,appliedToolParameters](auto id,const auto&){RoiEditingRequest request;request.action=entry.second;const auto result=feature->SendRequest(request);if(result.error==RoiError::None && feature->GetState().hasDraft){const auto state=feature->GetState();QJsonObject patch{{"outputMode",state.output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"},{"selectionMode",state.selection==RoiSelectionMode::Add?"Add":state.selection==RoiSelectionMode::Subtract?"Subtract":state.selection==RoiSelectionMode::Intersect?"Intersect":"Replace"}};if(state.tool){const auto geometry=RoiGeometryParameters(*state.tool);for(auto it=geometry.begin();it!=geometry.end();++it)patch[it.key()]=it.value();}panel->SetParameterPatch("SetDraft",patch);*appliedToolParameters=RoiToolParameters(panel->GetActionParameters("SetDraft"));}
@@ -396,7 +404,8 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                 if(feature->SendRequest(request).error==RoiError::None)remember(primitive,RoiMetadataParameters(p));
             }else{request.action=RoiEditingAction::SetMetadata;request.output=output;(void)feature->SendRequest(request);}
         }else if(operationActions.contains(action) && *operationAction==action){
-            request.action=RoiEditingAction::SetOperation;request.operation=GetOperationRequest(action,p,feature->GetState().visibleRois,*editTarget);const auto result=feature->SendRequest(request);if(result.error==RoiError::Pending){*operationParametersSeen=p;panel->SetParameterPatch("SetDraft",{{"outputMode",feature->GetState().output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"}});}
+            const auto parameterAdmission=feature->SendOperationAsync(GetOperationRequest(action,p,feature->GetState().visibleRois,*editTarget), /*begins=*/false);
+            if(parameterAdmission.status==RoiEditingAdmissionStatus::Accepted){*operationParametersSeen=p;panel->SetParameterPatch("SetDraft",{{"outputMode",feature->GetState().output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"}});}
         }
     };
 #if defined(MANUAL_CROP)
