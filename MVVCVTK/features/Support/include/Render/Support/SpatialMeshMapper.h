@@ -9,30 +9,6 @@
 #include <vtkActor.h>
 #include <vtkProperty.h>
 #include <stdexcept>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-namespace {
-#if defined(_MSC_VER)
-inline bool P2ProbeOn()
-{
-    char* value = nullptr;
-    size_t length = 0;
-    if (_dupenv_s(&value, &length, "MVVCVTK_P2PROBE") != 0 || !value) return false;
-    const bool enabled = std::strcmp(value, "1") == 0;
-    std::free(value);
-    return enabled;
-}
-#else
-inline bool P2ProbeOn()
-{
-    const char* value = std::getenv("MVVCVTK_P2PROBE");
-    return value && std::strcmp(value, "1") == 0;
-}
-#endif
-}
-
 
 namespace FeatureInternal {
 // 每个 delegate 恰好一页，使用 VTK 原有单页数组缓存，避免 batched 路径
@@ -45,7 +21,6 @@ protected:
     void BuildBufferObjects(vtkRenderer* renderer,vtkActor* actor) override {
         if(VTKPolyDataToGLBatchElement.empty())return;
         if(VTKPolyDataToGLBatchElement.size()!=1)throw std::logic_error("Spatial delegate requires one geometry page.");
-        const auto probeStart=std::chrono::steady_clock::now();
         auto& page=*VTKPolyDataToGLBatchElement.begin()->second;auto* mesh=page.Parent.PolyData;
         SetInputData(mesh);CurrentInput=mesh;
         vtkOpenGLPolyDataMapper::BuildBufferObjects(renderer,actor);
@@ -54,12 +29,6 @@ protected:
         page.CellCellMap->BuildPrimitiveOffsetsIfNeeded(cells,actor->GetProperty()->GetRepresentation(),mesh->GetPoints());
         page.StartVertex=0;page.NextVertex=static_cast<unsigned int>(mesh->GetNumberOfPoints());
         for(int kind=PrimitiveStart;kind<PrimitiveEnd;++kind){page.StartIndex[kind]=0;page.NextIndex[kind]=static_cast<unsigned int>(Primitives[kind].IBO->IndexCount);}
-        if(P2ProbeOn()){
-            const auto us=std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now()-probeStart).count();
-            if(us>=1000)std::fprintf(stderr,"[P2PROBE] spatial pages=1 points=%lld us=%lld\n",
-                static_cast<long long>(mesh->GetNumberOfPoints()),static_cast<long long>(us));
-        }
     }
     void BuildIBO(vtkRenderer* renderer,vtkActor* actor,vtkPolyData* mesh) override {
         // 基类复用同一个临时状态对象；只让实际拓扑和绘制方式决定索引更新。

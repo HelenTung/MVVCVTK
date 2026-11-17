@@ -16940,8 +16940,6 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     ShowMessage("打开体数据，核对输入参数后开始业务。");
     runtime.pump.getVisible = [this, &runtime](const std::string& id) {
         if (&runtime != m_activeRuntime) return false;
-        if (qEnvironmentVariable("MVVCVTK_IMPORT_VIS_VARIANT") == QStringLiteral("3d-only")
-            && QString::fromStdString(id).startsWith(QStringLiteral("slice-"))) return false;
         for (const auto& view : runtime.views)
             if (view.id.toStdString() == id) return view.widget->isVisible() && view.window->GetReadyForRendering();
         return false;

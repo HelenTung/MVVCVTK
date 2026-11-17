@@ -24,30 +24,6 @@
 #include <iomanip>
 #include <locale>
 #include <sstream>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-namespace {
-#if defined(_MSC_VER)
-inline bool P2ProbeOn()
-{
-    char* value = nullptr;
-    size_t length = 0;
-    if (_dupenv_s(&value, &length, "MVVCVTK_P2PROBE") != 0 || !value) return false;
-    const bool enabled = std::strcmp(value, "1") == 0;
-    std::free(value);
-    return enabled;
-}
-#else
-inline bool P2ProbeOn()
-{
-    const char* value = std::getenv("MVVCVTK_P2PROBE");
-    return value && std::strcmp(value, "1") == 0;
-}
-#endif
-}
-
 
 namespace {
 class EffectSlicePolyMapper final : public vtkOpenGLPolyDataMapper {
@@ -673,16 +649,8 @@ void SliceStrategy::SetInputData(vtkSmartPointer<vtkDataObject> data) {
     if (!img) return;
 
     const vtkMTimeType geometryMTime = img->GetMTime();
-    ++m_p2ProbeCalls;
-    const auto probeTotalStart = std::chrono::steady_clock::now();
     if (m_lastInput == data && m_mapper->GetInput()
         && m_inputGeometryMTime == geometryMTime) {
-        ++m_p2ProbeEarly;
-        if (P2ProbeOn()) {
-            std::fprintf(stderr, "[P2PROBE] sliceSetInput instance=%p orientation=%d calls=%llu early=%llu mapper=0 mapper_us=0 total_us=0\n",
-                static_cast<const void*>(this), static_cast<int>(m_orientation),
-                m_p2ProbeCalls, m_p2ProbeEarly);
-        }
         return;
     }
     const bool isSameInput = m_lastInput == data
@@ -696,15 +664,9 @@ void SliceStrategy::SetInputData(vtkSmartPointer<vtkDataObject> data) {
         img->GetSpacing(), m_inputSpacing.size(),
         m_inputSpacing.begin());
     m_hasTransformCache = false;
-    bool didBind = false;
-    long long mapperUs = 0;
     if (!isSameInput) {
         (void)m_mapper->SetValidityMask(nullptr, 0.0);
-        const auto mapperStart = std::chrono::steady_clock::now();
         m_mapper->SetInputData(img);
-        mapperUs = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - mapperStart).count();
-        didBind = true;
     }
 
     // 初次绑定数据时，把切片平面放到图像中心，后续真正的位置再由 Cursor 状态驱动。
@@ -714,14 +676,6 @@ void SliceStrategy::SetInputData(vtkSmartPointer<vtkDataObject> data) {
     m_slice->SetMapper(m_mapper);
     // 输入中心仍属于模型空间；收到实际场景切片平面前不发布坐标说明。
     m_coordinateText->VisibilityOff();
-    if (P2ProbeOn()) {
-        const auto totalUs = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - probeTotalStart).count();
-        std::fprintf(stderr, "[P2PROBE] sliceSetInput instance=%p orientation=%d calls=%llu early=%llu mapper=%d mapper_us=%lld total_us=%lld\n",
-            static_cast<const void*>(this), static_cast<int>(m_orientation),
-            m_p2ProbeCalls, m_p2ProbeEarly, didBind ? 1 : 0, mapperUs,
-            static_cast<long long>(totalUs));
-    }
 }
 
 void SliceStrategy::SetCoordinateText(const std::array<double, 3>& worldOrigin)
