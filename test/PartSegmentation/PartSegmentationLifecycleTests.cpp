@@ -1802,7 +1802,7 @@ int GetPartLifecycleFailCount()
         auto interaction=std::make_shared<InteractionController>();
         InteractionControllerAccess::Start(*interaction,{{"part-primary",InteractionViewClass::ThreeD}},{},{});
         for(auto info:test.host->binding.actions)InteractionControllerAccess::Register(*interaction,std::move(info),{},{});
-        isValid=interaction->ImportBindings(settings).status==InputBindingStatus::Applied&&isValid;
+        isValid=interaction->ImportBindings(settings).GetIsSucceeded()&&isValid;
         std::optional<PartSegmentationResult> result;
         if (isValid) {
             isValid = test.feature->SendRequest(
@@ -1876,19 +1876,17 @@ int GetPartLifecycleFailCount()
                 const auto pressed = test.host->binding.onTargetInput(click, *target);
                 const auto pendingPart = picked(test.feature->GetPartSetSnapshot());
                 const bool isNotCommitted = pendingPart && !pendingPart->presentation.isSelected;
-                const bool isBusy = interaction->ImportBindings(settings).status
-                    == InputBindingStatus::Applied;
+                const bool isBusy = interaction->ImportBindings(settings).GetIsSucceeded();
                 click.eventKind = InteractionEventKind::PrimaryRelease;
                 const auto unrelated = test.host->binding.onTargetInput(click, *target);
                 const auto stillPendingPart = picked(test.feature->GetPartSetSnapshot());
                 const bool isStillUncommitted = stillPendingPart
                     && !stillPendingPart->presentation.isSelected;
-                const bool isStillBusy = interaction->ImportBindings(settings).status
-                    == InputBindingStatus::Applied;
+                const bool isStillBusy = interaction->ImportBindings(settings).GetIsSucceeded();
                 click.eventKind = InteractionEventKind::SecondaryRelease;
                 const auto released = test.host->binding.onTargetInput(click, *target);
                 const auto afterPart = picked(test.feature->GetPartSetSnapshot());
-                const auto restored = interaction->ImportBindings(settings).status;
+                const auto restored = interaction->ImportBindings(settings).GetIsSucceeded();
                 const bool selectedAfter = afterPart && afterPart->presentation.isSelected;
                 const auto beforePart = picked(before);
                 const bool selectedBefore = beforePart && beforePart->presentation.isSelected;
@@ -1898,7 +1896,7 @@ int GetPartLifecycleFailCount()
                     && isStillUncommitted && isStillBusy
                     && released.isHandled && released.isSucceeded
                     && selectedAfter && !selectedBefore
-                    && restored == InputBindingStatus::Applied;
+                    && restored;
                 if (!isValid) {
                     std::cerr << "Part click: press=" << pressed.isHandled
                         << '/' << pressed.isSucceeded

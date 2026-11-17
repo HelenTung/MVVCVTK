@@ -260,8 +260,7 @@ void TestRotationSession()
     send(HostInputKind::PrimaryPress,170,128);
     const auto gestureToken = port->GetTransformState()->editToken;
     VERIFY(gestureToken != 0);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
     const auto renderEpoch = session.GetSceneViewState({"rotation-0"})->renderedEpoch;
     for (int index=0;index<1000;++index) send(HostInputKind::PointerMove,180,130);
     VERIFY(port->GetTransformState()->hasPending);
@@ -288,12 +287,10 @@ void TestRotationSession()
         std::string(ModelRotationBindingKeys::EnabledDrag),
         InputBindingOverride::Replace,
         { InputTriggerKind::Drag, InputMouseButton::Secondary, alt, 0, 0 });
-    VERIFY(session.GetInteractionController()->ImportBindings(rotationBindings).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(rotationBindings).GetIsSucceeded());
     send(HostInputKind::SecondaryPress,170,128,false,false,true);
     VERIFY(port->GetTransformState()->editToken != 0);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
     send(HostInputKind::PointerMove,128,180,false,false,true);
     tick();
     send(HostInputKind::SecondaryRelease,128,180,false,false,true);
@@ -302,14 +299,12 @@ void TestRotationSession()
     VERIFY((feature->SendRequest(reboundUndo).status == ModelRotationAdmissionStatus::Accepted));
     wait([&]{return feature->GetState().status == ModelRotationStatus::Succeeded;});
     VERIFY(port->GetTransformState()->modelToWorld == rotated.modelToWorld);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
     ConfigurableInputBindings cancelBindings;
     cancelBindings.SetOverride(std::string("interaction.cancel.key"),
         InputBindingOverride::Replace,
         { InputTriggerKind::KeyPress, InputMouseButton::None, 0, 0, 'q' });
-    VERIFY(session.GetInteractionController()->ImportBindings(cancelBindings).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(cancelBindings).GetIsSucceeded());
     send(HostInputKind::PrimaryPress,170,128);
     HostInputEvent key;
     key.viewId="rotation-0";
@@ -326,8 +321,7 @@ void TestRotationSession()
     releaseAfterCancel.viewId="rotation-0";
     releaseAfterCancel.kind=HostInputKind::PrimaryRelease;
     VERIFY(input->SendInput(releaseAfterCancel).isSucceeded);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
 
     // 原生切片 Ctrl+拖拽只由 Feature 消费；Esc 恢复开始姿态，保留既有撤销项。
     auto* native = interactors[1].GetPointer();

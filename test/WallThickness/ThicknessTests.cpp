@@ -741,7 +741,7 @@ void Lifecycle()
     auto interaction=std::make_shared<InteractionController>();
     InteractionControllerAccess::Start(*interaction,{{"sample",InteractionViewClass::ThreeD}},{},{});
     for(auto info:control->binding.actions)InteractionControllerAccess::Register(*interaction,std::move(info),{},{});
-    Check(interaction->ImportBindings(settings).status==InputBindingStatus::Applied,"统一样本选择改键");
+    Check(interaction->ImportBindings(settings).GetIsSucceeded(),"统一样本选择改键");
     Check(!feature->AttachHost({{}, {}, data, control}), "duplicate attach rejected");
     int completions = 0;
     ThicknessResult outcome;
@@ -785,15 +785,15 @@ void Lifecycle()
                 && feature->GetState().selectedSample
                     == snapshot->statistics.minimumSample,
               "Alt+secondary sample click selects the expected sample");
-        Check(interaction->ImportBindings(settings).status == InputBindingStatus::Applied,
+        Check(interaction->ImportBindings(settings).GetIsSucceeded(),
               "active sample click rejects rebinding");
         click.eventKind = InteractionEventKind::PrimaryRelease;
         Check(control->binding.onTargetInput(click, clickTarget).isSucceeded
-                && interaction->ImportBindings(settings).status == InputBindingStatus::Applied,
+                && interaction->ImportBindings(settings).GetIsSucceeded(),
               "unrelated primary release leaves secondary click active");
         click.eventKind = InteractionEventKind::SecondaryRelease;
         Check(control->binding.onTargetInput(click, clickTarget).isSucceeded
-                && interaction->ImportBindings(settings).status == InputBindingStatus::Applied
+                && interaction->ImportBindings(settings).GetIsSucceeded()
                 && feature->GetState().selectedSample
                     == snapshot->statistics.minimumSample,
               "secondary release clears click state and retains selection");

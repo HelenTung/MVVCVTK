@@ -826,7 +826,7 @@ void StartViewNavigationCase(int& failureCount)
     SetExpect(context->SendInput(input).isHandled,"导航拖动未获得捕获",failureCount);
     options.zoom.dragSensitivity=0.1;navigation->SetOptions(options);
     BindingPatch disabled;disabled.Disable(std::string(NavigationBindingKeys::ZoomDrag));
-    SetExpect(controller->ApplyBindings(disabled).status==InputBindingStatus::Applied,"捕获期间修改绑定不应重建路由器",failureCount);
+    SetExpect(controller->ApplyBindings(disabled).GetIsSucceeded(),"捕获期间修改绑定不应重建路由器",failureCount);
     input.eventKind=InteractionEventKind::PointerMove;input.displayPosition=std::array<double,2>{100.25,120.5};
     SetExpect(context->SendInput(input).isSucceeded&&std::abs(camera->GetParallelScale()-startScale*std::exp(0.1))<tolerance,"高 DPI 增量与开始时参数应完整保留",failureCount);
     input.eventKind=InteractionEventKind::SecondaryRelease;SetExpect(context->SendInput(input).isSucceeded&&context->GetIsInputIdle(),"拖动释放应保持原捕获归属",failureCount);
@@ -908,7 +908,7 @@ void StartNativeWidgetCase(int& failureCount)
     HostInputEvent failedKey;failedKey.viewId="native";failedKey.kind=HostInputKind::KeyPress;failedKey.key='J';const auto failedRoute=registry.SendInput(failedKey);
     HostInputEvent cancelledKey;cancelledKey.viewId="native";cancelledKey.kind=HostInputKind::KeyPress;cancelledKey.key='H';const auto cancelledRoute=registry.SendInput(cancelledKey);
     SetExpect(failedRoute.isHandled&&!failedRoute.isSucceeded&&cancelledRoute.isHandled&&!cancelledRoute.isSucceeded,"AcceptedFailed/Cancelled 须经 Route 处理并报失败",failureCount);
-    BindingPatch disableReset;disableReset.Disable("application.resetProbe.key");SetExpect(controller->ApplyBindings(disableReset).status==InputBindingStatus::Applied,"字符动作禁用失败",failureCount);
+    BindingPatch disableReset;disableReset.Disable("application.resetProbe.key");SetExpect(controller->ApplyBindings(disableReset).GetIsSucceeded(),"字符动作禁用失败",failureCount);
     int exits=0;auto exitObserver=vtkSmartPointer<vtkCallbackCommand>::New();exitObserver->SetClientData(&exits);
     exitObserver->SetCallback([](vtkObject*,unsigned long,void* data,void*){++*static_cast<int*>(data);});
     const auto exitTag=context->GetInteractor()->AddObserver(vtkCommand::ExitEvent,exitObserver);
@@ -925,7 +925,7 @@ void StartNativeWidgetCase(int& failureCount)
     HostInputEvent event;event.viewId="native";event.displayPosition=std::array<double,2>{150.25,150.25};event.displayScale=2;event.kind=HostInputKind::PrimaryPress;
     const auto pressed=registry.SendInput(event);SetExpect(pressed.isSucceeded&&pressed.isHandled&&!context->GetIsInputIdle(),"原生控件按下须同时建立 SDK 捕获",failureCount);
     SetExpect(context->GetNavigation()->ZoomBy(1.1)==NavigationStatus::Busy,"业务捕获期间相机写入应拒绝",failureCount);
-    BindingPatch patch;patch.Disable("test.widget.drag");SetExpect(controller->ApplyBindings(patch).status==InputBindingStatus::Applied,"控件拖动期间可改绑定",failureCount);
+    BindingPatch patch;patch.Disable("test.widget.drag");SetExpect(controller->ApplyBindings(patch).GetIsSucceeded(),"控件拖动期间可改绑定",failureCount);
     event.kind=HostInputKind::PointerMove;event.displayPosition=std::array<double,2>{175.25,150.25};SetExpect(registry.SendInput(event).isSucceeded,"控件抓取焦点后仍须经过 SDK 输入桥",failureCount);
     vtkNew<vtkTransform> transform;representation->GetTransform(transform);
     SetExpect(std::abs(transform->GetMatrix()->GetElement(0,3))>0&&camera->GetParallelScale()==3,"控件只执行一次且不重复修改相机",failureCount);
@@ -935,7 +935,7 @@ void StartNativeWidgetCase(int& failureCount)
     SetExpect(!input.active&&input.completed==before,"禁用后不得进入旧原生控件映射",failureCount);
     // widget 禁用后仍可能由 SDK 导航接管按下，先完成该物理按键周期。
     event.kind=HostInputKind::PrimaryRelease;(void)registry.SendInput(event);
-    BindingPatch restore;restore.UseDefault("test.widget.drag");SetExpect(controller->ApplyBindings(restore).status==InputBindingStatus::Applied,"控件恢复绑定失败",failureCount);
+    BindingPatch restore;restore.UseDefault("test.widget.drag");SetExpect(controller->ApplyBindings(restore).GetIsSucceeded(),"控件恢复绑定失败",failureCount);
     event.kind=HostInputKind::PrimaryPress;(void)registry.SendInput(event);
     SetExpect(input.active&&!context->GetIsInputIdle(),"恢复后须建立原生控件捕获",failureCount);input.failCleanup=true;
     event.kind=HostInputKind::PrimaryRelease;(void)registry.SendInput(event);

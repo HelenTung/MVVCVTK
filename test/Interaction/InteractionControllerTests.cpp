@@ -20,20 +20,20 @@ int InteractionControllerSuite::GetFailCount() const {
     BindingPatch patch;
     InputBinding zoom{InputTriggerKind::WheelForward,InputMouseButton::None,2,5};
     patch.Replace(std::string(NavigationBindingKeys::ZoomWheelForward),zoom,BindingScope::Slices());
-    check(c->ApplyBindings(patch).status==InputBindingStatus::Conflict,"单独抢占 Ctrl 滚轮必须报告冲突");
+    check(InteractionControllerAccess::ApplyBindingsDetailed(*c,patch).status==InteractionInternal::BindingStatus::Conflict,"单独抢占 Ctrl 滚轮必须报告冲突");
     patch.Replace(std::string(NavigationBindingKeys::SliceForward),{InputTriggerKind::WheelForward,InputMouseButton::None,0,2},BindingScope::Slices());
-    check(c->ApplyBindings(patch).status==InputBindingStatus::Applied,"批量让键应同时生效");
+    check(c->ApplyBindings(patch).GetIsSucceeded(),"批量让键应同时生效");
     BindingPatch perView;perView.Disable(std::string(NavigationBindingKeys::ZoomWheelForward),BindingScope::View("first"));
-    check(c->ApplyBindings(perView).status==InputBindingStatus::Applied,"视图禁用失败");
+    check(c->ApplyBindings(perView).GetIsSucceeded(),"视图禁用失败");
     InteractionEvent wheel;wheel.viewId="first";wheel.vizMode=VizMode::SliceFront_back;wheel.eventKind=InteractionEventKind::WheelForward;wheel.isCtrlDown=true;
     check(!InteractionControllerAccess::Matches(*c,NavigationBindingKeys::ZoomWheelForward,wheel),"Disable 不得恢复下层默认");
     wheel.viewId="second";check(InteractionControllerAccess::Matches(*c,NavigationBindingKeys::ZoomWheelForward,wheel),"视图覆盖不应串窗口");
     perView.changes.clear();perView.UseDefault(std::string(NavigationBindingKeys::ZoomWheelForward),BindingScope::View("first"));
-    check(c->ApplyBindings(perView).status==InputBindingStatus::Applied,"恢复继承失败");
+    check(c->ApplyBindings(perView).GetIsSucceeded(),"恢复继承失败");
     wheel.viewId="first";check(InteractionControllerAccess::Matches(*c,NavigationBindingKeys::ZoomWheelForward,wheel),"UseDefault 应继承切片层");
     BindingPatch invalidDefault; BindingScope invalidScope; invalidScope.area=static_cast<InputArea>(255);
     invalidDefault.UseDefault(std::string(NavigationBindingKeys::ZoomWheelForward),invalidScope);
-    check(c->ApplyBindings(invalidDefault).status==InputBindingStatus::Invalid,"UseDefault 也必须校验作用域");
+    check(InteractionControllerAccess::ApplyBindingsDetailed(*c,invalidDefault).status==InteractionInternal::BindingStatus::Invalid,"UseDefault 也必须校验作用域");
     InteractionEvent physical;physical.viewId="first";physical.eventKind=InteractionEventKind::KeyPress;physical.key='E';
     (void)InteractionControllerAccess::PrepareKeyEvent(*c,physical);InteractionControllerAccess::SetKeyHandled(*c,physical,true);
     physical.eventKind=InteractionEventKind::TextInput;
@@ -43,7 +43,7 @@ int InteractionControllerSuite::GetFailCount() const {
     physical.eventKind=InteractionEventKind::KeyPress;physical.isAutoRepeat=false;
     (void)InteractionControllerAccess::PrepareKeyEvent(*c,physical);check(!physical.isAutoRepeat,"释放后重新按下不能误判为 repeat");
     InteractionControllerAccess::ClearKeys(*c,"second");
-    BindingPatch future;future.Disable("future.commit.key");check(c->ApplyBindings(future).status==InputBindingStatus::Applied,"未装配模块配置应可保留");
+    BindingPatch future;future.Disable("future.commit.key");check(c->ApplyBindings(future).GetIsSucceeded(),"未装配模块配置应可保留");
     const auto saved=c->GetSettings();check(!saved.bindings.empty(),"设置应保存可枚举的值");
     int count=0;std::string target;
     ApplicationAction app;app.info.actionId="application.exportData";app.info.ownerId="application";
@@ -56,7 +56,7 @@ int InteractionControllerSuite::GetFailCount() const {
     ActionContext context;context.viewId="first";
     const auto trigger=c->Trigger("application.exportData",context);
     check(trigger.GetAdmission()==ActionAdmissionStatus::Accepted&&!trigger.GetFinalStatus()&&trigger.requestId==42&&count==2,"Trigger 必须保留异步接纳语义");
-    BindingPatch disable;disable.Disable("application.exportData.key");check(c->ApplyBindings(disable).status==InputBindingStatus::Applied,"禁用应用快捷键失败");
+    BindingPatch disable;disable.Disable("application.exportData.key");check(c->ApplyBindings(disable).GetIsSucceeded(),"禁用应用快捷键失败");
     key.isAutoRepeat=false;(void)second->OnInput(key);check(count==2,"禁用后旧键不得执行");
     check(c->Trigger("application.exportData",context).GetAdmission()==ActionAdmissionStatus::Accepted&&count==3,"禁用快捷键不应禁用按钮");
     check(c->Trigger("interaction.confirm",context).GetAdmission()==ActionAdmissionStatus::Rejected,"无当前工具不能猜测确认对象");
@@ -69,7 +69,7 @@ int InteractionControllerSuite::GetFailCount() const {
     conflicting.execute=[](const ActionContext&){return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
     check(c->RegisterAction(std::move(conflicting)),"动态动作冲突不应阻止装配");
     BindingPatch restore;restore.UseDefault("application.exportData.key");
-    check(c->ApplyBindings(restore).status==InputBindingStatus::Conflict,"键码大小写归一后也必须参与冲突检查");
+    check(InteractionControllerAccess::ApplyBindingsDetailed(*c,restore).status==InteractionInternal::BindingStatus::Conflict,"键码大小写归一后也必须参与冲突检查");
     check(c->RemoveAction("application.another"),"动态动作卸载失败");
     check(c->RemoveAction("application.exportData"),"应用动作卸载失败");
     ApplicationAction cancelledAction;cancelledAction.info.actionId="application.cancelled";cancelledAction.info.ownerId="application";
@@ -126,7 +126,7 @@ int InteractionControllerSuite::GetFailCount() const {
     const auto stopOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.stopMark",context);
     check(stopOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,"Stop 后 MarkTriggerFailed 未强制 Failed");
     check(registry.Stop(),"输入停止失败");
-    check(c->ApplyBindings({}).status==InputBindingStatus::Failed&&c->Trigger("application.exportData",context).GetAdmission()==ActionAdmissionStatus::Rejected,"旧控制器在停止后必须失效");
+    check(InteractionControllerAccess::ApplyBindingsDetailed(*c,{}).status==InteractionInternal::BindingStatus::Failed&&c->Trigger("application.exportData",context).GetAdmission()==ActionAdmissionStatus::Rejected,"旧控制器在停止后必须失效");
     const auto mappedAccepted=MakeActionTriggerResult(ActionAdmissionStatus::Accepted,std::nullopt,17);
     check(mappedAccepted.GetAdmission()==ActionAdmissionStatus::Accepted&&!mappedAccepted.GetFinalStatus()&&mappedAccepted.requestId==17,"异步接纳映射失败");
     const auto mappedFailed=MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Failed,18);
@@ -135,9 +135,9 @@ int InteractionControllerSuite::GetFailCount() const {
     check(mappedCancelled.GetFinalStatus()==ActionFinalStatus::Cancelled,"已接管取消映射失败");
     const auto mappedRejected=MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,20);
     check(mappedRejected.GetAdmission()==ActionAdmissionStatus::Rejected&&!mappedRejected.GetFinalStatus(),"拒绝映射失败");
-    BindingUpdateResult finalBinding;finalBinding.status=InputBindingStatus::Invalid;
+    BindingUpdateResult finalBinding{false,"invalid binding"};
     check(!finalBinding.GetIsSucceeded()&&!finalBinding.GetMessage().empty(),"绑定失败访问器失败");
-    finalBinding.status=InputBindingStatus::Applied;
+    finalBinding={true,{}};
     check(finalBinding.GetIsSucceeded()&&finalBinding.GetMessage().empty(),"绑定成功访问器失败");
     return failures;
 }

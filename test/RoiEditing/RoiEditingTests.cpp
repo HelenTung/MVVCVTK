@@ -1976,7 +1976,6 @@ void TestControlPointEditing()
         control.isAvailable=true;
         control.hasConflict=false;
         control.viewId="main";
-        control.status=InputBindingStatus::Applied;
         host->inputBindingsForViews={control};
         beginDraft("3d dense brush",primitive);
         main->window->Render();

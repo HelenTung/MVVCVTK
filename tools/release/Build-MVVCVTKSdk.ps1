@@ -529,7 +529,7 @@ int main()
     if(!interaction||!interaction->GetNavigation("navigation-probe")||interaction->GetNavigation("missing"))return 10;
     if(interaction->SetNavigation("navigation-probe",customNavigation)!=NavigationStatus::Applied)return 11;
     BindingPatch bindings;bindings.Disable("navigation.camera.zoom.forward");
-    if(interaction->ApplyBindings(bindings).status!=InputBindingStatus::Applied)return 12;
+    if(!interaction->ApplyBindings(bindings).GetIsSucceeded())return 12;
     if(customNavigation->ZoomBy(1.2)!=NavigationStatus::Applied)return 13;
     ActionContext navigationAction;navigationAction.viewId="navigation-probe";
     navigationAction.input.isWheel=true;navigationAction.input.wheelDelta=1;

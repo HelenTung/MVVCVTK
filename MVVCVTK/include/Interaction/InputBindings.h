@@ -82,50 +82,17 @@ struct BindingPatch final {
     }
 };
 
-enum class InputBindingStatus : std::uint8_t {
-    Applied,
-    Invalid,
-    Conflict,
-    Unsupported,
-    Busy,
-    Failed
-};
-
-struct BindingDiagnostic final {
-    std::string bindingKey;
-    std::string conflictingKey;
-    std::string viewId;
-    InputBindingStatus status = InputBindingStatus::Invalid;
-};
 struct BindingUpdateResult final {
-    // Phase 1 storage truth; deprecated fields, no layout change.
-    InputBindingStatus status = InputBindingStatus::Failed;
-    std::vector<BindingDiagnostic> diagnostics;
+    bool isSucceeded = false;
+    std::string message;
 
-    // Final read side, derived without adding data members (B2 ABI constraint).
     bool GetIsSucceeded() const noexcept
     {
-        return status == InputBindingStatus::Applied;
+        return isSucceeded;
     }
     std::string GetMessage() const
     {
-        if (status == InputBindingStatus::Applied) return {};
-        if (!diagnostics.empty()) {
-            const auto& diagnostic = diagnostics.front();
-            if (!diagnostic.conflictingKey.empty()) {
-                return "binding conflict: " + diagnostic.conflictingKey;
-            }
-            if (!diagnostic.bindingKey.empty()) return diagnostic.bindingKey;
-        }
-        switch (status) {
-        case InputBindingStatus::Invalid: return "invalid binding";
-        case InputBindingStatus::Conflict: return "binding conflict";
-        case InputBindingStatus::Unsupported: return "unsupported binding";
-        case InputBindingStatus::Busy: return "binding update busy";
-        case InputBindingStatus::Failed: return "binding update failed";
-        case InputBindingStatus::Applied: return {};
-        }
-        return {};
+        return message;
     }
 };
 struct EffectiveBinding final {
@@ -138,7 +105,6 @@ struct EffectiveBinding final {
     bool isAvailable = false;
     bool hasConflict = false;
     std::string viewId;
-    InputBindingStatus status=InputBindingStatus::Applied;
 };
 
 class IInputBindings {

@@ -1,6 +1,7 @@
 #pragma once
 #include "Interaction/InteractionController.h"
 #include "Interaction/InteractionTypes.h"
+#include "Interaction/Internal/BindingDiagnostics.h"
 #include "Interaction/Internal/InteractionRoutingTypes.h"
 
 struct InteractionView final {
@@ -29,6 +30,12 @@ public:
     static std::string GetOwner(const InteractionController&,const std::string& viewId);
     static InteractionInternal::ActionTriggerOutcome TriggerDetailed(
         InteractionController&,std::string_view,const ActionContext&);
+    static InteractionInternal::BindingUpdateResult ApplyBindingsDetailed(
+        InteractionController&,const BindingPatch&);
+    static InteractionInternal::BindingUpdateResult ImportBindingsDetailed(
+        InteractionController&,const IInputBindings&,const BindingScope&);
+    static InteractionInternal::BindingUpdateResult LoadSettingsDetailed(
+        InteractionController&,const InteractionSettings&);
     static InteractionInternal::TriggerDispositionDelivery SetBoundaryDisposition(
         InteractionController&,const ActionContext&,
         InteractionInternal::ActionTriggerDisposition);
