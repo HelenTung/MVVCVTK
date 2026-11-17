@@ -158,8 +158,8 @@
     },
     {
       "path": "sec215-observer/Finalize-Sec215State.ps1",
-      "bytes": 7095,
-      "sha256": "08E67723CBA13A36BB521EFE95277093BB4AD9BB13BA090CEE6EB23F415F1708"
+      "bytes": 8151,
+      "sha256": "598698A5795B08ACE788D956F1F258FEA52E514190180FDE7E005D83BC7D5EEA"
     },
     {
       "path": "sec215-observer/New-Sec215Callers.ps1",

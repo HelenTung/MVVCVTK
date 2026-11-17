@@ -61,7 +61,7 @@ function Start-Sec215RoundSession {
     if (-not [string]::IsNullOrWhiteSpace($StdoutPath)) { $startArgs['RedirectStandardOutput'] = $StdoutPath }
     if (-not [string]::IsNullOrWhiteSpace($StderrPath)) { $startArgs['RedirectStandardError'] = $StderrPath }
     $process = Start-Process @startArgs
-    $deadline = (Get-Date).AddMilliseconds([Math]::Max(5000, $ReadyTimeoutMs + 10000))
+    $deadline = (Get-Date).AddMilliseconds([Math]::Max(1000, $ReadyTimeoutMs + 2000))
     while (-not ((Test-Path -LiteralPath $paths.ready) -and (Test-Path -LiteralPath $paths.session))) {
         if ($process.HasExited) {
             $stderrTail = if ($StderrPath -and (Test-Path -LiteralPath $StderrPath)) { Get-Content -LiteralPath $StderrPath -Tail 20 -ErrorAction SilentlyContinue } else { @() }
@@ -70,7 +70,15 @@ function Start-Sec215RoundSession {
         if ((Get-Date) -gt $deadline) {
             Write-Sec215AtomicJson -Path $paths.stop -Value ([ordered]@{ schemaVersion = 1; at = Get-Sec215UtcNow; reason = 'round session ready timeout' })
             try { if (-not $process.HasExited) { $process.Kill() } } catch {}
-            throw 'worker session ready timeout'
+            try { [void]$process.WaitForExit(5000) } catch {}
+            $timeoutCleanup = Read-Sec215Json -Path $paths.cleanup
+            $timeoutRecord = [ordered]@{
+                schemaVersion = 1; at = Get-Sec215UtcNow; reason = 'worker session ready timeout'; sessionPid = $process.Id
+                exited = [bool]$process.HasExited; forced = $true; cleanupPresent = ($null -ne $timeoutCleanup)
+                cleanup = $timeoutCleanup; queryChildResidual = if ($timeoutCleanup) { [bool]$timeoutCleanup.queryChildResidual } else { $true }
+            }
+            Write-Sec215AtomicJson -Path (Join-Path $RoundPath 'SESSION_START_TIMEOUT.json') -Value $timeoutRecord
+            throw ('worker session ready timeout; cleanupPresent=' + $timeoutRecord.cleanupPresent + ' residual=' + $timeoutRecord.queryChildResidual)
         }
         Start-Sleep -Milliseconds 100
     }
@@ -140,11 +148,22 @@ function Stop-Sec215RoundSession {
         $forced = $true
     }
     $exitCode = if ($Session.Process.HasExited) { $Session.Process.ExitCode } else { $null }
+    $cleanup = Read-Sec215Json -Path $paths.cleanup
+    $cleanupPresent = ($null -ne $cleanup)
+    $cleanupValid = ($cleanupPresent -and $cleanup.workerTerminated -eq $true -and $cleanup.workerJobTerminated -eq $true -and $cleanup.queryChildResidual -eq $false)
+    $record = [ordered]@{
+        schemaVersion = 1; at = Get-Sec215UtcNow; sessionPid = $Session.Process.Id; exited = [bool]$Session.Process.HasExited
+        forced = [bool]$forced; exitCode = $exitCode; cleanupPresent = $cleanupPresent; cleanupValid = [bool]$cleanupValid
+        cleanup = $cleanup; queryChildResidual = if ($cleanupPresent) { [bool]$cleanup.queryChildResidual } else { $true }
+    }
+    Write-Sec215AtomicJson -Path (Join-Path (Split-Path -Parent $paths.cleanup) 'event-session-stop.json') -Value $record
     return [pscustomobject]@{
         Exited = $Session.Process.HasExited
         Forced = $forced
         ExitCode = $exitCode
-        Cleanup = Read-Sec215Json -Path $paths.cleanup
+        Cleanup = $cleanup
+        CleanupPresent = $cleanupPresent
+        CleanupValid = $cleanupValid
     }
 }
 
@@ -152,9 +171,13 @@ function Get-Sec215ActionLedger {
     param(
         [Parameter(Mandatory = $true)][string]$RoundPath,
         [Parameter(Mandatory = $true)][string[]]$IntentIds,
+        [Parameter(Mandatory = $true)][string]$RunId,
+        [Parameter(Mandatory = $true)][string]$RunStartedAt,
         [hashtable]$CallerResults = @{},
         [string]$OutPath = ''
     )
+    $runStart = $null
+    try { $runStart = [datetimeoffset]$RunStartedAt } catch {}
     $entries = New-Object System.Collections.Generic.List[object]
     $successCount = 0
     foreach ($intent in $IntentIds) {
@@ -162,7 +185,28 @@ function Get-Sec215ActionLedger {
         $result = Read-Sec215Json -Path $resultPath
         $resultSha = if (Test-Path -LiteralPath $resultPath -PathType Leaf) { (Get-FileHash -LiteralPath $resultPath -Algorithm SHA256).Hash } else { $null }
         $caller = if ($CallerResults.ContainsKey($intent)) { $CallerResults[$intent] } else { $null }
-        $success = ($null -ne $result -and $result.success -eq $true -and ($null -eq $caller -or $caller.exitCode -eq 0))
+        $callerError = $null
+        $callerOk = $false
+        if ($null -eq $caller) {
+            $callerError = 'caller not executed in current run'
+        } elseif ([string]$caller.runId -ne $RunId) {
+            $callerError = 'caller runId mismatch'
+        } elseif ([bool]$caller.timedOut) {
+            $callerError = 'caller timed out'
+        } elseif ([int]$caller.exitCode -ne 0) {
+            $callerError = 'caller exit ' + [string]$caller.exitCode
+        } else {
+            $callerOk = $true
+        }
+        $resultWindowOk = $false
+        if ($null -ne $result -and $null -ne $runStart) {
+            try {
+                $resultStarted = [datetimeoffset]$result.startedAt
+                $resultCompleted = [datetimeoffset]$result.completedAt
+                $resultWindowOk = ($resultStarted -ge $runStart.AddSeconds(-2) -and $resultCompleted -ge $resultStarted)
+            } catch { $resultWindowOk = $false }
+        }
+        $success = ($callerOk -and $null -ne $result -and $result.success -eq $true -and $resultWindowOk)
         if ($success) { $successCount++ }
         $entries.Add([ordered]@{
             intentId = $intent
@@ -173,22 +217,29 @@ function Get-Sec215ActionLedger {
             fallbackUsed = if ($result) { [string]$result.fallbackUsed } else { $null }
             resultPath = $resultPath
             resultSha256 = $resultSha
+            callerRunId = if ($caller) { [string]$caller.runId } else { $null }
             callerExitCode = if ($caller) { $caller.exitCode } else { $null }
             callerTimedOut = if ($caller) { [bool]$caller.timedOut } else { $false }
-            error = if ($result) { [string]$result.error } elseif ($caller) { [string]$caller.error } else { 'action result missing' }
+            callerStartedAt = if ($caller) { [string]$caller.startedAt } else { $null }
+            callerCompletedAt = if ($caller) { [string]$caller.completedAt } else { $null }
+            error = if ($callerError) { $callerError } elseif ($result) { [string]$result.error } else { 'action result missing' }
         })
     }
     $failedCount = $entries.Count - $successCount
-    $actionsComplete = ($entries.Count -eq 27 -and $successCount -eq 27 -and $failedCount -eq 0)
+    $uniqueIntents = @($entries | ForEach-Object { $_.intentId } | Select-Object -Unique).Count
+    $actionsComplete = ($entries.Count -eq 27 -and $successCount -eq 27 -and $failedCount -eq 0 -and $uniqueIntents -eq 27)
     $timelinePath = Join-Path $RoundPath 'action-timeline.ndjson'
     $timelineSha = if (Test-Path -LiteralPath $timelinePath -PathType Leaf) { (Get-FileHash -LiteralPath $timelinePath -Algorithm SHA256).Hash } else { $null }
     $ledger = [ordered]@{
         schemaVersion = 1
         round = Split-Path -Leaf $RoundPath
+        runId = $RunId
+        runStartedAt = $RunStartedAt
         at = Get-Sec215UtcNow
         total = $entries.Count
         successCount = $successCount
         failedCount = $failedCount
+        uniqueIntentCount = $uniqueIntents
         actionsComplete = $actionsComplete
         timelinePath = $timelinePath
         timelineSha256 = $timelineSha

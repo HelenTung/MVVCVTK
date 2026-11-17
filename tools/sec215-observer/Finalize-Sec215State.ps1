@@ -11,7 +11,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Sec215.Common.ps1')
-$attributionValid = ($AttributionValid -match '^(?i:true|1)$')
+$attributionValidBool = ($AttributionValid -match '^(?i:true|1)$')
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
 if ([string]::IsNullOrWhiteSpace($FinalQueryPath)) { $FinalQueryPath = Join-Path $OutDir 'FINAL_EVENT_QUERY.json' }
 if ([string]::IsNullOrWhiteSpace($FinalStatePath)) { $FinalStatePath = Join-Path $OutDir 'FINAL_EVENT_STATE.json' }
@@ -33,7 +33,7 @@ $queryFreeze = [ordered]@{
     query = $response.query
     eventCount = $response.eventCount
     postEndCutCount = $response.postEndCutCount
-    attributionValid = $attributionValid
+    attributionValid = $attributionValidBool
     queueDumpCutoff = $QueueDumpCutoff
 }
 Write-Sec215AtomicJson -Path $FinalQueryPath -Value $queryFreeze
@@ -89,16 +89,25 @@ if ($ledgerSupplied) {
         $actionsTotal = [int]$ledger.total
         $actionsCompleted = [int]$ledger.successCount
         $actionsFailed = [int]$ledger.failedCount
-        $actionsComplete = [bool]$ledger.actionsComplete
+        $ledgerClaimsComplete = [bool]$ledger.actionsComplete
+        $entries = @($ledger.entries)
+        $entryIntents = @($entries | ForEach-Object { [string]$_.intentId } | Where-Object { $_ } | Select-Object -Unique)
+        $entryResultPaths = @($entries | ForEach-Object { [string]$_.resultPath } | Where-Object { $_ } | Select-Object -Unique)
+        $allEntriesSuccess = ($entries.Count -gt 0 -and @($entries | Where-Object { $_.success -ne $true }).Count -eq 0)
+        $computedComplete = ($actionsTotal -eq 27 -and $actionsCompleted -eq 27 -and $actionsFailed -eq 0 -and
+            $entries.Count -eq 27 -and $entryIntents.Count -eq 27 -and $entryResultPaths.Count -eq 27 -and $allEntriesSuccess)
         if ($actionsTotal -ne 27) { $ledgerError = 'action ledger total != 27' }
         if ($actionsCompleted + $actionsFailed -ne $actionsTotal) { $ledgerError = 'action ledger counts inconsistent' }
+        if ($ledgerClaimsComplete -and -not $computedComplete) { $ledgerError = 'ledger claims actionsComplete but entries/counts do not prove 27/27 unique' }
+        if ((-not $ledgerClaimsComplete) -and $computedComplete) { $ledgerError = 'ledger actionsComplete=false despite 27/27 counts; fail-closed' }
+        $actionsComplete = ($ledgerClaimsComplete -and $computedComplete)
         if ($ledgerError) { $actionsComplete = $false }
     }
 }
 
 $finalEventValid = [bool]$response.finalEventValid
-$oldAcceptance = ($finalEventValid -and $attributionValid -and $cleanup.workerTerminated -eq $true -and $cleanup.workerJobTerminated -eq $true -and $cleanup.queryChildResidual -eq $false)
-$businessRoundValid = if ($ledgerSupplied) { [bool]($actionsComplete -and $finalEventValid -and $attributionValid) } else { $true }
+$oldAcceptance = ($finalEventValid -and $attributionValidBool -and $cleanup.workerTerminated -eq $true -and $cleanup.workerJobTerminated -eq $true -and $cleanup.queryChildResidual -eq $false)
+$businessRoundValid = if ($ledgerSupplied) { [bool]($actionsComplete -and $finalEventValid -and $attributionValidBool) } else { $true }
 $acceptance = ($oldAcceptance -and $businessRoundValid)
 $completion = if ($acceptance) { 'complete' } else { 'NC' }
 $state = [ordered]@{
@@ -111,7 +120,7 @@ $state = [ordered]@{
     finalEventCoverage = if ($finalEventValid) { 'complete' } else { 'incomplete' }
     finalCoverageHigh = $response.finalCoverageHigh
     maxMatchedId = $response.maxMatchedId
-    attributionValid = $attributionValid
+    attributionValid = $attributionValidBool
     acceptanceValid = $acceptance
     completionStatus = $completion
     workerTerminated = [bool]$cleanup.workerTerminated

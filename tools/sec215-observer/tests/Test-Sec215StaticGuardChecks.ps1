@@ -32,13 +32,33 @@ $helper = Get-Content -LiteralPath $helperPath -Raw -Encoding UTF8
 
 Add-Check 'guard.function' ($common -match 'function Assert-Sec215ActionInputGuard') ''
 Add-Check 'guard.key_release' ($common -match 'function Send-SafetyKeyUp' -and $common -match 'function Send-KeyWithRelease') ''
+Add-Check 'guard.mouse_release' ($common -match 'function Send-SafetyMouseUp' -and ([regex]::Matches($common, 'Send-SafetyMouseUp')).Count -ge 2) ''
 Add-Check 'guard.no_bypass_primitives' (-not ($common -match 'ClickAt|SendCombo')) ''
+Add-Check 'guard.send_counter' ($common -match 'function Reset-Sec215ActionSendCount' -and $common -match 'function Get-Sec215ActionSendCount' -and $common -match 'Add-Sec215ActionSendCount') ''
+Add-Check 'guard.hit_test' ($common -match 'function Get-Sec215ActionHitTest' -and $common -match '\-HitTest') ''
+Add-Check 'guard.pressed_registry' ($common -match 'function Register-Sec215ActionPressedKey' -and $common -match 'function Unregister-Sec215ActionPressedKey' -and $common -match 'function Get-Sec215ActionUnreleasedKeyCount') ''
+Add-Check 'guard.process_identity' ($common -match 'function Set-Sec215ActionExpectedProcessIdentity' -and $common -match 'process identity changed') ''
+Add-Check 'guard.focused_pid' ($common -match 'focused pid .* != expected') ''
 Add-Check 'engine.focus_checked' ($engine -match 'focus failed before action') ''
 Add-Check 'engine.no_post_failure_fallback' (-not ($engine -match 'quickSuccess')) ''
 Add-Check 'engine.evidence_fields' ($engine -match 'inputEvidence = @\(Get-Sec215ActionInputEvidence\)' -and $engine -match 'foregroundAfter = Get-Sec215ActionForegroundInfo' -and $engine -match 'focusedAfter = Get-Sec215ActionFocusedElement') ''
+Add-Check 'engine.send_count_field' ($engine -match 'sendCount = Get-Sec215ActionSendCount') ''
+Add-Check 'engine.pressed_keys_field' ($engine -match 'unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount') ''
 Add-Check 'engine.stop_on_input_failure' ($engine -match 'input guard/focus failure' -and $engine -match 'STOP_NEW_BUSINESS') ''
 Add-Check 'negative.public_entry' ($stub -match 'Send-Sec215ActionKeySequence' -and $stub -match 'Send-Sec215ActionText' -and $stub -match 'Click-Sec215ActionElement') ''
+$headlessPath = Join-Path $PSScriptRoot 'Test-Sec215HeadlessInputNegatives.ps1'
+$headless = if (Test-Path -LiteralPath $headlessPath) { Get-Content -LiteralPath $headlessPath -Raw -Encoding UTF8 } else { '' }
+Add-Check 'negative.headless_public_entry' ($headless -match 'Send-Sec215ActionKeySequence' -and $headless -match 'Send-Sec215ActionText' -and $headless -match 'sendCount') ''
 Add-Check 'helper.no_focus_timer' (-not ($helper -match 'focusTimer|TopMost')) ''
+$finalizePath = Join-Path $root 'Finalize-Sec215State.ps1'
+$finalizeText = Get-Content -LiteralPath $finalizePath -Raw -Encoding UTF8
+Add-Check 'finalize.attribution_bool_distinct' ($finalizeText -cmatch '\$attributionValidBool' -and $finalizeText -cnotmatch '\$attributionValid\s*=') ''
+$sessionCommonPath = Join-Path $root 'Sec215.Session.Common.ps1'
+$sessionCommonText = Get-Content -LiteralPath $sessionCommonPath -Raw -Encoding UTF8
+Add-Check 'ledger.run_binding' ($sessionCommonText -match 'caller not executed in current run' -and $sessionCommonText -match 'callerRunId') ''
+$controllerPath = Join-Path $root 'Invoke-Sec215BusinessRound.ps1'
+$controllerText = Get-Content -LiteralPath $controllerPath -Raw -Encoding UTF8
+Add-Check 'controller.try_finally' ($controllerText -match 'finally \{' -and $controllerText -match 'TestFaultAfterSession') ''
 
 $inputCallSites = @()
 foreach ($name in @('SendUnicodeText', 'SendVirtualKey', 'MouseButtonAt')) {

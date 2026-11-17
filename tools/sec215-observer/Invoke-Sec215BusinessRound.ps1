@@ -17,7 +17,8 @@ param(
     [int]$WorkerStopGraceMs = 5000,
     [int]$ActionTimeoutMs = 0,
     [string]$ExpectedExeSha = '',
-    [switch]$SkipActions
+    [switch]$SkipActions,
+    [switch]$TestFaultAfterSession
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Sec215.Common.ps1')
@@ -33,6 +34,10 @@ if (-not (Test-Path -LiteralPath $BaselinePath -PathType Leaf) -and $LastGoodApp
     Write-Sec215AtomicJson -Path $BaselinePath -Value ([ordered]@{ at = Get-Sec215UtcNow; Application = $LastGoodApplication; System = $LastGoodSystem })
 }
 if (-not (Test-Path -LiteralPath $BaselinePath -PathType Leaf)) { throw ('baseline missing: ' + $BaselinePath) }
+
+$runId = [guid]::NewGuid().ToString('N')
+$runStartedAt = Get-Sec215UtcNow
+Write-Sec215AtomicJson -Path (Join-Path $RoundPath 'ROUND_RUN.json') -Value ([ordered]@{ schemaVersion = 1; runId = $runId; startedAt = $runStartedAt })
 
 $qtIdentity = $null
 if (-not $SkipActions) {
@@ -114,80 +119,137 @@ $session = $null
 try {
     $session = Start-Sec215RoundSession -RoundPath $RoundPath -ConfigPath $ConfigPath -SessionScriptPath $SessionScriptPath -QueryScriptPath $QueryScriptPath -NativeTypePath (Join-Path $PSScriptRoot 'Sec215.Native.cs') -BaselinePath $BaselinePath -LastGoodApplication $LastGoodApplication -LastGoodSystem $LastGoodSystem -WorkerStopGraceMs $WorkerStopGraceMs -StdoutPath (Join-Path $RoundPath 'worker-session.stdout.log') -StderrPath (Join-Path $RoundPath 'worker-session.stderr.log')
 } catch {
-    $failure = [ordered]@{ schemaVersion = 1; at = Get-Sec215UtcNow; round = Split-Path -Leaf $RoundPath; stage = 'session-start'; error = $_.Exception.Message; acceptanceValid = $false; completionStatus = 'NC' }
+    $failure = [ordered]@{ schemaVersion = 1; at = Get-Sec215UtcNow; round = Split-Path -Leaf $RoundPath; runId = $runId; stage = 'session-start'; error = $_.Exception.Message; acceptanceValid = $false; completionStatus = 'NC' }
     Write-Sec215AtomicJson -Path (Join-Path $RoundPath 'ROUND_ACCEPTANCE.json') -Value $failure
     exit 3
 }
 
 $callerResults = @{}
 $actionFailure = $null
-if (-not $SkipActions) {
-    $timelinePath = Join-Path $RoundPath 'action-timeline.ndjson'
-    $resultsDir = Join-Path $RoundPath 'action-results'
-    $shotsDir = Join-Path $RoundPath 'action-shots'
-    New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
-    New-Item -ItemType Directory -Force -Path $shotsDir | Out-Null
-    foreach ($intent in $intents) {
-        if (Test-Sec215RoundStopMarker) { $actionFailure = 'STOP marker present before ' + $intent; break }
-        $hardEvidencePath = Join-Path $RoundPath 'hard-evidence.json'
-        Write-Sec215AtomicJson -Path $hardEvidencePath -Value (New-Sec215HardEvidence)
-        $callerPath = Join-Path $CallersDir ($intent + '.caller.ps1')
-        if (-not (Test-Path -LiteralPath $callerPath -PathType Leaf)) { $actionFailure = 'caller missing: ' + $callerPath; break }
-        $resultPath = Join-Path $resultsDir ($intent + '.json')
-        $callerArgs = @(
-            '-NoProfile', '-File', $callerPath, '-RoundPath', $RoundPath,
-            '-HardEvidencePath', $hardEvidencePath, '-ActionScriptPath', $ActionScriptPath,
-            '-CatalogPath', $CatalogPath, '-QtPid', [string]$QtPid, '-QtProcessName', $QtProcessName,
-            '-QtWindowTitleContains', $QtWindowTitleContains, '-ResultPath', $resultPath,
-            '-TimelinePath', $timelinePath, '-ScreenshotDir', $shotsDir,
-            '-InputMarkerPath', (Join-Path $RoundPath ('input-' + $intent + '.marker'))
-        )
-        if ($ActionTimeoutMs -gt 0) { $callerArgs += @('-ActionTimeoutMs', [string]$ActionTimeoutMs) }
-        $catalogTimeout = 300000
-        $entry = @($catalog.actions | Where-Object { [string]$_.intentId -eq $intent })[0]
-        if ($entry -and $null -ne $entry.timeoutMs) { $catalogTimeout = [int]$entry.timeoutMs }
-        $callerWaitMs = if ($ActionTimeoutMs -gt 0) { $ActionTimeoutMs } else { $catalogTimeout }
-        $callerWaitMs += 30000
-        $caller = Start-Process -FilePath (Get-Command pwsh -ErrorAction Stop).Source -ArgumentList $callerArgs -PassThru -WindowStyle Hidden
-        $timedOut = $false
-        if (-not $caller.WaitForExit($callerWaitMs)) {
-            $timedOut = $true
-            try { if (-not $caller.HasExited) { $caller.Kill() } } catch {}
-            try { [void]$caller.WaitForExit(5000) } catch {}
+$sessionStopped = $false
+$acceptanceWritten = $false
+$controllerError = $null
+$stopResult = $null
+$ledger = $null
+$final = $null
+$finalizeProcess = $null
+$ledgerPath = Join-Path $RoundPath 'ACTION_LEDGER.json'
+try {
+    if ($TestFaultAfterSession) { throw 'test fault after session start' }
+    if (-not $SkipActions) {
+        $timelinePath = Join-Path $RoundPath 'action-timeline.ndjson'
+        $resultsDir = Join-Path $RoundPath 'action-results'
+        $shotsDir = Join-Path $RoundPath 'action-shots'
+        New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+        New-Item -ItemType Directory -Force -Path $shotsDir | Out-Null
+        foreach ($intent in $intents) {
+            if (Test-Sec215RoundStopMarker) { $actionFailure = 'STOP marker present before ' + $intent; break }
+            $hardEvidencePath = Join-Path $RoundPath 'hard-evidence.json'
+            Write-Sec215AtomicJson -Path $hardEvidencePath -Value (New-Sec215HardEvidence)
+            $callerPath = Join-Path $CallersDir ($intent + '.caller.ps1')
+            if (-not (Test-Path -LiteralPath $callerPath -PathType Leaf)) { $actionFailure = 'caller missing: ' + $callerPath; break }
+            $resultPath = Join-Path $resultsDir ($intent + '.json')
+            $callerArgs = @(
+                '-NoProfile', '-File', $callerPath, '-RoundPath', $RoundPath,
+                '-HardEvidencePath', $hardEvidencePath, '-ActionScriptPath', $ActionScriptPath,
+                '-CatalogPath', $CatalogPath, '-QtPid', [string]$QtPid, '-QtProcessName', $QtProcessName,
+                '-QtWindowTitleContains', $QtWindowTitleContains, '-ResultPath', $resultPath,
+                '-TimelinePath', $timelinePath, '-ScreenshotDir', $shotsDir,
+                '-InputMarkerPath', (Join-Path $RoundPath ('input-' + $intent + '.marker'))
+            )
+            if ($ActionTimeoutMs -gt 0) { $callerArgs += @('-ActionTimeoutMs', [string]$ActionTimeoutMs) }
+            $catalogTimeout = 300000
+            $entry = @($catalog.actions | Where-Object { [string]$_.intentId -eq $intent })[0]
+            if ($entry -and $null -ne $entry.timeoutMs) { $catalogTimeout = [int]$entry.timeoutMs }
+            $callerWaitMs = if ($ActionTimeoutMs -gt 0) { $ActionTimeoutMs } else { $catalogTimeout }
+            $callerWaitMs += 30000
+            $callerStartedAt = Get-Sec215UtcNow
+            $caller = Start-Process -FilePath (Get-Command pwsh -ErrorAction Stop).Source -ArgumentList $callerArgs -PassThru -WindowStyle Hidden
+            $timedOut = $false
+            if (-not $caller.WaitForExit($callerWaitMs)) {
+                $timedOut = $true
+                try { if (-not $caller.HasExited) { $caller.Kill() } } catch {}
+                try { [void]$caller.WaitForExit(5000) } catch {}
+            }
+            $callerCompletedAt = Get-Sec215UtcNow
+            $exitCode = if ($caller.HasExited) { $caller.ExitCode } else { $null }
+            $callerResultSha = if (Test-Path -LiteralPath $resultPath -PathType Leaf) { (Get-FileHash -LiteralPath $resultPath -Algorithm SHA256).Hash } else { $null }
+            $callerResults[$intent] = [ordered]@{
+                runId = $runId; startedAt = $callerStartedAt; completedAt = $callerCompletedAt
+                exitCode = $exitCode; timedOut = [bool]$timedOut; resultSha256 = $callerResultSha
+                error = if ($timedOut) { 'caller timeout' } else { $null }
+            }
+            if ($timedOut -or $exitCode -ne 0) {
+                $actionFailure = if ($timedOut) { 'caller timeout: ' + $intent } else { 'caller failed: ' + $intent + ' rc=' + $exitCode }
+                break
+            }
         }
-        $exitCode = if ($caller.HasExited) { $caller.ExitCode } else { $null }
-        $callerResults[$intent] = [ordered]@{ exitCode = $exitCode; timedOut = [bool]$timedOut; error = if ($timedOut) { 'caller timeout' } else { $null } }
-        if ($timedOut -or $exitCode -ne 0) {
-            $actionFailure = if ($timedOut) { 'caller timeout: ' + $intent } else { 'caller failed: ' + $intent + ' rc=' + $exitCode }
-            break
+    }
+
+    $ledger = Get-Sec215ActionLedger -RoundPath $RoundPath -IntentIds $intents -RunId $runId -RunStartedAt $runStartedAt -CallerResults $callerResults -OutPath $ledgerPath
+
+    $final = Request-Sec215RoundFinal -RoundPath $RoundPath -FinalResponsePath (Join-Path $RoundPath 'event-final-response.json') -FinalQueryWaitMs $FinalQueryWaitMs
+    $stopResult = Stop-Sec215RoundSession -Session $session -WorkerStopGraceMs $WorkerStopGraceMs
+    $sessionStopped = $true
+
+    $finalizeProcess = Start-Process -FilePath (Get-Command pwsh -ErrorAction Stop).Source -ArgumentList @(
+        '-NoProfile', '-File', $FinalizeScriptPath,
+        '-FinalResponsePath', $final.ResponsePath,
+        '-OutDir', $RoundPath,
+        '-CleanupResultPath', $session.Paths.cleanup,
+        '-ActionLedgerPath', $ledgerPath,
+        '-AttributionValid', $(if ($ledger.actionsComplete) { '1' } else { '0' }),
+        '-QueueDumpCutoff', $final.EndCut
+    ) -PassThru -WindowStyle Hidden -Wait
+
+    $finalStatePath = Join-Path $RoundPath 'FINAL_EVENT_STATE.json'
+    $acceptance = Write-Sec215RoundAcceptance -RoundPath $RoundPath -LedgerPath $ledgerPath -FinalStatePath $finalStatePath -CleanupResultPath $session.Paths.cleanup -OutPath (Join-Path $RoundPath 'ROUND_ACCEPTANCE.json')
+    $cleanupValid = ($null -ne $stopResult -and $stopResult.CleanupValid -eq $true -and -not $stopResult.Forced)
+    $acceptance['finalizeExitCode'] = $finalizeProcess.ExitCode
+    $acceptance['actionFailure'] = $actionFailure
+    $acceptance['finalQueryTimedOut'] = [bool]$final.TimedOut
+    $acceptance['sessionExitCode'] = $stopResult.ExitCode
+    $acceptance['sessionForcedStop'] = [bool]$stopResult.Forced
+    $acceptance['cleanupPresent'] = [bool]$stopResult.CleanupPresent
+    $acceptance['cleanupValid'] = [bool]$cleanupValid
+    if (-not $cleanupValid) {
+        $acceptance['acceptanceValid'] = $false
+        $acceptance['completionStatus'] = 'NC'
+    }
+    Write-Sec215AtomicJson -Path (Join-Path $RoundPath 'ROUND_ACCEPTANCE.json') -Value $acceptance
+    $acceptanceWritten = $true
+} catch {
+    $controllerError = $_.Exception.Message
+} finally {
+    if (-not $sessionStopped -and $null -ne $session) {
+        try {
+            $stopResult = Stop-Sec215RoundSession -Session $session -WorkerStopGraceMs $WorkerStopGraceMs
+        } catch {
+            if (-not $controllerError) { $controllerError = $_.Exception.Message }
+            $stopResult = $null
         }
+        $sessionStopped = $true
+    }
+    if (-not $acceptanceWritten) {
+        $cleanup = $null
+        if ($null -ne $session -and (Test-Path -LiteralPath $session.Paths.cleanup -PathType Leaf)) {
+            $cleanup = Read-Sec215Json -Path $session.Paths.cleanup
+        }
+        $failure = [ordered]@{
+            schemaVersion = 1; at = Get-Sec215UtcNow; round = Split-Path -Leaf $RoundPath; runId = $runId
+            stage = 'controller'; error = $controllerError; actionFailure = $actionFailure
+            ledgerPath = $ledgerPath; finalQueryTimedOut = if ($final) { [bool]$final.TimedOut } else { $null }
+            sessionExited = if ($stopResult) { [bool]$stopResult.Exited } else { $null }
+            sessionForcedStop = if ($stopResult) { [bool]$stopResult.Forced } else { $null }
+            cleanup = $cleanup; acceptanceValid = $false; completionStatus = 'NC'
+        }
+        Write-Sec215AtomicJson -Path (Join-Path $RoundPath 'ROUND_ACCEPTANCE.json') -Value $failure
+        $acceptanceWritten = $true
     }
 }
 
-$ledgerPath = Join-Path $RoundPath 'ACTION_LEDGER.json'
-$ledger = Get-Sec215ActionLedger -RoundPath $RoundPath -IntentIds $intents -CallerResults $callerResults -OutPath $ledgerPath
-
-$final = Request-Sec215RoundFinal -RoundPath $RoundPath -FinalResponsePath (Join-Path $RoundPath 'event-final-response.json') -FinalQueryWaitMs $FinalQueryWaitMs
-$stopResult = Stop-Sec215RoundSession -Session $session -WorkerStopGraceMs $WorkerStopGraceMs
-
-$finalizeProcess = Start-Process -FilePath (Get-Command pwsh -ErrorAction Stop).Source -ArgumentList @(
-    '-NoProfile', '-File', $FinalizeScriptPath,
-    '-FinalResponsePath', $final.ResponsePath,
-    '-OutDir', $RoundPath,
-    '-CleanupResultPath', $session.Paths.cleanup,
-    '-ActionLedgerPath', $ledgerPath,
-    '-AttributionValid', $(if ($ledger.actionsComplete) { '1' } else { '0' }),
-    '-QueueDumpCutoff', $final.EndCut
-) -PassThru -WindowStyle Hidden -Wait
-
-$finalStatePath = Join-Path $RoundPath 'FINAL_EVENT_STATE.json'
-$acceptance = Write-Sec215RoundAcceptance -RoundPath $RoundPath -LedgerPath $ledgerPath -FinalStatePath $finalStatePath -CleanupResultPath $session.Paths.cleanup -OutPath (Join-Path $RoundPath 'ROUND_ACCEPTANCE.json')
-$acceptance['finalizeExitCode'] = $finalizeProcess.ExitCode
-$acceptance['actionFailure'] = $actionFailure
-$acceptance['finalQueryTimedOut'] = [bool]$final.TimedOut
-$acceptance['sessionExitCode'] = $stopResult.ExitCode
-$acceptance['sessionForcedStop'] = [bool]$stopResult.Forced
-Write-Sec215AtomicJson -Path (Join-Path $RoundPath 'ROUND_ACCEPTANCE.json') -Value $acceptance
-if ($finalizeProcess.ExitCode -ne 0) { exit 2 }
-if ($acceptance.acceptanceValid -eq $true) { exit 0 }
+if ($controllerError) { exit 2 }
+if ($null -ne $finalizeProcess -and $finalizeProcess.ExitCode -ne 0) { exit 2 }
+$finalAcceptance = Read-Sec215Json -Path (Join-Path $RoundPath 'ROUND_ACCEPTANCE.json')
+if ($null -ne $finalAcceptance -and $finalAcceptance.acceptanceValid -eq $true) { exit 0 }
 exit 2

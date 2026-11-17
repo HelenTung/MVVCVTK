@@ -3,6 +3,9 @@ $ErrorActionPreference = 'Stop'
 
 $script:Sec215ActionUiaLoaded = $false
 $script:Sec215ActionInputEvidence = New-Object System.Collections.Generic.List[object]
+$script:Sec215ActionSendCount = 0
+$script:Sec215ActionPressedKeys = New-Object System.Collections.Generic.List[object]
+$script:Sec215ActionExpectedIdentity = $null
 $script:Sec215ActionNativeSource = @'
 using System;
 using System.Runtime.InteropServices;
@@ -11,6 +14,9 @@ public static class Sec215ActionNative
 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
@@ -52,6 +58,12 @@ public static class Sec215ActionNative
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
 
     [DllImport("user32.dll")]
     public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
@@ -192,8 +204,80 @@ function Reset-Sec215ActionInputEvidence {
     $script:Sec215ActionInputEvidence.Clear()
 }
 
+function Reset-Sec215ActionInputState {
+    $script:Sec215ActionInputEvidence.Clear()
+    $script:Sec215ActionSendCount = 0
+    $script:Sec215ActionPressedKeys.Clear()
+    $script:Sec215ActionExpectedIdentity = $null
+}
+
+function Set-Sec215ActionExpectedProcessIdentity {
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+    try {
+        $process = Get-Process -Id $ProcessId -ErrorAction Stop
+        $script:Sec215ActionExpectedIdentity = [ordered]@{
+            pid = $ProcessId
+            processStartTimeUtc = $process.StartTime.ToUniversalTime().ToString('o')
+            executablePath = [string]$process.Path
+        }
+        return $true
+    } catch {
+        $script:Sec215ActionExpectedIdentity = $null
+        return $false
+    }
+}
+
 function Get-Sec215ActionInputEvidence {
     return @($script:Sec215ActionInputEvidence.ToArray())
+}
+
+function Reset-Sec215ActionSendCount {
+    $script:Sec215ActionSendCount = 0
+}
+
+function Get-Sec215ActionSendCount {
+    return [int]$script:Sec215ActionSendCount
+}
+
+function Add-Sec215ActionSendCount {
+    $script:Sec215ActionSendCount++
+}
+
+function Register-Sec215ActionPressedKey {
+    param([int]$VirtualKey, [string]$Stage)
+    $script:Sec215ActionPressedKeys.Add([ordered]@{ virtualKey = $VirtualKey; stage = $Stage; at = Get-Sec215UtcNow })
+}
+
+function Unregister-Sec215ActionPressedKey {
+    param([int]$VirtualKey)
+    for ($i = $script:Sec215ActionPressedKeys.Count - 1; $i -ge 0; $i--) {
+        if ([int]$script:Sec215ActionPressedKeys[$i].virtualKey -eq $VirtualKey) {
+            $script:Sec215ActionPressedKeys.RemoveAt($i)
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-Sec215ActionPressedKeys {
+    return @($script:Sec215ActionPressedKeys.ToArray())
+}
+
+function Get-Sec215ActionUnreleasedKeyCount {
+    return [int]$script:Sec215ActionPressedKeys.Count
+}
+
+function Get-Sec215ActionHitTest {
+    param([int]$X, [int]$Y)
+    Initialize-Sec215ActionUia
+    $point = New-Object Sec215ActionNative+POINT
+    $point.X = $X
+    $point.Y = $Y
+    $hit = [Sec215ActionNative]::WindowFromPoint($point)
+    $root = if ($hit -ne [IntPtr]::Zero) { [Sec215ActionNative]::GetAncestor($hit, 2) } else { [IntPtr]::Zero }
+    $processId = 0
+    if ($root -ne [IntPtr]::Zero) { try { [void][Sec215ActionNative]::GetWindowThreadProcessId($root, [ref]$processId) } catch {} }
+    return [ordered]@{ x = $X; y = $Y; hitHwnd = [int64]$hit; rootHwnd = [int64]$root; processId = [int]$processId }
 }
 
 function Get-Sec215ActionForegroundInfo {
@@ -227,7 +311,9 @@ function Assert-Sec215ActionInputGuard {
         $Window,
         [int]$ExpectedProcessId = 0,
         [string]$ExpectedFocusAutomationId = '',
-        [string]$Stage = 'input'
+        [string]$Stage = 'input',
+        $HitTest = $null,
+        [bool]$RequireHitTest = $false
     )
     $foreground = Get-Sec215ActionForegroundInfo
     $focused = Get-Sec215ActionFocusedElement
@@ -259,6 +345,47 @@ function Assert-Sec215ActionInputGuard {
             $reasons.Add('focused automationId ' + [string]$focused.automationId + ' != expected ' + $ExpectedFocusAutomationId)
         }
     }
+    $expectedFocusPid = if ($expectedWindowPid -ne 0) { $expectedWindowPid } else { $ExpectedProcessId }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedFocusAutomationId) -and $null -ne $focused -and $expectedFocusPid -gt 0 -and [int]$focused.processId -ne $expectedFocusPid) {
+        $reasons.Add('focused pid ' + [int]$focused.processId + ' != expected ' + $expectedFocusPid)
+    }
+    $identityOk = $true
+    if ($null -ne $script:Sec215ActionExpectedIdentity) {
+        $targetPid = if ($expectedWindowPid -ne 0) { $expectedWindowPid } else { $ExpectedProcessId }
+        if ($targetPid -gt 0 -and [int]$script:Sec215ActionExpectedIdentity.pid -eq $targetPid) {
+            try {
+                $currentProcess = Get-Process -Id $targetPid -ErrorAction Stop
+                $currentStart = $currentProcess.StartTime.ToUniversalTime().ToString('o')
+                $currentPath = [string]$currentProcess.Path
+                if ($currentStart -ne [string]$script:Sec215ActionExpectedIdentity.processStartTimeUtc -or $currentPath -ne [string]$script:Sec215ActionExpectedIdentity.executablePath) {
+                    $identityOk = $false
+                    $reasons.Add('process identity changed for pid ' + $targetPid)
+                }
+            } catch {
+                $identityOk = $false
+                $reasons.Add('process identity unavailable for pid ' + $targetPid)
+            }
+        }
+    }
+    $hitTestOk = $true
+    if ($RequireHitTest) {
+        if ($null -eq $HitTest -or [int64]$HitTest.rootHwnd -eq 0) {
+            $hitTestOk = $false
+            $reasons.Add('hit test unavailable')
+        } else {
+            if ($expectedWindowHwnd -ne 0 -and [int64]$HitTest.rootHwnd -ne $expectedWindowHwnd) {
+                $hitTestOk = $false
+                $reasons.Add('hit test root hwnd ' + $HitTest.rootHwnd + ' != expected ' + $expectedWindowHwnd)
+            }
+            if ($ExpectedProcessId -gt 0 -and [int]$HitTest.processId -ne $ExpectedProcessId) {
+                $hitTestOk = $false
+                $reasons.Add('hit test pid ' + $HitTest.processId + ' != expected ' + $ExpectedProcessId)
+            } elseif ($expectedWindowPid -ne 0 -and [int]$HitTest.processId -ne $expectedWindowPid) {
+                $hitTestOk = $false
+                $reasons.Add('hit test pid ' + $HitTest.processId + ' != window pid ' + $expectedWindowPid)
+            }
+        }
+    }
     $ok = ($reasons.Count -eq 0)
     $record = [ordered]@{
         schemaVersion = 1
@@ -276,6 +403,11 @@ function Assert-Sec215ActionInputGuard {
         focusedAutomationId = if ($focused) { [string]$focused.automationId } else { $null }
         focusedName = if ($focused) { [string]$focused.name } else { $null }
         focusedPid = if ($focused) { [int]$focused.processId } else { $null }
+        expectedProcessStartTimeUtc = if ($script:Sec215ActionExpectedIdentity) { [string]$script:Sec215ActionExpectedIdentity.processStartTimeUtc } else { $null }
+        expectedExecutablePath = if ($script:Sec215ActionExpectedIdentity) { [string]$script:Sec215ActionExpectedIdentity.executablePath } else { $null }
+        identityOk = $identityOk
+        hitTest = $HitTest
+        hitTestOk = $hitTestOk
         reasons = @($reasons.ToArray())
     }
     $script:Sec215ActionInputEvidence.Add($record)
@@ -562,7 +694,13 @@ function Send-Sec215ActionKeySequence {
     function Send-GuardedKeyEvent([int]$VirtualKey, [bool]$KeyUp, [string]$KeyStage, [bool]$CheckFocus = $true) {
         $focusId = if ($CheckFocus) { $ExpectedFocusAutomationId } else { '' }
         $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -ExpectedFocusAutomationId $focusId -Stage $KeyStage
-        return ([Sec215ActionNative]::SendVirtualKey([uint16]$VirtualKey, $KeyUp) -eq 1)
+        if (-not $KeyUp) { Register-Sec215ActionPressedKey $VirtualKey $KeyStage }
+        Add-Sec215ActionSendCount
+        $sent = [Sec215ActionNative]::SendVirtualKey([uint16]$VirtualKey, $KeyUp)
+        $ok = ($sent -eq 1)
+        if ($KeyUp -and $ok) { [void](Unregister-Sec215ActionPressedKey $VirtualKey) }
+        if ((-not $KeyUp) -and (-not $ok)) { [void](Unregister-Sec215ActionPressedKey $VirtualKey) }
+        return $ok
     }
     function Add-ReleaseBypassEvidence([int]$VirtualKey, [string]$KeyStage) {
         $foreground = Get-Sec215ActionForegroundInfo
@@ -582,7 +720,21 @@ function Send-Sec215ActionKeySequence {
             return
         } catch {
             Add-ReleaseBypassEvidence $VirtualKey $KeyStage
-            try { [void][Sec215ActionNative]::SendVirtualKey([uint16]$VirtualKey, $true) } catch {}
+            Add-Sec215ActionSendCount
+            $sent = [Sec215ActionNative]::SendVirtualKey([uint16]$VirtualKey, $true)
+            if ($sent -eq 1) {
+                [void](Unregister-Sec215ActionPressedKey $VirtualKey)
+            } else {
+                $foreground = Get-Sec215ActionForegroundInfo
+                $script:Sec215ActionInputEvidence.Add([ordered]@{
+                    schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($KeyStage + '.release-failed'); ok = $false
+                    mode = 'safety-release'; expectedWindowHwnd = [int64]0; expectedWindowPid = 0; expectedProcessId = 0
+                    expectedFocusAutomationId = ''; foregroundHwnd = [int64]$foreground.hwnd; foregroundPid = [int]$foreground.processId
+                    foregroundTitle = [string]$foreground.title; focusedAutomationId = $null; focusedName = $null; focusedPid = $null
+                    hitTest = $null; hitTestOk = $false
+                    reasons = @('direct key-up failed; key remains registered')
+                })
+            }
         }
     }
     function Send-KeyWithRelease([int]$VirtualKey, [string]$KeyStage, [bool]$CheckFocusDown = $true) {
@@ -632,11 +784,34 @@ function Send-Sec215ActionText {
     $index = 0
     foreach ($character in $Text.ToCharArray()) {
         $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -ExpectedFocusAutomationId $ExpectedFocusAutomationId -Stage ($Stage + '.char' + $index)
+        Add-Sec215ActionSendCount
         $sent = [Sec215ActionNative]::SendUnicodeText([string]$character)
         if ($sent -ne 2) { return $false }
         $index++
     }
     return $true
+}
+
+function Send-SafetyMouseUp {
+    param([int]$X, [int]$Y, [bool]$Right, [string]$Stage, $Window, [int]$ExpectedProcessId = 0)
+    try {
+        $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.release')
+        Add-Sec215ActionSendCount
+        return ([Sec215ActionNative]::MouseButtonAt($X, $Y, $Right, $true) -eq 1)
+    } catch {
+        Add-Sec215ActionSendCount
+        $sent = [Sec215ActionNative]::MouseButtonAt($X, $Y, $Right, $true)
+        $foreground = Get-Sec215ActionForegroundInfo
+        $script:Sec215ActionInputEvidence.Add([ordered]@{
+            schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($Stage + '.release-bypass'); ok = ($sent -eq 1)
+            mode = 'safety-release'; expectedWindowHwnd = [int64]0; expectedWindowPid = 0; expectedProcessId = 0
+            expectedFocusAutomationId = ''; foregroundHwnd = [int64]$foreground.hwnd; foregroundPid = [int]$foreground.processId
+            foregroundTitle = [string]$foreground.title; focusedAutomationId = $null; focusedName = $null; focusedPid = $null
+            hitTest = $null; hitTestOk = $false
+            reasons = @(if ($sent -eq 1) { 'mouse release guard unavailable; direct mouse-up sent' } else { 'direct mouse-up failed' })
+        })
+        return ($sent -eq 1)
+    }
 }
 
 function Click-Sec215ActionElement {
@@ -656,11 +831,23 @@ function Click-Sec215ActionElement {
     if ($rect.Width -le 0 -or $rect.Height -le 0) { return $false }
     $x = [int]($rect.X + ($rect.Width / 2))
     $y = [int]($rect.Y + ($rect.Height / 2))
-    $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.down')
-    $down = [Sec215ActionNative]::MouseButtonAt($x, $y, ($Button -eq 'right'), $false)
-    $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.up')
-    $up = [Sec215ActionNative]::MouseButtonAt($x, $y, ($Button -eq 'right'), $true)
-    return ($down -eq 1 -and $up -eq 1)
+    $hit = Get-Sec215ActionHitTest $x $y
+    $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.down') -HitTest $hit -RequireHitTest $true
+    $downSent = $false
+    $upSent = $false
+    try {
+        Add-Sec215ActionSendCount
+        $downSent = ([Sec215ActionNative]::MouseButtonAt($x, $y, ($Button -eq 'right'), $false) -eq 1)
+        $hitUp = Get-Sec215ActionHitTest $x $y
+        $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.up') -HitTest $hitUp -RequireHitTest $false
+        Add-Sec215ActionSendCount
+        $upSent = ([Sec215ActionNative]::MouseButtonAt($x, $y, ($Button -eq 'right'), $true) -eq 1)
+    } finally {
+        if ($downSent -and -not $upSent) {
+            $upSent = Send-SafetyMouseUp $x $y ($Button -eq 'right') $Stage $owner $ExpectedProcessId
+        }
+    }
+    return ($downSent -and $upSent)
 }
 
 function Test-Sec215ActionMenuItemInPopup {
@@ -688,11 +875,23 @@ function Click-Sec215ActionPoint {
     if ($null -ne $Window) {
         if (-not (Focus-Sec215ActionWindow $Window)) { throw 'focus failed before point click' }
     }
-    $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.down')
-    $down = [Sec215ActionNative]::MouseButtonAt($X, $Y, $false, $false)
-    $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.up')
-    $up = [Sec215ActionNative]::MouseButtonAt($X, $Y, $false, $true)
-    return ($down -eq 1 -and $up -eq 1)
+    $hit = Get-Sec215ActionHitTest $X $Y
+    $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.down') -HitTest $hit -RequireHitTest $true
+    $downSent = $false
+    $upSent = $false
+    try {
+        Add-Sec215ActionSendCount
+        $downSent = ([Sec215ActionNative]::MouseButtonAt($X, $Y, $false, $false) -eq 1)
+        $hitUp = Get-Sec215ActionHitTest $X $Y
+        $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.up') -HitTest $hitUp -RequireHitTest $false
+        Add-Sec215ActionSendCount
+        $upSent = ([Sec215ActionNative]::MouseButtonAt($X, $Y, $false, $true) -eq 1)
+    } finally {
+        if ($downSent -and -not $upSent) {
+            $upSent = Send-SafetyMouseUp $X $Y $false $Stage $Window $ExpectedProcessId
+        }
+    }
+    return ($downSent -and $upSent)
 }
 
 function Get-Sec215ActionMenuItems {

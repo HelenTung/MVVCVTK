@@ -41,14 +41,15 @@ function New-FinalResponse([string]$Path) {
 function New-CleanupResult([string]$Path) {
     Write-Json $Path ([ordered]@{ at=[DateTime]::UtcNow.ToString('o'); workerTerminated=$true; workerJobTerminated=$true; queryChildResidual=$false; queryChildPids=@(); error=$null })
 }
-function New-Ledger([string]$Path, [int]$SuccessCount) {
+function New-Ledger([string]$Path, [int]$SuccessCount, [switch]$ForceComplete) {
     $entries = @()
     for ($i = 1; $i -le 27; $i++) {
-        $entries += [ordered]@{ intentId = ('I{0:D4}' -f $i); success = ($i -le $SuccessCount); stopRequired = $false; durationMs = 1; resultPath = 'x'; resultSha256 = $null; callerExitCode = 0; callerTimedOut = $false; error = if ($i -le $SuccessCount) { '' } else { 'synthetic failure' } }
+        $entries += [ordered]@{ intentId = ('I{0:D4}' -f $i); success = ($i -le $SuccessCount); stopRequired = $false; durationMs = 1; resultPath = ('result-{0:D2}.json' -f $i); resultSha256 = ('A' * 64); callerExitCode = 0; callerTimedOut = $false; error = if ($i -le $SuccessCount) { '' } else { 'synthetic failure' } }
     }
+    $complete = if ($ForceComplete) { $true } else { ($SuccessCount -eq 27) }
     Write-Json $Path ([ordered]@{
         schemaVersion = 1; round = 'synthetic'; at = [DateTime]::UtcNow.ToString('o'); total = 27
-        successCount = $SuccessCount; failedCount = (27 - $SuccessCount); actionsComplete = ($SuccessCount -eq 27)
+        successCount = $SuccessCount; failedCount = (27 - $SuccessCount); actionsComplete = $complete
         timelinePath = 'x'; timelineSha256 = $null; entries = $entries
     })
 }
@@ -85,6 +86,27 @@ try {
     $stateFail = Read-Json (Join-Path $roundFail 'FINAL_EVENT_STATE.json')
     Add-Check 'finalize_26.nc' ($null -ne $stateFail -and $stateFail.actionsComplete -eq $false -and $stateFail.businessRoundValid -eq $false -and $stateFail.acceptanceValid -eq $false -and $stateFail.completionStatus -eq 'NC') $(if ($stateFail) { 'status=' + $stateFail.completionStatus } else { 'no state' })
 
+    # 2b. 26/1 ledger that falsely claims actionsComplete=true must still be NC.
+    $roundFake = Join-Path $EvidenceDir 'finalize-fake-complete'; New-Item -ItemType Directory -Force -Path $roundFake | Out-Null
+    $responseFake = Join-Path $roundFake 'final-response.json'; New-FinalResponse $responseFake
+    $cleanupFake = Join-Path $roundFake 'cleanup.json'; New-CleanupResult $cleanupFake
+    $ledgerFake = Join-Path $roundFake 'ledger.json'; New-Ledger $ledgerFake 26 -ForceComplete
+    & $pwsh -NoProfile -File $finalize -FinalResponsePath $responseFake -OutDir $roundFake -CleanupResultPath $cleanupFake -ActionLedgerPath $ledgerFake -AttributionValid 1 -QueueDumpCutoff ([DateTime]::UtcNow.ToString('o')) *> (Join-Path $roundFake 'finalize.log')
+    $stateFake = Read-Json (Join-Path $roundFake 'FINAL_EVENT_STATE.json')
+    Add-Check 'finalize_26_fake_complete.nc' ($null -ne $stateFake -and $stateFake.actionsComplete -eq $false -and $stateFake.businessRoundValid -eq $false -and $stateFake.acceptanceValid -eq $false -and $stateFake.completionStatus -eq 'NC' -and -not [string]::IsNullOrWhiteSpace([string]$stateFake.ledgerError)) $(if ($stateFake) { 'error=' + [string]$stateFake.ledgerError } else { 'no state' })
+
+    # 2c. AttributionValid=false/0/invalid must parse to false and block acceptance.
+    foreach ($attributionValue in @('false', '0', 'invalid')) {
+        $roundAttr = Join-Path $EvidenceDir ('finalize-attribution-' + $attributionValue)
+        New-Item -ItemType Directory -Force -Path $roundAttr | Out-Null
+        $responseAttr = Join-Path $roundAttr 'final-response.json'; New-FinalResponse $responseAttr
+        $cleanupAttr = Join-Path $roundAttr 'cleanup.json'; New-CleanupResult $cleanupAttr
+        $ledgerAttr = Join-Path $roundAttr 'ledger.json'; New-Ledger $ledgerAttr 27
+        & $pwsh -NoProfile -File $finalize -FinalResponsePath $responseAttr -OutDir $roundAttr -CleanupResultPath $cleanupAttr -ActionLedgerPath $ledgerAttr -AttributionValid $attributionValue -QueueDumpCutoff ([DateTime]::UtcNow.ToString('o')) *> (Join-Path $roundAttr 'finalize.log')
+        $stateAttr = Read-Json (Join-Path $roundAttr 'FINAL_EVENT_STATE.json')
+        Add-Check ('attribution.' + $attributionValue + '.false_nc') ($null -ne $stateAttr -and $stateAttr.attributionValid -eq $false -and $stateAttr.businessRoundValid -eq $false -and $stateAttr.acceptanceValid -eq $false -and $stateAttr.completionStatus -eq 'NC') $(if ($stateAttr) { 'attribution=' + [string]$stateAttr.attributionValid } else { 'no state' })
+    }
+
     # 3. Controller -SkipActions lifecycle: real session + stub query, 0/27 ledger, NC.
     $roundSkip = Join-Path $EvidenceDir 'round-skip'; New-Item -ItemType Directory -Force -Path $roundSkip | Out-Null
     & $pwsh -NoProfile -File $controller -RoundPath $roundSkip -SkipActions -QueryScriptPath $stubQuery -ConfigPath $config -FinalQueryWaitMs 15000 -WorkerStopGraceMs 5000 -LastGoodApplication 0 -LastGoodSystem 0 *> (Join-Path $roundSkip 'controller.log')
@@ -103,6 +125,33 @@ try {
     Start-Sleep -Milliseconds 500
     $orphans = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($roundSkip, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match 'event-worker\.ps1|Start-Sec215WorkerSession\.ps1|query-increment\.ps1|Stub-Query\.ps1' })
     Add-Check 'controller_skip.no_orphans' ($orphans.Count -eq 0) ('orphans=' + $orphans.Count)
+
+    # 3b. SkipActions must not borrow 27 old success result files.
+    $roundOld = Join-Path $EvidenceDir 'round-skip-old-results'; New-Item -ItemType Directory -Force -Path $roundOld | Out-Null
+    $oldResultsDir = Join-Path $roundOld 'action-results'; New-Item -ItemType Directory -Force -Path $oldResultsDir | Out-Null
+    for ($i = 1; $i -le 27; $i++) {
+        Write-Json (Join-Path $oldResultsDir ('I{0:D4}.json' -f $i)) ([ordered]@{
+            schemaVersion = 1; intentId = ('I{0:D4}' -f $i); startedAt = [DateTime]::UtcNow.ToString('o'); completedAt = [DateTime]::UtcNow.ToString('o'); success = $true; stopRequired = $false; inputSent = $true; operation = 'old'; error = $null
+        })
+    }
+    & $pwsh -NoProfile -File $controller -RoundPath $roundOld -SkipActions -QueryScriptPath $stubQuery -ConfigPath $config -FinalQueryWaitMs 15000 -WorkerStopGraceMs 5000 -LastGoodApplication 0 -LastGoodSystem 0 *> (Join-Path $roundOld 'controller.log')
+    $rcOld = $LASTEXITCODE
+    $ledgerOld = Read-Json (Join-Path $roundOld 'ACTION_LEDGER.json')
+    Add-Check 'controller_skip_old_results.not_borrowed' ($rcOld -eq 2 -and $null -ne $ledgerOld -and $ledgerOld.total -eq 27 -and $ledgerOld.successCount -eq 0 -and $ledgerOld.actionsComplete -eq $false) $(if ($ledgerOld) { 'success=' + $ledgerOld.successCount } else { 'no ledger' })
+
+    # 3c. Controller fault after session start must still stop/cleanup via finally.
+    $roundFault = Join-Path $EvidenceDir 'round-fault-finally'; New-Item -ItemType Directory -Force -Path $roundFault | Out-Null
+    & $pwsh -NoProfile -File $controller -RoundPath $roundFault -SkipActions -TestFaultAfterSession -QueryScriptPath $stubQuery -ConfigPath $config -FinalQueryWaitMs 15000 -WorkerStopGraceMs 5000 -LastGoodApplication 0 -LastGoodSystem 0 *> (Join-Path $roundFault 'controller.log')
+    $rcFault = $LASTEXITCODE
+    $acceptFault = Read-Json (Join-Path $roundFault 'ROUND_ACCEPTANCE.json')
+    Add-Check 'controller_fault.finally_cleanup' ($rcFault -eq 2 -and $null -ne $acceptFault -and [string]$acceptFault.error -match 'test fault after session start' -and $acceptFault.sessionExited -eq $true -and $null -ne $acceptFault.cleanup -and $acceptFault.cleanup.workerTerminated -eq $true -and $acceptFault.cleanup.workerJobTerminated -eq $true -and $acceptFault.cleanup.queryChildResidual -eq $false) $(if ($acceptFault) { 'error=' + [string]$acceptFault.error } else { 'no acceptance' })
+
+    # 3d. Session ready timeout must kill + record cleanup/residual, no orphan.
+    $probe = Join-Path $PSScriptRoot 'Stub-SessionTimeoutProbe.ps1'
+    $timeoutEvidence = Join-Path $EvidenceDir 'session-timeout-probe'
+    $timeoutProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $probe, '-EvidenceDir', $timeoutEvidence) -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput (Join-Path $EvidenceDir 'session-timeout.stdout.log') -RedirectStandardError (Join-Path $EvidenceDir 'session-timeout.stderr.log')
+    $timeoutNegative = Read-Json (Join-Path $timeoutEvidence 'SESSION_TIMEOUT_NEGATIVE.json')
+    Add-Check 'session_timeout.kill_cleanup_checked' ($timeoutProcess.ExitCode -eq 0 -and $null -ne $timeoutNegative -and $timeoutNegative.pass -eq $true -and $null -ne $timeoutNegative.timeout -and $timeoutNegative.timeout.exited -eq $true -and $timeoutNegative.orphanCount -eq 0) $(if ($timeoutNegative) { 'orphans=' + $timeoutNegative.orphanCount } else { 'no probe result' })
 } catch {
     Add-Check 'test_harness' $false $_.Exception.Message
 } finally {

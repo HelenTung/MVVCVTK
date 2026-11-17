@@ -100,7 +100,7 @@ function Invoke-Sec215ActionFallback {
 $startedAt = Get-Sec215UtcNow
 $stopwatch = [Diagnostics.Stopwatch]::StartNew()
 $statusBefore = Read-Sec215ActionEventStatus -RoundPath $RoundPath
-Reset-Sec215ActionInputEvidence
+Reset-Sec215ActionInputState
 $trace = @{}
 $selectorUsed = $null
 $fallbackUsed = $null
@@ -117,6 +117,7 @@ $window = $null
 try {
     $window = Get-Sec215ActionTopWindow -ProcessId $QtPid -ProcessName $QtProcessName -TitleContains $QtWindowTitleContains
     if ($null -eq $window) { throw 'window not found' }
+    $null = Set-Sec215ActionExpectedProcessIdentity -ProcessId ([int]$window.Current.ProcessId)
     $readback.window = Get-Sec215ActionElementSnapshot $window
 
     $conditionNodes = New-Object System.Collections.Generic.List[object]
@@ -337,6 +338,8 @@ $stopReasons = New-Object System.Collections.Generic.List[string]
 if ($errorText -match '^(focus failed|input guard failed|real-key|right click failed)') {
     $stopReasons.Add('input guard/focus failure')
 }
+$unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
+if ($unreleasedKeyCount -gt 0) { $stopReasons.Add('unreleased keys') }
 $newEventDuringAction = ($statusBefore.available -and $statusAfter.available -and
     $null -ne $statusBefore.newEventsTotal -and $null -ne $statusAfter.newEventsTotal -and
     [int64]$statusAfter.newEventsTotal -gt [int64]$statusBefore.newEventsTotal)
@@ -353,6 +356,9 @@ if ($stopReasons.Count -gt 0) {
         intentId = $IntentId
         actionError = $errorText
         inputEvidence = @(Get-Sec215ActionInputEvidence)
+        sendCount = Get-Sec215ActionSendCount
+        pressedKeys = @(Get-Sec215ActionPressedKeys)
+        unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
         newEventsBefore = if ($statusBefore.available) { $statusBefore.newEventsTotal } else { $null }
         newEventsAfter = if ($statusAfter.available) { $statusAfter.newEventsTotal } else { $null }
     })
@@ -381,6 +387,9 @@ $result = [ordered]@{
     selectorTrace = @($trace.Keys | ForEach-Object { [string]$_ + '=' + [string]$trace[$_] })
     fallbackUsed = $fallbackUsed
     inputEvidence = @(Get-Sec215ActionInputEvidence)
+    sendCount = Get-Sec215ActionSendCount
+    pressedKeys = @(Get-Sec215ActionPressedKeys)
+    unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
     foregroundAfter = Get-Sec215ActionForegroundInfo
     focusedAfter = Get-Sec215ActionFocusedElement
     readback = $readback
