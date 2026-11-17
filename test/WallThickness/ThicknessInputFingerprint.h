@@ -201,6 +201,9 @@ inline std::string TypeName(ImageValueType type)
 //   MVVCVTK_WALL_EXPECT_DIMS=i,j,k                冻结几何期望（256,256,256）
 //   MVVCVTK_WALL_EXPECT_SPACING=x,y,z             冻结几何期望（0.035,0.035,0.035）
 //   MVVCVTK_WALL_EXPECT_EXTENT=x0,x1,y0,y1,z0,z1  冻结几何期望（0,255,...）
+//   MVVCVTK_WALL_EXPECT_ORIGIN=x,y,z              冻结几何 origin（按 r3 case 清单）
+//   MVVCVTK_WALL_EXPECT_DIRECTION=d0..d8（9 个 double）冻结几何 direction
+//   MVVCVTK_WALL_EXPECT_FRAME=LPS|RAS|...         冻结几何 coordinateFrame
 inline std::string ReadEnv(const char *name)
 {
 #ifdef _MSC_VER
@@ -249,6 +252,19 @@ inline bool ParseSix(const std::string &text, std::array<std::int32_t, 6> &out)
     stream >> std::ws;
     return stream.eof();
 }
+inline bool ParseNineF64(const std::string &text, std::array<double, 9> &out)
+{
+    if (text.empty()) return false;
+    std::istringstream stream(text);
+    char commas[8]{};
+    if (!(stream >> out[0])) return false;
+    for (int i = 1; i < 9; ++i)
+        if (!(stream >> commas[i - 1] >> out[i])) return false;
+    for (const char c : commas)
+        if (c != ',') return false;
+    stream >> std::ws;
+    return stream.eof();
+}
 
 // r3 冻结值：父体 IJK core inclusive (361,99,96)-(424,162,159)；
 // 父 ROI (265,3,0)-(520,258,255)；等价 ROI 局部连续索引 [96,159]^3。
@@ -270,6 +286,9 @@ struct GeometryExpectation final
     std::array<std::int32_t, 3> dimensions{};
     std::array<double, 3> spacing{};
     std::array<std::int32_t, 6> extent{};
+    std::array<double, 3> origin{};
+    std::array<double, 9> direction{};
+    std::string coordinateFrame;
     std::string parseError;
 };
 struct Options final
@@ -311,11 +330,6 @@ inline Options LoadOptions()
             options.core.parentMax = hi;
             options.core.roiMin = roiLo;
             options.core.roiMax = roiHi;
-            for (int a = 0; a < 3; ++a)
-            {
-                options.core.localMin[a] = lo[a] - roiLo[a];
-                options.core.localMax[a] = hi[a] - roiLo[a];
-            }
         }
     }
     else if (domain == "RoiLocalIJK")
@@ -338,25 +352,82 @@ inline Options LoadOptions()
     }
     if (options.core.hasCore)
     {
-        bool ordered = true;
-        for (int a = 0; a < 3; ++a)
-            ordered = ordered && options.core.localMin[a] <= options.core.localMax[a];
-        options.core.frozenR3 = ordered;
-        for (int a = 0; a < 3 && options.core.frozenR3; ++a)
-            options.core.frozenR3 =
-                options.core.localMin[a] == 96 && options.core.localMax[a] == 159;
-        if (!options.core.frozenR3 && options.core.parseError.empty())
-            options.core.parseError = "core does not match frozen r3 ROI-local [96,159]^3";
+        auto &core = options.core;
+        const auto ordered = [](const std::array<std::int32_t, 3> &lo,
+                                const std::array<std::int32_t, 3> &hi) {
+            for (int a = 0; a < 3; ++a)
+                if (lo[a] > hi[a]) return false;
+            return true;
+        };
+        const auto frozenParent = core.parentMin == std::array<std::int32_t, 3>{361, 99, 96} &&
+            core.parentMax == std::array<std::int32_t, 3>{424, 162, 159};
+        const auto frozenRoi = core.roiMin == std::array<std::int32_t, 3>{265, 3, 0} &&
+            core.roiMax == std::array<std::int32_t, 3>{520, 258, 255};
+        if (core.domain == CoreDomain::ParentIJK)
+        {
+            bool contained = ordered(core.parentMin, core.parentMax) &&
+                ordered(core.roiMin, core.roiMax);
+            for (int a = 0; a < 3 && contained; ++a)
+                contained = core.parentMin[a] >= core.roiMin[a] &&
+                    core.parentMax[a] <= core.roiMax[a];
+            if (!contained)
+            {
+                core.parseError = "core/ROI ordered or core not contained in ROI";
+            }
+            else
+            {
+                for (int a = 0; a < 3; ++a)
+                {
+                    const std::int64_t lo =
+                        std::int64_t(core.parentMin[a]) - std::int64_t(core.roiMin[a]);
+                    const std::int64_t hi =
+                        std::int64_t(core.parentMax[a]) - std::int64_t(core.roiMin[a]);
+                    if (lo < std::int64_t(std::numeric_limits<std::int32_t>::min()) ||
+                        lo > std::int64_t(std::numeric_limits<std::int32_t>::max()) ||
+                        hi < std::int64_t(std::numeric_limits<std::int32_t>::min()) ||
+                        hi > std::int64_t(std::numeric_limits<std::int32_t>::max()))
+                    {
+                        core.parseError = "parent-to-local subtraction out of int32 range";
+                        break;
+                    }
+                    core.localMin[a] = std::int32_t(lo);
+                    core.localMax[a] = std::int32_t(hi);
+                }
+                const auto frozenLocal = core.localMin == std::array<std::int32_t, 3>{96, 96, 96} &&
+                    core.localMax == std::array<std::int32_t, 3>{159, 159, 159};
+                core.frozenR3 = core.parseError.empty() && frozenParent && frozenRoi && frozenLocal;
+                if (!core.frozenR3 && core.parseError.empty())
+                    core.parseError =
+                        "core/ROI does not match frozen r3 parent (361,99,96)-(424,162,159) / "
+                        "ROI (265,3,0)-(520,258,255) -> local [96,159]^3";
+            }
+        }
+        else
+        {
+            const auto frozenLocal = core.localMin == std::array<std::int32_t, 3>{96, 96, 96} &&
+                core.localMax == std::array<std::int32_t, 3>{159, 159, 159};
+            core.frozenR3 = ordered(core.localMin, core.localMax) && frozenLocal;
+            if (!core.frozenR3)
+                core.parseError = "core does not match frozen r3 ROI-local [96,159]^3";
+        }
     }
 
     const std::string dimsText = ReadEnv("MVVCVTK_WALL_EXPECT_DIMS");
     const std::string spacingText = ReadEnv("MVVCVTK_WALL_EXPECT_SPACING");
     const std::string extentText = ReadEnv("MVVCVTK_WALL_EXPECT_EXTENT");
-    if (!dimsText.empty() || !spacingText.empty() || !extentText.empty())
+    const std::string originText = ReadEnv("MVVCVTK_WALL_EXPECT_ORIGIN");
+    const std::string directionText = ReadEnv("MVVCVTK_WALL_EXPECT_DIRECTION");
+    options.geometry.coordinateFrame = ReadEnv("MVVCVTK_WALL_EXPECT_FRAME");
+    if (!dimsText.empty() || !spacingText.empty() || !extentText.empty() ||
+        !originText.empty() || !directionText.empty() ||
+        !options.geometry.coordinateFrame.empty())
     {
         if (!ParseTriple(dimsText, options.geometry.dimensions) ||
             !ParseTripleF64(spacingText, options.geometry.spacing) ||
-            !ParseSix(extentText, options.geometry.extent))
+            !ParseSix(extentText, options.geometry.extent) ||
+            !ParseTripleF64(originText, options.geometry.origin) ||
+            !ParseNineF64(directionText, options.geometry.direction) ||
+            options.geometry.coordinateFrame.empty())
             options.geometry.parseError = "malformed geometry expectation";
         else
             options.geometry.hasExpectation = true;
@@ -365,7 +436,7 @@ inline Options LoadOptions()
 }
 inline bool Enabled() { return !LoadOptions().outputPrefix.empty(); }
 
-// 冻结几何逐项比较（dimensions/spacing/extent；这是 r3 输入身份校验）。
+// 冻结几何逐项比较（dimensions/spacing/extent/origin/direction/frame；r3 输入身份校验）。
 inline bool GeometryMatches(const GridGeometry3D &g, const GeometryExpectation &expected)
 {
     if (!expected.hasExpectation || !expected.parseError.empty()) return false;
@@ -376,7 +447,11 @@ inline bool GeometryMatches(const GridGeometry3D &g, const GeometryExpectation &
     }
     for (int a = 0; a < 6; ++a)
         if (g.extent[a] != expected.extent[a]) return false;
-    return true;
+    for (int a = 0; a < 3; ++a)
+        if (!(g.origin[a] == expected.origin[a])) return false;
+    for (int a = 0; a < 9; ++a)
+        if (!(g.direction[a] == expected.direction[a])) return false;
+    return g.coordinateFrame == expected.coordinateFrame;
 }
 
 // 模型坐标：p[a]=origin[a]+Σ_k direction[a*3+k]*spacing[k]*index[k]（k 固定 0..2，不减 extent）。
@@ -875,7 +950,31 @@ inline bool ExportResultObservation(const QueryFn &query, const ThicknessSnapsho
          << ",\"extent\":[" << geometry.extent[0] << "," << geometry.extent[1] << ","
          << geometry.extent[2] << "," << geometry.extent[3] << ","
          << geometry.extent[4] << "," << geometry.extent[5] << "]"
-         << ",\"coordinateFrame\":\"" << JsonEscape(geometry.coordinateFrame) << "\"}"
+         << ",\"origin\":[" << geometry.origin[0] << "," << geometry.origin[1]
+         << "," << geometry.origin[2] << "]"
+         << ",\"direction\":[";
+    for (int a = 0; a < 9; ++a) { if (a) json << ","; json << geometry.direction[a]; }
+    json << "]"
+         << ",\"coordinateFrame\":\"" << JsonEscape(geometry.coordinateFrame) << "\""
+         << ",\"expected\":{\"present\":" << (options.geometry.hasExpectation ? 1 : 0)
+         << ",\"origin\":[";
+    if (options.geometry.hasExpectation)
+    {
+        json << options.geometry.origin[0] << "," << options.geometry.origin[1]
+             << "," << options.geometry.origin[2] << "],\"direction\":[";
+        for (int a = 0; a < 9; ++a)
+        {
+            if (a) json << ",";
+            json << options.geometry.direction[a];
+        }
+        json << "],\"coordinateFrame\":\""
+             << JsonEscape(options.geometry.coordinateFrame) << "\"}";
+    }
+    else
+    {
+        json << "],\"direction\":[],\"coordinateFrame\":\"\"}";
+    }
+    json << "}"
          << ",\"totalNodes\":" << out.totalNodes
          << ",\"nodeCount\":" << out.nodeCount
          << ",\"sampleCount\":" << out.sampleCount
