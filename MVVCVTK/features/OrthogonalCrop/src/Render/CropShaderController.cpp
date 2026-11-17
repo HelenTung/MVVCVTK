@@ -1,7 +1,7 @@
 #include "Render/CropShaderController.h"
 
 #include "Algorithms/CropAlgorithm.h"
-#include "Render/Internal/RenderInternal::EffectStateInternal.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
@@ -826,6 +826,7 @@ CropNodeId CropShaderController::GetRenderedNode() const{return m_impl->GetRende
 bool CropShaderController::StartRender(vtkRenderer* renderer,bool isCurrent) { return m_impl->StartRender(renderer,isCurrent); }
 bool CropShaderController::StopRender() { return m_impl->StopRender(); }
 
+namespace {
 class CropEffectBinding final
     : public RenderEffectBinding
     , public RenderInternal::EffectStateProvider {
