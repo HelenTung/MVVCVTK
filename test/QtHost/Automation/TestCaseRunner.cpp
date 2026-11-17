@@ -936,8 +936,9 @@ void CheckUiAndRecords(TestWindow& window)
     records.SetRendered("slice-left-right", "loaded:1", 50);
     const auto measured = records.GetRecord(loaded)["firstRenderedViews"].toObject();
     Check(measured.size() == 3 && measured["primary-3d"].toObject()["dataRevision"] == "loaded:1"
-        && measured["primary-3d"].toObject()["renderCallMs"] == .02
-        && measured["slice-top-down"].toObject()["renderCallMs"] == .03,
+        && measured["primary-3d"].toObject()["renderMeasurementScope"] == "frame"
+        && measured["primary-3d"].toObject()["frameRenderCallMs"] == .02
+        && measured["slice-top-down"].toObject()["frameRenderCallMs"] == .03,
         "first rendering survives completion order and ignores later unrelated revisions");
     Check(records.GetMeasurements()["load"].toObject()["operationId"] == QString::number(loaded),
         "rejected duplicate load does not hide measurements for the loaded input");
@@ -3610,7 +3611,8 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 for (const auto* viewId : {"primary-3d", "slice-top-down", "slice-front-back", "slice-left-right"}) {
                     const auto measured = rendered[viewId].toObject();
                     Check(measured["dataRevision"] == revision && measured["requestToRenderReturnMs"].toString().toLongLong() >= 0
-                        && measured["renderCallMs"].isDouble(), "first render measurements use the exact view and loaded revision");
+                        && measured["renderMeasurementScope"] == "frame"
+                        && measured["frameRenderCallMs"].isDouble(), "first render measurements use the exact view and loaded revision");
                 }
             }
         }

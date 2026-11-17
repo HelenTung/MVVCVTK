@@ -124,7 +124,7 @@ QJsonObject TestRecordWriter::GetRecords() const
         {"buildConfig", MANUAL_BUILD_CONFIG}, {"sourceFingerprint", MANUAL_SOURCE_FINGERPRINT}, {"records", values},
         {"performance", GetTimingsLocked()}, {"measurements", GetMeasurementsLocked()}};
 }
-void TestRecordWriter::SetRendered(const QString& viewId, const QString& dataRevision, qint64 durationUs)
+void TestRecordWriter::SetRendered(const QString& viewId, const QString& dataRevision, qint64 frameDurationUs)
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
     for (auto it = m_entries.rbegin(); it != m_entries.rend(); ++it) {
@@ -137,7 +137,9 @@ void TestRecordWriter::SetRendered(const QString& viewId, const QString& dataRev
         const auto previous = it->rendered[viewId].toObject();
         if (previous["dataRevision"] != dataRevision)
             it->rendered[viewId] = QJsonObject{{"dataRevision", dataRevision},
-                {"requestToRenderReturnMs", QString::number(it->clock.elapsed())}, {"renderCallMs", durationUs / 1000.0}};
+                {"requestToRenderReturnMs", QString::number(it->clock.elapsed())},
+                {"renderMeasurementScope", "frame"},
+                {"frameRenderCallMs", frameDurationUs / 1000.0}};
         BindLoadRenders(*it);
         return;
     }

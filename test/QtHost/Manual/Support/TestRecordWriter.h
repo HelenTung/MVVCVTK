@@ -33,7 +33,9 @@ public:
     QJsonObject GetRecord(std::uint64_t id) const;
     QJsonObject GetRecords() const;
     QJsonObject GetMeasurements() const;
-    void SetRendered(const QString& viewId, const QString& dataRevision, qint64 durationUs);
+    // frameDurationUs is the whole-frame render call wall time; it is not a
+    // per-view measurement and must not be summed across views.
+    void SetRendered(const QString& viewId, const QString& dataRevision, qint64 frameDurationUs);
     void AddTiming(const QString& name, qint64 nanoseconds);
     QJsonObject GetTimings() const;
     void StartTiming()

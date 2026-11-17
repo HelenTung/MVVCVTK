@@ -15825,6 +15825,8 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     runtime.pump.onViewRendered = [this, &runtime](const HostViewRenderResult& rendered) {
         const auto session = runtime.runtime.GetSession();
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
+        // Whole-frame wall time; not a per-view measurement and never summed
+        // across the views reported by the same frame.
         if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), runtime.pump.GetLastRenderDurationUs());
     };
     runtime.pump.onRendered = [this, &runtime] {
