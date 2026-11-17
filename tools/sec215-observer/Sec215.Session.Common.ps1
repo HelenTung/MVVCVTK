@@ -198,16 +198,36 @@ function Get-Sec215ActionLedger {
         } else {
             $callerOk = $true
         }
-        $resultWindowOk = $false
-        if ($null -ne $result -and $null -ne $runStart) {
+        $callerStart = $null
+        $callerEnd = $null
+        if ($null -ne $caller) {
+            try {
+                $callerStart = [datetimeoffset]$caller.startedAt
+                $callerEnd = [datetimeoffset]$caller.completedAt
+            } catch {
+                $callerStart = $null
+                $callerEnd = $null
+            }
+        }
+        $resultIntentMatches = ($null -ne $result -and [string]$result.intentId -eq $intent)
+        $resultShaMatches = ($null -ne $caller -and -not [string]::IsNullOrWhiteSpace([string]$caller.resultSha256) -and [string]$caller.resultSha256 -eq [string]$resultSha)
+        $resultInsideCallerWindow = $false
+        if ($null -ne $result -and $null -ne $callerStart -and $null -ne $callerEnd) {
             try {
                 $resultStarted = [datetimeoffset]$result.startedAt
                 $resultCompleted = [datetimeoffset]$result.completedAt
-                $resultWindowOk = ($resultStarted -ge $runStart.AddSeconds(-2) -and $resultCompleted -ge $resultStarted)
-            } catch { $resultWindowOk = $false }
+                $resultInsideCallerWindow = ($resultStarted -ge $callerStart.AddSeconds(-2) -and $resultCompleted -le $callerEnd.AddSeconds(2) -and $resultCompleted -ge $resultStarted)
+            } catch { $resultInsideCallerWindow = $false }
         }
-        $success = ($callerOk -and $null -ne $result -and $result.success -eq $true -and $resultWindowOk)
+        $success = ($callerOk -and $null -ne $result -and $result.success -eq $true -and $resultIntentMatches -and $resultShaMatches -and $resultInsideCallerWindow)
         if ($success) { $successCount++ }
+        $entryError = $null
+        if ($callerError) { $entryError = $callerError }
+        elseif (-not $resultIntentMatches) { $entryError = 'result intentId mismatch' }
+        elseif (-not $resultShaMatches) { $entryError = 'result SHA mismatch with caller record' }
+        elseif (-not $resultInsideCallerWindow) { $entryError = 'result timestamp outside caller window' }
+        elseif ($null -eq $result) { $entryError = 'action result missing' }
+        else { $entryError = [string]$result.error }
         $entries.Add([ordered]@{
             intentId = $intent
             success = [bool]$success
@@ -217,12 +237,15 @@ function Get-Sec215ActionLedger {
             fallbackUsed = if ($result) { [string]$result.fallbackUsed } else { $null }
             resultPath = $resultPath
             resultSha256 = $resultSha
+            resultIntentMatches = [bool]$resultIntentMatches
+            resultShaMatches = [bool]$resultShaMatches
+            resultInsideCallerWindow = [bool]$resultInsideCallerWindow
             callerRunId = if ($caller) { [string]$caller.runId } else { $null }
             callerExitCode = if ($caller) { $caller.exitCode } else { $null }
             callerTimedOut = if ($caller) { [bool]$caller.timedOut } else { $false }
             callerStartedAt = if ($caller) { [string]$caller.startedAt } else { $null }
             callerCompletedAt = if ($caller) { [string]$caller.completedAt } else { $null }
-            error = if ($callerError) { $callerError } elseif ($result) { [string]$result.error } else { 'action result missing' }
+            error = $entryError
         })
     }
     $failedCount = $entries.Count - $successCount

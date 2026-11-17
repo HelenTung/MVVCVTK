@@ -56,6 +56,12 @@ Add-Check 'finalize.attribution_bool_distinct' ($finalizeText -cmatch '\$attribu
 $sessionCommonPath = Join-Path $root 'Sec215.Session.Common.ps1'
 $sessionCommonText = Get-Content -LiteralPath $sessionCommonPath -Raw -Encoding UTF8
 Add-Check 'ledger.run_binding' ($sessionCommonText -match 'caller not executed in current run' -and $sessionCommonText -match 'callerRunId') ''
+Add-Check 'ledger.sha_binding' ($sessionCommonText -match 'resultShaMatches' -and $sessionCommonText -match 'result SHA mismatch with caller record') ''
+Add-Check 'ledger.intent_binding' ($sessionCommonText -match 'resultIntentMatches' -and $sessionCommonText -match 'result intentId mismatch') ''
+Add-Check 'ledger.caller_window' ($sessionCommonText -match 'resultInsideCallerWindow' -and $sessionCommonText -match 'result timestamp outside caller window') ''
+$ledgerProbePath = Join-Path $PSScriptRoot 'Stub-LedgerBindingProbe.ps1'
+$ledgerProbe = if (Test-Path -LiteralPath $ledgerProbePath) { Get-Content -LiteralPath $ledgerProbePath -Raw -Encoding UTF8 } else { '' }
+Add-Check 'ledger.binding_probe' ($ledgerProbe -match 'sha-mismatch' -and $ledgerProbe -match 'wrong-intent' -and $ledgerProbe -match 'outside-caller-window') ''
 $controllerPath = Join-Path $root 'Invoke-Sec215BusinessRound.ps1'
 $controllerText = Get-Content -LiteralPath $controllerPath -Raw -Encoding UTF8
 Add-Check 'controller.try_finally' ($controllerText -match 'finally \{' -and $controllerText -match 'TestFaultAfterSession') ''
