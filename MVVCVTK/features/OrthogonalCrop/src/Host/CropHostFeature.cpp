@@ -153,6 +153,7 @@ public:
     CropHostState GetState() const;
     CropHostState GetState(CropDocumentId id) const;
     std::vector<CropViewPreviewInternal> GetViewPreviewsForTest() const;
+    bool ForceAmbiguousViewForTest(const std::string& viewId);
     std::vector<CropDocumentId> GetDocuments() const;
     std::optional<CropDocumentArchive> GetArchive(CropDocumentId id) const;
     CropHistorySnapshot GetHistory(CropDocumentId id,CropNodeId after,std::size_t limit) const;
@@ -1519,11 +1520,77 @@ CropHostFeature::Impl::GetViewPreviewsForTest() const
                     : std::vector<CropViewPreviewInternal>{};
 }
 
+bool CropHostFeature::Impl::ForceAmbiguousViewForTest(const std::string& viewId)
+{
+    if (!GetOwnerReady() || !m_isAttached || viewId.empty() || !m_context.views) {
+        return false;
+    }
+    std::vector<std::shared_ptr<Document>> candidates;
+    for (const auto& document : m_documents) {
+        if (document && document != m_current && document->m_activeTarget
+            && document->m_bridge) {
+            candidates.push_back(document);
+        }
+    }
+    if (candidates.size() < 2) return false;
+    const auto activate = [&](const std::shared_ptr<Document>& document) {
+        const auto& target = *document->m_activeTarget;
+        const auto reference = m_context.views->GetInputView(target.referenceView);
+        if (!reference) return false;
+        CropViewRequest view;
+        view.interactor = reference->interactor;
+        view.renderer = reference->renderer;
+        view.lease = reference->lease;
+        view.internalLease = m_leasePort
+            ? m_leasePort->GetLease(reference->view.id)
+            : std::weak_ptr<const HostInternal::FeatureViewLease>{};
+        view.requiresInternalLease = m_leasePort != nullptr;
+        view.referenceService = m_context.views->GetFeaturePort(reference->view.id);
+        // Candidate-only keeps the seam from attaching a second render effect to
+        // the visible strategy; the match only needs an active crop binding.
+        view.isCandidateOnly = true;
+        std::vector<std::string> ids;
+        for (const auto& item : m_context.views->GetViews(target.targetViews)) {
+            const auto port = m_context.views->GetFeaturePort(item.id);
+            if (!port) return false;
+            view.targetServices.push_back(port);
+            ids.push_back(item.id);
+            const auto inputView = m_context.views->GetInputView({ item.id });
+            view.geometryTargets.push_back({ item.role, port,
+                m_context.views->GetOverlayPort(item.id), item.id,
+                inputView ? inputView->lease
+                          : std::weak_ptr<const FeatureViewLease>{},
+                m_leasePort && inputView
+                    ? m_leasePort->GetLease(item.id)
+                    : std::weak_ptr<const HostInternal::FeatureViewLease>{},
+                m_leasePort != nullptr });
+        }
+        if (!view.referenceService || view.targetServices.empty()) return false;
+        if (std::find(ids.begin(), ids.end(), reference->view.id) == ids.end()) {
+            ids.push_back(reference->view.id);
+        }
+        if (!document->m_bridge->StartView(view)) return false;
+        document->m_activeViewIds = { viewId };
+        return true;
+    };
+    if (!activate(candidates[0]) || !activate(candidates[1])) return false;
+    // The current document must not short-circuit the non-current scan.
+    if (m_current) m_current->m_activeViewIds.clear();
+    return true;
+}
+
 std::vector<CropViewPreviewInternal> CropHostTestAccess::GetViewPreviews(
     const CropHostFeature& feature)
 {
     return feature.m_impl ? feature.m_impl->GetViewPreviewsForTest()
                           : std::vector<CropViewPreviewInternal>{};
+}
+
+bool CropHostTestAccess::ForceAmbiguousViewForTest(
+    CropHostFeature& feature, const std::string& viewId)
+{
+    return feature.m_impl
+        && feature.m_impl->ForceAmbiguousViewForTest(viewId);
 }
 
 std::vector<HostInternal::FeatureOperationState> CropHostFeature::Impl::Document::GetOperationStates() const

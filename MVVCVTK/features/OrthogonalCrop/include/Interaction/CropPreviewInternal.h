@@ -25,4 +25,10 @@ class CropHostTestAccess final {
 public:
     static std::vector<CropViewPreviewInternal> GetViewPreviews(
         const CropHostFeature& feature);
+    // Source-only test seam: reactivate two non-current documents on the same
+    // view and drop the current document's match so the defensive ambiguity
+    // branch can be exercised through the real controller/Host path. It only
+    // rewrites test-constructed document state and never runs in production.
+    static bool ForceAmbiguousViewForTest(
+        CropHostFeature& feature, const std::string& viewId);
 };

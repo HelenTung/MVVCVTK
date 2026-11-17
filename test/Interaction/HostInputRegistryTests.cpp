@@ -6,6 +6,8 @@
 #include "Host/HostRoutes.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/Types/HostSessionTypes.h"
+#include "Interaction/InteractionControllerAccess.h"
+#include "Interaction/Internal/InteractionRoutingTypes.h"
 #include "ViewContext.h"
 
 #include <iostream>
@@ -826,6 +828,307 @@ void StartFailedPressCaptureRetainCase(int& failureCount)
     registry.Stop();
 }
 
+InteractionActionInfo MakeKeyActionInfo(
+    const char* actionId, const char* ownerId, const char key)
+{
+    InteractionActionInfo info;
+    info.actionId = actionId;
+    info.ownerId = ownerId;
+    info.isTriggerable = true;
+    InteractionActionBinding binding;
+    binding.bindingKey = std::string(actionId) + ".key";
+    binding.defaultBinding = {
+        InputTriggerKind::KeyPress, InputMouseButton::None, 0, 0,
+        static_cast<std::uint32_t>(key) };
+    binding.supportedTriggers = { InputTriggerKind::KeyPress };
+    info.bindings.push_back(std::move(binding));
+    return info;
+}
+
+InteractionEvent MakeKeyEvent(const char key)
+{
+    InteractionEvent event;
+    event.eventKind = InteractionEventKind::KeyPress;
+    event.key = static_cast<std::uint32_t>(key);
+    return event;
+}
+
+HostInputBinding MakeTriggerBinding(
+    const char* featureId, const char* actionId, const char key)
+{
+    HostInputBinding binding;
+    binding.featureId = featureId;
+    binding.targetViews.viewIds = { "primary" };
+    binding.onInput = [](const InteractionEvent&) {
+        return InteractionResult{};
+    };
+    binding.actions.push_back(MakeKeyActionInfo(actionId, featureId, key));
+    return binding;
+}
+
+// V5 #5/#6/#11/#14: the registered onTrigger wrapper must terminate a route
+// for a non-delivered boundary result, while the direct onAction path keeps its
+// existing success semantics and never reaches the boundary writer.
+void StartTriggerDispositionRouteCase(int& failureCount)
+{
+    auto views = std::make_shared<HostRouteStub>();
+    auto context = std::make_shared<ViewContextStub>();
+    views->CreateView("primary", HostRenderViewRole::Primary3D, context);
+    HostInputRegistry registry(views->GetViewDirectory());
+    HostViewTargets all;
+    all.viewIds = { "primary" };
+    SetExpect(registry.Start(all),
+        "Trigger disposition fixture should start.", failureCount);
+    auto controller = registry.GetController();
+    int fallbackCount = 0;
+    InteractionControllerAccess::SetFallbackAction(*controller,
+        [&](std::string_view, const ActionContext&) {
+            ++fallbackCount;
+            return MakeActionTriggerResult(
+                ActionAdmissionStatus::Rejected, std::nullopt, 0);
+        });
+
+    int noPortTriggers = 0;
+    auto noPort = MakeTriggerBinding(
+        "feature.noPort", "test.noPort", 'Q');
+    noPort.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++noPortTriggers;
+        throw InteractionInternal::TriggerDispositionDeliveryFailure{
+            InteractionInternal::TriggerDispositionDelivery::NoPort };
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(noPort)),
+        "NoPort binding should attach.", failureCount);
+    const auto noPortRoute = context->OnInput(MakeKeyEvent('Q'));
+    SetExpect(noPortTriggers == 1 && noPortRoute.isHandled
+            && noPortRoute.isPropagationStopped
+            && !noPortRoute.isSucceeded && fallbackCount == 0,
+        "NoPort boundary must terminate the route with fallback execute=0.",
+        failureCount);
+
+    int directTriggers = 0;
+    HostInputBinding direct;
+    direct.featureId = "feature.direct";
+    direct.targetViews = all;
+    direct.onInput = [](const InteractionEvent&) {
+        return InteractionResult{};
+    };
+    direct.actions.push_back(MakeKeyActionInfo(
+        "test.direct", "feature.direct", 'E'));
+    direct.onAction = [](std::string_view, const InteractionEvent&,
+        const std::optional<HostSemanticTarget>&) {
+        return InteractionResult{ true, true, true };
+    };
+    direct.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++directTriggers;
+        throw InteractionInternal::TriggerDispositionDeliveryFailure{
+            InteractionInternal::TriggerDispositionDelivery::NoPort };
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(direct)),
+        "Direct action binding should attach.", failureCount);
+    const auto directRoute = context->OnInput(MakeKeyEvent('E'));
+    SetExpect(directRoute.isHandled && directRoute.isSucceeded
+            && directTriggers == 0,
+        "Direct onAction path must not be terminated by a missing disposition writer.",
+        failureCount);
+
+    int forwardTriggers = 0;
+    auto forward = MakeTriggerBinding(
+        "feature.forward", "test.forward", 'W');
+    forward.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++forwardTriggers;
+        throw InteractionInternal::TriggerDispositionDeliveryFailure{
+            InteractionInternal::TriggerDispositionDelivery::ForwardFailed };
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(forward)),
+        "ForwardFailed binding should attach.", failureCount);
+    const auto forwardRoute = context->OnInput(MakeKeyEvent('W'));
+    SetExpect(forwardTriggers == 1 && forwardRoute.isHandled
+            && !forwardRoute.isSucceeded && fallbackCount == 0,
+        "ForwardFailed boundary must terminate the route.", failureCount);
+
+    int invalidTriggers = 0;
+    auto invalid = MakeTriggerBinding(
+        "feature.invalid", "test.invalid", 'I');
+    invalid.onTrigger = [&](std::string_view,
+        const ActionContext& context) -> ActionTriggerResult {
+        ++invalidTriggers;
+        (void)InteractionControllerAccess::SetBoundaryDisposition(
+            *controller, context,
+            InteractionInternal::ActionTriggerDisposition::Invalid);
+        return MakeActionTriggerResult(
+            ActionAdmissionStatus::Rejected, std::nullopt, 0);
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(invalid)),
+        "Delivered Invalid binding should attach.", failureCount);
+    const auto invalidRoute = context->OnInput(MakeKeyEvent('I'));
+    SetExpect(invalidTriggers == 1 && invalidRoute.isHandled
+            && invalidRoute.isPropagationStopped
+            && !invalidRoute.isSucceeded && fallbackCount == 0,
+        "Delivered Invalid disposition must terminate the route with fallback execute=0.",
+        failureCount);
+
+    int deliveredFailedTriggers = 0;
+    auto deliveredFailed = MakeTriggerBinding(
+        "feature.deliveredFailed", "test.deliveredFailed", 'F');
+    deliveredFailed.onTrigger = [&](std::string_view,
+        const ActionContext& context) -> ActionTriggerResult {
+        ++deliveredFailedTriggers;
+        (void)InteractionControllerAccess::SetBoundaryDisposition(
+            *controller, context,
+            InteractionInternal::ActionTriggerDisposition::Failed);
+        return MakeActionTriggerResult(
+            ActionAdmissionStatus::Rejected, std::nullopt, 0);
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(deliveredFailed)),
+        "Delivered Failed binding should attach.", failureCount);
+    const auto deliveredFailedRoute = context->OnInput(MakeKeyEvent('F'));
+    SetExpect(deliveredFailedTriggers == 1
+            && deliveredFailedRoute.isHandled
+            && deliveredFailedRoute.isPropagationStopped
+            && !deliveredFailedRoute.isSucceeded && fallbackCount == 0,
+        "Delivered Failed disposition must terminate the route with fallback execute=0.",
+        failureCount);
+
+    int rejectedTriggers = 0;
+    auto rejected = MakeTriggerBinding(
+        "feature.rejected", "test.rejected", 'R');
+    rejected.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++rejectedTriggers;
+        return MakeActionTriggerResult(
+            ActionAdmissionStatus::Rejected, std::nullopt, 0);
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(rejected)),
+        "Rejected binding should attach.", failureCount);
+    const auto rejectedRoute = context->OnInput(MakeKeyEvent('R'));
+    ActionContext rejectedContext;
+    rejectedContext.viewId = "primary";
+    const auto rejectedOutcome =
+        InteractionControllerAccess::TriggerDetailed(
+            *controller, "test.rejected", rejectedContext);
+    SetExpect(rejectedTriggers == 2 && rejectedRoute.isSucceeded
+            && rejectedOutcome.disposition
+                == InteractionInternal::ActionTriggerDisposition::Unavailable
+            && fallbackCount == 0,
+        "Plain rejected trigger after failures must continue without slot pollution.",
+        failureCount);
+
+    int stopTriggers = 0;
+    auto stop = MakeTriggerBinding("feature.stop", "test.stop", 'S');
+    stop.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++stopTriggers;
+        InteractionControllerAccess::Stop(*controller);
+        throw InteractionInternal::TriggerDispositionDeliveryFailure{
+            InteractionInternal::TriggerDispositionDelivery::ContextRejected };
+    };
+    SetExpect(registry.GetFeaturePort().AttachInput(std::move(stop)),
+        "Stop/failure binding should attach.", failureCount);
+    const auto stopRoute = context->OnInput(MakeKeyEvent('S'));
+    SetExpect(stopTriggers == 1 && stopRoute.isHandled
+            && stopRoute.isPropagationStopped && !stopRoute.isSucceeded
+            && fallbackCount == 0
+            && !InteractionControllerAccess::GetIsValid(*controller),
+        "Stop inside execute must still mark the same call Failed and terminate the route.",
+        failureCount);
+    registry.Stop();
+}
+
+// V5 #10: per-Host controllers own their disposition slot and fallback; a
+// foreign context write is rejected without touching either controller.
+void StartTriggerDispositionHostIsolationCase(int& failureCount)
+{
+    auto viewsA = std::make_shared<HostRouteStub>();
+    auto contextA = std::make_shared<ViewContextStub>();
+    viewsA->CreateView("primary", HostRenderViewRole::Primary3D, contextA);
+    HostInputRegistry registryA(viewsA->GetViewDirectory());
+    auto viewsB = std::make_shared<HostRouteStub>();
+    auto contextB = std::make_shared<ViewContextStub>();
+    viewsB->CreateView("primary", HostRenderViewRole::Primary3D, contextB);
+    HostInputRegistry registryB(viewsB->GetViewDirectory());
+    HostViewTargets all;
+    all.viewIds = { "primary" };
+    SetExpect(registryA.Start(all) && registryB.Start(all),
+        "Host isolation fixture should start both registries.", failureCount);
+    auto controllerA = registryA.GetController();
+    auto controllerB = registryB.GetController();
+    int fallbackA = 0;
+    int fallbackB = 0;
+    InteractionControllerAccess::SetFallbackAction(*controllerA,
+        [&](std::string_view, const ActionContext&) {
+            ++fallbackA;
+            return MakeActionTriggerResult(
+                ActionAdmissionStatus::Rejected, std::nullopt, 0);
+        });
+    InteractionControllerAccess::SetFallbackAction(*controllerB,
+        [&](std::string_view, const ActionContext&) {
+            ++fallbackB;
+            return MakeActionTriggerResult(
+                ActionAdmissionStatus::Rejected, std::nullopt, 0);
+        });
+
+    int failuresA = 0;
+    auto failing = MakeTriggerBinding("feature.a", "test.a.fail", 'Q');
+    failing.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++failuresA;
+        throw InteractionInternal::TriggerDispositionDeliveryFailure{
+            InteractionInternal::TriggerDispositionDelivery::NoPort };
+    };
+    SetExpect(registryA.GetFeaturePort().AttachInput(std::move(failing)),
+        "Isolation failure binding should attach.", failureCount);
+    int successesA = 0;
+    auto successA = MakeTriggerBinding(
+        "feature.a.success", "test.a.success", 'Z');
+    successA.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++successesA;
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            ActionFinalStatus::Completed, 0);
+    };
+    SetExpect(registryA.GetFeaturePort().AttachInput(std::move(successA)),
+        "Isolation success binding should attach.", failureCount);
+    int successesB = 0;
+    auto successB = MakeTriggerBinding(
+        "feature.b", "test.b.success", 'Q');
+    successB.onTrigger = [&](std::string_view,
+        const ActionContext&) -> ActionTriggerResult {
+        ++successesB;
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            ActionFinalStatus::Completed, 0);
+    };
+    SetExpect(registryB.GetFeaturePort().AttachInput(std::move(successB)),
+        "Second Host binding should attach.", failureCount);
+
+    const auto routeA = contextA->OnInput(MakeKeyEvent('Q'));
+    const auto routeB = contextB->OnInput(MakeKeyEvent('Q'));
+    ActionContext foreign;
+    foreign.viewId = "primary";
+    const auto foreignDelivery =
+        InteractionControllerAccess::SetBoundaryDisposition(*controllerA,
+            foreign, InteractionInternal::ActionTriggerDisposition::Failed);
+    const auto routeASuccess = contextA->OnInput(MakeKeyEvent('Z'));
+    ActionContext successContext;
+    successContext.viewId = "primary";
+    const auto outcomeB = InteractionControllerAccess::TriggerDetailed(
+        *controllerB, "test.b.success", successContext);
+    SetExpect(failuresA == 1 && !routeA.isSucceeded
+            && routeB.isSucceeded && successesB == 2
+            && foreignDelivery
+                == InteractionInternal::TriggerDispositionDelivery::ContextRejected
+            && successesA == 1 && routeASuccess.isSucceeded
+            && outcomeB.disposition
+                == InteractionInternal::ActionTriggerDisposition::Completed
+            && fallbackA == 0 && fallbackB == 0,
+        "Two Hosts keep trigger disposition and fallback isolated per controller.",
+        failureCount);
+    registryA.Stop();
+    registryB.Stop();
+}
+
 } // namespace
 
 int HostInputRegistrySuite::GetFailCount() const
@@ -841,5 +1144,7 @@ int HostInputRegistrySuite::GetFailCount() const
     StartStableCallbackLifecycleCase(failureCount);
     StartEndpointMappingCase(failureCount);
     StartPartCaptureGuardDirectoryCase(failureCount);
+    StartTriggerDispositionRouteCase(failureCount);
+    StartTriggerDispositionHostIsolationCase(failureCount);
     return failureCount;
 }
