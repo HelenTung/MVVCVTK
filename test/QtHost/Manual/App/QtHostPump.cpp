@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QMetaObject>
 #include <QElapsedTimer>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -196,8 +197,7 @@ void QtHostPump::SendRender()
                   << " wall_us=" << (frameEndUs - frameStartUs)
                   << " gap_us=" << (s_lastFrameEndUs ? frameStartUs - s_lastFrameEndUs : 0);
         for (const auto& view : result.views) {
-            std::cout << " " << view.viewId << ':' << static_cast<int>(view.status)
-                      << ':' << renderDurationUs;
+            std::cout << " " << view.viewId << ':' << static_cast<int>(view.status);
         }
         std::cout << '\n';
         s_lastFrameEndUs = frameEndUs;
@@ -208,10 +208,13 @@ void QtHostPump::SendRender()
     m_nextFrame = std::chrono::steady_clock::now()
         + (isViewInteracting ? std::chrono::milliseconds(0) : std::chrono::milliseconds(33));
     bool wasRendered = false;
+    // One frame-level metric; per-view duplication would multiply the same
+    // wall time by the number of visible views.
+    if (onTiming && std::any_of(result.views.begin(), result.views.end(),
+            [](const auto& view) { return view.status == HostRenderStatus::Rendered; }))
+        onTiming("Render.frame", static_cast<qint64>(renderDurationUs) * 1000);
     for (const auto& view : result.views) {
         if (view.status == HostRenderStatus::Rendered && onViewRendered) onViewRendered(view);
-        if (onTiming && view.status == HostRenderStatus::Rendered)
-            onTiming("Render." + QString::fromStdString(view.viewId), static_cast<qint64>(renderDurationUs) * 1000);
         wasRendered = wasRendered || view.status == HostRenderStatus::Rendered;
         if (view.status == HostRenderStatus::Rendered || view.status == HostRenderStatus::Unchanged)
             m_pending.erase(view.viewId);

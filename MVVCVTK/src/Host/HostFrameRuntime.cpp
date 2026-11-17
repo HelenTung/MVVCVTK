@@ -769,6 +769,7 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
         || request.desiredUpdateRate <= 0.0) return result;
 
     const PhaseGuard phase(m_executionDepth);
+    m_lastRenderDurationUs.clear();
     std::vector<std::size_t> indices;
     for (const auto& id : request.viewIds) {
         const auto index = GetViewIndexById(id);
@@ -818,6 +819,7 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
                 durationUs = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - start).count());
+                m_lastRenderDurationUs[output.viewId] = durationUs;
                 output.status = isSent && observer->isComplete
                     ? HostRenderStatus::Rendered : HostRenderStatus::Deferred;
             }

@@ -34,6 +34,13 @@ public:
     HostRenderResult SendFrameRender(const HostRenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
+    // Last per-view render duration measured by the frame pass; 0 if the view
+    // was not attempted in the latest frame.
+    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const
+    {
+        const auto found = m_lastRenderDurationUs.find(viewId);
+        return found == m_lastRenderDurationUs.end() ? 0 : found->second;
+    }
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
@@ -82,6 +89,7 @@ private:
     std::shared_ptr<const SceneBindings> m_sceneBindings;
     std::vector<HostSceneViewState> m_sceneStates;
     std::vector<std::size_t> m_renderOrder;
+    std::map<std::string, std::uint64_t> m_lastRenderDurationUs;
     std::uint64_t m_sessionGeneration = 0;
     std::uint64_t m_committedEpoch = 0;
 };

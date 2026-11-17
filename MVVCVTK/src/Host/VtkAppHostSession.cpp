@@ -2051,7 +2051,7 @@ HostInternal::RenderResult VtkAppHostSession::Impl::SendRender(
                 static_cast<HostInternal::RenderStatus>(
                     static_cast<std::uint8_t>(view.status)),
                 view.sceneEpoch,
-                0});
+                renderViews.GetLastRenderDurationUs(view.viewId)});
         }
     }
     catch (...) { result.status = HostInternal::RenderStatus::Failed; }

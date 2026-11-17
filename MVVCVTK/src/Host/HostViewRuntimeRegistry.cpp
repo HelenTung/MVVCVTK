@@ -130,6 +130,7 @@ public:
     HostRenderResult SendFrameRender(const HostRenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
+    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const;
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
@@ -1965,6 +1966,12 @@ HostViewRuntimeRegistry::Impl::GetRenderViewIds() const
     return m_frameRuntime->GetRenderViewIds();
 }
 
+std::uint64_t HostViewRuntimeRegistry::Impl::GetLastRenderDurationUs(
+    const std::string& viewId) const
+{
+    return m_frameRuntime->GetLastRenderDurationUs(viewId);
+}
+
 HostRenderResult HostViewRuntimeRegistry::Impl::SendFrameRender(
     const HostRenderRequest& request,
     const std::function<bool()>& getIsRunning)
@@ -2623,6 +2630,12 @@ HostRenderResult HostViewRuntimeRegistry::SendFrameRender(
     const std::function<bool()>& getIsRunning)
 {
     return m_impl ? m_impl->SendFrameRender(request, getIsRunning) : HostRenderResult{};
+}
+
+std::uint64_t HostViewRuntimeRegistry::GetLastRenderDurationUs(
+    const std::string& viewId) const
+{
+    return m_impl ? m_impl->GetLastRenderDurationUs(viewId) : 0;
 }
 
 std::vector<std::string> HostViewRuntimeRegistry::GetRenderViewIds() const

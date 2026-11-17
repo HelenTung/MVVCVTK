@@ -164,6 +164,8 @@ public:
     HostRenderResult SendFrameRender(const HostRenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
+    // Source-only last-frame duration for the internal result projection.
+    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const;
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
