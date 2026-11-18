@@ -43,21 +43,20 @@ function Write-StubFailure([string]$Stage, $ErrorRecord) {
 
 try {
 $script:Sec215StubStage = 'load-expected-identity'
-$expectedIdentity = $null
-$expectedPid = $WindowPid
-$expectedHwnd = $WindowHwnd
-if (-not [string]::IsNullOrWhiteSpace($ExpectedIdentityPath)) {
-    $expectedRecord = Get-Content -LiteralPath $ExpectedIdentityPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-    $expectedPid = [int]$expectedRecord.pid
-    $expectedHwnd = [int64]$expectedRecord.hwnd
-    $expectedIdentity = [ordered]@{
-        pid = $expectedPid
-        processStartTimeUtc = [string]$expectedRecord.processStartTimeUtc
-        executablePath = [string]$expectedRecord.executablePath
-    }
+if ([string]::IsNullOrWhiteSpace($ExpectedIdentityPath)) { throw 'expected identity path missing' }
+$expectedRecord = Get-Content -LiteralPath $ExpectedIdentityPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+$expectedPid = [int]$expectedRecord.pid
+$expectedHwnd = [int64]$expectedRecord.hwnd
+# Keep the parent's registered value as-is: ConvertFrom-Json returns a DateTime for the ISO
+# creation UTC, and a [string] cast would drop sub-seconds before the exact tick comparison.
+$expectedIdentity = [ordered]@{
+    pid = $expectedPid
+    processStartTimeUtc = $expectedRecord.processStartTimeUtc
+    executablePath = if ($null -ne $expectedRecord.executablePath) { [string]$expectedRecord.executablePath } else { $null }
 }
 if ($expectedPid -le 0) { throw 'registered window pid missing' }
 if ($expectedHwnd -le 0) { throw 'registered window hwnd missing' }
+if ($WindowHwnd -gt 0 -and $expectedHwnd -ne [int64]$WindowHwnd) { throw 'registered window hwnd mismatch' }
 $window = Get-Sec215ActionTopWindow -ProcessId $expectedPid -TitleContains $Title
 if ($null -eq $window) { throw 'synthetic window not found' }
 $script:Sec215TargetHwnd = [int64](Get-Sec215ActionWindowHandle $window)
@@ -76,9 +75,6 @@ try {
     $observedStart = $observedProcess.StartTime.ToUniversalTime().ToString('o')
     $observedPath = [string]$observedProcess.Path
 } catch {}
-if ($null -eq $script:Sec215TargetIdentity) {
-    $script:Sec215TargetIdentity = [ordered]@{ pid = $script:Sec215TargetPid; processStartTimeUtc = $observedStart; executablePath = $observedPath }
-}
 $readinessReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $readinessForeground -Focused $readinessFocused -ExpectedHwnd ([int64]$expectedHwnd) -ExpectedPid ([int]$expectedPid) -ExpectedIdentity $script:Sec215TargetIdentity -ObservedProcessId ([int]$script:Sec215TargetPid) -ObservedProcessStartTimeUtc $observedStart -ObservedExecutablePath $observedPath)
 $script:Sec215InitialReadiness = [ordered]@{
     at = Get-Sec215UtcNow

@@ -728,9 +728,39 @@ function New-Sec215ActionGuardFailureRecord {
     }
 }
 
+function Get-Sec215ActionInitialIdentityReasons {
+    param($ExpectedIdentity, [int]$ObservedProcessId = 0, $ObservedProcessStartTimeUtc = $null, [string]$ObservedExecutablePath = '')
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $ExpectedIdentity) { $reasons.Add('identity-unavailable'); return @($reasons.ToArray()) }
+    if ([int]$ExpectedIdentity.pid -le 0) { $reasons.Add('identity-pid-missing'); return @($reasons.ToArray()) }
+    if ($ObservedProcessId -le 0) { $reasons.Add('window-process-unavailable'); return @($reasons.ToArray()) }
+    if ([int]$ObservedProcessId -ne [int]$ExpectedIdentity.pid) { $reasons.Add('identity-mismatch'); return @($reasons.ToArray()) }
+    # The registered identity may arrive as a DateTime after the parent WriteJson / child
+    # ReadJson round trip. Compare exact UTC ticks instead of culture-formatted strings so a
+    # legitimate process is not rejected, a one-tick substitution still is, and either side
+    # missing a parseable creation UTC is refused before the negative cases start.
+    $expectedTicks = ConvertTo-Sec215UtcTicks $ExpectedIdentity.processStartTimeUtc
+    $observedTicks = ConvertTo-Sec215UtcTicks $ObservedProcessStartTimeUtc
+    $changed = $false
+    if ($null -eq $expectedTicks -or $null -eq $observedTicks) {
+        $reasons.Add('identity-creation-time-unavailable')
+    } elseif ([int64]$expectedTicks -ne [int64]$observedTicks) {
+        $changed = $true
+    }
+    $expectedPath = [string]$ExpectedIdentity.executablePath
+    $observedPath = [string]$ObservedExecutablePath
+    if ([string]::IsNullOrWhiteSpace($expectedPath) -or [string]::IsNullOrWhiteSpace($observedPath)) {
+        $reasons.Add('identity-executable-path-unavailable')
+    } elseif ($expectedPath -ne $observedPath) {
+        $changed = $true
+    }
+    if ($changed) { $reasons.Add('identity-changed') }
+    return @($reasons.ToArray())
+}
+
 function Get-Sec215ActionInitialReadinessReasons {
-    param($Foreground, $Focused, [int64]$ExpectedHwnd = 0, [int]$ExpectedPid = 0, $ExpectedIdentity, [int]$ObservedProcessId = 0, [string]$ObservedProcessStartTimeUtc = '', [string]$ObservedExecutablePath = '')
-    $identityReasons = @(Get-Sec215ActionProcessIdentityReasons -ExpectedIdentity $ExpectedIdentity -ObservedProcessId $ObservedProcessId -ObservedProcessStartTimeUtc $ObservedProcessStartTimeUtc -ObservedExecutablePath $ObservedExecutablePath)
+    param($Foreground, $Focused, [int64]$ExpectedHwnd = 0, [int]$ExpectedPid = 0, $ExpectedIdentity, [int]$ObservedProcessId = 0, $ObservedProcessStartTimeUtc = $null, [string]$ObservedExecutablePath = '')
+    $identityReasons = @(Get-Sec215ActionInitialIdentityReasons -ExpectedIdentity $ExpectedIdentity -ObservedProcessId $ObservedProcessId -ObservedProcessStartTimeUtc $ObservedProcessStartTimeUtc -ObservedExecutablePath $ObservedExecutablePath)
     return @(Get-Sec215ActionStrictFocusReasons -Foreground $Foreground -Focused $Focused -ExpectedHwnd $ExpectedHwnd -ExpectedPid $ExpectedPid -IdentityReasons $identityReasons)
 }
 

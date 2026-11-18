@@ -213,6 +213,40 @@ $readinessNullFocus = @(Get-Sec215ActionInitialReadinessReasons -Foreground $str
 $readinessIdentity = @(Get-Sec215ActionInitialReadinessReasons -Foreground $strictOwnerForeground -Focused $strictOwnFocused -ExpectedHwnd 100 -ExpectedPid 200 -ExpectedIdentity $fakeIdentity -ObservedProcessId 200 -ObservedProcessStartTimeUtc '2026-11-18T00:00:01.0000000Z' -ObservedExecutablePath $fakeIdentity.executablePath)
 $readinessOk = ($readinessReady.Count -eq 0 -and $readinessExternal -contains 'foreground hwnd 555 != owner 100' -and $readinessNullFocus -contains 'focused element unavailable' -and $readinessIdentity -contains 'identity-changed')
 
+# Parent Write-Json -> child Read-Json round trip for the registered identity file: the parent
+# writes the ISO creation UTC as a string, the child's ConvertFrom-Json returns a DateTime, and
+# the initial readiness judgment must compare exact UTC ticks. These samples use the same write
+# and read expressions as Test-Sec215ActionEngine.ps1 and Stub-InputGuardNegative.ps1.
+$identityRoundTripDir = Join-Path $EvidenceDir 'identity-round-trip'
+New-Item -ItemType Directory -Force -Path $identityRoundTripDir | Out-Null
+$identityRoundTripPath = Join-Path $identityRoundTripDir 'guard-expected-identity.json'
+([ordered]@{ pid = 200; hwnd = 100; processStartTimeUtc = '2026-11-18T14:39:44.5606524Z'; executablePath = 'C:\fake\pwsh.exe' }) | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $identityRoundTripPath -Encoding UTF8
+$identityRoundTripRecord = Get-Content -LiteralPath $identityRoundTripPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$identityRoundTripForeground = [ordered]@{ hwnd = 100; processId = 200; title = 'round-trip' }
+$identityRoundTripFocused = [ordered]@{ automationId = 'openVolume'; processId = 200 }
+$identityRoundTripReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $identityRoundTripForeground -Focused $identityRoundTripFocused -ExpectedHwnd 100 -ExpectedPid 200 -ExpectedIdentity $identityRoundTripRecord -ObservedProcessId 200 -ObservedProcessStartTimeUtc '2026-11-18T14:39:44.5606524Z' -ObservedExecutablePath 'C:\fake\pwsh.exe')
+$identityRoundTripTicks = ConvertTo-Sec215UtcTicks $identityRoundTripRecord.processStartTimeUtc
+$identityRoundTripDate = ($identityRoundTripRecord.processStartTimeUtc -is [datetime])
+$identityRoundTripSubsecond = ($null -ne $identityRoundTripTicks -and ([int64]$identityRoundTripTicks % 10000000) -ne 0)
+$identityTickShift = [ordered]@{ pid = [int]$identityRoundTripRecord.pid; processStartTimeUtc = ([datetime]$identityRoundTripRecord.processStartTimeUtc).AddTicks(1); executablePath = [string]$identityRoundTripRecord.executablePath }
+$identityTickDiffReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $identityRoundTripForeground -Focused $identityRoundTripFocused -ExpectedHwnd 100 -ExpectedPid 200 -ExpectedIdentity $identityTickShift -ObservedProcessId 200 -ObservedProcessStartTimeUtc '2026-11-18T14:39:44.5606524Z' -ObservedExecutablePath 'C:\fake\pwsh.exe')
+$identityMissingPath = Join-Path $identityRoundTripDir 'guard-expected-identity-missing.json'
+([ordered]@{ pid = 200; hwnd = 100; processStartTimeUtc = $null; executablePath = $null }) | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $identityMissingPath -Encoding UTF8
+$identityMissingRecord = Get-Content -LiteralPath $identityMissingPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$identityBothMissingReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $identityRoundTripForeground -Focused $identityRoundTripFocused -ExpectedHwnd 100 -ExpectedPid 200 -ExpectedIdentity $identityMissingRecord -ObservedProcessId 200 -ObservedProcessStartTimeUtc '' -ObservedExecutablePath '')
+$identityObservedMissingReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $identityRoundTripForeground -Focused $identityRoundTripFocused -ExpectedHwnd 100 -ExpectedPid 200 -ExpectedIdentity $identityRoundTripRecord -ObservedProcessId 200 -ObservedProcessStartTimeUtc '' -ObservedExecutablePath 'C:\fake\pwsh.exe')
+$identityLivePath = Join-Path $identityRoundTripDir 'guard-expected-identity-live.json'
+$identityLiveProcess = Get-Process -Id $PID
+$identityLiveStart = $identityLiveProcess.StartTime.ToUniversalTime().ToString('o')
+$identityLiveExecutable = [string]$identityLiveProcess.Path
+([ordered]@{ pid = $PID; hwnd = 100; processStartTimeUtc = $identityLiveStart; executablePath = $identityLiveExecutable }) | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $identityLivePath -Encoding UTF8
+$identityLiveRecord = Get-Content -LiteralPath $identityLivePath -Raw -Encoding UTF8 | ConvertFrom-Json
+$identityLiveObserved = Get-Process -Id $PID
+$identityLiveObservedStart = $identityLiveObserved.StartTime.ToUniversalTime().ToString('o')
+$identityLiveReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground ([ordered]@{ hwnd = 100; processId = $PID; title = 'round-trip-live' }) -Focused ([ordered]@{ automationId = 'openVolume'; processId = $PID }) -ExpectedHwnd 100 -ExpectedPid $PID -ExpectedIdentity $identityLiveRecord -ObservedProcessId $PID -ObservedProcessStartTimeUtc $identityLiveObservedStart -ObservedExecutablePath ([string]$identityLiveObserved.Path))
+$readinessRoundTripOk = ($identityRoundTripDate -and $identityRoundTripSubsecond -and $identityRoundTripReasons.Count -eq 0 -and $identityTickDiffReasons -contains 'identity-changed' -and $identityBothMissingReasons -contains 'identity-creation-time-unavailable' -and $identityBothMissingReasons -contains 'identity-executable-path-unavailable' -and $identityObservedMissingReasons -contains 'identity-creation-time-unavailable' -and $identityLiveReasons.Count -eq 0)
+$readinessOk = ($readinessOk -and $readinessRoundTripOk)
+
 # Structured guard failure: early failure legitimately has zero entered cases; a late failure
 # keeps already entered cases with actual values and leaves unknown fields null.
 $failureEarly = New-Sec215ActionGuardFailureRecord -FirstCause 'synthetic window focus failed' -Stage 'focus-synthetic' -Target ([ordered]@{ hwnd = 0; pid = 0; identity = $null }) -Decoy ([ordered]@{ hwnd = 0; pid = 0; identity = $null }) -CaseState @{} -EnteredCases 0 -Results @()
@@ -291,7 +325,14 @@ $out = [ordered]@{
         engineStartUtc = $blockedEngineStart; engineEndUtc = $blockedEngineEnd
         failureRecords = [ordered]@{ early = $failureEarly; partial = $failurePartial; post = $failurePost; earlyEntered = $failureRecordOk; evidenceRetained = $failureEvidence }
         guardSelection = [ordered]@{ thisRoundFailure = $selFailure; formalOnZero = $selFormal; missingThisRound = $selMissing }
-        initialReadiness = [ordered]@{ ready = @($readinessReady); external = @($readinessExternal); nullFocus = @($readinessNullFocus); identityChanged = @($readinessIdentity) }
+        initialReadiness = [ordered]@{
+            ready = @($readinessReady); external = @($readinessExternal); nullFocus = @($readinessNullFocus); identityChanged = @($readinessIdentity)
+            roundTrip = [ordered]@{
+                ready = @($identityRoundTripReasons); dateTime = $identityRoundTripDate; subsecond = $identityRoundTripSubsecond
+                tickDiff = @($identityTickDiffReasons); bothMissing = @($identityBothMissingReasons); observedMissing = @($identityObservedMissingReasons)
+                liveReady = @($identityLiveReasons); liveStartUtc = $identityLiveStart; liveObservedUtc = $identityLiveObservedStart
+            }
+        }
     }
     checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
