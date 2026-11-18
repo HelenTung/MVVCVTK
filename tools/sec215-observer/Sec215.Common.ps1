@@ -2,6 +2,19 @@ $ErrorActionPreference = 'Stop'
 
 function Get-Sec215UtcNow { [DateTime]::UtcNow.ToString('o') }
 
+function ConvertTo-Sec215UtcTicks {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().Ticks }
+    if ($Value -is [datetimeoffset]) { return $Value.UtcTicks }
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    try {
+        $parsed = [datetimeoffset]::Parse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
+        return $parsed.UtcTicks
+    } catch { return $null }
+}
+
 function Write-Sec215AtomicJson {
     param([Parameter(Mandatory=$true)][string]$Path, [Parameter(Mandatory=$true)]$Value)
     $dir = Split-Path -Parent $Path
