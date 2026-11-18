@@ -12,6 +12,7 @@
 
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -1014,6 +1015,33 @@ void StartTriggerDispositionRouteCase(int& failureCount)
                 == InteractionInternal::ActionTriggerDisposition::Unavailable
             && fallbackCount == 0,
         "Plain rejected trigger after failures must continue without slot pollution.",
+        failureCount);
+
+    // V5 #4: a throwing cancel capture must surface as Failed and terminate the
+    // route without executing the selected interaction.cancel action.
+    int cancelSentinelExecutions = 0;
+    SetExpect(InteractionControllerAccess::SetOwner(*controller, "primary", "test.cancel"),
+        "Cancel capture owner should be set.", failureCount);
+    auto cancelSentinel = MakeKeyActionInfo("interaction.cancel", "test.cancel", 'C');
+    cancelSentinel.bindings.front().bindingKey = "test.cancel.key";
+    SetExpect(InteractionControllerAccess::Register(*controller, cancelSentinel,
+            { "primary" },
+            [&](const ActionContext&) -> ActionTriggerResult {
+                ++cancelSentinelExecutions;
+                return MakeActionTriggerResult(
+                    ActionAdmissionStatus::Accepted, ActionFinalStatus::Completed, 0);
+            }),
+        "Cancel capture sentinel should register.", failureCount);
+    InteractionControllerAccess::SetCaptureCancel(*controller,
+        [](const ActionContext&) -> ActionTriggerResult {
+            throw std::runtime_error("cancel throw");
+        });
+    const auto cancelThrowRoute = context->OnInput(MakeKeyEvent('C'));
+    InteractionControllerAccess::SetCaptureCancel(*controller, {});
+    SetExpect(cancelThrowRoute.isHandled && cancelThrowRoute.isPropagationStopped
+            && !cancelThrowRoute.isSucceeded && cancelSentinelExecutions == 0
+            && fallbackCount == 0,
+        "A throwing cancel capture must fail the route without executing the selected action.",
         failureCount);
 
     int stopTriggers = 0;

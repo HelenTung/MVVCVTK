@@ -6,7 +6,9 @@
 #include "Interaction/InteractionControllerAccess.h"
 #include "Interaction/NavigationBindings.h"
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <thread>
 
 int InteractionControllerSuite::GetFailCount() const {
     int failures=0;const auto check=[&](bool ok,const char* text){if(!ok){++failures;std::cerr<<text<<'\n';}};
@@ -112,26 +114,167 @@ int InteractionControllerSuite::GetFailCount() const {
     const auto throwingOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.throwingWriter",context);
     check(throwingOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,"异常未优先于先前 writer 的 Failed");
     check(c->RemoveAction("application.throwingWriter"),"异常 writer 动作卸载失败");
+    InteractionInternal::ActionTriggerDisposition nestedDisposition=InteractionInternal::ActionTriggerDisposition::Unavailable;
+    InteractionInternal::TriggerDispositionDelivery nestedDelivery=InteractionInternal::TriggerDispositionDelivery::Delivered;
+    bool nestedMarked=true;
     ApplicationAction reentrantWriter;reentrantWriter.info.actionId="application.reentrantWriter";reentrantWriter.info.ownerId="application";
-    reentrantWriter.execute=[c](const ActionContext& ctx){
-        const auto nested=InteractionControllerAccess::TriggerDetailed(*c,"application.reentrantWriter",ctx);
-        (void)InteractionControllerAccess::MarkTriggerFailed(*c,ctx);
+    reentrantWriter.execute=[c,&nestedDisposition,&nestedDelivery,&nestedMarked](const ActionContext& ctx){
+        (void)InteractionControllerAccess::SetBoundaryDisposition(*c,ctx,
+            InteractionInternal::ActionTriggerDisposition::Invalid);
+        nestedDisposition=InteractionControllerAccess::TriggerDetailed(*c,"application.reentrantWriter",ctx).disposition;
+        ActionContext nestedContext;nestedContext.viewId="first";
+        nestedDelivery=InteractionControllerAccess::SetBoundaryDisposition(*c,nestedContext,
+            InteractionInternal::ActionTriggerDisposition::Failed);
+        nestedMarked=InteractionControllerAccess::MarkTriggerFailed(*c,nestedContext);
         return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
     };
     check(c->RegisterAction(std::move(reentrantWriter)),"重入 writer 动作登记失败");
     const auto reentrantOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.reentrantWriter",context);
-    check(reentrantOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,"重入 Busy 后外层 Mark 未强制 Failed");
+    check(nestedDisposition==InteractionInternal::ActionTriggerDisposition::Busy,"重入调用必须在 Busy 早退");
+    check(nestedDelivery==InteractionInternal::TriggerDispositionDelivery::ContextRejected&&!nestedMarked,"嵌套上下文写入未被拒绝");
+    check(reentrantOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Invalid,"嵌套调用清空外层 writer slot");
     check(c->RemoveAction("application.reentrantWriter"),"重入 writer 动作卸载失败");
+    InteractionInternal::ActionTriggerDisposition nestedMarkDisposition=InteractionInternal::ActionTriggerDisposition::Unavailable;
+    bool outerMarked=false;
+    ApplicationAction reentrantMarker;reentrantMarker.info.actionId="application.reentrantMarker";reentrantMarker.info.ownerId="application";
+    reentrantMarker.execute=[c,&nestedMarkDisposition,&outerMarked](const ActionContext& ctx){
+        outerMarked=InteractionControllerAccess::MarkTriggerFailed(*c,ctx);
+        nestedMarkDisposition=InteractionControllerAccess::TriggerDetailed(*c,"application.reentrantMarker",ctx).disposition;
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+    };
+    check(c->RegisterAction(std::move(reentrantMarker)),"重入 marker 动作登记失败");
+    const auto reentrantMarkOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.reentrantMarker",context);
+    check(outerMarked&&nestedMarkDisposition==InteractionInternal::ActionTriggerDisposition::Busy
+        &&reentrantMarkOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,
+        "嵌套调用清空外层失败标记");
+    check(c->RemoveAction("application.reentrantMarker"),"重入 marker 动作卸载失败");
     ActionContext foreignContext;foreignContext.viewId="first";
     const auto rejectedDelivery=InteractionControllerAccess::SetBoundaryDisposition(*c,foreignContext,
         InteractionInternal::ActionTriggerDisposition::Invalid);
     check(rejectedDelivery==InteractionInternal::TriggerDispositionDelivery::ContextRejected,"非活跃 context writer 未被拒绝");
+    InteractionInternal::TriggerDispositionDelivery wrongThreadDelivery=InteractionInternal::TriggerDispositionDelivery::Delivered;
+    InteractionInternal::ActionTriggerDisposition wrongThreadDisposition=InteractionInternal::ActionTriggerDisposition::Completed;
+    std::thread wrongThread([&]{
+        wrongThreadDelivery=InteractionControllerAccess::SetBoundaryDisposition(*c,context,
+            InteractionInternal::ActionTriggerDisposition::Invalid);
+        wrongThreadDisposition=InteractionControllerAccess::TriggerDetailed(*c,"interaction.confirm",context).disposition;
+    });
+    wrongThread.join();
+    check(wrongThreadDelivery==InteractionInternal::TriggerDispositionDelivery::ContextRejected,"错误线程 writer 未被拒绝");
+    check(wrongThreadDisposition==InteractionInternal::ActionTriggerDisposition::Unavailable,"错误线程触发必须拒绝");
+    InteractionInternal::TriggerDispositionDelivery activeForeignDelivery=InteractionInternal::TriggerDispositionDelivery::Delivered;
+    ApplicationAction activeForeignWriter;activeForeignWriter.info.actionId="application.activeForeignWriter";activeForeignWriter.info.ownerId="application";
+    activeForeignWriter.execute=[c,&activeForeignDelivery](const ActionContext& ctx){
+        (void)InteractionControllerAccess::SetBoundaryDisposition(*c,ctx,
+            InteractionInternal::ActionTriggerDisposition::Invalid);
+        ActionContext foreign;foreign.viewId="first";
+        activeForeignDelivery=InteractionControllerAccess::SetBoundaryDisposition(*c,foreign,
+            InteractionInternal::ActionTriggerDisposition::Failed);
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+    };
+    check(c->RegisterAction(std::move(activeForeignWriter)),"活跃外层 writer 动作登记失败");
+    const auto activeForeignOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.activeForeignWriter",context);
+    check(activeForeignDelivery==InteractionInternal::TriggerDispositionDelivery::ContextRejected
+        &&activeForeignOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Invalid,
+        "活跃外层期间错误 context 串扰了外层 slot");
+    check(c->RemoveAction("application.activeForeignWriter"),"活跃外层 writer 动作卸载失败");
+    check(InteractionControllerAccess::SetOwner(*c,"first","cancel.owner"),"cancel 哨兵 owner 设置失败");
+    InteractionActionInfo cancelSentinel;cancelSentinel.actionId="interaction.cancel";cancelSentinel.ownerId="cancel.owner";cancelSentinel.isTriggerable=true;
+    int cancelSentinelExecutions=0;
+    check(InteractionControllerAccess::Register(*c,cancelSentinel,{"first"},
+        [&](const ActionContext&){++cancelSentinelExecutions;
+            return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);}),
+        "cancel 哨兵动作登记失败");
     InteractionControllerAccess::SetCaptureCancel(*c,[](const ActionContext&)->ActionTriggerResult {
         throw std::runtime_error("cancel throw");
     });
     const auto cancelThrowOutcome=InteractionControllerAccess::TriggerDetailed(*c,"interaction.cancel",context);
     InteractionControllerAccess::SetCaptureCancel(*c,{});
     check(cancelThrowOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,"cancel 异常未强制 Failed");
+    check(cancelSentinelExecutions==0,"cancel 异常后仍执行了 selected 动作");
+    check(InteractionControllerAccess::SetOwner(*c,"first",{}),"cancel 哨兵 owner 复位失败");
+    int fallbackNestedExecutions=0;
+    ApplicationAction fallbackNested;fallbackNested.info.actionId="application.fallbackNested";fallbackNested.info.ownerId="application";
+    fallbackNested.execute=[&](const ActionContext&){++fallbackNestedExecutions;
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
+    check(c->RegisterAction(std::move(fallbackNested)),"fallback 嵌套动作登记失败");
+    InteractionInternal::ActionTriggerOutcome fallbackNestedOutcome;
+    InteractionControllerAccess::SetFallbackAction(*c,[c,&fallbackNestedOutcome](std::string_view,
+        const ActionContext& ctx){
+        (void)InteractionControllerAccess::SetBoundaryDisposition(*c,ctx,
+            InteractionInternal::ActionTriggerDisposition::Invalid);
+        fallbackNestedOutcome=InteractionControllerAccess::TriggerDetailed(*c,"application.fallbackNested",ctx);
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+    });
+    const auto fallbackSlotOutcome=InteractionControllerAccess::TriggerDetailed(*c,"interaction.unregistered.fallback",context);
+    check(fallbackNestedOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Busy,"fallback 内重入未在 Busy 早退");
+    check(fallbackNestedExecutions==0,"fallback 内重入执行了内层动作");
+    check(fallbackSlotOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Invalid,"fallback 内重入清空外层 slot");
+    bool fallbackMarked=false;
+    InteractionInternal::ActionTriggerDisposition fallbackMarkNestedDisposition=InteractionInternal::ActionTriggerDisposition::Unavailable;
+    InteractionControllerAccess::SetFallbackAction(*c,[c,&fallbackMarked,&fallbackMarkNestedDisposition](std::string_view,
+        const ActionContext& ctx){
+        fallbackMarked=InteractionControllerAccess::MarkTriggerFailed(*c,ctx);
+        fallbackMarkNestedDisposition=InteractionControllerAccess::TriggerDetailed(*c,"application.fallbackNested",ctx).disposition;
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+    });
+    const auto fallbackMarkOutcome=InteractionControllerAccess::TriggerDetailed(*c,"interaction.unregistered.fallback",context);
+    check(fallbackMarked&&fallbackMarkNestedDisposition==InteractionInternal::ActionTriggerDisposition::Busy
+        &&fallbackMarkOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,
+        "fallback 内重入清空外层失败标记");
+    int fallbackReentryCount=0;
+    InteractionInternal::ActionTriggerDisposition fallbackSelfDisposition=InteractionInternal::ActionTriggerDisposition::Unavailable;
+    InteractionControllerAccess::SetFallbackAction(*c,[c,&fallbackReentryCount,&fallbackSelfDisposition](std::string_view id,
+        const ActionContext& ctx){
+        // 旧实现无调用守卫时这里会递归；上限保护让回归表现为断言失败而不是爆栈。
+        if(++fallbackReentryCount>1) return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+        fallbackSelfDisposition=InteractionControllerAccess::TriggerDetailed(*c,id,ctx).disposition;
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+    });
+    (void)InteractionControllerAccess::TriggerDetailed(*c,"interaction.unregistered.fallback",context);
+    check(fallbackReentryCount==1&&fallbackSelfDisposition==InteractionInternal::ActionTriggerDisposition::Busy,
+        "fallback 自身重入未在 Busy 早退");
+    InteractionControllerAccess::SetFallbackAction(*c,{});
+    check(c->RemoveAction("application.fallbackNested"),"fallback 嵌套动作卸载失败");
+    InteractionController fallbackStopController;
+    InteractionControllerAccess::Start(fallbackStopController,{{"stopView",InteractionViewClass::Slice}},{},{});
+    ActionContext fallbackStopContext;fallbackStopContext.viewId="stopView";
+    bool capturedStateAlive=false;
+    {
+        auto capturedState=std::make_shared<int>(11);
+        InteractionControllerAccess::SetFallbackAction(fallbackStopController,
+            [c=&fallbackStopController,capturedState,&capturedStateAlive](std::string_view,
+                const ActionContext& ctx){
+                InteractionControllerAccess::Stop(*c);
+                capturedStateAlive=(*capturedState==11);
+                if(capturedStateAlive)(void)InteractionControllerAccess::MarkTriggerFailed(*c,ctx);
+                return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+            });
+        capturedState.reset();
+        const auto fallbackStopOutcome=InteractionControllerAccess::TriggerDetailed(
+            fallbackStopController,"interaction.fallbackStop",fallbackStopContext);
+        check(capturedStateAlive&&fallbackStopOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Failed,
+            "fallback 内 Stop 后捕获状态丢失或失败未投递");
+        check(!InteractionControllerAccess::GetIsValid(fallbackStopController),"fallback 内 Stop 后控制器仍有效");
+    }
+    InteractionController importStopController;
+    InteractionControllerAccess::Start(importStopController,{{"importView",InteractionViewClass::Slice}},{},{});
+    struct StopOnOverrideBindings final : IInputBindings {
+        InteractionController* controller=nullptr;
+        mutable int calls=0;
+        InputBindingOverride GetOverride(std::string_view,InputBinding&) const noexcept override {
+            ++calls;
+            InteractionControllerAccess::Stop(*controller);
+            return InputBindingOverride::UseDefault;
+        }
+    } stopOnOverride;
+    stopOnOverride.controller=&importStopController;
+    const auto importStopResult=InteractionControllerAccess::ImportBindingsDetailed(
+        importStopController,stopOnOverride,BindingScope::ViewArea());
+    check(importStopResult.status==InteractionInternal::BindingStatus::Failed,
+        "GetOverride 内 Stop 后导入未安全失败");
+    check(stopOnOverride.calls==1,"GetOverride 内 Stop 后仍继续调用外部回调");
+    check(!InteractionControllerAccess::GetIsValid(importStopController),"导入回调 Stop 后控制器仍有效");
     ApplicationAction stopMark;stopMark.info.actionId="application.stopMark";stopMark.info.ownerId="application";
     stopMark.execute=[c](const ActionContext& ctx){
         InteractionControllerAccess::Stop(*c);
