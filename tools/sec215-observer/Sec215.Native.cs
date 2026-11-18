@@ -74,6 +74,22 @@ namespace Sec215
         public int dwThreadId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FILETIME
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    public sealed class ProcessHandleIdentity
+    {
+        public IntPtr Handle { get; internal set; }
+        public int Pid { get; internal set; }
+        public string ImagePath { get; internal set; }
+        public long CreationTicksUtc { get; internal set; }
+        public bool IdentityComplete { get; internal set; }
+    }
+
     public sealed class SuspendedProcess
     {
         public int Pid { get; internal set; }
@@ -139,6 +155,9 @@ namespace Sec215
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int pid);
@@ -313,6 +332,60 @@ namespace Sec215
             if (h == IntPtr.Zero) return false;
             try { return IsInJob(h, job); }
             finally { CloseHandle(h); }
+        }
+
+        public static ProcessHandleIdentity OpenProcessIdentity(int pid, bool includeTerminate)
+        {
+            uint access = PROCESS_QUERY_LIMITED_INFORMATION;
+            if (includeTerminate) access |= PROCESS_TERMINATE;
+            IntPtr h = OpenProcess(access, false, pid);
+            var result = new ProcessHandleIdentity
+            {
+                Handle = h,
+                Pid = pid,
+                ImagePath = null,
+                CreationTicksUtc = 0,
+                IdentityComplete = false
+            };
+            if (h == IntPtr.Zero) return result;
+            try
+            {
+                result.ImagePath = GetProcessPath(h);
+                FILETIME creation, exit, kernel, user;
+                if (GetProcessTimes(h, out creation, out exit, out kernel, out user))
+                {
+                    long fileTime = ((long)creation.dwHighDateTime << 32) | (uint)creation.dwLowDateTime;
+                    try { result.CreationTicksUtc = DateTime.FromFileTimeUtc(fileTime).Ticks; }
+                    catch { result.CreationTicksUtc = 0; }
+                }
+                result.IdentityComplete = (!string.IsNullOrWhiteSpace(result.ImagePath) && result.CreationTicksUtc > 0);
+                if (!result.IdentityComplete)
+                {
+                    CloseHandle(h);
+                    result.Handle = IntPtr.Zero;
+                }
+                return result;
+            }
+            catch
+            {
+                if (h != IntPtr.Zero) CloseHandle(h);
+                result.Handle = IntPtr.Zero;
+                result.IdentityComplete = false;
+                return result;
+            }
+        }
+
+        public static bool TerminateProcessByHandle(IntPtr hProcess, uint exitCode, int waitMs)
+        {
+            if (hProcess == IntPtr.Zero) return false;
+            bool terminated = TerminateProcess(hProcess, exitCode);
+            WaitForSingleObject(hProcess, (uint)Math.Max(0, waitMs));
+            return terminated;
+        }
+
+        public static void CloseProcessHandle(IntPtr hProcess)
+        {
+            if (hProcess != IntPtr.Zero) CloseHandle(hProcess);
         }
 
         private static string GetProcessPath(IntPtr processHandle)

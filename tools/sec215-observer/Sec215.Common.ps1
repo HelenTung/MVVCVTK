@@ -7,12 +7,21 @@ function ConvertTo-Sec215UtcTicks {
     if ($null -eq $Value) { return $null }
     if ($Value -is [datetime]) { return $Value.ToUniversalTime().Ticks }
     if ($Value -is [datetimeoffset]) { return $Value.UtcTicks }
+    if ($Value -is [int64] -or $Value -is [int] -or $Value -is [long]) { return [int64]$Value }
     $text = [string]$Value
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
     try {
         $parsed = [datetimeoffset]::Parse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
         return $parsed.UtcTicks
     } catch { return $null }
+}
+
+function ConvertTo-Sec215MicrosecondTicks {
+    param($Value)
+    $ticks = ConvertTo-Sec215UtcTicks $Value
+    if ($null -eq $ticks) { return $null }
+    $value64 = [int64]$ticks
+    return [int64]($value64 - ($value64 % 10))
 }
 
 function Write-Sec215AtomicJson {
