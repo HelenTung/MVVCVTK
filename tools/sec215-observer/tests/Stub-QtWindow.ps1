@@ -20,7 +20,16 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = [Math]::Max(1000, $AutoCloseMs)
 $timer.add_Tick({ $timer.Stop(); $form.Close() })
 $form.add_Shown({
-    $ready = [ordered]@{ pid = $PID; hwnd = [int64]$form.Handle; title = $form.Text; at = [DateTime]::UtcNow.ToString('o') }
+    $processStartTimeUtc = $null
+    $executablePath = $null
+    $commandLine = $null
+    try { $processStartTimeUtc = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o') } catch {}
+    try { $executablePath = [string](Get-Process -Id $PID -ErrorAction Stop).Path } catch {}
+    try { $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $PID) -ErrorAction Stop; if ($cim) { $commandLine = [string]$cim.CommandLine } } catch {}
+    $ready = [ordered]@{
+        pid = $PID; hwnd = [int64]$form.Handle; title = $form.Text; at = [DateTime]::UtcNow.ToString('o')
+        processStartTimeUtc = $processStartTimeUtc; executablePath = $executablePath; commandLine = $commandLine
+    }
     [IO.File]::WriteAllText($readyPath, ($ready | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding -ArgumentList $false))
     $timer.Start()
     $form.Activate()
