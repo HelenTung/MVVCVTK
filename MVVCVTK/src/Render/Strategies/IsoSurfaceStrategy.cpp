@@ -758,13 +758,8 @@ private:
         }
         m_nativeIndexObject = nullptr;
         if (entry->mapperRefs > 0) --entry->mapperRefs;
-        // 已失效窗口的条目在归还后立即退役（不做 GL）。
-        try {
-            RetireInvalidatedSharedIndexEntries(GetSharedIndexBufferStore());
-        }
-        catch (...) {
-            // 维护失败不得影响释放/析构路径。
-        }
+        // 失效条目不在这里退役：窗口释放链的 InvalidateWindowForContext 会在
+        // 同代 current 上下文统一释放；普通路径由下一次 BuildIBO 维护退役。
     }
 
     void RestoreNativeIndexPointer()
