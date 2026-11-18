@@ -368,20 +368,6 @@ private:
     QHash<SessionRuntime*, QString> m_runtimeKeys;
     // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。
     std::vector<ViewSlot> m_viewSlots;
-    // Temporary one-off primary-3d decomposition import repeat state (test-only).
-    int m_decompImportTarget = 0;
-    int m_decompImportIndex = 0;
-    bool m_decompImportScheduled = false;
-    bool m_decompRefreshed = false;
-    bool m_decompActivationConfirmed = false;
-    bool m_decompFrameSeen = false;
-    QString m_decompAcceptedRevision;
-    qulonglong m_decompAcceptedGeneration = 0;
-    qulonglong m_decompActiveBinding = 0;
-    qulonglong m_decompFrameCountAtArm = 0;
-    qint64 m_decompImportDeadlineMs = 0;
-    SessionRuntime* m_decompQueuedRuntime = nullptr;
-    int m_decompQueuedIndex = 0;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
     bool m_dragCapture = false;
     std::vector<qint64> m_dragFrames;
