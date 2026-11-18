@@ -546,8 +546,51 @@ function Get-Sec215ActionOwnerWindow {
     return $null
 }
 
-function Get-Sec215ActionFocusGuardReasons {
-    param(
+function Test-Sec215ActionOcclusionAttribution {
+    param($Guard, [int64]$ExpectedDecoyHwnd = 0, [int]$ExpectedDecoyPid = 0, [int64]$ExpectedWindowHwnd = 0)
+    if ($null -eq $Guard) { return $false }
+    $hitRoot = [int64]$Guard.hitRootHwnd
+    $hitPid = [int]$Guard.hitPid
+    return ($ExpectedDecoyHwnd -gt 0 -and $ExpectedDecoyPid -gt 0 -and $hitRoot -gt 0 -and $hitPid -gt 0 -and
+        [int64]$Guard.foregroundHwnd -eq $ExpectedWindowHwnd -and
+        $hitRoot -eq $ExpectedDecoyHwnd -and $hitPid -eq $ExpectedDecoyPid -and
+        $hitRoot -ne $ExpectedWindowHwnd)
+}
+
+function Test-Sec215ActionGuardAdmission {
+    param($Guard, $GuardInvocation, [bool]$DecoyOk = $false, [int]$ExpectedCases = 7)
+    $results = if ($null -ne $Guard) { @($Guard.results) } else { @() }
+    $expectedNames = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
+    $names = @($results | ForEach-Object { [string]$_.name })
+    $namesOk = ($names.Count -eq $ExpectedCases -and @($expectedNames | Where-Object { $names -contains $_ }).Count -eq $ExpectedCases)
+    $stagesOk = $false
+    $attributionOk = $false
+    $preemptorOk = $false
+    if ($null -ne $Guard) {
+        function Get-CheckValues($Object) {
+            if ($null -eq $Object) { return @() }
+            if ($Object -is [System.Collections.IDictionary]) { return @($Object.Values) }
+            return @($Object.PSObject.Properties | ForEach-Object { $_.Value })
+        }
+        $stageValues = @(Get-CheckValues $Guard.stageChecks)
+        $attributionValues = @(Get-CheckValues $Guard.attributionChecks)
+        $preemptorValues = @(Get-CheckValues $Guard.preemptorChecks)
+        $stagesOk = ($stageValues.Count -eq 7 -and @($stageValues | Where-Object { $_ -ne $true }).Count -eq 0)
+        $attributionOk = ($attributionValues.Count -eq 3 -and @($attributionValues | Where-Object { $_ -ne $true }).Count -eq 0)
+        $preemptorOk = ($preemptorValues.Count -eq 2 -and @($preemptorValues | Where-Object { $_ -ne $true }).Count -eq 0)
+    }
+    $countsComplete = ($results.Count -eq $ExpectedCases -and @($results | Where-Object { $null -eq $_.sendAttemptDelta -or $null -eq $_.sendSuccessDelta -or $null -eq $_.unreleasedKeyCount -or $null -eq $_.unreleasedMouseCount }).Count -eq 0)
+    $zeroSend = ($countsComplete -and @($results | Where-Object { [int]$_.sendAttemptDelta -ne 0 -or [int]$_.sendSuccessDelta -ne 0 -or [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
+    $allThrew = ($results.Count -eq $ExpectedCases -and @($results | Where-Object { $_.threw -ne $true }).Count -eq 0)
+    $pass = ($null -ne $GuardInvocation -and $GuardInvocation.exitCode -eq 0 -and $GuardInvocation.result.exists -eq $true -and $GuardInvocation.result.parsed -eq $true -and $GuardInvocation.stdout.exists -eq $true -and $GuardInvocation.stderr.exists -eq $true -and $null -ne $Guard -and $Guard.pass -eq $true -and $allThrew -and $namesOk -and $stagesOk -and $attributionOk -and $preemptorOk -and $zeroSend -and $DecoyOk)
+    return [ordered]@{
+        pass = $pass; cases = $results.Count; namesOk = $namesOk; stagesOk = $stagesOk
+        attributionOk = $attributionOk; preemptorOk = $preemptorOk; zeroSend = $zeroSend
+        allThrew = $allThrew; countsComplete = $countsComplete; decoyOk = $DecoyOk
+    }
+}
+
+function Get-Sec215ActionFocusGuardReasons {    param(
         $Foreground,
         $Focused,
         [int64]$ExpectedWindowHwnd = 0,

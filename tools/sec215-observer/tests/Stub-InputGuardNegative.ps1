@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Title,
     [Parameter(Mandatory = $true)][string]$OutPath,
     [int]$DecoyPid = 0,
-    [string]$DecoyTitle = ''
+    [string]$DecoyTitle = '',
+    [int64]$DecoyHwnd = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -17,8 +18,12 @@ $button = Get-Sec215ActionElementByAutomationId $window 'openVolume'
 if ($null -eq $button) { throw 'synthetic openVolume button not found' }
 $decoy = $null
 if ($DecoyPid -gt 0) {
-    $decoy = Get-Sec215ActionTopWindow -ProcessId $DecoyPid -TitleContains $DecoyTitle
+    if ($DecoyHwnd -le 0) { throw 'decoy hwnd not registered' }
+    $decoy = Get-Sec215ActionTopWindow -ProcessId $DecoyPid -ExactName $DecoyTitle
     if ($null -eq $decoy) { throw 'decoy window not found' }
+    $decoyHandle = [int64](Get-Sec215ActionWindowHandle $decoy)
+    if ($decoyHandle -ne $DecoyHwnd) { throw 'decoy window identity mismatch' }
+    if ([int]$decoy.Current.ProcessId -ne $DecoyPid) { throw 'decoy pid identity mismatch' }
 }
 $buttonRect = $button.Current.BoundingRectangle
 $pointX = [int]($buttonRect.X + ($buttonRect.Width / 2))
@@ -116,9 +121,9 @@ if ($null -ne $decoy) {
             [int]$entry.guard.foregroundPid -ne [int]$entry.guard.expectedWindowPid)
     }
     $occluded = @($results | Where-Object { $_.name -eq 'click-occluded' })[0]
-    $attribution['click-occluded'] = ($null -ne $occluded -and $null -ne $occluded.guard -and
-        [int64]$occluded.guard.foregroundHwnd -eq [int64]$occluded.guard.expectedWindowHwnd -and
-        $null -ne $occluded.guard.hitRootHwnd -and [int64]$occluded.guard.hitRootHwnd -ne [int64]$occluded.guard.expectedWindowHwnd)
+    $attribution['click-occluded'] = if ($null -ne $occluded -and $null -ne $occluded.guard) {
+        Test-Sec215ActionOcclusionAttribution -Guard $occluded.guard -ExpectedDecoyHwnd $DecoyHwnd -ExpectedDecoyPid $DecoyPid -ExpectedWindowHwnd ([int64]$occluded.guard.expectedWindowHwnd)
+    } else { $false }
 }
 $requiredStages = @('negative.keys', 'negative.text', 'negative.click', 'negative.click-point')
 if ($null -ne $decoy) { $requiredStages += @('negative.keys-preempted', 'negative.text-preempted', 'negative.click-occluded') }
@@ -138,6 +143,8 @@ $result = [ordered]@{
     stageChecks = $stageChecks
     attributionChecks = $attribution
     preemptorChecks = $preemptorChecks
+    decoyPid = $DecoyPid
+    decoyHwnd = $DecoyHwnd
     evidence = $evidence
 }
 Write-Sec215AtomicJson -Path $OutPath -Value $result

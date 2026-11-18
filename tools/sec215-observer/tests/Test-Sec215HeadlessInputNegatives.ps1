@@ -128,6 +128,31 @@ $guardZeroFocusReasons = @(Get-Sec215ActionFocusGuardReasons -Foreground $strict
 $strictOk = ($strictForeignReasons -contains 'foreground hwnd 555 != owner 100' -and $strictForeignReasons -contains 'focused pid 32116 != owner pid 200' -and $strictOwnerReasons.Count -eq 0 -and $strictIdentityReasons -contains 'identity-changed' -and $strictNullFocusReasons -contains 'focused element unavailable' -and $strictZeroFocusReasons -contains 'focused pid unavailable' -and $guardNullFocusReasons -contains 'focused element unavailable' -and $guardZeroFocusReasons -contains 'focused pid unavailable')
 $shotSelectionOk = (@(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 100).Count -eq 0 -and @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 200) -contains 'screenshot-hwnd-mismatch' -and @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 0 -ResolvedHwnd 100) -contains 'screenshot-hwnd-unregistered')
 
+# Occlusion attribution: hit root/PID must be positive and strictly equal the registered own
+# decoy. Fake 9901/990 and 0/0 (registered 3001/300) must reject in both the child attribution
+# and the parent admission; only the matching decoy pair passes.
+function New-GuardAdmissionFixture([bool]$ClickAttribution) {
+    $names = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
+    $results = @($names | ForEach-Object { [ordered]@{ name = $_; threw = $true; sendAttemptDelta = 0; sendSuccessDelta = 0; unreleasedKeyCount = 0; unreleasedMouseCount = 0 } })
+    return [ordered]@{
+        pass = $true; results = $results
+        stageChecks = [ordered]@{ 'negative.keys' = $true; 'negative.text' = $true; 'negative.click' = $true; 'negative.click-point' = $true; 'negative.keys-preempted' = $true; 'negative.text-preempted' = $true; 'negative.click-occluded' = $true }
+        attributionChecks = [ordered]@{ 'keys-preempted' = $true; 'text-preempted' = $true; 'click-occluded' = $ClickAttribution }
+        preemptorChecks = [ordered]@{ 'keys-preempted' = $true; 'text-preempted' = $true }
+    }
+}
+$fakeGuardInvocation = [ordered]@{ exitCode = 0; stdout = [ordered]@{ exists = $true }; stderr = [ordered]@{ exists = $true }; result = [ordered]@{ exists = $true; parsed = $true } }
+$occlusionWrongHwnd = [ordered]@{ foregroundHwnd = 100; hitRootHwnd = 9901; hitPid = 990 }
+$occlusionZero = [ordered]@{ foregroundHwnd = 100; hitRootHwnd = 0; hitPid = 0 }
+$occlusionMatch = [ordered]@{ foregroundHwnd = 100; hitRootHwnd = 3001; hitPid = 300 }
+$childWrong = Test-Sec215ActionOcclusionAttribution -Guard $occlusionWrongHwnd -ExpectedDecoyHwnd 3001 -ExpectedDecoyPid 300 -ExpectedWindowHwnd 100
+$childZero = Test-Sec215ActionOcclusionAttribution -Guard $occlusionZero -ExpectedDecoyHwnd 3001 -ExpectedDecoyPid 300 -ExpectedWindowHwnd 100
+$childMatch = Test-Sec215ActionOcclusionAttribution -Guard $occlusionMatch -ExpectedDecoyHwnd 3001 -ExpectedDecoyPid 300 -ExpectedWindowHwnd 100
+$admissionWrong = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFixture $childWrong) -GuardInvocation $fakeGuardInvocation -DecoyOk $true -ExpectedCases 7).pass
+$admissionZero = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFixture $childZero) -GuardInvocation $fakeGuardInvocation -DecoyOk $true -ExpectedCases 7).pass
+$admissionMatch = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFixture $childMatch) -GuardInvocation $fakeGuardInvocation -DecoyOk $true -ExpectedCases 7).pass
+$occlusionOk = ((-not $childWrong) -and (-not $admissionWrong) -and (-not $childZero) -and (-not $admissionZero) -and $childMatch -and $admissionMatch)
+
 # The action harness must load the shared action functions itself and resolve the new record
 # helpers before use; no window or input is involved.
 $functionResolutionOk = ($null -ne (Get-Command New-Sec215ActionGuardInvocationRecord -ErrorAction SilentlyContinue) -and $null -ne (Get-Command New-Sec215ActionAttemptRecord -ErrorAction SilentlyContinue) -and $null -ne (Get-Command Get-Sec215ActionFocusGuardReasons -ErrorAction SilentlyContinue) -and $null -ne (Get-Command Get-Sec215ActionScreenshotIdentityReasons -ErrorAction SilentlyContinue) -and $null -ne (Get-Command Get-Sec215ActionStrictFocusReasons -ErrorAction SilentlyContinue) -and $null -ne (Get-Command Get-Sec215ActionScreenshotSelectionReasons -ErrorAction SilentlyContinue) -and $null -ne (Get-Command Get-Sec215ActionProcessIdentityReasons -ErrorAction SilentlyContinue))
@@ -135,7 +160,7 @@ $harnessText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Test-Sec215Act
 $harnessLoadOk = ($harnessText.IndexOf("Sec215.Actions.Common.ps1") -ge 0 -and $harnessText.IndexOf("Sec215.Actions.Common.ps1") -lt $harnessText.IndexOf('New-Sec215ActionGuardInvocationRecord'))
 $pass = ($results.Count -eq 4 -and $allThrew -and $allZeroSend -and $allZeroPressed -and
     $missingFields.Count -eq 0 -and $hasKeyStage -and $hasTextStage -and $hasClickStage -and
-    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $functionResolutionOk -and $harnessLoadOk)
+    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $occlusionOk -and $functionResolutionOk -and $harnessLoadOk)
 $out = [ordered]@{
     schemaVersion = 1
     at = [DateTime]::UtcNow.ToString('o')
@@ -154,8 +179,13 @@ $out = [ordered]@{
     attemptRecords = [ordered]@{ missing = $missingAttempt; known = $knownAttempt; partial = $partialAttempt; emptyRelease = $emptyReleaseAttempt; emptyReleaseRoundTrip = $emptyReleaseRoundTrip }
     strictFocus = [ordered]@{ foreign = @($strictForeignReasons); owner = @($strictOwnerReasons); identity = @($strictIdentityReasons); nullFocus = @($strictNullFocusReasons); zeroFocus = @($strictZeroFocusReasons); guardNullFocus = @($guardNullFocusReasons); guardZeroFocus = @($guardZeroFocusReasons) }
     screenshotSelection = [ordered]@{ match = @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 100); mismatch = @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 200); unregistered = @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 0 -ResolvedHwnd 100) }
+    occlusion = [ordered]@{
+        wrongHwnd = [ordered]@{ child = $childWrong; parent = $admissionWrong; guard = $occlusionWrongHwnd }
+        zero = [ordered]@{ child = $childZero; parent = $admissionZero; guard = $occlusionZero }
+        match = [ordered]@{ child = $childMatch; parent = $admissionMatch; guard = $occlusionMatch }
+    }
     harnessLoad = [ordered]@{ functionResolution = $functionResolutionOk; dotSourceOrder = $harnessLoadOk }
-    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
+    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
     sendSuccessCount = Get-Sec215ActionSendSuccessCount
     pressedKeys = @(Get-Sec215ActionPressedKeys)

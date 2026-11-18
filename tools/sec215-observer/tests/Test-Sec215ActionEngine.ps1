@@ -139,32 +139,20 @@ try {
     $guardStdout = Join-Path $EvidenceDir 'guard.stdout.log'
     $guardStderr = Join-Path $EvidenceDir 'guard.stderr.log'
     $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut)
-    if ($decoyPid -gt 0) { $guardArgs += @('-DecoyPid', [string]$decoyPid, '-DecoyTitle', $decoyTitle) }
+    if ($decoyPid -gt 0) { $guardArgs += @('-DecoyPid', [string]$decoyPid, '-DecoyTitle', $decoyTitle, '-DecoyHwnd', [string][int64]$decoyReady.hwnd) }
     $guardProcess = Start-Process -FilePath $pwsh -ArgumentList $guardArgs -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $guardStdout -RedirectStandardError $guardStderr
     $guard = Read-Json $guardOut
     $guardInvocation = New-Sec215ActionGuardInvocationRecord -ExitCode $guardProcess.ExitCode -StdoutPath $guardStdout -StderrPath $guardStderr -ResultPath $guardOut -Result $guard
     Write-Json (Join-Path $EvidenceDir 'guard-invocation.json') $guardInvocation
     $guardResults = if ($guard) { @($guard.results) } else { @() }
-    $guardEvidence = if ($guard) { @($guard.evidence) } else { @() }
-    $expectedGuardNames = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
-    $guardNames = @($guardResults | ForEach-Object { [string]$_.name })
-    $guardNamesOk = ($guardNames.Count -eq 7 -and @($expectedGuardNames | Where-Object { $guardNames -contains $_ }).Count -eq 7)
-    $guardStagesOk = $false
-    $guardAttributionOk = $false
-    $guardPreemptorOk = $false
-    if ($null -ne $guard) {
-        $stageValues = @($guard.stageChecks.PSObject.Properties | ForEach-Object { $_.Value })
-        $attributionValues = @($guard.attributionChecks.PSObject.Properties | ForEach-Object { $_.Value })
-        $preemptorValues = @($guard.preemptorChecks.PSObject.Properties | ForEach-Object { $_.Value })
-        $guardStagesOk = ($stageValues.Count -eq 7 -and @($stageValues | Where-Object { $_ -ne $true }).Count -eq 0)
-        $guardAttributionOk = ($attributionValues.Count -eq 3 -and @($attributionValues | Where-Object { $_ -ne $true }).Count -eq 0)
-        $guardPreemptorOk = ($preemptorValues.Count -eq 2 -and @($preemptorValues | Where-Object { $_ -ne $true }).Count -eq 0)
-    }
-    $guardCountsComplete = ($guardResults.Count -eq 7 -and @($guardResults | Where-Object { $null -eq $_.sendAttemptDelta -or $null -eq $_.sendSuccessDelta -or $null -eq $_.unreleasedKeyCount -or $null -eq $_.unreleasedMouseCount }).Count -eq 0)
-    $guardZeroSend = ($guardCountsComplete -and @($guardResults | Where-Object { [int]$_.sendAttemptDelta -ne 0 -or [int]$_.sendSuccessDelta -ne 0 -or [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
-    $allGuardThrew = ($guardResults.Count -eq 7 -and @($guardResults | Where-Object { $_.threw -ne $true }).Count -eq 0)
-    $decoyOk = ($decoyPid -gt 0 -and $null -ne $decoyReady -and $null -ne $targetRegistration -and $null -ne $targetRegistration.decoy -and $null -ne $targetRegistration.decoy.identity)
-    $guardPass = ($guardInvocation.exitCode -eq 0 -and $guardInvocation.result.exists -eq $true -and $guardInvocation.result.parsed -eq $true -and $guardInvocation.stdout.exists -eq $true -and $guardInvocation.stderr.exists -eq $true -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $guardNamesOk -and $guardStagesOk -and $guardAttributionOk -and $guardPreemptorOk -and $guardZeroSend -and $decoyOk)
+    $decoyOk = ($decoyPid -gt 0 -and $null -ne $decoyReady -and [int64]$decoyReady.hwnd -gt 0 -and $null -ne $targetRegistration -and $null -ne $targetRegistration.decoy -and [int64]$targetRegistration.decoy.hwnd -eq [int64]$decoyReady.hwnd -and $null -ne $targetRegistration.decoy.identity)
+    $guardAdmission = Test-Sec215ActionGuardAdmission -Guard $guard -GuardInvocation $guardInvocation -DecoyOk $decoyOk -ExpectedCases 7
+    $guardPass = $guardAdmission.pass
+    $guardNamesOk = $guardAdmission.namesOk
+    $guardStagesOk = $guardAdmission.stagesOk
+    $guardAttributionOk = $guardAdmission.attributionOk
+    $guardPreemptorOk = $guardAdmission.preemptorOk
+    $guardZeroSend = $guardAdmission.zeroSend
     Add-Check 'input_guard_negative' $guardPass ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk)
 
     if ($blockedPid -gt 0) {
