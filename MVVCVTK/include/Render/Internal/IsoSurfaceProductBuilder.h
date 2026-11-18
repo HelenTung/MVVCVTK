@@ -35,6 +35,8 @@ public:
     explicit IsoSurfaceIndexCache(std::vector<unsigned int> indices);
     ~IsoSurfaceIndexCache();
     // 返回常驻索引的共享只读视图；缓存继续持有同一缓冲，可重复取得。
+    // 窄契约：调用方在使用该视图期间必须同时持有其所属产品（由产品owner
+    // 保证几何与租约生命周期）；缓存不单独追踪直接取用者的生命周期。
     std::shared_ptr<const std::vector<unsigned int>> TakeIndices();
     bool GetHasIndices() const;
     std::uint64_t GetExpectedBytes() const noexcept;

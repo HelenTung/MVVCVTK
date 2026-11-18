@@ -1452,12 +1452,11 @@ int GetIsoIndexReleaseFailCount()
     RenderResourceCoordinator resources([lane](RenderLaneWork work) {return lane->Start(std::move(work));});
     auto first = resources.CreateTaskChannel(RenderProductKind::IsoSurface);
     auto second = resources.CreateTaskChannel(RenderProductKind::IsoSurface);
-    IsoSurfaceBuildResult result; std::function<void()> released;
+    IsoSurfaceBuildResult result;
     RenderTaskRequest work; work.requestRevision = 1;
     work.estimatedBytes = *IsoSurfaceProductBuilder::GetEstimatedBytes(request);
     work.work = [&](RenderTaskToken token) {
         result = IsoSurfaceProductBuilder().BuildProduct(request, token);
-        if (result.product) released = token.GetProductBytesRelease(result.product, result.product->meshBytes);
     };
     bool valid = first->StartTask(std::move(work)) == RenderTaskAdmission::Accepted && lane->SendOne()
         && result.product && result.product->triangleIndices;
@@ -1471,23 +1470,26 @@ int GetIsoIndexReleaseFailCount()
         && second->SetCachedActive(2, total, result.product.get()) && second->CompleteActiveBytes(2)
         && second->SetCachedActive(3, 32, other.get()) && valid;
     auto state = resources.GetResourceState();
+    // 常驻索引在多个活共享视图与 active/retiring 转移后仍只计一次；
+    // 低于真实常驻量的预算必须继续被拒绝，不能把仍驻留的索引当已释放。
     valid = valid && upload && total > mesh && state.activeBytes == total + 32
+        && !resources.SetCpuBudgetBytes(total + 32 - 1)
         && !resources.SetCpuBudgetBytes(mesh + 32);
     upload.reset();
-    valid = valid && resources.GetResourceState().activeBytes == total + 32;
-    reader.reset();
-    if (released) {released(); released();} // 重复通知不能再次扣掉mesh。
     state = resources.GetResourceState();
-    valid = valid && result.product->GetActualBytes() == total && state.activeBytes == mesh + 32
-        && state.cacheBytes == 0 && state.pendingBytes == 0 && resources.SetCpuBudgetBytes(mesh + 32)
+    valid = valid && result.product->GetActualBytes() == total && state.activeBytes == total + 32;
+    reader.reset();
+    state = resources.GetResourceState();
+    valid = valid && result.product->GetActualBytes() == total && state.activeBytes == total + 32
+        && state.cacheBytes == 0 && state.pendingBytes == 0 && resources.SetCpuBudgetBytes(total + 32)
         && first->SetCachedActive(4, total, result.product.get()) && first->CompleteActiveBytes(4)
-        && second->RestoreActiveBytes(3) && resources.GetResourceState().activeBytes == mesh;
+        && second->RestoreActiveBytes(3) && resources.GetResourceState().activeBytes == total;
     failures += GetCaseResult(valid,
-        "Explicit product-byte release shrinks shared active/retiring/cache leases once and stale activation cannot recharge released indices") ? 0 : 1;
+        "Resident Iso indices stay booked once across shared views and active/retiring transfers; budgets below the resident total are rejected") ? 0 : 1;
     first.reset(); second.reset(); result.product.reset(); (void)resources.StartStop();
     failures += GetCaseResult(resources.GetResourceState().pendingBytes == 0
         && resources.GetResourceState().cacheBytes == 0,
-        "Released Iso product bookkeeping returns to zero after all channels and cache retire") ? 0 : 1;
+        "Resident Iso product bookkeeping returns to zero after all channels and cache retire") ? 0 : 1;
 
     auto stopLane = std::make_shared<ManualRenderLane>();
     RenderResourceCoordinator stopResources([stopLane](RenderLaneWork task) {return stopLane->Start(std::move(task));});
@@ -1539,9 +1541,11 @@ int GetIsoIndexFailCount()
         && prepared.product->GetActualBytes() == meshBytes + preparedIndices->capacity() * sizeof(unsigned int),
         "Iso batches preserve VTK triangle order, unsigned index type and zero vertex offset with exact retained bytes") ? 0 : 1;
     auto repeatedIndices = prepared.product->triangleIndices->TakeIndices();
+    // 两个活共享视图必须指向同一底层缓冲，而不是各次拷贝出的等值向量。
+    const bool sharesStorage = preparedIndices.get() == repeatedIndices.get();
     preparedIndices.reset();
     failures += GetCaseResult(prepared.product->triangleIndices->GetHasIndices()
-        && repeatedIndices && *repeatedIndices == reference
+        && repeatedIndices && sharesStorage && *repeatedIndices == reference
         && prepared.product->GetActualBytes()
             == meshBytes + repeatedIndices->capacity() * sizeof(unsigned int),
         "An Iso CPU upload cache is reused by later first frames while its immutable mesh stays unchanged") ? 0 : 1;
@@ -1696,6 +1700,8 @@ int GetIsoIndexFailCount()
             valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
                 && strategy.SetProductCommit() && valid;
             (void)pixels(); // Low/Ultra索引均随产品缓存常驻。
+            auto lowDisplay = vtkSmartPointer<vtkPolyData>::New();
+            lowDisplay->DeepCopy(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput());
             const auto beforeReturn = lane->GetStartCount();
             const auto buildsBeforeReturn = resources->GetResourceState().productBuildCount;
             params.isoQuality = VolumeQuality::Ultra;
@@ -1710,19 +1716,25 @@ int GetIsoIndexFailCount()
                 && resources->GetResourceState().pendingBytes == 0 && valid;
             valid = samePixels("quality-return") && valid;
             params.isoQuality = VolumeQuality::Low;
-            valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
-                && strategy.SetProductCommit() && valid;
+            const auto startsBeforeLowReturn = lane->GetStartCount();
+            // 第二次切回已缓存的 Low 同样是缓存命中契约：不得要求任务队列非空。
+            valid = strategy.SetVisualState(params, UpdateFlags::Quality)
+                && strategy.GetTransitionState().status == RenderProductStatus::Active
+                && lane->GetStartCount() == startsBeforeLowReturn
+                && strategy.SetProductCommit()
+                && SameIsoDisplayContent(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput(), lowDisplay.GetPointer())
+                && resources->GetResourceState().pendingBytes == 0 && valid;
             (void)pixels();
             const auto used = resources->GetResourceState();
-            const auto startsBeforeFallback = lane->GetStartCount();
-            // 恰好容纳现存产品，拒绝可选重装配；原几何与原VTK绘制仍成功。
+            const auto startsBeforeBudgetReuse = lane->GetStartCount();
+            // 既有常驻产品缓存在紧预算下仍可直接采用，不触发重装配或新任务。
             params.isoQuality = VolumeQuality::Ultra;
             valid = resources->SetCpuBudgetBytes(used.activeBytes + used.cacheBytes + used.pendingBytes + used.runningBytes)
                 && strategy.SetVisualState(params, UpdateFlags::Quality)
                 && strategy.GetTransitionState().status == RenderProductStatus::Active
-                && lane->GetStartCount() == startsBeforeFallback
+                && lane->GetStartCount() == startsBeforeBudgetReuse
                 && SameIsoDisplayContent(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput(), product->surface.GetPointer()) && valid;
-            valid = samePixels("quality-budget-fallback") && resources->GetResourceState().pendingBytes == 0 && valid;
+            valid = samePixels("quality-budget-reuse") && resources->GetResourceState().pendingBytes == 0 && valid;
         }
         strategy.DetachRenderer(renderer);
         legacy->ReleaseGraphicsResources(window); optimized->ReleaseGraphicsResources(window);
@@ -1755,6 +1767,59 @@ int GetIsoIndexFailCount()
         product->triangleIndices = std::make_unique<IsoSurfaceIndexCache>(std::move(indices));
         return product;
     };
+    // P1 关键回归：同一 key 产品的两个“新mapper首帧”都必须走同步 prepared。
+    // 空索引哨兵把两条路径在输出上分开：prepared 把三角索引数置 0（画面为空），
+    // Superclass::BuildIBO 会从同一表面装配出可见几何。两次独立新策略/新mapper
+    // 首帧都为空，才证明复用同一常驻索引，而不是第二个 mapper 回退原生装配。
+    {
+        const auto emptyIndexProduct = makeProduct(
+            prepared.product->surface, prepared.product->triangleIndicesTime,
+            std::vector<unsigned int>{});
+        const auto hasVisiblePixel = [](const std::vector<unsigned char>& values) {
+            for (std::size_t index = 0; index + 3 < values.size(); index += 4)
+                if (values[index] || values[index + 1] || values[index + 2]) return true;
+            return false;
+        };
+        const auto firstMapperFrame = [&](const char* stage) {
+            auto lane = std::make_shared<ManualRenderLane>();
+            auto resources = std::make_shared<RenderResourceCoordinator>(
+                [lane](RenderLaneWork work) {return lane->Start(std::move(work));});
+            auto services = std::make_shared<RenderStrategyServices>();
+            services->resources = resources;
+            IsoSurfaceStrategy strategy(services);
+            RenderParams params; params.isoQuality = VolumeQuality::Ultra; params.isoValue = 0.0;
+            bool valid = resources->SetIsoSurfaceProduct(request.key, emptyIndexProduct)
+                && strategy.SetRenderInputStamp(request.key.inputStamp)
+                && strategy.SetVisualState(params, UpdateFlags::Quality | UpdateFlags::IsoValue)
+                && strategy.SetInputData(image, nullptr) && strategy.SetProductCommit();
+            auto* actor = vtkActor::SafeDownCast(strategy.GetMainProp());
+            if (!actor) return false;
+            actor->GetProperty()->SetColor(.2, .7, .9);
+            strategy.AttachRenderer(renderer);
+            renderer->GetActiveCamera()->SetPosition(20, 18, 22);
+            renderer->ResetCamera();
+            const auto preparedPixels = pixels();
+            auto legacy = vtkSmartPointer<vtkOpenGLPolyDataMapper>::New();
+            legacy->SetInputData(emptyIndexProduct->surface);
+            legacy->ScalarVisibilityOff();
+            legacy->SetVBOShiftScaleMethod(vtkOpenGLPolyDataMapper::DISABLE_SHIFT_SCALE);
+            actor->SetMapper(legacy);
+            (void)pixels();
+            const auto legacyPixels = pixels();
+            const bool legacyVisible = hasVisiblePixel(legacyPixels);
+            const bool preparedEmpty = !hasVisiblePixel(preparedPixels);
+            if (!legacyVisible || !preparedEmpty)
+                std::cerr << "ISO_INDEX_MAPPER_PATH stage=" << stage
+                    << " legacy_visible=" << legacyVisible
+                    << " prepared_empty=" << preparedEmpty << '\n';
+            strategy.DetachRenderer(renderer);
+            return valid && legacyVisible && preparedEmpty;
+        };
+        const bool firstMapper = firstMapperFrame("first");
+        const bool secondMapper = firstMapperFrame("second");
+        failures += GetCaseResult(firstMapper && secondMapper,
+            "Two new mappers on one cached product both take the prepared IBO path instead of Superclass assembly") ? 0 : 1;
+    }
     auto stale = makeProduct(changed, prepared.product->triangleIndicesTime, reference);
     failures += GetCaseResult(stale->triangleIndicesTime != changed->GetMeshMTime()
         && checkRender(stale, false),
