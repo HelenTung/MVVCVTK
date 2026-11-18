@@ -655,7 +655,21 @@ int GetLifecycleFailCount()
         retryTasks.clear();
         ownerTask();
     }
+    // 异步 Stop 在 owner 派发模式下 0 ms 返回；render lane 未收口时会先停在
+    // render tasks 而不进入 Feature 退休。保持 isDetachFailing，按 owner 节奏
+    // 泵到第一次真实 detach 尝试，再验证 StopPending 被保留。
+    const auto detachDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (retryInteractor
+        && reaperFeature->detachTryCount == 0
+        && VtkAppHostSession::GetPendingStopCount()
+            == pendingBaseCount + 1
+        && std::chrono::steady_clock::now() < detachDeadline) {
+        (void)VtkAppHostSession::SendPendingStops();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const bool isFirstStopRetained = retryInteractor
+        && reaperFeature->detachTryCount >= 1
         && VtkAppHostSession::GetPendingStopCount()
             == pendingBaseCount + 1;
     reaperFeature->isDetachFailing = false;
