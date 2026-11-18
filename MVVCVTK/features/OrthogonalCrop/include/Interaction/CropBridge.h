@@ -24,31 +24,29 @@ struct CropOverlayTarget final {
     std::shared_ptr<FeatureViewService> view;
     std::shared_ptr<OverlayService> overlays;
     std::string viewId;
-    std::weak_ptr<const FeatureViewLease> lease;
-    // Source-only D-14 lease obtained from the Host dispatch boundary.
-    // When set, the bridge prefers it over the Phase 1 public lease.
+    // D-14 source-only lease obtained from the Host dispatch boundary. When the
+    // Host exposed a ViewLeasePort (requiresInternalLease), an empty or expired
+    // internal lease must fail closed; hosts without a port have no lease
+    // contract.
     std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
-    // True when the Host exposed a ViewLeasePort: an empty or expired internal
-    // lease must fail closed instead of falling back to the public projection.
     bool requiresInternalLease=false;
 };
 
 struct CropViewRequest final {
     vtkRenderWindowInteractor* interactor = nullptr;
     vtkRenderer* renderer = nullptr;
-    std::weak_ptr<const FeatureViewLease> lease;
     std::shared_ptr<FeatureViewService> referenceService;
     std::vector<std::shared_ptr<FeatureViewService>> targetServices;
     std::vector<CropOverlayTarget> geometryTargets;
     // Build effects for an explicit Host data candidate without attaching them
     // to the currently visible strategies. Only valid with no existing bindings.
     bool isCandidateOnly=false;
-    // Source-only D-14 lease for the reference view; optional for hosts that
-    // expose no ViewLeasePort. Appended last to keep existing aggregate
-    // initialization unchanged.
+    // D-14 source-only lease for the reference view; required when the Host
+    // exposed a ViewLeasePort. Appended last to keep aggregate initialization
+    // stable.
     std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
     // True when this request came from a Host with a lease port; an empty or
-    // expired internal lease is then a rejection, not a public fallback.
+    // expired internal lease is then a rejection.
     bool requiresInternalLease=false;
 };
 

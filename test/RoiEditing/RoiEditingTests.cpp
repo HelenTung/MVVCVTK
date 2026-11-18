@@ -177,7 +177,7 @@ public:
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
     vtkSmartPointer<vtkRenderWindow> window=vtkSmartPointer<vtkRenderWindow>::New();
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
-    std::shared_ptr<FeatureViewLease> lease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> lease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
 };
 void PumpTestViews(){
     // Render after the owner tick, never recursively from SetRenderNeeded.
@@ -185,7 +185,7 @@ void PumpTestViews(){
     for(auto* view:View::live)if(view->dirty){view->dirty=false;view->window->Render();}
     RoiSparseProjection::Layer::PollFrames();
 }
-class Views final : public FeatureViewDirectory {
+class Views final : public FeatureViewDirectory, public FeatureInternal::ViewLeasePort {
 public:
     std::map<std::string,std::shared_ptr<View>> views;
     std::vector<HostFeatureView> GetViews(const HostViewTargets& targets) const override
@@ -199,7 +199,15 @@ public:
     std::optional<HostInputView> GetInputView(const HostViewTarget& target) const override
     {
         const auto found=views.find(target.viewId); if (found==views.end()) return {};
-        const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor,v.lease};
+        const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor};
+    }
+    std::weak_ptr<const HostInternal::FeatureViewLease> GetLease(
+        std::string_view viewId) const override
+    {
+        const auto found=views.find(std::string(viewId));
+        return found==views.end()
+            ? std::weak_ptr<const HostInternal::FeatureViewLease>{}
+            : found->second->lease;
     }
 };
 // D-14: a directory that also exposes the attach-scoped lease port, matching
@@ -220,7 +228,7 @@ public:
     std::optional<HostInputView> GetInputView(const HostViewTarget& target) const override
     {
         const auto found=views.find(target.viewId); if (found==views.end()) return {};
-        const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor,v.lease};
+        const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor};
     }
     std::weak_ptr<const HostInternal::FeatureViewLease> GetLease(
         std::string_view viewId) const override

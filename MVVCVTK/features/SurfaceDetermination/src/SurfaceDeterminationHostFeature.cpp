@@ -5,6 +5,7 @@
 #include "Data/DataPayloads.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "MappedArrayStorage.h"
 #include "App/Services/FeatureViewService.h"
 
@@ -310,6 +311,14 @@ private:
     };
 
     bool GetIsOwnerThread() const noexcept;
+    bool GetLeaseReady(const std::string& viewId) const
+    {
+        if (!m_views) return false;
+        const auto* port = dynamic_cast<FeatureInternal::ViewLeasePort*>(m_views.get());
+        if (!port) return true;
+        const auto lease = port->GetLease(viewId).lock();
+        return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
+    }
     std::uint64_t GetNextRequestId() noexcept;
     bool GetSourceSame(const VtkImageGridSnapshot& source,
         DataPublishPolicy policy = DataPublishPolicy::RequireCurrentInputs) const;
@@ -1778,8 +1787,7 @@ InteractionResult SurfaceDeterminationHostFeature::Impl::OnObjectInput(const Int
     const auto target=m_host->GetDisplayTarget(event.viewId,"surface");
     if(!generation||!target||target->display.data!=generation->meshRevision||!(target->display.operation==m_displayOperation.operation))return {true,true,true};
     const auto view=m_views->GetInputView({event.viewId,false,HostRenderViewRole::Auxiliary});
-    const auto lease=view?view->lease.lock():nullptr;
-    if(!view||!lease||!lease->GetIsActive()||!lease->GetIsOwnerThread()||!view->renderer)return {true,true,true};
+    if(!view||!GetLeaseReady(event.viewId)||!view->renderer)return {true,true,true};
     std::optional<std::uint64_t> face;
     for(const auto& binding:m_bindings)if(binding.viewId==event.viewId) {
         if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))face=mesh->GetDisplay().GetPickedFace(event.x,event.y,view->renderer);

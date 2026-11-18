@@ -1338,7 +1338,7 @@ FeatureInternal::ViewLeasePort* FeatureInternal::GetViewLeasePort(
 {
     // The per-attachment view directory owns the lease capability; a plain
     // FeatureViewDirectory (tests, independent hosts) has none and features
-    // fall back to the Phase 1 public lease.
+    // treat a missing port as no lease contract (D-14 removed the public lease).
     return dynamic_cast<ViewLeasePort*>(context.views.get());
 }
 

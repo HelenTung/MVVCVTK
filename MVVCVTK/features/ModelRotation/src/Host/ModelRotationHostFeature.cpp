@@ -1,5 +1,6 @@
 #include "Host/ModelRotationHostFeature.h"
 #include "Host/FeatureModelTransformPort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "App/Services/FeatureViewService.h"
 #include "Algorithms/ModelRotationAlgorithm.h"
 
@@ -246,11 +247,19 @@ public:
         return true;
     }
 
+    bool GetLeaseReady(const std::string& viewId) const
+    {
+        if (!m_context.views) return false;
+        const auto* port = dynamic_cast<FeatureInternal::ViewLeasePort*>(m_context.views.get());
+        if (!port) return true;
+        const auto lease = port->GetLease(viewId).lock();
+        return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
+    }
+
     std::optional<Gesture> BuildGesture(const InteractionEvent& event) const
     {
         const auto input = m_context.views->GetInputView({ event.viewId });
-        const auto lease = input ? input->lease.lock() : nullptr;
-        if (!input || !lease || !lease->GetIsActive() || !lease->GetIsOwnerThread()
+        if (!input || !GetLeaseReady(event.viewId)
             || !input->renderer || !input->renderer->GetRenderWindow()) return {};
         auto* camera = input->renderer->GetActiveCamera();
         if (!camera) return {};
@@ -298,8 +307,7 @@ public:
         if (!m_gesture) return false;
         const auto& gesture = *m_gesture;
         const auto input = m_context.views->GetInputView({ gesture.viewId });
-        const auto lease = input ? input->lease.lock() : nullptr;
-        if (!input || !lease || !lease->GetIsActive() || !lease->GetIsOwnerThread()
+        if (!input || !GetLeaseReady(gesture.viewId)
             || !input->renderer || !input->renderer->GetRenderWindow()) return false;
         auto* camera = input->renderer->GetActiveCamera();
         if (!camera) return false;

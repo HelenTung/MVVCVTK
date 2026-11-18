@@ -9,6 +9,7 @@
 #include "Data/DataPayloads.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Services/GapAnalysisService.h"
 
 #include <algorithm>
@@ -184,6 +185,14 @@ private:
     bool ClearComplete();
     bool ClearBorrowed();
     bool GetOwnerThread() const;
+    bool GetLeaseReady(const std::string& viewId) const
+    {
+        if (!m_views) return false;
+        const auto* port = dynamic_cast<FeatureInternal::ViewLeasePort*>(m_views.get());
+        if (!port) return true;
+        const auto lease = port->GetLease(viewId).lock();
+        return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
+    }
 
     GapHostConfig m_config;
     std::unique_ptr<GapAnalysisService> m_service;
@@ -959,8 +968,8 @@ InteractionResult GapHostFeature::Impl::OnObjectInput(const InteractionEvent& ev
     if(!GetOwnerThread()||m_isClosing||m_isRequestPending||m_isExitPending||!m_state.isObjectPickingEnabled||!m_views||!m_host)return {};
     const auto target=m_host->GetDisplayTarget(event.viewId,"gaps");
     if(!target||target->display.data!=m_state.resultSet||!(target->display.operation==m_operation.operation))return {true,true,true};
-    const auto view=m_views->GetInputView({event.viewId,false,HostRenderViewRole::Auxiliary});const auto lease=view?view->lease.lock():nullptr;
-    if(!view||!lease||!lease->GetIsActive()||!lease->GetIsOwnerThread()||!view->renderer)return {true,true,true};
+    const auto view=m_views->GetInputView({event.viewId,false,HostRenderViewRole::Auxiliary});
+    if(!view||!GetLeaseReady(event.viewId)||!view->renderer)return {true,true,true};
     const auto region=m_service->GetPickedRegion(event.viewId,event.x,event.y,view->renderer);
     if(!region)return {true,true,true};
     const bool success=SetObjectSelection({m_state.resultSet,*region,false});

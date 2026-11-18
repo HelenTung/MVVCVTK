@@ -254,15 +254,13 @@ struct Fixture final {
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
     vtkSmartPointer<vtkRenderWindow> window=vtkSmartPointer<vtkRenderWindow>::New();
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
-    std::shared_ptr<FeatureViewLease> lease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
-    std::shared_ptr<HostInternal::FeatureViewLease> internalLease;
-    enum class LeaseMode { Public, Internal, RequiredEmpty, RequiredExpired };
+    enum class LeaseMode { None, Internal, RequiredEmpty, RequiredExpired };
     CropInputSnapshot input;
     std::shared_ptr<CropServiceStub> service;
     CropViewRequest view;
     CropBridge bridge;
     bool ready=false;
-    explicit Fixture(LeaseMode mode=LeaseMode::Public,
+    explicit Fixture(LeaseMode mode=LeaseMode::None,
         std::shared_ptr<HostInternal::FeatureViewLease> internal={}) {
         image->SetDimensions(4,4,4);image->AllocateScalars(VTK_FLOAT,1);
         std::fill_n(static_cast<float*>(image->GetScalarPointer()),64,1.0f);
@@ -270,11 +268,10 @@ struct Fixture final {
         window->SetOffScreenRendering(1);window->SetSize(200,200);window->AddRenderer(renderer);
         interactor->SetRenderWindow(window);
         service=std::make_shared<CropServiceStub>(RenderInputStamp{input.data->self},renderer);
-        view={interactor,renderer,lease,service,{service}};
-        internalLease=std::move(internal);
+        view={interactor,renderer,service,{service}};
         if(mode==LeaseMode::Internal){
             view.requiresInternalLease=true;
-            view.internalLease=internalLease;
+            view.internalLease=internal;
         }else if(mode==LeaseMode::RequiredEmpty){
             view.requiresInternalLease=true;
         }else if(mode==LeaseMode::RequiredExpired){
@@ -673,7 +670,8 @@ bool GetArchiveSourceValidation() {
 }
 
 bool GetSourcePreviewCommit() {
-    Fixture f;if(!f.ready)return false;
+    auto lease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    Fixture f(Fixture::LeaseMode::Internal,lease);if(!f.ready)return false;
     const auto root=f.bridge.GetHistory().rootNodeId;
     const auto a=Append(f.bridge,root);if(!Flush(f.bridge,f.window))return false;
     auto other=f.input.data->self;++other.generation;
@@ -694,7 +692,7 @@ bool GetSourcePreviewCommit() {
     f.window->Render();
     if(!f.service->SetCandidateView()||!f.bridge.GetSourceCommitReady(*prepared))return false;
     // Host 的数据提交线性化点之后，即使业务 lease 刚停也必须完成无失败接管。
-    if(!f.lease->StopLease())return false;
+    if(!lease->StopLease())return false;
     f.bridge.SetSourceCommit(std::move(*prepared));f.service->CompleteCandidate();
     return Check(f.bridge.GetHistory().appliedHead==root&&f.bridge.GetHistory().totalNodeCount==2
         &&f.service->GetEffectStateInternal().activeRevision==f.service->GetCurrentState().activeRevision,
@@ -702,10 +700,11 @@ bool GetSourcePreviewCommit() {
 }
 
 bool GetStoppedLeaseCleanup() {
-    Fixture f;if(!f.ready)return false;
+    auto lease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    Fixture f(Fixture::LeaseMode::Internal,lease);if(!f.ready)return false;
     const auto a=Append(f.bridge,f.bridge.GetHistory().rootNodeId);if(!Flush(f.bridge,f.window))return false;
     const auto b=Append(f.bridge,a.nodeId);
-    if(!f.lease->StopLease()||!f.bridge.ClearBindings())return false;
+    if(!lease->StopLease()||!f.bridge.ClearBindings())return false;
     if(!Check(f.bridge.GetOutcome(b.requestId)->status==CropEditStatus::Cancelled&&f.bridge.GetHistory().appliedHead==a.nodeId,
         "stopped lease could not finalize accepted request cancellation"))return false;
     return Check(f.bridge.ClearDocument()&&f.bridge.GetHistory().documentId==0,"empty closed document retained Root");
@@ -729,8 +728,9 @@ public:
 };
 bool GetGeometryProjectionLifecycle() {
     Fixture f;if(!f.ready)return false;
+    auto firstLease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
     auto first=std::make_shared<GeometryPort>();
-    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,first,"slice",f.lease}};
+    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,first,"slice",firstLease,true}};
     if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropSphere())return false;
     const auto nodes=f.bridge.GetHistory().totalNodeCount;
     const int attached=first->attachCount;
@@ -739,14 +739,14 @@ bool GetGeometryProjectionLifecycle() {
         && first->attachCount==attached && f.bridge.GetHistory().totalNodeCount==nodes,
         "None-mode reentry lost geometry or changed business history"))return false;
     auto second=std::make_shared<GeometryPort>();
-    auto newLease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
-    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,second,"slice",newLease}};
+    auto newLease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,second,"slice",newLease,true}};
     if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropCylinder())return false;
     if(!Check(first->attached.empty() && second->attached.size()==1,
         "same view ID with a new lease retained the old geometry port"))return false;
     auto failing=std::make_shared<GeometryPort>();failing->isFailing=true;
     failing->onFailure=[&]{f.service->isDirtyFailing=true;};
-    f.view.geometryTargets.push_back({HostRenderViewRole::FrontBackSlice,f.service,failing,"other",newLease});
+    f.view.geometryTargets.push_back({HostRenderViewRole::FrontBackSlice,f.service,failing,"other",newLease,true});
     const auto dirty=f.service->dirtyCount;
     if(!f.bridge.StartView(f.view))return false;
     try { (void)f.bridge.SwitchCropSphere(); } catch(const std::runtime_error&) {}
@@ -777,13 +777,13 @@ bool GetInternalLeasePreference() {
     auto foreign=std::make_shared<HostInternal::FeatureViewLease>(std::thread::id{});
     Fixture rejected(Fixture::LeaseMode::Internal,foreign);
     return Check(!rejected.ready,
-        "foreign internal lease was accepted because the public lease was live");
+        "foreign internal lease was accepted");
 }
 bool GetGeometryInternalLeasePreference() {
     Fixture f;
     auto port=std::make_shared<GeometryPort>();
     auto internal=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
-    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,port,"slice",f.lease,internal}};
+    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,port,"slice",internal,true}};
     if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropSphere())return false;
     if(!Check(port->attached.size()==1,
         "active internal geometry lease did not attach its overlay"))return false;
@@ -794,11 +794,11 @@ bool GetGeometryInternalLeasePreference() {
 }
 bool GetRequiredInternalLeaseFailClosed() {
     // A Host-owned request whose internal lease is empty or expired must be
-    // rejected even while the unchanged public lease is still active.
+    // rejected even when no other lease is available.
     Fixture empty(Fixture::LeaseMode::RequiredEmpty);
     Fixture expired(Fixture::LeaseMode::RequiredExpired);
     if(!Check(!empty.ready && !expired.ready,
-        "required internal lease with empty/expired weak fell back to the live public lease"))return false;
+        "required internal lease with empty/expired weak was accepted"))return false;
 
     Fixture f;
     auto emptyPort=std::make_shared<GeometryPort>();
@@ -809,9 +809,9 @@ bool GetRequiredInternalLeaseFailClosed() {
         expiredWeak=temporary;
     }
     f.view.geometryTargets={
-        {HostRenderViewRole::TopDownSlice,f.service,emptyPort,"slice",f.lease,
+        {HostRenderViewRole::TopDownSlice,f.service,emptyPort,"slice",
             std::weak_ptr<const HostInternal::FeatureViewLease>{},true},
-        {HostRenderViewRole::FrontBackSlice,f.service,expiredPort,"front",f.lease,
+        {HostRenderViewRole::FrontBackSlice,f.service,expiredPort,"front",
             expiredWeak,true}};
     if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropSphere())return false;
     return Check(emptyPort->attached.empty()&&expiredPort->attached.empty(),

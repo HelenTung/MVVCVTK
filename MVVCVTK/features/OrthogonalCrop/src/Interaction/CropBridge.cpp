@@ -100,21 +100,17 @@ CropFailure GetPreviewFailure(RenderEffectFailure failure) {
     if(failure==RenderEffectFailure::ResourceLimit)return CropFailure::ResourceLimit;
     return CropFailure::PreviewNotReady;
 }
-// D-14: prefer the source-only lease when the Host exposed a lease port;
-// the public projection remains the Phase 1 fallback.
+// D-14: lease verification is port-driven. A target that carries a live
+// internal lease is checked; a Host-owned request with an empty/expired lease
+// fails closed; hosts without a lease port have no lease contract.
 bool GetTargetLeaseReady(const CropOverlayTarget& target) {
     if (const auto internal=target.internalLease.lock())
         return internal->GetIsActive()&&internal->GetIsOwnerThread();
-    // A Host-owned lease port that yielded an empty or expired lease must not
-    // fall back to the still-active public projection.
-    if (target.requiresInternalLease) return false;
-    const auto lease=target.lease.lock();
-    return lease&&lease->GetIsActive()&&lease->GetIsOwnerThread();
+    return !target.requiresInternalLease;
 }
 std::shared_ptr<const void> GetTargetLeaseIdentity(const CropOverlayTarget& target) {
     if (const auto internal=target.internalLease.lock()) return internal;
-    if (target.requiresInternalLease) return {};
-    return target.lease.lock();
+    return {};
 }
 
 }
@@ -343,8 +339,7 @@ private:
     CropPlaneWidget m_planeWidget;
     CropInputSnapshot m_input;
     std::shared_ptr<FeatureViewService> m_referenceService;
-    std::weak_ptr<const FeatureViewLease> m_lease;
-    // D-14 source-only lease; takes precedence over m_lease when present.
+    // D-14 source-only lease; empty when the Host exposed no lease port.
     std::weak_ptr<const HostInternal::FeatureViewLease> m_internalLease;
     bool m_hasInternalLease = false;
     std::vector<TargetBinding> m_targets;
@@ -453,13 +448,10 @@ bool CropBridge::Impl::StartViewInput(
     const CropViewRequest& request,
     std::optional<CropInputSnapshot> input)
 {
-    const auto lease = request.lease.lock();
     const auto internalLease = request.internalLease.lock();
-    const bool isLeaseReady = request.requiresInternalLease
-        ? (internalLease && internalLease->GetIsActive() && internalLease->GetIsOwnerThread())
-        : (internalLease
-            ? internalLease->GetIsActive() && internalLease->GetIsOwnerThread()
-            : (lease && lease->GetIsActive() && lease->GetIsOwnerThread()));
+    const bool isLeaseReady = internalLease
+        ? (internalLease->GetIsActive() && internalLease->GetIsOwnerThread())
+        : !request.requiresInternalLease;
     if (!m_isAccepting
         || m_sourceGate->isPending
         || m_buildTask
@@ -474,15 +466,7 @@ bool CropBridge::Impl::StartViewInput(
         const auto currentInternal = m_internalLease.lock();
         if (m_hasInternalLease != static_cast<bool>(internalLease)) return false;
         if (currentInternal && currentInternal.get() != internalLease.get()) return false;
-    } else {
-        const auto currentLease = m_lease.lock();
-        if (currentLease
-            && currentLease.get() != lease.get()
-            && m_referenceService) {
-            return false;
-        }
     }
-    m_lease = lease;
     m_internalLease = request.internalLease;
     // The port requirement survives an empty/expired lease so GetLeaseReady
     // stays fail-closed for Host-owned requests.
@@ -668,15 +652,12 @@ bool CropBridge::Impl::StartViewInput(
 
 bool CropBridge::Impl::ClearBindings()
 {
-    const auto lease = m_lease.lock();
     const auto internalLease = m_internalLease.lock();
     // StopLease 先关闭业务入口，owner thread 随后仍必须能够完成确定性清理。
-    const bool isForeignLease = m_hasInternalLease
-        ? (internalLease && !internalLease->GetIsOwnerThread())
-        : (lease && !lease->GetIsOwnerThread());
+    const bool isForeignLease = internalLease
+        && !internalLease->GetIsOwnerThread();
     const bool isBoundWithoutLease = m_hasInternalLease
-        ? (!internalLease && !m_targets.empty())
-        : (!lease && !m_targets.empty());
+        && !internalLease && !m_targets.empty();
     if (!GetOwnerReady() || isForeignLease || isBoundWithoutLease || m_sourceGate->isPending) {
         return false;
     }
@@ -699,7 +680,6 @@ bool CropBridge::Impl::ClearBindings()
     m_commands.SetCancelled(m_tree);
     m_referenceService.reset();
     ClearTargets();
-    m_lease.reset();
     m_internalLease.reset();
     m_hasInternalLease = false;
     return true;
@@ -707,16 +687,11 @@ bool CropBridge::Impl::ClearBindings()
 
 bool CropBridge::Impl::GetLeaseReady() const
 {
-    if (m_hasInternalLease) {
-        const auto internal = m_internalLease.lock();
-        return internal
-            && internal->GetIsActive()
-            && internal->GetIsOwnerThread();
-    }
-    const auto lease = m_lease.lock();
-    return lease
-        && lease->GetIsActive()
-        && lease->GetIsOwnerThread();
+    if (!m_hasInternalLease) return true;
+    const auto internal = m_internalLease.lock();
+    return internal
+        && internal->GetIsActive()
+        && internal->GetIsOwnerThread();
 }
 
 bool CropBridge::Impl::SetCropInput(CropInputSnapshot input)

@@ -17,7 +17,6 @@
 #include <vector>
 
 class FeatureViewService;
-class FeatureViewLease;
 class OverlayService;
 class vtkRenderer;
 class vtkRenderWindowInteractor;
@@ -31,8 +30,6 @@ struct HostInputView final {
     HostFeatureView view;
     vtkRenderer* renderer = nullptr;
     vtkRenderWindowInteractor* interactor = nullptr;
-    // B2 Phase 1 deprecated; removal in B4.
-    std::weak_ptr<const FeatureViewLease> lease;
 };
 
 // 所有 Feature 共用一份输入基元；具体 Feature 的按键集合留在各自模块。

@@ -198,7 +198,7 @@ private:
     public:
         FeatureLeasePort(
             std::weak_ptr<FeatureViewService> port,
-            std::weak_ptr<const FeatureViewLease> lease)
+            std::weak_ptr<const HostInternal::FeatureViewLease> lease)
             : m_port(std::move(port))
             , m_lease(std::move(lease))
         {
@@ -224,14 +224,14 @@ private:
         std::shared_ptr<FeatureViewService> GetPort() const;
 
         std::weak_ptr<FeatureViewService> m_port;
-        std::weak_ptr<const FeatureViewLease> m_lease;
+        std::weak_ptr<const HostInternal::FeatureViewLease> m_lease;
     };
 
     class OverlayLeasePort final : public OverlayService {
     public:
         OverlayLeasePort(
             std::weak_ptr<OverlayService> port,
-            std::weak_ptr<const FeatureViewLease> lease)
+            std::weak_ptr<const HostInternal::FeatureViewLease> lease)
             : m_port(std::move(port))
             , m_lease(std::move(lease))
         {
@@ -248,7 +248,7 @@ private:
         std::shared_ptr<OverlayService> GetPort() const;
 
         std::weak_ptr<OverlayService> m_port;
-        std::weak_ptr<const FeatureViewLease> m_lease;
+        std::weak_ptr<const HostInternal::FeatureViewLease> m_lease;
     };
 
     struct ViewLeasePorts final {
@@ -282,9 +282,8 @@ private:
 
     std::vector<HostRenderViewRuntime> m_views;
     std::vector<ViewLeasePorts> m_leasePorts;
-    std::shared_ptr<FeatureViewLease> m_lease;
-    // D-14 source-only lease projected through FeatureInternal::ViewLeasePort.
-    std::shared_ptr<HostInternal::FeatureViewLease> m_internalLease;
+    // D-14: session lease is source-only; no public lease projection remains.
+    std::shared_ptr<HostInternal::FeatureViewLease> m_lease;
     std::map<std::string, std::vector<std::shared_ptr<AppFeaturePort>>>
         m_featureViews;
     std::shared_ptr<ViewDirectory> m_directory;
@@ -822,9 +821,7 @@ bool HostViewRuntimeRegistry::Impl::Build(
         m_uploadContexts.clear();
     }
 
-    auto nextLease = std::make_shared<FeatureViewLease>(
-        std::this_thread::get_id());
-    auto nextInternalLease = std::make_shared<HostInternal::FeatureViewLease>(
+    auto nextLease = std::make_shared<HostInternal::FeatureViewLease>(
         std::this_thread::get_id());
     std::shared_ptr<AppTaskExecutor> nextTaskExecutor;
     std::shared_ptr<HistogramConverter> nextHistogram;
@@ -891,7 +888,6 @@ bool HostViewRuntimeRegistry::Impl::Build(
     m_views = std::move(nextViews);
     m_leasePorts = std::move(nextLeasePorts);
     m_lease = std::move(nextLease);
-    m_internalLease = std::move(nextInternalLease);
     m_taskExecutor = std::move(nextTaskExecutor);
     m_isHostDriven = core.isHostDriven;
     m_frameRuntime->SetDriveMode(core.isHostDriven
@@ -1556,14 +1552,14 @@ std::weak_ptr<const HostInternal::FeatureViewLease>
 HostViewRuntimeRegistry::Impl::GetViewLease(
     const std::string& viewId) const
 {
-    if (viewId.empty() || !m_internalLease
-        || !m_internalLease->GetIsActive()
-        || !m_internalLease->GetIsOwnerThread()) {
+    if (viewId.empty() || !m_lease
+        || !m_lease->GetIsActive()
+        || !m_lease->GetIsOwnerThread()) {
         return {};
     }
     // Exact view only: D-14 does not infer a lease from a role or a stale id.
     if (!GetViewById(viewId)) return {};
-    return m_internalLease;
+    return m_lease;
 }
 
 std::shared_ptr<OverlayService>
@@ -1598,7 +1594,6 @@ HostViewRuntimeRegistry::Impl::GetInputView(
     input.view.role = view->config.role;
     input.renderer = view->context->GetRenderer();
     input.interactor = view->context->GetInteractor();
-    input.lease = m_lease;
     if (!input.renderer || !input.interactor) {
         return std::nullopt;
     }
@@ -2112,7 +2107,6 @@ bool HostViewRuntimeRegistry::Impl::StopLease()
     if (!m_lease) {
         m_frameRuntime->Clear();
         m_leasePorts.clear();
-        m_internalLease.reset();
         m_views.clear();
         m_loadCommit.reset();
         m_renderServices.reset();
@@ -2171,11 +2165,9 @@ bool HostViewRuntimeRegistry::Impl::StopLease()
     // 先确认 lease 已停止，再提交 wrapper/runtime 释放；即使以后
     // StopLease 增加新的失败条件，也不会留下半清理状态。
     if (!m_lease->StopLease()) return false;
-    if (m_internalLease && !m_internalLease->StopLease()) return false;
     m_frameRuntime->Clear();
     m_leasePorts.clear();
     m_lease.reset();
-    m_internalLease.reset();
 
     // 释放顺序固定为 context → App/Interaction/Render/Feature adapters。
     for (auto& view : m_views) view.context.reset();

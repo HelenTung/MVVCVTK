@@ -985,25 +985,20 @@ public:
             }
         }
     }
-    // D-14: the attach-scoped lease port is authoritative when present; the
-    // Phase 1 public projection remains only for hosts with no port. Owner and
-    // active checks are identical on both lease values, and an unknown or
-    // stopped internal lease fails closed instead of falling back.
-    bool GetLeaseReady(const std::string& viewId,
-        const std::weak_ptr<const FeatureViewLease>& fallback) const
+    // D-14: the attach-scoped lease port is authoritative. A Host with a port
+    // must return a live owner-thread lease; a plain FeatureViewDirectory
+    // (tests, independent hosts) has no lease contract.
+    bool GetLeaseReady(const std::string& viewId) const
     {
-        if (m_leasePort) {
-            const auto lease = (!viewId.empty()
-                ? m_leasePort->GetLease(viewId)
-                : std::weak_ptr<const HostInternal::FeatureViewLease>{}).lock();
-            return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
-        }
-        const auto lease = fallback.lock();
+        if (!m_leasePort) return true;
+        const auto lease = (!viewId.empty()
+            ? m_leasePort->GetLease(viewId)
+            : std::weak_ptr<const HostInternal::FeatureViewLease>{}).lock();
         return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
     }
     bool GetReferenceLeaseReady() const
     {
-        return GetLeaseReady(m_referenceViewId, m_lease);
+        return GetLeaseReady(m_referenceViewId);
     }
     bool GetDraftCurrent()const{
         if(!m_state.hasDraft)return true;const auto stamp=m_reference?m_reference->GetRenderInputStamp():std::nullopt;
@@ -1941,7 +1936,7 @@ public:
             binding.service->RemoveOverlay(binding.overlay);
             try { (void)binding.view->SetRenderNeeded(); } catch (...) {}
         }
-        m_bindings.clear(); m_state.hasDraft=false; m_state.draft.reset(); m_request={}; m_reference.reset(); m_lease.reset();m_referenceViewId.clear();
+        m_bindings.clear(); m_state.hasDraft=false; m_state.draft.reset(); m_request={}; m_reference.reset();m_referenceViewId.clear();
         m_state.preview.reset();m_draftReaders.reset();m_draftMesh.reset();m_history.clear();m_redo.clear();m_state.undoCount=m_state.redoCount=0;
         if(m_host)(void)m_host->SetInputOwner("roi-editing",false);
         return true;
@@ -2170,7 +2165,7 @@ public:
         if(!m_views || !m_state.hasDraft)return false;
         const auto input=m_views->GetInputView({viewId});
         if(!input)return false;
-        if(!GetLeaseReady(viewId,input->lease))return false;
+        if(!GetLeaseReady(viewId))return false;
         const auto port=m_views->GetFeaturePort(viewId);
         const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
         return stamp && stamp->dataRevision==m_request.definition.source;
@@ -2374,7 +2369,7 @@ public:
         }
         if(event.phase!=InputPhase::Begin && event.phase!=InputPhase::Update && event.phase!=InputPhase::End)return {};
         const auto input=m_views->GetInputView({event.viewId});if(!input || !input->renderer)return {};
-        if(!GetLeaseReady(event.viewId,input->lease))return {};
+        if(!GetLeaseReady(event.viewId))return {};
         const auto port=m_views->GetFeaturePort(event.viewId);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
         if(!stamp || stamp->dataRevision!=m_request.definition.source)return {};
         const bool slice=input->view.role==HostRenderViewRole::TopDownSlice || input->view.role==HostRenderViewRole::FrontBackSlice || input->view.role==HostRenderViewRole::LeftRightSlice;
@@ -2512,7 +2507,7 @@ public:
         const bool reference3D=input->view.role==HostRenderViewRole::Primary3D || input->view.role==HostRenderViewRole::Composite3D;
         const bool referenceSlice=input->view.role==HostRenderViewRole::TopDownSlice || input->view.role==HostRenderViewRole::FrontBackSlice || input->view.role==HostRenderViewRole::LeftRightSlice;
         if(!reference3D && !referenceSlice)return RoiError::Unavailable;
-        if (!GetLeaseReady(input->view.id, input->lease)) return RoiError::Unavailable;
+        if (!GetLeaseReady(input->view.id)) return RoiError::Unavailable;
         auto reference=m_views->GetFeaturePort(input->view.id);
         const auto stamp=reference ? reference->GetRenderInputStamp():std::nullopt;
         if (!stamp || stamp->dataRevision!=request.definition.source) return RoiError::SourceMismatch;
@@ -2543,7 +2538,7 @@ public:
             const auto primary=m_data->GetDataBinding(graph,primaryVolumeBinding);
             if (primary && primary->target==request.definition.source) m_request.expectedSourceBinding=primary;
         }
-        m_reference=std::move(reference); m_lease=input->lease;
+        m_reference=std::move(reference);
         m_referenceViewId=input->view.id;
         // 所有候选先准备好；部分挂载失败保留清理失败的资源，供 Detach 重试。
         for (auto& binding:prepared) {
@@ -2582,9 +2577,7 @@ public:
     std::shared_ptr<TrustedDataPort> m_data;
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<FeatureViewService> m_reference;
-    std::weak_ptr<const FeatureViewLease> m_lease;
-    // D-14 attach-scoped lease capability; the public lease above stays as the
-    // Phase 1 projection and independent-test fallback.
+    // D-14 attach-scoped lease capability; no public lease projection remains.
     FeatureInternal::ViewLeasePort* m_leasePort = nullptr;
     std::string m_referenceViewId;
     std::shared_ptr<const FeatureInternal::InputReads> m_draftReaders;
@@ -2652,7 +2645,7 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
     if (m_impl->m_state.isAttached || !context.data || !context.views) return false;
     m_impl->m_owner=std::this_thread::get_id(); m_impl->m_data=context.data; m_impl->m_views=context.views;m_impl->m_host=context.host;
     // D-14: attach-scoped lease capability. Independent test hosts expose no
-    // port and keep the Phase 1 public lease fallback.
+    // port and therefore have no lease contract.
     m_impl->m_leasePort=FeatureInternal::GetViewLeasePort(context);
     const auto weak=weak_from_this();
     if(context.host && !weak.expired()) {

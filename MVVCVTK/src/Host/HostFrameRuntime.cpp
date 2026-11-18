@@ -31,7 +31,7 @@ void HostFrameRuntime::SetDriveMode(const HostDriveMode mode) noexcept
 }
 
 HostFrameRuntime::HostFrameRuntime(std::vector<HostRenderViewRuntime>& views,
-    const std::shared_ptr<FeatureViewLease>& lease,
+    const std::shared_ptr<HostInternal::FeatureViewLease>& lease,
     std::function<std::vector<std::string>(const HostRenderViewRuntime&)> onFeatureIds)
     : m_views(views), m_lease(lease), m_onFeatureIds(std::move(onFeatureIds))
 {

@@ -667,7 +667,6 @@ bool CropHostFeature::Impl::Document::StartCrop(
     CropViewRequest request;
     request.interactor = referenceView->interactor;
     request.renderer = referenceView->renderer;
-    request.lease = referenceView->lease;
     request.internalLease = m_leasePort
         ? m_leasePort->GetLease(referenceView->view.id)
         : std::weak_ptr<const HostInternal::FeatureViewLease>{};
@@ -681,7 +680,6 @@ bool CropHostFeature::Impl::Document::StartCrop(
             request.targetServices.push_back(port);
             const auto inputView=m_views->GetInputView({view.id});
             request.geometryTargets.push_back({view.role,port,m_views->GetOverlayPort(view.id),view.id,
-                inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{},
                 m_leasePort&&inputView ? m_leasePort->GetLease(view.id)
                     : std::weak_ptr<const HostInternal::FeatureViewLease>{},
                 m_leasePort != nullptr});
@@ -1540,7 +1538,6 @@ bool CropHostFeature::Impl::ForceAmbiguousViewForTest(const std::string& viewId)
         CropViewRequest view;
         view.interactor = reference->interactor;
         view.renderer = reference->renderer;
-        view.lease = reference->lease;
         view.internalLease = m_leasePort
             ? m_leasePort->GetLease(reference->view.id)
             : std::weak_ptr<const HostInternal::FeatureViewLease>{};
@@ -1558,8 +1555,6 @@ bool CropHostFeature::Impl::ForceAmbiguousViewForTest(const std::string& viewId)
             const auto inputView = m_context.views->GetInputView({ item.id });
             view.geometryTargets.push_back({ item.role, port,
                 m_context.views->GetOverlayPort(item.id), item.id,
-                inputView ? inputView->lease
-                          : std::weak_ptr<const FeatureViewLease>{},
                 m_leasePort && inputView
                     ? m_leasePort->GetLease(item.id)
                     : std::weak_ptr<const HostInternal::FeatureViewLease>{},
@@ -2636,7 +2631,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
     admission.documentId=history.documentId;admission.rootNodeId=history.rootNodeId;admission.stateRevision=history.stateRevision;
     const auto& target=*request.target;const auto reference=m_context.views->GetInputView(target.referenceView);
     if(!reference||!next->GetTargetsValid(target.targetViews))return reject(CropFailure::PreviewNotReady);
-    CropViewRequest view;view.interactor=reference->interactor;view.renderer=reference->renderer;view.lease=reference->lease;
+    CropViewRequest view;view.interactor=reference->interactor;view.renderer=reference->renderer;
     view.internalLease=m_leasePort?m_leasePort->GetLease(reference->view.id):std::weak_ptr<const HostInternal::FeatureViewLease>{};
     view.requiresInternalLease=m_leasePort!=nullptr;
     view.referenceService=m_context.views->GetFeaturePort(reference->view.id);view.isCandidateOnly=true;
@@ -2646,7 +2641,6 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
         view.targetServices.push_back(port);ids.push_back(item.id);
         const auto inputView=m_context.views->GetInputView({item.id});
         view.geometryTargets.push_back({item.role,port,m_context.views->GetOverlayPort(item.id),item.id,
-            inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{},
             m_leasePort&&inputView ? m_leasePort->GetLease(item.id)
                 : std::weak_ptr<const HostInternal::FeatureViewLease>{},
             m_leasePort != nullptr});

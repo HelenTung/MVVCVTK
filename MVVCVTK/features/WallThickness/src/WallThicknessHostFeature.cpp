@@ -6,6 +6,7 @@
 #include "App/Services/FeatureViewService.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Render/Contracts/OverlayService.h"
 
 #include <algorithm>
@@ -118,6 +119,14 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
     bool GetOwner() const
     {
         return m_state.isAttached && m_ownerThread == std::this_thread::get_id();
+    }
+    bool GetLeaseReady(const std::string& viewId) const
+    {
+        if (!m_context.views) return false;
+        const auto* port = dynamic_cast<FeatureInternal::ViewLeasePort*>(m_context.views.get());
+        if (!port) return true;
+        const auto lease = port->GetLease(viewId).lock();
+        return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
     }
     std::uint64_t NextId()
     {
@@ -316,8 +325,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
             return {};
         const auto view =
             m_context.views->GetInputView({event.viewId, false, HostRenderViewRole::Auxiliary});
-        const auto lease = view ? view->lease.lock() : nullptr;
-        if (!view || !lease || !lease->GetIsActive() || !lease->GetIsOwnerThread())
+        if (!view || !GetLeaseReady(event.viewId))
             return {};
         for (auto &b : m_bindings)
             if (b.viewId == event.viewId)

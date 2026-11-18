@@ -1,5 +1,6 @@
 // 测试用途：验证宿主运行时的视图上下文、帧租约、渲染更新与完成通知。
 #include "Host/Internal/HostFrameRuntime.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/Internal/PartCaptureGuard.h"
 #include "App/Services/PrimaryDataActivation.h"
@@ -96,8 +97,8 @@ public:
 };
 struct FrameFixture final {
     std::vector<HostRenderViewRuntime> views{2};
-    std::shared_ptr<FeatureViewLease> lease =
-        std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> lease =
+        std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
     std::shared_ptr<UpdateProbe> updates[2] = {
         std::make_shared<UpdateProbe>(), std::make_shared<UpdateProbe>() };
     std::shared_ptr<ContextProbe> contexts[2] = {
@@ -491,7 +492,7 @@ struct RealCandidateFixture final {
     std::shared_ptr<SharedStateBroadcaster> events = std::make_shared<SharedStateBroadcaster>();
     std::shared_ptr<SharedInteractionState> state = std::make_shared<SharedInteractionState>(events);
     std::vector<HostRenderViewRuntime> views{3};
-    std::shared_ptr<FeatureViewLease> lease = std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> lease = std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
     std::array<AppFactoryResult, 3> ports;
     std::array<std::shared_ptr<ContextProbe>, 3> contexts;
     std::array<std::vector<std::shared_ptr<CandidateStrategyProbe>>, 3> strategies;
