@@ -18,6 +18,7 @@
 #include <vtkPiecewiseFunction.h>
 #include <vtkImageData.h>
 #include <vtkMatrix4x4.h>
+#include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkPointData.h>
 #include <vtkRenderWindow.h>
@@ -825,6 +826,11 @@ std::optional<std::uint64_t> VolumeStrategy::GetGpuFreeBytes() const
         return std::nullopt;
     }
     renderWindow->MakeCurrent();
+    // Generic(Qt) 窗口的 IsCurrent() 只回读 CurrentStatus：查询前先置 false，
+    // 仅本次宿主回调写回 true 才判 current（与 IsoSurfaceStrategy 的失败闭合一致）。
+    if (auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(renderWindow)) {
+        generic->SetIsCurrent(false);
+    }
     if (!renderWindow->IsCurrent()) return std::nullopt;
 
     // 清除早先命令留下的 error，随后只判断本次显存查询是否有效。
@@ -1754,6 +1760,11 @@ bool VolumeStrategy::PrepareGpuRender(vtkRenderer* renderer)
         return true;
     }
     context->MakeCurrent();
+    // Generic(Qt) 窗口的 IsCurrent() 只回读 CurrentStatus：查询前先置 false，
+    // 仅本次宿主回调写回 true 才判 current（与 IsoSurfaceStrategy 的失败闭合一致）。
+    if (auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(context)) {
+        generic->SetIsCurrent(false);
+    }
     if (!context->IsCurrent()) return false;
     if (m_resources && m_gpuContext && m_gpuContext.GetPointer() != context) {
         (void)m_resources->ClearGpuReservation(m_gpuContext, this);

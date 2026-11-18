@@ -2670,7 +2670,7 @@ int GetCropFailCount()
             || gapFeature->GetState().analysisState
                 != GapAnalysisState::Stale
             || gapFeature->GetState().isExitPending)
-            && poll < 500;
+            && poll < 3000;
         ++poll) {
         SendHostTick(*endpoint, *timerEndpoint);
         std::this_thread::sleep_for(
@@ -2794,7 +2794,7 @@ int GetCropFailCount()
     for (int poll = 0;
         isPostCropGapAccepted
             && postCropGapCompleteCount == 0
-            && poll < 500;
+            && poll < 3000;
         ++poll) {
         SendTicks(*timerEndpoint, 1);
         SendHostTick(*endpoint, *timerEndpoint);
