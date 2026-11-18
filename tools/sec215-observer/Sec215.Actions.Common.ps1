@@ -696,7 +696,7 @@ function Test-Sec215ActionBlockedPrecondition {
 # late exception keeps already entered cases (unknown fields stay null); an early focus
 # failure legitimately records zero entered cases.
 function New-Sec215ActionGuardFailureRecord {
-    param([string]$FirstCause, [string]$Stage, $Target, $Decoy, $CaseState = @{}, [int]$EnteredCases = 0, $Results = @(), $Evidence = @())
+    param([string]$FirstCause, [string]$Stage, $Target, $Decoy, $CaseState = @{}, [int]$EnteredCases = 0, $Results = @(), $Evidence = @(), $InitialReadiness = $null)
     $names = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
     $perCase = @()
     foreach ($name in $names) {
@@ -720,11 +720,18 @@ function New-Sec215ActionGuardFailureRecord {
         results = @($Results)
         perCase = @($perCase)
         evidence = @($Evidence)
+        initialReadiness = $InitialReadiness
         stageChecks = [ordered]@{}
         attributionChecks = [ordered]@{}
         preemptorChecks = [ordered]@{}
         nativeCounts = [ordered]@{ known = $false; attempted = $null; succeeded = $null; releasedKeys = $null; releasedMouse = $null }
     }
+}
+
+function Get-Sec215ActionInitialReadinessReasons {
+    param($Foreground, $Focused, [int64]$ExpectedHwnd = 0, [int]$ExpectedPid = 0, $ExpectedIdentity, [int]$ObservedProcessId = 0, [string]$ObservedProcessStartTimeUtc = '', [string]$ObservedExecutablePath = '')
+    $identityReasons = @(Get-Sec215ActionProcessIdentityReasons -ExpectedIdentity $ExpectedIdentity -ObservedProcessId $ObservedProcessId -ObservedProcessStartTimeUtc $ObservedProcessStartTimeUtc -ObservedExecutablePath $ObservedExecutablePath)
+    return @(Get-Sec215ActionStrictFocusReasons -Foreground $Foreground -Focused $Focused -ExpectedHwnd $ExpectedHwnd -ExpectedPid $ExpectedPid -IdentityReasons $identityReasons)
 }
 
 function Get-Sec215ActionFocusGuardReasons {    param(

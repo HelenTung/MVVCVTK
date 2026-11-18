@@ -5,6 +5,7 @@ param(
     [int]$DecoyPid = 0,
     [string]$DecoyTitle = '',
     [int64]$DecoyHwnd = 0,
+    [int64]$WindowHwnd = 0,
     [string]$FailurePath = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -28,7 +29,7 @@ function Write-StubFailure([string]$Stage, $ErrorRecord) {
         $failure = New-Sec215ActionGuardFailureRecord -FirstCause ([string]$ErrorRecord.Exception.Message) -Stage $Stage `
             -Target ([ordered]@{ hwnd = [int64]$script:Sec215TargetHwnd; pid = [int]$script:Sec215TargetPid; identity = $script:Sec215TargetIdentity }) `
             -Decoy ([ordered]@{ hwnd = [int64]$DecoyHwnd; pid = [int]$DecoyPid; identity = $script:Sec215DecoyIdentity }) `
-            -CaseState $script:Sec215CaseState -EnteredCases $script:Sec215EnteredCases -Results $script:Sec215CompletedResults.ToArray() -Evidence $evidence
+            -CaseState $script:Sec215CaseState -EnteredCases $script:Sec215EnteredCases -Results $script:Sec215CompletedResults.ToArray() -Evidence $evidence -InitialReadiness $script:Sec215InitialReadiness
         $writePath = $FailurePath
         if ([string]::IsNullOrWhiteSpace($writePath)) { $writePath = $OutPath }
         if (Test-Path -LiteralPath $writePath -PathType Leaf) {
@@ -52,8 +53,34 @@ try {
         executablePath = [string]$targetProcess.Path
     }
 } catch { $script:Sec215TargetIdentity = $null }
-$script:Sec215StubStage = 'focus-synthetic'
-if (-not (Focus-Sec215ActionWindow $window)) { throw 'synthetic window focus failed' }
+$script:Sec215StubStage = 'verify-target'
+if ($WindowHwnd -le 0) { throw 'registered window hwnd missing' }
+if ($script:Sec215TargetHwnd -ne $WindowHwnd) { throw 'synthetic window hwnd mismatch' }
+if ($script:Sec215TargetPid -ne $WindowPid) { throw 'synthetic window pid mismatch' }
+$script:Sec215StubStage = 'initial-readiness'
+$readinessForeground = Get-Sec215ActionForegroundInfo
+$readinessFocused = Get-Sec215ActionFocusedElement
+$observedStart = ''
+$observedPath = ''
+try {
+    $observedProcess = Get-Process -Id $script:Sec215TargetPid -ErrorAction Stop
+    $observedStart = $observedProcess.StartTime.ToUniversalTime().ToString('o')
+    $observedPath = [string]$observedProcess.Path
+} catch {}
+$readinessReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $readinessForeground -Focused $readinessFocused -ExpectedHwnd ([int64]$WindowHwnd) -ExpectedPid ([int]$WindowPid) -ExpectedIdentity $script:Sec215TargetIdentity -ObservedProcessId ([int]$script:Sec215TargetPid) -ObservedProcessStartTimeUtc $observedStart -ObservedExecutablePath $observedPath)
+$script:Sec215InitialReadiness = [ordered]@{
+    at = Get-Sec215UtcNow
+    expectedHwnd = [int64]$WindowHwnd
+    expectedPid = [int]$WindowPid
+    foregroundHwnd = [int64]$readinessForeground.hwnd
+    foregroundPid = [int]$readinessForeground.processId
+    focusedPid = if ($null -ne $readinessFocused) { [int]$readinessFocused.processId } else { $null }
+    focusedAutomationId = if ($null -ne $readinessFocused) { [string]$readinessFocused.automationId } else { $null }
+    identityOk = (@($readinessReasons | Where-Object { $_ -like 'identity-*' -or $_ -eq 'window-process-unavailable' }).Count -eq 0)
+    reasons = @($readinessReasons)
+    ready = ($readinessReasons.Count -eq 0)
+}
+if ($readinessReasons.Count -gt 0) { throw ('initial window not ready: ' + ($readinessReasons -join '; ')) }
 $script:Sec215StubStage = 'resolve-button'
 $button = Get-Sec215ActionElementByAutomationId $window 'openVolume'
 if ($null -eq $button) { throw 'synthetic openVolume button not found' }
@@ -205,6 +232,7 @@ $result = [ordered]@{
     preemptorChecks = $preemptorChecks
     decoyPid = $DecoyPid
     decoyHwnd = $DecoyHwnd
+    initialReadiness = $script:Sec215InitialReadiness
     evidence = $evidence
 }
 Write-Sec215AtomicJson -Path $OutPath -Value $result

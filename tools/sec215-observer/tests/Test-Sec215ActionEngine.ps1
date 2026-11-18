@@ -146,7 +146,7 @@ try {
     $guardFailurePath = Join-Path $EvidenceDir ('guard-failure-' + [guid]::NewGuid().ToString('N') + '.json')
     $guardStdout = Join-Path $EvidenceDir 'guard.stdout.log'
     $guardStderr = Join-Path $EvidenceDir 'guard.stderr.log'
-    $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut, '-FailurePath', $guardFailurePath)
+    $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-WindowHwnd', [string][int64]$ready.hwnd, '-Title', $title, '-OutPath', $guardOut, '-FailurePath', $guardFailurePath)
     if ($decoyPid -gt 0) { $guardArgs += @('-DecoyPid', [string]$decoyPid, '-DecoyTitle', $decoyTitle, '-DecoyHwnd', [string][int64]$decoyReady.hwnd) }
     $guardProcess = Start-Process -FilePath $pwsh -ArgumentList $guardArgs -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $guardStdout -RedirectStandardError $guardStderr
     $guardFormalResult = Read-Json $guardOut
