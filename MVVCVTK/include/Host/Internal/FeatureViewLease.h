@@ -3,7 +3,7 @@
 #include <atomic>
 #include <thread>
 
-// Source-only lease value; the public FeatureViewLease remains until B2/B4.
+// Source-only lease value; the public FeatureViewLease was removed in B4c-6.
 namespace HostInternal {
 
 class FeatureViewLease final {

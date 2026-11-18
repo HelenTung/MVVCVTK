@@ -33,7 +33,8 @@ public:
     virtual ~DataArrayStorage() noexcept = default;
     virtual void* Allocate(std::size_t bytes, std::size_t alignment) = 0;
     virtual void Deallocate(void* data, std::size_t bytes, std::size_t alignment) noexcept = 0;
-    // B2 Phase 1 deprecated; removal in B4.
+    // Thread-local allocator hook consumed by DataArrayAllocator and mapped
+    // storage scopes.
     static std::shared_ptr<DataArrayStorage>& GetCurrent() {
         thread_local std::shared_ptr<DataArrayStorage> storage;
         return storage;

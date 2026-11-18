@@ -378,8 +378,8 @@ private:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<TrustedDataPort> m_data;
     std::shared_ptr<FeatureHostControl> m_host;
-    // D-14: attach-scoped source-only lease capability; null hosts keep the
-    // Phase 1 public lease fallback.
+    // D-14: attach-scoped source-only lease capability; a null port means the
+    // host has no lease contract.
     FeatureInternal::ViewLeasePort* m_leasePort = nullptr;
     CropHostState m_dataState;
     std::shared_ptr<const DataInternal::VtkPreparedDataView> m_resultPrepared;

@@ -40,7 +40,8 @@ struct RoiEditingState final {
     RoiReadSnapshot preview;
     std::uint64_t previewRevision = 0;
     std::size_t undoCount = 0, redoCount = 0;
-    // B2 Phase 1 deprecated; removal in B4.
+    // D-10: computing/saving are the deferred-admission indicators; the public
+    // pending error value is gone.
     bool isComputing = false, isSaving = false;
     RoiError displayError = RoiError::None;
     RoiDisplayStatus displayStatus = RoiDisplayStatus::Empty;

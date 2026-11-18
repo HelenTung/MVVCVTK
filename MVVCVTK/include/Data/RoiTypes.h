@@ -329,7 +329,7 @@ struct RoiOperationResult final {
     DataCommitId commitId = 0;
     std::string message;
     // 临时候选绑定输入、参数和输出几何；不进入正式 ROI 或归档。
-    // B2 Phase 1 deprecated; removal in B4.
+    // 生产来源元数据；随结果记录用于诊断与报告。
     DataProvenance provenance;
 };
 
