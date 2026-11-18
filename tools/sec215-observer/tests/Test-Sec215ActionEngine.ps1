@@ -39,6 +39,8 @@ function Get-ProcessIdentityRecord([int]$ProcessId) {
 $targetRegistration = $null
 $guardInvocation = $null
 $roundStop = $null
+$blockedPrecondition = $null
+$blockedActionIdentity = $null
 $targetReadyValid = $false
 $targetIdentityStable = $false
 $actionResults = New-Object System.Collections.Generic.List[object]
@@ -153,20 +155,22 @@ try {
     $guardAttributionOk = $guardAdmission.attributionOk
     $guardPreemptorOk = $guardAdmission.preemptorOk
     $guardZeroSend = $guardAdmission.zeroSend
-    Add-Check 'input_guard_negative' $guardPass ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk)
+    Add-Check 'input_guard_negative' $guardPass ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk + $(if ($guard -and [string]$guard.firstCause) { ' cause=' + [string]$guard.firstCause + ' stage=' + [string]$guard.stage } else { '' }))
 
     if ($blockedPid -gt 0) {
         $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
-        $blockedActivateOk = ($blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendAttemptCount -eq 0 -and [int]$blockedActivate.result.sendSuccessCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
-        Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' attempts=' + [string]$blockedActivate.result.sendAttemptCount + ' successes=' + [string]$blockedActivate.result.sendSuccessCount + ' error=' + [string]$blockedActivate.result.error } else { 'no result' })
+        $blockedActionIdentity = Get-ProcessIdentityRecord $blockedPid
+        $blockedPrecondition = Test-Sec215ActionBlockedPrecondition -Ready $blockedReady -ReadyIdentity $targetRegistration.blocked.identity -ActionIdentity $blockedActionIdentity -FocusEvidence @($blockedActivate.result.focusEvidence)
+        $blockedActivateOk = ($blockedPrecondition.ok -eq $true -and $blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendAttemptCount -eq 0 -and [int]$blockedActivate.result.sendSuccessCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
+        Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' attempts=' + [string]$blockedActivate.result.sendAttemptCount + ' successes=' + [string]$blockedActivate.result.sendSuccessCount + ' classification=' + [string]$blockedPrecondition.classification + ' reasons=' + (@($blockedPrecondition.reasons) -join ';') + ' error=' + [string]$blockedActivate.result.error } else { 'no result classification=' + [string]$blockedPrecondition.classification })
         $blockedOrdinary = Invoke-EngineAction 'I0002_OPEN_IMPORT' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
         $ordinaryFocus = if ($blockedOrdinary.result) { @($blockedOrdinary.result.focusEvidence) } else { @() }
         $strictRefusals = @($ordinaryFocus | Where-Object { $_.result -eq 'strict-observe-only' -and @($_.reasons).Count -gt 0 -and $null -eq $_.setResult })
         $hardFocusAttempts = @($ordinaryFocus | Where-Object { $null -ne $_.setResult -or $_.result -eq 'not-foreground' })
-        $blockedOrdinaryOk = ($blockedOrdinary.exitCode -eq 2 -and $null -ne $blockedOrdinary.result -and $blockedOrdinary.result.success -eq $false -and $blockedOrdinary.result.stopRequired -eq $true -and $blockedOrdinary.result.inputSent -eq $false -and [int]$blockedOrdinary.result.sendAttemptCount -eq 0 -and [int]$blockedOrdinary.result.sendSuccessCount -eq 0 -and [string]$blockedOrdinary.result.error -match 'focus failed before action' -and $strictRefusals.Count -ge 1 -and $hardFocusAttempts.Count -eq 0)
-        Add-Check 'action_denied_fails_closed' $blockedOrdinaryOk $(if ($blockedOrdinary.result) { 'exit=' + $blockedOrdinary.exitCode + ' attempts=' + [string]$blockedOrdinary.result.sendAttemptCount + ' successes=' + [string]$blockedOrdinary.result.sendSuccessCount + ' strictRefusals=' + $strictRefusals.Count + ' hardFocus=' + $hardFocusAttempts.Count + ' error=' + [string]$blockedOrdinary.result.error } else { 'no result' })
+        $blockedOrdinaryOk = ($blockedPrecondition.ok -eq $true -and $blockedOrdinary.exitCode -eq 2 -and $null -ne $blockedOrdinary.result -and $blockedOrdinary.result.success -eq $false -and $blockedOrdinary.result.stopRequired -eq $true -and $blockedOrdinary.result.inputSent -eq $false -and [int]$blockedOrdinary.result.sendAttemptCount -eq 0 -and [int]$blockedOrdinary.result.sendSuccessCount -eq 0 -and [string]$blockedOrdinary.result.error -match 'focus failed before action' -and $strictRefusals.Count -ge 1 -and $hardFocusAttempts.Count -eq 0)
+        Add-Check 'action_denied_fails_closed' $blockedOrdinaryOk $(if ($blockedOrdinary.result) { 'exit=' + $blockedOrdinary.exitCode + ' attempts=' + [string]$blockedOrdinary.result.sendAttemptCount + ' successes=' + [string]$blockedOrdinary.result.sendSuccessCount + ' strictRefusals=' + $strictRefusals.Count + ' hardFocus=' + $hardFocusAttempts.Count + ' classification=' + [string]$blockedPrecondition.classification + ' error=' + [string]$blockedOrdinary.result.error } else { 'no result classification=' + [string]$blockedPrecondition.classification })
         $activateFocus = if ($blockedActivate.result) { @($blockedActivate.result.focusEvidence) } else { @() }
-        Add-Check 'focus_attempts_recorded' (@($activateFocus).Count -ge 2 -and @($activateFocus | Where-Object { $_.foreground -eq $false }).Count -ge 2 -and $strictRefusals.Count -ge 1 -and $hardFocusAttempts.Count -eq 0) ('activateAttempts=' + @($activateFocus).Count + ' strictRefusals=' + $strictRefusals.Count + ' hardFocus=' + $hardFocusAttempts.Count)
+        Add-Check 'focus_attempts_recorded' (@($activateFocus).Count -ge 2 -and @($activateFocus | Where-Object { $_.foreground -eq $false }).Count -ge 2 -and $strictRefusals.Count -ge 1 -and $hardFocusAttempts.Count -eq 0 -and $blockedPrecondition.ok -eq $true) ('activateAttempts=' + @($activateFocus).Count + ' strictRefusals=' + $strictRefusals.Count + ' hardFocus=' + $hardFocusAttempts.Count + ' classification=' + [string]$blockedPrecondition.classification)
     } else {
         Add-Check 'activate_denied_fails_closed' $false 'no no-activate window'
         Add-Check 'action_denied_fails_closed' $false 'no no-activate window'
@@ -232,7 +236,7 @@ try {
         $roundStop = [ordered]@{
             intentId = 'guard-negative'; exitCode = $guardInvocation.exitCode
             resultAvailable = [bool]$guardInvocation.result.parsed; stopRequired = $true
-            error = 'guard negative not pass: cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk
+            error = 'guard negative not pass: cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk + $(if ($guard -and [string]$guard.firstCause) { ' cause=' + [string]$guard.firstCause + ' stage=' + [string]$guard.stage } else { '' })
             inputSent = $null; sendAttemptCount = $null; sendSuccessCount = $null
             unreleasedKeyCount = $null; unreleasedMouseCount = $null; inputEvidence = $null
         }
@@ -339,6 +343,8 @@ $summary = [ordered]@{
     windowTitle = $title
     targetRegistration = $targetRegistration
     guardInvocation = $guardInvocation
+    blockedPrecondition = $blockedPrecondition
+    blockedActionIdentity = $blockedActionIdentity
     roundStop = $roundStop
     actions = @($actionResults.ToArray())
     total = $checks.Count

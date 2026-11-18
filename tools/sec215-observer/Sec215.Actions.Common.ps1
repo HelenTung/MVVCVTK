@@ -590,6 +590,41 @@ function Test-Sec215ActionGuardAdmission {
     }
 }
 
+function Test-Sec215ActionBlockedPrecondition {
+    param($Ready, $ReadyIdentity, $ActionIdentity, $FocusEvidence)
+    $reasons = New-Object System.Collections.Generic.List[string]
+    $classification = 'evidence-incomplete'
+    if ($null -eq $Ready) { $reasons.Add('ready record missing') }
+    else {
+        if ($Ready.activationAttempted -ne $true) { $reasons.Add('activation attempt not recorded') }
+        if ($Ready.activationRefused -ne $true) { $reasons.Add('initial activation refusal not recorded') }
+        if ([int64]$Ready.foregroundAfterAttempt -eq [int64]$Ready.hwnd) { $reasons.Add('initial attempt already foreground') }
+        if ([int64]$Ready.hwnd -le 0 -or [int]$Ready.pid -le 0) { $reasons.Add('ready hwnd/pid missing') }
+    }
+    if ($null -eq $ReadyIdentity) { $reasons.Add('ready identity missing') }
+    if ($null -eq $ActionIdentity) { $reasons.Add('action identity missing') }
+    if ($null -ne $ReadyIdentity -and $null -ne $ActionIdentity -and $null -ne $Ready) {
+        if ([int]$ReadyIdentity.pid -ne [int]$ActionIdentity.pid -or [int]$ActionIdentity.pid -ne [int]$Ready.pid) { $reasons.Add('action pid differs from ready') }
+        if ([string]$ReadyIdentity.processStartTimeUtc -ne [string]$ActionIdentity.processStartTimeUtc) { $reasons.Add('action creation time differs from ready') }
+        if ([string]$ReadyIdentity.executablePath -ne [string]$ActionIdentity.executablePath) { $reasons.Add('action executable differs from ready') }
+    }
+    $evidence = @($FocusEvidence)
+    if ($evidence.Count -eq 0) { $reasons.Add('focus evidence missing') }
+    foreach ($record in $evidence) {
+        if ($null -ne $Ready -and [int64]$Ready.hwnd -gt 0 -and [int64]$record.hwnd -ne [int64]$Ready.hwnd) { $reasons.Add('focus evidence hwnd differs from ready') }
+    }
+    if ($reasons.Count -eq 0) {
+        $activatedLater = @($evidence | Where-Object { $_.foreground -eq $true }).Count -gt 0
+        if ($activatedLater) { $classification = 'initially-refused-then-activated' } else { $classification = 'refused-and-held' }
+    } elseif ($null -ne $ReadyIdentity -and $null -ne $ActionIdentity -and $reasons.Count -gt 0 -and @($reasons | Where-Object { $_ -like 'action * differs from ready' }).Count -gt 0) {
+        $classification = 'identity-mismatch'
+    } elseif ($evidence.Count -eq 0) {
+        $classification = 'evidence-incomplete'
+    }
+    $ok = ($reasons.Count -eq 0 -and $classification -eq 'refused-and-held')
+    return [ordered]@{ ok = $ok; classification = $classification; reasons = @($reasons.ToArray()); focusRecords = $evidence.Count }
+}
+
 function Get-Sec215ActionFocusGuardReasons {    param(
         $Foreground,
         $Focused,

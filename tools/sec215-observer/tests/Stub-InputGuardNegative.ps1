@@ -11,12 +11,60 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'Sec215.Common.ps1')
 . (Join-Path $root 'Sec215.Actions.Common.ps1')
 Initialize-Sec215ActionUia
+$script:Sec215StubStage = 'resolve-synthetic'
+$script:Sec215TargetHwnd = 0
+$script:Sec215TargetPid = 0
+$script:Sec215TargetIdentity = $null
+$script:Sec215DecoyIdentity = $null
+
+function Write-StubFailure([string]$Stage, $ErrorRecord) {
+    $perCaseNames = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
+    $perCase = @($perCaseNames | ForEach-Object {
+        [ordered]@{ name = $_; entered = $false; threw = $null; sendAttemptDelta = $null; sendSuccessDelta = $null; unreleasedKeyCount = $null; unreleasedMouseCount = $null }
+    })
+    $failure = [ordered]@{
+        schemaVersion = 1
+        at = Get-Sec215UtcNow
+        pass = $false
+        firstCause = [string]$ErrorRecord.Exception.Message
+        stage = $Stage
+        expectedCases = 7
+        enteredCases = 0
+        target = [ordered]@{ hwnd = [int64]$script:Sec215TargetHwnd; pid = [int]$script:Sec215TargetPid; identity = $script:Sec215TargetIdentity }
+        decoy = [ordered]@{ hwnd = [int64]$DecoyHwnd; pid = [int]$DecoyPid; identity = $script:Sec215DecoyIdentity }
+        results = @()
+        perCase = @($perCase)
+        evidence = @()
+        stageChecks = [ordered]@{}
+        attributionChecks = [ordered]@{}
+        preemptorChecks = [ordered]@{}
+        nativeCounts = [ordered]@{ known = $false; attempted = $null; succeeded = $null; releasedKeys = $null; releasedMouse = $null }
+        decoyPid = $DecoyPid
+        decoyHwnd = $DecoyHwnd
+    }
+    Write-Sec215AtomicJson -Path $OutPath -Value $failure
+}
+
+try {
 $window = Get-Sec215ActionTopWindow -ProcessId $WindowPid -TitleContains $Title
 if ($null -eq $window) { throw 'synthetic window not found' }
+$script:Sec215TargetHwnd = [int64](Get-Sec215ActionWindowHandle $window)
+$script:Sec215TargetPid = [int]$window.Current.ProcessId
+try {
+    $targetProcess = Get-Process -Id $script:Sec215TargetPid -ErrorAction Stop
+    $script:Sec215TargetIdentity = [ordered]@{
+        pid = $script:Sec215TargetPid
+        processStartTimeUtc = $targetProcess.StartTime.ToUniversalTime().ToString('o')
+        executablePath = [string]$targetProcess.Path
+    }
+} catch { $script:Sec215TargetIdentity = $null }
+$script:Sec215StubStage = 'focus-synthetic'
 if (-not (Focus-Sec215ActionWindow $window)) { throw 'synthetic window focus failed' }
+$script:Sec215StubStage = 'resolve-button'
 $button = Get-Sec215ActionElementByAutomationId $window 'openVolume'
 if ($null -eq $button) { throw 'synthetic openVolume button not found' }
 $decoy = $null
+$script:Sec215StubStage = 'resolve-decoy'
 if ($DecoyPid -gt 0) {
     if ($DecoyHwnd -le 0) { throw 'decoy hwnd not registered' }
     $decoy = Get-Sec215ActionTopWindow -ProcessId $DecoyPid -ExactName $DecoyTitle
@@ -24,7 +72,16 @@ if ($DecoyPid -gt 0) {
     $decoyHandle = [int64](Get-Sec215ActionWindowHandle $decoy)
     if ($decoyHandle -ne $DecoyHwnd) { throw 'decoy window identity mismatch' }
     if ([int]$decoy.Current.ProcessId -ne $DecoyPid) { throw 'decoy pid identity mismatch' }
+    try {
+        $decoyProcess = Get-Process -Id $DecoyPid -ErrorAction Stop
+        $script:Sec215DecoyIdentity = [ordered]@{
+            pid = $DecoyPid
+            processStartTimeUtc = $decoyProcess.StartTime.ToUniversalTime().ToString('o')
+            executablePath = [string]$decoyProcess.Path
+        }
+    } catch { $script:Sec215DecoyIdentity = $null }
 }
+$script:Sec215StubStage = 'run-negatives'
 $buttonRect = $button.Current.BoundingRectangle
 $pointX = [int]($buttonRect.X + ($buttonRect.Width / 2))
 $pointY = [int]($buttonRect.Y + ($buttonRect.Height / 2))
@@ -150,3 +207,7 @@ $result = [ordered]@{
 Write-Sec215AtomicJson -Path $OutPath -Value $result
 if (-not $pass) { exit 1 }
 exit 0
+} catch {
+    Write-StubFailure -Stage $script:Sec215StubStage -ErrorRecord $_
+    throw
+}

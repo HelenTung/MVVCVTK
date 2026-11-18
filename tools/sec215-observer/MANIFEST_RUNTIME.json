@@ -340,8 +340,8 @@
     },
     {
       "path": "Sec215.Actions.Common.ps1",
-      "bytes": 83434,
-      "sha256": "0EF83A38CEAB5BE32D3971EF080EC1D493223ECCBA645092A17C0630A60D762F"
+      "bytes": 86033,
+      "sha256": "D8C9AF20E1FFC32F8174E64468D169486B980B8C5F48842D82CD70DCBCE70138"
     },
     {
       "path": "Sec215.Common.ps1",
@@ -395,8 +395,8 @@
     },
     {
       "path": "tests/Stub-InputGuardNegative.ps1",
-      "bytes": 9119,
-      "sha256": "0FF6E592A832787FC5FD3951D3E91AB4777DB329702F7811B333116D77687F5B"
+      "bytes": 11785,
+      "sha256": "5AA9BA65B95313B9189288EBD82F3F21EFA9D25BC981892C4219352C56BA12E6"
     },
     {
       "path": "tests/Stub-LedgerBindingProbe.ps1",
@@ -460,8 +460,8 @@
     },
     {
       "path": "tests/Test-Sec215ActionEngine.ps1",
-      "bytes": 26604,
-      "sha256": "98809D6E487860E00EC5EF4E9C67A5D0DBA6ED51B58622D76705432360A48543"
+      "bytes": 27845,
+      "sha256": "E6B8434EAEA8DDBDDF7AC778392BA00C29D8F52EB62FCFABE0E0D11AF56BD987"
     },
     {
       "path": "tests/Test-Sec215BusinessRound.ps1",
@@ -470,8 +470,8 @@
     },
     {
       "path": "tests/Test-Sec215HeadlessInputNegatives.ps1",
-      "bytes": 22124,
-      "sha256": "70B21291E444D3138CB97BD6138490A1622645B25B71645105C9D61866CA2D73"
+      "bytes": 24630,
+      "sha256": "96718C0109698AD565F481844C94D1F4FBA671577902F22DFD32AD76276D2EFA"
     },
     {
       "path": "tests/Test-Sec215ProcessOwnership.ps1",
@@ -490,8 +490,8 @@
     },
     {
       "path": "tests/Test-Sec215StaticGuardChecks.ps1",
-      "bytes": 31131,
-      "sha256": "F087DB2D1B1A779328A5F70580028EB15D60D57DDBDDC4036E87DCFB97770F12"
+      "bytes": 31991,
+      "sha256": "8AE0D022516A8F126A6EFFE1DB0CD15A574954D46CF4843875EF3C1D7AA94E8A"
     }
   ],
   "runtime": [

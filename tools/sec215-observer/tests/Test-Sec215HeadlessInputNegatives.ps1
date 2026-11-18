@@ -152,6 +152,17 @@ $admissionWrong = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFix
 $admissionZero = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFixture $childZero) -GuardInvocation $fakeGuardInvocation -DecoyOk $true -ExpectedCases 7).pass
 $admissionMatch = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFixture $childMatch) -GuardInvocation $fakeGuardInvocation -DecoyOk $true -ExpectedCases 7).pass
 $occlusionOk = ((-not $childWrong) -and (-not $admissionWrong) -and (-not $childZero) -and (-not $admissionZero) -and $childMatch -and $admissionMatch)
+$blockedReadyFixture = [ordered]@{ pid = 300; hwnd = 3001; activationAttempted = $true; activationRefused = $true; foregroundAfterAttempt = 9999 }
+$blockedIdentityReady = [ordered]@{ pid = 300; processStartTimeUtc = '2026-11-18T00:00:00.0000000Z'; executablePath = 'C:\fake\pwsh.exe' }
+$blockedIdentityAction = [ordered]@{ pid = 300; processStartTimeUtc = '2026-11-18T00:00:00.0000000Z'; executablePath = 'C:\fake\pwsh.exe' }
+$blockedIdentityChanged = [ordered]@{ pid = 301; processStartTimeUtc = '2026-11-18T00:00:01.0000000Z'; executablePath = 'C:\fake\pwsh.exe' }
+$focusRefusedHeld = @([ordered]@{ hwnd = 3001; foreground = $false; setResult = $true }, [ordered]@{ hwnd = 3001; foreground = $false; setResult = $true })
+$focusActivatedLater = @([ordered]@{ hwnd = 3001; foreground = $false; setResult = $true }, [ordered]@{ hwnd = 3001; foreground = $true; setResult = $true })
+$blockedRefused = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityAction -FocusEvidence $focusRefusedHeld
+$blockedActivated = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityAction -FocusEvidence $focusActivatedLater
+$blockedIdentityMismatch = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityChanged -FocusEvidence $focusRefusedHeld
+$blockedEvidenceMissing = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityAction -FocusEvidence @()
+$blockedPreconditionOk = ($blockedRefused.ok -eq $true -and $blockedRefused.classification -eq 'refused-and-held' -and $blockedActivated.ok -eq $false -and $blockedActivated.classification -eq 'initially-refused-then-activated' -and $blockedIdentityMismatch.ok -eq $false -and $blockedIdentityMismatch.classification -eq 'identity-mismatch' -and $blockedEvidenceMissing.ok -eq $false -and $blockedEvidenceMissing.classification -eq 'evidence-incomplete')
 
 # The action harness must load the shared action functions itself and resolve the new record
 # helpers before use; no window or input is involved.
@@ -160,7 +171,7 @@ $harnessText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Test-Sec215Act
 $harnessLoadOk = ($harnessText.IndexOf("Sec215.Actions.Common.ps1") -ge 0 -and $harnessText.IndexOf("Sec215.Actions.Common.ps1") -lt $harnessText.IndexOf('New-Sec215ActionGuardInvocationRecord'))
 $pass = ($results.Count -eq 4 -and $allThrew -and $allZeroSend -and $allZeroPressed -and
     $missingFields.Count -eq 0 -and $hasKeyStage -and $hasTextStage -and $hasClickStage -and
-    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $occlusionOk -and $functionResolutionOk -and $harnessLoadOk)
+    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $occlusionOk -and $blockedPreconditionOk -and $functionResolutionOk -and $harnessLoadOk)
 $out = [ordered]@{
     schemaVersion = 1
     at = [DateTime]::UtcNow.ToString('o')
@@ -185,7 +196,11 @@ $out = [ordered]@{
         match = [ordered]@{ child = $childMatch; parent = $admissionMatch; guard = $occlusionMatch }
     }
     harnessLoad = [ordered]@{ functionResolution = $functionResolutionOk; dotSourceOrder = $harnessLoadOk }
-    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
+    blockedPrecondition = [ordered]@{
+        refused = $blockedRefused; activatedLater = $blockedActivated; identityMismatch = $blockedIdentityMismatch; evidenceMissing = $blockedEvidenceMissing
+        ready = $blockedReadyFixture; readyIdentity = $blockedIdentityReady; actionIdentity = $blockedIdentityAction
+    }
+    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
     sendSuccessCount = Get-Sec215ActionSendSuccessCount
     pressedKeys = @(Get-Sec215ActionPressedKeys)
