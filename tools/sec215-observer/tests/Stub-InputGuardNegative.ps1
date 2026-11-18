@@ -6,6 +6,7 @@ param(
     [string]$DecoyTitle = '',
     [int64]$DecoyHwnd = 0,
     [int64]$WindowHwnd = 0,
+    [string]$ExpectedIdentityPath = '',
     [string]$FailurePath = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -41,22 +42,30 @@ function Write-StubFailure([string]$Stage, $ErrorRecord) {
 }
 
 try {
-$window = Get-Sec215ActionTopWindow -ProcessId $WindowPid -TitleContains $Title
+$script:Sec215StubStage = 'load-expected-identity'
+$expectedIdentity = $null
+$expectedPid = $WindowPid
+$expectedHwnd = $WindowHwnd
+if (-not [string]::IsNullOrWhiteSpace($ExpectedIdentityPath)) {
+    $expectedRecord = Get-Content -LiteralPath $ExpectedIdentityPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+    $expectedPid = [int]$expectedRecord.pid
+    $expectedHwnd = [int64]$expectedRecord.hwnd
+    $expectedIdentity = [ordered]@{
+        pid = $expectedPid
+        processStartTimeUtc = [string]$expectedRecord.processStartTimeUtc
+        executablePath = [string]$expectedRecord.executablePath
+    }
+}
+if ($expectedPid -le 0) { throw 'registered window pid missing' }
+if ($expectedHwnd -le 0) { throw 'registered window hwnd missing' }
+$window = Get-Sec215ActionTopWindow -ProcessId $expectedPid -TitleContains $Title
 if ($null -eq $window) { throw 'synthetic window not found' }
 $script:Sec215TargetHwnd = [int64](Get-Sec215ActionWindowHandle $window)
 $script:Sec215TargetPid = [int]$window.Current.ProcessId
-try {
-    $targetProcess = Get-Process -Id $script:Sec215TargetPid -ErrorAction Stop
-    $script:Sec215TargetIdentity = [ordered]@{
-        pid = $script:Sec215TargetPid
-        processStartTimeUtc = $targetProcess.StartTime.ToUniversalTime().ToString('o')
-        executablePath = [string]$targetProcess.Path
-    }
-} catch { $script:Sec215TargetIdentity = $null }
+$script:Sec215TargetIdentity = $expectedIdentity
 $script:Sec215StubStage = 'verify-target'
-if ($WindowHwnd -le 0) { throw 'registered window hwnd missing' }
-if ($script:Sec215TargetHwnd -ne $WindowHwnd) { throw 'synthetic window hwnd mismatch' }
-if ($script:Sec215TargetPid -ne $WindowPid) { throw 'synthetic window pid mismatch' }
+if ($script:Sec215TargetHwnd -ne $expectedHwnd) { throw 'synthetic window hwnd mismatch' }
+if ($script:Sec215TargetPid -ne $expectedPid) { throw 'synthetic window pid mismatch' }
 $script:Sec215StubStage = 'initial-readiness'
 $readinessForeground = Get-Sec215ActionForegroundInfo
 $readinessFocused = Get-Sec215ActionFocusedElement
@@ -67,11 +76,14 @@ try {
     $observedStart = $observedProcess.StartTime.ToUniversalTime().ToString('o')
     $observedPath = [string]$observedProcess.Path
 } catch {}
-$readinessReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $readinessForeground -Focused $readinessFocused -ExpectedHwnd ([int64]$WindowHwnd) -ExpectedPid ([int]$WindowPid) -ExpectedIdentity $script:Sec215TargetIdentity -ObservedProcessId ([int]$script:Sec215TargetPid) -ObservedProcessStartTimeUtc $observedStart -ObservedExecutablePath $observedPath)
+if ($null -eq $script:Sec215TargetIdentity) {
+    $script:Sec215TargetIdentity = [ordered]@{ pid = $script:Sec215TargetPid; processStartTimeUtc = $observedStart; executablePath = $observedPath }
+}
+$readinessReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground $readinessForeground -Focused $readinessFocused -ExpectedHwnd ([int64]$expectedHwnd) -ExpectedPid ([int]$expectedPid) -ExpectedIdentity $script:Sec215TargetIdentity -ObservedProcessId ([int]$script:Sec215TargetPid) -ObservedProcessStartTimeUtc $observedStart -ObservedExecutablePath $observedPath)
 $script:Sec215InitialReadiness = [ordered]@{
     at = Get-Sec215UtcNow
-    expectedHwnd = [int64]$WindowHwnd
-    expectedPid = [int]$WindowPid
+    expectedHwnd = [int64]$expectedHwnd
+    expectedPid = [int]$expectedPid
     foregroundHwnd = [int64]$readinessForeground.hwnd
     foregroundPid = [int]$readinessForeground.processId
     focusedPid = if ($null -ne $readinessFocused) { [int]$readinessFocused.processId } else { $null }

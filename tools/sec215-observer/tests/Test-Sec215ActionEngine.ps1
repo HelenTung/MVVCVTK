@@ -38,6 +38,7 @@ function Get-ProcessIdentityRecord([int]$ProcessId) {
 }
 $targetRegistration = $null
 $guardInvocation = $null
+$guardExpectedIdentityPath = ''
 $roundStop = $null
 $blockedPrecondition = $null
 $blockedLaunchIdentity = $null
@@ -87,6 +88,13 @@ try {
     }
     $targetReadyValid = ([int64]$ready.hwnd -gt 0 -and $windowPid -gt 0 -and $null -ne $targetRegistration.identity -and -not [string]::IsNullOrWhiteSpace([string]$targetRegistration.identity.processStartTimeUtc) -and -not [string]::IsNullOrWhiteSpace([string]$targetRegistration.identity.executablePath))
     Add-Check 'target_registration_valid' $targetReadyValid ('pid=' + $windowPid + ' hwnd=' + [int64]$ready.hwnd + ' identity=' + ($null -ne $targetRegistration.identity))
+    $guardExpectedIdentityPath = Join-Path $EvidenceDir 'guard-expected-identity.json'
+    Write-Json $guardExpectedIdentityPath ([ordered]@{
+        pid = $windowPid
+        hwnd = [int64]$ready.hwnd
+        processStartTimeUtc = if ($null -ne $targetRegistration.identity) { [string]$targetRegistration.identity.processStartTimeUtc } else { $null }
+        executablePath = if ($null -ne $targetRegistration.identity) { [string]$targetRegistration.identity.executablePath } else { $null }
+    })
 
     function Invoke-EngineAction([string]$IntentId, [string]$RoundPath = $round, [switch]$DryRun, [int]$TargetPid = 0, [string]$TargetTitle = '', [int64]$ScreenshotHwnd = 0) {
         if ($TargetPid -le 0) { $TargetPid = $windowPid }
@@ -146,7 +154,7 @@ try {
     $guardFailurePath = Join-Path $EvidenceDir ('guard-failure-' + [guid]::NewGuid().ToString('N') + '.json')
     $guardStdout = Join-Path $EvidenceDir 'guard.stdout.log'
     $guardStderr = Join-Path $EvidenceDir 'guard.stderr.log'
-    $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-WindowHwnd', [string][int64]$ready.hwnd, '-Title', $title, '-OutPath', $guardOut, '-FailurePath', $guardFailurePath)
+    $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-WindowHwnd', [string][int64]$ready.hwnd, '-ExpectedIdentityPath', $guardExpectedIdentityPath, '-Title', $title, '-OutPath', $guardOut, '-FailurePath', $guardFailurePath)
     if ($decoyPid -gt 0) { $guardArgs += @('-DecoyPid', [string]$decoyPid, '-DecoyTitle', $decoyTitle, '-DecoyHwnd', [string][int64]$decoyReady.hwnd) }
     $guardProcess = Start-Process -FilePath $pwsh -ArgumentList $guardArgs -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $guardStdout -RedirectStandardError $guardStderr
     $guardFormalResult = Read-Json $guardOut
@@ -368,6 +376,7 @@ $summary = [ordered]@{
     windowTitle = $title
     targetRegistration = $targetRegistration
     guardInvocation = $guardInvocation
+    guardExpectedIdentityPath = $guardExpectedIdentityPath
     blockedPrecondition = $blockedPrecondition
     blockedLaunchIdentity = $blockedLaunchIdentity
     blockedPostIdentity = $blockedPostIdentity
