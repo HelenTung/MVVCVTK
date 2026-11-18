@@ -48,34 +48,69 @@ function Wait-Sec215ForegroundRestoreConfirmation {
     )
     # Read-only bounded wait: never sets foreground, attaches input or focuses. The caller
     # supplies the observations so the same function is exercised by the offline substitute.
+    # A single monotonic deadline governs every read: a match is accepted only when the read
+    # returned before the deadline; a match that arrives after it is a late match and is
+    # rejected with an explicit deadline reason.
     $timeout = [Math]::Max(1, [int]$TimeoutMs)
     $poll = [Math]::Max(1, [int]$PollMs)
-    $now = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
-    $start = $now
+    $start = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
+    $deadline = [int64]($start + $timeout)
     $foreground = [int64]0
     $focusedPid = [int]0
     $reasons = @()
     while ($true) {
+        $before = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
+        if ($before -ge $deadline) {
+            $timeoutReasons = @('restore confirmation deadline exceeded before observation') + @($reasons)
+            return [ordered]@{
+                confirmed = $false; timedOut = $true; lateMatch = $false; deadlineExceeded = $true
+                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                waitMs = [int]($before - $start); reasons = @($timeoutReasons)
+                restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
+            }
+        }
         if ($null -ne $GetForeground) { $foreground = [int64](& $GetForeground) }
         if ($null -ne $GetFocusedPid) { $focusedPid = [int](& $GetFocusedPid) }
         $reasons = @(Get-Sec215ForegroundRestoreConfirmReasons -ForegroundHwnd $foreground -FocusedPid $focusedPid -RestoreHwnd $RestoreHwnd -TargetPid $TargetPid)
-        $current = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
-        $elapsed = [int64]($current - $start)
+        $after = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
+        $elapsed = [int64]($after - $start)
         if ($reasons.Count -eq 0) {
+            if ($after -lt $deadline) {
+                return [ordered]@{
+                    confirmed = $true; timedOut = $false; lateMatch = $false; deadlineExceeded = $false
+                    foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                    waitMs = [int]$elapsed; reasons = @(); restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
+                }
+            }
             return [ordered]@{
-                confirmed = $true; timedOut = $false; foreground = [int64]$foreground; focusedPid = [int]$focusedPid
-                waitMs = [int]$elapsed; reasons = @(); restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid
+                confirmed = $false; timedOut = $true; lateMatch = $true; deadlineExceeded = $true
+                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                waitMs = [int]$elapsed; reasons = @('restore confirmation late match after deadline')
+                restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
             }
         }
-        if ($elapsed -ge $timeout) {
+        if ($after -ge $deadline) {
+            $timeoutReasons = @('restore confirmation deadline exceeded without match') + @($reasons)
             return [ordered]@{
-                confirmed = $false; timedOut = $true; foreground = [int64]$foreground; focusedPid = [int]$focusedPid
-                waitMs = [int]$elapsed; reasons = @($reasons); restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid
+                confirmed = $false; timedOut = $true; lateMatch = $false; deadlineExceeded = $true
+                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                waitMs = [int]$elapsed; reasons = @($timeoutReasons)
+                restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
             }
         }
         if ($null -ne $Pump) { try { & $Pump } catch {} }
-        $remaining = [int]($timeout - $elapsed)
-        $sleepMs = [Math]::Min($poll, [Math]::Max(1, $remaining))
+        $afterPump = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
+        $remaining = [int64]($deadline - $afterPump)
+        if ($remaining -le 0) {
+            $timeoutReasons = @('restore confirmation deadline exceeded without match') + @($reasons)
+            return [ordered]@{
+                confirmed = $false; timedOut = $true; lateMatch = $false; deadlineExceeded = $true
+                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                waitMs = [int]($afterPump - $start); reasons = @($timeoutReasons)
+                restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
+            }
+        }
+        $sleepMs = [int]([Math]::Min([int64]$poll, $remaining))
         if ($null -ne $WaitMs) { & $WaitMs $sleepMs } else { Start-Sleep -Milliseconds $sleepMs }
     }
 }

@@ -107,7 +107,7 @@ if ($ChildWindow) {
             -GetForeground { [int64][Sec215ActivationProbe]::GetForegroundWindow() } `
             -GetFocusedPid { try { $focused = [System.Windows.Automation.AutomationElement]::FocusedElement; if ($null -ne $focused) { return [int]$focused.Current.ProcessId } } catch {}; return 0 } `
             -Pump { [System.Windows.Forms.Application]::DoEvents() }
-        $readyError = if ($restoreRequested -and $restoreConfirm.confirmed) { $null } elseif ($restoreRequested) { 'restore foreground confirmation timeout' } else { 'restore target not requested' }
+        $readyError = if ($restoreRequested -and $restoreConfirm.confirmed) { $null } elseif ($restoreRequested -and $restoreConfirm.lateMatch) { 'restore foreground late match after deadline' } elseif ($restoreRequested) { 'restore foreground confirmation timeout' } else { 'restore target not requested' }
         $ready = [ordered]@{
             pid = $PID; hwnd = $childHandle; title = $child.Text; at = [DateTime]::UtcNow.ToString('o')
             childWindow = $true; parentHwnd = [int64]$parent.Handle
@@ -121,6 +121,8 @@ if ($ChildWindow) {
             focusedPidAfterRestore = [int]$restoreConfirm.focusedPid
             restoreWaitMs = [int]$restoreConfirm.waitMs
             restoreTimedOut = [bool]$restoreConfirm.timedOut
+            restoreLateMatch = [bool]$restoreConfirm.lateMatch
+            restoreDeadlineExceeded = [bool]$restoreConfirm.deadlineExceeded
             restoreReasons = @($restoreConfirm.reasons)
             readyError = $readyError
             childEnabled = [bool]$child.Enabled; parentEnabled = [bool]$parent.Enabled

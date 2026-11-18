@@ -247,10 +247,10 @@ $identityLiveReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground ([o
 $readinessRoundTripOk = ($identityRoundTripDate -and $identityRoundTripSubsecond -and $identityRoundTripReasons.Count -eq 0 -and $identityTickDiffReasons -contains 'identity-changed' -and $identityBothMissingReasons -contains 'identity-creation-time-unavailable' -and $identityBothMissingReasons -contains 'identity-executable-path-unavailable' -and $identityObservedMissingReasons -contains 'identity-creation-time-unavailable' -and $identityLiveReasons.Count -eq 0)
 $readinessOk = ($readinessOk -and $readinessRoundTripOk)
 
-# V24: bounded read-only foreground-restore confirmation. The blocked fixture and this
-# substitute call the same Wait-Sec215ForegroundRestoreConfirmation function. The first
-# sample reproduces a cross-input-queue activation whose first read is still the old host
-# and which converges to the registered target; the second is the bounded timeout path.
+# V24/V25: bounded read-only foreground-restore confirmation. The blocked fixture and this
+# substitute call the same Wait-Sec215ForegroundRestoreConfirmation function. The samples
+# cover cross-queue convergence, the bounded never-matched timeout, and a match that is read
+# only after the single monotonic deadline (late match must fail and say so).
 $script:RestoreConfirmIndex = 0
 $script:RestoreConfirmForegrounds = @([int64]555, [int64]100)
 $script:RestoreConfirmFocusedPids = @(300, 200)
@@ -268,7 +268,17 @@ $restoreTimeout = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -Tar
     -Pump { } `
     -GetNowMs { [int64]$script:RestoreTimeoutClock } `
     -WaitMs { param($ms) $script:RestoreTimeoutClock += [int64]$ms }
-$restoreConfirmOk = ($restoreConverge.confirmed -eq $true -and $restoreConverge.timedOut -eq $false -and [int64]$restoreConverge.foreground -eq 100 -and [int]$restoreConverge.focusedPid -eq 200 -and [int]$restoreConverge.waitMs -eq 20 -and $restoreTimeout.confirmed -eq $false -and $restoreTimeout.timedOut -eq $true -and [int]$restoreTimeout.waitMs -ge 100 -and @($restoreTimeout.reasons) -contains 'foreground hwnd 555 != restore 100' -and @($restoreTimeout.reasons) -contains 'focused pid 300 != restore target 200')
+$script:RestoreLateIndex = 0
+$script:RestoreLateClock = [int64]0
+$restoreLate = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -TargetPid 200 -TimeoutMs 100 -PollMs 20 `
+    -GetForeground { if ($script:RestoreLateIndex -eq 0) { return [int64]555 }; $script:RestoreLateClock = [int64]120; return [int64]100 } `
+    -GetFocusedPid { if ($script:RestoreLateIndex -eq 0) { $script:RestoreLateIndex = 1; return [int]300 }; return [int]200 } `
+    -Pump { } `
+    -GetNowMs { [int64]$script:RestoreLateClock } `
+    -WaitMs { param($ms) $script:RestoreLateClock += [int64]$ms }
+$restoreConfirmOk = ($restoreConverge.confirmed -eq $true -and $restoreConverge.timedOut -eq $false -and $restoreConverge.lateMatch -eq $false -and $restoreConverge.deadlineExceeded -eq $false -and [int64]$restoreConverge.foreground -eq 100 -and [int]$restoreConverge.focusedPid -eq 200 -and [int]$restoreConverge.waitMs -eq 20 -and
+    $restoreTimeout.confirmed -eq $false -and $restoreTimeout.timedOut -eq $true -and $restoreTimeout.lateMatch -eq $false -and $restoreTimeout.deadlineExceeded -eq $true -and [int]$restoreTimeout.waitMs -ge 100 -and @($restoreTimeout.reasons) -contains 'restore confirmation deadline exceeded before observation' -and @($restoreTimeout.reasons) -contains 'foreground hwnd 555 != restore 100' -and @($restoreTimeout.reasons) -contains 'focused pid 300 != restore target 200' -and
+    $restoreLate.confirmed -eq $false -and $restoreLate.timedOut -eq $true -and $restoreLate.lateMatch -eq $true -and $restoreLate.deadlineExceeded -eq $true -and [int64]$restoreLate.foreground -eq 100 -and [int]$restoreLate.focusedPid -eq 200 -and [int]$restoreLate.waitMs -eq 120 -and @($restoreLate.reasons) -contains 'restore confirmation late match after deadline')
 
 # Structured guard failure: early failure legitimately has zero entered cases; a late failure
 # keeps already entered cases with actual values and leaves unknown fields null.
@@ -357,7 +367,7 @@ $out = [ordered]@{
             }
         }
     }
-    restoreConfirm = [ordered]@{ ok = $restoreConfirmOk; converge = $restoreConverge; timeout = $restoreTimeout }
+    restoreConfirm = [ordered]@{ ok = $restoreConfirmOk; converge = $restoreConverge; timeout = $restoreTimeout; lateMatch = $restoreLate }
     checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; restoreConfirm = $restoreConfirmOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
     sendSuccessCount = Get-Sec215ActionSendSuccessCount

@@ -158,10 +158,13 @@ try {
         $blockedReady.foregroundConfirmed -eq $true -and
         [int64]$blockedReady.foregroundAfterConfirm -eq [int64]$ready.hwnd -and
         [int]$blockedReady.focusedPidAfterRestore -eq [int]$windowPid -and
+        $blockedReady.restoreTimedOut -eq $false -and
+        $blockedReady.restoreLateMatch -eq $false -and
+        $blockedReady.restoreDeadlineExceeded -eq $false -and
         $null -ne $blockedReady.restoreWaitMs -and [int64]$blockedReady.restoreWaitMs -ge 0 -and
         [string]::IsNullOrEmpty([string]$blockedReady.readyError) -and
         $blockedReady.childEnabled -eq $false -and $blockedReady.parentEnabled -eq $false)
-    Add-Check 'child_window_refused_activation' $blockedFixtureOk $(if ($blockedReady) { 'setResult=' + $blockedReady.setForegroundWindowResult + ' foreground=' + $blockedReady.foregroundAfterAttempt + ' target=' + $blockedReady.hwnd + ' restoreResult=' + $blockedReady.restoreResult + ' foregroundAfterRestore=' + $blockedReady.foregroundAfterRestore + ' foregroundConfirmed=' + $blockedReady.foregroundConfirmed + ' foregroundAfterConfirm=' + $blockedReady.foregroundAfterConfirm + ' focusedPidAfterRestore=' + $blockedReady.focusedPidAfterRestore + ' restoreWaitMs=' + $blockedReady.restoreWaitMs + ' readyError=' + $blockedReady.readyError + ' childEnabled=' + $blockedReady.childEnabled + ' parentEnabled=' + $blockedReady.parentEnabled } else { 'no ready file' })
+    Add-Check 'child_window_refused_activation' $blockedFixtureOk $(if ($blockedReady) { 'setResult=' + $blockedReady.setForegroundWindowResult + ' foreground=' + $blockedReady.foregroundAfterAttempt + ' target=' + $blockedReady.hwnd + ' restoreResult=' + $blockedReady.restoreResult + ' foregroundAfterRestore=' + $blockedReady.foregroundAfterRestore + ' foregroundConfirmed=' + $blockedReady.foregroundConfirmed + ' foregroundAfterConfirm=' + $blockedReady.foregroundAfterConfirm + ' focusedPidAfterRestore=' + $blockedReady.focusedPidAfterRestore + ' restoreWaitMs=' + $blockedReady.restoreWaitMs + ' restoreTimedOut=' + $blockedReady.restoreTimedOut + ' restoreLateMatch=' + $blockedReady.restoreLateMatch + ' restoreDeadlineExceeded=' + $blockedReady.restoreDeadlineExceeded + ' readyError=' + $blockedReady.readyError + ' childEnabled=' + $blockedReady.childEnabled + ' parentEnabled=' + $blockedReady.parentEnabled } else { 'no ready file' })
     if (-not $blockedFixtureOk -and $null -eq $roundStop) {
         $roundStop = [ordered]@{
             intentId = 'blocked-fixture'; exitCode = 1; resultAvailable = $true; stopRequired = $true
