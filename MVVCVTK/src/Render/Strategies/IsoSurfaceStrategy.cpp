@@ -1,5 +1,6 @@
 #include "IsoSurfaceStrategy.h"
 #include "Render/Contracts/SharedUploadContext.h"
+#include "../Support/Primary3dDecompProbe.h"
 #include <vtkImageData.h>
 #include <vtkCellArray.h>
 #include <vtkObjectFactory.h>
@@ -119,14 +120,30 @@ public:
     }
     void RenderPiece(vtkRenderer* renderer, vtkActor* actor) override
     {
+        auto* decomp = Primary3dDecomp::Current;
+        if (decomp) {
+            ++decomp->renderPieceCalls;
+            const auto product = m_preparedProduct;
+            vtkPolyData* geometry = product && product->surface
+                ? product->surface.GetPointer()
+                : vtkPolyData::SafeDownCast(this->GetInputDataObject(0, 0));
+            if (geometry) {
+                decomp->polyCount = geometry->GetNumberOfPolys();
+                decomp->pointCount = geometry->GetNumberOfPoints();
+            }
+        }
         CheckSharedUploadContext(renderer);
         ProcessSharedUploads();
         if (m_binding) {
             (void)m_binding->OnRenderStart(renderer);
         }
+        const auto decompRenderStart = decomp ? Primary3dDecomp::NowUs() : 0;
         this->Superclass::RenderPiece(renderer, actor);
+        if (decomp) decomp->renderPieceSumUs += Primary3dDecomp::NowUs() - decompRenderStart;
         if (!m_customInitialized && !m_fallback) {
+            const auto decompInitStart = decomp ? Primary3dDecomp::NowUs() : 0;
             InitializeSharedUpload(renderer);
+            if (decomp) decomp->initSharedUs += Primary3dDecomp::NowUs() - decompInitStart;
         }
         if (m_binding) {
             (void)m_binding->OnRenderStop();
@@ -158,12 +175,39 @@ protected:
         return this->Superclass::GetNeedToRebuildBufferObjects(
             renderer, actor);
     }
+    void BuildBufferObjects(vtkRenderer* renderer, vtkActor* actor) override
+    {
+        auto* decomp = Primary3dDecomp::Current;
+        if (decomp && (decomp->buildObjectsDepth > 0 || decomp->renderPieceCalls == 0)) decomp->nestingConflict = true;
+        struct BuildDepthGuard final {
+            Primary3dDecomp::Frame* frame;
+            explicit BuildDepthGuard(Primary3dDecomp::Frame* value) : frame(value) { if (frame) ++frame->buildObjectsDepth; }
+            ~BuildDepthGuard() { if (frame) --frame->buildObjectsDepth; }
+        } buildDepth(decomp);
+        const auto decompStart = decomp ? Primary3dDecomp::NowUs() : 0;
+        const bool insideShaders = decomp && decomp->shaderDepth > 0;
+        this->Superclass::BuildBufferObjects(renderer, actor);
+        if (decomp) {
+            const auto elapsed = Primary3dDecomp::NowUs() - decompStart;
+            decomp->buildObjectsInclUs += elapsed;
+            if (insideShaders) decomp->overlapBuildInShadersUs += elapsed;
+        }
+    }
     void UpdateShaders(
         vtkOpenGLHelper& cellBO,
         vtkRenderer* renderer,
         vtkActor* actor) override
     {
+        auto* decomp = Primary3dDecomp::Current;
+        if (decomp && (decomp->buildObjectsDepth > 0 || decomp->shaderDepth > 0 || decomp->renderPieceCalls == 0)) decomp->nestingConflict = true;
+        struct ShaderDepthGuard final {
+            Primary3dDecomp::Frame* frame;
+            explicit ShaderDepthGuard(Primary3dDecomp::Frame* value) : frame(value) { if (frame) ++frame->shaderDepth; }
+            ~ShaderDepthGuard() { if (frame) --frame->shaderDepth; }
+        } shaderDepth(decomp);
+        const auto decompStart = decomp ? Primary3dDecomp::NowUs() : 0;
         this->Superclass::UpdateShaders(cellBO, renderer, actor);
+        if (decomp) decomp->shadersInclUs += Primary3dDecomp::NowUs() - decompStart;
         // 着色器重建会按 VTK 的 VBO 组重新装配 VAO；若当前显示的是
         // 共享上传接管的那一组（A 或 B），必须在同一次绘制前重新绑定。
         if (m_customInitialized && !m_fallback) {
@@ -172,6 +216,31 @@ protected:
     }
     void BuildIBO(vtkRenderer* renderer, vtkActor* actor, vtkPolyData* surface) override
     {
+        auto* decomp = Primary3dDecomp::Current;
+        struct IboTimer final {
+            Primary3dDecomp::Frame* frame;
+            std::uint64_t start = 0;
+            bool prepared = false;
+            bool fallback = false;
+            bool exceptionSeen = false;
+            IboTimer(Primary3dDecomp::Frame* value, std::uint64_t startUs) : frame(value), start(startUs) {}
+            ~IboTimer() {
+                if (!frame) return;
+                const auto elapsed = Primary3dDecomp::NowUs() - start;
+                frame->buildIboInclUs += elapsed;
+                if (exceptionSeen) {
+                    frame->exceptionSeen = true;
+                    frame->predicateBits |= 1u << 11;
+                }
+                if (fallback) {
+                    frame->buildIboFallbackUs += elapsed;
+                    frame->superFallbackExecuted = true;
+                    ++frame->superFallback;
+                } else if (prepared) {
+                    frame->buildIboPreparedUs += elapsed;
+                }
+            }
+        } iboTimer(decomp, decomp ? Primary3dDecomp::NowUs() : 0);
         auto* context = vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow());
         auto* property = actor->GetProperty();
         const auto product = m_preparedProduct;
@@ -186,6 +255,24 @@ protected:
             && !renderer->GetSelector()
             && surface->GetNumberOfVerts() == 0 && surface->GetNumberOfLines() == 0
             && surface->GetNumberOfStrips() == 0;
+        if (decomp) {
+            std::uint32_t bits = 0;
+            if (!product) bits |= 1u << 0;
+            if (!product || !product->surface) bits |= 1u << 1;
+            if (!context) bits |= 1u << 2;
+            if (product && product->triangleIndicesTime == 0) bits |= 1u << 3;
+            if (product && product->surface && product->triangleIndicesTime != product->surface->GetMeshMTime()) bits |= 1u << 4;
+            if (property->GetRepresentation() != VTK_SURFACE) bits |= 1u << 5;
+            if (property->GetEdgeVisibility()) bits |= 1u << 6;
+            if (property->GetVertexVisibility()) bits |= 1u << 7;
+            if (renderer->GetSelector()) bits |= 1u << 8;
+            if (surface->GetNumberOfVerts() != 0 || surface->GetNumberOfLines() != 0 || surface->GetNumberOfStrips() != 0) bits |= 1u << 9;
+            if (product && product->surface) {
+                decomp->polyCount = product->surface->GetNumberOfPolys();
+                decomp->pointCount = product->surface->GetNumberOfPoints();
+            }
+            decomp->predicateBits |= bits;
+        }
         if (isPrepared) {
             try {
                 auto* indices = this->Primitives[PrimitiveTris].IBO;
@@ -194,14 +281,30 @@ protected:
                     && m_uploadedContextTime == context->GetContextCreationTime()
                     && indices->IndexCount == m_uploadedIndexCount
                     && (m_uploadedIndexCount == 0 || (indices->IsReady() && indices->GetHandle() != 0));
+                if (decomp && hasUpload) ++decomp->cached;
+                if (decomp && product && m_uploadedProduct.lock() == product
+                    && (m_uploadedContext != context || m_uploadedContextTime != context->GetContextCreationTime()))
+                    decomp->contextChanged = true;
                 if (!hasUpload) {
                     auto values = product->triangleIndices ? product->triangleIndices->TakeIndices() : nullptr;
                     // 索引由产品缓存常驻持有，可重复取得；上传失败或表示不支持
                     // 时仍回退原生路径，显示结果不变。
-                    if (values && (values->empty()
-                        || indices->Upload(*values, vtkOpenGLIndexBufferObject::ElementArrayBuffer))) {
+                    if (decomp && !values) decomp->indicesTakeUnknown = true;
+                    bool uploadOk = false;
+                    if (values) {
+                        if (values->empty()) uploadOk = true;
+                        else uploadOk = indices->Upload(
+                            *values, vtkOpenGLIndexBufferObject::ElementArrayBuffer);
+                    }
+                    if (decomp && values && !values->empty() && !uploadOk)
+                        decomp->predicateBits |= 1u << 10;
+                    if (uploadOk) {
                         m_uploadedIndexCount = values->size();
                         hasUpload = true;
+                        if (decomp) {
+                            if (values->empty()) ++decomp->emptySuccess;
+                            else ++decomp->uploadedNow;
+                        }
                     }
                 }
                 if (hasUpload) {
@@ -215,10 +318,12 @@ protected:
                     m_uploadedContext = context;
                     m_uploadedContextTime = context->GetContextCreationTime();
                     m_isUsingPreparedIndices = true;
+                    iboTimer.prepared = true;
                     return;
                 }
             }
             catch (...) {
+                iboTimer.exceptionSeen = true;
                 // 缓存或上传只是优化；恢复 VTK 原有装配/上传及错误处理。
                 this->IBOBuildState.Clear();
             }
@@ -226,6 +331,7 @@ protected:
         if (m_isUsingPreparedIndices) this->IBOBuildState.Clear();
         m_isUsingPreparedIndices = false;
         m_uploadedProduct.reset();
+        iboTimer.fallback = true;
         this->Superclass::BuildIBO(renderer, actor, surface);
     }
 
