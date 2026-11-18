@@ -2,6 +2,8 @@
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceContracts.h"
 
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <locale>
 
@@ -44,6 +46,27 @@ void TestRecipeReplay(Checks& checks)
     changed=params;changed.seedFraction=-1;
     checks.Get(!SurfaceContract::GetParameters(SurfaceContract::BuildParameters(changed,result.resolvedParams,"RAS",bytes),
         requested,resolved,frame,bytes),"negative recipe quality is rejected without changing output");
+}
+
+void TestRecipeThresholdBitRoundTrip(Checks& checks)
+{
+    // P2 防线：阈值经 recipe 文本往返必须逐位一致。默认 ostream 精度（6 位）或 15 位十进制
+    // 会把 0.042059217372962754 写成 0.0420592173729628（+7 double ULP）；BuildText 用
+    // max_digits10，本测试锁死该性质，防止将来退回低精度序列化。
+    for (const double threshold : {0.042059217372962754, 0.1, 1e-300}) {
+        auto params = GetParams();
+        params.initialIsoValue = threshold;
+        params.materialRange = std::array<double, 2>{0.0, 1.0};
+        const auto decoded = SurfaceRecipeCodec::GetRecipe(SurfaceRecipeCodec::BuildText(params));
+        bool same = decoded.recipe && decoded.recipe->initialIsoValue.has_value();
+        if (same) {
+            std::uint64_t expected = 0, actual = 0;
+            std::memcpy(&expected, &threshold, sizeof(expected));
+            std::memcpy(&actual, &*decoded.recipe->initialIsoValue, sizeof(actual));
+            same = std::memcmp(&expected, &actual, sizeof(expected)) == 0;
+        }
+        checks.Get(same, "recipe text round trip preserves the ISO threshold bit pattern");
+    }
 }
 
 void TestBaseQuality(Checks& checks)
@@ -102,5 +125,5 @@ void TestAreaCoverage(Checks& checks)
 
 int GetSurfaceContractFailCount()
 {
-    Checks checks;TestRecipeReplay(checks);TestBaseQuality(checks);TestAreaCoverage(checks);return checks.failureCount;
+    Checks checks;TestRecipeReplay(checks);TestRecipeThresholdBitRoundTrip(checks);TestBaseQuality(checks);TestAreaCoverage(checks);return checks.failureCount;
 }

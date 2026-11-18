@@ -64,6 +64,14 @@ struct SurfaceAlgorithmResult final {
     std::uint64_t seedClassifiedNodeCount = 0;
     std::uint64_t seedUniformCellCount = 0;
     std::size_t seedCacheBudgetFallbackCount = 0;
+    // P2 路径标识（内部审计，不进入 generation/API/SPI）：只记录本次实际走的分支。
+    bool seedDenseEdgeActive = false;
+    std::size_t seedDenseEdgeBytes = 0;
+    unsigned seedRequestedBlockDepth = 0, seedEffectiveBlockDepth = 0;
+    bool topologyEdgeKeysPacked = false, componentOrderPacked = false;
+    std::size_t cudaBatchCapacity = 0, cudaSlotCount = 0, cudaBatchMaxPoints = 0;
+    bool cudaStartAttempted = false, cudaStartActive = false;
+    std::size_t cudaHostCreditBytes = 0, cudaDeviceLimitBytes = 0;
     std::size_t cudaPointCount = 0;
     std::size_t cudaDeviceBytes = 0;
     std::size_t cudaHostBufferBytes = 0;

@@ -55,6 +55,29 @@ namespace {
 
 using Point3 = std::array<double, 3>;
 
+// 诊断开关：默认关闭；仅 MVVCVTK_SURFACE_DIAGNOSTICS=1 时输出阶段哈希/线程信息。
+bool GetSurfaceDiagnosticsEnabled()
+{
+    char value[8]{};
+    return GetEnvironmentVariableA("MVVCVTK_SURFACE_DIAGNOSTICS", value, sizeof(value)) == 1 &&
+        value[0] == '1';
+}
+
+template <class Array>
+std::uint64_t HashPointArray(const Array &points)
+{
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        const auto &point = points[index];
+        for (const double value : point) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            hash = (hash ^ bits) * 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+
 constexpr std::uint32_t algorithmRevision = surfaceAlgorithmRevision;
 constexpr double geometryEpsilon = 1.0e-12;
 constexpr double qualityRatioThreshold = 0.5;
@@ -267,6 +290,8 @@ struct TopologyMetrics final {
     std::uint64_t nonManifoldEdgeCount = 0;
     std::uint64_t degenerateTriangleCount = 0;
     bool isOrientationValid = true;
+    // P2 路径标识（内部审计）：本组件是否走了 8 字节打包边键排序。
+    bool usedPackedEdgeKeys = false;
 };
 
 
@@ -304,6 +329,9 @@ struct ComponentSet final {
     PagedArray<MeshComponent> records;
     std::shared_ptr<PagedArray<std::uint32_t>> pointIds=std::make_shared<PagedArray<std::uint32_t>>();
     std::shared_ptr<PagedArray<Triangle>> triangleStore=std::make_shared<PagedArray<Triangle>>();
+    // P2 路径标识（内部审计）：组件排序是否走 8 字节打包键、拓扑是否走打包边键。
+    bool usedPackedOrder=false;
+    bool usedPackedEdgeKeys=false;
     std::size_t size()const noexcept{return records.size();}
     MeshComponent& operator[](std::size_t i){return records[i];}
     const MeshComponent& operator[](std::size_t i)const{return records[i];}
@@ -1045,6 +1073,7 @@ TopologyMetrics GetTopologyMetrics(const PointArray& points,const TriangleArray&
             metrics=TopologyMetrics{};
         }
     }
+    metrics.usedPackedEdgeKeys=packedCompleted;
     if(!packedCompleted) {
         struct Edge final {std::uint64_t key=0;int direction=0;};
         PagedArray<Edge> edges;
@@ -1197,6 +1226,7 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         for(std::size_t position=0;position<componentRanges.size();++position)materialize(position,0);
     (void)localIds;(void)seen;
     ComponentSet components;components.triangleStore->reserve(triangles.size());
+    components.usedPackedOrder=packedOrder;
     for(std::size_t position=0;position<componentRanges.size();++position){
         CheckCancellation(cancellationBatch,cancelled);
         MeshComponent component;
@@ -1233,6 +1263,7 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         for(std::size_t position=0;position<components.records.size();++position){
             auto& component=components.records[position];
             component.topology=std::move(metrics[position]);
+            components.usedPackedEdgeKeys=components.usedPackedEdgeKeys||component.topology.usedPackedEdgeKeys;
             const auto& topology=component.topology;
             component.isClosed=topology.boundaryEdgeCount==0 && topology.nonManifoldEdgeCount==0;
             if(component.isClosed && voxelVolume>geometryEpsilon){
@@ -2086,6 +2117,10 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         result.seedClassifiedNodeCount += seedAudit.classifiedNodeCount;
         result.seedUniformCellCount += seedAudit.uniformCellCount;
         result.seedCacheBudgetFallbackCount += seedAudit.budgetFallbackCount;
+        result.seedDenseEdgeActive = seedAudit.denseEdgeActive;
+        result.seedDenseEdgeBytes = seedAudit.denseEdgeBytes;
+        result.seedRequestedBlockDepth = seedAudit.requestedBlockDepth;
+        result.seedEffectiveBlockDepth = seedAudit.effectiveBlockDepth;
         result.execution.scannedCellCount += statistics.scannedCellCount;
         result.execution.skippedCellCount += statistics.skippedCellCount;
         result.execution.blockCount += statistics.blockCount;
@@ -2101,6 +2136,17 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                         "Surface seed extraction failed (status=" +
                             std::to_string(static_cast<unsigned>(seedStatus)) + ").");
         }
+        // 仅在种子成功终态散列，避免取消后对部分点数组输出无状态的 seed 行。
+        if (GetSurfaceDiagnosticsEnabled()) {
+            GROUP_AFFINITY threadAffinity{};
+            GetThreadGroupAffinity(GetCurrentThread(), &threadAffinity);
+            std::fprintf(stderr, "POS_DIAG stage=seed count=%zu hash=%016llx\n",
+                         meshPoints.size(), (unsigned long long)HashPointArray(meshPoints));
+            std::fprintf(stderr, "CPU_DIAG stage=seed plannedThreads=%u affinityMask=%llx group=%u\n",
+                         cpuPlan.threadLimit, (unsigned long long)threadAffinity.Mask,
+                         (unsigned)threadAffinity.Group);
+            std::fflush(stderr);
+        }
         if (meshPoints.size() > UINT32_MAX - result.points.size())
             return fail(SurfaceFailureReason::BudgetExceeded, "Surface output exceeds uint32 topology.");
         const auto started = std::chrono::steady_clock::now();
@@ -2112,6 +2158,8 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                 // 与现有工作量估算同一口径：组件排序的峰值内存占用剩余工作上限。
                 maxWorkingBytes - result.requiredBytes, flushPolicy);
         result.componentsMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        result.componentOrderPacked=components.usedPackedOrder;
+        result.topologyEdgeKeysPacked=components.usedPackedEdgeKeys;
         [[maybe_unused]] const auto meshTriangleLogicalBytes=meshTriangles.size()*sizeof(Triangle);
         PagedArray<Triangle>().swap(meshTriangles);
         const auto selectionStarted=std::chrono::steady_clock::now();
@@ -2250,6 +2298,11 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                         (maxWorkingBytes-result.requiredBytes).GetBound(SIZE_MAX),std::min(memory.ullAvailPhys,memory.ullAvailPageFile)):0;
                     if (points.size() >= surfaceCudaBatchCapacity && meshTriangleLogicalBytes > surfaceCudaHostBufferBytes &&
                         !GetCancelled(getCancelled)) {
+                        result.cudaStartAttempted = true;
+                        result.cudaHostCreditBytes = hostCredit;
+                        result.cudaDeviceLimitBytes = maxWorkingBytes.GetBound(MVVCVTK_SURFACE_CUDA_DEVICE_BYTES);
+                        result.cudaBatchCapacity = surfaceCudaBatchCapacity;
+                        result.cudaSlotCount = surfaceCudaSlotCount;
                         char adaptiveSetting[8]{},backendSetting[16]{};
                         GetEnvironmentVariableA("MVVCVTK_SURFACE_COMPUTE_BACKEND",backendSetting,sizeof(backendSetting));
                         adaptive=MVVCVTK_SURFACE_ADAPTIVE_BACKEND && std::string(backendSetting)!="cpu" &&
@@ -2327,6 +2380,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
 #endif
                         const bool active=cpuPrefix<points.size() && !result.adaptiveSkippedStartup && startAllowed && cuda.Start(input,hostCredit,
                             maxWorkingBytes.GetBound(MVVCVTK_SURFACE_CUDA_DEVICE_BYTES));
+                        result.cudaStartActive = active;
                         profileRecord(result.cudaStartMs,started);
                         if(adaptive)result.adaptiveStartupMs+=std::chrono::duration<double,std::milli>(
                             std::chrono::steady_clock::now()-adaptiveStart).count();
@@ -2440,6 +2494,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                             auto *indices=cuda.Prepare(slot);
                             if (!indices) {profileRecord(result.cudaIndexMs,indexStart);healthy=false;break;}
                             const auto count=std::min(surfaceCudaBatchCapacity,points.size()-cursor);
+                            result.cudaBatchMaxPoints=std::max(result.cudaBatchMaxPoints,std::size_t(count));
                             for (std::size_t i=0;i<count;++i) {
                                 const auto index=GetContinuousIndex(volume.geometry,points[cursor+i]);
                                 std::copy(index.begin(),index.end(),indices+i*3);

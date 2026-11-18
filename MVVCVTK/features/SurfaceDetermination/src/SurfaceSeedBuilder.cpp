@@ -32,6 +32,14 @@ constexpr int corners[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
 constexpr int edges[12][2] = {{0, 1}, {1, 2}, {3, 2}, {0, 3}, {4, 5}, {5, 6},
                               {7, 6}, {4, 7}, {0, 4}, {1, 5}, {3, 7}, {2, 6}};
 
+// 诊断开关：默认关闭，只有显式设置 MVVCVTK_SURFACE_DIAGNOSTICS=1 时才产生额外统计/输出。
+bool GetDiagnosticsEnabled()
+{
+    char value[8]{};
+    return GetEnvironmentVariableA("MVVCVTK_SURFACE_DIAGNOSTICS", value, sizeof(value)) == 1 &&
+        value[0] == '1';
+}
+
 Point ToModel(const SurfaceSeedGrid &grid, const Point &index)
 {
     Point point = grid.origin;
@@ -253,6 +261,9 @@ SurfaceSeedStatus BuildSeedMesh(
     const MeshStorage::FlushPolicy flushPolicy)
 {
     const auto started = std::chrono::steady_clock::now();
+    const bool diagnostics = GetDiagnosticsEnabled();
+    std::atomic<std::uint64_t> diagBlockCreated{0}, diagBlockDedup{0}, diagMergedDedup{0};
+    std::atomic<std::uint64_t> diagSerialCreated{0}, diagSerialDedup{0};
     if ((!grid.scalarValues && (!grid.values || !grid.readScalar)) ||
         !blockDepth || !points.empty() || !triangles.empty())
         return SurfaceSeedStatus::InvalidInput;
@@ -315,6 +326,10 @@ SurfaceSeedStatus BuildSeedMesh(
     // 块循环必须以正步长推进；预算为 0 时退化为 1 层块，仍由下面的 totalBytes 检查决定是否批量。
     const auto effectiveBlockDepth = static_cast<std::uint32_t>(
         std::max<std::size_t>(1, std::min<std::size_t>(blockDepth, adaptiveDepth)));
+    if (grid.audit) {
+        grid.audit->requestedBlockDepth = blockDepth;
+        grid.audit->effectiveBlockDepth = effectiveBlockDepth;
+    }
     const std::size_t blockPlanes = std::size_t(effectiveBlockDepth) + 1;
     // 常驻 = 块缓冲(blockPlanes) + 边界平面(1)；资格、限额、估算与审计都按总数计。
     const bool batchSizeValid = effectiveBlockDepth >= 1 && planeNodes && blockPlanes < SIZE_MAX &&
@@ -393,6 +408,10 @@ SurfaceSeedStatus BuildSeedMesh(
         (void)denseEdges.Reset(nodeWidth, nodeHeight, limit);
     }
     const std::size_t edgeTableBytes = denseEdges.IsActive() ? denseEdges.GetBytes() : 0;
+    if (grid.audit) {
+        grid.audit->denseEdgeActive = denseEdges.IsActive();
+        grid.audit->denseEdgeBytes = edgeTableBytes;
+    }
     if (edgeTableBytes) {
         const auto estimate = GetWorkingEstimate(0, 0, cacheBytes + edgeTableBytes);
         if (estimate) stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);
@@ -767,7 +786,9 @@ SurfaceSeedStatus BuildSeedMesh(
                                     std::uint32_t foundId = 0;
                                     if (found != edgeMap.end()) {
                                         foundId = found->second;
+                                        if (diagnostics) ++diagBlockDedup;
                                     } else {
+                                        if (diagnostics) ++diagBlockCreated;
                                         Point index{};
                                         for (unsigned d = 0; d < 3; ++d)
                                             index[d] = indexA[d] + fraction * (indexB[d] - indexA[d]);
@@ -828,6 +849,7 @@ SurfaceSeedStatus BuildSeedMesh(
                 for (std::size_t i = 0; i < result.points.size(); ++i) {
                     const auto found = globalEdgeMap.find(result.pointKeys[i]);
                     if (found != globalEdgeMap.end()) {
+                        if (diagnostics) ++diagMergedDedup;
                         localToGlobal[i] = found->second;
                         continue;
                     }
@@ -857,8 +879,12 @@ SurfaceSeedStatus BuildSeedMesh(
             }
             return true;
         };
+        bool parallelAttempted = false;
         bool parallelScanDone = false;
+        // 稠密边表可能已在选路前分配；只有串行路径实际 Find/Insert 后才算被使用。
+        bool denseEdgeUsed = false;
         if (cpuPlan.threadLimit > 1 && cacheBytes == 0) {
+            parallelAttempted = true;
             parallelScanDone = runParallelBlockScan();
         }
         if (!parallelScanDone) {
@@ -1035,6 +1061,7 @@ SurfaceSeedStatus BuildSeedMesh(
                                 std::uint32_t foundId = 0;
                                 bool foundHit = false;
                                 if (denseEdges.IsActive()) {
+                                    if (diagnostics) denseEdgeUsed = true;
                                     const int hit = denseEdges.Find(layerIndex, key, foundId);
                                     if (hit < 0) return SurfaceSeedStatus::InvalidInput;
                                     foundHit = hit > 0;
@@ -1042,8 +1069,10 @@ SurfaceSeedStatus BuildSeedMesh(
                                     const auto found = edgeLayers[layerIndex].Find(key);
                                     if (found) { foundId = *found; foundHit = true; }
                                 }
+                                if (diagnostics && foundHit) ++diagSerialDedup;
                                 if (!foundHit)
                                 {
+                                    if (diagnostics) ++diagSerialCreated;
                                     if (!meshBudget(points.size() + 1, triangles.size() + 1))
                                         return SurfaceSeedStatus::BudgetExceeded;
                                     Point index{};
@@ -1104,6 +1133,36 @@ SurfaceSeedStatus BuildSeedMesh(
             (unsigned long long)(grid.audit ? grid.audit->uniformCellCount : 0),
             (unsigned long long)(grid.audit ? grid.audit->budgetFallbackCount : 0));
         std::fflush(stdout);
+        if (diagnostics) {
+            std::uint64_t hash = 1469598103934665603ULL;
+            std::size_t hashCount = 0;
+            for (std::size_t index = 0; index < points.size(); ++index) {
+                const auto &point = points[index];
+                for (const double value : point) {
+                    std::uint64_t bits = 0;
+                    std::memcpy(&bits, &value, sizeof(bits));
+                    hash = (hash ^ bits) * 1099511628211ULL;
+                }
+                ++hashCount;
+            }
+            // 并行块计数是各块局部口径（跨块共享点在 mergedDedup 单独计）；
+            // 并行尝试失败回退串行时，块计数与串行计数分开输出、不合并。
+            std::fprintf(stderr,
+                "SEED_DIAG points=%zu hash=%016llx mode=%s denseEdgeAlloc=%d denseEdgeUsed=%d "
+                "parallelAttempt=%d parallelOk=%d blockCreated=%llu blockDedup=%llu mergedDedup=%llu "
+                "serialCreated=%llu serialDedup=%llu blockDepth=%u\n",
+                hashCount, (unsigned long long)hash,
+                parallelScanDone ? "parallel_blocks" : "serial",
+                denseEdges.IsActive() ? 1 : 0, denseEdgeUsed ? 1 : 0,
+                parallelAttempted ? 1 : 0, parallelScanDone ? 1 : 0,
+                (unsigned long long)diagBlockCreated.load(),
+                (unsigned long long)diagBlockDedup.load(),
+                (unsigned long long)diagMergedDedup.load(),
+                (unsigned long long)diagSerialCreated.load(),
+                (unsigned long long)diagSerialDedup.load(),
+                (unsigned)effectiveBlockDepth);
+            std::fflush(stderr);
+        }
         std::vector<unsigned char>().swap(blockTags);
         std::vector<unsigned char>().swap(carryPlane);
     }
