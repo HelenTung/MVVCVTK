@@ -1,5 +1,7 @@
 #include "App/Services/FeatureViewService.h"
 #include "Host/Internal/HostFrameRuntime.h"
+#include "../Render/Support/Primary3dDecompProbe.h"
+#include <memory>
 #include "Interaction/AbstractViewContext.h"
 #include "Data/DataPayloads.h"
 #include <vtkMatrix3x3.h>
@@ -805,6 +807,17 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
             // 状态由 VTK observer 自身拥有；异常路径不留下指向调用栈的 clientData。
             auto observer = vtkSmartPointer<RenderObserver>::New();
             const auto tag = window->AddObserver(vtkCommand::EndEvent, observer);
+            std::unique_ptr<Primary3dDecomp::Frame> decompFrame;
+            std::unique_ptr<Primary3dDecomp::CurrentGuard> decompGuard;
+            const bool decompEnabled = Primary3dDecomp::Enabled()
+                && view.config.id == "primary-3d";
+            if (decompEnabled) {
+                decompFrame = std::make_unique<Primary3dDecomp::Frame>();
+                decompFrame->viewId = view.config.id;
+                decompFrame->frameId = Primary3dDecomp::NextFrameId();
+                decompFrame->sendStartUs = Primary3dDecomp::NowUs();
+                decompGuard = std::make_unique<Primary3dDecomp::CurrentGuard>(decompFrame.get());
+            }
             try {
                 window->SetDesiredUpdateRate(request.desiredUpdateRate);
                 // VTK style 自身也写预算；把两个 style 源同步到当前宿主值。
@@ -817,10 +830,31 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
                 output.durationUs = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - start).count());
+                if (decompFrame) {
+                    const auto viewState = view.BuildViewState();
+                    decompFrame->activeGeneration = viewState.dataRevision.generation;
+                    decompFrame->bindingRevision = static_cast<std::uint64_t>(viewState.bindingRevision);
+                    decompFrame->sceneEpoch = output.sceneEpoch;
+                    decompFrame->isoQuality = static_cast<std::uint32_t>(viewState.isoQuality);
+                    static const char* const hex = "0123456789abcdef";
+                    for (const auto byte : viewState.dataRevision.entityId.bytes) {
+                        decompFrame->revisionEntity.push_back(hex[(byte >> 4) & 0x0f]);
+                        decompFrame->revisionEntity.push_back(hex[byte & 0x0f]);
+                    }
+                    decompFrame->sendEndUs = Primary3dDecomp::NowUs();
+                    Primary3dDecomp::LogFrame(*decompFrame, output.durationUs,
+                        isSent && observer->isComplete);
+                }
                 output.status = isSent && observer->isComplete
                     ? HostRenderStatus::Rendered : HostRenderStatus::Deferred;
             }
-            catch (...) { output.status = HostRenderStatus::Failed; }
+            catch (...) {
+                if (decompFrame) {
+                    decompFrame->sendEndUs = Primary3dDecomp::NowUs();
+                    Primary3dDecomp::LogFrame(*decompFrame, output.durationUs, false);
+                }
+                output.status = HostRenderStatus::Failed;
+            }
             if (tag != 0) window->RemoveObserver(tag);
             if (output.status == HostRenderStatus::Rendered) {
                 view.pendingRenderEpoch = 0;
