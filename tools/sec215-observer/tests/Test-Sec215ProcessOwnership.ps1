@@ -1,0 +1,137 @@
+param(
+    [string]$EvidenceDir = 'E:\feature-qt\tmp\sec215-process-ownership-20261118'
+)
+$ErrorActionPreference = 'Stop'
+# Offline, in-memory regression for the chain process-ownership rules. It creates no real
+# process and terminates no real process; all rows are synthetic CIM-shaped objects.
+$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $root 'Sec215.Common.ps1')
+. (Join-Path $PSScriptRoot 'Sec215.ProcessOwnership.ps1')
+if (Test-Path -LiteralPath $EvidenceDir) {
+    $existingEvidence = @(Get-ChildItem -LiteralPath $EvidenceDir -Force)
+    if ($existingEvidence.Count -gt 0) { $EvidenceDir = Join-Path $EvidenceDir ('run-' + [guid]::NewGuid().ToString('N').Substring(0, 12)) }
+}
+if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
+$checks = New-Object System.Collections.Generic.List[object]
+$failures = New-Object System.Collections.Generic.List[string]
+function Add-Check([string]$Name, [bool]$Pass, [string]$Detail = '') {
+    $checks.Add([ordered]@{ name = $Name; pass = $Pass; detail = $Detail })
+    if (-not $Pass) { $failures.Add($Name + $(if ($Detail) { ': ' + $Detail } else { '' })) }
+    Write-Output (('{0} {1} {2}' -f $(if ($Pass) { 'PASS' } else { 'FAIL' }), $Name, $Detail).Trim())
+}
+function New-Row([int]$ProcessId, [int]$ParentPid, [string]$Name, $Created, [string]$Path, [string]$CommandLine) {
+    return [pscustomobject]@{ ProcessId = $ProcessId; ParentProcessId = $ParentPid; Name = $Name; CreationDate = $Created; ExecutablePath = $Path; CommandLine = $CommandLine }
+}
+$t1 = '2026-11-18T08:00:00.0000000Z'
+$t2 = '2026-11-18T08:00:01.0000000Z'
+$base = 'E:\feature-qt\tmp\sec215-chain-base'
+$round = 'E:\feature-qt\tmp\sec215-chain-base\noinput-test'
+$pwshPath = 'C:\Program Files\PowerShell\7\pwsh.exe'
+
+# 1. The reviewer's three fake CIM rows: harness self, independent evidence reader, this round's inner.
+$rows = @(
+    (New-Row 100 0 'pwsh.exe' $t1 $pwshPath ('pwsh -File Test-Sec215NoInputChain.ps1 -EvidenceDir ' + $base)),
+    (New-Row 101 0 'pwsh.exe' $t1 $pwshPath ('pwsh -Command Get-ChildItem ' + $base)),
+    (New-Row 102 0 'pwsh.exe' $t1 $pwshPath ('pwsh -File inner-observer.ps1 -RoundName noinput-test -BasePath ' + $base))
+)
+$roots = @{ 102 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$r = Get-Sec215ProcessOwnership -Rows $rows -KnownRoots $roots -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'three_rows.owned_only_registered' ((@($r.owned | ForEach-Object { [int]$_.pid }) -join ',') -eq '102') ('owned=' + (@($r.owned | ForEach-Object { $_.pid }) -join ','))
+Add-Check 'three_rows.reader_unowned' ((@($r.unowned | ForEach-Object { [int]$_.pid }) -join ',') -eq '101') ('unowned=' + (@($r.unowned | ForEach-Object { $_.pid }) -join ','))
+Add-Check 'three_rows.harness_excluded' (-not (@($r.owned | ForEach-Object { [int]$_.pid }) -contains 100) -and -not (@($r.unowned | ForEach-Object { [int]$_.pid }) -contains 100)) ''
+
+# 2. Harness ancestor chain is excluded from owned and unowned sets.
+$rowsAncestor = @(
+    (New-Row 9 0 'pwsh.exe' $t1 $pwshPath ('pwsh -File Test-Sec215NoInputChain.ps1 -EvidenceDir ' + $base)),
+    (New-Row 100 9 'pwsh.exe' $t1 $pwshPath ('pwsh -File Test-Sec215NoInputChain.ps1 -EvidenceDir ' + $base)),
+    (New-Row 200 0 'pwsh.exe' $t1 $pwshPath ('pwsh -File inner-observer.ps1 -RoundName noinput-test -BasePath ' + $base)),
+    (New-Row 201 200 'pwsh.exe' $t1 $pwshPath ('pwsh -File event-worker.ps1 -RoundPath ' + $round))
+)
+$rootsAncestor = @{ 200 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$ra = Get-Sec215ProcessOwnership -Rows $rowsAncestor -KnownRoots $rootsAncestor -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'ancestor.excluded' (-not (@($ra.owned | ForEach-Object { [int]$_.pid }) -contains 9) -and -not (@($ra.owned | ForEach-Object { [int]$_.pid }) -contains 100) -and -not (@($ra.unowned | ForEach-Object { [int]$_.pid }) -contains 9)) ''
+Add-Check 'ancestor.descendants_owned' (((@($ra.owned | ForEach-Object { [int]$_.pid }) | Sort-Object) -join ',') -eq '200,201') ('owned=' + (@($ra.owned | ForEach-Object { $_.pid }) -join ','))
+
+# 3. Empty creation time on a registered root fails conservatively and blocks its descendants.
+$rowsEmpty = @(
+    (New-Row 300 0 'pwsh.exe' $null $pwshPath 'pwsh -File inner-observer.ps1'),
+    (New-Row 301 300 'pwsh.exe' $t1 $pwshPath 'pwsh -File event-worker.ps1')
+)
+$rootsEmpty = @{ 300 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$re = Get-Sec215ProcessOwnership -Rows $rowsEmpty -KnownRoots $rootsEmpty -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'empty_time.failure' (@($re.failures).Count -eq 1 -and [int]$re.failures[0].pid -eq 300) ('failures=' + @($re.failures).Count)
+Add-Check 'empty_time.no_owned_descendant' (@($re.owned).Count -eq 0) ('owned=' + @($re.owned).Count)
+
+# 4. PID reuse: a registered pid with a different creation time is not owned and does not authorize children.
+$rowsReuse = @(
+    (New-Row 400 0 'pwsh.exe' $t2 $pwshPath 'pwsh -File unrelated.ps1'),
+    (New-Row 401 400 'pwsh.exe' $t1 $pwshPath 'pwsh -File event-worker.ps1')
+)
+$rootsReuse = @{ 400 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$rr = Get-Sec215ProcessOwnership -Rows $rowsReuse -KnownRoots $rootsReuse -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'pid_reuse.failure' (@($rr.failures).Count -eq 1 -and [int]$rr.failures[0].pid -eq 400) ('failures=' + @($rr.failures).Count)
+Add-Check 'pid_reuse.no_owned_child' (@($rr.owned).Count -eq 0) ('owned=' + @($rr.owned).Count)
+
+# 5. Image mismatch on a registered root fails conservatively.
+$rowsImage = @((New-Row 500 0 'pwsh.exe' $t1 'C:\Windows\System32\cmd.exe' 'pwsh -File inner-observer.ps1'))
+$rootsImage = @{ 500 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$ri = Get-Sec215ProcessOwnership -Rows $rowsImage -KnownRoots $rootsImage -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'image_mismatch.failure' (@($ri.failures).Count -eq 1 -and @($ri.owned).Count -eq 0) ('failures=' + @($ri.failures).Count)
+
+# 6. A registered root that already exited still authorizes its deterministic orphan descendant.
+$rowsOrphan = @((New-Row 601 600 'pwsh.exe' $t1 $pwshPath ('pwsh -File event-worker.ps1 -RoundPath ' + $round)))
+$rootsOrphan = @{ 600 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$ro = Get-Sec215ProcessOwnership -Rows $rowsOrphan -KnownRoots $rootsOrphan -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'orphan.root_absent_child_owned' (@($ro.owned).Count -eq 1 -and [int]$ro.owned[0].pid -eq 601) ('owned=' + @($ro.owned).Count)
+
+# 7. Missing image on an owned descendant is a failure, not a kill candidate.
+$rowsDescImage = @(
+    (New-Row 700 0 'pwsh.exe' $t1 $pwshPath 'pwsh -File inner-observer.ps1'),
+    (New-Row 701 700 'pwsh.exe' $t1 '' 'pwsh -File event-worker.ps1')
+)
+$rootsDescImage = @{ 700 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$rdi = Get-Sec215ProcessOwnership -Rows $rowsDescImage -KnownRoots $rootsDescImage -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'descendant_image_missing.failure' (@($rdi.failures).Count -eq 1 -and @($rdi.owned).Count -eq 1 -and [int]$rdi.owned[0].pid -eq 700) ('failures=' + @($rdi.failures).Count + ' owned=' + @($rdi.owned).Count)
+
+# 8. BasePath-only and RoundPath-only references without registration stay diagnostic/unowned.
+$rowsReader = @(
+    (New-Row 800 0 'pwsh.exe' $t1 $pwshPath ('pwsh -Command Get-ChildItem ' + $base)),
+    (New-Row 801 0 'pwsh.exe' $t1 $pwshPath ('pwsh -Command Get-ChildItem ' + $round))
+)
+$rn = Get-Sec215ProcessOwnership -Rows $rowsReader -KnownRoots @{} -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'references.unowned_not_owned' (@($rn.owned).Count -eq 0 -and @($rn.unowned).Count -eq 2 -and @($rn.failures).Count -eq 0) ('owned=' + @($rn.owned).Count + ' unowned=' + @($rn.unowned).Count)
+
+# 9. Terminable classification is name-based; non-terminable owned rows are residual records only.
+$rowsNames = @(
+    (New-Row 900 0 'pwsh.exe' $t1 $pwshPath 'pwsh'),
+    (New-Row 901 0 'conhost.exe' $t1 'C:\Windows\System32\conhost.exe' 'conhost')
+)
+$rootsNames = @{
+    900 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' }
+    901 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = 'C:\Windows\System32\conhost.exe'; source = 'round-registered' }
+}
+$rz = Get-Sec215ProcessOwnership -Rows $rowsNames -KnownRoots $rootsNames -HarnessPid 100 -RoundPath $round -BasePath $base
+$pwshOwned = @($rz.owned | Where-Object { [int]$_.pid -eq 900 })[0]
+$conhostOwned = @($rz.owned | Where-Object { [int]$_.pid -eq 901 })[0]
+Add-Check 'terminable.flags' ($null -ne $pwshOwned -and $pwshOwned.terminable -eq $true -and $null -ne $conhostOwned -and $conhostOwned.terminable -eq $false) ''
+
+$pass = ($failures.Count -eq 0)
+$result = [ordered]@{
+    schemaVersion = 1
+    at = (Get-Date).ToUniversalTime().ToString('o')
+    evidenceDir = (Resolve-Path -LiteralPath $EvidenceDir).Path
+    pureInMemory = $true
+    processCreated = $false
+    processTerminated = $false
+    total = $checks.Count
+    passed = @($checks | Where-Object { $_.pass }).Count
+    failed = $failures.Count
+    pass = $pass
+    checks = @($checks.ToArray())
+    failures = @($failures.ToArray())
+}
+$resultPath = Join-Path $EvidenceDir 'PROCESS_OWNERSHIP_RESULT.json'
+$result | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $resultPath -Encoding UTF8
+if (-not $pass) { Write-Output ('SEC215_PROCESS_OWNERSHIP_FAIL ' + $failures.Count); exit 1 }
+Write-Output 'SEC215_PROCESS_OWNERSHIP_PASS'
+exit 0
