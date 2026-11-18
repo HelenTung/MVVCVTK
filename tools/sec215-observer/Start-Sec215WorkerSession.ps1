@@ -7,6 +7,8 @@ param(
     [int]$StartBarrierTimeoutMs = 30000,
     [int]$ReadyTimeoutMs = 30000,
     [int]$WorkerStopGraceMs = 5000,
+    [int]$IntervalMs = 30000,
+    [int]$QueryTimeoutMs = 20000,
     [int64]$LastGoodApplication = -1,
     [int64]$LastGoodSystem = -1,
     [string]$BaselinePath = '',
@@ -17,6 +19,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Sec215.Common.ps1')
 if (-not ('Sec215.Native' -as [type])) { Add-Type -Path $NativeTypePath }
 if (-not (Test-Path -LiteralPath $RoundPath)) { New-Item -ItemType Directory -Force -Path $RoundPath | Out-Null }
+if ($IntervalMs -lt 5000 -or $IntervalMs -gt 300000) { throw 'invalid event query interval' }
+if ($QueryTimeoutMs -lt 2000 -or $QueryTimeoutMs -gt 60000) { throw 'invalid query timeout' }
 if ([string]::IsNullOrWhiteSpace($BaselinePath)) { $BaselinePath = Join-Path $RoundPath 'event-baseline.json' }
 if ($LastGoodApplication -lt 0 -or $LastGoodSystem -lt 0) {
     $baseline = Read-Sec215Json -Path $BaselinePath
@@ -68,6 +72,7 @@ $workerArgs = @('-NoProfile','-File',$WorkerScriptPath,'-RoundPath',$RoundPath,'
     '-StatusPath',$paths.status,'-EventsPath',$paths.events,'-FinalRequestPath',$paths.finalRequest,
     '-FinalResponsePath',$paths.finalResponse,'-ReadyPath',$paths.ready,'-WorkerExitPath',$paths.workerExit,
     '-StartBarrierTimeoutMs',[string]$StartBarrierTimeoutMs,'-WorkerStopGraceMs',[string]$WorkerStopGraceMs,
+    '-IntervalMs',[string]$IntervalMs,'-QueryTimeoutMs',[string]$QueryTimeoutMs,
     '-LastGoodApplication',[string]$LastGoodApplication,'-LastGoodSystem',[string]$LastGoodSystem,
     '-ChildMode','job')
 if (-not [string]::IsNullOrWhiteSpace($QueryScriptPath)) { $workerArgs += @('-QueryScriptPath',$QueryScriptPath) }
@@ -90,7 +95,7 @@ try {
     if (-not $workerAssigned) {
         if (-not $AllowIdentityFallback) {
             try { if (-not $worker.HasExited) { $worker.Kill() } } catch {}
-            Write-Sec215AtomicJson -Path $paths.session -Value ([ordered]@{ schemaVersion=1; at=Get-Sec215UtcNow; workerPid=$worker.Id; jobAssigned=$false; assignMode='abort'; reason='AssignProcessToJobObject failed; no child/Qt' })
+            Write-Sec215AtomicJson -Path $paths.session -Value ([ordered]@{ schemaVersion=1; at=Get-Sec215UtcNow; sessionPid=$PID; workerPid=$worker.Id; jobAssigned=$false; assignMode='abort'; reason='AssignProcessToJobObject failed; no child/Qt'; intervalMs=$IntervalMs; queryTimeoutMs=$QueryTimeoutMs })
             [Sec215.Native]::CloseJob($job)
             exit 2
         }
@@ -116,8 +121,9 @@ try {
         Start-Sleep -Milliseconds 100
     }
     Write-Sec215AtomicJson -Path $paths.session -Value ([ordered]@{
-        schemaVersion=1; at=Get-Sec215UtcNow; workerPid=$worker.Id; workerIdentity=$workerIdentity;
-        jobAssigned=$workerAssigned; assignMode=$assignMode; readyAt=(Get-Sec215UtcNow); statusPath=$paths.status
+        schemaVersion=1; at=Get-Sec215UtcNow; sessionPid=$PID; workerPid=$worker.Id; workerIdentity=$workerIdentity;
+        jobAssigned=$workerAssigned; assignMode=$assignMode; readyAt=(Get-Sec215UtcNow); statusPath=$paths.status;
+        intervalMs=$IntervalMs; queryTimeoutMs=$QueryTimeoutMs
     })
     if (-not $StopAfterReady) {
         while (-not (Test-Path -LiteralPath $paths.stop) -and -not $worker.HasExited) {

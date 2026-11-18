@@ -23,13 +23,16 @@ function Parse-Time([string]$Text) {
 $waitPath = Join-Path $RoundPath 'priority-wait-start.json'
 $seenPath = Join-Path $RoundPath 'priority-ready-seen.json'
 $startPath = Join-Path $RoundPath 'start.json'
+$endPath = Join-Path $RoundPath 'end.json'
 $wait = Read-Json $waitPath
 $seen = Read-Json $seenPath
 $start = Read-Json $startPath
+$end = Read-Json $endPath
 $outer = Read-Json $OuterGatePath
 Add-Check 'evidence.priority_wait_start' ($null -ne $wait) $waitPath
 Add-Check 'evidence.priority_ready_seen' ($null -ne $seen) $seenPath
 Add-Check 'evidence.start_json' ($null -ne $start) $startPath
+Add-Check 'evidence.end_json' ($null -ne $end) $endPath
 Add-Check 'evidence.outer_gate' ($null -ne $outer) $OuterGatePath
 
 $waitAt = if ($wait) { Parse-Time ([string]$wait.at) } else { $null }
@@ -59,11 +62,24 @@ if ($null -ne $start) {
     Add-Check 'start.after_priority_ready' ($null -ne $startAt -and $null -ne $startSeenAt -and $startAt -ge $startSeenAt) JSON
     Add-Check 'start.wrapper_pid' ($null -ne $start.wrapperPid) ([string]$start.wrapperPid)
     Add-Check 'start.wrapper_handle_valid' ($start.wrapperHandleValid -eq $true) ([string]$start.wrapperHandleValid)
+    Add-Check 'start.worker_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$start.workerPriorityReadback) -and [string]$start.workerPriorityReadback -ne 'High') ([string]$start.workerPriorityReadback)
+    Add-Check 'start.worker_session_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$start.workerSessionPriorityReadback) -and [string]$start.workerSessionPriorityReadback -ne 'High') ([string]$start.workerSessionPriorityReadback)
+    Add-Check 'start.event_query_interval_ms' ([int]$start.eventQueryIntervalMs -ge 5000) ([string]$start.eventQueryIntervalMs)
+    Add-Check 'start.first_query_seq_nonzero' ([int]$start.firstQuerySeq -gt 0) ([string]$start.firstQuerySeq)
 }
 if ($null -ne $outer) {
     Add-Check 'outer.observer_priority_set' ($outer.observerPrioritySet -eq $true) ([string]$outer.observerPrioritySet)
     Add-Check 'outer.observer_priority_high' ([string]$outer.observerPriorityReadback -eq 'High') ([string]$outer.observerPriorityReadback)
+    Add-Check 'outer.observer_priority_before' (-not [string]::IsNullOrWhiteSpace([string]$outer.observerPriorityBefore) -and [string]$outer.observerPriorityBefore -ne 'High') ([string]$outer.observerPriorityBefore)
+    Add-Check 'outer.worker_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$outer.workerPriorityReadback) -and [string]$outer.workerPriorityReadback -ne 'High') ([string]$outer.workerPriorityReadback)
+    Add-Check 'outer.worker_session_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$outer.workerSessionPriorityReadback) -and [string]$outer.workerSessionPriorityReadback -ne 'High') ([string]$outer.workerSessionPriorityReadback)
     Add-Check 'outer.priority_after_worker_ready' ($null -ne $outerPriorityAt -and $null -ne $outerWorkerAt -and $outerPriorityAt -ge $outerWorkerAt) JSON
+}
+if ($null -ne $end) {
+    Add-Check 'end.acceptance_valid' ($end.acceptanceValid -eq $true) ([string]$end.acceptanceValid)
+    Add-Check 'end.exit_capture_valid' ($end.exitCaptureValid -eq $true) ([string]$end.exitCaptureValid)
+    Add-Check 'end.no_query_child_residual' ($end.queryChildResidual -eq $false) ([string]$end.queryChildResidual)
+    Add-Check 'end.last_worker_seq_nonzero' ([int]$end.lastWorkerSeq -gt 0) ([string]$end.lastWorkerSeq)
 }
 
 $pass = ($errors.Count -eq 0)

@@ -41,7 +41,7 @@ New-Item -ItemType Directory -Path $round1 -Force|Out-Null
 $baseline=Join-Path $round1 'event-baseline.json'
 @{at=(Get-Date).ToString('o');Application=0;System=0}|ConvertTo-Json|Set-Content -LiteralPath $baseline -Encoding utf8
 $sessionOut=Join-Path $round1 'session.stdout.log'
-& $pwsh -NoProfile -File $session -RoundPath $round1 -ConfigPath $config -WorkerScriptPath $worker -QueryScriptPath $stub -NativeTypePath $native -StartBarrierTimeoutMs 30000 -ReadyTimeoutMs 30000 -WorkerStopGraceMs 5000 -BaselinePath $baseline -StopAfterReady *> $sessionOut
+& $pwsh -NoProfile -File $session -RoundPath $round1 -ConfigPath $config -WorkerScriptPath $worker -QueryScriptPath $stub -NativeTypePath $native -StartBarrierTimeoutMs 30000 -ReadyTimeoutMs 30000 -WorkerStopGraceMs 5000 -IntervalMs 5000 -QueryTimeoutMs 20000 -BaselinePath $baseline -StopAfterReady *> $sessionOut
 $sessionRc=$LASTEXITCODE
 $ready=Read-Json (Join-Path $round1 'event-worker-ready.json')
 $status=Read-Json (Join-Path $round1 'event-query-status.json')
@@ -51,6 +51,8 @@ Assert-True ($sessionRc -eq 0) 'worker_session_exit_zero' ('rc='+$sessionRc)
 Assert-True ($null -ne $ready -and $ready.ready -eq $true) 'worker_ready' ''
 Assert-True ($null -ne $status -and $status.valid -eq $true -and $status.application.valid -eq $true -and $status.system.valid -eq $true) 'worker_status_valid' ''
 Assert-True ($null -ne $sessionStart -and $sessionStart.jobAssigned -eq $true -and $sessionStart.assignMode -eq 'job') 'session_job_assigned' ''
+Assert-True ($null -ne $status -and [int]$status.intervalMs -eq 5000) 'worker_interval_wired' ('interval='+ [string]$status.intervalMs)
+Assert-True ($null -ne $sessionStart -and [int]$sessionStart.sessionPid -gt 0 -and [int]$sessionStart.intervalMs -eq 5000 -and [int]$sessionStart.queryTimeoutMs -eq 20000) 'session_interval_recorded' ('sessionPid=' + [string]$sessionStart.sessionPid + ' interval=' + [string]$sessionStart.intervalMs)
 Assert-True ($null -ne $sessionCleanup -and $sessionCleanup.workerTerminated -eq $true -and $sessionCleanup.workerJobTerminated -eq $true -and $sessionCleanup.queryChildResidual -eq $false) 'session_cleanup_closed' ''
 
 # 3. Two-stage final freeze using the measured cleanup from step 2.
@@ -78,8 +80,10 @@ Assert-True ($LASTEXITCODE -ne 0) 'outer_rejects_obsolete' ('rc='+$LASTEXITCODE)
 #    before inner launches Qt. This is the 2026-11-14 deadlock fix.
 $innerPath=Join-Path $runtimeRoot 'inner-observer.ps1'
 $outerPath=Join-Path $runtimeRoot 'outer-host.ps1'
+$sessionPath=Join-Path $coreRoot 'Start-Sec215WorkerSession.ps1'
 $innerText=Get-Content -LiteralPath $innerPath -Raw -Encoding UTF8
 $outerText=Get-Content -LiteralPath $outerPath -Raw -Encoding UTF8
+$sessionText=Get-Content -LiteralPath $sessionPath -Raw -Encoding UTF8
 $innerSessionIndex=$innerText.IndexOf('Start-Sec215WorkerSession.ps1')
 $innerWorkerReadyIndex=$innerText.IndexOf('event-worker-ready.json')
 $innerPriorityWaitIndex=$innerText.IndexOf('observer priority ready timeout')
@@ -94,6 +98,10 @@ $outerPrioritySetIndex=$outerText.IndexOf('PriorityClass=[Diagnostics.ProcessPri
 $outerPriorityWriteIndex=$outerText.IndexOf('observerPriorityReady|ConvertTo-Json')
 Assert-True ($outerWorkerReadyIndex -ge 0 -and $outerPrioritySetIndex -gt $outerWorkerReadyIndex -and $outerPriorityWriteIndex -gt $outerPrioritySetIndex) 'outer_startup_order' ('ready='+$outerWorkerReadyIndex+' high='+$outerPrioritySetIndex+' write='+$outerPriorityWriteIndex)
 Assert-True ($outerText -match 'observer priority set/readback failed' -and $outerText -match 'observerAlive') 'outer_priority_diagnostics' ''
+Assert-True ($innerText -match "'-IntervalMs'" -and $innerText -match "'-QueryTimeoutMs'") 'inner_forwards_query_interval' ''
+Assert-True ($sessionText -match "'-IntervalMs'" -and $sessionText -match "'-QueryTimeoutMs'") 'session_forwards_query_interval' ''
+Assert-True ($innerText -match 'workerPriorityReadback' -and $innerText -match 'already High') 'inner_priority_readback_gate' ''
+Assert-True ($outerText -match 'observerPriorityBefore' -and $outerText -match 'workerPriorityReadback' -and $outerText -match 'inherited High') 'outer_priority_readback_gate' ''
 $orderBase=Join-Path $EvidenceDir 'startup-order'
 New-Item -ItemType Directory -Path $orderBase -Force|Out-Null
 $orderStart=(Get-Date).AddMinutes(-1).ToString('o')
@@ -114,14 +122,16 @@ New-Item -ItemType Directory -Force -Path $gateBad|Out-Null
 $t1=(Get-Date).AddSeconds(-10).ToString('o');$t2=(Get-Date).AddSeconds(-8).ToString('o');$t3=(Get-Date).AddSeconds(-6).ToString('o');$t4=(Get-Date).AddSeconds(-4).ToString('o')
 @{at=$t2;waitMs=20000;workerReadyAt=$t1;path='priority.json'}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Encoding utf8
 @{at=$t3;observerPid=123;priority='High';waitMs=20000;workerReadyAt=$t1}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-ready-seen.json') -Encoding utf8
-@{at=$t4;prioritySetBeforeQt=$true;priorityReadySeenAt=$t3;wrapperPid=456;wrapperHandleValid=$true}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'start.json') -Encoding utf8
+@{at=$t4;prioritySetBeforeQt=$true;priorityReadySeenAt=$t3;wrapperPid=456;wrapperHandleValid=$true;workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';eventQueryIntervalMs=5000;firstQuerySeq=1}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'start.json') -Encoding utf8
+@{at=$t4;acceptanceValid=$true;exitCaptureValid=$true;queryChildResidual=$false;lastWorkerSeq=2}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'end.json') -Encoding utf8
 $outerGood=Join-Path $gateGood 'outer-gate.json'
-@{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';workerReadyAt=$t1;priorityReadyAt=$t3}|ConvertTo-Json|Set-Content -LiteralPath $outerGood -Encoding utf8
+@{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';observerPriorityBefore='Normal';workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';workerReadyAt=$t1;priorityReadyAt=$t3}|ConvertTo-Json|Set-Content -LiteralPath $outerGood -Encoding utf8
 & $pwsh -NoProfile -File $handshakeGate -RoundPath $gateGood -OuterGatePath $outerGood -OutPath (Join-Path $gateGood 'gate-result.json') *> (Join-Path $gateGood 'gate.log')
 Assert-True ($LASTEXITCODE -eq 0) 'handshake_gate_good' ('rc='+$LASTEXITCODE)
 Copy-Item -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Destination (Join-Path $gateBad 'priority-wait-start.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'priority-ready-seen.json') -Destination (Join-Path $gateBad 'priority-ready-seen.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'start.json') -Destination (Join-Path $gateBad 'start.json')
+Copy-Item -LiteralPath (Join-Path $gateGood 'end.json') -Destination (Join-Path $gateBad 'end.json')
 $outerBad=Join-Path $gateBad 'outer-gate.json'
 @{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';workerReadyAt=$t1;priorityReadyAt=((Get-Date).AddSeconds(-20).ToString('o'))}|ConvertTo-Json|Set-Content -LiteralPath $outerBad -Encoding utf8
 & $pwsh -NoProfile -File $handshakeGate -RoundPath $gateBad -OuterGatePath $outerBad -OutPath (Join-Path $gateBad 'gate-result.json') *> (Join-Path $gateBad 'gate.log')
@@ -131,14 +141,21 @@ Assert-True ($LASTEXITCODE -ne 0) 'handshake_gate_bad_rejected' ('rc='+$LASTEXIT
 $manifest=Read-Json (Join-Path $coreRoot 'MANIFEST_RUNTIME.json')
 $coreCount=if($manifest){@($manifest.core).Count}else{0}
 $runtimeCount=if($manifest){@($manifest.runtime).Count}else{0}
-$manifestOk=($coreCount -eq 44 -and $runtimeCount -ge 4)
-foreach($entry in @($manifest.core)+@($manifest.runtime)){
+$testCount=if($manifest){@($manifest.runtimeTests).Count}else{0}
+$manifestOk=($coreCount -eq 95 -and $runtimeCount -eq 6 -and $testCount -eq 3)
+$manifestEntries=@()
+foreach($entry in @($manifest.core)+@($manifest.runtime)+@($manifest.runtimeTests)){
     if($null -eq $entry){continue}
+    $manifestEntries+=[string]$entry.path
     $p=Join-Path $coreRoot $entry.path
     if(-not(Test-Path -LiteralPath $p -PathType Leaf)){$manifestOk=$false;break}
+    if((Get-Item -LiteralPath $p).Length -ne [int64]$entry.bytes){$manifestOk=$false;break}
     if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $entry.sha256){$manifestOk=$false;break}
 }
-Assert-True $manifestOk 'runtime_manifest_verified' ('core='+$coreCount+' runtime='+$runtimeCount)
+foreach($must in @('Invoke-Sec215Action.ps1','Sec215.Actions.Common.ps1','Sec215.Session.Common.ps1','Invoke-Sec215BusinessRound.ps1','runtime/inner-observer.ps1','runtime/outer-host.ps1','tests/Test-Sec215NoInputChain.ps1','tests/Test-Sec215HandshakeGate.ps1','tests/Stub-QtWindow.ps1')){
+    if($manifestEntries -notcontains $must){$manifestOk=$false}
+}
+Assert-True $manifestOk 'runtime_manifest_verified' ('core='+$coreCount+' runtime='+$runtimeCount+' runtimeTests='+$testCount)
 
 $passed=0;foreach($r in $results){if($r.pass){$passed++}}
 $summary=[ordered]@{at=(Get-Date).ToString('o');evidenceDir=(Resolve-Path -LiteralPath $EvidenceDir).Path;total=$results.Count;passed=$passed;failed=$failures.Count;results=@($results.ToArray());failures=@($failures.ToArray())}

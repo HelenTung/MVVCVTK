@@ -169,6 +169,7 @@ $sessionArgs=@('-NoProfile','-File',(Join-Path $coreRoot 'Start-Sec215WorkerSess
     '-WorkerScriptPath',(Join-Path $coreRoot 'event-worker.ps1'),'-QueryScriptPath',(Join-Path $coreRoot 'query-increment.ps1'),
     '-NativeTypePath',(Join-Path $coreRoot 'Sec215.Native.cs'),'-StartBarrierTimeoutMs',[string]$WorkerReadyGraceMs,
     '-ReadyTimeoutMs',[string]$WorkerReadyGraceMs,'-WorkerStopGraceMs',[string]$WorkerStopGraceMs,
+    '-IntervalMs',[string]$EventQueryIntervalMs,'-QueryTimeoutMs',[string]$QueryTimeoutMs,
     '-BaselinePath',(Join-Path $round 'event-baseline.json'))
 $session=$null;$sessionHandleValid=$false
 try{
@@ -192,6 +193,21 @@ if($null -eq $firstStatus -or $firstStatus.valid -ne $true){$gatePath=Write-Pref
 $workerIdentity=Read-Sec215Json -Path (Join-Path $round 'event-worker-start.json')
 $workerPid=if($workerIdentity -and $workerIdentity.identity){[int]$workerIdentity.identity.pid}else{$null}
 $sessionStart=Read-Sec215Json -Path $sessionStartPath
+$workerReady=Read-Sec215Json -Path $readyPath
+$firstQuerySeq=if($workerReady){$workerReady.firstQuerySeq}else{$null}
+$firstQueryValid=if($workerReady){[bool]$workerReady.firstQueryValid}else{$false}
+if($null -eq $workerPid){$gatePath=Write-PreflightStop 'worker identity missing' @{workerStartPath=(Join-Path $round 'event-worker-start.json')};throw ('worker identity missing: '+$gatePath)}
+# Record the actual worker/session priority and identity before the observer is raised.
+# They must already be alive and must not inherit High from the observer.
+$priorityReadbackAt=(Get-Date).ToString('o')
+$workerPriorityReadback=$null;$workerSessionPriorityReadback=$null
+$workerIdentityReadback=$null;$workerSessionIdentityReadback=$null
+try{$workerIdentityReadback=Get-Sec215ProcessIdentity -ProcessId $workerPid}catch{}
+try{$workerPriorityReadback=(Get-Process -Id $workerPid -ErrorAction Stop).PriorityClass.ToString()}catch{}
+try{$workerSessionIdentityReadback=Get-Sec215ProcessIdentity -ProcessId $session.Id}catch{}
+try{$workerSessionPriorityReadback=(Get-Process -Id $session.Id -ErrorAction Stop).PriorityClass.ToString()}catch{}
+if($null -eq $workerPriorityReadback -or $null -eq $workerSessionPriorityReadback){$gatePath=Write-PreflightStop 'worker/session priority readback unavailable' @{workerPid=$workerPid;workerPriority=$workerPriorityReadback;sessionPid=$session.Id;sessionPriority=$workerSessionPriorityReadback};throw ('worker/session priority readback unavailable: '+$gatePath)}
+if($workerPriorityReadback -eq 'High' -or $workerSessionPriorityReadback -eq 'High'){$gatePath=Write-PreflightStop 'worker/session already High before observer raise' @{workerPid=$workerPid;workerPriority=$workerPriorityReadback;sessionPid=$session.Id;sessionPriority=$workerSessionPriorityReadback};throw ('worker/session already High before observer raise: '+$gatePath)}
 # Priority handshake must run after the real WorkerSession is ready and before Qt launch.
 # Outer-host sets observer High only after event-worker-ready.json; waiting here breaks the old
 # inner(priority-ready) <-> outer(worker-ready) startup deadlock while preserving PID/High checks.
@@ -210,7 +226,7 @@ if(-not [string]::IsNullOrWhiteSpace($PriorityReadyPath)){
     $priorityReadySeenAt=(Get-Date).ToString('o')
     Save 'priority-ready-seen.json' @{at=$priorityReadySeenAt;observerPid=$PID;priority=[string]$priorityReady.priority;priorityReadyPath=$PriorityReadyPath;outerWrapperPid=$priorityReady.outerWrapperPid;prioritySetBeforeQt=$true;waitMs=$PriorityReadyWaitMs;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};waitStartedAt=$priorityWaitStartedAt}
 }
-SaveJson 'start.json' @{at=(Get-Date).ToString('o');round=$RoundName;phase=$Phase;data=$DataLabel;exe=$Exe;exeBytes=(Get-Item -LiteralPath $Exe).Length;exeSha=$sha;embeddedHead=$Head;wrapperPid=$null;wrapperHandleValid=$false;command=$null;cwd=$round;layoutBeforeSha=(Get-FileHash -LiteralPath (Join-Path $round 'layout.ini')).Hash;seedPath=$seed;seedSha=$SeedLayoutSha;stdout=(Join-Path $round 'ui-stall-stdout.log');stderr='redacted-by-phase';removedEnvKeys=@();workbenchDir=$round;TEMP=(Join-Path $round 'tmp');TMP=(Join-Path $round 'tmp');interactionTiming=$null;observerSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;entry='normal foreground;realGUIload and SkyOS input;no driver/autoload';allowedBuildRoot=$capRoot;capRootPolicy='identity only; strict zero-build';stopFileName=$StopFileName;stopMarkerPaths=$stopMarkerPaths;forwardedI47Args=$I47PerfWaitArgs;authority='SEC119/#94-341 + SEC167 strict zero-build';strictZeroBuild=$true;functionalOnlyNoTiming=$true;priorityReadySeenAt=$priorityReadySeenAt;priorityReadyPath=$PriorityReadyPath;prioritySetBeforeQt=($null -ne $priorityReadySeenAt);actionGateMode=$ActionGateMode;eventQueryMode='scheduled-incremental';workerPid=$workerPid;workerSessionPid=$session.Id;workerSessionHandleValid=$sessionHandleValid;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};jobAssigned=if($sessionStart){$sessionStart.jobAssigned}else{$null};assignMode=if($sessionStart){$sessionStart.assignMode}else{$null};consumerSetVerified=$script:consumerSetVerified;sec215ConfigPath=$Sec215ConfigPath;runtimeManifestPath=$RuntimeManifestPath}
+SaveJson 'start.json' @{at=(Get-Date).ToString('o');round=$RoundName;phase=$Phase;data=$DataLabel;exe=$Exe;exeBytes=(Get-Item -LiteralPath $Exe).Length;exeSha=$sha;embeddedHead=$Head;wrapperPid=$null;wrapperHandleValid=$false;command=$null;cwd=$round;layoutBeforeSha=(Get-FileHash -LiteralPath (Join-Path $round 'layout.ini')).Hash;seedPath=$seed;seedSha=$SeedLayoutSha;stdout=(Join-Path $round 'ui-stall-stdout.log');stderr='redacted-by-phase';removedEnvKeys=@();workbenchDir=$round;TEMP=(Join-Path $round 'tmp');TMP=(Join-Path $round 'tmp');interactionTiming=$null;observerSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;entry='normal foreground;realGUIload and SkyOS input;no driver/autoload';allowedBuildRoot=$capRoot;capRootPolicy='identity only; strict zero-build';stopFileName=$StopFileName;stopMarkerPaths=$stopMarkerPaths;forwardedI47Args=$I47PerfWaitArgs;authority='SEC119/#94-341 + SEC167 strict zero-build';strictZeroBuild=$true;functionalOnlyNoTiming=$true;priorityReadySeenAt=$priorityReadySeenAt;priorityReadyPath=$PriorityReadyPath;prioritySetBeforeQt=($null -ne $priorityReadySeenAt);actionGateMode=$ActionGateMode;eventQueryMode='scheduled-incremental';eventQueryIntervalMs=$EventQueryIntervalMs;queryTimeoutMs=$QueryTimeoutMs;priorityReadyWaitMs=$PriorityReadyWaitMs;firstQuerySeq=$firstQuerySeq;firstQueryValid=$firstQueryValid;priorityReadbackAt=$priorityReadbackAt;workerPriorityReadback=$workerPriorityReadback;workerSessionPriorityReadback=$workerSessionPriorityReadback;workerIdentityReadback=$workerIdentityReadback;workerSessionIdentityReadback=$workerSessionIdentityReadback;workerPid=$workerPid;workerSessionPid=$session.Id;workerSessionHandleValid=$sessionHandleValid;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};jobAssigned=if($sessionStart){$sessionStart.jobAssigned}else{$null};assignMode=if($sessionStart){$sessionStart.assignMode}else{$null};consumerSetVerified=$script:consumerSetVerified;sec215ConfigPath=$Sec215ConfigPath;runtimeManifestPath=$RuntimeManifestPath}
 $psi=[Diagnostics.ProcessStartInfo]::new();$psi.FileName=$env:ComSpec;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WorkingDirectory=$round
 $removed=@();foreach($k in @($psi.Environment.Keys)){if($k -match '^MVVCVTK_(DATA_UNLOAD_DIAG$|I52_CANCEL_TRACE$|F2_|F3_|USERFLOW_|VOLUME_GPU_LOG$)'){$removed+=$k;[void]$psi.Environment.Remove($k)}}
 $psi.Environment['TEMP']=Join-Path $round 'tmp';$psi.Environment['TMP']=Join-Path $round 'tmp';$psi.Environment['MVVCVTK_WORKBENCH_LOG_DIR']=$round
