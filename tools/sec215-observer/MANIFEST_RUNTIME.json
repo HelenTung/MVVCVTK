@@ -1,57 +1,162 @@
 {
   "schemaVersion": 1,
-  "task": "SEC-215 runtime integration (inner/outer/controller/finalize)",
+  "task": "SEC-215 final package (runtime no-input chain + S3 input guard + business round)",
   "branch": "tools/observer-rework-20261113",
-  "base": "ba3064d3e7a149ea998c4bb4204ce7ec85659ea9",
-  "scope": "tool runtime consumers; core/stub bytes unchanged",
-  "coreFileCount": 44,
+  "base": "849d884898c8d75db5f43417e0c3a7767db692ea",
+  "scope": "full tool package closure; core/runtime/runtimeTests bytes+SHA; excludes this manifest, MANIFEST.json and .gitattributes",
+  "coreFileCount": 95,
   "runtimeFileCount": 6,
-  "runtimeTestFileCount": 2,
+  "runtimeTestFileCount": 3,
   "core": [
-    {
-      "path": "Finalize-Sec215State.ps1",
-      "bytes": 8151,
-      "sha256": "598698A5795B08ACE788D956F1F258FEA52E514190180FDE7E005D83BC7D5EEA"
-    },
-    {
-      "path": "New-Sec215Callers.ps1",
-      "bytes": 1227,
-      "sha256": "A86922C92516039C801FED2CAF94FBDB1756B6FAA0D21D7D424F32762E0632BB"
-    },
-    {
-      "path": "README.md",
-      "bytes": 3024,
-      "sha256": "233522D7C978B4BCEEA665584EE6DFEBD27D5EF362F7818E3D4A72CCEF739284"
-    },
-    {
-      "path": "Sec215.Common.ps1",
-      "bytes": 5200,
-      "sha256": "BFEFCD6A6ECAB16BBC5425539B72F1652562CE2723E645A1574000EBB14732D3"
-    },
-    {
-      "path": "Sec215.Native.cs",
-      "bytes": 13061,
-      "sha256": "990064FC4E6A86C282760FEF6489729F4BA20CC10B6A0D6A7BF67F67F9E9377D"
-    },
-    {
-      "path": "Start-Sec215WorkerSession.ps1",
-      "bytes": 10918,
-      "sha256": "72F2E2504D3A34430891229628504FF70E76BC2B84E48D812A7BB110784DD167"
-    },
-    {
-      "path": "Test-Sec215ActionGate.ps1",
-      "bytes": 4484,
-      "sha256": "1FF41CFCE960C583FED791DA0D6C6567F5EDCC0DF31C1583446D4B407F3CA5A5"
-    },
     {
       "path": "caller-intents.txt",
       "bytes": 572,
       "sha256": "57F1EF77A9428D24BC981B8B31B763B70B2D1FA30419C61F2AD6D2D4DDFEF0EE"
     },
     {
+      "path": "caller.real-actions.template.ps1",
+      "bytes": 12742,
+      "sha256": "42850042D08CF51860159EA2A9DFE4B42523CC8C47FA3FE50E910A6A9C3D036F"
+    },
+    {
       "path": "caller.template.ps1",
       "bytes": 2431,
       "sha256": "8D7746AC0AC75700D2800156C181E755FA30713D2D749A96E4FC32A1F0B63B22"
+    },
+    {
+      "path": "callers-real/I0001_ACTIVATE.caller.ps1",
+      "bytes": 1004,
+      "sha256": "1D7A799FAE148C7D9550DCEF0BF2D99A9159DB369BF90221C204FE83BEE32C87"
+    },
+    {
+      "path": "callers-real/I0002_OPEN_IMPORT.caller.ps1",
+      "bytes": 1007,
+      "sha256": "45BD2BD126DA28C986784A7BC004FBD4FDCE2EFAB3727B8DC339EECF3C058CC9"
+    },
+    {
+      "path": "callers-real/I0003_CHOOSE_FILE.caller.ps1",
+      "bytes": 1007,
+      "sha256": "2AA2BA0E2D2C6F81EDC8F0AFF1902908FF58F4156E00FBD840C16770A6FC62B3"
+    },
+    {
+      "path": "callers-real/I0004_TYPE_RAW_PATH.caller.ps1",
+      "bytes": 1009,
+      "sha256": "240A0036B0CB470AA2622532D8B86BEF371861594C0E14E0D5DC8FD1DBD05608"
+    },
+    {
+      "path": "callers-real/I0005_CONFIRM_RAW_FILE.caller.ps1",
+      "bytes": 1012,
+      "sha256": "4B15CEE0C2E6C0207E19A55E302493AC579446BB31B6A526F3098B2CB68627A7"
+    },
+    {
+      "path": "callers-real/I0006_FOCUS_DIM_X.caller.ps1",
+      "bytes": 1007,
+      "sha256": "42CC68FBEFACD7DC82229C5761BAB3D2FE04C0A15797B7DE57E698C326AC6F2F"
+    },
+    {
+      "path": "callers-real/I0007_SELECT_DIM_X.caller.ps1",
+      "bytes": 1008,
+      "sha256": "95FF62618E2BACA6501F0E7C40CD35B359C0C1AAC2EABBDB55F3C77C1A46B8EF"
+    },
+    {
+      "path": "callers-real/I0008_SET_DIM_X.caller.ps1",
+      "bytes": 1005,
+      "sha256": "91E44815FF902EC3F1FDC3CAD9AA782573EC8B6596A7654D36C0B8DAADCF7071"
+    },
+    {
+      "path": "callers-real/I0009_TAB_DIM_Y.caller.ps1",
+      "bytes": 1005,
+      "sha256": "2EBF359D6010CB215A7171F4F2F78962AA86C5BE0E9E69973DA0537317651D1B"
+    },
+    {
+      "path": "callers-real/I0010_SET_DIM_Y.caller.ps1",
+      "bytes": 1005,
+      "sha256": "08D24957F57354665BDFA414455156F2440E9068E4FF96036185ED4A76DE3C00"
+    },
+    {
+      "path": "callers-real/I0011_TAB_DIM_Z.caller.ps1",
+      "bytes": 1005,
+      "sha256": "6E80B1E7DA9B2D8132785F0448876A99686C5305B519C50659476B86EA9FE6B2"
+    },
+    {
+      "path": "callers-real/I0012_SET_DIM_Z.caller.ps1",
+      "bytes": 1005,
+      "sha256": "1AB2B790B0C485F07719EBBE73C7F4450F248B9A93147032FB48EB585948FBB5"
+    },
+    {
+      "path": "callers-real/I0013_SET_SPACING_X.caller.ps1",
+      "bytes": 1009,
+      "sha256": "90AFBBB6065AB353530D307C42B157795F26FFD56FBB7DCC9921827319395607"
+    },
+    {
+      "path": "callers-real/I0014_TAB_SPACING_X.caller.ps1",
+      "bytes": 1009,
+      "sha256": "B245F0E79CDAEC1ADAC385391D87CEDAAC316B038AD9F9256D9F6ABE4B5CDD1D"
+    },
+    {
+      "path": "callers-real/I0015_TAB_SPACING_Y.caller.ps1",
+      "bytes": 1009,
+      "sha256": "9AADAAFB17D5125E362730A250C5507DD6A224BAFE8074AC7E00F3C1FB7405B8"
+    },
+    {
+      "path": "callers-real/I0016_SET_SPACING_Y.caller.ps1",
+      "bytes": 1009,
+      "sha256": "5677BA36EE9615BF04345BEC4D9D157EFF57CAB23EA1D2D85C641333E46B9472"
+    },
+    {
+      "path": "callers-real/I0017_TAB_SPACING_Z.caller.ps1",
+      "bytes": 1009,
+      "sha256": "0B58C4E252350940BC4F55052F33EF75A5B28B7C07220AF83BF334D149AAE4E8"
+    },
+    {
+      "path": "callers-real/I0018_SET_SPACING_Z.caller.ps1",
+      "bytes": 1009,
+      "sha256": "8198A805221CD79BA2CD73817E20427B6F760132472BD5E4B88CF4120A8C4ED5"
+    },
+    {
+      "path": "callers-real/I0019_COMMIT_IMPORT_FIELDS.caller.ps1",
+      "bytes": 1016,
+      "sha256": "CB82CC08B3CA7C1434F5337D4A9613EE45DA2550FBD3E8725F17CBA5B0843B37"
+    },
+    {
+      "path": "callers-real/I0020_IMPORT_04_RAW.caller.ps1",
+      "bytes": 1009,
+      "sha256": "33BBE24FB8AD1892E65DA511C39572E00DC2F6E61BB690F96AC6FE29F569177B"
+    },
+    {
+      "path": "callers-real/I0021_OPEN_SURFACE.caller.ps1",
+      "bytes": 1008,
+      "sha256": "041E0C83FBBFBF2AA0A6AAE49D7E967CCD17C00588444956A1656823F2D21ACE"
+    },
+    {
+      "path": "callers-real/I0022_GENERATE_FORMAL1.caller.ps1",
+      "bytes": 1012,
+      "sha256": "95F9DCCA6B950E10B12E885E23D5305F4C37F4B847330AE46B14E57914CD6001"
+    },
+    {
+      "path": "callers-real/I0023_EXPAND_FORMAL_TREE.caller.ps1",
+      "bytes": 1014,
+      "sha256": "2881BDC026DE06AD9072BB39CEDAF29419C0046DD7835EEF1A81C5F32CA89357"
+    },
+    {
+      "path": "callers-real/I0024_FIND_KEEP_FORMAL1_MENU.caller.ps1",
+      "bytes": 1018,
+      "sha256": "7AA374CAE58A567534F14C272C785978887C9BD3B775394E7A676F58BF6918F9"
+    },
+    {
+      "path": "callers-real/I0025_DISMISS_KEEP_SEARCH_MENU.caller.ps1",
+      "bytes": 1020,
+      "sha256": "6DF7AAEFB0206170D3DB3EC51ABAB888FFA6B46CCF1FE57FD5B570D14B3A88EF"
+    },
+    {
+      "path": "callers-real/I0026_EXPAND_SURFACE_PAGE_ACTIONS.caller.ps1",
+      "bytes": 1023,
+      "sha256": "FF6A43D1F3319F52D64DF29B666B8589197E67DCACEF224D035EE5B82471159C"
+    },
+    {
+      "path": "callers-real/I0027_GENERATE_FORMAL2_SAME_AUTO.caller.ps1",
+      "bytes": 1022,
+      "sha256": "BCDB6415187DCC3C8CCC58C86E3DB2332E829FBAE8BBE0F664097D32023AA975"
     },
     {
       "path": "callers/I0001_ACTIVATE.caller.ps1",
@@ -194,14 +299,84 @@
       "sha256": "F584BDD453E37BACB51B2FD55FE76449C1C94C5530D47172C892A2111D170C04"
     },
     {
+      "path": "Finalize-Sec215State.ps1",
+      "bytes": 8151,
+      "sha256": "598698A5795B08ACE788D956F1F258FEA52E514190180FDE7E005D83BC7D5EEA"
+    },
+    {
+      "path": "Invoke-Sec215Action.ps1",
+      "bytes": 22378,
+      "sha256": "240660EE0922843330D49F82342548922AA5B09CB8F469D7748FAF0C1BEAACF4"
+    },
+    {
+      "path": "Invoke-Sec215BusinessRound.ps1",
+      "bytes": 14129,
+      "sha256": "5BC3DD41BDD40D4A66ADABB458C7D248AD2FEF0E5CA256214DE218CEAEDA514D"
+    },
+    {
+      "path": "New-Sec215Callers.ps1",
+      "bytes": 1227,
+      "sha256": "A86922C92516039C801FED2CAF94FBDB1756B6FAA0D21D7D424F32762E0632BB"
+    },
+    {
+      "path": "New-Sec215RealActionCallers.ps1",
+      "bytes": 1855,
+      "sha256": "396C295450F1338C764080F589F525A13FAE9F6BADE6E2D84E2761FF1A236E23"
+    },
+    {
       "path": "query-increment.ps1",
       "bytes": 6477,
       "sha256": "1C38ACA4858C0EEAA9041D2A64CB683DC177E23B5D9F2294F2836C897EF5D842"
     },
     {
+      "path": "README.md",
+      "bytes": 3024,
+      "sha256": "233522D7C978B4BCEEA665584EE6DFEBD27D5EF362F7818E3D4A72CCEF739284"
+    },
+    {
+      "path": "sec215-real-actions.config.json",
+      "bytes": 24411,
+      "sha256": "EB05718541C2B623C8184633B012749363A6A991C4C9C42EADC3EDAB96A76D59"
+    },
+    {
+      "path": "Sec215.Actions.Common.ps1",
+      "bytes": 57440,
+      "sha256": "FBB8144F441145EEB9CC1378D8CA0ABB24F61A82EEDC4A18FF44D7447470F310"
+    },
+    {
+      "path": "Sec215.Common.ps1",
+      "bytes": 5200,
+      "sha256": "BFEFCD6A6ECAB16BBC5425539B72F1652562CE2723E645A1574000EBB14732D3"
+    },
+    {
       "path": "sec215.config.json",
       "bytes": 565,
       "sha256": "5C3279A589431F06256329F4D1AC4DC919D41F4698A8756C09E00C7D6F6BA941"
+    },
+    {
+      "path": "Sec215.Native.cs",
+      "bytes": 13061,
+      "sha256": "990064FC4E6A86C282760FEF6489729F4BA20CC10B6A0D6A7BF67F67F9E9377D"
+    },
+    {
+      "path": "Sec215.Session.Common.ps1",
+      "bytes": 16878,
+      "sha256": "2AAFF602F46B33A029432B6AE003695E92C86426359D81086E6A3BC434F506B0"
+    },
+    {
+      "path": "Start-Sec215WorkerSession.ps1",
+      "bytes": 11405,
+      "sha256": "02B595CE2871B2D750452DD8FACD6EEA0949F1759732A0B4D726EB6BF7E76140"
+    },
+    {
+      "path": "Test-Sec215ActionGate.ps1",
+      "bytes": 4484,
+      "sha256": "1FF41CFCE960C583FED791DA0D6C6567F5EDCC0DF31C1583446D4B407F3CA5A5"
+    },
+    {
+      "path": "tests/Start-Sec215SyntheticWindow.ps1",
+      "bytes": 17490,
+      "sha256": "7BF83BE858BEA107F00A446CBE51ED886D83135EBC595B106BA09E23E789808E"
     },
     {
       "path": "tests/Stub-EventThenEmpty.ps1",
@@ -214,9 +389,59 @@
       "sha256": "CC1D221076C629AE976A845EB0A4B911C007E42998B6F47F3A0E4A9AB7003915"
     },
     {
+      "path": "tests/Stub-InputGuardNegative.ps1",
+      "bytes": 4703,
+      "sha256": "09CDEBD2AF51797C746829B2D0575ADA9D09E96588BB96893EACB4E7065BBAE3"
+    },
+    {
+      "path": "tests/Stub-LedgerBindingProbe.ps1",
+      "bytes": 4263,
+      "sha256": "BE35AAF561369B891078BEAD371F35736CCF26BED2600FDF6C17297E24482673"
+    },
+    {
+      "path": "tests/Stub-QtWindow.ps1",
+      "bytes": 1546,
+      "sha256": "D7A4E753CD69A80389F75537C848E29C89BEFAD41DC58D12F4785390EF029F41"
+    },
+    {
       "path": "tests/Stub-Query.ps1",
       "bytes": 1576,
       "sha256": "6474D1A43FAE48D0A19FD15271BD1CB216730847A00C02B9BB42895B4CA5458C"
+    },
+    {
+      "path": "tests/Stub-RealActionFailure.ps1",
+      "bytes": 1149,
+      "sha256": "45B16E518B63753F46D0310ECBC05C56F053A607CC652A0BF075D44A93867DD7"
+    },
+    {
+      "path": "tests/Stub-RealActionNoResult.ps1",
+      "bytes": 395,
+      "sha256": "C405F694D76DB217772949D55E2C1680DB5C5981DE332DFDF10495B84AAE4B11"
+    },
+    {
+      "path": "tests/Stub-RealActionSlow.ps1",
+      "bytes": 419,
+      "sha256": "EE91DFABAA3A7069C87914F61422BBB15508CF7F3FAE5C1BAFEAE0F36284FD43"
+    },
+    {
+      "path": "tests/Stub-RealActionStop.ps1",
+      "bytes": 1142,
+      "sha256": "8BA40F26F243EF9ADBAE186476B5FB035BBAE5D1437AAE74B31D65519DB21E05"
+    },
+    {
+      "path": "tests/Stub-RealActionSuccess.ps1",
+      "bytes": 1148,
+      "sha256": "135A54895C714FB06BA9A3038B4DC62180DC9792AAF942576CAE8235AC6250BE"
+    },
+    {
+      "path": "tests/Stub-SessionNoReady.ps1",
+      "bytes": 556,
+      "sha256": "E4B7CBCB48504D3819C7F2ED3AC225B821BDB68501F487BD70E6242E9D572C8D"
+    },
+    {
+      "path": "tests/Stub-SessionTimeoutProbe.ps1",
+      "bytes": 1610,
+      "sha256": "DE757B8D6E61701FACFB4B29BF962D17A00D197E9CC01A6E03847FCE1E736DD4"
     },
     {
       "path": "tests/Stub-SlowQuery.ps1",
@@ -227,23 +452,43 @@
       "path": "tests/Test-Sec215.ps1",
       "bytes": 37385,
       "sha256": "071D543A808B0913416BD2FF2763DB1B46AD6E4D7BBF7023DEF41DA4CA8076A0"
+    },
+    {
+      "path": "tests/Test-Sec215ActionEngine.ps1",
+      "bytes": 17141,
+      "sha256": "34E7AA8630B974417EC75AAB38EE9063AE163C406C2ED3E54FC5B1904605FCD1"
+    },
+    {
+      "path": "tests/Test-Sec215BusinessRound.ps1",
+      "bytes": 16098,
+      "sha256": "B0525C9F552DD201FF9F3F2F581F4803D8231C312924ECBFB6D1D74E34CA7B90"
+    },
+    {
+      "path": "tests/Test-Sec215HeadlessInputNegatives.ps1",
+      "bytes": 2939,
+      "sha256": "287F75D4B0527DDF9B77AA5ACFAAD95F4A10CE0A939DC8BA2E7F8536A2A60857"
+    },
+    {
+      "path": "tests/Test-Sec215RealActionCallers.ps1",
+      "bytes": 13640,
+      "sha256": "D68965ED2F31DC7667B519B12FE82A12ED4E9DC4A338929CCAC147A8696D4FDF"
+    },
+    {
+      "path": "tests/Test-Sec215RealActionCatalog.ps1",
+      "bytes": 18108,
+      "sha256": "C6171AF68712E18E2A45134E1A0A368F0204A33E5FD8A3E0257B028ADDBBC6B4"
+    },
+    {
+      "path": "tests/Test-Sec215StaticGuardChecks.ps1",
+      "bytes": 14527,
+      "sha256": "9689A316DA4BA646FEC4D27AC4A8500CCDD5AE6C309AC2E7312399FDA111E974"
     }
   ],
   "runtime": [
     {
-      "path": "runtime/inner-observer.ps1",
-      "bytes": 40595,
-      "sha256": "A010F0551CA39B62F7DF216E563C2FD026C036C5773ACC71AE0154F848BC3FED"
-    },
-    {
-      "path": "runtime/outer-host.ps1",
-      "bytes": 30766,
-      "sha256": "78301716C72CBEB04E1DD6E1748891E759C4DDAE302B7CA13E1FDC3FED2E91D0"
-    },
-    {
-      "path": "runtime/Start-Sec215Controller.ps1",
-      "bytes": 4701,
-      "sha256": "CDF3853760088E2C0D11C76EBFF5FB82C9397D0DAF008FDB39B559570270C8F1"
+      "path": "runtime/CONTROLLER_PARAMETERS.template.json",
+      "bytes": 1246,
+      "sha256": "C9D09867EA60A356D5F5FFBC835F6AC419EC10BBD5A2C3D459841ADFC4704E5B"
     },
     {
       "path": "runtime/Finalize-Cleanup.ps1",
@@ -251,26 +496,41 @@
       "sha256": "1DB4E68D0B3BA9337C5E00C1F9F042985FC4110722128AA6F7024F813E8EBBAB"
     },
     {
+      "path": "runtime/inner-observer.ps1",
+      "bytes": 42984,
+      "sha256": "39257CD8B55CABCA2E1BBCF5DFD0913DFF0877C18CEB1E3244BBD0568CF7380C"
+    },
+    {
+      "path": "runtime/outer-host.ps1",
+      "bytes": 32656,
+      "sha256": "81709A5C69D6373E18055FFE3D5C097E9DED7624D80DF3735B7640AC9C8D3A01"
+    },
+    {
       "path": "runtime/runtime.config.json",
       "bytes": 667,
       "sha256": "E85F2EFF4F2DEE9942FB95FCADF85F14AB270F3ECAAEC85AC689CFFBC14DFD76"
     },
     {
-      "path": "runtime/CONTROLLER_PARAMETERS.template.json",
-      "bytes": 1246,
-      "sha256": "C9D09867EA60A356D5F5FFBC835F6AC419EC10BBD5A2C3D459841ADFC4704E5B"
+      "path": "runtime/Start-Sec215Controller.ps1",
+      "bytes": 4701,
+      "sha256": "CDF3853760088E2C0D11C76EBFF5FB82C9397D0DAF008FDB39B559570270C8F1"
     }
   ],
   "runtimeTests": [
     {
       "path": "tests/Test-RuntimeIntegration.ps1",
-      "bytes": 13151,
-      "sha256": "2E8C5A112E160B87779D541279E48E7B6E86C110FD513786D8D0AA07D6EDBF92"
+      "bytes": 15483,
+      "sha256": "96E3629AE8B8E850D8D78C542D04D68DC8F092F65A3772B8D06A6226CE99FC63"
     },
     {
       "path": "tests/Test-Sec215HandshakeGate.ps1",
-      "bytes": 4765,
-      "sha256": "B27A007D863C3AAAA3C1D9FF1C9C6B408A0B78D60E4B354397FFA8E25F72936A"
+      "bytes": 6717,
+      "sha256": "EE91BCA87F17D61728C3E5296713F042B5976324B4167CEB798AA5FB97FD0E81"
+    },
+    {
+      "path": "tests/Test-Sec215NoInputChain.ps1",
+      "bytes": 10351,
+      "sha256": "653DB1D41F7A4DA53B80BC7C135DF26AC67764304B9E8366AFF6E8F7698F08CF"
     }
   ]
 }

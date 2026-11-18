@@ -49,7 +49,8 @@ Add-Check 'negative.public_entry' ($stub -match 'Send-Sec215ActionKeySequence' -
 $headlessPath = Join-Path $PSScriptRoot 'Test-Sec215HeadlessInputNegatives.ps1'
 $headless = if (Test-Path -LiteralPath $headlessPath) { Get-Content -LiteralPath $headlessPath -Raw -Encoding UTF8 } else { '' }
 Add-Check 'negative.headless_public_entry' ($headless -match 'Send-Sec215ActionKeySequence' -and $headless -match 'Send-Sec215ActionText' -and $headless -match 'sendCount') ''
-Add-Check 'helper.no_focus_timer' (-not ($helper -match 'focusTimer|TopMost')) ''
+Add-Check 'helper.no_focus_timer' (-not ($helper -match 'focusTimer')) ''
+Add-Check 'helper.topmost_opt_in' ($helper -match '\[switch\]\$TopMost' -and $helper -match 'if \(\$TopMost\) \{ \$form\.TopMost = \$true \}') ''
 $finalizePath = Join-Path $root 'Finalize-Sec215State.ps1'
 $finalizeText = Get-Content -LiteralPath $finalizePath -Raw -Encoding UTF8
 Add-Check 'finalize.attribution_bool_distinct' ($finalizeText -cmatch '\$attributionValidBool' -and $finalizeText -cnotmatch '\$attributionValid\s*=') ''
@@ -74,6 +75,85 @@ foreach ($name in @('SendUnicodeText', 'SendVirtualKey', 'MouseButtonAt')) {
 }
 Add-Check 'input.direct_callsites_recorded' ($inputCallSites.Count -gt 0) ('count=' + $inputCallSites.Count)
 
+$commonLines = Get-Content -LiteralPath $commonPath -Encoding UTF8
+$allowedEnclosing = @('Send-Sec215ActionKeySequence', 'Send-Sec215ActionText', 'Send-SafetyMouseUp', 'Click-Sec215ActionElement', 'Click-Sec215ActionPoint')
+$enclosure = @()
+foreach ($site in $inputCallSites) {
+    $enclosing = $null
+    for ($i = $site.line - 1; $i -ge 0; $i--) {
+        if ($commonLines[$i] -match '^function\s+([A-Za-z0-9_-]+)') { $enclosing = $Matches[1]; break }
+    }
+    $enclosure += [ordered]@{ name = $site.name; line = $site.line; enclosing = $enclosing; allowed = ($allowedEnclosing -contains $enclosing) }
+}
+$enclosureBad = @($enclosure | Where-Object { -not $_.allowed })
+Add-Check 'input.enclosed_by_wrappers' ($enclosure.Count -ge 3 -and $enclosureBad.Count -eq 0) ('sites=' + $enclosure.Count + ' bad=' + $enclosureBad.Count)
+
+$sendInputDecls = @(Select-String -LiteralPath $commonPath -Pattern 'public static extern uint SendInput')
+Add-Check 'input.single_sendinput_pinvoke' ($sendInputDecls.Count -eq 1) ('decls=' + $sendInputDecls.Count)
+$otherSendInput = @()
+$legacyInput = @()
+foreach ($file in $ps1) {
+    if ($file.FullName -eq $PSCommandPath) { continue }
+    $hits = @(Select-String -LiteralPath $file.FullName -Pattern 'SendInput\s*\(')
+    if ($hits.Count -and $file.FullName -ne $commonPath) { $otherSendInput += $hits }
+    $legacy = @(Select-String -LiteralPath $file.FullName -Pattern 'keybd_event|mouse_event|\bSendKeys\b' -CaseSensitive)
+    if ($legacy.Count) { $legacyInput += $legacy }
+}
+Add-Check 'input.sendinput_only_common' ($otherSendInput.Count -eq 0) ('hits=' + $otherSendInput.Count)
+Add-Check 'input.no_legacy_input_api' ($legacyInput.Count -eq 0) ('hits=' + $legacyInput.Count)
+
+Add-Check 'guard.mouse_registry' ($common -match 'function Register-Sec215ActionPressedMouse' -and $common -match 'function Unregister-Sec215ActionPressedMouse' -and $common -match 'function Get-Sec215ActionUnreleasedMouseCount') ''
+Add-Check 'guard.hit_test_ownership' ($common -match 'RequireHitTestOwnership' -and ([regex]::Matches($common, 'RequireHitTestOwnership \$true')).Count -ge 2) ''
+Add-Check 'guard.mouse_release_unregister' ($common -match 'function Send-SafetyMouseUp' -and $common -match 'Unregister-Sec215ActionPressedMouse') ''
+Add-Check 'focus.evidence' ($common -match 'function Get-Sec215ActionFocusEvidence' -and $engine -match 'focusEvidence = @\(Get-Sec215ActionFocusEvidence\)') ''
+Add-Check 'engine.system_input_flag' ($engine -match 'systemInputSent = \(\[int\]\(Get-Sec215ActionSendCount\) -gt 0\)') ''
+Add-Check 'engine.mouse_lifecycle_fields' ($engine -match 'pressedMouse = @\(Get-Sec215ActionPressedMouse\)' -and $engine -match 'unreleasedMouseCount = Get-Sec215ActionUnreleasedMouseCount') ''
+
+$sessionPath = Join-Path $root 'Start-Sec215WorkerSession.ps1'
+$innerPath = Join-Path $root 'runtime\inner-observer.ps1'
+$outerPath = Join-Path $root 'runtime\outer-host.ps1'
+$sessionText = Get-Content -LiteralPath $sessionPath -Raw -Encoding UTF8
+$innerText = Get-Content -LiteralPath $innerPath -Raw -Encoding UTF8
+$outerText = Get-Content -LiteralPath $outerPath -Raw -Encoding UTF8
+Add-Check 'runtime.interval_wiring' ($sessionText -match "'-IntervalMs'" -and $sessionText -match "'-QueryTimeoutMs'" -and $innerText -match "'-IntervalMs'" -and $innerText -match "'-QueryTimeoutMs'") ''
+Add-Check 'runtime.priority_readback' ($innerText -match 'workerPriorityReadback' -and $innerText -match 'already High before observer raise' -and $outerText -match 'observerPriorityBefore' -and $outerText -match 'workerPriorityReadback' -and $outerText -match 'inherited High') ''
+
+$manifestPath = Join-Path $root 'MANIFEST_RUNTIME.json'
+$manifest = $null
+try { $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop } catch {}
+$manifestErrors = @()
+$manifestPaths = @()
+if ($null -eq $manifest) { $manifestErrors += 'manifest unreadable' }
+else {
+    foreach ($entry in (@($manifest.core) + @($manifest.runtime) + @($manifest.runtimeTests))) {
+        if ($null -eq $entry) { continue }
+        $manifestPaths += [string]$entry.path
+        $p = Join-Path $root ([string]$entry.path)
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $manifestErrors += ('missing ' + $entry.path); continue }
+        if ((Get-Item -LiteralPath $p).Length -ne [int64]$entry.bytes) { $manifestErrors += ('bytes ' + $entry.path); continue }
+        if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne [string]$entry.sha256) { $manifestErrors += ('sha ' + $entry.path) }
+    }
+}
+Add-Check 'manifest.entry_integrity' ($manifestErrors.Count -eq 0) ('entries=' + $manifestPaths.Count + ' errors=' + $manifestErrors.Count)
+$manifestMust = @('Invoke-Sec215Action.ps1', 'Sec215.Actions.Common.ps1', 'Sec215.Session.Common.ps1', 'Invoke-Sec215BusinessRound.ps1', 'sec215-real-actions.config.json', 'runtime/inner-observer.ps1', 'runtime/outer-host.ps1', 'tests/Test-Sec215NoInputChain.ps1', 'tests/Test-Sec215HandshakeGate.ps1', 'tests/Stub-QtWindow.ps1')
+$manifestMissing = @($manifestMust | Where-Object { $manifestPaths -notcontains $_ })
+Add-Check 'manifest.covers_final' ($manifestMissing.Count -eq 0) (@($manifestMissing) -join ';')
+
+$chainPath = Join-Path $PSScriptRoot 'Test-Sec215NoInputChain.ps1'
+$chainText = if (Test-Path -LiteralPath $chainPath) { Get-Content -LiteralPath $chainPath -Raw -Encoding UTF8 } else { '' }
+Add-Check 'chain.harness_present' ($chainText -match 'outer-host\.ps1' -and $chainText -match 'inner-observer\.ps1' -and $chainText -match 'WorkerSession' -and -not ($chainText -match 'Invoke-Sec215Action')) ''
+
+$toolFiles = @(Get-ChildItem -LiteralPath $root -Recurse -File)
+$badScope = @($toolFiles | Where-Object { $_.Name -ne '.gitattributes' -and $_.Extension -notin @('.ps1', '.cs', '.json', '.md', '.txt') })
+Add-Check 'scope.tool_file_types' ($badScope.Count -eq 0) ('bad=' + $badScope.Count)
+$productRefs = @()
+foreach ($file in $ps1) {
+    if ($file.FullName -eq $PSCommandPath) { continue }
+    $hits = @(Select-String -LiteralPath $file.FullName -Pattern 'F:\\jicheng|MVVCVTK\\src|CMakeLists\.txt')
+    if ($hits.Count) { $productRefs += $hits }
+}
+Add-Check 'scope.no_product_refs' ($productRefs.Count -eq 0) ('hits=' + $productRefs.Count)
+
 $guardLines = @()
 foreach ($pattern in @('function Assert-Sec215ActionInputGuard', 'function Send-Sec215ActionKeySequence', 'function Send-Sec215ActionText', 'function Click-Sec215ActionElement', 'function Click-Sec215ActionPoint', 'function Send-SafetyKeyUp', 'function Send-KeyWithRelease')) {
     $match = Select-String -LiteralPath $commonPath -Pattern ([regex]::Escape($pattern))
@@ -97,6 +177,8 @@ $result = [ordered]@{
     failures = @($failures.ToArray())
     astErrors = @($astErrors)
     inputCallSites = @($inputCallSites)
+    enclosure = @($enclosure)
+    manifestErrors = @($manifestErrors)
     guardLines = @($guardLines)
     engineLines = @($engineLines)
 }

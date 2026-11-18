@@ -193,8 +193,8 @@
     },
     {
       "path": "sec215-observer/Start-Sec215WorkerSession.ps1",
-      "bytes": 10918,
-      "sha256": "72F2E2504D3A34430891229628504FF70E76BC2B84E48D812A7BB110784DD167"
+      "bytes": 11405,
+      "sha256": "02B595CE2871B2D750452DD8FACD6EEA0949F1759732A0B4D726EB6BF7E76140"
     },
     {
       "path": "sec215-observer/Test-Sec215ActionGate.ps1",
