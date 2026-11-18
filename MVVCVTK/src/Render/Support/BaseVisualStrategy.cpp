@@ -1,7 +1,6 @@
 #include "Render/Support/BaseVisualStrategy.h"
 
 #include "Data/ImageProcessor.h"
-#include "../Internal/IsoSurfaceShareWindowHook.h"
 #include "Render/Support/RenderFrameLifetime.h"
 
 #include <vtkMatrix4x4.h>
@@ -9,23 +8,6 @@
 
 #include <algorithm>
 #include <utility>
-
-namespace mvvcvtk_share_detail {
-
-thread_local int g_ordinaryPropDetachDepth = 0;
-
-bool IsOrdinaryPropDetachInProgress() noexcept
-{
-    return g_ordinaryPropDetachDepth > 0;
-}
-
-// 只覆盖普通 RemoveViewProp：窗口自身释放链不经过这里。
-struct OrdinaryPropDetachScope final {
-    OrdinaryPropDetachScope() noexcept { ++g_ordinaryPropDetachDepth; }
-    ~OrdinaryPropDetachScope() { --g_ordinaryPropDetachDepth; }
-};
-
-} // namespace mvvcvtk_share_detail
 
 void BaseVisualStrategy::AttachProp(
     vtkSmartPointer<vtkProp> prop)
@@ -236,7 +218,6 @@ void BaseVisualStrategy::AttachRenderer(
         && m_effectRenderer.GetPointer()
             != renderer.GetPointer()) {
         ClearRenderBinding();
-        mvvcvtk_share_detail::OrdinaryPropDetachScope scope;
         for (const auto& prop : m_managedProps) {
             m_effectRenderer->RemoveViewProp(prop);
         }
@@ -254,7 +235,6 @@ void BaseVisualStrategy::AttachRenderer(
 void BaseVisualStrategy::DetachRendererForStage(vtkSmartPointer<vtkRenderer> renderer)
 {
     if (!renderer) return;
-    mvvcvtk_share_detail::OrdinaryPropDetachScope scope;
     for (const auto& prop:m_managedProps) renderer->RemoveViewProp(prop);
 }
 
@@ -269,7 +249,6 @@ void BaseVisualStrategy::DetachRenderer(
         m_frameLifetime.reset();
     }
     for (const auto& prop : m_managedProps) {
-        mvvcvtk_share_detail::OrdinaryPropDetachScope scope;
         renderer->RemoveViewProp(prop);
     }
 }
