@@ -89,14 +89,6 @@ public:
         // 几何内容变化由稳定输入对象的 MTime 驱动 VBO 更新；不在这里
         // Modified()，否则会触发 UpdateShaders 的无谓重建。
     }
-    bool GetHasUploadedProduct(const std::shared_ptr<const IsoSurfaceProduct>& product) const
-    {
-        const auto* indices = this->Primitives[PrimitiveTris].IBO;
-        return product && m_preparedProduct == product
-            && m_uploadedProduct.lock() == product && indices
-            && indices->IndexCount == m_uploadedIndexCount
-            && (m_uploadedIndexCount == 0 || (indices->IsReady() && indices->GetHandle() != 0));
-    }
     // 提交路径调用；返回 true 表示该产品由共享上传接管（已排队或已提交），
     // 调用方不要再依赖 VTK 主线程上传。返回 false 时该提交走原有路径。
     bool QueueSharedUpload(std::shared_ptr<const IsoSurfaceProduct> product)
@@ -115,12 +107,12 @@ public:
             MarkFallback("context unavailable");
             return false;
         }
-        // 同一产品已在等待队列重投：保留已 take 的索引与 keepAlive，
-        // 重复提交不应把它替换掉后再次 take（那会退化为 Native）。
+        // 同一产品已在等待队列重投：保留已备好的上传与索引视图，
+        // 重复提交不应把它替换掉后重新装配。
         if (m_preparedUpload && m_preparedUpload->product == product) {
             return true;
         }
-        // 新提交取代尚未成功投递的旧 prepared；旧的索引 keepAlive 随之释放。
+        // 新提交取代尚未成功投递的旧 prepared；旧的索引视图随之释放。
         m_preparedUpload.reset();
         m_queuedProduct = std::move(product);
         return true;
@@ -204,13 +196,13 @@ protected:
                     && (m_uploadedIndexCount == 0 || (indices->IsReady() && indices->GetHandle() != 0));
                 if (!hasUpload) {
                     auto values = product->triangleIndices ? product->triangleIndices->TakeIndices() : nullptr;
-                    // 缓存已被其他读者消耗，或上下文需要重传：原生路径仍成功显示。
+                    // 索引由产品缓存常驻持有，可重复取得；上传失败或表示不支持
+                    // 时仍回退原生路径，显示结果不变。
                     if (values && (values->empty()
                         || indices->Upload(*values, vtkOpenGLIndexBufferObject::ElementArrayBuffer))) {
                         m_uploadedIndexCount = values->size();
                         hasUpload = true;
                     }
-                    // 只读上传读者在此退出：先释放CPU存储，再同步归还同产品预算。
                 }
                 if (hasUpload) {
                     indices->IndexCount = m_uploadedIndexCount;
@@ -259,8 +251,8 @@ private:
         int targetSet = 0;
         std::chrono::steady_clock::time_point start;
     };
-    // 队列满时已备好的上传：索引已 take，必须保留到提交成功或明确回退，
-    // 否则重投时 triangleIndices 已被消耗，只能退化为 Native。
+    // 队列满时已备好的上传：上传描述持有索引共享视图，保留到提交成功或
+    // 明确回退；重投不重新取得缓冲，也不改变缓存常驻内容。
     struct PreparedUpload final {
         std::shared_ptr<const IsoSurfaceProduct> product;
         std::vector<SharedUploadContext::BufferUpload> uploads;
@@ -517,8 +509,8 @@ private:
             || points->GetNumberOfTuples() != normals->GetNumberOfTuples()) {
             return std::nullopt;
         }
-        // 只有容量检查通过后才 take 索引；此后 PreparedUpload 持有其
-        // keepAlive，队列满重投不会再次 take。
+        // 容量检查通过后取得索引共享视图；PreparedUpload 在上传完成前持有
+        // 该视图，队列满重投时复用同一缓冲，缓存本身仍常驻该索引。
         const int setIndex = 1 - m_activeSet;
         BufferSet& set = m_sets[setIndex];
         const std::size_t vertexBytes =
@@ -1138,52 +1130,8 @@ bool IsoSurfaceStrategy::StartProduct(
     if (m_resources) {
         auto cached = m_resources->GetIsoSurfaceProduct(request.key);
         if (cached) {
-            const auto estimate = IsoSurfaceProductBuilder::GetIndexEstimatedBytes(cached);
-            const bool needsIndices = m_taskChannel && estimate && cached->surface && cached->triangleIndices
-                && cached->triangleIndicesTime != 0
-                && cached->triangleIndicesTime == cached->surface->GetMeshMTime()
-                && !cached->triangleIndices->GetHasIndices()
-                && !m_mapper->GetHasUploadedProduct(cached);
-            if (needsIndices) {
-                RenderTaskRequest task;
-                task.requestRevision = request.requestRevision;
-                task.estimatedBytes = *estimate;
-                const auto asyncState = m_asyncState;
-                // 复用同一channel/worker/取代取消。后台只生成私有索引候选，
-                // 不改缓存几何、缓存对象或mapper；owner提交前保留当前已显示产品。
-                task.work = [asyncState, request, cached](const RenderTaskToken token) {
-                    const auto started = std::chrono::steady_clock::now();
-                    IsoSurfaceBuildResult result;
-                    result.preparedIndices = IsoSurfaceProductBuilder().BuildIndexCandidate(cached, token);
-                    if (token.GetIsStopped()) {
-                        result.preparedIndices.reset();
-                        result.failureReason = RenderProductFailure::Cancelled;
-                        result.message = "The iso index candidate was cancelled.";
-                    }
-                    else if (!cached->inputUse.GetIsPublished()) {
-                        result.preparedIndices.reset();
-                        result.failureReason = RenderProductFailure::StaleInput;
-                        result.message = "The iso index source retired while preparing.";
-                    }
-                    else {
-                        // 可选候选不可用时仍提交原几何，沿原VTK路径成功绘制。
-                        result.product = cached;
-                    }
-                    const auto prepareUs = static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - started).count());
-                    std::lock_guard<std::mutex> lock(asyncState->mutex);
-                    if (!token.GetIsStopped() && (!asyncState->completion
-                        || asyncState->completion->requestRevision <= request.requestRevision)) {
-                        asyncState->completion = AsyncState::Completion{
-                            request.requestRevision, request.key, std::move(result), prepareUs};
-                    }
-                };
-                const auto admission = m_taskChannel->StartTask(std::move(task));
-                if (admission == RenderTaskAdmission::Accepted || admission == RenderTaskAdmission::Replaced)
-                    return setPreparing(*estimate, true);
-                // 软优化未准入仍走既有缓存成功路径，不新增显示门槛。
-            }
+            // 索引缓冲随产品缓存常驻，命中缓存即可直接提交；不再为已释放的
+            // 索引另起后台重装配任务，避免新mapper首帧与任务完成竞速。
             IsoSurfaceBuildResult result;
             result.product = std::move(cached);
             m_transition.status = RenderProductStatus::Ready;
@@ -1309,10 +1257,6 @@ bool IsoSurfaceStrategy::SetProduct(
         return false;
     }
 
-    if (result.preparedIndices && result.product->triangleIndices
-        && result.product->triangleIndicesTime == result.product->surface->GetMeshMTime()) {
-        result.product->triangleIndices->SetPreparedIndices(result.preparedIndices);
-    }
     const auto gpuCommitStart = std::chrono::steady_clock::now();
     // 空等值面仍需要一次真实绘制：RenderEffect 的着色器事务（裁切预览等）
     // 只在映射器真正绘制时获得帧完成。用一个不可见的退化三角形作为锚点，

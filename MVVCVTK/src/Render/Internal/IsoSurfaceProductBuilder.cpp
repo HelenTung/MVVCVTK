@@ -347,36 +347,32 @@ std::optional<std::vector<unsigned int>> BuildTriangleIndices(vtkPolyData* surfa
 class IsoSurfaceIndexCache::Impl final {
 public:
     std::mutex mutex;
-    std::unique_ptr<std::vector<unsigned int>> indices;
-    std::shared_ptr<const std::vector<unsigned int>> preparedIndices;
-    std::weak_ptr<const void> owner;
-    std::function<void()> onReleased;
-    std::atomic<std::uint64_t> bytes{0};
+    // 常驻只读索引：缓存持有唯一底层缓冲，读者取得共享视图后可重复读取。
+    std::shared_ptr<const std::vector<unsigned int>> indices;
     std::uint64_t expectedBytes = 0;
 };
 
-IsoSurfaceIndexCache::IsoSurfaceIndexCache(std::vector<unsigned int> indices,
-    std::weak_ptr<const void> owner, std::function<void()> onReleased)
+IsoSurfaceIndexCache::IsoSurfaceIndexCache(
+    std::vector<unsigned int> indices)
     : m_impl(std::make_unique<Impl>())
 {
-    m_impl->indices = std::make_unique<std::vector<unsigned int>>(std::move(indices));
-    m_impl->bytes.store(m_impl->indices->capacity() * sizeof(unsigned int));
-    m_impl->expectedBytes = m_impl->bytes.load();
-    m_impl->owner = std::move(owner);
-    m_impl->onReleased = std::move(onReleased);
+    auto values = std::make_shared<std::vector<unsigned int>>(
+        std::move(indices));
+    m_impl->expectedBytes = values->capacity() * sizeof(unsigned int);
+    m_impl->indices = std::move(values);
 }
 
 IsoSurfaceIndexCache::~IsoSurfaceIndexCache() = default;
 
 std::uint64_t IsoSurfaceIndexCache::GetBytes() const noexcept
 {
-    return m_impl->bytes.load(std::memory_order_acquire);
+    return m_impl->expectedBytes;
 }
 
 bool IsoSurfaceIndexCache::GetHasIndices() const
 {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    return m_impl->indices || m_impl->preparedIndices;
+    return static_cast<bool>(m_impl->indices);
 }
 
 std::uint64_t IsoSurfaceIndexCache::GetExpectedBytes() const noexcept
@@ -384,80 +380,11 @@ std::uint64_t IsoSurfaceIndexCache::GetExpectedBytes() const noexcept
     return m_impl->expectedBytes;
 }
 
-void IsoSurfaceIndexCache::SetPreparedIndices(
-    std::shared_ptr<const std::vector<unsigned int>> indices)
-{
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
-    if (!m_impl->indices && !m_impl->preparedIndices)
-        m_impl->preparedIndices = std::move(indices);
-}
-
 std::shared_ptr<const std::vector<unsigned int>> IsoSurfaceIndexCache::TakeIndices()
 {
-    // 不持缓存锁执行归还通知，避免与协调器的缓存驱逐锁形成反向顺序。
-    std::unique_lock<std::mutex> lock(m_impl->mutex);
-    if (!m_impl->indices) return std::move(m_impl->preparedIndices);
-    auto owner = m_impl->owner.lock();
-    if (!owner || !m_impl->indices) return {};
-    auto* indices = m_impl->indices.release();
-    lock.unlock();
-    // shared_ptr控制块分配失败也会调用deleter，仍先真实释放再归还。
-    return std::shared_ptr<const std::vector<unsigned int>>(indices,
-        [this, owner = std::move(owner)](const std::vector<unsigned int>* values) noexcept {
-            static_cast<void>(owner); // 生命周期持有，不只是缓存身份。
-            delete values;
-            m_impl->bytes.store(0, std::memory_order_release);
-            if (m_impl->onReleased) m_impl->onReleased();
-        });
-}
-
-std::optional<std::uint64_t> IsoSurfaceProductBuilder::GetIndexEstimatedBytes(
-    const std::shared_ptr<const IsoSurfaceProduct>& product)
-{
-    if (!product || !product->triangleIndices) return {};
-    RenderWorkBudget budget;
-    budget.Add(1, product->triangleIndices->GetExpectedBytes());
-    // 与原装配的4096个cell切片一致，四边形是受支持的最大单元。
-    budget.Add(5ULL * 4096 + 1, sizeof(vtkIdType));
-    budget.Add(1, 4096);
-    return budget.GetBytes();
-}
-
-std::shared_ptr<const std::vector<unsigned int>> IsoSurfaceProductBuilder::BuildIndexCandidate(
-    const std::shared_ptr<const IsoSurfaceProduct>& product,
-    const RenderTaskToken& stopToken) const
-{
-    try {
-        if (!product || !product->surface || !product->inputUse.GetIsPublished()
-            || product->triangleIndicesTime == 0
-            || product->triangleIndicesTime != product->surface->GetMeshMTime()
-            || stopToken.GetIsStopped()) return {};
-        // 共享几何只读；VTK遍历器、临时cell和索引均属于本worker候选。
-        auto surface = vtkSmartPointer<vtkPolyData>::New();
-        surface->ShallowCopy(product->surface);
-        auto indices = BuildTriangleIndices(surface, 0, stopToken);
-        if (!indices || stopToken.GetIsStopped() || !product->inputUse.GetIsPublished()
-            || product->triangleIndicesTime != product->surface->GetMeshMTime()) return {};
-        RenderWorkBudget retained;
-        retained.Add(indices->capacity(), sizeof(unsigned int));
-        const auto bytes = retained.GetBytes();
-        if (!bytes || !stopToken.TrySetActualBytes(*bytes)) return {};
-        // 沿既有产品租约登记独立分配身份，避免重复计入缓存几何的mesh字节。
-        auto owner = std::make_shared<const unsigned char>(0);
-        auto values = std::make_unique<std::vector<unsigned int>>(std::move(*indices));
-        std::shared_ptr<const std::vector<unsigned int>> candidate(values.release(),
-            [owner](const std::vector<unsigned int>* data) mutable noexcept {
-                delete data;
-                // 先释放存储，再使原有弱租约失效；即使缓存被锁内驱逐也不反向取锁。
-                owner.reset();
-            });
-        if (!stopToken.SetProductOwner(owner, *bytes)) return {};
-        return candidate;
-    }
-    catch (...) {
-        // 可选重装配不可把已成功的缓存几何改报失败。
-        return {};
-    }
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    // 共享同一常驻缓冲；后续阶段的新mapper首帧仍可取得相同索引。
+    return m_impl->indices;
 }
 
 std::optional<std::uint64_t> IsoSurfaceProductBuilder::GetEstimatedBytes(
@@ -679,8 +606,7 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
         if (triangleIndices) {
             try {
                 product->triangleIndices = std::make_unique<IsoSurfaceIndexCache>(
-                    std::move(*triangleIndices), product,
-                    stopToken.GetProductBytesRelease(product, meshBytes));
+                    std::move(*triangleIndices));
                 product->triangleIndicesTime = product->surface->GetMeshMTime();
             }
             catch (...) { /* 可选缓存壳分配失败仍保留原网格。 */ }

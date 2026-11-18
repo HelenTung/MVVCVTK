@@ -1478,12 +1478,12 @@ int GetIsoIndexReleaseFailCount()
     reader.reset();
     if (released) {released(); released();} // 重复通知不能再次扣掉mesh。
     state = resources.GetResourceState();
-    valid = valid && result.product->GetActualBytes() == mesh && state.activeBytes == mesh + 32
+    valid = valid && result.product->GetActualBytes() == total && state.activeBytes == mesh + 32
         && state.cacheBytes == 0 && state.pendingBytes == 0 && resources.SetCpuBudgetBytes(mesh + 32)
         && first->SetCachedActive(4, total, result.product.get()) && first->CompleteActiveBytes(4)
         && second->RestoreActiveBytes(3) && resources.GetResourceState().activeBytes == mesh;
     failures += GetCaseResult(valid,
-        "CPU upload release shrinks shared active/retiring/cache leases once and stale activation cannot recharge freed indices") ? 0 : 1;
+        "Explicit product-byte release shrinks shared active/retiring/cache leases once and stale activation cannot recharge released indices") ? 0 : 1;
     first.reset(); second.reset(); result.product.reset(); (void)resources.StartStop();
     failures += GetCaseResult(resources.GetResourceState().pendingBytes == 0
         && resources.GetResourceState().cacheBytes == 0,
@@ -1501,105 +1501,22 @@ int GetIsoIndexReleaseFailCount()
     if (valid) {
         const auto bytes = stopped.product->GetActualBytes();
         auto held = stopped.product->triangleIndices->TakeIndices();
+        // 与共享上传的 point/normal keepAlive 一致：在途读者同时持有产品，
+        // 未完成上传的常驻索引仍计入租约，直到读者与产品都退出。
+        auto productKeep = stopped.product;
         valid = stopResources.SetIsoSurfaceProduct(request.key, stopped.product) && held && valid;
         stopped.product.reset(); channel.reset(); (void)stopResources.StartStop();
         valid = valid && stopResources.GetResourceState().pendingBytes == bytes;
         std::thread lastReader([held = std::move(held)]() mutable {held.reset();});
         lastReader.join();
+        // 产品在owner线程释放；缓存与共享视图退出后租约归零。
+        productKeep.reset();
         const auto finalState = stopResources.GetResourceState();
         valid = valid && finalState.activeBytes == 0 && finalState.pendingBytes == 0
             && finalState.runningBytes == 0 && finalState.cacheBytes == 0;
     }
     return failures + (GetCaseResult(valid,
-        "Stop preserves an in-flight CPU upload reader and returns all bytes when its final reader exits") ? 0 : 1);
-}
-
-int GetIsoIndexCandidateFailCount()
-{
-    int failures = 0;
-    auto image = BuildIsoImage();
-    const auto request = GetIsoRequest(image, 1, VolumeQuality::Ultra, 0.0);
-    auto product = IsoSurfaceProductBuilder().BuildProduct(request, RenderTaskToken{}).product;
-    if (!product || !product->triangleIndices)
-        return GetCaseResult(false, "Iso index-only fixture has an immutable mesh and disposable cache") ? 0 : 1;
-    auto firstUpload = product->triangleIndices->TakeIndices();
-    if (!firstUpload)
-        return GetCaseResult(false, "Iso index-only fixture can consume its initial CPU indices") ? 0 : 1;
-    std::vector<unsigned int> reference;
-    vtkOpenGLIndexBufferObject::AppendTriangleIndexBuffer(reference,
-        product->surface->GetPolys(), product->surface->GetPoints(), 0, nullptr, nullptr);
-    firstUpload.reset();
-    const auto mesh = product->meshBytes;
-    const auto meshTime = product->surface->GetMeshMTime();
-    auto lane = std::make_shared<ManualRenderLane>();
-    RenderResourceCoordinator resources([lane](RenderLaneWork work) {return lane->Start(std::move(work));});
-    auto channel = resources.CreateTaskChannel(RenderProductKind::IsoSurface);
-    std::shared_ptr<const std::vector<unsigned int>> candidate;
-    RenderTaskRequest work; work.requestRevision = 1;
-    work.estimatedBytes = *IsoSurfaceProductBuilder::GetIndexEstimatedBytes(product);
-    work.work = [&](RenderTaskToken token) {candidate = IsoSurfaceProductBuilder().BuildIndexCandidate(product, token);};
-    bool valid = resources.SetIsoSurfaceProduct(request.key, product)
-        && channel->StartTask(std::move(work)) == RenderTaskAdmission::Accepted && lane->SendOne()
-        && candidate && *candidate == reference && product->GetActualBytes() == mesh
-        && !product->triangleIndices->GetHasIndices()
-        && product->surface->GetMeshMTime() == meshTime;
-    if (!valid) return GetCaseResult(false, "Index-only preparation preserves exact VTK indices and immutable geometry") ? 0 : 1;
-    const auto bytes = candidate->capacity() * sizeof(unsigned int);
-    std::weak_ptr<const std::vector<unsigned int>> weakCandidate = candidate;
-    valid = resources.GetResourceState().pendingBytes == bytes
-        && resources.GetResourceState().cacheBytes == mesh
-        && !resources.SetCpuBudgetBytes(mesh) && valid;
-    product->triangleIndices->SetPreparedIndices(candidate);
-    candidate.reset();
-    auto upload = product->triangleIndices->TakeIndices();
-    auto otherReader = upload;
-    upload.reset();
-    valid = otherReader && *otherReader == reference && resources.GetResourceState().pendingBytes == bytes && valid;
-    otherReader.reset();
-    valid = weakCandidate.expired() && resources.GetResourceState().pendingBytes == 0
-        && resources.GetResourceState().cacheBytes == mesh && resources.SetCpuBudgetBytes(mesh) && valid;
-    failures += GetCaseResult(valid,
-        "Index-only candidate charges independent pending bytes once and refunds after its last upload reader, including a weak observer") ? 0 : 1;
-
-    bool tokenWasStopped = true;
-    RenderTaskRequest limited; limited.requestRevision = 2; limited.estimatedBytes = 0;
-    limited.work = [&](RenderTaskToken token) {
-        candidate = IsoSurfaceProductBuilder().BuildIndexCandidate(product, token);
-        tokenWasStopped = token.GetIsStopped();
-    };
-    valid = channel->StartTask(std::move(limited)) == RenderTaskAdmission::Accepted && lane->SendOne()
-        && !candidate && !tokenWasStopped && channel->GetState().status == RenderProductStatus::Ready
-        && resources.GetIsoSurfaceProduct(request.key) == product
-        && resources.GetResourceState().pendingBytes == 0;
-    failures += GetCaseResult(valid,
-        "Insufficient optional index-only workspace preserves a successful cached mesh without cancelling its token") ? 0 : 1;
-
-    const auto estimate = *IsoSurfaceProductBuilder::GetIndexEstimatedBytes(product);
-    valid = resources.SetCpuBudgetBytes(mesh + estimate);
-    bool sawReservation = false;
-    RenderTaskRequest cancelled; cancelled.requestRevision = 3; cancelled.estimatedBytes = 0;
-    cancelled.onNeeded = [&] {
-        sawReservation = channel->GetState().stats.candidateBytes > 0;
-        return !sawReservation;
-    };
-    cancelled.work = [&](RenderTaskToken token) {candidate = IsoSurfaceProductBuilder().BuildIndexCandidate(product, token);};
-    valid = channel->StartTask(std::move(cancelled)) == RenderTaskAdmission::Accepted && lane->SendOne()
-        && sawReservation && !candidate && resources.GetResourceState().runningBytes == 0
-        && resources.GetResourceState().pendingBytes == 0 && valid;
-    failures += GetCaseResult(valid,
-        "Cancelling an index-only candidate after reservation discards its private buffer and preserves cached geometry") ? 0 : 1;
-
-    RenderTaskRequest finalWork; finalWork.requestRevision = 4; finalWork.estimatedBytes = estimate;
-    finalWork.work = [&](RenderTaskToken token) {candidate = IsoSurfaceProductBuilder().BuildIndexCandidate(product, token);};
-    valid = channel->StartTask(std::move(finalWork)) == RenderTaskAdmission::Accepted && lane->SendOne() && candidate;
-    if (candidate) product->triangleIndices->SetPreparedIndices(candidate);
-    candidate.reset(); product.reset(); channel.reset();
-    valid = resources.StartStop() && resources.Stop(std::chrono::steady_clock::now() + std::chrono::seconds(1)) && valid;
-    const auto stopped = resources.GetResourceState();
-    failures += GetCaseResult(valid && stopped.activeBytes == 0 && stopped.pendingBytes == 0
-        && stopped.runningBytes == 0 && stopped.cacheBytes == 0,
-        "Stop evicts an unuploaded index-only cache without reentering its coordinator lock or leaking a lease") ? 0 : 1;
-    return failures;
+        "Stop preserves an in-flight CPU upload reader and returns all bytes after its reader and product retire") ? 0 : 1);
 }
 
 int GetIsoIndexFailCount()
@@ -1621,10 +1538,14 @@ int GetIsoIndexFailCount()
         && prepared.product->triangleIndicesTime == prepared.product->surface->GetMeshMTime()
         && prepared.product->GetActualBytes() == meshBytes + preparedIndices->capacity() * sizeof(unsigned int),
         "Iso batches preserve VTK triangle order, unsigned index type and zero vertex offset with exact retained bytes") ? 0 : 1;
+    auto repeatedIndices = prepared.product->triangleIndices->TakeIndices();
     preparedIndices.reset();
-    failures += GetCaseResult(prepared.product->GetActualBytes() == meshBytes
-        && !prepared.product->triangleIndices->TakeIndices(),
-        "An Iso CPU upload cache is consumed once without changing its immutable mesh") ? 0 : 1;
+    failures += GetCaseResult(prepared.product->triangleIndices->GetHasIndices()
+        && repeatedIndices && *repeatedIndices == reference
+        && prepared.product->GetActualBytes()
+            == meshBytes + repeatedIndices->capacity() * sizeof(unsigned int),
+        "An Iso CPU upload cache is reused by later first frames while its immutable mesh stays unchanged") ? 0 : 1;
+    repeatedIndices.reset();
 
     auto budgetLane = std::make_shared<ManualRenderLane>();
     RenderResourceCoordinator budgetResources([budgetLane](RenderLaneWork work) {return budgetLane->Start(std::move(work));});
@@ -1774,32 +1695,20 @@ int GetIsoIndexFailCount()
             params.isoQuality = VolumeQuality::Low;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
                 && strategy.SetProductCommit() && valid;
-            auto* lowSurface = vtkPolyDataMapper::SafeDownCast(optimized)->GetInput();
-            vtkPoints* lowPoints = lowSurface ? lowSurface->GetPoints() : nullptr;
-            const vtkIdType lowCells = lowSurface ? lowSurface->GetNumberOfCells() : 0;
-            (void)pixels(); // 消耗Low索引，随后回到已释放CPU缓存的原生产品。
+            (void)pixels(); // Low/Ultra索引均随产品缓存常驻。
             const auto beforeReturn = lane->GetStartCount();
             const auto buildsBeforeReturn = resources->GetResourceState().productBuildCount;
             params.isoQuality = VolumeQuality::Ultra;
             const bool accepted = strategy.SetVisualState(params, UpdateFlags::Quality);
-            valid = accepted && strategy.GetTransitionState().status == RenderProductStatus::Preparing
-                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPoints() == lowPoints
-                && lane->GetStartCount() == beforeReturn + 1 && lane->SendOne()
-                && resources->GetResourceState().pendingBytes > 0 && valid;
-            // 就绪但未提交的索引被新缓存请求取代，应立即丢弃邮箱缓冲。
-            params.isoQuality = VolumeQuality::Low;
-            valid = strategy.SetVisualState(params, UpdateFlags::Quality)
-                && resources->GetResourceState().pendingBytes == 0
-                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPoints() == lowPoints && valid;
-            params.isoQuality = VolumeQuality::Ultra;
-            valid = strategy.SetVisualState(params, UpdateFlags::Quality)
-                && strategy.GetTransitionState().status == RenderProductStatus::Preparing
-                && lane->GetStartCount() == beforeReturn + 2 && lane->SendOne()
+            // 常驻索引命中产品缓存立即提交，不启动后台重装配，也不遗留pending。
+            valid = accepted && strategy.GetTransitionState().status == RenderProductStatus::Active
+                && lane->GetStartCount() == beforeReturn
                 && strategy.SetProductCommit()
                 && SameIsoDisplayContent(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput(), product->surface.GetPointer())
                 && resources->GetResourceState().productBuildCount == buildsBeforeReturn
-                && product->triangleIndices->GetHasIndices() && valid;
-            valid = samePixels("quality-return") && resources->GetResourceState().pendingBytes == 0 && valid;
+                && product->triangleIndices->GetHasIndices()
+                && resources->GetResourceState().pendingBytes == 0 && valid;
+            valid = samePixels("quality-return") && valid;
             params.isoQuality = VolumeQuality::Low;
             valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
                 && strategy.SetProductCommit() && valid;
@@ -1821,8 +1730,10 @@ int GetIsoIndexFailCount()
     };
     const auto renderProduct = IsoSurfaceProductBuilder().BuildProduct(request, RenderTaskToken{});
     failures += GetCaseResult(checkRender(renderProduct.product, true)
-        && renderProduct.product->GetActualBytes() == meshBytes,
-        "Prepared Iso indices release CPU storage; quality reuse, budget, points, selection and resource-reset paths match legacy RGBA exactly") ? 0 : 1;
+        && renderProduct.product->triangleIndices
+        && renderProduct.product->GetActualBytes()
+            == meshBytes + renderProduct.product->triangleIndices->GetExpectedBytes(),
+        "Retained Iso indices stay resident for cache reuse; quality reuse, budget, points, selection and resource-reset paths match legacy RGBA exactly") ? 0 : 1;
     failures += GetCaseResult(checkRender(fallback.product, false),
         "Optional Iso budget fallback renders exactly the same nonempty RGBA as the original mapper") ? 0 : 1;
 
@@ -1841,7 +1752,7 @@ int GetIsoIndexFailCount()
         product->inputDimensions = prepared.product->inputDimensions; product->isoValue = prepared.product->isoValue;
         product->surface = surface; product->meshBytes = static_cast<std::uint64_t>(surface->GetActualMemorySize()) * 1024;
         product->triangleIndicesTime = indexTime;
-        product->triangleIndices = std::make_unique<IsoSurfaceIndexCache>(std::move(indices), product, std::function<void()>{});
+        product->triangleIndices = std::make_unique<IsoSurfaceIndexCache>(std::move(indices));
         return product;
     };
     auto stale = makeProduct(changed, prepared.product->triangleIndicesTime, reference);
@@ -1898,7 +1809,7 @@ int GetIsoIndexFailCount()
     failures += GetCaseResult(validLease && weakProduct.expired() && afterRelease.pendingBytes == 0
         && afterRelease.activeBytes == 0 && afterRelease.runningBytes == 0 && afterRelease.cacheBytes == 0,
         "An externally retained Iso actor owns its CPU indices until the final mapper reader releases them") ? 0 : 1;
-    return failures + GetIsoIndexReleaseFailCount() + GetIsoIndexCandidateFailCount() + GetIsoIndexProfileFailCount();
+    return failures + GetIsoIndexReleaseFailCount() + GetIsoIndexProfileFailCount();
 }
 
 int GetVolumeBuilderFailCount()
