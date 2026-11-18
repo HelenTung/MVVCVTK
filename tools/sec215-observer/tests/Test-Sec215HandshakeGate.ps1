@@ -4,6 +4,7 @@ param(
     [string]$OutPath = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Sec215.Common.ps1')
 $checks = New-Object System.Collections.Generic.List[object]
 $errors = New-Object System.Collections.Generic.List[string]
 function Add-Check([string]$Name, [bool]$Pass, [string]$Detail = '') {
@@ -15,21 +16,22 @@ function Read-Json([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     try { return Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
 }
-function Parse-Time([string]$Text) {
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    try { return [datetimeoffset]$Text } catch { return $null }
+function Parse-Time($Value) {
+    return ConvertTo-Sec215UtcTicks $Value
 }
 
 $waitPath = Join-Path $RoundPath 'priority-wait-start.json'
 $seenPath = Join-Path $RoundPath 'priority-ready-seen.json'
 $startPath = Join-Path $RoundPath 'start.json'
 $endPath = Join-Path $RoundPath 'end.json'
+$endCutPath = Join-Path $RoundPath 'END_CUT.json'
 $readbackPath = Join-Path $RoundPath 'priority-readback.json'
 $statusPath = Join-Path $RoundPath 'event-query-status.json'
 $wait = Read-Json $waitPath
 $seen = Read-Json $seenPath
 $start = Read-Json $startPath
 $end = Read-Json $endPath
+$endCut = Read-Json $endCutPath
 $readback = Read-Json $readbackPath
 $status = Read-Json $statusPath
 $outer = Read-Json $OuterGatePath
@@ -37,17 +39,18 @@ Add-Check 'evidence.priority_wait_start' ($null -ne $wait) $waitPath
 Add-Check 'evidence.priority_ready_seen' ($null -ne $seen) $seenPath
 Add-Check 'evidence.start_json' ($null -ne $start) $startPath
 Add-Check 'evidence.end_json' ($null -ne $end) $endPath
+Add-Check 'evidence.end_cut' ($null -ne $endCut) $endCutPath
 Add-Check 'evidence.priority_readback' ($null -ne $readback) $readbackPath
 Add-Check 'evidence.event_status' ($null -ne $status) $statusPath
 Add-Check 'evidence.outer_gate' ($null -ne $outer) $OuterGatePath
 
-$waitAt = if ($wait) { Parse-Time ([string]$wait.at) } else { $null }
-$waitWorkerReadyAt = if ($wait) { Parse-Time ([string]$wait.workerReadyAt) } else { $null }
-$seenAt = if ($seen) { Parse-Time ([string]$seen.at) } else { $null }
-$startAt = if ($start) { Parse-Time ([string]$start.at) } else { $null }
-$startSeenAt = if ($start) { Parse-Time ([string]$start.priorityReadySeenAt) } else { $null }
-$outerPriorityAt = if ($outer) { Parse-Time ([string]$outer.priorityReadyAt) } else { $null }
-$outerWorkerAt = if ($outer) { Parse-Time ([string]$outer.workerReadyAt) } else { $null }
+$waitAt = if ($wait) { Parse-Time $wait.at } else { $null }
+$waitWorkerReadyAt = if ($wait) { Parse-Time $wait.workerReadyAt } else { $null }
+$seenAt = if ($seen) { Parse-Time $seen.at } else { $null }
+$startAt = if ($start) { Parse-Time $start.at } else { $null }
+$startSeenAt = if ($start) { Parse-Time $start.priorityReadySeenAt } else { $null }
+$outerPriorityAt = if ($outer) { Parse-Time $outer.priorityReadyAt } else { $null }
+$outerWorkerAt = if ($outer) { Parse-Time $outer.workerReadyAt } else { $null }
 
 if ($null -ne $wait) {
     Add-Check 'wait.has_budget' ([int]$wait.waitMs -gt 0) ([string]$wait.waitMs)
@@ -76,7 +79,7 @@ if ($null -ne $start) {
     Add-Check 'start.manifest_counts' ([int]$start.manifestCoreCount -gt 0 -and [int]$start.manifestRuntimeCount -gt 0) ([string]$start.manifestCoreCount + '/' + [string]$start.manifestRuntimeCount)
 }
 if ($null -ne $readback) {
-    $readbackAt = Parse-Time ([string]$readback.at)
+    $readbackAt = Parse-Time $readback.at
     Add-Check 'readback.worker_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$readback.workerPriority) -and [string]$readback.workerPriority -ne 'High') ([string]$readback.workerPriority)
     Add-Check 'readback.worker_session_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$readback.sessionPriority) -and [string]$readback.sessionPriority -ne 'High') ([string]$readback.sessionPriority)
     Add-Check 'readback.at_before_outer_priority' ($null -ne $readbackAt -and $null -ne $outerPriorityAt -and $readbackAt -le $outerPriorityAt) JSON
@@ -98,7 +101,11 @@ if ($null -ne $end) {
     Add-Check 'end.acceptance_valid' ($end.acceptanceValid -eq $true) ([string]$end.acceptanceValid)
     Add-Check 'end.exit_capture_valid' ($end.exitCaptureValid -eq $true) ([string]$end.exitCaptureValid)
     Add-Check 'end.no_query_child_residual' ($end.queryChildResidual -eq $false) ([string]$end.queryChildResidual)
-    Add-Check 'end.last_worker_seq_nonzero' ([int]$end.lastWorkerSeq -gt 0) ([string]$end.lastWorkerSeq)
+    Add-Check 'end.end_cut_seq_matches_cut' ($null -ne $endCut -and [int]$end.endCutWorkerSeq -eq [int]$endCut.lastWorkerSeq) ([string]$end.endCutWorkerSeq + ' vs ' + [string]$endCut.lastWorkerSeq)
+    Add-Check 'end.final_seq_matches_status' ($null -ne $status -and [int]$end.finalWorkerSeq -eq [int]$status.querySeq) ([string]$end.finalWorkerSeq + ' vs ' + [string]$status.querySeq)
+    Add-Check 'end.final_after_cut' ([int]$end.finalWorkerSeq -gt [int]$end.endCutWorkerSeq) ([string]$end.finalWorkerSeq + ' vs ' + [string]$end.endCutWorkerSeq)
+    Add-Check 'end.end_cut_after_first' ($null -ne $start -and [int]$end.endCutWorkerSeq -gt [int]$start.firstQuerySeq) ([string]$end.endCutWorkerSeq + ' vs ' + [string]$start.firstQuerySeq)
+    Add-Check 'end.last_worker_seq_alias' ([int]$end.lastWorkerSeq -eq [int]$end.endCutWorkerSeq) ([string]$end.lastWorkerSeq)
 }
 
 $pass = ($errors.Count -eq 0)

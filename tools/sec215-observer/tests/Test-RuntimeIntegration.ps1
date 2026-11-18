@@ -4,6 +4,7 @@ param(
 $ErrorActionPreference='Stop'
 $coreRoot=Split-Path -Parent $PSScriptRoot
 $runtimeRoot=Join-Path $coreRoot 'runtime'
+. (Join-Path $coreRoot 'Sec215.Common.ps1')
 $failures=New-Object System.Collections.Generic.List[string]
 $results=New-Object System.Collections.Generic.List[object]
 function Add-Result([string]$Name,[bool]$Pass,[string]$Detail=''){
@@ -13,8 +14,11 @@ function Add-Result([string]$Name,[bool]$Pass,[string]$Detail=''){
 }
 function Assert-True([bool]$Condition,[string]$Name,[string]$Detail=''){Add-Result $Name $Condition $Detail}
 function Read-Json([string]$Path){if(-not(Test-Path -LiteralPath $Path)){return $null};try{return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8|ConvertFrom-Json)}catch{return $null}}
-if(Test-Path -LiteralPath $EvidenceDir){Remove-Item -LiteralPath $EvidenceDir -Recurse -Force}
-New-Item -ItemType Directory -Path $EvidenceDir -Force|Out-Null
+if(Test-Path -LiteralPath $EvidenceDir){
+    $existingEvidence=@(Get-ChildItem -LiteralPath $EvidenceDir -Force)
+    if($existingEvidence.Count -gt 0){$EvidenceDir=Join-Path $EvidenceDir ('run-'+[guid]::NewGuid().ToString('N').Substring(0,12))}
+}
+if(-not(Test-Path -LiteralPath $EvidenceDir)){New-Item -ItemType Directory -Path $EvidenceDir -Force|Out-Null}
 $pwsh=(Get-Command pwsh -ErrorAction Stop).Source
 $config=Join-Path $coreRoot 'sec215.config.json'
 $native=Join-Path $coreRoot 'Sec215.Native.cs'
@@ -54,6 +58,37 @@ Assert-True ($null -ne $sessionStart -and $sessionStart.jobAssigned -eq $true -a
 Assert-True ($null -ne $status -and [int]$status.intervalMs -eq 5000) 'worker_interval_wired' ('interval='+ [string]$status.intervalMs)
 Assert-True ($null -ne $sessionStart -and [int]$sessionStart.sessionPid -gt 0 -and [int]$sessionStart.intervalMs -eq 5000 -and [int]$sessionStart.queryTimeoutMs -eq 20000) 'session_interval_recorded' ('sessionPid=' + [string]$sessionStart.sessionPid + ' interval=' + [string]$sessionStart.intervalMs)
 Assert-True ($null -ne $sessionCleanup -and $sessionCleanup.workerTerminated -eq $true -and $sessionCleanup.workerJobTerminated -eq $true -and $sessionCleanup.queryChildResidual -eq $false) 'session_cleanup_closed' ''
+
+# 2b. Real serialized identity round-trip: ConvertFrom-Json returns DateTime for ISO strings,
+# so identity comparisons must use UTC ticks rather than string equality.
+$workerIdentityReal=Read-Sec215Json -Path (Join-Path $round1 'event-worker-start.json')
+$sessionIdentityReal=Read-Sec215Json -Path (Join-Path $round1 'event-session-start.json')
+$workerRecordTicks=if($workerIdentityReal){ConvertTo-Sec215UtcTicks $workerIdentityReal.identity.processStartTimeUtc}else{$null}
+$sessionRecordTicks=if($sessionIdentityReal){ConvertTo-Sec215UtcTicks $sessionIdentityReal.sessionIdentity.processStartTimeUtc}else{$null}
+Assert-True ($null -ne $workerRecordTicks -and $null -ne $sessionRecordTicks) 'identity_real_json_ticks' ('worker='+[string]$workerRecordTicks+' session='+[string]$sessionRecordTicks)
+$probe=$null
+try{
+    $probe=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 20') -PassThru -WindowStyle Hidden
+    $probeIdentity=Get-Sec215ProcessIdentity -ProcessId $probe.Id
+    $probePath=Join-Path $EvidenceDir 'identity-probe.json'
+    Write-Sec215AtomicJson -Path $probePath -Value ([ordered]@{schemaVersion=1;identity=$probeIdentity})
+    $probeParsed=Read-Sec215Json -Path $probePath
+    $probeFresh=Get-Sec215ProcessIdentity -ProcessId $probe.Id
+    $parsedTicks=ConvertTo-Sec215UtcTicks $probeParsed.identity.processStartTimeUtc
+    $freshTicks=ConvertTo-Sec215UtcTicks $probeFresh.processStartTimeUtc
+    $parsedType=if($null -ne $probeParsed.identity.processStartTimeUtc){$probeParsed.identity.processStartTimeUtc.GetType().FullName}else{$null}
+    Assert-True ($null -ne $parsedTicks -and $null -ne $freshTicks -and $parsedTicks -eq $freshTicks -and [string]$probeParsed.identity.executablePath -eq [string]$probeFresh.executablePath) 'identity_json_roundtrip_ticks' ('type='+[string]$parsedType+' parsed='+[string]$parsedTicks+' fresh='+[string]$freshTicks)
+}catch{Assert-True $false 'identity_json_roundtrip_ticks' $_.Exception.Message}finally{if($probe -and -not $probe.HasExited){try{$probe.Kill();$null=$probe.WaitForExit(5000)}catch{}}}
+
+# 2c. Start-Process ArgumentList quoting: a spaced label must reach the child as one argument,
+# the same boundary used by the no-input chain harness for -EntryLabel.
+$argProbeScript=Join-Path $EvidenceDir 'arg-probe.ps1'
+[IO.File]::WriteAllText($argProbeScript,'param([string]$Label,[string]$OutPath) [ordered]@{label=$Label;argCount=$args.Count} | ConvertTo-Json | Set-Content -LiteralPath $OutPath -Encoding UTF8',(New-Object System.Text.UTF8Encoding -ArgumentList $false))
+$argProbeOut=Join-Path $EvidenceDir 'arg-probe.json'
+$spacedLabel='probe label with spaces;and semicolons'
+$argProbeProcess=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-File',$argProbeScript,'-Label',('"'+$spacedLabel+'"'),'-OutPath',$argProbeOut) -Wait -PassThru -WindowStyle Hidden
+$argProbe=Read-Sec215Json -Path $argProbeOut
+Assert-True ($argProbeProcess.ExitCode -eq 0 -and $null -ne $argProbe -and [string]$argProbe.label -eq $spacedLabel) 'start_process_spaced_arg_roundtrip' ('exit='+$argProbeProcess.ExitCode+' label='+[string]$argProbe.label)
 
 # 3. Two-stage final freeze using the measured cleanup from step 2.
 $finalResponse=Join-Path $round1 'event-final-response.json'
@@ -105,6 +140,8 @@ Assert-True ($outerText -match 'observerPriorityBefore' -and $outerText -match '
 Assert-True ($innerText -match 'priority-readback\.json' -and $innerText -match 'worker identity changed before observer raise' -and $innerText -match 'session identity' -and $innerText -match 'statusStaleMs') 'inner_priority_evidence_and_stale' ''
 Assert-True ($outerText -match 'priority-readback\.json' -and $outerText -match 'identity changed across observer raise' -and $outerText -match 'empty core/runtime group' -and $outerText -match 'eventQueryGapWarnEffectiveMs') 'outer_priority_evidence_and_gap' ''
 Assert-True ($sessionText -match 'sessionIdentity') 'session_identity_recorded' ''
+Assert-True ($innerText -match 'ConvertTo-Sec215UtcTicks' -and $outerText -match 'ConvertTo-Sec215UtcTicks' -and -not ($innerText -match '\[string\]\$workerIdentityReadback\.processStartTimeUtc') -and -not ($outerText -match '\[string\]\$workerIdentityNow\.processStartTimeUtc')) 'identity_utc_ticks_compare' ''
+Assert-True ($innerText -match 'endCutWorkerSeq' -and $innerText -match 'finalWorkerSeq' -and $innerText -match 'finalStatus') 'end_sequence_fields' ''
 $orderBase=Join-Path $EvidenceDir 'startup-order'
 New-Item -ItemType Directory -Path $orderBase -Force|Out-Null
 $orderStart=(Get-Date).AddMinutes(-1).ToString('o')
@@ -128,7 +165,8 @@ $t1=(Get-Date).AddSeconds(-10).ToString('o');$t2=(Get-Date).AddSeconds(-8).ToStr
 @{at=$t4;prioritySetBeforeQt=$true;priorityReadySeenAt=$t3;wrapperPid=456;wrapperHandleValid=$true;workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';eventQueryIntervalMs=5000;statusStaleMs=45000;firstQuerySeq=1;manifestCoreCount=95;manifestRuntimeCount=6}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'start.json') -Encoding utf8
 @{at=$t2;workerPriority='Normal';sessionPriority='Normal';workerPid=111;sessionPid=112}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-readback.json') -Encoding utf8
 @{at=$t4;querySeq=3;periodicQueryCount=1;lastQueryState='final';valid=$true}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'event-query-status.json') -Encoding utf8
-@{at=$t4;acceptanceValid=$true;exitCaptureValid=$true;queryChildResidual=$false;lastWorkerSeq=3}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'end.json') -Encoding utf8
+@{at=$t4;acceptanceValid=$true;exitCaptureValid=$true;queryChildResidual=$false;endCutWorkerSeq=2;finalWorkerSeq=3;lastWorkerSeq=2}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'end.json') -Encoding utf8
+@{at=$t3;lastWorkerSeq=2}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'END_CUT.json') -Encoding utf8
 $outerGood=Join-Path $gateGood 'outer-gate.json'
 @{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';observerPriorityBefore='Normal';workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';workerReadyAt=$t1;priorityReadyAt=$t3}|ConvertTo-Json|Set-Content -LiteralPath $outerGood -Encoding utf8
 & $pwsh -NoProfile -File $handshakeGate -RoundPath $gateGood -OuterGatePath $outerGood -OutPath (Join-Path $gateGood 'gate-result.json') *> (Join-Path $gateGood 'gate.log')
@@ -137,6 +175,7 @@ Copy-Item -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Destina
 Copy-Item -LiteralPath (Join-Path $gateGood 'priority-ready-seen.json') -Destination (Join-Path $gateBad 'priority-ready-seen.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'start.json') -Destination (Join-Path $gateBad 'start.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'end.json') -Destination (Join-Path $gateBad 'end.json')
+Copy-Item -LiteralPath (Join-Path $gateGood 'END_CUT.json') -Destination (Join-Path $gateBad 'END_CUT.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'priority-readback.json') -Destination (Join-Path $gateBad 'priority-readback.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'event-query-status.json') -Destination (Join-Path $gateBad 'event-query-status.json')
 $outerBad=Join-Path $gateBad 'outer-gate.json'
