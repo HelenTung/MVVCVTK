@@ -92,6 +92,7 @@ if ($null -ne $status -and $null -ne $start) {
 if ($null -ne $outer) {
     Add-Check 'outer.observer_priority_set' ($outer.observerPrioritySet -eq $true) ([string]$outer.observerPrioritySet)
     Add-Check 'outer.observer_priority_high' ([string]$outer.observerPriorityReadback -eq 'High') ([string]$outer.observerPriorityReadback)
+    Add-Check 'outer.observer_identity_recorded' ($null -ne $outer.observerIdentity -and [int]$outer.observerIdentity.pid -eq [int]$outer.observerPid -and -not [string]::IsNullOrWhiteSpace([string]$outer.observerIdentity.executablePath)) ([string]$outer.observerPid)
     Add-Check 'outer.observer_priority_before' (-not [string]::IsNullOrWhiteSpace([string]$outer.observerPriorityBefore) -and [string]$outer.observerPriorityBefore -ne 'High') ([string]$outer.observerPriorityBefore)
     Add-Check 'outer.worker_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$outer.workerPriorityReadback) -and [string]$outer.workerPriorityReadback -ne 'High') ([string]$outer.workerPriorityReadback)
     Add-Check 'outer.worker_session_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$outer.workerSessionPriorityReadback) -and [string]$outer.workerSessionPriorityReadback -ne 'High') ([string]$outer.workerSessionPriorityReadback)

@@ -168,7 +168,7 @@ $t1=(Get-Date).AddSeconds(-10).ToString('o');$t2=(Get-Date).AddSeconds(-8).ToStr
 @{at=$t4;acceptanceValid=$true;exitCaptureValid=$true;queryChildResidual=$false;endCutWorkerSeq=2;finalWorkerSeq=3;lastWorkerSeq=2}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'end.json') -Encoding utf8
 @{at=$t3;lastWorkerSeq=2}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'END_CUT.json') -Encoding utf8
 $outerGood=Join-Path $gateGood 'outer-gate.json'
-@{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';observerPriorityBefore='Normal';workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';workerReadyAt=$t1;priorityReadyAt=$t3}|ConvertTo-Json|Set-Content -LiteralPath $outerGood -Encoding utf8
+@{observerPid=123;observerIdentity=@{pid=123;processStartTimeUtc=$t1;executablePath='C:\pwsh.exe'};observerPrioritySet=$true;observerPriorityReadback='High';observerPriorityBefore='Normal';workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';workerReadyAt=$t1;priorityReadyAt=$t3}|ConvertTo-Json|Set-Content -LiteralPath $outerGood -Encoding utf8
 & $pwsh -NoProfile -File $handshakeGate -RoundPath $gateGood -OuterGatePath $outerGood -OutPath (Join-Path $gateGood 'gate-result.json') *> (Join-Path $gateGood 'gate.log')
 Assert-True ($LASTEXITCODE -eq 0) 'handshake_gate_good' ('rc='+$LASTEXITCODE)
 Copy-Item -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Destination (Join-Path $gateBad 'priority-wait-start.json')
@@ -179,7 +179,7 @@ Copy-Item -LiteralPath (Join-Path $gateGood 'END_CUT.json') -Destination (Join-P
 Copy-Item -LiteralPath (Join-Path $gateGood 'priority-readback.json') -Destination (Join-Path $gateBad 'priority-readback.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'event-query-status.json') -Destination (Join-Path $gateBad 'event-query-status.json')
 $outerBad=Join-Path $gateBad 'outer-gate.json'
-@{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';workerReadyAt=$t1;priorityReadyAt=((Get-Date).AddSeconds(-20).ToString('o'))}|ConvertTo-Json|Set-Content -LiteralPath $outerBad -Encoding utf8
+@{observerPid=123;observerIdentity=@{pid=123;processStartTimeUtc=$t1;executablePath='C:\pwsh.exe'};observerPrioritySet=$true;observerPriorityReadback='High';workerReadyAt=$t1;priorityReadyAt=((Get-Date).AddSeconds(-20).ToString('o'))}|ConvertTo-Json|Set-Content -LiteralPath $outerBad -Encoding utf8
 & $pwsh -NoProfile -File $handshakeGate -RoundPath $gateBad -OuterGatePath $outerBad -OutPath (Join-Path $gateBad 'gate-result.json') *> (Join-Path $gateBad 'gate.log')
 Assert-True ($LASTEXITCODE -ne 0) 'handshake_gate_bad_rejected' ('rc='+$LASTEXITCODE)
 
@@ -188,7 +188,7 @@ $manifest=Read-Json (Join-Path $coreRoot 'MANIFEST_RUNTIME.json')
 $coreCount=if($manifest){@($manifest.core).Count}else{0}
 $runtimeCount=if($manifest){@($manifest.runtime).Count}else{0}
 $testCount=if($manifest){@($manifest.runtimeTests).Count}else{0}
-$manifestOk=($coreCount -eq 95 -and $runtimeCount -eq 6 -and $testCount -eq 3)
+$manifestOk=($coreCount -eq 97 -and $runtimeCount -eq 6 -and $testCount -eq 3)
 $manifestEntries=@()
 foreach($entry in @($manifest.core)+@($manifest.runtime)+@($manifest.runtimeTests)){
     if($null -eq $entry){continue}
@@ -198,7 +198,7 @@ foreach($entry in @($manifest.core)+@($manifest.runtime)+@($manifest.runtimeTest
     if((Get-Item -LiteralPath $p).Length -ne [int64]$entry.bytes){$manifestOk=$false;break}
     if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $entry.sha256){$manifestOk=$false;break}
 }
-foreach($must in @('Invoke-Sec215Action.ps1','Sec215.Actions.Common.ps1','Sec215.Session.Common.ps1','Invoke-Sec215BusinessRound.ps1','runtime/inner-observer.ps1','runtime/outer-host.ps1','tests/Test-Sec215NoInputChain.ps1','tests/Test-Sec215HandshakeGate.ps1','tests/Stub-QtWindow.ps1')){
+foreach($must in @('Invoke-Sec215Action.ps1','Sec215.Actions.Common.ps1','Sec215.Session.Common.ps1','Invoke-Sec215BusinessRound.ps1','runtime/inner-observer.ps1','runtime/outer-host.ps1','tests/Test-Sec215NoInputChain.ps1','tests/Test-Sec215HandshakeGate.ps1','tests/Stub-QtWindow.ps1','tests/Sec215.ProcessOwnership.ps1','tests/Test-Sec215ProcessOwnership.ps1')){
     if($manifestEntries -notcontains $must){$manifestOk=$false}
 }
 Assert-True $manifestOk 'runtime_manifest_verified' ('core='+$coreCount+' runtime='+$runtimeCount+' runtimeTests='+$testCount)
