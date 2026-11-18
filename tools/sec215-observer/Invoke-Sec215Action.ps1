@@ -117,7 +117,7 @@ $window = $null
 try {
     $window = Get-Sec215ActionTopWindow -ProcessId $QtPid -ProcessName $QtProcessName -TitleContains $QtWindowTitleContains
     if ($null -eq $window) { throw 'window not found' }
-    $null = Set-Sec215ActionExpectedProcessIdentity -ProcessId ([int]$window.Current.ProcessId)
+    if (-not (Set-Sec215ActionExpectedProcessIdentity -ProcessId ([int]$window.Current.ProcessId))) { throw 'process identity unavailable' }
     $readback.window = Get-Sec215ActionElementSnapshot $window
 
     $conditionNodes = New-Object System.Collections.Generic.List[object]
@@ -335,7 +335,7 @@ try {
 $completedAt = Get-Sec215UtcNow
 $statusAfter = Read-Sec215ActionEventStatus -RoundPath $RoundPath
 $stopReasons = New-Object System.Collections.Generic.List[string]
-if ($errorText -match '^(focus failed|input guard failed|real-key|right click failed|element owner pid mismatch)') {
+if ($errorText -match '^(focus failed|input guard failed|real-key|right click failed|element owner pid mismatch|cursor position not honored|process identity unavailable)') {
     $stopReasons.Add('input guard/focus failure')
 }
 $unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
@@ -359,6 +359,8 @@ if ($stopReasons.Count -gt 0) {
         actionError = $errorText
         inputEvidence = @(Get-Sec215ActionInputEvidence)
         sendCount = Get-Sec215ActionSendCount
+        sendAttemptCount = Get-Sec215ActionSendAttemptCount
+        sendSuccessCount = Get-Sec215ActionSendSuccessCount
         pressedKeys = @(Get-Sec215ActionPressedKeys)
         unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
         pressedMouse = @(Get-Sec215ActionPressedMouse)
@@ -393,7 +395,10 @@ $result = [ordered]@{
     fallbackUsed = $fallbackUsed
     inputEvidence = @(Get-Sec215ActionInputEvidence)
     sendCount = Get-Sec215ActionSendCount
-    systemInputSent = ([int](Get-Sec215ActionSendCount) -gt 0)
+    sendAttemptCount = Get-Sec215ActionSendAttemptCount
+    sendSuccessCount = Get-Sec215ActionSendSuccessCount
+    systemInputAttempted = ([int](Get-Sec215ActionSendAttemptCount) -gt 0)
+    systemInputSent = ([int](Get-Sec215ActionSendSuccessCount) -gt 0)
     pressedKeys = @(Get-Sec215ActionPressedKeys)
     unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
     pressedMouse = @(Get-Sec215ActionPressedMouse)
