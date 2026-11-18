@@ -363,9 +363,9 @@ $testResult = [ordered]@{
     observerUnconfirmed = [bool]$observerUnconfirmed
     preCleanup = $preSnapshot
     postCleanup = $postSnapshot
-    cleanupFailures = @($cleanupFailures)
-    cleanupSkipped = @($cleanupSkipped)
-    cleanupTerminated = @($cleanupTerminated)
+    cleanupFailures = @($cleanupFailures.ToArray())
+    cleanupSkipped = @($cleanupSkipped.ToArray())
+    cleanupTerminated = @($cleanupTerminated.ToArray())
     gateExitCode = $gateRc
     actionEngineReferenced = [bool]($chainText -match $actionEnginePattern)
     inputMarkerCount = $inputMarkers.Count
@@ -419,7 +419,7 @@ $postOwnedCount = if ($postSnapshot) { @($postSnapshot.owned).Count } else { -1 
 $preFailureCount = if ($preSnapshot) { @($preSnapshot.failures).Count } else { -1 }
 $postFailureCount = if ($postSnapshot) { @($postSnapshot.failures).Count } else { -1 }
 $unownedCount = if ($preSnapshot) { @($preSnapshot.unowned).Count } else { -1 }
-Add-Check 'chain.no_residual_processes' ($preOwnedCount -eq 0 -and $postOwnedCount -eq 0 -and $preFailureCount -eq 0 -and $postFailureCount -eq 0 -and @($cleanupFailures).Count -eq 0 -and -not $forcedCleanup) ('preOwned=' + $preOwnedCount + ' postOwned=' + $postOwnedCount + ' preFail=' + $preFailureCount + ' postFail=' + $postFailureCount + ' cleanupFail=' + @($cleanupFailures).Count + ' skipped=' + @($cleanupSkipped).Count + ' terminated=' + @($cleanupTerminated).Count + ' forced=' + $forcedCleanup + ' unowned=' + $unownedCount)
+Add-Check 'chain.no_residual_processes' ($preOwnedCount -eq 0 -and $postOwnedCount -eq 0 -and $preFailureCount -eq 0 -and $postFailureCount -eq 0 -and $cleanupFailures.Count -eq 0 -and -not $forcedCleanup) ('preOwned=' + $preOwnedCount + ' postOwned=' + $postOwnedCount + ' preFail=' + $preFailureCount + ' postFail=' + $postFailureCount + ' cleanupFail=' + $cleanupFailures.Count + ' skipped=' + $cleanupSkipped.Count + ' terminated=' + $cleanupTerminated.Count + ' forced=' + $forcedCleanup + ' unowned=' + $unownedCount)
 $testResult['checks'] = @($checks.ToArray())
 $testResult['failures'] = @($failures.ToArray())
 $testResult['pass'] = ($failures.Count -eq 0)

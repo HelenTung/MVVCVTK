@@ -257,6 +257,69 @@ Add-Check 'outer_outcome.wait_false_unconfirmed' ($outerWaitFalse.status -eq 'te
 $outerWaitTrue = Resolve-Sec215OuterTerminationOutcome -KillRequested $true -WaitConfirmed $true
 Add-Check 'outer_outcome.wait_confirmed' ($outerWaitTrue.status -eq 'terminated-confirmed' -and $outerWaitTrue.terminateRequested -eq $true -and $outerWaitTrue.waitConfirmed -eq $true) ('status=' + $outerWaitTrue.status)
 
+# 18. Chain final summary and residual gate read the real script expressions. Generic
+# List[object] cleanup records must be materialized with ToArray; wrapping a List in @()
+# throws on PowerShell 7.7. Empty lists must pass the gate and one fake successful
+# termination row (forcedCleanup=true) must fail it without any real process.
+$chainPath = Join-Path $PSScriptRoot 'Test-Sec215NoInputChain.ps1'
+$chainText = Get-Content -LiteralPath $chainPath -Raw -Encoding UTF8
+$finalBlockMatch = [regex]::Match($chainText, '(?s)\$testResult = \[ordered\]@\{(?<body>.*?)\n\}')
+$finalBlock = $finalBlockMatch.Groups['body'].Value
+$finalFieldPatterns = [ordered]@{
+    cleanupFailures = 'cleanupFailures = (?<rhs>@\(\$cleanupFailures\.ToArray\(\)\))'
+    cleanupSkipped = 'cleanupSkipped = (?<rhs>@\(\$cleanupSkipped\.ToArray\(\)\))'
+    cleanupTerminated = 'cleanupTerminated = (?<rhs>@\(\$cleanupTerminated\.ToArray\(\)\))'
+}
+$finalRhs = [ordered]@{}
+$finalFieldsOk = [bool]$finalBlockMatch.Success
+foreach ($key in $finalFieldPatterns.Keys) {
+    $m = [regex]::Match($finalBlock, $finalFieldPatterns[$key])
+    if (-not $m.Success) { $finalFieldsOk = $false; continue }
+    $finalRhs[$key] = $m.Groups['rhs'].Value
+}
+Add-Check 'chain_summary.toarray_fields' ($finalFieldsOk -and $finalRhs.Count -eq 3) ('fields=' + $finalRhs.Count)
+$bareWrap = @(Select-String -LiteralPath $chainPath -Pattern '@\(\$(cleanupFailures|cleanupSkipped|cleanupTerminated|checks|failures)\)')
+Add-Check 'chain_summary.no_bare_list_wrap' ($bareWrap.Count -eq 0) ('hits=' + $bareWrap.Count)
+$emptyFailures = New-Object System.Collections.Generic.List[object]
+$emptySkipped = New-Object System.Collections.Generic.List[object]
+$emptyTerminated = New-Object System.Collections.Generic.List[object]
+$fakeTerminatedRow = [ordered]@{ pid = 4242; status = 'terminated-confirmed'; terminateRequested = $true; waitConfirmed = $true; waitResult = 0 }
+$cleanupFailures = $emptyFailures; $cleanupSkipped = $emptySkipped; $cleanupTerminated = $emptyTerminated
+$emptyJsonOk = $false
+$roundTripOk = $false
+$summaryEvalError = ''
+try {
+    $emptyResult = [ordered]@{}
+    foreach ($key in $finalFieldPatterns.Keys) { $emptyResult[$key] = @(Invoke-Expression $finalRhs[$key]) }
+    $emptyRoundTrip = $emptyResult | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $emptyJsonOk = (@($emptyRoundTrip.cleanupFailures).Count -eq 0 -and @($emptyRoundTrip.cleanupSkipped).Count -eq 0 -and @($emptyRoundTrip.cleanupTerminated).Count -eq 0)
+    $filledTerminated = New-Object System.Collections.Generic.List[object]
+    $filledTerminated.Add($fakeTerminatedRow)
+    $cleanupTerminated = $filledTerminated
+    $filledResult = [ordered]@{ cleanupTerminated = @(Invoke-Expression $finalRhs['cleanupTerminated']) }
+    $filledRoundTrip = $filledResult | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $roundTripOk = (@($filledRoundTrip.cleanupTerminated).Count -eq 1 -and [int]$filledRoundTrip.cleanupTerminated[0].pid -eq 4242 -and [string]$filledRoundTrip.cleanupTerminated[0].status -eq 'terminated-confirmed' -and $filledRoundTrip.cleanupTerminated[0].waitConfirmed -eq $true)
+} catch { $summaryEvalError = $_.Exception.Message }
+Add-Check 'chain_summary.json_roundtrip' ($summaryEvalError -eq '' -and $emptyJsonOk -and $roundTripOk) ('empty=' + $emptyJsonOk + ' filled=' + $roundTripOk + ' ' + $summaryEvalError)
+$gateMatch = [regex]::Match($chainText, "Add-Check 'chain\.no_residual_processes' \((?<expr>.*?)\) \('preOwned='")
+$gateExpr = $gateMatch.Groups['expr'].Value
+$preOwnedCount = 0; $postOwnedCount = 0; $preFailureCount = 0; $postFailureCount = 0
+$cleanupFailures = $emptyFailures; $cleanupSkipped = $emptySkipped; $cleanupTerminated = $emptyTerminated
+$forcedCleanup = $false
+$gateClean = $false; $gateCleanError = ''
+try { $gateClean = [bool](Invoke-Expression $gateExpr) } catch { $gateCleanError = $_.Exception.Message }
+Add-Check 'chain_summary.residual_gate_clean' ($gateMatch.Success -and $gateCleanError -eq '' -and $gateClean -eq $true) ('pass=' + $gateClean + ' ' + $gateCleanError)
+$cleanupTerminated = $filledTerminated; $forcedCleanup = $true
+$gateForced = $true; $gateForcedError = ''
+try { $gateForced = [bool](Invoke-Expression $gateExpr) } catch { $gateForcedError = $_.Exception.Message }
+Add-Check 'chain_summary.residual_gate_forced' ($gateForcedError -eq '' -and $gateForced -eq $false) ('pass=' + $gateForced + ' ' + $gateForcedError)
+$filledFailures = New-Object System.Collections.Generic.List[object]
+$filledFailures.Add([ordered]@{ pid = 4243; status = 'open-failed' })
+$cleanupFailures = $filledFailures; $cleanupTerminated = $emptyTerminated; $forcedCleanup = $false
+$gateFailure = $true; $gateFailureError = ''
+try { $gateFailure = [bool](Invoke-Expression $gateExpr) } catch { $gateFailureError = $_.Exception.Message }
+Add-Check 'chain_summary.residual_gate_failure' ($gateFailureError -eq '' -and $gateFailure -eq $false) ('pass=' + $gateFailure + ' ' + $gateFailureError)
+
 $pass = ($failures.Count -eq 0)
 $result = [ordered]@{
     schemaVersion = 1
