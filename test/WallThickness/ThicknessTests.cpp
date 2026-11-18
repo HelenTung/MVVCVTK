@@ -650,12 +650,13 @@ class Control final : public FeatureHostControl
     }
     std::uint64_t GetAttachmentId() const noexcept override
     {
-        return 1;
+        return attachmentId;
     }
     bool GetSemanticTargetValid(const HostSemanticTarget&) const override
     {
         return isSemanticTargetValid;
     }
+    std::uint64_t attachmentId = 1;
     bool isSemanticTargetValid = false;
     bool isThrowAttach = false;
     HostInputBinding binding;
@@ -743,6 +744,12 @@ void Lifecycle()
     for(auto info:control->binding.actions)InteractionControllerAccess::Register(*interaction,std::move(info),{},{});
     Check(interaction->ImportBindings(settings).GetIsSucceeded(),"统一样本选择改键");
     Check(!feature->AttachHost({{}, {}, data, control}), "duplicate attach rejected");
+    auto zeroIdControl = std::make_shared<Control>();
+    zeroIdControl->attachmentId = 0;
+    auto zeroIdFeature = std::make_shared<WallThicknessHostFeature>();
+    Check(!zeroIdFeature->AttachHost({{}, {}, data, zeroIdControl})
+              && zeroIdControl->binding.onAction == nullptr,
+          "zero attachment id rejected before input attach");
     int completions = 0;
     ThicknessResult outcome;
     Check(feature->SendRequest(request,

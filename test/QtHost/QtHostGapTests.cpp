@@ -43,6 +43,8 @@ namespace {
 
 class HostControlStub final : public FeatureHostControl {
 public:
+    std::uint64_t attachmentId = 1;
+    std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
         if (m_isAttached
@@ -434,6 +436,14 @@ int GetGapFailCount()
         !directFeature->AttachHost(directContext);
     const bool isDuplicateIdRejected =
         !duplicateFeature->AttachHost(directContext);
+    auto zeroHost = std::make_shared<HostControlStub>();
+    zeroHost->attachmentId = 0;
+    HostFeatureContext zeroContext = directContext;
+    zeroContext.host = zeroHost;
+    GapHostFeature zeroFeature(GetGapConfig());
+    const bool isZeroIdRejected =
+        !zeroFeature.AttachHost(zeroContext)
+        && zeroHost->GetAttachCount() == 0;
     const bool isDirectDetached =
         directFeature->DetachHost();
     const auto directDetachedState =
@@ -446,6 +456,7 @@ int GetGapFailCount()
             && isDirectAttached
             && isDuplicateRejected
             && isDuplicateIdRejected
+            && isZeroIdRejected
             && isDirectDetached
             && directDetachedState.analysisState
                 == GapAnalysisState::Idle

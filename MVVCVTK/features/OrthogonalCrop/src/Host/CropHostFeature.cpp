@@ -145,6 +145,9 @@ public:
     class Document;
     bool AttachHost(CropHostFeature& owner,const HostFeatureContext& context);
     bool DetachHost();
+    // Fresh-attach failure rollback: clears attach-side documents/context
+    // without host view callbacks or business completion delivery.
+    void RollbackFreshAttach() noexcept;
     bool OnHostTick();
     bool SendRequest(CropHostRequest request,CropBuildCallback callback);
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
@@ -2002,27 +2005,51 @@ FeatureDataContract CropHostFeature::GetDataContract() const
 bool CropHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    if (!m_impl || !m_impl->AttachHost(*this, context)) return false;
+    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
+    if (!m_impl) return false;
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
-    // A real Host always supplies a non-zero attachment id. With id 0 this
-    // Feature still attaches but does not register the internal operation-state
-    // provider; host aggregation then observes no states for it. B4 removed the
-    // public virtual fallback, so zero-id test ports must provide an id when
-    // they assert operation states (REV5 residual risk R-B4B-03).
-    if (attachmentId != 0) {
-        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
-            // Same-context reattach is idempotent: the existing provider belongs
-            // to this attachment, so do not roll back a valid mount.
-            if (m_impl->m_registeredFeature == this
-                && m_impl->m_attachmentId == attachmentId) {
-                return true;
-            }
-            (void)m_impl->DetachHost();
-            return false;
-        }
-        m_impl->m_registeredFeature = this;
-        m_impl->m_attachmentId = attachmentId;
+    // B5 attach transaction: zero id is rejected before any attach-side effect.
+    if (attachmentId == 0) {
+        std::cerr << "[OrthogonalCrop] Attach rejected: attachment id is 0.\n";
+        return false;
     }
+    // Same-context reentry is idempotent and keeps the existing provider.
+    if (m_impl->m_registeredFeature == this
+        && m_impl->m_attachmentId == attachmentId) {
+        return m_impl->AttachHost(*this, context);
+    }
+    // Exception-safe reservation: unwinding before commit revokes the provider.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed || !hasProvider) return;
+            FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[OrthogonalCrop] Attach rejected: operation-state provider registration failed.\n";
+        return false;
+    }
+    reservation.hasProvider = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(*this, context);
+    }
+    catch (...) {
+        std::cerr << "[OrthogonalCrop] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        m_impl->RollbackFreshAttach();
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
     return true;
 }
 
@@ -2433,8 +2460,31 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             &&(!result.GetFinalStatus()||*result.GetFinalStatus()==ActionFinalStatus::Completed);
         return InteractionResult{true,true,success};
     };
-    if(!context.host->AttachInput(std::move(binding))){(void)m_current->DetachHost();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;return false;}
+    if(!context.host->AttachInput(std::move(binding))){RollbackFreshAttach();return false;}
     return true;
+}
+void CropHostFeature::Impl::RollbackFreshAttach() noexcept
+{
+    if (m_context.host) {
+        try { (void)m_context.host->DetachInput(kFeatureId); } catch (...) {}
+    }
+    if (m_current) {
+        try { (void)m_current->DetachHost(); } catch (...) {}
+    }
+    for (const auto& document : m_documents) {
+        if (document == m_current) continue;
+        try { (void)document->DetachHost(); } catch (...) {}
+    }
+    m_inputDocument.reset();
+    m_documents.clear();
+    m_current.reset();
+    m_context = {};
+    m_leasePort = nullptr;
+    m_owner = nullptr;
+    m_isAttached = false;
+    m_isStopping = false;
+    m_isPublishing = false;
+    m_isDetaching = false;
 }
 bool CropHostFeature::Impl::DetachHost() {
     if(!GetOwnerReady())return !std::atomic_load(&m_ownerThread);

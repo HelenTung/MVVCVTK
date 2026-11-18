@@ -101,6 +101,9 @@ public:
         GapHostFeature& owner,
         const HostFeatureContext& context);
     bool DetachHost();
+    // Fresh-attach failure rollback: clears attach-side state without host view
+    // callbacks or completion delivery; the caller owns the provider reservation.
+    void RollbackFreshAttach() noexcept;
     bool OnHostTick();
     GapAdmission SendRequest(
         GapHostRequest request,
@@ -575,7 +578,7 @@ bool GapHostFeature::Impl::AttachHost(
         });
     m_ownerThread = std::this_thread::get_id();
     if (!SetDataTypes()) {
-        ClearBorrowed();
+        RollbackFreshAttach();
         return false;
     }
 
@@ -618,7 +621,7 @@ bool GapHostFeature::Impl::AttachHost(
             std::nullopt, admission.requestId);
     };
     if (!m_host->AttachInput(std::move(binding))) {
-        ClearBorrowed();
+        RollbackFreshAttach();
         return false;
     }
 
@@ -1433,6 +1436,32 @@ bool GapHostFeature::Impl::ClearBorrowed()
     return true;
 }
 
+void GapHostFeature::Impl::RollbackFreshAttach() noexcept
+{
+    // Fresh attach never published views or completions; do not call
+    // ClearBorrowed() here because it emits host view callbacks.
+    m_views.reset();
+    m_data.reset();
+    m_host.reset();
+    m_ownerThread = {};
+    m_isInputAttached = false;
+    m_activeInput.reset();
+    m_activeViewIds.clear();
+    m_activeRequestId = 0;
+    m_requestSource.reset();
+    m_requestResultBinding = {};
+    m_isRequestPending = false;
+    m_isAttached = false;
+    m_isClosing = false;
+    m_isExitPending = false;
+    m_pickOwnerActive = false;
+    m_hasScenePending = false;
+    m_state = {};
+    m_operation = {};
+    m_resultDisplays.clear();
+    m_inheritedDisplay.reset();
+}
+
 bool GapHostFeature::Impl::GetOwnerThread() const
 {
     return m_ownerThread == std::this_thread::get_id();
@@ -1479,21 +1508,51 @@ FeatureDataContract GapHostFeature::GetDataContract() const
 bool GapHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    if (!m_impl || !m_impl->AttachHost(*this, context)) return false;
+    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
+    if (!m_impl) return false;
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
-    // A real Host always supplies a non-zero attachment id. With id 0 this
-    // Feature still attaches but does not register the internal operation-state
-    // provider; host aggregation then observes no states for it. B4 removed the
-    // public virtual fallback, so zero-id test ports must provide an id when
-    // they assert operation states (REV5 residual risk R-B4B-03).
-    if (attachmentId != 0) {
-        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
-            (void)m_impl->DetachHost();
-            return false;
-        }
-        m_impl->m_registeredFeature = this;
-        m_impl->m_attachmentId = attachmentId;
+    // B5 attach transaction: zero id is rejected before any attach-side effect.
+    if (attachmentId == 0) {
+        std::cerr << "[GapAnalysis] Attach rejected: attachment id is 0.\n";
+        return false;
     }
+    // Same-mount reentry keeps the existing provider and lets Impl decide.
+    if (m_impl->m_registeredFeature == this
+        && m_impl->m_attachmentId == attachmentId) {
+        return m_impl->AttachHost(*this, context);
+    }
+    // Exception-safe reservation: unwinding before commit revokes the provider.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed || !hasProvider) return;
+            FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[GapAnalysis] Attach rejected: operation-state provider registration failed.\n";
+        return false;
+    }
+    reservation.hasProvider = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(*this, context);
+    }
+    catch (...) {
+        std::cerr << "[GapAnalysis] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        m_impl->RollbackFreshAttach();
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
     return true;
 }
 

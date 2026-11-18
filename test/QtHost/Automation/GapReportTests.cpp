@@ -84,6 +84,7 @@ public:
 
 class ReportControl final : public FeatureHostControl {
 public:
+    std::uint64_t GetAttachmentId() const noexcept override { return 1; }
     bool AttachInput(HostInputBinding) override { return true; }
     bool DetachInput(std::string_view) override { return true; }
     bool SetActiveViews(const std::vector<std::string>&) override { return true; }

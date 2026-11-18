@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <thread>
 #include <stdexcept>
@@ -416,22 +417,46 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
         if (m_signal)
             m_signal->owner = nullptr;
     }
+    void RollbackFreshAttach() noexcept
+    {
+        // Fresh-attach failure: release only this attempt's data observer/input;
+        // no host view callbacks or completion delivery.
+        if (m_context.data && m_observer != 0)
+        {
+            try { (void)m_context.data->DetachDataChange(m_observer); }
+            catch (...) {}
+        }
+        if (m_hasInput && m_context.host)
+        {
+            try { (void)m_context.host->DetachInput(featureId); }
+            catch (...) {}
+        }
+        m_observer = 0;
+        m_hasInput = false;
+        m_signal.reset();
+        m_context = {};
+        m_ownerThread = {};
+        m_state = {};
+        m_isClickActive = false;
+        m_clickReleaseKind = InteractionEventKind::None;
+        m_operation = {};
+        m_displayOperation = {};
+    }
     bool AttachHost(const HostFeatureContext &context)
     {
         if (m_state.isAttached || !context.data || !context.host ||
             !ThicknessAlgorithm::GetConfigValid(m_config))
             return false;
-        DataObserverId observer = 0;
-        bool inputAttempted = false;
         try
         {
             if (!ThicknessData::SetType(*context.data))
                 return false;
+            m_context = context;
             auto signal = std::make_shared<Signal>();
             signal->owner = this;
             const std::weak_ptr<Signal> weak = signal;
             const std::weak_ptr<FeatureHostControl> host = context.host;
-            observer = context.data->AttachDataChange(
+            m_observer = context.data->AttachDataChange(
                 [weak, host](const DataChangeSet &)
                 {
                     if (const auto s = weak.lock())
@@ -445,8 +470,11 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                         {
                         }
                 });
-            if (observer == 0)
+            if (m_observer == 0)
+            {
+                RollbackFreshAttach();
                 return false;
+            }
             HostInputBinding input;
             input.featureId = std::string(featureId);
             input.targetViews.viewRoles = {
@@ -471,16 +499,12 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
             input.getIsCaptureActive=[weak](std::string_view){const auto f=weak.lock();return f&&f->owner&&f->owner->m_isClickActive;};
             const auto targetCallback=input.onTargetInput;
             input.onAction=[targetCallback](std::string_view,const InteractionEvent& e,const std::optional<HostSemanticTarget>& target){return target?targetCallback(e,*target):InteractionResult{};};
-            inputAttempted = true;
             if (!context.host->AttachInput(std::move(input)))
             {
-                inputAttempted = false;
-                context.data->DetachDataChange(observer);
+                RollbackFreshAttach();
                 return false;
             }
-            m_context = context;
             m_signal = std::move(signal);
-            m_observer = observer;
             m_hasInput = true;
             m_ownerThread = std::this_thread::get_id();
             ++m_generation;
@@ -491,22 +515,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
         }
         catch (...)
         {
-            try
-            {
-                if (inputAttempted)
-                    context.host->DetachInput(featureId);
-            }
-            catch (...)
-            {
-            }
-            try
-            {
-                if (observer)
-                    context.data->DetachDataChange(observer);
-            }
-            catch (...)
-            {
-            }
+            RollbackFreshAttach();
             return false;
         }
     }
@@ -1036,21 +1045,51 @@ FeatureDataContract WallThicknessHostFeature::GetDataContract() const
 }
 bool WallThicknessHostFeature::AttachHost(const HostFeatureContext &context)
 {
-    if (!m_impl || !m_impl->AttachHost(context)) return false;
+    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
+    if (!m_impl) return false;
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
-    // A real Host always supplies a non-zero attachment id. With id 0 this
-    // Feature still attaches but does not register the internal operation-state
-    // provider; host aggregation then observes no states for it. B4 removed the
-    // public virtual fallback, so zero-id test ports must provide an id when
-    // they assert operation states (REV5 residual risk R-B4B-03).
-    if (attachmentId != 0) {
-        if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
-            (void)m_impl->DetachHost();
-            return false;
-        }
-        m_impl->m_registeredFeature = this;
-        m_impl->m_attachmentId = attachmentId;
+    // B5 attach transaction: zero id is rejected before any attach-side effect.
+    if (attachmentId == 0) {
+        std::cerr << "[WallThickness] Attach rejected: attachment id is 0.\n";
+        return false;
     }
+    // Same-mount reentry keeps the existing provider and lets Impl decide.
+    if (m_impl->m_registeredFeature == this
+        && m_impl->m_attachmentId == attachmentId) {
+        return m_impl->AttachHost(context);
+    }
+    // Exception-safe reservation: unwinding before commit revokes the provider.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed || !hasProvider) return;
+            FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[WallThickness] Attach rejected: operation-state provider registration failed.\n";
+        return false;
+    }
+    reservation.hasProvider = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(context);
+    }
+    catch (...) {
+        std::cerr << "[WallThickness] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        m_impl->RollbackFreshAttach();
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
     return true;
 }
 bool WallThicknessHostFeature::DetachHost()

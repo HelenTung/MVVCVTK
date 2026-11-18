@@ -154,7 +154,7 @@ class HostControlProbe final : public FeatureHostControl {
 public:
     int inputCalls = 0;
     int statusCalls = 0;
-    std::uint64_t attachmentId = 0;
+    std::uint64_t attachmentId = 1;
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
@@ -197,6 +197,14 @@ public:
 
 private:
     std::vector<FeatureSceneDelta> m_sceneDeltas;
+};
+
+class StateProviderProbe final : public FeatureInternal::OperationStateProvider {
+public:
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return {};
+    }
 };
 
 class DocumentControlGate final : public FeatureHostControl, public FeatureInternal::HostDataTransitionPort, public FeatureInternal::HostTriggerDispositionPort {
@@ -1802,6 +1810,31 @@ int GetCropFailCount()
             && unattachedCallbackCount == 0
             && isStandaloneRejected && isInputIndependent,
         "裁切拒绝无效所有权，成对登记统一输入且不要求应用状态端口") ? 0 : 1;
+
+    // B5: zero attachment id and an occupied provider slot must reject before
+    // any input attach or half-mount.
+    HostFeatureContext zeroIdContext = standaloneContext;
+    auto zeroIdControl = std::make_shared<HostControlProbe>();
+    zeroIdControl->attachmentId = 0;
+    zeroIdContext.host = zeroIdControl;
+    auto zeroIdFeature = std::make_shared<CropHostFeature>();
+    const bool isZeroIdRejected = !zeroIdFeature->AttachHost(zeroIdContext)
+        && zeroIdControl->inputCalls == 0;
+    auto conflictFeature = std::make_shared<CropHostFeature>();
+    auto conflictControl = std::make_shared<HostControlProbe>();
+    conflictControl->attachmentId = 88;
+    HostFeatureContext conflictContext = standaloneContext;
+    conflictContext.host = conflictControl;
+    StateProviderProbe providerProbe;
+    const bool isSlotReserved = FeatureInternal::RegisterOperationStateProvider(
+        conflictFeature.get(), 88, &providerProbe);
+    const bool isConflictRejected = isSlotReserved
+        && !conflictFeature->AttachHost(conflictContext)
+        && conflictControl->inputCalls == 0;
+    FeatureInternal::UnregisterOperationStateProvider(conflictFeature.get(), 88);
+    failureCount += GetCaseResult(
+        isZeroIdRejected && isConflictRejected,
+        "裁切附件事务拒绝零 id 与已占用状态端口且不半挂接") ? 0 : 1;
 
     std::shared_ptr<FeatureViewService> retiredService;
     bool isLeaseFixtureReady = false;
