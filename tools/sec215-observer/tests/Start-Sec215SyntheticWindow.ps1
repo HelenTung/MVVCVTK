@@ -5,6 +5,7 @@ param(
     [switch]$ChildWindow,
     [switch]$TopMost,
     [int64]$RestoreForegroundHwnd = 0,
+    [int]$RestoreTargetPid = 0,
     [int]$X = -2147483648,
     [int]$Y = -2147483648,
     [int]$Width = 0,
@@ -12,6 +13,7 @@ param(
     [int64]$CopyBoundsFromHwnd = 0
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Sec215.Common.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -29,6 +31,8 @@ public static class Sec215ActivationProbe
     public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 }
 '@ -Language CSharp -ErrorAction Stop
 }
@@ -50,6 +54,8 @@ if ($ChildWindow) {
     # Deterministic activation-refusal fixture: a non-top-level child window cannot become
     # the foreground window. The fixture attempts SetForegroundWindow on it and records the
     # readback so the test can prove the refusal actually happened.
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
     $parent = New-Object System.Windows.Forms.Form
     $parent.Text = 'SEC215-ChildHost'
     $parent.Name = 'sec215ChildHost'
@@ -88,6 +94,20 @@ if ($ChildWindow) {
         # fails closed instead of focusing the child.
         $child.Enabled = $false
         $parent.Enabled = $false
+        $targetPid = [int]$RestoreTargetPid
+        if ($targetPid -le 0 -and $RestoreForegroundHwnd -gt 0) {
+            [uint32]$restorePid = 0
+            [void][Sec215ActivationProbe]::GetWindowThreadProcessId([IntPtr]$RestoreForegroundHwnd, [ref]$restorePid)
+            $targetPid = [int]$restorePid
+        }
+        # Cross-input-queue activation is asynchronous: the immediate foregroundAfterRestore
+        # read may still be the old host. Wait in a bounded, read-only loop for both the
+        # registered foreground HWND and the target-owned UIA focus; never steal focus again.
+        $restoreConfirm = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd $RestoreForegroundHwnd -TargetPid $targetPid -TimeoutMs 3000 -PollMs 20 `
+            -GetForeground { [int64][Sec215ActivationProbe]::GetForegroundWindow() } `
+            -GetFocusedPid { try { $focused = [System.Windows.Automation.AutomationElement]::FocusedElement; if ($null -ne $focused) { return [int]$focused.Current.ProcessId } } catch {}; return 0 } `
+            -Pump { [System.Windows.Forms.Application]::DoEvents() }
+        $readyError = if ($restoreRequested -and $restoreConfirm.confirmed) { $null } elseif ($restoreRequested) { 'restore foreground confirmation timeout' } else { 'restore target not requested' }
         $ready = [ordered]@{
             pid = $PID; hwnd = $childHandle; title = $child.Text; at = [DateTime]::UtcNow.ToString('o')
             childWindow = $true; parentHwnd = [int64]$parent.Handle
@@ -95,6 +115,14 @@ if ($ChildWindow) {
             foregroundAfterAttempt = $foreground; activationRefused = ($foreground -ne $childHandle)
             restoreRequested = $restoreRequested; restoreResult = $restoreResult
             foregroundAfterRestore = $foregroundAfterRestore
+            restoreTargetPid = $targetPid
+            foregroundConfirmed = [bool]$restoreConfirm.confirmed
+            foregroundAfterConfirm = [int64]$restoreConfirm.foreground
+            focusedPidAfterRestore = [int]$restoreConfirm.focusedPid
+            restoreWaitMs = [int]$restoreConfirm.waitMs
+            restoreTimedOut = [bool]$restoreConfirm.timedOut
+            restoreReasons = @($restoreConfirm.reasons)
+            readyError = $readyError
             childEnabled = [bool]$child.Enabled; parentEnabled = [bool]$parent.Enabled
         }
         [IO.File]::WriteAllText($ReadyPath, ($ready | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))

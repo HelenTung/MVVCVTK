@@ -247,6 +247,29 @@ $identityLiveReasons = @(Get-Sec215ActionInitialReadinessReasons -Foreground ([o
 $readinessRoundTripOk = ($identityRoundTripDate -and $identityRoundTripSubsecond -and $identityRoundTripReasons.Count -eq 0 -and $identityTickDiffReasons -contains 'identity-changed' -and $identityBothMissingReasons -contains 'identity-creation-time-unavailable' -and $identityBothMissingReasons -contains 'identity-executable-path-unavailable' -and $identityObservedMissingReasons -contains 'identity-creation-time-unavailable' -and $identityLiveReasons.Count -eq 0)
 $readinessOk = ($readinessOk -and $readinessRoundTripOk)
 
+# V24: bounded read-only foreground-restore confirmation. The blocked fixture and this
+# substitute call the same Wait-Sec215ForegroundRestoreConfirmation function. The first
+# sample reproduces a cross-input-queue activation whose first read is still the old host
+# and which converges to the registered target; the second is the bounded timeout path.
+$script:RestoreConfirmIndex = 0
+$script:RestoreConfirmForegrounds = @([int64]555, [int64]100)
+$script:RestoreConfirmFocusedPids = @(300, 200)
+$script:RestoreConfirmClock = [int64]0
+$restoreConverge = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -TargetPid 200 -TimeoutMs 100 -PollMs 20 `
+    -GetForeground { [int64]$script:RestoreConfirmForegrounds[[Math]::Min($script:RestoreConfirmIndex, $script:RestoreConfirmForegrounds.Count - 1)] } `
+    -GetFocusedPid { $value = [int]$script:RestoreConfirmFocusedPids[[Math]::Min($script:RestoreConfirmIndex, $script:RestoreConfirmFocusedPids.Count - 1)]; $script:RestoreConfirmIndex++; return $value } `
+    -Pump { } `
+    -GetNowMs { [int64]$script:RestoreConfirmClock } `
+    -WaitMs { param($ms) $script:RestoreConfirmClock += [int64]$ms }
+$script:RestoreTimeoutClock = [int64]0
+$restoreTimeout = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -TargetPid 200 -TimeoutMs 100 -PollMs 20 `
+    -GetForeground { [int64]555 } `
+    -GetFocusedPid { [int]300 } `
+    -Pump { } `
+    -GetNowMs { [int64]$script:RestoreTimeoutClock } `
+    -WaitMs { param($ms) $script:RestoreTimeoutClock += [int64]$ms }
+$restoreConfirmOk = ($restoreConverge.confirmed -eq $true -and $restoreConverge.timedOut -eq $false -and [int64]$restoreConverge.foreground -eq 100 -and [int]$restoreConverge.focusedPid -eq 200 -and [int]$restoreConverge.waitMs -eq 20 -and $restoreTimeout.confirmed -eq $false -and $restoreTimeout.timedOut -eq $true -and [int]$restoreTimeout.waitMs -ge 100 -and @($restoreTimeout.reasons) -contains 'foreground hwnd 555 != restore 100' -and @($restoreTimeout.reasons) -contains 'focused pid 300 != restore target 200')
+
 # Structured guard failure: early failure legitimately has zero entered cases; a late failure
 # keeps already entered cases with actual values and leaves unknown fields null.
 $failureEarly = New-Sec215ActionGuardFailureRecord -FirstCause 'synthetic window focus failed' -Stage 'focus-synthetic' -Target ([ordered]@{ hwnd = 0; pid = 0; identity = $null }) -Decoy ([ordered]@{ hwnd = 0; pid = 0; identity = $null }) -CaseState @{} -EnteredCases 0 -Results @()
@@ -288,7 +311,7 @@ $harnessText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Test-Sec215Act
 $harnessLoadOk = ($harnessText.IndexOf("Sec215.Actions.Common.ps1") -ge 0 -and $harnessText.IndexOf("Sec215.Actions.Common.ps1") -lt $harnessText.IndexOf('New-Sec215ActionGuardInvocationRecord'))
 $pass = ($results.Count -eq 4 -and $allThrew -and $allZeroSend -and $allZeroPressed -and
     $missingFields.Count -eq 0 -and $hasKeyStage -and $hasTextStage -and $hasClickStage -and
-    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $occlusionOk -and $blockedPreconditionOk -and $failureRecordOk -and $evidenceRetainedOk -and $selectionOk -and $readinessOk -and $functionResolutionOk -and $harnessLoadOk)
+    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $occlusionOk -and $blockedPreconditionOk -and $failureRecordOk -and $evidenceRetainedOk -and $selectionOk -and $readinessOk -and $restoreConfirmOk -and $functionResolutionOk -and $harnessLoadOk)
 $out = [ordered]@{
     schemaVersion = 1
     at = [DateTime]::UtcNow.ToString('o')
@@ -334,7 +357,8 @@ $out = [ordered]@{
             }
         }
     }
-    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
+    restoreConfirm = [ordered]@{ ok = $restoreConfirmOk; converge = $restoreConverge; timeout = $restoreTimeout }
+    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; restoreConfirm = $restoreConfirmOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
     sendSuccessCount = Get-Sec215ActionSendSuccessCount
     pressedKeys = @(Get-Sec215ActionPressedKeys)

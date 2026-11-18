@@ -24,6 +24,62 @@ function ConvertTo-Sec215MicrosecondTicks {
     return [int64]($value64 - ($value64 % 10))
 }
 
+function Get-Sec215ForegroundRestoreConfirmReasons {
+    param([int64]$ForegroundHwnd = 0, [int]$FocusedPid = 0, [int64]$RestoreHwnd = 0, [int]$TargetPid = 0)
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($RestoreHwnd -le 0) { $reasons.Add('restore hwnd missing') }
+    if ($TargetPid -le 0) { $reasons.Add('restore target pid missing') }
+    if ([int64]$ForegroundHwnd -ne [int64]$RestoreHwnd) { $reasons.Add('foreground hwnd ' + $ForegroundHwnd + ' != restore ' + $RestoreHwnd) }
+    if ([int]$FocusedPid -ne [int]$TargetPid) { $reasons.Add('focused pid ' + $FocusedPid + ' != restore target ' + $TargetPid) }
+    return @($reasons.ToArray())
+}
+
+function Wait-Sec215ForegroundRestoreConfirmation {
+    param(
+        [int64]$RestoreHwnd = 0,
+        [int]$TargetPid = 0,
+        [int]$TimeoutMs = 3000,
+        [int]$PollMs = 20,
+        [scriptblock]$GetForeground,
+        [scriptblock]$GetFocusedPid,
+        [scriptblock]$Pump = $null,
+        [scriptblock]$GetNowMs = $null,
+        [scriptblock]$WaitMs = $null
+    )
+    # Read-only bounded wait: never sets foreground, attaches input or focuses. The caller
+    # supplies the observations so the same function is exercised by the offline substitute.
+    $timeout = [Math]::Max(1, [int]$TimeoutMs)
+    $poll = [Math]::Max(1, [int]$PollMs)
+    $now = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
+    $start = $now
+    $foreground = [int64]0
+    $focusedPid = [int]0
+    $reasons = @()
+    while ($true) {
+        if ($null -ne $GetForeground) { $foreground = [int64](& $GetForeground) }
+        if ($null -ne $GetFocusedPid) { $focusedPid = [int](& $GetFocusedPid) }
+        $reasons = @(Get-Sec215ForegroundRestoreConfirmReasons -ForegroundHwnd $foreground -FocusedPid $focusedPid -RestoreHwnd $RestoreHwnd -TargetPid $TargetPid)
+        $current = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
+        $elapsed = [int64]($current - $start)
+        if ($reasons.Count -eq 0) {
+            return [ordered]@{
+                confirmed = $true; timedOut = $false; foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                waitMs = [int]$elapsed; reasons = @(); restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid
+            }
+        }
+        if ($elapsed -ge $timeout) {
+            return [ordered]@{
+                confirmed = $false; timedOut = $true; foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                waitMs = [int]$elapsed; reasons = @($reasons); restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid
+            }
+        }
+        if ($null -ne $Pump) { try { & $Pump } catch {} }
+        $remaining = [int]($timeout - $elapsed)
+        $sleepMs = [Math]::Min($poll, [Math]::Max(1, $remaining))
+        if ($null -ne $WaitMs) { & $WaitMs $sleepMs } else { Start-Sleep -Milliseconds $sleepMs }
+    }
+}
+
 function Write-Sec215AtomicJson {
     param([Parameter(Mandatory=$true)][string]$Path, [Parameter(Mandatory=$true)]$Value)
     $dir = Split-Path -Parent $Path
