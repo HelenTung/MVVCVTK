@@ -118,7 +118,7 @@ if ($ChildWindow) {
             restoreTargetPid = $targetPid
             foregroundConfirmed = [bool]$restoreConfirm.confirmed
             foregroundAfterConfirm = [int64]$restoreConfirm.foreground
-            focusedPidAfterRestore = [int]$restoreConfirm.focusedPid
+            focusedPidAfterRestore = if ($null -ne $restoreConfirm.focusedPid) { [int]$restoreConfirm.focusedPid } else { $null }
             restoreWaitMs = [int]$restoreConfirm.waitMs
             restoreTimedOut = [bool]$restoreConfirm.timedOut
             restoreLateMatch = [bool]$restoreConfirm.lateMatch

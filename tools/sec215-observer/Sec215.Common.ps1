@@ -56,7 +56,7 @@ function Wait-Sec215ForegroundRestoreConfirmation {
     $start = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
     $deadline = [int64]($start + $timeout)
     $foreground = [int64]0
-    $focusedPid = [int]0
+    $focusedPid = $null
     $reasons = @()
     while ($true) {
         $before = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
@@ -64,12 +64,24 @@ function Wait-Sec215ForegroundRestoreConfirmation {
             $timeoutReasons = @('restore confirmation deadline exceeded before observation') + @($reasons)
             return [ordered]@{
                 confirmed = $false; timedOut = $true; lateMatch = $false; deadlineExceeded = $true
-                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                foreground = [int64]$foreground; focusedPid = $focusedPid
                 waitMs = [int]($before - $start); reasons = @($timeoutReasons)
                 restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
             }
         }
         if ($null -ne $GetForeground) { $foreground = [int64](& $GetForeground) }
+        # The foreground read is itself an observation: if it returned at or past the
+        # deadline, do not start the cross-process UIA focus read. The current round's
+        # focus stays unknown (null) and the timeout is recorded before that observation.
+        $foregroundAt = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
+        if ($foregroundAt -ge $deadline) {
+            return [ordered]@{
+                confirmed = $false; timedOut = $true; lateMatch = $false; deadlineExceeded = $true
+                foreground = [int64]$foreground; focusedPid = $null
+                waitMs = [int]($foregroundAt - $start); reasons = @('restore confirmation deadline exceeded before focus observation')
+                restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
+            }
+        }
         if ($null -ne $GetFocusedPid) { $focusedPid = [int](& $GetFocusedPid) }
         $reasons = @(Get-Sec215ForegroundRestoreConfirmReasons -ForegroundHwnd $foreground -FocusedPid $focusedPid -RestoreHwnd $RestoreHwnd -TargetPid $TargetPid)
         $after = if ($null -ne $GetNowMs) { [int64](& $GetNowMs) } else { [int64][Environment]::TickCount64 }
@@ -78,13 +90,13 @@ function Wait-Sec215ForegroundRestoreConfirmation {
             if ($after -lt $deadline) {
                 return [ordered]@{
                     confirmed = $true; timedOut = $false; lateMatch = $false; deadlineExceeded = $false
-                    foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                    foreground = [int64]$foreground; focusedPid = $focusedPid
                     waitMs = [int]$elapsed; reasons = @(); restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
                 }
             }
             return [ordered]@{
                 confirmed = $false; timedOut = $true; lateMatch = $true; deadlineExceeded = $true
-                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                foreground = [int64]$foreground; focusedPid = $focusedPid
                 waitMs = [int]$elapsed; reasons = @('restore confirmation late match after deadline')
                 restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
             }
@@ -93,7 +105,7 @@ function Wait-Sec215ForegroundRestoreConfirmation {
             $timeoutReasons = @('restore confirmation deadline exceeded without match') + @($reasons)
             return [ordered]@{
                 confirmed = $false; timedOut = $true; lateMatch = $false; deadlineExceeded = $true
-                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                foreground = [int64]$foreground; focusedPid = $focusedPid
                 waitMs = [int]$elapsed; reasons = @($timeoutReasons)
                 restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
             }
@@ -105,7 +117,7 @@ function Wait-Sec215ForegroundRestoreConfirmation {
             $timeoutReasons = @('restore confirmation deadline exceeded without match') + @($reasons)
             return [ordered]@{
                 confirmed = $false; timedOut = $true; lateMatch = $false; deadlineExceeded = $true
-                foreground = [int64]$foreground; focusedPid = [int]$focusedPid
+                foreground = [int64]$foreground; focusedPid = $focusedPid
                 waitMs = [int]($afterPump - $start); reasons = @($timeoutReasons)
                 restoreHwnd = [int64]$RestoreHwnd; targetPid = [int]$TargetPid; timeoutMs = [int]$timeout
             }

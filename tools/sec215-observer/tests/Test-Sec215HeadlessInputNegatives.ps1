@@ -271,14 +271,42 @@ $restoreTimeout = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -Tar
 $script:RestoreLateIndex = 0
 $script:RestoreLateClock = [int64]0
 $restoreLate = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -TargetPid 200 -TimeoutMs 100 -PollMs 20 `
-    -GetForeground { if ($script:RestoreLateIndex -eq 0) { return [int64]555 }; $script:RestoreLateClock = [int64]120; return [int64]100 } `
-    -GetFocusedPid { if ($script:RestoreLateIndex -eq 0) { $script:RestoreLateIndex = 1; return [int]300 }; return [int]200 } `
+    -GetForeground { if ($script:RestoreLateIndex -eq 0) { return [int64]555 }; return [int64]100 } `
+    -GetFocusedPid { if ($script:RestoreLateIndex -eq 0) { $script:RestoreLateIndex = 1; return [int]300 }; $script:RestoreLateClock = [int64]120; return [int]200 } `
     -Pump { } `
     -GetNowMs { [int64]$script:RestoreLateClock } `
     -WaitMs { param($ms) $script:RestoreLateClock += [int64]$ms }
+# V26: the foreground getter returns at or past the deadline; the focus getter must never
+# be started and the current round's focus stays unknown (null).
+$script:RestoreBeforeFocusCallsAtDeadline = 0
+$script:RestoreBeforeFocusClockAtDeadline = [int64]0
+$restoreBeforeFocusAtDeadline = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -TargetPid 200 -TimeoutMs 100 -PollMs 20 `
+    -GetForeground { $script:RestoreBeforeFocusClockAtDeadline = [int64]100; return [int64]100 } `
+    -GetFocusedPid { $script:RestoreBeforeFocusCallsAtDeadline++; return [int]200 } `
+    -Pump { } `
+    -GetNowMs { [int64]$script:RestoreBeforeFocusClockAtDeadline } `
+    -WaitMs { param($ms) $script:RestoreBeforeFocusClockAtDeadline += [int64]$ms }
+$script:RestoreBeforeFocusCallsAfterDeadline = 0
+$script:RestoreBeforeFocusClockAfterDeadline = [int64]0
+$restoreBeforeFocusAfterDeadline = Wait-Sec215ForegroundRestoreConfirmation -RestoreHwnd 100 -TargetPid 200 -TimeoutMs 100 -PollMs 20 `
+    -GetForeground { $script:RestoreBeforeFocusClockAfterDeadline = [int64]120; return [int64]100 } `
+    -GetFocusedPid { $script:RestoreBeforeFocusCallsAfterDeadline++; return [int]200 } `
+    -Pump { } `
+    -GetNowMs { [int64]$script:RestoreBeforeFocusClockAfterDeadline } `
+    -WaitMs { param($ms) $script:RestoreBeforeFocusClockAfterDeadline += [int64]$ms }
+# Parent gate substitute: a fixture that is not confirmed (late match or focus unread)
+# never enters the 27 positive actions.
+$restoreLateParentPositiveCalls = 0
+$restoreLateFixtureOk = ($restoreLate.confirmed -eq $true -and $restoreLate.timedOut -eq $false -and $restoreLate.lateMatch -eq $false -and $restoreLate.deadlineExceeded -eq $false)
+if ($restoreLateFixtureOk) { $restoreLateParentPositiveCalls = 27 }
+$restoreBeforeFocusParentPositiveCalls = 0
+$restoreBeforeFocusFixtureOk = ($restoreBeforeFocusAtDeadline.confirmed -eq $true -and $restoreBeforeFocusAtDeadline.timedOut -eq $false -and $restoreBeforeFocusAtDeadline.lateMatch -eq $false -and $restoreBeforeFocusAtDeadline.deadlineExceeded -eq $false)
+if ($restoreBeforeFocusFixtureOk) { $restoreBeforeFocusParentPositiveCalls = 27 }
 $restoreConfirmOk = ($restoreConverge.confirmed -eq $true -and $restoreConverge.timedOut -eq $false -and $restoreConverge.lateMatch -eq $false -and $restoreConverge.deadlineExceeded -eq $false -and [int64]$restoreConverge.foreground -eq 100 -and [int]$restoreConverge.focusedPid -eq 200 -and [int]$restoreConverge.waitMs -eq 20 -and
     $restoreTimeout.confirmed -eq $false -and $restoreTimeout.timedOut -eq $true -and $restoreTimeout.lateMatch -eq $false -and $restoreTimeout.deadlineExceeded -eq $true -and [int]$restoreTimeout.waitMs -ge 100 -and @($restoreTimeout.reasons) -contains 'restore confirmation deadline exceeded before observation' -and @($restoreTimeout.reasons) -contains 'foreground hwnd 555 != restore 100' -and @($restoreTimeout.reasons) -contains 'focused pid 300 != restore target 200' -and
-    $restoreLate.confirmed -eq $false -and $restoreLate.timedOut -eq $true -and $restoreLate.lateMatch -eq $true -and $restoreLate.deadlineExceeded -eq $true -and [int64]$restoreLate.foreground -eq 100 -and [int]$restoreLate.focusedPid -eq 200 -and [int]$restoreLate.waitMs -eq 120 -and @($restoreLate.reasons) -contains 'restore confirmation late match after deadline')
+    $restoreLate.confirmed -eq $false -and $restoreLate.timedOut -eq $true -and $restoreLate.lateMatch -eq $true -and $restoreLate.deadlineExceeded -eq $true -and [int64]$restoreLate.foreground -eq 100 -and [int]$restoreLate.focusedPid -eq 200 -and [int]$restoreLate.waitMs -eq 120 -and @($restoreLate.reasons) -contains 'restore confirmation late match after deadline' -and $restoreLateParentPositiveCalls -eq 0 -and
+    $restoreBeforeFocusAtDeadline.confirmed -eq $false -and $restoreBeforeFocusAtDeadline.timedOut -eq $true -and $restoreBeforeFocusAtDeadline.lateMatch -eq $false -and $restoreBeforeFocusAtDeadline.deadlineExceeded -eq $true -and [int64]$restoreBeforeFocusAtDeadline.foreground -eq 100 -and $null -eq $restoreBeforeFocusAtDeadline.focusedPid -and [int]$restoreBeforeFocusAtDeadline.waitMs -eq 100 -and @($restoreBeforeFocusAtDeadline.reasons) -contains 'restore confirmation deadline exceeded before focus observation' -and $script:RestoreBeforeFocusCallsAtDeadline -eq 0 -and $restoreBeforeFocusParentPositiveCalls -eq 0 -and
+    $restoreBeforeFocusAfterDeadline.confirmed -eq $false -and $restoreBeforeFocusAfterDeadline.timedOut -eq $true -and $restoreBeforeFocusAfterDeadline.lateMatch -eq $false -and $restoreBeforeFocusAfterDeadline.deadlineExceeded -eq $true -and [int64]$restoreBeforeFocusAfterDeadline.foreground -eq 100 -and $null -eq $restoreBeforeFocusAfterDeadline.focusedPid -and [int]$restoreBeforeFocusAfterDeadline.waitMs -eq 120 -and @($restoreBeforeFocusAfterDeadline.reasons) -contains 'restore confirmation deadline exceeded before focus observation' -and $script:RestoreBeforeFocusCallsAfterDeadline -eq 0)
 
 # Structured guard failure: early failure legitimately has zero entered cases; a late failure
 # keeps already entered cases with actual values and leaves unknown fields null.
@@ -367,7 +395,7 @@ $out = [ordered]@{
             }
         }
     }
-    restoreConfirm = [ordered]@{ ok = $restoreConfirmOk; converge = $restoreConverge; timeout = $restoreTimeout; lateMatch = $restoreLate }
+    restoreConfirm = [ordered]@{ ok = $restoreConfirmOk; converge = $restoreConverge; timeout = $restoreTimeout; lateMatch = $restoreLate; beforeFocusAtDeadline = $restoreBeforeFocusAtDeadline; beforeFocusAfterDeadline = $restoreBeforeFocusAfterDeadline; lateParentPositiveCalls = $restoreLateParentPositiveCalls; beforeFocusParentPositiveCalls = $restoreBeforeFocusParentPositiveCalls }
     checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; restoreConfirm = $restoreConfirmOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
     sendSuccessCount = Get-Sec215ActionSendSuccessCount
