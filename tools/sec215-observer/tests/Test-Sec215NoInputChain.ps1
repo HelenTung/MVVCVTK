@@ -44,34 +44,35 @@ function Get-ChainSnapshot([string]$RoundPath, [string]$BasePath, [hashtable]$Kn
 }
 function Stop-ChainOwnedProcess([int]$ProcessId, $ExpectedTicks, [string]$ExpectedPath) {
     $handle = $null
+    $presenceQueryOk = $false
+    $presenceListed = $null
+    $presenceError = ''
     try {
         $handle = [Sec215.Native]::OpenProcessIdentity($ProcessId, $true)
-        if ($null -eq $handle -or $handle.Handle -eq [IntPtr]::Zero) {
-            $openError = if ($null -ne $handle) { [int]$handle.OpenError } else { -1 }
-            $stillListed = @(Get-CimInstance Win32_Process -Filter ("ProcessId=" + $ProcessId) -ErrorAction SilentlyContinue).Count -gt 0
-            if (-not $stillListed) {
-                return [ordered]@{ status = 'skipped-exited-confirmed'; openError = $openError; terminateRequested = $false; waitConfirmed = $false }
-            }
-            return [ordered]@{ status = 'open-failed'; openError = $openError; imageQueryOk = [bool]$handle.ImageQueryOk; creationQueryOk = [bool]$handle.CreationQueryOk; terminateRequested = $false; waitConfirmed = $false }
+        $handleUsable = ($null -ne $handle -and $handle.Handle -ne [IntPtr]::Zero -and $handle.IdentityComplete)
+        if (-not $handleUsable) {
+            # Presence evidence is only trusted when the query itself succeeds. A CIM error is
+            # recorded as unknown; it must never be read as "process already exited".
+            try {
+                $presenceRows = @(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $ProcessId) -ErrorAction Stop)
+                $presenceQueryOk = $true
+                $presenceListed = ($presenceRows.Count -gt 0)
+            } catch { $presenceError = $_.Exception.Message }
         }
-        if (-not $handle.IdentityComplete) {
-            return [ordered]@{ status = 'identity-query-failed'; openError = 0; imageQueryOk = [bool]$handle.ImageQueryOk; creationQueryOk = [bool]$handle.CreationQueryOk; observedTicks = $handle.CreationTicksUtc; observedPath = [string]$handle.ImagePath; terminateRequested = $false; waitConfirmed = $false }
+        $decision = $null
+        $terminate = $null
+        if ($handleUsable) {
+            $decision = Test-Sec215HandleIdentity -ExpectedTicks $ExpectedTicks -ExpectedPath $ExpectedPath -ObservedTicks $handle.CreationTicksUtc -ObservedPath ([string]$handle.ImagePath)
+            if ($decision.matches) { $terminate = [Sec215.Native]::TerminateProcessByHandle($handle.Handle, 1, 5000) }
         }
-        $decision = Test-Sec215HandleIdentity -ExpectedTicks $ExpectedTicks -ExpectedPath $ExpectedPath -ObservedTicks $handle.CreationTicksUtc -ObservedPath ([string]$handle.ImagePath)
-        if (-not $decision.matches) {
-            return [ordered]@{ status = 'identity-mismatch'; reasons = @($decision.reasons); observedTicks = $decision.observedTicks; observedPath = [string]$handle.ImagePath; terminateRequested = $false; waitConfirmed = $false }
-        }
-        $terminate = [Sec215.Native]::TerminateProcessByHandle($handle.Handle, 1, 5000)
-        $status = if (-not $terminate.TerminateRequested) { 'terminate-failed' }
-                  elseif ($terminate.WaitConfirmed) { 'terminated-confirmed' }
-                  else { 'terminate-requested-unconfirmed' }
-        return [ordered]@{
-            status = $status; observedTicks = $decision.observedTicks; observedPath = [string]$handle.ImagePath
-            terminateRequested = [bool]$terminate.TerminateRequested; waitResult = [uint32]$terminate.WaitResult
-            waitConfirmed = [bool]$terminate.WaitConfirmed; waitTimedOut = [bool]$terminate.WaitTimedOut; waitFailed = [bool]$terminate.WaitFailed
-        }
+        return Resolve-Sec215StopOutcome -OpenResult $handle -PresenceQueryOk $presenceQueryOk -PresenceListed $presenceListed -PresenceError $presenceError -IdentityDecision $decision -TerminateResult $terminate
     } catch {
-        return [ordered]@{ status = 'error'; reason = $_.Exception.Message; terminateRequested = $false; waitConfirmed = $false }
+        return [ordered]@{
+            status = 'error'; reason = $_.Exception.Message
+            openError = if ($null -ne $handle) { [int]$handle.OpenError } else { -1 }
+            presenceQueryOk = $presenceQueryOk; presenceListed = $presenceListed; presenceError = $presenceError
+            terminateRequested = $false; waitConfirmed = $false
+        }
     } finally {
         if ($null -ne $handle -and $handle.Handle -ne [IntPtr]::Zero) { [Sec215.Native]::CloseProcessHandle($handle.Handle) }
     }
@@ -128,12 +129,15 @@ $preSnapshot = $null
 $postSnapshot = $null
 $cleanupFailures = @()
 $cleanupSkipped = @()
+$cleanupTerminated = @()
 $observerPid = 0
 $observerSource = 'none'
 $observerUnconfirmed = $true
 $outerLaunchIdentity = $null
 $outerKillRequested = $false
 $outerWaitConfirmed = $null
+$outerKillError = ''
+$outerWaitError = ''
 $outerProcess = $null
 $gateRc = 127
 try {
@@ -235,6 +239,7 @@ try {
     $preCleanupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $EvidenceDir 'PRE_CLEANUP_RESIDUALS.json') -Encoding UTF8
     $cleanupFailures = New-Object System.Collections.Generic.List[object]
     $cleanupSkipped = New-Object System.Collections.Generic.List[object]
+    $cleanupTerminated = New-Object System.Collections.Generic.List[object]
     # Outer: compare the held launch handle identity, then terminate with the same handle.
     if ($outerProcess -and -not $outerProcess.HasExited) {
         $outerPathNow = ''
@@ -245,12 +250,21 @@ try {
             [ordered]@{ matches = $false; reasons = @('launch-identity-missing'); expectedTicks = $null; observedTicks = $null }
         }
         if ($outerDecision.matches) {
+            $outerWaitValue = $null
             try {
                 $outerProcess.Kill(); $outerKillRequested = $true; $forcedCleanup = $true; $outerKilled = $true
-                $outerWaitConfirmed = [bool]$outerProcess.WaitForExit(5000)
-                if (-not $outerWaitConfirmed) { $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'terminate-requested-unconfirmed'; terminateRequested = $true; waitConfirmed = $false }) }
-            } catch {
-                $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'terminate-failed'; reason = $_.Exception.Message; terminateRequested = $false; waitConfirmed = $false })
+            } catch { $outerKillError = $_.Exception.Message }
+            if ($outerKillRequested) {
+                try { $outerWaitValue = [bool]$outerProcess.WaitForExit(5000) } catch { $outerWaitError = $_.Exception.Message }
+            }
+            $outerOutcome = Resolve-Sec215OuterTerminationOutcome -KillRequested $outerKillRequested -KillError $outerKillError -WaitConfirmed $outerWaitValue -WaitError $outerWaitError
+            $outerWaitConfirmed = if ($outerKillRequested) { [bool]$outerOutcome.waitConfirmed } else { $null }
+            if ($outerOutcome.status -ne 'terminated-confirmed') {
+                $cleanupFailures.Add([ordered]@{
+                    pid = [int]$outerProcess.Id; status = [string]$outerOutcome.status
+                    terminateRequested = [bool]$outerOutcome.terminateRequested; waitConfirmed = [bool]$outerOutcome.waitConfirmed
+                    killError = [string]$outerOutcome.killError; waitError = [string]$outerOutcome.waitError
+                })
             }
         } else {
             $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'identity-mismatch'; reasons = @($outerDecision.reasons); expectedTicks = $outerDecision.expectedTicks; observedTicks = $outerDecision.observedTicks; observedPath = $outerPathNow })
@@ -268,13 +282,21 @@ try {
         }
         $registered = $knownRoots[[int]$item.pid]
         $stopResult = Stop-ChainOwnedProcess -ProcessId ([int]$item.pid) -ExpectedTicks $registered.createdTicks -ExpectedPath ([string]$registered.executablePath)
+        # Keep every real native/query/wait field so the per-item record shows what was
+        # actually observed for confirmed exits and failures alike.
         $record = [ordered]@{
             pid = [int]$item.pid; status = [string]$stopResult.status
             expectedTicks = $registered.createdTicks; observedTicks = $stopResult.observedTicks
-            expectedPath = [string]$registered.executablePath; observedPath = $stopResult.observedPath
+            expectedPath = [string]$registered.executablePath; observedPath = [string]$stopResult.observedPath
+            openError = $stopResult.openError
+            imageQueryOk = $stopResult.imageQueryOk; creationQueryOk = $stopResult.creationQueryOk
+            identityComplete = $stopResult.identityComplete
+            presenceQueryOk = $stopResult.presenceQueryOk; presenceListed = $stopResult.presenceListed; presenceError = $stopResult.presenceError
+            reasons = @($stopResult.reasons); reason = $stopResult.reason
             terminateRequested = [bool]$stopResult.terminateRequested; waitConfirmed = [bool]$stopResult.waitConfirmed
+            waitResult = $stopResult.waitResult; waitTimedOut = $stopResult.waitTimedOut; waitFailed = $stopResult.waitFailed
         }
-        if ($stopResult.status -eq 'terminated-confirmed') { $forcedCleanup = $true; continue }
+        if ($stopResult.status -eq 'terminated-confirmed') { $cleanupTerminated.Add($record); $forcedCleanup = $true; continue }
         if ($stopResult.status -eq 'skipped-exited-confirmed') { $cleanupSkipped.Add($record); continue }
         if ($stopResult.terminateRequested) { $forcedCleanup = $true }
         $cleanupFailures.Add($record)
@@ -284,8 +306,9 @@ try {
     $postCleanupRecord = [ordered]@{
         schemaVersion = 1; at = (Get-Date).ToUniversalTime().ToString('o'); round = $round; basePath = $EvidenceDir
         owned = @($postSnapshot.owned); unowned = @($postSnapshot.unowned); failures = @($postSnapshot.failures)
-        cleanupFailures = @($cleanupFailures.ToArray()); cleanupSkipped = @($cleanupSkipped.ToArray())
+        cleanupFailures = @($cleanupFailures.ToArray()); cleanupSkipped = @($cleanupSkipped.ToArray()); cleanupTerminated = @($cleanupTerminated.ToArray())
         forcedCleanup = [bool]$forcedCleanup; outerKilled = [bool]$outerKilled; outerKillRequested = [bool]$outerKillRequested; outerWaitConfirmed = $outerWaitConfirmed
+        outerKillError = [string]$outerKillError; outerWaitError = [string]$outerWaitError
     }
     $postCleanupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $EvidenceDir 'POST_CLEANUP_RESIDUALS.json') -Encoding UTF8
 }
@@ -331,6 +354,8 @@ $testResult = [ordered]@{
     outerKilled = [bool]$outerKilled
     outerKillRequested = [bool]$outerKillRequested
     outerWaitConfirmed = $outerWaitConfirmed
+    outerKillError = [string]$outerKillError
+    outerWaitError = [string]$outerWaitError
     outerLaunchIdentity = $outerLaunchIdentity
     forcedCleanup = [bool]$forcedCleanup
     observerPid = $observerPid
@@ -340,6 +365,7 @@ $testResult = [ordered]@{
     postCleanup = $postSnapshot
     cleanupFailures = @($cleanupFailures)
     cleanupSkipped = @($cleanupSkipped)
+    cleanupTerminated = @($cleanupTerminated)
     gateExitCode = $gateRc
     actionEngineReferenced = [bool]($chainText -match $actionEnginePattern)
     inputMarkerCount = $inputMarkers.Count
@@ -393,7 +419,7 @@ $postOwnedCount = if ($postSnapshot) { @($postSnapshot.owned).Count } else { -1 
 $preFailureCount = if ($preSnapshot) { @($preSnapshot.failures).Count } else { -1 }
 $postFailureCount = if ($postSnapshot) { @($postSnapshot.failures).Count } else { -1 }
 $unownedCount = if ($preSnapshot) { @($preSnapshot.unowned).Count } else { -1 }
-Add-Check 'chain.no_residual_processes' ($preOwnedCount -eq 0 -and $postOwnedCount -eq 0 -and $preFailureCount -eq 0 -and $postFailureCount -eq 0 -and @($cleanupFailures).Count -eq 0 -and -not $forcedCleanup) ('preOwned=' + $preOwnedCount + ' postOwned=' + $postOwnedCount + ' preFail=' + $preFailureCount + ' postFail=' + $postFailureCount + ' cleanupFail=' + @($cleanupFailures).Count + ' skipped=' + @($cleanupSkipped).Count + ' forced=' + $forcedCleanup + ' unowned=' + $unownedCount)
+Add-Check 'chain.no_residual_processes' ($preOwnedCount -eq 0 -and $postOwnedCount -eq 0 -and $preFailureCount -eq 0 -and $postFailureCount -eq 0 -and @($cleanupFailures).Count -eq 0 -and -not $forcedCleanup) ('preOwned=' + $preOwnedCount + ' postOwned=' + $postOwnedCount + ' preFail=' + $preFailureCount + ' postFail=' + $postFailureCount + ' cleanupFail=' + @($cleanupFailures).Count + ' skipped=' + @($cleanupSkipped).Count + ' terminated=' + @($cleanupTerminated).Count + ' forced=' + $forcedCleanup + ' unowned=' + $unownedCount)
 $testResult['checks'] = @($checks.ToArray())
 $testResult['failures'] = @($failures.ToArray())
 $testResult['pass'] = ($failures.Count -eq 0)

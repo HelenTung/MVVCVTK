@@ -219,6 +219,44 @@ Add-Check 'late_descendant.parent_absent.not_terminable' ($null -ne $lateChildAb
 $rootDetailVerified = @($r.roots | Where-Object { [int]$_.pid -eq 102 })[0]
 Add-Check 'roots.details_recorded' ($null -ne $rootDetailVerified -and $rootDetailVerified.state -eq 'present-verified' -and [string]$rootDetailVerified.source -eq 'round-registered' -and $null -ne $rootDetailVerified.createdTicks -and -not [string]::IsNullOrWhiteSpace([string]$rootDetailVerified.executablePath)) ''
 
+# 17. Cleanup outcome normalization with fake native/query/wait objects only. A presence-query
+# error stays unknown and never becomes "already exited"; an empty handle after a successful
+# open is an identity-query failure, not an open failure; real fields survive per item.
+$fakePresenceError = ''
+try { throw 'simulated CIM provider failure' } catch { $fakePresenceError = $_.Exception.Message }
+$zeroOpenDenied = [pscustomobject]@{ Handle = [IntPtr]::Zero; OpenError = 5; ImageQueryOk = $false; CreationQueryOk = $false; IdentityComplete = $false; CreationTicksUtc = 0; ImagePath = $null }
+$outcomePresenceError = Resolve-Sec215StopOutcome -OpenResult $zeroOpenDenied -PresenceQueryOk $false -PresenceListed $null -PresenceError $fakePresenceError
+Add-Check 'stop_outcome.presence_query_error_not_exited' ($outcomePresenceError.status -eq 'open-failed' -and $outcomePresenceError.openError -eq 5 -and $outcomePresenceError.presenceQueryOk -eq $false -and $null -eq $outcomePresenceError.presenceListed -and $outcomePresenceError.presenceError -eq $fakePresenceError) ('status=' + $outcomePresenceError.status + ' openError=' + $outcomePresenceError.openError + ' presenceQueryOk=' + $outcomePresenceError.presenceQueryOk)
+$outcomeExited = Resolve-Sec215StopOutcome -OpenResult $zeroOpenDenied -PresenceQueryOk $true -PresenceListed $false
+Add-Check 'stop_outcome.confirmed_exit_recorded' ($outcomeExited.status -eq 'skipped-exited-confirmed' -and $outcomeExited.openError -eq 5 -and $outcomeExited.presenceQueryOk -eq $true -and $outcomeExited.presenceListed -eq $false -and $outcomeExited.imageQueryOk -eq $false -and $outcomeExited.terminateRequested -eq $false) ('status=' + $outcomeExited.status + ' openError=' + $outcomeExited.openError)
+$outcomePresent = Resolve-Sec215StopOutcome -OpenResult $zeroOpenDenied -PresenceQueryOk $true -PresenceListed $true
+Add-Check 'stop_outcome.open_failed_present' ($outcomePresent.status -eq 'open-failed' -and $outcomePresent.presenceListed -eq $true -and $outcomePresent.reason -eq 'open-failed-process-present') ('status=' + $outcomePresent.status + ' reason=' + $outcomePresent.reason)
+$zeroOpenQueried = [pscustomobject]@{ Handle = [IntPtr]::Zero; OpenError = 0; ImageQueryOk = $false; CreationQueryOk = $true; IdentityComplete = $false; CreationTicksUtc = 0; ImagePath = $null }
+$outcomeIdentityQuery = Resolve-Sec215StopOutcome -OpenResult $zeroOpenQueried -PresenceQueryOk $true -PresenceListed $true
+Add-Check 'stop_outcome.identity_query_failed_not_open' ($outcomeIdentityQuery.status -eq 'identity-query-failed' -and $outcomeIdentityQuery.openError -eq 0 -and $outcomeIdentityQuery.imageQueryOk -eq $false -and $outcomeIdentityQuery.creationQueryOk -eq $true -and $outcomeIdentityQuery.reason -eq 'image-query-failed' -and $outcomeIdentityQuery.terminateRequested -eq $false) ('status=' + $outcomeIdentityQuery.status + ' reason=' + $outcomeIdentityQuery.reason)
+$completeOpen = [pscustomobject]@{ Handle = [IntPtr]::new(1); OpenError = 0; ImageQueryOk = $true; CreationQueryOk = $true; IdentityComplete = $true; CreationTicksUtc = (ConvertTo-Sec215UtcTicks $t1); ImagePath = $pwshPath }
+$decisionMismatch = [pscustomobject]@{ matches = $false; reasons = @('creation-mismatch'); observedTicks = (ConvertTo-Sec215MicrosecondTicks $t2); observedPath = $pwshPath }
+$outcomeMismatch = Resolve-Sec215StopOutcome -OpenResult $completeOpen -IdentityDecision $decisionMismatch
+Add-Check 'stop_outcome.identity_mismatch_not_terminated' ($outcomeMismatch.status -eq 'identity-mismatch' -and @($outcomeMismatch.reasons) -contains 'creation-mismatch' -and $outcomeMismatch.terminateRequested -eq $false) ('status=' + $outcomeMismatch.status)
+$decisionMatch = [pscustomobject]@{ matches = $true; reasons = @(); observedTicks = (ConvertTo-Sec215MicrosecondTicks $t1); observedPath = $pwshPath }
+$terminateApiFailed = [pscustomobject]@{ TerminateRequested = $false; WaitResult = [uint32]::MaxValue; WaitConfirmed = $false; WaitTimedOut = $false; WaitFailed = $true }
+$outcomeApiFailed = Resolve-Sec215StopOutcome -OpenResult $completeOpen -IdentityDecision $decisionMatch -TerminateResult $terminateApiFailed
+Add-Check 'stop_outcome.terminate_api_failed' ($outcomeApiFailed.status -eq 'terminate-failed' -and $outcomeApiFailed.terminateRequested -eq $false -and [uint32]$outcomeApiFailed.waitResult -eq [uint32]::MaxValue -and $outcomeApiFailed.waitFailed -eq $true -and $outcomeApiFailed.waitConfirmed -eq $false) ('status=' + $outcomeApiFailed.status + ' waitResult=' + $outcomeApiFailed.waitResult)
+$terminateTimedOut = [pscustomobject]@{ TerminateRequested = $true; WaitResult = [uint32]258; WaitConfirmed = $false; WaitTimedOut = $true; WaitFailed = $false }
+$outcomeTimedOut = Resolve-Sec215StopOutcome -OpenResult $completeOpen -IdentityDecision $decisionMatch -TerminateResult $terminateTimedOut
+Add-Check 'stop_outcome.wait_timeout_unconfirmed' ($outcomeTimedOut.status -eq 'terminate-requested-unconfirmed' -and $outcomeTimedOut.terminateRequested -eq $true -and [uint32]$outcomeTimedOut.waitResult -eq 258 -and $outcomeTimedOut.waitTimedOut -eq $true -and $outcomeTimedOut.waitConfirmed -eq $false) ('status=' + $outcomeTimedOut.status + ' waitResult=' + $outcomeTimedOut.waitResult)
+$terminateConfirmed = [pscustomobject]@{ TerminateRequested = $true; WaitResult = [uint32]0; WaitConfirmed = $true; WaitTimedOut = $false; WaitFailed = $false }
+$outcomeConfirmed = Resolve-Sec215StopOutcome -OpenResult $completeOpen -IdentityDecision $decisionMatch -TerminateResult $terminateConfirmed
+Add-Check 'stop_outcome.wait_confirmed' ($outcomeConfirmed.status -eq 'terminated-confirmed' -and $outcomeConfirmed.terminateRequested -eq $true -and [uint32]$outcomeConfirmed.waitResult -eq 0 -and $outcomeConfirmed.waitConfirmed -eq $true) ('status=' + $outcomeConfirmed.status)
+$outerKillFailed = Resolve-Sec215OuterTerminationOutcome -KillRequested $false -KillError 'access denied'
+Add-Check 'outer_outcome.kill_failed' ($outerKillFailed.status -eq 'terminate-failed' -and $outerKillFailed.terminateRequested -eq $false -and $outerKillFailed.waitConfirmed -eq $false -and $outerKillFailed.killError -eq 'access denied') ('status=' + $outerKillFailed.status)
+$outerWaitThrew = Resolve-Sec215OuterTerminationOutcome -KillRequested $true -WaitConfirmed $null -WaitError 'wait threw'
+Add-Check 'outer_outcome.wait_throw_requested_unconfirmed' ($outerWaitThrew.status -eq 'terminate-requested-unconfirmed' -and $outerWaitThrew.terminateRequested -eq $true -and $outerWaitThrew.waitConfirmed -eq $false -and $outerWaitThrew.waitError -eq 'wait threw') ('status=' + $outerWaitThrew.status)
+$outerWaitFalse = Resolve-Sec215OuterTerminationOutcome -KillRequested $true -WaitConfirmed $false
+Add-Check 'outer_outcome.wait_false_unconfirmed' ($outerWaitFalse.status -eq 'terminate-requested-unconfirmed' -and $outerWaitFalse.terminateRequested -eq $true -and $outerWaitFalse.waitConfirmed -eq $false) ('status=' + $outerWaitFalse.status)
+$outerWaitTrue = Resolve-Sec215OuterTerminationOutcome -KillRequested $true -WaitConfirmed $true
+Add-Check 'outer_outcome.wait_confirmed' ($outerWaitTrue.status -eq 'terminated-confirmed' -and $outerWaitTrue.terminateRequested -eq $true -and $outerWaitTrue.waitConfirmed -eq $true) ('status=' + $outerWaitTrue.status)
+
 $pass = ($failures.Count -eq 0)
 $result = [ordered]@{
     schemaVersion = 1

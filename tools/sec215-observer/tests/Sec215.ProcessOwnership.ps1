@@ -194,3 +194,96 @@ function Get-Sec215ProcessOwnership {
         authorizedRootPids = @($presentVerifiedRootIds)
     }
 }
+
+# Self-only evaluation of one stop attempt. Every path keeps the real native/query fields so
+# the per-item evidence says what was observed instead of collapsing to a best guess. A PID
+# is recorded as already exited only when the presence query itself succeeded and returned no
+# row; a presence query error stays unknown and can never authorize the exited status. An
+# empty native handle after a successful OpenProcess (OpenError = 0) is an identity-query
+# failure, not an open failure, because the handle was opened and then closed by native.
+function Resolve-Sec215StopOutcome {
+    param(
+        $OpenResult,
+        [bool]$PresenceQueryOk = $false,
+        $PresenceListed = $null,
+        [string]$PresenceError = '',
+        $IdentityDecision,
+        $TerminateResult
+    )
+    $record = [ordered]@{
+        status = 'error'
+        openError = if ($null -ne $OpenResult) { [int]$OpenResult.OpenError } else { -1 }
+        imageQueryOk = if ($null -ne $OpenResult) { [bool]$OpenResult.ImageQueryOk } else { $false }
+        creationQueryOk = if ($null -ne $OpenResult) { [bool]$OpenResult.CreationQueryOk } else { $false }
+        identityComplete = if ($null -ne $OpenResult) { [bool]$OpenResult.IdentityComplete } else { $false }
+        observedTicks = if ($null -ne $OpenResult) { $OpenResult.CreationTicksUtc } else { $null }
+        observedPath = if ($null -ne $OpenResult) { [string]$OpenResult.ImagePath } else { '' }
+        presenceQueryOk = $PresenceQueryOk
+        presenceListed = $PresenceListed
+        presenceError = $PresenceError
+        reasons = @()
+        reason = ''
+        terminateRequested = $false
+        waitResult = $null
+        waitConfirmed = $false
+        waitTimedOut = $null
+        waitFailed = $null
+    }
+    if ($null -eq $OpenResult) {
+        $record.reason = 'no-open-result'
+        return $record
+    }
+    if ($record.openError -ne 0) {
+        $record.status = if ($PresenceQueryOk -and $PresenceListed -eq $false) { 'skipped-exited-confirmed' } else { 'open-failed' }
+        if ($record.status -eq 'open-failed') {
+            $record.reason = if ($PresenceQueryOk) { 'open-failed-process-present' } elseif (-not [string]::IsNullOrEmpty($PresenceError)) { 'open-failed-presence-query-error' } else { 'open-failed' }
+        }
+        return $record
+    }
+    if (-not $record.identityComplete) {
+        $record.status = 'identity-query-failed'
+        $record.reason = if (-not $record.imageQueryOk -and -not $record.creationQueryOk) { 'image-and-creation-query-failed' } elseif (-not $record.imageQueryOk) { 'image-query-failed' } else { 'creation-query-failed' }
+        return $record
+    }
+    if ($null -eq $IdentityDecision) {
+        $record.reason = 'identity-decision-missing'
+        return $record
+    }
+    $record.reasons = @($IdentityDecision.reasons)
+    if ($null -ne $IdentityDecision.observedTicks) { $record.observedTicks = $IdentityDecision.observedTicks }
+    if (-not $IdentityDecision.matches) { $record.status = 'identity-mismatch'; return $record }
+    if ($null -eq $TerminateResult) {
+        $record.reason = 'terminate-result-missing'
+        return $record
+    }
+    $record.terminateRequested = [bool]$TerminateResult.TerminateRequested
+    $record.waitResult = [uint32]$TerminateResult.WaitResult
+    $record.waitConfirmed = [bool]$TerminateResult.WaitConfirmed
+    $record.waitTimedOut = [bool]$TerminateResult.WaitTimedOut
+    $record.waitFailed = [bool]$TerminateResult.WaitFailed
+    if (-not $record.terminateRequested) { $record.status = 'terminate-failed'; $record.reason = 'terminate-api-failed' }
+    elseif ($record.waitConfirmed) { $record.status = 'terminated-confirmed' }
+    else { $record.status = 'terminate-requested-unconfirmed' }
+    return $record
+}
+
+# Self-only evaluation of the outer wrapper termination. A kill request that succeeded stays
+# requested even when the following wait throws: the exit is unconfirmed, not unrequested.
+function Resolve-Sec215OuterTerminationOutcome {
+    param(
+        [bool]$KillRequested = $false,
+        [string]$KillError = '',
+        $WaitConfirmed = $null,
+        [string]$WaitError = ''
+    )
+    if (-not $KillRequested) {
+        return [ordered]@{ status = 'terminate-failed'; terminateRequested = $false; waitConfirmed = $false; killError = $KillError; waitError = $WaitError }
+    }
+    if (-not [string]::IsNullOrEmpty($WaitError)) {
+        return [ordered]@{ status = 'terminate-requested-unconfirmed'; terminateRequested = $true; waitConfirmed = $false; killError = ''; waitError = $WaitError }
+    }
+    if ($WaitConfirmed -eq $true) {
+        return [ordered]@{ status = 'terminated-confirmed'; terminateRequested = $true; waitConfirmed = $true; killError = ''; waitError = '' }
+    }
+    return [ordered]@{ status = 'terminate-requested-unconfirmed'; terminateRequested = $true; waitConfirmed = $false; killError = ''; waitError = '' }
+}
