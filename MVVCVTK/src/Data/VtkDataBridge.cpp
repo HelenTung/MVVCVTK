@@ -802,63 +802,6 @@ VtkSurfaceMeshSnapshot VtkDataBridge::GetSurfaceMesh(DataSnapshot data) const
     return view;
 }
 
-std::shared_ptr<const ImageGrid3DPayload>
-DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(
-    const ImageGrid3DPayload& source, std::vector<std::uint8_t>&& validityMask)
-{
-    auto mask = std::make_shared<const std::vector<std::uint8_t>>(std::move(validityMask));
-    return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-        source.m_geometry, source.m_valueType, source.m_componentCount, source.m_values,
-        std::move(mask), source.m_scalarRange, source.m_metadata,
-        ImageGrid3DPayload::SnapshotUse{}));
-}
-
-std::shared_ptr<const ImageGrid3DPayload>
-DataInternal::ImageGridPayloadFactory::CreateFloatSnapshot(
-    const ImageGrid3DPayload& source, std::unique_ptr<std::vector<float>> values,
-    std::array<double, 2> scalarRange, ImageMetadata metadata)
-{
-    if (!values || values->size() > std::numeric_limits<std::size_t>::max() / sizeof(float)) return {};
-    auto owner = std::shared_ptr<std::vector<float>>(std::move(values));
-    auto storage = ImageScalarBytes(new ImageScalarStorage(
-        owner, owner->data(), owner->size() * sizeof(float)));
-    auto result = std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-        source.m_geometry, ImageValueType::Float32, 1, std::move(storage),
-        source.m_validityMask, scalarRange, std::move(metadata),
-        ImageGrid3DPayload::SnapshotUse{}));
-    return result->GetValid() ? result : nullptr;
-}
-
-std::shared_ptr<const ImageGrid3DPayload>
-DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(
-    const ImageGrid3DPayload& source, GridGeometry3D geometry)
-{
-    try {
-        return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-            std::move(geometry), source.m_valueType, source.m_componentCount,
-            source.m_values, source.m_validityMask, source.m_scalarRange,
-            source.m_metadata, ImageGrid3DPayload::SnapshotUse{}));
-    }
-    catch (...) {
-        return {};
-    }
-}
-
-std::shared_ptr<const ImageGrid3DPayload>
-DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(
-    const ImageGrid3DPayload& source, DataBytes validityMask)
-{
-    try {
-        return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-            source.m_geometry, source.m_valueType, source.m_componentCount,
-            source.m_values, GetDataBytesSnapshot(validityMask), source.m_scalarRange,
-            source.m_metadata, ImageGrid3DPayload::SnapshotUse{}));
-    }
-    catch (...) {
-        return {};
-    }
-}
-
 FeatureInternal::RoiOperationPort* FeatureInternal::GetRoiOperationPort(
     TrustedDataPort& port)
 {
