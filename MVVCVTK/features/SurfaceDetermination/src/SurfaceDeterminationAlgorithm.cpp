@@ -2110,16 +2110,6 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
             grid, params.initialIsoValue, {}, halo,
             inputParams.seedBlockDepth, maxWorkingBytes, getCancelled, meshPoints,
             meshTriangles, statistics, denseEdgesAvailableBytes, flushPolicy);
-        if (GetSurfaceDiagnosticsEnabled()) {
-            GROUP_AFFINITY threadAffinity{};
-            GetThreadGroupAffinity(GetCurrentThread(), &threadAffinity);
-            std::fprintf(stderr, "POS_DIAG stage=seed count=%zu hash=%016llx\n",
-                         meshPoints.size(), (unsigned long long)HashPointArray(meshPoints));
-            std::fprintf(stderr, "CPU_DIAG stage=seed plannedThreads=%u affinityMask=%llx group=%u\n",
-                         cpuPlan.threadLimit, (unsigned long long)threadAffinity.Mask,
-                         (unsigned)threadAffinity.Group);
-            std::fflush(stderr);
-        }
         result.requiredBytes =
             std::max(result.requiredBytes, statistics.estimatedWorkingBytes + retained);
         result.seedClassificationCacheBytes = std::max(result.seedClassificationCacheBytes,
@@ -2145,6 +2135,17 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                                                                      : SurfaceFailureReason::InvalidGeometry,
                         "Surface seed extraction failed (status=" +
                             std::to_string(static_cast<unsigned>(seedStatus)) + ").");
+        }
+        // 仅在种子成功终态散列，避免取消后对部分点数组输出无状态的 seed 行。
+        if (GetSurfaceDiagnosticsEnabled()) {
+            GROUP_AFFINITY threadAffinity{};
+            GetThreadGroupAffinity(GetCurrentThread(), &threadAffinity);
+            std::fprintf(stderr, "POS_DIAG stage=seed count=%zu hash=%016llx\n",
+                         meshPoints.size(), (unsigned long long)HashPointArray(meshPoints));
+            std::fprintf(stderr, "CPU_DIAG stage=seed plannedThreads=%u affinityMask=%llx group=%u\n",
+                         cpuPlan.threadLimit, (unsigned long long)threadAffinity.Mask,
+                         (unsigned)threadAffinity.Group);
+            std::fflush(stderr);
         }
         if (meshPoints.size() > UINT32_MAX - result.points.size())
             return fail(SurfaceFailureReason::BudgetExceeded, "Surface output exceeds uint32 topology.");
