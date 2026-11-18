@@ -181,11 +181,21 @@ private:
     std::shared_ptr<VisualStateCapture> m_capture;
 };
 
+// 质量拒绝夹具的观测槽：失败时打印收到的合并 flags 与目标质量，便于后续
+// 任意一次复现直接锁定失效项。
+struct QualityRejectProbe final {
+    std::atomic<int> rejectCount{0};
+    std::atomic<int> lastFlags{0};
+    std::atomic<int> rejectedFlags{0};
+    std::atomic<int> lastRequestedQuality{static_cast<int>(VolumeQuality::Auto)};
+    std::atomic<int> rejectedRequestedQuality{static_cast<int>(VolumeQuality::Auto)};
+};
+
 class RejectQualityStrategy final : public VolumeStrategy {
 public:
     explicit RejectQualityStrategy(
-        std::shared_ptr<std::atomic<int>> rejectCount)
-        : m_rejectCount(std::move(rejectCount))
+        std::shared_ptr<QualityRejectProbe> probe)
+        : m_probe(std::move(probe))
     {
     }
 
@@ -193,15 +203,33 @@ public:
         const RenderParams& params,
         const UpdateFlags flags) override
     {
-        if (flags == UpdateFlags::Quality) {
-            if (m_rejectCount) ++(*m_rejectCount);
+        const int rawFlags = static_cast<int>(flags);
+        if (m_probe) {
+            m_probe->lastFlags.store(rawFlags);
+            m_probe->lastRequestedQuality.store(
+                static_cast<int>(params.volumeQuality));
+        }
+        // 产品 tick 会把同一帧的 Quality 与迟到增量位（如自动默认值产生的
+        // WindowLevel）合并下发；只按 flags == Quality 精确相等判断会把合法
+        // 合并批误判为接受。本夹具的意图是拒绝“目标 Ultra”，因此任一含
+        // Quality 且目标为 Ultra 的批都拒绝；初始提交批（UpdateFlags::All）
+        // 的目标质量仍是 Auto，不受影响。AppRuntime 失败路径会把非 Quality
+        // 位重新排队（retryFlags = flags & ~Quality），不会丢 WindowLevel。
+        if ((flags & UpdateFlags::Quality) != UpdateFlags::None
+            && params.volumeQuality == VolumeQuality::Ultra) {
+            if (m_probe) {
+                ++m_probe->rejectCount;
+                m_probe->rejectedFlags.store(rawFlags);
+                m_probe->rejectedRequestedQuality.store(
+                    static_cast<int>(params.volumeQuality));
+            }
             return false;
         }
         return VolumeStrategy::SetVisualState(params, flags);
     }
 
 private:
-    std::shared_ptr<std::atomic<int>> m_rejectCount;
+    std::shared_ptr<QualityRejectProbe> m_probe;
 };
 
 struct QualitySwitchGate final {
@@ -2157,15 +2185,15 @@ void StartQualityRollback(int& failureCount)
 
     auto broadcaster = std::make_shared<SharedStateBroadcaster>();
     auto state = std::make_shared<SharedInteractionState>(broadcaster);
-    auto rejectCount = std::make_shared<std::atomic<int>>(0);
+    auto qualityProbe = std::make_shared<QualityRejectProbe>();
     AppServiceArgs args;
     args.dataManager = dataManager;
     args.interactionState = state;
     args.eventSource = broadcaster;
-    args.strategyCreate = [rejectCount](const VizMode mode)
+    args.strategyCreate = [qualityProbe](const VizMode mode)
         -> std::shared_ptr<AbstractVisualStrategy> {
         return mode == VizMode::Volume
-            ? std::make_shared<RejectQualityStrategy>(rejectCount)
+            ? std::make_shared<RejectQualityStrategy>(qualityProbe)
             : nullptr;
     };
     auto ports = CreateAppPorts(std::move(args));
@@ -2201,13 +2229,46 @@ void StartQualityRollback(int& failureCount)
     const auto restored = ports.app.view->GetViewState();
     const bool isNotRetried =
         ports.interaction.update->SendUpdates();
-    SetExpect(isAccepted
-            && isRejected
-            && isNotRetried
-            && rejectCount->load() == 1
-            && baseline.volumeQuality == VolumeQuality::Auto
-            && restored.volumeQuality == baseline.volumeQuality
-            && renderWindow->GetDesiredUpdateRate() == oldRate,
+    const int rejectCount = qualityProbe->rejectCount.load();
+    const bool isAcceptedValue = isAccepted;
+    const bool isRejectedValue = isRejected;
+    const bool isNotRetriedValue = isNotRetried;
+    const bool isRejectCountExpected = rejectCount == 1;
+    const bool isBaselineAuto =
+        baseline.volumeQuality == VolumeQuality::Auto;
+    const bool isQualityRestored =
+        restored.volumeQuality == baseline.volumeQuality;
+    const bool isRateRestored =
+        renderWindow->GetDesiredUpdateRate() == oldRate;
+    const bool isPassed = isAcceptedValue
+        && isRejectedValue
+        && isNotRetriedValue
+        && isRejectCountExpected
+        && isBaselineAuto
+        && isQualityRestored
+        && isRateRestored;
+    if (!isPassed) {
+        // 失败时逐项打印，任何一次复现都能一行锁定失效项与策略收到的合并位掩码。
+        std::cerr << "[AppTaskTests] rejected Ultra diagnostics"
+            << " isAccepted=" << isAcceptedValue
+            << " isRejected=" << isRejectedValue
+            << " isNotRetried=" << isNotRetriedValue
+            << " rejectCount=" << rejectCount
+            << " baselineQuality=" << static_cast<int>(baseline.volumeQuality)
+            << " restoredQuality=" << static_cast<int>(restored.volumeQuality)
+            << " desiredRate=" << renderWindow->GetDesiredUpdateRate()
+            << " oldRate=" << oldRate
+            << " rejectedFlags=0x" << std::hex
+            << qualityProbe->rejectedFlags.load()
+            << " lastFlags=0x" << qualityProbe->lastFlags.load()
+            << std::dec
+            << " rejectedRequestedQuality="
+            << qualityProbe->rejectedRequestedQuality.load()
+            << " lastRequestedQuality="
+            << qualityProbe->lastRequestedQuality.load()
+            << '\n';
+    }
+    SetExpect(isPassed,
         "rejected Ultra must keep the applied quality and render rate without fallback or retry",
         failureCount);
 }
