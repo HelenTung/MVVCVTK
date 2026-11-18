@@ -32,17 +32,6 @@ constexpr int corners[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
 constexpr int edges[12][2] = {{0, 1}, {1, 2}, {3, 2}, {0, 3}, {4, 5}, {5, 6},
                               {7, 6}, {4, 7}, {0, 4}, {1, 5}, {3, 7}, {2, 6}};
 
-// H1 确定性：同一条体素边可被相邻单元以相反端点顺序访问；插值统一按
-// 字典序较小的端点作为起点，使 fraction/位置与访问方向无关。
-bool IsIndexLess(const Point &lhs, const Point &rhs)
-{
-    for (unsigned axis = 0; axis < 3; ++axis) {
-        if (lhs[axis] < rhs[axis]) return true;
-        if (lhs[axis] > rhs[axis]) return false;
-    }
-    return false;
-}
-
 // 诊断开关：默认关闭，只有显式设置 MVVCVTK_SURFACE_DIAGNOSTICS=1 时才产生额外统计/输出。
 bool GetDiagnosticsEnabled()
 {
@@ -273,7 +262,7 @@ SurfaceSeedStatus BuildSeedMesh(
 {
     const auto started = std::chrono::steady_clock::now();
     const bool diagnostics = GetDiagnosticsEnabled();
-    std::atomic<std::uint64_t> diagCreated{0}, diagReversed{0}, diagDedup{0};
+    std::atomic<std::uint64_t> diagCreated{0}, diagDedup{0};
     if ((!grid.scalarValues && (!grid.values || !grid.readScalar)) ||
         !blockDepth || !points.empty() || !triangles.empty())
         return SurfaceSeedStatus::InvalidInput;
@@ -773,13 +762,7 @@ SurfaceSeedStatus BuildSeedMesh(
                                                  double(zz + corners[a][2])};
                                     Point indexB{double(xx + corners[b][0]), double(yy + corners[b][1]),
                                                  double(zz + corners[b][2])};
-                                    // H1：按端点字典序规范化插值方向，避免共享边的首次访问方向改变末位。
-                                    const bool swapEnds = IsIndexLess(indexB, indexA);
-                                    const Point &indexLo = swapEnds ? indexB : indexA;
-                                    const Point &indexHi = swapEnds ? indexA : indexB;
-                                    const double scalarLo = swapEnds ? scalar[b] : scalar[a];
-                                    const double scalarHi = swapEnds ? scalar[a] : scalar[b];
-                                    double fraction = (iso - scalarLo) / (scalarHi - scalarLo);
+                                    double fraction = (iso - scalar[a]) / (scalar[b] - scalar[a]);
                                     fraction = std::clamp(fraction, 0.0, 1.0);
                                     std::array<std::int64_t, 3> edgeOrigin{};
                                     unsigned axis = 0;
@@ -789,7 +772,7 @@ SurfaceSeedStatus BuildSeedMesh(
                                         if (indexA[d] != indexB[d]) axis = d;
                                     }
                                     if (fraction == 0 || fraction == 1) {
-                                        const auto &corner = fraction == 0 ? indexLo : indexHi;
+                                        const auto &corner = fraction == 0 ? indexA : indexB;
                                         for (unsigned d = 0; d < 3; ++d)
                                             edgeOrigin[d] = static_cast<std::int64_t>(corner[d]);
                                         axis = 3;
@@ -804,13 +787,10 @@ SurfaceSeedStatus BuildSeedMesh(
                                         foundId = found->second;
                                         if (diagnostics) ++diagDedup;
                                     } else {
-                                        if (diagnostics) {
-                                            ++diagCreated;
-                                            if (swapEnds) ++diagReversed;
-                                        }
+                                        if (diagnostics) ++diagCreated;
                                         Point index{};
                                         for (unsigned d = 0; d < 3; ++d)
-                                            index[d] = indexLo[d] + fraction * (indexHi[d] - indexLo[d]);
+                                            index[d] = indexA[d] + fraction * (indexB[d] - indexA[d]);
                                         const auto point = ToModel(grid, index);
                                         if (!std::all_of(point.begin(), point.end(),
                                                          [](double value) { return std::isfinite(value); }))
@@ -1049,14 +1029,8 @@ SurfaceSeedStatus BuildSeedMesh(
                                              double(zz + corners[a][2])};
                                 Point indexB{double(xx + corners[b][0]), double(yy + corners[b][1]),
                                              double(zz + corners[b][2])};
-                                // H1：按端点字典序规范化插值方向；与并行块路径同一规则。
-                                const bool swapEnds = IsIndexLess(indexB, indexA);
-                                const Point &indexLo = swapEnds ? indexB : indexA;
-                                const Point &indexHi = swapEnds ? indexA : indexB;
-                                const double scalarLo = swapEnds ? scalar[b] : scalar[a];
-                                const double scalarHi = swapEnds ? scalar[a] : scalar[b];
                                 double fraction =
-                                    (iso - scalarLo) / (scalarHi - scalarLo);
+                                    (iso - scalar[a]) / (scalar[b] - scalar[a]);
                                 fraction = std::clamp(fraction, 0.0, 1.0);
                                 std::array<std::int64_t, 3> edgeOrigin{};
                                 unsigned axis = 0;
@@ -1068,7 +1042,7 @@ SurfaceSeedStatus BuildSeedMesh(
                                 }
                                 if (fraction == 0 || fraction == 1)
                                 {
-                                    const auto &corner = fraction == 0 ? indexLo : indexHi;
+                                    const auto &corner = fraction == 0 ? indexA : indexB;
                                     for (unsigned d = 0; d < 3; ++d)
                                         edgeOrigin[d] = static_cast<std::int64_t>(corner[d]);
                                     axis = 3;
@@ -1091,15 +1065,12 @@ SurfaceSeedStatus BuildSeedMesh(
                                 if (diagnostics && foundHit) ++diagDedup;
                                 if (!foundHit)
                                 {
-                                    if (diagnostics) {
-                                        ++diagCreated;
-                                        if (swapEnds) ++diagReversed;
-                                    }
+                                    if (diagnostics) ++diagCreated;
                                     if (!meshBudget(points.size() + 1, triangles.size() + 1))
                                         return SurfaceSeedStatus::BudgetExceeded;
                                     Point index{};
                                     for (unsigned d = 0; d < 3; ++d)
-                                        index[d] = indexLo[d] + fraction * (indexHi[d] - indexLo[d]);
+                                        index[d] = indexA[d] + fraction * (indexB[d] - indexA[d]);
                                     const auto point = ToModel(grid, index);
                                     if (!std::all_of(point.begin(), point.end(),
                                                      [](double x) { return std::isfinite(x); }))
@@ -1168,11 +1139,10 @@ SurfaceSeedStatus BuildSeedMesh(
                 ++hashCount;
             }
             std::fprintf(stderr,
-                "SEED_DIAG points=%zu hash=%016llx created=%llu reversed=%llu dedup=%llu "
+                "SEED_DIAG points=%zu hash=%016llx created=%llu dedup=%llu "
                 "denseEdge=%d blockDepth=%u\n",
                 hashCount, (unsigned long long)hash,
                 (unsigned long long)diagCreated.load(),
-                (unsigned long long)diagReversed.load(),
                 (unsigned long long)diagDedup.load(),
                 denseEdges.IsActive() ? 1 : 0, (unsigned)effectiveBlockDepth);
             std::fflush(stderr);
