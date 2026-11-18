@@ -4585,9 +4585,6 @@ void TestWindow::RefreshObjects()
         if(isCurrent){current=revision;opacity=sourceOpacity;currentName=datasetId;}
     }
     const QJsonObject graph{{"nodes",graphNodes},{"sources",sources}};
-    // 草稿状态独立于目录投影；变化时先更新草稿节点，再按需刷新其余节点。
-    if(auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi")))
-        m_objects->SetRoiDraft(roiPage->HasRoiDraft());
     if(graph==m_objectGraph && regions==m_objectRegions && current==m_objectInput && projections==m_objectModules && opacity==m_objectOpacity)return;
     m_objectGraph=graph;m_objectRegions=regions;m_objectInput=current;m_objectModules=projections;m_objectOpacity=opacity;
     const std::function<void(const QJsonArray&,const QString&)> append=[&](const QJsonArray& values,const QString& module) {

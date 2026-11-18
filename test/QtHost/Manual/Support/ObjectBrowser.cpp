@@ -778,11 +778,6 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             }
             menu.addSeparator();
         }
-        if(node["kind"]=="roi-draft"){
-            menu.addAction("保存为 ROI",this,[this,id,sourceId]{SendObjectAction(sourceId,id,"SaveRoiDraft");});
-            menu.addAction("丢弃草稿",this,[this,id,sourceId]{SendObjectAction(sourceId,id,"DiscardRoiDraft");});
-            menu.addSeparator();
-        }
         if(node["kind"]=="roi" && node["actions"].toArray().contains("SetMetadata")){
             const auto metadata=node["patches"].toObject()["SetMetadata"].toObject();
             const auto currentName=metadata["name"].toString();
@@ -928,22 +923,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 if(!merged)AppendToCategory(root,"ROI",GroupNode(group,QJsonArray{leaf}));
             }
         }
-        // ROI 草稿节点：页面有未提交草稿时置于 ROI 分类顶部；保存/丢弃走页面动作。
-        if(m_roiDraft){
-            QJsonObject draft{{"id","roi-draft"},{"title","草稿"},{"kind","roi-draft"},
-                {"status","未保存"},{"actions",QJsonArray{QStringLiteral("SaveRoiDraft"),QStringLiteral("DiscardRoiDraft")}},
-                {"patches",QJsonObject{{"SaveRoiDraft",QJsonObject{}},{"DiscardRoiDraft",QJsonObject{}}}}};
-            auto children=root["children"].toArray();
-            bool placed=false;
-            for(int index=0;index<children.size();++index){
-                auto category=children[index].toObject();
-                if(category["title"]!="ROI")continue;
-                auto categoryChildren=category["children"].toArray();
-                categoryChildren.prepend(draft);
-                category["children"]=categoryChildren;children[index]=category;root["children"]=children;placed=true;break;
-            }
-            if(!placed)AppendToCategory(root,"ROI",draft);
-        }
+        // 用户 I-48 规则：草稿不进入场景树；页面 Save/Cancel 与后端草稿保留。
         // 本地分组：空组可存在；顶层组归其算法分类，嵌套组由 BuildSourceRoots 递归展开。
         for(const auto& local : m_localGroups) {
             if(!local.parentId.isEmpty()) continue;
@@ -1109,18 +1089,19 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(surfaceMesh) surfaceResults.emplace_back(data["order"].toString().toULongLong(),node);
             else AppendToCategory(root,category,node);
         }
-        // “表面测定 → 表面测定结果1..N”：正式结果按发布顺序并列，旧结果仍保留在树中。
+        // “表面测定 → 表面N”：正式结果按发布顺序并列，旧结果仍保留在树中。
         std::stable_sort(surfaceResults.begin(),surfaceResults.end(),
             [](const auto& left,const auto& right){
                 if(left.first!=right.first)return left.first<right.first;
                 return left.second.value("ref").toString()<right.second.value("ref").toString();
             });
-        for(std::size_t index=0;index<surfaceResults.size();++index){
-            auto node=surfaceResults[index].second;
-            // I-04：优先产品序号“表面N”；无序号才回退组内序号。
+        for(const auto& result:surfaceResults){
+            auto node=result.second;
+            // I-04：只使用产品序号“表面N”；缺序号时只显示类型名，不用组内
+            // 序号伪造编号（删除不重排/空号不复用）。
             const auto ordinal=node["surfaceOrdinal"].toInt();
             node["title"]=ordinal>0?QStringLiteral("表面%1").arg(ordinal)
-                :QStringLiteral("表面测定结果%1").arg(index+1);
+                :QStringLiteral("表面网格");
             AppendToCategory(root,"表面测定",node);
         }
         // 分类顺序按原型固定，空分类不显示；数据分类只在存在其他体数据时出现。
@@ -1407,7 +1388,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             if (title == QStringLiteral("表面测定") && !child["order"].toString().isEmpty()) {
                 const auto ordinal=child["surfaceOrdinal"].toInt();
                 child["title"] = ordinal>0?QStringLiteral("表面%1").arg(ordinal)
-                    :QStringLiteral("表面测定结果") + child["order"].toString();
+                    :QStringLiteral("表面网格");
             }
             else if (!child["baseTitle"].toString().isEmpty() && !child["order"].toString().isEmpty())
                 child["title"] = child["baseTitle"].toString() + " " + child["order"].toString();
@@ -1486,12 +1467,6 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
     return roots;
 }
 
-void ObjectBrowser::SetRoiDraft(bool hasDraft)
-{
-    if(m_roiDraft==hasDraft)return;
-    m_roiDraft=hasDraft;
-    Rebuild();
-}
 void ObjectBrowser::AddLocalGroup()
 {
     if(m_lastCurrent.isEmpty() && m_lastRegions.isEmpty() && m_lastModuleNodes.isEmpty()) return;

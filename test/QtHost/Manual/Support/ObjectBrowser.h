@@ -78,8 +78,6 @@ public:
     void SetNodeChecked(const QString& titlePrefix, bool checked,
         const QString& sourceDatasetId = {});
     void AddLocalGroup();
-    // ROI 草稿节点由页面草稿状态驱动；保存/丢弃走页面动作。
-    void SetRoiDraft(bool hasDraft);
     // 测试钩子：删除最近创建的本地空分组；后端分组删除见右键菜单。
     bool DeleteLocalGroup(const QString& title);
     // 测试钩子：按标题删除分组（后端分组会清成员 ROI 的 group 元信息）。
@@ -123,7 +121,6 @@ private:
     // 本地分组只改变当前会话的组织；刷新目录时保留，不伪造 ROI 实体。
     QList<LocalGroupRecord> m_localGroups;
     int m_localGroupSerial = 0;
-    bool m_roiDraft = false;
     // 最近一次目录输入；删除本地分组后按同一输入重建，不重新读取业务数据。
     QJsonObject m_lastGraph;
     QJsonArray m_lastRegions;
