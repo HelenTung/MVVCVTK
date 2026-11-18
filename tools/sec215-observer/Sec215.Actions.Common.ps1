@@ -313,33 +313,52 @@ function New-Sec215ActionGuardInvocationRecord {
     }
 }
 
-# One action attempt for the harness summary. When the engine result file is missing, all
-# send/release counters stay null (unknown); they are never reported as zero.
+# One action attempt for the harness summary. Missing or partial result JSON leaves the
+# affected fields null (unknown); they are never synthesized as zero or false.
 function New-Sec215ActionAttemptRecord {
     param([string]$IntentId, [int]$ExitCode, [string]$ResultPath, $RegisteredTarget, $Result)
+    function Get-RecordField($Object, [string]$Name) {
+        if ($null -eq $Object) { return $null }
+        if ($Object -is [System.Collections.IDictionary]) {
+            if ($Object.Contains($Name)) { return $Object[$Name] }
+            return $null
+        }
+        $property = $Object.PSObject.Properties[$Name]
+        if ($null -ne $property) { return $property.Value }
+        return $null
+    }
     $known = ($null -ne $Result)
+    $success = Get-RecordField $Result 'success'
+    $stopRequired = Get-RecordField $Result 'stopRequired'
+    $inputSent = Get-RecordField $Result 'inputSent'
+    $sendAttemptCount = Get-RecordField $Result 'sendAttemptCount'
+    $sendSuccessCount = Get-RecordField $Result 'sendSuccessCount'
+    $pressedKeys = Get-RecordField $Result 'pressedKeys'
+    $unreleasedKeyCount = Get-RecordField $Result 'unreleasedKeyCount'
+    $pressedMouse = Get-RecordField $Result 'pressedMouse'
+    $unreleasedMouseCount = Get-RecordField $Result 'unreleasedMouseCount'
     return [ordered]@{
         intentId = $IntentId
         exitCode = $ExitCode
         resultPath = $ResultPath
         registeredTarget = $RegisteredTarget
         resultAvailable = $known
-        selectorUsed = if ($known) { [string]$Result.selectorUsed } else { $null }
-        selectorTrace = if ($known) { @($Result.selectorTrace) } else { $null }
-        success = if ($known) { [bool]$Result.success } else { $null }
-        stopRequired = if ($known) { [bool]$Result.stopRequired } else { $null }
-        inputSent = if ($known) { [bool]$Result.inputSent } else { $null }
-        sendAttemptCount = if ($known) { [int]$Result.sendAttemptCount } else { $null }
-        sendSuccessCount = if ($known) { [int]$Result.sendSuccessCount } else { $null }
-        pressedKeys = if ($known) { @($Result.pressedKeys) } else { $null }
-        unreleasedKeyCount = if ($known) { [int]$Result.unreleasedKeyCount } else { $null }
-        pressedMouse = if ($known) { @($Result.pressedMouse) } else { $null }
-        unreleasedMouseCount = if ($known) { [int]$Result.unreleasedMouseCount } else { $null }
-        foregroundAfter = if ($known) { $Result.foregroundAfter } else { $null }
-        focusedAfter = if ($known) { $Result.focusedAfter } else { $null }
-        screenshot = if ($known) { [string]$Result.screenshot } else { $null }
-        screenshotStatus = if ($known) { $Result.screenshotStatus } else { $null }
-        error = if ($known) { [string]$Result.error } else { $null }
+        selectorUsed = if ($known -and $null -ne (Get-RecordField $Result 'selectorUsed')) { [string](Get-RecordField $Result 'selectorUsed') } else { $null }
+        selectorTrace = if ($known -and $null -ne (Get-RecordField $Result 'selectorTrace')) { @(Get-RecordField $Result 'selectorTrace') } else { $null }
+        success = if ($null -ne $success) { [bool]$success } else { $null }
+        stopRequired = if ($null -ne $stopRequired) { [bool]$stopRequired } else { $null }
+        inputSent = if ($null -ne $inputSent) { [bool]$inputSent } else { $null }
+        sendAttemptCount = if ($null -ne $sendAttemptCount) { [int]$sendAttemptCount } else { $null }
+        sendSuccessCount = if ($null -ne $sendSuccessCount) { [int]$sendSuccessCount } else { $null }
+        pressedKeys = if ($null -ne $pressedKeys) { @($pressedKeys) } else { $null }
+        unreleasedKeyCount = if ($null -ne $unreleasedKeyCount) { [int]$unreleasedKeyCount } else { $null }
+        pressedMouse = if ($null -ne $pressedMouse) { @($pressedMouse) } else { $null }
+        unreleasedMouseCount = if ($null -ne $unreleasedMouseCount) { [int]$unreleasedMouseCount } else { $null }
+        foregroundAfter = if ($known) { Get-RecordField $Result 'foregroundAfter' } else { $null }
+        focusedAfter = if ($known) { Get-RecordField $Result 'focusedAfter' } else { $null }
+        screenshot = if ($known -and $null -ne (Get-RecordField $Result 'screenshot')) { [string](Get-RecordField $Result 'screenshot') } else { $null }
+        screenshotStatus = if ($known) { Get-RecordField $Result 'screenshotStatus' } else { $null }
+        error = if ($known -and $null -ne (Get-RecordField $Result 'error')) { [string](Get-RecordField $Result 'error') } else { $null }
     }
 }
 
@@ -653,29 +672,41 @@ function Focus-Sec215ActionWindow {
     if ($null -eq $Window) { return $false }
     $handle = Get-Sec215ActionWindowHandle $Window
     if ($handle -eq [IntPtr]::Zero) { return $false }
-    if ([Sec215ActionNative]::GetForegroundWindow() -eq $handle) {
-        $script:Sec215ActionFocusAttempts.Add([ordered]@{ at = Get-Sec215UtcNow; hwnd = [int64]$handle; attempt = 0; setResult = $null; foreground = $true; result = 'already-foreground' })
-        return $true
-    }
-    # When the calling entry requires owned focus, refuse before any SetForegroundWindowHard
-    # attempt if an external process owns foreground or focus. Same-owner windows (product
-    # dialogs) remain legal and proceed to the normal focus path.
     if ($script:Sec215ActionFocusOwnershipRequired) {
+        # Strict synthetic path: observe only. Verify the registered owner identity and that
+        # this exact owner is already foreground with owned focus. Never call
+        # SetForegroundWindowHard/AttachThreadInput and never retry.
         $expectedPid = [int]$Window.Current.ProcessId
+        $identityReasons = @()
+        $observedStart = ''
+        $observedPath = ''
+        try {
+            $p = Get-Process -Id $expectedPid -ErrorAction Stop
+            $observedStart = $p.StartTime.ToUniversalTime().ToString('o')
+            $observedPath = [string]$p.Path
+        } catch {}
+        $identityReasons = @(Get-Sec215ActionProcessIdentityReasons -ExpectedIdentity $script:Sec215ActionExpectedIdentity -ObservedProcessId $expectedPid -ObservedProcessStartTimeUtc $observedStart -ObservedExecutablePath $observedPath)
         $currentForeground = Get-Sec215ActionForegroundInfo
         $currentFocused = Get-Sec215ActionFocusedElement
-        $foreign = ($expectedPid -gt 0) -and (
-            ([int]$currentForeground.processId -gt 0 -and [int]$currentForeground.processId -ne $expectedPid) -or
-            ($null -ne $currentFocused -and [int]$currentFocused.processId -gt 0 -and [int]$currentFocused.processId -ne $expectedPid))
-        if ($foreign) {
+        $reasons = @(Get-Sec215ActionStrictFocusReasons -Foreground $currentForeground -Focused $currentFocused -ExpectedHwnd ([int64]$handle) -ExpectedPid $expectedPid -IdentityReasons $identityReasons)
+        if ($reasons.Count -gt 0) {
             $script:Sec215ActionFocusAttempts.Add([ordered]@{
                 at = Get-Sec215UtcNow; hwnd = [int64]$handle; attempt = 0; setResult = $null; foreground = $false
-                result = 'ownership-refused'; expectedPid = $expectedPid
-                foregroundPid = [int]$currentForeground.processId
+                result = 'strict-observe-only'; expectedPid = $expectedPid; expectedHwnd = [int64]$handle
+                foregroundHwnd = [int64]$currentForeground.hwnd; foregroundPid = [int]$currentForeground.processId
+                foregroundTitle = [string]$currentForeground.title
                 focusedPid = if ($null -ne $currentFocused) { [int]$currentFocused.processId } else { $null }
+                focusedAutomationId = if ($null -ne $currentFocused) { [string]$currentFocused.automationId } else { $null }
+                reasons = @($reasons)
             })
             return $false
         }
+        $script:Sec215ActionFocusAttempts.Add([ordered]@{ at = Get-Sec215UtcNow; hwnd = [int64]$handle; attempt = 0; setResult = $null; foreground = $true; result = 'already-foreground-verified' })
+        return $true
+    }
+    if ([Sec215ActionNative]::GetForegroundWindow() -eq $handle) {
+        $script:Sec215ActionFocusAttempts.Add([ordered]@{ at = Get-Sec215UtcNow; hwnd = [int64]$handle; attempt = 0; setResult = $null; foreground = $true; result = 'already-foreground' })
+        return $true
     }
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         $setResult = [bool][Sec215ActionNative]::SetForegroundWindowHard($handle)
@@ -1261,7 +1292,7 @@ function Wait-Sec215ActionCondition {
     }
 }
 
-function Get-Sec215ActionScreenshotIdentityReasons {
+function Get-Sec215ActionProcessIdentityReasons {
     param($ExpectedIdentity, [int]$ObservedProcessId = 0, [string]$ObservedProcessStartTimeUtc = '', [string]$ObservedExecutablePath = '')
     $reasons = New-Object System.Collections.Generic.List[string]
     if ($null -eq $ExpectedIdentity) { $reasons.Add('identity-unavailable'); return @($reasons.ToArray()) }
@@ -1269,6 +1300,31 @@ function Get-Sec215ActionScreenshotIdentityReasons {
     if ($ObservedProcessId -le 0) { $reasons.Add('window-process-unavailable'); return @($reasons.ToArray()) }
     if ([int]$ObservedProcessId -ne [int]$ExpectedIdentity.pid) { $reasons.Add('identity-mismatch'); return @($reasons.ToArray()) }
     if ([string]$ObservedProcessStartTimeUtc -ne [string]$ExpectedIdentity.processStartTimeUtc -or [string]$ObservedExecutablePath -ne [string]$ExpectedIdentity.executablePath) { $reasons.Add('identity-changed') }
+    return @($reasons.ToArray())
+}
+
+function Get-Sec215ActionScreenshotIdentityReasons {
+    param($ExpectedIdentity, [int]$ObservedProcessId = 0, [string]$ObservedProcessStartTimeUtc = '', [string]$ObservedExecutablePath = '')
+    return @(Get-Sec215ActionProcessIdentityReasons -ExpectedIdentity $ExpectedIdentity -ObservedProcessId $ObservedProcessId -ObservedProcessStartTimeUtc $ObservedProcessStartTimeUtc -ObservedExecutablePath $ObservedExecutablePath)
+}
+
+function Get-Sec215ActionScreenshotSelectionReasons {
+    param([int64]$RegisteredHwnd = 0, [int64]$ResolvedHwnd = 0)
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($RegisteredHwnd -le 0) { $reasons.Add('screenshot-hwnd-unregistered'); return @($reasons.ToArray()) }
+    if ($ResolvedHwnd -le 0) { $reasons.Add('window-handle-missing'); return @($reasons.ToArray()) }
+    if ($RegisteredHwnd -ne $ResolvedHwnd) { $reasons.Add('screenshot-hwnd-mismatch') }
+    return @($reasons.ToArray())
+}
+
+function Get-Sec215ActionStrictFocusReasons {
+    param($Foreground, $Focused, [int64]$ExpectedHwnd = 0, [int]$ExpectedPid = 0, [string[]]$IdentityReasons = @())
+    $reasons = New-Object System.Collections.Generic.List[string]
+    foreach ($reason in @($IdentityReasons)) { if ($reason) { $reasons.Add([string]$reason) } }
+    if ($ExpectedHwnd -le 0) { $reasons.Add('expected-hwnd-missing') }
+    if ([int64]$Foreground.hwnd -ne $ExpectedHwnd) { $reasons.Add('foreground hwnd ' + $Foreground.hwnd + ' != owner ' + $ExpectedHwnd) }
+    if ([int]$Foreground.processId -ne $ExpectedPid) { $reasons.Add('foreground pid ' + $Foreground.processId + ' != owner pid ' + $ExpectedPid) }
+    if ($null -ne $Focused -and [int]$Focused.processId -gt 0 -and [int]$Focused.processId -ne $ExpectedPid) { $reasons.Add('focused pid ' + [int]$Focused.processId + ' != owner pid ' + $ExpectedPid) }
     return @($reasons.ToArray())
 }
 

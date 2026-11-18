@@ -9,7 +9,8 @@ param(
     [string]$ScreenshotDir = '',
     [int]$ActionTimeoutMs = 0,
     [switch]$DryRun,
-    [switch]$RequireOwnedFocus
+    [switch]$RequireOwnedFocus,
+    [int64]$ScreenshotHwnd = 0
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Sec215.Common.ps1')
@@ -111,6 +112,7 @@ $stopRequired = $false
 $errorText = $null
 $screenshotPath = $null
 $screenshotStatus = $null
+$strictObserve = [bool]$RequireOwnedFocus
 $readback = [ordered]@{}
 $context = @{ MenuOpened = $false; MenuItems = @(); MenuUnverified = $false }
 $beforeValues = @{}
@@ -147,16 +149,23 @@ try {
         $success = $true
         $readback.dryRun = 'resolved'
     } else {
-        # The explicit activation action may claim the target once. Every later action must
-        # stop before any Focus attempt when foreground/focus already belongs to another
-        # process; otherwise a focus retry could mask preemption.
-        if ([string]$action.operation -ne 'activate') {
-            $null = Assert-Sec215ActionInputGuard -Window $window -Stage 'action.pre-focus'
+        # Strict synthetic path for ordinary actions observes only: no Focus/retry happens
+        # before selector resolution. Each branch verifies the resolved owner is already the
+        # registered foreground window via Focus-Sec215ActionWindow in observe-only mode.
+        if (-not $strictObserve) {
+            $windowFocus = Focus-Sec215ActionWindow $window
+            $readback.windowFocus = [bool]$windowFocus
+            if (-not $windowFocus) { throw 'focus failed before action' }
+            $null = Assert-Sec215ActionInputGuard -Window $window -Stage 'action.initial'
+        } else {
+            $readback.windowFocus = 'strict-observe-only'
+            # Dialog-scope actions defer the owner check until the dialog element is resolved;
+            # every other ordinary action verifies the initially resolved owner right here.
+            $strictScope = if ($null -ne $action.target) { [string]$action.target.scope } else { '' }
+            if ($strictScope -ne 'dialog') {
+                if (-not (Focus-Sec215ActionWindow $window)) { throw 'focus failed before action' }
+            }
         }
-        $windowFocus = Focus-Sec215ActionWindow $window
-        $readback.windowFocus = [bool]$windowFocus
-        if (-not $windowFocus) { throw 'focus failed before action' }
-        $null = Assert-Sec215ActionInputGuard -Window $window -Stage 'action.initial'
         switch ([string]$action.operation) {
             'activate' {
                 $ok = Focus-Sec215ActionWindow $window
@@ -384,8 +393,26 @@ if (([bool]$action.capture -or -not $success) -and -not [string]::IsNullOrWhiteS
     try {
         $windowHandle = Get-Sec215ActionWindowHandle $window
         $screenshotPath = Join-Path $ScreenshotDir ($IntentId + '.png')
-        $screenshotStatus = Save-Sec215ActionScreenshot -Handle $windowHandle -Path $screenshotPath -ExpectedIdentity $script:Sec215ActionExpectedIdentity
-        if ($screenshotStatus.ok -eq $true) { $screenshotPath = [string]$screenshotStatus.path } else { $screenshotPath = $null }
+        $selectionReasons = @()
+        if ($ScreenshotHwnd -gt 0) {
+            $selectionReasons = @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd $ScreenshotHwnd -ResolvedHwnd ([int64]$windowHandle))
+        } elseif ($strictObserve) {
+            # Strict synthetic captures require the test entry's registered HWND; never fall
+            # back silently to an engine-resolved window.
+            $selectionReasons = @('screenshot-hwnd-unregistered')
+        }
+        if ($selectionReasons.Count -gt 0) {
+            $screenshotPath = $null
+            $screenshotStatus = [ordered]@{
+                schemaVersion = 1; ok = $false; reason = ($selectionReasons -join '; '); path = $null
+                handle = [int64]$ScreenshotHwnd; processId = 0
+                expectedProcessId = if ($null -ne $script:Sec215ActionExpectedIdentity) { [int]$script:Sec215ActionExpectedIdentity.pid } else { 0 }
+                identityOk = $false; identityCheckedAfterCapture = $false; bytes = 0; width = 0; height = 0; capturedBy = ''
+            }
+        } else {
+            $screenshotStatus = Save-Sec215ActionScreenshot -Handle $windowHandle -Path $screenshotPath -ExpectedIdentity $script:Sec215ActionExpectedIdentity
+            if ($screenshotStatus.ok -eq $true) { $screenshotPath = [string]$screenshotStatus.path } else { $screenshotPath = $null }
+        }
     } catch {
         # A screenshot failure must never truncate the official result; it is recorded as
         # explicitly not captured with a reason.

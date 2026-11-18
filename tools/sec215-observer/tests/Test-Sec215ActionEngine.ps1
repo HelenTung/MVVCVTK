@@ -39,6 +39,8 @@ function Get-ProcessIdentityRecord([int]$ProcessId) {
 $targetRegistration = $null
 $guardInvocation = $null
 $roundStop = $null
+$targetReadyValid = $false
+$targetIdentityStable = $false
 $actionResults = New-Object System.Collections.Generic.List[object]
 
 if (Test-Path -LiteralPath $EvidenceDir) {
@@ -76,14 +78,18 @@ try {
         title = $title
         identity = Get-ProcessIdentityRecord $windowPid
     }
+    $targetReadyValid = ([int64]$ready.hwnd -gt 0 -and $windowPid -gt 0 -and $null -ne $targetRegistration.identity -and -not [string]::IsNullOrWhiteSpace([string]$targetRegistration.identity.processStartTimeUtc) -and -not [string]::IsNullOrWhiteSpace([string]$targetRegistration.identity.executablePath))
+    Add-Check 'target_registration_valid' $targetReadyValid ('pid=' + $windowPid + ' hwnd=' + [int64]$ready.hwnd + ' identity=' + ($null -ne $targetRegistration.identity))
 
-    function Invoke-EngineAction([string]$IntentId, [string]$RoundPath = $round, [switch]$DryRun, [int]$TargetPid = 0, [string]$TargetTitle = '') {
+    function Invoke-EngineAction([string]$IntentId, [string]$RoundPath = $round, [switch]$DryRun, [int]$TargetPid = 0, [string]$TargetTitle = '', [int64]$ScreenshotHwnd = 0) {
         if ($TargetPid -le 0) { $TargetPid = $windowPid }
         if ([string]::IsNullOrEmpty($TargetTitle)) { $TargetTitle = $title }
+        if ($ScreenshotHwnd -le 0 -and $null -ne $targetRegistration) { $ScreenshotHwnd = [int64]$targetRegistration.hwnd }
         $resultPath = Join-Path $resultsDir ($IntentId + $(if ($DryRun) { '.dryrun' } else { '' }) + '.' + $TargetPid + '.json')
         $args = @('-NoProfile', '-File', $engine, '-RoundPath', $RoundPath, '-IntentId', $IntentId,
             '-CatalogPath', $catalog, '-QtPid', [string]$TargetPid, '-QtProcessName', 'pwsh.exe',
-            '-QtWindowTitleContains', $TargetTitle, '-ResultPath', $resultPath, '-ScreenshotDir', $shots)
+            '-QtWindowTitleContains', $TargetTitle, '-ResultPath', $resultPath, '-ScreenshotDir', $shots,
+            '-ScreenshotHwnd', [string]$ScreenshotHwnd)
         if ($DryRun) { $args += '-DryRun' }
         if ($IntentId -ne 'I0001_ACTIVATE') { $args += '-RequireOwnedFocus' }
         $process = Start-Process -FilePath $pwsh -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
@@ -149,15 +155,17 @@ try {
     Add-Check 'input_guard_negative' ($guardInvocation.exitCode -eq 0 -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $guardZeroSend -and $hasKeys -and $hasText -and $hasClick) ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' zeroSend=' + $guardZeroSend + ' keys=' + $hasKeys + ' text=' + $hasText + ' click=' + $hasClick)
 
     if ($blockedPid -gt 0) {
-        $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle
+        $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
         $blockedActivateOk = ($blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendAttemptCount -eq 0 -and [int]$blockedActivate.result.sendSuccessCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
         Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' attempts=' + [string]$blockedActivate.result.sendAttemptCount + ' successes=' + [string]$blockedActivate.result.sendSuccessCount + ' error=' + [string]$blockedActivate.result.error } else { 'no result' })
-        $blockedOrdinary = Invoke-EngineAction 'I0002_OPEN_IMPORT' -TargetPid $blockedPid -TargetTitle $blockedTitle
-        $blockedOrdinaryOk = ($blockedOrdinary.exitCode -eq 2 -and $null -ne $blockedOrdinary.result -and $blockedOrdinary.result.success -eq $false -and $blockedOrdinary.result.stopRequired -eq $true -and $blockedOrdinary.result.inputSent -eq $false -and [int]$blockedOrdinary.result.sendAttemptCount -eq 0 -and [int]$blockedOrdinary.result.sendSuccessCount -eq 0 -and [string]$blockedOrdinary.result.error -match 'input guard failed \(action\.pre-focus')
-        Add-Check 'action_denied_fails_closed' $blockedOrdinaryOk $(if ($blockedOrdinary.result) { 'exit=' + $blockedOrdinary.exitCode + ' attempts=' + [string]$blockedOrdinary.result.sendAttemptCount + ' successes=' + [string]$blockedOrdinary.result.sendSuccessCount + ' error=' + [string]$blockedOrdinary.result.error } else { 'no result' })
-        $activateFocus = if ($blockedActivate.result) { @($blockedActivate.result.focusEvidence) } else { @() }
+        $blockedOrdinary = Invoke-EngineAction 'I0002_OPEN_IMPORT' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
         $ordinaryFocus = if ($blockedOrdinary.result) { @($blockedOrdinary.result.focusEvidence) } else { @() }
-        Add-Check 'focus_attempts_recorded' (@($activateFocus).Count -ge 2 -and @($activateFocus | Where-Object { $_.foreground -eq $false }).Count -ge 2 -and @($ordinaryFocus).Count -eq 0) ('activateAttempts=' + @($activateFocus).Count + ' invokeAttempts=' + @($ordinaryFocus).Count)
+        $strictRefusals = @($ordinaryFocus | Where-Object { $_.result -eq 'strict-observe-only' -and @($_.reasons).Count -gt 0 -and $null -eq $_.setResult })
+        $hardFocusAttempts = @($ordinaryFocus | Where-Object { $null -ne $_.setResult -or $_.result -eq 'not-foreground' })
+        $blockedOrdinaryOk = ($blockedOrdinary.exitCode -eq 2 -and $null -ne $blockedOrdinary.result -and $blockedOrdinary.result.success -eq $false -and $blockedOrdinary.result.stopRequired -eq $true -and $blockedOrdinary.result.inputSent -eq $false -and [int]$blockedOrdinary.result.sendAttemptCount -eq 0 -and [int]$blockedOrdinary.result.sendSuccessCount -eq 0 -and [string]$blockedOrdinary.result.error -match 'focus failed before action' -and $strictRefusals.Count -ge 1 -and $hardFocusAttempts.Count -eq 0)
+        Add-Check 'action_denied_fails_closed' $blockedOrdinaryOk $(if ($blockedOrdinary.result) { 'exit=' + $blockedOrdinary.exitCode + ' attempts=' + [string]$blockedOrdinary.result.sendAttemptCount + ' successes=' + [string]$blockedOrdinary.result.sendSuccessCount + ' strictRefusals=' + $strictRefusals.Count + ' hardFocus=' + $hardFocusAttempts.Count + ' error=' + [string]$blockedOrdinary.result.error } else { 'no result' })
+        $activateFocus = if ($blockedActivate.result) { @($blockedActivate.result.focusEvidence) } else { @() }
+        Add-Check 'focus_attempts_recorded' (@($activateFocus).Count -ge 2 -and @($activateFocus | Where-Object { $_.foreground -eq $false }).Count -ge 2 -and $strictRefusals.Count -ge 1 -and $hardFocusAttempts.Count -eq 0) ('activateAttempts=' + @($activateFocus).Count + ' strictRefusals=' + $strictRefusals.Count + ' hardFocus=' + $hardFocusAttempts.Count)
     } else {
         Add-Check 'activate_denied_fails_closed' $false 'no no-activate window'
         Add-Check 'action_denied_fails_closed' $false 'no no-activate window'
@@ -208,11 +216,46 @@ try {
     $invalid = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $engine, '-RoundPath', $round, '-IntentId', 'I9999_NOT_IN_CATALOG', '-CatalogPath', $catalog, '-QtPid', [string]$windowPid, '-ResultPath', (Join-Path $resultsDir 'invalid.json')) -Wait -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $EvidenceDir 'invalid.stderr.log')
     Add-Check 'invalid_intent_rejected' ($invalid.ExitCode -ne 0) ('exit=' + $invalid.ExitCode)
 
+    $targetIdentityNow = if ($windowPid -gt 0) { Get-ProcessIdentityRecord $windowPid } else { $null }
+    $targetIdentityStable = ($targetReadyValid -and $null -ne $targetIdentityNow -and [string]$targetIdentityNow.processStartTimeUtc -eq [string]$targetRegistration.identity.processStartTimeUtc -and [string]$targetIdentityNow.executablePath -eq [string]$targetRegistration.identity.executablePath)
+    if (-not $targetIdentityStable -and $null -eq $roundStop) {
+        $roundStop = [ordered]@{
+            intentId = 'target'; exitCode = 4; resultAvailable = $false; stopRequired = $true
+            error = 'target registration invalid or identity changed'
+            inputSent = $null; sendAttemptCount = $null; sendSuccessCount = $null
+            unreleasedKeyCount = $null; unreleasedMouseCount = $null; inputEvidence = $null
+        }
+    }
+    $guardEvidenceComplete = ($targetReadyValid -and $targetIdentityStable -and $guardInvocation.exitCode -eq 0 -and $guardInvocation.result.parsed -eq $true -and $guardInvocation.result.exists -eq $true -and $guardInvocation.stdout.exists -eq $true -and $guardInvocation.stderr.exists -eq $true)
+    if (-not $guardEvidenceComplete -and $null -eq $roundStop) {
+        $roundStop = [ordered]@{
+            intentId = 'guard-negative'; exitCode = $guardInvocation.exitCode
+            resultAvailable = [bool]$guardInvocation.result.parsed; stopRequired = $true; error = 'guard evidence incomplete'
+            inputSent = $null; sendAttemptCount = $null; sendSuccessCount = $null
+            unreleasedKeyCount = $null; unreleasedMouseCount = $null; inputEvidence = $null
+        }
+    }
     $intents = @(Get-Content -LiteralPath (Join-Path $root 'caller-intents.txt') -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($guardEvidenceComplete) {
     foreach ($intent in $intents) {
         $run = Invoke-EngineAction $intent
         $actionRecord = New-Sec215ActionAttemptRecord -IntentId $intent -ExitCode $run.exitCode -ResultPath $run.resultPath -RegisteredTarget $targetRegistration -Result $run.result
         $actionResults.Add($actionRecord)
+        $missingEvidence = @(@('sendAttemptCount', 'sendSuccessCount', 'unreleasedKeyCount', 'unreleasedMouseCount') | Where-Object { $null -eq $actionRecord[$_] })
+        if ($missingEvidence.Count -gt 0) {
+            if ($null -eq $roundStop) {
+                $roundStop = [ordered]@{
+                    intentId = $intent; exitCode = [int]$run.exitCode
+                    resultAvailable = [bool]$actionRecord.resultAvailable; stopRequired = $actionRecord.stopRequired
+                    error = 'incomplete action evidence: ' + ($missingEvidence -join ',')
+                    inputSent = $actionRecord.inputSent; sendAttemptCount = $actionRecord.sendAttemptCount
+                    sendSuccessCount = $actionRecord.sendSuccessCount; unreleasedKeyCount = $actionRecord.unreleasedKeyCount
+                    unreleasedMouseCount = $actionRecord.unreleasedMouseCount
+                    inputEvidence = if ($run.result) { @($run.result.inputEvidence) } else { $null }
+                }
+            }
+            break
+        }
         $ok = ($run.exitCode -eq 0 -and $null -ne $run.result -and $run.result.success -eq $true)
         Add-Check ('action.' + $intent) $ok $(if ($run.result) { 'mode=' + [string]$run.result.operation + ' selector=' + [string]$run.result.selectorUsed + ' sendAttempts=' + [string]$run.result.sendAttemptCount + ' sendSuccess=' + [string]$run.result.sendSuccessCount + ' foreground=' + [string]$run.result.foregroundAfter.processId + ' focused=' + [string]$run.result.focusedAfter.processId + ' error=' + [string]$run.result.error } else { 'no result exit=' + $run.exitCode })
         if (-not $ok) {
@@ -232,16 +275,21 @@ try {
             break
         }
     }
+    }
 
     try {
         $shotIntents = @('I0002_OPEN_IMPORT', 'I0003_CHOOSE_FILE', 'I0004_TYPE_RAW_PATH', 'I0005_CONFIRM_RAW_FILE', 'I0020_IMPORT_04_RAW', 'I0022_GENERATE_FORMAL1', 'I0024_FIND_KEEP_FORMAL1_MENU', 'I0026_EXPAND_SURFACE_PAGE_ACTIONS', 'I0027_GENERATE_FORMAL2_SAME_AUTO')
-        foreach ($intent in $shotIntents) {
-            $entry = @($actionResults | Where-Object { $_.intentId -eq $intent })[0]
-            if ($null -eq $entry) { Add-Check ('screenshot.' + $intent) $false 'no result'; continue }
-            $path = [string]$entry.screenshot
-            $shotStatus = $entry.screenshotStatus
-            $shotOk = ($path -and (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 0) -and $null -ne $shotStatus -and $shotStatus.ok -eq $true -and $shotStatus.identityOk -eq $true -and [int]$shotStatus.processId -eq [int]$windowPid)
-            Add-Check ('screenshot.' + $intent) $shotOk $(if ($path) { $path + ' status=' + [string]$shotStatus.reason + ' capturedBy=' + [string]$shotStatus.capturedBy } else { 'missing: ' + [string]$shotStatus.reason })
+        if ($targetReadyValid -and $targetIdentityStable) {
+            foreach ($intent in $shotIntents) {
+                $entry = @($actionResults | Where-Object { $_.intentId -eq $intent })[0]
+                if ($null -eq $entry) { Add-Check ('screenshot.' + $intent) $false 'no result'; continue }
+                $path = [string]$entry.screenshot
+                $shotStatus = $entry.screenshotStatus
+                $shotOk = ($path -and (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 0) -and $null -ne $shotStatus -and $shotStatus.ok -eq $true -and $shotStatus.identityOk -eq $true -and $shotStatus.identityCheckedAfterCapture -eq $true -and [int]$shotStatus.processId -eq [int]$windowPid -and [int64]$shotStatus.handle -eq [int64]$entry.registeredTarget.hwnd)
+                Add-Check ('screenshot.' + $intent) $shotOk $(if ($path) { $path + ' status=' + [string]$shotStatus.reason + ' capturedBy=' + [string]$shotStatus.capturedBy } else { 'missing: ' + [string]$shotStatus.reason })
+            }
+        } else {
+            foreach ($intent in $shotIntents) { Add-Check ('screenshot.' + $intent) $false 'target registration invalid or identity changed' }
         }
 
         try {
