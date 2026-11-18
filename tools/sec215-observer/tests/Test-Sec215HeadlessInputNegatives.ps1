@@ -60,8 +60,55 @@ $failedEvidence = @($evidence | Where-Object { $_.ok -eq $false })
 $hasKeyStage = @($failedEvidence | Where-Object { [string]$_.stage -like 'headless.keys*' }).Count -gt 0
 $hasTextStage = @($failedEvidence | Where-Object { [string]$_.stage -like 'headless.text*' }).Count -gt 0
 $hasClickStage = @($failedEvidence | Where-Object { [string]$_.stage -like 'headless.click-point*' }).Count -gt 0
+
+# Pure in-memory guard snapshots: foreground correct but a foreign focused element must be
+# rejected before any send; a target-owned focus passes.
+$focusCases = @(
+    [ordered]@{ name = 'foreign_focus'; foreground = [ordered]@{ hwnd = 100; processId = 200; title = 'target' }; focused = [ordered]@{ automationId = 'foreign'; processId = 32116 }; expectedHwnd = [int64]100; expectedPid = 200; expectedProcessId = 0; expectRejected = $true; expectReason = 'focused pid 32116 != expected 200' },
+    [ordered]@{ name = 'target_focus'; foreground = [ordered]@{ hwnd = 100; processId = 200; title = 'target' }; focused = [ordered]@{ automationId = 'openVolume'; processId = 200 }; expectedHwnd = [int64]100; expectedPid = 200; expectedProcessId = 0; expectRejected = $false; expectReason = '' },
+    [ordered]@{ name = 'foreign_foreground'; foreground = [ordered]@{ hwnd = 555; processId = 32116; title = 'foreign' }; focused = [ordered]@{ automationId = 'openVolume'; processId = 200 }; expectedHwnd = [int64]100; expectedPid = 200; expectedProcessId = 0; expectRejected = $true; expectReason = 'foreground hwnd 555 != expected 100' },
+    [ordered]@{ name = 'no_target'; foreground = [ordered]@{ hwnd = 100; processId = 200; title = 'target' }; focused = $null; expectedHwnd = [int64]0; expectedPid = 0; expectedProcessId = 0; expectRejected = $true; expectReason = 'no expected window/process' }
+)
+$focusResults = @()
+foreach ($case in $focusCases) {
+    $caseReasons = @(Get-Sec215ActionFocusGuardReasons -Foreground $case.foreground -Focused $case.focused -ExpectedWindowHwnd $case.expectedHwnd -ExpectedWindowPid $case.expectedPid -ExpectedProcessId $case.expectedProcessId)
+    $rejected = ($caseReasons.Count -gt 0)
+    $focusResults += [ordered]@{
+        name = [string]$case.name; rejected = $rejected; expectRejected = [bool]$case.expectRejected
+        reasonMatched = ($case.expectReason -eq '' -or @($caseReasons) -contains [string]$case.expectReason)
+        reasons = @($caseReasons)
+    }
+}
+$focusOk = (@($focusResults | Where-Object { $_.rejected -ne $_.expectRejected -or -not $_.reasonMatched }).Count -eq 0)
+
+# Guard child evidence: exit code, redirected stdout/stderr and missing-result are traceable.
+$guardStdoutPath = Join-Path $EvidenceDir 'fake-guard.stdout.log'
+$guardStderrPath = Join-Path $EvidenceDir 'fake-guard.stderr.log'
+[IO.File]::WriteAllText($guardStdoutPath, "fake guard stdout`n", [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($guardStderrPath, "fake guard stderr`n", [Text.UTF8Encoding]::new($false))
+$guardInvocation = New-Sec215ActionGuardInvocationRecord -ExitCode 17 -StdoutPath $guardStdoutPath -StderrPath $guardStderrPath -ResultPath (Join-Path $EvidenceDir 'fake-guard.json') -Result ([ordered]@{ pass = $true })
+$missingInvocation = New-Sec215ActionGuardInvocationRecord -ExitCode 3 -StdoutPath (Join-Path $EvidenceDir 'absent.stdout.log') -StderrPath (Join-Path $EvidenceDir 'absent.stderr.log') -ResultPath (Join-Path $EvidenceDir 'absent.json') -Result $null
+$guardEvidenceOk = ($guardInvocation.exitCode -eq 17 -and $guardInvocation.stdout.exists -eq $true -and $guardInvocation.stderr.exists -eq $true -and [int]$guardInvocation.stdout.bytes -gt 0 -and [int]$guardInvocation.stderr.bytes -gt 0 -and $guardInvocation.result.parsed -eq $true -and $guardInvocation.missingResult -eq $false -and $missingInvocation.exitCode -eq 3 -and $missingInvocation.result.exists -eq $false -and $missingInvocation.missingResult -eq $true -and $missingInvocation.stdout.exists -eq $false)
+
+# Screenshot target rules: registered identity must hold before and after capture; no desktop
+# fallback path. Zero-handle call returns a status without touching a desktop.
+$commonText = Get-Content -LiteralPath (Join-Path $root 'Sec215.Actions.Common.ps1') -Raw -Encoding UTF8
+$fakeIdentity = [ordered]@{ pid = 200; processStartTimeUtc = '2026-11-18T00:00:00.0000000Z'; executablePath = 'C:\fake\pwsh.exe' }
+$shotZero = Save-Sec215ActionScreenshot -Handle ([IntPtr]::Zero) -Path (Join-Path $EvidenceDir 'fake-shot.png') -ExpectedIdentity $null
+$shotReasonsNoIdentity = @(Get-Sec215ActionScreenshotIdentityReasons -ExpectedIdentity $null -ObservedProcessId 2)
+$shotReasonsMismatch = @(Get-Sec215ActionScreenshotIdentityReasons -ExpectedIdentity $fakeIdentity -ObservedProcessId 32116 -ObservedProcessStartTimeUtc $fakeIdentity.processStartTimeUtc -ObservedExecutablePath $fakeIdentity.executablePath)
+$shotReasonsMatch = @(Get-Sec215ActionScreenshotIdentityReasons -ExpectedIdentity $fakeIdentity -ObservedProcessId 200 -ObservedProcessStartTimeUtc $fakeIdentity.processStartTimeUtc -ObservedExecutablePath $fakeIdentity.executablePath)
+$shotReasonsAfter = @(Get-Sec215ActionScreenshotIdentityReasons -ExpectedIdentity $fakeIdentity -ObservedProcessId 200 -ObservedProcessStartTimeUtc '2026-11-18T00:00:01.0000000Z' -ObservedExecutablePath $fakeIdentity.executablePath)
+$shotOk = ($shotZero.ok -eq $false -and $shotZero.reason -eq 'window-handle-missing' -and -not (Test-Path -LiteralPath $shotZero.path) -and $shotReasonsNoIdentity -contains 'identity-unavailable' -and $shotReasonsMismatch -contains 'identity-mismatch' -and $shotReasonsMatch.Count -eq 0 -and $shotReasonsAfter -contains 'identity-changed' -and -not ($commonText -match 'CopyFromScreen') -and $commonText -match 'printwindow-failed' -and $commonText -match 'identity-changed-after-capture')
+
+# Missing engine result keeps send/release counters null (unknown), never zero.
+$fakeTarget = [ordered]@{ hwnd = 100; pid = 200; title = 'target'; identity = $fakeIdentity }
+$missingAttempt = New-Sec215ActionAttemptRecord -IntentId 'I0002_OPEN_IMPORT' -ExitCode 3 -ResultPath (Join-Path $EvidenceDir 'missing-result.json') -RegisteredTarget $fakeTarget -Result $null
+$knownAttempt = New-Sec215ActionAttemptRecord -IntentId 'I0002_OPEN_IMPORT' -ExitCode 0 -ResultPath (Join-Path $EvidenceDir 'known-result.json') -RegisteredTarget $fakeTarget -Result ([ordered]@{ success = $true; stopRequired = $false; inputSent = $true; sendAttemptCount = 3; sendSuccessCount = 3; pressedKeys = @(); unreleasedKeyCount = 0; pressedMouse = @(); unreleasedMouseCount = 0; selectorUsed = 'automationId:openVolume'; selectorTrace = @('selector=automationId:openVolume'); foregroundAfter = $null; focusedAfter = $null; screenshot = 'x.png'; screenshotStatus = $null; error = $null })
+$attemptOk = ($missingAttempt.resultAvailable -eq $false -and $null -eq $missingAttempt.sendAttemptCount -and $null -eq $missingAttempt.sendSuccessCount -and $null -eq $missingAttempt.unreleasedKeyCount -and $null -eq $missingAttempt.unreleasedMouseCount -and $null -eq $missingAttempt.inputSent -and $knownAttempt.resultAvailable -eq $true -and $knownAttempt.sendAttemptCount -eq 3 -and $knownAttempt.sendSuccessCount -eq 3 -and $knownAttempt.unreleasedKeyCount -eq 0 -and $knownAttempt.unreleasedMouseCount -eq 0)
 $pass = ($results.Count -eq 4 -and $allThrew -and $allZeroSend -and $allZeroPressed -and
-    $missingFields.Count -eq 0 -and $hasKeyStage -and $hasTextStage -and $hasClickStage)
+    $missingFields.Count -eq 0 -and $hasKeyStage -and $hasTextStage -and $hasClickStage -and
+    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk)
 $out = [ordered]@{
     schemaVersion = 1
     at = [DateTime]::UtcNow.ToString('o')
@@ -70,6 +117,15 @@ $out = [ordered]@{
     missingFields = @($missingFields)
     results = @($results.ToArray())
     evidence = $evidence
+    guardFocusCases = @($focusResults)
+    guardInvocation = $guardInvocation
+    guardMissingInvocation = $missingInvocation
+    screenshotRules = [ordered]@{
+        zeroHandle = $shotZero; noIdentity = @($shotReasonsNoIdentity); mismatch = @($shotReasonsMismatch); match = @($shotReasonsMatch); afterCaptureChanged = @($shotReasonsAfter)
+        noCopyFromScreen = (-not ($commonText -match 'CopyFromScreen')); printWindowFailurePath = ($commonText -match 'printwindow-failed'); afterCaptureRecheck = ($commonText -match 'identity-changed-after-capture')
+    }
+    attemptRecords = [ordered]@{ missing = $missingAttempt; known = $knownAttempt }
+    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
     sendSuccessCount = Get-Sec215ActionSendSuccessCount
     pressedKeys = @(Get-Sec215ActionPressedKeys)

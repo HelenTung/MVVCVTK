@@ -53,6 +53,14 @@ Add-Check 'negative.public_entry' ($stub -match 'Send-Sec215ActionKeySequence' -
 $headlessPath = Join-Path $PSScriptRoot 'Test-Sec215HeadlessInputNegatives.ps1'
 $headless = if (Test-Path -LiteralPath $headlessPath) { Get-Content -LiteralPath $headlessPath -Raw -Encoding UTF8 } else { '' }
 Add-Check 'negative.headless_public_entry' ($headless -match 'Send-Sec215ActionKeySequence' -and $headless -match 'Send-Sec215ActionText' -and $headless -match 'sendAttemptCount' -and $headless -match 'sendSuccessCount' -and $headless -match 'pressedMouse' -and $headless -match 'unreleasedMouseCount') ''
+$actionTestPath = Join-Path $PSScriptRoot 'Test-Sec215ActionEngine.ps1'
+$actionTestText = Get-Content -LiteralPath $actionTestPath -Raw -Encoding UTF8
+Add-Check 'action.guard_child_evidence' ($actionTestText -match 'guard\.stdout\.log' -and $actionTestText -match 'guard\.stderr\.log' -and $actionTestText -match 'New-Sec215ActionGuardInvocationRecord' -and $actionTestText -match 'guardInvocation' -and $actionTestText -match 'missingResult') ''
+Add-Check 'action.target_registration' ($actionTestText -match 'targetRegistration' -and $actionTestText -match 'processStartTimeUtc' -and $actionTestText -match 'executablePath' -and $actionTestText -match 'screenshotStatus' -and $actionTestText -match 'roundStop') ''
+Add-Check 'action.guard_foreign_focus' ($common -match 'function Get-Sec215ActionFocusGuardReasons' -and $common -match 'focused pid .* != expected' -and $headless -match 'foreign_focus' -and $headless -match 'Get-Sec215ActionFocusGuardReasons') ''
+Add-Check 'action.prefocus_guard_order' ($engine -match "Stage 'action.pre-focus'" -and $engine -match "action\.operation -ne 'activate'" -and $engine.IndexOf("Stage 'action.pre-focus'") -lt $engine.IndexOf('$windowFocus = Focus-Sec215ActionWindow $window')) ''
+Add-Check 'action.missing_result_unknown' ($common -match 'function New-Sec215ActionAttemptRecord' -and $headless -match 'missingAttempt' -and $headless -match 'New-Sec215ActionAttemptRecord') ''
+Add-Check 'action.screenshot_target_only' (-not ($common -match 'CopyFromScreen') -and $common -match 'printwindow-failed' -and $common -match 'function Get-Sec215ActionScreenshotIdentityReasons' -and $common -match 'identity-changed-after-capture' -and $common -match 'identityCheckedAfterCapture' -and $headless -match 'noCopyFromScreen') ''
 Add-Check 'helper.no_focus_timer' (-not ($helper -match 'focusTimer')) ''
 Add-Check 'helper.topmost_opt_in' ($helper -match '\[switch\]\$TopMost' -and $helper -match 'if \(\$TopMost\) \{ \$form\.TopMost = \$true \}') ''
 Add-Check 'helper.child_refusal' ($helper -match 'Sec215ActivationProbe' -and $helper -match 'activationRefused' -and $helper -match '\$child\.TopLevel = \$false') ''

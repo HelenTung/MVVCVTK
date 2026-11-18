@@ -285,6 +285,59 @@ function Get-Sec215ActionInputEvidence {
     return @($script:Sec215ActionInputEvidence.ToArray())
 }
 
+# Traceable record for one guard-negative child run: exit code, redirected stdout, redirected
+# stderr and whether the result file was produced/parsed. A missing result is explicit.
+function New-Sec215ActionGuardInvocationRecord {
+    param([int]$ExitCode, [string]$StdoutPath, [string]$StderrPath, [string]$ResultPath, $Result)
+    function Get-StreamRecord([string]$Path) {
+        if (-not [string]::IsNullOrWhiteSpace($Path) -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            $file = Get-Item -LiteralPath $Path
+            return [ordered]@{ path = $Path; exists = $true; bytes = [int64]$file.Length; sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+        }
+        return [ordered]@{ path = $Path; exists = $false; bytes = 0; sha256 = $null }
+    }
+    $resultExists = (-not [string]::IsNullOrWhiteSpace($ResultPath)) -and (Test-Path -LiteralPath $ResultPath -PathType Leaf)
+    return [ordered]@{
+        schemaVersion = 1
+        at = Get-Sec215UtcNow
+        exitCode = $ExitCode
+        stdout = Get-StreamRecord $StdoutPath
+        stderr = Get-StreamRecord $StderrPath
+        result = [ordered]@{ path = $ResultPath; exists = $resultExists; parsed = ($null -ne $Result); pass = if ($null -ne $Result) { [bool]$Result.pass } else { $null } }
+        missingResult = ($null -eq $Result)
+    }
+}
+
+# One action attempt for the harness summary. When the engine result file is missing, all
+# send/release counters stay null (unknown); they are never reported as zero.
+function New-Sec215ActionAttemptRecord {
+    param([string]$IntentId, [int]$ExitCode, [string]$ResultPath, $RegisteredTarget, $Result)
+    $known = ($null -ne $Result)
+    return [ordered]@{
+        intentId = $IntentId
+        exitCode = $ExitCode
+        resultPath = $ResultPath
+        registeredTarget = $RegisteredTarget
+        resultAvailable = $known
+        selectorUsed = if ($known) { [string]$Result.selectorUsed } else { $null }
+        selectorTrace = if ($known) { @($Result.selectorTrace) } else { $null }
+        success = if ($known) { [bool]$Result.success } else { $null }
+        stopRequired = if ($known) { [bool]$Result.stopRequired } else { $null }
+        inputSent = if ($known) { [bool]$Result.inputSent } else { $null }
+        sendAttemptCount = if ($known) { [int]$Result.sendAttemptCount } else { $null }
+        sendSuccessCount = if ($known) { [int]$Result.sendSuccessCount } else { $null }
+        pressedKeys = if ($known) { @($Result.pressedKeys) } else { $null }
+        unreleasedKeyCount = if ($known) { [int]$Result.unreleasedKeyCount } else { $null }
+        pressedMouse = if ($known) { @($Result.pressedMouse) } else { $null }
+        unreleasedMouseCount = if ($known) { [int]$Result.unreleasedMouseCount } else { $null }
+        foregroundAfter = if ($known) { $Result.foregroundAfter } else { $null }
+        focusedAfter = if ($known) { $Result.focusedAfter } else { $null }
+        screenshot = if ($known) { [string]$Result.screenshot } else { $null }
+        screenshotStatus = if ($known) { $Result.screenshotStatus } else { $null }
+        error = if ($known) { [string]$Result.error } else { $null }
+    }
+}
+
 function Reset-Sec215ActionSendCount {
     $script:Sec215ActionSendAttemptCount = 0
     $script:Sec215ActionSendSuccessCount = 0
@@ -454,6 +507,46 @@ function Get-Sec215ActionOwnerWindow {
     return $null
 }
 
+function Get-Sec215ActionFocusGuardReasons {
+    param(
+        $Foreground,
+        $Focused,
+        [int64]$ExpectedWindowHwnd = 0,
+        [int]$ExpectedWindowPid = 0,
+        [int]$ExpectedProcessId = 0,
+        [string]$ExpectedFocusAutomationId = ''
+    )
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($ExpectedProcessId -gt 0) {
+        if ([int]$Foreground.processId -ne $ExpectedProcessId) {
+            $reasons.Add('foreground pid ' + $Foreground.processId + ' != expected ' + $ExpectedProcessId)
+        }
+    } elseif ($ExpectedWindowHwnd -ne 0) {
+        if ([int64]$Foreground.hwnd -ne $ExpectedWindowHwnd) {
+            $reasons.Add('foreground hwnd ' + $Foreground.hwnd + ' != expected ' + $ExpectedWindowHwnd)
+        }
+        if ([int]$Foreground.processId -ne $ExpectedWindowPid) {
+            $reasons.Add('foreground pid ' + $Foreground.processId + ' != window pid ' + $ExpectedWindowPid)
+        }
+    } else {
+        $reasons.Add('no expected window/process')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedFocusAutomationId)) {
+        if ($null -eq $Focused) {
+            $reasons.Add('focused element unavailable')
+        } elseif ([string]$Focused.automationId -ne $ExpectedFocusAutomationId) {
+            $reasons.Add('focused automationId ' + [string]$Focused.automationId + ' != expected ' + $ExpectedFocusAutomationId)
+        }
+    }
+    # A foreign focused element means input would land outside the registered target even
+    # when the foreground window is correct. It is a protection-path stop before sending.
+    $expectedFocusPid = if ($ExpectedWindowPid -ne 0) { $ExpectedWindowPid } else { $ExpectedProcessId }
+    if ($null -ne $Focused -and $expectedFocusPid -gt 0 -and [int]$Focused.processId -gt 0 -and [int]$Focused.processId -ne $expectedFocusPid) {
+        $reasons.Add('focused pid ' + [int]$Focused.processId + ' != expected ' + $expectedFocusPid)
+    }
+    return @($reasons.ToArray())
+}
+
 function Assert-Sec215ActionInputGuard {
     param(
         $Window,
@@ -472,30 +565,8 @@ function Assert-Sec215ActionInputGuard {
         $expectedWindowPid = [int]$Window.Current.ProcessId
     }
     $reasons = New-Object System.Collections.Generic.List[string]
-    if ($ExpectedProcessId -gt 0) {
-        if ([int]$foreground.processId -ne $ExpectedProcessId) {
-            $reasons.Add('foreground pid ' + $foreground.processId + ' != expected ' + $ExpectedProcessId)
-        }
-    } elseif ($expectedWindowHwnd -ne 0) {
-        if ([int64]$foreground.hwnd -ne $expectedWindowHwnd) {
-            $reasons.Add('foreground hwnd ' + $foreground.hwnd + ' != expected ' + $expectedWindowHwnd)
-        }
-        if ([int]$foreground.processId -ne $expectedWindowPid) {
-            $reasons.Add('foreground pid ' + $foreground.processId + ' != window pid ' + $expectedWindowPid)
-        }
-    } else {
-        $reasons.Add('no expected window/process')
-    }
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedFocusAutomationId)) {
-        if ($null -eq $focused) {
-            $reasons.Add('focused element unavailable')
-        } elseif ([string]$focused.automationId -ne $ExpectedFocusAutomationId) {
-            $reasons.Add('focused automationId ' + [string]$focused.automationId + ' != expected ' + $ExpectedFocusAutomationId)
-        }
-    }
-    $expectedFocusPid = if ($expectedWindowPid -ne 0) { $expectedWindowPid } else { $ExpectedProcessId }
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedFocusAutomationId) -and $null -ne $focused -and $expectedFocusPid -gt 0 -and [int]$focused.processId -ne $expectedFocusPid) {
-        $reasons.Add('focused pid ' + [int]$focused.processId + ' != expected ' + $expectedFocusPid)
+    foreach ($reason in @(Get-Sec215ActionFocusGuardReasons -Foreground $foreground -Focused $focused -ExpectedWindowHwnd $expectedWindowHwnd -ExpectedWindowPid $expectedWindowPid -ExpectedProcessId $ExpectedProcessId -ExpectedFocusAutomationId $ExpectedFocusAutomationId)) {
+        $reasons.Add([string]$reason)
     }
     $identityOk = $true
     $targetPid = if ($expectedWindowPid -ne 0) { $expectedWindowPid } else { $ExpectedProcessId }
@@ -1165,30 +1236,104 @@ function Wait-Sec215ActionCondition {
     }
 }
 
+function Get-Sec215ActionScreenshotIdentityReasons {
+    param($ExpectedIdentity, [int]$ObservedProcessId = 0, [string]$ObservedProcessStartTimeUtc = '', [string]$ObservedExecutablePath = '')
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $ExpectedIdentity) { $reasons.Add('identity-unavailable'); return @($reasons.ToArray()) }
+    if ([int]$ExpectedIdentity.pid -le 0) { $reasons.Add('identity-pid-missing'); return @($reasons.ToArray()) }
+    if ($ObservedProcessId -le 0) { $reasons.Add('window-process-unavailable'); return @($reasons.ToArray()) }
+    if ([int]$ObservedProcessId -ne [int]$ExpectedIdentity.pid) { $reasons.Add('identity-mismatch'); return @($reasons.ToArray()) }
+    if ([string]$ObservedProcessStartTimeUtc -ne [string]$ExpectedIdentity.processStartTimeUtc -or [string]$ObservedExecutablePath -ne [string]$ExpectedIdentity.executablePath) { $reasons.Add('identity-changed') }
+    return @($reasons.ToArray())
+}
+
 function Save-Sec215ActionScreenshot {
-    param([IntPtr]$Handle, [string]$Path)
-    if ($Handle -eq [IntPtr]::Zero -or [string]::IsNullOrWhiteSpace($Path)) { return $null }
+    param([IntPtr]$Handle, [string]$Path, $ExpectedIdentity)
+    $status = [ordered]@{
+        schemaVersion = 1
+        ok = $false
+        reason = ''
+        path = $Path
+        handle = [int64]$Handle
+        processId = 0
+        expectedProcessId = if ($null -ne $ExpectedIdentity) { [int]$ExpectedIdentity.pid } else { 0 }
+        identityOk = $false
+        identityCheckedAfterCapture = $false
+        bytes = 0
+        width = 0
+        height = 0
+        capturedBy = ''
+    }
+    if ($Handle -eq [IntPtr]::Zero -or [string]::IsNullOrWhiteSpace($Path)) { $status.reason = 'window-handle-missing'; return $status }
+    $processId = 0
+    try { [void][Sec215ActionNative]::GetWindowThreadProcessId($Handle, [ref]$processId) } catch {}
+    $status.processId = [int]$processId
+    $observedStart = ''
+    $observedPath = ''
+    try {
+        $before = Get-Process -Id ([int]$processId) -ErrorAction Stop
+        $observedStart = $before.StartTime.ToUniversalTime().ToString('o')
+        $observedPath = [string]$before.Path
+    } catch {}
+    $reasons = @(Get-Sec215ActionScreenshotIdentityReasons -ExpectedIdentity $ExpectedIdentity -ObservedProcessId ([int]$processId) -ObservedProcessStartTimeUtc $observedStart -ObservedExecutablePath $observedPath)
+    if ($reasons.Count -gt 0) { $status.reason = ($reasons -join '; '); return $status }
     Add-Type -AssemblyName System.Drawing.Common -ErrorAction Stop
     $rect = New-Object Sec215ActionNative+RECT
-    if (-not [Sec215ActionNative]::GetWindowRect($Handle, [ref]$rect)) { return $null }
+    if (-not [Sec215ActionNative]::GetWindowRect($Handle, [ref]$rect)) { $status.reason = 'window-rect-unavailable'; return $status }
     $width = $rect.Right - $rect.Left
     $height = $rect.Bottom - $rect.Top
-    if ($width -le 0 -or $height -le 0) { return $null }
+    if ($width -le 0 -or $height -le 0) { $status.reason = 'window-size-unavailable'; return $status }
     $directory = Split-Path -Parent $Path
     if ($directory -and -not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Force -Path $directory | Out-Null }
     $bitmap = New-Object System.Drawing.Bitmap($width, $height)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $hdc = $graphics.GetHdc()
-    $ok = [Sec215ActionNative]::PrintWindow($Handle, $hdc, 2)
-    $graphics.ReleaseHdc($hdc)
-    if (-not $ok) {
-        try { $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size) } catch {}
+    $printed = $false
+    try {
+        $hdc = $graphics.GetHdc()
+        try { $printed = [bool][Sec215ActionNative]::PrintWindow($Handle, $hdc, 2) }
+        finally { $graphics.ReleaseHdc($hdc) }
+    } finally {
+        $graphics.Dispose()
     }
-    $graphics.Dispose()
-    $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-    $bitmap.Dispose()
-    if (Test-Path -LiteralPath $Path) { return (Get-Item -LiteralPath $Path).Length }
-    return $null
+    if (-not $printed) {
+        # No desktop fallback: capture only the registered target HWND via PrintWindow.
+        $bitmap.Dispose()
+        $status.reason = 'printwindow-failed'
+        return $status
+    }
+    # Re-verify the target identity after capture and before anything is written to disk.
+    $afterProcessId = 0
+    try { [void][Sec215ActionNative]::GetWindowThreadProcessId($Handle, [ref]$afterProcessId) } catch {}
+    $afterStart = ''
+    $afterPath = ''
+    try {
+        $after = Get-Process -Id ([int]$afterProcessId) -ErrorAction Stop
+        $afterStart = $after.StartTime.ToUniversalTime().ToString('o')
+        $afterPath = [string]$after.Path
+    } catch {}
+    $afterReasons = @(Get-Sec215ActionScreenshotIdentityReasons -ExpectedIdentity $ExpectedIdentity -ObservedProcessId ([int]$afterProcessId) -ObservedProcessStartTimeUtc $afterStart -ObservedExecutablePath $afterPath)
+    if ($afterReasons.Count -gt 0) {
+        $bitmap.Dispose()
+        $status.reason = 'identity-changed-after-capture: ' + ($afterReasons -join '; ')
+        return $status
+    }
+    $status.identityCheckedAfterCapture = $true
+    try {
+        $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+        $status.width = $width
+        $status.height = $height
+    } finally {
+        $bitmap.Dispose()
+    }
+    if (Test-Path -LiteralPath $Path) {
+        $status.ok = $true
+        $status.identityOk = $true
+        $status.bytes = [int64](Get-Item -LiteralPath $Path).Length
+        $status.capturedBy = 'printwindow'
+    } else {
+        $status.reason = 'save-failed'
+    }
+    return $status
 }
 
 function Read-Sec215ActionEventStatus {

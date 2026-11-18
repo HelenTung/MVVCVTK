@@ -109,6 +109,7 @@ $success = $false
 $stopRequired = $false
 $errorText = $null
 $screenshotPath = $null
+$screenshotStatus = $null
 $readback = [ordered]@{}
 $context = @{ MenuOpened = $false; MenuItems = @(); MenuUnverified = $false }
 $beforeValues = @{}
@@ -144,6 +145,12 @@ try {
         $success = $true
         $readback.dryRun = 'resolved'
     } else {
+        # The explicit activation action may claim the target once. Every later action must
+        # stop before any Focus attempt when foreground/focus already belongs to another
+        # process; otherwise a focus retry could mask preemption.
+        if ([string]$action.operation -ne 'activate') {
+            $null = Assert-Sec215ActionInputGuard -Window $window -Stage 'action.pre-focus'
+        }
         $windowFocus = Focus-Sec215ActionWindow $window
         $readback.windowFocus = [bool]$windowFocus
         if (-not $windowFocus) { throw 'focus failed before action' }
@@ -374,8 +381,8 @@ if ($stopReasons.Count -gt 0) {
 if (([bool]$action.capture -or -not $success) -and -not [string]::IsNullOrWhiteSpace($ScreenshotDir)) {
     $windowHandle = Get-Sec215ActionWindowHandle $window
     $screenshotPath = Join-Path $ScreenshotDir ($IntentId + '.png')
-    $bytes = Save-Sec215ActionScreenshot -Handle $windowHandle -Path $screenshotPath
-    if ($null -eq $bytes) { $screenshotPath = $null }
+    $screenshotStatus = Save-Sec215ActionScreenshot -Handle $windowHandle -Path $screenshotPath -ExpectedIdentity $script:Sec215ActionExpectedIdentity
+    if ($screenshotStatus.ok -eq $true) { $screenshotPath = [string]$screenshotStatus.path } else { $screenshotPath = $null }
 }
 
 $result = [ordered]@{
@@ -410,6 +417,7 @@ $result = [ordered]@{
     eventStatusBefore = $statusBefore
     eventStatusAfter = $statusAfter
     screenshot = $screenshotPath
+    screenshotStatus = $screenshotStatus
     error = $errorText
 }
 Write-Sec215AtomicJson -Path $ResultPath -Value $result
