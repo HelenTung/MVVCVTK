@@ -6,6 +6,7 @@
 #include "Render/Contracts/OverlayService.h"
 #include "Host/TrustedDataPort.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkPropCollection.h>
@@ -351,7 +352,8 @@ void TestSession(Acceptance c, bool useRoi = false)
         const DataRevisionRef precise{probe->context.data->CreateDataEntityId(), 1};
         DataTransaction geometryTransaction;
         geometryTransaction.outputs = {{precise.entityId, 0, DataTypes::imageGrid3D,
-            {{"source-volume", sourceRevision}}, loadedRaw->CreateGeometrySnapshot(geometry),
+            {{"source-volume", sourceRevision}},
+            DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*loadedRaw, geometry),
             DataProvenance{"acceptance-input", "provided-geometry", "1", "exact supplied LPS geometry; unchanged scalar bytes"}}};
         Require(probe->context.data->SetDataCommit(std::move(geometryTransaction)).status == DataCommitStatus::Succeeded,
                 "Exact field geometry publication failed.");

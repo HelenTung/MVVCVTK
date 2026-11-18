@@ -271,77 +271,10 @@ public:
     {
         return { m_values, m_validityMask };
     }
-    // 只接受独占字节的移交；外部 shared 输入仍使用复制构造路径。
-    // B2 Phase 1 deprecated boundary; removal in B4. Inline so data-only
-    // consumers that compile a subset of the core keep the frozen boundary.
-    std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
-        std::vector<std::uint8_t>&& validityMask) const
-    {
-        auto mask = std::make_shared<const std::vector<std::uint8_t>>(
-            std::move(validityMask));
-        return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-            m_geometry, m_valueType, m_componentCount, m_values,
-            std::move(mask), m_scalarRange, m_metadata, SnapshotUse{}));
-    }
-    // 接收生产者独占的 float 输出；移交后不得保留任何可写别名。
-    // B2 Phase 1 deprecated boundary; removal in B4.
-    std::shared_ptr<const ImageGrid3DPayload> CreateFloatSnapshot(
-        std::unique_ptr<std::vector<float>> values,
-        std::array<double, 2> scalarRange, ImageMetadata metadata) const
-    {
-        if (!values || values->size() > std::numeric_limits<std::size_t>::max() / sizeof(float)) return {};
-        auto owner = std::shared_ptr<std::vector<float>>(std::move(values));
-        auto storage = ImageScalarBytes(new ImageScalarStorage(
-            owner, owner->data(), owner->size() * sizeof(float)));
-        auto result = std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-            m_geometry, ImageValueType::Float32, 1, std::move(storage),
-            m_validityMask, scalarRange, std::move(metadata), SnapshotUse{}));
-        return result->GetValid() ? result : nullptr;
-    }
     const ImageMetadata& GetMetadata() const noexcept { return m_metadata; }
     const std::array<double, 2>& GetScalarRange() const noexcept
     {
         return m_scalarRange;
-    }
-    // B2 Phase 1 deprecated boundary; removal in B4.
-    std::shared_ptr<const ImageGrid3DPayload> CreateGeometrySnapshot(
-        GridGeometry3D geometry) const
-    {
-        try {
-            return std::shared_ptr<const ImageGrid3DPayload>(
-                new ImageGrid3DPayload(
-                    std::move(geometry),
-                    m_valueType,
-                    m_componentCount,
-                    m_values,
-                    m_validityMask,
-                    m_scalarRange,
-                    m_metadata,
-                    SnapshotUse{}));
-        }
-        catch (...) {
-            return {};
-        }
-    }
-    // B2 Phase 1 deprecated boundary; removal in B4.
-    std::shared_ptr<const ImageGrid3DPayload> CreateMaskSnapshot(
-        DataBytes validityMask) const
-    {
-        try {
-            return std::shared_ptr<const ImageGrid3DPayload>(
-                new ImageGrid3DPayload(
-                    m_geometry,
-                    m_valueType,
-                    m_componentCount,
-                    m_values,
-                    GetDataBytesSnapshot(validityMask),
-                    m_scalarRange,
-                    m_metadata,
-                    SnapshotUse{}));
-        }
-        catch (...) {
-            return {};
-        }
     }
     bool GetValid() const noexcept
     {

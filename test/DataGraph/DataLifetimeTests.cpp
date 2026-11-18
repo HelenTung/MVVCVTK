@@ -1,5 +1,6 @@
 #include "Data/DataGraphStore.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 
 #include <iostream>
 #include <thread>
@@ -38,7 +39,8 @@ bool GetAllocationReleased()
     source.outputs.push_back({sourceId,0,DataTypes::imageGrid3D,{},BuildImage(),{}});
     auto sourceResult=store.SetDataCommit(std::move(source));
     const auto original=std::dynamic_pointer_cast<const ImageGrid3DPayload>(sourceResult.published.at(0)->payload);
-    auto candidate=original->CreateMaskSnapshot(std::vector<std::uint8_t>{1,0});
+    auto candidate=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*original,
+        std::vector<std::uint8_t>{1,0});
     DataBytes heldMask=candidate->GetValidityMask();
     const auto scope=store.CreateDataEntityId();
     const auto outputId=store.CreateDataEntityId();
@@ -187,8 +189,8 @@ bool GetReleaseDataCommandTests()
     const auto scope = store.CreateDataEntityId();
     const auto outputId = store.CreateDataEntityId();
     const DataRevisionRef outputRef{outputId, 1};
-    auto candidate = BuildImage()->CreateMaskSnapshot(
-        std::vector<std::uint8_t>{1, 0});
+    auto candidate = DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(
+        *BuildImage(), std::vector<std::uint8_t>{1, 0});
     DataTransaction output;
     output.outputs.push_back({outputId, 0, DataTypes::imageGrid3D,
         {{"source", sourceRef}}, candidate, {}, scope});

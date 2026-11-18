@@ -2,6 +2,7 @@
 #include "Data/DataGraphStore.h"
 #include "Data/DataManager.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "Data/VtkDataBridge.h"
 #include "BackedVtkArray.h"
 #include "MappedArrayStorage.h"
@@ -152,8 +153,10 @@ bool GetScalarRangeReuseValid()
         a->GetRange(range);
         if (!Check(range[0] == -3 && range[1] == 9, "range after invalidation changed")) return false;
 
-        const auto geometryCopy = payload->CreateGeometrySnapshot(payload->GetGeometry());
-        const auto maskCopy = geometryCopy->CreateMaskSnapshot(std::vector<std::uint8_t>(4, 255));
+        const auto geometryCopy = DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(
+            *payload, payload->GetGeometry());
+        const auto maskCopy = DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(
+            *geometryCopy, std::vector<std::uint8_t>(4, 255));
         const auto copied = bridge.GetImageGrid(SetPayload(store, maskCopy));
         if (!Check(copied && GetRangeCachePresent(copied->image->GetPointData()->GetScalars()),
             "geometry or mask snapshot lost verified scalar range")) return false;
@@ -481,7 +484,8 @@ bool GetPreparedResultReleased()
     const auto source=SetPayload(store,bridge.CreateImagePayload(image));
     const auto root=bridge.GetImageGrid(source);
     const auto rootPayload=std::dynamic_pointer_cast<const ImageGrid3DPayload>(source->payload);
-    auto output=rootPayload->CreateMaskSnapshot(std::vector<std::uint8_t>{255,0});
+    auto output=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*rootPayload,
+        std::vector<std::uint8_t>{255,0});
     auto prepared=DataInternal::VtkPreparedDataView::BuildDataView(output,root);
     if (!Check(prepared && prepared->image
         && prepared->image->image->GetScalarPointer()==root->image->GetScalarPointer()

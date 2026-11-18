@@ -11,6 +11,7 @@
 #include "SurfaceDeterminationTestSupport.h"
 
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Data/Internal/PayloadFactories.h"
 
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
@@ -1879,7 +1880,8 @@ void TestCoordinateFramePropagation(Checks& checks)
     auto geometry=image->GetGeometry(); geometry.coordinateFrame="LPS";
     const auto entity=host.data->CreateDataEntityId(); const DataRevisionRef ref{entity,1};
     DataTransaction transaction;
-    transaction.outputs.push_back({entity,0,DataTypes::imageGrid3D,{},image->CreateGeometrySnapshot(geometry),{}});
+    transaction.outputs.push_back({entity,0,DataTypes::imageGrid3D,{},
+        DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*image,geometry),{}});
     checks.Get(host.data->SetDataCommit(std::move(transaction)).status==DataCommitStatus::Succeeded,"explicit LPS source is registered");
     auto request=GetStartRequest();request.start->sourceVolume=ref;request.start->targetViews={};
     std::optional<SurfaceDeterminationResult> result;
