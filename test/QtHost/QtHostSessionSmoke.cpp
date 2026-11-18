@@ -57,9 +57,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <atomic>
@@ -337,30 +340,48 @@ bool SendTimer(
     return true;
 }
 
+// 临时诊断：可选 stage 输出只服务场景相机探针，默认参数保持既有调用行为。
 bool SendFrame(
     HostViewRuntimeRegistry& views,
-    std::uint64_t& committedEpoch)
+    std::uint64_t& committedEpoch,
+    const char** stage = nullptr)
 {
+    const auto setStage = [stage](const char* value) {
+        if (stage) *stage = value;
+    };
     if (views.GetFrameRenderPending()) {
+        setStage("render-pending");
         if (!views.SendFrameRender(committedEpoch)) return false;
         views.SendFrameCompletions();
         return true;
     }
-    if (!views.CollectFrameUpdates()) return false;
+    if (!views.CollectFrameUpdates()) {
+        setStage("collect-failed");
+        return false;
+    }
     const auto status = views.BuildFrameStage(committedEpoch + 1);
-    if (status == HostFrameStageStatus::Failed) return false;
+    if (status == HostFrameStageStatus::Failed) {
+        setStage("failed");
+        return false;
+    }
     if (status == HostFrameStageStatus::Deferred) {
+        setStage("deferred");
         views.ClearFrameStage();
         return true;
     }
     if (status == HostFrameStageStatus::Unchanged) {
+        setStage("unchanged");
         views.SendFrameCompletions();
         return true;
     }
     ++committedEpoch;
     views.SetFrameCommit(committedEpoch);
-    if (!views.SendFrameRender(committedEpoch)) return false;
+    if (!views.SendFrameRender(committedEpoch)) {
+        setStage("render-failed");
+        return false;
+    }
     views.SendFrameCompletions();
+    setStage("committed");
     return true;
 }
 
@@ -2167,8 +2188,9 @@ bool BuildSceneCameraTest()
             [&id](const HostRenderViewEndpoint& current) {
                 return current.id == id;
             });
-        return found != endpoints.end() && found->renderer
-            ? found->renderer->GetActiveCamera() : nullptr;
+        if (found == endpoints.end() || !found->renderer) return nullptr;
+        if (!found->renderer->IsActiveCameraCreated()) return nullptr;
+        return found->renderer->GetActiveCamera();
     };
     const auto getCamerasSettled = [&]() {
         const auto mainState = views.GetSceneViewState(target);
@@ -2181,6 +2203,238 @@ bool BuildSceneCameraTest()
             && getCameraEqual(*mainState->camera, getLiveCameraState(mainCamera))
             && getCameraEqual(*peerState->camera, getLiveCameraState(peerCamera));
     };
+    const bool isSceneCameraDiag =
+        qEnvironmentVariableIsSet("MVVCVTK_SCENE_CAMERA_DIAG")
+        || QCoreApplication::arguments().contains(
+            QStringLiteral("--scene-camera-diag"));
+
+    // 临时诊断：只在失败或受控开关下输出四个时点；不改断言、不增加等待、
+    // 不重取比较基线，也不触碰产品路径。
+    struct SceneCameraDiagSample {
+        const char* point = "";
+        std::uint64_t epochBefore = 0;
+        std::uint64_t epochAfter = 0;
+        const char* stage = "";
+        bool renderPending = false;
+        const HostSceneViewState* peerState = nullptr;
+        bool hasPeerLive = false;
+        HostCameraState peerLive;
+        bool hasMapperInput = false;
+        const void* mapper = nullptr;
+        const void* mapperInput = nullptr;
+        vtkMTimeType mapperInputMTime = 0;
+        int dims[3] = { 0, 0, 0 };
+        vtkIdType mapperInputPoints = 0;
+        int scalarType = -1;
+        int scalarComponents = 0;
+    };
+    const HostSceneViewState* oldBefore = nullptr;
+    const HostSceneViewState* oldAfterRebind = nullptr;
+    std::vector<SceneCameraDiagSample> sceneCameraDiagSamples;
+    sceneCameraDiagSamples.reserve(4);
+    const auto getPeerMapper = [&endpoints]() -> vtkGPUVolumeRayCastMapper* {
+        const auto found = std::find_if(
+            endpoints.begin(), endpoints.end(),
+            [](const HostRenderViewEndpoint& current) {
+                return current.id == "scene-camera-peer";
+            });
+        if (found == endpoints.end() || !found->renderer) return nullptr;
+        auto* props = found->renderer->GetViewProps();
+        if (!props) return nullptr;
+        vtkCollectionSimpleIterator cookie = nullptr;
+        props->InitTraversal(cookie);
+        while (auto* prop = props->GetNextProp(cookie)) {
+            auto* volume = vtkVolume::SafeDownCast(prop);
+            auto* mapper = volume
+                ? vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper())
+                : nullptr;
+            if (mapper && mapper->GetInput()) return mapper;
+        }
+        return nullptr;
+    };
+    const auto captureSceneCameraSample = [&](const char* point,
+        const std::uint64_t epochBefore, const std::uint64_t epochAfter,
+        const char* stage,
+        const std::optional<HostSceneViewState>& peerState) {
+        SceneCameraDiagSample sample;
+        sample.point = point;
+        sample.epochBefore = epochBefore;
+        sample.epochAfter = epochAfter;
+        sample.stage = stage;
+        sample.renderPending = views.GetFrameRenderPending();
+        sample.peerState = peerState ? &*peerState : nullptr;
+        auto* peerLive = getLiveEndpointCamera("scene-camera-peer");
+        if (peerLive) {
+            sample.peerLive = getLiveCameraState(peerLive);
+            sample.hasPeerLive = true;
+        }
+        if (auto* mapper = getPeerMapper()) {
+            auto* input = mapper->GetInput();
+            sample.hasMapperInput = true;
+            sample.mapper = mapper;
+            sample.mapperInput = input;
+            sample.mapperInputMTime = input ? input->GetMTime() : 0;
+            sample.mapperInputPoints = input ? input->GetNumberOfPoints() : 0;
+            if (auto* image = vtkImageData::SafeDownCast(input)) {
+                const int* dims = image->GetDimensions();
+                sample.dims[0] = dims[0];
+                sample.dims[1] = dims[1];
+                sample.dims[2] = dims[2];
+                sample.scalarType = image->GetScalarType();
+                sample.scalarComponents =
+                    image->GetNumberOfScalarComponents();
+            }
+        }
+        sceneCameraDiagSamples.push_back(std::move(sample));
+    };
+    const auto writeCamera = [](std::ostream& out, const HostCameraState& value) {
+        out << std::setprecision(17)
+            << "pos[" << value.position[0] << ',' << value.position[1] << ','
+            << value.position[2] << "] focal[" << value.focalPoint[0] << ','
+            << value.focalPoint[1] << ',' << value.focalPoint[2] << "] up["
+            << value.viewUp[0] << ',' << value.viewUp[1] << ',' << value.viewUp[2]
+            << "] clip[" << value.clippingRange[0] << ','
+            << value.clippingRange[1] << "] scale=" << value.parallelScale
+            << " angle=" << value.viewAngle
+            << " parallel=" << (value.isParallel ? 1 : 0);
+    };
+    const auto writeFirstCameraDiff = [&](std::ostream& out,
+        const HostCameraState& left, const HostCameraState& right) {
+        const auto writeArray = [&](const char* name, const auto& a,
+            const auto& b) {
+            if (getArrayNear(a, b)) return false;
+            out << name << '[';
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (i) out << ',';
+                out << a[i] << "->" << b[i];
+            }
+            out << ']';
+            return true;
+        };
+        if (writeArray("position", left.position, right.position)) return;
+        if (writeArray("focal", left.focalPoint, right.focalPoint)) return;
+        if (writeArray("up", left.viewUp, right.viewUp)) return;
+        if (writeArray("clip", left.clippingRange, right.clippingRange)) return;
+        if (!(std::abs(left.parallelScale - right.parallelScale) < 1e-12)) {
+            out << "scale=" << left.parallelScale << "->"
+                << right.parallelScale;
+            return;
+        }
+        if (!(std::abs(left.viewAngle - right.viewAngle) < 1e-12)) {
+            out << "angle=" << left.viewAngle << "->" << right.viewAngle;
+            return;
+        }
+        if (left.isParallel != right.isParallel) {
+            out << "parallel=" << left.isParallel << "->" << right.isParallel;
+            return;
+        }
+        out << "none";
+    };
+    const auto dumpSceneCameraDiag = [&]() {
+        std::cerr << "SCENE_CAMERA_DIAG_BEGIN samples="
+                  << sceneCameraDiagSamples.size() << '\n';
+        for (const auto& sample : sceneCameraDiagSamples) {
+            std::ostringstream line;
+            line << std::setprecision(17)
+                 << "SCENE_CAMERA_DIAG point=" << sample.point
+                 << " stage=" << sample.stage
+                 << " epoch=" << sample.epochBefore << "->" << sample.epochAfter
+                 << " render_pending=" << (sample.renderPending ? 1 : 0);
+            line << " peer_scene{";
+            const auto* peerState = sample.peerState;
+            if (peerState) {
+                line << "available=" << (peerState->isAvailable ? 1 : 0)
+                     << " presentation_revision="
+                     << peerState->presentationRevision
+                     << " scene_epoch=" << peerState->sceneEpoch
+                     << " rendered_epoch=" << peerState->renderedEpoch
+                     << " features=" << peerState->activeFeatureIds.size()
+                     << " camera=";
+                if (peerState->camera) writeCamera(line, *peerState->camera);
+                else line << "absent";
+            } else {
+                line << "absent";
+            }
+            line << '}';
+            line << " peer_live=";
+            if (sample.hasPeerLive) writeCamera(line, sample.peerLive);
+            else line << "absent";
+            if (peerState && peerState->camera && sample.hasPeerLive) {
+                line << " peer_snapshot_vs_live{frame_equal="
+                     << (getCameraFrameEqual(*peerState->camera,
+                            sample.peerLive) ? 1 : 0)
+                     << " clip_equal="
+                     << (getArrayNear(peerState->camera->clippingRange,
+                            sample.peerLive.clippingRange) ? 1 : 0)
+                     << " first_diff=";
+                writeFirstCameraDiff(line, *peerState->camera,
+                    sample.peerLive);
+                line << '}';
+            } else {
+                line << " peer_snapshot_vs_live{unavailable}";
+            }
+            line << " peer_mapper_input{";
+            if (sample.hasMapperInput) {
+                line << "mapper=" << sample.mapper
+                     << " input=" << sample.mapperInput
+                     << " mtime=" << sample.mapperInputMTime
+                     << " dims=" << sample.dims[0] << 'x' << sample.dims[1]
+                     << 'x' << sample.dims[2]
+                     << " points=" << sample.mapperInputPoints
+                     << " scalar_type=" << sample.scalarType
+                     << " scalar_components=" << sample.scalarComponents;
+            } else {
+                line << "absent";
+            }
+            line << '}';
+            std::cerr << line.str() << '\n';
+        }
+        std::ostringstream oldLine;
+        oldLine << std::setprecision(17)
+                << "SCENE_CAMERA_DIAG_OLD_ASSERTION"
+                << " before_has_state=" << (oldBefore ? 1 : 0)
+                << " before_has_camera="
+                << ((oldBefore && oldBefore->camera) ? 1 : 0)
+                << " after_has_state=" << (oldAfterRebind ? 1 : 0)
+                << " after_has_camera="
+                << ((oldAfterRebind && oldAfterRebind->camera) ? 1 : 0);
+        if (oldBefore) {
+            oldLine << " before_revision="
+                    << oldBefore->presentationRevision;
+        } else {
+            oldLine << " before_revision=absent";
+        }
+        if (oldAfterRebind) {
+            oldLine << " after_revision="
+                    << oldAfterRebind->presentationRevision;
+        } else {
+            oldLine << " after_revision=absent";
+        }
+        oldLine << " revision_equal="
+                << ((oldBefore && oldAfterRebind
+                     && oldBefore->presentationRevision
+                         == oldAfterRebind->presentationRevision) ? 1 : 0);
+        if (oldBefore && oldBefore->camera
+            && oldAfterRebind && oldAfterRebind->camera) {
+            oldLine << " camera_equal="
+                    << (getCameraEqual(*oldBefore->camera,
+                           *oldAfterRebind->camera) ? 1 : 0)
+                    << " frame_equal="
+                    << (getCameraFrameEqual(*oldBefore->camera,
+                           *oldAfterRebind->camera) ? 1 : 0)
+                    << " clip_equal="
+                    << (getArrayNear(oldBefore->camera->clippingRange,
+                           oldAfterRebind->camera->clippingRange) ? 1 : 0)
+                    << " first_diff=";
+            writeFirstCameraDiff(oldLine, *oldBefore->camera,
+                *oldAfterRebind->camera);
+        } else {
+            oldLine << " cross_camera=unavailable";
+        }
+        std::cerr << oldLine.str() << '\n';
+        std::cerr << "SCENE_CAMERA_DIAG_END\n";
+    };
+
     int settledFrames = 0;
     const auto settleDeadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(5);
@@ -2203,6 +2457,10 @@ bool BuildSceneCameraTest()
     auto* camera = endpoint->renderer->GetActiveCamera();
     if (!peerBefore || !peerBefore->camera || !camera) return false;
 
+    oldBefore = peerBefore ? &*peerBefore : nullptr;
+    captureSceneCameraSample("before-compare", committedEpoch, committedEpoch,
+        "no-send", peerBefore);
+
     HostCameraState expectedCamera;
     expectedCamera.position = { 3.0, 4.0, 5.0 };
     expectedCamera.focalPoint = { 0.5, 1.0, 1.5 };
@@ -2220,13 +2478,17 @@ bool BuildSceneCameraTest()
     camera->SetParallelProjection(expectedCamera.isParallel ? 1 : 0);
 
     const auto cameraPort = views.GetFeaturePort("scene-camera");
+    const auto cameraEpochBefore = committedEpoch;
+    const char* cameraStage = cameraPort ? "not-sent" : "missing-port";
     if (!cameraPort || !cameraPort->SetRenderNeeded()
-        || !SendFrame(views, committedEpoch)) {
+        || !SendFrame(views, committedEpoch, &cameraStage)) {
         return false;
     }
 
     const auto sceneBeforeRebind = views.GetSceneViewState(target);
     const auto peerAfterCamera = views.GetSceneViewState(peerTarget);
+    captureSceneCameraSample("camera-frame", cameraEpochBefore,
+        committedEpoch, cameraStage, peerAfterCamera);
     const bool isCameraProjectionValid = sceneBeforeRebind
         && sceneBeforeRebind->camera
         && getCameraEqual(*sceneBeforeRebind->camera, expectedCamera)
@@ -2262,8 +2524,14 @@ bool BuildSceneCameraTest()
         "scene-camera-feature", {});
     const bool isWindowRebound = isFeatureCleared
         && views.SetViewWindow("scene-camera", replacementWindow);
+    const auto peerPreframeState = views.GetSceneViewState(peerTarget);
+    captureSceneCameraSample("after-setviewwindow-preframe", committedEpoch,
+        committedEpoch, "no-send", peerPreframeState);
+    const auto rebindEpochBefore = committedEpoch;
+    const char* rebindStage =
+        isWindowRebound ? "not-sent" : "window-not-rebound";
     const bool isRebindFrameSent = isWindowRebound
-        && SendFrame(views, committedEpoch);
+        && SendFrame(views, committedEpoch, &rebindStage);
     const auto sceneAfterRebind = views.GetSceneViewState(target);
     const auto peerAfterRebind = views.GetSceneViewState(peerTarget);
     const auto reboundEndpoints = views.BuildEndpoints();
@@ -2283,6 +2551,9 @@ bool BuildSceneCameraTest()
             reboundClipping.size(),
             reboundClipping.begin());
     }
+    oldAfterRebind = peerAfterRebind ? &*peerAfterRebind : nullptr;
+    captureSceneCameraSample("after-rebind-frame", rebindEpochBefore,
+        committedEpoch, rebindStage, peerAfterRebind);
     const bool isSceneIdentityStable = isRebindFrameSent
         && sceneBeforeRebind && sceneAfterRebind
         && sceneBeforeRebind->id == sceneAfterRebind->id
@@ -2410,6 +2681,9 @@ bool BuildSceneCameraTest()
             << (sceneAfterRebind && sceneAfterRebind->camera
                 ? sceneAfterRebind->camera->clippingRange[1] : -1.0)
             << '\n';
+    }
+    if (!isValid || isSceneCameraDiag) {
+        dumpSceneCameraDiag();
     }
     return isValid;
 }
