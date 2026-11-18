@@ -133,7 +133,7 @@ try {
     $blockedTitle = 'SEC215-ChildRefusal-' + [guid]::NewGuid().ToString('N')
     $blockedReadyPath = Join-Path $EvidenceDir 'blocked-ready.json'
     $blockedStopPath = Join-Path $EvidenceDir 'blocked-stop.json'
-    $blockedProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $helper, '-ReadyPath', $blockedReadyPath, '-StopPath', $blockedStopPath, '-Title', $blockedTitle, '-ChildWindow') -PassThru -WindowStyle Normal -RedirectStandardOutput (Join-Path $EvidenceDir 'blocked.stdout.log') -RedirectStandardError (Join-Path $EvidenceDir 'blocked.stderr.log')
+    $blockedProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $helper, '-ReadyPath', $blockedReadyPath, '-StopPath', $blockedStopPath, '-Title', $blockedTitle, '-ChildWindow', '-RestoreForegroundHwnd', [string][int64]$ready.hwnd) -PassThru -WindowStyle Normal -RedirectStandardOutput (Join-Path $EvidenceDir 'blocked.stdout.log') -RedirectStandardError (Join-Path $EvidenceDir 'blocked.stderr.log')
     $blockedDeadline = (Get-Date).AddSeconds(20)
     while (-not (Test-Path -LiteralPath $blockedReadyPath) -and (Get-Date) -lt $blockedDeadline -and -not $blockedProcess.HasExited) { Start-Sleep -Milliseconds 100 }
     $blockedReady = Read-Json $blockedReadyPath
@@ -148,7 +148,7 @@ try {
         }
     }
     Add-Check 'child_window_ready' ($blockedPid -gt 0 -and $null -ne $blockedReady -and $blockedReady.childWindow -eq $true) $(if ($blockedReady) { 'pid=' + $blockedPid + ' parent=' + $blockedReady.parentHwnd } else { 'no ready file' })
-    Add-Check 'child_window_refused_activation' ($null -ne $blockedReady -and $blockedReady.activationAttempted -eq $true -and $blockedReady.activationRefused -eq $true -and [int64]$blockedReady.foregroundAfterAttempt -ne [int64]$blockedReady.hwnd) $(if ($blockedReady) { 'setResult=' + $blockedReady.setForegroundWindowResult + ' foreground=' + $blockedReady.foregroundAfterAttempt + ' target=' + $blockedReady.hwnd } else { 'no ready file' })
+    Add-Check 'child_window_refused_activation' ($null -ne $blockedReady -and $blockedReady.activationAttempted -eq $true -and $blockedReady.activationRefused -eq $true -and [int64]$blockedReady.foregroundAfterAttempt -ne [int64]$blockedReady.hwnd -and $blockedReady.restoreRequested -eq $true -and $blockedReady.restoreResult -eq $true -and [int64]$blockedReady.foregroundAfterRestore -eq [int64]$ready.hwnd -and $blockedReady.childEnabled -eq $false -and $blockedReady.parentEnabled -eq $false) $(if ($blockedReady) { 'setResult=' + $blockedReady.setForegroundWindowResult + ' foreground=' + $blockedReady.foregroundAfterAttempt + ' target=' + $blockedReady.hwnd + ' restoreResult=' + $blockedReady.restoreResult + ' foregroundAfterRestore=' + $blockedReady.foregroundAfterRestore + ' childEnabled=' + $blockedReady.childEnabled + ' parentEnabled=' + $blockedReady.parentEnabled } else { 'no ready file' })
 
     $guardOut = Join-Path $EvidenceDir 'guard-negative.json'
     $guardFailurePath = Join-Path $EvidenceDir ('guard-failure-' + [guid]::NewGuid().ToString('N') + '.json')

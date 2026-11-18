@@ -4,6 +4,7 @@ param(
     [string]$Title = 'SEC215 Synthetic Window',
     [switch]$ChildWindow,
     [switch]$TopMost,
+    [int64]$RestoreForegroundHwnd = 0,
     [int]$X = -2147483648,
     [int]$Y = -2147483648,
     [int]$Width = 0,
@@ -71,11 +72,30 @@ if ($ChildWindow) {
         $childHandle = [int64]$child.Handle
         $setResult = [bool][Sec215ActivationProbe]::SetForegroundWindow([IntPtr]$childHandle)
         $foreground = [int64][Sec215ActivationProbe]::GetForegroundWindow()
+        # The fixture must not keep the foreground from the registered target: the blocked
+        # child is intentionally not activatable, so the observe-only guard needs the target
+        # already foreground when it starts. The caller is the foreground process here, which
+        # is what makes this hand-back deterministic.
+        $restoreRequested = ($RestoreForegroundHwnd -gt 0)
+        $restoreResult = $false
+        $foregroundAfterRestore = $foreground
+        if ($restoreRequested) {
+            $restoreResult = [bool][Sec215ActivationProbe]::SetForegroundWindow([IntPtr]$RestoreForegroundHwnd)
+            $foregroundAfterRestore = [int64][Sec215ActivationProbe]::GetForegroundWindow()
+        }
+        # Disable the fixture windows only after the refusal evidence is captured: a disabled
+        # window must not be activated by the blocked-action focus attempts, so the engine
+        # fails closed instead of focusing the child.
+        $child.Enabled = $false
+        $parent.Enabled = $false
         $ready = [ordered]@{
             pid = $PID; hwnd = $childHandle; title = $child.Text; at = [DateTime]::UtcNow.ToString('o')
             childWindow = $true; parentHwnd = [int64]$parent.Handle
             activationAttempted = $true; setForegroundWindowResult = $setResult
             foregroundAfterAttempt = $foreground; activationRefused = ($foreground -ne $childHandle)
+            restoreRequested = $restoreRequested; restoreResult = $restoreResult
+            foregroundAfterRestore = $foregroundAfterRestore
+            childEnabled = [bool]$child.Enabled; parentEnabled = [bool]$parent.Enabled
         }
         [IO.File]::WriteAllText($ReadyPath, ($ready | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
         $childTimer.Start()

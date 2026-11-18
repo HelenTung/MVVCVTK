@@ -380,8 +380,8 @@
     },
     {
       "path": "tests/Start-Sec215SyntheticWindow.ps1",
-      "bytes": 19496,
-      "sha256": "17CAE1BA2CA494D2CA3306C1FDBB39E65DB00C4815D53A79642103FEC89714D6"
+      "bytes": 20784,
+      "sha256": "7099DDD5AE09B485727CD78507F5D416A3E967D2CE64E10C9A8ABA5E81CB6148"
     },
     {
       "path": "tests/Stub-EventThenEmpty.ps1",
@@ -460,8 +460,8 @@
     },
     {
       "path": "tests/Test-Sec215ActionEngine.ps1",
-      "bytes": 30932,
-      "sha256": "A94DDCBE3C167D9B08C48A78884EE47170AE59AF126254F7E4A32153CDA8FDB8"
+      "bytes": 31450,
+      "sha256": "2A17055BF5B25912D651E4065664136790F8E06321235404A6B72F70FC6137AD"
     },
     {
       "path": "tests/Test-Sec215BusinessRound.ps1",
@@ -490,8 +490,8 @@
     },
     {
       "path": "tests/Test-Sec215StaticGuardChecks.ps1",
-      "bytes": 36415,
-      "sha256": "4B7D1246D2BBB2E80AA23EBBF4820B66F84246DD6123C4FF02B12601E3253483"
+      "bytes": 36796,
+      "sha256": "B11DC5B4FF128782353B821E41AC653B072DE8EEC1E905A4F53179AA995B6D82"
     }
   ],
   "runtime": [
