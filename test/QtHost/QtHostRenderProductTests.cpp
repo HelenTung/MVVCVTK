@@ -1779,6 +1779,8 @@ int GetIsoIndexFailCount()
     // 空索引哨兵把两条路径在输出上分开：prepared 把三角索引数置 0（画面为空），
     // Superclass::BuildIBO 会从同一表面装配出可见几何。两次独立新策略/新mapper
     // 首帧都为空，才证明复用同一常驻索引，而不是第二个 mapper 回退原生装配。
+    // 覆盖边界：仅同步 prepared 分支的第一/第二个新 mapper 首帧；共享上传
+    // provider 路径与 3×10 计时由后续受控窗口覆盖，本断言不声称覆盖它们。
     {
         const auto emptyIndexProduct = makeProduct(
             prepared.product->surface, prepared.product->triangleIndicesTime,
