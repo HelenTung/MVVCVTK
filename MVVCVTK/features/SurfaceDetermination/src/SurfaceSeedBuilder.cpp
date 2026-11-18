@@ -43,6 +43,14 @@ bool IsIndexLess(const Point &lhs, const Point &rhs)
     return false;
 }
 
+// 诊断开关：默认关闭，只有显式设置 MVVCVTK_SURFACE_DIAGNOSTICS=1 时才产生额外统计/输出。
+bool GetDiagnosticsEnabled()
+{
+    char value[8]{};
+    return GetEnvironmentVariableA("MVVCVTK_SURFACE_DIAGNOSTICS", value, sizeof(value)) == 1 &&
+        value[0] == '1';
+}
+
 Point ToModel(const SurfaceSeedGrid &grid, const Point &index)
 {
     Point point = grid.origin;
@@ -264,6 +272,8 @@ SurfaceSeedStatus BuildSeedMesh(
     const MeshStorage::FlushPolicy flushPolicy)
 {
     const auto started = std::chrono::steady_clock::now();
+    const bool diagnostics = GetDiagnosticsEnabled();
+    std::atomic<std::uint64_t> diagCreated{0}, diagReversed{0}, diagDedup{0};
     if ((!grid.scalarValues && (!grid.values || !grid.readScalar)) ||
         !blockDepth || !points.empty() || !triangles.empty())
         return SurfaceSeedStatus::InvalidInput;
@@ -792,7 +802,12 @@ SurfaceSeedStatus BuildSeedMesh(
                                     std::uint32_t foundId = 0;
                                     if (found != edgeMap.end()) {
                                         foundId = found->second;
+                                        if (diagnostics) ++diagDedup;
                                     } else {
+                                        if (diagnostics) {
+                                            ++diagCreated;
+                                            if (swapEnds) ++diagReversed;
+                                        }
                                         Point index{};
                                         for (unsigned d = 0; d < 3; ++d)
                                             index[d] = indexLo[d] + fraction * (indexHi[d] - indexLo[d]);
@@ -1073,8 +1088,13 @@ SurfaceSeedStatus BuildSeedMesh(
                                     const auto found = edgeLayers[layerIndex].Find(key);
                                     if (found) { foundId = *found; foundHit = true; }
                                 }
+                                if (diagnostics && foundHit) ++diagDedup;
                                 if (!foundHit)
                                 {
+                                    if (diagnostics) {
+                                        ++diagCreated;
+                                        if (swapEnds) ++diagReversed;
+                                    }
                                     if (!meshBudget(points.size() + 1, triangles.size() + 1))
                                         return SurfaceSeedStatus::BudgetExceeded;
                                     Point index{};
@@ -1135,6 +1155,28 @@ SurfaceSeedStatus BuildSeedMesh(
             (unsigned long long)(grid.audit ? grid.audit->uniformCellCount : 0),
             (unsigned long long)(grid.audit ? grid.audit->budgetFallbackCount : 0));
         std::fflush(stdout);
+        if (diagnostics) {
+            std::uint64_t hash = 1469598103934665603ULL;
+            std::size_t hashCount = 0;
+            for (std::size_t index = 0; index < points.size(); ++index) {
+                const auto &point = points[index];
+                for (const double value : point) {
+                    std::uint64_t bits = 0;
+                    std::memcpy(&bits, &value, sizeof(bits));
+                    hash = (hash ^ bits) * 1099511628211ULL;
+                }
+                ++hashCount;
+            }
+            std::fprintf(stderr,
+                "SEED_DIAG points=%zu hash=%016llx created=%llu reversed=%llu dedup=%llu "
+                "denseEdge=%d blockDepth=%u\n",
+                hashCount, (unsigned long long)hash,
+                (unsigned long long)diagCreated.load(),
+                (unsigned long long)diagReversed.load(),
+                (unsigned long long)diagDedup.load(),
+                denseEdges.IsActive() ? 1 : 0, (unsigned)effectiveBlockDepth);
+            std::fflush(stderr);
+        }
         std::vector<unsigned char>().swap(blockTags);
         std::vector<unsigned char>().swap(carryPlane);
     }

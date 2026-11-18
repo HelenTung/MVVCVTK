@@ -5,6 +5,8 @@
 #include <string_view>
 #include <cfenv>
 #include <xmmintrin.h>
+#include <float.h>
+#include <cstdio>
 
 namespace {
 void SurfaceModuleAnchor() {}
@@ -60,6 +62,13 @@ bool SurfaceCudaCompute::Start(const SurfaceCudaVolume &volume, std::size_t host
     GetEnvironmentVariableA("MVVCVTK_SURFACE_COMPUTE_BACKEND", backend, sizeof(backend));
     if (std::string_view(backend) == "cpu")
         return false;
+    // H2 诊断：默认关闭；记录 CUDA 初始化前后的 MXCSR 与 controlfp（FTZ/DAZ）状态。
+    char diagnosticsValue[8]{};
+    const bool diagnostics = GetEnvironmentVariableA("MVVCVTK_SURFACE_DIAGNOSTICS",
+        diagnosticsValue, sizeof(diagnosticsValue)) == 1 && diagnosticsValue[0] == '1';
+    const unsigned int mxcsrBefore = _mm_getcsr();
+    unsigned int controlWord = 0;
+    _controlfp_s(&controlWord, 0, 0);
     // 实测初始化可能消耗数百 MiB 主机内存；低额度请求在加载 DLL 前直接走 CPU。
     // 主机门限是准入预留，不代表驱动的峰值或常驻内存上界。
     if (hostCredit < MVVCVTK_SURFACE_CUDA_DEVICE_BYTES ||
@@ -97,8 +106,20 @@ bool SurfaceCudaCompute::Start(const SurfaceCudaVolume &volume, std::size_t host
         GetProcAddress(static_cast<HMODULE>(m_library), "SurfaceCudaDestroy"));
     if (!open || !m_read || !m_prepare || !m_submit || !m_collect || !m_close ||
         !open(&volume, deviceLimit, hostCredit, &m_session, &m_deviceBytes)) {
+        if (diagnostics) {
+            std::fprintf(stderr,
+                "FP_DIAG stage=cuda_start ok=0 mxcsr_before=0x%08x mxcsr_after=0x%08x controlfp=0x%08x\n",
+                mxcsrBefore, _mm_getcsr(), controlWord);
+            std::fflush(stderr);
+        }
         Reset();
         return false;
+    }
+    if (diagnostics) {
+        std::fprintf(stderr,
+            "FP_DIAG stage=cuda_start ok=1 mxcsr_before=0x%08x mxcsr_after=0x%08x controlfp=0x%08x\n",
+            mxcsrBefore, _mm_getcsr(), controlWord);
+        std::fflush(stderr);
     }
     PROCESS_MEMORY_COUNTERS_EX after{};
     after.cb = sizeof(after);

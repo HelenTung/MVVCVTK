@@ -55,6 +55,29 @@ namespace {
 
 using Point3 = std::array<double, 3>;
 
+// 诊断开关：默认关闭；仅 MVVCVTK_SURFACE_DIAGNOSTICS=1 时输出阶段哈希/线程信息。
+bool GetSurfaceDiagnosticsEnabled()
+{
+    char value[8]{};
+    return GetEnvironmentVariableA("MVVCVTK_SURFACE_DIAGNOSTICS", value, sizeof(value)) == 1 &&
+        value[0] == '1';
+}
+
+template <class Array>
+std::uint64_t HashPointArray(const Array &points)
+{
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        const auto &point = points[index];
+        for (const double value : point) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            hash = (hash ^ bits) * 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+
 constexpr std::uint32_t algorithmRevision = surfaceAlgorithmRevision;
 constexpr double geometryEpsilon = 1.0e-12;
 constexpr double qualityRatioThreshold = 0.5;
@@ -2087,6 +2110,16 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
             grid, params.initialIsoValue, {}, halo,
             inputParams.seedBlockDepth, maxWorkingBytes, getCancelled, meshPoints,
             meshTriangles, statistics, denseEdgesAvailableBytes, flushPolicy);
+        if (GetSurfaceDiagnosticsEnabled()) {
+            GROUP_AFFINITY threadAffinity{};
+            GetThreadGroupAffinity(GetCurrentThread(), &threadAffinity);
+            std::fprintf(stderr, "POS_DIAG stage=seed count=%zu hash=%016llx\n",
+                         meshPoints.size(), (unsigned long long)HashPointArray(meshPoints));
+            std::fprintf(stderr, "CPU_DIAG stage=seed plannedThreads=%u affinityMask=%llx group=%u\n",
+                         cpuPlan.threadLimit, (unsigned long long)threadAffinity.Mask,
+                         (unsigned)threadAffinity.Group);
+            std::fflush(stderr);
+        }
         result.requiredBytes =
             std::max(result.requiredBytes, statistics.estimatedWorkingBytes + retained);
         result.seedClassificationCacheBytes = std::max(result.seedClassificationCacheBytes,
