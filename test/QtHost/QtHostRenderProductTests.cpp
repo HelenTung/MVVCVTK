@@ -1700,8 +1700,11 @@ int GetIsoIndexFailCount()
             valid = strategy.SetVisualState(params, UpdateFlags::Quality) && lane->SendOne()
                 && strategy.SetProductCommit() && valid;
             (void)pixels(); // Low/Ultra索引均随产品缓存常驻。
-            auto lowDisplay = vtkSmartPointer<vtkPolyData>::New();
-            lowDisplay->DeepCopy(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput());
+            auto* lowInput = vtkPolyDataMapper::SafeDownCast(optimized)->GetInput();
+            vtkPoints* const lowPoints = lowInput ? lowInput->GetPoints() : nullptr;
+            vtkCellArray* const lowPolys = lowInput ? lowInput->GetPolys() : nullptr;
+            const vtkIdType lowPointCount = lowInput ? lowInput->GetNumberOfPoints() : 0;
+            const vtkIdType lowCellCount = lowInput ? lowInput->GetNumberOfCells() : 0;
             const auto beforeReturn = lane->GetStartCount();
             const auto buildsBeforeReturn = resources->GetResourceState().productBuildCount;
             params.isoQuality = VolumeQuality::Ultra;
@@ -1718,11 +1721,16 @@ int GetIsoIndexFailCount()
             params.isoQuality = VolumeQuality::Low;
             const auto startsBeforeLowReturn = lane->GetStartCount();
             // 第二次切回已缓存的 Low 同样是缓存命中契约：不得要求任务队列非空。
+            // 显示对象必须重新指向同一 Low 产品的点/面数组（身份，不是等值快照）。
             valid = strategy.SetVisualState(params, UpdateFlags::Quality)
                 && strategy.GetTransitionState().status == RenderProductStatus::Active
                 && lane->GetStartCount() == startsBeforeLowReturn
                 && strategy.SetProductCommit()
-                && SameIsoDisplayContent(vtkPolyDataMapper::SafeDownCast(optimized)->GetInput(), lowDisplay.GetPointer())
+                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()
+                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPoints() == lowPoints
+                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetPolys() == lowPolys
+                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetNumberOfPoints() == lowPointCount
+                && vtkPolyDataMapper::SafeDownCast(optimized)->GetInput()->GetNumberOfCells() == lowCellCount
                 && resources->GetResourceState().pendingBytes == 0 && valid;
             (void)pixels();
             const auto used = resources->GetResourceState();
