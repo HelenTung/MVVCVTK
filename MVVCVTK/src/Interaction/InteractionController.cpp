@@ -115,15 +115,20 @@ public:
     struct CallScope final {
         Impl& impl;
         const ActionContext& context;
+        // cancel/fallback/execute 三条回调路径共用本守卫：isTriggering 覆盖整个
+        // 回调期，回调内同步重入 TriggerDetailed 必须在 Busy 早退，不得建立第二个
+        // CallScope 清掉外层的 activeContext/marker/slot；正常与异常退出同样复位。
         CallScope(Impl& value,const ActionContext& current)
             : impl(value),context(current)
         {
+            impl.isTriggering=true;
             impl.m_activeContext=&context;
             impl.m_boundaryDisposition.reset();
             impl.m_currentTriggerFailed=false;
         }
         ~CallScope()
         {
+            impl.isTriggering=false;
             impl.m_activeContext=nullptr;
             impl.m_boundaryDisposition.reset();
             impl.m_currentTriggerFailed=false;
@@ -273,9 +278,16 @@ InteractionController::Impl::ImportBindingsDetailed(
     BindingPatch patch;
     {
         struct Guard {bool& flag;Guard(bool& v):flag(v){flag=true;}~Guard(){flag=false;}} guard(isImporting);
-        for(const auto& a:actions)for(const auto& b:a->info.bindings) {
-            InputBinding value;const auto choice=source.GetOverride(b.bindingKey,value);
-            patch.changes.push_back({b.bindingKey,choice,value,scope});
+        // GetOverride 是外部同步回调，可能调用 Stop 清空 actions；先取 bindingKey
+        // 值快照再逐项读取，避免迭代活跃容器时出现悬垂引用/迭代器。
+        std::vector<std::string> bindingKeys;
+        for(const auto& a:actions)for(const auto& b:a->info.bindings) bindingKeys.push_back(b.bindingKey);
+        for(const auto& bindingKey:bindingKeys) {
+            InputBinding value;
+            const auto choice=source.GetOverride(bindingKey,value);
+            // 回调可能已停止本控制器；停止后不再继续调用外部回调，也不提交候选。
+            if(!Valid()) return {BindingStatus::Failed,{}};
+            patch.changes.push_back({bindingKey,choice,value,scope});
         }
     }
     return ApplyBindingsDetailed(patch);
@@ -323,18 +335,15 @@ InteractionInternal::ActionTriggerOutcome InteractionController::Impl::TriggerDe
     }
     if(id=="interaction.cancel"&&cancelCapture) {
         const auto cancel=cancelCapture;
-        isTriggering=true;
         try {
             CallScope scope(*this,context);
             outcome=scope.Finish(cancel(context));
         }
         catch(...) {
-            isTriggering=false;
             outcome=InteractionInternal::ActionTriggerOutcome{};
             outcome.disposition=ActionTriggerDisposition::Failed;
             return outcome;
         }
-        isTriggering=false;
         if(outcome.disposition!=ActionTriggerDisposition::Unavailable||!Valid()) {
             return outcome;
         }
@@ -355,9 +364,12 @@ InteractionInternal::ActionTriggerOutcome InteractionController::Impl::TriggerDe
     }
     if(!selected) {
         if(isGeneric&&fallback) {
+            // Stop 会清空成员 fallback；本地副本让正在执行的有状态闭包及其捕获
+            // 资源存活到本次调用返回。
+            const auto fb=fallback;
             try {
                 CallScope scope(*this,context);
-                outcome=scope.Finish(fallback(id,context));
+                outcome=scope.Finish(fb(id,context));
             }
             catch(...) {
                 outcome=InteractionInternal::ActionTriggerOutcome{};
@@ -366,18 +378,15 @@ InteractionInternal::ActionTriggerOutcome InteractionController::Impl::TriggerDe
         }
         return outcome;
     }
-    isTriggering=true;
     try {
         CallScope scope(*this,context);
         outcome=scope.Finish(selected->execute(context));
     }
     catch(...) {
-        isTriggering=false;
         outcome=InteractionInternal::ActionTriggerOutcome{};
         outcome.disposition=ActionTriggerDisposition::Failed;
         return outcome;
     }
-    isTriggering=false;
     return outcome;
 }
 InteractionInternal::TriggerDispositionDelivery
