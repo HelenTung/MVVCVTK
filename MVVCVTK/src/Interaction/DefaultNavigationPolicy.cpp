@@ -1,20 +1,25 @@
 #include "DefaultNavigationPolicy.h"
 
+#include "Interaction/Internal/InteractionRoutingTypes.h"
+
 #include <cstdint>
 #include <memory>
 
 namespace {
 
+using InteractionInternal::RouterInteractionResult;
+
 void MergeResult(
-    InteractionResult& aggregate,
-    const InteractionResult& result) noexcept
+    RouterInteractionResult& aggregate,
+    const RouterInteractionResult& result) noexcept
 {
     aggregate.isHandled = aggregate.isHandled || result.isHandled;
     aggregate.isPropagationStopped =
         aggregate.isPropagationStopped || result.isPropagationStopped;
     if (!result.isSucceeded) {
         aggregate.isSucceeded = false;
-        if (aggregate.failureReason == InteractionFailureReason::None) {
+        if (aggregate.failureReason
+                == InteractionInternal::InteractionFailureReason::None) {
             aggregate.failureReason = result.failureReason;
         }
     }
@@ -54,9 +59,9 @@ public:
     }
 
     bool GetIsActive() const noexcept override { return m_handler.GetIsCaptureActive(); }
-    InteractionResult Send(const InteractionEvent& event) override
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
     {
-        return m_handler.Send(event);
+        return m_handler.Send(InteractionInternal::RouterEvent{event, std::nullopt});
     }
 
 private:
@@ -64,13 +69,13 @@ private:
     InteractionEventKind m_releaseKind;
 };
 
-InteractionResult GetAllocationFailure() noexcept
+RouterInteractionResult GetAllocationFailure() noexcept
 {
     return {
         true,
         true,
         false,
-        InteractionFailureReason::StateRejected };
+        InteractionInternal::InteractionFailureReason::StateRejected };
 }
 
 } // namespace
@@ -91,31 +96,33 @@ DefaultNavigationPolicy::DefaultNavigationPolicy(
 {
 }
 
-InteractionResult DefaultNavigationPolicy::Send(
-    const InteractionEvent& event)
+InteractionInternal::RouterInteractionResult DefaultNavigationPolicy::Send(
+    const InteractionInternal::RouterEvent& route)
 {
-    InteractionResult aggregate;
-    const auto from2D = m_viewer2D.Send(event);
+    const InteractionEvent& event=route.event;
+    RouterInteractionResult aggregate;
+    const auto from2D = m_viewer2D.Send(route);
     MergeResult(aggregate, from2D);
     if (event.eventKind != InteractionEventKind::Cancel
         && from2D.isHandled) {
         return aggregate;
     }
 
-    const auto from3D = m_viewer3D.Send(event);
+    const auto from3D = m_viewer3D.Send(route);
     MergeResult(aggregate, from3D);
     return aggregate;
 }
 
 InteractionDispatch DefaultNavigationPolicy::Route(
-    const InteractionEvent& event)
+    const InteractionInternal::RouterEvent& route)
 {
+    const InteractionEvent& event=route.event;
     const bool isPress =
         event.eventKind == InteractionEventKind::PrimaryPress
         || event.eventKind == InteractionEventKind::SecondaryPress
         || event.eventKind == InteractionEventKind::MiddlePress;
     if (!isPress) {
-        return { Send(event), nullptr };
+        return { Send(route), nullptr };
     }
 
     std::unique_ptr<IInteractionCapture> capture;
@@ -127,13 +134,11 @@ InteractionDispatch DefaultNavigationPolicy::Route(
         return { GetAllocationFailure(), nullptr };
     }
 
-    InteractionResult aggregate;
-    const auto from2D = m_viewer2D.Send(event);
+    RouterInteractionResult aggregate;
+    const auto from2D = m_viewer2D.Send(route);
     MergeResult(aggregate, from2D);
     if (from2D.isHandled) {
-        return {
-            aggregate,
-            from2D.isSucceeded ? std::move(capture) : nullptr };
+        return { aggregate, from2D.isSucceeded ? std::move(capture) : nullptr };
     }
 
     try {
@@ -143,7 +148,7 @@ InteractionDispatch DefaultNavigationPolicy::Route(
     catch (...) {
         return { GetAllocationFailure(), nullptr };
     }
-    const auto from3D = m_viewer3D.Send(event);
+    const auto from3D = m_viewer3D.Send(route);
     MergeResult(aggregate, from3D);
     return {
         aggregate,

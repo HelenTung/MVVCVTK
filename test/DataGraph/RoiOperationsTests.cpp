@@ -4,6 +4,7 @@
 #include <deque>
 #include <array>
 #include <cstring>
+#include "Data/Internal/RoiPreparedCandidate.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include <set>
@@ -15,6 +16,8 @@
 #include <climits>
 #include <random>
 #include <fstream>
+#include <thread>
+#include <atomic>
 
 int RunRoiTransformTests();
 
@@ -123,8 +126,10 @@ void ArchiveBundleAndTransform() {
     RoiTransformParams transform;transform.sourceToTarget[3]=1.1;auto request=f.Operation(*roi.roi,transform);request.output=RoiOutputMode::CreateNew;
     const auto moved=f.service.SetOperation(request);Require(moved.error==RoiError::None && f.Read(moved.rois[0])->GetContains({5.1,8,12}) && !f.Read(moved.rois[0])->GetContains({4,8,12}),"analytic transform silently rasterized a sub-voxel sphere");
     request=f.Operation(input,transform);const auto noResample=f.store.GetDataGraph().commitId;Require(f.service.SetOperation(request).error==RoiError::UnsupportedRoi && f.store.GetDataGraph().commitId==noResample,"voxel transform did not require an explicit precision choice");
-    const auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),f.Operation(input,RoiClearParams{}));auto changed=f.Operation(input,RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels});
-    Require(f.service.SetOperationCommit(changed,prepared).error==RoiError::InvalidRequest,"prepared output was submitted with different operation parameters");
+    const auto original=f.Operation(input,RoiClearParams{});const auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),original);auto changed=f.Operation(input,RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels});
+    Require(f.service.SetOperationCommit(changed,prepared,FeatureInternal::ComputeRoiPreparedSignature(original,prepared)).error==RoiError::InvalidRequest,"prepared output was submitted with different operation parameters");
+    const auto emptyCommit=f.store.GetDataGraph().commitId;
+    Require(f.service.SetOperationCommit(changed,prepared,std::string{}).error==RoiError::InvalidRequest && f.store.GetDataGraph().commitId==emptyCommit,"missing prepared evidence was accepted");
     transform.rasterize=true;request.params=transform;request.output=RoiOutputMode::CreateNew;Require(f.service.SetOperation(request).error==RoiError::None,"explicit voxel resampling failed");
     auto archive=RoiService::GetArchiveReader(f.store.GetDataGraph(),{{moved.rois[0].revision,"ct"}});Require(archive.reader && archive.reader->GetMetadata().rois[0].provenance.operationId=="transform-analytic" && !archive.reader->GetMetadata().rois[0].provenance.canonicalParameters.empty(),"archive operation provenance or parameters were lost");
 }
@@ -146,6 +151,32 @@ void MeshAndProjection(){
     RoiPrimitive contour;contour.shape=RoiShape::Contour;contour.contours={{{0,0},{1,1},{2,2}}};Require(RoiEvaluator::GetPreview(f.store.GetDataGraph(),{f.source,{{RoiNodeKind::Primitive,contour}}}).error==RoiError::InvalidGeometry,"collinear contour was accepted");
 }
 
+void MeshIndexConcurrentFirstGet(){
+    // Two legitimate workers must be able to build the first ROI mesh index
+    // for the same immutable mesh payload without racing the source-only impl.
+    Fixture f;std::vector<double> points;std::vector<std::uint64_t> triangles;
+    const auto cube=[&](double low,double high){const auto base=points.size()/3;for(int z=0;z<2;++z)for(int y=0;y<2;++y)for(int x=0;x<2;++x){points.push_back(x?high:low);points.push_back((y?high:low)*2);points.push_back((z?high:low)*3);}for(auto vertex:std::vector<std::uint64_t>{0,2,3,0,3,1,4,5,7,4,7,6,0,1,5,0,5,4,2,6,7,2,7,3,0,4,6,0,6,2,1,3,7,1,7,5})triangles.push_back(base+vertex);};
+    cube(1.5,6.5);cube(3.5,4.5);
+    const DataRevisionRef mesh{f.store.CreateDataEntityId(),1};
+    DataTransaction tx;tx.outputs.push_back({mesh.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(points,triangles)});
+    Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"concurrent mesh index fixture failed");
+    RoiOperationRequest request;request.source=f.source;request.output=RoiOutputMode::CreateNew;
+    RoiMeshParams params;params.mesh=mesh;request.params=params;
+    const auto graph=f.store.GetDataGraph();
+    std::atomic<int> ready{0};
+    std::array<RoiOperationResult,2> results;
+    const auto run=[&](int index){
+        ready.fetch_add(1,std::memory_order_acq_rel);
+        while(ready.load(std::memory_order_acquire)<2)std::this_thread::yield();
+        results[std::size_t(index)]=RoiService::GetOperation(graph,request);
+    };
+    std::thread first(run,0);std::thread second(run,1);
+    first.join();second.join();
+    Require(results[0].error==RoiError::None && results[1].error==RoiError::None
+        && results[0].rois.size()==1 && results[1].rois.size()==1
+        && results[0].rois.front().definition.nodes.size()==results[1].rois.front().definition.nodes.size(),
+        "concurrent first mesh index build changed the operation result");
+}
 void PrecisionAndLimits(){
     Fixture f;RoiPrimitive ellipse;ellipse.shape=RoiShape::EllipticCylinder;ellipse.localToSource={.03,0,0,4.2,0,.05,0,8.3,0,0,1,12,0,0,0,1};ellipse.depth={-.1,.1};
     auto read=RoiEvaluator::GetPreview(f.store.GetDataGraph(),{f.source,{{RoiNodeKind::Primitive,ellipse}}});Require(read.roi && read.roi->GetContains({4.2,8.3,12}) && !read.roi->GetContains({4.24,8.3,12}),"finite ellipse predicate is invalid");
@@ -453,9 +484,9 @@ void VgGrowth() {
     const auto graph=f.store.GetDataGraph();const auto stored=graph.view->GetData(selected.revision);
     Require(stored && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& i){return i.source==domain.revision;})
         && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& i){return i.source==barrier.revision;}),"grow ROI dependencies were not preserved");
-    request.params=params;auto candidate=RoiService::GetOperation(graph,request);const auto before=graph.commitId;
+    request.params=params;auto candidate=RoiService::GetOperation(graph,request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,candidate);const auto before=graph.commitId;
     params.grow->tolerancePercent=50;request.params=params;
-    Require(f.service.SetOperationCommit(request,candidate).error==RoiError::InvalidRequest && f.store.GetDataGraph().commitId==before,"prepared grow candidate accepted different parameters");
+    Require(f.service.SetOperationCommit(request,candidate,signature).error==RoiError::InvalidRequest && f.store.GetDataGraph().commitId==before,"prepared grow candidate accepted different parameters");
 
     params.grow.reset();params.range={0,15};Require(f.Count(run(params))==2,"legacy absolute range grow changed by default");
     params.grow=RoiGrowParams{};params.grow->tolerancePercent=-1;request.params=params;
@@ -1159,8 +1190,8 @@ void VgShapes() {
     Require(result.error==RoiError::None && f.Count(result.rois.front())==7,"absent kernel changed the default sphere");
     box.kernel=RoiMorphologyKernel::Box;box.radius=2;box.unit=RoiRadiusUnit::Millimetres;request.params=box;result=f.service.SetOperation(request);
     Require(result.error==RoiError::None && f.Count(result.rois.front())==15,"physical Box ignored spacing");
-    auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),request);box.kernel=RoiMorphologyKernel::Sphere;request.params=box;
-    Require(f.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest,"prepared kernel shape was not bound to its candidate");
+    auto prepared=RoiService::GetOperation(f.store.GetDataGraph(),request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,prepared);box.kernel=RoiMorphologyKernel::Sphere;request.params=box;
+    Require(f.service.SetOperationCommit(request,prepared,signature).error==RoiError::InvalidRequest,"prepared kernel shape was not bound to its candidate");
     box.kernel=static_cast<RoiMorphologyKernel>(255);request.params=box;
     Require(RoiService::GetOperation(f.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"invalid kernel accepted");
 
@@ -1292,15 +1323,16 @@ void VgAdaptive() {
     Require(linear.Count(limited)==5,"crack limiting box did not use inclusive source indices");
     const auto stored=linear.store.GetDataGraph().view->GetData(limited.revision);
     Require(stored && std::any_of(stored->inputs.begin(),stored->inputs.end(),[&](const auto& input){return input.source==seed.revision;}),"crack seed ROI was not retained as an input");
-    request.source=linear.source;request.params=params;const auto before=linear.store.GetDataGraph().commitId;auto prepared=RoiService::GetOperation(linear.store.GetDataGraph(),request);
+    request.source=linear.source;request.params=params;const auto before=linear.store.GetDataGraph().commitId;auto prepared=RoiService::GetOperation(linear.store.GetDataGraph(),request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,prepared);
     params.crack->qualityThreshold=.5;request.params=params;
-    Require(linear.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest && linear.store.GetDataGraph().commitId==before,"crack candidate accepted altered quality controls");
+    Require(linear.service.SetOperationCommit(request,prepared,signature).error==RoiError::InvalidRequest && linear.store.GetDataGraph().commitId==before,"crack candidate accepted altered quality controls");
     // T2: 每个批3新增adaptive/crack字段独立篡改；拒绝且commitId不变。
     const auto checkTamper=[&](Fixture& fixture,const RoiThresholdParams& base,const RoiThresholdParams& altered,const char* field){
         RoiOperationRequest original;original.source=fixture.source;original.output=RoiOutputMode::CreateNew;original.params=base;
         const auto candidate=RoiService::GetOperation(fixture.store.GetDataGraph(),original);Require(candidate.error==RoiError::None,"signature baseline preparation failed");
+        const auto signature=FeatureInternal::ComputeRoiPreparedSignature(original,candidate);
         const auto commit=fixture.store.GetDataGraph().commitId;original.params=altered;
-        if(fixture.service.SetOperationCommit(original,candidate).error!=RoiError::InvalidRequest || fixture.store.GetDataGraph().commitId!=commit)throw std::runtime_error(std::string("unsigned batch3 parameter: ")+field);
+        if(fixture.service.SetOperationCommit(original,candidate,signature).error!=RoiError::InvalidRequest || fixture.store.GetDataGraph().commitId!=commit)throw std::runtime_error(std::string("unsigned batch3 parameter: ")+field);
     };
     RoiThresholdParams adaptiveBase;adaptiveBase.mode=RoiThresholdMode::AdaptivePolygon;adaptiveBase.adaptive=RoiAdaptiveParams{};adaptiveBase.adaptive->initialPrimitive=contour;
     // polygon baseline must have a closed ring (the earlier line fixture has two points).
@@ -1637,9 +1669,9 @@ void VgBoundary() {    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimens
         Require(filtered->GetContains({12.-y,-17.+x*.5,23.+z*2.})==expected,"smoothing lost voxel units or the rotated source transform");}
     smooth.smoothing->strength=0;request.params=smooth;result=cube.service.SetOperation(request);
     Require(result.error==RoiError::None && cube.Count(result.rois.front())==27,"zero smoothing changed the original ROI");
-    smooth.smoothing->strength=1;request.params=smooth;const auto prepared=RoiService::GetOperation(cube.store.GetDataGraph(),request);
+    smooth.smoothing->strength=1;request.params=smooth;const auto prepared=RoiService::GetOperation(cube.store.GetDataGraph(),request);const auto signature=FeatureInternal::ComputeRoiPreparedSignature(request,prepared);
     smooth.smoothing->strength=.5;request.params=smooth;const auto before=cube.store.GetDataGraph().commitId;
-    Require(cube.service.SetOperationCommit(request,prepared).error==RoiError::InvalidRequest && cube.store.GetDataGraph().commitId==before,"smoothing candidate accepted a different strength");
+    Require(cube.service.SetOperationCommit(request,prepared,signature).error==RoiError::InvalidRequest && cube.store.GetDataGraph().commitId==before,"smoothing candidate accepted a different strength");
     smooth.smoothing->strength=-1;request.params=smooth;
     Require(RoiService::GetOperation(cube.store.GetDataGraph(),request).error==RoiError::InvalidRequest,"negative smoothing strength accepted");
     smooth.smoothing->strength=1;request.params=smooth;unsigned checks=0;request.getCancelled=[&]{return ++checks>3;};
@@ -1650,5 +1682,5 @@ void VgBoundary() {    GridGeometry3D grid;grid.extent={0,8,0,2,0,2};grid.dimens
 int main(int argc,char** argv) {try {if(argc==2 && std::string(argv[1])=="transform")return RunRoiTransformTests();if(argc==2 && std::string(argv[1])=="r15-grow"){GrowPendingOrder();return 0;}if(argc==2 && std::string(argv[1])=="r15-morph"){MorphologyEdtPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-line"){AdaptiveLineBlockPath();return 0;}if(argc==2 && std::string(argv[1])=="r15-refine"){RefinementBvhMatchesScan();return 0;}
 if(argc==2 && std::string(argv[1])=="r15-mesh"){MeshParallelSlices();return 0;}
 if(argc==2 && std::string(argv[1])=="r19-mesh-rows"){MeshRowSweepMatchesVoxel();return 0;}
-if(argc==2 && std::string(argv[1])=="r20-review"){ReviewRound2Fixes();return 0;}
-if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="grow-parallel-mask"){GrowParallelMaskMatchesBfs();return 0;}if(argc==2 && std::string(argv[1])=="seed-grow-bitmap-mask"){SeedGrowBitmapMatchesDequeBfs();return 0;}if(argc==11 && std::string(argv[1])=="seed-grow-mask-hash"){SeedGrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]),std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==3 && std::string(argv[1])=="grow-parallel-bench"){GrowParallelBenchmark(std::stoi(argv[2]));return 0;}if(argc==6 && std::string(argv[1])=="grow-parallel-bench-raw"){GrowParallelBenchmarkRaw(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]));return 0;}if(argc==8 && std::string(argv[1])=="component-mask-hash"){ComponentMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==8 && std::string(argv[1])=="threshold-mask-hash"){ThresholdMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==11 && std::string(argv[1])=="grow-parallel-bench-hash"){GrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stoi(argv[7])!=0,std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowParallelMaskMatchesBfs();SeedGrowBitmapMatchesDequeBfs();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();MeshRowSweepMatchesVoxel();ReviewRound2Fixes();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}
+if(argc==2 && std::string(argv[1])=="r20-review"){ReviewRound2Fixes();return 0;}if(argc==2 && std::string(argv[1])=="r21-mesh-index-concurrent"){MeshIndexConcurrentFirstGet();return 0;}
+if(argc==2 && std::string(argv[1])=="r16-affine"){AdaptiveLineRandomAffine();return 0;}if(argc==2 && std::string(argv[1])=="r16-parallel"){ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();return 0;}if(argc==2 && std::string(argv[1])=="r15"){GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();ParallelWaitProbe();ParallelThreadCreateFailureSites();AdaptiveLineRandomAffine();return 0;}if(argc==3 && std::string(argv[1])=="refine-axis"){const std::string axis=argv[2];Require(axis=="x" || axis=="y" || axis=="z","invalid refinement test axis");RefinementAxisPermutation(axis=="x"?0:axis=="y"?1:2);return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive-scale"){VgAdaptiveGrayScale();return 0;}if(argc==2 && std::string(argv[1])=="vg-presentation"){VgPresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary"){VgBoundary();return 0;}if(argc==2 && std::string(argv[1])=="vg-adaptive"){VgAdaptive();return 0;}if(argc==2 && std::string(argv[1])=="vg-shapes"){VgShapes();return 0;}if(argc==2 && std::string(argv[1])=="vg-growth"){VgGrowth();return 0;}if(argc==2 && std::string(argv[1])=="grow-parallel-mask"){GrowParallelMaskMatchesBfs();return 0;}if(argc==2 && std::string(argv[1])=="seed-grow-bitmap-mask"){SeedGrowBitmapMatchesDequeBfs();return 0;}if(argc==11 && std::string(argv[1])=="seed-grow-mask-hash"){SeedGrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]),std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==3 && std::string(argv[1])=="grow-parallel-bench"){GrowParallelBenchmark(std::stoi(argv[2]));return 0;}if(argc==6 && std::string(argv[1])=="grow-parallel-bench-raw"){GrowParallelBenchmarkRaw(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]));return 0;}if(argc==8 && std::string(argv[1])=="component-mask-hash"){ComponentMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==8 && std::string(argv[1])=="threshold-mask-hash"){ThresholdMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stod(argv[7]));return 0;}if(argc==11 && std::string(argv[1])=="grow-parallel-bench-hash"){GrowMaskHash(argv[2],std::stoi(argv[3]),std::stoi(argv[4]),std::stoi(argv[5]),std::stod(argv[6]),std::stoi(argv[7])!=0,std::stoi(argv[8]),std::stoi(argv[9]),std::stoi(argv[10]));return 0;}if(argc==2 && std::string(argv[1])=="successors"){ComponentSuccessors();return 0;}if(argc==2 && std::string(argv[1])=="clipping"){FinalClipping();return 0;}if(argc==2 && std::string(argv[1])=="integer-range"){IntegerRanges();return 0;}if(argc==2 && std::string(argv[1])=="endpoints"){IndexEndpoints();return 0;}if(argc==2 && std::string(argv[1])=="islands"){Islands();return 0;}if(argc==2 && std::string(argv[1])=="processing"){ProcessingRegression();return 0;}if(argc==2 && std::string(argv[1])=="compressed"){Compressed();return 0;}Morphology();ComponentsAndHoles();GrowParallelMaskMatchesBfs();SeedGrowBitmapMatchesDequeBfs();GrowPendingOrder();MorphologyEdtPath();AdaptiveLineBlockPath();RefinementBvhMatchesScan();MeshParallelSlices();MeshRowSweepMatchesVoxel();ReviewRound2Fixes();ParallelWaitProbe();ParallelThreadCreateFailureSites();ParallelQuerySiteFailure();LocalConflictAndHistory();ShapesAndTriangles();Archive();ArchiveBundleAndTransform();MeshAndProjection();MeshIndexConcurrentFirstGet();PrecisionAndLimits();return 0;}catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}}

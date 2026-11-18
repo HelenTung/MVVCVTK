@@ -1,4 +1,5 @@
 #include "Interaction/InteractionControllerAccess.h"
+#include "Interaction/Internal/InteractionRoutingTypes.h"
 #include "Interaction/InputBindingMatch.h"
 #include <algorithm>
 #include <map>
@@ -6,8 +7,73 @@
 #include <thread>
 
 namespace {
+InteractionInternal::ActionTriggerDisposition MapPublicTriggerResult(
+    const ActionTriggerResult& result) noexcept
+{
+    using InteractionInternal::ActionTriggerDisposition;
+    if (result.admission == ActionAdmissionStatus::Rejected) {
+        return ActionTriggerDisposition::Unavailable;
+    }
+    if (!result.finalStatus) return ActionTriggerDisposition::Accepted;
+    switch (*result.finalStatus) {
+    case ActionFinalStatus::Completed: return ActionTriggerDisposition::Completed;
+    case ActionFinalStatus::Failed: return ActionTriggerDisposition::AcceptedFailed;
+    case ActionFinalStatus::Cancelled: return ActionTriggerDisposition::AcceptedCancelled;
+    }
+    return ActionTriggerDisposition::Unavailable;
+}
+ActionTriggerResult ToPublicTriggerResult(
+    const InteractionInternal::ActionTriggerOutcome& outcome) noexcept
+{
+    switch (outcome.disposition) {
+    case InteractionInternal::ActionTriggerDisposition::Completed:
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            ActionFinalStatus::Completed, outcome.requestId);
+    case InteractionInternal::ActionTriggerDisposition::Accepted:
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            std::nullopt, outcome.requestId);
+    case InteractionInternal::ActionTriggerDisposition::AcceptedFailed:
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            ActionFinalStatus::Failed, outcome.requestId);
+    case InteractionInternal::ActionTriggerDisposition::AcceptedCancelled:
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            ActionFinalStatus::Cancelled, outcome.requestId);
+    default:
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,
+            std::nullopt, outcome.requestId);
+    }
+}
 bool SameScope(const BindingScope& a,const BindingScope& b) {
     return a.viewId==b.viewId&&a.viewClass==b.viewClass&&a.area==b.area;
+}
+std::string GetInternalBindingMessage(
+    const InteractionInternal::BindingUpdateResult& result)
+{
+    using InteractionInternal::BindingStatus;
+    if (result.status == BindingStatus::Applied) return {};
+    if (!result.diagnostics.empty()) {
+        const auto& diagnostic = result.diagnostics.front();
+        if (!diagnostic.conflictingKey.empty()) {
+            return "binding conflict: " + diagnostic.conflictingKey;
+        }
+        if (!diagnostic.bindingKey.empty()) return diagnostic.bindingKey;
+    }
+    switch (result.status) {
+    case BindingStatus::Invalid: return "invalid binding";
+    case BindingStatus::Conflict: return "binding conflict";
+    case BindingStatus::Unsupported: return "unsupported binding";
+    case BindingStatus::Busy: return "binding update busy";
+    case BindingStatus::Failed: return "binding update failed";
+    case BindingStatus::Applied: return {};
+    }
+    return {};
+}
+BindingUpdateResult ToPublicBindingResult(
+    const InteractionInternal::BindingUpdateResult& result)
+{
+    return BindingUpdateResult{
+        result.status == InteractionInternal::BindingStatus::Applied,
+        GetInternalBindingMessage(result) };
 }
 bool Applies(const BindingScope& scope,const BindingScope& view) {
     return scope.area==view.area&&(scope.viewId.empty()||scope.viewId==view.viewId)
@@ -31,6 +97,9 @@ public:
     bool isTriggering=false;
     bool isApplying=false;
     bool isImporting=false;
+    const ActionContext* m_activeContext=nullptr;
+    std::optional<InteractionInternal::ActionTriggerDisposition> m_boundaryDisposition;
+    bool m_currentTriggerFailed=false;
     std::function<void()> onBindingsChanged;
     std::function<ActionTriggerResult(std::string_view,const ActionContext&)> fallback;
     std::function<ActionTriggerResult(const ActionContext&)> cancelCapture;
@@ -43,6 +112,48 @@ public:
     std::function<std::shared_ptr<ViewNavigation>(const std::string&)> getNavigation;
     std::function<NavigationStatus(const std::string&,std::shared_ptr<ViewNavigation>)> setNavigation;
     bool Valid() const { return isValid&&owner==std::this_thread::get_id(); }
+    struct CallScope final {
+        Impl& impl;
+        const ActionContext& context;
+        // cancel/fallback/execute 三条回调路径共用本守卫：isTriggering 覆盖整个
+        // 回调期，回调内同步重入 TriggerDetailed 必须在 Busy 早退，不得建立第二个
+        // CallScope 清掉外层的 activeContext/marker/slot；正常与异常退出同样复位。
+        CallScope(Impl& value,const ActionContext& current)
+            : impl(value),context(current)
+        {
+            impl.isTriggering=true;
+            impl.m_activeContext=&context;
+            impl.m_boundaryDisposition.reset();
+            impl.m_currentTriggerFailed=false;
+        }
+        ~CallScope()
+        {
+            impl.isTriggering=false;
+            impl.m_activeContext=nullptr;
+            impl.m_boundaryDisposition.reset();
+            impl.m_currentTriggerFailed=false;
+        }
+        InteractionInternal::ActionTriggerOutcome Finish(
+            const ActionTriggerResult& result) const noexcept
+        {
+            InteractionInternal::ActionTriggerOutcome outcome;
+            outcome.requestId=result.requestId;
+            if(impl.m_currentTriggerFailed) {
+                outcome.disposition=InteractionInternal::ActionTriggerDisposition::Failed;
+            } else if(impl.m_boundaryDisposition) {
+                outcome.disposition=*impl.m_boundaryDisposition;
+            } else {
+                outcome.disposition=MapPublicTriggerResult(result);
+            }
+            return outcome;
+        }
+    };
+    InteractionInternal::ActionTriggerOutcome TriggerDetailed(
+        std::string_view id,const ActionContext& context);
+    InteractionInternal::TriggerDispositionDelivery SetBoundaryDisposition(
+        const ActionContext& context,
+        InteractionInternal::ActionTriggerDisposition disposition) noexcept;
+    bool MarkTriggerFailed(const ActionContext& context) noexcept;
     void NotifyBindingsChanged() {
         if(!onBindingsChanged)return;
         struct Guard {bool& flag;bool previous;~Guard(){flag=previous;}} guard{isApplying,isApplying};
@@ -75,7 +186,7 @@ public:
             if(value.isEnabled) value.binding=c.binding;
         }
         if(value.isEnabled&&!b.supportedTriggers.empty()&&std::find(b.supportedTriggers.begin(),b.supportedTriggers.end(),value.binding.trigger)==b.supportedTriggers.end()) {
-            value.isEnabled=false;value.status=InputBindingStatus::Unsupported;
+            value.isEnabled=false;
         }
         return value;
     }
@@ -101,33 +212,200 @@ public:
         for(const auto& entry:cache)if(SameScope(entry.scope,scope))return entry.values;
         cache.push_back({scope,Bindings(scope,changes)});return cache.back().values;
     }
-    BindingUpdateResult Check(const std::vector<BindingChange>& candidate) const {
-        BindingUpdateResult result{InputBindingStatus::Applied,{}};
+    InteractionInternal::BindingUpdateResult Check(
+        const std::vector<BindingChange>& candidate) const {
+        using InteractionInternal::BindingStatus;
+        InteractionInternal::BindingUpdateResult result{BindingStatus::Applied,{}};
         for(const auto& c:candidate) {
             if(c.bindingKey.empty()||c.choice>InputBindingOverride::Disable||c.scope.area>InputArea::Application
                 ||c.scope.viewClass>InteractionViewClass::ThreeD
                 ||(c.choice==InputBindingOverride::Replace&&!InputBindingMatch::Valid(c.binding))) {
-                result.status=InputBindingStatus::Invalid;result.diagnostics.push_back({c.bindingKey,{},{},result.status});continue;
+                result.status=BindingStatus::Invalid;result.diagnostics.push_back({c.bindingKey,{},{},result.status});continue;
             }
             for(const auto& e:actions) for(const auto& b:e->info.bindings) if(b.bindingKey==c.bindingKey
                 &&c.choice==InputBindingOverride::Replace&&!b.supportedTriggers.empty()
                 &&std::find(b.supportedTriggers.begin(),b.supportedTriggers.end(),c.binding.trigger)==b.supportedTriggers.end()) {
-                result.status=InputBindingStatus::Unsupported;result.diagnostics.push_back({c.bindingKey,{},{},result.status});
+                result.status=BindingStatus::Unsupported;result.diagnostics.push_back({c.bindingKey,{},{},result.status});
             }
         }
-        if(result.status!=InputBindingStatus::Applied) return result;
+        if(result.status!=BindingStatus::Applied) return result;
         auto testViews=views;
         if(testViews.empty()) testViews={{"",InteractionViewClass::Slice},{"",InteractionViewClass::ThreeD}};
         for(const auto& v:testViews) for(const auto area:{InputArea::View,InputArea::Text,InputArea::Modal,InputArea::Application}) {
             auto scope=Scope(v.id,area);scope.viewClass=v.viewClass;const auto values=Bindings(scope,candidate);
             for(const auto& b:values) if(b.hasConflict) {
-                result.status=InputBindingStatus::Conflict;
+                result.status=BindingStatus::Conflict;
                 result.diagnostics.push_back({b.bindingKey,{},v.id,result.status});
             }
         }
         return result;
     }
+    InteractionInternal::BindingUpdateResult ApplyBindingsDetailed(
+        const BindingPatch& patch);
+    InteractionInternal::BindingUpdateResult ImportBindingsDetailed(
+        const IInputBindings& source,const BindingScope& scope);
+    InteractionInternal::BindingUpdateResult LoadSettingsDetailed(
+        const InteractionSettings& settings);
 };
+InteractionInternal::BindingUpdateResult
+InteractionController::Impl::ApplyBindingsDetailed(const BindingPatch& patch)
+{
+    using InteractionInternal::BindingStatus;
+    if(!Valid()) return {BindingStatus::Failed,{}};
+    if(isTriggering||isApplying||isImporting) return {BindingStatus::Busy,{}};
+    struct Guard {bool& flag;Guard(bool& v):flag(v){flag=true;}~Guard(){flag=false;}} guard(isApplying);
+    auto candidate=changes;
+    for(const auto& c:patch.changes) {
+        if(c.bindingKey.empty()||c.choice>InputBindingOverride::Disable
+            ||c.scope.area>InputArea::Application||c.scope.viewClass>InteractionViewClass::ThreeD)
+            return {BindingStatus::Invalid,{{c.bindingKey,{},{},BindingStatus::Invalid}}};
+        candidate.erase(std::remove_if(candidate.begin(),candidate.end(),[&](const auto& p){return p.bindingKey==c.bindingKey&&SameScope(p.scope,c.scope);}),candidate.end());
+        if(c.choice!=InputBindingOverride::UseDefault) candidate.push_back(c);
+    }
+    auto result=Check(candidate);
+    if(result.status==BindingStatus::Applied) {
+        changes=std::move(candidate);cache.clear();
+        if(onBindingsChanged)onBindingsChanged();
+    }
+    return result;
+}
+InteractionInternal::BindingUpdateResult
+InteractionController::Impl::ImportBindingsDetailed(
+    const IInputBindings& source,const BindingScope& scope)
+{
+    using InteractionInternal::BindingStatus;
+    if(!Valid()||isImporting||isApplying||isTriggering)return {BindingStatus::Busy,{}};
+    BindingPatch patch;
+    {
+        struct Guard {bool& flag;Guard(bool& v):flag(v){flag=true;}~Guard(){flag=false;}} guard(isImporting);
+        // GetOverride 是外部同步回调，可能调用 Stop 清空 actions；先取 bindingKey
+        // 值快照再逐项读取，避免迭代活跃容器时出现悬垂引用/迭代器。
+        std::vector<std::string> bindingKeys;
+        for(const auto& a:actions)for(const auto& b:a->info.bindings) bindingKeys.push_back(b.bindingKey);
+        for(const auto& bindingKey:bindingKeys) {
+            InputBinding value;
+            const auto choice=source.GetOverride(bindingKey,value);
+            // 回调可能已停止本控制器；停止后不再继续调用外部回调，也不提交候选。
+            if(!Valid()) return {BindingStatus::Failed,{}};
+            patch.changes.push_back({bindingKey,choice,value,scope});
+        }
+    }
+    return ApplyBindingsDetailed(patch);
+}
+InteractionInternal::BindingUpdateResult
+InteractionController::Impl::LoadSettingsDetailed(const InteractionSettings& settings)
+{
+    using InteractionInternal::BindingStatus;
+    if(!Valid()||isTriggering||isApplying||isImporting) return {BindingStatus::Failed,{}};
+    struct Guard {bool& flag;Guard(bool& v):flag(v){flag=true;}~Guard(){flag=false;}} guard(isApplying);
+    auto result=Check(settings.bindings);if(result.status!=BindingStatus::Applied) return result;
+    std::vector<std::pair<std::shared_ptr<ViewNavigation>,NavigationOptions>> previous;
+    for(const auto& entry:settings.navigation) {
+        ViewNavigation check;if(check.SetOptions(entry.options)!=NavigationStatus::Applied) return {BindingStatus::Invalid,{}};
+        const auto found=std::find_if(views.begin(),views.end(),[&](const auto& v){return v.id==entry.viewId;});
+        if(found==views.end()||!getNavigation) return {BindingStatus::Invalid,{}};
+        const auto n=getNavigation(entry.viewId);if(!n) return {BindingStatus::Invalid,{}};
+        previous.emplace_back(n,n->GetOptions());
+    }
+    for(std::size_t i=0;i<previous.size();++i) if(previous[i].first->SetOptions(settings.navigation[i].options)!=NavigationStatus::Applied) {
+        for(std::size_t j=0;j<i;++j) (void)previous[j].first->SetOptions(previous[j].second);
+        return {BindingStatus::Busy,{}};
+    }
+    changes=settings.bindings;cache.clear();if(onBindingsChanged)onBindingsChanged();return result;
+}
+InteractionInternal::ActionTriggerOutcome InteractionController::Impl::TriggerDetailed(
+    const std::string_view id,const ActionContext& context)
+{
+    using InteractionInternal::ActionTriggerDisposition;
+    InteractionInternal::ActionTriggerOutcome outcome;
+    if(!Valid()) return outcome;
+    if(context.viewId.empty()
+        && (id.substr(0,11)=="navigation."||id.substr(0,12)=="interaction.")) {
+        outcome.disposition=ActionTriggerDisposition::Invalid;
+        return outcome;
+    }
+    if(!context.viewId.empty()
+        && std::none_of(views.begin(),views.end(),[&](const auto& v){return v.id==context.viewId;})) {
+        outcome.disposition=ActionTriggerDisposition::Invalid;
+        return outcome;
+    }
+    if(isTriggering||isApplying||isImporting) {
+        outcome.disposition=ActionTriggerDisposition::Busy;
+        return outcome;
+    }
+    if(id=="interaction.cancel"&&cancelCapture) {
+        const auto cancel=cancelCapture;
+        try {
+            CallScope scope(*this,context);
+            outcome=scope.Finish(cancel(context));
+        }
+        catch(...) {
+            outcome=InteractionInternal::ActionTriggerOutcome{};
+            outcome.disposition=ActionTriggerDisposition::Failed;
+            return outcome;
+        }
+        if(outcome.disposition!=ActionTriggerDisposition::Unavailable||!Valid()) {
+            return outcome;
+        }
+    }
+    const auto ownerIt=owners.find(context.viewId);
+    const std::string owner=ownerIt==owners.end()?std::string{}:ownerIt->second;
+    const bool isGeneric=id.substr(0,12)=="interaction.";
+    std::shared_ptr<Entry> selected;
+    for(const auto& e:actions) if(e->info.actionId==id&&e->execute&&e->info.isTriggerable
+        &&(!isGeneric||e->info.ownerId==owner)
+        &&(!e->info.isCurrentToolCommand||e->info.ownerId==owner)
+        &&(e->views.empty()||std::find(e->views.begin(),e->views.end(),context.viewId)!=e->views.end())) {
+        if(selected) {
+            outcome.disposition=ActionTriggerDisposition::Invalid;
+            return outcome;
+        }
+        selected=e;
+    }
+    if(!selected) {
+        if(isGeneric&&fallback) {
+            // Stop 会清空成员 fallback；本地副本让正在执行的有状态闭包及其捕获
+            // 资源存活到本次调用返回。
+            const auto fb=fallback;
+            try {
+                CallScope scope(*this,context);
+                outcome=scope.Finish(fb(id,context));
+            }
+            catch(...) {
+                outcome=InteractionInternal::ActionTriggerOutcome{};
+                outcome.disposition=ActionTriggerDisposition::Failed;
+            }
+        }
+        return outcome;
+    }
+    try {
+        CallScope scope(*this,context);
+        outcome=scope.Finish(selected->execute(context));
+    }
+    catch(...) {
+        outcome=InteractionInternal::ActionTriggerOutcome{};
+        outcome.disposition=ActionTriggerDisposition::Failed;
+        return outcome;
+    }
+    return outcome;
+}
+InteractionInternal::TriggerDispositionDelivery
+InteractionController::Impl::SetBoundaryDisposition(
+    const ActionContext& context,
+    const InteractionInternal::ActionTriggerDisposition disposition) noexcept
+{
+    if(!Valid()) return InteractionInternal::TriggerDispositionDelivery::ContextRejected;
+    if(m_activeContext!=&context) return InteractionInternal::TriggerDispositionDelivery::ContextRejected;
+    m_boundaryDisposition=disposition;
+    return InteractionInternal::TriggerDispositionDelivery::Delivered;
+}
+bool InteractionController::Impl::MarkTriggerFailed(
+    const ActionContext& context) noexcept
+{
+    if(m_activeContext!=&context) return false;
+    m_currentTriggerFailed=true;
+    return true;
+}
 InteractionController::InteractionController():m_impl(std::make_unique<Impl>()) {
     const std::pair<const char*,InputBinding> commands[]{
         {"interaction.confirm",{InputTriggerKind::KeyPress,InputMouseButton::None,0,7,13}},
@@ -142,35 +420,10 @@ InteractionController::InteractionController():m_impl(std::make_unique<Impl>()) 
 }
 InteractionController::~InteractionController()=default;
 BindingUpdateResult InteractionController::ApplyBindings(const BindingPatch& patch) {
-    if(!m_impl->Valid()) return {InputBindingStatus::Failed,{}};
-    if(m_impl->isTriggering||m_impl->isApplying||m_impl->isImporting) return {InputBindingStatus::Busy,{}};
-    struct Guard {bool& flag;Guard(bool& v):flag(v){flag=true;}~Guard(){flag=false;}} guard(m_impl->isApplying);
-    auto candidate=m_impl->changes;
-    for(const auto& c:patch.changes) {
-        if(c.bindingKey.empty()||c.choice>InputBindingOverride::Disable
-            ||c.scope.area>InputArea::Application||c.scope.viewClass>InteractionViewClass::ThreeD)
-            return {InputBindingStatus::Invalid,{{c.bindingKey,{},{},InputBindingStatus::Invalid}}};
-        candidate.erase(std::remove_if(candidate.begin(),candidate.end(),[&](const auto& p){return p.bindingKey==c.bindingKey&&SameScope(p.scope,c.scope);}),candidate.end());
-        if(c.choice!=InputBindingOverride::UseDefault) candidate.push_back(c);
-    }
-    auto result=m_impl->Check(candidate);
-    if(result.status==InputBindingStatus::Applied) {
-        m_impl->changes=std::move(candidate);m_impl->cache.clear();
-        if(m_impl->onBindingsChanged)m_impl->onBindingsChanged();
-    }
-    return result;
+    return ToPublicBindingResult(m_impl->ApplyBindingsDetailed(patch));
 }
 BindingUpdateResult InteractionController::ImportBindings(const IInputBindings& source,const BindingScope& scope) {
-    if(!m_impl->Valid()||m_impl->isImporting||m_impl->isApplying||m_impl->isTriggering)return {InputBindingStatus::Busy,{}};
-    BindingPatch patch;
-    {
-        struct Guard {bool& flag;Guard(bool& v):flag(v){flag=true;}~Guard(){flag=false;}} guard(m_impl->isImporting);
-        for(const auto& a:GetActions())for(const auto& b:a.bindings) {
-            InputBinding value;const auto choice=source.GetOverride(b.bindingKey,value);
-            patch.changes.push_back({b.bindingKey,choice,value,scope});
-        }
-    }
-    return ApplyBindings(patch);
+    return ToPublicBindingResult(m_impl->ImportBindingsDetailed(source,scope));
 }
 std::vector<EffectiveBinding> InteractionController::GetBindings(const BindingScope& scope) const {
     if(!m_impl->Valid()) return {};
@@ -195,32 +448,7 @@ NavigationStatus InteractionController::SetNavigation(const std::string& id,std:
     return m_impl->Valid()&&m_impl->setNavigation?m_impl->setNavigation(id,std::move(n)):NavigationStatus::Unbound;
 }
 ActionTriggerResult InteractionController::Trigger(std::string_view id,const ActionContext& context) {
-    if(!m_impl->Valid()) return {};
-    if(context.viewId.empty()&&(id.substr(0,11)=="navigation."||id.substr(0,12)=="interaction."))return {ActionTriggerStatus::Invalid,0};
-    if(!context.viewId.empty()&&std::none_of(m_impl->views.begin(),m_impl->views.end(),[&](const auto& v){return v.id==context.viewId;}))return {ActionTriggerStatus::Invalid,0};
-    if(m_impl->isTriggering||m_impl->isApplying||m_impl->isImporting) return {ActionTriggerStatus::Busy,0};
-    if(id=="interaction.cancel"&&m_impl->cancelCapture) {
-        const auto cancel=m_impl->cancelCapture;m_impl->isTriggering=true;
-        ActionTriggerResult result;
-        try { result=cancel(context); } catch(...) { result={ActionTriggerStatus::Failed,0}; }
-        m_impl->isTriggering=false;
-        if(result.status!=ActionTriggerStatus::Unavailable||!m_impl->Valid())return result;
-    }
-    const auto owner=InteractionControllerAccess::GetOwner(*this,context.viewId);
-    const bool isGeneric=id.substr(0,12)=="interaction.";
-    std::shared_ptr<Impl::Entry> selected;
-    for(const auto& e:m_impl->actions) if(e->info.actionId==id&&e->execute&&e->info.isTriggerable
-        &&(!isGeneric||e->info.ownerId==owner)
-        &&(!e->info.isCurrentToolCommand||e->info.ownerId==owner)
-        &&(e->views.empty()||std::find(e->views.begin(),e->views.end(),context.viewId)!=e->views.end())) {
-        if(selected) return {ActionTriggerStatus::Invalid,0};selected=e;
-    }
-    if(!selected) return isGeneric&&m_impl->fallback?m_impl->fallback(id,context):ActionTriggerResult{};
-    m_impl->isTriggering=true;
-    ActionTriggerResult result;
-    try { result=selected->execute(context); } catch(...) { result={ActionTriggerStatus::Failed,0}; }
-    m_impl->isTriggering=false;
-    return result;
+    return ToPublicTriggerResult(m_impl->TriggerDetailed(id,context));
 }
 bool InteractionController::RegisterAction(ApplicationAction a) {
     if(!m_impl->Valid()||m_impl->isTriggering||m_impl->isApplying||m_impl->isImporting||!a.execute||a.info.actionId.empty()||a.info.ownerId.empty()) return false;
@@ -243,20 +471,7 @@ InteractionSettings InteractionController::GetSettings() const {
     return out;
 }
 BindingUpdateResult InteractionController::LoadSettings(const InteractionSettings& settings) {
-    if(!m_impl->Valid()||m_impl->isTriggering||m_impl->isApplying||m_impl->isImporting) return {InputBindingStatus::Failed,{}};
-    struct Guard {bool& flag;Guard(bool& v):flag(v){flag=true;}~Guard(){flag=false;}} guard(m_impl->isApplying);
-    auto result=m_impl->Check(settings.bindings);if(result.status!=InputBindingStatus::Applied) return result;
-    std::vector<std::pair<std::shared_ptr<ViewNavigation>,NavigationOptions>> previous;
-    for(const auto& entry:settings.navigation) {
-        ViewNavigation check;if(check.SetOptions(entry.options)!=NavigationStatus::Applied) return {InputBindingStatus::Invalid,{}};
-        const auto n=GetNavigation(entry.viewId);if(!n) return {InputBindingStatus::Invalid,{}};
-        previous.emplace_back(n,n->GetOptions());
-    }
-    for(std::size_t i=0;i<previous.size();++i) if(previous[i].first->SetOptions(settings.navigation[i].options)!=NavigationStatus::Applied) {
-        for(std::size_t j=0;j<i;++j) (void)previous[j].first->SetOptions(previous[j].second);
-        return {InputBindingStatus::Busy,{}};
-    }
-    m_impl->changes=settings.bindings;m_impl->cache.clear();if(m_impl->onBindingsChanged)m_impl->onBindingsChanged();return result;
+    return ToPublicBindingResult(m_impl->LoadSettingsDetailed(settings));
 }
 void InteractionControllerAccess::Start(InteractionController& c,std::vector<InteractionView> views,
     std::function<std::shared_ptr<ViewNavigation>(const std::string&)> get,
@@ -314,6 +529,38 @@ bool InteractionControllerAccess::SetOwner(InteractionController& c,const std::s
 }
 std::string InteractionControllerAccess::GetOwner(const InteractionController& c,const std::string& view) {
     const auto found=c.m_impl->owners.find(view);return found==c.m_impl->owners.end()?std::string{}:found->second;
+}
+InteractionInternal::ActionTriggerOutcome InteractionControllerAccess::TriggerDetailed(
+    InteractionController& c,std::string_view id,const ActionContext& context)
+{
+    return c.m_impl->TriggerDetailed(id,context);
+}
+InteractionInternal::BindingUpdateResult InteractionControllerAccess::ApplyBindingsDetailed(
+    InteractionController& c,const BindingPatch& patch)
+{
+    return c.m_impl->ApplyBindingsDetailed(patch);
+}
+InteractionInternal::BindingUpdateResult InteractionControllerAccess::ImportBindingsDetailed(
+    InteractionController& c,const IInputBindings& source,const BindingScope& scope)
+{
+    return c.m_impl->ImportBindingsDetailed(source,scope);
+}
+InteractionInternal::BindingUpdateResult InteractionControllerAccess::LoadSettingsDetailed(
+    InteractionController& c,const InteractionSettings& settings)
+{
+    return c.m_impl->LoadSettingsDetailed(settings);
+}
+InteractionInternal::TriggerDispositionDelivery
+InteractionControllerAccess::SetBoundaryDisposition(
+    InteractionController& c,const ActionContext& context,
+    const InteractionInternal::ActionTriggerDisposition disposition)
+{
+    return c.m_impl->SetBoundaryDisposition(context,disposition);
+}
+bool InteractionControllerAccess::MarkTriggerFailed(
+    InteractionController& c,const ActionContext& context)
+{
+    return c.m_impl->MarkTriggerFailed(context);
 }
 bool InteractionControllerAccess::Matches(const InteractionController& c,std::string_view key,const InteractionEvent& event) {
     if(!c.m_impl->Valid()) return false;

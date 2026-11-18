@@ -2,6 +2,7 @@
 #include "FeatureSupport/WorkLimit.h"
 #include "FeatureSupport/ReadTaskQueue.h"
 
+#include "Host/Internal/FeatureOperationState.h"
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceMeshPreparation.h"
 
@@ -48,7 +49,7 @@ public:
         std::uint64_t requestId) const noexcept;
     bool GetIsBusy() const;
     std::shared_ptr<FeatureInternal::ReadTaskQueue> GetReadQueue() const noexcept {return m_reads;}
-    FeatureOperationState GetExecutionState(std::uint64_t requestId) const;
+    HostInternal::FeatureOperationState GetExecutionState(std::uint64_t requestId) const;
     bool Stop(std::chrono::steady_clock::time_point deadline) noexcept;
 
 private:

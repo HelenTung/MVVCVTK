@@ -1,6 +1,7 @@
 // 测试用途：验证重复发布的真实 allocation 释放、显式保留和跨业务依赖保护。
 #include "Data/DataGraphStore.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "../../MVVCVTK/features/common/FeatureInputReads.h"
 #include <iostream>
 #include <stdexcept>
@@ -105,7 +106,8 @@ bool GetBatchAndFinalReaderReleased()
     const auto sourceImage=std::dynamic_pointer_cast<const ImageGrid3DPayload>(store.GetData(store.GetDataGraph(),source.ref)->payload);
     Output outputs[2]; DataTransaction batch;
     for (auto& output : outputs) {
-        auto image=sourceImage->CreateFloatSnapshot(std::make_unique<std::vector<float>>(2,3.0f),{3,3},{});
+        auto image=DataInternal::ImageGridPayloadFactory::CreateFloatSnapshot(*sourceImage,
+            std::make_unique<std::vector<float>>(2,3.0f),{3,3},{});
         output={{store.CreateDataEntityId(),1},store.CreateDataEntityId(),image->GetValues()};
         DataRevisionDraft draft{output.ref.entityId,0,DataTypes::imageGrid3D,{{"source",source.ref}},image,
             DataProvenance{"retention-test","correct","1","{}"}};

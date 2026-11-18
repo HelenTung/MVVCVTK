@@ -1,5 +1,7 @@
 #include "Host/HostInputRegistry.h"
 
+#include "Host/Internal/PartCaptureGuard.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Interaction/InteractionControllerAccess.h"
@@ -8,7 +10,9 @@
 #include <atomic>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +30,63 @@ std::uint64_t GetNextRegistryDomain() noexcept
             1, std::memory_order_relaxed);
     }
     return value;
+}
+
+// Process-lifetime port-to-directory bridge: a HostInputRegistry instance owns
+// exactly one PartCaptureGuardDirectory while the runtime only sees
+// HostInputPort&. Storage lives for the process so a StopPending session can
+// still resolve its directory during late teardown.
+std::mutex& CaptureDirectoryMutex()
+{
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+
+std::map<const HostInputPort*, FeatureInternal::PartCaptureGuardDirectory*>&
+CaptureDirectories()
+{
+    static auto* directories =
+        new std::map<const HostInputPort*, FeatureInternal::PartCaptureGuardDirectory*>;
+    return *directories;
+}
+
+bool RegisterCaptureDirectory(const HostInputPort& port,
+    FeatureInternal::PartCaptureGuardDirectory* directory) noexcept
+{
+    try {
+        const std::lock_guard<std::mutex> lock(CaptureDirectoryMutex());
+        return CaptureDirectories().emplace(&port, directory).second;
+    }
+    catch (...) {
+        return false;
+    }
+}
+
+void UnregisterCaptureDirectory(const HostInputPort& port) noexcept
+{
+    try {
+        const std::lock_guard<std::mutex> lock(CaptureDirectoryMutex());
+        CaptureDirectories().erase(&port);
+    }
+    catch (...) {
+        // noexcept teardown path: a lock failure leaves the entry in place.
+    }
+}
+
+FeatureInternal::PartCaptureGuardDirectory* FindCaptureDirectory(
+    const HostInputPort& port) noexcept
+{
+    if (FeatureInternal::Detail::CaptureDirectoryFailureForTest().load()) {
+        return nullptr;
+    }
+    try {
+        const std::lock_guard<std::mutex> lock(CaptureDirectoryMutex());
+        const auto found = CaptureDirectories().find(&port);
+        return found == CaptureDirectories().end() ? nullptr : found->second;
+    }
+    catch (...) {
+        return nullptr;
+    }
 }
 
 bool GetTargetMatched(
@@ -90,21 +151,22 @@ InteractionEventKind GetInteractionKind(HostInputKind kind) noexcept
 }
 
 void MergeResult(
-    InteractionResult& aggregate,
-    const InteractionResult& result) noexcept
+    InteractionInternal::RouterInteractionResult& aggregate,
+    const InteractionInternal::RouterInteractionResult& result) noexcept
 {
     aggregate.isHandled = aggregate.isHandled || result.isHandled;
     aggregate.isPropagationStopped =
         aggregate.isPropagationStopped || result.isPropagationStopped;
     if (!result.isSucceeded) {
         aggregate.isSucceeded = false;
-        if (aggregate.failureReason == InteractionFailureReason::None) {
+        if (aggregate.failureReason
+            == InteractionInternal::InteractionFailureReason::None) {
             aggregate.failureReason = result.failureReason;
         }
     }
 }
 
-InteractionResult GetCallbackFailure(
+InteractionInternal::RouterInteractionResult GetCallbackFailure(
     const InteractionEventKind kind) noexcept
 {
     return {
@@ -112,17 +174,58 @@ InteractionResult GetCallbackFailure(
         false,
         false,
         kind == InteractionEventKind::Cancel
-            ? InteractionFailureReason::CleanupRejected
-            : InteractionFailureReason::StateRejected };
+            ? InteractionInternal::InteractionFailureReason::CleanupRejected
+            : InteractionInternal::InteractionFailureReason::StateRejected };
 }
 
-InteractionResult GetRouteFailure(
+InteractionInternal::RouterInteractionResult GetRouteFailure(
     const InteractionEventKind kind) noexcept
 {
     auto result = GetCallbackFailure(kind);
     result.isHandled = true;
     result.isPropagationStopped = true;
     return result;
+}
+
+InteractionInternal::RouterInteractionResult ToRouterCallback(
+    const InteractionResult& result,
+    const InteractionEventKind kind) noexcept
+{
+    InteractionInternal::RouterInteractionResult routed;
+    routed.isHandled=result.isHandled;
+    routed.isPropagationStopped=result.isPropagationStopped;
+    routed.isSucceeded=result.isSucceeded;
+    routed.failureReason=result.isSucceeded
+        ?InteractionInternal::InteractionFailureReason::None
+        :(kind==InteractionEventKind::Cancel
+            ?InteractionInternal::InteractionFailureReason::CleanupRejected
+            :InteractionInternal::InteractionFailureReason::StateRejected);
+    return routed;
+}
+
+ActionTriggerResult GetActionTriggerResult(const InteractionResult& result) noexcept
+{
+    if (!result.isHandled) {
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected, std::nullopt, 0);
+    }
+    return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+        result.isSucceeded
+            ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed)
+            : std::optional<ActionFinalStatus>(ActionFinalStatus::Failed),
+        0);
+}
+
+ActionTriggerResult GetActionTriggerResult(
+    const InteractionInternal::RouterInteractionResult& result) noexcept
+{
+    if (!result.isHandled) {
+        return MakeActionTriggerResult(ActionAdmissionStatus::Rejected, std::nullopt, 0);
+    }
+    return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+        result.isSucceeded
+            ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed)
+            : std::optional<ActionFinalStatus>(ActionFinalStatus::Failed),
+        0);
 }
 
 } // namespace
@@ -158,7 +261,94 @@ public:
         std::weak_ptr<AbstractViewContext> context;
     };
 
-    class InputPort final : public HostInputPort {
+    // One directory per registry instance. Entries are keyed by featureId and
+    // remember the attachment that installed them, so a stale attachment cannot
+    // read or remove another attachment's guard. The guard is a non-owning
+    // pointer owned by the attached Feature; removal happens before the Feature
+    // impl can be destroyed.
+    class CaptureGuardDirectory final
+        : public FeatureInternal::PartCaptureGuardDirectory
+    {
+    public:
+        bool InstallPartCaptureGuard(std::string_view featureId,
+            const std::uint64_t attachmentId,
+            FeatureInternal::PartCaptureGuard* guard) noexcept override
+        {
+            if (featureId.empty() || attachmentId == 0 || !guard) return false;
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                const auto found = m_entries.find(std::string(featureId));
+                if (found != m_entries.end()) {
+                    // Same attachment + same guard is an idempotent retry; any
+                    // other second owner is rejected without replacing the
+                    // first registration.
+                    return found->second.attachmentId == attachmentId
+                        && found->second.guard == guard;
+                }
+                m_entries.emplace(std::string(featureId),
+                    Entry{ attachmentId, guard });
+                return true;
+            }
+            catch (...) {
+                return false;
+            }
+        }
+
+        void RemovePartCaptureGuard(std::string_view featureId,
+            const std::uint64_t attachmentId) noexcept override
+        {
+            if (featureId.empty() || attachmentId == 0) return;
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                const auto found = m_entries.find(std::string(featureId));
+                if (found != m_entries.end()
+                    && found->second.attachmentId == attachmentId) {
+                    m_entries.erase(found);
+                }
+            }
+            catch (...) {
+                // noexcept teardown path: a lock failure leaves the entry.
+            }
+        }
+
+        FeatureInternal::PartCaptureGuard* GetPartCaptureGuard(
+            std::string_view featureId) const noexcept override
+        {
+            if (featureId.empty()) return nullptr;
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                const auto found = m_entries.find(std::string(featureId));
+                return found == m_entries.end() ? nullptr : found->second.guard;
+            }
+            catch (...) {
+                return nullptr;
+            }
+        }
+
+        bool GetIsEmpty() const noexcept
+        {
+            try {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                return m_entries.empty();
+            }
+            catch (...) {
+                return false;
+            }
+        }
+
+    private:
+        struct Entry final {
+            std::uint64_t attachmentId = 0;
+            FeatureInternal::PartCaptureGuard* guard = nullptr;
+        };
+
+        mutable std::mutex m_mutex;
+        std::map<std::string, Entry> m_entries;
+    };
+
+    class InputPort final
+        : public HostInputPort
+        , public FeatureInternal::HostTriggerDispositionPort {
     public:
         explicit InputPort(Impl& owner) noexcept
             : m_owner(owner)
@@ -185,6 +375,13 @@ public:
             return ok;
         }
         std::vector<EffectiveBinding> GetInputBindings(const std::string& id) const override { return m_owner.controller->GetBindings(BindingScope::View(id)); }
+        InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+            const ActionContext& context,
+            const InteractionInternal::ActionTriggerDisposition disposition) override
+        {
+            return InteractionControllerAccess::SetBoundaryDisposition(
+                *m_owner.controller,context,disposition);
+        }
         bool DetachInput(std::string_view featureId) override
         {
             return m_owner.DetachInput(featureId);
@@ -230,7 +427,7 @@ public:
             try {return m_binding&&(!m_binding->getIsCaptureActive||m_binding->getIsCaptureActive(m_actionId));} catch(...) {return true;}
         }
         bool GetCompletesOnRelease() const noexcept override { return m_binding&&!m_binding->getIsCaptureActive; }
-        InteractionResult Send(const InteractionEvent& event) override
+        InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
         {
             const auto owner = m_owner.lock();
             auto routed=event;routed.actionId=m_actionId;
@@ -256,6 +453,14 @@ public:
         , m_domain(GetNextRegistryDomain())
         , m_inputPort(*this)
     {
+        // A failed registration is fail-closed: the runtime cannot resolve this
+        // instance's directory and rejects Part capture guard installation.
+        (void)RegisterCaptureDirectory(m_inputPort, &m_captureDirectory);
+    }
+
+    ~Impl()
+    {
+        UnregisterCaptureDirectory(m_inputPort);
     }
 
     std::shared_ptr<InteractionController> controller=std::make_shared<InteractionController>();
@@ -292,13 +497,13 @@ private:
 
     bool GetTargetsValid(const HostViewTargets& targets) const;
     bool CancelBinding(const std::shared_ptr<Binding>& binding);
-    InteractionResult SendCaptured(
+    InteractionInternal::RouterInteractionResult SendCaptured(
         const Binding& binding,
         const InteractionEvent& event,
         const std::string& viewId,
         HostRenderViewRole role,
         const std::optional<HostSemanticTarget>& target);
-    InteractionResult SendBinding(
+    InteractionInternal::RouterInteractionResult SendBinding(
         const Binding& binding,
         const InteractionEvent& event,
         const std::string& viewId,
@@ -309,7 +514,11 @@ private:
     const std::uint64_t m_domain;
     std::uint64_t m_nextBindingId = 1;
     InputPort m_inputPort;
+    CaptureGuardDirectory m_captureDirectory;
     std::vector<std::shared_ptr<Binding>> m_featureBindings;
+    // Owner ids whose AttachInput is in flight on the owner thread; synchronous
+    // bindings-changed callbacks must not re-attach the same id.
+    std::vector<std::string> m_inFlightFeatureIds;
     std::shared_ptr<Binding> m_hostBinding;
     std::vector<InstalledRoute> m_installedRoutes;
     std::size_t m_dispatchDepth = 0;
@@ -385,20 +594,30 @@ bool HostInputRegistry::Impl::Start(const HostViewTargets& allViews)
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{context.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         const auto result=view?view->CancelCurrentCapture():InteractionResult{};
-        return ActionTriggerResult{!result.isHandled?ActionTriggerStatus::Unavailable:result.isSucceeded?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,0};
+        return GetActionTriggerResult(result);
     });
     NavigationBindings::RegisterActions(*controller,[weakOwner](std::string_view id,const ActionContext& c){
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         const auto status=view?view->TriggerNavigation(id,c.input):NavigationStatus::Unbound;
-        return ActionTriggerResult{status==NavigationStatus::Applied?ActionTriggerStatus::Completed:status==NavigationStatus::Busy?ActionTriggerStatus::Busy:status==NavigationStatus::Unbound||status==NavigationStatus::Unsupported?ActionTriggerStatus::Unavailable:ActionTriggerStatus::Failed,0};
+        return MakeActionTriggerResult(
+            status==NavigationStatus::Applied
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            status==NavigationStatus::Applied
+                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+            0);
     });
     InteractionControllerAccess::SetFallbackAction(*controller,[weakOwner](std::string_view id,const ActionContext& c){
         if(id!="interaction.cancel")return ActionTriggerResult{};
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         if(!view||view->GetToolMode()==ToolMode::Navigation)return ActionTriggerResult{};
-        return ActionTriggerResult{view->SetToolMode(ToolMode::Navigation)?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,0};
+        return MakeActionTriggerResult(
+            view->SetToolMode(ToolMode::Navigation)
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            view->GetToolMode()==ToolMode::Navigation
+                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+            0);
     });
     InteractionControllerAccess::SetBindingsChanged(*controller,[weakOwner] {
         const auto owner=weakOwner.lock();if(!owner)return;
@@ -467,8 +686,33 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
         });
     if (duplicate != m_featureBindings.end()) return false;
 
+    // Keep this attempt's owner id for exception rollback: the binding may have
+    // installed controller actions before a later step throws.
+    const std::string featureId = binding.featureId;
+    std::shared_ptr<Binding> value;
     try {
-        auto value = std::make_shared<Binding>();
+        // Reentry guard: the feature-level and controller-level bindings-changed
+        // callbacks run synchronously before this attempt publishes. A nested
+        // attach with the same owner id would publish first and then be erased by
+        // this attempt's id-based rollback, leaving a split binding. Reject it
+        // while this attempt is in flight and release the slot on every exit so a
+        // later same-id retry still works.
+        if (std::find(m_inFlightFeatureIds.begin(), m_inFlightFeatureIds.end(),
+                featureId) != m_inFlightFeatureIds.end()) {
+            return false;
+        }
+        struct InFlightGuard final {
+            std::vector<std::string>& ids;
+            const std::string id;
+            ~InFlightGuard()
+            {
+                const auto found = std::find(ids.begin(), ids.end(), id);
+                if (found != ids.end()) ids.erase(found);
+            }
+        } inFlight{ m_inFlightFeatureIds, featureId };
+        (void)inFlight;
+        m_inFlightFeatureIds.push_back(featureId);
+        value = std::make_shared<Binding>();
         value->id = m_nextBindingId++;
         value->featureId = std::move(binding.featureId);
         value->targets = std::move(binding.targetViews);
@@ -487,22 +731,49 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
         std::vector<std::string> ids;
         if(const auto d=m_directory.lock())for(const auto& r:d->GetInputRoutes(value->targets))ids.push_back(r.id);
         const auto weak=weak_from_this();
+        std::weak_ptr<InteractionController> weakController=controller;
         for(auto info:value->actions) {
             info.ownerId=value->featureId;const auto id=info.actionId;
-            if(!InteractionControllerAccess::Register(*controller,std::move(info),ids,[weak,value,id](const ActionContext& c){
+            if(!InteractionControllerAccess::Register(*controller,std::move(info),ids,[weak,value,id,weakController](const ActionContext& c){
                 const auto owner=weak.lock();if(!owner)return ActionTriggerResult{};
-                if(value->onTrigger)return value->onTrigger(id,c);
+                if(value->onTrigger) {
+                    try {
+                        return value->onTrigger(id,c);
+                    }
+                    catch(const InteractionInternal::TriggerDispositionDeliveryFailure&) {
+                        if(const auto ctrl=weakController.lock())
+                            (void)InteractionControllerAccess::MarkTriggerFailed(*ctrl,c);
+                        return ActionTriggerResult{};
+                    }
+                }
                 InteractionEvent e;e.viewId=c.viewId;e.area=c.area;e.actionId=id;
                 const auto result=owner->SendBinding(*value,e,c.viewId,HostRenderViewRole::Auxiliary);
-                return ActionTriggerResult{!result.isHandled?ActionTriggerStatus::Unavailable:result.isSucceeded?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,0};
+                return GetActionTriggerResult(result);
             })) {InteractionControllerAccess::RemoveOwner(*controller,value->featureId);return false;}
         }
         if(value->onBindingsChanged)for(const auto& id:ids)value->onBindingsChanged(controller->GetBindings(BindingScope::View(id)));
-        m_featureBindings.push_back(std::move(value));
+        m_featureBindings.push_back(value);
         InteractionControllerAccess::NotifyBindingsChanged(*controller);
         return true;
     }
     catch (...) {
+        // Publish is atomic: if the post-insert notification throws, remove the
+        // exact entry inserted by this attempt before revoking its actions. The
+        // in-flight guard rejected same-id nested attaches, so RemoveOwner only
+        // revokes actions registered by this attempt; existing bindings stay
+        // untouched and a same-id retry can succeed.
+        if (value) {
+            const auto inserted = std::find(
+                m_featureBindings.begin(), m_featureBindings.end(), value);
+            if (inserted != m_featureBindings.end()) {
+                m_featureBindings.erase(inserted);
+            }
+        }
+        try {
+            InteractionControllerAccess::RemoveOwner(*controller, featureId);
+        }
+        catch (...) {
+        }
         return false;
     }
 }
@@ -578,7 +849,7 @@ bool HostInputRegistry::Impl::ClearHostInput()
     return true;
 }
 
-InteractionResult HostInputRegistry::Impl::SendBinding(
+InteractionInternal::RouterInteractionResult HostInputRegistry::Impl::SendBinding(
     const Binding& binding,
     const InteractionEvent& event,
     const std::string& viewId,
@@ -587,10 +858,13 @@ InteractionResult HostInputRegistry::Impl::SendBinding(
 {
     if (!binding.callback&&!binding.onAction) return {};
     try {
-        if(binding.onAction&&!event.actionId.empty())return binding.onAction(event.actionId,event,target);
-        if(binding.onAction&&event.eventKind==InteractionEventKind::Cancel)return binding.onAction({},event,target);
-        if (target && binding.onTargetInput) return binding.onTargetInput(event, *target);
-        return binding.callback(event, viewId, role);
+        if(binding.onAction&&!event.actionId.empty())
+            return ToRouterCallback(binding.onAction(event.actionId,event,target),event.eventKind);
+        if(binding.onAction&&event.eventKind==InteractionEventKind::Cancel)
+            return ToRouterCallback(binding.onAction({},event,target),event.eventKind);
+        if (target && binding.onTargetInput)
+            return ToRouterCallback(binding.onTargetInput(event, *target),event.eventKind);
+        return ToRouterCallback(binding.callback(event, viewId, role),event.eventKind);
     }
     catch (...) {
         std::cerr << "[Host] Input callback failed: "
@@ -599,7 +873,7 @@ InteractionResult HostInputRegistry::Impl::SendBinding(
     }
 }
 
-InteractionResult HostInputRegistry::Impl::SendCaptured(
+InteractionInternal::RouterInteractionResult HostInputRegistry::Impl::SendCaptured(
     const Binding& binding,
     const InteractionEvent& event,
     const std::string& viewId,
@@ -622,7 +896,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
 {
     if(m_dispatchDepth!=0)return {GetRouteFailure(event.eventKind),nullptr};
     if(event.eventKind==InteractionEventKind::Cancel) {
-        DispatchGuard guard(m_dispatchDepth);InteractionResult aggregate;
+        DispatchGuard guard(m_dispatchDepth);InteractionInternal::RouterInteractionResult aggregate;
         for(const auto& b:m_featureBindings)if(GetTargetMatched(b->targets,viewId,role))MergeResult(aggregate,SendBinding(*b,event,viewId,role));
         return {aggregate,nullptr};
     }
@@ -649,12 +923,23 @@ InteractionDispatch HostInputRegistry::Impl::Route(
     DispatchGuard guard(m_dispatchDepth);
     auto routedEvent = event;
     routedEvent.viewId = viewId;
-    InteractionResult aggregate;
+    InteractionInternal::RouterInteractionResult aggregate;
     const bool isPress = GetIsPointerPress(event.eventKind);
     const auto matchedActions=InteractionControllerAccess::GetMatchedActions(*controller,routedEvent);
     const auto currentOwner=InteractionControllerAccess::GetOwner(*controller,viewId);
     if(!currentOwner.empty())std::stable_sort(candidates.begin(),candidates.end(),[&](const auto& a,const auto& b){return a->featureId==currentOwner&&b->featureId!=currentOwner;});
     const std::weak_ptr<Impl> weakOwner = shared_from_this();
+    // The registry owns the takeover decision: a capture created by getTarget
+    // is committed once the Feature accepts the press and rolled back on every
+    // rejected or failed takeover, so a rejected pick never blocks the next
+    // gesture on the same view until Detach.
+    const auto notifyCapture = [this, &viewId](const Binding& binding,
+        const HostSemanticTarget& target, const bool isCommitted) noexcept {
+        auto* guard = m_captureDirectory.GetPartCaptureGuard(binding.featureId);
+        if (!guard) return;
+        if (isCommitted) guard->CommitProvisional(viewId, target);
+        else guard->RollbackProvisional(viewId, target);
+    };
     for (const auto& binding : candidates) {
         auto actionEvent=routedEvent;
         if(binding->onAction) {
@@ -675,6 +960,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
                     if (target && (target->display.viewId != viewId
                         || target->display.featureId != binding->featureId
                         || target->objectId.empty() || target->sceneEpoch == 0)) {
+                        notifyCapture(*binding, *target, false);
                         MergeResult(aggregate, GetRouteFailure(event.eventKind));
                         return { aggregate, nullptr };
                     }
@@ -687,6 +973,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
                     GetReleaseKind(event.eventKind), target,actionEvent.actionId);
             }
             catch (...) {
+                if (target) notifyCapture(*binding, *target, false);
                 MergeResult(aggregate, GetRouteFailure(event.eventKind));
                 return { aggregate, nullptr };
             }
@@ -695,9 +982,17 @@ InteractionDispatch HostInputRegistry::Impl::Route(
         const auto current = SendBinding(
             *binding, actionEvent, viewId, role, target);
         MergeResult(aggregate, current);
-        if (isPress && current.isHandled) {
-            const bool needsCleanup=!current.isSucceeded&&binding->getIsCaptureActive&&binding->getIsCaptureActive(actionEvent.actionId);
-            return {aggregate,current.isSucceeded||needsCleanup?std::move(capture):nullptr,needsCleanup};
+        if (isPress) {
+            // One decision drives both the provisional guard and the retained
+            // capture: a failed press whose widget still owns an active capture
+            // must be committed and retained so Release/Cancel can finish it.
+            const bool needsCleanup=current.isHandled&&!current.isSucceeded
+                &&binding->getIsCaptureActive&&binding->getIsCaptureActive(actionEvent.actionId);
+            const bool retain=current.isHandled&&(current.isSucceeded||needsCleanup);
+            if (target) notifyCapture(*binding, *target, retain);
+            if (current.isHandled) {
+                return {aggregate,retain?std::move(capture):nullptr,needsCleanup};
+            }
         }
         if (aggregate.isPropagationStopped) {
             return { aggregate, nullptr };
@@ -711,11 +1006,17 @@ InteractionDispatch HostInputRegistry::Impl::Route(
         context.input.isWheel=event.eventKind==InteractionEventKind::WheelForward||event.eventKind==InteractionEventKind::WheelBackward;
         context.input.wheelDelta=event.wheelDelta.value_or(event.eventKind==InteractionEventKind::WheelBackward?-1.0:1.0);
         context.input.wheelUnit=event.wheelUnit;context.input.phase=event.phase;context.input.displayScale=event.displayScale;
-        const auto result=controller->Trigger(id,context);
-        if(result.status==ActionTriggerStatus::Completed||result.status==ActionTriggerStatus::Accepted)
+        const auto outcome=InteractionControllerAccess::TriggerDetailed(*controller,id,context);
+        switch(outcome.disposition) {
+        case InteractionInternal::ActionTriggerDisposition::Completed:
+        case InteractionInternal::ActionTriggerDisposition::Accepted:
             return {{true,true,true},nullptr};
-        if(result.status==ActionTriggerStatus::Failed||result.status==ActionTriggerStatus::Invalid)
+        case InteractionInternal::ActionTriggerDisposition::Busy:
+        case InteractionInternal::ActionTriggerDisposition::Unavailable:
+            continue;
+        default:
             return {GetRouteFailure(event.eventKind),nullptr};
+        }
     }
     return { aggregate, nullptr };
 }
@@ -894,3 +1195,15 @@ bool HostInputRegistry::Stop()
 }
 
 std::shared_ptr<InteractionController> HostInputRegistry::GetController() const {return m_impl?m_impl->controller:nullptr;}
+
+FeatureInternal::PartCaptureGuardDirectory*
+FeatureInternal::GetPartCaptureGuardDirectory(HostInputPort& port)
+{
+    return FindCaptureDirectory(port);
+}
+
+FeatureInternal::PartCaptureGuardDirectory*
+FeatureInternal::GetPartCaptureGuardDirectory(HostInputRegistry& registry)
+{
+    return GetPartCaptureGuardDirectory(registry.GetFeaturePort());
+}

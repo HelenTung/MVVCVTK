@@ -2,6 +2,8 @@
 #include "Support/RoiOperationDiagnostics.h"
 #include "Support/RoiGridRoundTrip.h"
 #include "Data/RoiService.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/SurfaceMeshPayloadImpl.h"
 #include "Geometry/RoiEvaluator.h"
 
 #include <algorithm>
@@ -30,6 +32,30 @@
 #include <atomic>
 #include <thread>
 #include <numeric>
+
+RoiPreparedCandidate::~RoiPreparedCandidate() = default;
+RoiPreparedCandidate::RoiPreparedCandidate() = default;
+
+std::shared_ptr<RoiPreparedCandidate> RoiPreparedCandidateFactory::Create(
+    std::shared_ptr<const RoiPreparedPayload> payload)
+{
+    if (!payload) return {};
+    try {
+        auto candidate =
+            std::shared_ptr<RoiPreparedCandidate>(new RoiPreparedCandidate());
+        candidate->m_payload = std::move(payload);
+        return candidate;
+    }
+    catch (...) {
+        return {};
+    }
+}
+
+std::shared_ptr<const RoiPreparedPayload>
+RoiPreparedCandidateFactory::GetPayload(const RoiPreparedCandidate& candidate)
+{
+    return candidate.m_payload;
+}
 
 namespace {
 // 邻域及形态学中间 halo 可越过 int 端点；只有最终域内载荷才收窄。
@@ -3253,10 +3279,24 @@ public:
     static std::shared_ptr<const RoiMeshIndex> Get(const DataSnapshot& data,const RoiMeshParams& params,const RoiOperationRequest& request){
         const auto& mesh=dynamic_cast<const SurfaceMeshPayload&>(*data->payload);
         const auto& owner=*mesh.m_mesh;
-        {const std::lock_guard<std::mutex> lock(owner.roiIndexMutex);
-            if(owner.roiIndex && owner.roiIndexTransform==params.meshToSource)return owner.roiIndex;}
+        // Source-only cache state is created on first use so data-only
+        // consumers can construct MeshData without an implementation TU.
+        // shared_ptr access is atomic: two workers may race on the same
+        // immutable mesh, and a plain double-check would race the member.
+        auto stateHolder=std::atomic_load(&owner.impl);
+        if(!stateHolder){
+            auto created=std::make_shared<DataInternal::SurfaceMeshPayloadImpl>();
+            if(std::atomic_compare_exchange_strong(&owner.impl,&stateHolder,created)){
+                stateHolder=std::move(created);
+            }
+        }
+        auto& state=*stateHolder;
+        {const std::lock_guard<std::mutex> lock(state.roiIndexMutex);
+            if(state.roiIndex && state.roiIndexTransform==params.meshToSource)
+                return std::static_pointer_cast<const RoiMeshIndex>(state.roiIndex);}
         auto prepared=std::make_shared<const RoiMeshIndex>(mesh,params.meshToSource,request);
-        {const std::lock_guard<std::mutex> lock(owner.roiIndexMutex);owner.roiIndexTransform=params.meshToSource;owner.roiIndex=prepared;}
+        {const std::lock_guard<std::mutex> lock(state.roiIndexMutex);
+            state.roiIndexTransform=params.meshToSource;state.roiIndex=prepared;}
         return prepared;
     }
     RoiMeshIndex(const SurfaceMeshPayload& mesh,const Matrix& matrix,const RoiOperationRequest& request)
@@ -3680,6 +3720,14 @@ struct TransformRunSink final {
         else{flush();first=i[0];last=i[0];y=i[1];z=i[2];}
     }
 };
+namespace FeatureInternal {
+std::string ComputeRoiPreparedSignature(
+    const RoiOperationRequest& request, const RoiOperationResult& result)
+{
+    return PreparedSignature(request, result);
+}
+} // namespace FeatureInternal
+
 RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& requested)
 {
     RoiOperationResult result;
@@ -4352,7 +4400,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                 }
             }
         },request.params);
-        CheckCancel(request);result.error=RoiError::None;result.preparedSignature=PreparedSignature(request,result);result.provenance=GetOperationProvenance(request);
+        CheckCancel(request);result.error=RoiError::None;result.provenance=GetOperationProvenance(request);
     } catch (const Failure& e) {result.error=e.error;result.message=e.message;result.rois.clear();}
     catch (const std::bad_alloc&) {result.error=RoiError::TooLarge;result.message="ROI allocation failed.";result.rois.clear();}
     catch (...) {result.error=RoiError::InvalidRequest;result.message="ROI operation failed.";result.rois.clear();}
@@ -4361,13 +4409,38 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
 
 RoiOperationResult RoiService::SetOperation(const RoiOperationRequest& request)
 {
-    return SetOperationCommit(request,GetOperation(m_store.GetDataGraph(),request));
+    auto result=GetOperation(m_store.GetDataGraph(),request);
+    if (result.error!=RoiError::None) return result;
+    try {
+        const auto signature=PreparedSignature(request,result);
+        return SetOperationCommit(request,std::move(result),signature);
+    }
+    catch (const std::bad_alloc&) {
+        RoiOperationResult rejected;
+        rejected.error=RoiError::TooLarge;
+        rejected.message="ROI operation allocation failed.";
+        return rejected;
+    }
+    catch (...) {
+        RoiOperationResult rejected;
+        rejected.error=RoiError::InvalidRequest;
+        rejected.message="ROI operation failed.";
+        return rejected;
+    }
 }
-RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& request,RoiOperationResult result)
+RoiOperationResult RoiService::SetOperationCommit(const RoiOperationRequest& request,
+    RoiOperationResult result, const std::string& expectedSignature)
 {
     if (result.error!=RoiError::None) return result;
     try {
-        CheckCancel(request);Require(!result.preparedSignature.empty() && result.preparedSignature==PreparedSignature(request,result),RoiError::InvalidRequest,"Prepared ROI no longer matches the operation input/parameters.");const auto graph=m_store.GetDataGraph();
+        if (expectedSignature.empty()
+            || expectedSignature != PreparedSignature(request, result)) {
+            RoiOperationResult rejected;
+            rejected.error = RoiError::InvalidRequest;
+            rejected.message = "Prepared ROI no longer matches the operation input/parameters.";
+            return rejected;
+        }
+        CheckCancel(request);const auto graph=m_store.GetDataGraph();
         const auto binding=graph.view->GetDataBinding(roiCatalogBinding).value_or(DataBinding{std::string(roiCatalogBinding)});
         const auto catalogData=binding.target ? graph.view->GetData(*binding.target):DataSnapshot{};
         const auto* catalog=catalogData ? dynamic_cast<const RoiCatalogPayload*>(catalogData->payload.get()):nullptr;

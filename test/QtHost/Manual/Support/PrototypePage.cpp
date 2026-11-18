@@ -261,7 +261,6 @@ QString RoiErrorText(int code)
     case RoiError::TooLarge: return QStringLiteral("区域超出表示范围");
     case RoiError::Cancelled: return QStringLiteral("运算已取消");
     case RoiError::CommitFailed: return QStringLiteral("运算结果提交失败");
-    case RoiError::Pending: return QStringLiteral("运算仍在进行");
     case RoiError::DeadlineExceeded: return QStringLiteral("运算超时");
     default: return QStringLiteral("ROI 运算失败");
     }

@@ -62,24 +62,6 @@ struct VtkRenderInputView final {
 };
 using VtkRenderInputSnapshot=std::shared_ptr<const VtkRenderInputView>;
 
-// Worker-prepared trusted views. No graph identity is usable until the matching payload is published.
-// Register resourceUse in that output draft; keep the returned cache owner while the result is published.
-struct VtkPreparedDataView final {
-    static std::shared_ptr<const VtkPreparedDataView> BuildDataView(
-        std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source = {});
-    static std::shared_ptr<const VtkPreparedDataView> BuildDataView(vtkPolyData* mesh, std::string coordinateFrame = "RAS");
-    static std::shared_ptr<const SurfaceMeshPayload> BuildMeshPayload(vtkPolyData* mesh, std::string coordinateFrame = "RAS");
-    // Attach a prepublication use to exclusively owned render arrays. Borrowed array memory
-    // must be retained by backingOwner, which must not own either VTK container (no cycle).
-    // Register the returned use in the output draft before publishing these objects.
-    static DataPreparedResource BuildResourceUse(vtkImageData* image, vtkPolyData* mesh,
-        std::shared_ptr<const void> backingOwner = {});
-    std::shared_ptr<const IDataPayload> payload;
-    VtkImageGridSnapshot image;
-    VtkSurfaceMeshSnapshot mesh;
-    DataPreparedResource resourceUse;
-};
-
 struct DataInputSpec final {
     std::string role;
     DataFacetId requiredFacet;
@@ -116,6 +98,7 @@ public:
         const DataGraphSnapshot& graph,
         std::string_view name) const = 0;
     virtual ProjectDataSnapshot GetProjectData() const = 0;
+    // B3 Phase 1 deprecated; removal in B5.
     virtual DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const = 0;
     virtual DataRelationStatus GetDataRelation(
         const DataGraphSnapshot& graph,
@@ -149,12 +132,9 @@ class TrustedDataWritePort {
 public:
     virtual ~TrustedDataWritePort() noexcept = default;
 
-    virtual std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef&, std::shared_ptr<const VtkPreparedDataView>) { return {}; }
     // 仅 Host owner thread 可写；同步事务不保存异步完成回调。
     virtual RoiResult SetRoi(const RoiRequest& request) = 0;
     virtual RoiOperationResult SetRoiOperation(const RoiOperationRequest&) = 0;
-    virtual RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest&,RoiOperationResult) = 0;
     virtual DataEntityId CreateDataEntityId() = 0;
     virtual bool SetDataType(DataTypeDescriptor descriptor) = 0;
     // receipt 仅借用于本次调用，须活到返回/异常展开；Rejected 不交付。
@@ -163,10 +143,14 @@ public:
     // 返回值仍是本次实际结果；回执可早于返回执行，后处理抛出不撤销已交付的提交事实。
     virtual DataCommitResult SetDataCommit(
         DataTransaction transaction, DataCommitReceipt* receipt = nullptr) = 0;
+    // B3 Phase 1 deprecated; removal in B5. Use ReleaseData below.
     virtual DataLifetimeState SetDataRelease(const DataEntityId& scopeId) = 0;
     virtual std::unique_ptr<DataChangeBatch> StartDataChanges() = 0;
     virtual DataObserverId AttachDataChange(DataChangeCallback callback) = 0;
     virtual bool DetachDataChange(DataObserverId observerId) = 0;
+    // REV5 B3 (C3): appended at the end of the vtable. Only a real core
+    // Released is success; NotFound is not release evidence.
+    virtual DataReleaseResult ReleaseData(const DataEntityId&) { return {}; }
 };
 
 class TrustedDataPort

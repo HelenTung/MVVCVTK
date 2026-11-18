@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Data/DataService.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 
 #include <array>
 #include <memory>
@@ -8,7 +10,10 @@
 
 class ImageGrid3DPayload;
 
-class BaseDataManager : public AbstractDataManager {
+class BaseDataManager
+    : public AbstractDataManager
+    , public FeatureInternal::RoiOperationPort
+    , public FeatureInternal::PreparedDataViewPort {
 protected:
     class Impl;
     std::unique_ptr<Impl> m_impl;
@@ -34,7 +39,11 @@ public:
     RoiOperationResult GetRoiOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override;
     RoiReadResult GetRoiPreview(const DataGraphSnapshot& graph,const RoiDefinition& definition) const override;
     RoiOperationResult SetRoiOperation(const RoiOperationRequest& request) override;
-    RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate) override;
+    FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+        const DataGraphSnapshot& graph, const RoiOperationRequest& request) const override;
+    RoiOperationResult CommitRoiOperation(
+        const RoiOperationRequest& request,
+        const std::shared_ptr<const RoiPreparedCandidate>& candidate) override;
     RoiArchiveRestoreResult LoadRoiArchiveReader(const RoiArchiveReader&,const std::vector<RoiSourceMapping>&,const RoiArchiveRestoreOptions& options) override;
     DataGraphSnapshot GetDataGraph() const override;
     DataSnapshot GetData(
@@ -62,11 +71,21 @@ public:
     VtkSurfaceMeshSnapshot GetSurfaceMesh(
         const DataGraphSnapshot& graph,
         const DataRevisionRef& ref) const override;
+    // B3 Phase 1 deprecated; removal in B5. ReleaseData is the new command.
     DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const override;
     DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override;
+    DataReleaseResult ReleaseData(const DataEntityId& scopeId) override;
+    // Source-only internal lifetime access for FeatureInternal::DataLifetimePort.
+    std::weak_ptr<DataLifetimeAccess> GetLifetimeAccess(
+        const DataEntityId& scopeId) const;
     std::unique_ptr<DataChangeBatch> StartDataChanges() override;
-    std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override;
+    // Source-only prepared view registration; the public TrustedDataWritePort
+    // method was removed in B4.
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+        const DataRevisionRef& ref,
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared) override;
+    bool AttachPreparedResource(const DataEntityId& outputEntity,
+        DataInternal::PreparedResource resource) override;
     DataEntityId CreateDataEntityId() override;
     bool SetDataType(DataTypeDescriptor descriptor) override;
     DataCommitResult SetDataCommit(DataTransaction transaction, DataCommitReceipt* receipt = nullptr) override;

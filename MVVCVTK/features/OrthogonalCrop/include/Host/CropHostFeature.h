@@ -128,7 +128,6 @@ struct CropHostState final {
     CropFailure failureReason = CropFailure::None;
     std::vector<DataLifetimeBlocker> blockers;
     CropHistoryState history;
-    std::vector<CropViewPreviewState> views;
     DataCommitId commitId = 0;
     DataRevisionRef sourceRevision;
     DataRevisionRef recipeRevision;
@@ -151,7 +150,6 @@ public:
 
     std::string_view GetFeatureId() const noexcept override;
     FeatureDataContract GetDataContract() const override;
-    std::vector<FeatureOperationState> GetOperationStates() const override;
     bool AttachHost(const HostFeatureContext& context) override;
     bool DetachHost() override;
     bool OnHostTick() override;
@@ -181,6 +179,7 @@ public:
     CropPruneImpact GetPruneImpact(CropDocumentId documentId,const CropPruneRequest& request) const;
 
 private:
+    friend class CropHostTestAccess;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

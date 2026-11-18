@@ -142,7 +142,7 @@ bool GetQueuedReadProtected()
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     while(done.wait_for(std::chrono::milliseconds(1))!=std::future_status::ready
         &&std::chrono::steady_clock::now()<deadline)reader.SendComplete(false);
-    if(!Check(admission==ImageReadAdmission::Accepted&&switched
+    if(!Check(admission==HostInternal::ImageReadAdmission::Accepted&&switched
         &&blocked.failureReason==DataCommitFailure::ResultInUse,"queued image reader not protected"))return false;
     if(!Check(done.wait_for(std::chrono::seconds(0))==std::future_status::ready,"image read completion missing"))return false;
     const auto value=done.get();
@@ -314,7 +314,7 @@ bool GetLargeFrameCollectionValid()
     auto observer=vtkSmartPointer<vtkCallbackCommand>::New();observer->SetClientData(&probe);
     observer->SetCallback([](vtkObject*,unsigned long,void* data,void*) {
         auto& value=*static_cast<Probe*>(data);
-        value.queued=value.tracker->QueueCompletion([&value](RenderFrameOutcome result){value.done=true;value.success=result.isSucceeded;});
+        value.queued=value.tracker->QueueCompletion([&value](RenderInternal::FrameOutcome result){value.done=true;value.success=result.isSucceeded;});
     });
     const auto tag=renderer->AddObserver(vtkCommand::StartEvent,observer,-1.0);
     window->Render();renderer->RemoveObserver(tag);
@@ -335,14 +335,14 @@ bool GetNestedFrameCompletions()
         std::shared_ptr<RenderFrameLifetime> frames;vtkRenderWindow* nested=nullptr;
         int queued=0,completed=0;bool valid=true;
         std::set<std::uint64_t> frameIds;
-        std::vector<RenderFrameOutcome> outcomes;
+        std::vector<RenderInternal::FrameOutcome> outcomes;
         int pendingRenders = 0;
     } pa{fa,b},pb{fb};
     const auto observe=[](vtkRenderer* renderer,Probe* value) {
         auto observer=vtkSmartPointer<vtkCallbackCommand>::New();observer->SetClientData(value);
         observer->SetCallback([](vtkObject*,unsigned long,void* data,void*) {
             auto* probe=static_cast<Probe*>(data);
-            probe->valid=probe->frames->QueueCompletion([probe](RenderFrameOutcome outcome) {
+            probe->valid=probe->frames->QueueCompletion([probe](RenderInternal::FrameOutcome outcome) {
                 probe->outcomes.push_back(outcome);
                 // 跨 OpenGL context 的 fence 完成可乱序；验证非零、唯一身份及真实成功呈现。
                 ++probe->completed;probe->valid=probe->valid&&outcome.isSucceeded&&outcome.isPresented
@@ -475,7 +475,7 @@ bool GetRoiExplicitClosureReleased()
     const auto publish=[&](DataRevisionRef input,DataLifetimePolicy policy,const std::string& binding) {
         Source result{{data->CreateDataEntityId(),1},data->CreateDataEntityId()};
         DataTransaction tx;tx.outputs.push_back({result.ref.entityId,0,DataTypes::surfaceMesh,
-            {{"source",input}},mesh(),DataProvenance{"test.feature","derived","1",{}},result.scope,{},policy});
+            {{"source",input}},mesh(),DataProvenance{"test.feature","derived","1",{}},result.scope,policy});
         if(!binding.empty())tx.bindings.push_back({binding,0,true,{},result.ref});
         if(data->SetDataCommit(std::move(tx)).status!=DataCommitStatus::Succeeded)return Source{};
         return result;

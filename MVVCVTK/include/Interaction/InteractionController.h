@@ -3,6 +3,7 @@
 #include "Interaction/ViewNavigation.h"
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 struct InteractionActionBinding final {
@@ -26,13 +27,39 @@ struct ActionContext final {
     InputArea area=InputArea::View;
     NavigationInput input;
 };
-enum class ActionTriggerStatus : std::uint8_t {
-    Completed, Accepted, Unavailable, Invalid, Busy, Failed
-};
+enum class ActionAdmissionStatus : std::uint8_t { Accepted, Rejected };
+enum class ActionFinalStatus : std::uint8_t { Completed, Failed, Cancelled };
+
 struct ActionTriggerResult final {
-    ActionTriggerStatus status=ActionTriggerStatus::Unavailable;
+    ActionAdmissionStatus admission = ActionAdmissionStatus::Rejected;
+    std::optional<ActionFinalStatus> finalStatus;
     std::uint64_t requestId=0;
+
+    ActionAdmissionStatus GetAdmission() const noexcept
+    {
+        return admission;
+    }
+    std::optional<ActionFinalStatus> GetFinalStatus() const noexcept
+    {
+        return finalStatus;
+    }
 };
+
+inline ActionTriggerResult MakeActionTriggerResult(
+    const ActionAdmissionStatus admission,
+    const std::optional<ActionFinalStatus> finalStatus,
+    const std::uint64_t requestId) noexcept
+{
+    ActionTriggerResult result;
+    result.admission=admission;
+    result.requestId=requestId;
+    if(admission==ActionAdmissionStatus::Rejected) {
+        result.finalStatus.reset();
+        return result;
+    }
+    result.finalStatus=finalStatus;
+    return result;
+}
 struct NavigationSettings final { std::string viewId; NavigationOptions options; };
 struct InteractionSettings final {
     std::vector<BindingChange> bindings;

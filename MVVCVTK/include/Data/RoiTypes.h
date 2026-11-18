@@ -149,7 +149,6 @@ struct RoiDefinition final {
 };
 
 enum class RoiBoundaryDisplay : std::uint8_t { Default, AllOnTop, Off };
-enum class RoiHighlightState : std::uint8_t { Unselected, Interactive, Selected };
 struct RoiPresentationSettings final {
     bool volumeEnabled = false;
     bool isColourByObject = false;
@@ -180,7 +179,8 @@ struct RoiDescriptor final {
 enum class RoiError : std::uint8_t {
     None, Unavailable, WrongThread, InvalidRequest, InvalidGeometry,
     UnsupportedRoi, MissingInput, SourceMismatch, SourceUnresolved,
-    RevisionConflict, TooLarge, Cancelled, CommitFailed, Pending, DeadlineExceeded
+    RevisionConflict, TooLarge, Cancelled, CommitFailed,
+    DeadlineExceeded
 };
 
 enum class RoiAction : std::uint8_t { Create, SetGeometry, SetMetadata, Copy, Remove };
@@ -329,7 +329,7 @@ struct RoiOperationResult final {
     DataCommitId commitId = 0;
     std::string message;
     // 临时候选绑定输入、参数和输出几何；不进入正式 ROI 或归档。
-    std::string preparedSignature;
+    // 生产来源元数据；随结果记录用于诊断与报告。
     DataProvenance provenance;
 };
 

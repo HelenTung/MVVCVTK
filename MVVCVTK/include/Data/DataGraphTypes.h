@@ -224,6 +224,20 @@ struct DataLifetimeState final {
     std::vector<DataLifetimeBlocker> blockers;
 };
 
+// REV5 B3 (C3 public surface): explicit release command result. The old
+// DataLifetimeState getters stay as the deprecated Phase 1 projection.
+enum class DataReleaseOutcome : std::uint8_t {
+    Released,
+    StillInUse,
+    NotFound,
+    Rejected
+};
+
+struct DataReleaseResult final {
+    DataReleaseOutcome outcome = DataReleaseOutcome::Rejected;
+    std::string message;
+};
+
 enum class DataResourceKind : std::uint8_t { Reader, RenderObject };
 
 class DataResourceLease {
@@ -271,6 +285,7 @@ struct DataRevision final {
     std::shared_ptr<const IDataPayload> payload;
     std::optional<DataProvenance> provenance;
     DataEntityId lifetimeScope;
+    // B3 Phase 1 deprecated; DataInternal::DataLifetimeAccess/DataLifetimePort; removal in B5.
     std::weak_ptr<DataLifetimeAccess> lifetime;
     DataLifetimePolicy lifetimePolicy = DataLifetimePolicy::OwnerRetirement;
 };
@@ -310,14 +325,6 @@ struct DataExpectation final {
     std::optional<DataRevisionRef> expectedTarget;
 };
 
-// Candidate resources are created before publication and registered atomically with their revision.
-// The concrete objects retain the lease; the graph retains only a weak probe.
-struct DataPreparedResource final {
-    std::shared_ptr<const DataResourceLease> lease;
-    std::string owner;
-    DataResourceKind kind = DataResourceKind::RenderObject;
-};
-
 struct DataRevisionDraft final {
     DataEntityId entityId;
     DataGeneration expectedGeneration = 0;
@@ -327,7 +334,6 @@ struct DataRevisionDraft final {
     std::optional<DataProvenance> provenance;
     // 同一事务内以新身份创建；已发布或退役的作用域均不能追加输出。
     std::optional<DataEntityId> lifetimeScope;
-    std::vector<DataPreparedResource> preparedResources;
     DataLifetimePolicy lifetimePolicy = DataLifetimePolicy::OwnerRetirement;
 };
 
@@ -461,7 +467,9 @@ struct ProjectDataSnapshot final {
 };
 
 // 数据接纳先形成不可变修订；可选显示组通过独立事务激活。
+// B3 Phase 1 deprecated; DataInternal::LoadStatus/LoadState are internal; removal in B5.
 enum class DataLoadStatus { None, Accepted, Preparing, Active, Failed, Cancelled };
+// B3 Phase 1 deprecated projection; removal in B5.
 struct DataLoadState final {
     DataRevisionRef acceptedRevision;
     DataRevisionRef requestedRevision;

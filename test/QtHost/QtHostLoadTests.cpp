@@ -13,8 +13,20 @@
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/LoadCommitCoordinator.h"
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Interaction/InteractionPorts.h"
+
+
+namespace {
+std::optional<HostInternal::StateSnapshot> GetInternalSnapshot(VtkAppHostSession& session)
+{
+    auto* access = HostInternal::GetHostSessionAccess(session);
+    return access ? access->GetInternalSnapshot() : std::nullopt;
+}
+}
 
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
@@ -484,25 +496,35 @@ bool GetSceneHistoryValid()
 
 bool GetStateAttachmentValid()
 {
-    class StateFeature final : public HostFeature {
+    class StateFeature final : public HostFeature, public FeatureInternal::OperationStateProvider {
     public:
         std::string_view GetFeatureId() const noexcept override { return "state-probe"; }
-        bool AttachHost(const HostFeatureContext& context) override { host = context.host; return true; }
-        bool DetachHost() override { return host && host->SetActiveViews({}); }
+        bool AttachHost(const HostFeatureContext& context) override {
+            host = context.host;
+            attachmentId = host ? host->GetAttachmentId() : 0;
+            return FeatureInternal::RegisterOperationStateProvider(this, attachmentId, this);
+        }
+        bool DetachHost() override {
+            if (!host || !host->SetActiveViews({})) return false;
+            FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
+            attachmentId = 0;
+            return true;
+        }
         bool OnHostTick() override { ++tickCount; return true; }
-        std::vector<FeatureOperationState> GetOperationStates() const override { return { operation }; }
+        std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override { return { operation }; }
         std::shared_ptr<FeatureHostControl> host;
-        FeatureOperationState operation{ { {}, 0, 1 }, 1, FeatureRunStatus::Preparing, {}, {}, 0.0 };
+        std::uint64_t attachmentId = 0;
+        HostInternal::FeatureOperationState operation{ { {}, 0, 1 }, 1, HostInternal::FeatureRunStatus::Preparing, {}, {}, 0.0 };
         int tickCount = 0;
     };
     HostSessionConfig config;
     config.renderViews = GetLoadViews();
     VtkAppHostSession session(config);
-    if (session.GetStateSnapshot() || !session.BuildSession()) return false;
+    if (GetInternalSnapshot(session) || !session.BuildSession()) return false;
     auto first = std::make_shared<StateFeature>();
     if (!session.AttachFeature(first)) return false;
-    const auto initial = session.GetStateSnapshot();
-    const auto repeated = session.GetStateSnapshot();
+    const auto initial = GetInternalSnapshot(session);
+    const auto repeated = GetInternalSnapshot(session);
     if (!initial || !repeated || initial->operations.size() != 1
         || first->tickCount != 0 || initial->graphCommitId != repeated->graphCommitId
         || initial->operations.front().stateRevision != repeated->operations.front().stateRevision) return false;
@@ -515,15 +537,15 @@ bool GetStateAttachmentValid()
         || retiredPort->SetViewStatus({ "load-primary" }, "retired")
         || retiredPort->SendOwnerComplete([] {})) return false;
     second->operation.operation.requestId = 0;
-    if (session.GetStateSnapshot()) return false;
+    if (GetInternalSnapshot(session)) return false;
     second->operation.operation.requestId = 1;
     second->operation.outputs.push_back({ { 123, 124 }, 1 });
-    if (session.GetStateSnapshot()) return false;
+    if (GetInternalSnapshot(session)) return false;
     second->operation.outputs.clear();
-    const auto current = session.GetStateSnapshot();
+    const auto current = GetInternalSnapshot(session);
     return current && current->operations.size() == 1
         && current->operations.front().operation.attachmentId == second->host->GetAttachmentId()
-        && session.DetachFeature(*second) && session.Stop() && !session.GetStateSnapshot();
+        && session.DetachFeature(*second) && session.Stop() && !GetInternalSnapshot(session);
 }
 
 bool GetExplicitSceneInputsValid()
@@ -2487,6 +2509,21 @@ bool GetHostResultValid()
         || emptySession.GetImageReadState()) {
         return false;
     }
+    // D-09 Phase 1: the final admission surface maps every rejection to a
+    // stable reason; an empty callback is rejected before readiness.
+    int emptyReadCount = 0;
+    const auto emptyRead = emptySession.StartImageReadAdmission(
+        ImageReadRequest{},
+        [&emptyReadCount](ImageReadResult) { ++emptyReadCount; });
+    const auto invalidRead = emptySession.StartImageReadAdmission(
+        ImageReadRequest{}, {});
+    if (emptyRead.status != ImageReadAdmissionStatus::Rejected
+        || emptyRead.reason != ImageReadRejectionReason::Unavailable
+        || invalidRead.status != ImageReadAdmissionStatus::Rejected
+        || invalidRead.reason != ImageReadRejectionReason::InvalidRequest
+        || emptyReadCount != 0) {
+        return false;
+    }
 
     HostSessionConfig config;
     auto views = GetLoadViews();
@@ -2597,24 +2634,27 @@ bool GetHostResultValid()
 
     int imageReadCount = 0;
     int reentrantReadCount = 0;
-    ImageReadAdmission reentrantAdmission = ImageReadAdmission::Unavailable;
+    ImageReadAdmissionResult reentrantAdmission;
     ImageReadResult imageRead;
-    const auto imageAdmission = session.StartImageRead(
+    const auto imageAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&](ImageReadResult value) {
             ++imageReadCount;
             imageRead = std::move(value);
-            reentrantAdmission = session.StartImageRead(ImageReadRequest{},
+            reentrantAdmission = session.StartImageReadAdmission(ImageReadRequest{},
                 [&](ImageReadResult next) {
                     if (next.error == ImageReadError::None) ++reentrantReadCount;
                 });
         });
     int rejectedReadCount = 0;
-    const auto busyAdmission = session.StartImageRead(
+    const auto busyAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&rejectedReadCount](ImageReadResult) {
             ++rejectedReadCount;
         });
+    // D-09: Busy/QueueFull/Stopping collapse to the stable Busy reason.
+    const auto busyFinalAdmission = session.StartImageReadAdmission(
+        ImageReadRequest{}, [](ImageReadResult) {});
     for (int poll = 0; (imageReadCount == 0 || reentrantReadCount == 0)
         && poll < pollCount; ++poll) {
         if (!sendTimer()) return false;
@@ -2623,12 +2663,15 @@ bool GetHostResultValid()
     for (int poll = 0; poll < 3; ++poll) {
         if (!sendTimer()) return false;
     }
-    if (imageAdmission != ImageReadAdmission::Accepted
-        || busyAdmission != ImageReadAdmission::Busy
+    if (imageAdmission.status != ImageReadAdmissionStatus::Accepted
+        || busyAdmission.status != ImageReadAdmissionStatus::Rejected
+        || busyAdmission.reason != ImageReadRejectionReason::Busy
         || imageReadCount != 1
-        || reentrantAdmission != ImageReadAdmission::Accepted
+        || reentrantAdmission.status != ImageReadAdmissionStatus::Accepted
         || reentrantReadCount != 1
         || rejectedReadCount != 0
+        || busyFinalAdmission.status != ImageReadAdmissionStatus::Rejected
+        || busyFinalAdmission.reason != ImageReadRejectionReason::Busy
         || imageRead.error != ImageReadError::None
         || !imageRead.state
         || imageRead.state->dims
@@ -2636,6 +2679,23 @@ bool GetHostResultValid()
         || !imageRead.state->values
         || imageRead.state->values->size()
             != 8 * sizeof(float)) {
+        return false;
+    }
+
+    // D-09: an idle session accepts the final admission form and still
+    // delivers exactly one completion.
+    int finalReadCount = 0;
+    const auto finalAdmission = session.StartImageReadAdmission(
+        ImageReadRequest{},
+        [&finalReadCount](ImageReadResult) { ++finalReadCount; });
+    for (int poll = 0; finalReadCount == 0 && poll < pollCount; ++poll) {
+        if (!sendTimer()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (int poll = 0; poll < 3; ++poll) {
+        if (!sendTimer()) return false;
+    }
+    if (finalAdmission.status != ImageReadAdmissionStatus::Accepted || finalReadCount != 1) {
         return false;
     }
 
@@ -2662,7 +2722,7 @@ bool GetHostResultValid()
     }
     int stoppedReadCount = 0;
     ImageReadResult stoppedRead;
-    const auto stoppedReadAdmission = session.StartImageRead(
+    const auto stoppedReadAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&stoppedReadCount, &stoppedRead](ImageReadResult value) {
             ++stoppedReadCount;
@@ -2670,7 +2730,7 @@ bool GetHostResultValid()
         });
     const bool isStopped = session.Stop();
     return isStopped
-        && stoppedReadAdmission == ImageReadAdmission::Accepted
+        && stoppedReadAdmission.status == ImageReadAdmissionStatus::Accepted
         && stoppedReadCount == 1
         && (stoppedRead.error == ImageReadError::None
             || stoppedRead.error == ImageReadError::Cancelled)

@@ -9,6 +9,9 @@
 #include "DataManager.h"
 #include "Data/DataPayloads.h"
 #include "Host/CropHostFeature.h"
+#include "Interaction/CropPreviewInternal.h"
+#include "Interaction/InteractionControllerAccess.h"
+#include "Interaction/Internal/InteractionRoutingTypes.h"
 #ifdef MVVCVTK_HAS_PART_SEGMENTATION
 #include "Host/PartSegmentationHostFeature.h"
 #endif
@@ -24,6 +27,7 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
 #include "Host/FeatureModelTransformPort.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
@@ -150,21 +154,34 @@ class HostControlProbe final : public FeatureHostControl {
 public:
     int inputCalls = 0;
     int statusCalls = 0;
+    int activeViewCalls = 0;
+    int completeCalls = 0;
+    int detachCalls = 0;
+    std::string boundFeatureId;
+    std::uint64_t attachmentId = 1;
+    bool rejectAttach = false;
+    std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
         ++inputCalls;
-        return bool(binding.onAction);
+        if (rejectAttach) return false;
+        if (!binding.onAction) return false;
+        boundFeatureId = binding.featureId;
+        return true;
     }
 
-    bool DetachInput(std::string_view) override
+    bool DetachInput(std::string_view featureId) override
     {
         ++inputCalls;
+        ++detachCalls;
+        if (std::string(featureId) == boundFeatureId) boundFeatureId.clear();
         return true;
     }
 
     bool SetActiveViews(
         const std::vector<std::string>&) override
     {
+        ++activeViewCalls;
         return true;
     }
 
@@ -186,6 +203,7 @@ public:
     bool SendOwnerComplete(
         std::function<void()>) override
     {
+        ++completeCalls;
         return true;
     }
 
@@ -193,25 +211,50 @@ private:
     std::vector<FeatureSceneDelta> m_sceneDeltas;
 };
 
-class DocumentControlGate final : public FeatureHostControl {
+class StateProviderProbe final : public FeatureInternal::OperationStateProvider {
+public:
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return {};
+    }
+};
+
+class DocumentControlGate final : public FeatureHostControl, public FeatureInternal::HostDataTransitionPort, public FeatureInternal::HostTriggerDispositionPort {
 public:
     explicit DocumentControlGate(std::shared_ptr<FeatureHostControl> value):next(std::move(value)){}
     int activeFailures=0;bool rejectTransition=false;
     std::vector<std::weak_ptr<const IDataPayload>> rejectedPayloads;
     bool AttachInput(HostInputBinding value) override {return next->AttachInput(std::move(value));}
     bool DetachInput(std::string_view value) override {return next->DetachInput(value);}
+    bool SetInputOwner(std::string_view id,bool active,const std::vector<std::string>& viewIds) override {return next->SetInputOwner(id,active,viewIds);}
+    std::vector<EffectiveBinding> GetInputBindings(const std::string& viewId) const override {return next->GetInputBindings(viewId);}
     bool SetActiveViews(const std::vector<std::string>& ids) override {if(activeFailures){--activeFailures;return false;}return next->SetActiveViews(ids);}
     bool SetViewStatus(const std::vector<std::string>& ids,const std::string& value) override {return next->SetViewStatus(ids,value);}
     bool SendSceneDelta(FeatureSceneDelta value) override {return next->SendSceneDelta(std::move(value));}
     bool SendOwnerComplete(std::function<void()> value) override {return next->SendOwnerComplete(std::move(value));}
     bool SendWorkAvailable() override {return next->SendWorkAvailable();}
     std::uint64_t GetAttachmentId() const noexcept override {return next->GetAttachmentId();}
-    FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest value) override {
-        if(rejectTransition){for(const auto& output:value.transaction.outputs)rejectedPayloads.push_back(output.payload);FeatureDataTransitionState result;result.commitFailure=DataCommitFailure::None;result.effectFailure=RenderEffectFailure::PrecisionNotMet;return result;}
-        return next->StartDataTransition(std::move(value));
+    HostInternal::FeatureDataTransitionState StartDataTransition(HostInternal::FeatureDataTransitionRequest value) override {
+        if(rejectTransition){for(const auto& output:value.transaction.outputs)rejectedPayloads.push_back(output.payload);HostInternal::FeatureDataTransitionState result;result.commitFailure=DataCommitFailure::None;result.effectFailure=RenderEffectFailure::PrecisionNotMet;return result;}
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StartDataTransition(std::move(value)):HostInternal::FeatureDataTransitionState{};
     }
-    FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {return next->SetDataTransition(id);}
-    FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {return next->StopDataTransition(id);}
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->SetDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StopDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+        const ActionContext& context,
+        const InteractionInternal::ActionTriggerDisposition disposition) override
+    {
+        auto* port=FeatureInternal::GetHostTriggerDispositionPort(*next);
+        return port?port->SetTriggerDisposition(context,disposition)
+            :InteractionInternal::TriggerDispositionDelivery::NoPort;
+    }
 private:
     std::shared_ptr<FeatureHostControl> next;
 };
@@ -221,9 +264,66 @@ public:
     std::shared_ptr<DocumentControlGate> control;
     std::string_view GetFeatureId() const noexcept override {return feature->GetFeatureId();}
     FeatureDataContract GetDataContract() const override {return feature->GetDataContract();}
-    std::vector<FeatureOperationState> GetOperationStates() const override {return feature->GetOperationStates();}
     bool AttachHost(const HostFeatureContext& value) override {
         auto context=value;control=std::make_shared<DocumentControlGate>(context.host);context.host=control;return feature->AttachHost(context);
+    }
+    bool DetachHost() override {return feature->DetachHost();}
+    bool OnHostTick() override {return feature->OnHostTick();}
+private:
+    std::shared_ptr<CropHostFeature> feature;
+};
+// Negative fixture only: the real Host must not expose a disposition port, so
+// the Crop boundary delivery reports NoPort and the registered wrapper must
+// fail closed. Keeps the one documented residual direct-call boundary.
+class NoPortControlGate final : public FeatureHostControl,
+    public FeatureInternal::HostDataTransitionPort {
+public:
+    explicit NoPortControlGate(std::shared_ptr<FeatureHostControl> value)
+        : next(std::move(value)) {}
+    bool AttachInput(HostInputBinding value) override {
+        capturedInput = value;
+        return next->AttachInput(std::move(value));
+    }
+    bool DetachInput(std::string_view value) override {return next->DetachInput(value);}
+    bool SetInputOwner(std::string_view id,bool active,const std::vector<std::string>& viewIds) override {return next->SetInputOwner(id,active,viewIds);}
+    std::vector<EffectiveBinding> GetInputBindings(const std::string& viewId) const override {return next->GetInputBindings(viewId);}
+    bool SetActiveViews(const std::vector<std::string>& ids) override {return next->SetActiveViews(ids);}
+    bool SetViewStatus(const std::vector<std::string>& ids,const std::string& value) override {return next->SetViewStatus(ids,value);}
+    bool SendSceneDelta(FeatureSceneDelta value) override {return next->SendSceneDelta(std::move(value));}
+    bool SendOwnerComplete(std::function<void()> value) override {return next->SendOwnerComplete(std::move(value));}
+    bool SendWorkAvailable() override {return next->SendWorkAvailable();}
+    std::uint64_t GetAttachmentId() const noexcept override {return next->GetAttachmentId();}
+    std::optional<HostSemanticTarget> GetDisplayTarget(const std::string& first,const std::string& second) const override {
+        return next->GetDisplayTarget(first,second);
+    }
+    bool GetSemanticTargetValid(const HostSemanticTarget& value) const override {
+        return next->GetSemanticTargetValid(value);
+    }
+    HostInternal::FeatureDataTransitionState StartDataTransition(
+        HostInternal::FeatureDataTransitionRequest value) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StartDataTransition(std::move(value)):HostInternal::FeatureDataTransitionState{};
+    }
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->SetDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StopDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    std::optional<HostInputBinding> capturedInput;
+private:
+    std::shared_ptr<FeatureHostControl> next;
+};
+class NoPortFeatureGate final : public HostFeature {
+public:
+    explicit NoPortFeatureGate(std::shared_ptr<CropHostFeature> value):feature(std::move(value)){}
+    std::shared_ptr<NoPortControlGate> control;
+    std::string_view GetFeatureId() const noexcept override {return feature->GetFeatureId();}
+    FeatureDataContract GetDataContract() const override {return feature->GetDataContract();}
+    bool AttachHost(const HostFeatureContext& value) override {
+        auto context=value;control=std::make_shared<NoPortControlGate>(context.host);context.host=control;return feature->AttachHost(context);
     }
     bool DetachHost() override {return feature->DetachHost();}
     bool OnHostTick() override {return feature->OnHostTick();}
@@ -478,6 +578,54 @@ void SendHostTick(
     (void)SendTimer(timer.interactor);
     (void)SendTimer(timer.interactor);
 }
+
+// Fixture for the interaction-route negatives. It keeps the real
+// VtkAppHostSession/CropHostFeature chain and only varies the Feature host
+// control wrapper (delivered port vs. a host without a disposition port).
+struct CropTriggerHarness final {
+    VtkAppHostSession session{GetCropSessionConfig()};
+    std::shared_ptr<CropHostFeature> feature;
+    std::shared_ptr<HostFeature> gate;
+    std::shared_ptr<ContextProbeFeature> probe=std::make_shared<ContextProbeFeature>();
+    const HostRenderViewEndpoint* primary=nullptr;
+    const HostRenderViewEndpoint* timer=nullptr;
+    bool ready=false;
+    CropTriggerHarness(std::shared_ptr<CropHostFeature> value,
+        std::shared_ptr<HostFeature> wrapper)
+        :feature(std::move(value)),gate(std::move(wrapper)) {
+        if(!session.BuildSession()||!session.AttachFeature(gate)||!session.AttachFeature(probe))return;
+        primary=session.GetPrimaryEndpoint();timer=session.GetRenderViewEndpoint("crop-timer");
+        if(!primary||!timer)return;
+        for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
+        HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+        if(!session.AttachTimer(config)||!session.Start())return;
+        bool loaded=false,loadOk=false;
+        if(!SendReload(session,loaded,loadOk))return;
+        ready=Wait([&]{return loaded;})&&loadOk;
+    }
+    bool Wait(const std::function<bool()>& done) {
+        for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+        return done();
+    }
+    std::optional<DataRevisionRef> GetSource() const {
+        const auto root=probe->m_data?probe->m_data->GetPrimaryImage():nullptr;
+        return root?std::optional<DataRevisionRef>{root->data->self}:std::nullopt;
+    }
+    CropDocumentId Open(const CropHostTarget& target) {
+        const auto source=GetSource();if(!source)return 0;
+        CropDocumentRequest request;request.action=CropDocumentAction::CreateDocument;
+        request.requestId=CropHostFeature::CreateRequestId();request.target=target;request.sourceRevision=*source;
+        const auto admission=feature->SendRequest(request);
+        if(!admission)return 0;
+        if(!Wait([&]{const auto out=feature->GetDocumentOutcome(admission.documentId,request.requestId);return out&&out->status!=CropEditStatus::Queued;}))return 0;
+        const auto out=feature->GetDocumentOutcome(admission.documentId,request.requestId);
+        return out&&out->status==CropEditStatus::Succeeded?admission.documentId:0;
+    }
+    bool Start(const CropHostTarget& target) {
+        return feature->SendRequest(GetTargetRequest(CropHostAction::Start,target))
+            &&Wait([&]{return feature->GetState().isActive;});
+    }
+};
 
 bool WaitForRenderInput(
     const HostRenderViewEndpoint& endpoint,
@@ -862,12 +1010,13 @@ bool GetEmptyBuildStopRetryValid()
     if (!outcome || outcome->status != CropEditStatus::Succeeded
         || !feature->SendRequest(GetCropRequest(CropHostAction::Exit))) return false;
     const auto preview = feature->GetState();
+    const auto previewViews = CropHostTestAccess::GetViewPreviews(*feature);
     const auto previewHistory = feature->GetHistory();
     const auto input = session.GetImageDescriptor();
     const auto graph = probe->m_data->GetDataGraph();
     if (!input || input->dataRevision != root->data->self || preview.isActive
         || preview.history.appliedHead != edited.nodeId || edited.nodeId == history.rootNodeId
-        || preview.views.empty() || !previewHistory.results.empty()) return false;
+        || previewViews.empty() || !previewHistory.results.empty()) return false;
     struct Completion {
         CropBuildResult result;
         int count = 0;
@@ -887,6 +1036,7 @@ bool GetEmptyBuildStopRetryValid()
     }) || !wait([&] { return completed->count != 0; })) return false;
     const auto& failed = completed->result;
     const auto preserved = feature->GetState();
+    const auto preservedViews = CropHostTestAccess::GetViewPreviews(*feature);
     const auto preservedHistory = feature->GetHistory();
     const auto current = session.GetImageDescriptor();
     const auto terminal = feature->GetBuildOutcome(build.documentId, build.requestId);
@@ -903,10 +1053,10 @@ bool GetEmptyBuildStopRetryValid()
         && preservedHistory.documentId == history.documentId
         && preservedHistory.sourceRevision == previewHistory.sourceRevision
         && preserved.history.appliedHead == preview.history.appliedHead
-        && preservedHistory.results.empty() && preserved.views.size() == preview.views.size();
-    for (std::size_t index = 0; index < preview.views.size() && isPreserved; ++index) {
-        isPreserved = preserved.views[index].viewId == preview.views[index].viewId
-            && preserved.views[index].appliedHead == preview.views[index].appliedHead;
+        && preservedHistory.results.empty() && preservedViews.size() == previewViews.size();
+    for (std::size_t index = 0; index < previewViews.size() && isPreserved; ++index) {
+        isPreserved = preservedViews[index].viewId == previewViews[index].viewId
+            && preservedViews[index].appliedHead == previewViews[index].appliedHead;
     }
     const bool emptyResultValid = GetCaseResult(isPreserved,
         "EmptyResult completes once on owner thread and preserves Root binding, preview and graph without publishing a scope");
@@ -962,7 +1112,7 @@ bool GetMeshRootLifecycle()
     const auto initial=feature->GetHistory();
     auto retarget=target;retarget.targetViews.viewIds={"crop-timer"};
     if(!GetCaseResult(!feature->SendRequest(GetTargetRequest(CropHostAction::Start,retarget))
-        &&feature->GetHistory().stateRevision==initial.stateRevision&&feature->GetState().views.size()==2,
+        &&feature->GetHistory().stateRevision==initial.stateRevision&&CropHostTestAccess::GetViewPreviews(*feature).size()==2,
         "Legacy widget Start rejects target replacement without changing the established views"))return false;
     if(!wait([&]{for(const auto& id:target.targetViews.viewIds){const auto input=probe->GetViewService(id)->GetRenderInputStamp();if(!input||input->dataRevision!=initial.sourceRevision)return false;}return true;}))return false;
     CropEditRequest append;append.documentId=initial.documentId;append.requestId=CropHostFeature::CreateRequestId();
@@ -970,7 +1120,7 @@ bool GetMeshRootLifecycle()
     append.operation.geometryType=CropShape::Plane;append.operation.planeNormalInInputModel={1,0,0};
     const auto edit=feature->SendRequest(append);
     if(!edit||!wait([&]{const auto out=feature->GetOutcome(initial.documentId,append.requestId);return out&&out->status==CropEditStatus::Succeeded;}))return false;
-    if(!wait([&]{const auto views=feature->GetState().views;return views.size()==2&&std::all_of(views.begin(),views.end(),
+    if(!wait([&]{const auto views=CropHostTestAccess::GetViewPreviews(*feature);return views.size()==2&&std::all_of(views.begin(),views.end(),
         [&](const auto& view){return view.renderedHead==edit.nodeId;});}))return false;
     // 不泵送 owner tick，公共入口一次接纳超过旧 256 门槛的连续编辑。
     const auto queuedRevision=feature->GetHistory().stateRevision;
@@ -1017,7 +1167,7 @@ bool GetMeshRootLifecycle()
     points=nullptr;
     if(!wait([&]{return returned!=0;})||returned!=1||terminal.status!=CropEditStatus::Succeeded
         ||feature->GetHistory().appliedHead!=initial.rootNodeId||!feature->GetHistory().results.empty())return false;
-    for(const auto& view:feature->GetState().views)if(view.appliedHead!=initial.rootNodeId)return false;
+    for(const auto& view:CropHostTestAccess::GetViewPreviews(*feature))if(view.appliedHead!=initial.rootNodeId)return false;
     const bool detached=wait([&]{return session.DetachFeature(*feature);});
     return detached&&session.DetachFeature(*probe)&&session.Stop();
 }
@@ -1515,9 +1665,128 @@ int GetCropLifecycleFailCount()
     return failures;
 }
 
-int GetCropFailCount()
+// V5 negative matrix: real CropHostFeature boundary results must survive the
+// HostInputRegistry registration wrapper. #1/#2 assert the internal disposition,
+// the public (Rejected,nullopt) projection and fallback execute=0; #3 proves the
+// per-call slot is cleared; the no-port fixture proves the inner catch turns a
+// non-delivered boundary into Failed while the direct onTrigger remains the
+// documented residual exception boundary.
+int GetCropTriggerDispositionFailCount()
 {
     int failureCount = 0;
+    const auto check=[&](bool value,const char* text){return GetCaseResult(value,text)?0:1;};
+    {
+        auto feature = std::make_shared<CropHostFeature>();
+        auto gate = std::make_shared<DocumentFeatureGate>(feature);
+        CropTriggerHarness harness(feature,gate);
+        if(!harness.ready) {
+            failureCount += check(false,"Crop disposition fixture builds and publishes");
+        } else {
+            const auto target=GetCropTarget();
+            const auto a=harness.Open(target),b=harness.Open(target),c=harness.Open(target);
+            const bool isStarted=a&&b&&c&&harness.Start(target);
+            auto controller=harness.session.GetInteractionController();
+            ActionContext context;context.viewId="crop-primary";
+            int fallbackCount=0;
+            if(controller) InteractionControllerAccess::SetFallbackAction(*controller,
+                [&](std::string_view,const ActionContext&){
+                    ++fallbackCount;
+                    return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+                });
+            const bool isForced=isStarted&&controller
+                &&CropHostTestAccess::ForceAmbiguousViewForTest(*feature,"crop-primary");
+            InteractionInternal::ActionTriggerOutcome ambiguous;
+            ActionTriggerResult ambiguousPublic;
+            if(isForced) {
+                ambiguous=InteractionControllerAccess::TriggerDetailed(*controller,"interaction.confirm",context);
+                ambiguousPublic=controller->Trigger("interaction.confirm",context);
+            }
+            failureCount += check(isForced
+                &&ambiguous.disposition==InteractionInternal::ActionTriggerDisposition::Invalid
+                &&ambiguousPublic.GetAdmission()==ActionAdmissionStatus::Rejected
+                &&!ambiguousPublic.GetFinalStatus()&&fallbackCount==0,
+                "Ambiguous real Crop invalidates through the registered trigger wrapper");
+            const auto d=harness.Open(target);
+            const bool isRestarted=d&&harness.Start(target);
+            InteractionInternal::ActionTriggerOutcome failed;
+            ActionTriggerResult failedPublic;
+            if(isRestarted) {
+                failed=InteractionControllerAccess::TriggerDetailed(*controller,"interaction.confirm",context);
+                failedPublic=controller->Trigger("interaction.confirm",context);
+            }
+            failureCount += check(isRestarted
+                &&failed.disposition==InteractionInternal::ActionTriggerDisposition::Failed
+                &&failedPublic.GetAdmission()==ActionAdmissionStatus::Rejected
+                &&!failedPublic.GetFinalStatus()&&fallbackCount==0,
+                "Real Crop ok=false maps to internal Failed and public rejection");
+            ApplicationAction plain;plain.info.actionId="test.plainRejected";plain.info.ownerId="test";
+            plain.info.bindings.push_back({"test.plainRejected.key",
+                {InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'R'},true,{},
+                "",{InputTriggerKind::KeyPress}});
+            plain.execute=[](const ActionContext&){
+                return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+            };
+            const bool isRegistered=isRestarted&&controller->RegisterAction(std::move(plain));
+            InteractionInternal::ActionTriggerOutcome plainOutcome;
+            if(isRegistered) {
+                plainOutcome=InteractionControllerAccess::TriggerDetailed(*controller,"test.plainRejected",context);
+            }
+            failureCount += check(isRegistered
+                &&plainOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Unavailable
+                &&fallbackCount==0,
+                "Rejected action after disposition failures continues without slot pollution");
+        }
+    }
+    {
+        auto feature = std::make_shared<CropHostFeature>();
+        auto gate = std::make_shared<NoPortFeatureGate>(feature);
+        CropTriggerHarness harness(feature,gate);
+        if(!harness.ready) {
+            failureCount += check(false,"No-port Crop disposition fixture builds and publishes");
+        } else {
+            const auto target=GetCropTarget();
+            const bool isReady=harness.Open(target)!=0&&harness.Start(target);
+            auto controller=harness.session.GetInteractionController();
+            ActionContext context;context.viewId="crop-primary";
+            int fallbackCount=0;
+            if(controller) InteractionControllerAccess::SetFallbackAction(*controller,
+                [&](std::string_view,const ActionContext&){
+                    ++fallbackCount;
+                    return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+                });
+            InteractionInternal::ActionTriggerOutcome noPort;
+            ActionTriggerResult noPortPublic;
+            if(isReady&&controller) {
+                noPort=InteractionControllerAccess::TriggerDetailed(*controller,"interaction.confirm",context);
+                noPortPublic=controller->Trigger("interaction.confirm",context);
+            }
+            failureCount += check(isReady&&controller
+                &&noPort.disposition==InteractionInternal::ActionTriggerDisposition::Failed
+                &&noPortPublic.GetAdmission()==ActionAdmissionStatus::Rejected
+                &&!noPortPublic.GetFinalStatus()&&fallbackCount==0,
+                "Missing disposition port fails closed through the registered wrapper");
+            bool hasThrown=false;
+            InteractionInternal::TriggerDispositionDelivery delivery=
+                InteractionInternal::TriggerDispositionDelivery::NoPort;
+            if(isReady&&gate->control&&gate->control->capturedInput
+                &&gate->control->capturedInput->onTrigger) {
+                try {
+                    gate->control->capturedInput->onTrigger("interaction.confirm",context);
+                } catch(const InteractionInternal::TriggerDispositionDeliveryFailure& error) {
+                    hasThrown=true;delivery=error.GetDelivery();
+                }
+            }
+            failureCount += check(isReady&&hasThrown
+                &&delivery==InteractionInternal::TriggerDispositionDelivery::NoPort,
+                "Direct boundary onTrigger without a port exposes the residual delivery failure");
+        }
+    }
+    return failureCount;
+}
+
+int GetCropFailCount()
+{
+    int failureCount = GetCropTriggerDispositionFailCount();
     const auto target = GetCropTarget();
     int unattachedCallbackCount = 0;
     auto unattachedFeature =
@@ -1542,14 +1811,77 @@ int GetCropFailCount()
         !standaloneFeature.AttachHost(standaloneContext);
     const auto narrowFeature = std::make_shared<CropHostFeature>();
     const auto controlProbe = std::dynamic_pointer_cast<HostControlProbe>(standaloneContext.host);
-    const bool isInputIndependent = narrowFeature->AttachHost(standaloneContext)
+    if (controlProbe) controlProbe->attachmentId = 77;
+    const bool isNarrowAccepted = narrowFeature->AttachHost(standaloneContext)
+        && narrowFeature->AttachHost(standaloneContext)
+        && controlProbe && controlProbe->inputCalls == 1;
+    auto otherHost = std::make_shared<HostControlProbe>();
+    otherHost->attachmentId = 78;
+    HostFeatureContext otherContext = standaloneContext;
+    otherContext.host = otherHost;
+    const bool isActiveMountProtected =
+        !narrowFeature->AttachHost(otherContext)
+        && controlProbe && controlProbe->inputCalls == 1
+        && otherHost->inputCalls == 0
+        && FeatureInternal::GetOperationStateProvider(narrowFeature.get(), 77) != nullptr;
+    const bool isInputIndependent = isNarrowAccepted
         && narrowFeature->DetachHost() && narrowFeature->DetachHost()
-        && controlProbe && controlProbe->inputCalls == 2 && controlProbe->statusCalls == 0;
+        && controlProbe && controlProbe->inputCalls == 2
+        && controlProbe->statusCalls == 0
+        && FeatureInternal::GetOperationStateProvider(narrowFeature.get(), 77) == nullptr;
     failureCount += GetCaseResult(
         isUnattachedRejected
             && unattachedCallbackCount == 0
-            && isStandaloneRejected && isInputIndependent,
+            && isStandaloneRejected && isInputIndependent
+            && isActiveMountProtected,
         "裁切拒绝无效所有权，成对登记统一输入且不要求应用状态端口") ? 0 : 1;
+
+    // B5: zero attachment id and an occupied provider slot must reject before
+    // any input attach or half-mount.
+    HostFeatureContext zeroIdContext = standaloneContext;
+    auto zeroIdControl = std::make_shared<HostControlProbe>();
+    zeroIdControl->attachmentId = 0;
+    zeroIdContext.host = zeroIdControl;
+    auto zeroIdFeature = std::make_shared<CropHostFeature>();
+    const bool isZeroIdRejected = !zeroIdFeature->AttachHost(zeroIdContext)
+        && zeroIdControl->inputCalls == 0;
+    auto conflictFeature = std::make_shared<CropHostFeature>();
+    auto conflictControl = std::make_shared<HostControlProbe>();
+    conflictControl->attachmentId = 88;
+    HostFeatureContext conflictContext = standaloneContext;
+    conflictContext.host = conflictControl;
+    StateProviderProbe providerProbe;
+    const bool isSlotReserved = FeatureInternal::RegisterOperationStateProvider(
+        conflictFeature.get(), 88, &providerProbe);
+    const bool isConflictRejected = isSlotReserved
+        && !conflictFeature->AttachHost(conflictContext)
+        && conflictControl->inputCalls == 0;
+    FeatureInternal::UnregisterOperationStateProvider(conflictFeature.get(), 88);
+    auto failingControl = std::make_shared<HostControlProbe>();
+    failingControl->attachmentId = 89;
+    failingControl->rejectAttach = true;
+    failingControl->boundFeatureId = "crop.preexisting";
+    HostFeatureContext failingContext = standaloneContext;
+    failingContext.host = failingControl;
+    auto failingFeature = std::make_shared<CropHostFeature>();
+    const bool isFreshFailureClean = !failingFeature->AttachHost(failingContext)
+        && failingControl->inputCalls == 1
+        && failingControl->detachCalls == 0
+        && failingControl->boundFeatureId == "crop.preexisting"
+        && failingControl->activeViewCalls == 0
+        && failingControl->completeCalls == 0
+        && FeatureInternal::GetOperationStateProvider(failingFeature.get(), 89) == nullptr;
+    auto retryControl = std::make_shared<HostControlProbe>();
+    retryControl->attachmentId = 90;
+    HostFeatureContext retryContext = standaloneContext;
+    retryContext.host = retryControl;
+    const bool isFreshRetryAccepted = failingFeature->AttachHost(retryContext)
+        && retryControl->inputCalls == 1;
+    (void)failingFeature->DetachHost();
+    failureCount += GetCaseResult(
+        isZeroIdRejected && isConflictRejected
+            && isFreshFailureClean && isFreshRetryAccepted,
+        "裁切附件事务拒绝零 id、已占用状态端口与 fresh 失败且不半挂接") ? 0 : 1;
 
     std::shared_ptr<FeatureViewService> retiredService;
     bool isLeaseFixtureReady = false;
@@ -2318,12 +2650,12 @@ int GetCropFailCount()
     const auto primaryAfterBuild =
         contextProbe->m_data->GetPrimaryImage();
     const auto resultGraph = contextProbe->m_data->GetDataGraph();
-    const auto cropOperations = feature->GetOperationStates();
+    const auto cropOperations = FeatureInternal::GetOperationStates(feature.get());
     const auto publishedOperation=std::find_if(cropOperations.begin(),cropOperations.end(),[&](const auto& operation) {
         return operation.outputs==std::vector<DataRevisionRef>{publishResult.recipeRevision,publishResult.outputRevision};
     });
     failureCount += GetCaseResult(publishedOperation!=cropOperations.end()
-        && publishedOperation->status==FeatureRunStatus::Succeeded&&publishedOperation->inputs.size()==1
+        && publishedOperation->status==HostInternal::FeatureRunStatus::Succeeded&&publishedOperation->inputs.size()==1
         && publishExpected&&publishedOperation->inputs.front().source==publishExpected->data->self,
         "Crop operation preserves materialization inputs and actual published outputs") ? 0 : 1;
     const auto derivedCrop = publishResult.isSucceeded

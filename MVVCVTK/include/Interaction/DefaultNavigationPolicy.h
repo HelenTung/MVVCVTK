@@ -22,8 +22,12 @@ public:
         vtkRenderer* renderer,
         const NavigationBindings* bindings = nullptr);
 
-    InteractionResult Send(const InteractionEvent& event) override;
-    InteractionDispatch Route(const InteractionEvent& event) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionInternal::RouterEvent& event) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event)
+    {
+        return Send(InteractionInternal::RouterEvent{event, std::nullopt});
+    }
+    InteractionDispatch Route(const InteractionInternal::RouterEvent& event) override;
 
 private:
     NavigationBindings m_defaultBindings;

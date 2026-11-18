@@ -3,6 +3,7 @@
 
 #include "Algorithms/CropAlgorithm.h"
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Interaction/CropBoxWidget.h"
 #include "Interaction/CropCurveWidget.h"
 #include "Interaction/CropPlaneWidget.h"
@@ -99,6 +100,18 @@ CropFailure GetPreviewFailure(RenderEffectFailure failure) {
     if(failure==RenderEffectFailure::ResourceLimit)return CropFailure::ResourceLimit;
     return CropFailure::PreviewNotReady;
 }
+// D-14: lease verification is port-driven. A target that carries a live
+// internal lease is checked; a Host-owned request with an empty/expired lease
+// fails closed; hosts without a lease port have no lease contract.
+bool GetTargetLeaseReady(const CropOverlayTarget& target) {
+    if (const auto internal=target.internalLease.lock())
+        return internal->GetIsActive()&&internal->GetIsOwnerThread();
+    return !target.requiresInternalLease;
+}
+std::shared_ptr<const void> GetTargetLeaseIdentity(const CropOverlayTarget& target) {
+    if (const auto internal=target.internalLease.lock()) return internal;
+    return {};
+}
 
 }
 
@@ -167,11 +180,12 @@ public:
     bool SetCropInput(CropInputSnapshot input);
     bool GetOwnerReady() const { return m_ownerThread == std::this_thread::get_id(); }
     CropEditAdmission SendRequest(CropEditRequest request);
-    std::optional<CropViewPreviewState> GetViewState(const FeatureViewService* service) const {
+    std::optional<CropViewPreviewInternal> GetViewStateInternal(
+        const FeatureViewService* service) const {
         const auto target=std::find_if(m_targets.begin(),m_targets.end(),[service](const auto& value){return value.service.get()==service;});
         if(target==m_targets.end()||!target->effect)return std::nullopt;
         const auto history=m_tree.GetSnapshot(0,0);
-        CropViewPreviewState result;result.requestedHead=history.requestedHead;result.appliedHead=history.appliedHead;
+        CropViewPreviewInternal result;result.requestedHead=history.requestedHead;result.appliedHead=history.appliedHead;
         result.renderedHead=target->effect->GetRenderedNode();result.effect=target->effect->GetState();
         if(result.renderedHead&&!m_tree.GetNode(result.renderedHead))result.renderedHead=0;
         result.precision=target->effect->GetCoordinatePrecision();
@@ -251,7 +265,7 @@ public:
         CropNodeId nodeId,
         CropCandidateCallback onComplete,CropBuildOptions options={},CropRequestId requestId=0,RoiReadSnapshot roi={});
     bool GetBuildTickNeeded() const;
-    FeatureOperationState GetExecutionState() const;
+    HostInternal::FeatureOperationState GetExecutionState() const;
     bool SendBuildResult();
     bool GetLeaseReady() const;
 
@@ -285,12 +299,13 @@ private:
     void SetGeometryTargets(const std::vector<CropOverlayTarget>& targets) {
         const bool same=targets.size()==m_geometryTargets.size()
             && std::equal(targets.begin(),targets.end(),m_geometryTargets.begin(),[this](const auto& a,const auto& b) {
-                const auto lease=a.lease.lock();
+                const auto lease=GetTargetLeaseIdentity(a);
+                const auto other=GetTargetLeaseIdentity(b);
                 const auto first=a.view ? a.view->GetRenderInputStamp() : std::optional<RenderInputStamp>{};
                 const auto second=b.view ? b.view->GetRenderInputStamp() : std::optional<RenderInputStamp>{};
                 return !a.viewId.empty() && a.viewId==b.viewId && a.role==b.role
-                    && lease && lease==b.lease.lock() && lease->GetIsActive()
-                    && lease->GetIsOwnerThread() && first && second
+                    && lease && other && lease.get()==other.get()
+                    && GetTargetLeaseReady(a) && first && second
                     && *first==GetInputStamp(m_input) && *second==*first;
             });
         if(same)return;
@@ -324,7 +339,9 @@ private:
     CropPlaneWidget m_planeWidget;
     CropInputSnapshot m_input;
     std::shared_ptr<FeatureViewService> m_referenceService;
-    std::weak_ptr<const FeatureViewLease> m_lease;
+    // D-14 source-only lease; empty when the Host exposed no lease port.
+    std::weak_ptr<const HostInternal::FeatureViewLease> m_internalLease;
+    bool m_hasInternalLease = false;
     std::vector<TargetBinding> m_targets;
     struct GeometryBinding final {
         CropOverlayTarget target;
@@ -431,26 +448,29 @@ bool CropBridge::Impl::StartViewInput(
     const CropViewRequest& request,
     std::optional<CropInputSnapshot> input)
 {
-    const auto lease = request.lease.lock();
+    const auto internalLease = request.internalLease.lock();
+    const bool isLeaseReady = internalLease
+        ? (internalLease->GetIsActive() && internalLease->GetIsOwnerThread())
+        : !request.requiresInternalLease;
     if (!m_isAccepting
         || m_sourceGate->isPending
         || m_buildTask
-        || !lease
-        || !lease->GetIsActive()
-        || !lease->GetIsOwnerThread()
+        || !isLeaseReady
         || !request.interactor
         || !request.renderer
         || !request.referenceService
         || (input && !CropAlgorithm::GetInputValid(*input))) {
         return false;
     }
-    const auto currentLease = m_lease.lock();
-    if (currentLease
-        && currentLease.get() != lease.get()
-        && m_referenceService) {
-        return false;
+    if (m_referenceService && (m_hasInternalLease || internalLease)) {
+        const auto currentInternal = m_internalLease.lock();
+        if (m_hasInternalLease != static_cast<bool>(internalLease)) return false;
+        if (currentInternal && currentInternal.get() != internalLease.get()) return false;
     }
-    m_lease = lease;
+    m_internalLease = request.internalLease;
+    // The port requirement survives an empty/expired lease so GetLeaseReady
+    // stays fail-closed for Host-owned requests.
+    m_hasInternalLease = request.requiresInternalLease || static_cast<bool>(internalLease);
     if(request.isCandidateOnly&&!m_targets.empty())return false;
     const bool isInputChanged = input && !m_input.data;
     if (input && m_input.data && input->data->self != m_input.data->self) return false;
@@ -632,9 +652,13 @@ bool CropBridge::Impl::StartViewInput(
 
 bool CropBridge::Impl::ClearBindings()
 {
-    const auto lease = m_lease.lock();
+    const auto internalLease = m_internalLease.lock();
     // StopLease 先关闭业务入口，owner thread 随后仍必须能够完成确定性清理。
-    if (!GetOwnerReady() || (lease&&!lease->GetIsOwnerThread()) || (!lease&&!m_targets.empty()) || m_sourceGate->isPending) {
+    const bool isForeignLease = internalLease
+        && !internalLease->GetIsOwnerThread();
+    const bool isBoundWithoutLease = m_hasInternalLease
+        && !internalLease && !m_targets.empty();
+    if (!GetOwnerReady() || isForeignLease || isBoundWithoutLease || m_sourceGate->isPending) {
         return false;
     }
     if (m_buildTask) {
@@ -656,16 +680,18 @@ bool CropBridge::Impl::ClearBindings()
     m_commands.SetCancelled(m_tree);
     m_referenceService.reset();
     ClearTargets();
-    m_lease.reset();
+    m_internalLease.reset();
+    m_hasInternalLease = false;
     return true;
 }
 
 bool CropBridge::Impl::GetLeaseReady() const
 {
-    const auto lease = m_lease.lock();
-    return lease
-        && lease->GetIsActive()
-        && lease->GetIsOwnerThread();
+    if (!m_hasInternalLease) return true;
+    const auto internal = m_internalLease.lock();
+    return internal
+        && internal->GetIsActive()
+        && internal->GetIsOwnerThread();
 }
 
 bool CropBridge::Impl::SetCropInput(CropInputSnapshot input)
@@ -1034,9 +1060,8 @@ void CropBridge::Impl::SetGeometryViews()
 {
     if (!m_isActive || !GetLeaseReady()) { ClearGeometryViews(); return; }
     for (const auto& target:m_geometryTargets) {
-        const auto lease=target.lease.lock();
         const auto stamp=target.view ? target.view->GetRenderInputStamp() : std::optional<RenderInputStamp>{};
-        if (!lease || !lease->GetIsActive() || !lease->GetIsOwnerThread()
+        if (!GetTargetLeaseReady(target)
             || !target.overlays || !stamp || *stamp!=GetInputStamp(m_input)) {
             ClearGeometryViews(); return;
         }
@@ -1221,7 +1246,7 @@ bool CropBridge::Impl::SendShaderCommit()
         const auto stamp=target.service->GetRenderInputStamp();
         if(!stamp || *stamp!=pending.payload.sourceStamp) {FailPending(CropFailure::SourceMismatch);return false;}
         const auto state=target.effect->GetState();
-        if(state.status==RenderEffectStatus::Failed) {
+        if(state.status==RenderInternal::EffectStatus::Failed) {
             // 换源会在暂存之后替换目标 binding；这不是着色器失败，清掉本轮
             // 暂存并在新 binding 上重新暂存（命令仍排在队列里）。
             if(target.effect->GetStageReplaced()) {
@@ -1231,7 +1256,7 @@ bool CropBridge::Impl::SendShaderCommit()
             }
             FailPending(GetPreviewFailure(state.failureReason));return false;
         }
-        if(state.stagedRevision!=pending.payload.revision || state.status!=RenderEffectStatus::Ready) {
+        if(state.stagedRevision!=pending.payload.revision || state.status!=RenderInternal::EffectStatus::Ready) {
             ready=false;
             // 每个修订、每个目标只请求一次；隐藏视图保留 pending，等待真实绘制。
             if(!pending.renderRequested[index])pending.renderRequested[index]=target.service->SetRenderNeeded();
@@ -1541,26 +1566,26 @@ bool CropBridge::Impl::GetBuildTickNeeded() const
         && m_buildTask->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 }
 
-FeatureOperationState CropBridge::Impl::GetExecutionState() const
+HostInternal::FeatureOperationState CropBridge::Impl::GetExecutionState() const
 {
-    FeatureOperationState state;
+    HostInternal::FeatureOperationState state;
     if (!m_buildTask || !m_buildTask->phase) return state;
     state.stateRevision = m_buildTask->phase->load(std::memory_order_acquire);
-    state.status = state.stateRevision == 1 ? FeatureRunStatus::Preparing
-        : state.stateRevision == 2 ? FeatureRunStatus::Running : FeatureRunStatus::Ready;
-    if (state.status == FeatureRunStatus::Ready) {
+    state.status = state.stateRevision == 1 ? HostInternal::FeatureRunStatus::Preparing
+        : state.stateRevision == 2 ? HostInternal::FeatureRunStatus::Running : HostInternal::FeatureRunStatus::Ready;
+    if (state.status == HostInternal::FeatureRunStatus::Ready) {
         try {
-            if (!m_buildTask->result.get().isSucceeded) state.status = FeatureRunStatus::Failed;
+            if (!m_buildTask->result.get().isSucceeded) state.status = HostInternal::FeatureRunStatus::Failed;
         }
-        catch (...) { state.status = FeatureRunStatus::Failed; }
+        catch (...) { state.status = HostInternal::FeatureRunStatus::Failed; }
     }
-    state.progress = state.status == FeatureRunStatus::Ready ? 1.0 : 0.0;
+    state.progress = state.status == HostInternal::FeatureRunStatus::Ready ? 1.0 : 0.0;
     return state;
 }
 
-FeatureOperationState CropBridge::GetExecutionState() const
+HostInternal::FeatureOperationState CropBridge::GetExecutionState() const
 {
-    return m_impl ? m_impl->GetExecutionState() : FeatureOperationState{};
+    return m_impl ? m_impl->GetExecutionState() : HostInternal::FeatureOperationState{};
 }
 
 bool CropBridge::Impl::SendBuildResult()
@@ -1782,8 +1807,9 @@ CropHistoryState CropBridge::Impl::GetCropHistory() const
     return state;
 }
 
-std::optional<CropViewPreviewState> CropBridge::GetViewState(const FeatureViewService* service) const {
-    return m_impl->GetOwnerReady()?m_impl->GetViewState(service):std::nullopt;
+std::optional<CropViewPreviewInternal> CropBridge::GetViewStateInternal(
+    const FeatureViewService* service) const {
+    return m_impl->GetOwnerReady()?m_impl->GetViewStateInternal(service):std::nullopt;
 }
 
 CropBridge::CropBridge()
@@ -1939,9 +1965,8 @@ bool CropBridge::SwitchCropSphere(){return m_impl->GetLeaseReady()&&m_impl->Swit
 bool CropBridge::Impl::RefreshWidgetTransform()
 {
     for(const auto& binding:m_geometryBindings) {
-        const auto lease=binding.target.lease.lock();
         const auto stamp=binding.target.view->GetRenderInputStamp();
-        if(!lease || !lease->GetIsActive() || !stamp || *stamp!=GetInputStamp(m_input)) {
+        if(!GetTargetLeaseReady(binding.target) || !stamp || *stamp!=GetInputStamp(m_input)) {
             ClearGeometryViews(); break;
         }
     }
@@ -1975,14 +2000,14 @@ bool CropBridge::GetInputAccepted(const InteractionEvent& event) const {
     return p.m_geometryType==CropShape::Box?p.m_boxWidget.GetInputAccepted(event.x,event.y):p.m_geometryType==CropShape::Plane?p.m_planeWidget.GetInputAccepted(event.x,event.y):p.m_curveWidget.GetInputAccepted(event.x,event.y);
 }
 InteractionResult CropBridge::SendWidgetInput(const InteractionEvent& event) {
-    auto& p=*m_impl;if(!p.GetOwnerReady())return {true,true,false,InteractionFailureReason::StateRejected};
+    auto& p=*m_impl;if(!p.GetOwnerReady())return {true,true,false};
     if(event.eventKind==InteractionEventKind::Cancel) {
         if(!p.hasInputGesture&&!p.needsInputCleanup&&!p.m_hasDrag)return {true,true,true};
         // 所有 source 都尝试清理；拒绝时保留捕获和恢复快照，供下一次取消重试。
         bool ok=p.SetInteraction(p.m_boxSource,false);
         ok=p.SetInteraction(p.m_planeSource,false)&&ok;
         ok=p.SetInteraction(p.m_curveSource,false)&&ok;
-        if(!ok)return {true,true,false,InteractionFailureReason::CleanupRejected};
+        if(!ok)return {true,true,false};
         p.needsInputCleanup=false;p.m_hasDrag=false;p.m_dragStart.reset();
         if(p.m_geometryType==CropShape::Box)p.m_boxWidget.CancelGesture();
         else if(p.m_geometryType==CropShape::Plane)p.m_planeWidget.CancelGesture();else p.m_curveWidget.CancelGesture();

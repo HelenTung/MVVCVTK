@@ -550,7 +550,6 @@ QString GetRoiErrorText(int error)
     case RoiError::TooLarge:return "区域计算或资源需求超过可支持范围";
     case RoiError::Cancelled:return "区域操作已取消";
     case RoiError::CommitFailed:return "区域结果提交失败";
-    case RoiError::Pending:return "区域计算正在进行";
     case RoiError::DeadlineExceeded:return "区域操作超过截止时间";
     }
     return QString("未知区域错误（%1）").arg(error);

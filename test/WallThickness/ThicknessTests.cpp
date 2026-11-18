@@ -616,6 +616,8 @@ class Control final : public FeatureHostControl
   public:
     bool AttachInput(HostInputBinding input) override
     {
+        if (isRejectAttach)
+            return false;
         binding = std::move(input);
         if (isThrowAttach)
             throw std::runtime_error("Injected attach failure");
@@ -623,6 +625,7 @@ class Control final : public FeatureHostControl
     }
     bool DetachInput(std::string_view) override
     {
+        ++detachCalls;
         binding = {};
         return true;
     }
@@ -650,14 +653,17 @@ class Control final : public FeatureHostControl
     }
     std::uint64_t GetAttachmentId() const noexcept override
     {
-        return 1;
+        return attachmentId;
     }
     bool GetSemanticTargetValid(const HostSemanticTarget&) const override
     {
         return isSemanticTargetValid;
     }
+    std::uint64_t attachmentId = 1;
     bool isSemanticTargetValid = false;
     bool isThrowAttach = false;
+    bool isRejectAttach = false;
+    int detachCalls = 0;
     HostInputBinding binding;
     FeatureSceneDelta delta;
 };
@@ -738,11 +744,26 @@ void Lifecycle()
     Check(feature->SendRequest(request).status == ThicknessAdmissionStatus::Unavailable,
           "unattached rejected");
     Check(feature->AttachHost({{}, {}, data, control}), "attach headless feature");
+    auto otherControl = std::make_shared<Control>();
+    otherControl->attachmentId = 2;
+    HostFeatureContext otherContext;
+    otherContext.data = data;
+    otherContext.host = otherControl;
+    Check(!feature->AttachHost(otherContext)
+              && !control->binding.featureId.empty()
+              && otherControl->binding.featureId.empty(),
+          "different attachment id rejected without disturbing the active mount");
     auto interaction=std::make_shared<InteractionController>();
     InteractionControllerAccess::Start(*interaction,{{"sample",InteractionViewClass::ThreeD}},{},{});
     for(auto info:control->binding.actions)InteractionControllerAccess::Register(*interaction,std::move(info),{},{});
-    Check(interaction->ImportBindings(settings).status==InputBindingStatus::Applied,"统一样本选择改键");
+    Check(interaction->ImportBindings(settings).GetIsSucceeded(),"统一样本选择改键");
     Check(!feature->AttachHost({{}, {}, data, control}), "duplicate attach rejected");
+    auto zeroIdControl = std::make_shared<Control>();
+    zeroIdControl->attachmentId = 0;
+    auto zeroIdFeature = std::make_shared<WallThicknessHostFeature>();
+    Check(!zeroIdFeature->AttachHost({{}, {}, data, zeroIdControl})
+              && zeroIdControl->binding.onAction == nullptr,
+          "zero attachment id rejected before input attach");
     int completions = 0;
     ThicknessResult outcome;
     Check(feature->SendRequest(request,
@@ -785,15 +806,15 @@ void Lifecycle()
                 && feature->GetState().selectedSample
                     == snapshot->statistics.minimumSample,
               "Alt+secondary sample click selects the expected sample");
-        Check(interaction->ImportBindings(settings).status == InputBindingStatus::Applied,
+        Check(interaction->ImportBindings(settings).GetIsSucceeded(),
               "active sample click rejects rebinding");
         click.eventKind = InteractionEventKind::PrimaryRelease;
         Check(control->binding.onTargetInput(click, clickTarget).isSucceeded
-                && interaction->ImportBindings(settings).status == InputBindingStatus::Applied,
+                && interaction->ImportBindings(settings).GetIsSucceeded(),
               "unrelated primary release leaves secondary click active");
         click.eventKind = InteractionEventKind::SecondaryRelease;
         Check(control->binding.onTargetInput(click, clickTarget).isSucceeded
-                && interaction->ImportBindings(settings).status == InputBindingStatus::Applied
+                && interaction->ImportBindings(settings).GetIsSucceeded()
                 && feature->GetState().selectedSample
                     == snapshot->statistics.minimumSample,
               "secondary release clears click state and retains selection");
@@ -847,6 +868,14 @@ void Lifecycle()
     Check(!rejected->AttachHost({{}, {}, counted, failing}) && counted->count == 0 &&
               failing->binding.featureId.empty(),
           "throwing input attach reverses observer and partial input registration");
+    auto rejecting = std::make_shared<Control>();
+    rejecting->isRejectAttach = true;
+    rejecting->binding.featureId = "existing.owner";
+    auto rejectedByInput = std::make_shared<WallThicknessHostFeature>();
+    Check(!rejectedByInput->AttachHost({{}, {}, counted, rejecting})
+              && rejecting->detachCalls == 0
+              && rejecting->binding.featureId == "existing.owner",
+          "input rejection without a write keeps the existing owner binding");
     Check(feature->AttachHost({{}, {}, data, control}), "reattach for observer reentry");
     std::get<ThicknessStartRequest>(request).input = Publish(data, work);
     completions = 0;

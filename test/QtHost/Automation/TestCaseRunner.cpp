@@ -8,6 +8,9 @@
 // 测试用途：自动执行实际页面入口的合成回归或指定用例，验证中文分派、业务日志和生命周期。
 #include "TestCaseRunner.h"
 #include "Host/HostFeature.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/HostSessionAccess.h"
 #if defined(MANUAL_ROI)
 #include "Host/RoiEditingHostFeature.h"
 #endif
@@ -480,7 +483,8 @@ std::optional<QJsonObject> GetBusinessCaptureState(TestWindow& window,const QJso
     }
     const auto session=window.GetSession();
     const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
-    const auto state=session?session->GetStateSnapshot():std::optional<HostStateSnapshot>{};
+    auto* sessionAccess=session?HostInternal::GetHostSessionAccess(*session):nullptr;
+    const auto state=sessionAccess?sessionAccess->GetInternalSnapshot():std::optional<HostInternal::StateSnapshot>{};
     if(!input||!state||state->sessionGeneration==0||state->scenes.size()!=4||state->scenes.front().sceneEpoch==0
         ||!window.GetWorkflow().getRenderPending||GetId(window.GetDiagnostics()["pendingUpdateFailures"])!=0)return {};
     QJsonArray scenes,viewports,operations;
@@ -933,8 +937,9 @@ void CheckUiAndRecords(TestWindow& window)
     records.SetRendered("slice-left-right", "loaded:1", 50);
     const auto measured = records.GetRecord(loaded)["firstRenderedViews"].toObject();
     Check(measured.size() == 3 && measured["primary-3d"].toObject()["dataRevision"] == "loaded:1"
-        && measured["primary-3d"].toObject()["renderCallMs"] == .02
-        && measured["slice-top-down"].toObject()["renderCallMs"] == .03,
+        && measured["primary-3d"].toObject()["renderMeasurementScope"] == "frame"
+        && measured["primary-3d"].toObject()["frameRenderCallMs"] == .02
+        && measured["slice-top-down"].toObject()["frameRenderCallMs"] == .03,
         "first rendering survives completion order and ignores later unrelated revisions");
     Check(records.GetMeasurements()["load"].toObject()["operationId"] == QString::number(loaded),
         "rejected duplicate load does not hide measurements for the loaded input");
@@ -2965,7 +2970,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
             QJsonObject marker;for(const auto value:data["markers"].toArray())if(value.toObject()["key"]=="iso")marker=value.toObject();Check(marker["editable"].toBool(),"View ISO exposes an editable display marker");
             const auto before=window.GetSession()->GetRenderViewState({"primary-3d"});Check(before.has_value(),"display target exists");
             Check(Wait([&]{return !window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the displayed volume settles before marker manipulation");
-            const auto renderedBefore=window.GetRecords().GetTimings()["Render.primary-3d"].toObject()["count"].toDouble();
+            const auto renderedBefore=window.GetRecords().GetMeasurements()["viewRenders"].toObject()["primary-3d"].toDouble();
             QMap<QString,QJsonObject> businessResults;
             if(step["preserveResults"].toBool())for(const auto* name:{"Surface","Part","Wall"}){
                 auto* business=window.GetModule(name);business->Observe(false);const auto state=business->GetObservedState();QJsonObject frozen;
@@ -2992,7 +2997,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 const auto requested=record["parameters"].toObject()["iso"].toDouble();const auto pixel=(high-low)/std::max(1,plot->width()-82);
                 Check(std::abs(requested-(low+(high-low)*fraction))<=pixel,"released display threshold matches the pointer within one logical plot pixel");
                 Check(Wait([&]{const auto applied=window.GetSession()->GetRenderViewState({"primary-3d"});return applied && applied->isoThreshold==requested;},timeout),"Host observes the threshold submitted through View.Set");
-                if(requested!=before->isoThreshold)Check(Wait([&]{return window.GetRecords().GetTimings()["Render.primary-3d"].toObject()["count"].toDouble()>renderedBefore&&!window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the actual 3D view renders after its changed display threshold");
+                if(requested!=before->isoThreshold)Check(Wait([&]{return window.GetRecords().GetMeasurements()["viewRenders"].toObject()["primary-3d"].toDouble()>renderedBefore&&!window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the actual 3D view renders after its changed display threshold");
                 QApplication::sendEvent(plot,&release);Check(window.GetRecords().GetRecords()["records"].toArray().size()==beginCount+1,"repeated release cannot submit again");
             }
             for(auto it=businessResults.begin();it!=businessResults.end();++it){auto* business=window.GetModule(it.key());business->Observe(false);const auto state=business->GetObservedState();for(auto value=it->begin();value!=it->end();++value)Check(state[value.key()]==value.value(),"display ISO preserves the exact formal business identity and parameters");}
@@ -3607,7 +3612,8 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 for (const auto* viewId : {"primary-3d", "slice-top-down", "slice-front-back", "slice-left-right"}) {
                     const auto measured = rendered[viewId].toObject();
                     Check(measured["dataRevision"] == revision && measured["requestToRenderReturnMs"].toString().toLongLong() >= 0
-                        && measured["renderCallMs"].isDouble(), "first render measurements use the exact view and loaded revision");
+                        && measured["renderMeasurementScope"] == "frame"
+                        && measured["frameRenderCallMs"].isDouble(), "first render measurements use the exact view and loaded revision");
                 }
             }
         }
@@ -3619,9 +3625,15 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 return timingsAfter[key].toObject()["count"].toInt()
                     - timingsBefore[key].toObject()["count"].toInt();
             };
-            // 区分owner推进、渲染请求、真实绘制与场景提交；均不是屏幕刷新率。
+            const auto viewRendersBefore = measurementsBefore["viewRenders"].toObject();
+            const auto viewRendersAfter = window.GetRecords().GetMeasurements()["viewRenders"].toObject();
+            const auto viewRenderCount = [&](const char* id) {
+                return viewRendersAfter[id].toInt() - viewRendersBefore[id].toInt();
+            };
+            // 区分owner推进、渲染请求（整帧墙钟）、真实视口绘制与场景提交；均不是屏幕刷新率。
             const QJsonObject convergence{{"ownerUpdateCalls", callCount("Host.Update")},
-                {"renderBatchCalls", callCount("Host.Render")}, {"primaryRenderCalls", callCount("Render.primary-3d")},
+                {"renderBatchCalls", callCount("Host.Render")}, {"frameRenderCalls", callCount("Render.frame")},
+                {"primaryRenderCalls", viewRenderCount("primary-3d")},
                 {"sceneEpochBefore", sceneBefore ? QJsonValue(QString::number(sceneBefore->sceneEpoch)) : QJsonValue()},
                 {"sceneEpochAfter", sceneAfter ? QJsonValue(QString::number(sceneAfter->sceneEpoch)) : QJsonValue()},
                 {"elapsedToStableCheckMs", QString::number(checkpointClock.elapsed())}};
@@ -3817,15 +3829,20 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
             Check(rejected&&LoadJson(QDir(folder).filePath("capture.json"))==capture,"capture refuses to overwrite an existing completed group");
         }
         // 纯状态 Feature 通过真正的公开快照投影，不提交输入、场景或绘制变化。
-        class CaptureStateFeature final : public HostFeature {
+        class CaptureStateFeature final : public HostFeature, public FeatureInternal::OperationStateProvider {
         public:
-            FeatureOperationState state{{"capture-state-guard",0,1},1,FeatureRunStatus::Succeeded,{}, {},1.};
+            HostInternal::FeatureOperationState state{{"capture-state-guard",0,1},1,HostInternal::FeatureRunStatus::Succeeded,{}, {},1.};
             std::string_view GetFeatureId() const noexcept override {return "capture-state-guard";}
-            std::vector<FeatureOperationState> GetOperationStates() const override {return {state};}
+            std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override {return {state};}
             bool AttachHost(const HostFeatureContext& context) override {
-                state.operation.attachmentId=context.host->GetAttachmentId();return true;
+                state.operation.attachmentId=context.host->GetAttachmentId();
+                return FeatureInternal::RegisterOperationStateProvider(this,state.operation.attachmentId,this);
             }
-            bool DetachHost() override {return true;}
+            bool DetachHost() override {
+                FeatureInternal::UnregisterOperationStateProvider(this,state.operation.attachmentId);
+                state.operation.attachmentId=0;
+                return true;
+            }
             bool OnHostTick() override {return false;}
         };
         const auto feature=std::make_shared<CaptureStateFeature>();
@@ -3852,7 +3869,7 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
                 changed=true;
                 if(kind=="identity")++feature->state.operation.requestId;
                 else if(kind=="revision")++feature->state.stateRevision;
-                else feature->state.status=FeatureRunStatus::Ready;
+                else feature->state.status=HostInternal::FeatureRunStatus::Ready;
                 const auto after=GetBusinessCaptureState(window);
                 Check(after&&after->value("scenes")==before["scenes"]
                     &&after->value("graphCommitId")==before["graphCommitId"]

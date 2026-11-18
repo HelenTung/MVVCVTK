@@ -529,11 +529,11 @@ int main()
     if(!interaction||!interaction->GetNavigation("navigation-probe")||interaction->GetNavigation("missing"))return 10;
     if(interaction->SetNavigation("navigation-probe",customNavigation)!=NavigationStatus::Applied)return 11;
     BindingPatch bindings;bindings.Disable("navigation.camera.zoom.forward");
-    if(interaction->ApplyBindings(bindings).status!=InputBindingStatus::Applied)return 12;
+    if(!interaction->ApplyBindings(bindings).GetIsSucceeded())return 12;
     if(customNavigation->ZoomBy(1.2)!=NavigationStatus::Applied)return 13;
     ActionContext navigationAction;navigationAction.viewId="navigation-probe";
     navigationAction.input.isWheel=true;navigationAction.input.wheelDelta=1;
-    if(interaction->Trigger("navigation.zoom",navigationAction).status!=ActionTriggerStatus::Completed)return 14;
+    if(interaction->Trigger("navigation.zoom",navigationAction).GetFinalStatus()!=ActionFinalStatus::Completed)return 14;
     const auto navigationState=customNavigation->GetState();
     if(!navigationState||std::abs(navigationState->zoomRatio-1.2*1.08*1.08)>1e-9)return 15;
     if(!navigationSession.Stop()||customNavigation->ZoomBy(1.2)!=NavigationStatus::Unbound)return 16;

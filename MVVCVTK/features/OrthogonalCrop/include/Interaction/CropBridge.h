@@ -2,9 +2,11 @@
 #include "Interaction/InteractionTypes.h"
 
 #include "OrthogonalCropTypes.h"
+#include "Interaction/CropPreviewInternal.h"
 #include "Interaction/CropHistoryQueue.h"
 #include "Algorithms/CropAlgorithm.h"
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureOperationState.h"
 #include "Host/Types/HostViewTypes.h"
 
 #include <cstddef>
@@ -16,24 +18,36 @@
 class vtkRenderWindowInteractor;
 class vtkRenderer;
 class OverlayService;
+namespace HostInternal { class FeatureViewLease; }
 struct CropOverlayTarget final {
     HostRenderViewRole role;
     std::shared_ptr<FeatureViewService> view;
     std::shared_ptr<OverlayService> overlays;
     std::string viewId;
-    std::weak_ptr<const FeatureViewLease> lease;
+    // D-14 source-only lease obtained from the Host dispatch boundary. When the
+    // Host exposed a ViewLeasePort (requiresInternalLease), an empty or expired
+    // internal lease must fail closed; hosts without a port have no lease
+    // contract.
+    std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
+    bool requiresInternalLease=false;
 };
 
 struct CropViewRequest final {
     vtkRenderWindowInteractor* interactor = nullptr;
     vtkRenderer* renderer = nullptr;
-    std::weak_ptr<const FeatureViewLease> lease;
     std::shared_ptr<FeatureViewService> referenceService;
     std::vector<std::shared_ptr<FeatureViewService>> targetServices;
     std::vector<CropOverlayTarget> geometryTargets;
     // Build effects for an explicit Host data candidate without attaching them
     // to the currently visible strategies. Only valid with no existing bindings.
     bool isCandidateOnly=false;
+    // D-14 source-only lease for the reference view; required when the Host
+    // exposed a ViewLeasePort. Appended last to keep aggregate initialization
+    // stable.
+    std::weak_ptr<const HostInternal::FeatureViewLease> internalLease;
+    // True when this request came from a Host with a lease port; an empty or
+    // expired internal lease is then a rejection.
+    bool requiresInternalLease=false;
 };
 
 using CropCandidateCallback =
@@ -84,7 +98,8 @@ public:
     std::optional<CropEditOutcome> GetOutcome(CropRequestId id) const;
     CropInputSnapshot GetSource() const;
     std::shared_ptr<RenderEffect> GetViewEffect(const FeatureViewService* service) const;
-    std::optional<CropViewPreviewState> GetViewState(const FeatureViewService* service) const;
+    std::optional<CropViewPreviewInternal> GetViewStateInternal(
+        const FeatureViewService* service) const;
     CropPreviewPrecision GetPreviewPrecision(const FeatureViewService* service,const std::vector<CropVectorDouble3Array>& points) const;
     void ForgetOutcome(CropRequestId requestId);
     bool GetResultsValid(const std::vector<CropResultRecord>& results) const;
@@ -127,7 +142,7 @@ public:
     bool BuildCropResult(CropNodeId nodeId,CropCandidateCallback onComplete);
     bool BuildCropResult(CropNodeId nodeId,CropBuildOptions options,CropRequestId requestId,CropCandidateCallback onComplete,RoiReadSnapshot roi={});
     bool GetBuildTickNeeded() const;
-    FeatureOperationState GetExecutionState() const;
+    HostInternal::FeatureOperationState GetExecutionState() const;
     bool SendBuildResult();
 
 private:

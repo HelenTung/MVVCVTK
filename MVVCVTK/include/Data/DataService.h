@@ -72,8 +72,10 @@ public:
 
     virtual DataLoadStageSnapshot GetLoadStage() const = 0;
     // 接纳正式修订；此步骤不切换 primary binding 或视图。
+    // B3 Phase 1 deprecated; DataInternal::LoadState is the internal source; removal in B5.
     virtual DataLoadState GetLoadState() const = 0;
     virtual bool SetLoadActivation(const DataRevisionRef&, DataBindingRevision) = 0;
+    // B3 Phase 1 deprecated; DataInternal::LoadStatus; removal in B5.
     virtual void SetLoadStatus(const DataRevisionRef&, DataLoadStatus) = 0;
     virtual bool SetLoadAccepted(const DataLoadStageSnapshot& stage) = 0;
     virtual bool SetLoadCommit(

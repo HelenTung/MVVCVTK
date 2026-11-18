@@ -124,7 +124,7 @@ QJsonObject TestRecordWriter::GetRecords() const
         {"buildConfig", MANUAL_BUILD_CONFIG}, {"sourceFingerprint", MANUAL_SOURCE_FINGERPRINT}, {"records", values},
         {"performance", GetTimingsLocked()}, {"measurements", GetMeasurementsLocked()}};
 }
-void TestRecordWriter::SetRendered(const QString& viewId, const QString& dataRevision, qint64 durationUs)
+void TestRecordWriter::SetRendered(const QString& viewId, const QString& dataRevision, qint64 frameDurationUs)
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
     for (auto it = m_entries.rbegin(); it != m_entries.rend(); ++it) {
@@ -137,10 +137,17 @@ void TestRecordWriter::SetRendered(const QString& viewId, const QString& dataRev
         const auto previous = it->rendered[viewId].toObject();
         if (previous["dataRevision"] != dataRevision)
             it->rendered[viewId] = QJsonObject{{"dataRevision", dataRevision},
-                {"requestToRenderReturnMs", QString::number(it->clock.elapsed())}, {"renderCallMs", durationUs / 1000.0}};
+                {"requestToRenderReturnMs", QString::number(it->clock.elapsed())},
+                {"renderMeasurementScope", "frame"},
+                {"frameRenderCallMs", frameDurationUs / 1000.0}};
         BindLoadRenders(*it);
         return;
     }
+}
+void TestRecordWriter::AddViewRender(const QString& viewId)
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    ++m_viewRenderCounts[viewId];
 }
 void TestRecordWriter::BindLoadRenders(Entry& entry)
 {
@@ -167,6 +174,10 @@ QJsonObject TestRecordWriter::GetMeasurements() const
 QJsonObject TestRecordWriter::GetMeasurementsLocked() const
 {
     QJsonObject result{{"memory", GetProcessMeasurements()}, {"renderBoundary", "Host/VTK Render call return; GPU completion and screen presentation are not measured"}};
+    QJsonObject viewRenders;
+    for (const auto& item : m_viewRenderCounts)
+        viewRenders[item.first] = static_cast<double>(item.second);
+    result["viewRenders"] = viewRenders;
     for (auto it = m_entries.rbegin(); it != m_entries.rend(); ++it)
         if (it->value["module"] == "Data" && it->value["action"] == "Load"
             && (!it->value["isTerminal"].toBool() || it->value["status"] == "Succeeded")) {

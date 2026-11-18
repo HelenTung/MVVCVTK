@@ -2,6 +2,7 @@
 
 #include "OrthogonalCropTypes.h"
 #include "Render/Contracts/RenderEffect.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <array>
 #include <cstdint>
@@ -23,7 +24,7 @@ public:
 
     bool SetShaderTarget(vtkObject* mapper, vtkShaderProperty* shaderProperty);
     bool SetCropParams(CropShaderPayload payload);
-    RenderEffectState GetState() const;
+    RenderInternal::EffectState GetState() const;
     bool SetCropCommit(std::uint64_t revision);
     bool GetCropCommitReady(std::uint64_t revision) const;
     bool SetCropComplete(std::uint64_t revision);
@@ -32,7 +33,8 @@ public:
     bool ClearCropParams();
     bool SetLocalToInput(
         const std::array<double, 16>& localToInput);
-    void SetFrameCompletionQueue(std::function<bool(std::function<void(RenderFrameOutcome)>)> queue);
+    void SetFrameCompletionPort(
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion);
     CropNodeId GetRenderedNode() const;
     CropCoordinatePrecision GetCoordinatePrecision() const;
     CropPreviewPrecision GetPreviewPrecision(const std::vector<CropVectorDouble3Array>& points) const;
@@ -49,6 +51,7 @@ private:
 // GPU observer、texture 与 context 均由单目标 binding/controller 独占。
 class CropShaderEffect final
     : public RenderEffect
+    , public RenderInternal::EffectInternal
     , public std::enable_shared_from_this<CropShaderEffect> {
 public:
     CropShaderEffect();
@@ -58,7 +61,7 @@ public:
     CropShaderEffect& operator=(const CropShaderEffect&) = delete;
 
     bool SetCropParams(CropShaderPayload payload);
-    RenderEffectState GetState() const;
+    RenderInternal::EffectState GetState() const;
     bool StartCropCommit(std::uint64_t revision);
     bool GetCropCommitReady(std::uint64_t revision) const;
     bool SetCropCommit(std::uint64_t revision);
@@ -85,6 +88,9 @@ public:
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(
         const RenderEffectTarget& target,
         RenderBindingUse bindingUse) override;
+    std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(
+        const RenderEffectTarget& target, RenderBindingUse bindingUse,
+        std::shared_ptr<RenderInternal::FrameCompletionPort> completion) override;
 
 private:
     class Impl;

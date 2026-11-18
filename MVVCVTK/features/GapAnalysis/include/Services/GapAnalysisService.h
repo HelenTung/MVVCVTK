@@ -8,6 +8,7 @@
 #include "GapAnalysisTypes.h"
 #include "Host/TrustedDataPort.h"
 #include "Host/Types/HostViewTypes.h"
+#include "Host/Internal/FeatureOperationState.h"
 
 #include <functional>
 #include <memory>
@@ -74,7 +75,7 @@ public:
     void SendCallback();
 
     GapAnalysisState GetAnalysisState() const;
-    FeatureOperationState GetExecutionState() const;
+    HostInternal::FeatureOperationState GetExecutionState() const;
     bool GetDisplayOn() const;
     std::vector<VoidRegion> GetVoidRegions() const;
     GapStatistics GetStatistics() const;

@@ -4,7 +4,35 @@
 
 #include "App/Services/FeatureViewService.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/VtkPreparedDataView.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Interaction/CropBridge.h"
+
+namespace {
+HostInternal::FeatureDataTransitionState StartHostDataTransition(
+    FeatureHostControl* host, HostInternal::FeatureDataTransitionRequest request)
+{
+    auto* port = host ? FeatureInternal::GetHostDataTransitionPort(*host) : nullptr;
+    return port ? port->StartDataTransition(std::move(request))
+                : HostInternal::FeatureDataTransitionState{};
+}
+HostInternal::FeatureDataTransitionState SetHostDataTransition(
+    FeatureHostControl* host, const std::uint64_t requestId)
+{
+    auto* port = host ? FeatureInternal::GetHostDataTransitionPort(*host) : nullptr;
+    return port ? port->SetDataTransition(requestId)
+                : HostInternal::FeatureDataTransitionState{};
+}
+HostInternal::FeatureDataTransitionState StopHostDataTransition(
+    FeatureHostControl* host, const std::uint64_t requestId)
+{
+    auto* port = host ? FeatureInternal::GetHostDataTransitionPort(*host) : nullptr;
+    return port ? port->StopDataTransition(requestId)
+                : HostInternal::FeatureDataTransitionState{};
+}
+}
 
 #include <vtkDataArray.h>
 #include <vtkImageData.h>
@@ -106,11 +134,20 @@ bool GetDocumentRequestsSame(const CropDocumentRequest& a,const CropDocumentRequ
 }
 }
 
-class CropHostFeature::Impl final {
+class CropHostFeature::Impl final : public FeatureInternal::OperationStateProvider {
 public:
+    ~Impl()
+    {
+        if (m_registeredFeature && m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
+        }
+    }
     class Document;
     bool AttachHost(CropHostFeature& owner,const HostFeatureContext& context);
     bool DetachHost();
+    // Fresh-attach failure rollback: clears attach-side documents/context
+    // without host view callbacks or business completion delivery.
+    void RollbackFreshAttach() noexcept;
     bool OnHostTick();
     bool SendRequest(CropHostRequest request,CropBuildCallback callback);
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
@@ -118,6 +155,8 @@ public:
     CropDocumentAdmission SendRequest(CropDocumentRequest request,CropDocumentCallback callback);
     CropHostState GetState() const;
     CropHostState GetState(CropDocumentId id) const;
+    std::vector<CropViewPreviewInternal> GetViewPreviewsForTest() const;
+    bool ForceAmbiguousViewForTest(const std::string& viewId);
     std::vector<CropDocumentId> GetDocuments() const;
     std::optional<CropDocumentArchive> GetArchive(CropDocumentId id) const;
     CropHistorySnapshot GetHistory(CropDocumentId id,CropNodeId after,std::size_t limit) const;
@@ -126,7 +165,14 @@ public:
     std::optional<CropDocumentOutcome> GetDocumentOutcome(CropDocumentId id,CropRequestId request) const;
     CropPruneImpact GetPruneImpact(CropDocumentId id,const CropPruneRequest& request) const;
     CropPreviewPrecision GetPreviewPrecision(CropDocumentId id,const std::string& viewId,const std::vector<CropVectorDouble3Array>& points) const;
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return GetPublicOperationStates();
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
+    bool GetIsAttached() const noexcept { return m_isAttached; }
 private:
     bool GetOwnerReady() const noexcept;
     std::shared_ptr<Document> GetDocument(CropDocumentId id) const;
@@ -142,9 +188,14 @@ private:
     std::shared_ptr<Document> m_current;
     std::weak_ptr<Document> m_inputDocument;
     HostFeatureContext m_context;
+    // D-14 dispatch-boundary lease capability shared by managed documents.
+    FeatureInternal::ViewLeasePort* m_leasePort = nullptr;
     CropHostFeature* m_owner=nullptr;
     std::shared_ptr<const std::thread::id> m_ownerThread;
     bool m_isAttached=false;
+    // True only while this attach attempt may own the registered input binding;
+    // a false AttachInput return clears it before rollback.
+    bool m_hasInput=false;
     bool m_isStopping=false,m_isDetaching=false;
 };
 
@@ -187,11 +238,11 @@ public:
 
     struct BuildPublication final {
         std::vector<CropResultRecord> records;
-        std::shared_ptr<const VtkPreparedDataView> prepared;
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared;
         CropBuildResult result;
         CropHostState state;
-        FeatureOperationState operation;
-        FeatureOperationState resultOperation;
+        HostInternal::FeatureOperationState operation;
+        HostInternal::FeatureOperationState resultOperation;
         std::shared_ptr<CompleteState> completeState;
         std::shared_ptr<CompleteItem> completeItem;
     };
@@ -225,13 +276,17 @@ public:
         CropHostFeature& owner,
         const HostFeatureContext& context);
     bool DetachHost();
+    // Fresh-attach failure rollback: releases only this document's local ports
+    // and objects; no history cancel, completion delivery, or host view calls.
+    void RollbackFreshAttach() noexcept;
     bool OnHostTick();
     bool SendRequest(
         CropHostRequest request,
         CropBuildCallback onComplete);
     CropHostState GetState() const;
+    std::vector<CropViewPreviewInternal> GetViewPreviewsForTest() const;
     CropPreviewPrecision GetPreviewPrecision(CropDocumentId documentId,const std::string& viewId,const std::vector<CropVectorDouble3Array>& points) const;
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const;
 
 private:
     bool StartCrop(const CropHostTarget& target);
@@ -333,10 +388,13 @@ private:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<TrustedDataPort> m_data;
     std::shared_ptr<FeatureHostControl> m_host;
+    // D-14: attach-scoped source-only lease capability; a null port means the
+    // host has no lease contract.
+    FeatureInternal::ViewLeasePort* m_leasePort = nullptr;
     CropHostState m_dataState;
-    std::shared_ptr<const VtkPreparedDataView> m_resultPrepared;
-    FeatureOperationState m_operation;
-    FeatureOperationState m_resultOperation;
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> m_resultPrepared;
+    HostInternal::FeatureOperationState m_operation;
+    HostInternal::FeatureOperationState m_resultOperation;
     bool m_isBuildPending = false;
     std::optional<CropResultRecord> m_buildRecord;
     std::optional<CropHostTarget> m_activeTarget;
@@ -356,8 +414,8 @@ struct CropHostFeature::Impl::DocumentOpen final {
     CropRequestId requestId=0;
     CropRequestId closeRequest=0;
     bool isNew=false;
-    std::optional<FeatureDataTransitionState> terminal;
-    std::optional<FeatureDataTransitionRequest> pendingView;
+    std::optional<HostInternal::FeatureDataTransitionState> terminal;
+    std::optional<HostInternal::FeatureDataTransitionRequest> pendingView;
     CropFailure preparationFailure=CropFailure::None;
     struct RestoreWork final {
         std::future<CropMaterializationCandidate> result;
@@ -398,6 +456,7 @@ bool CropHostFeature::Impl::Document::AttachHost(
     m_views = context.views;
     m_data = context.data;
     m_host = context.host;
+    m_leasePort = FeatureInternal::GetViewLeasePort(context);
     m_bridge->SetWorkAvailable(
         [weakHost = std::weak_ptr<FeatureHostControl>(context.host)] {
             if (const auto host = weakHost.lock())
@@ -477,8 +536,35 @@ bool CropHostFeature::Impl::Document::DetachHost()
     m_activeViewIds.clear();
     m_dataState = {};m_resultPrepared.reset();
     m_isAttached = false;
+    m_leasePort = nullptr;
     ClearBorrowed();
     return true;
+}
+
+void CropHostFeature::Impl::Document::RollbackFreshAttach() noexcept
+{
+    // Fresh attach created only this document's local bridge/ports; there is
+    // no published history or completion ledger to cancel or deliver.
+    m_sourceTransition.reset();
+    m_requests.clear();
+    m_expiredRequests.clear();
+    m_editCommands.clear();
+    m_buildCommands.clear();
+    m_documentCommands.clear();
+    m_pendingDocumentRequest = 0;
+    m_documentSourceCommitted = false;
+    m_isBuildPending = false;
+    m_buildRecord.reset();
+    m_activeTarget.reset();
+    m_activeViewIds.clear();
+    m_resultPrepared.reset();
+    m_operation = {};
+    m_resultOperation = {};
+    m_bridge.reset();
+    m_leasePort = nullptr;
+    m_isAttached = false;
+    m_isPublishing = false;
+    ClearBorrowed();
 }
 
 void CropHostFeature::Impl::Document::ClearBorrowed()
@@ -617,7 +703,10 @@ bool CropHostFeature::Impl::Document::StartCrop(
     CropViewRequest request;
     request.interactor = referenceView->interactor;
     request.renderer = referenceView->renderer;
-    request.lease = referenceView->lease;
+    request.internalLease = m_leasePort
+        ? m_leasePort->GetLease(referenceView->view.id)
+        : std::weak_ptr<const HostInternal::FeatureViewLease>{};
+    request.requiresInternalLease = m_leasePort != nullptr;
     request.referenceService = referencePort;
     std::vector<std::string> activeViewIds;
     activeViewIds.reserve(targetViews.size() + 1);
@@ -627,7 +716,9 @@ bool CropHostFeature::Impl::Document::StartCrop(
             request.targetServices.push_back(port);
             const auto inputView=m_views->GetInputView({view.id});
             request.geometryTargets.push_back({view.role,port,m_views->GetOverlayPort(view.id),view.id,
-                inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{}});
+                m_leasePort&&inputView ? m_leasePort->GetLease(view.id)
+                    : std::weak_ptr<const HostInternal::FeatureViewLease>{},
+                m_leasePort != nullptr});
             if (!view.id.empty()
                 && std::find(
                     activeViewIds.begin(),
@@ -675,7 +766,7 @@ bool CropHostFeature::Impl::Document::SetPolyData(
     vtkSmartPointer<vtkPolyData> polyData)
 {
     if (!m_data || !polyData || m_isPublishing || m_sourceTransition) return false;
-    auto payload = VtkPreparedDataView::BuildMeshPayload(polyData);
+    auto payload = DataInternal::VtkPreparedDataView::BuildMeshPayload(polyData);
     if (!payload || payload->GetPointValues().empty()) return false;
 
     const auto graph = m_data->GetDataGraph();
@@ -779,7 +870,11 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
     const auto outputEntity = m_data->CreateDataEntityId();
     const DataRevisionRef recipeRef{recipeEntity,1};
     const DataRevisionRef outputRef{ outputEntity, 1 };
-    auto prepared = m_data->SetPreparedDataView(outputRef, std::move(candidate.preparedView));
+    auto* preparedPort = m_data
+        ? FeatureInternal::GetPreparedDataViewPort(*m_data) : nullptr;
+    auto prepared = preparedPort
+        ? preparedPort->SetPreparedDataView(outputRef, std::move(candidate.preparedView))
+        : nullptr;
     if (!prepared) {
         result.failureReason = CropFailure::BadInput;
         result.message = "Crop prepared view registration failed.";
@@ -824,7 +919,6 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
 
     if (candidate.inputRoi) transaction.outputs.back().inputs.push_back({"crop-roi",*candidate.inputRoi});
     for (auto& outputDraft:transaction.outputs) outputDraft.lifetimeScope=m_buildRecord->scopeId;
-    transaction.outputs.back().preparedResources.push_back(prepared->resourceUse);
     auto records=m_bridge->GetHistory(0,1).results;
     bool hasBuilding=false;
     for (auto& record:records) {
@@ -859,7 +953,7 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
     publication->state.failureReason = CropFailure::None;
     publication->state.blockers.clear();
     publication->operation = m_operation;
-    publication->operation.status = FeatureRunStatus::Succeeded;
+    publication->operation.status = HostInternal::FeatureRunStatus::Succeeded;
     publication->operation.stateRevision = 4;
     publication->operation.progress = 1.0;
     publication->operation.outputs = {recipeRef, outputRef};
@@ -896,13 +990,13 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
             true, binding.target, source.data->self});
         auto view=BuildRootRenderInput(source,graph,
             DataBinding{std::string(primaryVolumeBinding),source.data->self,binding.revision+1});
-        FeatureDataTransitionRequest request;
+        HostInternal::FeatureDataTransitionRequest request;
         request.requestId = id; request.commit = participant;
         request.transaction = std::move(transaction); request.renderInput = std::move(view);
         m_sourceTransition = participant;
         const PublishGuard guard(m_isPublishing);
-        const auto started = m_host->StartDataTransition(std::move(request));
-        if (started.status != FeatureRunStatus::Preparing && started.status != FeatureRunStatus::Running) {
+        const auto started = StartHostDataTransition(m_host.get(), std::move(request));
+        if (started.status != HostInternal::FeatureRunStatus::Preparing && started.status != HostInternal::FeatureRunStatus::Running) {
             m_bridge->SetSourceCommitFailed(std::move(participant->prepared), CropFailure::PreviewNotReady);
             m_sourceTransition.reset();
             auto value = failed(started.commitFailure == DataCommitFailure::None
@@ -931,7 +1025,7 @@ void CropHostFeature::Impl::Document::SetBuildPublished(BuildPublication& public
 {
     // Compile-time evidence for the no-allocation state/completion handoff after graph swap.
     static_assert(std::is_nothrow_move_assignable_v<CropHostState>);
-    static_assert(std::is_nothrow_move_assignable_v<FeatureOperationState>);
+    static_assert(std::is_nothrow_move_assignable_v<HostInternal::FeatureOperationState>);
     static_assert(std::is_nothrow_move_constructible_v<CropBuildResult>);
     static_assert(std::is_nothrow_move_assignable_v<std::optional<CropBuildResult>>);
     static_assert(std::is_nothrow_move_assignable_v<std::vector<std::string>>);
@@ -959,7 +1053,7 @@ void CropHostFeature::Impl::Document::SetBuildFailed(const std::shared_ptr<Compl
     if (!m_pendingDocumentRequest) m_dataState.documentStatus = CropDocumentStatus::Ready;
     m_dataState.failureReason = result.failureReason; m_dataState.blockers = result.blockers;
     m_isBuildPending = false;
-    m_operation.status = result.failureReason == CropFailure::Cancelled ? FeatureRunStatus::Cancelled : FeatureRunStatus::Failed;
+    m_operation.status = result.failureReason == CropFailure::Cancelled ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed;
     m_operation.stateRevision = 4; m_operation.progress = 0.0;
     (void)SetCompleteResult(state, item, std::move(result), {}, {});
 }
@@ -1262,7 +1356,7 @@ bool CropHostFeature::Impl::Document::BuildCropResult(
     m_operation = {};
     m_operation.operation = { std::string(kFeatureId), m_host->GetAttachmentId(), GetNextSceneRequestId() };
     m_operation.stateRevision = 1;
-    m_operation.status = FeatureRunStatus::Preparing;
+    m_operation.status = HostInternal::FeatureRunStatus::Preparing;
     m_operation.inputs = { { source->image ? "source-volume" : "source-mesh", source->data->self } };
     if (roi) m_operation.inputs.push_back({"crop-roi",roi->GetRevision()});
     m_isBuildPending = true;
@@ -1431,26 +1525,114 @@ CropHostState CropHostFeature::Impl::Document::GetState() const
 
     // owner thread 上连续读取 history、active 和发布屏障，形成同一时刻的只读快照。
     state.history = m_bridge->GetCropHistory();
-    state.views.clear();
-    if(m_views)for(const auto& viewId:m_activeViewIds) {
-        const auto port=m_views->GetFeaturePort(viewId);
-        if(auto view=m_bridge->GetViewState(port.get())){view->viewId=viewId;state.views.push_back(std::move(*view));}
-    }
     state.isActive = m_activeTarget.has_value()
         && m_bridge->GetCropActive();
     state.isPublishing = m_isPublishing;
     return state;
 }
 
-std::vector<FeatureOperationState> CropHostFeature::Impl::Document::GetOperationStates() const
+std::vector<CropViewPreviewInternal>
+CropHostFeature::Impl::Document::GetViewPreviewsForTest() const
+{
+    if (!GetOwnerReady() || !m_isAttached || !m_bridge || !m_views) return {};
+    std::vector<CropViewPreviewInternal> result;
+    for (const auto& viewId : m_activeViewIds) {
+        const auto port = m_views->GetFeaturePort(viewId);
+        if (auto view = m_bridge->GetViewStateInternal(port.get())) {
+            view->viewId = viewId;
+            result.push_back(std::move(*view));
+        }
+    }
+    return result;
+}
+
+std::vector<CropViewPreviewInternal>
+CropHostFeature::Impl::GetViewPreviewsForTest() const
+{
+    const auto document = GetDocument(0);
+    return document ? document->GetViewPreviewsForTest()
+                    : std::vector<CropViewPreviewInternal>{};
+}
+
+bool CropHostFeature::Impl::ForceAmbiguousViewForTest(const std::string& viewId)
+{
+    if (!GetOwnerReady() || !m_isAttached || viewId.empty() || !m_context.views) {
+        return false;
+    }
+    std::vector<std::shared_ptr<Document>> candidates;
+    for (const auto& document : m_documents) {
+        if (document && document != m_current && document->m_activeTarget
+            && document->m_bridge) {
+            candidates.push_back(document);
+        }
+    }
+    if (candidates.size() < 2) return false;
+    const auto activate = [&](const std::shared_ptr<Document>& document) {
+        const auto& target = *document->m_activeTarget;
+        const auto reference = m_context.views->GetInputView(target.referenceView);
+        if (!reference) return false;
+        CropViewRequest view;
+        view.interactor = reference->interactor;
+        view.renderer = reference->renderer;
+        view.internalLease = m_leasePort
+            ? m_leasePort->GetLease(reference->view.id)
+            : std::weak_ptr<const HostInternal::FeatureViewLease>{};
+        view.requiresInternalLease = m_leasePort != nullptr;
+        view.referenceService = m_context.views->GetFeaturePort(reference->view.id);
+        // Candidate-only keeps the seam from attaching a second render effect to
+        // the visible strategy; the match only needs an active crop binding.
+        view.isCandidateOnly = true;
+        std::vector<std::string> ids;
+        for (const auto& item : m_context.views->GetViews(target.targetViews)) {
+            const auto port = m_context.views->GetFeaturePort(item.id);
+            if (!port) return false;
+            view.targetServices.push_back(port);
+            ids.push_back(item.id);
+            const auto inputView = m_context.views->GetInputView({ item.id });
+            view.geometryTargets.push_back({ item.role, port,
+                m_context.views->GetOverlayPort(item.id), item.id,
+                m_leasePort && inputView
+                    ? m_leasePort->GetLease(item.id)
+                    : std::weak_ptr<const HostInternal::FeatureViewLease>{},
+                m_leasePort != nullptr });
+        }
+        if (!view.referenceService || view.targetServices.empty()) return false;
+        if (std::find(ids.begin(), ids.end(), reference->view.id) == ids.end()) {
+            ids.push_back(reference->view.id);
+        }
+        if (!document->m_bridge->StartView(view)) return false;
+        document->m_activeViewIds = { viewId };
+        return true;
+    };
+    if (!activate(candidates[0]) || !activate(candidates[1])) return false;
+    // The current document must not short-circuit the non-current scan.
+    if (m_current) m_current->m_activeViewIds.clear();
+    return true;
+}
+
+std::vector<CropViewPreviewInternal> CropHostTestAccess::GetViewPreviews(
+    const CropHostFeature& feature)
+{
+    return feature.m_impl ? feature.m_impl->GetViewPreviewsForTest()
+                          : std::vector<CropViewPreviewInternal>{};
+}
+
+bool CropHostTestAccess::ForceAmbiguousViewForTest(
+    CropHostFeature& feature, const std::string& viewId)
+{
+    return feature.m_impl
+        && feature.m_impl->ForceAmbiguousViewForTest(viewId);
+}
+
+std::vector<HostInternal::FeatureOperationState> CropHostFeature::Impl::Document::GetOperationStates() const
 {
     if (!GetOwnerReady() || !m_isAttached) return {};
-    std::vector<FeatureOperationState> states;
+    std::vector<HostInternal::FeatureOperationState> states;
     if (m_operation.operation.requestId != 0) {
         auto state = m_operation;
         if (m_isBuildPending && m_bridge) {
             const auto execution = m_bridge->GetExecutionState();
-            if (execution.status != FeatureRunStatus::Idle) {
+            if (execution.status != HostInternal::FeatureRunStatus::Idle) {
                 state.status = execution.status;
                 state.progress = execution.progress;
                 state.stateRevision = execution.stateRevision;
@@ -1504,7 +1686,7 @@ bool CropHostFeature::Impl::Document::StartSourcePreview(bool isDocument,bool is
     if (!prepared) return false;
     auto participant=std::make_shared<SourceTransition>(m_bridge.get(),std::move(*prepared),id);
     participant->isDocument=isDocument;
-    FeatureDataTransitionRequest request;
+    HostInternal::FeatureDataTransitionRequest request;
     request.requestId=id;request.commit=participant;
     if(!offline||restoreViews)request.transaction.bindings.push_back({std::string(primaryVolumeBinding),binding.revision,true,binding.target,source.data->self});
     if (isDocument) {
@@ -1546,8 +1728,8 @@ bool CropHostFeature::Impl::Document::StartSourcePreview(bool isDocument,bool is
         }
         m_sourceTransition.reset();return true;
     }
-    const auto state=m_host->StartDataTransition(std::move(request));
-    if (state.status!=FeatureRunStatus::Preparing && state.status!=FeatureRunStatus::Running) {
+    const auto state=StartHostDataTransition(m_host.get(), std::move(request));
+    if (state.status!=HostInternal::FeatureRunStatus::Preparing && state.status!=HostInternal::FeatureRunStatus::Running) {
         m_bridge->SetSourceCommitFailed(std::move(participant->prepared),GetCropPreviewFailure(state.effectFailure));
         m_sourceTransition.reset();
         return false;
@@ -1563,16 +1745,16 @@ bool CropHostFeature::Impl::Document::SendSourcePreview()
     if (!participant) return false;
     if (!m_bridge->GetSourceCommitReady(participant->prepared)) return CancelSourcePreview();
     const PublishGuard guard(m_isPublishing);
-    const auto state=m_host->SetDataTransition(participant->requestId);
-    if (state.status==FeatureRunStatus::Preparing || state.status==FeatureRunStatus::Running) return false;
+    const auto state=SetHostDataTransition(m_host.get(), participant->requestId);
+    if (state.status==HostInternal::FeatureRunStatus::Preparing || state.status==HostInternal::FeatureRunStatus::Running) return false;
     if (!participant->isCommitted)
         m_bridge->SetSourceCommitFailed(std::move(participant->prepared),
-            state.status==FeatureRunStatus::Cancelled?CropFailure::Cancelled:GetCropPreviewFailure(state.effectFailure));
+            state.status==HostInternal::FeatureRunStatus::Cancelled?CropFailure::Cancelled:GetCropPreviewFailure(state.effectFailure));
     if (participant->isDocument && !participant->isCommitted)
         SetDocumentComplete(state.commitFailure==DataCommitFailure::None?GetCropPreviewFailure(state.effectFailure):GetCropFailure(state.commitFailure),state.blockers);
     if (participant->publication && !participant->isCommitted) {
         auto& publication = *participant->publication;
-        publication.result.failureReason = state.status==FeatureRunStatus::Cancelled ? CropFailure::Cancelled :
+        publication.result.failureReason = state.status==HostInternal::FeatureRunStatus::Cancelled ? CropFailure::Cancelled :
             state.commitFailure==DataCommitFailure::None ? GetCropPreviewFailure(state.effectFailure) : GetCropFailure(state.commitFailure);
         publication.result.blockers = state.blockers;
         publication.result.message = "Crop publication was rejected; previous binding and result are preserved.";
@@ -1587,8 +1769,8 @@ bool CropHostFeature::Impl::Document::CancelSourcePreview()
 {
     const auto participant=m_sourceTransition;
     if (!participant) return true;
-    const auto state=m_host->StopDataTransition(participant->requestId);
-    if (state.status==FeatureRunStatus::Preparing || state.status==FeatureRunStatus::Running) return false;
+    const auto state=StopHostDataTransition(m_host.get(), participant->requestId);
+    if (state.status==HostInternal::FeatureRunStatus::Preparing || state.status==HostInternal::FeatureRunStatus::Running) return false;
     if (!participant->isCommitted)
         m_bridge->SetSourceCommitFailed(std::move(participant->prepared),CropFailure::Cancelled);
     if (participant->publication && !participant->isCommitted) {
@@ -1856,13 +2038,74 @@ FeatureDataContract CropHostFeature::GetDataContract() const
 bool CropHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    return m_impl && m_impl->AttachHost(*this, context);
+    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
+    if (!m_impl) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // B5 attach transaction: zero id is rejected before any attach-side effect.
+    if (attachmentId == 0) {
+        std::cerr << "[OrthogonalCrop] Attach rejected: attachment id is 0.\n";
+        return false;
+    }
+    // An active mount owns the provider/input/business state. Only the same
+    // attachment may follow the reentry contract; a different ID is rejected
+    // before reserving B or rolling back A.
+    if (m_impl->GetIsAttached()
+        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
+        if (m_impl->m_registeredFeature == this
+            && m_impl->m_attachmentId == attachmentId) {
+            return m_impl->AttachHost(*this, context);
+        }
+        return false;
+    }
+    // Exception-safe reservation: unwinding before commit revokes the provider.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed || !hasProvider) return;
+            FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[OrthogonalCrop] Attach rejected: operation-state provider registration failed.\n";
+        return false;
+    }
+    reservation.hasProvider = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(*this, context);
+    }
+    catch (...) {
+        std::cerr << "[OrthogonalCrop] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        m_impl->RollbackFreshAttach();
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
+    return true;
 }
 
 bool CropHostFeature::DetachHost()
 {
     const auto keepAlive=weak_from_this().lock();
-    return !m_impl || m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 
 bool CropHostFeature::OnHostTick()
@@ -1884,11 +2127,6 @@ bool CropHostFeature::SendRequest(
 CropHostState CropHostFeature::GetState() const
 {
     return m_impl ? m_impl->GetState() : CropHostState{};
-}
-
-std::vector<FeatureOperationState> CropHostFeature::GetOperationStates() const
-{
-    return m_impl ? m_impl->GetOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 CropDocumentAdmission CropHostFeature::SendRequest(CropDocumentRequest request,CropDocumentCallback onComplete)
@@ -2178,6 +2416,7 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
     if(m_isAttached)return m_context.views==context.views&&m_context.data==context.data&&m_context.host==context.host;
     auto document=std::make_shared<Document>();if(!document->AttachHost(owner,context))return false;
     m_documents.push_back(document);m_current=std::move(document);m_context=context;m_owner=&owner;m_isAttached=true;m_isStopping=false;
+    m_leasePort=FeatureInternal::GetViewLeasePort(context);
     HostInputBinding binding;binding.featureId=std::string(kFeatureId);
     binding.targetViews.viewRoles={HostRenderViewRole::Primary3D,HostRenderViewRole::Composite3D,HostRenderViewRole::TopDownSlice,HostRenderViewRole::FrontBackSlice,HostRenderViewRole::LeftRightSlice,HostRenderViewRole::Auxiliary};
     InteractionActionInfo widget;widget.actionId="crop.widget.edit";widget.ownerId=binding.featureId;
@@ -2207,13 +2446,27 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             if(view&&view->view.id==values.front().viewId)d->m_bridge->SetInputBindings(values);
         }
     };
-    const auto trigger=[weak](std::string_view id,const ActionContext& context)->ActionTriggerResult {
+    const auto writeDisposition=[weak](const ActionContext& context,
+        const InteractionInternal::ActionTriggerDisposition disposition,
+        const bool isBoundary) {
+        const auto f=weak.lock();if(!f)return;
+        auto* port=f->m_impl->m_context.host
+            ?FeatureInternal::GetHostTriggerDispositionPort(*f->m_impl->m_context.host)
+            :nullptr;
+        const auto delivery=port
+            ?port->SetTriggerDisposition(context,disposition)
+            :InteractionInternal::TriggerDispositionDelivery::NoPort;
+        if(isBoundary&&delivery!=InteractionInternal::TriggerDispositionDelivery::Delivered)
+            throw InteractionInternal::TriggerDispositionDeliveryFailure{delivery};
+    };
+    const auto trigger=[weak,writeDisposition](std::string_view id,const ActionContext& context,
+        const bool isBoundary)->ActionTriggerResult {
         const auto f=weak.lock();if(!f)return {};
         const auto matches=[&](const std::shared_ptr<Document>& candidate){return candidate&&candidate->m_activeTarget&&candidate->m_bridge&&candidate->m_bridge->GetCropActive()
             &&std::find(candidate->m_activeViewIds.begin(),candidate->m_activeViewIds.end(),context.viewId)!=candidate->m_activeViewIds.end();};
         std::shared_ptr<Document> d;
         if(matches(f->m_impl->m_current))d=f->m_impl->m_current;
-        else for(const auto& candidate:f->m_impl->m_documents)if(matches(candidate)){if(d)return {ActionTriggerStatus::Invalid,0};d=candidate;}
+        else for(const auto& candidate:f->m_impl->m_documents)if(matches(candidate)){if(d){writeDisposition(context,InteractionInternal::ActionTriggerDisposition::Invalid,isBoundary);return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);}d=candidate;}
         if(!d)return {};
         CropHostRequest request;
         if(id=="interaction.confirm"){request.action=CropHostAction::BuildResult;request.target=d->m_activeTarget;}
@@ -2222,9 +2475,15 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         else if(id=="interaction.cancel")request.action=CropHostAction::Exit;else return {};
         const bool ok=d->SendRequest(std::move(request),{});
         if(ok&&id=="interaction.cancel")(void)f->m_impl->m_context.host->SetInputOwner(kFeatureId,false,d->m_activeViewIds);
-        return {ok?(id=="interaction.confirm"?ActionTriggerStatus::Accepted:ActionTriggerStatus::Completed):ActionTriggerStatus::Failed,0};
+        if(!ok) {
+            writeDisposition(context,InteractionInternal::ActionTriggerDisposition::Failed,isBoundary);
+            return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+        }
+        return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
+            id=="interaction.confirm"?std::nullopt
+                :std::optional<ActionFinalStatus>(ActionFinalStatus::Completed),0);
     };
-    binding.onTrigger=trigger;
+    binding.onTrigger=[trigger](std::string_view id,const ActionContext& context){return trigger(id,context,true);};
     binding.getIsCaptureActive=[weak](std::string_view){const auto f=weak.lock();const auto d=f?f->m_impl->m_inputDocument.lock():nullptr;return d&&d->m_bridge&&d->m_bridge->GetInputGestureActive();};
     binding.onAction=[weak,trigger](std::string_view id,const InteractionEvent& event,const std::optional<HostSemanticTarget>&){
         const auto f=weak.lock();if(!f)return InteractionResult{};
@@ -2235,11 +2494,42 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             return d&&d->m_bridge?d->m_bridge->SendWidgetInput(event):InteractionResult{true,true,true};
         }
         if(event.eventKind==InteractionEventKind::Cancel){if(const auto d=f->m_impl->m_inputDocument.lock())if(d->m_bridge)return d->m_bridge->SendWidgetInput(event);return InteractionResult{};}
-        ActionContext c;c.viewId=event.viewId;c.area=event.area;const auto result=trigger(id,c);
-        return InteractionResult{true,true,result.status==ActionTriggerStatus::Completed||result.status==ActionTriggerStatus::Accepted,result.status==ActionTriggerStatus::Failed?InteractionFailureReason::StateRejected:InteractionFailureReason::None};
+        ActionContext c;c.viewId=event.viewId;c.area=event.area;const auto result=trigger(id,c,false);
+        const bool success=result.GetAdmission()==ActionAdmissionStatus::Accepted
+            &&(!result.GetFinalStatus()||*result.GetFinalStatus()==ActionFinalStatus::Completed);
+        return InteractionResult{true,true,success};
     };
-    if(!context.host->AttachInput(std::move(binding))){(void)m_current->DetachHost();m_documents.clear();m_current.reset();m_context={};m_owner=nullptr;m_isAttached=false;return false;}
+    // Mark the attempt before the call: a host that stores the binding and then
+    // throws must still be unbound by RollbackFreshAttach.
+    m_hasInput = true;
+    if(!context.host->AttachInput(std::move(binding))){
+        // False means the host did not publish this binding; keep any same-id
+        // owner's binding intact.
+        m_hasInput = false;
+        RollbackFreshAttach();
+        return false;
+    }
     return true;
+}
+void CropHostFeature::Impl::RollbackFreshAttach() noexcept
+{
+    if (m_hasInput && m_context.host) {
+        try { (void)m_context.host->DetachInput(kFeatureId); } catch (...) {}
+    }
+    for (const auto& document : m_documents) {
+        try { document->RollbackFreshAttach(); } catch (...) {}
+    }
+    m_inputDocument.reset();
+    m_documents.clear();
+    m_current.reset();
+    m_context = {};
+    m_leasePort = nullptr;
+    m_owner = nullptr;
+    m_isAttached = false;
+    m_hasInput = false;
+    m_isStopping = false;
+    m_isPublishing = false;
+    m_isDetaching = false;
 }
 bool CropHostFeature::Impl::DetachHost() {
     if(!GetOwnerReady())return !std::atomic_load(&m_ownerThread);
@@ -2251,7 +2541,7 @@ bool CropHostFeature::Impl::DetachHost() {
     bool complete=true;for(const auto& document:documents){document->m_allowInputRestore=true;complete=document->DetachHost()&&complete;}
     if(!complete)return false;
     if(m_context.host&&!m_context.host->DetachInput(kFeatureId))return false;
-    m_inputDocument.reset();m_documents.clear();m_current.reset();m_context={};m_owner=nullptr;m_isAttached=false;return true;
+    m_inputDocument.reset();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;m_hasInput=false;return true;
 }
 bool CropHostFeature::Impl::OnHostTick() {
     if(!GetOwnerReady()||!m_isAttached)return false;
@@ -2361,9 +2651,9 @@ CropPreviewPrecision CropHostFeature::Impl::GetPreviewPrecision(CropDocumentId i
     const std::vector<CropVectorDouble3Array>& points) const {
     const auto document=GetDocument(id);return document?document->GetPreviewPrecision(id,viewId,points):CropPreviewPrecision{};
 }
-std::vector<FeatureOperationState> CropHostFeature::Impl::GetOperationStates() const {
+std::vector<HostInternal::FeatureOperationState> CropHostFeature::Impl::GetPublicOperationStates() const {
     if(!GetOwnerReady()||!m_isAttached)return {};
-    std::vector<FeatureOperationState> result;
+    std::vector<HostInternal::FeatureOperationState> result;
     for(const auto& document:m_documents){const auto states=document->GetOperationStates();result.insert(result.end(),states.begin(),states.end());}
     return result;
 }
@@ -2436,7 +2726,9 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
     admission.documentId=history.documentId;admission.rootNodeId=history.rootNodeId;admission.stateRevision=history.stateRevision;
     const auto& target=*request.target;const auto reference=m_context.views->GetInputView(target.referenceView);
     if(!reference||!next->GetTargetsValid(target.targetViews))return reject(CropFailure::PreviewNotReady);
-    CropViewRequest view;view.interactor=reference->interactor;view.renderer=reference->renderer;view.lease=reference->lease;
+    CropViewRequest view;view.interactor=reference->interactor;view.renderer=reference->renderer;
+    view.internalLease=m_leasePort?m_leasePort->GetLease(reference->view.id):std::weak_ptr<const HostInternal::FeatureViewLease>{};
+    view.requiresInternalLease=m_leasePort!=nullptr;
     view.referenceService=m_context.views->GetFeaturePort(reference->view.id);view.isCandidateOnly=true;
     std::vector<std::string> ids;
     for(const auto& item:m_context.views->GetViews(target.targetViews)) {
@@ -2444,7 +2736,9 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
         view.targetServices.push_back(port);ids.push_back(item.id);
         const auto inputView=m_context.views->GetInputView({item.id});
         view.geometryTargets.push_back({item.role,port,m_context.views->GetOverlayPort(item.id),item.id,
-            inputView ? inputView->lease : std::weak_ptr<const FeatureViewLease>{}});
+            m_leasePort&&inputView ? m_leasePort->GetLease(item.id)
+                : std::weak_ptr<const HostInternal::FeatureViewLease>{},
+            m_leasePort != nullptr});
     }
     if(!view.referenceService||view.targetServices.empty())return reject(CropFailure::PreviewNotReady);
     if(std::find(ids.begin(),ids.end(),reference->view.id)==ids.end())ids.push_back(reference->view.id);
@@ -2517,7 +2811,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
     auto open=std::make_shared<DocumentOpen>();open->previous=m_current;open->next=next;open->requestId=request.requestId;open->isNew=create;
     open->transition=std::make_shared<Document::SourceTransition>(next->m_bridge.get(),std::move(*prepared),transitionId);
     next->m_activeTarget=request.target;next->m_activeViewIds=std::move(ids);
-    FeatureDataTransitionRequest transition;transition.requestId=transitionId;transition.commit=open->transition;
+    HostInternal::FeatureDataTransitionRequest transition;transition.requestId=transitionId;transition.commit=open->transition;
     const auto source=next->m_bridge->GetSource();
     transition.transaction.bindings.push_back({std::string(primaryVolumeBinding),binding.revision,true,binding.target,source.data->self});
     transition.renderInput=BuildRootRenderInput(source,graph,DataBinding{std::string(primaryVolumeBinding),source.data->self,binding.revision+1});
@@ -2553,7 +2847,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
             open->restoreItem=std::make_shared<Document::CompleteItem>();open->restoreItem->resultId=next->m_buildRecord->resultId;
             next->m_completeState->items.push_back(open->restoreItem);
             next->m_operation.operation={std::string(kFeatureId),m_context.host->GetAttachmentId(),request.requestId};
-            next->m_operation.status=FeatureRunStatus::Running;next->m_operation.stateRevision=1;
+            next->m_operation.status=HostInternal::FeatureRunStatus::Running;next->m_operation.stateRevision=1;
             next->m_operation.inputs={{"source-data",history.sourceRevision}};
             open->restore=std::make_unique<DocumentOpen::RestoreWork>();open->restore->cancelled=std::make_shared<std::atomic<bool>>(false);
             const auto cancelled=open->restore->cancelled;
@@ -2562,7 +2856,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
             open->restore->result=task.get_future();
             const std::weak_ptr<FeatureHostControl> host=m_context.host;
             open->restore->worker=std::thread([task=std::move(task),host]() mutable {task();try{if(const auto value=host.lock())(void)value->SendWorkAvailable();}catch(...){}});
-        }catch(...) {open->restore.reset();open->preparationFailure=CropFailure::WorkerStartFailed;open->terminal=FeatureDataTransitionState{};}
+        }catch(...) {open->restore.reset();open->preparationFailure=CropFailure::WorkerStartFailed;open->terminal=HostInternal::FeatureDataTransitionState{};}
     } else StartDocumentView(open);
     admission.stateRevision=next->m_bridge->GetCropHistory().stateRevision;
     next->m_documentCommands.at(request.requestId).outcome.stateRevision=admission.stateRevision;
@@ -2581,7 +2875,7 @@ bool CropHostFeature::Impl::SendDocumentOpen(bool cancel) {
         try {candidate=open->restore->result.get();}catch(...){candidate.failureReason=CropFailure::WorkerFailed;}
         open->restore.reset();
         if(cancelled||!candidate.isSucceeded) {
-            open->preparationFailure=cancelled?CropFailure::Cancelled:candidate.failureReason;open->terminal=FeatureDataTransitionState{};
+            open->preparationFailure=cancelled?CropFailure::Cancelled:candidate.failureReason;open->terminal=HostInternal::FeatureDataTransitionState{};
         } else {
             const std::weak_ptr<DocumentOpen> weak=open;
             open->next->m_publicationSink=[weak](DataTransaction transaction,std::shared_ptr<Document::BuildPublication> publication) {
@@ -2596,18 +2890,18 @@ bool CropHostFeature::Impl::SendDocumentOpen(bool cancel) {
             try {
                 const auto failed=open->next->SetBuildResult(open->next->m_bridge->GetSource(),open->resultBinding,std::move(candidate),
                     open->next->m_completeState,open->restoreItem);
-                if(failed){open->preparationFailure=failed->failureReason;open->terminal=FeatureDataTransitionState{};}
-            }catch(...){open->preparationFailure=CropFailure::WorkerFailed;open->terminal=FeatureDataTransitionState{};}
+                if(failed){open->preparationFailure=failed->failureReason;open->terminal=HostInternal::FeatureDataTransitionState{};}
+            }catch(...){open->preparationFailure=CropFailure::WorkerFailed;open->terminal=HostInternal::FeatureDataTransitionState{};}
             open->next->m_publicationSink={};
             if(!open->terminal)StartDocumentView(open);
         }
     }
-    if(cancel&&open->pendingView&&!open->terminal){open->preparationFailure=CropFailure::Cancelled;open->terminal=FeatureDataTransitionState{};}
+    if(cancel&&open->pendingView&&!open->terminal){open->preparationFailure=CropFailure::Cancelled;open->terminal=HostInternal::FeatureDataTransitionState{};}
     if(!open->terminal) {
-        FeatureDataTransitionState state;
-        try {Document::PublishGuard guard(m_isPublishing);state=cancel?m_context.host->StopDataTransition(open->transition->requestId)
-            :m_context.host->SetDataTransition(open->transition->requestId);}catch(...) {return false;}
-        if(state.status==FeatureRunStatus::Preparing||state.status==FeatureRunStatus::Running)return false;
+        HostInternal::FeatureDataTransitionState state;
+        try {Document::PublishGuard guard(m_isPublishing);state=cancel?StopHostDataTransition(m_context.host.get(), open->transition->requestId)
+            :SetHostDataTransition(m_context.host.get(), open->transition->requestId);}catch(...) {return false;}
+        if(state.status==HostInternal::FeatureRunStatus::Preparing||state.status==HostInternal::FeatureRunStatus::Running)return false;
         open->terminal=std::move(state);
     }
     auto& state=*open->terminal;
@@ -2622,11 +2916,11 @@ bool CropHostFeature::Impl::SendDocumentOpen(bool cancel) {
         result.status=CropEditStatus::Succeeded;result.stateRevision=open->next->m_bridge->GetCropHistory().stateRevision;
         if(open->transition->publication)result.restoreStatus=CropRestoreStatus::ResultRestored;
     } else {
-        const auto failure=open->preparationFailure!=CropFailure::None?open->preparationFailure:state.status==FeatureRunStatus::Cancelled?CropFailure::Cancelled:
+        const auto failure=open->preparationFailure!=CropFailure::None?open->preparationFailure:state.status==HostInternal::FeatureRunStatus::Cancelled?CropFailure::Cancelled:
             state.commitFailure==DataCommitFailure::None?GetCropPreviewFailure(state.effectFailure):GetCropFailure(state.commitFailure);
         open->next->m_bridge->SetSourceCommitFailed(std::move(open->transition->prepared),failure);
         open->next->ClearBuildingResult();open->next->m_isBuildPending=false;
-        if(open->restoreItem){open->next->m_operation.status=failure==CropFailure::Cancelled?FeatureRunStatus::Cancelled:FeatureRunStatus::Failed;
+        if(open->restoreItem){open->next->m_operation.status=failure==CropFailure::Cancelled?HostInternal::FeatureRunStatus::Cancelled:HostInternal::FeatureRunStatus::Failed;
             open->next->m_operation.stateRevision=4;open->next->m_operation.progress=0;}
         if(open->restoreItem)(void)Document::RemoveComplete(open->next->m_completeState,open->restoreItem);
         (void)open->next->m_bridge->ClearBindings();open->next->m_activeViewIds.clear();open->next->m_activeTarget.reset();
@@ -2660,12 +2954,12 @@ std::optional<CropDocumentArchive> CropHostFeature::Impl::GetArchive(CropDocumen
 std::optional<CropDocumentArchive> CropHostFeature::GetArchive(CropDocumentId id) const {return m_impl->GetArchive(id);}
 
 void CropHostFeature::Impl::StartDocumentView(const std::shared_ptr<DocumentOpen>& open) {
-    FeatureDataTransitionState started;started.commitFailure=DataCommitFailure::None;
+    HostInternal::FeatureDataTransitionState started;started.commitFailure=DataCommitFailure::None;
     try {
         Document::PublishGuard guard(m_isPublishing);
         if(open->pendingView&&m_context.host->SetActiveViews(open->next->m_activeViewIds)) {
-            auto request=std::move(*open->pendingView);open->pendingView.reset();started=m_context.host->StartDataTransition(std::move(request));
+            auto request=std::move(*open->pendingView);open->pendingView.reset();started=StartHostDataTransition(m_context.host.get(), std::move(request));
         }
     }catch(...) {}
-    if(started.status!=FeatureRunStatus::Preparing&&started.status!=FeatureRunStatus::Running)open->terminal=std::move(started);
+    if(started.status!=HostInternal::FeatureRunStatus::Preparing&&started.status!=HostInternal::FeatureRunStatus::Running)open->terminal=std::move(started);
 }

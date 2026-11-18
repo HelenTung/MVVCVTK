@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Host/TrustedDataPort.h"
 #include <algorithm>
 #include <cstddef>
@@ -14,6 +15,22 @@
 #include <vector>
 
 namespace FeatureInternal {
+// B3 (D-03c): release through the source-only lifetime port; ports without the
+// capability keep the deprecated public Phase 1 path.
+inline DataInternal::ReleaseOutcome ReleaseScope(
+    TrustedDataPort& data, const DataEntityId& scopeId) noexcept
+{
+    try {
+        if (auto* port = GetDataLifetimePort(data)) return port->Release(scopeId);
+        return data.SetDataRelease(scopeId).status == DataLifetimeStatus::Released
+            ? DataInternal::ReleaseOutcome::Released
+            : DataInternal::ReleaseOutcome::StillInUse;
+    }
+    catch (...) {
+        return DataInternal::ReleaseOutcome::Rejected;
+    }
+}
+
 // 数据图是生命周期真源；账本只保留本生产者尚未释放的退役所有权。
 class ResultScopes final {
     using ResultKey = std::set<std::tuple<std::string, std::string, DataTypeId>>;
@@ -233,8 +250,12 @@ class ResultScopes final {
                         state.status = DataLifetimeStatus::Releasing;
                     }
                 }
-                if (state.status == DataLifetimeStatus::Releasing)
-                    state = data.SetDataRelease(scope.retirement.scopeId);
+                if (state.status == DataLifetimeStatus::Releasing) {
+                    if (ReleaseScope(data, scope.retirement.scopeId)
+                            == DataInternal::ReleaseOutcome::Released)
+                        m_scopes.erase(m_scopes.begin() + index);
+                    continue;
+                }
                 if (state.status == DataLifetimeStatus::Released)
                     m_scopes.erase(m_scopes.begin() + index);
             } catch (...) {
@@ -360,7 +381,8 @@ public:
         if ((!transaction.retireScopes.empty() || !transaction.bindings.empty())
             && data.SetDataCommit(std::move(transaction)).status != DataCommitStatus::Succeeded) return false;
         for (auto scope = m_scopes.begin(); scope != m_scopes.end();)
-            if (data.SetDataRelease(scope->retirement.scopeId).status == DataLifetimeStatus::Released) scope = m_scopes.erase(scope);
+            if (ReleaseScope(data, scope->retirement.scopeId)
+                    == DataInternal::ReleaseOutcome::Released) scope = m_scopes.erase(scope);
             else ++scope;
         return m_scopes.empty();
     }

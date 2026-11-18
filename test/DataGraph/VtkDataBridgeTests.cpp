@@ -2,6 +2,7 @@
 #include "Data/DataGraphStore.h"
 #include "Data/DataManager.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "Data/VtkDataBridge.h"
 #include "BackedVtkArray.h"
 #include "MappedArrayStorage.h"
@@ -152,8 +153,10 @@ bool GetScalarRangeReuseValid()
         a->GetRange(range);
         if (!Check(range[0] == -3 && range[1] == 9, "range after invalidation changed")) return false;
 
-        const auto geometryCopy = payload->CreateGeometrySnapshot(payload->GetGeometry());
-        const auto maskCopy = geometryCopy->CreateMaskSnapshot(std::vector<std::uint8_t>(4, 255));
+        const auto geometryCopy = DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(
+            *payload, payload->GetGeometry());
+        const auto maskCopy = DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(
+            *geometryCopy, std::vector<std::uint8_t>(4, 255));
         const auto copied = bridge.GetImageGrid(SetPayload(store, maskCopy));
         if (!Check(copied && GetRangeCachePresent(copied->image->GetPointData()->GetScalars()),
             "geometry or mask snapshot lost verified scalar range")) return false;
@@ -452,11 +455,14 @@ bool GetBorrowedRenderResourceReleased()
     auto array=vtkSmartPointer<vtkUnsignedIntArray>::New();
     array->SetArray(const_cast<std::uint32_t*>(backing->data()),2,1);
     image->GetPointData()->SetScalars(array);
-    auto resource=VtkPreparedDataView::BuildResourceUse(image,nullptr,backing);
+    auto resource=DataInternal::VtkPreparedDataView::BuildResourceUse(image,nullptr,backing);
     const auto scope=store.CreateDataEntityId(),id=store.CreateDataEntityId();const DataRevisionRef ref{id,1};
     DataTransaction transaction;
-    transaction.outputs.push_back({id,0,DataTypes::labelMap3D,{},payload,{},scope,{resource}});
-    auto committed=store.SetDataCommit(std::move(transaction));
+    transaction.outputs.push_back({id,0,DataTypes::labelMap3D,{},payload,{},scope});
+    std::map<DataEntityId,DataInternal::TransactionResources> preparedResources;
+    preparedResources[id].preparedResources.push_back(resource);
+    auto committed=store.SetDataCommit(std::move(transaction),nullptr,nullptr,&preparedResources);
+    preparedResources.clear();
     if(committed.status!=DataCommitStatus::Succeeded)return false;
     DataTransaction retirement;retirement.retireScopes.push_back({scope,DataLifetimeStatus::Published,{ref},true});
     if(store.SetDataCommit(std::move(retirement)).status!=DataCommitStatus::Succeeded)return false;
@@ -478,8 +484,9 @@ bool GetPreparedResultReleased()
     const auto source=SetPayload(store,bridge.CreateImagePayload(image));
     const auto root=bridge.GetImageGrid(source);
     const auto rootPayload=std::dynamic_pointer_cast<const ImageGrid3DPayload>(source->payload);
-    auto output=rootPayload->CreateMaskSnapshot(std::vector<std::uint8_t>{255,0});
-    auto prepared=VtkDataBridge::BuildDataView(output,root);
+    auto output=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*rootPayload,
+        std::vector<std::uint8_t>{255,0});
+    auto prepared=DataInternal::VtkPreparedDataView::BuildDataView(output,root);
     if (!Check(prepared && prepared->image
         && prepared->image->image->GetScalarPointer()==root->image->GetScalarPointer()
         && prepared->image->validityMask->GetScalarPointer()!=output->GetValidityMask()->data(),
@@ -489,8 +496,11 @@ bool GetPreparedResultReleased()
     prepared=bridge.SetPreparedDataView(ref,std::move(prepared));
     if(!prepared)return false;
     DataTransaction transaction;
-    transaction.outputs.push_back({id,0,DataTypes::imageGrid3D,{{"root",source->self}},output,{},scope,{prepared->resourceUse}});
-    auto committed=store.SetDataCommit(std::move(transaction));
+    transaction.outputs.push_back({id,0,DataTypes::imageGrid3D,{{"root",source->self}},output,{},scope});
+    std::map<DataEntityId,DataInternal::TransactionResources> preparedResources;
+    preparedResources[id].preparedResources.push_back(prepared->resourceUse);
+    auto committed=store.SetDataCommit(std::move(transaction),nullptr,nullptr,&preparedResources);
+    preparedResources.clear();
     if(!Check(committed.status==DataCommitStatus::Succeeded,"prepared result publication"))return false;
     auto view=bridge.GetImageGrid(committed.published.at(0));
     if(!Check(view&&view->data.get()==committed.published.at(0).get()

@@ -3,6 +3,7 @@
 #include "InteractionRouter.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Interaction/DefaultNavigationPolicy.h"
+#include "Interaction/Internal/InteractionRoutingTypes.h"
 #include "Interaction/InputBindings.h"
 #include "Interaction/NavigationBindings.h"
 #include "Interaction/InteractionPorts.h"
@@ -155,7 +156,7 @@ public:
         return m_releaseKind;
     }
 
-    InteractionResult Send(const InteractionEvent& event) override
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
     {
         return m_callback ? m_callback(event) : InteractionResult{};
     }
@@ -185,6 +186,14 @@ InteractionEvent BuildEvent(InteractionEventKind eventKind)
 {
     InteractionEvent event;
     event.eventKind = eventKind;
+    return event;
+}
+
+InteractionInternal::RouterEvent BuildRouterEvent(
+    InteractionInternal::RouterEventKind kind)
+{
+    InteractionInternal::RouterEvent event;
+    event.routerKind = kind;
     return event;
 }
 
@@ -228,17 +237,19 @@ void StartBroadcastCase(int& failureCount)
             ++firstCount;
             return InteractionResult{ true, false };
         },
-        std::vector<InteractionEventKind>{ InteractionEventKind::Timer }));
+        std::vector<InteractionEventKind>{},
+        std::vector<InteractionInternal::RouterEventKind>{ InteractionInternal::RouterEventKind::Timer }));
 
     router.AttachHandler(std::make_unique<InputCallbackHandler>(
         [&secondCount](const InteractionEvent&) {
             ++secondCount;
             return InteractionResult{ true, true };
         },
-        std::vector<InteractionEventKind>{ InteractionEventKind::Timer }));
+        std::vector<InteractionEventKind>{},
+        std::vector<InteractionInternal::RouterEventKind>{ InteractionInternal::RouterEventKind::Timer }));
 
     const auto result = router.Dispatch(
-        BuildEvent(InteractionEventKind::Timer), RouterDispatchMode::Broadcast);
+        BuildRouterEvent(InteractionInternal::RouterEventKind::Timer), RouterDispatchMode::Broadcast);
     SetExpect(result.isHandled, "Broadcast should aggregate handled state.", failureCount);
     SetExpect(result.isPropagationStopped,
         "Broadcast should aggregate propagation state.", failureCount);
@@ -351,8 +362,7 @@ void StartFailureCase(int& failureCount)
             return InteractionResult{
                 true,
                 true,
-                false,
-                InteractionFailureReason::StateRejected };
+                false };
         },
         std::vector<InteractionEventKind>{ InteractionEventKind::PrimaryPress }));
     const auto routed = router.Dispatch(
@@ -360,13 +370,31 @@ void StartFailureCase(int& failureCount)
         RouterDispatchMode::FirstMatch);
     SetExpect(routed.isHandled
             && routed.isPropagationStopped
-            && !routed.isSucceeded
-            && routed.failureReason
-                == InteractionFailureReason::StateRejected,
-        "Router should preserve handled ownership and the first failure reason.",
+            && !routed.isSucceeded,
+        "Router public result should carry only the three booleans after D-13.",
         failureCount);
 
 
+}
+
+void StartInternalRoutingTypesCase(int& failureCount)
+{
+    using namespace InteractionInternal;
+    const InteractionEvent payload = BuildEvent(InteractionEventKind::PrimaryPress);
+    const RouterEvent input{payload, std::nullopt};
+    const RouterEvent timer{InteractionEvent{}, RouterEventKind::Timer};
+    const RouterEvent exit{InteractionEvent{}, RouterEventKind::Exit};
+    const RouterInteractionResult failed{
+        true, true, false, InteractionInternal::InteractionFailureReason::RenderRejected};
+    const auto publicResult = ToPublicResult(failed);
+    SetExpect(!input.routerKind.has_value()
+            && timer.routerKind == RouterEventKind::Timer
+            && exit.routerKind == RouterEventKind::Exit
+            && publicResult.isHandled
+            && publicResult.isPropagationStopped
+            && !publicResult.isSucceeded,
+        "RouterEvent kinds and public three-boolean projection must stay separated.",
+        failureCount);
 }
 
 class PickPointProbe final : public vtkPropPicker {
@@ -489,8 +517,7 @@ void StartCaptureRetryCase(int& failureCount)
                             return InteractionResult{
                                 false,
                                 false,
-                                false,
-                                InteractionFailureReason::StateRejected };
+                                false };
                         }
                         if (captured.eventKind
                             == InteractionEventKind::SecondaryRelease) {
@@ -499,8 +526,7 @@ void StartCaptureRetryCase(int& failureCount)
                                 return InteractionResult{
                                     true,
                                     true,
-                                    false,
-                                    InteractionFailureReason::CleanupRejected };
+                                    false };
                             }
                         }
                         return InteractionResult{ true, true };
@@ -569,10 +595,7 @@ void StartCancelCase(int& failureCount)
                         return InteractionResult{
                             true,
                             true,
-                            !isCaptureCancelFailing,
-                            isCaptureCancelFailing
-                                ? InteractionFailureReason::CleanupRejected
-                                : InteractionFailureReason::None };
+                            !isCaptureCancelFailing };
                     });
                 return routed;
             } },
@@ -587,10 +610,7 @@ void StartCancelCase(int& failureCount)
             return InteractionResult{
                 false,
                 false,
-                !isTrailingCancelFailing,
-                isTrailingCancelFailing
-                    ? InteractionFailureReason::CleanupRejected
-                    : InteractionFailureReason::None };
+                !isTrailingCancelFailing };
         },
         std::vector<InteractionEventKind>{}));
 
@@ -632,7 +652,7 @@ void StartCaptureNonPointerCase(int& failureCount)
                     return InteractionDispatch{
                         InteractionResult{ true, false }, nullptr };
                 }
-                if (event.eventKind == InteractionEventKind::Timer) {
+                if (event.eventKind == InteractionEventKind::None) {
                     ++timerCount;
                     return InteractionDispatch{};
                 }
@@ -654,7 +674,7 @@ void StartCaptureNonPointerCase(int& failureCount)
     router.Dispatch(BuildEvent(InteractionEventKind::PrimaryPress));
     router.Dispatch(BuildEvent(InteractionEventKind::KeyPress));
     router.Dispatch(
-        BuildEvent(InteractionEventKind::Timer),
+        BuildRouterEvent(InteractionInternal::RouterEventKind::Timer),
         RouterDispatchMode::Broadcast);
     router.Dispatch(BuildEvent(InteractionEventKind::PrimaryRelease));
 
@@ -689,7 +709,6 @@ void StartCaptureReentrancyCase(int& failureCount)
         BuildEvent(InteractionEventKind::KeyPress));
     SetExpect(
         outer.isHandled && !nested.isSucceeded
-            && nested.failureReason == InteractionFailureReason::StateRejected
             && !wasAttachAccepted && !wasClearAccepted,
         "Router mutations and nested dispatch should be rejected in callbacks.",
         failureCount);
@@ -707,8 +726,7 @@ void StartAtomicCaptureCase(int& failureCount)
                     routed.result = {
                         true,
                         true,
-                        false,
-                        InteractionFailureReason::StateRejected };
+                        false };
                     routed.capture = std::make_unique<TestCapture>(
                         InteractionCaptureKey{ 11, 15 },
                         InteractionEventKind::PrimaryRelease,
@@ -808,7 +826,7 @@ void StartViewNavigationCase(int& failureCount)
     SetExpect(context->SendInput(input).isHandled,"导航拖动未获得捕获",failureCount);
     options.zoom.dragSensitivity=0.1;navigation->SetOptions(options);
     BindingPatch disabled;disabled.Disable(std::string(NavigationBindingKeys::ZoomDrag));
-    SetExpect(controller->ApplyBindings(disabled).status==InputBindingStatus::Applied,"捕获期间修改绑定不应重建路由器",failureCount);
+    SetExpect(controller->ApplyBindings(disabled).GetIsSucceeded(),"捕获期间修改绑定不应重建路由器",failureCount);
     input.eventKind=InteractionEventKind::PointerMove;input.displayPosition=std::array<double,2>{100.25,120.5};
     SetExpect(context->SendInput(input).isSucceeded&&std::abs(camera->GetParallelScale()-startScale*std::exp(0.1))<tolerance,"高 DPI 增量与开始时参数应完整保留",failureCount);
     input.eventKind=InteractionEventKind::SecondaryRelease;SetExpect(context->SendInput(input).isSucceeded&&context->GetIsInputIdle(),"拖动释放应保持原捕获归属",failureCount);
@@ -854,12 +872,12 @@ void StartNativeWidgetCase(int& failureCount)
     InteractionActionInfo action;action.actionId="test.widget.edit";action.ownerId=binding.featureId;
     action.bindings.push_back({"test.widget.drag",{InputTriggerKind::Drag,InputMouseButton::Primary},true,{},"widget:test",{InputTriggerKind::Drag}});binding.actions.push_back(action);
     InteractionActionInfo cancelTool;cancelTool.actionId="interaction.cancel";cancelTool.ownerId=binding.featureId;cancelTool.isCurrentToolCommand=true;cancelTool.isTriggerable=true;
-    binding.actions.push_back(cancelTool);binding.onTrigger=[&](std::string_view,const ActionContext&){++toolCancels;return ActionTriggerResult{ActionTriggerStatus::Completed,0};};
+    binding.actions.push_back(cancelTool);binding.onTrigger=[&](std::string_view,const ActionContext&){++toolCancels;return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
     binding.getIsActionAvailable=[&](std::string_view id,const InteractionEvent& e){return id!="test.widget.edit"||representation->ComputeInteractionState(e.x,e.y)!=vtkBoxRepresentation::Outside;};
     binding.getIsCaptureActive=[&](std::string_view){return input.active;};
     binding.onBindingsChanged=[&](const std::vector<EffectiveBinding>& values){if(!input.active)FeatureSupport::SetWidgetBindings(widget,values,{{"test.widget.drag",vtkWidgetEvent::Translate}});};
     binding.onAction=[&](std::string_view,const InteractionEvent& e,const std::optional<HostSemanticTarget>&){
-        if(e.eventKind==InteractionEventKind::Cancel){if(input.failCleanup)return InteractionResult{true,true,false,InteractionFailureReason::CleanupRejected};widget->StopGesture();input.active=false;return InteractionResult{true,true,true};}
+        if(e.eventKind==InteractionEventKind::Cancel){if(input.failCleanup)return InteractionResult{true,true,false};widget->StopGesture();input.active=false;return InteractionResult{true,true,true};}
         if(e.eventKind==InteractionEventKind::PrimaryPress)input.active=true;return InteractionResult{true,false,true};
     };
     SetExpect(registry.GetFeaturePort().AttachInput(std::move(binding)),"原生控件动作装配失败",failureCount);
@@ -867,9 +885,30 @@ void StartNativeWidgetCase(int& failureCount)
     context->GetRenderWindow()->SetOffScreenRendering(1);context->GetRenderWindow()->Render();
     int exports=0;ApplicationAction reset;reset.info.actionId="application.resetProbe";reset.info.ownerId="application";
     reset.info.bindings.push_back({"application.resetProbe.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,7,'R'}});
-    reset.execute=[&](const ActionContext&){++exports;return ActionTriggerResult{ActionTriggerStatus::Completed,0};};
+    reset.execute=[&](const ActionContext&){++exports;return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
     SetExpect(controller->RegisterAction(std::move(reset)),"字符动作登记失败",failureCount);
-    BindingPatch disableReset;disableReset.Disable("application.resetProbe.key");SetExpect(controller->ApplyBindings(disableReset).status==InputBindingStatus::Applied,"字符动作禁用失败",failureCount);
+    ApplicationAction firstUnavailable;firstUnavailable.info.actionId="application.route.first";firstUnavailable.info.ownerId="application";
+    firstUnavailable.info.bindings.push_back({"application.route.first.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'K'},true,{},"editing",{InputTriggerKind::KeyPress}});
+    firstUnavailable.execute=[](const ActionContext&){return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);};
+    ApplicationAction secondCompleted;secondCompleted.info.actionId="application.route.second";secondCompleted.info.ownerId="application";
+    secondCompleted.info.bindings.push_back({"application.route.second.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'K'},true,{},"",{InputTriggerKind::KeyPress}});
+    int routeCompleted=0;secondCompleted.execute=[&routeCompleted](const ActionContext&){++routeCompleted;return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
+    SetExpect(context->SetInteractionController(controller,"native"),"路由控制器关联失败",failureCount);
+    SetExpect(controller->RegisterAction(std::move(firstUnavailable))&&controller->RegisterAction(std::move(secondCompleted)),"路由回落动作登记失败",failureCount);
+    HostInputEvent routeKey;routeKey.viewId="native";routeKey.kind=HostInputKind::KeyPress;routeKey.key='K';
+    const auto routed=registry.SendInput(routeKey);
+    SetExpect(routed.isHandled&&routed.isSucceeded&&routeCompleted==1,"Busy/Unavailable 后仍须执行后续同键动作",failureCount);
+    ApplicationAction routeFailed;routeFailed.info.actionId="application.route.failed";routeFailed.info.ownerId="application";
+    routeFailed.info.bindings.push_back({"application.route.failed.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'J'},true,{},"",{InputTriggerKind::KeyPress}});
+    routeFailed.execute=[](const ActionContext&){return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Failed,0);};
+    ApplicationAction routeCancelled;routeCancelled.info.actionId="application.route.cancelled";routeCancelled.info.ownerId="application";
+    routeCancelled.info.bindings.push_back({"application.route.cancelled.key",{InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'H'},true,{},"",{InputTriggerKind::KeyPress}});
+    routeCancelled.execute=[](const ActionContext&){return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Cancelled,0);};
+    SetExpect(controller->RegisterAction(std::move(routeFailed))&&controller->RegisterAction(std::move(routeCancelled)),"失败路由动作登记失败",failureCount);
+    HostInputEvent failedKey;failedKey.viewId="native";failedKey.kind=HostInputKind::KeyPress;failedKey.key='J';const auto failedRoute=registry.SendInput(failedKey);
+    HostInputEvent cancelledKey;cancelledKey.viewId="native";cancelledKey.kind=HostInputKind::KeyPress;cancelledKey.key='H';const auto cancelledRoute=registry.SendInput(cancelledKey);
+    SetExpect(failedRoute.isHandled&&!failedRoute.isSucceeded&&cancelledRoute.isHandled&&!cancelledRoute.isSucceeded,"AcceptedFailed/Cancelled 须经 Route 处理并报失败",failureCount);
+    BindingPatch disableReset;disableReset.Disable("application.resetProbe.key");SetExpect(controller->ApplyBindings(disableReset).GetIsSucceeded(),"字符动作禁用失败",failureCount);
     int exits=0;auto exitObserver=vtkSmartPointer<vtkCallbackCommand>::New();exitObserver->SetClientData(&exits);
     exitObserver->SetCallback([](vtkObject*,unsigned long,void* data,void*){++*static_cast<int*>(data);});
     const auto exitTag=context->GetInteractor()->AddObserver(vtkCommand::ExitEvent,exitObserver);
@@ -886,7 +925,7 @@ void StartNativeWidgetCase(int& failureCount)
     HostInputEvent event;event.viewId="native";event.displayPosition=std::array<double,2>{150.25,150.25};event.displayScale=2;event.kind=HostInputKind::PrimaryPress;
     const auto pressed=registry.SendInput(event);SetExpect(pressed.isSucceeded&&pressed.isHandled&&!context->GetIsInputIdle(),"原生控件按下须同时建立 SDK 捕获",failureCount);
     SetExpect(context->GetNavigation()->ZoomBy(1.1)==NavigationStatus::Busy,"业务捕获期间相机写入应拒绝",failureCount);
-    BindingPatch patch;patch.Disable("test.widget.drag");SetExpect(controller->ApplyBindings(patch).status==InputBindingStatus::Applied,"控件拖动期间可改绑定",failureCount);
+    BindingPatch patch;patch.Disable("test.widget.drag");SetExpect(controller->ApplyBindings(patch).GetIsSucceeded(),"控件拖动期间可改绑定",failureCount);
     event.kind=HostInputKind::PointerMove;event.displayPosition=std::array<double,2>{175.25,150.25};SetExpect(registry.SendInput(event).isSucceeded,"控件抓取焦点后仍须经过 SDK 输入桥",failureCount);
     vtkNew<vtkTransform> transform;representation->GetTransform(transform);
     SetExpect(std::abs(transform->GetMatrix()->GetElement(0,3))>0&&camera->GetParallelScale()==3,"控件只执行一次且不重复修改相机",failureCount);
@@ -896,18 +935,24 @@ void StartNativeWidgetCase(int& failureCount)
     SetExpect(!input.active&&input.completed==before,"禁用后不得进入旧原生控件映射",failureCount);
     // widget 禁用后仍可能由 SDK 导航接管按下，先完成该物理按键周期。
     event.kind=HostInputKind::PrimaryRelease;(void)registry.SendInput(event);
-    BindingPatch restore;restore.UseDefault("test.widget.drag");SetExpect(controller->ApplyBindings(restore).status==InputBindingStatus::Applied,"控件恢复绑定失败",failureCount);
+    BindingPatch restore;restore.UseDefault("test.widget.drag");SetExpect(controller->ApplyBindings(restore).GetIsSucceeded(),"控件恢复绑定失败",failureCount);
     event.kind=HostInputKind::PrimaryPress;(void)registry.SendInput(event);
     SetExpect(input.active&&!context->GetIsInputIdle(),"恢复后须建立原生控件捕获",failureCount);input.failCleanup=true;
     event.kind=HostInputKind::PrimaryRelease;(void)registry.SendInput(event);
     SetExpect(!context->GetIsInputIdle(),"原生 release 后清理未完成须保留 SDK 捕获",failureCount);
     event.kind=HostInputKind::Cancel;SetExpect(!registry.SendInput(event).isSucceeded&&!context->GetIsInputIdle(),"失败取消不能丢弃原生捕获",failureCount);
+    ActionContext failingCancel;failingCancel.viewId="native";
+    const auto failedButtonCancel=controller->Trigger("interaction.cancel",failingCancel);
+    SetExpect(failedButtonCancel.GetAdmission()==ActionAdmissionStatus::Accepted
+        && failedButtonCancel.GetFinalStatus()==ActionFinalStatus::Failed
+        && !context->GetIsInputIdle() && toolCancels==0,
+        "按钮取消清理仍失败时必须返回 Accepted+Failed 且不退出当前工具",failureCount);
     input.failCleanup=false;ActionContext cancelContext;cancelContext.viewId="native";
-    SetExpect(controller->Trigger("interaction.cancel",cancelContext).status==ActionTriggerStatus::Completed&&context->GetIsInputIdle()&&toolCancels==0,"按钮取消须优先重试捕获，不继续退出编辑工具",failureCount);
-    SetExpect(controller->Trigger("interaction.cancel",cancelContext).status==ActionTriggerStatus::Completed&&toolCancels==1,"无捕获后按钮取消才交给当前工具",failureCount);
+    SetExpect(controller->Trigger("interaction.cancel",cancelContext).GetFinalStatus()==ActionFinalStatus::Completed&&context->GetIsInputIdle()&&toolCancels==0,"按钮取消须优先重试捕获，不继续退出编辑工具",failureCount);
+    SetExpect(controller->Trigger("interaction.cancel",cancelContext).GetFinalStatus()==ActionFinalStatus::Completed&&toolCancels==1,"无捕获后按钮取消才交给当前工具",failureCount);
     ApplicationAction collision;collision.info.actionId="application.widgetCollision";collision.info.ownerId="application";
     collision.info.bindings.push_back({"application.widgetCollision.press",{InputTriggerKind::PointerPress,InputMouseButton::Primary},true,{},"widget:test",{InputTriggerKind::PointerPress}});
-    collision.execute=[](const ActionContext&){return ActionTriggerResult{ActionTriggerStatus::Completed,0};};
+    collision.execute=[](const ActionContext&){return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);};
     SetExpect(controller->RegisterAction(std::move(collision)),"动态应用动作应登记并诊断冲突",failureCount);
     event.kind=HostInputKind::PrimaryPress;(void)registry.SendInput(event);
     SetExpect(!input.active,"动态冲突必须同时停用原生 widget translator",failureCount);
@@ -1012,6 +1057,7 @@ void StartContextStyleCancelRetryCase(int& failureCount)
         StartIndependentResultCase(failureCount);
         StartHandledNoStopCase(failureCount);
         StartFailureCase(failureCount);
+        StartInternalRoutingTypesCase(failureCount);
         StartHiddenPickCase(failureCount);
         StartCaptureCase(failureCount);
         StartCaptureRetryCase(failureCount);

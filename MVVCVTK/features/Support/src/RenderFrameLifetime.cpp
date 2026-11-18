@@ -105,8 +105,8 @@ struct FrameFence final : std::enable_shared_from_this<FrameFence> {
     vtkWeakPointer<vtkOpenGLRenderWindow> context;
     vtkMTimeType creation=0;GLsync fence=nullptr;
     std::shared_ptr<DrawResources> resources;
-    std::vector<std::function<void(RenderFrameOutcome)>> callbacks;
-    RenderFrameOutcome outcome;
+    std::vector<std::function<void(RenderInternal::FrameOutcome)>> callbacks;
+    RenderInternal::FrameOutcome outcome;
     bool complete=false;
     vtkSmartPointer<vtkCallbackCommand> observer;
     unsigned long endTag=0,deleteTag=0;
@@ -218,7 +218,7 @@ public:
         try {resources->Renderer(renderer);}catch(...){failed=true;forceFinish=true;}
     }
     void Complete(bool success) noexcept {
-        const RenderFrameOutcome value{frameId,success,window&&window->GetSwapBuffers()!=0};
+        const RenderInternal::FrameOutcome value{frameId,success,window&&window->GetSwapBuffers()!=0};
         auto completions=std::move(callbacks);
         for(auto& callback:completions)try {callback(value);}catch(...){}
     }
@@ -228,7 +228,7 @@ public:
         const bool wasFailed=failed,mustFinish=forceFinish;
         vtkSmartPointer<vtkOpenGLRenderWindow> context=window.GetPointer();
         const auto creation=frameCreation;
-        const RenderFrameOutcome result{frameId,!wasFailed,context&&context->GetSwapBuffers()!=0};
+        const RenderInternal::FrameOutcome result{frameId,!wasFailed,context&&context->GetSwapBuffers()!=0};
         const auto complete=[&](bool success) noexcept {
             auto outcome=result;outcome.isSucceeded=outcome.isSucceeded&&success;
             for(auto& callback:completions)try {callback(outcome);}catch(...){}
@@ -261,7 +261,7 @@ public:
             complete(false);
         }
     }
-    bool Queue(std::function<void(RenderFrameOutcome)> callback) {
+    bool Queue(std::function<void(RenderInternal::FrameOutcome)> callback) {
         if(!open||!callback)return false;
         try {callbacks.push_back(std::move(callback));return true;}catch(...){failed=true;forceFinish=true;return false;}
     }
@@ -272,7 +272,7 @@ public:
     bool open=false,failed=false,forceFinish=false,capturedAtRendererEnd=false;std::uint64_t frameId=0;
     vtkMTimeType frameCreation=0;
     std::shared_ptr<DrawResources> resources;
-    std::vector<std::function<void(RenderFrameOutcome)>> callbacks;
+    std::vector<std::function<void(RenderInternal::FrameOutcome)>> callbacks;
 };
 
 RenderFrameLifetime::RenderFrameLifetime(std::unique_ptr<Impl> impl):m_impl(std::move(impl)){}
@@ -294,7 +294,7 @@ bool RenderFrameLifetime::PollAll() {
     for(auto it=trackers.begin();it!=trackers.end();)if(it->second.expired())it=trackers.erase(it);else ++it;
     return changed;
 }
-bool RenderFrameLifetime::QueueCompletion(std::function<void(RenderFrameOutcome)> callback){return m_impl->Queue(std::move(callback));}
+bool RenderFrameLifetime::QueueCompletion(std::function<void(RenderInternal::FrameOutcome)> callback){return m_impl->Queue(std::move(callback));}
 bool RenderFrameLifetime::GetHasPending(vtkRenderWindow* window) {
     return window&&std::any_of(frames.begin(),frames.end(),[window](const auto& frame) {
         return !frame->complete&&frame->context.GetPointer()==window;

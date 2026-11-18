@@ -111,13 +111,17 @@ enum class ImageReadError {
     ResultRetired
 };
 
-enum class ImageReadAdmission : std::uint8_t {
-    Accepted,
+// Phase 1 final admission surface.
+enum class ImageReadAdmissionStatus : std::uint8_t { Accepted, Rejected };
+enum class ImageReadRejectionReason : std::uint8_t {
     InvalidRequest,
     Busy,
-    QueueFull,
-    Stopping,
     Unavailable
+};
+struct ImageReadAdmissionResult final {
+    ImageReadAdmissionStatus status = ImageReadAdmissionStatus::Rejected;
+    ImageReadRejectionReason reason = ImageReadRejectionReason::InvalidRequest;
+    std::string message;
 };
 
 // Kept for callers that explicitly request the former bounded copy size.

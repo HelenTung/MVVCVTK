@@ -2,6 +2,7 @@
 // 数据来源、父/子 SHA-256 与几何假设记录在本工作树 out/real-input-bindings/roi-evidence.json。
 #include "Host/VtkAppHostSession.h"
 #include "Host/ModelRotationHostFeature.h"
+#include "Interaction/InteractionControllerAccess.h"
 
 #include <vtkCommand.h>
 #include <vtkObjectFactory.h>
@@ -180,7 +181,7 @@ void TestRealInputBindings(const std::string& rawPath)
         InputBindingOverride::Replace,
         { InputTriggerKind::WheelForward, InputMouseButton::None, 0, 0, 0 }),
         "Backward wheel override rejected");
-    Expect(session.GetInteractionController()->ImportBindings(wheelBindings).status == InputBindingStatus::Applied,
+    Expect(session.GetInteractionController()->ImportBindings(wheelBindings).GetIsSucceeded(),
         "Real binding wheel swap not applied");
     // SDK 保存值快照，运行时不再查询上位机提供对象。
     wheelBindings.SetOverride(std::string(NavigationBindingKeys::SliceForward),
@@ -198,7 +199,9 @@ void TestRealInputBindings(const std::string& rawPath)
     conflicting.SetOverride(std::string(NavigationBindingKeys::CrosshairDrag),
         InputBindingOverride::Replace,
         { InputTriggerKind::Drag, InputMouseButton::Primary, 0, 0, 0 });
-    Expect(session.GetInteractionController()->ImportBindings(conflicting).status == InputBindingStatus::Conflict,
+    Expect(InteractionControllerAccess::ImportBindingsDetailed(
+            *session.GetInteractionController(), conflicting, {}).status
+            == InteractionInternal::BindingStatus::Conflict,
         "Conflicting Session candidate was accepted");
     Expect(send(HostInputKind::WheelForward).isDefaultSuppressed,
         "Previous wheel snapshot was lost after conflict");
@@ -216,8 +219,9 @@ void TestRealInputBindings(const std::string& rawPath)
     unsupported.SetOverride(std::string(NavigationBindingKeys::SliceForward),
         InputBindingOverride::Replace,
         { InputTriggerKind::KeyPress, InputMouseButton::None, 0, 0, 'x' });
-    Expect(session.GetInteractionController()->ImportBindings(unsupported).status
-            == InputBindingStatus::Unsupported,
+    Expect(InteractionControllerAccess::ImportBindingsDetailed(
+            *session.GetInteractionController(), unsupported, {}).status
+            == InteractionInternal::BindingStatus::Unsupported,
         "Unsupported Session candidate was accepted");
     Expect(send(HostInputKind::WheelForward).isDefaultSuppressed,
         "Previous wheel snapshot was lost after unsupported candidate");
@@ -241,14 +245,13 @@ void TestRealInputBindings(const std::string& rawPath)
         InputBindingOverride::Replace,
         { InputTriggerKind::Drag, InputMouseButton::Secondary, 0, alt, 0 }),
         "Zoom drag override rejected");
-    Expect(session.GetInteractionController()->ImportBindings(dragBindings).status == InputBindingStatus::Applied,
+    Expect(session.GetInteractionController()->ImportBindings(dragBindings).GetIsSucceeded(),
         "Real binding drag rules not applied");
     const auto originalWindow = getState().windowLevel;
     Expect(send(HostInputKind::SecondaryPress, 100, 100, true).isDefaultSuppressed,
         "Rebound drag press not captured");
     Expect(getState().isInteracting, "Rebound drag did not start interaction");
-    Expect(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-            == InputBindingStatus::Applied,
+    Expect(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded(),
         "手势期间绑定更新应生效，已有捕获继续完成");
     Expect(send(HostInputKind::PointerMove, 150, 120, true).isDefaultSuppressed,
         "Rebound drag move not captured");
@@ -267,7 +270,7 @@ void TestRealInputBindings(const std::string& rawPath)
     ConfigurableInputBindings disabled;
     disabled.SetOverride(std::string(NavigationBindingKeys::SliceForward),
         InputBindingOverride::Disable);
-    Expect(session.GetInteractionController()->ImportBindings(disabled).status == InputBindingStatus::Applied,
+    Expect(session.GetInteractionController()->ImportBindings(disabled).GetIsSucceeded(),
         "Real binding wheel disable not applied");
     const auto cursorBeforeDisable = getState().cursorWorld;
     (void)send(HostInputKind::WheelForward);
@@ -291,8 +294,7 @@ void TestRealInputBindings(const std::string& rawPath)
         InputBindingOverride::Replace,
         { InputTriggerKind::KeyPress, InputMouseButton::None, 0, 0, 'q' }),
         "Real binding rotation cancel override rejected");
-    Expect(session.GetInteractionController()->ImportBindings(rotationBindings).status
-            == InputBindingStatus::Applied,
+    Expect(session.GetInteractionController()->ImportBindings(rotationBindings).GetIsSucceeded(),
         "Real binding rotation overrides not applied");
     rotationBindings.SetOverride(std::string(ModelRotationBindingKeys::EnabledDrag),
         InputBindingOverride::UseDefault);

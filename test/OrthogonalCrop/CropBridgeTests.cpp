@@ -3,7 +3,9 @@
 #include "../TestDataPort.h"
 
 #include "Algorithms/CropAlgorithm.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Interaction/CropBridge.h"
+#include "../RenderEffectTestAccess.h"
 #include "Render/CropShaderController.h"
 #include "Render/Strategies/IsoSurfaceStrategy.h"
 #include "Render/Support/RenderFrameLifetime.h"
@@ -136,10 +138,10 @@ public:
             && m_strategy->SetRenderInputStamp(inputStamp);
     }
 
-    RenderEffectState GetEffectState() const
+    RenderInternal::EffectState GetEffectStateInternal() const
     {
         const auto effect = m_effect.lock();
-        return effect ? effect->GetState() : RenderEffectState{};
+        return effect ? effect->GetState() : RenderInternal::EffectState{};
     }
     bool GetPointVisible(const std::array<double,3>& point) const {
         const auto effect=m_effect.lock();return !effect||effect->GetPointVisible(m_inputStamp,point);
@@ -160,10 +162,10 @@ public:
             ||!candidate->AttachRenderEffect(effect,RenderBindingUse::Candidate))return false;
         candidate->AttachRenderer(m_renderer);m_candidate=std::move(candidate);return true;
     }
-    RenderEffectState GetCandidateState() const {return m_candidate?m_candidate->GetRenderEffectState():RenderEffectState{};}
-    RenderEffectState GetCurrentState() const {return m_strategy->GetRenderEffectState();}
+    RenderInternal::EffectState GetCandidateState() const {return GetInternalEffectState(m_candidate.get());}
+    RenderInternal::EffectState GetCurrentState() const {return GetInternalEffectState(m_strategy);}
     bool SetCandidateView() {
-        if(!m_candidate||m_candidate->GetRenderEffectState().status!=RenderEffectStatus::Committed
+        if(!m_candidate||GetInternalEffectState(m_candidate.get()).status!=RenderInternal::EffectStatus::Committed
             ||!m_candidate->SetRenderEffectUse(RenderBindingUse::Current))return false;
         m_strategy->DetachRenderer(m_renderer);m_retiring=std::move(m_strategy);m_strategy=std::move(m_candidate);
         m_inputStamp=m_strategy->GetRenderInputStamp();return true;
@@ -252,20 +254,35 @@ struct Fixture final {
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
     vtkSmartPointer<vtkRenderWindow> window=vtkSmartPointer<vtkRenderWindow>::New();
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
-    std::shared_ptr<FeatureViewLease> lease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    enum class LeaseMode { None, Internal, RequiredEmpty, RequiredExpired };
     CropInputSnapshot input;
     std::shared_ptr<CropServiceStub> service;
     CropViewRequest view;
     CropBridge bridge;
     bool ready=false;
-    Fixture() {
+    explicit Fixture(LeaseMode mode=LeaseMode::None,
+        std::shared_ptr<HostInternal::FeatureViewLease> internal={}) {
         image->SetDimensions(4,4,4);image->AllocateScalars(VTK_FLOAT,1);
         std::fill_n(static_cast<float*>(image->GetScalarPointer()),64,1.0f);
         input=BuildGraphInput(data,image,{0,3,0,3,0,3});
         window->SetOffScreenRendering(1);window->SetSize(200,200);window->AddRenderer(renderer);
         interactor->SetRenderWindow(window);
         service=std::make_shared<CropServiceStub>(RenderInputStamp{input.data->self},renderer);
-        view={interactor,renderer,lease,service,{service}};
+        view={interactor,renderer,service,{service}};
+        if(mode==LeaseMode::Internal){
+            view.requiresInternalLease=true;
+            view.internalLease=internal;
+        }else if(mode==LeaseMode::RequiredEmpty){
+            view.requiresInternalLease=true;
+        }else if(mode==LeaseMode::RequiredExpired){
+            view.requiresInternalLease=true;
+            std::weak_ptr<const HostInternal::FeatureViewLease> expired;
+            {
+                auto temporary=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+                expired=temporary;
+            }
+            view.internalLease=expired;
+        }
         ready=bridge.StartView(view)&&bridge.SetCropInput(input);
         renderer->ResetCamera(input.inputModelBounds.data());window->Render();
     }
@@ -298,7 +315,7 @@ bool GetInputCancelRetry() {
     f.service->isCleanupFailing=true;event.eventKind=InteractionEventKind::Cancel;
     const auto failed=f.bridge.SendWidgetInput(event);
     f.service->isCleanupFailing=false;
-    if(!Check(!failed.isSucceeded&&failed.failureReason==InteractionFailureReason::CleanupRejected
+    if(!Check(!failed.isSucceeded&&failed.isHandled&&failed.isPropagationStopped
         &&f.bridge.GetInputGestureActive(),"失败取消丢失原生控件捕获"))return false;
     f.service->isCleanupFailing=false;
     return Check(f.bridge.SendWidgetInput(event).isSucceeded&&!f.bridge.GetInputGestureActive()
@@ -328,13 +345,13 @@ bool GetWidgetAndSiblingEdits() {
         "empty Root table was not applied"))return false;
     if(!Check(!f.bridge.NextCrop(),"ambiguous redo silently chose a branch"))return false;
     if(!f.bridge.SetCropNode(b)||!Flush(f.bridge,f.window))return false;
-    const auto shaderRevision=f.service->GetEffectState().activeRevision;
+    const auto shaderRevision=f.service->GetEffectStateInternal().activeRevision;
     if(!Check(f.bridge.SetCropNode(b)&&!f.bridge.GetShaderTickNeeded()
-        &&f.service->GetEffectState().activeRevision==shaderRevision&&!f.bridge.SetCropNode(0),"node selection identity/no-op"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision==shaderRevision&&!f.bridge.SetCropNode(0),"node selection identity/no-op"))return false;
     if(!f.bridge.PreviousCrop()||!Flush(f.bridge,f.window))return false;
-    const auto zeroRevision=f.service->GetEffectState().activeRevision;const auto attaches=f.service->attachCount;
+    const auto zeroRevision=f.service->GetEffectStateInternal().activeRevision;const auto attaches=f.service->attachCount;
     if(!Check(f.bridge.ExitCrop()&&f.bridge.StartView(f.view)&&f.service->attachCount==attaches
-        &&f.service->GetEffectState().activeRevision==zeroRevision,"Root reentry lost the zero-operation binding"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision==zeroRevision,"Root reentry lost the zero-operation binding"))return false;
     return true;
 }
 
@@ -398,8 +415,8 @@ bool GetExitAndRebind() {
     const auto requested=f.bridge.GetHistory().requestedHead;
     if(!Check(f.bridge.ExitCrop()&&f.bridge.GetShaderTickNeeded()&&Flush(f.bridge,f.window)
         &&f.bridge.GetHistory().appliedHead==requested&&!f.bridge.GetCropActive(),"Exit discarded an accepted release"))return false;
-    const auto oldRevision=f.service->GetEffectState().activeRevision;const auto oldDetach=f.service->detachCount;
-    if(!Check(f.bridge.StartView(f.view)&&!f.bridge.GetShaderTickNeeded()&&f.service->GetEffectState().activeRevision==oldRevision,
+    const auto oldRevision=f.service->GetEffectStateInternal().activeRevision;const auto oldDetach=f.service->detachCount;
+    if(!Check(f.bridge.StartView(f.view)&&!f.bridge.GetShaderTickNeeded()&&f.service->GetEffectStateInternal().activeRevision==oldRevision,
         "same-view reentry rebuilt committed history"))return false;
     auto occupied=std::make_shared<CropServiceStub>(RenderInputStamp{f.input.data->self},f.renderer);
     auto blockedView=f.view;blockedView.referenceService=occupied;blockedView.targetServices={occupied};
@@ -410,9 +427,9 @@ bool GetExitAndRebind() {
     if(!Check(f.bridge.StartView(blockedView)&&f.service->detachCount==oldDetach&&f.bridge.GetShaderTickNeeded(),
         "rebind retired old target before readiness"))return false;
     if(!Check(f.bridge.CancelPending()&&occupied->detachCount==2&&f.service->detachCount==oldDetach
-        &&f.service->GetEffectState().activeRevision==oldRevision,"explicit rebind cancellation did not restore old target"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision==oldRevision,"explicit rebind cancellation did not restore old target"))return false;
     if(!f.bridge.StartView(blockedView)||!Flush(f.bridge,f.window))return false;
-    if(!Check(f.service->detachCount==oldDetach+1&&occupied->GetEffectState().status==RenderEffectStatus::Committed,
+    if(!Check(f.service->detachCount==oldDetach+1&&occupied->GetEffectStateInternal().status==RenderInternal::EffectStatus::Committed,
         "rebind did not atomically hand over targets"))return false;
     const auto history=f.bridge.GetHistory();
     if(!f.bridge.ClearBindings())return false;
@@ -462,14 +479,14 @@ bool GetShapeSequenceAndRoot() {
     }
     for(std::size_t depth=8;depth>0;--depth)if(!f.bridge.PreviousCrop()||!Flush(f.bridge,f.window)
         ||f.bridge.GetCropHistory().nodeCount!=depth-1)return Check(false,"undo to Root skipped a node");
-    const auto root=f.bridge.GetHistory().rootNodeId;const auto zeroRevision=f.service->GetEffectState().activeRevision;
+    const auto root=f.bridge.GetHistory().rootNodeId;const auto zeroRevision=f.service->GetEffectStateInternal().activeRevision;
     if(!f.bridge.ExitCrop()||!f.bridge.StartView(f.view)||!f.bridge.SwitchCropPlane()
         ||!f.bridge.SetCropMode(CropRemovalMode::KeepInside))return false;
     f.window->Render();
     if(!SendPlaneInput(f.renderer,f.interactor,18)||!Flush(f.bridge,f.window))return false;
     if(!Check(f.bridge.GetHistory().totalNodeCount==10&&f.bridge.GetNode(nodes.back()).has_value()
         &&f.bridge.GetNode(f.bridge.GetHistory().appliedHead)->parentNodeId==root
-        &&f.service->GetEffectState().activeRevision>zeroRevision,"Root append deleted eight-node redo branch"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision>zeroRevision,"Root append deleted eight-node redo branch"))return false;
     // 无有效移动、尚未 Released 的拖拽在 Exit 时不能进入命令队列。
     if(!f.bridge.SwitchCropBox())return false;f.window->Render();
     const auto count=f.bridge.GetHistory().totalNodeCount;
@@ -486,7 +503,7 @@ bool GetPruneAndMultiviewFailure() {
     if(!f.bridge.StartView(multi))return false;
     const auto root=f.bridge.GetHistory().rootNodeId;
     const auto a=Append(f.bridge,root);if(!Flush(f.bridge,f.window))return false;
-    const auto aRevision=f.service->GetEffectState().activeRevision;
+    const auto aRevision=f.service->GetEffectStateInternal().activeRevision;
     const auto b=Append(f.bridge,a.nodeId);
     auto prune=Request(f.bridge,CropEditKind::Prune,0);prune.prune.nodeIds={a.nodeId};
     prune.prune.fallback=CropPruneFallback::NearestSurvivingAncestor;
@@ -495,7 +512,7 @@ bool GetPruneAndMultiviewFailure() {
     auto foreign=f.input.data->self;++foreign.generation;second->SetRenderInputStamp({foreign});
     f.window->Render();f.bridge.SendShaderCommit();
     if(!Check(f.bridge.GetOutcome(b.requestId)->status==CropEditStatus::Failed&&!f.bridge.GetNode(b.nodeId)
-        &&f.bridge.GetHistory().appliedHead==a.nodeId&&f.service->GetEffectState().activeRevision==aRevision,
+        &&f.bridge.GetHistory().appliedHead==a.nodeId&&f.service->GetEffectStateInternal().activeRevision==aRevision,
         "failed required View partially committed history"))return false;
     second->SetRenderInputStamp({f.input.data->self});
     // 换一组干净 binding 重放，保留失败前树；再检查 Root 零 uniform 同步提交。
@@ -531,13 +548,21 @@ bool GetActualRenderedHead() {
     if(!Flush(f.bridge,f.window))return false;
     if(!Check(f.bridge.GetHistory().appliedHead==a.nodeId&&f.bridge.GetHistory().renderedHead!=a.nodeId,
         "shader commit was mistaken for a rendered frame"))return false;
-    const auto pending=f.bridge.GetViewState(f.service.get());
+    const auto pending=f.bridge.GetViewStateInternal(f.service.get());
     if(!Check(pending&&pending->appliedHead==a.nodeId&&pending->requestedHead==a.nodeId
-        &&pending->renderedHead!=a.nodeId&&pending->isRenderPending&&!f.bridge.GetViewState(nullptr),
+        &&pending->renderedHead!=a.nodeId&&pending->isRenderPending&&!f.bridge.GetViewStateInternal(nullptr),
         "per-view state reported a committed node as already presented"))return false;
     f.window->Render();
-    if(!Check(wait([&]{return f.bridge.GetHistory().renderedHead==a.nodeId;}),"presented GPU frame did not map back to its node"))return false;
-    const auto presented=f.bridge.GetViewState(f.service.get());
+    // A completed fence can certify the node while an older queued frame is
+    // still outstanding. The completed-frame assertion below requires
+    // pending==0, so wait for that same observable state instead of
+    // renderedHead alone (pre-existing intermittent failure on 2026-11-14).
+    if(!Check(wait([&]{
+            const auto state=f.bridge.GetViewStateInternal(f.service.get());
+            return f.bridge.GetHistory().renderedHead==a.nodeId
+                &&state&&state->renderedHead==a.nodeId&&!state->isRenderPending;
+        }),"presented GPU frame did not map back to its node"))return false;
+    const auto presented=f.bridge.GetViewStateInternal(f.service.get());
     if(!Check(presented&&presented->renderedHead==a.nodeId&&!presented->isRenderPending,
         "per-view state did not observe its completed frame"))return false;
     auto editB=Request(f.bridge,CropEditKind::Append,a.nodeId);editB.operation.geometryType=CropShape::Plane;
@@ -551,7 +576,7 @@ bool GetActualRenderedHead() {
     if(!Check(oldPrecision.failureReason==CropFailure::None&&oldPrecision.renderedHead==a.nodeId
         &&oldPrecision.keptCount==3,"precision query adopted an unpresented node"))return false;
     f.window->SwapBuffersOff();f.window->Render();
-    if(!wait([&]{return !f.service->GetEffectState().isRenderPending;}))return false;
+    if(!wait([&]{return !f.service->GetEffectStateInternal().isRenderPending;}))return false;
     if(!Check(f.bridge.GetHistory().renderedHead==a.nodeId,"back-buffer validation was reported as presented"))return false;
     if(!Check(f.service->GetPointVisible({0.25,0,0}),"candidate/back-buffer frame changed picking"))return false;
     f.window->SwapBuffersOn();f.window->Render();
@@ -645,7 +670,8 @@ bool GetArchiveSourceValidation() {
 }
 
 bool GetSourcePreviewCommit() {
-    Fixture f;if(!f.ready)return false;
+    auto lease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    Fixture f(Fixture::LeaseMode::Internal,lease);if(!f.ready)return false;
     const auto root=f.bridge.GetHistory().rootNodeId;
     const auto a=Append(f.bridge,root);if(!Flush(f.bridge,f.window))return false;
     auto other=f.input.data->self;++other.generation;
@@ -655,7 +681,7 @@ bool GetSourcePreviewCommit() {
     if(!Check(abandoned&&f.bridge.GetSourceCommitReady(*abandoned)&&f.service->StartCandidate({f.input.data->self}),
         "Root candidate preparation"))return false;
     f.window->Render();
-    if(!Check(f.service->GetCandidateState().status==RenderEffectStatus::Committed
+    if(!Check(f.service->GetCandidateState().status==RenderInternal::EffectStatus::Committed
         &&f.service->GetCurrentState().activeRevision==oldState.activeRevision
         &&f.bridge.GetHistory().appliedHead==oldHead,"candidate preview changed current source/head"))return false;
     f.service->ClearCandidate();abandoned.reset();
@@ -666,18 +692,19 @@ bool GetSourcePreviewCommit() {
     f.window->Render();
     if(!f.service->SetCandidateView()||!f.bridge.GetSourceCommitReady(*prepared))return false;
     // Host 的数据提交线性化点之后，即使业务 lease 刚停也必须完成无失败接管。
-    if(!f.lease->StopLease())return false;
+    if(!lease->StopLease())return false;
     f.bridge.SetSourceCommit(std::move(*prepared));f.service->CompleteCandidate();
     return Check(f.bridge.GetHistory().appliedHead==root&&f.bridge.GetHistory().totalNodeCount==2
-        &&f.service->GetEffectState().activeRevision==f.service->GetCurrentState().activeRevision,
+        &&f.service->GetEffectStateInternal().activeRevision==f.service->GetCurrentState().activeRevision,
         "source commit did not adopt prepared Root without discarding history");
 }
 
 bool GetStoppedLeaseCleanup() {
-    Fixture f;if(!f.ready)return false;
+    auto lease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    Fixture f(Fixture::LeaseMode::Internal,lease);if(!f.ready)return false;
     const auto a=Append(f.bridge,f.bridge.GetHistory().rootNodeId);if(!Flush(f.bridge,f.window))return false;
     const auto b=Append(f.bridge,a.nodeId);
-    if(!f.lease->StopLease()||!f.bridge.ClearBindings())return false;
+    if(!lease->StopLease()||!f.bridge.ClearBindings())return false;
     if(!Check(f.bridge.GetOutcome(b.requestId)->status==CropEditStatus::Cancelled&&f.bridge.GetHistory().appliedHead==a.nodeId,
         "stopped lease could not finalize accepted request cancellation"))return false;
     return Check(f.bridge.ClearDocument()&&f.bridge.GetHistory().documentId==0,"empty closed document retained Root");
@@ -701,8 +728,9 @@ public:
 };
 bool GetGeometryProjectionLifecycle() {
     Fixture f;if(!f.ready)return false;
+    auto firstLease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
     auto first=std::make_shared<GeometryPort>();
-    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,first,"slice",f.lease}};
+    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,first,"slice",firstLease,true}};
     if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropSphere())return false;
     const auto nodes=f.bridge.GetHistory().totalNodeCount;
     const int attached=first->attachCount;
@@ -711,14 +739,14 @@ bool GetGeometryProjectionLifecycle() {
         && first->attachCount==attached && f.bridge.GetHistory().totalNodeCount==nodes,
         "None-mode reentry lost geometry or changed business history"))return false;
     auto second=std::make_shared<GeometryPort>();
-    auto newLease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
-    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,second,"slice",newLease}};
+    auto newLease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,second,"slice",newLease,true}};
     if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropCylinder())return false;
     if(!Check(first->attached.empty() && second->attached.size()==1,
         "same view ID with a new lease retained the old geometry port"))return false;
     auto failing=std::make_shared<GeometryPort>();failing->isFailing=true;
     failing->onFailure=[&]{f.service->isDirtyFailing=true;};
-    f.view.geometryTargets.push_back({HostRenderViewRole::FrontBackSlice,f.service,failing,"other",newLease});
+    f.view.geometryTargets.push_back({HostRenderViewRole::FrontBackSlice,f.service,failing,"other",newLease,true});
     const auto dirty=f.service->dirtyCount;
     if(!f.bridge.StartView(f.view))return false;
     try { (void)f.bridge.SwitchCropSphere(); } catch(const std::runtime_error&) {}
@@ -735,6 +763,59 @@ bool GetGeometryProjectionLifecycle() {
     f.bridge.RefreshWidgetTransform();
     return Check(second->attached.empty() && f.bridge.ClearBindings(),
         "stopped geometry lease retained its overlay");
+}
+bool GetInternalLeasePreference() {
+    auto internal=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    Fixture f(Fixture::LeaseMode::Internal,internal);
+    if(!Check(f.ready&&f.bridge.GetCropActive()&&f.bridge.SwitchCropBox(),
+        "active internal lease was not accepted"))return false;
+    if(!internal->StopLease())return false;
+    if(!Check(!f.bridge.GetCropActive()&&!f.bridge.SwitchCropBox(),
+        "stopped internal lease did not close business entry"))return false;
+    // Owner-thread cleanup stays possible after the lease stops.
+    if(!Check(f.bridge.ClearBindings(),"stopped internal lease blocked owner cleanup"))return false;
+    auto foreign=std::make_shared<HostInternal::FeatureViewLease>(std::thread::id{});
+    Fixture rejected(Fixture::LeaseMode::Internal,foreign);
+    return Check(!rejected.ready,
+        "foreign internal lease was accepted");
+}
+bool GetGeometryInternalLeasePreference() {
+    Fixture f;
+    auto port=std::make_shared<GeometryPort>();
+    auto internal=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    f.view.geometryTargets={{HostRenderViewRole::TopDownSlice,f.service,port,"slice",internal,true}};
+    if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropSphere())return false;
+    if(!Check(port->attached.size()==1,
+        "active internal geometry lease did not attach its overlay"))return false;
+    if(!internal->StopLease())return false;
+    f.bridge.RefreshWidgetTransform();
+    return Check(port->attached.empty(),
+        "stopped internal geometry lease retained its overlay");
+}
+bool GetRequiredInternalLeaseFailClosed() {
+    // A Host-owned request whose internal lease is empty or expired must be
+    // rejected even when no other lease is available.
+    Fixture empty(Fixture::LeaseMode::RequiredEmpty);
+    Fixture expired(Fixture::LeaseMode::RequiredExpired);
+    if(!Check(!empty.ready && !expired.ready,
+        "required internal lease with empty/expired weak was accepted"))return false;
+
+    Fixture f;
+    auto emptyPort=std::make_shared<GeometryPort>();
+    auto expiredPort=std::make_shared<GeometryPort>();
+    std::weak_ptr<const HostInternal::FeatureViewLease> expiredWeak;
+    {
+        auto temporary=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+        expiredWeak=temporary;
+    }
+    f.view.geometryTargets={
+        {HostRenderViewRole::TopDownSlice,f.service,emptyPort,"slice",
+            std::weak_ptr<const HostInternal::FeatureViewLease>{},true},
+        {HostRenderViewRole::FrontBackSlice,f.service,expiredPort,"front",
+            expiredWeak,true}};
+    if(!f.bridge.StartView(f.view)||!f.bridge.SwitchCropSphere())return false;
+    return Check(emptyPort->attached.empty()&&expiredPort->attached.empty(),
+        "empty/expired required internal geometry lease attached an overlay");
 }
 }
 
@@ -755,5 +836,8 @@ int CropBridgeSuite::GetFailCount() const
     run(GetSourcePreviewCommit(),"candidate source replay and no-fail adoption");
     run(GetStoppedLeaseCleanup(),"stopped lease cancellation and document cleanup");
     run(GetGeometryProjectionLifecycle(),"geometry projection lease, rollback and None reentry");
+    run(GetInternalLeasePreference(),"D-14 internal lease owner/active preference");
+    run(GetGeometryInternalLeasePreference(),"D-14 internal geometry lease liveness");
+    run(GetRequiredInternalLeaseFailClosed(),"D-14 required internal lease fail-closed");
     return failures;
 }

@@ -7,6 +7,7 @@
 #include "Render/Contracts/OverlayService.h"
 #include "Host/TrustedDataPort.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkPropCollection.h>
@@ -231,7 +232,6 @@ public:
         : m_wall(std::move(wall)),m_fault(std::move(fault)) {}
     std::string_view GetFeatureId() const noexcept override {return m_wall->GetFeatureId();}
     FeatureDataContract GetDataContract() const override {return m_wall->GetDataContract();}
-    std::vector<FeatureOperationState> GetOperationStates() const override {return m_wall->GetOperationStates();}
     bool AttachHost(const HostFeatureContext& context) override {
         auto candidate=context;candidate.views=std::make_shared<FaultViews>(context.views,m_fault);
         return m_wall->AttachHost(candidate);
@@ -353,7 +353,8 @@ void TestSession(Acceptance c, bool useRoi = false)
         const DataRevisionRef precise{probe->context.data->CreateDataEntityId(), 1};
         DataTransaction geometryTransaction;
         geometryTransaction.outputs = {{precise.entityId, 0, DataTypes::imageGrid3D,
-            {{"source-volume", sourceRevision}}, loadedRaw->CreateGeometrySnapshot(geometry),
+            {{"source-volume", sourceRevision}},
+            DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*loadedRaw, geometry),
             DataProvenance{"acceptance-input", "provided-geometry", "1", "exact supplied LPS geometry; unchanged scalar bytes"}}};
         Require(probe->context.data->SetDataCommit(std::move(geometryTransaction)).status == DataCommitStatus::Succeeded,
                 "Exact field geometry publication failed.");

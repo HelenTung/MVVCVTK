@@ -7,8 +7,10 @@
 
 #include "App/Services/FeatureViewService.h"
 #include "Data/DataPayloads.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Services/GapAnalysisService.h"
-
 
 #include <algorithm>
 #include <array>
@@ -62,8 +64,14 @@ GapHostResult BuildHostResult(
 
 } // namespace
 
-class GapHostFeature::Impl final {
+class GapHostFeature::Impl final : public FeatureInternal::OperationStateProvider {
 public:
+    ~Impl()
+    {
+        if (m_registeredFeature && m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
+        }
+    }
     struct CompleteItem final {
         std::mutex mutex;
         GapHostCallback onComplete;
@@ -93,6 +101,9 @@ public:
         GapHostFeature& owner,
         const HostFeatureContext& context);
     bool DetachHost();
+    // Fresh-attach failure rollback: clears attach-side state without host view
+    // callbacks or completion delivery; the caller owns the provider reservation.
+    void RollbackFreshAttach() noexcept;
     bool OnHostTick();
     GapAdmission SendRequest(
         GapHostRequest request,
@@ -124,7 +135,14 @@ public:
         }catch(...){return {};}
         return {};
     }
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return GetPublicOperationStates();
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
+    bool GetIsAttached() const noexcept { return m_isAttached; }
 
     static constexpr std::string_view FeatureId =
         "GapAnalysis";
@@ -171,6 +189,14 @@ private:
     bool ClearComplete();
     bool ClearBorrowed();
     bool GetOwnerThread() const;
+    bool GetLeaseReady(const std::string& viewId) const
+    {
+        if (!m_views) return false;
+        const auto* port = dynamic_cast<FeatureInternal::ViewLeasePort*>(m_views.get());
+        if (!port) return true;
+        const auto lease = port->GetLease(viewId).lock();
+        return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
+    }
 
     GapHostConfig m_config;
     std::unique_ptr<GapAnalysisService> m_service;
@@ -189,7 +215,7 @@ private:
     GapHostState m_state;
     std::map<DataRevisionRef,GapDisplayParams> m_resultDisplays;
     std::optional<GapDisplayParams> m_inheritedDisplay;
-    FeatureOperationState m_operation;
+    HostInternal::FeatureOperationState m_operation;
     std::string m_requestParameters;
     bool m_hasScenePending = false;
     std::thread::id m_ownerThread;
@@ -198,6 +224,7 @@ private:
     bool m_isExitPending = false;
     bool m_isRequestPending = false;
     bool m_isInputAttached = false;
+    bool m_isInputAttempted = false;
     bool m_isAttached = false;
     bool m_pickOwnerActive=false;
 };
@@ -553,7 +580,7 @@ bool GapHostFeature::Impl::AttachHost(
         });
     m_ownerThread = std::this_thread::get_id();
     if (!SetDataTypes()) {
-        ClearBorrowed();
+        RollbackFreshAttach();
         return false;
     }
 
@@ -590,13 +617,22 @@ bool GapHostFeature::Impl::AttachHost(
         else if(id=="gap.toggleOverlay") {if(p.m_service->GetViewOn()&&!p.m_isExitPending)request.action=GapHostAction::Overlay;else{request.action=GapHostAction::Start;request.start=p.m_config.defaultStart;}}
         else return ActionTriggerResult{};
         const auto admission=p.SendRequest(std::move(request),nullptr);
-        return ActionTriggerResult{admission.status==GapAdmissionStatus::Accepted?ActionTriggerStatus::Accepted:ActionTriggerStatus::Failed,admission.requestId};
+        return MakeActionTriggerResult(
+            admission.status==GapAdmissionStatus::Accepted
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            std::nullopt, admission.requestId);
     };
+    m_isInputAttempted = true;
     if (!m_host->AttachInput(std::move(binding))) {
-        ClearBorrowed();
+        // A false return means the host did not publish this binding (the
+        // registry rejects duplicates before writing). Do not detach by feature
+        // id here: an earlier owner with the same id may still own its binding.
+        m_isInputAttempted = false;
+        RollbackFreshAttach();
         return false;
     }
 
+    m_isInputAttempted = false;
     m_isInputAttached = true;
     m_isAttached = true;m_isClosing=false;m_pickOwnerActive=false;
     m_isExitPending = false;
@@ -834,7 +870,7 @@ GapHostState GapHostFeature::Impl::GetState() const
     return state;
 }
 
-std::vector<FeatureOperationState> GapHostFeature::Impl::GetOperationStates() const
+std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetOwnerThread() || !m_service
         || m_operation.operation.requestId == 0) return {};
@@ -895,7 +931,7 @@ bool GapHostFeature::Impl::StartView(
     m_operation = {};
     m_operation.operation = { std::string(featureId), m_host->GetAttachmentId(), m_activeRequestId };
     m_operation.inputs = std::move(candidate->inputs);
-    m_operation.status = FeatureRunStatus::Preparing;
+    m_operation.status = HostInternal::FeatureRunStatus::Preparing;
     m_operation.stateRevision = m_service->GetExecutionState().stateRevision + 1;
     m_isRequestPending = true;
     m_isExitPending = false;
@@ -939,16 +975,16 @@ bool GapHostFeature::Impl::SetObjectPicking(bool enabled)
 InteractionResult GapHostFeature::Impl::OnObjectInput(const InteractionEvent& event)
 {
     if(event.eventKind!=InteractionEventKind::PrimaryPress&&event.eventKind!=InteractionEventKind::SecondaryPress
-        &&event.eventKind!=InteractionEventKind::MiddlePress)return {true,true,true,InteractionFailureReason::None};
+        &&event.eventKind!=InteractionEventKind::MiddlePress)return {true,true,true};
     if(!GetOwnerThread()||m_isClosing||m_isRequestPending||m_isExitPending||!m_state.isObjectPickingEnabled||!m_views||!m_host)return {};
     const auto target=m_host->GetDisplayTarget(event.viewId,"gaps");
-    if(!target||target->display.data!=m_state.resultSet||!(target->display.operation==m_operation.operation))return {true,true,true,InteractionFailureReason::None};
-    const auto view=m_views->GetInputView({event.viewId,false,HostRenderViewRole::Auxiliary});const auto lease=view?view->lease.lock():nullptr;
-    if(!view||!lease||!lease->GetIsActive()||!lease->GetIsOwnerThread()||!view->renderer)return {true,true,true,InteractionFailureReason::None};
+    if(!target||target->display.data!=m_state.resultSet||!(target->display.operation==m_operation.operation))return {true,true,true};
+    const auto view=m_views->GetInputView({event.viewId,false,HostRenderViewRole::Auxiliary});
+    if(!view||!GetLeaseReady(event.viewId)||!view->renderer)return {true,true,true};
     const auto region=m_service->GetPickedRegion(event.viewId,event.x,event.y,view->renderer);
-    if(!region)return {true,true,true,InteractionFailureReason::None};
+    if(!region)return {true,true,true};
     const bool success=SetObjectSelection({m_state.resultSet,*region,false});
-    return {true,true,success,success?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+    return {true,true,success};
 }
 
 bool GapHostFeature::Impl::SwitchOverlay()
@@ -977,7 +1013,7 @@ bool GapHostFeature::Impl::ExitView()
         SetFailedResult(
             GapResultStatus::Failed,
             "Gap analysis was cancelled before publication.");
-        m_operation.status = FeatureRunStatus::Cancelled;
+        m_operation.status = HostInternal::FeatureRunStatus::Cancelled;
         ++m_operation.stateRevision;
     }
     const bool isDeltaSent = SendSceneDelta(
@@ -1190,7 +1226,7 @@ bool GapHostFeature::Impl::SetCompletedResult(
     state.statisticsData = statisticsRef;
     state.resultSet = resultRef;
     m_state = state;
-    m_operation.status = FeatureRunStatus::Succeeded;
+    m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
     m_operation.progress = 1.0;
     m_operation.stateRevision = m_service->GetExecutionState().stateRevision + 2;
     m_operation.outputs = { labelRef, voidRef, meshRef, statisticsRef, resultRef,parentLabels,parentVoids,parentRecord };
@@ -1325,8 +1361,8 @@ void GapHostFeature::Impl::SetFailedResult(
 {
     if (!m_isRequestPending) return;
     const auto execution = m_service->GetExecutionState();
-    m_operation.status = execution.status == FeatureRunStatus::Cancelled
-        ? FeatureRunStatus::Cancelled : FeatureRunStatus::Failed;
+    m_operation.status = execution.status == HostInternal::FeatureRunStatus::Cancelled
+        ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed;
     m_operation.stateRevision = execution.stateRevision + 2;
     m_operation.outputs.clear();
     m_state.analysisState = status == GapResultStatus::SourceChanged
@@ -1362,7 +1398,7 @@ InteractionResult GapHostFeature::Impl::OnInput(const InteractionEvent& event)
         else {request.action=GapHostAction::Start;request.start=m_config.defaultStart;}
     } else return {};
     const bool accepted=SendRequest(std::move(request),nullptr).status==GapAdmissionStatus::Accepted;
-    return {true,true,accepted,accepted?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+    return {true,true,accepted};
 }
 
 bool GapHostFeature::Impl::SetActiveViews(
@@ -1398,6 +1434,7 @@ bool GapHostFeature::Impl::ClearBorrowed()
     m_host.reset();
     m_ownerThread = {};
     m_isInputAttached = false;
+    m_isInputAttempted = false;
     m_activeInput.reset();
     m_activeViewIds.clear();
     m_activeRequestId = 0;
@@ -1406,6 +1443,39 @@ bool GapHostFeature::Impl::ClearBorrowed()
     m_isRequestPending = false;
     ClearComplete();
     return true;
+}
+
+void GapHostFeature::Impl::RollbackFreshAttach() noexcept
+{
+    // Fresh attach never published views or completions; do not call
+    // ClearBorrowed() here because it emits host view callbacks. Revoke input
+    // only when the attempt may have written (exception during/after the call);
+    // a false AttachInput return clears m_isInputAttempted first so another
+    // same-id owner keeps its binding.
+    if (m_isInputAttempted && m_host) {
+        try { (void)m_host->DetachInput(FeatureId); } catch (...) {}
+    }
+    m_views.reset();
+    m_data.reset();
+    m_host.reset();
+    m_ownerThread = {};
+    m_isInputAttached = false;
+    m_isInputAttempted = false;
+    m_activeInput.reset();
+    m_activeViewIds.clear();
+    m_activeRequestId = 0;
+    m_requestSource.reset();
+    m_requestResultBinding = {};
+    m_isRequestPending = false;
+    m_isAttached = false;
+    m_isClosing = false;
+    m_isExitPending = false;
+    m_pickOwnerActive = false;
+    m_hasScenePending = false;
+    m_state = {};
+    m_operation = {};
+    m_resultDisplays.clear();
+    m_inheritedDisplay.reset();
 }
 
 bool GapHostFeature::Impl::GetOwnerThread() const
@@ -1454,14 +1524,74 @@ FeatureDataContract GapHostFeature::GetDataContract() const
 bool GapHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
-    return m_impl
-        && m_impl->AttachHost(*this, context);
+    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
+    if (!m_impl) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // B5 attach transaction: zero id is rejected before any attach-side effect.
+    if (attachmentId == 0) {
+        std::cerr << "[GapAnalysis] Attach rejected: attachment id is 0.\n";
+        return false;
+    }
+    // An active mount owns the provider/input/business state. Only the same
+    // attachment may follow the reentry contract; a different ID is rejected
+    // before reserving B or rolling back A.
+    if (m_impl->GetIsAttached()
+        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
+        if (m_impl->m_registeredFeature == this
+            && m_impl->m_attachmentId == attachmentId) {
+            return m_impl->AttachHost(*this, context);
+        }
+        return false;
+    }
+    // Exception-safe reservation: unwinding before commit revokes the provider.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed || !hasProvider) return;
+            FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[GapAnalysis] Attach rejected: operation-state provider registration failed.\n";
+        return false;
+    }
+    reservation.hasProvider = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(*this, context);
+    }
+    catch (...) {
+        std::cerr << "[GapAnalysis] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        m_impl->RollbackFreshAttach();
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
+    return true;
 }
 
 bool GapHostFeature::DetachHost()
 {
     const auto keepAlive=weak_from_this().lock();
-    return !m_impl || m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 
 bool GapHostFeature::OnHostTick()
@@ -1482,11 +1612,6 @@ GapAdmission GapHostFeature::SendRequest(
 GapHostState GapHostFeature::GetState() const
 {
     return m_impl ? m_impl->GetState() : GapHostState{};
-}
-
-std::vector<FeatureOperationState> GapHostFeature::GetOperationStates() const
-{
-    return m_impl ? m_impl->GetOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 std::optional<GapDisplayParams> GapHostFeature::GetDisplay(const DataRevisionRef& result) const {

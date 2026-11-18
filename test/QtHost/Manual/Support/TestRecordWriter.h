@@ -33,7 +33,11 @@ public:
     QJsonObject GetRecord(std::uint64_t id) const;
     QJsonObject GetRecords() const;
     QJsonObject GetMeasurements() const;
-    void SetRendered(const QString& viewId, const QString& dataRevision, qint64 durationUs);
+    // frameDurationUs is the whole-frame render call wall time; it is not a
+    // per-view measurement and must not be summed across views.
+    void SetRendered(const QString& viewId, const QString& dataRevision, qint64 frameDurationUs);
+    // Counts actual rendered callbacks per view; independent of frame timing.
+    void AddViewRender(const QString& viewId);
     void AddTiming(const QString& name, qint64 nanoseconds);
     QJsonObject GetTimings() const;
     void StartTiming()
@@ -60,6 +64,7 @@ private:
     mutable std::mutex m_mutex;
     std::vector<Entry> m_entries;
     std::map<QString, Timing> m_timings;
+    std::map<QString, std::uint64_t> m_viewRenderCounts;
     bool m_isTiming = true;
 };
 // 只在已发生的事件中计时；固定大小累计统计，不投递事件、不写逐帧日志。

@@ -421,6 +421,37 @@ set(MVVCVTK_HOST_SOURCES
     src/Host/HostImageReadRuntime.cpp
     include/Host/Internal/HostViewTransaction.h
     src/Host/HostViewTransaction.cpp
+    include/Host/Internal/FeatureDataTransition.h
+    include/Host/Internal/FeatureDataPortAccess.h
+    include/Host/Internal/FeatureOperationState.h
+    include/Host/Internal/FeatureRuntimePort.h
+    include/Host/Internal/FeatureViewLease.h
+    include/Host/Internal/FeatureViewLeaseAccess.h
+    include/Host/Internal/HostDiagnostics.h
+    include/Host/Internal/HostFrameControl.h
+    include/Host/Internal/HostFrameTracking.h
+    include/Host/Internal/HostSessionAccess.h
+    include/Host/Internal/HostSharedUpload.h
+    include/Host/Internal/HostStateSnapshot.h
+    include/Host/Internal/HostStopControl.h
+    include/Host/Internal/HostTimerConfig.h
+    include/Host/Internal/HostTimerControl.h
+    include/Host/Internal/ImageReadAdmissionInternal.h
+    include/Host/Internal/PartCaptureGuard.h
+    include/Host/Internal/SharedUploadContext.h
+    src/Host/Internal/B1InternalHeaders.cpp
+    include/Data/Internal/DataArrayStorageAccess.h
+    include/Data/Internal/DataLifetimeAccess.h
+    include/Data/Internal/DataLoadState.h
+    include/Data/Internal/DataTransactionResources.h
+    include/Data/Internal/ImageScalarStorageImpl.h
+    include/Data/Internal/PayloadFactories.h
+    include/Data/Internal/RoiPreparedCandidate.h
+    include/Data/Internal/SurfaceMeshPayloadImpl.h
+    include/Data/Internal/VtkPreparedDataView.h
+    include/Render/Internal/RenderEffectStateInternal.h
+    include/Interaction/Internal/BindingDiagnostics.h
+    include/Interaction/Internal/InteractionRoutingTypes.h
     include/App/AppState.h
     include/App/AppStateEvents.h
     include/App/Services/AppPorts.h
@@ -662,6 +693,19 @@ BuildSourceHeaders(
     ${_mvvcvtk_spi_stage_headers}
     include/Host/FeatureModelTransformPort.h
     include/Render/Contracts/SlicePlaneState.h
+    include/Data/Internal/DataLifetimeAccess.h
+    include/Data/Internal/DataTransactionResources.h
+    include/Data/Internal/PayloadFactories.h
+    include/Data/Internal/RoiPreparedCandidate.h
+    include/Data/Internal/VtkPreparedDataView.h
+    include/Host/Internal/FeatureDataTransition.h
+    include/Host/Internal/FeatureOperationState.h
+    include/Host/Internal/FeatureViewLease.h
+    include/Host/Internal/FeatureViewLeaseAccess.h
+    include/Host/Internal/FeatureRuntimePort.h
+    include/Host/Internal/PartCaptureGuard.h
+    include/Interaction/Internal/InteractionRoutingTypes.h
+    include/Render/Internal/RenderEffectStateInternal.h
 )
 GetSdkHeaderPaths(
     MVVCVTK_FEATURE_STAGED_SPI_HEADERS

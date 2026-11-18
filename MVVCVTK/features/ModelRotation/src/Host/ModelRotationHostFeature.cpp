@@ -1,5 +1,6 @@
 #include "Host/ModelRotationHostFeature.h"
 #include "Host/FeatureModelTransformPort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "App/Services/FeatureViewService.h"
 #include "Algorithms/ModelRotationAlgorithm.h"
 
@@ -246,11 +247,19 @@ public:
         return true;
     }
 
+    bool GetLeaseReady(const std::string& viewId) const
+    {
+        if (!m_context.views) return false;
+        const auto* port = dynamic_cast<FeatureInternal::ViewLeasePort*>(m_context.views.get());
+        if (!port) return true;
+        const auto lease = port->GetLease(viewId).lock();
+        return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
+    }
+
     std::optional<Gesture> BuildGesture(const InteractionEvent& event) const
     {
         const auto input = m_context.views->GetInputView({ event.viewId });
-        const auto lease = input ? input->lease.lock() : nullptr;
-        if (!input || !lease || !lease->GetIsActive() || !lease->GetIsOwnerThread()
+        if (!input || !GetLeaseReady(event.viewId)
             || !input->renderer || !input->renderer->GetRenderWindow()) return {};
         auto* camera = input->renderer->GetActiveCamera();
         if (!camera) return {};
@@ -298,8 +307,7 @@ public:
         if (!m_gesture) return false;
         const auto& gesture = *m_gesture;
         const auto input = m_context.views->GetInputView({ gesture.viewId });
-        const auto lease = input ? input->lease.lock() : nullptr;
-        if (!input || !lease || !lease->GetIsActive() || !lease->GetIsOwnerThread()
+        if (!input || !GetLeaseReady(gesture.viewId)
             || !input->renderer || !input->renderer->GetRenderWindow()) return false;
         auto* camera = input->renderer->GetActiveCamera();
         if (!camera) return false;
@@ -346,12 +354,10 @@ public:
     InteractionResult OnInput(const InteractionEvent& event)
     {
         const auto result = [](bool succeeded) {
-            return InteractionResult{ true, true, succeeded, succeeded
-                ? InteractionFailureReason::None : InteractionFailureReason::StateRejected };
+            return InteractionResult{ true, true, succeeded };
         };
         if (!SetCompletion()) return {};
         const bool isCancel = event.eventKind == InteractionEventKind::Cancel
-            || event.eventKind == InteractionEventKind::Exit
             || event.actionId=="interaction.cancel";
         if (isCancel && m_gesture) return result(StopGesture());
         if (m_gesture) {
@@ -450,7 +456,7 @@ bool ModelRotationHostFeature::AttachHost(const HostFeatureContext& context)
             ModelRotationRequest request;request.action=ModelRotationAction::Undo;
             const auto admission=f->SendRequest(request);
             const bool ok=admission.status==ModelRotationAdmissionStatus::Accepted;
-            return InteractionResult{true,true,ok,ok?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+            return InteractionResult{true,true,ok};
         }
         auto routed=event;routed.actionId=std::string(action);return f->m_impl->OnInput(routed);
     };
@@ -462,7 +468,10 @@ bool ModelRotationHostFeature::AttachHost(const HostFeatureContext& context)
         else if(id=="interaction.undo")request.action=ModelRotationAction::Undo;
         else return ActionTriggerResult{};
         const auto admission=f->SendRequest(request);
-        return ActionTriggerResult{admission.status==ModelRotationAdmissionStatus::Accepted?ActionTriggerStatus::Accepted:ActionTriggerStatus::Failed,admission.requestId};
+        return MakeActionTriggerResult(
+            admission.status==ModelRotationAdmissionStatus::Accepted
+                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+            std::nullopt, admission.requestId);
     };
     if (!context.host->AttachInput(std::move(binding))) {
         m_impl->m_context = {};

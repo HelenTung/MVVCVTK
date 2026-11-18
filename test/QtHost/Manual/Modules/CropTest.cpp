@@ -1,6 +1,7 @@
 // 测试用途：验证裁剪控件调整、预览确认、历史导航、发布结果及恢复源数据的业务闭环。
 #include "ModuleFactories.h"
 #include "Host/CropHostFeature.h"
+#include "Interaction/CropPreviewInternal.h"
 #include <iostream>
 #include "Support/RoiSelection.h"
 #include <QPointer>
@@ -79,8 +80,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
     auto* deadline=new QTimer(panel);deadline->setSingleShot(true);
     QObject::connect(deadline,&QTimer::timeout,panel,[panel,feature,flow] {
         const auto id=flow->pending;flow->pending=0;flow->expectedNode.reset();
-        QJsonArray views;const auto state=feature->GetState();
-        for(const auto& view:state.views) {
+        QJsonArray views;
+        for(const auto& view:CropHostTestAccess::GetViewPreviews(*feature)) {
             const auto endpoint=panel->GetSession()->GetRenderViewEndpoint(view.viewId);
             const auto window=endpoint&&endpoint->renderer?endpoint->renderer->GetRenderWindow():nullptr;
             views.append(QJsonObject{{"viewId",QString::fromStdString(view.viewId)},{"appliedHead",QString::number(view.appliedHead)},

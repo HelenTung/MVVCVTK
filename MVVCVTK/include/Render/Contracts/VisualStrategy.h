@@ -52,7 +52,6 @@ public:
     virtual RenderInputStamp GetRenderInputStamp() const = 0;
     virtual bool SetRenderEffectUse(RenderBindingUse bindingUse) = 0;
     virtual RenderBindingUse GetRenderEffectUse() const = 0;
-    virtual RenderEffectState GetRenderEffectState() const = 0;
     virtual bool SetRenderEffectCommit(std::uint64_t revision) = 0;
     virtual bool ClearRenderEffectStage(std::uint64_t revision) = 0;
 };

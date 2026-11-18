@@ -2,6 +2,7 @@
 #include "Host/HostFeature.h"
 #include "Data/RoiTypes.h"
 #include "Render/Contracts/RenderEffect.h"
+#include <functional>
 #include <utility>
 
 struct RoiEditingConfig final {
@@ -39,6 +40,8 @@ struct RoiEditingState final {
     RoiReadSnapshot preview;
     std::uint64_t previewRevision = 0;
     std::size_t undoCount = 0, redoCount = 0;
+    // D-10: computing/saving are the deferred-admission indicators; the public
+    // pending error value is gone.
     bool isComputing = false, isSaving = false;
     RoiError displayError = RoiError::None;
     RoiDisplayStatus displayStatus = RoiDisplayStatus::Empty;
@@ -47,8 +50,26 @@ struct RoiEditingState final {
     RoiOutputMode output = RoiOutputMode::CreateNew;
     RoiOperationResult operation;
     std::vector<DataRevisionRef> visibleRois;
-    std::optional<RenderEffectState> volumeDisplay;
 };
+
+// Feature-private observation used only by the in-tree RoiEditing tests.
+struct RoiVolumeEffectTestState final {
+    bool hasState = false;
+    bool isReady = false;
+    bool isFailed = false;
+    std::uint64_t renderedRevision = 0;
+};
+
+// Async admission: a rejected request never disturbs an already accepted
+// request's completion record.
+enum class RoiEditingAdmissionStatus : std::uint8_t { Accepted, Rejected };
+struct RoiEditingAdmission final {
+    RoiEditingAdmissionStatus status = RoiEditingAdmissionStatus::Rejected;
+    RoiError rejectionError = RoiError::None;
+};
+using RoiEditingCompletion = std::function<void(RoiResult)>;
+using RoiOperationCompletion = std::function<void(RoiOperationResult)>;
+
 // 仓内可选编辑器；请求、VTK 交互和正常 Detach 均在 Host owner thread。
 // 草稿不是正式数据，只有 Commit 调用 Host ROI 事务；应用负责组合本 Feature。
 class RoiEditingHostFeature final : public HostFeature, public std::enable_shared_from_this<RoiEditingHostFeature> {
@@ -63,7 +84,13 @@ public:
     bool DetachHost() override;
     bool OnHostTick() override;
     RoiResult SendRequest(const RoiEditingRequest& request);
+    RoiEditingAdmission SendRequestAsync(
+        const RoiEditingRequest& request, RoiEditingCompletion onComplete = {});
+    RoiEditingAdmission SendOperationAsync(
+        const RoiOperationRequest& request, bool begins,
+        RoiOperationCompletion onComplete = {});
     RoiEditingState GetState() const;
+    RoiVolumeEffectTestState GetVolumeEffectStateForTests() const;
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;

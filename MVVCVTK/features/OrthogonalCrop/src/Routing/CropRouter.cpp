@@ -1,4 +1,6 @@
 #include "Routing/CropRouter.h"
+#include "Data/Internal/PayloadFactories.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 #include "PagedArray.h"
 
 #include "Algorithms/CropAlgorithm.h"
@@ -123,7 +125,7 @@ CropRouter::BuildResultTask(
                     params, payload, getStopRequested,std::dynamic_pointer_cast<const SurfaceMeshPayload>(input.data->payload));
                 if (result.isSucceeded) {
                     const auto* source=dynamic_cast<const SurfaceMeshPayload*>(input.data->payload.get());
-                    result.preparedView = source?VtkPreparedDataView::BuildDataView(result.polyData,source->GetCoordinateFrame()):nullptr;
+                    result.preparedView = source?DataInternal::VtkPreparedDataView::BuildDataView(result.polyData,source->GetCoordinateFrame()):nullptr;
                     if (result.preparedView) result.outputPayload = result.preparedView->payload;
                 }
             }
@@ -137,7 +139,7 @@ CropRouter::BuildResultTask(
                 <<",\"meshErrorBound\":"<<result.meshErrorBound<<",\"meshAreaErrorBound\":"<<result.meshAreaErrorBound<<"}";
             result.buildParameters=parameters.str();
             result.recipePayload = CreateRecipePayload(result.operations,result.sourceRevision);
-            if (!result.preparedView) result.preparedView = VtkPreparedDataView::BuildDataView(result.outputPayload, input.image);
+            if (!result.preparedView) result.preparedView = DataInternal::VtkPreparedDataView::BuildDataView(result.outputPayload, input.image);
             if (!result.recipePayload || !result.preparedView) {
                 result.isSucceeded = false;
                 result.failureReason = CropFailure::BadInput;
@@ -222,7 +224,7 @@ std::packaged_task<CropMaterializationCandidate()> CropRouter::BuildRestoreTask(
                     ||source->GetComponentCount()!=image->GetComponentCount()){result.failureReason=CropFailure::BadInput;return result;}
                 const auto count=image->GetValidityMask()->size();
                 if(params.availableRamBytes<margin||count>(params.availableRamBytes-margin)/2){result.failureReason=CropFailure::ResourceLimit;return result;}
-                result.outputPayload=source->CreateMaskSnapshot(CopyRestoreArray(*image->GetValidityMask(),stop));
+                result.outputPayload=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*source, CopyRestoreArray(*image->GetValidityMask(),stop));
             } else if(const auto mesh=std::dynamic_pointer_cast<const SurfaceMeshPayload>(original->payload)) {
                 const auto source=std::dynamic_pointer_cast<const SurfaceMeshPayload>(input.data->payload);
                 if(!source||!source->GetValid()||!mesh->GetValid()||source->GetCoordinateFrame()!=mesh->GetCoordinateFrame()) {
@@ -238,7 +240,7 @@ std::packaged_task<CropMaterializationCandidate()> CropRouter::BuildRestoreTask(
             result.inputRoi=record.inputRoi;
             result.recipePayload=std::make_shared<const RoiGeometryPayload>(recipe->GetDefinition());
             if(stop&&stop())throw RestoreCancelled{};
-            result.preparedView=VtkPreparedDataView::BuildDataView(result.outputPayload,input.image);
+            result.preparedView=DataInternal::VtkPreparedDataView::BuildDataView(result.outputPayload,input.image);
             if(!result.recipePayload||!result.preparedView){result.failureReason=CropFailure::BadInput;return result;}
             if(stop&&stop())throw RestoreCancelled{};
             result.meshErrorBound=record.meshErrorBound;result.meshAreaErrorBound=record.meshAreaErrorBound;result.meshTriangleCount=record.meshTriangleCount;

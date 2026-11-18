@@ -204,7 +204,7 @@ public:
         return m_releaseKind;
     }
 
-    InteractionResult Send(const InteractionEvent& event) override
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
     {
         return m_callback ? m_callback(event) : InteractionResult{};
     }
@@ -247,10 +247,7 @@ public:
                 return InteractionResult{
                     true,
                     true,
-                    !m_isCancelFailing,
-                    m_isCancelFailing
-                        ? InteractionFailureReason::CleanupRejected
-                        : InteractionFailureReason::None };
+                    !m_isCancelFailing };
             }
             return InteractionResult{};
         };
@@ -631,10 +628,7 @@ bool BuildInjectedInputContextTest()
                         return InteractionResult{
                             true,
                             true,
-                            !isCancelFailing,
-                            isCancelFailing
-                                ? InteractionFailureReason::CleanupRejected
-                                : InteractionFailureReason::None };
+                            !isCancelFailing };
                     });
                 return routed;
             },
@@ -3140,8 +3134,8 @@ public:
         TimerProbePort timerProbe;
         TimeUpdateHandler timerHandler(
             &timerProbe, endpoint->renderWindow);
-        InteractionEvent timerEvent;
-        timerEvent.eventKind = InteractionEventKind::Timer;
+        InteractionInternal::RouterEvent timerEvent;
+        timerEvent.routerKind = InteractionInternal::RouterEventKind::Timer;
 
         const auto startSamples =
             [&](const char* caseName,

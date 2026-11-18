@@ -1,5 +1,6 @@
 #pragma once
 #include "Host/HostFrameCoordinator.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Host/Internal/HostRenderViewRuntime.h"
 #include <functional>
 #include <memory>
@@ -13,7 +14,7 @@ struct GridGeometry3D;
 class HostFrameRuntime final {
 public:
     HostFrameRuntime(std::vector<HostRenderViewRuntime>& views,
-        const std::shared_ptr<FeatureViewLease>& lease,
+        const std::shared_ptr<HostInternal::FeatureViewLease>& lease,
         std::function<std::vector<std::string>(const HostRenderViewRuntime&)> onFeatureIds);
     void BuildSceneStates();
     void SetDataRead(std::shared_ptr<const TrustedDataReadPort> data);
@@ -34,6 +35,13 @@ public:
     HostRenderResult SendFrameRender(const HostRenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
+    // Last per-view render duration measured by the frame pass; 0 if the view
+    // was not attempted in the latest frame.
+    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const
+    {
+        const auto found = m_lastRenderDurationUs.find(viewId);
+        return found == m_lastRenderDurationUs.end() ? 0 : found->second;
+    }
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
@@ -73,7 +81,7 @@ private:
     static int GetRenderPriority(const HostSceneViewState& state) noexcept;
     // 引用的是 Registry::Impl 的成员槽；Clear 在 topology 释放之前执行。
     std::vector<HostRenderViewRuntime>& m_views;
-    const std::shared_ptr<FeatureViewLease>& m_lease;
+    const std::shared_ptr<HostInternal::FeatureViewLease>& m_lease;
     std::function<std::vector<std::string>(const HostRenderViewRuntime&)> m_onFeatureIds;
     std::vector<HostFrameIntent> m_frameIntents;
     std::optional<FrameStage> m_frameStage;
@@ -82,6 +90,7 @@ private:
     std::shared_ptr<const SceneBindings> m_sceneBindings;
     std::vector<HostSceneViewState> m_sceneStates;
     std::vector<std::size_t> m_renderOrder;
+    std::map<std::string, std::uint64_t> m_lastRenderDurationUs;
     std::uint64_t m_sessionGeneration = 0;
     std::uint64_t m_committedEpoch = 0;
 };

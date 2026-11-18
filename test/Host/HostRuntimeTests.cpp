@@ -1,5 +1,8 @@
 // 测试用途：验证宿主运行时的视图上下文、帧租约、渲染更新与完成通知。
 #include "Host/Internal/HostFrameRuntime.h"
+#include "Host/Internal/FeatureViewLease.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/PartCaptureGuard.h"
 #include "App/Services/PrimaryDataActivation.h"
 #include "App/Services/FeatureViewService.h"
 #include "App/Services/AppServiceFactory.h"
@@ -17,6 +20,7 @@
 #include <vtkRenderer.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -93,8 +97,8 @@ public:
 };
 struct FrameFixture final {
     std::vector<HostRenderViewRuntime> views{2};
-    std::shared_ptr<FeatureViewLease> lease =
-        std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> lease =
+        std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
     std::shared_ptr<UpdateProbe> updates[2] = {
         std::make_shared<UpdateProbe>(), std::make_shared<UpdateProbe>() };
     std::shared_ptr<ContextProbe> contexts[2] = {
@@ -488,7 +492,7 @@ struct RealCandidateFixture final {
     std::shared_ptr<SharedStateBroadcaster> events = std::make_shared<SharedStateBroadcaster>();
     std::shared_ptr<SharedInteractionState> state = std::make_shared<SharedInteractionState>(events);
     std::vector<HostRenderViewRuntime> views{3};
-    std::shared_ptr<FeatureViewLease> lease = std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> lease = std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
     std::array<AppFactoryResult, 3> ports;
     std::array<std::shared_ptr<ContextProbe>, 3> contexts;
     std::array<std::vector<std::shared_ptr<CandidateStrategyProbe>>, 3> strategies;
@@ -1108,6 +1112,190 @@ bool GetActualDetachPendingFrameValid()
         && window->draws == 0 && session.Stop() && completions == 1;
 }
 
+// Session-level D-01 wiring: the runtime installs the Feature's attach-scoped
+// capture guard into the HostInputRegistry instance that owns the input port,
+// routes commit/rollback through it, and removes it on detach success.
+class RuntimeCaptureGuardProbe final
+    : public HostFeature
+    , public FeatureInternal::PartCaptureGuard
+    , public FeatureInternal::OperationStateProvider
+{
+public:
+    explicit RuntimeCaptureGuardProbe(std::string id) : m_id(std::move(id)) {}
+
+    std::string_view GetFeatureId() const noexcept override { return m_id; }
+
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return {};
+    }
+
+    bool AttachHost(const HostFeatureContext& context) override
+    {
+        if (!context.host || m_host) return false;
+        if (!context.host->SetActiveViews({ "detach" })) return false;
+        const auto attachmentId = context.host->GetAttachmentId();
+        if (attachmentId == 0
+            || !FeatureInternal::RegisterOperationStateProvider(
+                this, attachmentId, this)
+            || !FeatureInternal::RegisterAttachedPartCaptureGuard(
+                this, attachmentId, this)) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                this, attachmentId);
+            return false;
+        }
+        HostInputBinding binding;
+        binding.featureId = m_id;
+        binding.targetViews.viewIds = { "detach" };
+        binding.getTarget = [this](const InteractionEvent&) {
+            HostSemanticTarget target;
+            target.display.viewId = "detach";
+            target.display.featureId = m_id;
+            target.display.localId = "parts";
+            target.sceneEpoch = 1;
+            target.objectId = "part";
+            return std::optional<HostSemanticTarget>{ std::move(target) };
+        };
+        binding.onTargetInput = [this](const InteractionEvent&,
+            const HostSemanticTarget&) {
+            return InteractionResult{ true, true, m_isAccepted };
+        };
+        if (!context.host->AttachInput(std::move(binding))) {
+            FeatureInternal::UnregisterAttachedPartCaptureGuard(this, attachmentId);
+            FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
+            return false;
+        }
+        m_host = context.host;
+        m_attachmentId = attachmentId;
+        return true;
+    }
+
+    bool DetachHost() override
+    {
+        if (m_host) (void)m_host->DetachInput(m_id);
+        if (m_attachmentId != 0) {
+            FeatureInternal::UnregisterAttachedPartCaptureGuard(
+                this, m_attachmentId);
+            FeatureInternal::UnregisterOperationStateProvider(
+                this, m_attachmentId);
+        }
+        m_host.reset();
+        m_attachmentId = 0;
+        return true;
+    }
+
+    bool OnHostTick() override { return true; }
+
+    void CommitProvisional(std::string_view viewId,
+        const HostSemanticTarget&) noexcept override
+    {
+        ++commits;
+        lastView = std::string(viewId);
+    }
+    void RollbackProvisional(std::string_view viewId,
+        const HostSemanticTarget&) noexcept override
+    {
+        ++rollbacks;
+        lastView = std::string(viewId);
+    }
+
+    bool m_isAccepted = true;
+    int commits = 0;
+    int rollbacks = 0;
+    std::string lastView;
+
+private:
+    std::string m_id;
+    std::shared_ptr<FeatureHostControl> m_host;
+    std::uint64_t m_attachmentId = 0;
+};
+
+bool GetRuntimePartCaptureDirectoryValid()
+{
+    auto window = vtkSmartPointer<DetachWindowProbe>::New();
+    auto interactor = vtkSmartPointer<DetachInteractorProbe>::New();
+    window->SetInteractor(interactor);
+    interactor->SetRenderWindow(window);
+    HostRenderViewConfig view;
+    view.id = "detach";
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = window;
+    view.inputMode = HostInputMode::HostInjected;
+    HostSessionConfig config;
+    // Host-driven sessions enable the input gate at BuildSession; no standalone
+    // render start is needed to exercise the registry route.
+    config.driveMode = HostDriveMode::HostDriven;
+    config.renderViews = { view };
+    VtkAppHostSession session(std::move(config));
+    struct StopSession final {
+        VtkAppHostSession& session;
+        ~StopSession() { (void)session.Stop(); }
+    } stop{ session };
+    auto first = std::make_shared<RuntimeCaptureGuardProbe>("runtime.capture.probe");
+    auto second = std::make_shared<RuntimeCaptureGuardProbe>("runtime.capture.probe");
+    if (!session.BuildSession() || !session.AttachFeature(first)
+        || !session.GetInputEndpoint()) {
+        std::cerr << "Runtime capture guard: session setup failed\n";
+        return false;
+    }
+    HostInputEvent press;
+    press.viewId = "detach";
+    press.kind = HostInputKind::PrimaryPress;
+    press.x = 10;
+    press.y = 10;
+    // The probe's target is deliberately not in the committed scene, so the
+    // FeatureHostControl wrapper rejects it before the Feature callback. A
+    // rollback is therefore only observable when the runtime installed the
+    // attach-scoped guard into this session's input registry.
+    const auto rejected = session.GetInputEndpoint()->SendInput(press);
+    const bool isInstalledAndRolledBack = !rejected.isSucceeded
+        && first->commits == 0 && first->rollbacks == 1
+        && first->lastView == "detach";
+    const bool isDetached = session.DetachFeature(*first);
+    // A same-id attachment is rejected while the previous guard is still in the
+    // instance directory, so success proves the detach success point removed it
+    // and the next attach installed its own guard.
+    const bool isReattached = session.AttachFeature(second);
+    const auto secondRejected = isReattached
+        ? session.GetInputEndpoint()->SendInput(press) : HostInputResult{};
+    const bool isSecondInstalled = isReattached && !secondRejected.isSucceeded
+        && second->commits == 0 && second->rollbacks == 1
+        && first->rollbacks == 1;
+    const bool isSecondDetached = isReattached && session.DetachFeature(*second);
+    if (!isInstalledAndRolledBack || !isDetached || !isSecondInstalled
+        || !isSecondDetached) {
+        std::cerr << "Runtime capture guard: rejected=" << rejected.isSucceeded
+            << " first=" << first->commits << '/' << first->rollbacks
+            << " detached=" << isDetached << " reattached=" << isReattached
+            << " second=" << second->commits << '/' << second->rollbacks
+            << " secondRejected=" << secondRejected.isSucceeded
+            << " secondDetached=" << isSecondDetached << '\n';
+        return false;
+    }
+    // Post-AttachHost failure: the Feature has already registered its own
+    // provider and capture guard, but the Host cannot resolve the directory.
+    // The runtime must unload this fresh B (no other attachment exists) instead
+    // of treating B's own provider as an already-mounted A.
+    auto failing = std::make_shared<RuntimeCaptureGuardProbe>("runtime.capture.fail");
+    FeatureInternal::Detail::CaptureDirectoryFailureForTest().store(true);
+    const bool isPostAttachRejected = !session.AttachFeature(failing);
+    FeatureInternal::Detail::CaptureDirectoryFailureForTest().store(false);
+    const bool isPostAttachClean =
+        !FeatureInternal::HasOtherOperationStateProviderForFeature(failing.get(), 0);
+    const bool isPostAttachRetried = session.AttachFeature(failing);
+    const bool isPostAttachDetached =
+        isPostAttachRetried && session.DetachFeature(*failing);
+    if (!isPostAttachRejected || !isPostAttachClean
+        || !isPostAttachRetried || !isPostAttachDetached) {
+        std::cerr << "Runtime capture guard post-attach: rejected="
+            << isPostAttachRejected << " clean=" << isPostAttachClean
+            << " retried=" << isPostAttachRetried
+            << " detached=" << isPostAttachDetached << '\n';
+        return false;
+    }
+    return true;
+}
+
 class ReadyProbe final : public IStateEventSink {
 public:
     void SendFlags(UpdateFlags flags) override {
@@ -1172,6 +1360,146 @@ bool GetActivationValid()
     return activation.SetDataCommit(std::move(derived)).status == DataCommitStatus::Succeeded
         && sink->readyCount == 3;
 }
+
+class RegistryHostFeatureProbe final : public HostFeature {
+public:
+    std::string_view GetFeatureId() const noexcept override { return "registry.probe"; }
+    bool AttachHost(const HostFeatureContext&) override { return true; }
+    bool DetachHost() override { return true; }
+    bool OnHostTick() override { return true; }
+};
+
+class RegistryOperationStateProbe final : public FeatureInternal::OperationStateProvider {
+public:
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return {};
+    }
+};
+
+class RegistryPartCaptureGuardProbe final : public FeatureInternal::PartCaptureGuard {
+public:
+    void CommitProvisional(std::string_view, const HostSemanticTarget&) noexcept override {}
+    void RollbackProvisional(std::string_view, const HostSemanticTarget&) noexcept override {}
+};
+
+bool GetInternalRegistryBridgeTests()
+{
+    using FeatureInternal::GetAttachedPartCaptureGuard;
+    using FeatureInternal::GetOperationStateProvider;
+    using FeatureInternal::RegisterAttachedPartCaptureGuard;
+    using FeatureInternal::RegisterOperationStateProvider;
+    using FeatureInternal::UnregisterAttachedPartCaptureGuard;
+    using FeatureInternal::UnregisterOperationStateProvider;
+
+    RegistryHostFeatureProbe featureA;
+    RegistryHostFeatureProbe featureB;
+    RegistryOperationStateProbe providerA;
+    RegistryOperationStateProbe providerB;
+    RegistryPartCaptureGuardProbe guardA;
+    RegistryPartCaptureGuardProbe guardB;
+
+    bool ok = true;
+    const auto expect = [&ok](const bool value) { ok = ok && value; };
+
+    // Invalid arguments fail without registering anything.
+    expect(!RegisterOperationStateProvider(nullptr, 1, &providerA));
+    expect(!RegisterOperationStateProvider(&featureA, 0, &providerA));
+    expect(!RegisterOperationStateProvider(&featureA, 1, nullptr));
+    expect(!RegisterAttachedPartCaptureGuard(nullptr, 1, &guardA));
+    expect(!RegisterAttachedPartCaptureGuard(&featureA, 0, &guardA));
+    expect(!RegisterAttachedPartCaptureGuard(&featureA, 1, nullptr));
+
+    // Duplicate registration fails and leaves the original entry untouched.
+    expect(RegisterOperationStateProvider(&featureA, 11, &providerA));
+    expect(!RegisterOperationStateProvider(&featureA, 11, &providerB));
+    expect(GetOperationStateProvider(&featureA, 11) == &providerA);
+    expect(RegisterAttachedPartCaptureGuard(&featureA, 11, &guardA));
+    expect(!RegisterAttachedPartCaptureGuard(&featureA, 11, &guardB));
+    expect(GetAttachedPartCaptureGuard(&featureA, 11) == &guardA);
+
+    // Allocation failure is reported as false and leaves no half registration.
+    FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
+    expect(!RegisterOperationStateProvider(&featureB, 22, &providerB));
+    FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
+    expect(GetOperationStateProvider(&featureB, 22) == nullptr);
+    expect(RegisterOperationStateProvider(&featureB, 22, &providerB));
+    expect(GetOperationStateProvider(&featureB, 22) == &providerB);
+
+    FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(true);
+    expect(!RegisterAttachedPartCaptureGuard(&featureB, 22, &guardB));
+    FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(false);
+    expect(GetAttachedPartCaptureGuard(&featureB, 22) == nullptr);
+    expect(RegisterAttachedPartCaptureGuard(&featureB, 22, &guardB));
+    expect(GetAttachedPartCaptureGuard(&featureB, 22) == &guardB);
+
+    // Key-scoped teardown removes only the requested entry.
+    UnregisterOperationStateProvider(&featureA, 11);
+    UnregisterAttachedPartCaptureGuard(&featureA, 11);
+    expect(GetOperationStateProvider(&featureA, 11) == nullptr);
+    expect(GetAttachedPartCaptureGuard(&featureA, 11) == nullptr);
+    expect(GetOperationStateProvider(&featureB, 22) == &providerB);
+    expect(GetAttachedPartCaptureGuard(&featureB, 22) == &guardB);
+
+    // Two legal Host owner threads share the process registry: each owner only
+    // reads its own entry, duplicate registration cannot overwrite it, and one
+    // owner's teardown leaves the other owner intact.
+    RegistryHostFeatureProbe feature1;
+    RegistryHostFeatureProbe feature2;
+    RegistryOperationStateProbe provider1;
+    RegistryOperationStateProbe provider2;
+    RegistryPartCaptureGuardProbe guard1;
+    RegistryPartCaptureGuardProbe guard2;
+    std::atomic<bool> ready1{ false };
+    std::atomic<bool> ready2{ false };
+    std::atomic<bool> done1{ false };
+    bool owner1Valid = false;
+    bool owner2Valid = false;
+
+    std::thread owner1([&] {
+        bool valid = true;
+        valid = valid && RegisterOperationStateProvider(&feature1, 101, &provider1);
+        valid = valid && RegisterAttachedPartCaptureGuard(&feature1, 101, &guard1);
+        ready1.store(true);
+        while (!ready2.load()) std::this_thread::yield();
+        valid = valid && GetOperationStateProvider(&feature1, 101) == &provider1;
+        valid = valid && GetAttachedPartCaptureGuard(&feature1, 101) == &guard1;
+        valid = valid && GetOperationStateProvider(&feature2, 202) == nullptr;
+        valid = valid && GetAttachedPartCaptureGuard(&feature2, 202) == nullptr;
+        valid = valid && !RegisterOperationStateProvider(&feature1, 101, &provider2);
+        valid = valid && !RegisterAttachedPartCaptureGuard(&feature1, 101, &guard2);
+        valid = valid && GetOperationStateProvider(&feature1, 101) == &provider1;
+        UnregisterOperationStateProvider(&feature1, 101);
+        UnregisterAttachedPartCaptureGuard(&feature1, 101);
+        valid = valid && GetOperationStateProvider(&feature1, 101) == nullptr;
+        owner1Valid = valid;
+        done1.store(true);
+    });
+    std::thread owner2([&] {
+        bool valid = true;
+        valid = valid && RegisterOperationStateProvider(&feature2, 202, &provider2);
+        valid = valid && RegisterAttachedPartCaptureGuard(&feature2, 202, &guard2);
+        ready2.store(true);
+        while (!ready1.load()) std::this_thread::yield();
+        while (!done1.load()) std::this_thread::yield();
+        valid = valid && GetOperationStateProvider(&feature2, 202) == &provider2;
+        valid = valid && GetAttachedPartCaptureGuard(&feature2, 202) == &guard2;
+        valid = valid && GetOperationStateProvider(&feature1, 101) == nullptr;
+        valid = valid && GetAttachedPartCaptureGuard(&feature1, 101) == nullptr;
+        UnregisterOperationStateProvider(&feature2, 202);
+        UnregisterAttachedPartCaptureGuard(&feature2, 202);
+        valid = valid && GetOperationStateProvider(&feature2, 202) == nullptr;
+        owner2Valid = valid;
+    });
+    owner1.join();
+    owner2.join();
+    expect(owner1Valid);
+    expect(owner2Valid);
+
+    UnregisterOperationStateProvider(&featureB, 22);
+    UnregisterAttachedPartCaptureGuard(&featureB, 22);
+    return ok;
+}
 }
 bool GetDataTransitionTests();
 bool GetResourceLifetimeTests();
@@ -1218,5 +1546,9 @@ int main(int argc, char** argv)
     check(GetPendingRollbackValid(), "stage rollback preserves inherited pending renders");
     check(GetActivationValid(), "primary activation cursor and publication ownership");
     check(GetAutoDisplayDefaultsFailCount() == 0, "automatic display defaults and asynchronous fallback lifecycle");
+    check(GetInternalRegistryBridgeTests(),
+        "internal registration bridges fail closed and isolate owner threads");
+    check(GetRuntimePartCaptureDirectoryValid(),
+        "runtime installs, routes and removes the attach-scoped Part capture guard");
     return failures;
 }

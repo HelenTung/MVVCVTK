@@ -45,17 +45,17 @@ Viewer3DHandler::~Viewer3DHandler()
     }
 }
 
-InteractionResult Viewer3DHandler::Send(const InteractionEvent& eve)
+InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
+    const InteractionInternal::RouterEvent& route)
 {
-    const auto getResult = [](
+    const InteractionEvent& eve=route.event;
+        const auto getResult = [](
         const bool isSucceeded,
-        const InteractionFailureReason failureReason,
+        const InteractionInternal::InteractionFailureReason reason,
         const bool isPropagationStopped = true) {
-        InteractionResult result{ true, isPropagationStopped };
-        result.isSucceeded = isSucceeded;
-        result.failureReason = isSucceeded
-            ? InteractionFailureReason::None : failureReason;
-        return result;
+        return InteractionInternal::RouterInteractionResult{
+            true, isPropagationStopped, isSucceeded,
+            isSucceeded ? InteractionInternal::InteractionFailureReason::None : reason };
     };
 
     if (m_isModelDrag || (!m_isDragging && eve.toolMode == ToolMode::ModelTransform))
@@ -69,16 +69,16 @@ InteractionResult Viewer3DHandler::Send(const InteractionEvent& eve)
         if (!m_statePort
             || !m_statePort->SetInteracting(m_source, false)) {
             return getResult(
-                false, InteractionFailureReason::CleanupRejected);
+                false, InteractionInternal::InteractionFailureReason::CleanupRejected);
         }
         if (!m_updatePort || !m_updatePort->SetRenderNeeded()) {
             return getResult(
-                false, InteractionFailureReason::RenderRejected);
+                false, InteractionInternal::InteractionFailureReason::RenderRejected);
         }
         m_isDragging = false;
         m_dragAxis = -1;
         m_planeReleaseKind = InteractionEventKind::None;
-        return getResult(true, InteractionFailureReason::None);
+        return getResult(true, InteractionInternal::InteractionFailureReason::None);
     }
     if (eve.eventKind == InteractionEventKind::Cancel) {
         return {};
@@ -127,7 +127,7 @@ InteractionResult Viewer3DHandler::Send(const InteractionEvent& eve)
                         : InteractionEventKind::SecondaryRelease)
                     : InteractionEventKind::None;
                 return getResult(
-                    isStarted, InteractionFailureReason::StateRejected);
+                    isStarted, InteractionInternal::InteractionFailureReason::StateRejected);
             }
         }
         // 点到主模型或空白处：不消费，让相机交互继续
@@ -190,14 +190,14 @@ InteractionResult Viewer3DHandler::Send(const InteractionEvent& eve)
         // 全量更新
         if (!m_slicePort->SetCursorWorld(finalWorld, -1)) {
             return getResult(
-                false, InteractionFailureReason::StateRejected);
+                false, InteractionInternal::InteractionFailureReason::StateRejected);
         }
         if (!m_updatePort->SetRenderNeeded()) {
             (void)m_slicePort->SetCursorWorld(lastWorldPos, -1);
             return getResult(
-                false, InteractionFailureReason::RenderRejected);
+                false, InteractionInternal::InteractionFailureReason::RenderRejected);
         }
-        return getResult(true, InteractionFailureReason::None);
+        return getResult(true, InteractionInternal::InteractionFailureReason::None);
     }
 
     return {};
@@ -210,8 +210,7 @@ InteractionResult Viewer3DHandler::SetModelDrag(const InteractionEvent& event)
         && event.eventKind != InteractionEventKind::PrimaryPress
         && event.eventKind != InteractionEventKind::SecondaryPress) return {};
     const auto result = [](bool succeeded) {
-        return InteractionResult{true,true,succeeded, succeeded
-            ? InteractionFailureReason::None : InteractionFailureReason::StateRejected};
+        return InteractionResult{true,true,succeeded};
     };
     if (!m_modelPort || !m_statePort || !m_updatePort || !m_renderer) return result(false);
     auto* port = dynamic_cast<FeatureModelTransformPort*>(m_modelPort);
@@ -226,7 +225,6 @@ InteractionResult Viewer3DHandler::SetModelDrag(const InteractionEvent& event)
         return result(true);
     }
     const bool isCancel = event.eventKind == InteractionEventKind::Cancel
-        || event.eventKind == InteractionEventKind::Exit
         || event.toolMode != ToolMode::ModelTransform;
     if (m_isModelDrag && isCancel) {
         if (!port->StopTransform(m_modelToken)

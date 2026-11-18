@@ -3,6 +3,7 @@
 #include "Data/DataPayloads.h"
 #include "Host/RoiReadTypes.h"
 #include "Render/Contracts/RenderEffect.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "RoiSparseMaskStroke.h"
 namespace RoiVolume {
 // Private deterministic test gate; no installed API or production scheduler hook.
@@ -24,12 +25,14 @@ struct Product final {
 };
 std::shared_ptr<const Product> Prepare(const DataSnapshot&,const std::vector<Input>&,
     std::shared_ptr<const void>,std::uint64_t,const std::function<void()>&);
-class Effect final:public RenderEffect {
+class Effect final:public RenderEffect,public RenderInternal::EffectInternal {
 public:
     Effect();~Effect() override;
     void SetProduct(std::shared_ptr<const Product>);
-    RenderEffectState GetState()const;
+    RenderInternal::EffectState GetState()const;
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(const RenderEffectTarget&,RenderBindingUse) override;
+    std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(const RenderEffectTarget&,RenderBindingUse,
+        std::shared_ptr<RenderInternal::FrameCompletionPort>) override;
 private:class Impl;std::unique_ptr<Impl> m_impl;
 };
 }

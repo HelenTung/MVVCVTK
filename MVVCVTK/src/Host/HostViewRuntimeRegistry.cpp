@@ -1,4 +1,7 @@
 #include "Host/HostViewRuntimeRegistry.h"
+#include "Host/Internal/FeatureDataTransition.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Host/Internal/HostRenderViewRuntime.h"
 #include "Host/Internal/HostFrameRuntime.h"
 #include "Host/Internal/HostTransferCodec.h"
@@ -16,7 +19,7 @@
 #include "Interaction/ViewContextFactory.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/RenderBindPort.h"
-#include "Render/Contracts/SharedUploadContext.h"
+#include "Host/Internal/SharedUploadContext.h"
 
 #include <vtkRenderer.h>
 #include <vtkPolyData.h>
@@ -61,6 +64,8 @@ public:
     std::optional<HostSceneViewState> GetSceneViewState(
         const HostViewTarget& target);
     std::vector<HostSceneViewState> GetSceneViewStates();
+    std::optional<HostInternal::FrameTracking> GetFrameTracking(
+        const std::string& viewId);
     std::optional<HostDataRoute> GetDataRoute(
         const HostViewTarget& target) const;
     std::optional<HostViewRoute> GetViewRoute(
@@ -68,9 +73,9 @@ public:
     std::weak_ptr<AppSessionPort> GetSessionPort() const;
     bool StopView(std::string_view viewId);
     bool UnloadData(const DataRevisionRef&);
-    FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId, FeatureDataTransitionRequest request);
-    FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
-    FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    HostInternal::FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId, HostInternal::FeatureDataTransitionRequest request);
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
     LoadCommitResult SetLoadCommit(
         LoadEventKind loadKind,
         std::uint64_t transactionRevision,
@@ -92,6 +97,10 @@ public:
         const std::string& viewId) const;
     std::optional<HostInputView> GetInputView(
         const HostViewTarget& target) const;
+    // D-14 source-only lease for one exact view; owner/active checked by the
+    // caller as well.
+    std::weak_ptr<const HostInternal::FeatureViewLease> GetViewLease(
+        const std::string& viewId) const;
     bool SetFeatureViews(
         const std::string& featureId,
         const std::vector<std::string>& viewIds);
@@ -121,6 +130,7 @@ public:
     HostRenderResult SendFrameRender(const HostRenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
+    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const;
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
@@ -188,7 +198,7 @@ private:
     public:
         FeatureLeasePort(
             std::weak_ptr<FeatureViewService> port,
-            std::weak_ptr<const FeatureViewLease> lease)
+            std::weak_ptr<const HostInternal::FeatureViewLease> lease)
             : m_port(std::move(port))
             , m_lease(std::move(lease))
         {
@@ -214,14 +224,14 @@ private:
         std::shared_ptr<FeatureViewService> GetPort() const;
 
         std::weak_ptr<FeatureViewService> m_port;
-        std::weak_ptr<const FeatureViewLease> m_lease;
+        std::weak_ptr<const HostInternal::FeatureViewLease> m_lease;
     };
 
     class OverlayLeasePort final : public OverlayService {
     public:
         OverlayLeasePort(
             std::weak_ptr<OverlayService> port,
-            std::weak_ptr<const FeatureViewLease> lease)
+            std::weak_ptr<const HostInternal::FeatureViewLease> lease)
             : m_port(std::move(port))
             , m_lease(std::move(lease))
         {
@@ -238,7 +248,7 @@ private:
         std::shared_ptr<OverlayService> GetPort() const;
 
         std::weak_ptr<OverlayService> m_port;
-        std::weak_ptr<const FeatureViewLease> m_lease;
+        std::weak_ptr<const HostInternal::FeatureViewLease> m_lease;
     };
 
     struct ViewLeasePorts final {
@@ -272,17 +282,18 @@ private:
 
     std::vector<HostRenderViewRuntime> m_views;
     std::vector<ViewLeasePorts> m_leasePorts;
-    std::shared_ptr<FeatureViewLease> m_lease;
+    // D-14: session lease is source-only; no public lease projection remains.
+    std::shared_ptr<HostInternal::FeatureViewLease> m_lease;
     std::map<std::string, std::vector<std::shared_ptr<AppFeaturePort>>>
         m_featureViews;
     std::shared_ptr<ViewDirectory> m_directory;
     std::unique_ptr<LoadCommitCoordinator> m_loadCommit;
     struct FeatureTransition final {
         std::uint64_t ownerId = 0;
-        FeatureDataTransitionRequest request;
+        HostInternal::FeatureDataTransitionRequest request;
         LoadCommitRequest load;
         DataReadyState ready;
-        FeatureDataTransitionState state;
+        HostInternal::FeatureDataTransitionState state;
         std::shared_ptr<const DataResourceLease> sourceLease;
         bool isAdvancing = false;
     };
@@ -810,7 +821,7 @@ bool HostViewRuntimeRegistry::Impl::Build(
         m_uploadContexts.clear();
     }
 
-    auto nextLease = std::make_shared<FeatureViewLease>(
+    auto nextLease = std::make_shared<HostInternal::FeatureViewLease>(
         std::this_thread::get_id());
     std::shared_ptr<AppTaskExecutor> nextTaskExecutor;
     std::shared_ptr<HistogramConverter> nextHistogram;
@@ -1011,6 +1022,28 @@ HostViewRuntimeRegistry::Impl::GetSceneViewStates()
         return {};
     }
     return m_frameRuntime->GetSceneStates();
+}
+
+std::optional<HostInternal::FrameTracking>
+HostViewRuntimeRegistry::Impl::GetFrameTracking(const std::string& viewId)
+{
+    if (!m_lease
+        || !m_lease->GetIsActive()
+        || !m_lease->GetIsOwnerThread()) {
+        return std::nullopt;
+    }
+    const auto scene = GetSceneViewState(
+        { viewId, false, HostRenderViewRole::Auxiliary });
+    if (!scene) return std::nullopt;
+    HostInternal::FrameTracking tracking;
+    tracking.viewId = scene->id;
+    if (scene->presentation) {
+        tracking.dataRevision = scene->presentation->dataRevision;
+        tracking.bindingRevision = scene->presentation->bindingRevision;
+    }
+    tracking.sceneEpoch = scene->sceneEpoch;
+    tracking.renderedEpoch = scene->renderedEpoch;
+    return tracking;
 }
 
 std::optional<HostDataRoute>
@@ -1254,8 +1287,8 @@ bool HostViewRuntimeRegistry::Impl::UnloadData(const DataRevisionRef& ref)
     return true;
 }
 
-FeatureDataTransitionState HostViewRuntimeRegistry::Impl::StartDataTransition(
-    const std::uint64_t ownerId, FeatureDataTransitionRequest request)
+HostInternal::FeatureDataTransitionState HostViewRuntimeRegistry::Impl::StartDataTransition(
+    const std::uint64_t ownerId, HostInternal::FeatureDataTransitionRequest request)
 {
     if(request.input&&request.renderInput)return {};
     if(!request.renderInput)request.renderInput=VtkRenderInputView::FromImage(request.input);
@@ -1290,7 +1323,7 @@ FeatureDataTransitionState HostViewRuntimeRegistry::Impl::StartDataTransition(
     if (GetDataEntityIdValid(canonical->lifetimeScope)) {
         const auto lifetime = canonical->lifetime.lock();
         transition->sourceLease = lifetime ? lifetime->StartResourceUse(canonical->self, "input-transition") : nullptr;
-        if (!transition->sourceLease) return {FeatureRunStatus::Failed, DataCommitFailure::ResultRetired, {}};
+        if (!transition->sourceLease) return {HostInternal::FeatureRunStatus::Failed, DataCommitFailure::ResultRetired, {}};
     }
     const auto& input=transition->request.renderInput;
     transition->ready.dataRevision=input->data->self;
@@ -1338,30 +1371,30 @@ FeatureDataTransitionState HostViewRuntimeRegistry::Impl::StartDataTransition(
         state->SetRenderDataReady(active->ready);
         return true;
     };
-    transition->state = {FeatureRunStatus::Preparing, DataCommitFailure::None, {}};
+    transition->state = {HostInternal::FeatureRunStatus::Preparing, DataCommitFailure::None, {}};
     m_featureTransition = transition;
     transition->isAdvancing = true;
     const auto result = m_loadCommit->SetLoadCommit(transition->load);
     transition->isAdvancing = false;
     if (result.status != LoadCommitStatus::Preparing) {
         m_featureTransition.reset();
-        FeatureDataTransitionState failure;
-        failure.status=result.status==LoadCommitStatus::Cancelled?FeatureRunStatus::Cancelled:FeatureRunStatus::Failed;
+        HostInternal::FeatureDataTransitionState failure;
+        failure.status=result.status==LoadCommitStatus::Cancelled?HostInternal::FeatureRunStatus::Cancelled:HostInternal::FeatureRunStatus::Failed;
         failure.commitFailure=DataCommitFailure::None;failure.effectFailure=result.effectFailure;
         return failure;
     }
     return transition->state;
 }
 
-FeatureDataTransitionState HostViewRuntimeRegistry::Impl::SetDataTransition(
+HostInternal::FeatureDataTransitionState HostViewRuntimeRegistry::Impl::SetDataTransition(
     const std::uint64_t ownerId, const std::uint64_t requestId)
 {
     if (!m_lease || !m_lease->GetIsOwnerThread() || !m_lease->GetIsActive() || !m_loadCommit || !m_featureTransition
         || m_featureTransition->ownerId != ownerId || m_featureTransition->request.requestId != requestId) {
-        return {FeatureRunStatus::Cancelled, DataCommitFailure::None, {}};
+        return {HostInternal::FeatureRunStatus::Cancelled, DataCommitFailure::None, {}};
     }
     const auto active = m_featureTransition;
-    if (active->isAdvancing) return {FeatureRunStatus::Running, DataCommitFailure::None, {}};
+    if (active->isAdvancing) return {HostInternal::FeatureRunStatus::Running, DataCommitFailure::None, {}};
     struct AdvanceGuard final {
         bool& value;
         explicit AdvanceGuard(bool& flag) : value(flag) { value = true; }
@@ -1374,26 +1407,26 @@ FeatureDataTransitionState HostViewRuntimeRegistry::Impl::SetDataTransition(
     const auto result = m_loadCommit->SetLoadCommit(active->load);
     if (result.status == LoadCommitStatus::Preparing) return active->state;
     active->state.effectFailure=result.effectFailure;
-    active->state.status = result.status == LoadCommitStatus::Succeeded ? FeatureRunStatus::Succeeded
-        : result.status == LoadCommitStatus::Cancelled ? FeatureRunStatus::Cancelled : FeatureRunStatus::Failed;
+    active->state.status = result.status == LoadCommitStatus::Succeeded ? HostInternal::FeatureRunStatus::Succeeded
+        : result.status == LoadCommitStatus::Cancelled ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed;
     m_featureTransition.reset();
     // participant 已在 graph 交换之后、此 batch 的通知之前无失败接管状态。
     return std::move(active->state);
 }
 
-FeatureDataTransitionState HostViewRuntimeRegistry::Impl::StopDataTransition(
+HostInternal::FeatureDataTransitionState HostViewRuntimeRegistry::Impl::StopDataTransition(
     const std::uint64_t ownerId, const std::uint64_t requestId)
 {
     if (!m_lease || !m_lease->GetIsOwnerThread()) return {};
     if (!m_featureTransition || m_featureTransition->ownerId != ownerId
         || m_featureTransition->request.requestId != requestId) {
-        return {FeatureRunStatus::Cancelled, DataCommitFailure::None, {}};
+        return {HostInternal::FeatureRunStatus::Cancelled, DataCommitFailure::None, {}};
     }
     if (!m_loadCommit) return {};
-    if (m_featureTransition->isAdvancing) return {FeatureRunStatus::Running, DataCommitFailure::None, {}};
+    if (m_featureTransition->isAdvancing) return {HostInternal::FeatureRunStatus::Running, DataCommitFailure::None, {}};
     (void)m_loadCommit->SetLoadCancelled(requestId, LoadCommitFailure::Cancelled, ownerId);
     m_featureTransition.reset();
-    return {FeatureRunStatus::Cancelled, DataCommitFailure::None, {}};
+    return {HostInternal::FeatureRunStatus::Cancelled, DataCommitFailure::None, {}};
 }
 
 LoadCommitResult HostViewRuntimeRegistry::Impl::SetLoadCancelled(
@@ -1533,6 +1566,20 @@ HostViewRuntimeRegistry::Impl::GetFeaturePort(
     return ports ? ports->feature : nullptr;
 }
 
+std::weak_ptr<const HostInternal::FeatureViewLease>
+HostViewRuntimeRegistry::Impl::GetViewLease(
+    const std::string& viewId) const
+{
+    if (viewId.empty() || !m_lease
+        || !m_lease->GetIsActive()
+        || !m_lease->GetIsOwnerThread()) {
+        return {};
+    }
+    // Exact view only: D-14 does not infer a lease from a role or a stale id.
+    if (!GetViewById(viewId)) return {};
+    return m_lease;
+}
+
 std::shared_ptr<OverlayService>
 HostViewRuntimeRegistry::Impl::GetOverlayPort(
     const std::string& viewId) const
@@ -1565,7 +1612,6 @@ HostViewRuntimeRegistry::Impl::GetInputView(
     input.view.role = view->config.role;
     input.renderer = view->context->GetRenderer();
     input.interactor = view->context->GetInteractor();
-    input.lease = m_lease;
     if (!input.renderer || !input.interactor) {
         return std::nullopt;
     }
@@ -1933,6 +1979,12 @@ HostViewRuntimeRegistry::Impl::GetRenderViewIds() const
     return m_frameRuntime->GetRenderViewIds();
 }
 
+std::uint64_t HostViewRuntimeRegistry::Impl::GetLastRenderDurationUs(
+    const std::string& viewId) const
+{
+    return m_frameRuntime->GetLastRenderDurationUs(viewId);
+}
+
 HostRenderResult HostViewRuntimeRegistry::Impl::SendFrameRender(
     const HostRenderRequest& request,
     const std::function<bool()>& getIsRunning)
@@ -2003,7 +2055,7 @@ bool HostViewRuntimeRegistry::Impl::SetDataTasksStopping()
     if (m_lease && !m_lease->GetIsOwnerThread()) return false;
     if (m_featureTransition) {
         const auto stopped=StopDataTransition(m_featureTransition->ownerId,m_featureTransition->request.requestId);
-        if (stopped.status==FeatureRunStatus::Running) return false;
+        if (stopped.status==HostInternal::FeatureRunStatus::Running) return false;
     }
     bool stopping=true;
     for (const auto& view:m_views)
@@ -2322,6 +2374,14 @@ HostViewRuntimeRegistry::GetSceneViewStates() const
         : std::vector<HostSceneViewState>{};
 }
 
+std::optional<HostInternal::FrameTracking>
+HostViewRuntimeRegistry::GetFrameTracking(const std::string& viewId) const
+{
+    return m_impl
+        ? m_impl->GetFrameTracking(viewId)
+        : std::nullopt;
+}
+
 std::weak_ptr<IHostViewDirectory>
 HostViewRuntimeRegistry::GetViewDirectory() const
 {
@@ -2364,6 +2424,14 @@ HostViewRuntimeRegistry::GetInputView(
     return m_impl
         ? m_impl->GetInputView(target)
         : std::nullopt;
+}
+
+std::weak_ptr<const HostInternal::FeatureViewLease>
+HostViewRuntimeRegistry::GetViewLease(const std::string& viewId) const
+{
+    return m_impl
+        ? m_impl->GetViewLease(viewId)
+        : std::weak_ptr<const HostInternal::FeatureViewLease>{};
 }
 
 bool HostViewRuntimeRegistry::SetFeatureViews(
@@ -2574,23 +2642,29 @@ HostRenderResult HostViewRuntimeRegistry::SendFrameRender(
     return m_impl ? m_impl->SendFrameRender(request, getIsRunning) : HostRenderResult{};
 }
 
+std::uint64_t HostViewRuntimeRegistry::GetLastRenderDurationUs(
+    const std::string& viewId) const
+{
+    return m_impl ? m_impl->GetLastRenderDurationUs(viewId) : 0;
+}
+
 std::vector<std::string> HostViewRuntimeRegistry::GetRenderViewIds() const
 {
     return m_impl ? m_impl->GetRenderViewIds() : std::vector<std::string>{};
 }
 
-FeatureDataTransitionState HostViewRuntimeRegistry::StartDataTransition(
-    std::uint64_t ownerId, FeatureDataTransitionRequest request)
+HostInternal::FeatureDataTransitionState HostViewRuntimeRegistry::StartDataTransition(
+    std::uint64_t ownerId, HostInternal::FeatureDataTransitionRequest request)
 {
-    return m_impl ? m_impl->StartDataTransition(ownerId, std::move(request)) : FeatureDataTransitionState{};
+    return m_impl ? m_impl->StartDataTransition(ownerId, std::move(request)) : HostInternal::FeatureDataTransitionState{};
 }
-FeatureDataTransitionState HostViewRuntimeRegistry::SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
+HostInternal::FeatureDataTransitionState HostViewRuntimeRegistry::SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
 {
-    return m_impl ? m_impl->SetDataTransition(ownerId, requestId) : FeatureDataTransitionState{};
+    return m_impl ? m_impl->SetDataTransition(ownerId, requestId) : HostInternal::FeatureDataTransitionState{};
 }
-FeatureDataTransitionState HostViewRuntimeRegistry::StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
+HostInternal::FeatureDataTransitionState HostViewRuntimeRegistry::StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
 {
-    return m_impl ? m_impl->StopDataTransition(ownerId, requestId) : FeatureDataTransitionState{};
+    return m_impl ? m_impl->StopDataTransition(ownerId, requestId) : HostInternal::FeatureDataTransitionState{};
 }
 
 bool HostViewRuntimeRegistry::Impl::FeatureLeasePort::PollRenderResources()

@@ -2,16 +2,20 @@
 #pragma once
 
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include "Data/VtkDataBridge.h"
 #include "Host/TrustedDataPort.h"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // 仓内 Feature 测试使用真实 DataGraphStore 与 VTK bridge；不再仿造第二套 current/pending 状态机。
 inline DataRevisionRef GetTestDataRef(
@@ -24,7 +28,17 @@ inline DataRevisionRef GetTestDataRef(
     return { entity, generation };
 }
 
-class TestDataPort : public TrustedDataPort {
+// Opaque payload used by the test port's prepare/commit pair. The type is
+// shared across every test translation unit that includes this header.
+struct TestPreparedRoiOperation final : RoiPreparedPayload {
+    RoiOperationResult result;
+    std::string signature;
+};
+
+class TestDataPortBase
+    : public TrustedDataPort
+    , public FeatureInternal::DataLifetimePort
+    , public FeatureInternal::PreparedDataViewPort {
 public:
     RoiReadResult GetRoi(const DataGraphSnapshot& graph,
         const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef) const override
@@ -41,8 +55,6 @@ public:
     { return RoiService::GetOperation(graph,request); }
     RoiOperationResult SetRoiOperation(const RoiOperationRequest& request) override
     { return RoiService(m_store).SetOperation(request); }
-    RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate) override
-    { return RoiService(m_store).SetOperationCommit(request,std::move(candidate)); }
     DataGraphSnapshot GetDataGraph() const override
     {
         return m_store.GetDataGraph();
@@ -131,15 +143,42 @@ public:
     {
         return m_store.SetDataRelease(scopeId);
     }
+    DataReleaseResult ReleaseData(const DataEntityId& scopeId) override
+    {
+        return m_store.ReleaseData(scopeId);
+    }
+    std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
+        const DataEntityId& scopeId) const override
+    {
+        return m_store.GetLifetimeAccess(scopeId);
+    }
+    DataInternal::ReleaseOutcome Release(const DataEntityId& scopeId) override
+    {
+        return static_cast<DataInternal::ReleaseOutcome>(
+            static_cast<std::uint8_t>(m_store.ReleaseData(scopeId).outcome));
+    }
     std::unique_ptr<DataChangeBatch> StartDataChanges() override
     {
         return m_store.StartDataChanges();
     }
 
-    std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+        const DataRevisionRef& ref,
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared) override
     {
-        return m_bridge.SetPreparedDataView(ref, std::move(prepared));
+        auto view = m_bridge.SetPreparedDataView(ref, std::move(prepared));
+        if (view && GetDataEntityIdValid(ref.entityId))
+            m_preparedResources[ref.entityId].push_back(view->resourceUse);
+        return view;
+    }
+
+    bool AttachPreparedResource(const DataEntityId& outputEntity,
+        DataInternal::PreparedResource resource) override
+    {
+        if (!GetDataEntityIdValid(outputEntity) || !resource.lease
+            || resource.owner.empty()) return false;
+        m_preparedResources[outputEntity].push_back(std::move(resource));
+        return true;
     }
 
     DataEntityId CreateDataEntityId() override
@@ -158,7 +197,22 @@ public:
             ? +[](void* context, const DataCommitResult& committed) noexcept {
                 static_cast<DataCommitReceipt*>(context)->SetDataCommitted(committed);
             } : nullptr;
-        return m_store.SetDataCommit(std::move(transaction), receipt, receiveCommitted);
+        std::map<DataEntityId, DataInternal::TransactionResources> prepared;
+        std::vector<DataEntityId> outputs;
+        outputs.reserve(transaction.outputs.size());
+        for (const auto& output : transaction.outputs) {
+            outputs.push_back(output.entityId);
+            const auto found = m_preparedResources.find(output.entityId);
+            if (found == m_preparedResources.end()) continue;
+            prepared[output.entityId].preparedResources = found->second;
+        }
+        const auto result = m_store.SetDataCommit(
+            std::move(transaction), receipt, receiveCommitted, &prepared);
+        if (result.status == DataCommitStatus::Succeeded
+            || result.status == DataCommitStatus::SucceededHistorical) {
+            for (const auto& entity : outputs) m_preparedResources.erase(entity);
+        }
+        return result;
     }
 
     DataObserverId AttachDataChange(DataChangeCallback callback) override
@@ -231,7 +285,54 @@ public:
             GetSurfaceMesh(graph, meshRef) };
     }
 
-private:
+protected:
     DataGraphStore m_store;
     VtkDataBridge m_bridge;
+    std::map<DataEntityId, std::vector<DataInternal::PreparedResource>> m_preparedResources;
 };
+
+// Real data graph plus the source-only ROI prepare/commit capability. All
+// Feature-facing tests use this port; the base-only variant below covers a Host
+// that did not install the capability.
+class TestDataPort
+    : public TestDataPortBase
+    , public FeatureInternal::RoiOperationPort {
+public:
+    FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+        const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
+    {
+        FeatureInternal::RoiPrepareResult prepared;
+        try {
+            auto result=RoiService::GetOperation(graph,request);
+            prepared.error=result.error;prepared.message=result.message;
+            prepared.prepared=result;
+            if(result.error!=RoiError::None)return prepared;
+            auto payload=std::make_shared<TestPreparedRoiOperation>();
+            payload->result=std::move(result);
+            payload->signature=FeatureInternal::ComputeRoiPreparedSignature(
+                request,payload->result);
+            prepared.candidate=RoiPreparedCandidateFactory::Create(std::move(payload));
+            if(!prepared.candidate){prepared.error=RoiError::Unavailable;prepared.message="ROI candidate allocation failed.";prepared.prepared={};prepared.prepared.error=prepared.error;}
+        }
+        catch(const std::bad_alloc&){prepared.error=RoiError::TooLarge;prepared.message="ROI preparation allocation failed.";prepared.prepared={};prepared.prepared.error=prepared.error;}
+        catch(...){prepared.error=RoiError::InvalidRequest;prepared.message="ROI preparation failed.";prepared.prepared={};prepared.prepared.error=prepared.error;}
+        return prepared;
+    }
+    RoiOperationResult CommitRoiOperation(
+        const RoiOperationRequest& request,
+        const std::shared_ptr<const RoiPreparedCandidate>& candidate) override
+    {
+        RoiOperationResult result;
+        if(!candidate){result.error=RoiError::Unavailable;result.message="ROI commit requires a prepared candidate.";return result;}
+        const auto payload=std::dynamic_pointer_cast<const TestPreparedRoiOperation>(
+            RoiPreparedCandidateFactory::GetPayload(*candidate));
+        if(!payload){result.error=RoiError::Unavailable;result.message="ROI candidate does not belong to this data port.";return result;}
+        auto prepared=payload->result;
+        ApplyPreparedMetadata(prepared,request);
+        return RoiService(m_store).SetOperationCommit(request,std::move(prepared),payload->signature);
+    }
+};
+
+// Same data graph without the internal capability: the Feature must fail closed
+// with RoiError::Unavailable instead of replaying a public RoiOperationResult.
+class TestDataPortWithoutRoiOperation final : public TestDataPortBase {};

@@ -10,6 +10,9 @@
 #include <vtkPolyData.h>
 #include "SurfaceDeterminationTestSupport.h"
 
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Data/Internal/PayloadFactories.h"
+
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 
@@ -22,7 +25,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -130,12 +135,18 @@ public:
     {
         if (next) (void)SetPrimaryImage(next->image, next->validityMask);
     }
+    bool throwOnSetDataType = false;
+    bool SetDataType(DataTypeDescriptor descriptor) override
+    {
+        if (throwOnSetDataType) throw std::bad_alloc();
+        return TestDataPort::SetDataType(std::move(descriptor));
+    }
 };
 
 class HostControlStub final : public FeatureHostControl {
 public:
-    bool AttachInput(HostInputBinding binding) override {input=std::move(binding);return true;}
-    bool DetachInput(std::string_view) override {input={};inputOwner.clear();return true;}
+    bool AttachInput(HostInputBinding value) override {++attachInputCalls;if(throwOnAttachInput)throw std::runtime_error("attach input injection");if(!attachInputAccepted)return false;input=std::move(value);return true;}
+    bool DetachInput(std::string_view) override {++detachInputCalls;if(!detachInputAccepted)return false;input={};inputOwner.clear();return true;}
     bool SetInputOwner(std::string_view id,bool enabled,const std::vector<std::string>&) override {if(isInputOwnerRejected)return false;inputOwner=enabled?std::string(id):std::string{};return true;}
 
     bool SetActiveViews(
@@ -178,6 +189,8 @@ public:
         return true;
     }
 
+    std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
+
     std::vector<std::string> activeViews;
     HostInputBinding input;
     std::string inputOwner;
@@ -186,6 +199,13 @@ public:
     bool isSceneRejected = false;
     bool isInputOwnerRejected=false;
     int sceneCount = 0;
+    // A real Host assigns a non-zero attachmentId; B4 rejects zero ids.
+    std::uint64_t attachmentId = 1;
+    bool attachInputAccepted = true;
+    bool detachInputAccepted = true;
+    bool throwOnAttachInput = false;
+    int attachInputCalls = 0;
+    int detachInputCalls = 0;
 };
 
 struct TestHost final {
@@ -259,6 +279,126 @@ SurfaceDeterminationConfig GetConfig()
 
 void TestAttachAndOwnerThread(Checks& checks)
 {
+    {
+        TestHost zeroHost(BuildSphere());
+        zeroHost.host->attachmentId = 0;
+        zeroHost.host->detachInputAccepted = false;
+        auto zeroFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!zeroFeature->AttachHost(zeroHost.context), "zero attachment id is rejected");
+        checks.Get(zeroHost.host->attachInputCalls == 0 && zeroHost.host->detachInputCalls == 0,
+            "zero-id rejection has no attach or cleanup side effects");
+        checks.Get(FeatureInternal::GetOperationStateProvider(zeroFeature.get(), 1) == nullptr,
+            "zero attachment id leaves no operation-state provider");
+        checks.Get(zeroFeature->SendRequest(GetStartRequest()).status
+                == SurfaceAdmissionStatus::Unavailable,
+            "rejected zero-id attach leaves the feature unavailable");
+        zeroHost.host->attachmentId = 1;
+        zeroHost.host->detachInputAccepted = true;
+        checks.Get(zeroFeature->AttachHost(zeroHost.context),
+            "attach succeeds after zero-id rejection");
+        checks.Get(FeatureInternal::GetOperationStateProvider(zeroFeature.get(), 1) != nullptr,
+            "recovered attach registers the operation-state provider");
+        checks.Get(zeroFeature->DetachHost(), "detach after recovered attach succeeds");
+    }
+    {
+        TestHost failHost(BuildSphere());
+        failHost.host->detachInputAccepted = false;
+        auto failFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
+        const bool rejected = !failFeature->AttachHost(failHost.context);
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
+        checks.Get(rejected, "provider registration failure rejects attach");
+        checks.Get(failHost.host->attachInputCalls == 0 && failHost.host->detachInputCalls == 0,
+            "provider failure is rejected before attach or cleanup callbacks");
+        checks.Get(FeatureInternal::GetOperationStateProvider(failFeature.get(), 1) == nullptr,
+            "failed registration leaves no provider entry");
+        failHost.host->detachInputAccepted = true;
+        checks.Get(failFeature->AttachHost(failHost.context),
+            "attach succeeds after registration failure");
+        checks.Get(failFeature->DetachHost(), "detach after registration recovery succeeds");
+    }
+    {
+        TestHost inputHost(BuildSphere());
+        inputHost.host->attachInputAccepted = false;
+        inputHost.host->detachInputAccepted = false;
+        auto inputFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!inputFeature->AttachHost(inputHost.context),
+            "input binding refusal rejects attach");
+        checks.Get(inputHost.host->attachInputCalls == 1 && inputHost.host->detachInputCalls == 0,
+            "input refusal rolls back without calling host DetachInput");
+        checks.Get(FeatureInternal::GetOperationStateProvider(inputFeature.get(), 1) == nullptr,
+            "input refusal leaves no provider entry");
+        checks.Get(inputFeature->SendRequest(GetStartRequest()).status
+                == SurfaceAdmissionStatus::Unavailable,
+            "input-refused attach leaves the feature unavailable");
+        inputHost.host->attachInputAccepted = true;
+        inputHost.host->detachInputAccepted = true;
+        checks.Get(inputFeature->AttachHost(inputHost.context),
+            "attach succeeds after input refusal");
+        checks.Get(inputFeature->DetachHost(), "detach after input recovery succeeds");
+    }
+    {
+        TestHost throwingHost(BuildSphere());
+        throwingHost.host->throwOnAttachInput = true;
+        throwingHost.host->detachInputAccepted = false;
+        auto throwingFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!throwingFeature->AttachHost(throwingHost.context),
+            "throwing host AttachInput rejects attach");
+        checks.Get(throwingHost.host->attachInputCalls == 1 && throwingHost.host->detachInputCalls == 0,
+            "throwing AttachInput rolls back without DetachInput");
+        checks.Get(FeatureInternal::GetOperationStateProvider(throwingFeature.get(), 1) == nullptr,
+            "throwing AttachInput leaves no provider entry");
+        throwingHost.host->throwOnAttachInput = false;
+        throwingHost.host->detachInputAccepted = true;
+        checks.Get(throwingFeature->AttachHost(throwingHost.context),
+            "attach succeeds after AttachInput exception");
+        checks.Get(throwingFeature->DetachHost(),
+            "detach after AttachInput exception recovery succeeds");
+    }
+    {
+        TestHost allocationHost(BuildSphere());
+        allocationHost.data->throwOnSetDataType = true;
+        auto allocationFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!allocationFeature->AttachHost(allocationHost.context),
+            "allocation failure after reservations rejects attach");
+        checks.Get(FeatureInternal::GetOperationStateProvider(allocationFeature.get(), 1) == nullptr,
+            "post-reservation allocation failure revokes the provider");
+        checks.Get(allocationHost.host->attachInputCalls == 0
+                && allocationHost.host->detachInputCalls == 0,
+            "post-reservation failure calls no input or cleanup callback");
+        allocationHost.data->throwOnSetDataType = false;
+        checks.Get(allocationFeature->AttachHost(allocationHost.context),
+            "attach succeeds after post-reservation allocation recovery");
+        checks.Get(allocationFeature->DetachHost(),
+            "detach after allocation recovery succeeds");
+    }
+    {
+        const auto providerEntries = FeatureInternal::Detail::OperationRegistryEntryCountForTest();
+        TestHost failedHost(BuildSphere());
+        failedHost.host->attachmentId = 0;
+        auto failedFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(!failedFeature->AttachHost(failedHost.context),
+            "registry fixture rejects zero id");
+        failedFeature.reset();
+        checks.Get(FeatureInternal::Detail::OperationRegistryEntryCountForTest() == providerEntries,
+            "failed attach and destruction leave no provider entry");
+    }
+    {
+        TestHost validHost(BuildSphere());
+        auto validFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+        checks.Get(validFeature->AttachHost(validHost.context), "valid attachment fixture attaches");
+        const auto provider = FeatureInternal::GetOperationStateProvider(validFeature.get(), 1);
+        checks.Get(provider != nullptr, "valid attachment registers its provider");
+        validHost.host->attachmentId = 2;
+        checks.Get(!validFeature->AttachHost(validHost.context),
+            "second attach with another id is rejected");
+        checks.Get(FeatureInternal::GetOperationStateProvider(validFeature.get(), 1) == provider,
+            "rejected second attach preserves the valid provider");
+        checks.Get(FeatureInternal::GetOperationStateProvider(validFeature.get(), 2) == nullptr,
+            "rejected second attach leaves no provider for the new id");
+        checks.Get(validFeature->DetachHost(),
+            "valid attachment detaches after rejected second attach");
+    }
     TestHost testHost(BuildSphere());
     auto feature = std::make_shared<SurfaceDeterminationHostFeature>(
         GetConfig());
@@ -303,11 +443,11 @@ void TestSuccessVisibilityAndClear(Checks& checks)
         "start completes on owner tick");
     const auto state = feature->GetState();
     const auto snapshot = feature->GetSurfaceSnapshot();
-    const auto operations = feature->GetOperationStates();
-    const auto repeated = feature->GetOperationStates();
+    const auto operations = FeatureInternal::GetOperationStates(feature.get());
+    const auto repeated = FeatureInternal::GetOperationStates(feature.get());
     checks.Get(operations.size() == 1 && repeated.size() == 1
         && operations.front().operation.requestId == admission.requestId
-        && operations.front().status == FeatureRunStatus::Succeeded
+        && operations.front().status == HostInternal::FeatureRunStatus::Succeeded
         && operations.front().stateRevision == repeated.front().stateRevision
         && operations.front().inputs.size() == 1 && operations.front().outputs.size() == 2
         && testHost.host->lastDelta.hasDisplayUpdate && testHost.host->lastDelta.displays.size() == 1
@@ -944,7 +1084,7 @@ void TestBindingProjection(Checks& checks)
             && testHost.data->GetDataGraph().commitId == commitId,
         "owner projection follows A without publishing a new version");
     const auto historicalDisplays = testHost.host->lastDelta.displays;
-    const auto operations = feature.GetOperationStates();
+    const auto operations = FeatureInternal::GetOperationStates(&feature);
     const auto activation = std::find_if(operations.begin(), operations.end(), [&](const auto& operation) {
         return !historicalDisplays.empty() && operation.operation == historicalDisplays.front().operation;
     });
@@ -1740,7 +1880,8 @@ void TestCoordinateFramePropagation(Checks& checks)
     auto geometry=image->GetGeometry(); geometry.coordinateFrame="LPS";
     const auto entity=host.data->CreateDataEntityId(); const DataRevisionRef ref{entity,1};
     DataTransaction transaction;
-    transaction.outputs.push_back({entity,0,DataTypes::imageGrid3D,{},image->CreateGeometrySnapshot(geometry),{}});
+    transaction.outputs.push_back({entity,0,DataTypes::imageGrid3D,{},
+        DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*image,geometry),{}});
     checks.Get(host.data->SetDataCommit(std::move(transaction)).status==DataCommitStatus::Succeeded,"explicit LPS source is registered");
     auto request=GetStartRequest();request.start->sourceVolume=ref;request.start->targetViews={};
     std::optional<SurfaceDeterminationResult> result;

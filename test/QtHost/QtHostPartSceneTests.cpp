@@ -5,7 +5,18 @@
 #include "Host/PartSegmentationHostFeature.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
+
 #include "App/Services/FeatureViewService.h"
+
+
+namespace {
+std::optional<HostInternal::StateSnapshot> GetInternalSnapshot(VtkAppHostSession& session)
+{
+    auto* access = HostInternal::GetHostSessionAccess(session);
+    return access ? access->GetInternalSnapshot() : std::nullopt;
+}
+}
 
 #include <vtkCommand.h>
 #include <vtkRenderWindow.h>
@@ -378,13 +389,13 @@ int GetPartSceneFailCount()
         return failureCount;
     }
 
-    const auto joined = session.GetStateSnapshot();
+    const auto joined = GetInternalSnapshot(session);
     bool hasWrongThreadSnapshot = true;
     std::thread reader([&] { hasWrongThreadSnapshot = session.GetStateSnapshot().has_value(); });
     reader.join();
     failureCount += GetCaseResult(joined && !hasWrongThreadSnapshot
         && joined->sessionGeneration != 0 && joined->operations.size() == 1
-        && joined->operations.front().status == FeatureRunStatus::Succeeded
+        && joined->operations.front().status == HostInternal::FeatureRunStatus::Succeeded
         && joined->operations.front().outputs.size() == 3
         && primaryScene->displays.size() == 1
         && primaryScene->displays.front().operation == joined->operations.front().operation,
@@ -517,17 +528,17 @@ int GetPartSceneFailCount()
     const auto replacementAdmission = feature->SendRequest(replacementRequest,
         [replacement](PartSegmentationResult value) { *replacement = std::move(value); });
     const auto oldScene = session.GetSceneViewState({ primaryViewId, false, HostRenderViewRole::Primary3D });
-    std::optional<HostStateSnapshot> ready;
+    std::optional<HostInternal::StateSnapshot> ready;
     for (int poll = 0; poll < 5000; ++poll) {
-        ready = session.GetStateSnapshot();
+        ready = GetInternalSnapshot(session);
         if (ready && std::any_of(ready->operations.begin(), ready->operations.end(),
             [&](const auto& value) { return value.operation.requestId == replacementAdmission.requestId
-                && value.status == FeatureRunStatus::Ready; })) break;
+                && value.status == HostInternal::FeatureRunStatus::Ready; })) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    const auto sameReady = session.GetStateSnapshot();
+    const auto sameReady = GetInternalSnapshot(session);
     failureCount += GetCaseResult(ready && sameReady && ready->operations.size() == 2
-        && ready->operations.front().status == FeatureRunStatus::Ready
+        && ready->operations.front().status == HostInternal::FeatureRunStatus::Ready
         && ready->operations.front().outputs.empty()
         && ready->operations.front().stateRevision == sameReady->operations.front().stateRevision
         && oldScene && ready->scenes.front().sceneEpoch == oldScene->sceneEpoch
@@ -596,12 +607,12 @@ int GetPartSceneFailCount()
         const bool previewReady = previewAdmission.status == PartAdmissionStatus::Accepted
             && PumpUntil(*primary, *timer, [&] { return previewResult.has_value(); });
         const auto preview = feature->GetEditPreview();
-        const auto previewState = session.GetStateSnapshot();
+        const auto previewState = GetInternalSnapshot(session);
         const auto previewScene = session.GetSceneViewState({primaryViewId});
         const bool operationReady = previewState && std::any_of(previewState->operations.begin(),
             previewState->operations.end(), [&](const auto& value) {
                 return value.operation.requestId == previewAdmission.requestId
-                    && value.status == FeatureRunStatus::Ready && value.outputs.empty();
+                    && value.status == HostInternal::FeatureRunStatus::Ready && value.outputs.empty();
             });
         failureCount += GetCaseResult(previewReady && preview
             && previewResult->status == PartResultStatus::PreviewReady && operationReady
@@ -616,13 +627,13 @@ int GetPartSceneFailCount()
         (void)SendTimer(timer->interactor);
         const auto afterEdit = feature->GetState();
         const auto afterScene = session.GetSceneViewState({primaryViewId});
-        const auto afterState = session.GetStateSnapshot();
+        const auto afterState = GetInternalSnapshot(session);
         const auto afterParts = feature->GetPartSetSnapshot();
         const bool operationJoined = afterState && afterScene && afterScene->displays.size() == 1
             && std::any_of(afterState->operations.begin(), afterState->operations.end(), [&](const auto& value) {
                 return value.operation.requestId == commitAdmission.requestId
                     && value.operation == afterScene->displays.front().operation
-                    && value.status == FeatureRunStatus::Succeeded
+                    && value.status == HostInternal::FeatureRunStatus::Succeeded
                     && std::find(value.outputs.begin(), value.outputs.end(), afterEdit.labelMap) != value.outputs.end()
                     && std::find(value.outputs.begin(), value.outputs.end(), afterEdit.resultSet) != value.outputs.end();
             });

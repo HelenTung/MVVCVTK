@@ -11,6 +11,7 @@
 #include <vtkRenderWindow.h>
 #include "Data/DataManager.h"
 #include "Data/VtkDataBridge.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <vtkImageData.h>
 #include <iostream>
@@ -134,7 +135,7 @@ bool GetRealMeshTransitions()
     auto data=std::make_shared<RawVolumeDataManager>();auto image=BuildInput(data);if(!image)return false;
     auto plane=vtkSmartPointer<vtkPlaneSource>::New();plane->SetOrigin(-1,-1,-1);plane->SetPoint1(1,-1,0);plane->SetPoint2(-1,1,1);plane->Update();
     const auto entity=data->CreateDataEntityId();const DataRevisionRef meshRef{entity,1};
-    DataTransaction create;create.outputs.push_back({entity,0,DataTypes::surfaceMesh,{},VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()),{}});
+    DataTransaction create;create.outputs.push_back({entity,0,DataTypes::surfaceMesh,{},DataInternal::VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()),{}});
     if(data->SetDataCommit(std::move(create)).status!=DataCommitStatus::Succeeded)return false;
     auto events=std::make_shared<SharedStateBroadcaster>();auto state=std::make_shared<SharedInteractionState>(events);
     std::vector<AppFactoryResult> views;std::vector<vtkSmartPointer<vtkRenderWindow>> windows;
@@ -198,15 +199,17 @@ bool GetRealMeshTransitions()
 }
 
 // Generic Host test double: the product layer never includes a Crop type.
-class PickEffect final : public RenderEffect {
+class PickEffect final : public RenderEffect,
+    public RenderInternal::EffectInternal {
 public:
-    class Binding final : public RenderEffectBinding {
+    class Binding final : public RenderEffectBinding,
+        public RenderInternal::EffectStateProvider {
     public:
         RenderInputStamp input;RenderBindingUse use;
         explicit Binding(RenderInputStamp stamp,RenderBindingUse role):input(stamp),use(role){}
         RenderInputStamp GetInputStamp() const override {return input;}
         RenderBindingUse GetBindingUse() const override {return use;}
-        RenderEffectState GetEffectState() const override {return {};}
+        RenderInternal::EffectState GetEffectStateInternal() const override {return {};}
         bool SetBindingUse(RenderBindingUse role) override {use=role;return true;}
         bool SetEffectCommit(std::uint64_t) override {return true;}
         bool ClearEffectStage(std::uint64_t) override {return true;}
@@ -220,6 +223,11 @@ public:
     bool GetPointVisible(RenderInputStamp,const std::array<double,3>&) const override {return visible;}
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(const RenderEffectTarget& target,RenderBindingUse use) override {
         return fail?nullptr:std::make_shared<Binding>(target.inputStamp,use);
+    }
+    std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(
+        const RenderEffectTarget& target, RenderBindingUse use,
+        std::shared_ptr<RenderInternal::FrameCompletionPort>) override {
+        return BuildEffectBinding(target, use);
     }
 };
 

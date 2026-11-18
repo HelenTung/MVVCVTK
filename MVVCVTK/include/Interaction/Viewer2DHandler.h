@@ -21,7 +21,11 @@ public:
     ~Viewer2DHandler() override;
 
     bool GetIsCaptureActive() const noexcept override { return m_isDragCrosshair; }
-    InteractionResult Send(const InteractionEvent& eve) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionInternal::RouterEvent& eve) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& eve)
+    {
+        return Send(InteractionInternal::RouterEvent{eve, std::nullopt});
+    }
 
 private:
     // 非拥有观察指针；StdViewContext 持有 ports 与 VTK 对象，Router 重建会先销毁本 Handler。

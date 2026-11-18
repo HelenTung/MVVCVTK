@@ -82,24 +82,18 @@ struct BindingPatch final {
     }
 };
 
-enum class InputBindingStatus : std::uint8_t {
-    Applied,
-    Invalid,
-    Conflict,
-    Unsupported,
-    Busy,
-    Failed
-};
-
-struct BindingDiagnostic final {
-    std::string bindingKey;
-    std::string conflictingKey;
-    std::string viewId;
-    InputBindingStatus status = InputBindingStatus::Invalid;
-};
 struct BindingUpdateResult final {
-    InputBindingStatus status = InputBindingStatus::Failed;
-    std::vector<BindingDiagnostic> diagnostics;
+    bool isSucceeded = false;
+    std::string message;
+
+    bool GetIsSucceeded() const noexcept
+    {
+        return isSucceeded;
+    }
+    std::string GetMessage() const
+    {
+        return message;
+    }
 };
 struct EffectiveBinding final {
     std::string bindingKey;
@@ -111,7 +105,6 @@ struct EffectiveBinding final {
     bool isAvailable = false;
     bool hasConflict = false;
     std::string viewId;
-    InputBindingStatus status=InputBindingStatus::Applied;
 };
 
 class IInputBindings {

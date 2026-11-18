@@ -6,6 +6,7 @@
 #include "SurfaceGenerationStore.h"
 #include "../../MVVCVTK/features/common/FeatureInputReads.h"
 #include "Host/Internal/HostFrameRuntime.h"
+#include "Host/Internal/FeatureViewLease.h"
 #include "Interaction/AbstractViewContext.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
@@ -282,7 +283,7 @@ struct Fixture final {
     std::shared_ptr<HostControl> host = std::make_shared<HostControl>();
     std::shared_ptr<ViewDirectory> views = std::make_shared<ViewDirectory>();
     std::vector<HostRenderViewRuntime> participants{1};
-    std::shared_ptr<FeatureViewLease> lease = std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> lease = std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
     HostFrameRuntime runtime{participants, lease, [this](const HostRenderViewRuntime&) {
         return host->activeViews.empty() ? std::vector<std::string>{} : std::vector<std::string>{std::string(surfaceFeatureId)};
     }};

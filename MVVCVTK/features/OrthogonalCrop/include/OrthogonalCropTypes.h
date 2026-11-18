@@ -273,16 +273,6 @@ struct CropPreviewPrecision final {
     std::size_t keptCount=0,removedCount=0,boundaryBandCount=0,precisionNotMetCount=0;
 };
 
-struct CropViewPreviewState final {
-    std::string viewId;
-    CropNodeId requestedHead=0;
-    CropNodeId appliedHead=0;
-    CropNodeId renderedHead=0;
-    RenderEffectState effect;
-    CropCoordinatePrecision precision;
-    bool isRenderPending=false;
-};
-
 struct CropHistorySnapshot final {
     CropDocumentId documentId = 0;
     CropNodeId rootNodeId = 0;

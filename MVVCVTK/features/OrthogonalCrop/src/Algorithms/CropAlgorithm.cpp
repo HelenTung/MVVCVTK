@@ -3,6 +3,7 @@
 #include "Algorithms/CropMeshAlgorithm.h"
 
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 
 #include <vtkClipPolyData.h>
 #include <vtkCleanPolyData.h>
@@ -1621,7 +1622,7 @@ CropMaterializationCandidate CropAlgorithm::GetResult(
     result.isSucceeded = true;
     result.imageData = std::move(outputImage);
     if (sourcePayload) {
-        auto output = sourcePayload->CreateMaskSnapshot(std::move(maskValues));
+        auto output = DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*sourcePayload, std::move(maskValues));
         if (!output || !output->GetValid())
             return BuildResultFailure(params, CropFailure::BadInput, "Crop formal image payload is invalid.");
         result.outputPayload = std::move(output);
@@ -1713,7 +1714,7 @@ CropMaterializationCandidate CropAlgorithm::GetRoiResult(
             }
             if (!selected) { result.failureReason=CropFailure::EmptyResult; return result; }
             if (cancelled()) return result;
-            result.outputPayload=image->CreateMaskSnapshot(std::move(values));
+            result.outputPayload=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*image, std::move(values));
         } else if (input.mesh && input.mesh->mesh) {
             const auto* mesh=dynamic_cast<const SurfaceMeshPayload*>(input.data->payload.get());
             if(!mesh || !mesh->GetValid())return result;
@@ -1752,10 +1753,10 @@ CropMaterializationCandidate CropAlgorithm::GetRoiResult(
             attributes.erase(std::remove_if(attributes.begin(),attributes.end(),[](const auto& a){return a.name=="roi.barycentric";}),attributes.end());cellAttributes.erase(std::remove_if(cellAttributes.begin(),cellAttributes.end(),[](const auto& a){return a.name=="roi.parent-triangle";}),cellAttributes.end());
             attributes.push_back(std::move(barycentric));cellAttributes.push_back(std::move(parents));
             result.outputPayload=MeshPayloadBuilder::Build(vertices.Finish(),topology.Finish(),FinishMeshFields(std::move(attributes)),mesh->GetCoordinateFrame(),FinishMeshFields(std::move(cellAttributes)),getStopRequested);
-            result.preparedView=VtkPreparedDataView::BuildDataView(result.outputPayload);
+            result.preparedView=DataInternal::VtkPreparedDataView::BuildDataView(result.outputPayload);
         } else return result;
         result.recipePayload=std::make_shared<const RoiGeometryPayload>(result.roi->GetDefinition());
-        if (!result.preparedView) result.preparedView=VtkPreparedDataView::BuildDataView(result.outputPayload,input.image);
+        if (!result.preparedView) result.preparedView=DataInternal::VtkPreparedDataView::BuildDataView(result.outputPayload,input.image);
         if (!result.outputPayload || !result.preparedView) return result;
         if (result.preparedView->image) {
             result.imageData=result.preparedView->image->image; result.maskImage=result.preparedView->image->validityMask;

@@ -2,11 +2,13 @@
 #include <thread>
 #include "DataManager.h"
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLoadState.h"
 #include "Data/Internal/DataResourceUse.h"
 #include "Data/Internal/ReadBudget.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "Data/VtkDataBridge.h"
 #include "Platform/Path.h"
 #include "Data/Internal/AtomicFileOutput.h"
@@ -35,11 +37,13 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 #include <vtkTransform.h>
 #include <vtkImageReslice.h>
 #include <vtkImageChangeInformation.h>
@@ -694,9 +698,14 @@ public:
 
     std::shared_ptr<DataGraphStore> m_graph;
     std::shared_ptr<VtkDataBridge> m_vtk;
+    // B4 (D-03b): owner-thread pending prepared resources keyed by output
+    // entity; consumed by the next successful commit of that entity.
+    std::map<DataEntityId, std::vector<DataInternal::PreparedResource>> preparedResources;
     mutable std::mutex m_loadMutex;
     DataLoadStageSnapshot m_loadStage;
-    DataLoadState m_loadState;
+    // B3 (D-11): internal six-value state; the public DataLoadState below is a
+    // deprecated Phase 1 projection.
+    DataInternal::LoadState m_loadState;
 
     bool SetRasScalars(
         const float* src,
@@ -949,9 +958,78 @@ RoiOperationResult BaseDataManager::SetRoiOperation(const RoiOperationRequest& r
 {
     return RoiService(*m_impl->m_graph).SetOperation(request);
 }
-RoiOperationResult BaseDataManager::SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate)
+
+namespace {
+// Opaque payload of one prepared ROI operation. The type stays private to this
+// translation unit; the candidate factory only transports it as
+// shared_ptr<const void>. Commit copies it so a candidate is not one-shot.
+struct PreparedRoiOperation final : RoiPreparedPayload {
+    RoiOperationResult result;
+    std::string signature;
+};
+} // namespace
+
+FeatureInternal::RoiPrepareResult BaseDataManager::PrepareRoiOperation(
+    const DataGraphSnapshot& graph, const RoiOperationRequest& request) const
 {
-    return RoiService(*m_impl->m_graph).SetOperationCommit(request,std::move(candidate));
+    FeatureInternal::RoiPrepareResult prepared;
+    try {
+        auto result = RoiService::GetOperation(graph, request);
+        prepared.error = result.error;
+        prepared.message = result.message;
+        prepared.prepared = result; // Phase 1 projection for the caller's UI state
+        if (result.error != RoiError::None) return prepared;
+        auto payload = std::make_shared<PreparedRoiOperation>();
+        payload->result = std::move(result);
+        payload->signature = FeatureInternal::ComputeRoiPreparedSignature(
+            request, payload->result);
+        prepared.candidate =
+            RoiPreparedCandidateFactory::Create(std::move(payload));
+        if (!prepared.candidate) {
+            prepared.error = RoiError::Unavailable;
+            prepared.message = "ROI candidate allocation failed.";
+            prepared.prepared = {};
+            prepared.prepared.error = prepared.error;
+        }
+    }
+    catch (const std::bad_alloc&) {
+        prepared.error = RoiError::TooLarge;
+        prepared.message = "ROI preparation allocation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    catch (...) {
+        prepared.error = RoiError::InvalidRequest;
+        prepared.message = "ROI preparation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    return prepared;
+}
+
+RoiOperationResult BaseDataManager::CommitRoiOperation(
+    const RoiOperationRequest& request,
+    const std::shared_ptr<const RoiPreparedCandidate>& candidate)
+{
+    RoiOperationResult result;
+    if (!candidate) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI commit requires a prepared candidate.";
+        return result;
+    }
+    const auto payload = std::dynamic_pointer_cast<const PreparedRoiOperation>(
+        RoiPreparedCandidateFactory::GetPayload(*candidate));
+    if (!payload) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI candidate does not belong to this data layer.";
+        return result;
+    }
+    // The mandatory private signature is verified by the Service inside its
+    // existing controlled error conversion; no duplicate outer hash.
+    auto prepared = payload->result;
+    ApplyPreparedMetadata(prepared, request);
+    return RoiService(*m_impl->m_graph).SetOperationCommit(
+        request, std::move(prepared), payload->signature);
 }
 
 
@@ -1047,6 +1125,17 @@ DataLifetimeState BaseDataManager::SetDataRelease(const DataEntityId& scopeId)
     return m_impl->m_graph->SetDataRelease(scopeId);
 }
 
+DataReleaseResult BaseDataManager::ReleaseData(const DataEntityId& scopeId)
+{
+    return m_impl->m_graph->ReleaseData(scopeId);
+}
+
+std::weak_ptr<DataLifetimeAccess> BaseDataManager::GetLifetimeAccess(
+    const DataEntityId& scopeId) const
+{
+    return m_impl->m_graph->GetLifetimeAccess(scopeId);
+}
+
 std::unique_ptr<DataChangeBatch> BaseDataManager::StartDataChanges()
 {
     return m_impl->m_graph->StartDataChanges();
@@ -1062,10 +1151,24 @@ bool BaseDataManager::SetDataType(DataTypeDescriptor descriptor)
     return m_impl->m_graph->SetDataType(std::move(descriptor));
 }
 
-std::shared_ptr<const VtkPreparedDataView> BaseDataManager::SetPreparedDataView(
-    const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared)
+std::shared_ptr<const DataInternal::VtkPreparedDataView> BaseDataManager::SetPreparedDataView(
+    const DataRevisionRef& ref,
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared)
 {
-    return m_impl->m_vtk->SetPreparedDataView(ref, std::move(prepared));
+    auto view = m_impl->m_vtk->SetPreparedDataView(ref, std::move(prepared));
+    if (view && GetDataEntityIdValid(ref.entityId))
+        m_impl->preparedResources[ref.entityId].push_back(view->resourceUse);
+    return view;
+}
+
+bool BaseDataManager::AttachPreparedResource(const DataEntityId& outputEntity,
+    DataInternal::PreparedResource resource)
+{
+    if (!GetDataEntityIdValid(outputEntity) || !resource.lease || resource.owner.empty()
+        || (resource.kind != DataResourceKind::Reader
+            && resource.kind != DataResourceKind::RenderObject)) return false;
+    m_impl->preparedResources[outputEntity].push_back(std::move(resource));
+    return true;
 }
 
 DataCommitResult BaseDataManager::SetDataCommit(DataTransaction transaction, DataCommitReceipt* receipt)
@@ -1074,7 +1177,22 @@ DataCommitResult BaseDataManager::SetDataCommit(DataTransaction transaction, Dat
         ? +[](void* context, const DataCommitResult& committed) noexcept {
             static_cast<DataCommitReceipt*>(context)->SetDataCommitted(committed);
         } : nullptr;
-    return m_impl->m_graph->SetDataCommit(std::move(transaction), receipt, receiveCommitted);
+    std::map<DataEntityId, DataInternal::TransactionResources> prepared;
+    std::vector<DataEntityId> outputs;
+    outputs.reserve(transaction.outputs.size());
+    for (const auto& output : transaction.outputs) {
+        outputs.push_back(output.entityId);
+        const auto found = m_impl->preparedResources.find(output.entityId);
+        if (found == m_impl->preparedResources.end()) continue;
+        prepared[output.entityId].preparedResources = found->second;
+    }
+    const auto result = m_impl->m_graph->SetDataCommit(
+        std::move(transaction), receipt, receiveCommitted, &prepared);
+    if (result.status == DataCommitStatus::Succeeded
+        || result.status == DataCommitStatus::SucceededHistorical) {
+        for (const auto& entity : outputs) m_impl->preparedResources.erase(entity);
+    }
+    return result;
 }
 
 DataObserverId BaseDataManager::AttachDataChange(
@@ -1161,7 +1279,7 @@ bool BaseDataManager::SetSpacing(const std::array<double, 3>& spacing)
 
     auto geometry = payload->GetGeometry();
     geometry.spacing = spacing;
-    auto nextPayload = payload->CreateGeometrySnapshot(std::move(geometry));
+    auto nextPayload = DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*payload, std::move(geometry));
     if (!nextPayload || !nextPayload->GetValid()) return false;
     const DataRevisionRef nextRef{
         current->data->self.entityId,
@@ -1382,8 +1500,16 @@ DataLoadStageSnapshot BaseDataManager::GetLoadStage() const
 
 DataLoadState BaseDataManager::GetLoadState() const
 {
+    // Phase 1 (B3) deprecated projection of DataInternal::LoadState.
+    DataInternal::LoadState internal;
+    { std::lock_guard<std::mutex> lock(m_impl->m_loadMutex); internal = m_impl->m_loadState; }
     DataLoadState state;
-    { std::lock_guard<std::mutex> lock(m_impl->m_loadMutex); state = m_impl->m_loadState; }
+    state.acceptedRevision = internal.acceptedRevision;
+    state.requestedRevision = internal.requestedRevision;
+    state.status = static_cast<DataLoadStatus>(
+        static_cast<std::uint8_t>(internal.status));
+    state.activeRevision = internal.activeRevision;
+    state.activeBindingRevision = internal.activeBindingRevision;
     const auto primary = GetDataBinding(GetDataGraph(), primaryVolumeBinding);
     if (primary) { state.activeBindingRevision = primary->revision; state.activeRevision = primary->target.value_or(DataRevisionRef{}); }
     return state;
@@ -1392,7 +1518,8 @@ void BaseDataManager::SetLoadStatus(const DataRevisionRef& ref, DataLoadStatus s
 {
     std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
     if (m_impl->m_loadState.requestedRevision == ref) {
-        m_impl->m_loadState.status = status;
+        m_impl->m_loadState.status = static_cast<DataInternal::LoadStatus>(
+            static_cast<std::uint8_t>(status));
     }
 }
 bool BaseDataManager::SetLoadActivation(const DataRevisionRef& ref, DataBindingRevision expectedRevision)
@@ -1413,7 +1540,7 @@ bool BaseDataManager::SetLoadActivation(const DataRevisionRef& ref, DataBindingR
     std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
     m_impl->m_loadStage = std::move(stage);
     m_impl->m_loadState.requestedRevision = ref;
-    m_impl->m_loadState.status = DataLoadStatus::Preparing;
+    m_impl->m_loadState.status = DataInternal::LoadStatus::Preparing;
     return true;
 }
 
@@ -1448,7 +1575,8 @@ bool BaseDataManager::SetLoadAccepted(const DataLoadStageSnapshot& stage)
     if (isAccepted) {
         std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
         if (m_impl->m_loadStage == stage) {
-            m_impl->m_loadState = {stage->outputRef, stage->outputRef, DataLoadStatus::Accepted};
+            m_impl->m_loadState = {stage->outputRef, stage->outputRef,
+                DataInternal::LoadStatus::Accepted};
         }
     }
     return isAccepted;
@@ -1527,7 +1655,7 @@ void BaseDataManager::ClearRetiredLoad(const DataEntityId& entity)
     if (m_impl->m_loadState.acceptedRevision.entityId == entity) m_impl->m_loadState.acceptedRevision = {};
     if (m_impl->m_loadState.requestedRevision.entityId == entity) {
         m_impl->m_loadState.requestedRevision = {};
-        m_impl->m_loadState.status = DataLoadStatus::None;
+        m_impl->m_loadState.status = DataInternal::LoadStatus::None;
     }
 }
 

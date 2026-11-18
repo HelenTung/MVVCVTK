@@ -3,6 +3,8 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
 #include "Host/HostFrameCoordinator.h"
+#include "Host/Internal/FeatureDataTransition.h"
+#include "Host/Internal/HostFrameTracking.h"
 #include "Host/Types/HostSessionTypes.h"
 #include "Interaction/NavigationBindings.h"
 
@@ -15,6 +17,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace HostInternal { class FeatureViewLease; }
 
 class AbstractViewContext;
 class AppTaskExecutor;
@@ -105,6 +109,10 @@ public:
         const HostViewTarget& target);
     // 按 topology 顺序返回全部 View；不可用项不读取 App 或 VTK 状态。
     std::vector<HostSceneViewState> GetSceneViewStates() const;
+    // Source-only B3 (D-01) frame identity for exact view; the public scene
+    // snapshot stays as the deprecated Phase 1 projection.
+    std::optional<HostInternal::FrameTracking> GetFrameTracking(
+        const std::string& viewId) const;
     std::weak_ptr<IHostViewDirectory> GetViewDirectory() const;
     std::vector<HostFeatureView> GetFeatureViews(
         const HostViewTargets& targets) const;
@@ -114,10 +122,15 @@ public:
         const std::string& viewId) const;
     std::optional<HostInputView> GetInputView(
         const HostViewTarget& target) const;
-    FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId,
-        FeatureDataTransitionRequest request);
-    FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
-    FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    // Source-only D-14 lease for one exact view. Empty for an unknown view,
+    // an inactive lease or a non-owner caller; the caller still checks
+    // GetIsActive/GetIsOwnerThread on the returned lease.
+    std::weak_ptr<const HostInternal::FeatureViewLease> GetViewLease(
+        const std::string& viewId) const;
+    HostInternal::FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId,
+        HostInternal::FeatureDataTransitionRequest request);
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
     // 非空 ids 绑定 Feature 的精确活动视图，空 ids 解除绑定。
     bool SetFeatureViews(
         const std::string& featureId,
@@ -151,6 +164,8 @@ public:
     HostRenderResult SendFrameRender(const HostRenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
+    // Source-only last-frame duration for the internal result projection.
+    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const;
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;

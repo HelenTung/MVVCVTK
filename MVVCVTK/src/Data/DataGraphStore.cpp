@@ -1,6 +1,7 @@
 #include "Data/DataGraphStore.h"
 
 #include "Data/DataPayloads.h"
+#include "Data/Internal/DataTransactionResources.h"
 #include "Geometry/RoiEvaluator.h"
 
 #include <algorithm>
@@ -575,6 +576,73 @@ DataLifetimeState DataGraphStore::SetDataRelease(const DataEntityId& scopeId)
     return result;
 }
 
+std::weak_ptr<DataLifetimeAccess> DataGraphStore::GetLifetimeAccess(
+    const DataEntityId& scopeId) const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);
+    const auto found = m_impl->m_state->lifetimes.find(scopeId);
+    return found == m_impl->m_state->lifetimes.end()
+        ? std::weak_ptr<DataLifetimeAccess>{}
+        : std::weak_ptr<DataLifetimeAccess>{found->second};
+}
+
+DataReleaseResult DataGraphStore::ReleaseData(const DataEntityId& scopeId)
+{
+    DataReleaseResult result;
+    try {
+        DataLifetimeState state;
+        {
+            const std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);
+            const auto found = m_impl->m_state->lifetimes.find(scopeId);
+            if (found == m_impl->m_state->lifetimes.end()) {
+                result.outcome = DataReleaseOutcome::NotFound;
+                result.message = "Data lifetime scope does not exist.";
+                return result;
+            }
+        }
+        state = GetDataLifetime(scopeId);
+        if (state.status == DataLifetimeStatus::Released) {
+            result.outcome = DataReleaseOutcome::Released;
+            return result;
+        }
+        if (state.status == DataLifetimeStatus::Unknown) {
+            result.outcome = DataReleaseOutcome::NotFound;
+            result.message = "Data lifetime scope was not resolved.";
+            return result;
+        }
+        // Published scopes need the normal retirement transaction before the
+        // release transition; the store accepts release only from Releasing.
+        if (state.status == DataLifetimeStatus::Published) {
+            DataTransaction retirement;
+            retirement.retireScopes.push_back(
+                DataLifetimeRetirement{ scopeId, DataLifetimeStatus::Published, state.ownedRevisions });
+            const auto committed = SetDataCommit(std::move(retirement));
+            if (committed.status != DataCommitStatus::Succeeded) {
+                result.outcome = DataReleaseOutcome::Rejected;
+                result.message = "Data scope retirement was rejected.";
+                return result;
+            }
+            state = GetDataLifetime(scopeId);
+        }
+        if (state.status == DataLifetimeStatus::Releasing && !state.blockers.empty()) {
+            result.outcome = DataReleaseOutcome::StillInUse;
+            result.message = "Data scope still has live blockers.";
+            return result;
+        }
+        const auto released = SetDataRelease(scopeId);
+        result.outcome = released.status == DataLifetimeStatus::Released
+            ? DataReleaseOutcome::Released : DataReleaseOutcome::StillInUse;
+        if (result.outcome != DataReleaseOutcome::Released)
+            result.message = "Data scope was not released.";
+        return result;
+    }
+    catch (...) {
+        result.outcome = DataReleaseOutcome::Rejected;
+        result.message = "Data release failed.";
+        return result;
+    }
+}
+
 DataGraphSnapshot DataGraphStore::GetDataGraph() const
 {
     std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);
@@ -663,7 +731,8 @@ bool DataGraphStore::SetDataType(DataTypeDescriptor descriptor)
 
 DataCommitResult DataGraphStore::SetDataCommit(
     DataTransaction transaction, void* receiptContext,
-    void (*receiveCommitted)(void*, const DataCommitResult&) noexcept)
+    void (*receiveCommitted)(void*, const DataCommitResult&) noexcept,
+    const std::map<DataEntityId, DataInternal::TransactionResources>* preparedResources)
 {
     if (transaction.outputs.empty() && transaction.bindings.empty()
         && transaction.retireScopes.empty()) {
@@ -681,7 +750,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
         std::optional<DataProvenance> provenance;
         std::optional<DataEntityId> lifetimeScope;
         std::vector<std::shared_ptr<const void>> resources;
-        std::vector<DataPreparedResource> preparedResources;
+        DataInternal::TransactionResources preparedResources;
         DataLifetimePolicy lifetimePolicy = DataLifetimePolicy::OwnerRetirement;
     };
 
@@ -733,10 +802,17 @@ DataCommitResult DataGraphStore::SetDataCommit(
             if (output.lifetimeScope && !GetDataEntityIdValid(*output.lifetimeScope)) {
                 return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid lifetime scope.");
             }
-            for (const auto& resource : output.preparedResources) {
-                if (!resource.lease || resource.owner.empty()
-                    || (resource.kind != DataResourceKind::Reader && resource.kind != DataResourceKind::RenderObject))
-                    return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid prepared resource.");
+            DataInternal::TransactionResources prepared;
+            if (preparedResources) {
+                const auto found = preparedResources->find(output.entityId);
+                if (found != preparedResources->end()) {
+                    for (const auto& resource : found->second.preparedResources) {
+                        if (!resource.lease || resource.owner.empty()
+                            || (resource.kind != DataResourceKind::Reader && resource.kind != DataResourceKind::RenderObject))
+                            return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid prepared resource.");
+                        prepared.preparedResources.push_back(resource);
+                    }
+                }
             }
             drafts.push_back(FrozenDraft{
                 output.entityId,
@@ -746,7 +822,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
                 std::move(payload),
                 std::move(output.provenance),
                 output.lifetimeScope,
-                std::move(resources), std::move(output.preparedResources), output.lifetimePolicy });
+                std::move(resources), std::move(prepared), output.lifetimePolicy });
         }
     }
     catch (...) {
@@ -1073,7 +1149,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
                 entry.value = snapshot;
                 scope->revisions.push_back(ref);
                 scope->owned.push_back(snapshot);
-                for (const auto& resource : draft.preparedResources)
+                for (const auto& resource : draft.preparedResources.preparedResources)
                     scope->uses.push_back({ref, resource.owner, resource.lease, resource.kind});
                 scope->probes.push_back({ ref, "LegacyOwner:revision", snapshot });
                 scope->probes.push_back({ ref, "LegacyOwner:payload", draft.payload });

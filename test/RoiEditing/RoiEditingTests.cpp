@@ -1,7 +1,9 @@
 #include "../DataGraph/RoiArchiveTestReader.h"
 #include "../ControlledTaskGate.h"
 #include "Host/RoiEditingHostFeature.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Host/VtkAppHostSession.h"
+#include "Data/DataManager.h"
 #include "TestDataPort.h"
 #include "RoiSparseGeometryTests.h"
 #include "RoiSparseProjectionTests.h"
@@ -13,9 +15,22 @@
 #include <vtkOpenGLGPUVolumeRayCastMapper.h>
 #include <vtkVolume.h>
 #include <vtkVolumeProperty.h>
+
+class TestFrameCompletionPort final
+    : public RenderInternal::FrameCompletionPort {
+public:
+    std::function<bool(std::function<void(RenderInternal::FrameOutcome)>)> queue;
+    bool isRetired = false;
+    bool Queue(std::function<void(RenderInternal::FrameOutcome)> callback) override
+    {
+        return queue ? queue(std::move(callback)) : false;
+    }
+    void BeginRetire() noexcept override { isRetired = true; }
+};
 #include <vtkColorTransferFunction.h>
 #include <vtkPiecewiseFunction.h>
 #include "App/Services/FeatureViewService.h"
+#include "../RenderEffectTestAccess.h"
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
 #include <vtkCutter.h>
@@ -59,6 +74,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <atomic>
 
@@ -91,6 +107,14 @@ void PumpEditor(RoiEditingHostFeature& editor,const std::function<bool()>& done)
     const auto deadline=std::chrono::steady_clock::now()+TaskInterleaving::synchronizationTimeout;
     while(!done() && std::chrono::steady_clock::now()<deadline){(void)TickEditor(editor);std::this_thread::yield();}
     Require(done(),"editor work did not converge on owner ticks");
+}
+// 等待旧 worker 离开 PrepareRoiOperation，使外层请求不因在途资源而误拒绝；
+// 记录仍保持未结算，直到下一轮 owner tick。
+void WaitPrepared(const std::shared_ptr<std::atomic<int>>& prepared)
+{
+    const auto deadline=std::chrono::steady_clock::now()+TaskInterleaving::synchronizationTimeout;
+    while(prepared->load()==0 && std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+    Require(prepared->load()!=0,"operation worker did not finish its prepare work");
 }
 DataRevisionRef SetScopedImage(TestDataPort& data,vtkImageData* image,const DataEntityId& scope)
 {
@@ -153,7 +177,7 @@ public:
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
     vtkSmartPointer<vtkRenderWindow> window=vtkSmartPointer<vtkRenderWindow>::New();
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
-    std::shared_ptr<FeatureViewLease> lease=std::make_shared<FeatureViewLease>(std::this_thread::get_id());
+    std::shared_ptr<HostInternal::FeatureViewLease> lease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
 };
 void PumpTestViews(){
     // Render after the owner tick, never recursively from SetRenderNeeded.
@@ -161,7 +185,7 @@ void PumpTestViews(){
     for(auto* view:View::live)if(view->dirty){view->dirty=false;view->window->Render();}
     RoiSparseProjection::Layer::PollFrames();
 }
-class Views final : public FeatureViewDirectory {
+class Views final : public FeatureViewDirectory, public FeatureInternal::ViewLeasePort {
 public:
     std::map<std::string,std::shared_ptr<View>> views;
     std::vector<HostFeatureView> GetViews(const HostViewTargets& targets) const override
@@ -175,7 +199,42 @@ public:
     std::optional<HostInputView> GetInputView(const HostViewTarget& target) const override
     {
         const auto found=views.find(target.viewId); if (found==views.end()) return {};
-        const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor,v.lease};
+        const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor};
+    }
+    std::weak_ptr<const HostInternal::FeatureViewLease> GetLease(
+        std::string_view viewId) const override
+    {
+        const auto found=views.find(std::string(viewId));
+        return found==views.end()
+            ? std::weak_ptr<const HostInternal::FeatureViewLease>{}
+            : found->second->lease;
+    }
+};
+// D-14: a directory that also exposes the attach-scoped lease port, matching
+// the Host dispatch boundary instead of the Phase 1 public-only projection.
+class LeaseViews final : public FeatureViewDirectory, public FeatureInternal::ViewLeasePort {
+public:
+    std::map<std::string,std::shared_ptr<View>> views;
+    std::shared_ptr<HostInternal::FeatureViewLease> internalLease
+        =std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
+    std::vector<HostFeatureView> GetViews(const HostViewTargets& targets) const override
+    {
+        std::vector<HostFeatureView> result;
+        for (const auto& id:targets.viewIds) if (views.count(id)) result.push_back(views.at(id)->view);
+        return result;
+    }
+    std::shared_ptr<FeatureViewService> GetFeaturePort(const std::string& id) const override {return views.count(id)?views.at(id):nullptr;}
+    std::shared_ptr<OverlayService> GetOverlayPort(const std::string& id) const override {return views.count(id)?views.at(id):nullptr;}
+    std::optional<HostInputView> GetInputView(const HostViewTarget& target) const override
+    {
+        const auto found=views.find(target.viewId); if (found==views.end()) return {};
+        const auto& v=*found->second; return HostInputView{v.view,v.renderer,v.interactor};
+    }
+    std::weak_ptr<const HostInternal::FeatureViewLease> GetLease(
+        std::string_view viewId) const override
+    {
+        if (views.count(std::string(viewId))==0) return {};
+        return internalLease;
     }
 };
 void TestVolumePresentation(){
@@ -199,15 +258,18 @@ void TestVolumePresentation(){
     volume->GetProperty()->GetScalarOpacity()->AddPoint(0,.04);volume->GetProperty()->GetScalarOpacity()->AddPoint(1,.04);renderer->AddVolume(volume);
     auto* camera=renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(8,8,60);camera->SetFocalPoint(8,8,8);camera->SetViewUp(0,1,0);camera->SetParallelScale(12);camera->SetClippingRange(.1,100);
     window->Render();window->WaitForCompletion(); // Host invokes effect hooks only inside an initialized context.
-    std::vector<std::function<void(RenderFrameOutcome)>> completions;RenderEffectTarget target;target.targetKind=RenderTargetKind::Volume;target.mapper=mapper;target.shaderProperty=volume->GetShaderProperty();target.inputStamp={source};
+    std::vector<std::function<void(RenderInternal::FrameOutcome)>> completions;RenderEffectTarget target;target.targetKind=RenderTargetKind::Volume;target.mapper=mapper;target.shaderProperty=volume->GetShaderProperty();target.inputStamp={source};
     unsigned registrations=0;bool rejectFrameUse=false;
-    target.queueFrameCompletion=[&](auto callback){++registrations;if(rejectFrameUse)return false;completions.push_back(std::move(callback));return true;};
-    auto effect=std::make_shared<RoiVolume::Effect>();auto binding=effect->BuildEffectBinding(target,RenderBindingUse::Current);Require(bool(binding),"volume effect binding unavailable");
+    auto completion=std::make_shared<TestFrameCompletionPort>();
+    completion->queue=[&](std::function<void(RenderInternal::FrameOutcome)> callback){++registrations;if(rejectFrameUse)return false;completions.push_back(std::move(callback));return true;};
+    auto effect=std::make_shared<RoiVolume::Effect>();
+    auto binding=effect->BuildEffectBindingInternal(
+        target,RenderBindingUse::Current,completion);Require(bool(binding),"volume effect binding unavailable");
     const auto frame=[&]{Require(binding->OnRenderStart(renderer),"volume effect start failed");window->Render();Require(binding->OnRenderStop(),"volume effect stop failed");window->WaitForCompletion();
         auto pending=std::move(completions);completions.clear();for(auto& callback:pending)callback({1,true,true});
         std::unique_ptr<unsigned char[]> pixels(window->GetRGBACharPixelData(0,0,127,127,0));Require(bool(pixels),"volume frame readback failed");return std::vector<unsigned char>(pixels.get(),pixels.get()+128*128*4);};
     const auto plain=frame();Require(registrations==0 && completions.empty(),"disabled volume registered a frame use");effect->SetProduct(product);const auto coloured=frame();
-    Require(effect->GetState().status==RenderEffectStatus::Ready && effect->GetState().renderedRevision==1,"volume readiness lacks a completed actual frame");
+    Require(effect->GetState().status==RenderInternal::EffectStatus::Ready && effect->GetState().renderedRevision==1,"volume readiness lacks a completed actual frame");
     unsigned changed=0,red=0;for(std::size_t i=0;i<plain.size();i+=4){changed+=plain[i]!=coloured[i] || plain[i+1]!=coloured[i+1] || plain[i+2]!=coloured[i+2];red+=int(coloured[i])>int(coloured[i+1])+8 && int(coloured[i])>int(coloured[i+2])+8;}
     Require(changed>500 && red>500,"ROI volume settings did not colour actual CT samples");
     // Disable restores the same volume mapper/TF output exactly; no boundary actor participates.
@@ -215,7 +277,7 @@ void TestVolumePresentation(){
     Require(binding->SetRenderInput({source}),"volume source restore failed");
     effect->SetProduct({});const auto admittedBeforeDisable=registrations;Require(frame()==plain && registrations==admittedBeforeDisable,"disabling ROI volume changed CT pixels or registered a frame use");
     effect->SetProduct(product);rejectFrameUse=true;const auto beforeReject=registrations;
-    Require(!binding->OnRenderStart(renderer) && effect->GetState().status==RenderEffectStatus::Failed && effect->GetState().message.find("before sampling")!=std::string::npos,"frame-use refusal was not visible before GPU sampling");
+    Require(!binding->OnRenderStart(renderer) && effect->GetState().status==RenderInternal::EffectStatus::Failed && effect->GetState().message.find("before sampling")!=std::string::npos,"frame-use refusal was not visible before GPU sampling");
     window->Render();Require(binding->OnRenderStop(),"rejected frame stop failed");window->WaitForCompletion();
     std::unique_ptr<unsigned char[]> rejectedPixels(window->GetRGBACharPixelData(0,0,127,127,0));
     Require(rejectedPixels && std::equal(plain.begin(),plain.end(),rejectedPixels.get()) && completions.empty() && registrations==beforeReject+1,"rejected frame use still drew ROI samples or queued a use");
@@ -278,7 +340,7 @@ void TestSelectedSurfaceLayerSections(){
     RoiEditingHostFeature editor({{"main"},{{"main","other","x","y","z"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"Layer selected attach failed");
     RoiRequest draft;draft.metadata.name="selected-layer";draft.definition={source,{{RoiNodeKind::SourceDomain}}};Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"Layer initial Begin failed");
     RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;operation.operation=RoiOperationRequest{};RoiMeshParams params;params.mesh=mesh;params.mode=RoiMeshMode::Layer;params.inward=params.outward=1;params.hasOrientation=true;operation.operation->params=params;operation.operation->output=RoiOutputMode::CreateNew;
-    Require(editor.SendRequest(operation).error==RoiError::Pending,"Layer operation was not admitted");
+    Require(editor.SendOperationAsync(*operation.operation,true).status==RoiEditingAdmissionStatus::Accepted,"Layer operation was not admitted");
     PumpEditor(editor,[&]{const auto state=editor.GetState();return !state.isComputing && state.displayStatus!=RoiDisplayStatus::Updating;});
     Require(editor.GetState().operation.error==RoiError::None && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"Layer operation/display failed");
     const auto preview=editor.GetState().preview;Require(preview && !preview->GetContains({6,6,6}) && preview->GetContains({4,6,6}) && !preview->GetContains({2,6,6}),"Layer independent inner/outside membership failed");
@@ -596,6 +658,14 @@ public:
     bool AttachInput(HostInputBinding value)override{binding=std::move(value);return true;}
     unsigned detachFailures=0,detachCalls=0;
     bool DetachInput(std::string_view)override{++detachCalls;if(detachFailures){--detachFailures;return false;}binding={};return true;}
+    // 注入 ClearDraft 末尾的宿主调用异常：验证封存记录在异常路径仍恰好一次
+    // Cancelled。一次性触发，重试不再抛。
+    bool throwOnSetInputOwner=false;
+    bool SetInputOwner(std::string_view,bool active,const std::vector<std::string>&)override
+    {
+        if(!active && throwOnSetInputOwner){throwOnSetInputOwner=false;throw std::runtime_error("injected SetInputOwner failure");}
+        return false;
+    }
     bool SetActiveViews(const std::vector<std::string>&)override{return true;}
     bool SetViewStatus(const std::vector<std::string>&,const std::string&)override{return true;}
     bool SendSceneDelta(FeatureSceneDelta)override{return true;}
@@ -622,7 +692,8 @@ void TestWorkerDestruction(bool throwOnWork,bool active=false)
         bool waitForCancellation=false;
         mutable std::promise<void> entered;
         mutable std::atomic<bool> observedCancellation{false};
-        RoiOperationResult GetRoiOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
+        FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+            const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
         {
             if(waitForCancellation) {
                 entered.set_value();
@@ -630,7 +701,7 @@ void TestWorkerDestruction(bool throwOnWork,bool active=false)
                 while(!request.getCancelled()&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
                 observedCancellation.store(request.getCancelled());
             }
-            return TestDataPort::GetRoiOperation(graph,request);
+            return TestDataPort::PrepareRoiOperation(graph,request);
         }
     };
     auto data=std::make_shared<OperationPort>();data->waitForCancellation=active;
@@ -661,7 +732,7 @@ void TestWorkerDestruction(bool throwOnWork,bool active=false)
     while(auto* actor=actors->GetNextActor())actor->AddObserver(vtkCommand::DeleteEvent,onDelete);
     RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=RoiOperationRequest{};
     start.operation->params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};
-    Require(editor->SendRequest(start).error==RoiError::Pending,"worker destruction operation was not admitted");
+    Require(editor->SendOperationAsync(*start.operation,true).status==RoiEditingAdmissionStatus::Accepted,"worker destruction operation was not admitted");
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     if(active)Require(data->entered.get_future().wait_until(deadline)==std::future_status::ready,"worker did not enter the operation");
     else {
@@ -687,13 +758,25 @@ void TestWorkerDestruction(bool throwOnWork,bool active=false)
 }
 class GatedOperationPort final : public TestDataPort {
 public:
-    explicit GatedOperationPort(std::shared_ptr<TaskInterleaving::Gate> value):gate(std::move(value)){}
+    explicit GatedOperationPort(std::shared_ptr<TaskInterleaving::Gate> value,
+        std::shared_ptr<std::atomic<int>> prepared=nullptr)
+        :gate(std::move(value)),prepareCount(std::move(prepared)){}
     RoiOperationResult GetRoiOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
     {
         gate->Hold();
         return TestDataPort::GetRoiOperation(graph,request);
     }
+    FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+        const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override
+    {
+        gate->Hold();
+        auto result=TestDataPort::PrepareRoiOperation(graph,request);
+        // 测试专用信号：worker 已离开数据源，后续外层调用可与旧任务无竞争。
+        if(prepareCount)prepareCount->fetch_add(1);
+        return result;
+    }
     std::shared_ptr<TaskInterleaving::Gate> gate;
+    std::shared_ptr<std::atomic<int>> prepareCount;
 };
 
 void TestOwnerOperationWait(bool detach)
@@ -715,10 +798,10 @@ void TestOwnerOperationWait(bool detach)
     Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"operation wait draft failed");
     RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=RoiOperationRequest{};
     start.operation->params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};
-    Require(editor->SendRequest(start).error==RoiError::Pending,"operation wait task was not admitted");
+    Require(editor->SendOperationAsync(*start.operation,true).status==RoiEditingAdmissionStatus::Accepted,"operation wait task was not admitted");
     Require(gate->WaitEntered(),"operation worker did not enter the gate");
     const auto before=data->GetDataGraph().commitId;
-    Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"blocked operation save was not deferred");
+    Require(editor->SendRequestAsync({RoiEditingAction::Commit},{}).status==RoiEditingAdmissionStatus::Accepted,"blocked operation commit was not deferred");
     auto replacement=draft;replacement.definition.nodes.front().primitive.origin={1,1,1};
     replacement.definition.nodes.front().primitive.radius=.25;
     const auto owner=std::this_thread::get_id();RoiError error=RoiError::Unavailable;bool detached=false;
@@ -807,7 +890,7 @@ void TestPublicProjectionCapWorker(){
     auto retire=std::make_shared<TaskInterleaving::Gate>();retire->Arm();cleanup.gate=retire;
     auto completedFrame=std::make_shared<std::atomic<unsigned>>(0);auto frameSucceeded=std::make_shared<std::atomic<bool>>(false);
     struct FrameProbe{std::shared_ptr<RenderFrameLifetime> tracker;std::shared_ptr<std::atomic<unsigned>> completed;std::shared_ptr<std::atomic<bool>> succeeded;bool queued=false;};FrameProbe frameProbe{RenderFrameLifetime::Create(main->renderer),completedFrame,frameSucceeded};
-    vtkNew<vtkCallbackCommand> frameCallback;frameCallback->SetClientData(&frameProbe);frameCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& probe=*static_cast<FrameProbe*>(client);if(!probe.queued)probe.queued=probe.tracker->QueueCompletion([completed=probe.completed,succeeded=probe.succeeded](RenderFrameOutcome outcome){*succeeded=outcome.isSucceeded;++*completed;});});
+    vtkNew<vtkCallbackCommand> frameCallback;frameCallback->SetClientData(&frameProbe);frameCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& probe=*static_cast<FrameProbe*>(client);if(!probe.queued)probe.queued=probe.tracker->QueueCompletion([completed=probe.completed,succeeded=probe.succeeded](RenderInternal::FrameOutcome outcome){*succeeded=outcome.isSucceeded;++*completed;});});
     struct RemoveFrameObserver{vtkRenderer* renderer;unsigned long tag;~RemoveFrameObserver(){renderer->RemoveObserver(tag);}}removeFrameObserver{main->renderer,main->renderer->AddObserver(vtkCommand::EndEvent,frameCallback,-1)};
     RoiSparseProjection::SetCapPreparationObserverForTesting([retire](auto,auto){retire->Hold();});camera->SetClippingRange(5.95,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && retire->WaitEntered(),"retirement cap worker gate missing");
     bool detached=true;const auto retirement=TaskInterleaving::ObserveOwnerCall(retire,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"cap in-flight Hide failed");detached=editor.DetachHost();Require(!detached && GetReaderHeld(*data,scope,"roi-display-reader"),"cap in-flight Detach completed or released blocked borrowed inputs");});Require(retirement.returnedWhileHeld && !detached,"cap in-flight owner waited instead of returning retry");const bool finalDetached=DetachEditor(editor);const bool heldBefore=GetReaderHeld(*data,scope,"roi-display-reader");const bool framePending=RenderFrameLifetime::GetHasPending(main->window);
@@ -1075,7 +1158,7 @@ void TestOwnerNotificationWait()
     Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"notification wait draft failed");
     RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=RoiOperationRequest{};
     start.operation->params=RoiInvertParams{};
-    Require(editor->SendRequest(start).error==RoiError::Pending && gate->WaitEntered(),"operation did not reach the terminal notification");
+    Require(editor->SendOperationAsync(*start.operation,true).status==RoiEditingAdmissionStatus::Accepted && gate->WaitEntered(),"operation did not reach the terminal notification");
     const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{
         Require(!editor->DetachHost() && editor->GetState().isAttached,"notification-in-flight detach falsely completed");
         (void)editor->OnHostTick();
@@ -1105,7 +1188,7 @@ void TestOperationNotificationLifetime()
     Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"notification draft failed");
     RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=RoiOperationRequest{};
     start.operation->params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};
-    Require(editor->SendRequest(start).error==RoiError::Pending,"notification operation was not deferred");
+    Require(editor->SendOperationAsync(*start.operation,true).status==RoiEditingAdmissionStatus::Accepted,"notification operation was not deferred");
     unsigned consumed=0;const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     while(editor->GetState().isComputing && std::chrono::steady_clock::now()<deadline) {
         const auto available=signals->load();
@@ -1132,14 +1215,19 @@ void TestDrawingAndLatestOperation()
     Require(editor->GetState().preview->GetContains({2,2,2}) && !editor->GetState().preview->GetContains({3,3,2}) && editor->GetState().undoCount==1,"slice rectangle ignored its plane or applied baseline");
     Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None && editor->GetState().preview->GetContains({2.9,2.9,2}),"gesture undo did not restore the prior region");
     Require(editor->SendRequest({RoiEditingAction::Redo}).error==RoiError::None && !editor->GetState().preview->GetContains({2.9,2.9,2}),"gesture redo failed");
-    RoiOperationRequest operation;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=operation;Require(editor->SendRequest(start).error==RoiError::Pending,"operation was not deferred");
-    operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};start.action=RoiEditingAction::SetOperation;start.operation=operation;Require(editor->SendRequest(start).error==RoiError::Pending,"latest operation was not queued");
+    RoiOperationRequest operation;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=operation;Require(editor->SendOperationAsync(*start.operation,true).status==RoiEditingAdmissionStatus::Accepted,"operation was not deferred");
+    operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};start.action=RoiEditingAction::SetOperation;start.operation=operation;Require(editor->SendOperationAsync(*start.operation,false).status==RoiEditingAdmissionStatus::Accepted,"latest operation was not queued");
     RoiEditingRequest metadata;metadata.action=RoiEditingAction::SetMetadata;metadata.draft=draft;metadata.draft->metadata.name="计算期间修改的名称";Require(editor->SendRequest(metadata).error==RoiError::None,"metadata update during calculation failed");
-    const auto before=data->GetDataGraph().commitId;Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"direct save did not wait for the latest candidate");
-    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor->GetState().hasDraft && std::chrono::steady_clock::now()<until){editor->OnHostTick();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
-    const auto descriptors=RoiService::GetDescriptors(data->GetDataGraph());Require(!editor->GetState().hasDraft && descriptors.size()==1 && descriptors.front().metadata.name=="计算期间修改的名称" && data->GetDataGraph().commitId==before+1,"save used a stale candidate/name or published more than once");
+    Require(editor->SendRequestAsync({RoiEditingAction::Commit},{}).status==RoiEditingAdmissionStatus::Accepted,"commit was not deferred while the candidate was preparing");
+    const auto before=data->GetDataGraph().commitId;
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor->GetState().isComputing && std::chrono::steady_clock::now()<until){editor->OnHostTick();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+    Require(!editor->GetState().isComputing && !editor->GetState().isSaving,"latest operation candidate did not settle");
+    // The accepted Pending commit publishes the sealed latest candidate once,
+    // at the settlement point, with the metadata updated during calculation.
+    const auto descriptors=RoiService::GetDescriptors(data->GetDataGraph());Require(!editor->GetState().hasDraft && descriptors.size()==1 && descriptors.front().metadata.name=="计算期间修改的名称" && data->GetDataGraph().commitId==before+1,"deferred save used a stale candidate/name or published more than once");
     const auto read=data->GetRoi(data->GetDataGraph(),descriptors.front().revision,source);Require(read.roi->GetContains({2,2,2}) && !read.roi->GetContains({1,2,2}),"late dilation overwrote the latest zero-radius candidate");
-    Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"failed-operation draft did not start");operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,-1,RoiRadiusUnit::Voxels};start.action=RoiEditingAction::BeginOperation;start.operation=operation;Require(editor->SendRequest(start).error==RoiError::Pending,"invalid-parameter operation not admitted");Require(editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"failed-operation save wait did not start");
+    Require(editor->SendRequest({RoiEditingAction::Commit}).error!=RoiError::None && data->GetDataGraph().commitId==before+1,"a second commit republished the sealed draft");
+    Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"failed-operation draft did not start");operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,-1,RoiRadiusUnit::Voxels};start.action=RoiEditingAction::BeginOperation;start.operation=operation;Require(editor->SendOperationAsync(*start.operation,true).status==RoiEditingAdmissionStatus::Accepted,"invalid-parameter operation not admitted");Require(editor->SendRequestAsync({RoiEditingAction::Commit},{}).status==RoiEditingAdmissionStatus::Accepted,"failed-operation commit was not deferred");
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor->GetState().isComputing && std::chrono::steady_clock::now()<deadline){editor->OnHostTick();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
     Require(!editor->GetState().isSaving && editor->GetState().hasDraft && editor->GetState().error==RoiError::InvalidRequest && data->GetDataGraph().commitId==before+1,"invalid geometry left save waiting or changed formal data");
     Require(editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"failed draft cancellation failed");
@@ -1161,7 +1249,7 @@ void TestOutputIdentityAndDisplay(){
     RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"identity editor attach failed");
     const auto make=[&]{RoiRequest request;request.metadata.name="A";RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={2,2,2};sphere.radius=.4;request.definition={source,{{RoiNodeKind::Primitive,sphere}}};const auto result=data->SetRoi(request);Require(result.roi.has_value(),"formal identity fixture failed");return *result.roi;};
     const auto edit=[&](const RoiDescriptor& roi){RoiRequest request;request.action=RoiAction::SetGeometry;request.definition=roi.definition;request.expectedRoi=roi.revision;request.metadata=roi.metadata;Require(editor.SendRequest({RoiEditingAction::Begin,request}).error==RoiError::None,"identity draft failed");};
-    const auto start=[&](RoiOutputMode output){RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;RoiOperationRequest request;request.output=output;request.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};operation.operation=request;Require(editor.SendRequest(operation).error==RoiError::Pending,"identity operation not admitted");WaitOperation(editor);Require(editor.GetState().error==RoiError::None,"identity operation failed");};
+    const auto start=[&](RoiOutputMode output){RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;RoiOperationRequest request;request.output=output;request.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};operation.operation=request;Require(editor.SendOperationAsync(*operation.operation,true).status==RoiEditingAdmissionStatus::Accepted,"identity operation not admitted");WaitOperation(editor);Require(editor.GetState().error==RoiError::None,"identity operation failed");};
     for(const auto output:{RoiOutputMode::CreateNew,RoiOutputMode::UpdateTarget})for(bool applied:{false,true}){
         const auto original=make();edit(original);start(output);const auto before=data->GetDataGraph().commitId;
         if(applied)Require(editor.SendRequest({RoiEditingAction::ApplyOperation}).error==RoiError::None && data->GetDataGraph().commitId==before,"apply published formal data");
@@ -1222,8 +1310,8 @@ void TestOutputIdentityAndDisplay(){
         Require(read.roi && !read.roi->GetContains(point) && read.roi->GetContains({2,2,2}),"normal/brush mode save differs from preview");
     }
     edit(make());start(RoiOutputMode::CreateNew);RoiEditingRequest next;next.action=RoiEditingAction::SetOperation;RoiOperationRequest operation;operation.output=RoiOutputMode::CreateNew;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,2,RoiRadiusUnit::Voxels};next.operation=operation;
-    Require(editor.SendRequest(next).error==RoiError::Pending && editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::Pending,"versioned pending save failed");
-    const auto before=data->GetDataGraph().commitId;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};next.operation=operation;Require(editor.SendRequest(next).error==RoiError::Pending,"superseding operation failed");WaitOperation(editor);
+    Require(editor.SendOperationAsync(*next.operation,false).status==RoiEditingAdmissionStatus::Accepted && editor.SendRequestAsync({RoiEditingAction::Commit},{}).status==RoiEditingAdmissionStatus::Accepted,"versioned commit was not deferred while the candidate was preparing");
+    const auto before=data->GetDataGraph().commitId;operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};next.operation=operation;Require(editor.SendOperationAsync(*next.operation,false).status==RoiEditingAdmissionStatus::Accepted,"superseding operation failed");WaitOperation(editor);
     Require(editor.GetState().hasDraft && !editor.GetState().isSaving && data->GetDataGraph().commitId==before,"old pending save committed newer parameters");
     Require(DetachEditor(editor) && main->overlays.empty(),"identity editor leaked display resources");
 }
@@ -1231,11 +1319,20 @@ void TestAppliedSplit(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);const auto source=data->SetPrimaryImage(image)->data->self;
     RoiRequest input;input.metadata.name="split";RoiPrimitive primitive;primitive.shape=RoiShape::VoxelSet;primitive.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{1,1,1},1},{{3,3,3},1}});input.definition={source,{{RoiNodeKind::Primitive,primitive}}};const auto original=data->SetRoi(input);Require(original.roi.has_value(),"split editor fixture failed");
     auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"split editor attach failed");
-    input.action=RoiAction::SetGeometry;input.expectedRoi=original.roi->revision;Require(editor.SendRequest({RoiEditingAction::Begin,input}).error==RoiError::None,"split editor begin failed");RoiEditingRequest request;request.action=RoiEditingAction::BeginOperation;RoiOperationRequest operation;RoiComponentParams params;params.operation=RoiComponentOperation::Split;operation.params=params;request.operation=operation;Require(editor.SendRequest(request).error==RoiError::Pending,"split preview failed");WaitOperation(editor);
+    input.action=RoiAction::SetGeometry;input.expectedRoi=original.roi->revision;Require(editor.SendRequest({RoiEditingAction::Begin,input}).error==RoiError::None,"split editor begin failed");RoiEditingRequest request;request.action=RoiEditingAction::BeginOperation;RoiOperationRequest operation;RoiComponentParams params;params.operation=RoiComponentOperation::Split;operation.params=params;request.operation=operation;Require(editor.SendOperationAsync(*request.operation,true).status==RoiEditingAdmissionStatus::Accepted,"split preview failed");WaitOperation(editor);
     Require(editor.SendRequest({RoiEditingAction::ApplyOperation}).error==RoiError::None && editor.GetState().operation.rois.size()==2,"apply discarded the split output batch");
     Require(editor.SendRequest({RoiEditingAction::Undo}).error==RoiError::None && editor.SendRequest({RoiEditingAction::Redo}).error==RoiError::None && editor.GetState().operation.rois.size()==2,"split history lost the applied batch");
     Require(editor.SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::InvalidRequest && editor.GetState().operation.rois.size()==2,"redo revived an applied split parameter preview");
-    request.action=RoiEditingAction::SetOperation;Require(editor.SendRequest(request).error==RoiError::InvalidRequest,"applied split still accepted old preview parameter changes");const auto before=data->GetDataGraph().commitId;
+    request.action=RoiEditingAction::SetOperation;
+    const auto before=data->GetDataGraph().commitId;
+    const auto syncRejected=editor.SendRequest(request);
+    const auto asyncRejected=editor.SendOperationAsync(*request.operation,false);
+    Require(syncRejected.error==RoiError::InvalidRequest
+        && asyncRejected.status==RoiEditingAdmissionStatus::Rejected
+        && asyncRejected.rejectionError==RoiError::InvalidRequest
+        && editor.GetState().operation.rois.size()==2
+        && data->GetDataGraph().commitId==before,
+        "applied split still accepted old preview parameter changes");
     Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::None && data->GetDataGraph().commitId==before+1 && RoiService::GetDescriptors(data->GetDataGraph()).size()==3,"applied split was saved as one union");Require(DetachEditor(editor),"split editor detach failed");
 }
 
@@ -1387,6 +1484,29 @@ void TestCommittedComplexDisplayStatus()
         "formal display retained the discarded draft status after rendering completed");
     Require(DetachEditor(editor),"formal display detach failed");
 }
+void TestInternalLeaseAuthority()
+{
+    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;
+    image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<LeaseViews>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    main->source=source;views->views={{"main",main}};
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;
+    context.data=data;context.views=views;
+    Require(editor.AttachHost(context),"D-14 internal lease attach failed");
+    RoiRequest draft;draft.metadata.name="internal-lease";
+    draft.definition={source,{{RoiNodeKind::SourceDomain}}};
+    Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,
+        "active internal lease rejected Begin");
+    Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,
+        "internal lease Cancel failed");
+    Require(views->internalLease->StopLease(),"internal lease stop rejected its owner");
+    Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::Unavailable,
+        "stopped internal lease fell back to the live public lease");
+    Require(DetachEditor(editor),"D-14 internal lease detach failed");
+    std::cout<<"roi-internal-lease: port authority/owner-active/fail-closed passed\n";
+}
 void RequireHostMaskExtent(const RoiMaskResult& mask,std::size_t expected) {
     Require(mask.error==RoiError::None && mask.isComplete,"Host mask incomplete or failed");
     if(mask.values.size()!=expected)throw std::runtime_error("Host mask length mismatch: expected "+std::to_string(expected)+", got "+std::to_string(mask.values.size()));
@@ -1469,7 +1589,7 @@ void TestHostEditing(const char* sample)
     for(int r=0;r<3;++r)for(int a=0;a<3;++a)seed[r]+=geometry.direction[r*3+a]*geometry.spacing[a]*(geometry.extent[a*2]+dimension/2);
     grayGrow.seeds={seed};RoiEditingRequest growing;growing.action=RoiEditingAction::BeginOperation;growing.operation=RoiOperationRequest{};
     growing.operation->params=grayGrow;
-    Require(editor->SendRequest(growing).error==RoiError::Pending,"Host VG grow request not admitted");
+    Require(editor->SendOperationAsync(*growing.operation,true).status==RoiEditingAdmissionStatus::Accepted,"Host VG grow request not admitted");
     pump([&]{return !editor->GetState().isComputing;});
     const auto growState=editor->GetState();Require(growState.operation.error==RoiError::None && growState.preview,"Host VG grow candidate failed");
     RoiMaskRequest growMaskRequest;growMaskRequest.region.size={std::size_t(dimension),std::size_t(dimension),std::size_t(dimension)};
@@ -1484,7 +1604,7 @@ void TestHostEditing(const char* sample)
     RoiThresholdParams adaptive;adaptive.mode=RoiThresholdMode::AdaptiveRectangle;adaptive.adaptive=RoiAdaptiveParams{};
     adaptive.adaptive->isoValue=std::numeric_limits<double>::max();adaptive.adaptive->iterations=1;
     RoiEditingRequest adapt;adapt.action=RoiEditingAction::BeginOperation;adapt.operation=RoiOperationRequest{};adapt.operation->params=adaptive;
-    Require(editor->SendRequest(adapt).error==RoiError::Pending,"Host adaptive rectangle was not admitted");
+    Require(editor->SendOperationAsync(*adapt.operation,true).status==RoiEditingAdmissionStatus::Accepted,"Host adaptive rectangle was not admitted");
     pump([&]{return !editor->GetState().isComputing;});
     const auto adaptiveState=editor->GetState();Require(adaptiveState.operation.error==RoiError::None && adaptiveState.preview,"Host adaptive candidate failed");
     const auto adaptiveMask=adaptiveState.preview->GetMaskChunk(growMaskRequest);
@@ -1497,7 +1617,7 @@ void TestHostEditing(const char* sample)
         RoiMorphologyParams filter;filter.operation=smoothing?RoiMorphologyOperation::Smoothing:RoiMorphologyOperation::Refinement;
         if(smoothing)filter.smoothing=RoiSmoothingParams{1};else filter.refinement=RoiRefinementParams{1,std::numeric_limits<double>::max()};
         RoiEditingRequest boundary;boundary.action=RoiEditingAction::BeginOperation;boundary.operation=RoiOperationRequest{};boundary.operation->params=filter;
-        Require(editor->SendRequest(boundary).error==RoiError::Pending,"Host boundary filter not admitted");
+        Require(editor->SendOperationAsync(*boundary.operation,true).status==RoiEditingAdmissionStatus::Accepted,"Host boundary filter not admitted");
         pump([&]{return !editor->GetState().isComputing;});
         const auto filteredState=editor->GetState();Require(filteredState.operation.error==RoiError::None && filteredState.preview,"Host boundary filter failed");
         const auto mask=filteredState.preview->GetMaskChunk(growMaskRequest);RequireHostMaskExtent(mask,std::size_t(dimension)*dimension*dimension);
@@ -1516,7 +1636,7 @@ void TestHostEditing(const char* sample)
     RoiThresholdParams crack;crack.mode=RoiThresholdMode::Crack;crack.crack=RoiCrackParams{};crack.crack->seedRoi=seedResult.roi->revision;crack.crack->qualityThreshold=1;
     std::array<int,6> limits{};for(int a=0;a<3;++a){limits[a*2]=geometry.extent[a*2]+dimension/4-1;limits[a*2+1]=geometry.extent[a*2]+3*dimension/4;}crack.crack->indexBounds=limits;
     RoiEditingRequest segment;segment.action=RoiEditingAction::BeginOperation;segment.operation=RoiOperationRequest{};segment.operation->params=crack;
-    Require(editor->SendRequest(segment).error==RoiError::Pending,"Host crack operation not admitted");
+    Require(editor->SendOperationAsync(*segment.operation,true).status==RoiEditingAdmissionStatus::Accepted,"Host crack operation not admitted");
     pump([&]{return !editor->GetState().isComputing;});
     const auto crackState=editor->GetState();Require(crackState.operation.error==RoiError::None && crackState.preview,"Host crack candidate failed");
     const auto crackMask=crackState.preview->GetMaskChunk(growMaskRequest);RequireHostMaskExtent(crackMask,std::size_t(dimension)*dimension*dimension);
@@ -1526,7 +1646,7 @@ void TestHostEditing(const char* sample)
     Require(editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None && checkMask(false)==initialSelected,"Host crack cancel failed");
 
     RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;operation.operation=RoiOperationRequest{};operation.operation->params=RoiInvertParams{};
-    Require(editor->SendRequest(operation).error==RoiError::Pending,"actual Host operation not admitted");
+    Require(editor->SendOperationAsync(*operation.operation,true).status==RoiEditingAdmissionStatus::Accepted,"actual Host operation not admitted");
     pump([&]{return !editor->GetState().isComputing;});
     Require(editor->GetState().operation.error==RoiError::None,"actual Host operation failed");
     const auto invertedSelected=checkMask(true);
@@ -1537,12 +1657,13 @@ void TestHostEditing(const char* sample)
     if(!sample){
         RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=saved.roi->revision;presentation.presentation=RoiPresentationSettings{};presentation.presentation->volumeEnabled=true;presentation.presentation->boundary=RoiBoundaryDisplay::Off;
         const auto admitted=editor->SendRequest(presentation);Require(admitted.error==RoiError::None,"actual Host volume settings not admitted");
-        pump([&]{const auto state=editor->GetState();if(state.volumeDisplay && state.volumeDisplay->status==RenderEffectStatus::Failed)throw std::runtime_error("actual Host volume failed: "+state.volumeDisplay->message);
-            if(state.volumeDisplay && state.volumeDisplay->status==RenderEffectStatus::Ready && state.volumeDisplay->renderedRevision)return true;
+        pump([&]{const auto effect=editor->GetVolumeEffectStateForTests();
+            if(effect.isFailed)throw std::runtime_error("actual Host volume failed");
+            if(effect.isReady && effect.renderedRevision)return true;
             (void)session.SendRender({{"main"}});return false;});
         const auto shown=session.GetRoiDescriptor(saved.roi->revision);Require(shown && shown->metadata.presentation && shown->metadata.presentation->volumeEnabled,"actual Host volume metadata missing");
         presentation.presentation->volumeEnabled=false;presentation.presentation->boundary=RoiBoundaryDisplay::Default;Require(editor->SendRequest(presentation).error==RoiError::None,"actual Host volume disable failed");
-        (void)session.SendUpdates();Require(!editor->GetState().volumeDisplay,"actual Host disabled volume still holds its effect slot");
+        (void)session.SendUpdates();Require(!editor->GetVolumeEffectStateForTests().hasState,"actual Host disabled volume still holds its effect slot");
     }
     if(!sample){
         auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);
@@ -1563,7 +1684,7 @@ void TestHostEditing(const char* sample)
         Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"Host retry draft failed");
         auto blocked=operation;const auto owner=std::this_thread::get_id();
         blocked.operation->getCancelled=[gate,owner]{if(std::this_thread::get_id()!=owner)gate->Hold();return false;};
-        Require(editor->SendRequest(blocked).error==RoiError::Pending,"Host retry operation not admitted");
+        Require(editor->SendOperationAsync(*blocked.operation,true).status==RoiEditingAdmissionStatus::Accepted,"Host retry operation not admitted");
         pump([&]{return gate->GetIsHeld();});
         const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{
             const bool stopped=stopSession?session.Stop():session.DetachFeature(*editor);
@@ -1625,8 +1746,8 @@ void TestAdaptiveImplicitBegin()
         RoiAdaptiveParams adaptive;adaptive.isoValue=2.;adaptive.iterations=1;
         params.adaptive=adaptive;begin.operation->params=params;
         begin.operation->output=RoiOutputMode::CreateNew;
-        const auto admitted=editor.SendRequest(begin);
-        Require(admitted.error==RoiError::Pending || admitted.error==RoiError::None,"adaptive implicit begin not admitted");
+        const auto admitted=editor.SendOperationAsync(*begin.operation,true);
+        Require(admitted.status==RoiEditingAdmissionStatus::Accepted,"adaptive implicit begin not admitted");
         PumpEditor(editor,[&]{return !editor.GetState().isComputing;});
         const auto state=editor.GetState();
         if(expectUnsupported) {
@@ -1690,8 +1811,8 @@ void TestAdaptiveImplicitBegin()
         RoiAdaptiveParams adaptive;adaptive.isoValue=2.;adaptive.iterations=1;
         params.adaptive=adaptive;begin.operation->params=params;
         begin.operation->output=RoiOutputMode::CreateNew;
-        const auto admitted=editor.SendRequest(begin);
-        Require(admitted.error==RoiError::Pending || admitted.error==RoiError::None,"sphere adaptive begin not admitted");
+        const auto admitted=editor.SendOperationAsync(*begin.operation,true);
+        Require(admitted.status==RoiEditingAdmissionStatus::Accepted,"sphere adaptive begin not admitted");
         PumpEditor(editor,[&]{return !editor.GetState().isComputing;});
         Require(editor.GetState().operation.error==RoiError::UnsupportedRoi,
             "sphere formal ROI was not rejected for adaptive rectangle");
@@ -1874,7 +1995,6 @@ void TestControlPointEditing()
         control.isAvailable=true;
         control.hasConflict=false;
         control.viewId="main";
-        control.status=InputBindingStatus::Applied;
         host->inputBindingsForViews={control};
         beginDraft("3d dense brush",primitive);
         main->window->Render();
@@ -1939,6 +2059,751 @@ void TestControlPointEditing()
     Require(widgetFailures==0,"3D control point widget unit failures");
 }
 
+// D-06: the opaque prepared candidate is the only commit capability. Verification
+// covers request binding, cross-data-layer rejection, non-one-shot reuse, and the
+// Feature failing closed when the Host did not install the internal port.
+void TestPreparedRoiCandidateContract()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    RoiRequest base;base.metadata.name="candidate base";RoiPrimitive primitive;primitive.shape=RoiShape::VoxelSet;
+    primitive.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{1,1,1},1},{{3,3,3},1}});
+    base.definition={source,{{RoiNodeKind::Primitive,primitive}}};
+    const auto original=data->SetRoi(base);Require(original.roi.has_value(),"candidate fixture ROI failed");
+    RoiOperationRequest request;request.source=source;request.target=original.roi->revision;
+    request.output=RoiOutputMode::UpdateTarget;
+    request.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};
+    auto* port=FeatureInternal::GetRoiOperationPort(*data);Require(port,"test port lacks the internal ROI operation capability");
+    const auto prepared=port->PrepareRoiOperation(data->GetDataGraph(),request);
+    Require(prepared.error==RoiError::None && prepared.candidate && prepared.prepared.error==RoiError::None,
+        "prepare did not yield an opaque candidate");
+    Require(port->CommitRoiOperation(request,{}).error==RoiError::Unavailable,
+        "commit accepted a missing candidate");
+    auto mismatch=request;mismatch.params=RoiMorphologyParams{RoiMorphologyOperation::Erode,1,RoiRadiusUnit::Voxels};
+    Require(port->CommitRoiOperation(mismatch,prepared.candidate).error==RoiError::InvalidRequest,
+        "candidate committed a different request");
+    RawVolumeDataManager foreignData;
+    auto* foreignPort=FeatureInternal::GetRoiOperationPort(foreignData);
+    Require(foreignPort && foreignPort->CommitRoiOperation(request,prepared.candidate).error==RoiError::Unavailable,
+        "candidate crossed data-layer implementations");
+    const auto before=data->GetDataGraph().commitId;
+    Require(port->CommitRoiOperation(request,prepared.candidate).error==RoiError::None
+        && data->GetDataGraph().commitId==before+1,"candidate did not commit after a rejected attempt");
+    // The candidate is not consumed by the rejected or the successful commit;
+    // the graph (stale target revision) rejects the repeated use, not a token.
+    Require(port->CommitRoiOperation(request,prepared.candidate).error==RoiError::RevisionConflict,
+        "repeated candidate was invalidated as one-shot");
+
+    // A Host without the internal capability must fail closed: no worker is
+    // started, no public result is replayed, and Commit stays Unavailable.
+    auto noPort=std::make_shared<TestDataPortWithoutRoiOperation>();
+    vtkNew<vtkImageData> noPortImage;noPortImage->SetDimensions(5,5,5);noPortImage->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(noPortImage->GetScalarPointer()),125,1);
+    const auto noPortSource=noPort->SetPrimaryImage(noPortImage)->data->self;
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    main->source=noPortSource;views->views={{"main",main}};
+    auto host=std::make_shared<Controller>();
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});
+    HostFeatureContext context;context.data=noPort;context.views=views;context.host=host;
+    Require(editor.AttachHost(context),"missing-port attach failed");
+    RoiRequest draft;draft.metadata.name="missing port";draft.definition.source=noPortSource;
+    RoiNode node;node.primitive.localToSource={1,0,0,2,0,1,0,2,0,0,1,2,0,0,0,1};draft.definition.nodes={node};
+    Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"missing-port draft failed");
+    RoiEditingRequest start;start.action=RoiEditingAction::BeginOperation;start.operation=RoiOperationRequest{};
+    start.operation->params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};
+    const auto missing=editor.SendOperationAsync(*start.operation,true);
+    Require(missing.status==RoiEditingAdmissionStatus::Rejected && missing.rejectionError==RoiError::Unavailable,"missing port did not fail closed");
+    Require(!editor.GetState().isComputing && editor.GetState().error==RoiError::Unavailable,
+        "missing port left a running operation");
+    const auto noPortBefore=noPort->GetDataGraph().commitId;
+    Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::Unavailable,
+        "missing port admitted a commit");
+    Require(noPort->GetDataGraph().commitId==noPortBefore,"missing port changed formal data");
+    Require(DetachEditor(editor),"missing-port detach failed");
+}
+
+// D-10 full async contract: owner-thread preconditions run before records move,
+// every accepted request terminates exactly once, the commit record seals and
+// runs its internal CommitDraft before the callback, replacement/Clear/Undo/
+// Cancel/Detach/worker-failure/empty/throwing/reentrant paths are covered, and
+// the Host input route admits a deferred commit while computing.
+struct AsyncEditorFixture final {
+    std::shared_ptr<TaskInterleaving::Gate> gate=std::make_shared<TaskInterleaving::Gate>();
+    // 声明顺序保证构造 data 前信号已就绪。
+    std::shared_ptr<std::atomic<int>> prepared=std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<GatedOperationPort> data;
+    std::shared_ptr<Views> views=std::make_shared<Views>();
+    std::shared_ptr<View> main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    std::shared_ptr<Controller> host=std::make_shared<Controller>();
+    std::shared_ptr<RoiEditingHostFeature> editor;
+    DataRevisionRef source;
+    AsyncEditorFixture()
+        :data(std::make_shared<GatedOperationPort>(gate,prepared))
+    {
+        gate->Arm();
+        vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+        std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+        source=data->SetPrimaryImage(image)->data->self;
+        main->source=source;views->views={{"main",main}};
+        editor=std::make_shared<RoiEditingHostFeature>(RoiEditingConfig{{"main"},{{"main"},{}}});
+        HostFeatureContext context;context.data=data;context.views=views;context.host=host;
+        Require(editor->AttachHost(context),"async fixture attach failed");
+    }
+    RoiRequest GetDraft() const
+    {
+        RoiRequest draft;draft.metadata.name="async";draft.definition.source=source;
+        RoiNode node;node.primitive.localToSource={1,0,0,2,0,1,0,2,0,0,1,2,0,0,0,1};
+        draft.definition.nodes={node};return draft;
+    }
+    bool BeginDraft() const {return editor->SendRequest({RoiEditingAction::Begin,GetDraft()}).error==RoiError::None;}
+    RoiOperationRequest GetOperation() const
+    {
+        RoiOperationRequest operation;
+        operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};
+        return operation;
+    }
+    ~AsyncEditorFixture()
+    {
+        if(!editor)return;
+        gate->Release();
+        (void)editor->DetachHost();
+    }
+};
+
+void TestAsyncCompletionContract()
+{
+    // Immediate terminal + typed rejection without disturbing records.
+    {
+        AsyncEditorFixture f;
+        // The async entry itself must admit the first Begin: a second Begin on
+        // an existing draft is InvalidRequest by design.
+        int immediate=0;RoiError immediateError=RoiError::Unavailable;
+        const auto beginAdmission=f.editor->SendRequestAsync(
+            {RoiEditingAction::Begin,f.GetDraft()},
+            [&](RoiResult result){++immediate;immediateError=result.error;});
+        Require(beginAdmission.status==RoiEditingAdmissionStatus::Accepted && immediate==1
+            && immediateError==RoiError::None,
+            "immediate async terminal was not delivered exactly once");
+        RoiEditingRequest invalid;invalid.action=RoiEditingAction::Commit;
+        invalid.draft=RoiRequest{}; // empty metadata name is rejected before admission
+        int rejectedCallbacks=0;
+        Require(f.editor->SendRequestAsync(invalid,[&](RoiResult){++rejectedCallbacks;}).status
+                ==RoiEditingAdmissionStatus::Rejected
+            && rejectedCallbacks==0,"rejected async request completed a callback");
+        Require(DetachEditor(*f.editor),"async immediate detach failed");
+    }
+
+    // Deferred operation + commit: operation terminal first; commit callback
+    // observes the graph after the internal CommitDraft. A wrong-thread rejection
+    // in between must not disturb either accepted record.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async deferred draft failed");
+        int operationCallbacks=0,commitCallbacks=0;
+        RoiError operationError=RoiError::Unavailable,commitError=RoiError::Unavailable;
+        bool operationRoisEmpty=true,commitHasRoi=false;
+        std::uint64_t observedCommit=0;bool observedDraft=true;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++operationCallbacks;operationError=result.error;
+                    operationRoisEmpty=result.rois.empty();})
+                .status==RoiEditingAdmissionStatus::Accepted,"deferred operation admission failed");
+        Require(f.gate->WaitEntered(),"deferred operation worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitCallbacks;commitError=result.error;
+                    commitHasRoi=result.roi.has_value();
+                    observedCommit=f.data->GetDataGraph().commitId;
+                    observedDraft=f.editor->GetState().hasDraft;})
+                .status==RoiEditingAdmissionStatus::Accepted,"deferred commit admission failed");
+        RoiEditingAdmission foreign{RoiEditingAdmissionStatus::Rejected};int foreignCallbacks=0;
+        std::thread caller([&]{foreign=f.editor->SendRequestAsync({RoiEditingAction::Commit},
+            [&](RoiResult){++foreignCallbacks;});});
+        caller.join();
+        Require(foreign.status==RoiEditingAdmissionStatus::Rejected
+            && foreign.rejectionError==RoiError::WrongThread && foreignCallbacks==0,
+            "wrong-thread async request was admitted or disturbed callbacks");
+        const auto before=f.data->GetDataGraph().commitId;
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return commitCallbacks!=0;});
+        Require(operationCallbacks==1 && operationError==RoiError::None && !operationRoisEmpty
+            && commitCallbacks==1 && commitError==RoiError::None && commitHasRoi
+            && foreignCallbacks==0,
+            "deferred async terminals were not delivered exactly once or with the wrong result");
+        Require(observedCommit==before+1 && !observedDraft,
+            "commit callback observed an uncommitted draft");
+        Require(DetachEditor(*f.editor),"async deferred detach failed");
+    }
+
+    // Sealed settlement order: the operation callback runs only after the
+    // internal CommitDraft, so a reentrant synchronous commit cannot replace or
+    // steal the sealed commit decision.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async sealed order draft failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        int operationCallbacks=0,sealedCommitCallbacks=0,reentrantCallbacks=0;
+        RoiError sealedError=RoiError::Unavailable;
+        RoiEditingAdmission reentrant{RoiEditingAdmissionStatus::Accepted};
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult){++operationCallbacks;
+                    reentrant=f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                        [&](RoiResult){++reentrantCallbacks;});
+                })
+                .status==RoiEditingAdmissionStatus::Accepted,"sealed order operation admission failed");
+        Require(f.gate->WaitEntered(),"sealed order worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++sealedCommitCallbacks;sealedError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"sealed order commit admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return sealedCommitCallbacks!=0;});
+        Require(operationCallbacks==1 && sealedCommitCallbacks==1
+            && sealedError==RoiError::None
+            && reentrant.status==RoiEditingAdmissionStatus::Rejected
+            && reentrantCallbacks==0
+            && f.data->GetDataGraph().commitId==before+1,
+            "sealed settlement allowed a reentrant commit to replace the sealed result");
+        Require(DetachEditor(*f.editor),"sealed order detach failed");
+    }
+
+    // Phase 1 legacy entry: Commit during computation returns Pending and the
+    // deferred internal commit publishes exactly once without an external
+    // completion record.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"legacy pending draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"legacy pending operation admission failed");
+        Require(f.gate->WaitEntered(),"legacy pending worker did not enter");
+        const auto before=f.data->GetDataGraph().commitId;
+        // Same window: the sync entry rejects without admitting a record; the
+        // async entry accepts and publishes exactly once after the gate.
+        Require(f.editor->SendRequest({RoiEditingAction::Commit}).error==RoiError::InvalidRequest
+            && f.data->GetDataGraph().commitId==before,
+            "legacy sync commit during computation was not rejected without side effects");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},{}).status==RoiEditingAdmissionStatus::Accepted,
+            "legacy commit during computation was not admitted asynchronously");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return f.data->GetDataGraph().commitId!=before;});
+        Require(f.data->GetDataGraph().commitId==before+1 && !f.editor->GetState().hasDraft,
+            "legacy deferred commit did not publish exactly once");
+        Require(DetachEditor(*f.editor),"legacy deferred detach failed");
+    }
+
+    // The operation callback runs after the sealed internal commit. Its
+    // reentrant Begin is valid and must survive; it must not rewrite the
+    // already sealed commit result.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"op-reentry draft failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        int operationCallbacks=0,commitCallbacks=0;
+        RoiError commitError=RoiError::Unavailable;
+        bool reentered=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult){++operationCallbacks;
+                    reentered=f.editor->SendRequest({RoiEditingAction::Begin,f.GetDraft()}).error==RoiError::None;})
+                .status==RoiEditingAdmissionStatus::Accepted,"op-reentry operation admission failed");
+        Require(f.gate->WaitEntered(),"op-reentry worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitCallbacks;commitError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"op-reentry commit admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return commitCallbacks!=0;});
+        Require(operationCallbacks==1 && commitCallbacks==1 && commitError==RoiError::None
+            && reentered && f.data->GetDataGraph().commitId==before+1,
+            "operation callback reentry rewrote the sealed commit or lost the reentrant draft");
+        Require(DetachEditor(*f.editor),"op-reentry detach failed");
+    }
+
+    // A cancellation callback that reenters with a newer operation wins over
+    // the replacement that triggered it; the outer admission must not
+    // overwrite the reentrant record with its older serial.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-reentry draft failed");
+        int firstCallbacks=0,outerCallbacks=0,reentrantCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,outerError=RoiError::Unavailable;
+        RoiError reentrantError=RoiError::Unavailable;
+        bool reentrantAdmitted=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    reentrantAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                        [&](RoiOperationResult next){++reentrantCallbacks;reentrantError=next.error;})
+                        .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-reentry first admission failed");
+        Require(f.gate->WaitEntered(),"cancel-reentry worker did not enter");
+        auto operation=f.GetOperation();
+        operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};
+        Require(f.editor->SendOperationAsync(operation,false,
+                [&](RoiOperationResult result){++outerCallbacks;outerError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-reentry outer admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return reentrantCallbacks!=0;});
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled
+            && outerCallbacks==1 && outerError==RoiError::Cancelled
+            && reentrantAdmitted && reentrantCallbacks==1 && reentrantError==RoiError::None,
+            "cancellation callback reentry was overwritten by the outer admission");
+        Require(DetachEditor(*f.editor),"cancel-reentry detach failed");
+    }
+
+    // A pending commit's Cancelled callback may reenter with a new operation.
+    // Both old records are sealed before any callback, so the outer replacement
+    // cannot cancel the reentrant record: the reentrant operation completes
+    // once with None while the outer replacement settles Cancelled.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"commit-reentry draft failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        int operationACallbacks=0,commitACallbacks=0,bCallbacks=0,cCallbacks=0;
+        RoiError operationAError=RoiError::Unavailable,commitAError=RoiError::Unavailable;
+        RoiError bError=RoiError::Unavailable,cError=RoiError::Unavailable;
+        bool cAdmitted=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++operationACallbacks;operationAError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"commit-reentry operation A admission failed");
+        Require(f.gate->WaitEntered(),"commit-reentry worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitACallbacks;commitAError=result.error;
+                    cAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                        [&](RoiOperationResult next){++cCallbacks;cError=next.error;})
+                        .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"commit-reentry commit A admission failed");
+        auto operation=f.GetOperation();
+        operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};
+        Require(f.editor->SendOperationAsync(operation,false,
+                [&](RoiOperationResult result){++bCallbacks;bError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"commit-reentry operation B admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return cCallbacks!=0;});
+        Require(operationACallbacks==1 && operationAError==RoiError::Cancelled
+            && commitACallbacks==1 && commitAError==RoiError::Cancelled
+            && cAdmitted && cCallbacks==1 && cError==RoiError::None
+            && bCallbacks==1 && bError==RoiError::Cancelled
+            && f.data->GetDataGraph().commitId==before,
+            "commit cancellation reentry was overwritten or published by the outer replacement");
+        Require(DetachEditor(*f.editor),"commit-reentry detach failed");
+    }
+
+    // Caller ordering: Cancel seals the records, finishes ClearDraft, and only
+    // then delivers Cancelled. A reentrant Begin plus its new operation must
+    // survive the outer Cancel unchanged. The old worker is allowed to leave
+    // its prepare work first so the reentrant requests are not busy-rejected.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-order draft failed");
+        int firstCallbacks=0,newCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,newError=RoiError::Unavailable;
+        bool reentered=false,newAdmitted=false;
+        auto next=f.GetDraft();next.metadata.name="cancel-order reentrant";
+        // 可辨识的重入草稿：平移改为 (1,1,1)，仍在体域内。
+        next.definition.nodes.front().primitive.localToSource={1,0,0,1,0,1,0,1,0,0,1,1,0,0,0,1};
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    reentered=f.editor->SendRequest({RoiEditingAction::Begin,next}).error==RoiError::None;
+                    if(reentered)
+                        newAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                            [&](RoiOperationResult nextResult){++newCallbacks;newError=nextResult.error;})
+                            .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-order first admission failed");
+        Require(f.gate->WaitEntered(),"cancel-order worker did not enter");
+        f.gate->Release();
+        WaitPrepared(f.prepared);
+        Require(f.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,
+            "cancel-order Cancel failed");
+        const auto afterCancel=f.editor->GetState();
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled,
+            "cancel-order first record was not settled exactly once as Cancelled");
+        Require(reentered,"cancel-order reentrant Begin was rejected");
+        Require(newAdmitted,"cancel-order reentrant operation admission failed");
+        Require(afterCancel.hasDraft && afterCancel.draft
+            && afterCancel.draft->nodes.front().primitive.localToSource[3]==1.0
+            && afterCancel.draft->nodes.front().primitive.localToSource[7]==1.0,
+            "cancel-order reentrant draft did not survive the outer Cancel");
+        Require(newCallbacks==0,"cancel-order reentrant record was settled before its work finished");
+        PumpEditor(*f.editor,[&]{return newCallbacks!=0;});
+        Require(newCallbacks==1 && newError==RoiError::None && f.editor->GetState().hasDraft,
+            "reentrant operation was cancelled or lost by the outer Cancel");
+        Require(DetachEditor(*f.editor),"cancel-order detach failed");
+    }
+
+    // CancelOperation restores the edit state and clears the pending operation
+    // before delivery; a newer operation started from the Cancelled callback
+    // keeps its record and completes normally.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-op-order draft failed");
+        int firstCallbacks=0,newCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,newError=RoiError::Unavailable;
+        bool newAdmitted=false;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    newAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                        [&](RoiOperationResult nextResult){++newCallbacks;newError=nextResult.error;})
+                        .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-op-order first admission failed");
+        Require(f.gate->WaitEntered(),"cancel-op-order worker did not enter");
+        f.gate->Release();
+        WaitPrepared(f.prepared);
+        Require(f.editor->SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::None,
+            "cancel-op-order CancelOperation failed");
+        const auto afterCancel=f.editor->GetState();
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled && newAdmitted
+            && afterCancel.hasDraft && newCallbacks==0,
+            "CancelOperation cleared the reentrant record or settled after the restored state");
+        PumpEditor(*f.editor,[&]{return newCallbacks!=0;});
+        Require(newCallbacks==1 && newError==RoiError::None && f.editor->GetState().hasDraft,
+            "reentrant operation after CancelOperation did not complete");
+        Require(DetachEditor(*f.editor),"cancel-op-order detach failed");
+    }
+
+    // Source-mismatch tick: records sealed and the draft cleared before
+    // delivery. A reentrant Begin on the new revision and its operation must
+    // survive the rest of the tick.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"mismatch-order draft failed");
+        int firstCallbacks=0,newCallbacks=0;
+        RoiError firstError=RoiError::Unavailable,newError=RoiError::Unavailable;
+        bool reentered=false,newAdmitted=false;
+        RoiRequest next;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++firstCallbacks;firstError=result.error;
+                    reentered=f.editor->SendRequest({RoiEditingAction::Begin,next}).error==RoiError::None;
+                    if(reentered)
+                        newAdmitted=f.editor->SendOperationAsync(f.GetOperation(),true,
+                            [&](RoiOperationResult nextResult){++newCallbacks;newError=nextResult.error;})
+                            .status==RoiEditingAdmissionStatus::Accepted;})
+                .status==RoiEditingAdmissionStatus::Accepted,"mismatch-order first admission failed");
+        Require(f.gate->WaitEntered(),"mismatch-order worker did not enter");
+        f.gate->Release();
+        WaitPrepared(f.prepared);
+        vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+        std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+        const auto nextSource=f.data->SetPrimaryImage(image)->data->self;
+        next=f.GetDraft();next.definition.source=nextSource;next.metadata.name="mismatch reentrant";
+        f.main->source=nextSource;
+        Require(TickEditor(*f.editor),"mismatch-order tick failed");
+        const auto afterTick=f.editor->GetState();
+        Require(firstCallbacks==1 && firstError==RoiError::Cancelled && reentered && newAdmitted
+            && afterTick.hasDraft && afterTick.draft
+            && afterTick.draft->source==nextSource && newCallbacks==0,
+            "source-mismatch tick delivered before clearing or dropped the reentrant state");
+        PumpEditor(*f.editor,[&]{return newCallbacks!=0;});
+        Require(newCallbacks==1 && newError==RoiError::None && f.editor->GetState().hasDraft,
+            "reentrant operation after the source-mismatch tick did not complete");
+        Require(DetachEditor(*f.editor),"mismatch-order detach failed");
+    }
+
+    // Exception safety: ClearDraft's host call throws after the sealed record
+    // was removed. Cancel reports Unavailable, yet the record still terminates
+    // exactly once as Cancelled and the retry never settles it again.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"throw-cancel draft failed");
+        int callbacks=0;RoiError cancelled=RoiError::None;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++callbacks;cancelled=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"throw-cancel operation admission failed");
+        Require(f.gate->WaitEntered(),"throw-cancel worker did not enter");
+        f.gate->Release();WaitPrepared(f.prepared);
+        f.host->throwOnSetInputOwner=true;
+        const auto result=f.editor->SendRequest({RoiEditingAction::Cancel});
+        Require(result.error==RoiError::Unavailable,"throw-cancel did not report the injected host failure");
+        Require(callbacks==1 && cancelled==RoiError::Cancelled,
+            "throw-cancel did not settle the sealed record exactly once as Cancelled");
+        Require(!f.editor->GetState().hasDraft,"throw-cancel kept the draft after the injected failure");
+        Require(f.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,
+            "throw-cancel retry failed");
+        Require(callbacks==1,"throw-cancel retry settled the record again");
+        Require(DetachEditor(*f.editor),"throw-cancel detach failed");
+    }
+
+    // Exception safety on the source-mismatch tick: the tick propagates the
+    // injected host failure, but the sealed record is settled once; the retry
+    // tick must not settle it again.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"throw-tick draft failed");
+        int callbacks=0;RoiError cancelled=RoiError::None;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++callbacks;cancelled=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"throw-tick operation admission failed");
+        Require(f.gate->WaitEntered(),"throw-tick worker did not enter");
+        f.gate->Release();WaitPrepared(f.prepared);
+        vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+        std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+        const auto nextSource=f.data->SetPrimaryImage(image)->data->self;
+        f.main->source=nextSource;
+        f.host->throwOnSetInputOwner=true;
+        bool threw=false;
+        try {(void)TickEditor(*f.editor);} catch(...) {threw=true;}
+        Require(threw,"throw-tick did not propagate the injected host failure");
+        Require(callbacks==1 && cancelled==RoiError::Cancelled,
+            "throw-tick did not settle the sealed record exactly once as Cancelled");
+        Require(!f.editor->GetState().hasDraft,"throw-tick kept the draft after the injected failure");
+        Require(TickEditor(*f.editor),"throw-tick retry tick failed");
+        Require(callbacks==1,"throw-tick retry settled the record again");
+        Require(DetachEditor(*f.editor),"throw-tick detach failed");
+    }
+
+    // Exception safety on detach: the failed teardown propagates, keeps the
+    // attachment retryable, and settles the sealed record exactly once.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"throw-detach draft failed");
+        int callbacks=0;RoiError cancelled=RoiError::None;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++callbacks;cancelled=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"throw-detach operation admission failed");
+        Require(f.gate->WaitEntered(),"throw-detach worker did not enter");
+        f.gate->Release();WaitPrepared(f.prepared);
+        f.host->throwOnSetInputOwner=true;
+        bool threw=false;
+        try {(void)f.editor->DetachHost();} catch(...) {threw=true;}
+        Require(threw,"throw-detach did not propagate the injected host failure");
+        Require(callbacks==1 && cancelled==RoiError::Cancelled,
+            "throw-detach did not settle the sealed record exactly once as Cancelled");
+        Require(f.editor->GetState().isAttached,"throw-detach dropped the attachment before retry");
+        Require(DetachEditor(*f.editor),"throw-detach retry failed");
+        Require(callbacks==1,"throw-detach retry settled the record again");
+    }
+
+    // CancelSave terminates an already accepted deferred commit as Cancelled
+    // and must not publish it when the computation ends.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"cancel-save draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-save operation admission failed");
+        Require(f.gate->WaitEntered(),"cancel-save worker did not enter");
+        int commitCallbacks=0;RoiError commitError=RoiError::Unavailable;
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitCallbacks;commitError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"cancel-save commit admission failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        Require(f.editor->SendRequest({RoiEditingAction::CancelSave}).error==RoiError::None,
+            "cancel-save request failed");
+        Require(commitCallbacks==1 && commitError==RoiError::Cancelled,
+            "cancel-save did not settle the accepted commit Cancelled");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return !f.editor->GetState().isComputing;});
+        Require(f.data->GetDataGraph().commitId==before,
+            "cancel-save still published the deferred commit");
+        Require(DetachEditor(*f.editor),"cancel-save detach failed");
+    }
+
+    // Replacement settles the superseded record Cancelled exactly once.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async replacement draft failed");
+        int first=0,second=0;
+        RoiError firstError=RoiError::Unavailable,secondError=RoiError::Unavailable;
+        bool secondRoisEmpty=true;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++first;firstError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"first replacement admission failed");
+        Require(f.gate->WaitEntered(),"first replacement worker did not enter");
+        auto operation=f.GetOperation();
+        operation.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,0,RoiRadiusUnit::Voxels};
+        Require(f.editor->SendOperationAsync(operation,false,
+                [&](RoiOperationResult result){++second;secondError=result.error;
+                    secondRoisEmpty=result.rois.empty();})
+                .status==RoiEditingAdmissionStatus::Accepted,"replacement operation admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return second!=0;});
+        Require(first==1 && firstError==RoiError::Cancelled
+            && second==1 && secondError==RoiError::None && !secondRoisEmpty,
+            "operation replacement settlement was not exactly once or had the wrong result");
+        Require(DetachEditor(*f.editor),"async replacement detach failed");
+    }
+
+    // Clear settles the deferred commit Cancelled; empty callbacks still commit.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async clear draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"clear fixture operation admission failed");
+        Require(f.gate->WaitEntered(),"clear fixture worker did not enter");
+        int cancelled=0;RoiError clearError=RoiError::Unavailable;
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++cancelled;clearError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"clear fixture commit admission failed");
+        const auto before=f.data->GetDataGraph().commitId;
+        Require(f.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,
+            "async clear cancel failed");
+        Require(cancelled==1 && clearError==RoiError::Cancelled
+            && f.data->GetDataGraph().commitId==before,
+            "clear settlement was not exactly once with Cancelled or published data");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return !f.editor->GetState().isComputing;});
+        Require(DetachEditor(*f.editor),"async clear detach failed");
+    }
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async empty-callback draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"empty-callback operation admission failed");
+        Require(f.gate->WaitEntered(),"empty-callback worker did not enter");
+        const auto before=f.data->GetDataGraph().commitId;
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},{})
+                .status==RoiEditingAdmissionStatus::Accepted,"empty-callback commit admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return f.data->GetDataGraph().commitId!=before;});
+        Require(f.data->GetDataGraph().commitId==before+1,
+            "empty-callback deferred commit did not commit the draft");
+        Require(DetachEditor(*f.editor),"async empty-callback detach failed");
+    }
+
+    // Worker failure reaches both the operation and the deferred commit record.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async worker-failure draft failed");
+        int operationCallbacks=0,commitCallbacks=0;
+        RoiError operationError=RoiError::None,commitError=RoiError::None;
+        auto bad=f.GetOperation();
+        bad.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,-1,RoiRadiusUnit::Voxels};
+        Require(f.editor->SendOperationAsync(bad,true,
+                [&](RoiOperationResult result){++operationCallbacks;operationError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"worker-failure operation admission failed");
+        Require(f.gate->WaitEntered(),"worker-failure worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){++commitCallbacks;commitError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"worker-failure commit admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return commitCallbacks!=0;});
+        Require(operationCallbacks==1 && operationError==RoiError::InvalidRequest
+            && commitCallbacks==1 && commitError==RoiError::InvalidRequest,
+            "worker failure terminals were not delivered or had the wrong error");
+        Require(DetachEditor(*f.editor),"async worker-failure detach failed");
+    }
+
+    // Detach failure (blocked worker) and the later success both keep the
+    // settlement single-shot.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async detach draft failed");
+        int callbacks=0;RoiError detachError=RoiError::None;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,
+                [&](RoiOperationResult result){++callbacks;detachError=result.error;})
+                .status==RoiEditingAdmissionStatus::Accepted,"detach fixture operation admission failed");
+        Require(f.gate->WaitEntered(),"detach fixture worker did not enter");
+        Require(!f.editor->DetachHost() && f.editor->GetState().isAttached,
+            "blocked detach unexpectedly succeeded");
+        Require(callbacks==1 && detachError==RoiError::Cancelled,
+            "failed detach did not settle the accepted record as Cancelled");
+        f.gate->Release();
+        Require(DetachEditor(*f.editor),"async detach retry failed");
+        Require(callbacks==1,"detach settlement was repeated");
+    }
+
+    // Reentrant and throwing callbacks: the record seals before invocation, so a
+    // reentrant request is admitted and a thrown exception cannot re-settle it.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async reentrant draft failed");
+        int commits=0;bool reentered=false;RoiError reentrantError=RoiError::Unavailable;
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"reentrant operation admission failed");
+        Require(f.gate->WaitEntered(),"reentrant worker did not enter");
+        Require(f.editor->SendRequestAsync({RoiEditingAction::Commit},
+                [&](RoiResult result){
+                    ++commits;reentrantError=result.error;
+                    RoiEditingRequest next;next.action=RoiEditingAction::Begin;next.draft=f.GetDraft();
+                    reentered=f.editor->SendRequestAsync(next,[&](RoiResult){})
+                        .status==RoiEditingAdmissionStatus::Accepted;
+                })
+                .status==RoiEditingAdmissionStatus::Accepted,"reentrant commit admission failed");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return commits!=0;});
+        Require(commits==1 && reentrantError==RoiError::None && reentered,
+            "reentrant async request from a callback failed or the record was not sealed");
+        // The reentrant callback already opened a new draft; use a synchronous
+        // draft action so the throwing callback tests completion isolation
+        // instead of a duplicate Begin.
+        Require(f.editor->SendRequestAsync({RoiEditingAction::SetMetadata,f.GetDraft()},
+                [](RoiResult){throw std::runtime_error("async callback throw");})
+                .status==RoiEditingAdmissionStatus::Accepted,"throwing callback admission failed");
+        Require(f.editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None
+            && f.editor->SendRequest({RoiEditingAction::Begin,f.GetDraft()}).error==RoiError::None,
+            "throwing callback broke the editor");
+        Require(DetachEditor(*f.editor),"async reentrant detach failed");
+    }
+
+    // SendInput route: roi.commit during computation is admitted through the
+    // async contract and publishes on the owner tick.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"async input draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"input fixture operation admission failed");
+        Require(f.gate->WaitEntered(),"input fixture worker did not enter");
+        InteractionEvent event;event.viewId="main";event.eventKind=InteractionEventKind::PrimaryPress;
+        event.x=1;event.y=1;
+        const auto press=f.host->binding.onAction("roi.commit",event,{});
+        Require(press.isHandled && press.isSucceeded,
+            "input commit was not admitted during computation");
+        const auto trigger=f.host->binding.onTrigger("roi.commit",ActionContext{});
+        Require(trigger.GetAdmission()==ActionAdmissionStatus::Accepted,
+            "trigger commit was not admitted during computation");
+        const auto before=f.data->GetDataGraph().commitId;
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return f.data->GetDataGraph().commitId!=before;});
+        Require(f.data->GetDataGraph().commitId==before+1,
+            "input-routed async commit did not publish the draft");
+        Require(DetachEditor(*f.editor),"async input detach failed");
+    }
+
+    // Sync admission must reject deferred actions without side effects. This
+    // window has isComputing=true; isSaving is asserted unchanged as well.
+    {
+        AsyncEditorFixture f;
+        Require(f.BeginDraft(),"sync no-side-effect draft failed");
+        Require(f.editor->SendOperationAsync(f.GetOperation(),true,{})
+                .status==RoiEditingAdmissionStatus::Accepted,"sync no-side-effect operation admission failed");
+        Require(f.gate->WaitEntered(),"sync no-side-effect worker did not enter");
+        RoiEditingRequest commit;commit.action=RoiEditingAction::Commit;
+        commit.draft=f.GetDraft();commit.output=RoiOutputMode::UpdateTarget;
+        commit.primitive=f.GetDraft().definition.nodes.front().primitive;
+        commit.selection=RoiSelectionMode::Add;
+        const auto beforeState=f.editor->GetState();
+        const auto beforeCommit=f.data->GetDataGraph().commitId;
+        const auto sync=f.editor->SendRequest(commit);
+        const auto afterState=f.editor->GetState();
+        Require(sync.error==RoiError::InvalidRequest
+            && afterState.hasDraft==beforeState.hasDraft
+            && afterState.output==beforeState.output
+            && afterState.selection==beforeState.selection
+            && afterState.operation.error==beforeState.operation.error
+            && afterState.operation.rois.size()==beforeState.operation.rois.size()
+            && afterState.error==beforeState.error
+            && afterState.isComputing==beforeState.isComputing
+            && afterState.isSaving==beforeState.isSaving
+            && f.data->GetDataGraph().commitId==beforeCommit,
+            "deferred sync commit mutated draft state or preserved no side-effect bound");
+        RoiEditingRequest begin;begin.action=RoiEditingAction::BeginOperation;
+        begin.operation=f.GetOperation();
+        RoiEditingRequest update;update.action=RoiEditingAction::SetOperation;
+        update.operation=f.GetOperation();
+        Require(f.editor->SendRequest(begin).error==RoiError::InvalidRequest
+            && f.editor->SendRequest(update).error==RoiError::InvalidRequest
+            && f.editor->GetState().isComputing==beforeState.isComputing,
+            "sync operation entry admitted work instead of rejecting admission");
+        int callbacks=0;
+        // The rich commit above is intentionally invalid for UpdateTarget on a
+        // Create draft; the async control must use a legal minimal Commit so it
+        // exercises admission, not ApplyCommitRequest rejection.
+        RoiEditingRequest asyncCommit;asyncCommit.action=RoiEditingAction::Commit;
+        Require(f.editor->SendRequestAsync(asyncCommit,[&](RoiResult){++callbacks;})
+                .status==RoiEditingAdmissionStatus::Accepted,"async control admission failed in busy window");
+        Require(callbacks==0,"async control completed before the worker gate");
+        f.gate->Release();
+        PumpEditor(*f.editor,[&]{return callbacks!=0;});
+        Require(callbacks==1,"async control did not complete exactly once");
+        Require(DetachEditor(*f.editor),"sync no-side-effect detach failed");
+    }
+}
+
 int main(int argc,char** argv)
 {
 #ifdef _MSC_VER
@@ -1975,7 +2840,10 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="implicit-begin"){TestAdaptiveImplicitBegin();return 0;}
         if(argc==2&&std::string(argv[1])=="control-points"){TestControlPointEditing();return 0;}
         if(argc==2&&std::string(argv[1])=="control-point-widget"){return GetRoiControlPointWidgetFailures();}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestCommittedComplexDisplayStatus();TestControlPointEditing();
+        if(argc==2&&std::string(argv[1])=="roi-prepared-candidate"){TestPreparedRoiCandidateContract();return 0;}
+        if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
+        if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

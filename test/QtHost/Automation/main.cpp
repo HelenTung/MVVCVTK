@@ -77,7 +77,7 @@ int main(int argc, char* argv[])
                 if(!Manual::GetFlowText(record,false).contains(reason))throw std::runtime_error("integer-only ROI error missing from normal feedback");
             }
             if(!Manual::GetRoiErrorText(0).isEmpty() || !Manual::GetRoiErrorText(255).contains("255"))throw std::runtime_error("ROI success/unknown mapping is misleading");
-            std::cout<<"RoiUiText: 14 error mappings, success and unknown passed\n";return 0;
+            std::cout<<"RoiUiText: 13 error mappings, success and unknown passed\n";return 0;
         }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     }
     // 并发记录分发压力：同样不需要 QApplication，只用 QtCore 与记录写入器。

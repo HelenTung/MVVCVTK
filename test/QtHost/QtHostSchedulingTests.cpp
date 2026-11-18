@@ -4,6 +4,7 @@
 #include "Manual/Support/QtOwnerTaskQueue.h"
 #if defined(MVVCVTK_TEST_GAP)
 #include "Host/GapHostFeature.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #endif
 #if defined(MVVCVTK_TEST_CROP)
 #include "Host/CropHostFeature.h"
@@ -126,8 +127,7 @@ void DumpSchedulingState(
         for (const auto& view : render->views) {
             std::cerr << "  render.view=" << view.viewId
                       << " status=" << static_cast<int>(view.status)
-                      << " sceneEpoch=" << view.sceneEpoch
-                      << " durationUs=" << view.durationUs << '\n';
+                      << " sceneEpoch=" << view.sceneEpoch << '\n';
         }
     } else {
         std::cerr << "  render=<none>\n";
@@ -372,9 +372,10 @@ bool TestScheduling()
     windowB->SetReadyForRendering(false);
     const auto hiddenFrames = state->frames;
     int imageReads = 0;
-    valid &= Check(session->StartImageRead({}, [&](ImageReadResult result) {
+    valid &= Check(session->StartImageReadAdmission({}, [&](ImageReadResult result) {
         if (result.error == ImageReadError::None) ++imageReads;
-    }) == ImageReadAdmission::Accepted && Wait([&] { return imageReads == 1; }),
+    }).status == ImageReadAdmissionStatus::Accepted
+        && Wait([&] { return imageReads == 1; }),
         "image read wakes with all windows hidden");
     QTemporaryDir exportDirectory;
     HostDataExportRequest exportRequest;
@@ -429,7 +430,7 @@ bool TestScheduling()
     if(gapCallbacks==0) {
         std::cerr<<"Gap timeout: notifications="<<state->notifications<<", updates="<<state->updates
             <<", hostStatus="<<int(state->lastUpdate.status)<<", deferred="<<state->deferredUpdates<<'\n';
-        for(const auto& operation:gap->GetOperationStates())
+        for(const auto& operation:FeatureInternal::GetOperationStates(gap.get()))
             std::cerr<<"Gap operation status="<<int(operation.status)<<", revision="<<operation.stateRevision<<'\n';
     }
     valid &= Check(session->DetachFeature(*gap), "Gap detach");

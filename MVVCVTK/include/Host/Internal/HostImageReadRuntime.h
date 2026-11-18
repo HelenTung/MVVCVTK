@@ -1,5 +1,6 @@
 #pragma once
 #include "Data/ImageReadTypes.h"
+#include "Host/Internal/ImageReadAdmissionInternal.h"
 #include <functional>
 #include <memory>
 class AbstractDataManager;
@@ -12,7 +13,7 @@ public:
     ~HostImageReadRuntime();
     HostImageReadRuntime(const HostImageReadRuntime&) = delete;
     HostImageReadRuntime& operator=(const HostImageReadRuntime&) = delete;
-    ImageReadAdmission StartImageRead(const std::shared_ptr<AbstractDataManager>& data,
+    HostInternal::ImageReadAdmission StartImageRead(const std::shared_ptr<AbstractDataManager>& data,
         const std::shared_ptr<AppTaskExecutor>& executor, ImageReadRequest request,
         std::function<void(ImageReadResult)> onComplete);
     void SendComplete(bool isStopping) noexcept;

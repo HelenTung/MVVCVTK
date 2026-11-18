@@ -11,9 +11,10 @@ TimeUpdateHandler::TimeUpdateHandler(RenderUpdatePort* updatePort,
 {
 }
 
-InteractionResult TimeUpdateHandler::Send(const InteractionEvent& eve)
+InteractionInternal::RouterInteractionResult TimeUpdateHandler::Send(
+    const InteractionInternal::RouterEvent& eve)
 {
-    if (eve.eventKind != InteractionEventKind::Timer) {
+    if (eve.routerKind != InteractionInternal::RouterEventKind::Timer) {
         return {};
     }
 

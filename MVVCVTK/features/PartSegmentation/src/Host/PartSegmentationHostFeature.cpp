@@ -8,9 +8,14 @@
 #include "Render/Contracts/OverlayService.h"
 #include "Model/PartCatalog.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/VtkPreparedDataView.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/PartCaptureGuard.h"
 #include "Services/PartSegmentationService.h"
 
 #include <vtkImageData.h>
+#include <iostream>
 #include <vtkMatrix3x3.h>
 
 #include <algorithm>
@@ -20,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <iomanip>
 #include <locale>
 #include <memory>
@@ -251,16 +257,59 @@ PartSegmentationResult BuildResult(
 
 } // namespace
 
-class PartSegmentationHostFeature::Impl final {
+class PartSegmentationHostFeature::Impl final : public FeatureInternal::OperationStateProvider, public FeatureInternal::PartCaptureGuard {
 public:
+    ~Impl()
+    {
+        if (m_registeredFeature && m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
+            FeatureInternal::UnregisterAttachedPartCaptureGuard(m_registeredFeature, m_attachmentId);
+        }
+    }
+    // noexcept override: lookups compare string_view against existing keys and
+    // never allocate, so a late teardown callback cannot call std::terminate.
+    std::map<std::string, std::uint64_t>::iterator FindCaptureByView(
+        std::string_view viewId) noexcept
+    {
+        for (auto view = m_activeCaptureByView.begin();
+            view != m_activeCaptureByView.end(); ++view) {
+            if (std::string_view(view->first) == viewId) return view;
+        }
+        return m_activeCaptureByView.end();
+    }
+    void CommitProvisional(std::string_view viewId,
+        const HostSemanticTarget& target) noexcept override
+    {
+        const auto view = FindCaptureByView(viewId);
+        if (view == m_activeCaptureByView.end()) return;
+        const auto capture = m_activeCaptures.find(view->second);
+        if (capture == m_activeCaptures.end()
+            || capture->second.publicTarget.objectId != target.objectId) return;
+        capture->second.isCommitted = true;
+    }
+    void RollbackProvisional(std::string_view viewId,
+        const HostSemanticTarget& target) noexcept override
+    {
+        const auto view = FindCaptureByView(viewId);
+        if (view == m_activeCaptureByView.end()) return;
+        const auto capture = m_activeCaptures.find(view->second);
+        if (capture == m_activeCaptures.end() || capture->second.isCommitted
+            || capture->second.publicTarget.objectId != target.objectId) return;
+        m_activeCaptures.erase(capture);
+        m_activeCaptureByView.erase(view);
+    }
     explicit Impl(PartSegmentationConfig value)
         : m_config(std::move(value))
     {
         m_state.isOverlayVisible = m_config.isOverlayVisible;
     }
 
-    bool AttachHost(const HostFeatureContext& context);
+    bool AttachHost(const HostFeatureContext& context,
+        std::weak_ptr<PartSegmentationHostFeature> owner);
     bool AttachInput(std::weak_ptr<PartSegmentationHostFeature> owner);
+    // Fresh-attach failure rollback: clears attach-side state without calling
+    // host DetachInput, data transactions or business callbacks; idempotent.
+    void RollbackFreshAttach() noexcept;
     bool DetachHost();
     bool OnHostTick();
     PartSegmentationAdmission SendRequest(
@@ -270,7 +319,13 @@ public:
         DataRevisionRef resultSet,
         PartSegmentationCallback onComplete);
     PartSegmentationState GetState() const;
-    std::vector<FeatureOperationState> GetOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetPublicOperationStates() const;
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return GetPublicOperationStates();
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
     PartSegmentationAdmission SendEditRequest(PartEditRequest request,
         PartSegmentationCallback onComplete);
     std::shared_ptr<const PartEditPreview> GetEditPreview() const;
@@ -285,7 +340,7 @@ public:
     PartMutationResult SetPreviousPart(std::uint64_t expectedCatalogRevision);
     PartMutationResult SetPartState(const HostSemanticTarget& target,
         const PartStatePatch& patch, std::uint64_t expectedCatalogRevision);
-    std::optional<HostSemanticTarget> GetInputTarget(const InteractionEvent& event) const;
+    std::optional<HostSemanticTarget> GetInputTarget(const InteractionEvent& event);
     InteractionResult SendTargetInput(const InteractionEvent& event, const HostSemanticTarget& target);
 
 private:
@@ -313,6 +368,17 @@ private:
         HostSemanticTarget target;
         std::uint64_t catalogRevision = 0;
     };
+    struct CapturedPartTarget final {
+        std::uint64_t captureId = 0;
+        HostSemanticTarget publicTarget;
+        std::uint64_t resultRevision = 0;
+        std::uint64_t catalogRevision = 0;
+        std::uint64_t attachmentGeneration = 0;
+        bool isCommitted = false;
+    };
+    std::map<std::uint64_t, CapturedPartTarget> m_activeCaptures;
+    std::map<std::string, std::uint64_t> m_activeCaptureByView;
+    std::uint64_t m_nextCaptureId = 0;
     static std::string GetObjectText(const PartObjectId& id);
     bool ClearPreview();
 
@@ -332,7 +398,7 @@ private:
         const std::vector<DataExpectation>& editExpected = {},
         const DataProvenance* editProvenance = nullptr,
         DataSnapshot* publishedLabels = nullptr,
-        DataPreparedResource resource = {},
+        DataInternal::PreparedResource resource = {},
         bool keepPreviousScopes = false);
     bool GetHistoryBytes(std::size_t& bytes,
         const std::shared_ptr<const std::vector<PartLabelId>>& additionalLabels = {});
@@ -385,10 +451,10 @@ private:
     mutable std::mutex m_stateMutex;
     PartSegmentationState m_state;
     PartSegmentationState m_stateBeforeRequest;
-    FeatureOperationState m_operation;
+    HostInternal::FeatureOperationState m_operation;
     std::string m_requestParameters;
-    FeatureOperationState m_displayOperation;
-    FeatureOperationState m_resultOperation;
+    HostInternal::FeatureOperationState m_displayOperation;
+    HostInternal::FeatureOperationState m_resultOperation;
     DataRevisionRef m_displayLabels;
     DataRevisionRef m_displayResultSet;
     bool m_hasDisplayPending = false;
@@ -473,7 +539,7 @@ bool PartSegmentationHostFeature::Impl::AttachInput(
     binding.onTargetInput = [owner](const InteractionEvent& event, const HostSemanticTarget& target) {
         const auto feature = owner.lock();
         return feature && feature->m_impl ? feature->m_impl->SendTargetInput(event, target)
-            : InteractionResult{ true, true, true, InteractionFailureReason::None };
+            : InteractionResult{ true, true, true };
     };
     InteractionActionInfo select;select.actionId="partSegmentation.select";select.ownerId=binding.featureId;
     select.bindings.push_back({std::string(PartSelectionBindingKeys::Select),{InputTriggerKind::PointerPress,InputMouseButton::Primary},true,{},"target:part",{InputTriggerKind::PointerPress}});
@@ -486,12 +552,14 @@ bool PartSegmentationHostFeature::Impl::AttachInput(
 }
 
 std::optional<HostSemanticTarget> PartSegmentationHostFeature::Impl::GetInputTarget(
-    const InteractionEvent& event) const
+    const InteractionEvent& event)
 {
     if (!m_isAttached || !GetIsOwnerThread() || m_isClosing || !m_host || !m_views
         || !m_activeLabels || !m_activeLabels->data || m_activeRequestId != 0
         || m_editCandidate || m_isPublishing.load(std::memory_order_acquire)
 ) return std::nullopt;
+    if (m_activeCaptureByView.find(event.viewId) != m_activeCaptureByView.end())
+        return std::nullopt;
     const auto snapshot = GetPartSetSnapshot();
     auto target = m_host->GetDisplayTarget(event.viewId, "parts");
     if (!snapshot || snapshot->isStale || !target
@@ -507,7 +575,26 @@ std::optional<HostSemanticTarget> PartSegmentationHostFeature::Impl::GetInputTar
         [&](const auto& value) { return value.labelId == *label; });
     if (part == snapshot->parts.end() || !part->presentation.isVisible) return std::nullopt;
     target->objectId = GetObjectText(part->binding.object.objectId);
+    // Phase 1 public projection; the private capture is the authoritative
+    // per-gesture identity until B4.
     target->resultRevision = part->binding.resultRevision;
+    const auto captureId = ++m_nextCaptureId;
+    CapturedPartTarget capture;
+    capture.captureId = captureId;
+    capture.publicTarget = *target;
+    capture.resultRevision = part->binding.resultRevision;
+    capture.catalogRevision = snapshot->catalogRevision;
+    capture.attachmentGeneration = m_attachmentId;
+    m_activeCaptures.emplace(captureId, std::move(capture));
+    try {
+        m_activeCaptureByView.emplace(event.viewId, captureId);
+    }
+    catch (...) {
+        // Keep both indexes consistent so a failed insertion cannot strand an
+        // unreachable capture until Detach.
+        m_activeCaptures.erase(captureId);
+        throw;
+    }
     return target;
 }
 
@@ -517,10 +604,17 @@ PartMutationResult PartSegmentationHostFeature::Impl::SetPartState(
 {
     const auto snapshot = GetPartSetSnapshot();
     if (!m_isAttached || !GetIsOwnerThread() || m_isClosing) return { PartMutationStatus::Unavailable, 0 };
+    const auto captureView = m_activeCaptureByView.find(target.display.viewId);
+    const auto captureIt = captureView == m_activeCaptureByView.end()
+        ? m_activeCaptures.end() : m_activeCaptures.find(captureView->second);
+    if (captureIt == m_activeCaptures.end()
+        || captureIt->second.publicTarget.display.featureId != target.display.featureId
+        || captureIt->second.publicTarget.objectId != target.objectId)
+        return { PartMutationStatus::StaleReference, snapshot ? snapshot->catalogRevision : 0 };
     if (!snapshot || !m_host || !m_host->GetSemanticTargetValid(target)
         || !m_activeLabels || !m_activeLabels->data
         || target.display.data != m_activeLabels->data->self
-        || target.resultRevision != snapshot->resultRevision)
+        || captureIt->second.resultRevision != snapshot->resultRevision)
         return { PartMutationStatus::StaleReference, snapshot ? snapshot->catalogRevision : 0 };
     const auto part = std::find_if(snapshot->parts.begin(), snapshot->parts.end(),
         [&](const auto& value) { return GetObjectText(value.binding.object.objectId) == target.objectId; });
@@ -557,55 +651,75 @@ InteractionResult PartSegmentationHostFeature::Impl::SendTargetInput(
     const InteractionEvent& event, const HostSemanticTarget& target)
 {
     const auto result = [](const bool isSucceeded) {
-        return InteractionResult{ true, true, isSucceeded,
-            isSucceeded ? InteractionFailureReason::None : InteractionFailureReason::StateRejected };
+        return InteractionResult{ true, true, isSucceeded };
     };
-    if (event.eventKind == InteractionEventKind::Cancel) return result(ClearPreview());
+    const auto captureView = m_activeCaptureByView.find(event.viewId);
+    const auto captureId = captureView == m_activeCaptureByView.end() ? 0 : captureView->second;
+    const auto captureIt = captureId == 0 ? m_activeCaptures.end() : m_activeCaptures.find(captureId);
+    const auto eraseCapture = [&] {
+        if (captureId != 0) m_activeCaptures.erase(captureId);
+        if (captureView != m_activeCaptureByView.end()) m_activeCaptureByView.erase(captureView);
+    };
+    if (event.eventKind == InteractionEventKind::Cancel) {
+        const bool cleared = ClearPreview();
+        if (cleared) eraseCapture();
+        return result(cleared);
+    }
     if (!m_isAttached || !GetIsOwnerThread() || m_isClosing) return result(false);
     if (m_editCandidate || m_isPublishing.load(std::memory_order_acquire)) return result(false);
     if (event.eventKind == InteractionEventKind::PointerMove) return result(true);
+    if (captureIt == m_activeCaptures.end()
+        || captureIt->second.publicTarget.display.viewId != target.display.viewId
+        || captureIt->second.publicTarget.display.featureId != target.display.featureId
+        || captureIt->second.publicTarget.objectId != target.objectId)
+        return result(false);
+    auto capturedTarget = target;
+    capturedTarget.resultRevision = captureIt->second.resultRevision;
     if (event.eventKind == m_previewReleaseKind) {
-        if (!m_preview) return result(true);
+        if (!m_preview) { eraseCapture(); return result(true); }
         const auto revision = m_preview->catalogRevision;
         if (!ClearPreview()) return result(false);
         PartStatePatch patch;
         patch.isSelected = true;
-        return result(SetPartState(target, patch, revision).status == PartMutationStatus::Succeeded);
+        const auto status = SetPartState(capturedTarget, patch, revision).status;
+        eraseCapture();
+        return result(status == PartMutationStatus::Succeeded);
     }
     if(event.actionId!="partSegmentation.select"||event.eventKind!=InteractionEventKind::PrimaryPress&&event.eventKind!=InteractionEventKind::SecondaryPress&&event.eventKind!=InteractionEventKind::MiddlePress)return {};
-    if (!ClearPreview() || !m_host || !m_host->GetSemanticTargetValid(target)
-        || !m_catalogView) return result(false);
+    if (!ClearPreview() || !m_host || !m_host->GetSemanticTargetValid(capturedTarget)
+        || !m_catalogView) { eraseCapture(); return result(false); }
     const auto snapshot = GetPartSetSnapshot();
-    if (!snapshot || snapshot->resultRevision != target.resultRevision) return result(false);
+    if (!snapshot || snapshot->resultRevision != capturedTarget.resultRevision) { eraseCapture(); return result(false); }
     const auto part = std::find_if(snapshot->parts.begin(), snapshot->parts.end(),
-        [&](const auto& value) { return GetObjectText(value.binding.object.objectId) == target.objectId; });
-    if (part == snapshot->parts.end()) return result(false);
+        [&](const auto& value) { return GetObjectText(value.binding.object.objectId) == capturedTarget.objectId; });
+    if (part == snapshot->parts.end()) { eraseCapture(); return result(false); }
     try {
         auto candidate = *m_catalogView;
         PartStatePatch patch;
         patch.isSelected = true;
         if (SetPartCatalogState(candidate, part->binding, patch, snapshot->catalogRevision).status
-            != PartMutationStatus::Succeeded) return result(false);
+            != PartMutationStatus::Succeeded) { eraseCapture(); return result(false); }
         const auto previous = BuildPartRenderStateTable(*m_catalogView);
         const auto next = BuildPartRenderStateTable(candidate);
-        if (!previous || !next) return result(false);
-        SelectionPreview preview{ target, snapshot->catalogRevision };
+        if (!previous || !next) { eraseCapture(); return result(false); }
+        SelectionPreview preview{ capturedTarget, snapshot->catalogRevision };
         std::vector<std::shared_ptr<PartOverlayControl>> controls;
         for (const auto& binding : m_bindings) controls.push_back(binding.control);
-        if (!SetPartStates(controls, *next, *previous)) return result(false);
+        if (!SetPartStates(controls, *next, *previous)) { eraseCapture(); return result(false); }
         m_preview = std::move(preview);
         m_previewReleaseKind = event.eventKind == InteractionEventKind::MiddlePress ? InteractionEventKind::MiddleRelease : event.eventKind == InteractionEventKind::PrimaryPress
             ? InteractionEventKind::PrimaryRelease
             : InteractionEventKind::SecondaryRelease;
         if (!SendSceneDelta(GetNextRequestId(), FeatureScenePriority::Overlay,
-                m_activeSource, m_activeViews)) { (void)ClearPreview(); return result(false); }
+                m_activeSource, m_activeViews)) { (void)ClearPreview(); eraseCapture(); return result(false); }
         return result(true);
     }
-    catch (...) { (void)ClearPreview(); return result(false); }
+    catch (...) { (void)ClearPreview(); eraseCapture(); return result(false); }
 }
 
 bool PartSegmentationHostFeature::Impl::AttachHost(
-    const HostFeatureContext& context)
+    const HostFeatureContext& context,
+    std::weak_ptr<PartSegmentationHostFeature> owner)
 {
     if (m_isAttached || !context.views || !context.data || !context.host
         || WorkLimit(m_config.maxWorkingBytes) == 0
@@ -616,34 +730,78 @@ bool PartSegmentationHostFeature::Impl::AttachHost(
         || (WorkLimit(m_config.editTimeoutMs).GetValue() && WorkLimit(m_config.editTimeoutMs) > 86400000)) {
         return false;
     }
-    m_data = context.data;
-    if (!SetDataTypes()) {
-        m_data.reset();
-        return false;
-    }
     try {
+        m_data = context.data;
+        if (!SetDataTypes()) {
+            m_data.reset();
+            return false;
+        }
         m_service = std::make_unique<PartSegmentationService>(
             [weakHost = std::weak_ptr<FeatureHostControl>(context.host)] {
                 if (const auto host = weakHost.lock())
                     (void)host->SendWorkAvailable();
             });
+        m_views = context.views;
+        m_host = context.host;
+        m_ownerThread = std::this_thread::get_id();
+        m_isActiveViewClearPending = false;
+        m_operation = {};
+        m_displayOperation = {};
+        m_resultOperation = {};
+        m_displayLabels = {};
+        m_displayResultSet = {};
+        m_hasDisplayPending = false;
+        // Input binding is the last fallible attach step; commit attached only after it.
+        if (!AttachInput(std::move(owner))) {
+            RollbackFreshAttach();
+            return false;
+        }
+        m_isAttached = true;
+        return true;
     }
     catch (...) {
-        m_data.reset();
+        RollbackFreshAttach();
         return false;
     }
-    m_views = context.views;
-    m_host = context.host;
-    m_ownerThread = std::this_thread::get_id();
+}
+
+void PartSegmentationHostFeature::Impl::RollbackFreshAttach() noexcept
+{
+    m_isAttached = false;
+    m_isInputAttached = false;
+    m_isClosing = false;
+    m_isStopRequested = false;
+    m_isSourceChanged = false;
     m_isActiveViewClearPending = false;
+    if (m_service) m_service->StopRequest();
+    m_service.reset();
+    m_requestSource.reset();
+    m_activeSource.reset();
+    m_surfaceProduct.reset();
+    m_labelImage = nullptr;
+    m_labelValues.reset();
+    m_catalogView.reset();
+    m_requestViews.clear();
+    m_activeViews.clear();
+    m_startCallback = nullptr;
+    m_activeRequestId = 0;
     m_operation = {};
     m_displayOperation = {};
     m_resultOperation = {};
     m_displayLabels = {};
     m_displayResultSet = {};
     m_hasDisplayPending = false;
-    m_isAttached = true;
-    return true;
+    m_preview.reset();
+    m_editRequest.reset();
+    m_editCandidate.reset();
+    m_editPreview.reset();
+    m_previewRetained.clear();
+    m_activeCaptures.clear();
+    m_activeCaptureByView.clear();
+    m_views.reset();
+    m_data.reset();
+    m_host.reset();
+    m_ownerThread = {};
 }
 
 bool PartSegmentationHostFeature::Impl::DetachHost()
@@ -706,6 +864,8 @@ bool PartSegmentationHostFeature::Impl::DetachHost()
     m_ownerThread = {};
     m_isAttached = false;
     m_isClosing = false;
+    m_activeCaptures.clear();
+    m_activeCaptureByView.clear();
     PartSegmentationState idle;
     idle.isOverlayVisible = m_config.isOverlayVisible;
     SetPublishedState(std::move(idle), {});
@@ -862,7 +1022,7 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendRequest(
         m_requestParameters = std::move(canonicalParameters);
         m_operation.operation = { std::string(featureId), m_host->GetAttachmentId(), requestId };
         m_operation.stateRevision = 1;
-        m_operation.status = FeatureRunStatus::Preparing;
+        m_operation.status = HostInternal::FeatureRunStatus::Preparing;
         m_operation.inputs = { { "source-volume", m_requestSource->data->self } };
         if (expectedResultRevision != 0) {
             m_operation.inputs.push_back({ "previous-labels", m_stateBeforeRequest.labelMap });
@@ -994,17 +1154,17 @@ PartSegmentationState PartSegmentationHostFeature::Impl::GetState() const
     return state;
 }
 
-std::vector<FeatureOperationState> PartSegmentationHostFeature::Impl::GetOperationStates() const
+std::vector<HostInternal::FeatureOperationState> PartSegmentationHostFeature::Impl::GetPublicOperationStates() const
 {
     if (!m_isAttached || !GetIsOwnerThread() || m_isClosing) return {};
-    std::vector<FeatureOperationState> states;
+    std::vector<HostInternal::FeatureOperationState> states;
     if (m_operation.operation.requestId != 0) {
         auto current = m_operation;
         const auto execution = m_service
             ? m_service->GetExecutionState(current.operation.requestId) : std::nullopt;
         if (execution && m_activeRequestId != 0) {
             current.stateRevision += execution->stateRevision;
-            if (m_activeRequestId != 0 && execution->status != FeatureRunStatus::Idle) {
+            if (m_activeRequestId != 0 && execution->status != HostInternal::FeatureRunStatus::Idle) {
                 current.status = execution->status;
                 current.progress = execution->progress;
             }
@@ -1056,8 +1216,8 @@ void PartSegmentationHostFeature::Impl::ClearEditState()
 
 void PartSegmentationHostFeature::Impl::CancelEditComplete(std::uint64_t previewId)
 {
-    if (m_operation.operation.requestId == previewId && m_operation.status == FeatureRunStatus::Ready) {
-        m_operation.status = FeatureRunStatus::Cancelled;
+    if (m_operation.operation.requestId == previewId && m_operation.status == HostInternal::FeatureRunStatus::Ready) {
+        m_operation.status = HostInternal::FeatureRunStatus::Cancelled;
         ++m_operation.stateRevision;
     }
     const std::lock_guard<std::mutex> lock(m_pendingCompleteMutex);
@@ -1405,7 +1565,7 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::ActivateResult(
     m_operation = {};
     m_operation.operation = {std::string(featureId), m_host->GetAttachmentId(), requestId};
     m_operation.stateRevision = 1;
-    m_operation.status = FeatureRunStatus::Succeeded;
+    m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
     m_operation.progress = 1.0;
     m_operation.inputs = {{"source-volume", source->data->self}, {"labels", *labelRef},
         {"parts", *tableRef}, {"catalog", *catalogRef}, {"result-set", resultSet}};
@@ -1537,10 +1697,10 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendEditRequest(
         const auto requestId = GetNextRequestId();
         job.requestId = requestId;
         auto requestViews = m_activeViews;
-        FeatureOperationState operation;
+        HostInternal::FeatureOperationState operation;
         operation.operation = {std::string(featureId), m_host->GetAttachmentId(), requestId};
         operation.stateRevision = 1;
-        operation.status = FeatureRunStatus::Preparing;
+        operation.status = HostInternal::FeatureRunStatus::Preparing;
         operation.inputs = {{"source-volume", m_activeSource->data->self}};
         operation.inputs.insert(operation.inputs.end(), inputs.begin(), inputs.end());
         const auto admission = m_service->StartEdit(std::move(job));
@@ -1619,7 +1779,7 @@ void PartSegmentationHostFeature::Impl::SetEditComplete(PartLabelCandidate candi
             const auto id = m_activeRequestId;
             const auto execution = m_service->GetExecutionState(id);
             m_operation.stateRevision = execution ? execution->stateRevision + 2 : m_operation.stateRevision + 1;
-            m_operation.status = FeatureRunStatus::Ready;
+            m_operation.status = HostInternal::FeatureRunStatus::Ready;
             m_operation.progress = 1.0;
             m_operation.outputs.clear(); // Preview values have no formal DataGraph revisions.
             m_activeRequestId = 0;
@@ -1737,7 +1897,7 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SetEditCommit(
     candidate.requestId = id;
     m_operation.operation.requestId = id;
     m_operation.stateRevision = 1;
-    m_operation.status = FeatureRunStatus::Preparing;
+    m_operation.status = HostInternal::FeatureRunStatus::Preparing;
     m_operation.progress = 0.0;
     m_operation.outputs.clear();
     if (failure != PartFailureReason::None) {
@@ -1995,7 +2155,7 @@ bool PartSegmentationHostFeature::Impl::SetCatalogCommit(
     const std::vector<DataExpectation>& editExpected,
     const DataProvenance* editProvenance,
     DataSnapshot* publishedLabels,
-    DataPreparedResource resource,
+    DataInternal::PreparedResource resource,
     bool keepPreviousScopes)
 {
     if (!m_data || !source || !source->data || !source->binding) return false;
@@ -2048,8 +2208,13 @@ bool PartSegmentationHostFeature::Impl::SetCatalogCommit(
         collection, provenance });
     transaction.bindings.push_back({ std::string(partResultBinding),
         expected.revision, true, expected.target, resultRef });
-    if (GetDataEntityIdValid(source->data->lifetimeScope) && resource.lease)
-        transaction.outputs.front().preparedResources.push_back(std::move(resource));
+    if (GetDataEntityIdValid(source->data->lifetimeScope) && resource.lease) {
+        auto* preparedPort = m_data
+            ? FeatureInternal::GetPreparedDataViewPort(*m_data) : nullptr;
+        if (!preparedPort
+            || !preparedPort->AttachPreparedResource(labelRef.entityId, std::move(resource)))
+            return false;
+    }
     // DataGraph observer 可同步重入；查询保留整组旧投影，修改和 Detach 均拒绝。
     struct PublishingGuard final {
         explicit PublishingGuard(std::atomic<bool>& value) : flag(value), previous(value.exchange(true, std::memory_order_acq_rel)) {}
@@ -2701,9 +2866,9 @@ void PartSegmentationHostFeature::Impl::SetRequestComplete(
             DataSnapshot labelData;
             auto batch = m_data->StartDataChanges();
             if (!batch) throw std::runtime_error("Part publication batch is unavailable.");
-            DataPreparedResource resource;
+            DataInternal::PreparedResource resource;
             if (GetDataEntityIdValid(m_requestSource->data->lifetimeScope))
-                resource = VtkPreparedDataView::BuildResourceUse(candidate.labelImage,
+                resource = DataInternal::VtkPreparedDataView::BuildResourceUse(candidate.labelImage,
                     candidate.surface ? candidate.surface->surface.GetPointer() : nullptr, candidate.labels);
             if (!publicSnapshot
                 || !SetCatalogCommit(*candidate.catalog, m_requestSource,
@@ -2726,7 +2891,7 @@ void PartSegmentationHostFeature::Impl::SetRequestComplete(
             nextState.failureReason = PartFailureReason::None;
             nextState.requestId = requestId;
             nextState.progress = 1.0;
-            m_operation.status = FeatureRunStatus::Succeeded;
+            m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
             m_operation.progress = 1.0;
             m_operation.outputs = { nextState.labelMap, nextState.partTable, nextState.resultSet };
             const auto execution = m_service->GetExecutionState(requestId);
@@ -2798,8 +2963,8 @@ void PartSegmentationHostFeature::Impl::SetRequestComplete(
     auto result = BuildResult(state, requestId, resultStatus, reason,
         state.partCount, std::move(message));
     if (!isCommitted) {
-        m_operation.status = reason == PartFailureReason::Cancelled ? FeatureRunStatus::Cancelled
-            : FeatureRunStatus::Failed;
+        m_operation.status = reason == PartFailureReason::Cancelled ? HostInternal::FeatureRunStatus::Cancelled
+            : HostInternal::FeatureRunStatus::Failed;
         m_operation.outputs.clear();
         const auto execution = m_service->GetExecutionState(requestId);
         m_operation.stateRevision = execution ? execution->stateRevision + 2 : m_operation.stateRevision + 1;
@@ -2884,16 +3049,71 @@ bool PartSegmentationHostFeature::AttachHost(
     const HostFeatureContext& context)
 {
     [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
-    if (!m_impl || !m_impl->AttachHost(context)) return false;
-    if (m_impl->AttachInput(weak_from_this())) return true;
-    (void)m_impl->DetachHost();
-    return false;
+    if (!m_impl) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // B4 attach transaction: validate and reserve before any attach-side effect.
+    if (attachmentId == 0) {
+        std::cerr << "[PartSegmentation] Attach rejected: attachment id is 0.\n";
+        return false;
+    }
+    // Exception-safe reservations: unwinding before commit revokes both entries.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool hasGuard = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed) return;
+            if (hasGuard) FeatureInternal::UnregisterAttachedPartCaptureGuard(feature, id);
+            if (hasProvider) FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[PartSegmentation] Attach rejected: operation-state provider registration failed.\n";
+        return false;
+    }
+    reservation.hasProvider = true;
+    if (!FeatureInternal::RegisterAttachedPartCaptureGuard(this, attachmentId, m_impl.get())) {
+        std::cerr << "[PartSegmentation] Attach rejected: capture-guard registration failed.\n";
+        return false;
+    }
+    reservation.hasGuard = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(context, weak_from_this());
+    }
+    catch (...) {
+        std::cerr << "[PartSegmentation] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        // Impl rolled back its fresh-attach state; Reservation revokes both entries.
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
+    return true;
 }
 
 bool PartSegmentationHostFeature::DetachHost()
 {
     [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
-    return !m_impl || m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+            FeatureInternal::UnregisterAttachedPartCaptureGuard(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 
 bool PartSegmentationHostFeature::OnHostTick()
@@ -2928,11 +3148,6 @@ PartSegmentationAdmission PartSegmentationHostFeature::SendActivateResult(
 PartSegmentationState PartSegmentationHostFeature::GetState() const
 {
     return m_impl ? m_impl->GetState() : PartSegmentationState{};
-}
-
-std::vector<FeatureOperationState> PartSegmentationHostFeature::GetOperationStates() const
-{
-    return m_impl ? m_impl->GetOperationStates() : std::vector<FeatureOperationState>{};
 }
 
 std::shared_ptr<const PartSetSnapshot>
