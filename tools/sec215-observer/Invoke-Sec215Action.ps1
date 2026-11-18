@@ -8,7 +8,8 @@ param(
     [string]$ResultPath = '',
     [string]$ScreenshotDir = '',
     [int]$ActionTimeoutMs = 0,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$RequireOwnedFocus
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Sec215.Common.ps1')
@@ -119,6 +120,7 @@ try {
     $window = Get-Sec215ActionTopWindow -ProcessId $QtPid -ProcessName $QtProcessName -TitleContains $QtWindowTitleContains
     if ($null -eq $window) { throw 'window not found' }
     if (-not (Set-Sec215ActionExpectedProcessIdentity -ProcessId ([int]$window.Current.ProcessId))) { throw 'process identity unavailable' }
+    Set-Sec215ActionFocusOwnershipRequired ([bool]$RequireOwnedFocus)
     $readback.window = Get-Sec215ActionElementSnapshot $window
 
     $conditionNodes = New-Object System.Collections.Generic.List[object]
@@ -379,10 +381,31 @@ if ($stopReasons.Count -gt 0) {
 }
 
 if (([bool]$action.capture -or -not $success) -and -not [string]::IsNullOrWhiteSpace($ScreenshotDir)) {
-    $windowHandle = Get-Sec215ActionWindowHandle $window
-    $screenshotPath = Join-Path $ScreenshotDir ($IntentId + '.png')
-    $screenshotStatus = Save-Sec215ActionScreenshot -Handle $windowHandle -Path $screenshotPath -ExpectedIdentity $script:Sec215ActionExpectedIdentity
-    if ($screenshotStatus.ok -eq $true) { $screenshotPath = [string]$screenshotStatus.path } else { $screenshotPath = $null }
+    try {
+        $windowHandle = Get-Sec215ActionWindowHandle $window
+        $screenshotPath = Join-Path $ScreenshotDir ($IntentId + '.png')
+        $screenshotStatus = Save-Sec215ActionScreenshot -Handle $windowHandle -Path $screenshotPath -ExpectedIdentity $script:Sec215ActionExpectedIdentity
+        if ($screenshotStatus.ok -eq $true) { $screenshotPath = [string]$screenshotStatus.path } else { $screenshotPath = $null }
+    } catch {
+        # A screenshot failure must never truncate the official result; it is recorded as
+        # explicitly not captured with a reason.
+        $screenshotPath = $null
+        $screenshotStatus = [ordered]@{
+            schemaVersion = 1
+            ok = $false
+            reason = 'screenshot-error: ' + $_.Exception.Message
+            path = $null
+            handle = 0
+            processId = 0
+            expectedProcessId = if ($null -ne $script:Sec215ActionExpectedIdentity) { [int]$script:Sec215ActionExpectedIdentity.pid } else { 0 }
+            identityOk = $false
+            identityCheckedAfterCapture = $false
+            bytes = 0
+            width = 0
+            height = 0
+            capturedBy = ''
+        }
+    }
 }
 
 $result = [ordered]@{

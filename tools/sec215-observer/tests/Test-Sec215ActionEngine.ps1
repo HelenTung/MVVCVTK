@@ -7,6 +7,8 @@ $engine = Join-Path $root 'Invoke-Sec215Action.ps1'
 $catalog = Join-Path $root 'sec215-real-actions.config.json'
 $helper = Join-Path $PSScriptRoot 'Start-Sec215SyntheticWindow.ps1'
 $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+. (Join-Path $root 'Sec215.Common.ps1')
+. (Join-Path $root 'Sec215.Actions.Common.ps1')
 $checks = New-Object System.Collections.Generic.List[object]
 $failures = New-Object System.Collections.Generic.List[string]
 
@@ -83,6 +85,7 @@ try {
             '-CatalogPath', $catalog, '-QtPid', [string]$TargetPid, '-QtProcessName', 'pwsh.exe',
             '-QtWindowTitleContains', $TargetTitle, '-ResultPath', $resultPath, '-ScreenshotDir', $shots)
         if ($DryRun) { $args += '-DryRun' }
+        if ($IntentId -ne 'I0001_ACTIVATE') { $args += '-RequireOwnedFocus' }
         $process = Start-Process -FilePath $pwsh -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
         $result = Read-Json $resultPath
         return [pscustomobject]@{ exitCode = $process.ExitCode; result = $result; resultPath = $resultPath }

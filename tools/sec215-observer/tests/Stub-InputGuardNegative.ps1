@@ -46,12 +46,15 @@ function Get-GuardSummary([string]$StagePrefix) {
     }
 }
 
-function Invoke-Negative([string]$Name, [string]$StagePrefix, [scriptblock]$Call, $Preemptor = $null) {
+function Invoke-Negative([string]$Name, [string]$StagePrefix, [scriptblock]$Call, $PreemptorBefore = $null, [scriptblock]$PreemptorProvider = $null) {
     $attemptBefore = Get-Sec215ActionSendAttemptCount
     $successBefore = Get-Sec215ActionSendSuccessCount
     $threw = $false
     $message = $null
     try { & $Call } catch { $threw = $true; $message = $_.Exception.Message }
+    # The post-switch reading is taken after the scriptblock confirmed the decoy foreground;
+    # the call-time reading is kept separately as the pre-switch record.
+    $preemptor = if ($null -ne $PreemptorProvider) { & $PreemptorProvider } else { $null }
     $results.Add([ordered]@{
         name = $Name
         stagePrefix = $StagePrefix
@@ -62,7 +65,8 @@ function Invoke-Negative([string]$Name, [string]$StagePrefix, [scriptblock]$Call
         unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
         unreleasedMouseCount = Get-Sec215ActionUnreleasedMouseCount
         guard = Get-GuardSummary $StagePrefix
-        preemptor = $Preemptor
+        preemptor = $preemptor
+        preemptorBeforeSwitch = $PreemptorBefore
     })
 }
 
@@ -73,15 +77,19 @@ Invoke-Negative 'click-point' 'negative.click-point' { $null = Click-Sec215Actio
 if ($null -ne $decoy) {
     Invoke-Negative 'keys-preempted' 'negative.keys-preempted' {
         if (-not (Focus-Sec215ActionWindow $decoy)) { throw 'decoy focus failed' }
+        $script:Sec215ActionPreemptorAfter = Get-Sec215ActionForegroundInfo
+        if ([int]$script:Sec215ActionPreemptorAfter.processId -ne $DecoyPid) { throw 'decoy foreground not confirmed' }
         $null = Send-Sec215ActionKeySequence 'Tab' -Window $window -ExpectedProcessId ([int]$window.Current.ProcessId) -Stage 'negative.keys-preempted'
-    } (Get-Sec215ActionForegroundInfo)
+    } (Get-Sec215ActionForegroundInfo) { $script:Sec215ActionPreemptorAfter }
     Invoke-Negative 'text-preempted' 'negative.text-preempted' {
         if (-not (Focus-Sec215ActionWindow $decoy)) { throw 'decoy focus failed' }
+        $script:Sec215ActionPreemptorAfter = Get-Sec215ActionForegroundInfo
+        if ([int]$script:Sec215ActionPreemptorAfter.processId -ne $DecoyPid) { throw 'decoy foreground not confirmed' }
         $null = Send-Sec215ActionText 'x' -Window $window -ExpectedProcessId ([int]$window.Current.ProcessId) -Stage 'negative.text-preempted'
-    } (Get-Sec215ActionForegroundInfo)
+    } (Get-Sec215ActionForegroundInfo) { $script:Sec215ActionPreemptorAfter }
     Invoke-Negative 'click-occluded' 'negative.click-occluded' {
         $null = Click-Sec215ActionElement $button 'left' -Window $window -ExpectedProcessId ([int]$window.Current.ProcessId) -Stage 'negative.click-occluded'
-    } (Get-Sec215ActionForegroundInfo)
+    } (Get-Sec215ActionForegroundInfo) { Get-Sec215ActionForegroundInfo }
 }
 
 $evidence = @(Get-Sec215ActionInputEvidence)
@@ -97,9 +105,12 @@ $attribution = [ordered]@{}
 $attribution['keys-preempted'] = $false
 $attribution['text-preempted'] = $false
 $attribution['click-occluded'] = $false
+$preemptorChecks = [ordered]@{}
 if ($null -ne $decoy) {
     foreach ($name in @('keys-preempted', 'text-preempted')) {
         $entry = @($results | Where-Object { $_.name -eq $name })[0]
+        $afterPid = if ($null -ne $entry -and $null -ne $entry.preemptor) { [int]$entry.preemptor.processId } else { 0 }
+        $preemptorChecks[$name] = ($afterPid -eq $DecoyPid)
         $attribution[$name] = ($null -ne $entry -and $null -ne $entry.guard -and $null -ne $entry.preemptor -and
             [int]$entry.preemptor.processId -eq $DecoyPid -and [int]$entry.guard.foregroundPid -eq $DecoyPid -and
             [int]$entry.guard.foregroundPid -ne [int]$entry.guard.expectedWindowPid)
@@ -115,8 +126,9 @@ $allStages = $true
 foreach ($stage in $requiredStages) { if (-not $stageChecks[$stage]) { $allStages = $false } }
 $allAttribution = $true
 if ($null -ne $decoy) { foreach ($name in @('keys-preempted', 'text-preempted', 'click-occluded')) { if (-not $attribution[$name]) { $allAttribution = $false } } }
+$allPreemptors = (@($preemptorChecks.Values | Where-Object { $_ -ne $true }).Count -eq 0)
 $expectedCases = 4 + $(if ($null -ne $decoy) { 3 } else { 0 })
-$pass = ($results.Count -eq $expectedCases -and $allThrew -and $allZeroSend -and $allReleased -and $allStages -and $allAttribution)
+$pass = ($results.Count -eq $expectedCases -and $allThrew -and $allZeroSend -and $allReleased -and $allStages -and $allAttribution -and $allPreemptors)
 $result = [ordered]@{
     schemaVersion = 1
     at = Get-Sec215UtcNow
@@ -125,6 +137,7 @@ $result = [ordered]@{
     results = @($results.ToArray())
     stageChecks = $stageChecks
     attributionChecks = $attribution
+    preemptorChecks = $preemptorChecks
     evidence = $evidence
 }
 Write-Sec215AtomicJson -Path $OutPath -Value $result

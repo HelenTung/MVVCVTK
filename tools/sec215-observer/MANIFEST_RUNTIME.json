@@ -305,8 +305,8 @@
     },
     {
       "path": "Invoke-Sec215Action.ps1",
-      "bytes": 23404,
-      "sha256": "E1C7111EDDDA2E9D6348C9AB852984B57311554A33EB2FB667A6CB99B62E4208"
+      "bytes": 24287,
+      "sha256": "F40812BB61839DA87060FC11C69715DE75BE736229445EA3BD6E71C63081B85D"
     },
     {
       "path": "Invoke-Sec215BusinessRound.ps1",
@@ -340,8 +340,8 @@
     },
     {
       "path": "Sec215.Actions.Common.ps1",
-      "bytes": 72167,
-      "sha256": "067425BEEF8B2444D2B1A2944C4C07493C9402C71381E649730738EE70E00058"
+      "bytes": 73635,
+      "sha256": "40CBC6CB1F42378EB5709100F8F1C267BE5D6524AE5D52E8711F9F4B31F6AE7F"
     },
     {
       "path": "Sec215.Common.ps1",
@@ -395,8 +395,8 @@
     },
     {
       "path": "tests/Stub-InputGuardNegative.ps1",
-      "bytes": 7539,
-      "sha256": "9C96BC944608F8F4519C5BEA44681A1C3D9F92D3371FA6377F59EEB1F9E73A92"
+      "bytes": 8759,
+      "sha256": "52F71512A503511E79D19D95D0240847677BC8230671655541586AFEECC8B02D"
     },
     {
       "path": "tests/Stub-LedgerBindingProbe.ps1",
@@ -460,8 +460,8 @@
     },
     {
       "path": "tests/Test-Sec215ActionEngine.ps1",
-      "bytes": 22129,
-      "sha256": "5C1B4315785CB45E7F06D6C9C5EF76AF30EF9A1EA884793CBB5F7F1084AF1E20"
+      "bytes": 22295,
+      "sha256": "EB31DA1FDD4710B82C959E0AFBC5D7AFB80F2C3618DFAC445FEB6CEB56659F0B"
     },
     {
       "path": "tests/Test-Sec215BusinessRound.ps1",
@@ -470,8 +470,8 @@
     },
     {
       "path": "tests/Test-Sec215HeadlessInputNegatives.ps1",
-      "bytes": 12369,
-      "sha256": "A127D64055CADF899716503EF726ECBA9AD4104779DBB0B276F7FA0026F0A314"
+      "bytes": 13444,
+      "sha256": "E693F64DAF61B39B86FB2E4F7592FB87AE4AFC652D6700274587CD96B04E123A"
     },
     {
       "path": "tests/Test-Sec215ProcessOwnership.ps1",
@@ -490,8 +490,8 @@
     },
     {
       "path": "tests/Test-Sec215StaticGuardChecks.ps1",
-      "bytes": 27316,
-      "sha256": "429C3C3951271D6C28E6234544E224817620CC50C66DC41203A14AC5D5ED0B9F"
+      "bytes": 28756,
+      "sha256": "C3F61DF1C569DAE8252765A4E08A835B068755A49FE6073D49353B7C0F6C893B"
     }
   ],
   "runtime": [

@@ -9,6 +9,7 @@ $script:Sec215ActionPressedKeys = New-Object System.Collections.Generic.List[obj
 $script:Sec215ActionPressedMouse = New-Object System.Collections.Generic.List[object]
 $script:Sec215ActionFocusAttempts = New-Object System.Collections.Generic.List[object]
 $script:Sec215ActionExpectedIdentity = $null
+$script:Sec215ActionFocusOwnershipRequired = $false
 $script:Sec215ActionNativeSource = @'
 using System;
 using System.Runtime.InteropServices;
@@ -261,9 +262,13 @@ function Reset-Sec215ActionInputState {
     $script:Sec215ActionExpectedIdentity = $null
 }
 
+function Set-Sec215ActionFocusOwnershipRequired {
+    param([bool]$Required)
+    $script:Sec215ActionFocusOwnershipRequired = $Required
+}
+
 function Set-Sec215ActionExpectedProcessIdentity {
-    param([Parameter(Mandatory = $true)][int]$ProcessId)
-    try {
+    param([Parameter(Mandatory = $true)][int]$ProcessId)    try {
         $process = Get-Process -Id $ProcessId -ErrorAction Stop
         if ([string]::IsNullOrWhiteSpace([string]$process.Path)) {
             $script:Sec215ActionExpectedIdentity = $null
@@ -651,6 +656,26 @@ function Focus-Sec215ActionWindow {
     if ([Sec215ActionNative]::GetForegroundWindow() -eq $handle) {
         $script:Sec215ActionFocusAttempts.Add([ordered]@{ at = Get-Sec215UtcNow; hwnd = [int64]$handle; attempt = 0; setResult = $null; foreground = $true; result = 'already-foreground' })
         return $true
+    }
+    # When the calling entry requires owned focus, refuse before any SetForegroundWindowHard
+    # attempt if an external process owns foreground or focus. Same-owner windows (product
+    # dialogs) remain legal and proceed to the normal focus path.
+    if ($script:Sec215ActionFocusOwnershipRequired) {
+        $expectedPid = [int]$Window.Current.ProcessId
+        $currentForeground = Get-Sec215ActionForegroundInfo
+        $currentFocused = Get-Sec215ActionFocusedElement
+        $foreign = ($expectedPid -gt 0) -and (
+            ([int]$currentForeground.processId -gt 0 -and [int]$currentForeground.processId -ne $expectedPid) -or
+            ($null -ne $currentFocused -and [int]$currentFocused.processId -gt 0 -and [int]$currentFocused.processId -ne $expectedPid))
+        if ($foreign) {
+            $script:Sec215ActionFocusAttempts.Add([ordered]@{
+                at = Get-Sec215UtcNow; hwnd = [int64]$handle; attempt = 0; setResult = $null; foreground = $false
+                result = 'ownership-refused'; expectedPid = $expectedPid
+                foregroundPid = [int]$currentForeground.processId
+                focusedPid = if ($null -ne $currentFocused) { [int]$currentFocused.processId } else { $null }
+            })
+            return $false
+        }
     }
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         $setResult = [bool][Sec215ActionNative]::SetForegroundWindowHard($handle)
