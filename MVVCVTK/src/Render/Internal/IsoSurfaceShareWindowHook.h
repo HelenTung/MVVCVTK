@@ -7,9 +7,9 @@ namespace mvvcvtk_share_detail {
 
 // 目标窗口的原生 GL context 是否“可证明为当前”：
 // - 原生窗口直接使用驱动查询（如 WGL 当前上下文比较）；
-// - Generic(Qt) 窗口的 IsCurrent() 只是把 CurrentStatus 交给
-//   WindowIsCurrentEvent 观察者刷新，观察者被移除（QVTK 清理上下文前先删
-//   观察者）后返回值可能是陈旧真值，因此只有观察者仍在时才可信。
+// - Generic(Qt) 窗口查询前先把 CurrentStatus 置 false，只有本次
+//   WindowIsCurrentEvent 的宿主回调主动写回 true 才判 current；无答复、
+//   仅 AnyEvent 旁听或观察者已被移除一律 false（fail-closed）。
 bool IsWindowContextCurrent(vtkOpenGLRenderWindow* window) noexcept;
 
 // 窗口级失效：必须在 owner 线程调用。
