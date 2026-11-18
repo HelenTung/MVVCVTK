@@ -2182,7 +2182,7 @@ bool BuildSceneCameraTest()
         state.isParallel = value->GetParallelProjection() != 0;
         return state;
     };
-    const auto getLiveEndpointCamera = [&endpoints](const std::string& id) {
+    const auto getLiveEndpointCamera = [&endpoints](const std::string& id) -> vtkCamera* {
         const auto found = std::find_if(
             endpoints.begin(), endpoints.end(),
             [&id](const HostRenderViewEndpoint& current) {
