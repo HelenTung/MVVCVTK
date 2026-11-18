@@ -146,13 +146,26 @@ try {
     Write-Json (Join-Path $EvidenceDir 'guard-invocation.json') $guardInvocation
     $guardResults = if ($guard) { @($guard.results) } else { @() }
     $guardEvidence = if ($guard) { @($guard.evidence) } else { @() }
-    $failedGuardEvidence = @($guardEvidence | Where-Object { $_.ok -eq $false })
-    $hasKeys = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.keys*' }).Count -gt 0
-    $hasText = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.text*' }).Count -gt 0
-    $hasClick = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.click*' }).Count -gt 0
-    $guardZeroSend = ($guardResults.Count -gt 0 -and @($guardResults | Where-Object { [int]$_.sendAttemptDelta -ne 0 -or [int]$_.sendSuccessDelta -ne 0 -or [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
+    $expectedGuardNames = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
+    $guardNames = @($guardResults | ForEach-Object { [string]$_.name })
+    $guardNamesOk = ($guardNames.Count -eq 7 -and @($expectedGuardNames | Where-Object { $guardNames -contains $_ }).Count -eq 7)
+    $guardStagesOk = $false
+    $guardAttributionOk = $false
+    $guardPreemptorOk = $false
+    if ($null -ne $guard) {
+        $stageValues = @($guard.stageChecks.PSObject.Properties | ForEach-Object { $_.Value })
+        $attributionValues = @($guard.attributionChecks.PSObject.Properties | ForEach-Object { $_.Value })
+        $preemptorValues = @($guard.preemptorChecks.PSObject.Properties | ForEach-Object { $_.Value })
+        $guardStagesOk = ($stageValues.Count -eq 7 -and @($stageValues | Where-Object { $_ -ne $true }).Count -eq 0)
+        $guardAttributionOk = ($attributionValues.Count -eq 3 -and @($attributionValues | Where-Object { $_ -ne $true }).Count -eq 0)
+        $guardPreemptorOk = ($preemptorValues.Count -eq 2 -and @($preemptorValues | Where-Object { $_ -ne $true }).Count -eq 0)
+    }
+    $guardCountsComplete = ($guardResults.Count -eq 7 -and @($guardResults | Where-Object { $null -eq $_.sendAttemptDelta -or $null -eq $_.sendSuccessDelta -or $null -eq $_.unreleasedKeyCount -or $null -eq $_.unreleasedMouseCount }).Count -eq 0)
+    $guardZeroSend = ($guardCountsComplete -and @($guardResults | Where-Object { [int]$_.sendAttemptDelta -ne 0 -or [int]$_.sendSuccessDelta -ne 0 -or [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
     $allGuardThrew = ($guardResults.Count -eq 7 -and @($guardResults | Where-Object { $_.threw -ne $true }).Count -eq 0)
-    Add-Check 'input_guard_negative' ($guardInvocation.exitCode -eq 0 -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $guardZeroSend -and $hasKeys -and $hasText -and $hasClick) ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' zeroSend=' + $guardZeroSend + ' keys=' + $hasKeys + ' text=' + $hasText + ' click=' + $hasClick)
+    $decoyOk = ($decoyPid -gt 0 -and $null -ne $decoyReady -and $null -ne $targetRegistration -and $null -ne $targetRegistration.decoy -and $null -ne $targetRegistration.decoy.identity)
+    $guardPass = ($guardInvocation.exitCode -eq 0 -and $guardInvocation.result.exists -eq $true -and $guardInvocation.result.parsed -eq $true -and $guardInvocation.stdout.exists -eq $true -and $guardInvocation.stderr.exists -eq $true -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $guardNamesOk -and $guardStagesOk -and $guardAttributionOk -and $guardPreemptorOk -and $guardZeroSend -and $decoyOk)
+    Add-Check 'input_guard_negative' $guardPass ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk)
 
     if ($blockedPid -gt 0) {
         $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
@@ -226,11 +239,12 @@ try {
             unreleasedKeyCount = $null; unreleasedMouseCount = $null; inputEvidence = $null
         }
     }
-    $guardEvidenceComplete = ($targetReadyValid -and $targetIdentityStable -and $guardInvocation.exitCode -eq 0 -and $guardInvocation.result.parsed -eq $true -and $guardInvocation.result.exists -eq $true -and $guardInvocation.stdout.exists -eq $true -and $guardInvocation.stderr.exists -eq $true)
+    $guardEvidenceComplete = ($targetReadyValid -and $targetIdentityStable -and $guardPass)
     if (-not $guardEvidenceComplete -and $null -eq $roundStop) {
         $roundStop = [ordered]@{
             intentId = 'guard-negative'; exitCode = $guardInvocation.exitCode
-            resultAvailable = [bool]$guardInvocation.result.parsed; stopRequired = $true; error = 'guard evidence incomplete'
+            resultAvailable = [bool]$guardInvocation.result.parsed; stopRequired = $true
+            error = 'guard negative not pass: cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk
             inputSent = $null; sendAttemptCount = $null; sendSuccessCount = $null
             unreleasedKeyCount = $null; unreleasedMouseCount = $null; inputEvidence = $null
         }

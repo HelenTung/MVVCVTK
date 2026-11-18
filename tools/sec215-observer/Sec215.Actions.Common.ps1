@@ -318,47 +318,62 @@ function New-Sec215ActionGuardInvocationRecord {
 function New-Sec215ActionAttemptRecord {
     param([string]$IntentId, [int]$ExitCode, [string]$ResultPath, $RegisteredTarget, $Result)
     function Get-RecordField($Object, [string]$Name) {
-        if ($null -eq $Object) { return $null }
+        if ($null -eq $Object) { return [ordered]@{ found = $false; value = $null } }
         if ($Object -is [System.Collections.IDictionary]) {
-            if ($Object.Contains($Name)) { return $Object[$Name] }
-            return $null
+            if ($Object.Contains($Name)) { return [ordered]@{ found = $true; value = $Object[$Name] } }
+            return [ordered]@{ found = $false; value = $null }
         }
         $property = $Object.PSObject.Properties[$Name]
-        if ($null -ne $property) { return $property.Value }
-        return $null
+        if ($null -ne $property) { return [ordered]@{ found = $true; value = $property.Value } }
+        return [ordered]@{ found = $false; value = $null }
     }
     $known = ($null -ne $Result)
-    $success = Get-RecordField $Result 'success'
-    $stopRequired = Get-RecordField $Result 'stopRequired'
-    $inputSent = Get-RecordField $Result 'inputSent'
-    $sendAttemptCount = Get-RecordField $Result 'sendAttemptCount'
-    $sendSuccessCount = Get-RecordField $Result 'sendSuccessCount'
-    $pressedKeys = Get-RecordField $Result 'pressedKeys'
-    $unreleasedKeyCount = Get-RecordField $Result 'unreleasedKeyCount'
-    $pressedMouse = Get-RecordField $Result 'pressedMouse'
-    $unreleasedMouseCount = Get-RecordField $Result 'unreleasedMouseCount'
+    $fieldSuccess = Get-RecordField $Result 'success'
+    $fieldStopRequired = Get-RecordField $Result 'stopRequired'
+    $fieldInputSent = Get-RecordField $Result 'inputSent'
+    $fieldSendAttemptCount = Get-RecordField $Result 'sendAttemptCount'
+    $fieldSendSuccessCount = Get-RecordField $Result 'sendSuccessCount'
+    $fieldPressedKeys = Get-RecordField $Result 'pressedKeys'
+    $fieldUnreleasedKeyCount = Get-RecordField $Result 'unreleasedKeyCount'
+    $fieldPressedMouse = Get-RecordField $Result 'pressedMouse'
+    $fieldUnreleasedMouseCount = Get-RecordField $Result 'unreleasedMouseCount'
+    $fieldSelectorUsed = Get-RecordField $Result 'selectorUsed'
+    $fieldSelectorTrace = Get-RecordField $Result 'selectorTrace'
+    $fieldForegroundAfter = Get-RecordField $Result 'foregroundAfter'
+    $fieldFocusedAfter = Get-RecordField $Result 'focusedAfter'
+    $fieldScreenshot = Get-RecordField $Result 'screenshot'
+    $fieldScreenshotStatus = Get-RecordField $Result 'screenshotStatus'
+    $fieldError = Get-RecordField $Result 'error'
+    # Assign array fields outside if-expressions so a known empty list stays [] instead of
+    # collapsing to null through empty pipeline output.
+    $selectorTraceValue = $null
+    if ($known -and $fieldSelectorTrace.found -and $null -ne $fieldSelectorTrace.value) { $selectorTraceValue = @($fieldSelectorTrace.value) }
+    $pressedKeysValue = $null
+    if ($fieldPressedKeys.found -and $null -ne $fieldPressedKeys.value) { $pressedKeysValue = @($fieldPressedKeys.value) }
+    $pressedMouseValue = $null
+    if ($fieldPressedMouse.found -and $null -ne $fieldPressedMouse.value) { $pressedMouseValue = @($fieldPressedMouse.value) }
     return [ordered]@{
         intentId = $IntentId
         exitCode = $ExitCode
         resultPath = $ResultPath
         registeredTarget = $RegisteredTarget
         resultAvailable = $known
-        selectorUsed = if ($known -and $null -ne (Get-RecordField $Result 'selectorUsed')) { [string](Get-RecordField $Result 'selectorUsed') } else { $null }
-        selectorTrace = if ($known -and $null -ne (Get-RecordField $Result 'selectorTrace')) { @(Get-RecordField $Result 'selectorTrace') } else { $null }
-        success = if ($null -ne $success) { [bool]$success } else { $null }
-        stopRequired = if ($null -ne $stopRequired) { [bool]$stopRequired } else { $null }
-        inputSent = if ($null -ne $inputSent) { [bool]$inputSent } else { $null }
-        sendAttemptCount = if ($null -ne $sendAttemptCount) { [int]$sendAttemptCount } else { $null }
-        sendSuccessCount = if ($null -ne $sendSuccessCount) { [int]$sendSuccessCount } else { $null }
-        pressedKeys = if ($null -ne $pressedKeys) { @($pressedKeys) } else { $null }
-        unreleasedKeyCount = if ($null -ne $unreleasedKeyCount) { [int]$unreleasedKeyCount } else { $null }
-        pressedMouse = if ($null -ne $pressedMouse) { @($pressedMouse) } else { $null }
-        unreleasedMouseCount = if ($null -ne $unreleasedMouseCount) { [int]$unreleasedMouseCount } else { $null }
-        foregroundAfter = if ($known) { Get-RecordField $Result 'foregroundAfter' } else { $null }
-        focusedAfter = if ($known) { Get-RecordField $Result 'focusedAfter' } else { $null }
-        screenshot = if ($known -and $null -ne (Get-RecordField $Result 'screenshot')) { [string](Get-RecordField $Result 'screenshot') } else { $null }
-        screenshotStatus = if ($known) { Get-RecordField $Result 'screenshotStatus' } else { $null }
-        error = if ($known -and $null -ne (Get-RecordField $Result 'error')) { [string](Get-RecordField $Result 'error') } else { $null }
+        selectorUsed = if ($known -and $fieldSelectorUsed.found -and $null -ne $fieldSelectorUsed.value) { [string]$fieldSelectorUsed.value } else { $null }
+        selectorTrace = $selectorTraceValue
+        success = if ($fieldSuccess.found -and $null -ne $fieldSuccess.value) { [bool]$fieldSuccess.value } else { $null }
+        stopRequired = if ($fieldStopRequired.found -and $null -ne $fieldStopRequired.value) { [bool]$fieldStopRequired.value } else { $null }
+        inputSent = if ($fieldInputSent.found -and $null -ne $fieldInputSent.value) { [bool]$fieldInputSent.value } else { $null }
+        sendAttemptCount = if ($fieldSendAttemptCount.found -and $null -ne $fieldSendAttemptCount.value) { [int]$fieldSendAttemptCount.value } else { $null }
+        sendSuccessCount = if ($fieldSendSuccessCount.found -and $null -ne $fieldSendSuccessCount.value) { [int]$fieldSendSuccessCount.value } else { $null }
+        pressedKeys = $pressedKeysValue
+        unreleasedKeyCount = if ($fieldUnreleasedKeyCount.found -and $null -ne $fieldUnreleasedKeyCount.value) { [int]$fieldUnreleasedKeyCount.value } else { $null }
+        pressedMouse = $pressedMouseValue
+        unreleasedMouseCount = if ($fieldUnreleasedMouseCount.found -and $null -ne $fieldUnreleasedMouseCount.value) { [int]$fieldUnreleasedMouseCount.value } else { $null }
+        foregroundAfter = if ($known) { $fieldForegroundAfter.value } else { $null }
+        focusedAfter = if ($known) { $fieldFocusedAfter.value } else { $null }
+        screenshot = if ($known -and $fieldScreenshot.found -and $null -ne $fieldScreenshot.value) { [string]$fieldScreenshot.value } else { $null }
+        screenshotStatus = if ($known) { $fieldScreenshotStatus.value } else { $null }
+        error = if ($known -and $fieldError.found -and $null -ne $fieldError.value) { [string]$fieldError.value } else { $null }
     }
 }
 
@@ -538,7 +553,8 @@ function Get-Sec215ActionFocusGuardReasons {
         [int64]$ExpectedWindowHwnd = 0,
         [int]$ExpectedWindowPid = 0,
         [int]$ExpectedProcessId = 0,
-        [string]$ExpectedFocusAutomationId = ''
+        [string]$ExpectedFocusAutomationId = '',
+        [bool]$RequireOwnedFocus = $false
     )
     $reasons = New-Object System.Collections.Generic.List[string]
     if ($ExpectedProcessId -gt 0) {
@@ -565,7 +581,16 @@ function Get-Sec215ActionFocusGuardReasons {
     # A foreign focused element means input would land outside the registered target even
     # when the foreground window is correct. It is a protection-path stop before sending.
     $expectedFocusPid = if ($ExpectedWindowPid -ne 0) { $ExpectedWindowPid } else { $ExpectedProcessId }
-    if ($null -ne $Focused -and $expectedFocusPid -gt 0 -and [int]$Focused.processId -gt 0 -and [int]$Focused.processId -ne $expectedFocusPid) {
+    if ($RequireOwnedFocus -and $expectedFocusPid -gt 0) {
+        # Strict synthetic mode treats unknown focus as a first-cause refusal.
+        if ($null -eq $Focused) {
+            $reasons.Add('focused element unavailable')
+        } elseif ([int]$Focused.processId -le 0) {
+            $reasons.Add('focused pid unavailable')
+        } elseif ([int]$Focused.processId -ne $expectedFocusPid) {
+            $reasons.Add('focused pid ' + [int]$Focused.processId + ' != expected ' + $expectedFocusPid)
+        }
+    } elseif ($null -ne $Focused -and $expectedFocusPid -gt 0 -and [int]$Focused.processId -gt 0 -and [int]$Focused.processId -ne $expectedFocusPid) {
         $reasons.Add('focused pid ' + [int]$Focused.processId + ' != expected ' + $expectedFocusPid)
     }
     return @($reasons.ToArray())
@@ -589,7 +614,7 @@ function Assert-Sec215ActionInputGuard {
         $expectedWindowPid = [int]$Window.Current.ProcessId
     }
     $reasons = New-Object System.Collections.Generic.List[string]
-    foreach ($reason in @(Get-Sec215ActionFocusGuardReasons -Foreground $foreground -Focused $focused -ExpectedWindowHwnd $expectedWindowHwnd -ExpectedWindowPid $expectedWindowPid -ExpectedProcessId $ExpectedProcessId -ExpectedFocusAutomationId $ExpectedFocusAutomationId)) {
+    foreach ($reason in @(Get-Sec215ActionFocusGuardReasons -Foreground $foreground -Focused $focused -ExpectedWindowHwnd $expectedWindowHwnd -ExpectedWindowPid $expectedWindowPid -ExpectedProcessId $ExpectedProcessId -ExpectedFocusAutomationId $ExpectedFocusAutomationId -RequireOwnedFocus ([bool]$script:Sec215ActionFocusOwnershipRequired))) {
         $reasons.Add([string]$reason)
     }
     $identityOk = $true
@@ -1324,7 +1349,13 @@ function Get-Sec215ActionStrictFocusReasons {
     if ($ExpectedHwnd -le 0) { $reasons.Add('expected-hwnd-missing') }
     if ([int64]$Foreground.hwnd -ne $ExpectedHwnd) { $reasons.Add('foreground hwnd ' + $Foreground.hwnd + ' != owner ' + $ExpectedHwnd) }
     if ([int]$Foreground.processId -ne $ExpectedPid) { $reasons.Add('foreground pid ' + $Foreground.processId + ' != owner pid ' + $ExpectedPid) }
-    if ($null -ne $Focused -and [int]$Focused.processId -gt 0 -and [int]$Focused.processId -ne $ExpectedPid) { $reasons.Add('focused pid ' + [int]$Focused.processId + ' != owner pid ' + $ExpectedPid) }
+    if ($null -eq $Focused) {
+        $reasons.Add('focused element unavailable')
+    } elseif ([int]$Focused.processId -le 0) {
+        $reasons.Add('focused pid unavailable')
+    } elseif ([int]$Focused.processId -ne $ExpectedPid) {
+        $reasons.Add('focused pid ' + [int]$Focused.processId + ' != owner pid ' + $ExpectedPid)
+    }
     return @($reasons.ToArray())
 }
 

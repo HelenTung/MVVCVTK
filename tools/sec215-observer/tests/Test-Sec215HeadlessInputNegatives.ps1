@@ -108,6 +108,9 @@ $knownAttempt = New-Sec215ActionAttemptRecord -IntentId 'I0002_OPEN_IMPORT' -Exi
 $attemptOk = ($missingAttempt.resultAvailable -eq $false -and $null -eq $missingAttempt.sendAttemptCount -and $null -eq $missingAttempt.sendSuccessCount -and $null -eq $missingAttempt.unreleasedKeyCount -and $null -eq $missingAttempt.unreleasedMouseCount -and $null -eq $missingAttempt.inputSent -and $knownAttempt.resultAvailable -eq $true -and $knownAttempt.sendAttemptCount -eq 3 -and $knownAttempt.sendSuccessCount -eq 3 -and $knownAttempt.unreleasedKeyCount -eq 0 -and $knownAttempt.unreleasedMouseCount -eq 0)
 $partialAttempt = New-Sec215ActionAttemptRecord -IntentId 'I0004_TYPE_RAW_PATH' -ExitCode 0 -ResultPath (Join-Path $EvidenceDir 'partial-result.json') -RegisteredTarget $fakeTarget -Result ([ordered]@{ success = $true })
 $partialOk = ($partialAttempt.resultAvailable -eq $true -and $null -eq $partialAttempt.sendAttemptCount -and $null -eq $partialAttempt.sendSuccessCount -and $null -eq $partialAttempt.unreleasedKeyCount -and $null -eq $partialAttempt.unreleasedMouseCount -and $null -eq $partialAttempt.stopRequired -and $null -eq $partialAttempt.inputSent)
+$emptyReleaseAttempt = New-Sec215ActionAttemptRecord -IntentId 'I0002_OPEN_IMPORT' -ExitCode 0 -ResultPath (Join-Path $EvidenceDir 'empty-release.json') -RegisteredTarget $fakeTarget -Result ([ordered]@{ success = $true; stopRequired = $false; inputSent = $true; sendAttemptCount = 1; sendSuccessCount = 1; pressedKeys = @(); unreleasedKeyCount = 0; pressedMouse = @(); unreleasedMouseCount = 0 })
+$emptyReleaseRoundTrip = $emptyReleaseAttempt | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+$emptyReleaseOk = ($null -ne $emptyReleaseAttempt.pressedKeys -and @($emptyReleaseAttempt.pressedKeys).Count -eq 0 -and $null -ne $emptyReleaseAttempt.pressedMouse -and @($emptyReleaseAttempt.pressedMouse).Count -eq 0 -and $null -ne $emptyReleaseRoundTrip.pressedKeys -and @($emptyReleaseRoundTrip.pressedKeys).Count -eq 0 -and $null -ne $emptyReleaseRoundTrip.pressedMouse -and @($emptyReleaseRoundTrip.pressedMouse).Count -eq 0 -and $null -eq $partialAttempt.pressedKeys -and $null -eq $partialAttempt.pressedMouse)
 
 # Strict observe-only focus: an external switch is rejected with observed foreground/focus;
 # a legitimately owned dialog owner (different HWND, same registered identity) passes.
@@ -118,7 +121,11 @@ $strictOwnFocused = [ordered]@{ automationId = '1148'; processId = 200 }
 $strictForeignReasons = @(Get-Sec215ActionStrictFocusReasons -Foreground $strictForeignForeground -Focused $strictForeignFocused -ExpectedHwnd 100 -ExpectedPid 200 -IdentityReasons @())
 $strictOwnerReasons = @(Get-Sec215ActionStrictFocusReasons -Foreground $strictOwnerForeground -Focused $strictOwnFocused -ExpectedHwnd 100 -ExpectedPid 200 -IdentityReasons @())
 $strictIdentityReasons = @(Get-Sec215ActionStrictFocusReasons -Foreground $strictOwnerForeground -Focused $strictOwnFocused -ExpectedHwnd 100 -ExpectedPid 200 -IdentityReasons @('identity-changed'))
-$strictOk = ($strictForeignReasons -contains 'foreground hwnd 555 != owner 100' -and $strictForeignReasons -contains 'focused pid 32116 != owner pid 200' -and $strictOwnerReasons.Count -eq 0 -and $strictIdentityReasons -contains 'identity-changed')
+$strictNullFocusReasons = @(Get-Sec215ActionStrictFocusReasons -Foreground $strictOwnerForeground -Focused $null -ExpectedHwnd 100 -ExpectedPid 200 -IdentityReasons @())
+$strictZeroFocusReasons = @(Get-Sec215ActionStrictFocusReasons -Foreground $strictOwnerForeground -Focused ([ordered]@{ automationId = 'x'; processId = 0 }) -ExpectedHwnd 100 -ExpectedPid 200 -IdentityReasons @())
+$guardNullFocusReasons = @(Get-Sec215ActionFocusGuardReasons -Foreground $strictOwnerForeground -Focused $null -ExpectedWindowHwnd 100 -ExpectedWindowPid 200 -ExpectedProcessId 0 -RequireOwnedFocus $true)
+$guardZeroFocusReasons = @(Get-Sec215ActionFocusGuardReasons -Foreground $strictOwnerForeground -Focused ([ordered]@{ automationId = 'x'; processId = 0 }) -ExpectedWindowHwnd 100 -ExpectedWindowPid 200 -ExpectedProcessId 0 -RequireOwnedFocus $true)
+$strictOk = ($strictForeignReasons -contains 'foreground hwnd 555 != owner 100' -and $strictForeignReasons -contains 'focused pid 32116 != owner pid 200' -and $strictOwnerReasons.Count -eq 0 -and $strictIdentityReasons -contains 'identity-changed' -and $strictNullFocusReasons -contains 'focused element unavailable' -and $strictZeroFocusReasons -contains 'focused pid unavailable' -and $guardNullFocusReasons -contains 'focused element unavailable' -and $guardZeroFocusReasons -contains 'focused pid unavailable')
 $shotSelectionOk = (@(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 100).Count -eq 0 -and @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 200) -contains 'screenshot-hwnd-mismatch' -and @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 0 -ResolvedHwnd 100) -contains 'screenshot-hwnd-unregistered')
 
 # The action harness must load the shared action functions itself and resolve the new record
@@ -128,7 +135,7 @@ $harnessText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Test-Sec215Act
 $harnessLoadOk = ($harnessText.IndexOf("Sec215.Actions.Common.ps1") -ge 0 -and $harnessText.IndexOf("Sec215.Actions.Common.ps1") -lt $harnessText.IndexOf('New-Sec215ActionGuardInvocationRecord'))
 $pass = ($results.Count -eq 4 -and $allThrew -and $allZeroSend -and $allZeroPressed -and
     $missingFields.Count -eq 0 -and $hasKeyStage -and $hasTextStage -and $hasClickStage -and
-    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $strictOk -and $shotSelectionOk -and $functionResolutionOk -and $harnessLoadOk)
+    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $functionResolutionOk -and $harnessLoadOk)
 $out = [ordered]@{
     schemaVersion = 1
     at = [DateTime]::UtcNow.ToString('o')
@@ -144,11 +151,11 @@ $out = [ordered]@{
         zeroHandle = $shotZero; noIdentity = @($shotReasonsNoIdentity); mismatch = @($shotReasonsMismatch); match = @($shotReasonsMatch); afterCaptureChanged = @($shotReasonsAfter)
         noCopyFromScreen = (-not ($commonText -match 'CopyFromScreen')); printWindowFailurePath = ($commonText -match 'printwindow-failed'); afterCaptureRecheck = ($commonText -match 'identity-changed-after-capture')
     }
-    attemptRecords = [ordered]@{ missing = $missingAttempt; known = $knownAttempt; partial = $partialAttempt }
-    strictFocus = [ordered]@{ foreign = @($strictForeignReasons); owner = @($strictOwnerReasons); identity = @($strictIdentityReasons) }
+    attemptRecords = [ordered]@{ missing = $missingAttempt; known = $knownAttempt; partial = $partialAttempt; emptyRelease = $emptyReleaseAttempt; emptyReleaseRoundTrip = $emptyReleaseRoundTrip }
+    strictFocus = [ordered]@{ foreign = @($strictForeignReasons); owner = @($strictOwnerReasons); identity = @($strictIdentityReasons); nullFocus = @($strictNullFocusReasons); zeroFocus = @($strictZeroFocusReasons); guardNullFocus = @($guardNullFocusReasons); guardZeroFocus = @($guardZeroFocusReasons) }
     screenshotSelection = [ordered]@{ match = @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 100); mismatch = @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 100 -ResolvedHwnd 200); unregistered = @(Get-Sec215ActionScreenshotSelectionReasons -RegisteredHwnd 0 -ResolvedHwnd 100) }
     harnessLoad = [ordered]@{ functionResolution = $functionResolutionOk; dotSourceOrder = $harnessLoadOk }
-    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
+    checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount
     sendSuccessCount = Get-Sec215ActionSendSuccessCount
     pressedKeys = @(Get-Sec215ActionPressedKeys)
