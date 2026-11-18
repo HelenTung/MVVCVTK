@@ -188,8 +188,8 @@
     },
     {
       "path": "sec215-observer/Sec215.Native.cs",
-      "bytes": 15920,
-      "sha256": "C89CA0A30B6B78ECD46E8575D9400B2CA095EA284A8EA69E4EADBD82E55268F0"
+      "bytes": 17583,
+      "sha256": "1ADAE40C07D4BE4FD56A5E6CA4E75CC0873EB19858866E3DF695C4F35A2B4948"
     },
     {
       "path": "sec215-observer/Start-Sec215WorkerSession.ps1",

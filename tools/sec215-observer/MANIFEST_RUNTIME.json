@@ -355,8 +355,8 @@
     },
     {
       "path": "Sec215.Native.cs",
-      "bytes": 15920,
-      "sha256": "C89CA0A30B6B78ECD46E8575D9400B2CA095EA284A8EA69E4EADBD82E55268F0"
+      "bytes": 17583,
+      "sha256": "1ADAE40C07D4BE4FD56A5E6CA4E75CC0873EB19858866E3DF695C4F35A2B4948"
     },
     {
       "path": "Sec215.Session.Common.ps1",
@@ -375,8 +375,8 @@
     },
     {
       "path": "tests/Sec215.ProcessOwnership.ps1",
-      "bytes": 10500,
-      "sha256": "91181BE00CCA8FAAE7310BF87DD93B876BB051EBEDB47F4F3754858B8F5C46AF"
+      "bytes": 11397,
+      "sha256": "1EAD52E8B7BC0B99E45F98C849F2A73561E12A2DD846A59E506C56403DB06FE0"
     },
     {
       "path": "tests/Start-Sec215SyntheticWindow.ps1",
@@ -475,8 +475,8 @@
     },
     {
       "path": "tests/Test-Sec215ProcessOwnership.ps1",
-      "bytes": 17625,
-      "sha256": "90BC7451344C40DBBA324D7177C1763DEFF21F93F2C8542296B83B9E95A744DC"
+      "bytes": 22468,
+      "sha256": "324D6285C3CAD330F1078AA520D4AF26C789CC6EA0083F529DE537C8DB73FA3A"
     },
     {
       "path": "tests/Test-Sec215RealActionCallers.ps1",
@@ -490,8 +490,8 @@
     },
     {
       "path": "tests/Test-Sec215StaticGuardChecks.ps1",
-      "bytes": 22030,
-      "sha256": "C5992570DE4B68090F37D96CB0361116CEA6540E7C32C516E381BB6B0BC648FD"
+      "bytes": 23726,
+      "sha256": "1EC164B18A06D4C478B084C37A1E89F4B87EE20CFCF8EB8DAD0C955822564105"
     }
   ],
   "runtime": [
@@ -512,8 +512,8 @@
     },
     {
       "path": "runtime/outer-host.ps1",
-      "bytes": 38009,
-      "sha256": "E6B20A63318E8589784EAC8B2ECA87C38DB5441A683C56A2F442FD5708B26135"
+      "bytes": 38110,
+      "sha256": "78C6BB00D8BBD629E914A6BCD0EA7F8095A3962604E48CFF8EBCF7BB3DB4560C"
     },
     {
       "path": "runtime/runtime.config.json",
@@ -539,8 +539,8 @@
     },
     {
       "path": "tests/Test-Sec215NoInputChain.ps1",
-      "bytes": 26277,
-      "sha256": "74BEF32CCD2E109FE3CDBB34053330B25B34015A0F63D627C10B7F76E8740ADF"
+      "bytes": 29476,
+      "sha256": "D3D2EFF7A5BCF60875CCE54BCD14BD6588207068FC4811D7F33A0D5A1DC964EF"
     }
   ]
 }
