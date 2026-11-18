@@ -26,7 +26,6 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -346,7 +345,7 @@ std::optional<std::vector<unsigned int>> BuildTriangleIndices(vtkPolyData* surfa
 
 class IsoSurfaceIndexCache::Impl final {
 public:
-    std::mutex mutex;
+    // 构造后不再修改：indices 与 expectedBytes 只读，读者可并发取得共享视图。
     // 常驻只读索引：缓存持有唯一底层缓冲，读者取得共享视图后可重复读取。
     std::shared_ptr<const std::vector<unsigned int>> indices;
     std::uint64_t expectedBytes = 0;
@@ -371,7 +370,6 @@ std::uint64_t IsoSurfaceIndexCache::GetBytes() const noexcept
 
 bool IsoSurfaceIndexCache::GetHasIndices() const
 {
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
     return static_cast<bool>(m_impl->indices);
 }
 
@@ -382,7 +380,6 @@ std::uint64_t IsoSurfaceIndexCache::GetExpectedBytes() const noexcept
 
 std::shared_ptr<const std::vector<unsigned int>> IsoSurfaceIndexCache::TakeIndices()
 {
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
     // 共享同一常驻缓冲；后续阶段的新mapper首帧仍可取得相同索引。
     return m_impl->indices;
 }
