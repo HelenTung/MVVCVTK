@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "sec215Schema": 1,
+  "mode": "scheduled-incremental",
+  "intervalMs": 30000,
+  "queryTimeoutMs": 20000,
+  "actionGateMode": "degraded",
+  "eventQueryGapWarnMs": 45000,
+  "eventQueryGapRecordMs": 120000,
+  "application": {
+    "filters": [
+      { "id": 1000, "provider": "Application Error" },
+      { "id": 1001, "provider": "Windows Error Reporting" },
+      { "id": 1002, "provider": "Application Hang" }
+    ]
+  },
+  "system": {
+    "ids": [ 141, 153, 4101 ],
+    "providers": [ "nvlddmkm", "Display", "DxgKrnl", "WHEA-Logger" ]
+  }
+}

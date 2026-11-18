@@ -1,0 +1,3 @@
+# SEC-215 frozen tool package: keep working-tree bytes stable across checkouts.
+# Files in this directory are referenced by SHA-256 in MANIFEST/freeze records.
+* text eol=lf
