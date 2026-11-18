@@ -40,6 +40,8 @@ $stopPath = Join-Path $EvidenceDir 'window-stop.json'
 $helperOut = Join-Path $EvidenceDir 'window.stdout.log'
 $helperErr = Join-Path $EvidenceDir 'window.stderr.log'
 $windowProcess = $null
+$decoyProcess = $null
+$blockedProcess = $null
 $windowPid = 0
 try {
     $windowProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $helper, '-ReadyPath', $readyPath, '-StopPath', $stopPath, '-Title', $title) -PassThru -WindowStyle Normal -RedirectStandardOutput $helperOut -RedirectStandardError $helperErr
@@ -50,8 +52,43 @@ try {
     if ($null -eq $ready) { throw 'synthetic window did not become ready' }
     $windowPid = [int]$ready.pid
 
+    function Invoke-EngineAction([string]$IntentId, [string]$RoundPath = $round, [switch]$DryRun, [int]$TargetPid = 0, [string]$TargetTitle = '') {
+        if ($TargetPid -le 0) { $TargetPid = $windowPid }
+        if ([string]::IsNullOrEmpty($TargetTitle)) { $TargetTitle = $title }
+        $resultPath = Join-Path $resultsDir ($IntentId + $(if ($DryRun) { '.dryrun' } else { '' }) + '.' + $TargetPid + '.json')
+        $args = @('-NoProfile', '-File', $engine, '-RoundPath', $RoundPath, '-IntentId', $IntentId,
+            '-CatalogPath', $catalog, '-QtPid', [string]$TargetPid, '-QtProcessName', 'pwsh.exe',
+            '-QtWindowTitleContains', $TargetTitle, '-ResultPath', $resultPath, '-ScreenshotDir', $shots)
+        if ($DryRun) { $args += '-DryRun' }
+        $process = Start-Process -FilePath $pwsh -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
+        $result = Read-Json $resultPath
+        return [pscustomobject]@{ exitCode = $process.ExitCode; result = $result; resultPath = $resultPath }
+    }
+
+    $decoyTitle = 'SEC215-Decoy-' + [guid]::NewGuid().ToString('N')
+    $decoyReadyPath = Join-Path $EvidenceDir 'decoy-ready.json'
+    $decoyStopPath = Join-Path $EvidenceDir 'decoy-stop.json'
+    $decoyProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $helper, '-ReadyPath', $decoyReadyPath, '-StopPath', $decoyStopPath, '-Title', $decoyTitle, '-TopMost', '-CopyBoundsFromHwnd', [string][int64]$ready.hwnd) -PassThru -WindowStyle Normal -RedirectStandardOutput (Join-Path $EvidenceDir 'decoy.stdout.log') -RedirectStandardError (Join-Path $EvidenceDir 'decoy.stderr.log')
+    $decoyDeadline = (Get-Date).AddSeconds(20)
+    while (-not (Test-Path -LiteralPath $decoyReadyPath) -and (Get-Date) -lt $decoyDeadline -and -not $decoyProcess.HasExited) { Start-Sleep -Milliseconds 100 }
+    $decoyReady = Read-Json $decoyReadyPath
+    $decoyPid = if ($decoyReady) { [int]$decoyReady.pid } else { 0 }
+    Add-Check 'decoy_window_ready' ($decoyPid -gt 0) $(if ($decoyReady) { 'pid=' + $decoyPid } else { 'no ready file' })
+
+    $blockedTitle = 'SEC215-NoActivate-' + [guid]::NewGuid().ToString('N')
+    $blockedReadyPath = Join-Path $EvidenceDir 'blocked-ready.json'
+    $blockedStopPath = Join-Path $EvidenceDir 'blocked-stop.json'
+    $blockedProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $helper, '-ReadyPath', $blockedReadyPath, '-StopPath', $blockedStopPath, '-Title', $blockedTitle, '-NoActivate') -PassThru -WindowStyle Normal -RedirectStandardOutput (Join-Path $EvidenceDir 'blocked.stdout.log') -RedirectStandardError (Join-Path $EvidenceDir 'blocked.stderr.log')
+    $blockedDeadline = (Get-Date).AddSeconds(20)
+    while (-not (Test-Path -LiteralPath $blockedReadyPath) -and (Get-Date) -lt $blockedDeadline -and -not $blockedProcess.HasExited) { Start-Sleep -Milliseconds 100 }
+    $blockedReady = Read-Json $blockedReadyPath
+    $blockedPid = if ($blockedReady) { [int]$blockedReady.pid } else { 0 }
+    Add-Check 'noactivate_window_ready' ($blockedPid -gt 0) $(if ($blockedReady) { 'pid=' + $blockedPid } else { 'no ready file' })
+
     $guardOut = Join-Path $EvidenceDir 'guard-negative.json'
-    $guardProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut) -Wait -PassThru -WindowStyle Hidden
+    $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut)
+    if ($decoyPid -gt 0) { $guardArgs += @('-DecoyPid', [string]$decoyPid, '-DecoyTitle', $decoyTitle) }
+    $guardProcess = Start-Process -FilePath $pwsh -ArgumentList $guardArgs -Wait -PassThru -WindowStyle Hidden
     $guard = Read-Json $guardOut
     $guardResults = if ($guard) { @($guard.results) } else { @() }
     $guardEvidence = if ($guard) { @($guard.evidence) } else { @() }
@@ -59,8 +96,34 @@ try {
     $hasKeys = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.keys*' }).Count -gt 0
     $hasText = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.text*' }).Count -gt 0
     $hasClick = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.click*' }).Count -gt 0
-    $allGuardThrew = ($guardResults.Count -eq 3 -and @($guardResults | Where-Object { $_.threw -ne $true }).Count -eq 0)
-    Add-Check 'input_guard_negative' ($guardProcess.ExitCode -eq 0 -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $hasKeys -and $hasText -and $hasClick) $(if ($guard) { 'keys=' + $hasKeys + ' text=' + $hasText + ' click=' + $hasClick } else { 'no result' })
+    $guardZeroSend = ($guardResults.Count -gt 0 -and @($guardResults | Where-Object { [int]$_.sendDelta -ne 0 -or [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
+    $allGuardThrew = ($guardResults.Count -eq 7 -and @($guardResults | Where-Object { $_.threw -ne $true }).Count -eq 0)
+    Add-Check 'input_guard_negative' ($guardProcess.ExitCode -eq 0 -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $guardZeroSend -and $hasKeys -and $hasText -and $hasClick) $(if ($guard) { 'cases=' + $guardResults.Count + ' zeroSend=' + $guardZeroSend + ' keys=' + $hasKeys + ' text=' + $hasText + ' click=' + $hasClick } else { 'no result' })
+
+    if ($blockedPid -gt 0) {
+        $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle
+        $blockedActivateOk = ($blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
+        Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' send=' + [string]$blockedActivate.result.sendCount + ' error=' + [string]$blockedActivate.result.error } else { 'no result' })
+        $blockedOrdinary = Invoke-EngineAction 'I0002_OPEN_IMPORT' -TargetPid $blockedPid -TargetTitle $blockedTitle
+        $blockedOrdinaryOk = ($blockedOrdinary.exitCode -eq 2 -and $null -ne $blockedOrdinary.result -and $blockedOrdinary.result.success -eq $false -and $blockedOrdinary.result.stopRequired -eq $true -and $blockedOrdinary.result.inputSent -eq $false -and [int]$blockedOrdinary.result.sendCount -eq 0 -and [string]$blockedOrdinary.result.error -match 'focus failed before action')
+        Add-Check 'action_denied_fails_closed' $blockedOrdinaryOk $(if ($blockedOrdinary.result) { 'exit=' + $blockedOrdinary.exitCode + ' send=' + [string]$blockedOrdinary.result.sendCount + ' error=' + [string]$blockedOrdinary.result.error } else { 'no result' })
+        $focusEvidence = if ($blockedOrdinary.result) { @($blockedOrdinary.result.focusEvidence) } else { @() }
+        Add-Check 'focus_attempts_recorded' (@($focusEvidence).Count -ge 2 -and @($focusEvidence | Where-Object { $_.foreground -eq $false }).Count -ge 2) ('attempts=' + @($focusEvidence).Count)
+    } else {
+        Add-Check 'activate_denied_fails_closed' $false 'no no-activate window'
+        Add-Check 'action_denied_fails_closed' $false 'no no-activate window'
+        Add-Check 'focus_attempts_recorded' $false 'no no-activate window'
+    }
+    foreach ($pair in @(@{ Process = $decoyProcess; Stop = $decoyStopPath; Name = 'decoy' }, @{ Process = $blockedProcess; Stop = $blockedStopPath; Name = 'blocked' })) {
+        if ($pair.Process) {
+            try {
+                if (-not (Test-Path -LiteralPath $pair.Stop)) { [IO.File]::WriteAllText($pair.Stop, 'stop', [Text.UTF8Encoding]::new($false)) }
+                $null = $pair.Process.WaitForExit(10000)
+                if (-not $pair.Process.HasExited) { $pair.Process.Kill(); $null = $pair.Process.WaitForExit(5000) }
+            } catch {}
+        }
+    }
+    Add-Check 'aux_windows_cleanup' ((-not $decoyProcess -or $decoyProcess.HasExited) -and (-not $blockedProcess -or $blockedProcess.HasExited)) ''
 
     $statusPath = Join-Path $round 'event-query-status.json'
     Write-Json $statusPath ([ordered]@{
@@ -74,17 +137,6 @@ try {
         lastGoodSystem = 0
         pendingAttribution = $false
     })
-
-    function Invoke-EngineAction([string]$IntentId, [string]$RoundPath = $round, [switch]$DryRun) {
-        $resultPath = Join-Path $resultsDir ($IntentId + $(if ($DryRun) { '.dryrun' } else { '' }) + '.json')
-        $args = @('-NoProfile', '-File', $engine, '-RoundPath', $RoundPath, '-IntentId', $IntentId,
-            '-CatalogPath', $catalog, '-QtPid', [string]$windowPid, '-QtProcessName', 'pwsh.exe',
-            '-QtWindowTitleContains', $title, '-ResultPath', $resultPath, '-ScreenshotDir', $shots)
-        if ($DryRun) { $args += '-DryRun' }
-        $process = Start-Process -FilePath $pwsh -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
-        $result = Read-Json $resultPath
-        return [pscustomobject]@{ exitCode = $process.ExitCode; result = $result; resultPath = $resultPath }
-    }
 
     $dry = Invoke-EngineAction 'I0002_OPEN_IMPORT' -DryRun
     Add-Check 'dryrun_open_import' ($dry.exitCode -eq 0 -and $null -ne $dry.result -and $dry.result.success -eq $true -and $dry.result.dryRun -eq $true -and $dry.result.inputSent -eq $false) $(if ($dry.result) { 'selector=' + $dry.result.selectorUsed + ' exit=' + $dry.exitCode } else { 'no result' })
@@ -143,6 +195,11 @@ try {
 } catch {
     Add-Check 'test_harness' $false $_.Exception.Message
 } finally {
+    foreach ($aux in @($decoyProcess, $blockedProcess)) {
+        try {
+            if ($aux -and -not $aux.HasExited) { $aux.Kill(); $null = $aux.WaitForExit(5000) }
+        } catch {}
+    }
     if ($windowProcess) {
         try {
             if (-not (Test-Path -LiteralPath $stopPath)) { [IO.File]::WriteAllText($stopPath, 'stop', [Text.UTF8Encoding]::new($false)) }

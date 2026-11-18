@@ -1,7 +1,14 @@
 param(
     [Parameter(Mandatory = $true)][string]$ReadyPath,
     [Parameter(Mandatory = $true)][string]$StopPath,
-    [string]$Title = 'SEC215 Synthetic Window'
+    [string]$Title = 'SEC215 Synthetic Window',
+    [switch]$NoActivate,
+    [switch]$TopMost,
+    [int]$X = -2147483648,
+    [int]$Y = -2147483648,
+    [int]$Width = 0,
+    [int]$Height = 0,
+    [int64]$CopyBoundsFromHwnd = 0
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -11,6 +18,38 @@ Add-Type -AssemblyName System.Drawing
 $readyDir = Split-Path -Parent $ReadyPath
 if ($readyDir -and -not (Test-Path -LiteralPath $readyDir)) { New-Item -ItemType Directory -Force -Path $readyDir | Out-Null }
 
+if ($NoActivate -and -not ('Sec215NoActivateForm' -as [type])) {
+    $winFormsAssembly = [System.Windows.Forms.Form].Assembly.Location
+    Add-Type -TypeDefinition @'
+using System.Windows.Forms;
+public class Sec215NoActivateForm : Form
+{
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+            return cp;
+        }
+    }
+}
+'@ -Language CSharp -ReferencedAssemblies $winFormsAssembly -ErrorAction Stop
+}
+if ($CopyBoundsFromHwnd -ne 0 -and -not ('Sec215WindowRectQuery' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Sec215WindowRectQuery
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+}
+'@ -Language CSharp -ErrorAction Stop
+}
+
 $script:handlerErrorLog = Join-Path (Split-Path -Parent $ReadyPath) 'handler-errors.log'
 function Write-HandlerError([string]$Where, $ErrorRecord) {
     try {
@@ -19,12 +58,27 @@ function Write-HandlerError([string]$Where, $ErrorRecord) {
     } catch {}
 }
 
-$form = New-Object System.Windows.Forms.Form
+$form = if ($NoActivate) { New-Object Sec215NoActivateForm } else { New-Object System.Windows.Forms.Form }
 $form.Text = $Title
 $form.Name = 'sec215Synthetic'
 $form.Width = 1100
 $form.Height = 720
 $form.StartPosition = 'CenterScreen'
+if ($TopMost) { $form.TopMost = $true }
+if ($CopyBoundsFromHwnd -ne 0) {
+    $targetRect = New-Object Sec215WindowRectQuery+RECT
+    if ([Sec215WindowRectQuery]::GetWindowRect([IntPtr]$CopyBoundsFromHwnd, [ref]$targetRect)) {
+        $form.StartPosition = 'Manual'
+        $form.Location = New-Object System.Drawing.Point($targetRect.Left, $targetRect.Top)
+        $form.Size = New-Object System.Drawing.Size(($targetRect.Right - $targetRect.Left), ($targetRect.Bottom - $targetRect.Top))
+    }
+}
+if ($X -ne -2147483648 -or $Y -ne -2147483648) {
+    $form.StartPosition = 'Manual'
+    if ($X -ne -2147483648 -and $Y -ne -2147483648) { $form.Location = New-Object System.Drawing.Point($X, $Y) }
+}
+if ($Width -gt 0) { $form.Width = $Width }
+if ($Height -gt 0) { $form.Height = $Height }
 $form.KeyPreview = $true
 
 $toolbar = New-Object System.Windows.Forms.Panel
@@ -350,7 +404,7 @@ $form.add_Shown({
     $ready = [ordered]@{ pid = $PID; hwnd = [int64]$form.Handle; title = $form.Text; at = [DateTime]::UtcNow.ToString('o') }
     [IO.File]::WriteAllText($ReadyPath, ($ready | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
     $timer.Start()
-    $form.Activate()
+    if (-not $NoActivate) { $form.Activate() }
 })
 $form.add_FormClosed({
     $exit = [ordered]@{ at = [DateTime]::UtcNow.ToString('o'); pid = $PID; hwnd = [int64]$form.Handle }
