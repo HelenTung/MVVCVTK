@@ -154,6 +154,8 @@ class HostControlProbe final : public FeatureHostControl {
 public:
     int inputCalls = 0;
     int statusCalls = 0;
+    int activeViewCalls = 0;
+    int completeCalls = 0;
     std::uint64_t attachmentId = 1;
     bool rejectAttach = false;
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
@@ -173,6 +175,7 @@ public:
     bool SetActiveViews(
         const std::vector<std::string>&) override
     {
+        ++activeViewCalls;
         return true;
     }
 
@@ -194,6 +197,7 @@ public:
     bool SendOwnerComplete(
         std::function<void()>) override
     {
+        ++completeCalls;
         return true;
     }
 
@@ -1855,6 +1859,8 @@ int GetCropFailCount()
     auto failingFeature = std::make_shared<CropHostFeature>();
     const bool isFreshFailureClean = !failingFeature->AttachHost(failingContext)
         && failingControl->inputCalls == 2
+        && failingControl->activeViewCalls == 0
+        && failingControl->completeCalls == 0
         && FeatureInternal::GetOperationStateProvider(failingFeature.get(), 89) == nullptr;
     auto retryControl = std::make_shared<HostControlProbe>();
     retryControl->attachmentId = 90;

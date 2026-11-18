@@ -68,6 +68,14 @@ inline std::atomic<bool>& GuardRegistryAllocationFailureForTest() noexcept
     return fail;
 }
 
+// Test-only injection point: the Host-side capture directory lookup can be
+// forced to fail so the post-AttachHost rollback path is reachable.
+inline std::atomic<bool>& CaptureDirectoryFailureForTest() noexcept
+{
+    static std::atomic<bool> fail{ false };
+    return fail;
+}
+
 template <typename T>
 struct GuardRegistryAllocator final {
     using value_type = T;

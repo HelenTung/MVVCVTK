@@ -28,6 +28,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <stdexcept>
 #include <cstddef>
 #include <functional>
 #include <iostream>
@@ -45,6 +46,7 @@ class HostControlStub final : public FeatureHostControl {
 public:
     std::uint64_t attachmentId = 1;
     bool rejectAttach = false;
+    bool throwAfterAttach = false;
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
@@ -57,6 +59,9 @@ public:
         m_featureId = std::move(binding.featureId);
         m_isAttached = true;
         ++m_attachCount;
+        if (throwAfterAttach) {
+            throw std::runtime_error("Gap attach write then throw");
+        }
         return true;
     }
 
@@ -411,6 +416,24 @@ bool GetFormalGapResultValid(
 
 } // namespace
 
+bool GetGapCrossSessionAttachProtection()
+{
+    VtkAppHostSession first(GetGapSessionConfig());
+    VtkAppHostSession second(GetGapSessionConfig());
+    auto feature = std::make_shared<GapHostFeature>(GetGapConfig());
+    if (!first.BuildSession() || !second.BuildSession()) return false;
+    const bool isFirstAttached = first.AttachFeature(feature);
+    const bool isSecondRejected = !second.AttachFeature(feature);
+    const bool isFirstProviderKept =
+        FeatureInternal::HasOtherOperationStateProviderForFeature(feature.get(), 0);
+    const bool isFirstDetached = first.DetachFeature(*feature);
+    const bool isProviderReleased =
+        !FeatureInternal::HasOtherOperationStateProviderForFeature(feature.get(), 0);
+    const bool isStopped = first.Stop() && second.Stop();
+    return isFirstAttached && isSecondRejected && isFirstProviderKept
+        && isFirstDetached && isProviderReleased && isStopped;
+}
+
 int GetGapFailCount()
 {
     int failureCount = 0;
@@ -473,6 +496,15 @@ int GetGapFailCount()
         failingFeature->AttachHost(retryContext)
         && retryHost->GetAttachCount() == 1;
     (void)failingFeature->DetachHost();
+    auto throwingHost = std::make_shared<HostControlStub>();
+    throwingHost->attachmentId = 5;
+    throwingHost->throwAfterAttach = true;
+    HostFeatureContext throwingContext = directContext;
+    throwingContext.host = throwingHost;
+    auto throwingFeature = std::make_shared<GapHostFeature>(GetGapConfig());
+    const bool isWriteThenThrowClean = !throwingFeature->AttachHost(throwingContext)
+        && throwingHost->GetAttachCount() == 1
+        && throwingHost->GetDetachCount() == 1;
     const bool isDirectDetached =
         directFeature->DetachHost();
     const bool isProviderReleased =
@@ -491,6 +523,7 @@ int GetGapFailCount()
             && isZeroIdRejected
             && isFreshFailureClean
             && isFreshRetryAccepted
+            && isWriteThenThrowClean
             && isDirectDetached
             && isProviderReleased
             && directDetachedState.analysisState
@@ -977,5 +1010,7 @@ int GetGapFailCount()
             && contextProbe->m_data->GetDataGraph().commitId == abaCommit,
         "Gap in-flight result binding ABA rejects publication and completes once") ? 0 : 1;
     failureCount += GetCaseResult(session.DetachFeature(*abaFeature), "Gap ABA fixture detaches") ? 0 : 1;
+    failureCount += GetCaseResult(GetGapCrossSessionAttachProtection(),
+        "A/B session conflict keeps the first mount and rejects the second") ? 0 : 1;
     return failureCount;
 }

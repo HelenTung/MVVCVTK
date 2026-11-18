@@ -76,6 +76,9 @@ void UnregisterCaptureDirectory(const HostInputPort& port) noexcept
 FeatureInternal::PartCaptureGuardDirectory* FindCaptureDirectory(
     const HostInputPort& port) noexcept
 {
+    if (FeatureInternal::Detail::CaptureDirectoryFailureForTest().load()) {
+        return nullptr;
+    }
     try {
         const std::lock_guard<std::mutex> lock(CaptureDirectoryMutex());
         const auto found = CaptureDirectories().find(&port);
@@ -683,8 +686,9 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
     // Keep this attempt's owner id for exception rollback: the binding may have
     // installed controller actions before a later step throws.
     const std::string featureId = binding.featureId;
+    std::shared_ptr<Binding> value;
     try {
-        auto value = std::make_shared<Binding>();
+        value = std::make_shared<Binding>();
         value->id = m_nextBindingId++;
         value->featureId = std::move(binding.featureId);
         value->targets = std::move(binding.targetViews);
@@ -724,13 +728,22 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
             })) {InteractionControllerAccess::RemoveOwner(*controller,value->featureId);return false;}
         }
         if(value->onBindingsChanged)for(const auto& id:ids)value->onBindingsChanged(controller->GetBindings(BindingScope::View(id)));
-        m_featureBindings.push_back(std::move(value));
+        m_featureBindings.push_back(value);
         InteractionControllerAccess::NotifyBindingsChanged(*controller);
         return true;
     }
     catch (...) {
-        // Revoke only this attempt's controller actions; the feature was not
-        // published in m_featureBindings yet.
+        // Publish is atomic: if the post-insert notification throws, remove the
+        // exact entry inserted by this attempt before revoking its actions. The
+        // owner id is unique per feature here, so existing bindings are untouched
+        // and a same-id retry can succeed.
+        if (value) {
+            const auto inserted = std::find(
+                m_featureBindings.begin(), m_featureBindings.end(), value);
+            if (inserted != m_featureBindings.end()) {
+                m_featureBindings.erase(inserted);
+            }
+        }
         try {
             InteractionControllerAccess::RemoveOwner(*controller, featureId);
         }

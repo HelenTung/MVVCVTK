@@ -121,7 +121,6 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
     {
         return m_state.isAttached && m_ownerThread == std::this_thread::get_id();
     }
-    bool GetIsAttached() const noexcept { return m_state.isAttached; }
     bool GetLeaseReady(const std::string& viewId) const
     {
         if (!m_context.views) return false;
@@ -402,6 +401,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
     }
 
   public:
+    bool GetIsAttached() const noexcept { return m_state.isAttached; }
     explicit Impl(ThicknessConfig config) : m_config(config) {}
     ~Impl() noexcept
     {

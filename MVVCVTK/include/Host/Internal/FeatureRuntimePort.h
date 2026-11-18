@@ -222,16 +222,21 @@ inline OperationStateProvider* GetOperationStateProvider(const HostFeature* feat
     }
 }
 
-// Any registration for this feature means it may already be mounted under a
-// different attachment; failed-attach cleanup must not tear that mount down.
-inline bool HasOperationStateProviderForFeature(const HostFeature* feature) noexcept
+// Another registration for this feature means it may already be mounted under
+// a different attachment; failed-attach cleanup must not tear that mount down.
+// The current attempt's own (feature, attachmentId) is excluded so a post-attach
+// failure still unloads the fresh B instead of preserving a half-mount.
+inline bool HasOtherOperationStateProviderForFeature(
+    const HostFeature* feature,
+    const std::uint64_t attachmentId) noexcept
 {
     if (!feature) return false;
     try {
         auto& state = Detail::OperationRegistry();
         const std::lock_guard<std::mutex> lock(state.mutex);
         for (const auto& entry : state.entries) {
-            if (entry.first.feature == feature) return true;
+            if (entry.first.feature == feature
+                && entry.first.attachmentId != attachmentId) return true;
         }
         return false;
     }

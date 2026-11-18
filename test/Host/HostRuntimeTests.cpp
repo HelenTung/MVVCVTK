@@ -1118,11 +1118,17 @@ bool GetActualDetachPendingFrameValid()
 class RuntimeCaptureGuardProbe final
     : public HostFeature
     , public FeatureInternal::PartCaptureGuard
+    , public FeatureInternal::OperationStateProvider
 {
 public:
     explicit RuntimeCaptureGuardProbe(std::string id) : m_id(std::move(id)) {}
 
     std::string_view GetFeatureId() const noexcept override { return m_id; }
+
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return {};
+    }
 
     bool AttachHost(const HostFeatureContext& context) override
     {
@@ -1130,8 +1136,12 @@ public:
         if (!context.host->SetActiveViews({ "detach" })) return false;
         const auto attachmentId = context.host->GetAttachmentId();
         if (attachmentId == 0
+            || !FeatureInternal::RegisterOperationStateProvider(
+                this, attachmentId, this)
             || !FeatureInternal::RegisterAttachedPartCaptureGuard(
                 this, attachmentId, this)) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                this, attachmentId);
             return false;
         }
         HostInputBinding binding;
@@ -1152,6 +1162,7 @@ public:
         };
         if (!context.host->AttachInput(std::move(binding))) {
             FeatureInternal::UnregisterAttachedPartCaptureGuard(this, attachmentId);
+            FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
             return false;
         }
         m_host = context.host;
@@ -1164,6 +1175,8 @@ public:
         if (m_host) (void)m_host->DetachInput(m_id);
         if (m_attachmentId != 0) {
             FeatureInternal::UnregisterAttachedPartCaptureGuard(
+                this, m_attachmentId);
+            FeatureInternal::UnregisterOperationStateProvider(
                 this, m_attachmentId);
         }
         m_host.reset();
@@ -1257,6 +1270,27 @@ bool GetRuntimePartCaptureDirectoryValid()
             << " second=" << second->commits << '/' << second->rollbacks
             << " secondRejected=" << secondRejected.isSucceeded
             << " secondDetached=" << isSecondDetached << '\n';
+        return false;
+    }
+    // Post-AttachHost failure: the Feature has already registered its own
+    // provider and capture guard, but the Host cannot resolve the directory.
+    // The runtime must unload this fresh B (no other attachment exists) instead
+    // of treating B's own provider as an already-mounted A.
+    auto failing = std::make_shared<RuntimeCaptureGuardProbe>("runtime.capture.fail");
+    FeatureInternal::Detail::CaptureDirectoryFailureForTest().store(true);
+    const bool isPostAttachRejected = !session.AttachFeature(failing);
+    FeatureInternal::Detail::CaptureDirectoryFailureForTest().store(false);
+    const bool isPostAttachClean =
+        !FeatureInternal::HasOtherOperationStateProviderForFeature(failing.get(), 0);
+    const bool isPostAttachRetried = session.AttachFeature(failing);
+    const bool isPostAttachDetached =
+        isPostAttachRetried && session.DetachFeature(*failing);
+    if (!isPostAttachRejected || !isPostAttachClean
+        || !isPostAttachRetried || !isPostAttachDetached) {
+        std::cerr << "Runtime capture guard post-attach: rejected="
+            << isPostAttachRejected << " clean=" << isPostAttachClean
+            << " retried=" << isPostAttachRetried
+            << " detached=" << isPostAttachDetached << '\n';
         return false;
     }
     return true;

@@ -1157,6 +1157,46 @@ void StartTriggerDispositionHostIsolationCase(int& failureCount)
     registryB.Stop();
 }
 
+// B5: the post-publish bindings notification may throw; the inserted binding
+// must be rolled back exactly so the same feature id can retry.
+void StartAttachNotifyRollbackCase(int& failureCount)
+{
+    auto views = std::make_shared<HostRouteStub>();
+    auto context = std::make_shared<ViewContextStub>();
+    views->CreateView("primary", HostRenderViewRole::Primary3D, context);
+    HostInputRegistry registry(views->GetViewDirectory());
+    HostViewTargets all;
+    all.viewIds = { "primary" };
+    SetExpect(registry.Start(all),
+        "Notify rollback fixture should start.", failureCount);
+    auto controller = registry.GetController();
+    HostInputBinding keep;
+    keep.featureId = "feature.notify.keep";
+    keep.targetViews = all;
+    keep.onInput = [](const InteractionEvent&) { return InteractionResult{}; };
+    SetExpect(registry.GetFeaturePort().AttachInput(keep),
+        "Existing binding should attach.", failureCount);
+    HostInputBinding notify;
+    notify.featureId = "feature.notify.throw";
+    notify.targetViews = all;
+    notify.onInput = [](const InteractionEvent&) { return InteractionResult{}; };
+    int notifyThrows = 0;
+    InteractionControllerAccess::SetBindingsChanged(*controller, [&] {
+        ++notifyThrows;
+        throw std::runtime_error("notify bindings");
+    });
+    const bool isRejected = !registry.GetFeaturePort().AttachInput(notify);
+    InteractionControllerAccess::SetBindingsChanged(*controller, {});
+    const bool isRetried = registry.GetFeaturePort().AttachInput(notify);
+    const bool isKeepDetached = registry.GetFeaturePort().DetachInput("feature.notify.keep");
+    const bool isRetryDetached = registry.GetFeaturePort().DetachInput("feature.notify.throw");
+    SetExpect(isRejected && notifyThrows == 1 && isRetried
+            && isKeepDetached && isRetryDetached,
+        "A throwing bindings notification must roll back only its own entry and allow retry.",
+        failureCount);
+    registry.Stop();
+}
+
 } // namespace
 
 int HostInputRegistrySuite::GetFailCount() const
@@ -1174,5 +1214,6 @@ int HostInputRegistrySuite::GetFailCount() const
     StartPartCaptureGuardDirectoryCase(failureCount);
     StartTriggerDispositionRouteCase(failureCount);
     StartTriggerDispositionHostIsolationCase(failureCount);
+    StartAttachNotifyRollbackCase(failureCount);
     return failureCount;
 }
