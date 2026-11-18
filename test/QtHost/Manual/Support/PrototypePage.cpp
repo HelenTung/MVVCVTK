@@ -6141,6 +6141,21 @@ bool PrototypePage::SetRoiSurfaceEntry(const QString& family)
     UpdateFooterState();
     return true;
 }
+bool PrototypePage::StartSurfaceRoiLayer(const QString& meshRef, QString* error)
+{
+    const auto fail=[error](const QString& text){ if(error)*error=text; return false; };
+    if(m_spec.id!="roi") return fail(QStringLiteral("不是 ROI 页。"));
+    if(!m_panel) return fail(QStringLiteral("ROI 面板不可用。"));
+    if(meshRef.isEmpty()) return fail(QStringLiteral("表面引用为空。"));
+    if(!SetRoiSurfaceMesh(meshRef)) return fail(QStringLiteral("表面引用不可用。"));
+    if(!SetRoiSurfaceEntry(QStringLiteral("surface"))) return fail(QStringLiteral("surface 入口不可用。"));
+    // 测试专用入口固定 Layer；不改页面档位/不暴露模式按钮。
+    m_values.insert(QStringLiteral("roi-surface-mode"),QStringLiteral("Layer"));
+    UpdateConditions();
+    if(!RunRoiOperation()) return fail(QStringLiteral("ROI 运算启动失败。"));
+    if(error)error->clear();
+    return true;
+}
 void PrototypePage::ClearRoiSurfaceEntry()
 {
     if (m_spec.id != "roi") return;

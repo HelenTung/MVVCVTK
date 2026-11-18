@@ -25,6 +25,7 @@
 #include <QFontMetrics>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QCryptographicHash>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
@@ -865,6 +866,12 @@ int main(int argc, char* argv[])
     parser.addOption({"screenshot", "就绪后保存初始界面截图（测试钩子）", "path"});
     parser.addOption({"screenshot-delay", "启动到截图的最短等待毫秒数（测试钩子）", "ms", "1500"});
     parser.addOption({"screenshot-size", "截图前把窗口客户区设为 WxH（测试钩子）", "WxH"});
+    // 测试专用：业务期 UI 卡顿六步总链（monitor-ready 握手后再导入，六步+一致性后截图退出）。
+    parser.addOption({"business-stall-chain", "业务卡顿六步总链证据根（测试钩子）", "dir"});
+    parser.addOption({"business-ready-file", "monitor-ready 握手文件（测试钩子）", "path"});
+    parser.addOption({"business-run-nonce", "本轮唯一 nonce（测试钩子）", "string"});
+    parser.addOption({"business-timeout-ms", "握手/总链单一绝对预算毫秒（测试钩子）", "ms", "180000"});
+    parser.addOption({"business-consistency-dir", "六步后一致性导出目录（测试钩子）", "dir"});
     parser.addOption({"panel-width", "截图前把参数停靠面板宽度设为 px（测试钩子）", "px", "0"});
     parser.addOption({"page", "启动后切到指定原型页 id（测试钩子）", "id"});
     parser.addOption({"open-raw", "就绪后经既有协议加载 RAW 体数据（测试钩子）", "path"});
@@ -1112,17 +1119,113 @@ int main(int argc, char* argv[])
             const auto focusName = parser.value("screenshot-focus");
             const auto interact = parser.value("interact");
         const auto realInteract = parser.value("real-interact");
+        const auto businessChain = parser.value("business-stall-chain");
+        const auto businessReadyFile = parser.value("business-ready-file");
+        const auto businessRunNonce = parser.value("business-run-nonce");
+        const auto businessTimeoutMs = parser.value("business-timeout-ms").toInt();
+        const auto businessConsistencyDir = parser.value("business-consistency-dir");
+        if (!businessChain.isEmpty()) QDir().mkpath(businessChain);
+        const auto processStartFileTimeUtc = []() {
+            FILETIME creation{}, exitTime{}, kernel{}, user{};
+            if (!GetProcessTimes(GetCurrentProcess(), &creation, &exitTime, &kernel, &user)) return QString();
+            ULARGE_INTEGER value{}; value.LowPart = creation.dwLowDateTime; value.HighPart = creation.dwHighDateTime;
+            return QString::number(value.QuadPart);
+        }();
+        struct BusinessLaunchState final { bool targetReady=false; bool handshake=false; bool importStarted=false; bool importDone=false; bool eventFailed=false; qint64 seq=0; };
+        auto businessState = std::make_shared<BusinessLaunchState>();
         if (!screenshot.isEmpty())
             window.setProperty("evidenceDir", QFileInfo(screenshot).absolutePath());
             const bool forceRender = parser.isSet("screenshot-render") || parser.isSet("grab-window");
             poll->setInterval(100);
-        if(parser.isSet("open-raw-early") && !openRaw.isEmpty()) {
+        if(businessChain.isEmpty() && parser.isSet("open-raw-early") && !openRaw.isEmpty()) {
             *loadRecordBase = window.GetRecords().GetRecords().value(QStringLiteral("records")).toArray().size();
             if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
         }
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode, businessChain, businessReadyFile, businessRunNonce, businessTimeoutMs, businessConsistencyDir, processStartFileTimeUtc, businessState] {
                 const auto elapsed = clock->elapsed();
+                if (!businessChain.isEmpty()) {
+                    const auto uiTid = qint64(GetCurrentThreadId());
+                    const auto hwnd = QStringLiteral("0x") + QString::number(quint64(window.winId()), 16);
+                    wchar_t desktopName[256]{}; DWORD desktopSize = 0;
+                    GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, desktopName, sizeof(desktopName), &desktopSize);
+                    const auto desktopText = QString::fromWCharArray(desktopName);
+                    const auto emitEvent = [&](const QString& event, QJsonObject payload) {
+                        payload["event"] = event; payload["runNonce"] = businessRunNonce;
+                        payload["pid"] = QString::number(QCoreApplication::applicationPid()); payload["tid"] = QString::number(uiTid);
+                        payload["hwnd"] = hwnd; payload["processStartFileTimeUtc"] = processStartFileTimeUtc;
+                        payload["tickUs"] = QString::number(clock->nsecsElapsed() / 1000);
+                        payload["utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+                        payload["seq"] = QString::number(++businessState->seq);
+                        const auto line = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
+                        std::cout << "BSEVENT " << line.toStdString() << '\n'; std::cout.flush();
+                        QFile log(QDir(businessChain).filePath(QStringLiteral("business-chain.ndjson")));
+                        if (!log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) { businessState->eventFailed = true; return; }
+                        const auto bytes = line.toUtf8() + QByteArray("\n", 1);
+                        if (log.write(bytes) != bytes.size() || !log.flush()) businessState->eventFailed = true;
+                    };
+                    const auto failLaunch = [&](int code, const QString& reason) {
+                        emitEvent(QStringLiteral("chain_error"), QJsonObject{{"status","Failed"},{"reason",reason},{"exitCode",code}});
+                        QCoreApplication::exit(code);
+                    };
+                    if (!businessState->targetReady) {
+                        emitEvent(QStringLiteral("target_ready"), QJsonObject{{"status","Ready"},{"desktop",desktopText}});
+                        businessState->targetReady = true;
+                        if (businessState->eventFailed) { failLaunch(3, QStringLiteral("event-write-failed")); return; }
+                    }
+                    if (!businessState->handshake) {
+                        if (elapsed >= businessTimeoutMs) { failLaunch(4, QStringLiteral("monitor-ready-timeout")); return; }
+                        QFile readyFile(businessReadyFile);
+                        if (!readyFile.exists() || !readyFile.open(QIODevice::ReadOnly)) return;
+                        const auto readyBytes = readyFile.readAll();
+                        const auto readySha = QString::fromLatin1(QCryptographicHash::hash(readyBytes, QCryptographicHash::Sha256).toHex());
+                        const auto ready = QJsonDocument::fromJson(readyBytes).object();
+                        const auto readyNonce = ready.value("runNonce").toString();
+                        const auto readyPid = ready.value("pid").toVariant().toString();
+                        const auto readyTid = ready.value("tid").toVariant().toString();
+                        const auto readyHwnd = ready.value("hwnd").toVariant().toString();
+                        const auto readyStart = ready.value("processStartFileTimeUtc").toVariant().toString();
+                        const auto version = ready.value("monitorVersion").toString();
+                        const bool matches = readyNonce == businessRunNonce && readyPid == QString::number(QCoreApplication::applicationPid())
+                            && readyTid == QString::number(uiTid) && readyHwnd == hwnd && readyStart == processStartFileTimeUtc
+                            && ready.value("samplingEnabled").toBool() && !version.isEmpty();
+                        if (!matches) { failLaunch(4, QStringLiteral("monitor-ready-mismatch")); return; }
+                        emitEvent(QStringLiteral("monitor_ready_verified"), QJsonObject{{"readyFile",businessReadyFile},
+                            {"readySHA256",readySha},{"samplingEnabled",1},{"monitorVersion",version}});
+                        businessState->handshake = true;
+                        if (businessState->eventFailed) { failLaunch(3, QStringLiteral("event-write-failed")); return; }
+                    }
+                    if (!businessState->importStarted) {
+                        emitEvent(QStringLiteral("step_start"), QJsonObject{{"step","import"}});
+                        emitEvent(QStringLiteral("import_start"), QJsonObject{{"rawPath",openRaw},{"dims",QString::fromUtf8(QJsonDocument(rawDims).toJson(QJsonDocument::Compact))},
+                            {"spacing",QString::fromUtf8(QJsonDocument(rawSpacing).toJson(QJsonDocument::Compact))},{"type",rawType}});
+                        window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
+                        businessState->importStarted = true;
+                        return;
+                    }
+                    if (!businessState->importDone) {
+                        QString dataReason;
+                        if (window.GetIsDataEvidenceReady(&dataReason)) {
+                            const auto descriptor = window.GetSession() ? window.GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+                            emitEvent(QStringLiteral("import_done"), QJsonObject{{"status","Succeeded"},
+                                {"dataRevision", descriptor ? Manual::GetRefText(descriptor->dataRevision) : QString()},
+                                {"datasetId", descriptor ? QString::fromStdString(descriptor->metadata.identity.datasetId) : QString()}});
+                            businessState->importDone = true;
+                            if (businessState->eventFailed) { failLaunch(3, QStringLiteral("event-write-failed")); return; }
+                        } else if (window.GetIsDataEvidenceFailed(&dataReason)) {
+                            failLaunch(3, QStringLiteral("import-failed:") + dataReason); return;
+                        } else if (elapsed >= businessTimeoutMs) {
+                            failLaunch(4, QStringLiteral("import-timeout")); return;
+                        } else return;
+                    }
+                    QString chainError;
+                    if (!window.RunBusinessStallChain(businessChain, businessRunNonce, businessConsistencyDir,
+                            screenshot, openRaw, rawDims, rawSpacing, rawType, businessTimeoutMs, clock,
+                            &businessState->seq, processStartFileTimeUtc, &chainError))
+                        failLaunch(3, QStringLiteral("business-chain-failed:") + chainError);
+                    else QCoreApplication::exit(0);
+                    return;
+                }
                 const auto ready = window.GetIsReady();
                 if ((!screenshot.isEmpty() && elapsed < minimumDelay) || (!ready && elapsed < 120000)) return;
                 // 加载阶段弹窗取证：自行发起加载并按固定间隔抓帧，完成后退出。

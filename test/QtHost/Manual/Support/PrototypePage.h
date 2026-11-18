@@ -218,6 +218,8 @@ public:
     // 树端“生成 ROI…”预填表面入口：只写页面引用/内部 family，不切档位、不读取网格内容。
     bool SetRoiSurfaceMesh(const QString& meshRef);
     bool SetRoiSurfaceEntry(const QString& family);
+    // 测试专用：从正式表面直接启动 Layer ROI 运算（surface 入口，不读网格内容）。
+    bool StartSurfaceRoiLayer(const QString& meshRef, QString* error);
     // 有草稿/运算/编辑在途时拒绝树端预填，避免静默提交或丢弃。
     bool CanSetRoiSurfaceEntry(QString* reason) const;
     // ROI 草稿由场景树“草稿”节点保存/丢弃；页面不再保留页脚按钮。

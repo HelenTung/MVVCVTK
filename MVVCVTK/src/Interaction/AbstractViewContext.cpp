@@ -9,11 +9,13 @@
 #endif
 
 #include "Interaction/AbstractViewContext.h"
+#include "../Render/Internal/IsoSurfaceShareWindowHook.h"
 
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkOpenGLRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #if defined(_WIN32)
@@ -46,7 +48,18 @@ AbstractViewContext::AbstractViewContext()
 AbstractViewContext::~AbstractViewContext()
 {
     if (GetIsOwnerThread() && m_renderWindow && m_renderer) {
+        // 视图上下文销毁即窗口级失效，但只在能证明原生上下文 current 时
+        // 释放 GL，否则只退役。先摘除 renderer：其 mapper 在释放链上归还
+        // 共享引用，之后再做唯一一次失效扫描，刚归零的同代条目此时才有
+        // 机会按真实上下文释放；避免在归还之前就不可逆退役。
+        auto* context = vtkOpenGLRenderWindow::SafeDownCast(
+            m_renderWindow.GetPointer());
         m_renderWindow->RemoveRenderer(m_renderer);
+        if (context) {
+            mvvcvtk_share_detail::InvalidateWindowForContext(
+                context,
+                mvvcvtk_share_detail::IsWindowContextCurrent(context));
+        }
     }
 }
 
@@ -58,6 +71,11 @@ bool AbstractViewContext::SetRenderWindow(
         return true;
     }
     if (m_renderWindow && m_renderer) {
+        // 单个 renderer 换绑只解除本 context 与旧窗口的绑定，不得把整窗
+        // 共享索引缓存当作旧窗销毁：同一外部窗口上其他 renderer 的条目
+        // 仍须可用。仍在旧窗绘制的 mapper 由各自 RenderPiece 的窗口/
+        // 代际校验归还并强制重建；窗口真正销毁由缓存自己的 DeleteEvent
+        // 节点回收。
         m_renderWindow->RemoveRenderer(m_renderer);
     }
     m_renderWindow = std::move(renderWindow);

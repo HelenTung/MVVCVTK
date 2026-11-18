@@ -12503,6 +12503,477 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     std::cout<<"SURFACE_HISTORY_PROBE_DONE pass="<<(pass?1:0)<<'\n';
     return pass;
 }
+bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& runNonce,
+    const QString& consistencyDir, const QString& screenshotPath, const QString& rawPath,
+    const QJsonArray& rawDims, const QJsonArray& rawSpacing, const QString& rawType,
+    qint64 deadlineElapsedMs, QElapsedTimer* sharedClock, qint64* sharedSeq,
+    const QString& processStartFileTimeUtc, QString* error)
+{
+    const auto fail=[&](const QString& text){ if(error)*error=text; return false; };
+    QDir dir(outputDir);
+    if(!QDir().mkpath(outputDir)) return fail(QStringLiteral("evidence-dir-unwritable"));
+    const auto hwnd=QStringLiteral("0x")+QString::number(quint64(winId()),16);
+    const auto tid=qint64(GetCurrentThreadId());
+    bool eventFailed=false;
+    const auto tickUs=[sharedClock]{ return sharedClock?qint64(sharedClock->nsecsElapsed()/1000):qint64(0); };
+    const auto remaining=[deadlineElapsedMs,sharedClock]{ return deadlineElapsedMs-(sharedClock?sharedClock->elapsed():0); };
+    const auto emitEvent=[&](const QString& event,QJsonObject payload){
+        payload[QStringLiteral("event")]=event;
+        payload[QStringLiteral("runNonce")]=runNonce;
+        payload[QStringLiteral("pid")]=QString::number(QCoreApplication::applicationPid());
+        payload[QStringLiteral("tid")]=QString::number(tid);
+        payload[QStringLiteral("hwnd")]=hwnd;
+        payload[QStringLiteral("processStartFileTimeUtc")]=processStartFileTimeUtc;
+        payload[QStringLiteral("tickUs")]=QString::number(tickUs());
+        payload[QStringLiteral("utc")]=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        payload[QStringLiteral("seq")]=QString::number(++*sharedSeq);
+        const auto line=QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
+        std::cout<<"BSEVENT "<<line.toStdString()<<'\n'; std::cout.flush();
+        QFile log(dir.filePath(QStringLiteral("business-chain.ndjson")));
+        if(!log.open(QIODevice::WriteOnly|QIODevice::Append|QIODevice::Text)){ eventFailed=true; return; }
+        const auto bytes=line.toUtf8()+QByteArray("\n",1);
+        if(log.write(bytes)!=bytes.size() || !log.flush()) eventFailed=true;
+    };
+    const auto pump=[&](int ms){ QElapsedTimer timer;timer.start(); while(timer.elapsed()<ms && remaining()>0){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);} };
+    const auto nonEmpty=[](const QPixmap& pm){
+        if(pm.isNull()||pm.width()<=0||pm.height()<=0)return false;
+        const auto image=pm.toImage().convertToFormat(QImage::Format_RGB32);
+        for(int y=0;y<image.height();y+=8){ const auto* line=reinterpret_cast<const QRgb*>(image.constScanLine(y));
+            for(int x=0;x<image.width();x+=8) if(qRed(line[x])>8||qGreen(line[x])>8||qBlue(line[x])>8) return true; }
+        return false;
+    };
+    const auto shot=[&](const QString& step,const QString& name){
+        if(remaining()<=0) return false;
+        QCoreApplication::processEvents();
+        const auto pm=grab(); const auto path=dir.filePath(name+QStringLiteral(".png"));
+        const bool saved=pm.save(path); const bool ok=nonEmpty(pm);
+        if(remaining()<=0) return false;
+        emitEvent(QStringLiteral("step_shot"),QJsonObject{{QStringLiteral("step"),step},{QStringLiteral("name"),name},
+            {QStringLiteral("path"),path},{QStringLiteral("saved"),saved?1:0},{QStringLiteral("width"),pm.width()},
+            {QStringLiteral("height"),pm.height()},{QStringLiteral("nonEmpty"),ok?1:0}});
+        return saved&&ok;
+    };
+    const auto stepStart=[&](const QString& step){ emitEvent(QStringLiteral("step_start"),QJsonObject{{QStringLiteral("step"),step}}); };
+    const auto stepDone=[&](const QString& step,QJsonObject readback){
+        readback[QStringLiteral("event")]=QStringLiteral("step_done"); readback[QStringLiteral("step")]=step;
+        readback[QStringLiteral("status")]=QStringLiteral("Succeeded"); readback[QStringLiteral("actualReadback")]=true;
+        emitEvent(QStringLiteral("step_done"),readback);
+    };
+    QStringList completed;
+    // 1 导入（main 在握手后已完成 OpenRaw 并已发 step_start(import)/import_start；此处只记录真实身份）
+    auto session=GetSession();
+    const auto desc=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    if(!desc) return fail(QStringLiteral("import-descriptor-missing"));
+    const auto importRevision=GetRefText(desc->dataRevision);
+    const auto importDatasetId=QString::fromStdString(desc->metadata.identity.datasetId);
+    stepDone(QStringLiteral("import"),QJsonObject{{QStringLiteral("dataRevision"),GetRefText(desc->dataRevision)},
+        {QStringLiteral("datasetName"),QString::fromStdString(desc->metadata.identity.datasetId)}});
+    completed<<QStringLiteral("import");
+    if(!shot(QStringLiteral("import"),QStringLiteral("01-import"))) return fail(QStringLiteral("import-shot-failed"));
+    // 2/3 受控两代正式 A/B + 明确选择历史 A（不调用整套历史 probe，不继承其 30min 等待/最终恢复 B）
+    stepStart(QStringLiteral("formal_pair"));
+    auto* surfacePage=GetModule(QStringLiteral("Surface"));
+    if(!surfacePage) return fail(QStringLiteral("surface-module-missing"));
+    ShowPage(QStringLiteral("surface")); pump(900);
+    const auto runFormal=[&](const QString& tag,const QString& previousMesh,const QJsonObject& overrides,
+        QString* outMesh,QString* outGeneration,QString* outRequest)->bool {
+        const int countBefore=static_cast<int>(surfacePage->GetObservedState().value(QStringLiteral("surfaceResults")).toArray().size());
+        auto params=surfacePage->GetActionParameters(QStringLiteral("GlobalAutomatic"));
+        for(auto it=overrides.begin();it!=overrides.end();++it)params[it.key()]=it.value();
+        surfacePage->SendAction(QStringLiteral("GlobalAutomatic"),params);
+        QElapsedTimer wait;wait.start();
+        while(remaining()>0 && wait.elapsed()<1800000){
+            pump(200);surfacePage->Observe(false);
+            const auto state=surfacePage->GetObservedState();
+            const auto mesh=state.value(QStringLiteral("mesh")).toString();
+            const int stage=state.value(QStringLiteral("stage")).toInt(-1);
+            const int countAfter=static_cast<int>(state.value(QStringLiteral("surfaceResults")).toArray().size());
+            if(stage==8||stage==10) return false;
+            if(!mesh.isEmpty()&&stage==7&&(previousMesh.isEmpty()||mesh!=previousMesh)&&countAfter>countBefore){
+                *outMesh=mesh;*outGeneration=state.value(QStringLiteral("activeGeneration")).toString();
+                *outRequest=state.value(QStringLiteral("requestId")).toString();
+                return true;
+            }
+        }
+        return false;
+    };
+    QString meshA,generationA,requestA,meshB,generationB,requestB;
+    if(!runFormal(QStringLiteral("formal_a"),QString(),QJsonObject{},&meshA,&generationA,&requestA))
+        return fail(QStringLiteral("formal-a-failed"));
+    if(GetRuntime().workflow.setResultRetained){
+        try{
+            const auto retained=GetRuntime().workflow.setResultRetained(GetRef(meshA),true);
+            if(retained.status!=DataCommitStatus::Succeeded) return fail(QStringLiteral("retain-a-failed"));
+        }catch(const std::exception&){ return fail(QStringLiteral("retain-a-exception")); }
+    }
+    QJsonObject secondParams;
+    {
+        const auto estimate=surfacePage->GetObservedState().value(QStringLiteral("isoEstimate")).toObject();
+        const double iso=estimate.value(QStringLiteral("iso")).toDouble();
+        if(iso!=0.0){
+            double shifted=iso;
+            if(estimate.contains(QStringLiteral("background"))&&estimate.contains(QStringLiteral("material")))
+                shifted=iso+0.05*(estimate.value(QStringLiteral("material")).toDouble()-estimate.value(QStringLiteral("background")).toDouble());
+            else shifted=iso*1.05;
+            if(shifted!=iso)secondParams[QStringLiteral("initialIsoValue")]=shifted;
+        }
+    }
+    if(!runFormal(QStringLiteral("formal_b"),meshA,secondParams,&meshB,&generationB,&requestB))
+        return fail(QStringLiteral("formal-b-failed"));
+    // formal_pair 先完成并落证据，再开始 switch_generation，避免步骤区间重叠。
+    surfacePage->Observe(false);
+    const auto formalState=surfacePage->GetObservedState();
+    const auto hasMeasurement=[&](const QString& gen){
+        for(const auto& item:formalState.value(QStringLiteral("surfaceResults")).toArray())
+            if(item.toObject().value(QStringLiteral("generation")).toString()==gen)
+                return item.toObject().value(QStringLiteral("hasMeasurement")).toBool();
+        return false;
+    };
+    const bool aMeasured=hasMeasurement(generationA);
+    const bool bMeasured=hasMeasurement(generationB);
+    if(!aMeasured||!bMeasured) return fail(QStringLiteral("formal-measurement-incomplete"));
+    stepDone(QStringLiteral("formal_pair"),QJsonObject{{QStringLiteral("aMesh"),meshA},{QStringLiteral("aGeneration"),generationA},
+        {QStringLiteral("aRequestId"),requestA},{QStringLiteral("aHasMeasurement"),aMeasured?1:0},
+        {QStringLiteral("bMesh"),meshB},{QStringLiteral("bGeneration"),generationB},
+        {QStringLiteral("bRequestId"),requestB},{QStringLiteral("bHasMeasurement"),bMeasured?1:0},
+        {QStringLiteral("activeGeneration"),generationB}});
+    completed<<QStringLiteral("formal_pair");
+    if(!shot(QStringLiteral("formal_pair"),QStringLiteral("02-formal-pair"))) return fail(QStringLiteral("formal-pair-shot-failed"));
+    // 明确选择历史 A：真实树点击 + selected/active 读回；不得以 active B 冒充 A。
+    stepStart(QStringLiteral("switch_generation"));
+    const auto selectHistoryA=[&]()->bool{
+        auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        if(!tree) return false;
+        // 产品树把正式表面节点发布为 published:<mesh>；generation 仅为测定代身份，
+        // 两者不一定相同。沿用既有历史 helper 的多 id 口径，避免只按 generation 漏配。
+        const auto historyIds=QStringList{QStringLiteral("published:")+meshA,
+            QStringLiteral("published:")+generationA,QStringLiteral("surface:")+meshA};
+        std::function<QTreeWidgetItem*(QTreeWidgetItem*)> findItem=[&](QTreeWidgetItem* item)->QTreeWidgetItem*{
+            if(!item)return nullptr;
+            if(historyIds.contains(item->data(0,Qt::UserRole).toJsonObject().value(QStringLiteral("id")).toString())) return item;
+            for(int index=0;index<item->childCount();++index)if(auto* hit=findItem(item->child(index)))return hit;
+            return nullptr;
+        };
+        QTreeWidgetItem* historyItem=nullptr;
+        for(int index=0;index<tree->topLevelItemCount()&&!historyItem;++index)historyItem=findItem(tree->topLevelItem(index));
+        if(!historyItem) return false;
+        for(auto* parent=historyItem->parent();parent;parent=parent->parent())parent->setExpanded(true);
+        tree->scrollToItem(historyItem);pump(200);
+        const auto rect=tree->visualItemRect(historyItem);
+        if(!rect.isValid()||rect.isEmpty()) return false;
+        QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,
+            QPoint(rect.left()+std::min(rect.width()-2,28),rect.center().y()));
+        QElapsedTimer selectClock;selectClock.start();
+        while(remaining()>0 && selectClock.elapsed()<30000){
+            pump(100);surfacePage->Observe(false);
+            const auto state=surfacePage->GetObservedState();
+            if(state.value(QStringLiteral("selectedGeneration")).toString()==generationA
+                &&!state.value(QStringLiteral("selectedIsActive")).toBool())return true;
+        }
+        return false;
+    };
+    if(!selectHistoryA()) return fail(QStringLiteral("history-a-select-failed"));
+    surfacePage->Observe(false);
+    const auto selectedState=surfacePage->GetObservedState();
+    if(selectedState.value(QStringLiteral("selectedGeneration")).toString()!=generationA
+        ||selectedState.value(QStringLiteral("selectedIsActive")).toBool()
+        ||selectedState.value(QStringLiteral("activeGeneration")).toString()!=generationB)
+        return fail(QStringLiteral("history-a-readback-mismatch"));
+    stepDone(QStringLiteral("switch_generation"),QJsonObject{{QStringLiteral("selectedGeneration"),generationA},
+        {QStringLiteral("selectedIsActive"),false},{QStringLiteral("activeGeneration"),generationB},
+        {QStringLiteral("selectedMesh"),meshA},{QStringLiteral("sourceDetermineRequestId"),requestA}});
+    completed<<QStringLiteral("switch_generation");
+    if(!shot(QStringLiteral("switch_generation"),QStringLiteral("03-switch-generation"))) return fail(QStringLiteral("switch-shot-failed"));
+    const auto mesh=meshA;
+    const auto generation=generationA;
+    const auto sourceDetermineRequestId=requestA;
+    // 4 Layer ROI（真实点击入口等价启动，不复制业务模型）
+    stepStart(QStringLiteral("layer_roi"));
+    ShowPage(QStringLiteral("roi")); pump(800);
+    auto* roiPage=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("roi"),nullptr));
+    if(!roiPage) return fail(QStringLiteral("roi-page-missing"));
+    session=GetSession();
+    QSet<QString> roiBefore;
+    if(session)for(const auto& descriptor:session->GetRoiDescriptors(true))roiBefore.insert(GetRefText(descriptor.revision));
+    QString roiError;
+    if(!roiPage->StartSurfaceRoiLayer(mesh,&roiError)) return fail(QStringLiteral("roi-start:")+roiError);
+    QString roiRef;
+    QElapsedTimer roiClock;roiClock.start();
+    while(remaining()>0 && roiClock.elapsed()<300000){
+        pump(200); session=GetSession();
+        if(!session) continue;
+        QStringList newRefs;
+        for(const auto& descriptor:session->GetRoiDescriptors(true)){
+            const auto ref=GetRefText(descriptor.revision);
+            if(!roiBefore.contains(ref))newRefs<<ref;
+        }
+        if(newRefs.size()==1){roiRef=newRefs.first();break;}
+        if(newRefs.size()>1) return fail(QStringLiteral("roi-multiple-new-refs"));
+    }
+    if(roiRef.isEmpty()) return fail(QStringLiteral("roi-timeout"));
+    // SurfaceMesh 运算输出的 ROI definition.source 仍是当前输入体数据；mesh 仅作为
+    // operation-mesh-* 输入参与栅格化。这里核实体数据源与 A 生成链（mesh + volume parents），
+    // 不能要求 GetRoiSource 把 mesh 操作数误报成 Surface 来源。
+    session=GetSession();
+    if(!session) return fail(QStringLiteral("roi-session-missing"));
+    const auto roiSource=session->GetRoiSource(GetRef(roiRef));
+    const auto roiSourceRef=GetRefText(roiSource.sourceRevision);
+    const auto roiDescriptor=session->GetRoiDescriptor(GetRef(roiRef));
+    const auto roiDefinitionSource=roiDescriptor?GetRefText(roiDescriptor->definition.source):QString();
+    if(roiSource.kind!=RoiSourceKind::Manual||roiSourceRef!=importRevision||roiDefinitionSource!=importRevision)
+        return fail(QStringLiteral("roi-volume-source-mismatch:")+QString::number(int(roiSource.kind))+QStringLiteral("/")+roiSourceRef+QStringLiteral("/")+roiDefinitionSource+QStringLiteral("/")+importRevision);
+    const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
+    QHash<QString,QJsonObject> graphNodes;
+    for(const auto& value:graph.value(QStringLiteral("nodes")).toArray()){
+        const auto node=value.toObject();
+        graphNodes.insert(node.value(QStringLiteral("ref")).toString(),node);
+    }
+    const auto generationNode=graphNodes.value(generation);
+    const bool generationFound=!generationNode.isEmpty()
+        &&generationNode.value(QStringLiteral("type")).toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation");
+    QJsonArray generationParents;
+    for(const auto& parent:generationNode.value(QStringLiteral("parents")).toArray())
+        generationParents.append(parent.toString());
+    bool generationHasMesh=false,generationHasVolume=false;
+    QString volumeParent;
+    for(const auto& parent:generationNode.value(QStringLiteral("parents")).toArray()){
+        const auto parentRef=parent.toString();
+        if(parentRef==mesh)generationHasMesh=true;
+        if(volumeParent.isEmpty()&&graphNodes.value(parentRef).value(QStringLiteral("isVolume")).toBool())
+            volumeParent=parentRef;
+    }
+    if(!volumeParent.isEmpty()){
+        if(volumeParent==importRevision)generationHasVolume=true;
+        else{
+            try{
+                const auto parentDesc=session->GetImageDescriptor(GetRef(volumeParent));
+                generationHasVolume=parentDesc&&!importDatasetId.isEmpty()
+                    &&QString::fromStdString(parentDesc->metadata.identity.datasetId)==importDatasetId;
+            }catch(const std::exception&){}
+        }
+    }
+    if(!generationFound||!generationHasMesh||!generationHasVolume)
+        return fail(QStringLiteral("roi-surface-chain-mismatch:")+QString::number(generationFound?1:0)+QStringLiteral("/")+QString::number(generationHasMesh?1:0)+QStringLiteral("/")+QString::number(generationHasVolume?1:0));
+    // 新 ROI 自身数据修订的 inputs 应含 operation-mesh-A；published graph 的 ROI parents
+    // 即数据修订 inputs 去重后的实际引用，直接证明该 ROI 的栅格化操作数。
+    const auto roiNode=graphNodes.value(roiRef);
+    QJsonArray roiParents;
+    bool roiMeshInputVerified=false;
+    for(const auto& parent:roiNode.value(QStringLiteral("parents")).toArray()){
+        const auto parentRef=parent.toString();
+        roiParents.append(parentRef);
+        if(parentRef==mesh)roiMeshInputVerified=true;
+    }
+    if(roiNode.isEmpty()||!roiMeshInputVerified)
+        return fail(QStringLiteral("roi-mesh-input-missing:")+QString::fromUtf8(QJsonDocument(roiParents).toJson(QJsonDocument::Compact)));
+    auto roiFeatureRoi=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+    if(!roiFeatureRoi) return fail(QStringLiteral("roi-feature-missing"));
+    for(int settle=0;settle<100&&remaining()>0;++settle){
+        const auto roiState=roiFeatureRoi->GetState();
+        if(!roiState.isComputing&&!roiState.isSaving)break;
+        pump(200);
+    }
+    if(remaining()<=0) return fail(QStringLiteral("roi-settle-deadline"));
+    if(roiFeatureRoi->GetState().isComputing||roiFeatureRoi->GetState().isSaving)
+        return fail(QStringLiteral("roi-still-computing"));
+    stepDone(QStringLiteral("layer_roi"),QJsonObject{{QStringLiteral("roiRef"),roiRef},{QStringLiteral("sourceKind"),int(roiSource.kind)},
+        {QStringLiteral("sourceKindText"),GetRoiSourceKindText(int(roiSource.kind))},
+        {QStringLiteral("sourceRevision"),roiSourceRef},{QStringLiteral("definitionSource"),roiDefinitionSource},
+        {QStringLiteral("importRevision"),importRevision},{QStringLiteral("volumeSourceRef"),importRevision},
+        {QStringLiteral("meshRef"),mesh},{QStringLiteral("operandMeshRef"),mesh},{QStringLiteral("operandMode"),QStringLiteral("Layer")},
+        {QStringLiteral("generation"),generation},{QStringLiteral("generationParents"),generationParents},
+        {QStringLiteral("generationHasMesh"),generationHasMesh?1:0},{QStringLiteral("generationHasVolume"),generationHasVolume?1:0},
+        {QStringLiteral("roiParents"),roiParents},{QStringLiteral("roiMeshInputVerified"),roiMeshInputVerified?1:0}});
+    completed<<QStringLiteral("layer_roi");
+    if(!shot(QStringLiteral("layer_roi"),QStringLiteral("04-layer-roi"))) return fail(QStringLiteral("roi-shot-failed"));
+    // 5 显隐：隐藏/恢复均读回 visibleRois
+    stepStart(QStringLiteral("visibility"));
+    auto* roiModule=GetModule(QStringLiteral("Roi"));
+    if(!roiModule) return fail(QStringLiteral("roi-module-missing"));
+    auto roiFeature=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+    if(!roiFeature) return fail(QStringLiteral("roi-feature-missing"));
+    const auto roiVisible=[&](bool wanted){
+        roiModule->Observe(false);
+        bool contains=false;
+        const auto roiState=roiFeature->GetState();
+        for(const auto& roiValue:roiState.visibleRois)
+            if(GetRefText(roiValue)==roiRef) contains=true;
+        return contains==wanted;
+    };
+    roiModule->SendAction(QStringLiteral("Visibility"),QJsonObject{{QStringLiteral("isVisible"),false},{QStringLiteral("roi"),roiRef}});
+    QElapsedTimer visibilityClock;visibilityClock.start();
+    while(remaining()>0 && visibilityClock.elapsed()<30000 && !roiVisible(false)) pump(100);
+    if(!roiVisible(false)) return fail(QStringLiteral("roi-hide-not-readback"));
+    if(!shot(QStringLiteral("visibility"),QStringLiteral("05-visibility-hidden"))) return fail(QStringLiteral("hide-shot-failed"));
+    roiModule->SendAction(QStringLiteral("Visibility"),QJsonObject{{QStringLiteral("isVisible"),true},{QStringLiteral("roi"),roiRef}});
+    visibilityClock.restart();
+    while(remaining()>0 && visibilityClock.elapsed()<30000 && !roiVisible(true)) pump(100);
+    if(!roiVisible(true)) return fail(QStringLiteral("roi-show-not-readback"));
+    if(!shot(QStringLiteral("visibility"),QStringLiteral("05-visibility-restored"))) return fail(QStringLiteral("show-shot-failed"));
+    stepDone(QStringLiteral("visibility"),QJsonObject{{QStringLiteral("roiRef"),roiRef},{QStringLiteral("hiddenReadback"),1},{QStringLiteral("restoredReadback"),1}});
+    completed<<QStringLiteral("visibility");
+    // 6 数据 session A→B→A（两逻辑 session 均为完整 04）
+    stepStart(QStringLiteral("dataset_switch"));
+    if(rawPath.isEmpty()) return fail(QStringLiteral("dataset-switch-raw-missing"));
+    auto aSessionBefore=GetSession();
+    auto* runtimeA=m_activeRuntime;
+    const auto aDescBefore=aSessionBefore?aSessionBefore->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    if(!aDescBefore) return fail(QStringLiteral("dataset-a-identity-missing"));
+    const auto aRevisionBefore=GetRefText(aDescBefore->dataRevision);
+    const auto aBindingBefore=aDescBefore->bindingRevision;
+    const auto aDatasetBefore=QString::fromStdString(aDescBefore->metadata.identity.datasetId);
+    QString switchError;
+    QElapsedTimer datasetStageClock;datasetStageClock.start();
+    const auto markDatasetStage=[&](const char* name){
+        AppendLog(QStringLiteral("DATASET_TIMING %1=%2ms").arg(QString::fromLatin1(name)).arg(datasetStageClock.restart()));};
+    if(!CreateRuntime(QStringLiteral("B"),&switchError)) return fail(QStringLiteral("dataset-b:")+switchError);
+    markDatasetStage("createRuntime");
+    if(!ActivateRuntime(QStringLiteral("B"),&switchError)) return fail(QStringLiteral("dataset-b:")+switchError);
+    markDatasetStage("activateB");
+    OpenRaw(rawPath,rawDims,rawSpacing,QJsonArray{},QJsonArray{},rawType);
+    markDatasetStage("openRawB");
+    bool bReady=false;QString bReason;
+    QElapsedTimer loadClock;loadClock.start();
+    while(remaining()>0 && loadClock.elapsed()<300000){
+        pump(200);
+        if(GetIsDataEvidenceReady(&bReason)){bReady=true;break;}
+        if(GetIsDataEvidenceFailed(&bReason)) return fail(QStringLiteral("dataset-b-failed:")+bReason);
+    }
+    if(!bReady) return fail(QStringLiteral("dataset-b-ready-timeout:")+bReason);
+    markDatasetStage("bReady");
+    auto bSession=GetSession(); const auto bDesc=bSession?bSession->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    if(!bDesc||GetRefText(bDesc->dataRevision).isEmpty()) return fail(QStringLiteral("dataset-b-descriptor-missing"));
+    const auto bRevision=GetRefText(bDesc->dataRevision);
+    const auto bBinding=bDesc->bindingRevision;
+    const auto bDataset=QString::fromStdString(bDesc->metadata.identity.datasetId);
+    if(!shot(QStringLiteral("dataset_switch"),QStringLiteral("06-session-b"))) return fail(QStringLiteral("session-b-shot-failed"));
+    markDatasetStage("shotB");
+    switchError.clear();
+    if(!ActivateRuntime(QStringLiteral("default"),&switchError)) return fail(QStringLiteral("dataset-a:")+switchError);
+    markDatasetStage("activateA");
+    QElapsedTimer backClock;backClock.start();
+    while(remaining()>0 && backClock.elapsed()<300000){
+        pump(200); auto current=GetSession();
+        if(current&&current->GetImageDescriptor()) break;
+    }
+    auto aSessionAfter=GetSession(); const auto aDescAfter=aSessionAfter?aSessionAfter->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    if(!aDescAfter) return fail(QStringLiteral("dataset-a-restore-missing"));
+    const auto aRevisionAfter=GetRefText(aDescAfter->dataRevision);
+    const auto aBindingAfter=aDescAfter->bindingRevision;
+    const auto aDatasetAfter=QString::fromStdString(aDescAfter->metadata.identity.datasetId);
+    const auto aSnapshot=aSessionAfter->GetStateSnapshot();
+    const bool aLoadActive=aSnapshot&&aSnapshot->load.status==DataLoadStatus::Active
+        &&GetRefText(aSnapshot->load.activeRevision)==aRevisionBefore
+        &&aSnapshot->load.activeBindingRevision==aBindingBefore;
+    const bool runtimeSame=(m_activeRuntime==runtimeA);
+    const bool sessionSame=(aSessionAfter==aSessionBefore);
+    const bool returnedA=runtimeSame&&sessionSame&&aLoadActive
+        &&aRevisionAfter==aRevisionBefore&&aBindingAfter==aBindingBefore&&aDatasetAfter==aDatasetBefore;
+    if(!returnedA) return fail(QStringLiteral("dataset-a-readback-mismatch"));
+    markDatasetStage("returnAReadback");
+    if(!shot(QStringLiteral("dataset_switch"),QStringLiteral("06-session-a"))) return fail(QStringLiteral("session-a-shot-failed"));
+    markDatasetStage("shotA");
+    stepDone(QStringLiteral("dataset_switch"),QJsonObject{{QStringLiteral("aRevision"),aRevisionBefore},
+        {QStringLiteral("aBindingRevision"),QString::number(qulonglong(aBindingBefore))},
+        {QStringLiteral("aDatasetId"),aDatasetBefore},{QStringLiteral("bRevision"),bRevision},
+        {QStringLiteral("bBindingRevision"),QString::number(qulonglong(bBinding))},{QStringLiteral("bDatasetId"),bDataset},
+        {QStringLiteral("bLoadActivateSucceeded"),1},{QStringLiteral("returnedToA"),returnedA?1:0},
+        {QStringLiteral("runtimeSame"),runtimeSame?1:0},{QStringLiteral("sessionSame"),sessionSame?1:0},
+        {QStringLiteral("aLoadActive"),aLoadActive?1:0}});
+    completed<<QStringLiteral("dataset_switch");
+    if(remaining()<=0) return fail(QStringLiteral("deadline-before-business-done"));
+    if(eventFailed) return fail(QStringLiteral("event-write-failed"));
+    emitEvent(QStringLiteral("business_done"),QJsonObject{{QStringLiteral("steps"),completed.size()},{QStringLiteral("stepNames"),QJsonArray::fromStringList(completed)}});
+    if(eventFailed) return fail(QStringLiteral("event-write-failed"));
+    // CONSISTENCY：只对已提交目标 generation 复用 ExportComparisonDigest，不新跑 Determine
+    QString consistencyStatus=QStringLiteral("Skipped");
+    if(!consistencyDir.isEmpty()){
+        emitEvent(QStringLiteral("consistency_start"),QJsonObject{{QStringLiteral("dir"),consistencyDir}});
+        QDir().mkpath(consistencyDir);
+        auto* panel=GetModule(QStringLiteral("Surface"));
+        if(!panel) return fail(QStringLiteral("consistency-surface-missing"));
+        for(int settle=0;settle<10;++settle){panel->Observe();QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(100);}
+        if(remaining()<=0) return fail(QStringLiteral("consistency-deadline"));
+        if(!selectHistoryA()) return fail(QStringLiteral("consistency-select-a"));
+        panel->Observe(false);
+        const auto beforeExport=panel->GetObservedState();
+        const auto beforeSelected=beforeExport.value(QStringLiteral("selectedGeneration")).toString();
+        const auto beforeActive=beforeExport.value(QStringLiteral("activeGeneration")).toString();
+        if(beforeSelected!=generation) return fail(QStringLiteral("consistency-source-a-not-selected:")+beforeSelected);
+        struct Completion final{bool settled=false;QString status;QJsonObject result;};
+        auto params=panel->GetActionParameters(QStringLiteral("ExportComparisonDigest"));
+        const auto digestPath=QDir(consistencyDir).filePath(QStringLiteral("surface-digest.txt"));
+        params[QStringLiteral("outputPath")]=digestPath;
+        const auto completion=std::make_shared<Completion>();
+        try{
+            panel->SendAction(QStringLiteral("ExportComparisonDigest"),params,[completion](const QString& value,const QJsonObject& payload){
+                completion->settled=true;completion->status=value;completion->result=payload;});
+        }catch(const std::exception& error){ return fail(QStringLiteral("consistency-action:")+QString::fromUtf8(error.what())); }
+        QElapsedTimer exportClock;exportClock.start();
+        while(!completion->settled && remaining()>0){ QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(2); }
+        if(remaining()<=0) return fail(QStringLiteral("consistency-export-deadline"));
+        const QFileInfo digestFile(digestPath);
+        QString digestSha;
+        if(digestFile.exists()){
+            QFile digest(digestPath);
+            if(digest.open(QIODevice::ReadOnly)){
+                QCryptographicHash hash(QCryptographicHash::Sha256);
+                hash.addData(digest.readAll()); digestSha=QString::fromLatin1(hash.result().toHex());
+            }
+        }
+        bool ok=completion->settled&&completion->status==QStringLiteral("Exported")&&digestFile.exists()&&digestFile.size()>0;
+        QJsonObject fields;
+        if(ok){
+            QFile digest(digestPath);
+            if(digest.open(QIODevice::ReadOnly|QIODevice::Text)){
+                for(const auto& line:QString::fromUtf8(digest.readAll()).split('\n')){
+                    const auto eq=line.indexOf('='); if(eq>0)fields[line.left(eq).trimmed()]=line.mid(eq+1).trimmed();
+                }
+            }
+            for(const auto* key:{"csv_body_sha256","ply_sha256","points","triangles","objects"})
+                if(fields.value(QLatin1String(key)).toString().isEmpty()) ok=false;
+        }
+        panel->Observe(false);
+        const auto afterExport=panel->GetObservedState();
+        const auto afterSelected=afterExport.value(QStringLiteral("selectedGeneration")).toString();
+        const auto afterActive=afterExport.value(QStringLiteral("activeGeneration")).toString();
+        if(afterSelected!=generation||afterActive!=beforeActive) ok=false;
+        consistencyStatus=ok?QStringLiteral("Succeeded"):QStringLiteral("Failed");
+        emitEvent(QStringLiteral("consistency_done"),QJsonObject{{QStringLiteral("status"),consistencyStatus},
+            {QStringLiteral("digestPath"),digestPath},{QStringLiteral("bytes"),QString::number(digestFile.size())},
+            {QStringLiteral("digestSHA256"),digestSha},{QStringLiteral("fields"),fields},
+            {QStringLiteral("fieldsComplete"),ok?1:0},{QStringLiteral("meshRef"),mesh},
+            {QStringLiteral("sourceDetermineRequestId"),sourceDetermineRequestId},{QStringLiteral("sourceGeneration"),generation},
+            {QStringLiteral("beforeSelectedGeneration"),beforeSelected},{QStringLiteral("afterSelectedGeneration"),afterSelected},
+            {QStringLiteral("beforeActiveGeneration"),beforeActive},{QStringLiteral("afterActiveGeneration"),afterActive},
+            {QStringLiteral("exportReadRequestId"),completion->result.value(QStringLiteral("requestId")).toString()},
+            {QStringLiteral("exportProducesLargeCsvPly"),false}});
+        if(!ok) return fail(QStringLiteral("consistency-export-failed"));
+    }
+    // 最终截图（六步+一致性后、chain_done/exit 前）
+    if(remaining()<=0) return fail(QStringLiteral("deadline-before-final-shot"));
+    if(!screenshotPath.isEmpty()){
+        QCoreApplication::processEvents();
+        const auto pm=grab(); const bool saved=pm.save(screenshotPath); const bool ok=nonEmpty(pm);
+        if(remaining()<=0) return fail(QStringLiteral("final-shot-deadline"));
+        const bool data=HasActiveData();
+        emitEvent(QStringLiteral("final_screenshot"),QJsonObject{{QStringLiteral("path"),screenshotPath},{QStringLiteral("saved"),saved?1:0},
+            {QStringLiteral("data"),data?1:0},{QStringLiteral("width"),pm.width()},{QStringLiteral("height"),pm.height()},
+            {QStringLiteral("nonEmpty"),ok?1:0}});
+        if(!saved||!data||!ok) return fail(QStringLiteral("final-screenshot-invalid"));
+    }else{
+        emitEvent(QStringLiteral("final_screenshot"),QJsonObject{{QStringLiteral("path"),QString()},{QStringLiteral("saved"),0},
+            {QStringLiteral("data"),HasActiveData()?1:0},{QStringLiteral("nonEmpty"),0}});
+        return fail(QStringLiteral("final-screenshot-path-missing"));
+    }
+    if(eventFailed) return fail(QStringLiteral("event-write-failed"));
+    if(remaining()<=0) return fail(QStringLiteral("deadline-before-chain-done"));
+    emitEvent(QStringLiteral("chain_done"),QJsonObject{{QStringLiteral("status"),QStringLiteral("Succeeded")},
+        {QStringLiteral("steps"),6},{QStringLiteral("stepNames"),QJsonArray::fromStringList(completed)},
+        {QStringLiteral("consistency"),consistencyStatus},{QStringLiteral("exitCode"),0}});
+    if(eventFailed) return fail(QStringLiteral("event-write-failed"));
+    return true;
+}
 void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode)
 {
     QDir dir(outputDir);
@@ -16994,6 +17465,15 @@ void TestWindow::WireRuntimeWorkflowUi()
 
 SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
 {
+    const auto timingStart=std::chrono::steady_clock::now();
+    auto timingMark=timingStart;
+    QStringList timingParts;
+    const auto markStage=[&](const QString& name){
+        const auto now=std::chrono::steady_clock::now();
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-timingMark).count();
+        timingMark=now;
+        timingParts<<QStringLiteral("%1=%2us").arg(name).arg(us);
+    };
     const auto fail=[&](const QString& message)->SessionRuntime*{
         if(error)*error=message;AppendLog("创建数据集运行时失败："+message);return nullptr;};
     if(!m_sessionManager.GetIsEnabled())return fail("多数据集会话未启用");
@@ -17003,6 +17483,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
         return fail(QString("最多同时打开 %1 个数据集，请先关闭一个").arg(static_cast<qulonglong>(m_sessionManager.GetMaxSessions())));
     auto runtime=std::make_unique<SessionRuntime>();
     if(!runtime->BuildViews(m_viewSlots))return fail("视图窗口创建失败");
+    markStage(QStringLiteral("views"));
     runtime->pages=new QStackedWidget(m_pageOuter);
     runtime->browsers=new QStackedWidget(m_browserOuter);
     runtime->statisticsPages=new QStackedWidget(m_statisticsOuter);
@@ -17011,6 +17492,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     m_browserOuter->addWidget(runtime->browsers);
     m_statisticsOuter->addWidget(runtime->statisticsPages);
     m_grayOuter->addWidget(runtime->grayPages);
+    markStage(QStringLiteral("pageStacks"));
     const auto discard=[&]{
         m_pageOuter->removeWidget(runtime->pages);delete runtime->pages;runtime->pages=nullptr;
         m_browserOuter->removeWidget(runtime->browsers);delete runtime->browsers;runtime->browsers=nullptr;
@@ -17032,22 +17514,34 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
         config.renderViews.push_back(std::move(view));
     }
     runtime->pump.SetConfig(config);
+    markStage(QStringLiteral("config"));
     if(!runtime->runtime.BuildSession(std::move(config))){discard();return fail("宿主会话创建失败");}
+    markStage(QStringLiteral("buildSession"));
     runtime->pump.SetSession(runtime->runtime.GetSession());
+    markStage(QStringLiteral("setSession"));
     SessionRuntime* previous=m_activeRuntime;
     m_activeRuntime=runtime.get();
     BindActiveRuntimeUi();
     WireRuntimeCallbacks(*runtime);
+    markStage(QStringLiteral("bindWire"));
     runtime->modules=BuildModules({runtime->runtime,runtime->workflow,runtime->records},runtime->pages);
+    markStage(QStringLiteral("modules"));
     BuildRuntimePages();
+    markStage(QStringLiteral("runtimePages"));
     WireRuntimeWorkflowUi();
+    markStage(QStringLiteral("workflowUi"));
     auto* adopted=m_sessionManager.AdoptRuntime(key.toStdString(),runtime);
     if(!adopted){
         m_activeRuntime=previous;if(previous)BindActiveRuntimeUi();
         discard();return fail("运行时限额或 key 冲突");
     }
     m_runtimeKeys.insert(adopted,key);
+    markStage(QStringLiteral("adopt"));
     if(previous){m_activeRuntime=previous;BindActiveRuntimeUi();}
+    const auto totalUs=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-timingStart).count();
+    AppendLog(QStringLiteral("RUNTIME_TIMING key=%1 %2 total=%3us")
+        .arg(key,timingParts.join(QStringLiteral(" "))).arg(totalUs));
     AppendLog(QString("已创建数据集运行时 %1；当前打开 %2 个").arg(key).arg(static_cast<qulonglong>(m_sessionManager.GetCount())));
     return adopted;
 }
@@ -17059,6 +17553,15 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     if(!target)return fail("数据集未打开");
     if(target==m_activeRuntime){if(error)error->clear();return true;}
     if(!target->runtime.GetSession())return fail("目标数据集会话未就绪");
+    const auto activateTimingStart=std::chrono::steady_clock::now();
+    auto activateTimingMark=activateTimingStart;
+    QStringList activateTimingParts;
+    const auto markActivateStage=[&](const QString& name){
+        const auto now=std::chrono::steady_clock::now();
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-activateTimingMark).count();
+        activateTimingMark=now;
+        activateTimingParts<<QStringLiteral("%1=%2us").arg(name).arg(us);
+    };
     const auto logViewDiagnostics=[&](const char* tag,SessionRuntime* runtime){
         if(!runtime||runtime->views.empty()||!runtime->views[0].window){
             std::cout<<"SESSION_VIEW_DIAG tag="<<tag<<" runtime=none\n";return;
@@ -17108,17 +17611,29 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
         if(previous->surfacePreviewDebounce)previous->surfacePreviewDebounce->stop();
         if(auto* page=ActivePage())previous->lastPageId=page->GetPageId();
     }
+    markActivateStage(QStringLiteral("invalidate"));
     QElapsedTimer switchClock;switchClock.start();
     m_sessionManager.SetActive(key.toStdString());
+    markActivateStage(QStringLiteral("setActive"));
     m_activeRuntime=target;
     BindActiveRuntimeUi();
+    markActivateStage(QStringLiteral("bind"));
     for(std::size_t index=0;index<target->views.size()&&index<m_viewSlots.size();++index)
         target->views[index].widget->setRenderWindow(target->views[index].window);
     logViewDiagnostics("after",target);
+    markActivateStage(QStringLiteral("bindWindow"));
     RefreshActiveRuntimeUi();
+    markActivateStage(QStringLiteral("refresh"));
     target->pump.SendUpdates();
+    markActivateStage(QStringLiteral("sendUpdates"));
     target->pump.SendRender();
+    markActivateStage(QStringLiteral("sendRender"));
     target->pendingUiRefresh=false;
+    markActivateStage(QStringLiteral("tail"));
+    const auto activateTimingTotalUs=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-activateTimingStart).count();
+    AppendLog(QStringLiteral("ACTIVATE_TIMING key=%1 %2 total=%3us")
+        .arg(key,activateTimingParts.join(QStringLiteral(" "))).arg(activateTimingTotalUs));
     const auto activateUs=switchClock.nsecsElapsed()/1000;
     std::cout<<"SESSION_SWITCH key="<<key.toStdString()<<" activateUs="<<activateUs
              <<" activateAndFirstRenderUs="<<switchClock.nsecsElapsed()/1000
