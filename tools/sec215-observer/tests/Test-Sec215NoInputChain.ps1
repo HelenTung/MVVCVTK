@@ -42,27 +42,36 @@ function Get-ChainProcRows {
 function Get-ChainSnapshot([string]$RoundPath, [string]$BasePath, [hashtable]$KnownRoots) {
     return Get-Sec215ProcessOwnership -Rows (Get-ChainProcRows) -KnownRoots $KnownRoots -HarnessPid $PID -RoundPath $RoundPath -BasePath $BasePath
 }
-function Stop-ChainOwnedProcess([object]$Item) {
+function Stop-ChainOwnedProcess([int]$ProcessId, $ExpectedTicks, [string]$ExpectedPath) {
     $handle = $null
     try {
-        $handle = [Sec215.Native]::OpenProcessIdentity([int]$Item.pid, $true)
+        $handle = [Sec215.Native]::OpenProcessIdentity($ProcessId, $true)
         if ($null -eq $handle -or $handle.Handle -eq [IntPtr]::Zero) {
-            if ($null -ne $handle -and ($handle.CreationTicksUtc -gt 0 -or -not [string]::IsNullOrWhiteSpace([string]$handle.ImagePath))) {
-                return [ordered]@{ terminated = $false; status = 'identity-incomplete'; observedTicks = $handle.CreationTicksUtc; observedPath = [string]$handle.ImagePath }
+            $openError = if ($null -ne $handle) { [int]$handle.OpenError } else { -1 }
+            $stillListed = @(Get-CimInstance Win32_Process -Filter ("ProcessId=" + $ProcessId) -ErrorAction SilentlyContinue).Count -gt 0
+            if (-not $stillListed) {
+                return [ordered]@{ status = 'skipped-exited-confirmed'; openError = $openError; terminateRequested = $false; waitConfirmed = $false }
             }
-            return [ordered]@{ terminated = $false; status = 'skipped-exited'; observedTicks = $null; observedPath = $null }
+            return [ordered]@{ status = 'open-failed'; openError = $openError; imageQueryOk = [bool]$handle.ImageQueryOk; creationQueryOk = [bool]$handle.CreationQueryOk; terminateRequested = $false; waitConfirmed = $false }
         }
         if (-not $handle.IdentityComplete) {
-            return [ordered]@{ terminated = $false; status = 'identity-incomplete'; observedTicks = $handle.CreationTicksUtc; observedPath = [string]$handle.ImagePath }
+            return [ordered]@{ status = 'identity-query-failed'; openError = 0; imageQueryOk = [bool]$handle.ImageQueryOk; creationQueryOk = [bool]$handle.CreationQueryOk; observedTicks = $handle.CreationTicksUtc; observedPath = [string]$handle.ImagePath; terminateRequested = $false; waitConfirmed = $false }
         }
-        $decision = Test-Sec215HandleIdentity -ExpectedTicks $Item.createdTicks -ExpectedPath ([string]$Item.executablePath) -ObservedTicks $handle.CreationTicksUtc -ObservedPath ([string]$handle.ImagePath)
+        $decision = Test-Sec215HandleIdentity -ExpectedTicks $ExpectedTicks -ExpectedPath $ExpectedPath -ObservedTicks $handle.CreationTicksUtc -ObservedPath ([string]$handle.ImagePath)
         if (-not $decision.matches) {
-            return [ordered]@{ terminated = $false; status = 'identity-mismatch'; reasons = @($decision.reasons); observedTicks = $decision.observedTicks; observedPath = [string]$handle.ImagePath }
+            return [ordered]@{ status = 'identity-mismatch'; reasons = @($decision.reasons); observedTicks = $decision.observedTicks; observedPath = [string]$handle.ImagePath; terminateRequested = $false; waitConfirmed = $false }
         }
-        $ok = [Sec215.Native]::TerminateProcessByHandle($handle.Handle, 1, 5000)
-        return [ordered]@{ terminated = [bool]$ok; status = if ($ok) { 'terminated' } else { 'terminate-failed' }; observedTicks = $decision.observedTicks; observedPath = [string]$handle.ImagePath }
+        $terminate = [Sec215.Native]::TerminateProcessByHandle($handle.Handle, 1, 5000)
+        $status = if (-not $terminate.TerminateRequested) { 'terminate-failed' }
+                  elseif ($terminate.WaitConfirmed) { 'terminated-confirmed' }
+                  else { 'terminate-requested-unconfirmed' }
+        return [ordered]@{
+            status = $status; observedTicks = $decision.observedTicks; observedPath = [string]$handle.ImagePath
+            terminateRequested = [bool]$terminate.TerminateRequested; waitResult = [uint32]$terminate.WaitResult
+            waitConfirmed = [bool]$terminate.WaitConfirmed; waitTimedOut = [bool]$terminate.WaitTimedOut; waitFailed = [bool]$terminate.WaitFailed
+        }
     } catch {
-        return [ordered]@{ terminated = $false; status = 'error'; reason = $_.Exception.Message; observedTicks = $null; observedPath = $null }
+        return [ordered]@{ status = 'error'; reason = $_.Exception.Message; terminateRequested = $false; waitConfirmed = $false }
     } finally {
         if ($null -ne $handle -and $handle.Handle -ne [IntPtr]::Zero) { [Sec215.Native]::CloseProcessHandle($handle.Handle) }
     }
@@ -122,6 +131,9 @@ $cleanupSkipped = @()
 $observerPid = 0
 $observerSource = 'none'
 $observerUnconfirmed = $true
+$outerLaunchIdentity = $null
+$outerKillRequested = $false
+$outerWaitConfirmed = $null
 $outerProcess = $null
 $gateRc = 127
 try {
@@ -137,6 +149,14 @@ try {
         '-WorkerReadyGraceMs', '30000', '-FinalQueryWaitMs', '30000', '-WorkerStopGraceMs', '5000',
         '-EventQueryIntervalMs', '5000', '-QueryTimeoutMs', '20000')
     $outerProcess = Start-Process -FilePath $pwsh -ArgumentList $outerArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $outerStdout -RedirectStandardError $outerStderr
+    # Capture the direct launch handle identity once; the cleanup path compares against it.
+    try {
+        $outerLaunchIdentity = [ordered]@{
+            pid = [int]$outerProcess.Id
+            processStartTimeUtc = $outerProcess.StartTime.ToUniversalTime().ToString('o')
+            executablePath = [string]$outerProcess.Path
+        }
+    } catch { $outerLaunchIdentity = $null }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline -and -not $outerProcess.HasExited) {
         if ((Test-Path -LiteralPath $seenPath) -and (Test-Path -LiteralPath $startPath)) { break }
@@ -154,15 +174,15 @@ try {
     # outer immediately after the observer is started, so it is available even without START.
     $knownRoots = @{}
     if ($outerProcess) {
-        $outerTicks = ConvertTo-Sec215MicrosecondTicks $outerProcess.StartTime
-        $outerPath = ''
-        try { $outerPath = [string]$outerProcess.Path } catch {}
+        $outerTicks = if ($outerLaunchIdentity) { ConvertTo-Sec215MicrosecondTicks $outerLaunchIdentity.processStartTimeUtc } else { $null }
+        $outerPath = if ($outerLaunchIdentity) { [string]$outerLaunchIdentity.executablePath } else { '' }
         $knownRoots[[int]$outerProcess.Id] = [ordered]@{ createdTicks = $outerTicks; executablePath = $outerPath; source = 'outer-handle' }
     }
     $observerLaunch = Read-Json $observerLaunchPath
     $outerGateStart = Read-Json $outerGate
     $priorityReadyEvidence = Read-Json $outerPriorityReadyPath
-    $observerRoot = Get-Sec215ObserverRootIdentity -LaunchRecord $observerLaunch -StartRecord $outerGateStart -PriorityReadyRecord $priorityReadyEvidence
+    $expectedOuterPid = if ($outerProcess) { [int]$outerProcess.Id } else { 0 }
+    $observerRoot = Get-Sec215ObserverRootIdentity -LaunchRecord $observerLaunch -StartRecord $outerGateStart -PriorityReadyRecord $priorityReadyEvidence -RoundName $roundName -ObserverScriptSha (Get-Sha $inner) -OuterWrapperPid $expectedOuterPid
     $observerPid = [int]$observerRoot.pid
     $observerSource = [string]$observerRoot.source
     $observerUnconfirmed = [bool]$observerRoot.unconfirmed
@@ -215,26 +235,49 @@ try {
     $preCleanupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $EvidenceDir 'PRE_CLEANUP_RESIDUALS.json') -Encoding UTF8
     $cleanupFailures = New-Object System.Collections.Generic.List[object]
     $cleanupSkipped = New-Object System.Collections.Generic.List[object]
-    # Outer: verify on the already-held launch handle (Process object) and terminate with it.
+    # Outer: compare the held launch handle identity, then terminate with the same handle.
     if ($outerProcess -and -not $outerProcess.HasExited) {
-        $outerExpected = $knownRoots[[int]$outerProcess.Id]
-        $outerPath = ''
-        try { $outerPath = [string]$outerProcess.Path } catch {}
-        $outerDecision = Test-Sec215HandleIdentity -ExpectedTicks $outerExpected.createdTicks -ExpectedPath ([string]$outerExpected.executablePath) -ObservedTicks $outerProcess.StartTime -ObservedPath $outerPath
-        if ($outerDecision.matches) {
-            try { $outerProcess.Kill(); $null = $outerProcess.WaitForExit(5000); $outerKilled = $true; $forcedCleanup = $true } catch { $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'terminate-failed'; reason = $_.Exception.Message }) }
+        $outerPathNow = ''
+        try { $outerPathNow = [string]$outerProcess.Path } catch {}
+        $outerDecision = if ($outerLaunchIdentity) {
+            Test-Sec215HandleIdentity -ExpectedTicks $outerLaunchIdentity.processStartTimeUtc -ExpectedPath ([string]$outerLaunchIdentity.executablePath) -ObservedTicks $outerProcess.StartTime -ObservedPath $outerPathNow
         } else {
-            $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'identity-mismatch'; reasons = @($outerDecision.reasons); expectedTicks = $outerDecision.expectedTicks; observedTicks = $outerDecision.observedTicks; observedPath = $outerPath })
+            [ordered]@{ matches = $false; reasons = @('launch-identity-missing'); expectedTicks = $null; observedTicks = $null }
+        }
+        if ($outerDecision.matches) {
+            try {
+                $outerProcess.Kill(); $outerKillRequested = $true; $forcedCleanup = $true; $outerKilled = $true
+                $outerWaitConfirmed = [bool]$outerProcess.WaitForExit(5000)
+                if (-not $outerWaitConfirmed) { $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'terminate-requested-unconfirmed'; terminateRequested = $true; waitConfirmed = $false }) }
+            } catch {
+                $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'terminate-failed'; reason = $_.Exception.Message; terminateRequested = $false; waitConfirmed = $false })
+            }
+        } else {
+            $cleanupFailures.Add([ordered]@{ pid = [int]$outerProcess.Id; status = 'identity-mismatch'; reasons = @($outerDecision.reasons); expectedTicks = $outerDecision.expectedTicks; observedTicks = $outerDecision.observedTicks; observedPath = $outerPathNow })
         }
     }
-    # Children: one native handle per candidate, verified and terminated on the same handle.
+    # Children: only present-verified registered roots; authorization uses the registered
+    # identity, not the observed PRE row. One native handle is opened, verified on that
+    # handle, terminated through the same handle and closed.
     foreach ($item in @($preSnapshot.owned)) {
         if (-not $item.terminable) { continue }
         if ($outerProcess -and [int]$item.pid -eq [int]$outerProcess.Id) { continue }
-        $stopResult = Stop-ChainOwnedProcess $item
-        if ($stopResult.terminated) { $forcedCleanup = $true; continue }
-        $record = [ordered]@{ pid = [int]$item.pid; status = [string]$stopResult.status; expectedTicks = $item.createdTicks; observedTicks = $stopResult.observedTicks; expectedPath = $item.executablePath; observedPath = $stopResult.observedPath }
-        if ($stopResult.status -eq 'skipped-exited') { $cleanupSkipped.Add($record) } else { $cleanupFailures.Add($record) }
+        if (-not $knownRoots.ContainsKey([int]$item.pid)) {
+            $cleanupFailures.Add([ordered]@{ pid = [int]$item.pid; status = 'not-registered'; terminateRequested = $false; waitConfirmed = $false })
+            continue
+        }
+        $registered = $knownRoots[[int]$item.pid]
+        $stopResult = Stop-ChainOwnedProcess -ProcessId ([int]$item.pid) -ExpectedTicks $registered.createdTicks -ExpectedPath ([string]$registered.executablePath)
+        $record = [ordered]@{
+            pid = [int]$item.pid; status = [string]$stopResult.status
+            expectedTicks = $registered.createdTicks; observedTicks = $stopResult.observedTicks
+            expectedPath = [string]$registered.executablePath; observedPath = $stopResult.observedPath
+            terminateRequested = [bool]$stopResult.terminateRequested; waitConfirmed = [bool]$stopResult.waitConfirmed
+        }
+        if ($stopResult.status -eq 'terminated-confirmed') { $forcedCleanup = $true; continue }
+        if ($stopResult.status -eq 'skipped-exited-confirmed') { $cleanupSkipped.Add($record); continue }
+        if ($stopResult.terminateRequested) { $forcedCleanup = $true }
+        $cleanupFailures.Add($record)
     }
     Start-Sleep -Milliseconds 500
     $postSnapshot = Get-ChainSnapshot $round $EvidenceDir $knownRoots
@@ -242,7 +285,7 @@ try {
         schemaVersion = 1; at = (Get-Date).ToUniversalTime().ToString('o'); round = $round; basePath = $EvidenceDir
         owned = @($postSnapshot.owned); unowned = @($postSnapshot.unowned); failures = @($postSnapshot.failures)
         cleanupFailures = @($cleanupFailures.ToArray()); cleanupSkipped = @($cleanupSkipped.ToArray())
-        forcedCleanup = [bool]$forcedCleanup; outerKilled = [bool]$outerKilled
+        forcedCleanup = [bool]$forcedCleanup; outerKilled = [bool]$outerKilled; outerKillRequested = [bool]$outerKillRequested; outerWaitConfirmed = $outerWaitConfirmed
     }
     $postCleanupRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $EvidenceDir 'POST_CLEANUP_RESIDUALS.json') -Encoding UTF8
 }
@@ -286,6 +329,9 @@ $testResult = [ordered]@{
     outerExit = $outerExit
     timedOut = [bool]$timedOut
     outerKilled = [bool]$outerKilled
+    outerKillRequested = [bool]$outerKillRequested
+    outerWaitConfirmed = $outerWaitConfirmed
+    outerLaunchIdentity = $outerLaunchIdentity
     forcedCleanup = [bool]$forcedCleanup
     observerPid = $observerPid
     observerSource = $observerSource
@@ -333,7 +379,8 @@ Add-Check 'chain.priority_before_qt' ($null -ne $start -and $start.prioritySetBe
 Add-Check 'chain.priority_readback_before_raise' ($null -ne $readback -and $null -ne $start -and $null -ne (ConvertTo-Sec215UtcTicks $readback.at) -and $null -ne (ConvertTo-Sec215UtcTicks $start.at) -and [int64](ConvertTo-Sec215UtcTicks $readback.at) -le [int64](ConvertTo-Sec215UtcTicks $start.at)) ([string]$readback.at + ' vs start ' + [string]$start.at)
 Add-Check 'chain.worker_priority_recorded' ($null -ne $start -and -not [string]::IsNullOrWhiteSpace([string]$start.workerPriorityReadback) -and [string]$start.workerPriorityReadback -ne 'High') ([string]$start.workerPriorityReadback)
 $handshakeProgressed = ($null -ne $seen -or $null -ne $start -or $null -ne $outerGateStart -or $null -ne $priorityReadyEvidence)
-Add-Check 'chain.observer_identity_bound' ($observerUnconfirmed -eq $false -and $observerPid -gt 0 -and $observerSource -ne 'none') -or (-not $handshakeProgressed) ('pid=' + [string]$observerPid + ' source=' + $observerSource + ' unconfirmed=' + $observerUnconfirmed + ' progressed=' + $handshakeProgressed)
+$observerBoundOk = (($observerUnconfirmed -eq $false -and $observerPid -gt 0 -and $observerSource -ne 'none') -or (-not $handshakeProgressed))
+Add-Check 'chain.observer_identity_bound' $observerBoundOk ('pid=' + [string]$observerPid + ' source=' + $observerSource + ' unconfirmed=' + $observerUnconfirmed + ' progressed=' + $handshakeProgressed)
 Add-Check 'chain.synthetic_labels' ($null -ne $start -and [string]$start.data -eq 'synthetic-noinput' -and [string]$start.entry -eq $entryLabel) ([string]$start.data + ' / ' + [string]$start.entry)
 Add-Check 'chain.periodic_queries' ($null -ne $status -and $null -ne $start -and [int]$status.periodicQueryCount -ge 1 -and [int]$status.querySeq -gt [int]$start.firstQuerySeq -and [string]$status.lastQueryState -eq 'final') ('periodic=' + [string]$status.periodicQueryCount + ' seq=' + [string]$status.querySeq + ' first=' + [string]$start.firstQuerySeq)
 Add-Check 'chain.end_seq_consistency' ($null -ne $end -and $null -ne $endCut -and $null -ne $status -and $null -ne $start -and [int]$end.endCutWorkerSeq -eq [int]$endCut.lastWorkerSeq -and [int]$end.finalWorkerSeq -eq [int]$status.querySeq -and [int]$end.finalWorkerSeq -gt [int]$end.endCutWorkerSeq -and [int]$end.endCutWorkerSeq -gt [int]$start.firstQuerySeq) ('cut=' + [string]$end.endCutWorkerSeq + ' final=' + [string]$end.finalWorkerSeq + ' status=' + [string]$status.querySeq + ' first=' + [string]$start.firstQuerySeq)

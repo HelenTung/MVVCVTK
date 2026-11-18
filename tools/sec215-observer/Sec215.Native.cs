@@ -87,7 +87,19 @@ namespace Sec215
         public int Pid { get; internal set; }
         public string ImagePath { get; internal set; }
         public long CreationTicksUtc { get; internal set; }
+        public bool ImageQueryOk { get; internal set; }
+        public bool CreationQueryOk { get; internal set; }
+        public int OpenError { get; internal set; }
         public bool IdentityComplete { get; internal set; }
+    }
+
+    public sealed class ProcessTerminateResult
+    {
+        public bool TerminateRequested { get; internal set; }
+        public uint WaitResult { get; internal set; }
+        public bool WaitConfirmed { get; internal set; }
+        public bool WaitTimedOut { get; internal set; }
+        public bool WaitFailed { get; internal set; }
     }
 
     public sealed class SuspendedProcess
@@ -107,6 +119,10 @@ namespace Sec215
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         private const uint PROCESS_SET_QUOTA = 0x0100;
         private const uint PROCESS_TERMINATE = 0x0001;
+        private const uint SYNCHRONIZE = 0x00100000;
+        private const uint WAIT_OBJECT_0 = 0x00000000;
+        private const uint WAIT_TIMEOUT = 0x00000102;
+        private const uint WAIT_FAILED = 0xFFFFFFFF;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
         private const int JobObjectExtendedLimitInformation = 9;
 
@@ -337,7 +353,7 @@ namespace Sec215
         public static ProcessHandleIdentity OpenProcessIdentity(int pid, bool includeTerminate)
         {
             uint access = PROCESS_QUERY_LIMITED_INFORMATION;
-            if (includeTerminate) access |= PROCESS_TERMINATE;
+            if (includeTerminate) access |= PROCESS_TERMINATE | SYNCHRONIZE;
             IntPtr h = OpenProcess(access, false, pid);
             var result = new ProcessHandleIdentity
             {
@@ -345,20 +361,28 @@ namespace Sec215
                 Pid = pid,
                 ImagePath = null,
                 CreationTicksUtc = 0,
+                ImageQueryOk = false,
+                CreationQueryOk = false,
+                OpenError = (h == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0),
                 IdentityComplete = false
             };
             if (h == IntPtr.Zero) return result;
             try
             {
                 result.ImagePath = GetProcessPath(h);
+                result.ImageQueryOk = !string.IsNullOrWhiteSpace(result.ImagePath);
                 FILETIME creation, exit, kernel, user;
                 if (GetProcessTimes(h, out creation, out exit, out kernel, out user))
                 {
                     long fileTime = ((long)creation.dwHighDateTime << 32) | (uint)creation.dwLowDateTime;
-                    try { result.CreationTicksUtc = DateTime.FromFileTimeUtc(fileTime).Ticks; }
-                    catch { result.CreationTicksUtc = 0; }
+                    try
+                    {
+                        result.CreationTicksUtc = DateTime.FromFileTimeUtc(fileTime).Ticks;
+                        result.CreationQueryOk = result.CreationTicksUtc > 0;
+                    }
+                    catch { result.CreationTicksUtc = 0; result.CreationQueryOk = false; }
                 }
-                result.IdentityComplete = (!string.IsNullOrWhiteSpace(result.ImagePath) && result.CreationTicksUtc > 0);
+                result.IdentityComplete = (result.ImageQueryOk && result.CreationQueryOk);
                 if (!result.IdentityComplete)
                 {
                     CloseHandle(h);
@@ -375,12 +399,23 @@ namespace Sec215
             }
         }
 
-        public static bool TerminateProcessByHandle(IntPtr hProcess, uint exitCode, int waitMs)
+        public static ProcessTerminateResult TerminateProcessByHandle(IntPtr hProcess, uint exitCode, int waitMs)
         {
-            if (hProcess == IntPtr.Zero) return false;
-            bool terminated = TerminateProcess(hProcess, exitCode);
-            WaitForSingleObject(hProcess, (uint)Math.Max(0, waitMs));
-            return terminated;
+            var result = new ProcessTerminateResult
+            {
+                TerminateRequested = false,
+                WaitResult = WAIT_FAILED,
+                WaitConfirmed = false,
+                WaitTimedOut = false,
+                WaitFailed = true
+            };
+            if (hProcess == IntPtr.Zero) return result;
+            result.TerminateRequested = TerminateProcess(hProcess, exitCode);
+            result.WaitResult = WaitForSingleObject(hProcess, (uint)Math.Max(0, waitMs));
+            result.WaitConfirmed = (result.WaitResult == WAIT_OBJECT_0);
+            result.WaitTimedOut = (result.WaitResult == WAIT_TIMEOUT);
+            result.WaitFailed = (result.WaitResult == WAIT_FAILED);
+            return result;
         }
 
         public static void CloseProcessHandle(IntPtr hProcess)

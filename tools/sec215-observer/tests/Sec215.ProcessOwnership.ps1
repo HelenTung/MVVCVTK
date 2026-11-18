@@ -25,13 +25,19 @@ function Test-Sec215HandleIdentity {
 }
 
 function Get-Sec215ObserverRootIdentity {
-    param($LaunchRecord, $StartRecord, $PriorityReadyRecord)
+    param($LaunchRecord, $StartRecord, $PriorityReadyRecord, [string]$RoundName = '', [string]$ObserverScriptSha = '', [int]$OuterWrapperPid = 0)
+    if ([string]::IsNullOrWhiteSpace($RoundName) -or [string]::IsNullOrWhiteSpace($ObserverScriptSha) -or $OuterWrapperPid -le 0) {
+        return [ordered]@{ pid = 0; identity = $null; source = 'none'; complete = $false; ticks = $null; executablePath = ''; unconfirmed = $true }
+    }
     foreach ($candidate in @(
             @{ source = 'observer-launch'; record = $LaunchRecord },
             @{ source = 'outer-start'; record = $StartRecord },
             @{ source = 'priority-ready'; record = $PriorityReadyRecord })) {
         $record = $candidate.record
         if ($null -eq $record) { continue }
+        if ([string]$record.round -ne $RoundName) { continue }
+        if ([string]$record.observerScriptSha -ne $ObserverScriptSha) { continue }
+        if ([int]$record.outerWrapperPid -ne $OuterWrapperPid) { continue }
         $observerPid = [int]$record.observerPid
         $identity = $record.observerIdentity
         if ($observerPid -le 0 -or $null -eq $identity) { continue }
@@ -82,6 +88,7 @@ function Get-Sec215ProcessOwnership {
     }
     $failures = New-Object System.Collections.Generic.List[object]
     $validRootIds = New-Object System.Collections.Generic.HashSet[int]
+    $presentVerifiedRootIds = New-Object System.Collections.Generic.HashSet[int]
     $rejectedRootIds = New-Object System.Collections.Generic.HashSet[int]
     $roots = New-Object System.Collections.Generic.List[object]
     foreach ($pidKey in @($KnownRoots.Keys)) {
@@ -105,6 +112,7 @@ function Get-Sec215ProcessOwnership {
         $decision = Test-Sec215HandleIdentity -ExpectedTicks $expectedTicks -ExpectedPath $expectedPath -ObservedTicks $row.CreationDate -ObservedPath ([string]$row.ExecutablePath)
         if ($decision.matches) {
             [void]$validRootIds.Add($pidInt)
+            [void]$presentVerifiedRootIds.Add($pidInt)
             $roots.Add([ordered]@{ pid = $pidInt; source = $source; state = 'present-verified'; createdTicks = $expectedTicks; executablePath = $expectedPath; observedTicks = $decision.observedTicks })
         } else {
             $failures.Add([ordered]@{ pid = $pidInt; source = $source; reasons = @($decision.reasons) })
@@ -160,7 +168,8 @@ function Get-Sec215ProcessOwnership {
         $owned.Add([ordered]@{
             pid = $id; parentPid = [int]$row.ParentProcessId; name = [string]$row.Name
             createdTicks = [int64]$rowTicks; executablePath = $rowPath; commandLine = [string]$row.CommandLine
-            terminable = ($TerminableNames -contains [string]$row.Name)
+            authorizedRoot = $presentVerifiedRootIds.Contains($id)
+            terminable = ($presentVerifiedRootIds.Contains($id) -and ($TerminableNames -contains [string]$row.Name))
         })
     }
     $unowned = New-Object System.Collections.Generic.List[object]
@@ -182,5 +191,6 @@ function Get-Sec215ProcessOwnership {
         roots = @($roots.ToArray())
         excludedPids = @($excluded)
         rejectedRootPids = @($rejectedRootIds)
+        authorizedRootPids = @($presentVerifiedRootIds)
     }
 }
