@@ -345,8 +345,8 @@
     },
     {
       "path": "Sec215.Common.ps1",
-      "bytes": 5797,
-      "sha256": "ED537686FFC9F83F71E44D6D8DF7B135E9F510EE6E6B89DC6E66A34736F7457A"
+      "bytes": 6122,
+      "sha256": "308E07DAD836360C8A8C242C6EFA1E02334F5D525AFB29377D52DF8B8DC1213C"
     },
     {
       "path": "sec215.config.json",
@@ -355,8 +355,8 @@
     },
     {
       "path": "Sec215.Native.cs",
-      "bytes": 13061,
-      "sha256": "990064FC4E6A86C282760FEF6489729F4BA20CC10B6A0D6A7BF67F67F9E9377D"
+      "bytes": 15920,
+      "sha256": "C89CA0A30B6B78ECD46E8575D9400B2CA095EA284A8EA69E4EADBD82E55268F0"
     },
     {
       "path": "Sec215.Session.Common.ps1",
@@ -375,8 +375,8 @@
     },
     {
       "path": "tests/Sec215.ProcessOwnership.ps1",
-      "bytes": 5267,
-      "sha256": "ECB47AE88D3E5273251D3C815877910B62094852D4F65AE1B118D856C8BE7F62"
+      "bytes": 10500,
+      "sha256": "91181BE00CCA8FAAE7310BF87DD93B876BB051EBEDB47F4F3754858B8F5C46AF"
     },
     {
       "path": "tests/Start-Sec215SyntheticWindow.ps1",
@@ -475,8 +475,8 @@
     },
     {
       "path": "tests/Test-Sec215ProcessOwnership.ps1",
-      "bytes": 10139,
-      "sha256": "139C1ABBE37F892C8C0C6813665881EE481EAFDDB32EDB008FB527D8BF2C8409"
+      "bytes": 17625,
+      "sha256": "90BC7451344C40DBBA324D7177C1763DEFF21F93F2C8542296B83B9E95A744DC"
     },
     {
       "path": "tests/Test-Sec215RealActionCallers.ps1",
@@ -490,8 +490,8 @@
     },
     {
       "path": "tests/Test-Sec215StaticGuardChecks.ps1",
-      "bytes": 20851,
-      "sha256": "58ABDC81C5C0038DD4DC55EB2228F14AB3C1A4E4FE77A815169E4DCFDA7BE08C"
+      "bytes": 22030,
+      "sha256": "C5992570DE4B68090F37D96CB0361116CEA6540E7C32C516E381BB6B0BC648FD"
     }
   ],
   "runtime": [
@@ -512,8 +512,8 @@
     },
     {
       "path": "runtime/outer-host.ps1",
-      "bytes": 37460,
-      "sha256": "E3D25FEAFAE5C1FAD750784218053B05DDF5C0202932DDBC7CAA444E0129EBA5"
+      "bytes": 38009,
+      "sha256": "E6B20A63318E8589784EAC8B2ECA87C38DB5441A683C56A2F442FD5708B26135"
     },
     {
       "path": "runtime/runtime.config.json",
@@ -539,8 +539,8 @@
     },
     {
       "path": "tests/Test-Sec215NoInputChain.ps1",
-      "bytes": 25923,
-      "sha256": "477C719F517C49E4EE66AC97C486D098649EA090FB293ECCD12A0B5CF0527D51"
+      "bytes": 26277,
+      "sha256": "74BEF32CCD2E109FE3CDBB34053330B25B34015A0F63D627C10B7F76E8740ADF"
     }
   ]
 }

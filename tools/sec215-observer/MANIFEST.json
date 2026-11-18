@@ -178,8 +178,8 @@
     },
     {
       "path": "sec215-observer/Sec215.Common.ps1",
-      "bytes": 5797,
-      "sha256": "ED537686FFC9F83F71E44D6D8DF7B135E9F510EE6E6B89DC6E66A34736F7457A"
+      "bytes": 6122,
+      "sha256": "308E07DAD836360C8A8C242C6EFA1E02334F5D525AFB29377D52DF8B8DC1213C"
     },
     {
       "path": "sec215-observer/sec215.config.json",
@@ -188,8 +188,8 @@
     },
     {
       "path": "sec215-observer/Sec215.Native.cs",
-      "bytes": 13061,
-      "sha256": "990064FC4E6A86C282760FEF6489729F4BA20CC10B6A0D6A7BF67F67F9E9377D"
+      "bytes": 15920,
+      "sha256": "C89CA0A30B6B78ECD46E8575D9400B2CA095EA284A8EA69E4EADBD82E55268F0"
     },
     {
       "path": "sec215-observer/Start-Sec215WorkerSession.ps1",
