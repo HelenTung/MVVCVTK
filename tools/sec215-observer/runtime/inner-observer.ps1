@@ -11,6 +11,7 @@ param(
     [Parameter(Mandatory=$true)][datetimeoffset]$HardEnd,
     [string]$Phase='P1',
     [string]$DataLabel='04',
+    [string]$EntryLabel='normal foreground;realGUIload and SkyOS input;no driver/autoload',
     [string]$StopFileName='STOP_NEW_BUSINESS.json',
     [string[]]$StopMarkerNames=@('STOP_NEW_BUSINESS.json','STOP_0840.json','COORDINATOR_HOLD.json'),
     [string[]]$ExtraStopMarkers=@(),
@@ -59,6 +60,7 @@ if($WorkerStopGraceMs -lt 1000 -or $WorkerStopGraceMs -gt 60000){throw 'invalid 
 if($EventQueryIntervalMs -lt 5000 -or $EventQueryIntervalMs -gt 300000){throw 'invalid event query interval'}
 if($QueryTimeoutMs -lt 2000 -or $QueryTimeoutMs -gt 60000){throw 'invalid query timeout'}
 if($PriorityReadyWaitMs -lt 5000 -or $PriorityReadyWaitMs -gt 120000){throw 'invalid priority ready wait'}
+$statusStaleMs=[int][Math]::Max(45000,(($EventQueryIntervalMs*1.5)+5000))
 if($ActionGateMode -ne 'degraded'){throw 'obsolete or unsupported ActionGateMode'}
 if(-not [string]::IsNullOrWhiteSpace($PriorityReadyPath) -and -not [IO.Path]::IsPathRooted($PriorityReadyPath)){throw 'invalid priority ready path'}
 if($Phase -eq 'P4'){throw 'P4 is outside SEC167 fallback scope'}
@@ -66,6 +68,8 @@ if(-not(Test-Path -LiteralPath $Sec215ConfigPath -PathType Leaf)){throw 'sec215 
 if(-not(Test-Path -LiteralPath $RuntimeManifestPath -PathType Leaf)){throw 'runtime manifest missing'}
 $manifest=Read-Sec215Json -Path $RuntimeManifestPath
 if($null -eq $manifest){throw 'runtime manifest unreadable'}
+if(@($manifest.core).Count -eq 0 -or @($manifest.runtime).Count -eq 0){throw 'runtime manifest empty core/runtime group'}
+$manifestCoreCount=@($manifest.core).Count;$manifestRuntimeCount=@($manifest.runtime).Count
 $script:consumerSetVerified=$true
 foreach($group in @('core','runtime')){
     foreach($entry in @($manifest.$group)){
@@ -208,6 +212,16 @@ try{$workerSessionIdentityReadback=Get-Sec215ProcessIdentity -ProcessId $session
 try{$workerSessionPriorityReadback=(Get-Process -Id $session.Id -ErrorAction Stop).PriorityClass.ToString()}catch{}
 if($null -eq $workerPriorityReadback -or $null -eq $workerSessionPriorityReadback){$gatePath=Write-PreflightStop 'worker/session priority readback unavailable' @{workerPid=$workerPid;workerPriority=$workerPriorityReadback;sessionPid=$session.Id;sessionPriority=$workerSessionPriorityReadback};throw ('worker/session priority readback unavailable: '+$gatePath)}
 if($workerPriorityReadback -eq 'High' -or $workerSessionPriorityReadback -eq 'High'){$gatePath=Write-PreflightStop 'worker/session already High before observer raise' @{workerPid=$workerPid;workerPriority=$workerPriorityReadback;sessionPid=$session.Id;sessionPriority=$workerSessionPriorityReadback};throw ('worker/session already High before observer raise: '+$gatePath)}
+$workerIdentityRecord=if($workerIdentity){$workerIdentity.identity}else{$null}
+if($null -eq $workerIdentityRecord -or $null -eq $workerIdentityReadback){$gatePath=Write-PreflightStop 'worker identity readback unavailable' @{workerPid=$workerPid;record=$workerIdentityRecord;readback=$workerIdentityReadback};throw ('worker identity readback unavailable: '+$gatePath)}
+if([int]$workerIdentityReadback.pid -ne [int]$workerIdentityRecord.pid -or [string]$workerIdentityReadback.processStartTimeUtc -ne [string]$workerIdentityRecord.processStartTimeUtc -or [string]$workerIdentityReadback.executablePath -ne [string]$workerIdentityRecord.executablePath){$gatePath=Write-PreflightStop 'worker identity changed before observer raise' @{record=$workerIdentityRecord;readback=$workerIdentityReadback};throw ('worker identity changed before observer raise: '+$gatePath)}
+$sessionIdentityRecord=if($sessionStart){$sessionStart.sessionIdentity}else{$null}
+if($null -eq $sessionIdentityRecord -or $null -eq $workerSessionIdentityReadback){$gatePath=Write-PreflightStop 'worker session identity readback unavailable' @{sessionPid=$session.Id;record=$sessionIdentityRecord;readback=$workerSessionIdentityReadback};throw ('worker session identity readback unavailable: '+$gatePath)}
+if([int]$workerSessionIdentityReadback.pid -ne [int]$sessionIdentityRecord.pid -or [string]$workerSessionIdentityReadback.processStartTimeUtc -ne [string]$sessionIdentityRecord.processStartTimeUtc -or [string]$workerSessionIdentityReadback.executablePath -ne [string]$sessionIdentityRecord.executablePath){$gatePath=Write-PreflightStop 'worker session identity changed before observer raise' @{record=$sessionIdentityRecord;readback=$workerSessionIdentityReadback};throw ('worker session identity changed before observer raise: '+$gatePath)}
+$observerPriorityBeforeRaise=$null
+try{$observerPriorityBeforeRaise=(Get-Process -Id $PID -ErrorAction Stop).PriorityClass.ToString()}catch{}
+$priorityReadbackPath=Join-Path $round 'priority-readback.json'
+SaveJson 'priority-readback.json' @{schemaVersion=1;at=$priorityReadbackAt;workerPid=$workerPid;workerPriority=$workerPriorityReadback;workerIdentity=$workerIdentityRecord;workerIdentityReadback=$workerIdentityReadback;sessionPid=$session.Id;sessionPriority=$workerSessionPriorityReadback;sessionIdentity=$sessionIdentityRecord;sessionIdentityReadback=$workerSessionIdentityReadback;firstQuerySeq=$firstQuerySeq;eventQueryIntervalMs=$EventQueryIntervalMs;statusStaleMs=$statusStaleMs;observerPid=$PID;observerPriorityBeforeRaise=$observerPriorityBeforeRaise}
 # Priority handshake must run after the real WorkerSession is ready and before Qt launch.
 # Outer-host sets observer High only after event-worker-ready.json; waiting here breaks the old
 # inner(priority-ready) <-> outer(worker-ready) startup deadlock while preserving PID/High checks.
@@ -226,7 +240,7 @@ if(-not [string]::IsNullOrWhiteSpace($PriorityReadyPath)){
     $priorityReadySeenAt=(Get-Date).ToString('o')
     Save 'priority-ready-seen.json' @{at=$priorityReadySeenAt;observerPid=$PID;priority=[string]$priorityReady.priority;priorityReadyPath=$PriorityReadyPath;outerWrapperPid=$priorityReady.outerWrapperPid;prioritySetBeforeQt=$true;waitMs=$PriorityReadyWaitMs;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};waitStartedAt=$priorityWaitStartedAt}
 }
-SaveJson 'start.json' @{at=(Get-Date).ToString('o');round=$RoundName;phase=$Phase;data=$DataLabel;exe=$Exe;exeBytes=(Get-Item -LiteralPath $Exe).Length;exeSha=$sha;embeddedHead=$Head;wrapperPid=$null;wrapperHandleValid=$false;command=$null;cwd=$round;layoutBeforeSha=(Get-FileHash -LiteralPath (Join-Path $round 'layout.ini')).Hash;seedPath=$seed;seedSha=$SeedLayoutSha;stdout=(Join-Path $round 'ui-stall-stdout.log');stderr='redacted-by-phase';removedEnvKeys=@();workbenchDir=$round;TEMP=(Join-Path $round 'tmp');TMP=(Join-Path $round 'tmp');interactionTiming=$null;observerSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;entry='normal foreground;realGUIload and SkyOS input;no driver/autoload';allowedBuildRoot=$capRoot;capRootPolicy='identity only; strict zero-build';stopFileName=$StopFileName;stopMarkerPaths=$stopMarkerPaths;forwardedI47Args=$I47PerfWaitArgs;authority='SEC119/#94-341 + SEC167 strict zero-build';strictZeroBuild=$true;functionalOnlyNoTiming=$true;priorityReadySeenAt=$priorityReadySeenAt;priorityReadyPath=$PriorityReadyPath;prioritySetBeforeQt=($null -ne $priorityReadySeenAt);actionGateMode=$ActionGateMode;eventQueryMode='scheduled-incremental';eventQueryIntervalMs=$EventQueryIntervalMs;queryTimeoutMs=$QueryTimeoutMs;priorityReadyWaitMs=$PriorityReadyWaitMs;firstQuerySeq=$firstQuerySeq;firstQueryValid=$firstQueryValid;priorityReadbackAt=$priorityReadbackAt;workerPriorityReadback=$workerPriorityReadback;workerSessionPriorityReadback=$workerSessionPriorityReadback;workerIdentityReadback=$workerIdentityReadback;workerSessionIdentityReadback=$workerSessionIdentityReadback;workerPid=$workerPid;workerSessionPid=$session.Id;workerSessionHandleValid=$sessionHandleValid;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};jobAssigned=if($sessionStart){$sessionStart.jobAssigned}else{$null};assignMode=if($sessionStart){$sessionStart.assignMode}else{$null};consumerSetVerified=$script:consumerSetVerified;sec215ConfigPath=$Sec215ConfigPath;runtimeManifestPath=$RuntimeManifestPath}
+SaveJson 'start.json' @{at=(Get-Date).ToString('o');round=$RoundName;phase=$Phase;data=$DataLabel;exe=$Exe;exeBytes=(Get-Item -LiteralPath $Exe).Length;exeSha=$sha;embeddedHead=$Head;wrapperPid=$null;wrapperHandleValid=$false;command=$null;cwd=$round;layoutBeforeSha=(Get-FileHash -LiteralPath (Join-Path $round 'layout.ini')).Hash;seedPath=$seed;seedSha=$SeedLayoutSha;stdout=(Join-Path $round 'ui-stall-stdout.log');stderr='redacted-by-phase';removedEnvKeys=@();workbenchDir=$round;TEMP=(Join-Path $round 'tmp');TMP=(Join-Path $round 'tmp');interactionTiming=$null;observerSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;entry=$EntryLabel;allowedBuildRoot=$capRoot;capRootPolicy='identity only; strict zero-build';stopFileName=$StopFileName;stopMarkerPaths=$stopMarkerPaths;forwardedI47Args=$I47PerfWaitArgs;authority='SEC119/#94-341 + SEC167 strict zero-build';strictZeroBuild=$true;functionalOnlyNoTiming=$true;priorityReadySeenAt=$priorityReadySeenAt;priorityReadyPath=$PriorityReadyPath;prioritySetBeforeQt=($null -ne $priorityReadySeenAt);actionGateMode=$ActionGateMode;eventQueryMode='scheduled-incremental';eventQueryIntervalMs=$EventQueryIntervalMs;queryTimeoutMs=$QueryTimeoutMs;priorityReadyWaitMs=$PriorityReadyWaitMs;statusStaleMs=$statusStaleMs;priorityReadbackPath=$priorityReadbackPath;manifestCoreCount=$manifestCoreCount;manifestRuntimeCount=$manifestRuntimeCount;firstQuerySeq=$firstQuerySeq;firstQueryValid=$firstQueryValid;priorityReadbackAt=$priorityReadbackAt;workerPriorityReadback=$workerPriorityReadback;workerSessionPriorityReadback=$workerSessionPriorityReadback;workerIdentityReadback=$workerIdentityReadback;workerSessionIdentityReadback=$workerSessionIdentityReadback;workerPid=$workerPid;workerSessionPid=$session.Id;workerSessionHandleValid=$sessionHandleValid;workerReadyAt=if($sessionStart){$sessionStart.readyAt}else{$null};jobAssigned=if($sessionStart){$sessionStart.jobAssigned}else{$null};assignMode=if($sessionStart){$sessionStart.assignMode}else{$null};consumerSetVerified=$script:consumerSetVerified;sec215ConfigPath=$Sec215ConfigPath;runtimeManifestPath=$RuntimeManifestPath}
 $psi=[Diagnostics.ProcessStartInfo]::new();$psi.FileName=$env:ComSpec;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WorkingDirectory=$round
 $removed=@();foreach($k in @($psi.Environment.Keys)){if($k -match '^MVVCVTK_(DATA_UNLOAD_DIAG$|I52_CANCEL_TRACE$|F2_|F3_|USERFLOW_|VOLUME_GPU_LOG$)'){$removed+=$k;[void]$psi.Environment.Remove($k)}}
 $psi.Environment['TEMP']=Join-Path $round 'tmp';$psi.Environment['TMP']=Join-Path $round 'tmp';$psi.Environment['MVVCVTK_WORKBENCH_LOG_DIR']=$round
@@ -255,7 +269,7 @@ function Read-WorkerStatus {
     $script:lastStatus=$s
     if($s.valid -ne $true -or $s.application.valid -ne $true -or $s.system.valid -ne $true){Add-Degraded 'event status invalid'}
     if($s.eventPublishValid -eq $false){Add-Degraded 'event publish failed'}
-    if($s.queryCompletedAt){try{$age=([datetimeoffset]::UtcNow-[datetimeoffset]$s.queryCompletedAt).TotalMilliseconds;if($age -gt 45000){Add-Degraded 'event status stale'}}catch{Add-Degraded 'event status timestamp invalid'}}
+    if($s.queryCompletedAt){try{$age=([datetimeoffset]::UtcNow-[datetimeoffset]$s.queryCompletedAt).TotalMilliseconds;if($age -gt $statusStaleMs){Add-Degraded 'event status stale'}}catch{Add-Degraded 'event status timestamp invalid'}}
     return $s
 }
 function Test-RealEventPresent {

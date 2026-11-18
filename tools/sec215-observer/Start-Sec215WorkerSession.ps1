@@ -95,7 +95,7 @@ try {
     if (-not $workerAssigned) {
         if (-not $AllowIdentityFallback) {
             try { if (-not $worker.HasExited) { $worker.Kill() } } catch {}
-            Write-Sec215AtomicJson -Path $paths.session -Value ([ordered]@{ schemaVersion=1; at=Get-Sec215UtcNow; sessionPid=$PID; workerPid=$worker.Id; jobAssigned=$false; assignMode='abort'; reason='AssignProcessToJobObject failed; no child/Qt'; intervalMs=$IntervalMs; queryTimeoutMs=$QueryTimeoutMs })
+            Write-Sec215AtomicJson -Path $paths.session -Value ([ordered]@{ schemaVersion=1; at=Get-Sec215UtcNow; sessionPid=$PID; sessionIdentity=(Get-Sec215ProcessIdentity -ProcessId $PID); workerPid=$worker.Id; jobAssigned=$false; assignMode='abort'; reason='AssignProcessToJobObject failed; no child/Qt'; intervalMs=$IntervalMs; queryTimeoutMs=$QueryTimeoutMs })
             [Sec215.Native]::CloseJob($job)
             exit 2
         }
@@ -121,7 +121,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     Write-Sec215AtomicJson -Path $paths.session -Value ([ordered]@{
-        schemaVersion=1; at=Get-Sec215UtcNow; sessionPid=$PID; workerPid=$worker.Id; workerIdentity=$workerIdentity;
+        schemaVersion=1; at=Get-Sec215UtcNow; sessionPid=$PID; sessionIdentity=(Get-Sec215ProcessIdentity -ProcessId $PID); workerPid=$worker.Id; workerIdentity=$workerIdentity;
         jobAssigned=$workerAssigned; assignMode=$assignMode; readyAt=(Get-Sec215UtcNow); statusPath=$paths.status;
         intervalMs=$IntervalMs; queryTimeoutMs=$QueryTimeoutMs
     })

@@ -24,15 +24,21 @@ $waitPath = Join-Path $RoundPath 'priority-wait-start.json'
 $seenPath = Join-Path $RoundPath 'priority-ready-seen.json'
 $startPath = Join-Path $RoundPath 'start.json'
 $endPath = Join-Path $RoundPath 'end.json'
+$readbackPath = Join-Path $RoundPath 'priority-readback.json'
+$statusPath = Join-Path $RoundPath 'event-query-status.json'
 $wait = Read-Json $waitPath
 $seen = Read-Json $seenPath
 $start = Read-Json $startPath
 $end = Read-Json $endPath
+$readback = Read-Json $readbackPath
+$status = Read-Json $statusPath
 $outer = Read-Json $OuterGatePath
 Add-Check 'evidence.priority_wait_start' ($null -ne $wait) $waitPath
 Add-Check 'evidence.priority_ready_seen' ($null -ne $seen) $seenPath
 Add-Check 'evidence.start_json' ($null -ne $start) $startPath
 Add-Check 'evidence.end_json' ($null -ne $end) $endPath
+Add-Check 'evidence.priority_readback' ($null -ne $readback) $readbackPath
+Add-Check 'evidence.event_status' ($null -ne $status) $statusPath
 Add-Check 'evidence.outer_gate' ($null -ne $outer) $OuterGatePath
 
 $waitAt = if ($wait) { Parse-Time ([string]$wait.at) } else { $null }
@@ -66,6 +72,19 @@ if ($null -ne $start) {
     Add-Check 'start.worker_session_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$start.workerSessionPriorityReadback) -and [string]$start.workerSessionPriorityReadback -ne 'High') ([string]$start.workerSessionPriorityReadback)
     Add-Check 'start.event_query_interval_ms' ([int]$start.eventQueryIntervalMs -ge 5000) ([string]$start.eventQueryIntervalMs)
     Add-Check 'start.first_query_seq_nonzero' ([int]$start.firstQuerySeq -gt 0) ([string]$start.firstQuerySeq)
+    Add-Check 'start.status_stale_ms' ([int]$start.statusStaleMs -ge 45000) ([string]$start.statusStaleMs)
+    Add-Check 'start.manifest_counts' ([int]$start.manifestCoreCount -gt 0 -and [int]$start.manifestRuntimeCount -gt 0) ([string]$start.manifestCoreCount + '/' + [string]$start.manifestRuntimeCount)
+}
+if ($null -ne $readback) {
+    $readbackAt = Parse-Time ([string]$readback.at)
+    Add-Check 'readback.worker_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$readback.workerPriority) -and [string]$readback.workerPriority -ne 'High') ([string]$readback.workerPriority)
+    Add-Check 'readback.worker_session_priority_readback' (-not [string]::IsNullOrWhiteSpace([string]$readback.sessionPriority) -and [string]$readback.sessionPriority -ne 'High') ([string]$readback.sessionPriority)
+    Add-Check 'readback.at_before_outer_priority' ($null -ne $readbackAt -and $null -ne $outerPriorityAt -and $readbackAt -le $outerPriorityAt) JSON
+}
+if ($null -ne $status -and $null -ne $start) {
+    Add-Check 'status.periodic_query_count' ([int]$status.periodicQueryCount -ge 1) ([string]$status.periodicQueryCount)
+    Add-Check 'status.query_after_first' ([int]$status.querySeq -gt [int]$start.firstQuerySeq) ([string]$status.querySeq + ' vs ' + [string]$start.firstQuerySeq)
+    Add-Check 'status.last_query_state_final' ([string]$status.lastQueryState -eq 'final') ([string]$status.lastQueryState)
 }
 if ($null -ne $outer) {
     Add-Check 'outer.observer_priority_set' ($outer.observerPrioritySet -eq $true) ([string]$outer.observerPrioritySet)

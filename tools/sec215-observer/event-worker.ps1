@@ -34,6 +34,7 @@ $script:seen = @{}
 $script:seq = 0
 $script:publishValid = $true
 $script:newEventsTotal = 0
+$script:periodicQueryCount = 0
 $script:lastGoodApp = [int64]$LastGoodApplication
 $script:lastGoodSys = [int64]$LastGoodSystem
 $script:workerIdentity = $null
@@ -313,6 +314,7 @@ function Publish-Status($Query, [string]$State, [string]$NextDueAt) {
         lastSuccessfulAppAt = if ($appOk) { $Query.application.queryCompletedAt } else { $null };
         lastSuccessfulSystemAt = if ($sysOk) { $Query.system.queryCompletedAt } else { $null };
         lastSuccessfulEventQueryAt = if ($valid) { $Query.completedAt } else { $null };
+        lastQueryState = $State; periodicQueryCount = $script:periodicQueryCount;
         xpathConfigSha = $Query.xpathConfigSha; gapSec = $null; overLimit = $false;
         consecutiveInvalid = if ($valid) { 0 } else { 1 }; maxGapSec = $null
     }
@@ -322,6 +324,7 @@ function Publish-Status($Query, [string]$State, [string]$NextDueAt) {
 
 function Process-Query($Query, [string]$State) {
     try { $null = Append-Events $Query } catch { $script:publishValid = $false }
+    if ($State -eq 'periodic') { $script:periodicQueryCount++ }
     $pub = Publish-Status $Query $State $script:nextDueAt
     if ($pub.Valid -and $pub.PublishOk) {
         $oldApp = $script:lastGoodApp; $oldSys = $script:lastGoodSys

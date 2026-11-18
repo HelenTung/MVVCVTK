@@ -13,6 +13,7 @@ param(
     [Parameter(Mandatory=$true)][datetimeoffset]$HardEnd,
     [string]$Phase='P1',
     [string]$DataLabel='04',
+    [string]$EntryLabel='normal foreground;realGUIload and SkyOS input;no driver/autoload',
     [string]$StopFileName='STOP_NEW_BUSINESS.json',
     [string]$I47PerfWaitArgsJson='[]',
     [string]$StopMarkerNamesJson='',
@@ -64,7 +65,20 @@ if([string]::IsNullOrWhiteSpace($RuntimeManifestPath)){$RuntimeManifestPath=Join
 if(-not(Test-Path -LiteralPath $RuntimeManifestPath -PathType Leaf)){throw 'runtime manifest missing'}
 $runtimeManifest=Read-Sec215Json -Path $RuntimeManifestPath
 if($null -eq $runtimeManifest){throw 'runtime manifest unreadable'}
+if(@($runtimeManifest.core).Count -eq 0 -or @($runtimeManifest.runtime).Count -eq 0){throw 'runtime manifest empty core/runtime group'}
+$manifestCoreCount=@($runtimeManifest.core).Count;$manifestRuntimeCount=@($runtimeManifest.runtime).Count
+$manifestRoot=Split-Path -Parent $PSScriptRoot
+foreach($group in @('core','runtime')){
+    foreach($entry in @($runtimeManifest.$group)){
+        if($null -eq $entry -or [string]::IsNullOrWhiteSpace([string]$entry.path)){throw ('runtime manifest '+$group+' entry invalid')}
+        $manifestEntryPath=Join-Path $manifestRoot ([string]$entry.path)
+        if(-not(Test-Path -LiteralPath $manifestEntryPath -PathType Leaf)){throw ('runtime manifest file missing: '+$manifestEntryPath)}
+        if((Get-Item -LiteralPath $manifestEntryPath).Length -ne [int64]$entry.bytes){throw ('runtime manifest bytes mismatch: '+$manifestEntryPath)}
+        if((Get-FileHash -LiteralPath $manifestEntryPath -Algorithm SHA256).Hash -ne [string]$entry.sha256){throw ('runtime manifest SHA mismatch: '+$manifestEntryPath)}
+    }
+}
 $consumerSetSha=(Get-FileHash -LiteralPath $RuntimeManifestPath -Algorithm SHA256).Hash
+$effectiveEventQueryGapWarnMs=[int][Math]::Max([double]$EventQueryGapWarnMs,(($EventQueryIntervalMs*1.5)+5000))
 function Parse-JsonStrings($text,$label){
     if([string]::IsNullOrWhiteSpace($text)){return @()}
     try{$value=@($text|ConvertFrom-Json -ErrorAction Stop)}catch{throw ('invalid '+$label)}
@@ -140,7 +154,7 @@ function ConvertTo-ProcessArgument([string]$value){
 }
 $priorityReadyPath=Join-Path $base ('OUTER_OBSERVER_PRIORITY_READY_'+$RoundName+'.json')
 if(Test-Path -LiteralPath $priorityReadyPath){Remove-Item -LiteralPath $priorityReadyPath -Force -ErrorAction Stop}
-$observerArgs=@('-NoProfile','-File',$ObserverScript,'-RoundName',$RoundName,'-Exe',$Exe,'-ExpectedSha',$ExpectedSha,'-Head',$Head,'-Launcher',$Launcher,'-BasePath',$base,'-CapRoot',$capRoot,'-WindowStart',$WindowStart.ToString('o'),'-BusinessStop',$BusinessStop.ToString('o'),'-HardEnd',$HardEnd.ToString('o'),'-Phase',$Phase,'-DataLabel',$DataLabel,'-StopFileName',$StopFileName,'-I47PerfWaitArgsJson',$I47PerfWaitArgsJson,'-SampleGapStopMs',$ObserverSampleGapStopMs,'-PriorityReadyPath',$priorityReadyPath,'-ActionGateMode',$ActionGateMode,'-WorkerReadyGraceMs',[string]$WorkerReadyGraceMs,'-FinalQueryWaitMs',[string]$FinalQueryWaitMs,'-WorkerStopGraceMs',[string]$WorkerStopGraceMs,'-EventQueryIntervalMs',[string]$EventQueryIntervalMs,'-QueryTimeoutMs',[string]$QueryTimeoutMs,'-RuntimeManifestPath',$RuntimeManifestPath)
+$observerArgs=@('-NoProfile','-File',$ObserverScript,'-RoundName',$RoundName,'-Exe',$Exe,'-ExpectedSha',$ExpectedSha,'-Head',$Head,'-Launcher',$Launcher,'-BasePath',$base,'-CapRoot',$capRoot,'-WindowStart',$WindowStart.ToString('o'),'-BusinessStop',$BusinessStop.ToString('o'),'-HardEnd',$HardEnd.ToString('o'),'-Phase',$Phase,'-DataLabel',$DataLabel,'-EntryLabel',$EntryLabel,'-StopFileName',$StopFileName,'-I47PerfWaitArgsJson',$I47PerfWaitArgsJson,'-SampleGapStopMs',$ObserverSampleGapStopMs,'-PriorityReadyPath',$priorityReadyPath,'-ActionGateMode',$ActionGateMode,'-WorkerReadyGraceMs',[string]$WorkerReadyGraceMs,'-FinalQueryWaitMs',[string]$FinalQueryWaitMs,'-WorkerStopGraceMs',[string]$WorkerStopGraceMs,'-EventQueryIntervalMs',[string]$EventQueryIntervalMs,'-QueryTimeoutMs',[string]$QueryTimeoutMs,'-RuntimeManifestPath',$RuntimeManifestPath)
 if(-not [string]::IsNullOrWhiteSpace($StopMarkerNamesJson)){$observerArgs+=@('-StopMarkerNamesJson',$StopMarkerNamesJson)}
 if(-not [string]::IsNullOrWhiteSpace($ExtraStopMarkersJson)){$observerArgs+=@('-ExtraStopMarkersJson',$ExtraStopMarkersJson)}
 if(-not [string]::IsNullOrWhiteSpace($SeedLayoutPath)){$observerArgs+=@('-SeedLayoutPath',$SeedLayoutPath)}
@@ -170,7 +184,13 @@ try{$observer.Refresh();$observerPriorityBefore=$observer.PriorityClass.ToString
 $sessionStartPath=Join-Path $roundPath 'event-session-start.json'
 $sessionIdentityDeadline=(Get-Date).AddMilliseconds(5000)
 while(-not(Test-Path -LiteralPath $sessionStartPath) -and (Get-Date) -lt $sessionIdentityDeadline){Start-Sleep -Milliseconds 50}
+$priorityReadbackPath=Join-Path $roundPath 'priority-readback.json'
+$priorityEvidenceDeadline=(Get-Date).AddMilliseconds(10000)
+while(-not(Test-Path -LiteralPath $priorityReadbackPath) -and (Get-Date) -lt $priorityEvidenceDeadline){Start-Sleep -Milliseconds 50}
+$outerPriorityReadback=$null
+try{$outerPriorityReadback=Read-Sec215Json -Path $priorityReadbackPath}catch{}
 try{
+    if($null -eq $outerPriorityReadback){throw 'observer priority readback evidence missing before raise'}
     $observer.PriorityClass=[Diagnostics.ProcessPriorityClass]::High
     $observer.Refresh()
     $observerPriorityReadback=$observer.PriorityClass.ToString()
@@ -182,6 +202,14 @@ try{
     if($workerSessionStart.sessionPid){try{$workerSessionPriorityReadback=(Get-Process -Id ([int]$workerSessionStart.sessionPid) -ErrorAction Stop).PriorityClass.ToString()}catch{}}
     if($null -eq $workerPriorityReadback -or $null -eq $workerSessionPriorityReadback){throw ('worker/session priority readback unavailable: worker=' + $workerPriorityReadback + ' session=' + $workerSessionPriorityReadback)}
     if($workerPriorityReadback -eq 'High' -or $workerSessionPriorityReadback -eq 'High'){throw ('worker/session inherited High: worker=' + $workerPriorityReadback + ' session=' + $workerSessionPriorityReadback)}
+    $workerIdentityNow=$null;$sessionIdentityNow=$null
+    if([int]$workerSessionStart.workerPid -gt 0){try{$workerIdentityNow=Get-Sec215ProcessIdentity -ProcessId ([int]$workerSessionStart.workerPid)}catch{}}
+    if([int]$workerSessionStart.sessionPid -gt 0){try{$sessionIdentityNow=Get-Sec215ProcessIdentity -ProcessId ([int]$workerSessionStart.sessionPid)}catch{}}
+    $preWorkerIdentity=$outerPriorityReadback.workerIdentityReadback
+    $preSessionIdentity=$outerPriorityReadback.sessionIdentityReadback
+    if($null -eq $workerIdentityNow -or $null -eq $sessionIdentityNow -or $null -eq $preWorkerIdentity -or $null -eq $preSessionIdentity){throw 'worker/session identity readback unavailable after observer raise'}
+    if([int]$workerIdentityNow.pid -ne [int]$preWorkerIdentity.pid -or [string]$workerIdentityNow.processStartTimeUtc -ne [string]$preWorkerIdentity.processStartTimeUtc -or [string]$workerIdentityNow.executablePath -ne [string]$preWorkerIdentity.executablePath){throw 'worker identity changed across observer raise'}
+    if([int]$sessionIdentityNow.pid -ne [int]$preSessionIdentity.pid -or [string]$sessionIdentityNow.processStartTimeUtc -ne [string]$preSessionIdentity.processStartTimeUtc -or [string]$sessionIdentityNow.executablePath -ne [string]$preSessionIdentity.executablePath){throw 'worker session identity changed across observer raise'}
 }catch{
     $observerAlive=$null
     try{$observerAlive=if($observer){-not $observer.HasExited}else{$null}}catch{$observerAlive=$null}
@@ -194,6 +222,10 @@ try{
         observerPriorityBefore=$observerPriorityBefore
         workerPriorityReadback=$workerPriorityReadback
         workerSessionPriorityReadback=$workerSessionPriorityReadback
+        priorityReadbackPath=$priorityReadbackPath
+        priorityReadbackAt=if($outerPriorityReadback){[string]$outerPriorityReadback.at}else{$null}
+        manifestCoreCount=$manifestCoreCount
+        manifestRuntimeCount=$manifestRuntimeCount
         workerReadyPath=$readyPath
         workerReadyAt=if(Test-Path -LiteralPath $readyPath){(Get-Item -LiteralPath $readyPath).LastWriteTimeUtc.ToString('o')}else{$null}
         priorityReadyPath=$priorityReadyPath
@@ -205,9 +237,9 @@ try{
     throw ('observer priority failure: '+$path)
 }
 $observerPriorityReadyAt=(Get-Date).ToString('o')
-$observerPriorityReady=@{at=$observerPriorityReadyAt;observerPid=$observer.Id;priority=$observerPriorityReadback;observerPriorityBefore=$observerPriorityBefore;workerPriorityReadback=$workerPriorityReadback;workerSessionPriorityReadback=$workerSessionPriorityReadback;outerWrapperPid=$PID;observerScriptSha=$ObserverScriptSha;outerScriptSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;prioritySetBeforeQt=$true;workerReadyPath=$readyPath;workerReadyAt=(Get-Item -LiteralPath $readyPath).LastWriteTimeUtc.ToString('o')}
+$observerPriorityReady=@{at=$observerPriorityReadyAt;observerPid=$observer.Id;priority=$observerPriorityReadback;observerPriorityBefore=$observerPriorityBefore;workerPriorityReadback=$workerPriorityReadback;workerSessionPriorityReadback=$workerSessionPriorityReadback;priorityReadbackPath=$priorityReadbackPath;priorityReadbackAt=if($outerPriorityReadback){[string]$outerPriorityReadback.at}else{$null};manifestCoreCount=$manifestCoreCount;manifestRuntimeCount=$manifestRuntimeCount;outerWrapperPid=$PID;observerScriptSha=$ObserverScriptSha;outerScriptSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;prioritySetBeforeQt=$true;workerReadyPath=$readyPath;workerReadyAt=(Get-Item -LiteralPath $readyPath).LastWriteTimeUtc.ToString('o')}
 $observerPriorityReady|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $priorityReadyPath -Encoding utf8
-Save-Outer 'START' @{at=$observerStart.ToString('o');outerWrapperPid=$PID;outerWrapperScriptSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;round=$RoundName;observerPid=$observer.Id;observerHandleValid=$observerHandleValid;observerScript=$ObserverScript;observerScriptSha=$ObserverScriptSha;exe=$Exe;expectedSha=$ExpectedSha;head=$Head;base=$base;capRoot=$capRoot;policy='identity only; strict zero-build';windowStart=$WindowStart.ToString('o');businessStop=$BusinessStop.ToString('o');hardEnd=$HardEnd.ToString('o');stopFileName=$StopFileName;stopMarkerNamesJson=$StopMarkerNamesJson;extraStopMarkersJson=$ExtraStopMarkersJson;i47PerfWaitArgsJson=$I47PerfWaitArgsJson;gatePollMs=$GatePollMs;observerSampleGapStopMs=$ObserverSampleGapStopMs;stopGraceMs=$StopGraceMs;observerPrioritySet=$observerPrioritySet;observerPriorityReadback=$observerPriorityReadback;observerPriorityBefore=$observerPriorityBefore;workerPriorityReadback=$workerPriorityReadback;workerSessionPriorityReadback=$workerSessionPriorityReadback;priorityReadyPath=$priorityReadyPath;priorityReadyAt=$observerPriorityReadyAt;actionGateMode=$ActionGateMode;eventQueryMode='scheduled-incremental';eventQueryIntervalMs=$EventQueryIntervalMs;queryTimeoutMs=$QueryTimeoutMs;workerReadyGraceMs=$WorkerReadyGraceMs;finalQueryWaitMs=$FinalQueryWaitMs;workerStopGraceMs=$WorkerStopGraceMs;observerStartGraceMs=$ObserverStartGraceMs;eventQueryGapWarnMs=$EventQueryGapWarnMs;eventQueryGapRecordMs=$EventQueryGapRecordMs;runtimeManifestPath=$RuntimeManifestPath;consumerSetSha=$consumerSetSha;workerReadyPath=$readyPath;workerReadyAt=$observerPriorityReady.workerReadyAt}
+Save-Outer 'START' @{at=$observerStart.ToString('o');outerWrapperPid=$PID;outerWrapperScriptSha=(Get-FileHash -LiteralPath $PSCommandPath).Hash;round=$RoundName;observerPid=$observer.Id;observerHandleValid=$observerHandleValid;observerScript=$ObserverScript;observerScriptSha=$ObserverScriptSha;exe=$Exe;expectedSha=$ExpectedSha;head=$Head;base=$base;capRoot=$capRoot;policy='identity only; strict zero-build';windowStart=$WindowStart.ToString('o');businessStop=$BusinessStop.ToString('o');hardEnd=$HardEnd.ToString('o');stopFileName=$StopFileName;stopMarkerNamesJson=$StopMarkerNamesJson;extraStopMarkersJson=$ExtraStopMarkersJson;i47PerfWaitArgsJson=$I47PerfWaitArgsJson;gatePollMs=$GatePollMs;observerSampleGapStopMs=$ObserverSampleGapStopMs;stopGraceMs=$StopGraceMs;observerPrioritySet=$observerPrioritySet;observerPriorityReadback=$observerPriorityReadback;observerPriorityBefore=$observerPriorityBefore;workerPriorityReadback=$workerPriorityReadback;workerSessionPriorityReadback=$workerSessionPriorityReadback;priorityReadbackPath=$priorityReadbackPath;priorityReadbackAt=if($outerPriorityReadback){[string]$outerPriorityReadback.at}else{$null};manifestCoreCount=$manifestCoreCount;manifestRuntimeCount=$manifestRuntimeCount;eventQueryGapWarnEffectiveMs=$effectiveEventQueryGapWarnMs;priorityReadyPath=$priorityReadyPath;priorityReadyAt=$observerPriorityReadyAt;actionGateMode=$ActionGateMode;eventQueryMode='scheduled-incremental';eventQueryIntervalMs=$EventQueryIntervalMs;queryTimeoutMs=$QueryTimeoutMs;workerReadyGraceMs=$WorkerReadyGraceMs;finalQueryWaitMs=$FinalQueryWaitMs;workerStopGraceMs=$WorkerStopGraceMs;observerStartGraceMs=$ObserverStartGraceMs;eventQueryGapWarnMs=$EventQueryGapWarnMs;eventQueryGapRecordMs=$EventQueryGapRecordMs;runtimeManifestPath=$RuntimeManifestPath;consumerSetSha=$consumerSetSha;workerReadyPath=$readyPath;workerReadyAt=$observerPriorityReady.workerReadyAt}
 function Read-LatestResourceSample {
     $path=Join-Path $roundPath 'resource-samples.ndjson'
     if(-not(Test-Path -LiteralPath $path -PathType Leaf)){return @{record=$null;mtimeUtc=$null;path=$path;error='missing'}}
@@ -269,7 +301,7 @@ try{
         if($eventStatus.status){
             $lastWorkerStatusAt=$eventStatus.status.queryCompletedAt;$lastWorkerSeq=$eventStatus.status.querySeq
             if(-not $eventStatus.ok){Add-OuterDegraded ('event status '+$eventStatus.reason)}
-            if($eventStatus.status.queryCompletedAt){try{$esAge=([datetimeoffset]::UtcNow-[datetimeoffset]$eventStatus.status.queryCompletedAt).TotalMilliseconds;if($esAge -gt [double]$EventQueryGapWarnMs){Add-OuterDegraded 'event status stale'}}catch{Add-OuterDegraded 'event status timestamp invalid'}}
+            if($eventStatus.status.queryCompletedAt){try{$esAge=([datetimeoffset]::UtcNow-[datetimeoffset]$eventStatus.status.queryCompletedAt).TotalMilliseconds;if($esAge -gt [double]$effectiveEventQueryGapWarnMs){Add-OuterDegraded 'event status stale'}}catch{Add-OuterDegraded 'event status timestamp invalid'}}
             if([int]$eventStatus.status.newEventsTotal -gt 0 -or $eventStatus.status.pendingAttribution -eq $true){$gateStop=$true;$gateReason='new relevant event';$path=Write-OuterStop $gateReason @{status=$eventStatusPath;sha=(Get-FileHash -LiteralPath $eventStatusPath).Hash;newEventsTotal=$eventStatus.status.newEventsTotal;pendingAttribution=$eventStatus.status.pendingAttribution};Write-WorkerStop 'outer real event stop'|Out-Null;Stop-OwnedTree 'new_relevant_event';break}
         }else{if(((Get-Date)-$observerStart).TotalMilliseconds -gt $ObserverStartGraceMs){Add-OuterDegraded ('event status '+$eventStatus.reason)}}
         if(Test-RealEventNdjson (Join-Path $roundPath 'event-events.ndjson')){$gateStop=$true;$gateReason='new relevant event ndjson';$path=Write-OuterStop $gateReason @{eventsPath=(Join-Path $roundPath 'event-events.ndjson')};Write-WorkerStop 'outer real event ndjson stop'|Out-Null;Stop-OwnedTree 'new_relevant_event_ndjson';break}

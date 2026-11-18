@@ -102,6 +102,9 @@ Assert-True ($innerText -match "'-IntervalMs'" -and $innerText -match "'-QueryTi
 Assert-True ($sessionText -match "'-IntervalMs'" -and $sessionText -match "'-QueryTimeoutMs'") 'session_forwards_query_interval' ''
 Assert-True ($innerText -match 'workerPriorityReadback' -and $innerText -match 'already High') 'inner_priority_readback_gate' ''
 Assert-True ($outerText -match 'observerPriorityBefore' -and $outerText -match 'workerPriorityReadback' -and $outerText -match 'inherited High') 'outer_priority_readback_gate' ''
+Assert-True ($innerText -match 'priority-readback\.json' -and $innerText -match 'worker identity changed before observer raise' -and $innerText -match 'session identity' -and $innerText -match 'statusStaleMs') 'inner_priority_evidence_and_stale' ''
+Assert-True ($outerText -match 'priority-readback\.json' -and $outerText -match 'identity changed across observer raise' -and $outerText -match 'empty core/runtime group' -and $outerText -match 'eventQueryGapWarnEffectiveMs') 'outer_priority_evidence_and_gap' ''
+Assert-True ($sessionText -match 'sessionIdentity') 'session_identity_recorded' ''
 $orderBase=Join-Path $EvidenceDir 'startup-order'
 New-Item -ItemType Directory -Path $orderBase -Force|Out-Null
 $orderStart=(Get-Date).AddMinutes(-1).ToString('o')
@@ -122,8 +125,10 @@ New-Item -ItemType Directory -Force -Path $gateBad|Out-Null
 $t1=(Get-Date).AddSeconds(-10).ToString('o');$t2=(Get-Date).AddSeconds(-8).ToString('o');$t3=(Get-Date).AddSeconds(-6).ToString('o');$t4=(Get-Date).AddSeconds(-4).ToString('o')
 @{at=$t2;waitMs=20000;workerReadyAt=$t1;path='priority.json'}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Encoding utf8
 @{at=$t3;observerPid=123;priority='High';waitMs=20000;workerReadyAt=$t1}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-ready-seen.json') -Encoding utf8
-@{at=$t4;prioritySetBeforeQt=$true;priorityReadySeenAt=$t3;wrapperPid=456;wrapperHandleValid=$true;workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';eventQueryIntervalMs=5000;firstQuerySeq=1}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'start.json') -Encoding utf8
-@{at=$t4;acceptanceValid=$true;exitCaptureValid=$true;queryChildResidual=$false;lastWorkerSeq=2}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'end.json') -Encoding utf8
+@{at=$t4;prioritySetBeforeQt=$true;priorityReadySeenAt=$t3;wrapperPid=456;wrapperHandleValid=$true;workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';eventQueryIntervalMs=5000;statusStaleMs=45000;firstQuerySeq=1;manifestCoreCount=95;manifestRuntimeCount=6}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'start.json') -Encoding utf8
+@{at=$t2;workerPriority='Normal';sessionPriority='Normal';workerPid=111;sessionPid=112}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'priority-readback.json') -Encoding utf8
+@{at=$t4;querySeq=3;periodicQueryCount=1;lastQueryState='final';valid=$true}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'event-query-status.json') -Encoding utf8
+@{at=$t4;acceptanceValid=$true;exitCaptureValid=$true;queryChildResidual=$false;lastWorkerSeq=3}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $gateGood 'end.json') -Encoding utf8
 $outerGood=Join-Path $gateGood 'outer-gate.json'
 @{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';observerPriorityBefore='Normal';workerPriorityReadback='Normal';workerSessionPriorityReadback='Normal';workerReadyAt=$t1;priorityReadyAt=$t3}|ConvertTo-Json|Set-Content -LiteralPath $outerGood -Encoding utf8
 & $pwsh -NoProfile -File $handshakeGate -RoundPath $gateGood -OuterGatePath $outerGood -OutPath (Join-Path $gateGood 'gate-result.json') *> (Join-Path $gateGood 'gate.log')
@@ -132,6 +137,8 @@ Copy-Item -LiteralPath (Join-Path $gateGood 'priority-wait-start.json') -Destina
 Copy-Item -LiteralPath (Join-Path $gateGood 'priority-ready-seen.json') -Destination (Join-Path $gateBad 'priority-ready-seen.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'start.json') -Destination (Join-Path $gateBad 'start.json')
 Copy-Item -LiteralPath (Join-Path $gateGood 'end.json') -Destination (Join-Path $gateBad 'end.json')
+Copy-Item -LiteralPath (Join-Path $gateGood 'priority-readback.json') -Destination (Join-Path $gateBad 'priority-readback.json')
+Copy-Item -LiteralPath (Join-Path $gateGood 'event-query-status.json') -Destination (Join-Path $gateBad 'event-query-status.json')
 $outerBad=Join-Path $gateBad 'outer-gate.json'
 @{observerPid=123;observerPrioritySet=$true;observerPriorityReadback='High';workerReadyAt=$t1;priorityReadyAt=((Get-Date).AddSeconds(-20).ToString('o'))}|ConvertTo-Json|Set-Content -LiteralPath $outerBad -Encoding utf8
 & $pwsh -NoProfile -File $handshakeGate -RoundPath $gateBad -OuterGatePath $outerBad -OutPath (Join-Path $gateBad 'gate-result.json') *> (Join-Path $gateBad 'gate.log')
