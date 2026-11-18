@@ -1,4 +1,5 @@
 #include "IsoSurfaceStrategy.h"
+#include "../Internal/IsoSurfaceShareWindowHook.h"
 #include "Render/Contracts/SharedUploadContext.h"
 #include <vtkImageData.h>
 #include <vtkCellArray.h>
@@ -16,7 +17,7 @@
 #include <vtkPointData.h>
 #include <vtkProperty.h>
 #include <vtkType.h>
-#include <vtkWeakPointer.h>
+#include <vtk_glad.h>
 
 #include <algorithm>
 #include <array>
@@ -64,33 +65,44 @@ vtkStandardNewMacro(IsoSurfaceUploadVbo);
 
 namespace {
 
-// 跨阶段只读索引共享：键为“同一 GL 上下文 + 同一产品对象”。
-// Load 与 Activate 两个数据阶段虽然各自新建 mapper，但命中产品缓存时拿到的是
-// 同一个 IsoSurfaceProduct（同一 shared_ptr，索引缓存不可变）。第一个 mapper
-// 上传完成的索引缓冲由本登记表持有，第二个 mapper 首帧直接换绑同一 GL 缓冲，
-// 避免对同一几何二次 Upload。产品身份失效、上下文创建时间变化、索引数不一致
-// 或容量不足时一律回退 VTK 原有的主线程上传路径，显示结果不变。
+// 跨阶段只读索引共享（owner 线程内、按窗口分表）。
+// Load 与 Activate 命中同一产品缓存时拿到同一 IsoSurfaceProduct（索引不可变），
+// 首个 mapper 上传的索引缓冲由本线程登记表持有，后续同窗口同上下文同产品的
+// mapper 首帧直接换绑，避免同一几何二次 Upload。
+//
+// 生命周期：
+// - 表只属于当前 owner 线程（thread_local），不扫描/读取其它线程或窗口的对象；
+//   窗口只按地址比较，绝不通过缓存指针解引用非当前窗口。
+// - 窗口自身释放链（Mapper::ReleaseGraphicsResources 且不在普通 RemoveViewProp
+//   作用域内）会显式释放该窗口的无引用条目；窗口/视图换绑由 AbstractViewContext
+//   在 owner 线程按 IsCurrent() 显式失效。
+// - 无法确认上下文的条目只退役、不析构 GL，退役字节计入同一 512 MiB 上限；
+//   容器故意常驻到线程结束，绝不在静态/线程析构期执行 GL。
 struct SharedIndexBufferEntry final {
-    vtkWeakPointer<vtkOpenGLRenderWindow> window;
+    vtkOpenGLRenderWindow* window = nullptr; // 仅地址比较；不解引用非当前窗口
     vtkMTimeType contextCreationTime = 0;
     std::weak_ptr<const IsoSurfaceProduct> product;
     std::size_t indexCount = 0;
     std::size_t bytes = 0;
     vtkSmartPointer<vtkOpenGLIndexBufferObject> buffer;
+    int mapperRefs = 0;             // 当前线程内绑定该条目的 mapper 数
+    bool windowInvalidated = false; // 窗口已失效；待 mapper 归还后退役
 };
 
 struct SharedIndexBufferStore final {
-    std::mutex mutex;
-    std::vector<std::shared_ptr<SharedIndexBufferEntry>> entries;
-    // 上下文已销毁、无法确定当前 GL 上下文的条目移入孤儿：只保留包装对象，
-    // 不再析构 GL 对象（GL 名称随旧上下文释放）。容器本身故意常驻，避免
-    // 静态析构期在没有当前上下文时触发 GL 清理。
-    std::vector<std::shared_ptr<SharedIndexBufferEntry>> orphans;
+    // 仅当前 owner 线程访问；无互斥量、无跨线程扫描。
+    std::vector<std::unique_ptr<SharedIndexBufferEntry>> entries;
+    // 退役：只保留包装对象与字节计数，绝不在无法确认的上下文析构 GL。
+    std::vector<SharedIndexBufferEntry*> retired;
+    std::size_t retiredCount = 0;
+    std::size_t retiredBytes = 0;
 };
 
 SharedIndexBufferStore& GetSharedIndexBufferStore()
 {
-    static SharedIndexBufferStore* store = new SharedIndexBufferStore();
+    // 每个 owner 线程独立；容器故意常驻，避免线程/静态析构期执行 GL。
+    static thread_local SharedIndexBufferStore* store =
+        new SharedIndexBufferStore();
     return *store;
 }
 
@@ -98,102 +110,204 @@ constexpr std::size_t kMaxSharedIndexEntries = 4;
 constexpr std::size_t kMaxSharedIndexBytes =
     static_cast<std::size_t>(512) * 1024 * 1024;
 
-// 只在上下文确定可用时做 GL 释放；否则移入孤儿，绝不在错误上下文析构。
-void ReleaseSharedIndexEntryLocked(
-    SharedIndexBufferStore& store,
-    std::shared_ptr<SharedIndexBufferEntry> entry,
-    const bool isContextLive)
+std::size_t GetActiveSharedIndexBytes(
+    const SharedIndexBufferStore& store) noexcept
 {
-    if (!entry) return;
-    if (isContextLive && entry->buffer) {
-        entry->buffer->ReleaseGraphicsResources();
-        entry->buffer = nullptr;
-        return;
-    }
-    if (entry->buffer) store.orphans.push_back(std::move(entry));
+    std::size_t total = 0;
+    for (const auto& entry : store.entries) total += entry->bytes;
+    return total;
 }
 
-std::shared_ptr<SharedIndexBufferEntry> FindSharedIndexBufferLocked(
+// 无法确认上下文：只移出活动表并计入退役预算，不做任何 GL 调用。
+void RetireSharedIndexEntry(
+    SharedIndexBufferStore& store,
+    std::unique_ptr<SharedIndexBufferEntry> entry) noexcept
+{
+    if (!entry) return;
+    SharedIndexBufferEntry* raw = entry.release();
+    store.retiredBytes += raw->bytes;
+    ++store.retiredCount;
+    try {
+        store.retired.push_back(raw);
+    }
+    catch (...) {
+        // 已计入预算；包装对象故意泄漏，绝不在此上下文析构 GL。
+    }
+}
+
+// 上下文已确认 current：显式释放 GL 后析构包装；释放异常时转退役。
+void ReleaseOrRetireSharedIndexEntry(
+    SharedIndexBufferStore& store,
+    std::unique_ptr<SharedIndexBufferEntry> entry) noexcept
+{
+    if (!entry) return;
+    if (entry->buffer) {
+        try {
+            entry->buffer->ReleaseGraphicsResources();
+            entry->buffer = nullptr;
+        }
+        catch (...) {
+            RetireSharedIndexEntry(store, std::move(entry));
+            return;
+        }
+    }
+    entry.reset(); // 已释放或无 GL 对象；此处析构不再触发 GL。
+}
+
+void RetireInvalidatedSharedIndexEntries(
+    SharedIndexBufferStore& store) noexcept
+{
+    for (auto it = store.entries.begin(); it != store.entries.end();) {
+        SharedIndexBufferEntry* entry = it->get();
+        if (!entry->windowInvalidated || entry->mapperRefs != 0) {
+            ++it;
+            continue;
+        }
+        std::unique_ptr<SharedIndexBufferEntry> owned = std::move(*it);
+        it = store.entries.erase(it);
+        RetireSharedIndexEntry(store, std::move(owned));
+    }
+}
+
+void RetireStaleSharedIndexEntries(
     SharedIndexBufferStore& store,
     vtkOpenGLRenderWindow* window,
+    const vtkMTimeType contextCreationTime) noexcept
+{
+    for (auto it = store.entries.begin(); it != store.entries.end();) {
+        SharedIndexBufferEntry* entry = it->get();
+        if (entry->window != window) { ++it; continue; }
+        if (entry->contextCreationTime == contextCreationTime) {
+            ++it;
+            continue;
+        }
+        if (entry->mapperRefs != 0) { ++it; continue; }
+        std::unique_ptr<SharedIndexBufferEntry> owned = std::move(*it);
+        it = store.entries.erase(it);
+        RetireSharedIndexEntry(store, std::move(owned));
+    }
+}
+
+SharedIndexBufferEntry* FindSharedIndexBuffer(
+    SharedIndexBufferStore& store,
+    vtkOpenGLRenderWindow* window,
+    const vtkMTimeType contextCreationTime,
     const std::shared_ptr<const IsoSurfaceProduct>& product,
     const std::size_t indexCount)
 {
-    if (!window || !product) return nullptr;
-    const auto contextTime = window->GetContextCreationTime();
-    for (auto it = store.entries.begin(); it != store.entries.end();) {
-        const auto& entry = *it;
-        auto* entryWindow = entry->window.GetPointer();
-        const bool isSameWindow = entryWindow == window;
-        const bool isSameContext = isSameWindow
-            && entry->contextCreationTime == contextTime;
-        if (isSameContext && entry->product.lock() == product
+    for (const auto& entry : store.entries) {
+        if (entry->window == window
+            && entry->contextCreationTime == contextCreationTime
+            && !entry->windowInvalidated
+            && entry->product.lock() == product
             && entry->indexCount == indexCount
             && entry->buffer && entry->buffer->IsReady()
             && entry->buffer->GetHandle() != 0) {
-            return entry;
+            return entry.get();
         }
-        // 只清理能确定失效的条目；其它窗口仍存活的条目留给其 owner 线程，
-        // 不在这里跨上下文释放。
-        const bool isContextGone = !entryWindow
-            || (isSameWindow && !isSameContext);
-        if (isContextGone && it->use_count() == 1) {
-            ReleaseSharedIndexEntryLocked(store, std::move(*it), false);
-            it = store.entries.erase(it);
-            continue;
-        }
-        ++it;
     }
     return nullptr;
 }
 
-bool AddSharedIndexBufferLocked(
+// 上传前先判预算与可回收空间：只回收同窗口同代无引用的旧条目；
+// 空间不足直接回退原生上传，绝不做“先大上传再失败回退”。
+bool EnsureSharedIndexAdmission(
     SharedIndexBufferStore& store,
     vtkOpenGLRenderWindow* window,
+    const vtkMTimeType contextCreationTime,
+    const std::size_t bytes) noexcept
+{
+    if (bytes == 0 || bytes > kMaxSharedIndexBytes) return false;
+    const auto hasRoom = [&] {
+        return store.entries.size() + store.retiredCount + 1
+                <= kMaxSharedIndexEntries
+            && store.retiredBytes + GetActiveSharedIndexBytes(store) + bytes
+                <= kMaxSharedIndexBytes;
+    };
+    if (hasRoom()) return true;
+    for (auto it = store.entries.begin(); it != store.entries.end();) {
+        SharedIndexBufferEntry* entry = it->get();
+        if (entry->window == window
+            && entry->contextCreationTime == contextCreationTime
+            && entry->mapperRefs == 0) {
+            std::unique_ptr<SharedIndexBufferEntry> owned = std::move(*it);
+            it = store.entries.erase(it);
+            ReleaseOrRetireSharedIndexEntry(store, std::move(owned));
+            if (hasRoom()) return true;
+            continue;
+        }
+        ++it;
+    }
+    return hasRoom();
+}
+
+bool AddSharedIndexBuffer(
+    SharedIndexBufferStore& store,
+    vtkOpenGLRenderWindow* window,
+    const vtkMTimeType contextCreationTime,
     const std::shared_ptr<const IsoSurfaceProduct>& product,
     const std::shared_ptr<const std::vector<unsigned int>>& values,
-    vtkSmartPointer<vtkOpenGLIndexBufferObject> buffer)
+    vtkSmartPointer<vtkOpenGLIndexBufferObject> buffer) noexcept
 {
     if (!window || !product || !values || values->empty() || !buffer) {
         return false;
     }
-    const std::size_t bytes = values->size() * sizeof(unsigned int);
-    std::size_t totalBytes = 0;
-    for (const auto& entry : store.entries) totalBytes += entry->bytes;
-    if (store.entries.size() >= kMaxSharedIndexEntries
-        || totalBytes + bytes > kMaxSharedIndexBytes) {
-        // 只回收同上下文且没有 mapper 持有的条目；在用的条目绝不驱逐。
-        const auto contextTime = window->GetContextCreationTime();
-        for (auto it = store.entries.begin(); it != store.entries.end();) {
-            const auto& entry = *it;
-            const bool isSameContext =
-                entry->window.GetPointer() == window
-                && entry->contextCreationTime == contextTime;
-            if (isSameContext && it->use_count() == 1) {
-                totalBytes -= entry->bytes;
-                ReleaseSharedIndexEntryLocked(store, std::move(*it), true);
-                it = store.entries.erase(it);
-                continue;
-            }
-            ++it;
-        }
-        if (store.entries.size() >= kMaxSharedIndexEntries
-            || totalBytes + bytes > kMaxSharedIndexBytes) {
-            return false;
-        }
+    try {
+        auto entry = std::make_unique<SharedIndexBufferEntry>();
+        entry->window = window;
+        entry->contextCreationTime = contextCreationTime;
+        entry->product = product;
+        entry->indexCount = values->size();
+        entry->bytes = values->size() * sizeof(unsigned int);
+        entry->buffer = std::move(buffer);
+        store.entries.push_back(std::move(entry));
+        return true;
     }
-    auto entry = std::make_shared<SharedIndexBufferEntry>();
-    entry->window = window;
-    entry->contextCreationTime = window->GetContextCreationTime();
-    entry->product = product;
-    entry->indexCount = values->size();
-    entry->bytes = bytes;
-    entry->buffer = std::move(buffer);
-    store.entries.push_back(std::move(entry));
-    return true;
+    catch (...) {
+        return false;
+    }
 }
 
 } // namespace
+
+namespace mvvcvtk_share_detail {
+
+void InvalidateWindowForContext(
+    vtkOpenGLRenderWindow* window, const bool isContextCurrent) noexcept
+{
+    if (!window) return;
+    try {
+        // 只有与当前代际匹配的条目才可能在 current 上下文释放；
+        // 旧代际（窗口重建/换绑）一律只退役，绝不在新上下文调用 GL。
+        const vtkMTimeType contextCreationTime =
+            window->GetContextCreationTime();
+        auto& store = GetSharedIndexBufferStore();
+        for (auto it = store.entries.begin(); it != store.entries.end();) {
+            SharedIndexBufferEntry* entry = it->get();
+            if (entry->window != window) { ++it; continue; }
+            if (entry->mapperRefs > 0) {
+                entry->windowInvalidated = true;
+                ++it;
+                continue;
+            }
+            const bool canReleaseNow = isContextCurrent
+                && entry->contextCreationTime == contextCreationTime;
+            std::unique_ptr<SharedIndexBufferEntry> owned = std::move(*it);
+            it = store.entries.erase(it);
+            if (canReleaseNow) {
+                ReleaseOrRetireSharedIndexEntry(store, std::move(owned));
+            }
+            else {
+                RetireSharedIndexEntry(store, std::move(owned));
+            }
+        }
+    }
+    catch (...) {
+        // 内部接口不得抛出；最坏保留已计入预算的退役项。
+    }
+}
+
+} // namespace mvvcvtk_share_detail
 
 class IsoSurfaceStrategy::Mapper final : public vtkOpenGLPolyDataMapper {
 public:
@@ -267,7 +381,8 @@ public:
                     renderer->GetRenderWindow())
                 : nullptr;
             if (!window
-                || m_sharedIndex->window.GetPointer() != window
+                || m_sharedIndex->window != window
+                || m_sharedIndex->windowInvalidated
                 || m_sharedIndex->contextCreationTime
                     != window->GetContextCreationTime()) {
                 RestoreSharedIndexObject();
@@ -287,6 +402,8 @@ public:
     }
     void ReleaseGraphicsResources(vtkWindow* window) override
     {
+        const bool isOrdinaryDetach =
+            mvvcvtk_share_detail::IsOrdinaryPropDetachInProgress();
         // 先把 VTK 自己的 IBO 指针归还给基类，共享缓冲由登记表持有，
         // 不随本 mapper 的上下文释放而销毁。
         RestoreSharedIndexObject();
@@ -302,6 +419,15 @@ public:
         }
         ResetSharedUpload();
         this->Superclass::ReleaseGraphicsResources(window);
+        // 窗口自身释放链（非普通 RemoveViewProp）在 owner 上下文仍可用时
+        // 显式释放该窗口的无引用缓存；普通策略切换/候选回滚保留条目。
+        if (!isOrdinaryDetach) {
+            if (auto* context = window
+                ? vtkOpenGLRenderWindow::SafeDownCast(window) : nullptr) {
+                mvvcvtk_share_detail::InvalidateWindowForContext(
+                    context, true);
+            }
+        }
     }
 
 protected:
@@ -364,43 +490,67 @@ protected:
                 // 注入了共享上传 provider 时保持原路径不动。
                 if (!hasUpload && values && !values->empty()
                     && !m_uploadContext) {
+                    const auto contextTime = context->GetContextCreationTime();
                     auto& store = GetSharedIndexBufferStore();
-                    std::lock_guard<std::mutex> lock(store.mutex);
-                    const auto shared = FindSharedIndexBufferLocked(
-                        store, context, product, values->size());
-                    if (shared) {
+                    RetireInvalidatedSharedIndexEntries(store);
+                    RetireStaleSharedIndexEntries(store, context, contextTime);
+                    if (auto* shared = FindSharedIndexBuffer(
+                            store, context, contextTime, product,
+                            values->size())) {
                         RestoreSharedIndexObject();
                         m_nativeIndexObject =
                             this->Primitives[PrimitiveTris].IBO;
                         this->Primitives[PrimitiveTris].IBO =
                             shared->buffer.Get();
                         m_sharedIndex = shared;
+                        ++shared->mapperRefs;
                         m_uploadedIndexCount = values->size();
                         hasUpload = true;
                     }
                     else {
-                        auto fresh =
-                            vtkSmartPointer<vtkOpenGLIndexBufferObject>::New();
-                        if (fresh->GenerateBuffer(
-                                vtkOpenGLBufferObject::ElementArrayBuffer)
-                            && fresh->Upload(*values,
-                                vtkOpenGLIndexBufferObject::ElementArrayBuffer)
-                            && AddSharedIndexBufferLocked(
-                                store, context, product, values, fresh)) {
-                            const auto entry = store.entries.back();
-                            RestoreSharedIndexObject();
-                            m_nativeIndexObject =
-                                this->Primitives[PrimitiveTris].IBO;
-                            this->Primitives[PrimitiveTris].IBO =
-                                entry->buffer.Get();
-                            m_sharedIndex = entry;
-                            m_uploadedIndexCount = values->size();
-                            hasUpload = true;
-                        }
-                        else {
-                            // 容量不足或临时缓冲上传失败：释放本次临时缓冲，
-                            // 下面仍走 VTK 原有上传，行为不变。
-                            fresh->ReleaseGraphicsResources();
+                        const std::size_t indexBytes =
+                            values->size() * sizeof(unsigned int);
+                        // 先判预算与可回收空间，再创建/上传；不满足直接回退
+                        // 原生上传，避免同一网格先大上传再失败重传。
+                        if (EnsureSharedIndexAdmission(
+                                store, context, contextTime, indexBytes)) {
+                            // 清掉更早的 GL 错误，避免归因到本次上传。
+                            for (int index = 0; index < 8
+                                && glGetError() != GL_NO_ERROR; ++index) {
+                            }
+                            auto fresh = vtkSmartPointer<
+                                vtkOpenGLIndexBufferObject>::New();
+                            const bool isUploaded = fresh->GenerateBuffer(
+                                    vtkOpenGLBufferObject::ElementArrayBuffer)
+                                && fresh->Upload(*values,
+                                    vtkOpenGLIndexBufferObject::ElementArrayBuffer)
+                                && fresh->GetHandle() != 0
+                                && fresh->IsReady()
+                                && fresh->GetSize() >= indexBytes
+                                && glGetError() == GL_NO_ERROR;
+                            if (isUploaded
+                                && AddSharedIndexBuffer(
+                                    store, context, contextTime, product,
+                                    values, fresh)) {
+                                auto* entry = store.entries.back().get();
+                                RestoreSharedIndexObject();
+                                m_nativeIndexObject =
+                                    this->Primitives[PrimitiveTris].IBO;
+                                this->Primitives[PrimitiveTris].IBO =
+                                    entry->buffer.Get();
+                                m_sharedIndex = entry;
+                                ++entry->mapperRefs;
+                                m_uploadedIndexCount = values->size();
+                                hasUpload = true;
+                            }
+                            else {
+                                // 预算内失败或真实 GL 错误：只清本次临时对象，
+                                // 下面回退原生上传；绝不把无效分配放入登记表。
+                                fresh->ReleaseGraphicsResources();
+                                for (int index = 0; index < 8
+                                    && glGetError() != GL_NO_ERROR; ++index) {
+                                }
+                            }
                         }
                     }
                 }
@@ -597,15 +747,24 @@ private:
     }
 
     // 归还 VTK 自己的 IBO 指针并释放本 mapper 对共享条目的引用。
-    // 登记表仍持有条目，这里只改指针、不触发 GL 调用或对象析构。
+    // 条目仍由当前 owner 线程的登记表持有；这里只改指针、不触发 GL。
     void RestoreSharedIndexObject()
     {
         if (!m_sharedIndex) return;
+        SharedIndexBufferEntry* entry = m_sharedIndex;
+        m_sharedIndex = nullptr;
         if (m_nativeIndexObject) {
             this->Primitives[PrimitiveTris].IBO = m_nativeIndexObject;
         }
-        m_sharedIndex.reset();
         m_nativeIndexObject = nullptr;
+        if (entry->mapperRefs > 0) --entry->mapperRefs;
+        // 已失效窗口的条目在归还后立即退役（不做 GL）。
+        try {
+            RetireInvalidatedSharedIndexEntries(GetSharedIndexBufferStore());
+        }
+        catch (...) {
+            // 维护失败不得影响释放/析构路径。
+        }
     }
 
     void RestoreNativeIndexPointer()
@@ -1050,8 +1209,8 @@ private:
     vtkMTimeType m_uploadedContextTime = 0;
     bool m_isUsingPreparedIndices = false;
     // 跨阶段只读索引共享：当前绑定的登记表条目与 VTK 自己的 IBO 指针。
-    // 归还时只恢复指针并释放本 mapper 的引用，条目仍由登记表持有。
-    std::shared_ptr<SharedIndexBufferEntry> m_sharedIndex;
+    // 条目由当前 owner 线程的登记表持有；归还只减少引用，不销毁条目。
+    SharedIndexBufferEntry* m_sharedIndex = nullptr;
     vtkOpenGLIndexBufferObject* m_nativeIndexObject = nullptr;
 
     std::shared_ptr<SharedUploadContext> m_uploadContext;

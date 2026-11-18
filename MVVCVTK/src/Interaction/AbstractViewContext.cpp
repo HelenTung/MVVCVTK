@@ -9,11 +9,13 @@
 #endif
 
 #include "Interaction/AbstractViewContext.h"
+#include "../Render/Internal/IsoSurfaceShareWindowHook.h"
 
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkOpenGLRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #if defined(_WIN32)
@@ -46,6 +48,13 @@ AbstractViewContext::AbstractViewContext()
 AbstractViewContext::~AbstractViewContext()
 {
     if (GetIsOwnerThread() && m_renderWindow && m_renderer) {
+        // 视图上下文销毁即窗口级失效：仅当 owner 上下文 current 时释放 GL，
+        // 否则只退役、绝不在错误上下文析构共享索引。
+        if (auto* context = vtkOpenGLRenderWindow::SafeDownCast(
+                m_renderWindow.GetPointer())) {
+            mvvcvtk_share_detail::InvalidateWindowForContext(
+                context, context->IsCurrent());
+        }
         m_renderWindow->RemoveRenderer(m_renderer);
     }
 }
@@ -58,6 +67,12 @@ bool AbstractViewContext::SetRenderWindow(
         return true;
     }
     if (m_renderWindow && m_renderer) {
+        // 换绑前显式失效旧窗口的索引缓存；context 非 current 时只退役。
+        if (auto* context = vtkOpenGLRenderWindow::SafeDownCast(
+                m_renderWindow.GetPointer())) {
+            mvvcvtk_share_detail::InvalidateWindowForContext(
+                context, context->IsCurrent());
+        }
         m_renderWindow->RemoveRenderer(m_renderer);
     }
     m_renderWindow = std::move(renderWindow);
