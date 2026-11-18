@@ -1,11 +1,15 @@
 param(
-    [string]$EvidenceDir = 'E:\feature-qt\tmp\sec215-v5-headless-20261118'
+    [string]$EvidenceDir = 'E:\feature-qt\tmp\sec215-headless-20261118'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'Sec215.Common.ps1')
 . (Join-Path $root 'Sec215.Actions.Common.ps1')
 Initialize-Sec215ActionUia
+if (Test-Path -LiteralPath $EvidenceDir) {
+    $existingEvidence = @(Get-ChildItem -LiteralPath $EvidenceDir -Force)
+    if ($existingEvidence.Count -gt 0) { $EvidenceDir = Join-Path $EvidenceDir ('run-' + [guid]::NewGuid().ToString('N').Substring(0, 12)) }
+}
 if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
 
 $results = New-Object System.Collections.Generic.List[object]

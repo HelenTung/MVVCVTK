@@ -1,5 +1,5 @@
 param(
-    [string]$EvidenceDir = 'E:\ctdata\temp\sec215-real-action-callers-20261114'
+    [string]$EvidenceDir = 'E:\feature-qt\tmp\sec215-real-action-callers-20261118'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -76,7 +76,10 @@ function Run-Caller([string]$CallerPath, [string]$RoundPath, [string]$ActionScri
     }
 }
 
-if (Test-Path -LiteralPath $EvidenceDir) { Remove-Item -LiteralPath $EvidenceDir -Recurse -Force }
+if (Test-Path -LiteralPath $EvidenceDir) {
+    $existingEvidence = @(Get-ChildItem -LiteralPath $EvidenceDir -Force)
+    if ($existingEvidence.Count -gt 0) { $EvidenceDir = Join-Path $EvidenceDir ('run-' + [guid]::NewGuid().ToString('N').Substring(0, 12)) }
+}
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 try {
     # 1. AST parse of template, generator, wrappers, stubs.

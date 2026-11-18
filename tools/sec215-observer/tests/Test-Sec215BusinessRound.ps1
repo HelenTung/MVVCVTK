@@ -1,5 +1,5 @@
 param(
-    [string]$EvidenceDir = 'E:\ctdata\temp\sec215-business-round-20261117'
+    [string]$EvidenceDir = 'E:\feature-qt\tmp\sec215-business-round-20261118'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -54,8 +54,11 @@ function New-Ledger([string]$Path, [int]$SuccessCount, [switch]$ForceComplete) {
     })
 }
 
-if (Test-Path -LiteralPath $EvidenceDir) { Remove-Item -LiteralPath $EvidenceDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
+if (Test-Path -LiteralPath $EvidenceDir) {
+    $existingEvidence = @(Get-ChildItem -LiteralPath $EvidenceDir -Force)
+    if ($existingEvidence.Count -gt 0) { $EvidenceDir = Join-Path $EvidenceDir ('run-' + [guid]::NewGuid().ToString('N').Substring(0, 12)) }
+}
+if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
 try {
     $astFiles = @($controller, $sessionCommon, $finalize, $PSCommandPath)
     $astErrors = @()
