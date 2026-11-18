@@ -33,6 +33,14 @@ public static class Sec215ActionNative
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct CURSORPOS
+    {
+        public bool ReadOk;
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -143,11 +151,14 @@ public static class Sec215ActionNative
         return result;
     }
 
-    public static POINT GetCursorPoint()
+    public static CURSORPOS TryGetCursorPoint()
     {
+        CURSORPOS result = new CURSORPOS();
         POINT point;
-        GetCursorPos(out point);
-        return point;
+        result.ReadOk = GetCursorPos(out point);
+        result.X = point.X;
+        result.Y = point.Y;
+        return result;
     }
 
     public static uint MouseButtonCurrent(bool right, bool up)
@@ -254,6 +265,10 @@ function Set-Sec215ActionExpectedProcessIdentity {
     param([Parameter(Mandatory = $true)][int]$ProcessId)
     try {
         $process = Get-Process -Id $ProcessId -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace([string]$process.Path)) {
+            $script:Sec215ActionExpectedIdentity = $null
+            return $false
+        }
         $script:Sec215ActionExpectedIdentity = [ordered]@{
             pid = $ProcessId
             processStartTimeUtc = $process.StartTime.ToUniversalTime().ToString('o')
@@ -366,43 +381,48 @@ function Get-Sec215ActionHitTest {
 
 function Get-Sec215ActionCursorPosition {
     Initialize-Sec215ActionUia
-    $point = [Sec215ActionNative]::GetCursorPoint()
-    return [ordered]@{ x = [int]$point.X; y = [int]$point.Y }
+    $point = [Sec215ActionNative]::TryGetCursorPoint()
+    return [ordered]@{ ok = [bool]$point.ReadOk; x = [int]$point.X; y = [int]$point.Y }
 }
 
 function Move-Sec215ActionCursor {
     param([int]$X, [int]$Y, [string]$Stage, $Window = $null, [int]$ExpectedProcessId = 0)
+    function Restore-Sec215ActionCursorOrigin([object]$Before, [string]$RestoreStage) {
+        if (-not $Before.ok) {
+            $script:Sec215ActionInputEvidence.Add([ordered]@{
+                schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($RestoreStage + '.cursor-restore-skipped'); ok = $false
+                beforeOk = $false; reasons = @('cursor origin unavailable; restore skipped')
+            })
+            return
+        }
+        $restore = [Sec215ActionNative]::MoveCursorAndRead([int]$Before.x, [int]$Before.y)
+        $script:Sec215ActionInputEvidence.Add([ordered]@{
+            schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($RestoreStage + '.cursor-restore')
+            ok = ([bool]$restore.SetOk -and [bool]$restore.ReadOk -and [int]$restore.ActualX -eq [int]$Before.x -and [int]$restore.ActualY -eq [int]$Before.y)
+            requestedX = [int]$Before.x; requestedY = [int]$Before.y; setOk = [bool]$restore.SetOk; readOk = [bool]$restore.ReadOk
+            actualX = [int]$restore.ActualX; actualY = [int]$restore.ActualY; beforeOk = $true; reasons = @()
+        })
+    }
     $before = Get-Sec215ActionCursorPosition
     $move = [Sec215ActionNative]::MoveCursorAndRead($X, $Y)
     $honored = ([bool]$move.SetOk -and [bool]$move.ReadOk -and [int]$move.ActualX -eq $X -and [int]$move.ActualY -eq $Y)
     $record = [ordered]@{
         schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($Stage + '.cursor'); ok = $honored
         requestedX = $X; requestedY = $Y; setOk = [bool]$move.SetOk; readOk = [bool]$move.ReadOk
-        actualX = [int]$move.ActualX; actualY = [int]$move.ActualY; beforeX = [int]$before.x; beforeY = [int]$before.y
+        actualX = [int]$move.ActualX; actualY = [int]$move.ActualY; beforeOk = [bool]$before.ok
+        beforeX = [int]$before.x; beforeY = [int]$before.y
         reasons = if ($honored) { @() } else { @('cursor position not honored') }
     }
     $script:Sec215ActionInputEvidence.Add($record)
     if (-not $honored) {
-        $restore = [Sec215ActionNative]::MoveCursorAndRead([int]$before.x, [int]$before.y)
-        $script:Sec215ActionInputEvidence.Add([ordered]@{
-            schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($Stage + '.cursor-restore')
-            ok = ([bool]$restore.SetOk -and [bool]$restore.ReadOk -and [int]$restore.ActualX -eq [int]$before.x -and [int]$restore.ActualY -eq [int]$before.y)
-            requestedX = [int]$before.x; requestedY = [int]$before.y; setOk = [bool]$restore.SetOk; readOk = [bool]$restore.ReadOk
-            actualX = [int]$restore.ActualX; actualY = [int]$restore.ActualY; reasons = @()
-        })
+        Restore-Sec215ActionCursorOrigin $before $Stage
         throw ('cursor position not honored (' + $Stage + '): requested ' + $X + ',' + $Y + ' actual ' + [int]$move.ActualX + ',' + [int]$move.ActualY)
     }
     $hit = Get-Sec215ActionHitTest ([int]$move.ActualX) ([int]$move.ActualY)
     try {
         $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.cursor-actual') -HitTest $hit -RequireHitTest $true
     } catch {
-        $restore = [Sec215ActionNative]::MoveCursorAndRead([int]$before.x, [int]$before.y)
-        $script:Sec215ActionInputEvidence.Add([ordered]@{
-            schemaVersion = 1; at = Get-Sec215UtcNow; stage = ($Stage + '.cursor-restore')
-            ok = ([bool]$restore.SetOk -and [bool]$restore.ReadOk -and [int]$restore.ActualX -eq [int]$before.x -and [int]$restore.ActualY -eq [int]$before.y)
-            requestedX = [int]$before.x; requestedY = [int]$before.y; setOk = [bool]$restore.SetOk; readOk = [bool]$restore.ReadOk
-            actualX = [int]$restore.ActualX; actualY = [int]$restore.ActualY; reasons = @()
-        })
+        Restore-Sec215ActionCursorOrigin $before $Stage
         throw
     }
     return [ordered]@{ x = [int]$move.ActualX; y = [int]$move.ActualY; hit = $hit }
@@ -1012,6 +1032,7 @@ function Click-Sec215ActionElement {
         }
         Add-Sec215ActionSendSuccess
         Register-Sec215ActionPressedMouse $Button ([int]$downPoint.x) ([int]$downPoint.y) ($Stage + '.down')
+        $null = Assert-Sec215ActionInputGuard -Window $owner -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.up.pre')
         $null = Move-Sec215ActionCursor -X ([int]$downPoint.x) -Y ([int]$downPoint.y) -Stage ($Stage + '.up') -Window $owner -ExpectedProcessId $ExpectedProcessId
         Add-Sec215ActionSendAttempt
         $upSent = ([Sec215ActionNative]::MouseButtonCurrent(($Button -eq 'right'), $true) -eq 1)
@@ -1071,6 +1092,7 @@ function Click-Sec215ActionPoint {
         }
         Add-Sec215ActionSendSuccess
         Register-Sec215ActionPressedMouse 'left' ([int]$downPoint.x) ([int]$downPoint.y) ($Stage + '.down')
+        $null = Assert-Sec215ActionInputGuard -Window $Window -ExpectedProcessId $ExpectedProcessId -Stage ($Stage + '.up.pre')
         $null = Move-Sec215ActionCursor -X ([int]$downPoint.x) -Y ([int]$downPoint.y) -Stage ($Stage + '.up') -Window $Window -ExpectedProcessId $ExpectedProcessId
         Add-Sec215ActionSendAttempt
         $upSent = ([Sec215ActionNative]::MouseButtonCurrent($false, $true) -eq 1)
