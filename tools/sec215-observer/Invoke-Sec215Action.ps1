@@ -335,11 +335,13 @@ try {
 $completedAt = Get-Sec215UtcNow
 $statusAfter = Read-Sec215ActionEventStatus -RoundPath $RoundPath
 $stopReasons = New-Object System.Collections.Generic.List[string]
-if ($errorText -match '^(focus failed|input guard failed|real-key|right click failed)') {
+if ($errorText -match '^(focus failed|input guard failed|real-key|right click failed|element owner pid mismatch)') {
     $stopReasons.Add('input guard/focus failure')
 }
 $unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
 if ($unreleasedKeyCount -gt 0) { $stopReasons.Add('unreleased keys') }
+$unreleasedMouseCount = Get-Sec215ActionUnreleasedMouseCount
+if ($unreleasedMouseCount -gt 0) { $stopReasons.Add('unreleased mouse buttons') }
 $newEventDuringAction = ($statusBefore.available -and $statusAfter.available -and
     $null -ne $statusBefore.newEventsTotal -and $null -ne $statusAfter.newEventsTotal -and
     [int64]$statusAfter.newEventsTotal -gt [int64]$statusBefore.newEventsTotal)
@@ -359,6 +361,9 @@ if ($stopReasons.Count -gt 0) {
         sendCount = Get-Sec215ActionSendCount
         pressedKeys = @(Get-Sec215ActionPressedKeys)
         unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
+        pressedMouse = @(Get-Sec215ActionPressedMouse)
+        unreleasedMouseCount = Get-Sec215ActionUnreleasedMouseCount
+        focusEvidence = @(Get-Sec215ActionFocusEvidence)
         newEventsBefore = if ($statusBefore.available) { $statusBefore.newEventsTotal } else { $null }
         newEventsAfter = if ($statusAfter.available) { $statusAfter.newEventsTotal } else { $null }
     })
@@ -388,8 +393,12 @@ $result = [ordered]@{
     fallbackUsed = $fallbackUsed
     inputEvidence = @(Get-Sec215ActionInputEvidence)
     sendCount = Get-Sec215ActionSendCount
+    systemInputSent = ([int](Get-Sec215ActionSendCount) -gt 0)
     pressedKeys = @(Get-Sec215ActionPressedKeys)
     unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
+    pressedMouse = @(Get-Sec215ActionPressedMouse)
+    unreleasedMouseCount = Get-Sec215ActionUnreleasedMouseCount
+    focusEvidence = @(Get-Sec215ActionFocusEvidence)
     foregroundAfter = Get-Sec215ActionForegroundInfo
     focusedAfter = Get-Sec215ActionFocusedElement
     readback = $readback
