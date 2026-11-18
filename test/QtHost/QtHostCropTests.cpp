@@ -155,10 +155,12 @@ public:
     int inputCalls = 0;
     int statusCalls = 0;
     std::uint64_t attachmentId = 1;
+    bool rejectAttach = false;
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
         ++inputCalls;
+        if (rejectAttach) return false;
         return bool(binding.onAction);
     }
 
@@ -1800,15 +1802,28 @@ int GetCropFailCount()
     const auto narrowFeature = std::make_shared<CropHostFeature>();
     const auto controlProbe = std::dynamic_pointer_cast<HostControlProbe>(standaloneContext.host);
     if (controlProbe) controlProbe->attachmentId = 77;
-    const bool isInputIndependent = narrowFeature->AttachHost(standaloneContext)
+    const bool isNarrowAccepted = narrowFeature->AttachHost(standaloneContext)
         && narrowFeature->AttachHost(standaloneContext)
+        && controlProbe && controlProbe->inputCalls == 1;
+    auto otherHost = std::make_shared<HostControlProbe>();
+    otherHost->attachmentId = 78;
+    HostFeatureContext otherContext = standaloneContext;
+    otherContext.host = otherHost;
+    const bool isActiveMountProtected =
+        !narrowFeature->AttachHost(otherContext)
         && controlProbe && controlProbe->inputCalls == 1
+        && otherHost->inputCalls == 0
+        && FeatureInternal::GetOperationStateProvider(narrowFeature.get(), 77) != nullptr;
+    const bool isInputIndependent = isNarrowAccepted
         && narrowFeature->DetachHost() && narrowFeature->DetachHost()
-        && controlProbe->inputCalls == 2 && controlProbe->statusCalls == 0;
+        && controlProbe && controlProbe->inputCalls == 2
+        && controlProbe->statusCalls == 0
+        && FeatureInternal::GetOperationStateProvider(narrowFeature.get(), 77) == nullptr;
     failureCount += GetCaseResult(
         isUnattachedRejected
             && unattachedCallbackCount == 0
-            && isStandaloneRejected && isInputIndependent,
+            && isStandaloneRejected && isInputIndependent
+            && isActiveMountProtected,
         "裁切拒绝无效所有权，成对登记统一输入且不要求应用状态端口") ? 0 : 1;
 
     // B5: zero attachment id and an occupied provider slot must reject before
@@ -1832,9 +1847,26 @@ int GetCropFailCount()
         && !conflictFeature->AttachHost(conflictContext)
         && conflictControl->inputCalls == 0;
     FeatureInternal::UnregisterOperationStateProvider(conflictFeature.get(), 88);
+    auto failingControl = std::make_shared<HostControlProbe>();
+    failingControl->attachmentId = 89;
+    failingControl->rejectAttach = true;
+    HostFeatureContext failingContext = standaloneContext;
+    failingContext.host = failingControl;
+    auto failingFeature = std::make_shared<CropHostFeature>();
+    const bool isFreshFailureClean = !failingFeature->AttachHost(failingContext)
+        && failingControl->inputCalls == 2
+        && FeatureInternal::GetOperationStateProvider(failingFeature.get(), 89) == nullptr;
+    auto retryControl = std::make_shared<HostControlProbe>();
+    retryControl->attachmentId = 90;
+    HostFeatureContext retryContext = standaloneContext;
+    retryContext.host = retryControl;
+    const bool isFreshRetryAccepted = failingFeature->AttachHost(retryContext)
+        && retryControl->inputCalls == 1;
+    (void)failingFeature->DetachHost();
     failureCount += GetCaseResult(
-        isZeroIdRejected && isConflictRejected,
-        "裁切附件事务拒绝零 id 与已占用状态端口且不半挂接") ? 0 : 1;
+        isZeroIdRejected && isConflictRejected
+            && isFreshFailureClean && isFreshRetryAccepted,
+        "裁切附件事务拒绝零 id、已占用状态端口与 fresh 失败且不半挂接") ? 0 : 1;
 
     std::shared_ptr<FeatureViewService> retiredService;
     bool isLeaseFixtureReady = false;

@@ -121,6 +121,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
     {
         return m_state.isAttached && m_ownerThread == std::this_thread::get_id();
     }
+    bool GetIsAttached() const noexcept { return m_state.isAttached; }
     bool GetLeaseReady(const std::string& viewId) const
     {
         if (!m_context.views) return false;
@@ -499,13 +500,15 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
             input.getIsCaptureActive=[weak](std::string_view){const auto f=weak.lock();return f&&f->owner&&f->owner->m_isClickActive;};
             const auto targetCallback=input.onTargetInput;
             input.onAction=[targetCallback](std::string_view,const InteractionEvent& e,const std::optional<HostSemanticTarget>& target){return target?targetCallback(e,*target):InteractionResult{};};
+            // Mark the attempt before the call: a host that stores the binding
+            // and then throws must still be unbound by RollbackFreshAttach.
+            m_hasInput = true;
             if (!context.host->AttachInput(std::move(input)))
             {
                 RollbackFreshAttach();
                 return false;
             }
             m_signal = std::move(signal);
-            m_hasInput = true;
             m_ownerThread = std::this_thread::get_id();
             ++m_generation;
             m_state = {};
@@ -1053,10 +1056,16 @@ bool WallThicknessHostFeature::AttachHost(const HostFeatureContext &context)
         std::cerr << "[WallThickness] Attach rejected: attachment id is 0.\n";
         return false;
     }
-    // Same-mount reentry keeps the existing provider and lets Impl decide.
-    if (m_impl->m_registeredFeature == this
-        && m_impl->m_attachmentId == attachmentId) {
-        return m_impl->AttachHost(context);
+    // An active mount owns the provider/input/business state. Only the same
+    // attachment may follow the reentry contract; a different ID is rejected
+    // before reserving B or rolling back A.
+    if (m_impl->GetIsAttached()
+        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
+        if (m_impl->m_registeredFeature == this
+            && m_impl->m_attachmentId == attachmentId) {
+            return m_impl->AttachHost(context);
+        }
+        return false;
     }
     // Exception-safe reservation: unwinding before commit revokes the provider.
     struct Reservation final {

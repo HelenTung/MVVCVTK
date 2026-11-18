@@ -44,9 +44,11 @@ namespace {
 class HostControlStub final : public FeatureHostControl {
 public:
     std::uint64_t attachmentId = 1;
+    bool rejectAttach = false;
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
+        if (rejectAttach) return false;
         if (m_isAttached
             || binding.featureId.empty()
             || (!binding.onInput&&!binding.onAction)) {
@@ -436,16 +438,45 @@ int GetGapFailCount()
         !directFeature->AttachHost(directContext);
     const bool isDuplicateIdRejected =
         !duplicateFeature->AttachHost(directContext);
+    auto otherHost = std::make_shared<HostControlStub>();
+    otherHost->attachmentId = 2;
+    HostFeatureContext otherContext = directContext;
+    otherContext.host = otherHost;
+    const bool isDifferentMountRejected =
+        !directFeature->AttachHost(otherContext)
+        && directHost->GetAttachCount() == 1
+        && otherHost->GetAttachCount() == 0
+        && FeatureInternal::GetOperationStateProvider(directFeature.get(), 1) != nullptr;
     auto zeroHost = std::make_shared<HostControlStub>();
     zeroHost->attachmentId = 0;
     HostFeatureContext zeroContext = directContext;
     zeroContext.host = zeroHost;
-    GapHostFeature zeroFeature(GetGapConfig());
+    auto zeroFeature = std::make_shared<GapHostFeature>(GetGapConfig());
     const bool isZeroIdRejected =
-        !zeroFeature.AttachHost(zeroContext)
+        !zeroFeature->AttachHost(zeroContext)
         && zeroHost->GetAttachCount() == 0;
+    auto failingHost = std::make_shared<HostControlStub>();
+    failingHost->attachmentId = 3;
+    failingHost->rejectAttach = true;
+    HostFeatureContext failingContext = directContext;
+    failingContext.host = failingHost;
+    auto failingFeature = std::make_shared<GapHostFeature>(GetGapConfig());
+    const bool isFreshFailureClean =
+        !failingFeature->AttachHost(failingContext)
+        && failingHost->GetAttachCount() == 0
+        && FeatureInternal::GetOperationStateProvider(failingFeature.get(), 3) == nullptr;
+    auto retryHost = std::make_shared<HostControlStub>();
+    retryHost->attachmentId = 4;
+    HostFeatureContext retryContext = directContext;
+    retryContext.host = retryHost;
+    const bool isFreshRetryAccepted =
+        failingFeature->AttachHost(retryContext)
+        && retryHost->GetAttachCount() == 1;
+    (void)failingFeature->DetachHost();
     const bool isDirectDetached =
         directFeature->DetachHost();
+    const bool isProviderReleased =
+        FeatureInternal::GetOperationStateProvider(directFeature.get(), 1) == nullptr;
     const auto directDetachedState =
         directFeature->GetState();
     failureCount += GetCaseResult(
@@ -456,8 +487,12 @@ int GetGapFailCount()
             && isDirectAttached
             && isDuplicateRejected
             && isDuplicateIdRejected
+            && isDifferentMountRejected
             && isZeroIdRejected
+            && isFreshFailureClean
+            && isFreshRetryAccepted
             && isDirectDetached
+            && isProviderReleased
             && directDetachedState.analysisState
                 == GapAnalysisState::Idle
             && directDetachedState.statistics.objectVoxelCount == 0

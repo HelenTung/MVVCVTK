@@ -1120,10 +1120,16 @@ bool HostFeatureRuntime::Impl::AttachFeature(
     }
 
     const auto clearRejectedAttach = [&]() noexcept {
-        try {
-            (void)feature->DetachHost();
-        }
-        catch (...) {
+        // A different-ID reject can come from a Feature already mounted in
+        // another session; its provider entry proves that mount and must not be
+        // torn down by this runtime's failed attempt. A fresh failure leaves no
+        // provider entry, so the ordinary cleanup still applies.
+        if (!FeatureInternal::HasOperationStateProviderForFeature(feature.get())) {
+            try {
+                (void)feature->DetachHost();
+            }
+            catch (...) {
+            }
         }
         // Idempotent: also covers a partial attach that installed the guard and
         // then failed before the FeatureEntry was published.

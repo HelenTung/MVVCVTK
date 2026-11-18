@@ -142,6 +142,7 @@ public:
     }
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
+    bool GetIsAttached() const noexcept { return m_isAttached; }
 
     static constexpr std::string_view FeatureId =
         "GapAnalysis";
@@ -223,6 +224,7 @@ private:
     bool m_isExitPending = false;
     bool m_isRequestPending = false;
     bool m_isInputAttached = false;
+    bool m_isInputAttempted = false;
     bool m_isAttached = false;
     bool m_pickOwnerActive=false;
 };
@@ -620,11 +622,13 @@ bool GapHostFeature::Impl::AttachHost(
                 ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
             std::nullopt, admission.requestId);
     };
+    m_isInputAttempted = true;
     if (!m_host->AttachInput(std::move(binding))) {
         RollbackFreshAttach();
         return false;
     }
 
+    m_isInputAttempted = false;
     m_isInputAttached = true;
     m_isAttached = true;m_isClosing=false;m_pickOwnerActive=false;
     m_isExitPending = false;
@@ -1426,6 +1430,7 @@ bool GapHostFeature::Impl::ClearBorrowed()
     m_host.reset();
     m_ownerThread = {};
     m_isInputAttached = false;
+    m_isInputAttempted = false;
     m_activeInput.reset();
     m_activeViewIds.clear();
     m_activeRequestId = 0;
@@ -1439,12 +1444,17 @@ bool GapHostFeature::Impl::ClearBorrowed()
 void GapHostFeature::Impl::RollbackFreshAttach() noexcept
 {
     // Fresh attach never published views or completions; do not call
-    // ClearBorrowed() here because it emits host view callbacks.
+    // ClearBorrowed() here because it emits host view callbacks. Only the
+    // input registration attempted by this attach is revoked.
+    if (m_isInputAttempted && m_host) {
+        try { (void)m_host->DetachInput(FeatureId); } catch (...) {}
+    }
     m_views.reset();
     m_data.reset();
     m_host.reset();
     m_ownerThread = {};
     m_isInputAttached = false;
+    m_isInputAttempted = false;
     m_activeInput.reset();
     m_activeViewIds.clear();
     m_activeRequestId = 0;
@@ -1516,10 +1526,16 @@ bool GapHostFeature::AttachHost(
         std::cerr << "[GapAnalysis] Attach rejected: attachment id is 0.\n";
         return false;
     }
-    // Same-mount reentry keeps the existing provider and lets Impl decide.
-    if (m_impl->m_registeredFeature == this
-        && m_impl->m_attachmentId == attachmentId) {
-        return m_impl->AttachHost(*this, context);
+    // An active mount owns the provider/input/business state. Only the same
+    // attachment may follow the reentry contract; a different ID is rejected
+    // before reserving B or rolling back A.
+    if (m_impl->GetIsAttached()
+        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
+        if (m_impl->m_registeredFeature == this
+            && m_impl->m_attachmentId == attachmentId) {
+            return m_impl->AttachHost(*this, context);
+        }
+        return false;
     }
     // Exception-safe reservation: unwinding before commit revokes the provider.
     struct Reservation final {

@@ -222,4 +222,22 @@ inline OperationStateProvider* GetOperationStateProvider(const HostFeature* feat
     }
 }
 
+// Any registration for this feature means it may already be mounted under a
+// different attachment; failed-attach cleanup must not tear that mount down.
+inline bool HasOperationStateProviderForFeature(const HostFeature* feature) noexcept
+{
+    if (!feature) return false;
+    try {
+        auto& state = Detail::OperationRegistry();
+        const std::lock_guard<std::mutex> lock(state.mutex);
+        for (const auto& entry : state.entries) {
+            if (entry.first.feature == feature) return true;
+        }
+        return false;
+    }
+    catch (...) {
+        return false;
+    }
+}
+
 } // namespace FeatureInternal

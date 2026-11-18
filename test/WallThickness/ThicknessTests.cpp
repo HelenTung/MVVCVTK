@@ -739,6 +739,15 @@ void Lifecycle()
     Check(feature->SendRequest(request).status == ThicknessAdmissionStatus::Unavailable,
           "unattached rejected");
     Check(feature->AttachHost({{}, {}, data, control}), "attach headless feature");
+    auto otherControl = std::make_shared<Control>();
+    otherControl->attachmentId = 2;
+    HostFeatureContext otherContext;
+    otherContext.data = data;
+    otherContext.host = otherControl;
+    Check(!feature->AttachHost(otherContext)
+              && !control->binding.featureId.empty()
+              && otherControl->binding.featureId.empty(),
+          "different attachment id rejected without disturbing the active mount");
     auto interaction=std::make_shared<InteractionController>();
     InteractionControllerAccess::Start(*interaction,{{"sample",InteractionViewClass::ThreeD}},{},{});
     for(auto info:control->binding.actions)InteractionControllerAccess::Register(*interaction,std::move(info),{},{});

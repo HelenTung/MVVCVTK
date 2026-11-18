@@ -680,6 +680,9 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
         });
     if (duplicate != m_featureBindings.end()) return false;
 
+    // Keep this attempt's owner id for exception rollback: the binding may have
+    // installed controller actions before a later step throws.
+    const std::string featureId = binding.featureId;
     try {
         auto value = std::make_shared<Binding>();
         value->id = m_nextBindingId++;
@@ -726,6 +729,13 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
         return true;
     }
     catch (...) {
+        // Revoke only this attempt's controller actions; the feature was not
+        // published in m_featureBindings yet.
+        try {
+            InteractionControllerAccess::RemoveOwner(*controller, featureId);
+        }
+        catch (...) {
+        }
         return false;
     }
 }

@@ -172,6 +172,7 @@ public:
     }
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
+    bool GetIsAttached() const noexcept { return m_isAttached; }
 private:
     bool GetOwnerReady() const noexcept;
     std::shared_ptr<Document> GetDocument(CropDocumentId id) const;
@@ -272,6 +273,9 @@ public:
         CropHostFeature& owner,
         const HostFeatureContext& context);
     bool DetachHost();
+    // Fresh-attach failure rollback: releases only this document's local ports
+    // and objects; no history cancel, completion delivery, or host view calls.
+    void RollbackFreshAttach() noexcept;
     bool OnHostTick();
     bool SendRequest(
         CropHostRequest request,
@@ -532,6 +536,32 @@ bool CropHostFeature::Impl::Document::DetachHost()
     m_leasePort = nullptr;
     ClearBorrowed();
     return true;
+}
+
+void CropHostFeature::Impl::Document::RollbackFreshAttach() noexcept
+{
+    // Fresh attach created only this document's local bridge/ports; there is
+    // no published history or completion ledger to cancel or deliver.
+    m_sourceTransition.reset();
+    m_requests.clear();
+    m_expiredRequests.clear();
+    m_editCommands.clear();
+    m_buildCommands.clear();
+    m_documentCommands.clear();
+    m_pendingDocumentRequest = 0;
+    m_documentSourceCommitted = false;
+    m_isBuildPending = false;
+    m_buildRecord.reset();
+    m_activeTarget.reset();
+    m_activeViewIds.clear();
+    m_resultPrepared.reset();
+    m_operation = {};
+    m_resultOperation = {};
+    m_bridge.reset();
+    m_leasePort = nullptr;
+    m_isAttached = false;
+    m_isPublishing = false;
+    ClearBorrowed();
 }
 
 void CropHostFeature::Impl::Document::ClearBorrowed()
@@ -2013,10 +2043,16 @@ bool CropHostFeature::AttachHost(
         std::cerr << "[OrthogonalCrop] Attach rejected: attachment id is 0.\n";
         return false;
     }
-    // Same-context reentry is idempotent and keeps the existing provider.
-    if (m_impl->m_registeredFeature == this
-        && m_impl->m_attachmentId == attachmentId) {
-        return m_impl->AttachHost(*this, context);
+    // An active mount owns the provider/input/business state. Only the same
+    // attachment may follow the reentry contract; a different ID is rejected
+    // before reserving B or rolling back A.
+    if (m_impl->GetIsAttached()
+        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
+        if (m_impl->m_registeredFeature == this
+            && m_impl->m_attachmentId == attachmentId) {
+            return m_impl->AttachHost(*this, context);
+        }
+        return false;
     }
     // Exception-safe reservation: unwinding before commit revokes the provider.
     struct Reservation final {
@@ -2468,12 +2504,8 @@ void CropHostFeature::Impl::RollbackFreshAttach() noexcept
     if (m_context.host) {
         try { (void)m_context.host->DetachInput(kFeatureId); } catch (...) {}
     }
-    if (m_current) {
-        try { (void)m_current->DetachHost(); } catch (...) {}
-    }
     for (const auto& document : m_documents) {
-        if (document == m_current) continue;
-        try { (void)document->DetachHost(); } catch (...) {}
+        try { document->RollbackFreshAttach(); } catch (...) {}
     }
     m_inputDocument.reset();
     m_documents.clear();
