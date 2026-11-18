@@ -590,7 +590,11 @@ void SurfaceDeterminationHostFeature::Impl::RollbackFreshAttach() noexcept
     m_views.reset();
     m_data.reset();
     m_host.reset();
-    m_store.SetDataPort({});
+    // SetDataPort 内部加锁，noexcept 回滚路径上吞掉异常以保持终止安全。
+    try {
+        m_store.SetDataPort({});
+    } catch (...) {
+    }
     m_ownerThread = {};
     m_retiredObjectJobs.clear();
     m_objectJob.reset();
@@ -660,12 +664,10 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     if(m_isInputAttached&&!m_host->DetachInput(featureId)){RemoveContourPreview();m_isDetaching=false;return false;}
     m_isInputAttached=false;
     RemoveContourPreview();
-    // 先完成解绑并取走回调，用户代码才可重入 Detach/Attach；不迭代可重入的成员 map。
-    auto requests = std::move(m_requests);
-    m_requests.clear();
-    const auto resultRevision = m_resultRevision;
-    m_latestRequestId = 0;
-    m_activeSource.reset(); m_activeViews.clear();
+    // 先把所有可能抛异常的收尾做完，再一次性移走 m_requests。任一步抛异常时
+    // m_requests 完整保留、m_isAttached 仍为 true、ResetDetaching 复位
+    // m_isDetaching，Host 重试 DetachHost() 会跳过 DetachInput 并幂等续做
+    // 未完成清理；已成功的步骤（observer 摘除等）在重试时按零值跳过。
     if (m_data && m_sourceDataObserver)
         (void)m_data->DetachDataChange(m_sourceDataObserver);
     m_sourceDataObserver = 0;
@@ -676,15 +678,23 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
         m_sourceRetirementState->retiredScopes.clear();
     }
     m_sourceRetirementState.reset();
+    m_store.SetDataPort({});
+    SurfaceDeterminationState idle;
+    idle.isOverlayVisible = m_config.isOverlayVisible;
+    SetState(std::move(idle));
+
+    // 以下为无异常的状态提交与对象复位：先移走回调再通知，避免重入迭代。
+    auto requests = std::move(m_requests);
+    m_requests.clear();
+    const auto resultRevision = m_resultRevision;
+    m_latestRequestId = 0;
+    m_activeSource.reset(); m_activeViews.clear();
     m_sourceScopes.clear();
     m_sourceRetirementRetry.clear();
     m_retiredSourceRevisions.clear();
     m_service.reset(); m_views.reset(); m_data.reset();
-    m_store.SetDataPort({}); m_host.reset(); m_ownerThread = {};
+    m_host.reset(); m_ownerThread = {};
     m_isAttached = false; m_isDetaching = false; m_isStaleCleanupPending = false;
-    SurfaceDeterminationState idle;
-    idle.isOverlayVisible = m_config.isOverlayVisible;
-    SetState(std::move(idle));
     for (auto& item : requests) {
         auto& request = item.second;
         auto result = BuildResult(item.first, SurfaceResultStatus::Cancelled,
