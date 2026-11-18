@@ -168,6 +168,11 @@ try{
     $observerHandleValid=$true
 }catch{$observerHandleValid=$false;try{if($observer -and -not $observer.HasExited){$observer.Kill()}}catch{};$at=(Get-Date).ToString('o');$path=Join-Path $base ('OUTER_START_FAILED_'+$at.Replace(':','').Replace('.','')+'.json');@{at=$at;error=$_.Exception.Message;strictZeroBuild=$true}|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $path -Encoding utf8;throw}
 $observerStart=Get-Date
+# Persist the observer launch identity immediately so the failure path does not depend on
+# the later START/priority-ready records. The handle stays held by this outer process.
+$observerLaunchIdentity=$null
+try{$observerLaunchIdentity=Get-Sec215ProcessIdentity -ProcessId $observer.Id}catch{}
+Save-Outer 'OBSERVER_LAUNCH' @{at=$observerStart.ToString('o');observerPid=$observer.Id;observerHandleValid=$observerHandleValid;observerIdentity=$observerLaunchIdentity;observerScript=$ObserverScript;observerScriptSha=$ObserverScriptSha;round=$RoundName}
 # Worker-ready barrier: worker ready must precede observer High readback and Qt start.
 $readyPath=Join-Path $roundPath 'event-worker-ready.json'
 $readyDeadline=$observerStart.AddMilliseconds($ObserverStartGraceMs)
