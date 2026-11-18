@@ -153,8 +153,8 @@
     },
     {
       "path": "sec215-observer/event-worker.ps1",
-      "bytes": 24050,
-      "sha256": "F584BDD453E37BACB51B2FD55FE76449C1C94C5530D47172C892A2111D170C04"
+      "bytes": 24227,
+      "sha256": "D6D0B46209849E68EF8AE9FCB2F8E450BF801087BEB9B68B49E19EB40D10324F"
     },
     {
       "path": "sec215-observer/Finalize-Sec215State.ps1",
@@ -193,8 +193,8 @@
     },
     {
       "path": "sec215-observer/Start-Sec215WorkerSession.ps1",
-      "bytes": 11405,
-      "sha256": "02B595CE2871B2D750452DD8FACD6EEA0949F1759732A0B4D726EB6BF7E76140"
+      "bytes": 11527,
+      "sha256": "686A27500F6FBE217F33CA1CA8D4C14DDE679674E8A72C3065B0E2F02D46AB1C"
     },
     {
       "path": "sec215-observer/Test-Sec215ActionGate.ps1",

@@ -48,7 +48,7 @@ Add-Check 'engine.stop_on_input_failure' ($engine -match 'input guard/focus fail
 Add-Check 'negative.public_entry' ($stub -match 'Send-Sec215ActionKeySequence' -and $stub -match 'Send-Sec215ActionText' -and $stub -match 'Click-Sec215ActionElement') ''
 $headlessPath = Join-Path $PSScriptRoot 'Test-Sec215HeadlessInputNegatives.ps1'
 $headless = if (Test-Path -LiteralPath $headlessPath) { Get-Content -LiteralPath $headlessPath -Raw -Encoding UTF8 } else { '' }
-Add-Check 'negative.headless_public_entry' ($headless -match 'Send-Sec215ActionKeySequence' -and $headless -match 'Send-Sec215ActionText' -and $headless -match 'sendCount') ''
+Add-Check 'negative.headless_public_entry' ($headless -match 'Send-Sec215ActionKeySequence' -and $headless -match 'Send-Sec215ActionText' -and $headless -match 'sendAttemptCount' -and $headless -match 'sendSuccessCount' -and $headless -match 'pressedMouse' -and $headless -match 'unreleasedMouseCount') ''
 Add-Check 'helper.no_focus_timer' (-not ($helper -match 'focusTimer')) ''
 Add-Check 'helper.topmost_opt_in' ($helper -match '\[switch\]\$TopMost' -and $helper -match 'if \(\$TopMost\) \{ \$form\.TopMost = \$true \}') ''
 $finalizePath = Join-Path $root 'Finalize-Sec215State.ps1'
@@ -68,7 +68,7 @@ $controllerText = Get-Content -LiteralPath $controllerPath -Raw -Encoding UTF8
 Add-Check 'controller.try_finally' ($controllerText -match 'finally \{' -and $controllerText -match 'TestFaultAfterSession') ''
 
 $inputCallSites = @()
-foreach ($name in @('SendUnicodeText', 'SendVirtualKey', 'MouseButtonAt')) {
+foreach ($name in @('SendUnicodeText', 'SendVirtualKey', 'MouseButtonCurrent')) {
     $inputCallSites += @(Select-String -LiteralPath $commonPath -Pattern ('\[Sec215ActionNative\]::' + $name) | ForEach-Object {
         [ordered]@{ name = $name; line = $_.LineNumber; text = $_.Line.Trim() }
     })
@@ -103,10 +103,16 @@ Add-Check 'input.sendinput_only_common' ($otherSendInput.Count -eq 0) ('hits=' +
 Add-Check 'input.no_legacy_input_api' ($legacyInput.Count -eq 0) ('hits=' + $legacyInput.Count)
 
 Add-Check 'guard.mouse_registry' ($common -match 'function Register-Sec215ActionPressedMouse' -and $common -match 'function Unregister-Sec215ActionPressedMouse' -and $common -match 'function Get-Sec215ActionUnreleasedMouseCount') ''
-Add-Check 'guard.hit_test_ownership' ($common -match 'RequireHitTestOwnership' -and ([regex]::Matches($common, 'RequireHitTestOwnership \$true')).Count -ge 2) ''
+Add-Check 'guard.hit_test_same_root' (-not ($common -match 'RequireHitTestOwnership') -and ([regex]::Matches($common, "Move-Sec215ActionCursor[^\r\n]*-Stage \(\`$Stage \+ '\.up'\)")).Count -ge 2 -and $common -match 'function Move-Sec215ActionCursor' -and $common -match 'RequireHitTest \$true') ''
 Add-Check 'guard.mouse_release_unregister' ($common -match 'function Send-SafetyMouseUp' -and $common -match 'Unregister-Sec215ActionPressedMouse') ''
+Add-Check 'guard.cursor_readback' ($common -match 'public static CURSORRESULT MoveCursorAndRead' -and $common -match 'GetCursorPos' -and $common -match 'cursor position not honored') ''
+$mouseSendBlock = [regex]::Match($common, '(?s)public static uint MouseButtonCurrent\(.*?\n    \}').Value
+Add-Check 'guard.mouse_send_no_move' ($mouseSendBlock.Length -gt 0 -and -not ($mouseSendBlock -match 'SetCursorPos')) ''
+Add-Check 'guard.mouse_release_no_move' ($common -match "mode = 'safety-release-no-cursor-move'" -and $common -match 'no registered pressed button; safety release not sent') ''
+Add-Check 'guard.no_legacy_mouse_api' (-not ($common -match 'MouseButtonAt')) ''
 Add-Check 'focus.evidence' ($common -match 'function Get-Sec215ActionFocusEvidence' -and $engine -match 'focusEvidence = @\(Get-Sec215ActionFocusEvidence\)') ''
-Add-Check 'engine.system_input_flag' ($engine -match 'systemInputSent = \(\[int\]\(Get-Sec215ActionSendCount\) -gt 0\)') ''
+Add-Check 'engine.system_input_flag' ($engine -match 'systemInputSent = \(\[int\]\(Get-Sec215ActionSendSuccessCount\) -gt 0\)' -and $engine -match 'systemInputAttempted = \(\[int\]\(Get-Sec215ActionSendAttemptCount\) -gt 0\)') ''
+Add-Check 'engine.identity_gate' ($engine -match "if \(-not \(Set-Sec215ActionExpectedProcessIdentity" -and $engine -match "throw 'process identity unavailable'") ''
 Add-Check 'engine.mouse_lifecycle_fields' ($engine -match 'pressedMouse = @\(Get-Sec215ActionPressedMouse\)' -and $engine -match 'unreleasedMouseCount = Get-Sec215ActionUnreleasedMouseCount') ''
 
 $sessionPath = Join-Path $root 'Start-Sec215WorkerSession.ps1'
@@ -117,6 +123,10 @@ $innerText = Get-Content -LiteralPath $innerPath -Raw -Encoding UTF8
 $outerText = Get-Content -LiteralPath $outerPath -Raw -Encoding UTF8
 Add-Check 'runtime.interval_wiring' ($sessionText -match "'-IntervalMs'" -and $sessionText -match "'-QueryTimeoutMs'" -and $innerText -match "'-IntervalMs'" -and $innerText -match "'-QueryTimeoutMs'") ''
 Add-Check 'runtime.priority_readback' ($innerText -match 'workerPriorityReadback' -and $innerText -match 'already High before observer raise' -and $outerText -match 'observerPriorityBefore' -and $outerText -match 'workerPriorityReadback' -and $outerText -match 'inherited High') ''
+Add-Check 'runtime.priority_evidence_file' ($innerText -match 'priority-readback\.json' -and $outerText -match 'priority-readback\.json') ''
+Add-Check 'runtime.identity_crosscheck' ($innerText -match 'worker identity changed before observer raise' -and $innerText -match 'session identity changed before observer raise' -and $outerText -match 'identity changed across observer raise' -and $sessionText -match 'sessionIdentity') ''
+Add-Check 'runtime.manifest_nonempty' ($innerText -match 'empty core/runtime group' -and $outerText -match 'empty core/runtime group') ''
+Add-Check 'runtime.stale_alignment' ($innerText -match 'statusStaleMs' -and $innerText -match '\$EventQueryIntervalMs\*1\.5' -and $outerText -match 'effectiveEventQueryGapWarnMs') ''
 
 $manifestPath = Join-Path $root 'MANIFEST_RUNTIME.json'
 $manifest = $null
@@ -142,6 +152,11 @@ Add-Check 'manifest.covers_final' ($manifestMissing.Count -eq 0) (@($manifestMis
 $chainPath = Join-Path $PSScriptRoot 'Test-Sec215NoInputChain.ps1'
 $chainText = if (Test-Path -LiteralPath $chainPath) { Get-Content -LiteralPath $chainPath -Raw -Encoding UTF8 } else { '' }
 Add-Check 'chain.harness_present' ($chainText -match 'outer-host\.ps1' -and $chainText -match 'inner-observer\.ps1' -and $chainText -match 'WorkerSession' -and -not ($chainText -match 'Invoke-Sec215Action')) ''
+Add-Check 'chain.no_evidence_delete' (-not ($chainText -match 'Remove-Item -LiteralPath \$EvidenceDir') -and $chainText -match "run-") ''
+Add-Check 'chain.precleanup_snapshot' ($chainText -match 'PRE_CLEANUP_RESIDUALS' -and $chainText -match 'Get-ChainResiduals' -and $chainText -match 'forcedCleanup') ''
+Add-Check 'chain.periodic_query_assertion' ($chainText -match 'periodicQueryCount' -and $chainText -match 'lastQueryState' -and $chainText -match 'firstQuerySeq') ''
+Add-Check 'chain.synthetic_labels' ($chainText -match 'synthetic-noinput' -and $chainText -match 'EntryLabel') ''
+Add-Check 'chain.identity_binding' ($chainText -match 'token-fixture\.bin' -and $chainText -match 'qt-process-exits' -and $chainText -match 'stubQtExe') ''
 
 $toolFiles = @(Get-ChildItem -LiteralPath $root -Recurse -File)
 $badScope = @($toolFiles | Where-Object { $_.Name -ne '.gitattributes' -and $_.Extension -notin @('.ps1', '.cs', '.json', '.md', '.txt') })
