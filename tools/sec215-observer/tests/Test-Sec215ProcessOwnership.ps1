@@ -171,16 +171,49 @@ $rootsExcluded = @{ 1401 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks 
 $rex = Get-Sec215ProcessOwnership -Rows $rowsExcluded -KnownRoots $rootsExcluded -HarnessPid 1400 -RoundPath $round -BasePath $base
 Add-Check 'excluded_blocks_descendants' (@($rex.owned).Count -eq 1 -and [int]$rex.owned[0].pid -eq 1401) ('owned=' + (@($rex.owned | ForEach-Object { $_.pid }) -join ','))
 
-# 15. Observer root selection: launch first, START/priority fallback, unconfirmed when none is complete.
+# 15. Observer root selection: launch first, START/priority fallback, round/script/two-level PID binding.
+$observerRound = 'noinput-test'
+$observerScriptSha = 'A' * 64
+$outerWrapperPid = 9999
 $identityGood = [pscustomobject]@{ pid = 1500; processStartTimeUtc = $t1; executablePath = $pwshPath }
-$observerLaunch = Get-Sec215ObserverRootIdentity -LaunchRecord ([pscustomobject]@{ observerPid = 1500; observerIdentity = $identityGood }) -StartRecord $null -PriorityReadyRecord $null
+$launchRecord = [pscustomobject]@{ round = $observerRound; observerScriptSha = $observerScriptSha; observerPid = 1500; outerWrapperPid = $outerWrapperPid; observerIdentity = $identityGood }
+$observerLaunch = Get-Sec215ObserverRootIdentity -LaunchRecord $launchRecord -StartRecord $null -PriorityReadyRecord $null -RoundName $observerRound -ObserverScriptSha $observerScriptSha -OuterWrapperPid $outerWrapperPid
 Add-Check 'observer_identity.launch_preferred' ($observerLaunch.complete -eq $true -and $observerLaunch.source -eq 'observer-launch' -and [int]$observerLaunch.pid -eq 1500) ('source=' + $observerLaunch.source)
 $identityEmpty = [pscustomobject]@{ pid = 1501; processStartTimeUtc = $t1; executablePath = '' }
 $identityStart = [pscustomobject]@{ pid = 1501; processStartTimeUtc = $t1; executablePath = $pwshPath }
-$observerStart = Get-Sec215ObserverRootIdentity -LaunchRecord ([pscustomobject]@{ observerPid = 1501; observerIdentity = $identityEmpty }) -StartRecord ([pscustomobject]@{ observerPid = 1501; observerIdentity = $identityStart }) -PriorityReadyRecord $null
+$startRecord = [pscustomobject]@{ round = $observerRound; observerScriptSha = $observerScriptSha; observerPid = 1501; outerWrapperPid = $outerWrapperPid; observerIdentity = $identityStart }
+$observerStart = Get-Sec215ObserverRootIdentity -LaunchRecord ([pscustomobject]@{ round = $observerRound; observerScriptSha = $observerScriptSha; observerPid = 1501; outerWrapperPid = $outerWrapperPid; observerIdentity = $identityEmpty }) -StartRecord $startRecord -PriorityReadyRecord $null -RoundName $observerRound -ObserverScriptSha $observerScriptSha -OuterWrapperPid $outerWrapperPid
 Add-Check 'observer_identity.start_fallback' ($observerStart.complete -eq $true -and $observerStart.source -eq 'outer-start') ('source=' + $observerStart.source)
-$observerNone = Get-Sec215ObserverRootIdentity -LaunchRecord $null -StartRecord $null -PriorityReadyRecord $null
+$observerNone = Get-Sec215ObserverRootIdentity -LaunchRecord $null -StartRecord $null -PriorityReadyRecord $null -RoundName $observerRound -ObserverScriptSha $observerScriptSha -OuterWrapperPid $outerWrapperPid
 Add-Check 'observer_identity.unconfirmed' ($observerNone.complete -eq $false -and $observerNone.unconfirmed -eq $true -and [int]$observerNone.pid -eq 0) ''
+$wrongRound = [pscustomobject]@{ round = 'other-round'; observerScriptSha = $observerScriptSha; observerPid = 1500; outerWrapperPid = $outerWrapperPid; observerIdentity = $identityGood }
+$observerWrongRound = Get-Sec215ObserverRootIdentity -LaunchRecord $wrongRound -StartRecord $null -PriorityReadyRecord $null -RoundName $observerRound -ObserverScriptSha $observerScriptSha -OuterWrapperPid $outerWrapperPid
+Add-Check 'observer_identity.round_rejected' ($observerWrongRound.complete -eq $false -and $observerWrongRound.unconfirmed -eq $true) ''
+$wrongScript = [pscustomobject]@{ round = $observerRound; observerScriptSha = ('B' * 64); observerPid = 1500; outerWrapperPid = $outerWrapperPid; observerIdentity = $identityGood }
+$observerWrongScript = Get-Sec215ObserverRootIdentity -LaunchRecord $wrongScript -StartRecord $null -PriorityReadyRecord $null -RoundName $observerRound -ObserverScriptSha $observerScriptSha -OuterWrapperPid $outerWrapperPid
+Add-Check 'observer_identity.script_rejected' ($observerWrongScript.complete -eq $false -and $observerWrongScript.unconfirmed -eq $true) ''
+$wrongOuter = [pscustomobject]@{ round = $observerRound; observerScriptSha = $observerScriptSha; observerPid = 1500; outerWrapperPid = 8888; observerIdentity = $identityGood }
+$observerWrongOuter = Get-Sec215ObserverRootIdentity -LaunchRecord $wrongOuter -StartRecord $null -PriorityReadyRecord $null -RoundName $observerRound -ObserverScriptSha $observerScriptSha -OuterWrapperPid $outerWrapperPid
+Add-Check 'observer_identity.outer_pid_rejected' ($observerWrongOuter.complete -eq $false -and $observerWrongOuter.unconfirmed -eq $true) ''
+$wrongIdentityPid = [pscustomobject]@{ pid = 1502; processStartTimeUtc = $t1; executablePath = $pwshPath }
+$wrongPidRecord = [pscustomobject]@{ round = $observerRound; observerScriptSha = $observerScriptSha; observerPid = 1500; outerWrapperPid = $outerWrapperPid; observerIdentity = $wrongIdentityPid }
+$observerWrongPid = Get-Sec215ObserverRootIdentity -LaunchRecord $wrongPidRecord -StartRecord $null -PriorityReadyRecord $null -RoundName $observerRound -ObserverScriptSha $observerScriptSha -OuterWrapperPid $outerWrapperPid
+Add-Check 'observer_identity.identity_pid_rejected' ($observerWrongPid.complete -eq $false -and $observerWrongPid.unconfirmed -eq $true) ''
+
+# 16. Late but unregistered descendants are diagnostic residuals with no termination authority.
+$rowsLatePresent = @(
+    (New-Row 1600 0 'pwsh.exe' $t1 $pwshPath 'pwsh -File inner-observer.ps1'),
+    (New-Row 1601 1600 'pwsh.exe' $t2 $pwshPath 'pwsh -File unrelated-child.ps1')
+)
+$rootsLatePresent = @{ 1600 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$rlp = Get-Sec215ProcessOwnership -Rows $rowsLatePresent -KnownRoots $rootsLatePresent -HarnessPid 100 -RoundPath $round -BasePath $base
+$lateChildPresent = @($rlp.owned | Where-Object { [int]$_.pid -eq 1601 })[0]
+Add-Check 'late_descendant.parent_present.not_terminable' ($null -ne $lateChildPresent -and $lateChildPresent.terminable -eq $false -and $lateChildPresent.authorizedRoot -eq $false -and @($rlp.authorizedRootPids) -notcontains 1601) ('owned=' + (@($rlp.owned | ForEach-Object { $_.pid }) -join ',') + ' authorized=' + (@($rlp.authorizedRootPids) -join ','))
+$rowsLateAbsent = @((New-Row 1701 1700 'pwsh.exe' $t2 $pwshPath 'pwsh -File unrelated-child.ps1'))
+$rootsLateAbsent = @{ 1700 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
+$rla = Get-Sec215ProcessOwnership -Rows $rowsLateAbsent -KnownRoots $rootsLateAbsent -HarnessPid 100 -RoundPath $round -BasePath $base
+$lateChildAbsent = @($rla.owned | Where-Object { [int]$_.pid -eq 1701 })[0]
+Add-Check 'late_descendant.parent_absent.not_terminable' ($null -ne $lateChildAbsent -and $lateChildAbsent.terminable -eq $false -and $lateChildAbsent.authorizedRoot -eq $false -and @($rla.authorizedRootPids).Count -eq 0) ('owned=' + (@($rla.owned | ForEach-Object { $_.pid }) -join ',') + ' authorized=' + (@($rla.authorizedRootPids) -join ','))
 
 # 16. Root details carry source/state for PRE provenance.
 $rootDetailVerified = @($r.roots | Where-Object { [int]$_.pid -eq 102 })[0]
