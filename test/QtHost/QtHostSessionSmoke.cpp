@@ -8,6 +8,8 @@
 #include "Render/Contracts/SharedUploadContext.h"
 #include "App/AppState.h"
 #include "App/AppStateEvents.h"
+#include "App/AppTypes.h"
+#include "App/Services/AppPorts.h"
 #include "App/Services/FeatureViewService.h"
 #include "Data/DataManager.h"
 #include "Interaction/AbstractViewContext.h"
@@ -59,6 +61,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -2170,16 +2173,55 @@ bool BuildSceneCameraTest()
         return found != endpoints.end() && found->renderer
             ? found->renderer->GetActiveCamera() : nullptr;
     };
+    // 稳定基线还必须等到两个 View 的呈现事务真正结束：预览产品同样会给
+    // mapper 输入，但随后的完整产品会触发 clip 重算；若在预览阶段固定基线，
+    // 首帧/重绑后的自动 clip 更新会把“对端未变”误判成漂移。
+    const auto getAppViewState = [&views](const HostViewTarget& viewTarget) {
+        const auto directory = views.GetViewDirectory().lock();
+        if (!directory) return std::optional<AppViewState>{};
+        const auto route = directory->GetViewRoute(viewTarget);
+        const auto port = route ? route->view.lock() : nullptr;
+        if (!port) return std::optional<AppViewState>{};
+        return std::optional<AppViewState>{ port->GetViewState() };
+    };
+    std::optional<HostCameraState> settledMainCamera;
+    std::optional<HostCameraState> settledPeerCamera;
+    std::uint64_t settledMainRevision = 0;
+    std::uint64_t settledPeerRevision = 0;
     const auto getCamerasSettled = [&]() {
         const auto mainState = views.GetSceneViewState(target);
         const auto peerState = views.GetSceneViewState(peerTarget);
+        if (!mainState || !mainState->camera
+            || !peerState || !peerState->camera) return false;
         auto* mainCamera = getLiveEndpointCamera("scene-camera");
         auto* peerCamera = getLiveEndpointCamera("scene-camera-peer");
-        return mainState && mainState->camera
-            && peerState && peerState->camera
-            && mainCamera && peerCamera
-            && getCameraEqual(*mainState->camera, getLiveCameraState(mainCamera))
-            && getCameraEqual(*peerState->camera, getLiveCameraState(peerCamera));
+        if (!mainCamera || !peerCamera
+            || !getCameraEqual(*mainState->camera, getLiveCameraState(mainCamera))
+            || !getCameraEqual(*peerState->camera, getLiveCameraState(peerCamera))) {
+            return false;
+        }
+        const auto mainApp = getAppViewState(target);
+        const auto peerApp = getAppViewState(peerTarget);
+        if (!mainApp || !peerApp
+            || mainApp->isPresentationPending || mainApp->hasPresentationFailed
+            || peerApp->isPresentationPending || peerApp->hasPresentationFailed) {
+            return false;
+        }
+        // 已提交快照必须对应最近一次接纳的 App 修订，避免上游仍在推进时取基线。
+        if (mainState->presentationRevision != mainApp->revision
+            || peerState->presentationRevision != peerApp->revision) {
+            return false;
+        }
+        const bool isSameAsPrevious = settledMainCamera && settledPeerCamera
+            && settledMainRevision == mainState->presentationRevision
+            && settledPeerRevision == peerState->presentationRevision
+            && getCameraEqual(*settledMainCamera, *mainState->camera)
+            && getCameraEqual(*settledPeerCamera, *peerState->camera);
+        settledMainCamera = *mainState->camera;
+        settledPeerCamera = *peerState->camera;
+        settledMainRevision = mainState->presentationRevision;
+        settledPeerRevision = peerState->presentationRevision;
+        return isSameAsPrevious;
     };
     int settledFrames = 0;
     const auto settleDeadline = std::chrono::steady_clock::now()
@@ -2193,6 +2235,8 @@ bool BuildSceneCameraTest()
         // Deferred/Unchanged 没有重建 stage，同一快照不能算作“连续稳定”。
         if (committedEpoch == epochBefore) {
             settledFrames = 0;
+            settledMainCamera.reset();
+            settledPeerCamera.reset();
             continue;
         }
         settledFrames = getCamerasSettled() ? settledFrames + 1 : 0;
