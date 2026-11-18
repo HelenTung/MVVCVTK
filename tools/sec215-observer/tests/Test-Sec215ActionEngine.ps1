@@ -75,15 +75,16 @@ try {
     $decoyPid = if ($decoyReady) { [int]$decoyReady.pid } else { 0 }
     Add-Check 'decoy_window_ready' ($decoyPid -gt 0) $(if ($decoyReady) { 'pid=' + $decoyPid } else { 'no ready file' })
 
-    $blockedTitle = 'SEC215-NoActivate-' + [guid]::NewGuid().ToString('N')
+    $blockedTitle = 'SEC215-ChildRefusal-' + [guid]::NewGuid().ToString('N')
     $blockedReadyPath = Join-Path $EvidenceDir 'blocked-ready.json'
     $blockedStopPath = Join-Path $EvidenceDir 'blocked-stop.json'
-    $blockedProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $helper, '-ReadyPath', $blockedReadyPath, '-StopPath', $blockedStopPath, '-Title', $blockedTitle, '-NoActivate') -PassThru -WindowStyle Normal -RedirectStandardOutput (Join-Path $EvidenceDir 'blocked.stdout.log') -RedirectStandardError (Join-Path $EvidenceDir 'blocked.stderr.log')
+    $blockedProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $helper, '-ReadyPath', $blockedReadyPath, '-StopPath', $blockedStopPath, '-Title', $blockedTitle, '-ChildWindow') -PassThru -WindowStyle Normal -RedirectStandardOutput (Join-Path $EvidenceDir 'blocked.stdout.log') -RedirectStandardError (Join-Path $EvidenceDir 'blocked.stderr.log')
     $blockedDeadline = (Get-Date).AddSeconds(20)
     while (-not (Test-Path -LiteralPath $blockedReadyPath) -and (Get-Date) -lt $blockedDeadline -and -not $blockedProcess.HasExited) { Start-Sleep -Milliseconds 100 }
     $blockedReady = Read-Json $blockedReadyPath
     $blockedPid = if ($blockedReady) { [int]$blockedReady.pid } else { 0 }
-    Add-Check 'noactivate_window_ready' ($blockedPid -gt 0) $(if ($blockedReady) { 'pid=' + $blockedPid } else { 'no ready file' })
+    Add-Check 'child_window_ready' ($blockedPid -gt 0 -and $null -ne $blockedReady -and $blockedReady.childWindow -eq $true) $(if ($blockedReady) { 'pid=' + $blockedPid + ' parent=' + $blockedReady.parentHwnd } else { 'no ready file' })
+    Add-Check 'child_window_refused_activation' ($null -ne $blockedReady -and $blockedReady.activationAttempted -eq $true -and $blockedReady.activationRefused -eq $true -and [int64]$blockedReady.foregroundAfterAttempt -ne [int64]$blockedReady.hwnd) $(if ($blockedReady) { 'setResult=' + $blockedReady.setForegroundWindowResult + ' foreground=' + $blockedReady.foregroundAfterAttempt + ' target=' + $blockedReady.hwnd } else { 'no ready file' })
 
     $guardOut = Join-Path $EvidenceDir 'guard-negative.json'
     $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut)
@@ -96,17 +97,17 @@ try {
     $hasKeys = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.keys*' }).Count -gt 0
     $hasText = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.text*' }).Count -gt 0
     $hasClick = @($failedGuardEvidence | Where-Object { [string]$_.stage -like 'negative.click*' }).Count -gt 0
-    $guardZeroSend = ($guardResults.Count -gt 0 -and @($guardResults | Where-Object { [int]$_.sendDelta -ne 0 -or [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
+    $guardZeroSend = ($guardResults.Count -gt 0 -and @($guardResults | Where-Object { [int]$_.sendAttemptDelta -ne 0 -or [int]$_.sendSuccessDelta -ne 0 -or [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
     $allGuardThrew = ($guardResults.Count -eq 7 -and @($guardResults | Where-Object { $_.threw -ne $true }).Count -eq 0)
     Add-Check 'input_guard_negative' ($guardProcess.ExitCode -eq 0 -and $null -ne $guard -and $guard.pass -eq $true -and $allGuardThrew -and $guardZeroSend -and $hasKeys -and $hasText -and $hasClick) $(if ($guard) { 'cases=' + $guardResults.Count + ' zeroSend=' + $guardZeroSend + ' keys=' + $hasKeys + ' text=' + $hasText + ' click=' + $hasClick } else { 'no result' })
 
     if ($blockedPid -gt 0) {
         $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle
-        $blockedActivateOk = ($blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
-        Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' send=' + [string]$blockedActivate.result.sendCount + ' error=' + [string]$blockedActivate.result.error } else { 'no result' })
+        $blockedActivateOk = ($blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendAttemptCount -eq 0 -and [int]$blockedActivate.result.sendSuccessCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
+        Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' attempts=' + [string]$blockedActivate.result.sendAttemptCount + ' successes=' + [string]$blockedActivate.result.sendSuccessCount + ' error=' + [string]$blockedActivate.result.error } else { 'no result' })
         $blockedOrdinary = Invoke-EngineAction 'I0002_OPEN_IMPORT' -TargetPid $blockedPid -TargetTitle $blockedTitle
-        $blockedOrdinaryOk = ($blockedOrdinary.exitCode -eq 2 -and $null -ne $blockedOrdinary.result -and $blockedOrdinary.result.success -eq $false -and $blockedOrdinary.result.stopRequired -eq $true -and $blockedOrdinary.result.inputSent -eq $false -and [int]$blockedOrdinary.result.sendCount -eq 0 -and [string]$blockedOrdinary.result.error -match 'focus failed before action')
-        Add-Check 'action_denied_fails_closed' $blockedOrdinaryOk $(if ($blockedOrdinary.result) { 'exit=' + $blockedOrdinary.exitCode + ' send=' + [string]$blockedOrdinary.result.sendCount + ' error=' + [string]$blockedOrdinary.result.error } else { 'no result' })
+        $blockedOrdinaryOk = ($blockedOrdinary.exitCode -eq 2 -and $null -ne $blockedOrdinary.result -and $blockedOrdinary.result.success -eq $false -and $blockedOrdinary.result.stopRequired -eq $true -and $blockedOrdinary.result.inputSent -eq $false -and [int]$blockedOrdinary.result.sendAttemptCount -eq 0 -and [int]$blockedOrdinary.result.sendSuccessCount -eq 0 -and [string]$blockedOrdinary.result.error -match 'focus failed before action')
+        Add-Check 'action_denied_fails_closed' $blockedOrdinaryOk $(if ($blockedOrdinary.result) { 'exit=' + $blockedOrdinary.exitCode + ' attempts=' + [string]$blockedOrdinary.result.sendAttemptCount + ' successes=' + [string]$blockedOrdinary.result.sendSuccessCount + ' error=' + [string]$blockedOrdinary.result.error } else { 'no result' })
         $focusEvidence = if ($blockedOrdinary.result) { @($blockedOrdinary.result.focusEvidence) } else { @() }
         Add-Check 'focus_attempts_recorded' (@($focusEvidence).Count -ge 2 -and @($focusEvidence | Where-Object { $_.foreground -eq $false }).Count -ge 2) ('attempts=' + @($focusEvidence).Count)
     } else {

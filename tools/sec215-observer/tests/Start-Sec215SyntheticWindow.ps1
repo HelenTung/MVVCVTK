@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ReadyPath,
     [Parameter(Mandatory = $true)][string]$StopPath,
     [string]$Title = 'SEC215 Synthetic Window',
-    [switch]$NoActivate,
+    [switch]$ChildWindow,
     [switch]$TopMost,
     [int]$X = -2147483648,
     [int]$Y = -2147483648,
@@ -18,23 +18,18 @@ Add-Type -AssemblyName System.Drawing
 $readyDir = Split-Path -Parent $ReadyPath
 if ($readyDir -and -not (Test-Path -LiteralPath $readyDir)) { New-Item -ItemType Directory -Force -Path $readyDir | Out-Null }
 
-if ($NoActivate -and -not ('Sec215NoActivateForm' -as [type])) {
-    $winFormsAssembly = [System.Windows.Forms.Form].Assembly.Location
+if ($ChildWindow -and -not ('Sec215ActivationProbe' -as [type])) {
     Add-Type -TypeDefinition @'
-using System.Windows.Forms;
-public class Sec215NoActivateForm : Form
+using System;
+using System.Runtime.InteropServices;
+public static class Sec215ActivationProbe
 {
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            CreateParams cp = base.CreateParams;
-            cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
-            return cp;
-        }
-    }
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
 }
-'@ -Language CSharp -ReferencedAssemblies $winFormsAssembly -ErrorAction Stop
+'@ -Language CSharp -ErrorAction Stop
 }
 if ($CopyBoundsFromHwnd -ne 0 -and -not ('Sec215WindowRectQuery' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -50,6 +45,49 @@ public static class Sec215WindowRectQuery
 '@ -Language CSharp -ErrorAction Stop
 }
 
+if ($ChildWindow) {
+    # Deterministic activation-refusal fixture: a non-top-level child window cannot become
+    # the foreground window. The fixture attempts SetForegroundWindow on it and records the
+    # readback so the test can prove the refusal actually happened.
+    $parent = New-Object System.Windows.Forms.Form
+    $parent.Text = 'SEC215-ChildHost'
+    $parent.Name = 'sec215ChildHost'
+    $parent.Width = 1100
+    $parent.Height = 720
+    $parent.StartPosition = 'CenterScreen'
+    $child = New-Object System.Windows.Forms.Form
+    $child.TopLevel = $false
+    $child.Text = $Title
+    $child.Name = 'sec215ChildTarget'
+    $child.Width = 600
+    $child.Height = 400
+    $child.Location = New-Object System.Drawing.Point(20, 20)
+    $parent.Controls.Add($child)
+    $childTimer = New-Object System.Windows.Forms.Timer
+    $childTimer.Interval = 200
+    $childTimer.add_Tick({ if (Test-Path -LiteralPath $StopPath) { $childTimer.Stop(); $parent.Close() } })
+    $parent.add_Shown({
+        $child.Visible = $true
+        $childHandle = [int64]$child.Handle
+        $setResult = [bool][Sec215ActivationProbe]::SetForegroundWindow([IntPtr]$childHandle)
+        $foreground = [int64][Sec215ActivationProbe]::GetForegroundWindow()
+        $ready = [ordered]@{
+            pid = $PID; hwnd = $childHandle; title = $child.Text; at = [DateTime]::UtcNow.ToString('o')
+            childWindow = $true; parentHwnd = [int64]$parent.Handle
+            activationAttempted = $true; setForegroundWindowResult = $setResult
+            foregroundAfterAttempt = $foreground; activationRefused = ($foreground -ne $childHandle)
+        }
+        [IO.File]::WriteAllText($ReadyPath, ($ready | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        $childTimer.Start()
+    })
+    $parent.add_FormClosed({
+        $exit = [ordered]@{ at = [DateTime]::UtcNow.ToString('o'); pid = $PID; childHwnd = [int64]$child.Handle; parentHwnd = [int64]$parent.Handle }
+        [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $ReadyPath) 'window-exit.json'), ($exit | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    })
+    [System.Windows.Forms.Application]::Run($parent)
+    exit 0
+}
+
 $script:handlerErrorLog = Join-Path (Split-Path -Parent $ReadyPath) 'handler-errors.log'
 function Write-HandlerError([string]$Where, $ErrorRecord) {
     try {
@@ -58,7 +96,7 @@ function Write-HandlerError([string]$Where, $ErrorRecord) {
     } catch {}
 }
 
-$form = if ($NoActivate) { New-Object Sec215NoActivateForm } else { New-Object System.Windows.Forms.Form }
+$form = New-Object System.Windows.Forms.Form
 $form.Text = $Title
 $form.Name = 'sec215Synthetic'
 $form.Width = 1100
@@ -404,7 +442,7 @@ $form.add_Shown({
     $ready = [ordered]@{ pid = $PID; hwnd = [int64]$form.Handle; title = $form.Text; at = [DateTime]::UtcNow.ToString('o') }
     [IO.File]::WriteAllText($ReadyPath, ($ready | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
     $timer.Start()
-    if (-not $NoActivate) { $form.Activate() }
+    $form.Activate()
 })
 $form.add_FormClosed({
     $exit = [ordered]@{ at = [DateTime]::UtcNow.ToString('o'); pid = $PID; hwnd = [int64]$form.Handle }

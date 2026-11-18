@@ -26,54 +26,97 @@ $pointY = [int]($buttonRect.Y + ($buttonRect.Height / 2))
 Reset-Sec215ActionInputEvidence
 $results = New-Object System.Collections.Generic.List[object]
 
-function Invoke-Negative([string]$Name, [scriptblock]$Call) {
-    $sendBefore = Get-Sec215ActionSendCount
+function Get-GuardSummary([string]$StagePrefix) {
+    $records = @($script:Sec215ActionInputEvidence | Where-Object { [string]$_.stage -like ($StagePrefix + '*') -and $_.ok -eq $false })
+    if ($records.Count -eq 0) { return $null }
+    $record = $records[$records.Count - 1]
+    $hit = $record.hitTest
+    return [ordered]@{
+        stage = [string]$record.stage
+        mode = [string]$record.mode
+        foregroundHwnd = [int64]$record.foregroundHwnd
+        foregroundPid = [int]$record.foregroundPid
+        expectedWindowHwnd = [int64]$record.expectedWindowHwnd
+        expectedWindowPid = [int]$record.expectedWindowPid
+        expectedProcessId = [int]$record.expectedProcessId
+        focusedAutomationId = [string]$record.focusedAutomationId
+        hitRootHwnd = if ($null -ne $hit) { [int64]$hit.rootHwnd } else { $null }
+        hitPid = if ($null -ne $hit) { [int]$hit.processId } else { $null }
+        reasons = @($record.reasons)
+    }
+}
+
+function Invoke-Negative([string]$Name, [string]$StagePrefix, [scriptblock]$Call, $Preemptor = $null) {
+    $attemptBefore = Get-Sec215ActionSendAttemptCount
+    $successBefore = Get-Sec215ActionSendSuccessCount
     $threw = $false
     $message = $null
     try { & $Call } catch { $threw = $true; $message = $_.Exception.Message }
     $results.Add([ordered]@{
         name = $Name
+        stagePrefix = $StagePrefix
         threw = $threw
         message = $message
-        sendDelta = (Get-Sec215ActionSendCount - $sendBefore)
+        sendAttemptDelta = (Get-Sec215ActionSendAttemptCount - $attemptBefore)
+        sendSuccessDelta = (Get-Sec215ActionSendSuccessCount - $successBefore)
         unreleasedKeyCount = Get-Sec215ActionUnreleasedKeyCount
         unreleasedMouseCount = Get-Sec215ActionUnreleasedMouseCount
+        guard = Get-GuardSummary $StagePrefix
+        preemptor = $Preemptor
     })
 }
 
-Invoke-Negative 'keys' { $null = Send-Sec215ActionKeySequence 'Tab' -Window $window -ExpectedFocusAutomationId '__not_the_focused_element__' -Stage 'negative.keys' }
-Invoke-Negative 'text' { $null = Send-Sec215ActionText 'x' -Window $window -ExpectedFocusAutomationId '__not_the_focused_element__' -Stage 'negative.text' }
-Invoke-Negative 'click' { $null = Click-Sec215ActionElement $button 'left' -Window $window -ExpectedProcessId 999999 -Stage 'negative.click' }
-Invoke-Negative 'click-point' { $null = Click-Sec215ActionPoint -X $pointX -Y $pointY -Window $window -ExpectedProcessId 999999 -Stage 'negative.click-point' }
+Invoke-Negative 'keys' 'negative.keys' { $null = Send-Sec215ActionKeySequence 'Tab' -Window $window -ExpectedFocusAutomationId '__not_the_focused_element__' -Stage 'negative.keys' }
+Invoke-Negative 'text' 'negative.text' { $null = Send-Sec215ActionText 'x' -Window $window -ExpectedFocusAutomationId '__not_the_focused_element__' -Stage 'negative.text' }
+Invoke-Negative 'click' 'negative.click' { $null = Click-Sec215ActionElement $button 'left' -Window $window -ExpectedProcessId 999999 -Stage 'negative.click' }
+Invoke-Negative 'click-point' 'negative.click-point' { $null = Click-Sec215ActionPoint -X $pointX -Y $pointY -Window $window -ExpectedProcessId 999999 -Stage 'negative.click-point' }
 if ($null -ne $decoy) {
-    Invoke-Negative 'keys-preempted' {
+    Invoke-Negative 'keys-preempted' 'negative.keys-preempted' {
         if (-not (Focus-Sec215ActionWindow $decoy)) { throw 'decoy focus failed' }
         $null = Send-Sec215ActionKeySequence 'Tab' -Window $window -ExpectedProcessId ([int]$window.Current.ProcessId) -Stage 'negative.keys-preempted'
-    }
-    Invoke-Negative 'text-preempted' {
+    } (Get-Sec215ActionForegroundInfo)
+    Invoke-Negative 'text-preempted' 'negative.text-preempted' {
         if (-not (Focus-Sec215ActionWindow $decoy)) { throw 'decoy focus failed' }
         $null = Send-Sec215ActionText 'x' -Window $window -ExpectedProcessId ([int]$window.Current.ProcessId) -Stage 'negative.text-preempted'
-    }
-    Invoke-Negative 'click-occluded' {
+    } (Get-Sec215ActionForegroundInfo)
+    Invoke-Negative 'click-occluded' 'negative.click-occluded' {
         $null = Click-Sec215ActionElement $button 'left' -Window $window -ExpectedProcessId ([int]$window.Current.ProcessId) -Stage 'negative.click-occluded'
-    }
+    } (Get-Sec215ActionForegroundInfo)
 }
 
 $evidence = @(Get-Sec215ActionInputEvidence)
 $failedEvidence = @($evidence | Where-Object { $_.ok -eq $false })
 $allThrew = (@($results | Where-Object { $_.threw -ne $true }).Count -eq 0)
-$allZeroSend = (@($results | Where-Object { [int]$_.sendDelta -ne 0 }).Count -eq 0)
+$allZeroSend = (@($results | Where-Object { [int]$_.sendAttemptDelta -ne 0 -or [int]$_.sendSuccessDelta -ne 0 }).Count -eq 0)
 $allReleased = (@($results | Where-Object { [int]$_.unreleasedKeyCount -ne 0 -or [int]$_.unreleasedMouseCount -ne 0 }).Count -eq 0)
 $stageChecks = [ordered]@{}
 foreach ($stage in @('negative.keys', 'negative.text', 'negative.click', 'negative.click-point', 'negative.keys-preempted', 'negative.text-preempted', 'negative.click-occluded')) {
     $stageChecks[$stage] = (@($failedEvidence | Where-Object { [string]$_.stage -like ($stage + '*') }).Count -gt 0)
 }
+$attribution = [ordered]@{}
+$attribution['keys-preempted'] = $false
+$attribution['text-preempted'] = $false
+$attribution['click-occluded'] = $false
+if ($null -ne $decoy) {
+    foreach ($name in @('keys-preempted', 'text-preempted')) {
+        $entry = @($results | Where-Object { $_.name -eq $name })[0]
+        $attribution[$name] = ($null -ne $entry -and $null -ne $entry.guard -and $null -ne $entry.preemptor -and
+            [int]$entry.preemptor.processId -eq $DecoyPid -and [int]$entry.guard.foregroundPid -eq $DecoyPid -and
+            [int]$entry.guard.foregroundPid -ne [int]$entry.guard.expectedWindowPid)
+    }
+    $occluded = @($results | Where-Object { $_.name -eq 'click-occluded' })[0]
+    $attribution['click-occluded'] = ($null -ne $occluded -and $null -ne $occluded.guard -and
+        [int64]$occluded.guard.foregroundHwnd -eq [int64]$occluded.guard.expectedWindowHwnd -and
+        $null -ne $occluded.guard.hitRootHwnd -and [int64]$occluded.guard.hitRootHwnd -ne [int64]$occluded.guard.expectedWindowHwnd)
+}
 $requiredStages = @('negative.keys', 'negative.text', 'negative.click', 'negative.click-point')
 if ($null -ne $decoy) { $requiredStages += @('negative.keys-preempted', 'negative.text-preempted', 'negative.click-occluded') }
 $allStages = $true
 foreach ($stage in $requiredStages) { if (-not $stageChecks[$stage]) { $allStages = $false } }
+$allAttribution = $true
+if ($null -ne $decoy) { foreach ($name in @('keys-preempted', 'text-preempted', 'click-occluded')) { if (-not $attribution[$name]) { $allAttribution = $false } } }
 $expectedCases = 4 + $(if ($null -ne $decoy) { 3 } else { 0 })
-$pass = ($results.Count -eq $expectedCases -and $allThrew -and $allZeroSend -and $allReleased -and $allStages)
+$pass = ($results.Count -eq $expectedCases -and $allThrew -and $allZeroSend -and $allReleased -and $allStages -and $allAttribution)
 $result = [ordered]@{
     schemaVersion = 1
     at = Get-Sec215UtcNow
@@ -81,6 +124,7 @@ $result = [ordered]@{
     expectedCases = $expectedCases
     results = @($results.ToArray())
     stageChecks = $stageChecks
+    attributionChecks = $attribution
     evidence = $evidence
 }
 Write-Sec215AtomicJson -Path $OutPath -Value $result
