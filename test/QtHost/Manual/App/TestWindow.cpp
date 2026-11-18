@@ -1,6 +1,5 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
-#include "../../../../MVVCVTK/src/Render/Support/Primary3dDecompProbe.h"
 #include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
 #if defined(MANUAL_ROTATION)
@@ -5234,26 +5233,6 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
         return;
     }
     m_openRawPendingAttempts=0;
-    if(qEnvironmentVariable("MVVCVTK_PRIMARY3D_DECOMP")==QStringLiteral("1")
-        && m_decompImportTarget<=0){
-        m_decompImportTarget=qEnvironmentVariableIntValue("MVVCVTK_PRIMARY3D_DECOMP_IMPORTS");
-        m_decompImportIndex=0;
-    }
-    if(m_decompImportTarget>0){
-        ++m_decompImportIndex;
-        Primary3dDecomp::SetRuntimeId(reinterpret_cast<quintptr>(m_activeRuntime));
-        m_decompRefreshed=false;
-        m_decompActivationConfirmed=false;
-        m_decompFrameSeen=false;
-        m_decompAcceptedRevision.clear();
-        m_decompAcceptedGeneration=0;
-        m_decompActiveBinding=0;
-        m_decompFrameCountAtArm=0;
-        m_decompImportDeadlineMs=QDateTime::currentMSecsSinceEpoch()+60000;
-        std::cout<<"[PRIMARY3DIMPORT] start index="<<m_decompImportIndex
-                 <<" target="<<m_decompImportTarget
-                 <<" runtime="<<m_runtimeKeys.value(m_activeRuntime).toStdString()<<std::endl;
-    }
     const QJsonArray identity{1,0,0,0,1,0,0,0,1};
     const auto array3=[&](const QJsonArray& values,const QJsonArray& fallback) {
         return values.size()==3 ? values : fallback;
@@ -5289,11 +5268,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
         previous->deleteLater();
     }
     auto* timer=new QTimer(this);timer->setObjectName("rawLoadPoll");timer->setInterval(100);
-    connect(timer,&QTimer::timeout,this,[this,panel,timer,path,dimensions,spacing,origin,direction,valueType]{
-        if(m_decompImportTarget>0 && QDateTime::currentMSecsSinceEpoch()>m_decompImportDeadlineMs){
-            std::cout<<"[PRIMARY3DIMPORT] fail index="<<m_decompImportIndex<<" reason=timeout"<<std::endl;
-            timer->stop();timer->deleteLater();return;
-        }
+    connect(timer,&QTimer::timeout,this,[this,panel,timer]{
         // 切换活动运行时后本次意图不再适用，停止旧轮询，避免把别源状态当成本次证据。
         if(!m_dataEvidence.isValid || !m_dataEvidence.runtime || m_dataEvidence.runtime!=m_activeRuntime){
             timer->stop();timer->deleteLater();return;
@@ -5329,93 +5304,11 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
                 timer->stop();timer->deleteLater();return;
             }
             m_dataEvidence.activationOperationId=panel->SendAction("ActivateAccepted",{});
-            m_rawActivating=true;
-            if(m_decompImportTarget>0){
-                m_decompAcceptedRevision=acceptedRevision;
-                m_decompAcceptedGeneration=acceptedRevision.section(':',-1).toULongLong();
-                Primary3dDecomp::ArmLatch(m_decompAcceptedGeneration);
-                m_decompFrameCountAtArm=Primary3dDecomp::ObservedFrameCount.load();
-                std::cout<<"[PRIMARY3DIMPORT] armed index="<<m_decompImportIndex
-                         <<" accepted="<<acceptedRevision.toStdString()
-                         <<" generation="<<m_decompAcceptedGeneration
-                         <<" runtime_id="<<reinterpret_cast<quintptr>(m_activeRuntime)<<std::endl;
-            }
-            return;
+            m_rawActivating=true;return;
         }
-        if(m_decompImportTarget>0){
-            if(m_rawActivating && !m_decompActivationConfirmed){
-                const auto activateRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.activationOperationId);
-                if(activateRecord.isEmpty() || !activateRecord.value(QStringLiteral("isTerminal")).toBool())return;
-                const auto activateAdmission=activateRecord.value(QStringLiteral("admission")).toObject();
-                if(activateRecord.value(QStringLiteral("status")).toString()!=QStringLiteral("Succeeded")
-                    || !activateAdmission.value(QStringLiteral("isAccepted")).toBool()){
-                    std::cout<<"[PRIMARY3DIMPORT] fail index="<<m_decompImportIndex<<" reason=activation_failed"<<std::endl;
-                    timer->stop();timer->deleteLater();return;
-                }
-                const auto activationTarget=activateAdmission.value(QStringLiteral("target")).toString();
-                if(activationTarget!=m_decompAcceptedRevision){
-                    std::cout<<"[PRIMARY3DIMPORT] fail index="<<m_decompImportIndex<<" reason=target_mismatch"<<std::endl;
-                    timer->stop();timer->deleteLater();return;
-                }
-                const auto activeSnapshot=session->GetStateSnapshot();
-                m_decompActiveBinding=activeSnapshot?static_cast<qulonglong>(activeSnapshot->load.activeBindingRevision):0;
-                m_decompActivationConfirmed=true;
-                const auto readyView=session->GetRenderViewState({"primary-3d"});
-                std::cout<<"[PRIMARY3DIMPORT] ready index="<<m_decompImportIndex
-                         <<" accepted="<<activationTarget.toStdString()
-                         <<" binding="<<m_decompActiveBinding
-                         <<" view_rev="<<(readyView?GetRefText(readyView->dataRevision):QString()).toStdString()
-                         <<" view_binding="<<(readyView?static_cast<qulonglong>(readyView->bindingRevision):0)
-                         <<" runtime="<<m_runtimeKeys.value(m_activeRuntime).toStdString()
-                         <<" runtime_id="<<reinterpret_cast<quintptr>(m_activeRuntime)<<std::endl;
-                std::cout<<"[PRIMARY3DIMPORT] activated index="<<m_decompImportIndex
-                         <<" target="<<activationTarget.toStdString()
-                         <<" binding="<<m_decompActiveBinding
-                         <<" runtime="<<m_runtimeKeys.value(m_activeRuntime).toStdString()
-                         <<" runtime_id="<<reinterpret_cast<quintptr>(m_activeRuntime)<<std::endl;
-            }
-            if(m_decompActivationConfirmed && !m_decompFrameSeen){
-                if(Primary3dDecomp::ObservedFrameCount.load()>m_decompFrameCountAtArm
-                    && Primary3dDecomp::LatchHit.load()==1
-                    && Primary3dDecomp::ObservedBinding.load()==m_decompActiveBinding
-                    && Primary3dDecomp::ObservedGeneration.load()==m_decompAcceptedGeneration
-                    && Primary3dDecomp::ObservedRendered.load()==1
-                    && Primary3dDecomp::ObservedPolyCount.load()>0){
-                    m_decompFrameSeen=true;
-                    std::cout<<"[PRIMARY3DIMPORT] frame index="<<m_decompImportIndex
-                             <<" binding="<<m_decompActiveBinding
-                             <<" generation="<<Primary3dDecomp::ObservedGeneration.load()<<std::endl;
-                    timer->stop();timer->deleteLater();
-                    if(m_decompImportIndex>=m_decompImportTarget){
-                        std::cout<<"[PRIMARY3DIMPORT] done index="<<m_decompImportIndex<<std::endl;
-                    } else if(!m_decompImportScheduled){
-                        m_decompImportScheduled=true;
-                        m_decompQueuedRuntime=m_activeRuntime;
-                        m_decompQueuedIndex=m_decompImportIndex+1;
-                        QTimer::singleShot(0,this,[this,path,dimensions,spacing,origin,direction,valueType]{
-                            m_decompImportScheduled=false;
-                            if(m_isClosing || m_activeRuntime!=m_decompQueuedRuntime
-                                || m_decompImportIndex+1!=m_decompQueuedIndex){
-                                std::cout<<"[PRIMARY3DIMPORT] fail index="<<m_decompQueuedIndex
-                                         <<" reason=queued_guard"<<std::endl;
-                                return;
-                            }
-                            OpenRaw(path,dimensions,spacing,origin,direction,valueType);
-                        });
-                    }
-                }
-                return;
-            }
-        }
-        if(session->GetImageDescriptor().has_value()){
-            if(m_decompImportTarget>0){
-                if(!m_decompRefreshed){if(auto* active=ActivePage())active->Refresh();m_decompRefreshed=true;}
-                return;
-            }
-            timer->stop();timer->deleteLater();
+        if(session->GetImageDescriptor().has_value()){timer->stop();timer->deleteLater();
             // 数据激活后刷新当前原型页：切片分母、导入几何与灰度范围都绑定 descriptor。
-            if(auto* active=ActivePage())active->Refresh();
-        }
+            if(auto* active=ActivePage())active->Refresh();}
     });
     timer->start();
 }
