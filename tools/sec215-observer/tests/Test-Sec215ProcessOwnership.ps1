@@ -2,8 +2,8 @@ param(
     [string]$EvidenceDir = 'E:\feature-qt\tmp\sec215-process-ownership-20261118'
 )
 $ErrorActionPreference = 'Stop'
-# Offline, in-memory regression for the chain process-ownership rules. It creates no real
-# process and terminates no real process; all rows are synthetic CIM-shaped objects.
+# Offline, in-memory regression for the chain process-ownership and handle-identity rules.
+# It creates no real process and terminates no real process; all rows/handles are synthetic.
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'Sec215.Common.ps1')
 . (Join-Path $PSScriptRoot 'Sec215.ProcessOwnership.ps1')
@@ -24,6 +24,10 @@ function New-Row([int]$ProcessId, [int]$ParentPid, [string]$Name, $Created, [str
 }
 $t1 = '2026-11-18T08:00:00.0000000Z'
 $t2 = '2026-11-18T08:00:01.0000000Z'
+$tOld = '2026-11-18T07:59:00.0000000Z'
+$nativeTicks = '2026-11-18T11:19:58.3851765Z'
+$cimTicks = '2026-11-18T11:19:58.3851760Z'
+$laterTicks = '2026-11-18T11:19:58.3851770Z'
 $base = 'E:\feature-qt\tmp\sec215-chain-base'
 $round = 'E:\feature-qt\tmp\sec215-chain-base\noinput-test'
 $pwshPath = 'C:\Program Files\PowerShell\7\pwsh.exe'
@@ -40,7 +44,7 @@ Add-Check 'three_rows.owned_only_registered' ((@($r.owned | ForEach-Object { [in
 Add-Check 'three_rows.reader_unowned' ((@($r.unowned | ForEach-Object { [int]$_.pid }) -join ',') -eq '101') ('unowned=' + (@($r.unowned | ForEach-Object { $_.pid }) -join ','))
 Add-Check 'three_rows.harness_excluded' (-not (@($r.owned | ForEach-Object { [int]$_.pid }) -contains 100) -and -not (@($r.unowned | ForEach-Object { [int]$_.pid }) -contains 100)) ''
 
-# 2. Harness ancestor chain is excluded from owned and unowned sets.
+# 2. Harness ancestor chain is excluded; a registered root below the harness is still seeded.
 $rowsAncestor = @(
     (New-Row 9 0 'pwsh.exe' $t1 $pwshPath ('pwsh -File Test-Sec215NoInputChain.ps1 -EvidenceDir ' + $base)),
     (New-Row 100 9 'pwsh.exe' $t1 $pwshPath ('pwsh -File Test-Sec215NoInputChain.ps1 -EvidenceDir ' + $base)),
@@ -78,7 +82,7 @@ $rootsImage = @{ 500 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1)
 $ri = Get-Sec215ProcessOwnership -Rows $rowsImage -KnownRoots $rootsImage -HarnessPid 100 -RoundPath $round -BasePath $base
 Add-Check 'image_mismatch.failure' (@($ri.failures).Count -eq 1 -and @($ri.owned).Count -eq 0) ('failures=' + @($ri.failures).Count)
 
-# 6. A registered root that already exited still authorizes its deterministic orphan descendant.
+# 6. A complete registered root that already exited authorizes a deterministic descendant created later.
 $rowsOrphan = @((New-Row 601 600 'pwsh.exe' $t1 $pwshPath ('pwsh -File event-worker.ps1 -RoundPath ' + $round)))
 $rootsOrphan = @{ 600 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' } }
 $ro = Get-Sec215ProcessOwnership -Rows $rowsOrphan -KnownRoots $rootsOrphan -HarnessPid 100 -RoundPath $round -BasePath $base
@@ -114,6 +118,73 @@ $rz = Get-Sec215ProcessOwnership -Rows $rowsNames -KnownRoots $rootsNames -Harne
 $pwshOwned = @($rz.owned | Where-Object { [int]$_.pid -eq 900 })[0]
 $conhostOwned = @($rz.owned | Where-Object { [int]$_.pid -eq 901 })[0]
 Add-Check 'terminable.flags' ($null -ne $pwshOwned -and $pwshOwned.terminable -eq $true -and $null -ne $conhostOwned -and $conhostOwned.terminable -eq $false) ''
+
+# 10. Handle identity: post-verification PID swap, empty expected image, microsecond precision.
+$swap = Test-Sec215HandleIdentity -ExpectedTicks (ConvertTo-Sec215UtcTicks $t1) -ExpectedPath $pwshPath -ObservedTicks (ConvertTo-Sec215UtcTicks $t2) -ObservedPath $pwshPath
+Add-Check 'handle_identity.pid_swap' ($swap.matches -eq $false -and @($swap.reasons) -contains 'creation-mismatch') ('reasons=' + (@($swap.reasons) -join ','))
+$emptyImage = Test-Sec215HandleIdentity -ExpectedTicks (ConvertTo-Sec215UtcTicks $t1) -ExpectedPath '' -ObservedTicks (ConvertTo-Sec215UtcTicks $t1) -ObservedPath $pwshPath
+Add-Check 'handle_identity.expected_image_empty' ($emptyImage.matches -eq $false -and @($emptyImage.reasons) -contains 'expected-image-missing') ('reasons=' + (@($emptyImage.reasons) -join ','))
+$precision = Test-Sec215HandleIdentity -ExpectedTicks $nativeTicks -ExpectedPath $pwshPath -ObservedTicks $cimTicks -ObservedPath $pwshPath
+Add-Check 'handle_identity.micro_precision' ($precision.matches -eq $true -and [int64]$precision.expectedTicks -eq [int64]$precision.observedTicks) ('expected=' + [string]$precision.expectedTicks + ' observed=' + [string]$precision.observedTicks)
+$precisionMismatch = Test-Sec215HandleIdentity -ExpectedTicks $nativeTicks -ExpectedPath $pwshPath -ObservedTicks $laterTicks -ObservedPath $pwshPath
+Add-Check 'handle_identity.micro_precision_rejects_next_generation' ($precisionMismatch.matches -eq $false -and @($precisionMismatch.reasons) -contains 'creation-mismatch') ''
+
+# 11. Absent roots with incomplete identity are diagnostics/failures and cannot authorize descendants.
+$rowsAbsentIncomplete = @((New-Row 1001 1000 'pwsh.exe' $t1 $pwshPath 'pwsh -File event-worker.ps1'))
+$rootsAbsentIncomplete = @{ 1000 = [ordered]@{ createdTicks = $null; executablePath = ''; source = 'session-json' } }
+$rai = Get-Sec215ProcessOwnership -Rows $rowsAbsentIncomplete -KnownRoots $rootsAbsentIncomplete -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'absent_root_incomplete.failure' (@($rai.failures).Count -eq 1 -and @($rai.owned).Count -eq 0) ('failures=' + @($rai.failures).Count + ' owned=' + @($rai.owned).Count)
+
+# 12. A child created before its parent instance is not owned (present and absent parent cases).
+$rowsEarlyPresent = @(
+    (New-Row 1100 0 'pwsh.exe' $t2 $pwshPath 'pwsh -File inner-observer.ps1'),
+    (New-Row 1101 1100 'pwsh.exe' $tOld $pwshPath 'pwsh -File unrelated.ps1')
+)
+$rootsEarlyPresent = @{ 1100 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t2); executablePath = $pwshPath; source = 'round-registered' } }
+$rep = Get-Sec215ProcessOwnership -Rows $rowsEarlyPresent -KnownRoots $rootsEarlyPresent -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'orphan_before_present_parent.not_owned' (@($rep.owned).Count -eq 1 -and [int]$rep.owned[0].pid -eq 1100) ('owned=' + (@($rep.owned | ForEach-Object { $_.pid }) -join ','))
+$rowsEarlyAbsent = @((New-Row 1201 1200 'pwsh.exe' $tOld $pwshPath 'pwsh -File unrelated.ps1'))
+$rootsEarlyAbsent = @{ 1200 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t2); executablePath = $pwshPath; source = 'round-registered' } }
+$rea = Get-Sec215ProcessOwnership -Rows $rowsEarlyAbsent -KnownRoots $rootsEarlyAbsent -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'orphan_before_absent_parent.not_owned' (@($rea.owned).Count -eq 0) ('owned=' + @($rea.owned).Count)
+
+# 13. A rejected registered root cannot be re-included through an owned parent, nor can its children.
+$rowsRejected = @(
+    (New-Row 1300 0 'pwsh.exe' $t1 $pwshPath 'pwsh -File inner-observer.ps1'),
+    (New-Row 1301 1300 'pwsh.exe' $t1 'C:\Windows\System32\cmd.exe' 'pwsh -File wrong-image.ps1'),
+    (New-Row 1302 1301 'pwsh.exe' $t1 $pwshPath 'pwsh -File event-worker.ps1')
+)
+$rootsRejected = @{
+    1300 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'round-registered' }
+    1301 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'worker-identity' }
+}
+$rrj = Get-Sec215ProcessOwnership -Rows $rowsRejected -KnownRoots $rootsRejected -HarnessPid 100 -RoundPath $round -BasePath $base
+Add-Check 'rejected_root.not_reincluded' (@($rrj.owned).Count -eq 1 -and [int]$rrj.owned[0].pid -eq 1300 -and @($rrj.failures | Where-Object { [int]$_.pid -eq 1301 }).Count -eq 1) ('owned=' + (@($rrj.owned | ForEach-Object { $_.pid }) -join ',') + ' failures=' + @($rrj.failures).Count)
+
+# 14. Excluded parents block non-root descendants; a registered root under the harness is still seeded.
+$rowsExcluded = @(
+    (New-Row 1400 0 'pwsh.exe' $t1 $pwshPath ('pwsh -File Test-Sec215NoInputChain.ps1 -EvidenceDir ' + $base)),
+    (New-Row 1401 1400 'pwsh.exe' $t1 $pwshPath 'pwsh -File outer-host.ps1'),
+    (New-Row 1402 1400 'pwsh.exe' $t1 $pwshPath 'pwsh -File unrelated-child.ps1')
+)
+$rootsExcluded = @{ 1401 = [ordered]@{ createdTicks = (ConvertTo-Sec215UtcTicks $t1); executablePath = $pwshPath; source = 'outer-handle' } }
+$rex = Get-Sec215ProcessOwnership -Rows $rowsExcluded -KnownRoots $rootsExcluded -HarnessPid 1400 -RoundPath $round -BasePath $base
+Add-Check 'excluded_blocks_descendants' (@($rex.owned).Count -eq 1 -and [int]$rex.owned[0].pid -eq 1401) ('owned=' + (@($rex.owned | ForEach-Object { $_.pid }) -join ','))
+
+# 15. Observer root selection: launch first, START/priority fallback, unconfirmed when none is complete.
+$identityGood = [pscustomobject]@{ pid = 1500; processStartTimeUtc = $t1; executablePath = $pwshPath }
+$observerLaunch = Get-Sec215ObserverRootIdentity -LaunchRecord ([pscustomobject]@{ observerPid = 1500; observerIdentity = $identityGood }) -StartRecord $null -PriorityReadyRecord $null
+Add-Check 'observer_identity.launch_preferred' ($observerLaunch.complete -eq $true -and $observerLaunch.source -eq 'observer-launch' -and [int]$observerLaunch.pid -eq 1500) ('source=' + $observerLaunch.source)
+$identityEmpty = [pscustomobject]@{ pid = 1501; processStartTimeUtc = $t1; executablePath = '' }
+$identityStart = [pscustomobject]@{ pid = 1501; processStartTimeUtc = $t1; executablePath = $pwshPath }
+$observerStart = Get-Sec215ObserverRootIdentity -LaunchRecord ([pscustomobject]@{ observerPid = 1501; observerIdentity = $identityEmpty }) -StartRecord ([pscustomobject]@{ observerPid = 1501; observerIdentity = $identityStart }) -PriorityReadyRecord $null
+Add-Check 'observer_identity.start_fallback' ($observerStart.complete -eq $true -and $observerStart.source -eq 'outer-start') ('source=' + $observerStart.source)
+$observerNone = Get-Sec215ObserverRootIdentity -LaunchRecord $null -StartRecord $null -PriorityReadyRecord $null
+Add-Check 'observer_identity.unconfirmed' ($observerNone.complete -eq $false -and $observerNone.unconfirmed -eq $true -and [int]$observerNone.pid -eq 0) ''
+
+# 16. Root details carry source/state for PRE provenance.
+$rootDetailVerified = @($r.roots | Where-Object { [int]$_.pid -eq 102 })[0]
+Add-Check 'roots.details_recorded' ($null -ne $rootDetailVerified -and $rootDetailVerified.state -eq 'present-verified' -and [string]$rootDetailVerified.source -eq 'round-registered' -and $null -ne $rootDetailVerified.createdTicks -and -not [string]::IsNullOrWhiteSpace([string]$rootDetailVerified.executablePath)) ''
 
 $pass = ($failures.Count -eq 0)
 $result = [ordered]@{
