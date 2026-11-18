@@ -591,7 +591,7 @@ function Test-Sec215ActionGuardAdmission {
 }
 
 function Test-Sec215ActionBlockedPrecondition {
-    param($Ready, $ReadyIdentity, $LaunchIdentity, $PostIdentity, [string]$ActionStartUtc = '', [string]$ActionEndUtc = '', $FocusEvidence)
+    param($Ready, $ReadyIdentity, $LaunchIdentity, $PostIdentity, $ActionStartUtc = $null, $ActionEndUtc = $null, $FocusEvidence)
     $reasons = New-Object System.Collections.Generic.List[string]
     $structureMissing = $false
     $timeInvalid = $false
