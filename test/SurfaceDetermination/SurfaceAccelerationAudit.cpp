@@ -8,6 +8,8 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -192,6 +194,15 @@ int main(int argc, char **argv) {
         params.seedModelPoint=seedModel;
         params.minimumObjectVoxels = 0;
         params.initialIsoValue = std::stod(argv[5]);
+        // P2 防线：无条件记录 ISO 阈值原文与 IEEE-754 位模式。A/B 比较必须断言位模式一致；
+        // 未加引号的 PowerShell double 实参会被 G15 文本化（0.042059217372962754 -> 0.0420592173729628，+7 ULP）。
+        {
+            std::uint64_t isoBits = 0;
+            std::memcpy(&isoBits, &*params.initialIsoValue, sizeof(isoBits));
+            std::fprintf(stderr, "ISO_DIAG text=\"%s\" bits=0x%016llx\n",
+                         argv[5], static_cast<unsigned long long>(isoBits));
+            std::fflush(stderr);
+        }
         SurfaceAlgorithmInputs inputs;
         if(roiBounds){
             inputs.roi=SurfaceTest::BuildRoi(source,*roiBounds);
