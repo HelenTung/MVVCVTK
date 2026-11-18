@@ -262,7 +262,8 @@ SurfaceSeedStatus BuildSeedMesh(
 {
     const auto started = std::chrono::steady_clock::now();
     const bool diagnostics = GetDiagnosticsEnabled();
-    std::atomic<std::uint64_t> diagCreated{0}, diagDedup{0};
+    std::atomic<std::uint64_t> diagBlockCreated{0}, diagBlockDedup{0}, diagMergedDedup{0};
+    std::atomic<std::uint64_t> diagSerialCreated{0}, diagSerialDedup{0};
     if ((!grid.scalarValues && (!grid.values || !grid.readScalar)) ||
         !blockDepth || !points.empty() || !triangles.empty())
         return SurfaceSeedStatus::InvalidInput;
@@ -785,9 +786,9 @@ SurfaceSeedStatus BuildSeedMesh(
                                     std::uint32_t foundId = 0;
                                     if (found != edgeMap.end()) {
                                         foundId = found->second;
-                                        if (diagnostics) ++diagDedup;
+                                        if (diagnostics) ++diagBlockDedup;
                                     } else {
-                                        if (diagnostics) ++diagCreated;
+                                        if (diagnostics) ++diagBlockCreated;
                                         Point index{};
                                         for (unsigned d = 0; d < 3; ++d)
                                             index[d] = indexA[d] + fraction * (indexB[d] - indexA[d]);
@@ -848,6 +849,7 @@ SurfaceSeedStatus BuildSeedMesh(
                 for (std::size_t i = 0; i < result.points.size(); ++i) {
                     const auto found = globalEdgeMap.find(result.pointKeys[i]);
                     if (found != globalEdgeMap.end()) {
+                        if (diagnostics) ++diagMergedDedup;
                         localToGlobal[i] = found->second;
                         continue;
                     }
@@ -877,8 +879,12 @@ SurfaceSeedStatus BuildSeedMesh(
             }
             return true;
         };
+        bool parallelAttempted = false;
         bool parallelScanDone = false;
+        // 稠密边表可能已在选路前分配；只有串行路径实际 Find/Insert 后才算被使用。
+        bool denseEdgeUsed = false;
         if (cpuPlan.threadLimit > 1 && cacheBytes == 0) {
+            parallelAttempted = true;
             parallelScanDone = runParallelBlockScan();
         }
         if (!parallelScanDone) {
@@ -1055,6 +1061,7 @@ SurfaceSeedStatus BuildSeedMesh(
                                 std::uint32_t foundId = 0;
                                 bool foundHit = false;
                                 if (denseEdges.IsActive()) {
+                                    if (diagnostics) denseEdgeUsed = true;
                                     const int hit = denseEdges.Find(layerIndex, key, foundId);
                                     if (hit < 0) return SurfaceSeedStatus::InvalidInput;
                                     foundHit = hit > 0;
@@ -1062,10 +1069,10 @@ SurfaceSeedStatus BuildSeedMesh(
                                     const auto found = edgeLayers[layerIndex].Find(key);
                                     if (found) { foundId = *found; foundHit = true; }
                                 }
-                                if (diagnostics && foundHit) ++diagDedup;
+                                if (diagnostics && foundHit) ++diagSerialDedup;
                                 if (!foundHit)
                                 {
-                                    if (diagnostics) ++diagCreated;
+                                    if (diagnostics) ++diagSerialCreated;
                                     if (!meshBudget(points.size() + 1, triangles.size() + 1))
                                         return SurfaceSeedStatus::BudgetExceeded;
                                     Point index{};
@@ -1138,13 +1145,22 @@ SurfaceSeedStatus BuildSeedMesh(
                 }
                 ++hashCount;
             }
+            // 并行块计数是各块局部口径（跨块共享点在 mergedDedup 单独计）；
+            // 并行尝试失败回退串行时，块计数与串行计数分开输出、不合并。
             std::fprintf(stderr,
-                "SEED_DIAG points=%zu hash=%016llx created=%llu dedup=%llu "
-                "denseEdge=%d blockDepth=%u\n",
+                "SEED_DIAG points=%zu hash=%016llx mode=%s denseEdgeAlloc=%d denseEdgeUsed=%d "
+                "parallelAttempt=%d parallelOk=%d blockCreated=%llu blockDedup=%llu mergedDedup=%llu "
+                "serialCreated=%llu serialDedup=%llu blockDepth=%u\n",
                 hashCount, (unsigned long long)hash,
-                (unsigned long long)diagCreated.load(),
-                (unsigned long long)diagDedup.load(),
-                denseEdges.IsActive() ? 1 : 0, (unsigned)effectiveBlockDepth);
+                parallelScanDone ? "parallel_blocks" : "serial",
+                denseEdges.IsActive() ? 1 : 0, denseEdgeUsed ? 1 : 0,
+                parallelAttempted ? 1 : 0, parallelScanDone ? 1 : 0,
+                (unsigned long long)diagBlockCreated.load(),
+                (unsigned long long)diagBlockDedup.load(),
+                (unsigned long long)diagMergedDedup.load(),
+                (unsigned long long)diagSerialCreated.load(),
+                (unsigned long long)diagSerialDedup.load(),
+                (unsigned)effectiveBlockDepth);
             std::fflush(stderr);
         }
         std::vector<unsigned char>().swap(blockTags);
