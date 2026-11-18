@@ -1790,6 +1790,20 @@ int GetIsoIndexFailCount()
                 if (values[index] || values[index + 1] || values[index + 2]) return true;
             return false;
         };
+        // 首帧采样：每次显式 Render 一次后关闭 filter 的 ShouldRerender，
+        // 避免 vtkWindowToImageFilter 在 RequestData 内再渲染并读回第二帧。
+        auto firstFrameCapture = vtkSmartPointer<vtkWindowToImageFilter>::New();
+        firstFrameCapture->SetInput(window);
+        firstFrameCapture->ReadFrontBufferOff();
+        firstFrameCapture->SetInputBufferTypeToRGBA();
+        firstFrameCapture->ShouldRerenderOff();
+        const auto firstFramePixels = [&] {
+            firstFrameCapture->Modified();
+            firstFrameCapture->Update();
+            auto* values = firstFrameCapture->GetOutput()->GetPointData()->GetScalars();
+            const auto* begin = static_cast<const unsigned char*>(values->GetVoidPointer(0));
+            return std::vector<unsigned char>(begin, begin + values->GetNumberOfValues());
+        };
         const auto firstMapperFrame = [&](const char* stage) {
             auto lane = std::make_shared<ManualRenderLane>();
             auto resources = std::make_shared<RenderResourceCoordinator>(
@@ -1808,14 +1822,18 @@ int GetIsoIndexFailCount()
             strategy.AttachRenderer(renderer);
             renderer->GetActiveCamera()->SetPosition(20, 18, 22);
             renderer->ResetCamera();
-            const auto preparedPixels = pixels();
+            window->Render();
+            window->WaitForCompletion();
+            const auto preparedPixels = firstFramePixels();
             auto legacy = vtkSmartPointer<vtkOpenGLPolyDataMapper>::New();
             legacy->SetInputData(emptyIndexProduct->surface);
             legacy->ScalarVisibilityOff();
             legacy->SetVBOShiftScaleMethod(vtkOpenGLPolyDataMapper::DISABLE_SHIFT_SCALE);
             actor->SetMapper(legacy);
-            (void)pixels();
-            const auto legacyPixels = pixels();
+            // 原生 mapper 首次上下文/光照初始化可能产生末位变化；先暖一帧再采样。
+            window->Render(); window->WaitForCompletion();
+            window->Render(); window->WaitForCompletion();
+            const auto legacyPixels = firstFramePixels();
             const bool legacyVisible = hasVisiblePixel(legacyPixels);
             const bool preparedEmpty = !hasVisiblePixel(preparedPixels);
             if (!legacyVisible || !preparedEmpty)
