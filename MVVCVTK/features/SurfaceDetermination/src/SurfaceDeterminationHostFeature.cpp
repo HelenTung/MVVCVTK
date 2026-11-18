@@ -722,6 +722,15 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     m_service.reset(); m_views.reset(); m_data.reset();
     m_host.reset(); m_ownerThread = {};
     m_isAttached = false; m_isDetaching = false; m_isStaleCleanupPending = false;
+    // provider 注销必须在取消回调之前：回调可能把同一 Feature 挂到另一个
+    // Host 或重入 Detach/Attach；晚注销会误删新登记并残留旧登记。
+    // UnregisterOperationStateProvider 为 noexcept，且本段已无可抛步骤。
+    if (m_registeredFeature && m_attachmentId != 0) {
+        FeatureInternal::UnregisterOperationStateProvider(
+            m_registeredFeature, m_attachmentId);
+    }
+    m_registeredFeature = nullptr;
+    m_attachmentId = 0;
     // 解绑状态已提交，再在 owner 线程直接逐个发送；跳过 SendComplete 的
     // make_shared/闭包路径（Cancelled 时其语义等价于直接调用回调），
     // 并隔离用户回调自身异常。
@@ -3351,17 +3360,9 @@ bool SurfaceDeterminationHostFeature::AttachHost(
 
 bool SurfaceDeterminationHostFeature::DetachHost()
 {
-    if (!m_impl) return true;
-    const bool result = m_impl->DetachHost();
-    if (result) {
-        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
-            FeatureInternal::UnregisterOperationStateProvider(
-                m_impl->m_registeredFeature, m_impl->m_attachmentId);
-        }
-        m_impl->m_registeredFeature = nullptr;
-        m_impl->m_attachmentId = 0;
-    }
-    return result;
+    // 注销已在 Impl::DetachHost() 的无异常提交段、取消回调之前完成；
+    // 外层不得再碰 provider 字段，否则会误删取消回调中重新挂接的登记。
+    return !m_impl || m_impl->DetachHost();
 }
 
 bool SurfaceDeterminationHostFeature::OnHostTick()
