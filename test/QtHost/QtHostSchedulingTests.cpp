@@ -612,8 +612,16 @@ bool TestScheduling()
     const auto stoppedRender = session->SendRender({{"a", "b"}, 10.0});
     windowA->RemoveObserver(stopTag);
     state->isRunning = false;
+    // 会话配置了 sendOwnerTask：render lane 未收口时 Stop 按契约返回
+    // StopPending，必须由宿主按关闭节奏重发；这里以有界事件循环等待
+    // 真正的 Stopped 终态，再做原有断言。
+    const bool isStopped = Wait([&] {
+        if (session->GetIsStopped()) return true;
+        (void)session->Stop();
+        return session->GetIsStopped();
+    });
     valid &= Check(hasDeferredReentry && stoppedRender.status == HostRenderStatus::Stopped
-        && session->GetIsStopped() && state->frames[1] == beforeStopB,
+        && isStopped && state->frames[1] == beforeStopB,
         "render reentry deferred; Stop prevents remaining views");
     valid &= Check(stopProbe->isAccepted && stopProbe->isNestedRejected
         && stopProbe->isStopReentryDeferred
