@@ -505,6 +505,9 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
             m_hasInput = true;
             if (!context.host->AttachInput(std::move(input)))
             {
+                // False means the host did not publish this binding; never
+                // detach by id here because another owner may hold the same id.
+                m_hasInput = false;
                 RollbackFreshAttach();
                 return false;
             }

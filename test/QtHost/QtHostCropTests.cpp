@@ -156,6 +156,8 @@ public:
     int statusCalls = 0;
     int activeViewCalls = 0;
     int completeCalls = 0;
+    int detachCalls = 0;
+    std::string boundFeatureId;
     std::uint64_t attachmentId = 1;
     bool rejectAttach = false;
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
@@ -163,12 +165,16 @@ public:
     {
         ++inputCalls;
         if (rejectAttach) return false;
-        return bool(binding.onAction);
+        if (!binding.onAction) return false;
+        boundFeatureId = binding.featureId;
+        return true;
     }
 
-    bool DetachInput(std::string_view) override
+    bool DetachInput(std::string_view featureId) override
     {
         ++inputCalls;
+        ++detachCalls;
+        if (std::string(featureId) == boundFeatureId) boundFeatureId.clear();
         return true;
     }
 
@@ -1854,11 +1860,14 @@ int GetCropFailCount()
     auto failingControl = std::make_shared<HostControlProbe>();
     failingControl->attachmentId = 89;
     failingControl->rejectAttach = true;
+    failingControl->boundFeatureId = "crop.preexisting";
     HostFeatureContext failingContext = standaloneContext;
     failingContext.host = failingControl;
     auto failingFeature = std::make_shared<CropHostFeature>();
     const bool isFreshFailureClean = !failingFeature->AttachHost(failingContext)
-        && failingControl->inputCalls == 2
+        && failingControl->inputCalls == 1
+        && failingControl->detachCalls == 0
+        && failingControl->boundFeatureId == "crop.preexisting"
         && failingControl->activeViewCalls == 0
         && failingControl->completeCalls == 0
         && FeatureInternal::GetOperationStateProvider(failingFeature.get(), 89) == nullptr;

@@ -193,6 +193,9 @@ private:
     CropHostFeature* m_owner=nullptr;
     std::shared_ptr<const std::thread::id> m_ownerThread;
     bool m_isAttached=false;
+    // True only while this attach attempt may own the registered input binding;
+    // a false AttachInput return clears it before rollback.
+    bool m_hasInput=false;
     bool m_isStopping=false,m_isDetaching=false;
 };
 
@@ -2496,12 +2499,21 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             &&(!result.GetFinalStatus()||*result.GetFinalStatus()==ActionFinalStatus::Completed);
         return InteractionResult{true,true,success};
     };
-    if(!context.host->AttachInput(std::move(binding))){RollbackFreshAttach();return false;}
+    // Mark the attempt before the call: a host that stores the binding and then
+    // throws must still be unbound by RollbackFreshAttach.
+    m_hasInput = true;
+    if(!context.host->AttachInput(std::move(binding))){
+        // False means the host did not publish this binding; keep any same-id
+        // owner's binding intact.
+        m_hasInput = false;
+        RollbackFreshAttach();
+        return false;
+    }
     return true;
 }
 void CropHostFeature::Impl::RollbackFreshAttach() noexcept
 {
-    if (m_context.host) {
+    if (m_hasInput && m_context.host) {
         try { (void)m_context.host->DetachInput(kFeatureId); } catch (...) {}
     }
     for (const auto& document : m_documents) {
@@ -2514,6 +2526,7 @@ void CropHostFeature::Impl::RollbackFreshAttach() noexcept
     m_leasePort = nullptr;
     m_owner = nullptr;
     m_isAttached = false;
+    m_hasInput = false;
     m_isStopping = false;
     m_isPublishing = false;
     m_isDetaching = false;
@@ -2528,7 +2541,7 @@ bool CropHostFeature::Impl::DetachHost() {
     bool complete=true;for(const auto& document:documents){document->m_allowInputRestore=true;complete=document->DetachHost()&&complete;}
     if(!complete)return false;
     if(m_context.host&&!m_context.host->DetachInput(kFeatureId))return false;
-    m_inputDocument.reset();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;return true;
+    m_inputDocument.reset();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;m_hasInput=false;return true;
 }
 bool CropHostFeature::Impl::OnHostTick() {
     if(!GetOwnerReady()||!m_isAttached)return false;

@@ -616,6 +616,8 @@ class Control final : public FeatureHostControl
   public:
     bool AttachInput(HostInputBinding input) override
     {
+        if (isRejectAttach)
+            return false;
         binding = std::move(input);
         if (isThrowAttach)
             throw std::runtime_error("Injected attach failure");
@@ -623,6 +625,7 @@ class Control final : public FeatureHostControl
     }
     bool DetachInput(std::string_view) override
     {
+        ++detachCalls;
         binding = {};
         return true;
     }
@@ -659,6 +662,8 @@ class Control final : public FeatureHostControl
     std::uint64_t attachmentId = 1;
     bool isSemanticTargetValid = false;
     bool isThrowAttach = false;
+    bool isRejectAttach = false;
+    int detachCalls = 0;
     HostInputBinding binding;
     FeatureSceneDelta delta;
 };
@@ -863,6 +868,14 @@ void Lifecycle()
     Check(!rejected->AttachHost({{}, {}, counted, failing}) && counted->count == 0 &&
               failing->binding.featureId.empty(),
           "throwing input attach reverses observer and partial input registration");
+    auto rejecting = std::make_shared<Control>();
+    rejecting->isRejectAttach = true;
+    rejecting->binding.featureId = "existing.owner";
+    auto rejectedByInput = std::make_shared<WallThicknessHostFeature>();
+    Check(!rejectedByInput->AttachHost({{}, {}, counted, rejecting})
+              && rejecting->detachCalls == 0
+              && rejecting->binding.featureId == "existing.owner",
+          "input rejection without a write keeps the existing owner binding");
     Check(feature->AttachHost({{}, {}, data, control}), "reattach for observer reentry");
     std::get<ThicknessStartRequest>(request).input = Publish(data, work);
     completions = 0;

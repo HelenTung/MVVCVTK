@@ -624,6 +624,10 @@ bool GapHostFeature::Impl::AttachHost(
     };
     m_isInputAttempted = true;
     if (!m_host->AttachInput(std::move(binding))) {
+        // A false return means the host did not publish this binding (the
+        // registry rejects duplicates before writing). Do not detach by feature
+        // id here: an earlier owner with the same id may still own its binding.
+        m_isInputAttempted = false;
         RollbackFreshAttach();
         return false;
     }
@@ -1444,8 +1448,10 @@ bool GapHostFeature::Impl::ClearBorrowed()
 void GapHostFeature::Impl::RollbackFreshAttach() noexcept
 {
     // Fresh attach never published views or completions; do not call
-    // ClearBorrowed() here because it emits host view callbacks. Only the
-    // input registration attempted by this attach is revoked.
+    // ClearBorrowed() here because it emits host view callbacks. Revoke input
+    // only when the attempt may have written (exception during/after the call);
+    // a false AttachInput return clears m_isInputAttempted first so another
+    // same-id owner keeps its binding.
     if (m_isInputAttempted && m_host) {
         try { (void)m_host->DetachInput(FeatureId); } catch (...) {}
     }
