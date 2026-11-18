@@ -25,8 +25,13 @@ function Write-StubFailure([string]$Stage, $ErrorRecord) {
         $failure = New-Sec215ActionGuardFailureRecord -FirstCause ([string]$ErrorRecord.Exception.Message) -Stage $Stage `
             -Target ([ordered]@{ hwnd = [int64]$script:Sec215TargetHwnd; pid = [int]$script:Sec215TargetPid; identity = $script:Sec215TargetIdentity }) `
             -Decoy ([ordered]@{ hwnd = [int64]$DecoyHwnd; pid = [int]$DecoyPid; identity = $script:Sec215DecoyIdentity }) `
-            -CaseState $script:Sec215CaseState -EnteredCases $script:Sec215EnteredCases -Results @($script:Sec215CompletedResults)
-        Write-Sec215AtomicJson -Path $OutPath -Value $failure
+            -CaseState $script:Sec215CaseState -EnteredCases $script:Sec215EnteredCases -Results $script:Sec215CompletedResults.ToArray()
+        $writePath = $OutPath
+        if (Test-Path -LiteralPath $OutPath -PathType Leaf) {
+            $writePath = $OutPath + '.failure.json'
+            if (Test-Path -LiteralPath $writePath -PathType Leaf) { $writePath = $OutPath + '.failure-' + [guid]::NewGuid().ToString('N') + '.json' }
+        }
+        Write-Sec215AtomicJson -Path $writePath -Value $failure
     } catch {}
 }
 

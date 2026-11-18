@@ -591,7 +591,7 @@ function Test-Sec215ActionGuardAdmission {
 }
 
 function Test-Sec215ActionBlockedPrecondition {
-    param($Ready, $ReadyIdentity, $LaunchIdentity, $PostIdentity, $ActionStartUtc = $null, $ActionEndUtc = $null, $FocusEvidence)
+    param($Ready, $ReadyIdentity, $LaunchIdentity, $PostIdentity, $ActionStartUtc = $null, $ActionEndUtc = $null, $EngineStartedAt = $null, $EngineCompletedAt = $null, $FocusEvidence)
     $reasons = New-Object System.Collections.Generic.List[string]
     $structureMissing = $false
     $timeInvalid = $false
@@ -629,20 +629,34 @@ function Test-Sec215ActionBlockedPrecondition {
     $readyTicks = if ($null -ne $Ready) { ConvertTo-Sec215UtcTicks $Ready.at } else { $null }
     $startTicks = ConvertTo-Sec215UtcTicks $ActionStartUtc
     $endTicks = ConvertTo-Sec215UtcTicks $ActionEndUtc
+    $engineStartTicks = ConvertTo-Sec215UtcTicks $EngineStartedAt
+    $engineEndTicks = ConvertTo-Sec215UtcTicks $EngineCompletedAt
     if ($null -eq $readyTicks) { $structureMissing = $true; $reasons.Add('ready time missing') }
     if ($null -eq $startTicks) { $structureMissing = $true; $reasons.Add('action start time missing') }
     if ($null -eq $endTicks) { $structureMissing = $true; $reasons.Add('action end time missing') }
+    if ($null -eq $engineStartTicks) { $structureMissing = $true; $reasons.Add('engine action start time missing') }
+    if ($null -eq $engineEndTicks) { $structureMissing = $true; $reasons.Add('engine action completion time missing') }
     if ($null -ne $readyTicks -and $null -ne $startTicks -and [int64]$startTicks -lt [int64]$readyTicks) { $timeInvalid = $true; $reasons.Add('action start precedes ready') }
     if ($null -ne $startTicks -and $null -ne $endTicks -and [int64]$endTicks -lt [int64]$startTicks) { $timeInvalid = $true; $reasons.Add('action end precedes start') }
+    if ($null -ne $engineStartTicks -and $null -ne $engineEndTicks -and [int64]$engineEndTicks -lt [int64]$engineStartTicks) { $timeInvalid = $true; $reasons.Add('engine action completion precedes start') }
+    if ($null -ne $startTicks -and $null -ne $engineStartTicks -and [int64]$startTicks -gt [int64]$engineStartTicks) { $timeInvalid = $true; $reasons.Add('parent start after actual action start') }
+    if ($null -ne $endTicks -and $null -ne $engineEndTicks -and [int64]$endTicks -lt [int64]$engineEndTicks) { $timeInvalid = $true; $reasons.Add('parent end before actual action completion') }
     $evidence = @($FocusEvidence)
     if ($evidence.Count -eq 0) { $structureMissing = $true; $reasons.Add('focus evidence missing') }
+    $previousFocusTicks = $null
     foreach ($record in $evidence) {
         if ($null -eq $record.hwnd -or [int64]$record.hwnd -le 0) { $structureMissing = $true; $reasons.Add('focus hwnd missing') }
         elseif ($null -ne $Ready -and [int64]$Ready.hwnd -gt 0 -and [int64]$record.hwnd -ne [int64]$Ready.hwnd) { $identityMismatch = $true; $reasons.Add('focus evidence hwnd differs from ready') }
         $recordTicks = ConvertTo-Sec215UtcTicks $record.at
         if ($null -eq $recordTicks) { $structureMissing = $true; $reasons.Add('focus time missing') }
-        elseif ($null -ne $startTicks -and [int64]$recordTicks -lt [int64]$startTicks) { $timeInvalid = $true; $reasons.Add('focus time precedes action start') }
-        elseif ($null -ne $endTicks -and [int64]$recordTicks -gt [int64]$endTicks) { $timeInvalid = $true; $reasons.Add('focus time after action end') }
+        else {
+            if ($null -ne $engineStartTicks -and [int64]$recordTicks -lt [int64]$engineStartTicks) { $timeInvalid = $true; $reasons.Add('focus time precedes actual action start') }
+            if ($null -ne $engineEndTicks -and [int64]$recordTicks -gt [int64]$engineEndTicks) { $timeInvalid = $true; $reasons.Add('focus time after actual action completion') }
+            if ($null -ne $startTicks -and [int64]$recordTicks -lt [int64]$startTicks) { $timeInvalid = $true; $reasons.Add('focus time precedes parent start') }
+            if ($null -ne $endTicks -and [int64]$recordTicks -gt [int64]$endTicks) { $timeInvalid = $true; $reasons.Add('focus time after parent end') }
+            if ($null -ne $previousFocusTicks -and [int64]$recordTicks -lt [int64]$previousFocusTicks) { $timeInvalid = $true; $reasons.Add('focus time order reversed') }
+            $previousFocusTicks = $recordTicks
+        }
         if ($record.foreground -isnot [bool]) { $structureMissing = $true; $reasons.Add('focus foreground is not boolean') }
     }
     $classification = 'refused-and-held'

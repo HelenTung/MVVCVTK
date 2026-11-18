@@ -44,6 +44,8 @@ $blockedLaunchIdentity = $null
 $blockedPostIdentity = $null
 $blockedCallStart = ''
 $blockedCallEnd = ''
+$blockedEngineStartedAt = $null
+$blockedEngineCompletedAt = $null
 $targetReadyValid = $false
 $targetIdentityStable = $false
 $actionResults = New-Object System.Collections.Generic.List[object]
@@ -147,7 +149,21 @@ try {
     if ($decoyPid -gt 0) { $guardArgs += @('-DecoyPid', [string]$decoyPid, '-DecoyTitle', $decoyTitle, '-DecoyHwnd', [string][int64]$decoyReady.hwnd) }
     $guardProcess = Start-Process -FilePath $pwsh -ArgumentList $guardArgs -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $guardStdout -RedirectStandardError $guardStderr
     $guard = Read-Json $guardOut
-    $guardInvocation = New-Sec215ActionGuardInvocationRecord -ExitCode $guardProcess.ExitCode -StdoutPath $guardStdout -StderrPath $guardStderr -ResultPath $guardOut -Result $guard
+    $guardResultPath = $guardOut
+    if ($null -eq $guard) {
+        $fallback = $guardOut + '.failure.json'
+        if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+            $guard = Read-Json $fallback
+            if ($null -ne $guard) { $guardResultPath = $fallback }
+        } else {
+            $alternates = @(Get-ChildItem -LiteralPath (Split-Path -Parent $guardOut) -Filter ((Split-Path -Leaf $guardOut) + '.failure-*.json') -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1)
+            if ($alternates.Count -gt 0) {
+                $guard = Read-Json $alternates[0].FullName
+                if ($null -ne $guard) { $guardResultPath = $alternates[0].FullName }
+            }
+        }
+    }
+    $guardInvocation = New-Sec215ActionGuardInvocationRecord -ExitCode $guardProcess.ExitCode -StdoutPath $guardStdout -StderrPath $guardStderr -ResultPath $guardResultPath -Result $guard
     Write-Json (Join-Path $EvidenceDir 'guard-invocation.json') $guardInvocation
     $guardResults = if ($guard) { @($guard.results) } else { @() }
     $decoyOk = ($decoyPid -gt 0 -and $null -ne $decoyReady -and [int64]$decoyReady.hwnd -gt 0 -and $null -ne $targetRegistration -and $null -ne $targetRegistration.decoy -and [int64]$targetRegistration.decoy.hwnd -eq [int64]$decoyReady.hwnd -and $null -ne $targetRegistration.decoy.identity)
@@ -175,7 +191,9 @@ try {
         $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
         $blockedCallEnd = (Get-Date).ToUniversalTime().ToString('o')
         $blockedPostIdentity = Get-ProcessIdentityRecord $blockedPid
-        $blockedPrecondition = Test-Sec215ActionBlockedPrecondition -Ready $blockedReady -ReadyIdentity $targetRegistration.blocked.identity -LaunchIdentity $blockedLaunchIdentity -PostIdentity $blockedPostIdentity -ActionStartUtc $blockedCallStart -ActionEndUtc $blockedCallEnd -FocusEvidence @($blockedActivate.result.focusEvidence)
+        $blockedEngineStartedAt = if ($blockedActivate.result) { $blockedActivate.result.startedAt } else { $null }
+        $blockedEngineCompletedAt = if ($blockedActivate.result) { $blockedActivate.result.completedAt } else { $null }
+        $blockedPrecondition = Test-Sec215ActionBlockedPrecondition -Ready $blockedReady -ReadyIdentity $targetRegistration.blocked.identity -LaunchIdentity $blockedLaunchIdentity -PostIdentity $blockedPostIdentity -ActionStartUtc $blockedCallStart -ActionEndUtc $blockedCallEnd -EngineStartedAt $blockedEngineStartedAt -EngineCompletedAt $blockedEngineCompletedAt -FocusEvidence @($blockedActivate.result.focusEvidence)
         $blockedActivateOk = ($blockedPrecondition.ok -eq $true -and $blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendAttemptCount -eq 0 -and [int]$blockedActivate.result.sendSuccessCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
         Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' attempts=' + [string]$blockedActivate.result.sendAttemptCount + ' successes=' + [string]$blockedActivate.result.sendSuccessCount + ' classification=' + [string]$blockedPrecondition.classification + ' reasons=' + (@($blockedPrecondition.reasons) -join ';') + ' error=' + [string]$blockedActivate.result.error } else { 'no result classification=' + [string]$blockedPrecondition.classification })
         $blockedOrdinary = Invoke-EngineAction 'I0002_OPEN_IMPORT' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
@@ -363,6 +381,8 @@ $summary = [ordered]@{
     blockedPostIdentity = $blockedPostIdentity
     blockedCallStartUtc = $blockedCallStart
     blockedCallEndUtc = $blockedCallEnd
+    blockedEngineStartedAt = $blockedEngineStartedAt
+    blockedEngineCompletedAt = $blockedEngineCompletedAt
     roundStop = $roundStop
     actions = @($actionResults.ToArray())
     total = $checks.Count
