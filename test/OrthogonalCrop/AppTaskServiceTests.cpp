@@ -2176,6 +2176,18 @@ void StartQualityRollback(int& failureCount)
     auto image = vtkSmartPointer<vtkImageData>::New();
     image->SetDimensions(4, 4, 4);
     image->AllocateScalars(VTK_FLOAT, 1);
+    // AllocateScalars 只分配不初始化标量；数据发布链会立即读取范围并要求
+    // 有限值。写入确定模式，避免分配器旧内存的 NaN/Inf 提前终止用例，也
+    // 避免迟到窗宽窗位统计依赖未初始化内容。
+    for (int z = 0; z < 4; ++z) {
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                image->SetScalarComponentFromFloat(
+                    x, y, z, 0,
+                    static_cast<float>(x + y + z));
+            }
+        }
+    }
     if (!dataManager->SetInitial(image)) {
         SetExpect(false,
             "quality rollback needs an initial image",
