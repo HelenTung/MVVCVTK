@@ -4,7 +4,7 @@
   "branch": "tools/observer-rework-20261113",
   "base": "849d884898c8d75db5f43417e0c3a7767db692ea",
   "scope": "full tool package closure; core/runtime/runtimeTests bytes+SHA; excludes this manifest, MANIFEST.json and .gitattributes",
-  "coreFileCount": 95,
+  "coreFileCount": 97,
   "runtimeFileCount": 6,
   "runtimeTestFileCount": 3,
   "core": [
@@ -374,6 +374,11 @@
       "sha256": "1FF41CFCE960C583FED791DA0D6C6567F5EDCC0DF31C1583446D4B407F3CA5A5"
     },
     {
+      "path": "tests/Sec215.ProcessOwnership.ps1",
+      "bytes": 5267,
+      "sha256": "ECB47AE88D3E5273251D3C815877910B62094852D4F65AE1B118D856C8BE7F62"
+    },
+    {
       "path": "tests/Start-Sec215SyntheticWindow.ps1",
       "bytes": 19496,
       "sha256": "17CAE1BA2CA494D2CA3306C1FDBB39E65DB00C4815D53A79642103FEC89714D6"
@@ -469,6 +474,11 @@
       "sha256": "77BAF70DCEE2490C9A2B84A2109F1907BA2F5C1CFEFA12917E44F488317B1C4B"
     },
     {
+      "path": "tests/Test-Sec215ProcessOwnership.ps1",
+      "bytes": 10139,
+      "sha256": "139C1ABBE37F892C8C0C6813665881EE481EAFDDB32EDB008FB527D8BF2C8409"
+    },
+    {
       "path": "tests/Test-Sec215RealActionCallers.ps1",
       "bytes": 13804,
       "sha256": "8E935E12E6F273A4439FAB5EA1F56862DAAC2EE189FFB2B498FA89D17DA86FFB"
@@ -480,8 +490,8 @@
     },
     {
       "path": "tests/Test-Sec215StaticGuardChecks.ps1",
-      "bytes": 19649,
-      "sha256": "28C96179AA2C9E99494ACD846EF89D138C9FC4493BE3351437A03913213FB660"
+      "bytes": 20851,
+      "sha256": "58ABDC81C5C0038DD4DC55EB2228F14AB3C1A4E4FE77A815169E4DCFDA7BE08C"
     }
   ],
   "runtime": [
@@ -502,8 +512,8 @@
     },
     {
       "path": "runtime/outer-host.ps1",
-      "bytes": 37322,
-      "sha256": "4F2F7F670F8C33D945A90DF9D106EAB34821937AB0FC95F6B03853936FD8BEDF"
+      "bytes": 37460,
+      "sha256": "E3D25FEAFAE5C1FAD750784218053B05DDF5C0202932DDBC7CAA444E0129EBA5"
     },
     {
       "path": "runtime/runtime.config.json",
@@ -519,18 +529,18 @@
   "runtimeTests": [
     {
       "path": "tests/Test-RuntimeIntegration.ps1",
-      "bytes": 20888,
-      "sha256": "594EE7D4858FD1921E12635ECD39BE3EAB63430B4A11217F12A7B4AE0DA9A239"
+      "bytes": 21126,
+      "sha256": "36166E272CF9179E681917AE6FEEE61738435ED9994B6940F18116316D2433EC"
     },
     {
       "path": "tests/Test-Sec215HandshakeGate.ps1",
-      "bytes": 9263,
-      "sha256": "1B4074866DEC861AC5FD4EC9739910ED8D01F9B8B1F2080A9096348A52CE9E76"
+      "bytes": 9530,
+      "sha256": "93B97CA1F6670B4F712F799F52F71FDA1E65FDEC711C022DE4C85577566A6512"
     },
     {
       "path": "tests/Test-Sec215NoInputChain.ps1",
-      "bytes": 19076,
-      "sha256": "056329BDF93FF8252FF576CCD9B0B5978121C5A25FA12053B11CC9CD04167F83"
+      "bytes": 25923,
+      "sha256": "477C719F517C49E4EE66AC97C486D098649EA090FB293ECCD12A0B5CF0527D51"
     }
   ]
 }

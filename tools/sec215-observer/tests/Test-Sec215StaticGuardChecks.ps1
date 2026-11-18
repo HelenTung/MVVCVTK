@@ -155,7 +155,7 @@ else {
     }
 }
 Add-Check 'manifest.entry_integrity' ($manifestErrors.Count -eq 0) ('entries=' + $manifestPaths.Count + ' errors=' + $manifestErrors.Count)
-$manifestMust = @('Invoke-Sec215Action.ps1', 'Sec215.Actions.Common.ps1', 'Sec215.Session.Common.ps1', 'Invoke-Sec215BusinessRound.ps1', 'sec215-real-actions.config.json', 'runtime/inner-observer.ps1', 'runtime/outer-host.ps1', 'tests/Test-Sec215NoInputChain.ps1', 'tests/Test-Sec215HandshakeGate.ps1', 'tests/Stub-QtWindow.ps1')
+$manifestMust = @('Invoke-Sec215Action.ps1', 'Sec215.Actions.Common.ps1', 'Sec215.Session.Common.ps1', 'Invoke-Sec215BusinessRound.ps1', 'sec215-real-actions.config.json', 'runtime/inner-observer.ps1', 'runtime/outer-host.ps1', 'tests/Test-Sec215NoInputChain.ps1', 'tests/Test-Sec215HandshakeGate.ps1', 'tests/Stub-QtWindow.ps1', 'tests/Sec215.ProcessOwnership.ps1', 'tests/Test-Sec215ProcessOwnership.ps1')
 $manifestMissing = @($manifestMust | Where-Object { $manifestPaths -notcontains $_ })
 Add-Check 'manifest.covers_final' ($manifestMissing.Count -eq 0) (@($manifestMissing) -join ';')
 
@@ -163,7 +163,14 @@ $chainPath = Join-Path $PSScriptRoot 'Test-Sec215NoInputChain.ps1'
 $chainText = if (Test-Path -LiteralPath $chainPath) { Get-Content -LiteralPath $chainPath -Raw -Encoding UTF8 } else { '' }
 Add-Check 'chain.harness_present' ($chainText -match 'outer-host\.ps1' -and $chainText -match 'inner-observer\.ps1' -and $chainText -match 'WorkerSession' -and -not ($chainText -match 'Invoke-Sec215Action')) ''
 Add-Check 'chain.no_evidence_delete' (-not ($chainText -match 'Remove-Item -LiteralPath \$EvidenceDir') -and $chainText -match "run-") ''
-Add-Check 'chain.precleanup_snapshot' ($chainText -match 'PRE_CLEANUP_RESIDUALS' -and $chainText -match 'Get-ChainResiduals' -and $chainText -match 'forcedCleanup') ''
+Add-Check 'chain.precleanup_snapshot' ($chainText -match 'PRE_CLEANUP_RESIDUALS' -and $chainText -match 'Get-ChainSnapshot' -and $chainText -match 'forcedCleanup') ''
+Add-Check 'chain.ownership_helper' ($chainText -match 'Sec215\.ProcessOwnership\.ps1' -and $chainText -match 'Get-Sec215ProcessOwnership' -and $chainText -match 'Get-Sec215ProcessOwnership' ) ''
+Add-Check 'chain.nested_worker_identity' ($chainText -match 'workerIdentity\.identity') ''
+Add-Check 'chain.identity_before_kill' ($chainText.IndexOf('Test-ChainProcessIdentity') -ge 0 -and $chainText.IndexOf('Test-ChainProcessIdentity ([int]$item.pid') -lt $chainText.IndexOf('Stop-Process -Id ([int]$item.pid)')) ''
+Add-Check 'chain.observer_identity_binding' ($chainText -match 'observerIdentity' -and $chainText -match 'observer-command-binding' -and $chainText -match 'observerPid') ''
+$ownershipTestPath = Join-Path $PSScriptRoot 'Test-Sec215ProcessOwnership.ps1'
+$ownershipTestText = if (Test-Path -LiteralPath $ownershipTestPath) { Get-Content -LiteralPath $ownershipTestPath -Raw -Encoding UTF8 } else { '' }
+Add-Check 'ownership.offline_test' ($ownershipTestText -match 'pureInMemory' -and $ownershipTestText -match 'three_rows' -and $ownershipTestText -match 'empty_time' -and $ownershipTestText -match 'pid_reuse') ''
 Add-Check 'chain.periodic_query_assertion' ($chainText -match 'periodicQueryCount' -and $chainText -match 'lastQueryState' -and $chainText -match 'firstQuerySeq') ''
 Add-Check 'chain.synthetic_labels' ($chainText -match 'synthetic-noinput' -and $chainText -match 'EntryLabel') ''
 Add-Check 'chain.identity_binding' ($chainText -match 'token-fixture\.bin' -and $chainText -match 'qt-process-exits' -and $chainText -match 'stubQtExe' -and $chainText -match 'processStartTimeUtc' -and $chainText -match 'executablePath') ''
