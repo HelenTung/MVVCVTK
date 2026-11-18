@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <limits>
@@ -141,16 +140,11 @@ class Kernel final
         m_cpu=ThicknessCpuPath::Create(input);
         m_gpu.reset();
         std::string gpuReason;
-        bool gpuException = false;
         if(m_allowGpu) {
             try { m_gpu=ThicknessCudaBackendLoader::Create(input,gpuReason); }
-            catch (const std::exception&) { gpuException = true; m_gpu.reset(); }
+            catch (const std::exception&) { m_gpu.reset(); }
         }
         m_measure=m_gpu?m_gpu.get():m_cpu.get();
-        if (!m_gpu && m_allowGpu && m_profile) {
-            std::fprintf(stderr, "WallProfile gpu-diagnostic std-exception=%d reason=\"%s\"\n",
-                gpuException ? 1 : 0, gpuReason.c_str());
-        }
         Profile(m_gpu?"cuda-ready":"cpu-ready");
     }
     WorkLimit m_nodeBudget;
