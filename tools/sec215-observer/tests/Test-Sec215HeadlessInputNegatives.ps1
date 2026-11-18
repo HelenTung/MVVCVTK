@@ -230,6 +230,17 @@ $emptyPerCase = @($failureEarly.perCase)
 $partialPerCase = @($failurePartial.perCase)
 $postPerCase = @($failurePost.perCase)
 $failureRecordOk = ($failureEarly.enteredCases -eq 0 -and @($emptyPerCase | Where-Object { $_.entered -ne $false }).Count -eq 0 -and $failurePartial.enteredCases -eq 2 -and $partialPerCase[0].entered -eq $true -and $partialPerCase[0].sendAttemptDelta -eq 0 -and $partialPerCase[1].entered -eq $true -and $null -eq $partialPerCase[1].sendAttemptDelta -and $partialPerCase[2].entered -eq $false -and $null -eq $partialPerCase[2].sendAttemptDelta -and @($failurePartial.results).Count -eq 1 -and $failurePartial.nativeCounts.known -eq $false -and $null -eq $failurePartial.nativeCounts.attempted -and $failurePost.enteredCases -eq 7 -and @($postPerCase | Where-Object { $_.entered -ne $true }).Count -eq 0 -and @($failurePost.results).Count -eq 7)
+$failureEvidence = New-Sec215ActionGuardFailureRecord -FirstCause 'original first cause' -Stage 'run-negatives' -Target ([ordered]@{ hwnd = 3001; pid = 300; identity = $blockedIdentityReady }) -Decoy ([ordered]@{ hwnd = 3002; pid = 301; identity = $null }) -CaseState @{} -EnteredCases 0 -Results @() -Evidence @([ordered]@{ stage = 'negative.keys'; ok = $false; reasons = @('foreground mismatch') })
+$evidenceRetainedOk = ($failureEvidence.firstCause -eq 'original first cause' -and @($failureEvidence.evidence).Count -eq 1 -and $failureEvidence.evidence[0].stage -eq 'negative.keys')
+
+# Parent result attribution uses only the exact this-round failure path on non-zero exit.
+$formalOld = [ordered]@{ pass = $true; firstCause = $null }
+$failureNew = [ordered]@{ pass = $false; firstCause = 'synthetic window focus failed'; stage = 'focus-synthetic' }
+$guardOldAux = [ordered]@{ pass = $false; firstCause = 'old fixed failure'; stage = 'old' }
+$selFailure = Resolve-Sec215ActionGuardResult -ExitCode 1 -FormalPath 'old-formal.json' -FormalResult $formalOld -FailurePath 'this-round-unique.json' -FailureResult $failureNew
+$selFormal = Resolve-Sec215ActionGuardResult -ExitCode 0 -FormalPath 'old-formal.json' -FormalResult $formalOld -FailurePath 'this-round-unique.json' -FailureResult $guardOldAux
+$selMissing = Resolve-Sec215ActionGuardResult -ExitCode 1 -FormalPath 'old-formal.json' -FormalResult $formalOld -FailurePath 'this-round-unique.json' -FailureResult $null
+$selectionOk = ($selFailure.selected -eq 'failure' -and $selFailure.path -eq 'this-round-unique.json' -and $selFailure.result.firstCause -eq 'synthetic window focus failed' -and $selFormal.selected -eq 'formal' -and $selFormal.result.firstCause -eq $null -and $selMissing.selected -eq 'none' -and $null -eq $selMissing.result -and $selMissing.reason -eq 'this-round failure result missing')
 
 # The action harness must load the shared action functions itself and resolve the new record
 # helpers before use; no window or input is involved.
@@ -238,7 +249,7 @@ $harnessText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Test-Sec215Act
 $harnessLoadOk = ($harnessText.IndexOf("Sec215.Actions.Common.ps1") -ge 0 -and $harnessText.IndexOf("Sec215.Actions.Common.ps1") -lt $harnessText.IndexOf('New-Sec215ActionGuardInvocationRecord'))
 $pass = ($results.Count -eq 4 -and $allThrew -and $allZeroSend -and $allZeroPressed -and
     $missingFields.Count -eq 0 -and $hasKeyStage -and $hasTextStage -and $hasClickStage -and
-    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $occlusionOk -and $blockedPreconditionOk -and $failureRecordOk -and $functionResolutionOk -and $harnessLoadOk)
+    $focusOk -and $guardEvidenceOk -and $shotOk -and $attemptOk -and $partialOk -and $emptyReleaseOk -and $strictOk -and $shotSelectionOk -and $occlusionOk -and $blockedPreconditionOk -and $failureRecordOk -and $evidenceRetainedOk -and $selectionOk -and $functionResolutionOk -and $harnessLoadOk)
 $out = [ordered]@{
     schemaVersion = 1
     at = [DateTime]::UtcNow.ToString('o')
@@ -273,7 +284,8 @@ $out = [ordered]@{
         ready = $blockedReadyFixture; readyIdentity = $blockedIdentityReady; launchIdentity = $blockedIdentityReady; postIdentity = $blockedIdentityReady
         actionStartUtc = $blockedStart; actionEndUtc = $blockedEnd
         engineStartUtc = $blockedEngineStart; engineEndUtc = $blockedEngineEnd
-        failureRecords = [ordered]@{ early = $failureEarly; partial = $failurePartial; post = $failurePost; earlyEntered = $failureRecordOk }
+        failureRecords = [ordered]@{ early = $failureEarly; partial = $failurePartial; post = $failurePost; earlyEntered = $failureRecordOk; evidenceRetained = $failureEvidence }
+        guardSelection = [ordered]@{ thisRoundFailure = $selFailure; formalOnZero = $selFormal; missingThisRound = $selMissing }
     }
     checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount

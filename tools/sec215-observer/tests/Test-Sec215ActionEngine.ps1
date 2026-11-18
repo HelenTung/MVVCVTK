@@ -143,27 +143,19 @@ try {
     Add-Check 'child_window_refused_activation' ($null -ne $blockedReady -and $blockedReady.activationAttempted -eq $true -and $blockedReady.activationRefused -eq $true -and [int64]$blockedReady.foregroundAfterAttempt -ne [int64]$blockedReady.hwnd) $(if ($blockedReady) { 'setResult=' + $blockedReady.setForegroundWindowResult + ' foreground=' + $blockedReady.foregroundAfterAttempt + ' target=' + $blockedReady.hwnd } else { 'no ready file' })
 
     $guardOut = Join-Path $EvidenceDir 'guard-negative.json'
+    $guardFailurePath = Join-Path $EvidenceDir ('guard-failure-' + [guid]::NewGuid().ToString('N') + '.json')
     $guardStdout = Join-Path $EvidenceDir 'guard.stdout.log'
     $guardStderr = Join-Path $EvidenceDir 'guard.stderr.log'
-    $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut)
+    $guardArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stub-InputGuardNegative.ps1'), '-WindowPid', [string]$windowPid, '-Title', $title, '-OutPath', $guardOut, '-FailurePath', $guardFailurePath)
     if ($decoyPid -gt 0) { $guardArgs += @('-DecoyPid', [string]$decoyPid, '-DecoyTitle', $decoyTitle, '-DecoyHwnd', [string][int64]$decoyReady.hwnd) }
     $guardProcess = Start-Process -FilePath $pwsh -ArgumentList $guardArgs -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $guardStdout -RedirectStandardError $guardStderr
-    $guard = Read-Json $guardOut
-    $guardResultPath = $guardOut
-    if ($null -eq $guard) {
-        $fallback = $guardOut + '.failure.json'
-        if (Test-Path -LiteralPath $fallback -PathType Leaf) {
-            $guard = Read-Json $fallback
-            if ($null -ne $guard) { $guardResultPath = $fallback }
-        } else {
-            $alternates = @(Get-ChildItem -LiteralPath (Split-Path -Parent $guardOut) -Filter ((Split-Path -Leaf $guardOut) + '.failure-*.json') -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1)
-            if ($alternates.Count -gt 0) {
-                $guard = Read-Json $alternates[0].FullName
-                if ($null -ne $guard) { $guardResultPath = $alternates[0].FullName }
-            }
-        }
-    }
-    $guardInvocation = New-Sec215ActionGuardInvocationRecord -ExitCode $guardProcess.ExitCode -StdoutPath $guardStdout -StderrPath $guardStderr -ResultPath $guardResultPath -Result $guard
+    $guardFormalResult = Read-Json $guardOut
+    $guardFailureResult = $null
+    if ($guardProcess.ExitCode -ne 0 -and (Test-Path -LiteralPath $guardFailurePath -PathType Leaf)) { $guardFailureResult = Read-Json $guardFailurePath }
+    $guardSelection = Resolve-Sec215ActionGuardResult -ExitCode $guardProcess.ExitCode -FormalPath $guardOut -FormalResult $guardFormalResult -FailurePath $guardFailurePath -FailureResult $guardFailureResult
+    $guard = $guardSelection.result
+    $guardResultPath = $guardSelection.path
+    $guardInvocation = New-Sec215ActionGuardInvocationRecord -ExitCode $guardProcess.ExitCode -StdoutPath $guardStdout -StderrPath $guardStderr -ResultPath $guardResultPath -Result $guard -FormalPath $guardOut -FormalResult $guardFormalResult -FailurePath $guardFailurePath -FailureResult $guardFailureResult -Selected $guardSelection.selected
     Write-Json (Join-Path $EvidenceDir 'guard-invocation.json') $guardInvocation
     $guardResults = if ($guard) { @($guard.results) } else { @() }
     $decoyOk = ($decoyPid -gt 0 -and $null -ne $decoyReady -and [int64]$decoyReady.hwnd -gt 0 -and $null -ne $targetRegistration -and $null -ne $targetRegistration.decoy -and [int64]$targetRegistration.decoy.hwnd -eq [int64]$decoyReady.hwnd -and $null -ne $targetRegistration.decoy.identity)
@@ -174,7 +166,7 @@ try {
     $guardAttributionOk = $guardAdmission.attributionOk
     $guardPreemptorOk = $guardAdmission.preemptorOk
     $guardZeroSend = $guardAdmission.zeroSend
-    Add-Check 'input_guard_negative' $guardPass ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk + $(if ($guard -and [string]$guard.firstCause) { ' cause=' + [string]$guard.firstCause + ' stage=' + [string]$guard.stage } else { '' }))
+    Add-Check 'input_guard_negative' $guardPass ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' selected=' + $guardSelection.selected + ' formalExists=' + $guardInvocation.formal.exists + ' failureExists=' + $guardInvocation.failure.exists + ' failurePath=' + $guardFailurePath + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk + $(if ($guard -and [string]$guard.firstCause) { ' cause=' + [string]$guard.firstCause + ' stage=' + [string]$guard.stage } else { '' }))
 
     if ($blockedPid -gt 0) {
         $blockedCallStart = (Get-Date).ToUniversalTime().ToString('o')
@@ -269,7 +261,7 @@ try {
         $roundStop = [ordered]@{
             intentId = 'guard-negative'; exitCode = $guardInvocation.exitCode
             resultAvailable = [bool]$guardInvocation.result.parsed; stopRequired = $true
-            error = 'guard negative not pass: cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk + $(if ($guard -and [string]$guard.firstCause) { ' cause=' + [string]$guard.firstCause + ' stage=' + [string]$guard.stage } else { '' })
+            error = 'guard negative not pass: selected=' + $guardSelection.selected + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk + $(if ($guard -and [string]$guard.firstCause) { ' cause=' + [string]$guard.firstCause + ' stage=' + [string]$guard.stage } else { '' })
             inputSent = $null; sendAttemptCount = $null; sendSuccessCount = $null
             unreleasedKeyCount = $null; unreleasedMouseCount = $null; inputEvidence = $null
         }

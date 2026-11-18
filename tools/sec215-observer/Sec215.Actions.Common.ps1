@@ -290,16 +290,37 @@ function Get-Sec215ActionInputEvidence {
     return @($script:Sec215ActionInputEvidence.ToArray())
 }
 
+function Resolve-Sec215ActionGuardResult {
+    param([int]$ExitCode, [string]$FormalPath = '', $FormalResult = $null, [string]$FailurePath = '', $FailureResult = $null)
+    $selected = 'none'
+    $path = ''
+    $result = $null
+    $reason = ''
+    if ($ExitCode -ne 0) {
+        if ($null -ne $FailureResult) { $selected = 'failure'; $path = $FailurePath; $result = $FailureResult; $reason = 'this-round failure result' }
+        else { $reason = 'this-round failure result missing' }
+    } else {
+        if ($null -ne $FormalResult) { $selected = 'formal'; $path = $FormalPath; $result = $FormalResult; $reason = 'formal result' }
+        else { $reason = 'formal result missing' }
+    }
+    return [ordered]@{ selected = $selected; path = $path; result = $result; reason = $reason }
+}
+
 # Traceable record for one guard-negative child run: exit code, redirected stdout, redirected
 # stderr and whether the result file was produced/parsed. A missing result is explicit.
 function New-Sec215ActionGuardInvocationRecord {
-    param([int]$ExitCode, [string]$StdoutPath, [string]$StderrPath, [string]$ResultPath, $Result)
+    param([int]$ExitCode, [string]$StdoutPath, [string]$StderrPath, [string]$ResultPath, $Result,
+          [string]$FormalPath = '', $FormalResult = $null, [string]$FailurePath = '', $FailureResult = $null, [string]$Selected = 'none')
     function Get-StreamRecord([string]$Path) {
         if (-not [string]::IsNullOrWhiteSpace($Path) -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
             $file = Get-Item -LiteralPath $Path
             return [ordered]@{ path = $Path; exists = $true; bytes = [int64]$file.Length; sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
         }
         return [ordered]@{ path = $Path; exists = $false; bytes = 0; sha256 = $null }
+    }
+    function Get-ArtifactRecord([string]$Path, $Parsed) {
+        $stream = Get-StreamRecord $Path
+        return [ordered]@{ path = $stream.path; exists = $stream.exists; bytes = $stream.bytes; sha256 = $stream.sha256; parsed = ($null -ne $Parsed); pass = if ($null -ne $Parsed) { [bool]$Parsed.pass } else { $null } }
     }
     $resultExists = (-not [string]::IsNullOrWhiteSpace($ResultPath)) -and (Test-Path -LiteralPath $ResultPath -PathType Leaf)
     return [ordered]@{
@@ -309,6 +330,9 @@ function New-Sec215ActionGuardInvocationRecord {
         stdout = Get-StreamRecord $StdoutPath
         stderr = Get-StreamRecord $StderrPath
         result = [ordered]@{ path = $ResultPath; exists = $resultExists; parsed = ($null -ne $Result); pass = if ($null -ne $Result) { [bool]$Result.pass } else { $null } }
+        formal = Get-ArtifactRecord $FormalPath $FormalResult
+        failure = Get-ArtifactRecord $FailurePath $FailureResult
+        selected = $Selected
         missingResult = ($null -eq $Result)
     }
 }
@@ -672,7 +696,7 @@ function Test-Sec215ActionBlockedPrecondition {
 # late exception keeps already entered cases (unknown fields stay null); an early focus
 # failure legitimately records zero entered cases.
 function New-Sec215ActionGuardFailureRecord {
-    param([string]$FirstCause, [string]$Stage, $Target, $Decoy, $CaseState = @{}, [int]$EnteredCases = 0, $Results = @())
+    param([string]$FirstCause, [string]$Stage, $Target, $Decoy, $CaseState = @{}, [int]$EnteredCases = 0, $Results = @(), $Evidence = @())
     $names = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
     $perCase = @()
     foreach ($name in $names) {
@@ -695,7 +719,7 @@ function New-Sec215ActionGuardFailureRecord {
         decoy = $Decoy
         results = @($Results)
         perCase = @($perCase)
-        evidence = @()
+        evidence = @($Evidence)
         stageChecks = [ordered]@{}
         attributionChecks = [ordered]@{}
         preemptorChecks = [ordered]@{}

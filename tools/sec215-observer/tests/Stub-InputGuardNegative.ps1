@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory = $true)][string]$OutPath,
     [int]$DecoyPid = 0,
     [string]$DecoyTitle = '',
-    [int64]$DecoyHwnd = 0
+    [int64]$DecoyHwnd = 0,
+    [string]$FailurePath = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -22,14 +23,17 @@ $script:Sec215CompletedResults = New-Object System.Collections.Generic.List[obje
 
 function Write-StubFailure([string]$Stage, $ErrorRecord) {
     try {
+        $evidence = @()
+        try { $evidence = @(Get-Sec215ActionInputEvidence) } catch {}
         $failure = New-Sec215ActionGuardFailureRecord -FirstCause ([string]$ErrorRecord.Exception.Message) -Stage $Stage `
             -Target ([ordered]@{ hwnd = [int64]$script:Sec215TargetHwnd; pid = [int]$script:Sec215TargetPid; identity = $script:Sec215TargetIdentity }) `
             -Decoy ([ordered]@{ hwnd = [int64]$DecoyHwnd; pid = [int]$DecoyPid; identity = $script:Sec215DecoyIdentity }) `
-            -CaseState $script:Sec215CaseState -EnteredCases $script:Sec215EnteredCases -Results $script:Sec215CompletedResults.ToArray()
-        $writePath = $OutPath
-        if (Test-Path -LiteralPath $OutPath -PathType Leaf) {
-            $writePath = $OutPath + '.failure.json'
-            if (Test-Path -LiteralPath $writePath -PathType Leaf) { $writePath = $OutPath + '.failure-' + [guid]::NewGuid().ToString('N') + '.json' }
+            -CaseState $script:Sec215CaseState -EnteredCases $script:Sec215EnteredCases -Results $script:Sec215CompletedResults.ToArray() -Evidence $evidence
+        $writePath = $FailurePath
+        if ([string]::IsNullOrWhiteSpace($writePath)) { $writePath = $OutPath }
+        if (Test-Path -LiteralPath $writePath -PathType Leaf) {
+            # Never overwrite an existing formal output or an earlier artifact.
+            $writePath = $writePath + '.failure-' + [guid]::NewGuid().ToString('N') + '.json'
         }
         Write-Sec215AtomicJson -Path $writePath -Value $failure
     } catch {}
