@@ -683,10 +683,37 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     idle.isOverlayVisible = m_config.isOverlayVisible;
     SetState(std::move(idle));
 
-    // 以下为无异常的状态提交与对象复位：先移走回调再通知，避免重入迭代。
-    auto requests = std::move(m_requests);
+    // 两段式取消：先在完全不动 m_requests 的前提下预构造所有 Cancelled
+    // 结果与回调槽位。任一步分配失败时 cancelled 自动析构，m_requests、
+    // m_isAttached 与全部挂起回调 100% 原封保留，Host 可无损重试。
+    struct PreparedCancel final {
+        SurfaceDeterminationCallback callback;
+        SurfaceDeterminationResult result;
+    };
+    std::vector<PreparedCancel> cancelled;
+    cancelled.resize(m_requests.size());
+    {
+        const auto resultRevision = m_resultRevision;
+        std::size_t index = 0;
+        for (auto& item : m_requests) {
+            auto& request = item.second;
+            auto result = BuildResult(item.first, SurfaceResultStatus::Cancelled,
+                SurfaceFailureReason::Cancelled, request.source && request.source->data
+                    ? request.source->data->self : DataRevisionRef{}, resultRevision, 0, 0,
+                "Surface request was cancelled by detach.");
+            result.purpose = SurfaceContract::GetPurpose(request.params);
+            result.resultScope = request.params.resultScope;
+            cancelled[index++].result = std::move(result);
+        }
+    }
+
+    // 预构造全部成功后进入无异常提交段：按原顺序以 noexcept 的
+    // std::function::swap 移走回调，不再移动整个 std::map。
+    std::size_t cancelIndex = 0;
+    for (auto& item : m_requests) {
+        cancelled[cancelIndex++].callback.swap(item.second.onComplete);
+    }
     m_requests.clear();
-    const auto resultRevision = m_resultRevision;
     m_latestRequestId = 0;
     m_activeSource.reset(); m_activeViews.clear();
     m_sourceScopes.clear();
@@ -695,15 +722,15 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     m_service.reset(); m_views.reset(); m_data.reset();
     m_host.reset(); m_ownerThread = {};
     m_isAttached = false; m_isDetaching = false; m_isStaleCleanupPending = false;
-    for (auto& item : requests) {
-        auto& request = item.second;
-        auto result = BuildResult(item.first, SurfaceResultStatus::Cancelled,
-            SurfaceFailureReason::Cancelled, request.source && request.source->data
-                ? request.source->data->self : DataRevisionRef{}, resultRevision, 0, 0,
-            "Surface request was cancelled by detach.");
-        result.purpose = SurfaceContract::GetPurpose(request.params);
-        result.resultScope = request.params.resultScope;
-        SendComplete(std::move(request.onComplete), std::move(result));
+    // 解绑状态已提交，再在 owner 线程直接逐个发送；跳过 SendComplete 的
+    // make_shared/闭包路径（Cancelled 时其语义等价于直接调用回调），
+    // 并隔离用户回调自身异常。
+    for (auto& item : cancelled) {
+        if (!item.callback) continue;
+        try {
+            item.callback(std::move(item.result));
+        } catch (...) {
+        }
     }
     return true;
 }

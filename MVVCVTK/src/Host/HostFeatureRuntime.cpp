@@ -632,7 +632,18 @@ public:
             if (found == m_lifetime->observers.end()) return false;
             // 先移除本地记录，闭包析构重入 Detach 时不会重复操作该 ID。
             m_lifetime->observers.erase(found);
-            return data->DetachDataChange(observerId);
+            // 底层取锁/删除可能抛异常：把 ID 放回本地列表后再传播，保证
+            // DetachHost 重试或 FeatureLifetime::Stop() 仍能再次触达同一 ID。
+            try {
+                return data->DetachDataChange(observerId);
+            } catch (...) {
+                if (std::find(m_lifetime->observers.begin(),
+                        m_lifetime->observers.end(), observerId)
+                    == m_lifetime->observers.end()) {
+                    m_lifetime->observers.push_back(observerId);
+                }
+                throw;
+            }
         }
 
     private:
