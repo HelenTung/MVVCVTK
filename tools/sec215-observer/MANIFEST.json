@@ -178,8 +178,8 @@
     },
     {
       "path": "sec215-observer/Sec215.Common.ps1",
-      "bytes": 5200,
-      "sha256": "BFEFCD6A6ECAB16BBC5425539B72F1652562CE2723E645A1574000EBB14732D3"
+      "bytes": 5797,
+      "sha256": "ED537686FFC9F83F71E44D6D8DF7B135E9F510EE6E6B89DC6E66A34736F7457A"
     },
     {
       "path": "sec215-observer/sec215.config.json",
