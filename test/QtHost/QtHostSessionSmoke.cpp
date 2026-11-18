@@ -2140,6 +2140,65 @@ bool BuildSceneCameraTest()
             && getArrayNear(left.clippingRange, right.clippingRange);
     };
 
+    // 体产物就绪可能落在“只偿还已领帧、不重建 stage”的 SendFrame 分支，场景
+    // 快照会滞后一帧；策略安装时的相机初始化也可能在随后一帧内才完成。先强制
+    // 连续两帧重建 stage，确认两个 View 的场景相机快照与各自 active camera
+    // 逐字段一致，再固定测试相机。后续断言保持原样，避免把异步初始化误判为
+    // 对端相机漂移。
+    const auto getLiveCameraState = [](vtkCamera* value) {
+        HostCameraState state;
+        if (!value) return state;
+        std::copy_n(value->GetPosition(),
+            state.position.size(), state.position.begin());
+        std::copy_n(value->GetFocalPoint(),
+            state.focalPoint.size(), state.focalPoint.begin());
+        std::copy_n(value->GetViewUp(),
+            state.viewUp.size(), state.viewUp.begin());
+        std::copy_n(value->GetClippingRange(),
+            state.clippingRange.size(), state.clippingRange.begin());
+        state.parallelScale = value->GetParallelScale();
+        state.viewAngle = value->GetViewAngle();
+        state.isParallel = value->GetParallelProjection() != 0;
+        return state;
+    };
+    const auto getLiveEndpointCamera = [&endpoints](const std::string& id) {
+        const auto found = std::find_if(
+            endpoints.begin(), endpoints.end(),
+            [&id](const HostRenderViewEndpoint& current) {
+                return current.id == id;
+            });
+        return found != endpoints.end() && found->renderer
+            ? found->renderer->GetActiveCamera() : nullptr;
+    };
+    const auto getCamerasSettled = [&]() {
+        const auto mainState = views.GetSceneViewState(target);
+        const auto peerState = views.GetSceneViewState(peerTarget);
+        auto* mainCamera = getLiveEndpointCamera("scene-camera");
+        auto* peerCamera = getLiveEndpointCamera("scene-camera-peer");
+        return mainState && mainState->camera
+            && peerState && peerState->camera
+            && mainCamera && peerCamera
+            && getCameraEqual(*mainState->camera, getLiveCameraState(mainCamera))
+            && getCameraEqual(*peerState->camera, getLiveCameraState(peerCamera));
+    };
+    int settledFrames = 0;
+    const auto settleDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(5);
+    while (settledFrames < 2
+        && std::chrono::steady_clock::now() < settleDeadline) {
+        const auto settlePort = views.GetFeaturePort("scene-camera");
+        const auto epochBefore = committedEpoch;
+        if (!settlePort || !settlePort->SetRenderNeeded()
+            || !SendFrame(views, committedEpoch)) return false;
+        // Deferred/Unchanged 没有重建 stage，同一快照不能算作“连续稳定”。
+        if (committedEpoch == epochBefore) {
+            settledFrames = 0;
+            continue;
+        }
+        settledFrames = getCamerasSettled() ? settledFrames + 1 : 0;
+    }
+    if (settledFrames < 2) return false;
+
     const auto peerBefore = views.GetSceneViewState(peerTarget);
     auto* camera = endpoint->renderer->GetActiveCamera();
     if (!peerBefore || !peerBefore->camera || !camera) return false;
