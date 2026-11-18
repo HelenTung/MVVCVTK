@@ -516,6 +516,9 @@ private:
     InputPort m_inputPort;
     CaptureGuardDirectory m_captureDirectory;
     std::vector<std::shared_ptr<Binding>> m_featureBindings;
+    // Owner ids whose AttachInput is in flight on the owner thread; synchronous
+    // bindings-changed callbacks must not re-attach the same id.
+    std::vector<std::string> m_inFlightFeatureIds;
     std::shared_ptr<Binding> m_hostBinding;
     std::vector<InstalledRoute> m_installedRoutes;
     std::size_t m_dispatchDepth = 0;
@@ -688,6 +691,27 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
     const std::string featureId = binding.featureId;
     std::shared_ptr<Binding> value;
     try {
+        // Reentry guard: the feature-level and controller-level bindings-changed
+        // callbacks run synchronously before this attempt publishes. A nested
+        // attach with the same owner id would publish first and then be erased by
+        // this attempt's id-based rollback, leaving a split binding. Reject it
+        // while this attempt is in flight and release the slot on every exit so a
+        // later same-id retry still works.
+        if (std::find(m_inFlightFeatureIds.begin(), m_inFlightFeatureIds.end(),
+                featureId) != m_inFlightFeatureIds.end()) {
+            return false;
+        }
+        struct InFlightGuard final {
+            std::vector<std::string>& ids;
+            const std::string id;
+            ~InFlightGuard()
+            {
+                const auto found = std::find(ids.begin(), ids.end(), id);
+                if (found != ids.end()) ids.erase(found);
+            }
+        } inFlight{ m_inFlightFeatureIds, featureId };
+        (void)inFlight;
+        m_inFlightFeatureIds.push_back(featureId);
         value = std::make_shared<Binding>();
         value->id = m_nextBindingId++;
         value->featureId = std::move(binding.featureId);
@@ -735,8 +759,9 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
     catch (...) {
         // Publish is atomic: if the post-insert notification throws, remove the
         // exact entry inserted by this attempt before revoking its actions. The
-        // owner id is unique per feature here, so existing bindings are untouched
-        // and a same-id retry can succeed.
+        // in-flight guard rejected same-id nested attaches, so RemoveOwner only
+        // revokes actions registered by this attempt; existing bindings stay
+        // untouched and a same-id retry can succeed.
         if (value) {
             const auto inserted = std::find(
                 m_featureBindings.begin(), m_featureBindings.end(), value);

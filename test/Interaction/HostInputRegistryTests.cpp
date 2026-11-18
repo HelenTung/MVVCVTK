@@ -10,6 +10,7 @@
 #include "Interaction/Internal/InteractionRoutingTypes.h"
 #include "ViewContext.h"
 
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -43,6 +44,19 @@ void SetExpect(bool isExpected, const char* message, int& failureCount)
         std::cerr << message << '\n';
         ++failureCount;
     }
+}
+
+bool HasAction(
+    const InteractionController& controller,
+    const std::string& actionId,
+    const std::string& ownerId)
+{
+    const auto actions = controller.GetActions();
+    return std::any_of(
+        actions.begin(), actions.end(),
+        [&](const InteractionActionInfo& info) {
+            return info.actionId == actionId && info.ownerId == ownerId;
+        });
 }
 
 InteractionEvent BuildEvent(InteractionEventKind kind)
@@ -1158,28 +1172,55 @@ void StartTriggerDispositionHostIsolationCase(int& failureCount)
 }
 
 // B5: the post-publish bindings notification may throw; the inserted binding
-// must be rolled back exactly so the same feature id can retry.
+// must be rolled back exactly, other owners must stay live, and the same
+// feature id must retry.
 void StartAttachNotifyRollbackCase(int& failureCount)
 {
     auto views = std::make_shared<HostRouteStub>();
-    auto context = std::make_shared<ViewContextStub>();
-    views->CreateView("primary", HostRenderViewRole::Primary3D, context);
+    auto context = std::make_shared<ViewContextStub>(true);
+    views->CreateView(
+        "primary", HostRenderViewRole::Primary3D, context,
+        HostInputMode::HostInjected);
     HostInputRegistry registry(views->GetViewDirectory());
     HostViewTargets all;
     all.viewIds = { "primary" };
     SetExpect(registry.Start(all),
         "Notify rollback fixture should start.", failureCount);
     auto controller = registry.GetController();
+
+    int keepInputs = 0;
     HostInputBinding keep;
     keep.featureId = "feature.notify.keep";
     keep.targetViews = all;
-    keep.onInput = [](const InteractionEvent&) { return InteractionResult{}; };
+    keep.onInput = [&](const InteractionEvent&) {
+        ++keepInputs;
+        return InteractionResult{};
+    };
+    InteractionActionInfo keepAction;
+    keepAction.actionId = "keep.action";
+    keep.actions.push_back(keepAction);
     SetExpect(registry.GetFeaturePort().AttachInput(keep),
         "Existing binding should attach.", failureCount);
+    const bool isKeepActionLive =
+        HasAction(*controller, "keep.action", "feature.notify.keep");
+
+    HostInputEvent probe;
+    probe.viewId = "primary";
+    probe.kind = HostInputKind::PrimaryPress;
+    probe.x = 12;
+    probe.y = 34;
+    const int keepBefore = keepInputs;
+    const bool isKeepRouteLive =
+        registry.SendInput(probe).isSucceeded && keepInputs == keepBefore + 1;
+
     HostInputBinding notify;
     notify.featureId = "feature.notify.throw";
     notify.targetViews = all;
     notify.onInput = [](const InteractionEvent&) { return InteractionResult{}; };
+    InteractionActionInfo failAction;
+    failAction.actionId = "fail.action";
+    notify.actions.push_back(failAction);
+
     int notifyThrows = 0;
     InteractionControllerAccess::SetBindingsChanged(*controller, [&] {
         ++notifyThrows;
@@ -1187,12 +1228,115 @@ void StartAttachNotifyRollbackCase(int& failureCount)
     });
     const bool isRejected = !registry.GetFeaturePort().AttachInput(notify);
     InteractionControllerAccess::SetBindingsChanged(*controller, {});
+
+    const bool isRollbackExact =
+        isRejected && notifyThrows == 1
+        && HasAction(*controller, "keep.action", "feature.notify.keep")
+        && !HasAction(*controller, "fail.action", "feature.notify.throw");
+    const int keepAfter = keepInputs;
+    const bool isKeepStillRouted =
+        registry.SendInput(probe).isSucceeded && keepInputs == keepAfter + 1;
+
     const bool isRetried = registry.GetFeaturePort().AttachInput(notify);
-    const bool isKeepDetached = registry.GetFeaturePort().DetachInput("feature.notify.keep");
-    const bool isRetryDetached = registry.GetFeaturePort().DetachInput("feature.notify.throw");
-    SetExpect(isRejected && notifyThrows == 1 && isRetried
-            && isKeepDetached && isRetryDetached,
-        "A throwing bindings notification must roll back only its own entry and allow retry.",
+    const bool isRetryActionLive =
+        isRetried
+        && HasAction(*controller, "fail.action", "feature.notify.throw")
+        && HasAction(*controller, "keep.action", "feature.notify.keep");
+
+    const bool isKeepDetached =
+        registry.GetFeaturePort().DetachInput("feature.notify.keep");
+    const bool isRetryDetached =
+        registry.GetFeaturePort().DetachInput("feature.notify.throw");
+    const bool isDetachedClean =
+        isKeepDetached && isRetryDetached
+        && !HasAction(*controller, "keep.action", "feature.notify.keep")
+        && !HasAction(*controller, "fail.action", "feature.notify.throw");
+    SetExpect(isKeepActionLive && isKeepRouteLive && isRollbackExact
+            && isKeepStillRouted && isRetryActionLive && isDetachedClean,
+        "A throwing bindings notification must keep other owners alive and allow same-id retry.",
+        failureCount);
+    registry.Stop();
+}
+
+// B5: the feature-level onBindingsChanged callback runs before this attempt is
+// published. A nested same-id attach must be rejected while the outer attempt is
+// in flight; otherwise the outer rollback's id-based RemoveOwner would erase the
+// nested actions and leave a split binding behind.
+void StartAttachReentryGuardCase(int& failureCount)
+{
+    auto views = std::make_shared<HostRouteStub>();
+    auto context = std::make_shared<ViewContextStub>(true);
+    views->CreateView(
+        "primary", HostRenderViewRole::Primary3D, context,
+        HostInputMode::HostInjected);
+    HostInputRegistry registry(views->GetViewDirectory());
+    HostViewTargets all;
+    all.viewIds = { "primary" };
+    SetExpect(registry.Start(all),
+        "Reentry guard fixture should start.", failureCount);
+    auto controller = registry.GetController();
+
+    HostInputBinding keep;
+    keep.featureId = "feature.reentry.keep";
+    keep.targetViews = all;
+    keep.onInput = [](const InteractionEvent&) { return InteractionResult{}; };
+    InteractionActionInfo keepAction;
+    keepAction.actionId = "reentry.keep.action";
+    keep.actions.push_back(keepAction);
+    SetExpect(registry.GetFeaturePort().AttachInput(keep),
+        "Reentry guard keeper should attach.", failureCount);
+
+    HostInputBinding nested;
+    nested.featureId = "feature.reentry.outer";
+    nested.targetViews = all;
+    nested.onInput = [](const InteractionEvent&) { return InteractionResult{}; };
+    InteractionActionInfo innerAction;
+    innerAction.actionId = "reentry.inner.action";
+    nested.actions.push_back(innerAction);
+
+    HostInputBinding outer;
+    outer.featureId = "feature.reentry.outer";
+    outer.targetViews = all;
+    outer.onInput = [](const InteractionEvent&) { return InteractionResult{}; };
+    InteractionActionInfo outerAction;
+    outerAction.actionId = "reentry.outer.action";
+    outer.actions.push_back(outerAction);
+
+    int reentryAttempts = 0;
+    bool isNestedRejected = false;
+    outer.onBindingsChanged = [&](const std::vector<EffectiveBinding>&) {
+        ++reentryAttempts;
+        isNestedRejected =
+            !registry.GetFeaturePort().AttachInput(nested);
+        throw std::runtime_error("reentry callback");
+    };
+    const bool isOuterRejected =
+        !registry.GetFeaturePort().AttachInput(outer);
+    outer.onBindingsChanged = {};
+
+    const bool isReentryClean =
+        isOuterRejected && reentryAttempts == 1 && isNestedRejected
+        && HasAction(*controller, "reentry.keep.action", "feature.reentry.keep")
+        && !HasAction(*controller, "reentry.outer.action", "feature.reentry.outer")
+        && !HasAction(*controller, "reentry.inner.action", "feature.reentry.outer");
+
+    const bool isRetried = registry.GetFeaturePort().AttachInput(outer);
+    const bool isRetryActionLive =
+        isRetried
+        && HasAction(*controller, "reentry.outer.action", "feature.reentry.outer")
+        && !HasAction(*controller, "reentry.inner.action", "feature.reentry.outer")
+        && HasAction(*controller, "reentry.keep.action", "feature.reentry.keep");
+
+    const bool isKeepDetached =
+        registry.GetFeaturePort().DetachInput("feature.reentry.keep");
+    const bool isRetryDetached =
+        registry.GetFeaturePort().DetachInput("feature.reentry.outer");
+    const bool isDetachedClean =
+        isKeepDetached && isRetryDetached
+        && !HasAction(*controller, "reentry.keep.action", "feature.reentry.keep")
+        && !HasAction(*controller, "reentry.outer.action", "feature.reentry.outer");
+    SetExpect(isReentryClean && isRetryActionLive && isDetachedClean,
+        "A nested same-id attach must be rejected without erasing other owners and allow retry.",
         failureCount);
     registry.Stop();
 }
@@ -1215,5 +1359,6 @@ int HostInputRegistrySuite::GetFailCount() const
     StartTriggerDispositionRouteCase(failureCount);
     StartTriggerDispositionHostIsolationCase(failureCount);
     StartAttachNotifyRollbackCase(failureCount);
+    StartAttachReentryGuardCase(failureCount);
     return failureCount;
 }
