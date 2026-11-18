@@ -152,17 +152,57 @@ $admissionWrong = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFix
 $admissionZero = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFixture $childZero) -GuardInvocation $fakeGuardInvocation -DecoyOk $true -ExpectedCases 7).pass
 $admissionMatch = (Test-Sec215ActionGuardAdmission -Guard (New-GuardAdmissionFixture $childMatch) -GuardInvocation $fakeGuardInvocation -DecoyOk $true -ExpectedCases 7).pass
 $occlusionOk = ((-not $childWrong) -and (-not $admissionWrong) -and (-not $childZero) -and (-not $admissionZero) -and $childMatch -and $admissionMatch)
-$blockedReadyFixture = [ordered]@{ pid = 300; hwnd = 3001; activationAttempted = $true; activationRefused = $true; foregroundAfterAttempt = 9999 }
+$blockedReadyFixture = [ordered]@{ pid = 300; hwnd = 3001; at = '2026-11-18T00:00:00.0000000Z'; activationAttempted = $true; activationRefused = $true; foregroundAfterAttempt = 9999 }
 $blockedIdentityReady = [ordered]@{ pid = 300; processStartTimeUtc = '2026-11-18T00:00:00.0000000Z'; executablePath = 'C:\fake\pwsh.exe' }
-$blockedIdentityAction = [ordered]@{ pid = 300; processStartTimeUtc = '2026-11-18T00:00:00.0000000Z'; executablePath = 'C:\fake\pwsh.exe' }
 $blockedIdentityChanged = [ordered]@{ pid = 301; processStartTimeUtc = '2026-11-18T00:00:01.0000000Z'; executablePath = 'C:\fake\pwsh.exe' }
-$focusRefusedHeld = @([ordered]@{ hwnd = 3001; foreground = $false; setResult = $true }, [ordered]@{ hwnd = 3001; foreground = $false; setResult = $true })
-$focusActivatedLater = @([ordered]@{ hwnd = 3001; foreground = $false; setResult = $true }, [ordered]@{ hwnd = 3001; foreground = $true; setResult = $true })
-$blockedRefused = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityAction -FocusEvidence $focusRefusedHeld
-$blockedActivated = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityAction -FocusEvidence $focusActivatedLater
-$blockedIdentityMismatch = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityChanged -FocusEvidence $focusRefusedHeld
-$blockedEvidenceMissing = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -ActionIdentity $blockedIdentityAction -FocusEvidence @()
-$blockedPreconditionOk = ($blockedRefused.ok -eq $true -and $blockedRefused.classification -eq 'refused-and-held' -and $blockedActivated.ok -eq $false -and $blockedActivated.classification -eq 'initially-refused-then-activated' -and $blockedIdentityMismatch.ok -eq $false -and $blockedIdentityMismatch.classification -eq 'identity-mismatch' -and $blockedEvidenceMissing.ok -eq $false -and $blockedEvidenceMissing.classification -eq 'evidence-incomplete')
+$blockedStart = '2026-11-18T00:00:00.5000000Z'
+$blockedEnd = '2026-11-18T00:00:03.0000000Z'
+$focusRefusedHeld = @([ordered]@{ at = '2026-11-18T00:00:01.0000000Z'; hwnd = 3001; foreground = $false; setResult = $true }, [ordered]@{ at = '2026-11-18T00:00:02.0000000Z'; hwnd = 3001; foreground = $false; setResult = $true })
+$focusActivatedLater = @([ordered]@{ at = '2026-11-18T00:00:01.0000000Z'; hwnd = 3001; foreground = $false; setResult = $true }, [ordered]@{ at = '2026-11-18T00:00:02.0000000Z'; hwnd = 3001; foreground = $true; setResult = $true })
+$focusMissingTime = @([ordered]@{ hwnd = 3001; foreground = $false; setResult = $true })
+$focusReversed = @([ordered]@{ at = '2026-11-18T00:00:00.1000000Z'; hwnd = 3001; foreground = $false; setResult = $true })
+$focusBareHwnd = @([ordered]@{ hwnd = 3001 })
+$blockedRefused = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusRefusedHeld
+$blockedActivated = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusActivatedLater
+$blockedIdentityMismatch = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityChanged -PostIdentity $blockedIdentityChanged -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusRefusedHeld
+$blockedEvidenceMissing = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence @()
+$blockedMissingTime = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusMissingTime
+$blockedReversed = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusReversed
+$blockedBareHwnd = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusBareHwnd
+$blockedRealIdentity = [ordered]@{ pid = 9832; processStartTimeUtc = '2026-11-18T14:39:46.3367000Z'; executablePath = 'C:\fake\pwsh.exe' }
+$blockedRealReady = [ordered]@{ pid = 9832; hwnd = 265120; at = '2026-11-18T14:39:46.9895605Z'; activationAttempted = $true; activationRefused = $true; foregroundAfterAttempt = 461502 }
+$blockedRealFocus = @([ordered]@{ at = '2026-11-18T14:39:51.3785762Z'; hwnd = 265120; foreground = $false; setResult = $true }, [ordered]@{ at = '2026-11-18T14:39:51.4439492Z'; hwnd = 265120; foreground = $true; setResult = $true })
+$blockedReal = Test-Sec215ActionBlockedPrecondition -Ready $blockedRealReady -ReadyIdentity $blockedRealIdentity -LaunchIdentity $blockedRealIdentity -PostIdentity $blockedRealIdentity -ActionStartUtc '2026-11-18T14:39:51.3000000Z' -ActionEndUtc '2026-11-18T14:39:51.6000000Z' -FocusEvidence $blockedRealFocus
+$focusBadBoolean = @([ordered]@{ at = '2026-11-18T00:00:01.0000000Z'; hwnd = 3001; foreground = 'false'; setResult = $true })
+$blockedBadBoolean = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyFixture -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusBadBoolean
+$blockedReadyBadRefusal = [ordered]@{ pid = 300; hwnd = 3001; at = '2026-11-18T00:00:00.0000000Z'; activationAttempted = $true; activationRefused = 'true'; foregroundAfterAttempt = 9999 }
+$blockedBadRefusal = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyBadRefusal -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusRefusedHeld
+$blockedReadyMissingForeground = [ordered]@{ pid = 300; hwnd = 3001; at = '2026-11-18T00:00:00.0000000Z'; activationAttempted = $true; activationRefused = $true }
+$blockedMissingForeground = Test-Sec215ActionBlockedPrecondition -Ready $blockedReadyMissingForeground -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence $focusRefusedHeld
+$blockedRealJson = @'
+{"ready":{"pid":9832,"hwnd":265120,"at":"2026-11-18T14:39:46.9895605Z","activationAttempted":true,"activationRefused":true,"foregroundAfterAttempt":461502},"focus":[{"at":"2026-11-18T14:39:51.3785762Z","hwnd":265120,"foreground":false,"setResult":true},{"at":"2026-11-18T14:39:51.4439492Z","hwnd":265120,"foreground":true,"setResult":true}]}
+'@
+$blockedRealParsed = $blockedRealJson | ConvertFrom-Json
+$blockedRealFromJson = Test-Sec215ActionBlockedPrecondition -Ready $blockedRealParsed.ready -ReadyIdentity $blockedRealIdentity -LaunchIdentity $blockedRealIdentity -PostIdentity $blockedRealIdentity -ActionStartUtc '2026-11-18T14:39:51.3000000Z' -ActionEndUtc '2026-11-18T14:39:51.6000000Z' -FocusEvidence @($blockedRealParsed.focus)
+$blockedRefusedJson = @'
+{"ready":{"pid":300,"hwnd":3001,"at":"2026-11-18T00:00:00Z","activationAttempted":true,"activationRefused":true,"foregroundAfterAttempt":9999},"focus":[{"at":"2026-11-18T00:00:01Z","hwnd":3001,"foreground":false,"setResult":true}]}
+'@
+$blockedRefusedParsed = $blockedRefusedJson | ConvertFrom-Json
+$blockedRefusedFromJson = Test-Sec215ActionBlockedPrecondition -Ready $blockedRefusedParsed.ready -ReadyIdentity $blockedIdentityReady -LaunchIdentity $blockedIdentityReady -PostIdentity $blockedIdentityReady -ActionStartUtc $blockedStart -ActionEndUtc $blockedEnd -FocusEvidence @($blockedRefusedParsed.focus)
+$blockedPreconditionOk = ($blockedRefused.ok -eq $true -and $blockedRefused.classification -eq 'refused-and-held' -and $blockedActivated.ok -eq $false -and $blockedActivated.classification -eq 'initially-refused-then-activated' -and $blockedIdentityMismatch.ok -eq $false -and $blockedIdentityMismatch.classification -eq 'identity-mismatch' -and $blockedEvidenceMissing.ok -eq $false -and $blockedEvidenceMissing.classification -eq 'evidence-incomplete' -and $blockedMissingTime.ok -eq $false -and $blockedMissingTime.classification -eq 'evidence-incomplete' -and $blockedReversed.ok -eq $false -and $blockedReversed.classification -eq 'time-order-invalid' -and $blockedBareHwnd.ok -eq $false -and $blockedBareHwnd.classification -eq 'evidence-incomplete' -and $blockedReal.ok -eq $false -and $blockedReal.classification -eq 'initially-refused-then-activated' -and $blockedBadBoolean.ok -eq $false -and $blockedBadBoolean.classification -eq 'evidence-incomplete' -and $blockedBadRefusal.ok -eq $false -and $blockedBadRefusal.classification -eq 'evidence-incomplete' -and $blockedMissingForeground.ok -eq $false -and $blockedMissingForeground.classification -eq 'evidence-incomplete' -and $blockedRealFromJson.ok -eq $false -and $blockedRealFromJson.classification -eq 'initially-refused-then-activated' -and $blockedRefusedFromJson.ok -eq $true -and $blockedRefusedFromJson.classification -eq 'refused-and-held')
+
+# Structured guard failure: early failure legitimately has zero entered cases; a late failure
+# keeps already entered cases with actual values and leaves unknown fields null.
+$failureEarly = New-Sec215ActionGuardFailureRecord -FirstCause 'synthetic window focus failed' -Stage 'focus-synthetic' -Target ([ordered]@{ hwnd = 0; pid = 0; identity = $null }) -Decoy ([ordered]@{ hwnd = 0; pid = 0; identity = $null }) -CaseState @{} -EnteredCases 0 -Results @()
+$partialState = @{
+    keys = [ordered]@{ name = 'keys'; entered = $true; threw = $true; sendAttemptDelta = 0; sendSuccessDelta = 0; unreleasedKeyCount = 0; unreleasedMouseCount = 0 }
+    text = [ordered]@{ name = 'text'; entered = $true; threw = $null; sendAttemptDelta = $null; sendSuccessDelta = $null; unreleasedKeyCount = $null; unreleasedMouseCount = $null }
+}
+$partialResults = @([ordered]@{ name = 'keys'; threw = $true; sendAttemptDelta = 0; sendSuccessDelta = 0; unreleasedKeyCount = 0; unreleasedMouseCount = 0 })
+$failurePartial = New-Sec215ActionGuardFailureRecord -FirstCause 'late failure' -Stage 'run-negatives' -Target ([ordered]@{ hwnd = 3001; pid = 300; identity = $blockedIdentityReady }) -Decoy ([ordered]@{ hwnd = 3002; pid = 301; identity = $null }) -CaseState $partialState -EnteredCases 2 -Results $partialResults
+$emptyPerCase = @($failureEarly.perCase)
+$partialPerCase = @($failurePartial.perCase)
+$failureRecordOk = ($failureEarly.enteredCases -eq 0 -and @($emptyPerCase | Where-Object { $_.entered -ne $false }).Count -eq 0 -and $failurePartial.enteredCases -eq 2 -and $partialPerCase[0].entered -eq $true -and $partialPerCase[0].sendAttemptDelta -eq 0 -and $partialPerCase[1].entered -eq $true -and $null -eq $partialPerCase[1].sendAttemptDelta -and $partialPerCase[2].entered -eq $false -and $null -eq $partialPerCase[2].sendAttemptDelta -and @($failurePartial.results).Count -eq 1 -and $failurePartial.nativeCounts.known -eq $false -and $null -eq $failurePartial.nativeCounts.attempted)
 
 # The action harness must load the shared action functions itself and resolve the new record
 # helpers before use; no window or input is involved.
@@ -198,7 +238,12 @@ $out = [ordered]@{
     harnessLoad = [ordered]@{ functionResolution = $functionResolutionOk; dotSourceOrder = $harnessLoadOk }
     blockedPrecondition = [ordered]@{
         refused = $blockedRefused; activatedLater = $blockedActivated; identityMismatch = $blockedIdentityMismatch; evidenceMissing = $blockedEvidenceMissing
-        ready = $blockedReadyFixture; readyIdentity = $blockedIdentityReady; actionIdentity = $blockedIdentityAction
+        missingTime = $blockedMissingTime; reversed = $blockedReversed; bareHwnd = $blockedBareHwnd; realSample = $blockedReal
+        badBoolean = $blockedBadBoolean; badRefusal = $blockedBadRefusal; missingForeground = $blockedMissingForeground
+        realSampleFromJson = $blockedRealFromJson; refusedSampleFromJson = $blockedRefusedFromJson
+        ready = $blockedReadyFixture; readyIdentity = $blockedIdentityReady; launchIdentity = $blockedIdentityReady; postIdentity = $blockedIdentityReady
+        actionStartUtc = $blockedStart; actionEndUtc = $blockedEnd
+        failureRecords = [ordered]@{ early = $failureEarly; partial = $failurePartial; earlyEntered = $failureRecordOk }
     }
     checks = [ordered]@{ focus = $focusOk; guardInvocation = $guardEvidenceOk; screenshot = $shotOk; attemptCounters = $attemptOk; partialResult = $partialOk; emptyRelease = $emptyReleaseOk; strictFocus = $strictOk; screenshotSelection = $shotSelectionOk; occlusion = $occlusionOk; blockedPrecondition = $blockedPreconditionOk; harnessLoad = ($functionResolutionOk -and $harnessLoadOk) }
     sendAttemptCount = Get-Sec215ActionSendAttemptCount

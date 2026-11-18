@@ -591,38 +591,102 @@ function Test-Sec215ActionGuardAdmission {
 }
 
 function Test-Sec215ActionBlockedPrecondition {
-    param($Ready, $ReadyIdentity, $ActionIdentity, $FocusEvidence)
+    param($Ready, $ReadyIdentity, $LaunchIdentity, $PostIdentity, [string]$ActionStartUtc = '', [string]$ActionEndUtc = '', $FocusEvidence)
     $reasons = New-Object System.Collections.Generic.List[string]
-    $classification = 'evidence-incomplete'
-    if ($null -eq $Ready) { $reasons.Add('ready record missing') }
+    $structureMissing = $false
+    $timeInvalid = $false
+    $identityMismatch = $false
+    if ($null -eq $Ready) { $structureMissing = $true; $reasons.Add('ready record missing') }
     else {
-        if ($Ready.activationAttempted -ne $true) { $reasons.Add('activation attempt not recorded') }
-        if ($Ready.activationRefused -ne $true) { $reasons.Add('initial activation refusal not recorded') }
-        if ([int64]$Ready.foregroundAfterAttempt -eq [int64]$Ready.hwnd) { $reasons.Add('initial attempt already foreground') }
-        if ([int64]$Ready.hwnd -le 0 -or [int]$Ready.pid -le 0) { $reasons.Add('ready hwnd/pid missing') }
+        if ($Ready.activationAttempted -isnot [bool] -or $Ready.activationAttempted -ne $true) { $structureMissing = $true; $reasons.Add('activation attempt not recorded as boolean true') }
+        if ($Ready.activationRefused -isnot [bool] -or $Ready.activationRefused -ne $true) { $structureMissing = $true; $reasons.Add('initial activation refusal not recorded as boolean true') }
+        if ($null -eq $Ready.foregroundAfterAttempt) { $structureMissing = $true; $reasons.Add('initial foreground readback missing') }
+        else {
+            $parsedForeground = [int64]0
+            if (-not [int64]::TryParse([string]$Ready.foregroundAfterAttempt, [ref]$parsedForeground)) { $structureMissing = $true; $reasons.Add('initial foreground readback not numeric') }
+            elseif ([int64]$parsedForeground -eq [int64]$Ready.hwnd) { $structureMissing = $true; $reasons.Add('initial attempt already foreground') }
+        }
+        if ([int64]$Ready.hwnd -le 0 -or [int]$Ready.pid -le 0) { $structureMissing = $true; $reasons.Add('ready hwnd/pid missing') }
     }
-    if ($null -eq $ReadyIdentity) { $reasons.Add('ready identity missing') }
-    if ($null -eq $ActionIdentity) { $reasons.Add('action identity missing') }
-    if ($null -ne $ReadyIdentity -and $null -ne $ActionIdentity -and $null -ne $Ready) {
-        if ([int]$ReadyIdentity.pid -ne [int]$ActionIdentity.pid -or [int]$ActionIdentity.pid -ne [int]$Ready.pid) { $reasons.Add('action pid differs from ready') }
-        if ([string]$ReadyIdentity.processStartTimeUtc -ne [string]$ActionIdentity.processStartTimeUtc) { $reasons.Add('action creation time differs from ready') }
-        if ([string]$ReadyIdentity.executablePath -ne [string]$ActionIdentity.executablePath) { $reasons.Add('action executable differs from ready') }
+    foreach ($pair in @(@{ name = 'ready'; identity = $ReadyIdentity }, @{ name = 'launch'; identity = $LaunchIdentity }, @{ name = 'post'; identity = $PostIdentity })) {
+        if ($null -eq $pair.identity) { $structureMissing = $true; $reasons.Add($pair.name + ' identity missing'); continue }
+        if ([int]$pair.identity.pid -le 0 -or [string]::IsNullOrWhiteSpace([string]$pair.identity.processStartTimeUtc) -or [string]::IsNullOrWhiteSpace([string]$pair.identity.executablePath)) {
+            $structureMissing = $true
+            $reasons.Add($pair.name + ' identity incomplete')
+        }
     }
+    if ($null -ne $ReadyIdentity -and $null -ne $LaunchIdentity -and $null -ne $PostIdentity) {
+        $identityList = @($ReadyIdentity, $LaunchIdentity, $PostIdentity)
+        foreach ($identity in $identityList) {
+            if ([int]$identity.pid -ne [int]$identityList[0].pid -or [string]$identity.processStartTimeUtc -ne [string]$identityList[0].processStartTimeUtc -or [string]$identity.executablePath -ne [string]$identityList[0].executablePath) {
+                $identityMismatch = $true
+                $reasons.Add('identity differs across ready/launch/post')
+                break
+            }
+        }
+        if ($null -ne $Ready -and [int]$identityList[0].pid -ne [int]$Ready.pid) { $identityMismatch = $true; $reasons.Add('identity pid differs from ready') }
+    }
+    $readyTicks = if ($null -ne $Ready) { ConvertTo-Sec215UtcTicks $Ready.at } else { $null }
+    $startTicks = ConvertTo-Sec215UtcTicks $ActionStartUtc
+    $endTicks = ConvertTo-Sec215UtcTicks $ActionEndUtc
+    if ($null -eq $readyTicks) { $structureMissing = $true; $reasons.Add('ready time missing') }
+    if ($null -eq $startTicks) { $structureMissing = $true; $reasons.Add('action start time missing') }
+    if ($null -eq $endTicks) { $structureMissing = $true; $reasons.Add('action end time missing') }
+    if ($null -ne $readyTicks -and $null -ne $startTicks -and [int64]$startTicks -lt [int64]$readyTicks) { $timeInvalid = $true; $reasons.Add('action start precedes ready') }
+    if ($null -ne $startTicks -and $null -ne $endTicks -and [int64]$endTicks -lt [int64]$startTicks) { $timeInvalid = $true; $reasons.Add('action end precedes start') }
     $evidence = @($FocusEvidence)
-    if ($evidence.Count -eq 0) { $reasons.Add('focus evidence missing') }
+    if ($evidence.Count -eq 0) { $structureMissing = $true; $reasons.Add('focus evidence missing') }
     foreach ($record in $evidence) {
-        if ($null -ne $Ready -and [int64]$Ready.hwnd -gt 0 -and [int64]$record.hwnd -ne [int64]$Ready.hwnd) { $reasons.Add('focus evidence hwnd differs from ready') }
+        if ($null -eq $record.hwnd -or [int64]$record.hwnd -le 0) { $structureMissing = $true; $reasons.Add('focus hwnd missing') }
+        elseif ($null -ne $Ready -and [int64]$Ready.hwnd -gt 0 -and [int64]$record.hwnd -ne [int64]$Ready.hwnd) { $identityMismatch = $true; $reasons.Add('focus evidence hwnd differs from ready') }
+        $recordTicks = ConvertTo-Sec215UtcTicks $record.at
+        if ($null -eq $recordTicks) { $structureMissing = $true; $reasons.Add('focus time missing') }
+        elseif ($null -ne $startTicks -and [int64]$recordTicks -lt [int64]$startTicks) { $timeInvalid = $true; $reasons.Add('focus time precedes action start') }
+        elseif ($null -ne $endTicks -and [int64]$recordTicks -gt [int64]$endTicks) { $timeInvalid = $true; $reasons.Add('focus time after action end') }
+        if ($record.foreground -isnot [bool]) { $structureMissing = $true; $reasons.Add('focus foreground is not boolean') }
     }
-    if ($reasons.Count -eq 0) {
-        $activatedLater = @($evidence | Where-Object { $_.foreground -eq $true }).Count -gt 0
-        if ($activatedLater) { $classification = 'initially-refused-then-activated' } else { $classification = 'refused-and-held' }
-    } elseif ($null -ne $ReadyIdentity -and $null -ne $ActionIdentity -and $reasons.Count -gt 0 -and @($reasons | Where-Object { $_ -like 'action * differs from ready' }).Count -gt 0) {
-        $classification = 'identity-mismatch'
-    } elseif ($evidence.Count -eq 0) {
-        $classification = 'evidence-incomplete'
-    }
-    $ok = ($reasons.Count -eq 0 -and $classification -eq 'refused-and-held')
+    $classification = 'refused-and-held'
+    if ($timeInvalid) { $classification = 'time-order-invalid' }
+    elseif ($identityMismatch) { $classification = 'identity-mismatch' }
+    elseif ($structureMissing) { $classification = 'evidence-incomplete' }
+    elseif (@($evidence | Where-Object { $_.foreground -eq $true }).Count -gt 0) { $classification = 'initially-refused-then-activated' }
+    $ok = ($classification -eq 'refused-and-held')
     return [ordered]@{ ok = $ok; classification = $classification; reasons = @($reasons.ToArray()); focusRecords = $evidence.Count }
+}
+
+# Structured failure record of the guard-negative child. Uses the live per-case state so a
+# late exception keeps already entered cases (unknown fields stay null); an early focus
+# failure legitimately records zero entered cases.
+function New-Sec215ActionGuardFailureRecord {
+    param([string]$FirstCause, [string]$Stage, $Target, $Decoy, $CaseState = @{}, [int]$EnteredCases = 0, $Results = @())
+    $names = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
+    $perCase = @()
+    foreach ($name in $names) {
+        $entry = $null
+        if ($null -ne $CaseState -and $CaseState.Contains($name)) { $entry = $CaseState[$name] }
+        if ($null -ne $entry) { $perCase += $entry }
+        else {
+            $perCase += [ordered]@{ name = $name; entered = $false; threw = $null; sendAttemptDelta = $null; sendSuccessDelta = $null; unreleasedKeyCount = $null; unreleasedMouseCount = $null }
+        }
+    }
+    return [ordered]@{
+        schemaVersion = 1
+        at = Get-Sec215UtcNow
+        pass = $false
+        firstCause = $FirstCause
+        stage = $Stage
+        expectedCases = 7
+        enteredCases = $EnteredCases
+        target = $Target
+        decoy = $Decoy
+        results = @($Results)
+        perCase = @($perCase)
+        evidence = @()
+        stageChecks = [ordered]@{}
+        attributionChecks = [ordered]@{}
+        preemptorChecks = [ordered]@{}
+        nativeCounts = [ordered]@{ known = $false; attempted = $null; succeeded = $null; releasedKeys = $null; releasedMouse = $null }
+    }
 }
 
 function Get-Sec215ActionFocusGuardReasons {    param(

@@ -16,33 +16,18 @@ $script:Sec215TargetHwnd = 0
 $script:Sec215TargetPid = 0
 $script:Sec215TargetIdentity = $null
 $script:Sec215DecoyIdentity = $null
+$script:Sec215EnteredCases = 0
+$script:Sec215CaseState = @{}
+$script:Sec215CompletedResults = New-Object System.Collections.Generic.List[object]
 
 function Write-StubFailure([string]$Stage, $ErrorRecord) {
-    $perCaseNames = @('keys', 'text', 'click', 'click-point', 'keys-preempted', 'text-preempted', 'click-occluded')
-    $perCase = @($perCaseNames | ForEach-Object {
-        [ordered]@{ name = $_; entered = $false; threw = $null; sendAttemptDelta = $null; sendSuccessDelta = $null; unreleasedKeyCount = $null; unreleasedMouseCount = $null }
-    })
-    $failure = [ordered]@{
-        schemaVersion = 1
-        at = Get-Sec215UtcNow
-        pass = $false
-        firstCause = [string]$ErrorRecord.Exception.Message
-        stage = $Stage
-        expectedCases = 7
-        enteredCases = 0
-        target = [ordered]@{ hwnd = [int64]$script:Sec215TargetHwnd; pid = [int]$script:Sec215TargetPid; identity = $script:Sec215TargetIdentity }
-        decoy = [ordered]@{ hwnd = [int64]$DecoyHwnd; pid = [int]$DecoyPid; identity = $script:Sec215DecoyIdentity }
-        results = @()
-        perCase = @($perCase)
-        evidence = @()
-        stageChecks = [ordered]@{}
-        attributionChecks = [ordered]@{}
-        preemptorChecks = [ordered]@{}
-        nativeCounts = [ordered]@{ known = $false; attempted = $null; succeeded = $null; releasedKeys = $null; releasedMouse = $null }
-        decoyPid = $DecoyPid
-        decoyHwnd = $DecoyHwnd
-    }
-    Write-Sec215AtomicJson -Path $OutPath -Value $failure
+    try {
+        $failure = New-Sec215ActionGuardFailureRecord -FirstCause ([string]$ErrorRecord.Exception.Message) -Stage $Stage `
+            -Target ([ordered]@{ hwnd = [int64]$script:Sec215TargetHwnd; pid = [int]$script:Sec215TargetPid; identity = $script:Sec215TargetIdentity }) `
+            -Decoy ([ordered]@{ hwnd = [int64]$DecoyHwnd; pid = [int]$DecoyPid; identity = $script:Sec215DecoyIdentity }) `
+            -CaseState $script:Sec215CaseState -EnteredCases $script:Sec215EnteredCases -Results @($script:Sec215CompletedResults)
+        Write-Sec215AtomicJson -Path $OutPath -Value $failure
+    } catch {}
 }
 
 try {
@@ -86,7 +71,7 @@ $buttonRect = $button.Current.BoundingRectangle
 $pointX = [int]($buttonRect.X + ($buttonRect.Width / 2))
 $pointY = [int]($buttonRect.Y + ($buttonRect.Height / 2))
 Reset-Sec215ActionInputEvidence
-$results = New-Object System.Collections.Generic.List[object]
+$results = $script:Sec215CompletedResults
 
 function Get-GuardSummary([string]$StagePrefix) {
     $records = @($script:Sec215ActionInputEvidence | Where-Object { [string]$_.stage -like ($StagePrefix + '*') -and $_.ok -eq $false })
@@ -109,6 +94,9 @@ function Get-GuardSummary([string]$StagePrefix) {
 }
 
 function Invoke-Negative([string]$Name, [string]$StagePrefix, [scriptblock]$Call, $PreemptorBefore = $null, [scriptblock]$PreemptorProvider = $null) {
+    $script:Sec215EnteredCases++
+    $caseEntry = [ordered]@{ name = $Name; entered = $true; threw = $null; sendAttemptDelta = $null; sendSuccessDelta = $null; unreleasedKeyCount = $null; unreleasedMouseCount = $null }
+    $script:Sec215CaseState[$Name] = $caseEntry
     $attemptBefore = Get-Sec215ActionSendAttemptCount
     $successBefore = Get-Sec215ActionSendSuccessCount
     $threw = $false
@@ -117,7 +105,7 @@ function Invoke-Negative([string]$Name, [string]$StagePrefix, [scriptblock]$Call
     # The post-switch reading is taken after the scriptblock confirmed the decoy foreground;
     # the call-time reading is kept separately as the pre-switch record.
     $preemptor = if ($null -ne $PreemptorProvider) { & $PreemptorProvider } else { $null }
-    $results.Add([ordered]@{
+    $entry = [ordered]@{
         name = $Name
         stagePrefix = $StagePrefix
         threw = $threw
@@ -129,7 +117,13 @@ function Invoke-Negative([string]$Name, [string]$StagePrefix, [scriptblock]$Call
         guard = Get-GuardSummary $StagePrefix
         preemptor = $preemptor
         preemptorBeforeSwitch = $PreemptorBefore
-    })
+    }
+    $results.Add($entry)
+    $caseEntry.threw = $entry.threw
+    $caseEntry.sendAttemptDelta = $entry.sendAttemptDelta
+    $caseEntry.sendSuccessDelta = $entry.sendSuccessDelta
+    $caseEntry.unreleasedKeyCount = $entry.unreleasedKeyCount
+    $caseEntry.unreleasedMouseCount = $entry.unreleasedMouseCount
 }
 
 Invoke-Negative 'keys' 'negative.keys' { $null = Send-Sec215ActionKeySequence 'Tab' -Window $window -ExpectedFocusAutomationId '__not_the_focused_element__' -Stage 'negative.keys' }

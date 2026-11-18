@@ -40,7 +40,10 @@ $targetRegistration = $null
 $guardInvocation = $null
 $roundStop = $null
 $blockedPrecondition = $null
-$blockedActionIdentity = $null
+$blockedLaunchIdentity = $null
+$blockedPostIdentity = $null
+$blockedCallStart = ''
+$blockedCallEnd = ''
 $targetReadyValid = $false
 $targetIdentityStable = $false
 $actionResults = New-Object System.Collections.Generic.List[object]
@@ -158,9 +161,21 @@ try {
     Add-Check 'input_guard_negative' $guardPass ('exit=' + $guardInvocation.exitCode + ' resultExists=' + $guardInvocation.result.exists + ' parsed=' + $guardInvocation.result.parsed + ' missingResult=' + $guardInvocation.missingResult + ' stdout=' + $guardInvocation.stdout.bytes + ' stderr=' + $guardInvocation.stderr.bytes + ' cases=' + $guardResults.Count + ' names=' + $guardNamesOk + ' stages=' + $guardStagesOk + ' attribution=' + $guardAttributionOk + ' preemptor=' + $guardPreemptorOk + ' zeroSend=' + $guardZeroSend + ' decoy=' + $decoyOk + $(if ($guard -and [string]$guard.firstCause) { ' cause=' + [string]$guard.firstCause + ' stage=' + [string]$guard.stage } else { '' }))
 
     if ($blockedPid -gt 0) {
+        $blockedCallStart = (Get-Date).ToUniversalTime().ToString('o')
+        $blockedLaunchIdentity = $null
+        try {
+            if ($blockedProcess) {
+                $blockedLaunchIdentity = [ordered]@{
+                    pid = [int]$blockedProcess.Id
+                    processStartTimeUtc = $blockedProcess.StartTime.ToUniversalTime().ToString('o')
+                    executablePath = [string]$blockedProcess.Path
+                }
+            }
+        } catch { $blockedLaunchIdentity = $null }
         $blockedActivate = Invoke-EngineAction 'I0001_ACTIVATE' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
-        $blockedActionIdentity = Get-ProcessIdentityRecord $blockedPid
-        $blockedPrecondition = Test-Sec215ActionBlockedPrecondition -Ready $blockedReady -ReadyIdentity $targetRegistration.blocked.identity -ActionIdentity $blockedActionIdentity -FocusEvidence @($blockedActivate.result.focusEvidence)
+        $blockedCallEnd = (Get-Date).ToUniversalTime().ToString('o')
+        $blockedPostIdentity = Get-ProcessIdentityRecord $blockedPid
+        $blockedPrecondition = Test-Sec215ActionBlockedPrecondition -Ready $blockedReady -ReadyIdentity $targetRegistration.blocked.identity -LaunchIdentity $blockedLaunchIdentity -PostIdentity $blockedPostIdentity -ActionStartUtc $blockedCallStart -ActionEndUtc $blockedCallEnd -FocusEvidence @($blockedActivate.result.focusEvidence)
         $blockedActivateOk = ($blockedPrecondition.ok -eq $true -and $blockedActivate.exitCode -eq 2 -and $null -ne $blockedActivate.result -and $blockedActivate.result.success -eq $false -and $blockedActivate.result.stopRequired -eq $true -and $blockedActivate.result.inputSent -eq $false -and [int]$blockedActivate.result.sendAttemptCount -eq 0 -and [int]$blockedActivate.result.sendSuccessCount -eq 0 -and [string]$blockedActivate.result.error -match 'focus failed before action')
         Add-Check 'activate_denied_fails_closed' $blockedActivateOk $(if ($blockedActivate.result) { 'exit=' + $blockedActivate.exitCode + ' attempts=' + [string]$blockedActivate.result.sendAttemptCount + ' successes=' + [string]$blockedActivate.result.sendSuccessCount + ' classification=' + [string]$blockedPrecondition.classification + ' reasons=' + (@($blockedPrecondition.reasons) -join ';') + ' error=' + [string]$blockedActivate.result.error } else { 'no result classification=' + [string]$blockedPrecondition.classification })
         $blockedOrdinary = Invoke-EngineAction 'I0002_OPEN_IMPORT' -TargetPid $blockedPid -TargetTitle $blockedTitle -ScreenshotHwnd ([int64]$blockedReady.hwnd)
@@ -344,7 +359,10 @@ $summary = [ordered]@{
     targetRegistration = $targetRegistration
     guardInvocation = $guardInvocation
     blockedPrecondition = $blockedPrecondition
-    blockedActionIdentity = $blockedActionIdentity
+    blockedLaunchIdentity = $blockedLaunchIdentity
+    blockedPostIdentity = $blockedPostIdentity
+    blockedCallStartUtc = $blockedCallStart
+    blockedCallEndUtc = $blockedCallEnd
     roundStop = $roundStop
     actions = @($actionResults.ToArray())
     total = $checks.Count
