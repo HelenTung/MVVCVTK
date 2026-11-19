@@ -15583,6 +15583,7 @@ bool TestWindow::RunRoiBottleDragPerf()
     const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
     const auto source=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
     if(!source || source->dims!=std::array<int,3>{384,380,741} || !surface || !editor)return fail("setup");
+    std::cout << "ROI_BOTTLE_SOURCE originRAS=" << source->origin[0] << ',' << source->origin[1] << ',' << source->origin[2] << std::endl;
     if(!RunSurfaceBench(*this,TestDataPath("bottle-surface"),1,QStringLiteral("auto"),true))return fail("surface");
     const auto snapshot=surface->GetSurfaceSnapshot();
     if(!snapshot || !snapshot->points || !snapshot->triangleIndices)return fail("surface-snapshot");
@@ -15623,6 +15624,19 @@ bool TestWindow::RunRoiBottleDragPerf()
         return state.tool && state.tool->shape==RoiShape::Sphere && state.hasDraft;
     },10000))return fail("sphere-draft");
     F1F8Pump(500);
+    // Keep setup and its deferred display work outside the measured gesture.
+    if (!F1F8Wait([&] {
+        const auto display = surface->GetState();
+        const auto draft = editor->GetState();
+        return display.isDisplayComplete && !display.hasDisplayFailure
+            && draft.hasDraft && draft.tool && draft.tool->shape == RoiShape::Sphere
+            && draft.displayStatus == RoiDisplayStatus::Displayed;
+    }, 15000)) return fail("drag-display-readiness");
+    const auto initialDisplay = surface->GetState();
+    const auto initialSamples = trace.samples;
+    std::cout << "ROI_BOTTLE_DRAG_READY surface=" << initialDisplay.displayLoadedBatches
+              << '/' << initialDisplay.displayRequestedBatches
+              << " projectionSamples=" << initialSamples << std::endl;
 
     const auto main=std::find_if(GetRuntime().views.begin(),GetRuntime().views.end(),
         [](const auto& view){return view.id=="primary-3d";});
@@ -15702,6 +15716,10 @@ bool TestWindow::RunRoiBottleDragPerf()
     const auto after=editor->GetState();
     if(!roiCaptured || !after.tool || after.tool->origin==before || after.isDragging)return fail("roi-drag");
     printSeries("roi",roiFrames);
+    const auto dragDisplay = surface->GetState();
+    std::cout << "ROI_BOTTLE_DRAG_DISPLAY surface=" << dragDisplay.displayLoadedBatches
+              << '/' << dragDisplay.displayRequestedBatches
+              << " projectionSamplesAdded=" << trace.samples - initialSamples << std::endl;
     if(editor->SendRequest({RoiEditingAction::Cancel}).error!=RoiError::None)return fail("roi-cancel");
     F1F8Pump(500);
 
