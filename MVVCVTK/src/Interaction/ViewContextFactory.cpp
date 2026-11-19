@@ -192,6 +192,7 @@ private:
     VizMode m_currentMode = VizMode::Volume;
     ToolMode m_toolMode = ToolMode::Navigation;
     bool m_restoreNavigationPending = false;
+    bool m_isRestoringNavigation = false;
     NavigationBindings m_defaultBindings;
     const NavigationBindings* m_bindings = nullptr;
     InteractionRouter m_interactionRouter;
@@ -749,7 +750,7 @@ bool StdViewContext::SetOrientationAxesVisible(
 
 bool StdViewContext::RequestNavigationFallback()
 {
-    if (!GetIsOwnerThread() || !m_interactor || !m_ports.update) return false;
+    if (!GetIsOwnerThread() || !m_interactor || !m_ports.update || m_isRestoringNavigation) return false;
     if (!m_isRoutingInput) return SetToolMode(ToolMode::Navigation);
 
     // Changing tools cancels input. Complete that cleanup after the active
@@ -1242,8 +1243,10 @@ void StdViewContext::OnVTKEvent(
             true,
             false };
     }
-    if (m_restoreNavigationPending) {
-        m_restoreNavigationPending = false;
+    if (std::exchange(m_restoreNavigationPending, false)) {
+        // SendCancel can synchronously trigger the controller before the
+        // old tool mode is replaced. That cleanup cannot enqueue a new reset.
+        const BooleanGuard restoring(m_isRestoringNavigation);
         result.isSucceeded = SetToolMode(ToolMode::Navigation) && result.isSucceeded;
     }
     if(const auto c=m_controller.lock())InteractionControllerAccess::SetKeyHandled(*c,event,result.isHandled);

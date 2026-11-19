@@ -166,6 +166,7 @@ public:
         action.isTriggerable = true;
         binding.actions.push_back(std::move(action));
         binding.onInput = [this](const InteractionEvent& event) {
+            if (event.eventKind == InteractionEventKind::Cancel && onCancel) onCancel(event.toolMode);
             if (event.eventKind != InteractionEventKind::KeyPress || event.keyCode != 'J') return InteractionResult{};
             sampledMode = event.toolMode;
             return InteractionResult{true,true,true};
@@ -188,6 +189,7 @@ public:
     bool OnHostTick() override { return true; }
     int calls = 0;
     std::optional<ToolMode> sampledMode;
+    std::function<void(ToolMode)> onCancel;
 
 private:
     std::shared_ptr<FeatureHostControl> host;
@@ -1290,13 +1292,16 @@ bool GetPendingCropCancelRouting()
     const auto* outsideA = a.GetRenderViewEndpoint("crop-timer");
     const auto* viewB = b.GetPrimaryEndpoint();
     if (!viewA || !outsideA || !viewB) return false;
-    const auto sendKey = [](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
+    const auto pressKey = [](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
         const auto* size = endpoint.renderWindow->GetSize();
         auto* input = endpoint.interactor;
         input->SetEventPosition(size[0]/2,size[1]/2);
         input->SetKeyEventInformation(0,0,code,0,symbol);
-        const bool handled = input->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
-        input->InvokeEvent(vtkCommand::KeyReleaseEvent);
+        return input->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
+    };
+    const auto sendKey = [&](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
+        const bool handled = pressKey(endpoint,code,symbol);
+        endpoint.interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
         return handled;
     };
     (void)sendKey(*outsideA,27,"Escape");
@@ -1304,10 +1309,13 @@ bool GetPendingCropCancelRouting()
     (void)sendKey(*viewB,27,"Escape");
     const bool runtimePreserved = cancelledA==0 && remainsPending(*cropA,pendingA) && remainsPending(*cropB,pendingB);
 
-    HostToolSetRequest transform;
-    transform.targetView.viewId = "crop-primary";
-    transform.toolMode = HostToolMode::ModelTransform;
-    const bool modeAccepted = a.SendRequest(std::move(transform)).status == HostAdmissionStatus::Accepted;
+    const auto selectModelTransform = [&] {
+        HostToolSetRequest transform;
+        transform.targetView.viewId = "crop-primary";
+        transform.toolMode = HostToolMode::ModelTransform;
+        return a.SendRequest(std::move(transform)).status == HostAdmissionStatus::Accepted;
+    };
+    const bool modeAccepted = selectModelTransform();
     sendKey(*viewA,'J',"J");
     const bool modelSample = ordinary->sampledMode == ToolMode::ModelTransform;
     const bool firstEscape = sendKey(*viewA,27,"Escape");
@@ -1322,6 +1330,42 @@ bool GetPendingCropCancelRouting()
         << " navigationEscape=" << firstEscape << " navigation=" << navigationSample
         << " stillPending=" << pendingAfterNavigation << " cancelEscape=" << secondEscape
         << " cancelledA=" << cancelledA << " secondRuntimePending=" << remainsPending(*cropB,pendingB) << '\n';
+    const bool startedCleanupTest = selectModelTransform();
+    int cleanupBroadcasts = 0;
+    bool reentryRejected = false;
+    ordinary->onCancel = [&](ToolMode mode) {
+        if (++cleanupBroadcasts != 1 || mode != ToolMode::ModelTransform) return;
+        reentryRejected = controller->Trigger("interaction.cancel",primaryAction).GetAdmission()
+            == ActionAdmissionStatus::Rejected;
+    };
+    // Hold Escape's release until after probing the next ordinary input:
+    // a stale reset must not be consumed before the user selects a new tool.
+    const bool cleanupEscape = pressKey(*viewA,27,"Escape");
+    const bool guardedCleanup = cleanupEscape && cleanupBroadcasts == 1 && reentryRejected;
+
+    std::optional<ToolMode> modeBeforeReselection;
+    ordinary->onCancel = [&](ToolMode mode) { modeBeforeReselection = mode; };
+    const bool reselected = selectModelTransform();
+    int unrelatedCleanup = 0;
+    ordinary->onCancel = [&](ToolMode) { ++unrelatedCleanup; };
+    ordinary->sampledMode.reset();
+    const bool unrelatedInput = sendKey(*viewA,'J',"J");
+    const bool nextInputPreserved = unrelatedInput && ordinary->sampledMode == ToolMode::ModelTransform
+        && unrelatedCleanup == 0;
+    ordinary->sampledMode.reset();
+    const bool modelStillActive = sendKey(*viewA,'J',"J") && ordinary->sampledMode == ToolMode::ModelTransform
+        && unrelatedCleanup == 0;
+    ordinary->onCancel = {};
+    viewA->interactor->SetKeyEventInformation(0,0,27,0,"Escape");
+    viewA->interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+    const bool navigationCleanup = GetCaseResult(startedCleanupTest && guardedCleanup && reselected
+        && modeBeforeReselection == ToolMode::Navigation && nextInputPreserved && modelStillActive,
+        "Navigation cleanup rejects synchronous SPI Escape reentry and leaves no reset for ordinary input");
+    std::cout << "NAVIGATION_CLEANUP_REENTRY broadcasts=" << cleanupBroadcasts
+        << " rejected=" << reentryRejected << " navigationBeforeReselection="
+        << (modeBeforeReselection == ToolMode::Navigation) << " unrelatedCleanup=" << unrelatedCleanup
+        << " modelStillActive=" << modelStillActive << '\n';
+
     const bool ordinaryUnaffected = ordinaryWorks && ordinary->calls==1;
     if (remainsPending(*cropA,pendingA)) (void)close(*cropA,pendingA.documentId,pendingA.stateRevision);
     const bool closedB = close(*cropB,pendingB.documentId,pendingB.stateRevision);
@@ -1335,7 +1379,7 @@ bool GetPendingCropCancelRouting()
     const bool runtime = GetCaseResult(runtimePreserved && pendingSecond,"Pending crop Escape stays inside its independent Host runtime");
     const bool navigation = GetCaseResult(navigationFirst,"Escape restores ModelTransform to Navigation before pending crop cancellation");
     const bool spi = GetCaseResult(ordinaryUnaffected,"An ordinary SPI action keeps registration, enumeration and explicit triggering");
-    return nonTarget && runtime && navigation && spi && closedB && stoppedA && stoppedB;
+    return nonTarget && runtime && navigation && navigationCleanup && spi && closedB && stoppedA && stoppedB;
 }
 
 bool GetMultiDocumentLifecycle(bool dependencyStop=false)
