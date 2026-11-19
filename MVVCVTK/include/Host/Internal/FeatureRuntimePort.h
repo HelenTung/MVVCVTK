@@ -51,6 +51,20 @@ public:
 
 HostTriggerDispositionPort* GetHostTriggerDispositionPort(FeatureHostControl& host);
 
+// The control is bound to one attachment; the input port stores its handler
+// with that attachment's binding in the owning runtime.
+class HostPendingCancelPort {
+public:
+    virtual ~HostPendingCancelPort() = default;
+    virtual bool SetPendingCancelHandler(std::function<bool(const ActionContext&)>) = 0;
+};
+
+class HostInputPendingCancelPort {
+public:
+    virtual ~HostInputPendingCancelPort() = default;
+    virtual bool SetPendingCancelHandler(std::string_view, std::function<bool(const ActionContext&)>) = 0;
+};
+
 class OperationStateProvider {
 public:
     virtual ~OperationStateProvider() = default;

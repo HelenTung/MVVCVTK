@@ -254,6 +254,13 @@ public:
                 :(ports.input?InteractionInternal::TriggerDispositionDelivery::ForwardFailed
                             :InteractionInternal::TriggerDispositionDelivery::NoPort);
         }
+        bool SetPendingCancelHandler(std::string_view id, std::function<bool(const ActionContext&)> handler)
+        {
+            const auto ports = GetOwnerPorts();
+            auto* port = dynamic_cast<FeatureInternal::HostInputPendingCancelPort*>(ports.input);
+            return port && port->SetPendingCancelHandler(id,std::move(handler));
+        }
+
         bool DetachInput(
             const std::string_view featureId)
         {
@@ -698,7 +705,8 @@ public:
         : public FeatureHostControl
         , public FeatureModelTransformPort
         , public FeatureInternal::HostDataTransitionPort
-        , public FeatureInternal::HostTriggerDispositionPort {
+        , public FeatureInternal::HostTriggerDispositionPort
+        , public FeatureInternal::HostPendingCancelPort {
     public:
         FeatureHostControlPort(
             std::weak_ptr<FeatureHostBridge> bridge,
@@ -906,6 +914,15 @@ public:
             return bridge?bridge->SetTriggerDisposition(context,disposition)
                 :InteractionInternal::TriggerDispositionDelivery::NoPort;
         }
+        bool SetPendingCancelHandler(std::function<bool(const ActionContext&)> handler) override
+        {
+            const auto bridge = m_bridge.lock();
+            if (!bridge || !handler || GetAttachmentId() == 0) return false;
+            return bridge->SetPendingCancelHandler(m_featureId,[lifetime=m_lifetime,handler=std::move(handler)](const ActionContext& context) {
+                return lifetime->isActive.load() && handler(context);
+            });
+        }
+
         bool DetachInput(
             const std::string_view featureId) override
         {

@@ -20,7 +20,6 @@
 
 namespace {
 
-constexpr std::string_view kPendingCancelAction = "internal.interaction.cancel-pending";
 std::atomic<std::uint64_t> g_nextRegistryDomain{ 1 };
 
 std::uint64_t GetNextRegistryDomain() noexcept
@@ -255,6 +254,7 @@ public:
         std::function<bool(std::string_view,const InteractionEvent&)> getIsActionAvailable;
         std::function<ActionTriggerResult(std::string_view,const ActionContext&)> onTrigger;
         std::function<bool(std::string_view)> getIsCaptureActive;
+        std::function<bool(const ActionContext&)> pendingCancel;
     };
 
     struct InstalledRoute final {
@@ -349,7 +349,8 @@ public:
 
     class InputPort final
         : public HostInputPort
-        , public FeatureInternal::HostTriggerDispositionPort {
+        , public FeatureInternal::HostTriggerDispositionPort
+        , public FeatureInternal::HostInputPendingCancelPort {
     public:
         explicit InputPort(Impl& owner) noexcept
             : m_owner(owner)
@@ -382,6 +383,15 @@ public:
         {
             return InteractionControllerAccess::SetBoundaryDisposition(
                 *m_owner.controller,context,disposition);
+        }
+        bool SetPendingCancelHandler(std::string_view id, std::function<bool(const ActionContext&)> handler) override
+        {
+            if (!m_owner.m_isStarted || m_owner.m_dispatchDepth || !handler) return false;
+            const auto found=std::find_if(m_owner.m_featureBindings.begin(),m_owner.m_featureBindings.end(),
+                [id](const auto& binding) {return binding->featureId==id;});
+            if (found==m_owner.m_featureBindings.end()) return false;
+            (*found)->pendingCancel = std::move(handler);
+            return true;
         }
         bool DetachInput(std::string_view featureId) override
         {
@@ -612,27 +622,24 @@ bool HostInputRegistry::Impl::Start(const HostViewTargets& allViews)
         if(id!="interaction.cancel")return ActionTriggerResult{};
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
-        // Capture and current-tool cancellation have already had priority.
-        // An opted-in pending operation can consume Escape without owning input.
-        if (r && view && c.area == InputArea::View
-            && InteractionControllerAccess::GetOwner(*p->controller,c.viewId).empty()) {
-            const auto bindings = p->m_featureBindings;
-            for (const auto& binding : bindings) {
-                if (!binding->onTrigger || !GetTargetMatched(binding->targets,c.viewId,r->role)
-                    || std::none_of(binding->actions.begin(),binding->actions.end(),[](const auto& action) {
-                        return action.actionId == kPendingCancelAction;
-                    })) continue;
-                const auto result = binding->onTrigger(kPendingCancelAction,c);
-                if (result.GetAdmission() == ActionAdmissionStatus::Accepted) return result;
-            }
+        if (!view) return ActionTriggerResult{};
+        if (view->GetToolMode() != ToolMode::Navigation) {
+            return MakeActionTriggerResult(
+                view->SetToolMode(ToolMode::Navigation)
+                    ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+                view->GetToolMode()==ToolMode::Navigation
+                    ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+                0);
         }
-        if(!view||view->GetToolMode()==ToolMode::Navigation)return ActionTriggerResult{};
-        return MakeActionTriggerResult(
-            view->SetToolMode(ToolMode::Navigation)
-                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
-            view->GetToolMode()==ToolMode::Navigation
-                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
-            0);
+        if (c.area != InputArea::View || !InteractionControllerAccess::GetOwner(*p->controller,c.viewId).empty())
+            return ActionTriggerResult{};
+        const auto bindings = p->m_featureBindings;
+        for (const auto& binding : bindings) {
+            if (binding->pendingCancel && GetTargetMatched(binding->targets,c.viewId,r->role)
+                && binding->pendingCancel(c))
+                return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
+        }
+        return ActionTriggerResult{};
     });
     InteractionControllerAccess::SetBindingsChanged(*controller,[weakOwner] {
         const auto owner=weakOwner.lock();if(!owner)return;
@@ -748,7 +755,6 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
         const auto weak=weak_from_this();
         std::weak_ptr<InteractionController> weakController=controller;
         for(auto info:value->actions) {
-            if (info.actionId == kPendingCancelAction) continue;
             info.ownerId=value->featureId;const auto id=info.actionId;
             if(!InteractionControllerAccess::Register(*controller,std::move(info),ids,[weak,value,id,weakController](const ActionContext& c){
                 const auto owner=weak.lock();if(!owner)return ActionTriggerResult{};

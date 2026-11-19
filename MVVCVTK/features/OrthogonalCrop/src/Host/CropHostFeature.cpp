@@ -59,7 +59,6 @@ HostInternal::FeatureDataTransitionState StopHostDataTransition(
 
 namespace {
 constexpr std::string_view kFeatureId = "OrthogonalCrop";
-constexpr std::string_view kPendingCancelAction = "internal.interaction.cancel-pending";
 constexpr std::string_view cropResultBinding =
     "analysis.crop.active";
 constexpr std::string_view cropInputBinding =
@@ -2543,9 +2542,6 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
     for(const auto* id:{"interaction.confirm","interaction.cancel","interaction.undo","interaction.redo"}) {
         InteractionActionInfo info;info.actionId=id;info.ownerId=binding.featureId;info.isTriggerable=true;info.isCurrentToolCommand=true;binding.actions.push_back(std::move(info));
     }
-    InteractionActionInfo pendingCancel;
-    pendingCancel.actionId = kPendingCancelAction;
-    binding.actions.push_back(std::move(pendingCancel));
     const auto weak=owner.weak_from_this();
     binding.getIsActionAvailable=[weak](std::string_view id,const InteractionEvent& event){
         const auto f=weak.lock();if(!f)return false;if(id!="crop.widget.edit")return true;
@@ -2578,18 +2574,6 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
     const auto trigger=[weak,writeDisposition](std::string_view id,const ActionContext& context,
         const bool isBoundary)->ActionTriggerResult {
         const auto f=weak.lock();if(!f)return {};
-        if (id == kPendingCancelAction) {
-            auto& impl = *f->m_impl;
-            const auto open = impl.m_open;
-            if (!open || !open->isNew || open->terminal || open->transition->isCommitted
-                || context.area != InputArea::View || impl.GetState().history.documentId
-                || !impl.m_onPendingViewCancel
-                || std::find(open->next->m_activeViewIds.begin(),open->next->m_activeViewIds.end(),context.viewId)
-                    == open->next->m_activeViewIds.end()) return {};
-            const auto history = open->next->m_bridge->GetHistory(0,1);
-            if (!impl.m_onPendingViewCancel(history.documentId,history.stateRevision)) return {};
-            return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
-        }
         const auto matches=[&](const std::shared_ptr<Document>& candidate){return candidate&&candidate->m_activeTarget&&candidate->m_bridge&&candidate->m_bridge->GetCropActive()
             &&std::find(candidate->m_activeViewIds.begin(),candidate->m_activeViewIds.end(),context.viewId)!=candidate->m_activeViewIds.end();};
         std::shared_ptr<Document> d;
@@ -2637,6 +2621,24 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         m_hasInput = false;
         RollbackFreshAttach();
         return false;
+    }
+    if (auto* port = dynamic_cast<FeatureInternal::HostPendingCancelPort*>(context.host.get())) {
+        if (!port->SetPendingCancelHandler([weak](const ActionContext& action) {
+            const auto f = weak.lock();
+            if (!f) return false;
+            auto& impl = *f->m_impl;
+            const auto open = impl.m_open;
+            if (!open || !open->isNew || open->terminal || open->transition->isCommitted
+                || action.area != InputArea::View || impl.GetState().history.documentId
+                || !impl.m_onPendingViewCancel
+                || std::find(open->next->m_activeViewIds.begin(),open->next->m_activeViewIds.end(),action.viewId)
+                    == open->next->m_activeViewIds.end()) return false;
+            const auto history = open->next->m_bridge->GetHistory(0,1);
+            return impl.m_onPendingViewCancel(history.documentId,history.stateRevision);
+        })) {
+            RollbackFreshAttach();
+            return false;
+        }
     }
     return true;
 }

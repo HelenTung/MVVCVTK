@@ -17289,7 +17289,8 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     verifyCloseWithDebounce();
 
     enum class OpeningExit { Panel, Escape, Footer, PageSwitch };
-    const auto verifyExitBeforeFirstDocument = [&](const QString& label, const QString& stage, OpeningExit route) {
+    const auto verifyExitBeforeFirstDocument = [&](const QString& label, const QString& stage, OpeningExit route,
+        const QString& roiRef = QString()) {
         mark(label, "exit");
         if (state()["documentId"].toString() != "0") {
             const auto close = panel->SendAction("CloseDocument", {});
@@ -17317,12 +17318,16 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         };
         const auto boundary = lastRecordId();
         const bool edited = editWidth(0.9);
-        const bool preview = InvokePageAction("crop", "crop-preview");
+        const bool preparingRoi = !roiRef.isEmpty();
+        const auto roiBefore = preparingRoi && session ? session->GetRoiDescriptor(GetRef(roiRef)) : std::nullopt;
+        const auto pendingAction = preparingRoi ? QStringLiteral("PrepareRoi") : QStringLiteral("Start");
+        const bool preview = preparingRoi ? panel->SendAction("PrepareRoi",{{"inputRoi",roiRef}}) != 0
+            : InvokePageAction("crop", "crop-preview");
         std::uint64_t start = 0;
         for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
             const auto record = entry.toObject();
             const auto id = record["operationId"].toString().toULongLong();
-            if (id > boundary && record["module"].toString() == "Crop" && record["action"].toString() == "Start")
+            if (id > boundary && record["module"].toString() == "Crop" && record["action"].toString() == pendingAction)
                 start = id;
         }
         if (stage == "Active") {
@@ -17378,7 +17383,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         }
         const auto requiredExits = route == OpeningExit::Escape ? 0U : route == OpeningExit::PageSwitch ? 2U : 1U;
         check(invoked && cancelledImmediately && closed && exitsCompleted && exitRecords >= requiredExits,
-            label + "-start-cancelled-once");
+            label + (preparingRoi ? "-prepare-roi-cancelled-once" : "-start-cancelled-once"));
         if (route == OpeningExit::PageSwitch) ShowPage("crop");
 
         QElapsedTimer elapsed;
@@ -17397,7 +17402,8 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
             const auto event = entry.toObject();
             if (event["module"].toString() == "Crop" && event["operationId"].toString().toULongLong() > exitBoundary
-                && (event["action"].toString() == "Start" || event["action"].toString() == "AppendExact")) quiet = false;
+                && (event["action"].toString() == pendingAction || event["action"].toString() == "Start"
+                    || event["action"].toString() == "AppendExact")) quiet = false;
         }
         const bool terminalOnce = completedOnce(start, "Cancelled");
         const bool workflowIdle = !GetRuntime().workflow.GetBusyOperation();
@@ -17408,6 +17414,12 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         check(editWidth(0.8) && waitUntil([&] {
             return state()["isActive"].toBool() && countCropProps() > 0 && previewSettled("Box", 1);
         }, 15000), label + "-explicit-edit-restarts");
+        if (preparingRoi) {
+            const auto roiAfter = session ? session->GetRoiDescriptor(GetRef(roiRef)) : std::nullopt;
+            check(roiBefore && roiAfter && roiBefore->revision == roiAfter->revision
+                && roiBefore->definition.source == roiAfter->definition.source
+                && !roiAfter->metadata.isArchived, label + "-formal-roi-preserved");
+        }
     };
     verifyExitBeforeFirstDocument(QStringLiteral("exit-with-first-document-in-flight"),QStringLiteral("Active"),OpeningExit::Panel);
     for (const auto& stage : {QStringLiteral("Pending"),QStringLiteral("Active")}) {
@@ -17417,6 +17429,52 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         verifyExitBeforeFirstDocument("first-document-page-switch-"+suffix,stage,OpeningExit::PageSwitch);
     }
 
+    QString formalRoi;
+    if (session) {
+        if (const auto input = session->GetImageDescriptor()) {
+            RoiPrimitive box;
+            box.shape = RoiShape::Box;
+            auto centre = input->origin;
+            for (int row = 0; row < 3; ++row)
+                for (int axis = 0; axis < 3; ++axis)
+                    centre[row] += input->direction[row*3+axis]*input->spacing[axis]*(input->dims[axis]-1)*0.5;
+            box.localToSource = {5,0,0,centre[0],0,5,0,centre[1],0,0,5,centre[2],0,0,0,1};
+            RoiRequest request;
+            request.action = RoiAction::Create;
+            request.metadata.name = "crop-opening-cancel-roi";
+            request.definition = {input->dataRevision,{{RoiNodeKind::Primitive,box}}};
+            const auto created = session->SetRoi(request);
+            if (created.error == RoiError::None && created.roi) formalRoi = GetRefText(created.roi->revision);
+        }
+    }
+    if (formalRoi.isEmpty()) {
+        check(false,"prepare-roi-opening-fixture");
+    } else {
+        verifyExitBeforeFirstDocument("prepare-roi-footer-pending","Pending",OpeningExit::Footer,formalRoi);
+        verifyExitBeforeFirstDocument("prepare-roi-page-switch-active","Active",OpeningExit::PageSwitch,formalRoi);
+
+        mark("pending-crop-escape-outside-page","exit");
+        const auto close = panel->SendAction("CloseDocument", {});
+        const bool closed = waitUntil([&] {
+            return completedOnce(close,"Succeeded") && state()["documentId"].toString() == "0";
+        }, 15000);
+        ShowPage("roi");
+        const auto prepare = panel->SendAction("PrepareRoi",{{"inputRoi",formalRoi}});
+        const auto pending = state();
+        vtkEscape();
+        const auto afterEscape = state();
+        check(closed && ActivePage() && ActivePage()->GetPageId() == "roi"
+            && pending["openingStage"].toString() == "Pending"
+            && pending["openingDocumentId"].toString().toULongLong()
+            && afterEscape["openingDocumentId"] == pending["openingDocumentId"]
+            && afterEscape["openingStage"].toString() == "Pending"
+            && !GetRecords().GetRecord(prepare)["isTerminal"].toBool(), "pending-crop-escape-outside-page-preserved");
+        const auto exit = panel->SendAction("Exit", {});
+        check(waitUntil([&] {return completedOnce(exit,"Exited") && completedOnce(prepare,"Cancelled")
+            && state()["openingDocumentId"].toString() == "0" && state()["documentId"].toString() == "0";},15000),
+            "pending-crop-outside-page-explicit-cleanup");
+        ShowPage("crop");
+    }
     const auto verifyExitWithDebounce = [&](bool byEscape) {
         const auto label = QString(byEscape ? "escape-visible-page" : "exit-visible-page");
         mark(label, "exit");

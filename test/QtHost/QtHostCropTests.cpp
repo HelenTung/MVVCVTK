@@ -49,6 +49,7 @@
 #include <vtkVolume.h>
 #include <vtkVolumeCollection.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <optional>
@@ -148,6 +149,53 @@ public:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<TrustedDataPort> m_data;
     std::shared_ptr<FeatureModelTransformPort> m_transform;
+};
+
+class OrdinaryCancelActionProbe final : public HostFeature {
+public:
+    static constexpr std::string_view actionId = "internal.interaction.cancel-pending";
+    std::string_view GetFeatureId() const noexcept override { return "crop.test.ordinary-action"; }
+    bool AttachHost(const HostFeatureContext& context) override
+    {
+        if (!context.host) return false;
+        HostInputBinding binding;
+        binding.featureId = GetFeatureId();
+        binding.targetViews.viewIds = {"crop-primary"};
+        InteractionActionInfo action;
+        action.actionId = actionId;
+        action.isTriggerable = true;
+        binding.actions.push_back(std::move(action));
+        InteractionActionInfo sample;
+        sample.actionId = "crop.test.sample-tool-mode";
+        sample.bindings.push_back({"crop.test.sample-tool-mode",
+            {InputTriggerKind::KeyPress,InputMouseButton::None,0,7,'J'},true,{},"editing",{InputTriggerKind::KeyPress}});
+        binding.actions.push_back(std::move(sample));
+        binding.onAction = [this](std::string_view id,const InteractionEvent& event,const std::optional<HostSemanticTarget>&) {
+            if (id != "crop.test.sample-tool-mode") return InteractionResult{};
+            sampledMode = event.toolMode;
+            return InteractionResult{true,true,true};
+        };
+        binding.onTrigger = [this](std::string_view id,const ActionContext&) {
+            if (id != actionId) return ActionTriggerResult{};
+            ++calls;
+            return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
+        };
+        if (!context.host->AttachInput(std::move(binding))) return false;
+        host = context.host;
+        return true;
+    }
+    bool DetachHost() override
+    {
+        if (host && !host->DetachInput(GetFeatureId())) return false;
+        host.reset();
+        return true;
+    }
+    bool OnHostTick() override { return true; }
+    int calls = 0;
+    std::optional<ToolMode> sampledMode;
+
+private:
+    std::shared_ptr<FeatureHostControl> host;
 };
 
 class HostControlProbe final : public FeatureHostControl {
@@ -1172,6 +1220,112 @@ bool GetMeshRootLifecycle()
     return detached&&session.DetachFeature(*probe)&&session.Stop();
 }
 
+bool GetPendingCropCancelRouting()
+{
+    VtkAppHostSession a(GetCropSessionConfig()), b(GetCropSessionConfig());
+    auto cropA = std::make_shared<CropHostFeature>();
+    auto cropB = std::make_shared<CropHostFeature>();
+    auto ordinary = std::make_shared<OrdinaryCancelActionProbe>();
+    auto prepare = [](VtkAppHostSession& session,const std::shared_ptr<CropHostFeature>& crop) {
+        if (!session.BuildSession() || !session.AttachFeature(crop)) return false;
+        const auto* primary = session.GetPrimaryEndpoint();
+        const auto* timer = session.GetRenderViewEndpoint("crop-timer");
+        if (!primary || !timer) return false;
+        for (const auto* view : {primary,timer}) {
+            view->renderWindow->SetOffScreenRendering(1);
+            view->renderWindow->SetSize(100,100);
+        }
+        HostTimerConfig config;
+        config.isTimerEnabled = true;
+        config.targetView = {"crop-timer",false,HostRenderViewRole::Auxiliary};
+        if (!session.AttachTimer(config) || !session.Start()) return false;
+        bool loaded=false, loadOk=false;
+        if (!SendReload(session,loaded,loadOk)) return false;
+        for (int poll=0; poll<1500 && !loaded; ++poll) {
+            SendTicks(*timer,1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return loaded && loadOk;
+    };
+    if (!prepare(a,cropA) || !prepare(b,cropB) || !a.AttachFeature(ordinary)) return false;
+    const auto controller = a.GetInteractionController();
+    if (!controller) return false;
+    const auto actions = controller->GetActions();
+    ActionContext primaryAction;
+    primaryAction.viewId = "crop-primary";
+    const bool ordinaryWorks = std::any_of(actions.begin(),actions.end(),[&](const auto& action) {
+        return action.ownerId == ordinary->GetFeatureId() && action.actionId == OrdinaryCancelActionProbe::actionId;
+    }) && controller->Trigger(OrdinaryCancelActionProbe::actionId,primaryAction).GetAdmission() == ActionAdmissionStatus::Accepted
+       && ordinary->calls == 1;
+
+    const auto open = [](VtkAppHostSession& session,CropHostFeature& crop) {
+        const auto source = session.GetImageDescriptor();
+        if (!source) return CropDocumentAdmission{};
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::CreateDocument;
+        request.requestId = CropHostFeature::CreateRequestId();
+        request.target = GetCropTarget();
+        request.sourceRevision = source->dataRevision;
+        return CropHostTestAccess::StartInitialDocument(crop,std::move(request),{});
+    };
+    const auto close = [](CropHostFeature& crop,CropDocumentId document,std::uint64_t revision) {
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::CloseDocument;
+        request.documentId = document;
+        request.expectedRevision = revision;
+        request.requestId = CropHostFeature::CreateRequestId();
+        return crop.SendRequest(request).isAccepted;
+    };
+    const auto pendingA = open(a,*cropA);
+    const auto pendingB = open(b,*cropB);
+    if (!pendingA || !pendingB) return false;
+    int cancelledA = 0;
+    // Only A opts in. Both independent sessions use identical view IDs.
+    CropHostTestAccess::SetPendingViewCancelHandler(*cropA,[&](CropDocumentId document,std::uint64_t revision) {
+        if (document != pendingA.documentId || revision != pendingA.stateRevision) return false;
+        if (!close(*cropA,document,revision)) return false;
+        ++cancelledA;
+        return true;
+    });
+    const auto remainsPending = [](const CropHostFeature& crop,const CropDocumentAdmission& pending) {
+        return CropHostTestAccess::GetOpeningPhase(crop,pending.documentId) == CropOpeningPhase::Pending
+            && !crop.GetState().history.documentId;
+    };
+    const auto* viewA = a.GetPrimaryEndpoint();
+    const auto* outsideA = a.GetRenderViewEndpoint("crop-timer");
+    const auto* viewB = b.GetPrimaryEndpoint();
+    if (!viewA || !outsideA || !viewB) return false;
+    (void)GetKeyHandled(*outsideA,27);
+    const bool nonTargetPreserved = cancelledA==0 && remainsPending(*cropA,pendingA);
+    (void)GetKeyHandled(*viewB,27);
+    const bool runtimePreserved = cancelledA==0 && remainsPending(*cropA,pendingA) && remainsPending(*cropB,pendingB);
+
+    HostToolSetRequest transform;
+    transform.targetView.viewId = "crop-primary";
+    transform.toolMode = HostToolMode::ModelTransform;
+    const bool changedMode = a.SendRequest(std::move(transform)).status == HostAdmissionStatus::Accepted
+        && GetKeyHandled(*viewA,'J') && ordinary->sampledMode == ToolMode::ModelTransform;
+    const bool navigationFirst = changedMode && GetKeyHandled(*viewA,27)
+        && GetKeyHandled(*viewA,'J') && ordinary->sampledMode == ToolMode::Navigation
+        && cancelledA==0 && remainsPending(*cropA,pendingA);
+    const bool pendingSecond = GetKeyHandled(*viewA,27) && cancelledA==1
+        && !cropA->GetState().history.documentId && remainsPending(*cropB,pendingB);
+    const bool ordinaryUnaffected = ordinaryWorks && ordinary->calls==1;
+    if (remainsPending(*cropA,pendingA)) (void)close(*cropA,pendingA.documentId,pendingA.stateRevision);
+    const bool closedB = close(*cropB,pendingB.documentId,pendingB.stateRevision);
+    for (int i=0; i<10; ++i) {
+        SendTicks(*outsideA,1);
+        if (const auto* timer = b.GetRenderViewEndpoint("crop-timer")) SendTicks(*timer,1);
+    }
+    const bool stoppedA = a.Stop();
+    const bool stoppedB = b.Stop();
+    const bool nonTarget = GetCaseResult(nonTargetPreserved,"Pending crop Escape ignores a non-target view");
+    const bool runtime = GetCaseResult(runtimePreserved && pendingSecond,"Pending crop Escape stays inside its independent Host runtime");
+    const bool navigation = GetCaseResult(navigationFirst,"Escape restores ModelTransform to Navigation before pending crop cancellation");
+    const bool spi = GetCaseResult(ordinaryUnaffected,"An ordinary SPI action keeps registration, enumeration and explicit triggering");
+    return nonTarget && runtime && navigation && spi && closedB && stoppedA && stoppedB;
+}
+
 bool GetMultiDocumentLifecycle(bool dependencyStop=false)
 {
     VtkAppHostSession session(GetCropSessionConfig());auto feature=std::make_shared<CropHostFeature>();
@@ -1647,6 +1801,7 @@ int GetCropLifecycleFailCount()
     if(!GetCaseResult(closedOk,"CloseDocument destroys history only after release and remains detachable"))return 1;
     int failures=0;
     failures+=GetCaseResult(GetEmptyBuildStopRetryValid(),"EmptyResult followed only by Session Stop retries closes every document before the absolute deadline")?0:1;
+    failures+=GetCaseResult(GetPendingCropCancelRouting(),"Pending crop cancellation respects public input and runtime scope")?0:1;
     failures+=GetCaseResult(GetMultiDocumentLifecycle(),"Multi-document Create/Activate preserves independent roots, results, replays and release ownership")?0:1;
     failures+=GetCaseResult(GetMultiDocumentLifecycle(true),"Dependent document Roots close before their producer scopes and render inputs")?0:1;
     failures+=GetCaseResult(GetMeshRootLifecycle(),"Mesh Root uses real dual-view preview, repeated publication and allocation-aware Return/Close")?0:1;
