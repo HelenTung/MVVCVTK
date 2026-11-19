@@ -118,6 +118,7 @@
 #include <vtkImageProperty.h>
 #include <vtkImageSlice.h>
 #include <vtkMatrix4x4.h>
+#include <vtkMath.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkActor2DCollection.h>
 #include <vtkActorCollection.h>
@@ -15917,10 +15918,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     };
     const auto perpendicular=[&](std::array<double,3> axis){
         axis=normalize(axis);
-        const std::array<double,3> reference=std::abs(axis[0])<0.9?std::array<double,3>{1,0,0}:std::array<double,3>{0,1,0};
-        std::array<double,3> value{axis[1]*reference[2]-axis[2]*reference[1],
-            axis[2]*reference[0]-axis[0]*reference[2],axis[0]*reference[1]-axis[1]*reference[0]};
-        return normalize(value);
+        std::array<double,3> radial{},other{};
+        vtkMath::Perpendiculars(axis.data(),radial.data(),other.data(),0.);
+        return radial;
     };
     const auto controlPoint=[&](const RoiPrimitive& primitive)->std::optional<std::array<double,3>>{
         vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(primitive.localToSource.data());
@@ -16018,7 +16018,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
         if(!pick){note("PICK button missing "+fieldId);return false;}
         note("PICK_PATH=direct-write "+fieldId+" "+ref);
-        edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
+        edit->setText(ref);edit->setProperty("refId",ref);
+        QMetaObject::invokeMethod(edit,"editingFinished");
+        pump(400);
         // 页面可能在选中后把目标归一化成新修订；只要求已落一个有效引用，形状由后续草稿断言核对。
         return !edit->property("refId").toString().isEmpty();
     };
