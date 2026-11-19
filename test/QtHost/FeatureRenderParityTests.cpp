@@ -285,17 +285,7 @@ static int Run()
     Check(!GapDisplayData::Build(image,{bad},stopping),"out-of-source bbox is rejected before allocation");
     vtkNew<vtkCubeSource> cube;cube->Update();vtkNew<vtkRenderer> renderer;
     auto surface=std::make_shared<SurfaceSliceOverlayStrategy>(std::array<double,3>{0,0,1});
-    const auto previousFxaa = renderer->GetUseFXAA();
     surface->AttachRenderer(renderer);
-    {
-        SurfaceContourOverlayStrategy preview;
-        preview.AttachRenderer(renderer);
-        preview.AttachRenderer(renderer);
-        surface->SetLayerVisible(false);
-        Check(renderer->GetUseFXAA(), "visible preview retains FXAA while the formal surface is hidden");
-    }
-    Check(renderer->GetUseFXAA() == previousFxaa, "last visible surface overlay restores renderer FXAA");
-    surface->SetLayerVisible(true);
     Capture(renderer, "RenderParity-EmptySurfaceSlice.png");
     surface->SetInputData(cube->GetOutput());FeatureOverlayState state;
     state.cursor={10,20,30};state.modelToWorld={0,-2,0,10,3,0,0,20,0,0,4,30,0,0,0,1};

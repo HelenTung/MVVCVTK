@@ -4,8 +4,6 @@
 #include <vtkActor.h>
 #include <vtkCutter.h>
 #include <vtkDataObject.h>
-#include <vtkInformation.h>
-#include <vtkInformationIntegerKey.h>
 #include <vtkPlane.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
@@ -44,36 +42,6 @@ bool SetNormalized(std::array<double, 3>& normal)
     }
     for (double& value : normal) value /= length;
     return true;
-}
-
-void SetFxaaRenderer(vtkWeakPointer<vtkRenderer>& bound, vtkRenderer* next)
-{
-    if (bound.GetPointer() == next) return;
-    static auto* users = vtkInformationIntegerKey::MakeKey("SurfaceFxaaUsers", "MVVCVTK");
-    static auto* previous = vtkInformationIntegerKey::MakeKey("SurfacePreviousFxaa", "MVVCVTK");
-    if (auto* renderer = bound.GetPointer()) {
-        auto* info = renderer->GetInformation();
-        if (info && info->Has(users)) {
-            const int remaining = info->Get(users) - 1;
-            if (remaining == 0) {
-                renderer->SetUseFXAA(info->Get(previous));
-                info->Remove(users);
-                info->Remove(previous);
-            } else {
-                info->Set(users, remaining);
-            }
-        }
-    }
-    bound = next;
-    if (!next) return;
-    if (!next->GetInformation()) {
-        vtkNew<vtkInformation> info;
-        next->SetInformation(info);
-    }
-    auto* info = next->GetInformation();
-    if (!info->Has(users)) info->Set(previous, next->GetUseFXAA());
-    info->Set(users, info->Get(users) + 1);
-    next->UseFXAAOn();
 }
 
 void SetActorStyle(vtkActor& actor, bool isSlice, bool isPreview)
@@ -158,11 +126,6 @@ SurfaceContourOverlayStrategy::SurfaceContourOverlayStrategy()
     m_actor->SetPickable(false);
     AttachProp(m_actor);
 }
-SurfaceContourOverlayStrategy::~SurfaceContourOverlayStrategy()
-{
-    if (auto* renderer = m_fxaaRenderer.GetPointer()) DetachRenderer(renderer);
-}
-
 void SurfaceContourOverlayStrategy::SetInputData(vtkSmartPointer<vtkDataObject> data)
 {
     auto* contour = vtkPolyData::SafeDownCast(data);
@@ -176,13 +139,20 @@ void SurfaceContourOverlayStrategy::SetOverlayState(const FeatureOverlayState& s
 void SurfaceContourOverlayStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
     FeatureOverlayBase::AttachRenderer(renderer);
-    if (renderer) SetFxaaRenderer(m_fxaaRenderer, renderer);
+    if (renderer) {
+        m_previousFxaa = renderer->GetUseFXAA();
+        renderer->UseFXAAOn();
+        m_fxaaRenderer = renderer;
+    }
 }
 void SurfaceContourOverlayStrategy::DetachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
     FeatureOverlayBase::DetachRenderer(renderer);
-    if (renderer.GetPointer() == m_fxaaRenderer.GetPointer()) {
-        SetFxaaRenderer(m_fxaaRenderer, nullptr);
+    if (auto* previous = m_fxaaRenderer.GetPointer()) {
+        if (!renderer || previous == renderer.GetPointer()) {
+            previous->SetUseFXAA(m_previousFxaa);
+            m_fxaaRenderer = nullptr;
+        }
     }
 }
 
@@ -229,34 +199,24 @@ void SurfaceSliceOverlayStrategy::SetDisplayCache(std::shared_ptr<FeatureInterna
     m_stream.SetCache(std::move(cache),capacity,std::move(requestFrame),m_normalModel);
     m_actor->SetMapper(m_stream.GetMapper());
 }
-SurfaceSliceOverlayStrategy::~SurfaceSliceOverlayStrategy()
-{
-    if (auto* renderer = m_boundRenderer.GetPointer()) DetachRenderer(renderer);
-}
-
-void SurfaceSliceOverlayStrategy::SetLayerVisible(bool isVisible)
-{
-    m_isLayerVisible = isVisible;
-    m_actor->SetVisibility(isVisible);
-    SetFxaaRenderer(m_fxaaRenderer, isVisible ? m_boundRenderer.GetPointer() : nullptr);
-}
-
 void SurfaceSliceOverlayStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
-    if (!renderer) return;
-    FeatureOverlayBase::AttachRenderer(renderer);
-    m_stream.AttachRenderer(renderer);
-    m_boundRenderer = renderer;
-    SetFxaaRenderer(m_fxaaRenderer, m_isLayerVisible ? renderer.GetPointer() : nullptr);
+    FeatureOverlayBase::AttachRenderer(renderer);m_stream.AttachRenderer(renderer);
+    if (renderer) {
+        // 仅表面截线显示期间开启 FXAA，改善细线锯齿；卸载时恢复原设置。
+        m_previousFxaa = renderer->GetUseFXAA();
+        renderer->UseFXAAOn();
+        m_fxaaRenderer = renderer;
+    }
 }
-
 void SurfaceSliceOverlayStrategy::DetachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
-    FeatureOverlayBase::DetachRenderer(renderer);
-    if (renderer.GetPointer() == m_boundRenderer.GetPointer()) {
-        m_stream.DetachRenderer();
-        SetFxaaRenderer(m_fxaaRenderer, nullptr);
-        m_boundRenderer = nullptr;
+    m_stream.DetachRenderer();FeatureOverlayBase::DetachRenderer(renderer);
+    if (auto* previous = m_fxaaRenderer.GetPointer()) {
+        if (!renderer || previous == renderer.GetPointer()) {
+            previous->SetUseFXAA(m_previousFxaa);
+            m_fxaaRenderer = nullptr;
+        }
     }
 }
 

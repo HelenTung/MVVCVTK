@@ -2381,18 +2381,18 @@ public:
         if(!GetLeaseReady(event.viewId))return {};
         const auto port=m_views->GetFeaturePort(event.viewId);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
         if(!stamp || stamp->dataRevision!=m_request.definition.source)return {};
+        if (event.phase == InputPhase::Begin) {
+            const auto matrix = port->GetModelToWorld();
+            if (!matrix || !GetMatrixValid(*matrix)) return {};
+        }
         const bool slice=input->view.role==HostRenderViewRole::TopDownSlice || input->view.role==HostRenderViewRole::FrontBackSlice || input->view.role==HostRenderViewRole::LeftRightSlice;
         const bool planarShape=*m_drawing==RoiDrawingMode::SliceRectangle || *m_drawing==RoiDrawingMode::SliceEllipse || *m_drawing==RoiDrawingMode::SliceCircle;
         const bool edits=*m_drawing==RoiDrawingMode::EditControlPoint;
         const bool wantsSlice=edits?slice:planarShape || *m_drawing==RoiDrawingMode::SliceContour || *m_drawing==RoiDrawingMode::SliceBrush;
         if((*m_drawing!=RoiDrawingMode::Seed && !edits && slice!=wantsSlice) || m_state.isComputing)return {};
         if(event.phase==InputPhase::Begin){
-            const auto matrix = port->GetModelToWorld();
-            if (!matrix) return {};
-            const double determinant = vtkMatrix4x4::Determinant(matrix->data());
-            if (!std::isfinite(determinant) || determinant == 0.0) return {};
             CancelDrawing(false);m_state.error=RoiError::None;m_drawStart=m_request.definition;m_drawToolStart=m_tool;m_drawToolIndexStart=m_toolNodeIndex;m_drawPoints.clear();m_drawView=event.viewId;m_drawIsSlice=slice;
-            m_drawDisplay = *matrix;
+            const auto matrix=port->GetModelToWorld();if(!matrix)return {};m_drawDisplay=*matrix;
             // 三维笔刷的拾取回退平面：过源域中心，法向取相机方向（源坐标）。
             m_hasPickFallback=false;
             if(*m_drawing==RoiDrawingMode::VisibleBrush){
