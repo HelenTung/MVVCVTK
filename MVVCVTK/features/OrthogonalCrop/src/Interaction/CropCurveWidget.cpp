@@ -451,6 +451,10 @@ bool CropCurveWidget::PrepareContext(CropCurveWidget& staged, vtkRenderWindowInt
 void CropCurveWidget::CommitContext(CropCurveWidget& staged) noexcept
 {
     m_impl.swap(staged.m_impl);
+    if (staged.m_impl->enabled && staged.m_impl->handles[0].widget->GetInteractor()) {
+        static_cast<FeatureSupport::RoutedHandleWidget*>(
+            staged.m_impl->handles[0].widget.GetPointer())->ReleaseInputFocus();
+    }
     staged.m_impl->callback = nullptr;
     staged.m_impl->renderCallback = nullptr;
     staged.m_impl->gate = nullptr;

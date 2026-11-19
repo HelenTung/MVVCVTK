@@ -1713,7 +1713,6 @@ bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, v
     m_dragStart.reset();
     m_dragParent = 0;
     if (replacement) {
-        if (hadGesture && m_widgetInteractor) m_widgetInteractor->ReleaseFocus();
         m_boxWidget.CommitContext(replacement->box);
         m_planeWidget.CommitContext(replacement->plane);
         m_curveWidget.CommitContext(replacement->curve);
