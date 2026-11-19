@@ -139,6 +139,9 @@ public:
     std::function<void()> onStop;
     // 关闭会话时释放分页快照；页面和业务完成回调仍保留到 Host 停止完成。
     std::function<void()> onSessionClosing;
+    // On the owner thread, invalidate page intent before closing or returning
+    // a crop document. The page callback updates UI state without sending actions.
+    std::function<void()> onCropDocumentStopping;
     QString stopDescription;
     std::function<void(const QString&)> onMessage;
     // 直方图标线等非表单途径改了草稿后，通知当前原型页把草稿值回填到可见字段。

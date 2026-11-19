@@ -551,7 +551,7 @@ private:
     void ScheduleCropPreview();
     void OnCropAutoPreview();
     void CancelCropPreview();
-    void ResetCropTracking();
+    void ResetCropTracking(bool stopWarmup = false);
     bool CropInputsReady() const;
     // 预热完成前到来的预览点击只排队一次，预热成功或放弃后立即放行。
     bool m_cropPreviewWarmPending = false;

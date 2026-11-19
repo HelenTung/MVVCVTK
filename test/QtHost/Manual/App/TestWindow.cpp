@@ -17002,7 +17002,104 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     busyExit("cancel-with-queued-preview", "AppendExact", [this] { InvokePageAction("crop", "crop-cancel"); });
     busyExit("switch-page-with-pending-node", "Node", [this] { ShowPage("roi"); });
     ShowPage("crop");
-    busyExit("close-document-with-queued-preview", "AppendExact", [panel] { panel->SendAction("CloseDocument", {}); });
+    const auto completedOnce = [&](std::uint64_t id, const QString& status) {
+        const auto record = GetRecords().GetRecord(id);
+        return record["isTerminal"].toBool() && record["status"].toString() == status
+            && record["completeCount"].toInt() == 1;
+    };
+    const auto appendPreview = [&] {
+        auto parameters = panel->GetActionParameters("AppendExact");
+        parameters["parentNodeId"] = "Input";
+        return panel->SendAction("AppendExact", parameters);
+    };
+    const auto verifyDocumentStop = [&](const QString& action, const QString& label) {
+        const auto start = panel->SendAction("Start", {{"shape","Box"},{"removalMode","KeepInside"}});
+        if (!waitUntil([&] { return completedOnce(start, "Succeeded") && countCropProps() > 0; }, 120000)) {
+            check(false, label + "-start");
+            return;
+        }
+        const auto seed = appendPreview();
+        if (!waitUntil([&] { return completedOnce(seed, "Succeeded") && previewSettled({}, -1); }, 120000)) {
+            check(false, label + "-seed");
+            return;
+        }
+        const auto before = state();
+        const auto history = panel->SendAction("Node", {{"nodeId",before["appliedHead"]}});
+        const auto accepted = GetRecords().GetRecord(history);
+        check(accepted["admission"].toObject()["isAccepted"].toBool() && !accepted["isTerminal"].toBool()
+            && GetRuntime().workflow.GetBusyOperation() == history, label + "-history-in-flight");
+        // No event pumping between the two submissions. In particular the
+        // Host's queued edit callback cannot have started the frame wait yet.
+        const auto stopping = panel->SendAction(action, {});
+        check(completedOnce(history, "Cancelled") && countCropProps() == 0, label + "-immediate");
+        const bool stopped = waitUntil([&] {
+            const auto record = GetRecords().GetRecord(stopping);
+            return record["isTerminal"].toBool();
+        }, 120000) && completedOnce(stopping, "Succeeded");
+        const auto after = state();
+        const bool closing = action == "CloseDocument";
+        check(stopped && completedOnce(history, "Cancelled") && !GetRuntime().workflow.GetBusyOperation()
+            && !after["isActive"].toBool() && countCropProps() == 0
+            && after["documentId"].toString() == (closing ? QStringLiteral("0") : before["documentId"].toString())
+            && (closing || after["nodeCount"].toString() == "0"), label + "-terminals");
+        if (!stopped) return;
+
+        const auto next = closing ? panel->SendAction("CreateDocument", {}) : appendPreview();
+        const bool nextCompleted = waitUntil([&] { return GetRecords().GetRecord(next)["isTerminal"].toBool(); }, 120000);
+        check(nextCompleted && completedOnce(next, "Succeeded") && completedOnce(history, "Cancelled")
+            && completedOnce(stopping, "Succeeded") && !GetRuntime().workflow.GetBusyOperation(), label + "-next-compute");
+    };
+    verifyDocumentStop("RestoreSource", "restore-with-in-flight-history");
+    verifyDocumentStop("CloseDocument", "close-with-in-flight-history");
+
+    const auto verifyCloseWithDebounce = [&] {
+        auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
+        if (!page || !page->isVisible()) {
+            check(false, "close-visible-page-with-debounce-setup");
+            return;
+        }
+        if (checked("crop-shape-Box")) click("crop-shape-Box");
+        click("crop-shape-Box");
+        if (!waitPreview("close-visible-page-with-debounce", "Box", 1)) return;
+        auto* size = page->findChild<QLineEdit*>("crop-size-0");
+        auto* debounce = page->findChild<QTimer*>("crop-auto-preview-timer");
+        if (!size || !debounce) {
+            check(false, "close-visible-page-with-debounce-controls");
+            return;
+        }
+        page->SetGroupExpanded("精确参数", true);
+        const bool toolsAttached = countCropProps() > 0;
+        size->setText(QString::number(size->text().toDouble() * 0.9, 'g', 10));
+        QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
+        check(toolsAttached && debounce->isActive(), "close-visible-page-debounce-armed");
+        const auto closing = panel->SendAction("CloseDocument", {});
+        check(!debounce->isActive() && countCropProps() == 0, "close-visible-page-debounce-cancelled");
+        const bool closed = waitUntil([&] { return GetRecords().GetRecord(closing)["isTerminal"].toBool(); }, 120000)
+            && completedOnce(closing, "Succeeded");
+        check(closed && state()["documentId"].toString() == "0", "close-visible-page-debounce-terminal");
+        if (!closed) return;
+
+        // Cross the debounce, warmup and capped retry intervals while the crop
+        // page stays visible. Check during the interval as well as at its end.
+        QElapsedTimer observation;
+        observation.start();
+        bool remainsClosed = true;
+        while (observation.elapsed() < 2200) {
+            pump(25);
+            const auto value = state();
+            remainsClosed = remainsClosed && page->isVisible() && value["documentId"].toString() == "0"
+                && !value["isActive"].toBool() && countCropProps() == 0 && !debounce->isActive();
+        }
+        bool lateStart = false;
+        for (const auto value : GetRecords().GetRecords()["records"].toArray()) {
+            const auto record = value.toObject();
+            if (record["module"].toString() == "Crop" && record["action"].toString() == "Start"
+                && record["operationId"].toString().toULongLong() > closing) lateStart = true;
+        }
+        check(remainsClosed && !lateStart && completedOnce(closing, "Succeeded")
+            && !GetRuntime().workflow.GetBusyOperation(), "close-visible-page-no-reopen-after-retry-window");
+    };
+    verifyCloseWithDebounce();
     note(QString("CROP FAILURES n=%1").arg(failures));
     m_automationExitCode = failures ? 1 : 0;
     note(QString("CROP EXIT code=%1").arg(m_automationExitCode));
