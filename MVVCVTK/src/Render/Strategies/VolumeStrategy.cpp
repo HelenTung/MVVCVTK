@@ -1,5 +1,6 @@
 #include "VolumeStrategy.h"
 #include "Render/Internal/VolumeLodController.h"
+#include "../Internal/VtkRuntimeOutputWindow.h"
 #include <vtkAbstractMapper.h>
 #include <vtkCommand.h>
 #include <vtkDataArray.h>
@@ -379,6 +380,7 @@ VolumeStrategy::VolumeStrategy(
     std::shared_ptr<RenderStrategyServices> services)
     : m_asyncState(std::make_shared<AsyncState>())
 {
+    RenderInternal::InstallVtkStderrForWin32Default();
     m_isHostDriven = services && services->isHostDriven;
     if (services && services->resources) {
         m_resources = services->resources;

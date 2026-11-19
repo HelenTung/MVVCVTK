@@ -1,4 +1,5 @@
 #include "../Render/Internal/VtkErrorEvent.h"
+#include "../Render/Internal/VtkRuntimeOutputWindow.h"
 #include "AppRuntime.h"
 #include "Data/DataPayloads.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
@@ -186,6 +187,7 @@ AppRuntime::AppRuntime(AppServiceArgs args)
     , m_setLoadCancelled(std::move(args.setLoadCancelled))
     , m_onWorkAvailable(std::move(args.onWorkAvailable))
 {
+    RenderInternal::InstallVtkStderrForWin32Default();
     m_taskExecutor = args.taskExecutor
         ? std::move(args.taskExecutor)
         : CreateAppTaskExecutor(std::move(args.workerStart), m_onWorkAvailable);

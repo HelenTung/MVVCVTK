@@ -1,5 +1,6 @@
 #include "Host/VtkAppHostSession.h"
 
+#include "../Render/Internal/VtkRuntimeOutputWindow.h"
 #include "Host/HostCommandRouter.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
@@ -462,6 +463,7 @@ bool VtkAppHostSession::Impl::BuildSession()
         && ownerThread != std::this_thread::get_id()) {
         return false;
     }
+    RenderInternal::InstallVtkStderrForWin32Default();
     ownerThread = std::this_thread::get_id();
     stopControl.SetState(HostInternal::StopState::Building);
     bool isCompleteActive = false;

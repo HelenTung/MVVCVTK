@@ -14,6 +14,11 @@
 #include <utility>
 
 #ifdef _WIN32
+#include "Host/VtkAppHostSession.h"
+#include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkGenericRenderWindowInteractor.h>
+#include <vtkLogger.h>
+#include <vtkNew.h>
 #include <crtdbg.h>
 #include <windows.h>
 #endif
@@ -21,6 +26,88 @@
 namespace {
 
 std::string methodExecutable;
+
+#ifdef _WIN32
+constexpr std::array<const char*, 3> outputProbeMessages{
+    "Win32 output probe error",
+    "Win32 output probe warning",
+    "Win32 output probe generic warning"
+};
+
+class HostProbeOutputWindow final : public vtkOutputWindow {
+public:
+    static HostProbeOutputWindow* New()
+    {
+        auto* window = new HostProbeOutputWindow;
+        window->InitializeObjectBase();
+        return window;
+    }
+    vtkTypeMacro(HostProbeOutputWindow, vtkOutputWindow);
+
+    void DisplayText(const char* message) override
+    {
+        if (!message) return;
+        const std::string_view text(message);
+        for (std::size_t i = 0; i < outputProbeMessages.size(); ++i) {
+            if (text.find(outputProbeMessages[i]) != text.npos) ++counts[i];
+        }
+    }
+
+    std::array<unsigned, outputProbeMessages.size()> counts{};
+};
+
+int RunWin32OutputWindowProbe(bool custom)
+{
+    // These subprocess modes enter before RunWithVtkDiagnostics.
+    vtkSmartPointer<vtkOutputWindow> original = vtkOutputWindow::GetInstance();
+    if (!original || !original->IsA("vtkWin32OutputWindow")) return 2;
+    vtkSmartPointer<HostProbeOutputWindow> hostSink;
+    if (custom) {
+        hostSink = vtkSmartPointer<HostProbeOutputWindow>::New();
+        vtkOutputWindow::SetInstance(hostSink);
+    }
+
+    vtkNew<vtkGenericOpenGLRenderWindow> renderWindow;
+    renderWindow->SetReadyForRendering(false);
+    vtkNew<vtkGenericRenderWindowInteractor> interactor;
+    renderWindow->SetInteractor(interactor);
+    HostRenderViewConfig view;
+    view.id = "win32-output-probe";
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = renderWindow.GetPointer();
+    HostSessionConfig config;
+    config.renderViews.push_back(std::move(view));
+    VtkAppHostSession session(std::move(config));
+    if (!session.BuildSession()) return 3;
+
+    auto* output = vtkOutputWindow::GetInstance();
+    if (!output || output->IsA("vtkWin32OutputWindow")
+        || (custom && output != hostSink.GetPointer())) return 4;
+
+    // Observe the output window alone, since VTK also writes macros through
+    // its independent logger before dispatching to the output window.
+    vtkLogger::SetStderrVerbosity(vtkLogger::VERBOSITY_OFF);
+    vtkNew<vtkObject> source;
+    vtkErrorWithObjectMacro(source.GetPointer(), << outputProbeMessages[0]);
+    vtkWarningWithObjectMacro(source.GetPointer(), << outputProbeMessages[1]);
+    vtkGenericWarningMacro(<< outputProbeMessages[2]);
+    if (!session.Stop() || vtkOutputWindow::GetInstance() != output) return 5;
+
+    HWND popup = FindWindowW(L"vtkOutputWindow", nullptr);
+    DWORD process = 0;
+    if (popup) GetWindowThreadProcessId(popup, &process);
+    WNDCLASSW windowClass{};
+    // VTK registers the class before creating its HWND. Check registration
+    // as well so a window closed between checks cannot escape detection.
+    if (process == GetCurrentProcessId()
+        || GetClassInfoW(GetModuleHandleW(nullptr), L"vtkOutputWindow", &windowClass)) return 6;
+    if (custom && hostSink->counts != std::array<unsigned, 3>{1, 1, 1}) return 7;
+
+    std::cout << "VTK_WIN32_OUTPUT mode=" << (custom ? "custom" : "default")
+              << " native=0 hwnd=0 customPreserved=" << custom << '\n';
+    return 0;
+}
+#endif
 
 struct MethodCase {
     const char* name;
@@ -195,5 +282,12 @@ static int Run(int argc, char* argv[])
 
 int main(int argc, char* argv[])
 {
+#ifdef _WIN32
+    if (argc == 2) {
+        const std::string_view option = argv[1];
+        if (option == "--vtk-win32-output-default") return RunWin32OutputWindowProbe(false);
+        if (option == "--vtk-win32-output-custom") return RunWin32OutputWindowProbe(true);
+    }
+#endif
     return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }
