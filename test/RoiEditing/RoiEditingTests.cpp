@@ -1962,8 +1962,40 @@ void TestSliceHandlesAndDrawingGestures()
             && editor->GetState().tool->height==form.height && editor->GetState().tool->radius==form.radius,
             "form write lost planar metadata or composed a second operand");
         const auto saved=editor->SendRequest({RoiEditingAction::Commit});
-        Require(saved.roi && saved.roi->definition.nodes.front().primitive.localToSource==form.localToSource,
-            "canonical save lost the drawn ellipse geometry");
+        Require(saved.error==RoiError::None && saved.roi,"drawn ellipse did not publish");
+        const auto read=data->GetRoi(data->GetDataGraph(),saved.roi->revision,source);
+        Require(read.error==RoiError::None && read.roi,"formal ellipse could not be read");
+        const auto& stored=read.roi->GetDefinition().nodes.front().primitive;
+        Require(stored.localToSource==form.localToSource && stored.height==form.height && stored.radius==form.radius,
+            "formal save lost the ellipse geometry or interaction markers");
+
+        RoiRequest reopen;
+        reopen.action=RoiAction::SetGeometry;
+        reopen.expectedRoi=saved.roi->revision;
+        reopen.definition=read.roi->GetDefinition();
+        reopen.metadata=saved.roi->metadata;
+        Require(editor->SendRequest({RoiEditingAction::Begin,reopen}).error==RoiError::None,
+            "saved ellipse could not be reopened for editing");
+        activate(RoiDrawingMode::EditControlPoint);
+        const auto reopened=editor->GetState();
+        Require(reopened.tool && reopened.tool->height==form.height && reopened.tool->radius==form.radius
+            && displayPointCount(*main)==0 && displayPointCount(*slice)==6,
+            "reopened ellipse lost its markers or exposed 3D controls");
+        const auto major=eventAt(*slice,{7.2,4.,4.},InteractionEventKind::PrimaryPress);
+        auto spatial=major;
+        spatial.viewId="main";
+        Require(!host->binding.getIsActionAvailable("roi.control.edit",spatial),
+            "reopened ellipse accepted spatial control input");
+        drag(*slice,{7.2,4.,4.},{7.7,4.,4.});
+        const auto updated=editor->GetState().tool.value();
+        const auto& matrix=updated.localToSource;
+        const auto rx=std::hypot(matrix[0],matrix[4],matrix[8]);
+        const auto ry=std::hypot(matrix[1],matrix[5],matrix[9]);
+        Require(updated.localToSource!=form.localToSource
+            && (mode==RoiDrawingMode::SliceCircle
+                ? updated.radius>form.radius && std::abs(rx-ry)<1e-9 && std::abs(rx-updated.radius)<1e-9
+                : updated.radius==0. && std::abs(rx-ry)>.1),
+            "reopened radial edit lost the saved circle or ellipse semantics");
     }
 
     for(const auto shape:{RoiShape::RoundedRectangle,RoiShape::Contour,RoiShape::Brush}){

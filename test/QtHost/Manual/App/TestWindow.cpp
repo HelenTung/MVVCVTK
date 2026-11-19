@@ -16427,35 +16427,103 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             return true;
         };
         const auto middle=sliceView->rect().center();
-        if(createTool("DrawCircle2D","basic")){
-            dragInView(sliceView,middle,middle+QPoint(45,0),4,"slice-circle");
-            const auto circle=editor->GetState();
-            if(!circle.tool || circle.tool->height<=0. || circle.tool->radius<=0.
-                || circle.draft->nodes.size()!=1)fail("slice-circle-markers");
-            else{
-                (void)panel->SendAction("EditControlPoint",{});
-                pump(200);
-                const auto before=editor->GetState();
-                auto* renderer=GetRuntime().views[0].window->GetRenderers()->GetFirstRenderer();
-                auto* actors=renderer->GetActors();actors->InitTraversal();
-                int handles=0;
-                while(auto* actor=actors->GetNextActor()){
-                    auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
-                    auto* geometry=mapper?mapper->GetInput():nullptr;
-                    if(actor->GetVisibility() && geometry && actor->GetProperty()->GetPointSize()==7)
-                        handles+=static_cast<int>(geometry->GetNumberOfVerts());
-                }
-                if(handles!=0)fail("slice-circle-spatial-handles");
-                dragInView(sliceView,middle+QPoint(45,0),middle+QPoint(68,0),4,"slice-circle-resize");
-                const auto resized=editor->GetState();
-                if(!resized.tool || resized.undoCount!=before.undoCount+1
-                    || resized.tool->radius<=circle.tool->radius)fail("slice-circle-radial-drag");
-                else{
-                    const auto& m=resized.tool->localToSource;
-                    if(std::abs(std::hypot(m[0],m[4],m[8])-std::hypot(m[1],m[5],m[9]))>1e-8)
-                        fail("slice-circle-lost-equal-radii");
-                }
+        for(const auto& tool:{QStringLiteral("DrawCircle2D"),QStringLiteral("DrawEllipse2D")}){
+            const bool circle=tool=="DrawCircle2D";
+            if(!createTool(tool,"basic"))continue;
+            if(circle)dragInView(sliceView,middle,middle+QPoint(45,0),4,"slice-circle");
+            else dragInView(sliceView,middle-QPoint(45,27),middle+QPoint(45,27),4,"slice-ellipse");
+            const auto drawn=editor->GetState();
+            if(!drawn.tool || drawn.tool->height<=0. || (drawn.tool->radius>0.)!=circle
+                || !drawn.draft || drawn.draft->nodes.size()!=1){
+                fail("drawn-slice-markers-"+tool);
+                continue;
             }
+
+            const auto existing=refSet();
+            InvokePageAction("roi","roi-confirm");
+            if(!F1F8Wait([&]{return !editor->GetState().hasDraft && refSet().size()>existing.size();},15000)){
+                fail("save-slice-primitive-"+tool);
+                continue;
+            }
+            const auto saved=rois();
+            const auto created=std::find_if(saved.begin(),saved.end(),[&](const auto& item){
+                return !existing.count(GetRefText(item.revision));
+            });
+            if(created==saved.end() || created->definition.nodes.size()!=1
+                || !sameGeometry(*drawn.tool,created->definition.nodes.front().primitive)){
+                fail("stored-slice-markers-"+tool);
+                continue;
+            }
+
+            const auto ref=GetRefText(created->revision);
+            auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+            const auto findItem=[&]()->QTreeWidgetItem*{
+                if(!tree)return nullptr;
+                for(QTreeWidgetItemIterator it(tree);*it;++it){
+                    const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+                    if(node["kind"].toString()=="roi" && node["ref"].toString()==ref)return *it;
+                }
+                return nullptr;
+            };
+            QTreeWidgetItem* item=nullptr;
+            if(!F1F8Wait([&]{RefreshObjects();item=findItem();return item!=nullptr;},5000)){
+                fail("stored-slice-tree-item-"+tool);
+                continue;
+            }
+            for(auto* parent=item->parent();parent;parent=parent->parent())parent->setExpanded(true);
+            tree->scrollToItem(item);
+            const auto rect=tree->visualItemRect(item);
+            if(rect.isEmpty()){
+                fail("stored-slice-tree-item-hidden-"+tool);
+                continue;
+            }
+            QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
+            pump(200);
+            auto* editButton=findChild<QAbstractButton*>(QStringLiteral("roi-target-edit"));
+            if(!editButton || !editButton->isEnabled()){
+                fail("stored-slice-tree-edit-"+tool);
+                continue;
+            }
+            editButton->click();
+            if(!F1F8Wait([&]{return editor->GetState().hasDraft;},5000)){
+                fail("reopen-slice-primitive-"+tool);
+                continue;
+            }
+            const auto opened=editor->GetState();
+            if(!opened.tool || !sameGeometry(*drawn.tool,*opened.tool)){
+                fail("reopened-slice-markers-"+tool);
+                continue;
+            }
+            (void)panel->SendAction("EditControlPoint",{});
+            pump(200);
+            auto* renderer=GetRuntime().views[0].window->GetRenderers()->GetFirstRenderer();
+            auto* actors=renderer->GetActors();
+            actors->InitTraversal();
+            int handles=0;
+            while(auto* actor=actors->GetNextActor()){
+                auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+                auto* geometry=mapper?mapper->GetInput():nullptr;
+                if(actor->GetVisibility() && geometry && actor->GetProperty()->GetPointSize()==7)
+                    handles+=static_cast<int>(geometry->GetNumberOfVerts());
+            }
+            if(handles!=0)fail("reopened-slice-spatial-handles-"+tool);
+            const auto& primitive=*opened.tool;
+            vtkNew<vtkMatrix4x4> plane;
+            plane->DeepCopy(primitive.localToSource.data());
+            const auto depth=(primitive.depth[0]+primitive.depth[1])*.5;
+            const auto begin=projectSourcePoint(mapPoint(plane,{1.,0.,depth}),1);
+            const auto end=projectSourcePoint(mapPoint(plane,{1.4,0.,depth}),1);
+            dragInView(sliceView,begin,end,4,"reopened-slice-radial-drag");
+            const auto resized=editor->GetState();
+            if(!resized.tool || resized.undoCount!=opened.undoCount+1 || sameGeometry(primitive,*resized.tool)){
+                fail("reopened-slice-radial-drag-"+tool);
+                continue;
+            }
+            const auto& m=resized.tool->localToSource;
+            const auto x=std::hypot(m[0],m[4],m[8]),y=std::hypot(m[1],m[5],m[9]);
+            if(circle ? resized.tool->radius<=primitive.radius || std::abs(x-y)>1e-8
+                : resized.tool->radius!=0.)
+                fail("reopened-slice-constraint-"+tool);
         }
         for(const auto tool:{QStringLiteral("DrawContour2D"),QStringLiteral("DrawContour3D")}){
             const bool spatial=tool=="DrawContour3D";

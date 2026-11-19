@@ -6028,14 +6028,15 @@ void PrototypePage::ApplyRoiBrushParameters()
         {"selectionMode",m_values.value("roi-selection-mode").toString("Replace")}};
     const auto depth=params.value("depthMM").toArray();
     if(m_roiTool=="DrawBrush2D" && depth.size()==2)options["sliceDepth"]=depth;
-    m_panel->SendAction(m_roiTool,options,[this, tool=m_roiTool](const QString& status,const QJsonObject& result){
-        if(m_roiTool!=tool)return;
-        if(status=="PreviewReady"){
-            m_roiToolDraft=true;
-            SetStatus(QStringLiteral("左键绘制笔刷，按住 Shift 临时擦除。"));
+    QPointer<PrototypePage> self(this);
+    m_panel->SendAction(m_roiTool,options,[self, tool=m_roiTool](const QString& status,const QJsonObject& result){
+        if(!self || self->m_roiTool!=tool)return;
+        if(status=="PreviewReady" || status=="Succeeded" || status=="SucceededWithDisplayFailure"){
+            self->m_roiToolDraft=true;
+            self->SetStatus(QStringLiteral("左键绘制笔刷，按住 Shift 临时擦除。"));
         }else{
-            SetStatus(result.value("message").toString(QStringLiteral("无法启用笔刷。")),true);
-            m_roiTool.clear();SyncRoiToolField();
+            self->SetStatus(result.value("message").toString(QStringLiteral("无法启用笔刷。")),true);
+            self->m_roiTool.clear();self->SyncRoiToolField();
         }
     });
 }
@@ -7425,10 +7426,12 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
             const auto formSerial=m_roiFormSerial;
             m_roiOperationPending=true;
             UpdateFooterState();
-            m_panel->SendAction(action,full,[this,serial,formSerial](const QString& status,const QJsonObject& result){
-                if(!EndRoiOperation(serial) || !IsRoiDraftIntentCurrent(formSerial))return;
-                SetStatus(status=="PreviewReady"?QStringLiteral("种子预览已更新，可继续点选或确认。")
-                    :RoiErrorText(result.value("error").toInt()),status!="PreviewReady");
+            QPointer<PrototypePage> self(this);
+            m_panel->SendAction(action,full,[self,serial,formSerial](const QString& status,const QJsonObject& result){
+                if(!self || !self->EndRoiOperation(serial) || !self->IsRoiDraftIntentCurrent(formSerial))return;
+                const bool ready=status=="PreviewReady" || status=="SucceededWithDisplayFailure";
+                self->SetStatus(ready?QStringLiteral("种子预览已更新，可继续点选或确认。")
+                    :RoiErrorText(result.value("error").toInt()),!ready);
             });
             return true;
         }

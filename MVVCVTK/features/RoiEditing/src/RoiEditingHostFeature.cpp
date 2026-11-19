@@ -126,23 +126,6 @@ bool GetPrimitiveFinite(const RoiPrimitive& primitive)
     return true;
 }
 
-// The data service validates the canonical EllipticCylinder with zero radius
-// and height. Those two fields are editing markers on the feature's draft.
-std::optional<RoiDefinition> GetEvaluatedDefinition(const RoiDefinition& definition)
-{
-    const auto hasMarkers=[](const RoiNode& n){
-        return n.kind==RoiNodeKind::Primitive && n.primitive.shape==RoiShape::EllipticCylinder
-            && n.primitive.height>0.;
-    };
-    if(std::none_of(definition.nodes.begin(),definition.nodes.end(),hasMarkers))return {};
-    auto canonical=definition;
-    for(auto& node:canonical.nodes)if(hasMarkers(node)){
-        node.primitive.height=0.;
-        node.primitive.radius=0.;
-    }
-    return canonical;
-}
-
 bool SamePrimitive(const RoiPrimitive& p,const RoiPrimitive& q)
 {
     return p.shape==q.shape && p.localToSource==q.localToSource && p.origin==q.origin
@@ -1430,8 +1413,7 @@ public:
     }
     RoiError SetDefinition(RoiDefinition definition)
     {
-        const auto evaluated=GetEvaluatedDefinition(definition);
-        const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),evaluated?*evaluated:definition);
+        const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),definition);
         if(preview.error!=RoiError::None || !preview.roi)
             return preview.error==RoiError::None?RoiError::Unavailable:preview.error;
         m_request.definition=std::move(definition);m_state.draft=m_request.definition;m_state.preview=preview.roi;
@@ -1484,8 +1466,7 @@ public:
     };
     EditState GetEditState()const{return {m_request,m_tool,m_toolNodeIndex,m_selection,m_updateTarget,m_operation,m_state.operation,m_operationApplied,m_operationCandidate};}
     RoiError SetEditState(const EditState& edit){
-        const auto evaluated=GetEvaluatedDefinition(edit.request.definition);
-        const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),evaluated?*evaluated:edit.request.definition);if(preview.error!=RoiError::None)return preview.error;
+        const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),edit.request.definition);if(preview.error!=RoiError::None)return preview.error;
         ++m_serial;if(m_cancel)m_cancel->store(true);m_pending.reset();m_state.isSaving=false;m_state.isComputing=false;
         m_request=edit.request;m_tool=edit.tool;m_toolNodeIndex=edit.toolNodeIndex;m_selection=edit.selection;m_updateTarget=edit.updateTarget;m_operation=edit.operation;m_state.operation=edit.candidate;m_operationApplied=edit.operationApplied;
         m_operationCandidate=edit.preparedCandidate;m_operationReaders.reset();
@@ -1768,8 +1749,7 @@ public:
                 m_operationStart={m_request.definition.source,{{RoiNodeKind::SourceDomain}}};
         }
         auto operation=request;operation.source=m_request.definition.source;
-        operation.input=GetEvaluatedDefinition(m_operationStart);
-        if(!operation.input)operation.input=m_operationStart;
+        operation.input=m_operationStart;
         operation.target=m_updateTarget;operation.metadata=m_request.metadata;operation.expectedSourceBinding=m_request.expectedSourceBinding;
         if (!operation.target) operation.output=RoiOutputMode::CreateNew;
         ++m_serial;if (m_cancel) m_cancel->store(true);m_pending=operation;m_operation=std::move(operation);m_operationApplied=false;
@@ -2183,10 +2163,6 @@ public:
                 if(!descriptor || descriptor->currentRevision!=*m_request.expectedRoi)result.error=RoiError::RevisionConflict;
                 else{auto request=m_request;request.action=RoiAction::SetMetadata;request.definition={};request.expectedSourceBinding.reset();request.inputs.clear();request.provenance.reset();
                     if(request.metadata.name.empty())request.metadata=descriptor->metadata;result=m_data->SetRoi(request);}
-            }else if(const auto evaluated=GetEvaluatedDefinition(m_request.definition)){
-                auto request=m_request;
-                request.definition=*evaluated;
-                result=m_data->SetRoi(request);
             }else result=m_data->SetRoi(m_request);
         } catch (...) {m_isPublishing=false;throw;}
         m_isPublishing=false;
@@ -3124,8 +3100,7 @@ public:
         const auto graph=m_data->GetDataGraph();
         const auto source=m_data->GetData(graph,request.definition.source);
         if (!source) return RoiError::MissingInput;
-        const auto evaluated=GetEvaluatedDefinition(request.definition);
-        const auto preview=m_data->GetRoiPreview(graph,evaluated?*evaluated:request.definition);
+        const auto preview=m_data->GetRoiPreview(graph,request.definition);
         if(preview.error!=RoiError::None || !preview.roi)
             return preview.error==RoiError::None?RoiError::Unavailable:preview.error;
         const auto input=m_views->GetInputView(m_config.referenceView);
