@@ -1803,7 +1803,15 @@ void TestObjectHistoryAndSelection(Checks& checks)
     checks.Get(feature.SendRequest(SurfaceObjectSelectionRequest{first->dataRevision,object.objectIndex,false,GetParams().targetViews}).status==SurfaceAdmissionStatus::Unavailable
         && feature.GetSurfaceSnapshot(first->dataRevision)==first,"different primary input rejects display but preserves history reading");
     // A cancelled selection can still hold a read ticket on the first Stop.
-    checks.Get(WaitUntil(feature, [&] { return feature.DetachHost(); }), "object fixture detaches");
+    // Detach is retryable while the closing fixture drains that ticket.
+    const auto detachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    bool detached = feature.DetachHost();
+    while (!detached && std::chrono::steady_clock::now() < detachDeadline) {
+        (void)feature.OnHostTick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        detached = feature.DetachHost();
+    }
+    checks.Get(detached, "object fixture detaches");
 }
 
 void TestHeadlessObjectClearAndReentry(Checks& checks)
