@@ -152,6 +152,7 @@ public:
     bool SendRequest(CropHostRequest request,CropBuildCallback callback);
     bool SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSource() const;
+    std::optional<DataRevisionRef> GetParentOutput(CropDocumentId document, CropNodeId nodeId) const;
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
     CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback callback,bool discardDraft=false,bool pageDraft=false);
     std::vector<CropNodeId> GetDraftNodes(CropDocumentId id, CropNodeId anchor) const;
@@ -2156,6 +2157,12 @@ std::optional<CropResultRecord> CropHostTestAccess::GetInputSource(const CropHos
     return feature.m_impl->GetInputSource();
 }
 
+std::optional<DataRevisionRef> CropHostTestAccess::GetParentOutput(const CropHostFeature& feature,
+    CropDocumentId document, CropNodeId nodeId)
+{
+    return feature.m_impl->GetParentOutput(document, nodeId);
+}
+
 CropNodeId CropHostTestAccess::GetAppliedPageDraftAnchor(const CropHostFeature& feature)
 {
     return feature.m_impl ? feature.m_impl->GetAppliedPageDraftAnchor() : 0;
@@ -2246,6 +2253,12 @@ std::optional<CropResultRecord> CropHostFeature::Impl::GetInputSource() const
 {
     const auto document = GetDocument(0);
     return document ? document->m_bridge->GetInputSourceResult() : std::nullopt;
+}
+
+std::optional<DataRevisionRef> CropHostFeature::Impl::GetParentOutput(CropDocumentId id, CropNodeId nodeId) const
+{
+    const auto document = GetDocument(id);
+    return document && document->m_isVisible ? document->m_bridge->GetParentOutput(nodeId) : std::nullopt;
 }
 
 CropHostState CropHostFeature::GetState() const

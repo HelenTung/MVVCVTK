@@ -593,25 +593,13 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         QSet<QString> seenOutputs;
         const auto appendResults = [&](const CropHistorySnapshot& document) {
             const bool currentDocument = document.documentId == history.documentId;
-            QHash<CropNodeId,QString> outputsByNode;
-            for (const auto& record : document.results) {
-                if (record.status == CropResultStatus::Published && !record.inputRoi && !outputsByNode.contains(record.nodeId))
-                    outputsByNode.insert(record.nodeId, GetRefText(record.outputRevision));
-            }
-            if (document.results.empty()) return;
-            QHash<CropNodeId,CropNodeId> parents;
-            for (auto page = (currentDocument && !flow->historyAfter ? document : feature->GetHistory(document.documentId));
-                 !page.nodes.empty(); page = feature->GetHistory(document.documentId, page.nextPageAfter)) {
-                for (const auto& node : page.nodes) parents.insert(node.nodeId, node.parentNodeId);
-                if (!page.nextPageAfter) break;
-            }
             for (const auto& result : document.results) {
                 if (result.status != CropResultStatus::Published) continue;
                 const auto inputRoi = result.inputRoi ? GetRefText(*result.inputRoi) : QString();
                 const auto output = GetRefText(result.outputRevision);
-                const auto parentOutput = outputsByNode.value(parents.value(result.nodeId));
+                const auto parentOutput = CropHostTestAccess::GetParentOutput(*feature, document.documentId, result.nodeId);
                 const QJsonObject entry{{"node",QString::number(result.nodeId)},{"output",output},
-                    {"source",GetRefText(result.sourceRevision)},{"inputRoi",inputRoi},{"parentOutput",parentOutput},
+                    {"source",GetRefText(result.sourceRevision)},{"inputRoi",inputRoi},{"parentOutput",parentOutput ? GetRefText(*parentOutput) : QString()},
                     {"documentId",QString::number(document.documentId)},{"canSetInputSource",currentDocument && !result.inputRoi},
                     {"isInputSource",currentDocument && selectedSource && selectedSource->outputRevision == result.outputRevision}};
                 if (!seenOutputs.contains(output)) {

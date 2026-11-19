@@ -36,6 +36,8 @@ public:
     static bool SetInputSource(CropHostFeature& feature, CropDocumentId document,
         std::optional<DataRevisionRef> output);
     static std::optional<CropResultRecord> GetInputSource(const CropHostFeature& feature);
+    static std::optional<DataRevisionRef> GetParentOutput(const CropHostFeature& feature,
+        CropDocumentId document, CropNodeId nodeId);
     static CropNodeId GetAppliedPageDraftAnchor(const CropHostFeature& feature);
     static CropEditAdmission SendPagePreview(CropHostFeature& feature, CropEditRequest request,
         std::function<void(CropEditOutcome)> onComplete);

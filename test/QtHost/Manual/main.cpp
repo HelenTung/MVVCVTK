@@ -913,6 +913,10 @@ int main(int argc, char* argv[])
         std::cerr<<"Background Qt tests require Windows desktop isolation."<<'\n';return 2;
 #endif
     }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<'\n';return 2;}
+    // A host that supplies a custom VTK output window must call
+    // vtkOutputWindow::SetInstance during startup, before its first MVVCVTK
+    // call (including initialization or session creation) and before concurrent
+    // VTK pipeline work begins. The diagnostics wrapper installs ours here.
     return TestSupport::RunWithVtkDiagnostics([&] { return RunWorkbench(argc, argv); });
 }
 

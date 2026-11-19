@@ -60,6 +60,32 @@ std::optional<CropNodeSnapshot> CropHistory::GetNode(CropNodeId id) const
     return found==m_nodes.end() ? std::optional<CropNodeSnapshot>{} : found->second;
 }
 
+std::optional<DataRevisionRef> CropHistory::GetPinnedParentOutput(CropNodeId nodeId) const
+{
+    const auto pinned = m_parentOutputs.find(nodeId);
+    return pinned == m_parentOutputs.end() ? std::nullopt : std::optional{pinned->second};
+}
+
+std::optional<DataRevisionRef> CropHistory::GetParentOutput(CropNodeId nodeId) const
+{
+    const auto node = m_nodes.find(nodeId);
+    if (node == m_nodes.end() || !node->second.parentNodeId) return {};
+    const auto pinned = GetPinnedParentOutput(nodeId);
+    std::optional<DataRevisionRef> unique;
+    for (const auto& record : m_results) {
+        if (record.nodeId != node->second.parentNodeId || record.status != CropResultStatus::Published
+            || record.inputRoi) continue;
+        if (pinned) {
+            if (record.outputRevision == *pinned) return record.outputRevision;
+            continue;
+        }
+        // Node-only history can use an output when it has a single published match.
+        if (unique && *unique != record.outputRevision) return {};
+        unique = record.outputRevision;
+    }
+    return unique;
+}
+
 std::vector<CropNodeId> CropHistory::GetChildren(CropNodeId id) const
 {
     const auto found=m_children.find(id);
@@ -102,7 +128,8 @@ CropHistory::Stage CropHistory::BuildStage(CropNodeId head) const
     return stage;
 }
 
-CropHistory::Stage CropHistory::BuildAppend(CropNodeId parent,CropOpItem operation,CropNodeId reservedId) const
+CropHistory::Stage CropHistory::BuildAppend(CropNodeId parent,CropOpItem operation,CropNodeId reservedId,
+    std::optional<DataRevisionRef> parentOutput) const
 {
     auto stage=BuildStage(parent);
     if (stage.failureReason!=CropFailure::None) return stage;
@@ -119,6 +146,7 @@ CropHistory::Stage CropHistory::BuildAppend(CropNodeId parent,CropOpItem operati
     stage.operations=GetPath(parent);
     stage.operations.push_back(operation);
     stage.additions.emplace(node,CropNodeSnapshot{node,parent,std::move(operation)});
+    if (parentOutput) stage.parentOutputs.emplace(node,*parentOutput);
     stage.childAdditions.emplace(node,std::vector<CropNodeId>{});
     auto children=GetChildren(parent);
     children.push_back(node);
@@ -136,7 +164,7 @@ CropHistory::Stage CropHistory::BuildReplace(CropNodeId original,CropOpItem oper
     }
     const auto geometry=CropGeometry::Build(operation);
     if (geometry && CropGeometry::GetOperationsSame(*node->operation,geometry->GetOperation())) return BuildSelection(original);
-    return BuildAppend(node->parentNodeId,std::move(operation),reservedId);
+    return BuildAppend(node->parentNodeId,std::move(operation),reservedId,GetPinnedParentOutput(original));
 }
 
 CropHistory::Stage CropHistory::BuildSelection(CropNodeId nodeId) const
@@ -269,8 +297,13 @@ void CropHistory::SetCommit(Stage&& stage) noexcept
     if (!GetStageReady(stage)) std::terminate();
     for (auto& change:stage.childChanges) m_children.at(change.first).swap(change.second);
     m_nodes.merge(stage.additions);
+    m_parentOutputs.merge(stage.parentOutputs);
     m_children.merge(stage.childAdditions);
-    for (const auto id:stage.deletions) { m_nodes.erase(id); m_children.erase(id); }
+    for (const auto id:stage.deletions) {
+        m_nodes.erase(id);
+        m_parentOutputs.erase(id);
+        m_children.erase(id);
+    }
     m_appliedHead=stage.head;
     if (!m_requestedHead || stage.deletions.count(m_requestedHead)) m_requestedHead=stage.head;
     ++m_revision;

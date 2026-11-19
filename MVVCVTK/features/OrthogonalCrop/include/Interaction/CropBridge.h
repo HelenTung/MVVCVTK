@@ -109,6 +109,7 @@ public:
     // a published result of this document's crop path.
     bool SetInputSource(std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSourceResult() const;
+    std::optional<DataRevisionRef> GetParentOutput(CropNodeId nodeId) const;
     CropNodeId GetInputSourceNode() const;
     bool GetResultsValid(const std::vector<CropResultRecord>& results) const;
     void SetResults(std::vector<CropResultRecord>&& results) noexcept;

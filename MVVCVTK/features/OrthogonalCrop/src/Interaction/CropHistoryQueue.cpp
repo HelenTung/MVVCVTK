@@ -52,7 +52,8 @@ void CropHistoryQueue::ClearExpired()
     }
 }
 
-CropEditAdmission CropHistoryQueue::StartRequest(CropHistory& history,CropEditRequest request,bool discardDraft)
+CropEditAdmission CropHistoryQueue::StartRequest(CropHistory& history,CropEditRequest request,bool discardDraft,
+    std::optional<DataRevisionRef> parentOutput)
 {
     CropEditAdmission admission;
     admission.requestId=request.requestId;admission.stateRevision=history.GetRevision();
@@ -94,6 +95,7 @@ CropEditAdmission CropHistoryQueue::StartRequest(CropHistory& history,CropEditRe
             if(!node)return reject(CropFailure::ResourceLimit);
             auto operation=geometry->GetOperation();operation.operationIndex=node;
             entry.reserved=CropNodeSnapshot{node,parent,std::move(operation)};
+            entry.parentOutput=parentOutput;
             entry.outcome.nodeId=node;
         }
     }
@@ -136,7 +138,12 @@ CropHistory::Stage CropHistoryQueue::BuildNext(const CropHistory& history) const
         if(request.nodeId==history.GetRootId()&&std::any_of(history.GetResults().begin(),history.GetResults().end(),
             [](const auto& result) {return result.status==CropResultStatus::Published;}))stage.failureReason=CropFailure::ReturnToSourceRequired;
     }
-    else if(entry.reserved)stage=history.BuildAppend(entry.reserved->parentNodeId,*entry.reserved->operation,entry.reserved->nodeId);
+    else if(entry.reserved) {
+        const auto parentOutput = request.kind==CropEditKind::Replace
+            ? history.GetPinnedParentOutput(request.nodeId) : entry.parentOutput;
+        stage=history.BuildAppend(entry.reserved->parentNodeId,*entry.reserved->operation,
+            entry.reserved->nodeId,parentOutput);
+    }
     else stage=history.BuildSelection(entry.outcome.nodeId);
     return stage;
 }

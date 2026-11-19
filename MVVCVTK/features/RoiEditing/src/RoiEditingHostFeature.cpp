@@ -151,8 +151,16 @@ std::array<double,3> MapRoiPoint(vtkMatrix4x4* matrix,const std::array<double,3>
 {
     double input[4]{p[0],p[1],p[2],1},out[4]{};matrix->MultiplyPoint(input,out);return {out[0]/out[3],out[1]/out[3],out[2]/out[3]};
 }
+bool IsSliceView(HostRenderViewRole role)
+{
+    return role==HostRenderViewRole::TopDownSlice || role==HostRenderViewRole::FrontBackSlice
+        || role==HostRenderViewRole::LeftRightSlice;
+}
+
 bool HasSpatialControlPoints(const RoiPrimitive& primitive)
 {
+    // Slice circles and ellipses are edited through their slice-plane handles.
+    // Their 3D representation is for display and has no spatial edit handles.
     return !RoiSliceControls::IsPlanar(primitive) && primitive.shape!=RoiShape::ProjectedContour;
 }
 
@@ -2891,7 +2899,7 @@ public:
             const auto matrix = port->GetModelToWorld();
             if (!matrix || !GetMatrixValid(*matrix)) return {};
         }
-        const bool slice=input->view.role==HostRenderViewRole::TopDownSlice || input->view.role==HostRenderViewRole::FrontBackSlice || input->view.role==HostRenderViewRole::LeftRightSlice;
+        const bool slice=IsSliceView(input->view.role);
         const bool planarShape=*m_drawing==RoiDrawingMode::SliceRectangle || *m_drawing==RoiDrawingMode::SliceEllipse || *m_drawing==RoiDrawingMode::SliceCircle;
         const bool edits=*m_drawing==RoiDrawingMode::EditControlPoint;
         if(edits && (slice?m_tool.shape==RoiShape::ProjectedContour || (m_tool.shape==RoiShape::Brush && m_tool.height==0.)
@@ -3421,6 +3429,11 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
             if(id=="roi.draw"){
                 const auto& p=*f->m_impl;
                 if(!p.m_drawing.has_value())return false;
+                if(*p.m_drawing==RoiDrawingMode::SliceCircle || *p.m_drawing==RoiDrawingMode::SliceEllipse){
+                    const auto input=p.m_views->GetInputView({e.viewId});
+                    // Keep the 3D primary drag available to navigation.
+                    return input && IsSliceView(input->view.role);
+                }
                 if(*p.m_drawing==RoiDrawingMode::EditControlPoint){
                     const auto input=p.m_views->GetInputView({e.viewId});
                     if(!input)return false;

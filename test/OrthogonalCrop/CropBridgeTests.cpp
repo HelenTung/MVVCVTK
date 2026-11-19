@@ -412,14 +412,37 @@ bool GetWidgetInputSource()
     published.recipeRevision = {f.data.CreateDataEntityId(), 1};
     if (!Check(!f.bridge.SetInputSource(published.outputRevision) && f.bridge.GetInputSourceNode() == root,
         "an unpublished crop output became the input")) return false;
-    f.bridge.SetResults({published});
-    if (!f.bridge.SetInputSource(published.outputRevision)) return false;
+    auto second = published;
+    second.resultId = CropHistory::CreateNodeId();
+    second.outputRevision.generation = 2;
+    f.bridge.SetResults({published, second});
 
+    const auto unpinned = f.bridge.SendRequest(Request(f.bridge, CropEditKind::Append, narrow));
+    if (!unpinned || !Flush(f.bridge, f.window)) return false;
+    if (!Check(!f.bridge.GetParentOutput(unpinned.nodeId), "an ambiguous history parent chose a catalog output")) return false;
+
+    if (!f.bridge.SetInputSource(second.outputRevision)) return false;
     const auto child = drag(12);
+    if (!f.bridge.SetInputSource(published.outputRevision)) return false;
     const auto sibling = drag(16);
     if (!Check(child && sibling && f.bridge.GetNode(child)->parentNodeId == narrow
         && f.bridge.GetNode(sibling)->parentNodeId == narrow && getKept(sibling) == false,
         "the explicit crop input was lost or the previous child was applied twice")) return false;
+    if (!Check(f.bridge.GetParentOutput(child) == second.outputRevision
+        && f.bridge.GetParentOutput(sibling) == published.outputRevision,
+        "siblings from the same parent node lost their exact selected output revisions")) return false;
+    auto replacement = Request(f.bridge, CropEditKind::Replace, child);
+    replacement.operation = *f.bridge.GetNode(child)->operation;
+    replacement.operation.boxToInputModelMatrix[3] += .1;
+    const auto replaced = f.bridge.SendRequest(replacement);
+    if (!replaced || !Flush(f.bridge, f.window)) return false;
+    if (!Check(replaced.nodeId != child && f.bridge.GetParentOutput(replaced.nodeId) == second.outputRevision,
+        "replacing a child rebound it to the current output selection")) return false;
+
+    f.bridge.SetResults({published});
+    if (!Check(!f.bridge.GetParentOutput(child) && !f.bridge.GetParentOutput(replaced.nodeId)
+        && f.bridge.GetParentOutput(unpinned.nodeId) == published.outputRevision,
+        "releasing the pinned output rebound the child to a different revision")) return false;
     if (!f.bridge.SetInputSource(std::nullopt)) return false;
     const auto reset = drag(20);
     return Check(reset && f.bridge.GetNode(reset)->parentNodeId == root && getKept(reset) == true,

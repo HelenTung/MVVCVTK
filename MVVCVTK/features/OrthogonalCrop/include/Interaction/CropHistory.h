@@ -18,6 +18,7 @@ public:
     private:
         friend class CropHistory;
         std::map<CropNodeId, CropNodeSnapshot> additions;
+        std::map<CropNodeId, DataRevisionRef> parentOutputs;
         std::map<CropNodeId, std::vector<CropNodeId>> childAdditions;
         std::map<CropNodeId, std::vector<CropNodeId>> childChanges;
         std::set<CropNodeId> deletions;
@@ -28,6 +29,7 @@ public:
     CropHistorySnapshot GetSnapshot(CropNodeId after = 0, std::size_t limit = 1000) const;
     std::optional<CropNodeSnapshot> GetNode(CropNodeId nodeId) const;
     std::vector<CropNodeId> GetChildren(CropNodeId nodeId) const;
+    std::optional<DataRevisionRef> GetParentOutput(CropNodeId nodeId) const;
     std::vector<CropOpItem> GetPath(CropNodeId nodeId) const;
     CropDocumentId GetDocumentId() const noexcept { return m_documentId; }
     CropNodeId GetRootId() const noexcept { return m_root; }
@@ -37,7 +39,8 @@ public:
     std::size_t GetNodeCount() const noexcept { return m_nodes.size(); }
     const std::vector<CropResultRecord>& GetResults() const noexcept { return m_results; }
 
-    Stage BuildAppend(CropNodeId parent, CropOpItem operation, CropNodeId reservedId = 0) const;
+    Stage BuildAppend(CropNodeId parent, CropOpItem operation, CropNodeId reservedId = 0,
+        std::optional<DataRevisionRef> parentOutput = {}) const;
     Stage BuildReplace(CropNodeId original, CropOpItem operation, CropNodeId reservedId = 0) const;
     Stage BuildSelection(CropNodeId nodeId) const;
     Stage BuildPrune(const CropPruneRequest& request, bool isQueuedCommand = false,
@@ -57,6 +60,8 @@ public:
     static bool GetGeometrySame(const GridGeometry3D& first,const GridGeometry3D& second) noexcept;
 
 private:
+    friend class CropHistoryQueue;
+    std::optional<DataRevisionRef> GetPinnedParentOutput(CropNodeId nodeId) const;
     Stage BuildStage(CropNodeId head) const;
     std::vector<CropNodeId> GetPathIds(CropNodeId nodeId) const;
     bool SetSubtree(CropNodeId nodeId, std::set<CropNodeId>& nodes) const;
@@ -68,6 +73,7 @@ private:
     CropNodeId m_requestedHead = 0;
     CropNodeId m_appliedHead = 0;
     std::map<CropNodeId, CropNodeSnapshot> m_nodes;
+    std::map<CropNodeId, DataRevisionRef> m_parentOutputs;
     std::map<CropNodeId, std::vector<CropNodeId>> m_children;
     std::vector<CropResultRecord> m_results;
 };

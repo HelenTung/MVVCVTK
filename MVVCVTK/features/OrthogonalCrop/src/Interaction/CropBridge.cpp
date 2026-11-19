@@ -247,6 +247,7 @@ public:
     const CropResultRecord* FindInputSource(DataRevisionRef output) const;
     bool SetInputSource(std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSourceResult() const;
+    std::optional<DataRevisionRef> GetParentOutput(CropNodeId nodeId) const { return m_tree.GetParentOutput(nodeId); }
     CropNodeId GetInputSourceNode() const;
     void SetSourceCommitFailed(std::unique_ptr<SourceCommit::Impl> prepared,CropFailure failure);
     CropDocumentArchive GetArchive() const;
@@ -945,7 +946,14 @@ CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request, bool di
         }
         m_pageDraftNodes.reserve(1);
     }
-    auto result=m_commands.StartRequest(m_tree,std::move(request),discardDraft);
+    // The selected output is an exact revision even when its history node
+    // owns several published results. Freeze that choice at append admission.
+    std::optional<DataRevisionRef> parentOutput;
+    if (request.kind == CropEditKind::Append && m_inputSourceOutput) {
+        const auto* input = FindInputSource(*m_inputSourceOutput);
+        if (input && input->nodeId == request.nodeId) parentOutput = input->outputRevision;
+    }
+    auto result=m_commands.StartRequest(m_tree,std::move(request),discardDraft,parentOutput);
     if (result.isAccepted && !result.isReplay) {
         if (pageDraft) {
             m_pageDraftNodes.assign(1, result.nodeId);
@@ -2143,6 +2151,8 @@ bool CropBridge::SetInputSource(std::optional<DataRevisionRef> output)
 { return m_impl->SetInputSource(output); }
 std::optional<CropResultRecord> CropBridge::GetInputSourceResult() const
 { return m_impl->GetOwnerReady() ? m_impl->GetInputSourceResult() : std::nullopt; }
+std::optional<DataRevisionRef> CropBridge::GetParentOutput(CropNodeId nodeId) const
+{ return m_impl->GetOwnerReady() ? m_impl->GetParentOutput(nodeId) : std::nullopt; }
 CropNodeId CropBridge::GetInputSourceNode() const
 { return m_impl->GetOwnerReady() ? m_impl->GetInputSourceNode() : 0; }
 bool CropBridge::GetResultsValid(const std::vector<CropResultRecord>& results) const { return m_impl->GetOwnerReady()&&m_impl->GetResultsValid(results); }

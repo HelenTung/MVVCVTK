@@ -1951,9 +1951,28 @@ void TestSliceHandlesAndDrawingGestures()
     activate(RoiDrawingMode::EditControlPoint);
     Require(hasNativeBox(),"an empty first operand hid the following ellipsoid gizmo");
 
+    const auto rejectSpatialDraw=[&]{
+        const auto press=eventAt(*main,{6.,4.,4.},InteractionEventKind::PrimaryPress);
+        const auto move=eventAt(*main,{7.,4.,4.},InteractionEventKind::PointerMove);
+        auto release=move;
+        release.eventKind=InteractionEventKind::PrimaryRelease;
+        Require(!host->binding.getIsActionAvailable("roi.draw",press),"planar ROI advertised a 3D draw gesture");
+        for(const auto& event:{press,move,release}){
+            const auto result=host->binding.onAction("roi.draw",event,{});
+            Require(!result.isHandled && !result.isPropagationStopped && !main->isInteracting
+                && !host->binding.getIsCaptureActive("roi.draw"),"planar ROI consumed or captured a 3D drag");
+        }
+    };
+
     for(const auto mode:{RoiDrawingMode::SliceCircle,RoiDrawingMode::SliceEllipse}){
         begin({{RoiNodeKind::Empty}});
         activate(mode,RoiSelectionMode::Add);
+        const auto empty=editor->GetState();
+        rejectSpatialDraw();
+        const auto afterSpatialDraw=editor->GetState();
+        Require(afterSpatialDraw.undoCount==empty.undoCount && afterSpatialDraw.draft && afterSpatialDraw.draft->nodes.size()==1
+            && afterSpatialDraw.draft->nodes.front().kind==RoiNodeKind::Empty,
+            "a 3D drag created a slice primitive");
         if(mode==RoiDrawingMode::SliceCircle)drag(*slice,{4.,4.,4.},{6.,4.,4.});
         else drag(*slice,{2.,3.,4.},{6.,5.,4.});
         const auto drawn=editor->GetState();
@@ -2002,11 +2021,17 @@ void TestSliceHandlesAndDrawingGestures()
         Require(reopened.tool && reopened.tool->height==form.height && reopened.tool->radius==form.radius
             && displayPointCount(*main)==0 && displayPointCount(*slice)==6,
             "reopened ellipse lost its markers or exposed 3D controls");
-        const auto major=eventAt(*slice,{7.2,4.,4.},InteractionEventKind::PrimaryPress);
-        auto spatial=major;
-        spatial.viewId="main";
-        Require(!host->binding.getIsActionAvailable("roi.control.edit",spatial),
-            "reopened ellipse accepted spatial control input");
+        const auto spatialPress=eventAt(*main,{7.2,4.,4.},InteractionEventKind::PrimaryPress);
+        Require(!host->binding.getIsActionAvailable("roi.control.edit",spatialPress)
+            && !host->binding.onAction("roi.control.edit",spatialPress,{}).isHandled
+            && !host->binding.getIsCaptureActive("roi.control.edit"),
+            "a reopened slice primitive accepted a 3D handle press");
+        rejectSpatialDraw();
+        const auto afterSpatialEdit=editor->GetState();
+        Require(afterSpatialEdit.undoCount==reopened.undoCount && afterSpatialEdit.tool
+            && afterSpatialEdit.tool->localToSource==reopened.tool->localToSource
+            && afterSpatialEdit.tool->radius==reopened.tool->radius && afterSpatialEdit.tool->depth==reopened.tool->depth,
+            "a 3D drag changed a reopened slice primitive");
         drag(*slice,{7.2,4.,4.},{7.7,4.,4.});
         const auto updated=editor->GetState().tool.value();
         const auto& matrix=updated.localToSource;
