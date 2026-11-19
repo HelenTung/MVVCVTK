@@ -59,6 +59,7 @@ HostInternal::FeatureDataTransitionState StopHostDataTransition(
 
 namespace {
 constexpr std::string_view kFeatureId = "OrthogonalCrop";
+constexpr std::string_view kPendingCancelAction = "internal.interaction.cancel-pending";
 constexpr std::string_view cropResultBinding =
     "analysis.crop.active";
 constexpr std::string_view cropInputBinding =
@@ -177,11 +178,14 @@ public:
     std::uint64_t m_attachmentId = 0;
     bool GetIsAttached() const noexcept { return m_isAttached; }
     void SetViewCancelHandler(std::function<void()> handler) { m_onViewCancel = std::move(handler); }
+    void SetPendingViewCancelHandler(std::function<bool(CropDocumentId,std::uint64_t)> handler)
+    { m_onPendingViewCancel = std::move(handler); }
+    CropOpeningPhase GetOpeningPhase(CropDocumentId document) const;
+    CropDocumentAdmission StartDocument(CropDocumentRequest request,CropDocumentCallback callback,bool deferView=false);
 private:
     bool GetOwnerReady() const noexcept;
     std::shared_ptr<Document> GetDocument(CropDocumentId id) const;
     struct DocumentOpen;
-    CropDocumentAdmission StartDocument(CropDocumentRequest request,CropDocumentCallback callback);
     bool SendDocumentOpen(bool cancel=false);
     void StartDocumentView(const std::shared_ptr<DocumentOpen>& open);
     CropFailure GetRequestFailure(CropDocumentId id,CropRequestId request) const;
@@ -191,6 +195,7 @@ private:
     std::vector<std::shared_ptr<Document>> m_documents;
     std::shared_ptr<Document> m_current;
     std::function<void()> m_onViewCancel;
+    std::function<bool(CropDocumentId,std::uint64_t)> m_onPendingViewCancel;
     std::weak_ptr<Document> m_inputDocument;
     HostFeatureContext m_context;
     // D-14 dispatch-boundary lease capability shared by managed documents.
@@ -2190,6 +2195,33 @@ void CropHostTestAccess::SetViewCancelHandler(CropHostFeature& feature, std::fun
     feature.m_impl->SetViewCancelHandler(std::move(handler));
 }
 
+CropDocumentAdmission CropHostTestAccess::StartInitialDocument(CropHostFeature& feature, CropDocumentRequest request,
+    std::function<void(CropDocumentOutcome)> onComplete)
+{
+    const auto keepAlive = feature.weak_from_this().lock();
+    return feature.m_impl->StartDocument(std::move(request), std::move(onComplete), true);
+}
+
+CropOpeningPhase CropHostFeature::Impl::GetOpeningPhase(CropDocumentId document) const
+{
+    if (!GetOwnerReady() || !m_open || !document
+        || m_open->next->m_bridge->GetCropHistory().documentId != document) return CropOpeningPhase::None;
+    if (m_open->closeRequest) return CropOpeningPhase::Closing;
+    if (m_open->terminal || m_open->transition->isCommitted) return CropOpeningPhase::None;
+    return m_open->pendingView ? CropOpeningPhase::Pending : CropOpeningPhase::Active;
+}
+
+CropOpeningPhase CropHostTestAccess::GetOpeningPhase(const CropHostFeature& feature, CropDocumentId document)
+{
+    return feature.m_impl->GetOpeningPhase(document);
+}
+
+void CropHostTestAccess::SetPendingViewCancelHandler(CropHostFeature& feature,
+    std::function<bool(CropDocumentId,std::uint64_t)> handler)
+{
+    feature.m_impl->SetPendingViewCancelHandler(std::move(handler));
+}
+
 bool CropHostFeature::Impl::SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output)
 {
     const auto document = GetDocument(id);
@@ -2511,6 +2543,9 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
     for(const auto* id:{"interaction.confirm","interaction.cancel","interaction.undo","interaction.redo"}) {
         InteractionActionInfo info;info.actionId=id;info.ownerId=binding.featureId;info.isTriggerable=true;info.isCurrentToolCommand=true;binding.actions.push_back(std::move(info));
     }
+    InteractionActionInfo pendingCancel;
+    pendingCancel.actionId = kPendingCancelAction;
+    binding.actions.push_back(std::move(pendingCancel));
     const auto weak=owner.weak_from_this();
     binding.getIsActionAvailable=[weak](std::string_view id,const InteractionEvent& event){
         const auto f=weak.lock();if(!f)return false;if(id!="crop.widget.edit")return true;
@@ -2543,6 +2578,18 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
     const auto trigger=[weak,writeDisposition](std::string_view id,const ActionContext& context,
         const bool isBoundary)->ActionTriggerResult {
         const auto f=weak.lock();if(!f)return {};
+        if (id == kPendingCancelAction) {
+            auto& impl = *f->m_impl;
+            const auto open = impl.m_open;
+            if (!open || !open->isNew || open->terminal || open->transition->isCommitted
+                || context.area != InputArea::View || impl.GetState().history.documentId
+                || !impl.m_onPendingViewCancel
+                || std::find(open->next->m_activeViewIds.begin(),open->next->m_activeViewIds.end(),context.viewId)
+                    == open->next->m_activeViewIds.end()) return {};
+            const auto history = open->next->m_bridge->GetHistory(0,1);
+            if (!impl.m_onPendingViewCancel(history.documentId,history.stateRevision)) return {};
+            return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
+        }
         const auto matches=[&](const std::shared_ptr<Document>& candidate){return candidate&&candidate->m_activeTarget&&candidate->m_bridge&&candidate->m_bridge->GetCropActive()
             &&std::find(candidate->m_activeViewIds.begin(),candidate->m_activeViewIds.end(),context.viewId)!=candidate->m_activeViewIds.end();};
         std::shared_ptr<Document> d;
@@ -2767,7 +2814,7 @@ CropFailure CropHostFeature::Impl::GetRequestFailure(CropDocumentId id,CropReque
     return request<=expired?CropFailure::RequestExpired:CropFailure::None;
 }
 
-CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest request,CropDocumentCallback callback) {
+CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest request,CropDocumentCallback callback,bool deferView) {
     CropDocumentAdmission admission;admission.requestId=request.requestId;
     const auto reject=[&](CropFailure failure){admission.failureReason=failure;return admission;};
     if(!GetOwnerReady()||!m_isAttached||!m_owner||m_isPublishing)return reject(CropFailure::PreviewNotReady);
@@ -2942,7 +2989,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
             const std::weak_ptr<FeatureHostControl> host=m_context.host;
             open->restore->worker=std::thread([task=std::move(task),host]() mutable {task();try{if(const auto value=host.lock())(void)value->SendWorkAvailable();}catch(...){}});
         }catch(...) {open->restore.reset();open->preparationFailure=CropFailure::WorkerStartFailed;open->terminal=HostInternal::FeatureDataTransitionState{};}
-    } else StartDocumentView(open);
+    } else if (!deferView) StartDocumentView(open);
     admission.stateRevision=next->m_bridge->GetCropHistory().stateRevision;
     next->m_documentCommands.at(request.requestId).outcome.stateRevision=admission.stateRevision;
     if(open->terminal)(void)SendDocumentOpen();
@@ -2981,7 +3028,15 @@ bool CropHostFeature::Impl::SendDocumentOpen(bool cancel) {
             if(!open->terminal)StartDocumentView(open);
         }
     }
-    if(cancel&&open->pendingView&&!open->terminal){open->preparationFailure=CropFailure::Cancelled;open->terminal=HostInternal::FeatureDataTransitionState{};}
+    if (open->pendingView && !open->terminal) {
+        if (cancel) {
+            open->preparationFailure = CropFailure::Cancelled;
+            open->terminal = HostInternal::FeatureDataTransitionState{};
+        } else {
+            StartDocumentView(open);
+            if (!open->terminal) return false;
+        }
+    }
     if(!open->terminal) {
         HostInternal::FeatureDataTransitionState state;
         try {Document::PublishGuard guard(m_isPublishing);state=cancel?StopHostDataTransition(m_context.host.get(), open->transition->requestId)

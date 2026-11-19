@@ -17288,9 +17288,16 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     };
     verifyCloseWithDebounce();
 
-    const auto verifyExitBeforeFirstDocument = [&] {
-        const auto label = QStringLiteral("exit-with-first-document-in-flight");
+    enum class OpeningExit { Panel, Escape, Footer, PageSwitch };
+    const auto verifyExitBeforeFirstDocument = [&](const QString& label, const QString& stage, OpeningExit route) {
         mark(label, "exit");
+        if (state()["documentId"].toString() != "0") {
+            const auto close = panel->SendAction("CloseDocument", {});
+            if (!waitUntil([&] { return completedOnce(close,"Succeeded") && state()["documentId"].toString() == "0"; }, 15000)) {
+                check(false, label + "-setup-close");
+                return;
+            }
+        }
         auto* page = GetPageWidget("crop");
         auto* size = page ? page->findChild<QLineEdit*>("crop-grid-size-0") : nullptr;
         auto* debounce = page ? page->findChild<QTimer*>("crop-auto-preview-timer") : nullptr;
@@ -17304,8 +17311,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             size->setText(QString::number(width * scale, 'g', 10));
             return QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
         };
-        const auto before = GetRecords().GetRecords()["records"].toArray();
-        const auto boundary = before.isEmpty() ? 0ULL : before.last().toObject()["operationId"].toString().toULongLong();
+        const auto lastRecordId = [&] {
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            return records.isEmpty() ? 0ULL : records.last().toObject()["operationId"].toString().toULongLong();
+        };
+        const auto boundary = lastRecordId();
         const bool edited = editWidth(0.9);
         const bool preview = InvokePageAction("crop", "crop-preview");
         std::uint64_t start = 0;
@@ -17315,13 +17325,62 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             if (id > boundary && record["module"].toString() == "Crop" && record["action"].toString() == "Start")
                 start = id;
         }
+        if (stage == "Active") {
+            // One owner tick starts the real view transition without pumping a
+            // render or allowing the next owner tick to commit the candidate.
+            if (const auto feature = GetTestFeature("OrthogonalCrop")) feature->OnHostTick();
+        }
+        const auto beforeExit = state();
         const auto record = GetRecords().GetRecord(start);
+        note(QString("CROP OPENING name=%1 stage=%2 document=%3")
+            .arg(label,beforeExit["openingStage"].toString(),beforeExit["openingDocumentId"].toString()));
         check(edited && preview && debounce->isActive() && start && !record["isTerminal"].toBool()
             && record["admission"].toObject()["isAccepted"].toBool()
-            && state()["documentId"].toString() == "0" && countCropProps() == 0, label + "-create-accepted-no-document");
-        const auto exit = panel->SendAction("Exit", {});
-        check(completedOnce(exit, "Exited") && completedOnce(start, "Cancelled")
-            && !debounce->isActive() && countCropProps() == 0, label + "-start-cancelled-once");
+            && beforeExit["documentId"].toString() == "0" && countCropProps() == 0
+            && beforeExit["openingStage"].toString() == stage
+            && beforeExit["openingDocumentId"].toString().toULongLong(), label + "-create-accepted-no-document");
+        const auto exitBoundary = lastRecordId();
+        bool invoked = false;
+        switch (route) {
+        case OpeningExit::Panel:
+            invoked = panel->SendAction("Exit", {}) != 0;
+            break;
+        case OpeningExit::Escape:
+            invoked = vtkEscape();
+            break;
+        case OpeningExit::Footer:
+            if (auto* footer = page->findChild<QPushButton*>("crop-cancel"); footer && footer->isVisible() && footer->isEnabled()) {
+                footer->click();
+                invoked = true;
+            }
+            break;
+        case OpeningExit::PageSwitch:
+            ShowPage("roi");
+            invoked = !page->isVisible() && ActivePage() && ActivePage()->GetPageId() == "roi";
+            break;
+        }
+        const bool cancelledImmediately = completedOnce(start, "Cancelled")
+            && !debounce->isActive() && countCropProps() == 0;
+        const bool closed = waitUntil([&] {
+            const auto value = state();
+            return value["openingStage"].toString() == "None" && value["openingDocumentId"].toString() == "0"
+                && value["documentId"].toString() == "0";
+        }, 15000);
+        std::size_t exitRecords = 0;
+        bool exitsCompleted = true;
+        for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
+            const auto event = entry.toObject();
+            const auto id = event["operationId"].toString().toULongLong();
+            if (id > exitBoundary && event["module"].toString() == "Crop" && event["action"].toString() == "Exit") {
+                ++exitRecords;
+                exitsCompleted = exitsCompleted && completedOnce(id,"Exited");
+            }
+        }
+        const auto requiredExits = route == OpeningExit::Escape ? 0U : route == OpeningExit::PageSwitch ? 2U : 1U;
+        check(invoked && cancelledImmediately && closed && exitsCompleted && exitRecords >= requiredExits,
+            label + "-start-cancelled-once");
+        if (route == OpeningExit::PageSwitch) ShowPage("crop");
+
         QElapsedTimer elapsed;
         elapsed.start();
         bool pageVisible = true, documentAbsent = true, timersIdle = true, toolsGone = true;
@@ -17329,27 +17388,34 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             pump(25);
             const auto value = state();
             pageVisible = pageVisible && page->isVisible();
-            documentAbsent = documentAbsent && value["documentId"].toString() == "0";
+            documentAbsent = documentAbsent && value["documentId"].toString() == "0"
+                && value["openingDocumentId"].toString() == "0";
             timersIdle = timersIdle && !debounce->isActive();
             toolsGone = toolsGone && !value["isActive"].toBool() && countCropProps() == 0;
         }
         bool quiet = true;
         for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
             const auto event = entry.toObject();
-            if (event["module"].toString() == "Crop" && event["operationId"].toString().toULongLong() > exit
+            if (event["module"].toString() == "Crop" && event["operationId"].toString().toULongLong() > exitBoundary
                 && (event["action"].toString() == "Start" || event["action"].toString() == "AppendExact")) quiet = false;
         }
         const bool terminalOnce = completedOnce(start, "Cancelled");
         const bool workflowIdle = !GetRuntime().workflow.GetBusyOperation();
-        note(QString("CROP FIRST EXIT page=%1 noDocument=%2 timerIdle=%3 noTools=%4 noLateRequests=%5 terminalOnce=%6 workflowIdle=%7")
-            .arg(pageVisible).arg(documentAbsent).arg(timersIdle).arg(toolsGone).arg(quiet).arg(terminalOnce).arg(workflowIdle));
+        note(QString("CROP FIRST EXIT name=%1 page=%2 noDocument=%3 timerIdle=%4 noTools=%5 noLateRequests=%6 terminalOnce=%7 workflowIdle=%8")
+            .arg(label).arg(pageVisible).arg(documentAbsent).arg(timersIdle).arg(toolsGone).arg(quiet).arg(terminalOnce).arg(workflowIdle));
         check(pageVisible && documentAbsent && timersIdle && toolsGone && quiet && terminalOnce && workflowIdle,
             label + "-no-stale-start-append-or-tools");
         check(editWidth(0.8) && waitUntil([&] {
             return state()["isActive"].toBool() && countCropProps() > 0 && previewSettled("Box", 1);
         }, 15000), label + "-explicit-edit-restarts");
     };
-    verifyExitBeforeFirstDocument();
+    verifyExitBeforeFirstDocument(QStringLiteral("exit-with-first-document-in-flight"),QStringLiteral("Active"),OpeningExit::Panel);
+    for (const auto& stage : {QStringLiteral("Pending"),QStringLiteral("Active")}) {
+        const auto suffix = stage.toLower();
+        verifyExitBeforeFirstDocument("first-document-escape-"+suffix,stage,OpeningExit::Escape);
+        verifyExitBeforeFirstDocument("first-document-footer-"+suffix,stage,OpeningExit::Footer);
+        verifyExitBeforeFirstDocument("first-document-page-switch-"+suffix,stage,OpeningExit::PageSwitch);
+    }
 
     const auto verifyExitWithDebounce = [&](bool byEscape) {
         const auto label = QString(byEscape ? "escape-visible-page" : "exit-visible-page");
@@ -17415,6 +17481,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
 }
 void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
 {
+    runtime.workflow.getIsCropPageActive = [this, &runtime] {
+        if (m_isClosing || m_activeRuntime != &runtime) return false;
+        const auto* page = ActivePage();
+        return page && page->isVisible() && page->GetPageId() == QStringLiteral("crop");
+    };
     auto applyRecord = [this, &runtime](const QJsonObject& record) {
         // 关闭/析构期页面已按 m_pages 顺序删除，晚到的终态回调会触碰已删除的 m_resultsPage；
         // 关闭后不再更新测试窗口 UI（记录与日志仍由各自容器保留），避免退出期 UAF。

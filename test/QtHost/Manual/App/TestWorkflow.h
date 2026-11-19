@@ -64,6 +64,7 @@ public:
     std::function<void(const QString&,const QString&)> onShowBusinessReport;
     std::function<bool(const QString&,const QString&)> getReportAvailable;
     std::function<void()> ensureCropViews;
+    std::function<bool()> getIsCropPageActive;
     std::function<bool(const QString&, const QString&)> getActionAvailable;
     std::function<bool(const std::string&)> getRenderPending;
     std::function<bool(const std::string&)> getViewRenderPending;

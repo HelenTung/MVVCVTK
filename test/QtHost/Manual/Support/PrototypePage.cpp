@@ -4193,7 +4193,7 @@ void PrototypePage::CancelCropPreview()
     InvalidateCropIntent(true);
     if (!m_panel) return;
     try {
-        m_panel->SendAction("Exit", {{"keepPageIntent",true}});
+        m_panel->SendAction("Exit", {{"keepPageIntent",true},{"cancelOpening",true}});
         DiscardCropPreview(false);
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);

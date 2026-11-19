@@ -23,6 +23,8 @@ struct CropViewPreviewInternal final {
     bool isRenderPending = false;
 };
 
+enum class CropOpeningPhase { None, Pending, Active, Closing };
+
 class CropHostTestAccess final {
 public:
     // In-tree workbench controls. Selection leaves navigation and the
@@ -36,6 +38,11 @@ public:
     static CropEditAdmission DiscardPreview(CropHostFeature& feature, CropDocumentId document,
         CropNodeId node, std::function<void(CropEditOutcome)> onComplete);
     static void SetViewCancelHandler(CropHostFeature& feature, std::function<void()> handler);
+    static CropDocumentAdmission StartInitialDocument(CropHostFeature& feature, CropDocumentRequest request,
+        std::function<void(CropDocumentOutcome)> onComplete);
+    static CropOpeningPhase GetOpeningPhase(const CropHostFeature& feature, CropDocumentId document);
+    static void SetPendingViewCancelHandler(CropHostFeature& feature,
+        std::function<bool(CropDocumentId,std::uint64_t)> handler);
     static std::vector<CropViewPreviewInternal> GetViewPreviews(
         const CropHostFeature& feature);
     // Source-only test seam: reactivate two non-current documents on the same

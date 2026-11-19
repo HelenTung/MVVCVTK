@@ -20,6 +20,7 @@
 
 namespace {
 
+constexpr std::string_view kPendingCancelAction = "internal.interaction.cancel-pending";
 std::atomic<std::uint64_t> g_nextRegistryDomain{ 1 };
 
 std::uint64_t GetNextRegistryDomain() noexcept
@@ -611,6 +612,20 @@ bool HostInputRegistry::Impl::Start(const HostViewTargets& allViews)
         if(id!="interaction.cancel")return ActionTriggerResult{};
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
+        // Capture and current-tool cancellation have already had priority.
+        // An opted-in pending operation can consume Escape without owning input.
+        if (r && view && c.area == InputArea::View
+            && InteractionControllerAccess::GetOwner(*p->controller,c.viewId).empty()) {
+            const auto bindings = p->m_featureBindings;
+            for (const auto& binding : bindings) {
+                if (!binding->onTrigger || !GetTargetMatched(binding->targets,c.viewId,r->role)
+                    || std::none_of(binding->actions.begin(),binding->actions.end(),[](const auto& action) {
+                        return action.actionId == kPendingCancelAction;
+                    })) continue;
+                const auto result = binding->onTrigger(kPendingCancelAction,c);
+                if (result.GetAdmission() == ActionAdmissionStatus::Accepted) return result;
+            }
+        }
         if(!view||view->GetToolMode()==ToolMode::Navigation)return ActionTriggerResult{};
         return MakeActionTriggerResult(
             view->SetToolMode(ToolMode::Navigation)
@@ -733,6 +748,7 @@ bool HostInputRegistry::Impl::AttachInput(HostInputBinding binding)
         const auto weak=weak_from_this();
         std::weak_ptr<InteractionController> weakController=controller;
         for(auto info:value->actions) {
+            if (info.actionId == kPendingCancelAction) continue;
             info.ownerId=value->featureId;const auto id=info.actionId;
             if(!InteractionControllerAccess::Register(*controller,std::move(info),ids,[weak,value,id,weakController](const ActionContext& c){
                 const auto owner=weak.lock();if(!owner)return ActionTriggerResult{};
