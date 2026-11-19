@@ -16141,12 +16141,42 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         }
         if(savePath.isEmpty()){InvokePageAction("roi", "roi-save");savePath=QStringLiteral("page-roi-save");}
         note("SAVE_PATH "+savePath);
-        // 真实体数据上的 ROI 提交可能超过固定 3 s；按新增 ROI 数量有界等待。
-        for(int wait=0;wait<300&&refSet().size()<=before.size();++wait)pump(200);
+        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        std::optional<RoiDescriptor> published;
+        const bool saved=editor && F1F8Wait([&]{
+            const auto state=editor->GetState();
+            if(state.hasDraft || !state.committedRoi || before.count(GetRefText(*state.committedRoi)))return false;
+            const auto session=GetSession();
+            if(session)published=session->GetRoiDescriptor(*state.committedRoi);
+            return published && !published->metadata.isArchived && !published->definition.nodes.empty()
+                && RoiShapeName(published->definition.nodes.front().primitive.shape)==shape;
+        },60000);
         note("CREATE "+shape+" feedback="+GetFeedback());
-        for(const auto& roi:rois())if(!before.count(GetRefText(roi.revision)))return roi;
+        if(saved){
+            note("CREATED_REF "+shape+" "+GetRefText(published->revision));
+            return published;
+        }
         fail("create-failed-"+shape);
         return {};
+    };
+    const auto selectRoiInTree=[&](const QString& ref)->bool{
+        auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        if(!tree || !m_objects)return false;
+        QTreeWidgetItem* item=nullptr;
+        if(!F1F8Wait([&]{
+            RefreshObjects();
+            for(QTreeWidgetItemIterator it(tree);*it;++it){
+                const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+                if(node["kind"].toString()=="roi" && node["ref"].toString()==ref){item=*it;return true;}
+            }
+            return false;
+        },5000))return false;
+        for(auto* parent=item->parent();parent;parent=parent->parent())parent->setExpanded(true);
+        tree->scrollToItem(item);
+        const auto rect=tree->visualItemRect(item);
+        if(rect.isEmpty())return false;
+        QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
+        return F1F8Wait([&]{return m_objects->GetSelectionContext().selectedRefs.contains(ref);},2500);
     };
     const auto editAndDrag=[&](const QString& shape,const RoiDescriptor& created)->bool{
         const auto primitive=created.definition.nodes.empty()?RoiPrimitive{}:created.definition.nodes.front().primitive;
@@ -16156,11 +16186,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         auto* panel=GetModule("Roi");
         if(!panel || !ActivePage()){fail("edit-missing-page-"+shape);return false;}
         const auto ref=GetRefText(created.revision);
-        if(!F1F8Wait([&]{
-            RefreshObjects();
-            m_objects->ApplyExternalSelection(QJsonArray{ref},QStringLiteral("roi:")+ref,SourceIdForRuntime(m_activeRuntime));
-            return m_objects->GetSelectionContext().selectedRefs.contains(ref);
-        },5000)){fail("edit-target-not-in-tree-"+shape);return false;}
+        if(!selectRoiInTree(ref)){fail("edit-target-not-in-tree-"+shape+" ref="+ref);return false;}
         auto* editTarget=findChild<QAbstractButton*>("roi-target-edit");
         if(!editTarget || !editTarget->isEnabled()){fail("edit-target-not-selected-"+shape);return false;}
         editTarget->click();
@@ -16463,29 +16489,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             }
 
             const auto ref=GetRefText(created->revision);
-            auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
-            const auto findItem=[&]()->QTreeWidgetItem*{
-                if(!tree)return nullptr;
-                for(QTreeWidgetItemIterator it(tree);*it;++it){
-                    const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
-                    if(node["kind"].toString()=="roi" && node["ref"].toString()==ref)return *it;
-                }
-                return nullptr;
-            };
-            QTreeWidgetItem* item=nullptr;
-            if(!F1F8Wait([&]{RefreshObjects();item=findItem();return item!=nullptr;},5000)){
-                fail("stored-slice-tree-item-"+tool);
+            if(!selectRoiInTree(ref)){
+                fail("stored-slice-tree-selection-"+tool+" ref="+ref);
                 continue;
             }
-            for(auto* parent=item->parent();parent;parent=parent->parent())parent->setExpanded(true);
-            tree->scrollToItem(item);
-            const auto rect=tree->visualItemRect(item);
-            if(rect.isEmpty()){
-                fail("stored-slice-tree-item-hidden-"+tool);
-                continue;
-            }
-            QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
-            pump(200);
             auto* editButton=findChild<QAbstractButton*>(QStringLiteral("roi-target-edit"));
             if(!editButton || !editButton->isEnabled()){
                 fail("stored-slice-tree-edit-"+tool);
@@ -16850,6 +16857,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     flush();
     m_automationExitCode=failures?2:0;
     std::cout<<"ROICONTROL3D_DONE exit="<<m_automationExitCode<<'\n';
+    // Keep the Qt event loop alive while outstanding render work retires.
+    close();
 }
 
 // 测试钩子：三个切片视图各连续滚轮 50 次，记录帧间隔与切片号连续性。
